@@ -133,7 +133,8 @@ pub fn try_rounding_heuristic(
         }
 
         // If the problem has continuous variables, repair continuous vars via one warm-started LP!
-        if has_continuous && strategy <= 1 && remaining_time_s > 0.02 {
+        // Strategy 3 (ceil) is especially effective on fixed-charge models (opens all positive setups).
+        if has_continuous && remaining_time_s > 0.02 {
             let mut repair_lp = lp.clone();
             for j in 0..n {
                 if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
@@ -142,7 +143,7 @@ pub fn try_rounding_heuristic(
                 }
             }
             let cfg = LpConfig {
-                max_iters: 500,
+                max_iters: 800,
                 time_limit_s: remaining_time_s.min(0.25),
                 seed,
                 ..LpConfig::default()
@@ -323,6 +324,83 @@ pub fn try_diving_heuristic(
     }
 
     None
+}
+
+/// Relaxation Induced Neighborhood Search (RINS) diving: fixes integer variables where
+/// `lp_primal` agrees with the current incumbent, then dives on the small remaining subproblem.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn try_rins_dive(
+    orig_problem: &MipProblem,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    base_lp: &LpProblem,
+    lp_primal: &[f64],
+    inc_orig_sol: &[f64],
+    start_basis: &Basis,
+    down_locks: &[u32],
+    up_locks: &[u32],
+    time_budget_s: f64,
+    seed: u64,
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    if time_budget_s <= 0.01 {
+        return None;
+    }
+    let n = reduced.num_vars();
+    let mut sub_lp = base_lp.clone();
+    let mut fixed_cnt = 0usize;
+    let mut int_cnt = 0usize;
+
+    for j in 0..n {
+        if !matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
+            continue;
+        }
+        int_cnt += 1;
+        let orig_j = map.reduced_to_orig[j];
+        let inc_val = inc_orig_sol[orig_j].round();
+        if (lp_primal[j] - inc_val).abs() <= 1e-4
+            && inc_val >= sub_lp.col_lb[j] - 1e-9
+            && inc_val <= sub_lp.col_ub[j] + 1e-9
+        {
+            sub_lp.col_lb[j] = inc_val;
+            sub_lp.col_ub[j] = inc_val;
+            fixed_cnt += 1;
+        }
+    }
+
+    // Only worth running if RINS fixed a meaningful subset while leaving room to improve.
+    if int_cnt == 0 || fixed_cnt == 0 || fixed_cnt == int_cnt {
+        return None;
+    }
+
+    let cfg = LpConfig {
+        max_iters: 600,
+        time_limit_s: time_budget_s * 0.4,
+        seed,
+        ..LpConfig::default()
+    };
+    let sol = solve_lp_with_basis(&sub_lp, start_basis, &cfg);
+    *lp_iters_used += sol.iters;
+    if sol.status != LpStatus::Optimal {
+        return None;
+    }
+
+    try_diving_heuristic(
+        orig_problem,
+        reduced,
+        map,
+        &sub_lp,
+        &sol.primal,
+        &sol.basis,
+        down_locks,
+        up_locks,
+        2, // objective-guided diving inside RINS neighborhood
+        80,
+        time_budget_s * 0.6,
+        seed,
+        lp_iters_used,
+    )
 }
 
 fn update_best_orig(
