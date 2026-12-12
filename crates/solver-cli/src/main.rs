@@ -168,6 +168,7 @@ fn run_solve(
         threads: threads.max(1),
         seed,
         debug_solution: debug_sol,
+        verbose: !quiet,
     };
 
     let mut output = solve_mip(&problem, &config);
