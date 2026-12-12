@@ -685,10 +685,10 @@ fn separate_cmir_cuts(
             }
             used_rows[r] = used_stamp;
 
-            let max_agg_steps = if is_eq_row[r] { 5 } else { 2 };
-            let mut best_chain_cut: Option<Cut> = None;
+            let max_agg_steps = if is_eq_row[r] { 12 } else { 3 };
 
             for agg_step in 0..max_agg_steps {
+                let mut best_step_cut: Option<Cut> = None;
                 for vub_mode in 0..2u8 {
                     agg_stamp = agg_stamp.wrapping_add(1);
                     if agg_stamp == 0 {
@@ -758,11 +758,11 @@ fn separate_cmir_cuts(
                         &mut cut_mark,
                         &mut cut_idx,
                         &mut cut_stamp,
-                    ) && best_chain_cut
+                    ) && best_step_cut
                         .as_ref()
                         .is_none_or(|prev| cut.efficacy > prev.efficacy)
                     {
-                        best_chain_cut = Some(cut);
+                        best_step_cut = Some(cut);
                     }
 
                     if vub_mode == 0 && !any_vub_diff {
@@ -770,7 +770,11 @@ fn separate_cmir_cuts(
                     }
                 }
 
-                if agg_step + 1 >= max_agg_steps || base_idx.len() > 80 {
+                if let Some(cut) = best_step_cut {
+                    out.push(cut);
+                }
+
+                if agg_step + 1 >= max_agg_steps || base_idx.len() > 100 {
                     break;
                 }
                 let Some((r2, mult)) = find_next_aggregation_row(
@@ -805,10 +809,6 @@ fn separate_cmir_cuts(
                     break;
                 }
             }
-
-            if let Some(cut) = best_chain_cut {
-                out.push(cut);
-            }
         }
     }
 }
@@ -837,20 +837,22 @@ fn find_next_aggregation_row(
             continue;
         }
         let x = primal[c];
+        // Prefer positive flow variables (including saturated arcs at ub) to expand flow cutsets.
         let dist_l = if lp.col_lb[c].is_finite() {
             (x - lp.col_lb[c]).max(0.0)
         } else {
             x.abs() + 1.0
         };
+        if dist_l <= 1e-5 {
+            continue;
+        }
         let dist_u = if lp.col_ub[c].is_finite() {
             (lp.col_ub[c] - x).max(0.0)
         } else {
             dist_l
         };
-        let interior = dist_l.min(dist_u);
-        if interior <= 1e-5 {
-            continue;
-        }
+        // Give bonus to strictly interior flows while still allowing saturated positive flows!
+        let flow_score = if dist_u > 1e-5 { dist_l * 2.0 } else { dist_l };
         let mut has_unused_eq = false;
         for &r2 in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
             if r2 < orig_num_rows && is_eq_row[r2] && used_rows[r2] != used_stamp {
@@ -861,7 +863,7 @@ fn find_next_aggregation_row(
         if !has_unused_eq {
             continue;
         }
-        let score = interior * a.abs();
+        let score = flow_score * a.abs();
         if best_cand.is_none_or(|(_, _, bs)| score > bs) {
             best_cand = Some((c, a, score));
         }

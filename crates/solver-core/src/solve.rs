@@ -126,9 +126,9 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     };
 
     let cut_cfg = CutConfig {
-        max_rounds: 16,
+        max_rounds: 24,
         max_cuts_per_round: 60,
-        max_active_cuts: 280,
+        max_active_cuts: 450,
         time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
         seed: config.seed,
     };

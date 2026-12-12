@@ -16,8 +16,8 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::heuristics::{
-    polish_reduced_solution, try_diving_heuristic, try_rins_dive, try_rounding_heuristic,
-    verify_original_solution,
+    polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_rins_dive,
+    try_rounding_heuristic, verify_original_solution,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use std::cmp::Ordering;
@@ -221,6 +221,7 @@ pub fn run_branch_and_bound(
 ) -> SearchOutput {
     let n = reduced.num_vars();
     let mut lp = LpProblem::from_mip(reduced, None, None);
+    let lean_lp = lp.clone();
     let mut lp_iters = 0u64;
     let mut cuts_applied = 0u64;
 
@@ -321,6 +322,67 @@ pub fn run_branch_and_bound(
                 search_s: 0.0,
                 trace,
             };
+        }
+    }
+
+    // Pre-cut fast primal pass on the lean root LP (fast on pg5_34, tr12-30, beasleyC3, etc.).
+    if config.enable_heuristics {
+        let rem_pre = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+        if rem_pre > 0.2 {
+            if let Some((_obj, sol)) = try_rounding_heuristic(
+                orig_problem,
+                reduced,
+                map,
+                &lp,
+                &root_sol.primal,
+                &root_sol.basis,
+                &down_locks,
+                &up_locks,
+                has_continuous,
+                rem_pre.min(0.12),
+                config.seed,
+                &mut lp_iters,
+            ) {
+                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+            }
+            if inc.min_obj.is_none()
+                && let Some((_obj, sol)) = try_diving_heuristic(
+                    orig_problem,
+                    reduced,
+                    map,
+                    &lp,
+                    &root_sol.primal,
+                    &root_sol.basis,
+                    &down_locks,
+                    &up_locks,
+                    0,
+                    200,
+                    rem_pre.min(0.12),
+                    config.seed,
+                    &mut lp_iters,
+                )
+            {
+                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+            }
+            if inc.min_obj.is_none()
+                && let Some((_obj, sol)) = try_diving_heuristic(
+                    orig_problem,
+                    reduced,
+                    map,
+                    &lp,
+                    &root_sol.primal,
+                    &root_sol.basis,
+                    &down_locks,
+                    &up_locks,
+                    3, // single-var up-biased setup diving on lean LP
+                    300,
+                    rem_pre.min(0.15),
+                    config.seed.wrapping_add(7),
+                    &mut lp_iters,
+                )
+            {
+                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+            }
         }
     }
 
@@ -438,9 +500,9 @@ pub fn run_branch_and_bound(
             inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
         }
 
-        // Run up to 3 diving strategies at root within a tight time slice (<= 15% of total budget).
-        let max_dive_budget = (config.time_limit_s * 0.15).clamp(0.05, 0.75);
-        for mode in 0..3u8 {
+        // Run up to 4 diving strategies at root within a tight time slice (<= 16% of total budget).
+        let max_dive_budget = (config.time_limit_s * 0.16).clamp(0.05, 0.8);
+        for mode in 0..4u8 {
             let rem_total = config.time_limit_s - start_time.elapsed().as_secs_f64();
             if rem_total <= 0.05 {
                 break;
@@ -450,7 +512,7 @@ pub fn run_branch_and_bound(
             {
                 break;
             }
-            let budget = (max_dive_budget / 3.0).min(rem_total * 0.5);
+            let budget = (max_dive_budget / 4.0).min(rem_total * 0.5);
             if let Some((_obj, sol)) = try_diving_heuristic(
                 orig_problem,
                 reduced,
@@ -470,7 +532,7 @@ pub fn run_branch_and_bound(
             }
         }
 
-        // Run root RINS dive if an incumbent exists to polish it before reduced-cost fixing.
+        // Run root RINS dive and 1-opt binary incumbent polishing before reduced-cost fixing.
         if let Some(ref inc_sol) = inc.orig_sol.clone() {
             let rem_total = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
             if rem_total > 0.1
@@ -488,6 +550,25 @@ pub fn run_branch_and_bound(
                     &up_locks,
                     (rem_total * 0.1).min(0.25),
                     config.seed.wrapping_add(99),
+                    &mut lp_iters,
+                )
+            {
+                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+            }
+        }
+        if has_continuous && let Some(ref inc_sol) = inc.orig_sol.clone() {
+            let rem_total = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+            if rem_total > 0.15
+                && let Some(best_min) = inc.min_obj
+                && !gap_closed(best_min, root_min_dual)
+                && let Some((_obj, sol)) = polish_binary_incumbent(
+                    orig_problem,
+                    reduced,
+                    map,
+                    &lean_lp,
+                    inc_sol,
+                    (rem_total * 0.14).min(0.55),
+                    config.seed.wrapping_add(177),
                     &mut lp_iters,
                 )
             {
@@ -1006,6 +1087,40 @@ pub fn run_branch_and_bound(
                 {
                     plunge_steps = 0;
                     continue;
+                }
+            }
+        }
+
+        // If no incumbent has been found yet, run a short diving heuristic at early B&B milestones.
+        if config.enable_heuristics
+            && inc.min_obj.is_none()
+            && matches!(nodes_processed, 25 | 100 | 300 | 800)
+        {
+            let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+            if rem > 0.25 {
+                let dive_mode = ((nodes_processed / 25) % 4) as u8;
+                if let Some((_obj, sol)) = try_diving_heuristic(
+                    orig_problem,
+                    reduced,
+                    map,
+                    &lp,
+                    &lp_sol.primal,
+                    &lp_sol.basis,
+                    &down_locks,
+                    &up_locks,
+                    dive_mode,
+                    120,
+                    rem.min(0.18),
+                    config.seed.wrapping_add(nodes_processed),
+                    &mut lp_iters,
+                ) {
+                    inc.try_accept(orig_problem, sol, node.id, start_time, &mut trace);
+                    if let Some(best_min) = inc.min_obj
+                        && gap_closed(best_min, node_safe_min_dual)
+                    {
+                        plunge_steps = 0;
+                        continue;
+                    }
                 }
             }
         }

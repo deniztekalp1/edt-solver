@@ -189,7 +189,8 @@ pub fn try_diving_heuristic(
     let mut cur_basis = start_basis.clone();
 
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
-    let mut single_var_mode = false;
+    let mut single_var_mode = mode == 3;
+    let mut backtracks_left = 6u32;
 
     for _step in 0..max_dive_steps {
         if t0.elapsed().as_secs_f64() >= time_budget_s {
@@ -229,7 +230,7 @@ pub fn try_diving_heuristic(
                         (t, min_frac * 1.5)
                     }
                 },
-                _ => {
+                2 => {
                     if dive_lp.obj[j] > 1e-9 {
                         (fl, frac_down)
                     } else if dive_lp.obj[j] < -1e-9 {
@@ -237,6 +238,14 @@ pub fn try_diving_heuristic(
                     } else {
                         let t = if frac_down <= frac_up { fl } else { cl };
                         (t, min_frac + 0.25)
+                    }
+                }
+                _ => {
+                    // Up-biased setup diving: rounds fractional vars with x > 0.15 up to ceil first.
+                    if frac_down >= 0.15 {
+                        (cl, frac_up)
+                    } else {
+                        (fl, frac_down + 0.2)
                     }
                 }
             };
@@ -268,7 +277,7 @@ pub fn try_diving_heuristic(
 
         let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
         let cfg = LpConfig {
-            max_iters: 400,
+            max_iters: 1200,
             time_limit_s: rem,
             seed,
             ..LpConfig::default()
@@ -279,7 +288,9 @@ pub fn try_diving_heuristic(
         if sol.status == LpStatus::Optimal {
             cur_primal = sol.primal;
             cur_basis = sol.basis;
-            single_var_mode = false;
+            if mode != 3 {
+                single_var_mode = false;
+            }
         } else if sol.status == LpStatus::Infeasible {
             // Restore batch bounds.
             for &(j, old_l, old_u) in &saved_bounds {
@@ -291,6 +302,10 @@ pub fn try_diving_heuristic(
                 single_var_mode = true;
                 continue;
             }
+            if backtracks_left == 0 {
+                return None;
+            }
+            backtracks_left -= 1;
             // Single-step backtrack: try opposite rounding of the single variable.
             let (j, old_lb, old_ub) = saved_bounds[0];
             let best_target = fracs[0].1;
@@ -304,7 +319,7 @@ pub fn try_diving_heuristic(
                 dive_lp.col_ub[j] = alt;
                 let rem2 = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
                 let cfg2 = LpConfig {
-                    max_iters: 400,
+                    max_iters: 1200,
                     time_limit_s: rem2,
                     seed,
                     ..LpConfig::default()
@@ -401,6 +416,165 @@ pub fn try_rins_dive(
         seed,
         lp_iters_used,
     )
+}
+
+/// Reduced-cost-guided 1-opt binary polishing heuristic on the lean (un-cut) LP:
+/// solves the continuous LP at the incumbent's binary assignment, ranks promising
+/// `1 -> 0` and `0 -> 1` binary flips by reduced cost and objective, and accepts
+/// every feasible improving flip via warm-started Dual Simplex.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[must_use]
+pub fn polish_binary_incumbent(
+    orig_problem: &MipProblem,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    lean_lp: &LpProblem,
+    inc_orig_sol: &[f64],
+    time_budget_s: f64,
+    seed: u64,
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    let t0 = Instant::now();
+    if time_budget_s <= 0.01 {
+        return None;
+    }
+
+    let n = reduced.num_vars();
+    let mut polish_lp = lean_lp.clone();
+    let mut bin_cols: Vec<usize> = Vec::new();
+
+    for j in 0..n {
+        if !matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
+            continue;
+        }
+        let orig_j = map.reduced_to_orig[j];
+        let val = inc_orig_sol[orig_j].round();
+        polish_lp.col_lb[j] = val;
+        polish_lp.col_ub[j] = val;
+        if reduced.vars[j].var_type == VarType::Binary {
+            bin_cols.push(j);
+        }
+    }
+
+    if bin_cols.is_empty() {
+        return None;
+    }
+
+    // Solve base continuous LP at the incumbent to obtain exact dual reduced costs and warm basis.
+    let base_cfg = LpConfig {
+        max_iters: 2_000,
+        time_limit_s: (time_budget_s * 0.25).max(0.01),
+        seed,
+        ..LpConfig::default()
+    };
+    let base_sol = crate::lp::solve_lp(&polish_lp, &base_cfg);
+    *lp_iters_used += base_sol.iters;
+    if base_sol.status != LpStatus::Optimal {
+        return None;
+    }
+
+    let obj_sign = match orig_problem.obj_sense {
+        crate::problem::ObjSense::Minimize => 1.0,
+        crate::problem::ObjSense::Maximize => -1.0,
+    };
+    let mut best_orig_obj = orig_problem.eval_obj(inc_orig_sol);
+    let mut best_min_obj = obj_sign * best_orig_obj;
+    let mut best_orig_sol: Option<Vec<f64>> = None;
+    let mut cur_basis = base_sol.basis;
+    let mut cur_rc = base_sol.reduced_costs;
+
+    // Check if continuous re-optimization alone already improved the incumbent!
+    {
+        let mut repaired = base_sol.primal;
+        polish_reduced_solution(reduced, &mut repaired);
+        let orig_rep = map.unmap_solution(&repaired);
+        if let Some(orig_obj) = verify_original_solution(orig_problem, &orig_rep) {
+            let min_obj = obj_sign * orig_obj;
+            if min_obj < best_min_obj - 1e-7 {
+                best_min_obj = min_obj;
+                best_orig_obj = orig_obj;
+                best_orig_sol = Some(orig_rep);
+            }
+        }
+    }
+
+    // Up to 2 passes of 1-opt binary flips ranked by reduced-cost improvement and direct cost.
+    for _pass in 0..2u8 {
+        if t0.elapsed().as_secs_f64() >= time_budget_s {
+            break;
+        }
+        let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
+        for &j in &bin_cols {
+            let val = polish_lp.col_lb[j];
+            let rc = cur_rc[j];
+            let c = lean_lp.obj[j];
+            if val > 0.5 && lean_lp.col_lb[j] <= 0.5 {
+                // Closing binary 1 -> 0: beneficial if rc > 0 or direct cost c > 0.
+                let score = rc.max(0.0) + 0.5 * c.max(0.0);
+                if score > 1e-6 {
+                    candidates.push((j, 0.0, score));
+                }
+            } else if val < 0.5 && lean_lp.col_ub[j] >= 0.5 {
+                // Opening binary 0 -> 1: beneficial if rc < 0 (strong dual improvement!).
+                let score = (-rc).max(0.0) + 0.5 * (-c).max(0.0);
+                if score > 1e-6 {
+                    candidates.push((j, 1.0, score));
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            break;
+        }
+        candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        let mut improved_in_pass = false;
+        for (j, alt_val, _) in candidates.into_iter().take(200) {
+            if t0.elapsed().as_secs_f64() >= time_budget_s {
+                break;
+            }
+            let old_val = polish_lp.col_lb[j];
+            polish_lp.col_lb[j] = alt_val;
+            polish_lp.col_ub[j] = alt_val;
+
+            let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.002);
+            let cfg = LpConfig {
+                max_iters: 250,
+                time_limit_s: rem,
+                seed,
+                dual_obj_cutoff: Some(best_min_obj - 1e-6),
+                ..LpConfig::default()
+            };
+            let sol = solve_lp_with_basis(&polish_lp, &cur_basis, &cfg);
+            *lp_iters_used += sol.iters;
+
+            if sol.status == LpStatus::Optimal {
+                let mut repaired = sol.primal;
+                polish_reduced_solution(reduced, &mut repaired);
+                let orig_rep = map.unmap_solution(&repaired);
+                if let Some(orig_obj) = verify_original_solution(orig_problem, &orig_rep) {
+                    let min_obj = obj_sign * orig_obj;
+                    if min_obj < best_min_obj - 1e-7 {
+                        best_min_obj = min_obj;
+                        best_orig_obj = orig_obj;
+                        best_orig_sol = Some(orig_rep);
+                        cur_basis = sol.basis;
+                        cur_rc = sol.reduced_costs;
+                        improved_in_pass = true;
+                        continue;
+                    }
+                }
+            }
+            polish_lp.col_lb[j] = old_val;
+            polish_lp.col_ub[j] = old_val;
+        }
+
+        if !improved_in_pass {
+            break;
+        }
+    }
+
+    best_orig_sol.map(|sol| (best_orig_obj, sol))
 }
 
 fn update_best_orig(
