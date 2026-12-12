@@ -187,16 +187,16 @@ pub fn try_diving_heuristic(
     let mut cur_primal = start_primal.to_vec();
     let mut cur_basis = start_basis.clone();
 
+    let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
+    let mut single_var_mode = false;
+
     for _step in 0..max_dive_steps {
         if t0.elapsed().as_secs_f64() >= time_budget_s {
             return None;
         }
 
-        // Collect all fractional integer variables.
-        let mut best_j: Option<usize> = None;
-        let mut best_score = f64::INFINITY;
-        let mut best_target = 0.0_f64;
-
+        // Collect all fractional integer variables with mode-specific priority score.
+        fracs.clear();
         for j in 0..n {
             if !matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
                 continue;
@@ -211,30 +211,24 @@ pub fn try_diving_heuristic(
                 continue;
             }
 
-            // Pick target direction and score based on diving mode.
             let (target, score) = match mode {
                 0 => {
-                    // Fractional diving: pick variable closest to an integer.
                     let t = if frac_down <= frac_up { fl } else { cl };
                     (t, min_frac)
                 }
-                1 => {
-                    // Lock-guided diving: round toward fewer locks, preferring small fractionality.
-                    match up_locks[j].cmp(&down_locks[j]) {
-                        std::cmp::Ordering::Less => {
-                            (cl, frac_up * (1.0 + 0.1 * f64::from(up_locks[j])))
-                        }
-                        std::cmp::Ordering::Greater => {
-                            (fl, frac_down * (1.0 + 0.1 * f64::from(down_locks[j])))
-                        }
-                        std::cmp::Ordering::Equal => {
-                            let t = if frac_down <= frac_up { fl } else { cl };
-                            (t, min_frac * 1.5)
-                        }
+                1 => match up_locks[j].cmp(&down_locks[j]) {
+                    std::cmp::Ordering::Less => {
+                        (cl, frac_up * (1.0 + 0.1 * f64::from(up_locks[j])))
                     }
-                }
+                    std::cmp::Ordering::Greater => {
+                        (fl, frac_down * (1.0 + 0.1 * f64::from(down_locks[j])))
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let t = if frac_down <= frac_up { fl } else { cl };
+                        (t, min_frac * 1.5)
+                    }
+                },
                 _ => {
-                    // Objective-guided diving: prefer rounding in objective-favorable direction.
                     if dive_lp.obj[j] > 1e-9 {
                         (fl, frac_down)
                     } else if dive_lp.obj[j] < -1e-9 {
@@ -247,25 +241,29 @@ pub fn try_diving_heuristic(
             };
 
             let target = target.clamp(dive_lp.col_lb[j], dive_lp.col_ub[j]);
-            if score < best_score {
-                best_score = score;
-                best_j = Some(j);
-                best_target = target;
-            }
+            fracs.push((j, target, score));
         }
 
-        let Some(j) = best_j else {
-            // All integer variables are integral! Verify on original problem.
+        if fracs.is_empty() {
             polish_reduced_solution(reduced, &mut cur_primal);
             let orig_sol = map.unmap_solution(&cur_primal);
             return verify_original_solution(orig_problem, &orig_sol).map(|obj| (obj, orig_sol));
-        };
+        }
 
-        // Fix chosen variable (and also lock any already-near-integral vars in final steps? No, one at a time).
-        let old_lb = dive_lp.col_lb[j];
-        let old_ub = dive_lp.col_ub[j];
-        dive_lp.col_lb[j] = best_target;
-        dive_lp.col_ub[j] = best_target;
+        fracs.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+        // Fix a batch of top fractional candidates on large instances so dives finish quickly.
+        let batch_size = if single_var_mode {
+            1
+        } else {
+            (fracs.len() / 12).clamp(1, 16)
+        };
+        let mut saved_bounds: Vec<(usize, f64, f64)> = Vec::with_capacity(batch_size);
+        for &(j, target, _) in fracs.iter().take(batch_size) {
+            saved_bounds.push((j, dive_lp.col_lb[j], dive_lp.col_ub[j]));
+            dive_lp.col_lb[j] = target;
+            dive_lp.col_ub[j] = target;
+        }
 
         let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
         let cfg = LpConfig {
@@ -280,8 +278,21 @@ pub fn try_diving_heuristic(
         if sol.status == LpStatus::Optimal {
             cur_primal = sol.primal;
             cur_basis = sol.basis;
+            single_var_mode = false;
         } else if sol.status == LpStatus::Infeasible {
-            // Single-step backtrack: try opposite rounding once!
+            // Restore batch bounds.
+            for &(j, old_l, old_u) in &saved_bounds {
+                dive_lp.col_lb[j] = old_l;
+                dive_lp.col_ub[j] = old_u;
+            }
+            if batch_size > 1 {
+                // Retry with single-variable fixing instead of giving up!
+                single_var_mode = true;
+                continue;
+            }
+            // Single-step backtrack: try opposite rounding of the single variable.
+            let (j, old_lb, old_ub) = saved_bounds[0];
+            let best_target = fracs[0].1;
             let alt = if (best_target - cur_primal[j].floor()).abs() < 0.5 {
                 cur_primal[j].ceil()
             } else {

@@ -1,5 +1,6 @@
 //! Top-level MILP solver orchestrator connecting presolve, LP relaxation, cuts, and B&B search.
 
+use crate::cuts::{CutConfig, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip};
@@ -124,6 +125,24 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         enable_heuristics: true,
     };
 
+    let cut_cfg = CutConfig {
+        max_rounds: 16,
+        max_cuts_per_round: 60,
+        max_active_cuts: 280,
+        time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
+        seed: config.seed,
+    };
+    let mut hook = |reduced: &MipProblem,
+                    map: &crate::presolve::PresolveMap,
+                    lp: &mut crate::lp::LpProblem,
+                    basis: &mut crate::lp::Basis,
+                    primal: &[f64],
+                    dbg: Option<&DebugSolution>,
+                    lp_iters: &mut u64|
+     -> usize {
+        run_root_cut_loop(reduced, map, lp, basis, primal, dbg, &cut_cfg, lp_iters)
+    };
+
     let out = run_branch_and_bound(
         problem,
         &pre.reduced,
@@ -132,7 +151,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         config.debug_solution.as_ref(),
         start,
         trace,
-        None,
+        Some(&mut hook),
     );
 
     // Fallback box dual bound if search timed out before LP finished.
