@@ -374,7 +374,7 @@ pub fn run_branch_and_bound(
                     &root_sol.basis,
                     &down_locks,
                     &up_locks,
-                    3, // single-var up-biased setup diving on lean LP
+                    4, // single-var up-biased setup diving on lean LP
                     300,
                     rem_pre.min(0.15),
                     config.seed.wrapping_add(7),

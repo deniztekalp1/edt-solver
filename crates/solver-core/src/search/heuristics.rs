@@ -189,7 +189,7 @@ pub fn try_diving_heuristic(
     let mut cur_basis = start_basis.clone();
 
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
-    let mut single_var_mode = mode == 3;
+    let mut single_var_mode = mode == 4;
     let mut backtracks_left = 6u32;
 
     for _step in 0..max_dive_steps {
@@ -288,7 +288,7 @@ pub fn try_diving_heuristic(
         if sol.status == LpStatus::Optimal {
             cur_primal = sol.primal;
             cur_basis = sol.basis;
-            if mode != 3 {
+            if mode != 4 {
                 single_var_mode = false;
             }
         } else if sol.status == LpStatus::Infeasible {
@@ -441,7 +441,7 @@ pub fn polish_binary_incumbent(
 
     let n = reduced.num_vars();
     let mut polish_lp = lean_lp.clone();
-    let mut bin_cols: Vec<usize> = Vec::new();
+    let mut int_cols: Vec<usize> = Vec::new();
 
     for j in 0..n {
         if !matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
@@ -451,12 +451,10 @@ pub fn polish_binary_incumbent(
         let val = inc_orig_sol[orig_j].round();
         polish_lp.col_lb[j] = val;
         polish_lp.col_ub[j] = val;
-        if reduced.vars[j].var_type == VarType::Binary {
-            bin_cols.push(j);
-        }
+        int_cols.push(j);
     }
 
-    if bin_cols.is_empty() {
+    if int_cols.is_empty() {
         return None;
     }
 
@@ -498,27 +496,26 @@ pub fn polish_binary_incumbent(
         }
     }
 
-    // Up to 2 passes of 1-opt binary flips ranked by reduced-cost improvement and direct cost.
-    for _pass in 0..2u8 {
+    // Up to 3 passes of 1-opt binary/integer steps ranked by reduced-cost improvement and direct cost.
+    for _pass in 0..3u8 {
         if t0.elapsed().as_secs_f64() >= time_budget_s {
             break;
         }
         let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
-        for &j in &bin_cols {
+        for &j in &int_cols {
             let val = polish_lp.col_lb[j];
             let rc = cur_rc[j];
             let c = lean_lp.obj[j];
-            if val > 0.5 && lean_lp.col_lb[j] <= 0.5 {
-                // Closing binary 1 -> 0: beneficial if rc > 0 or direct cost c > 0.
+            if val - 1.0 >= lean_lp.col_lb[j] - 1e-9 {
                 let score = rc.max(0.0) + 0.5 * c.max(0.0);
                 if score > 1e-6 {
-                    candidates.push((j, 0.0, score));
+                    candidates.push((j, val - 1.0, score));
                 }
-            } else if val < 0.5 && lean_lp.col_ub[j] >= 0.5 {
-                // Opening binary 0 -> 1: beneficial if rc < 0 (strong dual improvement!).
+            }
+            if val + 1.0 <= lean_lp.col_ub[j] + 1e-9 {
                 let score = (-rc).max(0.0) + 0.5 * (-c).max(0.0);
                 if score > 1e-6 {
-                    candidates.push((j, 1.0, score));
+                    candidates.push((j, val + 1.0, score));
                 }
             }
         }
