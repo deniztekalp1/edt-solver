@@ -1,0 +1,16 @@
+[package]
+name = "solver-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+paranoia = []
+
+[lints]
+workspace = true
+
+[dependencies]
+rustc-hash.workspace = true
+serde.workspace = true

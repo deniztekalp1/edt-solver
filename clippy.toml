@@ -1,0 +1,5 @@
+# Forbid randomized std::collections::HashMap/HashSet in solver code to preserve determinism.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use BTreeMap or fixed-seed rustc_hash::FxHashMap for deterministic iteration" },
+    { path = "std::collections::HashSet", reason = "Use BTreeSet or fixed-seed rustc_hash::FxHashSet for deterministic iteration" },
+]

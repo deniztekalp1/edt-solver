@@ -1,0 +1,49 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# Full inner verification loop (required before finishing any task)
+verify: fmt-check lint test test-paranoia tier0-check
+
+fmt:
+    cargo fmt --all
+
+fmt-check:
+    cargo fmt --all -- --check
+
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+test:
+    cargo test --workspace
+
+test-paranoia:
+    cargo test --workspace --features solver-cli/paranoia
+
+build-release:
+    cargo build --release --bin solver
+
+# Download and compile official MIPLIB 2017 C++ solchecker
+build-solchecker:
+    python3 benchmarks/bench.py build-solchecker
+
+# Fetch MIPLIB 2017 metadata (.solu, benchmark-v2.test, collection-v1.test) and cached problems
+fetch-tier1:
+    python3 benchmarks/bench.py fetch --tier 1
+
+fetch-tier2:
+    python3 benchmarks/bench.py fetch --tier 2
+
+# Inner loop: fast soundness + repeatability check on Tier 0 fixtures + random MILP fuzzing
+tier0-check: build-release
+    python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
+
+# Full Tier 0 comparison across all 4 solvers
+bench-tier0: build-release
+    python3 benchmarks/bench.py run --tier 0 --solvers solver,cbc,scip,highs --time-limit 10 --jobs 2
+
+# Middle loop: Tier 1 MIPLIB 2017 subset (20 small/medium instances, safe on 8 GB RAM with --jobs 2)
+bench-tier1: build-release fetch-tier1
+    python3 benchmarks/bench.py run --tier 1 --solvers solver,cbc,scip,highs --time-limit 15 --jobs 2
+
+# Outer loop: full 240 MIPLIB 2017 Benchmark set (recommended on 16+ GB RAM)
+bench-tier2: build-release fetch-tier2
+    python3 benchmarks/bench.py run --tier 2 --solvers solver,cbc,scip,highs --time-limit 60 --jobs 4

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Rust Lint, Tests & Tier 0 Soundness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Python and build tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests (default and paranoia)
+        run: |
+          cargo test --workspace
+          cargo test --workspace --features solver-cli/paranoia
+
+      - name: Build release binary
+        run: cargo build --release --bin solver
+
+      - name: Install GMP and zlib for MIPLIB solchecker
+        run: sudo apt-get update && sudo apt-get install -y libgmp-dev zlib1g-dev
+
+      - name: Build official MIPLIB solchecker
+        run: python3 benchmarks/bench.py build-solchecker
+
+      - name: Run Tier 0 soundness and repeatability checks
+        run: python3 benchmarks/bench.py run --tier 0 --solvers solver --time-limit 5 --jobs 2 --check-repeatability

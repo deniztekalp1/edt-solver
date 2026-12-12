@@ -1,0 +1,24 @@
+# Rust build outputs
+/target/
+
+# Python / harness virtualenvs & caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Downloaded MIPLIB instances & compiled external checker (never commit big .mps.gz files)
+benchmarks/cache/
+benchmarks/tools/bin/
+benchmarks/tools/src/
+benchmarks/results/latest/
+*.mps.gz
+*.sol
+*.jsonl
+
+# Solver temporary logs
+Highs.log
+
+# OS files
+.DS_Store

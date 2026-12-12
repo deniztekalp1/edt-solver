@@ -1,0 +1,579 @@
+//! Streaming free-format MPS and `.mps.gz` parser compliant with MIPLIB 2017 conventions.
+
+use flate2::read::GzDecoder;
+use rustc_hash::FxHashMap;
+use solver_core::ColIdx;
+use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use thiserror::Error;
+
+/// Errors raised while reading or parsing an MPS file.
+#[derive(Debug, Error)]
+pub enum MpsError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("parse error on line {line}: {message}")]
+    Parse { line: usize, message: String },
+    #[error("unsupported MPS section '{section}' on line {line}")]
+    UnsupportedSection { line: usize, section: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    ObjSense,
+    ObjName,
+    Rows,
+    Columns,
+    Rhs,
+    Ranges,
+    Bounds,
+    Endata,
+}
+
+#[derive(Debug, Clone)]
+struct RawRow {
+    name: String,
+    sense: RowSense,
+    rhs: f64,
+    lhs: f64,
+    has_rhs: bool,
+    cols: Vec<ColIdx>,
+    vals: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct RawVar {
+    name: String,
+    is_int: bool,
+    lb: f64,
+    ub: f64,
+    has_lb: bool,
+    has_ub: bool,
+    obj: f64,
+}
+
+/// Reads an uncompressed `.mps` or gzip-compressed `.mps.gz` file from disk.
+///
+/// # Errors
+/// Returns `MpsError` if the file cannot be opened or violates MPS syntax.
+pub fn read_mps_file(path: &Path) -> Result<MipProblem, MpsError> {
+    let file = File::open(path)?;
+    let is_gz = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    if is_gz {
+        let reader = BufReader::new(GzDecoder::new(file));
+        parse_mps(reader)
+    } else {
+        let reader = BufReader::new(file);
+        parse_mps(reader)
+    }
+}
+
+/// Parses an MPS stream from any buffered reader.
+///
+/// # Errors
+/// Returns `MpsError` on malformed lines or unsupported sections.
+#[allow(clippy::too_many_lines)]
+pub fn parse_mps<R: BufRead>(reader: R) -> Result<MipProblem, MpsError> {
+    let mut section = Section::None;
+    let mut name = String::from("unnamed");
+    let mut obj_sense = ObjSense::Minimize;
+    let mut declared_obj_name: Option<String> = None;
+    let mut obj_row_name: Option<String> = None;
+    let mut obj_offset = 0.0_f64;
+
+    let mut rows: Vec<RawRow> = Vec::new();
+    let mut row_map: FxHashMap<String, usize> = FxHashMap::default();
+    let mut vars: Vec<RawVar> = Vec::new();
+    let mut var_map: FxHashMap<String, usize> = FxHashMap::default();
+
+    let mut in_int_block = false;
+    let mut active_rhs: Option<String> = None;
+    let mut active_range: Option<String> = None;
+    let mut active_bound: Option<String> = None;
+
+    for (zero_idx, line_res) in reader.lines().enumerate() {
+        let line_no = zero_idx + 1;
+        let line = line_res?;
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Section headers start at column 0 (no leading whitespace).
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            let mut parts = trimmed.split_whitespace();
+            let header = parts.next().unwrap_or("");
+            match header {
+                "NAME" => {
+                    if let Some(n) = parts.next() {
+                        name = n.to_string();
+                    }
+                    section = Section::None;
+                }
+                "OBJSENSE" => {
+                    if let Some(s) = parts.next() {
+                        obj_sense = parse_sense_token(s, line_no)?;
+                        section = Section::None;
+                    } else {
+                        section = Section::ObjSense;
+                    }
+                }
+                "OBJNAME" => {
+                    if let Some(n) = parts.next() {
+                        declared_obj_name = Some(n.to_string());
+                        section = Section::None;
+                    } else {
+                        section = Section::ObjName;
+                    }
+                }
+                "ROWS" => section = Section::Rows,
+                "COLUMNS" => section = Section::Columns,
+                "RHS" => section = Section::Rhs,
+                "RANGES" => section = Section::Ranges,
+                "BOUNDS" => section = Section::Bounds,
+                "ENDATA" => {
+                    section = Section::Endata;
+                    break;
+                }
+                other => {
+                    return Err(MpsError::UnsupportedSection {
+                        line: line_no,
+                        section: other.to_string(),
+                    });
+                }
+            }
+            continue;
+        }
+
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+
+        match section {
+            Section::ObjSense => {
+                obj_sense = parse_sense_token(tokens[0], line_no)?;
+                section = Section::None;
+            }
+            Section::ObjName => {
+                declared_obj_name = Some(tokens[0].to_string());
+                section = Section::None;
+            }
+            Section::Rows => {
+                if tokens.len() < 2 {
+                    return Err(MpsError::Parse {
+                        line: line_no,
+                        message: "ROWS entry requires sense and name".to_string(),
+                    });
+                }
+                let sense = match tokens[0] {
+                    "N" => RowSense::Free,
+                    "L" => RowSense::Le,
+                    "G" => RowSense::Ge,
+                    "E" => RowSense::Eq,
+                    s => {
+                        return Err(MpsError::Parse {
+                            line: line_no,
+                            message: format!("unknown row sense '{s}'"),
+                        });
+                    }
+                };
+                let rname = tokens[1].to_string();
+                if sense == RowSense::Free {
+                    let is_declared = declared_obj_name.as_deref() == Some(rname.as_str());
+                    if is_declared || (declared_obj_name.is_none() && obj_row_name.is_none()) {
+                        obj_row_name = Some(rname.clone());
+                        continue;
+                    }
+                }
+                let (lhs, rhs) = match sense {
+                    RowSense::Le => (f64::NEG_INFINITY, 0.0),
+                    RowSense::Ge => (0.0, f64::INFINITY),
+                    RowSense::Eq => (0.0, 0.0),
+                    RowSense::Free => (f64::NEG_INFINITY, f64::INFINITY),
+                };
+                let idx = rows.len();
+                row_map.insert(rname.clone(), idx);
+                rows.push(RawRow {
+                    name: rname,
+                    sense,
+                    rhs,
+                    lhs,
+                    has_rhs: false,
+                    cols: Vec::new(),
+                    vals: Vec::new(),
+                });
+            }
+            Section::Columns => {
+                if tokens.len() >= 3 && tokens[1] == "'MARKER'" {
+                    match tokens[2] {
+                        "'INTORG'" => in_int_block = true,
+                        "'INTEND'" => in_int_block = false,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if tokens.len() < 3 || !(tokens.len() - 1).is_multiple_of(2) {
+                    return Err(MpsError::Parse {
+                        line: line_no,
+                        message: "COLUMNS entry requires variable name and (row, value) pairs"
+                            .to_string(),
+                    });
+                }
+                let vname = tokens[0];
+                let col_idx = if let Some(&idx) = var_map.get(vname) {
+                    if in_int_block {
+                        vars[idx].is_int = true;
+                    }
+                    idx
+                } else {
+                    let idx = vars.len();
+                    var_map.insert(vname.to_string(), idx);
+                    vars.push(RawVar {
+                        name: vname.to_string(),
+                        is_int: in_int_block,
+                        lb: 0.0,
+                        ub: f64::INFINITY,
+                        has_lb: false,
+                        has_ub: false,
+                        obj: 0.0,
+                    });
+                    idx
+                };
+
+                for pair in tokens[1..].as_chunks::<2>().0 {
+                    let rname = pair[0];
+                    let val: f64 = pair[1].parse().map_err(|_| MpsError::Parse {
+                        line: line_no,
+                        message: format!("invalid float '{}'", pair[1]),
+                    })?;
+                    if val == 0.0 {
+                        continue;
+                    }
+                    if obj_row_name.as_deref() == Some(rname) {
+                        vars[col_idx].obj += val;
+                    } else if let Some(&r_idx) = row_map.get(rname) {
+                        let row = &mut rows[r_idx];
+                        let c = ColIdx(col_idx as u32);
+                        if let Some(pos) = row.cols.iter().position(|&existing| existing == c) {
+                            row.vals[pos] += val;
+                        } else {
+                            row.cols.push(c);
+                            row.vals.push(val);
+                        }
+                    } else {
+                        return Err(MpsError::Parse {
+                            line: line_no,
+                            message: format!("unknown row '{rname}' in COLUMNS"),
+                        });
+                    }
+                }
+            }
+            Section::Rhs => {
+                // Free-format RHS lines can omit the vector name when there are 2 or 4 tokens.
+                let (vec_name, pairs) = split_optional_vector_name(&tokens, line_no, "RHS")?;
+                if let Some(vn) = vec_name {
+                    match &active_rhs {
+                        None => active_rhs = Some(vn.to_string()),
+                        Some(active) if active != vn => continue,
+                        Some(_) => {}
+                    }
+                }
+                for pair in pairs.as_chunks::<2>().0 {
+                    let rname = pair[0];
+                    let val: f64 = pair[1].parse().map_err(|_| MpsError::Parse {
+                        line: line_no,
+                        message: format!("invalid RHS float '{}'", pair[1]),
+                    })?;
+                    if obj_row_name.as_deref() == Some(rname) {
+                        obj_offset = -val;
+                    } else if let Some(&r_idx) = row_map.get(rname) {
+                        let row = &mut rows[r_idx];
+                        row.has_rhs = true;
+                        match row.sense {
+                            RowSense::Le => row.rhs = val,
+                            RowSense::Ge => row.lhs = val,
+                            RowSense::Eq => {
+                                row.lhs = val;
+                                row.rhs = val;
+                            }
+                            RowSense::Free => {}
+                        }
+                    }
+                }
+            }
+            Section::Ranges => {
+                let (vec_name, pairs) = split_optional_vector_name(&tokens, line_no, "RANGES")?;
+                if let Some(vn) = vec_name {
+                    match &active_range {
+                        None => active_range = Some(vn.to_string()),
+                        Some(active) if active != vn => continue,
+                        Some(_) => {}
+                    }
+                }
+                for pair in pairs.as_chunks::<2>().0 {
+                    let rname = pair[0];
+                    let rval: f64 = pair[1].parse().map_err(|_| MpsError::Parse {
+                        line: line_no,
+                        message: format!("invalid RANGES float '{}'", pair[1]),
+                    })?;
+                    if let Some(&r_idx) = row_map.get(rname) {
+                        let row = &mut rows[r_idx];
+                        match row.sense {
+                            RowSense::Ge => {
+                                row.rhs = row.lhs + rval.abs();
+                            }
+                            RowSense::Le => {
+                                row.lhs = row.rhs - rval.abs();
+                            }
+                            RowSense::Eq => {
+                                if rval > 0.0 {
+                                    row.rhs = row.lhs + rval;
+                                } else {
+                                    row.lhs = row.rhs + rval;
+                                }
+                            }
+                            RowSense::Free => {}
+                        }
+                    }
+                }
+            }
+            Section::Bounds => {
+                if tokens.len() < 3 {
+                    return Err(MpsError::Parse {
+                        line: line_no,
+                        message: "BOUNDS entry requires bound type, bound name, and variable"
+                            .to_string(),
+                    });
+                }
+                let btype = tokens[0];
+                let bname = tokens[1];
+                match &active_bound {
+                    None => active_bound = Some(bname.to_string()),
+                    Some(active) if active != bname => continue,
+                    Some(_) => {}
+                }
+                let vname = tokens[2];
+                let Some(&v_idx) = var_map.get(vname) else {
+                    continue;
+                };
+                let var = &mut vars[v_idx];
+                match btype {
+                    "LO" => {
+                        let val = parse_bound_val(&tokens, line_no)?;
+                        var.lb = val;
+                        var.has_lb = true;
+                    }
+                    "UP" => {
+                        let val = parse_bound_val(&tokens, line_no)?;
+                        var.ub = val;
+                        var.has_ub = true;
+                        if val < 0.0 && !var.has_lb {
+                            var.lb = f64::NEG_INFINITY;
+                        }
+                    }
+                    "FX" => {
+                        let val = parse_bound_val(&tokens, line_no)?;
+                        var.lb = val;
+                        var.ub = val;
+                        var.has_lb = true;
+                        var.has_ub = true;
+                    }
+                    "FR" => {
+                        var.lb = f64::NEG_INFINITY;
+                        var.ub = f64::INFINITY;
+                        var.has_lb = true;
+                        var.has_ub = true;
+                    }
+                    "MI" => {
+                        var.lb = f64::NEG_INFINITY;
+                        var.has_lb = true;
+                        if !var.has_ub {
+                            var.ub = 0.0;
+                            var.has_ub = true;
+                        }
+                    }
+                    "PL" => {
+                        var.ub = f64::INFINITY;
+                        var.has_ub = true;
+                    }
+                    "BV" => {
+                        var.is_int = true;
+                        var.lb = 0.0;
+                        var.ub = 1.0;
+                        var.has_lb = true;
+                        var.has_ub = true;
+                    }
+                    "LI" => {
+                        let val = parse_bound_val(&tokens, line_no)?;
+                        var.is_int = true;
+                        var.lb = val;
+                        var.has_lb = true;
+                        if !var.has_ub {
+                            var.ub = f64::INFINITY;
+                            var.has_ub = true;
+                        }
+                    }
+                    "UI" => {
+                        let val = parse_bound_val(&tokens, line_no)?;
+                        var.is_int = true;
+                        var.ub = val;
+                        var.has_ub = true;
+                    }
+                    other => {
+                        return Err(MpsError::Parse {
+                            line: line_no,
+                            message: format!("unsupported bound type '{other}'"),
+                        });
+                    }
+                }
+            }
+            Section::None | Section::Endata => {}
+        }
+    }
+
+    if section != Section::Endata {
+        return Err(MpsError::Parse {
+            line: 0,
+            message: "missing ENDATA section".to_string(),
+        });
+    }
+
+    // Finalize variable types and default bounds for INTORG variables without explicit upper bounds.
+    let final_vars: Vec<Variable> = vars
+        .into_iter()
+        .map(|mut v| {
+            if v.is_int && !v.has_ub {
+                if v.has_lb && v.lb > 1.0 {
+                    v.ub = f64::INFINITY;
+                } else {
+                    v.ub = 1.0;
+                }
+            }
+            let var_type = if v.is_int {
+                if (v.lb - 0.0).abs() <= 1e-12 && (v.ub - 1.0).abs() <= 1e-12 {
+                    VarType::Binary
+                } else {
+                    VarType::Integer
+                }
+            } else {
+                VarType::Continuous
+            };
+            Variable {
+                name: v.name,
+                var_type,
+                lb: v.lb,
+                ub: v.ub,
+                obj: v.obj,
+            }
+        })
+        .collect();
+
+    let final_rows: Vec<ConstraintRow> = rows
+        .into_iter()
+        .map(|r| ConstraintRow {
+            name: r.name,
+            sense: r.sense,
+            lhs: r.lhs,
+            rhs: r.rhs,
+            cols: r.cols,
+            vals: r.vals,
+        })
+        .collect();
+
+    Ok(MipProblem::new(
+        name,
+        obj_row_name.unwrap_or_else(|| "OBJ".to_string()),
+        obj_sense,
+        obj_offset,
+        final_vars,
+        final_rows,
+    ))
+}
+
+fn parse_sense_token(tok: &str, line: usize) -> Result<ObjSense, MpsError> {
+    if tok.eq_ignore_ascii_case("MIN") || tok.eq_ignore_ascii_case("MINIMIZE") {
+        Ok(ObjSense::Minimize)
+    } else if tok.eq_ignore_ascii_case("MAX") || tok.eq_ignore_ascii_case("MAXIMIZE") {
+        Ok(ObjSense::Maximize)
+    } else {
+        Err(MpsError::Parse {
+            line,
+            message: format!("invalid OBJSENSE '{tok}'"),
+        })
+    }
+}
+
+fn split_optional_vector_name<'a>(
+    tokens: &'a [&'a str],
+    line: usize,
+    section: &str,
+) -> Result<(Option<&'a str>, &'a [&'a str]), MpsError> {
+    if tokens.len() >= 3 && (tokens.len() - 1).is_multiple_of(2) {
+        Ok((Some(tokens[0]), &tokens[1..]))
+    } else if tokens.len() >= 2 && tokens.len().is_multiple_of(2) {
+        Ok((None, tokens))
+    } else {
+        Err(MpsError::Parse {
+            line,
+            message: format!("malformed {section} line"),
+        })
+    }
+}
+
+fn parse_bound_val(tokens: &[&str], line: usize) -> Result<f64, MpsError> {
+    let raw = tokens.get(3).ok_or_else(|| MpsError::Parse {
+        line,
+        message: "BOUNDS entry missing numeric value".to_string(),
+    })?;
+    raw.parse().map_err(|_| MpsError::Parse {
+        line,
+        message: format!("invalid BOUNDS float '{raw}'"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn parses_tiny_milp_with_intorg_and_bounds() -> Result<(), MpsError> {
+        let mps = "\
+NAME          tiny_knapsack
+ROWS
+ N  obj
+ L  cap
+COLUMNS
+    MARK0000  'MARKER'                 'INTORG'
+    x1        obj       -5.0           cap       2.0
+    x2        obj       -8.0           cap       3.0
+    MARK0001  'MARKER'                 'INTEND'
+    y1        obj       -1.5           cap       1.0
+RHS
+    rhs1      cap        4.0
+    rhs1      obj        2.0
+BOUNDS
+ UP bnd1      y1         2.5
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert_eq!(prob.name, "tiny_knapsack");
+        assert_eq!(prob.num_vars(), 3);
+        assert_eq!(prob.num_rows(), 1);
+        assert!((prob.obj_offset - (-2.0)).abs() < 1e-12);
+        assert_eq!(prob.vars[0].var_type, VarType::Binary);
+        assert_eq!(prob.vars[1].var_type, VarType::Binary);
+        assert_eq!(prob.vars[2].var_type, VarType::Continuous);
+        assert!((prob.vars[2].ub - 2.5).abs() < 1e-12);
+        Ok(())
+    }
+}
