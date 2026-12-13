@@ -149,6 +149,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         problem,
         &pre.reduced,
         &pre.map,
+        &pre.binary_conflicts,
         &search_cfg,
         config.debug_solution.as_ref(),
         start,

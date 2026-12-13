@@ -35,7 +35,7 @@ const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
 const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
 const MAX_ROOT_RESTARTS: u32 = 5;
-const MAX_CONFLICT_CLAUSES: usize = 512;
+const MAX_CONFLICT_CLAUSES: usize = 4_096;
 
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
@@ -221,6 +221,7 @@ pub fn run_branch_and_bound(
     orig_problem: &MipProblem,
     reduced: &MipProblem,
     map: &PresolveMap,
+    initial_conflicts: &[(usize, bool, usize, bool)],
     config: &SearchConfig,
     debug_sol: Option<&DebugSolution>,
     start_time: Instant,
@@ -229,6 +230,7 @@ pub fn run_branch_and_bound(
 ) -> SearchOutput {
     let mut cur_reduced = reduced.clone();
     let mut cur_map = map.clone();
+    let mut cur_init_conflicts: Vec<(usize, bool, usize, bool)> = initial_conflicts.to_vec();
     let mut lp_iters = 0u64;
     let mut cuts_applied = 0u64;
     let mut root_lp_s = 0.0_f64;
@@ -1051,6 +1053,7 @@ pub fn run_branch_and_bound(
                         if re_pre.reduced.num_vars() < cur_reduced.num_vars() {
                             cur_map = cur_map.compose(&re_pre.map);
                             cur_reduced = re_pre.reduced;
+                            cur_init_conflicts = re_pre.binary_conflicts;
                             restart_idx += 1;
                             continue;
                         }
@@ -1082,7 +1085,16 @@ pub fn run_branch_and_bound(
     let mut node_ub = root_ub.clone();
     let mut conflict_lb = root_lb.clone();
     let mut conflict_ub = root_ub.clone();
+    let mut farkas_dense = vec![0.0_f64; n];
+    let mut farkas_mark = vec![0u32; n];
+    let mut farkas_idx: Vec<usize> = Vec::new();
+    let mut farkas_stamp = 1u32;
     let mut conflicts = ConflictPool::new(n);
+    for &(c0, v0, c1, v1) in &cur_init_conflicts {
+        if c0 < n && c1 < n && c0 != c1 {
+            conflicts.add_clause(vec![(c0 as u32, v0), (c1 as u32, v1)]);
+        }
+    }
     let mut pseudocosts = Pseudocosts::new(n);
 
     // Initialize B&B tree with root children.
@@ -1324,8 +1336,39 @@ pub fn run_branch_and_bound(
 
         match lp_sol.status {
             LpStatus::Infeasible => {
-                // Fathomed by infeasibility! Learn short conflict clause if pure branching nogood.
-                if node.depth <= 12 && conflicts.len() < MAX_CONFLICT_CLAUSES {
+                // Fathomed by infeasibility! First run Farkas Dual-Ray CDCL conflict analysis
+                // (works at any B&B depth and minimizes clauses algebraically), with path fallback.
+                let mut learned_via_farkas = false;
+                if let Some(ref ray) = lp_sol.farkas_ray {
+                    match learn_farkas_conflict(
+                        reduced,
+                        map,
+                        &lp,
+                        ray,
+                        &mut root_lb,
+                        &mut root_ub,
+                        &node_lb,
+                        &node_ub,
+                        &mut farkas_dense,
+                        &mut farkas_mark,
+                        &mut farkas_idx,
+                        &mut farkas_stamp,
+                        &mut conflicts,
+                        debug_sol,
+                    ) {
+                        FarkasLearnResult::GlobalInfeasible => {
+                            open_nodes.clear();
+                            active_plunge = None;
+                            break;
+                        }
+                        FarkasLearnResult::UnitFixed | FarkasLearnResult::ClauseAdded => {
+                            learned_via_farkas = true;
+                        }
+                        FarkasLearnResult::NoClause => {}
+                    }
+                }
+                if !learned_via_farkas && node.depth <= 12 && conflicts.len() < MAX_CONFLICT_CLAUSES
+                {
                     learn_conflict_from_node(
                         reduced,
                         map,
@@ -2031,12 +2074,15 @@ fn push_children(
     *next_node_id += 1;
 }
 
-/// Global pool of learned binary conflict clauses (nogoods) with per-column incidence lists.
+/// Global pool of learned binary conflict clauses (nogoods) with per-column incidence lists
+/// and VSIDS conflict activity scores.
 struct ConflictPool {
     /// Each clause stores forbidden `(col, forbidden_val)` pairs (at least one must differ).
     clauses: Vec<Vec<(u32, bool)>>,
     seen: BTreeSet<Vec<(u32, bool)>>,
     col_clauses: Vec<Vec<usize>>,
+    activity: Vec<f64>,
+    act_inc: f64,
 }
 
 impl ConflictPool {
@@ -2045,6 +2091,8 @@ impl ConflictPool {
             clauses: Vec::new(),
             seen: BTreeSet::new(),
             col_clauses: vec![Vec::new(); num_cols],
+            activity: vec![0.0; num_cols],
+            act_inc: 1.0,
         }
     }
 
@@ -2052,8 +2100,24 @@ impl ConflictPool {
         self.clauses.len()
     }
 
+    fn bump_literals(&mut self, lits: &[(u32, bool)]) {
+        for &(col, _) in lits {
+            let c = col as usize;
+            if c < self.activity.len() {
+                self.activity[c] += self.act_inc;
+                if self.activity[c] > 1e100 {
+                    for a in &mut self.activity {
+                        *a *= 1e-100;
+                    }
+                    self.act_inc *= 1e-100;
+                }
+            }
+        }
+        self.act_inc *= 1.05;
+    }
+
     fn add_clause(&mut self, mut lits: Vec<(u32, bool)>) -> bool {
-        if self.clauses.len() >= MAX_CONFLICT_CLAUSES || lits.len() < 2 || lits.len() > 10 {
+        if self.clauses.len() >= MAX_CONFLICT_CLAUSES || lits.len() < 2 || lits.len() > 12 {
             return false;
         }
         lits.sort_unstable();
@@ -2061,6 +2125,7 @@ impl ConflictPool {
         if lits.len() < 2 || !self.seen.insert(lits.clone()) {
             return false;
         }
+        self.bump_literals(&lits);
         let cid = self.clauses.len();
         for &(col, _) in &lits {
             self.col_clauses[col as usize].push(cid);
@@ -2396,6 +2461,220 @@ impl FbbtWork {
             }
         }
         true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FarkasLearnResult {
+    NoClause,
+    ClauseAdded,
+    UnitFixed,
+    GlobalInfeasible,
+}
+
+/// Extracts and algebraically minimizes a globally valid binary conflict clause from an LP
+/// Farkas dual ray `y` (`a = y^T A`, `a^T x <= b` globally).
+///
+/// Works at arbitrary B&B depths and is self-verified directly against global `[root_lb, root_ub]`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn learn_farkas_conflict(
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    lp: &LpProblem,
+    ray: &[(usize, f64)],
+    root_lb: &mut [f64],
+    root_ub: &mut [f64],
+    node_lb: &[f64],
+    node_ub: &[f64],
+    dense: &mut [f64],
+    mark: &mut [u32],
+    idx: &mut Vec<usize>,
+    stamp: &mut u32,
+    conflicts: &mut ConflictPool,
+    debug_sol: Option<&DebugSolution>,
+) -> FarkasLearnResult {
+    if ray.is_empty() {
+        return FarkasLearnResult::NoClause;
+    }
+
+    let max_y = ray.iter().map(|&(_, y)| y.abs()).fold(0.0_f64, f64::max);
+    if max_y <= 1e-12 || !max_y.is_finite() {
+        return FarkasLearnResult::NoClause;
+    }
+    let inv_max_y = 1.0 / max_y;
+
+    *stamp = stamp.wrapping_add(1);
+    if *stamp == 0 {
+        mark.fill(0);
+        *stamp = 1;
+    }
+    let cur_stamp = *stamp;
+    idx.clear();
+
+    // Compute exact normalized global RHS `b = sum_{y_r > 0} y_r rhs_r + sum_{y_r < 0} y_r lhs_r`
+    // and sparse row combination `a = y^T A`.
+    let mut b = 0.0_f64;
+    let mut abs_b_sum = 0.0_f64;
+    for &(r, raw_y) in ray {
+        if r >= lp.num_rows {
+            return FarkasLearnResult::NoClause;
+        }
+        let yr = raw_y * inv_max_y;
+        if yr.abs() <= 1e-12 {
+            continue;
+        }
+        let side = if yr > 0.0 {
+            if !lp.row_rhs[r].is_finite() {
+                return FarkasLearnResult::NoClause;
+            }
+            lp.row_rhs[r]
+        } else {
+            if !lp.row_lhs[r].is_finite() {
+                return FarkasLearnResult::NoClause;
+            }
+            lp.row_lhs[r]
+        };
+        let term = yr * side;
+        if !term.is_finite() {
+            return FarkasLearnResult::NoClause;
+        }
+        b += term;
+        abs_b_sum += term.abs();
+
+        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+            let c = lp.row_cols[pos];
+            let v = yr * lp.row_vals[pos];
+            if mark[c] == cur_stamp {
+                dense[c] += v;
+            } else {
+                mark[c] = cur_stamp;
+                dense[c] = v;
+                idx.push(c);
+            }
+        }
+    }
+    if !b.is_finite() || idx.is_empty() {
+        return FarkasLearnResult::NoClause;
+    }
+
+    // Evaluate minimum possible activity over global `[root_lb, root_ub]`, collecting
+    // binary variables fixed in this node that strictly increase `min(a^T x)`.
+    let mut global_min_act = 0.0_f64;
+    let mut abs_act_sum = abs_b_sum;
+    let mut cands: Vec<(usize, bool, f64)> = Vec::new();
+    let mut total_gain = 0.0_f64;
+
+    for &j in idx.iter() {
+        let aj = dense[j];
+        if aj.abs() <= 1e-12 {
+            continue;
+        }
+        if aj > 0.0 {
+            if !root_lb[j].is_finite() {
+                return FarkasLearnResult::NoClause;
+            }
+            let term = aj * root_lb[j];
+            global_min_act += term;
+            abs_act_sum += aj * root_lb[j].abs().max(1.0);
+            if reduced.vars[j].var_type == VarType::Binary
+                && root_lb[j] < 0.5
+                && root_ub[j] > 0.5
+                && node_lb[j] > 0.5
+            {
+                let gain = aj * (1.0 - root_lb[j]);
+                if gain > 1e-12 {
+                    cands.push((j, true, gain));
+                    total_gain += gain;
+                }
+            }
+        } else {
+            if !root_ub[j].is_finite() {
+                return FarkasLearnResult::NoClause;
+            }
+            let term = aj * root_ub[j];
+            global_min_act += term;
+            abs_act_sum += (-aj) * root_ub[j].abs().max(1.0);
+            if reduced.vars[j].var_type == VarType::Binary
+                && root_lb[j] < 0.5
+                && root_ub[j] > 0.5
+                && node_ub[j] < 0.5
+            {
+                let gain = (-aj) * root_ub[j];
+                if gain > 1e-12 {
+                    cands.push((j, false, gain));
+                    total_gain += gain;
+                }
+            }
+        }
+    }
+
+    let tol = 1e-5 * (1.0 + b.abs() + global_min_act.abs() + 1e-3 * abs_act_sum);
+    if global_min_act > b + tol {
+        return FarkasLearnResult::GlobalInfeasible;
+    }
+    if global_min_act + total_gain <= b + tol {
+        return FarkasLearnResult::NoClause;
+    }
+
+    // Minimal conflict set: sort descending by gain and take shortest prefix exceeding `b + tol`.
+    cands.sort_by(|a, b_item| b_item.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b_item.0)));
+    let mut lits: Vec<(u32, bool)> = Vec::new();
+    let mut acc = global_min_act;
+    for (col, val, gain) in cands {
+        lits.push((col as u32, val));
+        acc += gain;
+        if acc > b + tol {
+            break;
+        }
+        if lits.len() >= 12 {
+            return FarkasLearnResult::NoClause;
+        }
+    }
+    if acc <= b + tol || lits.is_empty() {
+        return FarkasLearnResult::NoClause;
+    }
+
+    if lits.len() == 1 {
+        let (col_u32, forbid_val) = lits[0];
+        let c = col_u32 as usize;
+        let orig_c = ColIdx(map.reduced_to_orig[c] as u32);
+        if forbid_val {
+            if root_ub[c] > 0.5 {
+                if let Some(dbg) = debug_sol {
+                    dbg.check_var_bound(orig_c, root_lb[c], 0.0, "farkas_unit_fix_zero");
+                }
+                root_ub[c] = 0.0;
+            }
+        } else if root_lb[c] < 0.5 {
+            if let Some(dbg) = debug_sol {
+                dbg.check_var_bound(orig_c, 1.0, root_ub[c], "farkas_unit_fix_one");
+            }
+            root_lb[c] = 1.0;
+        }
+        conflicts.bump_literals(&lits);
+        return FarkasLearnResult::UnitFixed;
+    }
+
+    if let Some(dbg) = debug_sol {
+        let mut cols = Vec::with_capacity(lits.len());
+        let mut vals = Vec::with_capacity(lits.len());
+        let mut zero_cnt = 0usize;
+        for &(col_u32, forbid_val) in &lits {
+            cols.push(ColIdx(map.reduced_to_orig[col_u32 as usize] as u32));
+            if forbid_val {
+                vals.push(1.0);
+            } else {
+                vals.push(-1.0);
+                zero_cnt += 1;
+            }
+        }
+        let rhs = ((lits.len() - 1) as f64) - (zero_cnt as f64);
+        dbg.check_le_cut(&cols, &vals, rhs, "farkas_conflict_clause");
+    }
+    if conflicts.add_clause(lits) {
+        FarkasLearnResult::ClauseAdded
+    } else {
+        FarkasLearnResult::NoClause
     }
 }
 
@@ -2793,6 +3072,7 @@ fn try_rins_submip(
                 &sub_mip,
                 &sub_pre.reduced,
                 &sub_pre.map,
+                &sub_pre.binary_conflicts,
                 &sub_cfg,
                 None,
                 sub_t0,

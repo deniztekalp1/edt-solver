@@ -195,6 +195,7 @@ pub struct DualSimplexSolver {
     rng_state: u64,
     start_time: Instant,
     config: LpConfig,
+    last_farkas_ray: Option<Vec<(usize, f64)>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -239,6 +240,7 @@ pub fn solve_dual_simplex(
             row_duals: vec![0.0; m],
             reduced_costs: vec![0.0; n],
             basis,
+            farkas_ray: None,
             iters: 0,
         };
     }
@@ -313,6 +315,7 @@ fn solve_zero_row_from_slices(
                         var_status: vec![VarStatus::Zero; n],
                         dse_weights: Some(Vec::new()),
                     },
+                    farkas_ray: None,
                     iters: 0,
                 };
             }
@@ -337,6 +340,7 @@ fn solve_zero_row_from_slices(
                         var_status: vec![VarStatus::Zero; n],
                         dse_weights: Some(Vec::new()),
                     },
+                    farkas_ray: None,
                     iters: 0,
                 };
             }
@@ -376,6 +380,7 @@ fn solve_zero_row_from_slices(
             var_status,
             dse_weights: Some(Vec::new()),
         },
+        farkas_ray: None,
         iters: 0,
     }
 }
@@ -489,6 +494,7 @@ impl DualSimplexSolver {
             rng_state: 1,
             start_time: Instant::now(),
             config: LpConfig::default(),
+            last_farkas_ray: None,
         }
     }
 
@@ -534,6 +540,7 @@ impl DualSimplexSolver {
                 row_duals: vec![0.0; m],
                 reduced_costs: vec![0.0; n],
                 basis,
+                farkas_ray: None,
                 iters: 0,
             };
         }
@@ -551,6 +558,7 @@ impl DualSimplexSolver {
 
         self.start_time = Instant::now();
         self.iters = 0;
+        self.last_farkas_ray = None;
         self.config = config.clone();
         let rng = config.seed ^ 0x9E37_79B9_7F4A_7C15;
         self.rng_state = if rng == 0 { 1 } else { rng };
@@ -872,6 +880,18 @@ impl DualSimplexSolver {
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
                     continue;
+                }
+                // Extract unscaled Farkas dual ray `y_r = (-leaving_sign) * rho[r] * row_scale[r]`.
+                let ray_sign = -leaving_sign;
+                let mut ray: Vec<(usize, f64)> = Vec::with_capacity(self.rho.indices.len());
+                for (&r, &val) in self.rho.indices.iter().zip(self.rho.values.iter()) {
+                    let yr = ray_sign * val * self.scaling.row_scale[r];
+                    if yr.abs() > 1e-12 && yr.is_finite() {
+                        ray.push((r, yr));
+                    }
+                }
+                if !ray.is_empty() {
+                    self.last_farkas_ray = Some(ray);
                 }
                 return PhaseResult::Infeasible;
             };
@@ -1659,6 +1679,11 @@ impl DualSimplexSolver {
             row_duals,
             reduced_costs,
             basis,
+            farkas_ray: if status == LpStatus::Infeasible {
+                self.last_farkas_ray.clone()
+            } else {
+                None
+            },
             iters: self.iters,
         }
     }
@@ -1891,6 +1916,41 @@ mod tests {
         lp_inf.add_row(&[0, 1], &[1.0, 1.0], f64::NEG_INFINITY, 4.0);
         let sol_i = solve_lp(&lp_inf, &LpConfig::default());
         assert_eq!(sol_i.status, LpStatus::Infeasible);
+        assert!(
+            sol_i.farkas_ray.is_some(),
+            "infeasible LP should return Farkas ray"
+        );
+        if let Some(ray) = sol_i.farkas_ray {
+            let mut b = 0.0_f64;
+            let mut a = vec![0.0_f64; lp_inf.num_cols];
+            for (r, yr) in ray {
+                b += if yr > 0.0 {
+                    yr * lp_inf.row_rhs[r]
+                } else {
+                    yr * lp_inf.row_lhs[r]
+                };
+                for pos in lp_inf.row_starts[r]..lp_inf.row_starts[r + 1] {
+                    a[lp_inf.row_cols[pos]] += yr * lp_inf.row_vals[pos];
+                }
+            }
+            let min_act: f64 = a
+                .iter()
+                .enumerate()
+                .map(|(j, &aj)| {
+                    if aj > 0.0 {
+                        aj * lp_inf.col_lb[j]
+                    } else if aj < 0.0 {
+                        aj * lp_inf.col_ub[j]
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            assert!(
+                min_act > b + 1e-6,
+                "Farkas ray must certify infeasibility: min_act={min_act} <= b={b}"
+            );
+        }
     }
 
     #[test]

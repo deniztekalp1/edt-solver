@@ -18,8 +18,9 @@ const FEAS_TOL: f64 = 1e-6;
 const INT_ROUND_TOL: f64 = 1e-7;
 const MAX_FINITE_BOUND: f64 = 1e14;
 const MAX_PRESOLVE_ROUNDS: usize = 16;
-const MAX_PROBE_VARS: usize = 120;
-const MAX_PROBE_ROW_POPS: usize = 40_000;
+const MAX_PROBE_VARS: usize = 256;
+const MAX_PROBE_ROW_POPS: usize = 80_000;
+const MAX_PROBING_CONFLICTS: usize = 4_000;
 
 /// Result status of presolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +131,9 @@ pub struct PresolveOutput {
     pub orig_lb: Vec<f64>,
     /// Tightened original-space upper bounds.
     pub orig_ub: Vec<f64>,
+    /// Globally valid 2-literal binary conflicts `(c0, v0, c1, v1)` (in reduced variable indices)
+    /// meaning `!(x[c0] == v0 && x[c1] == v1)`, extracted during root binary probing.
+    pub binary_conflicts: Vec<(usize, bool, usize, bool)>,
 }
 
 /// Runs sound presolve reductions on `problem`.
@@ -174,6 +178,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
     let mut new_obj_offset = problem.obj_offset;
     let mut substituted = vec![false; n];
     let mut substitutions: Vec<AffineSub> = Vec::new();
+    let mut orig_conflicts: Vec<(usize, bool, usize, bool)> = Vec::new();
     let mut probing_done = false;
 
     // Iterative FBBT + redundant row elimination + binary coefficient tightening + dual locking.
@@ -455,6 +460,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
                 &substituted,
                 &mut lb,
                 &mut ub,
+                &mut orig_conflicts,
                 debug_sol,
                 &mut stats,
             ) {
@@ -603,10 +609,28 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
                 fixed_solution: Some(orig_vals),
                 orig_lb: lb,
                 orig_ub: ub,
+                binary_conflicts: Vec::new(),
             };
         }
         return infeasible_output(problem, lb, ub, stats);
     }
+
+    // Remap surviving unfixed binary probing conflicts to reduced variable indices.
+    let mut binary_conflicts: Vec<(usize, bool, usize, bool)> = Vec::new();
+    for (c0, v0, c1, v1) in orig_conflicts {
+        if let (Some(r0), Some(r1)) = (orig_to_reduced[c0], orig_to_reduced[c1])
+            && r0 != r1
+        {
+            let pair = if r0 < r1 {
+                (r0, v0, r1, v1)
+            } else {
+                (r1, v1, r0, v0)
+            };
+            binary_conflicts.push(pair);
+        }
+    }
+    binary_conflicts.sort_unstable();
+    binary_conflicts.dedup();
 
     PresolveOutput {
         status: PresolveStatus::Reduced,
@@ -616,6 +640,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
         fixed_solution: None,
         orig_lb: lb,
         orig_ub: ub,
+        binary_conflicts,
     }
 }
 
@@ -1108,6 +1133,7 @@ fn run_binary_probing(
     substituted: &[bool],
     lb: &mut [f64],
     ub: &mut [f64],
+    orig_conflicts: &mut Vec<(usize, bool, usize, bool)>,
     debug_sol: Option<&DebugSolution>,
     stats: &mut PresolveStats,
 ) -> ProbeResult {
@@ -1274,8 +1300,73 @@ fn run_binary_probing(
             continue;
         }
 
-        // Both branches feasible: intersect bounds tightened in BOTH branch 0 and branch 1.
+        // Both branches feasible: extract 2-literal binary implications and intersect common bounds.
         // `touched_mark[col] == stamp` currently marks all columns tightened in branch 1.
+        if orig_conflicts.len() < MAX_PROBING_CONFLICTS {
+            for &(col, l0, u0) in &b0_bounds {
+                if col == j
+                    || problem.vars[col].var_type != VarType::Binary
+                    || orig_conflicts.len() >= MAX_PROBING_CONFLICTS
+                {
+                    continue;
+                }
+                if u0 < 0.5 && l0 < 0.5 {
+                    // x_j = 0 => x_col = 0  <=>  !(x_j = 0 && x_col = 1)
+                    if let Some(dbg) = debug_sol {
+                        dbg.check_le_cut(
+                            &[ColIdx(j as u32), ColIdx(col as u32)],
+                            &[-1.0, 1.0],
+                            0.0,
+                            "presolve_probe_impl_00",
+                        );
+                    }
+                    orig_conflicts.push((j, false, col, true));
+                } else if l0 > 0.5 && u0 > 0.5 {
+                    // x_j = 0 => x_col = 1  <=>  !(x_j = 0 && x_col = 0)
+                    if let Some(dbg) = debug_sol {
+                        dbg.check_le_cut(
+                            &[ColIdx(j as u32), ColIdx(col as u32)],
+                            &[-1.0, -1.0],
+                            -1.0,
+                            "presolve_probe_impl_01",
+                        );
+                    }
+                    orig_conflicts.push((j, false, col, false));
+                }
+            }
+            for &(col, _, _) in &undo1 {
+                if col == j
+                    || problem.vars[col].var_type != VarType::Binary
+                    || orig_conflicts.len() >= MAX_PROBING_CONFLICTS
+                {
+                    continue;
+                }
+                if ub[col] < 0.5 && lb[col] < 0.5 {
+                    // x_j = 1 => x_col = 0  <=>  !(x_j = 1 && x_col = 1)
+                    if let Some(dbg) = debug_sol {
+                        dbg.check_le_cut(
+                            &[ColIdx(j as u32), ColIdx(col as u32)],
+                            &[1.0, 1.0],
+                            1.0,
+                            "presolve_probe_impl_10",
+                        );
+                    }
+                    orig_conflicts.push((j, true, col, true));
+                } else if lb[col] > 0.5 && ub[col] > 0.5 {
+                    // x_j = 1 => x_col = 1  <=>  !(x_j = 1 && x_col = 0)
+                    if let Some(dbg) = debug_sol {
+                        dbg.check_le_cut(
+                            &[ColIdx(j as u32), ColIdx(col as u32)],
+                            &[1.0, -1.0],
+                            0.0,
+                            "presolve_probe_impl_11",
+                        );
+                    }
+                    orig_conflicts.push((j, true, col, false));
+                }
+            }
+        }
+
         let mut common_updates: Vec<(usize, f64, f64)> = Vec::new();
         for &(col, l0, u0) in &b0_bounds {
             if col == j || touched_mark[col] != stamp {
@@ -1581,6 +1672,7 @@ fn infeasible_output(
         fixed_solution: None,
         orig_lb,
         orig_ub,
+        binary_conflicts: Vec::new(),
     }
 }
 

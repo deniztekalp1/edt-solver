@@ -153,6 +153,10 @@ pub struct LpSolution {
     pub reduced_costs: Vec<f64>,
     /// Final basis (suitable for warm-starting child nodes or cut rounds).
     pub basis: Basis,
+    /// Optional exact Farkas infeasibility proof ray `y` (sparse unscaled `(row_idx, y_r)`)
+    /// when `status == LpStatus::Infeasible` from Dual Phase II:
+    /// satisfies `y^T A x <= sum_{y_r > 0} y_r rhs_r + sum_{y_r < 0} y_r lhs_r` globally.
+    pub farkas_ray: Option<Vec<(usize, f64)>>,
     /// Total simplex iterations performed (Phase I + Phase II).
     pub iters: u64,
 }
