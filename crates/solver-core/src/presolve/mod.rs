@@ -141,7 +141,6 @@ pub struct PresolveOutput {
 #[allow(clippy::too_many_lines)]
 pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> PresolveOutput {
     let n = problem.num_vars();
-    let m = problem.num_rows();
     let mut stats = PresolveStats::default();
 
     let mut lb = vec![0.0_f64; n];
@@ -180,14 +179,16 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
     let mut substitutions: Vec<AffineSub> = Vec::new();
     let mut orig_conflicts: Vec<(usize, bool, usize, bool)> = Vec::new();
     let mut probing_done = false;
+    let mut gf2_done = false;
 
     // Iterative FBBT + redundant row elimination + binary coefficient tightening + dual locking.
     for round in 0..MAX_PRESOLVE_ROUNDS {
         stats.rounds = round + 1;
         let mut changed = false;
+        let cur_m = active_rows.len();
 
         // Pass A: FBBT and redundancy/infeasibility checks over active rows.
-        for i in 0..m {
+        for i in 0..cur_m {
             if !active_rows[i] {
                 continue;
             }
@@ -447,7 +448,29 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             }
         }
 
-        // Pass F: Budgeted deterministic binary probing once cheaper passes converge.
+        // Pass F: Unbounded GF(2) XOR/Parity Gauss-Jordan RREF over integer equality rows.
+        if !changed && !gf2_done {
+            gf2_done = true;
+            match run_gf2_parity_presolve(
+                problem,
+                &mut active_rows,
+                &mut row_lhs,
+                &mut row_rhs,
+                &mut row_cols,
+                &mut row_vals,
+                &substituted,
+                &mut lb,
+                &mut ub,
+                debug_sol,
+                &mut stats,
+            ) {
+                Gf2Result::Infeasible => return infeasible_output(problem, lb, ub, stats),
+                Gf2Result::Changed => changed = true,
+                Gf2Result::Unchanged => {}
+            }
+        }
+
+        // Pass G: Budgeted deterministic binary probing once cheaper passes converge.
         if !changed && !probing_done {
             probing_done = true;
             match run_binary_probing(
@@ -510,7 +533,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
 
     // Substitute fixed variables out of remaining active rows.
     let mut reduced_rows: Vec<ConstraintRow> = Vec::new();
-    for i in 0..m {
+    for i in 0..active_rows.len() {
         if !active_rows[i] {
             continue;
         }
@@ -551,7 +574,13 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             (true, true) if (new_rhs - new_lhs).abs() <= 1e-12 => RowSense::Eq,
             (false, true) => RowSense::Le,
             (true, false) => RowSense::Ge,
-            (true, true) => problem.rows[i].sense,
+            (true, true) => {
+                if i < problem.rows.len() {
+                    problem.rows[i].sense
+                } else {
+                    RowSense::Le
+                }
+            }
             (false, false) => RowSense::Free,
         };
         if sense == RowSense::Free {
@@ -559,8 +588,13 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             continue;
         }
 
+        let name = if i < problem.rows.len() {
+            problem.rows[i].name.clone()
+        } else {
+            format!("gf2_{i}")
+        };
         reduced_rows.push(ConstraintRow {
-            name: problem.rows[i].name.clone(),
+            name,
             sense,
             lhs: new_lhs,
             rhs: new_rhs,
@@ -1106,6 +1140,332 @@ fn substitute_two_var_equalities(
         SubResult::Changed
     } else {
         SubResult::Unchanged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gf2Result {
+    Unchanged,
+    Changed,
+    Infeasible,
+}
+
+/// Unbounded GF(2) XOR/Parity presolve over pure-integer equality rows `sum a_j x_j = b`.
+///
+/// Variables with even integer coefficients drop out identically mod 2, leaving an exact
+/// linear system over GF(2). Gauss-Jordan RREF discovers:
+/// - Weight-0 odd rows (`0 = 1 mod 2`) -> global infeasibility.
+/// - Weight-1 rows (`x_j = p mod 2`) -> exact binary variable fixing or integer bound parity tightening.
+/// - Weight-2 binary rows (`x_i ^ x_j = p`) -> exact 2-variable equalities (`x_i = x_j` or `x_i + x_j = 1`)
+///   subsequently eliminated by `substitute_two_var_equalities`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_gf2_parity_presolve(
+    problem: &MipProblem,
+    active_rows: &mut Vec<bool>,
+    row_lhs: &mut Vec<f64>,
+    row_rhs: &mut Vec<f64>,
+    row_cols: &mut Vec<Vec<usize>>,
+    row_vals: &mut Vec<Vec<f64>>,
+    substituted: &[bool],
+    lb: &mut [f64],
+    ub: &mut [f64],
+    debug_sol: Option<&DebugSolution>,
+    stats: &mut PresolveStats,
+) -> Gf2Result {
+    const MAX_GF2_COLS: usize = 4_096;
+    const MAX_GF2_ROWS: usize = 4_096;
+    const MAX_NEW_EQ_ROWS: usize = 256;
+
+    let n = problem.num_vars();
+    let cur_m = active_rows.len();
+    if n == 0 || cur_m == 0 {
+        return Gf2Result::Unchanged;
+    }
+
+    // Step 1: Extract all exact pure-integer equality rows and collect odd-coeff columns.
+    let mut parsed_rows: Vec<(Vec<usize>, bool)> = Vec::new();
+    let mut col_to_gf2: Vec<Option<usize>> = vec![None; n];
+    let mut gf2_to_col: Vec<usize> = Vec::new();
+
+    for i in 0..cur_m {
+        if !active_rows[i] {
+            continue;
+        }
+        if !row_lhs[i].is_finite()
+            || !row_rhs[i].is_finite()
+            || (row_rhs[i] - row_lhs[i]).abs() > 1e-9
+        {
+            continue;
+        }
+        let b = row_rhs[i];
+        if b.abs() > 1e12 || (b - b.round()).abs() > 1e-9 {
+            continue;
+        }
+        let mut rhs_odd = ((b.round() as i64) & 1) != 0;
+        let mut odd_cols: Vec<usize> = Vec::new();
+        let mut valid = true;
+
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() <= 1e-12 {
+                continue;
+            }
+            if substituted[j] || a.abs() > 1e12 || (a - a.round()).abs() > 1e-9 {
+                valid = false;
+                break;
+            }
+            let is_fixed = lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= 1e-9;
+            let is_int_var = matches!(problem.vars[j].var_type, VarType::Binary | VarType::Integer);
+            if !is_int_var && !is_fixed {
+                valid = false;
+                break;
+            }
+            let ai = a.round() as i64;
+            if (ai & 1) == 0 {
+                // Even integer coefficient on an integer variable vanishes mod 2.
+                if !is_int_var {
+                    let fv = f64::midpoint(lb[j], ub[j]);
+                    if (fv - fv.round()).abs() > 1e-9 {
+                        valid = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if is_fixed {
+                let fv = f64::midpoint(lb[j], ub[j]);
+                if fv.abs() > 1e12 || (fv - fv.round()).abs() > 1e-9 {
+                    valid = false;
+                    break;
+                }
+                if ((fv.round() as i64) & 1) != 0 {
+                    rhs_odd = !rhs_odd;
+                }
+                continue;
+            }
+            odd_cols.push(j);
+        }
+
+        if !valid {
+            continue;
+        }
+        if odd_cols.is_empty() {
+            if rhs_odd {
+                return Gf2Result::Infeasible;
+            }
+            continue;
+        }
+
+        // Deduplicate odd columns mod 2 (in case any duplicate entries exist).
+        odd_cols.sort_unstable();
+        let mut dedup_odd: Vec<usize> = Vec::with_capacity(odd_cols.len());
+        let mut k = 0usize;
+        while k < odd_cols.len() {
+            let mut cnt = 1usize;
+            while k + cnt < odd_cols.len() && odd_cols[k + cnt] == odd_cols[k] {
+                cnt += 1;
+            }
+            if (cnt & 1) == 1 {
+                dedup_odd.push(odd_cols[k]);
+            }
+            k += cnt;
+        }
+        if dedup_odd.is_empty() {
+            if rhs_odd {
+                return Gf2Result::Infeasible;
+            }
+            continue;
+        }
+
+        for &c in &dedup_odd {
+            if col_to_gf2[c].is_none() {
+                if gf2_to_col.len() >= MAX_GF2_COLS {
+                    return Gf2Result::Unchanged;
+                }
+                col_to_gf2[c] = Some(gf2_to_col.len());
+                gf2_to_col.push(c);
+            }
+        }
+        parsed_rows.push((dedup_odd, rhs_odd));
+        if parsed_rows.len() >= MAX_GF2_ROWS {
+            break;
+        }
+    }
+
+    if parsed_rows.len() < 2 || gf2_to_col.is_empty() {
+        return Gf2Result::Unchanged;
+    }
+
+    // Step 2: Pack rows into a GF(2) bit-matrix and run exact Gauss-Jordan RREF.
+    let num_rows = parsed_rows.len();
+    let num_cols = gf2_to_col.len();
+    let words = num_cols.div_ceil(64);
+    let mut mat: Vec<Vec<u64>> = vec![vec![0u64; words]; num_rows];
+    let mut rhs_bits: Vec<bool> = Vec::with_capacity(num_rows);
+
+    for (r, (cols, rhs_odd)) in parsed_rows.iter().enumerate() {
+        for &c in cols {
+            if let Some(gc) = col_to_gf2[c] {
+                mat[r][gc >> 6] ^= 1u64 << (gc & 63);
+            }
+        }
+        rhs_bits.push(*rhs_odd);
+    }
+
+    let mut pivot_row = 0usize;
+    for col in 0..num_cols {
+        if pivot_row >= num_rows {
+            break;
+        }
+        let w = col >> 6;
+        let mask = 1u64 << (col & 63);
+        let Some(found) = (pivot_row..num_rows).find(|&r| (mat[r][w] & mask) != 0) else {
+            continue;
+        };
+        if found != pivot_row {
+            mat.swap(found, pivot_row);
+            rhs_bits.swap(found, pivot_row);
+        }
+        let piv_rhs = rhs_bits[pivot_row];
+        let piv_vec = mat[pivot_row].clone();
+        for r in 0..num_rows {
+            if r != pivot_row && (mat[r][w] & mask) != 0 {
+                for (dst, &src) in mat[r].iter_mut().zip(piv_vec.iter()) {
+                    *dst ^= src;
+                }
+                rhs_bits[r] ^= piv_rhs;
+            }
+        }
+        pivot_row += 1;
+    }
+
+    // Step 3: Extract contradictions, weight-1 fixings, and weight-2 binary equalities.
+    let mut changed = false;
+    let mut added_eqs = 0usize;
+
+    for r in 0..num_rows {
+        let mut set_bits: [usize; 3] = [0; 3];
+        let mut cnt = 0usize;
+        for (w_idx, &word) in mat[r].iter().enumerate() {
+            let mut rem = word;
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                if cnt < 3 {
+                    set_bits[cnt] = (w_idx << 6) + tz;
+                }
+                cnt += 1;
+                rem &= rem - 1;
+                if cnt > 2 {
+                    break;
+                }
+            }
+            if cnt > 2 {
+                break;
+            }
+        }
+
+        if cnt == 0 {
+            if rhs_bits[r] {
+                return Gf2Result::Infeasible;
+            }
+            continue;
+        }
+
+        if cnt == 1 {
+            let c = gf2_to_col[set_bits[0]];
+            let need_odd = rhs_bits[r];
+            let is_bin = problem.vars[c].var_type == VarType::Binary
+                && lb[c] >= -1e-9
+                && ub[c] <= 1.0 + 1e-9;
+            if is_bin {
+                let val = if need_odd { 1.0 } else { 0.0 };
+                let nl = lb[c].max(val);
+                let nu = ub[c].min(val);
+                if nl > nu + BOUND_TOL {
+                    return Gf2Result::Infeasible;
+                }
+                if nl > lb[c] + 1e-7 || nu < ub[c] - 1e-7 {
+                    if let Some(dbg) = debug_sol {
+                        dbg.check_var_bound(ColIdx(c as u32), nl, nu, "presolve_gf2_fix");
+                    }
+                    lb[c] = nl;
+                    ub[c] = nu;
+                    stats.bounds_tightened += 1;
+                    changed = true;
+                }
+            } else {
+                let mut nl = lb[c];
+                let mut nu = ub[c];
+                if nl.is_finite() && (((nl.round() as i64) & 1) != 0) != need_odd {
+                    nl += 1.0;
+                }
+                if nu.is_finite() && (((nu.round() as i64) & 1) != 0) != need_odd {
+                    nu -= 1.0;
+                }
+                if nl > nu + BOUND_TOL {
+                    return Gf2Result::Infeasible;
+                }
+                if nl > lb[c] + 1e-7 || nu < ub[c] - 1e-7 {
+                    if let Some(dbg) = debug_sol {
+                        dbg.check_var_bound(ColIdx(c as u32), nl, nu, "presolve_gf2_parity_bound");
+                    }
+                    lb[c] = nl;
+                    ub[c] = nu;
+                    stats.bounds_tightened += 1;
+                    changed = true;
+                }
+            }
+            continue;
+        }
+
+        if cnt == 2 && added_eqs < MAX_NEW_EQ_ROWS {
+            let c0 = gf2_to_col[set_bits[0]];
+            let c1 = gf2_to_col[set_bits[1]];
+            let both_bin = problem.vars[c0].var_type == VarType::Binary
+                && problem.vars[c1].var_type == VarType::Binary
+                && lb[c0] >= -1e-9
+                && ub[c0] <= 1.0 + 1e-9
+                && lb[c1] >= -1e-9
+                && ub[c1] <= 1.0 + 1e-9
+                && (ub[c0] - lb[c0]) > 0.5
+                && (ub[c1] - lb[c1]) > 0.5;
+            if !both_bin {
+                continue;
+            }
+            let (v1, rhs) = if rhs_bits[r] {
+                // x_c0 ^ x_c1 = 1  <=>  x_c0 + x_c1 = 1
+                (1.0, 1.0)
+            } else {
+                // x_c0 ^ x_c1 = 0  <=>  x_c0 - x_c1 = 0
+                (-1.0, 0.0)
+            };
+            if let Some(dbg) = debug_sol {
+                dbg.check_le_cut(
+                    &[ColIdx(c0 as u32), ColIdx(c1 as u32)],
+                    &[1.0, v1],
+                    rhs,
+                    "presolve_gf2_eq_le",
+                );
+                dbg.check_le_cut(
+                    &[ColIdx(c0 as u32), ColIdx(c1 as u32)],
+                    &[-1.0, -v1],
+                    -rhs,
+                    "presolve_gf2_eq_ge",
+                );
+            }
+            active_rows.push(true);
+            row_lhs.push(rhs);
+            row_rhs.push(rhs);
+            row_cols.push(vec![c0, c1]);
+            row_vals.push(vec![1.0, v1]);
+            added_eqs += 1;
+            changed = true;
+        }
+    }
+
+    if changed {
+        Gf2Result::Changed
+    } else {
+        Gf2Result::Unchanged
     }
 }
 
@@ -1853,5 +2213,103 @@ mod tests {
         assert!((sol[1] - 0.0).abs() < 1e-9);
         assert!((sol[2] - 1.0).abs() < 1e-9);
         assert!((prob.eval_obj(&sol) - (-1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gf2_xor_parity_presolve_solves_and_refutes_soundly() {
+        // 3 binary vars x0, x1, x2 + 3 integer slacks k0, k1, k2 with XOR equations:
+        //   x0 + x1 - 2 k0 = 1
+        //   x1 + x2 - 2 k1 = 1
+        //   x0 + x1 + x2 - 2 k2 = 1
+        // Unique binary solution: x0=0, x1=1, x2=0 -> k0=0, k1=0, k2=0.
+        let mut vars = Vec::new();
+        for i in 0..3 {
+            vars.push(Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            });
+        }
+        for i in 0..3 {
+            vars.push(Variable {
+                name: format!("k{i}"),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 5.0,
+                obj: 0.0,
+            });
+        }
+        let rows = vec![
+            ConstraintRow {
+                name: "xor0".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(3)],
+                vals: vec![1.0, 1.0, -2.0],
+            },
+            ConstraintRow {
+                name: "xor1".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(1), ColIdx(2), ColIdx(4)],
+                vals: vec![1.0, 1.0, -2.0],
+            },
+            ConstraintRow {
+                name: "xor2".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(5)],
+                vals: vec![1.0, 1.0, 1.0, -2.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "gf2_sat".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars.clone(),
+            rows.clone(),
+        );
+        let dbg = DebugSolution::new(vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0], 1e-6);
+        let out = presolve_mip(&prob, Some(&dbg));
+        assert_eq!(out.status, PresolveStatus::Solved);
+        let sol = out.fixed_solution.unwrap_or_default();
+        assert!((sol[0] - 0.0).abs() < 1e-9);
+        assert!((sol[1] - 1.0).abs() < 1e-9);
+        assert!((sol[2] - 0.0).abs() < 1e-9);
+
+        // Now add x0 + x2 - 2 k3 = 1 -> inconsistent mod 2!
+        let mut vars_inf = vars;
+        vars_inf.push(Variable {
+            name: "k3".to_string(),
+            var_type: VarType::Integer,
+            lb: 0.0,
+            ub: 5.0,
+            obj: 0.0,
+        });
+        let mut rows_inf = rows;
+        rows_inf.push(ConstraintRow {
+            name: "xor3".to_string(),
+            sense: RowSense::Eq,
+            lhs: 1.0,
+            rhs: 1.0,
+            cols: vec![ColIdx(0), ColIdx(2), ColIdx(6)],
+            vals: vec![1.0, 1.0, -2.0],
+        });
+        let prob_inf = MipProblem::new(
+            "gf2_unsat".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars_inf,
+            rows_inf,
+        );
+        let out_inf = presolve_mip(&prob_inf, None);
+        assert_eq!(out_inf.status, PresolveStatus::Infeasible);
     }
 }
