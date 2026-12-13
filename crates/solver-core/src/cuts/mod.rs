@@ -119,17 +119,8 @@ pub fn run_root_cut_loop(
     // Precompute which original rows have all-integer coefficients on integer variables.
     let row_is_int_slack = detect_integer_slack_rows(lp, &is_int);
 
-    // Precompute simple VUBs `y <= u * z + c` for continuous variables to power c-MIR aggregation.
+    // Precompute simple VUBs `y <= u * z + c` for continuous/general-int variables to power c-MIR and Flow-Cover cuts.
     let vubs = detect_vubs(reduced, lp);
-
-    // Identify original equality rows for Marchand-Wolsey multi-row flow aggregation.
-    let is_eq_row: Vec<bool> = (0..orig_num_rows)
-        .map(|r| {
-            lp.row_lhs[r].is_finite()
-                && lp.row_rhs[r].is_finite()
-                && (lp.row_rhs[r] - lp.row_lhs[r]).abs() <= 1e-9
-        })
-        .collect();
 
     let mut cur_primal = initial_primal.to_vec();
     let mut prev_obj = eval_min_obj(lp, &cur_primal);
@@ -152,20 +143,63 @@ pub fn run_root_cut_loop(
         }
 
         let mut pool: Vec<Cut> = Vec::new();
+        let check_pool_slice = |slice: &[Cut], label: &str| {
+            if let Some(dbg) = debug_sol {
+                for cut in slice {
+                    let orig_cols: Vec<ColIdx> = cut
+                        .cols
+                        .iter()
+                        .map(|&c| ColIdx(map.reduced_to_orig[c] as u32))
+                        .collect();
+                    dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, label);
+                }
+            }
+        };
 
         // 1. Separate VUB-substituted c-MIR cuts (single-row + Marchand-Wolsey multi-row aggregation).
+        let mark = pool.len();
         separate_cmir_cuts(
             lp,
             &cur_primal,
             &is_int,
             &vubs,
-            &is_eq_row,
             orig_num_rows,
             max_cut_nnz,
             &mut pool,
         );
+        check_pool_slice(&pool[mark..], "root_cut_cmir");
 
-        // 2. Separate Lifted Minimal Knapsack Cover cuts on original rows.
+        // 2. Separate Generalized Lifted Flow-Cover cuts on fixed-charge flow rows.
+        if pool.len() < 40 {
+            let mark = pool.len();
+            separate_flow_cover_cuts(
+                lp,
+                &cur_primal,
+                &is_int,
+                &vubs,
+                orig_num_rows,
+                max_cut_nnz,
+                &mut pool,
+            );
+            check_pool_slice(&pool[mark..], "root_cut_flow_cover");
+        }
+
+        // 3. Separate Binary Clique cuts from conflict/knapsack graph (first 2 rounds on medium models).
+        if round < 2 && orig_num_rows <= 600 {
+            let mark = pool.len();
+            separate_clique_cuts(
+                lp,
+                &cur_primal,
+                &is_bin,
+                orig_num_rows,
+                max_cut_nnz,
+                &mut pool,
+            );
+            check_pool_slice(&pool[mark..], "root_cut_clique");
+        }
+
+        // 4. Separate Lifted Minimal Knapsack Cover cuts on original rows.
+        let mark = pool.len();
         separate_knapsack_cover_cuts(
             lp,
             &cur_primal,
@@ -174,8 +208,10 @@ pub fn run_root_cut_loop(
             max_cut_nnz,
             &mut pool,
         );
+        check_pool_slice(&pool[mark..], "root_cut_knapsack_cover");
 
-        // 3. Separate Zero-Half ({0, 1/2}-CG) cuts on pure-integer rows (1-row, 2-row, and GF(2)).
+        // 5. Separate Zero-Half ({0, 1/2}-CG) cuts on pure-integer rows (1-row, 2-row, and GF(2)).
+        let mark = pool.len();
         separate_zero_half_cuts(
             lp,
             &cur_primal,
@@ -185,9 +221,11 @@ pub fn run_root_cut_loop(
             max_cut_nnz,
             &mut pool,
         );
+        check_pool_slice(&pool[mark..], "root_cut_zero_half");
 
-        // 4. Separate GMI cuts from optimal simplex tableau (skip if time is nearly up).
+        // 6. Separate GMI cuts from optimal simplex tableau (skip if time is nearly up).
         if t0.elapsed().as_secs_f64() < cut_cfg.time_budget_s * 0.85 {
+            let mark = pool.len();
             separate_gmi_cuts(
                 lp,
                 basis,
@@ -198,6 +236,7 @@ pub fn run_root_cut_loop(
                 max_cut_nnz,
                 &mut pool,
             );
+            check_pool_slice(&pool[mark..], "root_cut_gmi");
         }
 
         if pool.is_empty() {
@@ -641,20 +680,41 @@ fn separate_gmi_cuts(
     }
 }
 
+/// Nonnegative VUB slack substitution `s_vub = coeff * x[bin_col] + const_ub - x[cont_col] >= 0`
+/// carrying negative coefficient `s_coeff < 0` in the aggregated inequality before c-MIR rounding.
+#[derive(Debug, Clone, Copy)]
+struct VubSlackTerm {
+    cont_col: usize,
+    bin_col: usize,
+    coeff: f64,
+    const_ub: f64,
+    s_coeff: f64,
+}
+
 /// Separates VUB-substituted c-MIR cuts from original constraint rows and
-/// Marchand-Wolsey multi-row aggregations (eliminating positive-flow continuous variables).
+/// Marchand-Wolsey multi-row aggregations (over both equalities and tight inequalities,
+/// substituting exact VUB slacks for both `a < 0` and `a > 0` continuous variables).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn separate_cmir_cuts(
     lp: &LpProblem,
     primal: &[f64],
     is_int: &[bool],
     vubs: &[Option<VubInfo>],
-    is_eq_row: &[bool],
     orig_num_rows: usize,
     max_cut_nnz: usize,
     out: &mut Vec<Cut>,
 ) {
     let n = lp.num_cols;
+    // Precompute LP row activities for O(1) slack checks during tight-inequality aggregation.
+    let mut row_act = vec![0.0_f64; orig_num_rows];
+    for (r, act_slot) in row_act.iter_mut().enumerate() {
+        let mut s = 0.0_f64;
+        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+            s += lp.row_vals[pos] * primal[lp.row_cols[pos]];
+        }
+        *act_slot = s;
+    }
+
     let mut base_dense = vec![0.0_f64; n];
     let mut base_mark = vec![0u32; n];
     let mut base_idx: Vec<usize> = Vec::new();
@@ -664,6 +724,7 @@ fn separate_cmir_cuts(
     let mut agg_mark = vec![0u32; n];
     let mut agg_idx: Vec<usize> = Vec::new();
     let mut agg_stamp = 1u32;
+    let mut vub_slacks: Vec<VubSlackTerm> = Vec::new();
 
     let mut cut_dense = vec![0.0_f64; n];
     let mut cut_mark = vec![0u32; n];
@@ -681,6 +742,10 @@ fn separate_cmir_cuts(
             continue;
         }
 
+        let is_eq = lp.row_lhs[r].is_finite()
+            && lp.row_rhs[r].is_finite()
+            && (lp.row_rhs[r] - lp.row_lhs[r]).abs() <= 1e-9;
+
         let mut sides: [(f64, f64); 2] = [(0.0, 0.0); 2];
         let mut num_sides = 0usize;
         if lp.row_rhs[r].is_finite() {
@@ -693,10 +758,7 @@ fn separate_cmir_cuts(
         }
 
         for &(row_sign, init_rhs) in &sides[..num_sides] {
-            let mut act = 0.0_f64;
-            for pos in start..end {
-                act += row_sign * lp.row_vals[pos] * primal[lp.row_cols[pos]];
-            }
+            let act = row_sign * row_act[r];
             if init_rhs - act > 1e-2 * (1.0 + init_rhs.abs()) {
                 continue;
             }
@@ -726,19 +788,24 @@ fn separate_cmir_cuts(
             }
             used_rows[r] = used_stamp;
 
-            let max_agg_steps = if is_eq_row[r] { 12 } else { 3 };
+            let max_agg_steps = if is_eq { 12 } else { 5 };
 
             for agg_step in 0..max_agg_steps {
                 let mut best_step_cut: Option<Cut> = None;
-                for vub_mode in 0..2u8 {
+                // Mode 0: baseline a<0 VUB sub (closer to VUB than LB)
+                // Mode 1: baseline a<0 VUB sub (all a<0)
+                // Mode 2: exact nonnegative VUB-slack substitution for BOTH a<0 and a>0
+                for vub_mode in 0..3u8 {
                     agg_stamp = agg_stamp.wrapping_add(1);
                     if agg_stamp == 0 {
                         agg_mark.fill(0);
                         agg_stamp = 1;
                     }
                     agg_idx.clear();
+                    vub_slacks.clear();
                     let mut agg_rhs = cur_rhs;
                     let mut any_vub_diff = false;
+                    let mut any_pos_vub = false;
 
                     for &c in &base_idx {
                         let a = base_dense[c];
@@ -746,7 +813,6 @@ fn separate_cmir_cuts(
                             continue;
                         }
                         if !is_int[c]
-                            && a < -1e-9
                             && let Some(vub) = vubs[c]
                         {
                             let vub_slack =
@@ -756,14 +822,24 @@ fn separate_cmir_cuts(
                             } else {
                                 f64::INFINITY
                             };
-                            let should_sub = if vub_mode == 0 {
-                                vub_slack <= lb_slack + 1e-6
-                            } else {
-                                true
-                            };
-                            if !should_sub {
-                                any_vub_diff = true;
+                            if a > 1e-9 && vub_slack + 1e-6 < lb_slack {
+                                any_pos_vub = true;
                             }
+                            let should_sub = if a < -1e-9 {
+                                if vub_mode == 0 {
+                                    let sub = vub_slack <= lb_slack + 1e-6;
+                                    if !sub {
+                                        any_vub_diff = true;
+                                    }
+                                    sub
+                                } else {
+                                    true
+                                }
+                            } else if a > 1e-9 && vub_mode == 2 {
+                                vub_slack + 1e-6 < lb_slack
+                            } else {
+                                false
+                            };
                             if should_sub {
                                 agg_rhs -= a * vub.const_ub;
                                 add_dense_entry(
@@ -774,6 +850,15 @@ fn separate_cmir_cuts(
                                     agg_stamp,
                                     &mut agg_idx,
                                 );
+                                if a > 1e-9 {
+                                    vub_slacks.push(VubSlackTerm {
+                                        cont_col: c,
+                                        bin_col: vub.bin_col,
+                                        coeff: vub.coeff,
+                                        const_ub: vub.const_ub,
+                                        s_coeff: -a,
+                                    });
+                                }
                                 continue;
                             }
                         }
@@ -794,6 +879,7 @@ fn separate_cmir_cuts(
                         &agg_idx,
                         &agg_dense,
                         agg_rhs,
+                        &vub_slacks,
                         max_cut_nnz,
                         &mut cut_dense,
                         &mut cut_mark,
@@ -806,7 +892,10 @@ fn separate_cmir_cuts(
                         best_step_cut = Some(cut);
                     }
 
-                    if vub_mode == 0 && !any_vub_diff {
+                    if vub_mode == 0 && !any_vub_diff && !any_pos_vub {
+                        break;
+                    }
+                    if vub_mode == 1 && (!any_pos_vub || best_step_cut.is_some()) {
                         break;
                     }
                 }
@@ -818,21 +907,22 @@ fn separate_cmir_cuts(
                 if agg_step + 1 >= max_agg_steps || base_idx.len() > 100 {
                     break;
                 }
-                let Some((r2, mult)) = find_next_aggregation_row(
+                let Some((r2, mult, row2_rhs)) = find_next_aggregation_row(
                     lp,
                     primal,
                     is_int,
-                    is_eq_row,
+                    &row_act,
                     orig_num_rows,
                     &base_idx,
                     &base_dense,
                     &used_rows,
                     used_stamp,
+                    !is_eq,
                 ) else {
                     break;
                 };
                 used_rows[r2] = used_stamp;
-                cur_rhs += mult * lp.row_rhs[r2];
+                cur_rhs += mult * row2_rhs;
                 for pos in lp.row_starts[r2]..lp.row_starts[r2 + 1] {
                     let c = lp.row_cols[pos];
                     let v = mult * lp.row_vals[pos];
@@ -845,7 +935,15 @@ fn separate_cmir_cuts(
                         &mut base_idx,
                     );
                 }
-                base_idx.retain(|&c| base_dense[c].abs() > 1e-11);
+                base_idx.retain(|&c| {
+                    if base_dense[c].abs() > 1e-11 {
+                        true
+                    } else {
+                        base_mark[c] = 0;
+                        base_dense[c] = 0.0;
+                        false
+                    }
+                });
                 if base_idx.is_empty() || !cur_rhs.is_finite() {
                     break;
                 }
@@ -854,20 +952,21 @@ fn separate_cmir_cuts(
     }
 }
 
-/// Finds an unused original equality row `r2` and multiplier `mult` that cancels a positive
-/// interior continuous variable in the current aggregated inequality (Marchand-Wolsey flow aggregation).
-#[allow(clippy::too_many_arguments)]
+/// Finds an unused original equality or tight inequality row `r2` and multiplier `mult`
+/// that cancels a positive continuous variable in the current aggregated `<=` inequality.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn find_next_aggregation_row(
     lp: &LpProblem,
     primal: &[f64],
     is_int: &[bool],
-    is_eq_row: &[bool],
+    row_act: &[f64],
     orig_num_rows: usize,
     base_idx: &[usize],
     base_dense: &[f64],
     used_rows: &[u32],
     used_stamp: u32,
-) -> Option<(usize, f64)> {
+    allow_tight_ineq: bool,
+) -> Option<(usize, f64, f64)> {
     let mut best_cand: Option<(usize, f64, f64)> = None;
     for &c in base_idx {
         if is_int[c] {
@@ -878,7 +977,6 @@ fn find_next_aggregation_row(
             continue;
         }
         let x = primal[c];
-        // Prefer positive flow variables (including saturated arcs at ub) to expand flow cutsets.
         let dist_l = if lp.col_lb[c].is_finite() {
             (x - lp.col_lb[c]).max(0.0)
         } else {
@@ -892,29 +990,63 @@ fn find_next_aggregation_row(
         } else {
             dist_l
         };
-        // Give bonus to strictly interior flows while still allowing saturated positive flows!
         let flow_score = if dist_u > 1e-5 { dist_l * 2.0 } else { dist_l };
-        let mut has_unused_eq = false;
-        for &r2 in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
-            if r2 < orig_num_rows && is_eq_row[r2] && used_rows[r2] != used_stamp {
-                has_unused_eq = true;
+        let mut has_eq_row = false;
+        let mut has_tight_ineq = false;
+        for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
+            let r2 = lp.col_rows[pos];
+            if r2 >= orig_num_rows || used_rows[r2] == used_stamp {
+                continue;
+            }
+            let r_len = lp.row_starts[r2 + 1] - lp.row_starts[r2];
+            if r_len > 60 {
+                continue;
+            }
+            let a_r2 = lp.col_vals[pos];
+            if a_r2.abs() <= 1e-9 {
+                continue;
+            }
+            let mult = -a / a_r2;
+            if !mult.is_finite() || mult.abs() < 1e-4 || mult.abs() > 1e4 {
+                continue;
+            }
+            let is_eq = lp.row_lhs[r2].is_finite()
+                && lp.row_rhs[r2].is_finite()
+                && (lp.row_rhs[r2] - lp.row_lhs[r2]).abs() <= 1e-9;
+            if is_eq {
+                has_eq_row = true;
                 break;
             }
+            if !allow_tight_ineq {
+                continue;
+            }
+            if mult > 0.0 {
+                if lp.row_rhs[r2].is_finite()
+                    && (lp.row_rhs[r2] - row_act[r2]) <= 1e-3 * (1.0 + lp.row_rhs[r2].abs())
+                {
+                    has_tight_ineq = true;
+                }
+            } else if lp.row_lhs[r2].is_finite()
+                && (row_act[r2] - lp.row_lhs[r2]) <= 1e-3 * (1.0 + lp.row_lhs[r2].abs())
+            {
+                has_tight_ineq = true;
+            }
         }
-        if !has_unused_eq {
+        if !has_eq_row && !has_tight_ineq {
             continue;
         }
-        let score = flow_score * a.abs();
+        let eq_boost = if has_eq_row { 4.0 } else { 1.0 };
+        let score = flow_score * a.abs() * eq_boost;
         if best_cand.is_none_or(|(_, _, bs)| score > bs) {
             best_cand = Some((c, a, score));
         }
     }
 
     let (c, a_base, _) = best_cand?;
-    let mut best_row: Option<(usize, f64, usize)> = None;
+    let mut best_row: Option<(usize, f64, f64, usize)> = None;
     for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
         let r2 = lp.col_rows[pos];
-        if r2 >= orig_num_rows || !is_eq_row[r2] || used_rows[r2] == used_stamp {
+        if r2 >= orig_num_rows || used_rows[r2] == used_stamp {
             continue;
         }
         let a_r2 = lp.col_vals[pos];
@@ -922,22 +1054,51 @@ fn find_next_aggregation_row(
             continue;
         }
         let mult = -a_base / a_r2;
-        if mult.abs() < 1e-4 || mult.abs() > 1e4 {
+        if !mult.is_finite() || mult.abs() < 1e-4 || mult.abs() > 1e4 {
             continue;
         }
         let r_len = lp.row_starts[r2 + 1] - lp.row_starts[r2];
         if r_len > 60 {
             continue;
         }
-        if best_row.is_none_or(|(_, _, bl)| r_len < bl) {
-            best_row = Some((r2, mult, r_len));
+        let is_eq = lp.row_lhs[r2].is_finite()
+            && lp.row_rhs[r2].is_finite()
+            && (lp.row_rhs[r2] - lp.row_lhs[r2]).abs() <= 1e-9;
+        if !is_eq && !allow_tight_ineq {
+            continue;
+        }
+
+        let side_rhs = if mult > 0.0 {
+            if !lp.row_rhs[r2].is_finite() {
+                continue;
+            }
+            let slack = lp.row_rhs[r2] - row_act[r2];
+            if !is_eq && slack > 1e-3 * (1.0 + lp.row_rhs[r2].abs()) {
+                continue;
+            }
+            lp.row_rhs[r2]
+        } else {
+            if !lp.row_lhs[r2].is_finite() {
+                continue;
+            }
+            let slack = row_act[r2] - lp.row_lhs[r2];
+            if !is_eq && slack > 1e-3 * (1.0 + lp.row_lhs[r2].abs()) {
+                continue;
+            }
+            lp.row_lhs[r2]
+        };
+
+        let priority_len = if is_eq { r_len } else { r_len + 16 };
+        if best_row.is_none_or(|(_, _, _, bl)| priority_len < bl) {
+            best_row = Some((r2, mult, side_rhs, priority_len));
         }
     }
 
-    best_row.map(|(r2, mult, _)| (r2, mult))
+    best_row.map(|(r2, mult, side_rhs, _)| (r2, mult, side_rhs))
 }
 
-/// Applies the exact c-MIR procedure across candidate divisors on a single aggregated row.
+/// Applies the exact c-MIR procedure across candidate divisors on a single aggregated row,
+/// including exact back-substitution of nonnegative VUB slack terms `s_vub = u*z + c - y >= 0`.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn generate_cmir_from_row(
     lp: &LpProblem,
@@ -946,6 +1107,7 @@ fn generate_cmir_from_row(
     agg_idx: &[usize],
     agg_dense: &[f64],
     agg_rhs: f64,
+    vub_slacks: &[VubSlackTerm],
     max_cut_nnz: usize,
     cut_dense: &mut [f64],
     cut_mark: &mut [u32],
@@ -1079,6 +1241,31 @@ fn generate_cmir_from_row(
             }
         }
 
+        // Back-substitute exact nonnegative VUB slack terms `mir_s * (u*z + c - y)` (`mir_s < 0`).
+        for term in vub_slacks {
+            let mir_s = (term.s_coeff * inv_d) * inv_1mf;
+            if mir_s.abs() <= 1e-12 {
+                continue;
+            }
+            add_dense_entry(
+                term.cont_col,
+                -mir_s,
+                cut_dense,
+                cut_mark,
+                *cut_stamp,
+                cut_idx,
+            );
+            add_dense_entry(
+                term.bin_col,
+                mir_s * term.coeff,
+                cut_dense,
+                cut_mark,
+                *cut_stamp,
+                cut_idx,
+            );
+            rhs_x -= mir_s * term.const_ub;
+        }
+
         if let Some(cut) =
             finalize_and_filter_cut(lp, primal, cut_idx, cut_dense, rhs_x, max_cut_nnz)
             && best_row_cut
@@ -1090,6 +1277,513 @@ fn generate_cmir_from_row(
     }
 
     best_row_cut
+}
+
+/// Separates Padberg-Van Roy-Wolsey Generalized Lifted Flow-Cover inequalities on
+/// fixed-charge flow rows `sum_{N+} a_j y_j - sum_{N-} |a_j| y_j <= d` with `0 <= y_j <= u_j z_j`.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn separate_flow_cover_cuts(
+    lp: &LpProblem,
+    primal: &[f64],
+    is_int: &[bool],
+    vubs: &[Option<VubInfo>],
+    orig_num_rows: usize,
+    max_cut_nnz: usize,
+    out: &mut Vec<Cut>,
+) {
+    #[derive(Clone, Copy)]
+    struct FlowArc {
+        cont_col: usize,
+        bin_col: usize,
+        scale: f64,
+        cap: f64,
+        y_lp: f64,
+        z_lp: f64,
+        lb_cont: f64,
+    }
+
+    let n = lp.num_cols;
+    let mut cut_dense = vec![0.0_f64; n];
+    let mut cut_mark = vec![0u32; n];
+    let mut cut_idx: Vec<usize> = Vec::new();
+    let mut cut_stamp = 1u32;
+
+    for r in 0..orig_num_rows {
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        let len = end - start;
+        if !(2..=200).contains(&len) {
+            continue;
+        }
+
+        for dir in 0..2u8 {
+            let (row_sign, raw_rhs) = if dir == 0 {
+                if !lp.row_rhs[r].is_finite() {
+                    continue;
+                }
+                (1.0, lp.row_rhs[r])
+            } else {
+                if !lp.row_lhs[r].is_finite() {
+                    continue;
+                }
+                (-1.0, -lp.row_lhs[r])
+            };
+
+            let mut d = raw_rhs;
+            let mut n_plus: Vec<FlowArc> = Vec::new();
+            let mut n_minus: Vec<FlowArc> = Vec::new();
+            let mut other_neg: Vec<(usize, f64, f64)> = Vec::new();
+            let mut valid = true;
+
+            for pos in start..end {
+                let c = lp.row_cols[pos];
+                let a = row_sign * lp.row_vals[pos];
+                if a.abs() <= 1e-12 {
+                    continue;
+                }
+
+                if !is_int[c]
+                    && let Some(vub) = vubs[c]
+                    && lp.col_lb[c].is_finite()
+                    && (vub.const_ub - lp.col_lb[c]).abs() <= 1e-8
+                    && lp.col_lb[vub.bin_col] >= -1e-9
+                    && lp.col_ub[vub.bin_col] <= 1.0 + 1e-9
+                {
+                    let lb_c = lp.col_lb[c];
+                    d -= a * lb_c;
+                    let scale = a.abs();
+                    let cap = scale * vub.coeff;
+                    if cap <= 1e-9 || !cap.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    let arc = FlowArc {
+                        cont_col: c,
+                        bin_col: vub.bin_col,
+                        scale,
+                        cap,
+                        y_lp: (scale * (primal[c] - lb_c)).max(0.0),
+                        z_lp: primal[vub.bin_col].clamp(0.0, 1.0),
+                        lb_cont: lb_c,
+                    };
+                    if a > 0.0 {
+                        n_plus.push(arc);
+                    } else {
+                        n_minus.push(arc);
+                    }
+                    continue;
+                }
+
+                if a > 0.0 {
+                    if lp.col_lb[c].is_finite() {
+                        d -= a * lp.col_lb[c];
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                } else if lp.col_lb[c].is_finite() {
+                    let lb_c = lp.col_lb[c];
+                    d -= a * lb_c;
+                    other_neg.push((c, a, lb_c));
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+
+            if !valid || n_plus.len() < 2 || d <= 1e-6 || !d.is_finite() {
+                continue;
+            }
+            let sum_plus_cap: f64 = n_plus.iter().map(|a| a.cap).sum();
+            if sum_plus_cap <= d + 1e-6 * (1.0 + d.abs()) {
+                continue;
+            }
+
+            let mut order: Vec<usize> = (0..n_plus.len()).collect();
+            order.sort_by(|&i, &j| {
+                n_plus[j]
+                    .z_lp
+                    .total_cmp(&n_plus[i].z_lp)
+                    .then_with(|| {
+                        (n_plus[j].y_lp / n_plus[j].cap)
+                            .total_cmp(&(n_plus[i].y_lp / n_plus[i].cap))
+                    })
+                    .then_with(|| n_plus[j].cap.total_cmp(&n_plus[i].cap))
+            });
+
+            let eps = 1e-6 * (1.0 + d.abs());
+            let mut in_c_plus = vec![false; n_plus.len()];
+            let mut c_plus: Vec<usize> = Vec::new();
+            let mut cap_sum = 0.0_f64;
+            for &idx in &order {
+                c_plus.push(idx);
+                in_c_plus[idx] = true;
+                cap_sum += n_plus[idx].cap;
+                if cap_sum > d + eps {
+                    break;
+                }
+            }
+            if cap_sum <= d + eps {
+                continue;
+            }
+
+            c_plus.sort_by(|&i, &j| {
+                n_plus[i]
+                    .z_lp
+                    .total_cmp(&n_plus[j].z_lp)
+                    .then_with(|| n_plus[i].cap.total_cmp(&n_plus[j].cap))
+            });
+            let mut minimal_c: Vec<usize> = Vec::with_capacity(c_plus.len());
+            for idx in c_plus {
+                if cap_sum - n_plus[idx].cap > d + eps {
+                    cap_sum -= n_plus[idx].cap;
+                    in_c_plus[idx] = false;
+                } else {
+                    minimal_c.push(idx);
+                }
+            }
+
+            let lambda = cap_sum - d;
+            let w_bar = minimal_c
+                .iter()
+                .map(|&idx| n_plus[idx].cap)
+                .fold(0.0_f64, f64::max);
+            if lambda <= eps
+                || w_bar <= lambda + eps
+                || minimal_c.iter().any(|&idx| n_plus[idx].cap < lambda)
+            {
+                continue;
+            }
+
+            cut_stamp = cut_stamp.wrapping_add(1);
+            if cut_stamp == 0 {
+                cut_mark.fill(0);
+                cut_stamp = 1;
+            }
+            cut_idx.clear();
+            let mut rhs_x = d;
+
+            for &idx in &minimal_c {
+                let arc = n_plus[idx];
+                add_dense_entry(
+                    arc.cont_col,
+                    arc.scale,
+                    &mut cut_dense,
+                    &mut cut_mark,
+                    cut_stamp,
+                    &mut cut_idx,
+                );
+                rhs_x += arc.scale * arc.lb_cont;
+
+                let excess = (arc.cap - lambda).max(0.0);
+                if excess > 1e-9 {
+                    add_dense_entry(
+                        arc.bin_col,
+                        -excess,
+                        &mut cut_dense,
+                        &mut cut_mark,
+                        cut_stamp,
+                        &mut cut_idx,
+                    );
+                    rhs_x -= excess;
+                }
+            }
+
+            for (idx, &arc) in n_plus.iter().enumerate() {
+                if in_c_plus[idx] {
+                    continue;
+                }
+                let lift_c = w_bar.max(arc.cap) - lambda;
+                if arc.y_lp - lift_c * arc.z_lp > 1e-6 {
+                    add_dense_entry(
+                        arc.cont_col,
+                        arc.scale,
+                        &mut cut_dense,
+                        &mut cut_mark,
+                        cut_stamp,
+                        &mut cut_idx,
+                    );
+                    rhs_x += arc.scale * arc.lb_cont;
+                    add_dense_entry(
+                        arc.bin_col,
+                        -lift_c,
+                        &mut cut_dense,
+                        &mut cut_mark,
+                        cut_stamp,
+                        &mut cut_idx,
+                    );
+                }
+            }
+
+            for &arc in &n_minus {
+                let l_coeff = arc.cap.max(lambda);
+                if l_coeff * arc.z_lp < arc.y_lp - 1e-6 {
+                    add_dense_entry(
+                        arc.bin_col,
+                        -l_coeff,
+                        &mut cut_dense,
+                        &mut cut_mark,
+                        cut_stamp,
+                        &mut cut_idx,
+                    );
+                } else {
+                    add_dense_entry(
+                        arc.cont_col,
+                        -arc.scale,
+                        &mut cut_dense,
+                        &mut cut_mark,
+                        cut_stamp,
+                        &mut cut_idx,
+                    );
+                    rhs_x -= arc.scale * arc.lb_cont;
+                }
+            }
+
+            for &(col, neg_a, lb_c) in &other_neg {
+                add_dense_entry(
+                    col,
+                    neg_a,
+                    &mut cut_dense,
+                    &mut cut_mark,
+                    cut_stamp,
+                    &mut cut_idx,
+                );
+                rhs_x += neg_a * lb_c;
+            }
+
+            if let Some(cut) =
+                finalize_and_filter_cut(lp, primal, &cut_idx, &cut_dense, rhs_x, max_cut_nnz)
+                && cut.efficacy > 0.05
+            {
+                out.push(cut);
+            }
+        }
+    }
+}
+
+/// Separates violated binary Clique cuts `sum_{l in Q} l <= 1` from the binary conflict graph
+/// extracted from set-packing, set-partitioning, and binary knapsack rows.
+#[allow(clippy::too_many_lines)]
+fn separate_clique_cuts(
+    lp: &LpProblem,
+    primal: &[f64],
+    is_bin: &[bool],
+    orig_num_rows: usize,
+    max_cut_nnz: usize,
+    out: &mut Vec<Cut>,
+) {
+    const MAX_GRAPH_EDGES: usize = 30_000;
+
+    let n = lp.num_cols;
+    let num_lits = 2 * n;
+    if num_lits == 0 {
+        return;
+    }
+
+    let lit_val = |lit: usize| -> f64 {
+        let c = lit >> 1;
+        let x = primal[c].clamp(0.0, 1.0);
+        if (lit & 1) == 0 { x } else { 1.0 - x }
+    };
+
+    let mut active_lit = vec![false; num_lits];
+    for j in 0..n {
+        if is_bin[j] && (lp.col_ub[j] - lp.col_lb[j]) > 0.5 {
+            let x = primal[j].clamp(0.0, 1.0);
+            if x > 0.05 {
+                active_lit[2 * j] = true;
+            }
+            if 1.0 - x > 0.05 {
+                active_lit[2 * j + 1] = true;
+            }
+        }
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_lits];
+    let mut total_edges = 0usize;
+
+    for r in 0..orig_num_rows {
+        if total_edges >= MAX_GRAPH_EDGES {
+            break;
+        }
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        let len = end - start;
+        if !(2..=64).contains(&len) {
+            continue;
+        }
+
+        for dir in 0..2u8 {
+            let (sign, raw_rhs) = if dir == 0 {
+                if !lp.row_rhs[r].is_finite() {
+                    continue;
+                }
+                (1.0, lp.row_rhs[r])
+            } else {
+                if !lp.row_lhs[r].is_finite() {
+                    continue;
+                }
+                (-1.0, -lp.row_lhs[r])
+            };
+
+            let mut b = raw_rhs;
+            let mut items: Vec<(usize, f64)> = Vec::with_capacity(len);
+            let mut valid = true;
+
+            for pos in start..end {
+                let c = lp.row_cols[pos];
+                let a = sign * lp.row_vals[pos];
+                if a.abs() <= 1e-12 {
+                    continue;
+                }
+                if is_bin[c] && (lp.col_ub[c] - lp.col_lb[c]) > 0.5 {
+                    if a > 0.0 {
+                        items.push((2 * c, a));
+                    } else {
+                        b -= a;
+                        items.push((2 * c + 1, -a));
+                    }
+                } else if a > 0.0 {
+                    if lp.col_lb[c].is_finite() {
+                        b -= a * lp.col_lb[c];
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                } else if lp.col_ub[c].is_finite() {
+                    b -= a * lp.col_ub[c];
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid || items.len() < 2 || !b.is_finite() {
+                continue;
+            }
+
+            items.sort_by(|x, y| y.1.total_cmp(&x.1));
+            let eps = 1e-6 * (1.0 + b.abs());
+            if items[0].1 + items[1].1 <= b + eps {
+                continue;
+            }
+
+            for i in 0..items.len() {
+                let (li, wi) = items[i];
+                if !active_lit[li] {
+                    continue;
+                }
+                for &(lj, wj) in &items[i + 1..] {
+                    if wi + wj <= b + eps {
+                        break;
+                    }
+                    if !active_lit[lj] || (li >> 1) == (lj >> 1) {
+                        continue;
+                    }
+                    adj[li].push(lj);
+                    adj[lj].push(li);
+                    total_edges += 1;
+                    if total_edges >= MAX_GRAPH_EDGES {
+                        break;
+                    }
+                }
+                if total_edges >= MAX_GRAPH_EDGES {
+                    break;
+                }
+            }
+        }
+    }
+
+    if total_edges == 0 {
+        return;
+    }
+
+    let mut seeds: Vec<(usize, f64)> = Vec::new();
+    for (lit, nbrs) in adj.iter_mut().enumerate() {
+        if nbrs.len() < 2 {
+            continue;
+        }
+        nbrs.sort_unstable();
+        nbrs.dedup();
+        if nbrs.len() >= 2 {
+            seeds.push((lit, lit_val(lit)));
+        }
+    }
+    if seeds.is_empty() {
+        return;
+    }
+    seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut cut_dense = vec![0.0_f64; n];
+    let mut cut_mark = vec![0u32; n];
+    let mut cut_idx: Vec<usize> = Vec::new();
+    let mut cut_stamp = 1u32;
+    let mut emitted = 0usize;
+
+    for (seed, seed_v) in seeds.into_iter().take(120) {
+        if emitted >= 30 {
+            break;
+        }
+        let mut clique: Vec<usize> = vec![seed];
+        let mut clique_sum = seed_v;
+
+        let mut cands: Vec<(usize, f64)> = adj[seed].iter().map(|&u| (u, lit_val(u))).collect();
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (u, uv) in cands {
+            let all_adj = clique
+                .iter()
+                .all(|&m| (m >> 1) != (u >> 1) && adj[m].binary_search(&u).is_ok());
+            if all_adj {
+                clique.push(u);
+                clique_sum += uv;
+                if clique.len() >= 32 {
+                    break;
+                }
+            }
+        }
+
+        if clique.len() < 3 || clique_sum <= 1.0 + 2e-3 {
+            continue;
+        }
+
+        cut_stamp = cut_stamp.wrapping_add(1);
+        if cut_stamp == 0 {
+            cut_mark.fill(0);
+            cut_stamp = 1;
+        }
+        cut_idx.clear();
+        let mut rhs_x = 1.0_f64;
+        for lit in clique {
+            let c = lit >> 1;
+            if (lit & 1) == 0 {
+                add_dense_entry(
+                    c,
+                    1.0,
+                    &mut cut_dense,
+                    &mut cut_mark,
+                    cut_stamp,
+                    &mut cut_idx,
+                );
+            } else {
+                add_dense_entry(
+                    c,
+                    -1.0,
+                    &mut cut_dense,
+                    &mut cut_mark,
+                    cut_stamp,
+                    &mut cut_idx,
+                );
+                rhs_x -= 1.0;
+            }
+        }
+
+        if let Some(cut) =
+            finalize_and_filter_cut(lp, primal, &cut_idx, &cut_dense, rhs_x, max_cut_nnz)
+        {
+            out.push(cut);
+            emitted += 1;
+        }
+    }
 }
 
 /// Separates Lifted Minimal Knapsack Cover cuts using exact sequential 0-1 DP lifting.
@@ -2331,6 +3025,164 @@ mod tests {
         for cut in &zh_pool {
             let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
             dbg2.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_zero_half");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn flow_cover_and_clique_cuts_tighten_and_pass_paranoia() {
+        // Fixed-charge flow node with `<=` demand (positive flow coeffs `a > 0`) plus negative-lb slack:
+        // min -2 y0 - 2 y1 + 3 z0 + 3 z1
+        // s.t. y0 + y1 - s <= 5.5, 0 <= y0 <= 4 z0, 0 <= y1 <= 4 z1, -0.5 <= s <= 0
+        // (shifted d = 5.0, C+ = {0, 1}, lambda = 3.0 -> cut y0 + y1 - z0 - z1 - s <= 3.5).
+        let flow_prob = MipProblem::new(
+            "flow_cover_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "z0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 3.0,
+                },
+                Variable {
+                    name: "z1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 3.0,
+                },
+                Variable {
+                    name: "y0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 4.0,
+                    obj: -2.0,
+                },
+                Variable {
+                    name: "y1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 4.0,
+                    obj: -2.0,
+                },
+                Variable {
+                    name: "s".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: -0.5,
+                    ub: 0.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "cap".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 5.5,
+                    cols: vec![ColIdx(2), ColIdx(3), ColIdx(4)],
+                    vals: vec![1.0, 1.0, -1.0],
+                },
+                ConstraintRow {
+                    name: "vub0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(2), ColIdx(0)],
+                    vals: vec![1.0, -4.0],
+                },
+                ConstraintRow {
+                    name: "vub1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(3), ColIdx(1)],
+                    vals: vec![1.0, -4.0],
+                },
+            ],
+        );
+
+        // Two tight valid integer solutions: (z0=1,z1=1,y0=4,y1=1.5,s=0) and (z0=1,z1=0,y0=4,y1=0,s=-0.5).
+        let dbg_a = DebugSolution::new(vec![1.0, 1.0, 4.0, 1.5, 0.0], 1e-6);
+        let dbg_b = DebugSolution::new(vec![1.0, 0.0, 4.0, 0.0, -0.5], 1e-6);
+        let lp = LpProblem::from_mip(&flow_prob, None, None);
+        let sol0 = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+        // LP sets s=0, y0=4, z0=1, y1=1.5, z1=0.375 -> obj = -11 + 4.125 = -6.875.
+        assert!((sol0.obj_value - (-6.875)).abs() < 1e-6);
+
+        let is_int = vec![true, true, false, false, false];
+        let vubs = detect_vubs(&flow_prob, &lp);
+        let mut fc_pool = Vec::new();
+        separate_flow_cover_cuts(
+            &lp,
+            &sol0.primal,
+            &is_int,
+            &vubs,
+            lp.num_rows,
+            50,
+            &mut fc_pool,
+        );
+        assert!(!fc_pool.is_empty(), "expected violated flow-cover cut");
+        for cut in &fc_pool {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg_a.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_flow_cover_a");
+            dbg_b.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_flow_cover_b");
+        }
+
+        // Binary 4-clique from pairwise conflicts x_i + x_j <= 1: LP gives x_i = 0.5 (sum=2),
+        // clique cut x0+x1+x2+x3 <= 1 cuts it off cleanly.
+        let mut clique_rows = Vec::new();
+        for i in 0..4u32 {
+            for j in (i + 1)..4u32 {
+                clique_rows.push(ConstraintRow {
+                    name: format!("e_{i}_{j}"),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(i), ColIdx(j)],
+                    vals: vec![1.0, 1.0],
+                });
+            }
+        }
+        let clique_prob = MipProblem::new(
+            "clique4".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            (0..4)
+                .map(|i| Variable {
+                    name: format!("x{i}"),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                })
+                .collect(),
+            clique_rows,
+        );
+        let dbg_c = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0], 1e-6);
+        let lp_c = LpProblem::from_mip(&clique_prob, None, None);
+        let sol_c = solve_lp(&lp_c, &LpConfig::default());
+        assert!((sol_c.obj_value - (-2.0)).abs() < 1e-6);
+
+        let is_bin = vec![true; 4];
+        let mut clq_pool = Vec::new();
+        separate_clique_cuts(
+            &lp_c,
+            &sol_c.primal,
+            &is_bin,
+            lp_c.num_rows,
+            50,
+            &mut clq_pool,
+        );
+        assert!(!clq_pool.is_empty(), "expected violated 4-clique cut");
+        for cut in &clq_pool {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg_c.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_clique");
         }
     }
 }
