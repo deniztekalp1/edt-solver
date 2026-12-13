@@ -21,7 +21,7 @@ use crate::search::heuristics::{
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -35,6 +35,7 @@ const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
 const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
 const MAX_ROOT_RESTARTS: u32 = 5;
+const MAX_CONFLICT_CLAUSES: usize = 512;
 
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
@@ -68,6 +69,7 @@ struct BoundChange {
     col: u32,
     is_lower: bool,
     bound: f64,
+    from_rc_fix: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1012,11 +1014,14 @@ pub fn run_branch_and_bound(
     let reduced = &cur_reduced;
     let map = &cur_map;
 
-    // Save immutable root bounds for fast node bound reconstruction.
-    let root_lb = lp.col_lb.clone();
-    let root_ub = lp.col_ub.clone();
+    // Save root bounds for fast node bound reconstruction (mutable so global unit conflicts can tighten them).
+    let mut root_lb = lp.col_lb.clone();
+    let mut root_ub = lp.col_ub.clone();
     let mut node_lb = root_lb.clone();
     let mut node_ub = root_ub.clone();
+    let mut conflict_lb = root_lb.clone();
+    let mut conflict_ub = root_ub.clone();
+    let mut conflicts = ConflictPool::new(n);
     let mut pseudocosts = Pseudocosts::new(n);
 
     // Initialize B&B tree with root children.
@@ -1073,6 +1078,7 @@ pub fn run_branch_and_bound(
                 col: var as u32,
                 is_lower,
                 bound,
+                from_rc_fix: false,
             }];
             open_nodes.push(SearchNode {
                 id: NodeId(next_node_id),
@@ -1193,14 +1199,32 @@ pub fn run_branch_and_bound(
             continue;
         }
 
-        // Fast event-driven dirty-queue FBBT seeded only by the node's tightened columns.
+        // Fast event-driven dirty-queue FBBT + conflict unit propagation seeded by node changes.
         if !fbbt.propagate_from_changes(
             reduced,
             &lp,
             &mut node_lb,
             &mut node_ub,
             &node.bound_changes,
+            &conflicts,
         ) {
+            // Learn a minimized conflict clause from this FBBT-infeasible node!
+            if node.depth <= 20 && conflicts.len() < MAX_CONFLICT_CLAUSES {
+                learn_conflict_from_node(
+                    reduced,
+                    map,
+                    &lp,
+                    &mut root_lb,
+                    &mut root_ub,
+                    &mut conflict_lb,
+                    &mut conflict_ub,
+                    &node.bound_changes,
+                    true,
+                    &mut fbbt,
+                    &mut conflicts,
+                    debug_sol,
+                );
+            }
             plunge_steps = 0;
             continue;
         }
@@ -1237,7 +1261,23 @@ pub fn run_branch_and_bound(
 
         match lp_sol.status {
             LpStatus::Infeasible => {
-                // Fathomed by infeasibility!
+                // Fathomed by infeasibility! Learn short conflict clause if pure branching nogood.
+                if node.depth <= 12 && conflicts.len() < MAX_CONFLICT_CLAUSES {
+                    learn_conflict_from_node(
+                        reduced,
+                        map,
+                        &lp,
+                        &mut root_lb,
+                        &mut root_ub,
+                        &mut conflict_lb,
+                        &mut conflict_ub,
+                        &node.bound_changes,
+                        false,
+                        &mut fbbt,
+                        &mut conflicts,
+                        debug_sol,
+                    );
+                }
                 plunge_steps = 0;
                 continue;
             }
@@ -1455,6 +1495,7 @@ pub fn run_branch_and_bound(
                     col: var as u32,
                     is_lower,
                     bound,
+                    from_rc_fix: false,
                 });
                 let child = SearchNode {
                     id: NodeId(next_node_id),
@@ -1488,6 +1529,7 @@ pub fn run_branch_and_bound(
                     col: bvar as u32,
                     is_lower: false,
                     bound: fl,
+                    from_rc_fix: false,
                 });
                 let left = SearchNode {
                     id: NodeId(next_node_id),
@@ -1507,6 +1549,7 @@ pub fn run_branch_and_bound(
                     col: bvar as u32,
                     is_lower: true,
                     bound: cl,
+                    from_rc_fix: false,
                 });
                 let right = SearchNode {
                     id: NodeId(next_node_id),
@@ -1856,6 +1899,7 @@ fn push_children(
         col: bvar as u32,
         is_lower: false,
         bound: fl,
+        from_rc_fix: false,
     });
     open_nodes.push(SearchNode {
         id: NodeId(*next_node_id),
@@ -1875,6 +1919,7 @@ fn push_children(
         col: bvar as u32,
         is_lower: true,
         bound: cl,
+        from_rc_fix: false,
     });
     open_nodes.push(SearchNode {
         id: NodeId(*next_node_id),
@@ -1890,10 +1935,50 @@ fn push_children(
     *next_node_id += 1;
 }
 
-/// Reusable event-driven dirty-queue FBBT propagator for B&B nodes and root tightening.
+/// Global pool of learned binary conflict clauses (nogoods) with per-column incidence lists.
+struct ConflictPool {
+    /// Each clause stores forbidden `(col, forbidden_val)` pairs (at least one must differ).
+    clauses: Vec<Vec<(u32, bool)>>,
+    seen: BTreeSet<Vec<(u32, bool)>>,
+    col_clauses: Vec<Vec<usize>>,
+}
+
+impl ConflictPool {
+    fn new(num_cols: usize) -> Self {
+        Self {
+            clauses: Vec::new(),
+            seen: BTreeSet::new(),
+            col_clauses: vec![Vec::new(); num_cols],
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.clauses.len()
+    }
+
+    fn add_clause(&mut self, mut lits: Vec<(u32, bool)>) -> bool {
+        if self.clauses.len() >= MAX_CONFLICT_CLAUSES || lits.len() < 2 || lits.len() > 10 {
+            return false;
+        }
+        lits.sort_unstable();
+        lits.dedup();
+        if lits.len() < 2 || !self.seen.insert(lits.clone()) {
+            return false;
+        }
+        let cid = self.clauses.len();
+        for &(col, _) in &lits {
+            self.col_clauses[col as usize].push(cid);
+        }
+        self.clauses.push(lits);
+        true
+    }
+}
+
+/// Reusable event-driven dirty-queue FBBT + conflict clause unit propagator.
 struct FbbtWork {
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
+    fixed_bin_queue: VecDeque<usize>,
 }
 
 impl FbbtWork {
@@ -1901,11 +1986,13 @@ impl FbbtWork {
         Self {
             queue: VecDeque::with_capacity(num_rows.min(256)),
             in_queue: vec![false; num_rows],
+            fixed_bin_queue: VecDeque::with_capacity(64),
         }
     }
 
     fn resize(&mut self, num_rows: usize) {
         self.queue.clear();
+        self.fixed_bin_queue.clear();
         self.in_queue.resize(num_rows, false);
         self.in_queue.fill(false);
     }
@@ -1919,19 +2006,22 @@ impl FbbtWork {
         ub: &mut [f64],
     ) -> bool {
         self.queue.clear();
+        self.fixed_bin_queue.clear();
         self.in_queue.fill(false);
         for i in 0..lp.num_rows {
             self.queue.push_back(i);
             self.in_queue[i] = true;
         }
-        let ok = self.run_queue(reduced, lp, lb, ub, (lp.num_rows * 2).max(64));
+        let empty = ConflictPool::new(0);
+        let ok = self.run_queue(reduced, lp, lb, ub, &empty, (lp.num_rows * 2).max(64));
         while let Some(r) = self.queue.pop_front() {
             self.in_queue[r] = false;
         }
+        self.fixed_bin_queue.clear();
         ok
     }
 
-    /// Runs event-driven FBBT seeded only by rows incident to `changes`.
+    /// Runs event-driven FBBT + conflict unit propagation seeded by `changes`.
     fn propagate_from_changes(
         &mut self,
         reduced: &MipProblem,
@@ -1939,13 +2029,18 @@ impl FbbtWork {
         lb: &mut [f64],
         ub: &mut [f64],
         changes: &[BoundChange],
+        conflicts: &ConflictPool,
     ) -> bool {
         if changes.is_empty() {
             return true;
         }
         self.queue.clear();
+        self.fixed_bin_queue.clear();
         for bc in changes {
             let c = bc.col as usize;
+            if reduced.vars[c].var_type == VarType::Binary && (ub[c] - lb[c]).abs() <= BOUND_TOL {
+                self.fixed_bin_queue.push_back(c);
+            }
             for &r in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
                 if !self.in_queue[r] {
                     self.in_queue[r] = true;
@@ -1953,10 +2048,47 @@ impl FbbtWork {
                 }
             }
         }
-        let ok = self.run_queue(reduced, lp, lb, ub, (lp.num_rows * 2).max(64));
+        let ok = self.run_queue(reduced, lp, lb, ub, conflicts, (lp.num_rows * 2).max(64));
         while let Some(r) = self.queue.pop_front() {
             self.in_queue[r] = false;
         }
+        self.fixed_bin_queue.clear();
+        ok
+    }
+
+    /// Runs event-driven FBBT + conflict unit propagation seeded by binary literals `[(col, val)]`.
+    fn propagate_from_literals(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        lits: &[(u32, bool)],
+        conflicts: &ConflictPool,
+    ) -> bool {
+        self.queue.clear();
+        self.fixed_bin_queue.clear();
+        for &(col_u32, val) in lits {
+            let c = col_u32 as usize;
+            let b = if val { 1.0 } else { 0.0 };
+            lb[c] = lb[c].max(b);
+            ub[c] = ub[c].min(b);
+            if lb[c] > ub[c] + BOUND_TOL {
+                return false;
+            }
+            self.fixed_bin_queue.push_back(c);
+            for &r in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
+                if !self.in_queue[r] {
+                    self.in_queue[r] = true;
+                    self.queue.push_back(r);
+                }
+            }
+        }
+        let ok = self.run_queue(reduced, lp, lb, ub, conflicts, (lp.num_rows * 2).max(64));
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
+        self.fixed_bin_queue.clear();
         ok
     }
 
@@ -1967,10 +2099,68 @@ impl FbbtWork {
         lp: &LpProblem,
         lb: &mut [f64],
         ub: &mut [f64],
+        conflicts: &ConflictPool,
         max_pops: usize,
     ) -> bool {
         let mut pops = 0usize;
-        while let Some(i) = self.queue.pop_front() {
+        loop {
+            // 1. Drain unit propagation over learned binary conflict clauses first (very fast!).
+            if conflicts.clauses.is_empty() {
+                self.fixed_bin_queue.clear();
+            } else {
+                while let Some(c) = self.fixed_bin_queue.pop_front() {
+                    for &cid in &conflicts.col_clauses[c] {
+                        let clause = &conflicts.clauses[cid];
+                        let mut satisfied = false;
+                        let mut unassigned_cnt = 0usize;
+                        let mut unit_lit: (usize, bool) = (0, false);
+
+                        for &(lc_u32, forbid_val) in clause {
+                            let lc = lc_u32 as usize;
+                            let is_fixed_one = lb[lc] > 0.5;
+                            let is_fixed_zero = ub[lc] < 0.5;
+                            if (forbid_val && is_fixed_zero) || (!forbid_val && is_fixed_one) {
+                                satisfied = true;
+                                break;
+                            }
+                            if !is_fixed_one && !is_fixed_zero {
+                                unassigned_cnt += 1;
+                                unit_lit = (lc, forbid_val);
+                                if unassigned_cnt > 1 {
+                                    break;
+                                }
+                            }
+                        }
+                        if satisfied || unassigned_cnt > 1 {
+                            continue;
+                        }
+                        if unassigned_cnt == 0 {
+                            return false;
+                        }
+                        // Unit propagation: force `unit_lit.0` away from `unit_lit.1`.
+                        let (uc, forbid_val) = unit_lit;
+                        if forbid_val {
+                            ub[uc] = 0.0;
+                        } else {
+                            lb[uc] = 1.0;
+                        }
+                        if lb[uc] > ub[uc] + BOUND_TOL {
+                            return false;
+                        }
+                        self.fixed_bin_queue.push_back(uc);
+                        for &r2 in &lp.col_rows[lp.col_starts[uc]..lp.col_starts[uc + 1]] {
+                            if !self.in_queue[r2] {
+                                self.in_queue[r2] = true;
+                                self.queue.push_back(r2);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(i) = self.queue.pop_front() else {
+                break;
+            };
             self.in_queue[i] = false;
             pops += 1;
             if pops > max_pops {
@@ -2095,6 +2285,11 @@ impl FbbtWork {
                     return false;
                 }
                 if tightened {
+                    if reduced.vars[j].var_type == VarType::Binary
+                        && (ub[j] - lb[j]).abs() <= BOUND_TOL
+                    {
+                        self.fixed_bin_queue.push_back(j);
+                    }
                     for &r2 in &lp.col_rows[lp.col_starts[j]..lp.col_starts[j + 1]] {
                         if r2 != i && !self.in_queue[r2] {
                             self.in_queue[r2] = true;
@@ -2105,6 +2300,119 @@ impl FbbtWork {
             }
         }
         true
+    }
+}
+
+/// Extracts and minimizes a globally valid binary conflict clause from an infeasible node.
+///
+/// Only learns when EVERY bound change on the node path is an unconditional binary branching
+/// decision (never from incumbent-dependent local reduced-cost fixings).
+#[allow(clippy::too_many_arguments)]
+fn learn_conflict_from_node(
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    lp: &LpProblem,
+    root_lb: &mut [f64],
+    root_ub: &mut [f64],
+    work_lb: &mut [f64],
+    work_ub: &mut [f64],
+    changes: &[BoundChange],
+    fbbt_failed: bool,
+    fbbt: &mut FbbtWork,
+    conflicts: &mut ConflictPool,
+    debug_sol: Option<&DebugSolution>,
+) {
+    if changes.is_empty() || changes.len() > 20 {
+        return;
+    }
+
+    // Require every bound change on the path to be a pure binary branching decision.
+    let mut lits: Vec<(u32, bool)> = Vec::with_capacity(changes.len());
+    for bc in changes {
+        if bc.from_rc_fix {
+            return;
+        }
+        let c = bc.col as usize;
+        if reduced.vars[c].var_type != VarType::Binary {
+            return;
+        }
+        let val = if bc.is_lower && bc.bound >= 0.5 {
+            true
+        } else if !bc.is_lower && bc.bound <= 0.5 {
+            false
+        } else {
+            return;
+        };
+        if let Some(&(_, prev_v)) = lits.iter().find(|&&(col, _)| col == bc.col) {
+            if prev_v != val {
+                return;
+            }
+            continue;
+        }
+        lits.push((bc.col, val));
+    }
+
+    if lits.is_empty() {
+        return;
+    }
+
+    // Greedily shrink `lits` via fast FBBT deletion whenever FBBT refutes `lits`.
+    if fbbt_failed {
+        let mut idx = 0usize;
+        while idx < lits.len() && lits.len() > 1 {
+            let removed = lits.remove(idx);
+            work_lb.copy_from_slice(root_lb);
+            work_ub.copy_from_slice(root_ub);
+            let still_infeas =
+                !fbbt.propagate_from_literals(reduced, lp, work_lb, work_ub, &lits, conflicts);
+            if !still_infeas {
+                lits.insert(idx, removed);
+                idx += 1;
+            }
+        }
+    } else if lits.len() > 8 {
+        return;
+    }
+
+    if lits.len() == 1 {
+        // Global unit conflict: fix variable permanently in root bounds!
+        let (col_u32, forbid_val) = lits[0];
+        let c = col_u32 as usize;
+        let orig_c = ColIdx(map.reduced_to_orig[c] as u32);
+        if forbid_val {
+            if root_ub[c] > 0.5 {
+                if let Some(dbg) = debug_sol {
+                    dbg.check_var_bound(orig_c, root_lb[c], 0.0, "conflict_unit_fix_zero");
+                }
+                root_ub[c] = 0.0;
+            }
+        } else if root_lb[c] < 0.5 {
+            if let Some(dbg) = debug_sol {
+                dbg.check_var_bound(orig_c, 1.0, root_ub[c], "conflict_unit_fix_one");
+            }
+            root_lb[c] = 1.0;
+        }
+        return;
+    }
+
+    if lits.len() <= 10 {
+        if let Some(dbg) = debug_sol {
+            let mut cols = Vec::with_capacity(lits.len());
+            let mut vals = Vec::with_capacity(lits.len());
+            let mut zero_cnt = 0usize;
+            for &(col_u32, forbid_val) in &lits {
+                cols.push(ColIdx(map.reduced_to_orig[col_u32 as usize] as u32));
+                if forbid_val {
+                    vals.push(1.0);
+                } else {
+                    vals.push(-1.0);
+                    zero_cnt += 1;
+                }
+            }
+            let rhs = ((lits.len() - 1) as f64) - (zero_cnt as f64);
+            dbg.check_le_cut(&cols, &vals, rhs, "conflict_clause");
+        }
+        conflicts.add_clause(lits);
     }
 }
 
@@ -2193,6 +2501,7 @@ fn apply_local_reduced_cost_fixing(
                         col: j as u32,
                         is_lower: false,
                         bound: new_ub,
+                        from_rc_fix: true,
                     });
                 }
             }
@@ -2207,6 +2516,7 @@ fn apply_local_reduced_cost_fixing(
                         col: j as u32,
                         is_lower: true,
                         bound: new_lb,
+                        from_rc_fix: true,
                     });
                 }
             }

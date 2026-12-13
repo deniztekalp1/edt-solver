@@ -106,6 +106,16 @@ pub fn run_root_cut_loop(
 
     let max_cut_nnz = (n / 3).clamp(60, 180);
 
+    // Precompute binary variable mask for Knapsack Cover cuts.
+    let is_bin: Vec<bool> = reduced
+        .vars
+        .iter()
+        .enumerate()
+        .map(|(j, v)| {
+            v.var_type == VarType::Binary && lp.col_lb[j] >= -1e-9 && lp.col_ub[j] <= 1.0 + 1e-9
+        })
+        .collect();
+
     // Precompute which original rows have all-integer coefficients on integer variables.
     let row_is_int_slack = detect_integer_slack_rows(lp, &is_int);
 
@@ -155,7 +165,28 @@ pub fn run_root_cut_loop(
             &mut pool,
         );
 
-        // 2. Separate GMI cuts from optimal simplex tableau (skip if time is nearly up).
+        // 2. Separate Lifted Minimal Knapsack Cover cuts on original rows.
+        separate_knapsack_cover_cuts(
+            lp,
+            &cur_primal,
+            &is_bin,
+            orig_num_rows,
+            max_cut_nnz,
+            &mut pool,
+        );
+
+        // 3. Separate Zero-Half ({0, 1/2}-CG) cuts on pure-integer rows (1-row, 2-row, and GF(2)).
+        separate_zero_half_cuts(
+            lp,
+            &cur_primal,
+            &is_int,
+            &row_is_int_slack,
+            orig_num_rows,
+            max_cut_nnz,
+            &mut pool,
+        );
+
+        // 4. Separate GMI cuts from optimal simplex tableau (skip if time is nearly up).
         if t0.elapsed().as_secs_f64() < cut_cfg.time_budget_s * 0.85 {
             separate_gmi_cuts(
                 lp,
@@ -1061,6 +1092,672 @@ fn generate_cmir_from_row(
     best_row_cut
 }
 
+/// Separates Lifted Minimal Knapsack Cover cuts using exact sequential 0-1 DP lifting.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn separate_knapsack_cover_cuts(
+    lp: &LpProblem,
+    primal: &[f64],
+    is_bin: &[bool],
+    orig_num_rows: usize,
+    max_cut_nnz: usize,
+    out: &mut Vec<Cut>,
+) {
+    let n = lp.num_cols;
+    let mut cut_dense = vec![0.0_f64; n];
+    let mut cut_mark = vec![0u32; n];
+    let mut cut_idx: Vec<usize> = Vec::new();
+    let mut cut_stamp = 1u32;
+
+    for r in 0..orig_num_rows {
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        let len = end - start;
+        if !(3..=200).contains(&len) {
+            continue;
+        }
+
+        for dir in 0..2u8 {
+            let (sign, raw_rhs) = if dir == 0 {
+                if !lp.row_rhs[r].is_finite() {
+                    continue;
+                }
+                (1.0, lp.row_rhs[r])
+            } else {
+                if !lp.row_lhs[r].is_finite() {
+                    continue;
+                }
+                (-1.0, -lp.row_lhs[r])
+            };
+
+            // Extract binary knapsack `sum w_k y_k <= b_knap` with `w_k > 0`, `y_k in {0, 1}`.
+            let mut b_knap = raw_rhs;
+            // (col, weight, complemented, y_lp_val)
+            let mut items: Vec<(usize, f64, bool, f64)> = Vec::with_capacity(len);
+            let mut valid = true;
+            let mut total_w = 0.0_f64;
+            let mut has_frac = false;
+
+            for pos in start..end {
+                let c = lp.row_cols[pos];
+                let a = sign * lp.row_vals[pos];
+                if a.abs() <= 1e-12 {
+                    continue;
+                }
+                if is_bin[c] && (lp.col_ub[c] - lp.col_lb[c]) > 0.5 {
+                    let x = primal[c].clamp(0.0, 1.0);
+                    if a > 0.0 {
+                        items.push((c, a, false, x));
+                        total_w += a;
+                        if x > 1e-4 && x < 1.0 - 1e-4 {
+                            has_frac = true;
+                        }
+                    } else {
+                        let w = -a;
+                        let y = 1.0 - x;
+                        b_knap += w;
+                        items.push((c, w, true, y));
+                        total_w += w;
+                        if y > 1e-4 && y < 1.0 - 1e-4 {
+                            has_frac = true;
+                        }
+                    }
+                } else if a > 0.0 {
+                    if lp.col_lb[c].is_finite() {
+                        b_knap -= a * lp.col_lb[c];
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                } else if lp.col_ub[c].is_finite() {
+                    b_knap -= a * lp.col_ub[c];
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+
+            if !valid
+                || !has_frac
+                || items.len() < 3
+                || b_knap <= 1e-6
+                || total_w <= b_knap + 1e-6 * (1.0 + b_knap.abs())
+            {
+                continue;
+            }
+
+            // Try two greedy cover orderings: (0) ascending (1 - y)/w, (1) descending y then w.
+            let mut best_cut: Option<Cut> = None;
+            for order_mode in 0..2u8 {
+                let mut order: Vec<usize> = (0..items.len()).collect();
+                if order_mode == 0 {
+                    order.sort_by(|&i, &j| {
+                        let si = (1.0 - items[i].3) / items[i].1.max(1e-9);
+                        let sj = (1.0 - items[j].3) / items[j].1.max(1e-9);
+                        si.total_cmp(&sj)
+                            .then_with(|| items[j].1.total_cmp(&items[i].1))
+                            .then_with(|| items[i].0.cmp(&items[j].0))
+                    });
+                } else {
+                    order.sort_by(|&i, &j| {
+                        items[j]
+                            .3
+                            .total_cmp(&items[i].3)
+                            .then_with(|| items[j].1.total_cmp(&items[i].1))
+                            .then_with(|| items[i].0.cmp(&items[j].0))
+                    });
+                }
+
+                // Greedily build a cover C with sum_{k in C} w_k > b_knap.
+                let cover_eps = 1e-6 * (1.0 + b_knap.abs());
+                let mut in_cover = vec![false; items.len()];
+                let mut cover: Vec<usize> = Vec::new();
+                let mut cover_w = 0.0_f64;
+                for &idx in &order {
+                    cover.push(idx);
+                    in_cover[idx] = true;
+                    cover_w += items[idx].1;
+                    if cover_w > b_knap + cover_eps {
+                        break;
+                    }
+                }
+                if cover_w <= b_knap + cover_eps || cover.len() < 2 {
+                    continue;
+                }
+
+                // Make C minimal by dropping redundant items (lowest y first, then smallest weight).
+                cover.sort_by(|&i, &j| {
+                    items[i]
+                        .3
+                        .total_cmp(&items[j].3)
+                        .then_with(|| items[i].1.total_cmp(&items[j].1))
+                });
+                let mut minimal_cover: Vec<usize> = Vec::with_capacity(cover.len());
+                for idx in cover {
+                    if cover_w - items[idx].1 > b_knap + cover_eps {
+                        cover_w -= items[idx].1;
+                        in_cover[idx] = false;
+                    } else {
+                        minimal_cover.push(idx);
+                    }
+                }
+
+                let r_size = minimal_cover.len();
+                if !(2..=40).contains(&r_size) {
+                    continue;
+                }
+                let cover_rhs = r_size - 1;
+
+                // Exact sequential 0-1 DP lifting:
+                // min_weight[k] = lower bound on min weight of already-lifted items achieving coeff sum >= k.
+                minimal_cover.sort_by(|&i, &j| items[i].1.total_cmp(&items[j].1));
+                let mut min_weight = vec![f64::INFINITY; cover_rhs + 1];
+                min_weight[0] = 0.0;
+                let mut pref = 0.0_f64;
+                for (k, &idx) in minimal_cover.iter().take(cover_rhs).enumerate() {
+                    pref += items[idx].1;
+                    min_weight[k + 1] = pref;
+                }
+
+                let mut lifted_coeffs = vec![0usize; items.len()];
+                for &idx in &minimal_cover {
+                    lifted_coeffs[idx] = 1;
+                }
+
+                // Lift non-cover items in descending LP value order (so active items get max lifting).
+                let mut non_cover: Vec<usize> =
+                    (0..items.len()).filter(|&idx| !in_cover[idx]).collect();
+                non_cover.sort_by(|&i, &j| {
+                    items[j]
+                        .3
+                        .total_cmp(&items[i].3)
+                        .then_with(|| items[j].1.total_cmp(&items[i].1))
+                        .then_with(|| items[i].0.cmp(&items[j].0))
+                });
+
+                let dp_tol = 1e-6 * (1.0 + b_knap.abs());
+                for idx in non_cover {
+                    let w_j = items[idx].1;
+                    let b_rem = b_knap - w_j;
+                    if b_rem < -dp_tol {
+                        continue;
+                    }
+                    let mut k_star = 0usize;
+                    for (k, &mw) in min_weight.iter().enumerate() {
+                        if mw <= b_rem + dp_tol {
+                            k_star = k;
+                        }
+                    }
+                    let alpha = cover_rhs.saturating_sub(k_star);
+                    if alpha > 0 {
+                        lifted_coeffs[idx] = alpha;
+                        for k in (1..=cover_rhs).rev() {
+                            let prev_k = k.saturating_sub(alpha);
+                            let cand_w = min_weight[prev_k] + w_j;
+                            if cand_w < min_weight[k] {
+                                min_weight[k] = cand_w;
+                            }
+                        }
+                    }
+                }
+
+                // Quick violation check in y-space before uncomplementing.
+                let lhs_y: f64 = lifted_coeffs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &a)| (a as f64) * items[idx].3)
+                    .sum();
+                if lhs_y <= (cover_rhs as f64) + 1e-3 {
+                    continue;
+                }
+
+                // Uncomplement back to original reduced variables x.
+                cut_stamp = cut_stamp.wrapping_add(1);
+                if cut_stamp == 0 {
+                    cut_mark.fill(0);
+                    cut_stamp = 1;
+                }
+                cut_idx.clear();
+                let mut rhs_x = cover_rhs as f64;
+                for (idx, &alpha) in lifted_coeffs.iter().enumerate() {
+                    if alpha == 0 {
+                        continue;
+                    }
+                    let (col, _, comp, _) = items[idx];
+                    let a_f = alpha as f64;
+                    if comp {
+                        rhs_x -= a_f;
+                        add_dense_entry(
+                            col,
+                            -a_f,
+                            &mut cut_dense,
+                            &mut cut_mark,
+                            cut_stamp,
+                            &mut cut_idx,
+                        );
+                    } else {
+                        add_dense_entry(
+                            col,
+                            a_f,
+                            &mut cut_dense,
+                            &mut cut_mark,
+                            cut_stamp,
+                            &mut cut_idx,
+                        );
+                    }
+                }
+
+                if let Some(cut) =
+                    finalize_and_filter_cut(lp, primal, &cut_idx, &cut_dense, rhs_x, max_cut_nnz)
+                    && best_cut
+                        .as_ref()
+                        .is_none_or(|prev| cut.efficacy > prev.efficacy)
+                {
+                    best_cut = Some(cut);
+                }
+            }
+
+            if let Some(cut) = best_cut {
+                out.push(cut);
+            }
+        }
+    }
+}
+
+/// Pure-integer `<=` row candidate for Zero-Half (`{0, 1/2}`-CG) cut separation.
+struct ZhRow {
+    orig_row: usize,
+    is_negated: bool,
+    cols: Vec<usize>,
+    coeffs: Vec<i64>,
+    rhs: i64,
+    slack: f64,
+    odd_cols: Vec<usize>,
+    shifted_rhs_odd: bool,
+}
+
+/// Separates Zero-Half (`{0, 1/2}`-CG) cuts from 1-row, 2-row, and GF(2) tight-row combinations.
+#[allow(clippy::too_many_lines)]
+fn separate_zero_half_cuts(
+    lp: &LpProblem,
+    primal: &[f64],
+    is_int: &[bool],
+    row_is_int_slack: &[bool],
+    orig_num_rows: usize,
+    max_cut_nnz: usize,
+    out: &mut Vec<Cut>,
+) {
+    let n = lp.num_cols;
+    let mut best_bound: Vec<Option<(bool, i64, f64)>> = vec![None; n];
+    for j in 0..n {
+        if !is_int[j] {
+            continue;
+        }
+        let l = lp.col_lb[j];
+        let u = lp.col_ub[j];
+        let x = primal[j];
+        let l_ok = l.is_finite() && (l - l.round()).abs() <= 1e-9 && l.abs() <= 1e9;
+        let u_ok = u.is_finite() && (u - u.round()).abs() <= 1e-9 && u.abs() <= 1e9;
+        let dl = if l_ok {
+            (x - l).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        let du = if u_ok {
+            (u - x).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        if l_ok && (!u_ok || dl <= du) {
+            best_bound[j] = Some((false, l.round() as i64, dl));
+        } else if u_ok {
+            best_bound[j] = Some((true, u.round() as i64, du));
+        }
+    }
+
+    let mut zh_rows: Vec<ZhRow> = Vec::new();
+    for r in 0..orig_num_rows {
+        if !row_is_int_slack[r] {
+            continue;
+        }
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        let len = end - start;
+        if len == 0 || len > 64 {
+            continue;
+        }
+
+        let mut act = 0.0_f64;
+        let mut all_valid = true;
+        for pos in start..end {
+            let c = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            if best_bound[c].is_none() || a.abs() > 1e7 {
+                all_valid = false;
+                break;
+            }
+            act += a * primal[c];
+        }
+        if !all_valid {
+            continue;
+        }
+
+        for dir in 0..2u8 {
+            let (sign, raw_rhs, slack) = if dir == 0 {
+                if !lp.row_rhs[r].is_finite() {
+                    continue;
+                }
+                (1.0, lp.row_rhs[r], lp.row_rhs[r] - act)
+            } else {
+                if !lp.row_lhs[r].is_finite() {
+                    continue;
+                }
+                (-1.0, -lp.row_lhs[r], act - lp.row_lhs[r])
+            };
+            if slack > 0.85 || raw_rhs.abs() > 1e9 {
+                continue;
+            }
+            let rhs_int = (raw_rhs + 1e-7).floor() as i64;
+            let mut cols = Vec::with_capacity(len);
+            let mut coeffs = Vec::with_capacity(len);
+            let mut odd_cols = Vec::new();
+            let mut shifted_rhs_parity = rhs_int.rem_euclid(2) as u8;
+
+            for pos in start..end {
+                let c = lp.row_cols[pos];
+                let a_i = (sign * lp.row_vals[pos]).round() as i64;
+                if a_i == 0 {
+                    continue;
+                }
+                cols.push(c);
+                coeffs.push(a_i);
+                if a_i.rem_euclid(2) == 1 {
+                    odd_cols.push(c);
+                    if let Some((_, b_int, _)) = best_bound[c]
+                        && b_int.rem_euclid(2) == 1
+                    {
+                        shifted_rhs_parity ^= 1;
+                    }
+                }
+            }
+            if cols.is_empty() {
+                continue;
+            }
+            zh_rows.push(ZhRow {
+                orig_row: r,
+                is_negated: dir == 1,
+                cols,
+                coeffs,
+                rhs: rhs_int,
+                slack: slack.max(0.0),
+                odd_cols,
+                shifted_rhs_odd: shifted_rhs_parity == 1,
+            });
+            if zh_rows.len() >= 1500 {
+                break;
+            }
+        }
+        if zh_rows.len() >= 1500 {
+            break;
+        }
+    }
+
+    if zh_rows.is_empty() {
+        return;
+    }
+
+    let mut cut_dense = vec![0.0_f64; n];
+    let mut cut_mark = vec![0u32; n];
+    let mut cut_idx: Vec<usize> = Vec::new();
+    let mut cut_stamp = 1u32;
+    let mut acc_vals = vec![0i64; n];
+    let mut acc_mark = vec![0u32; n];
+    let mut acc_idx: Vec<usize> = Vec::new();
+    let mut acc_stamp = 1u32;
+
+    let mut emit_zh_combo = |row_ids: &[usize], out_cuts: &mut Vec<Cut>| {
+        acc_stamp = acc_stamp.wrapping_add(1);
+        if acc_stamp == 0 {
+            acc_mark.fill(0);
+            acc_stamp = 1;
+        }
+        acc_idx.clear();
+        let mut sum_rhs = 0i64;
+        for &rid in row_ids {
+            let row = &zh_rows[rid];
+            sum_rhs = sum_rhs.saturating_add(row.rhs);
+            for (&c, &a) in row.cols.iter().zip(row.coeffs.iter()) {
+                if acc_mark[c] == acc_stamp {
+                    acc_vals[c] = acc_vals[c].saturating_add(a);
+                } else {
+                    acc_mark[c] = acc_stamp;
+                    acc_vals[c] = a;
+                    acc_idx.push(c);
+                }
+            }
+        }
+        if sum_rhs.abs() > 1_000_000_000 {
+            return;
+        }
+
+        let mut shifted_rhs = sum_rhs;
+        for &c in &acc_idx {
+            let a = acc_vals[c];
+            if a == 0 {
+                continue;
+            }
+            let Some((_, b_int, _)) = best_bound[c] else {
+                return;
+            };
+            shifted_rhs = shifted_rhs.saturating_sub(a.saturating_mul(b_int));
+        }
+        if shifted_rhs.rem_euclid(2) == 0 {
+            return;
+        }
+
+        let mut rhs_x = shifted_rhs.div_euclid(2) as f64;
+        cut_stamp = cut_stamp.wrapping_add(1);
+        if cut_stamp == 0 {
+            cut_mark.fill(0);
+            cut_stamp = 1;
+        }
+        cut_idx.clear();
+
+        for &c in &acc_idx {
+            let a = acc_vals[c];
+            if a == 0 {
+                continue;
+            }
+            let Some((use_ub, b_int, _)) = best_bound[c] else {
+                return;
+            };
+            let coeff = if use_ub {
+                -(-a).div_euclid(2)
+            } else {
+                a.div_euclid(2)
+            };
+            rhs_x += (coeff as f64) * (b_int as f64);
+            if coeff != 0 {
+                add_dense_entry(
+                    c,
+                    coeff as f64,
+                    &mut cut_dense,
+                    &mut cut_mark,
+                    cut_stamp,
+                    &mut cut_idx,
+                );
+            }
+        }
+
+        if let Some(cut) =
+            finalize_and_filter_cut(lp, primal, &cut_idx, &cut_dense, rhs_x, max_cut_nnz)
+        {
+            out_cuts.push(cut);
+        }
+    };
+
+    // 1. Single-row {0, 1/2} cuts.
+    for (rid, row) in zh_rows.iter().enumerate() {
+        if !row.shifted_rhs_odd {
+            continue;
+        }
+        let odd_dist: f64 = row
+            .odd_cols
+            .iter()
+            .filter_map(|&c| best_bound[c].map(|(_, _, d)| d))
+            .sum();
+        if row.slack + odd_dist < 0.98 {
+            emit_zh_combo(&[rid], out);
+        }
+    }
+
+    // 2. Two-row {0, 1/2} cuts sharing a fractional odd column.
+    let mut col_to_odd_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (rid, row) in zh_rows.iter().enumerate() {
+        for &c in &row.odd_cols {
+            if let Some((_, _, d)) = best_bound[c]
+                && d > 1e-3
+                && col_to_odd_rows[c].len() < 16
+            {
+                col_to_odd_rows[c].push(rid);
+            }
+        }
+    }
+
+    let mut pairs_checked = 0usize;
+    for rows_for_col in &col_to_odd_rows {
+        if rows_for_col.len() < 2 {
+            continue;
+        }
+        for i in 0..rows_for_col.len() {
+            let r1 = rows_for_col[i];
+            for &r2 in &rows_for_col[i + 1..] {
+                if zh_rows[r1].shifted_rhs_odd == zh_rows[r2].shifted_rhs_odd {
+                    continue;
+                }
+                if zh_rows[r1].slack + zh_rows[r2].slack >= 0.95 {
+                    continue;
+                }
+                emit_zh_combo(&[r1, r2], out);
+                pairs_checked += 1;
+                if pairs_checked >= 600 {
+                    break;
+                }
+            }
+            if pairs_checked >= 600 {
+                break;
+            }
+        }
+        if pairs_checked >= 600 {
+            break;
+        }
+    }
+
+    // 3. Multi-row GF(2) elimination on near-tight integer rows (deduplicating `<=`/`>=` of equalities).
+    let tight_ids: Vec<usize> = zh_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            if r.slack > 1e-4 || r.odd_cols.is_empty() {
+                return false;
+            }
+            // For equality rows, keep only the non-negated side in GF(2) so identical mod-2 rows aren't duplicated.
+            let is_eq = lp.row_lhs[r.orig_row].is_finite()
+                && lp.row_rhs[r.orig_row].is_finite()
+                && (lp.row_rhs[r.orig_row] - lp.row_lhs[r.orig_row]).abs() <= 1e-9;
+            !(is_eq && r.is_negated)
+        })
+        .map(|(id, _)| id)
+        .take(200)
+        .collect();
+    if tight_ids.len() >= 3 {
+        let mut frac_cols: Vec<(usize, f64)> = Vec::new();
+        let mut col_seen = vec![false; n];
+        for &rid in &tight_ids {
+            for &c in &zh_rows[rid].odd_cols {
+                if !col_seen[c]
+                    && let Some((_, _, d)) = best_bound[c]
+                    && d > 0.05
+                {
+                    col_seen[c] = true;
+                    frac_cols.push((c, d));
+                }
+            }
+        }
+        frac_cols.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        frac_cols.truncate(128);
+
+        if !frac_cols.is_empty() {
+            let mut col_to_bit = vec![usize::MAX; n];
+            for (bit, &(c, _)) in frac_cols.iter().enumerate() {
+                col_to_bit[c] = bit;
+            }
+
+            let mut basis_rows: Vec<(u64, u64, bool, Vec<usize>)> =
+                Vec::with_capacity(tight_ids.len());
+            for &rid in &tight_ids {
+                let mut lo = 0u64;
+                let mut hi = 0u64;
+                for &c in &zh_rows[rid].odd_cols {
+                    let b = col_to_bit[c];
+                    if b < 64 {
+                        lo ^= 1u64 << b;
+                    } else if b < 128 {
+                        hi ^= 1u64 << (b - 64);
+                    }
+                }
+                basis_rows.push((lo, hi, zh_rows[rid].shifted_rhs_odd, vec![rid]));
+            }
+
+            let mut pivot_row = 0usize;
+            for bit in 0..frac_cols.len() {
+                let mask_lo = if bit < 64 { 1u64 << bit } else { 0 };
+                let mask_hi = if bit >= 64 { 1u64 << (bit - 64) } else { 0 };
+                let found = (pivot_row..basis_rows.len()).find(|&r| {
+                    (basis_rows[r].0 & mask_lo) != 0 || (basis_rows[r].1 & mask_hi) != 0
+                });
+                let Some(p) = found else {
+                    continue;
+                };
+                basis_rows.swap(pivot_row, p);
+                let (p_lo, p_hi, p_par, p_src) = basis_rows[pivot_row].clone();
+
+                for (r, row) in basis_rows.iter_mut().enumerate() {
+                    if r == pivot_row {
+                        continue;
+                    }
+                    if (row.0 & mask_lo) != 0 || (row.1 & mask_hi) != 0 {
+                        if row.3.len() + p_src.len() > 8 {
+                            continue;
+                        }
+                        row.0 ^= p_lo;
+                        row.1 ^= p_hi;
+                        row.2 ^= p_par;
+                        for &s in &p_src {
+                            if let Some(pos) = row.3.iter().position(|&x| x == s) {
+                                row.3.swap_remove(pos);
+                            } else {
+                                row.3.push(s);
+                            }
+                        }
+                    }
+                }
+                pivot_row += 1;
+            }
+
+            let mut gf2_emitted = 0usize;
+            for &(lo, hi, odd_rhs, ref src) in &basis_rows {
+                if lo == 0 && hi == 0 && odd_rhs && src.len() >= 2 && src.len() <= 8 {
+                    emit_zh_combo(src, out);
+                    gf2_emitted += 1;
+                    if gf2_emitted >= 40 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Safely drops tiny coefficients (relaxing RHS using variable bounds), normalizes the cut,
 /// checks conditioning, sparsity, and efficacy, and returns `Some(Cut)` if valid and useful.
 fn finalize_and_filter_cut(
@@ -1489,5 +2186,151 @@ mod tests {
             "expected VUB c-MIR to jump bound from 17.5 to 25.0, got {}",
             sol1.obj_value
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn knapsack_cover_and_zero_half_cuts_tighten_and_pass_paranoia() {
+        let prob = MipProblem::new(
+            "knap_zh".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x3".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "k0".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 5.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
+                vals: vec![3.0, 3.0, 3.0, 3.0],
+            }],
+        );
+        let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0], 1e-6);
+        let pre = presolve_mip(&prob, Some(&dbg));
+        let lp = LpProblem::from_mip(&pre.reduced, None, None);
+        let sol0 = solve_lp(&lp, &LpConfig::default());
+        assert!((sol0.obj_value - (-5.0 / 3.0)).abs() < 1e-7);
+
+        let is_bin = vec![true; lp.num_cols];
+        let mut kc_pool = Vec::new();
+        separate_knapsack_cover_cuts(&lp, &sol0.primal, &is_bin, lp.num_rows, 50, &mut kc_pool);
+        assert!(!kc_pool.is_empty(), "expected lifted knapsack cover cut");
+        for cut in &kc_pool {
+            let orig_cols: Vec<ColIdx> = cut
+                .cols
+                .iter()
+                .map(|&c| ColIdx(pre.map.reduced_to_orig[c] as u32))
+                .collect();
+            dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_knapsack_cover");
+        }
+
+        // 3-cycle odd hole: x0+x1 <= 1, x1+x2 <= 1, x0+x2 <= 1 -> GF(2) zero-half cut x0+x1+x2 <= 1.
+        let odd_hole = MipProblem::new(
+            "odd_hole".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "e01".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "e12".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "e02".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        let dbg2 = DebugSolution::new(vec![1.0, 0.0, 0.0], 1e-6);
+        let lp2 = LpProblem::from_mip(&odd_hole, None, None);
+        let sol2 = solve_lp(&lp2, &LpConfig::default());
+        assert!((sol2.obj_value - (-1.5)).abs() < 1e-7);
+
+        let is_int = vec![true; 3];
+        let row_int = detect_integer_slack_rows(&lp2, &is_int);
+        let mut zh_pool = Vec::new();
+        separate_zero_half_cuts(
+            &lp2,
+            &sol2.primal,
+            &is_int,
+            &row_int,
+            lp2.num_rows,
+            50,
+            &mut zh_pool,
+        );
+        assert!(!zh_pool.is_empty(), "expected GF(2) zero-half odd-hole cut");
+        for cut in &zh_pool {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg2.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_zero_half");
+        }
     }
 }
