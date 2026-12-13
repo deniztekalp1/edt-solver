@@ -117,10 +117,12 @@ impl PartialOrd for SearchNode {
 
 impl Ord for SearchNode {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Min-heap on `dual_bound`, tie-broken deterministically by lowest `NodeId`.
+        // Min-heap on `dual_bound`; on ties (e.g., flat-objective feasibility MIPs),
+        // prefer deepest node first (DFS tie-breaking) to drive CDCL conflicts & primal solutions.
         other
             .dual_bound
             .total_cmp(&self.dual_bound)
+            .then_with(|| self.depth.cmp(&other.depth))
             .then_with(|| other.id.cmp(&self.id))
     }
 }
@@ -1151,6 +1153,9 @@ pub fn run_branch_and_bound(
         }
     }
     let mut pseudocosts = Pseudocosts::new(n);
+    let mut sb_lp_iters = 0u64;
+    let mut global_unit_fixings = 0usize;
+    let mut last_global_prop_fixings = 0usize;
 
     // Initialize B&B tree with root children.
     let mut open_nodes: BinaryHeap<SearchNode> = BinaryHeap::new();
@@ -1174,6 +1179,7 @@ pub fn run_branch_and_bound(
         &root_basis,
         &int_vars,
         &mut pseudocosts,
+        &conflicts,
         root_min_obj,
         inc.min_obj,
         config.enable_strong_branching,
@@ -1181,6 +1187,7 @@ pub fn run_branch_and_bound(
         config.seed,
         (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0),
         &mut lp_iters,
+        &mut sb_lp_iters,
     );
 
     match branch_result {
@@ -1416,7 +1423,11 @@ pub fn run_branch_and_bound(
                             active_plunge = None;
                             break;
                         }
-                        FarkasLearnResult::UnitFixed | FarkasLearnResult::ClauseAdded => {
+                        FarkasLearnResult::UnitFixed => {
+                            learned_via_farkas = true;
+                            global_unit_fixings += 1;
+                        }
+                        FarkasLearnResult::ClauseAdded => {
                             learned_via_farkas = true;
                         }
                         FarkasLearnResult::NoClause => {}
@@ -1438,6 +1449,14 @@ pub fn run_branch_and_bound(
                         &mut conflicts,
                         debug_sol,
                     );
+                }
+                if global_unit_fixings >= last_global_prop_fixings + 4 {
+                    last_global_prop_fixings = global_unit_fixings;
+                    if !fbbt.propagate_all(reduced, &lp, &mut root_lb, &mut root_ub) {
+                        open_nodes.clear();
+                        active_plunge = None;
+                        break;
+                    }
                 }
                 plunge_steps = 0;
                 continue;
@@ -1485,11 +1504,27 @@ pub fn run_branch_and_bound(
             polish_reduced_solution(reduced, &mut polished);
             let orig_vals = map.unmap_solution(&polished);
             if inc.try_accept(orig_problem, orig_vals, node.id, start_time, &mut trace) {
+                if global_unit_fixings >= last_global_prop_fixings + 4 {
+                    last_global_prop_fixings = global_unit_fixings;
+                    if !fbbt.propagate_all(reduced, &lp, &mut root_lb, &mut root_ub) {
+                        open_nodes.clear();
+                        active_plunge = None;
+                        break;
+                    }
+                }
                 plunge_steps = 0;
                 continue;
             }
             // If verify_original_solution already succeeded without improving incumbent, fathom!
             if verify_original_solution(orig_problem, &map.unmap_solution(&polished)).is_some() {
+                if global_unit_fixings >= last_global_prop_fixings + 4 {
+                    last_global_prop_fixings = global_unit_fixings;
+                    if !fbbt.propagate_all(reduced, &lp, &mut root_lb, &mut root_ub) {
+                        open_nodes.clear();
+                        active_plunge = None;
+                        break;
+                    }
+                }
                 plunge_steps = 0;
                 continue;
             }
@@ -1647,14 +1682,24 @@ pub fn run_branch_and_bound(
                 &mut extra_changes,
             );
             if !rc_ok {
+                if global_unit_fixings >= last_global_prop_fixings + 4 {
+                    last_global_prop_fixings = global_unit_fixings;
+                    if !fbbt.propagate_all(reduced, &lp, &mut root_lb, &mut root_ub) {
+                        open_nodes.clear();
+                        active_plunge = None;
+                        break;
+                    }
+                }
                 plunge_steps = 0;
                 continue;
             }
         }
 
-        // Select branching variable using reliability / pseudocost branching.
+        // Select branching variable using full reliability + VSIDS hybrid branching.
         let child_basis = Arc::new(lp_sol.basis);
-        let use_sb = config.enable_strong_branching && node.depth <= 6 && nodes_processed <= 150;
+        let use_sb = config.enable_strong_branching
+            && node.depth <= 12
+            && sb_lp_iters <= (lp_iters / 4) + 6_000;
         let rem_sb = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
         let choice = select_branching_var(
             reduced,
@@ -1667,6 +1712,7 @@ pub fn run_branch_and_bound(
             &child_basis,
             &int_vars,
             &mut pseudocosts,
+            &conflicts,
             node_lp_min_obj,
             inc.min_obj,
             use_sb,
@@ -1674,6 +1720,7 @@ pub fn run_branch_and_bound(
             config.seed,
             rem_sb,
             &mut lp_iters,
+            &mut sb_lp_iters,
         );
 
         match choice {
@@ -1910,6 +1957,7 @@ fn select_branching_var(
     basis: &Basis,
     int_vars: &[usize],
     pseudocosts: &mut Pseudocosts,
+    conflicts: &ConflictPool,
     parent_min_obj: f64,
     inc_min_obj: Option<f64>,
     enable_strong_branching: bool,
@@ -1917,9 +1965,11 @@ fn select_branching_var(
     seed: u64,
     remaining_time_s: f64,
     lp_iters: &mut u64,
+    sb_lp_iters: &mut u64,
 ) -> BranchChoice {
-    // Gather all fractional integer variables.
+    // Gather all fractional integer variables with hybrid pseudocost + VSIDS conflict scoring.
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
+    let mut max_pscore = 0.0_f64;
     for &j in int_vars {
         let x = primal[j];
         let fl = x.floor();
@@ -1929,6 +1979,7 @@ fn select_branching_var(
         let dist = f_down.min(f_up);
         if dist > INT_TOL {
             let pscore = pseudocosts.product_score(j, f_down);
+            max_pscore = max_pscore.max(pscore);
             fracs.push((j, f_down, pscore));
         }
     }
@@ -1937,14 +1988,28 @@ fn select_branching_var(
         return BranchChoice::AllIntegral;
     }
 
-    // Sort by descending pseudocost score (tie-break by closest to 0.5, then col index).
+    // Blend VSIDS conflict activity: subtle 15% tie-breaker when objective gains exist,
+    // dominant SAT-style conflict driver when objective is flat (e.g., feasibility MIPs).
+    if conflicts.max_activity > 0.0 {
+        let vsids_weight = if max_pscore > 1e-6 {
+            0.15 * max_pscore
+        } else {
+            1.0
+        };
+        for item in &mut fracs {
+            let v_norm = conflicts.normalized_activity(item.0);
+            item.2 += vsids_weight * v_norm;
+        }
+    }
+
+    // Sort by descending hybrid score (tie-break by closest to 0.5, then col index).
     fracs.sort_by(|a, b| {
         b.2.total_cmp(&a.2)
             .then_with(|| (a.1 - 0.5).abs().total_cmp(&(b.1 - 0.5).abs()))
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    // Reliability strong branching on top unreliable candidates when budget allows.
+    // Deterministic reliability strong branching with lookahead cutoff and per-node iter cap.
     if enable_strong_branching && remaining_time_s > 0.05 && fracs.len() > 1 {
         let max_cands = if depth == 0 {
             STRONG_BRANCH_MAX_CANDS + 4
@@ -1963,14 +2028,15 @@ fn select_branching_var(
         }
 
         let mut best_sb: Option<(usize, f64)> = None;
-        let sb_t0 = Instant::now();
-        let sb_budget = (remaining_time_s * 0.1).min(0.2);
+        let node_sb_iter_cap = if depth == 0 { 800u64 } else { 360u64 };
+        let mut node_sb_iters = 0u64;
+        let mut no_improve_streak = 0u32;
 
         sb_lb.copy_from_slice(node_lb);
         sb_ub.copy_from_slice(node_ub);
 
         for (j, f_down) in sb_cands {
-            if sb_t0.elapsed().as_secs_f64() >= sb_budget {
+            if node_sb_iters >= node_sb_iter_cap || no_improve_streak >= 4 {
                 break;
             }
             let x = primal[j];
@@ -1984,23 +2050,27 @@ fn select_branching_var(
             sb_ub[j] = fl;
             let cfg = LpConfig {
                 max_iters: STRONG_BRANCH_ITER_LIMIT,
-                time_limit_s: (sb_budget - sb_t0.elapsed().as_secs_f64()).max(0.002),
+                time_limit_s: remaining_time_s.max(0.005),
                 seed,
                 ..LpConfig::default()
             };
             let sol_d = lp_solver.solve_with_bounds(sb_lb, sb_ub, Some(basis), &cfg);
             *lp_iters += sol_d.iters;
+            *sb_lp_iters += sol_d.iters;
+            node_sb_iters += sol_d.iters;
             sb_ub[j] = old_u;
 
             sb_lb[j] = cl;
             let cfg2 = LpConfig {
                 max_iters: STRONG_BRANCH_ITER_LIMIT,
-                time_limit_s: (sb_budget - sb_t0.elapsed().as_secs_f64()).max(0.002),
+                time_limit_s: remaining_time_s.max(0.005),
                 seed,
                 ..LpConfig::default()
             };
             let sol_u = lp_solver.solve_with_bounds(sb_lb, sb_ub, Some(basis), &cfg2);
             *lp_iters += sol_u.iters;
+            *sb_lp_iters += sol_u.iters;
+            node_sb_iters += sol_u.iters;
             sb_lb[j] = old_l;
 
             let down_pruned = sol_d.status == LpStatus::Infeasible
@@ -2056,9 +2126,17 @@ fn select_branching_var(
                 pseudocosts.record(j, BranchDir::Up, gain_u, f_up);
             }
 
-            let score = gain_d.max(1e-6) * gain_u.max(1e-6);
+            let base_score = gain_d.max(1e-6) * gain_u.max(1e-6);
+            let score = if base_score <= 1e-11 && conflicts.max_activity > 0.0 {
+                base_score + 1e-9 * conflicts.normalized_activity(j)
+            } else {
+                base_score
+            };
             if best_sb.is_none_or(|(_, bs)| score > bs) {
                 best_sb = Some((j, score));
+                no_improve_streak = 0;
+            } else {
+                no_improve_streak += 1;
             }
         }
 
@@ -2137,6 +2215,7 @@ struct ConflictPool {
     seen: BTreeSet<Vec<(u32, bool)>>,
     col_clauses: Vec<Vec<usize>>,
     activity: Vec<f64>,
+    max_activity: f64,
     act_inc: f64,
 }
 
@@ -2147,6 +2226,7 @@ impl ConflictPool {
             seen: BTreeSet::new(),
             col_clauses: vec![Vec::new(); num_cols],
             activity: vec![0.0; num_cols],
+            max_activity: 0.0,
             act_inc: 1.0,
         }
     }
@@ -2155,15 +2235,27 @@ impl ConflictPool {
         self.clauses.len()
     }
 
+    fn normalized_activity(&self, col: usize) -> f64 {
+        if self.max_activity > 0.0 && col < self.activity.len() {
+            self.activity[col] / self.max_activity
+        } else {
+            0.0
+        }
+    }
+
     fn bump_literals(&mut self, lits: &[(u32, bool)]) {
         for &(col, _) in lits {
             let c = col as usize;
             if c < self.activity.len() {
                 self.activity[c] += self.act_inc;
+                if self.activity[c] > self.max_activity {
+                    self.max_activity = self.activity[c];
+                }
                 if self.activity[c] > 1e100 {
                     for a in &mut self.activity {
                         *a *= 1e-100;
                     }
+                    self.max_activity *= 1e-100;
                     self.act_inc *= 1e-100;
                 }
             }
