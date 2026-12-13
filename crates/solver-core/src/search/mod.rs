@@ -13,7 +13,7 @@ pub mod heuristics;
 use crate::index::{ColIdx, NodeId};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus, VarStatus};
 use crate::paranoia::DebugSolution;
-use crate::presolve::PresolveMap;
+use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip};
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::heuristics::{
     polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_rins_dive,
@@ -34,6 +34,7 @@ const MAX_PLUNGE_DEPTH: u32 = 10;
 const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
 const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
+const MAX_ROOT_RESTARTS: u32 = 5;
 
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
@@ -219,537 +220,53 @@ pub fn run_branch_and_bound(
     mut trace: Vec<TraceEvent>,
     mut cut_hook: Option<CutHook<'_>>,
 ) -> SearchOutput {
-    let n = reduced.num_vars();
-    let mut lp = LpProblem::from_mip(reduced, None, None);
-    let lean_lp = lp.clone();
+    let mut cur_reduced = reduced.clone();
+    let mut cur_map = map.clone();
     let mut lp_iters = 0u64;
     let mut cuts_applied = 0u64;
-
-    let int_vars: Vec<usize> = (0..n)
-        .filter(|&j| matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer))
-        .collect();
-    let has_continuous = int_vars.len() < n;
+    let mut root_lp_s = 0.0_f64;
+    let mut cuts_s = 0.0_f64;
     let obj_is_integral = is_objective_integral(orig_problem);
-    let (down_locks, up_locks) = compute_var_locks(&lp);
-
-    // Phase 1: Solve root LP relaxation with a persistent lean LP solver.
-    let root_t0 = Instant::now();
-    let mut lean_solver = DualSimplexSolver::new(&lean_lp, true);
-    let root_rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
-    let root_lp_cfg = LpConfig {
-        max_iters: 200_000,
-        time_limit_s: root_rem,
-        seed: config.seed,
-        ..LpConfig::default()
-    };
-    let mut root_sol = lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
-    lp_iters += root_sol.iters;
-    let root_lp_s = root_t0.elapsed().as_secs_f64();
-
-    match root_sol.status {
-        LpStatus::Infeasible => {
-            return SearchOutput {
-                status: SolveStatus::Infeasible,
-                primal_bound: None,
-                dual_bound: None,
-                solution: None,
-                nodes: 1,
-                lp_iters,
-                cuts_applied: 0,
-                root_lp_s,
-                cuts_s: 0.0,
-                search_s: 0.0,
-                trace,
-            };
-        }
-        LpStatus::Unbounded => {
-            return SearchOutput {
-                status: SolveStatus::Unbounded,
-                primal_bound: None,
-                dual_bound: None,
-                solution: None,
-                nodes: 1,
-                lp_iters,
-                cuts_applied: 0,
-                root_lp_s,
-                cuts_s: 0.0,
-                search_s: 0.0,
-                trace,
-            };
-        }
-        LpStatus::TimeLimit | LpStatus::IterationLimit | LpStatus::NumericalError => {
-            let db = root_sol.safe_dual_bound;
-            return SearchOutput {
-                status: SolveStatus::TimeLimit,
-                primal_bound: None,
-                dual_bound: db,
-                solution: None,
-                nodes: 1,
-                lp_iters,
-                cuts_applied: 0,
-                root_lp_s,
-                cuts_s: 0.0,
-                search_s: 0.0,
-                trace,
-            };
-        }
-        LpStatus::Optimal => {}
-    }
-
-    // Track incumbent in minimization canonical form AND original sense.
     let mut inc = IncumbentTracker::default();
+    let mut root_min_dual = f64::NEG_INFINITY;
+    let search_t0 = Instant::now();
 
-    // Check if root LP solution is already integer feasible!
-    if is_integer_feasible(&root_sol.primal, &int_vars) {
-        let mut polished = root_sol.primal.clone();
-        polish_reduced_solution(reduced, &mut polished);
-        let orig_vals = map.unmap_solution(&polished);
-        if inc.try_accept(orig_problem, orig_vals, NodeId(0), start_time, &mut trace) {
-            let obj = inc.orig_obj.unwrap_or(root_sol.obj_value);
-            trace.push(TraceEvent::RootBound {
-                dual_bound: obj,
-                elapsed_s: start_time.elapsed().as_secs_f64(),
-            });
-            return SearchOutput {
-                status: SolveStatus::Optimal,
-                primal_bound: Some(obj),
-                dual_bound: Some(obj),
-                solution: inc.orig_sol,
-                nodes: 1,
-                lp_iters,
-                cuts_applied: 0,
-                root_lp_s,
-                cuts_s: 0.0,
-                search_s: 0.0,
-                trace,
-            };
-        }
-    }
+    // Root loop supporting true root restarts (re-presolving after heavy reduced-cost fixing).
+    let (mut lp, mut lp_solver, root_sol, int_vars, down_locks, up_locks, has_continuous, mut fbbt) = {
+        let mut restart_idx = 0u32;
+        loop {
+            let n = cur_reduced.num_vars();
+            let mut lp = LpProblem::from_mip(&cur_reduced, None, None);
+            let lean_lp = lp.clone();
+            let int_vars: Vec<usize> = (0..n)
+                .filter(|&j| {
+                    matches!(
+                        cur_reduced.vars[j].var_type,
+                        VarType::Binary | VarType::Integer
+                    )
+                })
+                .collect();
+            let has_continuous = int_vars.len() < n;
+            let (down_locks, up_locks) = compute_var_locks(&lp);
 
-    // Pre-cut fast primal pass on the lean root LP (fast on pg5_34, tr12-30, beasleyC3, etc.).
-    if config.enable_heuristics {
-        let rem_pre = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
-        if rem_pre > 0.2 {
-            if let Some((_obj, sol)) = try_rounding_heuristic(
-                orig_problem,
-                reduced,
-                map,
-                &lean_lp,
-                &mut lean_solver,
-                &lean_lp.col_lb,
-                &lean_lp.col_ub,
-                &root_sol.primal,
-                &root_sol.basis,
-                &down_locks,
-                &up_locks,
-                has_continuous,
-                rem_pre.min(0.12),
-                config.seed,
-                &mut lp_iters,
-            ) {
-                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-            }
-            if inc.min_obj.is_none()
-                && let Some((_obj, sol)) = try_diving_heuristic(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &lean_lp,
-                    &mut lean_solver,
-                    &lean_lp.col_lb,
-                    &lean_lp.col_ub,
-                    &root_sol.primal,
-                    &root_sol.basis,
-                    &down_locks,
-                    &up_locks,
-                    0,
-                    200,
-                    rem_pre.min(0.12),
-                    config.seed,
-                    &mut lp_iters,
-                )
-            {
-                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-            }
-            if inc.min_obj.is_none()
-                && let Some((_obj, sol)) = try_diving_heuristic(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &lean_lp,
-                    &mut lean_solver,
-                    &lean_lp.col_lb,
-                    &lean_lp.col_ub,
-                    &root_sol.primal,
-                    &root_sol.basis,
-                    &down_locks,
-                    &up_locks,
-                    4, // single-var up-biased setup diving on lean LP
-                    300,
-                    rem_pre.min(0.15),
-                    config.seed.wrapping_add(7),
-                    &mut lp_iters,
-                )
-            {
-                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-            }
-        }
-    }
-
-    // Phase 2: Optional root cutting-plane rounds.
-    let cuts_t0 = Instant::now();
-    let mut lp_solver = if let Some(ref mut hook) = cut_hook {
-        let added = hook(
-            reduced,
-            map,
-            &mut lp,
-            &mut root_sol.basis,
-            &root_sol.primal,
-            debug_sol,
-            &mut lp_iters,
-        );
-        cuts_applied += added as u64;
-        if added > 0 {
-            let mut cut_solver = DualSimplexSolver::new(&lp, true);
-            let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
-            let cfg = LpConfig {
-                max_iters: 100_000,
-                time_limit_s: rem,
-                seed: config.seed,
+            // Phase 1: Solve root LP relaxation with a persistent lean LP solver.
+            let root_t0 = Instant::now();
+            let mut lean_solver = DualSimplexSolver::new(&lean_lp, true);
+            let root_rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
+            let root_lp_cfg = LpConfig {
+                max_iters: 200_000,
+                time_limit_s: root_rem,
+                seed: config.seed.wrapping_add(u64::from(restart_idx) * 1009),
                 ..LpConfig::default()
             };
-            let after_cuts =
-                cut_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root_sol.basis), &cfg);
-            lp_iters += after_cuts.iters;
-            match after_cuts.status {
+            let mut root_sol =
+                lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
+            lp_iters += root_sol.iters;
+            root_lp_s += root_t0.elapsed().as_secs_f64();
+
+            match root_sol.status {
                 LpStatus::Infeasible => {
-                    return SearchOutput {
-                        status: SolveStatus::Infeasible,
-                        primal_bound: None,
-                        dual_bound: None,
-                        solution: None,
-                        nodes: 1,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s: cuts_t0.elapsed().as_secs_f64(),
-                        search_s: 0.0,
-                        trace,
-                    };
-                }
-                LpStatus::Optimal => {
-                    root_sol = after_cuts;
-                    if is_integer_feasible(&root_sol.primal, &int_vars) {
-                        let mut polished = root_sol.primal.clone();
-                        polish_reduced_solution(reduced, &mut polished);
-                        let orig_vals = map.unmap_solution(&polished);
-                        if inc.try_accept(
-                            orig_problem,
-                            orig_vals,
-                            NodeId(0),
-                            start_time,
-                            &mut trace,
-                        ) {
-                            let obj = inc.orig_obj.unwrap_or(root_sol.obj_value);
-                            trace.push(TraceEvent::RootBound {
-                                dual_bound: obj,
-                                elapsed_s: start_time.elapsed().as_secs_f64(),
-                            });
-                            return SearchOutput {
-                                status: SolveStatus::Optimal,
-                                primal_bound: Some(obj),
-                                dual_bound: Some(obj),
-                                solution: inc.orig_sol,
-                                nodes: 1,
-                                lp_iters,
-                                cuts_applied,
-                                root_lp_s,
-                                cuts_s: cuts_t0.elapsed().as_secs_f64(),
-                                search_s: 0.0,
-                                trace,
-                            };
-                        }
-                    }
-                }
-                _ => {}
-            }
-            cut_solver
-        } else {
-            DualSimplexSolver::new(&lp, true)
-        }
-    } else {
-        DualSimplexSolver::new(&lp, true)
-    };
-    let mut cuts_s = cuts_t0.elapsed().as_secs_f64();
-
-    // Compute valid root dual lower bound in minimization canonical form (rounding up if obj is integral).
-    let mut root_min_dual = round_min_dual(
-        root_sol.safe_dual_bound.map_or_else(
-            || to_min_obj(orig_problem.obj_sense, root_sol.obj_value) - 1e-6,
-            |orig_db| to_min_obj(orig_problem.obj_sense, orig_db),
-        ),
-        obj_is_integral,
-    );
-
-    trace.push(TraceEvent::RootBound {
-        dual_bound: lp.to_orig_obj(root_min_dual),
-        elapsed_s: start_time.elapsed().as_secs_f64(),
-    });
-
-    // Phase 3: Root primal heuristics (rounding + LP-repair + LP-guided diving).
-    let search_t0 = Instant::now();
-    if config.enable_heuristics {
-        let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
-        if let Some((_obj, sol)) = try_rounding_heuristic(
-            orig_problem,
-            reduced,
-            map,
-            &lp,
-            &mut lp_solver,
-            &lp.col_lb,
-            &lp.col_ub,
-            &root_sol.primal,
-            &root_sol.basis,
-            &down_locks,
-            &up_locks,
-            has_continuous,
-            rem.min(0.4),
-            config.seed,
-            &mut lp_iters,
-        ) {
-            inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-        }
-
-        // Run up to 4 diving strategies at root within a tight time slice (<= 16% of total budget).
-        let max_dive_budget = (config.time_limit_s * 0.16).clamp(0.05, 0.8);
-        for mode in 0..4u8 {
-            let rem_total = config.time_limit_s - start_time.elapsed().as_secs_f64();
-            if rem_total <= 0.05 {
-                break;
-            }
-            if let Some(best_min) = inc.min_obj
-                && gap_closed(best_min, root_min_dual)
-            {
-                break;
-            }
-            let budget = (max_dive_budget / 4.0).min(rem_total * 0.5);
-            if let Some((_obj, sol)) = try_diving_heuristic(
-                orig_problem,
-                reduced,
-                map,
-                &lp,
-                &mut lp_solver,
-                &lp.col_lb,
-                &lp.col_ub,
-                &root_sol.primal,
-                &root_sol.basis,
-                &down_locks,
-                &up_locks,
-                mode,
-                160,
-                budget,
-                config.seed.wrapping_add(u64::from(mode)),
-                &mut lp_iters,
-            ) {
-                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-            }
-        }
-
-        // Run root RINS dive and 1-opt binary incumbent polishing before reduced-cost fixing.
-        if let Some(ref inc_sol) = inc.orig_sol.clone() {
-            let rem_total = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
-            if rem_total > 0.1
-                && let Some(best_min) = inc.min_obj
-                && !gap_closed(best_min, root_min_dual)
-                && let Some((_obj, sol)) = try_rins_dive(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &lp,
-                    &mut lp_solver,
-                    &lp.col_lb,
-                    &lp.col_ub,
-                    &root_sol.primal,
-                    inc_sol,
-                    &root_sol.basis,
-                    &down_locks,
-                    &up_locks,
-                    (rem_total * 0.1).min(0.25),
-                    config.seed.wrapping_add(99),
-                    &mut lp_iters,
-                )
-            {
-                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-            }
-        }
-        if has_continuous && let Some(ref inc_sol) = inc.orig_sol.clone() {
-            let rem_total = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
-            if rem_total > 0.15
-                && let Some(best_min) = inc.min_obj
-                && !gap_closed(best_min, root_min_dual)
-                && let Some((_obj, sol)) = polish_binary_incumbent(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &lean_lp,
-                    &mut lean_solver,
-                    inc_sol,
-                    (rem_total * 0.14).min(0.55),
-                    config.seed.wrapping_add(177),
-                    &mut lp_iters,
-                )
-            {
-                inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-            }
-        }
-    }
-
-    // Check if root heuristics already proved optimality!
-    if let Some(best_min) = inc.min_obj
-        && gap_closed(best_min, root_min_dual)
-    {
-        return SearchOutput {
-            status: SolveStatus::Optimal,
-            primal_bound: inc.orig_obj,
-            dual_bound: inc.orig_obj,
-            solution: inc.orig_sol,
-            nodes: 1,
-            lp_iters,
-            cuts_applied,
-            root_lp_s,
-            cuts_s,
-            search_s: search_t0.elapsed().as_secs_f64(),
-            trace,
-        };
-    }
-
-    // Phase 3b: Iterative root reduced-cost fixing + FBBT + re-cut loop (cascades on fixed-charge MIPs!).
-    let mut fbbt = FbbtWork::new(lp.num_rows);
-    for rc_pass in 0..5u32 {
-        let Some(best_min) = inc.min_obj else {
-            break;
-        };
-        if gap_closed(best_min, root_min_dual) {
-            break;
-        }
-        let rem_total = config.time_limit_s - start_time.elapsed().as_secs_f64();
-        if rem_total <= 0.25 {
-            break;
-        }
-
-        let fixed = apply_root_reduced_cost_fixing(
-            reduced,
-            map,
-            &mut lp,
-            &root_sol.reduced_costs,
-            &root_sol.basis,
-            root_min_dual,
-            best_min,
-            debug_sol,
-        );
-        if fixed == 0 {
-            break;
-        }
-
-        // Propagate tightened root bounds via FBBT.
-        let mut prop_lb = lp.col_lb.clone();
-        let mut prop_ub = lp.col_ub.clone();
-        if !fbbt.propagate_all(reduced, &lp, &mut prop_lb, &mut prop_ub) {
-            // Root domain became infeasible relative to incumbent => incumbent is OPTIMAL!
-            return SearchOutput {
-                status: SolveStatus::Optimal,
-                primal_bound: inc.orig_obj,
-                dual_bound: inc.orig_obj,
-                solution: inc.orig_sol,
-                nodes: 1,
-                lp_iters,
-                cuts_applied,
-                root_lp_s,
-                cuts_s,
-                search_s: search_t0.elapsed().as_secs_f64(),
-                trace,
-            };
-        }
-        lp.col_lb = prop_lb;
-        lp.col_ub = prop_ub;
-
-        // Re-solve root LP after reduced-cost fixing.
-        let lp_cfg = LpConfig {
-            max_iters: 20_000,
-            time_limit_s: (rem_total * 0.2).min(0.4),
-            seed: config.seed.wrapping_add(u64::from(rc_pass) + 10),
-            ..LpConfig::default()
-        };
-        let next_sol =
-            lp_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root_sol.basis), &lp_cfg);
-        lp_iters += next_sol.iters;
-        match next_sol.status {
-            LpStatus::Infeasible => {
-                return SearchOutput {
-                    status: SolveStatus::Optimal,
-                    primal_bound: inc.orig_obj,
-                    dual_bound: inc.orig_obj,
-                    solution: inc.orig_sol,
-                    nodes: 1,
-                    lp_iters,
-                    cuts_applied,
-                    root_lp_s,
-                    cuts_s,
-                    search_s: search_t0.elapsed().as_secs_f64(),
-                    trace,
-                };
-            }
-            LpStatus::Optimal => {
-                root_sol = next_sol;
-                if is_integer_feasible(&root_sol.primal, &int_vars) {
-                    let mut polished = root_sol.primal.clone();
-                    polish_reduced_solution(reduced, &mut polished);
-                    let orig_vals = map.unmap_solution(&polished);
-                    inc.try_accept(orig_problem, orig_vals, NodeId(0), start_time, &mut trace);
-                }
-                if let Some(db) = root_sol.safe_dual_bound {
-                    let clamped =
-                        round_min_dual(to_min_obj(orig_problem.obj_sense, db), obj_is_integral)
-                            .min(best_min);
-                    root_min_dual = root_min_dual.max(clamped);
-                }
-            }
-            _ => break,
-        }
-
-        // If fixing reduced enough variables, run another quick cut pass + RINS polish!
-        if fixed >= 8 {
-            if let Some(ref mut hook) = cut_hook {
-                let c_t0 = Instant::now();
-                let added = hook(
-                    reduced,
-                    map,
-                    &mut lp,
-                    &mut root_sol.basis,
-                    &root_sol.primal,
-                    debug_sol,
-                    &mut lp_iters,
-                );
-                cuts_s += c_t0.elapsed().as_secs_f64();
-                cuts_applied += added as u64;
-                if added > 0 {
-                    lp_solver = DualSimplexSolver::new(&lp, true);
-                    fbbt.resize(lp.num_rows);
-                    let rem2 = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.01);
-                    let cfg2 = LpConfig {
-                        max_iters: 20_000,
-                        time_limit_s: (rem2 * 0.2).min(0.4),
-                        seed: config.seed.wrapping_add(u64::from(rc_pass) + 50),
-                        ..LpConfig::default()
-                    };
-                    let after_c = lp_solver.solve_with_bounds(
-                        &lp.col_lb,
-                        &lp.col_ub,
-                        Some(&root_sol.basis),
-                        &cfg2,
-                    );
-                    lp_iters += after_c.iters;
-                    if after_c.status == LpStatus::Infeasible {
+                    if restart_idx > 0 && inc.orig_obj.is_some() {
                         return SearchOutput {
                             status: SolveStatus::Optimal,
                             primal_bound: inc.orig_obj,
@@ -764,8 +281,523 @@ pub fn run_branch_and_bound(
                             trace,
                         };
                     }
-                    if after_c.status == LpStatus::Optimal {
-                        root_sol = after_c;
+                    return SearchOutput {
+                        status: SolveStatus::Infeasible,
+                        primal_bound: None,
+                        dual_bound: None,
+                        solution: None,
+                        nodes: 1,
+                        lp_iters,
+                        cuts_applied,
+                        root_lp_s,
+                        cuts_s,
+                        search_s: 0.0,
+                        trace,
+                    };
+                }
+                LpStatus::Unbounded => {
+                    return SearchOutput {
+                        status: SolveStatus::Unbounded,
+                        primal_bound: None,
+                        dual_bound: None,
+                        solution: None,
+                        nodes: 1,
+                        lp_iters,
+                        cuts_applied,
+                        root_lp_s,
+                        cuts_s,
+                        search_s: 0.0,
+                        trace,
+                    };
+                }
+                LpStatus::TimeLimit | LpStatus::IterationLimit | LpStatus::NumericalError => {
+                    let db = if root_min_dual.is_finite() {
+                        Some(lp.to_orig_obj(root_min_dual))
+                    } else {
+                        root_sol.safe_dual_bound
+                    };
+                    return SearchOutput {
+                        status: SolveStatus::TimeLimit,
+                        primal_bound: inc.orig_obj,
+                        dual_bound: db,
+                        solution: inc.orig_sol,
+                        nodes: 1,
+                        lp_iters,
+                        cuts_applied,
+                        root_lp_s,
+                        cuts_s,
+                        search_s: search_t0.elapsed().as_secs_f64(),
+                        trace,
+                    };
+                }
+                LpStatus::Optimal => {}
+            }
+
+            // Check if root LP solution is already integer feasible!
+            if is_integer_feasible(&root_sol.primal, &int_vars) {
+                let mut polished = root_sol.primal.clone();
+                polish_reduced_solution(&cur_reduced, &mut polished);
+                let orig_vals = cur_map.unmap_solution(&polished);
+                let accepted =
+                    inc.try_accept(orig_problem, orig_vals, NodeId(0), start_time, &mut trace);
+                if accepted || (restart_idx > 0 && inc.orig_obj.is_some()) {
+                    let obj = inc.orig_obj.unwrap_or(root_sol.obj_value);
+                    if restart_idx == 0 {
+                        trace.push(TraceEvent::RootBound {
+                            dual_bound: obj,
+                            elapsed_s: start_time.elapsed().as_secs_f64(),
+                        });
+                    }
+                    return SearchOutput {
+                        status: SolveStatus::Optimal,
+                        primal_bound: Some(obj),
+                        dual_bound: Some(obj),
+                        solution: inc.orig_sol,
+                        nodes: 1,
+                        lp_iters,
+                        cuts_applied,
+                        root_lp_s,
+                        cuts_s,
+                        search_s: search_t0.elapsed().as_secs_f64(),
+                        trace,
+                    };
+                }
+            }
+
+            // Pre-cut fast primal pass on the lean root LP (fast on pg5_34, tr12-30, beasleyC3, etc.).
+            if config.enable_heuristics {
+                let rem_pre = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                if rem_pre > 0.2 {
+                    if let Some((_obj, sol)) = try_rounding_heuristic(
+                        orig_problem,
+                        &cur_reduced,
+                        &cur_map,
+                        &lean_lp,
+                        &mut lean_solver,
+                        &lean_lp.col_lb,
+                        &lean_lp.col_ub,
+                        &root_sol.primal,
+                        &root_sol.basis,
+                        &down_locks,
+                        &up_locks,
+                        has_continuous,
+                        rem_pre.min(0.12),
+                        config.seed.wrapping_add(u64::from(restart_idx) * 31),
+                        &mut lp_iters,
+                    ) {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                    if inc.min_obj.is_none()
+                        && let Some((_obj, sol)) = try_diving_heuristic(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lean_lp,
+                            &mut lean_solver,
+                            &lean_lp.col_lb,
+                            &lean_lp.col_ub,
+                            &root_sol.primal,
+                            &root_sol.basis,
+                            &down_locks,
+                            &up_locks,
+                            0,
+                            200,
+                            rem_pre.min(0.12),
+                            config.seed,
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                    if inc.min_obj.is_none()
+                        && let Some((_obj, sol)) = try_diving_heuristic(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lean_lp,
+                            &mut lean_solver,
+                            &lean_lp.col_lb,
+                            &lean_lp.col_ub,
+                            &root_sol.primal,
+                            &root_sol.basis,
+                            &down_locks,
+                            &up_locks,
+                            4, // single-var up-biased setup diving on lean LP
+                            300,
+                            rem_pre.min(0.15),
+                            config.seed.wrapping_add(7),
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+            }
+
+            // Phase 2: Optional root cutting-plane rounds.
+            let cuts_t0 = Instant::now();
+            let mut lp_solver = if let Some(ref mut hook) = cut_hook {
+                let added = hook(
+                    &cur_reduced,
+                    &cur_map,
+                    &mut lp,
+                    &mut root_sol.basis,
+                    &root_sol.primal,
+                    debug_sol,
+                    &mut lp_iters,
+                );
+                cuts_applied += added as u64;
+                if added > 0 {
+                    let mut cut_solver = DualSimplexSolver::new(&lp, true);
+                    let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
+                    let cfg = LpConfig {
+                        max_iters: 100_000,
+                        time_limit_s: rem,
+                        seed: config.seed,
+                        ..LpConfig::default()
+                    };
+                    let after_cuts = cut_solver.solve_with_bounds(
+                        &lp.col_lb,
+                        &lp.col_ub,
+                        Some(&root_sol.basis),
+                        &cfg,
+                    );
+                    lp_iters += after_cuts.iters;
+                    match after_cuts.status {
+                        LpStatus::Infeasible => {
+                            cuts_s += cuts_t0.elapsed().as_secs_f64();
+                            if restart_idx > 0 && inc.orig_obj.is_some() {
+                                return SearchOutput {
+                                    status: SolveStatus::Optimal,
+                                    primal_bound: inc.orig_obj,
+                                    dual_bound: inc.orig_obj,
+                                    solution: inc.orig_sol,
+                                    nodes: 1,
+                                    lp_iters,
+                                    cuts_applied,
+                                    root_lp_s,
+                                    cuts_s,
+                                    search_s: search_t0.elapsed().as_secs_f64(),
+                                    trace,
+                                };
+                            }
+                            return SearchOutput {
+                                status: SolveStatus::Infeasible,
+                                primal_bound: None,
+                                dual_bound: None,
+                                solution: None,
+                                nodes: 1,
+                                lp_iters,
+                                cuts_applied,
+                                root_lp_s,
+                                cuts_s,
+                                search_s: 0.0,
+                                trace,
+                            };
+                        }
+                        LpStatus::Optimal => {
+                            root_sol = after_cuts;
+                            if is_integer_feasible(&root_sol.primal, &int_vars) {
+                                let mut polished = root_sol.primal.clone();
+                                polish_reduced_solution(&cur_reduced, &mut polished);
+                                let orig_vals = cur_map.unmap_solution(&polished);
+                                let accepted = inc.try_accept(
+                                    orig_problem,
+                                    orig_vals,
+                                    NodeId(0),
+                                    start_time,
+                                    &mut trace,
+                                );
+                                if accepted || (restart_idx > 0 && inc.orig_obj.is_some()) {
+                                    let obj = inc.orig_obj.unwrap_or(root_sol.obj_value);
+                                    cuts_s += cuts_t0.elapsed().as_secs_f64();
+                                    if restart_idx == 0 {
+                                        trace.push(TraceEvent::RootBound {
+                                            dual_bound: obj,
+                                            elapsed_s: start_time.elapsed().as_secs_f64(),
+                                        });
+                                    }
+                                    return SearchOutput {
+                                        status: SolveStatus::Optimal,
+                                        primal_bound: Some(obj),
+                                        dual_bound: Some(obj),
+                                        solution: inc.orig_sol,
+                                        nodes: 1,
+                                        lp_iters,
+                                        cuts_applied,
+                                        root_lp_s,
+                                        cuts_s,
+                                        search_s: search_t0.elapsed().as_secs_f64(),
+                                        trace,
+                                    };
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    cut_solver
+                } else {
+                    DualSimplexSolver::new(&lp, true)
+                }
+            } else {
+                DualSimplexSolver::new(&lp, true)
+            };
+            cuts_s += cuts_t0.elapsed().as_secs_f64();
+
+            // Update valid root dual lower bound (clamped <= incumbent on restarts after RC fixing!).
+            let this_min_dual = round_min_dual(
+                root_sol.safe_dual_bound.map_or_else(
+                    || to_min_obj(orig_problem.obj_sense, root_sol.obj_value) - 1e-6,
+                    |orig_db| to_min_obj(orig_problem.obj_sense, orig_db),
+                ),
+                obj_is_integral,
+            );
+            let valid_min_dual = if restart_idx > 0
+                && let Some(best_min) = inc.min_obj
+            {
+                this_min_dual.min(best_min)
+            } else {
+                this_min_dual
+            };
+            root_min_dual = root_min_dual.max(valid_min_dual);
+
+            if restart_idx == 0 {
+                trace.push(TraceEvent::RootBound {
+                    dual_bound: lp.to_orig_obj(root_min_dual),
+                    elapsed_s: start_time.elapsed().as_secs_f64(),
+                });
+            }
+
+            // Phase 3: Root primal heuristics (rounding + LP-repair + LP-guided diving).
+            if config.enable_heuristics {
+                let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                if let Some((_obj, sol)) = try_rounding_heuristic(
+                    orig_problem,
+                    &cur_reduced,
+                    &cur_map,
+                    &lp,
+                    &mut lp_solver,
+                    &lp.col_lb,
+                    &lp.col_ub,
+                    &root_sol.primal,
+                    &root_sol.basis,
+                    &down_locks,
+                    &up_locks,
+                    has_continuous,
+                    rem.min(0.4),
+                    config.seed.wrapping_add(u64::from(restart_idx) * 13),
+                    &mut lp_iters,
+                ) {
+                    inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                }
+
+                // Run up to 4 diving strategies at root within a tight time slice.
+                let max_dive_budget = if restart_idx == 0 {
+                    (config.time_limit_s * 0.16).clamp(0.05, 0.8)
+                } else {
+                    (config.time_limit_s * 0.06).clamp(0.03, 0.25)
+                };
+                let max_modes = if restart_idx == 0 { 4u8 } else { 2u8 };
+                for mode in 0..max_modes {
+                    let rem_total = config.time_limit_s - start_time.elapsed().as_secs_f64();
+                    if rem_total <= 0.05 {
+                        break;
+                    }
+                    if let Some(best_min) = inc.min_obj
+                        && gap_closed(best_min, root_min_dual)
+                    {
+                        break;
+                    }
+                    let budget = (max_dive_budget / f64::from(max_modes)).min(rem_total * 0.5);
+                    if let Some((_obj, sol)) = try_diving_heuristic(
+                        orig_problem,
+                        &cur_reduced,
+                        &cur_map,
+                        &lp,
+                        &mut lp_solver,
+                        &lp.col_lb,
+                        &lp.col_ub,
+                        &root_sol.primal,
+                        &root_sol.basis,
+                        &down_locks,
+                        &up_locks,
+                        mode,
+                        160,
+                        budget,
+                        config
+                            .seed
+                            .wrapping_add(u64::from(mode) + u64::from(restart_idx) * 17),
+                        &mut lp_iters,
+                    ) {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+
+                // Run root RINS dive and 1-opt binary incumbent polishing before reduced-cost fixing.
+                if let Some(ref inc_sol) = inc.orig_sol.clone() {
+                    let rem_total =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if rem_total > 0.1
+                        && let Some(best_min) = inc.min_obj
+                        && !gap_closed(best_min, root_min_dual)
+                        && let Some((_obj, sol)) = try_rins_dive(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lp,
+                            &mut lp_solver,
+                            &lp.col_lb,
+                            &lp.col_ub,
+                            &root_sol.primal,
+                            inc_sol,
+                            &root_sol.basis,
+                            &down_locks,
+                            &up_locks,
+                            (rem_total * 0.1).min(0.25),
+                            config.seed.wrapping_add(99 + u64::from(restart_idx) * 29),
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+                if has_continuous && let Some(ref inc_sol) = inc.orig_sol.clone() {
+                    let rem_total =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if rem_total > 0.15
+                        && let Some(best_min) = inc.min_obj
+                        && !gap_closed(best_min, root_min_dual)
+                        && let Some((_obj, sol)) = polish_binary_incumbent(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lean_lp,
+                            &mut lean_solver,
+                            inc_sol,
+                            (rem_total * 0.14).min(0.55),
+                            config.seed.wrapping_add(177 + u64::from(restart_idx) * 37),
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+            }
+
+            // Check if root heuristics already proved optimality!
+            if let Some(best_min) = inc.min_obj
+                && gap_closed(best_min, root_min_dual)
+            {
+                return SearchOutput {
+                    status: SolveStatus::Optimal,
+                    primal_bound: inc.orig_obj,
+                    dual_bound: inc.orig_obj,
+                    solution: inc.orig_sol,
+                    nodes: 1,
+                    lp_iters,
+                    cuts_applied,
+                    root_lp_s,
+                    cuts_s,
+                    search_s: search_t0.elapsed().as_secs_f64(),
+                    trace,
+                };
+            }
+
+            // Phase 3b: Iterative root reduced-cost fixing + FBBT + re-cut loop.
+            let mut fbbt = FbbtWork::new(lp.num_rows);
+            let mut total_rc_fixed = 0usize;
+            for rc_pass in 0..5u32 {
+                let Some(best_min) = inc.min_obj else {
+                    break;
+                };
+                if gap_closed(best_min, root_min_dual) {
+                    break;
+                }
+                let rem_total = config.time_limit_s - start_time.elapsed().as_secs_f64();
+                if rem_total <= 0.25 {
+                    break;
+                }
+
+                let fixed = apply_root_reduced_cost_fixing(
+                    &cur_reduced,
+                    &cur_map,
+                    &mut lp,
+                    &root_sol.reduced_costs,
+                    &root_sol.basis,
+                    root_min_dual,
+                    best_min,
+                    debug_sol,
+                );
+                if fixed == 0 {
+                    break;
+                }
+                total_rc_fixed += fixed;
+
+                // Propagate tightened root bounds via FBBT.
+                let mut prop_lb = lp.col_lb.clone();
+                let mut prop_ub = lp.col_ub.clone();
+                if !fbbt.propagate_all(&cur_reduced, &lp, &mut prop_lb, &mut prop_ub) {
+                    return SearchOutput {
+                        status: SolveStatus::Optimal,
+                        primal_bound: inc.orig_obj,
+                        dual_bound: inc.orig_obj,
+                        solution: inc.orig_sol,
+                        nodes: 1,
+                        lp_iters,
+                        cuts_applied,
+                        root_lp_s,
+                        cuts_s,
+                        search_s: search_t0.elapsed().as_secs_f64(),
+                        trace,
+                    };
+                }
+                lp.col_lb = prop_lb;
+                lp.col_ub = prop_ub;
+
+                // Re-solve root LP after reduced-cost fixing.
+                let lp_cfg = LpConfig {
+                    max_iters: 20_000,
+                    time_limit_s: (rem_total * 0.2).min(0.4),
+                    seed: config.seed.wrapping_add(u64::from(rc_pass) + 10),
+                    ..LpConfig::default()
+                };
+                let next_sol = lp_solver.solve_with_bounds(
+                    &lp.col_lb,
+                    &lp.col_ub,
+                    Some(&root_sol.basis),
+                    &lp_cfg,
+                );
+                lp_iters += next_sol.iters;
+                match next_sol.status {
+                    LpStatus::Infeasible => {
+                        return SearchOutput {
+                            status: SolveStatus::Optimal,
+                            primal_bound: inc.orig_obj,
+                            dual_bound: inc.orig_obj,
+                            solution: inc.orig_sol,
+                            nodes: 1,
+                            lp_iters,
+                            cuts_applied,
+                            root_lp_s,
+                            cuts_s,
+                            search_s: search_t0.elapsed().as_secs_f64(),
+                            trace,
+                        };
+                    }
+                    LpStatus::Optimal => {
+                        root_sol = next_sol;
+                        if is_integer_feasible(&root_sol.primal, &int_vars) {
+                            let mut polished = root_sol.primal.clone();
+                            polish_reduced_solution(&cur_reduced, &mut polished);
+                            let orig_vals = cur_map.unmap_solution(&polished);
+                            inc.try_accept(
+                                orig_problem,
+                                orig_vals,
+                                NodeId(0),
+                                start_time,
+                                &mut trace,
+                            );
+                        }
                         if let Some(db) = root_sol.safe_dual_bound {
                             let clamped = round_min_dual(
                                 to_min_obj(orig_problem.obj_sense, db),
@@ -775,54 +807,210 @@ pub fn run_branch_and_bound(
                             root_min_dual = root_min_dual.max(clamped);
                         }
                     }
+                    _ => break,
                 }
-            }
-            if config.enable_heuristics
-                && let Some(ref inc_sol) = inc.orig_sol.clone()
-            {
-                let rem3 = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
-                if rem3 > 0.15
-                    && let Some((_obj, sol)) = try_rins_dive(
-                        orig_problem,
-                        reduced,
-                        map,
-                        &lp,
-                        &mut lp_solver,
-                        &lp.col_lb,
-                        &lp.col_ub,
-                        &root_sol.primal,
-                        inc_sol,
-                        &root_sol.basis,
-                        &down_locks,
-                        &up_locks,
-                        (rem3 * 0.08).min(0.2),
-                        config.seed.wrapping_add(u64::from(rc_pass) + 200),
-                        &mut lp_iters,
-                    )
-                {
-                    inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
-                }
-            }
-        }
 
-        if let Some(best_min) = inc.min_obj
-            && gap_closed(best_min, root_min_dual)
-        {
-            return SearchOutput {
-                status: SolveStatus::Optimal,
-                primal_bound: inc.orig_obj,
-                dual_bound: inc.orig_obj,
-                solution: inc.orig_sol,
-                nodes: 1,
-                lp_iters,
-                cuts_applied,
-                root_lp_s,
-                cuts_s,
-                search_s: search_t0.elapsed().as_secs_f64(),
-                trace,
-            };
+                // If we already fixed >= 15% of vars and have restart budget, jump straight to a clean re-presolve restart!
+                if restart_idx < MAX_ROOT_RESTARTS
+                    && total_rc_fixed >= 16
+                    && total_rc_fixed * 10 >= cur_reduced.num_vars()
+                {
+                    break;
+                }
+
+                // Otherwise, if fixing reduced enough variables, run another quick cut pass + RINS polish!
+                if fixed >= 8 {
+                    if let Some(ref mut hook) = cut_hook {
+                        let c_t0 = Instant::now();
+                        let added = hook(
+                            &cur_reduced,
+                            &cur_map,
+                            &mut lp,
+                            &mut root_sol.basis,
+                            &root_sol.primal,
+                            debug_sol,
+                            &mut lp_iters,
+                        );
+                        cuts_s += c_t0.elapsed().as_secs_f64();
+                        cuts_applied += added as u64;
+                        if added > 0 {
+                            lp_solver = DualSimplexSolver::new(&lp, true);
+                            fbbt.resize(lp.num_rows);
+                            let rem2 = (config.time_limit_s - start_time.elapsed().as_secs_f64())
+                                .max(0.01);
+                            let cfg2 = LpConfig {
+                                max_iters: 20_000,
+                                time_limit_s: (rem2 * 0.2).min(0.4),
+                                seed: config.seed.wrapping_add(u64::from(rc_pass) + 50),
+                                ..LpConfig::default()
+                            };
+                            let after_c = lp_solver.solve_with_bounds(
+                                &lp.col_lb,
+                                &lp.col_ub,
+                                Some(&root_sol.basis),
+                                &cfg2,
+                            );
+                            lp_iters += after_c.iters;
+                            if after_c.status == LpStatus::Infeasible {
+                                return SearchOutput {
+                                    status: SolveStatus::Optimal,
+                                    primal_bound: inc.orig_obj,
+                                    dual_bound: inc.orig_obj,
+                                    solution: inc.orig_sol,
+                                    nodes: 1,
+                                    lp_iters,
+                                    cuts_applied,
+                                    root_lp_s,
+                                    cuts_s,
+                                    search_s: search_t0.elapsed().as_secs_f64(),
+                                    trace,
+                                };
+                            }
+                            if after_c.status == LpStatus::Optimal {
+                                root_sol = after_c;
+                                if let Some(db) = root_sol.safe_dual_bound {
+                                    let clamped = round_min_dual(
+                                        to_min_obj(orig_problem.obj_sense, db),
+                                        obj_is_integral,
+                                    )
+                                    .min(best_min);
+                                    root_min_dual = root_min_dual.max(clamped);
+                                }
+                            }
+                        }
+                    }
+                    if config.enable_heuristics
+                        && let Some(ref inc_sol) = inc.orig_sol.clone()
+                    {
+                        let rem3 =
+                            (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                        if rem3 > 0.15
+                            && let Some((_obj, sol)) = try_rins_dive(
+                                orig_problem,
+                                &cur_reduced,
+                                &cur_map,
+                                &lp,
+                                &mut lp_solver,
+                                &lp.col_lb,
+                                &lp.col_ub,
+                                &root_sol.primal,
+                                inc_sol,
+                                &root_sol.basis,
+                                &down_locks,
+                                &up_locks,
+                                (rem3 * 0.08).min(0.2),
+                                config.seed.wrapping_add(u64::from(rc_pass) + 200),
+                                &mut lp_iters,
+                            )
+                        {
+                            inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                        }
+                    }
+                }
+
+                if let Some(best_min) = inc.min_obj
+                    && gap_closed(best_min, root_min_dual)
+                {
+                    return SearchOutput {
+                        status: SolveStatus::Optimal,
+                        primal_bound: inc.orig_obj,
+                        dual_bound: inc.orig_obj,
+                        solution: inc.orig_sol,
+                        nodes: 1,
+                        lp_iters,
+                        cuts_applied,
+                        root_lp_s,
+                        cuts_s,
+                        search_s: search_t0.elapsed().as_secs_f64(),
+                        trace,
+                    };
+                }
+            }
+
+            // True Root Restart: re-run full presolve on the tightened MIP when RC fixing fixed >= 10%!
+            let rem_restart = config.time_limit_s - start_time.elapsed().as_secs_f64();
+            if restart_idx < MAX_ROOT_RESTARTS
+                && total_rc_fixed >= 16
+                && total_rc_fixed * 10 >= cur_reduced.num_vars()
+                && rem_restart > 0.25
+                && let Some(best_min) = inc.min_obj
+                && !gap_closed(best_min, root_min_dual)
+            {
+                let mut tightened = cur_reduced.clone();
+                for j in 0..tightened.num_vars() {
+                    tightened.vars[j].lb = lp.col_lb[j];
+                    tightened.vars[j].ub = lp.col_ub[j];
+                }
+                let sub_dbg = debug_sol.map(|d| d.project(&cur_map.reduced_to_orig));
+                let re_pre = presolve_mip(&tightened, sub_dbg.as_ref());
+                match re_pre.status {
+                    PresolveStatus::Infeasible => {
+                        return SearchOutput {
+                            status: SolveStatus::Optimal,
+                            primal_bound: inc.orig_obj,
+                            dual_bound: inc.orig_obj,
+                            solution: inc.orig_sol,
+                            nodes: 1,
+                            lp_iters,
+                            cuts_applied,
+                            root_lp_s,
+                            cuts_s,
+                            search_s: search_t0.elapsed().as_secs_f64(),
+                            trace,
+                        };
+                    }
+                    PresolveStatus::Solved => {
+                        if let Some(sub_sol) = re_pre.fixed_solution {
+                            let orig_vals = cur_map.unmap_solution(&sub_sol);
+                            inc.try_accept(
+                                orig_problem,
+                                orig_vals,
+                                NodeId(0),
+                                start_time,
+                                &mut trace,
+                            );
+                        }
+                        return SearchOutput {
+                            status: SolveStatus::Optimal,
+                            primal_bound: inc.orig_obj,
+                            dual_bound: inc.orig_obj,
+                            solution: inc.orig_sol,
+                            nodes: 1,
+                            lp_iters,
+                            cuts_applied,
+                            root_lp_s,
+                            cuts_s,
+                            search_s: search_t0.elapsed().as_secs_f64(),
+                            trace,
+                        };
+                    }
+                    PresolveStatus::Reduced => {
+                        if re_pre.reduced.num_vars() < cur_reduced.num_vars() {
+                            cur_map = cur_map.compose(&re_pre.map);
+                            cur_reduced = re_pre.reduced;
+                            restart_idx += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            break (
+                lp,
+                lp_solver,
+                root_sol,
+                int_vars,
+                down_locks,
+                up_locks,
+                has_continuous,
+                fbbt,
+            );
         }
-    }
+    };
+
+    let n = cur_reduced.num_vars();
+    let reduced = &cur_reduced;
+    let map = &cur_map;
 
     // Save immutable root bounds for fast node bound reconstruction.
     let root_lb = lp.col_lb.clone();

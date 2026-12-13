@@ -11,12 +11,15 @@
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use std::collections::{BTreeMap, VecDeque};
 
 const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
 const INT_ROUND_TOL: f64 = 1e-7;
 const MAX_FINITE_BOUND: f64 = 1e14;
 const MAX_PRESOLVE_ROUNDS: usize = 16;
+const MAX_PROBE_VARS: usize = 120;
+const MAX_PROBE_ROW_POPS: usize = 40_000;
 
 /// Result status of presolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +39,19 @@ pub struct PresolveStats {
     pub bounds_tightened: usize,
     pub coeffs_tightened: usize,
     pub vars_fixed: usize,
+    pub vars_substituted: usize,
     pub rows_removed: usize,
+    pub probing_fixings: usize,
+}
+
+/// Affine variable substitution `x[elim_orig] = coeff * x[target_orig] + offset`
+/// recorded during presolve for exact reverse-order postsolve reconstruction.
+#[derive(Debug, Clone, Copy)]
+pub struct AffineSub {
+    pub elim_orig: usize,
+    pub target_orig: usize,
+    pub coeff: f64,
+    pub offset: f64,
 }
 
 /// Exact mapping from presolved variable indices back to original `MipProblem` variable space.
@@ -47,6 +62,8 @@ pub struct PresolveMap {
     pub reduced_to_orig: Vec<usize>,
     /// For each original variable, `Some(val)` if fixed during presolve, else `None`.
     pub fixed_values: Vec<Option<f64>>,
+    /// Ordered affine substitutions replayed in reverse during postsolve.
+    pub substitutions: Vec<AffineSub>,
 }
 
 impl PresolveMap {
@@ -62,7 +79,41 @@ impl PresolveMap {
         for (&orig_j, &val) in self.reduced_to_orig.iter().zip(reduced_vals.iter()) {
             orig[orig_j] = val;
         }
+        for sub in self.substitutions.iter().rev() {
+            orig[sub.elim_orig] = sub.coeff * orig[sub.target_orig] + sub.offset;
+        }
         orig
+    }
+
+    /// Composes `self` (outer `orig -> mid`) with `inner` (`mid -> reduced`) into `orig -> reduced`.
+    #[must_use]
+    pub fn compose(&self, inner: &Self) -> Self {
+        let reduced_to_orig: Vec<usize> = inner
+            .reduced_to_orig
+            .iter()
+            .map(|&mid_j| self.reduced_to_orig[mid_j])
+            .collect();
+        let mut fixed_values = self.fixed_values.clone();
+        for (mid_j, fixed) in inner.fixed_values.iter().enumerate() {
+            if let Some(val) = fixed {
+                fixed_values[self.reduced_to_orig[mid_j]] = Some(*val);
+            }
+        }
+        let mut substitutions = self.substitutions.clone();
+        for sub in &inner.substitutions {
+            substitutions.push(AffineSub {
+                elim_orig: self.reduced_to_orig[sub.elim_orig],
+                target_orig: self.reduced_to_orig[sub.target_orig],
+                coeff: sub.coeff,
+                offset: sub.offset,
+            });
+        }
+        Self {
+            orig_num_vars: self.orig_num_vars,
+            reduced_to_orig,
+            fixed_values,
+            substitutions,
+        }
     }
 }
 
@@ -105,7 +156,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
         ub[j] = u;
     }
 
-    // Working copy of active rows (coefficients may be tightened by binary coefficient tightening).
+    // Working copy of active rows, objective, and variable substitution status.
     let mut active_rows: Vec<bool> = problem
         .rows
         .iter()
@@ -113,12 +164,17 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
         .collect();
     let mut row_lhs: Vec<f64> = problem.rows.iter().map(|r| r.lhs).collect();
     let mut row_rhs: Vec<f64> = problem.rows.iter().map(|r| r.rhs).collect();
-    let row_cols: Vec<Vec<usize>> = problem
+    let mut row_cols: Vec<Vec<usize>> = problem
         .rows
         .iter()
         .map(|r| r.cols.iter().map(|c| c.as_usize()).collect())
         .collect();
     let mut row_vals: Vec<Vec<f64>> = problem.rows.iter().map(|r| r.vals.clone()).collect();
+    let mut work_obj: Vec<f64> = problem.vars.iter().map(|v| v.obj).collect();
+    let mut new_obj_offset = problem.obj_offset;
+    let mut substituted = vec![false; n];
+    let mut substitutions: Vec<AffineSub> = Vec::new();
+    let mut probing_done = false;
 
     // Iterative FBBT + redundant row elimination + binary coefficient tightening + dual locking.
     for round in 0..MAX_PRESOLVE_ROUNDS {
@@ -324,10 +380,11 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             }
         }
 
-        // Pass C: Strict dual-locking variable fixing (only when no debug solution could be non-optimal,
-        // or when objective strictly forces the bound).
+        // Pass C: Strict dual-locking variable fixing.
         if apply_dual_locking(
             problem,
+            &work_obj,
+            &substituted,
             &active_rows,
             &row_lhs,
             &row_rhs,
@@ -341,6 +398,72 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             changed = true;
         }
 
+        // Pass D: Parallel/duplicate row merging (only when fast passes slowed down or early round).
+        if round == 0 || !changed {
+            match merge_parallel_rows(
+                &mut active_rows,
+                &mut row_lhs,
+                &mut row_rhs,
+                &row_cols,
+                &row_vals,
+                &lb,
+                &ub,
+                &mut stats,
+            ) {
+                ParallelRowResult::Infeasible => {
+                    return infeasible_output(problem, lb, ub, stats);
+                }
+                ParallelRowResult::Changed => changed = true,
+                ParallelRowResult::Unchanged => {}
+            }
+        }
+
+        // Pass E: Exact 2-variable equality substitution (`a_1 x_1 + a_2 x_2 = b`).
+        if round == 0 || !changed {
+            match substitute_two_var_equalities(
+                problem,
+                &mut active_rows,
+                &mut row_lhs,
+                &mut row_rhs,
+                &mut row_cols,
+                &mut row_vals,
+                &mut work_obj,
+                &mut new_obj_offset,
+                &mut lb,
+                &mut ub,
+                &mut substituted,
+                &mut substitutions,
+                debug_sol,
+                &mut stats,
+            ) {
+                SubResult::Infeasible => return infeasible_output(problem, lb, ub, stats),
+                SubResult::Changed => changed = true,
+                SubResult::Unchanged => {}
+            }
+        }
+
+        // Pass F: Budgeted deterministic binary probing once cheaper passes converge.
+        if !changed && !probing_done {
+            probing_done = true;
+            match run_binary_probing(
+                problem,
+                &active_rows,
+                &row_lhs,
+                &row_rhs,
+                &row_cols,
+                &row_vals,
+                &substituted,
+                &mut lb,
+                &mut ub,
+                debug_sol,
+                &mut stats,
+            ) {
+                ProbeResult::Infeasible => return infeasible_output(problem, lb, ub, stats),
+                ProbeResult::Changed => changed = true,
+                ProbeResult::Unchanged => {}
+            }
+        }
+
         if !changed {
             break;
         }
@@ -351,9 +474,11 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
     let mut orig_to_reduced: Vec<Option<usize>> = vec![None; n];
     let mut reduced_to_orig: Vec<usize> = Vec::new();
     let mut reduced_vars: Vec<Variable> = Vec::new();
-    let mut new_obj_offset = problem.obj_offset;
 
     for j in 0..n {
+        if substituted[j] {
+            continue;
+        }
         if lb[j] > ub[j] + BOUND_TOL {
             return infeasible_output(problem, lb, ub, stats);
         }
@@ -363,7 +488,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
                 val = val.round();
             }
             fixed_values[j] = Some(val);
-            new_obj_offset += problem.vars[j].obj * val;
+            new_obj_offset += work_obj[j] * val;
             stats.vars_fixed += 1;
         } else {
             let r_idx = reduced_vars.len();
@@ -372,6 +497,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             let mut v = problem.vars[j].clone();
             v.lb = lb[j];
             v.ub = ub[j];
+            v.obj = work_obj[j];
             reduced_vars.push(v);
         }
     }
@@ -441,6 +567,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
         orig_num_vars: n,
         reduced_to_orig,
         fixed_values,
+        substitutions,
     };
 
     let reduced = MipProblem::new(
@@ -495,6 +622,8 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
 #[allow(clippy::too_many_arguments)]
 fn apply_dual_locking(
     problem: &MipProblem,
+    work_obj: &[f64],
+    substituted: &[bool],
     active_rows: &[bool],
     row_lhs: &[f64],
     row_rhs: &[f64],
@@ -541,10 +670,10 @@ fn apply_dual_locking(
 
     let mut changed = false;
     for j in 0..n {
-        if (ub[j] - lb[j]).abs() <= BOUND_TOL {
+        if substituted[j] || (ub[j] - lb[j]).abs() <= BOUND_TOL {
             continue;
         }
-        let c_min = obj_sign * problem.vars[j].obj;
+        let c_min = obj_sign * work_obj[j];
         // Only apply when objective strictly pushes toward the unlocked bound (safe for all optimal x*).
         if down_locks[j] == 0 && c_min > 1e-9 && lb[j].is_finite() {
             if let Some(dbg) = debug_sol {
@@ -563,6 +692,762 @@ fn apply_dual_locking(
         }
     }
     changed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParallelRowResult {
+    Unchanged,
+    Changed,
+    Infeasible,
+}
+
+/// Detects and merges parallel/duplicate rows with identical unfixed column support and
+/// proportional coefficients, tightening `[lhs, rhs]` and catching immediate conflicts.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn merge_parallel_rows(
+    active_rows: &mut [bool],
+    row_lhs: &mut [f64],
+    row_rhs: &mut [f64],
+    row_cols: &[Vec<usize>],
+    row_vals: &[Vec<f64>],
+    lb: &[f64],
+    ub: &[f64],
+    stats: &mut PresolveStats,
+) -> ParallelRowResult {
+    // Key: sorted `(col, quantized_normalized_coeff)` -> `(rep_row_idx, rep_first_val, rep_shift, rep_pairs)`
+    type RowKey = Vec<(usize, i64)>;
+    type RowEntry = (usize, f64, f64, Vec<(usize, f64)>);
+    let mut table: BTreeMap<RowKey, RowEntry> = BTreeMap::new();
+    let mut changed = false;
+
+    for i in 0..active_rows.len() {
+        if !active_rows[i] {
+            continue;
+        }
+        let mut pairs: Vec<(usize, f64)> = Vec::new();
+        let mut shift = 0.0_f64;
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() <= 1e-13 {
+                continue;
+            }
+            if lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= BOUND_TOL {
+                shift += a * f64::midpoint(lb[j], ub[j]);
+            } else {
+                pairs.push((j, a));
+            }
+        }
+        if pairs.len() < 2 || pairs.len() > 48 {
+            continue;
+        }
+        pairs.sort_by_key(|&(c, _)| c);
+        let first_a = pairs[0].1;
+        if first_a.abs() <= 1e-12 {
+            continue;
+        }
+        let key: RowKey = pairs
+            .iter()
+            .map(|&(c, a)| {
+                let ratio = (a / first_a).clamp(-1e9, 1e9);
+                (c, (ratio * 1e6).round() as i64)
+            })
+            .collect();
+
+        if let Some(&(rep, rep_first, rep_shift, ref rep_pairs)) = table.get(&key) {
+            if !active_rows[rep] || rep_pairs.len() != pairs.len() {
+                continue;
+            }
+            let scale = first_a / rep_first;
+            if scale.abs() <= 1e-12 || !scale.is_finite() {
+                continue;
+            }
+            let exact = rep_pairs
+                .iter()
+                .zip(pairs.iter())
+                .all(|(&(rc, ra), &(c, a))| {
+                    rc == c && (a - scale * ra).abs() <= 1e-10 * (1.0 + a.abs())
+                });
+            if !exact {
+                continue;
+            }
+
+            // Convert row `i`'s shifted bounds `[lhs_i - shift, rhs_i - shift]` into row `rep`'s unshifted space.
+            let eff_l = if row_lhs[i].is_finite() {
+                row_lhs[i] - shift
+            } else {
+                f64::NEG_INFINITY
+            };
+            let eff_r = if row_rhs[i].is_finite() {
+                row_rhs[i] - shift
+            } else {
+                f64::INFINITY
+            };
+            let (mapped_l, mapped_r) = if scale > 0.0 {
+                (
+                    if eff_l.is_finite() {
+                        eff_l / scale + rep_shift
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                    if eff_r.is_finite() {
+                        eff_r / scale + rep_shift
+                    } else {
+                        f64::INFINITY
+                    },
+                )
+            } else {
+                (
+                    if eff_r.is_finite() {
+                        eff_r / scale + rep_shift
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                    if eff_l.is_finite() {
+                        eff_l / scale + rep_shift
+                    } else {
+                        f64::INFINITY
+                    },
+                )
+            };
+
+            row_lhs[rep] = row_lhs[rep].max(mapped_l);
+            row_rhs[rep] = row_rhs[rep].min(mapped_r);
+            if row_lhs[rep] > row_rhs[rep] + FEAS_TOL {
+                return ParallelRowResult::Infeasible;
+            }
+            active_rows[i] = false;
+            stats.rows_removed += 1;
+            changed = true;
+        } else {
+            table.insert(key, (i, first_a, shift, pairs));
+        }
+    }
+
+    if changed {
+        ParallelRowResult::Changed
+    } else {
+        ParallelRowResult::Unchanged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubResult {
+    Unchanged,
+    Changed,
+    Infeasible,
+}
+
+/// Substitutes variables out of 2-unfixed-variable equality rows `a_1 x_1 + a_2 x_2 = b`
+/// when integrality and numerical conditioning are preserved exactly.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn substitute_two_var_equalities(
+    problem: &MipProblem,
+    active_rows: &mut [bool],
+    row_lhs: &mut [f64],
+    row_rhs: &mut [f64],
+    row_cols: &mut [Vec<usize>],
+    row_vals: &mut [Vec<f64>],
+    work_obj: &mut [f64],
+    obj_offset: &mut f64,
+    lb: &mut [f64],
+    ub: &mut [f64],
+    substituted: &mut [bool],
+    substitutions: &mut Vec<AffineSub>,
+    debug_sol: Option<&DebugSolution>,
+    stats: &mut PresolveStats,
+) -> SubResult {
+    let n = problem.num_vars();
+    let m = active_rows.len();
+
+    // Build column-to-row incidence lists for active rows.
+    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..m {
+        if !active_rows[i] {
+            continue;
+        }
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() > 1e-13 && !substituted[j] {
+                col_rows[j].push(i);
+            }
+        }
+    }
+
+    let mut changed = false;
+    for i in 0..m {
+        if !active_rows[i]
+            || !row_lhs[i].is_finite()
+            || !row_rhs[i].is_finite()
+            || (row_rhs[i] - row_lhs[i]).abs() > 1e-11
+        {
+            continue;
+        }
+
+        let mut unfixed: [(usize, f64); 2] = [(0, 0.0); 2];
+        let mut unfixed_cnt = 0usize;
+        let mut shift = 0.0_f64;
+        let mut too_many = false;
+
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() <= 1e-13 || substituted[j] {
+                continue;
+            }
+            if lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= BOUND_TOL {
+                shift += a * f64::midpoint(lb[j], ub[j]);
+            } else if unfixed_cnt < 2 {
+                unfixed[unfixed_cnt] = (j, a);
+                unfixed_cnt += 1;
+            } else {
+                too_many = true;
+                break;
+            }
+        }
+
+        if too_many || unfixed_cnt != 2 {
+            continue;
+        }
+
+        let (v0, a0) = unfixed[0];
+        let (v1, a1) = unfixed[1];
+        if v0 == v1 || a0.abs() < 1e-6 || a1.abs() < 1e-6 {
+            continue;
+        }
+        let b_eff = f64::midpoint(row_lhs[i], row_rhs[i]) - shift;
+
+        let is_int0 = matches!(
+            problem.vars[v0].var_type,
+            VarType::Binary | VarType::Integer
+        );
+        let is_int1 = matches!(
+            problem.vars[v1].var_type,
+            VarType::Binary | VarType::Integer
+        );
+
+        // Decide which variable `elim` to substitute in terms of `target`: `x_elim = alpha * x_target + beta`.
+        let candidates: [(usize, f64, usize, f64, bool, bool); 2] = if !is_int0 && is_int1 {
+            [
+                (v0, a0, v1, a1, is_int0, is_int1),
+                (v1, a1, v0, a0, is_int1, is_int0),
+            ]
+        } else if is_int0 && !is_int1 {
+            [
+                (v1, a1, v0, a0, is_int1, is_int0),
+                (v0, a0, v1, a1, is_int0, is_int1),
+            ]
+        } else if col_rows[v0].len() <= col_rows[v1].len() {
+            [
+                (v0, a0, v1, a1, is_int0, is_int1),
+                (v1, a1, v0, a0, is_int1, is_int0),
+            ]
+        } else {
+            [
+                (v1, a1, v0, a0, is_int1, is_int0),
+                (v0, a0, v1, a1, is_int0, is_int1),
+            ]
+        };
+
+        let mut chosen: Option<(usize, usize, f64, f64)> = None;
+        for (elim, a_e, target, a_t, elim_int, target_int) in candidates {
+            if col_rows[elim].len() > 32 {
+                continue;
+            }
+            let raw_alpha = -a_t / a_e;
+            let raw_beta = b_eff / a_e;
+            if !raw_alpha.is_finite()
+                || !raw_beta.is_finite()
+                || raw_alpha.abs() < 1e-4
+                || raw_alpha.abs() > 1e4
+                || raw_beta.abs() > 1e12
+            {
+                continue;
+            }
+            if elim_int {
+                // Only eliminate an integer/binary var if target is also integer/binary and
+                // `alpha`, `beta` are exact integers (so integrality of `elim` is implied by `target`).
+                if !target_int {
+                    continue;
+                }
+                let ra = raw_alpha.round();
+                let rb = raw_beta.round();
+                if (raw_alpha - ra).abs() > 1e-9 || (raw_beta - rb).abs() > 1e-9 {
+                    continue;
+                }
+                chosen = Some((elim, target, ra, rb));
+                break;
+            }
+            chosen = Some((elim, target, raw_alpha, raw_beta));
+            break;
+        }
+
+        let Some((elim, target, alpha, beta)) = chosen else {
+            continue;
+        };
+
+        // Transfer `lb[elim] <= alpha * x_target + beta <= ub[elim]` onto `target`.
+        let (mut new_l, mut new_u) = (lb[target], ub[target]);
+        if alpha > 0.0 {
+            if lb[elim].is_finite() {
+                new_l = new_l.max((lb[elim] - beta) / alpha);
+            }
+            if ub[elim].is_finite() {
+                new_u = new_u.min((ub[elim] - beta) / alpha);
+            }
+        } else {
+            if ub[elim].is_finite() {
+                new_l = new_l.max((ub[elim] - beta) / alpha);
+            }
+            if lb[elim].is_finite() {
+                new_u = new_u.min((lb[elim] - beta) / alpha);
+            }
+        }
+        if matches!(
+            problem.vars[target].var_type,
+            VarType::Binary | VarType::Integer
+        ) {
+            if new_l.is_finite() && new_l > lb[target] + BOUND_TOL {
+                new_l = (new_l - INT_ROUND_TOL).ceil();
+            }
+            if new_u.is_finite() && new_u < ub[target] - BOUND_TOL {
+                new_u = (new_u + INT_ROUND_TOL).floor();
+            }
+        }
+        if new_l > new_u + BOUND_TOL {
+            return SubResult::Infeasible;
+        }
+        if new_l > lb[target] + BOUND_TOL || new_u < ub[target] - BOUND_TOL {
+            if let Some(dbg) = debug_sol {
+                dbg.check_var_bound(ColIdx(target as u32), new_l, new_u, "presolve_two_var_sub");
+            }
+            lb[target] = new_l;
+            ub[target] = new_u;
+            stats.bounds_tightened += 1;
+        }
+
+        // Update objective: `obj_elim * (alpha * x_target + beta)`.
+        *obj_offset += work_obj[elim] * beta;
+        work_obj[target] += work_obj[elim] * alpha;
+        work_obj[elim] = 0.0;
+
+        // Deactivate equality row `i` and mark `elim` substituted.
+        active_rows[i] = false;
+        substituted[elim] = true;
+        substitutions.push(AffineSub {
+            elim_orig: elim,
+            target_orig: target,
+            coeff: alpha,
+            offset: beta,
+        });
+        stats.rows_removed += 1;
+        stats.vars_substituted += 1;
+
+        // Replace `elim` with `alpha * target + beta` in every other active row containing `elim`.
+        let touched_rows = std::mem::take(&mut col_rows[elim]);
+        for r in touched_rows {
+            if !active_rows[r] {
+                continue;
+            }
+            let Some(pos_e) = row_cols[r].iter().position(|&c| c == elim) else {
+                continue;
+            };
+            let coeff_e = row_vals[r][pos_e];
+            row_cols[r].swap_remove(pos_e);
+            row_vals[r].swap_remove(pos_e);
+
+            if row_lhs[r].is_finite() {
+                row_lhs[r] -= coeff_e * beta;
+            }
+            if row_rhs[r].is_finite() {
+                row_rhs[r] -= coeff_e * beta;
+            }
+
+            let add_t = coeff_e * alpha;
+            if let Some(pos_t) = row_cols[r].iter().position(|&c| c == target) {
+                let merged = row_vals[r][pos_t] + add_t;
+                if merged.abs() <= 1e-13 {
+                    row_cols[r].swap_remove(pos_t);
+                    row_vals[r].swap_remove(pos_t);
+                } else {
+                    row_vals[r][pos_t] = merged;
+                }
+            } else if add_t.abs() > 1e-13 {
+                row_cols[r].push(target);
+                row_vals[r].push(add_t);
+                col_rows[target].push(r);
+            }
+        }
+
+        changed = true;
+    }
+
+    if changed {
+        SubResult::Changed
+    } else {
+        SubResult::Unchanged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeResult {
+    Unchanged,
+    Changed,
+    Infeasible,
+}
+
+/// Budgeted deterministic root binary probing using dirty-queue FBBT with an undo log.
+///
+/// Tentatively fixes high-degree binary variables to `0` and `1`:
+/// - Both infeasible -> global infeasibility.
+/// - One side infeasible -> fixes variable globally and commits implied bounds.
+/// - Both feasible -> tightens any variable bound implied by BOTH branches.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_binary_probing(
+    problem: &MipProblem,
+    active_rows: &[bool],
+    row_lhs: &[f64],
+    row_rhs: &[f64],
+    row_cols: &[Vec<usize>],
+    row_vals: &[Vec<f64>],
+    substituted: &[bool],
+    lb: &mut [f64],
+    ub: &mut [f64],
+    debug_sol: Option<&DebugSolution>,
+    stats: &mut PresolveStats,
+) -> ProbeResult {
+    let n = problem.num_vars();
+    let m = active_rows.len();
+    if n == 0 || m == 0 {
+        return ProbeResult::Unchanged;
+    }
+
+    // Build column-to-row incidence lists for active rows.
+    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..m {
+        if !active_rows[i] {
+            continue;
+        }
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() > 1e-12 && !substituted[j] {
+                col_rows[j].push(i);
+            }
+        }
+    }
+
+    // Select highest-degree unfixed binary variables deterministically.
+    let mut cands: Vec<(usize, usize)> = Vec::new();
+    for j in 0..n {
+        if !substituted[j]
+            && problem.vars[j].var_type == VarType::Binary
+            && (ub[j] - lb[j]) > 0.5
+            && !col_rows[j].is_empty()
+        {
+            cands.push((j, col_rows[j].len()));
+        }
+    }
+    if cands.is_empty() {
+        return ProbeResult::Unchanged;
+    }
+    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands.truncate(MAX_PROBE_VARS);
+
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut in_queue = vec![false; m];
+    let mut touched_mark = vec![0u32; n];
+    let mut stamp = 1u32;
+    let mut undo0: Vec<(usize, f64, f64)> = Vec::new();
+    let mut undo1: Vec<(usize, f64, f64)> = Vec::new();
+    let mut total_pops = 0usize;
+    let mut changed = false;
+
+    for (j, _) in cands {
+        if total_pops >= MAX_PROBE_ROW_POPS {
+            break;
+        }
+        if (ub[j] - lb[j]) <= 0.5 {
+            continue;
+        }
+
+        // Probe branch 0: fix x_j = 0.
+        undo0.clear();
+        stamp = next_stamp_u32(stamp, &mut touched_mark);
+        let orig_l = lb[j];
+        let orig_u = ub[j];
+        touched_mark[j] = stamp;
+        undo0.push((j, orig_l, orig_u));
+        ub[j] = 0.0;
+        let (feas0, pops0) = probe_fbbt_step(
+            problem,
+            row_lhs,
+            row_rhs,
+            row_cols,
+            row_vals,
+            &col_rows,
+            j,
+            lb,
+            ub,
+            &mut queue,
+            &mut in_queue,
+            &mut touched_mark,
+            stamp,
+            &mut undo0,
+            (MAX_PROBE_ROW_POPS - total_pops).min(400),
+        );
+        total_pops += pops0;
+
+        // Snapshot tightened bounds from branch 0 before restoring.
+        let mut b0_bounds: Vec<(usize, f64, f64)> = Vec::with_capacity(undo0.len());
+        if feas0 {
+            for &(col, _, _) in &undo0 {
+                b0_bounds.push((col, lb[col], ub[col]));
+            }
+        }
+        for &(col, ol, ou) in undo0.iter().rev() {
+            lb[col] = ol;
+            ub[col] = ou;
+        }
+
+        // Probe branch 1: fix x_j = 1.
+        undo1.clear();
+        stamp = next_stamp_u32(stamp, &mut touched_mark);
+        touched_mark[j] = stamp;
+        undo1.push((j, lb[j], ub[j]));
+        lb[j] = 1.0;
+        let (feas1, pops1) = probe_fbbt_step(
+            problem,
+            row_lhs,
+            row_rhs,
+            row_cols,
+            row_vals,
+            &col_rows,
+            j,
+            lb,
+            ub,
+            &mut queue,
+            &mut in_queue,
+            &mut touched_mark,
+            stamp,
+            &mut undo1,
+            (MAX_PROBE_ROW_POPS.saturating_sub(total_pops)).min(400),
+        );
+        total_pops += pops1;
+
+        if !feas0 && !feas1 {
+            // Restore undo1 before returning infeasible.
+            for &(col, ol, ou) in undo1.iter().rev() {
+                lb[col] = ol;
+                ub[col] = ou;
+            }
+            return ProbeResult::Infeasible;
+        }
+
+        if !feas0 && feas1 {
+            // x_j = 0 is infeasible => keep branch 1 bounds globally!
+            if let Some(dbg) = debug_sol {
+                for &(col, _, _) in &undo1 {
+                    dbg.check_var_bound(
+                        ColIdx(col as u32),
+                        lb[col],
+                        ub[col],
+                        "presolve_probe_fix1",
+                    );
+                }
+            }
+            stats.probing_fixings += 1;
+            stats.bounds_tightened += undo1.len();
+            changed = true;
+            continue;
+        }
+
+        if feas0 && !feas1 {
+            // Restore undo1, then apply branch 0 bounds globally!
+            for &(col, ol, ou) in undo1.iter().rev() {
+                lb[col] = ol;
+                ub[col] = ou;
+            }
+            for &(col, nl, nu) in &b0_bounds {
+                if let Some(dbg) = debug_sol {
+                    dbg.check_var_bound(ColIdx(col as u32), nl, nu, "presolve_probe_fix0");
+                }
+                lb[col] = nl;
+                ub[col] = nu;
+            }
+            stats.probing_fixings += 1;
+            stats.bounds_tightened += b0_bounds.len();
+            changed = true;
+            continue;
+        }
+
+        // Both branches feasible: intersect bounds tightened in BOTH branch 0 and branch 1.
+        // `touched_mark[col] == stamp` currently marks all columns tightened in branch 1.
+        let mut common_updates: Vec<(usize, f64, f64)> = Vec::new();
+        for &(col, l0, u0) in &b0_bounds {
+            if col == j || touched_mark[col] != stamp {
+                continue;
+            }
+            let common_l = l0.min(lb[col]);
+            let common_u = u0.max(ub[col]);
+            common_updates.push((col, common_l, common_u));
+        }
+
+        // Restore undo1 before applying only the globally valid common updates.
+        for &(col, ol, ou) in undo1.iter().rev() {
+            lb[col] = ol;
+            ub[col] = ou;
+        }
+
+        for (col, cl, cu) in common_updates {
+            let imp_l = cl > lb[col] + 1e-7 * (1.0 + lb[col].abs());
+            let imp_u = cu < ub[col] - 1e-7 * (1.0 + ub[col].abs());
+            if imp_l || imp_u {
+                let eff_l = if imp_l { cl } else { lb[col] };
+                let eff_u = if imp_u { cu } else { ub[col] };
+                if eff_l > eff_u + BOUND_TOL {
+                    return ProbeResult::Infeasible;
+                }
+                if let Some(dbg) = debug_sol {
+                    dbg.check_var_bound(ColIdx(col as u32), eff_l, eff_u, "presolve_probe_common");
+                }
+                lb[col] = eff_l;
+                ub[col] = eff_u;
+                stats.bounds_tightened += 1;
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        ProbeResult::Changed
+    } else {
+        ProbeResult::Unchanged
+    }
+}
+
+fn next_stamp_u32(cur: u32, marks: &mut [u32]) -> u32 {
+    let next = cur.wrapping_add(1);
+    if next == 0 {
+        marks.fill(0);
+        1
+    } else {
+        next
+    }
+}
+
+/// Runs dirty-queue FBBT seeded by `seed_col`, recording all modified columns in `undo`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn probe_fbbt_step(
+    problem: &MipProblem,
+    row_lhs: &[f64],
+    row_rhs: &[f64],
+    row_cols: &[Vec<usize>],
+    row_vals: &[Vec<f64>],
+    col_rows: &[Vec<usize>],
+    seed_col: usize,
+    lb: &mut [f64],
+    ub: &mut [f64],
+    queue: &mut VecDeque<usize>,
+    in_queue: &mut [bool],
+    touched_mark: &mut [u32],
+    stamp: u32,
+    undo: &mut Vec<(usize, f64, f64)>,
+    max_pops: usize,
+) -> (bool, usize) {
+    queue.clear();
+    for &r in &col_rows[seed_col] {
+        if !in_queue[r] {
+            in_queue[r] = true;
+            queue.push_back(r);
+        }
+    }
+
+    let mut feasible = true;
+    let mut pops = 0usize;
+
+    while let Some(i) = queue.pop_front() {
+        in_queue[i] = false;
+        pops += 1;
+        if pops > max_pops {
+            break;
+        }
+
+        let act = compute_row_activity(&row_cols[i], &row_vals[i], lb, ub);
+        if (act.inf_min == 0 && act.fin_min > row_rhs[i] + FEAS_TOL)
+            || (act.inf_max == 0 && act.fin_max < row_lhs[i] - FEAS_TOL)
+        {
+            feasible = false;
+            break;
+        }
+        if act.inf_min > 1 && act.inf_max > 1 {
+            continue;
+        }
+
+        let rhs = row_rhs[i];
+        let lhs = row_lhs[i];
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() <= 1e-9 {
+                continue;
+            }
+            let (mut nl, mut nu) = (lb[j], ub[j]);
+            if rhs.is_finite()
+                && let Some(mwo) = act.min_without(a, lb[j], ub[j])
+            {
+                let b = (rhs - mwo) / a;
+                if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
+                    if a > 0.0 {
+                        nu = nu.min(b);
+                    } else {
+                        nl = nl.max(b);
+                    }
+                }
+            }
+            if lhs.is_finite()
+                && let Some(mwo) = act.max_without(a, lb[j], ub[j])
+            {
+                let b = (lhs - mwo) / a;
+                if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
+                    if a > 0.0 {
+                        nl = nl.max(b);
+                    } else {
+                        nu = nu.min(b);
+                    }
+                }
+            }
+            if matches!(problem.vars[j].var_type, VarType::Binary | VarType::Integer) {
+                if nl.is_finite() && nl > lb[j] + BOUND_TOL {
+                    nl = (nl - INT_ROUND_TOL).ceil();
+                }
+                if nu.is_finite() && nu < ub[j] - BOUND_TOL {
+                    nu = (nu + INT_ROUND_TOL).floor();
+                }
+            }
+            let imp_l = nl > lb[j] + 1e-7 * (1.0 + lb[j].abs());
+            let imp_u = nu < ub[j] - 1e-7 * (1.0 + ub[j].abs());
+            if imp_l || imp_u {
+                let eff_l = if imp_l { nl } else { lb[j] };
+                let eff_u = if imp_u { nu } else { ub[j] };
+                if eff_l > eff_u + BOUND_TOL {
+                    feasible = false;
+                    break;
+                }
+                if touched_mark[j] != stamp {
+                    touched_mark[j] = stamp;
+                    undo.push((j, lb[j], ub[j]));
+                }
+                lb[j] = eff_l;
+                ub[j] = eff_u;
+                for &r2 in &col_rows[j] {
+                    if r2 != i && !in_queue[r2] {
+                        in_queue[r2] = true;
+                        queue.push_back(r2);
+                    }
+                }
+            }
+        }
+        if !feasible {
+            break;
+        }
+    }
+
+    while let Some(r) = queue.pop_front() {
+        in_queue[r] = false;
+    }
+    (feasible, pops)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -690,6 +1575,7 @@ fn infeasible_output(
             orig_num_vars: n,
             reduced_to_orig: Vec::new(),
             fixed_values: vec![None; n],
+            substitutions: Vec::new(),
         },
         stats,
         fixed_solution: None,
@@ -790,5 +1676,90 @@ mod tests {
         assert!(out.stats.coeffs_tightened >= 2);
         // Tightens 4 x0 + 3 x1 <= 5 -> 2 x0 + 3 x1 <= 3 -> 2 x0 + 2 x1 <= 2 (exact clique facet!).
         assert!((out.reduced.rows[0].rhs - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn two_var_substitution_parallel_rows_and_probing_are_sound() {
+        // x0, x1, x2 binary:
+        //   r0: x0 + x1 = 1             (2-var equality -> substitute x0 = 1 - x1)
+        //   r1: x1 + x2 <= 1
+        //   r2: 2 x1 + 2 x2 <= 2        (parallel duplicate of r1 -> merged)
+        //   r3: x0 + x2 >= 1            (with x0 = 1 - x1 => -x1 + x2 >= 0 => x2 >= x1;
+        //                                combined with x1 + x2 <= 1, probing x1=1 => x2>=1 and x2<=0 infeasible!
+        //                                so probing fixes x1 = 0, x0 = 1!)
+        let prob = MipProblem::new(
+            "deep_pre".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 2.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -3.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Eq,
+                    lhs: 1.0,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "r2".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 2.0,
+                    cols: vec![ColIdx(1), ColIdx(2)],
+                    vals: vec![2.0, 2.0],
+                },
+                ConstraintRow {
+                    name: "r3".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 1.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        // Unique optimal solution: x0=1, x1=0, x2=1, obj = 2 - 3 = -1.
+        let dbg = DebugSolution::new(vec![1.0, 0.0, 1.0], 1e-6);
+        let out = presolve_mip(&prob, Some(&dbg));
+        assert_eq!(out.status, PresolveStatus::Solved);
+        assert!(out.stats.vars_substituted >= 1);
+        assert!(out.stats.probing_fixings >= 1);
+        let sol = out.fixed_solution.unwrap_or_default();
+        assert!((sol[0] - 1.0).abs() < 1e-9);
+        assert!((sol[1] - 0.0).abs() < 1e-9);
+        assert!((sol[2] - 1.0).abs() < 1e-9);
+        assert!((prob.eval_obj(&sol) - (-1.0)).abs() < 1e-9);
     }
 }

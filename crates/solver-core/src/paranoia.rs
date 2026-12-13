@@ -19,6 +19,19 @@ impl DebugSolution {
         Self { values, tol }
     }
 
+    /// Projects this original-space debug solution onto a reduced variable mapping.
+    #[must_use]
+    pub fn project(&self, reduced_to_orig: &[usize]) -> Self {
+        let values = reduced_to_orig
+            .iter()
+            .map(|&j| self.values.get(j).copied().unwrap_or(0.0))
+            .collect();
+        Self {
+            values,
+            tol: self.tol,
+        }
+    }
+
     /// Asserts (under `--features paranoia`) that a tightened bound `[lb, ub]` does not cut off `x*`.
     pub fn check_var_bound(&self, col: ColIdx, lb: f64, ub: f64, context: &str) {
         #[cfg(feature = "paranoia")]
