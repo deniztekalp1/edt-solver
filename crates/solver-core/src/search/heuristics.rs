@@ -6,7 +6,7 @@
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, RowSense, VarType};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Instant;
 
 const INT_TOL: f64 = 1e-6;
@@ -203,7 +203,11 @@ pub fn try_diving_heuristic(
 
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
     let mut single_var_mode = mode == 4;
-    let mut backtracks_left = 6u32;
+    let mut backtracks_left = 8u32;
+    let mut prop_queue: VecDeque<usize> = VecDeque::new();
+    let mut prop_in_q = vec![false; base_lp.num_rows];
+    let mut saved_bounds: Vec<(usize, f64, f64)> = Vec::new();
+    let mut fixed_cols: Vec<usize> = Vec::new();
 
     for _step in 0..max_dive_steps {
         if t0.elapsed().as_secs_f64() >= time_budget_s {
@@ -281,32 +285,59 @@ pub fn try_diving_heuristic(
         } else {
             (fracs.len() / 12).clamp(1, 16)
         };
-        let mut saved_bounds: Vec<(usize, f64, f64)> = Vec::with_capacity(batch_size);
+        saved_bounds.clear();
+        fixed_cols.clear();
         for &(j, target, _) in fracs.iter().take(batch_size) {
             saved_bounds.push((j, dive_lb[j], dive_ub[j]));
             dive_lb[j] = target;
             dive_ub[j] = target;
+            fixed_cols.push(j);
         }
 
-        let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
-        let cfg = LpConfig {
-            max_iters: 1200,
-            time_limit_s: rem,
-            seed,
-            ..LpConfig::default()
-        };
-        let sol = lp_solver.solve_with_bounds(&dive_lb, &dive_ub, Some(&cur_basis), &cfg);
-        *lp_iters_used += sol.iters;
+        // Propagation-guided diving: cascade dirty-queue FBBT before calling simplex!
+        let prop_ok = dive_propagate_with_undo(
+            reduced,
+            base_lp,
+            &fixed_cols,
+            &mut dive_lb,
+            &mut dive_ub,
+            &mut saved_bounds,
+            &mut prop_queue,
+            &mut prop_in_q,
+            (base_lp.num_rows / 2).clamp(64, 400),
+        );
 
-        if sol.status == LpStatus::Optimal {
+        let sol_opt = if prop_ok {
+            let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+            let cfg = LpConfig {
+                max_iters: 1200,
+                time_limit_s: rem,
+                seed,
+                ..LpConfig::default()
+            };
+            let sol = lp_solver.solve_with_bounds(&dive_lb, &dive_ub, Some(&cur_basis), &cfg);
+            *lp_iters_used += sol.iters;
+            Some(sol)
+        } else {
+            None
+        };
+
+        let is_infeas = match sol_opt {
+            None => true,
+            Some(ref sol) => sol.status == LpStatus::Infeasible,
+        };
+
+        if let Some(sol) = sol_opt
+            && sol.status == LpStatus::Optimal
+        {
             cur_primal = sol.primal;
             cur_basis = sol.basis;
             if mode != 4 {
                 single_var_mode = false;
             }
-        } else if sol.status == LpStatus::Infeasible {
-            // Restore batch bounds.
-            for &(j, old_l, old_u) in &saved_bounds {
+        } else if is_infeas {
+            // Restore all batch + FBBT-propagated bounds in exact reverse order.
+            for &(j, old_l, old_u) in saved_bounds.iter().rev() {
                 dive_lb[j] = old_l;
                 dive_ub[j] = old_u;
             }
@@ -319,7 +350,7 @@ pub fn try_diving_heuristic(
                 return None;
             }
             backtracks_left -= 1;
-            // Single-step backtrack: try opposite rounding of the single variable.
+            // Single-step backtrack: try opposite rounding of the single variable + FBBT.
             let (j, old_lb, old_ub) = saved_bounds[0];
             let best_target = fracs[0].1;
             let alt = if (best_target - cur_primal[j].floor()).abs() < 0.5 {
@@ -328,21 +359,37 @@ pub fn try_diving_heuristic(
                 cur_primal[j].floor()
             };
             if alt >= old_lb - 1e-9 && alt <= old_ub + 1e-9 && (alt - best_target).abs() > 0.5 {
+                saved_bounds.clear();
+                saved_bounds.push((j, dive_lb[j], dive_ub[j]));
                 dive_lb[j] = alt;
                 dive_ub[j] = alt;
-                let rem2 = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
-                let cfg2 = LpConfig {
-                    max_iters: 1200,
-                    time_limit_s: rem2,
-                    seed,
-                    ..LpConfig::default()
-                };
-                let sol2 = lp_solver.solve_with_bounds(&dive_lb, &dive_ub, Some(&cur_basis), &cfg2);
-                *lp_iters_used += sol2.iters;
-                if sol2.status == LpStatus::Optimal {
-                    cur_primal = sol2.primal;
-                    cur_basis = sol2.basis;
-                    continue;
+                let alt_prop_ok = dive_propagate_with_undo(
+                    reduced,
+                    base_lp,
+                    &[j],
+                    &mut dive_lb,
+                    &mut dive_ub,
+                    &mut saved_bounds,
+                    &mut prop_queue,
+                    &mut prop_in_q,
+                    (base_lp.num_rows / 2).clamp(64, 400),
+                );
+                if alt_prop_ok {
+                    let rem2 = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+                    let cfg2 = LpConfig {
+                        max_iters: 1200,
+                        time_limit_s: rem2,
+                        seed,
+                        ..LpConfig::default()
+                    };
+                    let sol2 =
+                        lp_solver.solve_with_bounds(&dive_lb, &dive_ub, Some(&cur_basis), &cfg2);
+                    *lp_iters_used += sol2.iters;
+                    if sol2.status == LpStatus::Optimal {
+                        cur_primal = sol2.primal;
+                        cur_basis = sol2.basis;
+                        continue;
+                    }
                 }
             }
             return None;
@@ -814,6 +861,402 @@ pub fn try_feasibility_pump(
         }
 
         x_tilde = new_tilde;
+    }
+
+    None
+}
+
+/// Lightweight dirty-queue FBBT propagation with exact undo logging for diving and
+/// Shift-and-Propagate heuristics.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn dive_propagate_with_undo(
+    reduced: &MipProblem,
+    lp: &LpProblem,
+    seed_cols: &[usize],
+    lb: &mut [f64],
+    ub: &mut [f64],
+    undo: &mut Vec<(usize, f64, f64)>,
+    queue: &mut VecDeque<usize>,
+    in_queue: &mut [bool],
+    max_pops: usize,
+) -> bool {
+    queue.clear();
+    for &c in seed_cols {
+        for &r in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
+            if !in_queue[r] {
+                in_queue[r] = true;
+                queue.push_back(r);
+            }
+        }
+    }
+
+    let mut pops = 0usize;
+    let mut ok = true;
+    while let Some(i) = queue.pop_front() {
+        in_queue[i] = false;
+        pops += 1;
+        if pops > max_pops {
+            break;
+        }
+
+        let start = lp.row_starts[i];
+        let end = lp.row_starts[i + 1];
+        let mut fin_min = 0.0_f64;
+        let mut fin_max = 0.0_f64;
+        let mut inf_min = 0u32;
+        let mut inf_max = 0u32;
+
+        for pos in start..end {
+            let j = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            let (tmin, tmax) = if a > 0.0 {
+                (a * lb[j], a * ub[j])
+            } else {
+                (a * ub[j], a * lb[j])
+            };
+            if tmin.is_finite() {
+                fin_min += tmin;
+            } else {
+                inf_min += 1;
+            }
+            if tmax.is_finite() {
+                fin_max += tmax;
+            } else {
+                inf_max += 1;
+            }
+        }
+
+        let lhs = lp.row_lhs[i];
+        let rhs = lp.row_rhs[i];
+        if (inf_min == 0 && fin_min > rhs + FEAS_TOL) || (inf_max == 0 && fin_max < lhs - FEAS_TOL)
+        {
+            ok = false;
+            break;
+        }
+        if inf_min > 1 && inf_max > 1 {
+            continue;
+        }
+
+        for pos in start..end {
+            let j = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            if a.abs() <= 1e-9 {
+                continue;
+            }
+            let (mut nl, mut nu) = (lb[j], ub[j]);
+
+            if rhs.is_finite() {
+                let term_min = if a > 0.0 { a * lb[j] } else { a * ub[j] };
+                let min_wo = if term_min.is_finite() {
+                    if inf_min == 0 {
+                        Some(fin_min - term_min)
+                    } else {
+                        None
+                    }
+                } else if inf_min == 1 {
+                    Some(fin_min)
+                } else {
+                    None
+                };
+                if let Some(mwo) = min_wo {
+                    let b = (rhs - mwo) / a;
+                    if b.is_finite() && b.abs() <= 1e14 {
+                        if a > 0.0 {
+                            nu = nu.min(b);
+                        } else {
+                            nl = nl.max(b);
+                        }
+                    }
+                }
+            }
+
+            if lhs.is_finite() {
+                let term_max = if a > 0.0 { a * ub[j] } else { a * lb[j] };
+                let max_wo = if term_max.is_finite() {
+                    if inf_max == 0 {
+                        Some(fin_max - term_max)
+                    } else {
+                        None
+                    }
+                } else if inf_max == 1 {
+                    Some(fin_max)
+                } else {
+                    None
+                };
+                if let Some(mwo) = max_wo {
+                    let b = (lhs - mwo) / a;
+                    if b.is_finite() && b.abs() <= 1e14 {
+                        if a > 0.0 {
+                            nl = nl.max(b);
+                        } else {
+                            nu = nu.min(b);
+                        }
+                    }
+                }
+            }
+
+            if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
+                if nl.is_finite() && nl > lb[j] + 1e-9 {
+                    nl = (nl - 1e-7).ceil();
+                }
+                if nu.is_finite() && nu < ub[j] - 1e-9 {
+                    nu = (nu + 1e-7).floor();
+                }
+            }
+
+            let imp_l = nl > lb[j] + 1e-7 * (1.0 + lb[j].abs());
+            let imp_u = nu < ub[j] - 1e-7 * (1.0 + ub[j].abs());
+            if imp_l || imp_u {
+                let eff_l = if imp_l { nl } else { lb[j] };
+                let eff_u = if imp_u { nu } else { ub[j] };
+                if eff_l > eff_u + 1e-9 {
+                    ok = false;
+                    break;
+                }
+                undo.push((j, lb[j], ub[j]));
+                lb[j] = eff_l;
+                ub[j] = eff_u;
+                for &r2 in &lp.col_rows[lp.col_starts[j]..lp.col_starts[j + 1]] {
+                    if r2 != i && !in_queue[r2] {
+                        in_queue[r2] = true;
+                        queue.push_back(r2);
+                    }
+                }
+            }
+        }
+        if !ok {
+            break;
+        }
+    }
+
+    while let Some(r) = queue.pop_front() {
+        in_queue[r] = false;
+    }
+    ok
+}
+
+/// Berthold & Hendel Shift-and-Propagate zero-LP constructive primal heuristic.
+///
+/// Iteratively fixes unfixed integer variables (in descending column-degree / minimum-violation
+/// shift order) with dirty-queue FBBT propagation between every step, finishing with a single
+/// LP solve to repair continuous variables.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[must_use]
+pub fn try_shift_and_propagate(
+    orig_problem: &MipProblem,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    base_lp: &LpProblem,
+    lp_solver: &mut DualSimplexSolver,
+    start_lb: &[f64],
+    start_ub: &[f64],
+    lp_primal: &[f64],
+    start_basis: &Basis,
+    time_budget_s: f64,
+    seed: u64,
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    let t0 = Instant::now();
+    let n = reduced.num_vars();
+    let m = base_lp.num_rows;
+    if n == 0 || time_budget_s <= 0.01 {
+        return None;
+    }
+
+    let mut int_cols: Vec<usize> = (0..n)
+        .filter(|&j| matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer))
+        .collect();
+    if int_cols.is_empty() {
+        return None;
+    }
+
+    // Order integer variables by descending column degree (most constraining first).
+    int_cols.sort_by(|&a, &b| {
+        let da = base_lp.col_starts[a + 1] - base_lp.col_starts[a];
+        let db = base_lp.col_starts[b + 1] - base_lp.col_starts[b];
+        db.cmp(&da).then_with(|| a.cmp(&b))
+    });
+
+    let mut prop_queue: VecDeque<usize> = VecDeque::new();
+    let mut prop_in_q = vec![false; m];
+    let mut undo: Vec<(usize, f64, f64)> = Vec::new();
+
+    // Try 2 initialization strategies: (0) LP-nearest target, (1) best-objective bound target.
+    for strategy in 0..2u8 {
+        if t0.elapsed().as_secs_f64() >= time_budget_s {
+            break;
+        }
+        let mut cur_lb = start_lb.to_vec();
+        let mut cur_ub = start_ub.to_vec();
+        let mut cur_val = vec![0.0_f64; n];
+        for j in 0..n {
+            cur_val[j] = if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
+                let raw = if strategy == 0 {
+                    lp_primal[j].round()
+                } else if base_lp.obj[j] >= 0.0 && cur_lb[j].is_finite() {
+                    cur_lb[j].ceil()
+                } else if cur_ub[j].is_finite() {
+                    cur_ub[j].floor()
+                } else {
+                    0.0
+                };
+                raw.clamp(cur_lb[j], cur_ub[j])
+            } else {
+                lp_primal[j].clamp(cur_lb[j], cur_ub[j])
+            };
+        }
+
+        // Compute current row activities to score shift violation reductions in O(col_deg).
+        let mut row_act = vec![0.0_f64; m];
+        for (r, slot) in row_act.iter_mut().enumerate() {
+            let mut s = 0.0_f64;
+            for pos in base_lp.row_starts[r]..base_lp.row_starts[r + 1] {
+                s += base_lp.row_vals[pos] * cur_val[base_lp.row_cols[pos]];
+            }
+            *slot = s;
+        }
+
+        let row_viol = |r: usize, act: f64| -> f64 {
+            let mut v = 0.0_f64;
+            if base_lp.row_rhs[r].is_finite() && act > base_lp.row_rhs[r] {
+                v += act - base_lp.row_rhs[r];
+            }
+            if base_lp.row_lhs[r].is_finite() && act < base_lp.row_lhs[r] {
+                v += base_lp.row_lhs[r] - act;
+            }
+            v
+        };
+
+        let mut feasible = true;
+        for &j in &int_cols {
+            if t0.elapsed().as_secs_f64() >= time_budget_s {
+                feasible = false;
+                break;
+            }
+            if (cur_ub[j] - cur_lb[j]) <= 1e-9 {
+                let fixed_v = cur_lb[j].round().clamp(cur_lb[j], cur_ub[j]);
+                let delta = fixed_v - cur_val[j];
+                if delta.abs() > 1e-12 {
+                    cur_val[j] = fixed_v;
+                    for pos in base_lp.col_starts[j]..base_lp.col_starts[j + 1] {
+                        row_act[base_lp.col_rows[pos]] += base_lp.col_vals[pos] * delta;
+                    }
+                }
+                continue;
+            }
+
+            // Pick best candidate integer value for `j` minimizing total row violation delta.
+            let mut cands = [0.0_f64; 3];
+            let mut n_cands = 0usize;
+            let mut push_cand = |v: f64| {
+                if v.is_finite()
+                    && v >= cur_lb[j] - 1e-9
+                    && v <= cur_ub[j] + 1e-9
+                    && !cands[..n_cands].iter().any(|&p| (p - v).abs() <= 0.5)
+                    && n_cands < 3
+                {
+                    cands[n_cands] = v;
+                    n_cands += 1;
+                }
+            };
+            push_cand(cur_val[j].round().clamp(cur_lb[j], cur_ub[j]));
+            if cur_lb[j].is_finite() {
+                push_cand(cur_lb[j].ceil());
+            }
+            if cur_ub[j].is_finite() {
+                push_cand(cur_ub[j].floor());
+            }
+            if n_cands == 0 {
+                feasible = false;
+                break;
+            }
+
+            // Score each candidate by change in incident row violation.
+            let mut scored: [(f64, f64); 3] = [(0.0, 0.0); 3];
+            for (k, &cand_v) in cands[..n_cands].iter().enumerate() {
+                let delta = cand_v - cur_val[j];
+                let mut viol_sum = 0.0_f64;
+                for pos in base_lp.col_starts[j]..base_lp.col_starts[j + 1] {
+                    let r = base_lp.col_rows[pos];
+                    let new_act = row_act[r] + base_lp.col_vals[pos] * delta;
+                    viol_sum += row_viol(r, new_act);
+                }
+                scored[k] = (cand_v, viol_sum);
+            }
+            scored[..n_cands].sort_by(|a, b| a.1.total_cmp(&b.1));
+
+            let mut step_ok = false;
+            for &(cand_v, _) in &scored[..n_cands] {
+                undo.clear();
+                undo.push((j, cur_lb[j], cur_ub[j]));
+                cur_lb[j] = cand_v;
+                cur_ub[j] = cand_v;
+                if dive_propagate_with_undo(
+                    reduced,
+                    base_lp,
+                    &[j],
+                    &mut cur_lb,
+                    &mut cur_ub,
+                    &mut undo,
+                    &mut prop_queue,
+                    &mut prop_in_q,
+                    (m / 2).clamp(64, 300),
+                ) {
+                    // Sync cur_val and row_act for `j` and any variables tightened by FBBT.
+                    for &(col, _, _) in &undo {
+                        let clamped = cur_val[col].clamp(cur_lb[col], cur_ub[col]);
+                        let delta = clamped - cur_val[col];
+                        if delta.abs() > 1e-12 {
+                            cur_val[col] = clamped;
+                            for pos in base_lp.col_starts[col]..base_lp.col_starts[col + 1] {
+                                row_act[base_lp.col_rows[pos]] += base_lp.col_vals[pos] * delta;
+                            }
+                        }
+                    }
+                    step_ok = true;
+                    break;
+                }
+                for &(col, ol, ou) in undo.iter().rev() {
+                    cur_lb[col] = ol;
+                    cur_ub[col] = ou;
+                }
+            }
+            if !step_ok {
+                feasible = false;
+                break;
+            }
+        }
+
+        if !feasible {
+            continue;
+        }
+
+        // Fast direct verification before calling LP repair.
+        let mut direct = cur_val.clone();
+        polish_reduced_solution(reduced, &mut direct);
+        let orig_direct = map.unmap_solution(&direct);
+        if let Some(obj) = verify_original_solution(orig_problem, &orig_direct) {
+            return Some((obj, orig_direct));
+        }
+
+        // Single LP solve to repair continuous variables under the fixed integer vector.
+        let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.005);
+        let cfg = LpConfig {
+            max_iters: 3_000,
+            time_limit_s: rem,
+            seed: seed.wrapping_add(u64::from(strategy) * 17),
+            ..LpConfig::default()
+        };
+        let sol = lp_solver.solve_with_bounds(&cur_lb, &cur_ub, Some(start_basis), &cfg);
+        *lp_iters_used += sol.iters;
+        if sol.status == LpStatus::Optimal {
+            let mut polished = sol.primal;
+            polish_reduced_solution(reduced, &mut polished);
+            let orig_sol = map.unmap_solution(&polished);
+            if let Some(obj) = verify_original_solution(orig_problem, &orig_sol) {
+                return Some((obj, orig_sol));
+            }
+        }
     }
 
     None

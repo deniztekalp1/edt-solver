@@ -17,7 +17,7 @@ use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip};
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::heuristics::{
     polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_feasibility_pump,
-    try_rins_dive, try_rounding_heuristic, verify_original_solution,
+    try_rins_dive, try_rounding_heuristic, try_shift_and_propagate, verify_original_solution,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use std::cmp::Ordering;
@@ -660,6 +660,61 @@ pub fn run_branch_and_bound(
                             has_continuous,
                             (rem_fp * 0.14).min(0.45),
                             config.seed.wrapping_add(313),
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+
+                // RENS (Relaxation Enforced Neighborhood Search): fixes integer vars already
+                // integral in the root LP relaxation (works even without an incumbent!).
+                if config.allow_submip && restart_idx == 0 {
+                    let rem_rens =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    let need_rens = inc
+                        .min_obj
+                        .is_none_or(|best_min| !gap_closed(best_min, root_min_dual));
+                    if need_rens && rem_rens > 0.25 {
+                        let rens_budget = if inc.min_obj.is_none() {
+                            (rem_rens * 0.14).min(0.45)
+                        } else {
+                            (rem_rens * 0.08).min(0.25)
+                        };
+                        if let Some((_obj, sol)) = try_rens_submip(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lp.col_lb,
+                            &lp.col_ub,
+                            &root_sol.primal,
+                            100,
+                            rens_budget,
+                            config.seed.wrapping_add(503),
+                            &mut lp_iters,
+                        ) {
+                            inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                        }
+                    }
+                }
+
+                // Shift-and-Propagate zero-LP fallback when still missing a first incumbent.
+                if config.allow_submip && inc.min_obj.is_none() && restart_idx == 0 {
+                    let rem_sp =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if rem_sp > 0.2
+                        && let Some((_obj, sol)) = try_shift_and_propagate(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lean_lp,
+                            &mut lean_solver,
+                            &lean_lp.col_lb,
+                            &lean_lp.col_ub,
+                            &root_sol.primal,
+                            &root_sol.basis,
+                            (rem_sp * 0.08).min(0.20),
+                            config.seed.wrapping_add(617),
                             &mut lp_iters,
                         )
                     {
@@ -2969,6 +3024,99 @@ fn round_min_dual(min_dual: f64, obj_is_integral: bool) -> f64 {
     } else {
         min_dual
     }
+}
+
+/// Relaxation Enforced Neighborhood Search (RENS) Sub-MIP heuristic.
+///
+/// Fixes all integer variables already integral in `lp_primal`, restricts fractional integer
+/// variables to `[floor(x*), ceil(x*)]`, presolves the resulting subproblem, and solves a
+/// node-capped Sub-MIP. Works even before any primal incumbent exists.
+#[allow(clippy::too_many_arguments)]
+fn try_rens_submip(
+    orig_problem: &MipProblem,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    cur_lb: &[f64],
+    cur_ub: &[f64],
+    lp_primal: &[f64],
+    max_nodes: u64,
+    time_budget_s: f64,
+    seed: u64,
+    lp_iters: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    if time_budget_s <= 0.03 {
+        return None;
+    }
+    let sub_t0 = Instant::now();
+    let n = reduced.num_vars();
+    let mut sub_mip = reduced.clone();
+    let mut fixed_cnt = 0usize;
+    let mut int_cnt = 0usize;
+
+    for j in 0..n {
+        sub_mip.vars[j].lb = cur_lb[j];
+        sub_mip.vars[j].ub = cur_ub[j];
+        if !matches!(sub_mip.vars[j].var_type, VarType::Binary | VarType::Integer) {
+            continue;
+        }
+        int_cnt += 1;
+        let x = lp_primal[j];
+        let r = x.round();
+        if (x - r).abs() <= 1e-6 && r >= cur_lb[j] - 1e-9 && r <= cur_ub[j] + 1e-9 {
+            sub_mip.vars[j].lb = r;
+            sub_mip.vars[j].ub = r;
+            fixed_cnt += 1;
+        } else {
+            let fl = x.floor().max(cur_lb[j]);
+            let cl = x.ceil().min(cur_ub[j]);
+            if fl <= cl + 1e-9 {
+                sub_mip.vars[j].lb = fl;
+                sub_mip.vars[j].ub = cl;
+            }
+        }
+    }
+
+    // Only worth solving as a RENS Sub-MIP when >= 35% of integer vars are fixed and >= 2 remain.
+    if fixed_cnt * 100 < int_cnt * 35 || fixed_cnt + 2 > int_cnt {
+        return None;
+    }
+
+    let sub_pre = presolve_mip(&sub_mip, None);
+    let cand_sub_sol = match sub_pre.status {
+        PresolveStatus::Infeasible => return None,
+        PresolveStatus::Solved => sub_pre.fixed_solution?,
+        PresolveStatus::Reduced => {
+            if sub_pre.reduced.num_vars() > 1_200 || sub_pre.reduced.num_rows() > 2_500 {
+                return None;
+            }
+            let rem = (time_budget_s - sub_t0.elapsed().as_secs_f64()).max(0.005);
+            let sub_cfg = SearchConfig {
+                time_limit_s: rem,
+                seed,
+                verbose: false,
+                enable_strong_branching: false,
+                enable_heuristics: true,
+                max_nodes: Some(max_nodes),
+                allow_submip: false,
+            };
+            let sub_out = run_branch_and_bound(
+                &sub_mip,
+                &sub_pre.reduced,
+                &sub_pre.map,
+                &sub_pre.binary_conflicts,
+                &sub_cfg,
+                None,
+                sub_t0,
+                Vec::new(),
+                None,
+            );
+            *lp_iters += sub_out.lp_iters;
+            sub_out.solution?
+        }
+    };
+
+    let orig_sol = map.unmap_solution(&cand_sub_sol);
+    verify_original_solution(orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS):
