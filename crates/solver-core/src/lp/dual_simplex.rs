@@ -128,7 +128,7 @@ fn clamp_pow2(x: f64) -> f64 {
 /// Precomputes Ruiz scaling and scaled CSC/CSR matrices once per LP structure and
 /// reuses scratch buffers and live LU basis factorizations across B&B nodes,
 /// strong-branching probes, diving steps, and polishing solves.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DualSimplexSolver {
     orig_sense: ObjSense,
     min_obj_offset: f64,

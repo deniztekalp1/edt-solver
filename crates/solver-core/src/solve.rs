@@ -120,6 +120,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     let search_cfg = SearchConfig {
         time_limit_s: config.time_limit_s,
         seed: config.seed,
+        threads: config.threads.max(1),
         verbose: config.verbose,
         enable_strong_branching: true,
         enable_heuristics: true,

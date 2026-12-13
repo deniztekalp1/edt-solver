@@ -43,6 +43,8 @@ const MAX_CONFLICT_CLAUSES: usize = 4_096;
 pub struct SearchConfig {
     pub time_limit_s: f64,
     pub seed: u64,
+    /// Number of worker threads (`1` = sequential zero-overhead path, `>1` = deterministic batch-parallel).
+    pub threads: usize,
     pub verbose: bool,
     pub enable_strong_branching: bool,
     pub enable_heuristics: bool,
@@ -1185,6 +1187,7 @@ pub fn run_branch_and_bound(
         config.enable_strong_branching,
         0,
         config.seed,
+        config.threads.max(1),
         (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0),
         &mut lp_iters,
         &mut sb_lp_iters,
@@ -1251,13 +1254,399 @@ pub fn run_branch_and_bound(
         BranchChoice::AllIntegral => {}
     }
 
-    // Main Branch-and-Bound loop with hybrid bounded plunging + best-first selection.
+    // Main Branch-and-Bound loop with hybrid bounded plunging + best-first selection
+    // (and deterministic batch-parallel node processing when `config.threads > 1`).
+    let num_workers = config.threads.max(1);
+    let mut par_workers: Vec<ParallelWorker> = if num_workers > 1 {
+        (0..num_workers)
+            .map(|_| ParallelWorker {
+                lp_solver: lp_solver.clone(),
+                fbbt: FbbtWork::new(lp.num_rows),
+                node_lb: root_lb.clone(),
+                node_ub: root_ub.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let mut active_plunge: Option<SearchNode> = None;
     let mut plunge_steps = 0u32;
     let mut incomplete = false;
     let mut last_log_nodes = 0u64;
+    let mut next_par_rins_nodes = 256u64;
 
     loop {
+        // Deterministic Batch-Parallel B&B step once initial reliability pseudocosts are warmed up
+        // (nodes 1..31 use Parallel Strong Branching on shallow nodes first!).
+        if num_workers > 1
+            && nodes_processed >= 32
+            && open_nodes.len() + usize::from(active_plunge.is_some()) >= 2
+        {
+            let elapsed_s = start_time.elapsed().as_secs_f64();
+            if elapsed_s >= config.time_limit_s
+                || config.max_nodes.is_some_and(|cap| nodes_processed >= cap)
+            {
+                incomplete = true;
+                break;
+            }
+
+            // Pop a deterministic batch (chunk 4 nodes per worker to amortize thread sync).
+            let max_rem_nodes = config.max_nodes.map_or(usize::MAX, |cap| {
+                cap.saturating_sub(nodes_processed) as usize
+            });
+            let target_batch = (num_workers * 4).min(max_rem_nodes);
+            let mut batch: Vec<SearchNode> = Vec::with_capacity(target_batch);
+            if let Some(p_node) = active_plunge.take() {
+                plunge_steps = 0;
+                if inc
+                    .min_obj
+                    .is_none_or(|best_min| !gap_closed(best_min, p_node.dual_bound))
+                {
+                    batch.push(p_node);
+                }
+            }
+            while batch.len() < target_batch {
+                let Some(top) = open_nodes.pop() else {
+                    break;
+                };
+                if let Some(best_min) = inc.min_obj
+                    && gap_closed(best_min, top.dual_bound)
+                {
+                    // Best-first heap: all remaining nodes have dual_bound >= top.dual_bound.
+                    open_nodes.clear();
+                    break;
+                }
+                batch.push(top);
+            }
+
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() == 1 {
+                active_plunge = batch.pop();
+            } else {
+                let rem_s = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
+                let lp_cfg = LpConfig {
+                    max_iters: 25_000,
+                    time_limit_s: rem_s,
+                    seed: config.seed,
+                    dual_obj_cutoff: inc.min_obj.map(|b| {
+                        if obj_is_integral {
+                            b - 0.999
+                        } else {
+                            b - ABS_GAP_TOL * 0.5
+                        }
+                    }),
+                    ..LpConfig::default()
+                };
+                let inc_min_snap = inc.min_obj;
+                let active_w = num_workers.min(batch.len());
+                let mut buckets: Vec<Vec<(usize, SearchNode)>> =
+                    (0..active_w).map(|_| Vec::new()).collect();
+                for (b_idx, b_node) in batch.into_iter().enumerate() {
+                    buckets[b_idx % active_w].push((b_idx, b_node));
+                }
+
+                // Snapshot read-only refs for parallel worker execution.
+                let root_lb_ref = &root_lb;
+                let root_ub_ref = &root_ub;
+                let conflicts_ref = &conflicts;
+                let lp_ref = &lp;
+                let int_vars_ref = &int_vars;
+
+                let mut outcomes: Vec<BatchNodeOutcome> = Vec::new();
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(active_w);
+                    for (worker, jobs) in par_workers.iter_mut().take(active_w).zip(buckets) {
+                        let cfg_clone = lp_cfg.clone();
+                        handles.push(s.spawn(move || {
+                            let mut local_out = Vec::with_capacity(jobs.len());
+                            for (b_idx, node) in jobs {
+                                local_out.push(eval_node_on_worker(
+                                    b_idx,
+                                    node,
+                                    worker,
+                                    reduced,
+                                    map,
+                                    lp_ref,
+                                    root_lb_ref,
+                                    root_ub_ref,
+                                    conflicts_ref,
+                                    int_vars_ref,
+                                    orig_problem.obj_sense,
+                                    obj_is_integral,
+                                    inc_min_snap,
+                                    &cfg_clone,
+                                ));
+                            }
+                            local_out
+                        }));
+                    }
+                    for h in handles {
+                        if let Ok(mut chunk) = h.join() {
+                            outcomes.append(&mut chunk);
+                        }
+                    }
+                });
+
+                // Merge worker results in exact deterministic `batch_idx` order!
+                outcomes.sort_by_key(|o| o.batch_idx);
+                let mut global_infeas_triggered = false;
+
+                for outcome in outcomes {
+                    if incomplete || global_infeas_triggered {
+                        open_nodes.push(outcome.node);
+                        continue;
+                    }
+                    nodes_processed += 1;
+                    match outcome.result {
+                        WorkerNodeResult::FbbtInfeasible => {
+                            if outcome.node.depth <= 16 && conflicts.len() < MAX_CONFLICT_CLAUSES {
+                                learn_conflict_from_node(
+                                    reduced,
+                                    map,
+                                    &lp,
+                                    &mut root_lb,
+                                    &mut root_ub,
+                                    &mut conflict_lb,
+                                    &mut conflict_ub,
+                                    &outcome.node.bound_changes,
+                                    true,
+                                    &mut fbbt,
+                                    &mut conflicts,
+                                    debug_sol,
+                                );
+                            }
+                        }
+                        WorkerNodeResult::LpInfeasible {
+                            iters,
+                            farkas_ray,
+                            node_lb: w_lb,
+                            node_ub: w_ub,
+                        } => {
+                            lp_iters += iters;
+                            let mut learned_via_farkas = false;
+                            if let Some(ref ray) = farkas_ray {
+                                match learn_farkas_conflict(
+                                    reduced,
+                                    map,
+                                    &lp,
+                                    ray,
+                                    &mut root_lb,
+                                    &mut root_ub,
+                                    &w_lb,
+                                    &w_ub,
+                                    &mut farkas_dense,
+                                    &mut farkas_mark,
+                                    &mut farkas_idx,
+                                    &mut farkas_stamp,
+                                    &mut conflicts,
+                                    debug_sol,
+                                ) {
+                                    FarkasLearnResult::GlobalInfeasible => {
+                                        global_infeas_triggered = true;
+                                        continue;
+                                    }
+                                    FarkasLearnResult::UnitFixed => {
+                                        learned_via_farkas = true;
+                                        global_unit_fixings += 1;
+                                    }
+                                    FarkasLearnResult::ClauseAdded => {
+                                        learned_via_farkas = true;
+                                    }
+                                    FarkasLearnResult::NoClause => {}
+                                }
+                            }
+                            if !learned_via_farkas
+                                && outcome.node.depth <= 12
+                                && conflicts.len() < MAX_CONFLICT_CLAUSES
+                            {
+                                learn_conflict_from_node(
+                                    reduced,
+                                    map,
+                                    &lp,
+                                    &mut root_lb,
+                                    &mut root_ub,
+                                    &mut conflict_lb,
+                                    &mut conflict_ub,
+                                    &outcome.node.bound_changes,
+                                    false,
+                                    &mut fbbt,
+                                    &mut conflicts,
+                                    debug_sol,
+                                );
+                            }
+                            if global_unit_fixings >= last_global_prop_fixings + 4 {
+                                last_global_prop_fixings = global_unit_fixings;
+                                if !fbbt.propagate_all(reduced, &lp, &mut root_lb, &mut root_ub) {
+                                    global_infeas_triggered = true;
+                                }
+                            }
+                        }
+                        WorkerNodeResult::Incomplete { iters } => {
+                            lp_iters += iters;
+                            open_nodes.push(outcome.node);
+                            incomplete = true;
+                        }
+                        WorkerNodeResult::Optimal {
+                            iters,
+                            node_lp_min_obj,
+                            node_safe_min_dual,
+                            primal,
+                            basis,
+                            extra_changes,
+                            rc_infeasible,
+                            int_orig_sol,
+                        } => {
+                            lp_iters += iters;
+                            if let Some(bvar) = outcome.node.branched_var {
+                                let gain = (node_lp_min_obj - outcome.node.parent_lp_obj).max(0.0);
+                                pseudocosts.record(
+                                    bvar,
+                                    outcome.node.branch_dir,
+                                    gain,
+                                    outcome.node.parent_frac,
+                                );
+                            }
+                            if let Some(orig_vals) = int_orig_sol {
+                                let accepted = inc.try_accept(
+                                    orig_problem,
+                                    orig_vals.clone(),
+                                    outcome.node.id,
+                                    start_time,
+                                    &mut trace,
+                                );
+                                if accepted
+                                    || verify_original_solution(orig_problem, &orig_vals).is_some()
+                                {
+                                    continue;
+                                }
+                            }
+                            if rc_infeasible {
+                                continue;
+                            }
+                            if let Some(best_min) = inc.min_obj
+                                && gap_closed(best_min, node_safe_min_dual)
+                            {
+                                continue;
+                            }
+                            // Fast deterministic hybrid pseudocost + VSIDS branching.
+                            let choice = select_branching_var(
+                                reduced,
+                                &mut lp_solver,
+                                &root_lb,
+                                &root_ub,
+                                &mut sb_lb,
+                                &mut sb_ub,
+                                &primal,
+                                &basis,
+                                &int_vars,
+                                &mut pseudocosts,
+                                &conflicts,
+                                node_lp_min_obj,
+                                inc.min_obj,
+                                false,
+                                outcome.node.depth,
+                                config.seed,
+                                1,
+                                0.0,
+                                &mut lp_iters,
+                                &mut sb_lp_iters,
+                            );
+                            if let BranchChoice::Branch(bvar) = choice {
+                                push_children(
+                                    bvar,
+                                    primal[bvar],
+                                    outcome.node.depth,
+                                    node_safe_min_dual,
+                                    node_lp_min_obj,
+                                    &extra_changes,
+                                    &Arc::new(basis),
+                                    &mut next_node_id,
+                                    &mut open_nodes,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if global_infeas_triggered {
+                    open_nodes.clear();
+                    active_plunge = None;
+                    break;
+                }
+                if incomplete {
+                    break;
+                }
+                // Periodic geometric-schedule RINS Sub-MIP polish in parallel B&B mode.
+                if config.enable_heuristics
+                    && config.allow_submip
+                    && nodes_processed >= next_par_rins_nodes
+                    && let Some(ref inc_sol) = inc.orig_sol.clone()
+                {
+                    next_par_rins_nodes = next_par_rins_nodes.saturating_mul(2);
+                    let rem_r = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if rem_r > 0.35
+                        && let Some(top) = open_nodes.peek()
+                        && let Some(best_min) = inc.min_obj
+                        && !gap_closed(best_min, top.dual_bound)
+                    {
+                        let mut r_lb = root_lb.clone();
+                        let mut r_ub = root_ub.clone();
+                        for bc in &top.bound_changes {
+                            let c = bc.col as usize;
+                            if bc.is_lower {
+                                r_lb[c] = r_lb[c].max(bc.bound);
+                            } else {
+                                r_ub[c] = r_ub[c].min(bc.bound);
+                            }
+                        }
+                        let r_cfg = LpConfig {
+                            max_iters: 5_000,
+                            time_limit_s: rem_r.min(0.15),
+                            seed: config.seed.wrapping_add(nodes_processed),
+                            ..LpConfig::default()
+                        };
+                        let r_sol =
+                            lp_solver.solve_with_bounds(&r_lb, &r_ub, top.basis.as_deref(), &r_cfg);
+                        lp_iters += r_sol.iters;
+                        if r_sol.status == LpStatus::Optimal
+                            && let Some((_obj, sol)) = try_rins_submip(
+                                orig_problem,
+                                reduced,
+                                map,
+                                &r_lb,
+                                &r_ub,
+                                &r_sol.primal,
+                                inc_sol,
+                                60,
+                                (rem_r * 0.08).min(0.25),
+                                config.seed.wrapping_add(nodes_processed + 777),
+                                &mut lp_iters,
+                            )
+                        {
+                            inc.try_accept(orig_problem, sol, top.id, start_time, &mut trace);
+                        }
+                    }
+                }
+                if config.verbose && nodes_processed >= last_log_nodes + 500 {
+                    last_log_nodes = (nodes_processed / 500) * 500;
+                    let cur_dual = open_nodes.peek().map_or(root_min_dual, |n2| n2.dual_bound);
+                    println!(
+                        "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
+                        nodes_processed,
+                        open_nodes.len(),
+                        lp.to_orig_obj(cur_dual),
+                        inc.orig_obj,
+                        lp_iters,
+                        start_time.elapsed().as_secs_f64(),
+                    );
+                }
+                continue;
+            }
+        }
+
         // Select next node: either continue plunging or pop best-bound node.
         let node = if let Some(p_node) = active_plunge.take() {
             p_node
@@ -1718,6 +2107,7 @@ pub fn run_branch_and_bound(
             use_sb,
             node.depth,
             config.seed,
+            num_workers,
             rem_sb,
             &mut lp_iters,
             &mut sb_lp_iters,
@@ -1963,6 +2353,7 @@ fn select_branching_var(
     enable_strong_branching: bool,
     depth: u32,
     seed: u64,
+    threads: usize,
     remaining_time_s: f64,
     lp_iters: &mut u64,
     sb_lp_iters: &mut u64,
@@ -2031,6 +2422,142 @@ fn select_branching_var(
         let node_sb_iter_cap = if depth == 0 { 800u64 } else { 360u64 };
         let mut node_sb_iters = 0u64;
         let mut no_improve_streak = 0u32;
+
+        if threads > 1 && sb_cands.len() >= 2 {
+            // Deterministic Parallel Strong Branching via `std::thread::scope`:
+            // evaluate all candidates concurrently, then fold in exact candidate index order!
+            let n_par = threads.min(sb_cands.len());
+            let mut par_results: Vec<(
+                usize,
+                usize,
+                f64,
+                crate::lp::LpSolution,
+                crate::lp::LpSolution,
+            )> = Vec::with_capacity(sb_cands.len());
+            let mut cand_buckets: Vec<Vec<(usize, usize, f64)>> =
+                (0..n_par).map(|_| Vec::new()).collect();
+            for (c_idx, &(j, f_down)) in sb_cands.iter().enumerate() {
+                cand_buckets[c_idx % n_par].push((c_idx, j, f_down));
+            }
+            let base_solver_ref = &*lp_solver;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_par);
+                for bucket in cand_buckets {
+                    handles.push(s.spawn(move || {
+                        let mut w_solver = base_solver_ref.clone();
+                        let mut w_lb = node_lb.to_vec();
+                        let mut w_ub = node_ub.to_vec();
+                        let mut out = Vec::with_capacity(bucket.len());
+                        for (c_idx, j, f_down) in bucket {
+                            let x = primal[j];
+                            let fl = x.floor();
+                            let cl = x.ceil();
+                            let old_l = w_lb[j];
+                            let old_u = w_ub[j];
+                            let cfg = LpConfig {
+                                max_iters: STRONG_BRANCH_ITER_LIMIT,
+                                time_limit_s: remaining_time_s.max(0.005),
+                                seed,
+                                ..LpConfig::default()
+                            };
+                            w_ub[j] = fl;
+                            let sol_d = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(basis), &cfg);
+                            w_ub[j] = old_u;
+                            w_lb[j] = cl;
+                            let sol_u = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(basis), &cfg);
+                            w_lb[j] = old_l;
+                            out.push((c_idx, j, f_down, sol_d, sol_u));
+                        }
+                        out
+                    }));
+                }
+                for h in handles {
+                    if let Ok(mut chunk) = h.join() {
+                        par_results.append(&mut chunk);
+                    }
+                }
+            });
+            par_results.sort_by_key(|r| r.0);
+
+            for (_, j, f_down, sol_d, sol_u) in par_results {
+                let x = primal[j];
+                let fl = x.floor();
+                let cl = x.ceil();
+                let f_up = 1.0 - f_down;
+                *lp_iters += sol_d.iters + sol_u.iters;
+                *sb_lp_iters += sol_d.iters + sol_u.iters;
+
+                let down_pruned = sol_d.status == LpStatus::Infeasible
+                    || (sol_d.status == LpStatus::Optimal
+                        && inc_min_obj.is_some_and(|inc| {
+                            sol_d.safe_dual_bound.is_some_and(|db| {
+                                gap_closed(inc, to_min_obj(reduced.obj_sense, db))
+                            })
+                        }));
+                let up_pruned = sol_u.status == LpStatus::Infeasible
+                    || (sol_u.status == LpStatus::Optimal
+                        && inc_min_obj.is_some_and(|inc| {
+                            sol_u.safe_dual_bound.is_some_and(|db| {
+                                gap_closed(inc, to_min_obj(reduced.obj_sense, db))
+                            })
+                        }));
+
+                if down_pruned && up_pruned {
+                    return BranchChoice::Infeasible;
+                }
+                if down_pruned {
+                    return BranchChoice::DomainFixed {
+                        var: j,
+                        is_lower: true,
+                        bound: cl,
+                    };
+                }
+                if up_pruned {
+                    return BranchChoice::DomainFixed {
+                        var: j,
+                        is_lower: false,
+                        bound: fl,
+                    };
+                }
+
+                let gain_d = if matches!(sol_d.status, LpStatus::Optimal | LpStatus::IterationLimit)
+                {
+                    let d_min = to_min_obj(reduced.obj_sense, sol_d.obj_value);
+                    (d_min - parent_min_obj).max(0.0)
+                } else {
+                    0.0
+                };
+                let gain_u = if matches!(sol_u.status, LpStatus::Optimal | LpStatus::IterationLimit)
+                {
+                    let u_min = to_min_obj(reduced.obj_sense, sol_u.obj_value);
+                    (u_min - parent_min_obj).max(0.0)
+                } else {
+                    0.0
+                };
+
+                if sol_d.status == LpStatus::Optimal {
+                    pseudocosts.record(j, BranchDir::Down, gain_d, f_down);
+                }
+                if sol_u.status == LpStatus::Optimal {
+                    pseudocosts.record(j, BranchDir::Up, gain_u, f_up);
+                }
+
+                let base_score = gain_d.max(1e-6) * gain_u.max(1e-6);
+                let score = if base_score <= 1e-11 && conflicts.max_activity > 0.0 {
+                    base_score + 1e-9 * conflicts.normalized_activity(j)
+                } else {
+                    base_score
+                };
+                if best_sb.is_none_or(|(_, bs)| score > bs) {
+                    best_sb = Some((j, score));
+                }
+            }
+
+            if let Some((j, _)) = best_sb {
+                return BranchChoice::Branch(j);
+            }
+            return BranchChoice::Branch(fracs[0].0);
+        }
 
         sb_lb.copy_from_slice(node_lb);
         sb_ub.copy_from_slice(node_ub);
@@ -3185,6 +3712,7 @@ fn try_rens_submip(
             let sub_cfg = SearchConfig {
                 time_limit_s: rem,
                 seed,
+                threads: 1,
                 verbose: false,
                 enable_strong_branching: false,
                 enable_heuristics: true,
@@ -3302,6 +3830,7 @@ fn try_rins_submip(
             let sub_cfg = SearchConfig {
                 time_limit_s: rem,
                 seed,
+                threads: 1,
                 verbose: false,
                 enable_strong_branching: false,
                 enable_heuristics: true,
@@ -3332,4 +3861,287 @@ fn gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
     let diff = inc_min_obj - dual_min_bound;
     let tol = ABS_GAP_TOL.max(REL_GAP_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
     diff <= tol
+}
+
+/// Persistent worker state owned by each thread in deterministic batch-parallel B&B.
+struct ParallelWorker {
+    lp_solver: DualSimplexSolver,
+    fbbt: FbbtWork,
+    node_lb: Vec<f64>,
+    node_ub: Vec<f64>,
+}
+
+struct BatchNodeOutcome {
+    batch_idx: usize,
+    node: SearchNode,
+    result: WorkerNodeResult,
+}
+
+enum WorkerNodeResult {
+    FbbtInfeasible,
+    LpInfeasible {
+        iters: u64,
+        farkas_ray: Option<Vec<(usize, f64)>>,
+        node_lb: Vec<f64>,
+        node_ub: Vec<f64>,
+    },
+    Incomplete {
+        iters: u64,
+    },
+    Optimal {
+        iters: u64,
+        node_lp_min_obj: f64,
+        node_safe_min_dual: f64,
+        primal: Vec<f64>,
+        basis: Basis,
+        extra_changes: Vec<BoundChange>,
+        rc_infeasible: bool,
+        int_orig_sol: Option<Vec<f64>>,
+    },
+}
+
+/// Evaluates a single B&B node on a thread-private `ParallelWorker` (FBBT + Dual Simplex + RC fix).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_node_on_worker(
+    batch_idx: usize,
+    node: SearchNode,
+    worker: &mut ParallelWorker,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    lp: &LpProblem,
+    root_lb: &[f64],
+    root_ub: &[f64],
+    conflicts: &ConflictPool,
+    int_vars: &[usize],
+    orig_sense: ObjSense,
+    obj_is_integral: bool,
+    inc_min_snap: Option<f64>,
+    lp_cfg: &LpConfig,
+) -> BatchNodeOutcome {
+    worker.node_lb.copy_from_slice(root_lb);
+    worker.node_ub.copy_from_slice(root_ub);
+    let mut bounds_ok = true;
+    for bc in &node.bound_changes {
+        let c = bc.col as usize;
+        if bc.is_lower {
+            worker.node_lb[c] = worker.node_lb[c].max(bc.bound);
+        } else {
+            worker.node_ub[c] = worker.node_ub[c].min(bc.bound);
+        }
+        if worker.node_lb[c] > worker.node_ub[c] + BOUND_TOL {
+            bounds_ok = false;
+            break;
+        }
+    }
+
+    if !bounds_ok
+        || !worker.fbbt.propagate_from_changes(
+            reduced,
+            lp,
+            &mut worker.node_lb,
+            &mut worker.node_ub,
+            &node.bound_changes,
+            conflicts,
+        )
+    {
+        return BatchNodeOutcome {
+            batch_idx,
+            node,
+            result: WorkerNodeResult::FbbtInfeasible,
+        };
+    }
+
+    let mut lp_sol = worker.lp_solver.solve_with_bounds(
+        &worker.node_lb,
+        &worker.node_ub,
+        node.basis.as_deref(),
+        lp_cfg,
+    );
+    let mut iters = lp_sol.iters;
+
+    if lp_sol.status == LpStatus::NumericalError {
+        let retry_cfg = LpConfig {
+            use_scaling: true,
+            ..lp_cfg.clone()
+        };
+        lp_sol =
+            worker
+                .lp_solver
+                .solve_with_bounds(&worker.node_lb, &worker.node_ub, None, &retry_cfg);
+        iters += lp_sol.iters;
+    }
+
+    match lp_sol.status {
+        LpStatus::Infeasible => BatchNodeOutcome {
+            batch_idx,
+            node,
+            result: WorkerNodeResult::LpInfeasible {
+                iters,
+                farkas_ray: lp_sol.farkas_ray,
+                node_lb: worker.node_lb.clone(),
+                node_ub: worker.node_ub.clone(),
+            },
+        },
+        LpStatus::TimeLimit
+        | LpStatus::IterationLimit
+        | LpStatus::NumericalError
+        | LpStatus::Unbounded => BatchNodeOutcome {
+            batch_idx,
+            node,
+            result: WorkerNodeResult::Incomplete { iters },
+        },
+        LpStatus::Optimal => {
+            let node_lp_min_obj = to_min_obj(orig_sense, lp_sol.obj_value);
+            let node_safe_min_dual = round_min_dual(
+                lp_sol
+                    .safe_dual_bound
+                    .map_or(node.dual_bound, |orig_db| to_min_obj(orig_sense, orig_db))
+                    .max(node.dual_bound),
+                obj_is_integral,
+            );
+
+            let int_orig_sol = if is_integer_feasible(&lp_sol.primal, int_vars) {
+                let mut polished = lp_sol.primal.clone();
+                polish_reduced_solution(reduced, &mut polished);
+                Some(map.unmap_solution(&polished))
+            } else {
+                None
+            };
+
+            let mut extra_changes = node.bound_changes.clone();
+            let mut rc_infeasible = false;
+            if int_orig_sol.is_none()
+                && let Some(best_min) = inc_min_snap
+                && !gap_closed(best_min, node_safe_min_dual)
+            {
+                let rc_ok = apply_local_reduced_cost_fixing(
+                    reduced,
+                    &mut worker.node_lb,
+                    &mut worker.node_ub,
+                    &lp_sol.reduced_costs,
+                    &lp_sol.basis,
+                    node_safe_min_dual,
+                    best_min,
+                    &mut extra_changes,
+                );
+                if !rc_ok {
+                    rc_infeasible = true;
+                }
+            }
+
+            BatchNodeOutcome {
+                batch_idx,
+                node,
+                result: WorkerNodeResult::Optimal {
+                    iters,
+                    node_lp_min_obj,
+                    node_safe_min_dual,
+                    primal: lp_sol.primal,
+                    basis: lp_sol.basis,
+                    extra_changes,
+                    rc_infeasible,
+                    int_orig_sol,
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::{ConstraintRow, RowSense, Variable};
+
+    #[test]
+    fn parallel_bnb_matches_single_thread_and_is_repeatable() {
+        // Multi-node 0-1 knapsack/set-packing MILP requiring branching.
+        let mut vars = Vec::new();
+        let weights = [7.0, 6.0, 5.0, 5.0, 4.0, 4.0, 3.0, 3.0, 2.0, 2.0];
+        let profits = [-11.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -4.0, -3.0, -2.0];
+        for (i, &profit) in profits.iter().enumerate() {
+            vars.push(Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: profit,
+            });
+        }
+        let rows = vec![
+            ConstraintRow {
+                name: "cap1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 15.0,
+                cols: (0..weights.len()).map(|i| ColIdx(i as u32)).collect(),
+                vals: weights.to_vec(),
+            },
+            ConstraintRow {
+                name: "cap2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "cap3".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(4), ColIdx(5), ColIdx(6), ColIdx(7)],
+                vals: vec![1.0, 1.0, 1.0, 1.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "par_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let pre = presolve_mip(&prob, None);
+        assert_eq!(pre.status, PresolveStatus::Reduced);
+
+        let run_with_threads = |threads: usize| {
+            let cfg = SearchConfig {
+                time_limit_s: 10.0,
+                seed: 42,
+                threads,
+                verbose: false,
+                enable_strong_branching: true,
+                enable_heuristics: false,
+                max_nodes: None,
+                allow_submip: false,
+            };
+            run_branch_and_bound(
+                &prob,
+                &pre.reduced,
+                &pre.map,
+                &pre.binary_conflicts,
+                &cfg,
+                None,
+                Instant::now(),
+                Vec::new(),
+                None,
+            )
+        };
+
+        let out1 = run_with_threads(1);
+        let out4a = run_with_threads(4);
+        let out4b = run_with_threads(4);
+
+        assert_eq!(out1.status, SolveStatus::Optimal);
+        assert_eq!(out4a.status, SolveStatus::Optimal);
+        assert_eq!(out4b.status, SolveStatus::Optimal);
+        assert!(
+            (out1.primal_bound.unwrap_or(0.0) - out4a.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+        );
+        // Deterministic repeatability at `--threads 4`:
+        assert_eq!(out4a.nodes, out4b.nodes);
+        assert_eq!(out4a.lp_iters, out4b.lp_iters);
+        assert_eq!(out4a.primal_bound, out4b.primal_bound);
+        assert_eq!(out4a.dual_bound, out4b.dual_bound);
+    }
 }
