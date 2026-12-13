@@ -123,6 +123,8 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         verbose: config.verbose,
         enable_strong_branching: true,
         enable_heuristics: true,
+        max_nodes: None,
+        allow_submip: true,
     };
 
     let cut_cfg = CutConfig {

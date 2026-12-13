@@ -16,8 +16,8 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip};
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::heuristics::{
-    polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_rins_dive,
-    try_rounding_heuristic, verify_original_solution,
+    polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_feasibility_pump,
+    try_rins_dive, try_rounding_heuristic, verify_original_solution,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use std::cmp::Ordering;
@@ -39,12 +39,17 @@ const MAX_CONFLICT_CLAUSES: usize = 512;
 
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SearchConfig {
     pub time_limit_s: f64,
     pub seed: u64,
     pub verbose: bool,
     pub enable_strong_branching: bool,
     pub enable_heuristics: bool,
+    /// Optional node cap (used by node-capped Sub-MIP heuristics such as RINS).
+    pub max_nodes: Option<u64>,
+    /// Whether heavy root/periodic heuristics (Feasibility Pump, Sub-MIP RINS, 1-opt polish) are enabled.
+    pub allow_submip: bool,
 }
 
 /// Output produced by the B&B engine (in original problem space).
@@ -635,8 +640,35 @@ pub fn run_branch_and_bound(
                     }
                 }
 
-                // Run root RINS dive and 1-opt binary incumbent polishing before reduced-cost fixing.
-                if let Some(ref inc_sol) = inc.orig_sol.clone() {
+                // Objective Feasibility Pump on the lean LP when no incumbent has been found yet!
+                if config.allow_submip && restart_idx == 0 && inc.min_obj.is_none() {
+                    let rem_fp =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if rem_fp > 0.2
+                        && let Some((_obj, sol)) = try_feasibility_pump(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lean_lp,
+                            &mut lean_solver,
+                            &lean_lp.col_lb,
+                            &lean_lp.col_ub,
+                            &root_sol.primal,
+                            &root_sol.basis,
+                            has_continuous,
+                            (rem_fp * 0.14).min(0.45),
+                            config.seed.wrapping_add(313),
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+
+                // Run root RINS dive, 1-opt binary polishing, and node-capped Sub-MIP RINS before RC fixing.
+                if config.allow_submip
+                    && let Some(ref inc_sol) = inc.orig_sol.clone()
+                {
                     let rem_total =
                         (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
                     if rem_total > 0.1
@@ -663,7 +695,10 @@ pub fn run_branch_and_bound(
                         inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
                     }
                 }
-                if has_continuous && let Some(ref inc_sol) = inc.orig_sol.clone() {
+                if config.allow_submip
+                    && has_continuous
+                    && let Some(ref inc_sol) = inc.orig_sol.clone()
+                {
                     let rem_total =
                         (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
                     if rem_total > 0.15
@@ -678,6 +713,31 @@ pub fn run_branch_and_bound(
                             inc_sol,
                             (rem_total * 0.14).min(0.55),
                             config.seed.wrapping_add(177 + u64::from(restart_idx) * 37),
+                            &mut lp_iters,
+                        )
+                    {
+                        inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+                if config.allow_submip
+                    && let Some(ref inc_sol) = inc.orig_sol.clone()
+                {
+                    let rem_total =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if rem_total > 0.2
+                        && let Some(best_min) = inc.min_obj
+                        && !gap_closed(best_min, root_min_dual)
+                        && let Some((_obj, sol)) = try_rins_submip(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lp.col_lb,
+                            &lp.col_ub,
+                            &root_sol.primal,
+                            inc_sol,
+                            80,
+                            (rem_total * 0.10).min(0.30),
+                            config.seed.wrapping_add(401 + u64::from(restart_idx) * 43),
                             &mut lp_iters,
                         )
                     {
@@ -931,7 +991,8 @@ pub fn run_branch_and_bound(
 
             // True Root Restart: re-run full presolve on the tightened MIP when RC fixing fixed >= 10%!
             let rem_restart = config.time_limit_s - start_time.elapsed().as_secs_f64();
-            if restart_idx < MAX_ROOT_RESTARTS
+            if config.allow_submip
+                && restart_idx < MAX_ROOT_RESTARTS
                 && total_rc_fixed >= 16
                 && total_rc_fixed * 10 >= cur_reduced.num_vars()
                 && rem_restart > 0.25
@@ -1151,9 +1212,11 @@ pub fn run_branch_and_bound(
             continue;
         }
 
-        // Check time limit.
+        // Check time limit and optional node cap.
         let elapsed_s = start_time.elapsed().as_secs_f64();
-        if elapsed_s >= config.time_limit_s {
+        if elapsed_s >= config.time_limit_s
+            || config.max_nodes.is_some_and(|cap| nodes_processed >= cap)
+        {
             // Re-insert unprocessed node so global dual bound accounts for it!
             open_nodes.push(node);
             incomplete = true;
@@ -1404,37 +1467,70 @@ pub fn run_branch_and_bound(
             }
         }
 
-        // Periodic RINS diving during B&B to sharpen incumbent quality.
+        // Geometric-schedule node-capped Sub-MIP RINS + periodic lightweight RINS dive during B&B.
         if config.enable_heuristics
-            && nodes_processed.is_multiple_of(256)
+            && config.allow_submip
             && let Some(ref inc_sol) = inc.orig_sol.clone()
         {
-            let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
-            if rem > 0.2
-                && let Some((_obj, sol)) = try_rins_dive(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &lp,
-                    &mut lp_solver,
-                    &node_lb,
-                    &node_ub,
-                    &lp_sol.primal,
-                    inc_sol,
-                    &lp_sol.basis,
-                    &down_locks,
-                    &up_locks,
-                    rem.min(0.15),
-                    config.seed.wrapping_add(nodes_processed),
-                    &mut lp_iters,
-                )
-            {
-                inc.try_accept(orig_problem, sol, node.id, start_time, &mut trace);
-                if let Some(best_min) = inc.min_obj
-                    && gap_closed(best_min, node_safe_min_dual)
+            if matches!(
+                nodes_processed,
+                256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
+            ) {
+                let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                if rem > 0.25
+                    && let Some((_obj, sol)) = try_rins_submip(
+                        orig_problem,
+                        reduced,
+                        map,
+                        &root_lb,
+                        &root_ub,
+                        &lp_sol.primal,
+                        inc_sol,
+                        80,
+                        rem.min(0.22),
+                        config.seed.wrapping_add(nodes_processed),
+                        &mut lp_iters,
+                    )
                 {
-                    plunge_steps = 0;
-                    continue;
+                    inc.try_accept(orig_problem, sol, node.id, start_time, &mut trace);
+                    if let Some(best_min) = inc.min_obj
+                        && gap_closed(best_min, node_safe_min_dual)
+                    {
+                        plunge_steps = 0;
+                        continue;
+                    }
+                }
+            }
+            if nodes_processed.is_multiple_of(256)
+                && let Some(ref inc_sol2) = inc.orig_sol.clone()
+            {
+                let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                if rem > 0.2
+                    && let Some((_obj, sol)) = try_rins_dive(
+                        orig_problem,
+                        reduced,
+                        map,
+                        &lp,
+                        &mut lp_solver,
+                        &node_lb,
+                        &node_ub,
+                        &lp_sol.primal,
+                        inc_sol2,
+                        &lp_sol.basis,
+                        &down_locks,
+                        &up_locks,
+                        rem.min(0.12),
+                        config.seed.wrapping_add(nodes_processed),
+                        &mut lp_iters,
+                    )
+                {
+                    inc.try_accept(orig_problem, sol, node.id, start_time, &mut trace);
+                    if let Some(best_min) = inc.min_obj
+                        && gap_closed(best_min, node_safe_min_dual)
+                    {
+                        plunge_steps = 0;
+                        continue;
+                    }
                 }
             }
         }
@@ -2594,6 +2690,122 @@ fn round_min_dual(min_dual: f64, obj_is_integral: bool) -> f64 {
     } else {
         min_dual
     }
+}
+
+/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS):
+/// fixes integer variables where the LP relaxation agrees with the current incumbent,
+/// presolves the resulting small subproblem, and runs a bounded B&B search (`max_nodes`).
+#[allow(clippy::too_many_arguments)]
+fn try_rins_submip(
+    orig_problem: &MipProblem,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    cur_lb: &[f64],
+    cur_ub: &[f64],
+    lp_primal: &[f64],
+    inc_orig_sol: &[f64],
+    max_nodes: u64,
+    time_budget_s: f64,
+    seed: u64,
+    lp_iters: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    if time_budget_s <= 0.02 {
+        return None;
+    }
+    let sub_t0 = Instant::now();
+    let n = reduced.num_vars();
+    let mut sub_mip = reduced.clone();
+    for j in 0..n {
+        sub_mip.vars[j].lb = cur_lb[j];
+        sub_mip.vars[j].ub = cur_ub[j];
+    }
+
+    let mut int_vars: Vec<(usize, f64, f64)> = Vec::new(); // (col, inc_val, |lp - inc|)
+    for j in 0..n {
+        if !matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
+            continue;
+        }
+        if (cur_ub[j] - cur_lb[j]) <= BOUND_TOL {
+            continue;
+        }
+        let orig_j = map.reduced_to_orig[j];
+        let inc_val = inc_orig_sol[orig_j].round();
+        if inc_val >= cur_lb[j] - BOUND_TOL && inc_val <= cur_ub[j] + BOUND_TOL {
+            int_vars.push((j, inc_val, (lp_primal[j] - inc_val).abs()));
+        }
+    }
+
+    let int_cnt = int_vars.len();
+    if int_cnt < 4 {
+        return None;
+    }
+
+    let mut fixed_cnt = 0usize;
+    for &(j, inc_val, diff) in &int_vars {
+        if diff <= 1e-4 {
+            sub_mip.vars[j].lb = inc_val;
+            sub_mip.vars[j].ub = inc_val;
+            fixed_cnt += 1;
+        }
+    }
+
+    // If strict agreement fixed < 30% of integer vars, fix closest-agreeing vars up to 50% so sub-MIP is lean.
+    let min_fix = (int_cnt * 3) / 10;
+    if fixed_cnt < min_fix {
+        int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        let target_fix = (int_cnt / 2).min(int_cnt.saturating_sub(2));
+        for &(j, inc_val, diff) in &int_vars {
+            if fixed_cnt >= target_fix || diff > 0.15 {
+                break;
+            }
+            if (sub_mip.vars[j].ub - sub_mip.vars[j].lb) > BOUND_TOL {
+                sub_mip.vars[j].lb = inc_val;
+                sub_mip.vars[j].ub = inc_val;
+                fixed_cnt += 1;
+            }
+        }
+    }
+
+    // Must leave at least 2 unfixed integer vars and fix at least 20% of integer vars.
+    if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
+        return None;
+    }
+
+    let sub_pre = presolve_mip(&sub_mip, None);
+    let cand_sub_sol = match sub_pre.status {
+        PresolveStatus::Infeasible => return None,
+        PresolveStatus::Solved => sub_pre.fixed_solution?,
+        PresolveStatus::Reduced => {
+            if sub_pre.reduced.num_vars() > 700 || sub_pre.reduced.num_rows() > 1500 {
+                return None;
+            }
+            let rem = (time_budget_s - sub_t0.elapsed().as_secs_f64()).max(0.005);
+            let sub_cfg = SearchConfig {
+                time_limit_s: rem,
+                seed,
+                verbose: false,
+                enable_strong_branching: false,
+                enable_heuristics: true,
+                max_nodes: Some(max_nodes),
+                allow_submip: false,
+            };
+            let sub_out = run_branch_and_bound(
+                &sub_mip,
+                &sub_pre.reduced,
+                &sub_pre.map,
+                &sub_cfg,
+                None,
+                sub_t0,
+                Vec::new(),
+                None,
+            );
+            *lp_iters += sub_out.lp_iters;
+            sub_out.solution?
+        }
+    };
+
+    let orig_sol = map.unmap_solution(&cand_sub_sol);
+    verify_original_solution(orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
 
 fn gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {

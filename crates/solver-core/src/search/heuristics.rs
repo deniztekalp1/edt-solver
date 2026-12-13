@@ -6,6 +6,7 @@
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, RowSense, VarType};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 const INT_TOL: f64 = 1e-6;
@@ -593,6 +594,246 @@ pub fn polish_binary_incumbent(
     }
 
     best_orig_sol.map(|sol| (best_orig_obj, sol))
+}
+
+/// Objective Feasibility Pump (Fischetti-Glover-Lodi / Achterberg-Berthold) heuristic:
+/// alternates between rounding the LP solution to an integer point `x_tilde` and projecting
+/// back onto the LP polytope under a blended L1-distance + original-objective cost vector,
+/// with deterministic stall/cycle flip perturbations.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[must_use]
+pub fn try_feasibility_pump(
+    orig_problem: &MipProblem,
+    reduced: &MipProblem,
+    map: &PresolveMap,
+    base_lp: &LpProblem,
+    lp_solver: &mut DualSimplexSolver,
+    start_lb: &[f64],
+    start_ub: &[f64],
+    start_primal: &[f64],
+    start_basis: &Basis,
+    has_continuous: bool,
+    time_budget_s: f64,
+    seed: u64,
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    let t0 = Instant::now();
+    if time_budget_s <= 0.01 {
+        return None;
+    }
+
+    let n = reduced.num_vars();
+    let int_cols: Vec<usize> = (0..n)
+        .filter(|&j| matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer))
+        .collect();
+    if int_cols.is_empty() {
+        return None;
+    }
+
+    // Precompute normalized minimization objective for objective-blended pumping.
+    let c_norm_sq: f64 = base_lp.obj.iter().map(|&c| c * c).sum();
+    let c_scale = if c_norm_sq > 1e-12 {
+        1.0 / c_norm_sq.sqrt()
+    } else {
+        0.0
+    };
+
+    let mut cur_primal = start_primal.to_vec();
+    let mut cur_basis = start_basis.clone();
+    let mut x_tilde: Vec<f64> = int_cols
+        .iter()
+        .map(|&j| cur_primal[j].round().clamp(start_lb[j], start_ub[j]))
+        .collect();
+
+    let mut fp_obj = vec![0.0_f64; n];
+    let mut repair_lb = start_lb.to_vec();
+    let mut repair_ub = start_ub.to_vec();
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    let mut alpha = 0.25_f64;
+    let mut rng = seed ^ 0xA5A5_5A5A_F0F0_0F0F;
+    if rng == 0 {
+        rng = 1;
+    }
+    let mut cycle_count = 0u32;
+
+    for iter in 0..28u32 {
+        if t0.elapsed().as_secs_f64() >= time_budget_s {
+            break;
+        }
+
+        // Check if current rounded point `x_tilde` is directly feasible (or repairable if mixed).
+        let mut cand = cur_primal.clone();
+        for (&j, &val) in int_cols.iter().zip(x_tilde.iter()) {
+            cand[j] = val;
+        }
+        let orig_cand = map.unmap_solution(&cand);
+        if let Some(obj) = verify_original_solution(orig_problem, &orig_cand) {
+            return Some((obj, orig_cand));
+        }
+
+        // If continuous variables exist and integer violations are small, try one quick LP repair.
+        let int_l1: f64 = int_cols
+            .iter()
+            .zip(x_tilde.iter())
+            .map(|(&j, &t)| (cur_primal[j] - t).abs())
+            .sum();
+        if has_continuous && int_l1 <= 2.5 && iter > 0 {
+            let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+            if rem > 0.015 {
+                repair_lb.copy_from_slice(start_lb);
+                repair_ub.copy_from_slice(start_ub);
+                for (&j, &t) in int_cols.iter().zip(x_tilde.iter()) {
+                    repair_lb[j] = t;
+                    repair_ub[j] = t;
+                }
+                let rep_cfg = LpConfig {
+                    max_iters: 600,
+                    time_limit_s: rem.min(0.1),
+                    seed: seed.wrapping_add(u64::from(iter) + 500),
+                    ..LpConfig::default()
+                };
+                let rep =
+                    lp_solver.solve_with_bounds(&repair_lb, &repair_ub, Some(&cur_basis), &rep_cfg);
+                *lp_iters_used += rep.iters;
+                if rep.status == LpStatus::Optimal {
+                    let mut rep_p = rep.primal;
+                    polish_reduced_solution(reduced, &mut rep_p);
+                    let orig_rep = map.unmap_solution(&rep_p);
+                    if let Some(obj) = verify_original_solution(orig_problem, &orig_rep) {
+                        return Some((obj, orig_rep));
+                    }
+                }
+            }
+        }
+
+        visited.insert(hash_rounded_vec(&x_tilde));
+
+        // Construct blended L1-distance + original-objective cost vector.
+        for j in 0..n {
+            fp_obj[j] = alpha * base_lp.obj[j] * c_scale;
+        }
+        let dist_w = 1.0 - alpha;
+        for (&j, &t) in int_cols.iter().zip(x_tilde.iter()) {
+            let l = start_lb[j];
+            let u = start_ub[j];
+            let grad = if l.is_finite() && t <= l + 1e-9 {
+                1.0
+            } else if u.is_finite() && t >= u - 1e-9 {
+                -1.0
+            } else if cur_primal[j] > t + 1e-6 {
+                0.5
+            } else if cur_primal[j] < t - 1e-6 {
+                -0.5
+            } else {
+                0.0
+            };
+            fp_obj[j] += dist_w * grad;
+        }
+        alpha *= 0.82;
+
+        let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+        let cfg = LpConfig {
+            max_iters: 1_500,
+            time_limit_s: rem.min(0.15),
+            seed: seed.wrapping_add(u64::from(iter)),
+            ..LpConfig::default()
+        };
+        let sol = lp_solver.solve_with_bounds_and_obj(
+            start_lb,
+            start_ub,
+            Some(&fp_obj),
+            Some(&cur_basis),
+            &cfg,
+        );
+        *lp_iters_used += sol.iters;
+        if sol.status != LpStatus::Optimal {
+            break;
+        }
+
+        cur_primal = sol.primal;
+        cur_basis = sol.basis;
+
+        // Check if projected LP solution is already integer feasible!
+        let max_viol = int_cols
+            .iter()
+            .map(|&j| (cur_primal[j] - cur_primal[j].round()).abs())
+            .fold(0.0_f64, f64::max);
+        if max_viol <= INT_TOL {
+            let mut polished = cur_primal.clone();
+            polish_reduced_solution(reduced, &mut polished);
+            let orig_sol = map.unmap_solution(&polished);
+            if let Some(obj) = verify_original_solution(orig_problem, &orig_sol) {
+                return Some((obj, orig_sol));
+            }
+        }
+
+        // Round new LP point and check for stall or cycle.
+        let mut new_tilde: Vec<f64> = int_cols
+            .iter()
+            .map(|&j| cur_primal[j].round().clamp(start_lb[j], start_ub[j]))
+            .collect();
+        let new_hash = hash_rounded_vec(&new_tilde);
+        let stalled = new_tilde == x_tilde || visited.contains(&new_hash);
+
+        if stalled {
+            cycle_count += 1;
+            // Rank integer variables by descending fractional distance from `new_tilde`.
+            let mut order: Vec<(usize, f64)> = int_cols
+                .iter()
+                .enumerate()
+                .filter(|&(_, &j)| (start_ub[j] - start_lb[j]) > 0.5)
+                .map(|(idx, &j)| (idx, (cur_primal[j] - new_tilde[idx]).abs()))
+                .collect();
+            order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let flip_cnt = if cycle_count >= 3 {
+                // Stronger restart perturbation: flip ~15% of unfixed integer variables.
+                cycle_count = 0;
+                (order.len() / 6).clamp(8, 60)
+            } else {
+                rng = xorshift64(rng);
+                (5 + (rng as usize % 12)).min(order.len())
+            };
+
+            for &(idx, _) in order.iter().take(flip_cnt) {
+                let j = int_cols[idx];
+                let t = new_tilde[idx];
+                let flipped = if cur_primal[j] >= t {
+                    if t + 1.0 <= start_ub[j] + 1e-9 {
+                        t + 1.0
+                    } else {
+                        t - 1.0
+                    }
+                } else if t - 1.0 >= start_lb[j] - 1e-9 {
+                    t - 1.0
+                } else {
+                    t + 1.0
+                };
+                new_tilde[idx] = flipped.clamp(start_lb[j], start_ub[j]);
+            }
+        }
+
+        x_tilde = new_tilde;
+    }
+
+    None
+}
+
+fn hash_rounded_vec(vals: &[f64]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64;
+    for &v in vals {
+        let bits = (v.round() as i64) as u64;
+        h ^= bits;
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    h
+}
+
+const fn xorshift64(mut x: u64) -> u64 {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
 }
 
 fn update_best_orig(
