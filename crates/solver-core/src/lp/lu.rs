@@ -1,10 +1,11 @@
-//! Sparse Markowitz LU factorization with threshold partial pivoting and eta-file updates.
+//! Sparse Markowitz LU factorization with threshold partial pivoting and Forrest-Tomlin updates.
 //!
-//! Represents a basis matrix `B` (dimension `m x m`) as `P B_0 Q = L U` followed by a
-//! product of elementary eta matrices `B = B_0 E_1 E_2 ... E_k`.
-//! Both `L` and `U` are stored in CSC and CSR formats so that FTRAN (`B x = b`) and
-//! BTRAN (`B^T y = c`) can skip zero entries and use sparse reachability (Gilbert-Peierls DFS)
-//! on hyper-sparse right-hand sides.
+//! Represents a basis matrix `B` (dimension `m x m`) as `P B Q = L R_1 R_2 ... R_t U`,
+//! where `L` is static unit lower triangular (CSC + CSR), `R_1 .. R_t` are sparse
+//! Forrest-Tomlin elementary row-eta updates stored in a flat arena, and `U` is
+//! dynamically maintained upper triangular in topological order `(u_head .. u_tail)`.
+//! FTRAN (`B x = b`) and BTRAN (`B^T y = c`) use Gilbert-Peierls DFS reachability
+//! on hyper-sparse right-hand sides with zero per-pivot heap allocations.
 
 const PIVOT_ZERO_TOL: f64 = 1e-12;
 const DROP_TOL: f64 = 1e-15;
@@ -22,16 +23,7 @@ pub struct FactorResult {
     pub lu_nnz: usize,
 }
 
-/// Elementary column replacement matrix `E` differing from `I` only in column `pivot_pos`.
-#[derive(Debug, Clone)]
-struct EtaVector {
-    pivot_pos: usize,
-    pivot_val: f64,
-    /// Off-diagonal entries `(row, val)` with `row != pivot_pos`.
-    entries: Vec<(usize, f64)>,
-}
-
-/// Sparse LU factorization of a basis matrix `B_0` plus eta-file updates.
+/// Sparse LU factorization of a basis matrix with Forrest-Tomlin row-eta updates.
 #[derive(Debug, Clone)]
 pub struct BasisFactor {
     dim: usize,
@@ -54,24 +46,33 @@ pub struct BasisFactor {
     l_row_cols: Vec<usize>,
     l_row_vals: Vec<f64>,
 
-    /// Diagonal entries of `U` in permuted order.
+    /// Diagonal entries of `U` indexed by permuted ID `0..dim`.
     u_diag: Vec<f64>,
-
-    /// Strictly upper `U` stored by rows (for push-based BTRAN `U^T`).
-    u_row_starts: Vec<usize>,
-    u_row_cols: Vec<usize>,
-    u_row_vals: Vec<f64>,
-
-    /// Strictly upper `U` stored by columns (for push-based FTRAN `U`).
-    u_col_starts: Vec<usize>,
-    u_col_rows: Vec<usize>,
-    u_col_vals: Vec<f64>,
+    /// Strictly upper `U` stored by column ID (entries `(row_id, val)` with `row_id` before `col_id`).
+    u_cols: Vec<Vec<(usize, f64)>>,
+    /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
+    u_rows: Vec<Vec<(usize, f64)>>,
+    /// Doubly-linked topological order of `U` (`u_head` earliest, `u_tail` latest).
+    u_head: usize,
+    u_tail: usize,
+    u_next: Vec<usize>,
+    u_prev: Vec<usize>,
 
     lu_nnz: usize,
-    etas: Vec<EtaVector>,
-    eta_nnz: usize,
+    initial_u_nnz: usize,
+    u_nnz: usize,
+    update_count: usize,
 
-    // Reusable scratch buffers for sparse solves (zero per-pivot heap allocations).
+    // Flat arena for Forrest-Tomlin row-etas `R_s = I + e_{row_s} r_s^T`.
+    ft_eta_rows: Vec<usize>,
+    ft_eta_starts: Vec<usize>,
+    ft_eta_cols: Vec<usize>,
+    ft_eta_vals: Vec<f64>,
+
+    // Saved spike `v = R_t^{-1} ... R_1^{-1} L^{-1} P a_q` from `ftran_sparse_save_spike`.
+    last_spike: Vec<(usize, f64)>,
+
+    // Reusable scratch buffers for sparse solves and FT updates (zero per-pivot heap allocations).
     work: Vec<f64>,
     mark: Vec<u32>,
     stamp: u32,
@@ -79,6 +80,7 @@ pub struct BasisFactor {
     order: Vec<usize>,
     seeds_buf: Vec<(usize, f64)>,
     dense_buf: Vec<f64>,
+    ft_r_buf: Vec<(usize, f64)>,
 }
 
 /// Sparse vector represented as parallel `(indices, values)` or dense-backed index list.
@@ -115,6 +117,7 @@ impl BasisFactor {
     #[must_use]
     pub fn new(dim: usize) -> Self {
         let perm: Vec<usize> = (0..dim).collect();
+        let (u_head, u_tail, u_next, u_prev) = identity_order(dim);
         Self {
             dim,
             row_perm: perm.clone(),
@@ -128,15 +131,21 @@ impl BasisFactor {
             l_row_cols: Vec::new(),
             l_row_vals: Vec::new(),
             u_diag: vec![1.0; dim],
-            u_row_starts: vec![0; dim + 1],
-            u_row_cols: Vec::new(),
-            u_row_vals: Vec::new(),
-            u_col_starts: vec![0; dim + 1],
-            u_col_rows: Vec::new(),
-            u_col_vals: Vec::new(),
+            u_cols: vec![Vec::new(); dim],
+            u_rows: vec![Vec::new(); dim],
+            u_head,
+            u_tail,
+            u_next,
+            u_prev,
             lu_nnz: dim,
-            etas: Vec::new(),
-            eta_nnz: 0,
+            initial_u_nnz: 0,
+            u_nnz: 0,
+            update_count: 0,
+            ft_eta_rows: Vec::new(),
+            ft_eta_starts: vec![0],
+            ft_eta_cols: Vec::new(),
+            ft_eta_vals: Vec::new(),
+            last_spike: Vec::new(),
             work: vec![0.0; dim],
             mark: vec![0; dim],
             stamp: 1,
@@ -144,6 +153,7 @@ impl BasisFactor {
             order: Vec::new(),
             seeds_buf: Vec::new(),
             dense_buf: vec![0.0; dim],
+            ft_r_buf: Vec::new(),
         }
     }
 
@@ -153,13 +163,13 @@ impl BasisFactor {
     }
 
     #[must_use]
-    pub fn num_etas(&self) -> usize {
-        self.etas.len()
+    pub const fn num_etas(&self) -> usize {
+        self.update_count
     }
 
     #[must_use]
-    pub const fn eta_nnz(&self) -> usize {
-        self.eta_nnz
+    pub fn eta_nnz(&self) -> usize {
+        self.ft_eta_vals.len()
     }
 
     #[must_use]
@@ -167,10 +177,17 @@ impl BasisFactor {
         self.lu_nnz
     }
 
-    /// Returns true if the eta file is long or dense enough to warrant refactorization.
+    /// Returns true if FT updates or `U` fill-in have grown enough to warrant refactorization.
     #[must_use]
-    pub fn needs_refactor(&self, max_etas: usize) -> bool {
-        self.etas.len() >= max_etas || self.eta_nnz > self.lu_nnz.max(4 * self.dim).max(64)
+    pub fn needs_refactor(&self, max_updates: usize) -> bool {
+        self.update_count >= max_updates
+            || self.ft_eta_vals.len() > self.lu_nnz.max(4 * self.dim).max(128)
+            || self.u_nnz
+                > self
+                    .initial_u_nnz
+                    .saturating_mul(3)
+                    .max(4 * self.dim)
+                    .max(128)
     }
 
     /// Factorizes an `m x m` basis matrix provided via `fill_col(basis_pos, &mut out_entries)`.
@@ -184,8 +201,13 @@ impl BasisFactor {
         F: FnMut(usize, &mut Vec<(usize, f64)>),
     {
         self.dim = dim;
-        self.etas.clear();
-        self.eta_nnz = 0;
+        self.update_count = 0;
+        self.ft_eta_rows.clear();
+        self.ft_eta_starts.clear();
+        self.ft_eta_starts.push(0);
+        self.ft_eta_cols.clear();
+        self.ft_eta_vals.clear();
+        self.last_spike.clear();
 
         if self.work.len() != dim {
             self.work.resize(dim, 0.0);
@@ -205,13 +227,15 @@ impl BasisFactor {
             self.l_row_cols.clear();
             self.l_row_vals.clear();
             self.u_diag.clear();
-            self.u_row_starts = vec![0];
-            self.u_row_cols.clear();
-            self.u_row_vals.clear();
-            self.u_col_starts = vec![0];
-            self.u_col_rows.clear();
-            self.u_col_vals.clear();
+            self.u_cols.clear();
+            self.u_rows.clear();
+            self.u_head = usize::MAX;
+            self.u_tail = usize::MAX;
+            self.u_next.clear();
+            self.u_prev.clear();
             self.lu_nnz = 0;
+            self.initial_u_nnz = 0;
+            self.u_nnz = 0;
             return FactorResult {
                 singular_cols: Vec::new(),
                 singular_rows: Vec::new(),
@@ -463,22 +487,29 @@ impl BasisFactor {
         let (l_row_starts, l_row_cols, l_row_vals) =
             transpose_sparse(dim, &l_col_starts, &l_col_rows, &l_col_vals);
 
-        // Convert U rows to permuted col indices (CSR) and transpose to CSC.
-        let mut u_row_starts = Vec::with_capacity(dim + 1);
-        let mut u_row_cols = Vec::new();
-        let mut u_row_vals = Vec::new();
-        u_row_starts.push(0);
-        for row in &u_raw_rows {
-            for &(orig_c, val) in row {
-                u_row_cols.push(col_inv[orig_c]);
-                u_row_vals.push(val);
-            }
-            u_row_starts.push(u_row_cols.len());
+        // Convert U rows to permuted ID adjacency lists (reusing existing Vec capacities).
+        if self.u_rows.len() != dim {
+            self.u_rows.resize_with(dim, Vec::new);
+            self.u_cols.resize_with(dim, Vec::new);
         }
-        let (u_col_starts, u_col_rows, u_col_vals) =
-            transpose_sparse(dim, &u_row_starts, &u_row_cols, &u_row_vals);
+        for v in &mut self.u_rows {
+            v.clear();
+        }
+        for v in &mut self.u_cols {
+            v.clear();
+        }
+        let mut u_nnz = 0usize;
+        for (r_id, row) in u_raw_rows.iter().enumerate() {
+            for &(orig_c, val) in row {
+                let c_id = col_inv[orig_c];
+                self.u_rows[r_id].push((c_id, val));
+                self.u_cols[c_id].push((r_id, val));
+                u_nnz += 1;
+            }
+        }
 
-        let lu_nnz = l_col_vals.len() + u_row_vals.len() + dim;
+        let (u_head, u_tail, u_next, u_prev) = identity_order(dim);
+        let lu_nnz = l_col_vals.len() + u_nnz + dim;
 
         self.row_perm = row_perm;
         self.row_inv = row_inv;
@@ -491,13 +522,13 @@ impl BasisFactor {
         self.l_row_cols = l_row_cols;
         self.l_row_vals = l_row_vals;
         self.u_diag = u_diag;
-        self.u_row_starts = u_row_starts;
-        self.u_row_cols = u_row_cols;
-        self.u_row_vals = u_row_vals;
-        self.u_col_starts = u_col_starts;
-        self.u_col_rows = u_col_rows;
-        self.u_col_vals = u_col_vals;
+        self.u_head = u_head;
+        self.u_tail = u_tail;
+        self.u_next = u_next;
+        self.u_prev = u_prev;
         self.lu_nnz = lu_nnz;
+        self.initial_u_nnz = u_nnz;
+        self.u_nnz = u_nnz;
 
         FactorResult {
             singular_cols,
@@ -506,33 +537,162 @@ impl BasisFactor {
         }
     }
 
-    /// Appends an eta update for replacing basis column `pivot_pos` with `alpha = B^{-1} a_q`.
+    /// Performs a Forrest-Tomlin column replacement update on basis position `pivot_pos`
+    /// using the spike vector saved by the preceding `ftran_sparse_save_spike` call.
     ///
-    /// Returns `false` if the pivot value is too small.
-    pub fn push_eta(&mut self, pivot_pos: usize, alpha: &SparseVec) -> bool {
-        let mut pivot_val = 0.0_f64;
-        let mut entries = Vec::with_capacity(alpha.len());
-        for (&idx, &val) in alpha.indices.iter().zip(alpha.values.iter()) {
-            if idx == pivot_pos {
-                pivot_val = val;
-            } else if val.abs() > DROP_TOL {
-                entries.push((idx, val));
-            }
-        }
-        if pivot_val.abs() <= PIVOT_ZERO_TOL {
+    /// `expected_pivot_alpha` is `(B^{-1} a_q)[pivot_pos]` used as a numerical consistency check.
+    /// Returns `false` (leaving the factorization untouched) if the updated diagonal is unstable.
+    #[allow(clippy::too_many_lines)]
+    pub fn update_forrest_tomlin(&mut self, pivot_pos: usize, expected_pivot_alpha: f64) -> bool {
+        let m = self.dim;
+        if m == 0 {
             return false;
         }
-        self.eta_nnz += entries.len() + 1;
-        self.etas.push(EtaVector {
-            pivot_pos,
-            pivot_val,
-            entries,
-        });
+        let k = self.col_inv[pivot_pos];
+
+        // 1. Compute row-eta `r` solving `U^T r = u_rows[k]` (restricted to columns after `k`).
+        self.ft_r_buf.clear();
+        if !self.u_rows[k].is_empty() {
+            self.seeds_buf.clear();
+            self.seeds_buf.extend_from_slice(&self.u_rows[k]);
+
+            let stamp_r = self.next_stamp();
+            self.order.clear();
+            for idx in 0..self.seeds_buf.len() {
+                let (j, v) = self.seeds_buf[idx];
+                if self.mark[j] == stamp_r {
+                    self.work[j] += v;
+                } else {
+                    self.work[j] = v;
+                    dfs_reach_pairs(
+                        j,
+                        &self.u_rows,
+                        &mut self.mark,
+                        stamp_r,
+                        &mut self.dfs_stack,
+                        &mut self.order,
+                        &mut self.work,
+                    );
+                }
+            }
+
+            for idx_pos in (0..self.order.len()).rev() {
+                let j = self.order[idx_pos];
+                let wj = self.work[j];
+                if wj == 0.0 {
+                    continue;
+                }
+                let rj = wj / self.u_diag[j];
+                self.work[j] = rj;
+                for &(c, val) in &self.u_rows[j] {
+                    self.work[c] -= val * rj;
+                }
+            }
+
+            for &j in &self.order {
+                let val = self.work[j];
+                self.work[j] = 0.0;
+                if val.abs() > DROP_TOL {
+                    self.ft_r_buf.push((j, val));
+                }
+            }
+        }
+
+        // 2. Compute new diagonal `new_diag = v[k] - r^T v` using `self.last_spike`.
+        let stamp_v = self.next_stamp();
+        for idx in 0..self.last_spike.len() {
+            let (i, val) = self.last_spike[idx];
+            self.mark[i] = stamp_v;
+            self.work[i] = val;
+        }
+        let mut new_diag = if self.mark[k] == stamp_v {
+            self.work[k]
+        } else {
+            0.0
+        };
+        for &(j, rj) in &self.ft_r_buf {
+            if self.mark[j] == stamp_v {
+                new_diag -= rj * self.work[j];
+            }
+        }
+        for idx in 0..self.last_spike.len() {
+            self.work[self.last_spike[idx].0] = 0.0;
+        }
+
+        // Verify numerical stability against expected diagonal `u_diag[k] * alpha_q[p]`.
+        let expected_diag = self.u_diag[k] * expected_pivot_alpha;
+        let scale = 1.0_f64.max(new_diag.abs()).max(expected_diag.abs());
+        if new_diag.abs() <= PIVOT_ZERO_TOL || (new_diag - expected_diag).abs() > 1e-4 * scale {
+            return false;
+        }
+
+        // 3. Remove old off-diagonal entries of row `k` and column `k` from `U`.
+        let old_row_k = std::mem::take(&mut self.u_rows[k]);
+        self.u_nnz = self.u_nnz.saturating_sub(old_row_k.len());
+        for (j, _) in old_row_k {
+            if let Some(pos) = self.u_cols[j].iter().position(|&(r, _)| r == k) {
+                self.u_cols[j].swap_remove(pos);
+            }
+        }
+
+        let old_col_k = std::mem::take(&mut self.u_cols[k]);
+        self.u_nnz = self.u_nnz.saturating_sub(old_col_k.len());
+        for (i, _) in old_col_k {
+            if let Some(pos) = self.u_rows[i].iter().position(|&(c, _)| c == k) {
+                self.u_rows[i].swap_remove(pos);
+            }
+        }
+
+        // 4. Insert new column `k` (all entries `i != k` come before `k` once `k` moves to tail).
+        self.u_diag[k] = new_diag;
+        for idx in 0..self.last_spike.len() {
+            let (i, val) = self.last_spike[idx];
+            if i != k && val.abs() > DROP_TOL {
+                self.u_cols[k].push((i, val));
+                self.u_rows[i].push((k, val));
+                self.u_nnz += 1;
+            }
+        }
+
+        // 5. Move `k` to the tail of the doubly-linked topological order in O(1).
+        if k != self.u_tail {
+            let prev = self.u_prev[k];
+            let next = self.u_next[k];
+            if prev == usize::MAX {
+                self.u_head = next;
+            } else {
+                self.u_next[prev] = next;
+            }
+            if next != usize::MAX {
+                self.u_prev[next] = prev;
+            }
+            let old_tail = self.u_tail;
+            self.u_next[old_tail] = k;
+            self.u_prev[k] = old_tail;
+            self.u_next[k] = usize::MAX;
+            self.u_tail = k;
+        }
+
+        // 6. Append non-empty row-eta to flat arena.
+        self.update_count += 1;
+        if !self.ft_r_buf.is_empty() {
+            self.ft_eta_rows.push(k);
+            for &(j, val) in &self.ft_r_buf {
+                self.ft_eta_cols.push(j);
+                self.ft_eta_vals.push(val);
+            }
+            self.ft_eta_starts.push(self.ft_eta_cols.len());
+        }
+
         true
     }
 
     /// Solves `B x = b` for dense right-hand side `b` (overwriting `rhs` in place with `x`).
     pub fn ftran_dense(&mut self, rhs: &mut [f64]) {
+        self.ftran_dense_inner(rhs, false);
+    }
+
+    fn ftran_dense_inner(&mut self, rhs: &mut [f64], save_spike: bool) {
         let m = self.dim;
         if m == 0 {
             return;
@@ -556,57 +716,81 @@ impl BasisFactor {
             }
         }
 
-        // 3. Backward solve U z = y (column-wise push)
-        for k in (0..m).rev() {
-            let wk = self.work[k];
-            if wk == 0.0 {
-                continue;
+        // 3. Apply Forrest-Tomlin row-etas R_1^{-1}, ..., R_t^{-1} in forward order.
+        for s in 0..self.ft_eta_rows.len() {
+            let mut dot = 0.0_f64;
+            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
+                dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
             }
-            let zk = wk / self.u_diag[k];
-            self.work[k] = zk;
-            let start = self.u_col_starts[k];
-            let end = self.u_col_starts[k + 1];
-            for idx in start..end {
-                self.work[self.u_col_rows[idx]] -= self.u_col_vals[idx] * zk;
+            self.work[self.ft_eta_rows[s]] -= dot;
+        }
+
+        if save_spike {
+            self.last_spike.clear();
+            for k in 0..m {
+                let v = self.work[k];
+                if v.abs() > DROP_TOL {
+                    self.last_spike.push((k, v));
+                }
             }
         }
 
-        // 4. Unpermute: rhs[col_perm[k]] = work[k]
+        // 4. Backward solve U z = y walking reverse topological order (u_tail -> u_prev).
+        let mut cur = self.u_tail;
+        while cur != usize::MAX {
+            let wk = self.work[cur];
+            if wk != 0.0 {
+                let zk = wk / self.u_diag[cur];
+                self.work[cur] = zk;
+                for &(r, val) in &self.u_cols[cur] {
+                    self.work[r] -= val * zk;
+                }
+            }
+            cur = self.u_prev[cur];
+        }
+
+        // 5. Unpermute: rhs[col_perm[k]] = work[k]
         for k in 0..m {
             rhs[self.col_perm[k]] = self.work[k];
-        }
-
-        // 5. Apply eta matrices E_1^{-1}, ..., E_t^{-1} in forward order
-        for eta in &self.etas {
-            let wp = rhs[eta.pivot_pos];
-            if wp == 0.0 {
-                continue;
-            }
-            let t = wp / eta.pivot_val;
-            rhs[eta.pivot_pos] = t;
-            for &(row, val) in &eta.entries {
-                rhs[row] -= val * t;
-            }
+            self.work[k] = 0.0;
         }
     }
 
     /// Solves `B x = b` for a sparse right-hand side `rhs_entries` and writes sparse result into `out`.
-    #[allow(clippy::too_many_lines)]
     pub fn ftran_sparse(&mut self, rhs_entries: &[(usize, f64)], out: &mut SparseVec) {
+        self.ftran_sparse_inner(rhs_entries, out, false);
+    }
+
+    /// Solves `B x = b` for an entering column and saves the intermediate spike vector
+    /// for a subsequent `update_forrest_tomlin` call.
+    pub fn ftran_sparse_save_spike(&mut self, rhs_entries: &[(usize, f64)], out: &mut SparseVec) {
+        self.ftran_sparse_inner(rhs_entries, out, true);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ftran_sparse_inner(
+        &mut self,
+        rhs_entries: &[(usize, f64)],
+        out: &mut SparseVec,
+        save_spike: bool,
+    ) {
         out.clear();
         let m = self.dim;
         if m == 0 || rhs_entries.is_empty() {
+            if save_spike {
+                self.last_spike.clear();
+            }
             return;
         }
 
-        // Hyper-sparse threshold: if RHS is dense or etas are numerous, use dense solve.
-        if rhs_entries.len() * 8 >= m || self.etas.len() > 80 {
+        // Hyper-sparse threshold: if RHS is dense, use dense solve.
+        if rhs_entries.len() * 8 >= m {
             let mut buf = std::mem::take(&mut self.dense_buf);
             buf.fill(0.0);
             for &(r, v) in rhs_entries {
                 buf[r] += v;
             }
-            self.ftran_dense(&mut buf);
+            self.ftran_dense_inner(&mut buf, save_spike);
             for (i, &v) in buf.iter().enumerate() {
                 if v.abs() > DROP_TOL {
                     out.push(i, v);
@@ -652,8 +836,28 @@ impl BasisFactor {
             }
         }
 
-        // Phase 2: U solve via Gilbert-Peierls reachability on U (CSC).
-        // Copy L nonzeros as seeds for U solve using reusable buffer.
+        // Phase 1b: Apply Forrest-Tomlin row-etas R_1^{-1}, ..., R_t^{-1} sparsely.
+        for s in 0..self.ft_eta_rows.len() {
+            let mut dot = 0.0_f64;
+            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
+                let j = self.ft_eta_cols[pos];
+                if self.mark[j] == stamp_l {
+                    dot += self.ft_eta_vals[pos] * self.work[j];
+                }
+            }
+            if dot != 0.0 {
+                let k = self.ft_eta_rows[s];
+                if self.mark[k] == stamp_l {
+                    self.work[k] -= dot;
+                } else {
+                    self.mark[k] = stamp_l;
+                    self.work[k] = -dot;
+                    self.order.push(k);
+                }
+            }
+        }
+
+        // Extract spike nonzeros as seeds for U solve (and save for FT update if requested).
         self.seeds_buf.clear();
         for &k in &self.order {
             let v = self.work[k];
@@ -662,7 +866,12 @@ impl BasisFactor {
                 self.seeds_buf.push((k, v));
             }
         }
+        if save_spike {
+            self.last_spike.clear();
+            self.last_spike.extend_from_slice(&self.seeds_buf);
+        }
 
+        // Phase 2: U solve via Gilbert-Peierls reachability on dynamic `u_cols`.
         let stamp_u = self.next_stamp();
         self.order.clear();
         for idx in 0..self.seeds_buf.len() {
@@ -671,10 +880,9 @@ impl BasisFactor {
                 self.work[k] += v;
             } else {
                 self.work[k] = v;
-                dfs_reach(
+                dfs_reach_pairs(
                     k,
-                    &self.u_col_starts,
-                    &self.u_col_rows,
+                    &self.u_cols,
                     &mut self.mark,
                     stamp_u,
                     &mut self.dfs_stack,
@@ -692,67 +900,17 @@ impl BasisFactor {
             }
             let zk = wk / self.u_diag[k];
             self.work[k] = zk;
-            let start = self.u_col_starts[k];
-            let end = self.u_col_starts[k + 1];
-            for idx in start..end {
-                self.work[self.u_col_rows[idx]] -= self.u_col_vals[idx] * zk;
+            for &(r, val) in &self.u_cols[k] {
+                self.work[r] -= val * zk;
             }
         }
 
-        // Unpermute into basis-position space and apply eta updates.
-        if self.etas.is_empty() {
-            for &k in &self.order {
-                let v = self.work[k];
-                self.work[k] = 0.0;
-                if v.abs() > DROP_TOL {
-                    out.push(self.col_perm[k], v);
-                }
-            }
-            return;
-        }
-
-        // Scatter unpermuted values into `work` using a fresh stamp so eta updates are sparse.
-        self.seeds_buf.clear();
+        // Unpermute back to basis-position space.
         for &k in &self.order {
             let v = self.work[k];
             self.work[k] = 0.0;
             if v.abs() > DROP_TOL {
-                self.seeds_buf.push((self.col_perm[k], v));
-            }
-        }
-
-        let stamp_e = self.next_stamp();
-        self.order.clear();
-        for idx in 0..self.seeds_buf.len() {
-            let (pos, v) = self.seeds_buf[idx];
-            self.work[pos] = v;
-            self.mark[pos] = stamp_e;
-            self.order.push(pos);
-        }
-
-        for eta in &self.etas {
-            let p = eta.pivot_pos;
-            if self.mark[p] != stamp_e || self.work[p] == 0.0 {
-                continue;
-            }
-            let t = self.work[p] / eta.pivot_val;
-            self.work[p] = t;
-            for &(row, val) in &eta.entries {
-                if self.mark[row] == stamp_e {
-                    self.work[row] -= val * t;
-                } else {
-                    self.mark[row] = stamp_e;
-                    self.work[row] = -val * t;
-                    self.order.push(row);
-                }
-            }
-        }
-
-        for &pos in &self.order {
-            let v = self.work[pos];
-            self.work[pos] = 0.0;
-            if v.abs() > DROP_TOL {
-                out.push(pos, v);
+                out.push(self.col_perm[k], v);
             }
         }
     }
@@ -764,32 +922,33 @@ impl BasisFactor {
             return;
         }
 
-        // 1. Apply eta matrices E_t^{-T}, ..., E_1^{-T} in reverse order.
-        for eta in self.etas.iter().rev() {
-            let mut sum = rhs[eta.pivot_pos];
-            for &(row, val) in &eta.entries {
-                sum -= val * rhs[row];
-            }
-            rhs[eta.pivot_pos] = sum / eta.pivot_val;
-        }
-
-        // 2. Permute: work[k] = rhs[col_perm[k]]
+        // 1. Permute: work[k] = rhs[col_perm[k]]
         for k in 0..m {
             self.work[k] = rhs[self.col_perm[k]];
         }
 
-        // 3. Forward solve U^T z = work (using U rows)
-        for k in 0..m {
-            let wk = self.work[k];
+        // 2. Forward solve U^T z = work walking forward topological order (u_head -> u_next).
+        let mut cur = self.u_head;
+        while cur != usize::MAX {
+            let wk = self.work[cur];
+            if wk != 0.0 {
+                let zk = wk / self.u_diag[cur];
+                self.work[cur] = zk;
+                for &(c, val) in &self.u_rows[cur] {
+                    self.work[c] -= val * zk;
+                }
+            }
+            cur = self.u_next[cur];
+        }
+
+        // 3. Apply Forrest-Tomlin row-etas R_t^{-T}, ..., R_1^{-T} in reverse order.
+        for s in (0..self.ft_eta_rows.len()).rev() {
+            let wk = self.work[self.ft_eta_rows[s]];
             if wk == 0.0 {
                 continue;
             }
-            let zk = wk / self.u_diag[k];
-            self.work[k] = zk;
-            let start = self.u_row_starts[k];
-            let end = self.u_row_starts[k + 1];
-            for idx in start..end {
-                self.work[self.u_row_cols[idx]] -= self.u_row_vals[idx] * zk;
+            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
+                self.work[self.ft_eta_cols[pos]] -= self.ft_eta_vals[pos] * wk;
             }
         }
 
@@ -809,6 +968,7 @@ impl BasisFactor {
         // 5. Unpermute: rhs[row_perm[k]] = work[k]
         for k in 0..m {
             rhs[self.row_perm[k]] = self.work[k];
+            self.work[k] = 0.0;
         }
     }
 
@@ -822,73 +982,20 @@ impl BasisFactor {
             return;
         }
 
-        // Fast path when no etas exist: start directly with e_{col_inv[basis_pos]} in U^T space.
-        self.seeds_buf.clear();
-        if self.etas.is_empty() {
-            self.seeds_buf.push((self.col_inv[basis_pos], 1.0));
-        } else {
-            // Start with sparse vector e_{basis_pos} and apply eta^{-T} in reverse order.
-            let stamp_e = self.next_stamp();
-            self.order.clear();
-            self.work[basis_pos] = 1.0;
-            self.mark[basis_pos] = stamp_e;
-            self.order.push(basis_pos);
-
-            for eta in self.etas.iter().rev() {
-                let p = eta.pivot_pos;
-                let mut sum = if self.mark[p] == stamp_e {
-                    self.work[p]
-                } else {
-                    0.0
-                };
-                for &(row, val) in &eta.entries {
-                    if self.mark[row] == stamp_e {
-                        sum -= val * self.work[row];
-                    }
-                }
-                if sum != 0.0 {
-                    let new_val = sum / eta.pivot_val;
-                    if self.mark[p] != stamp_e {
-                        self.mark[p] = stamp_e;
-                        self.order.push(p);
-                    }
-                    self.work[p] = new_val;
-                } else if self.mark[p] == stamp_e {
-                    self.work[p] = 0.0;
-                }
-            }
-
-            // Permute nonzeros into U^T space.
-            for &pos in &self.order {
-                let v = self.work[pos];
-                self.work[pos] = 0.0;
-                if v.abs() > DROP_TOL {
-                    self.seeds_buf.push((self.col_inv[pos], v));
-                }
-            }
-        }
-
-        // Phase 1: U^T solve via Gilbert-Peierls reachability on U rows.
+        // Phase 1: U^T solve via Gilbert-Peierls reachability on dynamic `u_rows`.
+        let k0 = self.col_inv[basis_pos];
         let stamp_u = self.next_stamp();
         self.order.clear();
-        for idx in 0..self.seeds_buf.len() {
-            let (k, v) = self.seeds_buf[idx];
-            if self.mark[k] == stamp_u {
-                self.work[k] += v;
-            } else {
-                self.work[k] = v;
-                dfs_reach(
-                    k,
-                    &self.u_row_starts,
-                    &self.u_row_cols,
-                    &mut self.mark,
-                    stamp_u,
-                    &mut self.dfs_stack,
-                    &mut self.order,
-                    &mut self.work,
-                );
-            }
-        }
+        self.work[k0] = 1.0;
+        dfs_reach_pairs(
+            k0,
+            &self.u_rows,
+            &mut self.mark,
+            stamp_u,
+            &mut self.dfs_stack,
+            &mut self.order,
+            &mut self.work,
+        );
 
         for idx_pos in (0..self.order.len()).rev() {
             let k = self.order[idx_pos];
@@ -898,10 +1005,31 @@ impl BasisFactor {
             }
             let zk = wk / self.u_diag[k];
             self.work[k] = zk;
-            let start = self.u_row_starts[k];
-            let end = self.u_row_starts[k + 1];
-            for idx in start..end {
-                self.work[self.u_row_cols[idx]] -= self.u_row_vals[idx] * zk;
+            for &(c, val) in &self.u_rows[k] {
+                self.work[c] -= val * zk;
+            }
+        }
+
+        // Phase 1b: Apply Forrest-Tomlin row-etas R_t^{-T}, ..., R_1^{-T} with O(1) zero skip!
+        for s in (0..self.ft_eta_rows.len()).rev() {
+            let k = self.ft_eta_rows[s];
+            if self.mark[k] != stamp_u {
+                continue;
+            }
+            let wk = self.work[k];
+            if wk == 0.0 {
+                continue;
+            }
+            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
+                let j = self.ft_eta_cols[pos];
+                let val = self.ft_eta_vals[pos];
+                if self.mark[j] == stamp_u {
+                    self.work[j] -= val * wk;
+                } else {
+                    self.mark[j] = stamp_u;
+                    self.work[j] = -val * wk;
+                    self.order.push(j);
+                }
             }
         }
 
@@ -970,7 +1098,24 @@ impl BasisFactor {
     }
 }
 
-/// Iterative Gilbert-Peierls DFS marking reachable vertices and appending them in postorder.
+fn identity_order(dim: usize) -> (usize, usize, Vec<usize>, Vec<usize>) {
+    if dim == 0 {
+        return (usize::MAX, usize::MAX, Vec::new(), Vec::new());
+    }
+    let mut next = vec![usize::MAX; dim];
+    let mut prev = vec![usize::MAX; dim];
+    for k in 0..dim {
+        if k + 1 < dim {
+            next[k] = k + 1;
+        }
+        if k > 0 {
+            prev[k] = k - 1;
+        }
+    }
+    (0, dim - 1, next, prev)
+}
+
+/// Iterative Gilbert-Peierls DFS on CSR/CSC arrays marking reachable vertices in postorder.
 #[allow(clippy::too_many_arguments)]
 fn dfs_reach(
     start_node: usize,
@@ -996,6 +1141,38 @@ fn dfs_reach(
                 mark[next] = stamp;
                 work[next] = 0.0;
                 stack.push((next, starts[next]));
+            }
+        } else {
+            order.push(cur);
+            stack.pop();
+        }
+    }
+}
+
+/// Iterative Gilbert-Peierls DFS on per-node `(target, val)` adjacency lists.
+fn dfs_reach_pairs(
+    start_node: usize,
+    adj: &[Vec<(usize, f64)>],
+    mark: &mut [u32],
+    stamp: u32,
+    stack: &mut Vec<(usize, usize)>,
+    order: &mut Vec<usize>,
+    work: &mut [f64],
+) {
+    mark[start_node] = stamp;
+    stack.clear();
+    stack.push((start_node, 0));
+
+    while let Some((node, edge_pos)) = stack.last_mut() {
+        let cur = *node;
+        let list = &adj[cur];
+        if *edge_pos < list.len() {
+            let next = list[*edge_pos].0;
+            *edge_pos += 1;
+            if mark[next] != stamp {
+                mark[next] = stamp;
+                work[next] = 0.0;
+                stack.push((next, 0));
             }
         } else {
             order.push(cur);
@@ -1257,17 +1434,32 @@ mod tests {
             assert!((a - b).abs() < 1e-11, "btran mismatch: {a} vs {b}");
         }
 
-        // Check sparse FTRAN & unit BTRAN before and after 3 column replacements (eta updates).
-        let new_cols = [
-            (2usize, vec![(0, 1.5), (2, -2.0), (4, 3.0)]),
-            (5usize, vec![(1, -1.0), (3, 2.0), (5, 4.0)]),
-            (0usize, vec![(0, 3.0), (1, 1.0), (5, -2.0)]),
-        ];
-
+        // Check sparse FTRAN & unit BTRAN before and after 25 sequential Forrest-Tomlin column updates.
         let mut sp = SparseVec::default();
-        for (pos, new_col) in new_cols {
-            factor.ftran_sparse(&new_col, &mut sp);
-            assert!(factor.push_eta(pos, &sp));
+        let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+        for step in 0..25usize {
+            let pos = step % 6;
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mut new_col = vec![
+                (pos, 3.0 + ((rng & 7) as f64) * 0.5),
+                ((pos + 2) % 6, -0.75 + (((rng >> 8) & 3) as f64) * 0.5),
+                ((pos + 4) % 6, 0.5 - (((rng >> 16) & 3) as f64) * 0.25),
+            ];
+            new_col.sort_by_key(|&(r, _)| r);
+
+            factor.ftran_sparse_save_spike(&new_col, &mut sp);
+            let alpha_p = sp
+                .indices
+                .iter()
+                .zip(sp.values.iter())
+                .find(|&(&i, _)| i == pos)
+                .map_or(0.0, |(_, &v)| v);
+            assert!(
+                factor.update_forrest_tomlin(pos, alpha_p),
+                "FT update failed at step {step}"
+            );
             cols[pos] = new_col;
 
             // Verify dense FTRAN against updated matrix.
@@ -1275,7 +1467,10 @@ mod tests {
             factor.ftran_dense(&mut x2);
             let bx2 = mat_vec(&cols, &x2);
             for (a, b) in bx2.iter().zip(rhs.iter()) {
-                assert!((a - b).abs() < 1e-10, "eta ftran mismatch: {a} vs {b}");
+                assert!(
+                    (a - b).abs() < 1e-10,
+                    "FT ftran mismatch at step {step}: {a} vs {b}"
+                );
             }
 
             // Verify sparse FTRAN matches dense FTRAN.
@@ -1292,11 +1487,20 @@ mod tests {
             for (a, b) in reconstructed.iter().zip(dense_rhs.iter()) {
                 assert!(
                     (a - b).abs() < 1e-10,
-                    "sparse vs dense ftran mismatch: {a} vs {b}"
+                    "sparse vs dense FT ftran mismatch at step {step}: {a} vs {b}"
                 );
             }
 
-            // Verify btran_unit for every basis position.
+            // Verify btran_unit and btran_dense for every basis position.
+            let mut y2 = rhs.clone();
+            factor.btran_dense(&mut y2);
+            let bty2 = mat_t_vec(&cols, &y2);
+            for (a, b) in bty2.iter().zip(rhs.iter()) {
+                assert!(
+                    (a - b).abs() < 1e-10,
+                    "FT btran_dense mismatch at step {step}: {a} vs {b}"
+                );
+            }
             for p in 0..6 {
                 factor.btran_unit(p, &mut sp);
                 let mut v_dense = vec![0.0; 6];
@@ -1308,7 +1512,7 @@ mod tests {
                     let expected = if j == p { 1.0 } else { 0.0 };
                     assert!(
                         (val - expected).abs() < 1e-10,
-                        "btran_unit({p}) mismatch at {j}: {val} vs {expected}"
+                        "FT btran_unit({p}) mismatch at step {step}, col {j}: {val} vs {expected}"
                     );
                 }
             }

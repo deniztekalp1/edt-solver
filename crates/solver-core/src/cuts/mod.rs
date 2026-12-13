@@ -80,9 +80,19 @@ pub fn run_root_cut_loop(
 ) -> usize {
     let t0 = Instant::now();
     let n = lp.num_cols;
-    let orig_num_rows = lp.num_rows;
+    // Identify the true count of original presolved rows (before any prior cut passes).
+    let orig_num_rows = lp
+        .orig_row_map
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(lp.num_rows);
     if n == 0 || orig_num_rows == 0 {
         return 0;
+    }
+
+    // Purge any cuts from earlier passes that became inactive after bound tightening.
+    if lp.num_rows > orig_num_rows {
+        purge_inactive_cuts(lp, basis, orig_num_rows);
     }
 
     let is_int: Vec<bool> = reduced
@@ -123,7 +133,7 @@ pub fn run_root_cut_loop(
             break;
         }
 
-        // Purge inactive cuts between rounds only if LP has grown quite large.
+        // Purge inactive cuts between rounds whenever cut count grows.
         if lp.num_rows > orig_num_rows + 220 {
             purge_inactive_cuts(lp, basis, orig_num_rows);
         }

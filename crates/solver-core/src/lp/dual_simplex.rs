@@ -20,7 +20,7 @@ use std::time::Instant;
 const PIVOT_TOL: f64 = 1e-9;
 const ZERO_TOL: f64 = 1e-13;
 const STALL_PERTURB_THRESHOLD: u64 = 45;
-const MAX_REFACTOR_FREQ: usize = 72;
+const MAX_REFACTOR_FREQ: usize = 160;
 
 /// Power-of-two Ruiz row/column scaling factors (`A_hat = R A C`).
 #[derive(Debug, Clone)]
@@ -1010,9 +1010,9 @@ impl DualSimplexSolver {
                 stall_iters = 0;
             }
 
-            // Push eta update or refactorize.
-            let eta_ok = self.factor.push_eta(p, &self.alpha_q);
-            if !eta_ok || self.factor.needs_refactor(refactor_freq) {
+            // Apply Forrest-Tomlin update or refactorize.
+            let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
+            if !ft_ok || self.factor.needs_refactor(refactor_freq) {
                 self.refactorize_and_recompute(false);
                 cur_obj = self.current_min_obj();
             }
@@ -1341,11 +1341,12 @@ impl DualSimplexSolver {
                     .push((self.col_rows[pos], self.col_vals[pos]));
             }
             self.factor
-                .ftran_sparse(&self.col_entries, &mut self.alpha_q);
+                .ftran_sparse_save_spike(&self.col_entries, &mut self.alpha_q);
         } else {
             let r = var - n;
             let col_entries = [(r, -1.0)];
-            self.factor.ftran_sparse(&col_entries, &mut self.alpha_q);
+            self.factor
+                .ftran_sparse_save_spike(&col_entries, &mut self.alpha_q);
         }
     }
 
