@@ -3,6 +3,8 @@
 pub mod dual_simplex;
 pub mod lu;
 
+pub use dual_simplex::DualSimplexSolver;
+
 use crate::problem::{MipProblem, ObjSense, RowSense};
 
 /// Status of a variable (structural or logical) in a simplex basis.

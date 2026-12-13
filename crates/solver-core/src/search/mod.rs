@@ -11,7 +11,7 @@
 pub mod heuristics;
 
 use crate::index::{ColIdx, NodeId};
-use crate::lp::{Basis, LpConfig, LpProblem, LpStatus, VarStatus, solve_lp, solve_lp_with_basis};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus, VarStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
@@ -21,7 +21,7 @@ use crate::search::heuristics::{
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -232,8 +232,9 @@ pub fn run_branch_and_bound(
     let obj_is_integral = is_objective_integral(orig_problem);
     let (down_locks, up_locks) = compute_var_locks(&lp);
 
-    // Phase 1: Solve root LP relaxation.
+    // Phase 1: Solve root LP relaxation with a persistent lean LP solver.
     let root_t0 = Instant::now();
+    let mut lean_solver = DualSimplexSolver::new(&lean_lp, true);
     let root_rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
     let root_lp_cfg = LpConfig {
         max_iters: 200_000,
@@ -241,7 +242,7 @@ pub fn run_branch_and_bound(
         seed: config.seed,
         ..LpConfig::default()
     };
-    let mut root_sol = solve_lp(&lp, &root_lp_cfg);
+    let mut root_sol = lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
     lp_iters += root_sol.iters;
     let root_lp_s = root_t0.elapsed().as_secs_f64();
 
@@ -333,7 +334,10 @@ pub fn run_branch_and_bound(
                 orig_problem,
                 reduced,
                 map,
-                &lp,
+                &lean_lp,
+                &mut lean_solver,
+                &lean_lp.col_lb,
+                &lean_lp.col_ub,
                 &root_sol.primal,
                 &root_sol.basis,
                 &down_locks,
@@ -350,7 +354,10 @@ pub fn run_branch_and_bound(
                     orig_problem,
                     reduced,
                     map,
-                    &lp,
+                    &lean_lp,
+                    &mut lean_solver,
+                    &lean_lp.col_lb,
+                    &lean_lp.col_ub,
                     &root_sol.primal,
                     &root_sol.basis,
                     &down_locks,
@@ -369,7 +376,10 @@ pub fn run_branch_and_bound(
                     orig_problem,
                     reduced,
                     map,
-                    &lp,
+                    &lean_lp,
+                    &mut lean_solver,
+                    &lean_lp.col_lb,
+                    &lean_lp.col_ub,
                     &root_sol.primal,
                     &root_sol.basis,
                     &down_locks,
@@ -388,7 +398,7 @@ pub fn run_branch_and_bound(
 
     // Phase 2: Optional root cutting-plane rounds.
     let cuts_t0 = Instant::now();
-    if let Some(ref mut hook) = cut_hook {
+    let mut lp_solver = if let Some(ref mut hook) = cut_hook {
         let added = hook(
             reduced,
             map,
@@ -400,6 +410,7 @@ pub fn run_branch_and_bound(
         );
         cuts_applied += added as u64;
         if added > 0 {
+            let mut cut_solver = DualSimplexSolver::new(&lp, true);
             let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
             let cfg = LpConfig {
                 max_iters: 100_000,
@@ -407,7 +418,8 @@ pub fn run_branch_and_bound(
                 seed: config.seed,
                 ..LpConfig::default()
             };
-            let after_cuts = solve_lp_with_basis(&lp, &root_sol.basis, &cfg);
+            let after_cuts =
+                cut_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root_sol.basis), &cfg);
             lp_iters += after_cuts.iters;
             match after_cuts.status {
                 LpStatus::Infeasible => {
@@ -461,8 +473,13 @@ pub fn run_branch_and_bound(
                 }
                 _ => {}
             }
+            cut_solver
+        } else {
+            DualSimplexSolver::new(&lp, true)
         }
-    }
+    } else {
+        DualSimplexSolver::new(&lp, true)
+    };
     let mut cuts_s = cuts_t0.elapsed().as_secs_f64();
 
     // Compute valid root dual lower bound in minimization canonical form (rounding up if obj is integral).
@@ -488,6 +505,9 @@ pub fn run_branch_and_bound(
             reduced,
             map,
             &lp,
+            &mut lp_solver,
+            &lp.col_lb,
+            &lp.col_ub,
             &root_sol.primal,
             &root_sol.basis,
             &down_locks,
@@ -518,6 +538,9 @@ pub fn run_branch_and_bound(
                 reduced,
                 map,
                 &lp,
+                &mut lp_solver,
+                &lp.col_lb,
+                &lp.col_ub,
                 &root_sol.primal,
                 &root_sol.basis,
                 &down_locks,
@@ -543,6 +566,9 @@ pub fn run_branch_and_bound(
                     reduced,
                     map,
                     &lp,
+                    &mut lp_solver,
+                    &lp.col_lb,
+                    &lp.col_ub,
                     &root_sol.primal,
                     inc_sol,
                     &root_sol.basis,
@@ -566,6 +592,7 @@ pub fn run_branch_and_bound(
                     reduced,
                     map,
                     &lean_lp,
+                    &mut lean_solver,
                     inc_sol,
                     (rem_total * 0.14).min(0.55),
                     config.seed.wrapping_add(177),
@@ -597,6 +624,7 @@ pub fn run_branch_and_bound(
     }
 
     // Phase 3b: Iterative root reduced-cost fixing + FBBT + re-cut loop (cascades on fixed-charge MIPs!).
+    let mut fbbt = FbbtWork::new(lp.num_rows);
     for rc_pass in 0..5u32 {
         let Some(best_min) = inc.min_obj else {
             break;
@@ -626,7 +654,7 @@ pub fn run_branch_and_bound(
         // Propagate tightened root bounds via FBBT.
         let mut prop_lb = lp.col_lb.clone();
         let mut prop_ub = lp.col_ub.clone();
-        if !propagate_node_bounds(reduced, &lp, &mut prop_lb, &mut prop_ub) {
+        if !fbbt.propagate_all(reduced, &lp, &mut prop_lb, &mut prop_ub) {
             // Root domain became infeasible relative to incumbent => incumbent is OPTIMAL!
             return SearchOutput {
                 status: SolveStatus::Optimal,
@@ -652,7 +680,8 @@ pub fn run_branch_and_bound(
             seed: config.seed.wrapping_add(u64::from(rc_pass) + 10),
             ..LpConfig::default()
         };
-        let next_sol = solve_lp_with_basis(&lp, &root_sol.basis, &lp_cfg);
+        let next_sol =
+            lp_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root_sol.basis), &lp_cfg);
         lp_iters += next_sol.iters;
         match next_sol.status {
             LpStatus::Infeasible => {
@@ -704,6 +733,8 @@ pub fn run_branch_and_bound(
                 cuts_s += c_t0.elapsed().as_secs_f64();
                 cuts_applied += added as u64;
                 if added > 0 {
+                    lp_solver = DualSimplexSolver::new(&lp, true);
+                    fbbt.resize(lp.num_rows);
                     let rem2 = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.01);
                     let cfg2 = LpConfig {
                         max_iters: 20_000,
@@ -711,7 +742,12 @@ pub fn run_branch_and_bound(
                         seed: config.seed.wrapping_add(u64::from(rc_pass) + 50),
                         ..LpConfig::default()
                     };
-                    let after_c = solve_lp_with_basis(&lp, &root_sol.basis, &cfg2);
+                    let after_c = lp_solver.solve_with_bounds(
+                        &lp.col_lb,
+                        &lp.col_ub,
+                        Some(&root_sol.basis),
+                        &cfg2,
+                    );
                     lp_iters += after_c.iters;
                     if after_c.status == LpStatus::Infeasible {
                         return SearchOutput {
@@ -751,6 +787,9 @@ pub fn run_branch_and_bound(
                         reduced,
                         map,
                         &lp,
+                        &mut lp_solver,
+                        &lp.col_lb,
+                        &lp.col_ub,
                         &root_sol.primal,
                         inc_sol,
                         &root_sol.basis,
@@ -801,11 +840,15 @@ pub fn run_branch_and_bound(
     let root_min_obj = to_min_obj(orig_problem.obj_sense, root_sol.obj_value);
 
     // Pick initial branching variable at root.
+    let mut sb_lb = root_lb.clone();
+    let mut sb_ub = root_ub.clone();
     let branch_result = select_branching_var(
         reduced,
-        &mut lp,
+        &mut lp_solver,
         &root_lb,
         &root_ub,
+        &mut sb_lb,
+        &mut sb_ub,
         &root_sol.primal,
         &root_basis,
         &int_vars,
@@ -962,15 +1005,19 @@ pub fn run_branch_and_bound(
             continue;
         }
 
-        // Fast node-level FBBT bound propagation before LP solve.
-        if !propagate_node_bounds(reduced, &lp, &mut node_lb, &mut node_ub) {
+        // Fast event-driven dirty-queue FBBT seeded only by the node's tightened columns.
+        if !fbbt.propagate_from_changes(
+            reduced,
+            &lp,
+            &mut node_lb,
+            &mut node_ub,
+            &node.bound_changes,
+        ) {
             plunge_steps = 0;
             continue;
         }
 
-        // Load node bounds into LP and solve with warm-started Dual Simplex.
-        lp.col_lb.copy_from_slice(&node_lb);
-        lp.col_ub.copy_from_slice(&node_ub);
+        // Solve node LP via persistent DualSimplexSolver (zero matrix/scaling rebuilds).
         let rem_s = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
         let lp_cfg = LpConfig {
             max_iters: 25_000,
@@ -986,10 +1033,8 @@ pub fn run_branch_and_bound(
             ..LpConfig::default()
         };
 
-        let mut lp_sol = match &node.basis {
-            Some(b) => solve_lp_with_basis(&lp, b, &lp_cfg),
-            None => solve_lp(&lp, &lp_cfg),
-        };
+        let mut lp_sol =
+            lp_solver.solve_with_bounds(&node_lb, &node_ub, node.basis.as_deref(), &lp_cfg);
         lp_iters += lp_sol.iters;
 
         // Retry from scratch if warm-start hit numerical trouble.
@@ -998,7 +1043,7 @@ pub fn run_branch_and_bound(
                 use_scaling: true,
                 ..lp_cfg
             };
-            lp_sol = solve_lp(&lp, &retry_cfg);
+            lp_sol = lp_solver.solve_with_bounds(&node_lb, &node_ub, None, &retry_cfg);
             lp_iters += lp_sol.iters;
         }
 
@@ -1072,6 +1117,9 @@ pub fn run_branch_and_bound(
                 reduced,
                 map,
                 &lp,
+                &mut lp_solver,
+                &node_lb,
+                &node_ub,
                 &lp_sol.primal,
                 &lp_sol.basis,
                 &down_locks,
@@ -1104,6 +1152,9 @@ pub fn run_branch_and_bound(
                     reduced,
                     map,
                     &lp,
+                    &mut lp_solver,
+                    &node_lb,
+                    &node_ub,
                     &lp_sol.primal,
                     &lp_sol.basis,
                     &down_locks,
@@ -1137,6 +1188,9 @@ pub fn run_branch_and_bound(
                     reduced,
                     map,
                     &lp,
+                    &mut lp_solver,
+                    &node_lb,
+                    &node_ub,
                     &lp_sol.primal,
                     inc_sol,
                     &lp_sol.basis,
@@ -1182,9 +1236,11 @@ pub fn run_branch_and_bound(
         let rem_sb = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
         let choice = select_branching_var(
             reduced,
-            &mut lp,
+            &mut lp_solver,
             &node_lb,
             &node_ub,
+            &mut sb_lb,
+            &mut sb_ub,
             &lp_sol.primal,
             &child_basis,
             &int_vars,
@@ -1420,9 +1476,11 @@ enum BranchChoice {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn select_branching_var(
     reduced: &MipProblem,
-    lp: &mut LpProblem,
+    lp_solver: &mut DualSimplexSolver,
     node_lb: &[f64],
     node_ub: &[f64],
+    sb_lb: &mut [f64],
+    sb_ub: &mut [f64],
     primal: &[f64],
     basis: &Basis,
     int_vars: &[usize],
@@ -1483,6 +1541,9 @@ fn select_branching_var(
         let sb_t0 = Instant::now();
         let sb_budget = (remaining_time_s * 0.1).min(0.2);
 
+        sb_lb.copy_from_slice(node_lb);
+        sb_ub.copy_from_slice(node_ub);
+
         for (j, f_down) in sb_cands {
             if sb_t0.elapsed().as_secs_f64() >= sb_budget {
                 break;
@@ -1492,29 +1553,30 @@ fn select_branching_var(
             let cl = x.ceil();
             let f_up = 1.0 - f_down;
 
-            lp.col_lb.copy_from_slice(node_lb);
-            lp.col_ub.copy_from_slice(node_ub);
-            lp.col_ub[j] = fl;
+            let old_l = sb_lb[j];
+            let old_u = sb_ub[j];
+
+            sb_ub[j] = fl;
             let cfg = LpConfig {
                 max_iters: STRONG_BRANCH_ITER_LIMIT,
                 time_limit_s: (sb_budget - sb_t0.elapsed().as_secs_f64()).max(0.002),
                 seed,
                 ..LpConfig::default()
             };
-            let sol_d = solve_lp_with_basis(lp, basis, &cfg);
+            let sol_d = lp_solver.solve_with_bounds(sb_lb, sb_ub, Some(basis), &cfg);
             *lp_iters += sol_d.iters;
+            sb_ub[j] = old_u;
 
-            lp.col_lb.copy_from_slice(node_lb);
-            lp.col_ub.copy_from_slice(node_ub);
-            lp.col_lb[j] = cl;
+            sb_lb[j] = cl;
             let cfg2 = LpConfig {
                 max_iters: STRONG_BRANCH_ITER_LIMIT,
                 time_limit_s: (sb_budget - sb_t0.elapsed().as_secs_f64()).max(0.002),
                 seed,
                 ..LpConfig::default()
             };
-            let sol_u = solve_lp_with_basis(lp, basis, &cfg2);
+            let sol_u = lp_solver.solve_with_bounds(sb_lb, sb_ub, Some(basis), &cfg2);
             *lp_iters += sol_u.iters;
+            sb_lb[j] = old_l;
 
             let down_pruned = sol_d.status == LpStatus::Infeasible
                 || (sol_d.status == LpStatus::Optimal
@@ -1640,18 +1702,93 @@ fn push_children(
     *next_node_id += 1;
 }
 
-/// Fast 2-pass node-level FBBT propagation over LP rows. Returns `false` if infeasible.
-#[allow(clippy::too_many_lines)]
-fn propagate_node_bounds(
-    reduced: &MipProblem,
-    lp: &LpProblem,
-    lb: &mut [f64],
-    ub: &mut [f64],
-) -> bool {
-    let m = lp.num_rows;
-    for _pass in 0..2 {
-        let mut changed = false;
-        for i in 0..m {
+/// Reusable event-driven dirty-queue FBBT propagator for B&B nodes and root tightening.
+struct FbbtWork {
+    queue: VecDeque<usize>,
+    in_queue: Vec<bool>,
+}
+
+impl FbbtWork {
+    fn new(num_rows: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(num_rows.min(256)),
+            in_queue: vec![false; num_rows],
+        }
+    }
+
+    fn resize(&mut self, num_rows: usize) {
+        self.queue.clear();
+        self.in_queue.resize(num_rows, false);
+        self.in_queue.fill(false);
+    }
+
+    /// Runs event-driven FBBT seeded by all rows (used at root after reduced-cost fixing).
+    fn propagate_all(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &mut [f64],
+        ub: &mut [f64],
+    ) -> bool {
+        self.queue.clear();
+        self.in_queue.fill(false);
+        for i in 0..lp.num_rows {
+            self.queue.push_back(i);
+            self.in_queue[i] = true;
+        }
+        let ok = self.run_queue(reduced, lp, lb, ub, (lp.num_rows * 2).max(64));
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
+        ok
+    }
+
+    /// Runs event-driven FBBT seeded only by rows incident to `changes`.
+    fn propagate_from_changes(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        changes: &[BoundChange],
+    ) -> bool {
+        if changes.is_empty() {
+            return true;
+        }
+        self.queue.clear();
+        for bc in changes {
+            let c = bc.col as usize;
+            for &r in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
+                if !self.in_queue[r] {
+                    self.in_queue[r] = true;
+                    self.queue.push_back(r);
+                }
+            }
+        }
+        let ok = self.run_queue(reduced, lp, lb, ub, (lp.num_rows * 2).max(64));
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
+        ok
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_queue(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        max_pops: usize,
+    ) -> bool {
+        let mut pops = 0usize;
+        while let Some(i) = self.queue.pop_front() {
+            self.in_queue[i] = false;
+            pops += 1;
+            if pops > max_pops {
+                break;
+            }
+
             let start = lp.row_starts[i];
             let end = lp.row_starts[i + 1];
             let mut fin_min = 0.0_f64;
@@ -1757,24 +1894,30 @@ fn propagate_node_bounds(
                     }
                 }
 
+                let mut tightened = false;
                 if nl > lb[j] + 1e-7 * (1.0 + lb[j].abs()) {
                     lb[j] = nl;
-                    changed = true;
+                    tightened = true;
                 }
                 if nu < ub[j] - 1e-7 * (1.0 + ub[j].abs()) {
                     ub[j] = nu;
-                    changed = true;
+                    tightened = true;
                 }
                 if lb[j] > ub[j] + BOUND_TOL {
                     return false;
                 }
+                if tightened {
+                    for &r2 in &lp.col_rows[lp.col_starts[j]..lp.col_starts[j + 1]] {
+                        if r2 != i && !self.in_queue[r2] {
+                            self.in_queue[r2] = true;
+                            self.queue.push_back(r2);
+                        }
+                    }
+                }
             }
         }
-        if !changed {
-            break;
-        }
+        true
     }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]

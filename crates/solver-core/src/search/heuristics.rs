@@ -3,7 +3,7 @@
 //! Every candidate solution is verified directly against the original unmodified `MipProblem`
 //! before being returned, guaranteeing zero infeasible incumbents.
 
-use crate::lp::{Basis, LpConfig, LpProblem, LpStatus, solve_lp_with_basis};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, RowSense, VarType};
 use std::time::Instant;
@@ -79,6 +79,9 @@ pub fn try_rounding_heuristic(
     reduced: &MipProblem,
     map: &PresolveMap,
     lp: &LpProblem,
+    lp_solver: &mut DualSimplexSolver,
+    cur_lb: &[f64],
+    cur_ub: &[f64],
     lp_primal: &[f64],
     basis: &Basis,
     down_locks: &[u32],
@@ -94,6 +97,8 @@ pub fn try_rounding_heuristic(
 
     let n = reduced.num_vars();
     let mut best: Option<(f64, Vec<f64>)> = None;
+    let mut repair_lb = Vec::new();
+    let mut repair_ub = Vec::new();
 
     // Strategy 0: nearest integer; Strategy 1: lock-guided; Strategy 2: floor; Strategy 3: ceil.
     for strategy in 0..4u8 {
@@ -105,7 +110,7 @@ pub fn try_rounding_heuristic(
             let x = cand[j];
             let frac = (x - x.round()).abs();
             if frac <= INT_TOL {
-                cand[j] = x.round().clamp(reduced.vars[j].lb, reduced.vars[j].ub);
+                cand[j] = x.round().clamp(cur_lb[j], cur_ub[j]);
                 continue;
             }
             let rounded = match strategy {
@@ -122,7 +127,7 @@ pub fn try_rounding_heuristic(
                 2 => x.floor(),
                 _ => x.ceil(),
             };
-            cand[j] = rounded.clamp(reduced.vars[j].lb, reduced.vars[j].ub);
+            cand[j] = rounded.clamp(cur_lb[j], cur_ub[j]);
         }
 
         // Fast direct check without LP solve.
@@ -135,11 +140,14 @@ pub fn try_rounding_heuristic(
         // If the problem has continuous variables, repair continuous vars via one warm-started LP!
         // Strategy 3 (ceil) is especially effective on fixed-charge models (opens all positive setups).
         if has_continuous && remaining_time_s > 0.02 {
-            let mut repair_lp = lp.clone();
+            repair_lb.clear();
+            repair_lb.extend_from_slice(cur_lb);
+            repair_ub.clear();
+            repair_ub.extend_from_slice(cur_ub);
             for j in 0..n {
                 if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
-                    repair_lp.col_lb[j] = cand[j];
-                    repair_lp.col_ub[j] = cand[j];
+                    repair_lb[j] = cand[j];
+                    repair_ub[j] = cand[j];
                 }
             }
             let cfg = LpConfig {
@@ -148,7 +156,7 @@ pub fn try_rounding_heuristic(
                 seed,
                 ..LpConfig::default()
             };
-            let sol = solve_lp_with_basis(&repair_lp, basis, &cfg);
+            let sol = lp_solver.solve_with_bounds(&repair_lb, &repair_ub, Some(basis), &cfg);
             *lp_iters_used += sol.iters;
             if sol.status == LpStatus::Optimal {
                 let mut repaired = sol.primal;
@@ -172,6 +180,9 @@ pub fn try_diving_heuristic(
     reduced: &MipProblem,
     map: &PresolveMap,
     base_lp: &LpProblem,
+    lp_solver: &mut DualSimplexSolver,
+    start_lb: &[f64],
+    start_ub: &[f64],
     start_primal: &[f64],
     start_basis: &Basis,
     down_locks: &[u32],
@@ -184,7 +195,8 @@ pub fn try_diving_heuristic(
 ) -> Option<(f64, Vec<f64>)> {
     let t0 = Instant::now();
     let n = reduced.num_vars();
-    let mut dive_lp = base_lp.clone();
+    let mut dive_lb = start_lb.to_vec();
+    let mut dive_ub = start_ub.to_vec();
     let mut cur_primal = start_primal.to_vec();
     let mut cur_basis = start_basis.clone();
 
@@ -231,9 +243,9 @@ pub fn try_diving_heuristic(
                     }
                 },
                 2 => {
-                    if dive_lp.obj[j] > 1e-9 {
+                    if base_lp.obj[j] > 1e-9 {
                         (fl, frac_down)
-                    } else if dive_lp.obj[j] < -1e-9 {
+                    } else if base_lp.obj[j] < -1e-9 {
                         (cl, frac_up)
                     } else {
                         let t = if frac_down <= frac_up { fl } else { cl };
@@ -250,7 +262,7 @@ pub fn try_diving_heuristic(
                 }
             };
 
-            let target = target.clamp(dive_lp.col_lb[j], dive_lp.col_ub[j]);
+            let target = target.clamp(dive_lb[j], dive_ub[j]);
             fracs.push((j, target, score));
         }
 
@@ -270,9 +282,9 @@ pub fn try_diving_heuristic(
         };
         let mut saved_bounds: Vec<(usize, f64, f64)> = Vec::with_capacity(batch_size);
         for &(j, target, _) in fracs.iter().take(batch_size) {
-            saved_bounds.push((j, dive_lp.col_lb[j], dive_lp.col_ub[j]));
-            dive_lp.col_lb[j] = target;
-            dive_lp.col_ub[j] = target;
+            saved_bounds.push((j, dive_lb[j], dive_ub[j]));
+            dive_lb[j] = target;
+            dive_ub[j] = target;
         }
 
         let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
@@ -282,7 +294,7 @@ pub fn try_diving_heuristic(
             seed,
             ..LpConfig::default()
         };
-        let sol = solve_lp_with_basis(&dive_lp, &cur_basis, &cfg);
+        let sol = lp_solver.solve_with_bounds(&dive_lb, &dive_ub, Some(&cur_basis), &cfg);
         *lp_iters_used += sol.iters;
 
         if sol.status == LpStatus::Optimal {
@@ -294,8 +306,8 @@ pub fn try_diving_heuristic(
         } else if sol.status == LpStatus::Infeasible {
             // Restore batch bounds.
             for &(j, old_l, old_u) in &saved_bounds {
-                dive_lp.col_lb[j] = old_l;
-                dive_lp.col_ub[j] = old_u;
+                dive_lb[j] = old_l;
+                dive_ub[j] = old_u;
             }
             if batch_size > 1 {
                 // Retry with single-variable fixing instead of giving up!
@@ -315,8 +327,8 @@ pub fn try_diving_heuristic(
                 cur_primal[j].floor()
             };
             if alt >= old_lb - 1e-9 && alt <= old_ub + 1e-9 && (alt - best_target).abs() > 0.5 {
-                dive_lp.col_lb[j] = alt;
-                dive_lp.col_ub[j] = alt;
+                dive_lb[j] = alt;
+                dive_ub[j] = alt;
                 let rem2 = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
                 let cfg2 = LpConfig {
                     max_iters: 1200,
@@ -324,7 +336,7 @@ pub fn try_diving_heuristic(
                     seed,
                     ..LpConfig::default()
                 };
-                let sol2 = solve_lp_with_basis(&dive_lp, &cur_basis, &cfg2);
+                let sol2 = lp_solver.solve_with_bounds(&dive_lb, &dive_ub, Some(&cur_basis), &cfg2);
                 *lp_iters_used += sol2.iters;
                 if sol2.status == LpStatus::Optimal {
                     cur_primal = sol2.primal;
@@ -350,6 +362,9 @@ pub fn try_rins_dive(
     reduced: &MipProblem,
     map: &PresolveMap,
     base_lp: &LpProblem,
+    lp_solver: &mut DualSimplexSolver,
+    start_lb: &[f64],
+    start_ub: &[f64],
     lp_primal: &[f64],
     inc_orig_sol: &[f64],
     start_basis: &Basis,
@@ -363,7 +378,8 @@ pub fn try_rins_dive(
         return None;
     }
     let n = reduced.num_vars();
-    let mut sub_lp = base_lp.clone();
+    let mut sub_lb = start_lb.to_vec();
+    let mut sub_ub = start_ub.to_vec();
     let mut fixed_cnt = 0usize;
     let mut int_cnt = 0usize;
 
@@ -375,11 +391,11 @@ pub fn try_rins_dive(
         let orig_j = map.reduced_to_orig[j];
         let inc_val = inc_orig_sol[orig_j].round();
         if (lp_primal[j] - inc_val).abs() <= 1e-4
-            && inc_val >= sub_lp.col_lb[j] - 1e-9
-            && inc_val <= sub_lp.col_ub[j] + 1e-9
+            && inc_val >= sub_lb[j] - 1e-9
+            && inc_val <= sub_ub[j] + 1e-9
         {
-            sub_lp.col_lb[j] = inc_val;
-            sub_lp.col_ub[j] = inc_val;
+            sub_lb[j] = inc_val;
+            sub_ub[j] = inc_val;
             fixed_cnt += 1;
         }
     }
@@ -395,7 +411,7 @@ pub fn try_rins_dive(
         seed,
         ..LpConfig::default()
     };
-    let sol = solve_lp_with_basis(&sub_lp, start_basis, &cfg);
+    let sol = lp_solver.solve_with_bounds(&sub_lb, &sub_ub, Some(start_basis), &cfg);
     *lp_iters_used += sol.iters;
     if sol.status != LpStatus::Optimal {
         return None;
@@ -405,7 +421,10 @@ pub fn try_rins_dive(
         orig_problem,
         reduced,
         map,
-        &sub_lp,
+        base_lp,
+        lp_solver,
+        &sub_lb,
+        &sub_ub,
         &sol.primal,
         &sol.basis,
         down_locks,
@@ -429,6 +448,7 @@ pub fn polish_binary_incumbent(
     reduced: &MipProblem,
     map: &PresolveMap,
     lean_lp: &LpProblem,
+    lean_solver: &mut DualSimplexSolver,
     inc_orig_sol: &[f64],
     time_budget_s: f64,
     seed: u64,
@@ -440,7 +460,8 @@ pub fn polish_binary_incumbent(
     }
 
     let n = reduced.num_vars();
-    let mut polish_lp = lean_lp.clone();
+    let mut polish_lb = lean_lp.col_lb.clone();
+    let mut polish_ub = lean_lp.col_ub.clone();
     let mut int_cols: Vec<usize> = Vec::new();
 
     for j in 0..n {
@@ -449,8 +470,8 @@ pub fn polish_binary_incumbent(
         }
         let orig_j = map.reduced_to_orig[j];
         let val = inc_orig_sol[orig_j].round();
-        polish_lp.col_lb[j] = val;
-        polish_lp.col_ub[j] = val;
+        polish_lb[j] = val;
+        polish_ub[j] = val;
         int_cols.push(j);
     }
 
@@ -465,7 +486,7 @@ pub fn polish_binary_incumbent(
         seed,
         ..LpConfig::default()
     };
-    let base_sol = crate::lp::solve_lp(&polish_lp, &base_cfg);
+    let base_sol = lean_solver.solve_with_bounds(&polish_lb, &polish_ub, None, &base_cfg);
     *lp_iters_used += base_sol.iters;
     if base_sol.status != LpStatus::Optimal {
         return None;
@@ -503,7 +524,7 @@ pub fn polish_binary_incumbent(
         }
         let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
         for &j in &int_cols {
-            let val = polish_lp.col_lb[j];
+            let val = polish_lb[j];
             let rc = cur_rc[j];
             let c = lean_lp.obj[j];
             if val - 1.0 >= lean_lp.col_lb[j] - 1e-9 {
@@ -530,9 +551,9 @@ pub fn polish_binary_incumbent(
             if t0.elapsed().as_secs_f64() >= time_budget_s {
                 break;
             }
-            let old_val = polish_lp.col_lb[j];
-            polish_lp.col_lb[j] = alt_val;
-            polish_lp.col_ub[j] = alt_val;
+            let old_val = polish_lb[j];
+            polish_lb[j] = alt_val;
+            polish_ub[j] = alt_val;
 
             let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.002);
             let cfg = LpConfig {
@@ -542,7 +563,7 @@ pub fn polish_binary_incumbent(
                 dual_obj_cutoff: Some(best_min_obj - 1e-6),
                 ..LpConfig::default()
             };
-            let sol = solve_lp_with_basis(&polish_lp, &cur_basis, &cfg);
+            let sol = lean_solver.solve_with_bounds(&polish_lb, &polish_ub, Some(&cur_basis), &cfg);
             *lp_iters_used += sol.iters;
 
             if sol.status == LpStatus::Optimal {
@@ -562,8 +583,8 @@ pub fn polish_binary_incumbent(
                     }
                 }
             }
-            polish_lp.col_lb[j] = old_val;
-            polish_lp.col_ub[j] = old_val;
+            polish_lb[j] = old_val;
+            polish_ub[j] = old_val;
         }
 
         if !improved_in_pass {

@@ -71,12 +71,14 @@ pub struct BasisFactor {
     etas: Vec<EtaVector>,
     eta_nnz: usize,
 
-    // Reusable scratch buffers for sparse solves.
+    // Reusable scratch buffers for sparse solves (zero per-pivot heap allocations).
     work: Vec<f64>,
     mark: Vec<u32>,
     stamp: u32,
     dfs_stack: Vec<(usize, usize)>,
     order: Vec<usize>,
+    seeds_buf: Vec<(usize, f64)>,
+    dense_buf: Vec<f64>,
 }
 
 /// Sparse vector represented as parallel `(indices, values)` or dense-backed index list.
@@ -140,6 +142,8 @@ impl BasisFactor {
             stamp: 1,
             dfs_stack: Vec::new(),
             order: Vec::new(),
+            seeds_buf: Vec::new(),
+            dense_buf: vec![0.0; dim],
         }
     }
 
@@ -186,6 +190,7 @@ impl BasisFactor {
         if self.work.len() != dim {
             self.work.resize(dim, 0.0);
             self.mark.resize(dim, 0);
+            self.dense_buf.resize(dim, 0.0);
         }
 
         if dim == 0 {
@@ -595,8 +600,9 @@ impl BasisFactor {
         }
 
         // Hyper-sparse threshold: if RHS is dense or etas are numerous, use dense solve.
-        if rhs_entries.len() * 8 >= m || self.etas.len() > 48 {
-            let mut buf = vec![0.0_f64; m];
+        if rhs_entries.len() * 8 >= m || self.etas.len() > 80 {
+            let mut buf = std::mem::take(&mut self.dense_buf);
+            buf.fill(0.0);
             for &(r, v) in rhs_entries {
                 buf[r] += v;
             }
@@ -606,6 +612,7 @@ impl BasisFactor {
                     out.push(i, v);
                 }
             }
+            self.dense_buf = buf;
             return;
         }
 
@@ -646,19 +653,20 @@ impl BasisFactor {
         }
 
         // Phase 2: U solve via Gilbert-Peierls reachability on U (CSC).
-        // Copy L nonzeros as seeds for U solve.
-        let mut seeds: Vec<(usize, f64)> = Vec::with_capacity(self.order.len());
+        // Copy L nonzeros as seeds for U solve using reusable buffer.
+        self.seeds_buf.clear();
         for &k in &self.order {
             let v = self.work[k];
             self.work[k] = 0.0;
             if v.abs() > DROP_TOL {
-                seeds.push((k, v));
+                self.seeds_buf.push((k, v));
             }
         }
 
         let stamp_u = self.next_stamp();
         self.order.clear();
-        for &(k, v) in &seeds {
+        for idx in 0..self.seeds_buf.len() {
+            let (k, v) = self.seeds_buf[idx];
             if self.mark[k] == stamp_u {
                 self.work[k] += v;
             } else {
@@ -704,18 +712,19 @@ impl BasisFactor {
         }
 
         // Scatter unpermuted values into `work` using a fresh stamp so eta updates are sparse.
-        let mut unperm: Vec<(usize, f64)> = Vec::with_capacity(self.order.len());
+        self.seeds_buf.clear();
         for &k in &self.order {
             let v = self.work[k];
             self.work[k] = 0.0;
             if v.abs() > DROP_TOL {
-                unperm.push((self.col_perm[k], v));
+                self.seeds_buf.push((self.col_perm[k], v));
             }
         }
 
         let stamp_e = self.next_stamp();
         self.order.clear();
-        for &(pos, v) in &unperm {
+        for idx in 0..self.seeds_buf.len() {
+            let (pos, v) = self.seeds_buf[idx];
             self.work[pos] = v;
             self.mark[pos] = stamp_e;
             self.order.push(pos);
@@ -813,51 +822,57 @@ impl BasisFactor {
             return;
         }
 
-        // Start with sparse vector e_{basis_pos} and apply eta^{-T} in reverse order.
-        let stamp_e = self.next_stamp();
-        self.order.clear();
-        self.work[basis_pos] = 1.0;
-        self.mark[basis_pos] = stamp_e;
-        self.order.push(basis_pos);
+        // Fast path when no etas exist: start directly with e_{col_inv[basis_pos]} in U^T space.
+        self.seeds_buf.clear();
+        if self.etas.is_empty() {
+            self.seeds_buf.push((self.col_inv[basis_pos], 1.0));
+        } else {
+            // Start with sparse vector e_{basis_pos} and apply eta^{-T} in reverse order.
+            let stamp_e = self.next_stamp();
+            self.order.clear();
+            self.work[basis_pos] = 1.0;
+            self.mark[basis_pos] = stamp_e;
+            self.order.push(basis_pos);
 
-        for eta in self.etas.iter().rev() {
-            let p = eta.pivot_pos;
-            let mut sum = if self.mark[p] == stamp_e {
-                self.work[p]
-            } else {
-                0.0
-            };
-            for &(row, val) in &eta.entries {
-                if self.mark[row] == stamp_e {
-                    sum -= val * self.work[row];
+            for eta in self.etas.iter().rev() {
+                let p = eta.pivot_pos;
+                let mut sum = if self.mark[p] == stamp_e {
+                    self.work[p]
+                } else {
+                    0.0
+                };
+                for &(row, val) in &eta.entries {
+                    if self.mark[row] == stamp_e {
+                        sum -= val * self.work[row];
+                    }
+                }
+                if sum != 0.0 {
+                    let new_val = sum / eta.pivot_val;
+                    if self.mark[p] != stamp_e {
+                        self.mark[p] = stamp_e;
+                        self.order.push(p);
+                    }
+                    self.work[p] = new_val;
+                } else if self.mark[p] == stamp_e {
+                    self.work[p] = 0.0;
                 }
             }
-            if sum != 0.0 {
-                let new_val = sum / eta.pivot_val;
-                if self.mark[p] != stamp_e {
-                    self.mark[p] = stamp_e;
-                    self.order.push(p);
-                }
-                self.work[p] = new_val;
-            } else if self.mark[p] == stamp_e {
-                self.work[p] = 0.0;
-            }
-        }
 
-        // Permute nonzeros into U^T space.
-        let mut u_seeds: Vec<(usize, f64)> = Vec::with_capacity(self.order.len());
-        for &pos in &self.order {
-            let v = self.work[pos];
-            self.work[pos] = 0.0;
-            if v.abs() > DROP_TOL {
-                u_seeds.push((self.col_inv[pos], v));
+            // Permute nonzeros into U^T space.
+            for &pos in &self.order {
+                let v = self.work[pos];
+                self.work[pos] = 0.0;
+                if v.abs() > DROP_TOL {
+                    self.seeds_buf.push((self.col_inv[pos], v));
+                }
             }
         }
 
         // Phase 1: U^T solve via Gilbert-Peierls reachability on U rows.
         let stamp_u = self.next_stamp();
         self.order.clear();
-        for &(k, v) in &u_seeds {
+        for idx in 0..self.seeds_buf.len() {
+            let (k, v) = self.seeds_buf[idx];
             if self.mark[k] == stamp_u {
                 self.work[k] += v;
             } else {
@@ -890,20 +905,21 @@ impl BasisFactor {
             }
         }
 
-        // Extract nonzeros as seeds for L^T solve.
-        let mut l_seeds: Vec<(usize, f64)> = Vec::with_capacity(self.order.len());
+        // Extract nonzeros as seeds for L^T solve using reusable buffer.
+        self.seeds_buf.clear();
         for &k in &self.order {
             let v = self.work[k];
             self.work[k] = 0.0;
             if v.abs() > DROP_TOL {
-                l_seeds.push((k, v));
+                self.seeds_buf.push((k, v));
             }
         }
 
         // Phase 2: L^T solve via Gilbert-Peierls reachability on L rows.
         let stamp_l = self.next_stamp();
         self.order.clear();
-        for &(k, v) in &l_seeds {
+        for idx in 0..self.seeds_buf.len() {
+            let (k, v) = self.seeds_buf[idx];
             if self.mark[k] == stamp_l {
                 self.work[k] += v;
             } else {
