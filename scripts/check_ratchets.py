@@ -26,7 +26,7 @@ DEFAULT_MAX_PROD_LINES = 650
 # Per-file legacy ceilings: (max_prod_lines, max_too_many_waivers).
 # Ratchet strictly downward as monoliths are split.
 LEGACY_CEILINGS: dict[str, tuple[int, int]] = {
-    "crates/solver-core/src/cuts/mod.rs": (2750, 17),
+    "crates/solver-core/src/cuts/mod.rs": (2550, 17),
     "crates/solver-core/src/lp/dual_simplex.rs": (2300, 6),
     "crates/solver-core/src/lp/lu.rs": (1400, 7),
     "crates/solver-core/src/presolve/mod.rs": (2700, 16),

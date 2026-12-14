@@ -11,6 +11,7 @@ use solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
 use solver_core::paranoia::DebugSolution;
 use solver_core::solve::{SolveConfig, solve_mip};
 use solver_core::stats::SolveStatus;
+use solver_core::toggles::SolverToggles;
 use solver_mps::read_mps_file;
 use solver_verify::{CheckTolerances, check_solution, read_sol_file, write_sol_file};
 use std::fs::File;
@@ -48,6 +49,9 @@ struct SolveArgs {
     /// Optional deterministic LP simplex iteration limit.
     #[arg(long)]
     lp_iteration_limit: Option<u64>,
+    /// Comma-separated list of solver components to disable for A/B ablations.
+    #[arg(long)]
+    disable: Option<String>,
     /// Write primal solution in MIPLIB `.sol` format.
     #[arg(long)]
     sol_out: Option<PathBuf>,
@@ -144,6 +148,11 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         None => None,
     };
 
+    let toggles = match args.disable.as_deref() {
+        Some(csv) => SolverToggles::from_disable_csv(csv)?,
+        None => SolverToggles::default(),
+    };
+
     let config = SolveConfig {
         time_limit_s: args.time_limit,
         threads: args.threads.max(1),
@@ -153,6 +162,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         lp_iter_limit: args.lp_iteration_limit,
         debug_solution: debug_sol,
         verbose: !args.quiet,
+        toggles,
     };
 
     let mut output = solve_mip(&problem, &config);

@@ -6,13 +6,21 @@
 //! 2. Filtered for numerical conditioning (coefficient dynamic range, sparsity, efficacy, orthogonality).
 //! 3. Verified live against `DebugSolution` under `--features paranoia` before being added.
 
-use crate::budget::Budget;
+mod pool;
+
+use crate::budget::{Budget, Timer};
+use crate::cuts::pool::{
+    add_dense_entry, detect_integer_slack_rows, detect_vubs, eval_min_obj, finalize_and_filter_cut,
+    select_orthogonal_cuts, var_lb, var_ub,
+};
 use crate::index::ColIdx;
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{Basis, LpConfig, LpProblem, LpStatus, VarStatus, csr_to_csc, solve_lp_with_basis};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
+use crate::stats::SubsystemTelemetry;
+use crate::toggles::{Component, SolverToggles};
 
 const GMI_FRAC_MIN: f64 = 2e-3;
 const GMI_FRAC_MAX: f64 = 1.0 - 2e-3;
@@ -32,6 +40,7 @@ pub struct Cut {
     pub rhs: f64,
     pub efficacy: f64,
     pub norm: f64,
+    pub family: &'static str,
 }
 
 /// Configuration for the root cutting-plane loop.
@@ -43,6 +52,7 @@ pub struct CutConfig {
     pub time_budget_s: f64,
     pub seed: u64,
     pub budget: Budget,
+    pub toggles: SolverToggles,
 }
 
 impl Default for CutConfig {
@@ -54,16 +64,17 @@ impl Default for CutConfig {
             time_budget_s: 1.5,
             seed: 42,
             budget: Budget::wall_clock(1.5),
+            toggles: SolverToggles::default(),
         }
     }
 }
 
 /// Detected Variable Upper Bound `x_cont <= coeff * x_bin + const_ub` (`coeff > 0`, `x_bin` binary).
 #[derive(Debug, Clone, Copy)]
-struct VubInfo {
-    bin_col: usize,
-    coeff: f64,
-    const_ub: f64,
+pub(super) struct VubInfo {
+    pub(super) bin_col: usize,
+    pub(super) coeff: f64,
+    pub(super) const_ub: f64,
 }
 
 /// Runs multi-round root cutting planes (GMI + VUB-substituted c-MIR) on `lp`,
@@ -79,6 +90,7 @@ pub fn run_root_cut_loop(
     debug_sol: Option<&DebugSolution>,
     cut_cfg: &CutConfig,
     lp_iters: &mut u64,
+    telemetry: &mut SubsystemTelemetry,
 ) -> usize {
     let round_budget = cut_cfg.budget.sub_budget(cut_cfg.time_budget_s);
     let n = lp.num_cols;
@@ -157,87 +169,105 @@ pub fn run_root_cut_loop(
             }
         };
 
-        // 1. Separate VUB-substituted c-MIR cuts (single-row + Marchand-Wolsey multi-row aggregation).
-        let mark = pool.len();
-        separate_cmir_cuts(
-            lp,
-            &cur_primal,
-            &is_int,
-            &vubs,
-            orig_num_rows,
-            max_cut_nnz,
-            &mut pool,
-        );
-        check_pool_slice(&pool[mark..], "root_cut_cmir");
-
-        // 2. Separate Generalized Lifted Flow-Cover cuts on fixed-charge flow rows.
-        if pool.len() < 40 {
+        let mut run_family = |pool: &mut Vec<Cut>,
+                              comp: Component,
+                              label: &'static str,
+                              sep: &mut dyn FnMut(&mut Vec<Cut>)| {
+            if !cut_cfg.toggles.is_enabled(comp) {
+                return;
+            }
+            let t = Timer::start();
             let mark = pool.len();
-            separate_flow_cover_cuts(
+            sep(pool);
+            for c in &mut pool[mark..] {
+                c.family = comp.as_str();
+            }
+            check_pool_slice(&pool[mark..], label);
+            telemetry.record_cut_generated(
+                comp.as_str(),
+                (pool.len() - mark) as u64,
+                t.elapsed_s(),
+            );
+        };
+
+        run_family(&mut pool, Component::Cmir, "root_cut_cmir", &mut |p| {
+            separate_cmir_cuts(
                 lp,
                 &cur_primal,
                 &is_int,
                 &vubs,
                 orig_num_rows,
                 max_cut_nnz,
-                &mut pool,
+                p,
             );
-            check_pool_slice(&pool[mark..], "root_cut_flow_cover");
+        });
+        if pool.len() < 40 {
+            run_family(
+                &mut pool,
+                Component::FlowCover,
+                "root_cut_flow_cover",
+                &mut |p| {
+                    separate_flow_cover_cuts(
+                        lp,
+                        &cur_primal,
+                        &is_int,
+                        &vubs,
+                        orig_num_rows,
+                        max_cut_nnz,
+                        p,
+                    );
+                },
+            );
         }
-
-        // 3. Separate Binary Clique cuts from conflict/knapsack graph (first 2 rounds on medium models).
         if round < 2 && orig_num_rows <= 600 {
-            let mark = pool.len();
-            separate_clique_cuts(
-                lp,
-                &cur_primal,
-                &is_bin,
-                orig_num_rows,
-                max_cut_nnz,
-                &mut pool,
-            );
-            check_pool_slice(&pool[mark..], "root_cut_clique");
+            run_family(&mut pool, Component::Clique, "root_cut_clique", &mut |p| {
+                separate_clique_cuts(lp, &cur_primal, &is_bin, orig_num_rows, max_cut_nnz, p);
+            });
         }
-
-        // 4. Separate Lifted Minimal Knapsack Cover cuts on original rows.
-        let mark = pool.len();
-        separate_knapsack_cover_cuts(
-            lp,
-            &cur_primal,
-            &is_bin,
-            orig_num_rows,
-            max_cut_nnz,
+        run_family(
             &mut pool,
+            Component::KnapsackCover,
+            "root_cut_knapsack_cover",
+            &mut |p| {
+                separate_knapsack_cover_cuts(
+                    lp,
+                    &cur_primal,
+                    &is_bin,
+                    orig_num_rows,
+                    max_cut_nnz,
+                    p,
+                );
+            },
         );
-        check_pool_slice(&pool[mark..], "root_cut_knapsack_cover");
-
-        // 5. Separate Zero-Half ({0, 1/2}-CG) cuts on pure-integer rows (1-row, 2-row, and GF(2)).
-        let mark = pool.len();
-        separate_zero_half_cuts(
-            lp,
-            &cur_primal,
-            &is_int,
-            &row_is_int_slack,
-            orig_num_rows,
-            max_cut_nnz,
+        run_family(
             &mut pool,
+            Component::ZeroHalf,
+            "root_cut_zero_half",
+            &mut |p| {
+                separate_zero_half_cuts(
+                    lp,
+                    &cur_primal,
+                    &is_int,
+                    &row_is_int_slack,
+                    orig_num_rows,
+                    max_cut_nnz,
+                    p,
+                );
+            },
         );
-        check_pool_slice(&pool[mark..], "root_cut_zero_half");
-
-        // 6. Separate GMI cuts from optimal simplex tableau (skip if time is nearly up).
         if round_budget.elapsed_fraction(cut_cfg.time_budget_s) < 0.85 {
-            let mark = pool.len();
-            separate_gmi_cuts(
-                lp,
-                basis,
-                &cur_primal,
-                &is_int,
-                &row_is_int_slack,
-                orig_num_rows,
-                max_cut_nnz,
-                &mut pool,
-            );
-            check_pool_slice(&pool[mark..], "root_cut_gmi");
+            run_family(&mut pool, Component::Gmi, "root_cut_gmi", &mut |p| {
+                separate_gmi_cuts(
+                    lp,
+                    basis,
+                    &cur_primal,
+                    &is_int,
+                    &row_is_int_slack,
+                    orig_num_rows,
+                    max_cut_nnz,
+                    p,
+                );
+            });
         }
 
         if pool.is_empty() {
@@ -276,6 +306,7 @@ pub fn run_root_cut_loop(
         }
 
         // Append cuts to LP and extend warm-start basis (preserving dual feasibility!).
+        let families: Vec<&'static str> = selected.iter().map(|c| c.family).collect();
         let batch: Vec<(Vec<usize>, Vec<f64>, f64, f64)> = selected
             .into_iter()
             .map(|c| (c.cols, c.vals, f64::NEG_INFINITY, c.rhs))
@@ -283,6 +314,9 @@ pub fn run_root_cut_loop(
         let added = lp.add_rows_batch(&batch);
         if added == 0 {
             break;
+        }
+        for fam in families.into_iter().take(added) {
+            telemetry.record_cut_applied(fam);
         }
         basis.extend_for_new_rows(n, added);
         total_applied += added;
@@ -2496,248 +2530,6 @@ fn separate_zero_half_cuts(
     }
 }
 
-/// Safely drops tiny coefficients (relaxing RHS using variable bounds), normalizes the cut,
-/// checks conditioning, sparsity, and efficacy, and returns `Some(Cut)` if valid and useful.
-fn finalize_and_filter_cut(
-    lp: &LpProblem,
-    primal: &[f64],
-    indices: &[usize],
-    dense_vals: &[f64],
-    raw_rhs: f64,
-    max_cut_nnz: usize,
-) -> Option<Cut> {
-    if !raw_rhs.is_finite() {
-        return None;
-    }
-
-    let mut cols = Vec::with_capacity(indices.len());
-    let mut vals = Vec::with_capacity(indices.len());
-    let mut rhs = raw_rhs;
-    let mut max_abs = 0.0_f64;
-
-    for &c in indices {
-        let v = dense_vals[c];
-        if !v.is_finite() {
-            return None;
-        }
-        if v.abs() <= DROP_COEFF_TOL {
-            if v > 0.0 {
-                if lp.col_lb[c].is_finite() {
-                    rhs -= v * lp.col_lb[c];
-                } else {
-                    cols.push(c);
-                    vals.push(v);
-                    max_abs = max_abs.max(v.abs());
-                }
-            } else if v < 0.0 {
-                if lp.col_ub[c].is_finite() {
-                    rhs -= v * lp.col_ub[c];
-                } else {
-                    cols.push(c);
-                    vals.push(v);
-                    max_abs = max_abs.max(v.abs());
-                }
-            }
-            continue;
-        }
-        cols.push(c);
-        vals.push(v);
-        max_abs = max_abs.max(v.abs());
-    }
-
-    if cols.is_empty() || cols.len() > max_cut_nnz || max_abs <= 1e-12 || !rhs.is_finite() {
-        return None;
-    }
-
-    let inv_scale = 1.0 / max_abs;
-    rhs *= inv_scale;
-    let mut min_abs = f64::INFINITY;
-    let mut norm_sq = 0.0_f64;
-    let mut lhs_lp = 0.0_f64;
-
-    for (k, v) in vals.iter_mut().enumerate() {
-        *v *= inv_scale;
-        let a = v.abs();
-        min_abs = min_abs.min(a);
-        norm_sq += *v * *v;
-        lhs_lp += *v * primal[cols[k]];
-    }
-
-    if min_abs <= 0.0 || (1.0 / min_abs) > MAX_DYN_RANGE || rhs.abs() > 1e8 {
-        return None;
-    }
-
-    rhs += RHS_SAFETY_EPS * (1.0 + rhs.abs());
-
-    let norm = norm_sq.sqrt();
-    if norm <= 1e-12 {
-        return None;
-    }
-    let viol = lhs_lp - rhs;
-    let efficacy = viol / norm;
-    if efficacy < MIN_EFFICACY {
-        return None;
-    }
-
-    Some(Cut {
-        cols,
-        vals,
-        rhs,
-        efficacy,
-        norm,
-    })
-}
-
-/// Selects up to `limit` mutually orthogonal cuts in `O(selected * cut_nnz)` using `cos_work`.
-fn select_orthogonal_cuts(pool: &[Cut], limit: usize, cos_work: &mut [f64]) -> Vec<Cut> {
-    let mut selected: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
-    for cand in pool {
-        if selected.len() >= limit {
-            break;
-        }
-        // Scatter candidate into dense workspace.
-        for (&c, &v) in cand.cols.iter().zip(cand.vals.iter()) {
-            cos_work[c] = v;
-        }
-        let mut parallel = false;
-        for prev in &selected {
-            let mut dot = 0.0_f64;
-            for (&c, &v) in prev.cols.iter().zip(prev.vals.iter()) {
-                dot += cos_work[c] * v;
-            }
-            let cos = (dot / (cand.norm * prev.norm).max(1e-15)).abs();
-            if cos > MAX_COSINE_SIM {
-                parallel = true;
-                break;
-            }
-        }
-        // Zero only touched entries.
-        for &c in &cand.cols {
-            cos_work[c] = 0.0;
-        }
-        if !parallel {
-            selected.push(cand.clone());
-        }
-    }
-    selected
-}
-
-/// Detects rows whose slack `s_i = sum_j a_ij x_j` is guaranteed to be integer-valued.
-fn detect_integer_slack_rows(lp: &LpProblem, is_int: &[bool]) -> Vec<bool> {
-    let mut res = vec![false; lp.num_rows];
-    for (r, flag) in res.iter_mut().enumerate() {
-        let mut all_int = true;
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            let c = lp.row_cols[pos];
-            let a = lp.row_vals[pos];
-            if !is_int[c] || (a - a.round()).abs() > 1e-9 {
-                all_int = false;
-                break;
-            }
-        }
-        *flag = all_int;
-    }
-    res
-}
-
-/// Detects simple Variable Upper Bounds `y <= coeff * z + const_ub` (`coeff > 0`, `z` binary)
-/// from 2-variable `<=` or `>=` rows in `lp`.
-fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<VubInfo>> {
-    let mut vubs: Vec<Option<VubInfo>> = vec![None; lp.num_cols];
-
-    for r in 0..lp.num_rows {
-        let start = lp.row_starts[r];
-        let end = lp.row_starts[r + 1];
-        if end - start != 2 {
-            continue;
-        }
-        let c0 = lp.row_cols[start];
-        let a0 = lp.row_vals[start];
-        let c1 = lp.row_cols[start + 1];
-        let a1 = lp.row_vals[start + 1];
-
-        let mut try_pair = |cont: usize, a_cont: f64, bin: usize, a_bin: f64, rhs: f64| {
-            let bin_is_01 = matches!(
-                reduced.vars[bin].var_type,
-                VarType::Binary | VarType::Integer
-            ) && lp.col_lb[bin] >= -1e-9
-                && lp.col_ub[bin] <= 1.0 + 1e-9;
-            if reduced.vars[cont].var_type != VarType::Continuous || !bin_is_01 {
-                return;
-            }
-            if a_cont > 1e-9 && a_bin < -1e-9 {
-                let coeff = -a_bin / a_cont;
-                let const_ub = rhs / a_cont;
-                if coeff.is_finite() && coeff > 1e-9 && const_ub.abs() <= 1e9 {
-                    let replace = match vubs[cont] {
-                        None => true,
-                        Some(prev) => coeff < prev.coeff,
-                    };
-                    if replace {
-                        vubs[cont] = Some(VubInfo {
-                            bin_col: bin,
-                            coeff,
-                            const_ub,
-                        });
-                    }
-                }
-            }
-        };
-
-        if lp.row_rhs[r].is_finite() {
-            try_pair(c0, a0, c1, a1, lp.row_rhs[r]);
-            try_pair(c1, a1, c0, a0, lp.row_rhs[r]);
-        }
-        if lp.row_lhs[r].is_finite() {
-            try_pair(c0, -a0, c1, -a1, -lp.row_lhs[r]);
-            try_pair(c1, -a1, c0, -a0, -lp.row_lhs[r]);
-        }
-    }
-
-    vubs
-}
-
-fn add_dense_entry(
-    col: usize,
-    val: f64,
-    dense: &mut [f64],
-    mark: &mut [u32],
-    stamp: u32,
-    idx: &mut Vec<usize>,
-) {
-    if mark[col] == stamp {
-        dense[col] += val;
-    } else {
-        mark[col] = stamp;
-        dense[col] = val;
-        idx.push(col);
-    }
-}
-
-fn var_lb(lp: &LpProblem, v: usize) -> f64 {
-    if v < lp.num_cols {
-        lp.col_lb[v]
-    } else {
-        lp.row_lhs[v - lp.num_cols]
-    }
-}
-
-fn var_ub(lp: &LpProblem, v: usize) -> f64 {
-    if v < lp.num_cols {
-        lp.col_ub[v]
-    } else {
-        lp.row_rhs[v - lp.num_cols]
-    }
-}
-
-fn eval_min_obj(lp: &LpProblem, primal: &[f64]) -> f64 {
-    let mut sum = lp.min_obj_offset;
-    for (&c, &x) in lp.obj.iter().zip(primal.iter()) {
-        sum += c * x;
-    }
-    sum
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3000,6 +2792,7 @@ mod tests {
 
         let mut basis = sol0.basis;
         let mut iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
         let added = run_root_cut_loop(
             &pre.reduced,
             &pre.map,
@@ -3009,8 +2802,17 @@ mod tests {
             Some(&dbg),
             &CutConfig::default(),
             &mut iters,
+            &mut telemetry,
         );
         assert!(added >= 1);
+        assert!(
+            telemetry
+                .cuts_by_family
+                .values()
+                .map(|s| s.applied)
+                .sum::<u64>()
+                >= 1
+        );
 
         let sol1 = solve_lp_with_basis(&lp, &basis, &LpConfig::default());
         assert_eq!(sol1.status, LpStatus::Optimal);
@@ -3114,6 +2916,7 @@ mod tests {
 
         let mut basis = sol0.basis;
         let mut iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
         let added = run_root_cut_loop(
             &pre.reduced,
             &pre.map,
@@ -3123,8 +2926,17 @@ mod tests {
             Some(&dbg),
             &CutConfig::default(),
             &mut iters,
+            &mut telemetry,
         );
         assert!(added >= 1);
+        assert!(
+            telemetry
+                .cuts_by_family
+                .values()
+                .map(|s| s.applied)
+                .sum::<u64>()
+                >= 1
+        );
 
         let sol1 = solve_lp_with_basis(&lp, &basis, &LpConfig::default());
         assert_eq!(sol1.status, LpStatus::Optimal);

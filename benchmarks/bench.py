@@ -83,7 +83,9 @@ class RunResult:
     presolve_s: float | None = None
     root_lp_s: float | None = None
     cuts_s: float | None = None
+    heuristics_s: float | None = None
     search_s: float | None = None
+    primal_dual_integral: float | None = None
 
 
 def parse_solu(path: Path) -> dict[str, SoluEntry]:
@@ -329,7 +331,9 @@ def run_rust_solver(mps: Path, time_limit: float, seed: int, workdir: Path) -> t
             "presolve_s": phases.get("presolve_s"),
             "root_lp_s": phases.get("root_lp_s"),
             "cuts_s": phases.get("cuts_s"),
+            "heuristics_s": phases.get("heuristics_s"),
             "search_s": phases.get("search_s"),
+            "primal_dual_integral": data.get("primal_dual_integral"),
             "error": None,
         },
         sol_path if sol_path.exists() else None,
@@ -985,7 +989,9 @@ def eval_one(
             presolve_s=res.get("presolve_s"),
             root_lp_s=res.get("root_lp_s"),
             cuts_s=res.get("cuts_s"),
+            heuristics_s=res.get("heuristics_s"),
             search_s=res.get("search_s"),
+            primal_dual_integral=res.get("primal_dual_integral"),
         )
 
 
@@ -1115,7 +1121,9 @@ def run_benchmark(
                 "presolve_s",
                 "root_lp_s",
                 "cuts_s",
+                "heuristics_s",
                 "search_s",
+                "primal_dual_integral",
                 "check_ok",
                 "solchecker_ok",
                 "solu_ok",
@@ -1164,6 +1172,65 @@ def run_benchmark(
         return 1
 
     print(f"\nSaved detailed results -> {csv_out.relative_to(ROOT)}")
+
+    # Append compact run summary to persistent experiment ledger (`experiments.jsonl`).
+    git_rev = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    ledger_path = BENCH_DIR / "results" / "experiments.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as lf:
+        for sname in solvers:
+            srows = [r for r in all_results if r.solver == sname]
+            if not srows:
+                continue
+            ok_solved = sum(
+                1
+                for r in srows
+                if r.check_ok
+                and (r.solchecker_ok is not False)
+                and r.solu_ok
+                and not r.errors
+                and r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED")
+            )
+            fails = sum(
+                1
+                for r in srows
+                if (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or bool(r.errors)
+            )
+            times = [
+                min(r.wall_time_s, time_limit)
+                if r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") and r.check_ok and r.solu_ok
+                else time_limit
+                for r in srows
+            ]
+            gaps = [
+                r.gap_pct
+                for r in srows
+                if r.status not in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") and r.gap_pct is not None
+            ]
+            pdis = [r.primal_dual_integral for r in srows if r.primal_dual_integral is not None]
+            entry = {
+                "timestamp": ts,
+                "git_commit": git_rev,
+                "tier": tier,
+                "solver": sname,
+                "version": solver_version(sname),
+                "time_limit_s": time_limit,
+                "seed": seed,
+                "instances": len(srows),
+                "solved": ok_solved,
+                "failures": fails,
+                "sgm_time_s": round(shifted_geom_mean(times, shift=10.0), 4),
+                "mean_unsolved_gap_pct": round(sum(gaps) / len(gaps), 3) if gaps else None,
+                "mean_pdi": round(sum(pdis) / len(pdis), 4) if pdis else None,
+                "csv": str(csv_out.relative_to(ROOT)),
+            }
+            lf.write(json.dumps(entry) + "\n")
     return 0
 
 

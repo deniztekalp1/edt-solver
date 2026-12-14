@@ -12,6 +12,7 @@ use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use crate::toggles::{Component, SolverToggles};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const BOUND_TOL: f64 = 1e-9;
@@ -146,16 +147,32 @@ pub struct PresolveOutput {
 /// Runs sound presolve reductions on `problem`.
 #[must_use]
 pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> PresolveOutput {
-    presolve_mip_with_budget(problem, debug_sol, Budget::unbounded())
+    presolve_mip_with_options(
+        problem,
+        debug_sol,
+        Budget::unbounded(),
+        &SolverToggles::default(),
+    )
 }
 
 /// Runs sound presolve reductions on `problem`, stopping cleanly if `budget` expires.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn presolve_mip_with_budget(
     problem: &MipProblem,
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
+) -> PresolveOutput {
+    presolve_mip_with_options(problem, debug_sol, budget, &SolverToggles::default())
+}
+
+/// Runs sound presolve reductions on `problem` respecting `budget` and component `toggles`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn presolve_mip_with_options(
+    problem: &MipProblem,
+    debug_sol: Option<&DebugSolution>,
+    budget: Budget,
+    toggles: &SolverToggles,
 ) -> PresolveOutput {
     let past_deadline = || budget.is_time_exceeded();
     let n = problem.num_vars();
@@ -457,7 +474,8 @@ pub fn presolve_mip_with_budget(
         }
 
         // Pass E1: Exact 2-variable equality substitution (`a_1 x_1 + a_2 x_2 = b`).
-        if (round == 0 || !changed) && !past_deadline() {
+        if toggles.is_enabled(Component::TwoVarSub) && (round == 0 || !changed) && !past_deadline()
+        {
             match substitute_two_var_equalities(
                 problem,
                 &mut active_rows,
@@ -481,7 +499,8 @@ pub fn presolve_mip_with_budget(
         }
 
         // Pass E2: Fold singleton continuous / exact-integer slack columns in equality rows into row bounds.
-        if (round == 0 || !changed)
+        if toggles.is_enabled(Component::SingletonCol)
+            && (round == 0 || !changed)
             && !past_deadline()
             && eliminate_singleton_eq_cols(
                 problem,
@@ -505,7 +524,8 @@ pub fn presolve_mip_with_budget(
         }
 
         // Pass E3: Implied-free continuous column aggregation in small equality rows (bounded fill-in).
-        if (round == 0 || !changed)
+        if toggles.is_enabled(Component::ImpliedFree)
+            && (round == 0 || !changed)
             && !past_deadline()
             && substitute_implied_free_cols(
                 problem,
@@ -529,7 +549,7 @@ pub fn presolve_mip_with_budget(
         }
 
         // Pass F: Unbounded GF(2) XOR/Parity Gauss-Jordan RREF over integer equality rows.
-        if !changed && !gf2_done && !past_deadline() {
+        if toggles.is_enabled(Component::Gf2) && !changed && !gf2_done && !past_deadline() {
             gf2_done = true;
             match run_gf2_parity_presolve(
                 problem,
@@ -551,7 +571,7 @@ pub fn presolve_mip_with_budget(
         }
 
         // Pass G: Budgeted deterministic binary probing once cheaper passes converge.
-        if !changed && !probing_done && !past_deadline() {
+        if toggles.is_enabled(Component::Probing) && !changed && !probing_done && !past_deadline() {
             probing_done = true;
             match run_binary_probing(
                 problem,
