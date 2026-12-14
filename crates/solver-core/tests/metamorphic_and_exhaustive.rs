@@ -215,6 +215,7 @@ fn exhaustive_enumeration_matches_solver_on_random_binary_mips() {
                 seed: 42 + case as u64,
                 debug_solution: debug_sol,
                 verbose: false,
+                ..SolveConfig::default()
             },
         );
 
@@ -431,6 +432,7 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             seed: 42,
             debug_solution: None,
             verbose: false,
+            ..SolveConfig::default()
         },
     );
     assert_eq!(base_out.stats.status, SolveStatus::Optimal);
@@ -671,6 +673,7 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             seed: 42,
             debug_solution: Some(DebugSolution::new(base_vals, 1e-5)),
             verbose: false,
+            ..SolveConfig::default()
         },
     );
     assert_eq!(par_out.stats.status, SolveStatus::Optimal);
@@ -681,4 +684,52 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             "parallel_2t: {obj} vs {base_obj}"
         );
     }
+}
+
+#[test]
+fn deterministic_work_budget_ignores_wall_clock_time_limit() {
+    let prob = build_multi_node_base_mip();
+
+    // Even with `time_limit_s = 0.0`, deterministic mode ignores wall-clock time and
+    // stops cleanly at the exact same deterministic node/iteration trace as `time_limit_s = 60.0`.
+    let run = |time_limit_s: f64, node_limit: Option<u64>, lp_iter_limit: Option<u64>| {
+        solve_mip(
+            &prob,
+            &SolveConfig {
+                time_limit_s,
+                threads: 1,
+                seed: 42,
+                deterministic: true,
+                node_limit,
+                lp_iter_limit,
+                debug_solution: None,
+                verbose: false,
+            },
+        )
+    };
+
+    let a = run(0.0, Some(3), None);
+    let b = run(60.0, Some(3), None);
+    assert_eq!(a.stats.status, b.stats.status);
+    assert_eq!(a.stats.nodes, b.stats.nodes);
+    assert_eq!(a.stats.lp_iters, b.stats.lp_iters);
+    assert_eq!(a.stats.cuts_applied, b.stats.cuts_applied);
+    assert_eq!(
+        a.stats.dual_bound.map(f64::to_bits),
+        b.stats.dual_bound.map(f64::to_bits)
+    );
+    assert_eq!(
+        a.stats.primal_bound.map(f64::to_bits),
+        b.stats.primal_bound.map(f64::to_bits)
+    );
+
+    let it_a = run(0.0, None, Some(25));
+    let it_b = run(60.0, None, Some(25));
+    assert_eq!(it_a.stats.status, it_b.stats.status);
+    assert_eq!(it_a.stats.nodes, it_b.stats.nodes);
+    assert_eq!(it_a.stats.lp_iters, it_b.stats.lp_iters);
+    assert_eq!(
+        it_a.stats.dual_bound.map(f64::to_bits),
+        it_b.stats.dual_bound.map(f64::to_bits)
+    );
 }

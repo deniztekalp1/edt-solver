@@ -6,13 +6,13 @@
 //! 2. Filtered for numerical conditioning (coefficient dynamic range, sparsity, efficacy, orthogonality).
 //! 3. Verified live against `DebugSolution` under `--features paranoia` before being added.
 
+use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{Basis, LpConfig, LpProblem, LpStatus, VarStatus, csr_to_csc, solve_lp_with_basis};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
-use std::time::Instant;
 
 const GMI_FRAC_MIN: f64 = 2e-3;
 const GMI_FRAC_MAX: f64 = 1.0 - 2e-3;
@@ -42,6 +42,7 @@ pub struct CutConfig {
     pub max_active_cuts: usize,
     pub time_budget_s: f64,
     pub seed: u64,
+    pub budget: Budget,
 }
 
 impl Default for CutConfig {
@@ -52,6 +53,7 @@ impl Default for CutConfig {
             max_active_cuts: 300,
             time_budget_s: 1.5,
             seed: 42,
+            budget: Budget::wall_clock(1.5),
         }
     }
 }
@@ -78,7 +80,7 @@ pub fn run_root_cut_loop(
     cut_cfg: &CutConfig,
     lp_iters: &mut u64,
 ) -> usize {
-    let t0 = Instant::now();
+    let round_budget = cut_cfg.budget.sub_budget(cut_cfg.time_budget_s);
     let n = lp.num_cols;
     // Identify the true count of original presolved rows (before any prior cut passes).
     let orig_num_rows = lp
@@ -129,8 +131,7 @@ pub fn run_root_cut_loop(
     let mut cos_work = vec![0.0_f64; n];
 
     for round in 0..cut_cfg.max_rounds {
-        let elapsed = t0.elapsed().as_secs_f64();
-        if elapsed >= cut_cfg.time_budget_s {
+        if round_budget.is_time_exceeded() || round_budget.lp_iters_exceeded(*lp_iters) {
             break;
         }
 
@@ -224,7 +225,7 @@ pub fn run_root_cut_loop(
         check_pool_slice(&pool[mark..], "root_cut_zero_half");
 
         // 6. Separate GMI cuts from optimal simplex tableau (skip if time is nearly up).
-        if t0.elapsed().as_secs_f64() < cut_cfg.time_budget_s * 0.85 {
+        if round_budget.elapsed_fraction(cut_cfg.time_budget_s) < 0.85 {
             let mark = pool.len();
             separate_gmi_cuts(
                 lp,
@@ -287,10 +288,13 @@ pub fn run_root_cut_loop(
         total_applied += added;
 
         // Re-solve LP warm-started from the extended dual-feasible basis.
-        let rem = (cut_cfg.time_budget_s - t0.elapsed().as_secs_f64()).max(0.01);
+        let max_lp_iters = round_budget.remaining_lp_iters(*lp_iters, 15_000) as u64;
+        if max_lp_iters == 0 {
+            break;
+        }
         let lp_cfg = LpConfig {
-            max_iters: 15_000,
-            time_limit_s: rem,
+            max_iters: max_lp_iters,
+            time_limit_s: round_budget.lp_time_limit_s(cut_cfg.time_budget_s),
             seed: cut_cfg.seed.wrapping_add(round as u64),
             ..LpConfig::default()
         };

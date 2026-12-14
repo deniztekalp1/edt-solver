@@ -1,13 +1,14 @@
 //! Top-level MILP solver orchestrator connecting presolve, LP relaxation, cuts, and B&B search.
 
+use crate::budget::{Budget, Timer};
 use crate::cuts::{CutConfig, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
-use crate::presolve::{PresolveStatus, presolve_mip_with_deadline};
+use crate::presolve::{PresolveStatus, presolve_mip_with_budget};
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::{SearchConfig, run_branch_and_bound};
 use crate::stats::{PhaseTimings, SolveStats, SolveStatus, TraceEvent};
-use std::time::{Duration, Instant};
+use crate::types::VerifiedOutcome;
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
@@ -15,6 +16,12 @@ pub struct SolveConfig {
     pub time_limit_s: f64,
     pub threads: usize,
     pub seed: u64,
+    /// When `true`, wall-clock checks are disabled so runs depend strictly on work limits.
+    pub deterministic: bool,
+    /// Optional deterministic B&B node cap.
+    pub node_limit: Option<u64>,
+    /// Optional deterministic LP simplex iteration cap.
+    pub lp_iter_limit: Option<u64>,
     pub debug_solution: Option<DebugSolution>,
     pub verbose: bool,
 }
@@ -25,6 +32,9 @@ impl Default for SolveConfig {
             time_limit_s: 60.0,
             threads: 1,
             seed: 42,
+            deterministic: false,
+            node_limit: None,
+            lp_iter_limit: None,
             debug_solution: None,
             verbose: false,
         }
@@ -46,11 +56,23 @@ pub struct SolveOutput {
     pub trace: Vec<TraceEvent>,
 }
 
+struct FinishMetrics {
+    nodes: u64,
+    lp_iters: u64,
+    cuts_applied: u64,
+    phases: PhaseTimings,
+}
+
 /// Runs the MIP solver on `problem` with `config`.
-#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
-    let start = Instant::now();
+    let solve_timer = Timer::start();
+    let budget = Budget::from_config(
+        config.deterministic,
+        config.time_limit_s,
+        config.node_limit,
+        config.lp_iter_limit,
+    );
     let mut trace = vec![TraceEvent::Start {
         instance: problem.name.clone(),
         num_vars: problem.num_vars(),
@@ -58,89 +80,28 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         seed: config.seed,
     }];
 
-    // Stage 1: Sound presolve reductions (checked live by --features paranoia), respecting time limit.
-    let presolve_t0 = Instant::now();
-    let presolve_deadline =
-        start + Duration::from_secs_f64((config.time_limit_s * 0.45).clamp(0.2, 15.0));
-    let pre = presolve_mip_with_deadline(
+    // Stage 1: Sound presolve reductions (checked live by --features paranoia), respecting budget.
+    let presolve_timer = Timer::start();
+    let presolve_cap = (config.time_limit_s * 0.45).clamp(0.2, 15.0);
+    let pre = presolve_mip_with_budget(
         problem,
         config.debug_solution.as_ref(),
-        Some(presolve_deadline),
+        budget.sub_budget(presolve_cap),
     );
-    let presolve_s = presolve_t0.elapsed().as_secs_f64();
+    let presolve_s = presolve_timer.elapsed_s();
 
-    match pre.status {
-        PresolveStatus::Infeasible => {
-            return finish_output(
-                problem,
-                config,
-                SolveStatus::Infeasible,
-                None,
-                None,
-                None,
-                0,
-                0,
-                0,
-                PhaseTimings {
-                    presolve_s,
-                    ..PhaseTimings::default()
-                },
-                start,
-                trace,
-            );
-        }
-        PresolveStatus::Solved => {
-            if let Some(vals) = pre.fixed_solution {
-                let obj = problem.eval_obj(&vals);
-                trace.push(TraceEvent::Incumbent {
-                    node: NodeId(0),
-                    primal_bound: obj,
-                    elapsed_s: start.elapsed().as_secs_f64(),
-                });
-                return finish_output(
-                    problem,
-                    config,
-                    SolveStatus::Optimal,
-                    Some(obj),
-                    Some(obj),
-                    Some(Solution {
-                        obj_value: obj,
-                        values: vals,
-                    }),
-                    0,
-                    0,
-                    0,
-                    PhaseTimings {
-                        presolve_s,
-                        ..PhaseTimings::default()
-                    },
-                    start,
-                    trace,
-                );
-            }
-        }
-        PresolveStatus::Reduced => {}
-    }
-
-    // If time limit is already exhausted (e.g., huge MPS file), return cleanly with box dual bound.
-    if start.elapsed().as_secs_f64() >= config.time_limit_s {
-        return finish_output(
-            problem,
-            config,
-            SolveStatus::TimeLimit,
-            None,
-            compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub),
-            None,
-            0,
-            0,
-            0,
-            PhaseTimings {
+    if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
+    {
+        let zero_metrics = FinishMetrics {
+            nodes: 0,
+            lp_iters: 0,
+            cuts_applied: 0,
+            phases: PhaseTimings {
                 presolve_s,
                 ..PhaseTimings::default()
             },
-            start,
-            trace,
-        );
+        };
+        return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
     }
 
     // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex.
@@ -151,16 +112,18 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         verbose: config.verbose,
         enable_strong_branching: true,
         enable_heuristics: true,
-        max_nodes: None,
+        max_nodes: config.node_limit,
         allow_submip: true,
     };
 
+    let cut_time_budget_s = (config.time_limit_s * 0.28).clamp(0.1, 2.0);
     let cut_cfg = CutConfig {
         max_rounds: 24,
         max_cuts_per_round: 60,
         max_active_cuts: 450,
-        time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
+        time_budget_s: cut_time_budget_s,
         seed: config.seed,
+        budget,
     };
     let mut hook = |reduced: &MipProblem,
                     map: &crate::presolve::PresolveMap,
@@ -168,8 +131,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
                     basis: &mut crate::lp::Basis,
                     primal: &[f64],
                     dbg: Option<&DebugSolution>,
-                    lp_iters: &mut u64|
-     -> usize {
+                    lp_iters: &mut u64| {
         run_root_cut_loop(reduced, map, lp, basis, primal, dbg, &cut_cfg, lp_iters)
     };
 
@@ -180,41 +142,83 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         &pre.binary_conflicts,
         &search_cfg,
         config.debug_solution.as_ref(),
-        start,
+        budget,
         trace,
         Some(&mut hook),
     );
 
-    // Fallback box dual bound if search timed out before LP finished.
     let dual_bound = out
         .dual_bound
         .or_else(|| compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub));
-
-    let solution = out.solution.map(|values| {
-        let obj_value = problem.eval_obj(&values);
-        Solution { obj_value, values }
+    let solution = out.solution.map(|values| Solution {
+        obj_value: problem.eval_obj(&values),
+        values,
     });
-
-    finish_output(
-        problem,
-        config,
+    let outcome = VerifiedOutcome::new(
+        problem.obj_sense,
         out.status,
         out.primal_bound,
         dual_bound,
         solution,
-        out.nodes,
-        out.lp_iters,
-        out.cuts_applied,
-        PhaseTimings {
+    );
+    let metrics = FinishMetrics {
+        nodes: out.nodes,
+        lp_iters: out.lp_iters,
+        cuts_applied: out.cuts_applied,
+        phases: PhaseTimings {
             parse_s: 0.0,
             presolve_s,
             root_lp_s: out.root_lp_s,
             cuts_s: out.cuts_s,
             search_s: out.search_s,
         },
-        start,
-        out.trace,
-    )
+    };
+    finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
+}
+
+fn resolve_presolve_outcome(
+    problem: &MipProblem,
+    pre: &crate::presolve::PresolveOutput,
+    budget: Budget,
+    solve_timer: Timer,
+    trace: &mut Vec<TraceEvent>,
+) -> Option<VerifiedOutcome> {
+    match pre.status {
+        PresolveStatus::Infeasible => Some(VerifiedOutcome::new(
+            problem.obj_sense,
+            SolveStatus::Infeasible,
+            None,
+            None,
+            None,
+        )),
+        PresolveStatus::Solved => pre.fixed_solution.as_ref().map(|vals| {
+            let obj = problem.eval_obj(vals);
+            trace.push(TraceEvent::Incumbent {
+                node: NodeId(0),
+                primal_bound: obj,
+                elapsed_s: solve_timer.elapsed_s(),
+            });
+            VerifiedOutcome::new(
+                problem.obj_sense,
+                SolveStatus::Optimal,
+                Some(obj),
+                Some(obj),
+                Some(Solution {
+                    obj_value: obj,
+                    values: vals.clone(),
+                }),
+            )
+        }),
+        PresolveStatus::Reduced => budget.is_time_exceeded().then(|| {
+            VerifiedOutcome::new(
+                problem.obj_sense,
+                SolveStatus::TimeLimit,
+                None,
+                compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub),
+                None,
+            )
+        }),
+    }
 }
 
 fn compute_box_dual_bound(problem: &MipProblem, lb: &[f64], ub: &[f64]) -> Option<f64> {
@@ -248,22 +252,19 @@ fn compute_box_dual_bound(problem: &MipProblem, lb: &[f64], ub: &[f64]) -> Optio
     Some(bound)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_output(
     problem: &MipProblem,
     config: &SolveConfig,
-    status: SolveStatus,
-    primal_bound: Option<f64>,
-    dual_bound: Option<f64>,
-    solution: Option<Solution>,
-    nodes: u64,
-    lp_iters: u64,
-    cuts_applied: u64,
-    phases: PhaseTimings,
-    start: Instant,
+    outcome: VerifiedOutcome,
+    metrics: FinishMetrics,
+    timer: Timer,
     mut trace: Vec<TraceEvent>,
 ) -> SolveOutput {
-    let elapsed = start.elapsed().as_secs_f64();
+    let elapsed = timer.elapsed_s();
+    let status = outcome.status();
+    let primal_bound = outcome.primal_bound();
+    let dual_bound = outcome.dual_bound();
+    let solution = outcome.into_solution();
     let gap_pct = match (primal_bound, dual_bound) {
         (Some(p), Some(d)) => {
             let denom = p.abs().max(d.abs()).max(1e-10);
@@ -288,13 +289,13 @@ fn finish_output(
             primal_bound,
             dual_bound,
             gap_pct,
-            nodes,
-            lp_iters,
-            cuts_applied,
+            nodes: metrics.nodes,
+            lp_iters: metrics.lp_iters,
+            cuts_applied: metrics.cuts_applied,
             wall_time_s: elapsed,
             seed: config.seed,
             threads: config.threads,
-            phases,
+            phases: metrics.phases,
         },
         solution,
         trace,

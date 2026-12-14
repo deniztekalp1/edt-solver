@@ -1,5 +1,6 @@
 //! Core data structures, strongly-typed indices, telemetry types, and the solver entrypoint.
 
+pub mod budget;
 pub mod cuts;
 pub mod index;
 pub mod lp;
@@ -9,9 +10,12 @@ pub mod problem;
 pub mod search;
 pub mod solve;
 pub mod stats;
+pub mod types;
 
+pub use budget::{Budget, Timer};
 pub use index::{ColIdx, NodeId, RowIdx};
 pub use paranoia::DebugSolution;
 pub use problem::{MipProblem, ObjSense, ProblemStats, RowSense, VarType};
 pub use solve::{Solution, SolveConfig, SolveOutput, solve_mip};
 pub use stats::{PhaseTimings, SolveStats, SolveStatus, TraceEvent};
+pub use types::{ExactLpDual, MinObj, MipDualBound, OrigObj, VerifiedOutcome};
