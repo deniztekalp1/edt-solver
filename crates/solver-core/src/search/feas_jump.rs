@@ -121,7 +121,7 @@ pub fn try_feasibility_jump(
         };
 
         while work_ops < restart_budget {
-            if step.is_multiple_of(64) && Instant::now() >= cfg.deadline {
+            if step.is_multiple_of(16) && Instant::now() >= cfg.deadline {
                 break;
             }
             step += 1;
@@ -133,7 +133,25 @@ pub fn try_feasibility_jump(
 
             if state.viol_rows.is_empty() {
                 // Feasible in reduced space! Polish greedily, unmap, and verify on original problem.
-                state.greedy_objective_polish(lp, &is_int, &mut work_ops);
+                state.greedy_objective_polish(
+                    lp,
+                    &is_int,
+                    &mut work_ops,
+                    restart_budget,
+                    cfg.deadline,
+                );
+                work_ops += (lp.row_vals.len() as u64).max(1);
+                if Instant::now() >= cfg.deadline {
+                    // Still verify once before exiting so we never discard a feasible solution.
+                    if let Some((orig_obj, min_obj, orig_sol)) =
+                        verify_and_eval(orig_problem, reduced, map, lp, &state.x, best_min_obj)
+                    {
+                        best_min_obj = Some(min_obj);
+                        best_orig_obj = Some(orig_obj);
+                        best_orig_sol = Some(orig_sol);
+                    }
+                    break;
+                }
                 let improved_inc = if let Some((orig_obj, min_obj, orig_sol)) =
                     verify_and_eval(orig_problem, reduced, map, lp, &state.x, best_min_obj)
                 {
@@ -203,6 +221,7 @@ pub fn try_feasibility_jump(
             }
 
             // Local minimum: increment Lagrangian weights on all currently violated rows.
+            work_ops += (state.viol_rows.len() as u64).max(1);
             state.bump_violated_weights();
             if eff_obj_cut.is_some_and(|cut| state.cur_min_obj > cut) {
                 obj_weight = (obj_weight * 1.15).min(1e4 / max_abs_obj);
@@ -746,8 +765,18 @@ impl FjState {
 
     /// Single deterministic pass moving variables with nonzero objective in the improving
     /// direction as far as all touching rows allow while keeping feasibility intact.
-    fn greedy_objective_polish(&mut self, lp: &LpProblem, is_int: &[bool], work_ops: &mut u64) {
+    fn greedy_objective_polish(
+        &mut self,
+        lp: &LpProblem,
+        is_int: &[bool],
+        work_ops: &mut u64,
+        work_budget: u64,
+        deadline: Instant,
+    ) {
         for j in 0..lp.num_cols {
+            if *work_ops >= work_budget || (j.is_multiple_of(512) && Instant::now() >= deadline) {
+                break;
+            }
             let c = lp.obj[j];
             if c.abs() <= 1e-12 {
                 continue;

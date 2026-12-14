@@ -1003,6 +1003,18 @@ fn substitute_two_var_equalities(
     let n = problem.num_vars();
     let m = active_rows.len();
 
+    // Fast-skip before allocating O(n) column incidence lists if no active equality row exists.
+    let has_eq = (0..m).any(|i| {
+        active_rows[i]
+            && row_lhs[i].is_finite()
+            && row_rhs[i].is_finite()
+            && (row_rhs[i] - row_lhs[i]).abs() <= 1e-11
+            && row_cols[i].len() >= 2
+    });
+    if !has_eq {
+        return SubResult::Unchanged;
+    }
+
     // Build column-to-row incidence lists for active rows.
     let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
     for i in 0..m {
@@ -1255,6 +1267,18 @@ fn eliminate_singleton_eq_cols(
     let n = problem.num_vars();
     let m = active_rows.len();
 
+    // Fast-skip if there are no active equality rows of length >= 2.
+    let has_eq = (0..m).any(|i| {
+        active_rows[i]
+            && row_lhs[i].is_finite()
+            && row_rhs[i].is_finite()
+            && (row_rhs[i] - row_lhs[i]).abs() <= 1e-11
+            && row_cols[i].len() >= 2
+    });
+    if !has_eq {
+        return false;
+    }
+
     // Count active-row degree for each column (saturating at 2 since we only need degree == 1).
     let mut col_deg = vec![0u8; n];
     for i in 0..m {
@@ -1465,6 +1489,26 @@ fn substitute_implied_free_cols(
 
     let n = problem.num_vars();
     let m = active_rows.len();
+
+    // Fast-skip before allocating O(n) column incidence lists if no small equality row contains
+    // an unfixed continuous variable (avoids 364k Vec allocations on pure-binary / wide models).
+    let has_candidate_row = (0..m).any(|i| {
+        active_rows[i]
+            && row_lhs[i].is_finite()
+            && row_rhs[i].is_finite()
+            && (row_rhs[i] - row_lhs[i]).abs() <= 1e-11
+            && (2..=MAX_AGG_ROW_LEN).contains(&row_cols[i].len())
+            && row_cols[i].iter().any(|&j| {
+                !substituted[j]
+                    && problem.vars[j].var_type == VarType::Continuous
+                    && !(lb[j].is_finite()
+                        && ub[j].is_finite()
+                        && (ub[j] - lb[j]).abs() <= BOUND_TOL)
+            })
+    });
+    if !has_candidate_row {
+        return false;
+    }
 
     // Build column-to-row incidence lists for active rows.
     let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
