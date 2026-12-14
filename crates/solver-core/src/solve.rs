@@ -1,19 +1,13 @@
-//! Solver configuration and Factory v1 baseline stub solver.
-//!
-//! The stub solver is strictly sound:
-//! - Detects trivial bound infeasibility (`lb > ub`, or empty integer interval `ceil(lb) > floor(ub)`).
-//! - Computes a provably valid box-bound root dual bound when all objective-nonzero variables are bounded.
-//! - Certifies optimality if all variables are fixed and all constraints are satisfied.
-//! - Returns `TimeLimit` on nontrivial MILPs until the LP and branch-and-cut engines are implemented.
+//! Top-level MILP solver orchestrator connecting presolve, LP relaxation, cuts, and B&B search.
 
+use crate::cuts::{CutConfig, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
-use crate::problem::{MipProblem, ObjSense, RowSense, VarType};
+use crate::presolve::{PresolveStatus, presolve_mip};
+use crate::problem::{MipProblem, ObjSense};
+use crate::search::{SearchConfig, run_branch_and_bound};
 use crate::stats::{PhaseTimings, SolveStats, SolveStatus, TraceEvent};
 use std::time::Instant;
-
-const BOUND_TOL: f64 = 1e-9;
-const FEAS_TOL: f64 = 1e-6;
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
@@ -22,6 +16,7 @@ pub struct SolveConfig {
     pub threads: usize,
     pub seed: u64,
     pub debug_solution: Option<DebugSolution>,
+    pub verbose: bool,
 }
 
 impl Default for SolveConfig {
@@ -31,6 +26,7 @@ impl Default for SolveConfig {
             threads: 1,
             seed: 42,
             debug_solution: None,
+            verbose: false,
         }
     }
 }
@@ -51,6 +47,7 @@ pub struct SolveOutput {
 }
 
 /// Runs the MIP solver on `problem` with `config`.
+#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     let start = Instant::now();
@@ -61,179 +58,136 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         seed: config.seed,
     }];
 
-    let Some((eff_lb, eff_ub, all_fixed)) = tighten_var_domains(problem, config) else {
-        return finish_output(
-            problem,
-            config,
-            SolveStatus::Infeasible,
-            None,
-            None,
-            None,
-            start,
-            trace,
-        );
+    // Stage 1: Sound presolve reductions (checked live by --features paranoia).
+    let presolve_t0 = Instant::now();
+    let pre = presolve_mip(problem, config.debug_solution.as_ref());
+    let presolve_s = presolve_t0.elapsed().as_secs_f64();
+
+    match pre.status {
+        PresolveStatus::Infeasible => {
+            return finish_output(
+                problem,
+                config,
+                SolveStatus::Infeasible,
+                None,
+                None,
+                None,
+                0,
+                0,
+                0,
+                PhaseTimings {
+                    presolve_s,
+                    ..PhaseTimings::default()
+                },
+                start,
+                trace,
+            );
+        }
+        PresolveStatus::Solved => {
+            if let Some(vals) = pre.fixed_solution {
+                let obj = problem.eval_obj(&vals);
+                trace.push(TraceEvent::Incumbent {
+                    node: NodeId(0),
+                    primal_bound: obj,
+                    elapsed_s: start.elapsed().as_secs_f64(),
+                });
+                return finish_output(
+                    problem,
+                    config,
+                    SolveStatus::Optimal,
+                    Some(obj),
+                    Some(obj),
+                    Some(Solution {
+                        obj_value: obj,
+                        values: vals,
+                    }),
+                    0,
+                    0,
+                    0,
+                    PhaseTimings {
+                        presolve_s,
+                        ..PhaseTimings::default()
+                    },
+                    start,
+                    trace,
+                );
+            }
+        }
+        PresolveStatus::Reduced => {}
+    }
+
+    // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex.
+    let search_cfg = SearchConfig {
+        time_limit_s: config.time_limit_s,
+        seed: config.seed,
+        threads: config.threads.max(1),
+        verbose: config.verbose,
+        enable_strong_branching: true,
+        enable_heuristics: true,
+        max_nodes: None,
+        allow_submip: true,
     };
 
-    if has_infeasible_row_activity(problem, &eff_lb, &eff_ub) {
-        return finish_output(
-            problem,
-            config,
-            SolveStatus::Infeasible,
-            None,
-            None,
-            None,
-            start,
-            trace,
-        );
-    }
+    let cut_cfg = CutConfig {
+        max_rounds: 24,
+        max_cuts_per_round: 60,
+        max_active_cuts: 450,
+        time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
+        seed: config.seed,
+    };
+    let mut hook = |reduced: &MipProblem,
+                    map: &crate::presolve::PresolveMap,
+                    lp: &mut crate::lp::LpProblem,
+                    basis: &mut crate::lp::Basis,
+                    primal: &[f64],
+                    dbg: Option<&DebugSolution>,
+                    lp_iters: &mut u64|
+     -> usize {
+        run_root_cut_loop(reduced, map, lp, basis, primal, dbg, &cut_cfg, lp_iters)
+    };
 
-    if all_fixed {
-        return solve_all_fixed(problem, config, eff_lb, start, trace);
-    }
+    let out = run_branch_and_bound(
+        problem,
+        &pre.reduced,
+        &pre.map,
+        &pre.binary_conflicts,
+        &search_cfg,
+        config.debug_solution.as_ref(),
+        start,
+        trace,
+        Some(&mut hook),
+    );
 
-    // Sound box-bound dual bound (valid for any feasible point in [eff_lb, eff_ub]).
-    let dual_bound = compute_box_dual_bound(problem, &eff_lb, &eff_ub);
-    if let Some(db) = dual_bound {
-        trace.push(TraceEvent::RootBound {
-            dual_bound: db,
-            elapsed_s: start.elapsed().as_secs_f64(),
-        });
-    }
+    // Fallback box dual bound if search timed out before LP finished.
+    let dual_bound = out
+        .dual_bound
+        .or_else(|| compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub));
+
+    let solution = out.solution.map(|values| {
+        let obj_value = problem.eval_obj(&values);
+        Solution { obj_value, values }
+    });
 
     finish_output(
         problem,
         config,
-        SolveStatus::TimeLimit,
-        None,
+        out.status,
+        out.primal_bound,
         dual_bound,
-        None,
+        solution,
+        out.nodes,
+        out.lp_iters,
+        out.cuts_applied,
+        PhaseTimings {
+            parse_s: 0.0,
+            presolve_s,
+            root_lp_s: out.root_lp_s,
+            cuts_s: out.cuts_s,
+            search_s: out.search_s,
+        },
         start,
-        trace,
+        out.trace,
     )
-}
-
-fn tighten_var_domains(
-    problem: &MipProblem,
-    config: &SolveConfig,
-) -> Option<(Vec<f64>, Vec<f64>, bool)> {
-    let mut eff_lb = Vec::with_capacity(problem.num_vars());
-    let mut eff_ub = Vec::with_capacity(problem.num_vars());
-    let mut all_fixed = true;
-
-    for (idx, var) in problem.vars.iter().enumerate() {
-        let (lb, ub) = match var.var_type {
-            VarType::Continuous => (var.lb, var.ub),
-            VarType::Binary => (var.lb.max(0.0).ceil(), var.ub.min(1.0).floor()),
-            VarType::Integer => {
-                let l = if var.lb.is_finite() {
-                    (var.lb - BOUND_TOL).ceil()
-                } else {
-                    var.lb
-                };
-                let u = if var.ub.is_finite() {
-                    (var.ub + BOUND_TOL).floor()
-                } else {
-                    var.ub
-                };
-                (l, u)
-            }
-        };
-
-        if lb > ub + BOUND_TOL {
-            return None;
-        }
-        if let Some(dbg) = &config.debug_solution {
-            dbg.check_var_bound(crate::ColIdx(idx as u32), lb, ub, "domain_tightening");
-        }
-        if (ub - lb).abs() > BOUND_TOL {
-            all_fixed = false;
-        }
-        eff_lb.push(lb);
-        eff_ub.push(ub);
-    }
-
-    Some((eff_lb, eff_ub, all_fixed))
-}
-
-fn has_infeasible_row_activity(problem: &MipProblem, eff_lb: &[f64], eff_ub: &[f64]) -> bool {
-    problem.rows.iter().any(|row| {
-        if row.sense == RowSense::Free {
-            return false;
-        }
-        let (min_act, max_act) = row_activity_bounds(&row.cols, &row.vals, eff_lb, eff_ub);
-        min_act > row.rhs + FEAS_TOL || max_act < row.lhs - FEAS_TOL
-    })
-}
-
-fn solve_all_fixed(
-    problem: &MipProblem,
-    config: &SolveConfig,
-    eff_lb: Vec<f64>,
-    start: Instant,
-    mut trace: Vec<TraceEvent>,
-) -> SolveOutput {
-    let feasible = problem.rows.iter().all(|row| {
-        if row.sense == RowSense::Free {
-            return true;
-        }
-        let act: f64 = row
-            .cols
-            .iter()
-            .zip(row.vals.iter())
-            .map(|(&c, &a)| a * eff_lb[c.as_usize()])
-            .sum();
-        act >= row.lhs - FEAS_TOL && act <= row.rhs + FEAS_TOL
-    });
-
-    if feasible {
-        let obj = problem.eval_obj(&eff_lb);
-        trace.push(TraceEvent::Incumbent {
-            node: NodeId(0),
-            primal_bound: obj,
-            elapsed_s: start.elapsed().as_secs_f64(),
-        });
-        finish_output(
-            problem,
-            config,
-            SolveStatus::Optimal,
-            Some(obj),
-            Some(obj),
-            Some(Solution {
-                obj_value: obj,
-                values: eff_lb,
-            }),
-            start,
-            trace,
-        )
-    } else {
-        finish_output(
-            problem,
-            config,
-            SolveStatus::Infeasible,
-            None,
-            None,
-            None,
-            start,
-            trace,
-        )
-    }
-}
-
-fn row_activity_bounds(cols: &[crate::ColIdx], vals: &[f64], lb: &[f64], ub: &[f64]) -> (f64, f64) {
-    let mut min_act = 0.0_f64;
-    let mut max_act = 0.0_f64;
-    for (&c, &a) in cols.iter().zip(vals.iter()) {
-        let l = lb[c.as_usize()];
-        let u = ub[c.as_usize()];
-        if a > 0.0 {
-            min_act += a * l;
-            max_act += a * u;
-        } else if a < 0.0 {
-            min_act += a * u;
-            max_act += a * l;
-        }
-    }
-    (min_act, max_act)
 }
 
 fn compute_box_dual_bound(problem: &MipProblem, lb: &[f64], ub: &[f64]) -> Option<f64> {
@@ -275,6 +229,10 @@ fn finish_output(
     primal_bound: Option<f64>,
     dual_bound: Option<f64>,
     solution: Option<Solution>,
+    nodes: u64,
+    lp_iters: u64,
+    cuts_applied: u64,
+    phases: PhaseTimings,
     start: Instant,
     mut trace: Vec<TraceEvent>,
 ) -> SolveOutput {
@@ -303,16 +261,13 @@ fn finish_output(
             primal_bound,
             dual_bound,
             gap_pct,
-            nodes: 0,
-            lp_iters: 0,
-            cuts_applied: 0,
+            nodes,
+            lp_iters,
+            cuts_applied,
             wall_time_s: elapsed,
             seed: config.seed,
             threads: config.threads,
-            phases: PhaseTimings {
-                presolve_s: elapsed,
-                ..PhaseTimings::default()
-            },
+            phases,
         },
         solution,
         trace,

@@ -1,8 +1,12 @@
 //! Core data structures, strongly-typed indices, telemetry types, and the solver entrypoint.
 
+pub mod cuts;
 pub mod index;
+pub mod lp;
 pub mod paranoia;
+pub mod presolve;
 pub mod problem;
+pub mod search;
 pub mod solve;
 pub mod stats;
 

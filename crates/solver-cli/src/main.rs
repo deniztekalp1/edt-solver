@@ -6,6 +6,7 @@
 //! - `10`: Verification failure, parse error, or I/O error.
 
 use clap::{Parser, Subcommand};
+use solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
 use solver_core::paranoia::DebugSolution;
 use solver_core::solve::{SolveConfig, solve_mip};
 use solver_core::stats::SolveStatus;
@@ -74,6 +75,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Solve only the continuous LP relaxation of an `.mps` or `.mps.gz` file.
+    Lp {
+        /// Path to the input `.mps` or `.mps.gz` file.
+        mps: PathBuf,
+        /// Wall-clock time limit in seconds.
+        #[arg(long, default_value_t = 30.0)]
+        time_limit: f64,
+        /// Fixed random seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -118,6 +130,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         ),
         Command::Inspect { mps, json } => run_inspect(&mps, json),
         Command::Check { mps, sol, json } => run_check(&mps, &sol, json),
+        Command::Lp {
+            mps,
+            time_limit,
+            seed,
+        } => run_lp(&mps, time_limit, seed),
     }
 }
 
@@ -151,6 +168,7 @@ fn run_solve(
         threads: threads.max(1),
         seed,
         debug_solution: debug_sol,
+        verbose: !quiet,
     };
 
     let mut output = solve_mip(&problem, &config);
@@ -272,5 +290,27 @@ fn run_check(mps: &Path, sol: &Path, json: bool) -> Result<ExitCode, String> {
         Ok(ExitCode::SUCCESS)
     } else {
         Ok(ExitCode::from(10))
+    }
+}
+
+fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
+    let t0 = Instant::now();
+    let problem = read_mps_file(mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
+    let lp = LpProblem::from_mip(&problem, None, None);
+    let config = LpConfig {
+        time_limit_s: time_limit,
+        seed,
+        ..LpConfig::default()
+    };
+    let sol = solve_lp(&lp, &config);
+    let elapsed = t0.elapsed().as_secs_f64();
+    println!(
+        "instance={} status={:?} obj={:.12e} safe_dual={:?} iters={} time={:.4}s",
+        problem.name, sol.status, sol.obj_value, sol.safe_dual_bound, sol.iters, elapsed
+    );
+    match sol.status {
+        LpStatus::Optimal | LpStatus::Infeasible | LpStatus::Unbounded => Ok(ExitCode::SUCCESS),
+        LpStatus::IterationLimit | LpStatus::TimeLimit => Ok(ExitCode::from(2)),
+        LpStatus::NumericalError => Ok(ExitCode::from(10)),
     }
 }
