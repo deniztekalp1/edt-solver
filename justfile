@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Full inner verification loop (required before finishing any task)
-verify: fmt-check lint test test-paranoia test-bench tier0-check
+verify: fmt-check lint ratchet-check test test-paranoia test-bench tier0-check
 
 fmt:
     cargo fmt --all
@@ -11,6 +11,9 @@ fmt-check:
 
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
+
+ratchet-check:
+    python3 scripts/check_ratchets.py
 
 test:
     cargo test --workspace

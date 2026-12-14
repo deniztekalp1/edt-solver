@@ -8,11 +8,11 @@
 //! 5. Strict dual-locking / zero-column variable fixing.
 //! 6. Fixed-variable substitution with exact full-space postsolve reconstruction.
 
+use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::Instant;
 
 const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
@@ -146,18 +146,18 @@ pub struct PresolveOutput {
 /// Runs sound presolve reductions on `problem`.
 #[must_use]
 pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> PresolveOutput {
-    presolve_mip_with_deadline(problem, debug_sol, None)
+    presolve_mip_with_budget(problem, debug_sol, Budget::unbounded())
 }
 
-/// Runs sound presolve reductions on `problem`, stopping cleanly if `deadline` is reached.
+/// Runs sound presolve reductions on `problem`, stopping cleanly if `budget` expires.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn presolve_mip_with_deadline(
+pub fn presolve_mip_with_budget(
     problem: &MipProblem,
     debug_sol: Option<&DebugSolution>,
-    deadline: Option<Instant>,
+    budget: Budget,
 ) -> PresolveOutput {
-    let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
+    let past_deadline = || budget.is_time_exceeded();
     let n = problem.num_vars();
     let mut stats = PresolveStats::default();
 
@@ -497,7 +497,7 @@ pub fn presolve_mip_with_deadline(
                 &mut substituted,
                 &mut substitutions,
                 debug_sol,
-                deadline,
+                budget,
                 &mut stats,
             )
         {
@@ -521,7 +521,7 @@ pub fn presolve_mip_with_deadline(
                 &mut substituted,
                 &mut substitutions,
                 debug_sol,
-                deadline,
+                budget,
                 &mut stats,
             )
         {
@@ -565,7 +565,7 @@ pub fn presolve_mip_with_deadline(
                 &mut ub,
                 &mut orig_conflicts,
                 debug_sol,
-                deadline,
+                budget,
                 &mut stats,
             ) {
                 ProbeResult::Infeasible => return infeasible_output(problem, lb, ub, stats),
@@ -1261,7 +1261,7 @@ fn eliminate_singleton_eq_cols(
     substituted: &mut [bool],
     substitutions: &mut Vec<LinearSub>,
     debug_sol: Option<&DebugSolution>,
-    deadline: Option<Instant>,
+    budget: Budget,
     stats: &mut PresolveStats,
 ) -> bool {
     let n = problem.num_vars();
@@ -1294,7 +1294,7 @@ fn eliminate_singleton_eq_cols(
 
     let mut changed = false;
     for i in 0..m {
-        if i.is_multiple_of(2048) && deadline.is_some_and(|d| Instant::now() >= d) {
+        if i.is_multiple_of(2048) && budget.is_time_exceeded() {
             break;
         }
         if !active_rows[i]
@@ -1512,7 +1512,7 @@ fn substitute_implied_free_cols(
     substituted: &mut [bool],
     substitutions: &mut Vec<LinearSub>,
     debug_sol: Option<&DebugSolution>,
-    deadline: Option<Instant>,
+    budget: Budget,
     stats: &mut PresolveStats,
 ) -> bool {
     const MAX_AGG_ROW_LEN: usize = 10;
@@ -1556,7 +1556,7 @@ fn substitute_implied_free_cols(
 
     let mut changed = false;
     for i in 0..m {
-        if i.is_multiple_of(2048) && deadline.is_some_and(|d| Instant::now() >= d) {
+        if i.is_multiple_of(2048) && budget.is_time_exceeded() {
             break;
         }
         if !active_rows[i]
@@ -2116,7 +2116,7 @@ fn run_binary_probing(
     ub: &mut [f64],
     orig_conflicts: &mut Vec<(usize, bool, usize, bool)>,
     debug_sol: Option<&DebugSolution>,
-    deadline: Option<Instant>,
+    budget: Budget,
     stats: &mut PresolveStats,
 ) -> ProbeResult {
     const MAX_PROBE_ROW_LEN: usize = 256;
@@ -2172,7 +2172,7 @@ fn run_binary_probing(
         if total_pops >= MAX_PROBE_ROW_POPS || total_nz >= MAX_PROBE_NONZEROS {
             break;
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
+        if budget.is_time_exceeded() {
             break;
         }
         if (ub[j] - lb[j]) <= 0.5 {

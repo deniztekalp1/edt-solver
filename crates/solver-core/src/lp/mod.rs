@@ -6,6 +6,7 @@ pub mod lu;
 pub use dual_simplex::DualSimplexSolver;
 
 use crate::problem::{MipProblem, ObjSense, RowSense};
+use crate::types::ExactLpDual;
 
 /// Status of a variable (structural or logical) in a simplex basis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +145,7 @@ pub struct LpSolution {
     /// Objective value in the original problem's sense (and including `obj_offset`).
     pub obj_value: f64,
     /// Verified safe dual bound in the original problem's sense (Neumaier-Shcherbina).
-    pub safe_dual_bound: Option<f64>,
+    pub safe_dual_bound: Option<ExactLpDual>,
     /// Structural variable values (`len == num_cols`) in unscaled space.
     pub primal: Vec<f64>,
     /// Dual multipliers for LP rows (`len == num_rows`) in minimization form.

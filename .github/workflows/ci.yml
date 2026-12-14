@@ -33,6 +33,9 @@ jobs:
       - name: Run strict clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check code-health ratchets
+        run: python3 scripts/check_ratchets.py
+
       - name: Run unit, integration, and paranoia tests
         run: |
           cargo test --workspace

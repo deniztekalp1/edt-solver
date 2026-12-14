@@ -1,5 +1,6 @@
-# Forbid randomized std::collections::HashMap/HashSet in solver code to preserve determinism.
+# Forbid randomized std::collections::HashMap/HashSet and raw std::time::Instant in solver code.
 disallowed-types = [
     { path = "std::collections::HashMap", reason = "Use BTreeMap or fixed-seed rustc_hash::FxHashMap for deterministic iteration" },
     { path = "std::collections::HashSet", reason = "Use BTreeSet or fixed-seed rustc_hash::FxHashSet for deterministic iteration" },
+    { path = "std::time::Instant", reason = "Use solver_core::budget::{Budget, Timer} so wall-clock checks never leak into deterministic mode" },
 ]

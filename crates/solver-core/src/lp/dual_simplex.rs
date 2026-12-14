@@ -10,12 +10,13 @@
 //! - Neumaier-Shcherbina safe dual bounding on the unscaled, unperturbed problem.
 //! - Full basis warm-starting for child B&B nodes and cutting-plane rounds.
 
+use crate::budget::Budget;
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, VarStatus, default_nonbasic_status,
 };
 use crate::problem::ObjSense;
-use std::time::Instant;
+use crate::types::ExactLpDual;
 
 const PIVOT_TOL: f64 = 1e-9;
 const ZERO_TOL: f64 = 1e-13;
@@ -197,7 +198,7 @@ pub struct DualSimplexSolver {
     // Per-solve anti-cycling / telemetry state.
     iters: u64,
     rng_state: u64,
-    start_time: Instant,
+    budget: Budget,
     config: LpConfig,
     last_farkas_ray: Option<Vec<(usize, f64)>>,
 }
@@ -375,7 +376,7 @@ fn solve_zero_row_from_slices(
     LpSolution {
         status: LpStatus::Optimal,
         obj_value: orig_obj,
-        safe_dual_bound: Some(orig_obj),
+        safe_dual_bound: Some(ExactLpDual(orig_obj)),
         primal,
         row_duals: Vec::new(),
         reduced_costs: obj.to_vec(),
@@ -499,7 +500,7 @@ impl DualSimplexSolver {
             in_infeas: vec![false; m],
             iters: 0,
             rng_state: 1,
-            start_time: Instant::now(),
+            budget: Budget::unbounded(),
             config: LpConfig::default(),
             last_farkas_ray: None,
         }
@@ -563,7 +564,11 @@ impl DualSimplexSolver {
             );
         }
 
-        self.start_time = Instant::now();
+        self.budget = if config.time_limit_s.is_finite() {
+            Budget::wall_clock(config.time_limit_s)
+        } else {
+            Budget::unbounded()
+        };
         self.iters = 0;
         self.last_farkas_ray = None;
         self.config = config.clone();
@@ -643,7 +648,7 @@ impl DualSimplexSolver {
             }
             self.refactorize_and_recompute(true);
             self.align_nonbasic_statuses();
-            if self.start_time.elapsed().as_secs_f64() >= self.config.time_limit_s {
+            if self.budget.is_time_exceeded() {
                 self.factor_valid = false;
                 return self.build_solution(LpStatus::TimeLimit, obj_override);
             }
@@ -801,9 +806,7 @@ impl DualSimplexSolver {
                 }
                 return PhaseResult::IterationLimit;
             }
-            if self.iters.is_multiple_of(128)
-                && self.start_time.elapsed().as_secs_f64() >= self.config.time_limit_s
-            {
+            if self.iters.is_multiple_of(128) && self.budget.is_time_exceeded() {
                 if let Some(orig_c) = saved_cost {
                     self.cost = orig_c;
                 }
@@ -1740,9 +1743,7 @@ impl DualSimplexSolver {
             if self.iters >= self.config.max_iters || primal_iters >= max_primal_iters {
                 return PhaseResult::NumericalError;
             }
-            if primal_iters.is_multiple_of(128)
-                && self.start_time.elapsed().as_secs_f64() >= self.config.time_limit_s
-            {
+            if primal_iters.is_multiple_of(128) && self.budget.is_time_exceeded() {
                 return PhaseResult::TimeLimit;
             }
 
@@ -2188,7 +2189,7 @@ impl DualSimplexSolver {
                 &row_duals,
                 &reduced_costs,
             )
-            .map(|min_db| to_orig_obj_sense(self.orig_sense, min_db))
+            .map(|min_db| ExactLpDual(to_orig_obj_sense(self.orig_sense, min_db)))
         } else {
             None
         };
@@ -2348,7 +2349,7 @@ mod tests {
         assert!((sol.obj_value - (-21.0)).abs() < 1e-9);
         assert!((sol.primal[0] - 3.0).abs() < 1e-9);
         assert!((sol.primal[1] - 1.5).abs() < 1e-9);
-        assert!((sol.safe_dual_bound.unwrap_or(0.0) - (-21.0)).abs() < 1e-7);
+        assert!((sol.safe_dual_bound.map_or(0.0, ExactLpDual::value) - (-21.0)).abs() < 1e-7);
 
         // Warm-start child branch: x1 <= 1.0 -> optimal x0 = 10/3, x1 = 1, obj = -62/3
         let mut child_lp = lp.clone();

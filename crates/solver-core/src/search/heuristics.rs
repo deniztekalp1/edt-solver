@@ -3,11 +3,11 @@
 //! Every candidate solution is verified directly against the original unmodified `MipProblem`
 //! before being returned, guaranteeing zero infeasible incumbents.
 
+use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, RowSense, VarType};
 use std::collections::{BTreeSet, VecDeque};
-use std::time::Instant;
 
 const INT_TOL: f64 = 1e-6;
 const FEAS_TOL: f64 = 1e-6;
@@ -88,11 +88,11 @@ pub fn try_rounding_heuristic(
     down_locks: &[u32],
     up_locks: &[u32],
     has_continuous: bool,
-    remaining_time_s: f64,
+    budget: Budget,
     seed: u64,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    if remaining_time_s <= 0.005 {
+    if budget.remaining_secs() <= 0.005 || budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
 
@@ -140,7 +140,10 @@ pub fn try_rounding_heuristic(
 
         // If the problem has continuous variables, repair continuous vars via one warm-started LP!
         // Strategy 3 (ceil) is especially effective on fixed-charge models (opens all positive setups).
-        if has_continuous && remaining_time_s > 0.02 {
+        if has_continuous
+            && budget.remaining_secs() > 0.02
+            && !budget.lp_iters_exceeded(*lp_iters_used)
+        {
             repair_lb.clear();
             repair_lb.extend_from_slice(cur_lb);
             repair_ub.clear();
@@ -151,9 +154,13 @@ pub fn try_rounding_heuristic(
                     repair_ub[j] = cand[j];
                 }
             }
+            let max_iters = budget.remaining_lp_iters(*lp_iters_used, 800) as u64;
+            if max_iters == 0 {
+                break;
+            }
             let cfg = LpConfig {
-                max_iters: 800,
-                time_limit_s: remaining_time_s.min(0.25),
+                max_iters,
+                time_limit_s: budget.lp_time_limit_s(0.25),
                 seed,
                 ..LpConfig::default()
             };
@@ -190,11 +197,10 @@ pub fn try_diving_heuristic(
     up_locks: &[u32],
     mode: u8,
     max_dive_steps: usize,
-    time_budget_s: f64,
+    budget: Budget,
     seed: u64,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    let t0 = Instant::now();
     let n = reduced.num_vars();
     let mut dive_lb = start_lb.to_vec();
     let mut dive_ub = start_ub.to_vec();
@@ -210,7 +216,7 @@ pub fn try_diving_heuristic(
     let mut fixed_cols: Vec<usize> = Vec::new();
 
     for _step in 0..max_dive_steps {
-        if t0.elapsed().as_secs_f64() >= time_budget_s {
+        if budget.is_time_exceeded() || budget.lp_iters_exceeded(*lp_iters_used) {
             return None;
         }
 
@@ -308,10 +314,13 @@ pub fn try_diving_heuristic(
         );
 
         let sol_opt = if prop_ok {
-            let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+            let max_iters = budget.remaining_lp_iters(*lp_iters_used, 1200) as u64;
+            if max_iters == 0 {
+                return None;
+            }
             let cfg = LpConfig {
-                max_iters: 1200,
-                time_limit_s: rem,
+                max_iters,
+                time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
                 seed,
                 ..LpConfig::default()
             };
@@ -375,10 +384,13 @@ pub fn try_diving_heuristic(
                     (base_lp.num_rows / 2).clamp(64, 400),
                 );
                 if alt_prop_ok {
-                    let rem2 = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+                    let max_iters = budget.remaining_lp_iters(*lp_iters_used, 1200) as u64;
+                    if max_iters == 0 {
+                        return None;
+                    }
                     let cfg2 = LpConfig {
-                        max_iters: 1200,
-                        time_limit_s: rem2,
+                        max_iters,
+                        time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
                         seed,
                         ..LpConfig::default()
                     };
@@ -418,11 +430,11 @@ pub fn try_rins_dive(
     start_basis: &Basis,
     down_locks: &[u32],
     up_locks: &[u32],
-    time_budget_s: f64,
+    budget: Budget,
     seed: u64,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    if time_budget_s <= 0.01 {
+    if budget.remaining_secs() <= 0.01 || budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
     let n = reduced.num_vars();
@@ -453,9 +465,13 @@ pub fn try_rins_dive(
         return None;
     }
 
+    let max_iters = budget.remaining_lp_iters(*lp_iters_used, 600) as u64;
+    if max_iters == 0 {
+        return None;
+    }
     let cfg = LpConfig {
-        max_iters: 600,
-        time_limit_s: time_budget_s * 0.4,
+        max_iters,
+        time_limit_s: budget.lp_time_limit_s(budget.remaining_secs() * 0.4),
         seed,
         ..LpConfig::default()
     };
@@ -479,7 +495,7 @@ pub fn try_rins_dive(
         up_locks,
         2, // objective-guided diving inside RINS neighborhood
         80,
-        time_budget_s * 0.6,
+        budget,
         seed,
         lp_iters_used,
     )
@@ -498,12 +514,11 @@ pub fn polish_binary_incumbent(
     lean_lp: &LpProblem,
     lean_solver: &mut DualSimplexSolver,
     inc_orig_sol: &[f64],
-    time_budget_s: f64,
+    budget: Budget,
     seed: u64,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    let t0 = Instant::now();
-    if time_budget_s <= 0.01 {
+    if budget.remaining_secs() <= 0.01 || budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
 
@@ -528,9 +543,13 @@ pub fn polish_binary_incumbent(
     }
 
     // Solve base continuous LP at the incumbent to obtain exact dual reduced costs and warm basis.
+    let base_max_iters = budget.remaining_lp_iters(*lp_iters_used, 2_000) as u64;
+    if base_max_iters == 0 {
+        return None;
+    }
     let base_cfg = LpConfig {
-        max_iters: 2_000,
-        time_limit_s: (time_budget_s * 0.25).max(0.01),
+        max_iters: base_max_iters,
+        time_limit_s: budget.lp_time_limit_s((budget.remaining_secs() * 0.25).max(0.01)),
         seed,
         ..LpConfig::default()
     };
@@ -567,7 +586,7 @@ pub fn polish_binary_incumbent(
 
     // Up to 3 passes of 1-opt binary/integer steps ranked by reduced-cost improvement and direct cost.
     for _pass in 0..3u8 {
-        if t0.elapsed().as_secs_f64() >= time_budget_s {
+        if budget.is_time_exceeded() || budget.lp_iters_exceeded(*lp_iters_used) {
             break;
         }
         let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
@@ -596,17 +615,22 @@ pub fn polish_binary_incumbent(
 
         let mut improved_in_pass = false;
         for (j, alt_val, _) in candidates.into_iter().take(200) {
-            if t0.elapsed().as_secs_f64() >= time_budget_s {
+            if budget.is_time_exceeded() || budget.lp_iters_exceeded(*lp_iters_used) {
                 break;
             }
             let old_val = polish_lb[j];
             polish_lb[j] = alt_val;
             polish_ub[j] = alt_val;
 
-            let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.002);
+            let max_iters = budget.remaining_lp_iters(*lp_iters_used, 250) as u64;
+            if max_iters == 0 {
+                polish_lb[j] = old_val;
+                polish_ub[j] = old_val;
+                break;
+            }
             let cfg = LpConfig {
-                max_iters: 250,
-                time_limit_s: rem,
+                max_iters,
+                time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
                 seed,
                 dual_obj_cutoff: Some(best_min_obj - 1e-6),
                 ..LpConfig::default()
@@ -660,12 +684,11 @@ pub fn try_feasibility_pump(
     start_primal: &[f64],
     start_basis: &Basis,
     has_continuous: bool,
-    time_budget_s: f64,
+    budget: Budget,
     seed: u64,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    let t0 = Instant::now();
-    if time_budget_s <= 0.01 {
+    if budget.remaining_secs() <= 0.01 || budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
 
@@ -704,7 +727,7 @@ pub fn try_feasibility_pump(
     let mut cycle_count = 0u32;
 
     for iter in 0..28u32 {
-        if t0.elapsed().as_secs_f64() >= time_budget_s {
+        if budget.is_time_exceeded() || budget.lp_iters_exceeded(*lp_iters_used) {
             break;
         }
 
@@ -724,9 +747,9 @@ pub fn try_feasibility_pump(
             .zip(x_tilde.iter())
             .map(|(&j, &t)| (cur_primal[j] - t).abs())
             .sum();
-        if has_continuous && int_l1 <= 2.5 && iter > 0 {
-            let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
-            if rem > 0.015 {
+        if has_continuous && int_l1 <= 2.5 && iter > 0 && budget.remaining_secs() > 0.015 {
+            let rep_max_iters = budget.remaining_lp_iters(*lp_iters_used, 600) as u64;
+            if rep_max_iters > 0 {
                 repair_lb.copy_from_slice(start_lb);
                 repair_ub.copy_from_slice(start_ub);
                 for (&j, &t) in int_cols.iter().zip(x_tilde.iter()) {
@@ -734,8 +757,8 @@ pub fn try_feasibility_pump(
                     repair_ub[j] = t;
                 }
                 let rep_cfg = LpConfig {
-                    max_iters: 600,
-                    time_limit_s: rem.min(0.1),
+                    max_iters: rep_max_iters,
+                    time_limit_s: budget.lp_time_limit_s(0.1),
                     seed: seed.wrapping_add(u64::from(iter) + 500),
                     ..LpConfig::default()
                 };
@@ -778,10 +801,13 @@ pub fn try_feasibility_pump(
         }
         alpha *= 0.82;
 
-        let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.001);
+        let max_iters = budget.remaining_lp_iters(*lp_iters_used, 1_500) as u64;
+        if max_iters == 0 {
+            break;
+        }
         let cfg = LpConfig {
-            max_iters: 1_500,
-            time_limit_s: rem.min(0.15),
+            max_iters,
+            time_limit_s: budget.lp_time_limit_s(0.15),
             seed: seed.wrapping_add(u64::from(iter)),
             ..LpConfig::default()
         };
@@ -1052,14 +1078,13 @@ pub fn try_shift_and_propagate(
     start_ub: &[f64],
     lp_primal: &[f64],
     start_basis: &Basis,
-    time_budget_s: f64,
+    budget: Budget,
     seed: u64,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    let t0 = Instant::now();
     let n = reduced.num_vars();
     let m = base_lp.num_rows;
-    if n == 0 || time_budget_s <= 0.01 {
+    if n == 0 || budget.remaining_secs() <= 0.01 || budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
 
@@ -1083,7 +1108,7 @@ pub fn try_shift_and_propagate(
 
     // Try 2 initialization strategies: (0) LP-nearest target, (1) best-objective bound target.
     for strategy in 0..2u8 {
-        if t0.elapsed().as_secs_f64() >= time_budget_s {
+        if budget.is_time_exceeded() || budget.lp_iters_exceeded(*lp_iters_used) {
             break;
         }
         let mut cur_lb = start_lb.to_vec();
@@ -1129,7 +1154,7 @@ pub fn try_shift_and_propagate(
 
         let mut feasible = true;
         for &j in &int_cols {
-            if t0.elapsed().as_secs_f64() >= time_budget_s {
+            if budget.is_time_exceeded() {
                 feasible = false;
                 break;
             }
@@ -1240,10 +1265,13 @@ pub fn try_shift_and_propagate(
         }
 
         // Single LP solve to repair continuous variables under the fixed integer vector.
-        let rem = (time_budget_s - t0.elapsed().as_secs_f64()).max(0.005);
+        let max_iters = budget.remaining_lp_iters(*lp_iters_used, 3_000) as u64;
+        if max_iters == 0 {
+            break;
+        }
         let cfg = LpConfig {
-            max_iters: 3_000,
-            time_limit_s: rem,
+            max_iters,
+            time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
             seed: seed.wrapping_add(u64::from(strategy) * 17),
             ..LpConfig::default()
         };

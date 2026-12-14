@@ -11,11 +11,11 @@
 //!   feasibility-preserving objective polishing, and continues searching for strictly better
 //!   feasible solutions using a virtual objective cutoff constraint.
 
+use crate::budget::Budget;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
 use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
-use std::time::Instant;
 
 const FEAS_TOL: f64 = 1e-6;
 const BOUND_TOL: f64 = 1e-9;
@@ -24,13 +24,13 @@ const MAX_SCAN_ROWS: usize = 16;
 const MAX_CAND_VARS: usize = 48;
 const MAX_ROW_SAMPLE: usize = 16;
 
-/// Configuration for a Feasibility Jump run (budgeted deterministically by work ops + deadline).
+/// Configuration for a Feasibility Jump run (budgeted deterministically by work ops + budget).
 #[derive(Debug, Clone, Copy)]
 pub struct FeasJumpConfig {
     /// Deterministic upper bound on matrix nonzeros scanned (keeps runs repeatable).
     pub max_work_ops: u64,
-    /// Hard wall-clock deadline (`start_time + --time-limit`).
-    pub deadline: Instant,
+    /// Execution budget (deterministic mode ignores wall-clock time).
+    pub budget: Budget,
     /// Explicit RNG seed.
     pub seed: u64,
     /// Optional incumbent minimization objective to beat if already known.
@@ -54,7 +54,7 @@ pub fn try_feasibility_jump(
 ) -> Option<(f64, Vec<f64>)> {
     let n = lp.num_cols;
     let m = lp.num_rows;
-    if n == 0 || m == 0 || Instant::now() >= cfg.deadline {
+    if n == 0 || m == 0 || cfg.budget.is_time_exceeded() {
         return None;
     }
 
@@ -95,7 +95,7 @@ pub fn try_feasibility_jump(
     let num_restarts = 2usize;
 
     for restart in 0..num_restarts {
-        if work_ops >= cfg.max_work_ops || Instant::now() >= cfg.deadline {
+        if work_ops >= cfg.max_work_ops || cfg.budget.is_time_exceeded() {
             break;
         }
         if restart > 0 && best_orig_sol.is_some() {
@@ -121,7 +121,7 @@ pub fn try_feasibility_jump(
         };
 
         while work_ops < restart_budget {
-            if step.is_multiple_of(16) && Instant::now() >= cfg.deadline {
+            if step.is_multiple_of(16) && cfg.budget.is_time_exceeded() {
                 break;
             }
             step += 1;
@@ -138,10 +138,10 @@ pub fn try_feasibility_jump(
                     &is_int,
                     &mut work_ops,
                     restart_budget,
-                    cfg.deadline,
+                    cfg.budget,
                 );
                 work_ops += (lp.row_vals.len() as u64).max(1);
-                if Instant::now() >= cfg.deadline {
+                if cfg.budget.is_time_exceeded() {
                     // Still verify once before exiting so we never discard a feasible solution.
                     if let Some((orig_obj, min_obj, orig_sol)) =
                         verify_and_eval(orig_problem, reduced, map, lp, &state.x, best_min_obj)
@@ -242,7 +242,7 @@ pub fn try_feasibility_jump(
         // assignment on a medium-sized mixed-integer problem, solve 1 LP with integers fixed!
         if has_continuous
             && lp.num_rows <= 15_000
-            && Instant::now() < cfg.deadline
+            && !cfg.budget.is_time_exceeded()
             && let Some(ref mut solver) = lp_solver
         {
             let probe_x = if state.viol_rows.is_empty() {
@@ -260,7 +260,7 @@ pub fn try_feasibility_jump(
                     px,
                     &is_int,
                     best_min_obj,
-                    cfg.deadline,
+                    cfg.budget,
                     cfg.seed.wrapping_add(restart as u64 + 77),
                     lp_iters,
                 )
@@ -771,10 +771,10 @@ impl FjState {
         is_int: &[bool],
         work_ops: &mut u64,
         work_budget: u64,
-        deadline: Instant,
+        budget: Budget,
     ) {
         for j in 0..lp.num_cols {
-            if *work_ops >= work_budget || (j.is_multiple_of(512) && Instant::now() >= deadline) {
+            if *work_ops >= work_budget || (j.is_multiple_of(512) && budget.is_time_exceeded()) {
                 break;
             }
             let c = lp.obj[j];
@@ -937,14 +937,11 @@ fn try_lp_continuous_repair(
     candidate_x: &[f64],
     is_int: &[bool],
     best_min_obj: Option<f64>,
-    deadline: Instant,
+    budget: Budget,
     seed: u64,
     lp_iters: &mut u64,
 ) -> Option<(f64, f64, Vec<f64>)> {
-    let rem = deadline
-        .saturating_duration_since(Instant::now())
-        .as_secs_f64();
-    if rem <= 0.02 {
+    if budget.remaining_secs() <= 0.02 || budget.lp_iters_exceeded(*lp_iters) {
         return None;
     }
     let mut fix_lb = lp.col_lb.clone();
@@ -956,9 +953,13 @@ fn try_lp_continuous_repair(
             fix_ub[j] = v;
         }
     }
+    let max_iters = budget.remaining_lp_iters(*lp_iters, 10_000) as u64;
+    if max_iters == 0 {
+        return None;
+    }
     let lp_cfg = LpConfig {
-        max_iters: 10_000,
-        time_limit_s: rem.min(0.25),
+        max_iters,
+        time_limit_s: budget.lp_time_limit_s(0.25),
         seed,
         ..LpConfig::default()
     };
@@ -976,7 +977,6 @@ mod tests {
     use crate::index::ColIdx;
     use crate::presolve::presolve_mip;
     use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
-    use std::time::Duration;
 
     #[test]
     fn feasibility_jump_finds_feasible_and_improves_objective() {
@@ -1063,7 +1063,7 @@ mod tests {
             None,
             FeasJumpConfig {
                 max_work_ops: 200_000,
-                deadline: Instant::now() + Duration::from_secs(2),
+                budget: Budget::unbounded(),
                 seed: 42,
                 best_min_obj: None,
             },

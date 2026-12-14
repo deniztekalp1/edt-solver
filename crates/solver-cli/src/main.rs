@@ -1,11 +1,12 @@
-//! Command-line interface for the MIP solver (`solve`, `inspect`, `check`).
+//! Command-line interface for the MIP solver (`solve`, `inspect`, `check`, `lp`).
 //!
 //! Exit codes:
 //! - `0`: Optimal/infeasible/unbounded proven, or `inspect`/`check` succeeded.
-//! - `2`: Hit time limit or node limit without proving optimality.
+//! - `2`: Hit time limit, node limit, or LP iteration limit without proving optimality.
 //! - `10`: Verification failure, parse error, or I/O error.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
+use solver_core::budget::Timer;
 use solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
 use solver_core::paranoia::DebugSolution;
 use solver_core::solve::{SolveConfig, solve_mip};
@@ -16,7 +17,6 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -26,37 +26,49 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct SolveArgs {
+    /// Path to the input `.mps` or `.mps.gz` problem file.
+    mps: PathBuf,
+    /// Wall-clock time limit in seconds (ignored when `--deterministic` is set).
+    #[arg(long, default_value_t = 60.0)]
+    time_limit: f64,
+    /// Number of worker threads (1 = deterministic single-threaded).
+    #[arg(long, default_value_t = 1)]
+    threads: usize,
+    /// Fixed random seed for repeatable runs.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Disable wall-clock branching so execution depends strictly on deterministic work limits.
+    #[arg(long)]
+    deterministic: bool,
+    /// Optional deterministic B&B node limit.
+    #[arg(long)]
+    node_limit: Option<u64>,
+    /// Optional deterministic LP simplex iteration limit.
+    #[arg(long)]
+    lp_iteration_limit: Option<u64>,
+    /// Write primal solution in MIPLIB `.sol` format.
+    #[arg(long)]
+    sol_out: Option<PathBuf>,
+    /// Write machine-readable JSON stats.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Write structured JSONL trace events for debugging.
+    #[arg(long)]
+    trace_jsonl: Option<PathBuf>,
+    /// Known reference `.sol` file checked live under `--features paranoia`.
+    #[arg(long)]
+    debug_solution: Option<PathBuf>,
+    /// Suppress stdout progress lines.
+    #[arg(long)]
+    quiet: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Solve a MILP given as `.mps` or `.mps.gz`.
-    Solve {
-        /// Path to the input `.mps` or `.mps.gz` problem file.
-        mps: PathBuf,
-        /// Wall-clock time limit in seconds.
-        #[arg(long, default_value_t = 60.0)]
-        time_limit: f64,
-        /// Number of worker threads (1 = deterministic single-threaded).
-        #[arg(long, default_value_t = 1)]
-        threads: usize,
-        /// Fixed random seed for repeatable runs.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// Write primal solution in MIPLIB `.sol` format.
-        #[arg(long)]
-        sol_out: Option<PathBuf>,
-        /// Write machine-readable JSON stats.
-        #[arg(long)]
-        json_out: Option<PathBuf>,
-        /// Write structured JSONL trace events for debugging.
-        #[arg(long)]
-        trace_jsonl: Option<PathBuf>,
-        /// Known reference `.sol` file checked live under `--features paranoia`.
-        #[arg(long)]
-        debug_solution: Option<PathBuf>,
-        /// Suppress stdout progress lines.
-        #[arg(long)]
-        quiet: bool,
-    },
+    Solve(Box<SolveArgs>),
     /// Inspect structure and numerical conditioning of an `.mps` or `.mps.gz` file.
     Inspect {
         /// Path to the input `.mps` or `.mps.gz` problem file.
@@ -107,27 +119,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
-        Command::Solve {
-            mps,
-            time_limit,
-            threads,
-            seed,
-            sol_out,
-            json_out,
-            trace_jsonl,
-            debug_solution,
-            quiet,
-        } => run_solve(
-            &mps,
-            time_limit,
-            threads,
-            seed,
-            sol_out.as_deref(),
-            json_out.as_deref(),
-            trace_jsonl.as_deref(),
-            debug_solution.as_deref(),
-            quiet,
-        ),
+        Command::Solve(args) => run_solve(&args),
         Command::Inspect { mps, json } => run_inspect(&mps, json),
         Command::Check { mps, sol, json } => run_check(&mps, &sol, json),
         Command::Lp {
@@ -138,23 +130,12 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_solve(
-    mps: &Path,
-    time_limit: f64,
-    threads: usize,
-    seed: u64,
-    sol_out: Option<&Path>,
-    json_out: Option<&Path>,
-    trace_jsonl: Option<&Path>,
-    debug_solution: Option<&Path>,
-    quiet: bool,
-) -> Result<ExitCode, String> {
-    let parse_start = Instant::now();
-    let problem = read_mps_file(mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
-    let parse_s = parse_start.elapsed().as_secs_f64();
+fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
+    let parse_timer = Timer::start();
+    let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
+    let parse_s = parse_timer.elapsed_s();
 
-    let debug_sol = match debug_solution {
+    let debug_sol = match args.debug_solution.as_deref() {
         Some(path) => {
             let (_obj, vals) = read_sol_file(path, &problem)
                 .map_err(|e| format!("failed to read --debug-solution: {e}"))?;
@@ -164,11 +145,14 @@ fn run_solve(
     };
 
     let config = SolveConfig {
-        time_limit_s: time_limit,
-        threads: threads.max(1),
-        seed,
+        time_limit_s: args.time_limit,
+        threads: args.threads.max(1),
+        seed: args.seed,
+        deterministic: args.deterministic,
+        node_limit: args.node_limit,
+        lp_iter_limit: args.lp_iteration_limit,
         debug_solution: debug_sol,
-        verbose: !quiet,
+        verbose: !args.quiet,
     };
 
     let mut output = solve_mip(&problem, &config);
@@ -188,20 +172,20 @@ fn run_solve(
                 report.failures.join("; ")
             ));
         }
-        if let Some(sol_path) = sol_out {
+        if let Some(sol_path) = args.sol_out.as_deref() {
             write_sol_file(sol_path, &problem, sol)
                 .map_err(|e| format!("failed to write .sol: {e}"))?;
         }
     }
 
-    if let Some(json_path) = json_out {
+    if let Some(json_path) = args.json_out.as_deref() {
         let file =
             File::create(json_path).map_err(|e| format!("failed to create --json-out: {e}"))?;
         serde_json::to_writer_pretty(BufWriter::new(file), &output.stats)
             .map_err(|e| format!("failed to serialize stats JSON: {e}"))?;
     }
 
-    if let Some(trace_path) = trace_jsonl {
+    if let Some(trace_path) = args.trace_jsonl.as_deref() {
         let mut writer = BufWriter::new(
             File::create(trace_path).map_err(|e| format!("failed to create --trace-jsonl: {e}"))?,
         );
@@ -212,7 +196,7 @@ fn run_solve(
         }
     }
 
-    if !quiet {
+    if !args.quiet {
         println!(
             "instance={} status={:?} dual={:?} primal={:?} nodes={} time={:.4}s",
             output.stats.instance,
@@ -228,7 +212,9 @@ fn run_solve(
         SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Unbounded => {
             ExitCode::SUCCESS
         }
-        SolveStatus::TimeLimit | SolveStatus::NodeLimit => ExitCode::from(2),
+        SolveStatus::TimeLimit | SolveStatus::NodeLimit | SolveStatus::IterationLimit => {
+            ExitCode::from(2)
+        }
         SolveStatus::Unknown => ExitCode::from(10),
     };
     Ok(code)
@@ -294,7 +280,7 @@ fn run_check(mps: &Path, sol: &Path, json: bool) -> Result<ExitCode, String> {
 }
 
 fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
-    let t0 = Instant::now();
+    let t0 = Timer::start();
     let problem = read_mps_file(mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
     let lp = LpProblem::from_mip(&problem, None, None);
     let config = LpConfig {
@@ -303,10 +289,15 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
         ..LpConfig::default()
     };
     let sol = solve_lp(&lp, &config);
-    let elapsed = t0.elapsed().as_secs_f64();
+    let elapsed = t0.elapsed_s();
     println!(
         "instance={} status={:?} obj={:.12e} safe_dual={:?} iters={} time={:.4}s",
-        problem.name, sol.status, sol.obj_value, sol.safe_dual_bound, sol.iters, elapsed
+        problem.name,
+        sol.status,
+        sol.obj_value,
+        sol.safe_dual_bound.map(solver_core::ExactLpDual::value),
+        sol.iters,
+        elapsed
     );
     match sol.status {
         LpStatus::Optimal | LpStatus::Infeasible | LpStatus::Unbounded => Ok(ExitCode::SUCCESS),

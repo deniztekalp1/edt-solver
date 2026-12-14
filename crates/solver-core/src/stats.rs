@@ -12,6 +12,7 @@ pub enum SolveStatus {
     Unbounded,
     TimeLimit,
     NodeLimit,
+    IterationLimit,
     Unknown,
 }
 
