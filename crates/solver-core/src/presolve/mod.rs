@@ -204,7 +204,7 @@ pub fn presolve_mip_with_deadline(
 
         // Pass A: FBBT and redundancy/infeasibility checks over active rows.
         for i in 0..cur_m {
-            if i.is_multiple_of(4096) && past_deadline() {
+            if i.is_multiple_of(1024) && past_deadline() {
                 break;
             }
             if !active_rows[i] {
@@ -404,6 +404,10 @@ pub fn presolve_mip_with_deadline(
             }
         }
 
+        if past_deadline() {
+            break;
+        }
+
         // Pass C: Strict dual-locking variable fixing.
         if apply_dual_locking(
             problem,
@@ -447,7 +451,7 @@ pub fn presolve_mip_with_deadline(
         }
 
         // Pass E: Exact 2-variable equality substitution (`a_1 x_1 + a_2 x_2 = b`).
-        if round == 0 || !changed {
+        if (round == 0 || !changed) && !past_deadline() {
             match substitute_two_var_equalities(
                 problem,
                 &mut active_rows,
@@ -507,6 +511,7 @@ pub fn presolve_mip_with_deadline(
                 &mut ub,
                 &mut orig_conflicts,
                 debug_sol,
+                deadline,
                 &mut stats,
             ) {
                 ProbeResult::Infeasible => return infeasible_output(problem, lb, ub, stats),
@@ -807,6 +812,7 @@ fn merge_parallel_rows(
         }
         let mut pairs: Vec<(usize, f64)> = Vec::new();
         let mut shift = 0.0_f64;
+        let mut too_wide = false;
         for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
             if a.abs() <= 1e-13 {
                 continue;
@@ -815,9 +821,13 @@ fn merge_parallel_rows(
                 shift += a * f64::midpoint(lb[j], ub[j]);
             } else {
                 pairs.push((j, a));
+                if pairs.len() > 48 {
+                    too_wide = true;
+                    break;
+                }
             }
         }
-        if pairs.len() < 2 || pairs.len() > 48 {
+        if too_wide || pairs.len() < 2 {
             continue;
         }
         pairs.sort_by_key(|&(c, _)| c);
@@ -1517,18 +1527,22 @@ fn run_binary_probing(
     ub: &mut [f64],
     orig_conflicts: &mut Vec<(usize, bool, usize, bool)>,
     debug_sol: Option<&DebugSolution>,
+    deadline: Option<Instant>,
     stats: &mut PresolveStats,
 ) -> ProbeResult {
+    const MAX_PROBE_ROW_LEN: usize = 256;
+    const MAX_PROBE_NONZEROS: usize = 1_500_000;
+
     let n = problem.num_vars();
     let m = active_rows.len();
     if n == 0 || m == 0 {
         return ProbeResult::Unchanged;
     }
 
-    // Build column-to-row incidence lists for active rows.
+    // Build column-to-row incidence lists for sparse active rows (skipping ultra-wide rows).
     let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
     for i in 0..m {
-        if !active_rows[i] {
+        if !active_rows[i] || row_cols[i].len() > MAX_PROBE_ROW_LEN {
             continue;
         }
         for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
@@ -1562,10 +1576,14 @@ fn run_binary_probing(
     let mut undo0: Vec<(usize, f64, f64)> = Vec::new();
     let mut undo1: Vec<(usize, f64, f64)> = Vec::new();
     let mut total_pops = 0usize;
+    let mut total_nz = 0usize;
     let mut changed = false;
 
     for (j, _) in cands {
-        if total_pops >= MAX_PROBE_ROW_POPS {
+        if total_pops >= MAX_PROBE_ROW_POPS || total_nz >= MAX_PROBE_NONZEROS {
+            break;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
         if (ub[j] - lb[j]) <= 0.5 {
@@ -1580,7 +1598,7 @@ fn run_binary_probing(
         touched_mark[j] = stamp;
         undo0.push((j, orig_l, orig_u));
         ub[j] = 0.0;
-        let (feas0, pops0) = probe_fbbt_step(
+        let (feas0, pops0, nz0) = probe_fbbt_step(
             problem,
             row_lhs,
             row_rhs,
@@ -1596,8 +1614,10 @@ fn run_binary_probing(
             stamp,
             &mut undo0,
             (MAX_PROBE_ROW_POPS - total_pops).min(400),
+            MAX_PROBE_NONZEROS.saturating_sub(total_nz).min(60_000),
         );
         total_pops += pops0;
+        total_nz += nz0;
 
         // Snapshot tightened bounds from branch 0 before restoring.
         let mut b0_bounds: Vec<(usize, f64, f64)> = Vec::with_capacity(undo0.len());
@@ -1617,7 +1637,7 @@ fn run_binary_probing(
         touched_mark[j] = stamp;
         undo1.push((j, lb[j], ub[j]));
         lb[j] = 1.0;
-        let (feas1, pops1) = probe_fbbt_step(
+        let (feas1, pops1, nz1) = probe_fbbt_step(
             problem,
             row_lhs,
             row_rhs,
@@ -1633,8 +1653,10 @@ fn run_binary_probing(
             stamp,
             &mut undo1,
             (MAX_PROBE_ROW_POPS.saturating_sub(total_pops)).min(400),
+            MAX_PROBE_NONZEROS.saturating_sub(total_nz).min(60_000),
         );
         total_pops += pops1;
+        total_nz += nz1;
 
         if !feas0 && !feas1 {
             // Restore undo1 before returning infeasible.
@@ -1820,7 +1842,8 @@ fn probe_fbbt_step(
     stamp: u32,
     undo: &mut Vec<(usize, f64, f64)>,
     max_pops: usize,
-) -> (bool, usize) {
+    max_nz: usize,
+) -> (bool, usize, usize) {
     queue.clear();
     for &r in &col_rows[seed_col] {
         if !in_queue[r] {
@@ -1831,11 +1854,13 @@ fn probe_fbbt_step(
 
     let mut feasible = true;
     let mut pops = 0usize;
+    let mut nz_scanned = 0usize;
 
     while let Some(i) = queue.pop_front() {
         in_queue[i] = false;
         pops += 1;
-        if pops > max_pops {
+        nz_scanned += row_cols[i].len();
+        if pops > max_pops || nz_scanned > max_nz {
             break;
         }
 
@@ -1920,7 +1945,7 @@ fn probe_fbbt_step(
     while let Some(r) = queue.pop_front() {
         in_queue[r] = false;
     }
-    (feasible, pops)
+    (feasible, pops, nz_scanned)
 }
 
 #[derive(Debug, Clone, Copy)]
