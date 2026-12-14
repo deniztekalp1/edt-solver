@@ -263,16 +263,20 @@ impl BasisFactor {
         let mut col_eliminated = vec![false; dim];
 
         // Degree buckets for O(1) lowest-degree lookup (entries are lazily validated).
-        let mut row_buckets: Vec<Vec<usize>> = vec![Vec::new(); dim + 1];
-        let mut col_buckets: Vec<Vec<usize>> = vec![Vec::new(); dim + 1];
-        for r in 0..dim {
-            row_buckets[active_rows[r].len()].push(r);
+        // `row_buckets` grows only to the actual maximum row degree (not `dim + 1`),
+        // and `col_deg` tracks exact active column degrees in O(1) without linear scans of `active_cols`.
+        let mut row_buckets: Vec<Vec<usize>> = vec![Vec::new(); 2];
+        let mut col_deg: Vec<usize> = active_cols.iter().map(Vec::len).collect();
+        let mut col_singletons: Vec<usize> = Vec::new();
+        for (r, row) in active_rows.iter().enumerate().take(dim) {
+            push_row_bucket(&mut row_buckets, row.len(), r);
         }
-        for c in 0..dim {
-            col_buckets[active_cols[c].len()].push(c);
+        for (c, &deg) in col_deg.iter().enumerate().take(dim) {
+            if deg == 1 {
+                col_singletons.push(c);
+            }
         }
         let mut min_row_deg = 1usize;
-        let mut min_col_deg = 1usize;
 
         let mut row_perm = Vec::with_capacity(dim);
         let mut col_perm = Vec::with_capacity(dim);
@@ -296,12 +300,12 @@ impl BasisFactor {
                 dim,
                 &active_rows,
                 &active_cols,
+                &col_deg,
                 &row_eliminated,
                 &col_eliminated,
                 &mut row_buckets,
-                &mut col_buckets,
+                &mut col_singletons,
                 &mut min_row_deg,
-                &mut min_col_deg,
             );
 
             let Some((piv_r, piv_c, piv_val)) = pivot_choice else {
@@ -361,22 +365,18 @@ impl BasisFactor {
                             l_col.push((r, mult));
                         }
                         let new_deg = active_rows[r].len();
-                        row_buckets[new_deg].push(r);
+                        push_row_bucket(&mut row_buckets, new_deg, r);
                         if new_deg > 0 && new_deg < min_row_deg {
                             min_row_deg = new_deg;
                         }
                     }
                 }
             } else {
-                // Remove piv_r from column lists of columns in u_row.
+                // Decrement active column degrees for columns in u_row in O(1).
                 for &(c, _) in &u_row {
-                    if let Some(pos) = active_cols[c].iter().position(|&rr| rr == piv_r) {
-                        active_cols[c].swap_remove(pos);
-                        let new_deg = active_cols[c].len();
-                        col_buckets[new_deg].push(c);
-                        if new_deg > 0 && new_deg < min_col_deg {
-                            min_col_deg = new_deg;
-                        }
+                    col_deg[c] = col_deg[c].saturating_sub(1);
+                    if col_deg[c] == 1 {
+                        col_singletons.push(c);
                     }
                 }
 
@@ -393,7 +393,7 @@ impl BasisFactor {
                     let mult = a_rc / piv_val;
                     if mult.abs() <= DROP_TOL {
                         let new_deg = active_rows[r].len();
-                        row_buckets[new_deg].push(r);
+                        push_row_bucket(&mut row_buckets, new_deg, r);
                         if new_deg > 0 && new_deg < min_row_deg {
                             min_row_deg = new_deg;
                         }
@@ -428,11 +428,7 @@ impl BasisFactor {
                             touched_cols.push(c);
                             // New fill-in in column c.
                             active_cols[c].push(r);
-                            let new_deg = active_cols[c].len();
-                            col_buckets[new_deg].push(c);
-                            if new_deg > 0 && new_deg < min_col_deg {
-                                min_col_deg = new_deg;
-                            }
+                            col_deg[c] += 1;
                         }
                     }
 
@@ -442,18 +438,16 @@ impl BasisFactor {
                         let v = elim_vals[c];
                         if v.abs() > DROP_TOL {
                             active_rows[r].push((c, v));
-                        } else if let Some(p) = active_cols[c].iter().position(|&rr| rr == r) {
-                            active_cols[c].swap_remove(p);
-                            let new_deg = active_cols[c].len();
-                            col_buckets[new_deg].push(c);
-                            if new_deg > 0 && new_deg < min_col_deg {
-                                min_col_deg = new_deg;
+                        } else {
+                            col_deg[c] = col_deg[c].saturating_sub(1);
+                            if col_deg[c] == 1 {
+                                col_singletons.push(c);
                             }
                         }
                     }
 
                     let new_deg = active_rows[r].len();
-                    row_buckets[new_deg].push(r);
+                    push_row_bucket(&mut row_buckets, new_deg, r);
                     if new_deg > 0 && new_deg < min_row_deg {
                         min_row_deg = new_deg;
                     }
@@ -1181,18 +1175,29 @@ fn dfs_reach_pairs(
     }
 }
 
+#[inline]
+fn push_row_bucket(row_buckets: &mut Vec<Vec<usize>>, deg: usize, r: usize) {
+    if deg == 0 {
+        return;
+    }
+    if deg >= row_buckets.len() {
+        row_buckets.resize_with(deg + 1, Vec::new);
+    }
+    row_buckets[deg].push(r);
+}
+
 /// Selects the next pivot `(row, col, val)` using singleton peeling and Markowitz scoring.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn select_pivot(
     dim: usize,
     active_rows: &[Vec<(usize, f64)>],
     active_cols: &[Vec<usize>],
+    col_deg: &[usize],
     row_eliminated: &[bool],
     col_eliminated: &[bool],
     row_buckets: &mut [Vec<usize>],
-    col_buckets: &mut [Vec<usize>],
+    col_singletons: &mut Vec<usize>,
     min_row_deg: &mut usize,
-    min_col_deg: &mut usize,
 ) -> Option<(usize, usize, f64)> {
     // 1. Row singletons (Markowitz count 0).
     while let Some(r) = row_buckets[1].pop() {
@@ -1206,16 +1211,17 @@ fn select_pivot(
     }
 
     // 2. Column singletons (Markowitz count 0).
-    while let Some(c) = col_buckets[1].pop() {
-        if col_eliminated[c] || active_cols[c].len() != 1 {
+    while let Some(c) = col_singletons.pop() {
+        if col_eliminated[c] || col_deg[c] != 1 {
             continue;
         }
-        let r = active_cols[c][0];
-        if !row_eliminated[r]
-            && let Some(&(_, v)) = active_rows[r].iter().find(|&&(cc, _)| cc == c)
-            && v.abs() > PIVOT_ZERO_TOL
-        {
-            return Some((r, c, v));
+        for &r in &active_cols[c] {
+            if !row_eliminated[r]
+                && let Some(&(_, v)) = active_rows[r].iter().find(|&&(cc, _)| cc == c)
+                && v.abs() > PIVOT_ZERO_TOL
+            {
+                return Some((r, c, v));
+            }
         }
     }
 
@@ -1224,7 +1230,7 @@ fn select_pivot(
     let mut inspected = 0usize;
 
     let mut deg = (*min_row_deg).max(2);
-    while deg <= dim && inspected < MARKOWITZ_SEARCH_LIMIT {
+    while deg < row_buckets.len() && inspected < MARKOWITZ_SEARCH_LIMIT {
         while let Some(r) = row_buckets[deg].pop() {
             if row_eliminated[r] || active_rows[r].len() != deg {
                 continue;
@@ -1235,7 +1241,8 @@ fn select_pivot(
         }
         if row_buckets[deg].is_empty() {
             deg += 1;
-            if deg > *min_row_deg {
+            // Only advance min_row_deg while every lower bucket is genuinely empty!
+            if inspected == 0 && deg > *min_row_deg {
                 *min_row_deg = deg;
             }
             continue;
@@ -1263,7 +1270,7 @@ fn select_pivot(
                 if col_eliminated[c] || v.abs() < thresh {
                     continue;
                 }
-                let c_deg = active_cols[c].len();
+                let c_deg = col_deg[c];
                 let score = (deg - 1).saturating_mul(c_deg.saturating_sub(1));
                 let better = match best {
                     None => true,
@@ -1293,11 +1300,6 @@ fn select_pivot(
         deg += 1;
     }
 
-    // Advance min_col_deg past empty buckets.
-    while *min_col_deg <= dim && col_buckets[*min_col_deg].is_empty() {
-        *min_col_deg += 1;
-    }
-
     if let Some((r, c, v, _, _)) = best {
         return Some((r, c, v));
     }
@@ -1321,7 +1323,7 @@ fn select_pivot(
             if col_eliminated[c] || v.abs() < thresh {
                 continue;
             }
-            let c_deg = active_cols[c].len();
+            let c_deg = col_deg[c];
             let score = r_deg
                 .saturating_sub(1)
                 .saturating_mul(c_deg.saturating_sub(1));

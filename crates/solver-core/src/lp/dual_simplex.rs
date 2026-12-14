@@ -19,8 +19,8 @@ use std::time::Instant;
 
 const PIVOT_TOL: f64 = 1e-9;
 const ZERO_TOL: f64 = 1e-13;
-const STALL_PERTURB_THRESHOLD: u64 = 45;
-const MAX_REFACTOR_FREQ: usize = 160;
+const STALL_PERTURB_THRESHOLD: u64 = 40;
+const MAX_REFACTOR_FREQ: usize = 240;
 
 /// Power-of-two Ruiz row/column scaling factors (`A_hat = R A C`).
 #[derive(Debug, Clone)]
@@ -189,6 +189,10 @@ pub struct DualSimplexSolver {
     candidates: Vec<RatioCandidate>,
     tentative_flips: Vec<(usize, f64)>,
     flips_buf: Vec<usize>,
+
+    // Sparse dirty-maintained list of primal-infeasible basic rows for O(|infeas|) dual pricing.
+    infeas_rows: Vec<usize>,
+    in_infeas: Vec<bool>,
 
     // Per-solve anti-cycling / telemetry state.
     iters: u64,
@@ -388,6 +392,7 @@ fn solve_zero_row_from_slices(
 impl DualSimplexSolver {
     /// Builds a persistent `DualSimplexSolver` for the fixed matrix structure of `lp`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new(lp: &LpProblem, use_scaling: bool) -> Self {
         let n = lp.num_cols;
         let m = lp.num_rows;
@@ -490,6 +495,8 @@ impl DualSimplexSolver {
             candidates: Vec::new(),
             tentative_flips: Vec::new(),
             flips_buf: Vec::new(),
+            infeas_rows: Vec::new(),
+            in_infeas: vec![false; m],
             iters: 0,
             rng_state: 1,
             start_time: Instant::now(),
@@ -629,10 +636,17 @@ impl DualSimplexSolver {
                     self.basic_vars = b.basic_vars;
                     self.var_status = b.var_status;
                     self.dse_weights.fill(1.0);
+                    if m >= 32 && obj_override.is_none() {
+                        self.apply_triangular_crash_basis();
+                    }
                 }
             }
             self.refactorize_and_recompute(true);
             self.align_nonbasic_statuses();
+            if self.start_time.elapsed().as_secs_f64() >= self.config.time_limit_s {
+                self.factor_valid = false;
+                return self.build_solution(LpStatus::TimeLimit, obj_override);
+            }
         }
 
         // Check if Dual Phase I is required.
@@ -774,9 +788,11 @@ impl DualSimplexSolver {
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let mut stall_iters = 0u64;
         let mut perturbed = false;
+        let mut pert_base_mag = 0.0_f64;
         let mut saved_cost: Option<Vec<f64>> = None;
         let mut cur_obj = self.current_min_obj();
         let mut cleanup_attempts = 0u32;
+        self.rebuild_infeas_rows();
 
         loop {
             if self.iters >= self.config.max_iters {
@@ -819,12 +835,32 @@ impl DualSimplexSolver {
                         self.cost = orig_c;
                     }
                     perturbed = false;
+                    pert_base_mag = 0.0;
                     stall_iters = 0;
                     self.refactorize_and_recompute(false);
-                    self.align_nonbasic_statuses();
-                    // If unperturbing created dual infeasibility on unbounded vars, repair via Phase I.
-                    if self.max_dual_infeas() > self.dual_tol() * 20.0 {
-                        if cleanup_attempts >= 2 {
+                    // Only flip strictly dual-infeasible bounded vars; NEVER flip degenerate `d == 0` vars!
+                    let dual_tol = self.dual_tol();
+                    let primal_feas = self.select_leaving_row().is_none();
+                    let max_dinf = self.max_dual_infeas();
+                    if primal_feas && max_dinf <= dual_tol * 10.0 {
+                        return PhaseResult::Optimal;
+                    }
+                    if primal_feas
+                        && max_dinf > dual_tol
+                        && (self.has_unbounded_dual_infeas(dual_tol) || cleanup_attempts >= 1)
+                    {
+                        // Basis is ALREADY primal feasible and has unbounded/persistent dual infeasibility:
+                        // run bounded Revised Primal Simplex Phase II on the true unperturbed objective.
+                        let p_res = self.run_primal_phase_ii_cleanup();
+                        match p_res {
+                            PhaseResult::Optimal => return PhaseResult::Optimal,
+                            PhaseResult::TimeLimit | PhaseResult::IterationLimit => return p_res,
+                            _ => {}
+                        }
+                    }
+                    self.repair_dual_infeas_nonbasic();
+                    if self.max_dual_infeas() > dual_tol * 20.0 {
+                        if cleanup_attempts >= 4 {
                             return PhaseResult::NumericalError;
                         }
                         cleanup_attempts += 1;
@@ -875,8 +911,9 @@ impl DualSimplexSolver {
                         self.cost = orig_c;
                     }
                     perturbed = false;
+                    pert_base_mag = 0.0;
                     self.refactorize_and_recompute(false);
-                    self.align_nonbasic_statuses();
+                    self.repair_dual_infeas_nonbasic();
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
                     continue;
@@ -920,8 +957,9 @@ impl DualSimplexSolver {
                         self.cost = orig_c;
                     }
                     perturbed = false;
+                    pert_base_mag = 0.0;
                     self.refactorize_and_recompute(false);
-                    self.align_nonbasic_statuses();
+                    self.repair_dual_infeas_nonbasic();
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
                     continue;
@@ -961,10 +999,24 @@ impl DualSimplexSolver {
             }
             self.x_basic[p] = xq_old + delta_xq;
 
-            // Update reduced costs and dual multipliers, clamping tiny Harris-induced wrong-sign steps to 0.
+            // Update reduced costs and dual multipliers, shifting tiny Harris-induced wrong-sign steps
+            // when perturbed to preserve strict dual monotonicity.
             let raw_lambda = self.reduced_costs[q] / alpha_pq;
             let lambda = if leaving_sign < 0.0 {
-                raw_lambda.min(0.0)
+                if perturbed && raw_lambda > 0.0 {
+                    // Entering var `q` had tiny wrong-sign reduced cost from Harris drift: shift cost[q].
+                    let shift_q = -self.reduced_costs[q];
+                    self.cost[q] += shift_q;
+                    self.reduced_costs[q] = 0.0;
+                    0.0
+                } else {
+                    raw_lambda.min(0.0)
+                }
+            } else if perturbed && raw_lambda < 0.0 {
+                let shift_q = -self.reduced_costs[q];
+                self.cost[q] += shift_q;
+                self.reduced_costs[q] = 0.0;
+                0.0
             } else {
                 raw_lambda.max(0.0)
             };
@@ -1008,23 +1060,44 @@ impl DualSimplexSolver {
                 VarStatus::AtUpper
             };
 
+            // Incrementally update sparse primal-infeasible row list in O(|alpha_q|).
+            for idx_pos in 0..self.alpha_q.indices.len() {
+                let row_i = self.alpha_q.indices[idx_pos];
+                self.track_infeas_row(row_i);
+            }
+            self.track_infeas_row(p);
+
+            // Under cost perturbation, if the leaving variable exited with near-zero reduced cost,
+            // give it a small dual-feasible shift so it cannot immediately bounce back at ratio 0.
+            if perturbed
+                && pert_base_mag > 0.0
+                && self.reduced_costs[v_p].abs() < pert_base_mag * 0.1
+            {
+                let u = self.next_rand_unit();
+                let shift = match self.var_status[v_p] {
+                    VarStatus::AtLower => pert_base_mag * (0.25 + u),
+                    VarStatus::AtUpper => -pert_base_mag * (0.25 + u),
+                    _ => 0.0,
+                };
+                if shift != 0.0 {
+                    self.cost[v_p] += shift;
+                    self.reduced_costs[v_p] += shift;
+                }
+            }
+
             self.iters += 1;
 
-            // Incremental objective tracking and anti-cycling stall detection.
+            // Incremental objective tracking and one-time Koberstein anti-cycling perturbation.
             let step_obj = (lambda * primal_diff).abs();
             cur_obj += step_obj;
             if step_obj <= 1e-12 * (1.0 + cur_obj.abs()) {
                 stall_iters += 1;
                 if allow_perturb && !perturbed && stall_iters >= STALL_PERTURB_THRESHOLD {
                     saved_cost = Some(self.cost.clone());
-                    self.apply_cost_perturbation();
+                    pert_base_mag = self.apply_cost_perturbation();
                     perturbed = true;
                     stall_iters = 0;
                     cur_obj = self.current_min_obj();
-                } else if allow_perturb && perturbed && stall_iters >= STALL_PERTURB_THRESHOLD * 3 {
-                    // Re-perturb newly zeroed reduced costs if deep degeneracy persists.
-                    self.apply_cost_perturbation();
-                    stall_iters = 0;
                 }
             } else {
                 stall_iters = 0;
@@ -1039,32 +1112,67 @@ impl DualSimplexSolver {
         }
     }
 
-    fn select_leaving_row(&self) -> Option<(usize, f64, f64)> {
+    fn rebuild_infeas_rows(&mut self) {
+        let p_tol = self.config.primal_tol;
+        self.infeas_rows.clear();
+        self.in_infeas.fill(false);
+        for p in 0..self.num_rows {
+            let v = self.basic_vars[p];
+            let x = self.x_basic[p];
+            if x < self.lb[v] - p_tol || x > self.ub[v] + p_tol {
+                self.in_infeas[p] = true;
+                self.infeas_rows.push(p);
+            }
+        }
+    }
+
+    #[inline]
+    fn track_infeas_row(&mut self, p: usize) {
+        if self.in_infeas[p] {
+            return;
+        }
+        let p_tol = self.config.primal_tol;
+        let v = self.basic_vars[p];
+        let x = self.x_basic[p];
+        if x < self.lb[v] - p_tol || x > self.ub[v] + p_tol {
+            self.in_infeas[p] = true;
+            self.infeas_rows.push(p);
+        }
+    }
+
+    fn select_leaving_row(&mut self) -> Option<(usize, f64, f64)> {
         let p_tol = self.config.primal_tol;
         let mut best_p: Option<usize> = None;
         let mut best_sign = 0.0_f64;
         let mut best_viol = 0.0_f64;
         let mut best_score = 0.0_f64;
 
-        for p in 0..self.num_rows {
-            let v = self.basic_vars[p];
-            let x = self.x_basic[p];
-            let l = self.lb[v];
-            let u = self.ub[v];
-            let (viol, sign) = if x < l - p_tol {
-                (l - x, -1.0)
-            } else if x > u + p_tol {
-                (x - u, 1.0)
+        let mut idx = 0usize;
+        while idx < self.infeas_rows.len() {
+            let row_p = self.infeas_rows[idx];
+            let var = self.basic_vars[row_p];
+            let x_val = self.x_basic[row_p];
+            let lb_v = self.lb[var];
+            let ub_v = self.ub[var];
+            let (viol, sign) = if x_val < lb_v - p_tol {
+                (lb_v - x_val, -1.0)
+            } else if x_val > ub_v + p_tol {
+                (x_val - ub_v, 1.0)
             } else {
+                self.in_infeas[row_p] = false;
+                self.infeas_rows.swap_remove(idx);
                 continue;
             };
-            let score = (viol * viol) / self.dse_weights[p].max(1e-4);
-            if score > best_score {
+            let score = (viol * viol) / self.dse_weights[row_p].max(1e-4);
+            if score > best_score
+                || (score.total_cmp(&best_score).is_eq() && best_p.is_none_or(|bp| row_p < bp))
+            {
                 best_score = score;
-                best_p = Some(p);
+                best_p = Some(row_p);
                 best_sign = sign;
                 best_viol = viol;
             }
+            idx += 1;
         }
 
         best_p.map(|p| (p, best_sign, best_viol))
@@ -1122,7 +1230,7 @@ impl DualSimplexSolver {
         perturbed: bool,
     ) -> Option<(usize, f64, bool)> {
         let d_tol = if perturbed {
-            self.dual_tol() * 0.05
+            self.dual_tol() * 0.005
         } else {
             self.dual_tol()
         };
@@ -1245,36 +1353,75 @@ impl DualSimplexSolver {
             return Some((q, self.row_alpha_vals[q], false));
         }
 
-        // BFRT path: sort candidates by exact ratio (tie-break by largest |alpha|, then var).
-        self.candidates.sort_by(|a, b| {
+        // BFRT path: partition the smallest-ratio prefix in O(k) before falling back to full sort.
+        // Avoids O(k log k) full sorting on wide set-partitioning rows (e.g., 87k candidates).
+        let cand_cmp = |a: &RatioCandidate, b: &RatioCandidate| {
             a.ratio
                 .total_cmp(&b.ratio)
                 .then_with(|| b.abs_alpha.total_cmp(&a.abs_alpha))
                 .then_with(|| a.var.cmp(&b.var))
-        });
+        };
 
         let mut rem_viol = violation;
         let mut stop_idx = 0usize;
         self.tentative_flips.clear();
 
-        while stop_idx < self.candidates.len() {
-            let cand = self.candidates[stop_idx];
-            let j = cand.var;
-            let l = self.lb[j];
-            let u = self.ub[j];
-            if l.is_finite() && u.is_finite() {
-                let span = u - l;
-                let step_reduction = cand.abs_alpha * span;
-                if rem_viol > step_reduction + self.config.primal_tol
-                    && stop_idx + 1 < self.candidates.len()
-                {
-                    self.tentative_flips.push((j, cand.ratio));
-                    rem_viol -= step_reduction;
-                    stop_idx += 1;
-                    continue;
+        let partial_k = 64usize;
+        let mut fully_sorted = false;
+        if self.candidates.len() > partial_k * 2 {
+            self.candidates
+                .select_nth_unstable_by(partial_k - 1, cand_cmp);
+            self.candidates[..partial_k].sort_by(cand_cmp);
+
+            while stop_idx < partial_k {
+                let cand = self.candidates[stop_idx];
+                let j = cand.var;
+                let l = self.lb[j];
+                let u = self.ub[j];
+                if l.is_finite() && u.is_finite() {
+                    let span = u - l;
+                    let step_reduction = cand.abs_alpha * span;
+                    if rem_viol > step_reduction + self.config.primal_tol
+                        && stop_idx + 1 < self.candidates.len()
+                    {
+                        self.tentative_flips.push((j, cand.ratio));
+                        rem_viol -= step_reduction;
+                        stop_idx += 1;
+                        continue;
+                    }
                 }
+                break;
             }
-            break;
+            if stop_idx == partial_k {
+                // Rare case: more than 64 flips needed; sort the remainder.
+                self.candidates[partial_k..].sort_by(cand_cmp);
+                fully_sorted = true;
+            }
+        } else {
+            self.candidates.sort_by(cand_cmp);
+            fully_sorted = true;
+        }
+
+        if fully_sorted {
+            while stop_idx < self.candidates.len() {
+                let cand = self.candidates[stop_idx];
+                let j = cand.var;
+                let l = self.lb[j];
+                let u = self.ub[j];
+                if l.is_finite() && u.is_finite() {
+                    let span = u - l;
+                    let step_reduction = cand.abs_alpha * span;
+                    if rem_viol > step_reduction + self.config.primal_tol
+                        && stop_idx + 1 < self.candidates.len()
+                    {
+                        self.tentative_flips.push((j, cand.ratio));
+                        rem_viol -= step_reduction;
+                        stop_idx += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
         }
 
         // Harris Pass 1 on remaining unflipped candidates [stop_idx..]:
@@ -1289,13 +1436,21 @@ impl DualSimplexSolver {
         let mut best_cand = self.candidates[stop_idx];
         for cand in &self.candidates[stop_idx..] {
             if cand.ratio <= bfrt_theta + 1e-15 {
-                if cand.abs_alpha > best_cand.abs_alpha * (1.0 + 1e-12)
-                    || ((cand.abs_alpha - best_cand.abs_alpha).abs() <= 1e-12 * best_cand.abs_alpha
-                        && cand.ratio < best_cand.ratio)
+                let better = if cand.abs_alpha > best_cand.abs_alpha * (1.0 + 1e-12) {
+                    true
+                } else if (cand.abs_alpha - best_cand.abs_alpha).abs()
+                    <= 1e-12 * best_cand.abs_alpha
                 {
+                    cand.ratio < best_cand.ratio
+                        || (cand.ratio.total_cmp(&best_cand.ratio).is_eq()
+                            && cand.var < best_cand.var)
+                } else {
+                    false
+                };
+                if better {
                     best_cand = *cand;
                 }
-            } else {
+            } else if fully_sorted {
                 break;
             }
         }
@@ -1345,7 +1500,11 @@ impl DualSimplexSolver {
         if any_nz {
             self.factor.ftran_dense(&mut self.flip_rhs);
             for i in 0..self.num_rows {
-                self.x_basic[i] -= self.flip_rhs[i];
+                let d = self.flip_rhs[i];
+                if d != 0.0 {
+                    self.x_basic[i] -= d;
+                    self.track_infeas_row(i);
+                }
             }
         }
     }
@@ -1509,6 +1668,7 @@ impl DualSimplexSolver {
         }
 
         self.factor.ftran_dense(&mut self.x_basic);
+        self.rebuild_infeas_rows();
     }
 
     fn align_nonbasic_statuses(&mut self) {
@@ -1518,6 +1678,256 @@ impl DualSimplexSolver {
             }
             self.var_status[v] =
                 default_nonbasic_status(self.lb[v], self.ub[v], self.reduced_costs[v]);
+        }
+    }
+
+    /// Repairs ONLY strictly dual-infeasible bounded nonbasic variables (`|d| > dual_tol`),
+    /// leaving all dual-degenerate (`|d| <= dual_tol`) variables at their current bounds so
+    /// primal feasibility of an unperturbed basis is preserved.
+    fn repair_dual_infeas_nonbasic(&mut self) {
+        let d_tol = self.dual_tol();
+        for v in 0..self.total_vars {
+            match self.var_status[v] {
+                VarStatus::AtLower
+                    if self.ub[v].is_finite()
+                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
+                        && self.reduced_costs[v] < -d_tol =>
+                {
+                    self.var_status[v] = VarStatus::AtUpper;
+                }
+                VarStatus::AtUpper
+                    if self.lb[v].is_finite()
+                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
+                        && self.reduced_costs[v] > d_tol =>
+                {
+                    self.var_status[v] = VarStatus::AtLower;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn has_unbounded_dual_infeas(&self, d_tol: f64) -> bool {
+        for v in 0..self.total_vars {
+            let d = self.reduced_costs[v];
+            let infeas = match self.var_status[v] {
+                VarStatus::AtLower => d < -d_tol && !self.ub[v].is_finite(),
+                VarStatus::AtUpper => d > d_tol && !self.lb[v].is_finite(),
+                VarStatus::Zero => d.abs() > d_tol,
+                VarStatus::Basic(_) | VarStatus::Fixed => false,
+            };
+            if infeas {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Revised Primal Simplex Phase II cleanup starting from an already primal-feasible basis
+    /// (used right after unperturbing Dual Simplex to eliminate residual dual infeasibility on
+    /// one-sided or free variables without destroying primal feasibility).
+    #[allow(clippy::too_many_lines)]
+    fn run_primal_phase_ii_cleanup(&mut self) -> PhaseResult {
+        let m = self.num_rows;
+        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let p_tol = self.config.primal_tol;
+        let mut primal_iters = 0u64;
+        let mut primal_stall = 0u64;
+        let max_primal_iters = 512u64;
+        let max_primal_stall = 48u64;
+
+        loop {
+            if self.iters >= self.config.max_iters || primal_iters >= max_primal_iters {
+                return PhaseResult::NumericalError;
+            }
+            if primal_iters.is_multiple_of(128)
+                && self.start_time.elapsed().as_secs_f64() >= self.config.time_limit_s
+            {
+                return PhaseResult::TimeLimit;
+            }
+
+            // 1. Primal pricing: find nonbasic variable with largest dual infeasibility.
+            let d_tol = self.dual_tol();
+            let mut best_q: Option<(usize, f64, f64)> = None; // (var, dir in {+1, -1}, viol)
+            for v in 0..self.total_vars {
+                let d = self.reduced_costs[v];
+                let (dir, viol) = match self.var_status[v] {
+                    VarStatus::AtLower if d < -d_tol => (1.0, -d),
+                    VarStatus::AtUpper if d > d_tol => (-1.0, d),
+                    VarStatus::Zero if d.abs() > d_tol => {
+                        if d < 0.0 {
+                            (1.0, -d)
+                        } else {
+                            (-1.0, d)
+                        }
+                    }
+                    _ => continue,
+                };
+                if best_q.is_none_or(|(_, _, bv)| viol > bv) {
+                    best_q = Some((v, dir, viol));
+                }
+            }
+
+            let Some((q, enter_dir, _)) = best_q else {
+                // Verify optimality on a fresh factorization.
+                if self.factor.num_etas() > 0 {
+                    self.refactorize_and_recompute(false);
+                    if self.max_dual_infeas() > d_tol * 10.0 {
+                        continue;
+                    }
+                }
+                self.rebuild_infeas_rows();
+                if self.select_leaving_row().is_some() {
+                    return PhaseResult::NumericalError;
+                }
+                return PhaseResult::Optimal;
+            };
+
+            // 2. FTRAN: alpha_q = B^{-1} a_q. Moving x_q by +enter_dir * theta changes
+            //    x_B[i] by -enter_dir * alpha_q[i] * theta.
+            self.ftran_var_col(q);
+
+            // 3. Harris two-pass primal ratio test (including simple bound-to-bound flip of q).
+            let max_theta = if self.lb[q].is_finite() && self.ub[q].is_finite() {
+                (self.ub[q] - self.lb[q]).max(0.0)
+            } else {
+                f64::INFINITY
+            };
+            let mut harris_theta = max_theta;
+
+            for (&i, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+                let move_coeff = enter_dir * a_i; // x_B[i] changes by -move_coeff * theta
+                if move_coeff.abs() <= PIVOT_TOL {
+                    continue;
+                }
+                let v_i = self.basic_vars[i];
+                if move_coeff > 0.0 && self.lb[v_i].is_finite() {
+                    let slack = (self.x_basic[i] - self.lb[v_i]).max(0.0);
+                    let r_harris = (slack + p_tol) / move_coeff;
+                    if r_harris < harris_theta {
+                        harris_theta = r_harris;
+                    }
+                } else if move_coeff < 0.0 && self.ub[v_i].is_finite() {
+                    let slack = (self.ub[v_i] - self.x_basic[i]).max(0.0);
+                    let r_harris = (slack + p_tol) / (-move_coeff);
+                    if r_harris < harris_theta {
+                        harris_theta = r_harris;
+                    }
+                }
+            }
+
+            if !harris_theta.is_finite() {
+                // Primal unbounded direction -> bail back to Dual Phase I/II.
+                return PhaseResult::NumericalError;
+            }
+
+            // Pass 2: pick largest |alpha| among rows hitting bound within harris_theta.
+            let mut best_leave: Option<(usize, f64, f64, f64)> = None; // (p, alpha_pq, theta, leaving_sign)
+            for (&i, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+                let move_coeff = enter_dir * a_i;
+                if move_coeff.abs() <= PIVOT_TOL {
+                    continue;
+                }
+                let v_i = self.basic_vars[i];
+                let (theta, l_sign) = if move_coeff > 0.0 && self.lb[v_i].is_finite() {
+                    (
+                        ((self.x_basic[i] - self.lb[v_i]).max(0.0)) / move_coeff,
+                        -1.0,
+                    )
+                } else if move_coeff < 0.0 && self.ub[v_i].is_finite() {
+                    (
+                        ((self.ub[v_i] - self.x_basic[i]).max(0.0)) / (-move_coeff),
+                        1.0,
+                    )
+                } else {
+                    continue;
+                };
+                if theta <= harris_theta + 1e-12
+                    && best_leave.is_none_or(|(_, ba, _, _)| a_i.abs() > ba.abs())
+                {
+                    best_leave = Some((i, a_i, theta, l_sign));
+                }
+            }
+
+            // Check if simple bound flip of q is strictly tighter than any leaving row.
+            if best_leave.is_none() || (max_theta.is_finite() && max_theta < harris_theta - 1e-12) {
+                let delta_q = enter_dir * max_theta;
+                for (&i, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+                    self.x_basic[i] -= a_i * delta_q;
+                }
+                self.var_status[q] = if enter_dir > 0.0 {
+                    VarStatus::AtUpper
+                } else {
+                    VarStatus::AtLower
+                };
+                self.iters += 1;
+                primal_iters += 1;
+                primal_stall = 0;
+                continue;
+            }
+
+            let Some((p, pivot_ftran, theta, leaving_sign)) = best_leave else {
+                return PhaseResult::NumericalError;
+            };
+            if theta <= 1e-12 {
+                primal_stall += 1;
+                if primal_stall >= max_primal_stall {
+                    return PhaseResult::NumericalError;
+                }
+            } else {
+                primal_stall = 0;
+            }
+            if pivot_ftran.abs() <= PIVOT_TOL {
+                if self.factor.num_etas() > 0 {
+                    self.refactorize_and_recompute(false);
+                    continue;
+                }
+                return PhaseResult::NumericalError;
+            }
+
+            // 4. BTRAN & pivot row for exact dual update.
+            self.factor.btran_unit(p, &mut self.rho);
+            self.compute_pivot_row();
+
+            let xq_old = self.nonbasic_val(q);
+            let delta_xq = enter_dir * theta;
+            for (&i, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+                if i != p {
+                    self.x_basic[i] -= a_i * delta_xq;
+                }
+            }
+            self.x_basic[p] = xq_old + delta_xq;
+
+            let v_p = self.basic_vars[p];
+            let lambda = self.reduced_costs[q] / pivot_ftran;
+            if lambda != 0.0 {
+                for &j in &self.row_alpha_idx {
+                    self.reduced_costs[j] -= lambda * self.row_alpha_vals[j];
+                }
+                for (&r, &v) in self.rho.indices.iter().zip(self.rho.values.iter()) {
+                    self.dual_y[r] += lambda * v;
+                }
+            }
+            self.reduced_costs[q] = 0.0;
+            self.reduced_costs[v_p] = -lambda;
+
+            self.basic_vars[p] = q;
+            self.var_status[q] = VarStatus::Basic(p);
+            self.var_status[v_p] = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
+                VarStatus::Fixed
+            } else if leaving_sign < 0.0 {
+                VarStatus::AtLower
+            } else {
+                VarStatus::AtUpper
+            };
+
+            self.iters += 1;
+            primal_iters += 1;
+
+            let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
+            if !ft_ok || self.factor.needs_refactor(refactor_freq) {
+                self.refactorize_and_recompute(false);
+            }
         }
     }
 
@@ -1564,8 +1974,125 @@ impl DualSimplexSolver {
         obj
     }
 
-    fn apply_cost_perturbation(&mut self) {
-        let base_mag = (1e-5 * self.max_abs_cost).clamp(1e-5, 1e-3);
+    /// Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
+    /// on cold starts by replacing fixed equality-row logicals with sparse structural columns.
+    ///
+    /// Preserves dual feasibility on models with one-sided variables by restricting crash pivots
+    /// to zero-cost or free structural columns whenever unbounded structural bounds exist.
+    fn apply_triangular_crash_basis(&mut self) {
+        let n = self.num_cols;
+        let m = self.num_rows;
+
+        // Check if any structural variable lacks a finite bound (one-sided or free).
+        let has_unbounded_struct =
+            (0..n).any(|j| !self.lb[j].is_finite() || !self.ub[j].is_finite());
+
+        // Identify fixed equality rows whose logical variable must leave the basis anyway.
+        let mut is_eq_row = vec![false; m];
+        let mut eq_count = 0usize;
+        for (r, slot) in is_eq_row.iter_mut().enumerate() {
+            let lv = n + r;
+            if self.lb[lv].is_finite()
+                && self.ub[lv].is_finite()
+                && (self.ub[lv] - self.lb[lv]).abs() <= 1e-12
+            {
+                *slot = true;
+                eq_count += 1;
+            }
+        }
+        if eq_count == 0 {
+            return;
+        }
+
+        // Collect eligible sparse structural columns deterministically:
+        // (priority_class, col_len, |cost|, col_idx).
+        let mut cands: Vec<(u8, usize, f64, usize)> = Vec::new();
+        for j in 0..n {
+            if self.lb[j].is_finite()
+                && self.ub[j].is_finite()
+                && (self.ub[j] - self.lb[j]).abs() <= 1e-12
+            {
+                continue;
+            }
+            let col_len = self.col_starts[j + 1] - self.col_starts[j];
+            if col_len == 0 || col_len > 16 {
+                continue;
+            }
+            let is_free = !self.lb[j].is_finite() && !self.ub[j].is_finite();
+            let abs_c = self.cost[j].abs();
+            if has_unbounded_struct && !is_free && abs_c > 1e-12 {
+                continue;
+            }
+            let class = if is_free {
+                0
+            } else if abs_c <= 1e-12 {
+                1
+            } else {
+                2
+            };
+            cands.push((class, col_len, abs_c, j));
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut row_marked = vec![false; m];
+        for (class, _, _, j) in cands {
+            let start = self.col_starts[j];
+            let end = self.col_starts[j + 1];
+            let mut max_abs = 0.0_f64;
+            let mut touches_marked = false;
+            for pos in start..end {
+                let r = self.col_rows[pos];
+                let a = self.col_vals[pos].abs();
+                if a <= 1e-12 {
+                    continue;
+                }
+                if row_marked[r] {
+                    touches_marked = true;
+                    break;
+                }
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if touches_marked || max_abs <= 1e-9 {
+                continue;
+            }
+
+            // Pick best unmarked equality row (or any unmarked row for free vars) with strong pivot.
+            let piv_thresh = 0.1 * max_abs;
+            let mut best_row: Option<(usize, f64)> = None;
+            for pos in start..end {
+                let r = self.col_rows[pos];
+                if !is_eq_row[r] && class != 0 {
+                    continue;
+                }
+                let a = self.col_vals[pos].abs();
+                if a >= piv_thresh && best_row.is_none_or(|(_, ba)| a > ba) {
+                    best_row = Some((r, a));
+                }
+            }
+
+            if let Some((r, _)) = best_row {
+                row_marked[r] = true;
+                let logical = n + r;
+                self.basic_vars[r] = j;
+                self.var_status[j] = VarStatus::Basic(r);
+                self.var_status[logical] =
+                    default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
+            }
+        }
+    }
+
+    fn apply_cost_perturbation(&mut self) -> f64 {
+        let base_mag = (1e-6 * self.max_abs_cost).clamp(1e-6, 1e-4);
         for v in 0..self.total_vars {
             let shift = match self.var_status[v] {
                 VarStatus::AtLower => {
@@ -1583,6 +2110,7 @@ impl DualSimplexSolver {
                 self.reduced_costs[v] += shift;
             }
         }
+        base_mag
     }
 
     fn next_rand_unit(&mut self) -> f64 {
@@ -1999,5 +2527,93 @@ mod tests {
         assert_eq!(sol2.status, LpStatus::Optimal);
         assert!((sol2.obj_value - (-2.0)).abs() < 1e-9);
         assert!(sol2.iters <= 2);
+    }
+
+    #[test]
+    fn triangular_crash_basis_and_degenerate_lp_solve_accurately() {
+        // 48-row equality chain (triggers m >= 32 triangular crash basis) plus
+        // duplicate zero-cost / tied-cost columns to stress dual degeneracy & cleanup.
+        let m = 48usize;
+        let mut vars = Vec::new();
+        for i in 0..m {
+            vars.push(Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 0.0,
+            });
+            // Tied-cost parallel columns with same objective = 1.0 to create heavy dual degeneracy.
+            vars.push(Variable {
+                name: format!("y{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 5.0,
+                obj: 1.0,
+            });
+            vars.push(Variable {
+                name: format!("z{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 5.0,
+                obj: 1.0,
+            });
+        }
+        let mut rows = Vec::new();
+        for i in 0..m {
+            let mut cols = vec![
+                ColIdx((3 * i) as u32),
+                ColIdx((3 * i + 1) as u32),
+                ColIdx((3 * i + 2) as u32),
+            ];
+            let mut vals = vec![1.0, 1.0, 1.0];
+            if i > 0 {
+                cols.push(ColIdx((3 * (i - 1)) as u32));
+                vals.push(-0.5);
+            }
+            // Equality rows: x_i + y_i + z_i - 0.5 x_{i-1} = 2.0
+            rows.push(ConstraintRow {
+                name: format!("eq{i}"),
+                sense: RowSense::Eq,
+                lhs: 2.0,
+                rhs: 2.0,
+                cols,
+                vals,
+            });
+        }
+        // Capacity cap on x_i forcing y_i + z_i >= 1.0 for every i -> optimal obj = m * 1.0 = 48.0.
+        for i in 0..m {
+            let mut cols = vec![ColIdx((3 * i) as u32)];
+            let mut vals = vec![1.0];
+            if i > 0 {
+                cols.push(ColIdx((3 * (i - 1)) as u32));
+                vals.push(-0.5);
+            }
+            rows.push(ConstraintRow {
+                name: format!("cap{i}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols,
+                vals,
+            });
+        }
+
+        let prob = MipProblem::new(
+            "crash_degen".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(
+            (sol.obj_value - 48.0).abs() < 1e-6,
+            "expected obj=48.0, got {}",
+            sol.obj_value
+        );
     }
 }
