@@ -39,6 +39,7 @@ CACHE_DIR = BENCH_DIR / "cache" / "instances"
 TOOLS_DIR = BENCH_DIR / "tools"
 SOLCHECKER_BIN = TOOLS_DIR / "bin" / "solchecker"
 SOLU_FILE = MANIFEST_DIR / "miplib2017-v38.solu"
+TIER0_SOLU_FILE = FIXTURE_DIR / "tier0.solu"
 RUST_SOLVER_BIN = ROOT / "target" / "release" / "solver"
 
 MIPLIB_INSTANCE_BASE = "https://miplib.zib.de/WebData/instances"
@@ -75,6 +76,14 @@ class RunResult:
     solchecker_ok: bool | None
     solu_ok: bool
     errors: list[str]
+    internal_time_s: float | None = None
+    lp_iters: int | None = None
+    cuts_applied: int | None = None
+    parse_s: float | None = None
+    presolve_s: float | None = None
+    root_lp_s: float | None = None
+    cuts_s: float | None = None
+    search_s: float | None = None
 
 
 def parse_solu(path: Path) -> dict[str, SoluEntry]:
@@ -271,7 +280,25 @@ def run_rust_solver(mps: Path, time_limit: float, seed: int, workdir: Path) -> t
         "--quiet",
     ]
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, check=False)
+    watchdog = max(time_limit + 30.0, 35.0)
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.perf_counter() - t0
+        return (
+            {
+                "status": "TIMEOUT",
+                "primal": None,
+                "dual": None,
+                "nodes": None,
+                "wall_time_s": elapsed,
+                "internal_time_s": None,
+                "error": f"process watchdog timeout after {watchdog:.1f}s",
+            },
+            None,
+        )
     elapsed = time.perf_counter() - t0
     if not json_path.exists():
         return (
@@ -281,22 +308,47 @@ def run_rust_solver(mps: Path, time_limit: float, seed: int, workdir: Path) -> t
                 "dual": None,
                 "nodes": None,
                 "wall_time_s": elapsed,
+                "internal_time_s": None,
                 "error": f"exit={proc.returncode} stderr={proc.stderr.strip()}",
             },
             None,
         )
     data = json.loads(json_path.read_text())
+    phases = data.get("phases") or {}
     return (
         {
             "status": data.get("status", "UNKNOWN"),
             "primal": data.get("primal_bound"),
             "dual": data.get("dual_bound"),
             "nodes": data.get("nodes"),
-            "wall_time_s": float(data.get("wall_time_s", elapsed)),
+            "wall_time_s": elapsed,
+            "internal_time_s": float(data["wall_time_s"]) if data.get("wall_time_s") is not None else None,
+            "lp_iters": data.get("lp_iters"),
+            "cuts_applied": data.get("cuts_applied"),
+            "parse_s": phases.get("parse_s"),
+            "presolve_s": phases.get("presolve_s"),
+            "root_lp_s": phases.get("root_lp_s"),
+            "cuts_s": phases.get("cuts_s"),
+            "search_s": phases.get("search_s"),
             "error": None,
         },
         sol_path if sol_path.exists() else None,
     )
+
+
+def parse_highs_model_status(ms: str) -> str:
+    low = ms.strip().lower()
+    if low == "optimal":
+        return "OPTIMAL"
+    if "infeasible" in low and "unbounded" in low:
+        return "INFEASIBLE_OR_UNBOUNDED"
+    if low == "infeasible":
+        return "INFEASIBLE"
+    if low == "unbounded":
+        return "UNBOUNDED"
+    if "time limit" in low:
+        return "TIME_LIMIT"
+    return "UNKNOWN"
 
 
 def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
@@ -316,7 +368,24 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
         str(raw_sol),
     ]
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, check=False)
+    watchdog = max(time_limit + 30.0, 35.0)
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.perf_counter() - t0
+        return (
+            {
+                "status": "TIMEOUT",
+                "primal": None,
+                "dual": None,
+                "nodes": None,
+                "wall_time_s": elapsed,
+                "error": f"highs watchdog timeout after {watchdog:.1f}s",
+            },
+            None,
+        )
     elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
 
@@ -330,15 +399,7 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
         lines = raw_sol.read_text().splitlines()
         for idx, line in enumerate(lines):
             if line.strip() == "Model status" and idx + 1 < len(lines):
-                ms = lines[idx + 1].strip().lower()
-                if ms == "optimal":
-                    status = "OPTIMAL"
-                elif ms == "infeasible":
-                    status = "INFEASIBLE"
-                elif "unbounded" in ms:
-                    status = "UNBOUNDED"
-                elif "time limit" in ms:
-                    status = "TIME_LIMIT"
+                status = parse_highs_model_status(lines[idx + 1])
             elif line.strip() == "Feasible":
                 has_feasible = True
             elif line.startswith("Objective "):
@@ -370,10 +431,9 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
     if m_nodes:
         nodes = int(m_nodes.group(1))
     if status == "UNKNOWN":
-        if "Model status      : Optimal" in out:
-            status = "OPTIMAL"
-        elif "Model status      : Infeasible" in out:
-            status = "INFEASIBLE"
+        m_ms = re.search(r"Model status\s*:\s*(.+)", out)
+        if m_ms:
+            status = parse_highs_model_status(m_ms.group(1))
         elif "Time limit reached" in out or "Parser reached timeout" in out:
             status = "TIME_LIMIT"
 
@@ -418,7 +478,24 @@ def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[di
         "quit",
     ]
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, check=False)
+    watchdog = max(time_limit + 30.0, 35.0)
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.perf_counter() - t0
+        return (
+            {
+                "status": "TIMEOUT",
+                "primal": None,
+                "dual": None,
+                "nodes": None,
+                "wall_time_s": elapsed,
+                "error": f"scip watchdog timeout after {watchdog:.1f}s",
+            },
+            None,
+        )
     elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
 
@@ -428,6 +505,8 @@ def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[di
         st = m_stat.group(1).lower()
         if "optimal solution found" in st:
             status = "OPTIMAL"
+        elif "infeasible" in st and "unbounded" in st:
+            status = "INFEASIBLE_OR_UNBOUNDED"
         elif "infeasible" in st:
             status = "INFEASIBLE"
         elif "unbounded" in st:
@@ -504,13 +583,33 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
         str(raw_sol),
     ]
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, cwd=workdir, capture_output=True, text=True, check=False)
+    watchdog = max(time_limit + 30.0, 35.0)
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.perf_counter() - t0
+        return (
+            {
+                "status": "TIMEOUT",
+                "primal": None,
+                "dual": None,
+                "nodes": None,
+                "wall_time_s": elapsed,
+                "error": f"cbc watchdog timeout after {watchdog:.1f}s",
+            },
+            None,
+        )
     elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
 
     status = "UNKNOWN"
+    out_low = out.lower()
     if "Result - Optimal solution found" in out:
         status = "OPTIMAL"
+    elif "infeasible or unbounded" in out_low or "unbounded or infeasible" in out_low:
+        status = "INFEASIBLE_OR_UNBOUNDED"
     elif (
         "Result - Problem proven infeasible" in out
         or "Result - Linear relaxation infeasible" in out
@@ -615,32 +714,136 @@ def verify_solution_files(mps: Path, sol_path: Path) -> tuple[bool, bool | None,
     return check_ok, solchecker_ok, errors
 
 
-def check_solu_consistency(
-    status: str, primal: float | None, dual: float | None, entry: SoluEntry | None
-) -> tuple[bool, list[str]]:
-    if entry is None or entry.kind in ("unkn", "unbd"):
-        return True, []
+def obj_tol(val_a: float, val_b: float = 0.0) -> float:
+    return max(OBJ_ABS_TOL, OBJ_REL_TOL * max(1.0, abs(val_a), abs(val_b)))
+
+
+def validate_self_consistency(
+    status: str,
+    primal: float | None,
+    dual: float | None,
+    has_sol: bool,
+) -> list[str]:
+    """Validates status/bound/solution invariants independent of any external .solu oracle."""
     errors: list[str] = []
+    if status in ("ERROR", "UNKNOWN", "TIMEOUT"):
+        errors.append(f"invalid or inconclusive solver status '{status}'")
+        return errors
+
+    if status == "OPTIMAL":
+        if primal is None or not math.isfinite(primal):
+            errors.append("claimed OPTIMAL without finite primal bound")
+        if dual is None or not math.isfinite(dual):
+            errors.append("claimed OPTIMAL without finite dual bound")
+        if not has_sol:
+            errors.append("claimed OPTIMAL without a verified .sol solution file")
+        if primal is not None and dual is not None:
+            tol = obj_tol(primal, dual)
+            if abs(primal - dual) > tol:
+                errors.append(
+                    f"claimed OPTIMAL with inconsistent bounds: primal={primal} vs dual={dual} (tol={tol:.2e})"
+                )
+    elif status == "INFEASIBLE":
+        if primal is not None or has_sol:
+            errors.append("claimed INFEASIBLE while also reporting a primal solution")
+
+    if primal is not None and dual is not None and math.isfinite(primal) and math.isfinite(dual):
+        tol = obj_tol(primal, dual)
+        if dual > primal + tol:
+            errors.append(f"inverted bounds: dual={dual} > primal={primal}")
+
+    return errors
+
+
+def check_solu_consistency(
+    status: str,
+    primal: float | None,
+    dual: float | None,
+    entry: SoluEntry | None,
+    *,
+    has_sol: bool | None = None,
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    if has_sol is None:
+        has_sol = primal is not None
+    errors.extend(validate_self_consistency(status, primal, dual, has_sol))
+
+    if entry is None or entry.kind == "unkn":
+        return len(errors) == 0, errors
+
     if entry.kind == "opt" and entry.value is not None:
         opt = entry.value
-        tol = max(OBJ_ABS_TOL, OBJ_REL_TOL * max(1.0, abs(opt)))
-        if status == "INFEASIBLE":
-            errors.append(f"claimed INFEASIBLE on known OPTIMAL ({opt})")
+        tol = obj_tol(opt)
+        if status in ("INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
+            errors.append(f"claimed {status} on known OPTIMAL ({opt})")
+        if status == "OPTIMAL":
+            if primal is not None and abs(primal - opt) > tol:
+                errors.append(f"claimed OPTIMAL primal {primal} != known opt {opt}")
+            if dual is not None and abs(dual - opt) > tol:
+                errors.append(f"claimed OPTIMAL dual {dual} != known opt {opt}")
         if dual is not None and dual > opt + tol:
             errors.append(f"invalid dual bound {dual} > known opt {opt}")
         if primal is not None and primal < opt - tol:
             errors.append(f"impossible primal {primal} < known opt {opt}")
     elif entry.kind == "best" and entry.value is not None:
         bks = entry.value
-        tol = max(OBJ_ABS_TOL, OBJ_REL_TOL * max(1.0, abs(bks)))
-        if status == "INFEASIBLE":
-            errors.append(f"claimed INFEASIBLE on known feasible BKS ({bks})")
+        tol = obj_tol(bks)
+        if status in ("INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
+            errors.append(f"claimed {status} on known feasible BKS ({bks})")
         if dual is not None and dual > bks + tol:
             errors.append(f"invalid dual bound {dual} > known BKS {bks}")
     elif entry.kind == "inf":
-        if primal is not None or status == "OPTIMAL":
-            errors.append("claimed feasible/optimal on known INFEASIBLE instance")
+        if primal is not None or status in ("OPTIMAL", "UNBOUNDED"):
+            errors.append(f"claimed {status}/feasible on known INFEASIBLE instance")
+    elif entry.kind == "unbd":
+        if status in ("OPTIMAL", "INFEASIBLE"):
+            errors.append(f"claimed {status} on known UNBOUNDED instance")
     return len(errors) == 0, errors
+
+
+def check_cross_solver_consistency(all_results: list[RunResult]) -> None:
+    """Flags contradictions between solvers evaluated on the same instance."""
+    by_inst: dict[str, list[RunResult]] = {}
+    for r in all_results:
+        by_inst.setdefault(r.instance, []).append(r)
+
+    for inst, rows in by_inst.items():
+        if len(rows) < 2:
+            continue
+        opt_rows = [
+            r
+            for r in rows
+            if r.status == "OPTIMAL" and r.primal is not None and r.check_ok and r.solchecker_ok is not False
+        ]
+        inf_rows = [r for r in rows if r.status == "INFEASIBLE" and r.check_ok]
+
+        if opt_rows:
+            ref_opt = opt_rows[0].primal
+            assert ref_opt is not None
+            tol = obj_tol(ref_opt)
+            for r in rows:
+                if r.status in ("INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
+                    r.errors.append(
+                        f"cross-solver contradiction on {inst}: claimed {r.status} while {opt_rows[0].solver} proved OPTIMAL ({ref_opt})"
+                    )
+                    r.solu_ok = False
+                elif r.status == "OPTIMAL" and r.primal is not None and abs(r.primal - ref_opt) > tol:
+                    r.errors.append(
+                        f"cross-solver contradiction on {inst}: OPTIMAL {r.primal} != {opt_rows[0].solver} OPTIMAL {ref_opt}"
+                    )
+                    r.solu_ok = False
+                elif r.dual is not None and r.dual > ref_opt + tol:
+                    r.errors.append(
+                        f"cross-solver contradiction on {inst}: dual {r.dual} > {opt_rows[0].solver} OPTIMAL {ref_opt}"
+                    )
+                    r.solu_ok = False
+        if inf_rows:
+            for r in rows:
+                if r.status in ("OPTIMAL", "UNBOUNDED") or r.primal is not None:
+                    r.errors.append(
+                        f"cross-solver contradiction on {inst}: claimed {r.status} while {inf_rows[0].solver} proved INFEASIBLE"
+                    )
+                    r.solu_ok = False
 
 
 def eval_one(
@@ -662,14 +865,17 @@ def eval_one(
 
         check_ok = True
         solchecker_ok: bool | None = None
-        if sol_path is not None and sol_path.exists():
+        has_sol = sol_path is not None and sol_path.exists() and sol_path.stat().st_size > 0
+        if has_sol and sol_path is not None:
             check_ok, solchecker_ok, v_errs = verify_solution_files(mps, sol_path)
             errors.extend(v_errs)
 
         solu_ok, s_errs = check_solu_consistency(
-            res["status"], res["primal"], res["dual"], solu_map.get(inst)
+            res["status"], res["primal"], res["dual"], solu_map.get(inst), has_sol=has_sol
         )
         errors.extend(s_errs)
+        if not solu_ok and res["status"] in ("ERROR", "UNKNOWN", "TIMEOUT"):
+            check_ok = False
 
         if check_repeatability and solver_name == "solver":
             rep_dir = workdir / "rep"
@@ -688,7 +894,7 @@ def eval_one(
         if res["primal"] is not None and res["dual"] is not None:
             denom = max(abs(res["primal"]), abs(res["dual"]), 1e-10)
             gap_pct = abs(res["primal"] - res["dual"]) / denom * 100.0
-        elif res["status"] in ("OPTIMAL", "INFEASIBLE"):
+        elif res["status"] in ("OPTIMAL", "INFEASIBLE") and check_ok and solu_ok:
             gap_pct = 0.0
 
         return RunResult(
@@ -704,6 +910,14 @@ def eval_one(
             solchecker_ok=solchecker_ok,
             solu_ok=solu_ok,
             errors=errors,
+            internal_time_s=res.get("internal_time_s"),
+            lp_iters=res.get("lp_iters"),
+            cuts_applied=res.get("cuts_applied"),
+            parse_s=res.get("parse_s"),
+            presolve_s=res.get("presolve_s"),
+            root_lp_s=res.get("root_lp_s"),
+            cuts_s=res.get("cuts_s"),
+            search_s=res.get("search_s"),
         )
 
 
@@ -745,6 +959,8 @@ def run_benchmark(
     check_repeatability: bool,
 ) -> int:
     solu_map = parse_solu(SOLU_FILE)
+    if tier == 0 and TIER0_SOLU_FILE.exists():
+        solu_map.update(parse_solu(TIER0_SOLU_FILE))
 
     if tier == 0:
         fixtures = sorted(FIXTURE_DIR.glob("*.mps"))
@@ -794,6 +1010,8 @@ def run_benchmark(
                     elif r.status == "INFEASIBLE":
                         tier0_ref[r.instance] = SoluEntry("inf", None)
 
+    check_cross_solver_consistency(all_results)
+
     # Save structured outputs
     out_dir = BENCH_DIR / "results" / "latest"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -814,6 +1032,14 @@ def run_benchmark(
                 "gap_pct",
                 "nodes",
                 "wall_time_s",
+                "internal_time_s",
+                "lp_iters",
+                "cuts_applied",
+                "parse_s",
+                "presolve_s",
+                "root_lp_s",
+                "cuts_s",
+                "search_s",
                 "check_ok",
                 "solchecker_ok",
                 "solu_ok",
@@ -834,19 +1060,21 @@ def run_benchmark(
         rows = [r for r in all_results if r.solver == sname]
         if not rows:
             continue
-        solved = sum(1 for r in rows if r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED"))
-        failures = sum(
-            1
-            for r in rows
-            if (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or bool(r.errors)
-        )
+        def is_failed(r: RunResult) -> bool:
+            return (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or bool(r.errors)
+
+        def is_verified_solved(r: RunResult) -> bool:
+            return (not is_failed(r)) and r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED")
+
+        solved = sum(1 for r in rows if is_verified_solved(r))
+        failures = sum(1 for r in rows if is_failed(r))
         total_failures += failures
         times = [
-            min(r.wall_time_s, time_limit) if r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") else time_limit
+            min(r.wall_time_s, time_limit) if is_verified_solved(r) else time_limit
             for r in rows
         ]
         sgm = shifted_geom_mean(times, shift=10.0)
-        unsolved_gaps = [r.gap_pct for r in rows if r.status not in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") and r.gap_pct is not None]
+        unsolved_gaps = [r.gap_pct for r in rows if not is_verified_solved(r) and r.gap_pct is not None]
         gap_str = f"{sum(unsolved_gaps)/len(unsolved_gaps):.2f}%" if unsolved_gaps else "—"
         print(
             f"| {sname} | {solver_version(sname)} | {len(rows)} | {solved}/{len(rows)} | {failures} | {sgm:.3f}s | {gap_str} |"
