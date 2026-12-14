@@ -169,20 +169,19 @@ pub fn run_root_cut_loop(
         );
         check_pool_slice(&pool[mark..], "root_cut_cmir");
 
-        // 2. Separate Generalized Lifted Flow-Cover cuts on fixed-charge flow rows.
-        if pool.len() < 40 {
-            let mark = pool.len();
-            separate_flow_cover_cuts(
-                lp,
-                &cur_primal,
-                &is_int,
-                &vubs,
-                orig_num_rows,
-                max_cut_nnz,
-                &mut pool,
-            );
-            check_pool_slice(&pool[mark..], "root_cut_flow_cover");
-        }
+        // 2. Separate Generalized Lifted Flow-Cover cuts on fixed-charge flow rows
+        //    (let them compete fairly in the efficacy-ranked orthogonal cut pool).
+        let mark = pool.len();
+        separate_flow_cover_cuts(
+            lp,
+            &cur_primal,
+            &is_int,
+            &vubs,
+            orig_num_rows,
+            max_cut_nnz,
+            &mut pool,
+        );
+        check_pool_slice(&pool[mark..], "root_cut_flow_cover");
 
         // 3. Separate Binary Clique cuts from conflict/knapsack graph (first 2 rounds on medium models).
         if round < 2 && orig_num_rows <= 600 {
@@ -2613,9 +2612,12 @@ fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<VubInfo>> {
         let a1 = lp.row_vals[start + 1];
 
         let mut try_pair = |cont: usize, a_cont: f64, bin: usize, a_bin: f64, rhs: f64| {
-            if reduced.vars[cont].var_type != VarType::Continuous
-                || reduced.vars[bin].var_type != VarType::Binary
-            {
+            let bin_is_01 = matches!(
+                reduced.vars[bin].var_type,
+                VarType::Binary | VarType::Integer
+            ) && lp.col_lb[bin] >= -1e-9
+                && lp.col_ub[bin] <= 1.0 + 1e-9;
+            if reduced.vars[cont].var_type != VarType::Continuous || !bin_is_01 {
                 return;
             }
             if a_cont > 1e-9 && a_bin < -1e-9 {

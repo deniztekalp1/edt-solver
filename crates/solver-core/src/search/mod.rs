@@ -8,6 +8,7 @@
 //! - Reduced-cost fixing at root and child nodes.
 //! - Root and periodic primal heuristics (rounding, LP-repair, LP-guided diving).
 
+pub mod feas_jump;
 pub mod heuristics;
 
 use crate::index::{ColIdx, NodeId};
@@ -15,6 +16,7 @@ use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus, VarStat
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip};
 use crate::problem::{MipProblem, ObjSense, VarType};
+use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{
     polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_feasibility_pump,
     try_rins_dive, try_rounding_heuristic, try_shift_and_propagate, verify_original_solution,
@@ -261,6 +263,35 @@ pub fn run_branch_and_bound(
                 .collect();
             let has_continuous = int_vars.len() < n;
             let (down_locks, up_locks) = compute_var_locks(&lp);
+
+            // Pre-LP Feasibility Jump on huge models (LP-free, deterministic work budget):
+            // finds verified primals even when a 50k–300k-row root LP takes several seconds.
+            if config.enable_heuristics
+                && config.allow_submip
+                && restart_idx == 0
+                && inc.min_obj.is_none()
+                && (lp.num_rows >= 15_000 || lp.num_cols >= 25_000)
+            {
+                let solve_deadline =
+                    start_time + std::time::Duration::from_secs_f64(config.time_limit_s.max(0.0));
+                if let Some((_obj, sol)) = try_feasibility_jump(
+                    orig_problem,
+                    &cur_reduced,
+                    &cur_map,
+                    &lean_lp,
+                    None,
+                    None,
+                    FeasJumpConfig {
+                        max_work_ops: 3_500_000,
+                        deadline: solve_deadline,
+                        seed: config.seed.wrapping_add(701),
+                        best_min_obj: inc.min_obj,
+                    },
+                    &mut lp_iters,
+                ) {
+                    inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                }
+            }
 
             // Phase 1: Solve root LP relaxation with a persistent lean LP solver.
             let root_t0 = Instant::now();
@@ -643,6 +674,43 @@ pub fn run_branch_and_bound(
                         &mut lp_iters,
                     ) {
                         inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                    }
+                }
+
+                // LP-seeded Feasibility Jump (Luteberget & Sartor 2023): fast, LP-free Lagrangian
+                // local search with exact convex slope-sweep jumps + mixed-integer LP polish.
+                if config.allow_submip && restart_idx == 0 {
+                    let need_fj = inc.min_obj.is_none_or(|best_min| {
+                        !gap_closed(best_min, root_min_dual)
+                            && (best_min - root_min_dual) > 0.02 * (1.0 + best_min.abs())
+                    });
+                    let rem_fj =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
+                    if need_fj && rem_fj > 0.15 {
+                        let solve_deadline = start_time
+                            + std::time::Duration::from_secs_f64(config.time_limit_s.max(0.0));
+                        let work_budget = if inc.min_obj.is_none() {
+                            8_000_000
+                        } else {
+                            4_000_000
+                        };
+                        if let Some((_obj, sol)) = try_feasibility_jump(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lean_lp,
+                            Some(&root_sol.primal),
+                            Some(&mut lean_solver),
+                            FeasJumpConfig {
+                                max_work_ops: work_budget,
+                                deadline: solve_deadline,
+                                seed: config.seed.wrapping_add(733),
+                                best_min_obj: inc.min_obj,
+                            },
+                            &mut lp_iters,
+                        ) {
+                            inc.try_accept(orig_problem, sol, NodeId(0), start_time, &mut trace);
+                        }
                     }
                 }
 
