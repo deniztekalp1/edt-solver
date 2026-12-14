@@ -10,19 +10,22 @@
 
 pub mod feas_jump;
 pub mod heuristics;
+mod telemetry;
 
 use crate::budget::{Budget, Timer};
 use crate::index::{ColIdx, NodeId};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus, VarStatus};
 use crate::paranoia::DebugSolution;
-use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_budget};
+use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{
     polish_binary_incumbent, polish_reduced_solution, try_diving_heuristic, try_feasibility_pump,
     try_rins_dive, try_rounding_heuristic, try_shift_and_propagate, verify_original_solution,
 };
-use crate::stats::{SolveStatus, TraceEvent};
+use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
+use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
+use crate::toggles::{Component, SolverToggles};
 use crate::types::ExactLpDual;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, VecDeque};
@@ -55,6 +58,8 @@ pub struct SearchConfig {
     pub max_nodes: Option<u64>,
     /// Whether heavy root/periodic heuristics (Feasibility Pump, Sub-MIP RINS, 1-opt polish) are enabled.
     pub allow_submip: bool,
+    /// Per-component ablation toggles.
+    pub toggles: SolverToggles,
 }
 
 /// Output produced by the B&B engine (in original problem space).
@@ -69,8 +74,10 @@ pub struct SearchOutput {
     pub cuts_applied: u64,
     pub root_lp_s: f64,
     pub cuts_s: f64,
+    pub heuristics_s: f64,
     pub search_s: f64,
     pub trace: Vec<TraceEvent>,
+    pub telemetry: SubsystemTelemetry,
 }
 
 /// Single bound tightening applied on the path from root to a B&B node.
@@ -219,6 +226,7 @@ pub type CutHook<'a> = &'a mut dyn FnMut(
     &[f64],
     Option<&DebugSolution>,
     &mut u64,
+    &mut SubsystemTelemetry,
 ) -> usize;
 
 /// Runs exact Branch-and-Bound on `reduced` (mapped to `orig_problem` via `map`).
@@ -238,14 +246,10 @@ pub fn run_branch_and_bound(
     let mut cur_reduced = reduced.clone();
     let mut cur_map = map.clone();
     let mut cur_init_conflicts: Vec<(usize, bool, usize, bool)> = initial_conflicts.to_vec();
-    let mut lp_iters = 0u64;
-    let mut cuts_applied = 0u64;
-    let mut root_lp_s = 0.0_f64;
-    let mut cuts_s = 0.0_f64;
+    let mut metrics = SearchMetrics::start();
     let obj_is_integral = is_objective_integral(orig_problem);
     let mut inc = IncumbentTracker::default();
     let mut root_min_dual = f64::NEG_INFINITY;
-    let search_t0 = Timer::start();
 
     // Root loop supporting true root restarts (re-presolving after heavy reduced-cost fixing).
     let (mut lp, mut lp_solver, root_sol, int_vars, down_locks, up_locks, has_continuous, mut fbbt) = {
@@ -276,23 +280,30 @@ pub fn run_branch_and_bound(
                 let rem = budget.remaining_secs();
                 if rem > 0.5 {
                     let cap_s = (rem * 0.06).min(0.25);
-                    if let Some((_obj, sol)) = try_feasibility_jump(
-                        orig_problem,
-                        &cur_reduced,
-                        &cur_map,
-                        &lean_lp,
-                        None,
-                        None,
-                        FeasJumpConfig {
-                            max_work_ops: 1_500_000,
-                            budget: budget.sub_budget(cap_s),
-                            seed: config.seed.wrapping_add(701),
-                            best_min_obj: inc.min_obj,
+                    let best_min_snap = inc.min_obj;
+                    run_timed_heuristic(
+                        Component::FeasJump,
+                        config.toggles.is_enabled(Component::FeasJump),
+                        &mut metrics,
+                        |iters| {
+                            try_feasibility_jump(
+                                orig_problem,
+                                &cur_reduced,
+                                &cur_map,
+                                &lean_lp,
+                                None,
+                                None,
+                                FeasJumpConfig {
+                                    max_work_ops: 1_500_000,
+                                    budget: budget.sub_budget(cap_s),
+                                    seed: config.seed.wrapping_add(701),
+                                    best_min_obj: best_min_snap,
+                                },
+                                iters,
+                            )
                         },
-                        &mut lp_iters,
-                    ) {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
-                    }
+                        |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                    );
                 }
             }
 
@@ -300,66 +311,33 @@ pub fn run_branch_and_bound(
             let root_t0 = Timer::start();
             let mut lean_solver = DualSimplexSolver::new(&lean_lp, true);
             let root_lp_cfg = LpConfig {
-                max_iters: budget.remaining_lp_iters(lp_iters, 200_000) as u64,
+                max_iters: budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64,
                 time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
                 seed: config.seed.wrapping_add(u64::from(restart_idx) * 1009),
                 ..LpConfig::default()
             };
             let mut root_sol =
                 lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
-            lp_iters += root_sol.iters;
-            root_lp_s += root_t0.elapsed_s();
+            metrics.lp_iters += root_sol.iters;
+            metrics.root_lp_s += root_t0.elapsed_s();
 
             match root_sol.status {
                 LpStatus::Infeasible => {
                     if restart_idx > 0 && inc.orig_obj.is_some() {
-                        return SearchOutput {
-                            status: SolveStatus::Optimal,
-                            primal_bound: inc.orig_obj,
-                            dual_bound: inc.orig_obj,
-                            solution: inc.orig_sol,
-                            nodes: 1,
-                            lp_iters,
-                            cuts_applied,
-                            root_lp_s,
-                            cuts_s,
-                            search_s: search_t0.elapsed_s(),
+                        return metrics.finish(
+                            SolveStatus::Optimal,
+                            inc.orig_obj,
+                            inc.orig_obj,
+                            inc.orig_sol,
+                            1,
                             trace,
-                        };
+                        );
                     }
-                    return SearchOutput {
-                        status: SolveStatus::Infeasible,
-                        primal_bound: None,
-                        dual_bound: None,
-                        solution: None,
-                        nodes: 1,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s,
-                        search_s: 0.0,
-                        trace,
-                    };
+                    return metrics.finish(SolveStatus::Infeasible, None, None, None, 1, trace);
                 }
                 LpStatus::Unbounded => {
-                    // An unbounded LP relaxation does NOT imply an unbounded MIP unless integer
-                    // feasibility is established (Meyer's theorem for rational MILPs).
-                    // If we have integer variables and no incumbent yet, solve the zero-objective
-                    // feasibility MIP to distinguish `Infeasible` from `Unbounded`.
                     if int_vars.is_empty() || inc.orig_sol.is_some() {
-                        return SearchOutput {
-                            status: SolveStatus::Unbounded,
-                            primal_bound: None,
-                            dual_bound: None,
-                            solution: None,
-                            nodes: 1,
-                            lp_iters,
-                            cuts_applied,
-                            root_lp_s,
-                            cuts_s,
-                            search_s: search_t0.elapsed_s(),
-                            trace,
-                        };
+                        return metrics.finish(SolveStatus::Unbounded, None, None, None, 1, trace);
                     }
                     let mut feas_orig = orig_problem.clone();
                     feas_orig.obj_offset = 0.0;
@@ -382,6 +360,7 @@ pub fn run_branch_and_bound(
                         enable_heuristics: true,
                         max_nodes: config.max_nodes,
                         allow_submip: false,
+                        toggles: config.toggles.clone(),
                     };
                     let feas_out = run_branch_and_bound(
                         &feas_orig,
@@ -394,7 +373,7 @@ pub fn run_branch_and_bound(
                         Vec::new(),
                         None,
                     );
-                    lp_iters += feas_out.lp_iters;
+                    metrics.lp_iters += feas_out.lp_iters;
                     let total_nodes = 1 + feas_out.nodes;
                     let resolved_status = match feas_out.status {
                         SolveStatus::Infeasible => SolveStatus::Infeasible,
@@ -409,19 +388,7 @@ pub fn run_branch_and_bound(
                         SolveStatus::IterationLimit => SolveStatus::IterationLimit,
                         _ => SolveStatus::TimeLimit,
                     };
-                    return SearchOutput {
-                        status: resolved_status,
-                        primal_bound: None,
-                        dual_bound: None,
-                        solution: None,
-                        nodes: total_nodes,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s,
-                        search_s: search_t0.elapsed_s(),
-                        trace,
-                    };
+                    return metrics.finish(resolved_status, None, None, None, total_nodes, trace);
                 }
                 LpStatus::TimeLimit | LpStatus::IterationLimit | LpStatus::NumericalError => {
                     let db = if root_min_dual.is_finite() {
@@ -429,26 +396,14 @@ pub fn run_branch_and_bound(
                     } else {
                         root_sol.safe_dual_bound.map(ExactLpDual::value)
                     };
-                    let status = if budget.lp_iters_exceeded(lp_iters)
+                    let status = if budget.lp_iters_exceeded(metrics.lp_iters)
                         || root_sol.status == LpStatus::IterationLimit
                     {
                         SolveStatus::IterationLimit
                     } else {
                         SolveStatus::TimeLimit
                     };
-                    return SearchOutput {
-                        status,
-                        primal_bound: inc.orig_obj,
-                        dual_bound: db,
-                        solution: inc.orig_sol,
-                        nodes: 1,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s,
-                        search_s: search_t0.elapsed_s(),
-                        trace,
-                    };
+                    return metrics.finish(status, inc.orig_obj, db, inc.orig_sol, 1, trace);
                 }
                 LpStatus::Optimal => {}
             }
@@ -468,19 +423,14 @@ pub fn run_branch_and_bound(
                             elapsed_s: budget.elapsed_secs(),
                         });
                     }
-                    return SearchOutput {
-                        status: SolveStatus::Optimal,
-                        primal_bound: Some(obj),
-                        dual_bound: Some(obj),
-                        solution: inc.orig_sol,
-                        nodes: 1,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s,
-                        search_s: search_t0.elapsed_s(),
+                    return metrics.finish(
+                        SolveStatus::Optimal,
+                        Some(obj),
+                        Some(obj),
+                        inc.orig_sol,
+                        1,
                         trace,
-                    };
+                    );
                 }
             }
 
@@ -488,68 +438,86 @@ pub fn run_branch_and_bound(
             if config.enable_heuristics {
                 let rem_pre = budget.remaining_secs();
                 if rem_pre > 0.2 {
-                    if let Some((_obj, sol)) = try_rounding_heuristic(
-                        orig_problem,
-                        &cur_reduced,
-                        &cur_map,
-                        &lean_lp,
-                        &mut lean_solver,
-                        &lean_lp.col_lb,
-                        &lean_lp.col_ub,
-                        &root_sol.primal,
-                        &root_sol.basis,
-                        &down_locks,
-                        &up_locks,
-                        has_continuous,
-                        budget.sub_budget(0.12),
-                        config.seed.wrapping_add(u64::from(restart_idx) * 31),
-                        &mut lp_iters,
-                    ) {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                    run_timed_heuristic(
+                        Component::Rounding,
+                        config.toggles.is_enabled(Component::Rounding),
+                        &mut metrics,
+                        |iters| {
+                            try_rounding_heuristic(
+                                orig_problem,
+                                &cur_reduced,
+                                &cur_map,
+                                &lean_lp,
+                                &mut lean_solver,
+                                &lean_lp.col_lb,
+                                &lean_lp.col_ub,
+                                &root_sol.primal,
+                                &root_sol.basis,
+                                &down_locks,
+                                &up_locks,
+                                has_continuous,
+                                budget.sub_budget(0.12),
+                                config.seed.wrapping_add(u64::from(restart_idx) * 31),
+                                iters,
+                            )
+                        },
+                        |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                    );
+                    if inc.min_obj.is_none() {
+                        run_timed_heuristic(
+                            Component::Diving,
+                            config.toggles.is_enabled(Component::Diving),
+                            &mut metrics,
+                            |iters| {
+                                try_diving_heuristic(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lean_lp,
+                                    &mut lean_solver,
+                                    &lean_lp.col_lb,
+                                    &lean_lp.col_ub,
+                                    &root_sol.primal,
+                                    &root_sol.basis,
+                                    &down_locks,
+                                    &up_locks,
+                                    0,
+                                    200,
+                                    budget.sub_budget(0.12),
+                                    config.seed,
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
-                    if inc.min_obj.is_none()
-                        && let Some((_obj, sol)) = try_diving_heuristic(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lean_lp,
-                            &mut lean_solver,
-                            &lean_lp.col_lb,
-                            &lean_lp.col_ub,
-                            &root_sol.primal,
-                            &root_sol.basis,
-                            &down_locks,
-                            &up_locks,
-                            0,
-                            200,
-                            budget.sub_budget(0.12),
-                            config.seed,
-                            &mut lp_iters,
-                        )
-                    {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
-                    }
-                    if inc.min_obj.is_none()
-                        && let Some((_obj, sol)) = try_diving_heuristic(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lean_lp,
-                            &mut lean_solver,
-                            &lean_lp.col_lb,
-                            &lean_lp.col_ub,
-                            &root_sol.primal,
-                            &root_sol.basis,
-                            &down_locks,
-                            &up_locks,
-                            4, // single-var up-biased setup diving on lean LP
-                            300,
-                            budget.sub_budget(0.15),
-                            config.seed.wrapping_add(7),
-                            &mut lp_iters,
-                        )
-                    {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                    if inc.min_obj.is_none() {
+                        run_timed_heuristic(
+                            Component::Diving,
+                            config.toggles.is_enabled(Component::Diving),
+                            &mut metrics,
+                            |iters| {
+                                try_diving_heuristic(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lean_lp,
+                                    &mut lean_solver,
+                                    &lean_lp.col_lb,
+                                    &lean_lp.col_ub,
+                                    &root_sol.primal,
+                                    &root_sol.basis,
+                                    &down_locks,
+                                    &up_locks,
+                                    4, // single-var up-biased setup diving on lean LP
+                                    300,
+                                    budget.sub_budget(0.15),
+                                    config.seed.wrapping_add(7),
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
             }
@@ -564,13 +532,14 @@ pub fn run_branch_and_bound(
                     &mut root_sol.basis,
                     &root_sol.primal,
                     debug_sol,
-                    &mut lp_iters,
+                    &mut metrics.lp_iters,
+                    &mut metrics.telemetry,
                 );
-                cuts_applied += added as u64;
+                metrics.cuts_applied += added as u64;
                 if added > 0 {
                     let mut cut_solver = DualSimplexSolver::new(&lp, true);
                     let cfg = LpConfig {
-                        max_iters: budget.remaining_lp_iters(lp_iters, 100_000) as u64,
+                        max_iters: budget.remaining_lp_iters(metrics.lp_iters, 100_000) as u64,
                         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
                         seed: config.seed,
                         ..LpConfig::default()
@@ -581,38 +550,28 @@ pub fn run_branch_and_bound(
                         Some(&root_sol.basis),
                         &cfg,
                     );
-                    lp_iters += after_cuts.iters;
+                    metrics.lp_iters += after_cuts.iters;
                     match after_cuts.status {
                         LpStatus::Infeasible => {
-                            cuts_s += cuts_t0.elapsed_s();
+                            metrics.cuts_s += cuts_t0.elapsed_s();
                             if restart_idx > 0 && inc.orig_obj.is_some() {
-                                return SearchOutput {
-                                    status: SolveStatus::Optimal,
-                                    primal_bound: inc.orig_obj,
-                                    dual_bound: inc.orig_obj,
-                                    solution: inc.orig_sol,
-                                    nodes: 1,
-                                    lp_iters,
-                                    cuts_applied,
-                                    root_lp_s,
-                                    cuts_s,
-                                    search_s: search_t0.elapsed_s(),
+                                return metrics.finish(
+                                    SolveStatus::Optimal,
+                                    inc.orig_obj,
+                                    inc.orig_obj,
+                                    inc.orig_sol,
+                                    1,
                                     trace,
-                                };
+                                );
                             }
-                            return SearchOutput {
-                                status: SolveStatus::Infeasible,
-                                primal_bound: None,
-                                dual_bound: None,
-                                solution: None,
-                                nodes: 1,
-                                lp_iters,
-                                cuts_applied,
-                                root_lp_s,
-                                cuts_s,
-                                search_s: 0.0,
+                            return metrics.finish(
+                                SolveStatus::Infeasible,
+                                None,
+                                None,
+                                None,
+                                1,
                                 trace,
-                            };
+                            );
                         }
                         LpStatus::Optimal => {
                             root_sol = after_cuts;
@@ -629,26 +588,21 @@ pub fn run_branch_and_bound(
                                 );
                                 if accepted || (restart_idx > 0 && inc.orig_obj.is_some()) {
                                     let obj = inc.orig_obj.unwrap_or(root_sol.obj_value);
-                                    cuts_s += cuts_t0.elapsed_s();
+                                    metrics.cuts_s += cuts_t0.elapsed_s();
                                     if restart_idx == 0 {
                                         trace.push(TraceEvent::RootBound {
                                             dual_bound: obj,
                                             elapsed_s: budget.elapsed_secs(),
                                         });
                                     }
-                                    return SearchOutput {
-                                        status: SolveStatus::Optimal,
-                                        primal_bound: Some(obj),
-                                        dual_bound: Some(obj),
-                                        solution: inc.orig_sol,
-                                        nodes: 1,
-                                        lp_iters,
-                                        cuts_applied,
-                                        root_lp_s,
-                                        cuts_s,
-                                        search_s: search_t0.elapsed_s(),
+                                    return metrics.finish(
+                                        SolveStatus::Optimal,
+                                        Some(obj),
+                                        Some(obj),
+                                        inc.orig_sol,
+                                        1,
                                         trace,
-                                    };
+                                    );
                                 }
                             }
                         }
@@ -661,7 +615,7 @@ pub fn run_branch_and_bound(
             } else {
                 DualSimplexSolver::new(&lp, true)
             };
-            cuts_s += cuts_t0.elapsed_s();
+            metrics.cuts_s += cuts_t0.elapsed_s();
 
             // Update valid root dual lower bound (clamped <= incumbent on restarts after RC fixing!).
             let this_min_dual = round_min_dual(
@@ -689,25 +643,31 @@ pub fn run_branch_and_bound(
 
             // Phase 3: Root primal heuristics (rounding + LP-repair + LP-guided diving).
             if config.enable_heuristics {
-                if let Some((_obj, sol)) = try_rounding_heuristic(
-                    orig_problem,
-                    &cur_reduced,
-                    &cur_map,
-                    &lp,
-                    &mut lp_solver,
-                    &lp.col_lb,
-                    &lp.col_ub,
-                    &root_sol.primal,
-                    &root_sol.basis,
-                    &down_locks,
-                    &up_locks,
-                    has_continuous,
-                    budget.sub_budget(0.4),
-                    config.seed.wrapping_add(u64::from(restart_idx) * 13),
-                    &mut lp_iters,
-                ) {
-                    inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
-                }
+                run_timed_heuristic(
+                    Component::Rounding,
+                    config.toggles.is_enabled(Component::Rounding),
+                    &mut metrics,
+                    |iters| {
+                        try_rounding_heuristic(
+                            orig_problem,
+                            &cur_reduced,
+                            &cur_map,
+                            &lp,
+                            &mut lp_solver,
+                            &lp.col_lb,
+                            &lp.col_ub,
+                            &root_sol.primal,
+                            &root_sol.basis,
+                            &down_locks,
+                            &up_locks,
+                            has_continuous,
+                            budget.sub_budget(0.4),
+                            config.seed.wrapping_add(u64::from(restart_idx) * 13),
+                            iters,
+                        )
+                    },
+                    |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                );
 
                 // Run up to 4 diving strategies at root within a tight time slice.
                 let max_dive_budget = if restart_idx == 0 {
@@ -718,7 +678,7 @@ pub fn run_branch_and_bound(
                 let max_modes = if restart_idx == 0 { 4u8 } else { 2u8 };
                 for mode in 0..max_modes {
                     let rem_total = budget.remaining_secs();
-                    if rem_total <= 0.05 || budget.lp_iters_exceeded(lp_iters) {
+                    if rem_total <= 0.05 || budget.lp_iters_exceeded(metrics.lp_iters) {
                         break;
                     }
                     if let Some(best_min) = inc.min_obj
@@ -727,171 +687,206 @@ pub fn run_branch_and_bound(
                         break;
                     }
                     let slice_s = (max_dive_budget / f64::from(max_modes)).min(rem_total * 0.5);
-                    if let Some((_obj, sol)) = try_diving_heuristic(
-                        orig_problem,
-                        &cur_reduced,
-                        &cur_map,
-                        &lp,
-                        &mut lp_solver,
-                        &lp.col_lb,
-                        &lp.col_ub,
-                        &root_sol.primal,
-                        &root_sol.basis,
-                        &down_locks,
-                        &up_locks,
-                        mode,
-                        160,
-                        budget.sub_budget(slice_s),
-                        config
-                            .seed
-                            .wrapping_add(u64::from(mode) + u64::from(restart_idx) * 17),
-                        &mut lp_iters,
-                    ) {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
-                    }
+                    run_timed_heuristic(
+                        Component::Diving,
+                        config.toggles.is_enabled(Component::Diving),
+                        &mut metrics,
+                        |iters| {
+                            try_diving_heuristic(
+                                orig_problem,
+                                &cur_reduced,
+                                &cur_map,
+                                &lp,
+                                &mut lp_solver,
+                                &lp.col_lb,
+                                &lp.col_ub,
+                                &root_sol.primal,
+                                &root_sol.basis,
+                                &down_locks,
+                                &up_locks,
+                                mode,
+                                160,
+                                budget.sub_budget(slice_s),
+                                config
+                                    .seed
+                                    .wrapping_add(u64::from(mode) + u64::from(restart_idx) * 17),
+                                iters,
+                            )
+                        },
+                        |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                    );
                 }
 
-                // LP-seeded Feasibility Jump (Luteberget & Sartor 2023): fast, LP-free Lagrangian
-                // local search with exact convex slope-sweep jumps + mixed-integer LP polish.
+                // LP-seeded Feasibility Jump (Luteberget & Sartor 2023).
                 if config.allow_submip && restart_idx == 0 {
                     let need_fj = inc.min_obj.is_none_or(|best_min| {
                         !gap_closed(best_min, root_min_dual)
                             && (best_min - root_min_dual) > 0.05 * (1.0 + best_min.abs())
                     });
                     let rem_fj = budget.remaining_secs();
-                    if need_fj && rem_fj > 0.25 && !budget.lp_iters_exceeded(lp_iters) {
+                    if need_fj && rem_fj > 0.25 && !budget.lp_iters_exceeded(metrics.lp_iters) {
                         let (cap_s, work_budget) = if inc.min_obj.is_none() {
                             ((rem_fj * 0.10).min(0.35), 2_500_000)
                         } else {
                             ((rem_fj * 0.04).min(0.12), 1_000_000)
                         };
-                        if let Some((_obj, sol)) = try_feasibility_jump(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lean_lp,
-                            Some(&root_sol.primal),
-                            Some(&mut lean_solver),
-                            FeasJumpConfig {
-                                max_work_ops: work_budget,
-                                budget: budget.sub_budget(cap_s),
-                                seed: config.seed.wrapping_add(733),
-                                best_min_obj: inc.min_obj,
+                        let best_min_snap = inc.min_obj;
+                        run_timed_heuristic(
+                            Component::FeasJump,
+                            config.toggles.is_enabled(Component::FeasJump),
+                            &mut metrics,
+                            |iters| {
+                                try_feasibility_jump(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lean_lp,
+                                    Some(&root_sol.primal),
+                                    Some(&mut lean_solver),
+                                    FeasJumpConfig {
+                                        max_work_ops: work_budget,
+                                        budget: budget.sub_budget(cap_s),
+                                        seed: config.seed.wrapping_add(733),
+                                        best_min_obj: best_min_snap,
+                                    },
+                                    iters,
+                                )
                             },
-                            &mut lp_iters,
-                        ) {
-                            inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
-                        }
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
 
                 // Objective Feasibility Pump on the lean LP when no incumbent has been found yet!
                 if config.allow_submip && restart_idx == 0 && inc.min_obj.is_none() {
                     let rem_fp = budget.remaining_secs();
-                    if rem_fp > 0.2
-                        && !budget.lp_iters_exceeded(lp_iters)
-                        && let Some((_obj, sol)) = try_feasibility_pump(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lean_lp,
-                            &mut lean_solver,
-                            &lean_lp.col_lb,
-                            &lean_lp.col_ub,
-                            &root_sol.primal,
-                            &root_sol.basis,
-                            has_continuous,
-                            budget.sub_budget((rem_fp * 0.14).min(0.45)),
-                            config.seed.wrapping_add(313),
-                            &mut lp_iters,
-                        )
-                    {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                    if rem_fp > 0.2 && !budget.lp_iters_exceeded(metrics.lp_iters) {
+                        run_timed_heuristic(
+                            Component::FeasPump,
+                            config.toggles.is_enabled(Component::FeasPump),
+                            &mut metrics,
+                            |iters| {
+                                try_feasibility_pump(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lean_lp,
+                                    &mut lean_solver,
+                                    &lean_lp.col_lb,
+                                    &lean_lp.col_ub,
+                                    &root_sol.primal,
+                                    &root_sol.basis,
+                                    has_continuous,
+                                    budget.sub_budget((rem_fp * 0.14).min(0.45)),
+                                    config.seed.wrapping_add(313),
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
 
-                // RENS (Relaxation Enforced Neighborhood Search): fixes integer vars already
-                // integral in the root LP relaxation (works even without an incumbent!).
+                // RENS (Relaxation Enforced Neighborhood Search).
                 if config.allow_submip && restart_idx == 0 {
                     let rem_rens = budget.remaining_secs();
                     let need_rens = inc
                         .min_obj
                         .is_none_or(|best_min| !gap_closed(best_min, root_min_dual));
-                    if need_rens && rem_rens > 0.25 && !budget.lp_iters_exceeded(lp_iters) {
+                    if need_rens && rem_rens > 0.25 && !budget.lp_iters_exceeded(metrics.lp_iters) {
                         let rens_cap = if inc.min_obj.is_none() {
                             (rem_rens * 0.14).min(0.45)
                         } else {
                             (rem_rens * 0.08).min(0.25)
                         };
-                        if let Some((_obj, sol)) = try_rens_submip(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lp.col_lb,
-                            &lp.col_ub,
-                            &root_sol.primal,
-                            100,
-                            budget.sub_budget(rens_cap),
-                            config.seed.wrapping_add(503),
-                            &mut lp_iters,
-                        ) {
-                            inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
-                        }
+                        run_timed_heuristic(
+                            Component::Rens,
+                            config.toggles.is_enabled(Component::Rens),
+                            &mut metrics,
+                            |iters| {
+                                try_rens_submip(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lp.col_lb,
+                                    &lp.col_ub,
+                                    &root_sol.primal,
+                                    100,
+                                    budget.sub_budget(rens_cap),
+                                    config.seed.wrapping_add(503),
+                                    &config.toggles,
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
 
                 // Shift-and-Propagate zero-LP fallback when still missing a first incumbent.
                 if config.allow_submip && inc.min_obj.is_none() && restart_idx == 0 {
                     let rem_sp = budget.remaining_secs();
-                    if rem_sp > 0.2
-                        && !budget.lp_iters_exceeded(lp_iters)
-                        && let Some((_obj, sol)) = try_shift_and_propagate(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lean_lp,
-                            &mut lean_solver,
-                            &lean_lp.col_lb,
-                            &lean_lp.col_ub,
-                            &root_sol.primal,
-                            &root_sol.basis,
-                            budget.sub_budget((rem_sp * 0.08).min(0.20)),
-                            config.seed.wrapping_add(617),
-                            &mut lp_iters,
-                        )
-                    {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                    if rem_sp > 0.2 && !budget.lp_iters_exceeded(metrics.lp_iters) {
+                        run_timed_heuristic(
+                            Component::ShiftProp,
+                            config.toggles.is_enabled(Component::ShiftProp),
+                            &mut metrics,
+                            |iters| {
+                                try_shift_and_propagate(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lean_lp,
+                                    &mut lean_solver,
+                                    &lean_lp.col_lb,
+                                    &lean_lp.col_ub,
+                                    &root_sol.primal,
+                                    &root_sol.basis,
+                                    budget.sub_budget((rem_sp * 0.08).min(0.20)),
+                                    config.seed.wrapping_add(617),
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
 
-                // Run root RINS dive, 1-opt binary polishing, and node-capped Sub-MIP RINS before RC fixing.
+                // Root RINS dive, 1-opt binary polishing, and node-capped Sub-MIP RINS before RC fixing.
                 if config.allow_submip
                     && let Some(ref inc_sol) = inc.orig_sol.clone()
                 {
                     let rem_total = budget.remaining_secs();
                     if rem_total > 0.1
-                        && !budget.lp_iters_exceeded(lp_iters)
+                        && !budget.lp_iters_exceeded(metrics.lp_iters)
                         && let Some(best_min) = inc.min_obj
                         && !gap_closed(best_min, root_min_dual)
-                        && let Some((_obj, sol)) = try_rins_dive(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lp,
-                            &mut lp_solver,
-                            &lp.col_lb,
-                            &lp.col_ub,
-                            &root_sol.primal,
-                            inc_sol,
-                            &root_sol.basis,
-                            &down_locks,
-                            &up_locks,
-                            budget.sub_budget((rem_total * 0.1).min(0.25)),
-                            config.seed.wrapping_add(99 + u64::from(restart_idx) * 29),
-                            &mut lp_iters,
-                        )
                     {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                        run_timed_heuristic(
+                            Component::RinsDive,
+                            config.toggles.is_enabled(Component::RinsDive),
+                            &mut metrics,
+                            |iters| {
+                                try_rins_dive(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lp,
+                                    &mut lp_solver,
+                                    &lp.col_lb,
+                                    &lp.col_ub,
+                                    &root_sol.primal,
+                                    inc_sol,
+                                    &root_sol.basis,
+                                    &down_locks,
+                                    &up_locks,
+                                    budget.sub_budget((rem_total * 0.1).min(0.25)),
+                                    config.seed.wrapping_add(99 + u64::from(restart_idx) * 29),
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
                 if config.allow_submip
@@ -900,22 +895,29 @@ pub fn run_branch_and_bound(
                 {
                     let rem_total = budget.remaining_secs();
                     if rem_total > 0.15
-                        && !budget.lp_iters_exceeded(lp_iters)
+                        && !budget.lp_iters_exceeded(metrics.lp_iters)
                         && let Some(best_min) = inc.min_obj
                         && !gap_closed(best_min, root_min_dual)
-                        && let Some((_obj, sol)) = polish_binary_incumbent(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lean_lp,
-                            &mut lean_solver,
-                            inc_sol,
-                            budget.sub_budget((rem_total * 0.14).min(0.55)),
-                            config.seed.wrapping_add(177 + u64::from(restart_idx) * 37),
-                            &mut lp_iters,
-                        )
                     {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                        run_timed_heuristic(
+                            Component::Polish1Opt,
+                            config.toggles.is_enabled(Component::Polish1Opt),
+                            &mut metrics,
+                            |iters| {
+                                polish_binary_incumbent(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lean_lp,
+                                    &mut lean_solver,
+                                    inc_sol,
+                                    budget.sub_budget((rem_total * 0.14).min(0.55)),
+                                    config.seed.wrapping_add(177 + u64::from(restart_idx) * 37),
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
                 if config.allow_submip
@@ -923,24 +925,32 @@ pub fn run_branch_and_bound(
                 {
                     let rem_total = budget.remaining_secs();
                     if rem_total > 0.2
-                        && !budget.lp_iters_exceeded(lp_iters)
+                        && !budget.lp_iters_exceeded(metrics.lp_iters)
                         && let Some(best_min) = inc.min_obj
                         && !gap_closed(best_min, root_min_dual)
-                        && let Some((_obj, sol)) = try_rins_submip(
-                            orig_problem,
-                            &cur_reduced,
-                            &cur_map,
-                            &lp.col_lb,
-                            &lp.col_ub,
-                            &root_sol.primal,
-                            inc_sol,
-                            80,
-                            budget.sub_budget((rem_total * 0.10).min(0.30)),
-                            config.seed.wrapping_add(401 + u64::from(restart_idx) * 43),
-                            &mut lp_iters,
-                        )
                     {
-                        inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                        run_timed_heuristic(
+                            Component::RinsSubmip,
+                            config.toggles.is_enabled(Component::RinsSubmip),
+                            &mut metrics,
+                            |iters| {
+                                try_rins_submip(
+                                    orig_problem,
+                                    &cur_reduced,
+                                    &cur_map,
+                                    &lp.col_lb,
+                                    &lp.col_ub,
+                                    &root_sol.primal,
+                                    inc_sol,
+                                    80,
+                                    budget.sub_budget((rem_total * 0.10).min(0.30)),
+                                    config.seed.wrapping_add(401 + u64::from(restart_idx) * 43),
+                                    &config.toggles,
+                                    iters,
+                                )
+                            },
+                            |sol| inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace),
+                        );
                     }
                 }
             }
@@ -949,19 +959,14 @@ pub fn run_branch_and_bound(
             if let Some(best_min) = inc.min_obj
                 && gap_closed(best_min, root_min_dual)
             {
-                return SearchOutput {
-                    status: SolveStatus::Optimal,
-                    primal_bound: inc.orig_obj,
-                    dual_bound: inc.orig_obj,
-                    solution: inc.orig_sol,
-                    nodes: 1,
-                    lp_iters,
-                    cuts_applied,
-                    root_lp_s,
-                    cuts_s,
-                    search_s: search_t0.elapsed_s(),
+                return metrics.finish(
+                    SolveStatus::Optimal,
+                    inc.orig_obj,
+                    inc.orig_obj,
+                    inc.orig_sol,
+                    1,
                     trace,
-                };
+                );
             }
 
             // Phase 3b: Iterative root reduced-cost fixing + FBBT + re-cut loop.
@@ -975,7 +980,7 @@ pub fn run_branch_and_bound(
                     break;
                 }
                 let rem_total = budget.remaining_secs();
-                if rem_total <= 0.25 || budget.lp_iters_exceeded(lp_iters) {
+                if rem_total <= 0.25 || budget.lp_iters_exceeded(metrics.lp_iters) {
                     break;
                 }
 
@@ -1006,26 +1011,21 @@ pub fn run_branch_and_bound(
                 let mut prop_lb = lp.col_lb.clone();
                 let mut prop_ub = lp.col_ub.clone();
                 if !fbbt.propagate_all(&cur_reduced, &lp, &mut prop_lb, &mut prop_ub) {
-                    return SearchOutput {
-                        status: SolveStatus::Optimal,
-                        primal_bound: inc.orig_obj,
-                        dual_bound: inc.orig_obj,
-                        solution: inc.orig_sol,
-                        nodes: 1,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s,
-                        search_s: search_t0.elapsed_s(),
+                    return metrics.finish(
+                        SolveStatus::Optimal,
+                        inc.orig_obj,
+                        inc.orig_obj,
+                        inc.orig_sol,
+                        1,
                         trace,
-                    };
+                    );
                 }
                 lp.col_lb = prop_lb;
                 lp.col_ub = prop_ub;
 
                 // Re-solve root LP after reduced-cost fixing.
                 let lp_cfg = LpConfig {
-                    max_iters: budget.remaining_lp_iters(lp_iters, 20_000) as u64,
+                    max_iters: budget.remaining_lp_iters(metrics.lp_iters, 20_000) as u64,
                     time_limit_s: budget.lp_time_limit_s((rem_total * 0.2).min(0.4)),
                     seed: config.seed.wrapping_add(u64::from(rc_pass) + 10),
                     ..LpConfig::default()
@@ -1036,22 +1036,17 @@ pub fn run_branch_and_bound(
                     Some(&root_sol.basis),
                     &lp_cfg,
                 );
-                lp_iters += next_sol.iters;
+                metrics.lp_iters += next_sol.iters;
                 match next_sol.status {
                     LpStatus::Infeasible => {
-                        return SearchOutput {
-                            status: SolveStatus::Optimal,
-                            primal_bound: inc.orig_obj,
-                            dual_bound: inc.orig_obj,
-                            solution: inc.orig_sol,
-                            nodes: 1,
-                            lp_iters,
-                            cuts_applied,
-                            root_lp_s,
-                            cuts_s,
-                            search_s: search_t0.elapsed_s(),
+                        return metrics.finish(
+                            SolveStatus::Optimal,
+                            inc.orig_obj,
+                            inc.orig_obj,
+                            inc.orig_sol,
+                            1,
                             trace,
-                        };
+                        );
                     }
                     LpStatus::Optimal => {
                         root_sol = next_sol;
@@ -1092,16 +1087,18 @@ pub fn run_branch_and_bound(
                             &mut root_sol.basis,
                             &root_sol.primal,
                             debug_sol,
-                            &mut lp_iters,
+                            &mut metrics.lp_iters,
+                            &mut metrics.telemetry,
                         );
-                        cuts_s += c_t0.elapsed_s();
-                        cuts_applied += added as u64;
+                        metrics.cuts_s += c_t0.elapsed_s();
+                        metrics.cuts_applied += added as u64;
                         if added > 0 {
                             lp_solver = DualSimplexSolver::new(&lp, true);
                             fbbt.resize(lp.num_rows);
                             let rem2 = budget.remaining_secs();
                             let cfg2 = LpConfig {
-                                max_iters: budget.remaining_lp_iters(lp_iters, 20_000) as u64,
+                                max_iters: budget.remaining_lp_iters(metrics.lp_iters, 20_000)
+                                    as u64,
                                 time_limit_s: budget.lp_time_limit_s((rem2 * 0.2).min(0.4)),
                                 seed: config.seed.wrapping_add(u64::from(rc_pass) + 50),
                                 ..LpConfig::default()
@@ -1112,21 +1109,16 @@ pub fn run_branch_and_bound(
                                 Some(&root_sol.basis),
                                 &cfg2,
                             );
-                            lp_iters += after_c.iters;
+                            metrics.lp_iters += after_c.iters;
                             if after_c.status == LpStatus::Infeasible {
-                                return SearchOutput {
-                                    status: SolveStatus::Optimal,
-                                    primal_bound: inc.orig_obj,
-                                    dual_bound: inc.orig_obj,
-                                    solution: inc.orig_sol,
-                                    nodes: 1,
-                                    lp_iters,
-                                    cuts_applied,
-                                    root_lp_s,
-                                    cuts_s,
-                                    search_s: search_t0.elapsed_s(),
+                                return metrics.finish(
+                                    SolveStatus::Optimal,
+                                    inc.orig_obj,
+                                    inc.orig_obj,
+                                    inc.orig_sol,
+                                    1,
                                     trace,
-                                };
+                                );
                             }
                             if after_c.status == LpStatus::Optimal {
                                 root_sol = after_c;
@@ -1145,27 +1137,34 @@ pub fn run_branch_and_bound(
                         && let Some(ref inc_sol) = inc.orig_sol.clone()
                     {
                         let rem3 = budget.remaining_secs();
-                        if rem3 > 0.15
-                            && !budget.lp_iters_exceeded(lp_iters)
-                            && let Some((_obj, sol)) = try_rins_dive(
-                                orig_problem,
-                                &cur_reduced,
-                                &cur_map,
-                                &lp,
-                                &mut lp_solver,
-                                &lp.col_lb,
-                                &lp.col_ub,
-                                &root_sol.primal,
-                                inc_sol,
-                                &root_sol.basis,
-                                &down_locks,
-                                &up_locks,
-                                budget.sub_budget((rem3 * 0.08).min(0.2)),
-                                config.seed.wrapping_add(u64::from(rc_pass) + 200),
-                                &mut lp_iters,
-                            )
-                        {
-                            inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace);
+                        if rem3 > 0.15 && !budget.lp_iters_exceeded(metrics.lp_iters) {
+                            run_timed_heuristic(
+                                Component::RinsDive,
+                                config.toggles.is_enabled(Component::RinsDive),
+                                &mut metrics,
+                                |iters| {
+                                    try_rins_dive(
+                                        orig_problem,
+                                        &cur_reduced,
+                                        &cur_map,
+                                        &lp,
+                                        &mut lp_solver,
+                                        &lp.col_lb,
+                                        &lp.col_ub,
+                                        &root_sol.primal,
+                                        inc_sol,
+                                        &root_sol.basis,
+                                        &down_locks,
+                                        &up_locks,
+                                        budget.sub_budget((rem3 * 0.08).min(0.2)),
+                                        config.seed.wrapping_add(u64::from(rc_pass) + 200),
+                                        iters,
+                                    )
+                                },
+                                |sol| {
+                                    inc.try_accept(orig_problem, sol, NodeId(0), budget, &mut trace)
+                                },
+                            );
                         }
                     }
                 }
@@ -1173,19 +1172,14 @@ pub fn run_branch_and_bound(
                 if let Some(best_min) = inc.min_obj
                     && gap_closed(best_min, root_min_dual)
                 {
-                    return SearchOutput {
-                        status: SolveStatus::Optimal,
-                        primal_bound: inc.orig_obj,
-                        dual_bound: inc.orig_obj,
-                        solution: inc.orig_sol,
-                        nodes: 1,
-                        lp_iters,
-                        cuts_applied,
-                        root_lp_s,
-                        cuts_s,
-                        search_s: search_t0.elapsed_s(),
+                    return metrics.finish(
+                        SolveStatus::Optimal,
+                        inc.orig_obj,
+                        inc.orig_obj,
+                        inc.orig_sol,
+                        1,
                         trace,
-                    };
+                    );
                 }
             }
 
@@ -1196,7 +1190,7 @@ pub fn run_branch_and_bound(
                 && total_rc_fixed >= 16
                 && total_rc_fixed * 10 >= cur_reduced.num_vars()
                 && rem_restart > 0.25
-                && !budget.lp_iters_exceeded(lp_iters)
+                && !budget.lp_iters_exceeded(metrics.lp_iters)
                 && let Some(best_min) = inc.min_obj
                 && !gap_closed(best_min, root_min_dual)
             {
@@ -1206,41 +1200,36 @@ pub fn run_branch_and_bound(
                     tightened.vars[j].ub = lp.col_ub[j];
                 }
                 let sub_dbg = debug_sol.map(|d| d.project(&cur_map.reduced_to_orig));
-                let re_pre = presolve_mip_with_budget(&tightened, sub_dbg.as_ref(), budget);
+                let re_pre = presolve_mip_with_options(
+                    &tightened,
+                    sub_dbg.as_ref(),
+                    budget,
+                    &config.toggles,
+                );
                 match re_pre.status {
                     PresolveStatus::Infeasible => {
-                        return SearchOutput {
-                            status: SolveStatus::Optimal,
-                            primal_bound: inc.orig_obj,
-                            dual_bound: inc.orig_obj,
-                            solution: inc.orig_sol,
-                            nodes: 1,
-                            lp_iters,
-                            cuts_applied,
-                            root_lp_s,
-                            cuts_s,
-                            search_s: search_t0.elapsed_s(),
+                        return metrics.finish(
+                            SolveStatus::Optimal,
+                            inc.orig_obj,
+                            inc.orig_obj,
+                            inc.orig_sol,
+                            1,
                             trace,
-                        };
+                        );
                     }
                     PresolveStatus::Solved => {
                         if let Some(sub_sol) = re_pre.fixed_solution {
                             let orig_vals = cur_map.unmap_solution(&sub_sol);
                             inc.try_accept(orig_problem, orig_vals, NodeId(0), budget, &mut trace);
                         }
-                        return SearchOutput {
-                            status: SolveStatus::Optimal,
-                            primal_bound: inc.orig_obj,
-                            dual_bound: inc.orig_obj,
-                            solution: inc.orig_sol,
-                            nodes: 1,
-                            lp_iters,
-                            cuts_applied,
-                            root_lp_s,
-                            cuts_s,
-                            search_s: search_t0.elapsed_s(),
+                        return metrics.finish(
+                            SolveStatus::Optimal,
+                            inc.orig_obj,
+                            inc.orig_obj,
+                            inc.orig_sol,
+                            1,
                             trace,
-                        };
+                        );
                     }
                     PresolveStatus::Reduced => {
                         if re_pre.reduced.num_vars() < cur_reduced.num_vars() {
@@ -1323,7 +1312,7 @@ pub fn run_branch_and_bound(
         config.seed,
         config.threads.max(1),
         budget,
-        &mut lp_iters,
+        &mut metrics.lp_iters,
         &mut sb_lp_iters,
     );
 
@@ -1371,19 +1360,14 @@ pub fn run_branch_and_bound(
             } else {
                 (SolveStatus::Infeasible, None)
             };
-            return SearchOutput {
+            return metrics.finish(
                 status,
-                primal_bound: inc.orig_obj,
-                dual_bound: db,
-                solution: inc.orig_sol,
-                nodes: nodes_processed,
-                lp_iters,
-                cuts_applied,
-                root_lp_s,
-                cuts_s,
-                search_s: search_t0.elapsed_s(),
+                inc.orig_obj,
+                db,
+                inc.orig_sol,
+                nodes_processed,
                 trace,
-            };
+            );
         }
         BranchChoice::AllIntegral => {}
     }
@@ -1432,7 +1416,7 @@ pub fn run_branch_and_bound(
                 stop_reason = SolveStatus::NodeLimit;
                 break;
             }
-            if budget.lp_iters_exceeded(lp_iters) {
+            if budget.lp_iters_exceeded(metrics.lp_iters) {
                 incomplete = true;
                 stop_reason = SolveStatus::IterationLimit;
                 break;
@@ -1474,7 +1458,7 @@ pub fn run_branch_and_bound(
                 active_plunge = batch.pop();
             } else {
                 let lp_cfg = LpConfig {
-                    max_iters: budget.remaining_lp_iters(lp_iters, 25_000) as u64,
+                    max_iters: budget.remaining_lp_iters(metrics.lp_iters, 25_000) as u64,
                     time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
                     seed: config.seed,
                     dual_obj_cutoff: inc.min_obj.map(|b| {
@@ -1571,7 +1555,7 @@ pub fn run_branch_and_bound(
                             node_lb: w_lb,
                             node_ub: w_ub,
                         } => {
-                            lp_iters += iters;
+                            metrics.lp_iters += iters;
                             let mut learned_via_farkas = false;
                             if let Some(ref ray) = farkas_ray {
                                 match learn_farkas_conflict(
@@ -1631,7 +1615,7 @@ pub fn run_branch_and_bound(
                             }
                         }
                         WorkerNodeResult::Incomplete { iters } => {
-                            lp_iters += iters;
+                            metrics.lp_iters += iters;
                             open_nodes.push(outcome.node);
                             incomplete = true;
                         }
@@ -1645,7 +1629,7 @@ pub fn run_branch_and_bound(
                             rc_infeasible,
                             int_orig_sol,
                         } => {
-                            lp_iters += iters;
+                            metrics.lp_iters += iters;
                             if let Some(bvar) = outcome.node.branched_var {
                                 let gain = (node_lp_min_obj - outcome.node.parent_lp_obj).max(0.0);
                                 pseudocosts.record(
@@ -1697,7 +1681,7 @@ pub fn run_branch_and_bound(
                                 config.seed,
                                 1,
                                 budget,
-                                &mut lp_iters,
+                                &mut metrics.lp_iters,
                                 &mut sb_lp_iters,
                             );
                             if let BranchChoice::Branch(bvar) = choice {
@@ -1723,7 +1707,7 @@ pub fn run_branch_and_bound(
                     break;
                 }
                 if incomplete {
-                    if budget.lp_iters_exceeded(lp_iters) {
+                    if budget.lp_iters_exceeded(metrics.lp_iters) {
                         stop_reason = SolveStatus::IterationLimit;
                     }
                     break;
@@ -1737,11 +1721,13 @@ pub fn run_branch_and_bound(
                     next_par_rins_nodes = next_par_rins_nodes.saturating_mul(2);
                     let rem_r = budget.remaining_secs();
                     if rem_r > 0.35
-                        && !budget.lp_iters_exceeded(lp_iters)
+                        && !budget.lp_iters_exceeded(metrics.lp_iters)
+                        && config.toggles.is_enabled(Component::RinsSubmip)
                         && let Some(top) = open_nodes.peek()
                         && let Some(best_min) = inc.min_obj
                         && !gap_closed(best_min, top.dual_bound)
                     {
+                        let top_id = top.id;
                         let mut r_lb = root_lb.clone();
                         let mut r_ub = root_ub.clone();
                         for bc in &top.bound_changes {
@@ -1753,30 +1739,37 @@ pub fn run_branch_and_bound(
                             }
                         }
                         let r_cfg = LpConfig {
-                            max_iters: budget.remaining_lp_iters(lp_iters, 5_000) as u64,
+                            max_iters: budget.remaining_lp_iters(metrics.lp_iters, 5_000) as u64,
                             time_limit_s: budget.lp_time_limit_s(0.15),
                             seed: config.seed.wrapping_add(nodes_processed),
                             ..LpConfig::default()
                         };
                         let r_sol =
                             lp_solver.solve_with_bounds(&r_lb, &r_ub, top.basis.as_deref(), &r_cfg);
-                        lp_iters += r_sol.iters;
-                        if r_sol.status == LpStatus::Optimal
-                            && let Some((_obj, sol)) = try_rins_submip(
-                                orig_problem,
-                                reduced,
-                                map,
-                                &r_lb,
-                                &r_ub,
-                                &r_sol.primal,
-                                inc_sol,
-                                60,
-                                budget.sub_budget((rem_r * 0.08).min(0.25)),
-                                config.seed.wrapping_add(nodes_processed + 777),
-                                &mut lp_iters,
-                            )
-                        {
-                            inc.try_accept(orig_problem, sol, top.id, budget, &mut trace);
+                        metrics.lp_iters += r_sol.iters;
+                        if r_sol.status == LpStatus::Optimal {
+                            run_timed_heuristic(
+                                Component::RinsSubmip,
+                                true,
+                                &mut metrics,
+                                |iters| {
+                                    try_rins_submip(
+                                        orig_problem,
+                                        reduced,
+                                        map,
+                                        &r_lb,
+                                        &r_ub,
+                                        &r_sol.primal,
+                                        inc_sol,
+                                        60,
+                                        budget.sub_budget((rem_r * 0.08).min(0.25)),
+                                        config.seed.wrapping_add(nodes_processed + 777),
+                                        &config.toggles,
+                                        iters,
+                                    )
+                                },
+                                |sol| inc.try_accept(orig_problem, sol, top_id, budget, &mut trace),
+                            );
                         }
                     }
                 }
@@ -1789,7 +1782,7 @@ pub fn run_branch_and_bound(
                         open_nodes.len(),
                         lp.to_orig_obj(cur_dual),
                         inc.orig_obj,
-                        lp_iters,
+                        metrics.lp_iters,
                         budget.elapsed_secs(),
                     );
                 }
@@ -1838,7 +1831,7 @@ pub fn run_branch_and_bound(
             stop_reason = SolveStatus::NodeLimit;
             break;
         }
-        if budget.lp_iters_exceeded(lp_iters) {
+        if budget.lp_iters_exceeded(metrics.lp_iters) {
             open_nodes.push(node);
             incomplete = true;
             stop_reason = SolveStatus::IterationLimit;
@@ -1858,7 +1851,7 @@ pub fn run_branch_and_bound(
                 open_nodes.len(),
                 lp.to_orig_obj(cur_min_db),
                 inc.orig_obj,
-                lp_iters,
+                metrics.lp_iters,
                 budget.elapsed_secs()
             );
         }
@@ -1916,7 +1909,7 @@ pub fn run_branch_and_bound(
 
         // Solve node LP via persistent DualSimplexSolver (zero matrix/scaling rebuilds).
         let lp_cfg = LpConfig {
-            max_iters: budget.remaining_lp_iters(lp_iters, 25_000) as u64,
+            max_iters: budget.remaining_lp_iters(metrics.lp_iters, 25_000) as u64,
             time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
             seed: config.seed,
             dual_obj_cutoff: inc.min_obj.map(|b| {
@@ -1931,7 +1924,7 @@ pub fn run_branch_and_bound(
 
         let mut lp_sol =
             lp_solver.solve_with_bounds(&node_lb, &node_ub, node.basis.as_deref(), &lp_cfg);
-        lp_iters += lp_sol.iters;
+        metrics.lp_iters += lp_sol.iters;
 
         // Retry from scratch if warm-start hit numerical trouble.
         if lp_sol.status == LpStatus::NumericalError {
@@ -1940,7 +1933,7 @@ pub fn run_branch_and_bound(
                 ..lp_cfg
             };
             lp_sol = lp_solver.solve_with_bounds(&node_lb, &node_ub, None, &retry_cfg);
-            lp_iters += lp_sol.iters;
+            metrics.lp_iters += lp_sol.iters;
         }
 
         match lp_sol.status {
@@ -2015,7 +2008,7 @@ pub fn run_branch_and_bound(
                 // Never fathom on incomplete LP solve: re-queue node and exit safely.
                 open_nodes.push(node);
                 incomplete = true;
-                stop_reason = if budget.lp_iters_exceeded(lp_iters)
+                stop_reason = if budget.lp_iters_exceeded(metrics.lp_iters)
                     || lp_sol.status == LpStatus::IterationLimit
                 {
                     SolveStatus::IterationLimit
@@ -2088,31 +2081,36 @@ pub fn run_branch_and_bound(
         if config.enable_heuristics
             && (nodes_processed.is_multiple_of(32)
                 || (inc.min_obj.is_none() && nodes_processed.is_multiple_of(8)))
-            && let Some((_obj, sol)) = try_rounding_heuristic(
-                orig_problem,
-                reduced,
-                map,
-                &lp,
-                &mut lp_solver,
-                &node_lb,
-                &node_ub,
-                &lp_sol.primal,
-                &lp_sol.basis,
-                &down_locks,
-                &up_locks,
-                has_continuous,
-                budget.sub_budget(0.05),
-                config.seed.wrapping_add(nodes_processed),
-                &mut lp_iters,
+            && run_timed_heuristic(
+                Component::Rounding,
+                config.toggles.is_enabled(Component::Rounding),
+                &mut metrics,
+                |iters| {
+                    try_rounding_heuristic(
+                        orig_problem,
+                        reduced,
+                        map,
+                        &lp,
+                        &mut lp_solver,
+                        &node_lb,
+                        &node_ub,
+                        &lp_sol.primal,
+                        &lp_sol.basis,
+                        &down_locks,
+                        &up_locks,
+                        has_continuous,
+                        budget.sub_budget(0.05),
+                        config.seed.wrapping_add(nodes_processed),
+                        iters,
+                    )
+                },
+                |sol| inc.try_accept(orig_problem, sol, node.id, budget, &mut trace),
             )
+            && let Some(best_min) = inc.min_obj
+            && gap_closed(best_min, node_safe_min_dual)
         {
-            inc.try_accept(orig_problem, sol, node.id, budget, &mut trace);
-            if let Some(best_min) = inc.min_obj
-                && gap_closed(best_min, node_safe_min_dual)
-            {
-                plunge_steps = 0;
-                continue;
-            }
+            plunge_steps = 0;
+            continue;
         }
 
         // If no incumbent has been found yet, run a short diving heuristic at early B&B milestones.
@@ -2120,34 +2118,39 @@ pub fn run_branch_and_bound(
             && inc.min_obj.is_none()
             && matches!(nodes_processed, 25 | 100 | 300 | 800)
             && budget.remaining_secs() > 0.25
-            && !budget.lp_iters_exceeded(lp_iters)
+            && !budget.lp_iters_exceeded(metrics.lp_iters)
         {
             let dive_mode = ((nodes_processed / 25) % 4) as u8;
-            if let Some((_obj, sol)) = try_diving_heuristic(
-                orig_problem,
-                reduced,
-                map,
-                &lp,
-                &mut lp_solver,
-                &node_lb,
-                &node_ub,
-                &lp_sol.primal,
-                &lp_sol.basis,
-                &down_locks,
-                &up_locks,
-                dive_mode,
-                120,
-                budget.sub_budget(0.18),
-                config.seed.wrapping_add(nodes_processed),
-                &mut lp_iters,
-            ) {
-                inc.try_accept(orig_problem, sol, node.id, budget, &mut trace);
-                if let Some(best_min) = inc.min_obj
-                    && gap_closed(best_min, node_safe_min_dual)
-                {
-                    plunge_steps = 0;
-                    continue;
-                }
+            if run_timed_heuristic(
+                Component::Diving,
+                config.toggles.is_enabled(Component::Diving),
+                &mut metrics,
+                |iters| {
+                    try_diving_heuristic(
+                        orig_problem,
+                        reduced,
+                        map,
+                        &lp,
+                        &mut lp_solver,
+                        &node_lb,
+                        &node_ub,
+                        &lp_sol.primal,
+                        &lp_sol.basis,
+                        &down_locks,
+                        &up_locks,
+                        dive_mode,
+                        120,
+                        budget.sub_budget(0.18),
+                        config.seed.wrapping_add(nodes_processed),
+                        iters,
+                    )
+                },
+                |sol| inc.try_accept(orig_problem, sol, node.id, budget, &mut trace),
+            ) && let Some(best_min) = inc.min_obj
+                && gap_closed(best_min, node_safe_min_dual)
+            {
+                plunge_steps = 0;
+                continue;
             }
         }
 
@@ -2160,58 +2163,69 @@ pub fn run_branch_and_bound(
                 nodes_processed,
                 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
             ) && budget.remaining_secs() > 0.25
-                && !budget.lp_iters_exceeded(lp_iters)
-                && let Some((_obj, sol)) = try_rins_submip(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &root_lb,
-                    &root_ub,
-                    &lp_sol.primal,
-                    inc_sol,
-                    80,
-                    budget.sub_budget(0.22),
-                    config.seed.wrapping_add(nodes_processed),
-                    &mut lp_iters,
+                && !budget.lp_iters_exceeded(metrics.lp_iters)
+                && run_timed_heuristic(
+                    Component::RinsSubmip,
+                    config.toggles.is_enabled(Component::RinsSubmip),
+                    &mut metrics,
+                    |iters| {
+                        try_rins_submip(
+                            orig_problem,
+                            reduced,
+                            map,
+                            &root_lb,
+                            &root_ub,
+                            &lp_sol.primal,
+                            inc_sol,
+                            80,
+                            budget.sub_budget(0.22),
+                            config.seed.wrapping_add(nodes_processed),
+                            &config.toggles,
+                            iters,
+                        )
+                    },
+                    |sol| inc.try_accept(orig_problem, sol, node.id, budget, &mut trace),
                 )
+                && let Some(best_min) = inc.min_obj
+                && gap_closed(best_min, node_safe_min_dual)
             {
-                inc.try_accept(orig_problem, sol, node.id, budget, &mut trace);
-                if let Some(best_min) = inc.min_obj
-                    && gap_closed(best_min, node_safe_min_dual)
-                {
-                    plunge_steps = 0;
-                    continue;
-                }
+                plunge_steps = 0;
+                continue;
             }
             if nodes_processed.is_multiple_of(256)
                 && let Some(ref inc_sol2) = inc.orig_sol.clone()
                 && budget.remaining_secs() > 0.2
-                && !budget.lp_iters_exceeded(lp_iters)
-                && let Some((_obj, sol)) = try_rins_dive(
-                    orig_problem,
-                    reduced,
-                    map,
-                    &lp,
-                    &mut lp_solver,
-                    &node_lb,
-                    &node_ub,
-                    &lp_sol.primal,
-                    inc_sol2,
-                    &lp_sol.basis,
-                    &down_locks,
-                    &up_locks,
-                    budget.sub_budget(0.12),
-                    config.seed.wrapping_add(nodes_processed),
-                    &mut lp_iters,
+                && !budget.lp_iters_exceeded(metrics.lp_iters)
+                && run_timed_heuristic(
+                    Component::RinsDive,
+                    config.toggles.is_enabled(Component::RinsDive),
+                    &mut metrics,
+                    |iters| {
+                        try_rins_dive(
+                            orig_problem,
+                            reduced,
+                            map,
+                            &lp,
+                            &mut lp_solver,
+                            &node_lb,
+                            &node_ub,
+                            &lp_sol.primal,
+                            inc_sol2,
+                            &lp_sol.basis,
+                            &down_locks,
+                            &up_locks,
+                            budget.sub_budget(0.12),
+                            config.seed.wrapping_add(nodes_processed),
+                            iters,
+                        )
+                    },
+                    |sol| inc.try_accept(orig_problem, sol, node.id, budget, &mut trace),
                 )
+                && let Some(best_min) = inc.min_obj
+                && gap_closed(best_min, node_safe_min_dual)
             {
-                inc.try_accept(orig_problem, sol, node.id, budget, &mut trace);
-                if let Some(best_min) = inc.min_obj
-                    && gap_closed(best_min, node_safe_min_dual)
-                {
-                    plunge_steps = 0;
-                    continue;
-                }
+                plunge_steps = 0;
+                continue;
             }
         }
 
@@ -2250,7 +2264,7 @@ pub fn run_branch_and_bound(
         let child_basis = Arc::new(lp_sol.basis);
         let use_sb = config.enable_strong_branching
             && node.depth <= 12
-            && sb_lp_iters <= (lp_iters / 4) + 6_000;
+            && sb_lp_iters <= (metrics.lp_iters / 4) + 6_000;
         let choice = select_branching_var(
             reduced,
             &mut lp_solver,
@@ -2270,7 +2284,7 @@ pub fn run_branch_and_bound(
             config.seed,
             num_workers,
             budget,
-            &mut lp_iters,
+            &mut metrics.lp_iters,
             &mut sb_lp_iters,
         );
 
@@ -2382,37 +2396,25 @@ pub fn run_branch_and_bound(
     lp.col_lb = root_lb;
     lp.col_ub = root_ub;
 
-    let search_s = search_t0.elapsed_s();
-
     if !incomplete && active_plunge.is_none() && open_nodes.is_empty() {
         if let Some(p) = inc.orig_obj {
-            SearchOutput {
-                status: SolveStatus::Optimal,
-                primal_bound: Some(p),
-                dual_bound: Some(p),
-                solution: inc.orig_sol,
-                nodes: nodes_processed,
-                lp_iters,
-                cuts_applied,
-                root_lp_s,
-                cuts_s,
-                search_s,
+            metrics.finish(
+                SolveStatus::Optimal,
+                Some(p),
+                Some(p),
+                inc.orig_sol,
+                nodes_processed,
                 trace,
-            }
+            )
         } else {
-            SearchOutput {
-                status: SolveStatus::Infeasible,
-                primal_bound: None,
-                dual_bound: None,
-                solution: None,
-                nodes: nodes_processed,
-                lp_iters,
-                cuts_applied,
-                root_lp_s,
-                cuts_s,
-                search_s,
+            metrics.finish(
+                SolveStatus::Infeasible,
+                None,
+                None,
+                None,
+                nodes_processed,
                 trace,
-            }
+            )
         }
     } else {
         // Compute exact safe global dual bound over all remaining open nodes.
@@ -2430,19 +2432,14 @@ pub fn run_branch_and_bound(
             min_db = min_db.min(best_min);
         }
         let orig_db = lp.to_orig_obj(min_db);
-        SearchOutput {
-            status: stop_reason,
-            primal_bound: inc.orig_obj,
-            dual_bound: Some(orig_db),
-            solution: inc.orig_sol,
-            nodes: nodes_processed,
-            lp_iters,
-            cuts_applied,
-            root_lp_s,
-            cuts_s,
-            search_s,
+        metrics.finish(
+            stop_reason,
+            inc.orig_obj,
+            Some(orig_db),
+            inc.orig_sol,
+            nodes_processed,
             trace,
-        }
+        )
     }
 }
 
@@ -3830,6 +3827,7 @@ fn try_rens_submip(
     max_nodes: u64,
     budget: Budget,
     seed: u64,
+    toggles: &SolverToggles,
     lp_iters: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if budget.remaining_secs() <= 0.03 || budget.lp_iters_exceeded(*lp_iters) {
@@ -3868,7 +3866,7 @@ fn try_rens_submip(
         return None;
     }
 
-    let sub_pre = presolve_mip_with_budget(&sub_mip, None, budget);
+    let sub_pre = presolve_mip_with_options(&sub_mip, None, budget, toggles);
     let cand_sub_sol = match sub_pre.status {
         PresolveStatus::Infeasible => return None,
         PresolveStatus::Solved => sub_pre.fixed_solution?,
@@ -3885,6 +3883,7 @@ fn try_rens_submip(
                 enable_heuristics: true,
                 max_nodes: Some(max_nodes),
                 allow_submip: false,
+                toggles: toggles.clone(),
             };
             let sub_out = run_branch_and_bound(
                 &sub_mip,
@@ -3921,6 +3920,7 @@ fn try_rins_submip(
     max_nodes: u64,
     budget: Budget,
     seed: u64,
+    toggles: &SolverToggles,
     lp_iters: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if budget.remaining_secs() <= 0.02 || budget.lp_iters_exceeded(*lp_iters) {
@@ -3984,7 +3984,7 @@ fn try_rins_submip(
         return None;
     }
 
-    let sub_pre = presolve_mip_with_budget(&sub_mip, None, budget);
+    let sub_pre = presolve_mip_with_options(&sub_mip, None, budget, toggles);
     let cand_sub_sol = match sub_pre.status {
         PresolveStatus::Infeasible => return None,
         PresolveStatus::Solved => sub_pre.fixed_solution?,
@@ -4001,6 +4001,7 @@ fn try_rins_submip(
                 enable_heuristics: true,
                 max_nodes: Some(max_nodes),
                 allow_submip: false,
+                toggles: toggles.clone(),
             };
             let sub_out = run_branch_and_bound(
                 &sub_mip,
@@ -4270,7 +4271,8 @@ mod tests {
             vars,
             rows,
         );
-        let pre = presolve_mip_with_budget(&prob, None, Budget::unbounded());
+        let pre =
+            presolve_mip_with_options(&prob, None, Budget::unbounded(), &SolverToggles::default());
         assert_eq!(pre.status, PresolveStatus::Reduced);
 
         let run_with_threads = |threads: usize| {
@@ -4283,6 +4285,7 @@ mod tests {
                 enable_heuristics: false,
                 max_nodes: None,
                 allow_submip: false,
+                toggles: SolverToggles::default(),
             };
             run_branch_and_bound(
                 &prob,

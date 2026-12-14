@@ -4,10 +4,14 @@ use crate::budget::{Budget, Timer};
 use crate::cuts::{CutConfig, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
-use crate::presolve::{PresolveStatus, presolve_mip_with_budget};
+use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::{SearchConfig, run_branch_and_bound};
-use crate::stats::{PhaseTimings, SolveStats, SolveStatus, TraceEvent};
+use crate::stats::{
+    PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent,
+    compute_primal_dual_integral,
+};
+use crate::toggles::SolverToggles;
 use crate::types::VerifiedOutcome;
 
 /// Runtime options passed from the CLI or library caller.
@@ -24,6 +28,8 @@ pub struct SolveConfig {
     pub lp_iter_limit: Option<u64>,
     pub debug_solution: Option<DebugSolution>,
     pub verbose: bool,
+    /// Optional per-component disable toggles for controlled ablations.
+    pub toggles: SolverToggles,
 }
 
 impl Default for SolveConfig {
@@ -37,6 +43,7 @@ impl Default for SolveConfig {
             lp_iter_limit: None,
             debug_solution: None,
             verbose: false,
+            toggles: SolverToggles::default(),
         }
     }
 }
@@ -61,6 +68,7 @@ struct FinishMetrics {
     lp_iters: u64,
     cuts_applied: u64,
     phases: PhaseTimings,
+    telemetry: SubsystemTelemetry,
 }
 
 /// Runs the MIP solver on `problem` with `config`.
@@ -83,12 +91,19 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     // Stage 1: Sound presolve reductions (checked live by --features paranoia), respecting budget.
     let presolve_timer = Timer::start();
     let presolve_cap = (config.time_limit_s * 0.45).clamp(0.2, 15.0);
-    let pre = presolve_mip_with_budget(
+    let pre = presolve_mip_with_options(
         problem,
         config.debug_solution.as_ref(),
         budget.sub_budget(presolve_cap),
+        &config.toggles,
     );
     let presolve_s = presolve_timer.elapsed_s();
+    let pre_telemetry = SubsystemTelemetry {
+        presolve_fixed_vars: pre.stats.vars_fixed as u64,
+        presolve_removed_rows: pre.stats.rows_removed as u64,
+        presolve_substitutions: pre.stats.vars_substituted as u64,
+        ..SubsystemTelemetry::default()
+    };
 
     if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
     {
@@ -100,39 +115,24 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
                 presolve_s,
                 ..PhaseTimings::default()
             },
+            telemetry: pre_telemetry,
         };
         return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
     }
 
     // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex.
-    let search_cfg = SearchConfig {
-        time_limit_s: config.time_limit_s,
-        seed: config.seed,
-        threads: config.threads.max(1),
-        verbose: config.verbose,
-        enable_strong_branching: true,
-        enable_heuristics: true,
-        max_nodes: config.node_limit,
-        allow_submip: true,
-    };
-
-    let cut_time_budget_s = (config.time_limit_s * 0.28).clamp(0.1, 2.0);
-    let cut_cfg = CutConfig {
-        max_rounds: 24,
-        max_cuts_per_round: 60,
-        max_active_cuts: 450,
-        time_budget_s: cut_time_budget_s,
-        seed: config.seed,
-        budget,
-    };
+    let (search_cfg, cut_cfg) = build_stage_configs(config, budget);
     let mut hook = |reduced: &MipProblem,
                     map: &crate::presolve::PresolveMap,
                     lp: &mut crate::lp::LpProblem,
                     basis: &mut crate::lp::Basis,
                     primal: &[f64],
                     dbg: Option<&DebugSolution>,
-                    lp_iters: &mut u64| {
-        run_root_cut_loop(reduced, map, lp, basis, primal, dbg, &cut_cfg, lp_iters)
+                    lp_iters: &mut u64,
+                    telemetry: &mut SubsystemTelemetry| {
+        run_root_cut_loop(
+            reduced, map, lp, basis, primal, dbg, &cut_cfg, lp_iters, telemetry,
+        )
     };
 
     let out = run_branch_and_bound(
@@ -161,6 +161,10 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         dual_bound,
         solution,
     );
+    let mut telemetry = out.telemetry;
+    telemetry.presolve_fixed_vars = pre_telemetry.presolve_fixed_vars;
+    telemetry.presolve_removed_rows = pre_telemetry.presolve_removed_rows;
+    telemetry.presolve_substitutions = pre_telemetry.presolve_substitutions;
     let metrics = FinishMetrics {
         nodes: out.nodes,
         lp_iters: out.lp_iters,
@@ -170,10 +174,36 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
             presolve_s,
             root_lp_s: out.root_lp_s,
             cuts_s: out.cuts_s,
+            heuristics_s: out.heuristics_s,
             search_s: out.search_s,
         },
+        telemetry,
     };
     finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
+}
+
+fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, CutConfig) {
+    let search_cfg = SearchConfig {
+        time_limit_s: config.time_limit_s,
+        seed: config.seed,
+        threads: config.threads.max(1),
+        verbose: config.verbose,
+        enable_strong_branching: true,
+        enable_heuristics: true,
+        max_nodes: config.node_limit,
+        allow_submip: true,
+        toggles: config.toggles.clone(),
+    };
+    let cut_cfg = CutConfig {
+        max_rounds: 24,
+        max_cuts_per_round: 60,
+        max_active_cuts: 450,
+        time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
+        seed: config.seed,
+        budget,
+        toggles: config.toggles.clone(),
+    };
+    (search_cfg, cut_cfg)
 }
 
 fn resolve_presolve_outcome(
@@ -279,6 +309,7 @@ fn finish_output(
         dual_bound,
         elapsed_s: elapsed,
     });
+    let primal_dual_integral = compute_primal_dual_integral(&trace);
 
     SolveOutput {
         stats: SolveStats {
@@ -289,6 +320,7 @@ fn finish_output(
             primal_bound,
             dual_bound,
             gap_pct,
+            primal_dual_integral,
             nodes: metrics.nodes,
             lp_iters: metrics.lp_iters,
             cuts_applied: metrics.cuts_applied,
@@ -296,6 +328,7 @@ fn finish_output(
             seed: config.seed,
             threads: config.threads,
             phases: metrics.phases,
+            telemetry: metrics.telemetry,
         },
         solution,
         trace,

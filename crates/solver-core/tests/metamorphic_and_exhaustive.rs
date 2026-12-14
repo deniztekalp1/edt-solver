@@ -704,6 +704,7 @@ fn deterministic_work_budget_ignores_wall_clock_time_limit() {
                 lp_iter_limit,
                 debug_solution: None,
                 verbose: false,
+                ..SolveConfig::default()
             },
         )
     };

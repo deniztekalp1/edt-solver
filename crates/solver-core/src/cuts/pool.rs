@@ -1,0 +1,248 @@
+//! Cut finalization, orthogonality filtering, VUB detection, and dense-accumulator helpers.
+
+use crate::cuts::{
+    Cut, DROP_COEFF_TOL, MAX_COSINE_SIM, MAX_DYN_RANGE, MIN_EFFICACY, RHS_SAFETY_EPS, VubInfo,
+};
+use crate::lp::LpProblem;
+use crate::problem::{MipProblem, VarType};
+
+/// Safely drops tiny coefficients (relaxing RHS using variable bounds), normalizes the cut,
+/// checks conditioning, sparsity, and efficacy, and returns `Some(Cut)` if valid and useful.
+pub(super) fn finalize_and_filter_cut(
+    lp: &LpProblem,
+    primal: &[f64],
+    indices: &[usize],
+    dense_vals: &[f64],
+    raw_rhs: f64,
+    max_cut_nnz: usize,
+) -> Option<Cut> {
+    if !raw_rhs.is_finite() {
+        return None;
+    }
+
+    let mut cols = Vec::with_capacity(indices.len());
+    let mut vals = Vec::with_capacity(indices.len());
+    let mut rhs = raw_rhs;
+    let mut max_abs = 0.0_f64;
+
+    for &c in indices {
+        let v = dense_vals[c];
+        if !v.is_finite() {
+            return None;
+        }
+        if v.abs() <= DROP_COEFF_TOL {
+            if v > 0.0 {
+                if lp.col_lb[c].is_finite() {
+                    rhs -= v * lp.col_lb[c];
+                } else {
+                    cols.push(c);
+                    vals.push(v);
+                    max_abs = max_abs.max(v.abs());
+                }
+            } else if v < 0.0 {
+                if lp.col_ub[c].is_finite() {
+                    rhs -= v * lp.col_ub[c];
+                } else {
+                    cols.push(c);
+                    vals.push(v);
+                    max_abs = max_abs.max(v.abs());
+                }
+            }
+            continue;
+        }
+        cols.push(c);
+        vals.push(v);
+        max_abs = max_abs.max(v.abs());
+    }
+
+    if cols.is_empty() || cols.len() > max_cut_nnz || max_abs <= 1e-12 || !rhs.is_finite() {
+        return None;
+    }
+
+    let inv_scale = 1.0 / max_abs;
+    rhs *= inv_scale;
+    let mut min_abs = f64::INFINITY;
+    let mut norm_sq = 0.0_f64;
+    let mut lhs_lp = 0.0_f64;
+
+    for (k, v) in vals.iter_mut().enumerate() {
+        *v *= inv_scale;
+        let a = v.abs();
+        min_abs = min_abs.min(a);
+        norm_sq += *v * *v;
+        lhs_lp += *v * primal[cols[k]];
+    }
+
+    if min_abs <= 0.0 || (1.0 / min_abs) > MAX_DYN_RANGE || rhs.abs() > 1e8 {
+        return None;
+    }
+
+    rhs += RHS_SAFETY_EPS * (1.0 + rhs.abs());
+
+    let norm = norm_sq.sqrt();
+    if norm <= 1e-12 {
+        return None;
+    }
+    let viol = lhs_lp - rhs;
+    let efficacy = viol / norm;
+    if efficacy < MIN_EFFICACY {
+        return None;
+    }
+
+    Some(Cut {
+        cols,
+        vals,
+        rhs,
+        efficacy,
+        norm,
+        family: "",
+    })
+}
+
+/// Selects up to `limit` mutually orthogonal cuts in `O(selected * cut_nnz)` using `cos_work`.
+pub(super) fn select_orthogonal_cuts(pool: &[Cut], limit: usize, cos_work: &mut [f64]) -> Vec<Cut> {
+    let mut selected: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
+    for cand in pool {
+        if selected.len() >= limit {
+            break;
+        }
+        for (&c, &v) in cand.cols.iter().zip(cand.vals.iter()) {
+            cos_work[c] = v;
+        }
+        let mut parallel = false;
+        for prev in &selected {
+            let mut dot = 0.0_f64;
+            for (&c, &v) in prev.cols.iter().zip(prev.vals.iter()) {
+                dot += cos_work[c] * v;
+            }
+            let cos = (dot / (cand.norm * prev.norm).max(1e-15)).abs();
+            if cos > MAX_COSINE_SIM {
+                parallel = true;
+                break;
+            }
+        }
+        for &c in &cand.cols {
+            cos_work[c] = 0.0;
+        }
+        if !parallel {
+            selected.push(cand.clone());
+        }
+    }
+    selected
+}
+
+/// Detects rows whose slack `s_i = sum_j a_ij x_j` is guaranteed to be integer-valued.
+pub(super) fn detect_integer_slack_rows(lp: &LpProblem, is_int: &[bool]) -> Vec<bool> {
+    let mut res = vec![false; lp.num_rows];
+    for (r, flag) in res.iter_mut().enumerate() {
+        let mut all_int = true;
+        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+            let c = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            if !is_int[c] || (a - a.round()).abs() > 1e-9 {
+                all_int = false;
+                break;
+            }
+        }
+        *flag = all_int;
+    }
+    res
+}
+
+/// Detects simple Variable Upper Bounds `y <= coeff * z + const_ub` (`coeff > 0`, `z` binary)
+/// from 2-variable `<=` or `>=` rows in `lp`.
+pub(super) fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<VubInfo>> {
+    let mut vubs: Vec<Option<VubInfo>> = vec![None; lp.num_cols];
+
+    for r in 0..lp.num_rows {
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        if end - start != 2 {
+            continue;
+        }
+        let c0 = lp.row_cols[start];
+        let a0 = lp.row_vals[start];
+        let c1 = lp.row_cols[start + 1];
+        let a1 = lp.row_vals[start + 1];
+
+        let mut try_pair = |cont: usize, a_cont: f64, bin: usize, a_bin: f64, rhs: f64| {
+            let bin_is_01 = matches!(
+                reduced.vars[bin].var_type,
+                VarType::Binary | VarType::Integer
+            ) && lp.col_lb[bin] >= -1e-9
+                && lp.col_ub[bin] <= 1.0 + 1e-9;
+            if reduced.vars[cont].var_type != VarType::Continuous || !bin_is_01 {
+                return;
+            }
+            if a_cont > 1e-9 && a_bin < -1e-9 {
+                let coeff = -a_bin / a_cont;
+                let const_ub = rhs / a_cont;
+                if coeff.is_finite() && coeff > 1e-9 && const_ub.abs() <= 1e9 {
+                    let replace = match vubs[cont] {
+                        None => true,
+                        Some(prev) => coeff < prev.coeff,
+                    };
+                    if replace {
+                        vubs[cont] = Some(VubInfo {
+                            bin_col: bin,
+                            coeff,
+                            const_ub,
+                        });
+                    }
+                }
+            }
+        };
+
+        if lp.row_rhs[r].is_finite() {
+            try_pair(c0, a0, c1, a1, lp.row_rhs[r]);
+            try_pair(c1, a1, c0, a0, lp.row_rhs[r]);
+        }
+        if lp.row_lhs[r].is_finite() {
+            try_pair(c0, -a0, c1, -a1, -lp.row_lhs[r]);
+            try_pair(c1, -a1, c0, -a0, -lp.row_lhs[r]);
+        }
+    }
+
+    vubs
+}
+
+pub(super) fn add_dense_entry(
+    col: usize,
+    val: f64,
+    dense: &mut [f64],
+    mark: &mut [u32],
+    stamp: u32,
+    idx: &mut Vec<usize>,
+) {
+    if mark[col] == stamp {
+        dense[col] += val;
+    } else {
+        mark[col] = stamp;
+        dense[col] = val;
+        idx.push(col);
+    }
+}
+
+pub(super) fn var_lb(lp: &LpProblem, v: usize) -> f64 {
+    if v < lp.num_cols {
+        lp.col_lb[v]
+    } else {
+        lp.row_lhs[v - lp.num_cols]
+    }
+}
+
+pub(super) fn var_ub(lp: &LpProblem, v: usize) -> f64 {
+    if v < lp.num_cols {
+        lp.col_ub[v]
+    } else {
+        lp.row_rhs[v - lp.num_cols]
+    }
+}
+
+pub(super) fn eval_min_obj(lp: &LpProblem, primal: &[f64]) -> f64 {
+    let mut sum = lp.min_obj_offset;
+    for (&c, &x) in lp.obj.iter().zip(primal.iter()) {
+        sum += c * x;
+    }
+    sum
+}
