@@ -33,19 +33,22 @@ jobs:
       - name: Run strict clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run unit tests (default and paranoia)
+      - name: Run unit, integration, and paranoia tests
         run: |
           cargo test --workspace
           cargo test --workspace --features solver-cli/paranoia
+          python3 -m unittest benchmarks/test_bench.py
 
       - name: Build release binary
         run: cargo build --release --bin solver
 
-      - name: Install GMP and zlib for MIPLIB solchecker
-        run: sudo apt-get update && sudo apt-get install -y libgmp-dev zlib1g-dev
+      - name: Install GMP, zlib, and HiGHS differential oracle
+        run: |
+          sudo apt-get update && sudo apt-get install -y libgmp-dev zlib1g-dev
+          python3 -m pip install --quiet highspy
 
       - name: Build official MIPLIB solchecker
         run: python3 benchmarks/bench.py build-solchecker
 
-      - name: Run Tier 0 soundness and repeatability checks
-        run: python3 benchmarks/bench.py run --tier 0 --solvers solver --time-limit 5 --jobs 2 --check-repeatability
+      - name: Run Tier 0 soundness, differential, and repeatability checks
+        run: python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability

@@ -343,17 +343,84 @@ pub fn run_branch_and_bound(
                     };
                 }
                 LpStatus::Unbounded => {
+                    // An unbounded LP relaxation does NOT imply an unbounded MIP unless integer
+                    // feasibility is established (Meyer's theorem for rational MILPs).
+                    // If we have integer variables and no incumbent yet, solve the zero-objective
+                    // feasibility MIP to distinguish `Infeasible` from `Unbounded`.
+                    if int_vars.is_empty() || inc.orig_sol.is_some() {
+                        return SearchOutput {
+                            status: SolveStatus::Unbounded,
+                            primal_bound: None,
+                            dual_bound: None,
+                            solution: None,
+                            nodes: 1,
+                            lp_iters,
+                            cuts_applied,
+                            root_lp_s,
+                            cuts_s,
+                            search_s: search_t0.elapsed().as_secs_f64(),
+                            trace,
+                        };
+                    }
+                    let rem_feas =
+                        (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.001);
+                    let mut feas_orig = orig_problem.clone();
+                    feas_orig.obj_offset = 0.0;
+                    for v in &mut feas_orig.vars {
+                        v.obj = 0.0;
+                    }
+                    let mut feas_reduced = cur_reduced.clone();
+                    feas_reduced.obj_offset = 0.0;
+                    for (j, v) in feas_reduced.vars.iter_mut().enumerate() {
+                        v.obj = 0.0;
+                        v.lb = lp.col_lb[j];
+                        v.ub = lp.col_ub[j];
+                    }
+                    let feas_cfg = SearchConfig {
+                        time_limit_s: rem_feas,
+                        seed: config.seed.wrapping_add(0x5A5A),
+                        threads: 1,
+                        verbose: false,
+                        enable_strong_branching: config.enable_strong_branching,
+                        enable_heuristics: true,
+                        max_nodes: config.max_nodes,
+                        allow_submip: false,
+                    };
+                    let feas_out = run_branch_and_bound(
+                        &feas_orig,
+                        &feas_reduced,
+                        &cur_map,
+                        &cur_init_conflicts,
+                        &feas_cfg,
+                        None,
+                        Instant::now(),
+                        Vec::new(),
+                        None,
+                    );
+                    lp_iters += feas_out.lp_iters;
+                    let total_nodes = 1 + feas_out.nodes;
+                    let resolved_status = match feas_out.status {
+                        SolveStatus::Infeasible => SolveStatus::Infeasible,
+                        SolveStatus::Optimal
+                            if feas_out.solution.as_deref().is_some_and(|s| {
+                                verify_original_solution(orig_problem, s).is_some()
+                            }) =>
+                        {
+                            SolveStatus::Unbounded
+                        }
+                        _ => SolveStatus::TimeLimit,
+                    };
                     return SearchOutput {
-                        status: SolveStatus::Unbounded,
+                        status: resolved_status,
                         primal_bound: None,
                         dual_bound: None,
                         solution: None,
-                        nodes: 1,
+                        nodes: total_nodes,
                         lp_iters,
                         cuts_applied,
                         root_lp_s,
                         cuts_s,
-                        search_s: 0.0,
+                        search_s: search_t0.elapsed().as_secs_f64(),
                         trace,
                     };
                 }

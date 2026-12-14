@@ -11,7 +11,7 @@
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 const BOUND_TOL: f64 = 1e-9;
@@ -1308,9 +1308,18 @@ fn eliminate_singleton_eq_cols(
 
         let rhs_b = f64::midpoint(row_lhs[i], row_rhs[i]);
         let mut row_max_abs = 0.0_f64;
+        let mut row_min_abs = f64::INFINITY;
+        let mut row_has_non_int = false;
         for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
             if !substituted[j] {
-                row_max_abs = row_max_abs.max(a.abs());
+                let abs_a = a.abs();
+                row_max_abs = row_max_abs.max(abs_a);
+                if abs_a > 1e-13 {
+                    row_min_abs = row_min_abs.min(abs_a);
+                    if !matches!(problem.vars[j].var_type, VarType::Binary | VarType::Integer) {
+                        row_has_non_int = true;
+                    }
+                }
             }
         }
         if row_max_abs <= 1e-12 {
@@ -1320,6 +1329,7 @@ fn eliminate_singleton_eq_cols(
         // Find the best numerically well-conditioned singleton column in row `i`.
         // Prefer free continuous > bounded continuous > exact-integral integer.
         let mut best_pos: Option<(u8, f64, usize)> = None;
+        let mut failed_int_abs: BTreeSet<u64> = BTreeSet::new();
         for (pos, (&j, &a_j)) in row_cols[i].iter().zip(row_vals[i].iter()).enumerate() {
             if substituted[j] || col_deg[j] != 1 {
                 continue;
@@ -1327,7 +1337,8 @@ fn eliminate_singleton_eq_cols(
             if lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= BOUND_TOL {
                 continue;
             }
-            if a_j.abs() < 1e-6 || a_j.abs() < 1e-6 * row_max_abs {
+            let abs_j = a_j.abs();
+            if abs_j < 1e-6 || abs_j < 1e-6 * row_max_abs {
                 continue;
             }
             let obj_scale = work_obj[j] / a_j;
@@ -1335,10 +1346,43 @@ fn eliminate_singleton_eq_cols(
                 continue;
             }
             let is_cont = problem.vars[j].var_type == VarType::Continuous;
+            let is_free = !lb[j].is_finite() && !ub[j].is_finite();
+            let priority = if is_cont && is_free {
+                0
+            } else if is_cont {
+                1
+            } else {
+                2
+            };
+            let better = match best_pos {
+                None => true,
+                Some((bp, ba, _)) => priority < bp || (priority == bp && abs_j > ba),
+            };
+            // Check rank before scanning the row for implied integrality. Equal
+            // coefficients keep the first valid pivot, so a cardinality row
+            // needs just one full integrality scan.
+            if !better {
+                continue;
+            }
             if !is_cont {
                 // Only fold an integer singleton if integrality is strictly implied by the other terms.
+                if row_has_non_int {
+                    continue;
+                }
+                let abs_bits = abs_j.to_bits();
+                if failed_int_abs.contains(&abs_bits) {
+                    continue;
+                }
+                if row_min_abs < abs_j {
+                    let min_ratio = row_min_abs / abs_j;
+                    if (min_ratio - min_ratio.round()).abs() > 1e-9 {
+                        failed_int_abs.insert(abs_bits);
+                        continue;
+                    }
+                }
                 let b_div = rhs_b / a_j;
                 if (b_div - b_div.round()).abs() > 1e-9 {
+                    failed_int_abs.insert(abs_bits);
                     continue;
                 }
                 let mut exact_int = true;
@@ -1355,24 +1399,11 @@ fn eliminate_singleton_eq_cols(
                     }
                 }
                 if !exact_int {
+                    failed_int_abs.insert(abs_bits);
                     continue;
                 }
             }
-            let is_free = !lb[j].is_finite() && !ub[j].is_finite();
-            let priority = if is_cont && is_free {
-                0
-            } else if is_cont {
-                1
-            } else {
-                2
-            };
-            let better = match best_pos {
-                None => true,
-                Some((bp, ba, _)) => priority < bp || (priority == bp && a_j.abs() > ba),
-            };
-            if better {
-                best_pos = Some((priority, a_j.abs(), pos));
-            }
+            best_pos = Some((priority, abs_j, pos));
         }
 
         let Some((_, _, piv_pos)) = best_pos else {
@@ -2911,6 +2942,88 @@ mod tests {
         );
         let out_inf = presolve_mip(&prob_inf, None);
         assert_eq!(out_inf.status, PresolveStatus::Infeasible);
+    }
+
+    #[test]
+    fn singleton_pivot_keeps_first_tie_and_rejects_nonintegral_substitution() {
+        // Many tied unit coefficients, then a larger coefficient that divides
+        // the RHS but would require half-integral postsolve terms.
+        let n = 1024_u32;
+        let vars = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            })
+            .collect();
+        let row = ConstraintRow {
+            name: "pick".into(),
+            sense: RowSense::Eq,
+            lhs: 512.0,
+            rhs: 512.0,
+            cols: (0..n).map(ColIdx).collect(),
+            vals: (0..n).map(|j| if j == n - 1 { 2.0 } else { 1.0 }).collect(),
+        };
+        let problem = MipProblem::new(
+            "wide".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            vec![row],
+        );
+        let out = presolve_mip(&problem, None);
+        let pivot = &out.map.substitutions[0];
+        assert_eq!(pivot.elim_orig, 0);
+        assert_eq!(pivot.terms.len(), n as usize - 1);
+        assert!(pivot.terms.contains(&(n as usize - 1, -2.0)));
+    }
+
+    #[test]
+    fn singleton_pivot_skips_wide_row_with_no_integral_pivot() {
+        // Wide equality `2 x0 + ... + 2 x1021 + 3 y1 + 3 y2 = 6` with non-redundant
+        // `y1 + y2 >= 1`. Both `y1` and `y2` have degree 2 (not singletons), `a_j = 2`
+        // divides RHS `6` but not `3`, so `best_pos` stays `None` across all 1022
+        // integer singletons without triggering O(L^2) scans or unsound folding.
+        let n = 1024_u32;
+        let vars = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            })
+            .collect();
+        let wide_row = ConstraintRow {
+            name: "wide_non_div".into(),
+            sense: RowSense::Eq,
+            lhs: 6.0,
+            rhs: 6.0,
+            cols: (0..n).map(ColIdx).collect(),
+            vals: (0..n).map(|j| if j >= n - 2 { 3.0 } else { 2.0 }).collect(),
+        };
+        let extra_row = ConstraintRow {
+            name: "tie_y".into(),
+            sense: RowSense::Ge,
+            lhs: 1.0,
+            rhs: f64::INFINITY,
+            cols: vec![ColIdx(n - 2), ColIdx(n - 1)],
+            vals: vec![1.0, 1.0],
+        };
+        let problem = MipProblem::new(
+            "wide_no_pivot".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            vec![wide_row, extra_row],
+        );
+        let out = presolve_mip(&problem, None);
+        assert_eq!(out.status, PresolveStatus::Reduced);
+        assert!(out.map.substitutions.is_empty());
     }
 
     #[test]

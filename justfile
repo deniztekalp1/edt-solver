@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Full inner verification loop (required before finishing any task)
-verify: fmt-check lint test test-paranoia tier0-check
+verify: fmt-check lint test test-paranoia test-bench tier0-check
 
 fmt:
     cargo fmt --all
@@ -17,6 +17,9 @@ test:
 
 test-paranoia:
     cargo test --workspace --features solver-cli/paranoia
+
+test-bench:
+    python3 -m unittest benchmarks/test_bench.py
 
 build-release:
     cargo build --release --bin solver
