@@ -46,14 +46,13 @@ pub struct PresolveStats {
     pub probing_fixings: usize,
 }
 
-/// Affine variable substitution `x[elim_orig] = coeff * x[target_orig] + offset`
+/// Linear variable substitution `x[elim_orig] = offset + sum_k (coeff_k * x[col_k])`
 /// recorded during presolve for exact reverse-order postsolve reconstruction.
-#[derive(Debug, Clone, Copy)]
-pub struct AffineSub {
+#[derive(Debug, Clone)]
+pub struct LinearSub {
     pub elim_orig: usize,
-    pub target_orig: usize,
-    pub coeff: f64,
     pub offset: f64,
+    pub terms: Vec<(usize, f64)>,
 }
 
 /// Exact mapping from presolved variable indices back to original `MipProblem` variable space.
@@ -64,8 +63,8 @@ pub struct PresolveMap {
     pub reduced_to_orig: Vec<usize>,
     /// For each original variable, `Some(val)` if fixed during presolve, else `None`.
     pub fixed_values: Vec<Option<f64>>,
-    /// Ordered affine substitutions replayed in reverse during postsolve.
-    pub substitutions: Vec<AffineSub>,
+    /// Ordered linear substitutions replayed in reverse during postsolve.
+    pub substitutions: Vec<LinearSub>,
 }
 
 impl PresolveMap {
@@ -82,7 +81,11 @@ impl PresolveMap {
             orig[orig_j] = val;
         }
         for sub in self.substitutions.iter().rev() {
-            orig[sub.elim_orig] = sub.coeff * orig[sub.target_orig] + sub.offset;
+            let mut val = sub.offset;
+            for &(col, coeff) in &sub.terms {
+                val += coeff * orig[col];
+            }
+            orig[sub.elim_orig] = val;
         }
         orig
     }
@@ -103,11 +106,14 @@ impl PresolveMap {
         }
         let mut substitutions = self.substitutions.clone();
         for sub in &inner.substitutions {
-            substitutions.push(AffineSub {
+            substitutions.push(LinearSub {
                 elim_orig: self.reduced_to_orig[sub.elim_orig],
-                target_orig: self.reduced_to_orig[sub.target_orig],
-                coeff: sub.coeff,
                 offset: sub.offset,
+                terms: sub
+                    .terms
+                    .iter()
+                    .map(|&(c, w)| (self.reduced_to_orig[c], w))
+                    .collect(),
             });
         }
         Self {
@@ -188,7 +194,7 @@ pub fn presolve_mip_with_deadline(
     let mut work_obj: Vec<f64> = problem.vars.iter().map(|v| v.obj).collect();
     let mut new_obj_offset = problem.obj_offset;
     let mut substituted = vec![false; n];
-    let mut substitutions: Vec<AffineSub> = Vec::new();
+    let mut substitutions: Vec<LinearSub> = Vec::new();
     let mut orig_conflicts: Vec<(usize, bool, usize, bool)> = Vec::new();
     let mut probing_done = false;
     let mut gf2_done = false;
@@ -450,7 +456,7 @@ pub fn presolve_mip_with_deadline(
             }
         }
 
-        // Pass E: Exact 2-variable equality substitution (`a_1 x_1 + a_2 x_2 = b`).
+        // Pass E1: Exact 2-variable equality substitution (`a_1 x_1 + a_2 x_2 = b`).
         if (round == 0 || !changed) && !past_deadline() {
             match substitute_two_var_equalities(
                 problem,
@@ -472,6 +478,54 @@ pub fn presolve_mip_with_deadline(
                 SubResult::Changed => changed = true,
                 SubResult::Unchanged => {}
             }
+        }
+
+        // Pass E2: Fold singleton continuous / exact-integer slack columns in equality rows into row bounds.
+        if (round == 0 || !changed)
+            && !past_deadline()
+            && eliminate_singleton_eq_cols(
+                problem,
+                &mut active_rows,
+                &mut row_lhs,
+                &mut row_rhs,
+                &mut row_cols,
+                &mut row_vals,
+                &mut work_obj,
+                &mut new_obj_offset,
+                &lb,
+                &ub,
+                &mut substituted,
+                &mut substitutions,
+                debug_sol,
+                deadline,
+                &mut stats,
+            )
+        {
+            changed = true;
+        }
+
+        // Pass E3: Implied-free continuous column aggregation in small equality rows (bounded fill-in).
+        if (round == 0 || !changed)
+            && !past_deadline()
+            && substitute_implied_free_cols(
+                problem,
+                &mut active_rows,
+                &mut row_lhs,
+                &mut row_rhs,
+                &mut row_cols,
+                &mut row_vals,
+                &mut work_obj,
+                &mut new_obj_offset,
+                &lb,
+                &ub,
+                &mut substituted,
+                &mut substitutions,
+                debug_sol,
+                deadline,
+                &mut stats,
+            )
+        {
+            changed = true;
         }
 
         // Pass F: Unbounded GF(2) XOR/Parity Gauss-Jordan RREF over integer equality rows.
@@ -942,12 +996,24 @@ fn substitute_two_var_equalities(
     lb: &mut [f64],
     ub: &mut [f64],
     substituted: &mut [bool],
-    substitutions: &mut Vec<AffineSub>,
+    substitutions: &mut Vec<LinearSub>,
     debug_sol: Option<&DebugSolution>,
     stats: &mut PresolveStats,
 ) -> SubResult {
     let n = problem.num_vars();
     let m = active_rows.len();
+
+    // Fast-skip before allocating O(n) column incidence lists if no active equality row exists.
+    let has_eq = (0..m).any(|i| {
+        active_rows[i]
+            && row_lhs[i].is_finite()
+            && row_rhs[i].is_finite()
+            && (row_rhs[i] - row_lhs[i]).abs() <= 1e-11
+            && row_cols[i].len() >= 2
+    });
+    if !has_eq {
+        return SubResult::Unchanged;
+    }
 
     // Build column-to-row incidence lists for active rows.
     let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1120,11 +1186,10 @@ fn substitute_two_var_equalities(
         // Deactivate equality row `i` and mark `elim` substituted.
         active_rows[i] = false;
         substituted[elim] = true;
-        substitutions.push(AffineSub {
+        substitutions.push(LinearSub {
             elim_orig: elim,
-            target_orig: target,
-            coeff: alpha,
             offset: beta,
+            terms: vec![(target, alpha)],
         });
         stats.rows_removed += 1;
         stats.vars_substituted += 1;
@@ -1173,6 +1238,494 @@ fn substitute_two_var_equalities(
     } else {
         SubResult::Unchanged
     }
+}
+
+/// Folds singleton continuous (or exact-integer) slack columns in equality rows into row bounds.
+///
+/// For an equality row `a_j x_j + sum_{k != j} a_k x_k = b` where `x_j` appears in no other
+/// active row, eliminating `x_j` adds zero fill-in, updates objective terms linearly, converts the
+/// equality row into the exact inequality/ranged row `b - a_j u_j <= sum a_k x_k <= b - a_j l_j`
+/// (or deletes the row if `x_j` is free), and unlocks inequality cutting planes & tightening.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eliminate_singleton_eq_cols(
+    problem: &MipProblem,
+    active_rows: &mut [bool],
+    row_lhs: &mut [f64],
+    row_rhs: &mut [f64],
+    row_cols: &mut [Vec<usize>],
+    row_vals: &mut [Vec<f64>],
+    work_obj: &mut [f64],
+    obj_offset: &mut f64,
+    lb: &[f64],
+    ub: &[f64],
+    substituted: &mut [bool],
+    substitutions: &mut Vec<LinearSub>,
+    debug_sol: Option<&DebugSolution>,
+    deadline: Option<Instant>,
+    stats: &mut PresolveStats,
+) -> bool {
+    let n = problem.num_vars();
+    let m = active_rows.len();
+
+    // Fast-skip if there are no active equality rows of length >= 2.
+    let has_eq = (0..m).any(|i| {
+        active_rows[i]
+            && row_lhs[i].is_finite()
+            && row_rhs[i].is_finite()
+            && (row_rhs[i] - row_lhs[i]).abs() <= 1e-11
+            && row_cols[i].len() >= 2
+    });
+    if !has_eq {
+        return false;
+    }
+
+    // Count active-row degree for each column (saturating at 2 since we only need degree == 1).
+    let mut col_deg = vec![0u8; n];
+    for i in 0..m {
+        if !active_rows[i] {
+            continue;
+        }
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() > 1e-13 && !substituted[j] {
+                col_deg[j] = col_deg[j].saturating_add(1).min(2);
+            }
+        }
+    }
+
+    let mut changed = false;
+    for i in 0..m {
+        if i.is_multiple_of(2048) && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        if !active_rows[i]
+            || !row_lhs[i].is_finite()
+            || !row_rhs[i].is_finite()
+            || (row_rhs[i] - row_lhs[i]).abs() > 1e-11
+            || row_cols[i].len() < 2
+        {
+            continue;
+        }
+
+        let rhs_b = f64::midpoint(row_lhs[i], row_rhs[i]);
+        let mut row_max_abs = 0.0_f64;
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if !substituted[j] {
+                row_max_abs = row_max_abs.max(a.abs());
+            }
+        }
+        if row_max_abs <= 1e-12 {
+            continue;
+        }
+
+        // Find the best numerically well-conditioned singleton column in row `i`.
+        // Prefer free continuous > bounded continuous > exact-integral integer.
+        let mut best_pos: Option<(u8, f64, usize)> = None;
+        for (pos, (&j, &a_j)) in row_cols[i].iter().zip(row_vals[i].iter()).enumerate() {
+            if substituted[j] || col_deg[j] != 1 {
+                continue;
+            }
+            if lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= BOUND_TOL {
+                continue;
+            }
+            if a_j.abs() < 1e-6 || a_j.abs() < 1e-6 * row_max_abs {
+                continue;
+            }
+            let obj_scale = work_obj[j] / a_j;
+            if !obj_scale.is_finite() || obj_scale.abs() > 1e6 {
+                continue;
+            }
+            let is_cont = problem.vars[j].var_type == VarType::Continuous;
+            if !is_cont {
+                // Only fold an integer singleton if integrality is strictly implied by the other terms.
+                let b_div = rhs_b / a_j;
+                if (b_div - b_div.round()).abs() > 1e-9 {
+                    continue;
+                }
+                let mut exact_int = true;
+                for (p2, (&k, &a_k)) in row_cols[i].iter().zip(row_vals[i].iter()).enumerate() {
+                    if p2 == pos || a_k.abs() <= 1e-13 || substituted[k] {
+                        continue;
+                    }
+                    let k_is_int =
+                        matches!(problem.vars[k].var_type, VarType::Binary | VarType::Integer);
+                    let ratio = a_k / a_j;
+                    if !k_is_int || (ratio - ratio.round()).abs() > 1e-9 {
+                        exact_int = false;
+                        break;
+                    }
+                }
+                if !exact_int {
+                    continue;
+                }
+            }
+            let is_free = !lb[j].is_finite() && !ub[j].is_finite();
+            let priority = if is_cont && is_free {
+                0
+            } else if is_cont {
+                1
+            } else {
+                2
+            };
+            let better = match best_pos {
+                None => true,
+                Some((bp, ba, _)) => priority < bp || (priority == bp && a_j.abs() > ba),
+            };
+            if better {
+                best_pos = Some((priority, a_j.abs(), pos));
+            }
+        }
+
+        let Some((_, _, piv_pos)) = best_pos else {
+            continue;
+        };
+
+        let elim = row_cols[i][piv_pos];
+        let a_j = row_vals[i][piv_pos];
+
+        // Compute new row bounds for `sum_{k != elim} a_k x_k = rhs_b - a_j x_elim`.
+        let (new_lhs, new_rhs) = if a_j > 0.0 {
+            (
+                if ub[elim].is_finite() {
+                    rhs_b - a_j * ub[elim]
+                } else {
+                    f64::NEG_INFINITY
+                },
+                if lb[elim].is_finite() {
+                    rhs_b - a_j * lb[elim]
+                } else {
+                    f64::INFINITY
+                },
+            )
+        } else {
+            (
+                if lb[elim].is_finite() {
+                    rhs_b - a_j * lb[elim]
+                } else {
+                    f64::NEG_INFINITY
+                },
+                if ub[elim].is_finite() {
+                    rhs_b - a_j * ub[elim]
+                } else {
+                    f64::INFINITY
+                },
+            )
+        };
+        if (new_lhs.is_finite() && new_lhs.abs() > MAX_FINITE_BOUND)
+            || (new_rhs.is_finite() && new_rhs.abs() > MAX_FINITE_BOUND)
+        {
+            continue;
+        }
+
+        // Remove `elim` from row `i` and collect postsolve terms.
+        row_cols[i].swap_remove(piv_pos);
+        row_vals[i].swap_remove(piv_pos);
+
+        let obj_scale = work_obj[elim] / a_j;
+        if obj_scale != 0.0 {
+            *obj_offset += obj_scale * rhs_b;
+        }
+        let mut sub_terms: Vec<(usize, f64)> = Vec::with_capacity(row_cols[i].len());
+        for (&k, &a_k) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a_k.abs() <= 1e-13 || substituted[k] {
+                continue;
+            }
+            if obj_scale != 0.0 {
+                work_obj[k] -= obj_scale * a_k;
+            }
+            sub_terms.push((k, -a_k / a_j));
+        }
+        work_obj[elim] = 0.0;
+        substituted[elim] = true;
+        substitutions.push(LinearSub {
+            elim_orig: elim,
+            offset: rhs_b / a_j,
+            terms: sub_terms,
+        });
+        stats.vars_substituted += 1;
+
+        row_lhs[i] = new_lhs;
+        row_rhs[i] = new_rhs;
+        if !new_lhs.is_finite() && !new_rhs.is_finite() {
+            active_rows[i] = false;
+            stats.rows_removed += 1;
+        } else if let Some(dbg) = debug_sol {
+            let c_idxs: Vec<ColIdx> = row_cols[i].iter().map(|&c| ColIdx(c as u32)).collect();
+            if new_rhs.is_finite() {
+                dbg.check_le_cut(&c_idxs, &row_vals[i], new_rhs, "presolve_singleton_col_le");
+            }
+            if new_lhs.is_finite() {
+                let neg_v: Vec<f64> = row_vals[i].iter().map(|&v| -v).collect();
+                dbg.check_le_cut(&c_idxs, &neg_v, -new_lhs, "presolve_singleton_col_ge");
+            }
+        }
+        changed = true;
+    }
+
+    changed
+}
+
+/// Aggregates implied-free continuous columns in small equality rows with bounded fill-in
+/// (Achterberg 2020 §3.4). Eliminates both the equality row and the continuous column.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn substitute_implied_free_cols(
+    problem: &MipProblem,
+    active_rows: &mut [bool],
+    row_lhs: &mut [f64],
+    row_rhs: &mut [f64],
+    row_cols: &mut [Vec<usize>],
+    row_vals: &mut [Vec<f64>],
+    work_obj: &mut [f64],
+    obj_offset: &mut f64,
+    lb: &[f64],
+    ub: &[f64],
+    substituted: &mut [bool],
+    substitutions: &mut Vec<LinearSub>,
+    debug_sol: Option<&DebugSolution>,
+    deadline: Option<Instant>,
+    stats: &mut PresolveStats,
+) -> bool {
+    const MAX_AGG_ROW_LEN: usize = 10;
+    const MAX_AGG_COL_DEG: usize = 6;
+
+    let n = problem.num_vars();
+    let m = active_rows.len();
+
+    // Fast-skip before allocating O(n) column incidence lists if no small equality row contains
+    // an unfixed continuous variable (avoids 364k Vec allocations on pure-binary / wide models).
+    let has_candidate_row = (0..m).any(|i| {
+        active_rows[i]
+            && row_lhs[i].is_finite()
+            && row_rhs[i].is_finite()
+            && (row_rhs[i] - row_lhs[i]).abs() <= 1e-11
+            && (2..=MAX_AGG_ROW_LEN).contains(&row_cols[i].len())
+            && row_cols[i].iter().any(|&j| {
+                !substituted[j]
+                    && problem.vars[j].var_type == VarType::Continuous
+                    && !(lb[j].is_finite()
+                        && ub[j].is_finite()
+                        && (ub[j] - lb[j]).abs() <= BOUND_TOL)
+            })
+    });
+    if !has_candidate_row {
+        return false;
+    }
+
+    // Build column-to-row incidence lists for active rows.
+    let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..m {
+        if !active_rows[i] {
+            continue;
+        }
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if a.abs() > 1e-13 && !substituted[j] {
+                col_rows[j].push(i);
+            }
+        }
+    }
+
+    let mut changed = false;
+    for i in 0..m {
+        if i.is_multiple_of(2048) && deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
+        if !active_rows[i]
+            || !row_lhs[i].is_finite()
+            || !row_rhs[i].is_finite()
+            || (row_rhs[i] - row_lhs[i]).abs() > 1e-11
+            || row_cols[i].len() < 2
+            || row_cols[i].len() > MAX_AGG_ROW_LEN
+        {
+            continue;
+        }
+
+        let rhs_b = f64::midpoint(row_lhs[i], row_rhs[i]);
+        let row_len = row_cols[i].len();
+        let mut row_max_abs = 0.0_f64;
+        let mut any_sub = false;
+        for (&j, &a) in row_cols[i].iter().zip(row_vals[i].iter()) {
+            if substituted[j] {
+                any_sub = true;
+                break;
+            }
+            row_max_abs = row_max_abs.max(a.abs());
+        }
+        if any_sub || row_max_abs <= 1e-12 {
+            continue;
+        }
+
+        let act = compute_row_activity(&row_cols[i], &row_vals[i], lb, ub);
+
+        // Pick best implied-free continuous candidate in row `i` with smallest Markowitz fill-in.
+        let mut best_cand: Option<(usize, f64, usize)> = None; // (fill_est, |a_j|, pos)
+        for (pos, (&j, &a_j)) in row_cols[i].iter().zip(row_vals[i].iter()).enumerate() {
+            if problem.vars[j].var_type != VarType::Continuous || substituted[j] {
+                continue;
+            }
+            if lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= BOUND_TOL {
+                continue;
+            }
+            if a_j.abs() < 1e-6 || a_j.abs() < 1e-4 * row_max_abs {
+                continue;
+            }
+            if (work_obj[j] / a_j).abs() > 1e6 {
+                continue;
+            }
+
+            // Count active rows currently containing `j`.
+            let col_deg = col_rows[j].iter().filter(|&&r| active_rows[r]).count();
+            if !(2..=MAX_AGG_COL_DEG).contains(&col_deg) {
+                continue;
+            }
+            let fill_est = (row_len - 1) * (col_deg - 1);
+            if fill_est > row_len + col_deg + 4 {
+                continue;
+            }
+
+            // Verify `j` is implied free by equality row `i`: `imp_lb >= lb[j]` and `imp_ub <= ub[j]`.
+            let min_wo = act.min_without(a_j, lb[j], ub[j]);
+            let max_wo = act.max_without(a_j, lb[j], ub[j]);
+            let (imp_lb, imp_ub) = if a_j > 0.0 {
+                (
+                    max_wo.map_or(f64::NEG_INFINITY, |mx| (rhs_b - mx) / a_j),
+                    min_wo.map_or(f64::INFINITY, |mn| (rhs_b - mn) / a_j),
+                )
+            } else {
+                (
+                    min_wo.map_or(f64::NEG_INFINITY, |mn| (rhs_b - mn) / a_j),
+                    max_wo.map_or(f64::INFINITY, |mx| (rhs_b - mx) / a_j),
+                )
+            };
+            let lb_ok = !lb[j].is_finite() || (imp_lb.is_finite() && imp_lb >= lb[j] - 1e-9);
+            let ub_ok = !ub[j].is_finite() || (imp_ub.is_finite() && imp_ub <= ub[j] + 1e-9);
+            if !lb_ok || !ub_ok {
+                continue;
+            }
+
+            // Verify substitution multipliers in all other active rows containing `j` are well-conditioned.
+            let mut cond_ok = true;
+            for &r2 in &col_rows[j] {
+                if r2 == i || !active_rows[r2] {
+                    continue;
+                }
+                if let Some(p2) = row_cols[r2].iter().position(|&c| c == j) {
+                    let mult = row_vals[r2][p2] / a_j;
+                    if !mult.is_finite() || mult.abs() > 1e4 {
+                        cond_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !cond_ok {
+                continue;
+            }
+
+            let better = match best_cand {
+                None => true,
+                Some((bf, ba, _)) => fill_est < bf || (fill_est == bf && a_j.abs() > ba),
+            };
+            if better {
+                best_cand = Some((fill_est, a_j.abs(), pos));
+            }
+        }
+
+        let Some((_, _, piv_pos)) = best_cand else {
+            continue;
+        };
+
+        let elim = row_cols[i][piv_pos];
+        let a_j = row_vals[i][piv_pos];
+        let const_offset = rhs_b / a_j;
+
+        // Collect substitution expression `x_elim = const_offset + sum (w_k * x_k)`.
+        let mut sub_terms: Vec<(usize, f64)> = Vec::with_capacity(row_len - 1);
+        for (p, (&k, &a_k)) in row_cols[i].iter().zip(row_vals[i].iter()).enumerate() {
+            if p != piv_pos && a_k.abs() > 1e-13 {
+                sub_terms.push((k, -a_k / a_j));
+            }
+        }
+
+        // Update objective.
+        let obj_e = work_obj[elim];
+        if obj_e != 0.0 {
+            *obj_offset += obj_e * const_offset;
+            for &(k, w_k) in &sub_terms {
+                work_obj[k] += obj_e * w_k;
+            }
+            work_obj[elim] = 0.0;
+        }
+
+        // Deactivate equality row `i` and record substitution.
+        active_rows[i] = false;
+        substituted[elim] = true;
+        stats.rows_removed += 1;
+        stats.vars_substituted += 1;
+
+        // Substitute `x_elim` out of every other active row containing `elim`.
+        let touched_rows = std::mem::take(&mut col_rows[elim]);
+        for r2 in touched_rows {
+            if r2 == i || !active_rows[r2] {
+                continue;
+            }
+            let Some(pos_e) = row_cols[r2].iter().position(|&c| c == elim) else {
+                continue;
+            };
+            let coeff_e = row_vals[r2][pos_e];
+            row_cols[r2].swap_remove(pos_e);
+            row_vals[r2].swap_remove(pos_e);
+
+            if row_lhs[r2].is_finite() {
+                row_lhs[r2] -= coeff_e * const_offset;
+            }
+            if row_rhs[r2].is_finite() {
+                row_rhs[r2] -= coeff_e * const_offset;
+            }
+
+            for &(k, w_k) in &sub_terms {
+                let add_k = coeff_e * w_k;
+                if add_k.abs() <= 1e-13 {
+                    continue;
+                }
+                if let Some(pos_k) = row_cols[r2].iter().position(|&c| c == k) {
+                    let merged = row_vals[r2][pos_k] + add_k;
+                    if merged.abs() <= 1e-13 {
+                        row_cols[r2].swap_remove(pos_k);
+                        row_vals[r2].swap_remove(pos_k);
+                    } else {
+                        row_vals[r2][pos_k] = merged;
+                    }
+                } else {
+                    row_cols[r2].push(k);
+                    row_vals[r2].push(add_k);
+                    col_rows[k].push(r2);
+                }
+            }
+
+            if let Some(dbg) = debug_sol {
+                let c_idxs: Vec<ColIdx> = row_cols[r2].iter().map(|&c| ColIdx(c as u32)).collect();
+                if row_rhs[r2].is_finite() {
+                    dbg.check_le_cut(
+                        &c_idxs,
+                        &row_vals[r2],
+                        row_rhs[r2],
+                        "presolve_implied_free_le",
+                    );
+                }
+                if row_lhs[r2].is_finite() {
+                    let neg_v: Vec<f64> = row_vals[r2].iter().map(|&v| -v).collect();
+                    dbg.check_le_cut(&c_idxs, &neg_v, -row_lhs[r2], "presolve_implied_free_ge");
+                }
+            }
+        }
+
+        substitutions.push(LinearSub {
+            elim_orig: elim,
+            offset: const_offset,
+            terms: sub_terms,
+        });
+        changed = true;
+    }
+
+    changed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2358,5 +2911,113 @@ mod tests {
         );
         let out_inf = presolve_mip(&prob_inf, None);
         assert_eq!(out_inf.status, PresolveStatus::Infeasible);
+    }
+
+    #[test]
+    fn singleton_eq_col_and_implied_free_sub_are_sound() {
+        // Explicit continuous slack `s >= 0` in equality `2 x0 + 3 x1 - s = 1` (s is singleton col!),
+        // plus implied-free continuous `w in [0, 10]` defined by `x0 + x1 - 2 w = 0` and used in `w + x2 <= 2`.
+        // Note `x0=0, x1=1, s=2, w=0.5` and `x0=1, x1=1, s=4, w=1` are both feasible so FBBT cannot fix them.
+        // Reference feasible solution: x0=1, x1=1, x2=1, s=4, w=1 (obj = -4 - 5 - 3 + 4 + 1 = -7).
+        let vars = vec![
+            Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -4.0,
+            },
+            Variable {
+                name: "x1".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -5.0,
+            },
+            Variable {
+                name: "x2".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -3.0,
+            },
+            Variable {
+                name: "s".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: f64::INFINITY,
+                obj: 1.0,
+            },
+            Variable {
+                name: "w".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            },
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "slack_eq".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(3)],
+                vals: vec![2.0, 3.0, -1.0],
+            },
+            ConstraintRow {
+                name: "def_w".to_string(),
+                sense: RowSense::Eq,
+                lhs: 0.0,
+                rhs: 0.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(4)],
+                vals: vec![1.0, 1.0, -2.0],
+            },
+            ConstraintRow {
+                name: "use_w".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(4), ColIdx(2)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "singleton_and_impfree".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        // Reference feasible solution: x0=1, x1=1, x2=1, s=4, w=1 (obj = -4 - 5 - 3 + 4 + 1 = -7).
+        let dbg = DebugSolution::new(vec![1.0, 1.0, 1.0, 4.0, 1.0], 1e-6);
+        let out = presolve_mip(&prob, Some(&dbg));
+        assert_ne!(out.status, PresolveStatus::Infeasible);
+        assert!(
+            out.stats.vars_substituted >= 2,
+            "expected both singleton slack s and implied-free w substituted, got {}",
+            out.stats.vars_substituted
+        );
+        // Verify reduced solution maps back to exact original values!
+        let mut red_vals = vec![0.0; out.reduced.num_vars()];
+        for (ri, &oi) in out.map.reduced_to_orig.iter().enumerate() {
+            red_vals[ri] = match oi {
+                0..=2 => 1.0,
+                _ => 0.0,
+            };
+        }
+        let orig = out.map.unmap_solution(&red_vals);
+        assert!((orig[3] - 4.0).abs() < 1e-9, "s={}", orig[3]);
+        assert!((orig[4] - 1.0).abs() < 1e-9, "w={}", orig[4]);
+        let red_obj = out.reduced.obj_offset
+            + out
+                .reduced
+                .vars
+                .iter()
+                .zip(red_vals.iter())
+                .map(|(v, &x)| v.obj * x)
+                .sum::<f64>();
+        assert!((red_obj - (-7.0)).abs() < 1e-9, "red_obj={red_obj}");
     }
 }

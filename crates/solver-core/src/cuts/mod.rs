@@ -2613,9 +2613,12 @@ fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<VubInfo>> {
         let a1 = lp.row_vals[start + 1];
 
         let mut try_pair = |cont: usize, a_cont: f64, bin: usize, a_bin: f64, rhs: f64| {
-            if reduced.vars[cont].var_type != VarType::Continuous
-                || reduced.vars[bin].var_type != VarType::Binary
-            {
+            let bin_is_01 = matches!(
+                reduced.vars[bin].var_type,
+                VarType::Binary | VarType::Integer
+            ) && lp.col_lb[bin] >= -1e-9
+                && lp.col_ub[bin] <= 1.0 + 1e-9;
+            if reduced.vars[cont].var_type != VarType::Continuous || !bin_is_01 {
                 return;
             }
             if a_cont > 1e-9 && a_bin < -1e-9 {
