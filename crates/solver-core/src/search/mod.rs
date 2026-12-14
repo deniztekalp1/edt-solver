@@ -841,13 +841,23 @@ pub fn run_branch_and_bound(
                     break;
                 }
 
+                if root_sol.status != LpStatus::Optimal {
+                    break;
+                }
+                let Some(exact_root_min_dual) = root_sol
+                    .safe_dual_bound
+                    .map(|orig_db| to_min_obj(orig_problem.obj_sense, orig_db))
+                else {
+                    break;
+                };
+
                 let fixed = apply_root_reduced_cost_fixing(
                     &cur_reduced,
                     &cur_map,
                     &mut lp,
                     &root_sol.reduced_costs,
                     &root_sol.basis,
-                    root_min_dual,
+                    exact_root_min_dual,
                     best_min,
                     debug_sol,
                 );
@@ -2057,16 +2067,21 @@ pub fn run_branch_and_bound(
             }
         }
 
-        // Local reduced-cost fixing on this node's bounds.
+        // Local reduced-cost fixing on this node's bounds using the EXACT unrounded LP dual bound
+        // matching `lp_sol.reduced_costs` (never a rounded or parent-inherited bound).
         let mut extra_changes = node.bound_changes;
-        if let Some(best_min) = inc.min_obj {
+        if let Some(best_min) = inc.min_obj
+            && let Some(exact_node_min_dual) = lp_sol
+                .safe_dual_bound
+                .map(|orig_db| to_min_obj(orig_problem.obj_sense, orig_db))
+        {
             let rc_ok = apply_local_reduced_cost_fixing(
                 reduced,
                 &mut node_lb,
                 &mut node_ub,
                 &lp_sol.reduced_costs,
                 &lp_sol.basis,
-                node_safe_min_dual,
+                exact_node_min_dual,
                 best_min,
                 &mut extra_changes,
             );
@@ -4013,6 +4028,9 @@ fn eval_node_on_worker(
             if int_orig_sol.is_none()
                 && let Some(best_min) = inc_min_snap
                 && !gap_closed(best_min, node_safe_min_dual)
+                && let Some(exact_node_min_dual) = lp_sol
+                    .safe_dual_bound
+                    .map(|orig_db| to_min_obj(orig_sense, orig_db))
             {
                 let rc_ok = apply_local_reduced_cost_fixing(
                     reduced,
@@ -4020,7 +4038,7 @@ fn eval_node_on_worker(
                     &mut worker.node_ub,
                     &lp_sol.reduced_costs,
                     &lp_sol.basis,
-                    node_safe_min_dual,
+                    exact_node_min_dual,
                     best_min,
                     &mut extra_changes,
                 );
