@@ -1,3 +1,7 @@
 =inf= infeasible_unbounded_relaxation
 =inf= fixed_infeasible
 =inf= infeasible_row_activity
+=inf= bnb_pigeonhole_infeas
+=opt= bnb_multi_knapsack -361
+=opt= bnb_general_int_branch -224
+

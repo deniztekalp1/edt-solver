@@ -351,7 +351,75 @@ def parse_highs_model_status(ms: str) -> str:
     return "UNKNOWN"
 
 
+def highs_available() -> bool:
+    if shutil.which("highs") is not None:
+        return True
+    try:
+        import highspy  # type: ignore[import-not-found]  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
+    import highspy  # type: ignore[import-not-found]
+
+    miplib_sol = workdir / "highs.sol"
+    t0 = time.perf_counter()
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.setOptionValue("time_limit", float(time_limit))
+    h.setOptionValue("threads", 1)
+    h.setOptionValue("random_seed", int(seed))
+    read_status = h.readModel(str(mps))
+    if read_status != highspy.HighsStatus.kOk:
+        return (
+            {
+                "status": "ERROR",
+                "primal": None,
+                "dual": None,
+                "nodes": None,
+                "wall_time_s": time.perf_counter() - t0,
+                "error": f"highspy readModel failed: {read_status}",
+            },
+            None,
+        )
+    h.run()
+    elapsed = time.perf_counter() - t0
+    ms_str = h.modelStatusToString(h.getModelStatus())
+    status = parse_highs_model_status(ms_str)
+    info = h.getInfo()
+    has_feasible = int(info.primal_solution_status) == int(highspy.SolutionStatus.kSolutionStatusFeasible)
+    primal = float(info.objective_function_value) if has_feasible and math.isfinite(info.objective_function_value) else None
+    dual = float(info.mip_dual_bound) if math.isfinite(info.mip_dual_bound) and abs(info.mip_dual_bound) < 1e30 else None
+    if status == "OPTIMAL" and primal is not None and dual is None:
+        dual = primal
+    nodes = int(info.mip_node_count) if info.mip_node_count >= 0 else None
+    if has_feasible:
+        sol = h.getSolution()
+        lp = h.getLp()
+        vals: dict[str, float] = {}
+        for j, val in enumerate(sol.col_value):
+            cname = lp.col_names_[j] if j < len(lp.col_names_) and lp.col_names_[j] else f"c{j}"
+            vals[cname] = float(val)
+        write_miplib_sol(miplib_sol, primal, vals)
+    return (
+        {
+            "status": status,
+            "primal": primal,
+            "dual": dual,
+            "nodes": nodes,
+            "wall_time_s": elapsed,
+            "error": None,
+        },
+        miplib_sol if miplib_sol.exists() else None,
+    )
+
+
 def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
+    if shutil.which("highs") is None:
+        return _run_highspy(mps, time_limit, seed, workdir)
     raw_sol = workdir / "highs_raw.sol"
     miplib_sol = workdir / "highs.sol"
     cmd = [
@@ -934,9 +1002,13 @@ def solver_version(name: str) -> str:
             p = subprocess.run([str(RUST_SOLVER_BIN), "--version"], capture_output=True, text=True, timeout=5, check=False)
             return (p.stdout or p.stderr).strip()
         if name == "highs":
-            p = subprocess.run(["highs", "--version"], capture_output=True, text=True, timeout=5, check=False)
-            m = re.search(r"HiGHS version\s+([\d.]+)", p.stdout + p.stderr)
-            return f"HiGHS {m.group(1)}" if m else "HiGHS"
+            if shutil.which("highs") is not None:
+                p = subprocess.run(["highs", "--version"], capture_output=True, text=True, timeout=5, check=False)
+                m = re.search(r"HiGHS version\s+([\d.]+)", p.stdout + p.stderr)
+                return f"HiGHS {m.group(1)}" if m else "HiGHS"
+            import highspy  # type: ignore[import-not-found]
+
+            return f"HiGHS {highspy.HIGHS_VERSION_MAJOR}.{highspy.HIGHS_VERSION_MINOR}.{highspy.HIGHS_VERSION_PATCH}"
         if name == "scip":
             p = subprocess.run(["scip", "--version"], capture_output=True, text=True, timeout=5, check=False)
             m = re.search(r"SCIP version\s+([\d.]+)", p.stdout + p.stderr)
@@ -982,7 +1054,11 @@ def run_benchmark(
     tier0_ref: dict[str, SoluEntry] = dict(solu_map)
 
     for sname in ordered_solvers:
-        if sname != "solver" and shutil.which(sname) is None:
+        if sname == "highs":
+            if not highs_available():
+                print("SKIP highs: binary and highspy not found")
+                continue
+        elif sname != "solver" and shutil.which(sname) is None:
             print(f"SKIP {sname}: binary not found on PATH")
             continue
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
