@@ -3,11 +3,11 @@
 use crate::cuts::{CutConfig, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
-use crate::presolve::{PresolveStatus, presolve_mip};
+use crate::presolve::{PresolveStatus, presolve_mip_with_deadline};
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::{SearchConfig, run_branch_and_bound};
 use crate::stats::{PhaseTimings, SolveStats, SolveStatus, TraceEvent};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
@@ -58,9 +58,15 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         seed: config.seed,
     }];
 
-    // Stage 1: Sound presolve reductions (checked live by --features paranoia).
+    // Stage 1: Sound presolve reductions (checked live by --features paranoia), respecting time limit.
     let presolve_t0 = Instant::now();
-    let pre = presolve_mip(problem, config.debug_solution.as_ref());
+    let presolve_deadline =
+        start + Duration::from_secs_f64((config.time_limit_s * 0.45).clamp(0.2, 15.0));
+    let pre = presolve_mip_with_deadline(
+        problem,
+        config.debug_solution.as_ref(),
+        Some(presolve_deadline),
+    );
     let presolve_s = presolve_t0.elapsed().as_secs_f64();
 
     match pre.status {
@@ -114,6 +120,27 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
             }
         }
         PresolveStatus::Reduced => {}
+    }
+
+    // If time limit is already exhausted (e.g., huge MPS file), return cleanly with box dual bound.
+    if start.elapsed().as_secs_f64() >= config.time_limit_s {
+        return finish_output(
+            problem,
+            config,
+            SolveStatus::TimeLimit,
+            None,
+            compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub),
+            None,
+            0,
+            0,
+            0,
+            PhaseTimings {
+                presolve_s,
+                ..PhaseTimings::default()
+            },
+            start,
+            trace,
+        );
     }
 
     // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex.

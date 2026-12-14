@@ -12,6 +12,7 @@ use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
@@ -138,8 +139,19 @@ pub struct PresolveOutput {
 
 /// Runs sound presolve reductions on `problem`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> PresolveOutput {
+    presolve_mip_with_deadline(problem, debug_sol, None)
+}
+
+/// Runs sound presolve reductions on `problem`, stopping cleanly if `deadline` is reached.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn presolve_mip_with_deadline(
+    problem: &MipProblem,
+    debug_sol: Option<&DebugSolution>,
+    deadline: Option<Instant>,
+) -> PresolveOutput {
+    let past_deadline = || deadline.is_some_and(|d| Instant::now() >= d);
     let n = problem.num_vars();
     let mut stats = PresolveStats::default();
 
@@ -183,12 +195,18 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
 
     // Iterative FBBT + redundant row elimination + binary coefficient tightening + dual locking.
     for round in 0..MAX_PRESOLVE_ROUNDS {
+        if round > 0 && past_deadline() {
+            break;
+        }
         stats.rounds = round + 1;
         let mut changed = false;
         let cur_m = active_rows.len();
 
         // Pass A: FBBT and redundancy/infeasibility checks over active rows.
         for i in 0..cur_m {
+            if i.is_multiple_of(4096) && past_deadline() {
+                break;
+            }
             if !active_rows[i] {
                 continue;
             }
@@ -404,6 +422,10 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
             changed = true;
         }
 
+        if past_deadline() {
+            break;
+        }
+
         // Pass D: Parallel/duplicate row merging (only when fast passes slowed down or early round).
         if round == 0 || !changed {
             match merge_parallel_rows(
@@ -449,7 +471,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
         }
 
         // Pass F: Unbounded GF(2) XOR/Parity Gauss-Jordan RREF over integer equality rows.
-        if !changed && !gf2_done {
+        if !changed && !gf2_done && !past_deadline() {
             gf2_done = true;
             match run_gf2_parity_presolve(
                 problem,
@@ -471,7 +493,7 @@ pub fn presolve_mip(problem: &MipProblem, debug_sol: Option<&DebugSolution>) -> 
         }
 
         // Pass G: Budgeted deterministic binary probing once cheaper passes converge.
-        if !changed && !probing_done {
+        if !changed && !probing_done && !past_deadline() {
             probing_done = true;
             match run_binary_probing(
                 problem,
