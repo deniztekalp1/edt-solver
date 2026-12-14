@@ -264,13 +264,13 @@ pub fn run_branch_and_bound(
             let has_continuous = int_vars.len() < n;
             let (down_locks, up_locks) = compute_var_locks(&lp);
 
-            // Pre-LP Feasibility Jump on huge models (LP-free, tight budget):
-            // finds verified primals even when a 50k–300k-row root LP takes several seconds.
+            // Pre-LP Feasibility Jump on huge-row models (LP-free, tight budget):
+            // finds verified primals even when a 15k–300k-row root LP takes several seconds.
             if config.enable_heuristics
                 && config.allow_submip
                 && restart_idx == 0
                 && inc.min_obj.is_none()
-                && (lp.num_rows >= 15_000 || lp.num_cols >= 25_000)
+                && lp.num_rows >= 15_000
             {
                 let rem = (config.time_limit_s - start_time.elapsed().as_secs_f64()).max(0.0);
                 if rem > 0.5 {

@@ -169,19 +169,20 @@ pub fn run_root_cut_loop(
         );
         check_pool_slice(&pool[mark..], "root_cut_cmir");
 
-        // 2. Separate Generalized Lifted Flow-Cover cuts on fixed-charge flow rows
-        //    (let them compete fairly in the efficacy-ranked orthogonal cut pool).
-        let mark = pool.len();
-        separate_flow_cover_cuts(
-            lp,
-            &cur_primal,
-            &is_int,
-            &vubs,
-            orig_num_rows,
-            max_cut_nnz,
-            &mut pool,
-        );
-        check_pool_slice(&pool[mark..], "root_cut_flow_cover");
+        // 2. Separate Generalized Lifted Flow-Cover cuts on fixed-charge flow rows.
+        if pool.len() < 40 {
+            let mark = pool.len();
+            separate_flow_cover_cuts(
+                lp,
+                &cur_primal,
+                &is_int,
+                &vubs,
+                orig_num_rows,
+                max_cut_nnz,
+                &mut pool,
+            );
+            check_pool_slice(&pool[mark..], "root_cut_flow_cover");
+        }
 
         // 3. Separate Binary Clique cuts from conflict/knapsack graph (first 2 rounds on medium models).
         if round < 2 && orig_num_rows <= 600 {
