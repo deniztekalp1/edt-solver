@@ -629,10 +629,17 @@ impl DualSimplexSolver {
                     self.basic_vars = b.basic_vars;
                     self.var_status = b.var_status;
                     self.dse_weights.fill(1.0);
+                    if m >= 32 && obj_override.is_none() {
+                        self.apply_triangular_crash_basis();
+                    }
                 }
             }
             self.refactorize_and_recompute(true);
             self.align_nonbasic_statuses();
+            if self.start_time.elapsed().as_secs_f64() >= self.config.time_limit_s {
+                self.factor_valid = false;
+                return self.build_solution(LpStatus::TimeLimit, obj_override);
+            }
         }
 
         // Check if Dual Phase I is required.
@@ -1829,6 +1836,123 @@ impl DualSimplexSolver {
         obj
     }
 
+    /// Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
+    /// on cold starts by replacing fixed equality-row logicals with sparse structural columns.
+    ///
+    /// Preserves dual feasibility on models with one-sided variables by restricting crash pivots
+    /// to zero-cost or free structural columns whenever unbounded structural bounds exist.
+    fn apply_triangular_crash_basis(&mut self) {
+        let n = self.num_cols;
+        let m = self.num_rows;
+
+        // Check if any structural variable lacks a finite bound (one-sided or free).
+        let has_unbounded_struct =
+            (0..n).any(|j| !self.lb[j].is_finite() || !self.ub[j].is_finite());
+
+        // Identify fixed equality rows whose logical variable must leave the basis anyway.
+        let mut is_eq_row = vec![false; m];
+        let mut eq_count = 0usize;
+        for (r, slot) in is_eq_row.iter_mut().enumerate() {
+            let lv = n + r;
+            if self.lb[lv].is_finite()
+                && self.ub[lv].is_finite()
+                && (self.ub[lv] - self.lb[lv]).abs() <= 1e-12
+            {
+                *slot = true;
+                eq_count += 1;
+            }
+        }
+        if eq_count == 0 {
+            return;
+        }
+
+        // Collect eligible sparse structural columns deterministically:
+        // (priority_class, col_len, |cost|, col_idx).
+        let mut cands: Vec<(u8, usize, f64, usize)> = Vec::new();
+        for j in 0..n {
+            if self.lb[j].is_finite()
+                && self.ub[j].is_finite()
+                && (self.ub[j] - self.lb[j]).abs() <= 1e-12
+            {
+                continue;
+            }
+            let col_len = self.col_starts[j + 1] - self.col_starts[j];
+            if col_len == 0 || col_len > 16 {
+                continue;
+            }
+            let is_free = !self.lb[j].is_finite() && !self.ub[j].is_finite();
+            let abs_c = self.cost[j].abs();
+            if has_unbounded_struct && !is_free && abs_c > 1e-12 {
+                continue;
+            }
+            let class = if is_free {
+                0
+            } else if abs_c <= 1e-12 {
+                1
+            } else {
+                2
+            };
+            cands.push((class, col_len, abs_c, j));
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut row_marked = vec![false; m];
+        for (class, _, _, j) in cands {
+            let start = self.col_starts[j];
+            let end = self.col_starts[j + 1];
+            let mut max_abs = 0.0_f64;
+            let mut touches_marked = false;
+            for pos in start..end {
+                let r = self.col_rows[pos];
+                let a = self.col_vals[pos].abs();
+                if a <= 1e-12 {
+                    continue;
+                }
+                if row_marked[r] {
+                    touches_marked = true;
+                    break;
+                }
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            if touches_marked || max_abs <= 1e-9 {
+                continue;
+            }
+
+            // Pick best unmarked equality row (or any unmarked row for free vars) with strong pivot.
+            let piv_thresh = 0.1 * max_abs;
+            let mut best_row: Option<(usize, f64)> = None;
+            for pos in start..end {
+                let r = self.col_rows[pos];
+                if !is_eq_row[r] && class != 0 {
+                    continue;
+                }
+                let a = self.col_vals[pos].abs();
+                if a >= piv_thresh && best_row.is_none_or(|(_, ba)| a > ba) {
+                    best_row = Some((r, a));
+                }
+            }
+
+            if let Some((r, _)) = best_row {
+                row_marked[r] = true;
+                let logical = n + r;
+                self.basic_vars[r] = j;
+                self.var_status[j] = VarStatus::Basic(r);
+                self.var_status[logical] =
+                    default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
+            }
+        }
+    }
+
     fn apply_cost_perturbation(&mut self) -> f64 {
         let base_mag = (1e-6 * self.max_abs_cost).clamp(1e-6, 1e-4);
         for v in 0..self.total_vars {
@@ -2265,5 +2389,93 @@ mod tests {
         assert_eq!(sol2.status, LpStatus::Optimal);
         assert!((sol2.obj_value - (-2.0)).abs() < 1e-9);
         assert!(sol2.iters <= 2);
+    }
+
+    #[test]
+    fn triangular_crash_basis_and_degenerate_lp_solve_accurately() {
+        // 48-row equality chain (triggers m >= 32 triangular crash basis) plus
+        // duplicate zero-cost / tied-cost columns to stress dual degeneracy & cleanup.
+        let m = 48usize;
+        let mut vars = Vec::new();
+        for i in 0..m {
+            vars.push(Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 0.0,
+            });
+            // Tied-cost parallel columns with same objective = 1.0 to create heavy dual degeneracy.
+            vars.push(Variable {
+                name: format!("y{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 5.0,
+                obj: 1.0,
+            });
+            vars.push(Variable {
+                name: format!("z{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 5.0,
+                obj: 1.0,
+            });
+        }
+        let mut rows = Vec::new();
+        for i in 0..m {
+            let mut cols = vec![
+                ColIdx((3 * i) as u32),
+                ColIdx((3 * i + 1) as u32),
+                ColIdx((3 * i + 2) as u32),
+            ];
+            let mut vals = vec![1.0, 1.0, 1.0];
+            if i > 0 {
+                cols.push(ColIdx((3 * (i - 1)) as u32));
+                vals.push(-0.5);
+            }
+            // Equality rows: x_i + y_i + z_i - 0.5 x_{i-1} = 2.0
+            rows.push(ConstraintRow {
+                name: format!("eq{i}"),
+                sense: RowSense::Eq,
+                lhs: 2.0,
+                rhs: 2.0,
+                cols,
+                vals,
+            });
+        }
+        // Capacity cap on x_i forcing y_i + z_i >= 1.0 for every i -> optimal obj = m * 1.0 = 48.0.
+        for i in 0..m {
+            let mut cols = vec![ColIdx((3 * i) as u32)];
+            let mut vals = vec![1.0];
+            if i > 0 {
+                cols.push(ColIdx((3 * (i - 1)) as u32));
+                vals.push(-0.5);
+            }
+            rows.push(ConstraintRow {
+                name: format!("cap{i}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols,
+                vals,
+            });
+        }
+
+        let prob = MipProblem::new(
+            "crash_degen".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(
+            (sol.obj_value - 48.0).abs() < 1e-6,
+            "expected obj=48.0, got {}",
+            sol.obj_value
+        );
     }
 }

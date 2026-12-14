@@ -78,7 +78,7 @@ pub fn read_mps_file(path: &Path) -> Result<MipProblem, MpsError> {
 /// # Errors
 /// Returns `MpsError` on malformed lines or unsupported sections.
 #[allow(clippy::too_many_lines)]
-pub fn parse_mps<R: BufRead>(reader: R) -> Result<MipProblem, MpsError> {
+pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
     let mut section = Section::None;
     let mut name = String::from("unnamed");
     let mut obj_sense = ObjSense::Minimize;
@@ -95,10 +95,17 @@ pub fn parse_mps<R: BufRead>(reader: R) -> Result<MipProblem, MpsError> {
     let mut active_rhs: Option<String> = None;
     let mut active_range: Option<String> = None;
     let mut active_bound: Option<String> = None;
+    let mut line = String::with_capacity(256);
+    let mut line_no = 0usize;
+    let mut has_unsorted_row = false;
 
-    for (zero_idx, line_res) in reader.lines().enumerate() {
-        let line_no = zero_idx + 1;
-        let line = line_res?;
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line)?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_no += 1;
         if line.is_empty() || line.starts_with('*') {
             continue;
         }
@@ -263,11 +270,21 @@ pub fn parse_mps<R: BufRead>(reader: R) -> Result<MipProblem, MpsError> {
                     } else if let Some(&r_idx) = row_map.get(rname) {
                         let row = &mut rows[r_idx];
                         let c = ColIdx(col_idx as u32);
-                        if let Some(pos) = row.cols.iter().position(|&existing| existing == c) {
-                            row.vals[pos] += val;
-                        } else {
-                            row.cols.push(c);
-                            row.vals.push(val);
+                        match row.cols.last().copied() {
+                            Some(last) if last == c => {
+                                if let Some(last_v) = row.vals.last_mut() {
+                                    *last_v += val;
+                                }
+                            }
+                            Some(last) if last > c => {
+                                has_unsorted_row = true;
+                                row.cols.push(c);
+                                row.vals.push(val);
+                            }
+                            _ => {
+                                row.cols.push(c);
+                                row.vals.push(val);
+                            }
                         }
                     } else {
                         return Err(MpsError::Parse {
@@ -479,13 +496,46 @@ pub fn parse_mps<R: BufRead>(reader: R) -> Result<MipProblem, MpsError> {
 
     let final_rows: Vec<ConstraintRow> = rows
         .into_iter()
-        .map(|r| ConstraintRow {
-            name: r.name,
-            sense: r.sense,
-            lhs: r.lhs,
-            rhs: r.rhs,
-            cols: r.cols,
-            vals: r.vals,
+        .map(|mut r| {
+            if has_unsorted_row && r.cols.len() > 1 {
+                let mut pairs: Vec<(ColIdx, f64)> = r.cols.into_iter().zip(r.vals).collect();
+                pairs.sort_by_key(|&(c, _)| c);
+                let mut merged_cols = Vec::with_capacity(pairs.len());
+                let mut merged_vals = Vec::with_capacity(pairs.len());
+                for (c, v) in pairs {
+                    if merged_cols.last().copied() == Some(c) {
+                        if let Some(last_v) = merged_vals.last_mut() {
+                            *last_v += v;
+                        }
+                    } else {
+                        merged_cols.push(c);
+                        merged_vals.push(v);
+                    }
+                }
+                r.cols = merged_cols;
+                r.vals = merged_vals;
+            }
+            // Drop any exact-zero entries produced by cancelling duplicate entries.
+            if r.vals.contains(&0.0) {
+                let mut clean_cols = Vec::with_capacity(r.cols.len());
+                let mut clean_vals = Vec::with_capacity(r.vals.len());
+                for (c, v) in r.cols.into_iter().zip(r.vals) {
+                    if v != 0.0 {
+                        clean_cols.push(c);
+                        clean_vals.push(v);
+                    }
+                }
+                r.cols = clean_cols;
+                r.vals = clean_vals;
+            }
+            ConstraintRow {
+                name: r.name,
+                sense: r.sense,
+                lhs: r.lhs,
+                rhs: r.rhs,
+                cols: r.cols,
+                vals: r.vals,
+            }
         })
         .collect();
 
@@ -574,6 +624,33 @@ ENDATA
         assert_eq!(prob.vars[1].var_type, VarType::Binary);
         assert_eq!(prob.vars[2].var_type, VarType::Continuous);
         assert!((prob.vars[2].ub - 2.5).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn merges_unsorted_duplicate_entries_and_drops_cancelling_zeros() -> Result<(), MpsError> {
+        let mps = "\
+NAME          dup_cols
+ROWS
+ N  obj
+ L  r1
+COLUMNS
+    x1        obj       -2.0           r1        1.5
+    x2        obj       -3.0           r1        4.0
+    x1        r1         2.5           obj       -1.0
+    x2        r1        -4.0
+RHS
+    rhs1      r1        10.0
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert_eq!(prob.num_vars(), 2);
+        assert_eq!(prob.num_rows(), 1);
+        assert!((prob.vars[0].obj - (-3.0)).abs() < 1e-12);
+        assert!((prob.vars[1].obj - (-3.0)).abs() < 1e-12);
+        // x1 had 1.5 + 2.5 = 4.0; x2 had 4.0 - 4.0 = 0.0 (dropped).
+        assert_eq!(prob.rows[0].cols, vec![ColIdx(0)]);
+        assert!((prob.rows[0].vals[0] - 4.0).abs() < 1e-12);
         Ok(())
     }
 }
