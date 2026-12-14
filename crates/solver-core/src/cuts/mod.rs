@@ -705,12 +705,29 @@ fn separate_cmir_cuts(
     out: &mut Vec<Cut>,
 ) {
     let n = lp.num_cols;
-    // Precompute LP row activities for O(1) slack checks during tight-inequality aggregation.
+    // Precompute LP row activities for O(1) slack checks during tight-inequality aggregation,
+    // plus per-column lower bounds on eligible equality/inequality aggregation priorities
+    // so dense shared columns need not be rescanned to the end.
     let mut row_act = vec![0.0_f64; orig_num_rows];
+    let mut min_eq_len = vec![usize::MAX; n];
+    let mut min_ineq_priority = vec![usize::MAX; n];
     for (r, act_slot) in row_act.iter_mut().enumerate() {
         let mut s = 0.0_f64;
+        let len = lp.row_starts[r + 1] - lp.row_starts[r];
+        let is_eq = lp.row_lhs[r].is_finite()
+            && lp.row_rhs[r].is_finite()
+            && (lp.row_rhs[r] - lp.row_lhs[r]).abs() <= 1e-9;
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            s += lp.row_vals[pos] * primal[lp.row_cols[pos]];
+            let c = lp.row_cols[pos];
+            let v = lp.row_vals[pos];
+            s += v * primal[c];
+            if len <= 60 && v.abs() > 1e-9 {
+                if is_eq {
+                    min_eq_len[c] = min_eq_len[c].min(len);
+                } else {
+                    min_ineq_priority[c] = min_ineq_priority[c].min(len + 16);
+                }
+            }
         }
         *act_slot = s;
     }
@@ -912,6 +929,8 @@ fn separate_cmir_cuts(
                     primal,
                     is_int,
                     &row_act,
+                    &min_eq_len,
+                    &min_ineq_priority,
                     orig_num_rows,
                     &base_idx,
                     &base_dense,
@@ -960,6 +979,8 @@ fn find_next_aggregation_row(
     primal: &[f64],
     is_int: &[bool],
     row_act: &[f64],
+    min_eq_len: &[usize],
+    min_ineq_priority: &[usize],
     orig_num_rows: usize,
     base_idx: &[usize],
     base_dense: &[f64],
@@ -991,6 +1012,10 @@ fn find_next_aggregation_row(
             dist_l
         };
         let flow_score = if dist_u > 1e-5 { dist_l * 2.0 } else { dist_l };
+        let col_has_eq = min_eq_len[c] != usize::MAX;
+        if !allow_tight_ineq && !col_has_eq {
+            continue;
+        }
         let mut has_eq_row = false;
         let mut has_tight_ineq = false;
         for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
@@ -1025,11 +1050,17 @@ fn find_next_aggregation_row(
                     && (lp.row_rhs[r2] - row_act[r2]) <= 1e-3 * (1.0 + lp.row_rhs[r2].abs())
                 {
                     has_tight_ineq = true;
+                    if !col_has_eq {
+                        break;
+                    }
                 }
             } else if lp.row_lhs[r2].is_finite()
                 && (row_act[r2] - lp.row_lhs[r2]) <= 1e-3 * (1.0 + lp.row_lhs[r2].abs())
             {
                 has_tight_ineq = true;
+                if !col_has_eq {
+                    break;
+                }
             }
         }
         if !has_eq_row && !has_tight_ineq {
@@ -1043,6 +1074,11 @@ fn find_next_aggregation_row(
     }
 
     let (c, a_base, _) = best_cand?;
+    let min_priority = if allow_tight_ineq {
+        min_eq_len[c].min(min_ineq_priority[c])
+    } else {
+        min_eq_len[c]
+    };
     let mut best_row: Option<(usize, f64, f64, usize)> = None;
     for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
         let r2 = lp.col_rows[pos];
@@ -1091,6 +1127,10 @@ fn find_next_aggregation_row(
         let priority_len = if is_eq { r_len } else { r_len + 16 };
         if best_row.is_none_or(|(_, _, _, bl)| priority_len < bl) {
             best_row = Some((r2, mult, side_rhs, priority_len));
+            // Ties retain the first eligible row in column order.
+            if priority_len == min_priority {
+                break;
+            }
         }
     }
 
@@ -2700,6 +2740,212 @@ mod tests {
     use crate::lp::solve_lp;
     use crate::presolve::presolve_mip;
     use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
+
+    #[test]
+    fn aggregation_prefers_shortest_eligible_equality_then_column_order() {
+        let vars = (0..3)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 2.0,
+                obj: 0.0,
+            })
+            .collect();
+        let rows = [3, 2, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(r, len)| ConstraintRow {
+                name: format!("r{r}"),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: (0..len).map(ColIdx).collect(),
+                vals: vec![1.0; len as usize],
+            })
+            .collect();
+        let mip = MipProblem::new(
+            "agg".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&mip, None, None);
+        let choose = |used: &[u32]| {
+            find_next_aggregation_row(
+                &lp,
+                &[1.0, 0.0, 0.0],
+                &[false; 3],
+                &[1.0; 3],
+                &[2, 2, 3],
+                &[usize::MAX; 3],
+                3,
+                &[0],
+                &[1.0, 0.0, 0.0],
+                used,
+                1,
+                false,
+            )
+            .map(|(r, _, _)| r)
+        };
+        assert_eq!(choose(&[0, 0, 0]), Some(1));
+        assert_eq!(choose(&[0, 1, 0]), Some(2));
+        assert_eq!(choose(&[0, 1, 1]), Some(0));
+        assert_eq!(choose(&[1, 1, 1]), None);
+    }
+
+    #[test]
+    fn aggregation_handles_inequality_only_and_mixed_priority_bounds() {
+        // Row 0: 2-term tight `>=` inequality (priority = 18 when `mult < 0`, i.e., `a_base > 0, a_r2 > 0`).
+        // Row 1: 3-term equality (priority = 3).
+        // Row 2: 3-term tight `>=` inequality (priority = 19).
+        let vars = (0..3)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 2.0,
+                obj: 0.0,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "ineq2".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "eq3".into(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "ineq3".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+        ];
+        let mip = MipProblem::new(
+            "agg_mixed".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&mip, None, None);
+        // Mixed column: equality (priority 3) beats shorter inequality (priority 18),
+        // then when equality is used, shorter tight inequality (row 0) beats longer (row 2).
+        let choose_mixed = |used: &[u32], allow_ineq: bool| {
+            find_next_aggregation_row(
+                &lp,
+                &[1.0, 0.0, 0.0],
+                &[false; 3],
+                &[1.0; 3],
+                &[3, 3, 3],
+                &[18, 18, 19],
+                3,
+                &[0],
+                &[1.0, 0.0, 0.0],
+                used,
+                1,
+                allow_ineq,
+            )
+            .map(|(r, _, _)| r)
+        };
+        assert_eq!(choose_mixed(&[0, 0, 0], true), Some(1));
+        assert_eq!(choose_mixed(&[0, 1, 0], true), Some(0));
+        assert_eq!(choose_mixed(&[1, 1, 0], true), Some(2));
+        assert_eq!(choose_mixed(&[0, 1, 0], false), None);
+    }
+
+    #[test]
+    fn aggregation_handles_inequality_only_priority_bounds() {
+        // Inequality-only column (`min_eq_len = MAX`): skips when `!allow_tight_ineq`,
+        // picks shortest tight inequality when `allow_tight_ineq = true`.
+        let vars_ineq = (0..3)
+            .map(|j| Variable {
+                name: format!("y{j}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 2.0,
+                obj: 0.0,
+            })
+            .collect();
+        let rows_ineq = vec![
+            ConstraintRow {
+                name: "i3".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "i2".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        let mip_ineq = MipProblem::new(
+            "agg_ineq".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars_ineq,
+            rows_ineq,
+        );
+        let lp_ineq = LpProblem::from_mip(&mip_ineq, None, None);
+        assert_eq!(
+            find_next_aggregation_row(
+                &lp_ineq,
+                &[1.0, 0.0, 0.0],
+                &[false; 3],
+                &[1.0; 2],
+                &[usize::MAX; 3],
+                &[18, 18, 19],
+                2,
+                &[0],
+                &[1.0, 0.0, 0.0],
+                &[0, 0],
+                1,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            find_next_aggregation_row(
+                &lp_ineq,
+                &[1.0, 0.0, 0.0],
+                &[false; 3],
+                &[1.0; 2],
+                &[usize::MAX; 3],
+                &[18, 18, 19],
+                2,
+                &[0],
+                &[1.0, 0.0, 0.0],
+                &[0, 0],
+                1,
+                true,
+            )
+            .map(|(r, _, _)| r),
+            Some(1)
+        );
+    }
 
     #[test]
     fn gmi_cuts_tighten_fractional_root_lp_and_pass_paranoia() {

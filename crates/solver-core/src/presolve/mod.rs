@@ -1602,8 +1602,13 @@ fn substitute_implied_free_cols(
                 continue;
             }
 
-            // Count active rows currently containing `j`.
-            let col_deg = col_rows[j].iter().filter(|&&r| active_rows[r]).count();
+            // Stop as soon as the column is too dense. A shared column may be
+            // revisited from every equality, and rows can become inactive mid-pass.
+            let col_deg = col_rows[j]
+                .iter()
+                .filter(|&&r| active_rows[r])
+                .take(MAX_AGG_COL_DEG + 1)
+                .count();
             if !(2..=MAX_AGG_COL_DEG).contains(&col_deg) {
                 continue;
             }
