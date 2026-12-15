@@ -524,6 +524,62 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
             self.assertEqual(rec["git_commit"], "deadbeef")
             self.assertEqual(rec["runs"][0]["bottleneck_pareto"]["presolve_slow"], 1)
 
+    def test_paired_coverage_common_gap_and_exclusions(self) -> None:
+        # Four distinct cases requested for paired aggregation accuracy:
+        # 1. p_common: both unsolved with finite gaps -> included in common gap (40% vs 20%)
+        # 2. p_missing: rival has finite gap (80%), solver missing primal -> excluded from common gap, counted in only_rival_primal & missing_gap_ours
+        # 3. p_inf_proof: rival proves INFEASIBLE without primal, solver TIME_LIMIT -> counted in only_rival_proof_no_primal & proofs_only_rival
+        # 4. p_rejected: rival fails independent check -> entire pair excluded and named
+        rows = [
+            self._mk("p_common", "solver", status="TIME_LIMIT", primal=140.0, dual=84.0, gap_pct=40.0),
+            self._mk("p_common", "highs", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
+            self._mk("p_missing", "solver", status="TIME_LIMIT", primal=None, dual=50.0, gap_pct=None),
+            self._mk("p_missing", "highs", status="TIME_LIMIT", primal=250.0, dual=50.0, gap_pct=80.0),
+            self._mk("p_inf_proof", "solver", status="TIME_LIMIT", primal=None, dual=None, gap_pct=None),
+            self._mk("p_inf_proof", "highs", status="INFEASIBLE", primal=None, dual=None, gap_pct=0.0, wall_time_s=0.3),
+            self._mk("p_rejected", "solver", status="TIME_LIMIT", primal=10.0, dual=9.0, gap_pct=10.0),
+            bench.RunResult(
+                instance="p_rejected",
+                solver="highs",
+                status="TIME_LIMIT",
+                primal=9.0,
+                dual=9.0,
+                gap_pct=0.0,
+                nodes=1,
+                wall_time_s=10.0,
+                internal_time_s=10.0,
+                check_ok=False,
+                solchecker_ok=False,
+                solu_ok=True,
+                errors=["row violation"],
+            ),
+        ]
+        md, summ = e2e_diff.format_report("paired.csv", rows, time_limit=10.0)
+        pc = summ["paired_coverage"]["solver_vs_highs"]
+        self.assertEqual(pc["valid_pairs"], 3)
+        self.assertEqual(pc["both_covered"], 1)
+        self.assertEqual(pc["only_ours"], 0)
+        self.assertEqual(pc["only_rival"], 2)
+        self.assertEqual(pc["only_rival_primal"], 1)
+        self.assertEqual(pc["only_rival_proof_no_primal"], 1)
+        self.assertEqual(pc["proofs_only_rival"], 1)
+        self.assertEqual(pc["common_unsolved_finite_gaps"], 1)
+        self.assertAlmostEqual(pc["common_mean_gap_ours_pct"], 40.0)
+        self.assertAlmostEqual(pc["common_mean_gap_rival_pct"], 20.0)
+        self.assertEqual(pc["missing_gap_ours"], 2)
+        self.assertEqual(pc["missing_gap_rival"], 0)
+        self.assertEqual(len(pc["excluded_failures"]), 1)
+        self.assertEqual(pc["excluded_failures"][0]["instance"], "p_rejected")
+        self.assertIn("Paired Coverage & Common-Subset Gap", md)
+        self.assertIn("`p_rejected` vs `highs` (highs failed)", md)
+        # Unmatched scorecard still shows misleading 25% vs 50%, proving why paired table is needed:
+        self.assertEqual(summ["scorecard"]["solver"]["unsolved_gap_n"], 2)
+        self.assertEqual(summ["scorecard"]["highs"]["unsolved_gap_n"], 3)
+        self.assertEqual(e2e_diff.validate_unique_balanced_pairs(rows), [])
+        # Duplicate or unbalanced rows must be flagged:
+        warnings = e2e_diff.validate_unique_balanced_pairs(rows + [rows[0]])
+        self.assertTrue(any("duplicate" in w for w in warnings))
+
 
 if __name__ == "__main__":
     unittest.main()
