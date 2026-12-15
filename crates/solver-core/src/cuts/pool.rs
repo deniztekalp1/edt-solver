@@ -214,10 +214,29 @@ pub(super) fn detect_integer_slack_rows(lp: &LpProblem, is_int: &[bool]) -> Vec<
     let mut res = vec![false; lp.num_rows];
     for (r, flag) in res.iter_mut().enumerate() {
         let mut all_int = true;
+        let mut err_bound = 0.0_f64;
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
             let c = lp.row_cols[pos];
             let a = lp.row_vals[pos];
-            if !is_int[c] || (a - a.round()).abs() > 1e-9 {
+            if a == 0.0 {
+                continue;
+            }
+            if !a.is_finite() || !is_int[c] {
+                all_int = false;
+                break;
+            }
+            let diff = (a - a.round()).abs();
+            if diff == 0.0 {
+                continue;
+            }
+            let lb = lp.col_lb[c];
+            let ub = lp.col_ub[c];
+            if !lb.is_finite() || !ub.is_finite() {
+                all_int = false;
+                break;
+            }
+            err_bound += diff * lb.abs().max(ub.abs());
+            if !err_bound.is_finite() || err_bound > 1e-9 {
                 all_int = false;
                 break;
             }
@@ -303,4 +322,85 @@ pub(super) fn eval_min_obj(lp: &LpProblem, primal: &[f64]) -> f64 {
         sum += c * x;
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColIdx;
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
+
+    #[test]
+    fn integer_slack_detection_rejects_near_integer_on_large_or_unbounded_domain() {
+        let prob = MipProblem::new(
+            "int_slack_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x_big".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 1e9,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x_unb".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x_bin".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![
+                // Near-integer coeff on [0, 1e9]: diff * 1e9 = 0.5 -> NOT integral.
+                ConstraintRow {
+                    name: "r_big".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 10.0,
+                    cols: vec![ColIdx(0)],
+                    vals: vec![1.000_000_000_5],
+                },
+                // Near-integer coeff on unbounded int -> NOT integral.
+                ConstraintRow {
+                    name: "r_unb_near".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 10.0,
+                    cols: vec![ColIdx(1)],
+                    vals: vec![1.000_000_000_5],
+                },
+                // Exact integer coeff on unbounded int -> integral.
+                ConstraintRow {
+                    name: "r_unb_exact".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 10.0,
+                    cols: vec![ColIdx(1)],
+                    vals: vec![3.0],
+                },
+                // Tiny drift on binary var -> domain error 1e-12 <= 1e-9 -> integral.
+                ConstraintRow {
+                    name: "r_bin_tiny".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(2)],
+                    vals: vec![1.0 + 1e-12],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let flags = detect_integer_slack_rows(&lp, &[true, true, true]);
+        assert_eq!(flags, vec![false, false, true, true]);
+    }
 }

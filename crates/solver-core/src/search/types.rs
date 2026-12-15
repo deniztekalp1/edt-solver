@@ -360,17 +360,26 @@ pub(super) const fn to_min_obj(sense: ObjSense, orig_obj: f64) -> f64 {
 
 /// Returns `true` iff every feasible integer solution is guaranteed to have an integer objective value.
 pub(super) fn is_objective_integral(problem: &MipProblem) -> bool {
-    if (problem.obj_offset - problem.obj_offset.round()).abs() > 1e-9 {
+    let mut err_bound = (problem.obj_offset - problem.obj_offset.round()).abs();
+    if !err_bound.is_finite() || err_bound > 1e-9 {
         return false;
     }
     for var in &problem.vars {
-        if var.obj.abs() <= 1e-12 {
+        if var.obj == 0.0 {
             continue;
         }
-        if !matches!(var.var_type, VarType::Binary | VarType::Integer) {
+        if !var.obj.is_finite() || !matches!(var.var_type, VarType::Binary | VarType::Integer) {
             return false;
         }
-        if (var.obj - var.obj.round()).abs() > 1e-9 {
+        let diff = (var.obj - var.obj.round()).abs();
+        if diff == 0.0 {
+            continue;
+        }
+        if !var.lb.is_finite() || !var.ub.is_finite() {
+            return false;
+        }
+        err_bound += diff * var.lb.abs().max(var.ub.abs());
+        if !err_bound.is_finite() || err_bound > 1e-9 {
             return false;
         }
     }
@@ -390,4 +399,50 @@ pub(super) fn gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
     let diff = inc_min_obj - dual_min_bound;
     let tol = ABS_GAP_TOL.max(REL_GAP_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
     diff <= tol
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::Variable;
+
+    fn single_var_prob(var_type: VarType, lb: f64, ub: f64, obj: f64) -> MipProblem {
+        MipProblem::new(
+            "int_obj_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "x".into(),
+                var_type,
+                lb,
+                ub,
+                obj,
+            }],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn objective_integrality_rejects_near_integer_on_large_or_unbounded_domain() {
+        // 1.0000000005 * 1e9 = 1e9 + 0.5 (half-integer!) — must NOT be certified integral.
+        let large_dom = single_var_prob(VarType::Integer, 0.0, 1e9, 1.000_000_000_5);
+        assert!(!is_objective_integral(&large_dom));
+
+        // Near-integer coefficient on an unbounded integer variable must NOT be certified integral.
+        let unbounded_near = single_var_prob(VarType::Integer, 0.0, f64::INFINITY, 1.000_000_000_5);
+        assert!(!is_objective_integral(&unbounded_near));
+
+        // Tiny nonzero coefficient on a continuous variable must NOT be certified integral.
+        let tiny_cont = single_var_prob(VarType::Continuous, 0.0, f64::INFINITY, 1e-13);
+        assert!(!is_objective_integral(&tiny_cont));
+
+        // Exact integer coefficient on an unbounded integer variable IS integral.
+        let exact_unbounded = single_var_prob(VarType::Integer, 0.0, f64::INFINITY, 3.0);
+        assert!(is_objective_integral(&exact_unbounded));
+
+        // Tiny drift on a binary variable with total domain error <= 1e-9 IS safely integral.
+        let tiny_bin = single_var_prob(VarType::Binary, 0.0, 1.0, 1.0 + 1e-12);
+        assert!(is_objective_integral(&tiny_bin));
+    }
 }

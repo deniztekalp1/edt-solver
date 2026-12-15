@@ -444,6 +444,9 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
                         var.is_int = true;
                         var.ub = val;
                         var.has_ub = true;
+                        if val < 0.0 && !var.has_lb {
+                            var.lb = f64::NEG_INFINITY;
+                        }
                     }
                     other => {
                         return Err(MpsError::Parse {
@@ -464,16 +467,12 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
         });
     }
 
-    // Finalize variable types and default bounds for INTORG variables without explicit upper bounds.
+    // Finalize variable types and default bounds for INTORG variables with no BOUNDS entries.
     let final_vars: Vec<Variable> = vars
         .into_iter()
         .map(|mut v| {
-            if v.is_int && !v.has_ub {
-                if v.has_lb && v.lb > 1.0 {
-                    v.ub = f64::INFINITY;
-                } else {
-                    v.ub = 1.0;
-                }
+            if v.is_int && !v.has_lb && !v.has_ub {
+                v.ub = 1.0;
             }
             let var_type = if v.is_int {
                 if (v.lb - 0.0).abs() <= 1e-12 && (v.ub - 1.0).abs() <= 1e-12 {
@@ -651,6 +650,49 @@ ENDATA
         // x1 had 1.5 + 2.5 = 4.0; x2 had 4.0 - 4.0 = 0.0 (dropped).
         assert_eq!(prob.rows[0].cols, vec![ColIdx(0)]);
         assert!((prob.rows[0].vals[0] - 4.0).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn intorg_with_lo_without_up_keeps_infinite_upper_bound() -> Result<(), MpsError> {
+        let mps = "\
+NAME          intorg_lo_no_up
+ROWS
+ N  obj
+ L  r1
+COLUMNS
+    MARK0000  'MARKER'                 'INTORG'
+    x_bin     obj       1.0            r1        1.0
+    x_neg_lo  obj       1.0            r1        1.0
+    x_zero_lo obj       1.0            r1        1.0
+    x_one_lo  obj       1.0            r1        1.0
+    x_mi      obj       1.0            r1        1.0
+    MARK0001  'MARKER'                 'INTEND'
+    y_li_zero obj       1.0            r1        1.0
+RHS
+    rhs1      r1        100.0
+BOUNDS
+ LO BND       x_neg_lo  -8469
+ LO BND       x_zero_lo 0
+ LO BND       x_one_lo  1
+ MI BND       x_mi
+ LI BND       y_li_zero 0
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert_eq!(prob.vars[0].var_type, VarType::Binary);
+        assert_eq!(prob.vars[0].lb, 0.0);
+        assert_eq!(prob.vars[0].ub, 1.0);
+
+        for &(idx, exp_lb) in &[(1, -8469.0), (2, 0.0), (3, 1.0), (5, 0.0)] {
+            assert_eq!(prob.vars[idx].var_type, VarType::Integer);
+            assert!((prob.vars[idx].lb - exp_lb).abs() < 1e-12);
+            assert!(prob.vars[idx].ub.is_infinite() && prob.vars[idx].ub.is_sign_positive());
+        }
+
+        assert_eq!(prob.vars[4].var_type, VarType::Integer);
+        assert!(prob.vars[4].lb.is_infinite() && prob.vars[4].lb.is_sign_negative());
+        assert_eq!(prob.vars[4].ub, 0.0);
         Ok(())
     }
 }
