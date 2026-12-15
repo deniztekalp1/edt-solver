@@ -10,7 +10,17 @@ use crate::problem::VarType;
 use std::collections::VecDeque;
 
 const MAX_PROBE_ROW_LEN: usize = 256;
-const MAX_PROBE_NONZEROS: usize = 1_500_000;
+const MAX_PROBE_NONZEROS: usize = 4_000_000;
+const MAX_CONSECUTIVE_MISSES: usize = 96;
+
+#[derive(Debug, Clone, Copy)]
+struct ProbeLift {
+    row: usize,
+    pos: usize,
+    is_le: bool,
+    branch_one: bool,
+    slack: f64,
+}
 
 struct ProbeWork {
     col_rows: Vec<Vec<usize>>,
@@ -76,9 +86,11 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
     cands.truncate(MAX_PROBE_VARS);
 
     let mut changed = false;
+    let mut consecutive_misses = 0usize;
     for (j, _) in cands {
         if work.total_pops >= MAX_PROBE_ROW_POPS
             || work.total_nz >= MAX_PROBE_NONZEROS
+            || consecutive_misses >= MAX_CONSECUTIVE_MISSES
             || budget.is_time_exceeded()
         {
             break;
@@ -88,8 +100,13 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
         }
         match probe_single_binary(st, &mut work, j) {
             PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+            PassResult::Changed => {
+                changed = true;
+                consecutive_misses = 0;
+            }
+            PassResult::Unchanged => {
+                consecutive_misses += 1;
+            }
         }
     }
 
@@ -110,9 +127,13 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     let feas0 = probe_fbbt_step(st, work, j, stamp0, false);
 
     let mut b0_bounds = Vec::with_capacity(work.undo0.len());
+    let mut lifts0 = Vec::new();
     if feas0 {
         for &(col, _, _) in &work.undo0 {
             b0_bounds.push((col, st.lb[col], st.ub[col]));
+        }
+        if work.undo0.len() > 1 {
+            collect_probe_lifts(st, &work.col_rows[j], j, false, &mut lifts0);
         }
     }
     restore_undo(&work.undo0, &mut st.lb, &mut st.ub);
@@ -158,6 +179,10 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         return PassResult::Changed;
     }
 
+    let mut lifts1 = Vec::new();
+    if work.undo1.len() > 1 {
+        collect_probe_lifts(st, &work.col_rows[j], j, true, &mut lifts1);
+    }
     extract_probing_implications(st, j, &b0_bounds, &work.undo1);
     let common_updates: Vec<(usize, f64, f64)> = b0_bounds
         .iter()
@@ -185,6 +210,12 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
             changed = true;
         }
     }
+    if apply_probe_lifts(st, &lifts0) {
+        changed = true;
+    }
+    if apply_probe_lifts(st, &lifts1) {
+        changed = true;
+    }
 
     if changed {
         PassResult::Changed
@@ -198,6 +229,95 @@ fn restore_undo(undo: &[(usize, f64, f64)], lb: &mut [f64], ub: &mut [f64]) {
         lb[col] = ol;
         ub[col] = ou;
     }
+}
+
+/// Collects valid coefficient lifts on one-sided rows incident to probed binary `j`.
+fn collect_probe_lifts(
+    st: &PresolveState<'_>,
+    inc_rows: &[usize],
+    j: usize,
+    branch_one: bool,
+    out: &mut Vec<ProbeLift>,
+) {
+    for &r in inc_rows.iter().take(64) {
+        if !st.active_rows[r] {
+            continue;
+        }
+        let lhs = st.row_lhs[r];
+        let rhs = st.row_rhs[r];
+        let is_le = !lhs.is_finite() && rhs.is_finite();
+        let is_ge = lhs.is_finite() && !rhs.is_finite();
+        if !is_le && !is_ge {
+            continue;
+        }
+        let mut pos_opt = None;
+        let mut dup = false;
+        for (idx, &c) in st.row_cols[r].iter().enumerate() {
+            if c == j {
+                if pos_opt.is_some() {
+                    dup = true;
+                    break;
+                }
+                pos_opt = Some(idx);
+            }
+        }
+        let Some(pos) = pos_opt else {
+            continue;
+        };
+        if dup || st.row_vals[r][pos].abs() <= 1e-12 {
+            continue;
+        }
+        let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
+        if is_le && act.inf_max == 0 && act.fin_max < rhs - 1e-6 * (1.0 + rhs.abs()) {
+            let slack = rhs - act.fin_max;
+            if slack.is_finite() && slack <= 1e9 * (1.0 + st.row_vals[r][pos].abs()) {
+                out.push(ProbeLift {
+                    row: r,
+                    pos,
+                    is_le: true,
+                    branch_one,
+                    slack,
+                });
+            }
+        } else if is_ge && act.inf_min == 0 && act.fin_min > lhs + 1e-6 * (1.0 + lhs.abs()) {
+            let slack = act.fin_min - lhs;
+            if slack.is_finite() && slack <= 1e9 * (1.0 + st.row_vals[r][pos].abs()) {
+                out.push(ProbeLift {
+                    row: r,
+                    pos,
+                    is_le: false,
+                    branch_one,
+                    slack,
+                });
+            }
+        }
+    }
+}
+
+fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
+    let mut changed = false;
+    for &l in lifts {
+        if !st.active_rows[l.row] {
+            continue;
+        }
+        if l.is_le {
+            if l.branch_one {
+                st.row_vals[l.row][l.pos] += l.slack;
+            } else {
+                st.row_vals[l.row][l.pos] -= l.slack;
+                st.row_rhs[l.row] -= l.slack;
+            }
+        } else if l.branch_one {
+            st.row_vals[l.row][l.pos] -= l.slack;
+        } else {
+            st.row_vals[l.row][l.pos] += l.slack;
+            st.row_lhs[l.row] += l.slack;
+        }
+        st.check_row_paranoia(l.row, "presolve_probe_lift_le", "presolve_probe_lift_ge");
+        st.stats.coeffs_tightened += 1;
+        changed = true;
+    }
+    changed
 }
 
 fn extract_probing_implications(
