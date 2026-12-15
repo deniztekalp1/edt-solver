@@ -8,7 +8,7 @@ use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::Component;
 
 /// Accumulates exclusive per-phase timings and subsystem counters across B&B execution.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SearchMetrics {
     pub(crate) total_timer: Timer,
     pub(crate) lp_iters: u64,

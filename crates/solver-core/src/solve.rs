@@ -1,12 +1,12 @@
 //! Top-level MILP solver orchestrator connecting presolve, LP relaxation, cuts, and B&B search.
 
 use crate::budget::{Budget, Timer};
-use crate::cuts::{CutConfig, run_root_cut_loop};
+use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::{MipProblem, ObjSense};
-use crate::search::{SearchConfig, run_branch_and_bound};
+use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
 use crate::stats::{
     PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent,
     compute_primal_dual_integral,
@@ -130,16 +130,23 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
                     dbg: Option<&DebugSolution>,
                     lp_iters: &mut u64,
                     telemetry: &mut SubsystemTelemetry| {
-        run_root_cut_loop(
-            reduced, map, lp, basis, primal, dbg, &cut_cfg, lp_iters, telemetry,
-        )
+        let env = CutEnv {
+            reduced,
+            map,
+            debug_sol: dbg,
+            cut_cfg: &cut_cfg,
+        };
+        run_root_cut_loop(&env, lp, basis, primal, lp_iters, telemetry)
     };
 
+    let sp = SearchProblem {
+        orig: problem,
+        reduced: &pre.reduced,
+        map: &pre.map,
+        initial_conflicts: &pre.binary_conflicts,
+    };
     let out = run_branch_and_bound(
-        problem,
-        &pre.reduced,
-        &pre.map,
-        &pre.binary_conflicts,
+        &sp,
         &search_cfg,
         config.debug_solution.as_ref(),
         budget,
@@ -147,6 +154,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         Some(&mut hook),
     );
 
+    let metrics = build_search_finish_metrics(&out, presolve_s, &pre_telemetry);
     let dual_bound = out
         .dual_bound
         .or_else(|| compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub));
@@ -161,11 +169,19 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         dual_bound,
         solution,
     );
-    let mut telemetry = out.telemetry;
+    finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
+}
+
+fn build_search_finish_metrics(
+    out: &crate::search::SearchOutput,
+    presolve_s: f64,
+    pre_telemetry: &SubsystemTelemetry,
+) -> FinishMetrics {
+    let mut telemetry = out.telemetry.clone();
     telemetry.presolve_fixed_vars = pre_telemetry.presolve_fixed_vars;
     telemetry.presolve_removed_rows = pre_telemetry.presolve_removed_rows;
     telemetry.presolve_substitutions = pre_telemetry.presolve_substitutions;
-    let metrics = FinishMetrics {
+    FinishMetrics {
         nodes: out.nodes,
         lp_iters: out.lp_iters,
         cuts_applied: out.cuts_applied,
@@ -178,8 +194,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
             search_s: out.search_s,
         },
         telemetry,
-    };
-    finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
+    }
 }
 
 fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, CutConfig) {

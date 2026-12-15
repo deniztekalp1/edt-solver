@@ -18,7 +18,6 @@ pub enum Component {
     // Cut families
     Cmir,
     FlowCover,
-    Clique,
     KnapsackCover,
     ZeroHalf,
     Gmi,
@@ -26,9 +25,7 @@ pub enum Component {
     Rounding,
     Diving,
     FeasJump,
-    FeasPump,
     Rens,
-    ShiftProp,
     RinsDive,
     RinsSubmip,
     Polish1Opt,
@@ -46,16 +43,13 @@ impl Component {
             Self::Probing => "probing",
             Self::Cmir => "cmir",
             Self::FlowCover => "flow_cover",
-            Self::Clique => "clique",
             Self::KnapsackCover => "knapsack_cover",
             Self::ZeroHalf => "zero_half",
             Self::Gmi => "gmi",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
-            Self::FeasPump => "feas_pump",
             Self::Rens => "rens",
-            Self::ShiftProp => "shift_prop",
             Self::RinsDive => "rins_dive",
             Self::RinsSubmip => "rins_submip",
             Self::Polish1Opt => "polish_1opt",
@@ -73,16 +67,13 @@ impl Component {
             "probing" => Some(Self::Probing),
             "cmir" => Some(Self::Cmir),
             "flow_cover" => Some(Self::FlowCover),
-            "clique" => Some(Self::Clique),
             "knapsack_cover" => Some(Self::KnapsackCover),
             "zero_half" => Some(Self::ZeroHalf),
             "gmi" => Some(Self::Gmi),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
-            "feas_pump" => Some(Self::FeasPump),
             "rens" => Some(Self::Rens),
-            "shift_prop" => Some(Self::ShiftProp),
             "rins_dive" => Some(Self::RinsDive),
             "rins_submip" => Some(Self::RinsSubmip),
             "polish_1opt" => Some(Self::Polish1Opt),
@@ -99,16 +90,13 @@ impl Component {
         Self::Probing,
         Self::Cmir,
         Self::FlowCover,
-        Self::Clique,
         Self::KnapsackCover,
         Self::ZeroHalf,
         Self::Gmi,
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
-        Self::FeasPump,
         Self::Rens,
-        Self::ShiftProp,
         Self::RinsDive,
         Self::RinsSubmip,
         Self::Polish1Opt,
@@ -169,11 +157,11 @@ mod tests {
 
     #[test]
     fn parses_valid_disable_list_and_rejects_typos() {
-        let toggles = SolverToggles::from_disable_csv("zero_half, feas_pump, GMI").ok();
+        let toggles = SolverToggles::from_disable_csv("zero_half, rens, GMI").ok();
         assert!(toggles.is_some());
         if let Some(t) = toggles {
             assert!(!t.is_enabled(Component::ZeroHalf));
-            assert!(!t.is_enabled(Component::FeasPump));
+            assert!(!t.is_enabled(Component::Rens));
             assert!(!t.is_enabled(Component::Gmi));
             assert!(t.is_enabled(Component::Cmir));
             assert!(t.is_enabled(Component::FeasJump));
