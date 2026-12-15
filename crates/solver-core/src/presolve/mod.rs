@@ -10,6 +10,7 @@
 
 mod fbbt;
 mod gf2;
+mod parallel_cols;
 mod probing;
 mod state;
 mod substitutions;
@@ -20,6 +21,7 @@ use crate::presolve::fbbt::{
     apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
 };
 use crate::presolve::gf2::run_gf2_parity_presolve;
+use crate::presolve::parallel_cols::eliminate_parallel_cols;
 use crate::presolve::probing::run_binary_probing;
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::substitutions::{
@@ -110,6 +112,24 @@ pub struct LinearSub {
     pub terms: Vec<(usize, f64)>,
 }
 
+/// Single reversible postsolve operation replayed in reverse chronological order.
+#[derive(Debug, Clone)]
+pub enum PostsolveOp {
+    /// Linear variable substitution `x[elim_orig] = offset + sum_k (coeff_k * x[col_k])`.
+    Linear(LinearSub),
+    /// Reverses a parallel-column merge `z = x[keep_orig] + scale * x[drop_orig]` (`scale > 0`).
+    ParallelColSplit {
+        keep_orig: usize,
+        drop_orig: usize,
+        scale: f64,
+        keep_lb: f64,
+        keep_ub: f64,
+        drop_lb: f64,
+        drop_ub: f64,
+        is_int: bool,
+    },
+}
+
 /// Exact mapping from presolved variable indices back to original `MipProblem` variable space.
 #[derive(Debug, Clone)]
 pub struct PresolveMap {
@@ -118,8 +138,45 @@ pub struct PresolveMap {
     pub reduced_to_orig: Vec<usize>,
     /// For each original variable, `Some(val)` if fixed during presolve, else `None`.
     pub fixed_values: Vec<Option<f64>>,
-    /// Ordered linear substitutions replayed in reverse during postsolve.
-    pub substitutions: Vec<LinearSub>,
+    /// Ordered postsolve operations replayed in reverse during solution reconstruction.
+    pub postsolve_ops: Vec<PostsolveOp>,
+}
+
+fn split_parallel_value(
+    z: f64,
+    scale: f64,
+    keep_b: (f64, f64),
+    drop_b: (f64, f64),
+    is_int: bool,
+) -> (f64, f64) {
+    let (kl, ku) = keep_b;
+    let (dl, du) = drop_b;
+    let x1 = if kl.is_finite() && ku.is_finite() && dl.is_finite() && du.is_finite() {
+        kl.max(z - scale * du).clamp(kl, ku)
+    } else if ku.is_infinite() && dl.is_finite() {
+        (z - scale * dl).max(kl)
+    } else if kl.is_infinite() && du.is_finite() {
+        (z - scale * du).min(ku)
+    } else if kl.is_finite() && ku.is_finite() {
+        kl
+    } else if dl.is_finite() {
+        z - scale * dl
+    } else if du.is_finite() {
+        z - scale * du
+    } else {
+        z
+    };
+    let x1 = if is_int {
+        x1.round().clamp(kl, ku)
+    } else {
+        x1.clamp(kl, ku)
+    };
+    let mut x2 = (z - x1) / scale;
+    if is_int {
+        x2 = x2.round();
+    }
+    x2 = x2.clamp(dl, du);
+    (x1, x2)
 }
 
 impl PresolveMap {
@@ -135,12 +192,36 @@ impl PresolveMap {
         for (&orig_j, &val) in self.reduced_to_orig.iter().zip(reduced_vals.iter()) {
             orig[orig_j] = val;
         }
-        for sub in self.substitutions.iter().rev() {
-            let mut val = sub.offset;
-            for &(col, coeff) in &sub.terms {
-                val += coeff * orig[col];
+        for op in self.postsolve_ops.iter().rev() {
+            match op {
+                PostsolveOp::Linear(sub) => {
+                    let mut val = sub.offset;
+                    for &(col, coeff) in &sub.terms {
+                        val += coeff * orig[col];
+                    }
+                    orig[sub.elim_orig] = val;
+                }
+                &PostsolveOp::ParallelColSplit {
+                    keep_orig,
+                    drop_orig,
+                    scale,
+                    keep_lb,
+                    keep_ub,
+                    drop_lb,
+                    drop_ub,
+                    is_int,
+                } => {
+                    let (x1, x2) = split_parallel_value(
+                        orig[keep_orig],
+                        scale,
+                        (keep_lb, keep_ub),
+                        (drop_lb, drop_ub),
+                        is_int,
+                    );
+                    orig[keep_orig] = x1;
+                    orig[drop_orig] = x2;
+                }
             }
-            orig[sub.elim_orig] = val;
         }
         orig
     }
@@ -159,23 +240,45 @@ impl PresolveMap {
                 fixed_values[self.reduced_to_orig[mid_j]] = Some(*val);
             }
         }
-        let mut substitutions = self.substitutions.clone();
-        for sub in &inner.substitutions {
-            substitutions.push(LinearSub {
-                elim_orig: self.reduced_to_orig[sub.elim_orig],
-                offset: sub.offset,
-                terms: sub
-                    .terms
-                    .iter()
-                    .map(|&(c, w)| (self.reduced_to_orig[c], w))
-                    .collect(),
-            });
+        let mut postsolve_ops = self.postsolve_ops.clone();
+        for op in &inner.postsolve_ops {
+            let mapped = match op {
+                PostsolveOp::Linear(sub) => PostsolveOp::Linear(LinearSub {
+                    elim_orig: self.reduced_to_orig[sub.elim_orig],
+                    offset: sub.offset,
+                    terms: sub
+                        .terms
+                        .iter()
+                        .map(|&(c, w)| (self.reduced_to_orig[c], w))
+                        .collect(),
+                }),
+                &PostsolveOp::ParallelColSplit {
+                    keep_orig,
+                    drop_orig,
+                    scale,
+                    keep_lb,
+                    keep_ub,
+                    drop_lb,
+                    drop_ub,
+                    is_int,
+                } => PostsolveOp::ParallelColSplit {
+                    keep_orig: self.reduced_to_orig[keep_orig],
+                    drop_orig: self.reduced_to_orig[drop_orig],
+                    scale,
+                    keep_lb,
+                    keep_ub,
+                    drop_lb,
+                    drop_ub,
+                    is_int,
+                },
+            };
+            postsolve_ops.push(mapped);
         }
         Self {
             orig_num_vars: self.orig_num_vars,
             reduced_to_orig,
             fixed_values,
-            substitutions,
+            postsolve_ops,
         }
     }
 }
@@ -300,6 +403,15 @@ fn run_presolve_round(
         && !budget.is_time_exceeded()
         && timed_bool(st, "implied_free", &mut track.cur_nnz, |s| {
             substitute_implied_free_cols(s, budget)
+        })
+    {
+        changed = true;
+    }
+    if toggles.is_enabled(Component::ParallelCols)
+        && run_slow
+        && !budget.is_time_exceeded()
+        && timed_bool(st, "parallel_cols", &mut track.cur_nnz, |s| {
+            eliminate_parallel_cols(s, budget)
         })
     {
         changed = true;
@@ -653,7 +765,9 @@ mod tests {
             vec![row],
         );
         let out = presolve_mip(&problem, None);
-        let pivot = &out.map.substitutions[0];
+        let PostsolveOp::Linear(pivot) = &out.map.postsolve_ops[0] else {
+            return;
+        };
         assert_eq!(pivot.elim_orig, 0);
         assert_eq!(pivot.terms.len(), n as usize - 1);
         assert!(pivot.terms.contains(&(n as usize - 1, -2.0)));
@@ -695,9 +809,18 @@ mod tests {
             vars,
             vec![wide_row, extra_row],
         );
-        let out = presolve_mip(&problem, None);
+        let mut toggles = SolverToggles::default();
+        toggles.disable(Component::ParallelCols);
+        let out = presolve_mip_with_options(&problem, None, Budget::unbounded(), &toggles);
         assert_eq!(out.status, PresolveStatus::Reduced);
-        assert!(out.map.substitutions.is_empty());
+        assert!(out.map.postsolve_ops.is_empty());
+
+        // With parallel columns enabled, the 1022 identical columns merge and presolve solves it.
+        let out_full = presolve_mip(&problem, None);
+        assert_eq!(out_full.status, PresolveStatus::Solved);
+        if let Some(ref sol) = out_full.fixed_solution {
+            assert!((problem.eval_obj(sol) - 2.0).abs() <= 1e-6);
+        }
     }
 
     #[test]

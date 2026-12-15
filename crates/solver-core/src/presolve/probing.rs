@@ -63,7 +63,7 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
     let mut cands: Vec<(usize, usize)> = (0..n)
         .filter(|&j| {
             !st.substituted[j]
-                && st.problem.vars[j].var_type == VarType::Binary
+                && st.var_types[j] == VarType::Binary
                 && (st.ub[j] - st.lb[j]) > 0.5
                 && !work.col_rows[j].is_empty()
         })
@@ -211,7 +211,7 @@ fn extract_probing_implications(
     }
     let mut record = |v_j: bool, col: usize, l_c: f64, u_c: f64| {
         if col == j
-            || st.problem.vars[col].var_type != VarType::Binary
+            || st.var_types[col] != VarType::Binary
             || st.orig_conflicts.len() >= MAX_PROBING_CONFLICTS
         {
             return;
@@ -305,15 +305,9 @@ fn probe_fbbt_step(
             if a.abs() <= 1e-9 {
                 continue;
             }
-            if let Some((eff_l, eff_u)) = implied_var_bounds(
-                st.problem.vars[j].var_type,
-                act,
-                lhs,
-                rhs,
-                a,
-                st.lb[j],
-                st.ub[j],
-            ) {
+            if let Some((eff_l, eff_u)) =
+                implied_var_bounds(st.var_types[j], act, lhs, rhs, a, st.lb[j], st.ub[j])
+            {
                 if eff_l > eff_u + BOUND_TOL {
                     feasible = false;
                     break;

@@ -518,7 +518,7 @@ mod tests {
             orig_num_vars: 2,
             reduced_to_orig: vec![0, 1],
             fixed_values: Vec::new(),
-            substitutions: Vec::new(),
+            postsolve_ops: Vec::new(),
         };
         let mut solver = DualSimplexSolver::new(&lp, true);
         let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());

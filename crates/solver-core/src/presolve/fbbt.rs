@@ -5,7 +5,6 @@ use crate::index::ColIdx;
 use crate::presolve::state::{PassResult, PresolveState, compute_row_activity, implied_var_bounds};
 use crate::presolve::{BOUND_TOL, FEAS_TOL};
 use crate::problem::{ObjSense, VarType};
-use std::collections::BTreeMap;
 
 /// Runs Pass A (FBBT + redundancy) and Pass B (binary coefficient tightening) over all active rows.
 pub(super) fn run_fbbt_and_coeff_tightening(
@@ -49,15 +48,9 @@ pub(super) fn run_fbbt_and_coeff_tightening(
             if a.abs() <= 1e-9 {
                 continue;
             }
-            if let Some((eff_l, eff_u)) = implied_var_bounds(
-                st.problem.vars[j].var_type,
-                act,
-                lhs,
-                rhs,
-                a,
-                st.lb[j],
-                st.ub[j],
-            ) {
+            if let Some((eff_l, eff_u)) =
+                implied_var_bounds(st.var_types[j], act, lhs, rhs, a, st.lb[j], st.ub[j])
+            {
                 if eff_l > eff_u + BOUND_TOL {
                     return PassResult::Infeasible;
                 }
@@ -94,7 +87,7 @@ fn tighten_binary_row_coeffs(st: &mut PresolveState<'_>, i: usize) -> bool {
         let mut cur_rhs = st.row_rhs[i];
         for idx in 0..st.row_cols[i].len() {
             let j = st.row_cols[i][idx];
-            if st.problem.vars[j].var_type != VarType::Binary || (st.ub[j] - st.lb[j]).abs() < 0.5 {
+            if st.var_types[j] != VarType::Binary || (st.ub[j] - st.lb[j]).abs() < 0.5 {
                 continue;
             }
             let a = st.row_vals[i][idx];
@@ -137,7 +130,7 @@ fn tighten_binary_row_coeffs(st: &mut PresolveState<'_>, i: usize) -> bool {
         let mut cur_lhs = st.row_lhs[i];
         for idx in 0..st.row_cols[i].len() {
             let j = st.row_cols[i][idx];
-            if st.problem.vars[j].var_type != VarType::Binary || (st.ub[j] - st.lb[j]).abs() < 0.5 {
+            if st.var_types[j] != VarType::Binary || (st.ub[j] - st.lb[j]).abs() < 0.5 {
                 continue;
             }
             let a = st.row_vals[i][idx];
@@ -246,51 +239,135 @@ pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>) -> bool {
 struct ParallelRowSig {
     shift: f64,
     first_a: f64,
-    key: Vec<(usize, i64)>,
     pairs: Vec<(usize, f64)>,
 }
 
-/// Pass D: Detects and merges parallel/duplicate rows with proportional unfixed coefficients.
+#[inline]
+pub(super) fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+pub(super) fn quantize_ratio_bits(ratio: f64) -> u64 {
+    (ratio.clamp(-1e9, 1e9) * 1e5).round() as i64 as u64
+}
+
+/// Pass D: Detects and merges parallel/duplicate rows using zero-allocation `u64` hashing.
 pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>) -> PassResult {
-    type RowKey = Vec<(usize, i64)>;
-    type RowEntry = (usize, f64, f64, Vec<(usize, f64)>);
-    let mut table: BTreeMap<RowKey, RowEntry> = BTreeMap::new();
+    let mut buckets: Vec<(usize, u64, usize)> = Vec::new();
+    for i in 0..st.active_rows.len() {
+        if !st.active_rows[i] {
+            continue;
+        }
+        if let Some((cnt, h)) = hash_row_for_parallel(st, i) {
+            buckets.push((cnt, h, i));
+        }
+    }
+    if buckets.len() < 2 {
+        return PassResult::Unchanged;
+    }
+    buckets.sort_unstable();
+
+    let mut changed = false;
+    let mut start = 0usize;
+    while start < buckets.len() {
+        let (cnt, h, _) = buckets[start];
+        let mut end = start + 1;
+        while end < buckets.len() && buckets[end].0 == cnt && buckets[end].1 == h {
+            end += 1;
+        }
+        if end - start >= 2 {
+            match merge_parallel_row_bucket(st, &buckets[start..end]) {
+                PassResult::Infeasible => return PassResult::Infeasible,
+                PassResult::Changed => changed = true,
+                PassResult::Unchanged => {}
+            }
+        }
+        start = end;
+    }
+
+    if changed {
+        PassResult::Changed
+    } else {
+        PassResult::Unchanged
+    }
+}
+
+fn hash_row_for_parallel(st: &PresolveState<'_>, i: usize) -> Option<(usize, u64)> {
+    let mut cnt = 0usize;
+    let mut min_c = usize::MAX;
+    let mut min_a = 0.0_f64;
+    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+        if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+            continue;
+        }
+        cnt += 1;
+        if cnt > 256 {
+            return None;
+        }
+        if j < min_c {
+            min_c = j;
+            min_a = a;
+        }
+    }
+    if cnt < 2 || min_a.abs() <= 1e-12 {
+        return None;
+    }
+    let mut h = 0u64;
+    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+        if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+            continue;
+        }
+        let q = quantize_ratio_bits(a / min_a);
+        let term = splitmix64((j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ splitmix64(q));
+        h = h.wrapping_add(term);
+    }
+    Some((cnt, h))
+}
+
+fn merge_parallel_row_bucket(
+    st: &mut PresolveState<'_>,
+    bucket: &[(usize, u64, usize)],
+) -> PassResult {
+    let mut reps: Vec<(usize, ParallelRowSig)> = Vec::new();
     let mut changed = false;
 
-    for i in 0..st.active_rows.len() {
+    for &(_, _, i) in bucket {
         if !st.active_rows[i] {
             continue;
         }
         let Some(sig) = extract_parallel_row_sig(st, i) else {
             continue;
         };
-        let ParallelRowSig {
-            shift,
-            first_a,
-            key,
-            pairs,
-        } = sig;
-
-        if let Some(&(rep, rep_first, rep_shift, ref rep_pairs)) = table.get(&key) {
-            if !st.active_rows[rep] || rep_pairs.len() != pairs.len() {
+        let mut merged = false;
+        for &(rep, ref rep_sig) in &reps {
+            if !st.active_rows[rep] || rep_sig.pairs.len() != sig.pairs.len() {
                 continue;
             }
-            let scale = first_a / rep_first;
+            let scale = sig.first_a / rep_sig.first_a;
             if scale.abs() <= 1e-12 || !scale.is_finite() {
                 continue;
             }
-            let exact = rep_pairs
+            let exact = rep_sig
+                .pairs
                 .iter()
-                .zip(pairs.iter())
+                .zip(sig.pairs.iter())
                 .all(|(&(rc, ra), &(c, a))| {
                     rc == c && (a - scale * ra).abs() <= 1e-10 * (1.0 + a.abs())
                 });
             if !exact {
                 continue;
             }
-
-            let (mapped_l, mapped_r) =
-                map_row_bounds(st.row_lhs[i], st.row_rhs[i], shift, rep_shift, scale);
+            let (mapped_l, mapped_r) = map_row_bounds(
+                st.row_lhs[i],
+                st.row_rhs[i],
+                sig.shift,
+                rep_sig.shift,
+                scale,
+            );
             st.row_lhs[rep] = st.row_lhs[rep].max(mapped_l);
             st.row_rhs[rep] = st.row_rhs[rep].min(mapped_r);
             if st.row_lhs[rep] > st.row_rhs[rep] + FEAS_TOL {
@@ -299,8 +376,11 @@ pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>) -> PassResult {
             st.active_rows[i] = false;
             st.stats.rows_removed += 1;
             changed = true;
-        } else {
-            table.insert(key, (i, first_a, shift, pairs));
+            merged = true;
+            break;
+        }
+        if !merged {
+            reps.push((i, sig));
         }
     }
 
@@ -315,14 +395,14 @@ fn extract_parallel_row_sig(st: &PresolveState<'_>, i: usize) -> Option<Parallel
     let mut pairs = Vec::new();
     let mut shift = 0.0_f64;
     for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 {
+        if a.abs() <= 1e-13 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
             shift += a * f64::midpoint(st.lb[j], st.ub[j]);
         } else {
             pairs.push((j, a));
-            if pairs.len() > 48 {
+            if pairs.len() > 256 {
                 return None;
             }
         }
@@ -335,14 +415,9 @@ fn extract_parallel_row_sig(st: &PresolveState<'_>, i: usize) -> Option<Parallel
     if first_a.abs() <= 1e-12 {
         return None;
     }
-    let key = pairs
-        .iter()
-        .map(|&(c, a)| (c, ((a / first_a).clamp(-1e9, 1e9) * 1e6).round() as i64))
-        .collect();
     Some(ParallelRowSig {
         shift,
         first_a,
-        key,
         pairs,
     })
 }
