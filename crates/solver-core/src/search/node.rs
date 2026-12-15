@@ -144,6 +144,73 @@ pub(super) enum WorkerNodeResult {
     },
 }
 
+fn node_safe_dual(sol: &LpSolution, dual: f64, sense: ObjSense, integral: bool) -> f64 {
+    let db = sol
+        .safe_dual_bound
+        .map_or(dual, |d| d.to_min(sense).value());
+    round_min_dual(db.max(dual), integral)
+}
+
+fn finish_worker_lp(
+    iters: u64,
+    lp_sol: LpSolution,
+    node: &SearchNode,
+    worker: &mut ParallelWorker,
+    env: &WorkerEvalEnv<'_>,
+) -> WorkerNodeResult {
+    let node_lp_min_obj = to_min_obj(env.orig_sense, lp_sol.obj_value);
+    let node_safe_min_dual = node_safe_dual(
+        &lp_sol,
+        node.dual_bound,
+        env.orig_sense,
+        env.obj_is_integral,
+    );
+    let is_cutoff = lp_sol.status == LpStatus::DualCutoff;
+    let int_orig_sol =
+        (!is_cutoff && is_integer_feasible(&lp_sol.primal, env.int_vars)).then(|| {
+            let mut polished = lp_sol.primal.clone();
+            polish_reduced_solution(env.reduced, &mut polished);
+            env.map.unmap_solution(&polished)
+        });
+    let mut extra_changes = if is_cutoff {
+        Vec::new()
+    } else {
+        node.bound_changes.clone()
+    };
+    let mut rc_infeasible = is_cutoff;
+    if !is_cutoff
+        && int_orig_sol.is_none()
+        && let Some(best_min) = env.inc_min_snap
+        && !gap_closed(best_min, node_safe_min_dual)
+        && let Some(exact_dual) = lp_sol.safe_dual_bound
+    {
+        let rc_in = RcFixInput {
+            reduced: env.reduced,
+            reduced_costs: &lp_sol.reduced_costs,
+            basis: &lp_sol.basis,
+            exact_dual,
+            orig_sense: env.orig_sense,
+            inc_min_obj: best_min,
+        };
+        rc_infeasible = !apply_local_reduced_cost_fixing(
+            &rc_in,
+            &mut worker.node_lb,
+            &mut worker.node_ub,
+            &mut extra_changes,
+        );
+    }
+    WorkerNodeResult::Optimal {
+        iters,
+        node_lp_min_obj,
+        node_safe_min_dual,
+        primal: if is_cutoff { Vec::new() } else { lp_sol.primal },
+        basis: lp_sol.basis,
+        extra_changes,
+        rc_infeasible,
+        int_orig_sol,
+    }
+}
+
 /// Evaluates a single B&B node on a thread-private `ParallelWorker` using the shared core helpers.
 pub(super) fn eval_node_on_worker(
     batch_idx: usize,
@@ -194,58 +261,8 @@ pub(super) fn eval_node_on_worker(
         | LpStatus::IterationLimit
         | LpStatus::NumericalError
         | LpStatus::Unbounded => WorkerNodeResult::Incomplete { iters },
-        LpStatus::Optimal => {
-            let node_lp_min_obj = to_min_obj(env.orig_sense, lp_sol.obj_value);
-            let node_safe_min_dual = round_min_dual(
-                lp_sol
-                    .safe_dual_bound
-                    .map_or(node.dual_bound, |orig_db| {
-                        orig_db.to_min(env.orig_sense).value()
-                    })
-                    .max(node.dual_bound),
-                env.obj_is_integral,
-            );
-            let int_orig_sol = if is_integer_feasible(&lp_sol.primal, env.int_vars) {
-                let mut polished = lp_sol.primal.clone();
-                polish_reduced_solution(env.reduced, &mut polished);
-                Some(env.map.unmap_solution(&polished))
-            } else {
-                None
-            };
-            let mut extra_changes = node.bound_changes.clone();
-            let mut rc_infeasible = false;
-            if int_orig_sol.is_none()
-                && let Some(best_min) = env.inc_min_snap
-                && !gap_closed(best_min, node_safe_min_dual)
-                && let Some(exact_dual) = lp_sol.safe_dual_bound
-            {
-                let rc_in = RcFixInput {
-                    reduced: env.reduced,
-                    reduced_costs: &lp_sol.reduced_costs,
-                    basis: &lp_sol.basis,
-                    exact_dual,
-                    orig_sense: env.orig_sense,
-                    inc_min_obj: best_min,
-                };
-                if !apply_local_reduced_cost_fixing(
-                    &rc_in,
-                    &mut worker.node_lb,
-                    &mut worker.node_ub,
-                    &mut extra_changes,
-                ) {
-                    rc_infeasible = true;
-                }
-            }
-            WorkerNodeResult::Optimal {
-                iters,
-                node_lp_min_obj,
-                node_safe_min_dual,
-                primal: lp_sol.primal,
-                basis: lp_sol.basis,
-                extra_changes,
-                rc_infeasible,
-                int_orig_sol,
-            }
+        LpStatus::DualCutoff | LpStatus::Optimal => {
+            finish_worker_lp(iters, lp_sol, &node, worker, env)
         }
     };
 
@@ -412,7 +429,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
             };
             return LoopControl::Break;
         }
-        LpStatus::Optimal => {}
+        LpStatus::DualCutoff | LpStatus::Optimal => {}
     }
 
     process_optimal_serial_node(env, st, node, lp_sol)
@@ -425,13 +442,10 @@ fn process_optimal_serial_node(
     lp_sol: LpSolution,
 ) -> LoopControl {
     let node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
-    let node_safe_min_dual = round_min_dual(
-        lp_sol
-            .safe_dual_bound
-            .map_or(node.dual_bound, |orig_db| {
-                orig_db.to_min(env.orig_problem.obj_sense).value()
-            })
-            .max(node.dual_bound),
+    let node_safe_min_dual = node_safe_dual(
+        &lp_sol,
+        node.dual_bound,
+        env.orig_problem.obj_sense,
         env.obj_is_integral,
     );
 
@@ -441,10 +455,11 @@ fn process_optimal_serial_node(
             .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
 
-    if st
-        .inc
-        .min_obj
-        .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))
+    if lp_sol.status == LpStatus::DualCutoff
+        || st
+            .inc
+            .min_obj
+            .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))
     {
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;

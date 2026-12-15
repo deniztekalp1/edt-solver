@@ -310,7 +310,9 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
         elapsed
     );
     match sol.status {
-        LpStatus::Optimal | LpStatus::Infeasible | LpStatus::Unbounded => Ok(ExitCode::SUCCESS),
+        LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible | LpStatus::Unbounded => {
+            Ok(ExitCode::SUCCESS)
+        }
         LpStatus::IterationLimit | LpStatus::TimeLimit => Ok(ExitCode::from(2)),
         LpStatus::NumericalError => Ok(ExitCode::from(10)),
     }

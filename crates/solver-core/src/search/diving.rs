@@ -317,7 +317,7 @@ pub fn try_diving_heuristic(
         };
 
         let is_infeas = sol_opt.as_ref().is_none_or(|s| {
-            s.status == LpStatus::Infeasible
+            matches!(s.status, LpStatus::Infeasible | LpStatus::DualCutoff)
                 || (s.status == LpStatus::Optimal && lp_hit_cutoff(ctx, s.obj_value))
         });
         if let Some(sol) = sol_opt
