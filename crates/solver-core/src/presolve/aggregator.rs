@@ -14,16 +14,6 @@ use crate::problem::{ObjSense, VarType};
 const MAX_AGG_ROW_LEN: usize = 24;
 const MAX_AGG_COL_DEG: usize = 16;
 
-#[inline]
-fn fixed_val(st: &PresolveState<'_>, j: usize) -> f64 {
-    let v = f64::midpoint(st.lb[j], st.ub[j]);
-    if matches!(st.var_types[j], VarType::Binary | VarType::Integer) {
-        v.round()
-    } else {
-        v
-    }
-}
-
 struct BinaryForcePlan {
     bin_col: usize,
     subs: Vec<(usize, f64, f64)>,
@@ -86,7 +76,7 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
             continue;
         }
         if st.is_fixed(j) {
-            fixed_shift += a * fixed_val(st, j);
+            fixed_shift += a * st.fixed_val(j);
             continue;
         }
         if !st.lb[j].is_finite() || !st.ub[j].is_finite() || a.abs() < 1e-5 {
@@ -105,9 +95,26 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
         return None;
     }
 
+    let mut min1_a = f64::INFINITY;
+    let mut min1_idx = usize::MAX;
+    let mut min2_a = f64::INFINITY;
+    for (p, &(_, a)) in active.iter().enumerate() {
+        let aa = a.abs();
+        if aa < min1_a {
+            min2_a = min1_a;
+            min1_a = aa;
+            min1_idx = p;
+        } else if aa < min2_a {
+            min2_a = aa;
+        }
+    }
+    let half_span = 0.5 * (max_all - min_all);
     let rhs_eff = rhs_b - fixed_shift;
     for (idx, &(b, a_b)) in active.iter().enumerate() {
-        if !is_two_val_int(st, b) || a_b.abs() < 1e-6 {
+        if !is_two_val_int(st, b)
+            || a_b.abs() < 1e-6
+            || (a_b.abs() - half_span).abs() > 1e-6 * (1.0 + half_span)
+        {
             continue;
         }
         let lb_b = st.lb[b].round();
@@ -122,12 +129,7 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
         let r0 = rhs_eff - a_b * lb_b;
         let r1 = rhs_eff - a_b * ub_b;
 
-        let min_other_a = active
-            .iter()
-            .enumerate()
-            .filter(|&(p, _)| p != idx)
-            .map(|(_, &(_, a))| a.abs())
-            .fold(f64::INFINITY, f64::min);
+        let min_other_a = if idx == min1_idx { min2_a } else { min1_a };
         let tol = 1e-10_f64.min(1e-7 * min_other_a);
 
         let direct = (r0 - min_rest).abs() <= tol && (r1 - max_rest).abs() <= tol;
@@ -444,7 +446,7 @@ fn is_exact_int_row_pivot(
             continue;
         }
         if st.is_fixed(k) {
-            fixed_shift += a_k * fixed_val(st, k);
+            fixed_shift += a_k * st.fixed_val(k);
             continue;
         }
         if !matches!(st.var_types[k], VarType::Binary | VarType::Integer) {
@@ -504,7 +506,7 @@ fn select_implied_free_pivot(
             continue;
         }
         if st.is_fixed(j) {
-            fixed_shift += a * fixed_val(st, j);
+            fixed_shift += a * st.fixed_val(j);
             continue;
         }
         unfixed_len += 1;
@@ -540,7 +542,7 @@ fn select_implied_free_pivot(
             continue;
         }
         let fill_est = (unfixed_len - 1) * (col_deg - 1);
-        if fill_est > unfixed_len + col_deg + 8 {
+        if fill_est > unfixed_len + col_deg + 1 {
             continue;
         }
 

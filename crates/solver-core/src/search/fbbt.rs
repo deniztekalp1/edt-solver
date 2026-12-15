@@ -270,11 +270,11 @@ impl FbbtWork {
                 }
             }
             let mut tightened = false;
-            if nl > lb[j] + 1e-7 * (1.0 + lb[j].abs()) {
+            if nl.is_finite() && (!lb[j].is_finite() || nl > lb[j] + 1e-7 * (1.0 + lb[j].abs())) {
                 lb[j] = nl;
                 tightened = true;
             }
-            if nu < ub[j] - 1e-7 * (1.0 + ub[j].abs()) {
+            if nu.is_finite() && (!ub[j].is_finite() || nu < ub[j] - 1e-7 * (1.0 + ub[j].abs())) {
                 ub[j] = nu;
                 tightened = true;
             }

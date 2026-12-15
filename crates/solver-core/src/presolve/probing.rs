@@ -193,8 +193,10 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
 
     let mut changed = false;
     for (col, cl, cu) in common_updates {
-        let imp_l = cl > st.lb[col] + 1e-7 * (1.0 + st.lb[col].abs());
-        let imp_u = cu < st.ub[col] - 1e-7 * (1.0 + st.ub[col].abs());
+        let imp_l = cl.is_finite()
+            && (!st.lb[col].is_finite() || cl > st.lb[col] + 1e-7 * (1.0 + st.lb[col].abs()));
+        let imp_u = cu.is_finite()
+            && (!st.ub[col].is_finite() || cu < st.ub[col] - 1e-7 * (1.0 + st.ub[col].abs()));
         if imp_l || imp_u {
             let eff_l = if imp_l { cl } else { st.lb[col] };
             let eff_u = if imp_u { cu } else { st.ub[col] };

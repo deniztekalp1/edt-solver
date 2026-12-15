@@ -9,6 +9,8 @@
 //! 6. Unbounded GF(2) parity presolve and budgeted deterministic binary probing.
 
 mod aggregator;
+mod clique_vub;
+mod cliques;
 mod dom_cols;
 mod fbbt;
 mod gf2;
@@ -24,6 +26,7 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::aggregator::{
     eliminate_singleton_ineq_cols, substitute_binary_forcing_eqs, substitute_implied_free_cols,
 };
+use crate::presolve::cliques::run_clique_presolve;
 use crate::presolve::dom_cols::run_dominated_rows_and_cols;
 use crate::presolve::fbbt::{
     apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
@@ -44,7 +47,7 @@ const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
 const INT_ROUND_TOL: f64 = 1e-7;
 const MAX_FINITE_BOUND: f64 = 1e14;
-const MAX_PRESOLVE_ROUNDS: usize = 16;
+const MAX_PRESOLVE_ROUNDS: usize = 48;
 const MAX_PROBE_VARS: usize = 1_024;
 const MAX_PROBE_ROW_POPS: usize = 200_000;
 const MAX_PROBING_CONFLICTS: usize = 4_000;
@@ -339,6 +342,7 @@ struct RoundTrack {
     probing_exhausted: bool,
     last_pcols_sig: Option<(usize, usize, usize)>,
     last_dom_sig: Option<(usize, usize, usize)>,
+    last_clique_sig: Option<(usize, usize, usize)>,
 }
 
 fn state_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
@@ -506,6 +510,21 @@ fn run_presolve_deep_passes(
             PassResult::Unchanged => {}
         }
     }
+    if toggles.is_enabled(Component::Cliques)
+        && !changed
+        && track.last_clique_sig != Some(state_sig(st))
+        && !budget.is_time_exceeded()
+    {
+        let clq_res = timed_pass(st, "cliques", &mut track.cur_nnz, |s| {
+            run_clique_presolve(s, budget)
+        });
+        track.last_clique_sig = Some(state_sig(st));
+        match clq_res {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
     if toggles.is_enabled(Component::RowEnum) && !changed && !budget.is_time_exceeded() {
         match timed_pass(st, "row_enum", &mut track.cur_nnz, |s| {
             run_small_row_enumeration(s, budget)
@@ -569,6 +588,7 @@ pub fn presolve_mip_with_options(
         probing_exhausted: false,
         last_pcols_sig: None,
         last_dom_sig: None,
+        last_clique_sig: None,
     };
 
     for round in 0..MAX_PRESOLVE_ROUNDS {
@@ -740,12 +760,18 @@ mod tests {
         let out = presolve_mip(&prob, Some(&dbg));
         assert_eq!(out.status, PresolveStatus::Solved);
         assert!(out.stats.vars_substituted >= 1);
-        assert!(out.stats.probing_fixings >= 1);
         let sol = out.fixed_solution.unwrap_or_default();
         assert!((sol[0] - 1.0).abs() < 1e-9);
         assert!((sol[1] - 0.0).abs() < 1e-9);
         assert!((sol[2] - 1.0).abs() < 1e-9);
         assert!((prob.eval_obj(&sol) - (-1.0)).abs() < 1e-9);
+
+        let mut no_cliques = SolverToggles::default();
+        no_cliques.disable(Component::Cliques);
+        let out_probe =
+            presolve_mip_with_options(&prob, Some(&dbg), Budget::unbounded(), &no_cliques);
+        assert_eq!(out_probe.status, PresolveStatus::Solved);
+        assert!(out_probe.stats.probing_fixings >= 1);
     }
 
     #[test]
