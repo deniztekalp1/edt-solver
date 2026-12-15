@@ -51,11 +51,12 @@ const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
 const INT_ROUND_TOL: f64 = 1e-7;
 const MAX_FINITE_BOUND: f64 = 1e14;
-const MAX_PRESOLVE_ROUNDS: usize = 48;
-const MAX_PROBE_VARS: usize = 1_024;
+const MAX_PRESOLVE_ROUNDS: usize = 256;
+const MAX_FAST_SWEEPS_PER_ROUND: usize = 8;
+const MAX_PROBE_VARS: usize = 2_048;
 const MAX_PROBE_ROW_POPS: usize = 200_000;
 const MAX_PROBING_CONFLICTS: usize = 4_000;
-const MAX_PROBING_ROUNDS: u8 = 24;
+const MAX_PROBING_ROUNDS: u8 = 32;
 
 /// Result status of presolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,36 +281,49 @@ fn run_presolve_round(
     toggles: &SolverToggles,
     track: &mut RoundTrack,
 ) -> PassResult {
-    let mut changed = match timed_pass(st, "fbbt_coeff", &mut track.cur_nnz, |s| {
-        run_fbbt_and_coeff_tightening(s, budget)
-    }) {
-        PassResult::Infeasible => return PassResult::Infeasible,
-        PassResult::Changed => true,
-        PassResult::Unchanged => false,
+    let max_sweeps = if round == 0 {
+        1
+    } else {
+        MAX_FAST_SWEEPS_PER_ROUND
     };
-    if budget.is_time_exceeded() {
-        return PassResult::Unchanged;
+    let mut fast_converged = false;
+    for _ in 0..max_sweeps {
+        let mut sweep_changed = match timed_pass(st, "fbbt_coeff", &mut track.cur_nnz, |s| {
+            run_fbbt_and_coeff_tightening(s, budget)
+        }) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => true,
+            PassResult::Unchanged => false,
+        };
+        if budget.is_time_exceeded() {
+            return PassResult::Unchanged;
+        }
+        if timed_bool(st, "dual_locking", &mut track.cur_nnz, |s| {
+            apply_dual_locking(s, budget)
+        }) {
+            sweep_changed = true;
+        }
+        if budget.is_time_exceeded() {
+            return PassResult::Unchanged;
+        }
+        if !sweep_changed {
+            fast_converged = true;
+            break;
+        }
     }
-    if timed_bool(st, "dual_locking", &mut track.cur_nnz, |s| {
-        apply_dual_locking(s, budget)
-    }) {
-        changed = true;
-    }
-    if budget.is_time_exceeded() {
-        return PassResult::Unchanged;
-    }
-    if (round == 0 || !changed) && track.last_slow_sig != Some(state_sig(st)) {
+    let mut slow_changed = false;
+    if (round == 0 || fast_converged) && track.last_slow_sig != Some(state_sig(st)) {
         match run_presolve_slow_passes(st, budget, toggles, track) {
             PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
+            PassResult::Changed => slow_changed = true,
             PassResult::Unchanged => {}
         }
         track.last_slow_sig = Some(state_sig(st));
     }
-    if !changed {
-        return run_presolve_deep_passes(st, budget, toggles, track);
+    if slow_changed || !fast_converged {
+        return PassResult::Changed;
     }
-    PassResult::Changed
+    run_presolve_deep_passes(st, budget, toggles, track)
 }
 
 fn run_presolve_slow_passes(
