@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 const MAX_PROBE_ROW_LEN: usize = 256;
 const MAX_PROBE_NONZEROS: usize = 4_000_000;
-const MAX_CONSECUTIVE_MISSES: usize = 256;
+const MAX_CONSECUTIVE_MISSES: usize = 512;
 
 #[derive(Debug, Clone, Copy)]
 struct ProbeLift {
