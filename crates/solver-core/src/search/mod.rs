@@ -13,11 +13,14 @@ mod conflict;
 pub mod diving;
 mod fbbt;
 pub mod feas_jump;
+mod feas_pump;
+mod heur_schedule;
 pub mod heuristics;
 mod in_tree_heur;
 mod leaf;
 mod node;
 mod parallel;
+pub mod polish;
 mod root;
 mod root_heuristics;
 mod root_rc;
@@ -40,6 +43,7 @@ use crate::search::conflict::{
     learn_farkas_conflict,
 };
 use crate::search::fbbt::FbbtWork;
+use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
@@ -115,17 +119,7 @@ struct TreeState {
     stop_reason: SolveStatus,
     last_log_nodes: u64,
     next_par_rins_nodes: u64,
-    rounding_lp_iters: u64,
-    rins_dive_lp_iters: u64,
-    in_tree_fj_calls: u32,
-    in_tree_fj_lp_iters: u64,
-    in_tree_fp_calls: u32,
-    in_tree_fp_lp_iters: u64,
-    in_tree_rens_calls: u32,
-    in_tree_dive_calls: u32,
-    in_tree_dive_lp_iters: u64,
-    in_tree_rins_zero_yield: u8,
-    last_rins_inc_obj: Option<f64>,
+    heur: InTreeHeurState,
 }
 
 impl TreeState {
@@ -156,6 +150,7 @@ impl TreeState {
         let root_obj = ready.root_sol.obj_value;
         let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
 
+        let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,
@@ -194,17 +189,7 @@ impl TreeState {
             stop_reason: SolveStatus::TimeLimit,
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
-            rounding_lp_iters: 0,
-            rins_dive_lp_iters: 0,
-            in_tree_fj_calls: 0,
-            in_tree_fj_lp_iters: 0,
-            in_tree_fp_calls: 0,
-            in_tree_fp_lp_iters: 0,
-            in_tree_rens_calls: 0,
-            in_tree_dive_calls: 0,
-            in_tree_dive_lp_iters: 0,
-            in_tree_rins_zero_yield: 0,
-            last_rins_inc_obj: None,
+            heur: init_heur,
         };
         (state, root_primal, root_basis, root_obj)
     }
@@ -738,6 +723,60 @@ mod tests {
                     out.status
                 );
             }
+        }
+    }
+
+    #[test]
+    fn deterministic_lp_iter_limit_holds_with_heuristics_and_submip_enabled() {
+        let prob = make_50v10_style_mip();
+        let pre =
+            presolve_mip_with_options(&prob, None, Budget::unbounded(), &SolverToggles::default());
+        assert_eq!(pre.status, PresolveStatus::Reduced);
+
+        for cap in [300u64, 1_500u64] {
+            let cfg = SearchConfig {
+                time_limit_s: 30.0,
+                seed: 42,
+                threads: 1,
+                verbose: false,
+                enable_strong_branching: true,
+                enable_heuristics: true,
+                max_nodes: None,
+                allow_submip: true,
+                toggles: SolverToggles::default(),
+            };
+            let sp = SearchProblem {
+                orig: &prob,
+                reduced: &pre.reduced,
+                map: &pre.map,
+                initial_conflicts: &pre.binary_conflicts,
+            };
+            let out_a = run_branch_and_bound(
+                &sp,
+                &cfg,
+                None,
+                Budget::deterministic(None, Some(cap)),
+                Vec::new(),
+                None,
+            );
+            let out_b = run_branch_and_bound(
+                &sp,
+                &cfg,
+                None,
+                Budget::deterministic(None, Some(cap)),
+                Vec::new(),
+                None,
+            );
+            assert!(
+                out_a.lp_iters <= cap,
+                "heuristics+submip cap={cap}: lp_iters={} exceeded limit (nodes={}, status={:?})",
+                out_a.lp_iters,
+                out_a.nodes,
+                out_a.status
+            );
+            assert_eq!(out_a.lp_iters, out_b.lp_iters);
+            assert_eq!(out_a.nodes, out_b.nodes);
+            assert_eq!(out_a.primal_bound, out_b.primal_bound);
         }
     }
 }
