@@ -138,6 +138,7 @@ pub(super) fn solve_root_with_restarts(
         if let Some(best_min) = st.inc.min_obj
             && gap_closed(best_min, st.root_min_dual)
         {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
             return RootOutcome::Finished(Box::new(st.metrics.finish(
                 SolveStatus::Optimal,
                 st.inc.orig_obj,
@@ -223,9 +224,11 @@ fn solve_root_lp_phase(
     let root_sol = lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
     st.metrics.lp_iters += root_sol.iters;
     st.metrics.root_lp_s += root_t0.elapsed_s();
+    st.metrics.telemetry.lp.merge(&lean_solver.take_telemetry());
 
     match root_sol.status {
         LpStatus::Infeasible => {
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             if restart_idx > 0 && st.inc.orig_obj.is_some() {
                 return Err(Box::new(st.metrics.clone().finish(
                     SolveStatus::Optimal,
@@ -273,6 +276,7 @@ fn solve_root_lp_phase(
         LpStatus::Optimal => {
             if restart_idx == 0 {
                 st.metrics.telemetry.root_lp_bound = Some(root_sol.obj_value);
+                st.metrics.telemetry.search.root_bound_before_cuts = Some(root_sol.obj_value);
             }
         }
     }
@@ -321,6 +325,7 @@ fn try_finish_integral_root(
     }
     let obj = st.inc.orig_obj.unwrap_or(sol.obj_value);
     st.metrics.cuts_s += extra_cuts_s;
+    st.metrics.telemetry.search.nodes_integral += 1;
     if restart_idx == 0 {
         st.trace.push(TraceEvent::RootBound {
             dual_bound: obj,
@@ -426,6 +431,7 @@ fn resolve_unbounded_root_lp(
     };
     let feas_out = run_branch_and_bound(&feas_prob, &feas_cfg, None, env.budget, Vec::new(), None);
     st.metrics.lp_iters += feas_out.lp_iters;
+    st.metrics.telemetry.lp.merge(&feas_out.telemetry.lp);
     let total_nodes = 1 + feas_out.nodes;
     let resolved_status = match feas_out.status {
         SolveStatus::Infeasible => SolveStatus::Infeasible,
@@ -460,6 +466,9 @@ fn apply_root_cuts_phase(
 ) -> Option<Box<SearchOutput>> {
     let cuts_t0 = Timer::start();
     let Some(hook) = cut_hook.as_mut() else {
+        if restart_idx == 0 {
+            st.metrics.telemetry.search.root_bound_after_cuts = Some(iter.root_sol.obj_value);
+        }
         iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
@@ -477,6 +486,9 @@ fn apply_root_cuts_phase(
     );
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
+        if restart_idx == 0 {
+            st.metrics.telemetry.search.root_bound_after_cuts = Some(iter.root_sol.obj_value);
+        }
         iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
@@ -496,10 +508,12 @@ fn apply_root_cuts_phase(
         &cfg,
     );
     st.metrics.lp_iters += after_cuts.iters;
+    st.metrics.telemetry.lp.merge(&cut_solver.take_telemetry());
 
     match after_cuts.status {
         LpStatus::Infeasible => {
             st.metrics.cuts_s += cuts_t0.elapsed_s();
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
                 (
                     SolveStatus::Optimal,
@@ -520,6 +534,9 @@ fn apply_root_cuts_phase(
             )));
         }
         LpStatus::Optimal => {
+            if restart_idx == 0 {
+                st.metrics.telemetry.search.root_bound_after_cuts = Some(after_cuts.obj_value);
+            }
             iter.root_sol = after_cuts;
             if let Some(early) = try_finish_integral_root(
                 env,

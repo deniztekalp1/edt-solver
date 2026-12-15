@@ -1,11 +1,12 @@
 //! Reliability branching with deterministic serial/parallel strong branching and VSIDS hybrid scoring.
 
-use crate::budget::Budget;
+use crate::budget::{Budget, Timer};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::conflict::ConflictPool;
 use crate::search::types::{BranchDir, Pseudocosts, gap_closed, to_min_obj};
 use crate::search::{INT_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS};
+use crate::stats::SubsystemTelemetry;
 
 pub(super) enum BranchChoice {
     Branch(usize),
@@ -43,6 +44,7 @@ pub(super) struct BranchMut<'a> {
     pub(super) pseudocosts: &'a mut Pseudocosts,
     pub(super) lp_iters: &'a mut u64,
     pub(super) sb_lp_iters: &'a mut u64,
+    pub(super) telemetry: &'a mut SubsystemTelemetry,
 }
 
 /// Selects the next branching variable using hybrid pseudocost + VSIDS scoring and reliability strong branching.
@@ -100,12 +102,21 @@ pub(super) fn select_branching_var(ctx: &BranchCtx<'_>, state: &mut BranchMut<'_
             sb_cands = fracs.iter().take(4).map(|&(j, fd, _)| (j, fd)).collect();
         }
 
-        if let Some(choice) = if ctx.threads > 1 && sb_cands.len() >= 2 {
-            run_parallel_strong_branching(ctx, state, &sb_cands)
-        } else {
-            run_serial_strong_branching(ctx, state, &sb_cands)
-        } {
-            return choice;
+        if !sb_cands.is_empty() {
+            let sb_t0 = Timer::start();
+            let sb_iters_before = *state.sb_lp_iters;
+            state.telemetry.search.strong_branch_calls += 1;
+            let res = if ctx.threads > 1 && sb_cands.len() >= 2 {
+                run_parallel_strong_branching(ctx, state, &sb_cands)
+            } else {
+                run_serial_strong_branching(ctx, state, &sb_cands)
+            };
+            state.telemetry.search.strong_branch_time_s += sb_t0.elapsed_s();
+            state.telemetry.search.strong_branch_lp_iters +=
+                state.sb_lp_iters.saturating_sub(sb_iters_before);
+            if let Some(choice) = res {
+                return choice;
+            }
         }
     }
 
@@ -237,6 +248,8 @@ fn run_parallel_strong_branching(
     for (_, j, f_down, sol_d, sol_u) in par_results {
         *state.lp_iters += sol_d.iters + sol_u.iters;
         *state.sb_lp_iters += sol_d.iters + sol_u.iters;
+        state.telemetry.lp.merge(&sol_d.telemetry);
+        state.telemetry.lp.merge(&sol_u.telemetry);
         match score_sb_pair(
             ctx.reduced.obj_sense,
             ctx,

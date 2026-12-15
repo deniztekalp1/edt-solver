@@ -281,9 +281,11 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
                 .peek()
                 .is_none_or(|n2| gap_closed(best_min, n2.dual_bound))
         {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
             st.open_nodes.clear();
             return SerialPop::Break;
         }
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;
         return SerialPop::Continue;
     }
@@ -294,6 +296,10 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
     }
 
     st.nodes_processed += 1;
+    let d = node.depth as usize;
+    if d > st.metrics.telemetry.search.max_depth {
+        st.metrics.telemetry.search.max_depth = d;
+    }
     if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
         st.last_log_nodes = st.nodes_processed;
         let cur_min_db = st
@@ -327,6 +333,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         &mut st.node_lb,
         &mut st.node_ub,
     ) {
+        st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
         st.plunge_steps = 0;
         return LoopControl::Continue;
     }
@@ -339,6 +346,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         &node.bound_changes,
         &st.conflicts,
     ) {
+        st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
         if node.depth <= 20 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
             let model = ConflictModel {
                 reduced: &st.reduced,
@@ -378,6 +386,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
 
     match lp_sol.status {
         LpStatus::Infeasible => {
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             let w_lb = st.node_lb.clone();
             let w_ub = st.node_ub.clone();
             if st.handle_lp_infeasible(env, &node, lp_sol.farkas_ray.as_deref(), (&w_lb, &w_ub)) {
@@ -437,6 +446,7 @@ fn process_optimal_serial_node(
         .min_obj
         .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))
     {
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;
         return LoopControl::Continue;
     }
@@ -453,6 +463,7 @@ fn process_optimal_serial_node(
             &mut st.trace,
         );
         if accepted || verify_original_solution(env.orig_problem, &orig_vals).is_some() {
+            st.metrics.telemetry.search.nodes_integral += 1;
             if !st.maybe_propagate_global_units() {
                 st.open_nodes.clear();
                 st.active_plunge = None;
@@ -466,6 +477,7 @@ fn process_optimal_serial_node(
     if env.config.enable_heuristics
         && run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol)
     {
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;
         return LoopControl::Continue;
     }
@@ -488,6 +500,7 @@ fn process_optimal_serial_node(
             &mut st.node_ub,
             &mut extra_changes,
         ) {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
             if !st.maybe_propagate_global_units() {
                 st.open_nodes.clear();
                 st.active_plunge = None;
@@ -547,11 +560,17 @@ fn branch_serial_node(
             pseudocosts: &mut st.pseudocosts,
             lp_iters: &mut st.metrics.lp_iters,
             sb_lp_iters: &mut st.sb_lp_iters,
+            telemetry: &mut st.metrics.telemetry,
         },
     );
 
     match choice {
-        BranchChoice::Infeasible | BranchChoice::AllIntegral => {
+        BranchChoice::Infeasible => {
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            st.plunge_steps = 0;
+        }
+        BranchChoice::AllIntegral => {
+            st.metrics.telemetry.search.nodes_integral += 1;
             st.plunge_steps = 0;
         }
         BranchChoice::DomainFixed {
@@ -577,13 +596,7 @@ fn branch_serial_node(
                 parent_frac: 0.5,
             };
             st.next_node_id += 1;
-            if st.plunge_steps < MAX_PLUNGE_DEPTH {
-                st.active_plunge = Some(child);
-                st.plunge_steps += 1;
-            } else {
-                st.open_nodes.push(child);
-                st.plunge_steps = 0;
-            }
+            push_single_child(st, child);
         }
         BranchChoice::Branch(bvar) => {
             let meta = BranchParentMeta {
@@ -602,15 +615,19 @@ fn branch_serial_node(
             } else {
                 (right, left)
             };
-            if st.plunge_steps < MAX_PLUNGE_DEPTH {
-                st.open_nodes.push(other);
-                st.active_plunge = Some(preferred);
-                st.plunge_steps += 1;
-            } else {
-                st.open_nodes.push(other);
-                st.open_nodes.push(preferred);
-                st.plunge_steps = 0;
-            }
+            st.open_nodes.push(other);
+            push_single_child(st, preferred);
         }
     }
+}
+
+fn push_single_child(st: &mut TreeState, child: SearchNode) {
+    if st.plunge_steps < MAX_PLUNGE_DEPTH {
+        st.active_plunge = Some(child);
+        st.plunge_steps += 1;
+    } else {
+        st.open_nodes.push(child);
+        st.plunge_steps = 0;
+    }
+    st.record_open_nodes();
 }

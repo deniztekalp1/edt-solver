@@ -11,6 +11,7 @@ use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{SubMipReq, try_rens_submip, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::types::gap_closed;
+use crate::stats::LpTelemetry;
 use crate::toggles::Component;
 
 pub(super) fn run_pre_cut_heuristics(
@@ -84,6 +85,10 @@ pub(super) fn run_pre_cut_heuristics(
             },
         );
     }
+    st.metrics
+        .telemetry
+        .lp
+        .merge(&iter.lean_solver.take_telemetry());
 }
 
 pub(super) fn run_root_heuristics_phase(
@@ -177,6 +182,14 @@ pub(super) fn run_root_heuristics_phase(
     if env.config.allow_submip {
         run_root_heavy_heuristics(env, st, iter, restart_idx);
     }
+    st.metrics
+        .telemetry
+        .lp
+        .merge(&iter.lean_solver.take_telemetry());
+    st.metrics
+        .telemetry
+        .lp
+        .merge(&iter.lp_solver.take_telemetry());
 }
 
 fn run_root_heavy_heuristics(
@@ -237,6 +250,7 @@ fn run_root_heavy_heuristics(
             } else {
                 (rem_rens * 0.08).min(0.25)
             };
+            let mut sub_lp = LpTelemetry::default();
             run_timed_heuristic(
                 Component::Rens,
                 env.config.toggles.is_enabled(Component::Rens),
@@ -254,13 +268,14 @@ fn run_root_heavy_heuristics(
                         seed: env.config.seed.wrapping_add(503),
                         toggles: &env.config.toggles,
                     };
-                    try_rens_submip(&req, iters)
+                    try_rens_submip(&req, iters, &mut sub_lp)
                 },
                 |sol| {
                     st.inc
                         .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
                 },
             );
+            st.metrics.telemetry.lp.merge(&sub_lp);
         }
     }
 
@@ -371,6 +386,7 @@ fn run_root_rins_submip_polish(
                 .min_obj
                 .is_some_and(|best_min| !gap_closed(best_min, st.root_min_dual))
         {
+            let mut sub_lp = LpTelemetry::default();
             run_timed_heuristic(
                 Component::RinsSubmip,
                 env.config.toggles.is_enabled(Component::RinsSubmip),
@@ -391,13 +407,14 @@ fn run_root_rins_submip_polish(
                             .wrapping_add(401 + u64::from(restart_idx) * 43),
                         toggles: &env.config.toggles,
                     };
-                    try_rins_submip(&req, &inc_sol, iters)
+                    try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
                 },
                 |sol| {
                     st.inc
                         .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
                 },
             );
+            st.metrics.telemetry.lp.merge(&sub_lp);
         }
     }
 }
@@ -522,7 +539,9 @@ fn run_serial_node_rins(
         256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
     ) && env.budget.remaining_secs() > 0.25
         && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        && run_timed_heuristic(
+    {
+        let mut sub_lp = LpTelemetry::default();
+        let improved = run_timed_heuristic(
             Component::RinsSubmip,
             env.config.toggles.is_enabled(Component::RinsSubmip),
             &mut st.metrics,
@@ -539,16 +558,17 @@ fn run_serial_node_rins(
                     seed: env.config.seed.wrapping_add(st.nodes_processed),
                     toggles: &env.config.toggles,
                 };
-                try_rins_submip(&req, &inc_sol, iters)
+                try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
             },
             |sol| {
                 st.inc
                     .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
             },
-        )
-        && pruned(&st.inc)
-    {
-        return true;
+        );
+        st.metrics.telemetry.lp.merge(&sub_lp);
+        if improved && pruned(&st.inc) {
+            return true;
+        }
     }
     let rins_within_budget = st.rins_dive_lp_iters.saturating_mul(25) <= st.metrics.lp_iters + 1000;
     if st.nodes_processed.is_multiple_of(256)

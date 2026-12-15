@@ -65,6 +65,7 @@ pub(super) fn run_root_rc_fix_loop(
         let mut prop_lb = iter.lp.col_lb.clone();
         let mut prop_ub = iter.lp.col_ub.clone();
         if !fbbt.propagate_all(&st.reduced, &iter.lp, &mut prop_lb, &mut prop_ub) {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
             return Err(Box::new(st.metrics.clone().finish(
                 SolveStatus::Optimal,
                 st.inc.orig_obj,
@@ -98,6 +99,7 @@ pub(super) fn run_root_rc_fix_loop(
             .min_obj
             .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
         {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
             return Err(Box::new(st.metrics.clone().finish(
                 SolveStatus::Optimal,
                 st.inc.orig_obj,
@@ -132,15 +134,22 @@ fn resolve_rc_lp_step(
         &lp_cfg,
     );
     st.metrics.lp_iters += next_sol.iters;
+    st.metrics
+        .telemetry
+        .lp
+        .merge(&iter.lp_solver.take_telemetry());
     match next_sol.status {
-        LpStatus::Infeasible => Err(Box::new(st.metrics.clone().finish(
-            SolveStatus::Optimal,
-            st.inc.orig_obj,
-            st.inc.orig_obj,
-            st.inc.orig_sol.take(),
-            1,
-            std::mem::take(&mut st.trace),
-        ))),
+        LpStatus::Infeasible => {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            Err(Box::new(st.metrics.clone().finish(
+                SolveStatus::Optimal,
+                st.inc.orig_obj,
+                st.inc.orig_obj,
+                st.inc.orig_sol.take(),
+                1,
+                std::mem::take(&mut st.trace),
+            )))
+        }
         LpStatus::Optimal => {
             iter.root_sol = next_sol;
             if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
@@ -209,7 +218,9 @@ fn run_rc_recut_and_rins(
                 &cfg2,
             );
             st.metrics.lp_iters += after_c.iters;
+            st.metrics.drain_lp(&mut iter.lp_solver);
             if after_c.status == LpStatus::Infeasible {
+                st.metrics.telemetry.search.nodes_pruned_bound += 1;
                 return Some(Box::new(st.metrics.clone().finish(
                     SolveStatus::Optimal,
                     st.inc.orig_obj,
@@ -267,6 +278,7 @@ fn run_rc_recut_and_rins(
                         .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
                 },
             );
+            st.metrics.drain_lp(&mut iter.lp_solver);
         }
     }
     None
