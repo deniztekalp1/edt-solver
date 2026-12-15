@@ -49,15 +49,44 @@ pub struct HeuristicStats {
     pub time_s: f64,
 }
 
+/// Original and presolved matrix dimensions for presolve diagnostics.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MatrixDimensions {
+    pub orig_rows: usize,
+    pub orig_cols: usize,
+    pub orig_nnz: usize,
+    pub presolved_rows: usize,
+    pub presolved_cols: usize,
+    pub presolved_nnz: usize,
+}
+
+/// Per-pass presolve effectiveness and timing counters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PresolvePassStats {
+    pub calls: u64,
+    pub bounds_tightened: u64,
+    pub coeffs_tightened: u64,
+    pub vars_substituted: u64,
+    pub rows_removed: u64,
+    pub nnz_delta: i64,
+    pub time_s: f64,
+}
+
 /// Fine-grained subsystem telemetry for evidence-based ablation and profiling.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubsystemTelemetry {
+    #[serde(default)]
+    pub matrix: MatrixDimensions,
+    #[serde(default)]
+    pub root_lp_bound: Option<f64>,
     #[serde(default)]
     pub presolve_fixed_vars: u64,
     #[serde(default)]
     pub presolve_removed_rows: u64,
     #[serde(default)]
     pub presolve_substitutions: u64,
+    #[serde(default)]
+    pub presolve_passes: BTreeMap<String, PresolvePassStats>,
     #[serde(default)]
     pub cuts_by_family: BTreeMap<String, CutFamilyStats>,
     #[serde(default)]

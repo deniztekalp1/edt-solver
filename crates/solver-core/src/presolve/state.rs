@@ -104,6 +104,21 @@ impl<'a> PresolveState<'a> {
             && (self.row_rhs[i] - self.row_lhs[i]).abs() <= tol
     }
 
+    pub(super) fn active_nnz(&self) -> usize {
+        let mut nnz = 0usize;
+        for i in 0..self.active_rows.len() {
+            if !self.active_rows[i] {
+                continue;
+            }
+            for (&j, &a) in self.row_cols[i].iter().zip(self.row_vals[i].iter()) {
+                if a.abs() > 1e-13 && !self.substituted[j] && !self.is_fixed(j) {
+                    nnz += 1;
+                }
+            }
+        }
+        nnz
+    }
+
     pub(super) fn check_row_paranoia(&self, i: usize, le_label: &str, ge_label: &str) {
         if let Some(dbg) = self.debug_sol {
             let c_idxs: Vec<ColIdx> = self.row_cols[i].iter().map(|&c| ColIdx(c as u32)).collect();

@@ -270,7 +270,11 @@ fn solve_root_lp_phase(
                 std::mem::take(&mut st.trace),
             )));
         }
-        LpStatus::Optimal => {}
+        LpStatus::Optimal => {
+            if restart_idx == 0 {
+                st.metrics.telemetry.root_lp_bound = Some(root_sol.obj_value);
+            }
+        }
     }
 
     if let Some(early) = try_finish_integral_root(env, st, &root_sol, &int_vars, restart_idx, 0.0) {
