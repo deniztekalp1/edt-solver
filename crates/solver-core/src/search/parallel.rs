@@ -6,12 +6,14 @@ use crate::search::MAX_CONFLICT_CLAUSES;
 use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
 use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
 use crate::search::heuristics::verify_original_solution;
-use crate::search::node::{
-    BatchNodeOutcome, WorkerEvalEnv, WorkerNodeResult, build_node_lp_config, eval_node_on_worker,
-};
+use crate::search::leaf::record_unresolved_dual;
+use crate::search::node::build_node_lp_config;
 use crate::search::submip::{SubMipReq, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::types::{BoundChange, BranchParentMeta, SearchNode, gap_closed, push_children};
+use crate::search::worker::{
+    BatchNodeOutcome, ParallelWorker, WorkerEvalEnv, WorkerNodeResult, eval_node_on_worker,
+};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::Component;
@@ -26,6 +28,7 @@ struct OptimalNodeResult {
     basis: Basis,
     extra_changes: Vec<BoundChange>,
     int_orig_sol: Option<Vec<f64>>,
+    leaf_unresolved: bool,
 }
 
 struct WorkerBatchItem {
@@ -72,7 +75,7 @@ fn handle_worker_failure(st: &mut TreeState, batch_min_dual: f64, items: Vec<Wor
 
 fn run_worker_bucket(
     jobs: Vec<(usize, SearchNode)>,
-    worker: &mut crate::search::node::ParallelWorker,
+    worker: &mut ParallelWorker,
     eval_env: WorkerEvalEnv<'_>,
     base_lp_cfg: &LpConfig,
     worker_iter_cap: Option<u64>,
@@ -173,6 +176,7 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
     }
 
     let eval_env = WorkerEvalEnv {
+        orig_problem: env.orig_problem,
         reduced: &st.reduced,
         map: &st.map,
         lp: &st.lp,
@@ -183,6 +187,8 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         orig_sense: env.orig_problem.obj_sense,
         obj_is_integral: env.obj_is_integral,
         inc_min_snap: st.inc.min_obj,
+        budget: env.budget,
+        seed: env.config.seed,
         lp_cfg: &lp_cfg,
     };
 
@@ -210,6 +216,11 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         return LoopControl::Break;
     }
     maybe_run_parallel_rins(env, st);
+    log_parallel_progress(env, st);
+    LoopControl::Continue
+}
+
+fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState) {
     if env.config.verbose && st.nodes_processed >= st.last_log_nodes + 500 {
         st.last_log_nodes = (st.nodes_processed / 500) * 500;
         let cur_dual = st
@@ -226,7 +237,6 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
             env.budget.elapsed_secs(),
         );
     }
-    LoopControl::Continue
 }
 
 fn pop_parallel_batch(st: &mut TreeState, target_batch: usize) -> Vec<SearchNode> {
@@ -336,6 +346,7 @@ fn merge_parallel_outcomes(
                 extra_changes,
                 rc_infeasible,
                 int_orig_sol,
+                leaf_unresolved,
             } => {
                 merge_optimal_outcome(
                     env,
@@ -350,6 +361,7 @@ fn merge_parallel_outcomes(
                         basis,
                         extra_changes,
                         int_orig_sol,
+                        leaf_unresolved,
                     },
                 );
             }
@@ -375,11 +387,50 @@ fn merge_parallel_outcomes(
     false
 }
 
+fn push_parallel_domain_fixed(
+    st: &mut TreeState,
+    node: &SearchNode,
+    res: OptimalNodeResult,
+    fix: (usize, bool, f64),
+) {
+    let (var, is_lower, bound) = fix;
+    let mut changes = res.extra_changes;
+    changes.push(BoundChange {
+        col: var as u32,
+        is_lower,
+        bound,
+        from_rc_fix: false,
+    });
+    st.open_nodes.push(SearchNode {
+        id: crate::index::NodeId(st.next_node_id),
+        depth: node.depth + 1,
+        dual_bound: res.node_safe_min_dual,
+        bound_changes: changes,
+        basis: Some(Arc::new(res.basis)),
+        branched_var: None,
+        branch_dir: crate::search::types::BranchDir::Down,
+        parent_lp_obj: res.node_lp_min_obj,
+        parent_frac: 0.5,
+    });
+    st.next_node_id += 1;
+    st.record_open_nodes();
+}
+
+fn mark_parallel_unresolved(env: &TreeEnv<'_>, st: &mut TreeState, min_dual: f64) {
+    st.incomplete = true;
+    st.stop_reason = SolveStatus::Unknown;
+    record_unresolved_dual(
+        &mut st.lost_node_min_dual,
+        min_dual,
+        env.orig_problem.obj_sense,
+    );
+}
+
 fn merge_optimal_outcome(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
     node: &SearchNode,
-    res: OptimalNodeResult,
+    mut res: OptimalNodeResult,
 ) {
     st.metrics.lp_iters += res.iters;
     if let Some(bvar) = node.branched_var {
@@ -387,7 +438,20 @@ fn merge_optimal_outcome(
         st.pseudocosts
             .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
-    if let Some(orig_vals) = res.int_orig_sol {
+    if res.leaf_unresolved {
+        if let Some(orig_vals) = res.int_orig_sol.take() {
+            st.inc.try_accept(
+                env.orig_problem,
+                orig_vals,
+                node.id,
+                env.budget,
+                &mut st.trace,
+            );
+        }
+        mark_parallel_unresolved(env, st, res.node_safe_min_dual);
+        return;
+    }
+    if let Some(orig_vals) = res.int_orig_sol.take() {
         let accepted = st.inc.try_accept(
             env.orig_problem,
             orig_vals.clone(),
@@ -456,8 +520,12 @@ fn merge_optimal_outcome(
             st.record_open_nodes();
         }
         BranchChoice::Infeasible => st.metrics.telemetry.search.nodes_pruned_infeasible += 1,
-        BranchChoice::AllIntegral => st.metrics.telemetry.search.nodes_integral += 1,
-        BranchChoice::DomainFixed { .. } => {}
+        BranchChoice::AllIntegral => mark_parallel_unresolved(env, st, res.node_safe_min_dual),
+        BranchChoice::DomainFixed {
+            var,
+            is_lower,
+            bound,
+        } => push_parallel_domain_fixed(st, node, res, (var, is_lower, bound)),
     }
 }
 

@@ -385,6 +385,35 @@ MUTATIONS: tuple[Mutation, ...] = (
             "Reintroduces INTORG upper-bound clobbering to 1.0 when LO <= 1.0 has no UP bound."
         ),
     ),
+    Mutation(
+        id="M15_allint_silent_drop",
+        category="integral-leaf-soundness",
+        rel_path="crates/solver-core/src/search/leaf.rs",
+        target=(
+            "    if let Some((orig_vals, _)) =\n"
+            "        try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &lp_sol.primal)\n"
+            "    {\n"
+            "        return IntegralLeafOutcome::Verified(orig_vals);\n"
+            "    }\n"
+            "\n"
+            "    let mut unscaled = DualSimplexSolver::new(ctx.lp, false);"
+        ),
+        replacement=(
+            "    if let Some((orig_vals, _)) =\n"
+            "        try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &lp_sol.primal)\n"
+            "    {\n"
+            "        return IntegralLeafOutcome::Verified(orig_vals);\n"
+            "    }\n"
+            "\n"
+            "    if true {\n"
+            "        return IntegralLeafOutcome::Infeasible;\n"
+            "    }\n"
+            "    let mut unscaled = DualSimplexSolver::new(ctx.lp, false);"
+        ),
+        description=(
+            "Silently drops an unverified integer-feasible LP leaf instead of running unscaled repair."
+        ),
+    ),
 )
 
 FAILED_TEST_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED$", re.MULTILINE)
