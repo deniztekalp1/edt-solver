@@ -31,6 +31,7 @@ use crate::presolve::cliques::run_clique_presolve;
 use crate::presolve::dom_cols::run_dominated_rows_and_cols;
 use crate::presolve::fbbt::{
     apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
+    tighten_single_lock_rows_to_eq,
 };
 use crate::presolve::gf2::run_gf2_parity_presolve;
 use crate::presolve::parallel_cols::eliminate_parallel_cols;
@@ -55,7 +56,7 @@ const MAX_PRESOLVE_ROUNDS: usize = 48;
 const MAX_PROBE_VARS: usize = 1_024;
 const MAX_PROBE_ROW_POPS: usize = 200_000;
 const MAX_PROBING_CONFLICTS: usize = 4_000;
-const MAX_PROBING_ROUNDS: u8 = 3;
+const MAX_PROBING_ROUNDS: u8 = 12;
 
 /// Result status of presolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +170,8 @@ struct RoundTrack {
     sparsify_runs: u8,
     last_sparsify_sig: Option<(usize, usize)>,
     probing_rounds: u8,
+    probing_empty_rounds: u8,
+    probe_cursor: usize,
     probing_exhausted: bool,
     last_slow_sig: Option<StateSig>,
     last_pcols_sig: Option<(usize, usize, usize)>,
@@ -416,6 +419,14 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
+    if !budget.is_time_exceeded()
+        && timed_bool(st, "single_lock_eq", &mut track.cur_nnz, |s| {
+            tighten_single_lock_rows_to_eq(s, budget)
+        })
+    {
+        track.last_slow_sig = None;
+        return PassResult::Changed;
+    }
     if toggles.is_enabled(Component::Sparsify)
         && track.sparsify_runs < 2
         && track.last_sparsify_sig != Some((st.stats.rows_removed, st.stats.vars_substituted))
@@ -473,10 +484,15 @@ fn run_presolve_deep_passes(
     {
         track.probing_rounds += 1;
         let r = timed_pass(st, "probing", &mut track.cur_nnz, |s| {
-            run_binary_probing(s, budget)
+            run_binary_probing(s, budget, &mut track.probe_cursor)
         });
         if r == PassResult::Unchanged {
-            track.probing_exhausted = true;
+            track.probing_empty_rounds += 1;
+            if track.probing_empty_rounds >= 2 {
+                track.probing_exhausted = true;
+            }
+        } else {
+            track.probing_empty_rounds = 0;
         }
         return r;
     }
@@ -502,6 +518,8 @@ pub fn presolve_mip_with_options(
         sparsify_runs: 0,
         last_sparsify_sig: None,
         probing_rounds: 0,
+        probing_empty_rounds: 0,
+        probe_cursor: 0,
         probing_exhausted: false,
         last_slow_sig: None,
         last_pcols_sig: None,

@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 const MAX_PROBE_ROW_LEN: usize = 256;
 const MAX_PROBE_NONZEROS: usize = 4_000_000;
-const MAX_CONSECUTIVE_MISSES: usize = 96;
+const MAX_CONSECUTIVE_MISSES: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 struct ProbeLift {
@@ -67,7 +67,11 @@ impl ProbeWork {
 
 /// Pass G: Tentatively fixes high-degree binary variables to `0` and `1` to extract fixings,
 /// common bound tightenings, and 2-literal binary implications.
-pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> PassResult {
+pub(super) fn run_binary_probing(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    cursor: &mut usize,
+) -> PassResult {
     let n = st.num_vars();
     if n == 0 || st.active_rows.is_empty() {
         return PassResult::Unchanged;
@@ -89,11 +93,13 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
         return PassResult::Unchanged;
     }
     cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    cands.truncate(MAX_PROBE_VARS);
 
+    let len = cands.len();
+    let start = *cursor % len;
+    let max_try = len.min(MAX_PROBE_VARS);
     let mut changed = false;
     let mut consecutive_misses = 0usize;
-    for (j, _) in cands {
+    for step in 0..max_try {
         if work.total_pops >= MAX_PROBE_ROW_POPS
             || work.total_nz >= MAX_PROBE_NONZEROS
             || consecutive_misses >= MAX_CONSECUTIVE_MISSES
@@ -101,6 +107,9 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
         {
             break;
         }
+        let idx = (start + step) % len;
+        *cursor = (idx + 1) % len;
+        let j = cands[idx].0;
         if (st.ub[j] - st.lb[j]) <= 0.5 {
             continue;
         }
