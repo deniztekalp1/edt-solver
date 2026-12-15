@@ -106,6 +106,8 @@ struct TreeState {
     active_plunge: Option<SearchNode>,
     plunge_steps: u32,
     incomplete: bool,
+    worker_failed: bool,
+    lost_node_min_dual: Option<f64>,
     stop_reason: SolveStatus,
     last_log_nodes: u64,
     next_par_rins_nodes: u64,
@@ -174,6 +176,8 @@ impl TreeState {
             active_plunge: None,
             plunge_steps: 0,
             incomplete: false,
+            worker_failed: false,
+            lost_node_min_dual: None,
             stop_reason: SolveStatus::TimeLimit,
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
@@ -267,7 +271,11 @@ impl TreeState {
         self.lp.col_lb = self.root_lb;
         self.lp.col_ub = self.root_ub;
 
-        if !self.incomplete && self.active_plunge.is_none() && self.open_nodes.is_empty() {
+        if !self.incomplete
+            && !self.worker_failed
+            && self.active_plunge.is_none()
+            && self.open_nodes.is_empty()
+        {
             if let Some(p) = self.inc.orig_obj {
                 self.metrics.finish(
                     SolveStatus::Optimal,
@@ -295,15 +303,23 @@ impl TreeState {
             if let Some(top) = self.open_nodes.peek() {
                 min_db = min_db.min(top.dual_bound);
             }
+            if let Some(lost_db) = self.lost_node_min_dual {
+                min_db = min_db.min(lost_db);
+            }
             if !min_db.is_finite() {
                 min_db = self.root_min_dual;
             }
             if let Some(best_min) = self.inc.min_obj {
                 min_db = min_db.min(best_min);
             }
+            let status = if self.worker_failed {
+                SolveStatus::Unknown
+            } else {
+                self.stop_reason
+            };
             let orig_db = self.lp.to_orig_obj(min_db);
             self.metrics.finish(
-                self.stop_reason,
+                status,
                 self.inc.orig_obj,
                 Some(orig_db),
                 self.inc.orig_sol,
@@ -596,5 +612,101 @@ mod tests {
         assert_eq!(out4a.lp_iters, out4b.lp_iters);
         assert_eq!(out4a.primal_bound, out4b.primal_bound);
         assert_eq!(out4a.dual_bound, out4b.dual_bound);
+    }
+
+    fn make_50v10_style_mip() -> MipProblem {
+        let n = 50usize;
+        let m = 10usize;
+        let mut x = 0x5010_CAFE_BABEu64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -(((next() % 19) + 5) as f64),
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(m);
+        for i in 0..m {
+            let mut cols = Vec::new();
+            let mut vals = Vec::new();
+            let mut total_w = 0.0_f64;
+            for j in 0..n {
+                if (i + j) % 2 == 0 || (next() % 3 == 0) {
+                    let w = ((next() % 11) + 2) as f64;
+                    cols.push(ColIdx(j as u32));
+                    vals.push(w);
+                    total_w += w;
+                }
+            }
+            rows.push(ConstraintRow {
+                name: format!("r{i}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: (total_w * 0.42).floor(),
+                cols,
+                vals,
+            });
+        }
+        MipProblem::new(
+            "synth_50v10".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn deterministic_lp_iter_limit_is_never_exceeded_on_1_and_4_threads() {
+        let prob = make_50v10_style_mip();
+        let pre =
+            presolve_mip_with_options(&prob, None, Budget::unbounded(), &SolverToggles::default());
+        assert_eq!(pre.status, PresolveStatus::Reduced);
+
+        for cap in [500u64, 2_000u64] {
+            for threads in [1usize, 4usize] {
+                let cfg = SearchConfig {
+                    time_limit_s: 30.0,
+                    seed: 42,
+                    threads,
+                    verbose: false,
+                    enable_strong_branching: true,
+                    enable_heuristics: false,
+                    max_nodes: None,
+                    allow_submip: false,
+                    toggles: SolverToggles::default(),
+                };
+                let sp = SearchProblem {
+                    orig: &prob,
+                    reduced: &pre.reduced,
+                    map: &pre.map,
+                    initial_conflicts: &pre.binary_conflicts,
+                };
+                let out = run_branch_and_bound(
+                    &sp,
+                    &cfg,
+                    None,
+                    Budget::deterministic(None, Some(cap)),
+                    Vec::new(),
+                    None,
+                );
+                assert!(
+                    out.lp_iters <= cap,
+                    "threads={threads}, cap={cap}: lp_iters={} exceeded limit (nodes={}, status={:?})",
+                    out.lp_iters,
+                    out.nodes,
+                    out.status
+                );
+            }
+        }
     }
 }

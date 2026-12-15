@@ -62,6 +62,81 @@ pub enum VerifyError {
     Parse { line: usize, message: String },
 }
 
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) -> bool {
+    if !term.is_finite() {
+        return false;
+    }
+    let t = *sum + term;
+    if !t.is_finite() {
+        return false;
+    }
+    if sum.abs() >= term.abs() {
+        *comp += (*sum - t) + term;
+    } else {
+        *comp += (term - t) + *sum;
+    }
+    *sum = t;
+    comp.is_finite()
+}
+
+fn eval_row_activity_compensated(
+    cols: &[solver_core::ColIdx],
+    vals: &[f64],
+    values: &[f64],
+) -> Option<f64> {
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
+    for (&col, &coeff) in cols.iter().zip(vals.iter()) {
+        let &x = values.get(col.as_usize())?;
+        if !x.is_finite() || !coeff.is_finite() {
+            return None;
+        }
+        let term = coeff * x;
+        if !neumaier_add(&mut sum, &mut comp, term) {
+            return None;
+        }
+    }
+    let total = sum + comp;
+    total.is_finite().then_some(total)
+}
+
+fn eval_obj_compensated(problem: &MipProblem, values: &[f64]) -> Option<f64> {
+    if !problem.obj_offset.is_finite() {
+        return None;
+    }
+    let mut sum = problem.obj_offset;
+    let mut comp = 0.0_f64;
+    for (var, &val) in problem.vars.iter().zip(values.iter()) {
+        if !val.is_finite() || !var.obj.is_finite() {
+            return None;
+        }
+        let term = var.obj * val;
+        if !neumaier_add(&mut sum, &mut comp, term) {
+            return None;
+        }
+    }
+    let total = sum + comp;
+    total.is_finite().then_some(total)
+}
+
+#[inline]
+fn within_tol(viol: f64, tol: f64) -> bool {
+    viol.is_finite() && tol.is_finite() && viol <= tol
+}
+
+fn bound_diff_nonneg(lhs: f64, rhs: f64, skip: bool) -> f64 {
+    if skip {
+        return 0.0;
+    }
+    let diff = lhs - rhs;
+    if diff.is_nan() {
+        f64::INFINITY
+    } else {
+        diff.max(0.0)
+    }
+}
+
 /// Checks a candidate solution directly against the original unmodified `MipProblem`.
 #[must_use]
 pub fn check_solution(
@@ -85,17 +160,18 @@ pub fn check_solution(
 
     for (var, &val) in problem.vars.iter().zip(values.iter()) {
         if !val.is_finite() {
+            max_bound_viol = f64::INFINITY;
             failures.push(format!(
                 "variable '{}' has non-finite value {val}",
                 var.name
             ));
             continue;
         }
-        let lb_viol = (var.lb - val).max(0.0);
-        let ub_viol = (val - var.ub).max(0.0);
+        let lb_viol = bound_diff_nonneg(var.lb, val, var.lb == f64::NEG_INFINITY);
+        let ub_viol = bound_diff_nonneg(val, var.ub, var.ub == f64::INFINITY);
         let bviol = lb_viol.max(ub_viol);
         max_bound_viol = max_bound_viol.max(bviol);
-        if bviol > tol.feasibility {
+        if !within_tol(bviol, tol.feasibility) {
             failures.push(format!(
                 "bound violation on '{}': val={val}, bounds=[{}, {}], viol={bviol:.3e}",
                 var.name, var.lb, var.ub
@@ -105,7 +181,7 @@ pub fn check_solution(
         if matches!(var.var_type, VarType::Binary | VarType::Integer) {
             let iviol = (val - val.round()).abs();
             max_int_viol = max_int_viol.max(iviol);
-            if iviol > tol.integrality {
+            if !within_tol(iviol, tol.integrality) {
                 failures.push(format!(
                     "integrality violation on '{}': val={val}, viol={iviol:.3e}",
                     var.name
@@ -118,17 +194,19 @@ pub fn check_solution(
         if row.sense == RowSense::Free {
             continue;
         }
-        let mut activity = 0.0_f64;
-        for (&col, &coeff) in row.cols.iter().zip(row.vals.iter()) {
-            if let Some(&x) = values.get(col.as_usize()) {
-                activity += coeff * x;
-            }
-        }
-        let low_viol = (row.lhs - activity).max(0.0);
-        let high_viol = (activity - row.rhs).max(0.0);
+        let Some(activity) = eval_row_activity_compensated(&row.cols, &row.vals, values) else {
+            max_row_viol = f64::INFINITY;
+            failures.push(format!(
+                "row '{}' has non-finite term or activity",
+                row.name
+            ));
+            continue;
+        };
+        let low_viol = bound_diff_nonneg(row.lhs, activity, row.lhs == f64::NEG_INFINITY);
+        let high_viol = bound_diff_nonneg(activity, row.rhs, row.rhs == f64::INFINITY);
         let rviol = low_viol.max(high_viol);
         max_row_viol = max_row_viol.max(rviol);
-        if rviol > tol.feasibility {
+        if !within_tol(rviol, tol.feasibility) {
             failures.push(format!(
                 "row violation on '{}': activity={activity}, range=[{}, {}], viol={rviol:.3e}",
                 row.name, row.lhs, row.rhs
@@ -136,17 +214,25 @@ pub fn check_solution(
         }
     }
 
-    let computed_obj = problem.eval_obj(values);
+    let computed_obj_opt = eval_obj_compensated(problem, values);
+    let computed_obj = computed_obj_opt.unwrap_or(f64::NAN);
     let mut obj_viol = 0.0_f64;
+    if computed_obj_opt.is_none() {
+        obj_viol = f64::INFINITY;
+        failures.push("computed objective is non-finite".to_string());
+    }
     if let Some(claimed) = claimed_obj {
-        obj_viol = (computed_obj - claimed).abs();
-        let allowed = tol
-            .obj_abs
-            .max(tol.obj_rel * computed_obj.abs().max(claimed.abs()));
-        if obj_viol > allowed {
-            failures.push(format!(
-                "objective mismatch: claimed={claimed}, computed={computed_obj}, diff={obj_viol:.3e} > tol={allowed:.3e}"
-            ));
+        if !claimed.is_finite() {
+            obj_viol = f64::INFINITY;
+            failures.push(format!("claimed objective is non-finite: {claimed}"));
+        } else if let Some(comp) = computed_obj_opt {
+            obj_viol = (comp - claimed).abs();
+            let allowed = tol.obj_abs.max(tol.obj_rel * comp.abs().max(claimed.abs()));
+            if !within_tol(obj_viol, allowed) {
+                failures.push(format!(
+                    "objective mismatch: claimed={claimed}, computed={comp}, diff={obj_viol:.3e} > tol={allowed:.3e}"
+                ));
+            }
         }
     }
 
@@ -183,20 +269,20 @@ pub fn check_against_solu(
                 ));
             }
             if let Some(d) = dual {
-                let bad = match sense {
-                    ObjSense::Minimize => d > opt + slack(opt),
-                    ObjSense::Maximize => d < opt - slack(opt),
+                let valid = match sense {
+                    ObjSense::Minimize => d <= opt + slack(opt),
+                    ObjSense::Maximize => d >= opt - slack(opt),
                 };
-                if bad {
+                if d.is_nan() || !valid {
                     failures.push(format!("invalid dual bound {d} vs known optimal {opt}"));
                 }
             }
             if let Some(p) = primal {
-                let bad = match sense {
-                    ObjSense::Minimize => p < opt - slack(opt),
-                    ObjSense::Maximize => p > opt + slack(opt),
+                let valid = match sense {
+                    ObjSense::Minimize => p >= opt - slack(opt),
+                    ObjSense::Maximize => p <= opt + slack(opt),
                 };
-                if bad {
+                if !p.is_finite() || !valid {
                     failures.push(format!("impossible primal {p} beats known optimal {opt}"));
                 }
             }
@@ -208,11 +294,11 @@ pub fn check_against_solu(
                 ));
             }
             if let Some(d) = dual {
-                let bad = match sense {
-                    ObjSense::Minimize => d > bks + slack(bks),
-                    ObjSense::Maximize => d < bks - slack(bks),
+                let valid = match sense {
+                    ObjSense::Minimize => d <= bks + slack(bks),
+                    ObjSense::Maximize => d >= bks - slack(bks),
                 };
-                if bad {
+                if d.is_nan() || !valid {
                     failures.push(format!(
                         "invalid dual bound {d} exceeds known feasible BKS {bks}"
                     ));
@@ -396,5 +482,169 @@ mod tests {
             CheckTolerances::default(),
         );
         assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn rejects_nan_claimed_obj_with_feasible_values() {
+        let prob = MipProblem::new(
+            "nan_obj".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "X".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            }],
+            vec![],
+        );
+        let report = check_solution(&prob, &[0.0], Some(f64::NAN), CheckTolerances::default());
+        assert!(
+            !report.passed,
+            "claimed =obj= NaN must fail verification, got passed=true"
+        );
+    }
+
+    #[test]
+    fn rejects_overflow_cancellation_to_nan_in_row() {
+        // 1e308 * x - 1e308 * y >= 1 with x = y = 2 produces (+inf - inf = NaN).
+        let prob = MipProblem::new(
+            "overflow_nan".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r_overflow".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1e308, -1e308],
+            }],
+        );
+        let report = check_solution(&prob, &[2.0, 2.0], Some(0.0), CheckTolerances::default());
+        assert!(
+            !report.passed,
+            "1e308*2 - 1e308*2 >= 1 overflow to NaN must fail verification"
+        );
+    }
+
+    #[test]
+    fn compensated_summation_detects_massive_cancellation_accurately() {
+        // 1e16 * x + 1 * y - 1e16 * z <= 0.5 with x=1, y=1, z=1 has exact activity 1.0 > 0.5.
+        // Naive left-to-right summation evaluates (1e16 + 1.0) - 1e16 = 0.0 <= 0.5 (false pass!).
+        let prob = MipProblem::new(
+            "cancellation".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1e16,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "z".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1e16,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "cancel".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.5,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1e16, 1.0, -1e16],
+            }],
+        );
+        let report = check_solution(
+            &prob,
+            &[1.0, 1.0, 1.0],
+            Some(1.0),
+            CheckTolerances::default(),
+        );
+        assert!(
+            !report.passed,
+            "exact activity 1e16 + 1 - 1e16 = 1.0 violates rhs 0.5"
+        );
+        assert!(
+            (report.computed_obj - 1.0).abs() < 1e-9,
+            "compensated objective should be 1.0, got {}",
+            report.computed_obj
+        );
+    }
+
+    #[test]
+    fn rejects_inf_values_and_nan_sol_file_roundtrip() {
+        let prob = MipProblem::new(
+            "inf_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "X".to_string(),
+                var_type: VarType::Continuous,
+                lb: f64::NEG_INFINITY,
+                ub: f64::INFINITY,
+                obj: 1.0,
+            }],
+            vec![],
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rep = check_solution(&prob, &[bad], Some(0.0), CheckTolerances::default());
+            assert!(!rep.passed, "non-finite variable {bad} must fail");
+        }
+        let rep_inf_obj = check_solution(
+            &prob,
+            &[0.0],
+            Some(f64::INFINITY),
+            CheckTolerances::default(),
+        );
+        assert!(!rep_inf_obj.passed, "infinite claimed obj must fail");
+
+        let tmp = std::env::temp_dir().join("solver_verify_nan_obj_test.sol");
+        let write_res = std::fs::write(&tmp, "=obj= NaN\nX 0\n");
+        assert!(write_res.is_ok(), "write temp sol failed: {write_res:?}");
+        let parsed = read_sol_file(&tmp, &prob);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(parsed.is_ok(), "parse temp sol failed: {parsed:?}");
+        if let Ok((claimed, vals)) = parsed {
+            let rep = check_solution(&prob, &vals, claimed, CheckTolerances::default());
+            assert!(
+                !rep.passed,
+                "=obj= NaN from .sol file must fail check_solution"
+            );
+        }
     }
 }
