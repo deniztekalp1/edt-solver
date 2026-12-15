@@ -4,7 +4,8 @@ use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::state::{PassResult, PresolveState, compute_row_activity, implied_var_bounds};
 use crate::presolve::{
-    BOUND_TOL, FEAS_TOL, MAX_PROBE_ROW_POPS, MAX_PROBE_VARS, MAX_PROBING_CONFLICTS,
+    BOUND_TOL, FEAS_TOL, LinearSub, MAX_PROBE_ROW_POPS, MAX_PROBE_VARS, MAX_PROBING_CONFLICTS,
+    PostsolveOp,
 };
 use crate::problem::VarType;
 use std::collections::VecDeque;
@@ -30,25 +31,28 @@ struct ProbeWork {
     stamp: u32,
     undo0: Vec<(usize, f64, f64)>,
     undo1: Vec<(usize, f64, f64)>,
+    probed_subs: Vec<(usize, usize, f64, f64)>,
     total_pops: usize,
     total_nz: usize,
 }
 
 impl ProbeWork {
-    fn new(st: &PresolveState<'_>) -> Self {
+    fn new(st: &PresolveState<'_>, budget: Budget) -> Option<Self> {
         let n = st.num_vars();
         let m = st.active_rows.len();
-        Self {
-            col_rows: st.build_col_incidence(MAX_PROBE_ROW_LEN, 1e-12),
+        let col_rows = st.build_col_incidence_budgeted(MAX_PROBE_ROW_LEN, 1e-12, budget)?;
+        Some(Self {
+            col_rows,
             queue: VecDeque::new(),
             in_queue: vec![false; m],
             touched_mark: vec![0; n],
             stamp: 1,
             undo0: Vec::new(),
             undo1: Vec::new(),
+            probed_subs: Vec::new(),
             total_pops: 0,
             total_nz: 0,
-        }
+        })
     }
 
     fn next_stamp(&mut self) -> u32 {
@@ -69,7 +73,9 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
         return PassResult::Unchanged;
     }
 
-    let mut work = ProbeWork::new(st);
+    let Some(mut work) = ProbeWork::new(st, budget) else {
+        return PassResult::Unchanged;
+    };
     let mut cands: Vec<(usize, usize)> = (0..n)
         .filter(|&j| {
             !st.substituted[j]
@@ -108,6 +114,13 @@ pub(super) fn run_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> 
                 consecutive_misses += 1;
             }
         }
+    }
+
+    if !work.probed_subs.is_empty()
+        && !budget.is_time_exceeded()
+        && apply_probed_substitutions(st, &work.probed_subs, budget)
+    {
+        changed = true;
     }
 
     if changed {
@@ -184,11 +197,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         collect_probe_lifts(st, &work.col_rows[j], j, true, &mut lifts1);
     }
     extract_probing_implications(st, j, &b0_bounds, &work.undo1);
-    let common_updates: Vec<(usize, f64, f64)> = b0_bounds
-        .iter()
-        .filter(|&&(col, _, _)| col != j && work.touched_mark[col] == stamp1)
-        .map(|&(col, l0, u0)| (col, l0.min(st.lb[col]), u0.max(st.ub[col])))
-        .collect();
+    let common_updates = collect_common_and_probed_subs(st, work, j, stamp1, &b0_bounds);
     restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
 
     let mut changed = false;
@@ -226,11 +235,93 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     }
 }
 
+fn collect_common_and_probed_subs(
+    st: &PresolveState<'_>,
+    work: &mut ProbeWork,
+    j: usize,
+    stamp1: u32,
+    b0_bounds: &[(usize, f64, f64)],
+) -> Vec<(usize, f64, f64)> {
+    let mut common_updates = Vec::new();
+    for &(col, l0, u0) in b0_bounds {
+        if col == j || work.touched_mark[col] != stamp1 {
+            continue;
+        }
+        let (l1, u1) = (st.lb[col], st.ub[col]);
+        common_updates.push((col, l0.min(l1), u0.max(u1)));
+        if l0.is_finite()
+            && u0.is_finite()
+            && l1.is_finite()
+            && u1.is_finite()
+            && (u0 - l0).abs() <= BOUND_TOL
+            && (u1 - l1).abs() <= BOUND_TOL
+        {
+            let v0 = f64::midpoint(l0, u0);
+            let v1 = f64::midpoint(l1, u1);
+            let slope = v1 - v0;
+            if slope.abs() > BOUND_TOL && v0.abs() <= 1e6 && slope.abs() <= 1e6 {
+                work.probed_subs.push((col, j, v0, slope));
+            }
+        }
+    }
+    common_updates
+}
+
 fn restore_undo(undo: &[(usize, f64, f64)], lb: &mut [f64], ub: &mut [f64]) {
     for &(col, ol, ou) in undo.iter().rev() {
         lb[col] = ol;
         ub[col] = ou;
     }
+}
+
+/// Applies primal-exact affine substitutions `x_elim = offset + slope * x_target` discovered when
+/// probing binary `x_target` fixes `x_elim` to distinct values in both branches (zero fill-in).
+fn apply_probed_substitutions(
+    st: &mut PresolveState<'_>,
+    subs: &[(usize, usize, f64, f64)],
+    budget: Budget,
+) -> bool {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+        return false;
+    };
+    let mut changed = false;
+    for &(elim, target, offset, slope) in subs {
+        if budget.is_time_exceeded() {
+            break;
+        }
+        if elim == target
+            || st.substituted[elim]
+            || st.substituted[target]
+            || st.is_fixed(elim)
+            || st.is_fixed(target)
+        {
+            continue;
+        }
+        let obj_e = st.work_obj[elim];
+        if obj_e != 0.0 {
+            st.obj_offset += obj_e * offset;
+            st.work_obj[target] += obj_e * slope;
+            st.work_obj[elim] = 0.0;
+        }
+        st.substituted[elim] = true;
+        st.stats.vars_substituted += 1;
+        let terms = vec![(target, slope)];
+        st.substitute_col_in_rows(
+            usize::MAX,
+            elim,
+            offset,
+            &terms,
+            &mut col_rows,
+            Some(("presolve_probe_sub_le", "presolve_probe_sub_ge")),
+        );
+        st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
+            elim_orig: elim,
+            offset,
+            terms,
+        }));
+        changed = true;
+    }
+    changed
 }
 
 /// Collects valid coefficient lifts on one-sided rows incident to probed binary `j`.

@@ -17,15 +17,14 @@ mod gf2;
 mod parallel_cols;
 mod probing;
 mod row_enum;
+mod singleton_ineq;
 mod sparsify;
 mod state;
 mod substitutions;
 
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
-use crate::presolve::aggregator::{
-    eliminate_singleton_ineq_cols, substitute_binary_forcing_eqs, substitute_implied_free_cols,
-};
+use crate::presolve::aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols};
 use crate::presolve::cliques::run_clique_presolve;
 use crate::presolve::dom_cols::run_dominated_rows_and_cols;
 use crate::presolve::fbbt::{
@@ -35,6 +34,7 @@ use crate::presolve::gf2::run_gf2_parity_presolve;
 use crate::presolve::parallel_cols::eliminate_parallel_cols;
 use crate::presolve::probing::run_binary_probing;
 use crate::presolve::row_enum::run_small_row_enumeration;
+use crate::presolve::singleton_ineq::eliminate_singleton_ineq_cols;
 use crate::presolve::sparsify::{run_implied_int_and_gcd, run_sparsify};
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities};
@@ -340,9 +340,10 @@ struct RoundTrack {
     sparsify_done: bool,
     probing_rounds: u8,
     probing_exhausted: bool,
+    last_slow_sig: Option<(usize, usize, usize)>,
     last_pcols_sig: Option<(usize, usize, usize)>,
     last_dom_sig: Option<(usize, usize, usize)>,
-    last_clique_sig: Option<(usize, usize, usize)>,
+    last_clique_sig: Option<(usize, usize, usize, usize)>,
 }
 
 fn state_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
@@ -350,6 +351,23 @@ fn state_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
         st.stats.bounds_tightened,
         st.stats.vars_substituted,
         st.stats.rows_removed,
+    )
+}
+
+fn col_struct_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
+    (
+        st.stats.rows_removed,
+        st.stats.vars_substituted,
+        st.stats.coeffs_tightened,
+    )
+}
+
+fn clique_sig(st: &PresolveState<'_>) -> (usize, usize, usize, usize) {
+    (
+        st.stats.bounds_tightened,
+        st.stats.vars_substituted,
+        st.stats.rows_removed,
+        st.orig_conflicts.len(),
     )
 }
 
@@ -396,7 +414,7 @@ fn run_presolve_round(
     if budget.is_time_exceeded() {
         return PassResult::Unchanged;
     }
-    let run_slow = round == 0 || !changed;
+    let run_slow = (round == 0 || !changed) && track.last_slow_sig != Some(state_sig(st));
     if run_slow {
         match timed_pass(st, "parallel_rows", &mut track.cur_nnz, |s| {
             merge_parallel_rows(s, budget)
@@ -449,7 +467,7 @@ fn run_presolve_round(
     }
     if toggles.is_enabled(Component::ParallelCols)
         && run_slow
-        && track.last_pcols_sig != Some(state_sig(st))
+        && track.last_pcols_sig != Some(col_struct_sig(st))
         && !budget.is_time_exceeded()
     {
         if timed_bool(st, "parallel_cols", &mut track.cur_nnz, |s| {
@@ -457,7 +475,10 @@ fn run_presolve_round(
         }) {
             changed = true;
         }
-        track.last_pcols_sig = Some(state_sig(st));
+        track.last_pcols_sig = Some(col_struct_sig(st));
+    }
+    if run_slow {
+        track.last_slow_sig = Some(state_sig(st));
     }
     if !changed {
         return run_presolve_deep_passes(st, budget, toggles, track);
@@ -483,13 +504,13 @@ fn run_presolve_deep_passes(
     }
     if toggles.is_enabled(Component::DomCols)
         && !changed
-        && track.last_dom_sig != Some(state_sig(st))
+        && track.last_dom_sig != Some(col_struct_sig(st))
         && !budget.is_time_exceeded()
     {
         let dom_res = timed_pass(st, "dom_cols", &mut track.cur_nnz, |s| {
             run_dominated_rows_and_cols(s, budget)
         });
-        track.last_dom_sig = Some(state_sig(st));
+        track.last_dom_sig = Some(col_struct_sig(st));
         match dom_res {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
@@ -512,13 +533,13 @@ fn run_presolve_deep_passes(
     }
     if toggles.is_enabled(Component::Cliques)
         && !changed
-        && track.last_clique_sig != Some(state_sig(st))
+        && track.last_clique_sig != Some(clique_sig(st))
         && !budget.is_time_exceeded()
     {
         let clq_res = timed_pass(st, "cliques", &mut track.cur_nnz, |s| {
             run_clique_presolve(s, budget)
         });
-        track.last_clique_sig = Some(state_sig(st));
+        track.last_clique_sig = Some(clique_sig(st));
         match clq_res {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
@@ -586,6 +607,7 @@ pub fn presolve_mip_with_options(
         sparsify_done: false,
         probing_rounds: 0,
         probing_exhausted: false,
+        last_slow_sig: None,
         last_pcols_sig: None,
         last_dom_sig: None,
         last_clique_sig: None,

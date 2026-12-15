@@ -145,15 +145,6 @@ impl<'a> PresolveState<'a> {
         }
     }
 
-    pub(super) fn build_col_incidence(
-        &self,
-        max_row_len: usize,
-        coeff_tol: f64,
-    ) -> Vec<Vec<usize>> {
-        self.build_col_incidence_budgeted(max_row_len, coeff_tol, Budget::unbounded())
-            .unwrap_or_default()
-    }
-
     pub(super) fn build_col_incidence_budgeted(
         &self,
         max_row_len: usize,
