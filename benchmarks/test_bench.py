@@ -579,6 +579,79 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         # Duplicate or unbalanced rows must be flagged:
         warnings = e2e_diff.validate_unique_balanced_pairs(rows + [rows[0]])
         self.assertTrue(any("duplicate" in w for w in warnings))
+        # Verify primal/dual decomposition on p_common (primal 140 vs 100, dual 84 vs 80):
+        self.assertEqual(pc["gap_decomp_n"], 1)
+        self.assertAlmostEqual(pc["primal_contribution"], 23.43, places=2)
+        self.assertAlmostEqual(pc["dual_contribution"], -3.43, places=2)
+        self.assertAlmostEqual(
+            pc["primal_contribution"] + pc["dual_contribution"],
+            pc["common_mean_gap_ours_pct"] - pc["common_mean_gap_rival_pct"],
+            places=2,
+        )
+        self.assertIn("Gap Decomp (primal / dual pp)", md)
+
+    def test_weak_root_bound_subbucket_attribution_and_totals(self) -> None:
+        # 1. pre_cut_lag: root LP already trails rival (50 vs 95), cuts gain more (+5 vs +4).
+        s_pre = self._mk("w_pre", "solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        r_pre = self._mk("w_pre", "highs", status="OPTIMAL", root_lp_bound=95.0, root_bound_after_cuts=99.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
+        # 2. separation_lag: root LP matches (50 vs 50), rival cuts tighten to 95 while ours reach 55.
+        s_sep = self._mk("w_sep", "solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        r_sep = self._mk("w_sep", "highs", status="OPTIMAL", root_lp_bound=50.0, root_bound_after_cuts=95.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
+        # 3. missing_root_snapshot: solver or rival lacks root_lp_bound / root_bound_after_cuts.
+        s_miss = self._mk("w_miss", "solver", root_lp_bound=None, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        r_miss = self._mk("w_miss", "highs", status="OPTIMAL", root_lp_bound=90.0, root_bound_after_cuts=99.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
+
+        for s, r, expected_sub in (
+            (s_pre, r_pre, "pre_cut_lag"),
+            (s_sep, r_sep, "separation_lag"),
+            (s_miss, r_miss, "missing_root_snapshot"),
+        ):
+            bucket, reason = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
+            self.assertEqual(bucket, "weak_root_bound")
+            self.assertIn(f"[{expected_sub}]", reason)
+            sub, _ = e2e_diff.classify_weak_root_subbucket(s, r)
+            self.assertEqual(sub, expected_sub)
+
+        md, summ = e2e_diff.format_report(
+            "weak_root.csv",
+            [s_pre, r_pre, s_sep, r_sep, s_miss, r_miss],
+            time_limit=10.0,
+        )
+        self.assertEqual(summ["bottleneck_pareto"]["weak_root_bound"], 3)
+        self.assertEqual(
+            summ["weak_root_breakdown"],
+            {"pre_cut_lag": 1, "separation_lag": 1, "missing_root_snapshot": 1},
+        )
+        self.assertEqual(
+            sum(summ["weak_root_breakdown"].values()),
+            summ["bottleneck_pareto"]["weak_root_bound"],
+        )
+        self.assertIn("`pre_cut_lag`", md)
+        self.assertIn("`separation_lag`", md)
+        self.assertIn("`missing_root_snapshot`", md)
+
+    def test_gap_decomposition_pure_primal_and_pure_dual(self) -> None:
+        # Pure primal lag (same dual=80, primal 160 vs 100 -> gaps 50% vs 20%, diff=+30pp)
+        s_p = self._mk("gp", "solver", primal=160.0, dual=80.0, gap_pct=50.0)
+        r_p = self._mk("gp", "highs", primal=100.0, dual=80.0, gap_pct=20.0)
+        dec_p = e2e_diff.decompose_gap_difference(s_p, r_p)
+        self.assertIsNotNone(dec_p)
+        assert dec_p is not None
+        self.assertAlmostEqual(dec_p[0], 30.0, places=6)
+        self.assertAlmostEqual(dec_p[1], 0.0, places=6)
+
+        # Pure dual lag (same primal=100, dual 50 vs 80 -> gaps 50% vs 20%, diff=+30pp)
+        s_d = self._mk("gd", "solver", primal=100.0, dual=50.0, gap_pct=50.0)
+        r_d = self._mk("gd", "highs", primal=100.0, dual=80.0, gap_pct=20.0)
+        dec_d = e2e_diff.decompose_gap_difference(s_d, r_d)
+        self.assertIsNotNone(dec_d)
+        assert dec_d is not None
+        self.assertAlmostEqual(dec_d[0], 0.0, places=6)
+        self.assertAlmostEqual(dec_d[1], 30.0, places=6)
+
+        # Missing primal returns None
+        s_none = self._mk("gn", "solver", primal=None, dual=50.0, gap_pct=None)
+        self.assertIsNone(e2e_diff.decompose_gap_difference(s_none, r_d))
 
 
 if __name__ == "__main__":
