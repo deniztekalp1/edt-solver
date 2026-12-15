@@ -100,6 +100,16 @@ impl<'a> PresolveState<'a> {
     }
 
     #[inline]
+    pub(super) fn fixed_val(&self, j: usize) -> f64 {
+        let v = f64::midpoint(self.lb[j], self.ub[j]);
+        if matches!(self.var_types[j], VarType::Binary | VarType::Integer) {
+            v.round()
+        } else {
+            v
+        }
+    }
+
+    #[inline]
     pub(super) fn is_eq_row(&self, i: usize, tol: f64) -> bool {
         self.active_rows[i]
             && self.row_lhs[i].is_finite()
@@ -523,15 +533,15 @@ pub(super) fn implied_var_bounds(
         }
     }
     if matches!(var_type, VarType::Binary | VarType::Integer) {
-        if nl.is_finite() && nl > cur_l + BOUND_TOL {
+        if nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + BOUND_TOL) {
             nl = (nl - INT_ROUND_TOL).ceil();
         }
-        if nu.is_finite() && nu < cur_u - BOUND_TOL {
+        if nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - BOUND_TOL) {
             nu = (nu + INT_ROUND_TOL).floor();
         }
     }
-    let imp_l = nl > cur_l + 1e-7 * (1.0 + cur_l.abs());
-    let imp_u = nu < cur_u - 1e-7 * (1.0 + cur_u.abs());
+    let imp_l = nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + 1e-7 * (1.0 + cur_l.abs()));
+    let imp_u = nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - 1e-7 * (1.0 + cur_u.abs()));
     if imp_l || imp_u {
         Some((
             if imp_l { nl } else { cur_l },

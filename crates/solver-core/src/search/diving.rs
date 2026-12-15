@@ -8,6 +8,13 @@ use crate::search::heuristics::{
 use crate::search::types::to_min_obj;
 use std::collections::VecDeque;
 
+#[inline]
+fn improved_bounds(nl: f64, nu: f64, cur_l: f64, cur_u: f64) -> (bool, bool) {
+    let imp_l = nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + 1e-7 * (1.0 + cur_l.abs()));
+    let imp_u = nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - 1e-7 * (1.0 + cur_u.abs()));
+    (imp_l, imp_u)
+}
+
 struct DivePropWork {
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
@@ -151,8 +158,7 @@ impl DivePropWork {
                     nu = (nu + 1e-7).floor();
                 }
             }
-            let imp_l = nl > lb[j] + 1e-7 * (1.0 + lb[j].abs());
-            let imp_u = nu < ub[j] - 1e-7 * (1.0 + ub[j].abs());
+            let (imp_l, imp_u) = improved_bounds(nl, nu, lb[j], ub[j]);
             if imp_l || imp_u {
                 let eff_l = if imp_l { nl } else { lb[j] };
                 let eff_u = if imp_u { nu } else { ub[j] };
