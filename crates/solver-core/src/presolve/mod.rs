@@ -12,6 +12,7 @@ mod aggregator;
 mod clique_vub;
 mod cliques;
 mod dom_cols;
+mod dom_rows;
 mod fbbt;
 mod gf2;
 mod parallel_cols;
@@ -165,7 +166,8 @@ struct RoundTrack {
     cur_nnz: usize,
     scale: usize,
     gf2_done: bool,
-    sparsify_done: bool,
+    sparsify_runs: u8,
+    last_sparsify_sig: Option<(usize, usize)>,
     probing_rounds: u8,
     probing_exhausted: bool,
     last_slow_sig: Option<StateSig>,
@@ -414,12 +416,16 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    if toggles.is_enabled(Component::Sparsify) && !track.sparsify_done && !budget.is_time_exceeded()
+    if toggles.is_enabled(Component::Sparsify)
+        && track.sparsify_runs < 2
+        && track.last_sparsify_sig != Some((st.stats.rows_removed, st.stats.vars_substituted))
+        && !budget.is_time_exceeded()
     {
-        track.sparsify_done = true;
+        track.sparsify_runs += 1;
         let r = timed_pass(st, "sparsify", &mut track.cur_nnz, |s| {
             run_sparsify(s, budget)
         });
+        track.last_sparsify_sig = Some((st.stats.rows_removed, st.stats.vars_substituted));
         if r != PassResult::Unchanged {
             return r;
         }
@@ -493,7 +499,8 @@ pub fn presolve_mip_with_options(
         cur_nnz: st.active_nnz(),
         scale: problem.num_rows() + problem.num_vars(),
         gf2_done: false,
-        sparsify_done: false,
+        sparsify_runs: 0,
+        last_sparsify_sig: None,
         probing_rounds: 0,
         probing_exhausted: false,
         last_slow_sig: None,
