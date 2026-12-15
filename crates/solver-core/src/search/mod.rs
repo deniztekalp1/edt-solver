@@ -14,6 +14,7 @@ pub mod diving;
 mod fbbt;
 pub mod feas_jump;
 pub mod heuristics;
+mod in_tree_heur;
 mod leaf;
 mod node;
 mod parallel;
@@ -116,6 +117,15 @@ struct TreeState {
     next_par_rins_nodes: u64,
     rounding_lp_iters: u64,
     rins_dive_lp_iters: u64,
+    in_tree_fj_calls: u32,
+    in_tree_fj_lp_iters: u64,
+    in_tree_fp_calls: u32,
+    in_tree_fp_lp_iters: u64,
+    in_tree_rens_calls: u32,
+    in_tree_dive_calls: u32,
+    in_tree_dive_lp_iters: u64,
+    in_tree_rins_zero_yield: u8,
+    last_rins_inc_obj: Option<f64>,
 }
 
 impl TreeState {
@@ -186,6 +196,15 @@ impl TreeState {
             next_par_rins_nodes: 256,
             rounding_lp_iters: 0,
             rins_dive_lp_iters: 0,
+            in_tree_fj_calls: 0,
+            in_tree_fj_lp_iters: 0,
+            in_tree_fp_calls: 0,
+            in_tree_fp_lp_iters: 0,
+            in_tree_rens_calls: 0,
+            in_tree_dive_calls: 0,
+            in_tree_dive_lp_iters: 0,
+            in_tree_rins_zero_yield: 0,
+            last_rins_inc_obj: None,
         };
         (state, root_primal, root_basis, root_obj)
     }
