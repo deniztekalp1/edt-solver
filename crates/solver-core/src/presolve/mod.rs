@@ -12,6 +12,7 @@ mod fbbt;
 mod gf2;
 mod parallel_cols;
 mod probing;
+mod row_enum;
 mod state;
 mod substitutions;
 
@@ -23,6 +24,7 @@ use crate::presolve::fbbt::{
 use crate::presolve::gf2::run_gf2_parity_presolve;
 use crate::presolve::parallel_cols::eliminate_parallel_cols;
 use crate::presolve::probing::run_binary_probing;
+use crate::presolve::row_enum::run_small_row_enumeration;
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::substitutions::{
     eliminate_singleton_eq_cols, substitute_implied_free_cols, substitute_two_var_equalities,
@@ -37,9 +39,10 @@ const FEAS_TOL: f64 = 1e-6;
 const INT_ROUND_TOL: f64 = 1e-7;
 const MAX_FINITE_BOUND: f64 = 1e14;
 const MAX_PRESOLVE_ROUNDS: usize = 16;
-const MAX_PROBE_VARS: usize = 256;
-const MAX_PROBE_ROW_POPS: usize = 80_000;
+const MAX_PROBE_VARS: usize = 1_024;
+const MAX_PROBE_ROW_POPS: usize = 200_000;
 const MAX_PROBING_CONFLICTS: usize = 4_000;
+const MAX_PROBING_ROUNDS: u8 = 3;
 
 /// Result status of presolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,7 +328,8 @@ pub fn presolve_mip_with_budget(
 struct RoundTrack {
     cur_nnz: usize,
     gf2_done: bool,
-    probing_done: bool,
+    probing_rounds: u8,
+    probing_exhausted: bool,
 }
 
 fn timed_pass(
@@ -416,6 +420,28 @@ fn run_presolve_round(
     {
         changed = true;
     }
+    if !changed {
+        return run_presolve_deep_passes(st, budget, toggles, track);
+    }
+    PassResult::Changed
+}
+
+fn run_presolve_deep_passes(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    toggles: &SolverToggles,
+    track: &mut RoundTrack,
+) -> PassResult {
+    let mut changed = false;
+    if toggles.is_enabled(Component::RowEnum) && !budget.is_time_exceeded() {
+        match timed_pass(st, "row_enum", &mut track.cur_nnz, |s| {
+            run_small_row_enumeration(s, budget)
+        }) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
     if toggles.is_enabled(Component::Gf2)
         && !changed
         && !track.gf2_done
@@ -430,16 +456,17 @@ fn run_presolve_round(
     }
     if toggles.is_enabled(Component::Probing)
         && !changed
-        && !track.probing_done
+        && !track.probing_exhausted
+        && track.probing_rounds < MAX_PROBING_ROUNDS
         && !budget.is_time_exceeded()
     {
-        track.probing_done = true;
+        track.probing_rounds += 1;
         match timed_pass(st, "probing", &mut track.cur_nnz, |s| {
             run_binary_probing(s, budget)
         }) {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+            PassResult::Unchanged => track.probing_exhausted = true,
         }
     }
     if changed {
@@ -464,7 +491,8 @@ pub fn presolve_mip_with_options(
     let mut track = RoundTrack {
         cur_nnz: st.active_nnz(),
         gf2_done: false,
-        probing_done: false,
+        probing_rounds: 0,
+        probing_exhausted: false,
     };
 
     for round in 0..MAX_PRESOLVE_ROUNDS {

@@ -685,7 +685,15 @@ mod tests {
             vec![le_row("r0", &[0, 1, 2], &[2.0, 2.0, 2.0], 3.0)],
         );
         let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0], 1e-6);
-        let pre = presolve_mip(&prob, Some(&dbg));
+        let mut no_lift = crate::toggles::SolverToggles::default();
+        no_lift.disable(crate::toggles::Component::RowEnum);
+        no_lift.disable(crate::toggles::Component::Probing);
+        let pre = crate::presolve::presolve_mip_with_options(
+            &prob,
+            Some(&dbg),
+            crate::budget::Budget::unbounded(),
+            &no_lift,
+        );
         let mut lp = LpProblem::from_mip(&pre.reduced, None, None);
         let sol0 = solve_lp(&lp, &LpConfig::default());
         assert_eq!(sol0.status, LpStatus::Optimal);
@@ -800,7 +808,15 @@ mod tests {
             vec![le_row("k0", &[0, 1, 2, 3], &[3.0, 3.0, 3.0, 3.0], 5.0)],
         );
         let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0], 1e-6);
-        let pre = presolve_mip(&prob, Some(&dbg));
+        let mut no_lift = crate::toggles::SolverToggles::default();
+        no_lift.disable(crate::toggles::Component::RowEnum);
+        no_lift.disable(crate::toggles::Component::Probing);
+        let pre = crate::presolve::presolve_mip_with_options(
+            &prob,
+            Some(&dbg),
+            crate::budget::Budget::unbounded(),
+            &no_lift,
+        );
         let lp = LpProblem::from_mip(&pre.reduced, None, None);
         let sol0 = solve_lp(&lp, &LpConfig::default());
         assert!((sol0.obj_value - (-5.0 / 3.0)).abs() < 1e-7);
