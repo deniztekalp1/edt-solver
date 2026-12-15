@@ -12,6 +12,8 @@ use crate::presolve::{BOUND_TOL, LinearSub, PostsolveOp};
 use crate::problem::VarType;
 
 const MAX_AGG_ROW_LEN: usize = 24;
+const MAX_DEG2_AGG_ROW_LEN: usize = 1_024;
+const MAX_DEG2_MERGED_LEN: usize = 2_048;
 const MAX_AGG_COL_DEG: usize = 16;
 const MAX_OTHER_ROW_LEN: usize = 256;
 
@@ -235,12 +237,12 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
             if a.abs() > 1e-13 && !st.substituted[j] && !st.is_fixed(j) {
                 unfixed += 1;
-                if unfixed > MAX_AGG_ROW_LEN {
+                if unfixed > MAX_DEG2_AGG_ROW_LEN {
                     break;
                 }
             }
         }
-        if (2..=MAX_AGG_ROW_LEN).contains(&unfixed) {
+        if (2..=MAX_DEG2_AGG_ROW_LEN).contains(&unfixed) {
             start_row = Some(i);
             break;
         }
@@ -289,7 +291,7 @@ fn select_implied_free_pivot(
             fixed_shift += a * st.fixed_val(j);
             continue;
         }
-        if unfixed_cols.len() >= MAX_AGG_ROW_LEN {
+        if unfixed_cols.len() >= MAX_DEG2_AGG_ROW_LEN {
             return None;
         }
         unfixed_cols.push(j);
@@ -299,67 +301,32 @@ fn select_implied_free_pivot(
     if unfixed_len < 2 || row_max_abs <= 1e-12 {
         return None;
     }
+    let wide_deg2_only = unfixed_len > MAX_AGG_ROW_LEN;
+    if wide_deg2_only
+        && !unfixed_cols.iter().any(|&c| {
+            col_rows[c]
+                .iter()
+                .filter(|&&r| st.active_rows[r])
+                .take(3)
+                .count()
+                == 2
+        })
+    {
+        return None;
+    }
 
     let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
     let mut best_cand: Option<(isize, f64, usize)> = None;
 
     for (pos, (&j, &a_j)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if st.substituted[j]
-            || st.is_fixed(j)
-            || a_j.abs() < 1e-6
-            || a_j.abs() < 1e-4 * row_max_abs
-            || (st.work_obj[j] / a_j).abs() > 1e6
-            || ((rhs_b - fixed_shift) / a_j).abs() > 1e12
-        {
-            continue;
-        }
-
-        let col_deg = col_rows[j]
-            .iter()
-            .filter(|&&r| st.active_rows[r])
-            .take(MAX_AGG_COL_DEG + 1)
-            .count();
-        if !(2..=MAX_AGG_COL_DEG).contains(&col_deg) {
-            continue;
-        }
-
-        let Some(net_fill) = exact_net_fill(st, i, j, &unfixed_cols, col_rows, col_deg) else {
+        let Some(net_fill) = eval_implied_free_cand(
+            st,
+            (i, pos, j),
+            (a_j, rhs_b, rhs_b - fixed_shift, row_max_abs),
+            (&unfixed_cols, wide_deg2_only, act, col_rows),
+        ) else {
             continue;
         };
-        let fill_limit = if col_deg <= 4 { 3 } else { 1 };
-        if net_fill > fill_limit {
-            continue;
-        }
-
-        let (mut lb_ok, mut ub_ok) = implied_bounds_from_eq(st, j, a_j, rhs_b, act);
-        if !lb_ok || !ub_ok {
-            check_other_rows_implied(st, i, j, &col_rows[j], &mut lb_ok, &mut ub_ok);
-        }
-        if !lb_ok || !ub_ok {
-            continue;
-        }
-
-        if st.var_types[j] != VarType::Continuous && !is_exact_int_row_pivot(st, i, pos, a_j, rhs_b)
-        {
-            continue;
-        }
-
-        let cond_ok = col_rows[j].iter().all(|&r2| {
-            if r2 == i || !st.active_rows[r2] {
-                return true;
-            }
-            st.row_cols[r2]
-                .iter()
-                .position(|&c| c == j)
-                .is_none_or(|p2| {
-                    let mult = st.row_vals[r2][p2] / a_j;
-                    mult.is_finite() && mult.abs() <= 1e4
-                })
-        });
-        if !cond_ok {
-            continue;
-        }
-
         let better =
             best_cand.is_none_or(|(bf, ba, _)| net_fill < bf || (net_fill == bf && a_j.abs() > ba));
         if better {
@@ -367,6 +334,85 @@ fn select_implied_free_pivot(
         }
     }
     best_cand.map(|(_, _, pos)| (pos, fixed_shift))
+}
+
+fn eval_implied_free_cand(
+    st: &PresolveState<'_>,
+    idx: (usize, usize, usize),
+    vals: (f64, f64, f64, f64),
+    ctx: (
+        &[usize],
+        bool,
+        crate::presolve::state::RowActivity,
+        &[Vec<usize>],
+    ),
+) -> Option<isize> {
+    let (i, pos, j) = idx;
+    let (a_j, rhs_b, rhs_eff, row_max_abs) = vals;
+    let (unfixed_cols, wide_deg2_only, act, col_rows) = ctx;
+    if st.substituted[j]
+        || st.is_fixed(j)
+        || a_j.abs() < 1e-6
+        || a_j.abs() < 1e-4 * row_max_abs
+        || (st.work_obj[j] / a_j).abs() > 1e6
+        || (rhs_eff / a_j).abs() > 1e12
+    {
+        return None;
+    }
+
+    let max_deg = if wide_deg2_only { 2 } else { MAX_AGG_COL_DEG };
+    let col_deg = col_rows[j]
+        .iter()
+        .filter(|&&r| st.active_rows[r])
+        .take(max_deg + 1)
+        .count();
+    if !(2..=max_deg).contains(&col_deg) {
+        return None;
+    }
+
+    let net_fill = if col_deg == 2 && wide_deg2_only {
+        let &other_r = col_rows[j].iter().find(|&&r| r != i && st.active_rows[r])?;
+        if st.row_cols[other_r].len() + unfixed_cols.len() > MAX_DEG2_MERGED_LEN {
+            return None;
+        }
+        -2
+    } else {
+        let nf = exact_net_fill(st, i, j, unfixed_cols, col_rows, col_deg)?;
+        let fill_limit = if col_deg <= 4 { 3 } else { 1 };
+        if nf > fill_limit {
+            return None;
+        }
+        nf
+    };
+
+    let (mut lb_ok, mut ub_ok) = implied_bounds_from_eq(st, j, a_j, rhs_b, act);
+    if !lb_ok || !ub_ok {
+        let max_other = if col_deg == 2 {
+            MAX_DEG2_AGG_ROW_LEN
+        } else {
+            MAX_OTHER_ROW_LEN
+        };
+        check_other_rows_implied(st, i, j, &col_rows[j], max_other, &mut lb_ok, &mut ub_ok);
+    }
+    if !lb_ok || !ub_ok {
+        return None;
+    }
+    if st.var_types[j] != VarType::Continuous && !is_exact_int_row_pivot(st, i, pos, a_j, rhs_b) {
+        return None;
+    }
+    let cond_ok = col_rows[j].iter().all(|&r2| {
+        if r2 == i || !st.active_rows[r2] {
+            return true;
+        }
+        st.row_cols[r2]
+            .iter()
+            .position(|&c| c == j)
+            .is_none_or(|p2| {
+                let mult = st.row_vals[r2][p2] / a_j;
+                mult.is_finite() && mult.abs() <= 1e4
+            })
+    });
+    cond_ok.then_some(net_fill)
 }
 
 fn exact_net_fill(
@@ -430,6 +476,7 @@ fn check_other_rows_implied(
     piv_row: usize,
     j: usize,
     inc_rows: &[usize],
+    max_other_len: usize,
     lb_ok: &mut bool,
     ub_ok: &mut bool,
 ) {
@@ -437,7 +484,7 @@ fn check_other_rows_implied(
         if *lb_ok && *ub_ok {
             break;
         }
-        if r == piv_row || !st.active_rows[r] || st.row_cols[r].len() > MAX_OTHER_ROW_LEN {
+        if r == piv_row || !st.active_rows[r] || st.row_cols[r].len() > max_other_len {
             continue;
         }
         let Some(p) = st.row_cols[r].iter().position(|&c| c == j) else {
@@ -731,5 +778,69 @@ mod tests {
         assert!(pre.stats.vars_substituted >= 1);
         let out = solve_mip(&prob, &SolveConfig::default());
         assert!((out.stats.primal_bound.unwrap_or(f64::NAN) - (-8.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wide_degree_two_implied_free_equality_aggregates_soundly() {
+        // y == sum_{k=0..30} x_k (32-term equality > MAX_AGG_ROW_LEN=24!),
+        // y in [0, 100] (implied free since 0 <= sum x_k <= 30), and y <= 10.
+        let mut vars = vec![Variable {
+            name: "y".into(),
+            var_type: VarType::Continuous,
+            lb: 0.0,
+            ub: 100.0,
+            obj: -1.0,
+        }];
+        let mut eq_cols = vec![ColIdx(0)];
+        let mut eq_vals = vec![-1.0];
+        for k in 0..30u32 {
+            vars.push(Variable {
+                name: format!("x{k}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -0.5,
+            });
+            eq_cols.push(ColIdx(k + 1));
+            eq_vals.push(1.0);
+        }
+        let prob = MipProblem::new(
+            "wide_deg2".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            vec![
+                ConstraintRow {
+                    name: "def_y".into(),
+                    sense: RowSense::Eq,
+                    lhs: 0.0,
+                    rhs: 0.0,
+                    cols: eq_cols,
+                    vals: eq_vals,
+                },
+                ConstraintRow {
+                    name: "cap_y".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 10.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        let mut dbg_sol = vec![0.0; 31];
+        dbg_sol[0] = 10.0;
+        for v in dbg_sol.iter_mut().skip(2).take(10) {
+            *v = 1.0;
+        }
+        let dbg = DebugSolution::new(dbg_sol, 1e-6);
+        let pre = presolve_mip(&prob, Some(&dbg));
+        assert!(
+            pre.stats.vars_substituted >= 1,
+            "wide degree-2 implied-free y must be substituted"
+        );
+        let out = solve_mip(&prob, &SolveConfig::default());
+        assert!((out.stats.primal_bound.unwrap_or(f64::NAN) - (-15.0)).abs() < 1e-6);
     }
 }

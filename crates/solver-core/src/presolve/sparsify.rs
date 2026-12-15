@@ -8,7 +8,8 @@ use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::{BOUND_TOL, INT_ROUND_TOL};
 use crate::problem::VarType;
 
-const MAX_SPARSIFY_EQ_LEN: usize = 64;
+const MAX_SPARSIFY_EQ_LEN: usize = 128;
+const MAX_SPARSIFY_TARGET_LEN: usize = 4_096;
 const MAX_SPARSIFY_COL_DEG: usize = 512;
 const MAX_SPARSIFY_WORK: usize = 2_500_000;
 const MAX_GCD_ROW_LEN: usize = 64;
@@ -84,7 +85,7 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
                 }
                 target_mark[target_r] = t_stamp;
                 let target_len = st.row_cols[target_r].len();
-                if target_len < eq_len.saturating_sub(2) || target_len > 2_048 {
+                if target_len < eq_len.saturating_sub(2) || target_len > MAX_SPARSIFY_TARGET_LEN {
                     continue;
                 }
                 work += target_len + eq_len;
