@@ -14,8 +14,8 @@ use crate::budget::{Budget, Timer};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
-    add_directed, clamp_row_dual, compute_unscaled_rc_and_safe_dual, default_nonbasic_status,
-    term_bound_down,
+    clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
+    default_nonbasic_status, try_shifted_safe_dual,
 };
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
@@ -2177,10 +2177,11 @@ impl DualSimplexSolver {
     }
 
     fn unscaled_duals_and_safe_bound(
-        &self,
-        active_obj: &[f64],
+        &mut self,
+        obj_override: Option<&[f64]>,
         want_safe_bound: bool,
     ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
+        let active_obj = obj_override.unwrap_or(&self.orig_obj);
         let row_duals: Vec<f64> = (0..self.num_rows)
             .map(|i| {
                 clamp_row_dual(
@@ -2201,18 +2202,25 @@ impl DualSimplexSolver {
             col_rows: &self.orig_col_rows,
             col_vals: &self.orig_col_vals,
         };
-        let (rc, safe) = compute_unscaled_rc_and_safe_dual(&safe_in, &row_duals, want_safe_bound);
+        let (rc, mut safe) =
+            compute_unscaled_rc_and_safe_dual(&safe_in, &row_duals, want_safe_bound);
+        if want_safe_bound && safe.is_none() {
+            let scales = (&self.scaling.col_scale[..], &self.scaling.row_scale[..]);
+            let factor = &mut self.factor;
+            safe =
+                try_shifted_safe_dual(&safe_in, &row_duals, &rc, &self.basic_vars, scales, |dy| {
+                    factor.btran_dense(dy);
+                });
+        }
         (row_duals, rc, safe)
     }
 
-    fn compute_current_safe_min_dual(&self, obj_override: Option<&[f64]>) -> Option<f64> {
-        self.unscaled_duals_and_safe_bound(obj_override.unwrap_or(&self.orig_obj), true)
-            .2
+    fn compute_current_safe_min_dual(&mut self, obj_override: Option<&[f64]>) -> Option<f64> {
+        self.unscaled_duals_and_safe_bound(obj_override, true).2
     }
 
-    fn build_solution(&self, status: LpStatus, obj_override: Option<&[f64]>) -> LpSolution {
+    fn build_solution(&mut self, status: LpStatus, obj_override: Option<&[f64]>) -> LpSolution {
         let n = self.num_cols;
-        let active_obj = obj_override.unwrap_or(&self.orig_obj);
         let mut primal = vec![0.0_f64; n];
         for j in 0..n {
             let scaled_x = match self.var_status[j] {
@@ -2235,7 +2243,8 @@ impl DualSimplexSolver {
                 | LpStatus::TimeLimit
         );
         let (row_duals, reduced_costs, min_safe_dual) =
-            self.unscaled_duals_and_safe_bound(active_obj, want_safe);
+            self.unscaled_duals_and_safe_bound(obj_override, want_safe);
+        let active_obj = obj_override.unwrap_or(&self.orig_obj);
         let min_primal_obj = match status {
             LpStatus::Optimal => {
                 self.min_obj_offset + (0..n).map(|j| active_obj[j] * primal[j]).sum::<f64>()
@@ -2264,24 +2273,6 @@ impl DualSimplexSolver {
             telemetry: self.solve_telemetry,
         }
     }
-}
-
-/// Computes an exact Neumaier-Shcherbina safe dual lower bound (in minimization canonical form).
-fn compute_safe_dual_bound(
-    min_obj_offset: f64,
-    col_bounds: (&[f64], &[f64]),
-    row_bounds: (&[f64], &[f64]),
-    row_duals: &[f64],
-    reduced_costs: &[f64],
-) -> Option<f64> {
-    let mut b = min_obj_offset.is_finite().then_some(min_obj_offset)?;
-    for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {
-        b = add_directed(b, term_bound_down(c, l, u)?, false);
-    }
-    for ((&y, &l), &u) in row_duals.iter().zip(row_bounds.0).zip(row_bounds.1) {
-        b = add_directed(b, term_bound_down(y, l, u)?, false);
-    }
-    b.is_finite().then_some(b)
 }
 
 fn scale_bound(b: f64, factor: f64) -> f64 {
@@ -2916,6 +2907,68 @@ mod tests {
                 + tel.refactor_certificate,
             tel.refactorizations,
             "refactorization cause counters must partition total refactorizations"
+        );
+    }
+
+    #[test]
+    fn shifted_safe_dual_recovers_finite_bound_with_unbounded_basic_var() {
+        // Basic variable y >= 0 (ub = +inf) with non-power-of-two coefficients so BTRAN yields
+        // tiny floating-point cancellation on y's reduced cost: shifted dual must certify a valid
+        // finite lower bound <= exact optimum without relaxing Neumaier-Shcherbina soundness.
+        let prob = MipProblem::new(
+            "unbd_basic_safe_dual".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: 3.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 7.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 3.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 11.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![7.0, 1.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        // Exact optimum at intersection: x + 3y = 7, 7x + y = 11 -> x = 1.3, y = 1.9, obj = 7.0.
+        let Some(db) = sol.safe_dual_bound.map(ExactLpDual::value) else {
+            assert!(
+                sol.safe_dual_bound.is_some(),
+                "must recover finite safe dual bound with unbounded basic variable"
+            );
+            return;
+        };
+        assert!(
+            (7.0 - 1e-5..=7.0 + 1e-12).contains(&db),
+            "expected valid safe dual bound near 7.0, got {db}"
         );
     }
 }
