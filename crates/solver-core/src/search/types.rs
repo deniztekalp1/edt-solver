@@ -1,0 +1,393 @@
+//! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
+
+use crate::budget::Budget;
+use crate::index::NodeId;
+use crate::lp::{Basis, LpProblem};
+use crate::paranoia::DebugSolution;
+use crate::presolve::PresolveMap;
+use crate::problem::{MipProblem, ObjSense, VarType};
+use crate::search::heuristics::verify_original_solution;
+use crate::search::{ABS_GAP_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT};
+use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
+use crate::toggles::SolverToggles;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+
+/// Problem views handed to [`crate::search::run_branch_and_bound`].
+#[derive(Debug, Clone, Copy)]
+pub struct SearchProblem<'a> {
+    pub orig: &'a MipProblem,
+    pub reduced: &'a MipProblem,
+    pub map: &'a PresolveMap,
+    pub initial_conflicts: &'a [(usize, bool, usize, bool)],
+}
+
+/// Configuration options for the B&B search stage.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SearchConfig {
+    pub time_limit_s: f64,
+    pub seed: u64,
+    /// Number of worker threads (`1` = sequential zero-overhead path, `>1` = deterministic batch-parallel).
+    pub threads: usize,
+    pub verbose: bool,
+    pub enable_strong_branching: bool,
+    pub enable_heuristics: bool,
+    /// Optional node cap (used by node-capped Sub-MIP heuristics such as RINS).
+    pub max_nodes: Option<u64>,
+    /// Whether heavy root/periodic heuristics (Sub-MIP RINS, RENS, FJ, 1-opt polish) are enabled.
+    pub allow_submip: bool,
+    /// Per-component ablation toggles.
+    pub toggles: SolverToggles,
+}
+
+/// Output produced by the B&B engine (in original problem space).
+#[derive(Debug, Clone)]
+pub struct SearchOutput {
+    pub status: SolveStatus,
+    pub primal_bound: Option<f64>,
+    pub dual_bound: Option<f64>,
+    pub solution: Option<Vec<f64>>,
+    pub nodes: u64,
+    pub lp_iters: u64,
+    pub cuts_applied: u64,
+    pub root_lp_s: f64,
+    pub cuts_s: f64,
+    pub heuristics_s: f64,
+    pub search_s: f64,
+    pub trace: Vec<TraceEvent>,
+    pub telemetry: SubsystemTelemetry,
+}
+
+/// Optional callback hook invoked after root LP to add valid cutting planes.
+pub type CutHook<'a> = &'a mut dyn FnMut(
+    &MipProblem,
+    &PresolveMap,
+    &mut LpProblem,
+    &mut Basis,
+    &[f64],
+    Option<&DebugSolution>,
+    &mut u64,
+    &mut SubsystemTelemetry,
+) -> usize;
+
+/// Single bound tightening applied on the path from root to a B&B node.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BoundChange {
+    pub(super) col: u32,
+    pub(super) is_lower: bool,
+    pub(super) bound: f64,
+    pub(super) from_rc_fix: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BranchDir {
+    Down,
+    Up,
+}
+
+/// Open node stored in the best-first priority queue.
+#[derive(Debug, Clone)]
+pub(super) struct SearchNode {
+    pub(super) id: NodeId,
+    pub(super) depth: u32,
+    /// Provably valid lower bound in minimization canonical form.
+    pub(super) dual_bound: f64,
+    /// Path of bound changes from the root bounds.
+    pub(super) bound_changes: Vec<BoundChange>,
+    /// Parent's optimal basis for warm-starting Dual Simplex.
+    pub(super) basis: Option<Arc<Basis>>,
+    /// Branching metadata for pseudocost updates.
+    pub(super) branched_var: Option<usize>,
+    pub(super) branch_dir: BranchDir,
+    pub(super) parent_lp_obj: f64,
+    pub(super) parent_frac: f64,
+}
+
+impl PartialEq for SearchNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for SearchNode {}
+
+impl PartialOrd for SearchNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SearchNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .dual_bound
+            .total_cmp(&self.dual_bound)
+            .then_with(|| self.depth.cmp(&other.depth))
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+/// Pseudocost tracker for integer variables.
+#[derive(Debug, Clone)]
+pub(super) struct Pseudocosts {
+    down_sum: Vec<f64>,
+    down_cnt: Vec<u32>,
+    up_sum: Vec<f64>,
+    up_cnt: Vec<u32>,
+    global_down_sum: f64,
+    global_down_cnt: u64,
+    global_up_sum: f64,
+    global_up_cnt: u64,
+}
+
+impl Pseudocosts {
+    pub(super) fn new(num_cols: usize) -> Self {
+        Self {
+            down_sum: vec![0.0; num_cols],
+            down_cnt: vec![0; num_cols],
+            up_sum: vec![0.0; num_cols],
+            up_cnt: vec![0; num_cols],
+            global_down_sum: 0.0,
+            global_down_cnt: 0,
+            global_up_sum: 0.0,
+            global_up_cnt: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self, col: usize, dir: BranchDir, gain: f64, frac: f64) {
+        let unit_gain = (gain.max(0.0) / frac.max(1e-4)).min(1e9);
+        match dir {
+            BranchDir::Down => {
+                self.down_sum[col] += unit_gain;
+                self.down_cnt[col] = self.down_cnt[col].saturating_add(1);
+                self.global_down_sum += unit_gain;
+                self.global_down_cnt += 1;
+            }
+            BranchDir::Up => {
+                self.up_sum[col] += unit_gain;
+                self.up_cnt[col] = self.up_cnt[col].saturating_add(1);
+                self.global_up_sum += unit_gain;
+                self.global_up_cnt += 1;
+            }
+        }
+    }
+
+    pub(super) fn avg_down(&self, col: usize) -> f64 {
+        if self.down_cnt[col] > 0 {
+            self.down_sum[col] / f64::from(self.down_cnt[col])
+        } else if self.global_down_cnt > 0 {
+            self.global_down_sum / (self.global_down_cnt as f64)
+        } else {
+            1.0
+        }
+    }
+
+    pub(super) fn avg_up(&self, col: usize) -> f64 {
+        if self.up_cnt[col] > 0 {
+            self.up_sum[col] / f64::from(self.up_cnt[col])
+        } else if self.global_up_cnt > 0 {
+            self.global_up_sum / (self.global_up_cnt as f64)
+        } else {
+            1.0
+        }
+    }
+
+    pub(super) fn is_unreliable(&self, col: usize) -> bool {
+        self.down_cnt[col] < STRONG_BRANCH_RELIABLE_CNT
+            || self.up_cnt[col] < STRONG_BRANCH_RELIABLE_CNT
+    }
+
+    pub(super) fn product_score(&self, col: usize, frac_down: f64) -> f64 {
+        let frac_up = 1.0 - frac_down;
+        let d_down = (self.avg_down(col) * frac_down).max(1e-6);
+        let d_up = (self.avg_up(col) * frac_up).max(1e-6);
+        d_down * d_up
+    }
+}
+
+#[derive(Default)]
+pub(super) struct IncumbentTracker {
+    pub(super) min_obj: Option<f64>,
+    pub(super) orig_obj: Option<f64>,
+    pub(super) orig_sol: Option<Vec<f64>>,
+}
+
+impl IncumbentTracker {
+    pub(super) fn try_accept(
+        &mut self,
+        orig_problem: &MipProblem,
+        orig_vals: Vec<f64>,
+        node_id: NodeId,
+        budget: Budget,
+        trace: &mut Vec<TraceEvent>,
+    ) -> bool {
+        let Some(orig_obj) = verify_original_solution(orig_problem, &orig_vals) else {
+            return false;
+        };
+        let min_obj = to_min_obj(orig_problem.obj_sense, orig_obj);
+        let improved = self.min_obj.is_none_or(|best| min_obj < best - 1e-9);
+        if improved {
+            self.min_obj = Some(min_obj);
+            self.orig_obj = Some(orig_obj);
+            self.orig_sol = Some(orig_vals);
+            trace.push(TraceEvent::Incumbent {
+                node: node_id,
+                primal_bound: orig_obj,
+                elapsed_s: budget.elapsed_secs(),
+            });
+            return true;
+        }
+        false
+    }
+}
+
+pub(super) struct BranchParentMeta<'a> {
+    pub(super) bvar: usize,
+    pub(super) x_val: f64,
+    pub(super) depth: u32,
+    pub(super) dual_bound: f64,
+    pub(super) parent_lp_obj: f64,
+    pub(super) basis: &'a Arc<Basis>,
+}
+
+/// Builds `(left_down, right_up)` child nodes for branching on `meta.bvar`.
+pub(super) fn make_branch_children(
+    meta: &BranchParentMeta<'_>,
+    base_changes: Vec<BoundChange>,
+    next_node_id: &mut u64,
+) -> (SearchNode, SearchNode) {
+    let fl = meta.x_val.floor();
+    let cl = meta.x_val.ceil();
+    let frac_down = (meta.x_val - fl).max(1e-6);
+    let frac_up = (cl - meta.x_val).max(1e-6);
+
+    let mut left_changes = base_changes.clone();
+    left_changes.push(BoundChange {
+        col: meta.bvar as u32,
+        is_lower: false,
+        bound: fl,
+        from_rc_fix: false,
+    });
+    let left = SearchNode {
+        id: NodeId(*next_node_id),
+        depth: meta.depth + 1,
+        dual_bound: meta.dual_bound,
+        bound_changes: left_changes,
+        basis: Some(Arc::clone(meta.basis)),
+        branched_var: Some(meta.bvar),
+        branch_dir: BranchDir::Down,
+        parent_lp_obj: meta.parent_lp_obj,
+        parent_frac: frac_down,
+    };
+    *next_node_id += 1;
+
+    let mut right_changes = base_changes;
+    right_changes.push(BoundChange {
+        col: meta.bvar as u32,
+        is_lower: true,
+        bound: cl,
+        from_rc_fix: false,
+    });
+    let right = SearchNode {
+        id: NodeId(*next_node_id),
+        depth: meta.depth + 1,
+        dual_bound: meta.dual_bound,
+        bound_changes: right_changes,
+        basis: Some(Arc::clone(meta.basis)),
+        branched_var: Some(meta.bvar),
+        branch_dir: BranchDir::Up,
+        parent_lp_obj: meta.parent_lp_obj,
+        parent_frac: frac_up,
+    };
+    *next_node_id += 1;
+    (left, right)
+}
+
+pub(super) fn push_children(
+    meta: &BranchParentMeta<'_>,
+    base_changes: &[BoundChange],
+    next_node_id: &mut u64,
+    open_nodes: &mut BinaryHeap<SearchNode>,
+) {
+    let (left, right) = make_branch_children(meta, base_changes.to_vec(), next_node_id);
+    open_nodes.push(left);
+    open_nodes.push(right);
+}
+
+pub(super) fn compute_var_locks(lp: &LpProblem) -> (Vec<u32>, Vec<u32>) {
+    let mut down = vec![0u32; lp.num_cols];
+    let mut up = vec![0u32; lp.num_cols];
+    for i in 0..lp.num_rows {
+        let has_lhs = lp.row_lhs[i].is_finite();
+        let has_rhs = lp.row_rhs[i].is_finite();
+        for pos in lp.row_starts[i]..lp.row_starts[i + 1] {
+            let j = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            if a > 1e-12 {
+                if has_rhs {
+                    up[j] += 1;
+                }
+                if has_lhs {
+                    down[j] += 1;
+                }
+            } else if a < -1e-12 {
+                if has_rhs {
+                    down[j] += 1;
+                }
+                if has_lhs {
+                    up[j] += 1;
+                }
+            }
+        }
+    }
+    (down, up)
+}
+
+pub(super) fn is_integer_feasible(primal: &[f64], int_vars: &[usize]) -> bool {
+    int_vars
+        .iter()
+        .all(|&j| (primal[j] - primal[j].round()).abs() <= INT_TOL)
+}
+
+pub(super) const fn to_min_obj(sense: ObjSense, orig_obj: f64) -> f64 {
+    match sense {
+        ObjSense::Minimize => orig_obj,
+        ObjSense::Maximize => -orig_obj,
+    }
+}
+
+/// Returns `true` iff every feasible integer solution is guaranteed to have an integer objective value.
+pub(super) fn is_objective_integral(problem: &MipProblem) -> bool {
+    if (problem.obj_offset - problem.obj_offset.round()).abs() > 1e-9 {
+        return false;
+    }
+    for var in &problem.vars {
+        if var.obj.abs() <= 1e-12 {
+            continue;
+        }
+        if !matches!(var.var_type, VarType::Binary | VarType::Integer) {
+            return false;
+        }
+        if (var.obj - var.obj.round()).abs() > 1e-9 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Safely rounds up a minimization lower bound when the objective is provably integral.
+pub(super) fn round_min_dual(min_dual: f64, obj_is_integral: bool) -> f64 {
+    if obj_is_integral && min_dual.is_finite() && min_dual.abs() < 1e14 {
+        (min_dual - 1e-5).ceil()
+    } else {
+        min_dual
+    }
+}
+
+pub(super) fn gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
+    let diff = inc_min_obj - dual_min_bound;
+    let tol = ABS_GAP_TOL.max(REL_GAP_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
+    diff <= tol
+}

@@ -1,0 +1,347 @@
+//! Root reduced-cost fixing loop, post-fixing re-cuts, and true root restarts with re-presolve.
+
+use crate::budget::Timer;
+use crate::index::NodeId;
+use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
+use crate::presolve::{PresolveStatus, presolve_mip_with_options};
+use crate::search::MAX_ROOT_RESTARTS;
+use crate::search::diving::try_rins_dive;
+use crate::search::fbbt::FbbtWork;
+use crate::search::heuristics::{HeurCtx, polish_reduced_solution};
+use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
+use crate::search::telemetry::run_timed_heuristic;
+use crate::search::types::{
+    CutHook, SearchOutput, gap_closed, is_integer_feasible, round_min_dual,
+};
+use crate::stats::SolveStatus;
+use crate::toggles::Component;
+
+pub(super) enum RestartAction {
+    Restart,
+    Proceed,
+    Finished(Box<SearchOutput>),
+}
+
+pub(super) fn run_root_rc_fix_loop(
+    env: &RootEnv<'_>,
+    st: &mut RootState,
+    iter: &mut RootIterData,
+    fbbt: &mut FbbtWork,
+    restart_idx: u32,
+    cut_hook: &mut Option<CutHook<'_>>,
+) -> Result<usize, Box<SearchOutput>> {
+    let mut total_rc_fixed = 0usize;
+    for rc_pass in 0..5u32 {
+        let Some(best_min) = st.inc.min_obj else {
+            break;
+        };
+        let rem_total = env.budget.remaining_secs();
+        if gap_closed(best_min, st.root_min_dual)
+            || rem_total <= 0.25
+            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+            || iter.root_sol.status != LpStatus::Optimal
+        {
+            break;
+        }
+        let Some(exact_dual) = iter.root_sol.safe_dual_bound else {
+            break;
+        };
+
+        let rc_in = RcFixInput {
+            reduced: &st.reduced,
+            reduced_costs: &iter.root_sol.reduced_costs,
+            basis: &iter.root_sol.basis,
+            exact_dual,
+            orig_sense: env.orig_problem.obj_sense,
+            inc_min_obj: best_min,
+        };
+        let fixed = apply_root_reduced_cost_fixing(&rc_in, &st.map, &mut iter.lp, env.debug_sol);
+        if fixed == 0 {
+            break;
+        }
+        total_rc_fixed += fixed;
+
+        let mut prop_lb = iter.lp.col_lb.clone();
+        let mut prop_ub = iter.lp.col_ub.clone();
+        if !fbbt.propagate_all(&st.reduced, &iter.lp, &mut prop_lb, &mut prop_ub) {
+            return Err(Box::new(st.metrics.clone().finish(
+                SolveStatus::Optimal,
+                st.inc.orig_obj,
+                st.inc.orig_obj,
+                st.inc.orig_sol.take(),
+                1,
+                std::mem::take(&mut st.trace),
+            )));
+        }
+        iter.lp.col_lb = prop_lb;
+        iter.lp.col_ub = prop_ub;
+
+        if !resolve_rc_lp_step(env, st, iter, rc_pass, best_min, rem_total)? {
+            break;
+        }
+
+        if restart_idx < MAX_ROOT_RESTARTS
+            && total_rc_fixed >= 16
+            && total_rc_fixed * 10 >= st.reduced.num_vars()
+        {
+            break;
+        }
+        if fixed >= 8
+            && let Some(early) =
+                run_rc_recut_and_rins(env, st, iter, fbbt, (rc_pass, best_min), cut_hook)
+        {
+            return Err(early);
+        }
+        if st
+            .inc
+            .min_obj
+            .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
+        {
+            return Err(Box::new(st.metrics.clone().finish(
+                SolveStatus::Optimal,
+                st.inc.orig_obj,
+                st.inc.orig_obj,
+                st.inc.orig_sol.take(),
+                1,
+                std::mem::take(&mut st.trace),
+            )));
+        }
+    }
+    Ok(total_rc_fixed)
+}
+
+fn resolve_rc_lp_step(
+    env: &RootEnv<'_>,
+    st: &mut RootState,
+    iter: &mut RootIterData,
+    rc_pass: u32,
+    best_min: f64,
+    rem_total: f64,
+) -> Result<bool, Box<SearchOutput>> {
+    let lp_cfg = LpConfig {
+        max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
+        time_limit_s: env.budget.lp_time_limit_s((rem_total * 0.2).min(0.4)),
+        seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 10),
+        ..LpConfig::default()
+    };
+    let next_sol = iter.lp_solver.solve_with_bounds(
+        &iter.lp.col_lb,
+        &iter.lp.col_ub,
+        Some(&iter.root_sol.basis),
+        &lp_cfg,
+    );
+    st.metrics.lp_iters += next_sol.iters;
+    match next_sol.status {
+        LpStatus::Infeasible => Err(Box::new(st.metrics.clone().finish(
+            SolveStatus::Optimal,
+            st.inc.orig_obj,
+            st.inc.orig_obj,
+            st.inc.orig_sol.take(),
+            1,
+            std::mem::take(&mut st.trace),
+        ))),
+        LpStatus::Optimal => {
+            iter.root_sol = next_sol;
+            if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
+                let mut polished = iter.root_sol.primal.clone();
+                polish_reduced_solution(&st.reduced, &mut polished);
+                let orig_vals = st.map.unmap_solution(&polished);
+                st.inc.try_accept(
+                    env.orig_problem,
+                    orig_vals,
+                    NodeId(0),
+                    env.budget,
+                    &mut st.trace,
+                );
+            }
+            if let Some(db) = iter.root_sol.safe_dual_bound {
+                let clamped = round_min_dual(
+                    db.to_min(env.orig_problem.obj_sense).value(),
+                    env.obj_is_integral,
+                )
+                .min(best_min);
+                st.root_min_dual = st.root_min_dual.max(clamped);
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn run_rc_recut_and_rins(
+    env: &RootEnv<'_>,
+    st: &mut RootState,
+    iter: &mut RootIterData,
+    fbbt: &mut FbbtWork,
+    pass_info: (u32, f64),
+    cut_hook: &mut Option<CutHook<'_>>,
+) -> Option<Box<SearchOutput>> {
+    let (rc_pass, best_min) = pass_info;
+    if let Some(hook) = cut_hook.as_mut() {
+        let c_t0 = Timer::start();
+        let added = hook(
+            &st.reduced,
+            &st.map,
+            &mut iter.lp,
+            &mut iter.root_sol.basis,
+            &iter.root_sol.primal,
+            env.debug_sol,
+            &mut st.metrics.lp_iters,
+            &mut st.metrics.telemetry,
+        );
+        st.metrics.cuts_s += c_t0.elapsed_s();
+        st.metrics.cuts_applied += added as u64;
+        if added > 0 {
+            iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+            fbbt.resize(iter.lp.num_rows);
+            let rem2 = env.budget.remaining_secs();
+            let cfg2 = LpConfig {
+                max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
+                time_limit_s: env.budget.lp_time_limit_s((rem2 * 0.2).min(0.4)),
+                seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 50),
+                ..LpConfig::default()
+            };
+            let after_c = iter.lp_solver.solve_with_bounds(
+                &iter.lp.col_lb,
+                &iter.lp.col_ub,
+                Some(&iter.root_sol.basis),
+                &cfg2,
+            );
+            st.metrics.lp_iters += after_c.iters;
+            if after_c.status == LpStatus::Infeasible {
+                return Some(Box::new(st.metrics.clone().finish(
+                    SolveStatus::Optimal,
+                    st.inc.orig_obj,
+                    st.inc.orig_obj,
+                    st.inc.orig_sol.take(),
+                    1,
+                    std::mem::take(&mut st.trace),
+                )));
+            }
+            if after_c.status == LpStatus::Optimal {
+                iter.root_sol = after_c;
+                if let Some(db) = iter.root_sol.safe_dual_bound {
+                    let clamped = round_min_dual(
+                        db.to_min(env.orig_problem.obj_sense).value(),
+                        env.obj_is_integral,
+                    )
+                    .min(best_min);
+                    st.root_min_dual = st.root_min_dual.max(clamped);
+                }
+            }
+        }
+    }
+
+    if env.config.enable_heuristics
+        && let Some(inc_sol) = st.inc.orig_sol.clone()
+    {
+        let rem3 = env.budget.remaining_secs();
+        if rem3 > 0.15 && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+            run_timed_heuristic(
+                Component::RinsDive,
+                env.config.toggles.is_enabled(Component::RinsDive),
+                &mut st.metrics,
+                |iters| {
+                    let rctx = HeurCtx {
+                        orig_problem: env.orig_problem,
+                        reduced: &st.reduced,
+                        map: &st.map,
+                        lp: &iter.lp,
+                        cur_lb: &iter.lp.col_lb,
+                        cur_ub: &iter.lp.col_ub,
+                        lp_primal: &iter.root_sol.primal,
+                        basis: &iter.root_sol.basis,
+                        down_locks: &iter.down_locks,
+                        up_locks: &iter.up_locks,
+                        budget: env.budget.sub_budget((rem3 * 0.08).min(0.2)),
+                        seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 200),
+                    };
+                    try_rins_dive(&rctx, &mut iter.lp_solver, &inc_sol, iters)
+                },
+                |sol| {
+                    st.inc
+                        .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                },
+            );
+        }
+    }
+    None
+}
+
+pub(super) fn try_root_restart(
+    env: &RootEnv<'_>,
+    st: &mut RootState,
+    lp: &LpProblem,
+    total_rc_fixed: usize,
+    restart_idx: u32,
+) -> RestartAction {
+    if !env.config.allow_submip
+        || restart_idx >= MAX_ROOT_RESTARTS
+        || total_rc_fixed < 16
+        || total_rc_fixed * 10 < st.reduced.num_vars()
+        || env.budget.remaining_secs() <= 0.25
+        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+    {
+        return RestartAction::Proceed;
+    }
+    let Some(best_min) = st.inc.min_obj else {
+        return RestartAction::Proceed;
+    };
+    if gap_closed(best_min, st.root_min_dual) {
+        return RestartAction::Proceed;
+    }
+
+    let mut tightened = st.reduced.clone();
+    for j in 0..tightened.num_vars() {
+        tightened.vars[j].lb = lp.col_lb[j];
+        tightened.vars[j].ub = lp.col_ub[j];
+    }
+    let sub_dbg = env.debug_sol.map(|d| d.project(&st.map.reduced_to_orig));
+    let re_pre = presolve_mip_with_options(
+        &tightened,
+        sub_dbg.as_ref(),
+        env.budget,
+        &env.config.toggles,
+    );
+    match re_pre.status {
+        PresolveStatus::Infeasible => RestartAction::Finished(Box::new(st.metrics.clone().finish(
+            SolveStatus::Optimal,
+            st.inc.orig_obj,
+            st.inc.orig_obj,
+            st.inc.orig_sol.take(),
+            1,
+            std::mem::take(&mut st.trace),
+        ))),
+        PresolveStatus::Solved => {
+            if let Some(sub_sol) = re_pre.fixed_solution {
+                let orig_vals = st.map.unmap_solution(&sub_sol);
+                st.inc.try_accept(
+                    env.orig_problem,
+                    orig_vals,
+                    NodeId(0),
+                    env.budget,
+                    &mut st.trace,
+                );
+            }
+            RestartAction::Finished(Box::new(st.metrics.clone().finish(
+                SolveStatus::Optimal,
+                st.inc.orig_obj,
+                st.inc.orig_obj,
+                st.inc.orig_sol.take(),
+                1,
+                std::mem::take(&mut st.trace),
+            )))
+        }
+        PresolveStatus::Reduced => {
+            if re_pre.reduced.num_vars() < st.reduced.num_vars() {
+                st.map = st.map.compose(&re_pre.map);
+                st.reduced = re_pre.reduced;
+                st.init_conflicts = re_pre.binary_conflicts;
+                RestartAction::Restart
+            } else {
+                RestartAction::Proceed
+            }
+        }
+    }
+}

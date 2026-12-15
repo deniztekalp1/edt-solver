@@ -27,14 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 
 ALL_PRESOLVE = ["two_var_sub", "singleton_col", "implied_free", "gf2", "probing"]
-ALL_CUTS = ["cmir", "flow_cover", "clique", "knapsack_cover", "zero_half", "gmi"]
+ALL_CUTS = ["cmir", "flow_cover", "knapsack_cover", "zero_half", "gmi"]
 ALL_HEURISTICS = [
     "rounding",
     "diving",
     "feas_jump",
-    "feas_pump",
     "rens",
-    "shift_prop",
     "rins_dive",
     "rins_submip",
     "polish_1opt",

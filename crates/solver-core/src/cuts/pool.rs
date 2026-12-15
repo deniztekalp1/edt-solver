@@ -6,6 +6,84 @@ use crate::cuts::{
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
 
+/// Reusable O(1)-clear sparse-over-dense `f64` accumulator for cut separators.
+pub(super) struct DenseAcc {
+    pub(super) vals: Vec<f64>,
+    mark: Vec<u32>,
+    pub(super) idx: Vec<usize>,
+    stamp: u32,
+}
+
+impl DenseAcc {
+    pub(super) fn new(len: usize) -> Self {
+        Self {
+            vals: vec![0.0; len],
+            mark: vec![0; len],
+            idx: Vec::new(),
+            stamp: 1,
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.mark.fill(0);
+            self.stamp = 1;
+        }
+        self.idx.clear();
+    }
+
+    #[inline]
+    pub(super) fn add(&mut self, col: usize, val: f64) {
+        if self.mark[col] == self.stamp {
+            self.vals[col] += val;
+        } else {
+            self.mark[col] = self.stamp;
+            self.vals[col] = val;
+            self.idx.push(col);
+        }
+    }
+
+    pub(super) fn retain_nonzero(&mut self, tol: f64) {
+        let vals = &mut self.vals;
+        let mark = &mut self.mark;
+        self.idx.retain(|&c| {
+            if vals[c].abs() > tol {
+                true
+            } else {
+                mark[c] = 0;
+                vals[c] = 0.0;
+                false
+            }
+        });
+    }
+}
+
+/// Shared read-only context passed to every root cut-family separator.
+pub(super) struct CutContext<'a> {
+    pub(super) lp: &'a LpProblem,
+    pub(super) primal: &'a [f64],
+    pub(super) is_int: &'a [bool],
+    pub(super) is_bin: &'a [bool],
+    pub(super) row_is_int_slack: &'a [bool],
+    pub(super) vubs: &'a [Option<VubInfo>],
+    pub(super) orig_num_rows: usize,
+    pub(super) max_cut_nnz: usize,
+}
+
+impl CutContext<'_> {
+    pub(super) fn finalize_cut(&self, acc: &DenseAcc, raw_rhs: f64) -> Option<Cut> {
+        finalize_and_filter_cut(
+            self.lp,
+            self.primal,
+            &acc.idx,
+            &acc.vals,
+            raw_rhs,
+            self.max_cut_nnz,
+        )
+    }
+}
+
 /// Safely drops tiny coefficients (relaxing RHS using variable bounds), normalizes the cut,
 /// checks conditioning, sparsity, and efficacy, and returns `Some(Cut)` if valid and useful.
 pub(super) fn finalize_and_filter_cut(
@@ -178,10 +256,7 @@ pub(super) fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<Vu
                 let coeff = -a_bin / a_cont;
                 let const_ub = rhs / a_cont;
                 if coeff.is_finite() && coeff > 1e-9 && const_ub.abs() <= 1e9 {
-                    let replace = match vubs[cont] {
-                        None => true,
-                        Some(prev) => coeff < prev.coeff,
-                    };
+                    let replace = vubs[cont].is_none_or(|prev| coeff < prev.coeff);
                     if replace {
                         vubs[cont] = Some(VubInfo {
                             bin_col: bin,
@@ -204,23 +279,6 @@ pub(super) fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<Vu
     }
 
     vubs
-}
-
-pub(super) fn add_dense_entry(
-    col: usize,
-    val: f64,
-    dense: &mut [f64],
-    mark: &mut [u32],
-    stamp: u32,
-    idx: &mut Vec<usize>,
-) {
-    if mark[col] == stamp {
-        dense[col] += val;
-    } else {
-        mark[col] = stamp;
-        dense[col] = val;
-        idx.push(col);
-    }
 }
 
 pub(super) fn var_lb(lp: &LpProblem, v: usize) -> f64 {
