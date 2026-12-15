@@ -91,10 +91,7 @@ fn extract_row_parity(st: &PresolveState<'_>, i: usize, b: f64) -> Option<(Vec<u
             return None;
         }
         let is_fixed = st.is_fixed(j);
-        let is_int_var = matches!(
-            st.problem.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        );
+        let is_int_var = matches!(st.var_types[j], VarType::Binary | VarType::Integer);
         if !is_int_var && !is_fixed {
             return None;
         }
@@ -246,9 +243,7 @@ fn apply_gf2_deductions(
 }
 
 fn apply_weight1_parity(st: &mut PresolveState<'_>, c: usize, need_odd: bool) -> PassResult {
-    let is_bin = st.problem.vars[c].var_type == VarType::Binary
-        && st.lb[c] >= -1e-9
-        && st.ub[c] <= 1.0 + 1e-9;
+    let is_bin = st.var_types[c] == VarType::Binary && st.lb[c] >= -1e-9 && st.ub[c] <= 1.0 + 1e-9;
     let (nl, nu, label) = if is_bin {
         let val = if need_odd { 1.0 } else { 0.0 };
         (st.lb[c].max(val), st.ub[c].min(val), "presolve_gf2_fix")
@@ -279,8 +274,8 @@ fn apply_weight1_parity(st: &mut PresolveState<'_>, c: usize, need_odd: bool) ->
 }
 
 fn add_weight2_binary_eq(st: &mut PresolveState<'_>, c0: usize, c1: usize, rhs_odd: bool) -> bool {
-    let both_bin = st.problem.vars[c0].var_type == VarType::Binary
-        && st.problem.vars[c1].var_type == VarType::Binary
+    let both_bin = st.var_types[c0] == VarType::Binary
+        && st.var_types[c1] == VarType::Binary
         && st.lb[c0] >= -1e-9
         && st.ub[c0] <= 1.0 + 1e-9
         && st.lb[c1] >= -1e-9

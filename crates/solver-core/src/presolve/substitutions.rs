@@ -3,7 +3,7 @@
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::state::{PassResult, PresolveState, compute_row_activity};
-use crate::presolve::{BOUND_TOL, INT_ROUND_TOL, LinearSub, MAX_FINITE_BOUND};
+use crate::presolve::{BOUND_TOL, INT_ROUND_TOL, LinearSub, MAX_FINITE_BOUND, PostsolveOp};
 use crate::problem::VarType;
 use std::collections::BTreeSet;
 
@@ -72,14 +72,8 @@ fn select_two_var_sub(
         return None;
     }
     let b_eff = f64::midpoint(st.row_lhs[i], st.row_rhs[i]) - shift;
-    let is_int0 = matches!(
-        st.problem.vars[v0].var_type,
-        VarType::Binary | VarType::Integer
-    );
-    let is_int1 = matches!(
-        st.problem.vars[v1].var_type,
-        VarType::Binary | VarType::Integer
-    );
+    let is_int0 = matches!(st.var_types[v0], VarType::Binary | VarType::Integer);
+    let is_int1 = matches!(st.var_types[v1], VarType::Binary | VarType::Integer);
 
     let first_is_v0 =
         (!is_int0 && is_int1) || (is_int0 == is_int1 && col_rows[v0].len() <= col_rows[v1].len());
@@ -148,10 +142,7 @@ fn transfer_two_var_bounds(
             new_u = new_u.min((st.lb[elim] - beta) / alpha);
         }
     }
-    if matches!(
-        st.problem.vars[target].var_type,
-        VarType::Binary | VarType::Integer
-    ) {
+    if matches!(st.var_types[target], VarType::Binary | VarType::Integer) {
         if new_l.is_finite() && new_l > st.lb[target] + BOUND_TOL {
             new_l = (new_l - INT_ROUND_TOL).ceil();
         }
@@ -186,11 +177,11 @@ fn apply_two_var_substitution(
 
     st.active_rows[row_idx] = false;
     st.substituted[elim] = true;
-    st.substitutions.push(LinearSub {
+    st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
         elim_orig: elim,
         offset: beta,
         terms: vec![(target, alpha)],
-    });
+    }));
     st.stats.rows_removed += 1;
     st.stats.vars_substituted += 1;
 
@@ -251,10 +242,7 @@ fn select_singleton_pivot(
             row_max_abs = row_max_abs.max(abs_a);
             if abs_a > 1e-13 {
                 row_min_abs = row_min_abs.min(abs_a);
-                if !matches!(
-                    st.problem.vars[j].var_type,
-                    VarType::Binary | VarType::Integer
-                ) {
+                if !matches!(st.var_types[j], VarType::Binary | VarType::Integer) {
                     row_has_non_int = true;
                 }
             }
@@ -278,7 +266,7 @@ fn select_singleton_pivot(
         if !obj_scale.is_finite() || obj_scale.abs() > 1e6 {
             continue;
         }
-        let is_cont = st.problem.vars[j].var_type == VarType::Continuous;
+        let is_cont = st.var_types[j] == VarType::Continuous;
         let is_free = !st.lb[j].is_finite() && !st.ub[j].is_finite();
         let priority = if is_cont && is_free {
             0
@@ -344,10 +332,7 @@ fn is_exact_int_singleton_pivot(
         if p2 == pos || a_k.abs() <= 1e-13 || st.substituted[k] {
             continue;
         }
-        let k_is_int = matches!(
-            st.problem.vars[k].var_type,
-            VarType::Binary | VarType::Integer
-        );
+        let k_is_int = matches!(st.var_types[k], VarType::Binary | VarType::Integer);
         let ratio = a_k / a_j;
         if !k_is_int || (ratio - ratio.round()).abs() > 1e-9 {
             failed_int_abs.insert(abs_bits);
@@ -403,11 +388,11 @@ fn fold_singleton_pivot(st: &mut PresolveState<'_>, i: usize, piv_pos: usize, rh
     }
     st.work_obj[elim] = 0.0;
     st.substituted[elim] = true;
-    st.substitutions.push(LinearSub {
+    st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
         elim_orig: elim,
         offset: rhs_b / a_j,
         terms: sub_terms,
-    });
+    }));
     st.stats.vars_substituted += 1;
 
     st.row_lhs[i] = new_lhs;
@@ -431,9 +416,7 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
         st.is_eq_row(i, 1e-11)
             && (2..=MAX_AGG_ROW_LEN).contains(&st.row_cols[i].len())
             && st.row_cols[i].iter().any(|&j| {
-                !st.substituted[j]
-                    && st.problem.vars[j].var_type == VarType::Continuous
-                    && !st.is_fixed(j)
+                !st.substituted[j] && st.var_types[j] == VarType::Continuous && !st.is_fixed(j)
             })
     });
     if !has_candidate_row {
@@ -482,7 +465,7 @@ fn select_implied_free_pivot(
     let mut best_cand: Option<(usize, f64, usize)> = None;
 
     for (pos, (&j, &a_j)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if st.problem.vars[j].var_type != VarType::Continuous
+        if st.var_types[j] != VarType::Continuous
             || st.substituted[j]
             || st.is_fixed(j)
             || a_j.abs() < 1e-6
@@ -590,9 +573,9 @@ fn apply_implied_free_sub(
         Some(("presolve_implied_free_le", "presolve_implied_free_ge")),
     );
 
-    st.substitutions.push(LinearSub {
+    st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
         elim_orig: elim,
         offset: const_offset,
         terms: sub_terms,
-    });
+    }));
 }

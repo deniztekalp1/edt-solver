@@ -3,7 +3,7 @@
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
-    BOUND_TOL, FEAS_TOL, INT_ROUND_TOL, LinearSub, MAX_FINITE_BOUND, PresolveMap, PresolveOutput,
+    BOUND_TOL, FEAS_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND, PostsolveOp, PresolveMap, PresolveOutput,
     PresolveStats, PresolveStatus,
 };
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
@@ -23,6 +23,7 @@ pub(super) struct PresolveState<'a> {
     pub(super) stats: PresolveStats,
     pub(super) lb: Vec<f64>,
     pub(super) ub: Vec<f64>,
+    pub(super) var_types: Vec<VarType>,
     pub(super) active_rows: Vec<bool>,
     pub(super) row_lhs: Vec<f64>,
     pub(super) row_rhs: Vec<f64>,
@@ -31,7 +32,7 @@ pub(super) struct PresolveState<'a> {
     pub(super) work_obj: Vec<f64>,
     pub(super) obj_offset: f64,
     pub(super) substituted: Vec<bool>,
-    pub(super) substitutions: Vec<LinearSub>,
+    pub(super) postsolve_ops: Vec<PostsolveOp>,
     pub(super) orig_conflicts: Vec<(usize, bool, usize, bool)>,
 }
 
@@ -63,6 +64,7 @@ impl<'a> PresolveState<'a> {
             stats,
             lb,
             ub,
+            var_types: problem.vars.iter().map(|v| v.var_type).collect(),
             active_rows: problem
                 .rows
                 .iter()
@@ -79,7 +81,7 @@ impl<'a> PresolveState<'a> {
             work_obj: problem.vars.iter().map(|v| v.obj).collect(),
             obj_offset: problem.obj_offset,
             substituted: vec![false; n],
-            substitutions: Vec::new(),
+            postsolve_ops: Vec::new(),
             orig_conflicts: Vec::new(),
         })
     }
@@ -224,10 +226,7 @@ impl<'a> PresolveState<'a> {
             }
             if self.is_fixed(j) {
                 let mut val = f64::midpoint(self.lb[j], self.ub[j]);
-                if matches!(
-                    self.problem.vars[j].var_type,
-                    VarType::Binary | VarType::Integer
-                ) {
+                if matches!(self.var_types[j], VarType::Binary | VarType::Integer) {
                     val = val.round();
                 }
                 fixed_values[j] = Some(val);
@@ -237,6 +236,7 @@ impl<'a> PresolveState<'a> {
                 orig_to_reduced[j] = Some(reduced_vars.len());
                 reduced_to_orig.push(j);
                 let mut v = self.problem.vars[j].clone();
+                v.var_type = self.var_types[j];
                 v.lb = self.lb[j];
                 v.ub = self.ub[j];
                 v.obj = self.work_obj[j];
@@ -252,7 +252,7 @@ impl<'a> PresolveState<'a> {
             orig_num_vars: n,
             reduced_to_orig,
             fixed_values,
-            substitutions: self.substitutions,
+            postsolve_ops: self.postsolve_ops,
         };
         let reduced = MipProblem::new(
             self.problem.name.clone(),
@@ -569,7 +569,7 @@ pub(super) fn infeasible_output(
             orig_num_vars: n,
             reduced_to_orig: Vec::new(),
             fixed_values: vec![None; n],
-            substitutions: Vec::new(),
+            postsolve_ops: Vec::new(),
         },
         stats,
         fixed_solution: None,
