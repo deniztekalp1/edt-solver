@@ -6,4 +6,5 @@
 =opt= bnb_general_int_branch -224
 =opt= near_parallel_rows 5000000000
 =opt= intorg_lo_bound_unbounded_up 10
+=opt= allint_scaled_residual_drop -103
 

@@ -8,14 +8,15 @@ use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
 use crate::search::fbbt::FbbtWork;
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
-use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
+use crate::search::heuristics::verify_original_solution;
+use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::run_branch_and_bound;
 use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
 use crate::search::types::{
     CutHook, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem, compute_var_locks,
-    gap_closed, is_integer_feasible, round_min_dual, to_min_obj,
+    gap_closed, round_min_dual, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
@@ -76,6 +77,27 @@ pub(super) struct RootIterData {
     pub(super) has_continuous: bool,
 }
 
+fn paranoia_check_root_state(
+    env: &RootEnv<'_>,
+    st: &RootState,
+    lp: &LpProblem,
+    check_dual: bool,
+    context: &str,
+) {
+    if let Some(dbg) = env.debug_sol {
+        let dbg_better = st
+            .inc
+            .min_obj
+            .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5);
+        if dbg_better {
+            dbg.check_lp_feasible(&st.map.reduced_to_orig, lp, context);
+            if check_dual {
+                dbg.check_min_dual(env.orig_problem, st.root_min_dual, "root_min_dual");
+            }
+        }
+    }
+}
+
 /// Runs the root-node loop (including up to `MAX_ROOT_RESTARTS` re-presolve restarts).
 pub(super) fn solve_root_with_restarts(
     env: &RootEnv<'_>,
@@ -123,6 +145,7 @@ pub(super) fn solve_root_with_restarts(
             this_min_dual
         };
         st.root_min_dual = st.root_min_dual.max(valid_min_dual);
+        paranoia_check_root_state(env, &st, &iter.lp, true, "root_after_cuts");
 
         if restart_idx == 0 {
             st.trace.push(TraceEvent::RootBound {
@@ -168,6 +191,7 @@ pub(super) fn solve_root_with_restarts(
             }
             RestartAction::Finished(out) => return RootOutcome::Finished(out),
             RestartAction::Proceed => {
+                paranoia_check_root_state(env, &st, &iter.lp, false, "root_handoff_to_bnb");
                 return RootOutcome::Ready(Box::new(RootReady {
                     reduced: st.reduced,
                     map: st.map,
@@ -221,7 +245,7 @@ fn solve_root_lp_phase(
         seed: env.config.seed.wrapping_add(u64::from(restart_idx) * 1009),
         ..LpConfig::default()
     };
-    let root_sol = lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
+    let mut root_sol = lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
     st.metrics.lp_iters += root_sol.iters;
     st.metrics.root_lp_s += root_t0.elapsed_s();
     st.metrics.telemetry.lp.merge(&lean_solver.take_telemetry());
@@ -282,7 +306,9 @@ fn solve_root_lp_phase(
         }
     }
 
-    if let Some(early) = try_finish_integral_root(env, st, &root_sol, &int_vars, restart_idx, 0.0) {
+    if let Some(early) =
+        try_finish_integral_root(env, st, &lp, &mut root_sol, &int_vars, (restart_idx, 0.0))
+    {
         return Err(early);
     }
 
@@ -298,49 +324,6 @@ fn solve_root_lp_phase(
         up_locks,
         has_continuous,
     })
-}
-
-fn try_finish_integral_root(
-    env: &RootEnv<'_>,
-    st: &mut RootState,
-    sol: &LpSolution,
-    int_vars: &[usize],
-    restart_idx: u32,
-    extra_cuts_s: f64,
-) -> Option<Box<SearchOutput>> {
-    if !is_integer_feasible(&sol.primal, int_vars) {
-        return None;
-    }
-    let mut polished = sol.primal.clone();
-    polish_reduced_solution(&st.reduced, &mut polished);
-    let orig_vals = st.map.unmap_solution(&polished);
-    let accepted = st.inc.try_accept(
-        env.orig_problem,
-        orig_vals,
-        NodeId(0),
-        env.budget,
-        &mut st.trace,
-    );
-    if !(accepted || (restart_idx > 0 && st.inc.orig_obj.is_some())) {
-        return None;
-    }
-    let obj = st.inc.orig_obj.unwrap_or(sol.obj_value);
-    st.metrics.cuts_s += extra_cuts_s;
-    st.metrics.telemetry.search.nodes_integral += 1;
-    if restart_idx == 0 {
-        st.trace.push(TraceEvent::RootBound {
-            dual_bound: obj,
-            elapsed_s: env.budget.elapsed_secs(),
-        });
-    }
-    Some(Box::new(st.metrics.clone().finish(
-        SolveStatus::Optimal,
-        Some(obj),
-        Some(obj),
-        st.inc.orig_sol.take(),
-        1,
-        std::mem::take(&mut st.trace),
-    )))
 }
 
 fn run_pre_lp_feas_jump(env: &RootEnv<'_>, st: &mut RootState, lean_lp: &LpProblem) {
@@ -549,10 +532,10 @@ fn apply_root_cuts_phase(
             if let Some(early) = try_finish_integral_root(
                 env,
                 st,
-                &iter.root_sol,
+                &iter.lp,
+                &mut iter.root_sol,
                 &iter.int_vars,
-                restart_idx,
-                cuts_t0.elapsed_s(),
+                (restart_idx, cuts_t0.elapsed_s()),
             ) {
                 return Some(early);
             }

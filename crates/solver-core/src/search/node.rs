@@ -3,13 +3,15 @@
 
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
-use crate::presolve::PresolveMap;
-use crate::problem::{MipProblem, ObjSense};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
+use crate::problem::ObjSense;
 use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
-use crate::search::conflict::{ConflictModel, ConflictPool, learn_conflict_from_node};
-use crate::search::fbbt::FbbtWork;
-use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
+use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
+use crate::search::leaf::{
+    IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
+    paranoia_assert_node_not_pruned, paranoia_check_node_bounds, record_unresolved_dual,
+    resolve_integral_leaf,
+};
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::types::{
@@ -91,186 +93,11 @@ pub(super) fn solve_node_lp_with_retry(
     (lp_sol, iters)
 }
 
-/// Persistent worker state owned by each thread in deterministic batch-parallel B&B.
-pub(super) struct ParallelWorker {
-    pub(super) lp_solver: DualSimplexSolver,
-    pub(super) fbbt: FbbtWork,
-    pub(super) node_lb: Vec<f64>,
-    pub(super) node_ub: Vec<f64>,
-}
-
-/// Shared immutable context passed to every parallel worker during a batch.
-#[derive(Clone, Copy)]
-pub(super) struct WorkerEvalEnv<'a> {
-    pub(super) reduced: &'a MipProblem,
-    pub(super) map: &'a PresolveMap,
-    pub(super) lp: &'a LpProblem,
-    pub(super) root_lb: &'a [f64],
-    pub(super) root_ub: &'a [f64],
-    pub(super) conflicts: &'a ConflictPool,
-    pub(super) int_vars: &'a [usize],
-    pub(super) orig_sense: ObjSense,
-    pub(super) obj_is_integral: bool,
-    pub(super) inc_min_snap: Option<f64>,
-    pub(super) lp_cfg: &'a LpConfig,
-}
-
-pub(super) struct BatchNodeOutcome {
-    pub(super) batch_idx: usize,
-    pub(super) node: SearchNode,
-    pub(super) result: WorkerNodeResult,
-}
-
-pub(super) enum WorkerNodeResult {
-    FbbtInfeasible,
-    LpInfeasible {
-        iters: u64,
-        farkas_ray: Option<Vec<(usize, f64)>>,
-        node_lb: Vec<f64>,
-        node_ub: Vec<f64>,
-    },
-    Incomplete {
-        iters: u64,
-    },
-    Optimal {
-        iters: u64,
-        node_lp_min_obj: f64,
-        node_safe_min_dual: f64,
-        primal: Vec<f64>,
-        basis: Basis,
-        extra_changes: Vec<BoundChange>,
-        rc_infeasible: bool,
-        int_orig_sol: Option<Vec<f64>>,
-    },
-}
-
-fn node_safe_dual(sol: &LpSolution, dual: f64, sense: ObjSense, integral: bool) -> f64 {
+pub(super) fn node_safe_dual(sol: &LpSolution, dual: f64, sense: ObjSense, integral: bool) -> f64 {
     let db = sol
         .safe_dual_bound
         .map_or(dual, |d| d.to_min(sense).value());
     round_min_dual(db.max(dual), integral)
-}
-
-fn finish_worker_lp(
-    iters: u64,
-    lp_sol: LpSolution,
-    node: &SearchNode,
-    worker: &mut ParallelWorker,
-    env: &WorkerEvalEnv<'_>,
-) -> WorkerNodeResult {
-    let node_lp_min_obj = to_min_obj(env.orig_sense, lp_sol.obj_value);
-    let node_safe_min_dual = node_safe_dual(
-        &lp_sol,
-        node.dual_bound,
-        env.orig_sense,
-        env.obj_is_integral,
-    );
-    let is_cutoff = lp_sol.status == LpStatus::DualCutoff;
-    let int_orig_sol =
-        (!is_cutoff && is_integer_feasible(&lp_sol.primal, env.int_vars)).then(|| {
-            let mut polished = lp_sol.primal.clone();
-            polish_reduced_solution(env.reduced, &mut polished);
-            env.map.unmap_solution(&polished)
-        });
-    let mut extra_changes = if is_cutoff {
-        Vec::new()
-    } else {
-        node.bound_changes.clone()
-    };
-    let mut rc_infeasible = is_cutoff;
-    if !is_cutoff
-        && int_orig_sol.is_none()
-        && let Some(best_min) = env.inc_min_snap
-        && !gap_closed(best_min, node_safe_min_dual)
-        && let Some(exact_dual) = lp_sol.safe_dual_bound
-    {
-        let rc_in = RcFixInput {
-            reduced: env.reduced,
-            reduced_costs: &lp_sol.reduced_costs,
-            basis: &lp_sol.basis,
-            exact_dual,
-            orig_sense: env.orig_sense,
-            inc_min_obj: best_min,
-        };
-        rc_infeasible = !apply_local_reduced_cost_fixing(
-            &rc_in,
-            &mut worker.node_lb,
-            &mut worker.node_ub,
-            &mut extra_changes,
-        );
-    }
-    WorkerNodeResult::Optimal {
-        iters,
-        node_lp_min_obj,
-        node_safe_min_dual,
-        primal: if is_cutoff { Vec::new() } else { lp_sol.primal },
-        basis: lp_sol.basis,
-        extra_changes,
-        rc_infeasible,
-        int_orig_sol,
-    }
-}
-
-/// Evaluates a single B&B node on a thread-private `ParallelWorker` using the shared core helpers.
-pub(super) fn eval_node_on_worker(
-    batch_idx: usize,
-    node: SearchNode,
-    worker: &mut ParallelWorker,
-    env: &WorkerEvalEnv<'_>,
-) -> BatchNodeOutcome {
-    let bounds_ok = apply_node_bounds(
-        env.root_lb,
-        env.root_ub,
-        &node.bound_changes,
-        &mut worker.node_lb,
-        &mut worker.node_ub,
-    );
-    if !bounds_ok
-        || !worker.fbbt.propagate_from_changes(
-            env.reduced,
-            env.lp,
-            &mut worker.node_lb,
-            &mut worker.node_ub,
-            &node.bound_changes,
-            env.conflicts,
-        )
-    {
-        return BatchNodeOutcome {
-            batch_idx,
-            node,
-            result: WorkerNodeResult::FbbtInfeasible,
-        };
-    }
-
-    let (lp_sol, iters) = solve_node_lp_with_retry(
-        &mut worker.lp_solver,
-        &worker.node_lb,
-        &worker.node_ub,
-        node.basis.as_deref(),
-        env.lp_cfg,
-    );
-
-    let result = match lp_sol.status {
-        LpStatus::Infeasible => WorkerNodeResult::LpInfeasible {
-            iters,
-            farkas_ray: lp_sol.farkas_ray,
-            node_lb: worker.node_lb.clone(),
-            node_ub: worker.node_ub.clone(),
-        },
-        LpStatus::TimeLimit
-        | LpStatus::IterationLimit
-        | LpStatus::NumericalError
-        | LpStatus::Unbounded => WorkerNodeResult::Incomplete { iters },
-        LpStatus::DualCutoff | LpStatus::Optimal => {
-            finish_worker_lp(iters, lp_sol, &node, worker, env)
-        }
-    };
-
-    BatchNodeOutcome {
-        batch_idx,
-        node,
-        result,
-    }
 }
 
 enum SerialPop {
@@ -336,6 +163,35 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
     SerialPop::Node(node)
 }
 
+fn handle_serial_fbbt_infeasible(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState,
+    node: &SearchNode,
+    dbg_in_node: bool,
+) -> LoopControl {
+    paranoia_assert_node_not_pruned(dbg_in_node, "node_fbbt_infeasible");
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    if node.depth <= 20 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
+        let model = ConflictModel {
+            reduced: &st.reduced,
+            map: &st.map,
+            lp: &st.lp,
+            debug_sol: env.debug_sol,
+        };
+        learn_conflict_from_node(
+            &model,
+            &mut st.root_lb,
+            &mut st.root_ub,
+            &node.bound_changes,
+            true,
+            &mut st.conflict_ws,
+            (&mut st.fbbt, &mut st.conflicts),
+        );
+    }
+    st.plunge_steps = 0;
+    LoopControl::Continue
+}
+
 pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> LoopControl {
     let node = match pop_next_serial_node(env, st) {
         SerialPop::Node(n) => n,
@@ -355,6 +211,14 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         return LoopControl::Continue;
     }
 
+    let dbg_in_node = debug_sol_in_node(
+        env.debug_sol,
+        env.orig_problem,
+        &st.map.reduced_to_orig,
+        st.inc.min_obj,
+        (&st.node_lb, &st.node_ub),
+    );
+
     if !st.fbbt.propagate_from_changes(
         &st.reduced,
         &st.lp,
@@ -363,27 +227,17 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         &node.bound_changes,
         &st.conflicts,
     ) {
-        st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-        if node.depth <= 20 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
-            let model = ConflictModel {
-                reduced: &st.reduced,
-                map: &st.map,
-                lp: &st.lp,
-                debug_sol: env.debug_sol,
-            };
-            learn_conflict_from_node(
-                &model,
-                &mut st.root_lb,
-                &mut st.root_ub,
-                &node.bound_changes,
-                true,
-                &mut st.conflict_ws,
-                (&mut st.fbbt, &mut st.conflicts),
-            );
-        }
-        st.plunge_steps = 0;
-        return LoopControl::Continue;
+        return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node);
     }
+    paranoia_check_node_bounds(
+        dbg_in_node,
+        env.debug_sol,
+        env.orig_problem,
+        &st.map.reduced_to_orig,
+        st.inc.min_obj,
+        (&st.node_lb, &st.node_ub),
+        "node_fbbt_propagate",
+    );
 
     let lp_cfg = build_node_lp_config(
         env.budget,
@@ -403,6 +257,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
 
     match lp_sol.status {
         LpStatus::Infeasible => {
+            paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible");
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             let w_lb = st.node_lb.clone();
             let w_ub = st.node_ub.clone();
@@ -432,22 +287,114 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         LpStatus::DualCutoff | LpStatus::Optimal => {}
     }
 
-    process_optimal_serial_node(env, st, node, lp_sol)
+    process_optimal_serial_node(env, st, node, lp_sol, dbg_in_node)
+}
+
+fn handle_serial_integral_leaf(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState,
+    node_id: NodeId,
+    lp_sol: &mut LpSolution,
+    bounds_pair: (&mut f64, &mut f64),
+    dbg_in_node: bool,
+) -> Option<LoopControl> {
+    let (node_lp_min_obj, node_safe_min_dual) = bounds_pair;
+    let leaf_ctx = LeafVerifyCtx {
+        orig_problem: env.orig_problem,
+        reduced: &st.reduced,
+        map: &st.map,
+        lp: &st.lp,
+        int_vars: &st.int_vars,
+        budget: env.budget,
+        seed: env.config.seed,
+    };
+    let bounds = LeafBounds {
+        lb: &st.node_lb,
+        ub: &st.node_ub,
+        safe_min_dual: *node_safe_min_dual,
+    };
+    match resolve_integral_leaf(
+        &leaf_ctx,
+        bounds,
+        lp_sol,
+        &mut st.metrics.lp_iters,
+        &mut st.metrics.telemetry.lp,
+    ) {
+        IntegralLeafOutcome::Verified(orig_vals) => {
+            st.inc.try_accept(
+                env.orig_problem,
+                orig_vals,
+                node_id,
+                env.budget,
+                &mut st.trace,
+            );
+            st.metrics.telemetry.search.nodes_integral += 1;
+            if !st.maybe_propagate_global_units() {
+                st.open_nodes.clear();
+                st.active_plunge = None;
+                return Some(LoopControl::Break);
+            }
+            st.plunge_steps = 0;
+            Some(LoopControl::Continue)
+        }
+        IntegralLeafOutcome::Infeasible => {
+            paranoia_assert_node_not_pruned(dbg_in_node, "integral_leaf_unscaled_infeasible");
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            st.plunge_steps = 0;
+            Some(LoopControl::Continue)
+        }
+        IntegralLeafOutcome::Fractional(tight_sol) => {
+            *lp_sol = *tight_sol;
+            *node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
+            *node_safe_min_dual = node_safe_dual(
+                lp_sol,
+                *node_safe_min_dual,
+                env.orig_problem.obj_sense,
+                env.obj_is_integral,
+            );
+            None
+        }
+        IntegralLeafOutcome::Unresolved { incumbent } => {
+            if let Some(orig_vals) = incumbent {
+                st.inc.try_accept(
+                    env.orig_problem,
+                    orig_vals,
+                    node_id,
+                    env.budget,
+                    &mut st.trace,
+                );
+            }
+            st.incomplete = true;
+            st.stop_reason = SolveStatus::Unknown;
+            record_unresolved_dual(
+                &mut st.lost_node_min_dual,
+                *node_safe_min_dual,
+                env.orig_problem.obj_sense,
+            );
+            st.plunge_steps = 0;
+            Some(LoopControl::Continue)
+        }
+    }
 }
 
 fn process_optimal_serial_node(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
     node: SearchNode,
-    lp_sol: LpSolution,
+    mut lp_sol: LpSolution,
+    dbg_in_node: bool,
 ) -> LoopControl {
-    let node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
-    let node_safe_min_dual = node_safe_dual(
+    let mut node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
+    let mut node_safe_min_dual = node_safe_dual(
         &lp_sol,
         node.dual_bound,
         env.orig_problem.obj_sense,
         env.obj_is_integral,
     );
+    if dbg_in_node && let Some(dbg) = env.debug_sol {
+        paranoia_assert_node_not_pruned(lp_sol.status == LpStatus::DualCutoff, "node_dual_cutoff");
+        dbg.check_min_dual(env.orig_problem, node_safe_min_dual, "node_safe_min_dual");
+    }
 
     if let Some(bvar) = node.branched_var {
         let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
@@ -466,27 +413,17 @@ fn process_optimal_serial_node(
         return LoopControl::Continue;
     }
 
-    if is_integer_feasible(&lp_sol.primal, &st.int_vars) {
-        let mut polished = lp_sol.primal.clone();
-        polish_reduced_solution(&st.reduced, &mut polished);
-        let orig_vals = st.map.unmap_solution(&polished);
-        let accepted = st.inc.try_accept(
-            env.orig_problem,
-            orig_vals.clone(),
+    if is_integer_feasible(&lp_sol.primal, &st.int_vars)
+        && let Some(ctrl) = handle_serial_integral_leaf(
+            env,
+            st,
             node.id,
-            env.budget,
-            &mut st.trace,
-        );
-        if accepted || verify_original_solution(env.orig_problem, &orig_vals).is_some() {
-            st.metrics.telemetry.search.nodes_integral += 1;
-            if !st.maybe_propagate_global_units() {
-                st.open_nodes.clear();
-                st.active_plunge = None;
-                return LoopControl::Break;
-            }
-            st.plunge_steps = 0;
-            return LoopControl::Continue;
-        }
+            &mut lp_sol,
+            (&mut node_lp_min_obj, &mut node_safe_min_dual),
+            dbg_in_node,
+        )
+    {
+        return ctrl;
     }
 
     if env.config.enable_heuristics
@@ -515,6 +452,14 @@ fn process_optimal_serial_node(
             &mut st.node_ub,
             &mut extra_changes,
         ) {
+            let still_better = debug_sol_in_node(
+                env.debug_sol,
+                env.orig_problem,
+                &st.map.reduced_to_orig,
+                st.inc.min_obj,
+                (&st.root_lb, &st.root_ub),
+            );
+            paranoia_assert_node_not_pruned(dbg_in_node && still_better, "node_local_rc_infeas");
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
             if !st.maybe_propagate_global_units() {
                 st.open_nodes.clear();
@@ -524,6 +469,15 @@ fn process_optimal_serial_node(
             st.plunge_steps = 0;
             return LoopControl::Continue;
         }
+        paranoia_check_node_bounds(
+            dbg_in_node,
+            env.debug_sol,
+            env.orig_problem,
+            &st.map.reduced_to_orig,
+            st.inc.min_obj,
+            (&st.node_lb, &st.node_ub),
+            "node_local_rc_fix",
+        );
     }
 
     branch_serial_node(
@@ -585,7 +539,13 @@ fn branch_serial_node(
             st.plunge_steps = 0;
         }
         BranchChoice::AllIntegral => {
-            st.metrics.telemetry.search.nodes_integral += 1;
+            st.incomplete = true;
+            st.stop_reason = SolveStatus::Unknown;
+            record_unresolved_dual(
+                &mut st.lost_node_min_dual,
+                node_safe_min_dual,
+                env.orig_problem.obj_sense,
+            );
             st.plunge_steps = 0;
         }
         BranchChoice::DomainFixed {

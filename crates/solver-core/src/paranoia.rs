@@ -5,6 +5,8 @@
 //! valid reference solution is cut off.
 
 use crate::index::ColIdx;
+use crate::lp::LpProblem;
+use crate::problem::{MipProblem, ObjSense};
 
 /// Known reference solution `x*` passed via `--debug-solution` during bug hunting.
 #[derive(Debug, Clone)]
@@ -32,7 +34,135 @@ impl DebugSolution {
         }
     }
 
+    /// Returns the objective of `x*` in canonical minimization form.
+    #[must_use]
+    pub fn min_obj(&self, orig: &MipProblem) -> f64 {
+        let v = orig.eval_obj(&self.values);
+        match orig.obj_sense {
+            ObjSense::Minimize => v,
+            ObjSense::Maximize => -v,
+        }
+    }
+
+    /// Returns `true` iff `x*` (projected onto reduced variables) lies inside `[lb, ub]`.
+    #[must_use]
+    pub fn in_reduced_box(&self, reduced_to_orig: &[usize], lb: &[f64], ub: &[f64]) -> bool {
+        for (j, &orig_j) in reduced_to_orig.iter().enumerate() {
+            let Some(&val) = self.values.get(orig_j) else {
+                continue;
+            };
+            if val + self.tol < lb[j] || val - self.tol > ub[j] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Asserts (under `--features paranoia`) that `x*` satisfies every bound and row of `lp`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if `x*` violates any LP bound or row.
+    pub fn check_lp_feasible(&self, reduced_to_orig: &[usize], lp: &LpProblem, context: &str) {
+        #[cfg(feature = "paranoia")]
+        {
+            for (j, &orig_j) in reduced_to_orig.iter().enumerate() {
+                if let Some(&val) = self.values.get(orig_j) {
+                    assert!(
+                        val + self.tol >= lp.col_lb[j] && val - self.tol <= lp.col_ub[j],
+                        "PARANOIA: {context} bound violation on red_col={j} (orig={orig_j}): x*={val}, bounds=[{}, {}]",
+                        lp.col_lb[j],
+                        lp.col_ub[j]
+                    );
+                }
+            }
+            for r in 0..lp.num_rows {
+                let s = lp.row_starts[r];
+                let e = lp.row_starts[r + 1];
+                let mut act = 0.0_f64;
+                for k in s..e {
+                    let c = lp.row_cols[k];
+                    let orig_j = reduced_to_orig[c];
+                    let x = self.values.get(orig_j).copied().unwrap_or(0.0);
+                    act += lp.row_vals[k] * x;
+                }
+                let lhs = lp.row_lhs[r];
+                let rhs = lp.row_rhs[r];
+                if lhs.is_finite() {
+                    let sc = 1.0_f64.max(lhs.abs());
+                    assert!(
+                        act + self.tol * sc >= lhs,
+                        "PARANOIA: {context} row {r} violated LHS: act={act} < lhs={lhs}"
+                    );
+                }
+                if rhs.is_finite() {
+                    let sc = 1.0_f64.max(rhs.abs());
+                    assert!(
+                        act - self.tol * sc <= rhs,
+                        "PARANOIA: {context} row {r} violated RHS: act={act} > rhs={rhs}"
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "paranoia"))]
+        {
+            let _ = (reduced_to_orig, lp, context);
+        }
+    }
+
+    /// Asserts (under `--features paranoia`) that `x*` still satisfies reduced bounds `[lb, ub]`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if any reduced variable bound cuts off `x*`.
+    pub fn check_reduced_bounds(
+        &self,
+        reduced_to_orig: &[usize],
+        lb: &[f64],
+        ub: &[f64],
+        context: &str,
+    ) {
+        #[cfg(feature = "paranoia")]
+        {
+            for (j, &orig_j) in reduced_to_orig.iter().enumerate() {
+                if let Some(&val) = self.values.get(orig_j) {
+                    assert!(
+                        val + self.tol >= lb[j] && val - self.tol <= ub[j],
+                        "PARANOIA: {context} cut off x* on red_col={j} (orig={orig_j}): x*={val}, bounds=[{}, {}]",
+                        lb[j],
+                        ub[j]
+                    );
+                }
+            }
+        }
+        #[cfg(not(feature = "paranoia"))]
+        {
+            let _ = (reduced_to_orig, lb, ub, context);
+        }
+    }
+
+    /// Asserts (under `--features paranoia`) that a node/root dual bound does not exceed `c^T x*`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if `min_dual` exceeds `c^T x*` beyond tolerance.
+    pub fn check_min_dual(&self, orig: &MipProblem, min_dual: f64, context: &str) {
+        #[cfg(feature = "paranoia")]
+        {
+            let obj = self.min_obj(orig);
+            let sc = 1.0_f64.max(obj.abs());
+            assert!(
+                min_dual <= obj + self.tol * sc,
+                "PARANOIA: {context} invalid dual bound {min_dual} > debug_sol min_obj {obj}"
+            );
+        }
+        #[cfg(not(feature = "paranoia"))]
+        {
+            let _ = (orig, min_dual, context);
+        }
+    }
+
     /// Asserts (under `--features paranoia`) that a tightened bound `[lb, ub]` does not cut off `x*`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if `[lb, ub]` cuts off `x*`.
     pub fn check_var_bound(&self, col: ColIdx, lb: f64, ub: f64, context: &str) {
         #[cfg(feature = "paranoia")]
         {
@@ -50,6 +180,9 @@ impl DebugSolution {
     }
 
     /// Asserts (under `--features paranoia`) that a linear cut `sum a_j x_j <= rhs` is satisfied by `x*`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if the linear cut cuts off `x*`.
     pub fn check_le_cut(&self, cols: &[ColIdx], vals: &[f64], rhs: f64, context: &str) {
         #[cfg(feature = "paranoia")]
         {

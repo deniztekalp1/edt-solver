@@ -14,6 +14,7 @@ pub mod diving;
 mod fbbt;
 pub mod feas_jump;
 pub mod heuristics;
+mod leaf;
 mod node;
 mod parallel;
 mod root;
@@ -22,6 +23,7 @@ mod root_rc;
 mod submip;
 mod telemetry;
 mod types;
+mod worker;
 
 pub use crate::search::types::{CutHook, SearchConfig, SearchOutput, SearchProblem};
 
@@ -37,7 +39,7 @@ use crate::search::conflict::{
     learn_farkas_conflict,
 };
 use crate::search::fbbt::FbbtWork;
-use crate::search::node::{ParallelWorker, run_serial_node_step};
+use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
 use crate::search::telemetry::SearchMetrics;
@@ -45,6 +47,7 @@ use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, IncumbentTracker, Pseudocosts, SearchNode,
     is_objective_integral, push_children, to_min_obj,
 };
+use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -485,7 +488,16 @@ fn seed_root_children(
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             false
         }
-        BranchChoice::AllIntegral => true,
+        BranchChoice::AllIntegral => {
+            st.incomplete = true;
+            st.stop_reason = SolveStatus::Unknown;
+            leaf::record_unresolved_dual(
+                &mut st.lost_node_min_dual,
+                st.root_min_dual,
+                env.orig_problem.obj_sense,
+            );
+            true
+        }
     }
 }
 
