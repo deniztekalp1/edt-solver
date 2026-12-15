@@ -22,6 +22,7 @@ pub(super) fn run_pre_cut_heuristics(
     if !env.config.enable_heuristics || env.budget.remaining_secs() <= 0.2 {
         return;
     }
+    let best_min_snap = st.inc.min_obj;
     run_timed_heuristic(
         Component::Rounding,
         env.config.toggles.is_enabled(Component::Rounding),
@@ -40,6 +41,8 @@ pub(super) fn run_pre_cut_heuristics(
                 up_locks: &iter.up_locks,
                 budget: env.budget.sub_budget(0.12),
                 seed: env.config.seed.wrapping_add(u64::from(restart_idx) * 31),
+                best_min_obj: best_min_snap,
+                max_repair_iters: 800,
             };
             try_rounding_heuristic(&ctx, &mut iter.lean_solver, iter.has_continuous, iters)
         },
@@ -70,6 +73,8 @@ pub(super) fn run_pre_cut_heuristics(
                     up_locks: &iter.up_locks,
                     budget: env.budget.sub_budget(cap_s),
                     seed: env.config.seed.wrapping_add(seed_off),
+                    best_min_obj: None,
+                    max_repair_iters: 800,
                 };
                 try_diving_heuristic(&ctx, &mut iter.lean_solver, mode, steps, iters)
             },
@@ -87,6 +92,7 @@ pub(super) fn run_root_heuristics_phase(
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
+    let best_min_snap = st.inc.min_obj;
     run_timed_heuristic(
         Component::Rounding,
         env.config.toggles.is_enabled(Component::Rounding),
@@ -105,6 +111,8 @@ pub(super) fn run_root_heuristics_phase(
                 up_locks: &iter.up_locks,
                 budget: env.budget.sub_budget(0.4),
                 seed: env.config.seed.wrapping_add(u64::from(restart_idx) * 13),
+                best_min_obj: best_min_snap,
+                max_repair_iters: 800,
             };
             try_rounding_heuristic(&ctx, &mut iter.lp_solver, iter.has_continuous, iters)
         },
@@ -154,6 +162,8 @@ pub(super) fn run_root_heuristics_phase(
                         .config
                         .seed
                         .wrapping_add(u64::from(mode) + u64::from(restart_idx) * 17),
+                    best_min_obj: None,
+                    max_repair_iters: 800,
                 };
                 try_diving_heuristic(&ctx, &mut iter.lp_solver, mode, 160, iters)
             },
@@ -272,6 +282,7 @@ fn run_root_incumbent_polish(
                 .min_obj
                 .is_some_and(|best_min| !gap_closed(best_min, st.root_min_dual))
         {
+            let best_min_snap = st.inc.min_obj;
             run_timed_heuristic(
                 Component::RinsDive,
                 env.config.toggles.is_enabled(Component::RinsDive),
@@ -293,6 +304,8 @@ fn run_root_incumbent_polish(
                             .config
                             .seed
                             .wrapping_add(99 + u64::from(restart_idx) * 29),
+                        best_min_obj: best_min_snap,
+                        max_repair_iters: 800,
                     };
                     try_rins_dive(&ctx, &mut iter.lp_solver, &inc_sol, iters)
                 },
@@ -402,9 +415,19 @@ pub(super) fn run_serial_node_heuristics(
             .is_some_and(|best_min| gap_closed(best_min, node_safe_min_dual))
     };
 
-    if (st.nodes_processed.is_multiple_of(32)
-        || (st.inc.min_obj.is_none() && st.nodes_processed.is_multiple_of(8)))
-        && run_timed_heuristic(
+    let no_inc = st.inc.min_obj.is_none();
+    let rounding_within_budget =
+        no_inc || st.rounding_lp_iters.saturating_mul(25) <= st.metrics.lp_iters + 500;
+    let should_round = if no_inc {
+        st.nodes_processed.is_multiple_of(8)
+    } else {
+        st.nodes_processed.is_multiple_of(32) && rounding_within_budget
+    };
+    if should_round {
+        let best_min_snap = st.inc.min_obj;
+        let max_repair_iters = if no_inc { 800 } else { 250 };
+        let iters_before = st.metrics.lp_iters;
+        let improved = run_timed_heuristic(
             Component::Rounding,
             env.config.toggles.is_enabled(Component::Rounding),
             &mut st.metrics,
@@ -422,6 +445,8 @@ pub(super) fn run_serial_node_heuristics(
                     up_locks: &st.up_locks,
                     budget: env.budget.sub_budget(0.05),
                     seed: env.config.seed.wrapping_add(st.nodes_processed),
+                    best_min_obj: best_min_snap,
+                    max_repair_iters,
                 };
                 try_rounding_heuristic(&ctx, &mut st.lp_solver, st.has_continuous, iters)
             },
@@ -429,10 +454,11 @@ pub(super) fn run_serial_node_heuristics(
                 st.inc
                     .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
             },
-        )
-        && pruned(&st.inc)
-    {
-        return true;
+        );
+        st.rounding_lp_iters += st.metrics.lp_iters.saturating_sub(iters_before);
+        if improved && pruned(&st.inc) {
+            return true;
+        }
     }
 
     if st.inc.min_obj.is_none()
@@ -459,6 +485,8 @@ pub(super) fn run_serial_node_heuristics(
                     up_locks: &st.up_locks,
                     budget: env.budget.sub_budget(0.18),
                     seed: env.config.seed.wrapping_add(st.nodes_processed),
+                    best_min_obj: None,
+                    max_repair_iters: 800,
                 };
                 try_diving_heuristic(&ctx, &mut st.lp_solver, dive_mode, 120, iters)
             },
@@ -522,11 +550,16 @@ fn run_serial_node_rins(
     {
         return true;
     }
+    let rins_within_budget = st.rins_dive_lp_iters.saturating_mul(25) <= st.metrics.lp_iters + 1000;
     if st.nodes_processed.is_multiple_of(256)
+        && rins_within_budget
         && let Some(inc_sol2) = st.inc.orig_sol.clone()
         && env.budget.remaining_secs() > 0.2
         && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        && run_timed_heuristic(
+    {
+        let best_min_snap = st.inc.min_obj;
+        let iters_before = st.metrics.lp_iters;
+        let improved = run_timed_heuristic(
             Component::RinsDive,
             env.config.toggles.is_enabled(Component::RinsDive),
             &mut st.metrics,
@@ -544,6 +577,8 @@ fn run_serial_node_rins(
                     up_locks: &st.up_locks,
                     budget: env.budget.sub_budget(0.12),
                     seed: env.config.seed.wrapping_add(st.nodes_processed),
+                    best_min_obj: best_min_snap,
+                    max_repair_iters: 250,
                 };
                 try_rins_dive(&ctx, &mut st.lp_solver, &inc_sol2, iters)
             },
@@ -551,10 +586,11 @@ fn run_serial_node_rins(
                 st.inc
                     .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
             },
-        )
-        && pruned(&st.inc)
-    {
-        return true;
+        );
+        st.rins_dive_lp_iters += st.metrics.lp_iters.saturating_sub(iters_before);
+        if improved && pruned(&st.inc) {
+            return true;
+        }
     }
     false
 }

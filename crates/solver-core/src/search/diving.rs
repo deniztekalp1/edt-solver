@@ -5,6 +5,7 @@ use crate::problem::{MipProblem, VarType};
 use crate::search::heuristics::{
     FEAS_TOL, HeurCtx, INT_TOL, polish_reduced_solution, verify_original_solution,
 };
+use crate::search::types::to_min_obj;
 use std::collections::VecDeque;
 
 struct DivePropWork {
@@ -309,11 +310,13 @@ pub fn try_diving_heuristic(
             None
         };
 
-        let is_infeas = sol_opt
-            .as_ref()
-            .is_none_or(|s| s.status == LpStatus::Infeasible);
+        let is_infeas = sol_opt.as_ref().is_none_or(|s| {
+            s.status == LpStatus::Infeasible
+                || (s.status == LpStatus::Optimal && lp_hit_cutoff(ctx, s.obj_value))
+        });
         if let Some(sol) = sol_opt
             && sol.status == LpStatus::Optimal
+            && !lp_hit_cutoff(ctx, sol.obj_value)
         {
             cur_primal = sol.primal;
             cur_basis = sol.basis;
@@ -402,13 +405,19 @@ fn try_dive_backtrack(
     ) else {
         return false;
     };
-    if sol.status == LpStatus::Optimal {
+    if sol.status == LpStatus::Optimal && !lp_hit_cutoff(ctx, sol.obj_value) {
         *st.cur_primal = sol.primal;
         *st.cur_basis = sol.basis;
         true
     } else {
         false
     }
+}
+
+#[inline]
+fn lp_hit_cutoff(ctx: &HeurCtx<'_>, orig_obj: f64) -> bool {
+    ctx.best_min_obj
+        .is_some_and(|b| to_min_obj(ctx.orig_problem.obj_sense, orig_obj) >= b - 1e-7)
 }
 
 fn solve_dive_lp(
@@ -427,6 +436,7 @@ fn solve_dive_lp(
         max_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
+        dual_obj_cutoff: ctx.best_min_obj.map(|b| b - 1e-7),
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(lb, ub, Some(basis), &cfg);
@@ -484,11 +494,12 @@ pub fn try_rins_dive(
             .budget
             .lp_time_limit_s(ctx.budget.remaining_secs() * 0.4),
         seed: ctx.seed,
+        dual_obj_cutoff: ctx.best_min_obj.map(|b| b - 1e-7),
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(&sub_lb, &sub_ub, Some(ctx.basis), &cfg);
     *lp_iters_used += sol.iters;
-    if sol.status != LpStatus::Optimal {
+    if sol.status != LpStatus::Optimal || lp_hit_cutoff(ctx, sol.obj_value) {
         return None;
     }
 

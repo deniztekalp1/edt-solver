@@ -8,6 +8,7 @@ use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, RowSense, VarType};
+use crate::search::types::to_min_obj;
 
 pub(super) const INT_TOL: f64 = 1e-6;
 pub(super) const FEAS_TOL: f64 = 1e-6;
@@ -27,6 +28,8 @@ pub struct HeurCtx<'a> {
     pub up_locks: &'a [u32],
     pub budget: Budget,
     pub seed: u64,
+    pub best_min_obj: Option<f64>,
+    pub max_repair_iters: u64,
 }
 
 /// Shared read-only context for [`polish_binary_incumbent`].
@@ -94,7 +97,91 @@ pub fn polish_reduced_solution(reduced: &MipProblem, values: &mut [f64]) {
     }
 }
 
-/// Fast rounding heuristic with lock-guided and nearest-integer strategies plus optional LP repair.
+/// Evaluates the LP minimization objective for a reduced-space vector.
+#[inline]
+fn eval_lp_min_obj(lp: &LpProblem, x: &[f64]) -> f64 {
+    let mut sum = lp.min_obj_offset;
+    for (&c, &v) in lp.obj.iter().zip(x.iter()) {
+        sum += c * v;
+    }
+    sum
+}
+
+/// Computes a rounded integer value for variable `j` under strategy `0..4`.
+#[inline]
+fn round_var_for_strategy(ctx: &HeurCtx<'_>, j: usize, x: f64, strategy: u8) -> f64 {
+    let rounded = match strategy {
+        0 => x.round(),
+        1 => {
+            if ctx.up_locks[j] < ctx.down_locks[j] {
+                x.ceil()
+            } else if ctx.down_locks[j] < ctx.up_locks[j] || ctx.lp.obj[j] >= 0.0 {
+                x.floor()
+            } else {
+                x.ceil()
+            }
+        }
+        2 => x.floor(),
+        _ => x.ceil(),
+    };
+    rounded.clamp(ctx.cur_lb[j], ctx.cur_ub[j])
+}
+
+/// Runs a single cutoff-pruned Dual Simplex LP repair for a rounded integer assignment.
+fn repair_rounded_candidate(
+    ctx: &HeurCtx<'_>,
+    lp_solver: &mut DualSimplexSolver,
+    cand: &[f64],
+    cur_best_min: Option<f64>,
+    work: (&mut Vec<f64>, &mut Vec<f64>),
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    if ctx.max_repair_iters == 0
+        || ctx.budget.remaining_secs() <= 0.02
+        || ctx.budget.lp_iters_exceeded(*lp_iters_used)
+    {
+        return None;
+    }
+    let (repair_lb, repair_ub) = work;
+    repair_lb.clear();
+    repair_lb.extend_from_slice(ctx.cur_lb);
+    repair_ub.clear();
+    repair_ub.extend_from_slice(ctx.cur_ub);
+    for (j, var) in ctx.reduced.vars.iter().enumerate() {
+        if matches!(var.var_type, VarType::Binary | VarType::Integer) {
+            repair_lb[j] = cand[j];
+            repair_ub[j] = cand[j];
+        }
+    }
+    let max_iters =
+        ctx.budget
+            .remaining_lp_iters(*lp_iters_used, ctx.max_repair_iters as usize) as u64;
+    if max_iters == 0 {
+        return None;
+    }
+    let cutoff = cur_best_min.map(|b| b - 1e-7);
+    let cfg = LpConfig {
+        max_iters,
+        time_limit_s: ctx.budget.lp_time_limit_s(0.25),
+        seed: ctx.seed,
+        dual_obj_cutoff: cutoff,
+        ..LpConfig::default()
+    };
+    let sol = lp_solver.solve_with_bounds(repair_lb, repair_ub, Some(ctx.basis), &cfg);
+    *lp_iters_used += sol.iters;
+    if sol.status != LpStatus::Optimal {
+        return None;
+    }
+    if cutoff.is_some_and(|c| to_min_obj(ctx.orig_problem.obj_sense, sol.obj_value) >= c + 1e-9) {
+        return None;
+    }
+    let mut repaired = sol.primal;
+    polish_reduced_solution(ctx.reduced, &mut repaired);
+    let orig_rep = ctx.map.unmap_solution(&repaired);
+    verify_original_solution(ctx.orig_problem, &orig_rep).map(|obj| (obj, orig_rep))
+}
+
+/// Fast rounding heuristic with strategy deduplication, objective cutoff, and optional LP repair.
 #[must_use]
 pub fn try_rounding_heuristic(
     ctx: &HeurCtx<'_>,
@@ -106,82 +193,78 @@ pub fn try_rounding_heuristic(
         return None;
     }
 
-    let n = ctx.reduced.num_vars();
+    let mut base_cand = ctx.lp_primal.to_vec();
+    let mut frac_ints: Vec<usize> = Vec::new();
+    for (j, var) in ctx.reduced.vars.iter().enumerate() {
+        if !matches!(var.var_type, VarType::Binary | VarType::Integer) {
+            continue;
+        }
+        let x = base_cand[j];
+        if (x - x.round()).abs() <= INT_TOL {
+            base_cand[j] = x.round().clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
+        } else {
+            frac_ints.push(j);
+        }
+    }
+
+    let mut cur_best_min = ctx.best_min_obj;
+    if frac_ints.is_empty() {
+        if cur_best_min.is_some_and(|b| eval_lp_min_obj(ctx.lp, &base_cand) >= b - 1e-7) {
+            return None;
+        }
+        let orig_cand = ctx.map.unmap_solution(&base_cand);
+        return verify_original_solution(ctx.orig_problem, &orig_cand).map(|obj| (obj, orig_cand));
+    }
+
     let mut best: Option<(f64, Vec<f64>)> = None;
+    let mut cand = base_cand.clone();
+    let mut tried: Vec<Vec<f64>> = Vec::with_capacity(4);
     let mut repair_lb = Vec::new();
     let mut repair_ub = Vec::new();
+    let max_repairs: u8 = 4;
+    let mut repairs_done = 0u8;
 
     for strategy in 0..4u8 {
-        let mut cand = ctx.lp_primal.to_vec();
-        for j in 0..n {
-            if !matches!(
-                ctx.reduced.vars[j].var_type,
-                VarType::Binary | VarType::Integer
-            ) {
-                continue;
-            }
-            let x = cand[j];
-            if (x - x.round()).abs() <= INT_TOL {
-                cand[j] = x.round().clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
-                continue;
-            }
-            let rounded = match strategy {
-                0 => x.round(),
-                1 => {
-                    if ctx.up_locks[j] < ctx.down_locks[j] {
-                        x.ceil()
-                    } else if ctx.down_locks[j] < ctx.up_locks[j] || ctx.lp.obj[j] >= 0.0 {
-                        x.floor()
-                    } else {
-                        x.ceil()
-                    }
-                }
-                2 => x.floor(),
-                _ => x.ceil(),
-            };
-            cand[j] = rounded.clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
+        let mut frac_vals = Vec::with_capacity(frac_ints.len());
+        for &j in &frac_ints {
+            let v = round_var_for_strategy(ctx, j, base_cand[j], strategy);
+            frac_vals.push(v);
+            cand[j] = v;
+        }
+        if tried.iter().any(|prev| prev == &frac_vals) {
+            continue;
+        }
+        tried.push(frac_vals);
+
+        if !has_continuous
+            && cur_best_min.is_some_and(|b| eval_lp_min_obj(ctx.lp, &cand) >= b - 1e-7)
+        {
+            continue;
         }
 
         let orig_cand = ctx.map.unmap_solution(&cand);
         if let Some(obj) = verify_original_solution(ctx.orig_problem, &orig_cand) {
-            update_best_orig(ctx.orig_problem.obj_sense, &mut best, obj, orig_cand);
+            let min_obj = to_min_obj(ctx.orig_problem.obj_sense, obj);
+            if cur_best_min.is_none_or(|b| min_obj < b - 1e-7) {
+                cur_best_min = Some(min_obj);
+                update_best_orig(ctx.orig_problem.obj_sense, &mut best, obj, orig_cand);
+            }
             continue;
         }
 
-        if has_continuous
-            && ctx.budget.remaining_secs() > 0.02
-            && !ctx.budget.lp_iters_exceeded(*lp_iters_used)
-        {
-            repair_lb.clear();
-            repair_lb.extend_from_slice(ctx.cur_lb);
-            repair_ub.clear();
-            repair_ub.extend_from_slice(ctx.cur_ub);
-            for j in 0..n {
-                if matches!(
-                    ctx.reduced.vars[j].var_type,
-                    VarType::Binary | VarType::Integer
-                ) {
-                    repair_lb[j] = cand[j];
-                    repair_ub[j] = cand[j];
-                }
-            }
-            let max_iters = ctx.budget.remaining_lp_iters(*lp_iters_used, 800) as u64;
-            if max_iters == 0 {
-                break;
-            }
-            let cfg = LpConfig {
-                max_iters,
-                time_limit_s: ctx.budget.lp_time_limit_s(0.25),
-                seed: ctx.seed,
-                ..LpConfig::default()
-            };
-            let sol = lp_solver.solve_with_bounds(&repair_lb, &repair_ub, Some(ctx.basis), &cfg);
-            *lp_iters_used += sol.iters;
-            if sol.status == LpStatus::Optimal {
-                let mut repaired = sol.primal;
-                polish_reduced_solution(ctx.reduced, &mut repaired);
-                let orig_rep = ctx.map.unmap_solution(&repaired);
-                if let Some(obj) = verify_original_solution(ctx.orig_problem, &orig_rep) {
+        if has_continuous && repairs_done < max_repairs {
+            repairs_done += 1;
+            if let Some((obj, orig_rep)) = repair_rounded_candidate(
+                ctx,
+                lp_solver,
+                &cand,
+                cur_best_min,
+                (&mut repair_lb, &mut repair_ub),
+                lp_iters_used,
+            ) {
+                let min_obj = to_min_obj(ctx.orig_problem.obj_sense, obj);
+                if cur_best_min.is_none_or(|b| min_obj < b - 1e-7) {
+                    cur_best_min = Some(min_obj);
                     update_best_orig(ctx.orig_problem.obj_sense, &mut best, obj, orig_rep);
                 }
             }
@@ -385,5 +468,92 @@ fn update_best_orig(sense: ObjSense, best: &mut Option<(f64, Vec<f64>)>, obj: f6
     };
     if better {
         *best = Some((obj, sol));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColIdx;
+    use crate::presolve::PresolveMap;
+    use crate::problem::{ConstraintRow, Variable};
+
+    #[test]
+    fn rounding_respects_cutoff_and_repairs_mixed_integer() {
+        // min x + 2*y  s.t.  2*x + y >= 1.5, x in {0,1}, y >= 0 continuous
+        // LP optimum: x = 0.75, y = 0 (obj = 0.75).
+        // Rounding x -> 1 gives y = 0 (obj = 1.0); rounding x -> 0 repairs y = 1.5 (obj = 3.0).
+        let prob = MipProblem::new(
+            "round_cutoff".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 2.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "c1".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.5,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![2.0, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let map = PresolveMap {
+            orig_num_vars: 2,
+            reduced_to_orig: vec![0, 1],
+            fixed_values: Vec::new(),
+            substitutions: Vec::new(),
+        };
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(root_sol.status, LpStatus::Optimal);
+        let locks = [0u32, 0];
+
+        let mut iters_no_cut = 0u64;
+        let ctx_no_cut = HeurCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            cur_lb: &lp.col_lb,
+            cur_ub: &lp.col_ub,
+            lp_primal: &root_sol.primal,
+            basis: &root_sol.basis,
+            down_locks: &locks,
+            up_locks: &locks,
+            budget: Budget::unbounded(),
+            seed: 42,
+            best_min_obj: None,
+            max_repair_iters: 250,
+        };
+        let res = try_rounding_heuristic(&ctx_no_cut, &mut solver, true, &mut iters_no_cut);
+        assert!(res.is_some(), "must find feasible rounded solution");
+        if let Some((obj, _)) = res {
+            assert!((obj - 1.0).abs() <= 1e-6);
+        }
+
+        // With incumbent already at 1.0, no candidate strictly improves it.
+        let mut iters_cut = 0u64;
+        let ctx_cut = HeurCtx {
+            best_min_obj: Some(1.0),
+            ..ctx_no_cut
+        };
+        assert!(try_rounding_heuristic(&ctx_cut, &mut solver, true, &mut iters_cut).is_none());
     }
 }
