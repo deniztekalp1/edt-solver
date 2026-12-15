@@ -341,7 +341,7 @@ fn collect_probe_lifts(
     branch_one: bool,
     out: &mut Vec<ProbeLift>,
 ) {
-    for &r in inc_rows.iter().take(64) {
+    for &r in inc_rows.iter().take(256) {
         if !st.active_rows[r] {
             continue;
         }

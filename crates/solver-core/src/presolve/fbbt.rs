@@ -71,6 +71,12 @@ pub(super) fn run_fbbt_and_coeff_tightening(
                 }
                 st.lb[j] = eff_l;
                 st.ub[j] = eff_u;
+                if st.var_types[j] == VarType::Integer
+                    && eff_l >= -BOUND_TOL
+                    && eff_u <= 1.0 + BOUND_TOL
+                {
+                    st.var_types[j] = VarType::Binary;
+                }
                 st.stats.bounds_tightened += 1;
                 changed = true;
             }

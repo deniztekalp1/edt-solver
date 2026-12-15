@@ -260,7 +260,7 @@ fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<Dou
             }
             let is_down = (has_lhs && a > 0.0) || (has_rhs && a < 0.0);
             let list = if is_down { &mut down[j] } else { &mut up[j] };
-            if list.len() >= 3 || list.last() == Some(&i) {
+            if list.len() >= 64 || list.last() == Some(&i) {
                 invalid[j] = true;
             } else {
                 list.push(i);
@@ -349,8 +349,15 @@ fn try_eliminate_doubleton_col(
         if st.row_cols[r_sub].len() + st.row_cols[targets[0]].len() > 128 {
             return false;
         }
-    } else if sub_unfixed > 3 || targets.iter().any(|&r| st.row_cols[r].len() > 64) {
-        return false;
+    } else {
+        let max_sub = match targets.len() {
+            2 => 5,
+            3 => 3,
+            _ => 2,
+        };
+        if sub_unfixed > max_sub || targets.iter().any(|&r| st.row_cols[r].len() > 64) {
+            return false;
+        }
     }
 
     let lb_ok = !st.lb[j].is_finite()
@@ -381,9 +388,14 @@ fn try_eliminate_doubleton_col(
     {
         return false;
     }
+    let max_sub_ratio = if (a_sub.abs() - 1.0).abs() <= 1e-9 {
+        1e9
+    } else {
+        1e6
+    };
     if st.row_vals[r_sub]
         .iter()
-        .any(|&a_k| (a_k / a_sub).abs() > 1e4)
+        .any(|&a_k| (a_k / a_sub).abs() > max_sub_ratio)
     {
         return false;
     }
