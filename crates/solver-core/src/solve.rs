@@ -5,10 +5,10 @@ use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
-use crate::problem::{MipProblem, ObjSense};
+use crate::problem::{MipProblem, ObjSense, RowSense};
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
 use crate::stats::{
-    PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent,
+    MatrixDimensions, PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent,
     compute_primal_dual_integral,
 };
 use crate::toggles::SolverToggles;
@@ -98,10 +98,21 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         &config.toggles,
     );
     let presolve_s = presolve_timer.elapsed_s();
+    let (orig_rows, orig_nnz) = count_active_rows_nnz(problem);
+    let (presolved_rows, presolved_nnz) = count_active_rows_nnz(&pre.reduced);
     let pre_telemetry = SubsystemTelemetry {
+        matrix: MatrixDimensions {
+            orig_rows,
+            orig_cols: problem.num_vars(),
+            orig_nnz,
+            presolved_rows,
+            presolved_cols: pre.reduced.num_vars(),
+            presolved_nnz,
+        },
         presolve_fixed_vars: pre.stats.vars_fixed as u64,
         presolve_removed_rows: pre.stats.rows_removed as u64,
         presolve_substitutions: pre.stats.vars_substituted as u64,
+        presolve_passes: pre.stats.passes.clone(),
         ..SubsystemTelemetry::default()
     };
 
@@ -172,15 +183,29 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
 }
 
+fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {
+    let mut rows = 0usize;
+    let mut nnz = 0usize;
+    for r in &problem.rows {
+        if r.sense != RowSense::Free {
+            rows += 1;
+            nnz += r.cols.len();
+        }
+    }
+    (rows, nnz)
+}
+
 fn build_search_finish_metrics(
     out: &crate::search::SearchOutput,
     presolve_s: f64,
     pre_telemetry: &SubsystemTelemetry,
 ) -> FinishMetrics {
     let mut telemetry = out.telemetry.clone();
+    telemetry.matrix = pre_telemetry.matrix.clone();
     telemetry.presolve_fixed_vars = pre_telemetry.presolve_fixed_vars;
     telemetry.presolve_removed_rows = pre_telemetry.presolve_removed_rows;
     telemetry.presolve_substitutions = pre_telemetry.presolve_substitutions;
+    telemetry.presolve_passes = pre_telemetry.presolve_passes.clone();
     FinishMetrics {
         nodes: out.nodes,
         lp_iters: out.lp_iters,

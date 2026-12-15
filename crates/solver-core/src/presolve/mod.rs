@@ -14,7 +14,7 @@ mod probing;
 mod state;
 mod substitutions;
 
-use crate::budget::Budget;
+use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
 use crate::presolve::fbbt::{
     apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
@@ -26,7 +26,9 @@ use crate::presolve::substitutions::{
     eliminate_singleton_eq_cols, substitute_implied_free_cols, substitute_two_var_equalities,
 };
 use crate::problem::MipProblem;
+use crate::stats::PresolvePassStats;
 use crate::toggles::{Component, SolverToggles};
+use std::collections::BTreeMap;
 
 const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
@@ -58,6 +60,45 @@ pub struct PresolveStats {
     pub vars_substituted: usize,
     pub rows_removed: usize,
     pub probing_fixings: usize,
+    pub passes: BTreeMap<String, PresolvePassStats>,
+}
+
+fn run_timed_pass<T, F>(
+    st: &mut PresolveState<'_>,
+    name: &str,
+    cur_nnz: &mut usize,
+    did_change: impl Fn(&T) -> bool,
+    f: F,
+) -> T
+where
+    F: FnOnce(&mut PresolveState<'_>) -> T,
+{
+    let b0 = st.stats.bounds_tightened;
+    let c0 = st.stats.coeffs_tightened;
+    let s0 = st.stats.vars_substituted;
+    let r0 = st.stats.rows_removed;
+    let nnz0 = *cur_nnz;
+    let t0 = Timer::start();
+    let res = f(st);
+    let dt = t0.elapsed_s();
+    let nnz1 = if did_change(&res) {
+        let n = st.active_nnz();
+        *cur_nnz = n;
+        n
+    } else {
+        nnz0
+    };
+    let entry = st.stats.passes.entry(name.to_string()).or_default();
+    entry.calls += 1;
+    entry.bounds_tightened += st.stats.bounds_tightened.saturating_sub(b0) as u64;
+    entry.coeffs_tightened += st.stats.coeffs_tightened.saturating_sub(c0) as u64;
+    entry.vars_substituted += st.stats.vars_substituted.saturating_sub(s0) as u64;
+    entry.rows_removed += st.stats.rows_removed.saturating_sub(r0) as u64;
+    let nnz0_i = i64::try_from(nnz0).unwrap_or(i64::MAX);
+    let nnz1_i = i64::try_from(nnz1).unwrap_or(i64::MAX);
+    entry.nnz_delta += nnz1_i.saturating_sub(nnz0_i);
+    entry.time_s += dt;
+    res
 }
 
 /// Linear variable substitution `x[elim_orig] = offset + sum_k (coeff_k * x[col_k])`
@@ -178,6 +219,124 @@ pub fn presolve_mip_with_budget(
     presolve_mip_with_options(problem, debug_sol, budget, &SolverToggles::default())
 }
 
+struct RoundTrack {
+    cur_nnz: usize,
+    gf2_done: bool,
+    probing_done: bool,
+}
+
+fn timed_pass(
+    st: &mut PresolveState<'_>,
+    name: &str,
+    cur_nnz: &mut usize,
+    f: impl FnOnce(&mut PresolveState<'_>) -> PassResult,
+) -> PassResult {
+    run_timed_pass(st, name, cur_nnz, |r| *r == PassResult::Changed, f)
+}
+
+fn timed_bool(
+    st: &mut PresolveState<'_>,
+    name: &str,
+    cur_nnz: &mut usize,
+    f: impl FnOnce(&mut PresolveState<'_>) -> bool,
+) -> bool {
+    run_timed_pass(st, name, cur_nnz, |b| *b, f)
+}
+
+fn run_presolve_round(
+    st: &mut PresolveState<'_>,
+    round: usize,
+    budget: Budget,
+    toggles: &SolverToggles,
+    track: &mut RoundTrack,
+) -> PassResult {
+    let mut changed = match timed_pass(st, "fbbt_coeff", &mut track.cur_nnz, |s| {
+        run_fbbt_and_coeff_tightening(s, budget)
+    }) {
+        PassResult::Infeasible => return PassResult::Infeasible,
+        PassResult::Changed => true,
+        PassResult::Unchanged => false,
+    };
+    if budget.is_time_exceeded() {
+        return PassResult::Unchanged;
+    }
+    if timed_bool(st, "dual_locking", &mut track.cur_nnz, apply_dual_locking) {
+        changed = true;
+    }
+    if budget.is_time_exceeded() {
+        return PassResult::Unchanged;
+    }
+    let run_slow = round == 0 || !changed;
+    if run_slow {
+        match timed_pass(st, "parallel_rows", &mut track.cur_nnz, merge_parallel_rows) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if toggles.is_enabled(Component::TwoVarSub) && run_slow && !budget.is_time_exceeded() {
+        match timed_pass(
+            st,
+            "two_var_sub",
+            &mut track.cur_nnz,
+            substitute_two_var_equalities,
+        ) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if toggles.is_enabled(Component::SingletonCol)
+        && run_slow
+        && !budget.is_time_exceeded()
+        && timed_bool(st, "singleton_col", &mut track.cur_nnz, |s| {
+            eliminate_singleton_eq_cols(s, budget)
+        })
+    {
+        changed = true;
+    }
+    if toggles.is_enabled(Component::ImpliedFree)
+        && run_slow
+        && !budget.is_time_exceeded()
+        && timed_bool(st, "implied_free", &mut track.cur_nnz, |s| {
+            substitute_implied_free_cols(s, budget)
+        })
+    {
+        changed = true;
+    }
+    if toggles.is_enabled(Component::Gf2)
+        && !changed
+        && !track.gf2_done
+        && !budget.is_time_exceeded()
+    {
+        track.gf2_done = true;
+        match timed_pass(st, "gf2", &mut track.cur_nnz, run_gf2_parity_presolve) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if toggles.is_enabled(Component::Probing)
+        && !changed
+        && !track.probing_done
+        && !budget.is_time_exceeded()
+    {
+        track.probing_done = true;
+        match timed_pass(st, "probing", &mut track.cur_nnz, |s| {
+            run_binary_probing(s, budget)
+        }) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if changed {
+        PassResult::Changed
+    } else {
+        PassResult::Unchanged
+    }
+}
+
 /// Runs sound presolve reductions on `problem` respecting `budget` and component `toggles`.
 #[must_use]
 pub fn presolve_mip_with_options(
@@ -190,85 +349,21 @@ pub fn presolve_mip_with_options(
         Ok(s) => s,
         Err(inf) => return *inf,
     };
-    let mut probing_done = false;
-    let mut gf2_done = false;
+    let mut track = RoundTrack {
+        cur_nnz: st.active_nnz(),
+        gf2_done: false,
+        probing_done: false,
+    };
 
     for round in 0..MAX_PRESOLVE_ROUNDS {
         if round > 0 && budget.is_time_exceeded() {
             break;
         }
         st.stats.rounds = round + 1;
-
-        let mut changed = match run_fbbt_and_coeff_tightening(&mut st, budget) {
+        match run_presolve_round(&mut st, round, budget, toggles, &mut track) {
             PassResult::Infeasible => return st.into_infeasible(),
-            PassResult::Changed => true,
-            PassResult::Unchanged => false,
-        };
-        if budget.is_time_exceeded() {
-            break;
-        }
-        if apply_dual_locking(&mut st) {
-            changed = true;
-        }
-        if budget.is_time_exceeded() {
-            break;
-        }
-
-        if round == 0 || !changed {
-            match merge_parallel_rows(&mut st) {
-                PassResult::Infeasible => return st.into_infeasible(),
-                PassResult::Changed => changed = true,
-                PassResult::Unchanged => {}
-            }
-        }
-        if toggles.is_enabled(Component::TwoVarSub)
-            && (round == 0 || !changed)
-            && !budget.is_time_exceeded()
-        {
-            match substitute_two_var_equalities(&mut st) {
-                PassResult::Infeasible => return st.into_infeasible(),
-                PassResult::Changed => changed = true,
-                PassResult::Unchanged => {}
-            }
-        }
-        if toggles.is_enabled(Component::SingletonCol)
-            && (round == 0 || !changed)
-            && !budget.is_time_exceeded()
-            && eliminate_singleton_eq_cols(&mut st, budget)
-        {
-            changed = true;
-        }
-        if toggles.is_enabled(Component::ImpliedFree)
-            && (round == 0 || !changed)
-            && !budget.is_time_exceeded()
-            && substitute_implied_free_cols(&mut st, budget)
-        {
-            changed = true;
-        }
-        if toggles.is_enabled(Component::Gf2) && !changed && !gf2_done && !budget.is_time_exceeded()
-        {
-            gf2_done = true;
-            match run_gf2_parity_presolve(&mut st) {
-                PassResult::Infeasible => return st.into_infeasible(),
-                PassResult::Changed => changed = true,
-                PassResult::Unchanged => {}
-            }
-        }
-        if toggles.is_enabled(Component::Probing)
-            && !changed
-            && !probing_done
-            && !budget.is_time_exceeded()
-        {
-            probing_done = true;
-            match run_binary_probing(&mut st, budget) {
-                PassResult::Infeasible => return st.into_infeasible(),
-                PassResult::Changed => changed = true,
-                PassResult::Unchanged => {}
-            }
-        }
-
-        if !changed {
-            break;
+            PassResult::Changed => {}
+            PassResult::Unchanged => break,
         }
     }
 
