@@ -2,6 +2,7 @@
 
 use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
+use crate::lp::DualSimplexSolver;
 use crate::problem::MipProblem;
 use crate::search::SearchOutput;
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
@@ -32,6 +33,11 @@ impl SearchMetrics {
         }
     }
 
+    /// Drains accumulated LP telemetry from `solver` into this search run's telemetry.
+    pub(crate) fn drain_lp(&mut self, solver: &mut DualSimplexSolver) {
+        self.telemetry.lp.merge(&solver.take_telemetry());
+    }
+
     /// Computes exclusive search-loop time (total search wall time minus root LP, cuts, heuristics).
     pub(crate) fn exclusive_search_s(&self) -> f64 {
         (self.total_timer.elapsed_s() - self.root_lp_s - self.cuts_s - self.heuristics_s).max(0.0)
@@ -39,7 +45,7 @@ impl SearchMetrics {
 
     /// Builds a [`SearchOutput`] with strictly exclusive phase timings.
     pub(crate) fn finish(
-        self,
+        mut self,
         status: SolveStatus,
         primal_bound: Option<f64>,
         dual_bound: Option<f64>,
@@ -48,6 +54,13 @@ impl SearchMetrics {
         trace: Vec<TraceEvent>,
     ) -> SearchOutput {
         let search_s = self.exclusive_search_s();
+        if self.telemetry.search.time_to_first_feasible_s.is_none() {
+            self.telemetry.search.time_to_first_feasible_s =
+                trace.iter().find_map(|ev| match *ev {
+                    TraceEvent::Incumbent { elapsed_s, .. } => Some(elapsed_s),
+                    _ => None,
+                });
+        }
         SearchOutput {
             status,
             primal_bound,

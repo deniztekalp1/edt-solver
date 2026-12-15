@@ -245,7 +245,25 @@ impl TreeState {
         !self.maybe_propagate_global_units()
     }
 
+    #[inline]
+    pub(super) fn record_open_nodes(&mut self) {
+        let open = self.open_nodes.len() + usize::from(self.active_plunge.is_some());
+        if open > self.metrics.telemetry.search.peak_open_nodes {
+            self.metrics.telemetry.search.peak_open_nodes = open;
+        }
+    }
+
     fn finish(mut self) -> SearchOutput {
+        self.metrics
+            .telemetry
+            .lp
+            .merge(&self.lp_solver.take_telemetry());
+        for w in &mut self.par_workers {
+            self.metrics
+                .telemetry
+                .lp
+                .merge(&w.lp_solver.take_telemetry());
+        }
         self.lp.col_lb = self.root_lb;
         self.lp.col_ub = self.root_ub;
 
@@ -335,6 +353,10 @@ pub fn run_branch_and_bound(
 
     let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
     if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
+        st.metrics
+            .telemetry
+            .lp
+            .merge(&st.lp_solver.take_telemetry());
         let (status, db) = if let Some(p) = st.inc.orig_obj {
             (SolveStatus::Optimal, Some(p))
         } else {
@@ -400,6 +422,7 @@ fn seed_root_children(
             pseudocosts: &mut st.pseudocosts,
             lp_iters: &mut st.metrics.lp_iters,
             sb_lp_iters: &mut st.sb_lp_iters,
+            telemetry: &mut st.metrics.telemetry,
         },
     );
 
@@ -414,6 +437,7 @@ fn seed_root_children(
                 basis: root_basis,
             };
             push_children(&meta, &[], &mut st.next_node_id, &mut st.open_nodes);
+            st.record_open_nodes();
             true
         }
         BranchChoice::DomainFixed {
@@ -438,9 +462,13 @@ fn seed_root_children(
                 parent_frac: 0.5,
             });
             st.next_node_id += 1;
+            st.record_open_nodes();
             true
         }
-        BranchChoice::Infeasible => false,
+        BranchChoice::Infeasible => {
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            false
+        }
         BranchChoice::AllIntegral => true,
     }
 }

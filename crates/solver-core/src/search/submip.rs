@@ -9,6 +9,7 @@ use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::types::{BoundChange, SearchConfig};
 use crate::search::{BOUND_TOL, run_branch_and_bound};
+use crate::stats::LpTelemetry;
 use crate::toggles::SolverToggles;
 use crate::types::ExactLpDual;
 
@@ -150,6 +151,7 @@ fn solve_submip_candidate(
     sub_mip: &MipProblem,
     size_caps: (usize, usize),
     lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
 ) -> Option<(f64, Vec<f64>)> {
     let sub_pre = presolve_mip_with_options(sub_mip, None, req.budget, req.toggles);
     let cand_sub_sol = match sub_pre.status {
@@ -180,6 +182,7 @@ fn solve_submip_candidate(
             let sub_out =
                 run_branch_and_bound(&sub_prob, &sub_cfg, None, req.budget, Vec::new(), None);
             *lp_iters += sub_out.lp_iters;
+            lp_tel.merge(&sub_out.telemetry.lp);
             sub_out.solution?
         }
     };
@@ -189,7 +192,11 @@ fn solve_submip_candidate(
 }
 
 /// Relaxation Enforced Neighborhood Search (RENS) Sub-MIP heuristic.
-pub(super) fn try_rens_submip(req: &SubMipReq<'_>, lp_iters: &mut u64) -> Option<(f64, Vec<f64>)> {
+pub(super) fn try_rens_submip(
+    req: &SubMipReq<'_>,
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> Option<(f64, Vec<f64>)> {
     if req.budget.remaining_secs() <= 0.03 || req.budget.lp_iters_exceeded(*lp_iters) {
         return None;
     }
@@ -224,7 +231,7 @@ pub(super) fn try_rens_submip(req: &SubMipReq<'_>, lp_iters: &mut u64) -> Option
     if fixed_cnt * 100 < int_cnt * 35 || fixed_cnt + 2 > int_cnt {
         return None;
     }
-    solve_submip_candidate(req, &sub_mip, (1_200, 2_500), lp_iters)
+    solve_submip_candidate(req, &sub_mip, (1_200, 2_500), lp_iters, lp_tel)
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS).
@@ -232,6 +239,7 @@ pub(super) fn try_rins_submip(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
     lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
 ) -> Option<(f64, Vec<f64>)> {
     if req.budget.remaining_secs() <= 0.02 || req.budget.lp_iters_exceeded(*lp_iters) {
         return None;
@@ -291,5 +299,5 @@ pub(super) fn try_rins_submip(
     if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
         return None;
     }
-    solve_submip_candidate(req, &sub_mip, (700, 1_500), lp_iters)
+    solve_submip_candidate(req, &sub_mip, (700, 1_500), lp_iters, lp_tel)
 }

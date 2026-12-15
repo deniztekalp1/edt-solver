@@ -37,10 +37,18 @@ FIXTURE_DIR = BENCH_DIR / "tier0_fixtures"
 REGRESSION_DIR = ROOT / "tests" / "regressions"
 CACHE_DIR = BENCH_DIR / "cache" / "instances"
 TOOLS_DIR = BENCH_DIR / "tools"
-SOLCHECKER_BIN = TOOLS_DIR / "bin" / "solchecker"
+SOLCHECKER_BIN = (
+    Path(os.environ["SOLCHECKER_BIN"])
+    if os.environ.get("SOLCHECKER_BIN")
+    else TOOLS_DIR / "bin" / "solchecker"
+)
 SOLU_FILE = MANIFEST_DIR / "miplib2017-v38.solu"
 TIER0_SOLU_FILE = FIXTURE_DIR / "tier0.solu"
-RUST_SOLVER_BIN = ROOT / "target" / "release" / "solver"
+RUST_SOLVER_BIN = (
+    Path(os.environ["SOLVER_BIN"])
+    if os.environ.get("SOLVER_BIN")
+    else ROOT / "target" / "release" / "solver"
+)
 
 MIPLIB_INSTANCE_BASE = "https://miplib.zib.de/WebData/instances"
 SOLCHECKER_ZIP_URL = "https://miplib.zib.de/downloads/miplib2017-testscript-v1.0.4.zip"
@@ -86,6 +94,54 @@ class RunResult:
     heuristics_s: float | None = None
     search_s: float | None = None
     primal_dual_integral: float | None = None
+    root_lp_bound: float | None = None
+    orig_rows: int | None = None
+    orig_cols: int | None = None
+    orig_nnz: int | None = None
+    presolved_rows: int | None = None
+    presolved_cols: int | None = None
+    presolved_nnz: int | None = None
+    root_bound_after_cuts: float | None = None
+    time_to_first_feasible_s: float | None = None
+    lp_refactorizations: int | None = None
+    strong_branch_time_s: float | None = None
+
+
+CSV_FIELDNAMES: list[str] = [
+    "instance",
+    "solver",
+    "status",
+    "primal",
+    "dual",
+    "gap_pct",
+    "nodes",
+    "wall_time_s",
+    "internal_time_s",
+    "lp_iters",
+    "cuts_applied",
+    "parse_s",
+    "presolve_s",
+    "root_lp_s",
+    "cuts_s",
+    "heuristics_s",
+    "search_s",
+    "primal_dual_integral",
+    "check_ok",
+    "solchecker_ok",
+    "solu_ok",
+    "errors",
+    "root_lp_bound",
+    "orig_rows",
+    "orig_cols",
+    "orig_nnz",
+    "presolved_rows",
+    "presolved_cols",
+    "presolved_nnz",
+    "root_bound_after_cuts",
+    "time_to_first_feasible_s",
+    "lp_refactorizations",
+    "strong_branch_time_s",
+]
 
 
 def parse_solu(path: Path) -> dict[str, SoluEntry]:
@@ -317,6 +373,17 @@ def run_rust_solver(mps: Path, time_limit: float, seed: int, workdir: Path) -> t
         )
     data = json.loads(json_path.read_text())
     phases = data.get("phases") or {}
+    tel = data.get("telemetry") or {}
+    mat = tel.get("matrix") or {}
+    lp_tel = tel.get("lp") or {}
+    search_tel = tel.get("search") or {}
+
+    def _opt(*pairs: tuple[dict, str]):
+        for src, key in pairs:
+            if isinstance(src, dict) and src.get(key) is not None:
+                return src.get(key)
+        return None
+
     return (
         {
             "status": data.get("status", "UNKNOWN"),
@@ -334,6 +401,22 @@ def run_rust_solver(mps: Path, time_limit: float, seed: int, workdir: Path) -> t
             "heuristics_s": phases.get("heuristics_s"),
             "search_s": phases.get("search_s"),
             "primal_dual_integral": data.get("primal_dual_integral"),
+            "root_lp_bound": _opt((tel, "root_lp_bound"), (search_tel, "root_bound_before_cuts"), (data, "root_lp_bound")),
+            "orig_rows": _opt((mat, "orig_rows"), (tel, "orig_rows"), (data, "orig_rows")),
+            "orig_cols": _opt((mat, "orig_cols"), (tel, "orig_cols"), (data, "orig_cols")),
+            "orig_nnz": _opt((mat, "orig_nnz"), (tel, "orig_nnz"), (data, "orig_nnz")),
+            "presolved_rows": _opt((mat, "presolved_rows"), (tel, "presolved_rows"), (data, "presolved_rows")),
+            "presolved_cols": _opt((mat, "presolved_cols"), (tel, "presolved_cols"), (data, "presolved_cols")),
+            "presolved_nnz": _opt((mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")),
+            "root_bound_after_cuts": _opt((search_tel, "root_bound_after_cuts"), (tel, "root_bound_after_cuts"), (data, "root_bound_after_cuts")),
+            "time_to_first_feasible_s": _opt((search_tel, "time_to_first_feasible_s"), (tel, "time_to_first_feasible_s"), (data, "time_to_first_feasible_s")),
+            "lp_refactorizations": _opt((lp_tel, "refactorizations"), (tel, "lp_refactorizations"), (data, "lp_refactorizations")),
+            "strong_branch_time_s": _opt(
+                (search_tel, "strong_branch_time_s"),
+                (tel, "strong_branch_time_s"),
+                (phases, "strong_branch_time_s"),
+                (data, "strong_branch_time_s"),
+            ),
             "error": None,
         },
         sol_path if sol_path.exists() else None,
@@ -364,6 +447,138 @@ def highs_available() -> bool:
         return True
     except ImportError:
         return False
+
+
+def _parse_finite_float(tok: str) -> float | None:
+    s = tok.strip()
+    if not s or s.lower() in ("inf", "+inf", "-inf", "large", "nan", "-", "--", "infinite"):
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(val) or abs(val) >= 1e19:
+        return None
+    return val
+
+
+_RE_HIGHS_ORIG = re.compile(
+    r"(?:MIP|LP)\s+\S+\s+has\s+(\d+)\s+rows?;\s+(\d+)\s+cols?;\s+(\d+)\s+nonzeros?"
+)
+_RE_HIGHS_PRE_RED = re.compile(
+    r"Presolve reductions:\s+rows\s+(\d+)\([^)]*\);\s+columns\s+(\d+)\([^)]*\);\s+nonzeros\s+(\d+)\([^)]*\)"
+)
+_RE_HIGHS_NODE_ROW = re.compile(
+    r"^\s*(?:[A-Za-z]\s+)?(\d+)\s+\d+\s+\d+\s+[0-9.]+%\s+"
+    r"([+-]?(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|inf))\s+"
+    r"([+-]?(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|inf))\s+"
+    r"(?:[0-9.]+%|Large|inf)\s+(\d+)\s+\d+\s+\d+\s+(\d+)\s+([0-9.]+)s"
+)
+
+
+def parse_highs_log(out: str) -> dict:
+    """Extracts rich telemetry metrics from HiGHS CLI stdout/stderr."""
+    orig_rows: int | None = None
+    orig_cols: int | None = None
+    orig_nnz: int | None = None
+    presolved_rows: int | None = None
+    presolved_cols: int | None = None
+    presolved_nnz: int | None = None
+    presolve_s: float | None = None
+    internal_time_s: float | None = None
+    nodes: int | None = None
+    lp_iters: int | None = None
+    primal_dual_integral: float | None = None
+    root_lp_bound: float | None = None
+    root_bound_after_cuts: float | None = None
+    time_to_first_feasible_s: float | None = None
+    cuts_applied: int | None = None
+    presolve_solved = False
+    dual_report: float | None = None
+
+    lines = out.splitlines()
+    prev_cuts = 0
+    accum_cuts = 0
+    saw_node_row = False
+
+    for idx, line in enumerate(lines):
+        if orig_rows is None and (m := _RE_HIGHS_ORIG.search(line)):
+            orig_rows, orig_cols, orig_nnz = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m := _RE_HIGHS_PRE_RED.search(line):
+            presolved_rows, presolved_cols, presolved_nnz = (
+                int(m.group(1)),
+                int(m.group(2)),
+                int(m.group(3)),
+            )
+        if (
+            "Presolve: Optimal" in line
+            or "Presolve: Infeasible" in line
+            or "Presolve: Unbounded" in line
+        ):
+            presolve_solved = True
+            presolved_rows, presolved_cols, presolved_nnz = 0, 0, 0
+
+        if m := _RE_HIGHS_NODE_ROW.match(line):
+            saw_node_row = True
+            n_proc = int(m.group(1))
+            bound = _parse_finite_float(m.group(2))
+            sol_val = _parse_finite_float(m.group(3))
+            cuts = int(m.group(4))
+            iters = int(m.group(5))
+            t_s = float(m.group(6))
+            if cuts < prev_cuts:
+                accum_cuts += prev_cuts
+            prev_cuts = cuts
+            if sol_val is not None and time_to_first_feasible_s is None:
+                time_to_first_feasible_s = t_s
+            if n_proc == 0 and bound is not None:
+                if cuts == 0 and iters > 0 and root_lp_bound is None:
+                    root_lp_bound = bound
+                root_bound_after_cuts = bound
+
+        if m := re.match(r"^\s*Timing\s+([0-9.]+)\s*$", line):
+            internal_time_s = float(m.group(1))
+        elif m := re.match(r"^\s*([0-9.]+)\s+\(Presolve\)\s*$", line):
+            presolve_s = float(m.group(1))
+            # If HiGHS breaks out main MIP vs subMIP presolve right underneath, use main MIP presolve time.
+            if idx + 1 < len(lines):
+                m_mip = re.match(r"^\s*MIP\s+time\s+\[calls\]\s*=\s*([0-9.]+)", lines[idx + 1])
+                if m_mip:
+                    presolve_s = float(m_mip.group(1))
+        elif m := re.match(r"^\s*Nodes\s+(\d+)\s*$", line):
+            nodes = int(m.group(1))
+        elif m := re.match(r"^\s*(?:LP|Simplex)\s+iterations\s+(\d+)\s*$", line):
+            lp_iters = int(m.group(1))
+        elif m := re.match(r"^\s*P-D integral\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$", line):
+            primal_dual_integral = _parse_finite_float(m.group(1))
+        elif m := re.match(r"^\s*Dual bound\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$", line):
+            dual_report = _parse_finite_float(m.group(1))
+
+    if saw_node_row:
+        cuts_applied = accum_cuts + prev_cuts
+    if presolve_solved and root_lp_bound is None and dual_report is not None:
+        root_lp_bound = dual_report
+    if root_bound_after_cuts is None and root_lp_bound is not None:
+        root_bound_after_cuts = root_lp_bound
+
+    return {
+        "internal_time_s": internal_time_s,
+        "nodes": nodes,
+        "lp_iters": lp_iters,
+        "cuts_applied": cuts_applied,
+        "presolve_s": presolve_s,
+        "primal_dual_integral": primal_dual_integral,
+        "root_lp_bound": root_lp_bound,
+        "root_bound_after_cuts": root_bound_after_cuts,
+        "time_to_first_feasible_s": time_to_first_feasible_s,
+        "orig_rows": orig_rows,
+        "orig_cols": orig_cols,
+        "orig_nnz": orig_nnz,
+        "presolved_rows": presolved_rows,
+        "presolved_cols": presolved_cols,
+        "presolved_nnz": presolved_nnz,
+        "dual_report": dual_report,
+    }
 
 
 def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
@@ -400,6 +615,9 @@ def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tupl
     if status == "OPTIMAL" and primal is not None and dual is None:
         dual = primal
     nodes = int(info.mip_node_count) if info.mip_node_count >= 0 else None
+    lp_iters = int(info.simplex_iteration_count) if getattr(info, "simplex_iteration_count", -1) >= 0 else None
+    pdi_raw = getattr(info, "primal_dual_integral", None)
+    pdi = float(pdi_raw) if pdi_raw is not None and math.isfinite(pdi_raw) else None
     if has_feasible:
         sol = h.getSolution()
         lp = h.getLp()
@@ -414,6 +632,8 @@ def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tupl
             "primal": primal,
             "dual": dual,
             "nodes": nodes,
+            "lp_iters": lp_iters,
+            "primal_dual_integral": pdi,
             "wall_time_s": elapsed,
             "error": None,
         },
@@ -460,11 +680,12 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
         )
     elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
+    parsed = parse_highs_log(out)
 
     status = "UNKNOWN"
     primal: float | None = None
     dual: float | None = None
-    nodes: int | None = None
+    nodes: int | None = parsed.get("nodes")
     has_feasible = False
 
     if raw_sol.exists():
@@ -499,11 +720,16 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
                         vals[parts[0]] = float(parts[1])
             write_miplib_sol(miplib_sol, primal, vals)
 
-    m_nodes = re.search(r"Nodes\s+(\d+)", out)
-    if m_nodes:
-        nodes = int(m_nodes.group(1))
+    if dual is None and parsed.get("dual_report") is not None:
+        dual = parsed["dual_report"]
+    if nodes is None:
+        m_nodes = re.search(r"Nodes\s+(\d+)", out)
+        if m_nodes:
+            nodes = int(m_nodes.group(1))
     if status == "UNKNOWN":
         m_ms = re.search(r"Model status\s*:\s*(.+)", out)
+        if not m_ms:
+            m_ms = re.search(r"^\s*Status\s+(.+?)\s*$", out, re.MULTILINE)
         if m_ms:
             status = parse_highs_model_status(m_ms.group(1))
         elif "Time limit reached" in out or "Parser reached timeout" in out:
@@ -523,10 +749,287 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
             "dual": dual,
             "nodes": nodes,
             "wall_time_s": elapsed,
+            "internal_time_s": parsed.get("internal_time_s"),
+            "lp_iters": parsed.get("lp_iters"),
+            "cuts_applied": parsed.get("cuts_applied"),
+            "presolve_s": parsed.get("presolve_s"),
+            "primal_dual_integral": parsed.get("primal_dual_integral"),
+            "root_lp_bound": parsed.get("root_lp_bound"),
+            "root_bound_after_cuts": parsed.get("root_bound_after_cuts"),
+            "time_to_first_feasible_s": parsed.get("time_to_first_feasible_s"),
+            "orig_rows": parsed.get("orig_rows"),
+            "orig_cols": parsed.get("orig_cols"),
+            "orig_nnz": parsed.get("orig_nnz"),
+            "presolved_rows": parsed.get("presolved_rows"),
+            "presolved_cols": parsed.get("presolved_cols"),
+            "presolved_nnz": parsed.get("presolved_nnz"),
             "error": err,
         },
         miplib_sol if miplib_sol.exists() else None,
     )
+
+
+def parse_scip_log(out: str) -> dict:
+    """Extracts status, bounds, and rich telemetry from SCIP stdout (including `display statistics`)."""
+    status = "UNKNOWN"
+    m_stat = re.search(r"SCIP Status\s*:\s*(.+)", out)
+    if m_stat:
+        st = m_stat.group(1).lower()
+        if "optimal solution found" in st:
+            status = "OPTIMAL"
+        elif "infeasible" in st and "unbounded" in st:
+            status = "INFEASIBLE_OR_UNBOUNDED"
+        elif "infeasible" in st:
+            status = "INFEASIBLE"
+        elif "unbounded" in st:
+            status = "UNBOUNDED"
+        elif "time limit" in st:
+            status = "TIME_LIMIT"
+        elif "node limit" in st:
+            status = "NODE_LIMIT"
+
+    primal: float | None = None
+    dual: float | None = None
+    nodes: int | None = None
+    internal_time_s: float | None = None
+    parse_s: float | None = None
+    presolve_s: float | None = None
+    root_lp_s: float | None = None
+    cuts_s: float | None = None
+    heuristics_s: float | None = None
+    lp_iters: int | None = None
+    cuts_applied: int | None = None
+    primal_dual_integral: float | None = None
+    root_lp_bound: float | None = None
+    root_bound_after_cuts: float | None = None
+    time_to_first_feasible_s: float | None = None
+    strong_branch_time_s: float | None = None
+    orig_rows: int | None = None
+    orig_cols: int | None = None
+    presolved_rows: int | None = None
+    presolved_cols: int | None = None
+    presolved_nnz: int | None = None
+    presolve_solved = False
+
+    m_p = re.search(r"Primal Bound\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", out)
+    if m_p:
+        primal = _parse_finite_float(m_p.group(1))
+    m_d = re.search(r"Dual Bound\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", out)
+    if m_d:
+        dual = _parse_finite_float(m_d.group(1))
+    m_n = re.search(r"Solving Nodes\s*:\s*(\d+)", out)
+    if m_n:
+        nodes = int(m_n.group(1))
+    m_st = re.search(r"Solving Time \(sec\)\s*:\s*([0-9.]+)", out)
+    if m_st:
+        internal_time_s = float(m_st.group(1))
+    m_pt = re.search(r"Presolving Time\s*:\s*([0-9.]+)", out)
+    if m_pt:
+        presolve_s = float(m_pt.group(1))
+
+    if (
+        "presolving solved problem" in out
+        or "presolving detected infeasibility" in out
+        or "presolving detected unboundedness" in out
+    ):
+        presolve_solved = True
+
+    m_orig_line = re.search(
+        r"original problem has\s+(\d+)\s+variables.*?and\s+(\d+)\s+constraints", out
+    )
+    if m_orig_line:
+        orig_cols = int(m_orig_line.group(1))
+        orig_rows = int(m_orig_line.group(2))
+    m_pre_line = re.search(
+        r"presolved problem has\s+(\d+)\s+variables.*?and\s+(\d+)\s+constraints", out
+    )
+    if m_pre_line:
+        presolved_cols = int(m_pre_line.group(1))
+        presolved_rows = int(m_pre_line.group(2))
+
+    # Section-aware scan of `display statistics` output
+    section: str | None = None
+    lp_iter_sum = 0
+    saw_lp_section = False
+    cutsel_applied = 0
+    saw_cutsel = False
+    sep_applied = 0
+    saw_sep = False
+    sep_time = 0.0
+    heur_time = 0.0
+    saw_heur = False
+
+    for line in out.splitlines():
+        if line.startswith("Total Time"):
+            section = "total_time"
+            if internal_time_s is None:
+                m_tt = re.search(r"Total Time\s*:\s*([0-9.]+)", line)
+                if m_tt:
+                    internal_time_s = float(m_tt.group(1))
+            continue
+        elif line.startswith("Original Problem"):
+            section = "orig_problem"
+            continue
+        elif line.startswith("Presolved Problem"):
+            section = "presolved_problem"
+            continue
+        elif line.startswith("Separators"):
+            section = "separators"
+            saw_sep = True
+            continue
+        elif line.startswith("Cutselectors"):
+            section = "cutselectors"
+            saw_cutsel = True
+            continue
+        elif line.startswith("Primal Heuristics"):
+            section = "heuristics"
+            saw_heur = True
+            continue
+        elif line.startswith("LP ") or line.startswith("LP\t") or line.startswith("LP:"):
+            section = "lp"
+            saw_lp_section = True
+            continue
+        elif line.startswith("Root Node"):
+            section = "root_node"
+            continue
+        elif line.startswith("Solution "):
+            section = "solution"
+            continue
+        elif line.startswith("Integrals"):
+            section = "integrals"
+            continue
+        elif line and not line[0].isspace() and ":" in line:
+            section = None
+            continue
+
+        if section == "total_time":
+            if m := re.match(r"^\s*reading\s*:\s*([0-9.]+)", line):
+                parse_s = float(m.group(1))
+            elif presolve_s is None and (m := re.match(r"^\s*presolving\s*:\s*([0-9.]+)", line)):
+                presolve_s = float(m.group(1))
+        elif section == "orig_problem":
+            if m := re.match(r"^\s*Variables\s*:\s*(\d+)", line):
+                orig_cols = int(m.group(1))
+            elif m := re.match(r"^\s*Constraints\s*:\s*(\d+)\s+initial", line):
+                orig_rows = int(m.group(1))
+        elif section == "presolved_problem":
+            if m := re.match(r"^\s*Variables\s*:\s*(\d+)", line):
+                presolved_cols = int(m.group(1))
+            elif m := re.match(r"^\s*Constraints\s*:\s*(\d+)\s+initial", line):
+                presolved_rows = int(m.group(1))
+            elif m := re.match(r"^\s*Nonzeros\s*:\s*(\d+)\s+constraint", line):
+                presolved_nnz = int(m.group(1))
+        elif section == "separators":
+            stripped = line.strip()
+            if not stripped or stripped.startswith(">"):
+                continue
+            if ":" in stripped:
+                name_part, rest = stripped.split(":", 1)
+                toks = rest.split()
+                if toks:
+                    t_val = _parse_finite_float(toks[0])
+                    if t_val is not None:
+                        sep_time += t_val
+                if name_part.strip() != "cut pool" and len(toks) >= 10 and toks[9].isdigit():
+                    sep_applied += int(toks[9])
+        elif section == "cutselectors":
+            if ":" in line:
+                _, rest = line.split(":", 1)
+                toks = rest.split()
+                if len(toks) >= 6:
+                    t_val = _parse_finite_float(toks[0])
+                    if t_val is not None:
+                        sep_time += t_val
+                    if toks[4].isdigit() and toks[5].isdigit():
+                        cutsel_applied += int(toks[4]) + int(toks[5])
+        elif section == "heuristics":
+            if ":" in line:
+                _, rest = line.split(":", 1)
+                toks = rest.split()
+                if toks:
+                    t_val = _parse_finite_float(toks[0])
+                    if t_val is not None:
+                        heur_time += t_val
+        elif section == "lp":
+            # Exclude "(at root node)" sub-row under strong branching to avoid double counting.
+            m_lp = re.match(
+                r"^\s*(primal LP|dual LP|lex dual LP|barrier LP|resolve instable|"
+                r"diving/probing LP|strong branching|conflict analysis)\s*:\s*"
+                r"([0-9.]+)\s+(\d+)\s+(\d+)",
+                line,
+            )
+            if m_lp:
+                kind = m_lp.group(1)
+                t_val = float(m_lp.group(2))
+                iters = int(m_lp.group(4))
+                lp_iter_sum += iters
+                if kind == "strong branching":
+                    strong_branch_time_s = t_val
+        elif section == "root_node":
+            if m := re.match(
+                r"^\s*First LP value\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", line
+            ):
+                root_lp_bound = _parse_finite_float(m.group(1))
+            elif m := re.match(r"^\s*First LP Time\s*:\s*([0-9.]+)", line):
+                root_lp_s = float(m.group(1))
+            elif m := re.match(
+                r"^\s*Final Dual Bound\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", line
+            ):
+                root_bound_after_cuts = _parse_finite_float(m.group(1))
+        elif section == "solution":
+            if m := re.search(r"First Solution\s*:.*?\b([0-9.]+)\s+seconds", line):
+                time_to_first_feasible_s = float(m.group(1))
+        elif section == "integrals":
+            # SCIP reports primal-dual integral in percentage-seconds (100 * integral_0^T gamma(t) dt).
+            # Divide by 100.0 so units match Berthold [0, 1] * seconds used by solver and HiGHS.
+            if m := re.match(
+                r"^\s*primal-dual\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", line
+            ):
+                pdi_pct_s = _parse_finite_float(m.group(1))
+                if pdi_pct_s is not None:
+                    primal_dual_integral = pdi_pct_s / 100.0
+
+    if presolve_solved:
+        presolved_rows, presolved_cols, presolved_nnz = 0, 0, 0
+    if saw_lp_section:
+        lp_iters = lp_iter_sum
+    if saw_cutsel:
+        cuts_applied = cutsel_applied
+    elif saw_sep:
+        cuts_applied = sep_applied
+    if saw_sep or saw_cutsel:
+        cuts_s = round(sep_time, 6)
+    if saw_heur:
+        heuristics_s = round(heur_time, 6)
+    if root_bound_after_cuts is None and root_lp_bound is not None:
+        root_bound_after_cuts = root_lp_bound
+
+    return {
+        "status": status,
+        "primal": primal,
+        "dual": dual,
+        "nodes": nodes,
+        "internal_time_s": internal_time_s,
+        "parse_s": parse_s,
+        "presolve_s": presolve_s,
+        "root_lp_s": root_lp_s,
+        "cuts_s": cuts_s,
+        "heuristics_s": heuristics_s,
+        "lp_iters": lp_iters,
+        "cuts_applied": cuts_applied,
+        "primal_dual_integral": primal_dual_integral,
+        "root_lp_bound": root_lp_bound,
+        "root_bound_after_cuts": root_bound_after_cuts,
+        "time_to_first_feasible_s": time_to_first_feasible_s,
+        "strong_branch_time_s": strong_branch_time_s,
+        "orig_rows": orig_rows,
+        "orig_cols": orig_cols,
+        "orig_nnz": None,
+        "presolved_rows": presolved_rows,
+        "presolved_cols": presolved_cols,
+        "presolved_nnz": presolved_nnz,
+        "presolve_solved": presolve_solved,
+    }
 
 
 def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
@@ -546,6 +1049,8 @@ def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[di
         "optimize",
         "-c",
         f"write solution {raw_sol}",
+        "-c",
+        "display statistics",
         "-c",
         "quit",
     ]
@@ -570,38 +1075,8 @@ def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[di
         )
     elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
-
-    status = "UNKNOWN"
-    m_stat = re.search(r"SCIP Status\s*:\s*(.+)", out)
-    if m_stat:
-        st = m_stat.group(1).lower()
-        if "optimal solution found" in st:
-            status = "OPTIMAL"
-        elif "infeasible" in st and "unbounded" in st:
-            status = "INFEASIBLE_OR_UNBOUNDED"
-        elif "infeasible" in st:
-            status = "INFEASIBLE"
-        elif "unbounded" in st:
-            status = "UNBOUNDED"
-        elif "time limit" in st:
-            status = "TIME_LIMIT"
-
-    primal: float | None = None
-    dual: float | None = None
-    nodes: int | None = None
-    m_p = re.search(r"Primal Bound\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", out)
-    if m_p:
-        val = float(m_p.group(1))
-        if abs(val) < 1e19:
-            primal = val
-    m_d = re.search(r"Dual Bound\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", out)
-    if m_d:
-        val = float(m_d.group(1))
-        if abs(val) < 1e19:
-            dual = val
-    m_n = re.search(r"Solving Nodes\s*:\s*(\d+)", out)
-    if m_n:
-        nodes = int(m_n.group(1))
+    parsed = parse_scip_log(out)
+    primal = parsed["primal"]
 
     if raw_sol.exists() and primal is not None:
         vals: dict[str, float] = {}
@@ -618,15 +1093,10 @@ def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[di
                 vals[parts[0]] = float(parts[1])
         write_miplib_sol(miplib_sol, sol_obj, vals)
 
+    parsed["wall_time_s"] = elapsed
+    parsed["error"] = None if proc.returncode == 0 else f"scip exit={proc.returncode}"
     return (
-        {
-            "status": status,
-            "primal": primal,
-            "dual": dual,
-            "nodes": nodes,
-            "wall_time_s": elapsed,
-            "error": None if proc.returncode == 0 else f"scip exit={proc.returncode}",
-        },
+        parsed,
         miplib_sol if miplib_sol.exists() else None,
     )
 
@@ -992,7 +1462,129 @@ def eval_one(
             heuristics_s=res.get("heuristics_s"),
             search_s=res.get("search_s"),
             primal_dual_integral=res.get("primal_dual_integral"),
+            root_lp_bound=res.get("root_lp_bound"),
+            orig_rows=res.get("orig_rows"),
+            orig_cols=res.get("orig_cols"),
+            orig_nnz=res.get("orig_nnz"),
+            presolved_rows=res.get("presolved_rows"),
+            presolved_cols=res.get("presolved_cols"),
+            presolved_nnz=res.get("presolved_nnz"),
+            root_bound_after_cuts=res.get("root_bound_after_cuts"),
+            time_to_first_feasible_s=res.get("time_to_first_feasible_s"),
+            lp_refactorizations=res.get("lp_refactorizations"),
+            strong_branch_time_s=res.get("strong_branch_time_s"),
         )
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(ROOT.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def _parse_opt_float(val: str | None) -> float | None:
+    if val is None or val.strip() == "":
+        return None
+    return float(val)
+
+
+def _parse_opt_int(val: str | None) -> int | None:
+    if val is None or val.strip() == "":
+        return None
+    return int(float(val))
+
+
+def _parse_opt_bool(val: str | None) -> bool | None:
+    if val is None or val.strip() == "":
+        return None
+    low = val.strip().lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    return None
+
+
+def result_to_csv_row(r: RunResult) -> dict:
+    row = asdict(r)
+    row["errors"] = "; ".join(r.errors)
+    return row
+
+
+def csv_row_to_result(row: dict[str, str]) -> RunResult:
+    err_str = (row.get("errors") or "").strip()
+    errors = [e.strip() for e in err_str.split(";") if e.strip()] if err_str else []
+    check_ok = _parse_opt_bool(row.get("check_ok"))
+    solu_ok = _parse_opt_bool(row.get("solu_ok"))
+    return RunResult(
+        instance=row["instance"],
+        solver=row["solver"],
+        status=row["status"],
+        primal=_parse_opt_float(row.get("primal")),
+        dual=_parse_opt_float(row.get("dual")),
+        gap_pct=_parse_opt_float(row.get("gap_pct")),
+        nodes=_parse_opt_int(row.get("nodes")),
+        wall_time_s=float(row.get("wall_time_s") or 0.0),
+        check_ok=True if check_ok is None else check_ok,
+        solchecker_ok=_parse_opt_bool(row.get("solchecker_ok")),
+        solu_ok=True if solu_ok is None else solu_ok,
+        errors=errors,
+        internal_time_s=_parse_opt_float(row.get("internal_time_s")),
+        lp_iters=_parse_opt_int(row.get("lp_iters")),
+        cuts_applied=_parse_opt_int(row.get("cuts_applied")),
+        parse_s=_parse_opt_float(row.get("parse_s")),
+        presolve_s=_parse_opt_float(row.get("presolve_s")),
+        root_lp_s=_parse_opt_float(row.get("root_lp_s")),
+        cuts_s=_parse_opt_float(row.get("cuts_s")),
+        heuristics_s=_parse_opt_float(row.get("heuristics_s")),
+        search_s=_parse_opt_float(row.get("search_s")),
+        primal_dual_integral=_parse_opt_float(row.get("primal_dual_integral")),
+        root_lp_bound=_parse_opt_float(row.get("root_lp_bound")),
+        orig_rows=_parse_opt_int(row.get("orig_rows")),
+        orig_cols=_parse_opt_int(row.get("orig_cols")),
+        orig_nnz=_parse_opt_int(row.get("orig_nnz")),
+        presolved_rows=_parse_opt_int(row.get("presolved_rows")),
+        presolved_cols=_parse_opt_int(row.get("presolved_cols")),
+        presolved_nnz=_parse_opt_int(row.get("presolved_nnz")),
+        root_bound_after_cuts=_parse_opt_float(row.get("root_bound_after_cuts")),
+        time_to_first_feasible_s=_parse_opt_float(row.get("time_to_first_feasible_s")),
+        lp_refactorizations=_parse_opt_int(row.get("lp_refactorizations")),
+        strong_branch_time_s=_parse_opt_float(row.get("strong_branch_time_s")),
+    )
+
+
+def load_resume_csv(path: Path) -> tuple[list[RunResult], set[tuple[str, str]]]:
+    """Loads already-completed rows from an existing benchmark CSV for `--resume`."""
+    results: list[RunResult] = []
+    completed: set[tuple[str, str]] = set()
+    if not path.exists() or path.stat().st_size == 0:
+        return results, completed
+    with path.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            inst = (row.get("instance") or "").strip()
+            sname = (row.get("solver") or "").strip()
+            if not inst or not sname:
+                continue
+            key = (inst, sname)
+            if key in completed:
+                continue
+            results.append(csv_row_to_result(row))
+            completed.add(key)
+    return results, completed
+
+
+def write_results_csv_atomic(path: Path, results: list[RunResult]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
+        writer.writeheader()
+        for r in results:
+            writer.writerow(result_to_csv_row(r))
+        f.flush()
+    tmp.replace(path)
 
 
 def shifted_geom_mean(values: list[float], shift: float = 10.0) -> float:
@@ -1035,6 +1627,8 @@ def run_benchmark(
     jobs: int,
     seed: int,
     check_repeatability: bool,
+    resume_csv: Path | None = None,
+    out_csv: Path | None = None,
 ) -> int:
     solu_map = parse_solu(SOLU_FILE)
     if tier == 0 and TIER0_SOLU_FILE.exists():
@@ -1049,92 +1643,104 @@ def run_benchmark(
     else:
         instances = fetch_tier(tier, jobs=max(2, jobs))
 
-    print(
-        f"Running Tier {tier} ({len(instances)} instances) | solvers={','.join(solvers)} | "
-        f"limit={time_limit}s | jobs={jobs} | solchecker={'ON' if SOLCHECKER_BIN.exists() else 'OFF'}"
-    )
+    out_dir = BENCH_DIR / "results" / "latest"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if out_csv is not None:
+        csv_out = out_csv
+    elif resume_csv is not None:
+        csv_out = resume_csv
+    else:
+        csv_out = out_dir / f"tier{tier}_{ts}.csv"
+    csv_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out = csv_out.with_suffix(".json")
 
     all_results: list[RunResult] = []
+    completed_keys: set[tuple[str, str]] = set()
+    if resume_csv is not None:
+        if resume_csv.exists():
+            all_results, completed_keys = load_resume_csv(resume_csv)
+            print(f"Resuming from {resume_csv} ({len(completed_keys)} completed (instance, solver) rows)")
+            # Ensure target CSV has the complete up-to-date header before appending new rows.
+            write_results_csv_atomic(csv_out, all_results)
+        else:
+            print(f"Resume file {resume_csv} does not exist yet; starting fresh -> {csv_out}")
+            write_results_csv_atomic(csv_out, [])
+    else:
+        write_results_csv_atomic(csv_out, [])
+
+    print(
+        f"Running Tier {tier} ({len(instances)} instances) | solvers={','.join(solvers)} | "
+        f"limit={time_limit}s | jobs={jobs} | solchecker={'ON' if SOLCHECKER_BIN.exists() else 'OFF'} | "
+        f"out={_display_path(csv_out)}"
+    )
+
     # Run solver-by-solver so Tier 0 can optionally derive reference .solu from HiGHS for synthetic fixtures.
     ordered_solvers = (["highs"] + [s for s in solvers if s != "highs"]) if "highs" in solvers else solvers
     tier0_ref: dict[str, SoluEntry] = dict(solu_map)
 
-    for sname in ordered_solvers:
-        if sname == "highs":
-            if not highs_available():
-                print("SKIP highs: binary and highspy not found")
+    if tier == 0:
+        for r in all_results:
+            if r.solver == "highs" and r.instance not in tier0_ref and r.check_ok and (r.solchecker_ok in (None, True)):
+                if r.status == "OPTIMAL" and r.primal is not None:
+                    tier0_ref[r.instance] = SoluEntry("opt", r.primal)
+                elif r.status == "INFEASIBLE":
+                    tier0_ref[r.instance] = SoluEntry("inf", None)
+
+    with csv_out.open("a", newline="", encoding="utf-8") as csv_fp:
+        csv_writer = csv.DictWriter(csv_fp, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
+        for sname in ordered_solvers:
+            if sname == "highs":
+                if not highs_available():
+                    print("SKIP highs: binary and highspy not found")
+                    continue
+            elif sname != "solver" and shutil.which(sname) is None:
+                print(f"SKIP {sname}: binary not found on PATH")
                 continue
-        elif sname != "solver" and shutil.which(sname) is None:
-            print(f"SKIP {sname}: binary not found on PATH")
-            continue
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futs = [
-                pool.submit(
-                    eval_one,
-                    mps,
-                    sname,
-                    time_limit,
-                    seed,
-                    tier0_ref,
-                    check_repeatability,
-                )
-                for mps in instances
-            ]
-            s_results = [f.result() for f in futs]
-        all_results.extend(s_results)
 
-        # On Tier 0 synthetic problems, populate ground-truth oracle from verified HiGHS optimal/infeasible runs.
-        if tier == 0 and sname == "highs":
-            for r in s_results:
-                if r.instance not in tier0_ref and r.check_ok and (r.solchecker_ok in (None, True)):
-                    if r.status == "OPTIMAL" and r.primal is not None:
-                        tier0_ref[r.instance] = SoluEntry("opt", r.primal)
-                    elif r.status == "INFEASIBLE":
-                        tier0_ref[r.instance] = SoluEntry("inf", None)
+            pending = [mps for mps in instances if (instance_name(mps), sname) not in completed_keys]
+            skipped = len(instances) - len(pending)
+            if skipped > 0:
+                print(f"  [{sname}] skipping {skipped}/{len(instances)} already-completed instances")
 
+            s_results: list[RunResult] = []
+            if pending:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+                    futs = [
+                        pool.submit(
+                            eval_one,
+                            mps,
+                            sname,
+                            time_limit,
+                            seed,
+                            tier0_ref,
+                            check_repeatability,
+                        )
+                        for mps in pending
+                    ]
+                    for fut in concurrent.futures.as_completed(futs):
+                        r = fut.result()
+                        s_results.append(r)
+                        all_results.append(r)
+                        completed_keys.add((r.instance, r.solver))
+                        csv_writer.writerow(result_to_csv_row(r))
+                        csv_fp.flush()
+
+            # On Tier 0 synthetic problems, populate ground-truth oracle from verified HiGHS optimal/infeasible runs.
+            if tier == 0 and sname == "highs":
+                for r in s_results:
+                    if r.instance not in tier0_ref and r.check_ok and (r.solchecker_ok in (None, True)):
+                        if r.status == "OPTIMAL" and r.primal is not None:
+                            tier0_ref[r.instance] = SoluEntry("opt", r.primal)
+                        elif r.status == "INFEASIBLE":
+                            tier0_ref[r.instance] = SoluEntry("inf", None)
+
+    err_counts_before = [len(r.errors) for r in all_results]
     check_cross_solver_consistency(all_results)
-
-    # Save structured outputs
-    out_dir = BENCH_DIR / "results" / "latest"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    json_out = out_dir / f"tier{tier}_{ts}.json"
-    csv_out = out_dir / f"tier{tier}_{ts}.csv"
+    if [len(r.errors) for r in all_results] != err_counts_before:
+        write_results_csv_atomic(csv_out, all_results)
 
     json_out.write_text(json.dumps([asdict(r) for r in all_results], indent=2))
-    with csv_out.open("w", newline="") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "instance",
-                "solver",
-                "status",
-                "primal",
-                "dual",
-                "gap_pct",
-                "nodes",
-                "wall_time_s",
-                "internal_time_s",
-                "lp_iters",
-                "cuts_applied",
-                "parse_s",
-                "presolve_s",
-                "root_lp_s",
-                "cuts_s",
-                "heuristics_s",
-                "search_s",
-                "primal_dual_integral",
-                "check_ok",
-                "solchecker_ok",
-                "solu_ok",
-                "errors",
-            ],
-        )
-        writer.writeheader()
-        for r in all_results:
-            row = asdict(r)
-            row["errors"] = "; ".join(r.errors)
-            writer.writerow(row)
 
     # Print Mittelmann summary table
     print("\n| Solver | Version | Run | Solved | Failures | SGM Time (10s) | Mean Unsolved Gap |")
@@ -1171,7 +1777,7 @@ def run_benchmark(
                 print(f"  - [{r.solver}] {r.instance}: {'; '.join(r.errors)}")
         return 1
 
-    print(f"\nSaved detailed results -> {csv_out.relative_to(ROOT)}")
+    print(f"\nSaved detailed results -> {_display_path(csv_out)}")
 
     # Append compact run summary to persistent experiment ledger (`experiments.jsonl`).
     git_rev = subprocess.run(
@@ -1228,7 +1834,7 @@ def run_benchmark(
                 "sgm_time_s": round(shifted_geom_mean(times, shift=10.0), 4),
                 "mean_unsolved_gap_pct": round(sum(gaps) / len(gaps), 3) if gaps else None,
                 "mean_pdi": round(sum(pdis) / len(pdis), 4) if pdis else None,
-                "csv": str(csv_out.relative_to(ROOT)),
+                "csv": _display_path(csv_out),
             }
             lf.write(json.dumps(entry) + "\n")
     return 0
@@ -1251,6 +1857,18 @@ def main() -> int:
     p_run.add_argument("--jobs", type=int, default=2)
     p_run.add_argument("--seed", type=int, default=42)
     p_run.add_argument("--check-repeatability", action="store_true")
+    p_run.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Resume an interrupted run from an existing CSV, skipping completed (instance, solver) rows.",
+    )
+    p_run.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional explicit output CSV path (defaults to --resume path or benchmarks/results/latest/tier<T>_<ts>.csv).",
+    )
 
     args = parser.parse_args()
     if args.cmd == "build-solchecker":
@@ -1269,6 +1887,8 @@ def main() -> int:
             jobs=args.jobs,
             seed=args.seed,
             check_repeatability=args.check_repeatability,
+            resume_csv=args.resume,
+            out_csv=args.out,
         )
     return 1
 

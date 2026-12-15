@@ -10,12 +10,14 @@
 //! - Neumaier-Shcherbina safe dual bounding on the unscaled, unperturbed problem.
 //! - Full basis warm-starting for child B&B nodes and cutting-plane rounds.
 
-use crate::budget::Budget;
+use crate::budget::{Budget, Timer};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{
-    Basis, LpConfig, LpProblem, LpSolution, LpStatus, VarStatus, default_nonbasic_status,
+    Basis, LpConfig, LpProblem, LpSolution, LpStatus, SolverTelemetryAcc, VarStatus,
+    default_nonbasic_status,
 };
 use crate::problem::ObjSense;
+use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
 
 const PIVOT_TOL: f64 = 1e-9;
@@ -201,6 +203,8 @@ pub struct DualSimplexSolver {
     budget: Budget,
     config: LpConfig,
     last_farkas_ray: Option<Vec<(usize, f64)>>,
+    solve_telemetry: LpTelemetry,
+    accum_telemetry: SolverTelemetryAcc,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,17 +241,7 @@ pub fn solve_dual_simplex(
         let basis = initial_basis
             .cloned()
             .unwrap_or_else(|| Basis::all_logical(n, m, &lp.col_lb, &lp.col_ub, &lp.obj));
-        return LpSolution {
-            status: LpStatus::Infeasible,
-            obj_value: f64::INFINITY,
-            safe_dual_bound: None,
-            primal: vec![0.0; n],
-            row_duals: vec![0.0; m],
-            reduced_costs: vec![0.0; n],
-            basis,
-            farkas_ray: None,
-            iters: 0,
-        };
+        return LpSolution::trivially_infeasible(n, m, basis);
     }
 
     if m == 0 {
@@ -308,21 +302,7 @@ fn solve_zero_row_from_slices(
         let c = obj[j];
         if c > 1e-12 {
             if !l.is_finite() {
-                return LpSolution {
-                    status: LpStatus::Unbounded,
-                    obj_value: to_orig_obj_sense(orig_sense, f64::NEG_INFINITY),
-                    safe_dual_bound: None,
-                    primal,
-                    row_duals: Vec::new(),
-                    reduced_costs: obj.to_vec(),
-                    basis: Basis {
-                        basic_vars: Vec::new(),
-                        var_status: vec![VarStatus::Zero; n],
-                        dse_weights: Some(Vec::new()),
-                    },
-                    farkas_ray: None,
-                    iters: 0,
-                };
+                return LpSolution::zero_row_unbounded(orig_sense, primal, obj);
             }
             primal[j] = l;
             var_status.push(if (u - l).abs() <= 1e-12 {
@@ -333,21 +313,7 @@ fn solve_zero_row_from_slices(
             min_obj += c * l;
         } else if c < -1e-12 {
             if !u.is_finite() {
-                return LpSolution {
-                    status: LpStatus::Unbounded,
-                    obj_value: to_orig_obj_sense(orig_sense, f64::NEG_INFINITY),
-                    safe_dual_bound: None,
-                    primal,
-                    row_duals: Vec::new(),
-                    reduced_costs: obj.to_vec(),
-                    basis: Basis {
-                        basic_vars: Vec::new(),
-                        var_status: vec![VarStatus::Zero; n],
-                        dse_weights: Some(Vec::new()),
-                    },
-                    farkas_ray: None,
-                    iters: 0,
-                };
+                return LpSolution::zero_row_unbounded(orig_sense, primal, obj);
             }
             primal[j] = u;
             var_status.push(if (u - l).abs() <= 1e-12 {
@@ -387,6 +353,7 @@ fn solve_zero_row_from_slices(
         },
         farkas_ray: None,
         iters: 0,
+        telemetry: LpTelemetry::for_solve(),
     }
 }
 
@@ -503,7 +470,14 @@ impl DualSimplexSolver {
             budget: Budget::unbounded(),
             config: LpConfig::default(),
             last_farkas_ray: None,
+            solve_telemetry: LpTelemetry::default(),
+            accum_telemetry: SolverTelemetryAcc::default(),
         }
+    }
+
+    /// Drains and returns accumulated LP telemetry since construction or the previous drain.
+    pub fn take_telemetry(&mut self) -> LpTelemetry {
+        std::mem::take(&mut self.accum_telemetry.0)
     }
 
     /// Solves the LP under updated structural variable bounds `[col_lb, col_ub]`,
@@ -521,8 +495,30 @@ impl DualSimplexSolver {
 
     /// Solves the LP under updated variable bounds `[col_lb, col_ub]` and an optional
     /// temporary minimization objective vector `obj_override` (e.g. for Feasibility Pump).
-    #[allow(clippy::too_many_lines)]
     pub fn solve_with_bounds_and_obj(
+        &mut self,
+        col_lb: &[f64],
+        col_ub: &[f64],
+        obj_override: Option<&[f64]>,
+        initial_basis: Option<&Basis>,
+        config: &LpConfig,
+    ) -> LpSolution {
+        let solve_timer = Timer::start();
+        self.solve_telemetry = LpTelemetry::for_solve();
+        let mut sol = self.solve_with_bounds_and_obj_inner(
+            col_lb,
+            col_ub,
+            obj_override,
+            initial_basis,
+            config,
+        );
+        sol.telemetry.solve_time_s = solve_timer.elapsed_s();
+        self.accum_telemetry.0.merge(&sol.telemetry);
+        sol
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn solve_with_bounds_and_obj_inner(
         &mut self,
         col_lb: &[f64],
         col_ub: &[f64],
@@ -540,17 +536,7 @@ impl DualSimplexSolver {
             let basis = initial_basis
                 .cloned()
                 .unwrap_or_else(|| Basis::all_logical(n, m, col_lb, col_ub, active_obj));
-            return LpSolution {
-                status: LpStatus::Infeasible,
-                obj_value: f64::INFINITY,
-                safe_dual_bound: None,
-                primal: vec![0.0; n],
-                row_duals: vec![0.0; m],
-                reduced_costs: vec![0.0; n],
-                basis,
-                farkas_ray: None,
-                iters: 0,
-            };
+            return LpSolution::trivially_infeasible(n, m, basis);
         }
 
         if m == 0 {
@@ -616,6 +602,7 @@ impl DualSimplexSolver {
             });
 
         if can_reuse_factor && let Some(b) = initial_basis {
+            self.solve_telemetry.warm_starts = 1;
             self.var_status.copy_from_slice(&b.var_status);
             if let Some(ref w) = b.dse_weights
                 && w.len() == m
@@ -626,6 +613,7 @@ impl DualSimplexSolver {
         } else {
             match initial_basis {
                 Some(b) if b.basic_vars.len() == m && b.var_status.len() == self.total_vars => {
+                    self.solve_telemetry.warm_starts = 1;
                     self.basic_vars.copy_from_slice(&b.basic_vars);
                     self.var_status.copy_from_slice(&b.var_status);
                     if let Some(ref w) = b.dse_weights
@@ -893,16 +881,24 @@ impl DualSimplexSolver {
                 return PhaseResult::Optimal;
             };
 
-            // 2. BTRAN: compute rho = B^{-T} e_p.
+            // 2. BTRAN: compute rho = B^{-T} e_p (coarse 1-in-64 sampled breakdown on long solves).
+            let sample = (self.iters & 63) == 63;
+            let t_btran = sample.then(Timer::start);
             self.factor.btran_unit(p, &mut self.rho);
+            if let Some(t) = t_btran {
+                self.solve_telemetry.btran_time_s += t.elapsed_s() * 64.0;
+            }
 
             // 3. Row-wise sparse pricing: compute alpha_p = rho^T N over nonzero rows of rho.
+            let t_price = sample.then(Timer::start);
             self.compute_pivot_row();
 
             // 4. Dual ratio test (O(k) Harris fast path + BFRT fallback).
-            let Some((q, alpha_pq, has_flips)) =
-                self.dual_ratio_test(leaving_sign, violation, perturbed)
-            else {
+            let ratio_res = self.dual_ratio_test(leaving_sign, violation, perturbed);
+            if let Some(t) = t_price {
+                self.solve_telemetry.pricing_time_s += t.elapsed_s() * 64.0;
+            }
+            let Some((q, alpha_pq, has_flips)) = ratio_res else {
                 // Candidate primal infeasibility: verify with fresh factorization before concluding.
                 if self.factor.num_etas() > 0 {
                     self.refactorize_and_recompute(false);
@@ -937,7 +933,11 @@ impl DualSimplexSolver {
             };
 
             // 5. FTRAN: compute alpha_q = B^{-1} a_q.
+            let t_ftran = sample.then(Timer::start);
             self.ftran_var_col(q);
+            if let Some(t) = t_ftran {
+                self.solve_telemetry.ftran_time_s += t.elapsed_s() * 64.0;
+            }
 
             // Check pivot consistency between FTRAN and BTRAN.
             let mut pivot_ftran = 0.0_f64;
@@ -977,7 +977,11 @@ impl DualSimplexSolver {
                 self.rho_pairs.push((r, v));
                 rho_norm_sq += v * v;
             }
+            let t_ftran2 = sample.then(Timer::start);
             self.factor.ftran_sparse(&self.rho_pairs, &mut self.tau);
+            if let Some(t) = t_ftran2 {
+                self.solve_telemetry.ftran_time_s += t.elapsed_s() * 64.0;
+            }
 
             // 7. Apply BFRT bound flips (update var_status and shift x_basic).
             if has_flips {
@@ -1094,6 +1098,7 @@ impl DualSimplexSolver {
             let step_obj = (lambda * primal_diff).abs();
             cur_obj += step_obj;
             if step_obj <= 1e-12 * (1.0 + cur_obj.abs()) {
+                self.solve_telemetry.degenerate_pivots += 1;
                 stall_iters += 1;
                 if allow_perturb && !perturbed && stall_iters >= STALL_PERTURB_THRESHOLD {
                     saved_cost = Some(self.cost.clone());
@@ -1567,6 +1572,7 @@ impl DualSimplexSolver {
         let n = self.num_cols;
 
         loop {
+            let t_fac = Timer::start();
             let basic_vars = &self.basic_vars;
             let col_starts = &self.col_starts;
             let col_rows = &self.col_rows;
@@ -1582,10 +1588,13 @@ impl DualSimplexSolver {
                     out.push((v - n, -1.0));
                 }
             });
+            self.solve_telemetry.refactorizations += 1;
+            self.solve_telemetry.factor_time_s += t_fac.elapsed_s();
 
             if res.singular_cols.is_empty() {
                 break;
             }
+            self.solve_telemetry.singular_rebuilds += 1;
 
             // Repair singular basis positions by inserting the unmatched logical variables.
             for (&s_pos, &s_row) in res.singular_cols.iter().zip(res.singular_rows.iter()) {
@@ -1871,6 +1880,7 @@ impl DualSimplexSolver {
                 return PhaseResult::NumericalError;
             };
             if theta <= 1e-12 {
+                self.solve_telemetry.degenerate_pivots += 1;
                 primal_stall += 1;
                 if primal_stall >= max_primal_stall {
                     return PhaseResult::NumericalError;
@@ -2214,6 +2224,7 @@ impl DualSimplexSolver {
                 None
             },
             iters: self.iters,
+            telemetry: self.solve_telemetry,
         }
     }
 }

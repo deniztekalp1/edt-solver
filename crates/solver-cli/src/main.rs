@@ -315,3 +315,127 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
         LpStatus::NumericalError => Ok(ExitCode::from(10)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use solver_core::index::ColIdx;
+    use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+    use solver_core::solve::{SolveConfig, solve_mip};
+    use solver_core::stats::{SolveStats, SolveStatus};
+
+    #[test]
+    fn solve_stats_telemetry_serializes_and_roundtrips_json() {
+        let weights = [7.0, 6.0, 5.0, 5.0, 4.0, 4.0, 3.0, 3.0, 2.0, 2.0];
+        let profits = [-11.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -4.0, -3.0, -2.0];
+        let vars: Vec<Variable> = profits
+            .iter()
+            .enumerate()
+            .map(|(i, &profit)| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: profit,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "cap1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 15.0,
+                cols: (0..weights.len()).map(|i| ColIdx(i as u32)).collect(),
+                vals: weights.to_vec(),
+            },
+            ConstraintRow {
+                name: "odd_pair".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 3.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(4), ColIdx(5), ColIdx(8)],
+                vals: vec![2.0, 2.0, 2.0, 2.0, 2.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "cli_json_tel".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let out = solve_mip(&prob, &SolveConfig::default());
+        assert_eq!(out.stats.status, SolveStatus::Optimal);
+
+        let json = serde_json::to_string_pretty(&out.stats).unwrap_or_default();
+        assert!(json.contains("\"lp\""));
+        assert!(json.contains("\"search\""));
+        assert!(json.contains("\"root_bound_before_cuts\""));
+        assert!(json.contains("\"root_bound_after_cuts\""));
+        assert!(json.contains("\"strong_branch_calls\""));
+        assert!(json.contains("\"bound_gain\""));
+
+        let decoded: Result<SolveStats, _> = serde_json::from_str(&json);
+        assert!(decoded.is_ok(), "roundtrip failed: {decoded:?}");
+        if let Ok(rt) = decoded {
+            assert_eq!(rt.telemetry.lp.solves, out.stats.telemetry.lp.solves);
+            assert_eq!(
+                rt.telemetry.lp.warm_starts,
+                out.stats.telemetry.lp.warm_starts
+            );
+            assert_eq!(
+                rt.telemetry.search.max_depth,
+                out.stats.telemetry.search.max_depth
+            );
+            assert_eq!(
+                rt.telemetry.search.peak_open_nodes,
+                out.stats.telemetry.search.peak_open_nodes
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_solve_stats_json_without_new_telemetry_deserializes() {
+        let legacy = r#"{
+            "solver": "solver",
+            "version": "0.1.0",
+            "instance": "old",
+            "status": "OPTIMAL",
+            "primal_bound": -10.0,
+            "dual_bound": -10.0,
+            "gap_pct": 0.0,
+            "nodes": 5,
+            "lp_iters": 42,
+            "cuts_applied": 2,
+            "wall_time_s": 0.01,
+            "seed": 42,
+            "threads": 1,
+            "phases": {
+                "parse_s": 0.001,
+                "presolve_s": 0.001,
+                "root_lp_s": 0.002,
+                "cuts_s": 0.002,
+                "search_s": 0.004
+            },
+            "telemetry": {
+                "cuts_by_family": {
+                    "gmi": { "generated": 4, "applied": 2, "time_s": 0.001 }
+                }
+            }
+        }"#;
+        let parsed: Result<SolveStats, _> = serde_json::from_str(legacy);
+        assert!(parsed.is_ok(), "legacy JSON failed to parse: {parsed:?}");
+        if let Ok(stats) = parsed {
+            assert_eq!(stats.telemetry.lp.solves, 0);
+            assert_eq!(stats.telemetry.search.strong_branch_calls, 0);
+            assert_eq!(stats.telemetry.search.root_bound_after_cuts, None);
+            assert!(
+                stats
+                    .telemetry
+                    .cuts_by_family
+                    .get("gmi")
+                    .is_some_and(|c| c.bound_gain == 0.0)
+            );
+        }
+    }
+}

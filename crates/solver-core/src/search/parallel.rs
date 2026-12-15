@@ -12,7 +12,7 @@ use crate::search::submip::{SubMipReq, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::types::{BranchParentMeta, SearchNode, gap_closed, push_children};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
-use crate::stats::SolveStatus;
+use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -25,29 +25,7 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         cap.saturating_sub(st.nodes_processed) as usize
     });
     let target_batch = (env.num_workers * 4).min(max_rem_nodes);
-    let mut batch = Vec::with_capacity(target_batch);
-    if let Some(p_node) = st.active_plunge.take() {
-        st.plunge_steps = 0;
-        if st
-            .inc
-            .min_obj
-            .is_none_or(|best_min| !gap_closed(best_min, p_node.dual_bound))
-        {
-            batch.push(p_node);
-        }
-    }
-    while batch.len() < target_batch {
-        let Some(top) = st.open_nodes.pop() else {
-            break;
-        };
-        if let Some(best_min) = st.inc.min_obj
-            && gap_closed(best_min, top.dual_bound)
-        {
-            st.open_nodes.clear();
-            break;
-        }
-        batch.push(top);
-    }
+    let mut batch = pop_parallel_batch(st, target_batch);
     if batch.is_empty() {
         return LoopControl::Break;
     }
@@ -99,6 +77,9 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
             }
         }
     });
+    for worker in st.par_workers.iter_mut().take(active_w) {
+        st.metrics.drain_lp(&mut worker.lp_solver);
+    }
     outcomes.sort_by_key(|o| o.batch_idx);
 
     if merge_parallel_outcomes(env, st, outcomes) {
@@ -124,6 +105,36 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
     LoopControl::Continue
 }
 
+fn pop_parallel_batch(st: &mut TreeState, target_batch: usize) -> Vec<SearchNode> {
+    let mut batch = Vec::with_capacity(target_batch);
+    if let Some(p_node) = st.active_plunge.take() {
+        st.plunge_steps = 0;
+        if st
+            .inc
+            .min_obj
+            .is_none_or(|best_min| !gap_closed(best_min, p_node.dual_bound))
+        {
+            batch.push(p_node);
+        } else {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        }
+    }
+    while batch.len() < target_batch {
+        let Some(top) = st.open_nodes.pop() else {
+            break;
+        };
+        if let Some(best_min) = st.inc.min_obj
+            && gap_closed(best_min, top.dual_bound)
+        {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
+            st.open_nodes.clear();
+            break;
+        }
+        batch.push(top);
+    }
+    batch
+}
+
 /// Merges sorted parallel batch outcomes deterministically. Returns `true` to break the B&B loop.
 fn merge_parallel_outcomes(
     env: &TreeEnv<'_>,
@@ -138,8 +149,13 @@ fn merge_parallel_outcomes(
             continue;
         }
         st.nodes_processed += 1;
+        let d = outcome.node.depth as usize;
+        if d > st.metrics.telemetry.search.max_depth {
+            st.metrics.telemetry.search.max_depth = d;
+        }
         match outcome.result {
             WorkerNodeResult::FbbtInfeasible => {
+                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 if outcome.node.depth <= 16 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
                     let model = ConflictModel {
                         reduced: &st.reduced,
@@ -165,6 +181,7 @@ fn merge_parallel_outcomes(
                 node_ub: w_ub,
             } => {
                 st.metrics.lp_iters += iters;
+                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 if st.handle_lp_infeasible(
                     env,
                     &outcome.node,
@@ -243,6 +260,7 @@ fn merge_optimal_outcome(
             &mut st.trace,
         );
         if accepted || verify_original_solution(env.orig_problem, &orig_vals).is_some() {
+            st.metrics.telemetry.search.nodes_integral += 1;
             return;
         }
     }
@@ -252,6 +270,7 @@ fn merge_optimal_outcome(
             .min_obj
             .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))
     {
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
         return;
     }
     let choice = select_branching_var(
@@ -278,24 +297,31 @@ fn merge_optimal_outcome(
             pseudocosts: &mut st.pseudocosts,
             lp_iters: &mut st.metrics.lp_iters,
             sb_lp_iters: &mut st.sb_lp_iters,
+            telemetry: &mut st.metrics.telemetry,
         },
     );
-    if let BranchChoice::Branch(bvar) = choice {
-        let arc_basis = Arc::new(basis);
-        let meta = BranchParentMeta {
-            bvar,
-            x_val: primal[bvar],
-            depth: node.depth,
-            dual_bound: node_safe_min_dual,
-            parent_lp_obj: node_lp_min_obj,
-            basis: &arc_basis,
-        };
-        push_children(
-            &meta,
-            &extra_changes,
-            &mut st.next_node_id,
-            &mut st.open_nodes,
-        );
+    match choice {
+        BranchChoice::Branch(bvar) => {
+            let arc_basis = Arc::new(basis);
+            let meta = BranchParentMeta {
+                bvar,
+                x_val: primal[bvar],
+                depth: node.depth,
+                dual_bound: node_safe_min_dual,
+                parent_lp_obj: node_lp_min_obj,
+                basis: &arc_basis,
+            };
+            push_children(
+                &meta,
+                &extra_changes,
+                &mut st.next_node_id,
+                &mut st.open_nodes,
+            );
+            st.record_open_nodes();
+        }
+        BranchChoice::Infeasible => st.metrics.telemetry.search.nodes_pruned_infeasible += 1,
+        BranchChoice::AllIntegral => st.metrics.telemetry.search.nodes_integral += 1,
+        BranchChoice::DomainFixed { .. } => {}
     }
 }
 
@@ -349,6 +375,7 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
         .solve_with_bounds(&r_lb, &r_ub, top.basis.as_deref(), &r_cfg);
     st.metrics.lp_iters += r_sol.iters;
     if r_sol.status == LpStatus::Optimal {
+        let mut sub_lp = LpTelemetry::default();
         run_timed_heuristic(
             Component::RinsSubmip,
             true,
@@ -366,12 +393,13 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
                     toggles: &env.config.toggles,
                 };
-                try_rins_submip(&req, &inc_sol, iters)
+                try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
             },
             |sol| {
                 st.inc
                     .try_accept(env.orig_problem, sol, top_id, env.budget, &mut st.trace)
             },
         );
+        st.metrics.telemetry.lp.merge(&sub_lp);
     }
 }

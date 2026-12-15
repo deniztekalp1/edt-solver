@@ -177,7 +177,7 @@ pub fn run_root_cut_loop(
             break;
         }
 
-        let added = separate_and_apply_round(
+        let (added, round_families) = separate_and_apply_round(
             env,
             &mut pre,
             lp,
@@ -203,6 +203,7 @@ pub fn run_root_cut_loop(
         };
         let sol = solve_lp_with_basis(lp, basis, &lp_cfg);
         *lp_iters += sol.iters;
+        telemetry.lp.merge(&sol.telemetry);
 
         match sol.status {
             LpStatus::Optimal => {
@@ -210,6 +211,12 @@ pub fn run_root_cut_loop(
                 cur_primal = sol.primal;
                 let new_obj = eval_min_obj(lp, &cur_primal);
                 let gain = new_obj - prev_obj;
+                if gain > 0.0 {
+                    let denom = added as f64;
+                    for (fam, cnt) in &round_families {
+                        telemetry.record_cut_bound_gain(fam, gain * (*cnt as f64) / denom);
+                    }
+                }
                 let rel_gain = gain / (1.0 + prev_obj.abs());
                 prev_obj = new_obj;
 
@@ -327,10 +334,10 @@ fn separate_and_apply_round(
     cur_primal: &[f64],
     round_budget: &Budget,
     telemetry: &mut SubsystemTelemetry,
-) -> usize {
+) -> (usize, Vec<(&'static str, usize)>) {
     let mut pool = separate_cut_pool(env, pre, lp, basis, cur_primal, round_budget, telemetry);
     if pool.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
 
     pool.sort_by(|a, b| {
@@ -344,12 +351,12 @@ fn separate_and_apply_round(
         (pre.orig_num_rows + env.cut_cfg.max_active_cuts).saturating_sub(lp.num_rows);
     let budget = env.cut_cfg.max_cuts_per_round.min(remaining_slots);
     if budget == 0 {
-        return 0;
+        return (0, Vec::new());
     }
 
     let selected = select_orthogonal_cuts(&pool, budget, &mut pre.cos_work);
     if selected.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     verify_cuts_paranoia(env, &selected, "root_cut_plane");
 
@@ -360,13 +367,19 @@ fn separate_and_apply_round(
         .collect();
     let added = lp.add_rows_batch(&batch);
     if added == 0 {
-        return 0;
+        return (0, Vec::new());
     }
+    let mut fam_counts: Vec<(&'static str, usize)> = Vec::new();
     for fam in families.into_iter().take(added) {
         telemetry.record_cut_applied(fam);
+        if let Some((_, cnt)) = fam_counts.iter_mut().find(|(f, _)| *f == fam) {
+            *cnt += 1;
+        } else {
+            fam_counts.push((fam, 1));
+        }
     }
     basis.extend_for_new_rows(lp.num_cols, added);
-    added
+    (added, fam_counts)
 }
 
 /// Removes added cut rows (`r >= orig_num_rows`) whose logical slack is `Basic` at the current
@@ -723,6 +736,15 @@ mod tests {
                 .sum::<u64>()
                 >= 1
         );
+        assert!(
+            telemetry
+                .cuts_by_family
+                .values()
+                .map(|s| s.bound_gain)
+                .sum::<f64>()
+                >= 0.49
+        );
+        assert!(telemetry.lp.solves >= 1);
 
         let sol1 = solve_lp_with_basis(&lp, &basis, &LpConfig::default());
         assert_eq!(sol1.status, LpStatus::Optimal);

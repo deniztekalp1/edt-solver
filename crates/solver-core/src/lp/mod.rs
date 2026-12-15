@@ -6,6 +6,7 @@ pub mod lu;
 pub use dual_simplex::DualSimplexSolver;
 
 use crate::problem::{MipProblem, ObjSense, RowSense};
+use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
 
 /// Status of a variable (structural or logical) in a simplex basis.
@@ -160,6 +161,65 @@ pub struct LpSolution {
     pub farkas_ray: Option<Vec<(usize, f64)>>,
     /// Total simplex iterations performed (Phase I + Phase II).
     pub iters: u64,
+    /// Low-overhead counters and timings recorded during this LP solve.
+    pub telemetry: LpTelemetry,
+}
+
+impl LpSolution {
+    pub(crate) fn trivially_infeasible(num_cols: usize, num_rows: usize, basis: Basis) -> Self {
+        Self {
+            status: LpStatus::Infeasible,
+            obj_value: f64::INFINITY,
+            safe_dual_bound: None,
+            primal: vec![0.0; num_cols],
+            row_duals: vec![0.0; num_rows],
+            reduced_costs: vec![0.0; num_cols],
+            basis,
+            farkas_ray: None,
+            iters: 0,
+            telemetry: LpTelemetry {
+                solves: 1,
+                ..LpTelemetry::default()
+            },
+        }
+    }
+
+    pub(crate) fn zero_row_unbounded(orig_sense: ObjSense, primal: Vec<f64>, obj: &[f64]) -> Self {
+        let n = obj.len();
+        Self {
+            status: LpStatus::Unbounded,
+            obj_value: match orig_sense {
+                ObjSense::Minimize => f64::NEG_INFINITY,
+                ObjSense::Maximize => f64::INFINITY,
+            },
+            safe_dual_bound: None,
+            primal,
+            row_duals: Vec::new(),
+            reduced_costs: obj.to_vec(),
+            basis: Basis {
+                basic_vars: Vec::new(),
+                var_status: vec![VarStatus::Zero; n],
+                dse_weights: Some(Vec::new()),
+            },
+            farkas_ray: None,
+            iters: 0,
+            telemetry: LpTelemetry {
+                solves: 1,
+                ..LpTelemetry::default()
+            },
+        }
+    }
+}
+
+/// Cumulative LP telemetry wrapper that resets to empty on [`Clone`] so cloned
+/// worker solvers never double-count parent solves.
+#[derive(Debug, Default)]
+pub(crate) struct SolverTelemetryAcc(pub(crate) LpTelemetry);
+
+impl Clone for SolverTelemetryAcc {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// Canonical minimization LP stored in both CSC and CSR formats:

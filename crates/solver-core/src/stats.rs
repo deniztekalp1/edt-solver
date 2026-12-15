@@ -38,6 +38,99 @@ pub struct CutFamilyStats {
     pub generated: u64,
     pub applied: u64,
     pub time_s: f64,
+    /// Cumulative root dual-bound improvement (in minimization canonical units)
+    /// proportionally attributed to rounds where this family contributed cuts.
+    #[serde(default)]
+    pub bound_gain: f64,
+}
+
+/// Low-overhead LP engine counters and coarse timing breakdown.
+///
+/// `solves`, `warm_starts`, `refactorizations`, `singular_rebuilds`, `degenerate_pivots`,
+/// `factor_time_s`, and `solve_time_s` are exact; `ftran_time_s`, `btran_time_s`, and
+/// `pricing_time_s` are coarse 1-in-64 pivot sampled estimates on solves with `>= 64` pivots.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct LpTelemetry {
+    #[serde(default)]
+    pub solves: u64,
+    #[serde(default)]
+    pub warm_starts: u64,
+    #[serde(default)]
+    pub refactorizations: u64,
+    #[serde(default)]
+    pub singular_rebuilds: u64,
+    #[serde(default)]
+    pub degenerate_pivots: u64,
+    #[serde(default)]
+    pub ftran_time_s: f64,
+    #[serde(default)]
+    pub btran_time_s: f64,
+    #[serde(default)]
+    pub pricing_time_s: f64,
+    #[serde(default)]
+    pub factor_time_s: f64,
+    #[serde(default)]
+    pub solve_time_s: f64,
+}
+
+impl LpTelemetry {
+    /// Initializes a per-solve telemetry record for one LP solve invocation.
+    #[must_use]
+    pub const fn for_solve() -> Self {
+        Self {
+            solves: 1,
+            warm_starts: 0,
+            refactorizations: 0,
+            singular_rebuilds: 0,
+            degenerate_pivots: 0,
+            ftran_time_s: 0.0,
+            btran_time_s: 0.0,
+            pricing_time_s: 0.0,
+            factor_time_s: 0.0,
+            solve_time_s: 0.0,
+        }
+    }
+
+    /// Accumulates counters and timings from another [`LpTelemetry`] snapshot.
+    pub fn merge(&mut self, other: &Self) {
+        self.solves += other.solves;
+        self.warm_starts += other.warm_starts;
+        self.refactorizations += other.refactorizations;
+        self.singular_rebuilds += other.singular_rebuilds;
+        self.degenerate_pivots += other.degenerate_pivots;
+        self.ftran_time_s += other.ftran_time_s;
+        self.btran_time_s += other.btran_time_s;
+        self.pricing_time_s += other.pricing_time_s;
+        self.factor_time_s += other.factor_time_s;
+        self.solve_time_s += other.solve_time_s;
+    }
+}
+
+/// Branch-and-Bound tree search telemetry counters and root-bound progression.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct SearchTelemetry {
+    #[serde(default)]
+    pub root_bound_before_cuts: Option<f64>,
+    #[serde(default)]
+    pub root_bound_after_cuts: Option<f64>,
+    #[serde(default)]
+    pub time_to_first_feasible_s: Option<f64>,
+    #[serde(default)]
+    pub strong_branch_calls: u64,
+    #[serde(default)]
+    pub strong_branch_lp_iters: u64,
+    #[serde(default)]
+    pub strong_branch_time_s: f64,
+    #[serde(default)]
+    pub nodes_pruned_bound: u64,
+    #[serde(default)]
+    pub nodes_pruned_infeasible: u64,
+    #[serde(default)]
+    pub nodes_integral: u64,
+    #[serde(default)]
+    pub peak_open_nodes: usize,
+    #[serde(default)]
+    pub max_depth: usize,
 }
 
 /// Per-heuristic effectiveness counters.
@@ -91,6 +184,10 @@ pub struct SubsystemTelemetry {
     pub cuts_by_family: BTreeMap<String, CutFamilyStats>,
     #[serde(default)]
     pub heuristics: BTreeMap<String, HeuristicStats>,
+    #[serde(default)]
+    pub lp: LpTelemetry,
+    #[serde(default)]
+    pub search: SearchTelemetry,
 }
 
 impl SubsystemTelemetry {
@@ -105,6 +202,14 @@ impl SubsystemTelemetry {
     pub fn record_cut_applied(&mut self, family: &str) {
         let entry = self.cuts_by_family.entry(family.to_string()).or_default();
         entry.applied += 1;
+    }
+
+    /// Records cumulative dual-bound improvement attributed to `family`.
+    pub fn record_cut_bound_gain(&mut self, family: &str, gain: f64) {
+        if gain > 0.0 {
+            let entry = self.cuts_by_family.entry(family.to_string()).or_default();
+            entry.bound_gain += gain;
+        }
     }
 
     /// Records one primal heuristic invocation and whether it found/improved a solution.
@@ -297,5 +402,274 @@ mod tests {
         ];
         let pdi = compute_primal_dual_integral(&trace);
         assert!((pdi - 3.0).abs() < 1e-12, "expected 3.0, got {pdi}");
+    }
+
+    #[test]
+    fn telemetry_populates_on_mip_solve() {
+        use crate::index::ColIdx;
+        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+        use crate::solve::{SolveConfig, solve_mip};
+
+        // Coupled multi-knapsack binary MIP whose presolved root LP has multiple fractional vars.
+        let profits = [
+            -13.0, -11.0, -9.0, -8.0, -7.0, -6.0, -12.0, -10.0, -8.0, -7.0, -5.0, -4.0,
+        ];
+        let vars: Vec<Variable> = profits
+            .iter()
+            .enumerate()
+            .map(|(i, &profit)| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: profit,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "k1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![0, 1, 2, 3, 4, 5].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 4.0, 3.0],
+            },
+            ConstraintRow {
+                name: "k2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![6, 7, 8, 9, 10, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 3.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![0, 2, 4, 6, 8, 10].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![1, 3, 5, 7, 9, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "telemetry_mip".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let cfg = SolveConfig {
+            time_limit_s: 10.0,
+            threads: 1,
+            seed: 42,
+            ..SolveConfig::default()
+        };
+        let out = solve_mip(&prob, &cfg);
+        assert_eq!(out.stats.status, SolveStatus::Optimal);
+
+        let tel = &out.stats.telemetry;
+        assert!(tel.lp.solves >= 1, "expected >= 1 LP solve");
+        assert!(
+            tel.lp.refactorizations >= 1,
+            "expected >= 1 refactorization"
+        );
+        assert!(tel.lp.solve_time_s >= 0.0 && tel.lp.solve_time_s.is_finite());
+        assert!(tel.lp.factor_time_s >= 0.0 && tel.lp.factor_time_s.is_finite());
+        assert!(tel.search.root_bound_before_cuts.is_some());
+        assert!(tel.search.root_bound_after_cuts.is_some());
+        assert!(tel.search.time_to_first_feasible_s.is_some());
+        assert!(
+            tel.search.nodes_pruned_bound
+                + tel.search.nodes_pruned_infeasible
+                + tel.search.nodes_integral
+                >= 1
+        );
+    }
+
+    #[test]
+    fn cloned_lp_solver_does_not_double_count_telemetry() {
+        use crate::index::ColIdx;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
+        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+
+        let prob = MipProblem::new(
+            "lp_tel".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: -5.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 2.0,
+                    obj: -4.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 24.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![6.0, 4.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 6.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 2.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let s0 = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(s0.status, LpStatus::Optimal);
+        assert_eq!(s0.telemetry.solves, 1);
+        assert_eq!(s0.telemetry.warm_starts, 0);
+        assert!(s0.telemetry.refactorizations >= 1);
+
+        let mut worker = solver.clone();
+        let worker_empty = worker.take_telemetry();
+        assert_eq!(worker_empty.solves, 0);
+
+        let mut child_ub = lp.col_ub.clone();
+        child_ub[1] = 1.0;
+        let s1 =
+            worker.solve_with_bounds(&lp.col_lb, &child_ub, Some(&s0.basis), &LpConfig::default());
+        assert_eq!(s1.status, LpStatus::Optimal);
+        assert_eq!(s1.telemetry.solves, 1);
+        assert_eq!(s1.telemetry.warm_starts, 1);
+
+        let mut total = solver.take_telemetry();
+        total.merge(&worker.take_telemetry());
+        assert_eq!(total.solves, 2);
+        assert_eq!(total.warm_starts, 1);
+    }
+
+    #[test]
+    fn bnb_search_telemetry_tracks_strong_branching_depth_and_pruning() {
+        use crate::budget::Budget;
+        use crate::index::ColIdx;
+        use crate::presolve::{PresolveStatus, presolve_mip_with_options};
+        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+        use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
+        use crate::toggles::SolverToggles;
+
+        let profits = [
+            -13.0, -11.0, -9.0, -8.0, -7.0, -6.0, -12.0, -10.0, -8.0, -7.0, -5.0, -4.0,
+        ];
+        let vars: Vec<Variable> = profits
+            .iter()
+            .enumerate()
+            .map(|(i, &profit)| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: profit,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "k1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![0, 1, 2, 3, 4, 5].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 4.0, 3.0],
+            },
+            ConstraintRow {
+                name: "k2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![6, 7, 8, 9, 10, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 3.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![0, 2, 4, 6, 8, 10].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![1, 3, 5, 7, 9, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "bnb_tel".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let pre =
+            presolve_mip_with_options(&prob, None, Budget::unbounded(), &SolverToggles::default());
+        assert_eq!(pre.status, PresolveStatus::Reduced);
+
+        let cfg = SearchConfig {
+            time_limit_s: 10.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: true,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+        };
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &pre.reduced,
+            map: &pre.map,
+            initial_conflicts: &pre.binary_conflicts,
+        };
+        let out = run_branch_and_bound(&sp, &cfg, None, Budget::wall_clock(10.0), Vec::new(), None);
+        assert_eq!(out.status, SolveStatus::Optimal);
+        assert!(out.nodes > 1);
+
+        let s = &out.telemetry.search;
+        let lp = &out.telemetry.lp;
+        assert!(s.root_bound_before_cuts.is_some());
+        assert!(s.root_bound_after_cuts.is_some());
+        assert!(s.time_to_first_feasible_s.is_some());
+        assert!(s.strong_branch_calls >= 1);
+        assert!(s.strong_branch_lp_iters >= 1);
+        assert!(s.strong_branch_time_s >= 0.0 && s.strong_branch_time_s.is_finite());
+        assert!(s.peak_open_nodes >= 1);
+        assert!(s.max_depth >= 1);
+        assert!(s.nodes_integral >= 1);
+        assert!(s.nodes_pruned_bound + s.nodes_pruned_infeasible >= 1);
+        assert!(lp.solves >= 2);
+        assert!(lp.warm_starts >= 1);
     }
 }

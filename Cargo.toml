@@ -45,3 +45,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+[profile.dev-opt]
+inherits = "release"
+lto = "off"
+codegen-units = 16

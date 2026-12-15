@@ -7,12 +7,17 @@ and never silently approves invalid answers.
 
 from __future__ import annotations
 
+import csv
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import e2e_diff  # noqa: E402
 
 
 class TestBenchVerification(unittest.TestCase):
@@ -133,6 +138,391 @@ class TestBenchVerification(unittest.TestCase):
         bench.check_cross_solver_consistency([r_highs, r_bad])
         self.assertFalse(r_bad.solu_ok)
         self.assertTrue(any("cross-solver contradiction" in e for e in r_bad.errors))
+
+
+class TestMetricParsers(unittest.TestCase):
+    def test_parse_highs_log_full_with_submip_and_restarts(self) -> None:
+        log = """
+MIP binkar10_1 has 1026 rows; 2298 cols; 4496 nonzeros; 170 integer variables (170 binary)
+Presolving model
+1026 rows, 2298 cols, 4496 nonzeros 0s
+820 rows, 1866 cols, 3701 nonzeros 0s
+Presolve reductions: rows 820(-206); columns 1866(-432); nonzeros 3701(-795) 
+
+        Nodes      |    B&B Tree     |            Objective Bounds              |  Dynamic Constraints |       Work      
+Src  Proc. InQueue |  Leaves   Expl. | BestBound       BestSol              Gap |   Cuts   InLp Confl. | LpIters     Time
+
+ J       0       0         0   0.00%   -inf            11494.590043       Large        0      0      0         0     0.0s
+         0       0         0   0.00%   6637.188027     11494.590043      42.26%        0      0      3      1014     0.0s
+ L       0       0         0   0.00%   6702.632679     6773.130009        1.04%     2103     68      3      3067     0.8s
+         0       0         0   0.00%   6702.955096     6747.310015        0.66%      767     53      3      7571     2.0s
+
+Solving report
+  Model             binkar10_1
+  Status            Time limit reached
+  Primal bound      6747.310015
+  Dual bound        6702.95509642
+  Gap               0.657% (tolerance: 0.01%)
+  P-D integral      0.10
+  Timing            2.01
+                    0.08 (Presolve)
+                        MIP    time [calls] = 0.01 [1]
+                        subMIP time [calls] = 0.07 [12]
+                    1.93 (Solve)
+  Nodes             12
+  LP iterations     10086
+"""
+        p = bench.parse_highs_log(log)
+        self.assertEqual(p["orig_rows"], 1026)
+        self.assertEqual(p["orig_cols"], 2298)
+        self.assertEqual(p["orig_nnz"], 4496)
+        self.assertEqual(p["presolved_rows"], 820)
+        self.assertEqual(p["presolved_cols"], 1866)
+        self.assertEqual(p["presolved_nnz"], 3701)
+        self.assertAlmostEqual(p["presolve_s"], 0.01)
+        self.assertAlmostEqual(p["internal_time_s"], 2.01)
+        self.assertEqual(p["nodes"], 12)
+        self.assertEqual(p["lp_iters"], 10086)
+        self.assertAlmostEqual(p["primal_dual_integral"], 0.10)
+        self.assertAlmostEqual(p["root_lp_bound"], 6637.188027)
+        self.assertAlmostEqual(p["root_bound_after_cuts"], 6702.955096)
+        self.assertAlmostEqual(p["time_to_first_feasible_s"], 0.0)
+        self.assertEqual(p["cuts_applied"], 2103 + 767)
+
+    def test_parse_highs_log_presolve_infeasible_and_simple_presolve_time(self) -> None:
+        log = """
+MIP fixed_infeasible has 1 row; 2 cols; 2 nonzeros; 2 integer variables (0 binary)
+Presolve: Infeasible
+Solving report
+  Status            Infeasible
+  P-D integral      0.00
+  Timing            0.39
+                    0.39 (Presolve)
+                    0.00 (Solve)
+  Nodes             0
+  LP iterations     0
+"""
+        p = bench.parse_highs_log(log)
+        self.assertEqual(p["orig_rows"], 1)
+        self.assertEqual(p["orig_cols"], 2)
+        self.assertEqual(p["orig_nnz"], 2)
+        self.assertEqual(p["presolved_rows"], 0)
+        self.assertEqual(p["presolved_cols"], 0)
+        self.assertEqual(p["presolved_nnz"], 0)
+        self.assertAlmostEqual(p["presolve_s"], 0.39)
+        self.assertEqual(p["lp_iters"], 0)
+
+    def test_parse_scip_log_with_display_statistics(self) -> None:
+        log = """
+original problem has 2298 variables (170 bin, 0 int, 2128 cont) and 1026 constraints
+presolved problem has 1413 variables (170 bin, 0 int, 1243 cont) and 810 constraints
+Presolving Time: 0.06
+
+SCIP Status        : solving was interrupted [time limit reached]
+Solving Time (sec) : 2.00
+Solving Nodes      : 27
+Primal Bound       : +6.77918002300079e+03 (5 solutions)
+Dual Bound         : +6.71466165697168e+03
+Gap                : 0.96 %
+
+Total Time         :       2.01
+  solving          :       2.00
+  presolving       :       0.06 (included in solving)
+  reading          :       0.01
+Original Problem   :
+  Variables        : 2298 (170 binary, 0 integer, 2128 continuous)
+  Constraints      : 1026 initial, 1026 maximal
+Presolved Problem  :
+  Variables        : 1413 (170 binary, 0 integer, 1243 continuous)
+  Constraints      : 810 initial, 815 maximal
+  Nonzeros         : 3380 constraint, 20 clique table
+Conflict Analysis  :       Time      Calls    Success
+  strong branching :       0.99          5          1
+Separators         :   ExecTime  SetupTime      Calls  RootCalls    Cutoffs    DomReds  FoundCuts ViaPoolAdd  DirectAdd    Applied ViaPoolApp  DirectApp      Conss
+  cut pool         :       0.02          -         36         36          -          -       1022       1356          -          -          -          -          -
+  aggregation      :       0.13       0.00         20         20          0          0        252        403          0        116        116          0          0
+  > cmir           :          -          -          -          -          -          -          -        378          0        101        101          0          -
+  gomory           :       0.31       0.00         10         10          0          0        768        951          0          4          4          0          0
+Cutselectors       :   ExecTime  SetupTime      Calls  RootCalls   Selected     Forced   Filtered
+  hybrid           :       0.01       0.00         19         19        124          2       1302
+Primal Heuristics  :   ExecTime  SetupTime      Calls      Found       Best
+  strong branching :       0.55          -          -          0          0
+  farkasdiving     :       0.08       0.00          1          1          1
+LP                 :       Time      Calls Iterations  Iter/call   Iter/sec  Time-0-It Calls-0-It
+  primal LP        :       0.00          2          0       0.00          -       0.00          2
+  dual LP          :       0.12         31       1902      76.08   16358.62       0.00          6
+  diving/probing LP:       0.14         74       1896      25.62   13205.18
+  strong branching :       0.60        134      10741      80.16   17967.88          -          -          0
+    (at root node) :          -         10        999      99.90          -
+Root Node          :
+  First LP value   : +6.63718802694313e+03
+  First LP Iters   :        660 (57793.35 Iter/sec)
+  First LP Time    :       0.01
+  Final Dual Bound : +6.71454903351155e+03
+Solution           :
+  First Solution   : +1.11632100319998e+04   (in run 1, after 1 nodes, 0.08 seconds, depth 151, found by <shiftandpropagate>)
+Integrals          :      Total       Avg%
+  primal-dual      :      34.69      17.34
+"""
+        p = bench.parse_scip_log(log)
+        self.assertEqual(p["status"], "TIME_LIMIT")
+        self.assertAlmostEqual(p["primal"], 6779.18002300079)
+        self.assertAlmostEqual(p["dual"], 6714.66165697168)
+        self.assertEqual(p["nodes"], 27)
+        self.assertAlmostEqual(p["presolve_s"], 0.06)
+        self.assertAlmostEqual(p["parse_s"], 0.01)
+        self.assertAlmostEqual(p["internal_time_s"], 2.00)
+        self.assertEqual(p["orig_rows"], 1026)
+        self.assertEqual(p["orig_cols"], 2298)
+        self.assertEqual(p["presolved_rows"], 810)
+        self.assertEqual(p["presolved_cols"], 1413)
+        self.assertEqual(p["presolved_nnz"], 3380)
+        # 1902 + 1896 + 10741 = 14539 (must NOT double-count `(at root node)` 999)
+        self.assertEqual(p["lp_iters"], 14539)
+        # Must use LP section strong branching (0.60), NOT Conflict Analysis (0.99) or Heuristics (0.55)
+        self.assertAlmostEqual(p["strong_branch_time_s"], 0.60)
+        self.assertEqual(p["cuts_applied"], 126)
+        self.assertAlmostEqual(p["root_lp_bound"], 6637.18802694313)
+        self.assertAlmostEqual(p["root_lp_s"], 0.01)
+        self.assertAlmostEqual(p["root_bound_after_cuts"], 6714.54903351155)
+        self.assertAlmostEqual(p["time_to_first_feasible_s"], 0.08)
+        # 34.69 %-seconds -> 0.3469 Berthold seconds
+        self.assertAlmostEqual(p["primal_dual_integral"], 0.3469, places=6)
+
+    def test_parse_scip_log_presolve_solved(self) -> None:
+        log = """
+presolving solved problem
+Presolving Time: 0.00
+SCIP Status        : problem is solved [optimal solution found]
+Solving Nodes      : 0
+Primal Bound       : +0.00000000000000e+00 (1 solutions)
+Dual Bound         : +0.00000000000000e+00
+Presolved Problem  :
+  Variables        : 0 (0 binary, 0 integer, 0 continuous)
+  Constraints      : 3 initial, 3 maximal
+  Nonzeros         : 0 constraint, 0 clique table
+"""
+        p = bench.parse_scip_log(log)
+        self.assertEqual(p["status"], "OPTIMAL")
+        self.assertTrue(p["presolve_solved"])
+        self.assertEqual(p["presolved_rows"], 0)
+        self.assertEqual(p["presolved_cols"], 0)
+        self.assertEqual(p["presolved_nnz"], 0)
+
+
+class TestResumeSupport(unittest.TestCase):
+    def test_resume_skips_completed_and_appends_new_rows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_resume_test_") as td:
+            td_path = Path(td)
+            csv_path = td_path / "run.csv"
+            inst_a = td_path / "inst_a.mps"
+            inst_b = td_path / "inst_b.mps"
+            inst_a.write_text("NAME inst_a\nENDATA\n")
+            inst_b.write_text("NAME inst_b\nENDATA\n")
+
+            existing = [
+                bench.RunResult(
+                    instance="inst_a",
+                    solver="highs",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=1,
+                    wall_time_s=0.05,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    lp_iters=50,
+                    root_lp_bound=9.5,
+                    presolved_nnz=100,
+                ),
+                bench.RunResult(
+                    instance="inst_a",
+                    solver="solver",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=2,
+                    wall_time_s=0.08,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    lp_iters=70,
+                    root_lp_bound=9.5,
+                    presolved_nnz=110,
+                ),
+            ]
+            bench.write_results_csv_atomic(csv_path, existing)
+
+            loaded, completed = bench.load_resume_csv(csv_path)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(completed, {("inst_a", "highs"), ("inst_a", "solver")})
+            self.assertEqual(loaded[0].presolved_nnz, 100)
+            self.assertAlmostEqual(loaded[0].root_lp_bound, 9.5)
+
+            called: list[tuple[str, str]] = []
+
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+                called.append((bench.instance_name(mps), sname))
+                return bench.RunResult(
+                    instance=bench.instance_name(mps),
+                    solver=sname,
+                    status="OPTIMAL",
+                    primal=20.0,
+                    dual=20.0,
+                    gap_pct=0.0,
+                    nodes=3,
+                    wall_time_s=0.1,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    lp_iters=120,
+                )
+
+            with (
+                mock.patch.object(bench, "fetch_tier", return_value=[inst_a, inst_b]),
+                mock.patch.object(bench, "eval_one", side_effect=fake_eval_one),
+                mock.patch.object(bench, "highs_available", return_value=True),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                mock.patch.object(bench, "BENCH_DIR", td_path),
+            ):
+                rc = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver", "highs"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    resume_csv=csv_path,
+                )
+            self.assertEqual(rc, 0)
+            # Only inst_b should have been executed; inst_a was already completed!
+            self.assertEqual(set(called), {("inst_b", "highs"), ("inst_b", "solver")})
+            with csv_path.open("r", newline="", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(
+                {(r["instance"], r["solver"]) for r in rows},
+                {("inst_a", "highs"), ("inst_a", "solver"), ("inst_b", "highs"), ("inst_b", "solver")},
+            )
+
+
+class TestE2EDiffBottlenecks(unittest.TestCase):
+    @staticmethod
+    def _mk(
+        instance: str,
+        solver: str,
+        *,
+        status: str = "TIME_LIMIT",
+        primal: float | None = 100.0,
+        dual: float | None = 90.0,
+        gap_pct: float | None = 10.0,
+        nodes: int | None = 100,
+        wall_time_s: float = 10.0,
+        presolve_s: float | None = 0.1,
+        lp_iters: int | None = 10000,
+        root_lp_bound: float | None = 90.0,
+        root_bound_after_cuts: float | None = 90.0,
+        pdi: float | None = 1.0,
+    ) -> bench.RunResult:
+        return bench.RunResult(
+            instance=instance,
+            solver=solver,
+            status=status,
+            primal=primal,
+            dual=dual,
+            gap_pct=gap_pct,
+            nodes=nodes,
+            wall_time_s=wall_time_s,
+            check_ok=True,
+            solchecker_ok=True,
+            solu_ok=True,
+            errors=[],
+            presolve_s=presolve_s,
+            lp_iters=lp_iters,
+            root_lp_bound=root_lp_bound,
+            root_bound_after_cuts=root_bound_after_cuts,
+            primal_dual_integral=pdi,
+        )
+
+    def test_classify_presolve_slow(self) -> None:
+        s = self._mk("p1", "solver", presolve_s=3.5, wall_time_s=10.0)
+        r = self._mk("p1", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.2, wall_time_s=1.0)
+        bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
+        self.assertEqual(bucket, "presolve_slow")
+
+        # Also triggers when >3x rival presolve (and >0.5s) even if <25% of time limit
+        s2 = self._mk("p2", "solver", presolve_s=1.2, wall_time_s=10.0)
+        r2 = self._mk("p2", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.1, wall_time_s=1.0)
+        bucket2, _ = e2e_diff.classify_bottleneck(s2, r2, time_limit=10.0)
+        self.assertEqual(bucket2, "presolve_slow")
+
+    def test_classify_weak_root_bound(self) -> None:
+        s = self._mk("r1", "solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        r = self._mk("r1", "highs", status="OPTIMAL", root_lp_bound=95.0, root_bound_after_cuts=99.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
+        bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
+        self.assertEqual(bucket, "weak_root_bound")
+
+    def test_classify_slow_lp_throughput(self) -> None:
+        s = self._mk("l1", "solver", nodes=20, lp_iters=5000, wall_time_s=10.0, root_bound_after_cuts=90.0, dual=95.0, primal=100.0, gap_pct=5.0)
+        r = self._mk("l1", "scip", status="OPTIMAL", nodes=50, lp_iters=10000, wall_time_s=1.0, root_bound_after_cuts=90.0, dual=100.0, primal=100.0, gap_pct=0.0)
+        bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
+        self.assertEqual(bucket, "slow_lp_throughput")
+
+    def test_classify_excess_nodes(self) -> None:
+        s = self._mk("n1", "solver", nodes=5000, lp_iters=100000, wall_time_s=10.0, root_bound_after_cuts=90.0, dual=95.0, primal=100.0, gap_pct=5.0)
+        r = self._mk("n1", "highs", status="OPTIMAL", nodes=40, lp_iters=10000, wall_time_s=1.0, root_bound_after_cuts=90.0, dual=100.0, primal=100.0, gap_pct=0.0)
+        bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
+        self.assertEqual(bucket, "excess_nodes")
+
+    def test_classify_weak_primal(self) -> None:
+        s = self._mk("pr1", "solver", primal=None, dual=99.5, gap_pct=None, root_bound_after_cuts=99.5, nodes=500, lp_iters=50000)
+        r = self._mk("pr1", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, root_bound_after_cuts=99.5, nodes=5, lp_iters=500, wall_time_s=0.5)
+        bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
+        self.assertEqual(bucket, "weak_primal")
+
+        # Also triggers when primal lags significantly while dual is competitive
+        s2 = self._mk("pr2", "solver", primal=130.0, dual=99.5, gap_pct=23.5, root_bound_after_cuts=99.5, nodes=200, lp_iters=20000)
+        r2 = self._mk("pr2", "scip", status="TIME_LIMIT", primal=100.0, dual=99.5, gap_pct=0.5, root_bound_after_cuts=99.5, nodes=100, lp_iters=20000)
+        bucket2, _ = e2e_diff.classify_bottleneck(s2, r2, time_limit=10.0)
+        self.assertEqual(bucket2, "weak_primal")
+
+    def test_format_report_and_record_experiment(self) -> None:
+        rows = [
+            self._mk("i1", "solver", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.5, pdi=0.1),
+            self._mk("i1", "highs", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.4, pdi=0.1),
+            self._mk("i1", "scip", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.6, pdi=0.12),
+            self._mk("i2", "solver", presolve_s=4.0, wall_time_s=10.0, pdi=5.0),
+            self._mk("i2", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.1, wall_time_s=1.0, pdi=0.2),
+            self._mk("i2", "scip", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.2, wall_time_s=1.2, pdi=0.3),
+        ]
+        md, summ = e2e_diff.format_report("test.csv", rows, time_limit=10.0)
+        self.assertIn("Summary Scorecard", md)
+        self.assertIn("Head-to-Head Matrix", md)
+        self.assertIn("Bottleneck Pareto", md)
+        self.assertEqual(summ["bottleneck_pareto"]["presolve_slow"], 1)
+
+        with tempfile.TemporaryDirectory(prefix="e2e_ledger_") as td:
+            ledger = Path(td) / "experiments.jsonl"
+            e2e_diff.record_experiment(
+                ledger_path=ledger,
+                exp_id="exp_test",
+                commit="deadbeef",
+                note="unit test",
+                csv_paths=[Path("test.csv")],
+                summaries=[summ],
+            )
+            lines = ledger.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["experiment_id"], "exp_test")
+            self.assertEqual(rec["git_commit"], "deadbeef")
+            self.assertEqual(rec["runs"][0]["bottleneck_pareto"]["presolve_slow"], 1)
 
 
 if __name__ == "__main__":

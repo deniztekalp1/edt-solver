@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Compare solver presolve + pre-cut root LP against HiGHS across a benchmark tier.
+"""Compare solver presolve + pre-cut root LP against HiGHS and SCIP across a benchmark tier.
 
 Usage:
-    python3 benchmarks/presolve_diff.py --tier 2 --time-limit 1.5 --jobs 2
+    python3 benchmarks/presolve_diff.py --tier 2 --solvers solver,highs,scip --time-limit 1.5 --jobs 2
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import concurrent.futures
 import csv
 import json
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -29,7 +30,7 @@ DISABLE_ALL_NON_PRESOLVE = (
     "diving,feas_jump,rens,rins_dive,rins_submip,polish_1opt,rounding"
 )
 
-RE_ORIG = re.compile(r"MIP\s+\S+\s+has\s+(\d+)\s+rows;\s+(\d+)\s+cols;\s+(\d+)\s+nonzeros")
+RE_ORIG = re.compile(r"(?:MIP|LP)\s+\S+\s+has\s+(\d+)\s+rows?;\s+(\d+)\s+cols?;\s+(\d+)\s+nonzeros?")
 RE_PRE_RED = re.compile(
     r"Presolve reductions:\s+rows\s+(\d+)\([^)]*\);\s+columns\s+(\d+)\([^)]*\);\s+nonzeros\s+(\d+)\([^)]*\)"
 )
@@ -54,6 +55,8 @@ def parse_float(tok: str) -> float | None:
 
 
 def run_highs_root(mps: Path, time_limit: float) -> dict:
+    if shutil.which("highs") is None:
+        return {"h_err": "highs binary not found", "h_wall_s": 0.0}
     with tempfile.TemporaryDirectory(prefix="hpre_") as td:
         opt = Path(td) / "h.opt"
         opt.write_text(
@@ -89,7 +92,11 @@ def run_highs_root(mps: Path, time_limit: float) -> dict:
                 h_pre_s = float(m.group(1))
             if m := RE_PRE_RED.search(line):
                 h_r, h_c, h_nz = int(m.group(1)), int(m.group(2)), int(m.group(3))
-            if "Presolve: Optimal" in line or "Presolve: Infeasible" in line or "Presolve: Unbounded" in line:
+            if (
+                "Presolve: Optimal" in line
+                or "Presolve: Infeasible" in line
+                or "Presolve: Unbounded" in line
+            ):
                 h_pre_solved = True
                 h_r, h_c, h_nz = 0, 0, 0
             if m := RE_NODE_ROW.match(line):
@@ -104,6 +111,10 @@ def run_highs_root(mps: Path, time_limit: float) -> dict:
                 h_dual = parse_float(m.group(1))
             if m := RE_STATUS.match(line):
                 h_status = m.group(1).strip()
+
+        parsed_log = bench.parse_highs_log(out)
+        if parsed_log.get("presolve_s") is not None:
+            h_pre_s = float(parsed_log["presolve_s"])
 
         if h_status == "Time limit reached" and last_cuts == 0:
             h_root_lp = None
@@ -127,7 +138,72 @@ def run_highs_root(mps: Path, time_limit: float) -> dict:
         }
 
 
+def run_scip_root(mps: Path, time_limit: float) -> dict:
+    if shutil.which("scip") is None:
+        return {"sc_err": "scip binary not found", "sc_wall_s": 0.0}
+    cmd = [
+        "scip",
+        "-r",
+        "2026",
+        "-c",
+        f"set limits time {time_limit}",
+        "-c",
+        "set parallel maxnthreads 1",
+        "-c",
+        "set limits nodes 1",
+        "-c",
+        "set separating maxroundsroot 0",
+        "-c",
+        "set heuristics emphasis off",
+        "-c",
+        "set branching relpscost priority -1000000",
+        "-c",
+        f"read {mps}",
+        "-c",
+        "optimize",
+        "-c",
+        "display statistics",
+        "-c",
+        "quit",
+    ]
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=time_limit + 10.0,
+        )
+    except subprocess.TimeoutExpired:
+        return {"sc_err": "timeout", "sc_wall_s": time.perf_counter() - t0}
+    wall = time.perf_counter() - t0
+    out = proc.stdout + "\n" + proc.stderr
+    parsed = bench.parse_scip_log(out)
+    sc_pre_solved = bool(parsed.get("presolve_solved"))
+    sc_root_lp = parsed.get("root_lp_bound")
+    if sc_pre_solved and sc_root_lp is None and parsed.get("dual") is not None:
+        sc_root_lp = parsed.get("dual")
+    return {
+        "sc_err": None if proc.returncode == 0 else f"exit={proc.returncode}",
+        "sc_orig_r": parsed.get("orig_rows"),
+        "sc_orig_c": parsed.get("orig_cols"),
+        "sc_rows": 0 if sc_pre_solved else parsed.get("presolved_rows"),
+        "sc_cols": 0 if sc_pre_solved else parsed.get("presolved_cols"),
+        "sc_nnz": 0 if sc_pre_solved else parsed.get("presolved_nnz"),
+        "sc_pre_s": float(parsed.get("presolve_s") or 0.0),
+        "sc_root_lp_s": float(parsed.get("root_lp_s") or 0.0),
+        "sc_pre_solved": sc_pre_solved,
+        "sc_root_lp": sc_root_lp,
+        "sc_dual": parsed.get("dual"),
+        "sc_status": parsed.get("status", "UNKNOWN"),
+        "sc_wall_s": wall,
+    }
+
+
 def run_solver_root(mps: Path, time_limit: float) -> dict:
+    if not bench.RUST_SOLVER_BIN.exists():
+        return {"s_err": f"missing binary {bench.RUST_SOLVER_BIN}", "s_wall_s": 0.0}
     with tempfile.TemporaryDirectory(prefix="spre_") as td:
         jp = Path(td) / "out.json"
         cmd = [
@@ -180,8 +256,8 @@ def run_solver_root(mps: Path, time_limit: float) -> dict:
             "s_rows": 0 if s_pre_solved else mat.get("presolved_rows"),
             "s_cols": 0 if s_pre_solved else mat.get("presolved_cols"),
             "s_nnz": 0 if s_pre_solved else mat.get("presolved_nnz"),
-            "s_pre_s": phases.get("presolve_s", 0.0),
-            "s_root_lp_s": phases.get("root_lp_s", 0.0),
+            "s_pre_s": float(phases.get("presolve_s") or 0.0),
+            "s_root_lp_s": float(phases.get("root_lp_s") or 0.0),
             "s_pre_solved": s_pre_solved,
             "s_root_lp": s_root_lp,
             "s_dual": data.get("dual_bound"),
@@ -191,11 +267,16 @@ def run_solver_root(mps: Path, time_limit: float) -> dict:
         }
 
 
-def eval_instance(mps: Path, time_limit: float) -> dict:
+def eval_instance(mps: Path, time_limit: float, solvers: list[str]) -> dict:
     inst = bench.instance_name(mps)
-    s = run_solver_root(mps, time_limit)
-    h = run_highs_root(mps, time_limit)
-    return {"instance": inst, **s, **h}
+    row: dict = {"instance": inst}
+    if "solver" in solvers:
+        row.update(run_solver_root(mps, time_limit))
+    if "highs" in solvers:
+        row.update(run_highs_root(mps, time_limit))
+    if "scip" in solvers:
+        row.update(run_scip_root(mps, time_limit))
+    return row
 
 
 def pct_removed(orig: int | None, red: int | None) -> float | None:
@@ -204,13 +285,120 @@ def pct_removed(orig: int | None, red: int | None) -> float | None:
     return 100.0 * (orig - red) / orig
 
 
+def _fmt_stat(vals: list[float], fn, suffix: str = "%") -> str:
+    if not vals:
+        return "-"
+    return f"{fn(vals):.1f}{suffix}"
+
+
+def _orig_dims(r: dict) -> tuple[int | None, int | None, int | None]:
+    orig_r = r.get("s_orig_r") if r.get("s_orig_r") is not None else (
+        r.get("h_orig_r") if r.get("h_orig_r") is not None else r.get("sc_orig_r")
+    )
+    orig_c = r.get("s_orig_c") if r.get("s_orig_c") is not None else (
+        r.get("h_orig_c") if r.get("h_orig_c") is not None else r.get("sc_orig_c")
+    )
+    orig_nz = r.get("s_orig_nz") if r.get("s_orig_nz") is not None else r.get("h_orig_nz")
+    return orig_r, orig_c, orig_nz
+
+
+def _print_lp_comparison(rows: list[dict], a_label: str, a_key: str, b_label: str, b_key: str) -> list[tuple[float, dict]]:
+    same = b_tighter = a_tighter = both_n = 0
+    diffs: list[tuple[float, dict]] = []
+    for r in rows:
+        alp, blp = r.get(a_key), r.get(b_key)
+        if alp is not None and blp is not None:
+            both_n += 1
+            scale = max(1.0, abs(alp), abs(blp))
+            rel = (blp - alp) / scale
+            if abs(rel) <= 1e-4:
+                same += 1
+            elif rel > 1e-4:
+                b_tighter += 1
+                diffs.append((rel, r))
+            else:
+                a_tighter += 1
+    print(
+        f"- **{a_label} vs {b_label}** (both solved={both_n}/{len(rows)}): "
+        f"matched={same} | {b_label} strictly tighter={b_tighter} | {a_label} strictly tighter={a_tighter}"
+    )
+    return diffs
+
+
+def _print_reduction_gaps(rows: list[dict], rival_label: str, rival_prefix: str, solvers: list[str]) -> None:
+    lag_rows = []
+    for r in rows:
+        orig_r, orig_c, orig_nz = _orig_dims(r)
+        sr = pct_removed(orig_r, r.get("s_rows"))
+        sc = pct_removed(orig_c, r.get("s_cols"))
+        sn = pct_removed(orig_nz, r.get("s_nnz"))
+        rr = pct_removed(orig_r, r.get(f"{rival_prefix}_rows"))
+        rc = pct_removed(orig_c, r.get(f"{rival_prefix}_cols"))
+        rn = pct_removed(orig_nz, r.get(f"{rival_prefix}_nnz"))
+        if sc is not None and rc is not None and sn is not None and rn is not None:
+            lag = (rc - sc) + (rn - sn)
+            if lag > 0.1:
+                lag_rows.append((lag, rc - sc, rn - sn, (rr or 0.0) - (sr or 0.0), r))
+    print(f"\n#### Top 15 Matrix Reduction Gaps ({rival_label} removed more than solver)")
+    if not lag_rows:
+        print("_No instances where rival reduced significantly more than solver._")
+        return
+    extra_hdr = " | SCIP (R, C, NNZ)" if ("scip" in solvers and rival_prefix != "sc") else (
+        " | HiGHS (R, C, NNZ)" if ("highs" in solvers and rival_prefix != "h") else ""
+    )
+    extra_sep = " | ---: " if extra_hdr else ""
+    print(f"| Instance | Orig (R, C, NNZ) | solver (R, C, NNZ) | {rival_label} (R, C, NNZ){extra_hdr} | dCol% | dNnz% |")
+    print(f"| :--- | ---: | ---: | ---: {extra_sep}| ---: | ---: |")
+    for _, dc, dn, _, r in sorted(lag_rows, key=lambda x: -x[0])[:15]:
+        orig_r, orig_c, orig_nz = _orig_dims(r)
+        extra_col = ""
+        if "scip" in solvers and rival_prefix != "sc":
+            extra_col = f" | ({r.get('sc_rows')},{r.get('sc_cols')},{r.get('sc_nnz')})"
+        elif "highs" in solvers and rival_prefix != "h":
+            extra_col = f" | ({r.get('h_rows')},{r.get('h_cols')},{r.get('h_nnz')})"
+        print(
+            f"| `{r['instance']}` | ({orig_r},{orig_c},{orig_nz}) | "
+            f"({r.get('s_rows')},{r.get('s_cols')},{r.get('s_nnz')}) | "
+            f"({r.get(f'{rival_prefix}_rows')},{r.get(f'{rival_prefix}_cols')},{r.get(f'{rival_prefix}_nnz')}){extra_col} | "
+            f"{dc:+.1f}% | {dn:+.1f}% |"
+        )
+
+
+def _print_lp_gaps(diffs: list[tuple[float, dict]], rival_label: str, rival_prefix: str) -> None:
+    print(f"\n#### Top 15 Pre-Cut Root LP Gaps ({rival_label} tighter than solver)")
+    if not diffs:
+        print(f"_No instances where {rival_label} achieved a tighter pre-cut root LP than solver._")
+        return
+    print(f"| Instance | solver LP | {rival_label} LP | RelDiff | solver NNZ | {rival_label} NNZ |")
+    print("| :--- | ---: | ---: | ---: | ---: | ---: |")
+    for rel, r in sorted(diffs, key=lambda x: -x[0])[:15]:
+        print(
+            f"| `{r['instance']}` | {r['s_root_lp']:.4g} | {r[f'{rival_prefix}_root_lp']:.4g} | "
+            f"{rel * 100:.2f}% | {r.get('s_nnz')} | {r.get(f'{rival_prefix}_nnz')} |"
+        )
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Diff solver presolve + root LP against HiGHS.")
+    parser = argparse.ArgumentParser(
+        description="3-way presolve + pre-cut root LP comparison (solver vs HiGHS vs SCIP)."
+    )
     parser.add_argument("--tier", type=int, default=2, choices=[0, 1, 2])
+    parser.add_argument(
+        "--solvers",
+        type=str,
+        default="solver,highs,scip",
+        help="Comma-separated solvers to compare (subset of solver,highs,scip).",
+    )
     parser.add_argument("--time-limit", type=float, default=1.5)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on instance count.")
     args = parser.parse_args()
+
+    valid_solvers = ("solver", "highs", "scip")
+    solvers = [s.strip() for s in args.solvers.split(",") if s.strip()]
+    for s in solvers:
+        if s not in valid_solvers:
+            parser.error(f"Unknown solver '{s}'; choose from {','.join(valid_solvers)}")
 
     if args.tier == 0:
         instances = sorted(bench.FIXTURE_DIR.glob("*.mps")) + sorted(bench.REGRESSION_DIR.glob("*.mps"))
@@ -221,11 +409,11 @@ def main() -> int:
 
     print(
         f"Presolve + Root-LP Diff on Tier {args.tier} ({len(instances)} instances) | "
-        f"limit={args.time_limit}s | jobs={args.jobs}"
+        f"solvers={','.join(solvers)} | limit={args.time_limit}s | jobs={args.jobs}"
     )
     t0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        rows = list(pool.map(lambda p: eval_instance(p, args.time_limit), instances))
+        rows = list(pool.map(lambda p: eval_instance(p, args.time_limit, solvers), instances))
     total_wall = time.perf_counter() - t0
 
     # Save CSV
@@ -237,6 +425,7 @@ def main() -> int:
         "instance",
         "s_err",
         "h_err",
+        "sc_err",
         "s_orig_r",
         "s_orig_c",
         "s_orig_nz",
@@ -246,140 +435,218 @@ def main() -> int:
         "h_rows",
         "h_cols",
         "h_nnz",
+        "sc_rows",
+        "sc_cols",
+        "sc_nnz",
         "s_pre_s",
         "s_root_lp_s",
         "h_pre_s",
+        "sc_pre_s",
+        "sc_root_lp_s",
         "s_pre_solved",
         "h_pre_solved",
+        "sc_pre_solved",
         "s_root_lp",
         "h_root_lp",
+        "sc_root_lp",
         "s_status",
         "h_status",
+        "sc_status",
     ]
-    with csv_path.open("w", newline="") as f:
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         w.writeheader()
         for r in rows:
             w.writerow(r)
 
-    s_ok = [r for r in rows if r.get("s_err") is None]
-    h_ok = [r for r in rows if r.get("h_err") is None]
-    both = [r for r in rows if r.get("s_err") is None and r.get("h_err") is None]
+    prefix_map = {"solver": ("s", "solver"), "highs": ("h", "HiGHS"), "scip": ("sc", "SCIP")}
+    ok_counts = {
+        s: sum(1 for r in rows if r.get(f"{prefix_map[s][0]}_err") is None)
+        for s in solvers
+    }
+    common = [
+        r for r in rows if all(r.get(f"{prefix_map[s][0]}_err") is None for s in solvers)
+    ]
 
-    # Aggregate pass telemetry
-    pass_agg: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    for r in s_ok:
-        for pname, st in (r.get("s_passes") or {}).items():
-            for k in ("calls", "bounds_tightened", "coeffs_tightened", "vars_substituted", "rows_removed", "nnz_delta", "time_s"):
-                pass_agg[pname][k] += st.get(k, 0)
-
-    print(f"\nCompleted in {total_wall:.1f}s | solver ok={len(s_ok)}/{len(rows)} | highs ok={len(h_ok)}/{len(rows)}")
+    ok_summary = " | ".join(f"{s} ok={ok_counts[s]}/{len(rows)}" for s in solvers)
+    print(f"\nCompleted in {total_wall:.1f}s | {ok_summary} | common={len(common)}/{len(rows)}")
     print(f"Saved CSV -> {csv_path}")
 
-    print("\n### 1. Per-Pass Presolve Telemetry (sum across solver runs)")
-    print("| Pass | Calls | Bounds | Coeffs | Subs | RowsRm | NnzDelta | Time |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
-    for pname, st in sorted(pass_agg.items(), key=lambda kv: -kv[1]["time_s"]):
-        print(
-            f"| `{pname}` | {int(st['calls'])} | {int(st['bounds_tightened'])} | "
-            f"{int(st['coeffs_tightened'])} | {int(st['vars_substituted'])} | "
-            f"{int(st['rows_removed'])} | {int(st['nnz_delta']):+d} | {st['time_s']:.3f}s |"
-        )
+    # 1. Per-pass presolve telemetry for solver
+    if "solver" in solvers:
+        s_ok = [r for r in rows if r.get("s_err") is None]
+        pass_agg: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        for r in s_ok:
+            for pname, st in (r.get("s_passes") or {}).items():
+                for k in (
+                    "calls",
+                    "bounds_tightened",
+                    "coeffs_tightened",
+                    "vars_substituted",
+                    "rows_removed",
+                    "nnz_delta",
+                    "time_s",
+                ):
+                    pass_agg[pname][k] += st.get(k, 0)
 
-    # Reduction distributions
-    s_r_pct, s_c_pct, s_nz_pct = [], [], []
-    h_r_pct, h_c_pct, h_nz_pct = [], [], []
-    s_nz_grew = []
-    lag_rows = []
-    lp_same = lp_h_tighter = lp_s_tighter = lp_both = 0
-    lp_diffs = []
+        print("\n### 1. Per-Pass Presolve Telemetry (sum across solver runs)")
+        print("| Pass | Calls | Bounds | Coeffs | Subs | RowsRm | NnzDelta | Time |")
+        print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for pname, st in sorted(pass_agg.items(), key=lambda kv: -kv[1]["time_s"]):
+            print(
+                f"| `{pname}` | {int(st['calls'])} | {int(st['bounds_tightened'])} | "
+                f"{int(st['coeffs_tightened'])} | {int(st['vars_substituted'])} | "
+                f"{int(st['rows_removed'])} | {int(st['nnz_delta']):+d} | {st['time_s']:.3f}s |"
+            )
 
-    for r in both:
-        sr = pct_removed(r["s_orig_r"], r["s_rows"])
-        sc = pct_removed(r["s_orig_c"], r["s_cols"])
-        sn = pct_removed(r["s_orig_nz"], r["s_nnz"])
-        hr = pct_removed(r["h_orig_r"], r["h_rows"])
-        hc = pct_removed(r["h_orig_c"], r["h_cols"])
-        hn = pct_removed(r["h_orig_nz"], r["h_nnz"])
-        if sr is not None:
-            s_r_pct.append(sr)
-        if sc is not None:
-            s_c_pct.append(sc)
-        if sn is not None:
-            s_nz_pct.append(sn)
-            if r["s_nnz"] is not None and r["s_orig_nz"] is not None and r["s_nnz"] > r["s_orig_nz"]:
-                s_nz_grew.append((r["s_nnz"] - r["s_orig_nz"], r))
-        if hr is not None:
-            h_r_pct.append(hr)
-        if hc is not None:
-            h_c_pct.append(hc)
-        if hn is not None:
-            h_nz_pct.append(hn)
+    # 2. Aggregate matrix shrinkage across all selected solvers on common instances
+    stats_by_solver: dict[str, dict[str, list[float] | int]] = {}
+    s_nz_grew: list[tuple[int, dict]] = []
+    for s in solvers:
+        pfx = prefix_map[s][0]
+        r_pct, c_pct, nz_pct, pre_times = [], [], [], []
+        pre_solved_n = 0
+        nz_grew_n = 0
+        for r in common:
+            orig_r, orig_c, orig_nz = _orig_dims(r)
+            rp = pct_removed(orig_r, r.get(f"{pfx}_rows"))
+            cp = pct_removed(orig_c, r.get(f"{pfx}_cols"))
+            np_ = pct_removed(orig_nz, r.get(f"{pfx}_nnz"))
+            if rp is not None:
+                r_pct.append(rp)
+            if cp is not None:
+                c_pct.append(cp)
+            if np_ is not None:
+                nz_pct.append(np_)
+            if r.get(f"{pfx}_nnz") is not None and orig_nz is not None and r[f"{pfx}_nnz"] > orig_nz:
+                nz_grew_n += 1
+                if s == "solver":
+                    s_nz_grew.append((r["s_nnz"] - orig_nz, r))
+            if r.get(f"{pfx}_pre_solved"):
+                pre_solved_n += 1
+            if r.get(f"{pfx}_pre_s") is not None:
+                pre_times.append(float(r[f"{pfx}_pre_s"]))
+        stats_by_solver[s] = {
+            "r_pct": r_pct,
+            "c_pct": c_pct,
+            "nz_pct": nz_pct,
+            "pre_times": pre_times,
+            "pre_solved": pre_solved_n,
+            "nz_grew": nz_grew_n,
+        }
 
-        if sc is not None and hc is not None and sn is not None and hn is not None:
-            lag = (hc - sc) + (hn - sn)
-            lag_rows.append((lag, hc - sc, hn - sn, (hr or 0.0) - (sr or 0.0), r))
-
-        if r["s_root_lp"] is not None and r["h_root_lp"] is not None:
-            lp_both += 1
-            slp, hlp = r["s_root_lp"], r["h_root_lp"]
-            scale = max(1.0, abs(slp), abs(hlp))
-            rel = (hlp - slp) / scale
-            if abs(rel) <= 1e-4:
-                lp_same += 1
-            elif rel > 1e-4:
-                lp_h_tighter += 1
-                lp_diffs.append((rel, r))
-            else:
-                lp_s_tighter += 1
-
-    print("\n### 2. Aggregate Matrix Shrinkage (solver vs HiGHS)")
-    print("| Metric | solver | HiGHS |")
-    print("| :--- | ---: | ---: |")
-    print(f"| Presolve solved outright | {sum(1 for r in both if r['s_pre_solved'])} | {sum(1 for r in both if r['h_pre_solved'])} |")
-    print(f"| Mean rows removed | {statistics.mean(s_r_pct):.1f}% | {statistics.mean(h_r_pct):.1f}% |")
-    print(f"| Median rows removed | {statistics.median(s_r_pct):.1f}% | {statistics.median(h_r_pct):.1f}% |")
-    print(f"| Mean cols removed | {statistics.mean(s_c_pct):.1f}% | {statistics.mean(h_c_pct):.1f}% |")
-    print(f"| Median cols removed | {statistics.median(s_c_pct):.1f}% | {statistics.median(h_c_pct):.1f}% |")
-    print(f"| Mean nnz removed | {statistics.mean(s_nz_pct):.1f}% | {statistics.mean(h_nz_pct):.1f}% |")
-    print(f"| Median nnz removed | {statistics.median(s_nz_pct):.1f}% | {statistics.median(h_nz_pct):.1f}% |")
-    print(f"| Total presolve time | {sum(r['s_pre_s'] for r in both):.2f}s | {sum(r['h_pre_s'] for r in both):.2f}s |")
-    print(f"| Instances where solver increased nnz | {len(s_nz_grew)} | - |")
-
+    labels = [prefix_map[s][1] for s in solvers]
+    print(f"\n### 2. Aggregate Matrix Shrinkage ({' vs '.join(labels)}, n={len(common)})")
+    print("| Metric | " + " | ".join(labels) + " |")
+    print("| :--- | " + " | ".join("---:" for _ in solvers) + " |")
     print(
-        f"\n### 3. Pre-Cut Root LP Bound (both solved={lp_both}/{len(both)})"
-        f"\n- Matched (within 1e-4 rel): {lp_same}"
-        f"\n- HiGHS strictly tighter: {lp_h_tighter}"
-        f"\n- solver strictly tighter: {lp_s_tighter}"
+        "| Presolve solved outright | "
+        + " | ".join(str(stats_by_solver[s]["pre_solved"]) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Mean rows removed | "
+        + " | ".join(_fmt_stat(stats_by_solver[s]["r_pct"], statistics.mean) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Median rows removed | "
+        + " | ".join(_fmt_stat(stats_by_solver[s]["r_pct"], statistics.median) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Mean cols removed | "
+        + " | ".join(_fmt_stat(stats_by_solver[s]["c_pct"], statistics.mean) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Median cols removed | "
+        + " | ".join(_fmt_stat(stats_by_solver[s]["c_pct"], statistics.median) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Mean nnz removed | "
+        + " | ".join(_fmt_stat(stats_by_solver[s]["nz_pct"], statistics.mean) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Median nnz removed | "
+        + " | ".join(_fmt_stat(stats_by_solver[s]["nz_pct"], statistics.median) for s in solvers)
+        + " |"
+    )
+    print(
+        "| Total presolve time | "
+        + " | ".join(f"{sum(stats_by_solver[s]['pre_times']):.2f}s" for s in solvers)
+        + " |"
+    )
+    print(
+        "| Median presolve time | "
+        + " | ".join(
+            f"{statistics.median(stats_by_solver[s]['pre_times']):.4f}s"
+            if stats_by_solver[s]["pre_times"]
+            else "-"
+            for s in solvers
+        )
+        + " |"
+    )
+    print(
+        "| Instances with NNZ fill-in | "
+        + " | ".join(str(stats_by_solver[s]["nz_grew"]) for s in solvers)
+        + " |"
     )
 
-    print("\n### 4. Top 15 Matrix Reduction Gaps (HiGHS removed far more than solver)")
-    print("| Instance | Orig (R, C, NNZ) | solver (R, C, NNZ) | HiGHS (R, C, NNZ) | dCol% | dNnz% |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: |")
-    for _, dc, dn, _, r in sorted(lag_rows, key=lambda x: -x[0])[:15]:
-        print(
-            f"| `{r['instance']}` | ({r['s_orig_r']},{r['s_orig_c']},{r['s_orig_nz']}) | "
-            f"({r['s_rows']},{r['s_cols']},{r['s_nnz']}) | ({r['h_rows']},{r['h_cols']},{r['h_nnz']}) | "
-            f"+{dc:.1f}% | +{dn:.1f}% |"
-        )
+    # 3. 3-way Pre-Cut Root LP Bound comparison
+    print("\n### 3. Pre-Cut Root LP Bound Comparison")
+    h_lp_diffs: list[tuple[float, dict]] = []
+    sc_lp_diffs: list[tuple[float, dict]] = []
+    if "solver" in solvers and "highs" in solvers:
+        sh_rows = [r for r in rows if r.get("s_err") is None and r.get("h_err") is None]
+        h_lp_diffs = _print_lp_comparison(sh_rows, "solver", "s_root_lp", "HiGHS", "h_root_lp")
+    if "solver" in solvers and "scip" in solvers:
+        ssc_rows = [r for r in rows if r.get("s_err") is None and r.get("sc_err") is None]
+        sc_lp_diffs = _print_lp_comparison(ssc_rows, "solver", "s_root_lp", "SCIP", "sc_root_lp")
+    if "highs" in solvers and "scip" in solvers:
+        hsc_rows = [r for r in rows if r.get("h_err") is None and r.get("sc_err") is None]
+        _print_lp_comparison(hsc_rows, "HiGHS", "h_root_lp", "SCIP", "sc_root_lp")
 
-    print("\n### 5. Top 15 Pre-Cut Root LP Gaps (HiGHS tighter than solver)")
-    print("| Instance | solver LP | HiGHS LP | RelDiff | solver NNZ | HiGHS NNZ |")
-    print("| :--- | ---: | ---: | ---: | ---: | ---: |")
-    for rel, r in sorted(lp_diffs, key=lambda x: -x[0])[:15]:
-        print(
-            f"| `{r['instance']}` | {r['s_root_lp']:.4g} | {r['h_root_lp']:.4g} | "
-            f"{rel * 100:.2f}% | {r['s_nnz']} | {r['h_nnz']} |"
-        )
+    # 4. Top Matrix Reduction Gaps vs HiGHS and vs SCIP
+    if "solver" in solvers and ("highs" in solvers or "scip" in solvers):
+        print("\n### 4. Matrix Reduction Gaps")
+        if "highs" in solvers:
+            sh_rows = [r for r in rows if r.get("s_err") is None and r.get("h_err") is None]
+            _print_reduction_gaps(sh_rows, "HiGHS", "h", solvers)
+        if "scip" in solvers:
+            ssc_rows = [r for r in rows if r.get("s_err") is None and r.get("sc_err") is None]
+            _print_reduction_gaps(ssc_rows, "SCIP", "sc", solvers)
 
+    # 5. Top Pre-Cut Root LP Gaps vs HiGHS and vs SCIP
+    if "solver" in solvers and ("highs" in solvers or "scip" in solvers):
+        print("\n### 5. Pre-Cut Root LP Gaps")
+        if "highs" in solvers:
+            _print_lp_gaps(h_lp_diffs, "HiGHS", "h")
+        if "scip" in solvers:
+            _print_lp_gaps(sc_lp_diffs, "SCIP", "sc")
+
+    # 6. Fill-In
     if s_nz_grew:
         print("\n### 6. Top 10 Instances Where solver Presolve Increased NNZ (Fill-In)")
-        print("| Instance | Orig NNZ | solver NNZ | HiGHS NNZ | Delta NNZ |")
-        print("| :--- | ---: | ---: | ---: | ---: |")
+        hdr_cols = ["Instance", "Orig NNZ", "solver NNZ"]
+        if "highs" in solvers:
+            hdr_cols.append("HiGHS NNZ")
+        if "scip" in solvers:
+            hdr_cols.append("SCIP NNZ")
+        hdr_cols.append("Delta NNZ")
+        print("| " + " | ".join(hdr_cols) + " |")
+        print("| :--- | " + " | ".join("---:" for _ in hdr_cols[1:]) + " |")
         for delta, r in sorted(s_nz_grew, key=lambda x: -x[0])[:10]:
-            print(
-                f"| `{r['instance']}` | {r['s_orig_nz']} | {r['s_nnz']} | {r['h_nnz']} | +{delta} |"
-            )
+            _, _, orig_nz = _orig_dims(r)
+            vals = [f"`{r['instance']}`", str(orig_nz), str(r.get("s_nnz"))]
+            if "highs" in solvers:
+                vals.append(str(r.get("h_nnz")))
+            if "scip" in solvers:
+                vals.append(str(r.get("sc_nnz")))
+            vals.append(f"+{delta}")
+            print("| " + " | ".join(vals) + " |")
 
     return 0
 
