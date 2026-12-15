@@ -6,7 +6,7 @@
 //!   and all other incident rows, with exact net fill-in scoring.
 
 use crate::budget::Budget;
-use crate::presolve::state::{PresolveState, compute_row_activity};
+use crate::presolve::state::{PresolveState, RowActivity, compute_row_activity};
 use crate::presolve::substitutions::is_exact_int_row_pivot;
 use crate::presolve::{BOUND_TOL, LinearSub, PostsolveOp};
 use crate::problem::VarType;
@@ -255,6 +255,7 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
     let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
         return false;
     };
+    let mut row_acts: Vec<Option<RowActivity>> = vec![None; m];
     let mut changed = false;
     let mut pos_fill_budget: isize = (m / 2).clamp(2_000, 12_000).cast_signed();
 
@@ -267,17 +268,39 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
         }
         let rhs_b = f64::midpoint(st.row_lhs[i], st.row_rhs[i]);
         let Some((piv_pos, fixed_shift, net_fill)) =
-            select_implied_free_pivot(st, i, rhs_b, &col_rows, pos_fill_budget)
+            select_implied_free_pivot(st, i, rhs_b, &col_rows, pos_fill_budget, &mut row_acts)
         else {
             continue;
         };
         if net_fill > 0 {
             pos_fill_budget = (pos_fill_budget - net_fill).max(0);
         }
-        apply_implied_free_sub(st, i, piv_pos, rhs_b - fixed_shift, &mut col_rows);
+        apply_implied_free_sub(
+            st,
+            i,
+            piv_pos,
+            rhs_b - fixed_shift,
+            &mut col_rows,
+            &mut row_acts,
+        );
         changed = true;
     }
     changed
+}
+
+#[inline]
+fn get_row_act(
+    st: &PresolveState<'_>,
+    row_acts: &mut [Option<RowActivity>],
+    r: usize,
+) -> RowActivity {
+    if let Some(act) = row_acts[r] {
+        act
+    } else {
+        let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
+        row_acts[r] = Some(act);
+        act
+    }
 }
 
 fn select_implied_free_pivot(
@@ -286,6 +309,7 @@ fn select_implied_free_pivot(
     rhs_b: f64,
     col_rows: &[Vec<usize>],
     pos_fill_budget: isize,
+    row_acts: &mut [Option<RowActivity>],
 ) -> Option<(usize, f64, isize)> {
     let mut unfixed_cols: Vec<usize> = Vec::with_capacity(MAX_AGG_ROW_LEN);
     let mut row_max_abs = 0.0_f64;
@@ -322,7 +346,7 @@ fn select_implied_free_pivot(
         return None;
     }
 
-    let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
+    let act = get_row_act(st, row_acts, i);
     let mut best_cand: Option<(isize, f64, usize)> = None;
 
     for (pos, (&j, &a_j)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
@@ -337,6 +361,7 @@ fn select_implied_free_pivot(
                 act,
                 col_rows,
             ),
+            row_acts,
         ) else {
             continue;
         };
@@ -353,13 +378,8 @@ fn eval_implied_free_cand(
     st: &PresolveState<'_>,
     idx: (usize, usize, usize),
     vals: (f64, f64, f64, f64),
-    ctx: (
-        &[usize],
-        bool,
-        isize,
-        crate::presolve::state::RowActivity,
-        &[Vec<usize>],
-    ),
+    ctx: (&[usize], bool, isize, RowActivity, &[Vec<usize>]),
+    row_acts: &mut [Option<RowActivity>],
 ) -> Option<isize> {
     let (i, pos, j) = idx;
     let (a_j, rhs_b, rhs_eff, row_max_abs) = vals;
@@ -412,16 +432,22 @@ fn eval_implied_free_cand(
         nf
     };
 
-    let (mut lb_ok, mut ub_ok) = implied_bounds_from_eq(st, j, a_j, rhs_b, act);
-    if !lb_ok || !ub_ok {
+    let mut bounds_ok = implied_bounds_from_eq(st, j, a_j, rhs_b, act);
+    if !bounds_ok.0 || !bounds_ok.1 {
         let max_other = if col_deg == 2 {
             MAX_DEG2_OTHER_IMPLIED_LEN
         } else {
             MAX_OTHER_ROW_LEN
         };
-        check_other_rows_implied(st, i, j, &col_rows[j], max_other, &mut lb_ok, &mut ub_ok);
+        check_other_rows_implied(
+            st,
+            (i, j, max_other),
+            &col_rows[j],
+            row_acts,
+            &mut bounds_ok,
+        );
     }
-    if !lb_ok || !ub_ok {
+    if !bounds_ok.0 || !bounds_ok.1 {
         return None;
     }
     if st.var_types[j] != VarType::Continuous && !is_exact_int_row_pivot(st, i, pos, a_j, rhs_b) {
@@ -505,18 +531,29 @@ fn implied_bounds_from_eq(
 
 fn check_other_rows_implied(
     st: &PresolveState<'_>,
-    piv_row: usize,
-    j: usize,
+    spec: (usize, usize, usize),
     inc_rows: &[usize],
-    max_other_len: usize,
-    lb_ok: &mut bool,
-    ub_ok: &mut bool,
+    row_acts: &mut [Option<RowActivity>],
+    bounds_ok: &mut (bool, bool),
 ) {
+    let (piv_row, j, max_other_len) = spec;
+    let (lb_ok, ub_ok) = bounds_ok;
     for &r in inc_rows {
         if *lb_ok && *ub_ok {
             break;
         }
         if r == piv_row || !st.active_rows[r] || st.row_cols[r].len() > max_other_len {
+            continue;
+        }
+        let rhs = st.row_rhs[r];
+        let lhs = st.row_lhs[r];
+        if !rhs.is_finite() && !lhs.is_finite() {
+            continue;
+        }
+        let act = get_row_act(st, row_acts, r);
+        let can_rhs = rhs.is_finite() && act.inf_min <= 1;
+        let can_lhs = lhs.is_finite() && act.inf_max <= 1;
+        if !can_rhs && !can_lhs {
             continue;
         }
         let Some(p) = st.row_cols[r].iter().position(|&c| c == j) else {
@@ -526,12 +563,7 @@ fn check_other_rows_implied(
         if c_j.abs() < 1e-9 {
             continue;
         }
-        let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
-        let rhs = st.row_rhs[r];
-        let lhs = st.row_lhs[r];
-        if rhs.is_finite()
-            && let Some(mwo) = act.min_without(c_j, st.lb[j], st.ub[j])
-        {
+        if can_rhs && let Some(mwo) = act.min_without(c_j, st.lb[j], st.ub[j]) {
             let b = (rhs - mwo) / c_j;
             if b.is_finite() {
                 if c_j > 0.0 && b <= st.ub[j] + 1e-9 {
@@ -541,9 +573,7 @@ fn check_other_rows_implied(
                 }
             }
         }
-        if lhs.is_finite()
-            && let Some(mwo) = act.max_without(c_j, st.lb[j], st.ub[j])
-        {
+        if can_lhs && let Some(mwo) = act.max_without(c_j, st.lb[j], st.ub[j]) {
             let b = (lhs - mwo) / c_j;
             if b.is_finite() {
                 if c_j > 0.0 && b >= st.lb[j] - 1e-9 {
@@ -562,6 +592,7 @@ fn apply_implied_free_sub(
     piv_pos: usize,
     rhs_eff: f64,
     col_rows: &mut [Vec<usize>],
+    row_acts: &mut [Option<RowActivity>],
 ) {
     let elim = st.row_cols[i][piv_pos];
     let a_j = st.row_vals[i][piv_pos];
@@ -587,6 +618,11 @@ fn apply_implied_free_sub(
     st.substituted[elim] = true;
     st.stats.rows_removed += 1;
     st.stats.vars_substituted += 1;
+
+    row_acts[i] = None;
+    for &r in &col_rows[elim] {
+        row_acts[r] = None;
+    }
 
     st.substitute_col_in_rows(
         i,

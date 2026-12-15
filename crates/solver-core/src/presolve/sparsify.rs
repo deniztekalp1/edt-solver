@@ -14,11 +14,40 @@ const MAX_SPARSIFY_COL_DEG: usize = 512;
 const MAX_SPARSIFY_WORK: usize = 2_500_000;
 const MAX_GCD_ROW_LEN: usize = 64;
 
+const MAX_SPARSIFY_PIVOTS: usize = 3;
+
+#[inline]
+fn is_clean_sparsify_ratio(r: f64) -> bool {
+    if !r.is_finite() || r.abs() < 1e-4 || r.abs() > 1e4 {
+        return false;
+    }
+    let r_int = r.round();
+    if (r - r_int).abs() <= 1e-12 * (1.0 + r_int.abs()) {
+        return true;
+    }
+    let r2 = r * 2.0;
+    let r2_int = r2.round();
+    if (r2 - r2_int).abs() <= 1e-12 * (1.0 + r2_int.abs()) {
+        return true;
+    }
+    let inv = 1.0 / r;
+    let inv_int = inv.round();
+    inv.is_finite()
+        && inv_int.abs() <= 16.0
+        && (inv - inv_int).abs() <= 1e-12 * (1.0 + inv_int.abs())
+}
+
 struct EqSparsifyRow {
     terms: Vec<(usize, f64)>,
     rhs: f64,
-    pivots: [(usize, f64); 3],
+    pivots: [usize; MAX_SPARSIFY_PIVOTS],
     num_pivots: usize,
+}
+
+struct SparsifyScratch {
+    val_buf: Vec<f64>,
+    mark: Vec<u32>,
+    ratios: Vec<f64>,
 }
 
 /// Pass S1: Cancels nonzeros in target rows using short equality rows whenever `nnz` strictly drops.
@@ -50,8 +79,11 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
     }
     eq_rows.sort_unstable();
 
-    let mut row_val_buf = vec![0.0_f64; n];
-    let mut row_mark = vec![0u32; n];
+    let mut scratch = SparsifyScratch {
+        val_buf: vec![0.0_f64; n],
+        mark: vec![0u32; n],
+        ratios: Vec::with_capacity(MAX_SPARSIFY_EQ_LEN),
+    };
     let mut target_mark = vec![0u32; m];
     let mut stamp = 1u32;
     let mut t_stamp = 1u32;
@@ -71,7 +103,7 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
 
         let eq_len = eq_row.terms.len();
         t_stamp = next_stamp(t_stamp, &mut target_mark);
-        for &(pivot_col, pivot_a) in &eq_row.pivots[..eq_row.num_pivots] {
+        for &pivot_col in &eq_row.pivots[..eq_row.num_pivots] {
             if col_rows[pivot_col].len() > MAX_SPARSIFY_COL_DEG {
                 continue;
             }
@@ -90,13 +122,8 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
                 }
                 work += target_len + eq_len;
 
-                stamp = next_stamp(stamp, &mut row_mark);
-                if try_cancel_row_with_eq(
-                    st,
-                    target_r,
-                    (&eq_row, pivot_col, pivot_a),
-                    (&mut row_val_buf, &mut row_mark, stamp),
-                ) {
+                stamp = next_stamp(stamp, &mut scratch.mark);
+                if try_cancel_row_with_eq(st, target_r, &eq_row, &mut scratch, stamp) {
                     changed = true;
                 }
             }
@@ -157,17 +184,16 @@ fn extract_eq_for_sparsify(
     if !rhs.is_finite() {
         return None;
     }
-    let mut cands: Vec<(usize, f64)> = terms
+    let mut cands: Vec<usize> = terms
         .iter()
-        .copied()
-        .filter(|&(_, a)| a.abs() >= 1e-6)
+        .filter_map(|&(c, a)| (a.abs() >= 1e-6).then_some(c))
         .collect();
     if cands.is_empty() {
         return None;
     }
-    cands.sort_by_key(|&(c, _)| (col_rows[c].len(), c));
-    let mut pivots = [(0usize, 0.0_f64); 3];
-    let num_pivots = cands.len().min(3);
+    cands.sort_by_key(|&c| (col_rows[c].len(), c));
+    let mut pivots = [0usize; MAX_SPARSIFY_PIVOTS];
+    let num_pivots = cands.len().min(MAX_SPARSIFY_PIVOTS);
     for (dst, &src) in pivots.iter_mut().zip(cands.iter()).take(num_pivots) {
         *dst = src;
     }
@@ -179,18 +205,81 @@ fn extract_eq_for_sparsify(
     })
 }
 
+#[inline]
+fn is_safe_cancel_zero(st: &PresolveState<'_>, c: usize, new_v: f64, orig_v: f64) -> bool {
+    if new_v == 0.0 {
+        return true;
+    }
+    if new_v.abs() > 1e-10 * (1.0 + orig_v.abs()) {
+        return false;
+    }
+    let lb = st.lb[c];
+    let ub = st.ub[c];
+    lb.is_finite() && ub.is_finite() && new_v.abs() * lb.abs().max(ub.abs()) <= 1e-11
+}
+
+fn pick_mode_ratio(
+    eq_terms: &[(usize, f64)],
+    val_buf: &[f64],
+    mark: &[u32],
+    stamp: u32,
+    ratios: &mut Vec<f64>,
+) -> Option<f64> {
+    ratios.clear();
+    let mut overlap = 0usize;
+    for &(c, ae) in eq_terms {
+        if mark[c] == stamp {
+            overlap += 1;
+            let r = val_buf[c] / ae;
+            if is_clean_sparsify_ratio(r) {
+                ratios.push(r);
+            }
+        }
+    }
+    let fill_in = eq_terms.len() - overlap;
+    if ratios.len() <= fill_in {
+        return None;
+    }
+    ratios.sort_unstable_by(f64::total_cmp);
+
+    let mut best_count = 0usize;
+    let mut best_scale = 0.0_f64;
+    let mut idx = 0usize;
+    while idx < ratios.len() {
+        let base = ratios[idx];
+        let tol = 1e-10 * (1.0 + base.abs());
+        let mut end = idx + 1;
+        while end < ratios.len() && (ratios[end] - base).abs() <= tol {
+            end += 1;
+        }
+        let cnt = end - idx;
+        let cand_scale = ratios[idx + cnt / 2];
+        let better = cnt > best_count
+            || (cnt == best_count
+                && (cand_scale.abs() < best_scale.abs() - 1e-12
+                    || ((cand_scale.abs() - best_scale.abs()).abs() <= 1e-12
+                        && cand_scale < best_scale)));
+        if better {
+            best_count = cnt;
+            best_scale = cand_scale;
+        }
+        idx = end;
+    }
+    (best_count > fill_in).then_some(best_scale)
+}
+
 fn try_cancel_row_with_eq(
     st: &mut PresolveState<'_>,
     target_r: usize,
-    eq_piv: (&EqSparsifyRow, usize, f64),
-    scratch: (&mut [f64], &mut [u32], u32),
+    eq: &EqSparsifyRow,
+    scratch: &mut SparsifyScratch,
+    stamp: u32,
 ) -> bool {
-    let (eq, pivot_col, pivot_a) = eq_piv;
     let eq_terms = &eq.terms;
     let eq_rhs = eq.rhs;
-    let (val_buf, mark, stamp) = scratch;
+    let val_buf = &mut scratch.val_buf;
+    let mark = &mut scratch.mark;
 
-    let mut target_pivot_a = 0.0_f64;
     let mut max_orig_abs = 0.0_f64;
     for (&j, &a) in st.row_cols[target_r]
         .iter()
@@ -205,36 +294,40 @@ fn try_cancel_row_with_eq(
         mark[j] = stamp;
         val_buf[j] = a;
         max_orig_abs = max_orig_abs.max(a.abs());
-        if j == pivot_col {
-            target_pivot_a = a;
-        }
-    }
-    if target_pivot_a.abs() <= 1e-12 {
-        return false;
     }
 
-    let scale = target_pivot_a / pivot_a;
-    if !scale.is_finite() || scale.abs() < 1e-4 || scale.abs() > 1e4 {
+    let Some(scale) = pick_mode_ratio(eq_terms, val_buf, mark, stamp, &mut scratch.ratios) else {
         return false;
-    }
+    };
 
     let mut cancels = 0usize;
     let mut fill_in = 0usize;
+    let mut drop_err_sum = 0.0_f64;
     let mut max_new_abs = max_orig_abs;
     for &(c, ae) in eq_terms {
         if mark[c] == stamp {
             let new_v = val_buf[c] - scale * ae;
-            if new_v.abs() <= 1e-10 * (1.0 + val_buf[c].abs()) {
+            if is_safe_cancel_zero(st, c, new_v, val_buf[c]) {
                 cancels += 1;
+                if new_v != 0.0 {
+                    drop_err_sum += new_v.abs() * st.lb[c].abs().max(st.ub[c].abs());
+                }
             } else {
                 max_new_abs = max_new_abs.max(new_v.abs());
             }
         } else {
+            if !st.lb[c].is_finite() || !st.ub[c].is_finite() {
+                return false;
+            }
             fill_in += 1;
             max_new_abs = max_new_abs.max((scale * ae).abs());
         }
     }
-    if cancels <= fill_in || max_new_abs > 1e6 * (1.0 + max_orig_abs) {
+    if cancels <= fill_in
+        || !drop_err_sum.is_finite()
+        || drop_err_sum > 1e-9
+        || max_new_abs > 1e6 * (1.0 + max_orig_abs)
+    {
         return false;
     }
 
@@ -242,7 +335,7 @@ fn try_cancel_row_with_eq(
     for &(c, ae) in eq_terms {
         if mark[c] == stamp {
             let new_v = val_buf[c] - scale * ae;
-            val_buf[c] = if new_v.abs() <= 1e-10 * (1.0 + val_buf[c].abs()) {
+            val_buf[c] = if is_safe_cancel_zero(st, c, new_v, val_buf[c]) {
                 0.0
             } else {
                 new_v
@@ -260,7 +353,7 @@ fn try_cancel_row_with_eq(
     for &c in &st.row_cols[target_r] {
         if mark[c] == stamp {
             let v = val_buf[c];
-            if v.abs() > 1e-13 {
+            if v != 0.0 && (v.abs() > 1e-13 || !is_safe_cancel_zero(st, c, v, 0.0)) {
                 new_cols.push(c);
                 new_vals.push(v);
             }
@@ -547,5 +640,162 @@ mod tests {
             total_nnz < 10,
             "expected sparsify to cut nnz, got {total_nnz}"
         );
+    }
+
+    #[test]
+    fn mode_ratio_sparsify_picks_dominant_ratio_over_lowest_degree_pivot() {
+        // eq: x0 + x1 + x2 + x3 + x4 == 1
+        // target: 3*x0 + 2*x1 + 2*x2 + 2*x3 + 2*x4 + y <= 5
+        // x0 has lowest degree (appears only in eq & target), whereas x1..x4 appear in extra rows.
+        // Mode ratio is 2.0 (cancels 4 terms: x1..x4) vs pivot x0 ratio 3.0 (cancels only 1 term).
+        use crate::budget::Budget;
+        use crate::presolve::sparsify::run_sparsify;
+        use crate::presolve::state::{PassResult, PresolveState};
+        let vars: Vec<Variable> = (0..6)
+            .map(|k| Variable {
+                name: format!("v{k}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -1.0,
+            })
+            .collect();
+        let prob = MipProblem::new(
+            "mode_ratio".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            vec![
+                ConstraintRow {
+                    name: "eq".into(),
+                    sense: RowSense::Eq,
+                    lhs: 1.0,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3), ColIdx(4)],
+                    vals: vec![1.0, 1.0, 1.0, 1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "target".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 5.0,
+                    cols: vec![
+                        ColIdx(0),
+                        ColIdx(1),
+                        ColIdx(2),
+                        ColIdx(3),
+                        ColIdx(4),
+                        ColIdx(5),
+                    ],
+                    vals: vec![3.0, 2.0, 2.0, 2.0, 2.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "deg1".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 2.0,
+                    cols: vec![ColIdx(1), ColIdx(2), ColIdx(3), ColIdx(4)],
+                    vals: vec![1.0, 2.0, 3.0, 4.0],
+                },
+            ],
+        );
+        let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0], 1e-6);
+        let init = PresolveState::init(&prob, Some(&dbg));
+        assert!(init.is_ok(), "init unexpectedly failed");
+        if let Ok(mut st) = init {
+            let res = run_sparsify(&mut st, Budget::unbounded());
+            assert_eq!(res, PassResult::Changed);
+            assert_eq!(
+                st.row_cols[1].len(),
+                2,
+                "mode ratio 2.0 should cancel 4 vars leaving only x0 and y, got {:?}",
+                st.row_cols[1]
+            );
+            assert!((st.row_rhs[1] - 3.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn sparsify_keeps_tiny_residual_on_unbounded_variable() {
+        // eq: x0 + x1 + x2 == 1e10
+        // target: x0 + x1 + (1 + 5e-11)*x2 + x3 <= 1e10 + 0.25  (x2 unbounded >= 0)
+        // With x2 = 5e9, dropping 5e-11*x2 would lose 0.25 and be unsound!
+        use crate::budget::Budget;
+        use crate::presolve::sparsify::run_sparsify;
+        use crate::presolve::state::PresolveState;
+        let prob = MipProblem::new(
+            "unbounded_cancel".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 1e10,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x1".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 1e10,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x2".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x3".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "eq".into(),
+                    sense: RowSense::Eq,
+                    lhs: 1e10,
+                    rhs: 1e10,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, 1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "target".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1e10 + 0.25,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
+                    vals: vec![1.0, 1.0, 1.000_000_000_05, 1.0],
+                },
+            ],
+        );
+        let dbg = DebugSolution::new(vec![5e9, 0.0, 5e9, 0.0], 1e-6);
+        let init = PresolveState::init(&prob, Some(&dbg));
+        assert!(init.is_ok(), "init unexpectedly failed");
+        if let Ok(mut st) = init {
+            let _ = run_sparsify(&mut st, Budget::unbounded());
+            // x2 MUST remain present in row 1 with its ~5e-11 residual preserved!
+            let pos_x2 = st.row_cols[1].iter().position(|&c| c == 2);
+            assert!(
+                pos_x2.is_some(),
+                "x2 residual on unbounded var must NOT be dropped"
+            );
+            if let Some(p) = pos_x2 {
+                assert!(
+                    st.row_vals[1][p] > 1e-11,
+                    "x2 coeff must remain ~5e-11, got {}",
+                    st.row_vals[1][p]
+                );
+            }
+        }
     }
 }

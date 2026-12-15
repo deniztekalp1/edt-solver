@@ -225,19 +225,31 @@ fn apply_singleton_ineq_elim(
 }
 
 struct DoubletonLocks {
-    down: Vec<Vec<usize>>,
-    up: Vec<Vec<usize>>,
-    invalid: Vec<bool>,
+    cands: Vec<usize>,
+    down_off: Vec<usize>,
+    down_data: Vec<(usize, f64)>,
+    up_off: Vec<usize>,
+    up_data: Vec<(usize, f64)>,
+    cand_invalid: Vec<bool>,
 }
 
-fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<DoubletonLocks> {
-    let n = st.num_vars();
-    let m = st.active_rows.len();
-    let mut down: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut up: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut invalid = vec![false; n];
+impl DoubletonLocks {
+    #[inline]
+    fn down_slice(&self, ci: usize) -> &[(usize, f64)] {
+        &self.down_data[self.down_off[ci]..self.down_off[ci + 1]]
+    }
 
-    for i in 0..m {
+    #[inline]
+    fn up_slice(&self, ci: usize) -> &[(usize, f64)] {
+        &self.up_data[self.up_off[ci]..self.up_off[ci + 1]]
+    }
+}
+
+fn count_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<(Vec<u8>, Vec<u8>)> {
+    let n = st.num_vars();
+    let mut d_cnt = vec![0u8; n];
+    let mut u_cnt = vec![0u8; n];
+    for i in 0..st.active_rows.len() {
         if i.is_multiple_of(8192) && budget.is_time_exceeded() {
             return None;
         }
@@ -248,26 +260,94 @@ fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<Dou
         let has_rhs = st.row_rhs[i].is_finite();
         let two_sided = has_lhs && has_rhs;
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
-                continue;
-            }
-            if invalid[j] {
+            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) || d_cnt[j] == u8::MAX {
                 continue;
             }
             if st.var_types[j] != VarType::Continuous || two_sided {
-                invalid[j] = true;
+                d_cnt[j] = u8::MAX;
                 continue;
             }
-            let is_down = (has_lhs && a > 0.0) || (has_rhs && a < 0.0);
-            let list = if is_down { &mut down[j] } else { &mut up[j] };
-            if list.len() >= 64 || list.last() == Some(&i) {
-                invalid[j] = true;
+            let (cur, other) = if (has_lhs && a > 0.0) || (has_rhs && a < 0.0) {
+                (&mut d_cnt[j], u_cnt[j])
             } else {
-                list.push(i);
+                (&mut u_cnt[j], d_cnt[j])
+            };
+            if *cur >= 64 || (*cur >= 1 && other > 1) {
+                d_cnt[j] = u8::MAX;
+            } else {
+                *cur += 1;
             }
         }
     }
-    Some(DoubletonLocks { down, up, invalid })
+    Some((d_cnt, u_cnt))
+}
+
+fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<DoubletonLocks> {
+    let n = st.num_vars();
+    let (d_cnt, u_cnt) = count_doubleton_locks(st, budget)?;
+    let mut cands = Vec::new();
+    let mut col_to_cand = vec![u32::MAX; n];
+    let mut down_off = vec![0usize];
+    let mut up_off = vec![0usize];
+    for j in 0..n {
+        if d_cnt[j] == u8::MAX {
+            continue;
+        }
+        let (d, u) = (d_cnt[j] as usize, u_cnt[j] as usize);
+        if (d == 1 && u >= 1) || (u == 1 && d >= 1) {
+            col_to_cand[j] = cands.len() as u32;
+            cands.push(j);
+            down_off.push(down_off.last().copied().unwrap_or(0) + d);
+            up_off.push(up_off.last().copied().unwrap_or(0) + u);
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    let mut down_data = vec![(0usize, 0.0_f64); down_off.last().copied().unwrap_or(0)];
+    let mut up_data = vec![(0usize, 0.0_f64); up_off.last().copied().unwrap_or(0)];
+    let mut d_cur = down_off[..cands.len()].to_vec();
+    let mut u_cur = up_off[..cands.len()].to_vec();
+    let mut cand_invalid = vec![false; cands.len()];
+
+    for i in 0..st.active_rows.len() {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return None;
+        }
+        if !st.active_rows[i] {
+            continue;
+        }
+        let (has_lhs, has_rhs) = (st.row_lhs[i].is_finite(), st.row_rhs[i].is_finite());
+        if has_lhs == has_rhs {
+            continue;
+        }
+        for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+            let ci_u32 = col_to_cand[j];
+            if ci_u32 == u32::MAX || a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+                continue;
+            }
+            let ci = ci_u32 as usize;
+            let (data, cur, start) = if (has_lhs && a > 0.0) || (has_rhs && a < 0.0) {
+                (&mut down_data, &mut d_cur[ci], down_off[ci])
+            } else {
+                (&mut up_data, &mut u_cur[ci], up_off[ci])
+            };
+            if *cur > start && data[*cur - 1].0 == i {
+                cand_invalid[ci] = true;
+            }
+            data[*cur] = (i, a);
+            *cur += 1;
+        }
+    }
+    Some(DoubletonLocks {
+        cands,
+        down_off,
+        down_data,
+        up_off,
+        up_data,
+        cand_invalid,
+    })
 }
 
 /// Pass E2c: Eliminates continuous variables with 1 down-lock and `1..=3` up-locks (or vice versa)
@@ -278,31 +358,41 @@ pub(super) fn eliminate_doubleton_ineq_cols(st: &mut PresolveState<'_>, budget: 
     if n == 0 || st.active_rows.is_empty() {
         return false;
     }
-    let Some(locks) = collect_doubleton_locks(st, budget) else {
-        return false;
-    };
-
     let obj_sign = match st.problem.obj_sense {
         ObjSense::Minimize => 1.0,
         ObjSense::Maximize => -1.0,
     };
     let mut col_dirty = vec![false; n];
+    let mut row_acts: Vec<Option<RowActivity>> = vec![None; st.active_rows.len()];
     let mut changed = false;
 
-    for j in 0..n {
-        if j.is_multiple_of(4096) && budget.is_time_exceeded() {
+    for _ in 0..16 {
+        let Some(locks) = collect_doubleton_locks(st, budget) else {
             break;
+        };
+        col_dirty.fill(false);
+        let mut sweep_changed = false;
+        for (ci, &j) in locks.cands.iter().enumerate() {
+            if ci.is_multiple_of(4096) && budget.is_time_exceeded() {
+                break;
+            }
+            if locks.cand_invalid[ci] || col_dirty[j] || st.substituted[j] || st.is_fixed(j) {
+                continue;
+            }
+            if try_eliminate_doubleton_col(
+                st,
+                (ci, j),
+                &locks,
+                obj_sign,
+                &mut col_dirty,
+                &mut row_acts,
+            ) {
+                sweep_changed = true;
+                changed = true;
+            }
         }
-        if locks.invalid[j] || col_dirty[j] || st.substituted[j] || st.is_fixed(j) {
-            continue;
-        }
-        let d_cnt = locks.down[j].len();
-        let u_cnt = locks.up[j].len();
-        if d_cnt == 0 || u_cnt == 0 || (d_cnt > 1 && u_cnt > 1) {
-            continue;
-        }
-        if try_eliminate_doubleton_col(st, j, &locks, obj_sign, &mut col_dirty) {
-            changed = true;
+        if !sweep_changed || budget.is_time_exceeded() {
+            break;
         }
     }
     changed
@@ -310,52 +400,61 @@ pub(super) fn eliminate_doubleton_ineq_cols(st: &mut PresolveState<'_>, budget: 
 
 fn try_eliminate_doubleton_col(
     st: &mut PresolveState<'_>,
-    j: usize,
+    cand: (usize, usize),
     locks: &DoubletonLocks,
     obj_sign: f64,
     col_dirty: &mut [bool],
+    row_acts: &mut [Option<RowActivity>],
 ) -> bool {
+    let (ci, j) = cand;
     let c_min = obj_sign * st.work_obj[j];
     if st.debug_sol.is_some() && c_min.abs() > 1e-12 {
         return false;
     }
-    let d_rows = &locks.down[j];
-    let u_rows = &locks.up[j];
+    let d_rows = locks.down_slice(ci);
+    let u_rows = locks.up_slice(ci);
     let can_sub_lo = d_rows.len() == 1 && c_min >= 0.0;
     let can_sub_hi = u_rows.len() == 1 && c_min <= 0.0;
     if !can_sub_lo && !can_sub_hi {
         return false;
     }
     let sub_from_lo = if can_sub_lo && can_sub_hi {
-        st.row_cols[d_rows[0]].len() <= st.row_cols[u_rows[0]].len()
+        st.row_cols[d_rows[0].0].len() <= st.row_cols[u_rows[0].0].len()
     } else {
         can_sub_lo
     };
 
-    let (r_sub, targets) = if sub_from_lo {
-        (d_rows[0], u_rows.as_slice())
+    let ((r_sub, a_sub), targets) = if sub_from_lo {
+        (d_rows[0], u_rows)
     } else {
-        (u_rows[0], d_rows.as_slice())
+        (u_rows[0], d_rows)
     };
-    if !st.active_rows[r_sub] || targets.iter().any(|&r| !st.active_rows[r] || r == r_sub) {
+    if !st.active_rows[r_sub]
+        || targets
+            .iter()
+            .any(|&(r, _)| !st.active_rows[r] || r == r_sub)
+    {
         return false;
     }
 
-    let sub_unfixed = count_unfixed_nz(st, r_sub);
-    if sub_unfixed < 2 {
-        return false;
-    }
     if targets.len() == 1 {
-        if st.row_cols[r_sub].len() + st.row_cols[targets[0]].len() > 128 {
+        if st.row_cols[r_sub].len() + st.row_cols[targets[0].0].len() > 128 {
+            return false;
+        }
+        if count_unfixed_nz(st, r_sub) < 2 {
             return false;
         }
     } else {
+        if targets.iter().any(|&(r, _)| st.row_cols[r].len() > 64) {
+            return false;
+        }
         let max_sub = match targets.len() {
             2 => 5,
             3 => 3,
             _ => 2,
         };
-        if sub_unfixed > max_sub || targets.iter().any(|&r| st.row_cols[r].len() > 64) {
+        let sub_unfixed = count_unfixed_nz(st, r_sub);
+        if sub_unfixed < 2 || sub_unfixed > max_sub {
             return false;
         }
     }
@@ -363,19 +462,15 @@ fn try_eliminate_doubleton_col(
     let lb_ok = !st.lb[j].is_finite()
         || d_rows
             .iter()
-            .any(|&r| row_implies_bound(st, r, j, true, st.lb[j]));
+            .any(|&ra| row_implies_bound(st, row_acts, ra, j, true, st.lb[j]));
     let ub_ok = !st.ub[j].is_finite()
         || u_rows
             .iter()
-            .any(|&r| row_implies_bound(st, r, j, false, st.ub[j]));
+            .any(|&ra| row_implies_bound(st, row_acts, ra, j, false, st.ub[j]));
     if !lb_ok || !ub_ok {
         return false;
     }
 
-    let Some(pos_sub) = st.row_cols[r_sub].iter().position(|&c| c == j) else {
-        return false;
-    };
-    let a_sub = st.row_vals[r_sub][pos_sub];
     let limit_rhs = if st.row_rhs[r_sub].is_finite() {
         st.row_rhs[r_sub]
     } else {
@@ -399,17 +494,20 @@ fn try_eliminate_doubleton_col(
     {
         return false;
     }
-    for &r_t in targets {
-        let Some(p_t) = st.row_cols[r_t].iter().position(|&c| c == j) else {
-            return false;
-        };
-        let a_t = st.row_vals[r_t][p_t];
+    for &(_, a_t) in targets {
         if a_t.abs() < 1e-6 || (a_t / a_sub).abs() > 1e4 {
             return false;
         }
     }
 
-    apply_doubleton_sub(st, j, r_sub, a_sub, limit_rhs, targets, col_dirty);
+    apply_doubleton_sub(
+        st,
+        j,
+        (r_sub, a_sub, limit_rhs),
+        targets,
+        col_dirty,
+        row_acts,
+    );
     true
 }
 
@@ -423,19 +521,23 @@ fn count_unfixed_nz(st: &PresolveState<'_>, r: usize) -> usize {
 
 fn row_implies_bound(
     st: &PresolveState<'_>,
-    r: usize,
+    row_acts: &mut [Option<RowActivity>],
+    row_coeff: (usize, f64),
     j: usize,
     check_lb: bool,
     bound: f64,
 ) -> bool {
-    let Some(p) = st.row_cols[r].iter().position(|&c| c == j) else {
-        return false;
-    };
-    let a = st.row_vals[r][p];
+    let (r, a) = row_coeff;
     if a.abs() < 1e-9 {
         return false;
     }
-    let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
+    let act = if let Some(cached) = row_acts[r] {
+        cached
+    } else {
+        let computed = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
+        row_acts[r] = Some(computed);
+        computed
+    };
     if check_lb {
         let imp = if a > 0.0 && st.row_lhs[r].is_finite() {
             act.max_without(a, st.lb[j], st.ub[j])
@@ -464,16 +566,18 @@ fn row_implies_bound(
 fn apply_doubleton_sub(
     st: &mut PresolveState<'_>,
     elim: usize,
-    r_sub: usize,
-    a_sub: f64,
-    limit_rhs: f64,
-    targets: &[usize],
+    sub_spec: (usize, f64, f64),
+    targets: &[(usize, f64)],
     col_dirty: &mut [bool],
+    row_acts: &mut [Option<RowActivity>],
 ) {
+    let (r_sub, a_sub, limit_rhs) = sub_spec;
+    row_acts[r_sub] = None;
     for &c in &st.row_cols[r_sub] {
         col_dirty[c] = true;
     }
-    for &r_t in targets {
+    for &(r_t, _) in targets {
+        row_acts[r_t] = None;
         for &c in &st.row_cols[r_t] {
             col_dirty[c] = true;
         }
@@ -501,7 +605,7 @@ fn apply_doubleton_sub(
     st.stats.rows_removed += 1;
     st.stats.vars_substituted += 1;
 
-    for &r_t in targets {
+    for &(r_t, _) in targets {
         let Some(pos_e) = st.row_cols[r_t].iter().position(|&c| c == elim) else {
             continue;
         };

@@ -29,6 +29,8 @@ struct ProbeWork {
     in_queue: Vec<bool>,
     touched_mark: Vec<u32>,
     stamp: u32,
+    row_touched_mark: Vec<u32>,
+    row_stamp: u32,
     undo0: Vec<(usize, f64, f64)>,
     undo1: Vec<(usize, f64, f64)>,
     probed_subs: Vec<(usize, usize, f64, f64)>,
@@ -47,6 +49,8 @@ impl ProbeWork {
             in_queue: vec![false; m],
             touched_mark: vec![0; n],
             stamp: 1,
+            row_touched_mark: vec![0; m],
+            row_stamp: 1,
             undo0: Vec::new(),
             undo1: Vec::new(),
             probed_subs: Vec::new(),
@@ -62,6 +66,15 @@ impl ProbeWork {
             self.stamp = 1;
         }
         self.stamp
+    }
+
+    fn next_row_stamp(&mut self) -> u32 {
+        self.row_stamp = self.row_stamp.wrapping_add(1);
+        if self.row_stamp == 0 {
+            self.row_touched_mark.fill(0);
+            self.row_stamp = 1;
+        }
+        self.row_stamp
     }
 }
 
@@ -146,7 +159,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     work.touched_mark[j] = stamp0;
     work.undo0.push((j, st.lb[j], st.ub[j]));
     st.ub[j] = 0.0;
-    let feas0 = probe_fbbt_step(st, work, j, stamp0, false);
+    let (feas0, row_stamp0) = probe_fbbt_step(st, work, j, stamp0, false);
 
     let mut b0_bounds = Vec::with_capacity(work.undo0.len());
     let mut lifts0 = Vec::new();
@@ -155,7 +168,13 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
             b0_bounds.push((col, st.lb[col], st.ub[col]));
         }
         if work.undo0.len() > 1 {
-            collect_probe_lifts(st, &work.col_rows[j], j, false, &mut lifts0);
+            collect_probe_lifts(
+                st,
+                &work.col_rows[j],
+                (&work.row_touched_mark, row_stamp0),
+                (j, false),
+                &mut lifts0,
+            );
         }
     }
     restore_undo(&work.undo0, &mut st.lb, &mut st.ub);
@@ -166,7 +185,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     work.touched_mark[j] = stamp1;
     work.undo1.push((j, st.lb[j], st.ub[j]));
     st.lb[j] = 1.0;
-    let feas1 = probe_fbbt_step(st, work, j, stamp1, true);
+    let (feas1, row_stamp1) = probe_fbbt_step(st, work, j, stamp1, true);
 
     if !feas0 && !feas1 {
         restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
@@ -203,14 +222,43 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
 
     let mut lifts1 = Vec::new();
     if work.undo1.len() > 1 {
-        collect_probe_lifts(st, &work.col_rows[j], j, true, &mut lifts1);
+        collect_probe_lifts(
+            st,
+            &work.col_rows[j],
+            (&work.row_touched_mark, row_stamp1),
+            (j, true),
+            &mut lifts1,
+        );
     }
     extract_probing_implications(st, j, &b0_bounds, &work.undo1);
     let common_updates = collect_common_and_probed_subs(st, work, j, stamp1, &b0_bounds);
     restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
 
+    let mut changed = match apply_common_probe_bounds(st, &common_updates) {
+        PassResult::Infeasible => return PassResult::Infeasible,
+        PassResult::Changed => true,
+        PassResult::Unchanged => false,
+    };
+    if apply_probe_lifts(st, &lifts0) {
+        changed = true;
+    }
+    if apply_probe_lifts(st, &lifts1) {
+        changed = true;
+    }
+
+    if changed {
+        PassResult::Changed
+    } else {
+        PassResult::Unchanged
+    }
+}
+
+fn apply_common_probe_bounds(
+    st: &mut PresolveState<'_>,
+    common_updates: &[(usize, f64, f64)],
+) -> PassResult {
     let mut changed = false;
-    for (col, cl, cu) in common_updates {
+    for &(col, cl, cu) in common_updates {
         let imp_l = cl.is_finite()
             && (!st.lb[col].is_finite() || cl > st.lb[col] + 1e-7 * (1.0 + st.lb[col].abs()));
         let imp_u = cu.is_finite()
@@ -230,13 +278,6 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
             changed = true;
         }
     }
-    if apply_probe_lifts(st, &lifts0) {
-        changed = true;
-    }
-    if apply_probe_lifts(st, &lifts1) {
-        changed = true;
-    }
-
     if changed {
         PassResult::Changed
     } else {
@@ -333,17 +374,25 @@ fn apply_probed_substitutions(
     changed
 }
 
-/// Collects valid coefficient lifts on one-sided rows incident to probed binary `j`.
+/// Collects valid coefficient lifts on one-sided rows incident to probed binary `j`,
+/// filtering strictly to rows that had another variable's bound tightened during probing.
 fn collect_probe_lifts(
     st: &PresolveState<'_>,
     inc_rows: &[usize],
-    j: usize,
-    branch_one: bool,
+    touched: (&[u32], u32),
+    var_branch: (usize, bool),
     out: &mut Vec<ProbeLift>,
 ) {
-    for &r in inc_rows.iter().take(256) {
-        if !st.active_rows[r] {
+    let (row_touched_mark, row_stamp) = touched;
+    let (j, branch_one) = var_branch;
+    let mut checked = 0usize;
+    for &r in inc_rows {
+        if !st.active_rows[r] || row_touched_mark[r] != row_stamp {
             continue;
+        }
+        checked += 1;
+        if checked > 256 {
+            break;
         }
         let lhs = st.row_lhs[r];
         let rhs = st.row_rhs[r];
@@ -480,7 +529,8 @@ fn probe_fbbt_step(
     seed_col: usize,
     stamp: u32,
     use_undo1: bool,
-) -> bool {
+) -> (bool, u32) {
+    let row_stamp = work.next_row_stamp();
     let max_pops = MAX_PROBE_ROW_POPS.saturating_sub(work.total_pops).min(400);
     let max_nz = MAX_PROBE_NONZEROS.saturating_sub(work.total_nz).min(60_000);
     work.queue.clear();
@@ -541,6 +591,7 @@ fn probe_fbbt_step(
                 st.lb[j] = eff_l;
                 st.ub[j] = eff_u;
                 for &r2 in &work.col_rows[j] {
+                    work.row_touched_mark[r2] = row_stamp;
                     if r2 != i && !work.in_queue[r2] {
                         work.in_queue[r2] = true;
                         work.queue.push_back(r2);
@@ -558,5 +609,5 @@ fn probe_fbbt_step(
     }
     work.total_pops += pops;
     work.total_nz += nz_scanned;
-    feasible
+    (feasible, row_stamp)
 }
