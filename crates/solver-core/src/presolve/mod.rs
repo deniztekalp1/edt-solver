@@ -15,6 +15,7 @@ mod dom_cols;
 mod fbbt;
 mod gf2;
 mod parallel_cols;
+mod postsolve;
 mod probing;
 mod row_enum;
 mod singleton_ineq;
@@ -34,7 +35,9 @@ use crate::presolve::gf2::run_gf2_parity_presolve;
 use crate::presolve::parallel_cols::eliminate_parallel_cols;
 use crate::presolve::probing::run_binary_probing;
 use crate::presolve::row_enum::run_small_row_enumeration;
-use crate::presolve::singleton_ineq::eliminate_singleton_ineq_cols;
+use crate::presolve::singleton_ineq::{
+    eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols,
+};
 use crate::presolve::sparsify::{run_implied_int_and_gcd, run_sparsify};
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities};
@@ -115,185 +118,7 @@ where
     res
 }
 
-/// Linear variable substitution `x[elim_orig] = offset + sum_k (coeff_k * x[col_k])`
-/// recorded during presolve for exact reverse-order postsolve reconstruction.
-#[derive(Debug, Clone)]
-pub struct LinearSub {
-    pub elim_orig: usize,
-    pub offset: f64,
-    pub terms: Vec<(usize, f64)>,
-}
-
-/// Single reversible postsolve operation replayed in reverse chronological order.
-#[derive(Debug, Clone)]
-pub enum PostsolveOp {
-    /// Linear variable substitution `x[elim_orig] = offset + sum_k (coeff_k * x[col_k])`.
-    Linear(LinearSub),
-    /// Reverses a parallel-column merge `z = x[keep_orig] + scale * x[drop_orig]` (`scale > 0`).
-    ParallelColSplit {
-        keep_orig: usize,
-        drop_orig: usize,
-        scale: f64,
-        keep_lb: f64,
-        keep_ub: f64,
-        drop_lb: f64,
-        drop_ub: f64,
-        is_int: bool,
-    },
-}
-
-/// Exact mapping from presolved variable indices back to original `MipProblem` variable space.
-#[derive(Debug, Clone)]
-pub struct PresolveMap {
-    pub orig_num_vars: usize,
-    /// For each variable in the reduced problem, its original column index.
-    pub reduced_to_orig: Vec<usize>,
-    /// For each original variable, `Some(val)` if fixed during presolve, else `None`.
-    pub fixed_values: Vec<Option<f64>>,
-    /// Ordered postsolve operations replayed in reverse during solution reconstruction.
-    pub postsolve_ops: Vec<PostsolveOp>,
-}
-
-fn split_parallel_value(
-    z: f64,
-    scale: f64,
-    keep_b: (f64, f64),
-    drop_b: (f64, f64),
-    is_int: bool,
-) -> (f64, f64) {
-    let (kl, ku) = keep_b;
-    let (dl, du) = drop_b;
-    let x1 = if kl.is_finite() && ku.is_finite() && dl.is_finite() && du.is_finite() {
-        kl.max(z - scale * du).clamp(kl, ku)
-    } else if ku.is_infinite() && dl.is_finite() {
-        (z - scale * dl).max(kl)
-    } else if kl.is_infinite() && du.is_finite() {
-        (z - scale * du).min(ku)
-    } else if kl.is_finite() && ku.is_finite() {
-        kl
-    } else if dl.is_finite() {
-        z - scale * dl
-    } else if du.is_finite() {
-        z - scale * du
-    } else {
-        z
-    };
-    let x1 = if is_int {
-        x1.round().clamp(kl, ku)
-    } else {
-        x1.clamp(kl, ku)
-    };
-    let mut x2 = (z - x1) / scale;
-    if is_int {
-        x2 = x2.round();
-    }
-    x2 = x2.clamp(dl, du);
-    (x1, x2)
-}
-
-impl PresolveMap {
-    /// Reconstructs a full original-space solution vector from a reduced-space vector.
-    #[must_use]
-    pub fn unmap_solution(&self, reduced_vals: &[f64]) -> Vec<f64> {
-        let mut orig = vec![0.0_f64; self.orig_num_vars];
-        for (j, fixed) in self.fixed_values.iter().enumerate() {
-            if let Some(val) = fixed {
-                orig[j] = *val;
-            }
-        }
-        for (&orig_j, &val) in self.reduced_to_orig.iter().zip(reduced_vals.iter()) {
-            orig[orig_j] = val;
-        }
-        for op in self.postsolve_ops.iter().rev() {
-            match op {
-                PostsolveOp::Linear(sub) => {
-                    let mut val = sub.offset;
-                    for &(col, coeff) in &sub.terms {
-                        val += coeff * orig[col];
-                    }
-                    orig[sub.elim_orig] = val;
-                }
-                &PostsolveOp::ParallelColSplit {
-                    keep_orig,
-                    drop_orig,
-                    scale,
-                    keep_lb,
-                    keep_ub,
-                    drop_lb,
-                    drop_ub,
-                    is_int,
-                } => {
-                    let (x1, x2) = split_parallel_value(
-                        orig[keep_orig],
-                        scale,
-                        (keep_lb, keep_ub),
-                        (drop_lb, drop_ub),
-                        is_int,
-                    );
-                    orig[keep_orig] = x1;
-                    orig[drop_orig] = x2;
-                }
-            }
-        }
-        orig
-    }
-
-    /// Composes `self` (outer `orig -> mid`) with `inner` (`mid -> reduced`) into `orig -> reduced`.
-    #[must_use]
-    pub fn compose(&self, inner: &Self) -> Self {
-        let reduced_to_orig: Vec<usize> = inner
-            .reduced_to_orig
-            .iter()
-            .map(|&mid_j| self.reduced_to_orig[mid_j])
-            .collect();
-        let mut fixed_values = self.fixed_values.clone();
-        for (mid_j, fixed) in inner.fixed_values.iter().enumerate() {
-            if let Some(val) = fixed {
-                fixed_values[self.reduced_to_orig[mid_j]] = Some(*val);
-            }
-        }
-        let mut postsolve_ops = self.postsolve_ops.clone();
-        for op in &inner.postsolve_ops {
-            let mapped = match op {
-                PostsolveOp::Linear(sub) => PostsolveOp::Linear(LinearSub {
-                    elim_orig: self.reduced_to_orig[sub.elim_orig],
-                    offset: sub.offset,
-                    terms: sub
-                        .terms
-                        .iter()
-                        .map(|&(c, w)| (self.reduced_to_orig[c], w))
-                        .collect(),
-                }),
-                &PostsolveOp::ParallelColSplit {
-                    keep_orig,
-                    drop_orig,
-                    scale,
-                    keep_lb,
-                    keep_ub,
-                    drop_lb,
-                    drop_ub,
-                    is_int,
-                } => PostsolveOp::ParallelColSplit {
-                    keep_orig: self.reduced_to_orig[keep_orig],
-                    drop_orig: self.reduced_to_orig[drop_orig],
-                    scale,
-                    keep_lb,
-                    keep_ub,
-                    drop_lb,
-                    drop_ub,
-                    is_int,
-                },
-            };
-            postsolve_ops.push(mapped);
-        }
-        Self {
-            orig_num_vars: self.orig_num_vars,
-            reduced_to_orig,
-            fixed_values,
-            postsolve_ops,
-        }
-    }
-}
+pub use crate::presolve::postsolve::{LinearSub, PostsolveOp, PresolveMap};
 
 /// Output of `presolve_mip`.
 #[derive(Debug, Clone)]
@@ -334,23 +159,28 @@ pub fn presolve_mip_with_budget(
     presolve_mip_with_options(problem, debug_sol, budget, &SolverToggles::default())
 }
 
+type StateSig = (usize, usize, usize, usize);
+
 struct RoundTrack {
     cur_nnz: usize,
+    scale: usize,
     gf2_done: bool,
     sparsify_done: bool,
     probing_rounds: u8,
     probing_exhausted: bool,
-    last_slow_sig: Option<(usize, usize, usize)>,
+    last_slow_sig: Option<StateSig>,
     last_pcols_sig: Option<(usize, usize, usize)>,
     last_dom_sig: Option<(usize, usize, usize)>,
     last_clique_sig: Option<(usize, usize, usize, usize)>,
+    last_row_enum_sig: Option<StateSig>,
 }
 
-fn state_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
+fn state_sig(st: &PresolveState<'_>) -> StateSig {
     (
         st.stats.bounds_tightened,
         st.stats.vars_substituted,
         st.stats.rows_removed,
+        st.row_cols.len(),
     )
 }
 
@@ -362,6 +192,14 @@ fn col_struct_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
     )
 }
 
+fn dom_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
+    (
+        st.stats.bounds_tightened,
+        st.stats.rows_removed,
+        st.stats.vars_substituted,
+    )
+}
+
 fn clique_sig(st: &PresolveState<'_>) -> (usize, usize, usize, usize) {
     (
         st.stats.bounds_tightened,
@@ -369,6 +207,48 @@ fn clique_sig(st: &PresolveState<'_>) -> (usize, usize, usize, usize) {
         st.stats.rows_removed,
         st.orig_conflicts.len(),
     )
+}
+
+fn should_rerun_heavy3(
+    last: Option<(usize, usize, usize)>,
+    cur: (usize, usize, usize),
+    cur_nnz: usize,
+    scale: usize,
+) -> bool {
+    let Some(prev) = last else {
+        return true;
+    };
+    if cur == prev {
+        return false;
+    }
+    if cur_nnz <= 250_000 {
+        return true;
+    }
+    let delta =
+        cur.0.saturating_sub(prev.0) + cur.1.saturating_sub(prev.1) + cur.2.saturating_sub(prev.2);
+    delta >= (scale / 100).max(64)
+}
+
+fn should_rerun_heavy4(
+    last: Option<(usize, usize, usize, usize)>,
+    cur: (usize, usize, usize, usize),
+    cur_nnz: usize,
+    scale: usize,
+) -> bool {
+    let Some(prev) = last else {
+        return true;
+    };
+    if cur == prev {
+        return false;
+    }
+    if cur_nnz <= 250_000 {
+        return true;
+    }
+    let delta = cur.0.saturating_sub(prev.0)
+        + cur.1.saturating_sub(prev.1)
+        + cur.2.saturating_sub(prev.2)
+        + cur.3.saturating_sub(prev.3);
+    delta >= (scale / 100).max(64)
 }
 
 fn timed_pass(
@@ -414,17 +294,35 @@ fn run_presolve_round(
     if budget.is_time_exceeded() {
         return PassResult::Unchanged;
     }
-    let run_slow = (round == 0 || !changed) && track.last_slow_sig != Some(state_sig(st));
-    if run_slow {
-        match timed_pass(st, "parallel_rows", &mut track.cur_nnz, |s| {
-            merge_parallel_rows(s, budget)
-        }) {
+    if (round == 0 || !changed) && track.last_slow_sig != Some(state_sig(st)) {
+        match run_presolve_slow_passes(st, budget, toggles, track) {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
             PassResult::Unchanged => {}
         }
+        track.last_slow_sig = Some(state_sig(st));
     }
-    if toggles.is_enabled(Component::TwoVarSub) && run_slow && !budget.is_time_exceeded() {
+    if !changed {
+        return run_presolve_deep_passes(st, budget, toggles, track);
+    }
+    PassResult::Changed
+}
+
+fn run_presolve_slow_passes(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    toggles: &SolverToggles,
+    track: &mut RoundTrack,
+) -> PassResult {
+    let mut changed = false;
+    match timed_pass(st, "parallel_rows", &mut track.cur_nnz, |s| {
+        merge_parallel_rows(s, budget)
+    }) {
+        PassResult::Infeasible => return PassResult::Infeasible,
+        PassResult::Changed => changed = true,
+        PassResult::Unchanged => {}
+    }
+    if toggles.is_enabled(Component::TwoVarSub) && !budget.is_time_exceeded() {
         if timed_bool(st, "bin_force_eq", &mut track.cur_nnz, |s| {
             substitute_binary_forcing_eqs(s, budget)
         }) {
@@ -438,26 +336,28 @@ fn run_presolve_round(
             PassResult::Unchanged => {}
         }
     }
-    if toggles.is_enabled(Component::SingletonCol)
-        && run_slow
-        && !budget.is_time_exceeded()
-        && timed_bool(st, "singleton_col", &mut track.cur_nnz, |s| {
+    if toggles.is_enabled(Component::SingletonCol) && !budget.is_time_exceeded() {
+        if timed_bool(st, "singleton_col", &mut track.cur_nnz, |s| {
             eliminate_singleton_eq_cols(s, budget)
-        })
-    {
-        changed = true;
-    }
-    if toggles.is_enabled(Component::SingletonCol)
-        && run_slow
-        && !budget.is_time_exceeded()
-        && timed_bool(st, "singleton_ineq", &mut track.cur_nnz, |s| {
-            eliminate_singleton_ineq_cols(s, budget)
-        })
-    {
-        changed = true;
+        }) {
+            changed = true;
+        }
+        if !budget.is_time_exceeded()
+            && timed_bool(st, "singleton_ineq", &mut track.cur_nnz, |s| {
+                eliminate_singleton_ineq_cols(s, budget)
+            })
+        {
+            changed = true;
+        }
+        if !budget.is_time_exceeded()
+            && timed_bool(st, "doubleton_ineq", &mut track.cur_nnz, |s| {
+                eliminate_doubleton_ineq_cols(s, budget)
+            })
+        {
+            changed = true;
+        }
     }
     if toggles.is_enabled(Component::ImpliedFree)
-        && run_slow
         && !budget.is_time_exceeded()
         && timed_bool(st, "implied_free", &mut track.cur_nnz, |s| {
             substitute_implied_free_cols(s, budget)
@@ -466,8 +366,12 @@ fn run_presolve_round(
         changed = true;
     }
     if toggles.is_enabled(Component::ParallelCols)
-        && run_slow
-        && track.last_pcols_sig != Some(col_struct_sig(st))
+        && should_rerun_heavy3(
+            track.last_pcols_sig,
+            col_struct_sig(st),
+            track.cur_nnz,
+            track.scale,
+        )
         && !budget.is_time_exceeded()
     {
         if timed_bool(st, "parallel_cols", &mut track.cur_nnz, |s| {
@@ -477,13 +381,11 @@ fn run_presolve_round(
         }
         track.last_pcols_sig = Some(col_struct_sig(st));
     }
-    if run_slow {
-        track.last_slow_sig = Some(state_sig(st));
+    if changed {
+        PassResult::Changed
+    } else {
+        PassResult::Unchanged
     }
-    if !changed {
-        return run_presolve_deep_passes(st, budget, toggles, track);
-    }
-    PassResult::Changed
 }
 
 fn run_presolve_deep_passes(
@@ -492,101 +394,87 @@ fn run_presolve_deep_passes(
     toggles: &SolverToggles,
     track: &mut RoundTrack,
 ) -> PassResult {
-    let mut changed = false;
     if !budget.is_time_exceeded() {
-        match timed_pass(st, "impl_int_gcd", &mut track.cur_nnz, |s| {
+        let r = timed_pass(st, "impl_int_gcd", &mut track.cur_nnz, |s| {
             run_implied_int_and_gcd(s, budget)
-        }) {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+        });
+        if r != PassResult::Unchanged {
+            return r;
         }
     }
     if toggles.is_enabled(Component::DomCols)
-        && !changed
-        && track.last_dom_sig != Some(col_struct_sig(st))
+        && should_rerun_heavy3(track.last_dom_sig, dom_sig(st), track.cur_nnz, track.scale)
         && !budget.is_time_exceeded()
     {
-        let dom_res = timed_pass(st, "dom_cols", &mut track.cur_nnz, |s| {
+        let r = timed_pass(st, "dom_cols", &mut track.cur_nnz, |s| {
             run_dominated_rows_and_cols(s, budget)
         });
-        track.last_dom_sig = Some(col_struct_sig(st));
-        match dom_res {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+        track.last_dom_sig = (r != PassResult::Changed).then(|| dom_sig(st));
+        if r != PassResult::Unchanged {
+            return r;
         }
     }
-    if toggles.is_enabled(Component::Sparsify)
-        && !changed
-        && !track.sparsify_done
-        && !budget.is_time_exceeded()
+    if toggles.is_enabled(Component::Sparsify) && !track.sparsify_done && !budget.is_time_exceeded()
     {
         track.sparsify_done = true;
-        match timed_pass(st, "sparsify", &mut track.cur_nnz, |s| {
+        let r = timed_pass(st, "sparsify", &mut track.cur_nnz, |s| {
             run_sparsify(s, budget)
-        }) {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+        });
+        if r != PassResult::Unchanged {
+            return r;
         }
     }
     if toggles.is_enabled(Component::Cliques)
-        && !changed
-        && track.last_clique_sig != Some(clique_sig(st))
+        && should_rerun_heavy4(
+            track.last_clique_sig,
+            clique_sig(st),
+            track.cur_nnz,
+            track.scale,
+        )
         && !budget.is_time_exceeded()
     {
-        let clq_res = timed_pass(st, "cliques", &mut track.cur_nnz, |s| {
+        let r = timed_pass(st, "cliques", &mut track.cur_nnz, |s| {
             run_clique_presolve(s, budget)
         });
         track.last_clique_sig = Some(clique_sig(st));
-        match clq_res {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+        if r != PassResult::Unchanged {
+            return r;
         }
     }
-    if toggles.is_enabled(Component::RowEnum) && !changed && !budget.is_time_exceeded() {
-        match timed_pass(st, "row_enum", &mut track.cur_nnz, |s| {
-            run_small_row_enumeration(s, budget)
-        }) {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
-        }
-    }
-    if toggles.is_enabled(Component::Gf2)
-        && !changed
-        && !track.gf2_done
+    if toggles.is_enabled(Component::RowEnum)
+        && track.last_row_enum_sig != Some(state_sig(st))
         && !budget.is_time_exceeded()
     {
+        let r = timed_pass(st, "row_enum", &mut track.cur_nnz, |s| {
+            run_small_row_enumeration(s, budget)
+        });
+        track.last_row_enum_sig = Some(state_sig(st));
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
+    if toggles.is_enabled(Component::Gf2) && !track.gf2_done && !budget.is_time_exceeded() {
         track.gf2_done = true;
-        match timed_pass(st, "gf2", &mut track.cur_nnz, run_gf2_parity_presolve) {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+        let r = timed_pass(st, "gf2", &mut track.cur_nnz, run_gf2_parity_presolve);
+        if r != PassResult::Unchanged {
+            return r;
         }
     }
     if toggles.is_enabled(Component::Probing)
-        && !changed
         && !track.probing_exhausted
         && track.probing_rounds < MAX_PROBING_ROUNDS
         && !budget.is_time_exceeded()
     {
         track.probing_rounds += 1;
-        match timed_pass(st, "probing", &mut track.cur_nnz, |s| {
+        let r = timed_pass(st, "probing", &mut track.cur_nnz, |s| {
             run_binary_probing(s, budget)
-        }) {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => track.probing_exhausted = true,
+        });
+        if r == PassResult::Unchanged {
+            track.probing_exhausted = true;
         }
+        return r;
     }
-    if changed {
-        PassResult::Changed
-    } else {
-        PassResult::Unchanged
-    }
+    PassResult::Unchanged
 }
 
 /// Runs sound presolve reductions on `problem` respecting `budget` and component `toggles`.
@@ -603,6 +491,7 @@ pub fn presolve_mip_with_options(
     };
     let mut track = RoundTrack {
         cur_nnz: st.active_nnz(),
+        scale: problem.num_rows() + problem.num_vars(),
         gf2_done: false,
         sparsify_done: false,
         probing_rounds: 0,
@@ -611,6 +500,7 @@ pub fn presolve_mip_with_options(
         last_pcols_sig: None,
         last_dom_sig: None,
         last_clique_sig: None,
+        last_row_enum_sig: None,
     };
 
     for round in 0..MAX_PRESOLVE_ROUNDS {

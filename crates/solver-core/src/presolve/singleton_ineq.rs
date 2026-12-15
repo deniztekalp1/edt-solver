@@ -223,3 +223,385 @@ fn apply_singleton_ineq_elim(
         st.stats.rows_removed += 1;
     }
 }
+
+struct DoubletonLocks {
+    down: Vec<Vec<usize>>,
+    up: Vec<Vec<usize>>,
+    invalid: Vec<bool>,
+}
+
+fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<DoubletonLocks> {
+    let n = st.num_vars();
+    let m = st.active_rows.len();
+    let mut down: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut up: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut invalid = vec![false; n];
+
+    for i in 0..m {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return None;
+        }
+        if !st.active_rows[i] {
+            continue;
+        }
+        let has_lhs = st.row_lhs[i].is_finite();
+        let has_rhs = st.row_rhs[i].is_finite();
+        let two_sided = has_lhs && has_rhs;
+        for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+                continue;
+            }
+            if invalid[j] {
+                continue;
+            }
+            if st.var_types[j] != VarType::Continuous || two_sided {
+                invalid[j] = true;
+                continue;
+            }
+            let is_down = (has_lhs && a > 0.0) || (has_rhs && a < 0.0);
+            let list = if is_down { &mut down[j] } else { &mut up[j] };
+            if list.len() >= 3 || list.last() == Some(&i) {
+                invalid[j] = true;
+            } else {
+                list.push(i);
+            }
+        }
+    }
+    Some(DoubletonLocks { down, up, invalid })
+}
+
+/// Pass E2c: Eliminates continuous variables with 1 down-lock and `1..=3` up-locks (or vice versa)
+/// whose box bounds are implied by their locking rows (`HiGHS` Rule 8 / Fourier-Motzkin).
+/// Always removes 1 variable, 1 row, and has non-positive or tiny fill-in.
+pub(super) fn eliminate_doubleton_ineq_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool {
+    let n = st.num_vars();
+    if n == 0 || st.active_rows.is_empty() {
+        return false;
+    }
+    let Some(locks) = collect_doubleton_locks(st, budget) else {
+        return false;
+    };
+
+    let obj_sign = match st.problem.obj_sense {
+        ObjSense::Minimize => 1.0,
+        ObjSense::Maximize => -1.0,
+    };
+    let mut col_dirty = vec![false; n];
+    let mut changed = false;
+
+    for j in 0..n {
+        if j.is_multiple_of(4096) && budget.is_time_exceeded() {
+            break;
+        }
+        if locks.invalid[j] || col_dirty[j] || st.substituted[j] || st.is_fixed(j) {
+            continue;
+        }
+        let d_cnt = locks.down[j].len();
+        let u_cnt = locks.up[j].len();
+        if d_cnt == 0 || u_cnt == 0 || (d_cnt > 1 && u_cnt > 1) {
+            continue;
+        }
+        if try_eliminate_doubleton_col(st, j, &locks, obj_sign, &mut col_dirty) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn try_eliminate_doubleton_col(
+    st: &mut PresolveState<'_>,
+    j: usize,
+    locks: &DoubletonLocks,
+    obj_sign: f64,
+    col_dirty: &mut [bool],
+) -> bool {
+    let c_min = obj_sign * st.work_obj[j];
+    if st.debug_sol.is_some() && c_min.abs() > 1e-12 {
+        return false;
+    }
+    let d_rows = &locks.down[j];
+    let u_rows = &locks.up[j];
+    let can_sub_lo = d_rows.len() == 1 && c_min >= 0.0;
+    let can_sub_hi = u_rows.len() == 1 && c_min <= 0.0;
+    if !can_sub_lo && !can_sub_hi {
+        return false;
+    }
+    let sub_from_lo = if can_sub_lo && can_sub_hi {
+        st.row_cols[d_rows[0]].len() <= st.row_cols[u_rows[0]].len()
+    } else {
+        can_sub_lo
+    };
+
+    let (r_sub, targets) = if sub_from_lo {
+        (d_rows[0], u_rows.as_slice())
+    } else {
+        (u_rows[0], d_rows.as_slice())
+    };
+    if !st.active_rows[r_sub] || targets.iter().any(|&r| !st.active_rows[r] || r == r_sub) {
+        return false;
+    }
+
+    let sub_unfixed = count_unfixed_nz(st, r_sub);
+    if sub_unfixed < 2 {
+        return false;
+    }
+    if targets.len() == 1 {
+        if st.row_cols[r_sub].len() + st.row_cols[targets[0]].len() > 128 {
+            return false;
+        }
+    } else if sub_unfixed > 3 || targets.iter().any(|&r| st.row_cols[r].len() > 64) {
+        return false;
+    }
+
+    let lb_ok = !st.lb[j].is_finite()
+        || d_rows
+            .iter()
+            .any(|&r| row_implies_bound(st, r, j, true, st.lb[j]));
+    let ub_ok = !st.ub[j].is_finite()
+        || u_rows
+            .iter()
+            .any(|&r| row_implies_bound(st, r, j, false, st.ub[j]));
+    if !lb_ok || !ub_ok {
+        return false;
+    }
+
+    let Some(pos_sub) = st.row_cols[r_sub].iter().position(|&c| c == j) else {
+        return false;
+    };
+    let a_sub = st.row_vals[r_sub][pos_sub];
+    let limit_rhs = if st.row_rhs[r_sub].is_finite() {
+        st.row_rhs[r_sub]
+    } else {
+        st.row_lhs[r_sub]
+    };
+    if !limit_rhs.is_finite()
+        || a_sub.abs() < 1e-6
+        || (st.work_obj[j] / a_sub).abs() > 1e6
+        || (limit_rhs / a_sub).abs() > 1e12
+    {
+        return false;
+    }
+    if st.row_vals[r_sub]
+        .iter()
+        .any(|&a_k| (a_k / a_sub).abs() > 1e4)
+    {
+        return false;
+    }
+    for &r_t in targets {
+        let Some(p_t) = st.row_cols[r_t].iter().position(|&c| c == j) else {
+            return false;
+        };
+        let a_t = st.row_vals[r_t][p_t];
+        if a_t.abs() < 1e-6 || (a_t / a_sub).abs() > 1e4 {
+            return false;
+        }
+    }
+
+    apply_doubleton_sub(st, j, r_sub, a_sub, limit_rhs, targets, col_dirty);
+    true
+}
+
+fn count_unfixed_nz(st: &PresolveState<'_>, r: usize) -> usize {
+    st.row_cols[r]
+        .iter()
+        .zip(st.row_vals[r].iter())
+        .filter(|&(&c, &a)| a.abs() > 1e-13 && !st.substituted[c] && !st.is_fixed(c))
+        .count()
+}
+
+fn row_implies_bound(
+    st: &PresolveState<'_>,
+    r: usize,
+    j: usize,
+    check_lb: bool,
+    bound: f64,
+) -> bool {
+    let Some(p) = st.row_cols[r].iter().position(|&c| c == j) else {
+        return false;
+    };
+    let a = st.row_vals[r][p];
+    if a.abs() < 1e-9 {
+        return false;
+    }
+    let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
+    if check_lb {
+        let imp = if a > 0.0 && st.row_lhs[r].is_finite() {
+            act.max_without(a, st.lb[j], st.ub[j])
+                .map(|mx| (st.row_lhs[r] - mx) / a)
+        } else if a < 0.0 && st.row_rhs[r].is_finite() {
+            act.min_without(a, st.lb[j], st.ub[j])
+                .map(|mn| (st.row_rhs[r] - mn) / a)
+        } else {
+            None
+        };
+        imp.is_some_and(|v| v.is_finite() && v >= bound - 1e-9)
+    } else {
+        let imp = if a > 0.0 && st.row_rhs[r].is_finite() {
+            act.min_without(a, st.lb[j], st.ub[j])
+                .map(|mn| (st.row_rhs[r] - mn) / a)
+        } else if a < 0.0 && st.row_lhs[r].is_finite() {
+            act.max_without(a, st.lb[j], st.ub[j])
+                .map(|mx| (st.row_lhs[r] - mx) / a)
+        } else {
+            None
+        };
+        imp.is_some_and(|v| v.is_finite() && v <= bound + 1e-9)
+    }
+}
+
+fn apply_doubleton_sub(
+    st: &mut PresolveState<'_>,
+    elim: usize,
+    r_sub: usize,
+    a_sub: f64,
+    limit_rhs: f64,
+    targets: &[usize],
+    col_dirty: &mut [bool],
+) {
+    for &c in &st.row_cols[r_sub] {
+        col_dirty[c] = true;
+    }
+    for &r_t in targets {
+        for &c in &st.row_cols[r_t] {
+            col_dirty[c] = true;
+        }
+    }
+
+    let offset = limit_rhs / a_sub;
+    let mut sub_terms = Vec::with_capacity(st.row_cols[r_sub].len());
+    for (&k, &a_k) in st.row_cols[r_sub].iter().zip(st.row_vals[r_sub].iter()) {
+        if k != elim && a_k.abs() > 1e-13 && !st.substituted[k] {
+            sub_terms.push((k, -a_k / a_sub));
+        }
+    }
+
+    let obj_e = st.work_obj[elim];
+    if obj_e != 0.0 {
+        st.obj_offset += obj_e * offset;
+        for &(k, w_k) in &sub_terms {
+            st.work_obj[k] += obj_e * w_k;
+        }
+        st.work_obj[elim] = 0.0;
+    }
+
+    st.active_rows[r_sub] = false;
+    st.substituted[elim] = true;
+    st.stats.rows_removed += 1;
+    st.stats.vars_substituted += 1;
+
+    for &r_t in targets {
+        let Some(pos_e) = st.row_cols[r_t].iter().position(|&c| c == elim) else {
+            continue;
+        };
+        let coeff_e = st.row_vals[r_t][pos_e];
+        st.row_cols[r_t].swap_remove(pos_e);
+        st.row_vals[r_t].swap_remove(pos_e);
+        if st.row_lhs[r_t].is_finite() {
+            st.row_lhs[r_t] -= coeff_e * offset;
+        }
+        if st.row_rhs[r_t].is_finite() {
+            st.row_rhs[r_t] -= coeff_e * offset;
+        }
+        for &(k, w_k) in &sub_terms {
+            let add_k = coeff_e * w_k;
+            if add_k.abs() <= 1e-13 {
+                continue;
+            }
+            if let Some(pos_k) = st.row_cols[r_t].iter().position(|&c| c == k) {
+                let merged = st.row_vals[r_t][pos_k] + add_k;
+                if merged.abs() <= 1e-13 {
+                    st.row_cols[r_t].swap_remove(pos_k);
+                    st.row_vals[r_t].swap_remove(pos_k);
+                } else {
+                    st.row_vals[r_t][pos_k] = merged;
+                }
+            } else {
+                st.row_cols[r_t].push(k);
+                st.row_vals[r_t].push(add_k);
+            }
+        }
+        st.check_row_paranoia(r_t, "presolve_dbl_ineq_le", "presolve_dbl_ineq_ge");
+    }
+
+    st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
+        elim_orig: elim,
+        offset,
+        terms: sub_terms,
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::index::ColIdx;
+    use crate::paranoia::DebugSolution;
+    use crate::presolve::presolve_mip;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+    use crate::solve::{SolveConfig, solve_mip};
+
+    #[test]
+    fn doubleton_ineq_eliminates_proxy_and_unlocks_binary_vub_tightening() {
+        // Classic b1c1s1 pattern:
+        // x <= 120 (box), x - 480*y <= 0 (y cont in [0,1]), y - u <= 0 (u bin in {0,1}),
+        // min 10*u - x -> y is eliminated (x/480 <= u), then binary coeff tightening
+        // tightens x - 480*u <= 0 to x - 120*u <= 0! Optimal: u=1, y=0.25, x=120, obj=-110.
+        let prob = MipProblem::new(
+            "dbl_ineq_vub".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 120.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "y".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "u".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 10.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "vub".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, -480.0],
+                },
+                ConstraintRow {
+                    name: "link".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, -1.0],
+                },
+            ],
+        );
+        let dbg = DebugSolution::new(vec![120.0, 0.25, 1.0], 1e-6);
+        let pre = presolve_mip(&prob, Some(&dbg));
+        assert!(
+            pre.stats.vars_substituted >= 1,
+            "proxy y must be substituted"
+        );
+        assert!(
+            pre.stats.coeffs_tightened >= 1,
+            "u coeff must tighten from -480 to -120"
+        );
+        let out = solve_mip(&prob, &SolveConfig::default());
+        assert!((out.stats.primal_bound.unwrap_or(f64::NAN) - (-110.0)).abs() < 1e-6);
+    }
+}
