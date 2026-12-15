@@ -46,9 +46,9 @@ pub struct CutFamilyStats {
 
 /// Low-overhead LP engine counters and coarse timing breakdown.
 ///
-/// `solves`, `warm_starts`, `refactorizations`, `singular_rebuilds`, `degenerate_pivots`,
-/// `factor_time_s`, and `solve_time_s` are exact; `ftran_time_s`, `btran_time_s`, and
-/// `pricing_time_s` are coarse 1-in-64 pivot sampled estimates on solves with `>= 64` pivots.
+/// `solves`, `warm_starts`, `refactorizations`, `refactor_*`, `singular_rebuilds`,
+/// `degenerate_pivots`, `factor_time_s`, and `solve_time_s` are exact; `ftran_time_s`,
+/// `btran_time_s`, and `pricing_time_s` are 1-in-64 pivot sampled estimates tracked across solves.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct LpTelemetry {
     #[serde(default)]
@@ -57,6 +57,14 @@ pub struct LpTelemetry {
     pub warm_starts: u64,
     #[serde(default)]
     pub refactorizations: u64,
+    #[serde(default)]
+    pub refactor_basis_change: u64,
+    #[serde(default)]
+    pub refactor_update_limit: u64,
+    #[serde(default)]
+    pub refactor_numerical: u64,
+    #[serde(default)]
+    pub refactor_certificate: u64,
     #[serde(default)]
     pub singular_rebuilds: u64,
     #[serde(default)]
@@ -81,6 +89,10 @@ impl LpTelemetry {
             solves: 1,
             warm_starts: 0,
             refactorizations: 0,
+            refactor_basis_change: 0,
+            refactor_update_limit: 0,
+            refactor_numerical: 0,
+            refactor_certificate: 0,
             singular_rebuilds: 0,
             degenerate_pivots: 0,
             ftran_time_s: 0.0,
@@ -96,6 +108,10 @@ impl LpTelemetry {
         self.solves += other.solves;
         self.warm_starts += other.warm_starts;
         self.refactorizations += other.refactorizations;
+        self.refactor_basis_change += other.refactor_basis_change;
+        self.refactor_update_limit += other.refactor_update_limit;
+        self.refactor_numerical += other.refactor_numerical;
+        self.refactor_certificate += other.refactor_certificate;
         self.singular_rebuilds += other.singular_rebuilds;
         self.degenerate_pivots += other.degenerate_pivots;
         self.ftran_time_s += other.ftran_time_s;

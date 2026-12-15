@@ -308,28 +308,30 @@ fn merge_parallel_row_bucket(
             if scale.abs() <= 1e-12 || !scale.is_finite() {
                 continue;
             }
-            let exact = rep_sig
-                .pairs
-                .iter()
-                .zip(sig.pairs.iter())
-                .all(|(&(rc, ra), &(c, a))| {
-                    rc == c && (a - scale * ra).abs() <= 1e-10 * (1.0 + a.abs())
-                });
-            if !exact {
+            let Some(err_bound) = check_parallel_err(st, &rep_sig.pairs, &sig.pairs, scale) else {
                 continue;
-            }
+            };
             let (mapped_l, mapped_r) = map_row_bounds(
                 st.row_lhs[i],
                 st.row_rhs[i],
                 sig.shift,
                 rep_sig.shift,
                 scale,
+                err_bound,
             );
+            if mapped_l.is_nan() || mapped_r.is_nan() {
+                continue;
+            }
             st.row_lhs[rep] = st.row_lhs[rep].max(mapped_l);
             st.row_rhs[rep] = st.row_rhs[rep].min(mapped_r);
             if st.row_lhs[rep] > st.row_rhs[rep] + FEAS_TOL {
                 return PassResult::Infeasible;
             }
+            st.check_row_paranoia(
+                rep,
+                "presolve_parallel_rows_le",
+                "presolve_parallel_rows_ge",
+            );
             st.active_rows[i] = false;
             st.stats.rows_removed += 1;
             changed = true;
@@ -379,14 +381,52 @@ fn extract_parallel_row_sig(st: &PresolveState<'_>, i: usize) -> Option<Parallel
     })
 }
 
-fn map_row_bounds(lhs: f64, rhs: f64, shift: f64, rep_shift: f64, scale: f64) -> (f64, f64) {
+fn check_parallel_err(
+    st: &PresolveState<'_>,
+    rep_pairs: &[(usize, f64)],
+    sig_pairs: &[(usize, f64)],
+    scale: f64,
+) -> Option<f64> {
+    let mut err_bound = 0.0_f64;
+    for (&(rc, ra), &(c, a)) in rep_pairs.iter().zip(sig_pairs.iter()) {
+        if rc != c {
+            return None;
+        }
+        let diff = (a - scale * ra).abs();
+        if diff == 0.0 {
+            continue;
+        }
+        if diff > 1e-10 * (1.0 + a.abs()) {
+            return None;
+        }
+        let lb = st.lb[c];
+        let ub = st.ub[c];
+        if !lb.is_finite() || !ub.is_finite() {
+            return None;
+        }
+        err_bound += diff * lb.abs().max(ub.abs());
+        if !err_bound.is_finite() || err_bound > 1e-9 {
+            return None;
+        }
+    }
+    Some(err_bound)
+}
+
+fn map_row_bounds(
+    lhs: f64,
+    rhs: f64,
+    shift: f64,
+    rep_shift: f64,
+    scale: f64,
+    err_bound: f64,
+) -> (f64, f64) {
     let eff_l = if lhs.is_finite() {
-        lhs - shift
+        lhs - shift - err_bound
     } else {
         f64::NEG_INFINITY
     };
     let eff_r = if rhs.is_finite() {
-        rhs - shift
+        rhs - shift + err_bound
     } else {
         f64::INFINITY
     };
@@ -401,5 +441,69 @@ fn map_row_bounds(lhs: f64, rhs: f64, shift: f64, rep_shift: f64, scale: f64) ->
         (map(eff_l, f64::NEG_INFINITY), map(eff_r, f64::INFINITY))
     } else {
         (map(eff_r, f64::NEG_INFINITY), map(eff_l, f64::INFINITY))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::index::ColIdx;
+    use crate::presolve::{PresolveStatus, presolve_mip};
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+    use crate::solve::{SolveConfig, solve_mip};
+    use crate::stats::SolveStatus;
+
+    #[test]
+    fn near_parallel_rows_on_unbounded_vars_are_not_merged() {
+        // min y; s.t. x + y = 1e10; x + 1.00000000005 y = 10000000000.25; x, y >= 0
+        // Exact optimum is x = y = 5e9 (within IEEE-754 representation of 1.00000000005).
+        let prob = MipProblem::new(
+            "near_parallel_rows".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "y".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: 1.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r1".into(),
+                    sense: RowSense::Eq,
+                    lhs: 10_000_000_000.0,
+                    rhs: 10_000_000_000.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "r2".into(),
+                    sense: RowSense::Eq,
+                    lhs: 10_000_000_000.25,
+                    rhs: 10_000_000_000.25,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.000_000_000_05],
+                },
+            ],
+        );
+        let pre = presolve_mip(&prob, None);
+        assert_ne!(pre.status, PresolveStatus::Infeasible);
+        let out = solve_mip(&prob, &SolveConfig::default());
+        assert_eq!(out.stats.status, SolveStatus::Optimal);
+        let obj = out.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!(
+            (obj - 5e9).abs() / 5e9 < 1e-6,
+            "expected optimum near 5e9, got {obj}"
+        );
     }
 }

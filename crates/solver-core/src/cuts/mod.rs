@@ -234,7 +234,7 @@ pub fn run_root_cut_loop(
                     stall_rounds = 0;
                 }
             }
-            LpStatus::Infeasible => return total_applied,
+            LpStatus::Infeasible | LpStatus::DualCutoff => return total_applied,
             _ => break,
         }
     }

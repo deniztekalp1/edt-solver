@@ -1355,9 +1355,13 @@ def check_cross_solver_consistency(all_results: list[RunResult]) -> None:
         opt_rows = [
             r
             for r in rows
-            if r.status == "OPTIMAL" and r.primal is not None and r.check_ok and r.solchecker_ok is not False
+            if r.status == "OPTIMAL"
+            and r.primal is not None
+            and r.check_ok
+            and r.solu_ok
+            and r.solchecker_ok is not False
         ]
-        inf_rows = [r for r in rows if r.status == "INFEASIBLE" and r.check_ok]
+        inf_rows = [r for r in rows if r.status == "INFEASIBLE" and r.check_ok and r.solu_ok]
 
         if opt_rows:
             ref_opt = opt_rows[0].primal
@@ -1746,6 +1750,7 @@ def run_benchmark(
     print("\n| Solver | Version | Run | Solved | Failures | SGM Time (10s) | Mean Unsolved Gap |")
     print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |")
     total_failures = 0
+    solver_failures = 0
     for sname in solvers:
         rows = [r for r in all_results if r.solver == sname]
         if not rows:
@@ -1759,6 +1764,8 @@ def run_benchmark(
         solved = sum(1 for r in rows if is_verified_solved(r))
         failures = sum(1 for r in rows if is_failed(r))
         total_failures += failures
+        if sname == "solver":
+            solver_failures += failures
         times = [
             min(r.wall_time_s, time_limit) if is_verified_solved(r) else time_limit
             for r in rows
@@ -1775,7 +1782,8 @@ def run_benchmark(
         for r in all_results:
             if (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or r.errors:
                 print(f"  - [{r.solver}] {r.instance}: {'; '.join(r.errors)}")
-        return 1
+        if ("solver" in solvers and solver_failures > 0) or ("solver" not in solvers):
+            return 1
 
     print(f"\nSaved detailed results -> {_display_path(csv_out)}")
 

@@ -44,6 +44,42 @@ pub struct PolishCtx<'a> {
     pub seed: u64,
 }
 
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) -> bool {
+    if !term.is_finite() {
+        return false;
+    }
+    let t = *sum + term;
+    if !t.is_finite() {
+        return false;
+    }
+    if sum.abs() >= term.abs() {
+        *comp += (*sum - t) + term;
+    } else {
+        *comp += (term - t) + *sum;
+    }
+    *sum = t;
+    comp.is_finite()
+}
+
+#[inline]
+fn within_tol(viol: f64, tol: f64) -> bool {
+    viol.is_finite() && tol.is_finite() && viol <= tol
+}
+
+#[inline]
+fn bound_diff_nonneg(lhs: f64, rhs: f64, skip: bool) -> f64 {
+    if skip {
+        return 0.0;
+    }
+    let diff = lhs - rhs;
+    if diff.is_nan() {
+        f64::INFINITY
+    } else {
+        diff.max(0.0)
+    }
+}
+
 /// Verifies a full original-space solution vector against the unmodified `MipProblem`.
 #[must_use]
 pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Option<f64> {
@@ -52,11 +88,16 @@ pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Op
     }
 
     for (var, &val) in orig_problem.vars.iter().zip(values.iter()) {
-        if !val.is_finite() || val < var.lb - FEAS_TOL || val > var.ub + FEAS_TOL {
+        if !val.is_finite() {
+            return None;
+        }
+        let lb_viol = bound_diff_nonneg(var.lb, val, var.lb == f64::NEG_INFINITY);
+        let ub_viol = bound_diff_nonneg(val, var.ub, var.ub == f64::INFINITY);
+        if !within_tol(lb_viol.max(ub_viol), FEAS_TOL) {
             return None;
         }
         if matches!(var.var_type, VarType::Binary | VarType::Integer)
-            && (val - val.round()).abs() > INT_TOL
+            && !within_tol((val - val.round()).abs(), INT_TOL)
         {
             return None;
         }
@@ -66,16 +107,39 @@ pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Op
         if row.sense == RowSense::Free {
             continue;
         }
-        let mut act = 0.0_f64;
+        let mut sum = 0.0_f64;
+        let mut comp = 0.0_f64;
         for (&col, &coeff) in row.cols.iter().zip(row.vals.iter()) {
-            act += coeff * values[col.as_usize()];
+            let x = values[col.as_usize()];
+            if !coeff.is_finite() || !x.is_finite() {
+                return None;
+            }
+            if !neumaier_add(&mut sum, &mut comp, coeff * x) {
+                return None;
+            }
         }
-        if act < row.lhs - FEAS_TOL || act > row.rhs + FEAS_TOL {
+        let act = sum + comp;
+        if !act.is_finite() {
+            return None;
+        }
+        let low_viol = bound_diff_nonneg(row.lhs, act, row.lhs == f64::NEG_INFINITY);
+        let high_viol = bound_diff_nonneg(act, row.rhs, row.rhs == f64::INFINITY);
+        if !within_tol(low_viol.max(high_viol), FEAS_TOL) {
             return None;
         }
     }
 
-    let obj = orig_problem.eval_obj(values);
+    if !orig_problem.obj_offset.is_finite() {
+        return None;
+    }
+    let mut obj_sum = orig_problem.obj_offset;
+    let mut obj_comp = 0.0_f64;
+    for (var, &val) in orig_problem.vars.iter().zip(values.iter()) {
+        if !var.obj.is_finite() || !neumaier_add(&mut obj_sum, &mut obj_comp, var.obj * val) {
+            return None;
+        }
+    }
+    let obj = obj_sum + obj_comp;
     obj.is_finite().then_some(obj)
 }
 
@@ -555,5 +619,85 @@ mod tests {
             ..ctx_no_cut
         };
         assert!(try_rounding_heuristic(&ctx_cut, &mut solver, true, &mut iters_cut).is_none());
+    }
+
+    #[test]
+    fn verify_original_solution_rejects_overflow_nan_and_cancellation() {
+        let overflow_prob = MipProblem::new(
+            "overflow_nan".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r_overflow".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1e308, -1e308],
+            }],
+        );
+        assert!(
+            verify_original_solution(&overflow_prob, &[2.0, 2.0]).is_none(),
+            "1e308*2 - 1e308*2 >= 1 overflow to NaN must be rejected"
+        );
+
+        let cancel_prob = MipProblem::new(
+            "cancel".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1e16,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "z".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1e16,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r_cancel".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.5,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1e16, 1.0, -1e16],
+            }],
+        );
+        assert!(
+            verify_original_solution(&cancel_prob, &[1.0, 1.0, 1.0]).is_none(),
+            "exact activity 1e16 + 1 - 1e16 = 1.0 violates rhs 0.5"
+        );
     }
 }

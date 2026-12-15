@@ -273,6 +273,7 @@ fn solve_root_lp_phase(
                 std::mem::take(&mut st.trace),
             )));
         }
+        LpStatus::DualCutoff => return Err(finish_root_dual_cutoff(st, &lp, &root_sol)),
         LpStatus::Optimal => {
             if restart_idx == 0 {
                 st.metrics.telemetry.root_lp_bound = Some(root_sol.obj_value);
@@ -533,6 +534,13 @@ fn apply_root_cuts_phase(
                 std::mem::take(&mut st.trace),
             )));
         }
+        LpStatus::DualCutoff => {
+            st.metrics.cuts_s += cuts_t0.elapsed_s();
+            if st.inc.orig_obj.is_some() {
+                return Some(finish_root_dual_cutoff(st, &iter.lp, &after_cuts));
+            }
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        }
         LpStatus::Optimal => {
             if restart_idx == 0 {
                 st.metrics.telemetry.search.root_bound_after_cuts = Some(after_cuts.obj_value);
@@ -555,4 +563,35 @@ fn apply_root_cuts_phase(
     iter.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
+}
+
+fn finish_root_dual_cutoff(
+    st: &mut RootState,
+    lp: &LpProblem,
+    sol: &LpSolution,
+) -> Box<SearchOutput> {
+    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    if let Some(inc_obj) = st.inc.orig_obj {
+        return Box::new(st.metrics.clone().finish(
+            SolveStatus::Optimal,
+            Some(inc_obj),
+            Some(inc_obj),
+            st.inc.orig_sol.take(),
+            1,
+            std::mem::take(&mut st.trace),
+        ));
+    }
+    let db = if st.root_min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.root_min_dual))
+    } else {
+        sol.safe_dual_bound.map(ExactLpDual::value)
+    };
+    Box::new(st.metrics.clone().finish(
+        SolveStatus::TimeLimit,
+        None,
+        db,
+        None,
+        1,
+        std::mem::take(&mut st.trace),
+    ))
 }

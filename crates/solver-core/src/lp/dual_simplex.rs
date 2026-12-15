@@ -13,15 +13,15 @@
 use crate::budget::{Budget, Timer};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{
-    Basis, LpConfig, LpProblem, LpSolution, LpStatus, SolverTelemetryAcc, VarStatus,
-    default_nonbasic_status,
+    Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
+    add_directed, clamp_row_dual, compute_unscaled_rc_and_safe_dual, default_nonbasic_status,
+    term_bound_down,
 };
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
 
 const PIVOT_TOL: f64 = 1e-9;
-const ZERO_TOL: f64 = 1e-13;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
 const MAX_REFACTOR_FREQ: usize = 240;
 
@@ -199,12 +199,21 @@ pub struct DualSimplexSolver {
 
     // Per-solve anti-cycling / telemetry state.
     iters: u64,
+    sample_counter: u64,
     rng_state: u64,
     budget: Budget,
     config: LpConfig,
     last_farkas_ray: Option<Vec<(usize, f64)>>,
     solve_telemetry: LpTelemetry,
     accum_telemetry: SolverTelemetryAcc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefactorCause {
+    BasisChange,
+    UpdateLimit,
+    Numerical,
+    Certificate,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -300,7 +309,7 @@ fn solve_zero_row_from_slices(
         let l = col_lb[j];
         let u = col_ub[j];
         let c = obj[j];
-        if c > 1e-12 {
+        if c > 0.0 {
             if !l.is_finite() {
                 return LpSolution::zero_row_unbounded(orig_sense, primal, obj);
             }
@@ -311,7 +320,7 @@ fn solve_zero_row_from_slices(
                 VarStatus::AtLower
             });
             min_obj += c * l;
-        } else if c < -1e-12 {
+        } else if c < 0.0 {
             if !u.is_finite() {
                 return LpSolution::zero_row_unbounded(orig_sense, primal, obj);
             }
@@ -339,10 +348,13 @@ fn solve_zero_row_from_slices(
     }
 
     let orig_obj = to_orig_obj_sense(orig_sense, min_obj);
+    let safe_dual_bound =
+        compute_safe_dual_bound(min_obj_offset, (col_lb, col_ub), (&[], &[]), &[], obj)
+            .map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db)));
     LpSolution {
         status: LpStatus::Optimal,
         obj_value: orig_obj,
-        safe_dual_bound: Some(ExactLpDual(orig_obj)),
+        safe_dual_bound,
         primal,
         row_duals: Vec::new(),
         reduced_costs: obj.to_vec(),
@@ -466,6 +478,7 @@ impl DualSimplexSolver {
             infeas_rows: Vec::new(),
             in_infeas: vec![false; m],
             iters: 0,
+            sample_counter: 0,
             rng_state: 1,
             budget: Budget::unbounded(),
             config: LpConfig::default(),
@@ -634,7 +647,7 @@ impl DualSimplexSolver {
                     }
                 }
             }
-            self.refactorize_and_recompute(true);
+            self.refactorize_and_recompute(true, RefactorCause::BasisChange);
             self.align_nonbasic_statuses();
             if self.budget.is_time_exceeded() {
                 self.factor_valid = false;
@@ -670,7 +683,7 @@ impl DualSimplexSolver {
         // Recompute primal basic values on the true bounds and run Dual Phase II.
         self.recompute_primal();
         let cutoff = self.config.dual_obj_cutoff;
-        let phase2_res = self.run_dual_phase_ii(true, cutoff);
+        let phase2_res = self.run_dual_phase_ii(true, cutoff, obj_override);
 
         self.factor_valid = obj_override.is_none()
             && matches!(
@@ -679,9 +692,8 @@ impl DualSimplexSolver {
             );
 
         match phase2_res {
-            PhaseResult::Optimal | PhaseResult::DualCutoff => {
-                self.build_solution(LpStatus::Optimal, obj_override)
-            }
+            PhaseResult::Optimal => self.build_solution(LpStatus::Optimal, obj_override),
+            PhaseResult::DualCutoff => self.build_solution(LpStatus::DualCutoff, obj_override),
             PhaseResult::Infeasible => self.build_solution(LpStatus::Infeasible, obj_override),
             PhaseResult::IterationLimit => {
                 self.build_solution(LpStatus::IterationLimit, obj_override)
@@ -715,7 +727,7 @@ impl DualSimplexSolver {
         self.align_nonbasic_statuses();
         self.recompute_primal();
 
-        let res = self.run_dual_phase_ii(true, None);
+        let res = self.run_dual_phase_ii(true, None, None);
 
         // Restore original bounds regardless of Phase I outcome.
         self.lb = orig_lb;
@@ -729,7 +741,7 @@ impl DualSimplexSolver {
         }
 
         // Recompute exact duals and check dual feasibility on original bounds.
-        self.refactorize_and_recompute(false);
+        self.refactorize_and_recompute(false, RefactorCause::Certificate);
         self.align_nonbasic_statuses();
         let max_d_inf = self.max_dual_infeas();
         if max_d_inf <= self.dual_tol() * 100.0 {
@@ -758,7 +770,7 @@ impl DualSimplexSolver {
         }
         self.recompute_primal();
 
-        let res = self.run_dual_phase_ii(false, None);
+        let res = self.run_dual_phase_ii(false, None, None);
         self.cost = saved_cost;
         self.max_abs_cost = saved_max_c;
         self.factor_valid = false;
@@ -776,7 +788,12 @@ impl DualSimplexSolver {
 
     /// Runs Dual Simplex Phase II on the current `lb`, `ub`, `cost`.
     #[allow(clippy::too_many_lines)]
-    fn run_dual_phase_ii(&mut self, allow_perturb: bool, dual_cutoff: Option<f64>) -> PhaseResult {
+    fn run_dual_phase_ii(
+        &mut self,
+        allow_perturb: bool,
+        dual_cutoff: Option<f64>,
+        obj_override: Option<&[f64]>,
+    ) -> PhaseResult {
         let m = self.num_rows;
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let mut stall_iters = 0u64;
@@ -801,17 +818,20 @@ impl DualSimplexSolver {
                 return PhaseResult::TimeLimit;
             }
 
-            // Early dual cutoff pruning (only when unperturbed and dual feasible).
+            // Early dual cutoff pruning (only when unperturbed and certified by safe dual bound).
             if !perturbed
                 && let Some(cut) = dual_cutoff
                 && self.iters.is_multiple_of(16)
                 && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
             {
-                // Verify with fresh refactorization before pruning.
-                self.refactorize_and_recompute(false);
+                // Verify with fresh refactorization and exact safe dual bound before pruning.
+                self.refactorize_and_recompute(false, RefactorCause::Certificate);
                 cur_obj = self.current_min_obj();
                 if self.max_dual_infeas() <= self.dual_tol() * 10.0
                     && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
+                    && self
+                        .compute_current_safe_min_dual(obj_override)
+                        .is_some_and(|db| db > cut)
                 {
                     return PhaseResult::DualCutoff;
                 }
@@ -828,7 +848,7 @@ impl DualSimplexSolver {
                     perturbed = false;
                     pert_base_mag = 0.0;
                     stall_iters = 0;
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     // Only flip strictly dual-infeasible bounded vars; NEVER flip degenerate `d == 0` vars!
                     let dual_tol = self.dual_tol();
                     let primal_feas = self.select_leaving_row().is_none();
@@ -870,7 +890,7 @@ impl DualSimplexSolver {
                         && self.max_dual_infeas() <= self.dual_tol() * 10.0
                         && self.max_primal_row_residual() <= 1e-7;
                     if !fast_ok {
-                        self.refactorize_and_recompute(false);
+                        self.refactorize_and_recompute(false, RefactorCause::Certificate);
                         cur_obj = self.current_min_obj();
                         // Re-check primal feasibility after clean recomputation.
                         if self.select_leaving_row().is_some() {
@@ -881,8 +901,9 @@ impl DualSimplexSolver {
                 return PhaseResult::Optimal;
             };
 
-            // 2. BTRAN: compute rho = B^{-T} e_p (coarse 1-in-64 sampled breakdown on long solves).
-            let sample = (self.iters & 63) == 63;
+            // 2. BTRAN: compute rho = B^{-T} e_p (persistent 1-in-64 sampled breakdown across solves).
+            self.sample_counter = self.sample_counter.wrapping_add(1);
+            let sample = self.sample_counter.is_multiple_of(64);
             let t_btran = sample.then(Timer::start);
             self.factor.btran_unit(p, &mut self.rho);
             if let Some(t) = t_btran {
@@ -901,7 +922,7 @@ impl DualSimplexSolver {
             let Some((q, alpha_pq, has_flips)) = ratio_res else {
                 // Candidate primal infeasibility: verify with fresh factorization before concluding.
                 if self.factor.num_etas() > 0 {
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     cur_obj = self.current_min_obj();
                     continue;
                 }
@@ -911,7 +932,7 @@ impl DualSimplexSolver {
                     }
                     perturbed = false;
                     pert_base_mag = 0.0;
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     self.repair_dual_infeas_nonbasic();
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
@@ -950,7 +971,7 @@ impl DualSimplexSolver {
             let piv_scale = 1.0_f64.max(pivot_ftran.abs()).max(alpha_pq.abs());
             if pivot_ftran.abs() <= PIVOT_TOL || (pivot_ftran - alpha_pq).abs() > 1e-4 * piv_scale {
                 if self.factor.num_etas() > 0 {
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Numerical);
                     cur_obj = self.current_min_obj();
                     continue;
                 }
@@ -961,7 +982,7 @@ impl DualSimplexSolver {
                     }
                     perturbed = false;
                     pert_base_mag = 0.0;
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Numerical);
                     self.repair_dual_infeas_nonbasic();
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
@@ -1114,7 +1135,14 @@ impl DualSimplexSolver {
             // Apply Forrest-Tomlin update or refactorize.
             let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
             if !ft_ok || self.factor.needs_refactor(refactor_freq) {
-                self.refactorize_and_recompute(false);
+                self.refactorize_and_recompute(
+                    false,
+                    if ft_ok {
+                        RefactorCause::UpdateLimit
+                    } else {
+                        RefactorCause::Numerical
+                    },
+                );
                 cur_obj = self.current_min_obj();
             }
         }
@@ -1567,9 +1595,10 @@ impl DualSimplexSolver {
         max_res
     }
 
-    fn refactorize_and_recompute(&mut self, reset_dse_if_singular: bool) {
+    fn refactorize_and_recompute(&mut self, reset_dse_if_singular: bool, cause: RefactorCause) {
         let m = self.num_rows;
         let n = self.num_cols;
+        let mut cur_cause = cause;
 
         loop {
             let t_fac = Timer::start();
@@ -1589,12 +1618,19 @@ impl DualSimplexSolver {
                 }
             });
             self.solve_telemetry.refactorizations += 1;
+            match cur_cause {
+                RefactorCause::BasisChange => self.solve_telemetry.refactor_basis_change += 1,
+                RefactorCause::UpdateLimit => self.solve_telemetry.refactor_update_limit += 1,
+                RefactorCause::Numerical => self.solve_telemetry.refactor_numerical += 1,
+                RefactorCause::Certificate => self.solve_telemetry.refactor_certificate += 1,
+            }
             self.solve_telemetry.factor_time_s += t_fac.elapsed_s();
 
             if res.singular_cols.is_empty() {
                 break;
             }
             self.solve_telemetry.singular_rebuilds += 1;
+            cur_cause = RefactorCause::Numerical;
 
             // Repair singular basis positions by inserting the unmatched logical variables.
             for (&s_pos, &s_row) in res.singular_cols.iter().zip(res.singular_rows.iter()) {
@@ -1781,7 +1817,7 @@ impl DualSimplexSolver {
             let Some((q, enter_dir, _)) = best_q else {
                 // Verify optimality on a fresh factorization.
                 if self.factor.num_etas() > 0 {
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     if self.max_dual_infeas() > d_tol * 10.0 {
                         continue;
                     }
@@ -1890,7 +1926,7 @@ impl DualSimplexSolver {
             }
             if pivot_ftran.abs() <= PIVOT_TOL {
                 if self.factor.num_etas() > 0 {
-                    self.refactorize_and_recompute(false);
+                    self.refactorize_and_recompute(false, RefactorCause::Numerical);
                     continue;
                 }
                 return PhaseResult::NumericalError;
@@ -1937,7 +1973,14 @@ impl DualSimplexSolver {
 
             let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
             if !ft_ok || self.factor.needs_refactor(refactor_freq) {
-                self.refactorize_and_recompute(false);
+                self.refactorize_and_recompute(
+                    false,
+                    if ft_ok {
+                        RefactorCause::UpdateLimit
+                    } else {
+                        RefactorCause::Numerical
+                    },
+                );
             }
         }
     }
@@ -2133,12 +2176,43 @@ impl DualSimplexSolver {
         (x >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
     }
 
+    fn unscaled_duals_and_safe_bound(
+        &self,
+        active_obj: &[f64],
+        want_safe_bound: bool,
+    ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
+        let row_duals: Vec<f64> = (0..self.num_rows)
+            .map(|i| {
+                clamp_row_dual(
+                    self.dual_y[i] * self.scaling.row_scale[i],
+                    self.orig_row_lhs[i],
+                    self.orig_row_rhs[i],
+                )
+            })
+            .collect();
+        let safe_in = SafeDualInput {
+            min_obj_offset: self.min_obj_offset,
+            obj: active_obj,
+            col_lb: &self.orig_col_lb,
+            col_ub: &self.orig_col_ub,
+            row_lhs: &self.orig_row_lhs,
+            row_rhs: &self.orig_row_rhs,
+            col_starts: &self.orig_col_starts,
+            col_rows: &self.orig_col_rows,
+            col_vals: &self.orig_col_vals,
+        };
+        let (rc, safe) = compute_unscaled_rc_and_safe_dual(&safe_in, &row_duals, want_safe_bound);
+        (row_duals, rc, safe)
+    }
+
+    fn compute_current_safe_min_dual(&self, obj_override: Option<&[f64]>) -> Option<f64> {
+        self.unscaled_duals_and_safe_bound(obj_override.unwrap_or(&self.orig_obj), true)
+            .2
+    }
+
     fn build_solution(&self, status: LpStatus, obj_override: Option<&[f64]>) -> LpSolution {
         let n = self.num_cols;
-        let m = self.num_rows;
         let active_obj = obj_override.unwrap_or(&self.orig_obj);
-
-        // Unscale structural primal variables.
         let mut primal = vec![0.0_f64; n];
         for j in 0..n {
             let scaled_x = match self.var_status[j] {
@@ -2146,7 +2220,6 @@ impl DualSimplexSolver {
                 _ => self.nonbasic_val(j),
             };
             let mut x = scaled_x * self.scaling.col_scale[j];
-            // Clamp tiny numerical noise within original bounds.
             if x < self.orig_col_lb[j] && self.orig_col_lb[j] - x <= 1e-7 {
                 x = self.orig_col_lb[j];
             } else if x > self.orig_col_ub[j] && x - self.orig_col_ub[j] <= 1e-7 {
@@ -2154,136 +2227,61 @@ impl DualSimplexSolver {
             }
             primal[j] = x;
         }
-
-        // Unscale dual multipliers: y_orig[i] = row_scale[i] * y_scaled[i].
-        let mut row_duals = vec![0.0_f64; m];
-        for i in 0..m {
-            row_duals[i] = self.dual_y[i] * self.scaling.row_scale[i];
-        }
-
-        // Recompute exact unscaled reduced costs on the original LP for safe dual bounding.
-        let mut reduced_costs = vec![0.0_f64; n];
-        for j in 0..n {
-            let mut dot = 0.0_f64;
-            for pos in self.orig_col_starts[j]..self.orig_col_starts[j + 1] {
-                dot += self.orig_col_vals[pos] * row_duals[self.orig_col_rows[pos]];
-            }
-            reduced_costs[j] = active_obj[j] - dot;
-        }
-
-        let min_primal_obj = if status == LpStatus::Optimal {
-            let mut s = self.min_obj_offset;
-            for j in 0..n {
-                s += active_obj[j] * primal[j];
-            }
-            s
-        } else if status == LpStatus::Infeasible {
-            f64::INFINITY
-        } else if status == LpStatus::Unbounded {
-            f64::NEG_INFINITY
-        } else {
-            self.current_min_obj()
-        };
-
-        let safe_dual_bound = if matches!(
+        let want_safe = matches!(
             status,
-            LpStatus::Optimal | LpStatus::IterationLimit | LpStatus::TimeLimit
-        ) {
-            compute_safe_dual_bound(
-                self.min_obj_offset,
-                active_obj,
-                &self.orig_col_lb,
-                &self.orig_col_ub,
-                &self.orig_row_lhs,
-                &self.orig_row_rhs,
-                &row_duals,
-                &reduced_costs,
-            )
-            .map(|min_db| ExactLpDual(to_orig_obj_sense(self.orig_sense, min_db)))
-        } else {
-            None
+            LpStatus::Optimal
+                | LpStatus::DualCutoff
+                | LpStatus::IterationLimit
+                | LpStatus::TimeLimit
+        );
+        let (row_duals, reduced_costs, min_safe_dual) =
+            self.unscaled_duals_and_safe_bound(active_obj, want_safe);
+        let min_primal_obj = match status {
+            LpStatus::Optimal => {
+                self.min_obj_offset + (0..n).map(|j| active_obj[j] * primal[j]).sum::<f64>()
+            }
+            LpStatus::Infeasible => f64::INFINITY,
+            LpStatus::Unbounded => f64::NEG_INFINITY,
+            _ => self.current_min_obj(),
         };
-
-        let basis = Basis {
-            basic_vars: self.basic_vars.clone(),
-            var_status: self.var_status.clone(),
-            dse_weights: Some(self.dse_weights.clone()),
-        };
-
         LpSolution {
             status,
             obj_value: to_orig_obj_sense(self.orig_sense, min_primal_obj),
-            safe_dual_bound,
+            safe_dual_bound: min_safe_dual
+                .map(|min_db| ExactLpDual(to_orig_obj_sense(self.orig_sense, min_db))),
             primal,
             row_duals,
             reduced_costs,
-            basis,
-            farkas_ray: if status == LpStatus::Infeasible {
-                self.last_farkas_ray.clone()
-            } else {
-                None
+            basis: Basis {
+                basic_vars: self.basic_vars.clone(),
+                var_status: self.var_status.clone(),
+                dse_weights: Some(self.dse_weights.clone()),
             },
+            farkas_ray: (status == LpStatus::Infeasible)
+                .then(|| self.last_farkas_ray.clone())
+                .flatten(),
             iters: self.iters,
             telemetry: self.solve_telemetry,
         }
     }
 }
 
-/// Computes a Neumaier-Shcherbina safe dual lower bound (in minimization canonical form)
-/// directly on the original unscaled LP using `row_duals` and `reduced_costs`.
-///
-/// For any feasible `(x, s)` satisfying `A x - s = 0`, `l <= x <= u`, `L <= s <= U`:
-/// `c^T x = sum_j d_j x_j + sum_i y_i s_i >= sum_j bound_min(d_j, l_j, u_j) + sum_i bound_min(y_i, L_i, U_i)`.
-#[allow(clippy::too_many_arguments)]
+/// Computes an exact Neumaier-Shcherbina safe dual lower bound (in minimization canonical form).
 fn compute_safe_dual_bound(
     min_obj_offset: f64,
-    obj: &[f64],
-    col_lb: &[f64],
-    col_ub: &[f64],
-    row_lhs: &[f64],
-    row_rhs: &[f64],
+    col_bounds: (&[f64], &[f64]),
+    row_bounds: (&[f64], &[f64]),
     row_duals: &[f64],
     reduced_costs: &[f64],
 ) -> Option<f64> {
-    let mut bound = min_obj_offset;
-
-    for j in 0..obj.len() {
-        let d = reduced_costs[j];
-        let tol = 1e-7 * (1.0 + obj[j].abs());
-        if d > ZERO_TOL {
-            if col_lb[j].is_finite() {
-                bound += d * col_lb[j];
-            } else if d > tol {
-                return None;
-            }
-        } else if d < -ZERO_TOL {
-            if col_ub[j].is_finite() {
-                bound += d * col_ub[j];
-            } else if -d > tol {
-                return None;
-            }
-        }
+    let mut b = min_obj_offset.is_finite().then_some(min_obj_offset)?;
+    for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {
+        b = add_directed(b, term_bound_down(c, l, u)?, false);
     }
-
-    for i in 0..row_lhs.len() {
-        let y = row_duals[i];
-        let tol = 1e-7 * (1.0 + y.abs());
-        if y > ZERO_TOL {
-            if row_lhs[i].is_finite() {
-                bound += y * row_lhs[i];
-            } else if y > tol {
-                return None;
-            }
-        } else if y < -ZERO_TOL {
-            if row_rhs[i].is_finite() {
-                bound += y * row_rhs[i];
-            } else if -y > tol {
-                return None;
-            }
-        }
+    for ((&y, &l), &u) in row_duals.iter().zip(row_bounds.0).zip(row_bounds.1) {
+        b = add_directed(b, term_bound_down(y, l, u)?, false);
     }
-
-    if bound.is_finite() { Some(bound) } else { None }
+    b.is_finite().then_some(b)
 }
 
 fn scale_bound(b: f64, factor: f64) -> f64 {
@@ -2626,6 +2624,298 @@ mod tests {
             (sol.obj_value - 48.0).abs() < 1e-6,
             "expected obj=48.0, got {}",
             sol.obj_value
+        );
+    }
+
+    #[test]
+    fn safe_dual_bound_handles_tiny_reduced_cost_and_large_bounds() {
+        // Astra counterexample: min -1e-13 * x, 0 <= x <= 1e12 -> optimal = -0.1.
+        // Test both direct compute_safe_dual_bound and full LP solve (0-row and 1-row).
+        let db_direct = compute_safe_dual_bound(0.0, (&[0.0], &[1e12]), (&[], &[]), &[], &[-1e-13]);
+        assert!(
+            db_direct.is_some_and(|v| v <= -0.1 + 1e-12),
+            "safe dual bound must be <= -0.1, got {db_direct:?}"
+        );
+
+        // Full LP with a redundant row so it goes through DualSimplexSolver.
+        let prob = MipProblem::new(
+            "tiny_cost_large_ub".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "x".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1e12,
+                obj: -1e-13,
+            }],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2e12,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(
+            sol.safe_dual_bound
+                .is_some_and(|db| db.value() <= -0.1 + 1e-12),
+            "safe dual bound must be Some(<= -0.1), got {:?}",
+            sol.safe_dual_bound
+        );
+
+        // Zero-row LP variant: min -1e-13 * x, 0 <= x <= 1e12.
+        let prob_zero_row = MipProblem::new(
+            "tiny_cost_zero_row".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "x".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1e12,
+                obj: -1e-13,
+            }],
+            vec![],
+        );
+        let lp0 = LpProblem::from_mip(&prob_zero_row, None, None);
+        let sol0 = solve_lp(&lp0, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+        assert!(
+            (sol0.obj_value - (-0.1)).abs() < 1e-9,
+            "zero-row LP obj must be -0.1, got {}",
+            sol0.obj_value
+        );
+        assert!(
+            sol0.safe_dual_bound
+                .is_some_and(|db| db.value() <= -0.1 + 1e-12),
+            "zero-row safe dual bound must be <= -0.1, got {:?}",
+            sol0.safe_dual_bound
+        );
+    }
+
+    #[test]
+    fn safe_dual_bound_rejects_unbounded_var_with_tiny_reduced_cost() {
+        // Unbounded above variable x >= 0 with tiny negative reduced cost -1e-14 (and -1e-9):
+        // dual objective is -inf, so safe_dual_bound MUST return None.
+        let db_tiny =
+            compute_safe_dual_bound(0.0, (&[0.0], &[f64::INFINITY]), (&[], &[]), &[], &[-1e-14]);
+        assert!(
+            db_tiny.is_none(),
+            "unbounded var with d=-1e-14 must return None, got {db_tiny:?}"
+        );
+
+        let db_small =
+            compute_safe_dual_bound(0.0, (&[0.0], &[f64::INFINITY]), (&[], &[]), &[], &[-1e-9]);
+        assert!(
+            db_small.is_none(),
+            "unbounded var with d=-1e-9 must return None, got {db_small:?}"
+        );
+
+        // Unbounded below variable x <= 0 with tiny positive reduced cost +1e-14:
+        let db_lb = compute_safe_dual_bound(
+            0.0,
+            (&[f64::NEG_INFINITY], &[0.0]),
+            (&[], &[]),
+            &[],
+            &[1e-14],
+        );
+        assert!(
+            db_lb.is_none(),
+            "unbounded-below var with d=+1e-14 must return None, got {db_lb:?}"
+        );
+
+        // Non-finite dual / reduced cost must return None.
+        let db_nan = compute_safe_dual_bound(0.0, (&[0.0], &[1.0]), (&[], &[]), &[], &[f64::NAN]);
+        assert!(db_nan.is_none(), "NaN reduced cost must return None");
+
+        let db_inf_y = compute_safe_dual_bound(
+            0.0,
+            (&[0.0], &[1.0]),
+            (&[0.0], &[1.0]),
+            &[f64::INFINITY],
+            &[0.0],
+        );
+        assert!(db_inf_y.is_none(), "infinite row dual must return None");
+
+        // Clamping one-sided <= row dual (+1e-9 -> 0.0) before computing reduced costs.
+        let raw_y = [1e-9_f64];
+        let clamped_y = [clamp_row_dual(raw_y[0], f64::NEG_INFINITY, 5.0)];
+        assert_eq!(clamped_y[0], 0.0);
+        let safe_in = SafeDualInput {
+            min_obj_offset: 0.0,
+            obj: &[2.0],
+            col_lb: &[1.0],
+            col_ub: &[f64::INFINITY],
+            row_lhs: &[f64::NEG_INFINITY],
+            row_rhs: &[5.0],
+            col_starts: &[0, 1],
+            col_rows: &[0],
+            col_vals: &[1.0],
+        };
+        let (rc, db) = compute_unscaled_rc_and_safe_dual(&safe_in, &clamped_y, true);
+        assert!((rc[0] - 2.0).abs() < 1e-15);
+        assert!(
+            db.is_some_and(|v| (v - 2.0).abs() < 1e-12),
+            "clamped <= row dual must produce valid bound 2.0, got {db:?}"
+        );
+    }
+
+    #[test]
+    fn dual_cutoff_does_not_return_optimal_with_infeasible_primal() {
+        // Astra counterexample: min x, x >= 1, 0 <= x <= 2, solved with dual_obj_cutoff = -1.0.
+        // At iter 0, dual basis has cur_obj = 0.0 > -1.0 and x = 0.0 (violates x >= 1!).
+        // Must return LpStatus::DualCutoff (never Optimal) with certified safe_dual_bound >= -1.0.
+        let prob = MipProblem::new(
+            "dual_cutoff_counterexample".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "x".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 2.0,
+                obj: 1.0,
+            }],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let cfg = LpConfig {
+            dual_obj_cutoff: Some(-1.0),
+            ..LpConfig::default()
+        };
+        let sol = solve_lp(&lp, &cfg);
+        assert_eq!(
+            sol.status,
+            LpStatus::DualCutoff,
+            "dual cutoff must return DualCutoff, got {:?} with x={:?}",
+            sol.status,
+            sol.primal
+        );
+        assert!(
+            sol.safe_dual_bound.is_some_and(|db| db.value() >= -1.0),
+            "dual cutoff must return a valid safe_dual_bound >= cutoff, got {:?}",
+            sol.safe_dual_bound
+        );
+        let tel = sol.telemetry;
+        assert_eq!(
+            tel.refactor_basis_change
+                + tel.refactor_update_limit
+                + tel.refactor_numerical
+                + tel.refactor_certificate,
+            tel.refactorizations
+        );
+        assert!(tel.refactor_basis_change >= 1);
+        assert!(tel.refactor_certificate >= 1);
+    }
+
+    #[test]
+    fn short_warm_starts_record_sampled_pivot_timings() {
+        // Repeatedly warm-start a tiny LP taking ~1-2 pivots per solve until >= 64 total pivots.
+        // Persistent cross-solve sampling must record nonzero btran, pricing, and ftran timings.
+        let prob = MipProblem::new(
+            "short_warm_tel".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: -5.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 2.0,
+                    obj: -4.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 24.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![6.0, 4.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 6.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 2.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let cfg = LpConfig::default();
+
+        let s0 = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(s0.status, LpStatus::Optimal);
+        let base_basis = s0.basis.clone();
+        let mut total_iters = s0.iters;
+        let mut cur_basis = base_basis;
+
+        // Alternate ub[1] between 0.5 and 2.0 to force 1-2 pivots per warm-start solve.
+        let mut ub_a = lp.col_ub.clone();
+        ub_a[1] = 0.5;
+        let ub_b = lp.col_ub.clone();
+        let mut step = 0usize;
+        while total_iters < 80 {
+            let ub = if step.is_multiple_of(2) { &ub_a } else { &ub_b };
+            let s = solver.solve_with_bounds(&lp.col_lb, ub, Some(&cur_basis), &cfg);
+            assert_eq!(s.status, LpStatus::Optimal);
+            assert!(s.iters < 64, "each warm start should be short (<64 iters)");
+            total_iters += s.iters;
+            cur_basis = s.basis;
+            step += 1;
+            assert!(step < 200, "expected >= 80 total pivots across warm starts");
+        }
+
+        let tel = solver.take_telemetry();
+        assert!(
+            tel.btran_time_s > 0.0,
+            "expected nonzero btran_time_s over {total_iters} pivots, got {}",
+            tel.btran_time_s
+        );
+        assert!(
+            tel.pricing_time_s > 0.0,
+            "expected nonzero pricing_time_s over {total_iters} pivots, got {}",
+            tel.pricing_time_s
+        );
+        assert!(
+            tel.ftran_time_s > 0.0,
+            "expected nonzero ftran_time_s over {total_iters} pivots, got {}",
+            tel.ftran_time_s
+        );
+        assert_eq!(
+            tel.refactor_basis_change
+                + tel.refactor_update_limit
+                + tel.refactor_numerical
+                + tel.refactor_certificate,
+            tel.refactorizations,
+            "refactorization cause counters must partition total refactorizations"
         );
     }
 }

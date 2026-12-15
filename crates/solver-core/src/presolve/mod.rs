@@ -318,7 +318,9 @@ fn run_presolve_round(
             PassResult::Changed => slow_changed = true,
             PassResult::Unchanged => {}
         }
-        track.last_slow_sig = Some(state_sig(st));
+        if !slow_changed {
+            track.last_slow_sig = Some(state_sig(st));
+        }
     }
     if slow_changed || !fast_converged {
         return PassResult::Changed;
@@ -999,5 +1001,88 @@ mod tests {
                 .map(|(v, &x)| v.obj * x)
                 .sum::<f64>();
         assert!((red_obj - (-7.0)).abs() < 1e-9, "red_obj={red_obj}");
+    }
+
+    #[test]
+    fn slow_pass_cascade_runs_parallel_rows_after_two_var_sub() {
+        // r_eq: x0 - x1 == 0  (two_var_sub eliminates x1 := x0)
+        // r_a:  x0 + x2 + x3 <= 2
+        // r_b:  x1 + x2 + x3 <= 2  (becomes x0 + x2 + x3 <= 2, parallel to r_a!)
+        // Every variable has both up- and down-locks and [0, 1] bounds so fast passes do nothing;
+        // without the last_slow_sig fix, parallel_rows never reruns after two_var_sub.
+        let vars = (0..4)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -1.0,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "r_eq".into(),
+                sense: RowSense::Eq,
+                lhs: 0.0,
+                rhs: 0.0,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, -1.0],
+            },
+            ConstraintRow {
+                name: "r_a".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(0), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r_b".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(1), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r_c".into(),
+                sense: RowSense::Ge,
+                lhs: 0.5,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 2.0, -1.0],
+            },
+            ConstraintRow {
+                name: "r_d".into(),
+                sense: RowSense::Ge,
+                lhs: 0.5,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(2), ColIdx(3)],
+                vals: vec![-1.0, 1.0, 2.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "slow_cascade".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let mut toggles = SolverToggles::default();
+        toggles.disable(Component::DomCols);
+        toggles.disable(Component::SingletonCol);
+        toggles.disable(Component::ImpliedFree);
+        toggles.disable(Component::ParallelCols);
+        let out = presolve_mip_with_options(&prob, None, Budget::unbounded(), &toggles);
+        assert_eq!(out.status, PresolveStatus::Reduced);
+        assert!(
+            out.stats
+                .passes
+                .get("parallel_rows")
+                .is_some_and(|p| p.rows_removed >= 1),
+            "expected parallel_rows to merge duplicate row after two_var_sub, stats={:?}",
+            out.stats.passes
+        );
     }
 }

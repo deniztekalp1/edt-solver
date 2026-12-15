@@ -142,6 +142,7 @@ fn score_sb_pair(
     let f_up = 1.0 - f_down;
     let is_pruned = |sol: &LpSolution| {
         sol.status == LpStatus::Infeasible
+            || sol.status == LpStatus::DualCutoff
             || (sol.status == LpStatus::Optimal
                 && ctx.inc_min_obj.is_some_and(|inc| {
                     sol.safe_dual_bound
@@ -194,75 +195,160 @@ fn score_sb_pair(
     SbEval::Score(score)
 }
 
+struct ParSbProbe {
+    cand_idx: usize,
+    col: usize,
+    f_down: f64,
+    sol_d: LpSolution,
+    sol_u: Option<LpSolution>,
+}
+
+fn eval_sb_worker_bucket(
+    bucket: Vec<(usize, usize, f64)>,
+    base_solver_ref: &DualSimplexSolver,
+    ctx: &BranchCtx<'_>,
+    worker_iter_cap: Option<u64>,
+) -> Vec<ParSbProbe> {
+    let mut w_solver = base_solver_ref.clone();
+    let mut w_lb = ctx.node_lb.to_vec();
+    let mut w_ub = ctx.node_ub.to_vec();
+    let mut w_used = 0u64;
+    let mut out = Vec::with_capacity(bucket.len());
+
+    for (c_idx, j, f_down) in bucket {
+        let down_cap = match worker_iter_cap {
+            Some(cap) => cap.saturating_sub(w_used).min(STRONG_BRANCH_ITER_LIMIT),
+            None => STRONG_BRANCH_ITER_LIMIT,
+        };
+        if down_cap == 0 {
+            break;
+        }
+        let x = ctx.primal[j];
+        let (old_l, old_u) = (w_lb[j], w_ub[j]);
+        let down_cfg = LpConfig {
+            max_iters: down_cap,
+            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
+            seed: ctx.seed,
+            ..LpConfig::default()
+        };
+        w_ub[j] = x.floor();
+        let sol_d = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(ctx.basis), &down_cfg);
+        w_ub[j] = old_u;
+        w_used = w_used.saturating_add(sol_d.iters);
+
+        let up_cap = match worker_iter_cap {
+            Some(cap) => cap.saturating_sub(w_used).min(STRONG_BRANCH_ITER_LIMIT),
+            None => STRONG_BRANCH_ITER_LIMIT,
+        };
+        if up_cap == 0 {
+            out.push(ParSbProbe {
+                cand_idx: c_idx,
+                col: j,
+                f_down,
+                sol_d,
+                sol_u: None,
+            });
+            break;
+        }
+        let up_cfg = LpConfig {
+            max_iters: up_cap,
+            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
+            seed: ctx.seed,
+            ..LpConfig::default()
+        };
+        w_lb[j] = x.ceil();
+        let sol_u = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(ctx.basis), &up_cfg);
+        w_lb[j] = old_l;
+        w_used = w_used.saturating_add(sol_u.iters);
+
+        out.push(ParSbProbe {
+            cand_idx: c_idx,
+            col: j,
+            f_down,
+            sol_d,
+            sol_u: Some(sol_u),
+        });
+    }
+    out
+}
+
 fn run_parallel_strong_branching(
     ctx: &BranchCtx<'_>,
     state: &mut BranchMut<'_>,
     sb_cands: &[(usize, f64)],
 ) -> Option<BranchChoice> {
     let n_par = ctx.threads.min(sb_cands.len());
-    let mut par_results: Vec<(usize, usize, f64, LpSolution, LpSolution)> =
-        Vec::with_capacity(sb_cands.len());
+    let worker_iter_cap = match ctx.budget.lp_iter_limit() {
+        Some(lim) => {
+            let rem = lim.saturating_sub(*state.lp_iters);
+            if rem == 0 {
+                return None;
+            }
+            if rem < n_par as u64 {
+                return run_serial_strong_branching(ctx, state, sb_cands);
+            }
+            Some(rem / n_par as u64)
+        }
+        None => None,
+    };
+
+    let mut par_results: Vec<ParSbProbe> = Vec::with_capacity(sb_cands.len());
     let mut cand_buckets: Vec<Vec<(usize, usize, f64)>> = (0..n_par).map(|_| Vec::new()).collect();
     for (c_idx, &(j, f_down)) in sb_cands.iter().enumerate() {
         cand_buckets[c_idx % n_par].push((c_idx, j, f_down));
     }
 
     let base_solver_ref = &*state.lp_solver;
+    let mut worker_failed = false;
     std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(n_par);
         for bucket in cand_buckets {
             handles.push(s.spawn(move || {
-                let mut w_solver = base_solver_ref.clone();
-                let mut w_lb = ctx.node_lb.to_vec();
-                let mut w_ub = ctx.node_ub.to_vec();
-                let mut out = Vec::with_capacity(bucket.len());
-                for (c_idx, j, f_down) in bucket {
-                    let x = ctx.primal[j];
-                    let (old_l, old_u) = (w_lb[j], w_ub[j]);
-                    let cfg = LpConfig {
-                        max_iters: STRONG_BRANCH_ITER_LIMIT,
-                        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
-                        seed: ctx.seed,
-                        ..LpConfig::default()
-                    };
-                    w_ub[j] = x.floor();
-                    let sol_d = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(ctx.basis), &cfg);
-                    w_ub[j] = old_u;
-                    w_lb[j] = x.ceil();
-                    let sol_u = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(ctx.basis), &cfg);
-                    w_lb[j] = old_l;
-                    out.push((c_idx, j, f_down, sol_d, sol_u));
-                }
-                out
+                eval_sb_worker_bucket(bucket, base_solver_ref, ctx, worker_iter_cap)
             }));
         }
         for h in handles {
-            if let Ok(mut chunk) = h.join() {
-                par_results.append(&mut chunk);
+            match h.join() {
+                Ok(mut chunk) => par_results.append(&mut chunk),
+                Err(_) => worker_failed = true,
             }
         }
     });
-    par_results.sort_by_key(|r| r.0);
+    par_results.sort_by_key(|r| r.cand_idx);
+
+    // Debit all LP iterations and telemetry from every worker before any early decision return.
+    for probe in &par_results {
+        let mut iters = probe.sol_d.iters;
+        state.telemetry.lp.merge(&probe.sol_d.telemetry);
+        if let Some(ref sol_u) = probe.sol_u {
+            iters += sol_u.iters;
+            state.telemetry.lp.merge(&sol_u.telemetry);
+        }
+        *state.lp_iters += iters;
+        *state.sb_lp_iters += iters;
+    }
+    if worker_failed {
+        return None;
+    }
 
     let mut best_sb: Option<(usize, f64)> = None;
-    for (_, j, f_down, sol_d, sol_u) in par_results {
-        *state.lp_iters += sol_d.iters + sol_u.iters;
-        *state.sb_lp_iters += sol_d.iters + sol_u.iters;
-        state.telemetry.lp.merge(&sol_d.telemetry);
-        state.telemetry.lp.merge(&sol_u.telemetry);
+    for probe in par_results {
+        let Some(sol_u) = probe.sol_u else {
+            continue;
+        };
         match score_sb_pair(
             ctx.reduced.obj_sense,
             ctx,
             state.pseudocosts,
-            j,
-            f_down,
-            &sol_d,
+            probe.col,
+            probe.f_down,
+            &probe.sol_d,
             &sol_u,
         ) {
             SbEval::Immediate(choice) => return Some(choice),
             SbEval::Score(score) => {
                 if best_sb.is_none_or(|(_, bs)| score > bs) {
-                    best_sb = Some((j, score));
+                    best_sb = Some((probe.col, score));
                 }
             }
         }
@@ -286,10 +372,17 @@ fn run_serial_strong_branching(
         if node_sb_iters >= node_sb_iter_cap || no_improve_streak >= 4 {
             break;
         }
+        let down_cap = ctx
+            .budget
+            .remaining_lp_iters(*state.lp_iters, STRONG_BRANCH_ITER_LIMIT as usize)
+            as u64;
+        if down_cap == 0 {
+            break;
+        }
         let x = ctx.primal[j];
         let (old_l, old_u) = (state.sb_lb[j], state.sb_ub[j]);
-        let cfg = LpConfig {
-            max_iters: STRONG_BRANCH_ITER_LIMIT,
+        let down_cfg = LpConfig {
+            max_iters: down_cap,
             time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
             seed: ctx.seed,
             ..LpConfig::default()
@@ -299,17 +392,31 @@ fn run_serial_strong_branching(
         let sol_d =
             state
                 .lp_solver
-                .solve_with_bounds(state.sb_lb, state.sb_ub, Some(ctx.basis), &cfg);
+                .solve_with_bounds(state.sb_lb, state.sb_ub, Some(ctx.basis), &down_cfg);
         *state.lp_iters += sol_d.iters;
         *state.sb_lp_iters += sol_d.iters;
         node_sb_iters += sol_d.iters;
         state.sb_ub[j] = old_u;
 
+        let up_cap = ctx
+            .budget
+            .remaining_lp_iters(*state.lp_iters, STRONG_BRANCH_ITER_LIMIT as usize)
+            as u64;
+        if up_cap == 0 {
+            break;
+        }
+        let up_cfg = LpConfig {
+            max_iters: up_cap,
+            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
+            seed: ctx.seed,
+            ..LpConfig::default()
+        };
+
         state.sb_lb[j] = x.ceil();
         let sol_u =
             state
                 .lp_solver
-                .solve_with_bounds(state.sb_lb, state.sb_ub, Some(ctx.basis), &cfg);
+                .solve_with_bounds(state.sb_lb, state.sb_ub, Some(ctx.basis), &up_cfg);
         *state.lp_iters += sol_u.iters;
         *state.sb_lp_iters += sol_u.iters;
         node_sb_iters += sol_u.iters;
