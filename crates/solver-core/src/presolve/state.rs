@@ -196,23 +196,55 @@ impl<'a> PresolveState<'a> {
                 self.row_rhs[r] -= coeff_e * offset;
             }
 
-            for &(k, w_k) in terms {
-                let add_k = coeff_e * w_k;
-                if add_k.abs() <= 1e-13 {
-                    continue;
-                }
-                if let Some(pos_k) = self.row_cols[r].iter().position(|&c| c == k) {
-                    let merged = self.row_vals[r][pos_k] + add_k;
-                    if merged.abs() <= 1e-13 {
-                        self.row_cols[r].swap_remove(pos_k);
-                        self.row_vals[r].swap_remove(pos_k);
-                    } else {
-                        self.row_vals[r][pos_k] = merged;
+            if terms.len() >= 16 && self.row_cols[r].len() >= 128 {
+                let mut sorted_terms: Vec<(usize, f64)> = terms.to_vec();
+                sorted_terms.sort_unstable_by_key(|&(k, _)| k);
+                let mut matched = vec![false; sorted_terms.len()];
+                let mut w = 0usize;
+                for p in 0..self.row_cols[r].len() {
+                    let c = self.row_cols[r][p];
+                    let mut v = self.row_vals[r][p];
+                    if let Ok(ti) = sorted_terms.binary_search_by_key(&c, |&(k, _)| k) {
+                        matched[ti] = true;
+                        v += coeff_e * sorted_terms[ti].1;
                     }
-                } else {
-                    self.row_cols[r].push(k);
-                    self.row_vals[r].push(add_k);
-                    col_rows[k].push(r);
+                    if v.abs() > 1e-13 {
+                        self.row_cols[r][w] = c;
+                        self.row_vals[r][w] = v;
+                        w += 1;
+                    }
+                }
+                self.row_cols[r].truncate(w);
+                self.row_vals[r].truncate(w);
+                for (ti, &(k, w_k)) in sorted_terms.iter().enumerate() {
+                    if !matched[ti] {
+                        let add_k = coeff_e * w_k;
+                        if add_k.abs() > 1e-13 {
+                            self.row_cols[r].push(k);
+                            self.row_vals[r].push(add_k);
+                            col_rows[k].push(r);
+                        }
+                    }
+                }
+            } else {
+                for &(k, w_k) in terms {
+                    let add_k = coeff_e * w_k;
+                    if add_k.abs() <= 1e-13 {
+                        continue;
+                    }
+                    if let Some(pos_k) = self.row_cols[r].iter().position(|&c| c == k) {
+                        let merged = self.row_vals[r][pos_k] + add_k;
+                        if merged.abs() <= 1e-13 {
+                            self.row_cols[r].swap_remove(pos_k);
+                            self.row_vals[r].swap_remove(pos_k);
+                        } else {
+                            self.row_vals[r][pos_k] = merged;
+                        }
+                    } else {
+                        self.row_cols[r].push(k);
+                        self.row_vals[r].push(add_k);
+                        col_rows[k].push(r);
+                    }
                 }
             }
             if let Some((le_lbl, ge_lbl)) = paranoia_labels {

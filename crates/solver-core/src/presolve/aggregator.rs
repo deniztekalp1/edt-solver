@@ -12,9 +12,9 @@ use crate::presolve::{BOUND_TOL, LinearSub, PostsolveOp};
 use crate::problem::VarType;
 
 const MAX_AGG_ROW_LEN: usize = 24;
-const MAX_DEG2_AGG_ROW_LEN: usize = 1_024;
+const MAX_DEG2_AGG_ROW_LEN: usize = 4_096;
 const MAX_DEG2_MERGED_LEN: usize = 250_000;
-const MAX_DEG2_OTHER_IMPLIED_LEN: usize = 4_096;
+const MAX_DEG2_OTHER_IMPLIED_LEN: usize = 100_000;
 const MAX_AGG_COL_DEG: usize = 16;
 const MAX_OTHER_ROW_LEN: usize = 256;
 
@@ -401,6 +401,11 @@ fn eval_implied_free_cand(
     if st.var_types[j] != VarType::Continuous && !is_exact_int_row_pivot(st, i, pos, a_j, rhs_b) {
         return None;
     }
+    let max_mult = if col_deg == 2 && (a_j.abs() - 1.0).abs() <= 1e-9 {
+        1e6
+    } else {
+        1e4
+    };
     let cond_ok = col_rows[j].iter().all(|&r2| {
         if r2 == i || !st.active_rows[r2] {
             return true;
@@ -410,7 +415,7 @@ fn eval_implied_free_cand(
             .position(|&c| c == j)
             .is_none_or(|p2| {
                 let mult = st.row_vals[r2][p2] / a_j;
-                mult.is_finite() && mult.abs() <= 1e4
+                mult.is_finite() && mult.abs() <= max_mult
             })
     });
     cond_ok.then_some(net_fill)
