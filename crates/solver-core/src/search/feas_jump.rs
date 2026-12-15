@@ -975,7 +975,6 @@ fn try_lp_continuous_repair(
 mod tests {
     use super::*;
     use crate::index::ColIdx;
-    use crate::presolve::presolve_mip;
     use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
 
     #[test]
@@ -1051,13 +1050,18 @@ mod tests {
             vars,
             rows,
         );
-        let pre = presolve_mip(&prob, None);
-        let lp = LpProblem::from_mip(&pre.reduced, None, None);
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let lp = LpProblem::from_mip(&prob, None, None);
         let mut lp_iters = 0u64;
         let res = try_feasibility_jump(
             &prob,
-            &pre.reduced,
-            &pre.map,
+            &prob,
+            &map,
             &lp,
             None,
             None,

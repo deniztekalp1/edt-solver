@@ -27,6 +27,9 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
     let mut col_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     let mut col_dup = vec![false; n];
     for i in 0..m {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return false;
+        }
         if !st.active_rows[i] {
             continue;
         }
