@@ -46,12 +46,159 @@ def is_verified_solved(r: bench.RunResult) -> bool:
     return (not is_failed(r)) and r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED")
 
 
-def has_feasible_or_proven(r: bench.RunResult) -> bool:
+def has_checked_incumbent(r: bench.RunResult) -> bool:
     if is_failed(r):
         return False
-    if r.primal is not None and math.isfinite(r.primal):
-        return True
-    return r.status in ("INFEASIBLE", "UNBOUNDED")
+    return r.primal is not None and math.isfinite(r.primal)
+
+
+def is_proof_without_primal(r: bench.RunResult) -> bool:
+    if is_failed(r):
+        return False
+    return (r.primal is None or not math.isfinite(r.primal)) and r.status in ("INFEASIBLE", "UNBOUNDED")
+
+
+def has_feasible_or_proven(r: bench.RunResult) -> bool:
+    return has_checked_incumbent(r) or is_proof_without_primal(r)
+
+
+def validate_unique_balanced_pairs(results: list[bench.RunResult]) -> list[str]:
+    """Validates unique `(instance, solver)` keys and equal instance sets across solvers."""
+    warnings: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    dups: list[tuple[str, str]] = []
+    by_solver: dict[str, set[str]] = defaultdict(set)
+    for r in results:
+        key = (r.instance, r.solver)
+        if key in seen:
+            dups.append(key)
+        seen.add(key)
+        by_solver[r.solver].add(r.instance)
+    if dups:
+        warnings.append(f"duplicate (instance, solver) rows: {len(dups)} (first: {dups[0]})")
+    solvers = ordered_solvers(results)
+    if len(solvers) >= 2:
+        ref = by_solver[solvers[0]]
+        for s in solvers[1:]:
+            if by_solver[s] != ref:
+                missing = len(ref - by_solver[s])
+                extra = len(by_solver[s] - ref)
+                warnings.append(
+                    f"unbalanced instance sets: {solvers[0]}({len(ref)}) vs {s}({len(by_solver[s])}) "
+                    f"[missing={missing}, extra={extra}]"
+                )
+    return warnings
+
+
+def compute_paired_coverage(
+    by_inst: dict[str, dict[str, bench.RunResult]],
+    base_solver: str,
+    rival: str,
+) -> dict:
+    """Computes matched-pair coverage and common-subset unsolved gap vs one rival.
+
+    Excludes any pair where either side failed verification and reports excluded instances by name.
+    Splits checked incumbents from proofs without a primal (`INFEASIBLE`/`UNBOUNDED`) and counts
+    missing gaps so unmatched denominators cannot disguise coverage losses.
+    """
+    excluded: list[dict] = []
+    valid_pairs = 0
+    both_cov = 0
+    only_ours = 0
+    only_ours_primal = 0
+    only_ours_proof_no_primal = 0
+    only_rival = 0
+    only_rival_primal = 0
+    only_rival_proof_no_primal = 0
+    neither = 0
+    proofs_only_ours = 0
+    proofs_only_rival = 0
+    common_gaps_ours: list[float] = []
+    common_gaps_rival: list[float] = []
+    missing_gap_ours = 0
+    missing_gap_rival = 0
+
+    for inst, smap in sorted(by_inst.items()):
+        if base_solver not in smap or rival not in smap:
+            continue
+        s = smap[base_solver]
+        r = smap[rival]
+        s_fail = is_failed(s)
+        r_fail = is_failed(r)
+        if s_fail or r_fail:
+            excluded.append(
+                {
+                    "instance": inst,
+                    "ours_failed": s_fail,
+                    "rival_failed": r_fail,
+                    "ours_errors": list(s.errors),
+                    "rival_errors": list(r.errors),
+                }
+            )
+            continue
+
+        valid_pairs += 1
+        s_cov = has_feasible_or_proven(s)
+        r_cov = has_feasible_or_proven(r)
+        if s_cov and r_cov:
+            both_cov += 1
+        elif s_cov and not r_cov:
+            only_ours += 1
+            if has_checked_incumbent(s):
+                only_ours_primal += 1
+            else:
+                only_ours_proof_no_primal += 1
+        elif r_cov and not s_cov:
+            only_rival += 1
+            if has_checked_incumbent(r):
+                only_rival_primal += 1
+            else:
+                only_rival_proof_no_primal += 1
+        else:
+            neither += 1
+
+        s_sol = is_verified_solved(s)
+        r_sol = is_verified_solved(r)
+        if s_sol and not r_sol:
+            proofs_only_ours += 1
+        elif r_sol and not s_sol:
+            proofs_only_rival += 1
+
+        s_has_gap = (not s_sol) and s.gap_pct is not None and math.isfinite(s.gap_pct)
+        r_has_gap = (not r_sol) and r.gap_pct is not None and math.isfinite(r.gap_pct)
+        if not s_sol and not s_has_gap:
+            missing_gap_ours += 1
+        if not r_sol and not r_has_gap:
+            missing_gap_rival += 1
+        if s_has_gap and r_has_gap:
+            assert s.gap_pct is not None and r.gap_pct is not None
+            common_gaps_ours.append(s.gap_pct)
+            common_gaps_rival.append(r.gap_pct)
+
+    return {
+        "rival": rival,
+        "valid_pairs": valid_pairs,
+        "excluded_failures": excluded,
+        "both_covered": both_cov,
+        "only_ours": only_ours,
+        "only_ours_primal": only_ours_primal,
+        "only_ours_proof_no_primal": only_ours_proof_no_primal,
+        "only_rival": only_rival,
+        "only_rival_primal": only_rival_primal,
+        "only_rival_proof_no_primal": only_rival_proof_no_primal,
+        "neither": neither,
+        "proofs_only_ours": proofs_only_ours,
+        "proofs_only_rival": proofs_only_rival,
+        "common_unsolved_finite_gaps": len(common_gaps_ours),
+        "common_mean_gap_ours_pct": (
+            round(statistics.mean(common_gaps_ours), 2) if common_gaps_ours else None
+        ),
+        "common_mean_gap_rival_pct": (
+            round(statistics.mean(common_gaps_rival), 2) if common_gaps_rival else None
+        ),
+        "missing_gap_ours": missing_gap_ours,
+        "missing_gap_rival": missing_gap_rival,
+    }
 
 
 def effective_gap_pct(r: bench.RunResult) -> float:
@@ -120,10 +267,13 @@ def compute_scorecard(results: list[bench.RunResult], time_limit: float) -> dict
             "solved_pct": round(100.0 * solved / n, 2) if n else 0.0,
             "failures": failures,
             "sgm_time_s": round(sgm, 4),
+            "unsolved_gap_n": len(unsolved_gaps),
             "mean_unsolved_gap_pct": round(statistics.mean(unsolved_gaps), 3) if unsolved_gaps else None,
             "median_unsolved_gap_pct": round(statistics.median(unsolved_gaps), 3) if unsolved_gaps else None,
             "mean_pdi": round(statistics.mean(pdis), 4) if pdis else None,
             "feasible_found": feas_found,
+            "checked_incumbents": sum(1 for r in rows if has_checked_incumbent(r)),
+            "proofs_without_primal": sum(1 for r in rows if is_proof_without_primal(r)),
             "median_presolve_s": round(statistics.median(pre_times), 4) if pre_times else None,
             "total_presolve_s": round(sum(pre_times), 3) if pre_times else None,
             "total_nodes": sum(node_vals) if node_vals else None,
@@ -428,13 +578,16 @@ def format_report(
         by_inst[r.instance][r.solver] = r
 
     scorecard = compute_scorecard(results, time_limit)
+    integrity_warnings = validate_unique_balanced_pairs(results)
 
     lines.append(f"## E2E Diagnostic Report: `{label}` (time_limit={time_limit:.1f}s, instances={len(by_inst)})")
+    for w in integrity_warnings:
+        lines.append(f"- WARNING: {w}")
     lines.append("")
     lines.append("### 1. Summary Scorecard")
     lines.append(
-        "| Solver | Solved | Failures | SGM Time (10s) | Mean Unsolved Gap | Median Unsolved Gap | "
-        "Mean PDI | Feasible Found | Med / Total Presolve | Total Nodes | Total LP Iters | Mean LP It/s |"
+        "| Solver | Solved | Failures | SGM Time (10s) | Mean Unsolved Gap (n) | Median Unsolved Gap | "
+        "Mean PDI | Feasible / Proven | Med / Total Presolve | Total Nodes | Total LP Iters | Mean LP It/s |"
     )
     lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for sname in solvers:
@@ -444,22 +597,67 @@ def format_report(
             if sc["median_presolve_s"] is not None and sc["total_presolve_s"] is not None
             else "—"
         )
+        mean_gap_str = (
+            f"{sc['mean_unsolved_gap_pct']:.2f}% (n={sc['unsolved_gap_n']})"
+            if sc["mean_unsolved_gap_pct"] is not None
+            else "—"
+        )
         lines.append(
             f"| `{sname}` | {sc['solved']}/{sc['instances']} ({sc['solved_pct']:.1f}%) | "
             f"{sc['failures']} | {sc['sgm_time_s']:.3f}s | "
-            f"{_fmt_opt(sc['mean_unsolved_gap_pct'], '.2f', '%')} | "
+            f"{mean_gap_str} | "
             f"{_fmt_opt(sc['median_unsolved_gap_pct'], '.2f', '%')} | "
             f"{_fmt_opt(sc['mean_pdi'], '.3f')} | "
-            f"{sc['feasible_found']}/{sc['instances']} | "
+            f"{sc['feasible_found']}/{sc['instances']} ({sc['checked_incumbents']}p+{sc['proofs_without_primal']}inf) | "
             f"{pre_str} | "
             f"{_fmt_opt(sc['total_nodes'], ',d')} | "
             f"{_fmt_opt(sc['total_lp_iters'], ',d')} | "
             f"{_fmt_opt(sc['mean_lp_iters_per_s'], ',.0f')} |"
         )
 
+    # 1B. Paired Coverage & Common-Subset Unsolved Gap (valid pairs only)
+    paired_all: dict[str, dict] = {}
+    rivals = [s for s in ("highs", "scip", "cbc") if s in solvers]
+    if "solver" in solvers and rivals:
+        lines.append("")
+        lines.append("### 1B. Paired Coverage & Common-Subset Gap (`solver` vs Rivals, valid pairs only)")
+        lines.append(
+            "| Matchup | Valid Pairs | Both | Only Ours (p+inf) | Only Rival (p+inf) | Neither | "
+            "Proofs Only Ours / Rival | Common Unsolved Gap (ours vs rival, n) | Missing Gaps (ours / rival) |"
+        )
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for rival in rivals:
+            pc = compute_paired_coverage(by_inst, "solver", rival)
+            paired_all[f"solver_vs_{rival}"] = pc
+            if pc["common_unsolved_finite_gaps"] > 0:
+                cg_str = (
+                    f"{pc['common_mean_gap_ours_pct']:.2f}% vs "
+                    f"{pc['common_mean_gap_rival_pct']:.2f}% (n={pc['common_unsolved_finite_gaps']})"
+                )
+            else:
+                cg_str = "— (n=0)"
+            lines.append(
+                f"| `solver` vs `{rival}` | {pc['valid_pairs']} | {pc['both_covered']} | "
+                f"{pc['only_ours']} ({pc['only_ours_primal']}p+{pc['only_ours_proof_no_primal']}inf) | "
+                f"{pc['only_rival']} ({pc['only_rival_primal']}p+{pc['only_rival_proof_no_primal']}inf) | "
+                f"{pc['neither']} | {pc['proofs_only_ours']} / {pc['proofs_only_rival']} | "
+                f"{cg_str} | {pc['missing_gap_ours']} / {pc['missing_gap_rival']} |"
+            )
+        excluded_notes: list[str] = []
+        for rival in rivals:
+            for ex in paired_all[f"solver_vs_{rival}"]["excluded_failures"]:
+                who = (
+                    "both"
+                    if ex["ours_failed"] and ex["rival_failed"]
+                    else ("solver" if ex["ours_failed"] else rival)
+                )
+                excluded_notes.append(f"`{ex['instance']}` vs `{rival}` ({who} failed)")
+        if excluded_notes:
+            lines.append("")
+            lines.append("Excluded failed pairs: " + ", ".join(excluded_notes) + ".")
+
     # 2. Head-to-head win/tie/loss matrix
     h2h_all: dict[str, dict] = {}
-    rivals = [s for s in ("highs", "scip", "cbc") if s in solvers]
     if "solver" in solvers and rivals:
         lines.append("")
         lines.append("### 2. Head-to-Head Matrix (`solver` vs Rivals: Win / Tie / Loss)")
@@ -520,7 +718,9 @@ def format_report(
         "label": label,
         "time_limit_s": time_limit,
         "instances": len(by_inst),
+        "integrity_warnings": integrity_warnings,
         "scorecard": scorecard,
+        "paired_coverage": paired_all,
         "head_to_head": h2h_all,
         "bottleneck_pareto": pareto_counts,
     }
