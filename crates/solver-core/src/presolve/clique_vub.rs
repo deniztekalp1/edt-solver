@@ -6,6 +6,7 @@ use crate::presolve::cliques::{
     CliqueTable, is_unfixed_bin01, lit_is_neg, lit_neg, lit_pos, lit_var, lits_conflict,
 };
 use crate::presolve::state::PresolveState;
+use crate::presolve::{LinearSub, PostsolveOp};
 
 const MAX_VUB_MERGE_LEN: usize = 256;
 
@@ -272,4 +273,79 @@ fn commit_vub_merge(st: &mut PresolveState<'_>, group: &[VubRow], picked: &[usiz
             st.stats.rows_removed += 1;
         }
     }
+}
+
+/// If `l1 => l2` (`l1` conflicts with `l2^1`) AND `l2 => l1` (`l1^1` conflicts with `l2`),
+/// then `l1 == l2` globally; substitutes `x_j2 = offset + slope * x_j1` with zero fill-in.
+pub(super) fn substitute_clique_equivalences(
+    st: &mut PresolveState<'_>,
+    table: &CliqueTable,
+    budget: Budget,
+) -> bool {
+    let n = st.num_vars();
+    let mut equivs: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for j1 in 0..n {
+        if !is_unfixed_bin01(st, j1) {
+            continue;
+        }
+        let l1 = lit_pos(j1);
+        for &u in &table.adj[l1] {
+            let l2 = u ^ 1;
+            let j2 = lit_var(l2);
+            if j2 <= j1 || !is_unfixed_bin01(st, j2) {
+                continue;
+            }
+            if lits_conflict(l1 ^ 1, l2, table) {
+                let (offset, slope) = if lit_is_neg(l2) {
+                    (1.0, -1.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                equivs.push((j2, j1, offset, slope));
+            }
+        }
+    }
+    if equivs.is_empty() {
+        return false;
+    }
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+        return false;
+    };
+    let mut changed = false;
+    for (elim, target, offset, slope) in equivs {
+        if budget.is_time_exceeded() {
+            break;
+        }
+        if st.substituted[elim]
+            || st.substituted[target]
+            || st.is_fixed(elim)
+            || st.is_fixed(target)
+        {
+            continue;
+        }
+        let obj_e = st.work_obj[elim];
+        if obj_e != 0.0 {
+            st.obj_offset += obj_e * offset;
+            st.work_obj[target] += obj_e * slope;
+            st.work_obj[elim] = 0.0;
+        }
+        st.substituted[elim] = true;
+        st.stats.vars_substituted += 1;
+        let terms = vec![(target, slope)];
+        st.substitute_col_in_rows(
+            usize::MAX,
+            elim,
+            offset,
+            &terms,
+            &mut col_rows,
+            Some(("presolve_clique_eq_le", "presolve_clique_eq_ge")),
+        );
+        st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
+            elim_orig: elim,
+            offset,
+            terms,
+        }));
+        changed = true;
+    }
+    changed
 }

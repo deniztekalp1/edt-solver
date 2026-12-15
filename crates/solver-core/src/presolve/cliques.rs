@@ -7,7 +7,9 @@
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::BOUND_TOL;
-use crate::presolve::clique_vub::aggregate_vub_rows_over_cliques;
+use crate::presolve::clique_vub::{
+    aggregate_vub_rows_over_cliques, substitute_clique_equivalences,
+};
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::problem::VarType;
 
@@ -57,7 +59,7 @@ struct CliqueRow {
 pub(super) struct CliqueTable {
     cliques: Vec<CliqueRow>,
     pub(super) lit_to_cliques: Vec<Vec<usize>>,
-    adj: Vec<Vec<usize>>,
+    pub(super) adj: Vec<Vec<usize>>,
 }
 
 /// Pass Q (primal-exact): Builds a binary clique table, fixes contradictions, merges/subsumes
@@ -76,11 +78,19 @@ pub(super) fn run_clique_presolve(st: &mut PresolveState<'_>, budget: Budget) ->
         return PassResult::Unchanged;
     }
 
-    let mut changed = match fix_clique_contradictions(st, &table.adj) {
+    let mut changed = match fix_clique_contradictions(st, &table) {
         PassResult::Infeasible => return PassResult::Infeasible,
         PassResult::Changed => true,
         PassResult::Unchanged => false,
     };
+
+    if !budget.is_time_exceeded() && substitute_clique_equivalences(st, &table, budget) {
+        changed = true;
+    }
+
+    if changed {
+        return PassResult::Changed;
+    }
 
     if !budget.is_time_exceeded() && subsume_clique_rows(st, &table, budget) {
         changed = true;
@@ -266,22 +276,55 @@ fn clique_sig(lits: &[usize]) -> u64 {
     s
 }
 
-/// If literal `l` conflicts with both `x_k` and `1 - x_k`, then `l` must be `0`.
-fn fix_clique_contradictions(st: &mut PresolveState<'_>, adj: &[Vec<usize>]) -> PassResult {
+/// If literal `l` conflicts with both `x_k` and `1 - x_k`, OR if two distinct literals
+/// implied by `l = 1` (`u1^1`, `u2^1` for `u1, u2 in adj[l]`) conflict with each other
+/// (either via a shared clique or a pairwise conflict), then `l` must be `0`.
+fn fix_clique_contradictions(st: &mut PresolveState<'_>, table: &CliqueTable) -> PassResult {
+    let mut clique_stamp = vec![0u32; table.cliques.len()];
+    let mut stamp = 0u32;
     let mut changed = false;
-    for (lit, nbrs) in adj.iter().enumerate() {
+
+    for (lit, nbrs) in table.adj.iter().enumerate() {
         if nbrs.len() < 2 {
             continue;
         }
         let col = lit_var(lit);
-        if st.is_fixed(col) {
+        if st.is_fixed(col) || st.substituted[col] {
             continue;
         }
-        let has_contra = nbrs.windows(2).any(|w| (w[0] ^ 1) == w[1]);
-        if !has_contra {
+        let mut contra = nbrs.windows(2).any(|w| (w[0] ^ 1) == w[1]);
+        if !contra && !table.cliques.is_empty() {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                clique_stamp.fill(0);
+                stamp = 1;
+            }
+            'clq_chk: for &u in nbrs {
+                let v = u ^ 1;
+                for &cid in &table.lit_to_cliques[v] {
+                    if clique_stamp[cid] == stamp {
+                        contra = true;
+                        break 'clq_chk;
+                    }
+                    clique_stamp[cid] = stamp;
+                }
+            }
+        }
+        if !contra && nbrs.len() <= 16 {
+            'pair_chk: for p in 0..nbrs.len() {
+                let v1 = nbrs[p] ^ 1;
+                for &u2 in &nbrs[(p + 1)..] {
+                    let v2 = u2 ^ 1;
+                    if table.adj[v1].binary_search(&v2).is_ok() {
+                        contra = true;
+                        break 'pair_chk;
+                    }
+                }
+            }
+        }
+        if !contra {
             continue;
         }
-        // `lit` must be 0.
         let (nl, nu) = if lit_is_neg(lit) {
             (1.0, st.ub[col])
         } else {
@@ -638,5 +681,42 @@ mod tests {
         assert_eq!(pre.reduced.rows.len(), 0);
         assert!((pre.orig_lb[0] - 0.0).abs() < 1e-9);
         assert!((pre.orig_ub[0] - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clique_implication_contradiction_fixes_impossible_binary() {
+        // ex9 pattern: x0 <= y0, x0 <= y1, and y0 + y1 <= 1 => x0 MUST be 0!
+        let bin = |name: &str, obj: f64| Variable {
+            name: name.into(),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+        let le = |name: &str, rhs: f64, cols: Vec<u32>, vals: Vec<f64>| ConstraintRow {
+            name: name.into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs,
+            cols: cols.into_iter().map(ColIdx).collect(),
+            vals,
+        };
+        let prob = MipProblem::new(
+            "clq_impl_contra".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin("x0", -10.0), bin("y0", 1.0), bin("y1", 1.0)],
+            vec![
+                le("i0", 0.0, vec![0, 1], vec![1.0, -1.0]),
+                le("i1", 0.0, vec![0, 2], vec![1.0, -1.0]),
+                le("clq", 1.0, vec![1, 2], vec![1.0, 1.0]),
+            ],
+        );
+        let dbg = DebugSolution::new(vec![0.0, 0.0, 0.0], 1e-6);
+        let pre = presolve_mip(&prob, Some(&dbg));
+        assert_eq!(pre.map.fixed_values[0], Some(0.0));
+        let out = solve_mip(&prob, &SolveConfig::default());
+        assert!((out.stats.primal_bound.unwrap_or(f64::NAN) - 0.0).abs() < 1e-9);
     }
 }
