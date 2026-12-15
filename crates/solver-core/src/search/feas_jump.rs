@@ -37,24 +37,71 @@ pub struct FeasJumpConfig {
     pub best_min_obj: Option<f64>,
 }
 
+/// Borrowed problem, local bounds, and warm-start inputs for [`try_feasibility_jump_with_bounds`].
+#[derive(Debug, Clone, Copy)]
+pub struct FeasJumpInput<'a> {
+    pub orig_problem: &'a MipProblem,
+    pub reduced: &'a MipProblem,
+    pub map: &'a PresolveMap,
+    pub lp: &'a LpProblem,
+    pub cur_lb: &'a [f64],
+    pub cur_ub: &'a [f64],
+    pub lp_seed: Option<&'a [f64]>,
+    pub cfg: FeasJumpConfig,
+}
+
 /// Runs LP-free Feasibility Jump on `reduced`/`lp`, optionally seeded from `lp_seed`
 /// (e.g., the root LP relaxation) and optionally polishing continuous variables via `lp_solver`.
 ///
 /// Returns `Some((orig_obj, orig_solution))` for the best verified feasible solution found.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn try_feasibility_jump(
     orig_problem: &MipProblem,
     reduced: &MipProblem,
     map: &PresolveMap,
     lp: &LpProblem,
     lp_seed: Option<&[f64]>,
-    mut lp_solver: Option<&mut DualSimplexSolver>,
+    lp_solver: Option<&mut DualSimplexSolver>,
     cfg: FeasJumpConfig,
     lp_iters: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    let n = lp.num_cols;
-    let m = lp.num_rows;
-    if n == 0 || m == 0 || cfg.budget.is_time_exceeded() {
+    let input = FeasJumpInput {
+        orig_problem,
+        reduced,
+        map,
+        lp,
+        cur_lb: &lp.col_lb,
+        cur_ub: &lp.col_ub,
+        lp_seed,
+        cfg,
+    };
+    try_feasibility_jump_with_bounds(&input, lp_solver, lp_iters)
+}
+
+/// Runs LP-free Feasibility Jump under local bounds `[input.cur_lb, input.cur_ub]` with optional
+/// warm-start primal vector `input.lp_seed` and optional LP continuous-variable repair.
+///
+/// Returns `Some((orig_obj, orig_solution))` for the best verified feasible solution found.
+#[allow(clippy::too_many_lines)]
+pub fn try_feasibility_jump_with_bounds(
+    input: &FeasJumpInput<'_>,
+    mut lp_solver: Option<&mut DualSimplexSolver>,
+    lp_iters: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    let (orig_problem, reduced, map, lp, cfg) = (
+        input.orig_problem,
+        input.reduced,
+        input.map,
+        input.lp,
+        input.cfg,
+    );
+    let (n, m) = (lp.num_cols, lp.num_rows);
+    if n == 0
+        || m == 0
+        || input.cur_lb.len() != n
+        || input.cur_ub.len() != n
+        || cfg.budget.is_time_exceeded()
+    {
         return None;
     }
 
@@ -66,23 +113,23 @@ pub fn try_feasibility_jump(
     let has_continuous = is_int.iter().any(|&b| !b);
 
     // Precompute row scales so badly scaled constraints do not distort Lagrangian weights.
-    let mut row_scale = vec![1.0_f64; m];
-    for (r, slot) in row_scale.iter_mut().enumerate() {
-        let mut mx = 0.0_f64;
-        for &v in &lp.row_vals[lp.row_starts[r]..lp.row_starts[r + 1]] {
-            mx = mx.max(v.abs());
-        }
-        if mx > 1.0 {
-            *slot = mx;
-        }
-    }
-    let max_abs_obj = lp
-        .obj
-        .iter()
-        .fold(0.0_f64, |acc, &c| acc.max(c.abs()))
-        .max(1.0);
+    let row_scale: Vec<f64> = (0..m)
+        .map(|r| {
+            lp.row_vals[lp.row_starts[r]..lp.row_starts[r + 1]]
+                .iter()
+                .fold(1.0_f64, |acc, &v| acc.max(v.abs()))
+        })
+        .collect();
+    let max_abs_obj = lp.obj.iter().fold(1.0_f64, |acc, &c| acc.max(c.abs()));
 
-    let mut state = FjState::new(lp, &is_int, &row_scale, max_abs_obj, cfg.seed);
+    let mut state = FjState::new(
+        lp,
+        input.cur_lb,
+        input.cur_ub,
+        &row_scale,
+        max_abs_obj,
+        cfg.seed,
+    );
 
     let mut best_orig_sol: Option<Vec<f64>> = None;
     let mut best_orig_obj: Option<f64> = None;
@@ -102,7 +149,7 @@ pub fn try_feasibility_jump(
             break;
         }
 
-        state.reset_start(lp, &is_int, lp_seed, restart);
+        state.reset_start(lp, &is_int, input.lp_seed, restart);
         let restart_budget = if restart == 0 {
             (cfg.max_work_ops * 2) / 3
         } else {
@@ -132,7 +179,6 @@ pub fn try_feasibility_jump(
             }
 
             if state.viol_rows.is_empty() {
-                // Feasible in reduced space! Polish greedily, unmap, and verify on original problem.
                 state.greedy_objective_polish(
                     lp,
                     &is_int,
@@ -141,19 +187,8 @@ pub fn try_feasibility_jump(
                     cfg.budget,
                 );
                 work_ops += (lp.row_vals.len() as u64).max(1);
-                if cfg.budget.is_time_exceeded() {
-                    // Still verify once before exiting so we never discard a feasible solution.
-                    if let Some((orig_obj, min_obj, orig_sol)) =
-                        verify_and_eval(orig_problem, reduced, map, lp, &state.x, best_min_obj)
-                    {
-                        best_min_obj = Some(min_obj);
-                        best_orig_obj = Some(orig_obj);
-                        best_orig_sol = Some(orig_sol);
-                    }
-                    break;
-                }
                 let improved_inc = if let Some((orig_obj, min_obj, orig_sol)) =
-                    verify_and_eval(orig_problem, reduced, map, lp, &state.x, best_min_obj)
+                    verify_and_eval(orig_problem, reduced, map, &state.x, best_min_obj)
                 {
                     best_min_obj = Some(min_obj);
                     best_orig_obj = Some(orig_obj);
@@ -164,7 +199,9 @@ pub fn try_feasibility_jump(
                 } else {
                     false
                 };
-
+                if cfg.budget.is_time_exceeded() {
+                    break;
+                }
                 if !improved_inc && obj_cutoff.is_some() {
                     obj_weight = (obj_weight * 1.5).clamp(1e-6, 1e4 / max_abs_obj);
                 }
@@ -174,20 +211,12 @@ pub fn try_feasibility_jump(
                 continue;
             }
 
-            // Collect candidate variables from up to MAX_SCAN_ROWS violated rows.
             state.collect_candidates(lp, &mut work_ops);
-
-            // Evaluate exact optimal single-variable jump for each candidate, including the exact
-            // piecewise-linear virtual objective cutoff `sum c_j x_j <= obj_cutoff` whenever set.
             let eff_obj_cut = if obj_weight > 0.0 { obj_cutoff } else { None };
-
-            let mut best_move: Option<(usize, f64, f64, f64)> = None; // (j, new_val, score, obj_imp)
+            let mut best_move: Option<(usize, f64, f64, f64)> = None;
             for idx in 0..state.cand_vars.len() {
                 let j = state.cand_vars[idx];
-                if lp.col_lb[j].is_finite()
-                    && lp.col_ub[j].is_finite()
-                    && (lp.col_ub[j] - lp.col_lb[j]).abs() <= BOUND_TOL
-                {
+                if state.is_fixed(j) {
                     continue;
                 }
                 let (cand_val, score, obj_imp) = state.best_jump_for_var(
@@ -199,15 +228,12 @@ pub fn try_feasibility_jump(
                     &mut work_ops,
                 );
                 if score > 1e-9 && (cand_val - state.x[j]).abs() > 1e-12 {
-                    let better = match best_move {
-                        None => true,
-                        Some((bj, _, bs, bo)) => {
-                            score > bs * (1.0 + 1e-9)
-                                || ((score - bs).abs() <= 1e-9 * bs.max(1.0)
-                                    && (obj_imp > bo + 1e-9
-                                        || ((obj_imp - bo).abs() <= 1e-9 && j < bj)))
-                        }
-                    };
+                    let better = best_move.is_none_or(|(bj, _, bs, bo)| {
+                        score > bs * (1.0 + 1e-9)
+                            || ((score - bs).abs() <= 1e-9 * bs.max(1.0)
+                                && (obj_imp > bo + 1e-9
+                                    || ((obj_imp - bo).abs() <= 1e-9 && j < bj)))
+                    });
                     if better {
                         best_move = Some((j, cand_val, score, obj_imp));
                     }
@@ -220,14 +246,12 @@ pub fn try_feasibility_jump(
                 continue;
             }
 
-            // Local minimum: increment Lagrangian weights on all currently violated rows.
             work_ops += (state.viol_rows.len() as u64).max(1);
             state.bump_violated_weights();
             if eff_obj_cut.is_some_and(|cut| state.cur_min_obj > cut) {
                 obj_weight = (obj_weight * 1.15).min(1e4 / max_abs_obj);
             }
 
-            // Take a tabu-guarded escape move on one violated row.
             if let Some((j, new_val)) =
                 state.select_escape_move(lp, &is_int, step, &last_moved, &mut work_ops)
             {
@@ -252,15 +276,11 @@ pub fn try_feasibility_jump(
             };
             if let Some(px) = probe_x
                 && let Some((orig_obj, min_obj, orig_sol)) = try_lp_continuous_repair(
-                    orig_problem,
-                    reduced,
-                    map,
-                    lp,
+                    input,
                     solver,
                     px,
                     &is_int,
                     best_min_obj,
-                    cfg.budget,
                     cfg.seed.wrapping_add(restart as u64 + 77),
                     lp_iters,
                 )
@@ -278,7 +298,9 @@ pub fn try_feasibility_jump(
     }
 }
 
-struct FjState {
+struct FjState<'a> {
+    col_lb: &'a [f64],
+    col_ub: &'a [f64],
     x: Vec<f64>,
     act: Vec<f64>,
     cur_min_obj: f64,
@@ -286,7 +308,8 @@ struct FjState {
     row_scale: Vec<f64>,
     max_weight: f64,
     viol_rows: Vec<usize>,
-    in_viol: Vec<bool>,
+    viol_pos: Vec<usize>,
+    best_viol_rows: usize,
     cand_vars: Vec<usize>,
     cand_mark: Vec<u32>,
     cand_stamp: u32,
@@ -295,10 +318,11 @@ struct FjState {
     max_abs_obj: f64,
 }
 
-impl FjState {
+impl<'a> FjState<'a> {
     fn new(
         lp: &LpProblem,
-        _is_int: &[bool],
+        col_lb: &'a [f64],
+        col_ub: &'a [f64],
         row_scale: &[f64],
         max_abs_obj: f64,
         seed: u64,
@@ -307,6 +331,8 @@ impl FjState {
         let m = lp.num_rows;
         let row_w: Vec<f64> = row_scale.iter().map(|&s| 1.0 / s).collect();
         Self {
+            col_lb,
+            col_ub,
             x: vec![0.0; n],
             act: vec![0.0; m],
             cur_min_obj: lp.min_obj_offset,
@@ -314,7 +340,8 @@ impl FjState {
             row_scale: row_scale.to_vec(),
             max_weight: 1.0,
             viol_rows: Vec::new(),
-            in_viol: vec![false; m],
+            viol_pos: vec![usize::MAX; m],
+            best_viol_rows: usize::MAX,
             cand_vars: Vec::with_capacity(MAX_CAND_VARS),
             cand_mark: vec![0u32; n],
             cand_stamp: 1,
@@ -322,6 +349,13 @@ impl FjState {
             rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             max_abs_obj,
         }
+    }
+
+    #[inline]
+    fn is_fixed(&self, j: usize) -> bool {
+        let lb = self.col_lb[j];
+        let ub = self.col_ub[j];
+        lb.is_finite() && ub.is_finite() && (ub - lb).abs() <= BOUND_TOL
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -348,40 +382,26 @@ impl FjState {
         self.max_weight = 1.0;
 
         for j in 0..n {
-            let lb = lp.col_lb[j];
-            let ub = lp.col_ub[j];
+            let lb = self.col_lb[j];
+            let ub = self.col_ub[j];
             let raw = if restart == 0
                 && let Some(seed_x) = lp_seed
             {
                 seed_x[j]
-            } else if restart == 0 {
-                // Cost-directed feasible bound start.
-                if lp.obj[j] > 1e-12 && lb.is_finite() {
-                    lb
-                } else if lp.obj[j] < -1e-12 && ub.is_finite() {
-                    ub
-                } else if lb <= 0.0 && ub >= 0.0 {
-                    0.0
-                } else if lb.is_finite() {
-                    lb
-                } else if ub.is_finite() {
-                    ub
-                } else {
-                    0.0
-                }
+            } else if restart == 0 && lp.obj[j] > 1e-12 && lb.is_finite() {
+                lb
+            } else if restart == 0 && lp.obj[j] < -1e-12 && ub.is_finite() {
+                ub
+            } else if lb <= 0.0 && ub >= 0.0 {
+                0.0
+            } else if restart > 0 && lb.is_finite() && ub.is_finite() {
+                f64::midpoint(lb, ub)
+            } else if lb.is_finite() {
+                lb
+            } else if ub.is_finite() {
+                ub
             } else {
-                // Second restart: neutral 0 / nearest bound / opposite binary bias.
-                if lb <= 0.0 && ub >= 0.0 {
-                    0.0
-                } else if lb.is_finite() && ub.is_finite() {
-                    f64::midpoint(lb, ub)
-                } else if lb.is_finite() {
-                    lb
-                } else if ub.is_finite() {
-                    ub
-                } else {
-                    0.0
-                }
+                0.0
             };
             let mut v = clamp_to_bounds(raw, lb, ub);
             if is_int[j] {
@@ -404,13 +424,14 @@ impl FjState {
             }
         }
         self.viol_rows.clear();
-        self.in_viol.fill(false);
+        self.viol_pos.fill(usize::MAX);
         for r in 0..m {
             if row_violation(self.act[r], lp.row_lhs[r], lp.row_rhs[r]) > 0.0 {
-                self.in_viol[r] = true;
+                self.viol_pos[r] = self.viol_rows.len();
                 self.viol_rows.push(r);
             }
         }
+        self.best_viol_rows = self.best_viol_rows.min(self.viol_rows.len());
     }
 
     fn avg_weight(&self) -> f64 {
@@ -450,7 +471,7 @@ impl FjState {
             if rlen <= MAX_ROW_SAMPLE {
                 *work_ops += rlen as u64;
                 for &c in &lp.row_cols[start..end] {
-                    if self.cand_mark[c] != stamp {
+                    if self.cand_mark[c] != stamp && !self.is_fixed(c) {
                         self.cand_mark[c] = stamp;
                         self.cand_vars.push(c);
                         if self.cand_vars.len() >= MAX_CAND_VARS {
@@ -463,7 +484,7 @@ impl FjState {
                 for _ in 0..MAX_ROW_SAMPLE {
                     let pos = start + ((self.next_u64() as usize) % rlen);
                     let c = lp.row_cols[pos];
-                    if self.cand_mark[c] != stamp {
+                    if self.cand_mark[c] != stamp && !self.is_fixed(c) {
                         self.cand_mark[c] = stamp;
                         self.cand_vars.push(c);
                         if self.cand_vars.len() >= MAX_CAND_VARS {
@@ -488,8 +509,8 @@ impl FjState {
         obj_w: f64,
         work_ops: &mut u64,
     ) -> (f64, f64, f64) {
-        let lb = lp.col_lb[j];
-        let ub = lp.col_ub[j];
+        let lb = self.col_lb[j];
+        let ub = self.col_ub[j];
         let cur_x = self.x[j];
         let c_j = lp.obj[j];
         let start = lp.col_starts[j];
@@ -552,33 +573,18 @@ impl FjState {
             let lhs = lp.row_lhs[r];
             let rhs = lp.row_rhs[r];
 
-            if a > 0.0 {
-                if lhs.is_finite() {
-                    let bp = (lhs - base) / a;
-                    if bp.is_finite() {
-                        init_slope -= w_a;
-                        self.bp_buf.push((bp, w_a));
-                    }
+            let (lo_b, hi_b) = if a > 0.0 { (lhs, rhs) } else { (rhs, lhs) };
+            if lo_b.is_finite() {
+                let bp = (lo_b - base) / a;
+                if bp.is_finite() {
+                    init_slope -= w_a;
+                    self.bp_buf.push((bp, w_a));
                 }
-                if rhs.is_finite() {
-                    let bp = (rhs - base) / a;
-                    if bp.is_finite() {
-                        self.bp_buf.push((bp, w_a));
-                    }
-                }
-            } else {
-                if rhs.is_finite() {
-                    let bp = (rhs - base) / a;
-                    if bp.is_finite() {
-                        init_slope -= w_a;
-                        self.bp_buf.push((bp, w_a));
-                    }
-                }
-                if lhs.is_finite() {
-                    let bp = (lhs - base) / a;
-                    if bp.is_finite() {
-                        self.bp_buf.push((bp, w_a));
-                    }
+            }
+            if hi_b.is_finite() {
+                let bp = (hi_b - base) / a;
+                if bp.is_finite() {
+                    self.bp_buf.push((bp, w_a));
                 }
             }
         }
@@ -665,16 +671,21 @@ impl FjState {
             let new_act = self.act[r] + lp.col_vals[pos] * delta;
             self.act[r] = new_act;
             let is_v = row_violation(new_act, lp.row_lhs[r], lp.row_rhs[r]) > 0.0;
-            if is_v && !self.in_viol[r] {
-                self.in_viol[r] = true;
+            let cur_pos = self.viol_pos[r];
+            if is_v && cur_pos == usize::MAX {
+                self.viol_pos[r] = self.viol_rows.len();
                 self.viol_rows.push(r);
-            } else if !is_v && self.in_viol[r] {
-                self.in_viol[r] = false;
-                if let Some(p) = self.viol_rows.iter().position(|&rr| rr == r) {
-                    self.viol_rows.swap_remove(p);
+            } else if !is_v && cur_pos != usize::MAX {
+                if let Some(moved_r) = self.viol_rows.pop()
+                    && cur_pos < self.viol_rows.len()
+                {
+                    self.viol_rows[cur_pos] = moved_r;
+                    self.viol_pos[moved_r] = cur_pos;
                 }
+                self.viol_pos[r] = usize::MAX;
             }
         }
+        self.best_viol_rows = self.best_viol_rows.min(self.viol_rows.len());
     }
 
     fn bump_violated_weights(&mut self) {
@@ -701,66 +712,73 @@ impl FjState {
         last_moved: &[u64],
         work_ops: &mut u64,
     ) -> Option<(usize, f64)> {
-        if self.viol_rows.is_empty() {
+        let num_viol = self.viol_rows.len();
+        if num_viol == 0 {
             return None;
         }
-        let r_idx = (self.next_u64() as usize) % self.viol_rows.len();
-        let r = self.viol_rows[r_idx];
-        let start = lp.row_starts[r];
-        let end = lp.row_starts[r + 1];
-        let rlen = end - start;
-        if rlen == 0 {
-            return None;
-        }
+        let max_tries = num_viol.min(8);
+        let start_r_idx = (self.next_u64() as usize) % num_viol;
+        for attempt in 0..max_tries {
+            let r = self.viol_rows[(start_r_idx + attempt) % num_viol];
+            let start = lp.row_starts[r];
+            let end = lp.row_starts[r + 1];
+            let rlen = end - start;
+            if rlen == 0 {
+                continue;
+            }
 
-        let need_increase = lp.row_lhs[r].is_finite() && self.act[r] < lp.row_lhs[r] - FEAS_TOL;
-        let target_bound = if need_increase {
-            lp.row_lhs[r]
-        } else {
-            lp.row_rhs[r]
-        };
-        let gap = target_bound - self.act[r];
-
-        let mut best: Option<(u8, u64, usize, f64)> = None; // (tabu_pen, last_step, j, new_val)
-        let checks = rlen.min(MAX_ROW_SAMPLE);
-        *work_ops += checks as u64;
-
-        for k in 0..checks {
-            let pos = if rlen <= MAX_ROW_SAMPLE {
-                start + k
+            let need_increase = lp.row_lhs[r].is_finite() && self.act[r] < lp.row_lhs[r] - FEAS_TOL;
+            let target_bound = if need_increase {
+                lp.row_lhs[r]
             } else {
-                start + ((self.next_u64() as usize) % rlen)
+                lp.row_rhs[r]
             };
-            let j = lp.row_cols[pos];
-            let a = lp.row_vals[pos];
-            if a.abs() <= 1e-12 {
-                continue;
-            }
-            let lb = lp.col_lb[j];
-            let ub = lp.col_ub[j];
-            let raw_target = self.x[j] + gap / a;
-            let mut new_val = clamp_to_bounds(raw_target, lb, ub);
-            if is_int[j] {
-                new_val = if raw_target > self.x[j] {
-                    clamp_to_bounds(raw_target.ceil(), lb, ub)
+            let gap = target_bound - self.act[r];
+
+            let mut best: Option<(u8, u64, usize, f64)> = None;
+            let checks = rlen.min(MAX_ROW_SAMPLE);
+            *work_ops += checks as u64;
+
+            for k in 0..checks {
+                let pos = if rlen <= MAX_ROW_SAMPLE {
+                    start + k
                 } else {
-                    clamp_to_bounds(raw_target.floor(), lb, ub)
+                    start + ((self.next_u64() as usize) % rlen)
                 };
+                let j = lp.row_cols[pos];
+                let a = lp.row_vals[pos];
+                if a.abs() <= 1e-12 || self.is_fixed(j) {
+                    continue;
+                }
+                let lb = self.col_lb[j];
+                let ub = self.col_ub[j];
+                let raw_target = self.x[j] + gap / a;
+                let mut new_val = clamp_to_bounds(raw_target, lb, ub);
+                if is_int[j] {
+                    new_val = if raw_target > self.x[j] {
+                        clamp_to_bounds(raw_target.ceil(), lb, ub)
+                    } else {
+                        clamp_to_bounds(raw_target.floor(), lb, ub)
+                    };
+                }
+                if (new_val - self.x[j]).abs() <= 1e-12 {
+                    continue;
+                }
+                let tabu_pen = u8::from(step.saturating_sub(last_moved[j]) <= 3);
+                let better = match best {
+                    None => true,
+                    Some((bt, bl, _, _)) => tabu_pen < bt || (tabu_pen == bt && last_moved[j] < bl),
+                };
+                if better {
+                    best = Some((tabu_pen, last_moved[j], j, new_val));
+                }
             }
-            if (new_val - self.x[j]).abs() <= 1e-12 {
-                continue;
-            }
-            let tabu_pen = u8::from(step.saturating_sub(last_moved[j]) <= 3);
-            let better = match best {
-                None => true,
-                Some((bt, bl, _, _)) => tabu_pen < bt || (tabu_pen == bt && last_moved[j] < bl),
-            };
-            if better {
-                best = Some((tabu_pen, last_moved[j], j, new_val));
+
+            if let Some((_, _, j, v)) = best {
+                return Some((j, v));
             }
         }
-
-        best.map(|(_, _, j, v)| (j, v))
+        None
     }
 
     /// Single deterministic pass moving variables with nonzero objective in the improving
@@ -782,52 +800,44 @@ impl FjState {
                 continue;
             }
             let cur_x = self.x[j];
-            let lb = lp.col_lb[j];
-            let ub = lp.col_ub[j];
-            let start = lp.col_starts[j];
-            let end = lp.col_starts[j + 1];
+            let (lb, ub) = (self.col_lb[j], self.col_ub[j]);
+            let (start, end) = (lp.col_starts[j], lp.col_starts[j + 1]);
             *work_ops += (end - start) as u64;
 
-            if c > 0.0 {
-                // Want to decrease x[j] toward lb.
-                let mut min_v = lb;
-                for pos in start..end {
-                    let r = lp.col_rows[pos];
-                    let a = lp.col_vals[pos];
-                    let base = self.act[r] - a * cur_x;
-                    if a > 1e-12 && lp.row_lhs[r].is_finite() {
-                        min_v = min_v.max((lp.row_lhs[r] - base) / a);
-                    } else if a < -1e-12 && lp.row_rhs[r].is_finite() {
-                        min_v = min_v.max((lp.row_rhs[r] - base) / a);
-                    }
+            let want_dec = c > 0.0;
+            let mut bound_v = if want_dec { lb } else { ub };
+            for pos in start..end {
+                let (r, a) = (lp.col_rows[pos], lp.col_vals[pos]);
+                let base = self.act[r] - a * cur_x;
+                let row_b = if (a > 1e-12) == want_dec {
+                    lp.row_lhs[r]
+                } else {
+                    lp.row_rhs[r]
+                };
+                if a.abs() > 1e-12 && row_b.is_finite() {
+                    let cand = (row_b - base) / a;
+                    bound_v = if want_dec {
+                        bound_v.max(cand)
+                    } else {
+                        bound_v.min(cand)
+                    };
                 }
-                if is_int[j] && min_v.is_finite() {
-                    min_v = (min_v - 1e-9).ceil();
-                }
-                if min_v.is_finite() && min_v >= lb - BOUND_TOL && min_v < cur_x - 1e-9 {
-                    let v = clamp_to_bounds(min_v, lb, ub);
-                    self.apply_jump(lp, j, v, work_ops);
-                }
-            } else {
-                // Want to increase x[j] toward ub.
-                let mut max_v = ub;
-                for pos in start..end {
-                    let r = lp.col_rows[pos];
-                    let a = lp.col_vals[pos];
-                    let base = self.act[r] - a * cur_x;
-                    if a > 1e-12 && lp.row_rhs[r].is_finite() {
-                        max_v = max_v.min((lp.row_rhs[r] - base) / a);
-                    } else if a < -1e-12 && lp.row_lhs[r].is_finite() {
-                        max_v = max_v.min((lp.row_lhs[r] - base) / a);
-                    }
-                }
-                if is_int[j] && max_v.is_finite() {
-                    max_v = (max_v + 1e-9).floor();
-                }
-                if max_v.is_finite() && max_v <= ub + BOUND_TOL && max_v > cur_x + 1e-9 {
-                    let v = clamp_to_bounds(max_v, lb, ub);
-                    self.apply_jump(lp, j, v, work_ops);
-                }
+            }
+            if is_int[j] && bound_v.is_finite() {
+                bound_v = if want_dec {
+                    (bound_v - 1e-9).ceil()
+                } else {
+                    (bound_v + 1e-9).floor()
+                };
+            }
+            let moves = bound_v.is_finite()
+                && if want_dec {
+                    bound_v >= lb - BOUND_TOL && bound_v < cur_x - 1e-9
+                } else {
+                    bound_v <= ub + BOUND_TOL && bound_v > cur_x + 1e-9
+                };
+            if moves {
+                self.apply_jump(lp, j, clamp_to_bounds(bound_v, lb, ub), work_ops);
             }
         }
     }
@@ -846,22 +856,25 @@ impl FjState {
                 continue;
             }
             let cur_x = self.x[j];
-            let lb = lp.col_lb[j];
-            let ub = lp.col_ub[j];
-            let target = if c > 0.0 {
-                if is_int[j] {
-                    clamp_to_bounds(cur_x - 1.0, lb, ub)
-                } else if lb.is_finite() {
-                    lb
-                } else {
-                    cur_x - 1.0
+            let lb = self.col_lb[j];
+            let ub = self.col_ub[j];
+            let target = match (c > 0.0, is_int[j]) {
+                (true, true) => clamp_to_bounds(cur_x - 1.0, lb, ub),
+                (true, false) => {
+                    if lb.is_finite() {
+                        lb
+                    } else {
+                        cur_x - 1.0
+                    }
                 }
-            } else if is_int[j] {
-                clamp_to_bounds(cur_x + 1.0, lb, ub)
-            } else if ub.is_finite() {
-                ub
-            } else {
-                cur_x + 1.0
+                (false, true) => clamp_to_bounds(cur_x + 1.0, lb, ub),
+                (false, false) => {
+                    if ub.is_finite() {
+                        ub
+                    } else {
+                        cur_x + 1.0
+                    }
+                }
             };
             let delta = target - cur_x;
             if delta.abs() <= 1e-12 {
@@ -908,7 +921,6 @@ fn verify_and_eval(
     orig_problem: &MipProblem,
     reduced: &MipProblem,
     map: &PresolveMap,
-    lp: &LpProblem,
     reduced_x: &[f64],
     best_min_obj: Option<f64>,
 ) -> Option<(f64, f64, Vec<f64>)> {
@@ -920,35 +932,31 @@ fn verify_and_eval(
         crate::problem::ObjSense::Minimize => orig_obj,
         crate::problem::ObjSense::Maximize => -orig_obj,
     };
-    let _ = lp;
     if best_min_obj.is_some_and(|b| min_obj >= b - 1e-7 * (1.0 + b.abs())) {
         return None;
     }
     Some((orig_obj, min_obj, orig_vals))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn try_lp_continuous_repair(
-    orig_problem: &MipProblem,
-    reduced: &MipProblem,
-    map: &PresolveMap,
-    lp: &LpProblem,
+    input: &FeasJumpInput<'_>,
     lp_solver: &mut DualSimplexSolver,
     candidate_x: &[f64],
     is_int: &[bool],
     best_min_obj: Option<f64>,
-    budget: Budget,
     seed: u64,
     lp_iters: &mut u64,
 ) -> Option<(f64, f64, Vec<f64>)> {
+    let budget = input.cfg.budget;
+    let lp = input.lp;
     if budget.remaining_secs() <= 0.02 || budget.lp_iters_exceeded(*lp_iters) {
         return None;
     }
-    let mut fix_lb = lp.col_lb.clone();
-    let mut fix_ub = lp.col_ub.clone();
+    let mut fix_lb = input.cur_lb.to_vec();
+    let mut fix_ub = input.cur_ub.to_vec();
     for j in 0..lp.num_cols {
         if is_int[j] {
-            let v = clamp_to_bounds(candidate_x[j].round(), lp.col_lb[j], lp.col_ub[j]);
+            let v = clamp_to_bounds(candidate_x[j].round(), input.cur_lb[j], input.cur_ub[j]);
             fix_lb[j] = v;
             fix_ub[j] = v;
         }
@@ -968,7 +976,13 @@ fn try_lp_continuous_repair(
     if sol.status != LpStatus::Optimal {
         return None;
     }
-    verify_and_eval(orig_problem, reduced, map, lp, &sol.primal, best_min_obj)
+    verify_and_eval(
+        input.orig_problem,
+        input.reduced,
+        input.map,
+        &sol.primal,
+        best_min_obj,
+    )
 }
 
 #[cfg(test)]
@@ -1077,9 +1091,190 @@ mod tests {
             res.is_some(),
             "Feasibility Jump must find feasible solution"
         );
+        if let Some((orig_obj, sol)) = res {
+            assert!(verify_original_solution(&prob, &sol).is_some());
+            assert!(
+                orig_obj <= 2.0 + 1e-6,
+                "expected optimal obj 2.0, got {orig_obj}"
+            );
+        }
+    }
+
+    #[test]
+    fn viol_pos_inverse_index_matches_viol_rows_and_tracks_best_viol_rows() {
+        let vars = vec![
+            Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+            Variable {
+                name: "x1".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            },
+            ConstraintRow {
+                name: "r1".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(1)],
+                vals: vec![1.0],
+            },
+            ConstraintRow {
+                name: "r2".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "viol_pos_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let row_scale = vec![1.0; lp.num_rows];
+        let mut st = FjState::new(&lp, &lp.col_lb, &lp.col_ub, &row_scale, 1.0, 7);
+        let is_int = vec![true, true];
+        st.reset_start(&lp, &is_int, Some(&[0.0, 0.0]), 0);
+        let assert_invariants = |s: &FjState<'_>| {
+            for (idx, &r) in s.viol_rows.iter().enumerate() {
+                assert_eq!(s.viol_pos[r], idx);
+            }
+            for r in 0..lp.num_rows {
+                if s.viol_pos[r] == usize::MAX {
+                    assert!(!s.viol_rows.contains(&r));
+                } else {
+                    assert_eq!(s.viol_rows[s.viol_pos[r]], r);
+                }
+            }
+        };
+        assert_eq!(st.viol_rows.len(), 3);
+        assert_eq!(st.best_viol_rows, 3);
+        assert_invariants(&st);
+
+        let mut ops = 0u64;
+        st.apply_jump(&lp, 0, 1.0, &mut ops); // satisfies r0 (head) and r2 (tail), leaving r1
+        assert_eq!(st.viol_rows, vec![1]);
+        assert_eq!(st.best_viol_rows, 1);
+        assert_invariants(&st);
+
+        st.apply_jump(&lp, 1, 1.0, &mut ops); // satisfies r1
+        assert_eq!(st.viol_rows, Vec::<usize>::new());
+        assert_eq!(st.best_viol_rows, 0);
+        assert_invariants(&st);
+
+        st.apply_jump(&lp, 0, 0.0, &mut ops); // re-violates r0
+        assert_eq!(st.viol_rows, vec![0]);
+        assert_eq!(st.best_viol_rows, 0);
+        assert_invariants(&st);
+    }
+
+    #[test]
+    fn feasibility_jump_respects_local_node_bounds_and_warm_start() {
+        // min 3 x0 + 2 x1 + 5 x2 s.t. x0 + x1 >= 1, x1 + x2 >= 1, x in {0, 1}.
+        // Local node bound fixes x1 = 0 -> only feasible solution is x0 = 1, x1 = 0, x2 = 1 (obj 8).
+        let vars = vec![
+            Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 3.0,
+            },
+            Variable {
+                name: "x1".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 2.0,
+            },
+            Variable {
+                name: "x2".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 5.0,
+            },
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "c1".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "c2".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "fj_local_bounds".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let node_lb = vec![0.0, 0.0, 0.0];
+        let node_ub = vec![1.0, 0.0, 1.0];
+        let seed_x = vec![0.4, 0.0, 0.6];
+        let mut lp_iters = 0u64;
+        let input = FeasJumpInput {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            cur_lb: &node_lb,
+            cur_ub: &node_ub,
+            lp_seed: Some(&seed_x),
+            cfg: FeasJumpConfig {
+                max_work_ops: 50_000,
+                budget: Budget::unbounded(),
+                seed: 42,
+                best_min_obj: None,
+            },
+        };
+        let res = try_feasibility_jump_with_bounds(&input, None, &mut lp_iters);
+        assert!(res.is_some(), "FJ must find feasible under local bounds");
         if let Some((obj, sol)) = res {
             assert!(verify_original_solution(&prob, &sol).is_some());
-            assert!(obj <= 2.0 + 1e-6, "expected optimal obj 2.0, got {obj}");
+            assert!(sol[1].abs() <= 1e-6, "local ub x1=0 must be respected");
+            assert!((obj - 8.0).abs() <= 1e-6, "expected obj 8.0, got {obj}");
         }
     }
 }

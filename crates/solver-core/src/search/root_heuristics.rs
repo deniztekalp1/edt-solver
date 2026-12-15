@@ -7,6 +7,7 @@ use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{
     HeurCtx, PolishCtx, polish_binary_incumbent, try_rounding_heuristic,
 };
+use crate::search::in_tree_heur::try_feasibility_pump;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{SubMipReq, try_rens_submip, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
@@ -97,6 +98,7 @@ pub(super) fn run_root_heuristics_phase(
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
+    let inc_before_phase = st.inc.min_obj;
     let best_min_snap = st.inc.min_obj;
     run_timed_heuristic(
         Component::Rounding,
@@ -127,15 +129,40 @@ pub(super) fn run_root_heuristics_phase(
         },
     );
 
+    run_root_diving_phase(env, st, iter, restart_idx);
+
+    if env.config.allow_submip {
+        run_root_heavy_heuristics(env, st, iter, restart_idx, inc_before_phase);
+    }
+    st.metrics
+        .telemetry
+        .lp
+        .merge(&iter.lean_solver.take_telemetry());
+    st.metrics
+        .telemetry
+        .lp
+        .merge(&iter.lp_solver.take_telemetry());
+}
+
+fn run_root_diving_phase(
+    env: &RootEnv<'_>,
+    st: &mut RootState,
+    iter: &mut RootIterData,
+    restart_idx: u32,
+) {
     let max_dive_budget = if restart_idx == 0 {
         (env.config.time_limit_s * 0.16).clamp(0.05, 0.8)
     } else {
         (env.config.time_limit_s * 0.06).clamp(0.03, 0.25)
     };
     let max_modes = if restart_idx == 0 { 4u8 } else { 2u8 };
+    let mut zero_yield_post_inc_dives = 0u8;
     for mode in 0..max_modes {
         let rem_total = env.budget.remaining_secs();
         if rem_total <= 0.05 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+            break;
+        }
+        if st.inc.min_obj.is_some() && zero_yield_post_inc_dives >= 2 {
             break;
         }
         if st
@@ -145,8 +172,9 @@ pub(super) fn run_root_heuristics_phase(
         {
             break;
         }
+        let had_inc = st.inc.min_obj.is_some();
         let slice_s = (max_dive_budget / f64::from(max_modes)).min(rem_total * 0.5);
-        run_timed_heuristic(
+        let improved = run_timed_heuristic(
             Component::Diving,
             env.config.toggles.is_enabled(Component::Diving),
             &mut st.metrics,
@@ -177,19 +205,12 @@ pub(super) fn run_root_heuristics_phase(
                     .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
             },
         );
+        if improved {
+            zero_yield_post_inc_dives = 0;
+        } else if had_inc {
+            zero_yield_post_inc_dives += 1;
+        }
     }
-
-    if env.config.allow_submip {
-        run_root_heavy_heuristics(env, st, iter, restart_idx);
-    }
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lean_solver.take_telemetry());
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lp_solver.take_telemetry());
 }
 
 fn run_root_heavy_heuristics(
@@ -197,6 +218,7 @@ fn run_root_heavy_heuristics(
     st: &mut RootState,
     iter: &mut RootIterData,
     restart_idx: u32,
+    inc_before_phase: Option<f64>,
 ) {
     if restart_idx == 0 {
         let need_fj = st.inc.min_obj.is_none_or(|best_min| {
@@ -239,6 +261,8 @@ fn run_root_heavy_heuristics(
             );
         }
 
+        run_root_feas_pump(env, st, iter);
+
         let rem_rens = env.budget.remaining_secs();
         let need_rens = st
             .inc
@@ -279,7 +303,46 @@ fn run_root_heavy_heuristics(
         }
     }
 
-    run_root_incumbent_polish(env, st, iter, restart_idx);
+    run_root_incumbent_polish(env, st, iter, restart_idx, inc_before_phase);
+}
+
+fn run_root_feas_pump(env: &RootEnv<'_>, st: &mut RootState, iter: &mut RootIterData) {
+    let rem_fp = env.budget.remaining_secs();
+    if st.inc.min_obj.is_some()
+        || rem_fp <= 0.25
+        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+    {
+        return;
+    }
+    let fp_cap = (rem_fp * 0.12).min(0.35);
+    run_timed_heuristic(
+        Component::Diving,
+        env.config.toggles.is_enabled(Component::Diving),
+        &mut st.metrics,
+        |iters| {
+            let ctx = HeurCtx {
+                orig_problem: env.orig_problem,
+                reduced: &st.reduced,
+                map: &st.map,
+                lp: &iter.lp,
+                cur_lb: &iter.lp.col_lb,
+                cur_ub: &iter.lp.col_ub,
+                lp_primal: &iter.root_sol.primal,
+                basis: &iter.root_sol.basis,
+                down_locks: &iter.down_locks,
+                up_locks: &iter.up_locks,
+                budget: env.budget.sub_budget(fp_cap),
+                seed: env.config.seed.wrapping_add(919),
+                best_min_obj: None,
+                max_repair_iters: 800,
+            };
+            try_feasibility_pump(&ctx, &mut iter.lp_solver, 40, iters)
+        },
+        |sol| {
+            st.inc
+                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+        },
+    );
 }
 
 fn run_root_incumbent_polish(
@@ -287,6 +350,7 @@ fn run_root_incumbent_polish(
     st: &mut RootState,
     iter: &mut RootIterData,
     restart_idx: u32,
+    inc_before_phase: Option<f64>,
 ) {
     if let Some(inc_sol) = st.inc.orig_sol.clone() {
         let rem_total = env.budget.remaining_secs();
@@ -334,8 +398,20 @@ fn run_root_incumbent_polish(
     if iter.has_continuous
         && let Some(inc_sol) = st.inc.orig_sol.clone()
     {
+        let polish_calls = st
+            .metrics
+            .telemetry
+            .heuristics
+            .get(Component::Polish1Opt.as_str())
+            .map_or(0, |h| h.calls);
+        let inc_changed = match (inc_before_phase, st.inc.min_obj) {
+            (None, Some(_)) => true,
+            (Some(old), Some(cur)) => cur < old - 1e-9,
+            _ => false,
+        };
         let rem_total = env.budget.remaining_secs();
-        if rem_total > 0.15
+        if (restart_idx == 0 || polish_calls == 0 || inc_changed)
+            && rem_total > 0.15
             && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
             && st
                 .inc
@@ -427,190 +503,11 @@ pub(super) fn run_serial_node_heuristics(
     node_safe_min_dual: f64,
     lp_sol: &LpSolution,
 ) -> bool {
-    let pruned = |inc: &crate::search::types::IncumbentTracker| {
-        inc.min_obj
-            .is_some_and(|best_min| gap_closed(best_min, node_safe_min_dual))
-    };
-
-    let no_inc = st.inc.min_obj.is_none();
-    let rounding_within_budget =
-        no_inc || st.rounding_lp_iters.saturating_mul(25) <= st.metrics.lp_iters + 500;
-    let should_round = if no_inc {
-        st.nodes_processed.is_multiple_of(8)
-    } else {
-        st.nodes_processed.is_multiple_of(32) && rounding_within_budget
-    };
-    if should_round {
-        let best_min_snap = st.inc.min_obj;
-        let max_repair_iters = if no_inc { 800 } else { 250 };
-        let iters_before = st.metrics.lp_iters;
-        let improved = run_timed_heuristic(
-            Component::Rounding,
-            env.config.toggles.is_enabled(Component::Rounding),
-            &mut st.metrics,
-            |iters| {
-                let ctx = HeurCtx {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    lp: &st.lp,
-                    cur_lb: &st.node_lb,
-                    cur_ub: &st.node_ub,
-                    lp_primal: &lp_sol.primal,
-                    basis: &lp_sol.basis,
-                    down_locks: &st.down_locks,
-                    up_locks: &st.up_locks,
-                    budget: env.budget.sub_budget(0.05),
-                    seed: env.config.seed.wrapping_add(st.nodes_processed),
-                    best_min_obj: best_min_snap,
-                    max_repair_iters,
-                };
-                try_rounding_heuristic(&ctx, &mut st.lp_solver, st.has_continuous, iters)
-            },
-            |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
-            },
-        );
-        st.rounding_lp_iters += st.metrics.lp_iters.saturating_sub(iters_before);
-        if improved && pruned(&st.inc) {
-            return true;
-        }
-    }
-
-    if st.inc.min_obj.is_none()
-        && matches!(st.nodes_processed, 25 | 100 | 300 | 800)
-        && env.budget.remaining_secs() > 0.25
-        && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
-        let dive_mode = ((st.nodes_processed / 25) % 4) as u8;
-        if run_timed_heuristic(
-            Component::Diving,
-            env.config.toggles.is_enabled(Component::Diving),
-            &mut st.metrics,
-            |iters| {
-                let ctx = HeurCtx {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    lp: &st.lp,
-                    cur_lb: &st.node_lb,
-                    cur_ub: &st.node_ub,
-                    lp_primal: &lp_sol.primal,
-                    basis: &lp_sol.basis,
-                    down_locks: &st.down_locks,
-                    up_locks: &st.up_locks,
-                    budget: env.budget.sub_budget(0.18),
-                    seed: env.config.seed.wrapping_add(st.nodes_processed),
-                    best_min_obj: None,
-                    max_repair_iters: 800,
-                };
-                try_diving_heuristic(&ctx, &mut st.lp_solver, dive_mode, 120, iters)
-            },
-            |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
-            },
-        ) && pruned(&st.inc)
-        {
-            return true;
-        }
-    }
-
-    env.config.allow_submip && run_serial_node_rins(env, st, node_id, node_safe_min_dual, lp_sol)
-}
-
-fn run_serial_node_rins(
-    env: &crate::search::TreeEnv<'_>,
-    st: &mut crate::search::TreeState,
-    node_id: NodeId,
-    node_safe_min_dual: f64,
-    lp_sol: &LpSolution,
-) -> bool {
-    let pruned = |inc: &crate::search::types::IncumbentTracker| {
-        inc.min_obj
-            .is_some_and(|best_min| gap_closed(best_min, node_safe_min_dual))
-    };
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
-        return false;
-    };
-    if matches!(
-        st.nodes_processed,
-        256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
-    ) && env.budget.remaining_secs() > 0.25
-        && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
-        let mut sub_lp = LpTelemetry::default();
-        let improved = run_timed_heuristic(
-            Component::RinsSubmip,
-            env.config.toggles.is_enabled(Component::RinsSubmip),
-            &mut st.metrics,
-            |iters| {
-                let req = SubMipReq {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    cur_lb: &st.root_lb,
-                    cur_ub: &st.root_ub,
-                    lp_primal: &lp_sol.primal,
-                    max_nodes: 80,
-                    budget: env.budget.sub_budget(0.22),
-                    seed: env.config.seed.wrapping_add(st.nodes_processed),
-                    toggles: &env.config.toggles,
-                };
-                try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
-            },
-            |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
-            },
-        );
-        st.metrics.telemetry.lp.merge(&sub_lp);
-        if improved && pruned(&st.inc) {
-            return true;
-        }
-    }
-    let rins_within_budget = st.rins_dive_lp_iters.saturating_mul(25) <= st.metrics.lp_iters + 1000;
-    if st.nodes_processed.is_multiple_of(256)
-        && rins_within_budget
-        && let Some(inc_sol2) = st.inc.orig_sol.clone()
-        && env.budget.remaining_secs() > 0.2
-        && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
-        let best_min_snap = st.inc.min_obj;
-        let iters_before = st.metrics.lp_iters;
-        let improved = run_timed_heuristic(
-            Component::RinsDive,
-            env.config.toggles.is_enabled(Component::RinsDive),
-            &mut st.metrics,
-            |iters| {
-                let ctx = HeurCtx {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    lp: &st.lp,
-                    cur_lb: &st.node_lb,
-                    cur_ub: &st.node_ub,
-                    lp_primal: &lp_sol.primal,
-                    basis: &lp_sol.basis,
-                    down_locks: &st.down_locks,
-                    up_locks: &st.up_locks,
-                    budget: env.budget.sub_budget(0.12),
-                    seed: env.config.seed.wrapping_add(st.nodes_processed),
-                    best_min_obj: best_min_snap,
-                    max_repair_iters: 250,
-                };
-                try_rins_dive(&ctx, &mut st.lp_solver, &inc_sol2, iters)
-            },
-            |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, node_id, env.budget, &mut st.trace)
-            },
-        );
-        st.rins_dive_lp_iters += st.metrics.lp_iters.saturating_sub(iters_before);
-        if improved && pruned(&st.inc) {
-            return true;
-        }
-    }
-    false
+    crate::search::in_tree_heur::run_serial_node_heuristics(
+        env,
+        st,
+        node_id,
+        node_safe_min_dual,
+        lp_sol,
+    )
 }
