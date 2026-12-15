@@ -109,6 +109,8 @@ struct TreeState {
     stop_reason: SolveStatus,
     last_log_nodes: u64,
     next_par_rins_nodes: u64,
+    rounding_lp_iters: u64,
+    rins_dive_lp_iters: u64,
 }
 
 impl TreeState {
@@ -175,6 +177,8 @@ impl TreeState {
             stop_reason: SolveStatus::TimeLimit,
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
+            rounding_lp_iters: 0,
+            rins_dive_lp_iters: 0,
         };
         (state, root_primal, root_basis, root_obj)
     }

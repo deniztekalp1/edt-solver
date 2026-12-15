@@ -238,6 +238,7 @@ fn run_rc_recut_and_rins(
     {
         let rem3 = env.budget.remaining_secs();
         if rem3 > 0.15 && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+            let best_min_snap = st.inc.min_obj;
             run_timed_heuristic(
                 Component::RinsDive,
                 env.config.toggles.is_enabled(Component::RinsDive),
@@ -256,6 +257,8 @@ fn run_rc_recut_and_rins(
                         up_locks: &iter.up_locks,
                         budget: env.budget.sub_budget((rem3 * 0.08).min(0.2)),
                         seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 200),
+                        best_min_obj: best_min_snap,
+                        max_repair_iters: 800,
                     };
                     try_rins_dive(&rctx, &mut iter.lp_solver, &inc_sol, iters)
                 },
