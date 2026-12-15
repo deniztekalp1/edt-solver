@@ -234,7 +234,7 @@ fn solve_root_lp_phase(
     let (down_locks, up_locks) = compute_var_locks(&lp);
 
     if restart_idx == 0 {
-        run_pre_lp_feas_jump(env, st, &lean_lp);
+        run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
     }
 
     let root_t0 = Timer::start();
@@ -326,11 +326,56 @@ fn solve_root_lp_phase(
     })
 }
 
-fn run_pre_lp_feas_jump(env: &RootEnv<'_>, st: &mut RootState, lean_lp: &LpProblem) {
+/// Structural gate for running LP-free Feasibility Jump before the root LP solve.
+///
+/// Targets presolved MILPs whose basis factorization or matrix density can make the root LP
+/// expensive while keeping zero overhead on small/fast instances and pure LPs.
+const fn should_run_pre_lp_feas_jump(
+    num_rows: usize,
+    num_cols: usize,
+    nnz: usize,
+    num_int_vars: usize,
+) -> bool {
+    if num_int_vars == 0 {
+        return false;
+    }
+    num_rows >= 4_000
+        || (num_rows >= 1_500 && (nnz >= 15_000 || num_cols >= 8_000))
+        || (num_rows >= 1_000 && nnz >= 40_000)
+}
+
+/// Deterministic two-start `(seed_offset, max_work_ops)` schedule for pre-LP Feasibility Jump.
+///
+/// Start 0 runs a compact nnz-scaled budget so both internal restarts (cost-directed and neutral)
+/// finish well inside the pre-LP wall cap even on 50k–100k row models. If no verified incumbent
+/// is found and time remains, Start 1 runs a deeper trajectory with an independent seed.
+fn pre_lp_feas_jump_schedule(nnz: usize) -> [(u64, u64); 2] {
+    let nnz_u64 = nnz as u64;
+    [
+        (701, nnz_u64.saturating_mul(100).clamp(750_000, 10_000_000)),
+        (
+            1409,
+            nnz_u64.saturating_mul(250).clamp(1_500_000, 28_000_000),
+        ),
+    ]
+}
+
+fn run_pre_lp_feas_jump(
+    env: &RootEnv<'_>,
+    st: &mut RootState,
+    lean_lp: &LpProblem,
+    int_vars: &[usize],
+) {
     if !env.config.enable_heuristics
         || !env.config.allow_submip
+        || !env.config.toggles.is_enabled(Component::FeasJump)
         || st.inc.min_obj.is_some()
-        || lean_lp.num_rows < 15_000
+        || !should_run_pre_lp_feas_jump(
+            lean_lp.num_rows,
+            lean_lp.num_cols,
+            lean_lp.row_vals.len(),
+            int_vars.len(),
+        )
     {
         return;
     }
@@ -338,34 +383,40 @@ fn run_pre_lp_feas_jump(env: &RootEnv<'_>, st: &mut RootState, lean_lp: &LpProbl
     if rem <= 0.5 {
         return;
     }
-    let cap_s = (rem * 0.06).min(0.25);
-    let best_min_snap = st.inc.min_obj;
-    run_timed_heuristic(
-        Component::FeasJump,
-        env.config.toggles.is_enabled(Component::FeasJump),
-        &mut st.metrics,
-        |iters| {
-            try_feasibility_jump(
-                env.orig_problem,
-                &st.reduced,
-                &st.map,
-                lean_lp,
-                None,
-                None,
-                FeasJumpConfig {
-                    max_work_ops: 1_500_000,
-                    budget: env.budget.sub_budget(cap_s),
-                    seed: env.config.seed.wrapping_add(701),
-                    best_min_obj: best_min_snap,
-                },
-                iters,
-            )
-        },
-        |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
-        },
-    );
+    let cap_s = (rem * 0.06).min(0.30);
+    let pre_lp_budget = env.budget.sub_budget(cap_s);
+    for (seed_offset, max_work_ops) in pre_lp_feas_jump_schedule(lean_lp.row_vals.len()) {
+        if st.inc.min_obj.is_some() || pre_lp_budget.is_time_exceeded() {
+            break;
+        }
+        let best_min_snap = st.inc.min_obj;
+        run_timed_heuristic(
+            Component::FeasJump,
+            true,
+            &mut st.metrics,
+            |iters| {
+                try_feasibility_jump(
+                    env.orig_problem,
+                    &st.reduced,
+                    &st.map,
+                    lean_lp,
+                    None,
+                    None,
+                    FeasJumpConfig {
+                        max_work_ops,
+                        budget: pre_lp_budget,
+                        seed: env.config.seed.wrapping_add(seed_offset),
+                        best_min_obj: best_min_snap,
+                    },
+                    iters,
+                )
+            },
+            |sol| {
+                st.inc
+                    .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+            },
+        );
+    }
 }
 
 fn resolve_unbounded_root_lp(
@@ -577,4 +628,52 @@ fn finish_root_dual_cutoff(
         1,
         std::mem::take(&mut st.trace),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_lp_gate_skips_pure_lps_and_small_fast_models() {
+        // Pure LP is never eligible regardless of matrix dimensions.
+        assert!(!should_run_pre_lp_feas_jump(50_000, 50_000, 300_000, 0));
+        // Small / fast Tier 0 and Tier 1 profiles (50v-10, binkar10_1, air05, eil33-2, p200x1188c).
+        assert!(!should_run_pre_lp_feas_jump(233, 2_013, 2_745, 2_013));
+        assert!(!should_run_pre_lp_feas_jump(811, 1_276, 3_106, 170));
+        assert!(!should_run_pre_lp_feas_jump(326, 6_080, 30_975, 6_080));
+        assert!(!should_run_pre_lp_feas_jump(32, 4_484, 44_211, 4_484));
+        assert!(!should_run_pre_lp_feas_jump(1_388, 2_376, 4_752, 2_376));
+        assert!(!should_run_pre_lp_feas_jump(1_153, 1_704, 3_408, 1_704));
+    }
+
+    #[test]
+    fn pre_lp_gate_triggers_on_medium_dense_and_large_milps() {
+        // qap10, tbfp-network, nursesched-sprint02, physiciansched6-2, sing326, netdiversion.
+        assert!(should_run_pre_lp_feas_jump(1_820, 4_150, 18_200, 4_150));
+        assert!(should_run_pre_lp_feas_jump(2_421, 72_732, 215_720, 72_732));
+        assert!(should_run_pre_lp_feas_jump(3_132, 10_210, 175_784, 10_210));
+        assert!(should_run_pre_lp_feas_jump(5_828, 4_618, 28_049, 4_618));
+        assert!(should_run_pre_lp_feas_jump(43_305, 47_426, 262_251, 47_426));
+        assert!(should_run_pre_lp_feas_jump(
+            99_583, 128_968, 495_882, 128_968
+        ));
+        // Dense 1k-row matrix triggers the density clause.
+        assert!(should_run_pre_lp_feas_jump(1_000, 2_000, 40_000, 500));
+        assert!(!should_run_pre_lp_feas_jump(999, 2_000, 40_000, 500));
+    }
+
+    #[test]
+    fn pre_lp_schedule_is_deterministic_bounded_and_escalating() {
+        let small = pre_lp_feas_jump_schedule(1_000);
+        assert_eq!(small, [(701, 750_000), (1409, 1_500_000)]);
+
+        let mid = pre_lp_feas_jump_schedule(20_000);
+        assert_eq!(mid, [(701, 2_000_000), (1409, 5_000_000)]);
+
+        let huge = pre_lp_feas_jump_schedule(500_000);
+        assert_eq!(huge, [(701, 10_000_000), (1409, 28_000_000)]);
+        assert!(huge[0].1 < huge[1].1);
+        assert_ne!(huge[0].0, huge[1].0);
+    }
 }
