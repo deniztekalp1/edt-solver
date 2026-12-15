@@ -8,16 +8,19 @@
 //! 5. Exact 2-variable equality, singleton-column, and implied-free substitutions.
 //! 6. Unbounded GF(2) parity presolve and budgeted deterministic binary probing.
 
+mod dom_cols;
 mod fbbt;
 mod gf2;
 mod parallel_cols;
 mod probing;
 mod row_enum;
+mod sparsify;
 mod state;
 mod substitutions;
 
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
+use crate::presolve::dom_cols::run_dominated_rows_and_cols;
 use crate::presolve::fbbt::{
     apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
 };
@@ -25,6 +28,7 @@ use crate::presolve::gf2::run_gf2_parity_presolve;
 use crate::presolve::parallel_cols::eliminate_parallel_cols;
 use crate::presolve::probing::run_binary_probing;
 use crate::presolve::row_enum::run_small_row_enumeration;
+use crate::presolve::sparsify::{run_implied_int_and_gcd, run_sparsify};
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::substitutions::{
     eliminate_singleton_eq_cols, substitute_implied_free_cols, substitute_two_var_equalities,
@@ -328,6 +332,7 @@ pub fn presolve_mip_with_budget(
 struct RoundTrack {
     cur_nnz: usize,
     gf2_done: bool,
+    sparsify_done: bool,
     probing_rounds: u8,
     probing_exhausted: bool,
 }
@@ -433,7 +438,39 @@ fn run_presolve_deep_passes(
     track: &mut RoundTrack,
 ) -> PassResult {
     let mut changed = false;
-    if toggles.is_enabled(Component::RowEnum) && !budget.is_time_exceeded() {
+    if !budget.is_time_exceeded() {
+        match timed_pass(st, "impl_int_gcd", &mut track.cur_nnz, |s| {
+            run_implied_int_and_gcd(s, budget)
+        }) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if toggles.is_enabled(Component::DomCols) && !changed && !budget.is_time_exceeded() {
+        match timed_pass(st, "dom_cols", &mut track.cur_nnz, |s| {
+            run_dominated_rows_and_cols(s, budget)
+        }) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if toggles.is_enabled(Component::Sparsify)
+        && !changed
+        && !track.sparsify_done
+        && !budget.is_time_exceeded()
+    {
+        track.sparsify_done = true;
+        match timed_pass(st, "sparsify", &mut track.cur_nnz, |s| {
+            run_sparsify(s, budget)
+        }) {
+            PassResult::Infeasible => return PassResult::Infeasible,
+            PassResult::Changed => changed = true,
+            PassResult::Unchanged => {}
+        }
+    }
+    if toggles.is_enabled(Component::RowEnum) && !changed && !budget.is_time_exceeded() {
         match timed_pass(st, "row_enum", &mut track.cur_nnz, |s| {
             run_small_row_enumeration(s, budget)
         }) {
@@ -491,6 +528,7 @@ pub fn presolve_mip_with_options(
     let mut track = RoundTrack {
         cur_nnz: st.active_nnz(),
         gf2_done: false,
+        sparsify_done: false,
         probing_rounds: 0,
         probing_exhausted: false,
     };

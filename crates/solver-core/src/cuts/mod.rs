@@ -685,16 +685,13 @@ mod tests {
             vec![le_row("r0", &[0, 1, 2], &[2.0, 2.0, 2.0], 3.0)],
         );
         let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0], 1e-6);
-        let mut no_lift = crate::toggles::SolverToggles::default();
-        no_lift.disable(crate::toggles::Component::RowEnum);
-        no_lift.disable(crate::toggles::Component::Probing);
-        let pre = crate::presolve::presolve_mip_with_options(
-            &prob,
-            Some(&dbg),
-            crate::budget::Budget::unbounded(),
-            &no_lift,
-        );
-        let mut lp = LpProblem::from_mip(&pre.reduced, None, None);
+        let map = crate::presolve::PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let mut lp = LpProblem::from_mip(&prob, None, None);
         let sol0 = solve_lp(&lp, &LpConfig::default());
         assert_eq!(sol0.status, LpStatus::Optimal);
         assert!((sol0.obj_value - (-1.5)).abs() < 1e-9);
@@ -704,8 +701,8 @@ mod tests {
         let mut telemetry = SubsystemTelemetry::default();
         let cfg = CutConfig::default();
         let env = CutEnv {
-            reduced: &pre.reduced,
-            map: &pre.map,
+            reduced: &prob,
+            map: &map,
             debug_sol: Some(&dbg),
             cut_cfg: &cfg,
         };
@@ -808,16 +805,13 @@ mod tests {
             vec![le_row("k0", &[0, 1, 2, 3], &[3.0, 3.0, 3.0, 3.0], 5.0)],
         );
         let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0], 1e-6);
-        let mut no_lift = crate::toggles::SolverToggles::default();
-        no_lift.disable(crate::toggles::Component::RowEnum);
-        no_lift.disable(crate::toggles::Component::Probing);
-        let pre = crate::presolve::presolve_mip_with_options(
-            &prob,
-            Some(&dbg),
-            crate::budget::Budget::unbounded(),
-            &no_lift,
-        );
-        let lp = LpProblem::from_mip(&pre.reduced, None, None);
+        let map = crate::presolve::PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let lp = LpProblem::from_mip(&prob, None, None);
         let sol0 = solve_lp(&lp, &LpConfig::default());
         assert!((sol0.obj_value - (-5.0 / 3.0)).abs() < 1e-7);
 
@@ -832,7 +826,7 @@ mod tests {
             let orig_cols: Vec<ColIdx> = cut
                 .cols
                 .iter()
-                .map(|&c| ColIdx(pre.map.reduced_to_orig[c] as u32))
+                .map(|&c| ColIdx(map.reduced_to_orig[c] as u32))
                 .collect();
             dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_knapsack_cover");
         }
