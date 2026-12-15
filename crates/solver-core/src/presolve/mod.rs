@@ -427,7 +427,7 @@ fn run_presolve_deep_passes(
         return PassResult::Changed;
     }
     if toggles.is_enabled(Component::Sparsify)
-        && track.sparsify_runs < 2
+        && track.sparsify_runs < 3
         && track.last_sparsify_sig != Some((st.stats.rows_removed, st.stats.vars_substituted))
         && !budget.is_time_exceeded()
     {

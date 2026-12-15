@@ -256,6 +256,7 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
         return false;
     };
     let mut changed = false;
+    let mut pos_fill_budget: isize = (m / 2).clamp(2_000, 12_000).cast_signed();
 
     for i in first_i..m {
         if i.is_multiple_of(2048) && budget.is_time_exceeded() {
@@ -265,10 +266,14 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
             continue;
         }
         let rhs_b = f64::midpoint(st.row_lhs[i], st.row_rhs[i]);
-        let Some((piv_pos, fixed_shift)) = select_implied_free_pivot(st, i, rhs_b, &col_rows)
+        let Some((piv_pos, fixed_shift, net_fill)) =
+            select_implied_free_pivot(st, i, rhs_b, &col_rows, pos_fill_budget)
         else {
             continue;
         };
+        if net_fill > 0 {
+            pos_fill_budget = (pos_fill_budget - net_fill).max(0);
+        }
         apply_implied_free_sub(st, i, piv_pos, rhs_b - fixed_shift, &mut col_rows);
         changed = true;
     }
@@ -280,7 +285,8 @@ fn select_implied_free_pivot(
     i: usize,
     rhs_b: f64,
     col_rows: &[Vec<usize>],
-) -> Option<(usize, f64)> {
+    pos_fill_budget: isize,
+) -> Option<(usize, f64, isize)> {
     let mut unfixed_cols: Vec<usize> = Vec::with_capacity(MAX_AGG_ROW_LEN);
     let mut row_max_abs = 0.0_f64;
     let mut fixed_shift = 0.0_f64;
@@ -324,7 +330,13 @@ fn select_implied_free_pivot(
             st,
             (i, pos, j),
             (a_j, rhs_b, rhs_b - fixed_shift, row_max_abs),
-            (&unfixed_cols, wide_deg2_only, act, col_rows),
+            (
+                &unfixed_cols,
+                wide_deg2_only,
+                pos_fill_budget,
+                act,
+                col_rows,
+            ),
         ) else {
             continue;
         };
@@ -334,7 +346,7 @@ fn select_implied_free_pivot(
             best_cand = Some((net_fill, a_j.abs(), pos));
         }
     }
-    best_cand.map(|(_, _, pos)| (pos, fixed_shift))
+    best_cand.map(|(nf, _, pos)| (pos, fixed_shift, nf))
 }
 
 fn eval_implied_free_cand(
@@ -344,13 +356,14 @@ fn eval_implied_free_cand(
     ctx: (
         &[usize],
         bool,
+        isize,
         crate::presolve::state::RowActivity,
         &[Vec<usize>],
     ),
 ) -> Option<isize> {
     let (i, pos, j) = idx;
     let (a_j, rhs_b, rhs_eff, row_max_abs) = vals;
-    let (unfixed_cols, wide_deg2_only, act, col_rows) = ctx;
+    let (unfixed_cols, wide_deg2_only, pos_fill_budget, act, col_rows) = ctx;
     if st.substituted[j]
         || st.is_fixed(j)
         || a_j.abs() < 1e-6
@@ -379,7 +392,20 @@ fn eval_implied_free_cand(
         -2
     } else {
         let nf = exact_net_fill(st, i, j, unfixed_cols, col_rows, col_deg)?;
-        let fill_limit = if col_deg <= 4 { 3 } else { 1 };
+        let base_limit = if st.var_types[j] == VarType::Continuous {
+            if col_deg <= 6 {
+                8
+            } else if col_deg <= 10 {
+                4
+            } else {
+                1
+            }
+        } else if col_deg <= 4 {
+            3
+        } else {
+            1
+        };
+        let fill_limit = base_limit.min(pos_fill_budget);
         if nf > fill_limit {
             return None;
         }
