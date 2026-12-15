@@ -15,6 +15,7 @@ mod dom_cols;
 mod dom_rows;
 mod fbbt;
 mod gf2;
+mod locks;
 mod parallel_cols;
 mod postsolve;
 mod probing;
@@ -29,11 +30,9 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols};
 use crate::presolve::cliques::run_clique_presolve;
 use crate::presolve::dom_cols::run_dominated_rows_and_cols;
-use crate::presolve::fbbt::{
-    apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
-    tighten_single_lock_rows_to_eq,
-};
+use crate::presolve::fbbt::{merge_parallel_rows, run_fbbt_and_coeff_tightening};
 use crate::presolve::gf2::run_gf2_parity_presolve;
+use crate::presolve::locks::{apply_dual_locking, tighten_single_lock_rows_to_eq};
 use crate::presolve::parallel_cols::eliminate_parallel_cols;
 use crate::presolve::probing::run_binary_probing;
 use crate::presolve::row_enum::run_small_row_enumeration;
@@ -56,7 +55,7 @@ const MAX_PRESOLVE_ROUNDS: usize = 48;
 const MAX_PROBE_VARS: usize = 1_024;
 const MAX_PROBE_ROW_POPS: usize = 200_000;
 const MAX_PROBING_CONFLICTS: usize = 4_000;
-const MAX_PROBING_ROUNDS: u8 = 12;
+const MAX_PROBING_ROUNDS: u8 = 24;
 
 /// Result status of presolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,7 +487,7 @@ fn run_presolve_deep_passes(
         });
         if r == PassResult::Unchanged {
             track.probing_empty_rounds += 1;
-            if track.probing_empty_rounds >= 2 {
+            if track.probing_empty_rounds >= 3 {
                 track.probing_exhausted = true;
             }
         } else {
