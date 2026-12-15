@@ -142,6 +142,7 @@ fn score_sb_pair(
     let f_up = 1.0 - f_down;
     let is_pruned = |sol: &LpSolution| {
         sol.status == LpStatus::Infeasible
+            || sol.status == LpStatus::DualCutoff
             || (sol.status == LpStatus::Optimal
                 && ctx.inc_min_obj.is_some_and(|inc| {
                     sol.safe_dual_bound

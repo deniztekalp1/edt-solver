@@ -66,26 +66,21 @@ MUTATIONS: tuple[Mutation, ...] = (
         category="dual-bound",
         rel_path="crates/solver-core/src/lp/dual_simplex.rs",
         target=(
-            "        if d > ZERO_TOL {\n"
-            "            if col_lb[j].is_finite() {\n"
-            "                bound += d * col_lb[j];\n"
-            "            } else if d > tol {\n"
-            "                return None;\n"
-            "            }\n"
-            "        } else if d < -ZERO_TOL {"
+            "    for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {\n"
+            "        b = add_directed(b, term_bound_down(c, l, u)?, false);\n"
+            "    }"
         ),
         replacement=(
-            "        if d > 1e-2 {\n"
-            "            if col_lb[j].is_finite() {\n"
-            "                bound += d * col_lb[j];\n"
-            "            } else if d > tol {\n"
-            "                return None;\n"
-            "            }\n"
-            "        } else if d < -1e-2 {"
+            "    for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {\n"
+            "        if c.abs() <= 1e-12 {\n"
+            "            continue;\n"
+            "        }\n"
+            "        b = add_directed(b, term_bound_down(c, l, u)?, false);\n"
+            "    }"
         ),
         description=(
-            "Drops reduced costs with |d| <= 1e-2 in compute_safe_dual_bound, "
-            "allowing invalid Neumaier-Shcherbina dual bounds."
+            "Drops reduced costs with |d| <= 1e-12 in compute_safe_dual_bound, "
+            "allowing invalid Neumaier-Shcherbina dual bounds on large domains."
         ),
     ),
     Mutation(
@@ -93,40 +88,14 @@ MUTATIONS: tuple[Mutation, ...] = (
         category="lp-status",
         rel_path="crates/solver-core/src/lp/dual_simplex.rs",
         target=(
-            "            // Early dual cutoff pruning (only when unperturbed and dual feasible).\n"
-            "            if !perturbed\n"
-            "                && let Some(cut) = dual_cutoff\n"
-            "                && self.iters.is_multiple_of(16)\n"
-            "                && cur_obj > cut + 1e-6 * (1.0 + cut.abs())\n"
-            "            {\n"
-            "                // Verify with fresh refactorization before pruning.\n"
-            "                self.refactorize_and_recompute(false);\n"
-            "                cur_obj = self.current_min_obj();\n"
-            "                if self.max_dual_infeas() <= self.dual_tol() * 10.0\n"
-            "                    && cur_obj > cut + 1e-6 * (1.0 + cut.abs())\n"
-            "                {\n"
-            "                    return PhaseResult::DualCutoff;\n"
-            "                }\n"
-            "            }"
+            "            PhaseResult::DualCutoff => self.build_solution(LpStatus::DualCutoff, obj_override),"
         ),
         replacement=(
-            "            // Early dual cutoff pruning (only when unperturbed and dual feasible).\n"
-            "            if !perturbed\n"
-            "                && let Some(cut) = dual_cutoff\n"
-            "                && self.iters.is_multiple_of(16)\n"
-            "                && cur_obj > cut - 0.5\n"
-            "            {\n"
-            "                // Verify with fresh refactorization before pruning.\n"
-            "                self.refactorize_and_recompute(false);\n"
-            "                cur_obj = self.current_min_obj();\n"
-            "                if cur_obj > cut - 0.5 {\n"
-            "                    return PhaseResult::DualCutoff;\n"
-            "                }\n"
-            "            }"
+            "            PhaseResult::DualCutoff => self.build_solution(LpStatus::Optimal, obj_override),"
         ),
         description=(
-            "Triggers DualCutoff (mapped to LpStatus::Optimal) below the cutoff "
-            "and without verifying dual feasibility."
+            "Maps PhaseResult::DualCutoff back to LpStatus::Optimal, exposing an "
+            "infeasible basic primal vector as optimal."
         ),
     ),
     Mutation(
@@ -134,23 +103,23 @@ MUTATIONS: tuple[Mutation, ...] = (
         category="parallel-soundness",
         rel_path="crates/solver-core/src/search/parallel.rs",
         target=(
-            "        for h in handles {\n"
-            "            if let Ok(mut chunk) = h.join() {\n"
-            "                outcomes.append(&mut chunk);\n"
-            "            }\n"
+            "        match h.join() {\n"
+            "            Ok(mut chunk) => out.append(&mut chunk),\n"
+            "            Err(_) => worker_failed = true,\n"
             "        }"
         ),
         replacement=(
-            "        for h in handles {\n"
-            "            if let Ok(mut chunk) = h.join() {\n"
+            "        match h.join() {\n"
+            "            Ok(mut chunk) => {\n"
             "                let _ = chunk.pop();\n"
-            "                outcomes.append(&mut chunk);\n"
+            "                out.append(&mut chunk);\n"
             "            }\n"
+            "            Err(_) => {},\n"
             "        }"
         ),
         description=(
-            "Silently drops the last evaluated node from each parallel worker batch, "
-            "simulating a swallowed worker panic / lost tree subproblem."
+            "Silently drops the last evaluated node from each parallel worker batch and "
+            "ignores worker join errors."
         ),
     ),
     Mutation(
@@ -159,6 +128,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         rel_path="crates/solver-verify/src/lib.rs",
         target=(
             "        if !val.is_finite() {\n"
+            "            max_bound_viol = f64::INFINITY;\n"
             "            failures.push(format!(\n"
             "                \"variable '{}' has non-finite value {val}\",\n"
             "                var.name\n"
@@ -256,11 +226,11 @@ MUTATIONS: tuple[Mutation, ...] = (
         category="incumbent-verification",
         rel_path="crates/solver-core/src/search/heuristics.rs",
         target=(
-            "        if act < row.lhs - FEAS_TOL || act > row.rhs + FEAS_TOL {\n"
+            "        if !within_tol(low_viol.max(high_viol), FEAS_TOL) {\n"
             "            return None;\n"
             "        }"
         ),
-        replacement="        let _ = act;",
+        replacement="        let _ = (low_viol, high_viol);",
         description=(
             "Skips linear row-violation checks in verify_original_solution, "
             "allowing infeasible incumbents."
@@ -334,17 +304,19 @@ MUTATIONS: tuple[Mutation, ...] = (
         category="bnb-pruning",
         rel_path="crates/solver-core/src/search/node.rs",
         target=(
-            "    if st\n"
-            "        .inc\n"
-            "        .min_obj\n"
-            "        .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))\n"
+            "    if lp_sol.status == LpStatus::DualCutoff\n"
+            "        || st\n"
+            "            .inc\n"
+            "            .min_obj\n"
+            "            .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))\n"
             "    {"
         ),
         replacement=(
-            "    if st\n"
-            "        .inc\n"
-            "        .min_obj\n"
-            "        .is_some_and(|bm| gap_closed(bm, node_safe_min_dual + 1.5))\n"
+            "    if lp_sol.status == LpStatus::DualCutoff\n"
+            "        || st\n"
+            "            .inc\n"
+            "            .min_obj\n"
+            "            .is_some_and(|bm| gap_closed(bm, node_safe_min_dual + 1.5))\n"
             "    {"
         ),
         description=(
@@ -375,6 +347,42 @@ MUTATIONS: tuple[Mutation, ...] = (
         ),
         description=(
             "Ignores the LP iteration budget cap (self.config.max_iters) in Dual Simplex Phase II."
+        ),
+    ),
+    Mutation(
+        id="M13_near_parallel_merge",
+        category="presolve-parallel-rows",
+        rel_path="crates/solver-core/src/presolve/fbbt.rs",
+        target=(
+            "        if !lb.is_finite() || !ub.is_finite() {\n"
+            "            return None;\n"
+            "        }\n"
+            "        err_bound += diff * lb.abs().max(ub.abs());\n"
+            "        if !err_bound.is_finite() || err_bound > 1e-9 {\n"
+            "            return None;\n"
+            "        }"
+        ),
+        replacement="        let _ = (lb, ub, diff);",
+        description=(
+            "Reintroduces unbounded approximate parallel-row merging without domain error bounding."
+        ),
+    ),
+    Mutation(
+        id="M14_intorg_lo_ub_clobber",
+        category="mps-parser",
+        rel_path="crates/solver-mps/src/lib.rs",
+        target=(
+            "            if v.is_int && !v.has_lb && !v.has_ub {\n"
+            "                v.ub = 1.0;\n"
+            "            }"
+        ),
+        replacement=(
+            "            if v.is_int && !v.has_ub && !(v.has_lb && v.lb > 1.0) {\n"
+            "                v.ub = 1.0;\n"
+            "            }"
+        ),
+        description=(
+            "Reintroduces INTORG upper-bound clobbering to 1.0 when LO <= 1.0 has no UP bound."
         ),
     ),
 )

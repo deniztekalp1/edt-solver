@@ -624,6 +624,10 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let rep = check_solution(&prob, &[bad], Some(0.0), CheckTolerances::default());
             assert!(!rep.passed, "non-finite variable {bad} must fail");
+            assert!(
+                rep.max_bound_viol.is_infinite(),
+                "non-finite variable {bad} must record infinite max_bound_viol"
+            );
         }
         let rep_inf_obj = check_solution(
             &prob,
