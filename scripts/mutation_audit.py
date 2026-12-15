@@ -64,7 +64,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M01_dual_bound_drop_small_rc",
         category="dual-bound",
-        rel_path="crates/solver-core/src/lp/dual_simplex.rs",
+        rel_path="crates/solver-core/src/lp/safe_dual.rs",
         target=(
             "    for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {\n"
             "        b = add_directed(b, term_bound_down(c, l, u)?, false);\n"
