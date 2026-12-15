@@ -1,7 +1,21 @@
-//! Padberg-Van Roy-Wolsey Generalized Lifted Flow-Cover cut separator.
+//! Padberg-Van Roy-Wolsey Generalized Lifted Flow-Cover cut separator,
+//! including bounded multi-period / linking-variable equality aggregation.
+
+use std::collections::BTreeSet;
 
 use crate::cuts::Cut;
 use crate::cuts::pool::{CutContext, DenseAcc};
+use crate::lp::LpProblem;
+
+const MAX_SINGLE_ROW_LEN: usize = 200;
+const MAX_EQ_ROW_LEN: usize = 120;
+const MAX_AGG_ROWS: usize = 4;
+const MAX_AGG_ROW_NNZ: usize = 80;
+const MAX_AGG_CANDIDATES: usize = 400;
+const MAX_AGG_CUTS_PER_ROUND: usize = 40;
+const MAX_NEIGHBORS_PER_ROW: usize = 4;
+const MIN_MULT_ABS: f64 = 1e-3;
+const MAX_MULT_ABS: f64 = 1e3;
 
 #[derive(Clone, Copy)]
 struct FlowArc {
@@ -21,60 +35,349 @@ struct FlowRow {
     other_neg: Vec<(usize, f64, f64)>,
 }
 
+#[derive(Clone, Copy)]
+enum EqOcc {
+    None,
+    One(usize, f64),
+    Two((usize, f64), (usize, f64)),
+    Many,
+}
+
+#[derive(Clone, Copy)]
+struct EqEdge {
+    neighbor: usize,
+    link_col: usize,
+    coeff_neighbor: f64,
+    is_non_vub: bool,
+    lp_flow: f64,
+}
+
 /// Separates Padberg-Van Roy-Wolsey Generalized Lifted Flow-Cover inequalities on
-/// fixed-charge flow rows `sum_{N+} a_j y_j - sum_{N-} |a_j| y_j <= d` with `0 <= y_j <= u_j z_j`.
+/// single fixed-charge flow rows and bounded (2..=4 row) linking-variable equality aggregations.
 pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let mut cut_acc = DenseAcc::new(ctx.lp.num_cols);
 
     for r in 0..ctx.orig_num_rows {
-        let len = ctx.lp.row_starts[r + 1] - ctx.lp.row_starts[r];
-        if !(2..=200).contains(&len) {
+        let start = ctx.lp.row_starts[r];
+        let end = ctx.lp.row_starts[r + 1];
+        if !(2..=MAX_SINGLE_ROW_LEN).contains(&(end - start)) {
             continue;
         }
+        separate_row_both_dirs(
+            ctx,
+            &ctx.lp.row_cols[start..end]
+                .iter()
+                .copied()
+                .zip(ctx.lp.row_vals[start..end].iter().copied()),
+            ctx.lp.row_lhs[r],
+            ctx.lp.row_rhs[r],
+            &mut cut_acc,
+            out,
+        );
+    }
 
-        for dir in 0..2u8 {
-            let (row_sign, raw_rhs) = if dir == 0 {
-                if !ctx.lp.row_rhs[r].is_finite() {
-                    continue;
-                }
-                (1.0, ctx.lp.row_rhs[r])
-            } else {
-                if !ctx.lp.row_lhs[r].is_finite() {
-                    continue;
-                }
-                (-1.0, -ctx.lp.row_lhs[r])
-            };
+    separate_aggregated_eq_flow_covers(ctx, &mut cut_acc, out);
+}
 
-            let Some(flow) = extract_flow_row(ctx, r, row_sign, raw_rhs) else {
+#[inline]
+fn is_eq_row(lp: &LpProblem, r: usize) -> bool {
+    lp.row_lhs[r].is_finite()
+        && lp.row_rhs[r].is_finite()
+        && (lp.row_rhs[r] - lp.row_lhs[r]).abs() <= 1e-9
+}
+
+#[inline]
+fn exact_cancel_mult(a_cur: f64, a_next: f64) -> f64 {
+    if a_cur.to_bits() == (-a_next).to_bits() {
+        1.0
+    } else if a_cur.to_bits() == a_next.to_bits() {
+        -1.0
+    } else {
+        -a_cur / a_next
+    }
+}
+
+fn build_eq_link_graph(ctx: &CutContext<'_>) -> Vec<Vec<EqEdge>> {
+    let lp = ctx.lp;
+    let m = ctx.orig_num_rows;
+    let mut col_occ = vec![EqOcc::None; lp.num_cols];
+
+    for r in 0..m {
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        if !(2..=MAX_EQ_ROW_LEN).contains(&(end - start)) || !is_eq_row(lp, r) {
+            continue;
+        }
+        for pos in start..end {
+            let c = lp.row_cols[pos];
+            let v = lp.row_vals[pos];
+            if ctx.is_int[c] || v.abs() <= 1e-12 {
                 continue;
-            };
-            let Some(cover) = build_minimal_flow_cover(&flow) else {
-                continue;
-            };
-            if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, &mut cut_acc) {
-                out.push(cut);
             }
+            col_occ[c] = match col_occ[c] {
+                EqOcc::None => EqOcc::One(r, v),
+                EqOcc::One(r1, v1) if r1 != r => EqOcc::Two((r1, v1), (r, v)),
+                EqOcc::One(r1, v1) => EqOcc::One(r1, v1),
+                EqOcc::Two(_, _) | EqOcc::Many => EqOcc::Many,
+            };
+        }
+    }
+
+    let mut adj: Vec<Vec<EqEdge>> = vec![Vec::new(); m];
+    for (c, occ) in col_occ.into_iter().enumerate() {
+        let EqOcc::Two((r1, v1), (r2, v2)) = occ else {
+            continue;
+        };
+        if v1 * v2 >= 0.0 {
+            continue;
+        }
+        let ratio = (v1 / v2).abs();
+        if !(MIN_MULT_ABS..=MAX_MULT_ABS).contains(&ratio) {
+            continue;
+        }
+        let is_non_vub = ctx.vubs[c].is_none();
+        let lp_flow = if lp.col_lb[c].is_finite() {
+            (ctx.primal[c] - lp.col_lb[c]).max(0.0)
+        } else {
+            ctx.primal[c].abs()
+        };
+        adj[r1].push(EqEdge {
+            neighbor: r2,
+            link_col: c,
+            coeff_neighbor: v2,
+            is_non_vub,
+            lp_flow,
+        });
+        adj[r2].push(EqEdge {
+            neighbor: r1,
+            link_col: c,
+            coeff_neighbor: v1,
+            is_non_vub,
+            lp_flow,
+        });
+    }
+
+    for edges in &mut adj {
+        edges.sort_by(|a, b| {
+            b.is_non_vub
+                .cmp(&a.is_non_vub)
+                .then_with(|| b.lp_flow.total_cmp(&a.lp_flow))
+                .then_with(|| a.neighbor.cmp(&b.neighbor))
+                .then_with(|| a.link_col.cmp(&b.link_col))
+        });
+        edges.truncate(MAX_NEIGHBORS_PER_ROW);
+    }
+    adj
+}
+
+fn pick_next_chain_edge(
+    adj: &[Vec<EqEdge>],
+    rows_in_agg: &[usize],
+    agg_acc: &DenseAcc,
+) -> Option<(usize, f64)> {
+    // Prefer continuing from the most recently added row (natural multi-period chaining),
+    // falling back to earlier rows in the aggregate for small trees/stars.
+    for &r in rows_in_agg.iter().rev() {
+        for &edge in &adj[r] {
+            if rows_in_agg.contains(&edge.neighbor) {
+                continue;
+            }
+            if !agg_acc.idx.contains(&edge.link_col) {
+                continue;
+            }
+            let a_cur = agg_acc.vals[edge.link_col];
+            if a_cur.abs() <= 1e-12 || a_cur * edge.coeff_neighbor >= 0.0 {
+                continue;
+            }
+            let mult = exact_cancel_mult(a_cur, edge.coeff_neighbor);
+            if mult.is_finite() && (MIN_MULT_ABS..=MAX_MULT_ABS).contains(&mult.abs()) {
+                return Some((edge.neighbor, mult));
+            }
+        }
+    }
+    None
+}
+
+fn separate_aggregated_eq_flow_covers(
+    ctx: &CutContext<'_>,
+    cut_acc: &mut DenseAcc,
+    out: &mut Vec<Cut>,
+) {
+    let lp = ctx.lp;
+    let adj = build_eq_link_graph(ctx);
+    let mut agg_acc = DenseAcc::new(lp.num_cols);
+    let mut seen_sets: BTreeSet<Vec<usize>> = BTreeSet::new();
+    let mut candidates_tried = 0usize;
+    let mut seed_cuts: Vec<Cut> = Vec::new();
+    let mut agg_cuts: Vec<Cut> = Vec::new();
+
+    for r0 in 0..ctx.orig_num_rows {
+        if candidates_tried >= MAX_AGG_CANDIDATES {
+            break;
+        }
+        if adj[r0].is_empty() {
+            continue;
+        }
+        seed_cuts.clear();
+
+        for &first_edge in adj[r0].iter().take(2) {
+            if candidates_tried >= MAX_AGG_CANDIDATES {
+                break;
+            }
+            agg_acc.clear();
+            for pos in lp.row_starts[r0]..lp.row_starts[r0 + 1] {
+                agg_acc.add(lp.row_cols[pos], lp.row_vals[pos]);
+            }
+            let mut agg_lhs = lp.row_lhs[r0];
+            let mut agg_rhs = lp.row_rhs[r0];
+            let mut rows_in_agg = Vec::with_capacity(MAX_AGG_ROWS);
+            rows_in_agg.push(r0);
+
+            let a0 = agg_acc.vals[first_edge.link_col];
+            if a0.abs() <= 1e-12 || a0 * first_edge.coeff_neighbor >= 0.0 {
+                continue;
+            }
+            let mut next_step = Some((
+                first_edge.neighbor,
+                exact_cancel_mult(a0, first_edge.coeff_neighbor),
+            ));
+
+            while let Some((r_next, mult)) = next_step {
+                if !mult.is_finite() || !(MIN_MULT_ABS..=MAX_MULT_ABS).contains(&mult.abs()) {
+                    break;
+                }
+                if mult > 0.0 {
+                    agg_lhs += mult * lp.row_lhs[r_next];
+                    agg_rhs += mult * lp.row_rhs[r_next];
+                } else {
+                    agg_lhs += mult * lp.row_rhs[r_next];
+                    agg_rhs += mult * lp.row_lhs[r_next];
+                }
+                for pos in lp.row_starts[r_next]..lp.row_starts[r_next + 1] {
+                    agg_acc.add(lp.row_cols[pos], mult * lp.row_vals[pos]);
+                }
+                agg_acc.retain_nonzero(0.0);
+                rows_in_agg.push(r_next);
+
+                if agg_acc.idx.len() > MAX_AGG_ROW_NNZ
+                    || !agg_lhs.is_finite()
+                    || !agg_rhs.is_finite()
+                {
+                    break;
+                }
+
+                let mut canonical = rows_in_agg.clone();
+                canonical.sort_unstable();
+                if seen_sets.insert(canonical) {
+                    candidates_tried += 1;
+                    separate_row_both_dirs(
+                        ctx,
+                        &agg_acc.idx.iter().map(|&c| (c, agg_acc.vals[c])),
+                        agg_lhs,
+                        agg_rhs,
+                        cut_acc,
+                        &mut seed_cuts,
+                    );
+                }
+
+                if rows_in_agg.len() >= MAX_AGG_ROWS || candidates_tried >= MAX_AGG_CANDIDATES {
+                    break;
+                }
+                next_step = pick_next_chain_edge(&adj, &rows_in_agg, &agg_acc);
+            }
+        }
+
+        if let Some(best) = seed_cuts
+            .drain(..)
+            .filter(|c| c.efficacy > 0.10)
+            .max_by(|a, b| {
+                a.efficacy
+                    .total_cmp(&b.efficacy)
+                    .then_with(|| b.cols.len().cmp(&a.cols.len()))
+            })
+        {
+            agg_cuts.push(best);
+        }
+    }
+
+    agg_cuts.sort_by(|a, b| {
+        b.efficacy
+            .total_cmp(&a.efficacy)
+            .then_with(|| a.cols.len().cmp(&b.cols.len()))
+            .then_with(|| a.rhs.total_cmp(&b.rhs))
+    });
+    agg_cuts.truncate(MAX_AGG_CUTS_PER_ROUND);
+    out.extend(agg_cuts);
+}
+
+fn separate_row_both_dirs<I>(
+    ctx: &CutContext<'_>,
+    terms: &I,
+    row_lhs: f64,
+    row_rhs: f64,
+    cut_acc: &mut DenseAcc,
+    out: &mut Vec<Cut>,
+) where
+    I: Iterator<Item = (usize, f64)> + Clone,
+{
+    for dir in 0..2u8 {
+        let (row_sign, raw_rhs) = if dir == 0 {
+            if !row_rhs.is_finite() {
+                continue;
+            }
+            (1.0, row_rhs)
+        } else {
+            if !row_lhs.is_finite() {
+                continue;
+            }
+            (-1.0, -row_lhs)
+        };
+
+        let Some(flow) = extract_flow_row_from_terms(ctx, terms.clone(), row_sign, raw_rhs) else {
+            continue;
+        };
+        let Some(cover) = build_minimal_flow_cover(&flow) else {
+            continue;
+        };
+        if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, cut_acc) {
+            out.push(cut);
         }
     }
 }
 
-fn extract_flow_row(
+fn extract_flow_row_from_terms<I>(
     ctx: &CutContext<'_>,
-    r: usize,
+    terms: I,
     row_sign: f64,
     raw_rhs: f64,
-) -> Option<FlowRow> {
+) -> Option<FlowRow>
+where
+    I: Iterator<Item = (usize, f64)>,
+{
     let lp = ctx.lp;
     let mut d = raw_rhs;
     let mut n_plus = Vec::new();
     let mut n_minus = Vec::new();
     let mut other_neg = Vec::new();
 
-    for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-        let c = lp.row_cols[pos];
-        let a = row_sign * lp.row_vals[pos];
-        if a.abs() <= 1e-12 {
+    for (c, raw_a) in terms {
+        let a = row_sign * raw_a;
+        if a == 0.0 {
             continue;
+        }
+        if a.abs() <= 1e-12 {
+            if a > 0.0 {
+                if lp.col_lb[c].is_finite() {
+                    d -= a * lp.col_lb[c];
+                    continue;
+                }
+                return None;
+            }
+            if lp.col_ub[c].is_finite() {
+                d -= a * lp.col_ub[c];
+                continue;
+            }
+            return None;
         }
 
         if !ctx.is_int[c]

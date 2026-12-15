@@ -5,6 +5,15 @@ use crate::cuts::{
 };
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
+use crate::toggles::Component;
+
+const CUT_FAMILIES: [&str; 5] = [
+    Component::Cmir.as_str(),
+    Component::FlowCover.as_str(),
+    Component::KnapsackCover.as_str(),
+    Component::ZeroHalf.as_str(),
+    Component::Gmi.as_str(),
+];
 
 /// Reusable O(1)-clear sparse-over-dense `f64` accumulator for cut separators.
 pub(super) struct DenseAcc {
@@ -177,33 +186,131 @@ pub(super) fn finalize_and_filter_cut(
     })
 }
 
-/// Selects up to `limit` mutually orthogonal cuts in `O(selected * cut_nnz)` using `cos_work`.
-pub(super) fn select_orthogonal_cuts(pool: &[Cut], limit: usize, cos_work: &mut [f64]) -> Vec<Cut> {
-    let mut selected: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
-    for cand in pool {
-        if selected.len() >= limit {
+/// Scale-invariant cut quality score combining efficacy, support sparsity, and objective alignment.
+pub(super) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
+    let nnz = cut.cols.len() as f64;
+    let denom_nnz = max_cut_nnz.max(1) as f64;
+    let density = (nnz / denom_nnz).clamp(0.0, 1.0);
+    let sparsity_mult = 1.0 - 0.15 * density;
+
+    let obj_parallel = if obj_norm > 1e-12 && cut.norm > 1e-12 {
+        let mut dot = 0.0_f64;
+        for (&c, &v) in cut.cols.iter().zip(cut.vals.iter()) {
+            dot += obj[c] * v;
+        }
+        (dot.abs() / (obj_norm * cut.norm)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let obj_mult = 1.0 + 0.25 * obj_parallel;
+
+    cut.efficacy * sparsity_mult * obj_mult
+}
+
+fn is_orthogonal(cand: &Cut, selected: &[Cut], cos_work: &mut [f64]) -> bool {
+    for (&c, &v) in cand.cols.iter().zip(cand.vals.iter()) {
+        cos_work[c] = v;
+    }
+    let mut parallel = false;
+    for prev in selected {
+        let mut dot = 0.0_f64;
+        for (&c, &v) in prev.cols.iter().zip(prev.vals.iter()) {
+            dot += cos_work[c] * v;
+        }
+        let cos = (dot / (cand.norm * prev.norm).max(1e-15)).abs();
+        if cos > MAX_COSINE_SIM {
+            parallel = true;
             break;
         }
-        for (&c, &v) in cand.cols.iter().zip(cand.vals.iter()) {
-            cos_work[c] = v;
+    }
+    for &c in &cand.cols {
+        cos_work[c] = 0.0;
+    }
+    !parallel
+}
+
+/// Selects up to `limit` mutually orthogonal cuts in `O(selected * cut_nnz)`, reserving fair
+/// per-family quotas across active cut families before filling remaining slots by global score.
+pub(super) fn select_fair_orthogonal_cuts(
+    pool: &[Cut],
+    scores: &[f64],
+    limit: usize,
+    cos_work: &mut [f64],
+) -> Vec<Cut> {
+    if limit == 0 || pool.is_empty() {
+        return Vec::new();
+    }
+
+    let mut order: Vec<usize> = (0..pool.len()).collect();
+    order.sort_by(|&i, &j| {
+        scores[j]
+            .total_cmp(&scores[i])
+            .then_with(|| pool[j].efficacy.total_cmp(&pool[i].efficacy))
+            .then_with(|| pool[i].cols.len().cmp(&pool[j].cols.len()))
+            .then_with(|| pool[i].rhs.total_cmp(&pool[j].rhs))
+            .then_with(|| pool[i].family.cmp(pool[j].family))
+    });
+
+    let mut fam_buckets: Vec<(f64, usize, Vec<usize>)> = Vec::with_capacity(CUT_FAMILIES.len());
+    for (fam_rank, &fam) in CUT_FAMILIES.iter().enumerate() {
+        let bucket: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&idx| pool[idx].family == fam)
+            .collect();
+        if let Some(&top) = bucket.first() {
+            fam_buckets.push((scores[top], fam_rank, bucket));
         }
-        let mut parallel = false;
-        for prev in &selected {
-            let mut dot = 0.0_f64;
-            for (&c, &v) in prev.cols.iter().zip(prev.vals.iter()) {
-                dot += cos_work[c] * v;
+    }
+    fam_buckets.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut selected: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
+    let mut used = vec![false; pool.len()];
+
+    // Phase 1: Round-robin per-family quota reservation across active families (~75% of budget).
+    if fam_buckets.len() > 1 {
+        let quota = ((limit * 3) / (4 * fam_buckets.len())).clamp(1, 20);
+        let mut cursors = vec![0usize; fam_buckets.len()];
+        for _ in 0..quota {
+            if selected.len() >= limit {
+                break;
             }
-            let cos = (dot / (cand.norm * prev.norm).max(1e-15)).abs();
-            if cos > MAX_COSINE_SIM {
-                parallel = true;
+            let mut any_picked = false;
+            for (f_idx, (_, _, bucket)) in fam_buckets.iter().enumerate() {
+                if selected.len() >= limit {
+                    break;
+                }
+                while cursors[f_idx] < bucket.len() {
+                    let cand_idx = bucket[cursors[f_idx]];
+                    cursors[f_idx] += 1;
+                    if used[cand_idx] {
+                        continue;
+                    }
+                    if is_orthogonal(&pool[cand_idx], &selected, cos_work) {
+                        used[cand_idx] = true;
+                        selected.push(pool[cand_idx].clone());
+                        any_picked = true;
+                        break;
+                    }
+                }
+            }
+            if !any_picked {
                 break;
             }
         }
-        for &c in &cand.cols {
-            cos_work[c] = 0.0;
+    }
+
+    // Phase 2: Fill remaining budget globally by descending score.
+    for &cand_idx in &order {
+        if selected.len() >= limit {
+            break;
         }
-        if !parallel {
-            selected.push(cand.clone());
+        if used[cand_idx] {
+            continue;
+        }
+        if is_orthogonal(&pool[cand_idx], &selected, cos_work) {
+            used[cand_idx] = true;
+            selected.push(pool[cand_idx].clone());
         }
     }
     selected

@@ -30,6 +30,12 @@ BOTTLENECK_BUCKETS = (
     "weak_primal",
 )
 
+WEAK_ROOT_SUBBUCKETS = (
+    "pre_cut_lag",
+    "separation_lag",
+    "missing_root_snapshot",
+)
+
 SOLVER_ORDER = ("solver", "highs", "scip", "cbc")
 
 
@@ -90,6 +96,42 @@ def validate_unique_balanced_pairs(results: list[bench.RunResult]) -> list[str]:
     return warnings
 
 
+def compute_gap_pct(primal: float, dual: float) -> float:
+    denom = max(abs(primal), abs(dual), 1e-10)
+    return abs(primal - dual) / denom * 100.0
+
+
+def decompose_gap_difference(
+    s: bench.RunResult,
+    r: bench.RunResult,
+) -> tuple[float, float] | None:
+    """Shapley decomposition of `gap(s) - gap(r)` into `(primal_contribution, dual_contribution)` in pp.
+
+    Positive values mean `solver` is worse than `rival` along that component; negative means better.
+    Exact additivity holds: `primal_contribution + dual_contribution == gap(P_s, D_s) - gap(P_r, D_r)`.
+    """
+    if (
+        s.primal is None
+        or s.dual is None
+        or r.primal is None
+        or r.dual is None
+        or not (
+            math.isfinite(s.primal)
+            and math.isfinite(s.dual)
+            and math.isfinite(r.primal)
+            and math.isfinite(r.dual)
+        )
+    ):
+        return None
+    g_ss = compute_gap_pct(s.primal, s.dual)
+    g_rr = compute_gap_pct(r.primal, r.dual)
+    g_sr = compute_gap_pct(s.primal, r.dual)
+    g_rs = compute_gap_pct(r.primal, s.dual)
+    primal_contrib = 0.5 * ((g_sr - g_rr) + (g_ss - g_rs))
+    dual_contrib = 0.5 * ((g_rs - g_rr) + (g_ss - g_sr))
+    return primal_contrib, dual_contrib
+
+
 def compute_paired_coverage(
     by_inst: dict[str, dict[str, bench.RunResult]],
     base_solver: str,
@@ -115,6 +157,8 @@ def compute_paired_coverage(
     proofs_only_rival = 0
     common_gaps_ours: list[float] = []
     common_gaps_rival: list[float] = []
+    primal_contribs: list[float] = []
+    dual_contribs: list[float] = []
     missing_gap_ours = 0
     missing_gap_rival = 0
 
@@ -174,6 +218,13 @@ def compute_paired_coverage(
             assert s.gap_pct is not None and r.gap_pct is not None
             common_gaps_ours.append(s.gap_pct)
             common_gaps_rival.append(r.gap_pct)
+            decomp = decompose_gap_difference(s, r)
+            if decomp is not None:
+                primal_contribs.append(decomp[0])
+                dual_contribs.append(decomp[1])
+
+    mean_primal_c = round(statistics.mean(primal_contribs), 2) if primal_contribs else None
+    mean_dual_c = round(statistics.mean(dual_contribs), 2) if dual_contribs else None
 
     return {
         "rival": rival,
@@ -196,6 +247,9 @@ def compute_paired_coverage(
         "common_mean_gap_rival_pct": (
             round(statistics.mean(common_gaps_rival), 2) if common_gaps_rival else None
         ),
+        "primal_contribution": mean_primal_c,
+        "dual_contribution": mean_dual_c,
+        "gap_decomp_n": len(primal_contribs),
         "missing_gap_ours": missing_gap_ours,
         "missing_gap_rival": missing_gap_rival,
     }
@@ -379,6 +433,12 @@ def is_loss_against(s: bench.RunResult, r: bench.RunResult) -> tuple[bool, float
     return False, 0.0
 
 
+def _finite_opt(val: float | None) -> float | None:
+    if val is not None and math.isfinite(val):
+        return val
+    return None
+
+
 def _root_bound(r: bench.RunResult) -> float | None:
     if r.root_bound_after_cuts is not None and math.isfinite(r.root_bound_after_cuts):
         return r.root_bound_after_cuts
@@ -387,6 +447,47 @@ def _root_bound(r: bench.RunResult) -> float | None:
     if (r.nodes is None or r.nodes <= 1) and r.dual is not None and math.isfinite(r.dual):
         return r.dual
     return None
+
+
+def classify_weak_root_subbucket(
+    s: bench.RunResult,
+    r: bench.RunResult,
+) -> tuple[str, str]:
+    """Splits a `weak_root_bound` diagnosis into `pre_cut_lag`, `separation_lag`, or `missing_root_snapshot`."""
+    s_pre = _finite_opt(s.root_lp_bound)
+    s_post = _finite_opt(s.root_bound_after_cuts)
+    r_pre = _finite_opt(r.root_lp_bound)
+    r_post = _finite_opt(r.root_bound_after_cuts)
+
+    missing = [
+        label
+        for label, val in (
+            ("s.root_lp", s_pre),
+            ("s.root_after_cuts", s_post),
+            ("r.root_lp", r_pre),
+            ("r.root_after_cuts", r_post),
+        )
+        if val is None
+    ]
+    if missing:
+        return (
+            "missing_root_snapshot",
+            f"missing {', '.join(missing)}",
+        )
+
+    assert s_pre is not None and s_post is not None and r_pre is not None and r_post is not None
+    pre_lag = r_pre - s_pre
+    sep_lag = (r_post - r_pre) - (s_post - s_pre)
+    scale = max(1.0, abs(r_post), abs(s_post))
+    pre_pct = pre_lag / scale * 100.0
+    sep_pct = sep_lag / scale * 100.0
+    detail = (
+        f"pre_lag={pre_lag:.4g} ({pre_pct:+.2f}%), sep_lag={sep_lag:.4g} ({sep_pct:+.2f}%); "
+        f"s={s_pre:.4g}->{s_post:.4g} vs r={r_pre:.4g}->{r_post:.4g}"
+    )
+    if pre_lag >= sep_lag:
+        return ("pre_cut_lag", detail)
+    return ("separation_lag", detail)
 
 
 def classify_bottleneck(
@@ -442,9 +543,10 @@ def classify_bottleneck(
 
     # 2. weak_root_bound
     if root_rel_lag is not None and (root_rel_lag > 0.01 or root_gap_closed_lag):
+        sub, sub_detail = classify_weak_root_subbucket(s, r)
         return (
             "weak_root_bound",
-            f"root_bound={s_rb:.4g} vs rival={r_rb:.4g} (lag={root_rel_lag * 100:.2f}%)",
+            f"[{sub}] root_bound={s_rb:.4g} vs rival={r_rb:.4g} (lag={root_rel_lag * 100:.2f}%; {sub_detail})",
         )
     if (
         s_rb is None
@@ -452,9 +554,10 @@ def classify_bottleneck(
         and dual_rel_lag > 0.01
         and (s.nodes is None or s.nodes <= 1)
     ):
+        sub, sub_detail = classify_weak_root_subbucket(s, r)
         return (
             "weak_root_bound",
-            f"dual={s.dual:.4g} vs rival={r.dual:.4g} at root (lag={dual_rel_lag * 100:.2f}%)",
+            f"[{sub}] dual={s.dual:.4g} vs rival={r.dual:.4g} at root (lag={dual_rel_lag * 100:.2f}%; {sub_detail})",
         )
 
     # 3. weak_primal (when dual is competitive, or no feasible solution while dual is close)
@@ -500,9 +603,10 @@ def classify_bottleneck(
             f"primal={s.primal:.4g} vs rival={r.primal:.4g} (lag={primal_rel_lag * 100:.2f}%)",
         )
     if dual_rel_lag is not None and dual_rel_lag > 0.01:
+        sub, sub_detail = classify_weak_root_subbucket(s, r)
         return (
             "weak_root_bound",
-            f"dual={s.dual:.4g} vs rival={r.dual:.4g} (lag={dual_rel_lag * 100:.2f}%)",
+            f"[{sub}] dual={s.dual:.4g} vs rival={r.dual:.4g} (lag={dual_rel_lag * 100:.2f}%; {sub_detail})",
         )
     if s_ips is not None and r_ips is not None and r_ips > 1.5 * s_ips:
         return (
@@ -539,6 +643,7 @@ def compute_bottleneck_pareto(
             continue
         r = smap[worst_rival]
         bucket, reason = classify_bottleneck(s, r, time_limit)
+        subbucket = classify_weak_root_subbucket(s, r)[0] if bucket == "weak_root_bound" else None
         buckets[bucket].append(
             {
                 "instance": inst,
@@ -550,6 +655,7 @@ def compute_bottleneck_pareto(
                 "r_time": r.wall_time_s,
                 "s_gap": effective_gap_pct(s),
                 "r_gap": effective_gap_pct(r),
+                "subbucket": subbucket,
                 "reason": reason,
             }
         )
@@ -623,9 +729,10 @@ def format_report(
         lines.append("### 1B. Paired Coverage & Common-Subset Gap (`solver` vs Rivals, valid pairs only)")
         lines.append(
             "| Matchup | Valid Pairs | Both | Only Ours (p+inf) | Only Rival (p+inf) | Neither | "
-            "Proofs Only Ours / Rival | Common Unsolved Gap (ours vs rival, n) | Missing Gaps (ours / rival) |"
+            "Proofs Only Ours / Rival | Common Unsolved Gap (ours vs rival, n) | "
+            "Gap Decomp (primal / dual pp) | Missing Gaps (ours / rival) |"
         )
-        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for rival in rivals:
             pc = compute_paired_coverage(by_inst, "solver", rival)
             paired_all[f"solver_vs_{rival}"] = pc
@@ -636,12 +743,19 @@ def format_report(
                 )
             else:
                 cg_str = "— (n=0)"
+            if pc["gap_decomp_n"] > 0:
+                gd_str = (
+                    f"{pc['primal_contribution']:+.2f} / {pc['dual_contribution']:+.2f} "
+                    f"(n={pc['gap_decomp_n']})"
+                )
+            else:
+                gd_str = "— (n=0)"
             lines.append(
                 f"| `solver` vs `{rival}` | {pc['valid_pairs']} | {pc['both_covered']} | "
                 f"{pc['only_ours']} ({pc['only_ours_primal']}p+{pc['only_ours_proof_no_primal']}inf) | "
                 f"{pc['only_rival']} ({pc['only_rival_primal']}p+{pc['only_rival_proof_no_primal']}inf) | "
                 f"{pc['neither']} | {pc['proofs_only_ours']} / {pc['proofs_only_rival']} | "
-                f"{cg_str} | {pc['missing_gap_ours']} / {pc['missing_gap_rival']} |"
+                f"{cg_str} | {gd_str} | {pc['missing_gap_ours']} / {pc['missing_gap_rival']} |"
             )
         excluded_notes: list[str] = []
         for rival in rivals:
@@ -680,11 +794,16 @@ def format_report(
     # 3. Automated Root-Cause Bottleneck Pareto
     pareto: dict[str, list[dict]] = {}
     pareto_counts: dict[str, int] = {}
+    weak_root_breakdown: dict[str, int] = {sub: 0 for sub in WEAK_ROOT_SUBBUCKETS}
     if "solver" in solvers and rivals:
         compare_rivals = [r for r in ("highs", "scip") if r in rivals] or rivals
         pareto = compute_bottleneck_pareto(by_inst, compare_rivals, time_limit)
         total_losses = sum(len(v) for v in pareto.values())
         pareto_counts = {b: len(pareto[b]) for b in BOTTLENECK_BUCKETS}
+        weak_root_breakdown = {
+            sub: sum(1 for it in pareto["weak_root_bound"] if it.get("subbucket") == sub)
+            for sub in WEAK_ROOT_SUBBUCKETS
+        }
 
         lines.append("")
         lines.append(
@@ -696,6 +815,11 @@ def format_report(
         for b, items in sorted(pareto.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             share = (100.0 * len(items) / total_losses) if total_losses else 0.0
             lines.append(f"| `{b}` | {len(items)} | {share:.1f}% |")
+            if b == "weak_root_bound" and items:
+                for sub in WEAK_ROOT_SUBBUCKETS:
+                    scnt = weak_root_breakdown[sub]
+                    sshare = (100.0 * scnt / total_losses) if total_losses else 0.0
+                    lines.append(f"|   ↳ `{sub}` | {scnt} | {sshare:.1f}% |")
 
         for b, items in sorted(pareto.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             if not items:
@@ -723,6 +847,7 @@ def format_report(
         "paired_coverage": paired_all,
         "head_to_head": h2h_all,
         "bottleneck_pareto": pareto_counts,
+        "weak_root_breakdown": weak_root_breakdown,
     }
     return "\n".join(lines), summary
 
