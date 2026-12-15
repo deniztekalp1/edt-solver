@@ -28,9 +28,14 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
         return PassResult::Unchanged;
     }
 
-    let col_rows = st.build_col_incidence(usize::MAX, 1e-13);
+    let Some(col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+        return PassResult::Unchanged;
+    };
     let mut eq_rows: Vec<(usize, usize)> = Vec::new();
     for i in 0..m {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return PassResult::Unchanged;
+        }
         if !st.is_eq_row(i, 1e-11) {
             continue;
         }

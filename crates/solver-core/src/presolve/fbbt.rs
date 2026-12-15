@@ -165,13 +165,16 @@ fn tighten_binary_row_coeffs(st: &mut PresolveState<'_>, i: usize) -> bool {
     false
 }
 
-/// Pass C: Fixes unlocked variables strictly pushed by the objective toward a finite bound.
-pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>) -> bool {
+/// Pass C: Dual-locking variable fixing for zero-lock variables with favorable or zero cost.
+pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>, budget: Budget) -> bool {
     let n = st.num_vars();
     let mut down_locks = vec![0u32; n];
     let mut up_locks = vec![0u32; n];
 
     for i in 0..st.active_rows.len() {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return false;
+        }
         if !st.active_rows[i] {
             continue;
         }
@@ -201,13 +204,21 @@ pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>) -> bool {
         ObjSense::Maximize => -1.0,
     };
 
+    let allow_zero_cost = st.debug_sol.is_none();
     let mut changed = false;
     for j in 0..n {
         if st.substituted[j] || (st.ub[j] - st.lb[j]).abs() <= BOUND_TOL {
             continue;
         }
         let c_min = obj_sign * st.work_obj[j];
-        if down_locks[j] == 0 && c_min > 1e-9 && st.lb[j].is_finite() {
+        let fix_lb = down_locks[j] == 0
+            && st.lb[j].is_finite()
+            && (c_min > 1e-9 || (allow_zero_cost && c_min >= 0.0));
+        let fix_ub = !fix_lb
+            && up_locks[j] == 0
+            && st.ub[j].is_finite()
+            && (c_min < -1e-9 || (allow_zero_cost && c_min <= 0.0));
+        if fix_lb {
             if let Some(dbg) = st.debug_sol {
                 dbg.check_var_bound(
                     ColIdx(j as u32),
@@ -219,7 +230,7 @@ pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>) -> bool {
             st.ub[j] = st.lb[j];
             st.stats.bounds_tightened += 1;
             changed = true;
-        } else if up_locks[j] == 0 && c_min < -1e-9 && st.ub[j].is_finite() {
+        } else if fix_ub {
             if let Some(dbg) = st.debug_sol {
                 dbg.check_var_bound(
                     ColIdx(j as u32),
@@ -256,9 +267,12 @@ pub(super) fn quantize_ratio_bits(ratio: f64) -> u64 {
 }
 
 /// Pass D: Detects and merges parallel/duplicate rows using zero-allocation `u64` hashing.
-pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>) -> PassResult {
+pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>, budget: Budget) -> PassResult {
     let mut buckets: Vec<(usize, u64, usize)> = Vec::new();
     for i in 0..st.active_rows.len() {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return PassResult::Unchanged;
+        }
         if !st.active_rows[i] {
             continue;
         }
@@ -273,13 +287,18 @@ pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>) -> PassResult {
 
     let mut changed = false;
     let mut start = 0usize;
+    let mut processed = 0usize;
     while start < buckets.len() {
+        if processed.is_multiple_of(1024) && budget.is_time_exceeded() {
+            break;
+        }
         let (cnt, h, _) = buckets[start];
         let mut end = start + 1;
         while end < buckets.len() && buckets[end].0 == cnt && buckets[end].1 == h {
             end += 1;
         }
         if end - start >= 2 {
+            processed += end - start;
             match merge_parallel_row_bucket(st, &buckets[start..end]) {
                 PassResult::Infeasible => return PassResult::Infeasible,
                 PassResult::Changed => changed = true,

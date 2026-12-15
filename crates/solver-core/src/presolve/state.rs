@@ -1,5 +1,6 @@
 //! Shared mutable working state and activity helpers for MILP presolve passes.
 
+use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
@@ -139,8 +140,21 @@ impl<'a> PresolveState<'a> {
         max_row_len: usize,
         coeff_tol: f64,
     ) -> Vec<Vec<usize>> {
+        self.build_col_incidence_budgeted(max_row_len, coeff_tol, Budget::unbounded())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn build_col_incidence_budgeted(
+        &self,
+        max_row_len: usize,
+        coeff_tol: f64,
+        budget: Budget,
+    ) -> Option<Vec<Vec<usize>>> {
         let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); self.num_vars()];
         for i in 0..self.active_rows.len() {
+            if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+                return None;
+            }
             if !self.active_rows[i] || self.row_cols[i].len() > max_row_len {
                 continue;
             }
@@ -150,7 +164,7 @@ impl<'a> PresolveState<'a> {
                 }
             }
         }
-        col_rows
+        Some(col_rows)
     }
 
     pub(super) fn substitute_col_in_rows(

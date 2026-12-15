@@ -8,6 +8,7 @@
 //! 5. Exact 2-variable equality, singleton-column, and implied-free substitutions.
 //! 6. Unbounded GF(2) parity presolve and budgeted deterministic binary probing.
 
+mod aggregator;
 mod dom_cols;
 mod fbbt;
 mod gf2;
@@ -20,6 +21,9 @@ mod substitutions;
 
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
+use crate::presolve::aggregator::{
+    eliminate_singleton_ineq_cols, substitute_binary_forcing_eqs, substitute_implied_free_cols,
+};
 use crate::presolve::dom_cols::run_dominated_rows_and_cols;
 use crate::presolve::fbbt::{
     apply_dual_locking, merge_parallel_rows, run_fbbt_and_coeff_tightening,
@@ -30,9 +34,7 @@ use crate::presolve::probing::run_binary_probing;
 use crate::presolve::row_enum::run_small_row_enumeration;
 use crate::presolve::sparsify::{run_implied_int_and_gcd, run_sparsify};
 use crate::presolve::state::{PassResult, PresolveState};
-use crate::presolve::substitutions::{
-    eliminate_singleton_eq_cols, substitute_implied_free_cols, substitute_two_var_equalities,
-};
+use crate::presolve::substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities};
 use crate::problem::MipProblem;
 use crate::stats::PresolvePassStats;
 use crate::toggles::{Component, SolverToggles};
@@ -335,6 +337,16 @@ struct RoundTrack {
     sparsify_done: bool,
     probing_rounds: u8,
     probing_exhausted: bool,
+    last_pcols_sig: Option<(usize, usize, usize)>,
+    last_dom_sig: Option<(usize, usize, usize)>,
+}
+
+fn state_sig(st: &PresolveState<'_>) -> (usize, usize, usize) {
+    (
+        st.stats.bounds_tightened,
+        st.stats.vars_substituted,
+        st.stats.rows_removed,
+    )
 }
 
 fn timed_pass(
@@ -372,7 +384,9 @@ fn run_presolve_round(
     if budget.is_time_exceeded() {
         return PassResult::Unchanged;
     }
-    if timed_bool(st, "dual_locking", &mut track.cur_nnz, apply_dual_locking) {
+    if timed_bool(st, "dual_locking", &mut track.cur_nnz, |s| {
+        apply_dual_locking(s, budget)
+    }) {
         changed = true;
     }
     if budget.is_time_exceeded() {
@@ -380,19 +394,23 @@ fn run_presolve_round(
     }
     let run_slow = round == 0 || !changed;
     if run_slow {
-        match timed_pass(st, "parallel_rows", &mut track.cur_nnz, merge_parallel_rows) {
+        match timed_pass(st, "parallel_rows", &mut track.cur_nnz, |s| {
+            merge_parallel_rows(s, budget)
+        }) {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
             PassResult::Unchanged => {}
         }
     }
     if toggles.is_enabled(Component::TwoVarSub) && run_slow && !budget.is_time_exceeded() {
-        match timed_pass(
-            st,
-            "two_var_sub",
-            &mut track.cur_nnz,
-            substitute_two_var_equalities,
-        ) {
+        if timed_bool(st, "bin_force_eq", &mut track.cur_nnz, |s| {
+            substitute_binary_forcing_eqs(s, budget)
+        }) {
+            changed = true;
+        }
+        match timed_pass(st, "two_var_sub", &mut track.cur_nnz, |s| {
+            substitute_two_var_equalities(s, budget)
+        }) {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
             PassResult::Unchanged => {}
@@ -403,6 +421,15 @@ fn run_presolve_round(
         && !budget.is_time_exceeded()
         && timed_bool(st, "singleton_col", &mut track.cur_nnz, |s| {
             eliminate_singleton_eq_cols(s, budget)
+        })
+    {
+        changed = true;
+    }
+    if toggles.is_enabled(Component::SingletonCol)
+        && run_slow
+        && !budget.is_time_exceeded()
+        && timed_bool(st, "singleton_ineq", &mut track.cur_nnz, |s| {
+            eliminate_singleton_ineq_cols(s, budget)
         })
     {
         changed = true;
@@ -418,12 +445,15 @@ fn run_presolve_round(
     }
     if toggles.is_enabled(Component::ParallelCols)
         && run_slow
+        && track.last_pcols_sig != Some(state_sig(st))
         && !budget.is_time_exceeded()
-        && timed_bool(st, "parallel_cols", &mut track.cur_nnz, |s| {
-            eliminate_parallel_cols(s, budget)
-        })
     {
-        changed = true;
+        if timed_bool(st, "parallel_cols", &mut track.cur_nnz, |s| {
+            eliminate_parallel_cols(s, budget)
+        }) {
+            changed = true;
+        }
+        track.last_pcols_sig = Some(state_sig(st));
     }
     if !changed {
         return run_presolve_deep_passes(st, budget, toggles, track);
@@ -447,10 +477,16 @@ fn run_presolve_deep_passes(
             PassResult::Unchanged => {}
         }
     }
-    if toggles.is_enabled(Component::DomCols) && !changed && !budget.is_time_exceeded() {
-        match timed_pass(st, "dom_cols", &mut track.cur_nnz, |s| {
+    if toggles.is_enabled(Component::DomCols)
+        && !changed
+        && track.last_dom_sig != Some(state_sig(st))
+        && !budget.is_time_exceeded()
+    {
+        let dom_res = timed_pass(st, "dom_cols", &mut track.cur_nnz, |s| {
             run_dominated_rows_and_cols(s, budget)
-        }) {
+        });
+        track.last_dom_sig = Some(state_sig(st));
+        match dom_res {
             PassResult::Infeasible => return PassResult::Infeasible,
             PassResult::Changed => changed = true,
             PassResult::Unchanged => {}
@@ -531,6 +567,8 @@ pub fn presolve_mip_with_options(
         sparsify_done: false,
         probing_rounds: 0,
         probing_exhausted: false,
+        last_pcols_sig: None,
+        last_dom_sig: None,
     };
 
     for round in 0..MAX_PRESOLVE_ROUNDS {

@@ -1,25 +1,33 @@
-//! Exact equality-row substitutions: 2-var equalities, singleton slack columns, and implied-free columns.
+//! Exact equality-row substitutions: 2-var equalities and singleton slack columns.
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
-use crate::presolve::state::{PassResult, PresolveState, compute_row_activity};
+use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::{BOUND_TOL, INT_ROUND_TOL, LinearSub, MAX_FINITE_BOUND, PostsolveOp};
 use crate::problem::VarType;
 use std::collections::BTreeSet;
 
 /// Pass E1: Substitutes variables out of 2-unfixed-variable equality rows `a_1 x_1 + a_2 x_2 = b`
 /// when integrality and numerical conditioning are preserved exactly.
-pub(super) fn substitute_two_var_equalities(st: &mut PresolveState<'_>) -> PassResult {
+pub(super) fn substitute_two_var_equalities(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+) -> PassResult {
     let m = st.active_rows.len();
     let has_eq = (0..m).any(|i| st.is_eq_row(i, 1e-11) && st.row_cols[i].len() >= 2);
     if !has_eq {
         return PassResult::Unchanged;
     }
 
-    let mut col_rows = st.build_col_incidence(usize::MAX, 1e-13);
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+        return PassResult::Unchanged;
+    };
     let mut changed = false;
 
     for i in 0..m {
+        if i.is_multiple_of(2048) && budget.is_time_exceeded() {
+            break;
+        }
         if !st.is_eq_row(i, 1e-11) {
             continue;
         }
@@ -90,7 +98,7 @@ fn select_two_var_sub(
     };
 
     for (elim, a_e, target, a_t, elim_int, target_int) in candidates {
-        if col_rows[elim].len() > 32 {
+        if col_rows[elim].len() > 1_024 {
             continue;
         }
         let raw_alpha = -a_t / a_e;
@@ -198,6 +206,9 @@ pub(super) fn eliminate_singleton_eq_cols(st: &mut PresolveState<'_>, budget: Bu
 
     let mut col_deg = vec![0u8; st.num_vars()];
     for i in 0..m {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return false;
+        }
         if !st.active_rows[i] {
             continue;
         }
@@ -404,178 +415,4 @@ fn fold_singleton_pivot(st: &mut PresolveState<'_>, i: usize, piv_pos: usize, rh
         st.check_row_paranoia(i, "presolve_singleton_col_le", "presolve_singleton_col_ge");
     }
     true
-}
-
-const MAX_AGG_ROW_LEN: usize = 10;
-const MAX_AGG_COL_DEG: usize = 6;
-
-/// Pass E3: Aggregates implied-free continuous columns in small equality rows with bounded fill-in.
-pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool {
-    let m = st.active_rows.len();
-    let has_candidate_row = (0..m).any(|i| {
-        st.is_eq_row(i, 1e-11)
-            && (2..=MAX_AGG_ROW_LEN).contains(&st.row_cols[i].len())
-            && st.row_cols[i].iter().any(|&j| {
-                !st.substituted[j] && st.var_types[j] == VarType::Continuous && !st.is_fixed(j)
-            })
-    });
-    if !has_candidate_row {
-        return false;
-    }
-
-    let mut col_rows = st.build_col_incidence(usize::MAX, 1e-13);
-    let mut changed = false;
-
-    for i in 0..m {
-        if i.is_multiple_of(2048) && budget.is_time_exceeded() {
-            break;
-        }
-        if !st.is_eq_row(i, 1e-11) || !(2..=MAX_AGG_ROW_LEN).contains(&st.row_cols[i].len()) {
-            continue;
-        }
-        let rhs_b = f64::midpoint(st.row_lhs[i], st.row_rhs[i]);
-        let Some(piv_pos) = select_implied_free_pivot(st, i, rhs_b, &col_rows) else {
-            continue;
-        };
-        apply_implied_free_sub(st, i, piv_pos, rhs_b, &mut col_rows);
-        changed = true;
-    }
-    changed
-}
-
-fn select_implied_free_pivot(
-    st: &PresolveState<'_>,
-    i: usize,
-    rhs_b: f64,
-    col_rows: &[Vec<usize>],
-) -> Option<usize> {
-    let row_len = st.row_cols[i].len();
-    let mut row_max_abs = 0.0_f64;
-    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if st.substituted[j] {
-            return None;
-        }
-        row_max_abs = row_max_abs.max(a.abs());
-    }
-    if row_max_abs <= 1e-12 {
-        return None;
-    }
-
-    let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
-    let mut best_cand: Option<(usize, f64, usize)> = None;
-
-    for (pos, (&j, &a_j)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if st.var_types[j] != VarType::Continuous
-            || st.substituted[j]
-            || st.is_fixed(j)
-            || a_j.abs() < 1e-6
-            || a_j.abs() < 1e-4 * row_max_abs
-            || (st.work_obj[j] / a_j).abs() > 1e6
-        {
-            continue;
-        }
-
-        let col_deg = col_rows[j]
-            .iter()
-            .filter(|&&r| st.active_rows[r])
-            .take(MAX_AGG_COL_DEG + 1)
-            .count();
-        if !(2..=MAX_AGG_COL_DEG).contains(&col_deg) {
-            continue;
-        }
-        let fill_est = (row_len - 1) * (col_deg - 1);
-        if fill_est > row_len + col_deg + 4 {
-            continue;
-        }
-
-        let min_wo = act.min_without(a_j, st.lb[j], st.ub[j]);
-        let max_wo = act.max_without(a_j, st.lb[j], st.ub[j]);
-        let (imp_lb, imp_ub) = if a_j > 0.0 {
-            (
-                max_wo.map_or(f64::NEG_INFINITY, |mx| (rhs_b - mx) / a_j),
-                min_wo.map_or(f64::INFINITY, |mn| (rhs_b - mn) / a_j),
-            )
-        } else {
-            (
-                min_wo.map_or(f64::NEG_INFINITY, |mn| (rhs_b - mn) / a_j),
-                max_wo.map_or(f64::INFINITY, |mx| (rhs_b - mx) / a_j),
-            )
-        };
-        let lb_ok = !st.lb[j].is_finite() || (imp_lb.is_finite() && imp_lb >= st.lb[j] - 1e-9);
-        let ub_ok = !st.ub[j].is_finite() || (imp_ub.is_finite() && imp_ub <= st.ub[j] + 1e-9);
-        if !lb_ok || !ub_ok {
-            continue;
-        }
-
-        let cond_ok = col_rows[j].iter().all(|&r2| {
-            if r2 == i || !st.active_rows[r2] {
-                return true;
-            }
-            st.row_cols[r2]
-                .iter()
-                .position(|&c| c == j)
-                .is_none_or(|p2| {
-                    let mult = st.row_vals[r2][p2] / a_j;
-                    mult.is_finite() && mult.abs() <= 1e4
-                })
-        });
-        if !cond_ok {
-            continue;
-        }
-
-        let better =
-            best_cand.is_none_or(|(bf, ba, _)| fill_est < bf || (fill_est == bf && a_j.abs() > ba));
-        if better {
-            best_cand = Some((fill_est, a_j.abs(), pos));
-        }
-    }
-    best_cand.map(|(_, _, pos)| pos)
-}
-
-fn apply_implied_free_sub(
-    st: &mut PresolveState<'_>,
-    i: usize,
-    piv_pos: usize,
-    rhs_b: f64,
-    col_rows: &mut [Vec<usize>],
-) {
-    let elim = st.row_cols[i][piv_pos];
-    let a_j = st.row_vals[i][piv_pos];
-    let const_offset = rhs_b / a_j;
-
-    let mut sub_terms = Vec::with_capacity(st.row_cols[i].len() - 1);
-    for (p, (&k, &a_k)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if p != piv_pos && a_k.abs() > 1e-13 {
-            sub_terms.push((k, -a_k / a_j));
-        }
-    }
-
-    let obj_e = st.work_obj[elim];
-    if obj_e != 0.0 {
-        st.obj_offset += obj_e * const_offset;
-        for &(k, w_k) in &sub_terms {
-            st.work_obj[k] += obj_e * w_k;
-        }
-        st.work_obj[elim] = 0.0;
-    }
-
-    st.active_rows[i] = false;
-    st.substituted[elim] = true;
-    st.stats.rows_removed += 1;
-    st.stats.vars_substituted += 1;
-
-    st.substitute_col_in_rows(
-        i,
-        elim,
-        const_offset,
-        &sub_terms,
-        col_rows,
-        Some(("presolve_implied_free_le", "presolve_implied_free_ge")),
-    );
-
-    st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
-        elim_orig: elim,
-        offset: const_offset,
-        terms: sub_terms,
-    }));
 }
