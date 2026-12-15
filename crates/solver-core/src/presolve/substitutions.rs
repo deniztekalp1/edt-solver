@@ -1,4 +1,4 @@
-//! Exact equality-row substitutions: 2-var equalities and singleton slack columns.
+//! Exact equality-row substitutions: 2-var equalities and singleton equality/inequality columns.
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
@@ -14,17 +14,38 @@ pub(super) fn substitute_two_var_equalities(
     budget: Budget,
 ) -> PassResult {
     let m = st.active_rows.len();
-    let has_eq = (0..m).any(|i| st.is_eq_row(i, 1e-11) && st.row_cols[i].len() >= 2);
-    if !has_eq {
-        return PassResult::Unchanged;
+    let mut first_row = None;
+    for i in 0..m {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return PassResult::Unchanged;
+        }
+        if !st.is_eq_row(i, 1e-11) || st.row_cols[i].len() < 2 {
+            continue;
+        }
+        let mut unfixed = 0usize;
+        for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+            if a.abs() > 1e-13 && !st.substituted[j] && !st.is_fixed(j) {
+                unfixed += 1;
+                if unfixed > 2 {
+                    break;
+                }
+            }
+        }
+        if unfixed == 2 {
+            first_row = Some(i);
+            break;
+        }
     }
+    let Some(start_row) = first_row else {
+        return PassResult::Unchanged;
+    };
 
     let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
         return PassResult::Unchanged;
     };
     let mut changed = false;
 
-    for i in 0..m {
+    for i in start_row..m {
         if i.is_multiple_of(2048) && budget.is_time_exceeded() {
             break;
         }
@@ -415,4 +436,32 @@ fn fold_singleton_pivot(st: &mut PresolveState<'_>, i: usize, piv_pos: usize, rh
         st.check_row_paranoia(i, "presolve_singleton_col_le", "presolve_singleton_col_ge");
     }
     true
+}
+
+pub(super) fn is_exact_int_row_pivot(
+    st: &PresolveState<'_>,
+    i: usize,
+    piv_pos: usize,
+    a_j: f64,
+    rhs_b: f64,
+) -> bool {
+    let mut fixed_shift = 0.0_f64;
+    for (p, (&k, &a_k)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
+        if p == piv_pos || a_k.abs() <= 1e-13 || st.substituted[k] {
+            continue;
+        }
+        if st.is_fixed(k) {
+            fixed_shift += a_k * st.fixed_val(k);
+            continue;
+        }
+        if !matches!(st.var_types[k], VarType::Binary | VarType::Integer) {
+            return false;
+        }
+        let ratio = a_k / a_j;
+        if !ratio.is_finite() || (ratio - ratio.round()).abs() > 1e-9 {
+            return false;
+        }
+    }
+    let b_div = (rhs_b - fixed_shift) / a_j;
+    b_div.is_finite() && (b_div - b_div.round()).abs() <= 1e-9
 }

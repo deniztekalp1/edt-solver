@@ -39,6 +39,18 @@ pub(super) fn run_fbbt_and_coeff_tightening(
             changed = true;
             continue;
         }
+        let is_strict_ranged = st.row_lhs[i].is_finite()
+            && st.row_rhs[i].is_finite()
+            && st.row_rhs[i] - st.row_lhs[i] > 1e-9;
+        if is_strict_ranged {
+            if lb_red {
+                st.row_lhs[i] = f64::NEG_INFINITY;
+                changed = true;
+            } else if ub_red {
+                st.row_rhs[i] = f64::INFINITY;
+                changed = true;
+            }
+        }
 
         let lhs = st.row_lhs[i];
         let rhs = st.row_rhs[i];
@@ -315,6 +327,8 @@ pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>, budget: Budget) ->
     }
 }
 
+const MAX_PARALLEL_ROW_LEN: usize = 16_384;
+
 fn hash_row_for_parallel(st: &PresolveState<'_>, i: usize) -> Option<(usize, u64)> {
     let mut cnt = 0usize;
     let mut min_c = usize::MAX;
@@ -324,7 +338,7 @@ fn hash_row_for_parallel(st: &PresolveState<'_>, i: usize) -> Option<(usize, u64
             continue;
         }
         cnt += 1;
-        if cnt > 256 {
+        if cnt > MAX_PARALLEL_ROW_LEN {
             return None;
         }
         if j < min_c {
@@ -421,7 +435,7 @@ fn extract_parallel_row_sig(st: &PresolveState<'_>, i: usize) -> Option<Parallel
             shift += a * f64::midpoint(st.lb[j], st.ub[j]);
         } else {
             pairs.push((j, a));
-            if pairs.len() > 256 {
+            if pairs.len() > MAX_PARALLEL_ROW_LEN {
                 return None;
             }
         }
