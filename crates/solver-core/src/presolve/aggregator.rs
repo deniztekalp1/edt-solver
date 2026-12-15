@@ -13,7 +13,8 @@ use crate::problem::VarType;
 
 const MAX_AGG_ROW_LEN: usize = 24;
 const MAX_DEG2_AGG_ROW_LEN: usize = 1_024;
-const MAX_DEG2_MERGED_LEN: usize = 2_048;
+const MAX_DEG2_MERGED_LEN: usize = 250_000;
+const MAX_DEG2_OTHER_IMPLIED_LEN: usize = 4_096;
 const MAX_AGG_COL_DEG: usize = 16;
 const MAX_OTHER_ROW_LEN: usize = 256;
 
@@ -353,7 +354,7 @@ fn eval_implied_free_cand(
     if st.substituted[j]
         || st.is_fixed(j)
         || a_j.abs() < 1e-6
-        || a_j.abs() < 1e-4 * row_max_abs
+        || ((a_j.abs() - 1.0).abs() > 1e-9 && a_j.abs() < 1e-4 * row_max_abs)
         || (st.work_obj[j] / a_j).abs() > 1e6
         || (rhs_eff / a_j).abs() > 1e12
     {
@@ -388,7 +389,7 @@ fn eval_implied_free_cand(
     let (mut lb_ok, mut ub_ok) = implied_bounds_from_eq(st, j, a_j, rhs_b, act);
     if !lb_ok || !ub_ok {
         let max_other = if col_deg == 2 {
-            MAX_DEG2_AGG_ROW_LEN
+            MAX_DEG2_OTHER_IMPLIED_LEN
         } else {
             MAX_OTHER_ROW_LEN
         };
