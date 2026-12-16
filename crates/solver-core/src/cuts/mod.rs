@@ -25,7 +25,9 @@ use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
 use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
 use crate::cuts::manage::{
-    MAX_CUT_INACTIVE_AGE, purge_aged_cuts, revert_appended_rows, update_cut_ages,
+    CutLoopState, MAX_CUT_INACTIVE_AGE, RoundDecision, RoundOutcome, clique_cap_reached,
+    effective_cut_limits, extended_max_rounds, max_primal_diff, prepare_round_capacity,
+    purge_aged_cuts, revert_appended_rows, update_cut_ages,
 };
 use crate::cuts::pool::{
     CutContext, compute_cut_score, detect_integer_slack_rows, detect_vubs, eval_min_obj,
@@ -49,11 +51,6 @@ const MAX_DYN_RANGE: f64 = 1e5;
 const MAX_COSINE_SIM: f64 = 0.90;
 const DROP_COEFF_TOL: f64 = 1e-10;
 const RHS_SAFETY_EPS: f64 = 1e-8;
-const MAX_STALL_ROUNDS_BASE: usize = 2;
-const MAX_STALL_ROUNDS_DEGEN: usize = 8;
-const PRIMAL_MOVE_TOL: f64 = 1e-4;
-const MAX_STALL_LP_ITERS: u64 = 12_000;
-const MAX_STALL_TIME_FRAC: f64 = 0.65;
 
 /// A validated linear cutting plane `sum_k vals[k] * x[cols[k]] <= rhs` in reduced variable space.
 #[derive(Debug, Clone)]
@@ -158,116 +155,10 @@ impl RootCutPrecomp {
     }
 }
 
-fn max_primal_diff(old_primal: &[f64], new_primal: &[f64]) -> f64 {
-    old_primal
-        .iter()
-        .zip(new_primal.iter())
-        .map(|(&a, &b)| (b - a).abs())
-        .fold(0.0_f64, f64::max)
-}
-
-fn fractionality_stats(primal: &[f64], is_int: &[bool]) -> (usize, f64) {
-    let mut frac_count = 0usize;
-    let mut total_frac = 0.0_f64;
-    for (&x, &is_i) in primal.iter().zip(is_int.iter()) {
-        if !is_i {
-            continue;
-        }
-        let dist = (x - x.round()).abs();
-        if dist > 1e-6 {
-            frac_count += 1;
-            total_frac += dist;
-        }
-    }
-    (frac_count, total_frac)
-}
-
-struct CutLoopState {
-    cur_primal: Vec<f64>,
-    prev_obj: f64,
-    best_frac_count: usize,
-    best_total_frac: f64,
-    stall_rounds: usize,
-    frac_stall_rounds: usize,
-    stall_lp_iters: u64,
-    total_applied: usize,
-    cut_age: Vec<u16>,
-}
-
-impl CutLoopState {
-    fn new(lp: &LpProblem, initial_primal: &[f64], is_int: &[bool], orig_num_rows: usize) -> Self {
-        let (best_frac_count, best_total_frac) = fractionality_stats(initial_primal, is_int);
-        Self {
-            cur_primal: initial_primal.to_vec(),
-            prev_obj: eval_min_obj(lp, initial_primal),
-            best_frac_count,
-            best_total_frac,
-            stall_rounds: 0,
-            frac_stall_rounds: 0,
-            stall_lp_iters: 0,
-            total_applied: 0,
-            cut_age: vec![0; lp.num_rows.saturating_sub(orig_num_rows)],
-        }
-    }
-
-    fn should_continue_after_optimal(
-        &mut self,
-        new_obj: f64,
-        primal_move: f64,
-        round_iters: u64,
-        is_int: &[bool],
-        round_budget: &Budget,
-        time_budget_s: f64,
-    ) -> bool {
-        let gain = new_obj - self.prev_obj;
-        let rel_gain = gain / (1.0 + self.prev_obj.abs());
-        self.prev_obj = new_obj;
-
-        let (frac_count, total_frac) = fractionality_stats(&self.cur_primal, is_int);
-        if frac_count == 0 {
-            return false;
-        }
-
-        if rel_gain >= 1e-5 || gain >= 1e-5 {
-            self.stall_rounds = 0;
-            self.frac_stall_rounds = 0;
-            self.stall_lp_iters = 0;
-            self.best_frac_count = frac_count;
-            self.best_total_frac = total_frac;
-            return true;
-        }
-
-        let frac_improved = frac_count < self.best_frac_count
-            || (self.best_total_frac - total_frac) > 1e-3 * (1.0 + self.best_total_frac);
-        if frac_count < self.best_frac_count {
-            self.best_frac_count = frac_count;
-        }
-        if total_frac < self.best_total_frac {
-            self.best_total_frac = total_frac;
-        }
-        let vertex_moved = primal_move > PRIMAL_MOVE_TOL;
-
-        self.stall_rounds += 1;
-        self.stall_lp_iters = self.stall_lp_iters.saturating_add(round_iters);
-        if frac_improved || vertex_moved {
-            self.frac_stall_rounds = 0;
-        } else {
-            self.frac_stall_rounds += 1;
-        }
-
-        if self.stall_rounds >= MAX_STALL_ROUNDS_DEGEN
-            || self.frac_stall_rounds >= MAX_STALL_ROUNDS_BASE
-        {
-            return false;
-        }
-        if self.stall_rounds >= MAX_STALL_ROUNDS_BASE
-            && (self.stall_lp_iters > MAX_STALL_LP_ITERS
-                || round_budget.elapsed_fraction(time_budget_s) > MAX_STALL_TIME_FRAC)
-        {
-            return false;
-        }
-        true
-    }
+struct AppliedRound {
+    added: usize,
+    mean_efficacy: f64,
+    families: Vec<(&'static str, usize)>,
 }
 
 fn record_accepted_families(
@@ -287,19 +178,58 @@ fn record_accepted_families(
     }
 }
 
-fn prepare_round_capacity(
+struct OptimalRoundCtx<'a> {
+    orig_num_rows: usize,
+    base_max_rounds: usize,
+    round: usize,
+    is_int: &'a [bool],
+    round_budget: &'a Budget,
+    time_budget_s: f64,
+}
+
+fn finish_optimal_round(
+    ctx: &OptimalRoundCtx<'_>,
     lp: &mut LpProblem,
     basis: &mut Basis,
-    orig_num_rows: usize,
-    cut_age: &mut Vec<u16>,
-    cut_cfg: &CutConfig,
+    state: &mut CutLoopState,
+    sol: crate::lp::LpSolution,
+    applied: &AppliedRound,
+    telemetry: &mut SubsystemTelemetry,
 ) -> bool {
-    if lp.num_rows + cut_cfg.max_cuts_per_round > orig_num_rows + cut_cfg.max_active_cuts {
-        purge_aged_cuts(lp, basis, orig_num_rows, Some(cut_age), 0);
-    } else if lp.num_rows > orig_num_rows + 200 {
-        purge_aged_cuts(lp, basis, orig_num_rows, Some(cut_age), 1);
+    let primal_move = max_primal_diff(&state.cur_primal, &sol.primal);
+    *basis = sol.basis;
+    state.cur_primal = sol.primal;
+    state.total_applied += applied.added;
+    let new_obj = eval_min_obj(lp, &state.cur_primal);
+    let gain = new_obj - state.prev_obj;
+    record_accepted_families(telemetry, &applied.families, gain, applied.added);
+
+    update_cut_ages(lp, basis, ctx.orig_num_rows, &mut state.cut_age);
+    purge_aged_cuts(
+        lp,
+        basis,
+        ctx.orig_num_rows,
+        Some(&mut state.cut_age),
+        MAX_CUT_INACTIVE_AGE,
+    );
+
+    let decision = state.should_continue_after_optimal(
+        RoundOutcome {
+            new_obj,
+            primal_move,
+            round_iters: sol.iters,
+            added: applied.added,
+            mean_efficacy: applied.mean_efficacy,
+        },
+        ctx.is_int,
+        ctx.round_budget,
+        ctx.time_budget_s,
+    );
+    match decision {
+        RoundDecision::Stop => false,
+        RoundDecision::Continue => ctx.round + 1 < ctx.base_max_rounds,
+        RoundDecision::ContinueProductive => true,
     }
-    lp.num_rows < orig_num_rows + cut_cfg.max_active_cuts
 }
 
 /// Runs multi-round root cutting planes on `lp`, updating `lp` and `basis` in place
@@ -330,21 +260,34 @@ pub fn run_root_cut_loop(
     };
 
     let mut state = CutLoopState::new(lp, initial_primal, &pre.is_int, orig_num_rows);
+    let base_max_rounds = env.cut_cfg.max_rounds;
+    let ext_max_rounds = extended_max_rounds(base_max_rounds);
+    let (eff_max_active, eff_max_per_round) = effective_cut_limits(env.cut_cfg, orig_num_rows);
 
-    for round in 0..env.cut_cfg.max_rounds {
+    for round in 0..ext_max_rounds {
         if round_budget.is_time_exceeded() || round_budget.lp_iters_exceeded(*lp_iters) {
             break;
         }
+        if round >= base_max_rounds {
+            purge_aged_cuts(lp, basis, orig_num_rows, Some(&mut state.cut_age), 0);
+        }
         let max_lp_iters = round_budget.remaining_lp_iters(*lp_iters, 15_000) as u64;
         if max_lp_iters == 0
-            || !prepare_round_capacity(lp, basis, orig_num_rows, &mut state.cut_age, env.cut_cfg)
+            || !prepare_round_capacity(
+                lp,
+                basis,
+                orig_num_rows,
+                &mut state.cut_age,
+                eff_max_active,
+                eff_max_per_round,
+            )
         {
             break;
         }
 
         let prev_num_rows = lp.num_rows;
         let prev_trivially_infeasible = lp.trivially_infeasible;
-        let (added, round_families) = separate_and_apply_round(
+        let applied = separate_and_apply_round(
             env,
             &mut pre,
             lp,
@@ -353,7 +296,7 @@ pub fn run_root_cut_loop(
             &round_budget,
             telemetry,
         );
-        if added == 0 {
+        if applied.added == 0 {
             break;
         }
 
@@ -369,37 +312,22 @@ pub fn run_root_cut_loop(
 
         match sol.status {
             LpStatus::Optimal => {
-                let primal_move = max_primal_diff(&state.cur_primal, &sol.primal);
-                *basis = sol.basis;
-                state.cur_primal = sol.primal;
-                state.total_applied += added;
-                let new_obj = eval_min_obj(lp, &state.cur_primal);
-                let gain = new_obj - state.prev_obj;
-                record_accepted_families(telemetry, &round_families, gain, added);
-
-                update_cut_ages(lp, basis, orig_num_rows, &mut state.cut_age);
-                purge_aged_cuts(
-                    lp,
-                    basis,
+                let opt_ctx = OptimalRoundCtx {
                     orig_num_rows,
-                    Some(&mut state.cut_age),
-                    MAX_CUT_INACTIVE_AGE,
-                );
-
-                if !state.should_continue_after_optimal(
-                    new_obj,
-                    primal_move,
-                    sol.iters,
-                    &pre.is_int,
-                    &round_budget,
-                    env.cut_cfg.time_budget_s,
-                ) {
+                    base_max_rounds,
+                    round,
+                    is_int: &pre.is_int,
+                    round_budget: &round_budget,
+                    time_budget_s: env.cut_cfg.time_budget_s,
+                };
+                if !finish_optimal_round(&opt_ctx, lp, basis, &mut state, sol, &applied, telemetry)
+                {
                     break;
                 }
             }
             LpStatus::Infeasible | LpStatus::DualCutoff => {
-                state.total_applied += added;
-                record_accepted_families(telemetry, &round_families, 0.0, added);
+                state.total_applied += applied.added;
+                record_accepted_families(telemetry, &applied.families, 0.0, applied.added);
                 return state.total_applied;
             }
             _ => {
@@ -501,9 +429,12 @@ fn separate_cut_pool(
         "root_cut_knapsack_cover",
         &mut |p| separate_knapsack_cover_cuts(&ctx, p),
     );
+    let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
     run_family(
         &mut pool,
-        any_cut_enabled && toggles.is_enabled(Component::Cliques),
+        any_cut_enabled
+            && toggles.is_enabled(Component::Cliques)
+            && !clique_cap_reached(pre.orig_num_rows, active_cuts),
         "clique",
         "root_cut_clique",
         &mut |p| separate_clique_cuts(&ctx, &pre.clique_graph, p),
@@ -542,10 +473,15 @@ fn separate_and_apply_round(
     cur_primal: &[f64],
     round_budget: &Budget,
     telemetry: &mut SubsystemTelemetry,
-) -> (usize, Vec<(&'static str, usize)>) {
+) -> AppliedRound {
+    let empty = AppliedRound {
+        added: 0,
+        mean_efficacy: 0.0,
+        families: Vec::new(),
+    };
     let pool = separate_cut_pool(env, pre, lp, basis, cur_primal, round_budget, telemetry);
     if pool.is_empty() {
-        return (0, Vec::new());
+        return empty;
     }
 
     let scores: Vec<f64> = pool
@@ -553,28 +489,30 @@ fn separate_and_apply_round(
         .map(|cut| compute_cut_score(cut, &lp.obj, pre.obj_norm, pre.max_cut_nnz))
         .collect();
 
-    let remaining_slots =
-        (pre.orig_num_rows + env.cut_cfg.max_active_cuts).saturating_sub(lp.num_rows);
-    let budget = env.cut_cfg.max_cuts_per_round.min(remaining_slots);
+    let (eff_max_active, eff_max_per_round) = effective_cut_limits(env.cut_cfg, pre.orig_num_rows);
+    let remaining_slots = (pre.orig_num_rows + eff_max_active).saturating_sub(lp.num_rows);
+    let budget = eff_max_per_round.min(remaining_slots);
     if budget == 0 {
-        return (0, Vec::new());
+        return empty;
     }
 
     let selected = select_fair_orthogonal_cuts(&pool, &scores, budget, &mut pre.cos_work);
     if selected.is_empty() {
-        return (0, Vec::new());
+        return empty;
     }
     verify_cuts_paranoia(env, &selected, "root_cut_plane");
 
     let families: Vec<&'static str> = selected.iter().map(|c| c.family).collect();
+    let efficacies: Vec<f64> = selected.iter().map(|c| c.efficacy).collect();
     let batch: Vec<(Vec<usize>, Vec<f64>, f64, f64)> = selected
         .into_iter()
         .map(|c| (c.cols, c.vals, f64::NEG_INFINITY, c.rhs))
         .collect();
     let added = lp.add_rows_batch(&batch);
     if added == 0 {
-        return (0, Vec::new());
+        return empty;
     }
+    let mean_efficacy = efficacies.iter().take(added).sum::<f64>() / (added as f64);
     let mut fam_counts: Vec<(&'static str, usize)> = Vec::new();
     for fam in families.into_iter().take(added) {
         if let Some((_, cnt)) = fam_counts.iter_mut().find(|(f, _)| *f == fam) {
@@ -584,7 +522,11 @@ fn separate_and_apply_round(
         }
     }
     basis.extend_for_new_rows(lp.num_cols, added);
-    (added, fam_counts)
+    AppliedRound {
+        added,
+        mean_efficacy,
+        families: fam_counts,
+    }
 }
 
 #[cfg(test)]
@@ -1282,20 +1224,44 @@ mod tests {
 
         // Case A: no fractionality improvement and no vertex movement -> stops at 2 stalled rounds.
         let mut st_a = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
-        assert!(st_a.should_continue_after_optimal(1.0, 0.0, 10, &is_int, &budget, 1.5));
-        assert!(!st_a.should_continue_after_optimal(1.0, 0.0, 10, &is_int, &budget, 1.5));
+        let stale = RoundOutcome {
+            new_obj: 1.0,
+            primal_move: 0.0,
+            round_iters: 10,
+            added: 10,
+            mean_efficacy: 0.05,
+        };
+        assert_eq!(
+            st_a.should_continue_after_optimal(stale, &is_int, &budget, 1.5),
+            RoundDecision::Continue
+        );
+        assert_eq!(
+            st_a.should_continue_after_optimal(stale, &is_int, &budget, 1.5),
+            RoundDecision::Stop
+        );
 
         // Case B: fractionality improves every round -> continues past 2 and caps at 8.
         let mut st_b = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
+        let moving = RoundOutcome {
+            new_obj: 1.0,
+            primal_move: 0.05,
+            round_iters: 100,
+            added: 20,
+            mean_efficacy: 0.05,
+        };
         for step in 1..=7 {
             st_b.cur_primal = vec![0.5 - 0.05 * f64::from(step), 0.5];
-            assert!(
-                st_b.should_continue_after_optimal(1.0, 0.05, 100, &is_int, &budget, 1.5),
+            assert_eq!(
+                st_b.should_continue_after_optimal(moving, &is_int, &budget, 1.5),
+                RoundDecision::Continue,
                 "expected continuation at stalled round {step}"
             );
         }
         st_b.cur_primal = vec![0.1, 0.5];
-        assert!(!st_b.should_continue_after_optimal(1.0, 0.05, 100, &is_int, &budget, 1.5));
+        assert_eq!(
+            st_b.should_continue_after_optimal(moving, &is_int, &budget, 1.5),
+            RoundDecision::Stop
+        );
     }
 
     #[test]
@@ -1784,6 +1750,8 @@ mod tests {
 
     #[test]
     fn degenerate_root_vertex_movement_continues_past_two_zero_gain_rounds_within_caps() {
+        use crate::cuts::manage::MAX_STALL_LP_ITERS;
+
         let prob = MipProblem::new(
             "degen_stall".into(),
             "obj".into(),
@@ -1796,29 +1764,384 @@ mod tests {
         let is_int = [true, true];
         let budget = Budget::unbounded();
 
-        // Constant fractionality (total_frac stays 1.0) and zero objective gain,
-        // but primal vertex moves meaningfully (> 1e-4) each round -> continues up to 8 stalled rounds.
+        // Constant fractionality (total_frac stays 1.0) and zero objective gain on a small
+        // nonzero-objective LP with effective cuts and primal vertex movement -> continues up to 8 rounds.
         let mut st = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
         for round in 1..=7 {
-            let move_amt = 0.02;
-            assert!(
-                st.should_continue_after_optimal(1.0, move_amt, 50, &is_int, &budget, 1.5),
+            let outcome = RoundOutcome {
+                new_obj: 1.0,
+                primal_move: 0.02,
+                round_iters: 50,
+                added: 20,
+                mean_efficacy: 0.05,
+            };
+            assert_eq!(
+                st.should_continue_after_optimal(outcome, &is_int, &budget, 1.5),
+                RoundDecision::Continue,
                 "expected vertex-movement continuation at zero-gain round {round}"
             );
         }
         // Round 8 hits MAX_STALL_ROUNDS_DEGEN = 8.
-        assert!(!st.should_continue_after_optimal(1.0, 0.02, 50, &is_int, &budget, 1.5));
+        let round8 = RoundOutcome {
+            new_obj: 1.0,
+            primal_move: 0.02,
+            round_iters: 50,
+            added: 20,
+            mean_efficacy: 0.05,
+        };
+        assert_eq!(
+            st.should_continue_after_optimal(round8, &is_int, &budget, 1.5),
+            RoundDecision::Stop
+        );
 
         // Deterministic LP-iteration cap stops after 2 stalled rounds when stall_lp_iters > MAX_STALL_LP_ITERS.
         let mut st_cap = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
-        assert!(st_cap.should_continue_after_optimal(
-            1.0,
-            0.05,
-            MAX_STALL_LP_ITERS,
-            &is_int,
-            &budget,
-            1.5
-        ));
-        assert!(!st_cap.should_continue_after_optimal(1.0, 0.05, 1, &is_int, &budget, 1.5));
+        assert_eq!(
+            st_cap.should_continue_after_optimal(
+                RoundOutcome {
+                    new_obj: 1.0,
+                    primal_move: 0.05,
+                    round_iters: MAX_STALL_LP_ITERS,
+                    added: 10,
+                    mean_efficacy: 0.05,
+                },
+                &is_int,
+                &budget,
+                1.5,
+            ),
+            RoundDecision::Continue
+        );
+        assert_eq!(
+            st_cap.should_continue_after_optimal(
+                RoundOutcome {
+                    new_obj: 1.0,
+                    primal_move: 0.05,
+                    round_iters: 1,
+                    added: 10,
+                    mean_efficacy: 0.05,
+                },
+                &is_int,
+                &budget,
+                1.5,
+            ),
+            RoundDecision::Stop
+        );
+    }
+
+    #[test]
+    fn tiny_row_active_cut_and_clique_caps_prevent_row_explosion() {
+        let cfg = CutConfig {
+            max_rounds: 24,
+            max_cuts_per_round: 60,
+            max_active_cuts: 450,
+            ..CutConfig::default()
+        };
+        assert_eq!(effective_cut_limits(&cfg, 39), (117, 39));
+        assert_eq!(effective_cut_limits(&cfg, 10), (80, 24));
+        assert_eq!(effective_cut_limits(&cfg, 500), (450, 60));
+        assert!(!clique_cap_reached(39, 77));
+        assert!(clique_cap_reached(39, 78));
+        assert!(!clique_cap_reached(101, 250));
+
+        // Build a 6-row (<= 100) binary packing model with two disjoint triangles.
+        // Once active cuts reach 2 * orig_num_rows = 12, clique separation must stop.
+        let prob = MipProblem::new(
+            "tiny_clique_cap".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            (0..6).map(|j| bin_var(&format!("x{j}"), -1.0)).collect(),
+            vec![
+                le_row("a01", &[0, 1], &[1.0, 1.0], 1.0),
+                le_row("a12", &[1, 2], &[1.0, 1.0], 1.0),
+                le_row("a02", &[0, 2], &[1.0, 1.0], 1.0),
+                le_row("b34", &[3, 4], &[1.0, 1.0], 1.0),
+                le_row("b45", &[4, 5], &[1.0, 1.0], 1.0),
+                le_row("b35", &[3, 5], &[1.0, 1.0], 1.0),
+            ],
+        );
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let orig_rows = lp.num_rows;
+        assert_eq!(orig_rows, 6);
+        let is_bin = vec![true; 6];
+        let row_int = vec![true; orig_rows];
+        let vubs = vec![None; 6];
+        let primal = vec![0.5; 6];
+        let graph = CliqueGraph::build(&lp, &is_bin, orig_rows);
+
+        // Before reaching 2 * orig_rows = 12 active cuts, clique cuts separate.
+        let ctx_before = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_bin,
+            is_bin: &is_bin,
+            row_is_int_slack: &row_int,
+            vubs: &vubs,
+            orig_num_rows: orig_rows,
+            max_cut_nnz: 50,
+        };
+        let mut cuts_before = Vec::new();
+        separate_clique_cuts(&ctx_before, &graph, &mut cuts_before);
+        assert!(
+            !cuts_before.is_empty(),
+            "expected clique cuts below 2 * orig_num_rows cap"
+        );
+
+        // Append 12 dummy cut rows so active_cuts == 2 * orig_rows -> clique separation stops.
+        let dummy_rows: Vec<(Vec<usize>, Vec<f64>, f64, f64)> = (0..12)
+            .map(|k| (vec![k % 6], vec![1.0], f64::NEG_INFINITY, 1.0))
+            .collect();
+        let added_dummy = lp.add_rows_batch(&dummy_rows);
+        assert_eq!(added_dummy, 12);
+        let ctx_at_cap = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_bin,
+            is_bin: &is_bin,
+            row_is_int_slack: &row_int,
+            vubs: &vubs,
+            orig_num_rows: orig_rows,
+            max_cut_nnz: 50,
+        };
+        let mut cuts_at_cap = Vec::new();
+        separate_clique_cuts(&ctx_at_cap, &graph, &mut cuts_at_cap);
+        assert!(
+            cuts_at_cap.is_empty(),
+            "expected clique separation to stop at 2 * orig_num_rows active cuts"
+        );
+    }
+
+    #[test]
+    fn large_row_or_zero_obj_degenerate_lp_stops_at_base_stall_rounds() {
+        let prob_zero = MipProblem::new(
+            "zero_obj_degen".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin_var("x0", 0.0), bin_var("x1", 0.0)],
+            vec![le_row("r0", &[0, 1], &[1.0, 1.0], 1.5)],
+        );
+        let lp_zero = LpProblem::from_mip(&prob_zero, None, None);
+        let is_int = [true, true];
+        let budget = Budget::unbounded();
+
+        // Case 1: Large-row LP (9,965 rows, like cbs-cta) with zero objective and moving vertex
+        // must stop at MAX_STALL_ROUNDS_BASE = 2 instead of dumping 8 zero-gain rounds.
+        let mut st_large = CutLoopState::new(&lp_zero, &[0.5, 0.5], &is_int, 9_965);
+        let round_out = RoundOutcome {
+            new_obj: 0.0,
+            primal_move: 0.5,
+            round_iters: 100,
+            added: 60,
+            mean_efficacy: 0.2,
+        };
+        assert_eq!(
+            st_large.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            RoundDecision::Continue
+        );
+        assert_eq!(
+            st_large.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            RoundDecision::Stop
+        );
+
+        // Case 2: Moderate-row LP (<= 4,000 rows) with zero objective and constant frac_count
+        // also stops at MAX_STALL_ROUNDS_BASE = 2.
+        let mut st_zero_obj = CutLoopState::new(&lp_zero, &[0.5, 0.5], &is_int, 500);
+        assert_eq!(
+            st_zero_obj.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            RoundDecision::Continue
+        );
+        assert_eq!(
+            st_zero_obj.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            RoundDecision::Stop
+        );
+
+        // Case 3: Moderate-row LP with nonzero objective continues while efficacy >= 5e-3 and
+        // cumulative zero-gain cuts <= 320, then stops once cumulative cuts exceed 320.
+        let prob_nz = MipProblem::new(
+            "nz_degen".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin_var("x0", 23.26), bin_var("x1", 23.26)],
+            vec![le_row("r0", &[0, 1], &[1.0, 1.0], 1.5)],
+        );
+        let lp_nz = LpProblem::from_mip(&prob_nz, None, None);
+        let mut st_nz = CutLoopState::new(&lp_nz, &[0.5, 0.5], &is_int, 107);
+        for _ in 0..5 {
+            // 5 * 60 = 300 <= 320 -> allowed.
+            assert_eq!(
+                st_nz.should_continue_after_optimal(
+                    RoundOutcome {
+                        new_obj: 23.26,
+                        primal_move: 0.1,
+                        round_iters: 100,
+                        added: 60,
+                        mean_efficacy: 0.02,
+                    },
+                    &is_int,
+                    &budget,
+                    2.0,
+                ),
+                RoundDecision::Continue
+            );
+        }
+        // 6th zero-gain round pushes cumulative zero-gain cuts to 360 > 320 -> stops.
+        assert_eq!(
+            st_nz.should_continue_after_optimal(
+                RoundOutcome {
+                    new_obj: 23.26,
+                    primal_move: 0.1,
+                    round_iters: 100,
+                    added: 60,
+                    mean_efficacy: 0.02,
+                },
+                &is_int,
+                &budget,
+                2.0,
+            ),
+            RoundDecision::Stop
+        );
+    }
+
+    #[test]
+    fn productive_round_decision_distinguishes_steep_and_marginal_gain() {
+        assert_eq!(extended_max_rounds(0), 0);
+        assert_eq!(extended_max_rounds(16), 26);
+        assert_eq!(extended_max_rounds(24), 28);
+        assert_eq!(extended_max_rounds(30), 30);
+
+        let prob = MipProblem::new(
+            "prod_state".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin_var("x0", 10.0), bin_var("x1", 10.0)],
+            vec![le_row("r0", &[0, 1], &[1.0, 1.0], 1.5)],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let is_int = [true, true];
+        let budget = Budget::unbounded();
+        let mut st = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
+
+        // Steep bound rise (10.0 -> 11.0: gain=1.0 >= 1e-4, rel_gain=1/11 >= 5e-4) -> ContinueProductive.
+        assert_eq!(
+            st.should_continue_after_optimal(
+                RoundOutcome {
+                    new_obj: 11.0,
+                    primal_move: 0.1,
+                    round_iters: 10,
+                    added: 5,
+                    mean_efficacy: 0.1,
+                },
+                &is_int,
+                &budget,
+                1.5,
+            ),
+            RoundDecision::ContinueProductive
+        );
+        // Tiny bound rise (11.0 -> 11.001: rel_gain < 5e-4) -> Continue (does not trigger extension).
+        assert_eq!(
+            st.should_continue_after_optimal(
+                RoundOutcome {
+                    new_obj: 11.001,
+                    primal_move: 0.01,
+                    round_iters: 10,
+                    added: 5,
+                    mean_efficacy: 0.01,
+                },
+                &is_int,
+                &budget,
+                1.5,
+            ),
+            RoundDecision::Continue
+        );
+    }
+
+    #[test]
+    fn productive_rounds_extend_cleanly_beyond_base_max_rounds() {
+        // End-to-end check: a model with 4 independent triangle-packing blocks and
+        // max_cuts_per_round = 1, max_rounds = 1 needs >1 round to cut all blocks.
+        // Productive extension must run past max_rounds = 1 and lift the LP bound from -6.0 to -4.0.
+        let mut vars = Vec::new();
+        let mut rows = Vec::new();
+        for b in 0..4u32 {
+            let base = b * 3;
+            for k in 0..3 {
+                vars.push(bin_var(&format!("x{b}_{k}"), -1.0));
+            }
+            rows.push(le_row(
+                &format!("e{b}_01"),
+                &[base, base + 1],
+                &[1.0, 1.0],
+                1.0,
+            ));
+            rows.push(le_row(
+                &format!("e{b}_12"),
+                &[base + 1, base + 2],
+                &[1.0, 1.0],
+                1.0,
+            ));
+            rows.push(le_row(
+                &format!("e{b}_02"),
+                &[base, base + 2],
+                &[1.0, 1.0],
+                1.0,
+            ));
+        }
+        let ext_prob = MipProblem::new(
+            "prod_ext_e2e".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = crate::presolve::PresolveMap {
+            orig_num_vars: ext_prob.num_vars(),
+            reduced_to_orig: (0..ext_prob.num_vars()).collect(),
+            fixed_values: vec![None; ext_prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let mut ext_lp = LpProblem::from_mip(&ext_prob, None, None);
+        let sol0 = solve_lp(&ext_lp, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+        assert!((sol0.obj_value - (-6.0)).abs() < 1e-6);
+
+        let mut basis = sol0.basis;
+        let mut lp_iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
+        let cfg = CutConfig {
+            max_rounds: 1,
+            max_cuts_per_round: 1,
+            max_active_cuts: 20,
+            budget: Budget::unbounded(),
+            ..CutConfig::default()
+        };
+        let env = CutEnv {
+            reduced: &ext_prob,
+            map: &map,
+            debug_sol: None,
+            cut_cfg: &cfg,
+        };
+        let applied = run_root_cut_loop(
+            &env,
+            &mut ext_lp,
+            &mut basis,
+            &sol0.primal,
+            &mut lp_iters,
+            &mut telemetry,
+        );
+        assert!(
+            applied >= 4,
+            "expected productive extension beyond max_rounds=1 to apply >=4 cuts, got {applied}"
+        );
+        let sol1 = solve_lp_with_basis(&ext_lp, &basis, &LpConfig::default());
+        assert_eq!(sol1.status, LpStatus::Optimal);
+        assert!(
+            sol1.obj_value >= -4.01,
+            "expected productive extension to close bound to -4.0, got {}",
+            sol1.obj_value
+        );
     }
 }
