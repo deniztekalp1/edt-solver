@@ -1,4 +1,4 @@
-//! Solve output assembly, telemetry aggregation, and trace merging helpers for `solve`.
+//! Solve output assembly and telemetry aggregation helpers for `solve`.
 
 use crate::budget::Timer;
 use crate::presolve::PresolveOutput;
@@ -39,7 +39,7 @@ impl FinishMetrics {
     }
 }
 
-pub(super) fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {
+fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {
     problem
         .rows
         .iter()
@@ -92,61 +92,6 @@ pub(super) fn build_search_finish_metrics(
             cuts_s: out.cuts_s,
             heuristics_s: out.heuristics_s,
             search_s: out.search_s,
-        },
-        telemetry,
-    }
-}
-
-pub(super) fn merge_reform_trace_and_metrics(
-    presolve_s: f64,
-    pre_telemetry: &SubsystemTelemetry,
-    sub_out: SolveOutput,
-    pre_elapsed_s: f64,
-    has_verified_sol: bool,
-    trace: &mut Vec<TraceEvent>,
-) -> FinishMetrics {
-    for ev in sub_out.trace {
-        match ev {
-            TraceEvent::RootBound {
-                dual_bound,
-                elapsed_s,
-            } => trace.push(TraceEvent::RootBound {
-                dual_bound,
-                elapsed_s: pre_elapsed_s + elapsed_s,
-            }),
-            TraceEvent::Incumbent {
-                node,
-                primal_bound,
-                elapsed_s,
-            } if has_verified_sol => trace.push(TraceEvent::Incumbent {
-                node,
-                primal_bound,
-                elapsed_s: pre_elapsed_s + elapsed_s,
-            }),
-            TraceEvent::Start { .. } | TraceEvent::Finish { .. } | TraceEvent::Incumbent { .. } => {
-            }
-        }
-    }
-
-    let mut telemetry = sub_out.stats.telemetry;
-    telemetry.matrix.orig_rows = pre_telemetry.matrix.orig_rows;
-    telemetry.matrix.orig_cols = pre_telemetry.matrix.orig_cols;
-    telemetry.matrix.orig_nnz = pre_telemetry.matrix.orig_nnz;
-    telemetry.presolve_fixed_vars += pre_telemetry.presolve_fixed_vars;
-    telemetry.presolve_removed_rows += pre_telemetry.presolve_removed_rows;
-    telemetry.presolve_substitutions += pre_telemetry.presolve_substitutions;
-
-    FinishMetrics {
-        nodes: sub_out.stats.nodes,
-        lp_iters: sub_out.stats.lp_iters,
-        cuts_applied: sub_out.stats.cuts_applied,
-        phases: PhaseTimings {
-            parse_s: 0.0,
-            presolve_s: presolve_s + sub_out.stats.phases.presolve_s,
-            root_lp_s: sub_out.stats.phases.root_lp_s,
-            cuts_s: sub_out.stats.phases.cuts_s,
-            heuristics_s: sub_out.stats.phases.heuristics_s,
-            search_s: sub_out.stats.phases.search_s,
         },
         telemetry,
     }

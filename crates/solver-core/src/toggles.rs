@@ -18,8 +18,6 @@ pub enum Component {
     Sparsify,
     RowEnum,
     Cliques,
-    IntegerDiv,
-    ExactOne,
     Implications,
     Gf2,
     Probing,
@@ -50,9 +48,6 @@ pub enum Component {
     LocalBranching,
     Polish1Opt,
     Polish2Opt,
-    // Reformulations
-    PatternReformulation,
-    ConnectedComponents,
 }
 
 impl Component {
@@ -68,8 +63,6 @@ impl Component {
             Self::Sparsify => "sparsify",
             Self::RowEnum => "row_enum",
             Self::Cliques => "cliques",
-            Self::IntegerDiv => "integer_div",
-            Self::ExactOne => "exact_one",
             Self::Implications => "implications",
             Self::Gf2 => "gf2",
             Self::Probing => "probing",
@@ -97,8 +90,6 @@ impl Component {
             Self::LocalBranching => "local_branching",
             Self::Polish1Opt => "polish_1opt",
             Self::Polish2Opt => "polish_2opt",
-            Self::PatternReformulation => "pattern_reformulation",
-            Self::ConnectedComponents => "connected_components",
         }
     }
 
@@ -114,8 +105,6 @@ impl Component {
             "sparsify" => Some(Self::Sparsify),
             "row_enum" => Some(Self::RowEnum),
             "cliques" => Some(Self::Cliques),
-            "integer_div" => Some(Self::IntegerDiv),
-            "exact_one" => Some(Self::ExactOne),
             "implications" => Some(Self::Implications),
             "gf2" => Some(Self::Gf2),
             "probing" => Some(Self::Probing),
@@ -143,8 +132,6 @@ impl Component {
             "local_branching" => Some(Self::LocalBranching),
             "polish_1opt" => Some(Self::Polish1Opt),
             "polish_2opt" => Some(Self::Polish2Opt),
-            "pattern_reformulation" => Some(Self::PatternReformulation),
-            "connected_components" => Some(Self::ConnectedComponents),
             _ => None,
         }
     }
@@ -159,8 +146,6 @@ impl Component {
         Self::Sparsify,
         Self::RowEnum,
         Self::Cliques,
-        Self::IntegerDiv,
-        Self::ExactOne,
         Self::Implications,
         Self::Gf2,
         Self::Probing,
@@ -188,8 +173,6 @@ impl Component {
         Self::LocalBranching,
         Self::Polish1Opt,
         Self::Polish2Opt,
-        Self::PatternReformulation,
-        Self::ConnectedComponents,
     ];
 }
 
@@ -284,7 +267,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 39);
+        assert_eq!(Component::ALL.len(), 35);
     }
 
     #[test]
@@ -294,7 +277,7 @@ mod tests {
         use crate::solve::{SolveConfig, solve_mip};
         use crate::stats::SolveStatus;
 
-        let csv = "integer_div,exact_one,implications,clique_cuts,implied_bound_cuts,\
+        let csv = "implications,clique_cuts,implied_bound_cuts,\
                    node_cuts,global_cut_pool,symmetry,restarts,lattice,repair,\
                    local_branching,polish_2opt";
         let toggles = SolverToggles::from_disable_csv(csv);
@@ -303,8 +286,6 @@ mod tests {
             return;
         };
         for comp in [
-            Component::IntegerDiv,
-            Component::ExactOne,
             Component::Implications,
             Component::CliqueCuts,
             Component::ImpliedBoundCuts,
@@ -320,7 +301,7 @@ mod tests {
             assert!(!toggles.is_enabled(comp), "{comp} should be disabled");
         }
 
-        // Solve a small MIP with all 13 new components disabled and confirm clean optimality
+        // Solve a small MIP with all 11 remaining post-PR25 components disabled and confirm clean optimality
         // with zero calls to disabled presolve passes and heuristics.
         let vars: Vec<Variable> = (0..6)
             .map(|j| Variable {
@@ -365,15 +346,13 @@ mod tests {
             },
         );
         assert_eq!(out.stats.status, SolveStatus::Optimal);
-        for skipped_pre in ["integer_div", "exact_one", "implications"] {
-            assert!(
-                !out.stats
-                    .telemetry
-                    .presolve_passes
-                    .contains_key(skipped_pre),
-                "disabled presolve pass '{skipped_pre}' should not have run"
-            );
-        }
+        assert!(
+            !out.stats
+                .telemetry
+                .presolve_passes
+                .contains_key("implications"),
+            "disabled presolve pass 'implications' should not have run"
+        );
         for skipped_cut in ["clique", "implied_bound"] {
             assert!(
                 !out.stats.telemetry.cuts_by_family.contains_key(skipped_cut),

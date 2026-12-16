@@ -98,8 +98,6 @@ pub(super) struct RoundTrack {
     pub(super) nnz: NnzTrack,
     pub(super) scale: usize,
     pub(super) gf2_done: bool,
-    pub(super) int_div_subsys_runs: u8,
-    pub(super) last_int_div_subsys_sig: Option<(usize, usize, usize)>,
     pub(super) sparsify_runs: u8,
     pub(super) last_sparsify_sig: Option<(usize, usize)>,
     pub(super) probing_rounds: u8,
@@ -121,7 +119,6 @@ pub(super) struct RoundTrack {
     pub(super) gate_dbl_ineq: PassGate,
     pub(super) gate_imp_free: PassGate,
     pub(super) gate_impl_gcd: PassGate,
-    pub(super) gate_int_div: PassGate,
     pub(super) gate_single_lock: PassGate,
     pub(super) gate_row_enum: PassGate,
 }
@@ -132,8 +129,6 @@ impl RoundTrack {
             nnz: NnzTrack::new(st),
             scale,
             gf2_done: false,
-            int_div_subsys_runs: 0,
-            last_int_div_subsys_sig: None,
             sparsify_runs: 0,
             last_sparsify_sig: None,
             probing_rounds: 0,
@@ -155,7 +150,6 @@ impl RoundTrack {
             gate_dbl_ineq: PassGate::default(),
             gate_imp_free: PassGate::default(),
             gate_impl_gcd: PassGate::default(),
-            gate_int_div: PassGate::default(),
             gate_single_lock: PassGate::default(),
             gate_row_enum: PassGate::default(),
         }
@@ -173,7 +167,6 @@ impl RoundTrack {
             || self.gate_dbl_ineq.is_pending(p)
             || self.gate_imp_free.is_pending(p)
             || self.gate_impl_gcd.is_pending(p)
-            || self.gate_int_div.is_pending(p)
             || self.gate_single_lock.is_pending(p)
             || self.gate_row_enum.is_pending(p)
             || self.last_pcols_sig.is_some_and(|s| s != col_struct_sig(st))
@@ -309,13 +302,7 @@ where
         let bounds_changed = st.stats.bounds_tightened != b0;
         let row_edit = matches!(
             name,
-            "sparsify"
-                | "gf2"
-                | "integer_div"
-                | "implications"
-                | "row_enum"
-                | "cliques"
-                | "probing"
+            "sparsify" | "gf2" | "implications" | "row_enum" | "cliques" | "probing"
         );
         if defer {
             if struct_changed || bounds_changed {

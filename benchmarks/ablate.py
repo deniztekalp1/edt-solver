@@ -45,8 +45,6 @@ ALL_PRESOLVE = [
     "cliques",
     "gf2",
     "probing",
-    "integer_div",
-    "exact_one",
     "implications",
 ]
 ALL_CUTS = [
@@ -75,8 +73,6 @@ ALL_HEURISTICS = [
     "polish_2opt",
 ]
 ALL_OTHER = [
-    "pattern_reformulation",
-    "connected_components",
     "symmetry",
     "restarts",
     "lattice",

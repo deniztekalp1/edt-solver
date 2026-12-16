@@ -73,7 +73,7 @@ struct SolveArgs {
     /// Run a deterministic pre-search batched GPU primal epoch (CPU fallback if built without `--features gpu`).
     #[arg(long)]
     gpu: bool,
-    /// Stop after presolve and pattern detection without running LP or B&B search.
+    /// Stop after presolve without running LP or B&B search.
     #[arg(long)]
     presolve_only: bool,
 }
