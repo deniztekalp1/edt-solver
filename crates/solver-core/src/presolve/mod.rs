@@ -14,6 +14,7 @@ mod cliques;
 mod coeff_tighten;
 mod dom_cols;
 mod dom_rows;
+mod exact_one;
 mod fbbt;
 mod gf2;
 mod implications;
@@ -33,29 +34,29 @@ mod substitutions;
 
 use crate::budget::Budget;
 use crate::paranoia::DebugSolution;
-use crate::presolve::aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols};
-use crate::presolve::cliques::run_clique_presolve;
-use crate::presolve::dom_cols::run_dominated_rows_and_cols;
-use crate::presolve::fbbt::{
-    merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed,
+use crate::presolve::{
+    aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols},
+    cliques::run_clique_presolve,
+    dom_cols::run_dominated_rows_and_cols,
+    exact_one::run_exact_one_presolve,
+    fbbt::{merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed},
+    gf2::run_gf2_parity_presolve,
+    implications::run_implication_presolve,
+    integer_div::run_integer_div_presolve,
+    locks::{apply_dual_locking, tighten_single_lock_rows_to_eq},
+    parallel_cols::eliminate_parallel_cols,
+    probing::run_binary_probing,
+    row_enum::run_small_row_enumeration,
+    schedule::{
+        RoundTrack, clique_sig, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
+        run_timed_pass, should_rerun_heavy3, should_rerun_heavy4, state_sig, timed_bool,
+        timed_pass,
+    },
+    singleton_ineq::{eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols},
+    sparsify::{run_implied_int_and_gcd, run_sparsify},
+    state::{PassResult, PresolveState},
+    substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities},
 };
-use crate::presolve::gf2::run_gf2_parity_presolve;
-use crate::presolve::implications::run_implication_presolve;
-use crate::presolve::integer_div::run_integer_div_presolve;
-use crate::presolve::locks::{apply_dual_locking, tighten_single_lock_rows_to_eq};
-use crate::presolve::parallel_cols::eliminate_parallel_cols;
-use crate::presolve::probing::run_binary_probing;
-use crate::presolve::row_enum::run_small_row_enumeration;
-use crate::presolve::schedule::{
-    RoundTrack, clique_sig, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
-    run_timed_pass, should_rerun_heavy3, should_rerun_heavy4, state_sig, timed_bool, timed_pass,
-};
-use crate::presolve::singleton_ineq::{
-    eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols,
-};
-use crate::presolve::sparsify::{run_implied_int_and_gcd, run_sparsify};
-use crate::presolve::state::{PassResult, PresolveState};
-use crate::presolve::substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities};
 use crate::problem::MipProblem;
 use crate::stats::PresolvePassStats;
 use crate::toggles::{Component, SolverToggles};
@@ -210,13 +211,11 @@ fn run_presolve_fast_loop(
             });
             track.gate_dual_lock.record(progress_sig(st), dc);
             if dc && fbbt_converged && sweep + 1 < max_sweeps {
-                let mut newly = Vec::new();
-                for (j, &prev) in was_fixed.iter().enumerate() {
-                    if !prev && st.is_fixed(j) {
-                        newly.push(j);
-                    }
-                }
-                dirty_seed = Some(newly);
+                dirty_seed = Some(
+                    (0..was_fixed.len())
+                        .filter(|&j| !was_fixed[j] && st.is_fixed(j))
+                        .collect(),
+                );
             }
             dc
         } else {
@@ -366,40 +365,33 @@ fn run_singleton_slow_passes(
     track: &mut RoundTrack,
     sf: (usize, bool),
 ) -> bool {
-    let mut changed = false;
-    if gated_bool(
+    let mut changed = gated_bool(
         st,
         "singleton_col",
         &mut track.gate_sing_col,
         &mut track.nnz,
         sf,
         |s| eliminate_singleton_eq_cols(s, budget),
-    ) {
-        changed = true;
-    }
-    if !budget.is_time_exceeded()
-        && gated_bool(
+    );
+    if !budget.is_time_exceeded() {
+        changed |= gated_bool(
             st,
             "singleton_ineq",
             &mut track.gate_sing_ineq,
             &mut track.nnz,
             sf,
             |s| eliminate_singleton_ineq_cols(s, budget),
-        )
-    {
-        changed = true;
+        );
     }
-    if !budget.is_time_exceeded()
-        && gated_bool(
+    if !budget.is_time_exceeded() {
+        changed |= gated_bool(
             st,
             "doubleton_ineq",
             &mut track.gate_dbl_ineq,
             &mut track.nnz,
             sf,
             |s| eliminate_doubleton_ineq_cols(s, budget),
-        )
-    {
-        changed = true;
+        );
     }
     changed
 }
@@ -557,10 +549,18 @@ fn run_impl_and_clique_passes(
         let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
             run_clique_presolve(s, budget)
         });
-        track.last_clique_sig = Some(clique_sig(st));
         if r != PassResult::Unchanged {
             return r;
         }
+        if !budget.is_time_exceeded() {
+            let r2 = timed_pass(st, "exact_one", &mut track.nnz, |s| {
+                run_exact_one_presolve(s, budget)
+            });
+            if r2 != PassResult::Unchanged {
+                return r2;
+            }
+        }
+        track.last_clique_sig = Some(clique_sig(st));
     }
     PassResult::Unchanged
 }
