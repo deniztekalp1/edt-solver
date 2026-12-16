@@ -4,10 +4,12 @@ pub mod dual_simplex;
 pub mod lu;
 pub(crate) mod lu_adaptive;
 pub mod model;
+pub mod probe;
 mod safe_dual;
 
 pub use dual_simplex::DualSimplexSolver;
 pub use model::ScaledLpModel;
+pub use probe::{LpProbeOutcome, ProbeParentSnapshot};
 pub(crate) use safe_dual::{
     SafeDualInput, clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
     try_shifted_safe_dual,
