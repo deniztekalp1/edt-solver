@@ -2,6 +2,10 @@
 
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::lp::LpProblem;
+use std::collections::BTreeMap;
+
+mod partners;
+use partners::partner_priority;
 
 const MAX_AGG_ROW_LEN: usize = 80;
 const MAX_COL_DEGREE_SCAN: usize = 250;
@@ -11,6 +15,7 @@ pub(super) const MAX_AGG_WORK_BUDGET: usize = 40_000;
 
 /// Precomputed LP row activities, integrality flags, and per-column aggregation priorities.
 pub(super) struct AggPrecomp {
+    pub(super) partners: BTreeMap<(usize, bool), Vec<usize>>,
     pub(super) row_act: Vec<f64>,
     pub(super) min_eq_len: Vec<usize>,
     pub(super) min_ineq_priority: Vec<usize>,
@@ -68,14 +73,17 @@ impl AggPrecomp {
             row_active_cont[r] = active_c;
         }
 
-        Self {
+        let mut pre = Self {
+            partners: BTreeMap::new(),
             row_act,
             min_eq_len,
             min_ineq_priority,
             row_has_int,
             row_has_frac_int,
             row_active_cont,
-        }
+        };
+        pre.index_dense_columns(ctx);
+        pre
     }
 }
 
@@ -334,7 +342,11 @@ fn scan_col_agg_eligibility(
     let mut has_eq_row = false;
     let mut has_tight_ineq = false;
 
-    for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
+    let indexed = pre.partner_positions(lp, c, a);
+    let start = lp.col_starts[c];
+    let count = indexed.map_or(lp.col_starts[c + 1] - start, <[usize]>::len);
+    for i in 0..count {
+        let pos = indexed.map_or(start + i, |positions| positions[i]);
         let r2 = lp.col_rows[pos];
         if r2 >= ctx.orig_num_rows || used_rows[r2] == used_stamp {
             continue;
@@ -381,7 +393,11 @@ fn pick_best_agg_row(
     };
 
     let mut best_row: Option<(usize, f64, f64, usize)> = None;
-    for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
+    let indexed = pre.partner_positions(lp, c, a_base);
+    let start = lp.col_starts[c];
+    let count = indexed.map_or(lp.col_starts[c + 1] - start, <[usize]>::len);
+    for i in 0..count {
+        let pos = indexed.map_or(start + i, |positions| positions[i]);
         let r2 = lp.col_rows[pos];
         if r2 >= ctx.orig_num_rows || used_rows[r2] == used_stamp {
             continue;
@@ -403,10 +419,10 @@ fn pick_best_agg_row(
             continue;
         };
 
-        let priority_len = if is_eq { r_len } else { r_len + 16 };
+        let priority_len = partner_priority(r_len, is_eq);
         if best_row.is_none_or(|(_, _, _, bl)| priority_len < bl) {
             best_row = Some((r2, mult, side_rhs, priority_len));
-            if priority_len == min_priority {
+            if indexed.is_some() || priority_len == min_priority {
                 break;
             }
         }
