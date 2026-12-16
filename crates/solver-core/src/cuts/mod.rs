@@ -606,6 +606,70 @@ mod tests {
     }
 
     #[test]
+    fn dense_aggregation_matches_column_scan() {
+        let vars = (0..3)
+            .map(|j| cont_var(&format!("x{j}"), 0.0, 2.0, 0.0))
+            .collect();
+        let rows = (0..300)
+            .map(|r| {
+                let coeff = if r % 2 == 0 { 1.0 } else { -1.0 };
+                let eq = r % 7 == 0;
+                let len = if r % 3 == 0 { 3 } else { 2 };
+                ConstraintRow {
+                    name: format!("r{r}"),
+                    sense: if eq { RowSense::Eq } else { RowSense::Ge },
+                    lhs: if !eq && r % 5 == 0 {
+                        coeff - 1.0
+                    } else {
+                        coeff
+                    },
+                    rhs: if eq { coeff } else { f64::INFINITY },
+                    cols: (0..len).map(ColIdx).collect(),
+                    vals: vec![coeff; len as usize],
+                }
+            })
+            .collect();
+        let mip = MipProblem::new(
+            "dense".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&mip, None, None);
+        let ctx = test_cut_ctx(
+            &lp,
+            &[1.0, 0.0, 0.0],
+            &[false; 3],
+            &[false; 3],
+            &[false; 300],
+            &[None; 3],
+        );
+        let indexed = AggPrecomp::build(&ctx);
+        assert!(indexed.partners.contains_key(&(0, true)));
+        let mut scan = AggPrecomp::build(&ctx);
+        scan.partners.clear();
+        for a in [1.0, -1.0, 1e-6] {
+            let mut base = DenseAcc::new(3);
+            base.add(0, a);
+            for allow_ineq in [true, false] {
+                let mut used = [0; 300];
+                loop {
+                    let choose = |pre: &AggPrecomp| {
+                        find_next_aggregation_row(&ctx, pre, &base, &used, 1, allow_ineq)
+                    };
+                    let expected = choose(&scan);
+                    assert_eq!(choose(&indexed), expected);
+                    let Some((r, _, _)) = expected else { break };
+                    assert_eq!(used[r], 0);
+                    used[r] = 1;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn aggregation_prefers_shortest_eligible_equality_then_column_order() {
         let vars = (0..3)
             .map(|j| cont_var(&format!("x{j}"), 0.0, 2.0, 0.0))
@@ -632,6 +696,7 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&mip, None, None);
         let pre = AggPrecomp {
+            partners: std::collections::BTreeMap::new(),
             row_act: vec![1.0; 3],
             min_eq_len: vec![2, 2, 3],
             min_ineq_priority: vec![usize::MAX; 3],
@@ -686,6 +751,7 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&mip, None, None);
         let pre = AggPrecomp {
+            partners: std::collections::BTreeMap::new(),
             row_act: vec![1.0; 3],
             min_eq_len: vec![3, 3, 3],
             min_ineq_priority: vec![18, 18, 19],
@@ -732,6 +798,7 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&mip, None, None);
         let pre = AggPrecomp {
+            partners: std::collections::BTreeMap::new(),
             row_act: vec![1.0; 2],
             min_eq_len: vec![usize::MAX; 3],
             min_ineq_priority: vec![18, 18, 19],
