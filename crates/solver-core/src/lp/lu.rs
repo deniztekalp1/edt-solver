@@ -7,8 +7,10 @@
 //! FTRAN (`B x = b`) and BTRAN (`B^T y = c`) use Gilbert-Peierls DFS reachability
 //! on hyper-sparse right-hand sides with zero per-pivot heap allocations.
 
+use super::lu_adaptive::AdaptiveState;
+
 const PIVOT_ZERO_TOL: f64 = 1e-12;
-const DROP_TOL: f64 = 1e-15;
+pub(super) const DROP_TOL: f64 = 1e-15;
 const THRESHOLD_U: f64 = 0.1;
 const MARKOWITZ_SEARCH_LIMIT: usize = 6;
 
@@ -26,37 +28,37 @@ pub struct FactorResult {
 /// Sparse LU factorization of a basis matrix with Forrest-Tomlin row-eta updates.
 #[derive(Debug, Clone)]
 pub struct BasisFactor {
-    dim: usize,
+    pub(super) dim: usize,
     /// Row permutation: permuted row `k` corresponds to original row `row_perm[k]`.
-    row_perm: Vec<usize>,
+    pub(super) row_perm: Vec<usize>,
     /// Inverse row permutation: original row `r` is at permuted position `row_inv[r]`.
-    row_inv: Vec<usize>,
+    pub(super) row_inv: Vec<usize>,
     /// Column permutation: permuted col `k` corresponds to basis col `col_perm[k]`.
-    col_perm: Vec<usize>,
+    pub(super) col_perm: Vec<usize>,
     /// Inverse column permutation: basis col `c` is at permuted position `col_inv[c]`.
-    col_inv: Vec<usize>,
+    pub(super) col_inv: Vec<usize>,
 
     /// Unit lower triangular `L` (strictly lower entries) stored by columns (for FTRAN).
-    l_col_starts: Vec<usize>,
-    l_col_rows: Vec<usize>,
-    l_col_vals: Vec<f64>,
+    pub(super) l_col_starts: Vec<usize>,
+    pub(super) l_col_rows: Vec<usize>,
+    pub(super) l_col_vals: Vec<f64>,
 
     /// Strictly lower `L` stored by rows (for push-based BTRAN `L^T`).
-    l_row_starts: Vec<usize>,
-    l_row_cols: Vec<usize>,
-    l_row_vals: Vec<f64>,
+    pub(super) l_row_starts: Vec<usize>,
+    pub(super) l_row_cols: Vec<usize>,
+    pub(super) l_row_vals: Vec<f64>,
 
     /// Diagonal entries of `U` indexed by permuted ID `0..dim`.
-    u_diag: Vec<f64>,
+    pub(super) u_diag: Vec<f64>,
     /// Strictly upper `U` stored by column ID (entries `(row_id, val)` with `row_id` before `col_id`).
-    u_cols: Vec<Vec<(usize, f64)>>,
+    pub(super) u_cols: Vec<Vec<(usize, f64)>>,
     /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
-    u_rows: Vec<Vec<(usize, f64)>>,
+    pub(super) u_rows: Vec<Vec<(usize, f64)>>,
     /// Doubly-linked topological order of `U` (`u_head` earliest, `u_tail` latest).
     u_head: usize,
-    u_tail: usize,
-    u_next: Vec<usize>,
-    u_prev: Vec<usize>,
+    pub(super) u_tail: usize,
+    pub(super) u_next: Vec<usize>,
+    pub(super) u_prev: Vec<usize>,
 
     lu_nnz: usize,
     initial_u_nnz: usize,
@@ -64,23 +66,23 @@ pub struct BasisFactor {
     update_count: usize,
 
     // Flat arena for Forrest-Tomlin row-etas `R_s = I + e_{row_s} r_s^T`.
-    ft_eta_rows: Vec<usize>,
-    ft_eta_starts: Vec<usize>,
-    ft_eta_cols: Vec<usize>,
-    ft_eta_vals: Vec<f64>,
+    pub(super) ft_eta_rows: Vec<usize>,
+    pub(super) ft_eta_starts: Vec<usize>,
+    pub(super) ft_eta_cols: Vec<usize>,
+    pub(super) ft_eta_vals: Vec<f64>,
 
     // Saved spike `v = R_t^{-1} ... R_1^{-1} L^{-1} P a_q` from `ftran_sparse_save_spike`.
-    last_spike: Vec<(usize, f64)>,
+    pub(super) last_spike: Vec<(usize, f64)>,
 
     // Reusable scratch buffers for sparse solves and FT updates (zero per-pivot heap allocations).
-    work: Vec<f64>,
+    pub(super) work: Vec<f64>,
     mark: Vec<u32>,
     stamp: u32,
     dfs_stack: Vec<(usize, usize)>,
     order: Vec<usize>,
     seeds_buf: Vec<(usize, f64)>,
-    dense_buf: Vec<f64>,
     ft_r_buf: Vec<(usize, f64)>,
+    pub(super) adaptive: AdaptiveState,
 }
 
 /// Sparse vector represented as parallel `(indices, values)` or dense-backed index list.
@@ -152,8 +154,8 @@ impl BasisFactor {
             dfs_stack: Vec::new(),
             order: Vec::new(),
             seeds_buf: Vec::new(),
-            dense_buf: vec![0.0; dim],
             ft_r_buf: Vec::new(),
+            adaptive: AdaptiveState::new(dim),
         }
     }
 
@@ -208,11 +210,11 @@ impl BasisFactor {
         self.ft_eta_cols.clear();
         self.ft_eta_vals.clear();
         self.last_spike.clear();
+        self.adaptive.reset_for_dim(dim);
 
         if self.work.len() != dim {
             self.work.resize(dim, 0.0);
             self.mark.resize(dim, 0);
-            self.dense_buf.resize(dim, 0.0);
         }
 
         if dim == 0 {
@@ -666,6 +668,7 @@ impl BasisFactor {
             self.u_next[k] = usize::MAX;
             self.u_tail = k;
         }
+        self.adaptive.mark_u_moved(k);
 
         // 6. Append non-empty row-eta to flat arena.
         self.update_count += 1;
@@ -777,20 +780,11 @@ impl BasisFactor {
             return;
         }
 
-        // Hyper-sparse threshold: if RHS is dense, use dense solve.
-        if rhs_entries.len() * 8 >= m {
-            let mut buf = std::mem::take(&mut self.dense_buf);
-            buf.fill(0.0);
-            for &(r, v) in rhs_entries {
-                buf[r] += v;
-            }
-            self.ftran_dense_inner(&mut buf, save_spike);
-            for (i, &v) in buf.iter().enumerate() {
-                if v.abs() > DROP_TOL {
-                    out.push(i, v);
-                }
-            }
-            self.dense_buf = buf;
+        // Adaptive Hall-McKinnon dispatch: fall back to direct zero-copy dense solve
+        // for small bases, dense RHS, or high observed output density EMA.
+        if !self.should_use_sparse_ftran(rhs_entries.len(), save_spike) {
+            self.ftran_sparse_via_dense(rhs_entries, out, save_spike);
+            self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, false);
             return;
         }
 
@@ -907,6 +901,7 @@ impl BasisFactor {
                 out.push(self.col_perm[k], v);
             }
         }
+        self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, true);
     }
 
     /// Solves `B^T y = c` for dense right-hand side `c` (overwriting `rhs` in place with `y`).
@@ -973,6 +968,12 @@ impl BasisFactor {
         out.clear();
         let m = self.dim;
         if m == 0 {
+            return;
+        }
+
+        if !self.should_use_sparse_btran() {
+            self.btran_unit_via_dense(basis_pos, out);
+            self.record_btran_density(out.len(), false);
             return;
         }
 
@@ -1080,6 +1081,7 @@ impl BasisFactor {
                 out.push(self.row_perm[k], v);
             }
         }
+        self.record_btran_density(out.len(), true);
     }
 
     fn next_stamp(&mut self) -> u32 {
@@ -1532,5 +1534,390 @@ mod tests {
         let res = factor.factorize(3, |c, out| out.extend_from_slice(&cols[c]));
         assert_eq!(res.singular_cols.len(), 1);
         assert_eq!(res.singular_rows.len(), 1);
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// Builds a nonsingular synthetic `dim x dim` basis with independent blocks of size `block_sz`
+    /// plus `coupled_rows` global linking rows to control output reachability density.
+    fn build_synthetic_basis(
+        dim: usize,
+        block_sz: usize,
+        coupled_rows: usize,
+        seed: u64,
+    ) -> Vec<Vec<(usize, f64)>> {
+        let mut rng = seed | 1;
+        let mut cols = vec![Vec::new(); dim];
+        for (c, col) in cols.iter_mut().enumerate() {
+            let block_start = (c / block_sz) * block_sz;
+            let block_end = (block_start + block_sz).min(dim);
+            // Strongly diagonally dominant diagonal entry ensures nonsingularity.
+            col.push((c, 5.0 + ((xorshift64(&mut rng) & 7) as f64) * 0.25));
+            if block_end - block_start > 1 {
+                let r1 = block_start + ((c - block_start + 1) % (block_end - block_start));
+                let v1 = -0.6 - ((xorshift64(&mut rng) & 3) as f64) * 0.15;
+                col.push((r1, v1));
+                if block_end - block_start > 2 {
+                    let r2 = block_start + ((c - block_start + 2) % (block_end - block_start));
+                    let v2 = 0.4 + ((xorshift64(&mut rng) & 3) as f64) * 0.1;
+                    col.push((r2, v2));
+                }
+            }
+            // Add coupling links to first `coupled_rows` rows (and back from coupled columns).
+            if coupled_rows > 0 && c < coupled_rows {
+                for step in 0..4usize {
+                    let target = (c * 37 + step * (dim / 4).max(1) + 5) % dim;
+                    if !col.iter().any(|&(r, _)| r == target) {
+                        col.push((target, 0.25));
+                    }
+                }
+            } else if coupled_rows > 0 && xorshift64(&mut rng).is_multiple_of(4) {
+                let target = (xorshift64(&mut rng) as usize) % coupled_rows;
+                if !col.iter().any(|&(r, _)| r == target) {
+                    col.push((target, -0.2));
+                }
+            }
+            col.sort_by_key(|&(r, _)| r);
+        }
+        cols
+    }
+
+    #[test]
+    fn ordered_flip_ftran_is_bit_identical_to_dense_across_sparse_block_and_ft_bases() {
+        // Test across multiple dimensions: tiny (12), multi-word (160), and multi-summary (>4096? 4200!).
+        for &(dim, block_sz, coupled) in &[(12, 4, 2), (160, 8, 6), (4200, 6, 0)] {
+            let mut cols = build_synthetic_basis(dim, block_sz, coupled, 0xCAFE_0000 + dim as u64);
+            let mut factor = BasisFactor::new(dim);
+            let res = factor.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+            assert!(
+                res.singular_cols.is_empty(),
+                "dim={dim} should be nonsingular"
+            );
+
+            let mut rng = 0xDEAD_BEEF_u64 ^ (dim as u64);
+            let mut sp = SparseVec::default();
+            let mut flip_out = SparseVec::default();
+
+            // Perform FT updates including repeated moves of the SAME column and tail column.
+            let ft_positions = if dim >= 160 {
+                vec![0, 5, dim - 1, 5, 70, 5, 130, 70, dim - 1, 12]
+            } else {
+                vec![0, 3, dim - 1, 3, 7, 3, dim - 1, 2]
+            };
+
+            for (step, &pos) in ft_positions.iter().enumerate() {
+                // Verify ordered flip-FTRAN vs dense BEFORE and AFTER each FT update.
+                let mut rhs_entries: Vec<(usize, f64)> = Vec::new();
+                let mut dense_rhs = vec![0.0_f64; dim];
+                for k in 0..5usize {
+                    let r = if k == 2 {
+                        // Intentionally test duplicate row accumulation!
+                        rhs_entries[0].0
+                    } else {
+                        (xorshift64(&mut rng) as usize) % dim
+                    };
+                    let val = if k == 4 {
+                        // Sub-DROP_TOL tiny value must NOT be dropped by ordered flip-FTRAN!
+                        1e-18
+                    } else {
+                        let s = if xorshift64(&mut rng) & 1 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        s * (0.5 + ((xorshift64(&mut rng) & 15) as f64) * 0.125)
+                    };
+                    rhs_entries.push((r, val));
+                    dense_rhs[r] += val;
+                }
+
+                factor.ftran_dense(&mut dense_rhs);
+                factor.ftran_flip_ordered_sparse(&rhs_entries, &mut flip_out);
+
+                let mut reconstructed = vec![0.0_f64; dim];
+                for (&i, &v) in flip_out.indices.iter().zip(flip_out.values.iter()) {
+                    reconstructed[i] = v;
+                }
+                for i in 0..dim {
+                    assert_eq!(
+                        reconstructed[i].to_bits(),
+                        dense_rhs[i].to_bits(),
+                        "dim={dim} step={step} idx={i}: ordered={} vs dense={}",
+                        reconstructed[i],
+                        dense_rhs[i]
+                    );
+                }
+
+                // Apply an FT update replacing column `pos`.
+                let mut new_col = vec![
+                    (pos, 5.5 + ((step % 5) as f64) * 0.25),
+                    ((pos + 1) % dim, -0.35),
+                    ((pos + 3) % dim, 0.2),
+                ];
+                new_col.sort_by_key(|&(r, _)| r);
+                new_col.dedup_by_key(|e| e.0);
+                factor.ftran_sparse_save_spike(&new_col, &mut sp);
+                let alpha_p = sp
+                    .indices
+                    .iter()
+                    .zip(sp.values.iter())
+                    .find(|&(&i, _)| i == pos)
+                    .map_or(0.0, |(_, &v)| v);
+                assert!(
+                    factor.update_forrest_tomlin(pos, alpha_p),
+                    "FT update failed at dim={dim} step={step} pos={pos}"
+                );
+                cols[pos] = new_col;
+            }
+        }
+    }
+
+    #[test]
+    fn flip_ftran_preserves_saved_spike_for_forrest_tomlin() {
+        let dim = 320;
+        let mut cols = build_synthetic_basis(dim, 8, 4, 0x51A9);
+        let mut factor = BasisFactor::new(dim);
+        let res = factor.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+        assert_eq!(res.singular_cols, [] as [usize; 0]);
+
+        let pos = 17usize;
+        let mut entering_col = vec![(pos, 6.25), (pos + 2, -0.75), (pos + 5, 0.5)];
+        entering_col.sort_by_key(|&(r, _)| r);
+
+        let mut alpha_q = SparseVec::default();
+        factor.ftran_sparse_save_spike(&entering_col, &mut alpha_q);
+        let saved_before = factor.last_spike.clone();
+        assert_ne!(saved_before, [] as [(usize, f64); 0]);
+
+        // Interleave both ordered sparse flip-FTRAN and dense flip-FTRAN before FT update.
+        let mut flip_out = SparseVec::default();
+        factor.ftran_flip_ordered_sparse(&[(3, 2.5), (100, -1.25), (300, 0.75)], &mut flip_out);
+        assert_eq!(
+            factor.last_spike, saved_before,
+            "ftran_flip_ordered_sparse must never clobber last_spike"
+        );
+        let mut dense_flip = vec![0.0_f64; dim];
+        dense_flip[11] = -3.0;
+        dense_flip[210] = 1.5;
+        factor.ftran_dense(&mut dense_flip);
+        assert_eq!(
+            factor.last_spike, saved_before,
+            "ftran_dense must never clobber last_spike"
+        );
+
+        let alpha_p = alpha_q
+            .indices
+            .iter()
+            .zip(alpha_q.values.iter())
+            .find(|&(&i, _)| i == pos)
+            .map_or(0.0, |(_, &v)| v);
+        assert!(factor.update_forrest_tomlin(pos, alpha_p));
+        cols[pos] = entering_col;
+
+        // Verify updated factorization solves B x = b accurately.
+        let rhs: Vec<f64> = (0..dim).map(|i| ((i % 7) as f64) - 3.0).collect();
+        let mut x = rhs.clone();
+        factor.ftran_dense(&mut x);
+        let bx = mat_vec(&cols, &x);
+        for (a, b) in bx.iter().zip(rhs.iter()) {
+            assert!((a - b).abs() < 1e-10, "post-FT residual {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn adaptive_dispatch_switches_between_dense_and_hypersparse_deterministically() {
+        use super::super::lu_adaptive::{FTRAN_OUTPUT_DENSITY_THRESHOLD, MIN_HYPERSPARSE_DIM};
+
+        // 1. Small basis (< MIN_HYPERSPARSE_DIM): always prefers dense.
+        let small_dim = MIN_HYPERSPARSE_DIM.saturating_sub(32).max(16);
+        let small_cols = build_synthetic_basis(small_dim, 4, 0, 11);
+        let mut small_f = BasisFactor::new(small_dim);
+        small_f.factorize(small_dim, |c, out| out.extend_from_slice(&small_cols[c]));
+        assert!(!small_f.prefer_hypersparse_flip(2));
+        assert!(!small_f.should_use_sparse_btran());
+
+        // 2. Large block-diagonal basis: stays hyper-sparse.
+        let big_dim = MIN_HYPERSPARSE_DIM.max(384);
+        let sparse_cols = build_synthetic_basis(big_dim, 6, 0, 22);
+        let mut factor = BasisFactor::new(big_dim);
+        factor.factorize(big_dim, |c, out| out.extend_from_slice(&sparse_cols[c]));
+        let mut out = SparseVec::default();
+        for i in 0..32 {
+            factor.btran_unit(i, &mut out);
+            factor.ftran_sparse(&[(i, 1.0)], &mut out);
+            factor.ftran_flip_ordered_sparse(&[(i, 1.0)], &mut out);
+        }
+        let (_col_ema, tau_ema, flip_ema, btran_ema) = factor.adaptive_emas();
+        assert!(tau_ema < FTRAN_OUTPUT_DENSITY_THRESHOLD);
+        assert!(flip_ema < FTRAN_OUTPUT_DENSITY_THRESHOLD);
+        assert!(btran_ema < FTRAN_OUTPUT_DENSITY_THRESHOLD);
+        assert!(factor.prefer_hypersparse_flip(2));
+        assert!(factor.should_use_sparse_btran());
+
+        // 3. Dense-coupled basis: EMA rises above threshold and switches to dense.
+        let dense_cols = build_synthetic_basis(big_dim, big_dim / 2, 16, 33);
+        // Make a dense lower-triangular coupling chain so single-entry RHS fills >50% of rows.
+        let mut linked_cols = dense_cols;
+        for (c, col) in linked_cols.iter_mut().enumerate().take(big_dim - 1) {
+            if !col.iter().any(|&(r, _)| r == c + 1) {
+                col.push((c + 1, 0.25));
+                col.sort_by_key(|&(r, _)| r);
+            }
+        }
+        factor.factorize(big_dim, |c, out| out.extend_from_slice(&linked_cols[c]));
+        assert_eq!(factor.adaptive_emas(), (0.0, 0.0, 0.0, 0.0));
+        for _ in 0..16 {
+            factor.ftran_sparse(&[(0, 1.0)], &mut out);
+            factor.btran_unit(big_dim - 1, &mut out);
+        }
+        assert!(
+            !factor.should_use_sparse_ftran(1, false),
+            "dense-fill FTRAN should switch to dense mode"
+        );
+        assert!(
+            !factor.should_use_sparse_btran(),
+            "dense-fill BTRAN should switch to dense mode"
+        );
+
+        // 4. Periodic probe recovery: feeding sparse outputs in dense mode returns to hyper-sparse.
+        for _ in 0..64 {
+            factor.record_flip_dense_density(1, big_dim);
+        }
+        assert!(!factor.prefer_hypersparse_flip(1));
+        for _ in 0..64 {
+            factor.record_flip_dense_density(1, 2);
+        }
+        assert!(
+            factor.prefer_hypersparse_flip(1),
+            "periodic density probe should re-enable hyper-sparse when basis becomes sparse"
+        );
+    }
+
+    fn bench_crossover_row(dim: usize, blk: usize, cpl: usize, reps: usize) {
+        use super::super::lu_adaptive::AdaptiveMode;
+        use crate::budget::Timer;
+
+        let cols = build_synthetic_basis(dim, blk, cpl, 0x9001 + (dim * 31 + blk) as u64);
+        let mut f = BasisFactor::new(dim);
+        let res = f.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+        assert_eq!(res.singular_cols, [] as [usize; 0]);
+
+        let mut out = SparseVec::default();
+        let mut sum_nnz = 0usize;
+        for i in 0..32usize {
+            f.ftran_sparse(&[((i * 19) % dim, 1.0)], &mut out);
+            sum_nnz += out.len();
+        }
+        let avg_density_pct = 100.0 * (sum_nnz as f64) / ((32 * dim) as f64);
+
+        let bench_ftran = |fac: &mut BasisFactor, mode: AdaptiveMode| -> f64 {
+            fac.set_adaptive_mode(mode);
+            let mut sp = SparseVec::default();
+            let t = Timer::start();
+            for i in 0..reps {
+                fac.ftran_sparse(
+                    &[((i * 17) % dim, 1.0), ((i * 31 + 3) % dim, -0.5)],
+                    &mut sp,
+                );
+            }
+            (t.elapsed_s() * 1e6) / (reps as f64)
+        };
+        let bench_btran = |fac: &mut BasisFactor, mode: AdaptiveMode| -> f64 {
+            fac.set_adaptive_mode(mode);
+            let mut sp = SparseVec::default();
+            let t = Timer::start();
+            for i in 0..reps {
+                fac.btran_unit((i * 23) % dim, &mut sp);
+            }
+            (t.elapsed_s() * 1e6) / (reps as f64)
+        };
+
+        let fd = bench_ftran(&mut f, AdaptiveMode::DenseOnly);
+        let fs = bench_ftran(&mut f, AdaptiveMode::SparseOnly);
+        f.factorize(dim, |c, o| o.extend_from_slice(&cols[c]));
+        let fa = bench_ftran(&mut f, AdaptiveMode::Auto);
+
+        let bd = bench_btran(&mut f, AdaptiveMode::DenseOnly);
+        let bs = bench_btran(&mut f, AdaptiveMode::SparseOnly);
+        f.factorize(dim, |c, o| o.extend_from_slice(&cols[c]));
+        let ba = bench_btran(&mut f, AdaptiveMode::Auto);
+
+        let mut dense_rhs = vec![0.0_f64; dim];
+        let t_fd = Timer::start();
+        for i in 0..reps {
+            dense_rhs.fill(0.0);
+            dense_rhs[(i * 17) % dim] = 1.0;
+            dense_rhs[(i * 31 + 3) % dim] = -0.5;
+            f.ftran_dense(&mut dense_rhs);
+        }
+        let flip_d = (t_fd.elapsed_s() * 1e6) / (reps as f64);
+
+        let mut sp = SparseVec::default();
+        let t_fo = Timer::start();
+        for i in 0..reps {
+            f.ftran_flip_ordered_sparse(
+                &[((i * 17) % dim, 1.0), ((i * 31 + 3) % dim, -0.5)],
+                &mut sp,
+            );
+        }
+        let flip_o = (t_fo.elapsed_s() * 1e6) / (reps as f64);
+
+        println!(
+            "{dim:>5} {blk:>6} {cpl:>6} {avg_density_pct:>6.2}% | {fd:>10.2} {fs:>10.2} {fa:>10.2} | {bd:>10.2} {bs:>10.2} {ba:>10.2} | {flip_d:>10.2} {flip_o:>10.2}"
+        );
+    }
+
+    #[test]
+    #[ignore = "synthetic dense vs adaptive hyper-sparse crossover benchmark (run with --profile dev-opt -- --ignored --nocapture)"]
+    fn synthetic_dense_vs_hypersparse_crossover_curve() {
+        println!(
+            "\n{:>5} {:>6} {:>6} {:>7} | {:>10} {:>10} {:>10} | {:>10} {:>10} {:>10} | {:>10} {:>10}",
+            "dim",
+            "blk",
+            "cpl",
+            "out_d%",
+            "ftran_d(us)",
+            "ftran_s(us)",
+            "ftran_a(us)",
+            "btran_d(us)",
+            "btran_s(us)",
+            "btran_a(us)",
+            "flip_d(us)",
+            "flip_o(us)"
+        );
+
+        let configs: &[(usize, usize, usize, usize)] = &[
+            (128, 6, 0, 1000),
+            (192, 6, 0, 1000),
+            (256, 6, 0, 800),
+            (384, 6, 0, 800),
+            (512, 6, 0, 600),
+            (1024, 6, 0, 400),
+            (2048, 6, 0, 300),
+            (4096, 6, 0, 200),
+            (512, 16, 0, 600),
+            (512, 32, 0, 600),
+            (512, 64, 0, 500),
+            (512, 128, 0, 400),
+            (512, 256, 8, 300),
+            (1024, 32, 0, 400),
+            (1024, 64, 0, 400),
+            (1024, 128, 0, 300),
+            (1024, 256, 12, 200),
+            (2048, 32, 0, 300),
+            (2048, 128, 0, 200),
+            (2048, 256, 16, 150),
+        ];
+
+        for &(dim, blk, cpl, reps) in configs {
+            bench_crossover_row(dim, blk, cpl, reps);
+        }
     }
 }

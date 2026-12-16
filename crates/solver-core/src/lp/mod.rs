@@ -2,6 +2,7 @@
 
 pub mod dual_simplex;
 pub mod lu;
+pub(crate) mod lu_adaptive;
 pub mod model;
 mod safe_dual;
 
