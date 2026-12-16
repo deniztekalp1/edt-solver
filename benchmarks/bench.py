@@ -581,7 +581,13 @@ def parse_highs_log(out: str) -> dict:
     }
 
 
-def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
+def _run_highspy(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    workdir: Path,
+    rival_gap: float | None = None,
+) -> tuple[dict, Path | None]:
     import highspy  # type: ignore[import-not-found]
 
     miplib_sol = workdir / "highs.sol"
@@ -591,6 +597,8 @@ def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tupl
     h.setOptionValue("time_limit", float(time_limit))
     h.setOptionValue("threads", 1)
     h.setOptionValue("random_seed", int(seed))
+    if rival_gap is not None:
+        h.setOptionValue("mip_rel_gap", float(rival_gap))
     read_status = h.readModel(str(mps))
     if read_status != highspy.HighsStatus.kOk:
         return (
@@ -641,11 +649,14 @@ def _run_highspy(mps: Path, time_limit: float, seed: int, workdir: Path) -> tupl
     )
 
 
-def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
-    if shutil.which("highs") is None:
-        return _run_highspy(mps, time_limit, seed, workdir)
-    raw_sol = workdir / "highs_raw.sol"
-    miplib_sol = workdir / "highs.sol"
+def build_highs_cmd(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    raw_sol: Path,
+    workdir: Path,
+    rival_gap: float | None = None,
+) -> list[str]:
     cmd = [
         "highs",
         "--model_file",
@@ -659,6 +670,25 @@ def run_highs(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[d
         "--solution_file",
         str(raw_sol),
     ]
+    if rival_gap is not None:
+        opt_file = workdir / "highs_rival_gap.opt"
+        opt_file.write_text(f"mip_rel_gap = {rival_gap}\n", encoding="utf-8")
+        cmd.extend(["--options_file", str(opt_file)])
+    return cmd
+
+
+def run_highs(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    workdir: Path,
+    rival_gap: float | None = None,
+) -> tuple[dict, Path | None]:
+    if shutil.which("highs") is None:
+        return _run_highspy(mps, time_limit, seed, workdir, rival_gap=rival_gap)
+    raw_sol = workdir / "highs_raw.sol"
+    miplib_sol = workdir / "highs.sol"
+    cmd = build_highs_cmd(mps, time_limit, seed, raw_sol, workdir, rival_gap=rival_gap)
     t0 = time.perf_counter()
     watchdog = max(time_limit + 30.0, 35.0)
     try:
@@ -1032,9 +1062,13 @@ def parse_scip_log(out: str) -> dict:
     }
 
 
-def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
-    raw_sol = workdir / "scip_raw.sol"
-    miplib_sol = workdir / "scip.sol"
+def build_scip_cmd(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    raw_sol: Path,
+    rival_gap: float | None = None,
+) -> list[str]:
     cmd = [
         "scip",
         "-r",
@@ -1043,17 +1077,36 @@ def run_scip(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[di
         f"set limits time {time_limit}",
         "-c",
         "set parallel maxnthreads 1",
-        "-c",
-        f"read {mps}",
-        "-c",
-        "optimize",
-        "-c",
-        f"write solution {raw_sol}",
-        "-c",
-        "display statistics",
-        "-c",
-        "quit",
     ]
+    if rival_gap is not None:
+        cmd.extend(["-c", f"set limits gap {rival_gap}"])
+    cmd.extend(
+        [
+            "-c",
+            f"read {mps}",
+            "-c",
+            "optimize",
+            "-c",
+            f"write solution {raw_sol}",
+            "-c",
+            "display statistics",
+            "-c",
+            "quit",
+        ]
+    )
+    return cmd
+
+
+def run_scip(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    workdir: Path,
+    rival_gap: float | None = None,
+) -> tuple[dict, Path | None]:
+    raw_sol = workdir / "scip_raw.sol"
+    miplib_sol = workdir / "scip.sol"
+    cmd = build_scip_cmd(mps, time_limit, seed, raw_sol, rival_gap=rival_gap)
     t0 = time.perf_counter()
     watchdog = max(time_limit + 30.0, 35.0)
     try:
@@ -1399,12 +1452,16 @@ def eval_one(
     seed: int,
     solu_map: dict[str, SoluEntry],
     check_repeatability: bool,
+    rival_gap: float | None = None,
 ) -> RunResult:
     inst = instance_name(mps)
     adapter = SOLVER_ADAPTERS[solver_name]
     with tempfile.TemporaryDirectory(prefix=f"bench_{solver_name}_") as td:
         workdir = Path(td)
-        res, sol_path = adapter(mps, time_limit, seed, workdir)
+        if rival_gap is not None and solver_name in ("highs", "scip"):
+            res, sol_path = adapter(mps, time_limit, seed, workdir, rival_gap=rival_gap)
+        else:
+            res, sol_path = adapter(mps, time_limit, seed, workdir)
         errors: list[str] = []
         if res.get("error"):
             errors.append(str(res["error"]))
@@ -1624,6 +1681,38 @@ def solver_version(name: str) -> str:
     return name
 
 
+def _is_failed_result(r: RunResult) -> bool:
+    return (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or bool(r.errors)
+
+
+def _format_failure_line(r: RunResult, peers_by_inst: dict[str, list[RunResult]]) -> str:
+    peers = peers_by_inst.get(r.instance, [])
+    rows = r.orig_rows
+    cols = r.orig_cols
+    nnz = r.orig_nnz
+    if rows is None or cols is None:
+        for p in peers:
+            if p.orig_rows is not None and p.orig_cols is not None:
+                rows, cols, nnz = p.orig_rows, p.orig_cols, p.orig_nnz
+                break
+    ctx_parts: list[str] = []
+    if rows is not None and cols is not None:
+        dim_s = f"matrix={rows}x{cols}"
+        if nnz is not None:
+            dim_s += f" (nnz={nnz})"
+        ctx_parts.append(dim_s)
+    other_statuses = [
+        f"{p.solver}={p.status}"
+        for p in peers
+        if p.solver != r.solver and p.status != r.status
+    ]
+    if other_statuses:
+        ctx_parts.append(f"status={r.status} vs {', '.join(other_statuses)}")
+    ctx_suffix = f" [{' | '.join(ctx_parts)}]" if ctx_parts else ""
+    err_text = "; ".join(r.errors) if r.errors else f"status={r.status}"
+    return f"  - [{r.solver}] {r.instance}: {err_text}{ctx_suffix}"
+
+
 def run_benchmark(
     tier: int,
     solvers: list[str],
@@ -1633,6 +1722,7 @@ def run_benchmark(
     check_repeatability: bool,
     resume_csv: Path | None = None,
     out_csv: Path | None = None,
+    rival_gap: float | None = None,
 ) -> int:
     solu_map = parse_solu(SOLU_FILE)
     if tier == 0 and TIER0_SOLU_FILE.exists():
@@ -1710,18 +1800,33 @@ def run_benchmark(
             s_results: list[RunResult] = []
             if pending:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-                    futs = [
-                        pool.submit(
-                            eval_one,
-                            mps,
-                            sname,
-                            time_limit,
-                            seed,
-                            tier0_ref,
-                            check_repeatability,
-                        )
-                        for mps in pending
-                    ]
+                    if rival_gap is not None:
+                        futs = [
+                            pool.submit(
+                                eval_one,
+                                mps,
+                                sname,
+                                time_limit,
+                                seed,
+                                tier0_ref,
+                                check_repeatability,
+                                rival_gap,
+                            )
+                            for mps in pending
+                        ]
+                    else:
+                        futs = [
+                            pool.submit(
+                                eval_one,
+                                mps,
+                                sname,
+                                time_limit,
+                                seed,
+                                tier0_ref,
+                                check_repeatability,
+                            )
+                            for mps in pending
+                        ]
                     for fut in concurrent.futures.as_completed(futs):
                         r = fut.result()
                         s_results.append(r)
@@ -1778,11 +1883,28 @@ def run_benchmark(
         )
 
     if total_failures > 0:
-        print("\nFAILURES DETECTED:")
+        peers_by_inst: dict[str, list[RunResult]] = {}
         for r in all_results:
-            if (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or r.errors:
-                print(f"  - [{r.solver}] {r.instance}: {'; '.join(r.errors)}")
-        if ("solver" in solvers and solver_failures > 0) or ("solver" not in solvers):
+            peers_by_inst.setdefault(r.instance, []).append(r)
+
+        failed_rows = [r for r in all_results if _is_failed_result(r)]
+        if "solver" in solvers:
+            cand_failed = [r for r in failed_rows if r.solver == "solver"]
+            rival_failed = [r for r in failed_rows if r.solver != "solver"]
+            if cand_failed:
+                print("\nCANDIDATE FAILURES:")
+                for r in cand_failed:
+                    print(_format_failure_line(r, peers_by_inst))
+            if rival_failed:
+                print("\nRIVAL FAILURES (informational):")
+                for r in rival_failed:
+                    print(_format_failure_line(r, peers_by_inst))
+            if solver_failures > 0:
+                return 1
+        else:
+            print("\nCANDIDATE FAILURES:")
+            for r in failed_rows:
+                print(_format_failure_line(r, peers_by_inst))
             return 1
 
     print(f"\nSaved detailed results -> {_display_path(csv_out)}")
@@ -1842,6 +1964,7 @@ def run_benchmark(
                 "sgm_time_s": round(shifted_geom_mean(times, shift=10.0), 4),
                 "mean_unsolved_gap_pct": round(sum(gaps) / len(gaps), 3) if gaps else None,
                 "mean_pdi": round(sum(pdis) / len(pdis), 4) if pdis else None,
+                "rival_gap": rival_gap,
                 "csv": _display_path(csv_out),
             }
             lf.write(json.dumps(entry) + "\n")
@@ -1877,6 +2000,12 @@ def main() -> int:
         default=None,
         help="Optional explicit output CSV path (defaults to --resume path or benchmarks/results/latest/tier<T>_<ts>.csv).",
     )
+    p_run.add_argument(
+        "--rival-gap",
+        type=float,
+        default=None,
+        help="Optional relative optimality gap passed to HiGHS (mip_rel_gap) and SCIP (limits/gap) for matched-tolerance evaluation.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "build-solchecker":
@@ -1897,6 +2026,7 @@ def main() -> int:
             check_repeatability=args.check_repeatability,
             resume_csv=args.resume,
             out_csv=args.out,
+            rival_gap=args.rival_gap,
         )
     return 1
 
