@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use crate::budget::{Budget, Timer};
-use crate::lp::lu::{BasisFactor, SparseVec};
+use crate::lp::lu::{BasisFactor, OrderedRows, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
@@ -66,6 +66,7 @@ pub struct DualSimplexSolver {
     tau: SparseVec,
     tau_dense: Vec<f64>,
     flip_rhs: Vec<f64>,
+    flip_rows: OrderedRows,
     row_alpha_vals: Vec<f64>,
     row_alpha_idx: Vec<usize>,
     row_alpha_mark: Vec<u32>,
@@ -295,6 +296,7 @@ impl DualSimplexSolver {
             alpha_q: SparseVec::default(),
             tau: SparseVec::default(),
             tau_dense: vec![0.0; m],
+            flip_rows: OrderedRows::default(),
             flip_rhs: vec![0.0; m],
             row_alpha_vals: vec![0.0; total],
             row_alpha_idx: Vec::new(),
@@ -1357,7 +1359,6 @@ impl DualSimplexSolver {
     }
 
     fn apply_bound_flips(&mut self) {
-        self.flip_rhs.fill(0.0);
         let mut any_nz = false;
         let n = self.model.num_cols();
         let m = self.model.num_rows();
@@ -1365,8 +1366,20 @@ impl DualSimplexSolver {
         let col_rows = self.model.col_rows();
         let col_vals = self.model.col_vals();
 
-        for idx in 0..self.flips_buf.len() {
-            let j = self.flips_buf[idx];
+        let sparse = self.flip_rows.prefer_sparse(m, &self.flips_buf, col_starts);
+        if sparse {
+            self.flip_rows.begin(m);
+        } else {
+            self.flip_rhs.fill(0.0);
+        }
+        let mut add = |i: usize, delta: f64| {
+            if sparse {
+                self.flip_rows.add(&mut self.flip_rhs, i, delta);
+            } else {
+                self.flip_rhs[i] += delta;
+            }
+        };
+        for &j in &self.flips_buf {
             let delta = match self.var_status[j] {
                 VarStatus::AtLower => {
                     self.var_status[j] = VarStatus::AtUpper;
@@ -1384,23 +1397,47 @@ impl DualSimplexSolver {
             any_nz = true;
             if j < n {
                 for pos in col_starts[j]..col_starts[j + 1] {
-                    self.flip_rhs[col_rows[pos]] += col_vals[pos] * delta;
+                    add(col_rows[pos], col_vals[pos] * delta);
                 }
             } else {
-                self.flip_rhs[j - n] -= delta;
+                add(j - n, -delta);
             }
         }
 
-        if any_nz {
+        if !any_nz {
+            return;
+        }
+        let mut support = 0;
+        if sparse {
+            self.factor
+                .ftran_ordered(&mut self.flip_rhs, &mut self.flip_rows);
+            // Maintain ascending basis order, including infeasibility tracking.
+            for word in 0..self.flip_rows.words().len() {
+                let mut mask = self.flip_rows.words()[word];
+                support += mask.count_ones() as usize;
+                while mask != 0 {
+                    let i = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if self.flip_rhs[i] != 0.0 {
+                        self.shift_basic(i);
+                    }
+                }
+            }
+        } else {
             self.factor.ftran_dense(&mut self.flip_rhs);
             for i in 0..m {
-                let d = self.flip_rhs[i];
-                if d != 0.0 {
-                    self.x_basic[i] -= d;
-                    self.track_infeas_row(i);
+                if self.flip_rhs[i] != 0.0 {
+                    support += 1;
+                    self.shift_basic(i);
                 }
             }
         }
+        self.flip_rows.observe(support);
+    }
+
+    fn shift_basic(&mut self, i: usize) {
+        self.x_basic[i] -= self.flip_rhs[i];
+        self.track_infeas_row(i);
     }
 
     fn ftran_var_col(&mut self, var: usize) {
