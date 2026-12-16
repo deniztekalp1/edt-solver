@@ -7,6 +7,9 @@
 //! FTRAN (`B x = b`) and BTRAN (`B^T y = c`) use Gilbert-Peierls DFS reachability
 //! on hyper-sparse right-hand sides with zero per-pivot heap allocations.
 
+mod ordered;
+pub(super) use ordered::OrderedRows;
+
 const PIVOT_ZERO_TOL: f64 = 1e-12;
 const DROP_TOL: f64 = 1e-15;
 const THRESHOLD_U: f64 = 0.1;
@@ -686,6 +689,16 @@ impl BasisFactor {
         self.ftran_dense_inner(rhs, false);
     }
 
+    fn apply_forward_etas(&mut self) {
+        for s in 0..self.ft_eta_rows.len() {
+            let mut dot = 0.0_f64;
+            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
+                dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
+            }
+            self.work[self.ft_eta_rows[s]] -= dot;
+        }
+    }
+
     fn ftran_dense_inner(&mut self, rhs: &mut [f64], save_spike: bool) {
         let m = self.dim;
         if m == 0 {
@@ -711,13 +724,7 @@ impl BasisFactor {
         }
 
         // 3. Apply Forrest-Tomlin row-etas R_1^{-1}, ..., R_t^{-1} in forward order.
-        for s in 0..self.ft_eta_rows.len() {
-            let mut dot = 0.0_f64;
-            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
-                dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
-            }
-            self.work[self.ft_eta_rows[s]] -= dot;
-        }
+        self.apply_forward_etas();
 
         if save_spike {
             self.last_spike.clear();
