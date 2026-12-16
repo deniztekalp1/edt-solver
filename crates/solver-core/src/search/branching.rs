@@ -122,10 +122,6 @@ impl SbScratch {
         }
     }
 
-    pub(super) fn resize_rows(&mut self, num_rows: usize) {
-        self.fbbt.resize(num_rows);
-    }
-
     fn run_probe_fbbt(
         &mut self,
         ctx: &SoundBranchCtx<'_>,

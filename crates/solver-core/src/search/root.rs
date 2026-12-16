@@ -8,9 +8,8 @@ use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
 use crate::search::fbbt::FbbtWork;
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
-use crate::search::heuristics::{ElitePool, verify_original_solution};
+use crate::search::heuristics::verify_original_solution;
 use crate::search::leaf::try_finish_integral_root;
-use crate::search::repair::run_root_repair_and_crossover;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::run_branch_and_bound;
@@ -41,7 +40,6 @@ pub(super) struct RootReady {
     pub(super) symmetry: SymmetryData,
     pub(super) root_min_dual: f64,
     pub(super) inc: IncumbentTracker,
-    pub(super) elite_pool: ElitePool,
     pub(super) metrics: SearchMetrics,
     pub(super) trace: Vec<TraceEvent>,
 }
@@ -65,18 +63,9 @@ pub(super) struct RootState {
     pub(super) map: PresolveMap,
     pub(super) init_conflicts: Vec<(usize, bool, usize, bool)>,
     pub(super) inc: IncumbentTracker,
-    pub(super) elite_pool: ElitePool,
     pub(super) metrics: SearchMetrics,
     pub(super) trace: Vec<TraceEvent>,
     pub(super) root_min_dual: f64,
-}
-
-impl RootState {
-    fn sync_elite(&mut self, orig_problem: &MipProblem) {
-        if let Some(ref sol) = self.inc.orig_sol {
-            self.elite_pool.try_insert(orig_problem, sol);
-        }
-    }
 }
 
 pub(super) struct RootIterData {
@@ -125,7 +114,6 @@ pub(super) fn solve_root_with_restarts(
         map: prob.map.clone(),
         init_conflicts: prob.initial_conflicts.to_vec(),
         inc: IncumbentTracker::default(),
-        elite_pool: ElitePool::default(),
         metrics: SearchMetrics::start(),
         trace,
         root_min_dual: f64::NEG_INFINITY,
@@ -139,7 +127,6 @@ pub(super) fn solve_root_with_restarts(
         };
 
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
-        st.sync_elite(env.orig_problem);
 
         if let Some(early) =
             apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, &mut cut_hook)
@@ -170,7 +157,6 @@ pub(super) fn solve_root_with_restarts(
 
         if env.config.enable_heuristics {
             run_root_heuristics_phase(env, &mut st, &mut iter, restart_idx);
-            run_root_repair_and_crossover(env, &mut st, &iter, restart_idx);
         }
 
         if let Some(best_min) = st.inc.min_obj
@@ -222,7 +208,6 @@ pub(super) fn solve_root_with_restarts(
                     symmetry: iter.symmetry,
                     root_min_dual: st.root_min_dual,
                     inc: st.inc,
-                    elite_pool: st.elite_pool,
                     metrics: st.metrics,
                     trace: st.trace,
                 }));

@@ -1,6 +1,6 @@
 //! Deterministic in-tree (B&B node) primal heuristics with continuous work-bounded
 //! missing-feasible recovery, productive-LNS reward scheduling, strict work-ratio
-//! caps, and immediate post-incumbent Local Branching + 2-opt swap polishing.
+//! caps, and immediate post-incumbent 2-opt swap polishing.
 
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpSolution};
@@ -10,10 +10,7 @@ pub(super) use crate::search::feas_pump::try_feasibility_pump;
 use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
-use crate::search::submip::{
-    LocalBranchingInput, SubMipReq, relative_gap, try_local_branching_submip, try_rens_submip,
-    try_rins_submip,
-};
+use crate::search::submip::{SubMipReq, relative_gap, try_rens_submip, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::types::{IncumbentTracker, gap_closed};
 use crate::search::{TreeEnv, TreeState};
@@ -22,9 +19,7 @@ use crate::toggles::Component;
 
 const IN_TREE_FJ_WORK_OPS: u64 = 450_000;
 const IN_TREE_FJ_CAP_S: f64 = 0.10;
-const LB_OPEN_GAP_THRESHOLD: f64 = 0.005;
-const LB_ESCALATE_GAP_THRESHOLD: f64 = 0.01;
-const LB_MAX_FOLLOWUP_IMPROVEMENTS: usize = 2;
+const POLISH_OPEN_GAP_THRESHOLD: f64 = 0.005;
 
 #[inline]
 fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
@@ -49,14 +44,6 @@ struct NodeHeurInput<'a> {
     node_id: NodeId,
     safe_min_dual: f64,
     lp_sol: &'a LpSolution,
-}
-
-#[derive(Clone, Copy)]
-struct LbCallOpts {
-    best_min_obj: f64,
-    global_dual: f64,
-    radius_bump: usize,
-    rem_frac: f64,
 }
 
 /// Runs periodic and post-incumbent node-level heuristics in serial B&B.
@@ -380,16 +367,16 @@ fn run_post_incumbent_swap_polish(
                 .try_accept(env.orig_problem, sol, n.node_id, env.budget, &mut st.trace)
         },
     );
-    st.heur.lb_submip.lp_iters += st.metrics.lp_iters.saturating_sub(before);
+    st.heur.swap_polish_lp_iters += st.metrics.lp_iters.saturating_sub(before);
     if imp_swap {
-        st.heur.last_lb_inc_obj = st.inc.min_obj;
+        st.heur.last_polish_inc_obj = st.inc.min_obj;
         return node_pruned(&st.inc, n.safe_min_dual);
     }
     false
 }
 
-/// Immediate post-incumbent improvement (2-opt binary swap polish + Local Branching Sub-MIP)
-/// triggered right after a new verified incumbent is accepted while open gap exceeds 0.5%.
+/// Immediate post-incumbent 2-opt binary swap polishing triggered right after a new
+/// verified incumbent is accepted while open gap exceeds 0.5%.
 fn run_post_incumbent_improvement(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
@@ -398,104 +385,16 @@ fn run_post_incumbent_improvement(
     let Some(best_min) = st.inc.min_obj else {
         return false;
     };
-    if st.heur.last_lb_inc_obj == Some(best_min) {
+    if st.heur.last_polish_inc_obj == Some(best_min) {
         return false;
     }
-    st.heur.last_lb_inc_obj = Some(best_min);
+    st.heur.last_polish_inc_obj = Some(best_min);
 
     let global_dual = current_global_min_dual(st, n.safe_min_dual);
-    if relative_gap(best_min, global_dual) <= LB_OPEN_GAP_THRESHOLD {
+    if relative_gap(best_min, global_dual) <= POLISH_OPEN_GAP_THRESHOLD {
         return false;
     }
-    if run_post_incumbent_swap_polish(env, st, n) {
-        return true;
-    }
-
-    for pass in 0..=LB_MAX_FOLLOWUP_IMPROVEMENTS {
-        let (Some(cur_best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
-            return false;
-        };
-        let min_gap = if pass == 0 {
-            LB_OPEN_GAP_THRESHOLD
-        } else {
-            LB_ESCALATE_GAP_THRESHOLD
-        };
-        if relative_gap(cur_best_min, global_dual) <= min_gap
-            || !budget_allows(env, st, 0.22)
-            || !st.heur.within_global_work_cap(st.metrics.lp_iters, true)
-            || !st.heur.within_lns_work_cap(st.metrics.lp_iters)
-        {
-            return false;
-        }
-        let imp_lb = exec_local_branching_call(
-            env,
-            st,
-            n,
-            &inc_sol,
-            LbCallOpts {
-                best_min_obj: cur_best_min,
-                global_dual,
-                radius_bump: pass * 4,
-                rem_frac: if pass == 0 { 0.08 } else { 0.06 },
-            },
-        );
-        if !imp_lb {
-            break;
-        }
-        st.heur.last_lb_inc_obj = st.inc.min_obj;
-        st.heur
-            .sync_new_incumbent(st.inc.min_obj, st.metrics.lp_iters);
-        if node_pruned(&st.inc, n.safe_min_dual) {
-            return true;
-        }
-    }
-    false
-}
-
-fn exec_local_branching_call(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState,
-    n: &NodeHeurInput<'_>,
-    inc_sol: &[f64],
-    opts: LbCallOpts,
-) -> bool {
-    let call_idx = st.heur.lb_submip.calls;
-    let cap_s = (env.budget.remaining_secs() * opts.rem_frac).min(0.24);
-    let seed =
-        InTreeHeurState::mix_seed(env.config.seed, 811, st.nodes_processed, call_idx, (13, 37));
-    let before = st.metrics.lp_iters;
-    let max_nodes = if st.reduced.num_vars() <= 300 { 65 } else { 45 };
-    let imp_lb = run_node_submip(
-        env,
-        st,
-        Component::LocalBranching,
-        n,
-        (false, max_nodes, cap_s, seed),
-        |req, iters, tel| {
-            let lb_in = LocalBranchingInput {
-                req: *req,
-                inc_orig_sol: inc_sol,
-                best_min_obj: opts.best_min_obj,
-                dual_min_bound: opts.global_dual,
-                max_lp_iters: Some(3_500),
-                radius_bump: opts.radius_bump,
-            };
-            try_local_branching_submip(&lb_in, iters, tel)
-        },
-    );
-    let delta_lp = st.metrics.lp_iters.saturating_sub(before);
-    let slow = st
-        .heur
-        .is_slow_node(st.metrics.lp_iters, st.nodes_processed);
-    InTreeHeurState::record_lns_outcome(
-        &mut st.heur.lb_submip,
-        st.metrics.lp_iters,
-        delta_lp,
-        imp_lb,
-        delta_lp == 0 && !imp_lb,
-        slow,
-    );
-    imp_lb
+    run_post_incumbent_swap_polish(env, st, n)
 }
 
 fn run_periodic_rins_submip(
@@ -583,36 +482,6 @@ fn run_serial_node_lns(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<
     let open_gap = relative_gap(best_min, global_dual);
     if run_periodic_rins_submip(env, st, n, global_dual, open_gap) {
         return true;
-    }
-
-    let slow = st
-        .heur
-        .is_slow_node(st.metrics.lp_iters, st.nodes_processed);
-    if (slow || st.heur.lb_submip.is_productive())
-        && let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone())
-        && st.heur.last_lb_inc_obj == Some(cur_best)
-        && budget_allows(env, st, 0.22)
-        && st.heur.lns_ready(
-            st.metrics.lp_iters,
-            false,
-            &st.heur.lb_submip,
-            relative_gap(cur_best, global_dual),
-        )
-    {
-        let opts = LbCallOpts {
-            best_min_obj: cur_best,
-            global_dual,
-            radius_bump: ((st.heur.lb_submip.calls as usize) % 3) * 4,
-            rem_frac: 0.07,
-        };
-        if exec_local_branching_call(env, st, n, &inc_sol, opts) {
-            st.heur.last_lb_inc_obj = st.inc.min_obj;
-            st.heur
-                .sync_new_incumbent(st.inc.min_obj, st.metrics.lp_iters);
-            if node_pruned(&st.inc, n.safe_min_dual) {
-                return true;
-            }
-        }
     }
 
     let dive_ms = st.nodes_processed.is_multiple_of(256);

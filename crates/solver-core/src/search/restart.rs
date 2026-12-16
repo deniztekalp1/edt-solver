@@ -5,7 +5,7 @@
 //! incumbent objective, and certified dual bounds.
 
 use crate::index::NodeId;
-use crate::lp::{Basis, DualSimplexSolver};
+use crate::lp::Basis;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
@@ -251,7 +251,7 @@ fn can_safely_restart(st: &TreeState) -> bool {
 }
 
 /// Executes a sound tree restart preserving incumbents, pseudocosts, conflict clauses,
-/// global cut pool, global root bounds, and certified dual bound.
+/// global root bounds, and certified dual bound.
 pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> RestartExec {
     if !can_safely_restart(st) {
         return RestartExec::NoRestart;
@@ -307,28 +307,6 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
             );
             if st.root_min_dual.is_finite() {
                 dbg.check_min_dual(env.orig_problem, st.root_min_dual, "search_restart_dual");
-            }
-        }
-    }
-
-    // Safely deactivate aged root cuts from st.lp while keeping them in GlobalCutPool!
-    if env.config.toggles.is_enabled(Component::GlobalCutPool)
-        && st.global_cut_pool.aged_active_count() > 0
-    {
-        let removed = st.global_cut_pool.deactivate_aged_from_lp(&mut st.lp);
-        if removed > 0 {
-            st.metrics
-                .telemetry
-                .lp
-                .merge(&st.lp_solver.take_telemetry());
-            st.lp_solver = DualSimplexSolver::new(&st.lp, true);
-            st.fbbt.resize(st.lp.num_rows);
-            st.sb_scratch.resize_rows(st.lp.num_rows);
-            st.root_basis = None;
-            for w in &mut st.par_workers {
-                st.metrics.telemetry.lp.merge(&w.lp_solver.take_telemetry());
-                w.lp_solver = st.lp_solver.clone();
-                w.fbbt.resize(st.lp.num_rows);
             }
         }
     }
@@ -832,7 +810,6 @@ mod tests {
             debug_sol: Some(dbg),
             budget: Budget::deterministic(None, None),
             obj_is_integral: true,
-            enable_cuts: false,
             effective_node_limit: None,
             num_workers: 1,
         };

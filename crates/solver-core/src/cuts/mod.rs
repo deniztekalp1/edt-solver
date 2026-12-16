@@ -10,12 +10,10 @@ mod clique;
 mod cmir;
 mod cmir_agg;
 mod cover;
-mod disjunctive;
 mod flow_cover;
 mod gmi;
 mod implied_bound;
 mod manage;
-mod mixing_flow;
 mod pool;
 mod zero_half;
 
@@ -23,7 +21,6 @@ use crate::budget::{Budget, Timer};
 use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
-use crate::cuts::disjunctive::{DisjunctiveStruct, separate_disjunctive_cuts};
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
 use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
@@ -32,7 +29,6 @@ use crate::cuts::manage::{
     effective_cut_limits, extended_max_rounds, max_primal_diff, prepare_round_capacity,
     purge_aged_cuts, revert_appended_rows, update_cut_ages,
 };
-use crate::cuts::mixing_flow::{MixingFlowStruct, separate_mixing_flow_cuts};
 use crate::cuts::pool::{
     CutContext, compute_cut_score, detect_integer_slack_rows, detect_vubs, eval_min_obj,
     select_fair_orthogonal_cuts,
@@ -120,8 +116,6 @@ struct RootCutPrecomp {
     vubs: Vec<Option<VubInfo>>,
     clique_graph: CliqueGraph,
     implied_bounds: ImpliedBoundTable,
-    mixing_flow: MixingFlowStruct,
-    disjunctive: DisjunctiveStruct,
     cos_work: Vec<f64>,
 }
 
@@ -159,16 +153,6 @@ impl RootCutPrecomp {
         } else {
             ImpliedBoundTable::default()
         };
-        let mixing_flow = if toggles.is_enabled(Component::MixingFlowCuts) {
-            MixingFlowStruct::build(lp, &is_int, orig_num_rows)
-        } else {
-            MixingFlowStruct::default()
-        };
-        let disjunctive = if toggles.is_enabled(Component::DisjunctiveCuts) {
-            DisjunctiveStruct::build(lp, &is_int, orig_num_rows)
-        } else {
-            DisjunctiveStruct::default()
-        };
         Some(Self {
             orig_num_rows,
             max_cut_nnz: (lp.num_cols / 3).clamp(60, 180),
@@ -177,8 +161,6 @@ impl RootCutPrecomp {
             vubs: detect_vubs(reduced, lp),
             clique_graph,
             implied_bounds,
-            mixing_flow,
-            disjunctive,
             is_int,
             is_bin,
             cos_work: vec![0.0_f64; lp.num_cols],
@@ -470,20 +452,6 @@ fn separate_cut_pool(
     );
     run_family(
         &mut pool,
-        toggles.is_enabled(Component::MixingFlowCuts),
-        Component::MixingFlowCuts.as_str(),
-        "root_cut_mixing_flow",
-        &mut |p| separate_mixing_flow_cuts(&ctx, &pre.mixing_flow, p),
-    );
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::DisjunctiveCuts),
-        Component::DisjunctiveCuts.as_str(),
-        "root_cut_disjunctive",
-        &mut |p| separate_disjunctive_cuts(&ctx, &pre.disjunctive, p),
-    );
-    run_family(
-        &mut pool,
         toggles.is_enabled(Component::ZeroHalf),
         Component::ZeroHalf.as_str(),
         "root_cut_zero_half",
@@ -551,7 +519,7 @@ fn separate_and_apply_round(
             return AppliedRound {
                 added: 1,
                 mean_efficacy: 1.0,
-                families: vec![(Component::DisjunctiveCuts.as_str(), 1)],
+                families: vec![(families.first().copied().unwrap_or("root_cut"), 1)],
             };
         }
         return empty;

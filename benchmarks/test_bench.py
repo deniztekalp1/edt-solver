@@ -1600,13 +1600,13 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             self.assertAlmostEqual(summ["noise_floor"]["solved"]["std"], 0.0)
             self.assertGreater(summ["noise_floor"]["mean_pdi"]["std"], 0.0)
 
-    def test_ablate_35_components_and_fast_gate_delegation(self) -> None:
+    def test_ablate_29_components_and_fast_gate_delegation(self) -> None:
         self.assertEqual(len(ablate.ALL_PRESOLVE), 11)
-        self.assertEqual(len(ablate.ALL_CUTS), 11)
-        self.assertEqual(len(ablate.ALL_HEURISTICS), 10)
+        self.assertEqual(len(ablate.ALL_CUTS), 7)
+        self.assertEqual(len(ablate.ALL_HEURISTICS), 8)
         self.assertEqual(len(ablate.ALL_OTHER), 3)
-        self.assertEqual(len(ablate.ALL_COMPONENTS), 35)
-        self.assertEqual(len(set(ablate.ALL_COMPONENTS)), 35)
+        self.assertEqual(len(ablate.ALL_COMPONENTS), 29)
+        self.assertEqual(len(set(ablate.ALL_COMPONENTS)), 29)
 
         # Verify `--fast-gate` delegates cleanly to `gate.run_stage1_instances`
         calls: list[str | None] = []

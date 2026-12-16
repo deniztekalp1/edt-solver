@@ -21,7 +21,7 @@ pub enum Component {
     Implications,
     Gf2,
     Probing,
-    // Cut families & pools
+    // Cut families
     Cmir,
     FlowCover,
     KnapsackCover,
@@ -29,10 +29,6 @@ pub enum Component {
     ImpliedBoundCuts,
     ZeroHalf,
     Gmi,
-    MixingFlowCuts,
-    DisjunctiveCuts,
-    NodeCuts,
-    GlobalCutPool,
     // Search & reformulation
     Symmetry,
     Restarts,
@@ -41,11 +37,9 @@ pub enum Component {
     Rounding,
     Diving,
     FeasJump,
-    Repair,
     Rens,
     RinsDive,
     RinsSubmip,
-    LocalBranching,
     Polish1Opt,
     Polish2Opt,
 }
@@ -73,21 +67,15 @@ impl Component {
             Self::ImpliedBoundCuts => "implied_bound_cuts",
             Self::ZeroHalf => "zero_half",
             Self::Gmi => "gmi",
-            Self::MixingFlowCuts => "mixing_flow",
-            Self::DisjunctiveCuts => "disjunctive",
-            Self::NodeCuts => "node_cuts",
-            Self::GlobalCutPool => "global_cut_pool",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
-            Self::Repair => "repair",
             Self::Rens => "rens",
             Self::RinsDive => "rins_dive",
             Self::RinsSubmip => "rins_submip",
-            Self::LocalBranching => "local_branching",
             Self::Polish1Opt => "polish_1opt",
             Self::Polish2Opt => "polish_2opt",
         }
@@ -115,21 +103,15 @@ impl Component {
             "implied_bound_cuts" => Some(Self::ImpliedBoundCuts),
             "zero_half" => Some(Self::ZeroHalf),
             "gmi" => Some(Self::Gmi),
-            "mixing_flow" => Some(Self::MixingFlowCuts),
-            "disjunctive" => Some(Self::DisjunctiveCuts),
-            "node_cuts" => Some(Self::NodeCuts),
-            "global_cut_pool" => Some(Self::GlobalCutPool),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
-            "repair" => Some(Self::Repair),
             "rens" => Some(Self::Rens),
             "rins_dive" => Some(Self::RinsDive),
             "rins_submip" => Some(Self::RinsSubmip),
-            "local_branching" => Some(Self::LocalBranching),
             "polish_1opt" => Some(Self::Polish1Opt),
             "polish_2opt" => Some(Self::Polish2Opt),
             _ => None,
@@ -156,21 +138,15 @@ impl Component {
         Self::ImpliedBoundCuts,
         Self::ZeroHalf,
         Self::Gmi,
-        Self::MixingFlowCuts,
-        Self::DisjunctiveCuts,
-        Self::NodeCuts,
-        Self::GlobalCutPool,
         Self::Symmetry,
         Self::Restarts,
         Self::Lattice,
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
-        Self::Repair,
         Self::Rens,
         Self::RinsDive,
         Self::RinsSubmip,
-        Self::LocalBranching,
         Self::Polish1Opt,
         Self::Polish2Opt,
     ];
@@ -267,7 +243,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 35);
+        assert_eq!(Component::ALL.len(), 29);
     }
 
     #[test]
@@ -278,8 +254,7 @@ mod tests {
         use crate::stats::SolveStatus;
 
         let csv = "implications,clique_cuts,implied_bound_cuts,\
-                   node_cuts,global_cut_pool,symmetry,restarts,lattice,repair,\
-                   local_branching,polish_2opt";
+                   symmetry,restarts,lattice,polish_2opt";
         let toggles = SolverToggles::from_disable_csv(csv);
         assert!(toggles.is_ok(), "failed to parse new toggles: {toggles:?}");
         let Ok(toggles) = toggles else {
@@ -289,19 +264,15 @@ mod tests {
             Component::Implications,
             Component::CliqueCuts,
             Component::ImpliedBoundCuts,
-            Component::NodeCuts,
-            Component::GlobalCutPool,
             Component::Symmetry,
             Component::Restarts,
             Component::Lattice,
-            Component::Repair,
-            Component::LocalBranching,
             Component::Polish2Opt,
         ] {
             assert!(!toggles.is_enabled(comp), "{comp} should be disabled");
         }
 
-        // Solve a small MIP with all 11 remaining post-PR25 components disabled and confirm clean optimality
+        // Solve a small MIP with all 7 remaining post-PR25 components disabled and confirm clean optimality
         // with zero calls to disabled presolve passes and heuristics.
         let vars: Vec<Variable> = (0..6)
             .map(|j| Variable {
@@ -359,16 +330,9 @@ mod tests {
                 "disabled cut family '{skipped_cut}' should not have run"
             );
         }
-        for skipped_heur in [
-            "elastic_repair",
-            "elite_crossover",
-            "local_branching",
-            "polish_2opt",
-        ] {
-            assert!(
-                !out.stats.telemetry.heuristics.contains_key(skipped_heur),
-                "disabled heuristic '{skipped_heur}' should not have run"
-            );
-        }
+        assert!(
+            !out.stats.telemetry.heuristics.contains_key("polish_2opt"),
+            "disabled heuristic 'polish_2opt' should not have run"
+        );
     }
 }

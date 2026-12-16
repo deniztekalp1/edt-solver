@@ -9,7 +9,7 @@ use crate::search::diving::DIVE_MODE_COEFF_LOCK;
 
 /// Maximum aggregate in-tree heuristic LP-iteration share (`18%`).
 pub(super) const MAX_GLOBAL_HEUR_WORK_PCT: u64 = 18;
-/// Maximum aggregate LNS (`rins_submip` + `lb_submip`) LP-iteration share (`15%`).
+/// Maximum aggregate LNS (`rins_submip` + 2-opt swap polish) LP-iteration share (`15%`).
 pub(super) const MAX_LNS_WORK_PCT: u64 = 15;
 /// Open-gap threshold (`2%`) for periodic slow-node LNS triggers.
 pub(super) const PERIODIC_LNS_GAP_THRESHOLD: f64 = 0.02;
@@ -65,13 +65,13 @@ pub(super) struct InTreeHeurState {
     pub(super) round: HeurSlot,
     pub(super) rins_dive: HeurSlot,
     pub(super) rins_submip: HeurSlot,
-    pub(super) lb_submip: HeurSlot,
+    pub(super) swap_polish_lp_iters: u64,
     pub(super) fj: HeurSlot,
     pub(super) fp: HeurSlot,
     pub(super) rens: HeurSlot,
     pub(super) dive: HeurSlot,
     pub(super) last_rins_inc_obj: Option<f64>,
-    pub(super) last_lb_inc_obj: Option<f64>,
+    pub(super) last_polish_inc_obj: Option<f64>,
     pub(super) feas_phase: u32,
     pub(super) feas_rounds: u32,
     pub(super) feas_last_lp_iters: u64,
@@ -85,13 +85,13 @@ impl InTreeHeurState {
             round: HeurSlot::with_next(init_lp_iters.saturating_add(1_500)),
             rins_dive: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             rins_submip: HeurSlot::with_next(init_lp_iters.saturating_add(LNS_BASE_LP_DELTA)),
-            lb_submip: HeurSlot::with_next(init_lp_iters.saturating_add(5_000)),
+            swap_polish_lp_iters: 0,
             fj: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             fp: HeurSlot::with_next(init_lp_iters.saturating_add(3_000)),
             rens: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             dive: HeurSlot::with_next(init_lp_iters.saturating_add(2_500)),
             last_rins_inc_obj: root_inc_min_obj,
-            last_lb_inc_obj: root_inc_min_obj,
+            last_polish_inc_obj: root_inc_min_obj,
             feas_phase: 0,
             feas_rounds: 0,
             feas_last_lp_iters: init_lp_iters,
@@ -110,7 +110,7 @@ impl InTreeHeurState {
             self.round.lp_iters,
             self.rins_dive.lp_iters,
             self.rins_submip.lp_iters,
-            self.lb_submip.lp_iters,
+            self.swap_polish_lp_iters,
             self.fj.lp_iters,
             self.fp.lp_iters,
             self.rens.lp_iters,
@@ -123,7 +123,7 @@ impl InTreeHeurState {
     pub(super) fn lns_lp_iters(&self) -> u64 {
         self.rins_submip
             .lp_iters
-            .saturating_add(self.lb_submip.lp_iters)
+            .saturating_add(self.swap_polish_lp_iters)
     }
 
     /// Strict aggregate work-ratio cap: in-tree heuristics use at most `18%`
@@ -133,7 +133,7 @@ impl InTreeHeurState {
             <= total_lp_iters.saturating_mul(MAX_GLOBAL_HEUR_WORK_PCT)
     }
 
-    /// Strict aggregate LNS (`rins_submip` + `lb_submip`) LP-iteration cap (`<= 15%`).
+    /// Strict aggregate LNS (`rins_submip` + 2-opt swap polish) LP-iteration cap (`<= 15%`).
     pub(super) fn within_lns_work_cap(&self, total_lp_iters: u64) -> bool {
         self.lns_lp_iters().saturating_mul(100) <= total_lp_iters.saturating_mul(MAX_LNS_WORK_PCT)
     }
@@ -196,14 +196,12 @@ impl InTreeHeurState {
             self.last_rins_inc_obj = inc_min_obj;
             self.rins_dive.zero_yield = 0;
             self.rins_submip.zero_yield = 0;
-            self.lb_submip.zero_yield = 0;
             let soon = total_lp_iters.saturating_add(LNS_BASE_LP_DELTA);
             self.rins_submip.next_lp_iters = self.rins_submip.next_lp_iters.min(soon);
-            self.lb_submip.next_lp_iters = self.lb_submip.next_lp_iters.min(soon);
         }
     }
 
-    /// Returns `true` when an LNS slot (`rins_submip` or `lb_submip`) should run on this node.
+    /// Returns `true` when an LNS slot (`rins_submip`) should run on this node.
     pub(super) fn lns_ready(
         &self,
         total_lp_iters: u64,
