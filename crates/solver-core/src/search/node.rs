@@ -13,6 +13,7 @@ use crate::search::leaf::{
     resolve_integral_leaf,
 };
 use crate::search::node_cuts::{try_serial_local_rc_fix, try_shallow_node_cuts};
+use crate::search::repair::run_node_repair_and_crossover;
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible,
@@ -172,20 +173,17 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
         st.open_nodes.push(node);
         return SerialPop::Break;
     }
-
     st.nodes_processed += 1;
-    let d = node.depth as usize;
-    if d > st.metrics.telemetry.search.max_depth {
-        st.metrics.telemetry.search.max_depth = d;
-    }
+    let max_d = &mut st.metrics.telemetry.search.max_depth;
+    *max_d = (*max_d).max(node.depth as usize);
     if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
         st.last_log_nodes = st.nodes_processed;
-        let cur_min_db = st.current_dual_bound(Some(node.dual_bound));
         eprintln!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
             st.nodes_processed,
             st.open_nodes.len(),
-            st.lp.to_orig_obj(cur_min_db),
+            st.lp
+                .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
             st.inc.orig_obj,
             st.metrics.lp_iters,
             env.budget.elapsed_secs()
@@ -291,8 +289,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         LpStatus::Infeasible => {
             paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible");
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            let w_lb = st.node_lb.clone();
-            let w_ub = st.node_ub.clone();
+            let (w_lb, w_ub) = (st.node_lb.clone(), st.node_ub.clone());
             if st.handle_lp_infeasible(env, &node, lp_sol.farkas_ray.as_deref(), (&w_lb, &w_ub)) {
                 st.open_nodes.clear();
                 st.active_plunge = None;
@@ -409,12 +406,14 @@ fn process_optimal_serial_node(
     mut lp_sol: LpSolution,
     dbg_in_node: bool,
 ) -> LoopControl {
-    let mut node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
-    let mut node_safe_min_dual = node_safe_dual(
-        &lp_sol,
-        node.dual_bound,
-        env.orig_problem.obj_sense,
-        env.obj_is_integral,
+    let (mut node_lp_min_obj, mut node_safe_min_dual) = (
+        to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value),
+        node_safe_dual(
+            &lp_sol,
+            node.dual_bound,
+            env.orig_problem.obj_sense,
+            env.obj_is_integral,
+        ),
     );
     if dbg_in_node && let Some(dbg) = env.debug_sol {
         paranoia_assert_node_not_pruned(lp_sol.status == LpStatus::DualCutoff, "node_dual_cutoff");
@@ -452,7 +451,8 @@ fn process_optimal_serial_node(
     }
 
     if env.config.enable_heuristics {
-        let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol);
+        let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol)
+            || run_node_repair_and_crossover(env, st, node.id, node_safe_min_dual, &lp_sol);
         st.fathom_unresolved_nodes();
         if pruned {
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
@@ -627,9 +627,9 @@ fn push_serial_branch_children(
             &st.node_ub,
             (env.debug_sol, &st.map.reduced_to_orig),
         ));
-    let est_down = st.pseudocosts.avg_down(meta.bvar) * left.parent_frac;
-    let est_up = st.pseudocosts.avg_up(meta.bvar) * right.parent_frac;
-    let (preferred, other) = if est_down <= est_up {
+    let down_better = st.pseudocosts.avg_down(meta.bvar) * left.parent_frac
+        <= st.pseudocosts.avg_up(meta.bvar) * right.parent_frac;
+    let (preferred, other) = if down_better {
         (left, right)
     } else {
         (right, left)

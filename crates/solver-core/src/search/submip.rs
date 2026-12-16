@@ -3,6 +3,8 @@
 #[path = "submip_rins.rs"]
 mod rins_relax;
 
+pub(super) use rins_relax::{CompactSubMip, build_compact_rins_submip};
+
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::{Basis, LpProblem, VarStatus};
@@ -165,6 +167,7 @@ pub(super) struct SubMipReq<'a> {
     pub(super) cur_lb: &'a [f64],
     pub(super) cur_ub: &'a [f64],
     pub(super) lp_primal: &'a [f64],
+    pub(super) lp_reduced_costs: Option<&'a [f64]>,
     pub(super) max_nodes: u64,
     pub(super) budget: Budget,
     pub(super) seed: u64,
@@ -172,11 +175,11 @@ pub(super) struct SubMipReq<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct SubMipCaps {
-    max_vars: usize,
-    max_rows: usize,
-    local_lp_iter_cap: Option<u64>,
-    skip_presolve: bool,
+pub(super) struct SubMipCaps {
+    pub(super) max_vars: usize,
+    pub(super) max_rows: usize,
+    pub(super) local_lp_iter_cap: Option<u64>,
+    pub(super) skip_presolve: bool,
 }
 
 fn run_submip_bnb(
@@ -270,15 +273,15 @@ fn solve_submip_raw(
     }
 }
 
-fn solve_submip_candidate(
+pub(super) fn solve_compact_submip(
     req: &SubMipReq<'_>,
-    sub_mip: &MipProblem,
+    compact: &CompactSubMip,
     caps: SubMipCaps,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> Option<(f64, Vec<f64>)> {
-    let cand_sub_sol = solve_submip_raw(req, sub_mip, caps, lp_iters, lp_tel)?;
-    let orig_sol = req.map.unmap_solution(&cand_sub_sol);
+    let sub_sol = solve_submip_raw(req, &compact.mip, caps, lp_iters, lp_tel)?;
+    let orig_sol = req.map.unmap_solution(&compact.expand(&sub_sol));
     verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
 
@@ -296,11 +299,8 @@ pub(super) fn try_rens_submip(
     if n > RINS_MAX_ORIG_VARS || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
         return None;
     }
-    let mut sub_lb = req.cur_lb.to_vec();
-    let mut sub_ub = req.cur_ub.to_vec();
-    let mut fixed_cnt = 0usize;
-    let mut int_cnt = 0usize;
-
+    let (mut sub_lb, mut sub_ub, mut fixed_cnt, mut int_cnt) =
+        (req.cur_lb.to_vec(), req.cur_ub.to_vec(), 0usize, 0usize);
     for j in 0..n {
         if !matches!(
             req.reduced.vars[j].var_type,
@@ -309,18 +309,14 @@ pub(super) fn try_rens_submip(
             continue;
         }
         int_cnt += 1;
-        let x = req.lp_primal[j];
-        let r = x.round();
+        let (x, r) = (req.lp_primal[j], req.lp_primal[j].round());
         if (x - r).abs() <= 1e-6 && r >= req.cur_lb[j] - 1e-9 && r <= req.cur_ub[j] + 1e-9 {
-            sub_lb[j] = r;
-            sub_ub[j] = r;
+            (sub_lb[j], sub_ub[j]) = (r, r);
             fixed_cnt += 1;
         } else {
-            let fl = x.floor().max(req.cur_lb[j]);
-            let cl = x.ceil().min(req.cur_ub[j]);
+            let (fl, cl) = (x.floor().max(req.cur_lb[j]), x.ceil().min(req.cur_ub[j]));
             if fl <= cl + 1e-9 {
-                sub_lb[j] = fl;
-                sub_ub[j] = cl;
+                (sub_lb[j], sub_ub[j]) = (fl, cl);
             }
         }
     }
@@ -335,21 +331,13 @@ pub(super) fn try_rens_submip(
     if large {
         sub_req.max_nodes = sub_req.max_nodes.min(40);
     }
-    let sub_sol = solve_submip_raw(
-        &sub_req,
-        &compact.mip,
-        SubMipCaps {
-            max_vars,
-            max_rows,
-            local_lp_iter_cap: Some(if large { 4_500 } else { 6_000 }),
-            skip_presolve: compact.mip.num_vars() > 4_000,
-        },
-        lp_iters,
-        lp_tel,
-    )?;
-    let reduced_sol = compact.expand(&sub_sol);
-    let orig_sol = req.map.unmap_solution(&reduced_sol);
-    verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
+    let caps = SubMipCaps {
+        max_vars,
+        max_rows,
+        local_lp_iter_cap: Some(if large { 4_500 } else { 6_000 }),
+        skip_presolve: compact.mip.num_vars() > 4_000,
+    };
+    solve_compact_submip(&sub_req, &compact, caps, lp_iters, lp_tel)
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
@@ -366,9 +354,7 @@ pub(super) fn try_rins_submip(
     if n > RINS_MAX_ORIG_VARS || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
         return None;
     }
-    let mut sub_lb = req.cur_lb.to_vec();
-    let mut sub_ub = req.cur_ub.to_vec();
-
+    let (mut sub_lb, mut sub_ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
     let mut int_vars: Vec<(usize, f64, f64)> = Vec::new();
     for j in 0..n {
         if !matches!(
@@ -383,23 +369,18 @@ pub(super) fn try_rins_submip(
             int_vars.push((j, inc_val, (req.lp_primal[j] - inc_val).abs()));
         }
     }
-
     let int_cnt = int_vars.len();
     if int_cnt < 4 {
         return None;
     }
-
     let mut fixed_cnt = 0usize;
     for &(j, inc_val, diff) in &int_vars {
         if diff <= 1e-4 {
-            sub_lb[j] = inc_val;
-            sub_ub[j] = inc_val;
+            (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
             fixed_cnt += 1;
         }
     }
-
-    let min_fix = (int_cnt * 3) / 10;
-    if fixed_cnt < min_fix {
+    if fixed_cnt * 10 < int_cnt * 3 {
         int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
         let target_fix = (int_cnt / 2).min(int_cnt.saturating_sub(2));
         for &(j, inc_val, diff) in &int_vars {
@@ -407,8 +388,7 @@ pub(super) fn try_rins_submip(
                 break;
             }
             if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
-                sub_lb[j] = inc_val;
-                sub_ub[j] = inc_val;
+                (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
                 fixed_cnt += 1;
             }
         }
@@ -442,21 +422,58 @@ pub(super) fn try_rins_submip(
     if large {
         sub_req.max_nodes = sub_req.max_nodes.min(30);
     }
-    let sub_sol = solve_submip_raw(
-        &sub_req,
-        &compact.mip,
-        SubMipCaps {
-            max_vars,
-            max_rows,
-            local_lp_iter_cap: Some(if large { 3_500 } else { 5_000 }),
-            skip_presolve: large,
-        },
-        lp_iters,
-        lp_tel,
-    )?;
-    let reduced_sol = compact.expand(&sub_sol);
-    let orig_sol = req.map.unmap_solution(&reduced_sol);
-    verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
+    let caps = SubMipCaps {
+        max_vars,
+        max_rows,
+        local_lp_iter_cap: Some(if large { 3_500 } else { 5_000 }),
+        skip_presolve: large,
+    };
+    solve_compact_submip(&sub_req, &compact, caps, lp_iters, lp_tel)
+}
+
+/// Recombines two diverse verified incumbents `(x1_orig, x2_orig)` via a bounded compact sub-MIP
+/// with low-reduced-cost neighborhood relaxation and a strict objective cutoff.
+pub(super) fn try_elite_crossover_submip(
+    req: &SubMipReq<'_>,
+    pair: (&[f64], &[f64], f64),
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> Option<(f64, Vec<f64>)> {
+    let (x1_orig, x2_orig, best_min_obj) = pair;
+    if req.budget.remaining_secs() <= 0.02
+        || req.budget.lp_iters_exceeded(*lp_iters)
+        || req.reduced.num_vars() > RINS_MAX_ORIG_VARS
+        || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ
+    {
+        return None;
+    }
+    let mut cb = crate::search::repair::prepare_crossover_bounds(req, x1_orig, x2_orig)?;
+    rins_relax::relax_overfixed_rins_binaries(
+        req,
+        x1_orig,
+        &cb.int_vars,
+        (&mut cb.sub_lb, &mut cb.sub_ub),
+        &mut cb.fixed_cnt,
+    );
+    if cb.fixed_cnt + 2 > cb.int_vars.len() {
+        return None;
+    }
+    let mut compact =
+        rins_relax::build_compact_rins_submip(req.reduced, &cb.sub_lb, &cb.sub_ub, 10_000, 14_000)?;
+    if let Some(cut) = build_obj_cutoff_row(req.orig_problem, &compact.mip, best_min_obj) {
+        compact.mip.rows.push(cut);
+    }
+    let mut sub_req = *req;
+    sub_req.max_nodes = sub_req.max_nodes.min(60);
+    let caps = SubMipCaps {
+        max_vars: 10_000,
+        max_rows: 14_001,
+        local_lp_iter_cap: Some(3_500),
+        skip_presolve: compact.mip.num_vars() > 3_000,
+    };
+    let (orig_obj, orig_sol) = solve_compact_submip(&sub_req, &compact, caps, lp_iters, lp_tel)?;
+    (to_min_obj(req.orig_problem.obj_sense, orig_obj) < best_min_obj - 1e-7)
+        .then_some((orig_obj, orig_sol))
 }
 
 /// Parameters for [`try_local_branching_submip`].
@@ -560,33 +577,28 @@ pub(super) fn try_local_branching_submip(
     if gap <= LB_MIN_GAP {
         return None;
     }
-    let n = req.reduced.num_vars();
-    let m = req.reduced.num_rows();
-    let nnz = req.reduced.num_nnz();
+    let (n, m, nnz) = (
+        req.reduced.num_vars(),
+        req.reduced.num_rows(),
+        req.reduced.num_nnz(),
+    );
     if n == 0 || n > LB_MAX_VARS || m > LB_MAX_ROWS || nnz > LB_MAX_NNZ {
         return None;
     }
-
-    let mut lb_cols = Vec::new();
-    let mut lb_vals = Vec::new();
-    let mut ones_cnt = 0usize;
+    let (mut lb_cols, mut lb_vals, mut ones_cnt) = (Vec::new(), Vec::new(), 0usize);
     for j in 0..n {
-        if req.reduced.vars[j].var_type != VarType::Binary {
-            continue;
-        }
-        if (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
+        if req.reduced.vars[j].var_type != VarType::Binary
+            || (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
             || req.cur_lb[j] > BOUND_TOL
             || req.cur_ub[j] < 1.0 - BOUND_TOL
         {
             continue;
         }
-        let inc_v = input.inc_orig_sol[req.map.reduced_to_orig[j]].round();
-        if inc_v >= 0.5 {
-            lb_cols.push(ColIdx(j as u32));
+        lb_cols.push(ColIdx(j as u32));
+        if input.inc_orig_sol[req.map.reduced_to_orig[j]].round() >= 0.5 {
             lb_vals.push(-1.0);
             ones_cnt += 1;
         } else {
-            lb_cols.push(ColIdx(j as u32));
             lb_vals.push(1.0);
         }
     }
@@ -622,9 +634,11 @@ pub(super) fn try_local_branching_submip(
         local_lp_iter_cap: Some(input.max_lp_iters.unwrap_or(LB_DEFAULT_LP_ITER_CAP)),
         skip_presolve,
     };
-    let (orig_obj, orig_sol) = solve_submip_candidate(req, &sub_mip, caps, lp_iters, lp_tel)?;
-    let new_min_obj = to_min_obj(req.orig_problem.obj_sense, orig_obj);
-    (new_min_obj < input.best_min_obj - 1e-7).then_some((orig_obj, orig_sol))
+    let (orig_obj, orig_sol) = solve_submip_raw(req, &sub_mip, caps, lp_iters, lp_tel)
+        .map(|s| req.map.unmap_solution(&s))
+        .and_then(|o| verify_original_solution(req.orig_problem, &o).map(|obj| (obj, o)))?;
+    (to_min_obj(req.orig_problem.obj_sense, orig_obj) < input.best_min_obj - 1e-7)
+        .then_some((orig_obj, orig_sol))
 }
 
 #[cfg(test)]
@@ -704,6 +718,7 @@ mod tests {
                 cur_lb: &lb,
                 cur_ub: &ub,
                 lp_primal: &lp_primal,
+                lp_reduced_costs: None,
                 max_nodes: 40,
                 budget: Budget::deterministic(Some(40), Some(1_000)),
                 seed: 42,
@@ -732,6 +747,7 @@ mod tests {
                 cur_lb: &lb,
                 cur_ub: &ub,
                 lp_primal: &lp_primal,
+                lp_reduced_costs: None,
                 max_nodes: 40,
                 budget: Budget::deterministic(Some(40), Some(1_000)),
                 seed: 42,
@@ -850,6 +866,7 @@ mod tests {
             cur_lb: &lb,
             cur_ub: &ub,
             lp_primal: &lp_primal,
+            lp_reduced_costs: None,
             max_nodes: 50,
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
@@ -975,6 +992,7 @@ mod tests {
             cur_lb: &lb,
             cur_ub: &ub,
             lp_primal: &lp_primal,
+            lp_reduced_costs: None,
             max_nodes: 30,
             budget: Budget::deterministic(Some(30), Some(1_000)),
             seed: 42,

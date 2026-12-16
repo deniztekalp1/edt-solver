@@ -535,6 +535,114 @@ fn update_best_orig(sense: ObjSense, best: &mut Option<(f64, Vec<f64>)>, obj: f6
     }
 }
 
+const ELITE_POOL_CAP: usize = 4;
+
+/// Compact pool of up to 4 verified, integer-diverse original-space incumbents.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ElitePool {
+    entries: Vec<(f64, Vec<f64>)>,
+}
+
+fn int_l1_distance(prob: &MipProblem, a: &[f64], b: &[f64]) -> f64 {
+    prob.vars
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| matches!(v.var_type, VarType::Binary | VarType::Integer))
+        .map(|(j, _)| (a[j].round() - b[j].round()).abs())
+        .sum()
+}
+
+impl ElitePool {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn sort_entries(&mut self) {
+        self.entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
+    fn slot_min_dist(&self, prob: &MipProblem, idx: usize) -> f64 {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| k != idx)
+            .map(|(_, (_, s))| int_l1_distance(prob, &self.entries[idx].1, s))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Independently verifies `orig_sol` and admits it if integer-distinct or strictly improving.
+    pub(super) fn try_insert(&mut self, orig_problem: &MipProblem, orig_sol: &[f64]) -> bool {
+        let Some(orig_obj) = verify_original_solution(orig_problem, orig_sol) else {
+            return false;
+        };
+        let min_obj = to_min_obj(orig_problem.obj_sense, orig_obj);
+        let mut min_dist = f64::INFINITY;
+        for (e_obj, e_sol) in &mut self.entries {
+            let d = int_l1_distance(orig_problem, e_sol, orig_sol);
+            if d < 0.5 {
+                if min_obj < *e_obj - 1e-9 {
+                    (*e_obj, *e_sol) = (min_obj, orig_sol.to_vec());
+                    self.sort_entries();
+                    return true;
+                }
+                return false;
+            }
+            min_dist = min_dist.min(d);
+        }
+        if self.entries.len() < ELITE_POOL_CAP {
+            self.entries.push((min_obj, orig_sol.to_vec()));
+            self.sort_entries();
+            return true;
+        }
+        let (best_min, worst_min) = (self.entries[0].0, self.entries[ELITE_POOL_CAP - 1].0);
+        let victim = (1..self.entries.len())
+            .min_by(|&a, &b| {
+                let (da, db) = (
+                    self.slot_min_dist(orig_problem, a),
+                    self.slot_min_dist(orig_problem, b),
+                );
+                if (da - db).abs() > 0.5 {
+                    da.total_cmp(&db)
+                } else {
+                    self.entries[b].0.total_cmp(&self.entries[a].0)
+                }
+            })
+            .unwrap_or(ELITE_POOL_CAP - 1);
+        let near_opt = min_obj <= best_min + 0.15 * (1.0 + best_min.abs());
+        if min_obj < worst_min - 1e-9
+            || (near_opt && min_dist > self.slot_min_dist(orig_problem, victim) + 0.5)
+        {
+            self.entries[victim] = (min_obj, orig_sol.to_vec());
+            self.sort_entries();
+            return true;
+        }
+        false
+    }
+
+    /// Selects `(best_sol, diverse_partner_sol, best_min_obj)` deterministically for crossover.
+    pub(super) fn select_crossover_pair(
+        &self,
+        orig_problem: &MipProblem,
+        call_idx: u32,
+    ) -> Option<(&[f64], &[f64], f64)> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        let (best_min, ref best_sol) = self.entries[0];
+        let mut ranked: Vec<(usize, f64)> = (1..self.entries.len())
+            .map(|i| {
+                let dist = int_l1_distance(orig_problem, best_sol, &self.entries[i].1);
+                let gap = (self.entries[i].0 - best_min).max(0.0) / (1.0 + best_min.abs());
+                (i, dist / (1.0 + 2.0 * gap))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let pick = ranked[(call_idx as usize) % ranked.len()].0;
+        Some((best_sol, &self.entries[pick].1, best_min))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
