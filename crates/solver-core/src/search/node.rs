@@ -219,14 +219,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         (&st.node_lb, &st.node_ub),
     );
 
-    if !st.fbbt.propagate_from_changes(
-        &st.reduced,
-        &st.lp,
-        &mut st.node_lb,
-        &mut st.node_ub,
-        &node.bound_changes,
-        &st.conflicts,
-    ) {
+    if !propagate_serial_node_domains(env, st, &node, dbg_in_node) {
         return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node);
     }
     paranoia_check_node_bounds(
@@ -582,18 +575,62 @@ fn branch_serial_node(
                 parent_lp_obj: node_lp_min_obj,
                 basis: &child_basis,
             };
-            let (left, right) = make_branch_children(&meta, extra_changes, &mut st.next_node_id);
-            let est_down = st.pseudocosts.avg_down(bvar) * left.parent_frac;
-            let est_up = st.pseudocosts.avg_up(bvar) * right.parent_frac;
-            let (preferred, other) = if est_down <= est_up {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            st.open_nodes.push(other);
-            push_single_child(st, preferred);
+            push_serial_branch_children(env, st, &meta, extra_changes);
         }
     }
+}
+
+fn propagate_serial_node_domains(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState,
+    node: &SearchNode,
+    dbg_in_node: bool,
+) -> bool {
+    if !st.fbbt.propagate_from_changes(
+        &st.reduced,
+        &st.lp,
+        &mut st.node_lb,
+        &mut st.node_ub,
+        &node.bound_changes,
+        &st.conflicts,
+    ) {
+        return false;
+    }
+    !st.symmetry.has_node_lex_symmetry()
+        || st.symmetry.propagate_node(
+            &st.reduced,
+            &st.lp,
+            &mut st.fbbt,
+            &st.conflicts,
+            (&mut st.node_lb, &mut st.node_ub),
+            (dbg_in_node, env.debug_sol, &st.map.reduced_to_orig),
+        )
+}
+
+fn push_serial_branch_children(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState,
+    meta: &BranchParentMeta<'_>,
+    extra_changes: Vec<BoundChange>,
+) {
+    let (mut left, right) = make_branch_children(meta, extra_changes, &mut st.next_node_id);
+    left.bound_changes
+        .extend(st.symmetry.orbital_fixings_for_zero_branch(
+            &st.reduced,
+            meta.bvar,
+            &st.node_lb,
+            &st.node_ub,
+            (env.debug_sol, &st.map.reduced_to_orig),
+        ));
+    let est_down = st.pseudocosts.avg_down(meta.bvar) * left.parent_frac;
+    let est_up = st.pseudocosts.avg_up(meta.bvar) * right.parent_frac;
+    let (preferred, other) = if est_down <= est_up {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    st.open_nodes.push(other);
+    push_single_child(st, preferred);
 }
 
 fn push_single_child(st: &mut TreeState, child: SearchNode) {

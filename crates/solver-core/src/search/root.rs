@@ -13,6 +13,7 @@ use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::run_branch_and_bound;
+use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
 use crate::search::types::{
     CutHook, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem, compute_var_locks,
@@ -35,6 +36,7 @@ pub(super) struct RootReady {
     pub(super) up_locks: Vec<u32>,
     pub(super) has_continuous: bool,
     pub(super) fbbt: FbbtWork,
+    pub(super) symmetry: SymmetryData,
     pub(super) root_min_dual: f64,
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
@@ -75,6 +77,7 @@ pub(super) struct RootIterData {
     pub(super) down_locks: Vec<u32>,
     pub(super) up_locks: Vec<u32>,
     pub(super) has_continuous: bool,
+    pub(super) symmetry: SymmetryData,
 }
 
 fn paranoia_check_root_state(
@@ -204,6 +207,7 @@ pub(super) fn solve_root_with_restarts(
                     up_locks: iter.up_locks,
                     has_continuous: iter.has_continuous,
                     fbbt,
+                    symmetry: iter.symmetry,
                     root_min_dual: st.root_min_dual,
                     inc: st.inc,
                     metrics: st.metrics,
@@ -220,7 +224,16 @@ fn solve_root_lp_phase(
     restart_idx: u32,
 ) -> Result<RootIterData, Box<SearchOutput>> {
     let n = st.reduced.num_vars();
-    let lp = LpProblem::from_mip(&st.reduced, None, None);
+    let mut lp = LpProblem::from_mip(&st.reduced, None, None);
+    let Ok(symmetry) = detect_and_apply_root_symmetry(
+        &st.reduced,
+        &mut lp,
+        &st.map,
+        env.debug_sol,
+        &mut st.init_conflicts,
+    ) else {
+        return Err(finish_root_infeasible(st, restart_idx));
+    };
     let lean_lp = lp.clone();
     let int_vars: Vec<usize> = (0..n)
         .filter(|&j| {
@@ -251,27 +264,7 @@ fn solve_root_lp_phase(
     st.metrics.telemetry.lp.merge(&lean_solver.take_telemetry());
 
     match root_sol.status {
-        LpStatus::Infeasible => {
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            if restart_idx > 0 && st.inc.orig_obj.is_some() {
-                return Err(Box::new(st.metrics.clone().finish(
-                    SolveStatus::Optimal,
-                    st.inc.orig_obj,
-                    st.inc.orig_obj,
-                    st.inc.orig_sol.take(),
-                    1,
-                    std::mem::take(&mut st.trace),
-                )));
-            }
-            return Err(Box::new(st.metrics.clone().finish(
-                SolveStatus::Infeasible,
-                None,
-                None,
-                None,
-                1,
-                std::mem::take(&mut st.trace),
-            )));
-        }
+        LpStatus::Infeasible => return Err(finish_root_infeasible(st, restart_idx)),
         LpStatus::Unbounded => {
             return Err(Box::new(resolve_unbounded_root_lp(env, st, &lp, &int_vars)));
         }
@@ -323,6 +316,7 @@ fn solve_root_lp_phase(
         down_locks,
         up_locks,
         has_continuous,
+        symmetry,
     })
 }
 
@@ -548,25 +542,7 @@ fn apply_root_cuts_phase(
     match after_cuts.status {
         LpStatus::Infeasible => {
             st.metrics.cuts_s += cuts_t0.elapsed_s();
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
-                (
-                    SolveStatus::Optimal,
-                    st.inc.orig_obj,
-                    st.inc.orig_obj,
-                    st.inc.orig_sol.take(),
-                )
-            } else {
-                (SolveStatus::Infeasible, None, None, None)
-            };
-            return Some(Box::new(st.metrics.clone().finish(
-                status,
-                pb,
-                db,
-                sol,
-                1,
-                std::mem::take(&mut st.trace),
-            )));
+            return Some(finish_root_infeasible(st, restart_idx));
         }
         LpStatus::DualCutoff => {
             st.metrics.cuts_s += cuts_t0.elapsed_s();
@@ -597,6 +573,25 @@ fn apply_root_cuts_phase(
     iter.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
+}
+
+fn finish_root_infeasible(st: &mut RootState, restart_idx: u32) -> Box<SearchOutput> {
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
+        (
+            SolveStatus::Optimal,
+            st.inc.orig_obj,
+            st.inc.orig_obj,
+            st.inc.orig_sol.take(),
+        )
+    } else {
+        (SolveStatus::Infeasible, None, None, None)
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, sol, 1, std::mem::take(&mut st.trace)),
+    )
 }
 
 fn finish_root_dual_cutoff(
