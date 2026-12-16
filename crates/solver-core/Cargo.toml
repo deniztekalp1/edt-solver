@@ -7,10 +7,14 @@ license.workspace = true
 [features]
 default = []
 paranoia = []
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [lints]
 workspace = true
 
 [dependencies]
+bytemuck = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 rustc-hash.workspace = true
 serde.workspace = true
+wgpu = { workspace = true, optional = true }

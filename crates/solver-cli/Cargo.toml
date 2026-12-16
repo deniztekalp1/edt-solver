@@ -11,6 +11,7 @@ path = "src/main.rs"
 [features]
 default = []
 paranoia = ["solver-core/paranoia"]
+gpu = ["solver-core/gpu"]
 
 [lints]
 workspace = true
