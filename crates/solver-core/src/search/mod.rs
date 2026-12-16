@@ -25,6 +25,10 @@ mod root;
 mod root_heuristics;
 mod root_rc;
 mod submip;
+mod symmetry;
+mod symmetry_detect;
+mod symmetry_model;
+mod symmetry_verify;
 mod telemetry;
 mod types;
 mod worker;
@@ -47,10 +51,11 @@ use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
+use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, IncumbentTracker, Pseudocosts, SearchNode,
-    is_objective_integral, push_children, to_min_obj,
+    is_objective_integral, make_branch_children, to_min_obj,
 };
 use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
@@ -97,6 +102,7 @@ struct TreeState {
     sb_lb: Vec<f64>,
     sb_ub: Vec<f64>,
     fbbt: FbbtWork,
+    symmetry: SymmetryData,
     conflicts: ConflictPool,
     conflict_ws: ConflictWorkspace,
     pseudocosts: Pseudocosts,
@@ -167,6 +173,7 @@ impl TreeState {
             root_lb,
             root_ub,
             fbbt: ready.fbbt,
+            symmetry: ready.symmetry,
             conflicts,
             conflict_ws,
             pseudocosts: Pseudocosts::new(n),
@@ -459,7 +466,17 @@ fn seed_root_children(
                 parent_lp_obj: root_min_obj,
                 basis: root_basis,
             };
-            push_children(&meta, &[], &mut st.next_node_id, &mut st.open_nodes);
+            let (mut left, right) = make_branch_children(&meta, Vec::new(), &mut st.next_node_id);
+            left.bound_changes
+                .extend(st.symmetry.orbital_fixings_for_zero_branch(
+                    &st.reduced,
+                    bvar,
+                    &st.root_lb,
+                    &st.root_ub,
+                    (env.debug_sol, &st.map.reduced_to_orig),
+                ));
+            st.open_nodes.push(left);
+            st.open_nodes.push(right);
             st.record_open_nodes();
             true
         }
