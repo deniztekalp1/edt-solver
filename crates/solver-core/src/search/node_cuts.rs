@@ -6,7 +6,8 @@
 
 use crate::budget::Timer;
 use crate::index::ColIdx;
-use crate::lp::{LpConfig, LpSolution, LpStatus, solve_lp_with_basis};
+use crate::lp::{DualSimplexSolver, LpConfig, LpSolution, LpStatus, solve_lp_with_basis};
+use crate::search::cut_pool::try_reactivate_global_pool_cuts;
 use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
 use crate::search::leaf::{
     debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,
@@ -26,8 +27,10 @@ const MAX_NODE_CUT_LP_ITER_PCT: u64 = 12;
 const MIN_FRAC_VARS: usize = 2;
 
 fn should_try_node_cuts(env: &TreeEnv<'_>, st: &TreeState, depth: u32, primal: &[f64]) -> bool {
+    let allow_depth =
+        (1..=MAX_SHALLOW_DEPTH).contains(&depth) || (depth == 0 && st.restart.restarts_done > 0);
     if !env.enable_cuts
-        || !(1..=MAX_SHALLOW_DEPTH).contains(&depth)
+        || !allow_depth
         || st.lp.num_rows == 0
         || st.lp.num_rows > MAX_NODE_CUT_ROWS
         || st.lp.num_cols > MAX_NODE_CUT_COLS
@@ -141,7 +144,7 @@ fn record_node_cut_bound_gain(st: &mut TreeState, selected: &[LocalCut], gain: f
     }
 }
 
-fn try_admit_local_cut_primal(
+pub(super) fn try_admit_local_cut_primal(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
     node_id: crate::index::NodeId,
@@ -150,17 +153,45 @@ fn try_admit_local_cut_primal(
     if !is_integer_feasible(primal, &st.int_vars) {
         return;
     }
+    if st.has_continuous {
+        let max_iters = env.budget.remaining_lp_iters(st.metrics.lp_iters, 500) as u64;
+        if max_iters > 0 && !env.budget.is_time_exceeded() {
+            let mut fix_lb = st.node_lb.clone();
+            let mut fix_ub = st.node_ub.clone();
+            for &j in &st.int_vars {
+                let r = primal[j].round().clamp(fix_lb[j], fix_ub[j]);
+                fix_lb[j] = r;
+                fix_ub[j] = r;
+            }
+            let mut unscaled = DualSimplexSolver::new(&st.lp, false);
+            let cfg = LpConfig {
+                use_scaling: false,
+                primal_tol: 1e-9,
+                dual_tol: 1e-9,
+                max_iters,
+                time_limit_s: env.budget.lp_time_limit_s(0.02),
+                seed: env.config.seed.wrapping_add(node_id.0),
+                ..LpConfig::default()
+            };
+            let exact = unscaled.solve_with_bounds(&fix_lb, &fix_ub, None, &cfg);
+            st.metrics.lp_iters += exact.iters;
+            st.metrics.telemetry.lp.merge(&unscaled.take_telemetry());
+            if exact.status == LpStatus::Optimal {
+                let mut polished = exact.primal;
+                polish_reduced_solution(&st.reduced, &mut polished);
+                let orig_vals = st.map.unmap_solution(&polished);
+                if verify_original_solution(env.orig_problem, &orig_vals).is_some() {
+                    st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
+                    return;
+                }
+            }
+        }
+    }
     let mut polished = primal.to_vec();
     polish_reduced_solution(&st.reduced, &mut polished);
     let orig_vals = st.map.unmap_solution(&polished);
     if verify_original_solution(env.orig_problem, &orig_vals).is_some() {
-        st.inc.try_accept(
-            env.orig_problem,
-            orig_vals,
-            node_id,
-            env.budget,
-            &mut st.trace,
-        );
+        st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
     }
 }
 
@@ -473,6 +504,9 @@ pub(super) fn try_shallow_node_cuts(
     node_safe_min_dual: &mut f64,
 ) -> bool {
     let (lp_sol, dbg_in_node) = sol_and_dbg;
+    if try_reactivate_global_pool_cuts(env, st, node, lp_sol, dbg_in_node, node_safe_min_dual) {
+        return true;
+    }
     if !should_try_node_cuts(env, st, node.depth, &lp_sol.primal) {
         return false;
     }
@@ -504,6 +538,22 @@ pub(super) fn try_shallow_node_cuts(
         cut_limit,
         st.lp.num_rows,
     );
+    if node.depth == 0
+        && node.bound_changes.is_empty()
+        && st.node_lb == st.root_lb
+        && st.node_ub == st.root_ub
+    {
+        for cut in &selected {
+            st.global_cut_pool.insert_global_cut(
+                cut.cols.clone(),
+                cut.vals.clone(),
+                cut.rhs,
+                cut.family,
+                false,
+                None,
+            );
+        }
+    }
     if selected.is_empty() {
         st.node_cut_zero_gain_streak = st.node_cut_zero_gain_streak.saturating_add(1);
         st.metrics.cuts_s += total_t0.elapsed_s();

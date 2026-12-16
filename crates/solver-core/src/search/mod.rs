@@ -10,6 +10,7 @@
 
 mod branching;
 mod conflict;
+mod cut_pool;
 pub mod diving;
 mod fbbt;
 pub mod feas_jump;
@@ -25,6 +26,7 @@ mod node_cuts;
 mod parallel;
 pub mod polish;
 mod repair;
+mod restart;
 mod root;
 mod root_heuristics;
 mod root_rc;
@@ -45,23 +47,26 @@ use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
-use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
+use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{
     ConflictModel, ConflictPool, ConflictWorkspace, FarkasLearnResult, learn_conflict_from_node,
     learn_farkas_conflict,
 };
+use crate::search::cut_pool::GlobalCutPool;
 use crate::search::fbbt::FbbtWork;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::heuristics::ElitePool;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::repair::RepairSchedule;
+use crate::search::restart::{
+    RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
+};
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
-    BoundChange, BranchDir, BranchParentMeta, IncumbentTracker, Pseudocosts, SearchNode,
-    gap_closed, is_objective_integral, make_branch_children, to_min_obj,
+    IncumbentTracker, Pseudocosts, SearchNode, gap_closed, is_objective_integral, to_min_obj,
 };
 use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
@@ -110,11 +115,16 @@ struct TreeState {
     node_ub: Vec<f64>,
     sb_lb: Vec<f64>,
     sb_ub: Vec<f64>,
+    sb_scratch: SbScratch,
     fbbt: FbbtWork,
     symmetry: SymmetryData,
     conflicts: ConflictPool,
     conflict_ws: ConflictWorkspace,
     pseudocosts: Pseudocosts,
+    pc_var: PseudocostVariance,
+    global_cut_pool: GlobalCutPool,
+    restart: RestartState,
+    root_basis: Option<Arc<Basis>>,
     sb_lp_iters: u64,
     node_cuts_applied: u64,
     node_cut_lp_iters: u64,
@@ -173,6 +183,15 @@ impl TreeState {
 
         let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
         let repair_sched = RepairSchedule::new(ready.metrics.lp_iters, ready.inc.min_obj);
+        let global_cut_pool = GlobalCutPool::from_root_lp(&ready.lp);
+        let restart = RestartState::new(
+            &ready.int_vars,
+            &root_lb,
+            &root_ub,
+            conflicts.len(),
+            ready.root_min_dual,
+        );
+        let sb_scratch = SbScratch::new(n, ready.lp.num_rows);
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,
@@ -186,6 +205,7 @@ impl TreeState {
             node_ub: root_ub.clone(),
             sb_lb: root_lb.clone(),
             sb_ub: root_ub.clone(),
+            sb_scratch,
             root_lb,
             root_ub,
             fbbt: ready.fbbt,
@@ -193,6 +213,10 @@ impl TreeState {
             conflicts,
             conflict_ws,
             pseudocosts: Pseudocosts::new(n),
+            pc_var: PseudocostVariance::new(n),
+            global_cut_pool,
+            restart,
+            root_basis: Some(Arc::clone(&root_basis)),
             sb_lp_iters: 0,
             node_cuts_applied: 0,
             node_cut_lp_iters: 0,
@@ -496,6 +520,11 @@ pub fn run_branch_and_bound(
     }
 
     loop {
+        match maybe_run_search_restart(&env, &mut st) {
+            RestartExec::TreeFinished => break,
+            RestartExec::Restarted => continue,
+            RestartExec::NoRestart => {}
+        }
         if env.num_workers > 1
             && st.nodes_processed >= 32
             && st.open_nodes.len() + usize::from(st.active_plunge.is_some()) >= 2
@@ -512,107 +541,6 @@ pub fn run_branch_and_bound(
     }
 
     st.finish()
-}
-
-fn seed_root_children(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState,
-    root_primal: &[f64],
-    root_basis: &Arc<Basis>,
-    root_min_obj: f64,
-) -> bool {
-    let branch_result = select_branching_var(
-        &BranchCtx {
-            reduced: &st.reduced,
-            node_lb: &st.root_lb,
-            node_ub: &st.root_ub,
-            primal: root_primal,
-            basis: root_basis,
-            int_vars: &st.int_vars,
-            conflicts: &st.conflicts,
-            parent_min_obj: root_min_obj,
-            inc_min_obj: st.inc.min_obj,
-            enable_strong_branching: env.config.enable_strong_branching,
-            depth: 0,
-            seed: env.config.seed,
-            threads: env.num_workers,
-            budget: env.budget,
-        },
-        &mut BranchMut {
-            lp_solver: &mut st.lp_solver,
-            sb_lb: &mut st.sb_lb,
-            sb_ub: &mut st.sb_ub,
-            pseudocosts: &mut st.pseudocosts,
-            lp_iters: &mut st.metrics.lp_iters,
-            sb_lp_iters: &mut st.sb_lp_iters,
-            telemetry: &mut st.metrics.telemetry,
-        },
-    );
-
-    match branch_result {
-        BranchChoice::Branch(bvar) => {
-            let meta = BranchParentMeta {
-                bvar,
-                x_val: root_primal[bvar],
-                depth: 0,
-                dual_bound: st.root_min_dual,
-                parent_lp_obj: root_min_obj,
-                basis: root_basis,
-            };
-            let (mut left, right) = make_branch_children(&meta, Vec::new(), &mut st.next_node_id);
-            left.bound_changes
-                .extend(st.symmetry.orbital_fixings_for_zero_branch(
-                    &st.reduced,
-                    bvar,
-                    &st.root_lb,
-                    &st.root_ub,
-                    (env.debug_sol, &st.map.reduced_to_orig),
-                ));
-            st.open_nodes.push(left);
-            st.open_nodes.push(right);
-            st.record_open_nodes();
-            true
-        }
-        BranchChoice::DomainFixed {
-            var,
-            is_lower,
-            bound,
-        } => {
-            st.open_nodes.push(SearchNode {
-                id: NodeId(st.next_node_id),
-                depth: 1,
-                dual_bound: st.root_min_dual,
-                bound_changes: vec![BoundChange {
-                    col: var as u32,
-                    is_lower,
-                    bound,
-                    from_rc_fix: false,
-                }],
-                basis: Some(Arc::clone(root_basis)),
-                branched_var: None,
-                branch_dir: BranchDir::Down,
-                parent_lp_obj: root_min_obj,
-                parent_frac: 0.5,
-            });
-            st.next_node_id += 1;
-            st.record_open_nodes();
-            true
-        }
-        BranchChoice::Infeasible => {
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            false
-        }
-        BranchChoice::AllIntegral => {
-            st.incomplete = true;
-            st.stop_reason = SolveStatus::Unknown;
-            leaf::record_unresolved_dual(
-                &mut st.lost_node_min_dual,
-                st.root_min_dual,
-                env.orig_problem.obj_sense,
-            );
-            true
-        }
-    }
 }
 
 enum LoopControl {
@@ -649,6 +577,7 @@ mod tests {
     use crate::index::ColIdx;
     use crate::presolve::{PresolveStatus, presolve_mip_with_options};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
+    use crate::search::types::BranchDir;
     use crate::toggles::SolverToggles;
 
     #[test]

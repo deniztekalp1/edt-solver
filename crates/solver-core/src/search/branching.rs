@@ -1,13 +1,26 @@
-//! Reliability branching with deterministic serial/parallel strong branching and VSIDS hybrid scoring.
+//! Sound reliability branching with pre-probe FBBT, weaker-bound common deductions,
+//! certified child dual reuse, variance-aware pseudocosts, and deterministic serial/parallel SB.
 
 use crate::budget::{Budget, Timer};
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::conflict::ConflictPool;
-use crate::search::types::{BranchDir, Pseudocosts, gap_closed, to_min_obj};
-use crate::search::{INT_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS};
+use crate::search::fbbt::FbbtWork;
+use crate::search::types::{
+    BoundChange, BranchDir, Pseudocosts, gap_closed, round_min_dual, to_min_obj,
+};
+use crate::search::{
+    ABS_GAP_TOL, BOUND_TOL, INT_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS,
+    STRONG_BRANCH_RELIABLE_CNT,
+};
 use crate::stats::SubsystemTelemetry;
 
+const MAX_PROBE_FBBT_ROWS: usize = 4_000;
+const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
+const VARIANCE_EXTRA_REL_CNT: u32 = 2;
+
+/// Legacy branching outcome kept compatible with `parallel.rs`.
+#[allow(dead_code)]
 pub(super) enum BranchChoice {
     Branch(usize),
     DomainFixed {
@@ -19,7 +32,159 @@ pub(super) enum BranchChoice {
     AllIntegral,
 }
 
-/// Bundled context for [`select_branching_var`].
+/// Rich branching outcome carrying sound common deductions and certified child dual bounds.
+pub(super) enum BranchDecision {
+    Branch {
+        var: usize,
+        down_cert_dual: Option<f64>,
+        up_cert_dual: Option<f64>,
+        extra_deductions: Vec<BoundChange>,
+    },
+    DomainFixed {
+        var: usize,
+        is_lower: bool,
+        bound: f64,
+        from_cutoff: bool,
+        cert_dual: Option<f64>,
+        extra_deductions: Vec<BoundChange>,
+    },
+    Infeasible,
+    AllIntegral,
+}
+
+/// Welford online variance companion to [`Pseudocosts`] (`[0] = Down`, `[1] = Up`).
+#[derive(Debug, Clone)]
+pub(super) struct PseudocostVariance {
+    mean: [Vec<f64>; 2],
+    m2: [Vec<f64>; 2],
+    cnt: [Vec<u32>; 2],
+}
+
+impl PseudocostVariance {
+    pub(super) fn new(num_cols: usize) -> Self {
+        Self {
+            mean: [vec![0.0; num_cols], vec![0.0; num_cols]],
+            m2: [vec![0.0; num_cols], vec![0.0; num_cols]],
+            cnt: [vec![0; num_cols], vec![0; num_cols]],
+        }
+    }
+
+    pub(super) fn record(&mut self, col: usize, dir: BranchDir, gain: f64, frac: f64) {
+        let d = usize::from(dir == BranchDir::Up);
+        let unit_gain = (gain.max(0.0) / frac.max(1e-4)).min(1e9);
+        let c = self.cnt[d][col].saturating_add(1);
+        self.cnt[d][col] = c;
+        let delta = unit_gain - self.mean[d][col];
+        self.mean[d][col] += delta / f64::from(c);
+        self.m2[d][col] += delta * (unit_gain - self.mean[d][col]);
+    }
+
+    pub(super) fn is_unreliable(&self, pc: &Pseudocosts, col: usize) -> bool {
+        let max_cnt = STRONG_BRANCH_RELIABLE_CNT + VARIANCE_EXTRA_REL_CNT;
+        pc.is_unreliable(col)
+            || (0..2).any(|d| {
+                let c = self.cnt[d][col];
+                c >= 2
+                    && c < max_cnt
+                    && (self.m2[d][col] / f64::from(c - 1)).max(0.0).sqrt()
+                        > VARIANCE_REL_STD_THRESHOLD * self.mean[d][col].abs().max(1e-6)
+            })
+    }
+}
+
+/// Reusable zero-per-probe-allocation scratch buffers for pre-probe FBBT and common deductions.
+pub(super) struct SbScratch {
+    down_lb: Vec<f64>,
+    down_ub: Vec<f64>,
+    up_lb: Vec<f64>,
+    up_ub: Vec<f64>,
+    fbbt: FbbtWork,
+}
+
+#[inline]
+const fn mk_bc(col: usize, is_lower: bool, bound: f64) -> BoundChange {
+    BoundChange {
+        col: col as u32,
+        is_lower,
+        bound,
+        from_rc_fix: false,
+    }
+}
+
+impl SbScratch {
+    pub(super) fn new(num_cols: usize, num_rows: usize) -> Self {
+        Self {
+            down_lb: vec![0.0; num_cols],
+            down_ub: vec![0.0; num_cols],
+            up_lb: vec![0.0; num_cols],
+            up_ub: vec![0.0; num_cols],
+            fbbt: FbbtWork::new(num_rows),
+        }
+    }
+
+    pub(super) fn resize_rows(&mut self, num_rows: usize) {
+        self.fbbt.resize(num_rows);
+    }
+
+    fn run_probe_fbbt(
+        &mut self,
+        ctx: &SoundBranchCtx<'_>,
+        branch: (usize, bool, f64),
+        down: bool,
+    ) -> bool {
+        let (var, is_lower, bound) = branch;
+        let (lb, ub) = if down {
+            (&mut self.down_lb, &mut self.down_ub)
+        } else {
+            (&mut self.up_lb, &mut self.up_ub)
+        };
+        lb.copy_from_slice(ctx.base.node_lb);
+        ub.copy_from_slice(ctx.base.node_ub);
+        if is_lower {
+            lb[var] = lb[var].max(bound);
+        } else {
+            ub[var] = ub[var].min(bound);
+        }
+        if lb[var] > ub[var] + BOUND_TOL {
+            return false;
+        }
+        ctx.lp.num_rows > MAX_PROBE_FBBT_ROWS
+            || self.fbbt.propagate_from_changes(
+                ctx.base.reduced,
+                ctx.lp,
+                lb,
+                ub,
+                &[mk_bc(var, is_lower, bound)],
+                ctx.base.conflicts,
+            )
+    }
+
+    /// Sound complementary-branch common deductions using the WEAKER shared bound:
+    /// `common_lb = min(down_lb, up_lb)` and `common_ub = max(down_ub, up_ub)`.
+    fn collect_common_deductions(
+        &self,
+        branch_var: usize,
+        node_lb: &[f64],
+        node_ub: &[f64],
+        out: &mut Vec<BoundChange>,
+    ) {
+        for k in 0..node_lb.len() {
+            if k == branch_var {
+                continue;
+            }
+            let common_lb = self.down_lb[k].min(self.up_lb[k]);
+            if common_lb.is_finite() && common_lb > node_lb[k] + 1e-7 * (1.0 + node_lb[k].abs()) {
+                out.push(mk_bc(k, true, common_lb));
+            }
+            let common_ub = self.down_ub[k].max(self.up_ub[k]);
+            if common_ub.is_finite() && common_ub < node_ub[k] - 1e-7 * (1.0 + node_ub[k].abs()) {
+                out.push(mk_bc(k, false, common_ub));
+            }
+        }
+    }
+}
+
+/// Bundled context for [`select_branching_var`] (kept compatible with `parallel.rs`).
 pub(super) struct BranchCtx<'a> {
     pub(super) reduced: &'a MipProblem,
     pub(super) node_lb: &'a [f64],
@@ -37,6 +202,7 @@ pub(super) struct BranchCtx<'a> {
     pub(super) budget: Budget,
 }
 
+#[allow(dead_code)]
 pub(super) struct BranchMut<'a> {
     pub(super) lp_solver: &'a mut DualSimplexSolver,
     pub(super) sb_lb: &'a mut [f64],
@@ -47,400 +213,721 @@ pub(super) struct BranchMut<'a> {
     pub(super) telemetry: &'a mut SubsystemTelemetry,
 }
 
-/// Selects the next branching variable using hybrid pseudocost + VSIDS scoring and reliability strong branching.
-pub(super) fn select_branching_var(ctx: &BranchCtx<'_>, state: &mut BranchMut<'_>) -> BranchChoice {
+/// Extended context for [`select_branching_decision`] with LP matrix & objective integrality.
+pub(super) struct SoundBranchCtx<'a> {
+    pub(super) base: BranchCtx<'a>,
+    pub(super) lp: &'a LpProblem,
+    pub(super) obj_is_integral: bool,
+}
+
+pub(super) struct SoundBranchMut<'a> {
+    pub(super) lp_solver: &'a mut DualSimplexSolver,
+    pub(super) sb_scratch: &'a mut SbScratch,
+    pub(super) pseudocosts: &'a mut Pseudocosts,
+    pub(super) pc_var: &'a mut PseudocostVariance,
+    pub(super) lp_iters: &'a mut u64,
+    pub(super) sb_lp_iters: &'a mut u64,
+    pub(super) telemetry: &'a mut SubsystemTelemetry,
+}
+
+fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f64, f64)> {
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
     let mut max_pscore = 0.0_f64;
     for &j in ctx.int_vars {
         let x = ctx.primal[j];
-        let f_down = x - x.floor();
-        let f_up = x.ceil() - x;
+        let (f_down, f_up) = (x - x.floor(), x.ceil() - x);
         if f_down.min(f_up) > INT_TOL {
-            let pscore = state.pseudocosts.product_score(j, f_down);
+            let pscore = pc.product_score(j, f_down);
             max_pscore = max_pscore.max(pscore);
             fracs.push((j, f_down, pscore));
         }
     }
-    if fracs.is_empty() {
-        return BranchChoice::AllIntegral;
-    }
-
     if ctx.conflicts.max_activity > 0.0 {
-        let vsids_weight = if max_pscore > 1e-6 {
+        let w = if max_pscore > 1e-6 {
             0.15 * max_pscore
         } else {
             1.0
         };
         for item in &mut fracs {
-            item.2 += vsids_weight * ctx.conflicts.normalized_activity(item.0);
+            item.2 += w * ctx.conflicts.normalized_activity(item.0);
         }
     }
-
     fracs.sort_by(|a, b| {
         b.2.total_cmp(&a.2)
             .then_with(|| (a.1 - 0.5).abs().total_cmp(&(b.1 - 0.5).abs()))
             .then_with(|| a.0.cmp(&b.0))
     });
+    fracs
+}
 
-    if ctx.enable_strong_branching
-        && ctx.budget.remaining_secs() > 0.05
-        && !ctx.budget.lp_iters_exceeded(*state.lp_iters)
-        && fracs.len() > 1
-    {
-        let max_cands = if ctx.depth == 0 {
-            STRONG_BRANCH_MAX_CANDS + 4
-        } else {
-            STRONG_BRANCH_MAX_CANDS
-        };
+/// Fast pseudocost + VSIDS branching selection (used by `parallel.rs`).
+pub(super) fn select_branching_var(ctx: &BranchCtx<'_>, state: &mut BranchMut<'_>) -> BranchChoice {
+    rank_fractional_vars(ctx, state.pseudocosts)
+        .first()
+        .map_or(BranchChoice::AllIntegral, |&(j, _, _)| {
+            BranchChoice::Branch(j)
+        })
+}
+
+/// Selects the next branching decision with pre-probe FBBT, weaker-bound common deductions,
+/// certified child dual reuse, and variance-aware pseudocost reliability.
+pub(super) fn select_branching_decision(
+    ctx: &SoundBranchCtx<'_>,
+    state: &mut SoundBranchMut<'_>,
+) -> BranchDecision {
+    let fracs = rank_fractional_vars(&ctx.base, state.pseudocosts);
+    if fracs.is_empty() {
+        return BranchDecision::AllIntegral;
+    }
+    let can_sb = ctx.base.enable_strong_branching
+        && ctx.base.budget.remaining_secs() > 0.05
+        && !ctx.base.budget.lp_iters_exceeded(*state.lp_iters)
+        && fracs.len() > 1;
+    if can_sb {
+        let max_cands = STRONG_BRANCH_MAX_CANDS + usize::from(ctx.base.depth == 0) * 4;
         let mut sb_cands: Vec<(usize, f64)> = fracs
             .iter()
-            .filter(|&&(j, _, _)| state.pseudocosts.is_unreliable(j))
+            .filter(|&&(j, _, _)| state.pc_var.is_unreliable(state.pseudocosts, j))
             .take(max_cands)
             .map(|&(j, fd, _)| (j, fd))
             .collect();
-        if sb_cands.is_empty() && ctx.depth == 0 {
-            sb_cands = fracs.iter().take(4).map(|&(j, fd, _)| (j, fd)).collect();
+        if sb_cands.is_empty() && ctx.base.depth == 0 {
+            sb_cands.extend(fracs.iter().take(4).map(|&(j, fd, _)| (j, fd)));
         }
-
         if !sb_cands.is_empty() {
             let sb_t0 = Timer::start();
-            let sb_iters_before = *state.sb_lp_iters;
+            let sb_before = *state.sb_lp_iters;
             state.telemetry.search.strong_branch_calls += 1;
-            let res = if ctx.threads > 1 && sb_cands.len() >= 2 {
+            let res = if ctx.base.threads > 1 && sb_cands.len() >= 2 {
                 run_parallel_strong_branching(ctx, state, &sb_cands)
             } else {
                 run_serial_strong_branching(ctx, state, &sb_cands)
             };
             state.telemetry.search.strong_branch_time_s += sb_t0.elapsed_s();
             state.telemetry.search.strong_branch_lp_iters +=
-                state.sb_lp_iters.saturating_sub(sb_iters_before);
-            if let Some(choice) = res {
-                return choice;
+                state.sb_lp_iters.saturating_sub(sb_before);
+            if let Some(decision) = res {
+                return decision;
             }
         }
     }
+    BranchDecision::Branch {
+        var: fracs[0].0,
+        down_cert_dual: None,
+        up_cert_dual: None,
+        extra_deductions: Vec::new(),
+    }
+}
 
-    BranchChoice::Branch(fracs[0].0)
+/// Returns a certified child dual bound ONLY when `sol` terminated at `Optimal` or `DualCutoff`
+/// with a valid `safe_dual_bound`.
+#[inline]
+pub(super) fn certified_child_min_dual(
+    sol: &LpSolution,
+    sense: ObjSense,
+    obj_is_integral: bool,
+) -> Option<f64> {
+    if matches!(sol.status, LpStatus::Optimal | LpStatus::DualCutoff) {
+        sol.safe_dual_bound
+            .map(|db| round_min_dual(db.to_min(sense).value(), obj_is_integral))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff the probe LP provably prunes the child branch.
+/// NEVER prunes on `IterationLimit`, `TimeLimit`, `NumericalError`, or `Unbounded`.
+#[inline]
+pub(super) fn is_probe_pruned(
+    sol: &LpSolution,
+    inc_min_obj: Option<f64>,
+    sense: ObjSense,
+    obj_is_integral: bool,
+) -> bool {
+    sol.status == LpStatus::Infeasible
+        || inc_min_obj.is_some_and(|inc| {
+            certified_child_min_dual(sol, sense, obj_is_integral)
+                .is_some_and(|db| gap_closed(inc, db))
+        })
 }
 
 enum SbEval {
-    Immediate(BranchChoice),
-    Score(f64),
+    Immediate(BranchDecision),
+    Scored(f64, Option<f64>, Option<f64>),
 }
 
 fn score_sb_pair(
-    sense: ObjSense,
-    ctx: &BranchCtx<'_>,
-    pseudocosts: &mut Pseudocosts,
-    j: usize,
-    f_down: f64,
-    sol_d: &LpSolution,
-    sol_u: &LpSolution,
+    ctx: &SoundBranchCtx<'_>,
+    pc: &mut Pseudocosts,
+    pc_var: &mut PseudocostVariance,
+    cand: (usize, f64),
+    down: (bool, Option<&LpSolution>),
+    up: (bool, Option<&LpSolution>),
+    extra: &mut Vec<BoundChange>,
 ) -> SbEval {
-    let x = ctx.primal[j];
-    let (fl, cl) = (x.floor(), x.ceil());
-    let f_up = 1.0 - f_down;
-    let is_pruned = |sol: &LpSolution| {
-        sol.status == LpStatus::Infeasible
-            || sol.status == LpStatus::DualCutoff
-            || (sol.status == LpStatus::Optimal
-                && ctx.inc_min_obj.is_some_and(|inc| {
-                    sol.safe_dual_bound
-                        .is_some_and(|db| gap_closed(inc, db.to_min(sense).value()))
-                }))
-    };
-
-    let down_pruned = is_pruned(sol_d);
-    let up_pruned = is_pruned(sol_u);
-    if down_pruned && up_pruned {
-        return SbEval::Immediate(BranchChoice::Infeasible);
+    let sense = ctx.base.reduced.obj_sense;
+    let (int_obj, inc) = (ctx.obj_is_integral, ctx.base.inc_min_obj);
+    let ((j, f_down), (d_ok, sol_d), (u_ok, sol_u)) = (cand, down, up);
+    let d_infeas = !d_ok || sol_d.is_some_and(|s| s.status == LpStatus::Infeasible);
+    let u_infeas = !u_ok || sol_u.is_some_and(|s| s.status == LpStatus::Infeasible);
+    let d_pruned = d_infeas || sol_d.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
+    let u_pruned = u_infeas || sol_u.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
+    let d_cert = sol_d.and_then(|s| certified_child_min_dual(s, sense, int_obj));
+    let u_cert = sol_u.and_then(|s| certified_child_min_dual(s, sense, int_obj));
+    if d_pruned && u_pruned {
+        return SbEval::Immediate(BranchDecision::Infeasible);
     }
-    if down_pruned {
-        return SbEval::Immediate(BranchChoice::DomainFixed {
+    if d_pruned || u_pruned {
+        let x = ctx.base.primal[j];
+        return SbEval::Immediate(BranchDecision::DomainFixed {
             var: j,
-            is_lower: true,
-            bound: cl,
+            is_lower: d_pruned,
+            bound: if d_pruned { x.ceil() } else { x.floor() },
+            from_cutoff: if d_pruned { !d_infeas } else { !u_infeas },
+            cert_dual: if d_pruned { u_cert } else { d_cert },
+            extra_deductions: std::mem::take(extra),
         });
     }
-    if up_pruned {
-        return SbEval::Immediate(BranchChoice::DomainFixed {
-            var: j,
-            is_lower: false,
-            bound: fl,
-        });
-    }
-
-    let gain = |sol: &LpSolution| {
-        if matches!(sol.status, LpStatus::Optimal | LpStatus::IterationLimit) {
-            (to_min_obj(sense, sol.obj_value) - ctx.parent_min_obj).max(0.0)
-        } else {
-            0.0
+    let gain = |opt: Option<&LpSolution>| match opt {
+        Some(s) if matches!(s.status, LpStatus::Optimal | LpStatus::IterationLimit) => {
+            (to_min_obj(sense, s.obj_value) - ctx.base.parent_min_obj).max(0.0)
         }
+        _ => 0.0,
     };
-    let gain_d = gain(sol_d);
-    let gain_u = gain(sol_u);
-    if sol_d.status == LpStatus::Optimal {
-        pseudocosts.record(j, BranchDir::Down, gain_d, f_down);
+    let (gd, gu) = (gain(sol_d), gain(sol_u));
+    for (sol, dir, g, f) in [
+        (sol_d, BranchDir::Down, gd, f_down),
+        (sol_u, BranchDir::Up, gu, 1.0 - f_down),
+    ] {
+        if sol.is_some_and(|s| s.status == LpStatus::Optimal) {
+            pc.record(j, dir, g, f);
+            pc_var.record(j, dir, g, f);
+        }
     }
-    if sol_u.status == LpStatus::Optimal {
-        pseudocosts.record(j, BranchDir::Up, gain_u, f_up);
-    }
-
-    let base_score = gain_d.max(1e-6) * gain_u.max(1e-6);
-    let score = if base_score <= 1e-11 && ctx.conflicts.max_activity > 0.0 {
-        base_score + 1e-9 * ctx.conflicts.normalized_activity(j)
+    let base = gd.max(1e-6) * gu.max(1e-6);
+    let vsids = if base <= 1e-11 && ctx.base.conflicts.max_activity > 0.0 {
+        1e-9 * ctx.base.conflicts.normalized_activity(j)
     } else {
-        base_score
+        0.0
     };
-    SbEval::Score(score)
+    SbEval::Scored(base + vsids, d_cert, u_cert)
 }
 
-struct ParSbProbe {
-    cand_idx: usize,
-    col: usize,
-    f_down: f64,
-    sol_d: LpSolution,
+struct ProbePairOut {
+    down_fbbt_ok: bool,
+    up_fbbt_ok: bool,
+    sol_d: Option<LpSolution>,
     sol_u: Option<LpSolution>,
+    iters: u64,
+    exhausted: bool,
+}
+
+fn probe_lp_cfg(ctx: &SoundBranchCtx<'_>, max_iters: u64) -> LpConfig {
+    let eps = if ctx.obj_is_integral {
+        0.999
+    } else {
+        ABS_GAP_TOL * 0.5
+    };
+    LpConfig {
+        max_iters,
+        time_limit_s: ctx.base.budget.lp_time_limit_s(f64::INFINITY),
+        seed: ctx.base.seed,
+        dual_obj_cutoff: ctx.base.inc_min_obj.map(|b| b - eps),
+        ..LpConfig::default()
+    }
+}
+
+fn probe_candidate_pair(
+    solver: &mut DualSimplexSolver,
+    sc: &mut SbScratch,
+    ctx: &SoundBranchCtx<'_>,
+    col: usize,
+    mut cap_fn: impl FnMut(u64) -> u64,
+    common_out: &mut Vec<BoundChange>,
+) -> ProbePairOut {
+    let x = ctx.base.primal[col];
+    let d_ok = sc.run_probe_fbbt(ctx, (col, false, x.floor()), true);
+    let u_ok = sc.run_probe_fbbt(ctx, (col, true, x.ceil()), false);
+    if d_ok && u_ok {
+        sc.collect_common_deductions(col, ctx.base.node_lb, ctx.base.node_ub, common_out);
+    }
+    let (mut iters, mut exh) = (0u64, false);
+    let mut run = |ok: bool, lb: &[f64], ub: &[f64]| -> Option<LpSolution> {
+        if !ok || exh {
+            return None;
+        }
+        let cap = cap_fn(iters);
+        if cap == 0 {
+            exh = true;
+            return None;
+        }
+        let s = solver.solve_with_bounds(lb, ub, Some(ctx.base.basis), &probe_lp_cfg(ctx, cap));
+        iters = iters.saturating_add(s.iters);
+        Some(s)
+    };
+    let sol_d = run(d_ok, &sc.down_lb, &sc.down_ub);
+    let sol_u = run(u_ok, &sc.up_lb, &sc.up_ub);
+    ProbePairOut {
+        down_fbbt_ok: d_ok,
+        up_fbbt_ok: u_ok,
+        sol_d,
+        sol_u,
+        iters,
+        exhausted: exh,
+    }
+}
+
+type BestSb = Option<(usize, f64, Option<f64>, Option<f64>)>;
+
+fn apply_sb_eval(
+    ctx: &SoundBranchCtx<'_>,
+    st: &mut SoundBranchMut<'_>,
+    cand: (usize, f64),
+    p: &ProbePairOut,
+    extra: &mut Vec<BoundChange>,
+    best: &mut BestSb,
+) -> Result<bool, BranchDecision> {
+    let ev = score_sb_pair(
+        ctx,
+        st.pseudocosts,
+        st.pc_var,
+        cand,
+        (p.down_fbbt_ok, p.sol_d.as_ref()),
+        (p.up_fbbt_ok, p.sol_u.as_ref()),
+        extra,
+    );
+    match ev {
+        SbEval::Immediate(dec) => Err(dec),
+        SbEval::Scored(sc, dc, uc) if best.is_none_or(|(_, bs, _, _)| sc > bs) => {
+            *best = Some((cand.0, sc, dc, uc));
+            Ok(true)
+        }
+        SbEval::Scored(..) => Ok(false),
+    }
+}
+
+fn best_sb_to_decision(best: BestSb, extra_deductions: Vec<BoundChange>) -> Option<BranchDecision> {
+    let (var, _, down_cert_dual, up_cert_dual) = best?;
+    Some(BranchDecision::Branch {
+        var,
+        down_cert_dual,
+        up_cert_dual,
+        extra_deductions,
+    })
 }
 
 fn eval_sb_worker_bucket(
     bucket: Vec<(usize, usize, f64)>,
     base_solver_ref: &DualSimplexSolver,
-    ctx: &BranchCtx<'_>,
-    worker_iter_cap: Option<u64>,
-) -> Vec<ParSbProbe> {
+    ctx: &SoundBranchCtx<'_>,
+    worker_cap: Option<u64>,
+) -> Vec<(usize, usize, f64, ProbePairOut, Vec<BoundChange>)> {
     let mut w_solver = base_solver_ref.clone();
-    let mut w_lb = ctx.node_lb.to_vec();
-    let mut w_ub = ctx.node_ub.to_vec();
-    let mut w_used = 0u64;
-    let mut out = Vec::with_capacity(bucket.len());
-
-    for (c_idx, j, f_down) in bucket {
-        let down_cap = match worker_iter_cap {
-            Some(cap) => cap.saturating_sub(w_used).min(STRONG_BRANCH_ITER_LIMIT),
-            None => STRONG_BRANCH_ITER_LIMIT,
+    let mut sc = SbScratch::new(ctx.lp.num_cols, ctx.lp.num_rows);
+    let (mut used, mut out) = (0u64, Vec::with_capacity(bucket.len()));
+    for (c_idx, col, fd) in bucket {
+        let mut common = Vec::new();
+        let cap_fn = |spent: u64| {
+            worker_cap.map_or(STRONG_BRANCH_ITER_LIMIT, |cap| {
+                cap.saturating_sub(used.saturating_add(spent))
+                    .min(STRONG_BRANCH_ITER_LIMIT)
+            })
         };
-        if down_cap == 0 {
+        let pair = probe_candidate_pair(&mut w_solver, &mut sc, ctx, col, cap_fn, &mut common);
+        used = used.saturating_add(pair.iters);
+        let done = pair.exhausted;
+        out.push((c_idx, col, fd, pair, common));
+        if done {
             break;
         }
-        let x = ctx.primal[j];
-        let (old_l, old_u) = (w_lb[j], w_ub[j]);
-        let down_cfg = LpConfig {
-            max_iters: down_cap,
-            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
-            seed: ctx.seed,
-            ..LpConfig::default()
-        };
-        w_ub[j] = x.floor();
-        let sol_d = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(ctx.basis), &down_cfg);
-        w_ub[j] = old_u;
-        w_used = w_used.saturating_add(sol_d.iters);
-
-        let up_cap = match worker_iter_cap {
-            Some(cap) => cap.saturating_sub(w_used).min(STRONG_BRANCH_ITER_LIMIT),
-            None => STRONG_BRANCH_ITER_LIMIT,
-        };
-        if up_cap == 0 {
-            out.push(ParSbProbe {
-                cand_idx: c_idx,
-                col: j,
-                f_down,
-                sol_d,
-                sol_u: None,
-            });
-            break;
-        }
-        let up_cfg = LpConfig {
-            max_iters: up_cap,
-            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
-            seed: ctx.seed,
-            ..LpConfig::default()
-        };
-        w_lb[j] = x.ceil();
-        let sol_u = w_solver.solve_with_bounds(&w_lb, &w_ub, Some(ctx.basis), &up_cfg);
-        w_lb[j] = old_l;
-        w_used = w_used.saturating_add(sol_u.iters);
-
-        out.push(ParSbProbe {
-            cand_idx: c_idx,
-            col: j,
-            f_down,
-            sol_d,
-            sol_u: Some(sol_u),
-        });
     }
     out
 }
 
 fn run_parallel_strong_branching(
-    ctx: &BranchCtx<'_>,
-    state: &mut BranchMut<'_>,
+    ctx: &SoundBranchCtx<'_>,
+    state: &mut SoundBranchMut<'_>,
     sb_cands: &[(usize, f64)],
-) -> Option<BranchChoice> {
-    let n_par = ctx.threads.min(sb_cands.len());
-    let worker_iter_cap = match ctx.budget.lp_iter_limit() {
-        Some(lim) => {
-            let rem = lim.saturating_sub(*state.lp_iters);
-            if rem == 0 {
-                return None;
-            }
-            if rem < n_par as u64 {
-                return run_serial_strong_branching(ctx, state, sb_cands);
-            }
-            Some(rem / n_par as u64)
+) -> Option<BranchDecision> {
+    let n_par = ctx.base.threads.min(sb_cands.len());
+    let worker_cap = if let Some(lim) = ctx.base.budget.lp_iter_limit() {
+        let rem = lim.saturating_sub(*state.lp_iters);
+        if rem == 0 {
+            return None;
+        } else if rem < n_par as u64 {
+            return run_serial_strong_branching(ctx, state, sb_cands);
         }
-        None => None,
+        Some(rem / n_par as u64)
+    } else {
+        None
     };
-
-    let mut par_results: Vec<ParSbProbe> = Vec::with_capacity(sb_cands.len());
-    let mut cand_buckets: Vec<Vec<(usize, usize, f64)>> = (0..n_par).map(|_| Vec::new()).collect();
-    for (c_idx, &(j, f_down)) in sb_cands.iter().enumerate() {
-        cand_buckets[c_idx % n_par].push((c_idx, j, f_down));
+    let mut buckets: Vec<Vec<(usize, usize, f64)>> = (0..n_par).map(|_| Vec::new()).collect();
+    for (i, &(j, fd)) in sb_cands.iter().enumerate() {
+        buckets[i % n_par].push((i, j, fd));
     }
-
-    let base_solver_ref = &*state.lp_solver;
-    let mut worker_failed = false;
+    let (mut par_results, mut failed) = (Vec::with_capacity(sb_cands.len()), false);
+    let base_ref = &*state.lp_solver;
     std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(n_par);
-        for bucket in cand_buckets {
-            handles.push(s.spawn(move || {
-                eval_sb_worker_bucket(bucket, base_solver_ref, ctx, worker_iter_cap)
-            }));
-        }
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .map(|b| s.spawn(move || eval_sb_worker_bucket(b, base_ref, ctx, worker_cap)))
+            .collect();
         for h in handles {
             match h.join() {
                 Ok(mut chunk) => par_results.append(&mut chunk),
-                Err(_) => worker_failed = true,
+                Err(_) => failed = true,
             }
         }
     });
-    par_results.sort_by_key(|r| r.cand_idx);
-
-    // Debit all LP iterations and telemetry from every worker before any early decision return.
-    for probe in &par_results {
-        let mut iters = probe.sol_d.iters;
-        state.telemetry.lp.merge(&probe.sol_d.telemetry);
-        if let Some(ref sol_u) = probe.sol_u {
-            iters += sol_u.iters;
-            state.telemetry.lp.merge(&sol_u.telemetry);
+    par_results.sort_by_key(|r| r.0);
+    for (_, _, _, pair, _) in &par_results {
+        for s in pair.sol_d.iter().chain(pair.sol_u.iter()) {
+            state.telemetry.lp.merge(&s.telemetry);
         }
-        *state.lp_iters += iters;
-        *state.sb_lp_iters += iters;
+        *state.lp_iters += pair.iters;
+        *state.sb_lp_iters += pair.iters;
     }
-    if worker_failed {
+    if failed {
         return None;
     }
-
-    let mut best_sb: Option<(usize, f64)> = None;
-    for probe in par_results {
-        let Some(sol_u) = probe.sol_u else {
-            continue;
-        };
-        match score_sb_pair(
-            ctx.reduced.obj_sense,
-            ctx,
-            state.pseudocosts,
-            probe.col,
-            probe.f_down,
-            &probe.sol_d,
-            &sol_u,
-        ) {
-            SbEval::Immediate(choice) => return Some(choice),
-            SbEval::Score(score) => {
-                if best_sb.is_none_or(|(_, bs)| score > bs) {
-                    best_sb = Some((probe.col, score));
-                }
+    let (mut extra, mut best): (Vec<BoundChange>, BestSb) = (Vec::new(), None);
+    for (_, col, fd, pair, common) in par_results {
+        if !pair.exhausted {
+            extra.extend(common);
+            if let Err(dec) = apply_sb_eval(ctx, state, (col, fd), &pair, &mut extra, &mut best) {
+                return Some(dec);
             }
         }
     }
-    best_sb.map(|(j, _)| BranchChoice::Branch(j))
+    best_sb_to_decision(best, extra)
 }
 
 fn run_serial_strong_branching(
-    ctx: &BranchCtx<'_>,
-    state: &mut BranchMut<'_>,
+    ctx: &SoundBranchCtx<'_>,
+    state: &mut SoundBranchMut<'_>,
     sb_cands: &[(usize, f64)],
-) -> Option<BranchChoice> {
-    state.sb_lb.copy_from_slice(ctx.node_lb);
-    state.sb_ub.copy_from_slice(ctx.node_ub);
-    let node_sb_iter_cap = if ctx.depth == 0 { 800u64 } else { 360u64 };
-    let mut node_sb_iters = 0u64;
-    let mut no_improve_streak = 0u32;
-    let mut best_sb: Option<(usize, f64)> = None;
-
-    for &(j, f_down) in sb_cands {
-        if node_sb_iters >= node_sb_iter_cap || no_improve_streak >= 4 {
+) -> Option<BranchDecision> {
+    let node_cap = if ctx.base.depth == 0 { 800u64 } else { 360u64 };
+    let (mut node_iters, mut streak) = (0u64, 0u32);
+    let (mut extra, mut best): (Vec<BoundChange>, BestSb) = (Vec::new(), None);
+    for &(j, fd) in sb_cands {
+        if node_iters >= node_cap || streak >= 4 {
             break;
         }
-        let down_cap = ctx
-            .budget
-            .remaining_lp_iters(*state.lp_iters, STRONG_BRANCH_ITER_LIMIT as usize)
-            as u64;
-        if down_cap == 0 {
-            break;
-        }
-        let x = ctx.primal[j];
-        let (old_l, old_u) = (state.sb_lb[j], state.sb_ub[j]);
-        let down_cfg = LpConfig {
-            max_iters: down_cap,
-            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
-            seed: ctx.seed,
-            ..LpConfig::default()
+        let base_iters = *state.lp_iters;
+        let cap_fn = |spent: u64| {
+            ctx.base.budget.remaining_lp_iters(
+                base_iters.saturating_add(spent),
+                STRONG_BRANCH_ITER_LIMIT as usize,
+            ) as u64
         };
-
-        state.sb_ub[j] = x.floor();
-        let sol_d =
-            state
-                .lp_solver
-                .solve_with_bounds(state.sb_lb, state.sb_ub, Some(ctx.basis), &down_cfg);
-        *state.lp_iters += sol_d.iters;
-        *state.sb_lp_iters += sol_d.iters;
-        node_sb_iters += sol_d.iters;
-        state.sb_ub[j] = old_u;
-
-        let up_cap = ctx
-            .budget
-            .remaining_lp_iters(*state.lp_iters, STRONG_BRANCH_ITER_LIMIT as usize)
-            as u64;
-        if up_cap == 0 {
-            break;
-        }
-        let up_cfg = LpConfig {
-            max_iters: up_cap,
-            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
-            seed: ctx.seed,
-            ..LpConfig::default()
-        };
-
-        state.sb_lb[j] = x.ceil();
-        let sol_u =
-            state
-                .lp_solver
-                .solve_with_bounds(state.sb_lb, state.sb_ub, Some(ctx.basis), &up_cfg);
-        *state.lp_iters += sol_u.iters;
-        *state.sb_lp_iters += sol_u.iters;
-        node_sb_iters += sol_u.iters;
-        state.sb_lb[j] = old_l;
-
-        match score_sb_pair(
-            ctx.reduced.obj_sense,
+        let pair = probe_candidate_pair(
+            state.lp_solver,
+            state.sb_scratch,
             ctx,
-            state.pseudocosts,
             j,
-            f_down,
-            &sol_d,
-            &sol_u,
-        ) {
-            SbEval::Immediate(choice) => return Some(choice),
-            SbEval::Score(score) => {
-                if best_sb.is_none_or(|(_, bs)| score > bs) {
-                    best_sb = Some((j, score));
-                    no_improve_streak = 0;
-                } else {
-                    no_improve_streak += 1;
-                }
+            cap_fn,
+            &mut extra,
+        );
+        *state.lp_iters += pair.iters;
+        *state.sb_lp_iters += pair.iters;
+        node_iters += pair.iters;
+        if pair.exhausted {
+            break;
+        }
+        match apply_sb_eval(ctx, state, (j, fd), &pair, &mut extra, &mut best) {
+            Err(dec) => return Some(dec),
+            Ok(true) => streak = 0,
+            Ok(false) => streak += 1,
+        }
+    }
+    best_sb_to_decision(best, extra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColIdx;
+    use crate::lp::{LpSolution, VarStatus};
+    use crate::paranoia::DebugSolution;
+    use crate::problem::{ConstraintRow, RowSense, VarType, Variable};
+    use crate::stats::LpTelemetry;
+    use crate::types::ExactLpDual;
+
+    fn make_common_deduction_mip() -> (MipProblem, LpProblem) {
+        let vars = vec![
+            Variable {
+                name: "x".to_string(),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 0.0,
+            },
+            Variable {
+                name: "y".to_string(),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 20.0,
+                obj: -1.0,
+            },
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "r1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 7.0,
+                cols: vec![ColIdx(1), ColIdx(0)],
+                vals: vec![1.0, -1.0],
+            },
+            ConstraintRow {
+                name: "r2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 19.0,
+                cols: vec![ColIdx(1), ColIdx(0)],
+                vals: vec![1.0, 3.0],
+            },
+            ConstraintRow {
+                name: "r3".to_string(),
+                sense: RowSense::Ge,
+                lhs: 6.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(1), ColIdx(0)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r4".to_string(),
+                sense: RowSense::Ge,
+                lhs: 2.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(1), ColIdx(0)],
+                vals: vec![1.0, -1.0],
+            },
+        ];
+        let mip = MipProblem::new(
+            "common_deduct".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&mip, None, None);
+        (mip, lp)
+    }
+
+    #[test]
+    fn complementary_common_deduction_inherits_weaker_bound_and_passes_paranoia() {
+        let (mip, lp) = make_common_deduction_mip();
+        let node_lb = vec![0.0, 0.0];
+        let node_ub = vec![10.0, 20.0];
+        let primal = vec![3.5, 10.0];
+        let basis = Basis {
+            basic_vars: Vec::new(),
+            var_status: vec![VarStatus::AtLower; 2],
+            dse_weights: None,
+        };
+        let conflicts = ConflictPool::new(2);
+        let ctx = SoundBranchCtx {
+            base: BranchCtx {
+                reduced: &mip,
+                node_lb: &node_lb,
+                node_ub: &node_ub,
+                primal: &primal,
+                basis: &basis,
+                int_vars: &[0, 1],
+                conflicts: &conflicts,
+                parent_min_obj: -12.0,
+                inc_min_obj: None,
+                enable_strong_branching: true,
+                depth: 0,
+                seed: 42,
+                threads: 1,
+                budget: Budget::deterministic(None, None),
+            },
+            lp: &lp,
+            obj_is_integral: true,
+        };
+        let mut scratch = SbScratch::new(2, lp.num_rows);
+
+        assert!(scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true));
+        assert!((scratch.down_lb[1] - 3.0).abs() < 1e-9);
+        assert!((scratch.down_ub[1] - 10.0).abs() < 1e-9);
+
+        assert!(scratch.run_probe_fbbt(&ctx, (0, true, 4.0), false));
+        assert!((scratch.up_lb[1] - 6.0).abs() < 1e-9);
+        assert!((scratch.up_ub[1] - 7.0).abs() < 1e-9);
+
+        let mut common = Vec::new();
+        scratch.collect_common_deductions(0, &node_lb, &node_ub, &mut common);
+        let mut applied_lb = node_lb;
+        let mut applied_ub = node_ub;
+        for bc in &common {
+            let c = bc.col as usize;
+            if bc.is_lower {
+                applied_lb[c] = applied_lb[c].max(bc.bound);
+            } else {
+                applied_ub[c] = applied_ub[c].min(bc.bound);
+            }
+        }
+        assert!(
+            (applied_lb[1] - 3.0).abs() < 1e-9,
+            "got lb={}",
+            applied_lb[1]
+        );
+        assert!(
+            (applied_ub[1] - 10.0).abs() < 1e-9,
+            "got ub={}",
+            applied_ub[1]
+        );
+
+        let dbg = DebugSolution::new(vec![3.0, 10.0], 1e-6);
+        dbg.check_reduced_bounds(&[0, 1], &applied_lb, &applied_ub, "common_deduction_test");
+        let dbg_low = DebugSolution::new(vec![3.0, 3.0], 1e-6);
+        dbg_low.check_reduced_bounds(&[0, 1], &applied_lb, &applied_ub, "common_deduction_low");
+    }
+
+    fn fake_lp_sol(status: LpStatus, obj_value: f64, safe_dual: Option<f64>) -> LpSolution {
+        LpSolution {
+            status,
+            obj_value,
+            safe_dual_bound: safe_dual.map(ExactLpDual),
+            primal: vec![0.5, 0.5],
+            row_duals: Vec::new(),
+            reduced_costs: vec![0.0, 0.0],
+            basis: Basis {
+                basic_vars: Vec::new(),
+                var_status: vec![VarStatus::AtLower; 2],
+                dse_weights: None,
+            },
+            farkas_ray: None,
+            iters: 10,
+            telemetry: LpTelemetry::default(),
+        }
+    }
+
+    #[test]
+    fn interrupted_probe_never_prunes_or_certifies_dual_bound() {
+        let (mip, lp) = make_common_deduction_mip();
+        let node_lb = vec![0.0, 0.0];
+        let node_ub = vec![10.0, 20.0];
+        let primal = vec![3.5, 10.0];
+        let basis = Basis {
+            basic_vars: Vec::new(),
+            var_status: vec![VarStatus::AtLower; 2],
+            dse_weights: None,
+        };
+        let conflicts = ConflictPool::new(2);
+        let ctx = SoundBranchCtx {
+            base: BranchCtx {
+                reduced: &mip,
+                node_lb: &node_lb,
+                node_ub: &node_ub,
+                primal: &primal,
+                basis: &basis,
+                int_vars: &[0, 1],
+                conflicts: &conflicts,
+                parent_min_obj: -12.0,
+                inc_min_obj: Some(-10.0),
+                enable_strong_branching: true,
+                depth: 1,
+                seed: 42,
+                threads: 1,
+                budget: Budget::deterministic(None, None),
+            },
+            lp: &lp,
+            obj_is_integral: true,
+        };
+
+        let iter_lim = fake_lp_sol(LpStatus::IterationLimit, -5.0, Some(-5.0));
+        let time_lim = fake_lp_sol(LpStatus::TimeLimit, -5.0, Some(-5.0));
+        let num_err = fake_lp_sol(LpStatus::NumericalError, -5.0, Some(-5.0));
+        let opt_below = fake_lp_sol(LpStatus::Optimal, -11.0, Some(-11.0));
+        let opt_cutoff = fake_lp_sol(LpStatus::Optimal, -9.0, Some(-9.0));
+
+        assert!(!is_probe_pruned(
+            &iter_lim,
+            Some(-10.0),
+            ObjSense::Minimize,
+            true
+        ));
+        assert!(!is_probe_pruned(
+            &time_lim,
+            Some(-10.0),
+            ObjSense::Minimize,
+            true
+        ));
+        assert!(!is_probe_pruned(
+            &num_err,
+            Some(-10.0),
+            ObjSense::Minimize,
+            true
+        ));
+        assert!(certified_child_min_dual(&iter_lim, ObjSense::Minimize, true).is_none());
+        assert!(certified_child_min_dual(&time_lim, ObjSense::Minimize, true).is_none());
+        assert!(certified_child_min_dual(&num_err, ObjSense::Minimize, true).is_none());
+
+        assert!(is_probe_pruned(
+            &opt_cutoff,
+            Some(-10.0),
+            ObjSense::Minimize,
+            true
+        ));
+        assert!(!is_probe_pruned(
+            &opt_below,
+            Some(-10.0),
+            ObjSense::Minimize,
+            true
+        ));
+        assert_eq!(
+            certified_child_min_dual(&opt_below, ObjSense::Minimize, true),
+            Some(-11.0)
+        );
+
+        let mut pc = Pseudocosts::new(2);
+        let mut pc_var = PseudocostVariance::new(2);
+        let mut extra = Vec::new();
+        let eval = score_sb_pair(
+            &ctx,
+            &mut pc,
+            &mut pc_var,
+            (0, 0.5),
+            (true, Some(&iter_lim)),
+            (true, Some(&opt_below)),
+            &mut extra,
+        );
+        assert!(
+            matches!(eval, SbEval::Scored(_, None, Some(d)) if (d - (-11.0)).abs() < 1e-9),
+            "IterationLimit probe must never prune or certify dual; Optimal child must certify -11.0"
+        );
+    }
+
+    #[test]
+    fn variance_aware_pseudocost_extends_reliability_only_for_high_variance_vars() {
+        let mut pc = Pseudocosts::new(2);
+        let mut pv = PseudocostVariance::new(2);
+
+        let high_var_gains = [0.1, 100.0, 0.1, 100.0, 0.1, 100.0];
+        for (i, &hv) in high_var_gains.iter().enumerate() {
+            pc.record(0, BranchDir::Down, 10.0, 0.5);
+            pv.record(0, BranchDir::Down, 10.0, 0.5);
+            pc.record(0, BranchDir::Up, 10.0, 0.5);
+            pv.record(0, BranchDir::Up, 10.0, 0.5);
+
+            pc.record(1, BranchDir::Down, hv, 0.5);
+            pv.record(1, BranchDir::Down, hv, 0.5);
+            pc.record(1, BranchDir::Up, hv, 0.5);
+            pv.record(1, BranchDir::Up, hv, 0.5);
+
+            let cnt = (i + 1) as u32;
+            if cnt == STRONG_BRANCH_RELIABLE_CNT {
+                assert!(!pv.is_unreliable(&pc, 0));
+                assert!(pv.is_unreliable(&pc, 1));
+            }
+            if cnt == STRONG_BRANCH_RELIABLE_CNT + VARIANCE_EXTRA_REL_CNT {
+                assert!(!pv.is_unreliable(&pc, 1));
             }
         }
     }
-    best_sb.map(|(j, _)| BranchChoice::Branch(j))
 }
