@@ -18,6 +18,7 @@ use crate::search::types::{
 };
 use crate::search::{BOUND_TOL, MAX_PLUNGE_DEPTH, TreeEnv, TreeState};
 use crate::stats::SolveStatus;
+use crate::toggles::Component;
 use std::sync::Arc;
 
 /// Maximum number of mid-tree deterministic restarts per B&B solve.
@@ -225,7 +226,7 @@ pub(super) enum RestartExec {
 
 /// Checks deterministic restart triggers and executes a sound mid-tree restart if warranted.
 pub(super) fn maybe_run_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> RestartExec {
-    if !can_safely_restart(st) {
+    if !env.config.toggles.is_enabled(Component::Restarts) || !can_safely_restart(st) {
         return RestartExec::NoRestart;
     }
     let cur_unfixed = count_unfixed_ints(&st.int_vars, &st.root_lb, &st.root_ub);
@@ -311,7 +312,9 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
     }
 
     // Safely deactivate aged root cuts from st.lp while keeping them in GlobalCutPool!
-    if st.global_cut_pool.aged_active_count() > 0 {
+    if env.config.toggles.is_enabled(Component::GlobalCutPool)
+        && st.global_cut_pool.aged_active_count() > 0
+    {
         let removed = st.global_cut_pool.deactivate_aged_from_lp(&mut st.lp);
         if removed > 0 {
             st.metrics

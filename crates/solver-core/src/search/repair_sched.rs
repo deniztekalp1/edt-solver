@@ -208,7 +208,7 @@ pub(in crate::search) fn run_root_repair_and_crossover(
         st.elite_pool.try_insert(env.orig_problem, sol);
     }
     let rem = env.budget.remaining_secs();
-    if st.inc.min_obj.is_none() && rem > 0.15 && env.config.toggles.is_enabled(Component::Diving) {
+    if st.inc.min_obj.is_none() && rem > 0.15 && env.config.toggles.is_enabled(Component::Repair) {
         let (mut sub_lp, t0) = (LpTelemetry::default(), Timer::start());
         let ctx = ElasticRepairCtx {
             orig_problem: env.orig_problem,
@@ -300,6 +300,7 @@ fn run_root_elite_crossover(
 ) {
     if !env.config.allow_submip
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
+        || !env.config.toggles.is_enabled(Component::Repair)
         || env.budget.remaining_secs() <= 0.20
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
@@ -367,7 +368,7 @@ pub(in crate::search) fn run_node_repair_and_crossover(
         return false;
     }
     if st.inc.min_obj.is_none()
-        && env.config.toggles.is_enabled(Component::Diving)
+        && env.config.toggles.is_enabled(Component::Repair)
         && st
             .repair_sched
             .repair_ready(st.metrics.lp_iters, st.nodes_processed, &st.heur)
@@ -376,6 +377,7 @@ pub(in crate::search) fn run_node_repair_and_crossover(
     }
     env.config.allow_submip
         && env.config.toggles.is_enabled(Component::RinsSubmip)
+        && env.config.toggles.is_enabled(Component::Repair)
         && st.elite_pool.len() >= 2
         && exec_node_crossover(env, st, node_id, safe_min_dual, lp_sol)
 }

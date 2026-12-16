@@ -149,8 +149,16 @@ impl RootCutPrecomp {
             })
             .collect();
         let obj_norm = lp.obj.iter().map(|c| c * c).sum::<f64>().sqrt();
-        let clique_graph = CliqueGraph::build(lp, &is_int, orig_num_rows);
-        let implied_bounds = ImpliedBoundTable::build(lp, &is_int, orig_num_rows);
+        let clique_graph = if toggles.is_enabled(Component::CliqueCuts) {
+            CliqueGraph::build(lp, &is_int, orig_num_rows)
+        } else {
+            CliqueGraph::default()
+        };
+        let implied_bounds = if toggles.is_enabled(Component::ImpliedBoundCuts) {
+            ImpliedBoundTable::build(lp, &is_int, orig_num_rows)
+        } else {
+            ImpliedBoundTable::default()
+        };
         let mixing_flow = if toggles.is_enabled(Component::MixingFlowCuts) {
             MixingFlowStruct::build(lp, &is_int, orig_num_rows)
         } else {
@@ -383,20 +391,6 @@ fn verify_cuts_paranoia(env: &CutEnv<'_>, cuts: &[Cut], label: &str) {
     }
 }
 
-fn any_cut_family_enabled(toggles: &SolverToggles) -> bool {
-    [
-        Component::Cmir,
-        Component::FlowCover,
-        Component::KnapsackCover,
-        Component::ZeroHalf,
-        Component::Gmi,
-        Component::MixingFlowCuts,
-        Component::DisjunctiveCuts,
-    ]
-    .iter()
-    .any(|&c| toggles.is_enabled(c))
-}
-
 fn separate_cut_pool(
     env: &CutEnv<'_>,
     pre: &RootCutPrecomp,
@@ -418,7 +412,6 @@ fn separate_cut_pool(
     };
     let mut pool = Vec::new();
     let toggles = &env.cut_cfg.toggles;
-    let any_cut_enabled = any_cut_family_enabled(toggles);
 
     let mut run_family = |pool: &mut Vec<Cut>,
                           enabled: bool,
@@ -462,8 +455,7 @@ fn separate_cut_pool(
     let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
     run_family(
         &mut pool,
-        any_cut_enabled
-            && toggles.is_enabled(Component::Cliques)
+        toggles.is_enabled(Component::CliqueCuts)
             && !clique_cap_reached(pre.orig_num_rows, active_cuts),
         "clique",
         "root_cut_clique",
@@ -471,7 +463,7 @@ fn separate_cut_pool(
     );
     run_family(
         &mut pool,
-        any_cut_enabled,
+        toggles.is_enabled(Component::ImpliedBoundCuts),
         "implied_bound",
         "root_cut_implied_bound",
         &mut |p| separate_implied_bound_cuts(&ctx, &pre.implied_bounds, p),

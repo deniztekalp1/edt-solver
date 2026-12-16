@@ -3,6 +3,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Full inner verification loop (required before finishing any task)
 verify: fmt-check lint ratchet-check test test-paranoia test-bench tier0-check
 
+# Fast inner verification loop using dev-opt build (no LTO, fast incremental compile)
+verify-fast: fmt-check lint ratchet-check test test-paranoia test-bench tier0-fast
+
 fmt:
     cargo fmt --all
 
@@ -27,6 +30,9 @@ test-bench:
 build-release:
     cargo build --release --bin solver
 
+build-dev-opt:
+    cargo build --profile dev-opt --bin solver
+
 # Download and compile official MIPLIB 2017 C++ solchecker
 build-solchecker:
     python3 benchmarks/bench.py build-solchecker
@@ -41,6 +47,10 @@ fetch-tier2:
 # Inner loop: fast soundness + repeatability check on Tier 0 fixtures + random MILP fuzzing
 tier0-check: build-release
     python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
+
+# Fast inner loop using dev-opt binary (no release LTO)
+tier0-fast: build-dev-opt
+    SOLVER_BIN="{{justfile_directory()}}/target/dev-opt/solver" python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
 
 # Full Tier 0 comparison across all 4 solvers
 bench-tier0: build-release

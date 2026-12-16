@@ -181,6 +181,21 @@ impl RoundTrack {
             || self.last_impl_sig.is_some_and(|s| s != clique_sig(st))
             || self.last_clique_sig.is_some_and(|s| s != clique_sig(st))
     }
+
+    pub(super) fn should_rerun_clique_sig(
+        &self,
+        last: Option<(usize, usize, usize, usize)>,
+        st: &PresolveState<'_>,
+        force_flush: bool,
+    ) -> bool {
+        should_rerun_heavy4(
+            last,
+            clique_sig(st),
+            self.nnz.cur_nnz,
+            self.scale,
+            force_flush,
+        )
+    }
 }
 
 #[inline]

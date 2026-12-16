@@ -19,7 +19,7 @@ use crate::search::submip::{
 };
 use crate::search::{BOUND_TOL, FEAS_TOL};
 use crate::stats::LpTelemetry;
-use crate::toggles::SolverToggles;
+use crate::toggles::{Component, SolverToggles};
 
 const REPAIR_MAX_VARS: usize = 60_000;
 const REPAIR_MAX_NNZ: usize = 250_000;
@@ -588,7 +588,8 @@ pub(super) fn try_elastic_feasibility_repair(
     lp_tel: &mut LpTelemetry,
 ) -> Option<(f64, Vec<f64>)> {
     let n = ctx.reduced.num_vars();
-    if n == 0
+    if !ctx.toggles.is_enabled(Component::Repair)
+        || n == 0
         || n > REPAIR_MAX_VARS
         || ctx.reduced.num_nnz() > REPAIR_MAX_NNZ
         || ctx.budget.remaining_secs() <= 0.02

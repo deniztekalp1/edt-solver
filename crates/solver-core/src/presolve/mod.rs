@@ -49,8 +49,7 @@ use crate::presolve::{
     row_enum::run_small_row_enumeration,
     schedule::{
         RoundTrack, clique_sig, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
-        run_timed_pass, should_rerun_heavy3, should_rerun_heavy4, state_sig, timed_bool,
-        timed_pass,
+        run_timed_pass, should_rerun_heavy3, state_sig, timed_bool, timed_pass,
     },
     singleton_ineq::{eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols},
     sparsify::{run_implied_int_and_gcd, run_sparsify},
@@ -417,7 +416,7 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    if toggles.is_enabled(Component::Gf2) && !budget.is_time_exceeded() {
+    if toggles.is_enabled(Component::IntegerDiv) && !budget.is_time_exceeded() {
         let r = run_integer_div_deep_pass(st, budget, track, sf);
         if r != PassResult::Unchanged {
             return r;
@@ -466,11 +465,9 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    if toggles.is_enabled(Component::Cliques) {
-        let r = run_impl_and_clique_passes(st, budget, track, force_flush);
-        if r != PassResult::Unchanged {
-            return r;
-        }
+    let r = run_impl_and_clique_passes(st, budget, toggles, track, force_flush);
+    if r != PassResult::Unchanged {
+        return r;
     }
     if toggles.is_enabled(Component::RowEnum) && !budget.is_time_exceeded() {
         let r = gated_pass(
@@ -519,16 +516,13 @@ fn run_integer_div_deep_pass(
 fn run_impl_and_clique_passes(
     st: &mut PresolveState<'_>,
     budget: Budget,
+    toggles: &SolverToggles,
     track: &mut RoundTrack,
     force_flush: bool,
 ) -> PassResult {
-    if should_rerun_heavy4(
-        track.last_impl_sig,
-        clique_sig(st),
-        track.nnz.cur_nnz,
-        track.scale,
-        force_flush,
-    ) && !budget.is_time_exceeded()
+    if toggles.is_enabled(Component::Implications)
+        && track.should_rerun_clique_sig(track.last_impl_sig, st, force_flush)
+        && !budget.is_time_exceeded()
     {
         let r = timed_pass(st, "implications", &mut track.nnz, |s| {
             run_implication_presolve(s, budget)
@@ -538,21 +532,21 @@ fn run_impl_and_clique_passes(
             return r;
         }
     }
-    if should_rerun_heavy4(
-        track.last_clique_sig,
-        clique_sig(st),
-        track.nnz.cur_nnz,
-        track.scale,
-        force_flush,
-    ) && !budget.is_time_exceeded()
+    let do_cliques = toggles.is_enabled(Component::Cliques);
+    let do_exact_one = toggles.is_enabled(Component::ExactOne);
+    if (do_cliques || do_exact_one)
+        && track.should_rerun_clique_sig(track.last_clique_sig, st, force_flush)
+        && !budget.is_time_exceeded()
     {
-        let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
-            run_clique_presolve(s, budget)
-        });
-        if r != PassResult::Unchanged {
-            return r;
+        if do_cliques {
+            let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
+                run_clique_presolve(s, budget)
+            });
+            if r != PassResult::Unchanged {
+                return r;
+            }
         }
-        if !budget.is_time_exceeded() {
+        if do_exact_one && !budget.is_time_exceeded() {
             let r2 = timed_pass(st, "exact_one", &mut track.nnz, |s| {
                 run_exact_one_presolve(s, budget)
             });
@@ -809,6 +803,7 @@ mod tests {
 
         let mut no_cliques = SolverToggles::default();
         no_cliques.disable(Component::Cliques);
+        no_cliques.disable(Component::Implications);
         let out_probe =
             presolve_mip_with_options(&prob, Some(&dbg), Budget::unbounded(), &no_cliques);
         assert_eq!(out_probe.status, PresolveStatus::Solved);

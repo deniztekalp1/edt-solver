@@ -1,12 +1,15 @@
 //! Top-level MILP solver orchestrator connecting presolve, LP relaxation, cuts, and B&B search.
 
+#[path = "solve_metrics.rs"]
+mod metrics;
+
 use crate::budget::{Budget, Timer};
 use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
 use crate::gpu::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
-use crate::problem::{MipProblem, RowSense};
+use crate::problem::MipProblem;
 use crate::reformulate::components::{ComponentSolveEnv, solve_decomposed_components};
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
@@ -16,15 +19,17 @@ use crate::reformulate::{
 };
 use crate::search::heuristics::verify_original_solution;
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
-use crate::stats::{
-    MatrixDimensions, PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent,
-    compute_primal_dual_integral,
+use crate::solve::metrics::{
+    FinishMetrics, build_pre_telemetry, build_search_finish_metrics, count_active_rows_nnz,
+    finish_output, merge_reform_trace_and_metrics,
 };
+use crate::stats::{SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
 use crate::types::VerifiedOutcome;
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SolveConfig {
     pub time_limit_s: f64,
     pub threads: usize,
@@ -39,6 +44,8 @@ pub struct SolveConfig {
     pub verbose: bool,
     /// When `true`, runs a deterministic pre-search batched GPU primal epoch after presolve.
     pub enable_gpu: bool,
+    /// When `true`, stops immediately after Stage 1 presolve and Stage 1.5 pattern detection.
+    pub presolve_only: bool,
     /// Optional per-component disable toggles for controlled ablations.
     pub toggles: SolverToggles,
 }
@@ -55,6 +62,7 @@ impl Default for SolveConfig {
             debug_solution: None,
             verbose: false,
             enable_gpu: false,
+            presolve_only: false,
             toggles: SolverToggles::default(),
         }
     }
@@ -73,30 +81,6 @@ pub struct SolveOutput {
     pub stats: SolveStats,
     pub solution: Option<Solution>,
     pub trace: Vec<TraceEvent>,
-}
-
-struct FinishMetrics {
-    nodes: u64,
-    lp_iters: u64,
-    cuts_applied: u64,
-    phases: PhaseTimings,
-    telemetry: SubsystemTelemetry,
-}
-
-impl FinishMetrics {
-    fn presolve_only(presolve_s: f64, heuristics_s: f64, telemetry: SubsystemTelemetry) -> Self {
-        Self {
-            nodes: 0,
-            lp_iters: 0,
-            cuts_applied: 0,
-            phases: PhaseTimings {
-                presolve_s,
-                heuristics_s,
-                ..PhaseTimings::default()
-            },
-            telemetry,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -161,6 +145,9 @@ fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags
         presolve_s,
         pre_telemetry: &pre_telemetry,
     };
+    if config.presolve_only {
+        return finish_presolve_only(&ctx, flags.allow_pattern, trace);
+    }
     if flags.allow_pattern
         && config.toggles.is_enabled(Component::PatternReformulation)
         && let Some(output) = try_stage_reformulation(&ctx, &mut trace)
@@ -219,7 +206,10 @@ fn run_search_stage(ctx: &ReformCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOut
         run_root_cut_loop(&env, lp, basis, primal, lp_iters, telemetry)
     };
 
-    let scaled = ScaledSearchModels::try_build(ctx.problem, &ctx.pre.reduced);
+    let enable_lattice = ctx.config.toggles.is_enabled(Component::Lattice);
+    let scaled = enable_lattice
+        .then(|| ScaledSearchModels::try_build(ctx.problem, &ctx.pre.reduced))
+        .flatten();
     let (sp_orig, sp_reduced) = scaled
         .as_ref()
         .map_or((ctx.problem, &ctx.pre.reduced), |sc| {
@@ -248,6 +238,7 @@ fn run_search_stage(ctx: &ReformCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOut
         &mut out,
         fallback_dual,
         ctx.config.debug_solution.as_ref(),
+        enable_lattice,
     );
     let outcome = apply_gpu_post_search(
         ctx.problem,
@@ -308,29 +299,81 @@ fn try_stage_components(ctx: &ReformCtx<'_>, trace: &mut Vec<TraceEvent>) -> Opt
     Some(ctx.finish(comp_res.outcome, metrics, out_trace))
 }
 
+fn finish_pattern_infeasible(
+    ctx: &ReformCtx<'_>,
+    presolve_s: f64,
+    trace: Vec<TraceEvent>,
+) -> SolveOutput {
+    #[cfg(feature = "paranoia")]
+    assert!(
+        ctx.config.debug_solution.is_none(),
+        "PARANOIA: pattern reformulation declared problem infeasible while debug_solution exists"
+    );
+    let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, ctx.pre_telemetry.clone());
+    let outcome = VerifiedOutcome::new(
+        ctx.problem.obj_sense,
+        SolveStatus::Infeasible,
+        None,
+        None,
+        None,
+    );
+    ctx.finish(outcome, zero_metrics, trace)
+}
+
+fn finish_presolve_only(
+    ctx: &ReformCtx<'_>,
+    allow_pattern: bool,
+    trace: Vec<TraceEvent>,
+) -> SolveOutput {
+    let (mut telemetry, mut presolve_s) = (ctx.pre_telemetry.clone(), ctx.presolve_s);
+    if allow_pattern
+        && ctx
+            .config
+            .toggles
+            .is_enabled(Component::PatternReformulation)
+    {
+        let pat_timer = Timer::start();
+        let pat =
+            try_pattern_reformulation_with_budget(&ctx.pre.reduced, ctx.budget.sub_budget(0.25));
+        presolve_s += pat_timer.elapsed_s();
+        match pat {
+            PatternReformulation::Unchanged => {}
+            PatternReformulation::Infeasible => {
+                return finish_pattern_infeasible(ctx, presolve_s, trace);
+            }
+            PatternReformulation::Reformulated(ref_mip) => {
+                let (rows, nnz) = count_active_rows_nnz(&ref_mip.model);
+                telemetry.matrix.presolved_rows = rows;
+                telemetry.matrix.presolved_cols = ref_mip.model.num_vars();
+                telemetry.matrix.presolved_nnz = nnz;
+            }
+        }
+    }
+    let status = if ctx.budget.is_time_exceeded() {
+        SolveStatus::TimeLimit
+    } else {
+        SolveStatus::NodeLimit
+    };
+    let dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
+    let outcome = VerifiedOutcome::new(ctx.problem.obj_sense, status, None, dual, None);
+    ctx.finish(
+        outcome,
+        FinishMetrics::presolve_only(presolve_s, 0.0, telemetry),
+        trace,
+    )
+}
+
 fn try_stage_reformulation(
     ctx: &ReformCtx<'_>,
     trace: &mut Vec<TraceEvent>,
 ) -> Option<SolveOutput> {
     match try_pattern_reformulation_with_budget(&ctx.pre.reduced, ctx.budget.sub_budget(0.25)) {
         PatternReformulation::Unchanged => None,
-        PatternReformulation::Infeasible => {
-            #[cfg(feature = "paranoia")]
-            assert!(
-                ctx.config.debug_solution.is_none(),
-                "PARANOIA: pattern reformulation declared problem infeasible while debug_solution exists"
-            );
-            let zero_metrics =
-                FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone());
-            let outcome = VerifiedOutcome::new(
-                ctx.problem.obj_sense,
-                SolveStatus::Infeasible,
-                None,
-                None,
-                None,
-            );
-            Some(ctx.finish(outcome, zero_metrics, std::mem::take(trace)))
-        }
+        PatternReformulation::Infeasible => Some(finish_pattern_infeasible(
+            ctx,
+            ctx.presolve_s,
+            std::mem::take(trace),
+        )),
         PatternReformulation::Reformulated(ref_mip) => Some(solve_via_reformulation(
             ctx,
             &ref_mip,
@@ -398,7 +441,8 @@ fn solve_via_reformulation(
     };
 
     let metrics = merge_reform_trace_and_metrics(
-        ctx,
+        ctx.presolve_s,
+        ctx.pre_telemetry,
         sub_out,
         pre_elapsed_s,
         verified_sol.is_some(),
@@ -412,118 +456,6 @@ fn solve_via_reformulation(
         verified_sol,
     );
     ctx.finish(outcome, metrics, trace)
-}
-
-fn merge_reform_trace_and_metrics(
-    ctx: &ReformCtx<'_>,
-    sub_out: SolveOutput,
-    pre_elapsed_s: f64,
-    has_verified_sol: bool,
-    trace: &mut Vec<TraceEvent>,
-) -> FinishMetrics {
-    for ev in sub_out.trace {
-        match ev {
-            TraceEvent::RootBound {
-                dual_bound,
-                elapsed_s,
-            } => trace.push(TraceEvent::RootBound {
-                dual_bound,
-                elapsed_s: pre_elapsed_s + elapsed_s,
-            }),
-            TraceEvent::Incumbent {
-                node,
-                primal_bound,
-                elapsed_s,
-            } if has_verified_sol => trace.push(TraceEvent::Incumbent {
-                node,
-                primal_bound,
-                elapsed_s: pre_elapsed_s + elapsed_s,
-            }),
-            TraceEvent::Start { .. } | TraceEvent::Finish { .. } | TraceEvent::Incumbent { .. } => {
-            }
-        }
-    }
-
-    let mut telemetry = sub_out.stats.telemetry;
-    telemetry.matrix.orig_rows = ctx.pre_telemetry.matrix.orig_rows;
-    telemetry.matrix.orig_cols = ctx.pre_telemetry.matrix.orig_cols;
-    telemetry.matrix.orig_nnz = ctx.pre_telemetry.matrix.orig_nnz;
-    telemetry.presolve_fixed_vars += ctx.pre_telemetry.presolve_fixed_vars;
-    telemetry.presolve_removed_rows += ctx.pre_telemetry.presolve_removed_rows;
-    telemetry.presolve_substitutions += ctx.pre_telemetry.presolve_substitutions;
-
-    FinishMetrics {
-        nodes: sub_out.stats.nodes,
-        lp_iters: sub_out.stats.lp_iters,
-        cuts_applied: sub_out.stats.cuts_applied,
-        phases: PhaseTimings {
-            parse_s: 0.0,
-            presolve_s: ctx.presolve_s + sub_out.stats.phases.presolve_s,
-            root_lp_s: sub_out.stats.phases.root_lp_s,
-            cuts_s: sub_out.stats.phases.cuts_s,
-            heuristics_s: sub_out.stats.phases.heuristics_s,
-            search_s: sub_out.stats.phases.search_s,
-        },
-        telemetry,
-    }
-}
-
-fn build_pre_telemetry(
-    problem: &MipProblem,
-    pre: &crate::presolve::PresolveOutput,
-) -> SubsystemTelemetry {
-    let (orig_rows, orig_nnz) = count_active_rows_nnz(problem);
-    let (presolved_rows, presolved_nnz) = count_active_rows_nnz(&pre.reduced);
-    SubsystemTelemetry {
-        matrix: MatrixDimensions {
-            orig_rows,
-            orig_cols: problem.num_vars(),
-            orig_nnz,
-            presolved_rows,
-            presolved_cols: pre.reduced.num_vars(),
-            presolved_nnz,
-        },
-        presolve_fixed_vars: pre.stats.vars_fixed as u64,
-        presolve_removed_rows: pre.stats.rows_removed as u64,
-        presolve_substitutions: pre.stats.vars_substituted as u64,
-        presolve_passes: pre.stats.passes.clone(),
-        ..SubsystemTelemetry::default()
-    }
-}
-
-fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {
-    problem
-        .rows
-        .iter()
-        .filter(|r| r.sense != RowSense::Free)
-        .fold((0, 0), |(rows, nnz), r| (rows + 1, nnz + r.cols.len()))
-}
-
-fn build_search_finish_metrics(
-    out: &crate::search::SearchOutput,
-    presolve_s: f64,
-    pre_telemetry: &SubsystemTelemetry,
-) -> FinishMetrics {
-    let mut telemetry = out.telemetry.clone();
-    telemetry.matrix = pre_telemetry.matrix.clone();
-    telemetry.presolve_fixed_vars = pre_telemetry.presolve_fixed_vars;
-    telemetry.presolve_removed_rows = pre_telemetry.presolve_removed_rows;
-    telemetry.presolve_substitutions = pre_telemetry.presolve_substitutions;
-    telemetry.presolve_passes = pre_telemetry.presolve_passes.clone();
-    FinishMetrics {
-        nodes: out.nodes,
-        lp_iters: out.lp_iters,
-        cuts_applied: out.cuts_applied,
-        phases: PhaseTimings {
-            parse_s: 0.0,
-            presolve_s,
-            root_lp_s: out.root_lp_s,
-            cuts_s: out.cuts_s,
-            heuristics_s: out.heuristics_s,
-            search_s: out.search_s,
-        },
-        telemetry,
-    }
 }
 
 fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, CutConfig) {
@@ -572,78 +504,84 @@ fn resolve_presolve_outcome(
                 primal_bound: obj,
                 elapsed_s: solve_timer.elapsed_s(),
             });
+            let sol = Some(Solution {
+                obj_value: obj,
+                values: vals.clone(),
+            });
             VerifiedOutcome::new(
                 problem.obj_sense,
                 SolveStatus::Optimal,
                 Some(obj),
                 Some(obj),
-                Some(Solution {
-                    obj_value: obj,
-                    values: vals.clone(),
-                }),
+                sol,
             )
         }),
         PresolveStatus::Reduced => budget.is_time_exceeded().then(|| {
-            VerifiedOutcome::new(
-                problem.obj_sense,
-                SolveStatus::TimeLimit,
-                None,
-                compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub),
-                None,
-            )
+            let dual = compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub);
+            VerifiedOutcome::new(problem.obj_sense, SolveStatus::TimeLimit, None, dual, None)
         }),
     }
 }
 
-fn finish_output(
-    problem: &MipProblem,
-    config: &SolveConfig,
-    outcome: VerifiedOutcome,
-    metrics: FinishMetrics,
-    timer: Timer,
-    mut trace: Vec<TraceEvent>,
-) -> SolveOutput {
-    let elapsed = timer.elapsed_s();
-    let status = outcome.status();
-    let primal_bound = outcome.primal_bound();
-    let dual_bound = outcome.dual_bound();
-    let solution = outcome.into_solution();
-    let gap_pct = match (primal_bound, dual_bound) {
-        (Some(p), Some(d)) => {
-            let denom = p.abs().max(d.abs()).max(1e-10);
-            Some(((p - d).abs() / denom) * 100.0)
-        }
-        _ => None,
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColIdx;
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
 
-    trace.push(TraceEvent::Finish {
-        status,
-        primal_bound,
-        dual_bound,
-        elapsed_s: elapsed,
-    });
-    let primal_dual_integral = compute_primal_dual_integral(&trace);
-
-    SolveOutput {
-        stats: SolveStats {
-            solver: "solver".to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            instance: problem.name.clone(),
-            status,
-            primal_bound,
-            dual_bound,
-            gap_pct,
-            primal_dual_integral,
-            nodes: metrics.nodes,
-            lp_iters: metrics.lp_iters,
-            cuts_applied: metrics.cuts_applied,
-            wall_time_s: elapsed,
-            seed: config.seed,
-            threads: config.threads,
-            phases: metrics.phases,
-            telemetry: metrics.telemetry,
-        },
-        solution,
-        trace,
+    #[test]
+    fn presolve_only_mode_stops_before_search_with_populated_telemetry() {
+        let vars: Vec<Variable> = (0..6)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -(f64::from(j) + 1.0),
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "cap".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 5.0,
+                cols: (0..6).map(ColIdx).collect(),
+                vals: vec![2.0; 6],
+            },
+            ConstraintRow {
+                name: "pair".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "presolve_only_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                presolve_only: true,
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::NodeLimit);
+        assert_eq!(out.stats.nodes, 0);
+        assert_eq!(out.stats.lp_iters, 0);
+        assert_eq!(out.stats.telemetry.matrix.orig_rows, 2);
+        assert_eq!(out.stats.telemetry.matrix.orig_cols, 6);
+        assert!(out.stats.telemetry.matrix.presolved_cols <= 6);
+        assert!(
+            !out.stats.telemetry.presolve_passes.is_empty(),
+            "presolve_passes telemetry should be populated"
+        );
     }
 }

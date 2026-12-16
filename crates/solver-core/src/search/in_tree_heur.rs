@@ -347,8 +347,8 @@ fn run_post_incumbent_swap_polish(
     let before = st.metrics.lp_iters;
     let seed = env.config.seed.wrapping_add(613 + st.nodes_processed * 17);
     let imp_swap = run_timed_heuristic(
-        Component::Polish1Opt,
-        env.config.toggles.is_enabled(Component::Polish1Opt),
+        Component::Polish2Opt,
+        env.config.toggles.is_enabled(Component::Polish2Opt),
         &mut st.metrics,
         |iters| {
             let sctx = SwapPolishCtx {
@@ -468,7 +468,7 @@ fn exec_local_branching_call(
     let imp_lb = run_node_submip(
         env,
         st,
-        Component::RinsSubmip,
+        Component::LocalBranching,
         n,
         (false, max_nodes, cap_s, seed),
         |req, iters, tel| {
