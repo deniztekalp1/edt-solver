@@ -1352,7 +1352,10 @@ class TestGateFunnelAndStratification(unittest.TestCase):
         self.assertEqual(p1["order_240"], p2["order_240"])
         self.assertEqual(len(p1["order_240"]), 240)
         self.assertEqual(len(set(p1["order_240"])), 240)
-        self.assertEqual(p1["stage1_48"], p1["order_240"][:48])
+        lp_stuck_set = set(p1["lp_stuck_56"])
+        expected_s1 = [x for x in p1["order_240"] if x not in lp_stuck_set][:48]
+        self.assertEqual(p1["stage1_48"], expected_s1)
+        self.assertTrue(all(x not in lp_stuck_set for x in p1["stage1_48"]))
         self.assertEqual(len(p1["anchor_60"]), 60)
         # Anchor-60 must contain all 15 fast_solvable + all 20 rival_solvable + 25 hard/root_stuck
         self.assertEqual(p1["anchor_summary"]["fast_solvable"], 15)
