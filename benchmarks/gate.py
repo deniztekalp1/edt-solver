@@ -361,7 +361,11 @@ def build_stratified_order(
         emitted_fam[pfam] += 1
         last_fam_pos[pfam] = len(order) - 1
 
-    stage1_48 = order[: min(48, len(order))]
+    # Stage 1 deterministic fixed-work panel excludes giant root-LP-stuck models (which are
+    # covered by Stage 0 `lp56` and Stage 2 timed batches) so fixed-iteration sweeps stay fast
+    # and never hit process watchdogs on multi-million-row bases.
+    non_lp_stuck = [x for x in order if x not in lp_stuck_all]
+    stage1_48 = non_lp_stuck[: min(48, len(non_lp_stuck))]
 
     # Anchor-60: up to 15 fast_solvable + up to 20 rival_solvable + remaining up to 60 from
     # stratified root_lp_stuck / hard_tree (preserving primal-hard + dual-hard balance & family spread).
@@ -1583,7 +1587,7 @@ def run_stage1_instances(
     mps_map = resolve_mps_paths(names, jobs=jobs)
     mps_list = [mps_map[n] for n in names if n in mps_map]
     results: list[bench.RunResult] = []
-    wdog = max(time_limit * 10.0, 30.0)
+    wdog = max(time_limit * 20.0, 60.0)
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = [
             pool.submit(
@@ -1647,8 +1651,10 @@ def print_stage1_summary(report: dict) -> None:
 
 def run_stage1(args: argparse.Namespace) -> int:
     order_data = load_stratified_order(args.order_json)
+    lp_stuck = set(order_data.get("lp_stuck_56", []))
+    non_lp_stuck = [x for x in order_data["order_240"] if x not in lp_stuck]
     names = (
-        order_data["order_240"][: args.n]
+        non_lp_stuck[: args.n]
         if args.n is not None
         else list(order_data["stage1_48"])
     )
@@ -2170,7 +2176,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_s1 = sub.add_parser("stage1", help="Noise-free deterministic fixed-work gate on stage1_48.")
     p_s1.add_argument("--n", type=int, default=None)
-    p_s1.add_argument("--lp-iteration-limit", type=int, default=25000)
+    p_s1.add_argument("--lp-iteration-limit", type=int, default=15000)
     p_s1.add_argument("--time-limit", type=float, default=3.0)
     p_s1.add_argument("--save-baseline", action="store_true")
     _add_common_runner_args(p_s1, default_bin=DEV_OPT_BIN, default_jobs=4)
