@@ -151,6 +151,7 @@ impl DualSimplexSolver {
             self.cost_dirty = false;
         }
         self.basic_vars.copy_from_slice(&snapshot.basic_vars);
+        self.sync_basic_bounds();
         self.var_status.copy_from_slice(&snapshot.var_status);
         self.x_basic.copy_from_slice(&snapshot.x_basic);
         self.dual_y.copy_from_slice(&snapshot.dual_y);
@@ -321,6 +322,7 @@ impl DualSimplexSolver {
         {
             self.solve_telemetry.warm_starts = 1;
             self.basic_vars.copy_from_slice(&snap.basic_vars);
+            self.sync_basic_bounds();
             self.var_status.copy_from_slice(&snap.var_status);
             self.dual_y.copy_from_slice(&snap.dual_y);
             self.reduced_costs.copy_from_slice(&snap.reduced_costs);
@@ -340,6 +342,7 @@ impl DualSimplexSolver {
 
         if can_reuse {
             self.solve_telemetry.warm_starts = 1;
+            self.sync_basic_bounds();
             self.var_status.copy_from_slice(&parent_basis.var_status);
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
@@ -592,16 +595,8 @@ fn restore_factor_from(dst: &mut BasisFactor, src: &BasisFactor) {
     }
 
     dst.u_diag.clone_from(&src.u_diag);
-    if dst.u_cols.len() != src.u_cols.len() {
-        dst.u_cols.resize_with(src.u_cols.len(), Vec::new);
-        dst.u_rows.resize_with(src.u_rows.len(), Vec::new);
-    }
-    for (d_col, s_col) in dst.u_cols.iter_mut().zip(&src.u_cols) {
-        d_col.clone_from(s_col);
-    }
-    for (d_row, s_row) in dst.u_rows.iter_mut().zip(&src.u_rows) {
-        d_row.clone_from(s_row);
-    }
+    dst.u_cols.clone_from(&src.u_cols);
+    dst.u_rows.clone_from(&src.u_rows);
     dst.u_head = src.u_head;
     dst.u_tail = src.u_tail;
     dst.u_next.clone_from(&src.u_next);
@@ -613,6 +608,7 @@ fn restore_factor_from(dst: &mut BasisFactor, src: &BasisFactor) {
     dst.ft_eta_starts.clone_from(&src.ft_eta_starts);
     dst.ft_eta_cols.clone_from(&src.ft_eta_cols);
     dst.ft_eta_vals.clone_from(&src.ft_eta_vals);
+    dst.ft_eta_sigs.clone_from(&src.ft_eta_sigs);
     dst.last_spike.clear();
     restore_adaptive_from(&mut dst.adaptive, &src.adaptive);
 }

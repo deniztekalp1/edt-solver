@@ -50,6 +50,8 @@ pub struct DualSimplexSolver {
 
     // Active basis and primal/dual state.
     pub(super) basic_vars: Vec<usize>,
+    pub(super) basic_lb: Vec<f64>,
+    pub(super) basic_ub: Vec<f64>,
     pub(super) var_status: Vec<VarStatus>,
     pub(super) x_basic: Vec<f64>,
     pub(super) dual_y: Vec<f64>,
@@ -274,6 +276,8 @@ impl DualSimplexSolver {
         let cur_col_lb = model.orig_col_lb().to_vec();
         let cur_col_ub = model.orig_col_ub().to_vec();
         let b = Basis::all_logical(n, m, &lb[..n], &ub[..n], &cost[..n]);
+        let basic_lb: Vec<f64> = b.basic_vars.iter().map(|&v| lb[v]).collect();
+        let basic_ub: Vec<f64> = b.basic_vars.iter().map(|&v| ub[v]).collect();
 
         Self {
             model,
@@ -285,6 +289,8 @@ impl DualSimplexSolver {
             cost,
             max_abs_cost,
             basic_vars: b.basic_vars,
+            basic_lb,
+            basic_ub,
             var_status: b.var_status,
             x_basic: vec![0.0; m],
             dual_y: vec![0.0; m],
@@ -472,6 +478,7 @@ impl DualSimplexSolver {
 
         if can_reuse_factor && let Some(b) = initial_basis {
             self.solve_telemetry.warm_starts = 1;
+            self.sync_basic_bounds();
             self.var_status.copy_from_slice(&b.var_status);
             if let Some(ref w) = b.dse_weights
                 && w.len() == m
@@ -580,6 +587,7 @@ impl DualSimplexSolver {
             self.ub[v] = pu;
         }
 
+        self.sync_basic_bounds();
         self.align_nonbasic_statuses();
         self.recompute_primal();
 
@@ -588,6 +596,7 @@ impl DualSimplexSolver {
         // Restore original bounds regardless of Phase I outcome.
         self.lb = orig_lb;
         self.ub = orig_ub;
+        self.sync_basic_bounds();
 
         match res {
             PhaseResult::IterationLimit | PhaseResult::TimeLimit | PhaseResult::NumericalError => {
@@ -893,20 +902,42 @@ impl DualSimplexSolver {
             // 8. Execute basis exchange: v_p leaves to bound, q enters at position p.
             let v_p = self.basic_vars[p];
             let target_vp = if leaving_sign < 0.0 {
-                self.lb[v_p]
+                self.basic_lb[p]
             } else {
-                self.ub[v_p]
+                self.basic_ub[p]
             };
             let primal_diff = self.x_basic[p] - target_vp;
             let delta_xq = primal_diff / pivot_ftran;
             let xq_old = self.nonbasic_val(q);
+            let inv_piv = 1.0 / pivot_ftran;
+            let p_tol = self.config.primal_tol;
 
-            for (&idx, &val) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+            // Scatter tau once, then fuse x_basic, DSE weight, and infeas_rows updates over alpha_q.
+            for (&i, &v) in self.tau.indices.iter().zip(self.tau.values.iter()) {
+                self.tau_dense[i] = v;
+            }
+            for (&idx, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
                 if idx != p {
-                    self.x_basic[idx] -= val * delta_xq;
+                    let x_new = self.x_basic[idx] - a_i * delta_xq;
+                    self.x_basic[idx] = x_new;
+                    let r = a_i * inv_piv;
+                    self.dse_weights[idx] = (self.dse_weights[idx] - 2.0 * r * self.tau_dense[idx]
+                        + r * r * rho_norm_sq)
+                        .max(1e-4);
+                    if !self.in_infeas[idx]
+                        && (x_new < self.basic_lb[idx] - p_tol
+                            || x_new > self.basic_ub[idx] + p_tol)
+                    {
+                        self.in_infeas[idx] = true;
+                        self.infeas_rows.push(idx);
+                    }
                 }
             }
+            for &i in &self.tau.indices {
+                self.tau_dense[i] = 0.0;
+            }
             self.x_basic[p] = xq_old + delta_xq;
+            self.dse_weights[p] = (rho_norm_sq * inv_piv * inv_piv).max(1e-4);
 
             // Update reduced costs and dual multipliers, shifting tiny Harris-induced wrong-sign steps
             // when perturbed to preserve strict dual monotonicity.
@@ -940,26 +971,10 @@ impl DualSimplexSolver {
             self.reduced_costs[q] = 0.0;
             self.reduced_costs[v_p] = -lambda;
 
-            // Update DSE weights using reusable dense scatter buffer.
-            let inv_piv = 1.0 / pivot_ftran;
-            for (&i, &v) in self.tau.indices.iter().zip(self.tau.values.iter()) {
-                self.tau_dense[i] = v;
-            }
-            for (&i, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
-                if i != p {
-                    let r = a_i * inv_piv;
-                    self.dse_weights[i] = (self.dse_weights[i] - 2.0 * r * self.tau_dense[i]
-                        + r * r * rho_norm_sq)
-                        .max(1e-4);
-                }
-            }
-            for &i in &self.tau.indices {
-                self.tau_dense[i] = 0.0;
-            }
-            self.dse_weights[p] = (rho_norm_sq * inv_piv * inv_piv).max(1e-4);
-
-            // Commit basis status change.
+            // Commit basis status change and row-indexed basic bound cache.
             self.basic_vars[p] = q;
+            self.basic_lb[p] = self.lb[q];
+            self.basic_ub[p] = self.ub[q];
             self.var_status[q] = VarStatus::Basic(p);
             self.var_status[v_p] = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
                 VarStatus::Fixed
@@ -968,12 +983,6 @@ impl DualSimplexSolver {
             } else {
                 VarStatus::AtUpper
             };
-
-            // Incrementally update sparse primal-infeasible row list in O(|alpha_q|).
-            for idx_pos in 0..self.alpha_q.indices.len() {
-                let row_i = self.alpha_q.indices[idx_pos];
-                self.track_infeas_row(row_i);
-            }
             self.track_infeas_row(p);
 
             // Under cost perturbation, if the leaving variable exited with near-zero reduced cost,
@@ -1029,14 +1038,28 @@ impl DualSimplexSolver {
         }
     }
 
+    pub(super) fn sync_basic_bounds(&mut self) {
+        for (p, &v) in self.basic_vars.iter().enumerate() {
+            self.basic_lb[p] = self.lb[v];
+            self.basic_ub[p] = self.ub[v];
+        }
+    }
+
     pub(super) fn rebuild_infeas_rows(&mut self) {
         let p_tol = self.config.primal_tol;
         self.infeas_rows.clear();
         self.in_infeas.fill(false);
         for p in 0..self.model.num_rows() {
-            let v = self.basic_vars[p];
+            debug_assert_eq!(
+                self.basic_lb[p].to_bits(),
+                self.lb[self.basic_vars[p]].to_bits()
+            );
+            debug_assert_eq!(
+                self.basic_ub[p].to_bits(),
+                self.ub[self.basic_vars[p]].to_bits()
+            );
             let x = self.x_basic[p];
-            if x < self.lb[v] - p_tol || x > self.ub[v] + p_tol {
+            if x < self.basic_lb[p] - p_tol || x > self.basic_ub[p] + p_tol {
                 self.in_infeas[p] = true;
                 self.infeas_rows.push(p);
             }
@@ -1049,9 +1072,8 @@ impl DualSimplexSolver {
             return;
         }
         let p_tol = self.config.primal_tol;
-        let v = self.basic_vars[p];
         let x = self.x_basic[p];
-        if x < self.lb[v] - p_tol || x > self.ub[v] + p_tol {
+        if x < self.basic_lb[p] - p_tol || x > self.basic_ub[p] + p_tol {
             self.in_infeas[p] = true;
             self.infeas_rows.push(p);
         }
@@ -1067,10 +1089,9 @@ impl DualSimplexSolver {
         let mut idx = 0usize;
         while idx < self.infeas_rows.len() {
             let row_p = self.infeas_rows[idx];
-            let var = self.basic_vars[row_p];
             let x_val = self.x_basic[row_p];
-            let lb_v = self.lb[var];
-            let ub_v = self.ub[var];
+            let lb_v = self.basic_lb[row_p];
+            let ub_v = self.basic_ub[row_p];
             let (viol, sign) = if x_val < lb_v - p_tol {
                 (lb_v - x_val, -1.0)
             } else if x_val > ub_v + p_tol {
@@ -1588,6 +1609,7 @@ impl DualSimplexSolver {
             }
         }
 
+        self.sync_basic_bounds();
         self.recompute_duals();
         self.recompute_primal();
     }
@@ -1902,6 +1924,8 @@ impl DualSimplexSolver {
             self.reduced_costs[v_p] = -lambda;
 
             self.basic_vars[p] = q;
+            self.basic_lb[p] = self.lb[q];
+            self.basic_ub[p] = self.ub[q];
             self.var_status[q] = VarStatus::Basic(p);
             self.var_status[v_p] = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
                 VarStatus::Fixed
