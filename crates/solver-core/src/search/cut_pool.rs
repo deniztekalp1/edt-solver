@@ -12,6 +12,7 @@ use crate::search::node::{build_node_lp_config, node_safe_dual};
 use crate::search::node_cuts::try_admit_local_cut_primal;
 use crate::search::types::{SearchNode, gap_closed};
 use crate::search::{TreeEnv, TreeState};
+use crate::toggles::Component;
 
 /// Maximum number of globally valid cuts retained in [`GlobalCutPool`].
 pub(super) const MAX_POOL_CUTS: usize = 1_024;
@@ -462,6 +463,9 @@ pub(super) fn try_reactivate_global_pool_cuts(
     dbg_in_node: bool,
     node_safe_min_dual: &mut f64,
 ) -> bool {
+    if !env.config.toggles.is_enabled(Component::GlobalCutPool) {
+        return false;
+    }
     if st.nodes_processed.is_multiple_of(CUT_REACTIVATE_CADENCE) {
         st.global_cut_pool.update_ages(&lp_sol.primal);
     }

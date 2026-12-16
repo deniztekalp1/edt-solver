@@ -238,14 +238,19 @@ fn solve_root_lp_phase(
 ) -> Result<RootIterData, Box<SearchOutput>> {
     let n = st.reduced.num_vars();
     let mut lp = LpProblem::from_mip(&st.reduced, None, None);
-    let Ok(symmetry) = detect_and_apply_root_symmetry(
-        &st.reduced,
-        &mut lp,
-        &st.map,
-        env.debug_sol,
-        &mut st.init_conflicts,
-    ) else {
-        return Err(finish_root_infeasible(st, restart_idx));
+    let symmetry = if env.config.toggles.is_enabled(Component::Symmetry) {
+        let Ok(sym) = detect_and_apply_root_symmetry(
+            &st.reduced,
+            &mut lp,
+            &st.map,
+            env.debug_sol,
+            &mut st.init_conflicts,
+        ) else {
+            return Err(finish_root_infeasible(st, restart_idx));
+        };
+        sym
+    } else {
+        SymmetryData::default()
     };
     let lean_lp = lp.clone();
     let int_vars: Vec<usize> = (0..n)

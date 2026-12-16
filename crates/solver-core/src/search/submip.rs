@@ -570,7 +570,10 @@ pub(super) fn try_local_branching_submip(
     lp_tel: &mut LpTelemetry,
 ) -> Option<(f64, Vec<f64>)> {
     let req = &input.req;
-    if req.budget.remaining_secs() <= 0.03 || req.budget.lp_iters_exceeded(*lp_iters) {
+    if !req.toggles.is_enabled(Component::LocalBranching)
+        || req.budget.remaining_secs() <= 0.03
+        || req.budget.lp_iters_exceeded(*lp_iters)
+    {
         return None;
     }
     let gap = relative_gap(input.best_min_obj, input.dual_min_bound);

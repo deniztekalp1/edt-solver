@@ -19,6 +19,7 @@ use crate::search::node_cut_sep::{
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::types::{SearchNode, gap_closed, is_integer_feasible};
 use crate::search::{LoopControl, TreeEnv, TreeState};
+use crate::toggles::Component;
 
 const MAX_SHALLOW_DEPTH: u32 = 6;
 const MAX_NODE_CUT_ROWS: usize = 4_000;
@@ -30,6 +31,7 @@ fn should_try_node_cuts(env: &TreeEnv<'_>, st: &TreeState, depth: u32, primal: &
     let allow_depth =
         (1..=MAX_SHALLOW_DEPTH).contains(&depth) || (depth == 0 && st.restart.restarts_done > 0);
     if !env.enable_cuts
+        || !env.config.toggles.is_enabled(Component::NodeCuts)
         || !allow_depth
         || st.lp.num_rows == 0
         || st.lp.num_rows > MAX_NODE_CUT_ROWS
@@ -538,7 +540,8 @@ pub(super) fn try_shallow_node_cuts(
         cut_limit,
         st.lp.num_rows,
     );
-    if node.depth == 0
+    if env.config.toggles.is_enabled(Component::GlobalCutPool)
+        && node.depth == 0
         && node.bound_changes.is_empty()
         && st.node_lb == st.root_lb
         && st.node_ub == st.root_ub

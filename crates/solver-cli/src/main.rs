@@ -30,6 +30,7 @@ struct Cli {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct SolveArgs {
     /// Path to the input `.mps` or `.mps.gz` problem file.
     mps: PathBuf,
@@ -72,6 +73,9 @@ struct SolveArgs {
     /// Run a deterministic pre-search batched GPU primal epoch (CPU fallback if built without `--features gpu`).
     #[arg(long)]
     gpu: bool,
+    /// Stop after presolve and pattern detection without running LP or B&B search.
+    #[arg(long)]
+    presolve_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -218,6 +222,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         debug_solution: debug_sol,
         verbose: !args.quiet,
         enable_gpu: args.gpu,
+        presolve_only: args.presolve_only,
         toggles,
     };
 

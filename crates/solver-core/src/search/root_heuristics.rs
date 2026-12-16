@@ -401,8 +401,8 @@ fn run_root_1opt_polish(
         return;
     }
     run_timed_heuristic(
-        Component::Polish1Opt,
-        env.config.toggles.is_enabled(Component::Polish1Opt),
+        Component::Polish2Opt,
+        env.config.toggles.is_enabled(Component::Polish2Opt),
         &mut st.metrics,
         |iters| {
             let pctx = PolishCtx {
@@ -447,8 +447,8 @@ fn run_root_2opt_swap_polish(
         .seed
         .wrapping_add(313 + u64::from(restart_idx) * 41);
     run_timed_heuristic(
-        Component::Polish1Opt,
-        env.config.toggles.is_enabled(Component::Polish1Opt),
+        Component::Polish2Opt,
+        env.config.toggles.is_enabled(Component::Polish2Opt),
         &mut st.metrics,
         |iters| {
             let sctx = SwapPolishCtx {
@@ -557,7 +557,7 @@ fn run_root_local_branching(
             env,
             st,
             iter,
-            Component::RinsSubmip,
+            Component::LocalBranching,
             (50, cap_s, seed),
             |req, iters, sub_lp| {
                 let lb_in = LocalBranchingInput {

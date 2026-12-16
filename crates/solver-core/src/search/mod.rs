@@ -154,7 +154,16 @@ struct TreeState {
 }
 
 impl TreeState {
+    #[cfg(test)]
     fn from_root(ready: RootReady, num_workers: usize) -> (Self, Vec<f64>, Arc<Basis>, f64) {
+        Self::from_root_with_pool(ready, num_workers, true)
+    }
+
+    fn from_root_with_pool(
+        ready: RootReady,
+        num_workers: usize,
+        enable_global_cut_pool: bool,
+    ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
         let root_lb = ready.lp.col_lb.clone();
         let root_ub = ready.lp.col_ub.clone();
@@ -183,7 +192,11 @@ impl TreeState {
 
         let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
         let repair_sched = RepairSchedule::new(ready.metrics.lp_iters, ready.inc.min_obj);
-        let global_cut_pool = GlobalCutPool::from_root_lp(&ready.lp);
+        let global_cut_pool = if enable_global_cut_pool {
+            GlobalCutPool::from_root_lp(&ready.lp)
+        } else {
+            GlobalCutPool::new()
+        };
         let restart = RestartState::new(
             &ready.int_vars,
             &root_lb,
@@ -468,6 +481,7 @@ pub fn run_branch_and_bound(
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
     let enable_cuts = (cut_hook.is_some() || config.allow_submip)
+        && config.toggles.is_enabled(Component::NodeCuts)
         && (config.toggles.is_enabled(Component::Gmi)
             || config.toggles.is_enabled(Component::Cmir)
             || config.toggles.is_enabled(Component::KnapsackCover));
@@ -496,7 +510,11 @@ pub fn run_branch_and_bound(
         },
         num_workers: config.threads.max(1),
     };
-    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(ready, env.num_workers);
+    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root_with_pool(
+        ready,
+        env.num_workers,
+        config.toggles.is_enabled(Component::GlobalCutPool),
+    );
 
     let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
     if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {

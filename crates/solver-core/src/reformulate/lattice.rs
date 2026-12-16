@@ -239,6 +239,7 @@ pub(crate) fn finalize_search_outcome(
     out: &mut SearchOutput,
     fallback_dual: Option<f64>,
     debug_sol: Option<&DebugSolution>,
+    enable_lattice: bool,
 ) -> VerifiedOutcome {
     if let Some(sc) = scaled {
         sc.unscale_trace(&mut out.trace);
@@ -255,7 +256,11 @@ pub(crate) fn finalize_search_outcome(
         .map(|d| scaled.map_or(d, |sc| sc.unscale_val(d)))
         .or(fallback_dual);
 
-    let lattice = detect_exact_obj_lattice(reduced);
+    let lattice = if enable_lattice {
+        detect_exact_obj_lattice(reduced)
+    } else {
+        None
+    };
     let dual_bound = raw_dual.map(|d| {
         let min_d = round_min_dual_to_lattice(to_min_val(problem.obj_sense, d), lattice);
         if let Some(dbg) = debug_sol {
