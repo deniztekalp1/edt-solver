@@ -1,14 +1,16 @@
-//! Command-line interface for the MIP solver (`solve`, `inspect`, `check`, `lp`).
+//! Command-line interface for the MIP solver (`solve`, `inspect`, `check`, `lp`, `gpu-bench`).
 //!
 //! Exit codes:
 //! - `0`: Optimal/infeasible/unbounded proven, or `inspect`/`check` succeeded.
 //! - `2`: Hit time limit, node limit, or LP iteration limit without proving optimality.
 //! - `10`: Verification failure, parse error, or I/O error.
 
-use clap::{Args, Parser, Subcommand};
-use solver_core::budget::Timer;
-use solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use solver_core::budget::{Budget, Timer};
+use solver_core::gpu::{GpuBackend, GpuPrimalConfig, run_batched_primal_search};
+use solver_core::lp::{LpConfig, LpProblem, LpStatus, ScaledLpModel, solve_lp};
 use solver_core::paranoia::DebugSolution;
+use solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
 use solver_core::solve::{SolveConfig, solve_mip};
 use solver_core::stats::SolveStatus;
 use solver_core::toggles::SolverToggles;
@@ -69,6 +71,44 @@ struct SolveArgs {
     quiet: bool,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackendArg {
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl From<BackendArg> for GpuBackend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Auto => Self::Auto,
+            BackendArg::Gpu => Self::MetalGpu,
+            BackendArg::Cpu => Self::CpuReference,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct GpuBenchArgs {
+    /// Path to the input `.mps` or `.mps.gz` problem file.
+    mps: PathBuf,
+    /// Number of parallel seeded trajectories to execute in a single batch.
+    #[arg(long, default_value_t = 256)]
+    trajectories: u32,
+    /// Number of local-search steps per trajectory.
+    #[arg(long, default_value_t = 120)]
+    steps: u32,
+    /// Fixed RNG seed for deterministic trajectory initialization and search.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Execution backend (`auto`, `gpu`, or `cpu`).
+    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
+    backend: BackendArg,
+    /// Emit machine-readable JSON instead of a human text summary.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Solve a MILP given as `.mps` or `.mps.gz`.
@@ -102,6 +142,8 @@ enum Command {
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
+    /// Benchmark batched primal Feasibility Jump on Apple Metal GPU vs CPU reference.
+    GpuBench(GpuBenchArgs),
 }
 
 fn main() -> ExitCode {
@@ -131,6 +173,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             time_limit,
             seed,
         } => run_lp(&mps, time_limit, seed),
+        Command::GpuBench(args) => run_gpu_bench(&args),
     }
 }
 
@@ -316,6 +359,107 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
         LpStatus::IterationLimit | LpStatus::TimeLimit => Ok(ExitCode::from(2)),
         LpStatus::NumericalError => Ok(ExitCode::from(10)),
     }
+}
+
+fn run_gpu_bench(args: &GpuBenchArgs) -> Result<ExitCode, String> {
+    let parse_timer = Timer::start();
+    let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
+    let parse_s = parse_timer.elapsed_s();
+
+    let pre_timer = Timer::start();
+    let pre = presolve_mip_with_budget(&problem, None, Budget::wall_clock(10.0));
+    let presolve_s = pre_timer.elapsed_s();
+
+    if pre.status == PresolveStatus::Infeasible {
+        println!(
+            "instance={} presolve=Infeasible parse={parse_s:.4}s presolve={presolve_s:.4}s",
+            problem.name
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if pre.status == PresolveStatus::Solved {
+        let obj = pre
+            .fixed_solution
+            .as_ref()
+            .map(|vals| -> Result<f64, String> {
+                let rep = check_solution(&problem, vals, None, CheckTolerances::default());
+                if !rep.passed {
+                    return Err(format!(
+                        "presolve solution check failed: {}",
+                        rep.failures.join("; ")
+                    ));
+                }
+                Ok(rep.computed_obj)
+            })
+            .transpose()?;
+        println!(
+            "instance={} presolve=Solved verified_obj={obj:?} parse={parse_s:.4}s presolve={presolve_s:.4}s",
+            problem.name
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let lp = LpProblem::from_mip(&pre.reduced, None, None);
+    let scaled = ScaledLpModel::from_lp(&lp);
+    let config = GpuPrimalConfig {
+        trajectories: args.trajectories,
+        steps: args.steps,
+        seed: args.seed,
+        backend: args.backend.into(),
+    };
+    let out = run_batched_primal_search(&problem, &pre.reduced, &pre.map, scaled, None, config);
+
+    if let Some((obj, ref vals)) = out.best_solution {
+        let verify_rep = check_solution(&problem, vals, Some(obj), CheckTolerances::default());
+        if !verify_rep.passed {
+            return Err(format!(
+                "solver-verify failed on GPU/CPU candidate: {}",
+                verify_rep.failures.join("; ")
+            ));
+        }
+    }
+
+    if args.json {
+        let payload = serde_json::json!({
+            "instance": problem.name,
+            "presolved_cols": pre.reduced.num_vars(),
+            "presolved_rows": lp.num_rows,
+            "presolved_nnz": lp.row_vals.len(),
+            "parse_s": parse_s,
+            "presolve_s": presolve_s,
+            "report": out.report,
+        });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize gpu-bench JSON: {e}"))?;
+        println!("{text}");
+    } else {
+        let r = &out.report;
+        println!(
+            "instance={} cols={} rows={} nnz={} backend={:?} adapter=\"{}\" \
+             traj={} steps={} feasible={} verified={} best_obj={:?} \
+             upload={:.4}s kernel={:.4}s readback={:.4}s verify={:.4}s total={:.4}s \
+             throughput={:.1} traj-steps/s",
+            problem.name,
+            pre.reduced.num_vars(),
+            lp.num_rows,
+            lp.row_vals.len(),
+            r.backend_used,
+            r.adapter_name,
+            r.trajectories_run,
+            r.steps_per_trajectory,
+            r.feasible_trajectories,
+            r.verified_incumbents,
+            r.best_verified_obj,
+            r.upload_s,
+            r.kernel_s,
+            r.readback_s,
+            r.verify_s,
+            r.total_s,
+            r.traj_steps_per_sec,
+        );
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 
 pub mod budget;
 pub mod cuts;
+pub mod gpu;
 pub mod index;
 pub mod lp;
 pub mod paranoia;
