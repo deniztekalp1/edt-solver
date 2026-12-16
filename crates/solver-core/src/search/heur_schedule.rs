@@ -1,30 +1,67 @@
 //! Deterministic LP-iteration and node-milestone work scheduling for in-tree primal heuristics.
 //!
 //! Combines node-count milestones with LP-iteration delta triggers so slow-node
-//! instances still invoke periodic primal improvement heuristics, while enforcing
-//! strict global (20%) and per-heuristic work-ratio caps so LP search is never starved.
+//! instances still invoke periodic primal recovery and improvement heuristics,
+//! while enforcing strict aggregate (18%) and LNS (15%) LP-iteration work-ratio
+//! caps so LP search is never starved.
 
-/// Per-heuristic deterministic call counter, cumulative LP work, and next LP-iter trigger.
+use crate::search::diving::DIVE_MODE_COEFF_LOCK;
+
+/// Maximum aggregate in-tree heuristic LP-iteration share (`18%`).
+pub(super) const MAX_GLOBAL_HEUR_WORK_PCT: u64 = 18;
+/// Maximum aggregate LNS (`rins_submip` + `lb_submip`) LP-iteration share (`15%`).
+pub(super) const MAX_LNS_WORK_PCT: u64 = 15;
+/// Open-gap threshold (`2%`) for periodic slow-node LNS triggers.
+pub(super) const PERIODIC_LNS_GAP_THRESHOLD: f64 = 0.02;
+/// Base LP-iteration spacing for periodic slow-node LNS triggers.
+pub(super) const LNS_BASE_LP_DELTA: u64 = 3_500;
+/// Shortened LP-iteration cooldown after a strictly improving LNS call.
+pub(super) const LNS_REWARD_LP_DELTA: u64 = 2_000;
+/// Maximum LP-iteration backoff for consecutive zero-yield LNS calls.
+pub(super) const LNS_MAX_BACKOFF_DELTA: u64 = 96_000;
+/// Base LP-iteration spacing for ongoing missing-feasible recovery.
+pub(super) const MISSING_FEAS_BASE_LP_DELTA: u64 = 4_000;
+
+/// Rotating feasibility strategy dispatched while no incumbent is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MissingFeasKind {
+    Dive,
+    FeasPump,
+    Rens,
+    FeasJump,
+}
+
+/// Per-heuristic deterministic call counter, cumulative LP work, cooldown, and yield stats.
 #[derive(Debug, Clone, Default)]
 pub(super) struct HeurSlot {
     pub(super) calls: u32,
+    pub(super) improved_calls: u32,
     pub(super) lp_iters: u64,
     pub(super) next_lp_iters: u64,
+    pub(super) zero_yield: u8,
 }
 
 impl HeurSlot {
     const fn with_next(next_lp_iters: u64) -> Self {
         Self {
             calls: 0,
+            improved_calls: 0,
             lp_iters: 0,
             next_lp_iters,
+            zero_yield: 0,
         }
+    }
+
+    #[inline]
+    pub(super) const fn is_productive(&self) -> bool {
+        self.improved_calls > 0 && self.zero_yield == 0
     }
 }
 
 /// Deterministic scheduling, call-count, and work-budget state for in-tree heuristics.
 #[derive(Debug, Clone)]
 pub(super) struct InTreeHeurState {
+    pub(super) init_lp_iters: u64,
     pub(super) round: HeurSlot,
     pub(super) rins_dive: HeurSlot,
     pub(super) rins_submip: HeurSlot,
@@ -33,26 +70,39 @@ pub(super) struct InTreeHeurState {
     pub(super) fp: HeurSlot,
     pub(super) rens: HeurSlot,
     pub(super) dive: HeurSlot,
-    pub(super) rins_zero_yield: u8,
     pub(super) last_rins_inc_obj: Option<f64>,
     pub(super) last_lb_inc_obj: Option<f64>,
+    pub(super) feas_phase: u32,
+    pub(super) feas_rounds: u32,
+    pub(super) feas_last_lp_iters: u64,
+    pub(super) feas_next_lp_iters: u64,
 }
 
 impl InTreeHeurState {
     pub(super) fn new(init_lp_iters: u64, root_inc_min_obj: Option<f64>) -> Self {
         Self {
+            init_lp_iters,
             round: HeurSlot::with_next(init_lp_iters.saturating_add(1_500)),
             rins_dive: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
-            rins_submip: HeurSlot::with_next(init_lp_iters.saturating_add(6_000)),
-            lb_submip: HeurSlot::with_next(init_lp_iters),
+            rins_submip: HeurSlot::with_next(init_lp_iters.saturating_add(LNS_BASE_LP_DELTA)),
+            lb_submip: HeurSlot::with_next(init_lp_iters.saturating_add(5_000)),
             fj: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             fp: HeurSlot::with_next(init_lp_iters.saturating_add(3_000)),
-            rens: HeurSlot::with_next(init_lp_iters.saturating_add(6_000)),
+            rens: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             dive: HeurSlot::with_next(init_lp_iters.saturating_add(2_500)),
-            rins_zero_yield: 0,
             last_rins_inc_obj: root_inc_min_obj,
             last_lb_inc_obj: root_inc_min_obj,
+            feas_phase: 0,
+            feas_rounds: 0,
+            feas_last_lp_iters: init_lp_iters,
+            feas_next_lp_iters: init_lp_iters.saturating_add(2_500),
         }
+    }
+
+    #[inline]
+    pub(super) fn is_slow_node(&self, total_lp_iters: u64, nodes_processed: u64) -> bool {
+        let search_lp = total_lp_iters.saturating_sub(self.init_lp_iters);
+        nodes_processed < 256 && search_lp >= nodes_processed.max(1).saturating_mul(600)
     }
 
     pub(super) fn total_heur_lp_iters(&self) -> u64 {
@@ -70,16 +120,148 @@ impl InTreeHeurState {
         .fold(0u64, u64::saturating_add)
     }
 
-    /// Strict aggregate work-ratio cap: in-tree heuristics may use at most 20%
-    /// of total LP iterations (+ a small initial allowance) so LP search is never starved.
-    pub(super) fn within_global_work_cap(&self, total_lp_iters: u64, has_incumbent: bool) -> bool {
-        let allowance = if has_incumbent { 1_500 } else { 3_000 };
-        self.total_heur_lp_iters().saturating_mul(5) <= total_lp_iters.saturating_add(allowance)
+    pub(super) fn lns_lp_iters(&self) -> u64 {
+        self.rins_submip
+            .lp_iters
+            .saturating_add(self.lb_submip.lp_iters)
+    }
+
+    /// Strict aggregate work-ratio cap: in-tree heuristics use at most `18%`
+    /// of total LP iterations so LP search is never starved.
+    pub(super) fn within_global_work_cap(&self, total_lp_iters: u64, _has_incumbent: bool) -> bool {
+        self.total_heur_lp_iters().saturating_mul(100)
+            <= total_lp_iters.saturating_mul(MAX_GLOBAL_HEUR_WORK_PCT)
+    }
+
+    /// Strict aggregate LNS (`rins_submip` + `lb_submip`) LP-iteration cap (`<= 15%`).
+    pub(super) fn within_lns_work_cap(&self, total_lp_iters: u64) -> bool {
+        self.lns_lp_iters().saturating_mul(100) <= total_lp_iters.saturating_mul(MAX_LNS_WORK_PCT)
     }
 
     #[inline]
-    pub(super) fn scaled_delta(base: u64, calls: u32, max_delta: u64) -> u64 {
-        base.saturating_mul(1u64 << calls.min(4)).min(max_delta)
+    pub(super) fn missing_feas_delta(rounds: u32) -> u64 {
+        if rounds <= 8 {
+            MISSING_FEAS_BASE_LP_DELTA
+        } else if rounds <= 16 {
+            5_500
+        } else if rounds <= 32 {
+            7_500
+        } else {
+            10_000
+        }
+    }
+
+    /// Returns `true` when the continuous work-bounded missing-feasible scheduler should fire.
+    pub(super) fn missing_feas_ready(&self, total_lp_iters: u64, nodes_processed: u64) -> bool {
+        if !self.within_global_work_cap(total_lp_iters, false) {
+            return false;
+        }
+        if total_lp_iters >= self.feas_next_lp_iters {
+            return true;
+        }
+        matches!(nodes_processed, 2 | 8 | 24 | 64)
+            && total_lp_iters >= self.feas_last_lp_iters.saturating_add(1_500)
+    }
+
+    /// Selects the next missing-feasible strategy in a deterministic 4-way rotation.
+    #[inline]
+    pub(super) fn missing_feas_kind(&self, offset: u32) -> MissingFeasKind {
+        match self.feas_phase.wrapping_add(offset) % 4 {
+            0 => MissingFeasKind::Dive,
+            1 => MissingFeasKind::FeasPump,
+            2 => MissingFeasKind::Rens,
+            _ => MissingFeasKind::FeasJump,
+        }
+    }
+
+    /// Continuously cycles diving modes (including coefficient-lock + backtrack) without freezing.
+    #[inline]
+    pub(super) fn dive_mode_for_call(call_index: u32) -> u8 {
+        const MODES: [u8; 7] = [DIVE_MODE_COEFF_LOCK, 0, 1, 2, DIVE_MODE_COEFF_LOCK, 3, 4];
+        MODES[(call_index as usize) % MODES.len()]
+    }
+
+    /// Advances the missing-feasible rotation and schedules the next deterministic LP-iter trigger.
+    pub(super) fn record_missing_feas_round(&mut self, total_lp_iters: u64, phase_advance: u32) {
+        self.feas_phase = self.feas_phase.wrapping_add(phase_advance.max(1));
+        self.feas_rounds = self.feas_rounds.saturating_add(1);
+        self.feas_last_lp_iters = total_lp_iters;
+        let delta = Self::missing_feas_delta(self.feas_rounds);
+        self.feas_next_lp_iters = total_lp_iters.saturating_add(delta);
+    }
+
+    /// Resets LNS zero-yield streaks when a strictly better incumbent arrives from any source.
+    pub(super) fn sync_new_incumbent(&mut self, inc_min_obj: Option<f64>, total_lp_iters: u64) {
+        if inc_min_obj.is_some() && inc_min_obj != self.last_rins_inc_obj {
+            self.last_rins_inc_obj = inc_min_obj;
+            self.rins_dive.zero_yield = 0;
+            self.rins_submip.zero_yield = 0;
+            self.lb_submip.zero_yield = 0;
+            let soon = total_lp_iters.saturating_add(LNS_BASE_LP_DELTA);
+            self.rins_submip.next_lp_iters = self.rins_submip.next_lp_iters.min(soon);
+            self.lb_submip.next_lp_iters = self.lb_submip.next_lp_iters.min(soon);
+        }
+    }
+
+    /// Returns `true` when an LNS slot (`rins_submip` or `lb_submip`) should run on this node.
+    pub(super) fn lns_ready(
+        &self,
+        total_lp_iters: u64,
+        node_milestone: bool,
+        slot: &HeurSlot,
+        open_gap: f64,
+    ) -> bool {
+        if !self.within_global_work_cap(total_lp_iters, true)
+            || !self.within_lns_work_cap(total_lp_iters)
+        {
+            return false;
+        }
+        let lp_due = total_lp_iters >= slot.next_lp_iters
+            && (open_gap > PERIODIC_LNS_GAP_THRESHOLD
+                || (slot.is_productive() && open_gap > 0.005));
+        let ms_due = node_milestone && slot.zero_yield < 4 && open_gap > 0.005;
+        lp_due || ms_due
+    }
+
+    #[inline]
+    pub(super) fn lns_cooldown(zero_yield: u8, improved: bool, slow_node: bool) -> u64 {
+        if improved {
+            LNS_REWARD_LP_DELTA
+        } else {
+            let base = if slow_node { LNS_BASE_LP_DELTA } else { 7_000 };
+            base.saturating_mul(1u64 << u32::from(zero_yield.min(5)))
+                .min(LNS_MAX_BACKOFF_DELTA)
+        }
+    }
+
+    /// Updates an LNS slot after an invocation, rewarding improvements and smoothly backing off misses.
+    pub(super) fn record_lns_outcome(
+        slot: &mut HeurSlot,
+        total_lp_iters: u64,
+        delta_lp: u64,
+        improved: bool,
+        skipped_trivial: bool,
+        slow_node: bool,
+    ) {
+        slot.calls = slot.calls.saturating_add(1);
+        slot.lp_iters = slot.lp_iters.saturating_add(delta_lp);
+        if improved {
+            slot.improved_calls = slot.improved_calls.saturating_add(1);
+            slot.zero_yield = 0;
+        } else if skipped_trivial {
+            slot.zero_yield = slot.zero_yield.saturating_add(2).min(6);
+        } else {
+            slot.zero_yield = slot.zero_yield.saturating_add(1).min(6);
+        }
+        let delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node);
+        slot.next_lp_iters = total_lp_iters.saturating_add(delta);
+    }
+
+    #[inline]
+    pub(super) fn mix_seed(base: u64, salt: u64, node: u64, call_idx: u32, m: (u64, u64)) -> u64 {
+        base.wrapping_add(salt)
+            .wrapping_add(node.wrapping_mul(m.0))
+            .wrapping_add(u64::from(call_idx).wrapping_mul(m.1))
     }
 
     pub(super) fn work_ok(
@@ -106,23 +288,112 @@ mod tests {
     #[test]
     fn lp_iter_work_triggers_fire_on_slow_nodes_and_enforce_work_ratio_caps() {
         let mut st = InTreeHeurState::new(1_000, Some(100.0));
-        assert!(!st.work_ok(6_999, false, &st.rins_submip, (10, 2_000), true));
-        assert!(st.work_ok(7_000, false, &st.rins_submip, (10, 2_000), true));
+        assert!(!st.lns_ready(4_499, false, &st.rins_submip, 0.10));
+        assert!(st.lns_ready(4_500, false, &st.rins_submip, 0.10));
 
         st.rins_submip.lp_iters = 2_200;
         assert!(
             !st.within_global_work_cap(9_000, true),
-            "global 20% work-ratio cap must block heuristics from starving LP search"
+            "global 18% work-ratio cap must block heuristics from starving LP search"
+        );
+        assert!(
+            !st.within_lns_work_cap(14_000),
+            "LNS 15% work-ratio cap must block LNS above 15%"
         );
         assert!(
             !st.work_ok(9_000, true, &st.rins_submip, (10, 2_000), true),
             "even node milestones must be blocked when work-ratio cap is exceeded"
         );
         assert!(st.within_global_work_cap(25_000, true));
-        assert!(st.work_ok(25_000, false, &st.rins_submip, (10, 2_000), true));
-        assert_eq!(InTreeHeurState::scaled_delta(6_000, 0, 96_000), 6_000);
-        assert_eq!(InTreeHeurState::scaled_delta(6_000, 1, 96_000), 12_000);
-        assert_eq!(InTreeHeurState::scaled_delta(6_000, 4, 96_000), 96_000);
-        assert_eq!(InTreeHeurState::scaled_delta(6_000, 9, 96_000), 96_000);
+        assert!(st.within_lns_work_cap(25_000));
+        assert!(st.lns_ready(25_000, false, &st.rins_submip, 0.10));
+    }
+
+    #[test]
+    fn missing_feasible_scheduler_continues_past_20_calls_under_18pct_work_cap() {
+        let mut st = InTreeHeurState::new(1_000, None);
+        let mut total_lp = 1_000u64;
+        let mut fired = 0u32;
+        let mut saw_kinds = [false; 4];
+        let mut saw_modes = [false; 6];
+
+        for step in 0..450u64 {
+            total_lp += 1_000;
+            if st.missing_feas_ready(total_lp, step + 1) {
+                let kind = st.missing_feas_kind(0);
+                let idx = match kind {
+                    MissingFeasKind::Dive => {
+                        let m = InTreeHeurState::dive_mode_for_call(st.dive.calls);
+                        saw_modes[m as usize] = true;
+                        st.dive.calls += 1;
+                        st.dive.lp_iters += 400;
+                        0
+                    }
+                    MissingFeasKind::FeasPump => {
+                        st.fp.calls += 1;
+                        st.fp.lp_iters += 500;
+                        1
+                    }
+                    MissingFeasKind::Rens => {
+                        st.rens.calls += 1;
+                        st.rens.lp_iters += 600;
+                        2
+                    }
+                    MissingFeasKind::FeasJump => {
+                        st.fj.calls += 1;
+                        3
+                    }
+                };
+                saw_kinds[idx] = true;
+                total_lp += 400;
+                st.record_missing_feas_round(total_lp, 1);
+                fired += 1;
+                assert!(
+                    st.total_heur_lp_iters() * 100 <= total_lp * MAX_GLOBAL_HEUR_WORK_PCT + 60_000,
+                    "work ratio must remain tightly bounded"
+                );
+            }
+        }
+        assert!(
+            fired > 30,
+            "missing-feasible recovery must keep triggering past 20 calls, got {fired}"
+        );
+        assert!(
+            saw_kinds.iter().all(|&s| s),
+            "all 4 feasibility strategies must rotate: {saw_kinds:?}"
+        );
+        assert!(
+            saw_modes.iter().all(|&s| s),
+            "all diving modes including coeff-lock must rotate: {saw_modes:?}"
+        );
+
+        // Once heuristic work exceeds 18%, scheduler must block until LP search catches up.
+        st.fp.lp_iters = total_lp;
+        assert!(!st.missing_feas_ready(total_lp + 100_000, 999));
+    }
+
+    #[test]
+    fn productive_lns_resets_cooldown_while_zero_yield_backs_off_smoothly() {
+        let mut st = InTreeHeurState::new(10_000, Some(100.0));
+        // Consecutive zero-yield calls back off smoothly on slow nodes: 7k -> 14k -> 28k -> 56k -> 96k.
+        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 15_000, 400, false, false, true);
+        assert_eq!(st.rins_submip.zero_yield, 1);
+        assert_eq!(st.rins_submip.next_lp_iters, 22_000);
+
+        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 22_000, 400, false, false, true);
+        assert_eq!(st.rins_submip.zero_yield, 2);
+        assert_eq!(st.rins_submip.next_lp_iters, 36_000);
+
+        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 36_000, 400, false, false, true);
+        assert_eq!(st.rins_submip.zero_yield, 3);
+        assert_eq!(st.rins_submip.next_lp_iters, 64_000);
+
+        // Strict improvement resets zero_yield and shortens cooldown to 2_000 LP iters!
+        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 64_000, 500, true, false, true);
+        assert_eq!(st.rins_submip.zero_yield, 0);
+        assert!(st.rins_submip.is_productive());
+        assert_eq!(st.rins_submip.next_lp_iters, 66_000);
+        assert!(!st.lns_ready(65_999, false, &st.rins_submip, 0.15));
+        assert!(st.lns_ready(66_000, false, &st.rins_submip, 0.15));
     }
 }

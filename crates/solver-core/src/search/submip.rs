@@ -282,7 +282,8 @@ fn solve_submip_candidate(
     verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
 
-/// Relaxation Enforced Neighborhood Search (RENS) Sub-MIP heuristic.
+/// Relaxation Enforced Neighborhood Search (RENS) Sub-MIP heuristic with bound-propagating
+/// compaction and relaxed size caps (up to 12,000 cols) when `>= 60%` of integers are integral.
 pub(super) fn try_rens_submip(
     req: &SubMipReq<'_>,
     lp_iters: &mut u64,
@@ -292,56 +293,63 @@ pub(super) fn try_rens_submip(
         return None;
     }
     let n = req.reduced.num_vars();
-    if n > 10_000 || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
+    if n > RINS_MAX_ORIG_VARS || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
         return None;
     }
-    let mut sub_mip = req.reduced.clone();
+    let mut sub_lb = req.cur_lb.to_vec();
+    let mut sub_ub = req.cur_ub.to_vec();
     let mut fixed_cnt = 0usize;
     let mut int_cnt = 0usize;
 
     for j in 0..n {
-        sub_mip.vars[j].lb = req.cur_lb[j];
-        sub_mip.vars[j].ub = req.cur_ub[j];
-        if !matches!(sub_mip.vars[j].var_type, VarType::Binary | VarType::Integer) {
+        if !matches!(
+            req.reduced.vars[j].var_type,
+            VarType::Binary | VarType::Integer
+        ) {
             continue;
         }
         int_cnt += 1;
         let x = req.lp_primal[j];
         let r = x.round();
         if (x - r).abs() <= 1e-6 && r >= req.cur_lb[j] - 1e-9 && r <= req.cur_ub[j] + 1e-9 {
-            sub_mip.vars[j].lb = r;
-            sub_mip.vars[j].ub = r;
+            sub_lb[j] = r;
+            sub_ub[j] = r;
             fixed_cnt += 1;
         } else {
             let fl = x.floor().max(req.cur_lb[j]);
             let cl = x.ceil().min(req.cur_ub[j]);
             if fl <= cl + 1e-9 {
-                sub_mip.vars[j].lb = fl;
-                sub_mip.vars[j].ub = cl;
+                sub_lb[j] = fl;
+                sub_ub[j] = cl;
             }
         }
     }
 
-    if fixed_cnt * 100 < int_cnt * 35 || fixed_cnt + 2 > int_cnt {
+    if int_cnt < 2 || fixed_cnt >= int_cnt || fixed_cnt * 100 < int_cnt * 35 {
         return None;
     }
-    let (max_vars, max_rows) = if fixed_cnt * 2 >= int_cnt {
-        (3_000, 4_000)
-    } else {
-        (1_200, 2_500)
-    };
-    solve_submip_candidate(
-        req,
-        &sub_mip,
+    let (compact, max_vars, max_rows) =
+        rins_relax::build_rens_compact(req, &mut sub_lb, &mut sub_ub, int_cnt, &mut fixed_cnt)?;
+    let large = compact.mip.num_vars() > 3_000;
+    let mut sub_req = *req;
+    if large {
+        sub_req.max_nodes = sub_req.max_nodes.min(40);
+    }
+    let sub_sol = solve_submip_raw(
+        &sub_req,
+        &compact.mip,
         SubMipCaps {
             max_vars,
             max_rows,
-            local_lp_iter_cap: Some(6_000),
-            skip_presolve: false,
+            local_lp_iter_cap: Some(if large { 4_500 } else { 6_000 }),
+            skip_presolve: compact.mip.num_vars() > 4_000,
         },
         lp_iters,
         lp_tel,
-    )
+    )?;
+    let reduced_sol = compact.expand(&sub_sol);
+    let orig_sol = req.map.unmap_solution(&reduced_sol);
+    verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
@@ -418,20 +426,30 @@ pub(super) fn try_rins_submip(
         return None;
     }
     let free_ints = int_cnt.saturating_sub(fixed_cnt);
-    let (max_vars, max_rows) = if free_ints <= 600 && fixed_cnt * 2 >= int_cnt {
-        (8_000, 6_000)
+    let (max_vars, max_rows) = if free_ints <= 160 && fixed_cnt * 5 >= int_cnt {
+        (14_000, 28_000)
+    } else if free_ints <= 250 && fixed_cnt * 2 >= int_cnt {
+        (12_000, 20_000)
+    } else if free_ints <= 600 && fixed_cnt * 2 >= int_cnt {
+        (8_000, 8_000)
     } else {
         (2_000, 3_000)
     };
-    let compact = rins_relax::build_compact_rins_submip(req.reduced, &sub_lb, &sub_ub, max_vars)?;
+    let compact =
+        rins_relax::build_compact_rins_submip(req.reduced, &sub_lb, &sub_ub, max_vars, max_rows)?;
+    let large = compact.mip.num_vars() > 4_000;
+    let mut sub_req = *req;
+    if large {
+        sub_req.max_nodes = sub_req.max_nodes.min(30);
+    }
     let sub_sol = solve_submip_raw(
-        req,
+        &sub_req,
         &compact.mip,
         SubMipCaps {
             max_vars,
             max_rows,
-            local_lp_iter_cap: Some(5_000),
-            skip_presolve: false,
+            local_lp_iter_cap: Some(if large { 3_500 } else { 5_000 }),
+            skip_presolve: large,
         },
         lp_iters,
         lp_tel,
@@ -856,6 +874,119 @@ mod tests {
                 obj < 20.0 - 1e-6,
                 "relaxed-fixing RINS must unfix agreeing binaries to beat incumbent 20.0, got {obj}"
             );
+        }
+    }
+
+    fn make_vub_compact_mip() -> MipProblem {
+        let mut vars = Vec::new();
+        for i in 0..8 {
+            vars.push(Variable {
+                name: format!("y{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: if i < 6 { 5.0 } else { 1.0 },
+            });
+        }
+        for i in 0..8 {
+            for k in 0..10 {
+                vars.push(Variable {
+                    name: format!("f_{i}_{k}"),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.1,
+                });
+            }
+        }
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            for k in 0..10 {
+                let f_col = 8 + i * 10 + k;
+                rows.push(ConstraintRow {
+                    name: format!("vub_{i}_{k}"),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(f_col as u32), ColIdx(i as u32)],
+                    vals: vec![1.0, -10.0],
+                });
+            }
+        }
+        rows.push(ConstraintRow {
+            name: "demand".to_string(),
+            sense: RowSense::Ge,
+            lhs: 5.0,
+            rhs: f64::INFINITY,
+            cols: (8..88).map(|j| ColIdx(j as u32)).collect(),
+            vals: vec![1.0; 80],
+        });
+        MipProblem::new(
+            "vub_compact_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn compact_submip_propagates_fixed_vub_continuous_vars_below_caps() {
+        let prob = make_vub_compact_mip();
+        let lb = vec![0.0; 88];
+        let mut ub = vec![10.0; 88];
+        for u in ub.iter_mut().take(8) {
+            *u = 1.0;
+        }
+        // Fix y_0..y_5 = 0.
+        for u in ub.iter_mut().take(6) {
+            *u = 0.0;
+        }
+        let compact = rins_relax::build_compact_rins_submip(&prob, &lb, &ub, 25, 25);
+        assert!(
+            compact.is_some(),
+            "bound propagation must collapse 88 vars x 81 rows to <= 22 vars x 21 rows"
+        );
+        if let Some(c) = compact {
+            assert_eq!(c.mip.num_vars(), 22);
+            assert_eq!(c.mip.num_rows(), 21);
+        }
+
+        // Verify RENS succeeds cleanly on the same VUB structure with >= 60% integral binaries.
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        for u in ub.iter_mut().take(6) {
+            *u = 1.0;
+        }
+        let mut lp_primal = vec![0.0; 88];
+        lp_primal[6] = 0.5;
+        lp_primal[7] = 0.5;
+        lp_primal[8 + 60] = 5.0;
+        let toggles = SolverToggles::default();
+        let req = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &lb,
+            cur_ub: &ub,
+            lp_primal: &lp_primal,
+            max_nodes: 30,
+            budget: Budget::deterministic(Some(30), Some(1_000)),
+            seed: 42,
+            toggles: &toggles,
+        };
+        let mut iters = 0u64;
+        let mut tel = LpTelemetry::default();
+        let res = try_rens_submip(&req, &mut iters, &mut tel);
+        assert!(res.is_some(), "compact RENS must solve VUB sub-MIP");
+        assert!(iters <= 1_000);
+        if let Some((obj, sol)) = res {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
     }
 }

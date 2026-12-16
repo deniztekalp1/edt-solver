@@ -192,7 +192,39 @@ fn solve_pump_lp(
     (sol.status == LpStatus::Optimal).then_some(sol)
 }
 
-/// Deterministic Objective Feasibility Pump operating via warm-started Dual Simplex.
+fn try_fixed_int_lp_repair(
+    ctx: &HeurCtx<'_>,
+    lp_solver: &mut DualSimplexSolver,
+    work: &mut PumpWork,
+    x_tilde: &[f64],
+    int_cols: &[usize],
+    cur_basis: &Basis,
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    let step_iters = ctx.budget.remaining_lp_iters(*lp_iters_used, 350) as u64;
+    if step_iters == 0 || ctx.budget.is_time_exceeded() {
+        return None;
+    }
+    work.pump_lb.copy_from_slice(ctx.cur_lb);
+    work.pump_ub.copy_from_slice(ctx.cur_ub);
+    for &j in int_cols {
+        work.pump_lb[j] = x_tilde[j];
+        work.pump_ub[j] = x_tilde[j];
+    }
+    let lp_cfg = LpConfig {
+        max_iters: step_iters,
+        time_limit_s: ctx.budget.lp_time_limit_s(0.06),
+        seed: ctx.seed.wrapping_add(7_919),
+        ..LpConfig::default()
+    };
+    let sol = lp_solver.solve_with_bounds(&work.pump_lb, &work.pump_ub, Some(cur_basis), &lp_cfg);
+    *lp_iters_used += sol.iters;
+    (sol.status == LpStatus::Optimal)
+        .then(|| verify_pump_candidate(ctx, &sol.primal))
+        .flatten()
+}
+
+/// Deterministic Objective / Pure Feasibility Pump operating via warm-started Dual Simplex.
 pub(super) fn try_feasibility_pump(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
@@ -221,8 +253,10 @@ pub(super) fn try_feasibility_pump(
     let mut work = PumpWork::new(ctx);
     let mut seen_hashes = Vec::with_capacity(max_pump_iters);
     let mut rng = ctx.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let (mut alpha, mut stall_count, mut prev_l1) = (0.35_f64, 0u32, f64::INFINITY);
+    let init_alpha = if ctx.seed & 1 == 0 { 0.35_f64 } else { 0.0_f64 };
+    let (mut alpha, mut stall_count, mut prev_l1) = (init_alpha, 0u32, f64::INFINITY);
     let has_continuous = int_cols.len() < n;
+    let mut repair_attempts = 0u8;
 
     for pump_iter in 0..max_pump_iters {
         if ctx.budget.is_time_exceeded() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
@@ -240,6 +274,20 @@ pub(super) fn try_feasibility_pump(
             && let Some(found) = verify_pump_candidate(ctx, &x_tilde)
         {
             return Some(found);
+        }
+        if has_continuous && l1_dist <= 1.0 && repair_attempts < 3 {
+            repair_attempts += 1;
+            if let Some(found) = try_fixed_int_lp_repair(
+                ctx,
+                lp_solver,
+                &mut work,
+                &x_tilde,
+                &int_cols,
+                &cur_basis,
+                lp_iters_used,
+            ) {
+                return Some(found);
+            }
         }
 
         let is_cycle = seen_hashes.contains(&hash);

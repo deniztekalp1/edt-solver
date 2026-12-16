@@ -582,31 +582,35 @@ fn run_root_rins_submip_polish(
     iter: &RootIterData,
     restart_idx: u32,
 ) {
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
-        return;
-    };
-    let rem_total = env.budget.remaining_secs();
-    if rem_total <= 0.2
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || st
-            .inc
-            .min_obj
-            .is_none_or(|bm| gap_closed(bm, st.root_min_dual))
-    {
-        return;
+    for pass in 0..3u64 {
+        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+            return;
+        };
+        let rem_total = env.budget.remaining_secs();
+        let min_gap = if pass == 0 { 0.0 } else { 0.02 };
+        if rem_total <= 0.2
+            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+            || gap_closed(best_min, st.root_min_dual)
+            || (pass > 0 && relative_gap(best_min, st.root_min_dual) <= min_gap)
+        {
+            return;
+        }
+        let seed = env
+            .config
+            .seed
+            .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
+        let improved = run_root_submip(
+            env,
+            st,
+            iter,
+            Component::RinsSubmip,
+            (80, (rem_total * 0.10).min(0.30), seed),
+            |req, iters, sub_lp| try_rins_submip(req, &inc_sol, iters, sub_lp),
+        );
+        if !improved {
+            break;
+        }
     }
-    let seed = env
-        .config
-        .seed
-        .wrapping_add(401 + u64::from(restart_idx) * 43);
-    run_root_submip(
-        env,
-        st,
-        iter,
-        Component::RinsSubmip,
-        (80, (rem_total * 0.10).min(0.30), seed),
-        |req, iters, sub_lp| try_rins_submip(req, &inc_sol, iters, sub_lp),
-    );
 }
 
 /// Runs periodic node-level heuristics in serial B&B. Returns `true` if node is now pruned by bound.
