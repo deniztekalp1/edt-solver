@@ -316,13 +316,21 @@ def write_miplib_sol(dest: Path, obj: float | None, values: dict[str, float]) ->
     dest.write_text("\n".join(lines) + "\n")
 
 
-def run_rust_solver(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dict, Path | None]:
-    if not RUST_SOLVER_BIN.exists():
-        raise RuntimeError(f"Rust solver binary missing at {RUST_SOLVER_BIN}; run `cargo build --release`")
+def run_rust_solver(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    workdir: Path,
+    *,
+    solver_bin: Path | None = None,
+) -> tuple[dict, Path | None]:
+    bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
+    if not bin_path.exists():
+        raise RuntimeError(f"Rust solver binary missing at {bin_path}; run `cargo build --release`")
     sol_path = workdir / "solver.sol"
     json_path = workdir / "solver.json"
     cmd = [
-        str(RUST_SOLVER_BIN),
+        str(bin_path),
         "solve",
         str(mps),
         "--time-limit",
@@ -1263,13 +1271,19 @@ SOLVER_ADAPTERS = {
 }
 
 
-def verify_solution_files(mps: Path, sol_path: Path) -> tuple[bool, bool | None, list[str]]:
+def verify_solution_files(
+    mps: Path,
+    sol_path: Path,
+    *,
+    solver_bin: Path | None = None,
+) -> tuple[bool, bool | None, list[str]]:
     errors: list[str] = []
     # 1. Internal independent Rust verifier (`solver check`)
     check_ok = True
-    if RUST_SOLVER_BIN.exists():
+    bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
+    if bin_path.exists():
         proc = subprocess.run(
-            [str(RUST_SOLVER_BIN), "check", str(mps), str(sol_path)],
+            [str(bin_path), "check", str(mps), str(sol_path)],
             capture_output=True,
             text=True,
             check=False,
@@ -1453,12 +1467,15 @@ def eval_one(
     solu_map: dict[str, SoluEntry],
     check_repeatability: bool,
     rival_gap: float | None = None,
+    solver_bin: Path | None = None,
 ) -> RunResult:
     inst = instance_name(mps)
     adapter = SOLVER_ADAPTERS[solver_name]
     with tempfile.TemporaryDirectory(prefix=f"bench_{solver_name}_") as td:
         workdir = Path(td)
-        if rival_gap is not None and solver_name in ("highs", "scip"):
+        if solver_name == "solver" and solver_bin is not None:
+            res, sol_path = adapter(mps, time_limit, seed, workdir, solver_bin=solver_bin)
+        elif rival_gap is not None and solver_name in ("highs", "scip"):
             res, sol_path = adapter(mps, time_limit, seed, workdir, rival_gap=rival_gap)
         else:
             res, sol_path = adapter(mps, time_limit, seed, workdir)
@@ -1470,7 +1487,12 @@ def eval_one(
         solchecker_ok: bool | None = None
         has_sol = sol_path is not None and sol_path.exists() and sol_path.stat().st_size > 0
         if has_sol and sol_path is not None:
-            check_ok, solchecker_ok, v_errs = verify_solution_files(mps, sol_path)
+            if solver_bin is not None:
+                check_ok, solchecker_ok, v_errs = verify_solution_files(
+                    mps, sol_path, solver_bin=solver_bin
+                )
+            else:
+                check_ok, solchecker_ok, v_errs = verify_solution_files(mps, sol_path)
             errors.extend(v_errs)
 
         solu_ok, s_errs = check_solu_consistency(
@@ -1483,7 +1505,10 @@ def eval_one(
         if check_repeatability and solver_name == "solver":
             rep_dir = workdir / "rep"
             rep_dir.mkdir(exist_ok=True)
-            res2, _ = adapter(mps, time_limit, seed, rep_dir)
+            if solver_bin is not None:
+                res2, _ = adapter(mps, time_limit, seed, rep_dir, solver_bin=solver_bin)
+            else:
+                res2, _ = adapter(mps, time_limit, seed, rep_dir)
             if (
                 res2["status"] != res["status"]
                 or res2["primal"] != res["primal"]
@@ -1655,10 +1680,11 @@ def shifted_geom_mean(values: list[float], shift: float = 10.0) -> float:
     return math.exp(mean_log) - shift
 
 
-def solver_version(name: str) -> str:
+def solver_version(name: str, *, solver_bin: Path | None = None) -> str:
     try:
         if name == "solver":
-            p = subprocess.run([str(RUST_SOLVER_BIN), "--version"], capture_output=True, text=True, timeout=5, check=False)
+            bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
+            p = subprocess.run([str(bin_path), "--version"], capture_output=True, text=True, timeout=5, check=False)
             return (p.stdout or p.stderr).strip()
         if name == "highs":
             if shutil.which("highs") is not None:
@@ -1723,6 +1749,7 @@ def run_benchmark(
     resume_csv: Path | None = None,
     out_csv: Path | None = None,
     rival_gap: float | None = None,
+    solver_bin: Path | None = None,
 ) -> int:
     solu_map = parse_solu(SOLU_FILE)
     if tier == 0 and TIER0_SOLU_FILE.exists():
@@ -1799,34 +1826,25 @@ def run_benchmark(
 
             s_results: list[RunResult] = []
             if pending:
+                extra_eval_kwargs: dict = {}
+                if rival_gap is not None:
+                    extra_eval_kwargs["rival_gap"] = rival_gap
+                if solver_bin is not None:
+                    extra_eval_kwargs["solver_bin"] = solver_bin
                 with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-                    if rival_gap is not None:
-                        futs = [
-                            pool.submit(
-                                eval_one,
-                                mps,
-                                sname,
-                                time_limit,
-                                seed,
-                                tier0_ref,
-                                check_repeatability,
-                                rival_gap,
-                            )
-                            for mps in pending
-                        ]
-                    else:
-                        futs = [
-                            pool.submit(
-                                eval_one,
-                                mps,
-                                sname,
-                                time_limit,
-                                seed,
-                                tier0_ref,
-                                check_repeatability,
-                            )
-                            for mps in pending
-                        ]
+                    futs = [
+                        pool.submit(
+                            eval_one,
+                            mps,
+                            sname,
+                            time_limit,
+                            seed,
+                            tier0_ref,
+                            check_repeatability,
+                            **extra_eval_kwargs,
+                        )
+                        for mps in pending
+                    ]
                     for fut in concurrent.futures.as_completed(futs):
                         r = fut.result()
                         s_results.append(r)
@@ -1878,8 +1896,9 @@ def run_benchmark(
         sgm = shifted_geom_mean(times, shift=10.0)
         unsolved_gaps = [r.gap_pct for r in rows if not is_verified_solved(r) and r.gap_pct is not None]
         gap_str = f"{sum(unsolved_gaps)/len(unsolved_gaps):.2f}%" if unsolved_gaps else "—"
+        ver = solver_version(sname, solver_bin=solver_bin) if solver_bin is not None else solver_version(sname)
         print(
-            f"| {sname} | {solver_version(sname)} | {len(rows)} | {solved}/{len(rows)} | {failures} | {sgm:.3f}s | {gap_str} |"
+            f"| {sname} | {ver} | {len(rows)} | {solved}/{len(rows)} | {failures} | {sgm:.3f}s | {gap_str} |"
         )
 
     if total_failures > 0:
@@ -1950,12 +1969,13 @@ def run_benchmark(
                 if r.status not in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") and r.gap_pct is not None
             ]
             pdis = [r.primal_dual_integral for r in srows if r.primal_dual_integral is not None]
+            ver = solver_version(sname, solver_bin=solver_bin) if solver_bin is not None else solver_version(sname)
             entry = {
                 "timestamp": ts,
                 "git_commit": git_rev,
                 "tier": tier,
                 "solver": sname,
-                "version": solver_version(sname),
+                "version": ver,
                 "time_limit_s": time_limit,
                 "seed": seed,
                 "instances": len(srows),
@@ -2006,6 +2026,12 @@ def main() -> int:
         default=None,
         help="Optional relative optimality gap passed to HiGHS (mip_rel_gap) and SCIP (limits/gap) for matched-tolerance evaluation.",
     )
+    p_run.add_argument(
+        "--solver-bin",
+        type=Path,
+        default=None,
+        help="Optional path to the Rust `solver` binary (defaults to $SOLVER_BIN or target/release/solver).",
+    )
 
     args = parser.parse_args()
     if args.cmd == "build-solchecker":
@@ -2027,6 +2053,7 @@ def main() -> int:
             resume_csv=args.resume,
             out_csv=args.out,
             rival_gap=args.rival_gap,
+            solver_bin=args.solver_bin,
         )
     return 1
 

@@ -1,0 +1,1682 @@
+{
+  "schema_version": 1,
+  "source_manifest": "benchmarks/manifests/tier2_benchmark240.txt",
+  "source_csv": "benchmarks/results/latest/tier2_wave10_vs_rivals_10s.csv",
+  "total_instances": 240,
+  "strata_counts": {
+    "fast_solvable": 15,
+    "rival_solvable": 20,
+    "root_lp_stuck": 54,
+    "hard_tree": 151,
+    "hard_tree_has_feasible": 96,
+    "hard_tree_missing_feasible": 55,
+    "lp_stuck_total": 57
+  },
+  "prefix_summary": {
+    "24": {
+      "n": 24,
+      "fast_solvable": 2,
+      "rival_solvable": 2,
+      "root_lp_stuck": 5,
+      "hard_tree": 15,
+      "hard_tree_has_feasible": 10,
+      "hard_tree_missing_feasible": 5,
+      "unique_families": 19
+    },
+    "48": {
+      "n": 48,
+      "fast_solvable": 3,
+      "rival_solvable": 4,
+      "root_lp_stuck": 11,
+      "hard_tree": 30,
+      "hard_tree_has_feasible": 19,
+      "hard_tree_missing_feasible": 11,
+      "unique_families": 36
+    },
+    "96": {
+      "n": 96,
+      "fast_solvable": 6,
+      "rival_solvable": 8,
+      "root_lp_stuck": 22,
+      "hard_tree": 60,
+      "hard_tree_has_feasible": 38,
+      "hard_tree_missing_feasible": 22,
+      "unique_families": 69
+    },
+    "240": {
+      "n": 240,
+      "fast_solvable": 15,
+      "rival_solvable": 20,
+      "root_lp_stuck": 54,
+      "hard_tree": 151,
+      "hard_tree_has_feasible": 96,
+      "hard_tree_missing_feasible": 55,
+      "unique_families": 128
+    }
+  },
+  "anchor_summary": {
+    "n": 60,
+    "fast_solvable": 15,
+    "rival_solvable": 20,
+    "root_lp_stuck": 6,
+    "hard_tree": 19,
+    "hard_tree_has_feasible": 12,
+    "hard_tree_missing_feasible": 7,
+    "unique_families": 36
+  },
+  "order_240": [
+    "neos-1171737",
+    "supportcase18",
+    "ns1116954",
+    "rail507",
+    "neos-1171448",
+    "sp97ar",
+    "bnatt400",
+    "bab2",
+    "neos-1445765",
+    "app1-1",
+    "csched007",
+    "blp-ar98",
+    "neos-1354092",
+    "chromaticindex512-7",
+    "fhnw-binpack4-48",
+    "cryptanalysiskb128n5obj14",
+    "neos-1582420",
+    "drayage-25-23",
+    "comp07-2idx",
+    "nursesched-medium-hint03",
+    "dano3_3",
+    "neos-2978193-inde",
+    "cbs-cta",
+    "gen-ip002",
+    "physiciansched3-3",
+    "neos-2075418-temuka",
+    "supportcase12",
+    "piperout-27",
+    "glass-sc",
+    "neos-3402454-bohle",
+    "ex9",
+    "gmu-35-40",
+    "proteindesign121hz512p9",
+    "neos-3555904-turama",
+    "leo1",
+    "map10",
+    "traininstance2",
+    "neos-3988577-wolgan",
+    "markshare2",
+    "decomp2",
+    "swath1",
+    "mas74",
+    "neos-1456979",
+    "mzzv11",
+    "pg",
+    "neos-2657525-crna",
+    "radiationm18-12-05",
+    "satellites2-40",
+    "rmatr100-p10",
+    "supportcase6",
+    "neos-4532248-waihi",
+    "roi2alpha3n4",
+    "uccase12",
+    "seymour",
+    "neos-2746589-doon",
+    "sing326",
+    "50v-10",
+    "neos-1122047",
+    "CMS750_4",
+    "ns1208400",
+    "square41",
+    "air05",
+    "neos-3004026-krka",
+    "assign1-5-8",
+    "atlanta-ip",
+    "beasleyC3",
+    "neos-3024952-loue",
+    "30n20b8",
+    "b1c1s1",
+    "buildingenergy",
+    "neos-2987310-joes",
+    "binkar10_1",
+    "academictimetablesmall",
+    "supportcase10",
+    "neos-3046615-murg",
+    "brazil3",
+    "bppc4-08",
+    "eilA101-2",
+    "neos-3402294-bobin",
+    "graph20-20-1rand",
+    "cmflsp50-24-8-8",
+    "cod105",
+    "neos-5049753-cuanza",
+    "cost266-UUE",
+    "co-100",
+    "cvs16r128-89",
+    "neos-5104907-jarama",
+    "enlight_hard",
+    "eil33-2",
+    "dws008-01",
+    "hypothyroid-k1",
+    "neos-3627168-kasai",
+    "gfd-schedulen180f7d50m30k18",
+    "fast0507",
+    "germanrr",
+    "neos-5114902-kasavu",
+    "supportcase26",
+    "ns1830653",
+    "fastxgemm-n2r6s0t2",
+    "neos-631710",
+    "irp",
+    "fiball",
+    "ic97_potential",
+    "neos-3754480-nidda",
+    "highschool1-aigio",
+    "exp-1-500-5-5",
+    "graphdraw-domain",
+    "neos-3216931-puriri",
+    "h80x6320d",
+    "irish-electricity",
+    "icir97_tension",
+    "neos-4338804-snowy",
+    "k1mushroom",
+    "mad",
+    "mik-250-20-75-4",
+    "neos-3656078-kumeu",
+    "mc11",
+    "netdiversion",
+    "mcsched",
+    "nw04",
+    "neos-4300652-rahue",
+    "supportcase33",
+    "rail01",
+    "sp98ar",
+    "neos-4387871-tavua",
+    "nu25-pr12",
+    "mushroom-best",
+    "opm2-z10-s4",
+    "neos-4738912-atrato",
+    "istanbul-no-cutoff",
+    "s100",
+    "n2seq36q",
+    "neos-4413714-turia",
+    "n3div36",
+    "p200x1188c",
+    "s250r10",
+    "neos-4763324-toguru",
+    "lectsched-5-obj",
+    "n5-3",
+    "neos-3083819-nubu",
+    "savsched1",
+    "nexp-150-20-8-5",
+    "lotsize",
+    "pk1",
+    "supportcase19",
+    "neos-4647030-tutaki",
+    "qap10",
+    "neos-787933",
+    "ran14x18-disj-8",
+    "ns1644855",
+    "milo-v12-6-r2-40-1",
+    "reblock115",
+    "neos-3381206-awhea",
+    "snp-02-004-104",
+    "rococoB10-011000",
+    "momentum1",
+    "rococoC10-001000",
+    "neos-873061",
+    "roll3000",
+    "net12",
+    "neos-911970",
+    "sct2",
+    "sorrell3",
+    "timtab1",
+    "peg-solitaire-a3",
+    "neos-4954672-berkel",
+    "splice1k1",
+    "drayage-100-23",
+    "rd-rplusc-21",
+    "supportcase40",
+    "tbfp-network",
+    "neos-860300",
+    "rocI-4-11",
+    "neos-933966",
+    "fhnw-binpack4-4",
+    "thor50dday",
+    "tr12-30",
+    "neos-4722843-widden",
+    "uct-subprob",
+    "triptim1",
+    "rocII-5-11",
+    "unitcal_7",
+    "neos-827175",
+    "var-smallemery-m6j6",
+    "ns1760995",
+    "trento1",
+    "neos-957323",
+    "physiciansched6-2",
+    "wachplan",
+    "supportcase22",
+    "neos-5052403-cygnet",
+    "app1-2",
+    "bab6",
+    "neos5",
+    "bnatt500",
+    "blp-ic98",
+    "piperout-08",
+    "chromaticindex1024-7",
+    "neos-5093327-huahum",
+    "comp21-2idx",
+    "sp150x300d",
+    "gen-ip054",
+    "cryptanalysiskb128n5obj16",
+    "neos-5107597-kakapo",
+    "glass4",
+    "gmu-35-50",
+    "dano3_5",
+    "neos-5188808-nattai",
+    "leo2",
+    "neos-950242",
+    "ex10",
+    "map16715-04",
+    "csched008",
+    "supportcase7",
+    "neos8",
+    "mzzv42z",
+    "traininstance6",
+    "nursesched-sprint02",
+    "markshare_4_0",
+    "satellites2-60-fs",
+    "neos-5195221-niemur",
+    "swath3",
+    "neos-960392",
+    "mas76",
+    "sing44",
+    "proteindesign122trx11p8",
+    "pg5_34",
+    "square47",
+    "radiationm40-10-02",
+    "neos-662469",
+    "neos859080",
+    "rmatr200-p5",
+    "rail02",
+    "ns1952667",
+    "roi5alpha10n8",
+    "neos17",
+    "uccase9",
+    "supportcase42",
+    "neos-848589",
+    "seymour1"
+  ],
+  "stage1_48": [
+    "neos-1171737",
+    "supportcase18",
+    "ns1116954",
+    "rail507",
+    "neos-1171448",
+    "sp97ar",
+    "bnatt400",
+    "bab2",
+    "neos-1445765",
+    "app1-1",
+    "csched007",
+    "blp-ar98",
+    "neos-1354092",
+    "chromaticindex512-7",
+    "fhnw-binpack4-48",
+    "cryptanalysiskb128n5obj14",
+    "neos-1582420",
+    "drayage-25-23",
+    "comp07-2idx",
+    "nursesched-medium-hint03",
+    "dano3_3",
+    "neos-2978193-inde",
+    "cbs-cta",
+    "gen-ip002",
+    "physiciansched3-3",
+    "neos-2075418-temuka",
+    "supportcase12",
+    "piperout-27",
+    "glass-sc",
+    "neos-3402454-bohle",
+    "ex9",
+    "gmu-35-40",
+    "proteindesign121hz512p9",
+    "neos-3555904-turama",
+    "leo1",
+    "map10",
+    "traininstance2",
+    "neos-3988577-wolgan",
+    "markshare2",
+    "decomp2",
+    "swath1",
+    "mas74",
+    "neos-1456979",
+    "mzzv11",
+    "pg",
+    "neos-2657525-crna",
+    "radiationm18-12-05",
+    "satellites2-40"
+  ],
+  "anchor_60": [
+    "neos-1171737",
+    "supportcase18",
+    "ns1116954",
+    "rail507",
+    "neos-1171448",
+    "sp97ar",
+    "bnatt400",
+    "bab2",
+    "neos-1445765",
+    "app1-1",
+    "csched007",
+    "blp-ar98",
+    "neos-1354092",
+    "chromaticindex512-7",
+    "fhnw-binpack4-48",
+    "cryptanalysiskb128n5obj14",
+    "neos-1582420",
+    "drayage-25-23",
+    "comp07-2idx",
+    "nursesched-medium-hint03",
+    "dano3_3",
+    "neos-2978193-inde",
+    "cbs-cta",
+    "gen-ip002",
+    "physiciansched3-3",
+    "neos-2075418-temuka",
+    "supportcase12",
+    "piperout-27",
+    "glass-sc",
+    "ex9",
+    "decomp2",
+    "swath1",
+    "uccase12",
+    "neos-1122047",
+    "beasleyC3",
+    "neos-2987310-joes",
+    "graph20-20-1rand",
+    "enlight_hard",
+    "hypothyroid-k1",
+    "irp",
+    "exp-1-500-5-5",
+    "mik-250-20-75-4",
+    "nw04",
+    "nu25-pr12",
+    "p200x1188c",
+    "neos-3083819-nubu",
+    "neos-787933",
+    "neos-3381206-awhea",
+    "neos-911970",
+    "drayage-100-23",
+    "fhnw-binpack4-4",
+    "neos-827175",
+    "physiciansched6-2",
+    "piperout-08",
+    "sp150x300d",
+    "neos-950242",
+    "neos8",
+    "neos-960392",
+    "neos859080",
+    "neos17"
+  ],
+  "lp_stuck_56": [
+    "atlanta-ip",
+    "bab2",
+    "bab6",
+    "buildingenergy",
+    "chromaticindex1024-7",
+    "cryptanalysiskb128n5obj14",
+    "cryptanalysiskb128n5obj16",
+    "dano3_3",
+    "dano3_5",
+    "eilA101-2",
+    "ex10",
+    "ex9",
+    "gfd-schedulen180f7d50m30k18",
+    "highschool1-aigio",
+    "hypothyroid-k1",
+    "irish-electricity",
+    "k1mushroom",
+    "mzzv11",
+    "mzzv42z",
+    "neos-1354092",
+    "neos-2075418-temuka",
+    "neos-3402454-bohle",
+    "neos-3555904-turama",
+    "neos-3988577-wolgan",
+    "neos-4532248-waihi",
+    "neos-5049753-cuanza",
+    "neos-5104907-jarama",
+    "neos-5114902-kasavu",
+    "neos-631710",
+    "neos-873061",
+    "netdiversion",
+    "ns1116954",
+    "ns1644855",
+    "ns1760995",
+    "opm2-z10-s4",
+    "rail01",
+    "rail02",
+    "s100",
+    "s250r10",
+    "satellites2-40",
+    "satellites2-60-fs",
+    "savsched1",
+    "sing326",
+    "sing44",
+    "snp-02-004-104",
+    "sorrell3",
+    "splice1k1",
+    "square41",
+    "square47",
+    "supportcase10",
+    "supportcase19",
+    "supportcase22",
+    "supportcase42",
+    "tbfp-network",
+    "thor50dday",
+    "triptim1",
+    "uccase12"
+  ],
+  "instance_metadata": {
+    "30n20b8": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "30n20b"
+    },
+    "50v-10": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "50v"
+    },
+    "CMS750_4": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "cms"
+    },
+    "academictimetablesmall": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "academictimetablesmall"
+    },
+    "air05": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "air"
+    },
+    "app1-1": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "app"
+    },
+    "app1-2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "app"
+    },
+    "assign1-5-8": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "assign"
+    },
+    "atlanta-ip": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "atlanta"
+    },
+    "b1c1s1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "b1c1s"
+    },
+    "bab2": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "bab"
+    },
+    "bab6": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "bab"
+    },
+    "beasleyC3": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "beasleyc"
+    },
+    "binkar10_1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "binkar"
+    },
+    "blp-ar98": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "blp"
+    },
+    "blp-ic98": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "blp"
+    },
+    "bnatt400": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "bnatt"
+    },
+    "bnatt500": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "bnatt"
+    },
+    "bppc4-08": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "bppc"
+    },
+    "brazil3": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "brazil"
+    },
+    "buildingenergy": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "buildingenergy"
+    },
+    "cbs-cta": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "cbs"
+    },
+    "chromaticindex1024-7": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "chromaticindex"
+    },
+    "chromaticindex512-7": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "chromaticindex"
+    },
+    "cmflsp50-24-8-8": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "cmflsp"
+    },
+    "co-100": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "co"
+    },
+    "cod105": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "cod"
+    },
+    "comp07-2idx": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "comp"
+    },
+    "comp21-2idx": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "comp"
+    },
+    "cost266-UUE": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "cost"
+    },
+    "cryptanalysiskb128n5obj14": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "cryptanalysiskb"
+    },
+    "cryptanalysiskb128n5obj16": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "cryptanalysiskb"
+    },
+    "csched007": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "csched"
+    },
+    "csched008": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "csched"
+    },
+    "cvs16r128-89": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "cvs"
+    },
+    "dano3_3": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "dano"
+    },
+    "dano3_5": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "dano"
+    },
+    "decomp2": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "decomp"
+    },
+    "drayage-100-23": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "drayage"
+    },
+    "drayage-25-23": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "drayage"
+    },
+    "dws008-01": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "dws"
+    },
+    "eil33-2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "eil"
+    },
+    "eilA101-2": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "eila"
+    },
+    "enlight_hard": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "enlight"
+    },
+    "ex10": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "ex"
+    },
+    "ex9": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "ex"
+    },
+    "exp-1-500-5-5": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "exp"
+    },
+    "fast0507": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "fast"
+    },
+    "fastxgemm-n2r6s0t2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "fastxgemm"
+    },
+    "fhnw-binpack4-4": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "fhnw"
+    },
+    "fhnw-binpack4-48": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "fhnw"
+    },
+    "fiball": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "fiball"
+    },
+    "gen-ip002": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "gen"
+    },
+    "gen-ip054": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "gen"
+    },
+    "germanrr": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "germanrr"
+    },
+    "gfd-schedulen180f7d50m30k18": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "gfd"
+    },
+    "glass-sc": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "glass"
+    },
+    "glass4": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "glass"
+    },
+    "gmu-35-40": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "gmu"
+    },
+    "gmu-35-50": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "gmu"
+    },
+    "graph20-20-1rand": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "graph"
+    },
+    "graphdraw-domain": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "graphdraw"
+    },
+    "h80x6320d": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "h80x6320d"
+    },
+    "highschool1-aigio": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "highschool"
+    },
+    "hypothyroid-k1": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "hypothyroid"
+    },
+    "ic97_potential": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "ic"
+    },
+    "icir97_tension": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "icir"
+    },
+    "irish-electricity": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "irish"
+    },
+    "irp": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "irp"
+    },
+    "istanbul-no-cutoff": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "istanbul"
+    },
+    "k1mushroom": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "k1mushroom"
+    },
+    "lectsched-5-obj": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "lectsched"
+    },
+    "leo1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "leo"
+    },
+    "leo2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "leo"
+    },
+    "lotsize": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "lotsize"
+    },
+    "mad": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "mad"
+    },
+    "map10": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "map"
+    },
+    "map16715-04": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "map"
+    },
+    "markshare2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "markshare"
+    },
+    "markshare_4_0": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "markshare"
+    },
+    "mas74": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "mas"
+    },
+    "mas76": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "mas"
+    },
+    "mc11": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "mc"
+    },
+    "mcsched": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "mcsched"
+    },
+    "mik-250-20-75-4": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "mik"
+    },
+    "milo-v12-6-r2-40-1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "milo"
+    },
+    "momentum1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "momentum"
+    },
+    "mushroom-best": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "mushroom"
+    },
+    "mzzv11": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "mzzv"
+    },
+    "mzzv42z": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "mzzv"
+    },
+    "n2seq36q": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "n2seq36q"
+    },
+    "n3div36": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "n3div"
+    },
+    "n5-3": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "n"
+    },
+    "neos-1122047": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-1171448": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-1171737": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-1354092": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-1445765": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-1456979": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-1582420": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-2075418-temuka": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-2657525-crna": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-2746589-doon": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-2978193-inde": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-2987310-joes": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-3004026-krka": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-3024952-loue": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-3046615-murg": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-3083819-nubu": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-3216931-puriri": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-3381206-awhea": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-3402294-bobin": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-3402454-bohle": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-3555904-turama": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-3627168-kasai": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-3656078-kumeu": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-3754480-nidda": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-3988577-wolgan": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-4300652-rahue": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-4338804-snowy": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-4387871-tavua": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-4413714-turia": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-4532248-waihi": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-4647030-tutaki": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-4722843-widden": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-4738912-atrato": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-4763324-toguru": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-4954672-berkel": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-5049753-cuanza": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-5052403-cygnet": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-5093327-huahum": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-5104907-jarama": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-5107597-kakapo": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-5114902-kasavu": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-5188808-nattai": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-5195221-niemur": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-631710": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-662469": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-787933": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-827175": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-848589": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "neos"
+    },
+    "neos-860300": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-873061": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-911970": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-933966": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-950242": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos-957323": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos-960392": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos17": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos5": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "neos"
+    },
+    "neos8": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "neos859080": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "neos"
+    },
+    "net12": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "net"
+    },
+    "netdiversion": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "netdiversion"
+    },
+    "nexp-150-20-8-5": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "nexp"
+    },
+    "ns1116954": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "ns"
+    },
+    "ns1208400": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "ns"
+    },
+    "ns1644855": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "ns"
+    },
+    "ns1760995": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "ns"
+    },
+    "ns1830653": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "ns"
+    },
+    "ns1952667": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "ns"
+    },
+    "nu25-pr12": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "nu"
+    },
+    "nursesched-medium-hint03": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "nursesched"
+    },
+    "nursesched-sprint02": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "nursesched"
+    },
+    "nw04": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "nw"
+    },
+    "opm2-z10-s4": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "opm"
+    },
+    "p200x1188c": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "p200x1188c"
+    },
+    "peg-solitaire-a3": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "peg"
+    },
+    "pg": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "pg"
+    },
+    "pg5_34": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "pg"
+    },
+    "physiciansched3-3": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "physiciansched"
+    },
+    "physiciansched6-2": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "physiciansched"
+    },
+    "piperout-08": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "piperout"
+    },
+    "piperout-27": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "piperout"
+    },
+    "pk1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "pk"
+    },
+    "proteindesign121hz512p9": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "proteindesign"
+    },
+    "proteindesign122trx11p8": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "proteindesign"
+    },
+    "qap10": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "qap"
+    },
+    "radiationm18-12-05": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "radiationm"
+    },
+    "radiationm40-10-02": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "radiationm"
+    },
+    "rail01": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "rail"
+    },
+    "rail02": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "rail"
+    },
+    "rail507": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "rail"
+    },
+    "ran14x18-disj-8": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "ran"
+    },
+    "rd-rplusc-21": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "rd"
+    },
+    "reblock115": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "reblock"
+    },
+    "rmatr100-p10": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "rmatr"
+    },
+    "rmatr200-p5": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "rmatr"
+    },
+    "rocI-4-11": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "roci"
+    },
+    "rocII-5-11": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "rocii"
+    },
+    "rococoB10-011000": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "rococob"
+    },
+    "rococoC10-001000": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "rocococ"
+    },
+    "roi2alpha3n4": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "roi"
+    },
+    "roi5alpha10n8": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "roi"
+    },
+    "roll3000": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "roll"
+    },
+    "s100": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "s"
+    },
+    "s250r10": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "s250r"
+    },
+    "satellites2-40": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "satellites"
+    },
+    "satellites2-60-fs": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "satellites"
+    },
+    "savsched1": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "savsched"
+    },
+    "sct2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "sct"
+    },
+    "seymour": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "seymour"
+    },
+    "seymour1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "seymour"
+    },
+    "sing326": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "sing"
+    },
+    "sing44": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "sing"
+    },
+    "snp-02-004-104": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "snp"
+    },
+    "sorrell3": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "sorrell"
+    },
+    "sp150x300d": {
+      "stratum": "fast_solvable",
+      "sub_stratum": null,
+      "family": "sp"
+    },
+    "sp97ar": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "sp"
+    },
+    "sp98ar": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "sp"
+    },
+    "splice1k1": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "splice"
+    },
+    "square41": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "square"
+    },
+    "square47": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "square"
+    },
+    "supportcase10": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "supportcase"
+    },
+    "supportcase12": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "supportcase"
+    },
+    "supportcase18": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "supportcase"
+    },
+    "supportcase19": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "supportcase"
+    },
+    "supportcase22": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "supportcase"
+    },
+    "supportcase26": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "supportcase"
+    },
+    "supportcase33": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "supportcase"
+    },
+    "supportcase40": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "supportcase"
+    },
+    "supportcase42": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "supportcase"
+    },
+    "supportcase6": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "supportcase"
+    },
+    "supportcase7": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "supportcase"
+    },
+    "swath1": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "swath"
+    },
+    "swath3": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "swath"
+    },
+    "tbfp-network": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "tbfp"
+    },
+    "thor50dday": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "thor"
+    },
+    "timtab1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "timtab"
+    },
+    "tr12-30": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "tr"
+    },
+    "traininstance2": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "traininstance"
+    },
+    "traininstance6": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "traininstance"
+    },
+    "trento1": {
+      "stratum": "hard_tree",
+      "sub_stratum": "missing_feasible",
+      "family": "trento"
+    },
+    "triptim1": {
+      "stratum": "root_lp_stuck",
+      "sub_stratum": null,
+      "family": "triptim"
+    },
+    "uccase12": {
+      "stratum": "rival_solvable",
+      "sub_stratum": null,
+      "family": "uccase"
+    },
+    "uccase9": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "uccase"
+    },
+    "uct-subprob": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "uct"
+    },
+    "unitcal_7": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "unitcal"
+    },
+    "var-smallemery-m6j6": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "var"
+    },
+    "wachplan": {
+      "stratum": "hard_tree",
+      "sub_stratum": "has_feasible",
+      "family": "wachplan"
+    }
+  }
+}
