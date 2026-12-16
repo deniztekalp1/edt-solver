@@ -19,6 +19,9 @@ pub mod heuristics;
 mod in_tree_heur;
 mod leaf;
 mod node;
+mod node_cut_rows;
+mod node_cut_sep;
+mod node_cuts;
 mod parallel;
 pub mod polish;
 mod root;
@@ -59,6 +62,7 @@ use crate::search::types::{
 };
 use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
+use crate::toggles::Component;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -81,6 +85,7 @@ struct TreeEnv<'a> {
     debug_sol: Option<&'a DebugSolution>,
     budget: Budget,
     obj_is_integral: bool,
+    enable_cuts: bool,
     effective_node_limit: Option<u64>,
     num_workers: usize,
 }
@@ -107,6 +112,9 @@ struct TreeState {
     conflict_ws: ConflictWorkspace,
     pseudocosts: Pseudocosts,
     sb_lp_iters: u64,
+    node_cuts_applied: u64,
+    node_cut_lp_iters: u64,
+    node_cut_zero_gain_streak: u32,
     global_unit_fixings: usize,
     last_global_prop_fixings: usize,
     open_nodes: BinaryHeap<SearchNode>,
@@ -178,6 +186,9 @@ impl TreeState {
             conflict_ws,
             pseudocosts: Pseudocosts::new(n),
             sb_lp_iters: 0,
+            node_cuts_applied: 0,
+            node_cut_lp_iters: 0,
+            node_cut_zero_gain_streak: 0,
             global_unit_fixings: 0,
             last_global_prop_fixings: 0,
             open_nodes: BinaryHeap::new(),
@@ -355,6 +366,10 @@ pub fn run_branch_and_bound(
     cut_hook: Option<CutHook<'_>>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
+    let enable_cuts = (cut_hook.is_some() || config.allow_submip)
+        && (config.toggles.is_enabled(Component::Gmi)
+            || config.toggles.is_enabled(Component::Cmir)
+            || config.toggles.is_enabled(Component::KnapsackCover));
     let root_env = RootEnv {
         orig_problem: prob.orig,
         config,
@@ -373,6 +388,7 @@ pub fn run_branch_and_bound(
         debug_sol,
         budget,
         obj_is_integral,
+        enable_cuts,
         effective_node_limit: match (budget.node_limit(), config.max_nodes) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

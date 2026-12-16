@@ -12,8 +12,8 @@ use crate::search::leaf::{
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, record_unresolved_dual,
     resolve_integral_leaf,
 };
+use crate::search::node_cuts::{try_serial_local_rc_fix, try_shallow_node_cuts};
 use crate::search::root_heuristics::run_serial_node_heuristics;
-use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible,
     make_branch_children, round_min_dual, to_min_obj,
@@ -373,7 +373,7 @@ fn handle_serial_integral_leaf(
 fn process_optimal_serial_node(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
-    node: SearchNode,
+    mut node: SearchNode,
     mut lp_sol: LpSolution,
     dbg_in_node: bool,
 ) -> LoopControl {
@@ -427,50 +427,19 @@ fn process_optimal_serial_node(
         return LoopControl::Continue;
     }
 
+    if try_shallow_node_cuts(
+        env,
+        st,
+        &mut node,
+        (&lp_sol, dbg_in_node),
+        &mut node_safe_min_dual,
+    ) {
+        return LoopControl::Continue;
+    }
+
     let mut extra_changes = node.bound_changes;
-    if let Some(best_min) = st.inc.min_obj
-        && let Some(exact_dual) = lp_sol.safe_dual_bound
-    {
-        let rc_in = RcFixInput {
-            reduced: &st.reduced,
-            reduced_costs: &lp_sol.reduced_costs,
-            basis: &lp_sol.basis,
-            exact_dual,
-            orig_sense: env.orig_problem.obj_sense,
-            inc_min_obj: best_min,
-        };
-        if !apply_local_reduced_cost_fixing(
-            &rc_in,
-            &mut st.node_lb,
-            &mut st.node_ub,
-            &mut extra_changes,
-        ) {
-            let still_better = debug_sol_in_node(
-                env.debug_sol,
-                env.orig_problem,
-                &st.map.reduced_to_orig,
-                st.inc.min_obj,
-                (&st.root_lb, &st.root_ub),
-            );
-            paranoia_assert_node_not_pruned(dbg_in_node && still_better, "node_local_rc_infeas");
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            if !st.maybe_propagate_global_units() {
-                st.open_nodes.clear();
-                st.active_plunge = None;
-                return LoopControl::Break;
-            }
-            st.plunge_steps = 0;
-            return LoopControl::Continue;
-        }
-        paranoia_check_node_bounds(
-            dbg_in_node,
-            env.debug_sol,
-            env.orig_problem,
-            &st.map.reduced_to_orig,
-            st.inc.min_obj,
-            (&st.node_lb, &st.node_ub),
-            "node_local_rc_fix",
-        );
+    if let Some(ctrl) = try_serial_local_rc_fix(env, st, &lp_sol, &mut extra_changes, dbg_in_node) {
+        return ctrl;
     }
 
     branch_serial_node(
