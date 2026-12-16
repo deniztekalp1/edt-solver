@@ -53,12 +53,8 @@ ALL_CUTS = [
     "knapsack_cover",
     "zero_half",
     "gmi",
-    "mixing_flow",
-    "disjunctive",
     "clique_cuts",
     "implied_bound_cuts",
-    "node_cuts",
-    "global_cut_pool",
 ]
 ALL_HEURISTICS = [
     "rounding",
@@ -68,8 +64,6 @@ ALL_HEURISTICS = [
     "rins_dive",
     "rins_submip",
     "polish_1opt",
-    "repair",
-    "local_branching",
     "polish_2opt",
 ]
 ALL_OTHER = [

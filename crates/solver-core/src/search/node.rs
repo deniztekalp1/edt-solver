@@ -12,13 +12,12 @@ use crate::search::leaf::{
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, record_unresolved_dual,
     resolve_integral_leaf,
 };
-use crate::search::node_cuts::{try_serial_local_rc_fix, try_shallow_node_cuts};
-use crate::search::repair::run_node_repair_and_crossover;
 use crate::search::restart::{
     apply_sb_common_deductions, pop_adaptive_serial_node, push_domain_fixed_child,
     push_serial_branch_children, select_tree_branch_decision,
 };
 use crate::search::root_heuristics::run_serial_node_heuristics;
+use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, round_min_dual,
     to_min_obj,
@@ -408,7 +407,7 @@ fn handle_serial_integral_leaf(
 fn process_optimal_serial_node(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
-    mut node: SearchNode,
+    node: SearchNode,
     mut lp_sol: LpSolution,
     dbg_in_node: bool,
 ) -> LoopControl {
@@ -459,26 +458,13 @@ fn process_optimal_serial_node(
     }
 
     if env.config.enable_heuristics {
-        let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol)
-            || run_node_repair_and_crossover(env, st, node.id, node_safe_min_dual, &lp_sol);
+        let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol);
         st.fathom_unresolved_nodes();
         if pruned {
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
             st.plunge_steps = 0;
             return LoopControl::Continue;
         }
-    }
-
-    let cut_pruned = try_shallow_node_cuts(
-        env,
-        st,
-        &mut node,
-        (&lp_sol, dbg_in_node),
-        &mut node_safe_min_dual,
-    );
-    st.fathom_unresolved_nodes();
-    if cut_pruned {
-        return LoopControl::Continue;
     }
 
     let mut extra_changes = node.bound_changes;

@@ -10,18 +10,13 @@ use crate::search::heuristics::{
 use crate::search::in_tree_heur::try_feasibility_pump;
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::root::{RootEnv, RootIterData, RootState};
-use crate::search::submip::{
-    LocalBranchingInput, SubMipReq, relative_gap, try_local_branching_submip, try_rens_submip,
-    try_rins_submip,
-};
+use crate::search::submip::{SubMipReq, relative_gap, try_rens_submip, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::types::{gap_closed, to_min_obj};
 use crate::stats::LpTelemetry;
 use crate::toggles::Component;
 
-const ROOT_LB_MIN_GAP: f64 = 0.005;
-const ROOT_LB_ESCALATE_GAP: f64 = 0.01;
-const ROOT_LB_MAX_FOLLOWUPS: usize = 2;
+const ROOT_POLISH_MIN_GAP: f64 = 0.005;
 
 fn run_root_lp_heur<F>(
     env: &RootEnv<'_>,
@@ -115,7 +110,7 @@ pub(super) fn run_pre_cut_heuristics(
             || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
             |orig_db| orig_db.to_min(env.orig_problem.obj_sense).value(),
         );
-        if relative_gap(best_min, cur_min_dual) > ROOT_LB_MIN_GAP {
+        if relative_gap(best_min, cur_min_dual) > ROOT_POLISH_MIN_GAP {
             run_root_2opt_swap_polish(env, st, iter, restart_idx, 0.10, 20);
         }
     }
@@ -367,9 +362,6 @@ fn run_root_incumbent_polish(
     {
         run_root_2opt_swap_polish(env, st, iter, restart_idx, 0.15, 35);
     }
-    if restart_idx == 0 || inc_changed {
-        run_root_local_branching(env, st, iter, restart_idx);
-    }
     run_root_rins_submip_polish(env, st, iter, restart_idx);
 }
 
@@ -522,59 +514,6 @@ where
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
     improved
-}
-
-fn run_root_local_branching(
-    env: &RootEnv<'_>,
-    st: &mut RootState,
-    iter: &RootIterData,
-    restart_idx: u32,
-) {
-    let root_dual = st.root_min_dual;
-    for pass in 0..=ROOT_LB_MAX_FOLLOWUPS {
-        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
-            return;
-        };
-        let min_gap = if pass == 0 {
-            ROOT_LB_MIN_GAP
-        } else {
-            ROOT_LB_ESCALATE_GAP
-        };
-        let rem_total = env.budget.remaining_secs();
-        if rem_total <= 0.20
-            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-            || relative_gap(best_min, root_dual) <= min_gap
-        {
-            return;
-        }
-        let seed = env
-            .config
-            .seed
-            .wrapping_add(647 + u64::from(restart_idx) * 53 + (pass as u64) * 19);
-        let cap_s = (rem_total * if pass == 0 { 0.10 } else { 0.07 }).min(0.28);
-        let radius_bump = pass * 4;
-        let improved = run_root_submip(
-            env,
-            st,
-            iter,
-            Component::LocalBranching,
-            (50, cap_s, seed),
-            |req, iters, sub_lp| {
-                let lb_in = LocalBranchingInput {
-                    req: *req,
-                    inc_orig_sol: &inc_sol,
-                    best_min_obj: best_min,
-                    dual_min_bound: root_dual,
-                    max_lp_iters: Some(4_000),
-                    radius_bump,
-                };
-                try_local_branching_submip(&lb_in, iters, sub_lp)
-            },
-        );
-        if !improved {
-            break;
-        }
-    }
 }
 
 fn run_root_rins_submip_polish(

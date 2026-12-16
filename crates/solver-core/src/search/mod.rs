@@ -10,7 +10,6 @@
 
 mod branching;
 mod conflict;
-mod cut_pool;
 pub mod diving;
 mod fbbt;
 pub mod feas_jump;
@@ -20,12 +19,8 @@ pub mod heuristics;
 mod in_tree_heur;
 mod leaf;
 mod node;
-mod node_cut_rows;
-mod node_cut_sep;
-mod node_cuts;
 mod parallel;
 pub mod polish;
-mod repair;
 mod restart;
 mod root;
 mod root_heuristics;
@@ -52,13 +47,10 @@ use crate::search::conflict::{
     ConflictModel, ConflictPool, ConflictWorkspace, FarkasLearnResult, learn_conflict_from_node,
     learn_farkas_conflict,
 };
-use crate::search::cut_pool::GlobalCutPool;
 use crate::search::fbbt::FbbtWork;
 use crate::search::heur_schedule::InTreeHeurState;
-use crate::search::heuristics::ElitePool;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
-use crate::search::repair::RepairSchedule;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
 };
@@ -70,7 +62,6 @@ use crate::search::types::{
 };
 use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
-use crate::toggles::Component;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -94,7 +85,6 @@ struct TreeEnv<'a> {
     debug_sol: Option<&'a DebugSolution>,
     budget: Budget,
     obj_is_integral: bool,
-    enable_cuts: bool,
     effective_node_limit: Option<u64>,
     num_workers: usize,
 }
@@ -122,13 +112,9 @@ struct TreeState {
     conflict_ws: ConflictWorkspace,
     pseudocosts: Pseudocosts,
     pc_var: PseudocostVariance,
-    global_cut_pool: GlobalCutPool,
     restart: RestartState,
     root_basis: Option<Arc<Basis>>,
     sb_lp_iters: u64,
-    node_cuts_applied: u64,
-    node_cut_lp_iters: u64,
-    node_cut_zero_gain_streak: u32,
     global_unit_fixings: usize,
     last_global_prop_fixings: usize,
     open_nodes: BinaryHeap<SearchNode>,
@@ -137,8 +123,6 @@ struct TreeState {
     nodes_processed: u64,
     root_min_dual: f64,
     inc: IncumbentTracker,
-    elite_pool: ElitePool,
-    repair_sched: RepairSchedule,
     metrics: SearchMetrics,
     trace: Vec<TraceEvent>,
     par_workers: Vec<ParallelWorker>,
@@ -154,16 +138,7 @@ struct TreeState {
 }
 
 impl TreeState {
-    #[cfg(test)]
     fn from_root(ready: RootReady, num_workers: usize) -> (Self, Vec<f64>, Arc<Basis>, f64) {
-        Self::from_root_with_pool(ready, num_workers, true)
-    }
-
-    fn from_root_with_pool(
-        ready: RootReady,
-        num_workers: usize,
-        enable_global_cut_pool: bool,
-    ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
         let root_lb = ready.lp.col_lb.clone();
         let root_ub = ready.lp.col_ub.clone();
@@ -191,12 +166,6 @@ impl TreeState {
         let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
 
         let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
-        let repair_sched = RepairSchedule::new(ready.metrics.lp_iters, ready.inc.min_obj);
-        let global_cut_pool = if enable_global_cut_pool {
-            GlobalCutPool::from_root_lp(&ready.lp)
-        } else {
-            GlobalCutPool::new()
-        };
         let restart = RestartState::new(
             &ready.int_vars,
             &root_lb,
@@ -227,13 +196,9 @@ impl TreeState {
             conflict_ws,
             pseudocosts: Pseudocosts::new(n),
             pc_var: PseudocostVariance::new(n),
-            global_cut_pool,
             restart,
             root_basis: Some(Arc::clone(&root_basis)),
             sb_lp_iters: 0,
-            node_cuts_applied: 0,
-            node_cut_lp_iters: 0,
-            node_cut_zero_gain_streak: 0,
             global_unit_fixings: 0,
             last_global_prop_fixings: 0,
             open_nodes: BinaryHeap::new(),
@@ -242,8 +207,6 @@ impl TreeState {
             nodes_processed: 1,
             root_min_dual: ready.root_min_dual,
             inc: ready.inc,
-            elite_pool: ready.elite_pool,
-            repair_sched,
             metrics: ready.metrics,
             trace: ready.trace,
             par_workers,
@@ -374,7 +337,6 @@ impl TreeState {
         node_id: NodeId,
         budget: Budget,
     ) -> bool {
-        self.elite_pool.try_insert(orig_problem, &orig_vals);
         let accepted =
             self.inc
                 .try_accept(orig_problem, orig_vals, node_id, budget, &mut self.trace);
@@ -480,11 +442,6 @@ pub fn run_branch_and_bound(
     cut_hook: Option<CutHook<'_>>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
-    let enable_cuts = (cut_hook.is_some() || config.allow_submip)
-        && config.toggles.is_enabled(Component::NodeCuts)
-        && (config.toggles.is_enabled(Component::Gmi)
-            || config.toggles.is_enabled(Component::Cmir)
-            || config.toggles.is_enabled(Component::KnapsackCover));
     let root_env = RootEnv {
         orig_problem: prob.orig,
         config,
@@ -503,18 +460,13 @@ pub fn run_branch_and_bound(
         debug_sol,
         budget,
         obj_is_integral,
-        enable_cuts,
         effective_node_limit: match (budget.node_limit(), config.max_nodes) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         },
         num_workers: config.threads.max(1),
     };
-    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root_with_pool(
-        ready,
-        env.num_workers,
-        config.toggles.is_enabled(Component::GlobalCutPool),
-    );
+    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(ready, env.num_workers);
 
     let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
     if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
