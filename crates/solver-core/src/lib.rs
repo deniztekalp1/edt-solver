@@ -8,6 +8,7 @@ pub mod lp;
 pub mod paranoia;
 pub mod presolve;
 pub mod problem;
+pub mod reformulate;
 pub mod search;
 pub mod solve;
 pub mod stats;

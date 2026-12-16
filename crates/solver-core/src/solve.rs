@@ -6,12 +6,14 @@ use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::{MipProblem, ObjSense, RowSense};
+use crate::reformulate::{PatternReformulation, ReformulatedMip, try_pattern_reformulation};
+use crate::search::heuristics::verify_original_solution;
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
 use crate::stats::{
     MatrixDimensions, PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent,
     compute_primal_dual_integral,
 };
-use crate::toggles::SolverToggles;
+use crate::toggles::{Component, SolverToggles};
 use crate::types::VerifiedOutcome;
 
 /// Runtime options passed from the CLI or library caller.
@@ -74,6 +76,14 @@ struct FinishMetrics {
 /// Runs the MIP solver on `problem` with `config`.
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
+    solve_mip_inner(problem, config, true)
+}
+
+fn solve_mip_inner(
+    problem: &MipProblem,
+    config: &SolveConfig,
+    allow_reformulation: bool,
+) -> SolveOutput {
     let solve_timer = Timer::start();
     let budget = Budget::from_config(
         config.deterministic,
@@ -98,23 +108,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         &config.toggles,
     );
     let presolve_s = presolve_timer.elapsed_s();
-    let (orig_rows, orig_nnz) = count_active_rows_nnz(problem);
-    let (presolved_rows, presolved_nnz) = count_active_rows_nnz(&pre.reduced);
-    let pre_telemetry = SubsystemTelemetry {
-        matrix: MatrixDimensions {
-            orig_rows,
-            orig_cols: problem.num_vars(),
-            orig_nnz,
-            presolved_rows,
-            presolved_cols: pre.reduced.num_vars(),
-            presolved_nnz,
-        },
-        presolve_fixed_vars: pre.stats.vars_fixed as u64,
-        presolve_removed_rows: pre.stats.rows_removed as u64,
-        presolve_substitutions: pre.stats.vars_substituted as u64,
-        presolve_passes: pre.stats.passes.clone(),
-        ..SubsystemTelemetry::default()
-    };
+    let pre_telemetry = build_pre_telemetry(problem, &pre);
 
     if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
     {
@@ -129,6 +123,22 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
             telemetry: pre_telemetry,
         };
         return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
+    }
+
+    // Stage 1.5: Exact identical-block pattern reformulation (Dantzig-Wolfe aggregation).
+    if allow_reformulation && config.toggles.is_enabled(Component::PatternReformulation) {
+        let ctx = ReformCtx {
+            problem,
+            config,
+            pre: &pre,
+            budget,
+            solve_timer,
+            presolve_s,
+            pre_telemetry: &pre_telemetry,
+        };
+        if let Some(output) = try_stage_reformulation(&ctx, &mut trace) {
+            return output;
+        }
     }
 
     // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex.
@@ -181,6 +191,220 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         solution,
     );
     finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
+}
+
+struct ReformCtx<'a> {
+    problem: &'a MipProblem,
+    config: &'a SolveConfig,
+    pre: &'a crate::presolve::PresolveOutput,
+    budget: Budget,
+    solve_timer: Timer,
+    presolve_s: f64,
+    pre_telemetry: &'a SubsystemTelemetry,
+}
+
+fn try_stage_reformulation(
+    ctx: &ReformCtx<'_>,
+    trace: &mut Vec<TraceEvent>,
+) -> Option<SolveOutput> {
+    match try_pattern_reformulation(&ctx.pre.reduced) {
+        PatternReformulation::Unchanged => None,
+        PatternReformulation::Infeasible => {
+            #[cfg(feature = "paranoia")]
+            assert!(
+                ctx.config.debug_solution.is_none(),
+                "PARANOIA: pattern reformulation declared problem infeasible while debug_solution exists"
+            );
+            let zero_metrics = FinishMetrics {
+                nodes: 0,
+                lp_iters: 0,
+                cuts_applied: 0,
+                phases: PhaseTimings {
+                    presolve_s: ctx.presolve_s,
+                    ..PhaseTimings::default()
+                },
+                telemetry: ctx.pre_telemetry.clone(),
+            };
+            let outcome = VerifiedOutcome::new(
+                ctx.problem.obj_sense,
+                SolveStatus::Infeasible,
+                None,
+                None,
+                None,
+            );
+            Some(finish_output(
+                ctx.problem,
+                ctx.config,
+                outcome,
+                zero_metrics,
+                ctx.solve_timer,
+                std::mem::take(trace),
+            ))
+        }
+        PatternReformulation::Reformulated(ref_mip) => Some(solve_via_reformulation(
+            ctx,
+            &ref_mip,
+            std::mem::take(trace),
+        )),
+    }
+}
+
+fn solve_via_reformulation(
+    ctx: &ReformCtx<'_>,
+    ref_mip: &ReformulatedMip,
+    mut trace: Vec<TraceEvent>,
+) -> SolveOutput {
+    let pre_elapsed_s = ctx.solve_timer.elapsed_s();
+    let mapped_dbg = ctx.config.debug_solution.as_ref().and_then(|dbg| {
+        let pre_dbg = dbg.project(&ctx.pre.map.reduced_to_orig);
+        let mapped = ref_mip.map_debug_solution(&pre_dbg);
+        #[cfg(feature = "paranoia")]
+        assert!(
+            mapped.is_some(),
+            "PARANOIA: pattern reformulation failed to map debug_solution into pattern space"
+        );
+        mapped
+    });
+    let sub_time = if ctx.config.deterministic {
+        ctx.config.time_limit_s
+    } else {
+        ctx.budget.remaining_secs().max(0.0)
+    };
+    let sub_cfg = SolveConfig {
+        time_limit_s: sub_time,
+        threads: ctx.config.threads,
+        seed: ctx.config.seed,
+        deterministic: ctx.config.deterministic,
+        node_limit: ctx.config.node_limit,
+        lp_iter_limit: ctx.config.lp_iter_limit,
+        debug_solution: mapped_dbg,
+        verbose: ctx.config.verbose,
+        toggles: ctx.config.toggles.clone(),
+    };
+    let sub_out = solve_mip_inner(&ref_mip.model, &sub_cfg, false);
+
+    let verified_sol = sub_out.solution.as_ref().and_then(|sol| {
+        let pre_vals = ref_mip.reconstruct_presolved(&sol.values)?;
+        let orig_vals = ctx.pre.map.unmap_solution(&pre_vals);
+        let orig_obj = verify_original_solution(ctx.problem, &orig_vals)?;
+        Some(Solution {
+            obj_value: orig_obj,
+            values: orig_vals,
+        })
+    });
+
+    let mut status = sub_out.stats.status;
+    let primal_bound = verified_sol.as_ref().map(|s| s.obj_value);
+    if status == SolveStatus::Optimal && verified_sol.is_none() {
+        status = SolveStatus::Unknown;
+    }
+    let dual_bound = match status {
+        SolveStatus::Infeasible | SolveStatus::Unbounded => None,
+        _ => sub_out
+            .stats
+            .dual_bound
+            .or_else(|| compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub)),
+    };
+
+    let metrics = merge_reform_trace_and_metrics(
+        ctx,
+        sub_out,
+        pre_elapsed_s,
+        verified_sol.is_some(),
+        &mut trace,
+    );
+    let outcome = VerifiedOutcome::new(
+        ctx.problem.obj_sense,
+        status,
+        primal_bound,
+        dual_bound,
+        verified_sol,
+    );
+    finish_output(
+        ctx.problem,
+        ctx.config,
+        outcome,
+        metrics,
+        ctx.solve_timer,
+        trace,
+    )
+}
+
+fn merge_reform_trace_and_metrics(
+    ctx: &ReformCtx<'_>,
+    sub_out: SolveOutput,
+    pre_elapsed_s: f64,
+    has_verified_sol: bool,
+    trace: &mut Vec<TraceEvent>,
+) -> FinishMetrics {
+    for ev in sub_out.trace {
+        match ev {
+            TraceEvent::RootBound {
+                dual_bound,
+                elapsed_s,
+            } => trace.push(TraceEvent::RootBound {
+                dual_bound,
+                elapsed_s: pre_elapsed_s + elapsed_s,
+            }),
+            TraceEvent::Incumbent {
+                node,
+                primal_bound,
+                elapsed_s,
+            } if has_verified_sol => trace.push(TraceEvent::Incumbent {
+                node,
+                primal_bound,
+                elapsed_s: pre_elapsed_s + elapsed_s,
+            }),
+            TraceEvent::Start { .. } | TraceEvent::Finish { .. } | TraceEvent::Incumbent { .. } => {
+            }
+        }
+    }
+
+    let mut telemetry = sub_out.stats.telemetry;
+    telemetry.matrix.orig_rows = ctx.pre_telemetry.matrix.orig_rows;
+    telemetry.matrix.orig_cols = ctx.pre_telemetry.matrix.orig_cols;
+    telemetry.matrix.orig_nnz = ctx.pre_telemetry.matrix.orig_nnz;
+    telemetry.presolve_fixed_vars += ctx.pre_telemetry.presolve_fixed_vars;
+    telemetry.presolve_removed_rows += ctx.pre_telemetry.presolve_removed_rows;
+    telemetry.presolve_substitutions += ctx.pre_telemetry.presolve_substitutions;
+
+    FinishMetrics {
+        nodes: sub_out.stats.nodes,
+        lp_iters: sub_out.stats.lp_iters,
+        cuts_applied: sub_out.stats.cuts_applied,
+        phases: PhaseTimings {
+            parse_s: 0.0,
+            presolve_s: ctx.presolve_s + sub_out.stats.phases.presolve_s,
+            root_lp_s: sub_out.stats.phases.root_lp_s,
+            cuts_s: sub_out.stats.phases.cuts_s,
+            heuristics_s: sub_out.stats.phases.heuristics_s,
+            search_s: sub_out.stats.phases.search_s,
+        },
+        telemetry,
+    }
+}
+
+fn build_pre_telemetry(
+    problem: &MipProblem,
+    pre: &crate::presolve::PresolveOutput,
+) -> SubsystemTelemetry {
+    let (orig_rows, orig_nnz) = count_active_rows_nnz(problem);
+    let (presolved_rows, presolved_nnz) = count_active_rows_nnz(&pre.reduced);
+    SubsystemTelemetry {
+        matrix: MatrixDimensions {
+            orig_rows,
+            orig_cols: problem.num_vars(),
+            orig_nnz,
+            presolved_rows,
+            presolved_cols: pre.reduced.num_vars(),
+            presolved_nnz,
+        },
+        presolve_fixed_vars: pre.stats.vars_fixed as u64,
+        presolve_removed_rows: pre.stats.rows_removed as u64,
+        presolve_substitutions: pre.stats.vars_substituted as u64,
+        presolve_passes: pre.stats.passes.clone(),
+        ..SubsystemTelemetry::default()
+    }
 }
 
 fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {

@@ -34,6 +34,8 @@ pub enum Component {
     RinsDive,
     RinsSubmip,
     Polish1Opt,
+    // Reformulations
+    PatternReformulation,
 }
 
 impl Component {
@@ -63,6 +65,7 @@ impl Component {
             Self::RinsDive => "rins_dive",
             Self::RinsSubmip => "rins_submip",
             Self::Polish1Opt => "polish_1opt",
+            Self::PatternReformulation => "pattern_reformulation",
         }
     }
 
@@ -92,6 +95,7 @@ impl Component {
             "rins_dive" => Some(Self::RinsDive),
             "rins_submip" => Some(Self::RinsSubmip),
             "polish_1opt" => Some(Self::Polish1Opt),
+            "pattern_reformulation" => Some(Self::PatternReformulation),
             _ => None,
         }
     }
@@ -120,6 +124,7 @@ impl Component {
         Self::RinsDive,
         Self::RinsSubmip,
         Self::Polish1Opt,
+        Self::PatternReformulation,
     ];
 }
 
