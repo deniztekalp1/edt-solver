@@ -15,7 +15,7 @@ use crate::gpu::{
     TrajectorySummary, select_winning_tids,
 };
 
-const WORKGROUP_SIZE: u32 = 64;
+const WORKGROUP_SIZE: u32 = 32;
 const WGSL_SOURCE: &str = include_str!("fj_kernel.wgsl");
 
 const GATHER_WGSL_SOURCE: &str = r"
@@ -32,7 +32,7 @@ struct GatherParams {
 @group(0) @binding(3) var<storage, read> slots: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out_x: array<f32>;
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(32)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = gid.x;
     let slot = gid.y;
@@ -208,6 +208,7 @@ fn pack_device_inputs(
             + model.col_starts.len()
             + model.col_rows.len()
             + model.is_bin.len()
+            + model.obj_cols.len()
             + 4,
     );
     let off_row_starts = u32_meta.len() as u32;
@@ -220,6 +221,8 @@ fn pack_device_inputs(
     u32_meta.extend_from_slice(&model.col_rows);
     let off_is_bin = u32_meta.len() as u32;
     u32_meta.extend_from_slice(&model.is_bin);
+    let off_obj_cols = u32_meta.len() as u32;
+    u32_meta.extend_from_slice(&model.obj_cols);
     if u32_meta.is_empty() {
         u32_meta.push(0);
     }
@@ -286,9 +289,9 @@ fn pack_device_inputs(
         off_col_ub,
         off_obj,
         off_lp_hint,
-        0,
-        0,
-        0,
+        model.inv_obj_scale.to_bits(),
+        model.obj_cols.len() as u32,
+        off_obj_cols,
     ];
 
     PackedInputs {
@@ -677,6 +680,44 @@ mod tests {
                 (gpu_obj - cpu_obj).abs() <= 1e-6,
                 "GPU obj {gpu_obj} differed from CPU reference obj {cpu_obj}"
             );
+        }
+    }
+
+    #[test]
+    fn metal_gpu_matches_cpu_reference_on_equality_assignment_portfolio() {
+        let prob = crate::gpu::tests::synthetic_assignment_mip();
+        let map = identity_map(&prob);
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let scaled = ScaledLpModel::from_lp(&lp);
+
+        let gpu_cfg = GpuPrimalConfig {
+            trajectories: 64,
+            steps: 128,
+            seed: 42,
+            backend: GpuBackend::MetalGpu,
+        };
+        let cpu_cfg = GpuPrimalConfig {
+            backend: GpuBackend::CpuReference,
+            ..gpu_cfg
+        };
+        let gpu_out = run_batched_primal_search(&prob, &prob, &map, scaled.clone(), None, gpu_cfg);
+        let cpu_out = run_batched_primal_search(&prob, &prob, &map, scaled, None, cpu_cfg);
+
+        assert_eq!(
+            gpu_out.report.feasible_trajectories, cpu_out.report.feasible_trajectories,
+            "GPU and CPU feasible counts should match on 4-role assignment portfolio"
+        );
+        assert_eq!(
+            gpu_out.report.distinct_verified_solutions, cpu_out.report.distinct_verified_solutions,
+            "GPU and CPU distinct verified solution counts should match"
+        );
+        assert!(gpu_out.best_solution.is_some());
+        if let (Some((gpu_obj, gpu_vals)), Some((cpu_obj, _))) =
+            (gpu_out.best_solution, cpu_out.best_solution)
+        {
+            assert_eq!(verify_original_solution(&prob, &gpu_vals), Some(gpu_obj));
+            assert!((gpu_obj - 6.0).abs() <= 1e-6, "expected 6.0, got {gpu_obj}");
+            assert!((gpu_obj - cpu_obj).abs() <= 1e-6);
         }
     }
 }

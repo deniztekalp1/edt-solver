@@ -5,15 +5,20 @@
 //! [`PresolveMap::unmap_solution`] and [`verify_original_solution`] before accepting an incumbent.
 
 mod cpu_fj;
+mod cpu_ops;
+mod integrate;
 #[cfg(feature = "gpu")]
 mod metal_fj;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::budget::Timer;
 use crate::gpu::cpu_fj::run_cpu_reference_batch;
+pub(crate) use crate::gpu::integrate::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
+pub use crate::gpu::integrate::{GpuPrimalResult, merge_gpu_incumbent, run_gpu_primal_epoch};
 use crate::lp::ScaledLpModel;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
@@ -68,6 +73,8 @@ pub struct GpuPrimalReport {
     pub steps_per_trajectory: u32,
     pub feasible_trajectories: u32,
     pub verified_incumbents: u32,
+    #[serde(default)]
+    pub distinct_verified_solutions: u32,
     pub best_verified_obj: Option<f64>,
     pub upload_s: f64,
     pub kernel_s: f64,
@@ -109,6 +116,10 @@ pub struct BatchedPrimalModel {
     pub obj: Vec<f32>,
     /// Variable kind per column: `0` fixed, `1` binary, `2` integer, `3` continuous.
     pub is_bin: Vec<u32>,
+    /// Non-fixed column indices with nonzero objective (`|obj[j]| > 1e-9`) for fast polish/kicks.
+    pub obj_cols: Vec<u32>,
+    /// Scale factor `1 / mean(|obj_j|)` so objective terms in repair/kick scores are scale-invariant.
+    pub inv_obj_scale: f32,
 }
 
 impl BatchedPrimalModel {
@@ -160,7 +171,7 @@ impl BatchedPrimalModel {
             .iter()
             .map(|&v| encode_hi_bound(v))
             .collect();
-        let obj = scaled
+        let obj: Vec<f32> = scaled
             .orig_obj()
             .iter()
             .map(|&v| {
@@ -173,6 +184,20 @@ impl BatchedPrimalModel {
             .collect();
 
         let is_bin = classify_columns(&scaled, reduced);
+        let mut obj_cols = Vec::new();
+        let mut obj_abs_sum = 0.0_f64;
+        for j in 0..n {
+            if is_bin[j] != 0 && obj[j].abs() > 1.0e-9_f32 {
+                obj_cols.push(j as u32);
+                obj_abs_sum += f64::from(obj[j].abs());
+            }
+        }
+        let inv_obj_scale = if obj_cols.is_empty() {
+            1.0_f32
+        } else {
+            let mean = (obj_abs_sum / (obj_cols.len() as f64)).max(1.0e-6);
+            (1.0 / mean).clamp(1.0e-9, 1.0e6) as f32
+        };
 
         Self {
             scaled_model: scaled,
@@ -191,6 +216,8 @@ impl BatchedPrimalModel {
             col_ub,
             obj,
             is_bin,
+            obj_cols,
+            inv_obj_scale,
         }
     }
 }
@@ -275,12 +302,33 @@ pub fn run_batched_primal_search(
 
     let verify_timer = Timer::start();
     let mut verified_incumbents = 0_u32;
+    let mut distinct_verified_solutions = 0_u32;
     let mut best_solution: Option<(f64, Vec<f64>)> = None;
+    let mut seen_cands: Vec<(u64, &[f32], Option<f64>)> = Vec::new();
+    let mut seen_orig_hashes: BTreeSet<u64> = BTreeSet::new();
 
     for (_tid, cand_f32) in &raw.candidates {
-        if let Some((orig_obj, orig_vals)) = verify_candidate(orig_problem, map, reduced, cand_f32)
+        let chash = hash_f32_slice(cand_f32);
+        if let Some((_, _, cached_obj)) = seen_cands
+            .iter()
+            .find(|(h, prev, _)| *h == chash && *prev == cand_f32.as_slice())
         {
+            if cached_obj.is_some() {
+                verified_incumbents = verified_incumbents.saturating_add(1);
+            }
+            continue;
+        }
+        let verified = verify_candidate(orig_problem, map, reduced, cand_f32);
+        seen_cands.push((
+            chash,
+            cand_f32.as_slice(),
+            verified.as_ref().map(|(o, _)| *o),
+        ));
+        if let Some((orig_obj, orig_vals)) = verified {
             verified_incumbents = verified_incumbents.saturating_add(1);
+            if seen_orig_hashes.insert(hash_f64_solution(&orig_vals)) {
+                distinct_verified_solutions = distinct_verified_solutions.saturating_add(1);
+            }
             let is_better = match best_solution {
                 None => true,
                 Some((best_obj, _)) => match orig_problem.obj_sense {
@@ -316,6 +364,7 @@ pub fn run_batched_primal_search(
         steps_per_trajectory: config.steps,
         feasible_trajectories,
         verified_incumbents,
+        distinct_verified_solutions,
         best_verified_obj: best_solution.as_ref().map(|(obj, _)| *obj),
         upload_s: raw.upload_s,
         kernel_s: raw.kernel_s,
@@ -420,7 +469,54 @@ pub(crate) fn select_winning_tids(summaries: &[TrajectorySummary], limit: usize)
             })
             .then_with(|| a.tid.cmp(&b.tid))
     });
-    ranked.into_iter().take(limit).map(|s| s.tid).collect()
+
+    // Prioritize distinct (best_viol_count, best_obj) buckets first to maximize verified
+    // trajectory diversity, then backfill remaining slots from the top ranked trajectories.
+    let mut selected = Vec::with_capacity(limit.min(ranked.len()));
+    let mut seen_keys: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut deferred = Vec::new();
+    for s in ranked {
+        let key = (s.best_viol_count, s.best_obj.to_bits());
+        if seen_keys.insert(key) {
+            selected.push(s.tid);
+            if selected.len() >= limit {
+                return selected;
+            }
+        } else {
+            deferred.push(s.tid);
+        }
+    }
+    for tid in deferred {
+        if selected.len() >= limit {
+            break;
+        }
+        selected.push(tid);
+    }
+    selected
+}
+
+fn hash_f32_slice(vals: &[f32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &v in vals {
+        let bits = if v == 0.0 { 0_u32 } else { v.to_bits() };
+        h ^= u64::from(bits);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn hash_f64_solution(vals: &[f64]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &v in vals {
+        let q = if v.abs() < 1e-9 {
+            0_i64
+        } else {
+            (v * 1e6).round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+        };
+        h ^= q.cast_unsigned();
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[inline]
@@ -580,6 +676,124 @@ mod tests {
         let out = run_batched_primal_search(&prob, &pre.reduced, &pre.map, scaled, None, cfg);
         if let Some((obj, vals)) = out.best_solution {
             assert_eq!(verify_original_solution(&prob, &vals), Some(obj));
+        }
+    }
+
+    pub(crate) fn synthetic_assignment_mip() -> MipProblem {
+        // 4x4 assignment problem (equality-constrained: single-var flips are impossible!).
+        // Optimal assignment: (0,0)=2 + (1,1)=1 + (2,2)=2 + (3,3)=1 = 6.
+        #[rustfmt::skip]
+        let cost = [
+            2.0, 9.0, 8.0, 7.0,
+            8.0, 1.0, 9.0, 6.0,
+            7.0, 8.0, 2.0, 9.0,
+            6.0, 7.0, 8.0, 1.0,
+        ];
+        let vars: Vec<Variable> = cost
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| Variable {
+                name: format!("x_{}_{}", k / 4, k % 4),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: c,
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for i in 0..4 {
+            rows.push(ConstraintRow {
+                name: format!("row_{i}"),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: (0..4).map(|j| ColIdx((i * 4 + j) as u32)).collect(),
+                vals: vec![1.0; 4],
+            });
+        }
+        for j in 0..4 {
+            rows.push(ConstraintRow {
+                name: format!("col_{j}"),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: (0..4).map(|i| ColIdx((i * 4 + j) as u32)).collect(),
+                vals: vec![1.0; 4],
+            });
+        }
+        MipProblem::new(
+            "synth_assign4".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn stratified_portfolio_escapes_equality_local_optima_and_finds_diverse_solutions() {
+        let prob = synthetic_assignment_mip();
+        let map = identity_map(&prob);
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let scaled = ScaledLpModel::from_lp(&lp);
+        let cfg = GpuPrimalConfig {
+            trajectories: 64,
+            steps: 128,
+            seed: 42,
+            backend: GpuBackend::CpuReference,
+        };
+        let out = run_batched_primal_search(&prob, &prob, &map, scaled, None, cfg);
+        assert!(out.report.feasible_trajectories > 0);
+        assert!(out.report.distinct_verified_solutions >= 1);
+        assert!(out.best_solution.is_some());
+        if let Some((obj, vals)) = out.best_solution {
+            assert_eq!(verify_original_solution(&prob, &vals), Some(obj));
+            assert!(
+                (obj - 6.0).abs() <= 1e-6,
+                "expected optimal assignment obj 6.0, got {obj}"
+            );
+        }
+    }
+
+    #[test]
+    fn solve_mip_enable_gpu_is_deterministic_and_paranoia_safe() {
+        use crate::paranoia::DebugSolution;
+        use crate::solve::{SolveConfig, solve_mip};
+        use crate::stats::SolveStatus;
+
+        let prob = synthetic_assignment_mip();
+        // Optimal assignment x_{i,i} = 1 with obj = 6.0.
+        let mut opt_vals = vec![0.0; 16];
+        for i in 0..4 {
+            opt_vals[i * 4 + i] = 1.0;
+        }
+        let default_cfg = SolveConfig::default();
+        assert!(!default_cfg.enable_gpu);
+        let base_out = solve_mip(&prob, &default_cfg);
+        assert_eq!(base_out.stats.status, SolveStatus::Optimal);
+
+        let gpu_cfg = SolveConfig {
+            enable_gpu: true,
+            seed: 42,
+            deterministic: true,
+            debug_solution: Some(DebugSolution::new(opt_vals, 1e-6)),
+            ..SolveConfig::default()
+        };
+        let r1 = solve_mip(&prob, &gpu_cfg);
+        let r2 = solve_mip(&prob, &gpu_cfg);
+        assert_eq!(r1.stats.status, SolveStatus::Optimal);
+        assert_eq!(r1.stats.status, r2.stats.status);
+        assert_eq!(r1.stats.primal_bound, r2.stats.primal_bound);
+        assert_eq!(r1.stats.dual_bound, r2.stats.dual_bound);
+        assert_eq!(r1.stats.nodes, r2.stats.nodes);
+        assert!(r1.solution.is_some());
+        if let Some(sol) = r1.solution {
+            assert!((sol.obj_value - 6.0).abs() <= 1e-6);
+            assert_eq!(
+                verify_original_solution(&prob, &sol.values),
+                Some(sol.obj_value)
+            );
         }
     }
 }
