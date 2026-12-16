@@ -10,18 +10,12 @@ use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::MipProblem;
-use crate::reformulate::components::{ComponentSolveEnv, solve_decomposed_components};
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
 };
-use crate::reformulate::{
-    PatternReformulation, ReformulatedMip, try_pattern_reformulation_with_budget,
-};
-use crate::search::heuristics::verify_original_solution;
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
 use crate::solve::metrics::{
-    FinishMetrics, build_pre_telemetry, build_search_finish_metrics, count_active_rows_nnz,
-    finish_output, merge_reform_trace_and_metrics,
+    FinishMetrics, build_pre_telemetry, build_search_finish_metrics, finish_output,
 };
 use crate::stats::{SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
@@ -44,7 +38,7 @@ pub struct SolveConfig {
     pub verbose: bool,
     /// When `true`, runs a deterministic pre-search batched GPU primal epoch after presolve.
     pub enable_gpu: bool,
-    /// When `true`, stops immediately after Stage 1 presolve and Stage 1.5 pattern detection.
+    /// When `true`, stops immediately after Stage 1 presolve.
     pub presolve_only: bool,
     /// Optional per-component disable toggles for controlled ablations.
     pub toggles: SolverToggles,
@@ -83,26 +77,9 @@ pub struct SolveOutput {
     pub trace: Vec<TraceEvent>,
 }
 
-#[derive(Clone, Copy)]
-struct StageFlags {
-    allow_pattern: bool,
-    allow_components: bool,
-}
-
 /// Runs the MIP solver on `problem` with `config`.
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
-    solve_mip_inner(
-        problem,
-        config,
-        StageFlags {
-            allow_pattern: true,
-            allow_components: true,
-        },
-    )
-}
-
-fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags) -> SolveOutput {
     let solve_timer = Timer::start();
     let budget = Budget::from_config(
         config.deterministic,
@@ -135,8 +112,7 @@ fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags
         return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
     }
 
-    // Stage 1.5: Exact identical-block pattern reformulation & connected-component decomposition.
-    let ctx = ReformCtx {
+    let ctx = SolveCtx {
         problem,
         config,
         pre: &pre,
@@ -146,26 +122,14 @@ fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags
         pre_telemetry: &pre_telemetry,
     };
     if config.presolve_only {
-        return finish_presolve_only(&ctx, flags.allow_pattern, trace);
-    }
-    if flags.allow_pattern
-        && config.toggles.is_enabled(Component::PatternReformulation)
-        && let Some(output) = try_stage_reformulation(&ctx, &mut trace)
-    {
-        return output;
-    }
-    if flags.allow_components
-        && config.toggles.is_enabled(Component::ConnectedComponents)
-        && let Some(output) = try_stage_components(&ctx, &mut trace)
-    {
-        return output;
+        return finish_presolve_only(&ctx, trace);
     }
 
     // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex (and certified GCD lattice scaling).
     run_search_stage(&ctx, trace)
 }
 
-fn run_search_stage(ctx: &ReformCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutput {
+fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutput {
     let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let gpu_pre = ctx.config.enable_gpu.then(|| {
         run_gpu_pre_search(
@@ -250,7 +214,7 @@ fn run_search_stage(ctx: &ReformCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOut
     ctx.finish(outcome, metrics, out.trace)
 }
 
-struct ReformCtx<'a> {
+struct SolveCtx<'a> {
     problem: &'a MipProblem,
     config: &'a SolveConfig,
     pre: &'a crate::presolve::PresolveOutput,
@@ -260,95 +224,13 @@ struct ReformCtx<'a> {
     pre_telemetry: &'a SubsystemTelemetry,
 }
 
-impl ReformCtx<'_> {
+impl SolveCtx<'_> {
     fn finish(&self, o: VerifiedOutcome, m: FinishMetrics, t: Vec<TraceEvent>) -> SolveOutput {
         finish_output(self.problem, self.config, o, m, self.solve_timer, t)
     }
 }
 
-fn try_stage_components(ctx: &ReformCtx<'_>, trace: &mut Vec<TraceEvent>) -> Option<SolveOutput> {
-    let env = ComponentSolveEnv {
-        orig_problem: ctx.problem,
-        pre: ctx.pre,
-        config: ctx.config,
-        budget: ctx.budget,
-        solve_timer: ctx.solve_timer,
-        presolve_s: ctx.presolve_s,
-    };
-    let mut out_trace = std::mem::take(trace);
-    let Some(comp_res) = solve_decomposed_components(&env, &mut out_trace, |sub, sub_cfg| {
-        solve_mip_inner(
-            sub,
-            sub_cfg,
-            StageFlags {
-                allow_pattern: true,
-                allow_components: false,
-            },
-        )
-    }) else {
-        *trace = out_trace;
-        return None;
-    };
-    let metrics = FinishMetrics {
-        nodes: comp_res.nodes,
-        lp_iters: comp_res.lp_iters,
-        cuts_applied: comp_res.cuts_applied,
-        phases: comp_res.phases,
-        telemetry: ctx.pre_telemetry.clone(),
-    };
-    Some(ctx.finish(comp_res.outcome, metrics, out_trace))
-}
-
-fn finish_pattern_infeasible(
-    ctx: &ReformCtx<'_>,
-    presolve_s: f64,
-    trace: Vec<TraceEvent>,
-) -> SolveOutput {
-    #[cfg(feature = "paranoia")]
-    assert!(
-        ctx.config.debug_solution.is_none(),
-        "PARANOIA: pattern reformulation declared problem infeasible while debug_solution exists"
-    );
-    let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, ctx.pre_telemetry.clone());
-    let outcome = VerifiedOutcome::new(
-        ctx.problem.obj_sense,
-        SolveStatus::Infeasible,
-        None,
-        None,
-        None,
-    );
-    ctx.finish(outcome, zero_metrics, trace)
-}
-
-fn finish_presolve_only(
-    ctx: &ReformCtx<'_>,
-    allow_pattern: bool,
-    trace: Vec<TraceEvent>,
-) -> SolveOutput {
-    let (mut telemetry, mut presolve_s) = (ctx.pre_telemetry.clone(), ctx.presolve_s);
-    if allow_pattern
-        && ctx
-            .config
-            .toggles
-            .is_enabled(Component::PatternReformulation)
-    {
-        let pat_timer = Timer::start();
-        let pat =
-            try_pattern_reformulation_with_budget(&ctx.pre.reduced, ctx.budget.sub_budget(0.25));
-        presolve_s += pat_timer.elapsed_s();
-        match pat {
-            PatternReformulation::Unchanged => {}
-            PatternReformulation::Infeasible => {
-                return finish_pattern_infeasible(ctx, presolve_s, trace);
-            }
-            PatternReformulation::Reformulated(ref_mip) => {
-                let (rows, nnz) = count_active_rows_nnz(&ref_mip.model);
-                telemetry.matrix.presolved_rows = rows;
-                telemetry.matrix.presolved_cols = ref_mip.model.num_vars();
-                telemetry.matrix.presolved_nnz = nnz;
-            }
-        }
-    }
+fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput {
     let status = if ctx.budget.is_time_exceeded() {
         SolveStatus::TimeLimit
     } else {
@@ -358,104 +240,9 @@ fn finish_presolve_only(
     let outcome = VerifiedOutcome::new(ctx.problem.obj_sense, status, None, dual, None);
     ctx.finish(
         outcome,
-        FinishMetrics::presolve_only(presolve_s, 0.0, telemetry),
+        FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone()),
         trace,
     )
-}
-
-fn try_stage_reformulation(
-    ctx: &ReformCtx<'_>,
-    trace: &mut Vec<TraceEvent>,
-) -> Option<SolveOutput> {
-    match try_pattern_reformulation_with_budget(&ctx.pre.reduced, ctx.budget.sub_budget(0.25)) {
-        PatternReformulation::Unchanged => None,
-        PatternReformulation::Infeasible => Some(finish_pattern_infeasible(
-            ctx,
-            ctx.presolve_s,
-            std::mem::take(trace),
-        )),
-        PatternReformulation::Reformulated(ref_mip) => Some(solve_via_reformulation(
-            ctx,
-            &ref_mip,
-            std::mem::take(trace),
-        )),
-    }
-}
-
-fn solve_via_reformulation(
-    ctx: &ReformCtx<'_>,
-    ref_mip: &ReformulatedMip,
-    mut trace: Vec<TraceEvent>,
-) -> SolveOutput {
-    let pre_elapsed_s = ctx.solve_timer.elapsed_s();
-    let mapped_dbg = ctx.config.debug_solution.as_ref().and_then(|dbg| {
-        let pre_dbg = dbg.project(&ctx.pre.map.reduced_to_orig);
-        let mapped = ref_mip.map_debug_solution(&pre_dbg);
-        #[cfg(feature = "paranoia")]
-        assert!(
-            mapped.is_some(),
-            "PARANOIA: pattern reformulation failed to map debug_solution into pattern space"
-        );
-        mapped
-    });
-    let sub_time = if ctx.config.deterministic {
-        ctx.config.time_limit_s
-    } else {
-        ctx.budget.remaining_secs().max(0.0)
-    };
-    let sub_cfg = SolveConfig {
-        time_limit_s: sub_time,
-        debug_solution: mapped_dbg,
-        ..ctx.config.clone()
-    };
-    let sub_out = solve_mip_inner(
-        &ref_mip.model,
-        &sub_cfg,
-        StageFlags {
-            allow_pattern: false,
-            allow_components: false,
-        },
-    );
-
-    let verified_sol = sub_out.solution.as_ref().and_then(|sol| {
-        let pre_vals = ref_mip.reconstruct_presolved(&sol.values)?;
-        let orig_vals = ctx.pre.map.unmap_solution(&pre_vals);
-        let orig_obj = verify_original_solution(ctx.problem, &orig_vals)?;
-        Some(Solution {
-            obj_value: orig_obj,
-            values: orig_vals,
-        })
-    });
-
-    let mut status = sub_out.stats.status;
-    let primal_bound = verified_sol.as_ref().map(|s| s.obj_value);
-    if status == SolveStatus::Optimal && verified_sol.is_none() {
-        status = SolveStatus::Unknown;
-    }
-    let dual_bound = match status {
-        SolveStatus::Infeasible | SolveStatus::Unbounded => None,
-        _ => sub_out
-            .stats
-            .dual_bound
-            .or_else(|| compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub)),
-    };
-
-    let metrics = merge_reform_trace_and_metrics(
-        ctx.presolve_s,
-        ctx.pre_telemetry,
-        sub_out,
-        pre_elapsed_s,
-        verified_sol.is_some(),
-        &mut trace,
-    );
-    let outcome = VerifiedOutcome::new(
-        ctx.problem.obj_sense,
-        status,
-        primal_bound,
-        dual_bound,
-        verified_sol,
-    );
-    ctx.finish(outcome, metrics, trace)
 }
 
 fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, CutConfig) {

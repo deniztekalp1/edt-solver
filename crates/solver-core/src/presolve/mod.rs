@@ -14,13 +14,10 @@ mod cliques;
 mod coeff_tighten;
 mod dom_cols;
 mod dom_rows;
-mod exact_one;
 mod fbbt;
 mod gf2;
 mod implications;
 mod implications_probe;
-mod integer_div;
-mod integer_div_rref;
 mod locks;
 mod parallel_cols;
 mod postsolve;
@@ -38,11 +35,9 @@ use crate::presolve::{
     aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols},
     cliques::run_clique_presolve,
     dom_cols::run_dominated_rows_and_cols,
-    exact_one::run_exact_one_presolve,
     fbbt::{merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed},
     gf2::run_gf2_parity_presolve,
     implications::run_implication_presolve,
-    integer_div::run_integer_div_presolve,
     locks::{apply_dual_locking, tighten_single_lock_rows_to_eq},
     parallel_cols::eliminate_parallel_cols,
     probing::run_binary_probing,
@@ -416,12 +411,6 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    if toggles.is_enabled(Component::IntegerDiv) && !budget.is_time_exceeded() {
-        let r = run_integer_div_deep_pass(st, budget, track, sf);
-        if r != PassResult::Unchanged {
-            return r;
-        }
-    }
     if toggles.is_enabled(Component::DomCols)
         && should_rerun_heavy3(
             track.last_dom_sig,
@@ -485,34 +474,6 @@ fn run_presolve_deep_passes(
     run_late_deep_passes(st, budget, toggles, track)
 }
 
-fn run_integer_div_deep_pass(
-    st: &mut PresolveState<'_>,
-    budget: Budget,
-    track: &mut RoundTrack,
-    sf: (usize, bool),
-) -> PassResult {
-    let cur_sub_sig = dom_sig(st);
-    let run_subsys =
-        track.int_div_subsys_runs < 6 && track.last_int_div_subsys_sig != Some(cur_sub_sig);
-    let mut did_run_subsys = false;
-    let r = gated_pass(
-        st,
-        "integer_div",
-        &mut track.gate_int_div,
-        &mut track.nnz,
-        sf,
-        |s| {
-            did_run_subsys = run_subsys;
-            run_integer_div_presolve(s, budget, run_subsys)
-        },
-    );
-    if did_run_subsys {
-        track.int_div_subsys_runs += 1;
-        track.last_int_div_subsys_sig = Some(dom_sig(st));
-    }
-    r
-}
-
 fn run_impl_and_clique_passes(
     st: &mut PresolveState<'_>,
     budget: Budget,
@@ -532,29 +493,17 @@ fn run_impl_and_clique_passes(
             return r;
         }
     }
-    let do_cliques = toggles.is_enabled(Component::Cliques);
-    let do_exact_one = toggles.is_enabled(Component::ExactOne);
-    if (do_cliques || do_exact_one)
+    if toggles.is_enabled(Component::Cliques)
         && track.should_rerun_clique_sig(track.last_clique_sig, st, force_flush)
         && !budget.is_time_exceeded()
     {
-        if do_cliques {
-            let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
-                run_clique_presolve(s, budget)
-            });
-            if r != PassResult::Unchanged {
-                return r;
-            }
-        }
-        if do_exact_one && !budget.is_time_exceeded() {
-            let r2 = timed_pass(st, "exact_one", &mut track.nnz, |s| {
-                run_exact_one_presolve(s, budget)
-            });
-            if r2 != PassResult::Unchanged {
-                return r2;
-            }
-        }
+        let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
+            run_clique_presolve(s, budget)
+        });
         track.last_clique_sig = Some(clique_sig(st));
+        if r != PassResult::Unchanged {
+            return r;
+        }
     }
     PassResult::Unchanged
 }
