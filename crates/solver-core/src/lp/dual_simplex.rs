@@ -66,6 +66,9 @@ pub struct DualSimplexSolver {
     tau: SparseVec,
     tau_dense: Vec<f64>,
     flip_rhs: Vec<f64>,
+    flip_deltas: Vec<(usize, f64)>,
+    flip_sparse_rhs: Vec<(usize, f64)>,
+    flip_out: SparseVec,
     row_alpha_vals: Vec<f64>,
     row_alpha_idx: Vec<usize>,
     row_alpha_mark: Vec<u32>,
@@ -296,6 +299,9 @@ impl DualSimplexSolver {
             tau: SparseVec::default(),
             tau_dense: vec![0.0; m],
             flip_rhs: vec![0.0; m],
+            flip_deltas: Vec::new(),
+            flip_sparse_rhs: Vec::new(),
+            flip_out: SparseVec::default(),
             row_alpha_vals: vec![0.0; total],
             row_alpha_idx: Vec::new(),
             row_alpha_mark: vec![0; total],
@@ -857,7 +863,13 @@ impl DualSimplexSolver {
 
             // 7. Apply BFRT bound flips (update var_status and shift x_basic).
             if has_flips {
+                let t_flip = sample.then(Timer::start);
                 self.apply_bound_flips();
+                if let Some(t) = t_flip {
+                    let dt = t.elapsed_s() * 64.0;
+                    self.solve_telemetry.flip_ftran_time_s += dt;
+                    self.solve_telemetry.ftran_time_s += dt;
+                }
             }
 
             // 8. Execute basis exchange: v_p leaves to bound, q enters at position p.
@@ -1357,14 +1369,14 @@ impl DualSimplexSolver {
     }
 
     fn apply_bound_flips(&mut self) {
-        self.flip_rhs.fill(0.0);
-        let mut any_nz = false;
         let n = self.model.num_cols();
         let m = self.model.num_rows();
         let col_starts = self.model.col_starts();
         let col_rows = self.model.col_rows();
         let col_vals = self.model.col_vals();
 
+        self.flip_deltas.clear();
+        let mut flip_entries_est = 0usize;
         for idx in 0..self.flips_buf.len() {
             let j = self.flips_buf[idx];
             let delta = match self.var_status[j] {
@@ -1381,25 +1393,62 @@ impl DualSimplexSolver {
             if delta == 0.0 {
                 continue;
             }
-            any_nz = true;
-            if j < n {
-                for pos in col_starts[j]..col_starts[j + 1] {
-                    self.flip_rhs[col_rows[pos]] += col_vals[pos] * delta;
-                }
+            self.flip_deltas.push((j, delta));
+            flip_entries_est += if j < n {
+                col_starts[j + 1] - col_starts[j]
             } else {
-                self.flip_rhs[j - n] -= delta;
-            }
+                1
+            };
         }
 
-        if any_nz {
+        if self.flip_deltas.is_empty() {
+            return;
+        }
+        self.solve_telemetry.bound_flips += self.flip_deltas.len() as u64;
+
+        if self.factor.prefer_hypersparse_flip(flip_entries_est) {
+            self.flip_sparse_rhs.clear();
+            for &(j, delta) in &self.flip_deltas {
+                if j < n {
+                    for pos in col_starts[j]..col_starts[j + 1] {
+                        self.flip_sparse_rhs
+                            .push((col_rows[pos], col_vals[pos] * delta));
+                    }
+                } else {
+                    self.flip_sparse_rhs.push((j - n, -delta));
+                }
+            }
+            self.factor
+                .ftran_flip_ordered_sparse(&self.flip_sparse_rhs, &mut self.flip_out);
+            for idx_pos in 0..self.flip_out.indices.len() {
+                let i = self.flip_out.indices[idx_pos];
+                let d = self.flip_out.values[idx_pos];
+                self.x_basic[i] -= d;
+                self.track_infeas_row(i);
+            }
+        } else {
+            self.flip_rhs.fill(0.0);
+            for &(j, delta) in &self.flip_deltas {
+                if j < n {
+                    for pos in col_starts[j]..col_starts[j + 1] {
+                        self.flip_rhs[col_rows[pos]] += col_vals[pos] * delta;
+                    }
+                } else {
+                    self.flip_rhs[j - n] -= delta;
+                }
+            }
             self.factor.ftran_dense(&mut self.flip_rhs);
+            let mut out_nnz = 0usize;
             for i in 0..m {
                 let d = self.flip_rhs[i];
                 if d != 0.0 {
+                    out_nnz += 1;
                     self.x_basic[i] -= d;
                     self.track_infeas_row(i);
                 }
             }
+            self.factor
+                .record_flip_dense_density(flip_entries_est, out_nnz);
         }
     }
 
@@ -3041,5 +3090,98 @@ mod tests {
         let sol_u_direct = s_u_direct.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
         assert_eq!(sol_u_shared.status, LpStatus::Optimal);
         assert_sols_bit_identical(&sol_u_shared, &sol_u_direct);
+    }
+
+    #[test]
+    fn bound_flip_telemetry_and_deterministic_repeatability() {
+        // Build both a small (dense flip path) and a large hyper-sparse (`m = 420 >= MIN_HYPERSPARSE_DIM`)
+        // block-diagonal LP with tightly bounded variables to exercise both dense and ordered-sparse
+        // bound-flip FTRAN paths, verify telemetry recording, and confirm deterministic repeatability.
+        for &num_blocks in &[4usize, 140usize] {
+            let m = num_blocks * 3;
+            let n = num_blocks * 9;
+            let mut vars = Vec::with_capacity(n);
+            for b in 0..num_blocks {
+                for k in 0..9usize {
+                    let obj = if k % 2 == 0 {
+                        -1.0 - ((b + k) % 5) as f64 * 0.4
+                    } else {
+                        0.5 + ((b * 3 + k) % 4) as f64 * 0.3
+                    };
+                    vars.push(Variable {
+                        name: format!("x_{b}_{k}"),
+                        var_type: VarType::Continuous,
+                        lb: 0.0,
+                        ub: 0.5 + (k % 3) as f64 * 0.25,
+                        obj,
+                    });
+                }
+            }
+            let mut rows = Vec::with_capacity(m);
+            for b in 0..num_blocks {
+                let base = (b * 9) as u32;
+                rows.push(ConstraintRow {
+                    name: format!("r_{b}_0"),
+                    sense: RowSense::Ge,
+                    lhs: 3.2,
+                    rhs: f64::INFINITY,
+                    cols: (0u32..6).map(|k| ColIdx(base + k)).collect(),
+                    vals: vec![1.0, 1.2, 0.9, 1.1, 1.0, 0.8],
+                });
+                rows.push(ConstraintRow {
+                    name: format!("r_{b}_1"),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 2.8,
+                    cols: (3u32..9).map(|k| ColIdx(base + k)).collect(),
+                    vals: vec![1.0, 0.7, 1.3, 1.0, 0.9, 1.1],
+                });
+                rows.push(ConstraintRow {
+                    name: format!("r_{b}_2"),
+                    sense: RowSense::Eq,
+                    lhs: 1.5,
+                    rhs: 1.5,
+                    cols: vec![
+                        ColIdx(base),
+                        ColIdx(base + 2),
+                        ColIdx(base + 5),
+                        ColIdx(base + 7),
+                        ColIdx(base + 8),
+                    ],
+                    vals: vec![1.0, -0.5, 1.0, 0.75, -0.25],
+                });
+            }
+            let prob = MipProblem::new(
+                format!("bfrt_tel_{m}"),
+                "obj".to_string(),
+                ObjSense::Minimize,
+                0.0,
+                vars,
+                rows,
+            );
+            let lp = LpProblem::from_mip(&prob, None, None);
+            let cfg = LpConfig::default();
+
+            let mut s1 = DualSimplexSolver::new(&lp, true);
+            let mut s2 = DualSimplexSolver::new(&lp, true);
+            let sol1 = s1.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+            let sol2 = s2.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+
+            assert_eq!(sol1.status, LpStatus::Optimal);
+            assert_sols_bit_identical(&sol1, &sol2);
+            assert_eq!(sol1.telemetry.bound_flips, sol2.telemetry.bound_flips);
+            assert!(
+                sol1.telemetry.bound_flips > 0,
+                "expected BFRT bound flips for m={m}, got 0"
+            );
+            assert!(sol1.telemetry.flip_ftran_time_s >= 0.0);
+            assert!(sol1.telemetry.flip_ftran_time_s.is_finite());
+            assert!(
+                sol1.telemetry.ftran_time_s + 1e-12 >= sol1.telemetry.flip_ftran_time_s,
+                "ftran_time_s ({}) must include flip_ftran_time_s ({})",
+                sol1.telemetry.ftran_time_s,
+                sol1.telemetry.flip_ftran_time_s
+            );
+        }
     }
 }

@@ -47,8 +47,10 @@ pub struct CutFamilyStats {
 /// Low-overhead LP engine counters and coarse timing breakdown.
 ///
 /// `solves`, `warm_starts`, `refactorizations`, `refactor_*`, `singular_rebuilds`,
-/// `degenerate_pivots`, `factor_time_s`, and `solve_time_s` are exact; `ftran_time_s`,
-/// `btran_time_s`, and `pricing_time_s` are 1-in-64 pivot sampled estimates tracked across solves.
+/// `degenerate_pivots`, `bound_flips`, `factor_time_s`, and `solve_time_s` are exact;
+/// `ftran_time_s` (all FTRANs, including bound-flip FTRANs), `flip_ftran_time_s` (the
+/// bound-flip FTRAN subset), `btran_time_s`, and `pricing_time_s` are 1-in-64 pivot
+/// sampled estimates tracked across solves.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct LpTelemetry {
     #[serde(default)]
@@ -70,7 +72,11 @@ pub struct LpTelemetry {
     #[serde(default)]
     pub degenerate_pivots: u64,
     #[serde(default)]
+    pub bound_flips: u64,
+    #[serde(default)]
     pub ftran_time_s: f64,
+    #[serde(default)]
+    pub flip_ftran_time_s: f64,
     #[serde(default)]
     pub btran_time_s: f64,
     #[serde(default)]
@@ -95,7 +101,9 @@ impl LpTelemetry {
             refactor_certificate: 0,
             singular_rebuilds: 0,
             degenerate_pivots: 0,
+            bound_flips: 0,
             ftran_time_s: 0.0,
+            flip_ftran_time_s: 0.0,
             btran_time_s: 0.0,
             pricing_time_s: 0.0,
             factor_time_s: 0.0,
@@ -114,7 +122,9 @@ impl LpTelemetry {
         self.refactor_certificate += other.refactor_certificate;
         self.singular_rebuilds += other.singular_rebuilds;
         self.degenerate_pivots += other.degenerate_pivots;
+        self.bound_flips += other.bound_flips;
         self.ftran_time_s += other.ftran_time_s;
+        self.flip_ftran_time_s += other.flip_ftran_time_s;
         self.btran_time_s += other.btran_time_s;
         self.pricing_time_s += other.pricing_time_s;
         self.factor_time_s += other.factor_time_s;
@@ -695,5 +705,44 @@ mod tests {
         assert!(s.nodes_pruned_bound + s.nodes_pruned_infeasible >= 1);
         assert!(lp.solves >= 2);
         assert!(lp.warm_starts >= 1);
+    }
+
+    #[test]
+    fn lp_telemetry_legacy_serde_deserializes_and_merges_bound_flips() {
+        use serde::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
+
+        // Legacy map omitting `bound_flips` and `flip_ftran_time_s` must deserialize with defaults.
+        let legacy_fields: Vec<(&str, u64)> =
+            vec![("solves", 3), ("warm_starts", 2), ("refactorizations", 4)];
+        let de: MapDeserializer<'_, _, DeError> = MapDeserializer::new(legacy_fields.into_iter());
+        let parsed_res = LpTelemetry::deserialize(de);
+        assert!(
+            parsed_res.is_ok(),
+            "legacy LpTelemetry map should deserialize: {parsed_res:?}"
+        );
+        if let Ok(parsed) = parsed_res {
+            assert_eq!(parsed.solves, 3);
+            assert_eq!(parsed.warm_starts, 2);
+            assert_eq!(parsed.refactorizations, 4);
+            assert_eq!(parsed.bound_flips, 0);
+            assert!((parsed.flip_ftran_time_s - 0.0).abs() < 1e-15);
+        }
+
+        let mut acc = LpTelemetry::for_solve();
+        acc.bound_flips = 17;
+        acc.flip_ftran_time_s = 0.015;
+        acc.ftran_time_s = 0.040;
+
+        let mut other = LpTelemetry::for_solve();
+        other.bound_flips = 25;
+        other.flip_ftran_time_s = 0.025;
+        other.ftran_time_s = 0.060;
+
+        acc.merge(&other);
+        assert_eq!(acc.solves, 2);
+        assert_eq!(acc.bound_flips, 42);
+        assert!((acc.flip_ftran_time_s - 0.040).abs() < 1e-12);
+        assert!((acc.ftran_time_s - 0.100).abs() < 1e-12);
     }
 }
