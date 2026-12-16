@@ -6,6 +6,8 @@ use crate::lp::{Basis, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
+#[allow(unused_imports)]
+pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::{ABS_GAP_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
@@ -444,5 +446,187 @@ mod tests {
         // Tiny drift on a binary variable with total domain error <= 1e-9 IS safely integral.
         let tiny_bin = single_var_prob(VarType::Binary, 0.0, 1.0, 1.0 + 1e-12);
         assert!(is_objective_integral(&tiny_bin));
+    }
+
+    fn multi_var_prob(sense: ObjSense, offset: f64, vars: Vec<Variable>) -> MipProblem {
+        MipProblem::new(
+            "lattice_test".into(),
+            "obj".into(),
+            sense,
+            offset,
+            vars,
+            Vec::new(),
+        )
+    }
+
+    fn mk_var(name: &str, var_type: VarType, lb: f64, ub: f64, obj: f64) -> Variable {
+        Variable {
+            name: name.into(),
+            var_type,
+            lb,
+            ub,
+            obj,
+        }
+    }
+
+    #[test]
+    fn exact_obj_lattice_detects_integer_and_dyadic_gcds_and_rounds_dual() {
+        let int_prob = multi_var_prob(
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_var("x0", VarType::Integer, 0.0, 10.0, 15.0),
+                mk_var("x1", VarType::Binary, 0.0, 1.0, 25.0),
+                mk_var("x2", VarType::Integer, -5.0, 5.0, -10.0),
+            ],
+        );
+        let lat_int = detect_exact_obj_lattice(&int_prob);
+        assert_eq!(
+            lat_int,
+            Some(ObjLattice {
+                step: 5.0,
+                offset: 0.0
+            })
+        );
+        assert_eq!(round_min_dual_to_lattice(11.1, lat_int), 15.0);
+        // Must not over-round an exact lattice point with tiny LP noise.
+        assert!(round_min_dual_to_lattice(10.000_001, lat_int) < 10.01);
+
+        let dyadic_prob = multi_var_prob(
+            ObjSense::Minimize,
+            0.25,
+            vec![
+                mk_var("y0", VarType::Integer, 0.0, 10.0, 0.5),
+                mk_var("y1", VarType::Integer, 0.0, 10.0, 1.5),
+                mk_var("y2", VarType::Binary, 0.0, 1.0, -2.5),
+            ],
+        );
+        let lat_dyadic = detect_exact_obj_lattice(&dyadic_prob);
+        assert_eq!(
+            lat_dyadic,
+            Some(ObjLattice {
+                step: 0.5,
+                offset: 0.25
+            })
+        );
+        assert_eq!(round_min_dual_to_lattice(1.1, lat_dyadic), 1.25);
+
+        let dyadic_zero_off = multi_var_prob(
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_var("z0", VarType::Integer, 0.0, 10.0, 0.5),
+                mk_var("z1", VarType::Integer, 0.0, 10.0, 1.5),
+                mk_var("z2", VarType::Integer, 0.0, 10.0, -2.5),
+            ],
+        );
+        let lat_half = detect_exact_obj_lattice(&dyadic_zero_off);
+        assert_eq!(
+            lat_half,
+            Some(ObjLattice {
+                step: 0.5,
+                offset: 0.0
+            })
+        );
+        assert_eq!(round_min_dual_to_lattice(1.1, lat_half), 1.5);
+
+        // Maximize with offset: feasible values are 0.3 + 5*z -> min-space offset is -0.3.
+        let max_prob = multi_var_prob(
+            ObjSense::Maximize,
+            0.3,
+            vec![
+                mk_var("m0", VarType::Integer, 0.0, 10.0, 5.0),
+                mk_var("m1", VarType::Integer, 0.0, 10.0, 10.0),
+            ],
+        );
+        let lat_max = detect_exact_obj_lattice(&max_prob);
+        assert_eq!(
+            lat_max,
+            Some(ObjLattice {
+                step: 5.0,
+                offset: -0.3
+            })
+        );
+        // LP max upper bound 14.1 -> min_dual = -14.1 -> rounds to -10.3 (orig max dual 10.3).
+        assert!((round_min_dual_to_lattice(-14.1, lat_max) - (-10.3)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_obj_lattice_rejects_near_integer_and_continuous_objectives() {
+        // Adversarial near-integer c = [1.0000000005, 2.0] on large variable ub = 1e9.
+        let near_int = multi_var_prob(
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 1e9,
+                    obj: 1.000_000_000_5,
+                },
+                Variable {
+                    name: "x1".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 1e9,
+                    obj: 2.0,
+                },
+            ],
+        );
+        assert_eq!(detect_exact_obj_lattice(&near_int), None);
+        assert_eq!(round_min_dual_to_lattice(11.1, None), 11.1);
+
+        // Continuous variable with nonzero objective MUST be rejected.
+        let cont_obj = multi_var_prob(
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 10.0,
+                },
+                Variable {
+                    name: "c0".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 5.0,
+                },
+            ],
+        );
+        assert_eq!(detect_exact_obj_lattice(&cont_obj), None);
+
+        // Continuous variable with ZERO objective is allowed.
+        let cont_zero = multi_var_prob(
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 10.0,
+                },
+                Variable {
+                    name: "c0".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+            ],
+        );
+        assert_eq!(
+            detect_exact_obj_lattice(&cont_zero),
+            Some(ObjLattice {
+                step: 10.0,
+                offset: 0.0
+            })
+        );
     }
 }

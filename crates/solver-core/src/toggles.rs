@@ -36,6 +36,7 @@ pub enum Component {
     Polish1Opt,
     // Reformulations
     PatternReformulation,
+    ConnectedComponents,
 }
 
 impl Component {
@@ -66,6 +67,7 @@ impl Component {
             Self::RinsSubmip => "rins_submip",
             Self::Polish1Opt => "polish_1opt",
             Self::PatternReformulation => "pattern_reformulation",
+            Self::ConnectedComponents => "connected_components",
         }
     }
 
@@ -96,6 +98,7 @@ impl Component {
             "rins_submip" => Some(Self::RinsSubmip),
             "polish_1opt" => Some(Self::Polish1Opt),
             "pattern_reformulation" => Some(Self::PatternReformulation),
+            "connected_components" => Some(Self::ConnectedComponents),
             _ => None,
         }
     }
@@ -125,6 +128,7 @@ impl Component {
         Self::RinsSubmip,
         Self::Polish1Opt,
         Self::PatternReformulation,
+        Self::ConnectedComponents,
     ];
 }
 
