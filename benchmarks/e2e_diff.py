@@ -36,6 +36,17 @@ WEAK_ROOT_SUBBUCKETS = (
     "missing_root_snapshot",
 )
 
+FAILURE_TAGS = (
+    "missing_feasible",
+    "weak_primal",
+    "weak_root_pre_cut",
+    "weak_root_separation",
+    "excess_nodes",
+    "slow_lp",
+    "presolve_slow",
+    "numerical_unknown",
+)
+
 SOLVER_ORDER = ("solver", "highs", "scip", "cbc")
 
 
@@ -619,6 +630,151 @@ def classify_bottleneck(
     )
 
 
+def classify_failure_tags(
+    s: bench.RunResult,
+    r: bench.RunResult,
+    time_limit: float,
+) -> list[str]:
+    """Assigns all applicable multi-label failure tags for a non-winning instance vs `rival`.
+
+    Returns tags in canonical `FAILURE_TAGS` order so co-occurring causes (e.g.
+    `missing_feasible` + `weak_root_separation` + `excess_nodes`) are never hidden
+    under a single primary bucket.
+    """
+    tags: set[str] = set()
+
+    # 1. Missing feasible solution / proof
+    if (not has_feasible_or_proven(s)) and has_feasible_or_proven(r):
+        tags.add("missing_feasible")
+    elif s.primal is None and r.primal is not None:
+        tags.add("missing_feasible")
+
+    # 2. Weak primal incumbent quality (when both have finite primals)
+    if (
+        s.primal is not None
+        and r.primal is not None
+        and math.isfinite(s.primal)
+        and math.isfinite(r.primal)
+    ):
+        pscale = max(1.0, abs(r.primal), abs(s.primal))
+        if (s.primal - r.primal) / pscale > 0.01:
+            tags.add("weak_primal")
+
+    # 3. Root pre-cut lag and root separation lag (can co-occur!)
+    s_pre = _finite_opt(s.root_lp_bound)
+    s_post = _finite_opt(s.root_bound_after_cuts)
+    r_pre = _finite_opt(r.root_lp_bound)
+    r_post = _finite_opt(r.root_bound_after_cuts)
+
+    if s_pre is not None and r_pre is not None:
+        pre_scale = max(1.0, abs(r_pre), abs(s_pre))
+        if (r_pre - s_pre) / pre_scale > 0.01:
+            tags.add("weak_root_pre_cut")
+    if s_pre is not None and s_post is not None and r_pre is not None and r_post is not None:
+        sep_lag = (r_post - r_pre) - (s_post - s_pre)
+        post_scale = max(1.0, abs(r_post), abs(s_post))
+        if sep_lag / post_scale > 0.01:
+            tags.add("weak_root_separation")
+    else:
+        s_rb = _root_bound(s)
+        r_rb = _root_bound(r)
+        if r_rb is None and is_verified_solved(r) and r.dual is not None and math.isfinite(r.dual):
+            r_rb = r.dual
+        if s_rb is not None and r_rb is not None:
+            rb_scale = max(1.0, abs(r_rb), abs(s_rb))
+            rb_lag = (r_rb - s_rb) / rb_scale
+            gap_closed_lag = (
+                r.primal is not None
+                and math.isfinite(r.primal)
+                and r.primal > s_rb + 1e-6
+                and (r_rb - s_rb) > 0.25 * (r.primal - s_rb)
+            )
+            if rb_lag > 0.01 or gap_closed_lag:
+                if s_post is not None and r_post is not None and "weak_root_pre_cut" not in tags:
+                    tags.add("weak_root_separation")
+                elif "weak_root_pre_cut" not in tags:
+                    tags.add("weak_root_pre_cut")
+
+    # 4. Excess B&B nodes
+    s_nodes = s.nodes if s.nodes is not None else 0
+    r_nodes = r.nodes if r.nodes is not None else 0
+    if s_nodes > max(10, 2 * max(r_nodes, 1)):
+        tags.add("excess_nodes")
+
+    # 5. Slow LP throughput or root LP dominating time budget
+    s_ips = lp_iters_per_sec(s)
+    r_ips = lp_iters_per_sec(r)
+    if s_ips is not None and r_ips is not None and r_ips > 3.0 * s_ips:
+        tags.add("slow_lp")
+    elif (
+        s.root_lp_s is not None
+        and math.isfinite(s.root_lp_s)
+        and s.root_lp_s > 0.5 * time_limit
+        and (r.root_lp_s is None or s.root_lp_s > 2.0 * max(r.root_lp_s, 0.1))
+    ):
+        tags.add("slow_lp")
+
+    # 6. Presolve slow
+    presolve_slow = False
+    if s.presolve_s is not None and math.isfinite(s.presolve_s):
+        if s.presolve_s > 0.25 * time_limit:
+            presolve_slow = True
+        elif r.presolve_s is not None and s.presolve_s > 3.0 * max(r.presolve_s, 0.05) and s.presolve_s > 0.5:
+            presolve_slow = True
+    if presolve_slow:
+        tags.add("presolve_slow")
+
+    # 7. Numerical / unknown status or missing dual bound before completing root
+    if (
+        is_failed(s)
+        or s.status in ("UNKNOWN", "ERROR", "TIMEOUT", "INFEASIBLE_OR_UNBOUNDED")
+        or (
+            s.dual is None
+            and r.dual is not None
+            and (s.nodes is None or s.nodes == 0)
+            and not presolve_slow
+        )
+    ):
+        tags.add("numerical_unknown")
+
+    # Fallback so every losing instance receives at least one tag aligned with primary bucket
+    if not tags:
+        primary, _ = classify_bottleneck(s, r, time_limit)
+        if primary == "presolve_slow":
+            tags.add("presolve_slow")
+        elif primary == "weak_root_bound":
+            sub, _ = classify_weak_root_subbucket(s, r)
+            tags.add("weak_root_pre_cut" if sub == "pre_cut_lag" else "weak_root_separation")
+        elif primary == "slow_lp_throughput":
+            tags.add("slow_lp")
+        elif primary == "excess_nodes":
+            tags.add("excess_nodes")
+        elif primary == "weak_primal":
+            tags.add("missing_feasible" if s.primal is None else "weak_primal")
+        else:
+            tags.add("numerical_unknown")
+
+    return [t for t in FAILURE_TAGS if t in tags]
+
+
+def compute_tag_summary(pareto: dict[str, list[dict]]) -> tuple[dict[str, int], dict[str, int]]:
+    """Computes per-tag counts and pairwise co-occurrence counts across all losing instances."""
+    tag_counts: dict[str, int] = {t: 0 for t in FAILURE_TAGS}
+    cooccur: dict[str, int] = defaultdict(int)
+    for items in pareto.values():
+        for it in items:
+            it_tags = it.get("tags") or []
+            for t in it_tags:
+                if t in tag_counts:
+                    tag_counts[t] += 1
+            for i in range(len(it_tags)):
+                for j in range(i + 1, len(it_tags)):
+                    pair = f"{it_tags[i]} + {it_tags[j]}"
+                    cooccur[pair] += 1
+    sorted_cooccur = dict(sorted(cooccur.items(), key=lambda kv: (-kv[1], kv[0])))
+    return tag_counts, sorted_cooccur
+
+
 def compute_bottleneck_pareto(
     by_inst: dict[str, dict[str, bench.RunResult]],
     rivals: list[str],
@@ -644,6 +800,7 @@ def compute_bottleneck_pareto(
         r = smap[worst_rival]
         bucket, reason = classify_bottleneck(s, r, time_limit)
         subbucket = classify_weak_root_subbucket(s, r)[0] if bucket == "weak_root_bound" else None
+        tags = classify_failure_tags(s, r, time_limit)
         buckets[bucket].append(
             {
                 "instance": inst,
@@ -656,6 +813,7 @@ def compute_bottleneck_pareto(
                 "s_gap": effective_gap_pct(s),
                 "r_gap": effective_gap_pct(r),
                 "subbucket": subbucket,
+                "tags": tags,
                 "reason": reason,
             }
         )
@@ -795,6 +953,8 @@ def format_report(
     pareto: dict[str, list[dict]] = {}
     pareto_counts: dict[str, int] = {}
     weak_root_breakdown: dict[str, int] = {sub: 0 for sub in WEAK_ROOT_SUBBUCKETS}
+    failure_tag_counts: dict[str, int] = {t: 0 for t in FAILURE_TAGS}
+    failure_tag_cooccurrence: dict[str, int] = {}
     if "solver" in solvers and rivals:
         compare_rivals = [r for r in ("highs", "scip") if r in rivals] or rivals
         pareto = compute_bottleneck_pareto(by_inst, compare_rivals, time_limit)
@@ -804,6 +964,7 @@ def format_report(
             sub: sum(1 for it in pareto["weak_root_bound"] if it.get("subbucket") == sub)
             for sub in WEAK_ROOT_SUBBUCKETS
         }
+        failure_tag_counts, failure_tag_cooccurrence = compute_tag_summary(pareto)
 
         lines.append("")
         lines.append(
@@ -821,20 +982,39 @@ def format_report(
                     sshare = (100.0 * scnt / total_losses) if total_losses else 0.0
                     lines.append(f"|   ↳ `{sub}` | {scnt} | {sshare:.1f}% |")
 
+        if total_losses > 0:
+            lines.append("")
+            lines.append("#### Multi-Label Failure Tags & Co-Occurrences")
+            lines.append("| Failure Tag | Instances | Share of Losses |")
+            lines.append("| :--- | ---: | ---: |")
+            for tag, cnt in sorted(failure_tag_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+                if cnt == 0:
+                    continue
+                tshare = 100.0 * cnt / total_losses
+                lines.append(f"| `{tag}` | {cnt} | {tshare:.1f}% |")
+            if failure_tag_cooccurrence:
+                lines.append("")
+                lines.append("| Top Co-Occurring Tag Pairs | Count |")
+                lines.append("| :--- | ---: |")
+                for pair, cnt in list(failure_tag_cooccurrence.items())[:12]:
+                    lines.append(f"| `{pair}` | {cnt} |")
+
         for b, items in sorted(pareto.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             if not items:
                 continue
             lines.append("")
             lines.append(f"#### Top {min(10, len(items))} Worst `{b}` Instances ({len(items)} total)")
-            lines.append("| Instance | Rival | solver (Status / Time / Gap) | rival (Status / Time / Gap) | Primary Signal |")
-            lines.append("| :--- | :--- | :--- | :--- | :--- |")
+            lines.append("| Instance | Rival | solver (Status / Time / Gap) | rival (Status / Time / Gap) | Tags | Primary Signal |")
+            lines.append("| :--- | :--- | :--- | :--- | :--- | :--- |")
             for it in items[:10]:
                 sg_str = f"{it['s_gap']:.2f}%" if math.isfinite(it["s_gap"]) else "inf"
                 rg_str = f"{it['r_gap']:.2f}%" if math.isfinite(it["r_gap"]) else "inf"
+                tags_str = ", ".join(f"`{t}`" for t in (it.get("tags") or []))
                 lines.append(
                     f"| `{it['instance']}` | `{it['rival']}` | "
                     f"{it['s_status']} / {it['s_time']:.2f}s / {sg_str} | "
                     f"{it['r_status']} / {it['r_time']:.2f}s / {rg_str} | "
+                    f"{tags_str} | "
                     f"{it['reason']} |"
                 )
 
@@ -848,6 +1028,8 @@ def format_report(
         "head_to_head": h2h_all,
         "bottleneck_pareto": pareto_counts,
         "weak_root_breakdown": weak_root_breakdown,
+        "failure_tag_counts": failure_tag_counts,
+        "failure_tag_cooccurrence": failure_tag_cooccurrence,
     }
     return "\n".join(lines), summary
 

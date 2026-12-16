@@ -8,16 +8,20 @@ and never silently approves invalid answers.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
+import bench_lp  # noqa: E402
 import e2e_diff  # noqa: E402
+import oracle_ablation  # noqa: E402
 
 
 class TestBenchVerification(unittest.TestCase):
@@ -652,6 +656,528 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         # Missing primal returns None
         s_none = self._mk("gn", "solver", primal=None, dual=50.0, gap_pct=None)
         self.assertIsNone(e2e_diff.decompose_gap_difference(s_none, r_d))
+
+    def test_multilabel_failure_tags_and_cooccurrences(self) -> None:
+        # 1. Compound failure: missing feasible + weak root separation + excess nodes + slow LP
+        s1 = self._mk(
+            "air05_like",
+            "solver",
+            status="TIME_LIMIT",
+            primal=None,
+            dual=60.0,
+            gap_pct=None,
+            nodes=500,
+            lp_iters=1000,
+            wall_time_s=10.0,
+            root_lp_bound=50.0,
+            root_bound_after_cuts=55.0,
+        )
+        r1 = self._mk(
+            "air05_like",
+            "highs",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=10,
+            lp_iters=10000,
+            wall_time_s=1.0,
+            root_lp_bound=50.0,
+            root_bound_after_cuts=95.0,
+        )
+        tags1 = e2e_diff.classify_failure_tags(s1, r1, time_limit=10.0)
+        self.assertEqual(
+            tags1,
+            ["missing_feasible", "weak_root_separation", "excess_nodes", "slow_lp"],
+        )
+
+        # 2. Compound failure: weak primal + weak root pre-cut + presolve slow
+        s2 = self._mk(
+            "pre_primal",
+            "solver",
+            status="TIME_LIMIT",
+            primal=140.0,
+            dual=70.0,
+            gap_pct=50.0,
+            nodes=20,
+            lp_iters=40000,
+            wall_time_s=10.0,
+            presolve_s=3.5,
+            root_lp_bound=60.0,
+            root_bound_after_cuts=65.0,
+        )
+        r2 = self._mk(
+            "pre_primal",
+            "highs",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=15,
+            lp_iters=5000,
+            wall_time_s=1.0,
+            presolve_s=0.1,
+            root_lp_bound=90.0,
+            root_bound_after_cuts=95.0,
+        )
+        tags2 = e2e_diff.classify_failure_tags(s2, r2, time_limit=10.0)
+        self.assertEqual(tags2, ["weak_primal", "weak_root_pre_cut", "presolve_slow"])
+
+        # 3. Numerical/unknown status + missing feasible
+        s3 = bench.RunResult(
+            instance="num_err",
+            solver="solver",
+            status="UNKNOWN",
+            primal=None,
+            dual=None,
+            gap_pct=None,
+            nodes=0,
+            wall_time_s=1.0,
+            check_ok=False,
+            solchecker_ok=None,
+            solu_ok=False,
+            errors=["numerical error"],
+        )
+        r3 = self._mk(
+            "num_err",
+            "highs",
+            status="OPTIMAL",
+            primal=50.0,
+            dual=50.0,
+            gap_pct=0.0,
+            nodes=1,
+            wall_time_s=0.2,
+        )
+        tags3 = e2e_diff.classify_failure_tags(s3, r3, time_limit=10.0)
+        self.assertIn("numerical_unknown", tags3)
+        self.assertIn("missing_feasible", tags3)
+
+        md, summ = e2e_diff.format_report("tags.csv", [s1, r1, s2, r2, s3, r3], time_limit=10.0)
+        self.assertIn("Multi-Label Failure Tags & Co-Occurrences", md)
+        self.assertEqual(summ["failure_tag_counts"]["missing_feasible"], 2)
+        self.assertEqual(summ["failure_tag_counts"]["weak_root_separation"], 1)
+        self.assertEqual(summ["failure_tag_counts"]["weak_root_pre_cut"], 1)
+        self.assertEqual(summ["failure_tag_counts"]["excess_nodes"], 1)
+        self.assertEqual(summ["failure_tag_counts"]["slow_lp"], 1)
+        self.assertEqual(summ["failure_tag_counts"]["presolve_slow"], 1)
+        self.assertEqual(summ["failure_tag_counts"]["numerical_unknown"], 1)
+        self.assertIn("missing_feasible + weak_root_separation", summ["failure_tag_cooccurrence"])
+        self.assertIn("weak_primal + presolve_slow", summ["failure_tag_cooccurrence"])
+
+
+class TestFailureSeparationAndRivalGap(unittest.TestCase):
+    def test_rival_only_failure_is_informational_and_exits_zero(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_rival_fail_") as td:
+            td_path = Path(td)
+            inst = td_path / "near_parallel_rows.mps"
+            inst.write_text("NAME near_parallel_rows\nENDATA\n", encoding="utf-8")
+
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+                if sname == "solver":
+                    return bench.RunResult(
+                        instance="near_parallel_rows",
+                        solver="solver",
+                        status="OPTIMAL",
+                        primal=5e9,
+                        dual=5e9,
+                        gap_pct=0.0,
+                        nodes=1,
+                        wall_time_s=0.02,
+                        check_ok=True,
+                        solchecker_ok=True,
+                        solu_ok=True,
+                        errors=[],
+                        orig_rows=2,
+                        orig_cols=2,
+                        orig_nnz=4,
+                    )
+                return bench.RunResult(
+                    instance="near_parallel_rows",
+                    solver="highs",
+                    status="INFEASIBLE",
+                    primal=None,
+                    dual=None,
+                    gap_pct=None,
+                    nodes=0,
+                    wall_time_s=0.01,
+                    check_ok=True,
+                    solchecker_ok=None,
+                    solu_ok=False,
+                    errors=["claimed INFEASIBLE on known OPTIMAL (5e9)"],
+                    orig_rows=2,
+                    orig_cols=2,
+                    orig_nnz=4,
+                )
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(bench, "fetch_tier", return_value=[inst]),
+                mock.patch.object(bench, "eval_one", side_effect=fake_eval_one),
+                mock.patch.object(bench, "highs_available", return_value=True),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                mock.patch.object(bench, "BENCH_DIR", td_path),
+                redirect_stdout(buf),
+            ):
+                rc = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver", "highs"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                )
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("RIVAL FAILURES (informational):", out)
+            self.assertNotIn("CANDIDATE FAILURES:", out)
+            self.assertNotIn("FAILURES DETECTED:", out)
+            self.assertIn("matrix=2x2 (nnz=4)", out)
+            self.assertIn("status=INFEASIBLE vs solver=OPTIMAL", out)
+
+    def test_candidate_failure_prints_candidate_failures_and_exits_one(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_cand_fail_") as td:
+            td_path = Path(td)
+            inst = td_path / "bad_inst.mps"
+            inst.write_text("NAME bad_inst\nENDATA\n", encoding="utf-8")
+
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+                if sname == "solver":
+                    return bench.RunResult(
+                        instance="bad_inst",
+                        solver="solver",
+                        status="INFEASIBLE",
+                        primal=None,
+                        dual=None,
+                        gap_pct=None,
+                        nodes=1,
+                        wall_time_s=0.02,
+                        check_ok=True,
+                        solchecker_ok=None,
+                        solu_ok=False,
+                        errors=["claimed INFEASIBLE on known OPTIMAL (10.0)"],
+                    )
+                return bench.RunResult(
+                    instance="bad_inst",
+                    solver="highs",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=1,
+                    wall_time_s=0.01,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                )
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(bench, "fetch_tier", return_value=[inst]),
+                mock.patch.object(bench, "eval_one", side_effect=fake_eval_one),
+                mock.patch.object(bench, "highs_available", return_value=True),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                mock.patch.object(bench, "BENCH_DIR", td_path),
+                redirect_stdout(buf),
+            ):
+                rc = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver", "highs"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                )
+            out = buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertIn("CANDIDATE FAILURES:", out)
+            self.assertNotIn("RIVAL FAILURES (informational):", out)
+
+    def test_rival_gap_builds_highs_options_and_scip_flags_and_records_ledger(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_rival_gap_") as td:
+            td_path = Path(td)
+            mps = td_path / "m.mps"
+            mps.write_text("NAME m\nENDATA\n", encoding="utf-8")
+
+            # HiGHS options file + CLI flags
+            h_cmd = bench.build_highs_cmd(mps, 10.0, 42, td_path / "h.sol", td_path, rival_gap=1e-6)
+            self.assertIn("--options_file", h_cmd)
+            opt_path = Path(h_cmd[h_cmd.index("--options_file") + 1])
+            self.assertTrue(opt_path.exists())
+            self.assertIn("mip_rel_gap = 1e-06", opt_path.read_text(encoding="utf-8"))
+
+            h_cmd_default = bench.build_highs_cmd(mps, 10.0, 42, td_path / "h.sol", td_path, rival_gap=None)
+            self.assertNotIn("--options_file", h_cmd_default)
+
+            # SCIP `-c "set limits gap ..."` flag
+            s_cmd = bench.build_scip_cmd(mps, 10.0, 42, td_path / "s.sol", rival_gap=1e-6)
+            self.assertIn("set limits gap 1e-06", s_cmd)
+            self.assertLess(s_cmd.index("set limits gap 1e-06"), s_cmd.index("optimize"))
+
+            s_cmd_default = bench.build_scip_cmd(mps, 10.0, 42, td_path / "s.sol", rival_gap=None)
+            self.assertFalse(any("set limits gap" in tok for tok in s_cmd_default))
+
+            # Ledger records rival_gap
+            seen_gaps: list[float | None] = []
+
+            def fake_eval_one(mps_p, sname, tl, seed, solu_map, check_rep, rival_gap=None):
+                seen_gaps.append(rival_gap)
+                return bench.RunResult(
+                    instance="m",
+                    solver=sname,
+                    status="OPTIMAL",
+                    primal=1.0,
+                    dual=1.0,
+                    gap_pct=0.0,
+                    nodes=1,
+                    wall_time_s=0.05,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                )
+
+            with (
+                mock.patch.object(bench, "fetch_tier", return_value=[mps]),
+                mock.patch.object(bench, "eval_one", side_effect=fake_eval_one),
+                mock.patch.object(bench, "highs_available", return_value=True),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                mock.patch.object(bench, "BENCH_DIR", td_path),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver", "highs"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    rival_gap=1e-6,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_gaps, [1e-6, 1e-6])
+            ledger_lines = (td_path / "results" / "experiments.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(ledger_lines), 2)
+            for line in ledger_lines:
+                self.assertAlmostEqual(json.loads(line)["rival_gap"], 1e-6)
+
+
+class TestBenchLpSyntheticGenerator(unittest.TestCase):
+    def test_synthetic_lp_generation_validity_structure_and_determinism(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="synth_lp_a_") as d1, tempfile.TemporaryDirectory(
+            prefix="synth_lp_b_"
+        ) as d2:
+            p1, p2 = Path(d1), Path(d2)
+            m1 = bench_lp.generate_synth_suite(p1, seed=77, blocks=5, coupling=0.04, scale="small")
+            m2 = bench_lp.generate_synth_suite(p2, seed=77, blocks=5, coupling=0.04, scale="small")
+            self.assertEqual(m1, m2)
+            self.assertEqual(len(m1["instances"]), 4)
+            by_fam = {rec["family"]: rec for rec in m1["instances"]}
+            self.assertEqual(set(by_fam.keys()), set(bench_lp.ALL_FAMILIES))
+            self.assertEqual(by_fam["block_diag"]["blocks"], 5)
+            self.assertAlmostEqual(by_fam["block_diag"]["coupling"], 0.04)
+            self.assertGreaterEqual(by_fam["hyper_sparse"]["m"], 2000)
+            self.assertLessEqual(by_fam["hyper_sparse"]["nnz_per_col"], 4.5)
+
+            for rec in m1["instances"]:
+                f1 = p1 / rec["file"]
+                f2 = p2 / rec["file"]
+                self.assertTrue(f1.exists())
+                # Bit-exact determinism under fixed seed
+                txt1 = f1.read_text(encoding="utf-8")
+                self.assertEqual(txt1, f2.read_text(encoding="utf-8"))
+                # Valid MPS section structure
+                for section in ("NAME", "ROWS", "COLUMNS", "RHS", "BOUNDS", "ENDATA"):
+                    self.assertIn(section, txt1)
+                # Row count matches manifest (excluding N OBJ)
+                rows_sec = txt1.split("ROWS\n", 1)[1].split("COLUMNS\n", 1)[0].strip().splitlines()
+                self.assertEqual(len(rows_sec) - 1, rec["m"])
+                # Bound count matches column count
+                bnds_sec = txt1.split("BOUNDS\n", 1)[1].split("ENDATA", 1)[0].strip().splitlines()
+                self.assertEqual(len(bnds_sec), rec["n"])
+
+            # Verify objective agreement & relaxation helper
+            agree, _, _ = bench_lp.check_lp_objective_agreement(100.0, 100.0 + 1e-7)
+            self.assertTrue(agree)
+            disagree, _, _ = bench_lp.check_lp_objective_agreement(100.0, 100.1)
+            self.assertFalse(disagree)
+
+            mip_mps = p1 / "tiny_mip.mps"
+            mip_mps.write_text(
+                "NAME tiny\nROWS\n N OBJ\n L R1\nCOLUMNS\n"
+                "    M0 'MARKER' 'INTORG'\n    X1 OBJ 1.0\n    X1 R1 1.0\n    M1 'MARKER' 'INTEND'\n"
+                "RHS\n    RHS1 R1 1.0\nBOUNDS\n BV BND1 X1\nENDATA\n",
+                encoding="utf-8",
+            )
+            rel_mps = bench_lp.relax_mps_to_lp(mip_mps, p1 / "tiny_lp.mps")
+            rel_txt = rel_mps.read_text(encoding="utf-8")
+            self.assertNotIn("INTORG", rel_txt)
+            self.assertNotIn("BV ", rel_txt)
+            self.assertIn("UP BND1", rel_txt)
+
+            # Parse solver lp output line
+            parsed = bench_lp.parse_solver_lp_output(
+                "instance=foo status=Optimal obj=-1.250000000000e+01 safe_dual=Some(-12.5) iters=42 time=0.0123s"
+            )
+            self.assertEqual(parsed["status"], "OPTIMAL")
+            self.assertAlmostEqual(parsed["obj"], -12.5)
+            self.assertAlmostEqual(parsed["safe_dual"], -12.5)
+            self.assertEqual(parsed["iters"], 42)
+
+
+class TestOracleAndCutAblation(unittest.TestCase):
+    @staticmethod
+    def _mk(
+        instance: str,
+        solver: str,
+        *,
+        status: str = "TIME_LIMIT",
+        primal: float | None = 100.0,
+        dual: float | None = 80.0,
+        gap_pct: float | None = 20.0,
+        nodes: int | None = 1,
+        wall_time_s: float = 10.0,
+        lp_iters: int | None = 1000,
+        cuts_s: float | None = 0.2,
+        root_lp_bound: float | None = 70.0,
+        root_bound_after_cuts: float | None = 80.0,
+        ttf: float | None = None,
+    ) -> bench.RunResult:
+        return bench.RunResult(
+            instance=instance,
+            solver=solver,
+            status=status,
+            primal=primal,
+            dual=dual,
+            gap_pct=gap_pct,
+            nodes=nodes,
+            wall_time_s=wall_time_s,
+            check_ok=True,
+            solchecker_ok=True,
+            solu_ok=True,
+            errors=[],
+            lp_iters=lp_iters,
+            cuts_s=cuts_s,
+            root_lp_bound=root_lp_bound,
+            root_bound_after_cuts=root_bound_after_cuts,
+            time_to_first_feasible_s=ttf,
+        )
+
+    def test_portfolio_oracles_and_realizable_time_sliced_math(self) -> None:
+        # K = 2 configs, T = 10s -> slice_budget = 5.0s
+        # inst1: cfgA solves in 2.0s (within 5s slice -> realizable solved at 2*2=4.0s); cfgB times out
+        # inst2: cfgB solves in 8.0s (> 5s slice -> config oracle solves, realizable does NOT solve!)
+        # inst3: neither solves; cfgA has better primal (100 vs 120), cfgB has stronger dual (95 vs 80)
+        #        -> virtual-best primal+dual gap = |100-95|/100 = 5.0% (strictly better than both single configs!)
+        # inst4: neither solves; cfgA primal=50, cfgB dual=50 -> virtual-best closes instance!
+        cfg_a = {
+            "inst1": self._mk("inst1", "solver", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=2.0),
+            "inst2": self._mk("inst2", "solver", status="TIME_LIMIT", primal=None, dual=40.0, gap_pct=None, wall_time_s=10.0),
+            "inst3": self._mk("inst3", "solver", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0, wall_time_s=10.0, ttf=1.0),
+            "inst4": self._mk("inst4", "solver", status="TIME_LIMIT", primal=50.0, dual=40.0, gap_pct=20.0, wall_time_s=10.0, ttf=6.0),
+        }
+        cfg_b = {
+            "inst1": self._mk("inst1", "solver", status="TIME_LIMIT", primal=12.0, dual=8.0, gap_pct=33.3, wall_time_s=10.0),
+            "inst2": self._mk("inst2", "solver", status="OPTIMAL", primal=50.0, dual=50.0, gap_pct=0.0, wall_time_s=8.0),
+            "inst3": self._mk("inst3", "solver", status="TIME_LIMIT", primal=120.0, dual=95.0, gap_pct=20.83, wall_time_s=10.0, ttf=7.0),
+            "inst4": self._mk("inst4", "solver", status="TIME_LIMIT", primal=60.0, dual=50.0, gap_pct=16.67, wall_time_s=10.0, ttf=8.0),
+        }
+
+        rep = oracle_ablation.compute_portfolio_analysis(
+            {"cfgA": cfg_a, "cfgB": cfg_b}, time_limit=10.0
+        )
+        # Config oracle solves inst1 + inst2 = 2/4
+        self.assertEqual(rep["config_oracle"]["solved"], 2)
+        # Primal oracle covers all 4/4 instances
+        self.assertEqual(rep["primal_oracle"]["feasible_or_proven"], 4)
+        # Virtual-best primal+dual closes inst1, inst2, AND inst4 = 3/4, with inst3 gap = 5.0%
+        self.assertEqual(rep["dual_oracle"]["virtual_best_closed"], 3)
+        self.assertAlmostEqual(rep["dual_oracle"]["virtual_best_mean_unsolved_gap_pct"], 5.0, places=2)
+        # Realizable T/K (5.0s slice) solves ONLY inst1 (2.0s <= 5.0s, round-robin wall = 4.0s); NOT inst2 (8.0s > 5.0s)
+        self.assertEqual(rep["realizable_portfolio"]["mode"], "simulated_time_slice")
+        self.assertEqual(rep["realizable_portfolio"]["solved"], 1)
+        self.assertEqual(rep["realizable_portfolio"]["oracle_headroom_solved"], 1)
+        # Feasible within 5.0s slice: inst1 (solved at 2s) and inst3 (ttf=1.0s <= 5s) -> 2/4
+        self.assertEqual(rep["realizable_portfolio"]["feasible_or_proven"], 2)
+        md = oracle_ablation.format_portfolio_markdown(rep)
+        self.assertIn("Configuration Oracle", md)
+        self.assertIn("Realizable T/K Portfolio", md)
+
+    def test_cut_ablation_marginal_gain_and_cost_aggregation(self) -> None:
+        # Two instances, optimum=100, root_lp_bound=50 (gap to close = 50)
+        # Baseline reaches root_bound_after_cuts=90 on i1 (wall 1.0s, iters 500) and 80 on i2 (wall 1.2s, iters 600)
+        # Disabling cmir drops i1 to 70 (-20 gain -> +40pp gap closed!) and i2 to 75 (-5 gain -> +10pp); wall drops 0.3s+0.2s
+        # Disabling gmi leaves i1 at 90 (0 gain) and raises i2 to 82 (-2 hurt) while costing +0.1s each
+        baseline = {
+            "i1": self._mk("i1", "solver", primal=100.0, dual=90.0, root_lp_bound=50.0, root_bound_after_cuts=90.0, wall_time_s=1.0, cuts_s=0.4, lp_iters=500),
+            "i2": self._mk("i2", "solver", primal=100.0, dual=80.0, root_lp_bound=50.0, root_bound_after_cuts=80.0, wall_time_s=1.2, cuts_s=0.5, lp_iters=600),
+        }
+        no_cmir = {
+            "i1": self._mk("i1", "solver", primal=100.0, dual=70.0, root_lp_bound=50.0, root_bound_after_cuts=70.0, wall_time_s=0.7, cuts_s=0.1, lp_iters=350),
+            "i2": self._mk("i2", "solver", primal=100.0, dual=75.0, root_lp_bound=50.0, root_bound_after_cuts=75.0, wall_time_s=1.0, cuts_s=0.3, lp_iters=500),
+        }
+        no_gmi = {
+            "i1": self._mk("i1", "solver", primal=100.0, dual=90.0, root_lp_bound=50.0, root_bound_after_cuts=90.0, wall_time_s=0.9, cuts_s=0.3, lp_iters=450),
+            "i2": self._mk("i2", "solver", primal=100.0, dual=82.0, root_lp_bound=50.0, root_bound_after_cuts=82.0, wall_time_s=1.1, cuts_s=0.4, lp_iters=550),
+        }
+
+        rep = oracle_ablation.compute_cut_ablation(baseline, {"cmir": no_cmir, "gmi": no_gmi})
+        by_fam = {f["family"]: f for f in rep["families"]}
+        cmir = by_fam["cmir"]
+        self.assertEqual(cmir["paired_instances"], 2)
+        self.assertEqual(cmir["improved_count"], 2)
+        self.assertEqual(cmir["hurt_count"], 0)
+        self.assertAlmostEqual(cmir["mean_marginal_bound_gain"], 12.5)
+        self.assertAlmostEqual(cmir["mean_marginal_gap_closed_pp"], 25.0)
+        self.assertAlmostEqual(cmir["total_marginal_wall_time_s"], 0.5)
+        self.assertAlmostEqual(cmir["mean_marginal_lp_iters"], 125.0)
+
+        gmi = by_fam["gmi"]
+        self.assertEqual(gmi["improved_count"], 0)
+        self.assertEqual(gmi["hurt_count"], 1)
+        self.assertEqual(gmi["neutral_count"], 1)
+        self.assertAlmostEqual(gmi["mean_marginal_bound_gain"], -1.0)
+        self.assertAlmostEqual(gmi["total_marginal_wall_time_s"], 0.2)
+
+        md = oracle_ablation.format_cut_ablation_markdown(rep)
+        self.assertIn("Leave-One-Out Cut-Family Marginal Attribution", md)
+        self.assertIn("`cmir`", md)
+        self.assertIn("`gmi`", md)
+
+
+class TestExperimentRegistrySchema(unittest.TestCase):
+    def test_registry_jsonl_schema_and_generalization_gate(self) -> None:
+        reg_path = Path(__file__).resolve().parent / "studies" / "registry.jsonl"
+        self.assertTrue(reg_path.exists())
+        lines = [ln for ln in reg_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertGreaterEqual(len(lines), 5)
+        required_fields = (
+            "id",
+            "date",
+            "status",
+            "hypothesis",
+            "math_property",
+            "synthetic_test",
+            "runtime_detection",
+            "absent_fallback_cost",
+            "family_transfer",
+            "evidence",
+        )
+        seen_ids: set[str] = set()
+        statuses: set[str] = set()
+        for ln in lines:
+            rec = json.loads(ln)
+            for k in required_fields:
+                self.assertIn(k, rec, f"missing field {k} in {rec.get('id')}")
+                self.assertTrue(rec[k], f"empty field {k} in {rec.get('id')}")
+            self.assertNotIn(rec["id"], seen_ids)
+            seen_ids.add(rec["id"])
+            self.assertIn(rec["status"], {"promoted", "prototyped", "rejected", "planned"})
+            statuses.add(rec["status"])
+            self.assertIsInstance(rec["evidence"], dict)
+            self.assertIn("baseline_commit", rec["evidence"])
+            self.assertIn("measured", rec["evidence"])
+        self.assertTrue({"promoted", "prototyped", "rejected", "planned"}.issubset(statuses))
 
 
 if __name__ == "__main__":
