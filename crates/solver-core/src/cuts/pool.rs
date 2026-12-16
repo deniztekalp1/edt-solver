@@ -7,9 +7,11 @@ use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
 use crate::toggles::Component;
 
-const CUT_FAMILIES: [&str; 7] = [
+const CUT_FAMILIES: [&str; 9] = [
     Component::Cmir.as_str(),
     Component::FlowCover.as_str(),
+    Component::MixingFlowCuts.as_str(),
+    Component::DisjunctiveCuts.as_str(),
     Component::KnapsackCover.as_str(),
     "clique",
     "implied_bound",

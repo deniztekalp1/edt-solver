@@ -10,10 +10,12 @@ mod clique;
 mod cmir;
 mod cmir_agg;
 mod cover;
+mod disjunctive;
 mod flow_cover;
 mod gmi;
 mod implied_bound;
 mod manage;
+mod mixing_flow;
 mod pool;
 mod zero_half;
 
@@ -21,6 +23,7 @@ use crate::budget::{Budget, Timer};
 use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
+use crate::cuts::disjunctive::{DisjunctiveStruct, separate_disjunctive_cuts};
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
 use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
@@ -29,6 +32,7 @@ use crate::cuts::manage::{
     effective_cut_limits, extended_max_rounds, max_primal_diff, prepare_round_capacity,
     purge_aged_cuts, revert_appended_rows, update_cut_ages,
 };
+use crate::cuts::mixing_flow::{MixingFlowStruct, separate_mixing_flow_cuts};
 use crate::cuts::pool::{
     CutContext, compute_cut_score, detect_integer_slack_rows, detect_vubs, eval_min_obj,
     select_fair_orthogonal_cuts,
@@ -116,11 +120,18 @@ struct RootCutPrecomp {
     vubs: Vec<Option<VubInfo>>,
     clique_graph: CliqueGraph,
     implied_bounds: ImpliedBoundTable,
+    mixing_flow: MixingFlowStruct,
+    disjunctive: DisjunctiveStruct,
     cos_work: Vec<f64>,
 }
 
 impl RootCutPrecomp {
-    fn build(reduced: &MipProblem, lp: &LpProblem, orig_num_rows: usize) -> Option<Self> {
+    fn build(
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        orig_num_rows: usize,
+        toggles: &SolverToggles,
+    ) -> Option<Self> {
         let is_int: Vec<bool> = reduced
             .vars
             .iter()
@@ -140,6 +151,16 @@ impl RootCutPrecomp {
         let obj_norm = lp.obj.iter().map(|c| c * c).sum::<f64>().sqrt();
         let clique_graph = CliqueGraph::build(lp, &is_int, orig_num_rows);
         let implied_bounds = ImpliedBoundTable::build(lp, &is_int, orig_num_rows);
+        let mixing_flow = if toggles.is_enabled(Component::MixingFlowCuts) {
+            MixingFlowStruct::build(lp, &is_int, orig_num_rows)
+        } else {
+            MixingFlowStruct::default()
+        };
+        let disjunctive = if toggles.is_enabled(Component::DisjunctiveCuts) {
+            DisjunctiveStruct::build(lp, &is_int, orig_num_rows)
+        } else {
+            DisjunctiveStruct::default()
+        };
         Some(Self {
             orig_num_rows,
             max_cut_nnz: (lp.num_cols / 3).clamp(60, 180),
@@ -148,6 +169,8 @@ impl RootCutPrecomp {
             vubs: detect_vubs(reduced, lp),
             clique_graph,
             implied_bounds,
+            mixing_flow,
+            disjunctive,
             is_int,
             is_bin,
             cos_work: vec![0.0_f64; lp.num_cols],
@@ -255,7 +278,8 @@ pub fn run_root_cut_loop(
     if lp.num_rows > orig_num_rows {
         purge_aged_cuts(lp, basis, orig_num_rows, None, 0);
     }
-    let Some(mut pre) = RootCutPrecomp::build(env.reduced, lp, orig_num_rows) else {
+    let Some(mut pre) = RootCutPrecomp::build(env.reduced, lp, orig_num_rows, &env.cut_cfg.toggles)
+    else {
         return 0;
     };
 
@@ -359,6 +383,20 @@ fn verify_cuts_paranoia(env: &CutEnv<'_>, cuts: &[Cut], label: &str) {
     }
 }
 
+fn any_cut_family_enabled(toggles: &SolverToggles) -> bool {
+    [
+        Component::Cmir,
+        Component::FlowCover,
+        Component::KnapsackCover,
+        Component::ZeroHalf,
+        Component::Gmi,
+        Component::MixingFlowCuts,
+        Component::DisjunctiveCuts,
+    ]
+    .iter()
+    .any(|&c| toggles.is_enabled(c))
+}
+
 fn separate_cut_pool(
     env: &CutEnv<'_>,
     pre: &RootCutPrecomp,
@@ -380,15 +418,7 @@ fn separate_cut_pool(
     };
     let mut pool = Vec::new();
     let toggles = &env.cut_cfg.toggles;
-    let any_cut_enabled = [
-        Component::Cmir,
-        Component::FlowCover,
-        Component::KnapsackCover,
-        Component::ZeroHalf,
-        Component::Gmi,
-    ]
-    .iter()
-    .any(|&c| toggles.is_enabled(c));
+    let any_cut_enabled = any_cut_family_enabled(toggles);
 
     let mut run_family = |pool: &mut Vec<Cut>,
                           enabled: bool,
@@ -445,6 +475,20 @@ fn separate_cut_pool(
         "implied_bound",
         "root_cut_implied_bound",
         &mut |p| separate_implied_bound_cuts(&ctx, &pre.implied_bounds, p),
+    );
+    run_family(
+        &mut pool,
+        toggles.is_enabled(Component::MixingFlowCuts),
+        Component::MixingFlowCuts.as_str(),
+        "root_cut_mixing_flow",
+        &mut |p| separate_mixing_flow_cuts(&ctx, &pre.mixing_flow, p),
+    );
+    run_family(
+        &mut pool,
+        toggles.is_enabled(Component::DisjunctiveCuts),
+        Component::DisjunctiveCuts.as_str(),
+        "root_cut_disjunctive",
+        &mut |p| separate_disjunctive_cuts(&ctx, &pre.disjunctive, p),
     );
     run_family(
         &mut pool,
@@ -508,8 +552,16 @@ fn separate_and_apply_round(
         .into_iter()
         .map(|c| (c.cols, c.vals, f64::NEG_INFINITY, c.rhs))
         .collect();
+    let prev_infeas = lp.trivially_infeasible;
     let added = lp.add_rows_batch(&batch);
     if added == 0 {
+        if !prev_infeas && lp.trivially_infeasible {
+            return AppliedRound {
+                added: 1,
+                mean_efficacy: 1.0,
+                families: vec![(Component::DisjunctiveCuts.as_str(), 1)],
+            };
+        }
         return empty;
     }
     let mean_efficacy = efficacies.iter().take(added).sum::<f64>() / (added as f64);
