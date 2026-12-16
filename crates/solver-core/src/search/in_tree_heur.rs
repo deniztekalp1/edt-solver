@@ -4,7 +4,7 @@
 
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpSolution};
-use crate::search::diving::{try_diving_heuristic, try_rins_dive};
+use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
 pub(super) use crate::search::feas_pump::try_feasibility_pump;
 use crate::search::heur_schedule::InTreeHeurState;
@@ -29,6 +29,8 @@ const MAX_IN_TREE_DIVE_CALLS: u32 = 7;
 const MAX_IN_TREE_RINS_SUBMIP_CALLS: u32 = 16;
 const MAX_IN_TREE_LB_CALLS: u32 = 8;
 const LB_OPEN_GAP_THRESHOLD: f64 = 0.005;
+const LB_ESCALATE_GAP_THRESHOLD: f64 = 0.01;
+const LB_MAX_FOLLOWUP_IMPROVEMENTS: usize = 2;
 
 #[inline]
 fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
@@ -357,7 +359,13 @@ fn run_node_diving(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_>)
     }
     st.heur.dive.calls += 1;
     let extended = st.nodes_processed > 800 || st.heur.dive.calls > 4;
-    let mode = [0u8, 1, 2, 3, 4, 1, 2][(st.heur.dive.calls as usize - 1).min(6)];
+    let mode = [DIVE_MODE_COEFF_LOCK, 0, 1, 2, DIVE_MODE_COEFF_LOCK, 3, 4]
+        [(st.heur.dive.calls as usize - 1).min(6)];
+    let dive_steps = if mode == DIVE_MODE_COEFF_LOCK {
+        240
+    } else {
+        120
+    };
     let opts = (
         if extended { 0.15 } else { 0.18 },
         env.config.seed.wrapping_add(st.nodes_processed),
@@ -366,7 +374,7 @@ fn run_node_diving(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_>)
     );
     let before = st.metrics.lp_iters;
     let imp = run_node_heur_with_ctx(env, st, Component::Diving, n, opts, |ctx, s, iters| {
-        try_diving_heuristic(ctx, s, mode, 120, iters)
+        try_diving_heuristic(ctx, s, mode, dive_steps, iters)
     });
     st.heur.dive.lp_iters += st.metrics.lp_iters.saturating_sub(before);
     st.heur.dive.next_lp_iters = st
@@ -459,51 +467,63 @@ fn run_post_incumbent_improvement(
         return true;
     }
 
-    let (Some(cur_best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
-        return false;
-    };
-    if relative_gap(cur_best_min, global_dual) <= LB_OPEN_GAP_THRESHOLD
-        || !can_run_heur(env, st, st.heur.lb_submip.calls, MAX_IN_TREE_LB_CALLS, 0.25)
-        || !st.heur.work_ok(
-            st.metrics.lp_iters,
-            true,
-            &st.heur.lb_submip,
-            (10, 2_000),
-            true,
-        )
-    {
-        return false;
-    }
+    for pass in 0..=LB_MAX_FOLLOWUP_IMPROVEMENTS {
+        let (Some(cur_best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+            return false;
+        };
+        let min_gap = if pass == 0 {
+            LB_OPEN_GAP_THRESHOLD
+        } else {
+            LB_ESCALATE_GAP_THRESHOLD
+        };
+        if relative_gap(cur_best_min, global_dual) <= min_gap
+            || !can_run_heur(env, st, st.heur.lb_submip.calls, MAX_IN_TREE_LB_CALLS, 0.25)
+            || !st.heur.work_ok(
+                st.metrics.lp_iters,
+                true,
+                &st.heur.lb_submip,
+                (10, 2_000),
+                true,
+            )
+        {
+            return false;
+        }
 
-    st.heur.lb_submip.calls += 1;
-    let cap_s = (env.budget.remaining_secs() * 0.08).min(0.22);
-    let seed = env
-        .config
-        .seed
-        .wrapping_add(811 + u64::from(st.heur.lb_submip.calls) * 37);
-    let before = st.metrics.lp_iters;
-    let max_nodes = if st.reduced.num_vars() <= 300 { 65 } else { 45 };
-    let imp_lb = run_node_submip(
-        env,
-        st,
-        Component::RinsSubmip,
-        n,
-        (false, max_nodes, cap_s, seed),
-        |req, iters, tel| {
-            let lb_in = LocalBranchingInput {
-                req: *req,
-                inc_orig_sol: &inc_sol,
-                best_min_obj: cur_best_min,
-                dual_min_bound: global_dual,
-                max_lp_iters: Some(3_500),
-            };
-            try_local_branching_submip(&lb_in, iters, tel)
-        },
-    );
-    st.heur.lb_submip.lp_iters += st.metrics.lp_iters.saturating_sub(before);
-    if imp_lb {
+        st.heur.lb_submip.calls += 1;
+        let cap_s = (env.budget.remaining_secs() * if pass == 0 { 0.08 } else { 0.06 }).min(0.22);
+        let seed = env
+            .config
+            .seed
+            .wrapping_add(811 + u64::from(st.heur.lb_submip.calls) * 37);
+        let before = st.metrics.lp_iters;
+        let max_nodes = if st.reduced.num_vars() <= 300 { 65 } else { 45 };
+        let radius_bump = pass * 4;
+        let imp_lb = run_node_submip(
+            env,
+            st,
+            Component::RinsSubmip,
+            n,
+            (false, max_nodes, cap_s, seed),
+            |req, iters, tel| {
+                let lb_in = LocalBranchingInput {
+                    req: *req,
+                    inc_orig_sol: &inc_sol,
+                    best_min_obj: cur_best_min,
+                    dual_min_bound: global_dual,
+                    max_lp_iters: Some(3_500),
+                    radius_bump,
+                };
+                try_local_branching_submip(&lb_in, iters, tel)
+            },
+        );
+        st.heur.lb_submip.lp_iters += st.metrics.lp_iters.saturating_sub(before);
+        if !imp_lb {
+            break;
+        }
         st.heur.last_lb_inc_obj = st.inc.min_obj;
-        return node_pruned(&st.inc, n.safe_min_dual);
+        if node_pruned(&st.inc, n.safe_min_dual) {
+            return true;
+        }
     }
     false
 }
