@@ -15,4 +15,5 @@ pub use components::{
 pub use lattice::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
 pub use pattern::{
     PatternFamilyMap, PatternReformulation, ReformulatedMip, try_pattern_reformulation,
+    try_pattern_reformulation_with_budget,
 };

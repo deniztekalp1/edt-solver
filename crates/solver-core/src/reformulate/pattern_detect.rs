@@ -1,5 +1,6 @@
 //! Structural detection and exact canonicalization of identical bounded integer blocks.
 
+use crate::budget::Budget;
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 use crate::reformulate::pattern_enum::{MAX_COEFF_ABS, f64_key};
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,6 +9,8 @@ pub(super) const MIN_BLOCKS_PER_FAMILY: usize = 4;
 const MIN_LOCAL_ROW_NNZ: usize = 2;
 const MAX_LOCAL_ROW_NNZ: usize = 12;
 const MAX_LOCAL_ROWS_PER_BLOCK: usize = 4;
+const MAX_COMPANION_BLOCKS: usize = 8_192;
+const MAX_COMPANION_VISITS: usize = 40_000;
 const MAX_LOCAL_VARS_PER_BLOCK: usize = 12;
 const MAX_VAR_DOMAIN_WIDTH: i64 = 64;
 const MAX_INT_BOUND_ABS: f64 = 1e9;
@@ -223,7 +226,11 @@ pub(super) fn assemble_seed_blocks(
     seed_rows: &[usize],
     claimed_vars: &[bool],
     claimed_rows: &[bool],
+    budget: Budget,
 ) -> Vec<(Vec<usize>, Vec<usize>)> {
+    if budget.is_time_exceeded() {
+        return Vec::new();
+    }
     let active_seed: Vec<usize> = seed_rows
         .iter()
         .copied()
@@ -288,6 +295,7 @@ pub(super) fn assemble_seed_blocks(
         &mut var_to_block,
         claimed_vars,
         claimed_rows,
+        budget,
     );
     blocks
 }
@@ -298,14 +306,28 @@ fn absorb_companion_rows(
     var_to_block: &mut BTreeMap<usize, usize>,
     claimed_vars: &[bool],
     claimed_rows: &[bool],
+    budget: Budget,
 ) {
+    if blocks.len() > MAX_COMPANION_BLOCKS || budget.is_time_exceeded() {
+        return;
+    }
     let mut in_blocks: BTreeSet<usize> =
         blocks.iter().flat_map(|(r, _)| r.iter().copied()).collect();
+    let mut visits = 0usize;
 
     for _ in 0..(MAX_LOCAL_ROWS_PER_BLOCK - 1) {
+        if budget.is_time_exceeded() {
+            return;
+        }
         let mut by_sig: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for &v in var_to_block.keys() {
             for &(r, _) in &view.col_rows[v] {
+                visits += 1;
+                if visits > MAX_COMPANION_VISITS
+                    || (visits.trailing_zeros() >= 10 && budget.is_time_exceeded())
+                {
+                    return;
+                }
                 if !claimed_rows[r]
                     && !in_blocks.contains(&r)
                     && let Some(sig_id) = view.row_sig_id[r]
