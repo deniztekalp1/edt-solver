@@ -7,6 +7,7 @@
 //! 3. Verified live against `DebugSolution` under `--features paranoia` before being added.
 
 mod cmir;
+mod cmir_agg;
 mod cover;
 mod flow_cover;
 mod gmi;
@@ -632,6 +633,9 @@ mod tests {
             row_act: vec![1.0; 3],
             min_eq_len: vec![2, 2, 3],
             min_ineq_priority: vec![usize::MAX; 3],
+            row_has_int: vec![false; 3],
+            row_has_frac_int: vec![false; 3],
+            row_active_cont: vec![1; 3],
         };
         assert_eq!(agg_choose(&lp, &pre, &[0, 0, 0], false), Some(1));
         assert_eq!(agg_choose(&lp, &pre, &[0, 1, 0], false), Some(2));
@@ -683,6 +687,9 @@ mod tests {
             row_act: vec![1.0; 3],
             min_eq_len: vec![3, 3, 3],
             min_ineq_priority: vec![18, 18, 19],
+            row_has_int: vec![false; 3],
+            row_has_frac_int: vec![false; 3],
+            row_active_cont: vec![1; 3],
         };
         assert_eq!(agg_choose(&lp, &pre, &[0, 0, 0], true), Some(1));
         assert_eq!(agg_choose(&lp, &pre, &[0, 1, 0], true), Some(0));
@@ -726,6 +733,9 @@ mod tests {
             row_act: vec![1.0; 2],
             min_eq_len: vec![usize::MAX; 3],
             min_ineq_priority: vec![18, 18, 19],
+            row_has_int: vec![false; 2],
+            row_has_frac_int: vec![false; 2],
+            row_active_cont: vec![1; 2],
         };
         assert_eq!(agg_choose(&lp, &pre, &[0, 0], false), None);
         assert_eq!(agg_choose(&lp, &pre, &[0, 0], true), Some(1));
@@ -1320,5 +1330,237 @@ mod tests {
         assert_eq!(basis.var_status, prev_status);
         let verify_after_revert = solve_lp_with_basis(&lp, &basis, &LpConfig::default());
         assert_eq!(verify_after_revert.status, LpStatus::Optimal);
+    }
+
+    #[test]
+    fn multirow_cmir_eliminates_continuous_vars_and_passes_paranoia() {
+        // 3-row mixed-integer network capacity problem:
+        //   Row 0 (Eq, pure cont):   y1 + y2 = 5
+        //   Row 1 (Le, mixed, 3var): y1 - 4 z1 - 4 z2 <= 0
+        //   Row 2 (Le, mixed, 3var): y2 - 4 z3 - 4 z4 <= 0
+        // No 2-var VUBs exist and every individual row has either 0 integers or RHS 0,
+        // so single-row c-MIR finds NO cut. Eliminating y1 and y2 across all 3 rows yields
+        // -4(z1+z2+z3+z4) <= -5 -> z1+z2+z3+z4 >= 2, closing LP bound 12.5 -> 20.0.
+        let prob = MipProblem::new(
+            "multirow_cmir_3row".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                bin_var("z1", 10.0),
+                bin_var("z2", 10.0),
+                bin_var("z3", 10.0),
+                bin_var("z4", 10.0),
+                cont_var("y1", 0.0, f64::INFINITY, 0.0),
+                cont_var("y2", 0.0, f64::INFINITY, 0.0),
+            ],
+            vec![
+                ConstraintRow {
+                    name: "flow_bal".into(),
+                    sense: RowSense::Eq,
+                    lhs: 5.0,
+                    rhs: 5.0,
+                    cols: vec![ColIdx(4), ColIdx(5)],
+                    vals: vec![1.0, 1.0],
+                },
+                le_row("cap1", &[4, 0, 1], &[1.0, -4.0, -4.0], 0.0),
+                le_row("cap2", &[5, 2, 3], &[1.0, -4.0, -4.0], 0.0),
+            ],
+        );
+        let dbg_opt_a = DebugSolution::new(vec![1.0, 0.0, 1.0, 0.0, 4.0, 1.0], 1e-6);
+        let dbg_opt_b = DebugSolution::new(vec![1.0, 1.0, 0.0, 0.0, 5.0, 0.0], 1e-6);
+        let map = crate::presolve::PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let is_int = vec![true, true, true, true, false, false];
+        let row_int = vec![false; lp.num_rows];
+        let vubs = detect_vubs(&prob, &lp);
+        assert!(vubs.iter().all(Option::is_none));
+
+        // Direct separator test at interior fractional LP optimum y1=2.5, y2=2.5.
+        let frac_primal = vec![0.625, 0.0, 0.625, 0.0, 2.5, 2.5];
+        let ctx = test_cut_ctx(&lp, &frac_primal, &is_int, &is_int, &row_int, &vubs);
+        let mut cmir_pool = Vec::new();
+        separate_cmir_cuts(&ctx, &mut cmir_pool);
+        assert!(
+            !cmir_pool.is_empty(),
+            "expected violated 3-row continuous-elimination c-MIR cut"
+        );
+        for cut in &cmir_pool {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg_opt_a.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_3row_cmir_a");
+            dbg_opt_b.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_3row_cmir_b");
+        }
+
+        // End-to-end root cut loop with ONLY c-MIR enabled closes LP 12.5 -> 20.0.
+        let sol0 = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+        assert!((sol0.obj_value - 12.5).abs() < 1e-7);
+
+        let mut basis = sol0.basis;
+        let mut lp_iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
+        let toggles_res =
+            SolverToggles::from_disable_csv("gmi,flow_cover,knapsack_cover,zero_half");
+        assert!(toggles_res.is_ok());
+        let toggles = toggles_res.unwrap_or_default();
+        let cfg = CutConfig {
+            toggles,
+            ..CutConfig::default()
+        };
+        let env = CutEnv {
+            reduced: &prob,
+            map: &map,
+            debug_sol: Some(&dbg_opt_a),
+            cut_cfg: &cfg,
+        };
+        let added = run_root_cut_loop(
+            &env,
+            &mut lp,
+            &mut basis,
+            &sol0.primal,
+            &mut lp_iters,
+            &mut telemetry,
+        );
+        assert!(added >= 1);
+        let sol1 = solve_lp_with_basis(&lp, &basis, &LpConfig::default());
+        assert_eq!(sol1.status, LpStatus::Optimal);
+        assert!(
+            sol1.obj_value >= 19.99,
+            "expected c-MIR multi-row bound >= 20.0, got {}",
+            sol1.obj_value
+        );
+    }
+
+    fn assert_cut_valid_exhaustive(weights: &[f64], cap: f64, cut: &Cut) {
+        let n = weights.len();
+        for mask in 0u32..(1u32 << n) {
+            let x: Vec<f64> = (0..n).map(|j| f64::from((mask >> j) & 1)).collect();
+            let knap_lhs: f64 = weights.iter().zip(x.iter()).map(|(w, xi)| w * xi).sum();
+            if knap_lhs <= cap + 1e-9 {
+                let cut_lhs: f64 = cut
+                    .cols
+                    .iter()
+                    .zip(cut.vals.iter())
+                    .map(|(&c, &v)| v * x[c])
+                    .sum();
+                assert!(
+                    cut_lhs <= cut.rhs + 1e-7,
+                    "invalid lifted cover cut at x={x:?}: {cut_lhs} > {}",
+                    cut.rhs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_lifted_knapsack_cover_up_lifting_passes_exhaustive_and_paranoia() {
+        // Exact sequential up-lifting on 10 x0 + 6 x1 + 6 x2 + 6 x3 <= 15.
+        // Minimal cover C = {1,2,3} (rhs=2); exact up-lifting assigns alpha_0 = 2 > 1.
+        let weights = [10.0, 6.0, 6.0, 6.0];
+        let cap = 15.0;
+        let prob_up = MipProblem::new(
+            "knap_uplift".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                bin_var("x0", -1.0),
+                bin_var("x1", -1.0),
+                bin_var("x2", -1.0),
+                bin_var("x3", -1.0),
+            ],
+            vec![le_row("k_up", &[0, 1, 2, 3], &weights, cap)],
+        );
+        let lp_up = LpProblem::from_mip(&prob_up, None, None);
+        let primal_up = vec![0.2, 0.8, 0.8, 0.566_666_666_7];
+        let is_bin4 = vec![true; 4];
+        let row_int1 = vec![true];
+        let vubs4 = vec![None; 4];
+        let ctx_up = test_cut_ctx(&lp_up, &primal_up, &is_bin4, &is_bin4, &row_int1, &vubs4);
+        let mut up_cuts = Vec::new();
+        separate_knapsack_cover_cuts(&ctx_up, &mut up_cuts);
+        assert!(!up_cuts.is_empty(), "expected up-lifted knapsack cover cut");
+
+        let dbg_opt = DebugSolution::new(vec![0.0, 1.0, 1.0, 0.0], 1e-6);
+        let mut saw_strong_uplift = false;
+        for cut in &up_cuts {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg_opt.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_uplift_paranoia");
+            let mut coeff = [0.0_f64; 4];
+            for (&c, &v) in cut.cols.iter().zip(cut.vals.iter()) {
+                coeff[c] = v;
+            }
+            if coeff[0] > 1.5 * coeff[1].max(1e-9) {
+                saw_strong_uplift = true;
+            }
+            assert_cut_valid_exhaustive(&weights, cap, cut);
+        }
+        assert!(
+            saw_strong_uplift,
+            "expected strictly stronger up-lifting coefficient alpha_0 = 2 on x0"
+        );
+    }
+
+    #[test]
+    fn exact_lifted_knapsack_cover_down_lifting_passes_exhaustive_and_paranoia() {
+        // Exact sequential down-lifting (x0 = 1 in LP) + non-integer weights:
+        //   30.3 x0 + 10.1 x1 + 10.1 x2 + 10.1 x3 + 25.2 x4 <= 55.5
+        // Fixing x0 = 1 gives b' = 25.2, C' = {1,2,3}, up-lifts x4 with alpha_4 = 2,
+        // and down-lifts x0 with gamma_0 = 3 -> facet 3 x0 + x1 + x2 + x3 + 2 x4 <= 5.
+        let weights = [30.3, 10.1, 10.1, 10.1, 25.2];
+        let cap = 55.5;
+        let prob_dn = MipProblem::new(
+            "knap_downlift".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                bin_var("x0", -1.0),
+                bin_var("x1", -1.0),
+                bin_var("x2", -1.0),
+                bin_var("x3", -1.0),
+                bin_var("x4", -1.0),
+            ],
+            vec![le_row("k_dn", &[0, 1, 2, 3, 4], &weights, cap)],
+        );
+        let lp_dn = LpProblem::from_mip(&prob_dn, None, None);
+        let primal_dn = vec![1.0, 0.85, 0.85, 0.65, 0.05];
+        let is_bin5 = vec![true; 5];
+        let row_int1 = vec![true];
+        let vubs5 = vec![None; 5];
+        let ctx_dn = test_cut_ctx(&lp_dn, &primal_dn, &is_bin5, &is_bin5, &row_int1, &vubs5);
+        let mut dn_cuts = Vec::new();
+        separate_knapsack_cover_cuts(&ctx_dn, &mut dn_cuts);
+        assert!(
+            !dn_cuts.is_empty(),
+            "expected down-lifted knapsack cover cut"
+        );
+
+        let dbg_feasa = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0, 1.0], 1e-6);
+        let dbg_feasb = DebugSolution::new(vec![0.0, 1.0, 1.0, 1.0, 1.0], 1e-6);
+        let mut saw_downlift_facet = false;
+        for cut in &dn_cuts {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg_feasa.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_downlift_a");
+            dbg_feasb.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_downlift_b");
+            let mut coeff = [0.0_f64; 5];
+            for (&c, &v) in cut.cols.iter().zip(cut.vals.iter()) {
+                coeff[c] = v;
+            }
+            if coeff[4] > 1.5 * coeff[1].max(1e-9) && coeff[0] > 2.5 * coeff[1].max(1e-9) {
+                saw_downlift_facet = true;
+            }
+            assert_cut_valid_exhaustive(&weights, cap, cut);
+        }
+        assert!(
+            saw_downlift_facet,
+            "expected down-lifted facet 3 x0 + x1 + x2 + x3 + 2 x4 <= 5"
+        );
     }
 }

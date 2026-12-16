@@ -43,6 +43,22 @@ impl DenseAcc {
     }
 
     #[inline]
+    pub(super) fn get(&self, col: usize) -> f64 {
+        if self.mark[col] == self.stamp {
+            self.vals[col]
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn copy_from(&mut self, other: &DenseAcc) {
+        self.clear();
+        for &c in &other.idx {
+            self.add(c, other.vals[c]);
+        }
+    }
+
+    #[inline]
     pub(super) fn add(&mut self, col: usize, val: f64) {
         if self.mark[col] == self.stamp {
             self.vals[col] += val;
