@@ -135,8 +135,21 @@ impl FbbtWork {
             return true;
         }
         while let Some(c) = self.fixed_bin_queue.pop_front() {
-            for &cid in conflicts.clauses_for_col(c) {
+            if lb[c] > ub[c] + BOUND_TOL {
+                return false;
+            }
+            let fixed_val = if lb[c] > 0.5 {
+                true
+            } else if ub[c] < 0.5 {
+                false
+            } else {
+                continue;
+            };
+            for &cid in conflicts.clauses_for_lit(c, fixed_val) {
                 let clause = conflicts.clause(cid);
+                if clause.is_empty() {
+                    continue;
+                }
                 let mut satisfied = false;
                 let mut unassigned_cnt = 0usize;
                 let mut unit_lit = (0usize, false);
