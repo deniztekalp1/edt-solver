@@ -2,7 +2,9 @@
 //! certified child dual reuse, variance-aware pseudocosts, and deterministic serial/parallel SB.
 
 use crate::budget::{Budget, Timer};
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
+use crate::lp::{
+    Basis, DualSimplexSolver, LpConfig, LpProbeOutcome, LpProblem, LpStatus, ProbeParentSnapshot,
+};
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::conflict::ConflictPool;
 use crate::search::fbbt::FbbtWork;
@@ -13,7 +15,7 @@ use crate::search::{
     ABS_GAP_TOL, BOUND_TOL, INT_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS,
     STRONG_BRANCH_RELIABLE_CNT,
 };
-use crate::stats::SubsystemTelemetry;
+use crate::stats::{LpTelemetry, SubsystemTelemetry};
 
 const MAX_PROBE_FBBT_ROWS: usize = 4_000;
 const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
@@ -84,10 +86,11 @@ impl PseudocostVariance {
         pc.is_unreliable(col)
             || (0..2).any(|d| {
                 let c = self.cnt[d][col];
+                let mean = self.mean[d][col].abs().max(1e-6);
                 c >= 2
                     && c < max_cnt
                     && (self.m2[d][col] / f64::from(c - 1)).max(0.0).sqrt()
-                        > VARIANCE_REL_STD_THRESHOLD * self.mean[d][col].abs().max(1e-6)
+                        > VARIANCE_REL_STD_THRESHOLD * mean
             })
     }
 }
@@ -238,12 +241,12 @@ fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f6
             fracs.push((j, f_down, pscore));
         }
     }
+    let w = if max_pscore > 1e-6 {
+        0.15 * max_pscore
+    } else {
+        1.0
+    };
     if ctx.conflicts.max_activity > 0.0 {
-        let w = if max_pscore > 1e-6 {
-            0.15 * max_pscore
-        } else {
-            1.0
-        };
         for item in &mut fracs {
             item.2 += w * ctx.conflicts.normalized_activity(item.0);
         }
@@ -258,7 +261,8 @@ fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f6
 
 /// Fast pseudocost + VSIDS branching selection (used by `parallel.rs`).
 pub(super) fn select_branching_var(ctx: &BranchCtx<'_>, state: &mut BranchMut<'_>) -> BranchChoice {
-    rank_fractional_vars(ctx, state.pseudocosts)
+    let fracs = rank_fractional_vars(ctx, state.pseudocosts);
+    fracs
         .first()
         .map_or(BranchChoice::AllIntegral, |&(j, _, _)| {
             BranchChoice::Branch(j)
@@ -291,8 +295,7 @@ pub(super) fn select_branching_decision(
             sb_cands.extend(fracs.iter().take(4).map(|&(j, fd, _)| (j, fd)));
         }
         if !sb_cands.is_empty() {
-            let sb_t0 = Timer::start();
-            let sb_before = *state.sb_lp_iters;
+            let (sb_t0, sb_before) = (Timer::start(), *state.sb_lp_iters);
             state.telemetry.search.strong_branch_calls += 1;
             let res = if ctx.base.threads > 1 && sb_cands.len() >= 2 {
                 run_parallel_strong_branching(ctx, state, &sb_cands)
@@ -307,35 +310,29 @@ pub(super) fn select_branching_decision(
             }
         }
     }
-    BranchDecision::Branch {
-        var: fracs[0].0,
-        down_cert_dual: None,
-        up_cert_dual: None,
-        extra_deductions: Vec::new(),
-    }
+    best_sb_to_decision(Some((fracs[0].0, 0.0, None, None)), Vec::new())
+        .unwrap_or(BranchDecision::AllIntegral)
 }
 
 /// Returns a certified child dual bound ONLY when `sol` terminated at `Optimal` or `DualCutoff`
 /// with a valid `safe_dual_bound`.
 #[inline]
 pub(super) fn certified_child_min_dual(
-    sol: &LpSolution,
+    sol: &LpProbeOutcome,
     sense: ObjSense,
     obj_is_integral: bool,
 ) -> Option<f64> {
-    if matches!(sol.status, LpStatus::Optimal | LpStatus::DualCutoff) {
-        sol.safe_dual_bound
-            .map(|db| round_min_dual(db.to_min(sense).value(), obj_is_integral))
-    } else {
-        None
-    }
+    matches!(sol.status, LpStatus::Optimal | LpStatus::DualCutoff)
+        .then_some(sol.safe_dual_bound)
+        .flatten()
+        .map(|db| round_min_dual(db.to_min(sense).value(), obj_is_integral))
 }
 
 /// Returns `true` iff the probe LP provably prunes the child branch.
 /// NEVER prunes on `IterationLimit`, `TimeLimit`, `NumericalError`, or `Unbounded`.
 #[inline]
 pub(super) fn is_probe_pruned(
-    sol: &LpSolution,
+    sol: &LpProbeOutcome,
     inc_min_obj: Option<f64>,
     sense: ObjSense,
     obj_is_integral: bool,
@@ -357,8 +354,8 @@ fn score_sb_pair(
     pc: &mut Pseudocosts,
     pc_var: &mut PseudocostVariance,
     cand: (usize, f64),
-    down: (bool, Option<&LpSolution>),
-    up: (bool, Option<&LpSolution>),
+    down: (bool, Option<&LpProbeOutcome>),
+    up: (bool, Option<&LpProbeOutcome>),
     extra: &mut Vec<BoundChange>,
 ) -> SbEval {
     let sense = ctx.base.reduced.obj_sense;
@@ -384,7 +381,7 @@ fn score_sb_pair(
             extra_deductions: std::mem::take(extra),
         });
     }
-    let gain = |opt: Option<&LpSolution>| match opt {
+    let gain = |opt: Option<&LpProbeOutcome>| match opt {
         Some(s) if matches!(s.status, LpStatus::Optimal | LpStatus::IterationLimit) => {
             (to_min_obj(sense, s.obj_value) - ctx.base.parent_min_obj).max(0.0)
         }
@@ -412,8 +409,8 @@ fn score_sb_pair(
 struct ProbePairOut {
     down_fbbt_ok: bool,
     up_fbbt_ok: bool,
-    sol_d: Option<LpSolution>,
-    sol_u: Option<LpSolution>,
+    sol_d: Option<LpProbeOutcome>,
+    sol_u: Option<LpProbeOutcome>,
     iters: u64,
     exhausted: bool,
 }
@@ -436,11 +433,12 @@ fn probe_lp_cfg(ctx: &SoundBranchCtx<'_>, max_iters: u64) -> LpConfig {
 fn probe_candidate_pair(
     solver: &mut DualSimplexSolver,
     sc: &mut SbScratch,
-    ctx: &SoundBranchCtx<'_>,
+    ctx_snap: (&SoundBranchCtx<'_>, Option<&ProbeParentSnapshot>),
     col: usize,
     mut cap_fn: impl FnMut(u64) -> u64,
     common_out: &mut Vec<BoundChange>,
 ) -> ProbePairOut {
+    let (ctx, snap) = ctx_snap;
     let x = ctx.base.primal[col];
     let d_ok = sc.run_probe_fbbt(ctx, (col, false, x.floor()), true);
     let u_ok = sc.run_probe_fbbt(ctx, (col, true, x.ceil()), false);
@@ -448,7 +446,7 @@ fn probe_candidate_pair(
         sc.collect_common_deductions(col, ctx.base.node_lb, ctx.base.node_ub, common_out);
     }
     let (mut iters, mut exh) = (0u64, false);
-    let mut run = |ok: bool, lb: &[f64], ub: &[f64]| -> Option<LpSolution> {
+    let mut run = |ok: bool, lb: &[f64], ub: &[f64]| -> Option<LpProbeOutcome> {
         if !ok || exh {
             return None;
         }
@@ -457,7 +455,7 @@ fn probe_candidate_pair(
             exh = true;
             return None;
         }
-        let s = solver.solve_with_bounds(lb, ub, Some(ctx.base.basis), &probe_lp_cfg(ctx, cap));
+        let s = solver.probe_with_snapshot(lb, ub, snap, ctx.base.basis, &probe_lp_cfg(ctx, cap));
         iters = iters.saturating_add(s.iters);
         Some(s)
     };
@@ -483,16 +481,9 @@ fn apply_sb_eval(
     extra: &mut Vec<BoundChange>,
     best: &mut BestSb,
 ) -> Result<bool, BranchDecision> {
-    let ev = score_sb_pair(
-        ctx,
-        st.pseudocosts,
-        st.pc_var,
-        cand,
-        (p.down_fbbt_ok, p.sol_d.as_ref()),
-        (p.up_fbbt_ok, p.sol_u.as_ref()),
-        extra,
-    );
-    match ev {
+    let down = (p.down_fbbt_ok, p.sol_d.as_ref());
+    let up = (p.up_fbbt_ok, p.sol_u.as_ref());
+    match score_sb_pair(ctx, st.pseudocosts, st.pc_var, cand, down, up, extra) {
         SbEval::Immediate(dec) => Err(dec),
         SbEval::Scored(sc, dc, uc) if best.is_none_or(|(_, bs, _, _)| sc > bs) => {
             *best = Some((cand.0, sc, dc, uc));
@@ -512,24 +503,35 @@ fn best_sb_to_decision(best: BestSb, extra_deductions: Vec<BoundChange>) -> Opti
     })
 }
 
+type WorkerSbChunk = (
+    Vec<(usize, usize, f64, ProbePairOut, Vec<BoundChange>)>,
+    LpTelemetry,
+);
+
 fn eval_sb_worker_bucket(
     bucket: Vec<(usize, usize, f64)>,
     base_solver_ref: &DualSimplexSolver,
+    snap: Option<&ProbeParentSnapshot>,
     ctx: &SoundBranchCtx<'_>,
     worker_cap: Option<u64>,
-) -> Vec<(usize, usize, f64, ProbePairOut, Vec<BoundChange>)> {
-    let mut w_solver = base_solver_ref.clone();
+) -> WorkerSbChunk {
+    let mut w_solver = snap.map_or_else(
+        || base_solver_ref.clone(),
+        |_| base_solver_ref.clone_fresh_workspace(),
+    );
+    let lim = STRONG_BRANCH_ITER_LIMIT;
     let mut sc = SbScratch::new(ctx.lp.num_cols, ctx.lp.num_rows);
     let (mut used, mut out) = (0u64, Vec::with_capacity(bucket.len()));
     for (c_idx, col, fd) in bucket {
         let mut common = Vec::new();
-        let cap_fn = |spent: u64| {
-            worker_cap.map_or(STRONG_BRANCH_ITER_LIMIT, |cap| {
-                cap.saturating_sub(used.saturating_add(spent))
-                    .min(STRONG_BRANCH_ITER_LIMIT)
-            })
-        };
-        let pair = probe_candidate_pair(&mut w_solver, &mut sc, ctx, col, cap_fn, &mut common);
+        let pair = probe_candidate_pair(
+            &mut w_solver,
+            &mut sc,
+            (ctx, snap),
+            col,
+            |spent| worker_cap.map_or(lim, |c| c.saturating_sub(used + spent).min(lim)),
+            &mut common,
+        );
         used = used.saturating_add(pair.iters);
         let done = pair.exhausted;
         out.push((c_idx, col, fd, pair, common));
@@ -537,7 +539,7 @@ fn eval_sb_worker_bucket(
             break;
         }
     }
-    out
+    (out, w_solver.take_telemetry())
 }
 
 fn run_parallel_strong_branching(
@@ -546,47 +548,49 @@ fn run_parallel_strong_branching(
     sb_cands: &[(usize, f64)],
 ) -> Option<BranchDecision> {
     let n_par = ctx.base.threads.min(sb_cands.len());
-    let worker_cap = if let Some(lim) = ctx.base.budget.lp_iter_limit() {
-        let rem = lim.saturating_sub(*state.lp_iters);
-        if rem == 0 {
-            return None;
-        } else if rem < n_par as u64 {
-            return run_serial_strong_branching(ctx, state, sb_cands);
+    let worker_cap = match ctx.base.budget.lp_iter_limit() {
+        Some(lim) => {
+            let rem = lim.saturating_sub(*state.lp_iters);
+            if rem == 0 {
+                return None;
+            }
+            if rem < n_par as u64 {
+                return run_serial_strong_branching(ctx, state, sb_cands);
+            }
+            Some(rem / n_par as u64)
         }
-        Some(rem / n_par as u64)
-    } else {
-        None
+        None => None,
     };
-    let mut buckets: Vec<Vec<(usize, usize, f64)>> = (0..n_par).map(|_| Vec::new()).collect();
+    let mut buckets: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); n_par];
     for (i, &(j, fd)) in sb_cands.iter().enumerate() {
         buckets[i % n_par].push((i, j, fd));
     }
+    let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
     let (mut par_results, mut failed) = (Vec::with_capacity(sb_cands.len()), false);
-    let base_ref = &*state.lp_solver;
+    let (base_ref, snap_ref) = (&*state.lp_solver, snap.as_ref());
     std::thread::scope(|s| {
         let handles: Vec<_> = buckets
             .into_iter()
-            .map(|b| s.spawn(move || eval_sb_worker_bucket(b, base_ref, ctx, worker_cap)))
+            .map(|b| s.spawn(move || eval_sb_worker_bucket(b, base_ref, snap_ref, ctx, worker_cap)))
             .collect();
         for h in handles {
-            match h.join() {
-                Ok(mut chunk) => par_results.append(&mut chunk),
-                Err(_) => failed = true,
+            if let Ok((mut chunk, tel)) = h.join() {
+                state.telemetry.lp.merge(&tel);
+                par_results.append(&mut chunk);
+            } else {
+                failed = true;
             }
         }
     });
     par_results.sort_by_key(|r| r.0);
     for (_, _, _, pair, _) in &par_results {
-        for s in pair.sol_d.iter().chain(pair.sol_u.iter()) {
-            state.telemetry.lp.merge(&s.telemetry);
-        }
         *state.lp_iters += pair.iters;
         *state.sb_lp_iters += pair.iters;
     }
     if failed {
         return None;
     }
-    let (mut extra, mut best): (Vec<BoundChange>, BestSb) = (Vec::new(), None);
+    let (mut extra, mut best) = (Vec::new(), None);
     for (_, col, fd, pair, common) in par_results {
         if !pair.exhausted {
             extra.extend(common);
@@ -604,25 +608,21 @@ fn run_serial_strong_branching(
     sb_cands: &[(usize, f64)],
 ) -> Option<BranchDecision> {
     let node_cap = if ctx.base.depth == 0 { 800u64 } else { 360u64 };
+    let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
     let (mut node_iters, mut streak) = (0u64, 0u32);
-    let (mut extra, mut best): (Vec<BoundChange>, BestSb) = (Vec::new(), None);
+    let (mut extra, mut best, mut early) = (Vec::new(), None, None);
     for &(j, fd) in sb_cands {
         if node_iters >= node_cap || streak >= 4 {
             break;
         }
         let base_iters = *state.lp_iters;
-        let cap_fn = |spent: u64| {
-            ctx.base.budget.remaining_lp_iters(
-                base_iters.saturating_add(spent),
-                STRONG_BRANCH_ITER_LIMIT as usize,
-            ) as u64
-        };
+        let lim = STRONG_BRANCH_ITER_LIMIT as usize;
         let pair = probe_candidate_pair(
             state.lp_solver,
             state.sb_scratch,
-            ctx,
+            (ctx, snap.as_ref()),
             j,
-            cap_fn,
+            |spent| ctx.base.budget.remaining_lp_iters(base_iters + spent, lim) as u64,
             &mut extra,
         );
         *state.lp_iters += pair.iters;
@@ -632,22 +632,27 @@ fn run_serial_strong_branching(
             break;
         }
         match apply_sb_eval(ctx, state, (j, fd), &pair, &mut extra, &mut best) {
-            Err(dec) => return Some(dec),
+            Err(dec) => {
+                early = Some(dec);
+                break;
+            }
             Ok(true) => streak = 0,
             Ok(false) => streak += 1,
         }
     }
-    best_sb_to_decision(best, extra)
+    if let Some(ref s) = snap {
+        state.lp_solver.restore_probe_snapshot(s);
+    }
+    early.or_else(|| best_sb_to_decision(best, extra))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::ColIdx;
-    use crate::lp::{LpSolution, VarStatus};
+    use crate::lp::VarStatus;
     use crate::paranoia::DebugSolution;
     use crate::problem::{ConstraintRow, RowSense, VarType, Variable};
-    use crate::stats::LpTelemetry;
     use crate::types::ExactLpDual;
 
     fn make_common_deduction_mip() -> (MipProblem, LpProblem) {
@@ -784,22 +789,12 @@ mod tests {
         dbg_low.check_reduced_bounds(&[0, 1], &applied_lb, &applied_ub, "common_deduction_low");
     }
 
-    fn fake_lp_sol(status: LpStatus, obj_value: f64, safe_dual: Option<f64>) -> LpSolution {
-        LpSolution {
+    fn fake_lp_sol(status: LpStatus, obj_value: f64, safe_dual: Option<f64>) -> LpProbeOutcome {
+        LpProbeOutcome {
             status,
             obj_value,
             safe_dual_bound: safe_dual.map(ExactLpDual),
-            primal: vec![0.5, 0.5],
-            row_duals: Vec::new(),
-            reduced_costs: vec![0.0, 0.0],
-            basis: Basis {
-                basic_vars: Vec::new(),
-                var_status: vec![VarStatus::AtLower; 2],
-                dse_weights: None,
-            },
-            farkas_ray: None,
             iters: 10,
-            telemetry: LpTelemetry::default(),
         }
     }
 

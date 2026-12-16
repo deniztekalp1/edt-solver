@@ -26,7 +26,7 @@ use crate::types::ExactLpDual;
 
 const PIVOT_TOL: f64 = 1e-9;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
-const MAX_REFACTOR_FREQ: usize = 240;
+pub(super) const MAX_REFACTOR_FREQ: usize = 240;
 
 /// Persistent stateful Revised Dual Simplex LP solver.
 ///
@@ -35,37 +35,37 @@ const MAX_REFACTOR_FREQ: usize = 240;
 /// strong-branching probes, diving steps, and polishing solves.
 #[derive(Debug, Clone)]
 pub struct DualSimplexSolver {
-    model: Arc<ScaledLpModel>,
+    pub(super) model: Arc<ScaledLpModel>,
 
     // Active unscaled structural bounds for the current solve (updated per node/probe).
-    cur_col_lb: Vec<f64>,
-    cur_col_ub: Vec<f64>,
+    pub(super) cur_col_lb: Vec<f64>,
+    pub(super) cur_col_ub: Vec<f64>,
 
     // Working scaled bounds/costs for `num_total = n + m`.
-    cost_dirty: bool,
-    lb: Vec<f64>,
-    ub: Vec<f64>,
-    cost: Vec<f64>,
-    max_abs_cost: f64,
+    pub(super) cost_dirty: bool,
+    pub(super) lb: Vec<f64>,
+    pub(super) ub: Vec<f64>,
+    pub(super) cost: Vec<f64>,
+    pub(super) max_abs_cost: f64,
 
     // Active basis and primal/dual state.
-    basic_vars: Vec<usize>,
-    var_status: Vec<VarStatus>,
-    x_basic: Vec<f64>,
-    dual_y: Vec<f64>,
-    reduced_costs: Vec<f64>,
-    dse_weights: Vec<f64>,
-    factor_valid: bool,
+    pub(super) basic_vars: Vec<usize>,
+    pub(super) var_status: Vec<VarStatus>,
+    pub(super) x_basic: Vec<f64>,
+    pub(super) dual_y: Vec<f64>,
+    pub(super) reduced_costs: Vec<f64>,
+    pub(super) dse_weights: Vec<f64>,
+    pub(super) factor_valid: bool,
 
     // Basis factorization and reusable scratch buffers.
-    factor: BasisFactor,
-    rho: SparseVec,
+    pub(super) factor: BasisFactor,
+    pub(super) rho: SparseVec,
     rho_pairs: Vec<(usize, f64)>,
     col_entries: Vec<(usize, f64)>,
     alpha_q: SparseVec,
     tau: SparseVec,
     tau_dense: Vec<f64>,
-    flip_rhs: Vec<f64>,
+    pub(super) flip_rhs: Vec<f64>,
     flip_deltas: Vec<(usize, f64)>,
     flip_sparse_rhs: Vec<(usize, f64)>,
     flip_out: SparseVec,
@@ -82,18 +82,18 @@ pub struct DualSimplexSolver {
     in_infeas: Vec<bool>,
 
     // Per-solve anti-cycling / telemetry state.
-    iters: u64,
+    pub(super) iters: u64,
     sample_counter: u64,
-    rng_state: u64,
-    budget: Budget,
-    config: LpConfig,
-    last_farkas_ray: Option<Vec<(usize, f64)>>,
-    solve_telemetry: LpTelemetry,
-    accum_telemetry: SolverTelemetryAcc,
+    pub(super) rng_state: u64,
+    pub(super) budget: Budget,
+    pub(super) config: LpConfig,
+    pub(super) last_farkas_ray: Option<Vec<(usize, f64)>>,
+    pub(super) solve_telemetry: LpTelemetry,
+    pub(super) accum_telemetry: SolverTelemetryAcc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RefactorCause {
+pub(super) enum RefactorCause {
     BasisChange,
     UpdateLimit,
     Numerical,
@@ -109,7 +109,7 @@ struct RatioCandidate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PhaseResult {
+pub(super) enum PhaseResult {
     Optimal,
     Infeasible,
     DualCutoff,
@@ -151,7 +151,7 @@ pub fn solve_dual_simplex(
     solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, initial_basis, config)
 }
 
-fn has_infeasible_bounds_slices(
+pub(super) fn has_infeasible_bounds_slices(
     col_lb: &[f64],
     col_ub: &[f64],
     row_lhs: &[f64],
@@ -170,7 +170,7 @@ fn has_infeasible_bounds_slices(
     false
 }
 
-const fn to_orig_obj_sense(orig_sense: ObjSense, min_obj: f64) -> f64 {
+pub(super) const fn to_orig_obj_sense(orig_sense: ObjSense, min_obj: f64) -> f64 {
     match orig_sense {
         ObjSense::Minimize => min_obj,
         ObjSense::Maximize => -min_obj,
@@ -539,7 +539,7 @@ impl DualSimplexSolver {
         // Recompute primal basic values on the true bounds and run Dual Phase II.
         self.recompute_primal();
         let cutoff = self.config.dual_obj_cutoff;
-        let phase2_res = self.run_dual_phase_ii(true, cutoff, obj_override);
+        let phase2_res = self.run_dual_phase_ii(true, cutoff, obj_override, false);
 
         self.factor_valid = obj_override.is_none()
             && matches!(
@@ -563,7 +563,7 @@ impl DualSimplexSolver {
 
     /// Exact Dual Phase I using auxiliary box bounds `[-1, 1]` so the Phase I LP is
     /// always feasible and bounded, with optimal objective 0 iff a dual-feasible basis exists.
-    fn run_dual_phase_i(&mut self) -> PhaseResult {
+    pub(super) fn run_dual_phase_i(&mut self) -> PhaseResult {
         let orig_lb = self.lb.clone();
         let orig_ub = self.ub.clone();
 
@@ -583,7 +583,7 @@ impl DualSimplexSolver {
         self.align_nonbasic_statuses();
         self.recompute_primal();
 
-        let res = self.run_dual_phase_ii(true, None, None);
+        let res = self.run_dual_phase_ii(true, None, None, false);
 
         // Restore original bounds regardless of Phase I outcome.
         self.lb = orig_lb;
@@ -610,7 +610,7 @@ impl DualSimplexSolver {
 
     /// Resolves a dual-infeasible LP by solving with `c = 0` to distinguish
     /// Primal Infeasible from Unbounded.
-    fn resolve_dual_infeasible(&mut self, obj_override: Option<&[f64]>) -> LpSolution {
+    pub(super) fn resolve_dual_infeasible_status(&mut self) -> LpStatus {
         let saved_cost = self.cost.clone();
         let saved_max_c = self.max_abs_cost;
         self.cost.fill(0.0);
@@ -626,29 +626,33 @@ impl DualSimplexSolver {
         }
         self.recompute_primal();
 
-        let res = self.run_dual_phase_ii(false, None, None);
+        let res = self.run_dual_phase_ii(false, None, None, false);
         self.cost = saved_cost;
         self.max_abs_cost = saved_max_c;
         self.factor_valid = false;
 
         match res {
-            PhaseResult::Optimal => self.build_solution(LpStatus::Unbounded, obj_override),
-            PhaseResult::Infeasible => self.build_solution(LpStatus::Infeasible, obj_override),
-            PhaseResult::IterationLimit => {
-                self.build_solution(LpStatus::IterationLimit, obj_override)
-            }
-            PhaseResult::TimeLimit => self.build_solution(LpStatus::TimeLimit, obj_override),
-            _ => self.build_solution(LpStatus::NumericalError, obj_override),
+            PhaseResult::Optimal => LpStatus::Unbounded,
+            PhaseResult::Infeasible => LpStatus::Infeasible,
+            PhaseResult::IterationLimit => LpStatus::IterationLimit,
+            PhaseResult::TimeLimit => LpStatus::TimeLimit,
+            _ => LpStatus::NumericalError,
         }
+    }
+
+    fn resolve_dual_infeasible(&mut self, obj_override: Option<&[f64]>) -> LpSolution {
+        let status = self.resolve_dual_infeasible_status();
+        self.build_solution(status, obj_override)
     }
 
     /// Runs Dual Simplex Phase II on the current `lb`, `ub`, `cost`.
     #[allow(clippy::too_many_lines)]
-    fn run_dual_phase_ii(
+    pub(super) fn run_dual_phase_ii(
         &mut self,
         allow_perturb: bool,
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
+        is_probe: bool,
     ) -> PhaseResult {
         let m = self.model.num_rows();
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
@@ -658,6 +662,7 @@ impl DualSimplexSolver {
         let mut saved_cost: Option<Vec<f64>> = None;
         let mut cur_obj = self.current_min_obj();
         let mut cleanup_attempts = 0u32;
+        let mut last_cutoff_refactor_iter: Option<u64> = None;
         self.rebuild_infeas_rows();
 
         loop {
@@ -680,16 +685,29 @@ impl DualSimplexSolver {
                 && self.iters.is_multiple_of(16)
                 && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
             {
-                // Verify with fresh refactorization and exact safe dual bound before pruning.
-                self.refactorize_and_recompute(false, RefactorCause::Certificate);
-                cur_obj = self.current_min_obj();
-                if self.max_dual_infeas() <= self.dual_tol() * 10.0
-                    && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
-                    && self
-                        .compute_current_safe_min_dual(obj_override)
-                        .is_some_and(|db| db > cut)
+                // Fast weak-duality certificate directly on current duals without refactoring.
+                if self
+                    .compute_current_safe_min_dual(obj_override)
+                    .is_some_and(|db| db > cut)
                 {
                     return PhaseResult::DualCutoff;
+                }
+                // Only refactorize for cutoff certification if etas accumulated and cooldown elapsed.
+                if self.factor.num_etas() > 0
+                    && last_cutoff_refactor_iter
+                        .is_none_or(|prev| self.iters.saturating_sub(prev) >= 64)
+                {
+                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                    last_cutoff_refactor_iter = Some(self.iters);
+                    cur_obj = self.current_min_obj();
+                    if self.max_dual_infeas() <= self.dual_tol() * 10.0
+                        && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
+                        && self
+                            .compute_current_safe_min_dual(obj_override)
+                            .is_some_and(|db| db > cut)
+                    {
+                        return PhaseResult::DualCutoff;
+                    }
                 }
             }
 
@@ -744,7 +762,7 @@ impl DualSimplexSolver {
                 if self.factor.num_etas() > 0 {
                     let fast_ok = self.factor.num_etas() < refactor_freq / 2
                         && self.max_dual_infeas() <= self.dual_tol() * 10.0
-                        && self.max_primal_row_residual() <= 1e-7;
+                        && (is_probe || self.max_primal_row_residual() <= 1e-7);
                     if !fast_ok {
                         self.refactorize_and_recompute(false, RefactorCause::Certificate);
                         cur_obj = self.current_min_obj();
@@ -1011,7 +1029,7 @@ impl DualSimplexSolver {
         }
     }
 
-    fn rebuild_infeas_rows(&mut self) {
+    pub(super) fn rebuild_infeas_rows(&mut self) {
         let p_tol = self.config.primal_tol;
         self.infeas_rows.clear();
         self.in_infeas.fill(false);
@@ -1509,7 +1527,11 @@ impl DualSimplexSolver {
         max_res
     }
 
-    fn refactorize_and_recompute(&mut self, reset_dse_if_singular: bool, cause: RefactorCause) {
+    pub(super) fn refactorize_and_recompute(
+        &mut self,
+        reset_dse_if_singular: bool,
+        cause: RefactorCause,
+    ) {
         let m = self.model.num_rows();
         let n = self.model.num_cols();
         let mut cur_cause = cause;
@@ -1604,7 +1626,7 @@ impl DualSimplexSolver {
         }
     }
 
-    fn recompute_primal(&mut self) {
+    pub(super) fn recompute_primal(&mut self) {
         let m = self.model.num_rows();
         let n = self.model.num_cols();
         let col_starts = self.model.col_starts();
@@ -1639,7 +1661,7 @@ impl DualSimplexSolver {
         self.rebuild_infeas_rows();
     }
 
-    fn align_nonbasic_statuses(&mut self) {
+    pub(super) fn align_nonbasic_statuses(&mut self) {
         for v in 0..self.model.num_total() {
             if matches!(self.var_status[v], VarStatus::Basic(_)) {
                 continue;
@@ -1906,7 +1928,7 @@ impl DualSimplexSolver {
         }
     }
 
-    fn max_dual_infeas(&self) -> f64 {
+    pub(super) fn max_dual_infeas(&self) -> f64 {
         let mut max_inf = 0.0_f64;
         for v in 0..self.model.num_total() {
             let d = self.reduced_costs[v];
@@ -1921,11 +1943,11 @@ impl DualSimplexSolver {
         max_inf
     }
 
-    fn dual_tol(&self) -> f64 {
+    pub(super) fn dual_tol(&self) -> f64 {
         self.config.dual_tol * (1.0 + 1e-3 * self.max_abs_cost).min(1e3)
     }
 
-    fn nonbasic_val(&self, v: usize) -> f64 {
+    pub(super) fn nonbasic_val(&self, v: usize) -> f64 {
         match self.var_status[v] {
             VarStatus::AtLower | VarStatus::Fixed => self.lb[v],
             VarStatus::AtUpper => self.ub[v],
@@ -1933,7 +1955,7 @@ impl DualSimplexSolver {
         }
     }
 
-    fn current_min_obj(&self) -> f64 {
+    pub(super) fn current_min_obj(&self) -> f64 {
         let mut obj = self.model.min_obj_offset();
         for p in 0..self.model.num_rows() {
             let v = self.basic_vars[p];
@@ -2141,7 +2163,10 @@ impl DualSimplexSolver {
         (row_duals, rc, safe)
     }
 
-    fn compute_current_safe_min_dual(&mut self, obj_override: Option<&[f64]>) -> Option<f64> {
+    pub(super) fn compute_current_safe_min_dual(
+        &mut self,
+        obj_override: Option<&[f64]>,
+    ) -> Option<f64> {
         self.unscaled_duals_and_safe_bound(obj_override, true).2
     }
 
@@ -2735,7 +2760,10 @@ mod tests {
             tel.refactorizations
         );
         assert!(tel.refactor_basis_change >= 1);
-        assert!(tel.refactor_certificate >= 1);
+        assert_eq!(
+            tel.refactor_certificate, 0,
+            "clean cold-start DualCutoff certifies directly via weak duality without extra Certificate refactor"
+        );
     }
 
     #[test]

@@ -55,15 +55,16 @@ pub struct BasisFactor {
     /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
     pub(super) u_rows: Vec<Vec<(usize, f64)>>,
     /// Doubly-linked topological order of `U` (`u_head` earliest, `u_tail` latest).
-    u_head: usize,
+    pub(super) u_head: usize,
     pub(super) u_tail: usize,
     pub(super) u_next: Vec<usize>,
     pub(super) u_prev: Vec<usize>,
 
-    lu_nnz: usize,
-    initial_u_nnz: usize,
-    u_nnz: usize,
-    update_count: usize,
+    pub(super) lu_nnz: usize,
+    pub(super) initial_u_nnz: usize,
+    pub(super) u_nnz: usize,
+    pub(super) update_count: usize,
+    pub(super) factor_epoch: u64,
 
     // Flat arena for Forrest-Tomlin row-etas `R_s = I + e_{row_s} r_s^T`.
     pub(super) ft_eta_rows: Vec<usize>,
@@ -143,6 +144,7 @@ impl BasisFactor {
             initial_u_nnz: 0,
             u_nnz: 0,
             update_count: 0,
+            factor_epoch: 0,
             ft_eta_rows: Vec::new(),
             ft_eta_starts: vec![0],
             ft_eta_cols: Vec::new(),
@@ -525,6 +527,15 @@ impl BasisFactor {
         self.lu_nnz = lu_nnz;
         self.initial_u_nnz = u_nnz;
         self.u_nnz = u_nnz;
+        let mut tag = self
+            .factor_epoch
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for (&r, &d) in self.row_perm.iter().zip(self.u_diag.iter()).take(32) {
+            tag ^= (r as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ d.to_bits();
+            tag = tag.rotate_left(13);
+        }
+        self.factor_epoch = if tag == 0 { 1 } else { tag };
 
         FactorResult {
             singular_cols,
