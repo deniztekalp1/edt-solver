@@ -1,17 +1,36 @@
-//! RENS/RINS Sub-MIP heuristics and root/local reduced-cost bound fixing.
+//! RENS/RINS/Local-Branching Sub-MIP heuristics and root/local reduced-cost bound fixing.
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::{Basis, LpProblem, VarStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
-use crate::problem::{MipProblem, ObjSense, VarType};
+use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType};
 use crate::search::heuristics::verify_original_solution;
-use crate::search::types::{BoundChange, SearchConfig};
+use crate::search::types::{BoundChange, SearchConfig, is_objective_integral, to_min_obj};
 use crate::search::{BOUND_TOL, run_branch_and_bound};
 use crate::stats::LpTelemetry;
-use crate::toggles::SolverToggles;
+use crate::toggles::{Component, SolverToggles};
 use crate::types::ExactLpDual;
+
+const LB_MIN_GAP: f64 = 0.005;
+const LB_MAX_VARS: usize = 10_000;
+const LB_MAX_ROWS: usize = 4_000;
+const LB_MAX_NNZ: usize = 60_000;
+const LB_DENSE_BIN_THRESHOLD: usize = 2_500;
+const LB_PRESOLVE_VAR_LIMIT: usize = 1_200;
+const LB_DEFAULT_LP_ITER_CAP: u64 = 4_000;
+
+/// Relative primal-dual gap in `[0, +inf)`.
+#[inline]
+pub(super) fn relative_gap(inc_min_obj: f64, dual_min_bound: f64) -> f64 {
+    if !inc_min_obj.is_finite() || !dual_min_bound.is_finite() {
+        return f64::INFINITY;
+    }
+    let diff = (inc_min_obj - dual_min_bound).max(0.0);
+    let denom = 1.0_f64.max(inc_min_obj.abs()).max(dual_min_bound.abs());
+    diff / denom
+}
 
 /// Parameters for root/local reduced-cost fixing.
 pub(super) struct RcFixInput<'a> {
@@ -132,7 +151,8 @@ pub(super) fn apply_local_reduced_cost_fixing(
     true
 }
 
-/// Shared parameters for node-capped Sub-MIP primal heuristics (RENS / RINS).
+/// Shared parameters for node-capped Sub-MIP primal heuristics (RENS / RINS / Local Branching).
+#[derive(Clone, Copy)]
 pub(super) struct SubMipReq<'a> {
     pub(super) orig_problem: &'a MipProblem,
     pub(super) reduced: &'a MipProblem,
@@ -146,44 +166,101 @@ pub(super) struct SubMipReq<'a> {
     pub(super) toggles: &'a SolverToggles,
 }
 
+#[derive(Clone, Copy)]
+struct SubMipCaps {
+    max_vars: usize,
+    max_rows: usize,
+    local_lp_iter_cap: Option<u64>,
+    skip_presolve: bool,
+}
+
+fn run_submip_bnb(
+    req: &SubMipReq<'_>,
+    sub_prob: &crate::search::types::SearchProblem<'_>,
+    sub_budget: Budget,
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> Option<Vec<f64>> {
+    let sub_cfg = SearchConfig {
+        time_limit_s: sub_budget.remaining_secs(),
+        seed: req.seed,
+        threads: 1,
+        verbose: false,
+        enable_strong_branching: false,
+        enable_heuristics: true,
+        max_nodes: Some(req.max_nodes),
+        allow_submip: false,
+        toggles: req.toggles.clone(),
+    };
+    let sub_out = run_branch_and_bound(sub_prob, &sub_cfg, None, sub_budget, Vec::new(), None);
+    *lp_iters += sub_out.lp_iters;
+    lp_tel.merge(&sub_out.telemetry.lp);
+    sub_out.solution
+}
+
 fn solve_submip_candidate(
     req: &SubMipReq<'_>,
     sub_mip: &MipProblem,
-    size_caps: (usize, usize),
+    caps: SubMipCaps,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> Option<(f64, Vec<f64>)> {
-    let sub_pre = presolve_mip_with_options(sub_mip, None, req.budget, req.toggles);
-    let cand_sub_sol = match sub_pre.status {
-        PresolveStatus::Infeasible => return None,
-        PresolveStatus::Solved => sub_pre.fixed_solution?,
-        PresolveStatus::Reduced => {
-            if sub_pre.reduced.num_vars() > size_caps.0 || sub_pre.reduced.num_rows() > size_caps.1
-            {
-                return None;
+    let eff_lp_cap = match (req.budget.lp_iter_limit(), caps.local_lp_iter_cap) {
+        (Some(glob), Some(loc)) => Some(glob.saturating_sub(*lp_iters).min(loc)),
+        (Some(glob), None) => Some(glob.saturating_sub(*lp_iters)),
+        (None, Some(loc)) => Some(loc),
+        (None, None) => None,
+    };
+    if eff_lp_cap == Some(0) {
+        return None;
+    }
+    let sub_budget = Budget::from_config(
+        req.budget.is_deterministic(),
+        req.budget.remaining_secs(),
+        Some(req.max_nodes),
+        eff_lp_cap,
+    );
+
+    let cand_sub_sol = if caps.skip_presolve {
+        if sub_mip.num_vars() > caps.max_vars || sub_mip.num_rows() > caps.max_rows {
+            return None;
+        }
+        let id_map = PresolveMap {
+            orig_num_vars: sub_mip.num_vars(),
+            reduced_to_orig: (0..sub_mip.num_vars()).collect(),
+            fixed_values: vec![None; sub_mip.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let sub_prob = crate::search::types::SearchProblem {
+            orig: sub_mip,
+            reduced: sub_mip,
+            map: &id_map,
+            initial_conflicts: &[],
+        };
+        run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)?
+    } else {
+        let mut sub_toggles = req.toggles.clone();
+        if sub_mip.num_vars() > 500 {
+            sub_toggles.disable(Component::Probing);
+        }
+        let sub_pre = presolve_mip_with_options(sub_mip, None, sub_budget, &sub_toggles);
+        match sub_pre.status {
+            PresolveStatus::Infeasible => return None,
+            PresolveStatus::Solved => sub_pre.fixed_solution?,
+            PresolveStatus::Reduced => {
+                if sub_pre.reduced.num_vars() > caps.max_vars
+                    || sub_pre.reduced.num_rows() > caps.max_rows
+                {
+                    return None;
+                }
+                let sub_prob = crate::search::types::SearchProblem {
+                    orig: sub_mip,
+                    reduced: &sub_pre.reduced,
+                    map: &sub_pre.map,
+                    initial_conflicts: &sub_pre.binary_conflicts,
+                };
+                run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)?
             }
-            let sub_cfg = SearchConfig {
-                time_limit_s: req.budget.remaining_secs(),
-                seed: req.seed,
-                threads: 1,
-                verbose: false,
-                enable_strong_branching: false,
-                enable_heuristics: true,
-                max_nodes: Some(req.max_nodes),
-                allow_submip: false,
-                toggles: req.toggles.clone(),
-            };
-            let sub_prob = crate::search::types::SearchProblem {
-                orig: sub_mip,
-                reduced: &sub_pre.reduced,
-                map: &sub_pre.map,
-                initial_conflicts: &sub_pre.binary_conflicts,
-            };
-            let sub_out =
-                run_branch_and_bound(&sub_prob, &sub_cfg, None, req.budget, Vec::new(), None);
-            *lp_iters += sub_out.lp_iters;
-            lp_tel.merge(&sub_out.telemetry.lp);
-            sub_out.solution?
         }
     };
 
@@ -231,7 +308,18 @@ pub(super) fn try_rens_submip(
     if fixed_cnt * 100 < int_cnt * 35 || fixed_cnt + 2 > int_cnt {
         return None;
     }
-    solve_submip_candidate(req, &sub_mip, (1_200, 2_500), lp_iters, lp_tel)
+    solve_submip_candidate(
+        req,
+        &sub_mip,
+        SubMipCaps {
+            max_vars: 1_200,
+            max_rows: 2_500,
+            local_lp_iter_cap: Some(6_000),
+            skip_presolve: false,
+        },
+        lp_iters,
+        lp_tel,
+    )
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS).
@@ -299,5 +387,320 @@ pub(super) fn try_rins_submip(
     if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
         return None;
     }
-    solve_submip_candidate(req, &sub_mip, (700, 1_500), lp_iters, lp_tel)
+    solve_submip_candidate(
+        req,
+        &sub_mip,
+        SubMipCaps {
+            max_vars: 700,
+            max_rows: 1_500,
+            local_lp_iter_cap: Some(5_000),
+            skip_presolve: false,
+        },
+        lp_iters,
+        lp_tel,
+    )
+}
+
+/// Parameters for [`try_local_branching_submip`].
+pub(super) struct LocalBranchingInput<'a> {
+    pub(super) req: SubMipReq<'a>,
+    pub(super) inc_orig_sol: &'a [f64],
+    pub(super) best_min_obj: f64,
+    pub(super) dual_min_bound: f64,
+    pub(super) max_lp_iters: Option<u64>,
+}
+
+fn choose_lb_radius(free_bins: usize, num_rows: usize, gap: f64) -> usize {
+    if free_bins < 20 {
+        return (free_bins / 2).max(2);
+    }
+    let base: usize = if free_bins <= 60 {
+        10
+    } else if free_bins <= 200 {
+        12
+    } else if free_bins <= 800 && num_rows <= 600 {
+        16
+    } else {
+        12
+    };
+    let bumped = if gap > 0.20 { base + 4 } else { base };
+    let max_k = (free_bins / 3).clamp(10, 25);
+    bumped.clamp(10, max_k)
+}
+
+fn build_obj_cutoff_row(
+    orig_problem: &MipProblem,
+    sub_mip: &MipProblem,
+    best_min_obj: f64,
+) -> Option<ConstraintRow> {
+    let mut cols = Vec::new();
+    let mut vals = Vec::new();
+    for (j, var) in sub_mip.vars.iter().enumerate() {
+        if !var.obj.is_finite() {
+            return None;
+        }
+        if var.obj.abs() > 1e-12 {
+            cols.push(ColIdx(j as u32));
+            vals.push(var.obj);
+        }
+    }
+    if cols.is_empty() || cols.len() > LB_MAX_VARS || !sub_mip.obj_offset.is_finite() {
+        return None;
+    }
+    let delta = if is_objective_integral(orig_problem) {
+        0.5
+    } else {
+        1e-5 * (1.0 + best_min_obj.abs())
+    };
+    match orig_problem.obj_sense {
+        ObjSense::Minimize => {
+            let rhs = (best_min_obj - delta) - sub_mip.obj_offset;
+            rhs.is_finite().then_some(ConstraintRow {
+                name: "_lb_obj_cutoff".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs,
+                cols,
+                vals,
+            })
+        }
+        ObjSense::Maximize => {
+            let lhs = (-best_min_obj + delta) - sub_mip.obj_offset;
+            lhs.is_finite().then_some(ConstraintRow {
+                name: "_lb_obj_cutoff".to_string(),
+                sense: RowSense::Ge,
+                lhs,
+                rhs: f64::INFINITY,
+                cols,
+                vals,
+            })
+        }
+    }
+}
+
+/// Deterministic Fischetti-Lodi Local Branching Sub-MIP heuristic.
+///
+/// Adds the binary Hamming neighborhood constraint
+/// `sum_{j in B: x*_j=0} x_j + sum_{j in B: x*_j=1} (1 - x_j) <= k`
+/// and a strict objective cutoff row, solving with tight node/time/LP-iter caps
+/// and verifying every returned candidate in original space.
+pub(super) fn try_local_branching_submip(
+    input: &LocalBranchingInput<'_>,
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> Option<(f64, Vec<f64>)> {
+    let req = &input.req;
+    if req.budget.remaining_secs() <= 0.03 || req.budget.lp_iters_exceeded(*lp_iters) {
+        return None;
+    }
+    let gap = relative_gap(input.best_min_obj, input.dual_min_bound);
+    if gap <= LB_MIN_GAP {
+        return None;
+    }
+    let n = req.reduced.num_vars();
+    let m = req.reduced.num_rows();
+    let nnz = req.reduced.num_nnz();
+    if n == 0 || n > LB_MAX_VARS || m > LB_MAX_ROWS || nnz > LB_MAX_NNZ {
+        return None;
+    }
+
+    let mut lb_cols = Vec::new();
+    let mut lb_vals = Vec::new();
+    let mut ones_cnt = 0usize;
+    for j in 0..n {
+        if req.reduced.vars[j].var_type != VarType::Binary {
+            continue;
+        }
+        if (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
+            || req.cur_lb[j] > BOUND_TOL
+            || req.cur_ub[j] < 1.0 - BOUND_TOL
+        {
+            continue;
+        }
+        let inc_v = input.inc_orig_sol[req.map.reduced_to_orig[j]].round();
+        if inc_v >= 0.5 {
+            lb_cols.push(ColIdx(j as u32));
+            lb_vals.push(-1.0);
+            ones_cnt += 1;
+        } else {
+            lb_cols.push(ColIdx(j as u32));
+            lb_vals.push(1.0);
+        }
+    }
+    let free_bins = lb_cols.len();
+    if free_bins < 4 || (free_bins > LB_DENSE_BIN_THRESHOLD && nnz > m.saturating_mul(50)) {
+        return None;
+    }
+
+    let radius = choose_lb_radius(free_bins, m, gap);
+    let mut sub_mip = req.reduced.clone();
+    for j in 0..n {
+        sub_mip.vars[j].lb = req.cur_lb[j];
+        sub_mip.vars[j].ub = req.cur_ub[j];
+    }
+    sub_mip.rows.push(ConstraintRow {
+        name: "_lb_hamming".to_string(),
+        sense: RowSense::Le,
+        lhs: f64::NEG_INFINITY,
+        rhs: (radius as f64) - (ones_cnt as f64),
+        cols: lb_cols,
+        vals: lb_vals,
+    });
+    if let Some(cut_row) = build_obj_cutoff_row(req.orig_problem, &sub_mip, input.best_min_obj) {
+        sub_mip.rows.push(cut_row);
+    }
+
+    let skip_presolve = n > LB_PRESOLVE_VAR_LIMIT;
+    let caps = SubMipCaps {
+        max_vars: LB_MAX_VARS,
+        max_rows: LB_MAX_ROWS + 2,
+        local_lp_iter_cap: Some(input.max_lp_iters.unwrap_or(LB_DEFAULT_LP_ITER_CAP)),
+        skip_presolve,
+    };
+    let (orig_obj, orig_sol) = solve_submip_candidate(req, &sub_mip, caps, lp_iters, lp_tel)?;
+    let new_min_obj = to_min_obj(req.orig_problem.obj_sense, orig_obj);
+    (new_min_obj < input.best_min_obj - 1e-7).then_some((orig_obj, orig_sol))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::Variable;
+
+    fn make_lb_test_mip() -> MipProblem {
+        // Knapsack-like binary MIP with 12 variables:
+        //   min sum c_j x_j  s.t.  sum w_j x_j >= 10
+        // Initial incumbent turns on expensive items (obj = 24),
+        // while swapping <= 6 binaries reaches much cheaper verified feasible solutions.
+        let costs = [8.0, 8.0, 8.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0];
+        let weights = [4.0, 3.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+        let vars: Vec<Variable> = costs
+            .iter()
+            .enumerate()
+            .map(|(j, &obj)| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "demand".to_string(),
+                sense: RowSense::Ge,
+                lhs: 10.0,
+                rhs: f64::INFINITY,
+                cols: (0..weights.len()).map(|j| ColIdx(j as u32)).collect(),
+                vals: weights.to_vec(),
+            },
+            ConstraintRow {
+                name: "card".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 5.0,
+                cols: (0..weights.len()).map(|j| ColIdx(j as u32)).collect(),
+                vals: vec![1.0; weights.len()],
+            },
+        ];
+        MipProblem::new(
+            "lb_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn local_branching_submip_improves_open_gap_incumbent_and_skips_closed_gap() {
+        let prob = make_lb_test_mip();
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let lb = vec![0.0; prob.num_vars()];
+        let ub = vec![1.0; prob.num_vars()];
+        let lp_primal = vec![0.0; prob.num_vars()];
+        // Suboptimal verified incumbent: x0=1, x1=1, x2=1 (weight=10, obj=24).
+        let init_inc = vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(verify_original_solution(&prob, &init_inc), Some(24.0));
+
+        let toggles = SolverToggles::default();
+        // When gap <= 0.5% (e.g. dual = 23.95), local branching must not trigger.
+        let closed_in = LocalBranchingInput {
+            req: SubMipReq {
+                orig_problem: &prob,
+                reduced: &prob,
+                map: &map,
+                cur_lb: &lb,
+                cur_ub: &ub,
+                lp_primal: &lp_primal,
+                max_nodes: 40,
+                budget: Budget::deterministic(Some(40), Some(1_000)),
+                seed: 42,
+                toggles: &toggles,
+            },
+            inc_orig_sol: &init_inc,
+            best_min_obj: 24.0,
+            dual_min_bound: 23.95,
+            max_lp_iters: Some(1_000),
+        };
+        let mut closed_iters = 0u64;
+        let mut closed_tel = LpTelemetry::default();
+        assert!(
+            try_local_branching_submip(&closed_in, &mut closed_iters, &mut closed_tel).is_none()
+        );
+        assert_eq!(closed_iters, 0);
+
+        // When gap > 0.5% (dual = 10.0), local branching must find a strictly better verified
+        // solution within Hamming radius k=6 and strictly respect the deterministic LP iter cap.
+        let open_in = LocalBranchingInput {
+            req: SubMipReq {
+                orig_problem: &prob,
+                reduced: &prob,
+                map: &map,
+                cur_lb: &lb,
+                cur_ub: &ub,
+                lp_primal: &lp_primal,
+                max_nodes: 40,
+                budget: Budget::deterministic(Some(40), Some(1_000)),
+                seed: 42,
+                toggles: &toggles,
+            },
+            inc_orig_sol: &init_inc,
+            best_min_obj: 24.0,
+            dual_min_bound: 10.0,
+            max_lp_iters: Some(1_000),
+        };
+        let mut iters_a = 0u64;
+        let mut tel_a = LpTelemetry::default();
+        let res_a = try_local_branching_submip(&open_in, &mut iters_a, &mut tel_a);
+        let mut iters_b = 0u64;
+        let mut tel_b = LpTelemetry::default();
+        let res_b = try_local_branching_submip(&open_in, &mut iters_b, &mut tel_b);
+
+        assert_eq!(res_a, res_b, "local branching must be deterministic");
+        assert!(iters_a <= 1_000, "LP iter budget must never be exceeded");
+        assert!(
+            res_a.is_some(),
+            "local branching must improve open-gap incumbent"
+        );
+        if let Some((obj, sol)) = res_a {
+            assert!(obj < 24.0 - 1e-6, "expected strict improvement, got {obj}");
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            let hamming: usize = init_inc
+                .iter()
+                .zip(sol.iter())
+                .filter(|&(&a, &b)| (a - b).abs() > 0.5)
+                .count();
+            assert!(
+                hamming <= 6,
+                "solution exceeded Hamming radius 6: {hamming}"
+            );
+        }
+    }
 }
