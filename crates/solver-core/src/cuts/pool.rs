@@ -7,10 +7,12 @@ use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
 use crate::toggles::Component;
 
-const CUT_FAMILIES: [&str; 5] = [
+const CUT_FAMILIES: [&str; 7] = [
     Component::Cmir.as_str(),
     Component::FlowCover.as_str(),
     Component::KnapsackCover.as_str(),
+    "clique",
+    "implied_bound",
     Component::ZeroHalf.as_str(),
     Component::Gmi.as_str(),
 ];
@@ -445,6 +447,98 @@ pub(super) fn eval_min_obj(lp: &LpProblem, primal: &[f64]) -> f64 {
         sum += c * x;
     }
     sum
+}
+
+/// Extracts `sign * row[r]` into `out` with duplicate columns merged and exact zeros dropped.
+pub(super) fn collect_merged_row(lp: &LpProblem, r: usize, sign: f64, out: &mut Vec<(usize, f64)>) {
+    out.clear();
+    for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+        let v = sign * lp.row_vals[pos];
+        if v != 0.0 {
+            out.push((lp.row_cols[pos], v));
+        }
+    }
+    if out.len() <= 1 || out.windows(2).all(|w| w[0].0 < w[1].0) {
+        return;
+    }
+    out.sort_unstable_by_key(|&(c, _)| c);
+    let mut write = 0usize;
+    for read in 1..out.len() {
+        if out[read].0 == out[write].0 {
+            out[write].1 += out[read].1;
+        } else {
+            write += 1;
+            out[write] = out[read];
+        }
+    }
+    out.truncate(write + 1);
+    out.retain(|&(_, v)| v != 0.0);
+}
+
+#[inline]
+pub(super) const fn lit_pos(col: usize) -> usize {
+    col << 1
+}
+
+#[inline]
+pub(super) const fn lit_neg(col: usize) -> usize {
+    (col << 1) | 1
+}
+
+#[inline]
+pub(super) const fn lit_var(lit: usize) -> usize {
+    lit >> 1
+}
+
+#[inline]
+pub(super) const fn lit_is_neg(lit: usize) -> bool {
+    (lit & 1) == 1
+}
+
+#[inline]
+pub(super) fn is_unfixed_bin01(lp: &LpProblem, is_int: &[bool], col: usize) -> bool {
+    is_int[col]
+        && lp.col_lb[col] >= -1e-9
+        && lp.col_lb[col] <= 1e-9
+        && lp.col_ub[col] >= 1.0 - 1e-9
+        && lp.col_ub[col] <= 1.0 + 1e-9
+}
+
+#[inline]
+pub(super) fn lit_lp_val(primal: &[f64], lit: usize) -> f64 {
+    let x = primal[lit_var(lit)].clamp(0.0, 1.0);
+    if lit_is_neg(lit) { 1.0 - x } else { x }
+}
+
+pub(super) fn emit_forced_zero_cuts(
+    ctx: &CutContext<'_>,
+    forced_zero: &[usize],
+    limit: usize,
+    cut_acc: &mut DenseAcc,
+    out: &mut Vec<Cut>,
+) -> usize {
+    let mut emitted = 0usize;
+    for &lit in forced_zero {
+        if emitted >= limit {
+            break;
+        }
+        if lit_lp_val(ctx.primal, lit) > 1e-3 {
+            cut_acc.clear();
+            let col = lit_var(lit);
+            let rhs = if lit_is_neg(lit) {
+                cut_acc.add(col, -1.0);
+                -1.0
+            } else {
+                cut_acc.add(col, 1.0);
+                0.0
+            };
+            if let Some(cut) = ctx.finalize_cut(cut_acc, rhs) {
+                out.push(cut);
+                emitted += 1;
+            }
+        }
+    }
+    emitted
 }
 
 #[cfg(test)]

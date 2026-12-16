@@ -6,20 +6,24 @@
 //! 2. Filtered for numerical conditioning (coefficient dynamic range, sparsity, efficacy, orthogonality).
 //! 3. Verified live against `DebugSolution` under `--features paranoia` before being added.
 
+mod clique;
 mod cmir;
 mod cmir_agg;
 mod cover;
 mod flow_cover;
 mod gmi;
+mod implied_bound;
 mod manage;
 mod pool;
 mod zero_half;
 
 use crate::budget::{Budget, Timer};
+use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
+use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
 use crate::cuts::manage::{
     MAX_CUT_INACTIVE_AGE, purge_aged_cuts, revert_appended_rows, update_cut_ages,
 };
@@ -46,7 +50,8 @@ const MAX_COSINE_SIM: f64 = 0.90;
 const DROP_COEFF_TOL: f64 = 1e-10;
 const RHS_SAFETY_EPS: f64 = 1e-8;
 const MAX_STALL_ROUNDS_BASE: usize = 2;
-const MAX_STALL_ROUNDS_FRAC: usize = 6;
+const MAX_STALL_ROUNDS_DEGEN: usize = 8;
+const PRIMAL_MOVE_TOL: f64 = 1e-4;
 const MAX_STALL_LP_ITERS: u64 = 12_000;
 const MAX_STALL_TIME_FRAC: f64 = 0.65;
 
@@ -112,6 +117,8 @@ struct RootCutPrecomp {
     is_bin: Vec<bool>,
     row_is_int_slack: Vec<bool>,
     vubs: Vec<Option<VubInfo>>,
+    clique_graph: CliqueGraph,
+    implied_bounds: ImpliedBoundTable,
     cos_work: Vec<f64>,
 }
 
@@ -134,17 +141,29 @@ impl RootCutPrecomp {
             })
             .collect();
         let obj_norm = lp.obj.iter().map(|c| c * c).sum::<f64>().sqrt();
+        let clique_graph = CliqueGraph::build(lp, &is_int, orig_num_rows);
+        let implied_bounds = ImpliedBoundTable::build(lp, &is_int, orig_num_rows);
         Some(Self {
             orig_num_rows,
             max_cut_nnz: (lp.num_cols / 3).clamp(60, 180),
             obj_norm,
             row_is_int_slack: detect_integer_slack_rows(lp, &is_int),
             vubs: detect_vubs(reduced, lp),
+            clique_graph,
+            implied_bounds,
             is_int,
             is_bin,
             cos_work: vec![0.0_f64; lp.num_cols],
         })
     }
+}
+
+fn max_primal_diff(old_primal: &[f64], new_primal: &[f64]) -> f64 {
+    old_primal
+        .iter()
+        .zip(new_primal.iter())
+        .map(|(&a, &b)| (b - a).abs())
+        .fold(0.0_f64, f64::max)
 }
 
 fn fractionality_stats(primal: &[f64], is_int: &[bool]) -> (usize, f64) {
@@ -194,6 +213,7 @@ impl CutLoopState {
     fn should_continue_after_optimal(
         &mut self,
         new_obj: f64,
+        primal_move: f64,
         round_iters: u64,
         is_int: &[bool],
         round_budget: &Budget,
@@ -225,16 +245,17 @@ impl CutLoopState {
         if total_frac < self.best_total_frac {
             self.best_total_frac = total_frac;
         }
+        let vertex_moved = primal_move > PRIMAL_MOVE_TOL;
 
         self.stall_rounds += 1;
         self.stall_lp_iters = self.stall_lp_iters.saturating_add(round_iters);
-        if frac_improved {
+        if frac_improved || vertex_moved {
             self.frac_stall_rounds = 0;
         } else {
             self.frac_stall_rounds += 1;
         }
 
-        if self.stall_rounds >= MAX_STALL_ROUNDS_FRAC
+        if self.stall_rounds >= MAX_STALL_ROUNDS_DEGEN
             || self.frac_stall_rounds >= MAX_STALL_ROUNDS_BASE
         {
             return false;
@@ -348,6 +369,7 @@ pub fn run_root_cut_loop(
 
         match sol.status {
             LpStatus::Optimal => {
+                let primal_move = max_primal_diff(&state.cur_primal, &sol.primal);
                 *basis = sol.basis;
                 state.cur_primal = sol.primal;
                 state.total_applied += added;
@@ -366,6 +388,7 @@ pub fn run_root_cut_loop(
 
                 if !state.should_continue_after_optimal(
                     new_obj,
+                    primal_move,
                     sol.iters,
                     &pre.is_int,
                     &round_budget,
@@ -428,48 +451,85 @@ fn separate_cut_pool(
         max_cut_nnz: pre.max_cut_nnz,
     };
     let mut pool = Vec::new();
+    let toggles = &env.cut_cfg.toggles;
+    let any_cut_enabled = [
+        Component::Cmir,
+        Component::FlowCover,
+        Component::KnapsackCover,
+        Component::ZeroHalf,
+        Component::Gmi,
+    ]
+    .iter()
+    .any(|&c| toggles.is_enabled(c));
+
     let mut run_family = |pool: &mut Vec<Cut>,
-                          comp: Component,
+                          enabled: bool,
+                          fam: &'static str,
                           label: &'static str,
                           sep: &mut dyn FnMut(&mut Vec<Cut>)| {
-        if !env.cut_cfg.toggles.is_enabled(comp) {
+        if !enabled {
             return;
         }
         let t = Timer::start();
         let mark = pool.len();
         sep(pool);
         for c in &mut pool[mark..] {
-            c.family = comp.as_str();
+            c.family = fam;
         }
         verify_cuts_paranoia(env, &pool[mark..], label);
-        telemetry.record_cut_generated(comp.as_str(), (pool.len() - mark) as u64, t.elapsed_s());
+        telemetry.record_cut_generated(fam, (pool.len() - mark) as u64, t.elapsed_s());
     };
 
-    run_family(&mut pool, Component::Cmir, "root_cut_cmir", &mut |p| {
-        separate_cmir_cuts(&ctx, p);
-    });
     run_family(
         &mut pool,
-        Component::FlowCover,
+        toggles.is_enabled(Component::Cmir),
+        Component::Cmir.as_str(),
+        "root_cut_cmir",
+        &mut |p| separate_cmir_cuts(&ctx, p),
+    );
+    run_family(
+        &mut pool,
+        toggles.is_enabled(Component::FlowCover),
+        Component::FlowCover.as_str(),
         "root_cut_flow_cover",
         &mut |p| separate_flow_cover_cuts(&ctx, p),
     );
     run_family(
         &mut pool,
-        Component::KnapsackCover,
+        toggles.is_enabled(Component::KnapsackCover),
+        Component::KnapsackCover.as_str(),
         "root_cut_knapsack_cover",
         &mut |p| separate_knapsack_cover_cuts(&ctx, p),
     );
     run_family(
         &mut pool,
-        Component::ZeroHalf,
+        any_cut_enabled && toggles.is_enabled(Component::Cliques),
+        "clique",
+        "root_cut_clique",
+        &mut |p| separate_clique_cuts(&ctx, &pre.clique_graph, p),
+    );
+    run_family(
+        &mut pool,
+        any_cut_enabled,
+        "implied_bound",
+        "root_cut_implied_bound",
+        &mut |p| separate_implied_bound_cuts(&ctx, &pre.implied_bounds, p),
+    );
+    run_family(
+        &mut pool,
+        toggles.is_enabled(Component::ZeroHalf),
+        Component::ZeroHalf.as_str(),
         "root_cut_zero_half",
         &mut |p| separate_zero_half_cuts(&ctx, p),
     );
     if round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85 {
-        run_family(&mut pool, Component::Gmi, "root_cut_gmi", &mut |p| {
-            separate_gmi_cuts(&ctx, basis, p);
-        });
+        run_family(
+            &mut pool,
+            toggles.is_enabled(Component::Gmi),
+            Component::Gmi.as_str(),
+            "root_cut_gmi",
+            &mut |p| separate_gmi_cuts(&ctx, basis, p),
+        );
     }
     pool
 }
@@ -1220,22 +1280,22 @@ mod tests {
         let is_int = [true, true];
         let budget = Budget::unbounded();
 
-        // Case A: no fractionality improvement -> stops at 2 stalled rounds.
+        // Case A: no fractionality improvement and no vertex movement -> stops at 2 stalled rounds.
         let mut st_a = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
-        assert!(st_a.should_continue_after_optimal(1.0, 10, &is_int, &budget, 1.5));
-        assert!(!st_a.should_continue_after_optimal(1.0, 10, &is_int, &budget, 1.5));
+        assert!(st_a.should_continue_after_optimal(1.0, 0.0, 10, &is_int, &budget, 1.5));
+        assert!(!st_a.should_continue_after_optimal(1.0, 0.0, 10, &is_int, &budget, 1.5));
 
-        // Case B: fractionality improves every round -> continues past 2 and caps at 6.
+        // Case B: fractionality improves every round -> continues past 2 and caps at 8.
         let mut st_b = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
-        for step in 1..=5 {
+        for step in 1..=7 {
             st_b.cur_primal = vec![0.5 - 0.05 * f64::from(step), 0.5];
             assert!(
-                st_b.should_continue_after_optimal(1.0, 100, &is_int, &budget, 1.5),
+                st_b.should_continue_after_optimal(1.0, 0.05, 100, &is_int, &budget, 1.5),
                 "expected continuation at stalled round {step}"
             );
         }
-        st_b.cur_primal = vec![0.2, 0.5];
-        assert!(!st_b.should_continue_after_optimal(1.0, 100, &is_int, &budget, 1.5));
+        st_b.cur_primal = vec![0.1, 0.5];
+        assert!(!st_b.should_continue_after_optimal(1.0, 0.05, 100, &is_int, &budget, 1.5));
     }
 
     #[test]
@@ -1562,5 +1622,203 @@ mod tests {
             saw_downlift_facet,
             "expected down-lifted facet 3 x0 + x1 + x2 + x3 + 2 x4 <= 5"
         );
+    }
+
+    #[test]
+    fn clique_separator_finds_triangle_packing_and_passes_paranoia() {
+        // Odd-cycle / triangle packing relaxation:
+        //   min -x0 - x1 - x2 s.t. x0 + x1 <= 1, x1 + x2 <= 1, x0 + x2 <= 1.
+        // LP optimum is (0.5, 0.5, 0.5) with obj = -1.5; exact 3-clique x0 + x1 + x2 <= 1
+        // tightens LP to exact integer optimum -1.0.
+        let prob = MipProblem::new(
+            "triangle_clique".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                bin_var("x0", -1.0),
+                bin_var("x1", -1.0),
+                bin_var("x2", -1.0),
+            ],
+            vec![
+                le_row("e01", &[0, 1], &[1.0, 1.0], 1.0),
+                le_row("e12", &[1, 2], &[1.0, 1.0], 1.0),
+                le_row("e02", &[0, 2], &[1.0, 1.0], 1.0),
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let is_bin = vec![true; 3];
+        let row_int = vec![true; 3];
+        let vubs = vec![None; 3];
+        let primal = vec![0.5, 0.5, 0.5];
+        let graph = CliqueGraph::build(&lp, &is_bin, lp.num_rows);
+        let ctx = test_cut_ctx(&lp, &primal, &is_bin, &is_bin, &row_int, &vubs);
+        let mut cuts = Vec::new();
+        separate_clique_cuts(&ctx, &graph, &mut cuts);
+        assert!(!cuts.is_empty(), "expected violated 3-clique cut");
+
+        let dbg_sols = [
+            DebugSolution::new(vec![1.0, 0.0, 0.0], 1e-6),
+            DebugSolution::new(vec![0.0, 1.0, 0.0], 1e-6),
+            DebugSolution::new(vec![0.0, 0.0, 1.0], 1e-6),
+        ];
+        for cut in &cuts {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            for dbg in &dbg_sols {
+                dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_clique_triangle");
+            }
+            assert_eq!(cut.cols.len(), 3, "expected full 3-clique support");
+        }
+
+        // Also test complemented binary literals: x0 <= x1, x2 <= x1, x0 + x2 <= 1.
+        // Clique {x0, 1 - x1, x2} yields x0 - x1 + x2 <= 0, violated at (0.5, 0.5, 0.5).
+        let prob_comp = MipProblem::new(
+            "comp_clique".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin_var("x0", -1.0), bin_var("x1", 1.0), bin_var("x2", -1.0)],
+            vec![
+                le_row("imp0", &[0, 1], &[1.0, -1.0], 0.0),
+                le_row("imp2", &[2, 1], &[1.0, -1.0], 0.0),
+                le_row("pack02", &[0, 2], &[1.0, 1.0], 1.0),
+            ],
+        );
+        let lp_c = LpProblem::from_mip(&prob_comp, None, None);
+        let graph_c = CliqueGraph::build(&lp_c, &is_bin, lp_c.num_rows);
+        let ctx_c = test_cut_ctx(&lp_c, &primal, &is_bin, &is_bin, &row_int, &vubs);
+        let mut comp_cuts = Vec::new();
+        separate_clique_cuts(&ctx_c, &graph_c, &mut comp_cuts);
+        assert!(
+            !comp_cuts.is_empty(),
+            "expected violated complemented 3-clique cut"
+        );
+        let dbg_comp = [
+            DebugSolution::new(vec![0.0, 0.0, 0.0], 1e-6),
+            DebugSolution::new(vec![1.0, 1.0, 0.0], 1e-6),
+            DebugSolution::new(vec![0.0, 1.0, 1.0], 1e-6),
+        ];
+        for cut in &comp_cuts {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            for dbg in &dbg_comp {
+                dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_clique_comp");
+            }
+        }
+    }
+
+    #[test]
+    fn implied_bound_separator_finds_vub_vlb_and_strengthening_with_paranoia() {
+        // Direct VUB (from 2-var row with tighter col_ub):
+        //   x0 in [0, 80], z in {0, 1}, row: x0 + 100 z <= 150.
+        //   When z = 1 => x0 <= 50; direct implied-bound cut: x0 + 30 z <= 80.
+        //   At (x0=80, z=0.5): row 80 + 50 = 130 <= 150, cut 80 + 15 = 95 > 80.
+        // Direct VLB:
+        //   x1 in [0, 100], row: -x1 + 40 z <= 10 (i.e. x1 >= 40 z - 10).
+        //   When z = 1 => x1 >= 30; direct VLB cut: -x1 + 30 z <= 0.
+        //   At (x1=10, z=0.5): row -10 + 20 = 10 <= 10, cut -10 + 15 = 5 > 0.
+        // 1-row implied-bound strengthening:
+        //   x2, x3 in [0, 6], x2 - 4 z <= 2, x3 - 4 z <= 2, and x2 + x3 <= 10.
+        //   When z = 0 => x2 <= 2, x3 <= 2 => M_0 = 4 < 10 => x2 + x3 - 6 z <= 4.
+        //   At (z=0.5, x2=4, x3=4): base row 8 <= 10, strengthened cut 8 - 3 = 5 > 4.
+        let prob = MipProblem::new(
+            "ib_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                bin_var("z", 0.0),
+                cont_var("x0", 0.0, 80.0, -1.0),
+                cont_var("x1", 0.0, 100.0, 1.0),
+                cont_var("x2", 0.0, 6.0, -1.0),
+                cont_var("x3", 0.0, 6.0, -1.0),
+            ],
+            vec![
+                le_row("r_vub", &[1, 0], &[1.0, 100.0], 150.0),
+                le_row("r_vlb", &[2, 0], &[-1.0, 40.0], 10.0),
+                le_row("r_u2", &[3, 0], &[1.0, -4.0], 2.0),
+                le_row("r_u3", &[4, 0], &[1.0, -4.0], 2.0),
+                le_row("r_sum", &[3, 4], &[1.0, 1.0], 10.0),
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let is_int = vec![true, false, false, false, false];
+        let row_int = vec![false; 5];
+        let vubs = vec![None; 5];
+        let primal = vec![0.5, 80.0, 10.0, 4.0, 4.0];
+        let table = ImpliedBoundTable::build(&lp, &is_int, lp.num_rows);
+        let ctx = test_cut_ctx(&lp, &primal, &is_int, &is_int, &row_int, &vubs);
+        let mut cuts = Vec::new();
+        separate_implied_bound_cuts(&ctx, &table, &mut cuts);
+        assert!(
+            cuts.len() >= 3,
+            "expected direct VUB, direct VLB, and 1-row strengthened cuts, got {}",
+            cuts.len()
+        );
+
+        let dbg_z0 = DebugSolution::new(vec![0.0, 80.0, 0.0, 2.0, 2.0], 1e-6);
+        let dbg_z1 = DebugSolution::new(vec![1.0, 50.0, 30.0, 5.0, 5.0], 1e-6);
+        let mut saw_vub = false;
+        let mut saw_vlb = false;
+        let mut saw_strengthen = false;
+        for cut in &cuts {
+            let orig_cols: Vec<ColIdx> = cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+            dbg_z0.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_ib_z0");
+            dbg_z1.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "test_ib_z1");
+            if cut.cols.contains(&1) && cut.cols.contains(&0) {
+                saw_vub = true;
+            }
+            if cut.cols.contains(&2) && cut.cols.contains(&0) {
+                saw_vlb = true;
+            }
+            if cut.cols.contains(&3) && cut.cols.contains(&4) && cut.cols.contains(&0) {
+                saw_strengthen = true;
+            }
+        }
+        assert!(saw_vub, "expected direct VUB implied-bound cut");
+        assert!(saw_vlb, "expected direct VLB implied-bound cut");
+        assert!(
+            saw_strengthen,
+            "expected 1-row strengthened implied-bound cut"
+        );
+    }
+
+    #[test]
+    fn degenerate_root_vertex_movement_continues_past_two_zero_gain_rounds_within_caps() {
+        let prob = MipProblem::new(
+            "degen_stall".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin_var("x0", 1.0), bin_var("x1", 1.0)],
+            vec![le_row("r0", &[0, 1], &[1.0, 1.0], 1.5)],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let is_int = [true, true];
+        let budget = Budget::unbounded();
+
+        // Constant fractionality (total_frac stays 1.0) and zero objective gain,
+        // but primal vertex moves meaningfully (> 1e-4) each round -> continues up to 8 stalled rounds.
+        let mut st = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
+        for round in 1..=7 {
+            let move_amt = 0.02;
+            assert!(
+                st.should_continue_after_optimal(1.0, move_amt, 50, &is_int, &budget, 1.5),
+                "expected vertex-movement continuation at zero-gain round {round}"
+            );
+        }
+        // Round 8 hits MAX_STALL_ROUNDS_DEGEN = 8.
+        assert!(!st.should_continue_after_optimal(1.0, 0.02, 50, &is_int, &budget, 1.5));
+
+        // Deterministic LP-iteration cap stops after 2 stalled rounds when stall_lp_iters > MAX_STALL_LP_ITERS.
+        let mut st_cap = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1);
+        assert!(st_cap.should_continue_after_optimal(
+            1.0,
+            0.05,
+            MAX_STALL_LP_ITERS,
+            &is_int,
+            &budget,
+            1.5
+        ));
+        assert!(!st_cap.should_continue_after_optimal(1.0, 0.05, 1, &is_int, &budget, 1.5));
     }
 }

@@ -206,13 +206,13 @@ MUTATIONS: tuple[Mutation, ...] = (
         rel_path="crates/solver-core/src/cuts/mod.rs",
         target=(
             "        for c in &mut pool[mark..] {\n"
-            "            c.family = comp.as_str();\n"
+            "            c.family = fam;\n"
             "        }\n"
             "        verify_cuts_paranoia(env, &pool[mark..], label);"
         ),
         replacement=(
             "        for c in &mut pool[mark..] {\n"
-            "            c.family = comp.as_str();\n"
+            "            c.family = fam;\n"
             "            c.rhs -= 0.5;\n"
             "        }\n"
             "        verify_cuts_paranoia(env, &pool[mark..], label);"
