@@ -7,6 +7,7 @@
 //! plus a single cardinality constraint (`sum z_i <= K` when a zero-contribution pattern
 //! exists, or `sum z_i == K` otherwise).
 
+use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
@@ -21,6 +22,8 @@ use crate::reformulate::pattern_enum::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const MIN_COL_SAVINGS: usize = 16;
+const MAX_SEED_GROUPS: usize = 64;
+const MAX_TOTAL_BLOCK_CANONS: usize = 32_768;
 const RECONSTRUCT_INT_TOL: f64 = 1e-5;
 const DEBUG_INT_TOL: f64 = 1e-4;
 
@@ -145,8 +148,20 @@ fn assign_pattern_to_blocks(pre_vals: &mut [f64], blocks: &[Vec<usize>], pat: &[
 /// Attempts exact identical-block pattern reformulation on `problem`.
 #[must_use]
 pub fn try_pattern_reformulation(problem: &MipProblem) -> PatternReformulation {
+    try_pattern_reformulation_with_budget(problem, Budget::unbounded())
+}
+
+/// Attempts exact identical-block pattern reformulation on `problem` within `budget`.
+#[must_use]
+pub fn try_pattern_reformulation_with_budget(
+    problem: &MipProblem,
+    budget: Budget,
+) -> PatternReformulation {
+    if budget.is_time_exceeded() {
+        return PatternReformulation::Unchanged;
+    }
     let view = MatrixView::build(problem);
-    let accepted = match detect_accepted_families(problem, &view) {
+    let accepted = match detect_accepted_families(problem, &view, budget) {
         Ok(fams) => fams,
         Err(InfeasibleFound) => return PatternReformulation::Infeasible,
     };
@@ -169,6 +184,7 @@ struct AcceptedFamily {
 fn detect_accepted_families(
     problem: &MipProblem,
     view: &MatrixView,
+    budget: Budget,
 ) -> Result<Vec<AcceptedFamily>, InfeasibleFound> {
     let mut seed_order: Vec<(usize, usize)> = view
         .sig_groups
@@ -178,19 +194,35 @@ fn detect_accepted_families(
         .map(|(id, g)| (id, g.len() * view.rows[g[0]].terms.len()))
         .collect();
     seed_order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    seed_order.truncate(MAX_SEED_GROUPS);
 
     let mut claimed_vars = vec![false; problem.num_vars()];
     let mut claimed_rows = vec![false; view.rows.len()];
     let mut accepted = Vec::new();
+    let mut total_canons = 0usize;
 
     for (sig_id, _) in seed_order {
-        let blocks =
-            assemble_seed_blocks(view, &view.sig_groups[sig_id], &claimed_vars, &claimed_rows);
-        if blocks.len() < MIN_BLOCKS_PER_FAMILY {
+        if budget.is_time_exceeded() || total_canons >= MAX_TOTAL_BLOCK_CANONS {
+            break;
+        }
+        let blocks = assemble_seed_blocks(
+            view,
+            &view.sig_groups[sig_id],
+            &claimed_vars,
+            &claimed_rows,
+            budget,
+        );
+        if blocks.len() < MIN_BLOCKS_PER_FAMILY || budget.is_time_exceeded() {
             continue;
         }
         let mut by_key: BTreeMap<BlockKey, Vec<CanonBlock>> = BTreeMap::new();
         for (b_rows, b_vars) in blocks {
+            total_canons += 1;
+            if total_canons > MAX_TOTAL_BLOCK_CANONS
+                || (total_canons.trailing_zeros() >= 8 && budget.is_time_exceeded())
+            {
+                break;
+            }
             let (key, canon) = canonicalize_block(problem, view, &b_rows, &b_vars);
             by_key.entry(key).or_default().push(canon);
         }
@@ -1059,5 +1091,12 @@ mod tests {
         if let Some(sol) = &out_ref.solution {
             assert!(verify_original_solution(&prob, &sol.values).is_some());
         }
+    }
+
+    #[test]
+    fn zero_budget_exits_pattern_reformulation_immediately() {
+        let prob = build_bin_packing(12, 10.0, [4.0, 3.0, 2.0], [5.0, 11.0, 7.0]);
+        let res = try_pattern_reformulation_with_budget(&prob, Budget::wall_clock(0.0));
+        assert!(matches!(res, PatternReformulation::Unchanged));
     }
 }

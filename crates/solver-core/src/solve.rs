@@ -11,7 +11,9 @@ use crate::reformulate::components::{ComponentSolveEnv, solve_decomposed_compone
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
 };
-use crate::reformulate::{PatternReformulation, ReformulatedMip, try_pattern_reformulation};
+use crate::reformulate::{
+    PatternReformulation, ReformulatedMip, try_pattern_reformulation_with_budget,
+};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
 use crate::stats::{
@@ -310,7 +312,7 @@ fn try_stage_reformulation(
     ctx: &ReformCtx<'_>,
     trace: &mut Vec<TraceEvent>,
 ) -> Option<SolveOutput> {
-    match try_pattern_reformulation(&ctx.pre.reduced) {
+    match try_pattern_reformulation_with_budget(&ctx.pre.reduced, ctx.budget.sub_budget(0.25)) {
         PatternReformulation::Unchanged => None,
         PatternReformulation::Infeasible => {
             #[cfg(feature = "paranoia")]
