@@ -5,7 +5,7 @@ use crate::budget::Budget;
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::problem::ObjSense;
-use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
+use crate::search::branching::BranchDecision;
 use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
 use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
@@ -14,15 +14,19 @@ use crate::search::leaf::{
 };
 use crate::search::node_cuts::{try_serial_local_rc_fix, try_shallow_node_cuts};
 use crate::search::repair::run_node_repair_and_crossover;
+use crate::search::restart::{
+    apply_sb_common_deductions, pop_adaptive_serial_node, push_domain_fixed_child,
+    push_serial_branch_children, select_tree_branch_decision,
+};
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::types::{
-    BoundChange, BranchDir, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible,
-    make_branch_children, round_min_dual, to_min_obj,
+    BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, round_min_dual,
+    to_min_obj,
 };
 use crate::search::worker::{NodeLpOut, solve_unscaled_fallback};
 use crate::search::{
-    ABS_GAP_TOL, BOUND_TOL, LoopControl, MAX_CONFLICT_CLAUSES, MAX_PLUNGE_DEPTH, TreeEnv,
-    TreeState, check_stop_limits,
+    ABS_GAP_TOL, BOUND_TOL, LoopControl, MAX_CONFLICT_CLAUSES, TreeEnv, TreeState,
+    check_stop_limits,
 };
 use crate::stats::SolveStatus;
 use std::sync::Arc;
@@ -142,12 +146,7 @@ enum SerialPop {
 }
 
 fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
-    let node = if let Some(p_node) = st.active_plunge.take() {
-        p_node
-    } else if let Some(top) = st.open_nodes.pop() {
-        st.plunge_steps = 0;
-        top
-    } else {
+    let Some(node) = pop_adaptive_serial_node(st) else {
         return SerialPop::Break;
     };
 
@@ -197,10 +196,11 @@ fn handle_serial_fbbt_infeasible(
     st: &mut TreeState,
     node: &SearchNode,
     dbg_in_node: bool,
+    learn_conflict: bool,
 ) -> LoopControl {
     paranoia_assert_node_not_pruned(dbg_in_node, "node_fbbt_infeasible");
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    if node.depth <= 20 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
+    if learn_conflict && node.depth <= 20 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
         let model = ConflictModel {
             reduced: &st.reduced,
             map: &st.map,
@@ -248,8 +248,14 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         (&st.node_lb, &st.node_ub),
     );
 
-    if !propagate_serial_node_domains(env, st, &node, dbg_in_node) {
-        return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node);
+    match propagate_serial_node_domains(env, st, &node, dbg_in_node) {
+        DomainProp::Feasible => {}
+        DomainProp::FbbtInfeasible => {
+            return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, true);
+        }
+        DomainProp::SymmetryPruned => {
+            return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, false);
+        }
     }
     paranoia_check_node_bounds(
         dbg_in_node,
@@ -424,6 +430,8 @@ fn process_optimal_serial_node(
         let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
         st.pseudocosts
             .record(bvar, node.branch_dir, gain, node.parent_frac);
+        st.pc_var
+            .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
 
     if lp_sol.status == LpStatus::DualCutoff
@@ -485,7 +493,7 @@ fn process_optimal_serial_node(
         (node_lp_min_obj, node_safe_min_dual),
         &lp_sol.primal,
         Arc::new(lp_sol.basis),
-        extra_changes,
+        (extra_changes, dbg_in_node),
     );
     LoopControl::Continue
 }
@@ -497,46 +505,20 @@ fn branch_serial_node(
     node_bounds: (f64, f64),
     primal: &[f64],
     child_basis: Arc<Basis>,
-    mut extra_changes: Vec<BoundChange>,
+    changes_and_dbg: (Vec<BoundChange>, bool),
 ) {
     let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
-    let use_sb = env.config.enable_strong_branching
-        && depth <= 12
-        && st.sb_lp_iters <= (st.metrics.lp_iters / 4) + 6_000;
-    let choice = select_branching_var(
-        &BranchCtx {
-            reduced: &st.reduced,
-            node_lb: &st.node_lb,
-            node_ub: &st.node_ub,
-            primal,
-            basis: &child_basis,
-            int_vars: &st.int_vars,
-            conflicts: &st.conflicts,
-            parent_min_obj: node_lp_min_obj,
-            inc_min_obj: st.inc.min_obj,
-            enable_strong_branching: use_sb,
-            depth,
-            seed: env.config.seed,
-            threads: env.num_workers,
-            budget: env.budget,
-        },
-        &mut BranchMut {
-            lp_solver: &mut st.lp_solver,
-            sb_lb: &mut st.sb_lb,
-            sb_ub: &mut st.sb_ub,
-            pseudocosts: &mut st.pseudocosts,
-            lp_iters: &mut st.metrics.lp_iters,
-            sb_lp_iters: &mut st.sb_lp_iters,
-            telemetry: &mut st.metrics.telemetry,
-        },
-    );
+    let (mut extra_changes, dbg_in_node) = changes_and_dbg;
+    let decision =
+        select_tree_branch_decision(env, st, depth, node_lp_min_obj, primal, &child_basis, false);
 
-    match choice {
-        BranchChoice::Infeasible => {
+    match decision {
+        BranchDecision::Infeasible => {
+            paranoia_assert_node_not_pruned(dbg_in_node, "sb_both_pruned");
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             st.plunge_steps = 0;
         }
-        BranchChoice::AllIntegral => {
+        BranchDecision::AllIntegral => {
             st.incomplete = true;
             st.stop_reason = SolveStatus::Unknown;
             record_unresolved_dual(
@@ -546,43 +528,89 @@ fn branch_serial_node(
             );
             st.plunge_steps = 0;
         }
-        BranchChoice::DomainFixed {
+        BranchDecision::DomainFixed {
             var,
             is_lower,
             bound,
+            from_cutoff,
+            cert_dual,
+            extra_deductions,
         } => {
+            if !apply_sb_common_deductions(
+                env,
+                st,
+                Some(&mut extra_changes),
+                &extra_deductions,
+                false,
+                dbg_in_node,
+            ) {
+                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+                st.plunge_steps = 0;
+                return;
+            }
+            let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
+            if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
+                paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
+                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                st.plunge_steps = 0;
+                return;
+            }
             extra_changes.push(BoundChange {
                 col: var as u32,
                 is_lower,
                 bound,
-                from_rc_fix: false,
+                from_rc_fix: from_cutoff,
             });
-            let child = SearchNode {
-                id: NodeId(st.next_node_id),
-                depth: depth + 1,
-                dual_bound: node_safe_min_dual,
-                bound_changes: extra_changes,
-                basis: Some(child_basis),
-                branched_var: None,
-                branch_dir: BranchDir::Down,
-                parent_lp_obj: node_lp_min_obj,
-                parent_frac: 0.5,
-            };
-            st.next_node_id += 1;
-            push_single_child(st, child);
+            push_domain_fixed_child(
+                st,
+                depth + 1,
+                (node_lp_min_obj, child_dual),
+                Some(child_basis),
+                extra_changes,
+                true,
+            );
         }
-        BranchChoice::Branch(bvar) => {
+        BranchDecision::Branch {
+            var,
+            down_cert_dual,
+            up_cert_dual,
+            extra_deductions,
+        } => {
+            if !apply_sb_common_deductions(
+                env,
+                st,
+                Some(&mut extra_changes),
+                &extra_deductions,
+                false,
+                dbg_in_node,
+            ) {
+                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+                st.plunge_steps = 0;
+                return;
+            }
             let meta = BranchParentMeta {
-                bvar,
-                x_val: primal[bvar],
+                bvar: var,
+                x_val: primal[var],
                 depth,
                 dual_bound: node_safe_min_dual,
                 parent_lp_obj: node_lp_min_obj,
                 basis: &child_basis,
             };
-            push_serial_branch_children(env, st, &meta, extra_changes);
+            push_serial_branch_children(
+                env,
+                st,
+                &meta,
+                extra_changes,
+                (down_cert_dual, up_cert_dual),
+            );
         }
     }
+}
+
+enum DomainProp {
+    Feasible,
+    FbbtInfeasible,
+    SymmetryPruned,
 }
 
 fn propagate_serial_node_domains(
@@ -590,7 +618,7 @@ fn propagate_serial_node_domains(
     st: &mut TreeState,
     node: &SearchNode,
     dbg_in_node: bool,
-) -> bool {
+) -> DomainProp {
     if !st.fbbt.propagate_from_changes(
         &st.reduced,
         &st.lp,
@@ -599,10 +627,10 @@ fn propagate_serial_node_domains(
         &node.bound_changes,
         &st.conflicts,
     ) {
-        return false;
+        return DomainProp::FbbtInfeasible;
     }
-    !st.symmetry.has_node_lex_symmetry()
-        || st.symmetry.propagate_node(
+    if st.symmetry.has_node_lex_symmetry()
+        && !st.symmetry.propagate_node(
             &st.reduced,
             &st.lp,
             &mut st.fbbt,
@@ -610,41 +638,8 @@ fn propagate_serial_node_domains(
             (&mut st.node_lb, &mut st.node_ub),
             (dbg_in_node, env.debug_sol, &st.map.reduced_to_orig),
         )
-}
-
-fn push_serial_branch_children(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState,
-    meta: &BranchParentMeta<'_>,
-    extra_changes: Vec<BoundChange>,
-) {
-    let (mut left, right) = make_branch_children(meta, extra_changes, &mut st.next_node_id);
-    left.bound_changes
-        .extend(st.symmetry.orbital_fixings_for_zero_branch(
-            &st.reduced,
-            meta.bvar,
-            &st.node_lb,
-            &st.node_ub,
-            (env.debug_sol, &st.map.reduced_to_orig),
-        ));
-    let down_better = st.pseudocosts.avg_down(meta.bvar) * left.parent_frac
-        <= st.pseudocosts.avg_up(meta.bvar) * right.parent_frac;
-    let (preferred, other) = if down_better {
-        (left, right)
-    } else {
-        (right, left)
-    };
-    st.open_nodes.push(other);
-    push_single_child(st, preferred);
-}
-
-fn push_single_child(st: &mut TreeState, child: SearchNode) {
-    if st.plunge_steps < MAX_PLUNGE_DEPTH {
-        st.active_plunge = Some(child);
-        st.plunge_steps += 1;
-    } else {
-        st.open_nodes.push(child);
-        st.plunge_steps = 0;
+    {
+        return DomainProp::SymmetryPruned;
     }
-    st.record_open_nodes();
+    DomainProp::Feasible
 }
