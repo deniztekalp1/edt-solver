@@ -2,7 +2,7 @@
 
 use crate::index::NodeId;
 use crate::lp::LpSolution;
-use crate::search::diving::{try_diving_heuristic, try_rins_dive};
+use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{
     HeurCtx, PolishCtx, polish_binary_incumbent, try_rounding_heuristic,
@@ -20,6 +20,8 @@ use crate::stats::LpTelemetry;
 use crate::toggles::Component;
 
 const ROOT_LB_MIN_GAP: f64 = 0.005;
+const ROOT_LB_ESCALATE_GAP: f64 = 0.01;
+const ROOT_LB_MAX_FOLLOWUPS: usize = 2;
 
 fn run_root_lp_heur<F>(
     env: &RootEnv<'_>,
@@ -92,7 +94,10 @@ pub(super) fn run_pre_cut_heuristics(
         ),
         |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
     );
-    for (mode, steps, cap_s, seed_off) in [(0u8, 200usize, 0.12f64, 0u64), (4, 300, 0.15, 7)] {
+    for (mode, steps, cap_s, seed_off) in [
+        (0u8, 200usize, 0.12f64, 0u64),
+        (DIVE_MODE_COEFF_LOCK, 260, 0.14, 11),
+    ] {
         if st.inc.min_obj.is_some() {
             break;
         }
@@ -128,33 +133,19 @@ pub(super) fn run_root_heuristics_phase(
 ) {
     let inc_before_phase = st.inc.min_obj;
     let best_min_snap = st.inc.min_obj;
-    run_timed_heuristic(
+    let has_cont = iter.has_continuous;
+    run_root_lp_heur(
+        env,
+        st,
+        iter,
         Component::Rounding,
-        env.config.toggles.is_enabled(Component::Rounding),
-        &mut st.metrics,
-        |iters| {
-            let ctx = HeurCtx {
-                orig_problem: env.orig_problem,
-                reduced: &st.reduced,
-                map: &st.map,
-                lp: &iter.lp,
-                cur_lb: &iter.lp.col_lb,
-                cur_ub: &iter.lp.col_ub,
-                lp_primal: &iter.root_sol.primal,
-                basis: &iter.root_sol.basis,
-                down_locks: &iter.down_locks,
-                up_locks: &iter.up_locks,
-                budget: env.budget.sub_budget(0.4),
-                seed: env.config.seed.wrapping_add(u64::from(restart_idx) * 13),
-                best_min_obj: best_min_snap,
-                max_repair_iters: 800,
-            };
-            try_rounding_heuristic(&ctx, &mut iter.lp_solver, iter.has_continuous, iters)
-        },
-        |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
-        },
+        (
+            false,
+            0.4,
+            env.config.seed.wrapping_add(u64::from(restart_idx) * 13),
+            best_min_snap,
+        ),
+        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
     );
 
     run_root_diving_phase(env, st, iter, restart_idx);
@@ -183,9 +174,19 @@ fn run_root_diving_phase(
     } else {
         (env.config.time_limit_s * 0.06).clamp(0.03, 0.25)
     };
-    let max_modes = if restart_idx == 0 { 4u8 } else { 2u8 };
+    let modes: &[u8] = if restart_idx == 0 {
+        if st.inc.min_obj.is_none() {
+            &[DIVE_MODE_COEFF_LOCK, 0, 1, 2, 3]
+        } else {
+            &[0, 2, 1]
+        }
+    } else if st.inc.min_obj.is_none() {
+        &[DIVE_MODE_COEFF_LOCK, 0]
+    } else {
+        &[0, 2]
+    };
     let mut zero_yield_post_inc_dives = 0u8;
-    for mode in 0..max_modes {
+    for &mode in modes {
         let rem_total = env.budget.remaining_secs();
         if rem_total <= 0.05 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
             break;
@@ -201,37 +202,23 @@ fn run_root_diving_phase(
             break;
         }
         let had_inc = st.inc.min_obj.is_some();
-        let slice_s = (max_dive_budget / f64::from(max_modes)).min(rem_total * 0.5);
-        let improved = run_timed_heuristic(
+        let slice_s = (max_dive_budget / (modes.len() as f64)).min(rem_total * 0.5);
+        let dive_steps = if mode == DIVE_MODE_COEFF_LOCK && !had_inc {
+            320
+        } else {
+            160
+        };
+        let seed = env
+            .config
+            .seed
+            .wrapping_add(u64::from(mode) + u64::from(restart_idx) * 17);
+        let improved = run_root_lp_heur(
+            env,
+            st,
+            iter,
             Component::Diving,
-            env.config.toggles.is_enabled(Component::Diving),
-            &mut st.metrics,
-            |iters| {
-                let ctx = HeurCtx {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    lp: &iter.lp,
-                    cur_lb: &iter.lp.col_lb,
-                    cur_ub: &iter.lp.col_ub,
-                    lp_primal: &iter.root_sol.primal,
-                    basis: &iter.root_sol.basis,
-                    down_locks: &iter.down_locks,
-                    up_locks: &iter.up_locks,
-                    budget: env.budget.sub_budget(slice_s),
-                    seed: env
-                        .config
-                        .seed
-                        .wrapping_add(u64::from(mode) + u64::from(restart_idx) * 17),
-                    best_min_obj: None,
-                    max_repair_iters: 800,
-                };
-                try_diving_heuristic(&ctx, &mut iter.lp_solver, mode, 160, iters)
-            },
-            |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
-            },
+            (false, slice_s, seed, None),
+            |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, dive_steps, iters),
         );
         if improved {
             zero_yield_post_inc_dives = 0;
@@ -502,12 +489,13 @@ fn run_root_submip<F>(
     comp: Component,
     opts: (u64, f64, u64),
     f: F,
-) where
+) -> bool
+where
     F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> Option<(f64, Vec<f64>)>,
 {
     let (max_nodes, cap_s, seed) = opts;
     let mut sub_lp = LpTelemetry::default();
-    run_timed_heuristic(
+    let improved = run_timed_heuristic(
         comp,
         env.config.toggles.is_enabled(comp),
         &mut st.metrics,
@@ -532,6 +520,7 @@ fn run_root_submip<F>(
         },
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
+    improved
 }
 
 fn run_root_local_branching(
@@ -540,39 +529,51 @@ fn run_root_local_branching(
     iter: &RootIterData,
     restart_idx: u32,
 ) {
-    let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
-        return;
-    };
-    let rem_total = env.budget.remaining_secs();
-    if rem_total <= 0.20
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || relative_gap(best_min, st.root_min_dual) <= ROOT_LB_MIN_GAP
-    {
-        return;
-    }
-    let (root_dual, seed) = (
-        st.root_min_dual,
-        env.config
+    let root_dual = st.root_min_dual;
+    for pass in 0..=ROOT_LB_MAX_FOLLOWUPS {
+        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+            return;
+        };
+        let min_gap = if pass == 0 {
+            ROOT_LB_MIN_GAP
+        } else {
+            ROOT_LB_ESCALATE_GAP
+        };
+        let rem_total = env.budget.remaining_secs();
+        if rem_total <= 0.20
+            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+            || relative_gap(best_min, root_dual) <= min_gap
+        {
+            return;
+        }
+        let seed = env
+            .config
             .seed
-            .wrapping_add(647 + u64::from(restart_idx) * 53),
-    );
-    run_root_submip(
-        env,
-        st,
-        iter,
-        Component::RinsSubmip,
-        (50, (rem_total * 0.10).min(0.28), seed),
-        |req, iters, sub_lp| {
-            let lb_in = LocalBranchingInput {
-                req: *req,
-                inc_orig_sol: &inc_sol,
-                best_min_obj: best_min,
-                dual_min_bound: root_dual,
-                max_lp_iters: Some(4_000),
-            };
-            try_local_branching_submip(&lb_in, iters, sub_lp)
-        },
-    );
+            .wrapping_add(647 + u64::from(restart_idx) * 53 + (pass as u64) * 19);
+        let cap_s = (rem_total * if pass == 0 { 0.10 } else { 0.07 }).min(0.28);
+        let radius_bump = pass * 4;
+        let improved = run_root_submip(
+            env,
+            st,
+            iter,
+            Component::RinsSubmip,
+            (50, cap_s, seed),
+            |req, iters, sub_lp| {
+                let lb_in = LocalBranchingInput {
+                    req: *req,
+                    inc_orig_sol: &inc_sol,
+                    best_min_obj: best_min,
+                    dual_min_bound: root_dual,
+                    max_lp_iters: Some(4_000),
+                    radius_bump,
+                };
+                try_local_branching_submip(&lb_in, iters, sub_lp)
+            },
+        );
+        if !improved {
+            break;
+        }
+    }
 }
 
 fn run_root_rins_submip_polish(

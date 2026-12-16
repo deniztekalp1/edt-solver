@@ -1,5 +1,8 @@
 //! RENS/RINS/Local-Branching Sub-MIP heuristics and root/local reduced-cost bound fixing.
 
+#[path = "submip_rins.rs"]
+mod rins_relax;
+
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::{Basis, LpProblem, VarStatus};
@@ -15,11 +18,13 @@ use crate::types::ExactLpDual;
 
 const LB_MIN_GAP: f64 = 0.005;
 const LB_MAX_VARS: usize = 10_000;
-const LB_MAX_ROWS: usize = 4_000;
-const LB_MAX_NNZ: usize = 60_000;
+const LB_MAX_ROWS: usize = 6_000;
+const LB_MAX_NNZ: usize = 100_000;
 const LB_DENSE_BIN_THRESHOLD: usize = 2_500;
 const LB_PRESOLVE_VAR_LIMIT: usize = 1_200;
 const LB_DEFAULT_LP_ITER_CAP: u64 = 4_000;
+const RINS_MAX_ORIG_VARS: usize = 80_000;
+const RINS_MAX_ORIG_NNZ: usize = 300_000;
 
 /// Relative primal-dual gap in `[0, +inf)`.
 #[inline]
@@ -198,13 +203,13 @@ fn run_submip_bnb(
     sub_out.solution
 }
 
-fn solve_submip_candidate(
+fn solve_submip_raw(
     req: &SubMipReq<'_>,
     sub_mip: &MipProblem,
     caps: SubMipCaps,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
-) -> Option<(f64, Vec<f64>)> {
+) -> Option<Vec<f64>> {
     let eff_lp_cap = match (req.budget.lp_iter_limit(), caps.local_lp_iter_cap) {
         (Some(glob), Some(loc)) => Some(glob.saturating_sub(*lp_iters).min(loc)),
         (Some(glob), None) => Some(glob.saturating_sub(*lp_iters)),
@@ -221,7 +226,7 @@ fn solve_submip_candidate(
         eff_lp_cap,
     );
 
-    let cand_sub_sol = if caps.skip_presolve {
+    if caps.skip_presolve {
         if sub_mip.num_vars() > caps.max_vars || sub_mip.num_rows() > caps.max_rows {
             return None;
         }
@@ -237,7 +242,7 @@ fn solve_submip_candidate(
             map: &id_map,
             initial_conflicts: &[],
         };
-        run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)?
+        run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
     } else {
         let mut sub_toggles = req.toggles.clone();
         if sub_mip.num_vars() > 500 {
@@ -245,8 +250,8 @@ fn solve_submip_candidate(
         }
         let sub_pre = presolve_mip_with_options(sub_mip, None, sub_budget, &sub_toggles);
         match sub_pre.status {
-            PresolveStatus::Infeasible => return None,
-            PresolveStatus::Solved => sub_pre.fixed_solution?,
+            PresolveStatus::Infeasible => None,
+            PresolveStatus::Solved => sub_pre.fixed_solution,
             PresolveStatus::Reduced => {
                 if sub_pre.reduced.num_vars() > caps.max_vars
                     || sub_pre.reduced.num_rows() > caps.max_rows
@@ -259,11 +264,20 @@ fn solve_submip_candidate(
                     map: &sub_pre.map,
                     initial_conflicts: &sub_pre.binary_conflicts,
                 };
-                run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)?
+                run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
             }
         }
-    };
+    }
+}
 
+fn solve_submip_candidate(
+    req: &SubMipReq<'_>,
+    sub_mip: &MipProblem,
+    caps: SubMipCaps,
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> Option<(f64, Vec<f64>)> {
+    let cand_sub_sol = solve_submip_raw(req, sub_mip, caps, lp_iters, lp_tel)?;
     let orig_sol = req.map.unmap_solution(&cand_sub_sol);
     verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
@@ -278,6 +292,9 @@ pub(super) fn try_rens_submip(
         return None;
     }
     let n = req.reduced.num_vars();
+    if n > 10_000 || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
+        return None;
+    }
     let mut sub_mip = req.reduced.clone();
     let mut fixed_cnt = 0usize;
     let mut int_cnt = 0usize;
@@ -308,12 +325,17 @@ pub(super) fn try_rens_submip(
     if fixed_cnt * 100 < int_cnt * 35 || fixed_cnt + 2 > int_cnt {
         return None;
     }
+    let (max_vars, max_rows) = if fixed_cnt * 2 >= int_cnt {
+        (3_000, 4_000)
+    } else {
+        (1_200, 2_500)
+    };
     solve_submip_candidate(
         req,
         &sub_mip,
         SubMipCaps {
-            max_vars: 1_200,
-            max_rows: 2_500,
+            max_vars,
+            max_rows,
             local_lp_iter_cap: Some(6_000),
             skip_presolve: false,
         },
@@ -322,7 +344,7 @@ pub(super) fn try_rens_submip(
     )
 }
 
-/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS).
+/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
 pub(super) fn try_rins_submip(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
@@ -333,11 +355,11 @@ pub(super) fn try_rins_submip(
         return None;
     }
     let n = req.reduced.num_vars();
-    let mut sub_mip = req.reduced.clone();
-    for j in 0..n {
-        sub_mip.vars[j].lb = req.cur_lb[j];
-        sub_mip.vars[j].ub = req.cur_ub[j];
+    if n > RINS_MAX_ORIG_VARS || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
+        return None;
     }
+    let mut sub_lb = req.cur_lb.to_vec();
+    let mut sub_ub = req.cur_ub.to_vec();
 
     let mut int_vars: Vec<(usize, f64, f64)> = Vec::new();
     for j in 0..n {
@@ -362,8 +384,8 @@ pub(super) fn try_rins_submip(
     let mut fixed_cnt = 0usize;
     for &(j, inc_val, diff) in &int_vars {
         if diff <= 1e-4 {
-            sub_mip.vars[j].lb = inc_val;
-            sub_mip.vars[j].ub = inc_val;
+            sub_lb[j] = inc_val;
+            sub_ub[j] = inc_val;
             fixed_cnt += 1;
         }
     }
@@ -376,29 +398,47 @@ pub(super) fn try_rins_submip(
             if fixed_cnt >= target_fix || diff > 0.15 {
                 break;
             }
-            if (sub_mip.vars[j].ub - sub_mip.vars[j].lb) > BOUND_TOL {
-                sub_mip.vars[j].lb = inc_val;
-                sub_mip.vars[j].ub = inc_val;
+            if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
+                sub_lb[j] = inc_val;
+                sub_ub[j] = inc_val;
                 fixed_cnt += 1;
             }
         }
     }
 
+    rins_relax::relax_overfixed_rins_binaries(
+        req,
+        inc_orig_sol,
+        &int_vars,
+        (&mut sub_lb, &mut sub_ub),
+        &mut fixed_cnt,
+    );
+
     if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
         return None;
     }
-    solve_submip_candidate(
+    let free_ints = int_cnt.saturating_sub(fixed_cnt);
+    let (max_vars, max_rows) = if free_ints <= 600 && fixed_cnt * 2 >= int_cnt {
+        (8_000, 6_000)
+    } else {
+        (2_000, 3_000)
+    };
+    let compact = rins_relax::build_compact_rins_submip(req.reduced, &sub_lb, &sub_ub, max_vars)?;
+    let sub_sol = solve_submip_raw(
         req,
-        &sub_mip,
+        &compact.mip,
         SubMipCaps {
-            max_vars: 700,
-            max_rows: 1_500,
+            max_vars,
+            max_rows,
             local_lp_iter_cap: Some(5_000),
             skip_presolve: false,
         },
         lp_iters,
         lp_tel,
-    )
+    )?;
+    let reduced_sol = compact.expand(&sub_sol);
+    let orig_sol = req.map.unmap_solution(&reduced_sol);
+    verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
 }
 
 /// Parameters for [`try_local_branching_submip`].
@@ -408,11 +448,17 @@ pub(super) struct LocalBranchingInput<'a> {
     pub(super) best_min_obj: f64,
     pub(super) dual_min_bound: f64,
     pub(super) max_lp_iters: Option<u64>,
+    pub(super) radius_bump: usize,
 }
 
-fn choose_lb_radius(free_bins: usize, num_rows: usize, gap: f64) -> usize {
+fn choose_lb_radius(free_bins: usize, num_rows: usize, gap: f64, radius_bump: usize) -> usize {
     if free_bins < 20 {
-        return (free_bins / 2).max(2);
+        let base = (free_bins / 2).max(2);
+        return if radius_bump == 0 {
+            base
+        } else {
+            (base + radius_bump).min((free_bins * 2) / 3).max(base)
+        };
     }
     let base: usize = if free_bins <= 60 {
         10
@@ -423,9 +469,8 @@ fn choose_lb_radius(free_bins: usize, num_rows: usize, gap: f64) -> usize {
     } else {
         12
     };
-    let bumped = if gap > 0.20 { base + 4 } else { base };
-    let max_k = (free_bins / 3).clamp(10, 25);
-    bumped.clamp(10, max_k)
+    let bumped = (if gap > 0.20 { base + 4 } else { base }).saturating_add(radius_bump);
+    bumped.clamp(10, (free_bins / 2).clamp(10, 36))
 }
 
 fn build_obj_cutoff_row(
@@ -528,11 +573,13 @@ pub(super) fn try_local_branching_submip(
         }
     }
     let free_bins = lb_cols.len();
-    if free_bins < 4 || (free_bins > LB_DENSE_BIN_THRESHOLD && nnz > m.saturating_mul(50)) {
+    if !(4..=8_000).contains(&free_bins)
+        || (free_bins > LB_DENSE_BIN_THRESHOLD && m > 500 && nnz > m.saturating_mul(50))
+    {
         return None;
     }
 
-    let radius = choose_lb_radius(free_bins, m, gap);
+    let radius = choose_lb_radius(free_bins, m, gap, input.radius_bump);
     let mut sub_mip = req.reduced.clone();
     for j in 0..n {
         sub_mip.vars[j].lb = req.cur_lb[j];
@@ -648,6 +695,7 @@ mod tests {
             best_min_obj: 24.0,
             dual_min_bound: 23.95,
             max_lp_iters: Some(1_000),
+            radius_bump: 0,
         };
         let mut closed_iters = 0u64;
         let mut closed_tel = LpTelemetry::default();
@@ -675,6 +723,7 @@ mod tests {
             best_min_obj: 24.0,
             dual_min_bound: 10.0,
             max_lp_iters: Some(1_000),
+            radius_bump: 0,
         };
         let mut iters_a = 0u64;
         let mut tel_a = LpTelemetry::default();
@@ -700,6 +749,112 @@ mod tests {
             assert!(
                 hamming <= 6,
                 "solution exceeded Hamming radius 6: {hamming}"
+            );
+        }
+    }
+
+    #[test]
+    fn relaxed_fixing_rins_unfixes_overconstrained_binaries_and_improves_incumbent() {
+        // 10-binary assignment/knapsack problem:
+        //   min 10*x0 + 2*x1 + 10*x2 + 1*x3 + 0*x4..x9
+        //   s.t. x0 + x1 = 1  (tight row at incumbent x0=1, x1=0)
+        //        x2 + x3 = 1  (tight row at incumbent x2=1, x3=0)
+        //        x4 + x5 + x6 + x7 + x8 + x9 <= 3
+        // Incumbent: x0=1, x2=1, rest 0 (obj = 20).
+        // LP primal agrees with incumbent on 9/10 binaries (90% > 85%), disagreeing ONLY on x2=0.5!
+        // Standard RINS fixes all 9 agreeing binaries (including x0=1, x1=0, x3=0), making x2=1
+        // forced and leaving ZERO improving moves. Relaxed-fixing RINS must unfix prioritized
+        // agreeing binaries (x3 sharing tight row with disagreeing x2, and nonzero-obj x0, x1)
+        // to restore a 25%..65% free window and find a strictly better verified solution!
+        let costs = [10.0, 2.0, 10.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let vars: Vec<Variable> = costs
+            .iter()
+            .enumerate()
+            .map(|(j, &obj)| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "assign0".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "assign1".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "dummy".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 3.0,
+                cols: (4..10).map(|j| ColIdx(j as u32)).collect(),
+                vals: vec![1.0; 6],
+            },
+        ];
+        let prob = MipProblem::new(
+            "rins_relax_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let lb = vec![0.0; 10];
+        let ub = vec![1.0; 10];
+        let inc = vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let lp_primal = vec![1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(verify_original_solution(&prob, &inc), Some(20.0));
+
+        let toggles = SolverToggles::default();
+        let req = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &lb,
+            cur_ub: &ub,
+            lp_primal: &lp_primal,
+            max_nodes: 50,
+            budget: Budget::deterministic(Some(50), Some(1_000)),
+            seed: 42,
+            toggles: &toggles,
+        };
+        let mut iters_a = 0u64;
+        let mut tel_a = LpTelemetry::default();
+        let res_a = try_rins_submip(&req, &inc, &mut iters_a, &mut tel_a);
+        let mut iters_b = 0u64;
+        let mut tel_b = LpTelemetry::default();
+        let res_b = try_rins_submip(&req, &inc, &mut iters_b, &mut tel_b);
+
+        assert_eq!(res_a, res_b, "relaxed-fixing RINS must be deterministic");
+        assert!(iters_a <= 1_000, "LP iter budget must be strictly enforced");
+        assert!(
+            res_a.is_some(),
+            "relaxed-fixing RINS must find a feasible solution"
+        );
+        if let Some((obj, sol)) = res_a {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert!(
+                obj < 20.0 - 1e-6,
+                "relaxed-fixing RINS must unfix agreeing binaries to beat incumbent 20.0, got {obj}"
             );
         }
     }
