@@ -24,6 +24,7 @@ mod node_cut_sep;
 mod node_cuts;
 mod parallel;
 pub mod polish;
+mod repair;
 mod root;
 mod root_heuristics;
 mod root_rc;
@@ -51,8 +52,10 @@ use crate::search::conflict::{
 };
 use crate::search::fbbt::FbbtWork;
 use crate::search::heur_schedule::InTreeHeurState;
+use crate::search::heuristics::ElitePool;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
+use crate::search::repair::RepairSchedule;
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
@@ -124,6 +127,8 @@ struct TreeState {
     nodes_processed: u64,
     root_min_dual: f64,
     inc: IncumbentTracker,
+    elite_pool: ElitePool,
+    repair_sched: RepairSchedule,
     metrics: SearchMetrics,
     trace: Vec<TraceEvent>,
     par_workers: Vec<ParallelWorker>,
@@ -167,6 +172,7 @@ impl TreeState {
         let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
 
         let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
+        let repair_sched = RepairSchedule::new(ready.metrics.lp_iters, ready.inc.min_obj);
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,
@@ -199,6 +205,8 @@ impl TreeState {
             nodes_processed: 1,
             root_min_dual: ready.root_min_dual,
             inc: ready.inc,
+            elite_pool: ready.elite_pool,
+            repair_sched,
             metrics: ready.metrics,
             trace: ready.trace,
             par_workers,
@@ -329,6 +337,7 @@ impl TreeState {
         node_id: NodeId,
         budget: Budget,
     ) -> bool {
+        self.elite_pool.try_insert(orig_problem, &orig_vals);
         let accepted =
             self.inc
                 .try_accept(orig_problem, orig_vals, node_id, budget, &mut self.trace);

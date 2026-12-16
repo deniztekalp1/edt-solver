@@ -160,6 +160,7 @@ where
                 cur_lb,
                 cur_ub,
                 lp_primal: &n.lp_sol.primal,
+                lp_reduced_costs: Some(&n.lp_sol.reduced_costs),
                 max_nodes,
                 budget: env.budget.sub_budget(cap_s),
                 seed,
@@ -211,7 +212,6 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_
     st.heur.round.next_lp_iters = st.metrics.lp_iters.saturating_add(delta);
     imp && node_pruned(&st.inc, n.safe_min_dual)
 }
-
 /// Continuously rotates across Diving, Objective/Pure Feasibility Pump, Compact RENS,
 /// and Feasibility Jump while no incumbent exists, strictly bounded by the 18% LP-iter
 /// aggregate work-ratio cap and deterministic LP-iteration spacing.

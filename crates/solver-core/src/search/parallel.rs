@@ -578,6 +578,7 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
                     cur_lb: &r_lb,
                     cur_ub: &r_ub,
                     lp_primal: &r_sol.primal,
+                    lp_reduced_costs: Some(&r_sol.reduced_costs),
                     max_nodes: 60,
                     budget: rins_budget,
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),

@@ -507,6 +507,7 @@ where
                 cur_lb: &iter.lp.col_lb,
                 cur_ub: &iter.lp.col_ub,
                 lp_primal: &iter.root_sol.primal,
+                lp_reduced_costs: Some(&iter.root_sol.reduced_costs),
                 max_nodes,
                 budget: env.budget.sub_budget(cap_s),
                 seed,
