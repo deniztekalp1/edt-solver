@@ -58,7 +58,7 @@ use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, IncumbentTracker, Pseudocosts, SearchNode,
-    is_objective_integral, make_branch_children, to_min_obj,
+    gap_closed, is_objective_integral, make_branch_children, to_min_obj,
 };
 use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
@@ -77,6 +77,7 @@ const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
 const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
 const MAX_ROOT_RESTARTS: u32 = 5;
 const MAX_CONFLICT_CLAUSES: usize = 4_096;
+const MAX_UNRESOLVED_NODES: usize = 1_024;
 
 /// Immutable search environment shared throughout the B&B tree.
 struct TreeEnv<'a> {
@@ -118,6 +119,7 @@ struct TreeState {
     global_unit_fixings: usize,
     last_global_prop_fixings: usize,
     open_nodes: BinaryHeap<SearchNode>,
+    unresolved_nodes: Vec<SearchNode>,
     next_node_id: u64,
     nodes_processed: u64,
     root_min_dual: f64,
@@ -192,6 +194,7 @@ impl TreeState {
             global_unit_fixings: 0,
             last_global_prop_fixings: 0,
             open_nodes: BinaryHeap::new(),
+            unresolved_nodes: Vec::new(),
             next_node_id: 1,
             nodes_processed: 1,
             root_min_dual: ready.root_min_dual,
@@ -282,7 +285,82 @@ impl TreeState {
         }
     }
 
+    pub(super) fn record_unresolved_node(&mut self, node: SearchNode) -> bool {
+        self.metrics.telemetry.search.numerical_errors += 1;
+        if self
+            .inc
+            .min_obj
+            .is_some_and(|bm| gap_closed(bm, node.dual_bound))
+        {
+            self.metrics.telemetry.search.nodes_pruned_bound += 1;
+            self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
+            return false;
+        }
+        self.unresolved_nodes.push(node);
+        if self.unresolved_nodes.len() >= MAX_UNRESOLVED_NODES {
+            self.incomplete = true;
+            self.stop_reason = SolveStatus::Unknown;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn fathom_unresolved_nodes(&mut self) {
+        if self.unresolved_nodes.is_empty() {
+            return;
+        }
+        let Some(best_min) = self.inc.min_obj else {
+            return;
+        };
+        let before = self.unresolved_nodes.len();
+        self.unresolved_nodes
+            .retain(|n| !gap_closed(best_min, n.dual_bound));
+        let fathomed = (before - self.unresolved_nodes.len()) as u64;
+        if fathomed > 0 {
+            self.metrics.telemetry.search.nodes_pruned_bound += fathomed;
+            self.metrics.telemetry.search.unresolved_nodes_fathomed += fathomed;
+        }
+    }
+
+    pub(super) fn try_accept_incumbent(
+        &mut self,
+        orig_problem: &MipProblem,
+        orig_vals: Vec<f64>,
+        node_id: NodeId,
+        budget: Budget,
+    ) -> bool {
+        let accepted =
+            self.inc
+                .try_accept(orig_problem, orig_vals, node_id, budget, &mut self.trace);
+        if accepted {
+            self.fathom_unresolved_nodes();
+        }
+        accepted
+    }
+
+    pub(super) fn current_dual_bound(&self, extra_node_dual: Option<f64>) -> f64 {
+        let mut min_db = extra_node_dual.unwrap_or(f64::INFINITY);
+        if let Some(ref p_node) = self.active_plunge {
+            min_db = min_db.min(p_node.dual_bound);
+        }
+        if let Some(top) = self.open_nodes.peek() {
+            min_db = min_db.min(top.dual_bound);
+        }
+        for u in &self.unresolved_nodes {
+            min_db = min_db.min(u.dual_bound);
+        }
+        if let Some(lost_db) = self.lost_node_min_dual {
+            min_db = min_db.min(lost_db);
+        }
+        if !min_db.is_finite() {
+            min_db = self.root_min_dual;
+        }
+        min_db
+    }
+
     fn finish(mut self) -> SearchOutput {
+        self.fathom_unresolved_nodes();
+        self.metrics.telemetry.search.unresolved_nodes_remaining = self.unresolved_nodes.len();
         self.metrics
             .telemetry
             .lp
@@ -293,13 +371,14 @@ impl TreeState {
                 .lp
                 .merge(&w.lp_solver.take_telemetry());
         }
-        self.lp.col_lb = self.root_lb;
-        self.lp.col_ub = self.root_ub;
+        self.lp.col_lb = std::mem::take(&mut self.root_lb);
+        self.lp.col_ub = std::mem::take(&mut self.root_ub);
 
         if !self.incomplete
             && !self.worker_failed
             && self.active_plunge.is_none()
             && self.open_nodes.is_empty()
+            && self.unresolved_nodes.is_empty()
         {
             if let Some(p) = self.inc.orig_obj {
                 self.metrics.finish(
@@ -321,27 +400,16 @@ impl TreeState {
                 )
             }
         } else {
-            let mut min_db = f64::INFINITY;
-            if let Some(ref p_node) = self.active_plunge {
-                min_db = min_db.min(p_node.dual_bound);
-            }
-            if let Some(top) = self.open_nodes.peek() {
-                min_db = min_db.min(top.dual_bound);
-            }
-            if let Some(lost_db) = self.lost_node_min_dual {
-                min_db = min_db.min(lost_db);
-            }
-            if !min_db.is_finite() {
-                min_db = self.root_min_dual;
-            }
+            let mut min_db = self.current_dual_bound(None);
             if let Some(best_min) = self.inc.min_obj {
                 min_db = min_db.min(best_min);
             }
-            let status = if self.worker_failed {
-                SolveStatus::Unknown
-            } else {
-                self.stop_reason
-            };
+            let status =
+                if self.worker_failed || (!self.incomplete && !self.unresolved_nodes.is_empty()) {
+                    SolveStatus::Unknown
+                } else {
+                    self.stop_reason
+                };
             let orig_db = self.lp.to_orig_obj(min_db);
             self.metrics.finish(
                 status,
@@ -811,5 +879,196 @@ mod tests {
             assert_eq!(out_a.nodes, out_b.nodes);
             assert_eq!(out_a.primal_bound, out_b.primal_bound);
         }
+    }
+
+    fn make_unresolved_test_tree() -> Option<(MipProblem, TreeState)> {
+        let prob = MipProblem::new(
+            "unresolved_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.5,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, 1.0, 1.0],
+            }],
+        );
+        let map = PresolveMap {
+            orig_num_vars: 3,
+            reduced_to_orig: vec![0, 1, 2],
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let cfg = SearchConfig {
+            time_limit_s: 5.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+        };
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &prob,
+            map: &map,
+            initial_conflicts: &[],
+        };
+        let root_env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+        };
+        let root_out = solve_root_with_restarts(&root_env, sp, Vec::new(), None);
+        assert!(
+            matches!(root_out, RootOutcome::Ready(_)),
+            "expected fractional root LP to hand off to B&B"
+        );
+        let RootOutcome::Ready(ready) = root_out else {
+            return None;
+        };
+        let (st, _, _, _) = TreeState::from_root(*ready, 1);
+        Some((prob, st))
+    }
+
+    fn dummy_unresolved_node(id: u64, dual_bound: f64) -> SearchNode {
+        SearchNode {
+            id: NodeId(id),
+            depth: 1,
+            dual_bound,
+            bound_changes: Vec::new(),
+            basis: None,
+            branched_var: None,
+            branch_dir: BranchDir::Down,
+            parent_lp_obj: dual_bound,
+            parent_frac: 0.5,
+        }
+    }
+
+    #[test]
+    fn unresolved_numerical_node_forces_unknown_and_preserves_dual_bound() {
+        let Some((prob, mut st)) = make_unresolved_test_tree() else {
+            return;
+        };
+        assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
+        assert!(!st.incomplete);
+        assert!(st.try_accept_incumbent(
+            &prob,
+            vec![1.0, 0.0, 0.0],
+            NodeId(2),
+            Budget::unbounded()
+        ));
+        assert_eq!(st.unresolved_nodes.len(), 1);
+        assert!((st.current_dual_bound(None) - (-2.5)).abs() < 1e-9);
+
+        let out = st.finish();
+        assert_eq!(out.status, SolveStatus::Unknown);
+        assert_eq!(out.primal_bound, Some(-1.0));
+        assert!(out.dual_bound.is_some_and(|db| (db - (-2.5)).abs() < 1e-6));
+        assert_eq!(out.telemetry.search.numerical_errors, 1);
+        assert_eq!(out.telemetry.search.unresolved_nodes_fathomed, 0);
+        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 1);
+    }
+
+    #[test]
+    fn unresolved_numerical_node_fathomed_by_later_incumbent_proves_optimal() {
+        let Some((prob, mut st)) = make_unresolved_test_tree() else {
+            return;
+        };
+        assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.0)));
+        assert!(st.try_accept_incumbent(
+            &prob,
+            vec![1.0, 0.0, 0.0],
+            NodeId(2),
+            Budget::unbounded()
+        ));
+        assert_eq!(st.unresolved_nodes.len(), 1);
+        assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 0);
+
+        assert!(st.try_accept_incumbent(
+            &prob,
+            vec![1.0, 1.0, 0.0],
+            NodeId(3),
+            Budget::unbounded()
+        ));
+        assert_eq!(st.unresolved_nodes.len(), 0);
+        assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 1);
+
+        let out = st.finish();
+        assert_eq!(out.status, SolveStatus::Optimal);
+        assert_eq!(out.primal_bound, Some(-2.0));
+        assert_eq!(out.dual_bound, Some(-2.0));
+        assert_eq!(out.telemetry.search.numerical_errors, 1);
+        assert_eq!(out.telemetry.search.unresolved_nodes_fathomed, 1);
+        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 0);
+    }
+
+    #[test]
+    fn unresolved_numerical_node_with_no_incumbent_never_proves_infeasible() {
+        let Some((_prob, mut st)) = make_unresolved_test_tree() else {
+            return;
+        };
+        assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
+        assert!(st.inc.orig_obj.is_none());
+        assert!(st.open_nodes.is_empty());
+
+        let out = st.finish();
+        assert_eq!(out.status, SolveStatus::Unknown);
+        assert!(out.primal_bound.is_none());
+        assert!(out.dual_bound.is_some_and(|db| (db - (-2.5)).abs() < 1e-6));
+        assert_eq!(out.telemetry.search.numerical_errors, 1);
+        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 1);
+    }
+
+    #[test]
+    fn unresolved_numerical_node_cap_stops_gracefully_with_unknown() {
+        let Some((_prob, mut st)) = make_unresolved_test_tree() else {
+            return;
+        };
+        for i in 1..MAX_UNRESOLVED_NODES {
+            assert!(!st.record_unresolved_node(dummy_unresolved_node(i as u64, -2.5)));
+        }
+        assert!(
+            st.record_unresolved_node(dummy_unresolved_node(MAX_UNRESOLVED_NODES as u64, -2.5))
+        );
+        assert!(st.incomplete);
+        assert_eq!(st.stop_reason, SolveStatus::Unknown);
+
+        let out = st.finish();
+        assert_eq!(out.status, SolveStatus::Unknown);
+        assert_eq!(
+            out.telemetry.search.unresolved_nodes_remaining,
+            MAX_UNRESOLVED_NODES
+        );
     }
 }

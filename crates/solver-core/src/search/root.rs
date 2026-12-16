@@ -19,6 +19,7 @@ use crate::search::types::{
     CutHook, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem, compute_var_locks,
     gap_closed, round_min_dual, to_min_obj,
 };
+use crate::search::worker::solve_root_lp_with_recovery;
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
 use crate::types::ExactLpDual;
@@ -251,17 +252,10 @@ fn solve_root_lp_phase(
     }
 
     let root_t0 = Timer::start();
-    let mut lean_solver = DualSimplexSolver::new(&lean_lp, true);
-    let root_lp_cfg = LpConfig {
-        max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 200_000) as u64,
-        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
-        seed: env.config.seed.wrapping_add(u64::from(restart_idx) * 1009),
-        ..LpConfig::default()
-    };
-    let mut root_sol = lean_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &root_lp_cfg);
-    st.metrics.lp_iters += root_sol.iters;
+    let seed = env.config.seed.wrapping_add(u64::from(restart_idx) * 1009);
+    let (lean_solver, mut root_sol) =
+        solve_root_lp_with_recovery(&lean_lp, env.budget, seed, &mut st.metrics);
     st.metrics.root_lp_s += root_t0.elapsed_s();
-    st.metrics.telemetry.lp.merge(&lean_solver.take_telemetry());
 
     match root_sol.status {
         LpStatus::Infeasible => return Err(finish_root_infeasible(st, restart_idx)),
@@ -274,7 +268,10 @@ fn solve_root_lp_phase(
             } else {
                 root_sol.safe_dual_bound.map(ExactLpDual::value)
             };
-            let status = if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+            let status = if root_sol.status == LpStatus::NumericalError {
+                st.metrics.telemetry.search.numerical_errors += 1;
+                SolveStatus::Unknown
+            } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
                 || root_sol.status == LpStatus::IterationLimit
             {
                 SolveStatus::IterationLimit

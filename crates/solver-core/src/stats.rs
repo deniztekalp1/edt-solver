@@ -147,6 +147,14 @@ pub struct SearchTelemetry {
     pub peak_open_nodes: usize,
     #[serde(default)]
     pub max_depth: usize,
+    #[serde(default)]
+    pub numerical_errors: u64,
+    #[serde(default)]
+    pub numerical_recoveries: u64,
+    #[serde(default)]
+    pub unresolved_nodes_fathomed: u64,
+    #[serde(default)]
+    pub unresolved_nodes_remaining: usize,
 }
 
 /// Per-heuristic effectiveness counters.

@@ -414,6 +414,31 @@ MUTATIONS: tuple[Mutation, ...] = (
             "Silently drops an unverified integer-feasible LP leaf instead of running unscaled repair."
         ),
     ),
+    Mutation(
+        id="M16_drop_unresolved_numerical_node",
+        category="numerical-recovery-soundness",
+        rel_path="crates/solver-core/src/search/mod.rs",
+        target=(
+            "        if !self.incomplete\n"
+            "            && !self.worker_failed\n"
+            "            && self.active_plunge.is_none()\n"
+            "            && self.open_nodes.is_empty()\n"
+            "            && self.unresolved_nodes.is_empty()\n"
+            "        {"
+        ),
+        replacement=(
+            "        if !self.incomplete\n"
+            "            && !self.worker_failed\n"
+            "            && self.active_plunge.is_none()\n"
+            "            && self.open_nodes.is_empty()\n"
+            "            && true\n"
+            "        {"
+        ),
+        description=(
+            "Ignores unfathomed unresolved numerical nodes in TreeState::finish, "
+            "allowing false Optimal or Infeasible verdicts."
+        ),
+    ),
 )
 
 FAILED_TEST_RE = re.compile(r"^test\s+(\S+)\s+\.\.\.\s+FAILED$", re.MULTILINE)

@@ -1,7 +1,7 @@
 //! Deterministic batch-parallel B&B execution and periodic parallel RINS polishing.
 
 use crate::budget::Budget;
-use crate::lp::{Basis, LpConfig, LpStatus};
+use crate::lp::{LpConfig, LpStatus};
 use crate::search::MAX_CONFLICT_CLAUSES;
 use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
 use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
@@ -12,24 +12,13 @@ use crate::search::submip::{SubMipReq, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::types::{BoundChange, BranchParentMeta, SearchNode, gap_closed, push_children};
 use crate::search::worker::{
-    BatchNodeOutcome, ParallelWorker, WorkerEvalEnv, WorkerNodeResult, eval_node_on_worker,
+    BatchNodeOutcome, OptimalNodeResult, ParallelWorker, WorkerEvalEnv, WorkerNodeResult,
+    eval_node_on_worker,
 };
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::Component;
 use std::sync::Arc;
-
-struct OptimalNodeResult {
-    iters: u64,
-    node_lp_min_obj: f64,
-    node_safe_min_dual: f64,
-    rc_infeasible: bool,
-    primal: Vec<f64>,
-    basis: Basis,
-    extra_changes: Vec<BoundChange>,
-    int_orig_sol: Option<Vec<f64>>,
-    leaf_unresolved: bool,
-}
 
 struct WorkerBatchItem {
     outcome: BatchNodeOutcome,
@@ -41,7 +30,8 @@ fn outcome_lp_iters(res: &WorkerNodeResult) -> u64 {
         WorkerNodeResult::FbbtInfeasible => 0,
         WorkerNodeResult::LpInfeasible { iters, .. }
         | WorkerNodeResult::Incomplete { iters }
-        | WorkerNodeResult::Optimal { iters, .. } => *iters,
+        | WorkerNodeResult::UnresolvedNumerical { iters } => *iters,
+        WorkerNodeResult::Optimal(opt) => opt.iters,
     }
 }
 
@@ -92,6 +82,8 @@ fn run_worker_bucket(
                     outcome: BatchNodeOutcome {
                         batch_idx: b_idx,
                         node,
+                        recovered: false,
+                        extra_lp_tel: None,
                         result: WorkerNodeResult::Incomplete { iters: 0 },
                     },
                     budget_throttled: true,
@@ -223,10 +215,7 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
 fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState) {
     if env.config.verbose && st.nodes_processed >= st.last_log_nodes + 500 {
         st.last_log_nodes = (st.nodes_processed / 500) * 500;
-        let cur_dual = st
-            .open_nodes
-            .peek()
-            .map_or(st.root_min_dual, |n2| n2.dual_bound);
+        let cur_dual = st.current_dual_bound(None);
         println!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
             st.nodes_processed,
@@ -300,12 +289,18 @@ fn merge_parallel_outcomes(
     for item in items {
         let outcome = item.outcome;
         let iters = outcome_lp_iters(&outcome.result);
+        if let Some(tel) = outcome.extra_lp_tel {
+            st.metrics.telemetry.lp.merge(&tel);
+        }
         if st.incomplete || global_infeas_triggered || item.budget_throttled {
             st.metrics.lp_iters += iters;
             st.open_nodes.push(outcome.node);
             continue;
         }
         st.nodes_processed += 1;
+        if outcome.recovered {
+            st.metrics.telemetry.search.numerical_recoveries += 1;
+        }
         let d = outcome.node.depth as usize;
         if d > st.metrics.telemetry.search.max_depth {
             st.metrics.telemetry.search.max_depth = d;
@@ -337,33 +332,12 @@ fn merge_parallel_outcomes(
                 st.open_nodes.push(outcome.node);
                 st.incomplete = true;
             }
-            WorkerNodeResult::Optimal {
-                iters,
-                node_lp_min_obj,
-                node_safe_min_dual,
-                primal,
-                basis,
-                extra_changes,
-                rc_infeasible,
-                int_orig_sol,
-                leaf_unresolved,
-            } => {
-                merge_optimal_outcome(
-                    env,
-                    st,
-                    &outcome.node,
-                    OptimalNodeResult {
-                        iters,
-                        node_lp_min_obj,
-                        node_safe_min_dual,
-                        rc_infeasible,
-                        primal,
-                        basis,
-                        extra_changes,
-                        int_orig_sol,
-                        leaf_unresolved,
-                    },
-                );
+            WorkerNodeResult::UnresolvedNumerical { iters } => {
+                st.metrics.lp_iters += iters;
+                st.record_unresolved_node(outcome.node);
+            }
+            WorkerNodeResult::Optimal(opt) => {
+                merge_optimal_outcome(env, st, &outcome.node, *opt);
             }
         }
     }
@@ -379,7 +353,10 @@ fn merge_parallel_outcomes(
         return true;
     }
     if st.incomplete {
-        if env.budget.lp_iter_limit().is_some() && !env.budget.is_time_exceeded() {
+        if st.stop_reason != SolveStatus::Unknown
+            && env.budget.lp_iter_limit().is_some()
+            && !env.budget.is_time_exceeded()
+        {
             st.stop_reason = SolveStatus::IterationLimit;
         }
         return true;
@@ -440,25 +417,14 @@ fn merge_optimal_outcome(
     }
     if res.leaf_unresolved {
         if let Some(orig_vals) = res.int_orig_sol.take() {
-            st.inc.try_accept(
-                env.orig_problem,
-                orig_vals,
-                node.id,
-                env.budget,
-                &mut st.trace,
-            );
+            st.try_accept_incumbent(env.orig_problem, orig_vals, node.id, env.budget);
         }
         mark_parallel_unresolved(env, st, res.node_safe_min_dual);
         return;
     }
     if let Some(orig_vals) = res.int_orig_sol.take() {
-        let accepted = st.inc.try_accept(
-            env.orig_problem,
-            orig_vals.clone(),
-            node.id,
-            env.budget,
-            &mut st.trace,
-        );
+        let accepted =
+            st.try_accept_incumbent(env.orig_problem, orig_vals.clone(), node.id, env.budget);
         if accepted || verify_original_solution(env.orig_problem, &orig_vals).is_some() {
             st.metrics.telemetry.search.nodes_integral += 1;
             return;
@@ -624,6 +590,7 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
                     .try_accept(env.orig_problem, sol, top_id, env.budget, &mut st.trace)
             },
         );
+        st.fathom_unresolved_nodes();
         st.metrics.telemetry.lp.merge(&sub_lp);
     }
 }
