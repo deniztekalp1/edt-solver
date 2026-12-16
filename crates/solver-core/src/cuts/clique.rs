@@ -6,6 +6,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use crate::cuts::Cut;
+use crate::cuts::manage::{TINY_ROW_CLIQUE_THRESHOLD, clique_cap_reached};
 use crate::cuts::pool::{
     CutContext, DenseAcc, collect_merged_row, emit_forced_zero_cuts, is_unfixed_bin01, lit_is_neg,
     lit_lp_val, lit_neg, lit_pos, lit_var,
@@ -480,17 +481,26 @@ fn emit_clique_cut(ctx: &CutContext<'_>, clique: &[usize], cut_acc: &mut DenseAc
 
 /// Separates violated binary clique inequalities `sum_{l in C} l <= 1` from `graph`.
 pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, out: &mut Vec<Cut>) {
-    if !graph.has_conflicts {
+    let active_cuts = ctx.lp.num_rows.saturating_sub(ctx.orig_num_rows);
+    if !graph.has_conflicts || clique_cap_reached(ctx.orig_num_rows, active_cuts) {
+        return;
+    }
+    let round_cap = if ctx.orig_num_rows <= TINY_ROW_CLIQUE_THRESHOLD {
+        let rem = ctx
+            .orig_num_rows
+            .saturating_mul(2)
+            .saturating_sub(active_cuts);
+        MAX_CLIQUE_CUTS_PER_ROUND
+            .min(ctx.orig_num_rows.max(24))
+            .min(rem)
+    } else {
+        MAX_CLIQUE_CUTS_PER_ROUND
+    };
+    if round_cap == 0 {
         return;
     }
     let mut cut_acc = DenseAcc::new(ctx.lp.num_cols);
-    let mut emitted = emit_forced_zero_cuts(
-        ctx,
-        &graph.forced_zero,
-        MAX_CLIQUE_CUTS_PER_ROUND,
-        &mut cut_acc,
-        out,
-    );
+    let mut emitted = emit_forced_zero_cuts(ctx, &graph.forced_zero, round_cap, &mut cut_acc, out);
 
     let mut seeds: Vec<(usize, f64, usize)> = (0..graph.num_lits)
         .filter_map(|lit| {
@@ -515,7 +525,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
     let (mut nbrs, mut seen) = (Vec::new(), BTreeSet::new());
 
     for (seed, seed_w, _) in seeds {
-        if emitted >= MAX_CLIQUE_CUTS_PER_ROUND {
+        if emitted >= round_cap {
             break;
         }
         stamp = stamp.wrapping_add(1);
