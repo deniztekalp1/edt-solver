@@ -1,0 +1,2226 @@
+#!/usr/bin/env python3
+"""Fast calibrated multi-fidelity evaluation funnel for `solver`.
+
+Implements a 4-stage decision funnel over Tier 2 (`benchmarks/manifests/tier2_benchmark240.txt`)
+using deterministic stratified ordering, fixed-work gating, paired bootstrap confidence intervals
+with sequential early rejection, and 3-seed ground-truth anchor confirmation.
+
+Subcommands:
+  stratify  Generate `benchmarks/studies/tier2_stratified_order.json` from Tier 2 empirical results.
+  stage0    Fast subsystem micro-gates (`--mode presolve|root|lp56`).
+  stage1    Noise-free deterministic fixed-work gate on `stage1_48` (dev-opt, ~60-90s).
+  stage2    Sequential timed 10s batches (24 -> 48 [-> 96]) with paired bootstrap 95% CI & early reject.
+  anchor    3-seed 30s ground-truth confirmation & cross-seed noise floor on `anchor_60`.
+  compare   Offline sequential replay evaluator for any two benchmark CSVs (e.g. Wave 3 vs Wave 4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import json
+import math
+import random
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bench  # noqa: E402
+import bench_lp  # noqa: E402
+
+DEV_OPT_BIN = bench.ROOT / "target" / "dev-opt" / "solver"
+RELEASE_BIN = bench.RUST_SOLVER_BIN
+TIER2_MANIFEST = bench.TIER_MANIFESTS[2]
+STRATIFIED_ORDER_PATH = bench.BENCH_DIR / "studies" / "tier2_stratified_order.json"
+DEFAULT_STRATIFY_SOURCE_CSV = (
+    bench.BENCH_DIR / "results" / "latest" / "tier2_wave10_vs_rivals_10s.csv"
+)
+DEFAULT_STAGE1_BASELINE_CSV = bench.BENCH_DIR / "results" / "latest" / "stage1_baseline.csv"
+
+STRATA_BUCKET_ORDER = (
+    "fast_solvable",
+    "rival_solvable",
+    "root_lp_stuck",
+    "hard_tree_has_feasible",
+    "hard_tree_missing_feasible",
+)
+
+STAGE0_PRESOLVE_FIELDS = [
+    "instance",
+    "status",
+    "wall_time_s",
+    "presolve_s",
+    "orig_rows",
+    "orig_cols",
+    "orig_nnz",
+    "presolved_rows",
+    "presolved_cols",
+    "presolved_nnz",
+    "watchdog_timeout",
+    "solu_ok",
+    "failed",
+    "errors",
+]
+
+STAGE0_ROOT_FIELDS = [
+    "instance",
+    "status",
+    "primal",
+    "dual",
+    "root_bound_before_cuts",
+    "root_bound_after_cuts",
+    "cuts_s",
+    "cuts_applied",
+    "lp_iters",
+    "presolve_s",
+    "root_lp_s",
+    "wall_time_s",
+    "check_ok",
+    "solchecker_ok",
+    "solu_ok",
+    "failed",
+    "errors",
+]
+
+STAGE0_LP56_FIELDS = [
+    "instance",
+    "solver_status",
+    "solver_obj",
+    "solver_iters",
+    "solver_time_s",
+    "solver_iters_per_s",
+    "highs_status",
+    "highs_obj",
+    "highs_iters",
+    "highs_time_s",
+    "highs_iters_per_s",
+    "obj_agree",
+    "obj_rel_diff",
+    "time_ratio_s_over_h",
+]
+
+ANCHOR_CSV_FIELDNAMES = ["seed"] + bench.CSV_FIELDNAMES
+
+
+def _git_common_repo_root() -> Path | None:
+    """Returns main repository root when running inside a git worktree."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=bench.ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common_git = Path(proc.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (bench.ROOT / common_git).resolve()
+            else:
+                common_git = common_git.resolve()
+            if common_git.name == ".git":
+                return common_git.parent
+    except Exception:
+        pass
+    return None
+
+
+def resolve_input_path(path: Path) -> Path:
+    """Resolves an existing input path locally or via git common repo root (worktree fallback)."""
+    if path.exists():
+        return path
+    if not path.is_absolute():
+        cand = bench.ROOT / path
+        if cand.exists():
+            return cand
+        common_root = _git_common_repo_root()
+        if common_root is not None:
+            fallback = common_root / path
+            if fallback.exists():
+                return fallback
+    else:
+        try:
+            rel = path.resolve().relative_to(bench.ROOT.resolve())
+        except ValueError:
+            rel = None
+        if rel is not None:
+            common_root = _git_common_repo_root()
+            if common_root is not None:
+                fallback = common_root / rel
+                if fallback.exists():
+                    return fallback
+    return path
+
+
+def resolve_mps_paths(instance_names: list[str], jobs: int = 4) -> dict[str, Path]:
+    """Resolves `.mps.gz` / `.mps` paths for Tier 2 instances using local or common cache."""
+    common_root = _git_common_repo_root()
+    common_cache = (common_root / "benchmarks" / "cache" / "instances") if common_root else None
+
+    found: dict[str, Path] = {}
+    missing: list[str] = []
+    for name in instance_names:
+        hit: Path | None = None
+        for base_dir in (bench.CACHE_DIR, common_cache):
+            if base_dir is None:
+                continue
+            for ext in (".mps.gz", ".mps"):
+                cand = base_dir / f"{name}{ext}"
+                if cand.exists() and cand.stat().st_size > 0:
+                    hit = cand
+                    break
+            if hit is not None:
+                break
+        if hit is not None:
+            found[name] = hit
+        else:
+            missing.append(name)
+
+    if missing:
+        tier2_paths = bench.fetch_tier(2, jobs=max(2, jobs))
+        by_name = {bench.instance_name(p): p for p in tier2_paths}
+        for name in missing:
+            if name in by_name:
+                found[name] = by_name[name]
+    return found
+
+
+def extract_family_prefix(name: str) -> str:
+    """Extracts a rough problem family prefix from a MIPLIB instance name.
+
+    Strips trailing digits/separators so same-family instances (e.g. `neos-*`,
+    `supportcase*`, `dano3_3`/`dano3_5`, `bab2`/`bab6`, `csched007`/`csched008`)
+    map to the same prefix key.
+    """
+    low = name.strip().lower()
+    m = re.match(r"^([a-z]+)", low)
+    if m and len(m.group(1)) >= 2:
+        return m.group(1)
+    prefix = re.split(r"[-_]", low)[0]
+    stripped = re.sub(r"\d+$", "", prefix)
+    return stripped if stripped else prefix
+
+
+def _is_failed(r: bench.RunResult) -> bool:
+    return (not r.check_ok) or (r.solchecker_ok is False) or (not r.solu_ok) or bool(r.errors)
+
+
+def _is_verified_solved(r: bench.RunResult) -> bool:
+    return (not _is_failed(r)) and r.status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED")
+
+
+def _has_feasible_or_infeasible_proof(r: bench.RunResult) -> bool:
+    if _is_failed(r):
+        return False
+    return (r.primal is not None) or (r.status == "INFEASIBLE")
+
+
+def load_solver_results_csv(path: Path, solver_name: str = "solver") -> dict[str, bench.RunResult]:
+    """Loads per-instance `RunResult` rows for a given solver from a benchmark CSV."""
+    resolved = resolve_input_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(f"CSV file not found: {path}")
+    out: dict[str, bench.RunResult] = {}
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            inst = (row.get("instance") or "").strip()
+            sname = (row.get("solver") or "solver").strip()
+            if not inst:
+                continue
+            if solver_name and sname != solver_name:
+                continue
+            if "solver" not in row or not row["solver"]:
+                row["solver"] = solver_name or "solver"
+            out[inst] = bench.csv_row_to_result(row)
+    return out
+
+
+def load_all_solvers_csv(path: Path) -> dict[str, dict[str, bench.RunResult]]:
+    """Loads `{instance: {solver: RunResult}}` from a benchmark CSV."""
+    resolved = resolve_input_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(f"CSV file not found: {path}")
+    out: dict[str, dict[str, bench.RunResult]] = {}
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            inst = (row.get("instance") or "").strip()
+            sname = (row.get("solver") or "").strip()
+            if not inst or not sname:
+                continue
+            out.setdefault(inst, {})[sname] = bench.csv_row_to_result(row)
+    return out
+
+
+# =============================================================================
+# 1. Deterministic Stratified Permutation & Sub-Panels (`gate.py stratify`)
+# =============================================================================
+
+
+def build_stratified_order(
+    instance_names: list[str],
+    results_by_inst: dict[str, dict[str, bench.RunResult]],
+    *,
+    source_manifest: str = "benchmarks/manifests/tier2_benchmark240.txt",
+    source_csv: str = "benchmarks/results/latest/tier2_wave10_vs_rivals_10s.csv",
+) -> dict:
+    """Classifies Tier 2 instances into 4 mutually exclusive empirical strata and builds
+    a deterministic proportional-quota permutation with maximal family spread.
+
+    Strata:
+      1. `fast_solvable`: verified solved by `solver` at 10s.
+      2. `rival_solvable`: not solved by `solver`, verified solved by `highs` or `scip` at 10s.
+      3. `root_lp_stuck`: remaining instances where `solver` stayed at `nodes <= 1` and `TIME_LIMIT`.
+      4. `hard_tree`: remaining instances (sub-bucketed into `has_feasible` vs `missing_feasible`).
+    """
+    unique_names = sorted(dict.fromkeys(instance_names))
+    buckets: dict[str, list[str]] = {b: [] for b in STRATA_BUCKET_ORDER}
+    meta: dict[str, dict[str, str | None]] = {}
+    lp_stuck_all: list[str] = []
+
+    for name in unique_names:
+        per_solver = results_by_inst.get(name, {})
+        s = per_solver.get("solver")
+        h = per_solver.get("highs")
+        sc = per_solver.get("scip")
+
+        fam = extract_family_prefix(name)
+        s_nodes = s.nodes if (s is not None and s.nodes is not None) else 0
+        s_root_stuck = (s is not None) and (s_nodes <= 1) and (s.status == "TIME_LIMIT")
+        if s_root_stuck:
+            lp_stuck_all.append(name)
+
+        if s is not None and _is_verified_solved(s):
+            bucket = "fast_solvable"
+            stratum = "fast_solvable"
+            sub_stratum: str | None = None
+        elif (h is not None and _is_verified_solved(h)) or (
+            sc is not None and _is_verified_solved(sc)
+        ):
+            bucket = "rival_solvable"
+            stratum = "rival_solvable"
+            sub_stratum = None
+        elif s_root_stuck:
+            bucket = "root_lp_stuck"
+            stratum = "root_lp_stuck"
+            sub_stratum = None
+        else:
+            has_feas = (s is not None) and _has_feasible_or_infeasible_proof(s)
+            bucket = "hard_tree_has_feasible" if has_feas else "hard_tree_missing_feasible"
+            stratum = "hard_tree"
+            sub_stratum = "has_feasible" if has_feas else "missing_feasible"
+
+        buckets[bucket].append(name)
+        meta[name] = {
+            "stratum": stratum,
+            "sub_stratum": sub_stratum,
+            "family": fam,
+        }
+
+    total_n = len(unique_names)
+    fam_total = Counter(str(meta[n]["family"]) for n in unique_names)
+    bucket_sizes = {b: len(buckets[b]) for b in STRATA_BUCKET_ORDER}
+    remaining = {b: list(buckets[b]) for b in STRATA_BUCKET_ORDER}
+    emitted_bucket: Counter[str] = Counter()
+    emitted_fam: Counter[str] = Counter()
+    last_fam_pos: dict[str, int] = {}
+
+    order: list[str] = []
+    for step in range(1, total_n + 1):
+        available = [b for b in STRATA_BUCKET_ORDER if remaining[b]]
+        chosen_bucket = max(
+            available,
+            key=lambda b: (
+                bucket_sizes[b] * step / total_n - emitted_bucket[b],
+                -STRATA_BUCKET_ORDER.index(b),
+            ),
+        )
+
+        def _inst_key(inst: str) -> tuple[float, int, str]:
+            fam = str(meta[inst]["family"])
+            # Proportional family surplus relative to current prefix progress (step / total_n).
+            # Negative = family is due; positive = ahead of proportional share.
+            surplus = emitted_fam[fam] - (step / total_n) * fam_total[fam]
+            last_pos = last_fam_pos.get(fam, -10_000)
+            return (round(surplus, 6), last_pos, inst)
+
+        pick = min(remaining[chosen_bucket], key=_inst_key)
+        remaining[chosen_bucket].remove(pick)
+        order.append(pick)
+        emitted_bucket[chosen_bucket] += 1
+        pfam = str(meta[pick]["family"])
+        emitted_fam[pfam] += 1
+        last_fam_pos[pfam] = len(order) - 1
+
+    stage1_48 = order[: min(48, len(order))]
+
+    # Anchor-60: up to 15 fast_solvable + up to 20 rival_solvable + remaining up to 60 from
+    # stratified root_lp_stuck / hard_tree (preserving primal-hard + dual-hard balance & family spread).
+    anchor_fast = [x for x in order if meta[x]["stratum"] == "fast_solvable"][:15]
+    anchor_rival = [x for x in order if meta[x]["stratum"] == "rival_solvable"][:20]
+    anchor_target = min(60, len(order))
+    rem_needed = max(0, anchor_target - len(anchor_fast) - len(anchor_rival))
+    anchor_hard = [
+        x for x in order if meta[x]["stratum"] in ("root_lp_stuck", "hard_tree")
+    ][:rem_needed]
+    anchor_set = set(anchor_fast + anchor_rival + anchor_hard)
+    # Keep deterministic stratified order for anchor_60 as well.
+    anchor_60 = [x for x in order if x in anchor_set]
+
+    def _summarize_prefix(items: list[str]) -> dict:
+        sc = Counter(str(meta[x]["stratum"]) for x in items)
+        subc = Counter(
+            str(meta[x]["sub_stratum"]) for x in items if meta[x]["stratum"] == "hard_tree"
+        )
+        return {
+            "n": len(items),
+            "fast_solvable": sc.get("fast_solvable", 0),
+            "rival_solvable": sc.get("rival_solvable", 0),
+            "root_lp_stuck": sc.get("root_lp_stuck", 0),
+            "hard_tree": sc.get("hard_tree", 0),
+            "hard_tree_has_feasible": subc.get("has_feasible", 0),
+            "hard_tree_missing_feasible": subc.get("missing_feasible", 0),
+            "unique_families": len({str(meta[x]["family"]) for x in items}),
+        }
+
+    prefix_summary = {}
+    for k in (24, 48, 96, 240):
+        if k <= len(order):
+            prefix_summary[str(k)] = _summarize_prefix(order[:k])
+    if str(len(order)) not in prefix_summary:
+        prefix_summary[str(len(order))] = _summarize_prefix(order)
+
+    return {
+        "schema_version": 1,
+        "source_manifest": source_manifest,
+        "source_csv": source_csv,
+        "total_instances": total_n,
+        "strata_counts": {
+            "fast_solvable": bucket_sizes["fast_solvable"],
+            "rival_solvable": bucket_sizes["rival_solvable"],
+            "root_lp_stuck": bucket_sizes["root_lp_stuck"],
+            "hard_tree": bucket_sizes["hard_tree_has_feasible"]
+            + bucket_sizes["hard_tree_missing_feasible"],
+            "hard_tree_has_feasible": bucket_sizes["hard_tree_has_feasible"],
+            "hard_tree_missing_feasible": bucket_sizes["hard_tree_missing_feasible"],
+            "lp_stuck_total": len(lp_stuck_all),
+        },
+        "prefix_summary": prefix_summary,
+        "anchor_summary": _summarize_prefix(anchor_60),
+        "order_240": order,
+        "stage1_48": stage1_48,
+        "anchor_60": anchor_60,
+        "lp_stuck_56": sorted(lp_stuck_all),
+        "instance_metadata": meta,
+    }
+
+
+def load_stratified_order(path: Path = STRATIFIED_ORDER_PATH) -> dict:
+    resolved = resolve_input_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(
+            f"Stratified order file missing at {path}; run `python3 benchmarks/gate.py stratify` first."
+        )
+    return json.loads(resolved.read_text(encoding="utf-8"))
+
+
+# =============================================================================
+# 2. Paired Bootstrap & Statistical Verdict Logic (Pure & Unit-Testable)
+# =============================================================================
+
+
+def paired_bootstrap_ci(
+    deltas: list[float],
+    *,
+    stat: str = "mean",
+    n_boot: int = 2000,
+    seed: int = 2026,
+    alpha: float = 0.05,
+) -> dict[str, float | int | None]:
+    """Computes deterministic paired bootstrap percentile confidence interval.
+
+    `stat`: `"mean"` or `"sum"`.
+    """
+    n = len(deltas)
+    if n == 0:
+        return {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
+
+    point = (sum(deltas) / n) if stat == "mean" else sum(deltas)
+    if n == 1:
+        return {"n": 1, "point": point, "ci_lo": point, "ci_hi": point}
+
+    rng = random.Random(seed)
+    samples: list[float] = []
+    if stat == "mean":
+        inv_n = 1.0 / n
+        for _ in range(n_boot):
+            acc = 0.0
+            for _j in range(n):
+                acc += deltas[rng.randrange(n)]
+            samples.append(acc * inv_n)
+    else:
+        for _ in range(n_boot):
+            acc = 0.0
+            for _j in range(n):
+                acc += deltas[rng.randrange(n)]
+            samples.append(acc)
+
+    samples.sort()
+    lo_idx = max(0, min(n_boot - 1, int(math.floor((alpha / 2.0) * n_boot))))
+    hi_idx = max(0, min(n_boot - 1, int(math.ceil((1.0 - alpha / 2.0) * n_boot)) - 1))
+    return {
+        "n": n,
+        "point": point,
+        "ci_lo": samples[lo_idx],
+        "ci_hi": samples[hi_idx],
+    }
+
+
+def _effective_gap(r: bench.RunResult) -> float | None:
+    if _is_verified_solved(r):
+        return 0.0
+    if r.gap_pct is not None and math.isfinite(r.gap_pct):
+        return float(r.gap_pct)
+    return None
+
+
+def evaluate_stage1_verdict(
+    baseline_map: dict[str, bench.RunResult],
+    candidate_map: dict[str, bench.RunResult],
+    instances: list[str] | None = None,
+) -> dict:
+    """Computes exact paired Stage 1 metrics and emits `PASS` or `REJECT`."""
+    if instances is None:
+        paired_names = sorted(set(baseline_map.keys()) & set(candidate_map.keys()))
+        cand_only = sorted(candidate_map.keys())
+    else:
+        paired_names = [x for x in instances if x in baseline_map and x in candidate_map]
+        cand_only = [x for x in instances if x in candidate_map]
+
+    cand_failures = sum(1 for x in cand_only if _is_failed(candidate_map[x]))
+    base_failures = sum(1 for x in paired_names if _is_failed(baseline_map[x]))
+
+    base_solved = sum(1 for x in paired_names if _is_verified_solved(baseline_map[x]))
+    cand_solved = sum(1 for x in paired_names if _is_verified_solved(candidate_map[x]))
+    solved_delta = cand_solved - base_solved
+
+    base_feas = sum(
+        1 for x in paired_names if _has_feasible_or_infeasible_proof(baseline_map[x])
+    )
+    cand_feas = sum(
+        1 for x in paired_names if _has_feasible_or_infeasible_proof(candidate_map[x])
+    )
+    feasible_delta = cand_feas - base_feas
+
+    common_gap_deltas: list[float] = []
+    pre_base_sum = 0.0
+    pre_cand_sum = 0.0
+    nodes_base: list[float] = []
+    nodes_cand: list[float] = []
+    improved_count = 0
+    regressed_count = 0
+
+    for x in paired_names:
+        b = baseline_map[x]
+        c = candidate_map[x]
+        b_sol = _is_verified_solved(b)
+        c_sol = _is_verified_solved(c)
+
+        if (
+            (not b_sol)
+            and (not c_sol)
+            and b.gap_pct is not None
+            and c.gap_pct is not None
+            and math.isfinite(b.gap_pct)
+            and math.isfinite(c.gap_pct)
+        ):
+            common_gap_deltas.append(float(c.gap_pct) - float(b.gap_pct))
+
+        if b.presolve_s is not None and c.presolve_s is not None:
+            pre_base_sum += max(0.0, float(b.presolve_s))
+            pre_cand_sum += max(0.0, float(c.presolve_s))
+
+        if b.nodes is not None and c.nodes is not None:
+            nodes_base.append(float(max(0, b.nodes)))
+            nodes_cand.append(float(max(0, c.nodes)))
+
+        # Per-instance >1pp gap / feasibility / solved win/loss classification
+        b_feas = _has_feasible_or_infeasible_proof(b)
+        c_feas = _has_feasible_or_infeasible_proof(c)
+        if (c_sol and not b_sol) or (c_feas and not b_feas):
+            improved_count += 1
+        elif (b_sol and not c_sol) or (b_feas and not c_feas):
+            regressed_count += 1
+        else:
+            bg = _effective_gap(b)
+            cg = _effective_gap(c)
+            if bg is not None and cg is not None:
+                diff = cg - bg
+                if diff < -1.0:
+                    improved_count += 1
+                elif diff > 1.0:
+                    regressed_count += 1
+
+    common_gap_delta_pp = (
+        (sum(common_gap_deltas) / len(common_gap_deltas)) if common_gap_deltas else None
+    )
+    median_gap_delta_pp = statistics.median(common_gap_deltas) if common_gap_deltas else None
+    presolve_ratio = (pre_cand_sum / pre_base_sum) if pre_base_sum > 1e-6 else 1.0
+
+    sgm_nodes_b = bench.shifted_geom_mean(nodes_base, shift=100.0) if nodes_base else 0.0
+    sgm_nodes_c = bench.shifted_geom_mean(nodes_cand, shift=100.0) if nodes_cand else 0.0
+    nodes_sgm_ratio = (
+        ((sgm_nodes_c + 100.0) / (sgm_nodes_b + 100.0)) if nodes_base else 1.0
+    )
+
+    reasons: list[str] = []
+    if cand_failures > 0:
+        reasons.append(f"candidate_failures={cand_failures}")
+    if feasible_delta <= -2:
+        reasons.append(f"feasible_delta={feasible_delta:+d} (<= -2)")
+    if solved_delta <= -2:
+        reasons.append(f"solved_delta={solved_delta:+d} (<= -2)")
+    if presolve_ratio > 1.15:
+        reasons.append(f"presolve_ratio={presolve_ratio:.3f}x (> 1.15x)")
+    if (
+        common_gap_delta_pp is not None
+        and common_gap_delta_pp > 1.0
+        and regressed_count > improved_count
+    ):
+        reasons.append(
+            f"common_gap_delta={common_gap_delta_pp:+.2f}pp (> +1.0pp) "
+            f"with regressed={regressed_count} > improved={improved_count}"
+        )
+
+    verdict = "REJECT" if reasons else "PASS"
+    return {
+        "verdict": verdict,
+        "reasons": reasons,
+        "paired_n": len(paired_names),
+        "candidate_failures": cand_failures,
+        "baseline_failures": base_failures,
+        "baseline_solved": base_solved,
+        "candidate_solved": cand_solved,
+        "solved_delta": solved_delta,
+        "baseline_feasible": base_feas,
+        "candidate_feasible": cand_feas,
+        "feasible_delta": feasible_delta,
+        "common_gap_n": len(common_gap_deltas),
+        "common_gap_delta_pp": common_gap_delta_pp,
+        "median_gap_delta_pp": median_gap_delta_pp,
+        "presolve_base_s": pre_base_sum,
+        "presolve_cand_s": pre_cand_sum,
+        "presolve_ratio": presolve_ratio,
+        "nodes_sgm_base": sgm_nodes_b,
+        "nodes_sgm_cand": sgm_nodes_c,
+        "nodes_sgm_ratio": nodes_sgm_ratio,
+        "improved_count": improved_count,
+        "regressed_count": regressed_count,
+    }
+
+
+def evaluate_stage2_batch(
+    baseline_map: dict[str, bench.RunResult],
+    candidate_map: dict[str, bench.RunResult],
+    instances: list[str],
+    *,
+    time_limit: float = 10.0,
+    is_final_batch: bool = False,
+    allow_accept: bool = False,
+    n_boot: int = 2000,
+    boot_seed: int = 2026,
+) -> dict:
+    """Computes paired Stage 2 metrics + bootstrap 95% CIs on a prefix batch and returns verdict.
+
+    Possible verdicts:
+      - `EARLY_REJECT`: strict regression or failure detected (stop immediately!).
+      - `ACCEPT`: `allow_accept=True`, zero failures, non-regression guards satisfied, clear net win.
+      - `CONTINUE`: not final batch and not early-rejected (run next batch).
+      - `REJECT_NEUTRAL`: final batch with zero failures and no clear win above noise.
+    """
+    paired = [x for x in instances if x in baseline_map and x in candidate_map]
+    cand_present = [x for x in instances if x in candidate_map]
+
+    cand_failures = sum(1 for x in cand_present if _is_failed(candidate_map[x]))
+    base_failures = sum(1 for x in paired if _is_failed(baseline_map[x]))
+
+    pdi_deltas: list[float] = []
+    gap_deltas: list[float] = []
+    feas_deltas: list[float] = []
+    solved_deltas: list[float] = []
+    presolve_deltas: list[float] = []
+    base_times: list[float] = []
+    cand_times: list[float] = []
+    pre_base_sum = 0.0
+    pre_cand_sum = 0.0
+
+    for x in paired:
+        b = baseline_map[x]
+        c = candidate_map[x]
+        b_sol = _is_verified_solved(b)
+        c_sol = _is_verified_solved(c)
+        b_feas = _has_feasible_or_infeasible_proof(b)
+        c_feas = _has_feasible_or_infeasible_proof(c)
+
+        solved_deltas.append(float(int(c_sol) - int(b_sol)))
+        feas_deltas.append(float(int(c_feas) - int(b_feas)))
+
+        base_times.append(min(b.wall_time_s, time_limit) if b_sol else time_limit)
+        cand_times.append(min(c.wall_time_s, time_limit) if c_sol else time_limit)
+
+        if b.primal_dual_integral is not None and c.primal_dual_integral is not None:
+            pdi_deltas.append(float(c.primal_dual_integral) - float(b.primal_dual_integral))
+
+        if (
+            (not b_sol)
+            and (not c_sol)
+            and b.gap_pct is not None
+            and c.gap_pct is not None
+            and math.isfinite(b.gap_pct)
+            and math.isfinite(c.gap_pct)
+        ):
+            gap_deltas.append(float(c.gap_pct) - float(b.gap_pct))
+
+        if b.presolve_s is not None and c.presolve_s is not None:
+            pb = max(0.0, float(b.presolve_s))
+            pc = max(0.0, float(c.presolve_s))
+            pre_base_sum += pb
+            pre_cand_sum += pc
+            presolve_deltas.append(pc - pb)
+
+    ci_pdi = paired_bootstrap_ci(pdi_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 1)
+    ci_gap = paired_bootstrap_ci(gap_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 2)
+    ci_feas = paired_bootstrap_ci(feas_deltas, stat="sum", n_boot=n_boot, seed=boot_seed + 3)
+    ci_solved = paired_bootstrap_ci(solved_deltas, stat="sum", n_boot=n_boot, seed=boot_seed + 4)
+    ci_pre = paired_bootstrap_ci(presolve_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 5)
+
+    delta_solved = int(round(sum(solved_deltas)))
+    delta_feasible = int(round(sum(feas_deltas)))
+    base_solved = sum(1 for x in paired if _is_verified_solved(baseline_map[x]))
+    cand_solved = sum(1 for x in paired if _is_verified_solved(candidate_map[x]))
+    base_feasible = sum(
+        1 for x in paired if _has_feasible_or_infeasible_proof(baseline_map[x])
+    )
+    cand_feasible = sum(
+        1 for x in paired if _has_feasible_or_infeasible_proof(candidate_map[x])
+    )
+
+    sgm_base = bench.shifted_geom_mean(base_times, shift=10.0) if base_times else 0.0
+    sgm_cand = bench.shifted_geom_mean(cand_times, shift=10.0) if cand_times else 0.0
+    sgm_ratio = ((sgm_cand + 10.0) / (sgm_base + 10.0)) if base_times else 1.0
+    presolve_ratio = (pre_cand_sum / pre_base_sum) if pre_base_sum > 0.1 else 1.0
+
+    # --- Early-rejection checks (applied at EVERY batch starting at Batch 1 = 24) ---
+    reject_reasons: list[str] = []
+    if cand_failures > 0:
+        reject_reasons.append(f"candidate_failures={cand_failures}")
+    if delta_feasible <= -2:
+        reject_reasons.append(f"delta_feasible={delta_feasible:+d} (<= -2)")
+    if delta_solved <= -2:
+        reject_reasons.append(f"delta_solved={delta_solved:+d} (<= -2)")
+    if ci_pdi["ci_lo"] is not None and float(ci_pdi["ci_lo"]) > 0.0:
+        reject_reasons.append(
+            f"delta_pdi 95% CI strictly worse: [{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
+        )
+    if ci_gap["ci_lo"] is not None and float(ci_gap["ci_lo"]) > 0.0:
+        reject_reasons.append(
+            f"delta_gap_pp 95% CI strictly worse: [{ci_gap['ci_lo']:+.2f}, {ci_gap['ci_hi']:+.2f}]"
+        )
+    if presolve_ratio > 1.20:
+        reject_reasons.append(
+            f"presolve_s regressed {(presolve_ratio - 1.0) * 100.0:+.1f}% "
+            f"({pre_base_sum:.2f}s -> {pre_cand_sum:.2f}s, > 20%)"
+        )
+
+    accept_wins: list[str] = []
+    if reject_reasons:
+        verdict = "EARLY_REJECT"
+        reasons = reject_reasons
+    elif allow_accept:
+        # Check non-regression guards + clear net win on at least one primary metric
+        pdi_pt = float(ci_pdi["point"]) if ci_pdi["point"] is not None else 0.0
+        gap_pt = float(ci_gap["point"]) if ci_gap["point"] is not None else 0.0
+        no_contradiction = (
+            delta_feasible >= 0
+            and delta_solved >= 0
+            and presolve_ratio <= 1.20
+            and pdi_pt <= 0.05
+            and gap_pt <= 1.0
+            and sgm_ratio <= 1.02
+        )
+        if no_contradiction:
+            if ci_pdi["ci_hi"] is not None and float(ci_pdi["ci_hi"]) < 0.0:
+                accept_wins.append(
+                    f"delta_pdi 95% CI strictly better: [{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
+                )
+            if ci_gap["ci_hi"] is not None and float(ci_gap["ci_hi"]) < 0.0:
+                accept_wins.append(
+                    f"delta_gap_pp 95% CI strictly better: [{ci_gap['ci_lo']:+.2f}, {ci_gap['ci_hi']:+.2f}]"
+                )
+            if delta_solved >= 1 and (pdi_pt <= 0.0 or sgm_ratio <= 0.995):
+                accept_wins.append(f"delta_solved={delta_solved:+d} with non-worse PDI/SGM")
+            if delta_feasible >= 2 and pdi_pt <= 0.0:
+                accept_wins.append(f"delta_feasible={delta_feasible:+d} with improved PDI ({pdi_pt:+.4f})")
+            if sgm_ratio <= 0.98:
+                accept_wins.append(f"sgm_time speedup {(1.0 - sgm_ratio) * 100.0:.2f}%")
+
+        if accept_wins:
+            verdict = "ACCEPT"
+            reasons = accept_wins
+        elif is_final_batch:
+            verdict = "REJECT_NEUTRAL"
+            reasons = ["no clear net win above bootstrap noise (do not merge free LOC)"]
+        else:
+            verdict = "CONTINUE"
+            reasons = ["no clear win yet; continuing to next batch"]
+    else:
+        if is_final_batch:
+            verdict = "REJECT_NEUTRAL"
+            reasons = ["batch too small to accept without confirmation"]
+        else:
+            verdict = "CONTINUE"
+            reasons = ["passed early-rejection screen; proceeding to confirmation batch"]
+
+    return {
+        "n_requested": len(instances),
+        "n_paired": len(paired),
+        "verdict": verdict,
+        "reasons": reasons,
+        "candidate_failures": cand_failures,
+        "baseline_failures": base_failures,
+        "baseline_solved": base_solved,
+        "candidate_solved": cand_solved,
+        "delta_solved": delta_solved,
+        "baseline_feasible": base_feasible,
+        "candidate_feasible": cand_feasible,
+        "delta_feasible": delta_feasible,
+        "ci_pdi": ci_pdi,
+        "ci_gap_pp": ci_gap,
+        "ci_feasible": ci_feas,
+        "ci_solved": ci_solved,
+        "ci_presolve_s": ci_pre,
+        "presolve_base_s": pre_base_sum,
+        "presolve_cand_s": pre_cand_sum,
+        "presolve_ratio": presolve_ratio,
+        "sgm_time_base_s": sgm_base,
+        "sgm_time_cand_s": sgm_cand,
+        "sgm_time_ratio": sgm_ratio,
+    }
+
+
+def replay_sequential_batches(
+    baseline_map: dict[str, bench.RunResult],
+    candidate_map: dict[str, bench.RunResult],
+    order: list[str],
+    *,
+    batch_sizes: tuple[int, ...] = (24, 48, 96, 240),
+    time_limit: float = 10.0,
+    n_boot: int = 2000,
+    boot_seed: int = 2026,
+) -> dict:
+    """Replays the Stage 2 sequential decision funnel across `batch_sizes` on existing CSVs."""
+    effective_batches = [b for b in batch_sizes if b <= len(order)]
+    if not effective_batches or effective_batches[-1] < len(order):
+        if len(order) not in effective_batches:
+            effective_batches.append(len(order))
+
+    batch_reports: list[dict] = []
+    decision_batch: int | None = None
+    final_verdict: str | None = None
+    final_reasons: list[str] = []
+
+    for idx, bsize in enumerate(effective_batches):
+        is_final = idx == len(effective_batches) - 1
+        # Batch 1 (first batch, e.g. n=24) is early-rejection only unless it is the only batch.
+        allow_accept = (idx >= 1) or (len(effective_batches) == 1)
+        rep = evaluate_stage2_batch(
+            baseline_map,
+            candidate_map,
+            order[:bsize],
+            time_limit=time_limit,
+            is_final_batch=is_final,
+            allow_accept=allow_accept,
+            n_boot=n_boot,
+            boot_seed=boot_seed,
+        )
+        rep["batch_index"] = idx + 1
+        rep["batch_size"] = bsize
+        batch_reports.append(rep)
+
+        if decision_batch is None and rep["verdict"] in ("EARLY_REJECT", "ACCEPT", "REJECT_NEUTRAL"):
+            decision_batch = bsize
+            final_verdict = rep["verdict"]
+            final_reasons = list(rep["reasons"])
+
+    if final_verdict is None and batch_reports:
+        decision_batch = batch_reports[-1]["batch_size"]
+        final_verdict = batch_reports[-1]["verdict"]
+        final_reasons = list(batch_reports[-1]["reasons"])
+
+    return {
+        "decision_batch": decision_batch,
+        "verdict": final_verdict,
+        "reasons": final_reasons,
+        "batches": batch_reports,
+    }
+
+
+# =============================================================================
+# 3. Solver Execution Helpers
+# =============================================================================
+
+
+def _opt_from_dicts(*pairs: tuple[dict, str]):
+    for src, key in pairs:
+        if isinstance(src, dict) and src.get(key) is not None:
+            return src.get(key)
+    return None
+
+
+def _resolve_solchecker_bin() -> Path | None:
+    if bench.SOLCHECKER_BIN.exists():
+        return bench.SOLCHECKER_BIN
+    common_root = _git_common_repo_root()
+    if common_root is not None:
+        cand = common_root / "benchmarks" / "tools" / "bin" / "solchecker"
+        if cand.exists():
+            return cand
+    return None
+
+
+def _verify_solution_with_fallback(
+    mps: Path, sol_path: Path, solver_bin: Path
+) -> tuple[bool, bool | None, list[str]]:
+    sc = _resolve_solchecker_bin()
+    if sc is not None and not bench.SOLCHECKER_BIN.exists():
+        old = bench.SOLCHECKER_BIN
+        try:
+            bench.SOLCHECKER_BIN = sc
+            return bench.verify_solution_files(mps, sol_path, solver_bin=solver_bin)
+        finally:
+            bench.SOLCHECKER_BIN = old
+    return bench.verify_solution_files(mps, sol_path, solver_bin=solver_bin)
+
+
+def run_solver_eval(
+    mps: Path,
+    solver_bin: Path,
+    *,
+    time_limit: float,
+    seed: int,
+    solu_map: dict[str, bench.SoluEntry],
+    disable: str | None = None,
+    deterministic: bool = False,
+    node_limit: int | None = None,
+    lp_iteration_limit: int | None = None,
+    watchdog_s: float | None = None,
+) -> bench.RunResult:
+    """Runs `solver solve` on one MPS file and verifies its output via `solver check`,
+    MIPLIB `solchecker`, and `.solu`."""
+    inst = bench.instance_name(mps)
+    if not solver_bin.exists():
+        raise RuntimeError(f"Solver binary missing at {solver_bin}")
+
+    with tempfile.TemporaryDirectory(prefix="gate_solve_") as td:
+        wd = Path(td)
+        sol_path = wd / "solver.sol"
+        json_path = wd / "solver.json"
+        cmd = [
+            str(solver_bin),
+            "solve",
+            str(mps),
+            "--time-limit",
+            str(time_limit),
+            "--threads",
+            "1",
+            "--seed",
+            str(seed),
+            "--sol-out",
+            str(sol_path),
+            "--json-out",
+            str(json_path),
+            "--quiet",
+        ]
+        if disable:
+            cmd.extend(["--disable", disable])
+        if deterministic:
+            cmd.append("--deterministic")
+        if node_limit is not None:
+            cmd.extend(["--node-limit", str(node_limit)])
+        if lp_iteration_limit is not None:
+            cmd.extend(["--lp-iteration-limit", str(lp_iteration_limit)])
+
+        wdog = watchdog_s if watchdog_s is not None else max(time_limit + 30.0, 35.0)
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                cmd, cwd=wd, capture_output=True, text=True, check=False, timeout=wdog
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = time.perf_counter() - t0
+            return bench.RunResult(
+                instance=inst,
+                solver="solver",
+                status="TIMEOUT",
+                primal=None,
+                dual=None,
+                gap_pct=None,
+                nodes=None,
+                wall_time_s=elapsed,
+                check_ok=False,
+                solchecker_ok=None,
+                solu_ok=False,
+                errors=[f"process watchdog timeout after {wdog:.1f}s"],
+            )
+        elapsed = time.perf_counter() - t0
+
+        if not json_path.exists():
+            return bench.RunResult(
+                instance=inst,
+                solver="solver",
+                status="ERROR",
+                primal=None,
+                dual=None,
+                gap_pct=None,
+                nodes=None,
+                wall_time_s=elapsed,
+                check_ok=False,
+                solchecker_ok=None,
+                solu_ok=False,
+                errors=[f"exit={proc.returncode} stderr={proc.stderr.strip()[:300]}"],
+            )
+
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        phases = data.get("phases") or {}
+        tel = data.get("telemetry") or {}
+        mat = tel.get("matrix") or {}
+        lp_tel = tel.get("lp") or {}
+        search_tel = tel.get("search") or {}
+
+        status = data.get("status", "UNKNOWN")
+        primal = data.get("primal_bound")
+        dual = data.get("dual_bound")
+
+        errors: list[str] = []
+        check_ok = True
+        solchecker_ok: bool | None = None
+        has_sol = sol_path.exists() and sol_path.stat().st_size > 0
+        if has_sol:
+            check_ok, solchecker_ok, v_errs = _verify_solution_with_fallback(
+                mps, sol_path, solver_bin
+            )
+            errors.extend(v_errs)
+
+        solu_ok, s_errs = bench.check_solu_consistency(
+            status, primal, dual, solu_map.get(inst), has_sol=has_sol
+        )
+        errors.extend(s_errs)
+        if not solu_ok and status in ("ERROR", "UNKNOWN", "TIMEOUT"):
+            check_ok = False
+
+        gap_pct: float | None = None
+        if primal is not None and dual is not None:
+            denom = max(abs(primal), abs(dual), 1e-10)
+            gap_pct = abs(primal - dual) / denom * 100.0
+        elif status in ("OPTIMAL", "INFEASIBLE") and check_ok and solu_ok:
+            gap_pct = 0.0
+
+        return bench.RunResult(
+            instance=inst,
+            solver="solver",
+            status=status,
+            primal=primal,
+            dual=dual,
+            gap_pct=gap_pct,
+            nodes=data.get("nodes"),
+            wall_time_s=elapsed,
+            check_ok=check_ok,
+            solchecker_ok=solchecker_ok,
+            solu_ok=solu_ok,
+            errors=errors,
+            internal_time_s=(
+                float(data["wall_time_s"]) if data.get("wall_time_s") is not None else None
+            ),
+            lp_iters=data.get("lp_iters"),
+            cuts_applied=data.get("cuts_applied"),
+            parse_s=phases.get("parse_s"),
+            presolve_s=phases.get("presolve_s"),
+            root_lp_s=phases.get("root_lp_s"),
+            cuts_s=phases.get("cuts_s"),
+            heuristics_s=phases.get("heuristics_s"),
+            search_s=phases.get("search_s"),
+            primal_dual_integral=data.get("primal_dual_integral"),
+            root_lp_bound=_opt_from_dicts(
+                (tel, "root_lp_bound"),
+                (search_tel, "root_bound_before_cuts"),
+                (data, "root_lp_bound"),
+            ),
+            orig_rows=_opt_from_dicts((mat, "orig_rows"), (tel, "orig_rows"), (data, "orig_rows")),
+            orig_cols=_opt_from_dicts((mat, "orig_cols"), (tel, "orig_cols"), (data, "orig_cols")),
+            orig_nnz=_opt_from_dicts((mat, "orig_nnz"), (tel, "orig_nnz"), (data, "orig_nnz")),
+            presolved_rows=_opt_from_dicts(
+                (mat, "presolved_rows"), (tel, "presolved_rows"), (data, "presolved_rows")
+            ),
+            presolved_cols=_opt_from_dicts(
+                (mat, "presolved_cols"), (tel, "presolved_cols"), (data, "presolved_cols")
+            ),
+            presolved_nnz=_opt_from_dicts(
+                (mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")
+            ),
+            root_bound_after_cuts=_opt_from_dicts(
+                (search_tel, "root_bound_after_cuts"),
+                (tel, "root_bound_after_cuts"),
+                (data, "root_bound_after_cuts"),
+            ),
+            time_to_first_feasible_s=_opt_from_dicts(
+                (search_tel, "time_to_first_feasible_s"),
+                (tel, "time_to_first_feasible_s"),
+                (data, "time_to_first_feasible_s"),
+            ),
+            lp_refactorizations=_opt_from_dicts(
+                (lp_tel, "refactorizations"),
+                (tel, "lp_refactorizations"),
+                (data, "lp_refactorizations"),
+            ),
+            strong_branch_time_s=_opt_from_dicts(
+                (search_tel, "strong_branch_time_s"),
+                (tel, "strong_branch_time_s"),
+                (phases, "strong_branch_time_s"),
+                (data, "strong_branch_time_s"),
+            ),
+        )
+
+
+def _write_dict_csv_atomic(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+        f.flush()
+    tmp.replace(path)
+
+
+# =============================================================================
+# 4. Stage 0 Subcommand (`presolve`, `root`, `lp56`)
+# =============================================================================
+
+
+def _run_stage0_presolve_one(
+    mps: Path,
+    solver_bin: Path,
+    time_limit: float,
+    seed: int,
+    disable: str | None,
+    solu_map: dict[str, bench.SoluEntry],
+) -> dict:
+    inst = bench.instance_name(mps)
+    with tempfile.TemporaryDirectory(prefix="gate_pre_") as td:
+        wd = Path(td)
+        json_path = wd / "pre.json"
+        cmd = [
+            str(solver_bin),
+            "solve",
+            str(mps),
+            "--presolve-only",
+            "--time-limit",
+            str(time_limit),
+            "--threads",
+            "1",
+            "--seed",
+            str(seed),
+            "--json-out",
+            str(json_path),
+            "--quiet",
+        ]
+        if disable:
+            cmd.extend(["--disable", disable])
+
+        wdog = max(time_limit + 7.0, 12.0)
+        t0 = time.perf_counter()
+        try:
+            proc = subprocess.run(
+                cmd, cwd=wd, capture_output=True, text=True, check=False, timeout=wdog
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = time.perf_counter() - t0
+            return {
+                "instance": inst,
+                "status": "TIMEOUT",
+                "wall_time_s": elapsed,
+                "presolve_s": elapsed,
+                "orig_rows": None,
+                "orig_cols": None,
+                "orig_nnz": None,
+                "presolved_rows": None,
+                "presolved_cols": None,
+                "presolved_nnz": None,
+                "watchdog_timeout": True,
+                "solu_ok": False,
+                "failed": True,
+                "errors": f"watchdog timeout (>{wdog:.1f}s)",
+            }
+        elapsed = time.perf_counter() - t0
+
+        if not json_path.exists():
+            return {
+                "instance": inst,
+                "status": "ERROR",
+                "wall_time_s": elapsed,
+                "presolve_s": None,
+                "orig_rows": None,
+                "orig_cols": None,
+                "orig_nnz": None,
+                "presolved_rows": None,
+                "presolved_cols": None,
+                "presolved_nnz": None,
+                "watchdog_timeout": elapsed > 12.0,
+                "solu_ok": False,
+                "failed": True,
+                "errors": f"exit={proc.returncode} {proc.stderr.strip()[:250]}",
+            }
+
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        phases = data.get("phases") or {}
+        tel = data.get("telemetry") or {}
+        mat = tel.get("matrix") or {}
+
+        status = data.get("status", "UNKNOWN")
+        primal = data.get("primal_bound")
+        dual = data.get("dual_bound")
+        # In `--presolve-only` mode, non-terminal statuses (e.g. TIME_LIMIT / NODE_LIMIT / PRESOLVE_ONLY)
+        # are normal; only check `.solu` contradictions on terminal claims or invalid bounds.
+        solu_ok = True
+        errs: list[str] = []
+        if status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
+            solu_ok, s_errs = bench.check_solu_consistency(
+                status, primal, dual, solu_map.get(inst), has_sol=(primal is not None)
+            )
+            errs.extend(s_errs)
+        elif status in ("ERROR", "UNKNOWN", "TIMEOUT"):
+            solu_ok = False
+            errs.append(f"invalid status '{status}'")
+
+        wdog_hit = elapsed > 12.0
+        if wdog_hit:
+            errs.append(f"wall_time_s={elapsed:.2f}s > 12.0s")
+
+        return {
+            "instance": inst,
+            "status": status,
+            "wall_time_s": elapsed,
+            "presolve_s": phases.get("presolve_s", elapsed),
+            "orig_rows": _opt_from_dicts((mat, "orig_rows"), (tel, "orig_rows"), (data, "orig_rows")),
+            "orig_cols": _opt_from_dicts((mat, "orig_cols"), (tel, "orig_cols"), (data, "orig_cols")),
+            "orig_nnz": _opt_from_dicts((mat, "orig_nnz"), (tel, "orig_nnz"), (data, "orig_nnz")),
+            "presolved_rows": _opt_from_dicts(
+                (mat, "presolved_rows"), (tel, "presolved_rows"), (data, "presolved_rows")
+            ),
+            "presolved_cols": _opt_from_dicts(
+                (mat, "presolved_cols"), (tel, "presolved_cols"), (data, "presolved_cols")
+            ),
+            "presolved_nnz": _opt_from_dicts(
+                (mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")
+            ),
+            "watchdog_timeout": wdog_hit,
+            "solu_ok": solu_ok,
+            "failed": (not solu_ok) or wdog_hit or bool(errs),
+            "errors": "; ".join(errs),
+        }
+
+
+def run_stage0(args: argparse.Namespace) -> int:
+    order_data = load_stratified_order(args.order_json)
+    solver_bin = args.solver_bin
+    if not solver_bin.exists():
+        print(f"error: solver binary not found at {solver_bin}", file=sys.stderr)
+        return 2
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_path = (
+        args.out
+        if args.out is not None
+        else bench.BENCH_DIR / "results" / "latest" / f"stage0_{args.mode}_{ts}.csv"
+    )
+    solu_map = bench.parse_solu(bench.SOLU_FILE)
+
+    if args.mode == "presolve":
+        tl = args.time_limit if args.time_limit is not None else 5.0
+        names = order_data["order_240"][: args.n] if args.n else list(order_data["order_240"])
+        mps_map = resolve_mps_paths(names, jobs=args.jobs)
+        mps_list = [mps_map[n] for n in names if n in mps_map]
+        print(
+            f"[Stage 0: presolve] n={len(mps_list)} | tl={tl}s | jobs={args.jobs} | "
+            f"bin={solver_bin} | disable={args.disable or 'none'}"
+        )
+        rows: list[dict] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [
+                pool.submit(
+                    _run_stage0_presolve_one,
+                    mps,
+                    solver_bin,
+                    tl,
+                    args.seed,
+                    args.disable,
+                    solu_map,
+                )
+                for mps in mps_list
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                rows.append(fut.result())
+        order_idx = {n: i for i, n in enumerate(names)}
+        rows.sort(key=lambda r: order_idx.get(r["instance"], 10**9))
+        _write_dict_csv_atomic(out_path, STAGE0_PRESOLVE_FIELDS, rows)
+
+        timeouts = sum(1 for r in rows if r["watchdog_timeout"])
+        failures = sum(1 for r in rows if r["failed"])
+        total_pre = sum(float(r["presolve_s"] or 0.0) for r in rows)
+        med_pre = statistics.median([float(r["presolve_s"] or 0.0) for r in rows]) if rows else 0.0
+        print(
+            f"  Presolve summary: n={len(rows)} | total_presolve={total_pre:.2f}s | "
+            f"median={med_pre:.3f}s | timeouts={timeouts} | failures={failures}"
+        )
+
+        reasons: list[str] = []
+        if timeouts > 0:
+            reasons.append(f"watchdog_timeouts={timeouts}")
+        if failures > 0:
+            reasons.append(f"failures={failures}")
+
+        if args.baseline_csv is not None:
+            b_resolved = resolve_input_path(args.baseline_csv)
+            base_pre_by_inst: dict[str, float] = {}
+            with b_resolved.open("r", newline="", encoding="utf-8") as f:
+                for brow in csv.DictReader(f):
+                    if brow.get("solver") and brow["solver"] != "solver":
+                        continue
+                    v = bench._parse_opt_float(brow.get("presolve_s"))
+                    if v is not None:
+                        base_pre_by_inst[brow["instance"]] = v
+            paired_b = 0.0
+            paired_c = 0.0
+            paired_n = 0
+            for r in rows:
+                inst = r["instance"]
+                if inst in base_pre_by_inst and r["presolve_s"] is not None:
+                    paired_b += max(0.0, base_pre_by_inst[inst])
+                    paired_c += max(0.0, float(r["presolve_s"]))
+                    paired_n += 1
+            ratio = (paired_c / paired_b) if paired_b > 1e-6 else 1.0
+            print(
+                f"  Paired vs baseline (n={paired_n}): {paired_b:.2f}s -> {paired_c:.2f}s "
+                f"({ratio:.3f}x, {(ratio - 1.0) * 100.0:+.1f}%)"
+            )
+            if ratio > 1.15:
+                reasons.append(f"presolve slowdown {ratio:.3f}x (> 1.15x)")
+
+        verdict = "REJECT" if reasons else "PASS"
+        print(f"Stage 0 [presolve] VERDICT: {verdict}" + (f" ({'; '.join(reasons)})" if reasons else ""))
+        print(f"Saved -> {out_path}")
+        return 1 if verdict == "REJECT" else 0
+
+    if args.mode == "root":
+        tl = args.time_limit if args.time_limit is not None else 3.0
+        names = order_data["order_240"][: args.n] if args.n else list(order_data["order_240"])
+        mps_map = resolve_mps_paths(names, jobs=args.jobs)
+        mps_list = [mps_map[n] for n in names if n in mps_map]
+        print(
+            f"[Stage 0: root] n={len(mps_list)} | node_limit=1 | tl={tl}s | jobs={args.jobs} | "
+            f"bin={solver_bin} | disable={args.disable or 'none'}"
+        )
+        results: list[bench.RunResult] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [
+                pool.submit(
+                    run_solver_eval,
+                    mps,
+                    solver_bin,
+                    time_limit=tl,
+                    seed=args.seed,
+                    solu_map=solu_map,
+                    disable=args.disable,
+                    node_limit=1,
+                    watchdog_s=max(tl + 15.0, 20.0),
+                )
+                for mps in mps_list
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
+        order_idx = {n: i for i, n in enumerate(names)}
+        results.sort(key=lambda r: order_idx.get(r.instance, 10**9))
+
+        rows = [
+            {
+                "instance": r.instance,
+                "status": r.status,
+                "primal": r.primal,
+                "dual": r.dual,
+                "root_bound_before_cuts": r.root_lp_bound,
+                "root_bound_after_cuts": r.root_bound_after_cuts,
+                "cuts_s": r.cuts_s,
+                "cuts_applied": r.cuts_applied,
+                "lp_iters": r.lp_iters,
+                "presolve_s": r.presolve_s,
+                "root_lp_s": r.root_lp_s,
+                "wall_time_s": r.wall_time_s,
+                "check_ok": r.check_ok,
+                "solchecker_ok": r.solchecker_ok,
+                "solu_ok": r.solu_ok,
+                "failed": _is_failed(r),
+                "errors": "; ".join(r.errors),
+            }
+            for r in results
+        ]
+        _write_dict_csv_atomic(out_path, STAGE0_ROOT_FIELDS, rows)
+
+        failures = sum(1 for r in results if _is_failed(r))
+        total_wall = sum(r.wall_time_s for r in results)
+        total_cuts_s = sum(float(r.cuts_s or 0.0) for r in results)
+        total_cuts_app = sum(int(r.cuts_applied or 0) for r in results)
+        print(
+            f"  Root summary: n={len(results)} | wall={total_wall:.2f}s | cuts_s={total_cuts_s:.2f}s | "
+            f"cuts_applied={total_cuts_app} | failures={failures}"
+        )
+
+        reasons = []
+        if failures > 0:
+            reasons.append(f"failures={failures}")
+
+        if args.baseline_csv is not None:
+            base_rows = _load_root_csv(args.baseline_csv)
+            tightened = 0
+            loosened = 0
+            closure_deltas: list[float] = []
+            b_wall_sum = 0.0
+            c_wall_sum = 0.0
+            for r in results:
+                b = base_rows.get(r.instance)
+                if b is None:
+                    continue
+                b_wall_sum += float(b["wall_time_s"] or 0.0)
+                c_wall_sum += r.wall_time_s
+                b_after = b.get("root_bound_after_cuts")
+                c_after = r.root_bound_after_cuts
+                if b_after is not None and c_after is not None:
+                    scale = max(1.0, abs(b_after), abs(c_after))
+                    if c_after > b_after + 1e-5 * scale:
+                        tightened += 1
+                    elif c_after < b_after - 1e-5 * scale:
+                        loosened += 1
+                    entry = solu_map.get(r.instance)
+                    b_before = b.get("root_bound_before_cuts")
+                    if (
+                        entry is not None
+                        and entry.value is not None
+                        and b_before is not None
+                        and entry.value > b_before + 1e-6
+                    ):
+                        denom = entry.value - b_before
+                        b_cl = max(0.0, min(1.0, (b_after - b_before) / denom))
+                        c_cl = max(0.0, min(1.0, (c_after - b_before) / denom))
+                        closure_deltas.append((c_cl - b_cl) * 100.0)
+            w_ratio = (c_wall_sum / b_wall_sum) if b_wall_sum > 1e-6 else 1.0
+            mean_cl = (sum(closure_deltas) / len(closure_deltas)) if closure_deltas else 0.0
+            print(
+                f"  Paired root vs baseline: tightened={tightened} loosened={loosened} | "
+                f"mean_gap_closed_delta={mean_cl:+.2f}pp (n={len(closure_deltas)}) | "
+                f"wall_ratio={w_ratio:.3f}x"
+            )
+            if w_ratio > 1.25 and tightened <= loosened:
+                reasons.append(f"root runtime regressed {w_ratio:.3f}x without net bound tightening")
+
+        verdict = "REJECT" if reasons else "PASS"
+        print(f"Stage 0 [root] VERDICT: {verdict}" + (f" ({'; '.join(reasons)})" if reasons else ""))
+        print(f"Saved -> {out_path}")
+        return 1 if verdict == "REJECT" else 0
+
+    if args.mode == "lp56":
+        tl = args.time_limit if args.time_limit is not None else 10.0
+        names = order_data["lp_stuck_56"][: args.n] if args.n else list(order_data["lp_stuck_56"])
+        mps_map = resolve_mps_paths(names, jobs=args.jobs)
+        mps_list = [mps_map[n] for n in names if n in mps_map]
+        print(
+            f"[Stage 0: lp56] n={len(mps_list)} | tl={tl}s | jobs={args.jobs} | bin={solver_bin}"
+        )
+
+        def _eval_lp_one(mps: Path) -> dict:
+            inst = bench.instance_name(mps)
+            with tempfile.TemporaryDirectory(prefix="gate_lp56_") as td:
+                rel_path = bench_lp.relax_mps_to_lp(mps, Path(td) / f"{inst}.mps")
+                s_res = bench_lp.run_solver_lp(
+                    rel_path, solver_bin=solver_bin, time_limit=tl, seed=args.seed
+                )
+                h_res = (
+                    bench_lp.run_highs_lp(
+                        rel_path, time_limit=tl, seed=args.seed, highs_presolve="off"
+                    )
+                    if bench.highs_available()
+                    else {"status": "SKIP", "obj": None, "iters": None, "time_s": None}
+                )
+            s_ips = (
+                round(s_res["iters"] / max(s_res["time_s"], 1e-6), 1)
+                if s_res["iters"] and s_res["time_s"]
+                else None
+            )
+            h_ips = (
+                round(h_res["iters"] / max(h_res["time_s"], 1e-6), 1)
+                if h_res["iters"] and h_res["time_s"]
+                else None
+            )
+            agree, _, rel_diff = bench_lp.check_lp_objective_agreement(s_res["obj"], h_res["obj"])
+            t_ratio = (
+                round(s_res["time_s"] / max(h_res["time_s"], 1e-6), 3)
+                if s_res["time_s"] is not None and h_res["time_s"] is not None
+                else None
+            )
+            return {
+                "instance": inst,
+                "solver_status": s_res["status"],
+                "solver_obj": s_res["obj"],
+                "solver_iters": s_res["iters"],
+                "solver_time_s": s_res["time_s"],
+                "solver_iters_per_s": s_ips,
+                "highs_status": h_res["status"],
+                "highs_obj": h_res["obj"],
+                "highs_iters": h_res["iters"],
+                "highs_time_s": h_res["time_s"],
+                "highs_iters_per_s": h_ips,
+                "obj_agree": agree,
+                "obj_rel_diff": rel_diff,
+                "time_ratio_s_over_h": t_ratio,
+            }
+
+        rows = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            futs = [pool.submit(_eval_lp_one, mps) for mps in mps_list]
+            for fut in concurrent.futures.as_completed(futs):
+                rows.append(fut.result())
+        order_idx = {n: i for i, n in enumerate(names)}
+        rows.sort(key=lambda r: order_idx.get(r["instance"], 10**9))
+        _write_dict_csv_atomic(out_path, STAGE0_LP56_FIELDS, rows)
+
+        s_solved = sum(1 for r in rows if r["solver_status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED"))
+        h_solved = sum(1 for r in rows if r["highs_status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED"))
+        s_times = [
+            min(float(r["solver_time_s"]), tl)
+            if r["solver_status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") and r["solver_time_s"] is not None
+            else tl
+            for r in rows
+        ]
+        h_times = [
+            min(float(r["highs_time_s"]), tl)
+            if r["highs_status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED") and r["highs_time_s"] is not None
+            else tl
+            for r in rows
+        ]
+        s_sgm = bench.shifted_geom_mean(s_times, shift=1.0)
+        h_sgm = bench.shifted_geom_mean(h_times, shift=1.0)
+        agreed = sum(1 for r in rows if r["obj_agree"] is True)
+        disagreed = sum(1 for r in rows if r["obj_agree"] is False)
+        print(
+            f"  LP-56 summary (n={len(rows)}): solver solved={s_solved}/{len(rows)} (SGM={s_sgm:.3f}s) | "
+            f"highs solved={h_solved}/{len(rows)} (SGM={h_sgm:.3f}s) | "
+            f"obj_agree={agreed}, obj_disagree={disagreed}"
+        )
+        verdict = "REJECT" if disagreed > 0 else "PASS"
+        print(f"Stage 0 [lp56] VERDICT: {verdict}")
+        print(f"Saved -> {out_path}")
+        return 1 if verdict == "REJECT" else 0
+
+    raise ValueError(f"Unsupported stage0 mode: {args.mode}")
+
+
+def _load_root_csv(path: Path) -> dict[str, dict]:
+    resolved = resolve_input_path(path)
+    out: dict[str, dict] = {}
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if row.get("solver") and row["solver"] != "solver":
+                continue
+            inst = (row.get("instance") or "").strip()
+            if not inst:
+                continue
+            out[inst] = {
+                "wall_time_s": bench._parse_opt_float(row.get("wall_time_s")),
+                "root_bound_before_cuts": bench._parse_opt_float(
+                    row.get("root_bound_before_cuts") or row.get("root_lp_bound")
+                ),
+                "root_bound_after_cuts": bench._parse_opt_float(row.get("root_bound_after_cuts")),
+                "cuts_s": bench._parse_opt_float(row.get("cuts_s")),
+            }
+    return out
+
+
+# =============================================================================
+# 5. Stage 1 Subcommand (Deterministic Fixed-Work Gate)
+# =============================================================================
+
+
+def run_stage1_instances(
+    names: list[str],
+    solver_bin: Path,
+    *,
+    time_limit: float = 3.0,
+    lp_iteration_limit: int = 25000,
+    seed: int = 42,
+    jobs: int = 4,
+    disable: str | None = None,
+) -> list[bench.RunResult]:
+    """Runs deterministic fixed-work Stage 1 evaluation on a list of Tier 2 instances."""
+    solu_map = bench.parse_solu(bench.SOLU_FILE)
+    mps_map = resolve_mps_paths(names, jobs=jobs)
+    mps_list = [mps_map[n] for n in names if n in mps_map]
+    results: list[bench.RunResult] = []
+    wdog = max(time_limit * 10.0, 30.0)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [
+            pool.submit(
+                run_solver_eval,
+                mps,
+                solver_bin,
+                time_limit=time_limit,
+                seed=seed,
+                solu_map=solu_map,
+                disable=disable,
+                deterministic=True,
+                lp_iteration_limit=lp_iteration_limit,
+                watchdog_s=wdog,
+            )
+            for mps in mps_list
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+    order_idx = {n: i for i, n in enumerate(names)}
+    results.sort(key=lambda r: order_idx.get(r.instance, 10**9))
+    return results
+
+
+def print_stage1_summary(report: dict) -> None:
+    cg = (
+        f"{report['common_gap_delta_pp']:+.2f}pp (n={report['common_gap_n']})"
+        if report["common_gap_delta_pp"] is not None
+        else "—"
+    )
+    mg = (
+        f"{report['median_gap_delta_pp']:+.2f}pp"
+        if report["median_gap_delta_pp"] is not None
+        else "—"
+    )
+    print("\n### Stage 1 Deterministic Fixed-Work Gate Summary")
+    print(f"- Paired instances : {report['paired_n']}")
+    print(f"- Candidate fails  : {report['candidate_failures']} (baseline={report['baseline_failures']})")
+    print(
+        f"- Solved           : {report['baseline_solved']} -> {report['candidate_solved']} "
+        f"({report['solved_delta']:+d})"
+    )
+    print(
+        f"- Feasible/Proven  : {report['baseline_feasible']} -> {report['candidate_feasible']} "
+        f"({report['feasible_delta']:+d})"
+    )
+    print(f"- Common Gap delta : mean={cg} | median={mg}")
+    print(
+        f"- Presolve time    : {report['presolve_base_s']:.2f}s -> {report['presolve_cand_s']:.2f}s "
+        f"({report['presolve_ratio']:.3f}x)"
+    )
+    print(
+        f"- Nodes SGM (100)  : {report['nodes_sgm_base']:.1f} -> {report['nodes_sgm_cand']:.1f} "
+        f"({report['nodes_sgm_ratio']:.3f}x)"
+    )
+    print(
+        f"- Gap >1pp swings  : improved={report['improved_count']} vs regressed={report['regressed_count']}"
+    )
+    reason_txt = f" ({'; '.join(report['reasons'])})" if report["reasons"] else ""
+    print(f"- VERDICT          : **{report['verdict']}**{reason_txt}")
+
+
+def run_stage1(args: argparse.Namespace) -> int:
+    order_data = load_stratified_order(args.order_json)
+    names = (
+        order_data["order_240"][: args.n]
+        if args.n is not None
+        else list(order_data["stage1_48"])
+    )
+    solver_bin = args.solver_bin
+    if not solver_bin.exists():
+        print(f"error: solver binary not found at {solver_bin}", file=sys.stderr)
+        return 2
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if args.out is not None:
+        out_path = args.out
+    elif args.save_baseline:
+        out_path = DEFAULT_STAGE1_BASELINE_CSV
+    else:
+        out_path = bench.BENCH_DIR / "results" / "latest" / f"stage1_{ts}.csv"
+
+    sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
+    print(
+        f"[Stage 1] n={len(names)} | det=ON | lp_iters={args.lp_iteration_limit} | "
+        f"tl={args.time_limit}s | seed={args.seed} | jobs={args.jobs} | "
+        f"solchecker={sc_status} | bin={solver_bin} | disable={args.disable or 'none'}"
+    )
+
+    results = run_stage1_instances(
+        names,
+        solver_bin,
+        time_limit=args.time_limit,
+        lp_iteration_limit=args.lp_iteration_limit,
+        seed=args.seed,
+        jobs=args.jobs,
+        disable=args.disable,
+    )
+    bench.write_results_csv_atomic(out_path, results)
+
+    cand_map = {r.instance: r for r in results}
+    fails = sum(1 for r in results if _is_failed(r))
+    solved = sum(1 for r in results if _is_verified_solved(r))
+    feas = sum(1 for r in results if _has_feasible_or_infeasible_proof(r))
+    print(f"  Run complete: solved={solved}/{len(results)} | feasible={feas}/{len(results)} | fails={fails}")
+    print(f"  Saved -> {out_path}")
+
+    if args.save_baseline or args.baseline_csv is None:
+        if fails > 0:
+            print(f"Stage 1 VERDICT: REJECT (candidate_failures={fails})")
+            return 1
+        print("Stage 1 baseline saved cleanly.")
+        return 0
+
+    base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
+    report = evaluate_stage1_verdict(base_map, cand_map, instances=names)
+    print_stage1_summary(report)
+    return 0 if report["verdict"] == "PASS" else 1
+
+
+# =============================================================================
+# 6. Stage 2 Subcommand & Offline `compare` Replay
+# =============================================================================
+
+
+def _fmt_ci(ci: dict, fmt: str = "+.4f", suffix: str = "") -> str:
+    if ci["point"] is None:
+        return "—"
+    return f"{ci['point']:{fmt}}{suffix} [{ci['ci_lo']:{fmt}}, {ci['ci_hi']:{fmt}}]"
+
+
+def print_stage2_batch_table(batches: list[dict]) -> None:
+    print(
+        "\n| Batch | n | Fail | dSolved | dFeas | dPDI [95% CI] | dGap_pp [95% CI] | Presolve | SGM Time | Decision |"
+    )
+    print("| :--- | ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: | :--- |")
+    for b in batches:
+        pdi_s = _fmt_ci(b["ci_pdi"], "+.4f")
+        gap_s = _fmt_ci(b["ci_gap_pp"], "+.2f", "pp")
+        pre_s = f"{b['presolve_ratio']:.3f}x"
+        sgm_s = f"{b['sgm_time_cand_s']:.3f}s ({b['sgm_time_ratio']:.3f}x)"
+        print(
+            f"| B{b['batch_index']} ({b['batch_size']}) | {b['n_paired']} | {b['candidate_failures']} | "
+            f"{b['delta_solved']:+d} | {b['delta_feasible']:+d} | {pdi_s} | {gap_s} | "
+            f"{pre_s} | {sgm_s} | **{b['verdict']}** |"
+        )
+
+
+def run_stage2(args: argparse.Namespace) -> int:
+    order_data = load_stratified_order(args.order_json)
+    order = list(order_data["order_240"])
+    batch_sizes = tuple(
+        sorted({int(tok.strip()) for tok in args.batches.split(",") if tok.strip()})
+    )
+    if not batch_sizes:
+        print("error: --batches must specify at least one positive integer", file=sys.stderr)
+        return 2
+    batch_sizes = tuple(min(b, len(order)) for b in batch_sizes)
+
+    solver_bin = args.solver_bin
+    if not solver_bin.exists():
+        print(f"error: solver binary not found at {solver_bin}", file=sys.stderr)
+        return 2
+
+    if args.baseline_csv is None:
+        print("error: `gate.py stage2` requires --baseline-csv", file=sys.stderr)
+        return 2
+    base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_path = (
+        args.out
+        if args.out is not None
+        else bench.BENCH_DIR / "results" / "latest" / f"stage2_{ts}.csv"
+    )
+
+    all_results: list[bench.RunResult] = []
+    cand_map: dict[str, bench.RunResult] = {}
+    if out_path.exists() and out_path.stat().st_size > 0:
+        loaded, _ = bench.load_resume_csv(out_path)
+        for r in loaded:
+            if r.solver == "solver":
+                all_results.append(r)
+                cand_map[r.instance] = r
+        print(f"[Stage 2] Resuming from {out_path} ({len(cand_map)} completed instances)")
+
+    solu_map = bench.parse_solu(bench.SOLU_FILE)
+    sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
+    print(
+        f"[Stage 2] batches={list(batch_sizes)} | tl={args.time_limit}s | jobs={args.jobs} | "
+        f"seed={args.seed} | solchecker={sc_status} | bin={solver_bin} | disable={args.disable or 'none'}"
+    )
+
+    batch_reports: list[dict] = []
+    final_verdict = "REJECT_NEUTRAL"
+    final_reasons: list[str] = []
+
+    for idx, bsize in enumerate(batch_sizes):
+        target_names = order[:bsize]
+        pending = [n for n in target_names if n not in cand_map]
+        if pending:
+            mps_map = resolve_mps_paths(pending, jobs=max(2, args.jobs))
+            mps_list = [mps_map[n] for n in pending if n in mps_map]
+            print(
+                f"  Running Batch {idx + 1} (prefix={bsize}, executing {len(mps_list)} new instances) ..."
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                futs = [
+                    pool.submit(
+                        run_solver_eval,
+                        mps,
+                        solver_bin,
+                        time_limit=args.time_limit,
+                        seed=args.seed,
+                        solu_map=solu_map,
+                        disable=args.disable,
+                    )
+                    for mps in mps_list
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    r = fut.result()
+                    cand_map[r.instance] = r
+                    all_results.append(r)
+                    bench.write_results_csv_atomic(out_path, all_results)
+
+        is_final = idx == len(batch_sizes) - 1
+        allow_accept = (idx >= 1) or (len(batch_sizes) == 1)
+        rep = evaluate_stage2_batch(
+            base_map,
+            cand_map,
+            target_names,
+            time_limit=args.time_limit,
+            is_final_batch=is_final,
+            allow_accept=allow_accept,
+            n_boot=args.bootstrap_samples,
+            boot_seed=args.bootstrap_seed,
+        )
+        rep["batch_index"] = idx + 1
+        rep["batch_size"] = bsize
+        batch_reports.append(rep)
+        final_verdict = rep["verdict"]
+        final_reasons = list(rep["reasons"])
+
+        print(
+            f"  Batch {idx + 1} (n={rep['n_paired']}): verdict={rep['verdict']} | "
+            f"dSolved={rep['delta_solved']:+d} dFeas={rep['delta_feasible']:+d} | "
+            f"dPDI={_fmt_ci(rep['ci_pdi'], '+.4f')} | pre={rep['presolve_ratio']:.3f}x"
+        )
+        if rep["verdict"] in ("EARLY_REJECT", "ACCEPT", "REJECT_NEUTRAL"):
+            break
+
+    print_stage2_batch_table(batch_reports)
+    print(f"\nStage 2 FINAL VERDICT: **{final_verdict}** ({'; '.join(final_reasons)})")
+    print(f"Saved -> {out_path}")
+    return 0 if final_verdict == "ACCEPT" else 1
+
+
+def run_compare(args: argparse.Namespace) -> int:
+    order_data = load_stratified_order(args.order_json)
+    order = list(order_data["order_240"])
+    batch_sizes = tuple(
+        sorted({int(tok.strip()) for tok in args.batches.split(",") if tok.strip()})
+    )
+    base_map = load_solver_results_csv(args.baseline_csv, solver_name=args.solver)
+    cand_map = load_solver_results_csv(args.candidate_csv, solver_name=args.solver)
+
+    replay = replay_sequential_batches(
+        base_map,
+        cand_map,
+        order,
+        batch_sizes=batch_sizes,
+        time_limit=args.time_limit,
+        n_boot=args.bootstrap_samples,
+        boot_seed=args.bootstrap_seed,
+    )
+
+    print(
+        f"## Stage 2 Sequential Replay: `{args.baseline_csv.name}` -> `{args.candidate_csv.name}` "
+        f"(B={args.bootstrap_samples}, seed={args.bootstrap_seed})"
+    )
+    print_stage2_batch_table(replay["batches"])
+    print(
+        f"\nSequential Gate Decision: **{replay['verdict']}** at batch **n={replay['decision_batch']}** "
+        f"({'; '.join(replay['reasons'])})"
+    )
+
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(replay, indent=2) + "\n", encoding="utf-8")
+        print(f"Saved JSON -> {args.json_out}")
+
+    return 0
+
+
+# =============================================================================
+# 7. Anchor Subcommand (3-Seed 30s Ground-Truth Confirmation & Noise Floor)
+# =============================================================================
+
+
+def load_anchor_csv(path: Path) -> tuple[list[tuple[int, bench.RunResult]], set[tuple[str, int]]]:
+    """Loads multi-seed anchor CSV rows (`(seed, RunResult)`)."""
+    resolved = resolve_input_path(path)
+    rows: list[tuple[int, bench.RunResult]] = []
+    done: set[tuple[str, int]] = set()
+    if not resolved.exists() or resolved.stat().st_size == 0:
+        return rows, done
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        for raw in csv.DictReader(f):
+            inst = (raw.get("instance") or "").strip()
+            if not inst:
+                continue
+            seed_val = bench._parse_opt_int(raw.get("seed"))
+            seed = seed_val if seed_val is not None else 42
+            if not raw.get("solver"):
+                raw["solver"] = "solver"
+            if raw["solver"] != "solver":
+                continue
+            key = (inst, seed)
+            if key in done:
+                continue
+            done.add(key)
+            rows.append((seed, bench.csv_row_to_result(raw)))
+    return rows, done
+
+
+def write_anchor_csv_atomic(path: Path, rows: list[tuple[int, bench.RunResult]]) -> None:
+    dict_rows = []
+    for seed, r in rows:
+        d = bench.result_to_csv_row(r)
+        d["seed"] = seed
+        dict_rows.append(d)
+    _write_dict_csv_atomic(path, ANCHOR_CSV_FIELDNAMES, dict_rows)
+
+
+def summarize_anchor_seeds(
+    rows: list[tuple[int, bench.RunResult]],
+    seeds: list[int],
+    time_limit: float,
+) -> dict:
+    """Computes per-seed metrics and cross-seed standard deviation (measured noise floor)."""
+    by_seed: dict[int, list[bench.RunResult]] = {s: [] for s in seeds}
+    for s, r in rows:
+        by_seed.setdefault(s, []).append(r)
+
+    per_seed: list[dict] = []
+    for s in seeds:
+        srows = by_seed.get(s, [])
+        n = len(srows)
+        solved = sum(1 for r in srows if _is_verified_solved(r))
+        fails = sum(1 for r in srows if _is_failed(r))
+        feas = sum(1 for r in srows if _has_feasible_or_infeasible_proof(r))
+        times = [
+            min(r.wall_time_s, time_limit) if _is_verified_solved(r) else time_limit
+            for r in srows
+        ]
+        nodes = [float(max(0, r.nodes)) for r in srows if r.nodes is not None]
+        gaps = [
+            float(r.gap_pct)
+            for r in srows
+            if (not _is_verified_solved(r)) and r.gap_pct is not None and math.isfinite(r.gap_pct)
+        ]
+        pdis = [
+            float(r.primal_dual_integral)
+            for r in srows
+            if r.primal_dual_integral is not None and math.isfinite(r.primal_dual_integral)
+        ]
+        per_seed.append(
+            {
+                "seed": s,
+                "n": n,
+                "solved": solved,
+                "failures": fails,
+                "feasible": feas,
+                "sgm_time_s": bench.shifted_geom_mean(times, shift=10.0) if times else 0.0,
+                "sgm_nodes": bench.shifted_geom_mean(nodes, shift=100.0) if nodes else 0.0,
+                "mean_gap_pct": (sum(gaps) / len(gaps)) if gaps else 0.0,
+                "mean_pdi": (sum(pdis) / len(pdis)) if pdis else 0.0,
+            }
+        )
+
+    def _mean_std(vals: list[float]) -> dict[str, float]:
+        if not vals:
+            return {"mean": 0.0, "std": 0.0}
+        mean_v = sum(vals) / len(vals)
+        std_v = statistics.stdev(vals) if len(vals) >= 2 else 0.0
+        return {"mean": mean_v, "std": std_v}
+
+    noise_floor = {
+        "solved": _mean_std([float(x["solved"]) for x in per_seed]),
+        "feasible": _mean_std([float(x["feasible"]) for x in per_seed]),
+        "sgm_time_s": _mean_std([float(x["sgm_time_s"]) for x in per_seed]),
+        "sgm_nodes": _mean_std([float(x["sgm_nodes"]) for x in per_seed]),
+        "mean_gap_pct": _mean_std([float(x["mean_gap_pct"]) for x in per_seed]),
+        "mean_pdi": _mean_std([float(x["mean_pdi"]) for x in per_seed]),
+    }
+    return {"per_seed": per_seed, "noise_floor": noise_floor}
+
+
+def run_anchor(args: argparse.Namespace) -> int:
+    order_data = load_stratified_order(args.order_json)
+    names = list(order_data["anchor_60"])
+    if args.n is not None:
+        names = names[: args.n]
+    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+
+    solver_bin = args.solver_bin
+    if not solver_bin.exists():
+        print(f"error: solver binary not found at {solver_bin}", file=sys.stderr)
+        return 2
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_path = (
+        args.out
+        if args.out is not None
+        else bench.BENCH_DIR / "results" / "latest" / f"anchor60_{ts}.csv"
+    )
+
+    all_rows: list[tuple[int, bench.RunResult]] = []
+    completed: set[tuple[str, int]] = set()
+    if args.resume and out_path.exists():
+        all_rows, completed = load_anchor_csv(out_path)
+        print(f"[Anchor-60] Resuming from {out_path} ({len(completed)} completed (instance, seed) rows)")
+
+    solu_map = bench.parse_solu(bench.SOLU_FILE)
+    mps_map = resolve_mps_paths(names, jobs=max(2, args.jobs))
+    sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
+    print(
+        f"[Anchor-60] n={len(names)} | seeds={seeds} | tl={args.time_limit}s | jobs={args.jobs} | "
+        f"solchecker={sc_status} | bin={solver_bin} | disable={args.disable or 'none'}"
+    )
+
+    tasks = [(s, mps_map[n]) for s in seeds for n in names if n in mps_map and (n, s) not in completed]
+    if tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            fut_to_seed = {
+                pool.submit(
+                    run_solver_eval,
+                    mps,
+                    solver_bin,
+                    time_limit=args.time_limit,
+                    seed=s,
+                    solu_map=solu_map,
+                    disable=args.disable,
+                ): s
+                for s, mps in tasks
+            }
+            for fut in concurrent.futures.as_completed(fut_to_seed):
+                s = fut_to_seed[fut]
+                r = fut.result()
+                all_rows.append((s, r))
+                completed.add((r.instance, s))
+                write_anchor_csv_atomic(out_path, all_rows)
+    else:
+        write_anchor_csv_atomic(out_path, all_rows)
+
+    summary = summarize_anchor_seeds(all_rows, seeds, args.time_limit)
+    print("\n### Anchor-60 Per-Seed Summary & Cross-Seed Noise Floor")
+    print("| Seed | Run | Solved | Fail | Feasible | SGM Time (10s) | SGM Nodes (100) | Mean Gap | Mean PDI |")
+    print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for row in summary["per_seed"]:
+        print(
+            f"| {row['seed']} | {row['n']} | {row['solved']}/{row['n']} | {row['failures']} | "
+            f"{row['feasible']}/{row['n']} | {row['sgm_time_s']:.3f}s | {row['sgm_nodes']:.1f} | "
+            f"{row['mean_gap_pct']:.2f}% | {row['mean_pdi']:.4f} |"
+        )
+    nf = summary["noise_floor"]
+    print(
+        f"| **Mean ± Std** | {len(names)} | "
+        f"{nf['solved']['mean']:.2f} ± {nf['solved']['std']:.2f} | — | "
+        f"{nf['feasible']['mean']:.2f} ± {nf['feasible']['std']:.2f} | "
+        f"{nf['sgm_time_s']['mean']:.3f} ± {nf['sgm_time_s']['std']:.3f}s | "
+        f"{nf['sgm_nodes']['mean']:.1f} ± {nf['sgm_nodes']['std']:.1f} | "
+        f"{nf['mean_gap_pct']['mean']:.2f} ± {nf['mean_gap_pct']['std']:.2f}% | "
+        f"{nf['mean_pdi']['mean']:.4f} ± {nf['mean_pdi']['std']:.4f} |"
+    )
+
+    if args.baseline_csv is not None:
+        base_rows, _ = load_anchor_csv(args.baseline_csv)
+        base_summary = summarize_anchor_seeds(base_rows, seeds, args.time_limit)
+        bnf = base_summary["noise_floor"]
+        print("\n### Anchor-60 Paired 3-Seed Delta (Candidate - Baseline)")
+        print(
+            f"- Solved   : {bnf['solved']['mean']:.2f} -> {nf['solved']['mean']:.2f} "
+            f"({nf['solved']['mean'] - bnf['solved']['mean']:+.2f}, noise_std={bnf['solved']['std']:.2f})"
+        )
+        print(
+            f"- Feasible : {bnf['feasible']['mean']:.2f} -> {nf['feasible']['mean']:.2f} "
+            f"({nf['feasible']['mean'] - bnf['feasible']['mean']:+.2f}, noise_std={bnf['feasible']['std']:.2f})"
+        )
+        print(
+            f"- SGM Time : {bnf['sgm_time_s']['mean']:.3f}s -> {nf['sgm_time_s']['mean']:.3f}s "
+            f"({nf['sgm_time_s']['mean'] - bnf['sgm_time_s']['mean']:+.3f}s, noise_std={bnf['sgm_time_s']['std']:.3f}s)"
+        )
+        print(
+            f"- Mean PDI : {bnf['mean_pdi']['mean']:.4f} -> {nf['mean_pdi']['mean']:.4f} "
+            f"({nf['mean_pdi']['mean'] - bnf['mean_pdi']['mean']:+.4f}, noise_std={bnf['mean_pdi']['std']:.4f})"
+        )
+
+    total_fails = sum(x["failures"] for x in summary["per_seed"])
+    print(f"\nSaved -> {out_path}")
+    return 1 if total_fails > 0 else 0
+
+
+# =============================================================================
+# 8. CLI Entrypoint
+# =============================================================================
+
+
+def run_stratify(args: argparse.Namespace) -> int:
+    manifest_path = resolve_input_path(args.manifest)
+    if not manifest_path.exists():
+        print(f"error: manifest not found at {args.manifest}", file=sys.stderr)
+        return 2
+    names = [
+        bench.instance_name(Path(line.strip()))
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    results_by_inst = load_all_solvers_csv(args.source_csv)
+    payload = build_stratified_order(
+        names,
+        results_by_inst,
+        source_manifest=bench._display_path(manifest_path),
+        source_csv="benchmarks/results/latest/" + args.source_csv.name,
+    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    print(f"Generated stratified Tier 2 order -> {args.out} ({payload['total_instances']} instances)")
+    print(f"Strata totals: {payload['strata_counts']}")
+    print("\n| Prefix | fast_solvable | rival_solvable | root_lp_stuck | hard_tree (feas / miss) | Unique Families |")
+    print("| ---: | ---: | ---: | ---: | ---: | ---: |")
+    for k in ("24", "48", "96", "240"):
+        if k in payload["prefix_summary"]:
+            ps = payload["prefix_summary"][k]
+            print(
+                f"| {ps['n']} | {ps['fast_solvable']} | {ps['rival_solvable']} | "
+                f"{ps['root_lp_stuck']} | {ps['hard_tree']} ({ps['hard_tree_has_feasible']}/{ps['hard_tree_missing_feasible']}) | "
+                f"{ps['unique_families']} |"
+            )
+    anc = payload["anchor_summary"]
+    print(
+        f"\nAnchor-60: n={anc['n']} (fast={anc['fast_solvable']}, rival={anc['rival_solvable']}, "
+        f"root_stuck={anc['root_lp_stuck']}, hard={anc['hard_tree']} "
+        f"[{anc['hard_tree_has_feasible']} feas / {anc['hard_tree_missing_feasible']} miss], "
+        f"families={anc['unique_families']})"
+    )
+    print(f"LP-stuck list (`lp_stuck_56`): {len(payload['lp_stuck_56'])} instances")
+    return 0
+
+
+def _add_common_runner_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_bin: Path,
+    default_jobs: int,
+    include_seed: bool = True,
+) -> None:
+    parser.add_argument("--solver-bin", type=Path, default=default_bin)
+    parser.add_argument("--disable", type=str, default=None)
+    parser.add_argument("--baseline-csv", type=Path, default=None)
+    parser.add_argument("--out", type=Path, default=None)
+    if include_seed:
+        parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--jobs", type=int, default=default_jobs)
+    parser.add_argument("--order-json", type=Path, default=STRATIFIED_ORDER_PATH)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_strat = sub.add_parser(
+        "stratify", help="Generate deterministic Tier 2 stratified order & sub-panels."
+    )
+    p_strat.add_argument("--manifest", type=Path, default=TIER2_MANIFEST)
+    p_strat.add_argument("--source-csv", type=Path, default=DEFAULT_STRATIFY_SOURCE_CSV)
+    p_strat.add_argument("--out", type=Path, default=STRATIFIED_ORDER_PATH)
+
+    p_s0 = sub.add_parser("stage0", help="Fast subsystem micro-gates (presolve, root, lp56).")
+    p_s0.add_argument("--mode", choices=["presolve", "root", "lp56"], required=True)
+    p_s0.add_argument("--time-limit", type=float, default=None)
+    p_s0.add_argument("--n", type=int, default=None)
+    _add_common_runner_args(p_s0, default_bin=DEV_OPT_BIN, default_jobs=4)
+
+    p_s1 = sub.add_parser("stage1", help="Noise-free deterministic fixed-work gate on stage1_48.")
+    p_s1.add_argument("--n", type=int, default=None)
+    p_s1.add_argument("--lp-iteration-limit", type=int, default=25000)
+    p_s1.add_argument("--time-limit", type=float, default=3.0)
+    p_s1.add_argument("--save-baseline", action="store_true")
+    _add_common_runner_args(p_s1, default_bin=DEV_OPT_BIN, default_jobs=4)
+
+    p_s2 = sub.add_parser(
+        "stage2", help="Sequential timed 10s batches with paired bootstrap 95% CI & early rejection."
+    )
+    p_s2.add_argument("--batches", type=str, default="24,48")
+    p_s2.add_argument("--time-limit", type=float, default=10.0)
+    p_s2.add_argument("--bootstrap-samples", type=int, default=2000)
+    p_s2.add_argument("--bootstrap-seed", type=int, default=2026)
+    _add_common_runner_args(p_s2, default_bin=RELEASE_BIN, default_jobs=2)
+
+    p_anc = sub.add_parser(
+        "anchor", help="3-seed 30s ground-truth confirmation & noise floor on anchor_60."
+    )
+    p_anc.add_argument("--seeds", type=str, default="42,43,44")
+    p_anc.add_argument("--time-limit", type=float, default=30.0)
+    p_anc.add_argument("--n", type=int, default=None)
+    p_anc.add_argument("--resume", action="store_true")
+    _add_common_runner_args(p_anc, default_bin=RELEASE_BIN, default_jobs=2, include_seed=False)
+
+    p_cmp = sub.add_parser(
+        "compare", help="Offline Stage 2 sequential verdict & replay evaluator for two CSVs."
+    )
+    p_cmp.add_argument("--baseline-csv", type=Path, required=True)
+    p_cmp.add_argument("--candidate-csv", type=Path, required=True)
+    p_cmp.add_argument("--order-json", type=Path, default=STRATIFIED_ORDER_PATH)
+    p_cmp.add_argument("--batches", type=str, default="24,48,96,240")
+    p_cmp.add_argument("--time-limit", type=float, default=10.0)
+    p_cmp.add_argument("--bootstrap-samples", type=int, default=2000)
+    p_cmp.add_argument("--bootstrap-seed", type=int, default=2026)
+    p_cmp.add_argument("--solver", type=str, default="solver")
+    p_cmp.add_argument("--json-out", type=Path, default=None)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "stratify":
+        return run_stratify(args)
+    if args.cmd == "stage0":
+        return run_stage0(args)
+    if args.cmd == "stage1":
+        return run_stage1(args)
+    if args.cmd == "stage2":
+        return run_stage2(args)
+    if args.cmd == "anchor":
+        return run_anchor(args)
+    if args.cmd == "compare":
+        return run_compare(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
