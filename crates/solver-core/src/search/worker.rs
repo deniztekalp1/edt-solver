@@ -9,6 +9,7 @@ use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
 use crate::search::node::{apply_node_bounds, node_safe_dual, solve_node_lp_with_retry};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
+use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{BoundChange, SearchNode, gap_closed, is_integer_feasible, to_min_obj};
 use crate::stats::LpTelemetry;
 
@@ -39,10 +40,92 @@ pub(super) struct WorkerEvalEnv<'a> {
     pub(super) lp_cfg: &'a LpConfig,
 }
 
+/// Output of a node LP solve including retry/fallback metadata.
+pub(super) struct NodeLpOut {
+    pub(super) sol: LpSolution,
+    pub(super) iters: u64,
+    pub(super) recovered: bool,
+    pub(super) extra_tel: Option<LpTelemetry>,
+}
+
+/// Runs one deterministic unscaled LP fallback solve using remaining budget.
+pub(super) fn solve_unscaled_fallback(
+    lp: &LpProblem,
+    bounds: (&[f64], &[f64]),
+    base_cfg: &LpConfig,
+    rem_iters: u64,
+    budget: Budget,
+) -> (DualSimplexSolver, LpSolution) {
+    let mut unscaled = DualSimplexSolver::new(lp, false);
+    let cfg = LpConfig {
+        max_iters: rem_iters,
+        time_limit_s: budget.lp_time_limit_s(base_cfg.time_limit_s),
+        seed: base_cfg.seed.wrapping_add(0x9e37_79b9),
+        use_scaling: false,
+        ..base_cfg.clone()
+    };
+    let mut sol = unscaled.solve_with_bounds(bounds.0, bounds.1, None, &cfg);
+    sol.basis.dse_weights = None;
+    (unscaled, sol)
+}
+
+/// Solves a root LP with scaling and retries once unscaled on `LpStatus::NumericalError`.
+pub(super) fn solve_root_lp_with_recovery(
+    lp: &LpProblem,
+    budget: Budget,
+    seed: u64,
+    metrics: &mut SearchMetrics,
+) -> (DualSimplexSolver, LpSolution) {
+    let mut solver = DualSimplexSolver::new(lp, true);
+    let base_cfg = LpConfig {
+        max_iters: budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64,
+        time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
+        seed,
+        ..LpConfig::default()
+    };
+    let mut sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &base_cfg);
+    metrics.lp_iters += sol.iters;
+    metrics.telemetry.lp.merge(&solver.take_telemetry());
+    if sol.status != LpStatus::NumericalError {
+        return (solver, sol);
+    }
+    let retry_iters = budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64;
+    if budget.is_time_exceeded() || retry_iters == 0 {
+        return (solver, sol);
+    }
+    let (mut unscaled, retry_sol) =
+        solve_unscaled_fallback(lp, (&lp.col_lb, &lp.col_ub), &base_cfg, retry_iters, budget);
+    metrics.lp_iters += retry_sol.iters;
+    metrics.telemetry.lp.merge(&unscaled.take_telemetry());
+    if !matches!(
+        retry_sol.status,
+        LpStatus::NumericalError | LpStatus::TimeLimit | LpStatus::IterationLimit
+    ) {
+        metrics.telemetry.search.numerical_recoveries += 1;
+        solver = unscaled;
+    }
+    sol = retry_sol;
+    (solver, sol)
+}
+
 pub(super) struct BatchNodeOutcome {
     pub(super) batch_idx: usize,
     pub(super) node: SearchNode,
+    pub(super) recovered: bool,
+    pub(super) extra_lp_tel: Option<LpTelemetry>,
     pub(super) result: WorkerNodeResult,
+}
+
+pub(super) struct OptimalNodeResult {
+    pub(super) iters: u64,
+    pub(super) node_lp_min_obj: f64,
+    pub(super) node_safe_min_dual: f64,
+    pub(super) rc_infeasible: bool,
+    pub(super) primal: Vec<f64>,
+    pub(super) basis: Basis,
+    pub(super) extra_changes: Vec<BoundChange>,
+    pub(super) int_orig_sol: Option<Vec<f64>>,
+    pub(super) leaf_unresolved: bool,
 }
 
 pub(super) enum WorkerNodeResult {
@@ -56,17 +139,10 @@ pub(super) enum WorkerNodeResult {
     Incomplete {
         iters: u64,
     },
-    Optimal {
+    UnresolvedNumerical {
         iters: u64,
-        node_lp_min_obj: f64,
-        node_safe_min_dual: f64,
-        primal: Vec<f64>,
-        basis: Basis,
-        extra_changes: Vec<BoundChange>,
-        rc_infeasible: bool,
-        int_orig_sol: Option<Vec<f64>>,
-        leaf_unresolved: bool,
     },
+    Optimal(Box<OptimalNodeResult>),
 }
 
 fn finish_worker_lp(
@@ -156,7 +232,7 @@ fn finish_worker_lp(
             &mut extra_changes,
         );
     }
-    WorkerNodeResult::Optimal {
+    WorkerNodeResult::Optimal(Box::new(OptimalNodeResult {
         iters,
         node_lp_min_obj,
         node_safe_min_dual,
@@ -166,7 +242,7 @@ fn finish_worker_lp(
         rc_infeasible,
         int_orig_sol,
         leaf_unresolved,
-    }
+    }))
 }
 
 /// Evaluates a single B&B node on a thread-private `ParallelWorker` using the shared core helpers.
@@ -196,17 +272,22 @@ pub(super) fn eval_node_on_worker(
         return BatchNodeOutcome {
             batch_idx,
             node,
+            recovered: false,
+            extra_lp_tel: None,
             result: WorkerNodeResult::FbbtInfeasible,
         };
     }
 
-    let (lp_sol, iters) = solve_node_lp_with_retry(
+    let lp_out = solve_node_lp_with_retry(
         &mut worker.lp_solver,
-        &worker.node_lb,
-        &worker.node_ub,
+        env.lp,
+        (&worker.node_lb, &worker.node_ub),
         node.basis.as_deref(),
         env.lp_cfg,
+        env.budget,
     );
+    let iters = lp_out.iters;
+    let lp_sol = lp_out.sol;
 
     let result = match lp_sol.status {
         LpStatus::Infeasible => WorkerNodeResult::LpInfeasible {
@@ -215,10 +296,10 @@ pub(super) fn eval_node_on_worker(
             node_lb: worker.node_lb.clone(),
             node_ub: worker.node_ub.clone(),
         },
-        LpStatus::TimeLimit
-        | LpStatus::IterationLimit
-        | LpStatus::NumericalError
-        | LpStatus::Unbounded => WorkerNodeResult::Incomplete { iters },
+        LpStatus::TimeLimit | LpStatus::IterationLimit => WorkerNodeResult::Incomplete { iters },
+        LpStatus::NumericalError | LpStatus::Unbounded => {
+            WorkerNodeResult::UnresolvedNumerical { iters }
+        }
         LpStatus::DualCutoff | LpStatus::Optimal => {
             finish_worker_lp(iters, lp_sol, &node, worker, env)
         }
@@ -227,6 +308,8 @@ pub(super) fn eval_node_on_worker(
     BatchNodeOutcome {
         batch_idx,
         node,
+        recovered: lp_out.recovered,
+        extra_lp_tel: lp_out.extra_tel,
         result,
     }
 }

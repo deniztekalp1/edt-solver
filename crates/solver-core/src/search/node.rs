@@ -3,7 +3,7 @@
 
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::problem::ObjSense;
 use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
 use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
@@ -18,6 +18,7 @@ use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible,
     make_branch_children, round_min_dual, to_min_obj,
 };
+use crate::search::worker::{NodeLpOut, solve_unscaled_fallback};
 use crate::search::{
     ABS_GAP_TOL, BOUND_TOL, LoopControl, MAX_CONFLICT_CLAUSES, MAX_PLUNGE_DEPTH, TreeEnv,
     TreeState, check_stop_limits,
@@ -72,25 +73,58 @@ pub(super) fn apply_node_bounds(
     true
 }
 
-/// Solves a node LP with warm-start and retries from scratch with scaling on `NumericalError`.
+/// Solves a node LP with warm-start, cold scaled retry, and unscaled fallback on `NumericalError`.
 pub(super) fn solve_node_lp_with_retry(
     lp_solver: &mut DualSimplexSolver,
-    node_lb: &[f64],
-    node_ub: &[f64],
+    lp: &LpProblem,
+    bounds: (&[f64], &[f64]),
     basis: Option<&Basis>,
     lp_cfg: &LpConfig,
-) -> (LpSolution, u64) {
-    let mut lp_sol = lp_solver.solve_with_bounds(node_lb, node_ub, basis, lp_cfg);
+    budget: Budget,
+) -> NodeLpOut {
+    let mut lp_sol = lp_solver.solve_with_bounds(bounds.0, bounds.1, basis, lp_cfg);
     let mut iters = lp_sol.iters;
-    if lp_sol.status == LpStatus::NumericalError {
-        let retry_cfg = LpConfig {
-            use_scaling: true,
-            ..lp_cfg.clone()
+    let mut extra_tel = None;
+    if lp_sol.status != LpStatus::NumericalError {
+        return NodeLpOut {
+            sol: lp_sol,
+            iters,
+            recovered: false,
+            extra_tel,
         };
-        lp_sol = lp_solver.solve_with_bounds(node_lb, node_ub, None, &retry_cfg);
-        iters += lp_sol.iters;
     }
-    (lp_sol, iters)
+    if basis.is_some() && !budget.is_time_exceeded() {
+        let rem = lp_cfg.max_iters.saturating_sub(iters);
+        if rem > 0 {
+            let retry_cfg = LpConfig {
+                max_iters: rem,
+                time_limit_s: budget.lp_time_limit_s(lp_cfg.time_limit_s),
+                use_scaling: true,
+                ..lp_cfg.clone()
+            };
+            lp_sol = lp_solver.solve_with_bounds(bounds.0, bounds.1, None, &retry_cfg);
+            iters += lp_sol.iters;
+        }
+    }
+    if lp_sol.status == LpStatus::NumericalError && !budget.is_time_exceeded() {
+        let rem = lp_cfg.max_iters.saturating_sub(iters);
+        if rem > 0 {
+            let (mut unscaled, sol) = solve_unscaled_fallback(lp, bounds, lp_cfg, rem, budget);
+            iters += sol.iters;
+            extra_tel = Some(unscaled.take_telemetry());
+            lp_sol = sol;
+        }
+    }
+    let recovered = matches!(
+        lp_sol.status,
+        LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible
+    );
+    NodeLpOut {
+        sol: lp_sol,
+        iters,
+        recovered,
+        extra_tel,
+    }
 }
 
 pub(super) fn node_safe_dual(sol: &LpSolution, dual: f64, sense: ObjSense, integral: bool) -> f64 {
@@ -146,10 +180,7 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
     }
     if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
         st.last_log_nodes = st.nodes_processed;
-        let cur_min_db = st
-            .open_nodes
-            .peek()
-            .map_or(node.dual_bound, |t| t.dual_bound.min(node.dual_bound));
+        let cur_min_db = st.current_dual_bound(Some(node.dual_bound));
         eprintln!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
             st.nodes_processed,
@@ -239,14 +270,22 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         st.inc.min_obj,
         env.obj_is_integral,
     );
-    let (lp_sol, iters) = solve_node_lp_with_retry(
+    let lp_out = solve_node_lp_with_retry(
         &mut st.lp_solver,
-        &st.node_lb,
-        &st.node_ub,
+        &st.lp,
+        (&st.node_lb, &st.node_ub),
         node.basis.as_deref(),
         &lp_cfg,
+        env.budget,
     );
-    st.metrics.lp_iters += iters;
+    st.metrics.lp_iters += lp_out.iters;
+    if let Some(tel) = lp_out.extra_tel {
+        st.metrics.telemetry.lp.merge(&tel);
+    }
+    if lp_out.recovered {
+        st.metrics.telemetry.search.numerical_recoveries += 1;
+    }
+    let lp_sol = lp_out.sol;
 
     match lp_sol.status {
         LpStatus::Infeasible => {
@@ -262,10 +301,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
             st.plunge_steps = 0;
             return LoopControl::Continue;
         }
-        LpStatus::TimeLimit
-        | LpStatus::IterationLimit
-        | LpStatus::NumericalError
-        | LpStatus::Unbounded => {
+        LpStatus::TimeLimit | LpStatus::IterationLimit => {
             st.open_nodes.push(node);
             st.incomplete = true;
             st.stop_reason = if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -276,6 +312,14 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
                 SolveStatus::TimeLimit
             };
             return LoopControl::Break;
+        }
+        LpStatus::NumericalError | LpStatus::Unbounded => {
+            st.plunge_steps = 0;
+            return if st.record_unresolved_node(node) {
+                LoopControl::Break
+            } else {
+                LoopControl::Continue
+            };
         }
         LpStatus::DualCutoff | LpStatus::Optimal => {}
     }
@@ -314,13 +358,7 @@ fn handle_serial_integral_leaf(
         &mut st.metrics.telemetry.lp,
     ) {
         IntegralLeafOutcome::Verified(orig_vals) => {
-            st.inc.try_accept(
-                env.orig_problem,
-                orig_vals,
-                node_id,
-                env.budget,
-                &mut st.trace,
-            );
+            st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
             st.metrics.telemetry.search.nodes_integral += 1;
             if !st.maybe_propagate_global_units() {
                 st.open_nodes.clear();
@@ -349,13 +387,7 @@ fn handle_serial_integral_leaf(
         }
         IntegralLeafOutcome::Unresolved { incumbent } => {
             if let Some(orig_vals) = incumbent {
-                st.inc.try_accept(
-                    env.orig_problem,
-                    orig_vals,
-                    node_id,
-                    env.budget,
-                    &mut st.trace,
-                );
+                st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
             }
             st.incomplete = true;
             st.stop_reason = SolveStatus::Unknown;
@@ -419,21 +451,25 @@ fn process_optimal_serial_node(
         return ctrl;
     }
 
-    if env.config.enable_heuristics
-        && run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol)
-    {
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
-        st.plunge_steps = 0;
-        return LoopControl::Continue;
+    if env.config.enable_heuristics {
+        let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol);
+        st.fathom_unresolved_nodes();
+        if pruned {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.plunge_steps = 0;
+            return LoopControl::Continue;
+        }
     }
 
-    if try_shallow_node_cuts(
+    let cut_pruned = try_shallow_node_cuts(
         env,
         st,
         &mut node,
         (&lp_sol, dbg_in_node),
         &mut node_safe_min_dual,
-    ) {
+    );
+    st.fathom_unresolved_nodes();
+    if cut_pruned {
         return LoopControl::Continue;
     }
 
