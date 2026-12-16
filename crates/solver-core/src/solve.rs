@@ -5,7 +5,11 @@ use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
-use crate::problem::{MipProblem, ObjSense, RowSense};
+use crate::problem::{MipProblem, RowSense};
+use crate::reformulate::components::{ComponentSolveEnv, solve_decomposed_components};
+use crate::reformulate::lattice::{
+    ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
+};
 use crate::reformulate::{PatternReformulation, ReformulatedMip, try_pattern_reformulation};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
@@ -73,17 +77,26 @@ struct FinishMetrics {
     telemetry: SubsystemTelemetry,
 }
 
+#[derive(Clone, Copy)]
+struct StageFlags {
+    allow_pattern: bool,
+    allow_components: bool,
+}
+
 /// Runs the MIP solver on `problem` with `config`.
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
-    solve_mip_inner(problem, config, true)
+    solve_mip_inner(
+        problem,
+        config,
+        StageFlags {
+            allow_pattern: true,
+            allow_components: true,
+        },
+    )
 }
 
-fn solve_mip_inner(
-    problem: &MipProblem,
-    config: &SolveConfig,
-    allow_reformulation: bool,
-) -> SolveOutput {
+fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags) -> SolveOutput {
     let solve_timer = Timer::start();
     let budget = Budget::from_config(
         config.deterministic,
@@ -125,24 +138,35 @@ fn solve_mip_inner(
         return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
     }
 
-    // Stage 1.5: Exact identical-block pattern reformulation (Dantzig-Wolfe aggregation).
-    if allow_reformulation && config.toggles.is_enabled(Component::PatternReformulation) {
-        let ctx = ReformCtx {
-            problem,
-            config,
-            pre: &pre,
-            budget,
-            solve_timer,
-            presolve_s,
-            pre_telemetry: &pre_telemetry,
-        };
-        if let Some(output) = try_stage_reformulation(&ctx, &mut trace) {
-            return output;
-        }
+    // Stage 1.5: Exact identical-block pattern reformulation & connected-component decomposition.
+    let ctx = ReformCtx {
+        problem,
+        config,
+        pre: &pre,
+        budget,
+        solve_timer,
+        presolve_s,
+        pre_telemetry: &pre_telemetry,
+    };
+    if flags.allow_pattern
+        && config.toggles.is_enabled(Component::PatternReformulation)
+        && let Some(output) = try_stage_reformulation(&ctx, &mut trace)
+    {
+        return output;
+    }
+    if flags.allow_components
+        && config.toggles.is_enabled(Component::ConnectedComponents)
+        && let Some(output) = try_stage_components(&ctx, &mut trace)
+    {
+        return output;
     }
 
-    // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex.
-    let (search_cfg, cut_cfg) = build_stage_configs(config, budget);
+    // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex (and certified GCD lattice scaling).
+    run_search_stage(&ctx, trace)
+}
+
+fn run_search_stage(ctx: &ReformCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput {
+    let (search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
     let mut hook = |reduced: &MipProblem,
                     map: &crate::presolve::PresolveMap,
                     lp: &mut crate::lp::LpProblem,
@@ -160,37 +184,45 @@ fn solve_mip_inner(
         run_root_cut_loop(&env, lp, basis, primal, lp_iters, telemetry)
     };
 
+    let scaled = ScaledSearchModels::try_build(ctx.problem, &ctx.pre.reduced);
+    let (sp_orig, sp_reduced) = scaled
+        .as_ref()
+        .map_or((ctx.problem, &ctx.pre.reduced), |sc| {
+            (&sc.scaled_orig, &sc.scaled_reduced)
+        });
     let sp = SearchProblem {
-        orig: problem,
-        reduced: &pre.reduced,
-        map: &pre.map,
-        initial_conflicts: &pre.binary_conflicts,
+        orig: sp_orig,
+        reduced: sp_reduced,
+        map: &ctx.pre.map,
+        initial_conflicts: &ctx.pre.binary_conflicts,
     };
-    let out = run_branch_and_bound(
+    let mut out = run_branch_and_bound(
         &sp,
         &search_cfg,
-        config.debug_solution.as_ref(),
-        budget,
+        ctx.config.debug_solution.as_ref(),
+        ctx.budget,
         trace,
         Some(&mut hook),
     );
 
-    let metrics = build_search_finish_metrics(&out, presolve_s, &pre_telemetry);
-    let dual_bound = out
-        .dual_bound
-        .or_else(|| compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub));
-    let solution = out.solution.map(|values| Solution {
-        obj_value: problem.eval_obj(&values),
-        values,
-    });
-    let outcome = VerifiedOutcome::new(
-        problem.obj_sense,
-        out.status,
-        out.primal_bound,
-        dual_bound,
-        solution,
+    let metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
+    let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
+    let outcome = finalize_search_outcome(
+        ctx.problem,
+        &ctx.pre.reduced,
+        scaled.as_ref(),
+        &mut out,
+        fallback_dual,
+        ctx.config.debug_solution.as_ref(),
     );
-    finish_output(problem, config, outcome, metrics, solve_timer, out.trace)
+    finish_output(
+        ctx.problem,
+        ctx.config,
+        outcome,
+        metrics,
+        ctx.solve_timer,
+        out.trace,
+    )
 }
 
 struct ReformCtx<'a> {
@@ -201,6 +233,46 @@ struct ReformCtx<'a> {
     solve_timer: Timer,
     presolve_s: f64,
     pre_telemetry: &'a SubsystemTelemetry,
+}
+
+fn try_stage_components(ctx: &ReformCtx<'_>, trace: &mut Vec<TraceEvent>) -> Option<SolveOutput> {
+    let env = ComponentSolveEnv {
+        orig_problem: ctx.problem,
+        pre: ctx.pre,
+        config: ctx.config,
+        budget: ctx.budget,
+        solve_timer: ctx.solve_timer,
+        presolve_s: ctx.presolve_s,
+    };
+    let mut out_trace = std::mem::take(trace);
+    let Some(comp_res) = solve_decomposed_components(&env, &mut out_trace, |sub, sub_cfg| {
+        solve_mip_inner(
+            sub,
+            sub_cfg,
+            StageFlags {
+                allow_pattern: true,
+                allow_components: false,
+            },
+        )
+    }) else {
+        *trace = out_trace;
+        return None;
+    };
+    let metrics = FinishMetrics {
+        nodes: comp_res.nodes,
+        lp_iters: comp_res.lp_iters,
+        cuts_applied: comp_res.cuts_applied,
+        phases: comp_res.phases,
+        telemetry: ctx.pre_telemetry.clone(),
+    };
+    Some(finish_output(
+        ctx.problem,
+        ctx.config,
+        comp_res.outcome,
+        metrics,
+        ctx.solve_timer,
+        out_trace,
+    ))
 }
 
 fn try_stage_reformulation(
@@ -281,7 +353,14 @@ fn solve_via_reformulation(
         verbose: ctx.config.verbose,
         toggles: ctx.config.toggles.clone(),
     };
-    let sub_out = solve_mip_inner(&ref_mip.model, &sub_cfg, false);
+    let sub_out = solve_mip_inner(
+        &ref_mip.model,
+        &sub_cfg,
+        StageFlags {
+            allow_pattern: false,
+            allow_components: false,
+        },
+    );
 
     let verified_sol = sub_out.solution.as_ref().and_then(|sol| {
         let pre_vals = ref_mip.reconstruct_presolved(&sol.values)?;
@@ -513,37 +592,6 @@ fn resolve_presolve_outcome(
             )
         }),
     }
-}
-
-fn compute_box_dual_bound(problem: &MipProblem, lb: &[f64], ub: &[f64]) -> Option<f64> {
-    let mut bound = problem.obj_offset;
-    for (idx, var) in problem.vars.iter().enumerate() {
-        let c = var.obj;
-        if c == 0.0 {
-            continue;
-        }
-        let contrib = match problem.obj_sense {
-            ObjSense::Minimize => {
-                if c > 0.0 {
-                    c * lb[idx]
-                } else {
-                    c * ub[idx]
-                }
-            }
-            ObjSense::Maximize => {
-                if c > 0.0 {
-                    c * ub[idx]
-                } else {
-                    c * lb[idx]
-                }
-            }
-        };
-        if !contrib.is_finite() {
-            return None;
-        }
-        bound += contrib;
-    }
-    Some(bound)
 }
 
 fn finish_output(
