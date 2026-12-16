@@ -10,8 +10,11 @@
 //! - Neumaier-Shcherbina safe dual bounding on the unscaled, unperturbed problem.
 //! - Full basis warm-starting for child B&B nodes and cutting-plane rounds.
 
+use std::sync::Arc;
+
 use crate::budget::{Budget, Timer};
 use crate::lp::lu::{BasisFactor, SparseVec};
+use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
     clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
@@ -25,142 +28,20 @@ const PIVOT_TOL: f64 = 1e-9;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
 const MAX_REFACTOR_FREQ: usize = 240;
 
-/// Power-of-two Ruiz row/column scaling factors (`A_hat = R A C`).
-#[derive(Debug, Clone)]
-struct Scaling {
-    row_scale: Vec<f64>,
-    col_scale: Vec<f64>,
-}
-
-impl Scaling {
-    fn identity(num_rows: usize, num_cols: usize) -> Self {
-        Self {
-            row_scale: vec![1.0; num_rows],
-            col_scale: vec![1.0; num_cols],
-        }
-    }
-
-    fn compute(lp: &LpProblem) -> Self {
-        let m = lp.num_rows;
-        let n = lp.num_cols;
-        if m == 0 || n == 0 {
-            return Self::identity(m, n);
-        }
-
-        // Check dynamic range before scaling: skip if already well-conditioned.
-        let mut min_a = f64::INFINITY;
-        let mut max_a = 0.0_f64;
-        for &v in &lp.row_vals {
-            let a = v.abs();
-            if a > 0.0 {
-                min_a = min_a.min(a);
-                max_a = max_a.max(a);
-            }
-        }
-        if max_a <= 0.0 || (max_a / min_a <= 16.0 && (0.125..=16.0).contains(&max_a)) {
-            return Self::identity(m, n);
-        }
-
-        let mut row_scale = vec![1.0_f64; m];
-        let mut col_scale = vec![1.0_f64; n];
-
-        for _pass in 0..8 {
-            let mut max_change = 1.0_f64;
-
-            // Row scaling: equilibrate row infinity norms.
-            for r in 0..m {
-                let mut r_max = 0.0_f64;
-                for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-                    let c = lp.row_cols[pos];
-                    let v = (lp.row_vals[pos] * row_scale[r] * col_scale[c]).abs();
-                    r_max = r_max.max(v);
-                }
-                if r_max > 1e-15 {
-                    let s = round_pow2(1.0 / r_max.sqrt());
-                    let next = clamp_pow2(row_scale[r] * s);
-                    let ratio = (next / row_scale[r]).max(row_scale[r] / next);
-                    max_change = max_change.max(ratio);
-                    row_scale[r] = next;
-                }
-            }
-
-            // Column scaling: equilibrate column infinity norms.
-            for c in 0..n {
-                let mut c_max = 0.0_f64;
-                for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
-                    let r = lp.col_rows[pos];
-                    let v = (lp.col_vals[pos] * row_scale[r] * col_scale[c]).abs();
-                    c_max = c_max.max(v);
-                }
-                if c_max > 1e-15 {
-                    let s = round_pow2(1.0 / c_max.sqrt());
-                    let next = clamp_pow2(col_scale[c] * s);
-                    let ratio = (next / col_scale[c]).max(col_scale[c] / next);
-                    max_change = max_change.max(ratio);
-                    col_scale[c] = next;
-                }
-            }
-
-            if max_change <= 1.01 {
-                break;
-            }
-        }
-
-        Self {
-            row_scale,
-            col_scale,
-        }
-    }
-}
-
-fn round_pow2(x: f64) -> f64 {
-    if !x.is_finite() || x <= 0.0 {
-        return 1.0;
-    }
-    let exp = x.log2().round().clamp(-24.0, 24.0) as i32;
-    2.0_f64.powi(exp)
-}
-
-fn clamp_pow2(x: f64) -> f64 {
-    let exp = x.log2().round().clamp(-20.0, 20.0) as i32;
-    2.0_f64.powi(exp)
-}
-
 /// Persistent stateful Revised Dual Simplex LP solver.
 ///
-/// Precomputes Ruiz scaling and scaled CSC/CSR matrices once per LP structure and
-/// reuses scratch buffers and live LU basis factorizations across B&B nodes,
+/// Shares immutable Ruiz-scaled CSC/CSR problem data via `Arc<ScaledLpModel>` and
+/// reuses private scratch buffers and live LU basis factorizations across B&B nodes,
 /// strong-branching probes, diving steps, and polishing solves.
 #[derive(Debug, Clone)]
 pub struct DualSimplexSolver {
-    orig_sense: ObjSense,
-    min_obj_offset: f64,
-    trivially_infeasible: bool,
-    orig_obj: Vec<f64>,
-    orig_col_lb: Vec<f64>,
-    orig_col_ub: Vec<f64>,
-    orig_row_lhs: Vec<f64>,
-    orig_row_rhs: Vec<f64>,
-    orig_col_starts: Vec<usize>,
-    orig_col_rows: Vec<usize>,
-    orig_col_vals: Vec<f64>,
+    model: Arc<ScaledLpModel>,
 
-    scaling: Scaling,
-    num_cols: usize,
-    num_rows: usize,
-    total_vars: usize,
+    // Active unscaled structural bounds for the current solve (updated per node/probe).
+    cur_col_lb: Vec<f64>,
+    cur_col_ub: Vec<f64>,
 
-    // Scaled matrix A_hat in CSC and CSR.
-    col_starts: Vec<usize>,
-    col_rows: Vec<usize>,
-    col_vals: Vec<f64>,
-    row_starts: Vec<usize>,
-    row_cols: Vec<usize>,
-    row_vals: Vec<f64>,
-
-    // Unperturbed base scaled costs and working scaled bounds/costs for `total_vars = n + m`.
-    base_cost: Vec<f64>,
-    base_max_abs_cost: f64,
+    // Working scaled bounds/costs for `num_total = n + m`.
     cost_dirty: bool,
     lb: Vec<f64>,
     ub: Vec<f64>,
@@ -372,87 +253,34 @@ fn solve_zero_row_from_slices(
 impl DualSimplexSolver {
     /// Builds a persistent `DualSimplexSolver` for the fixed matrix structure of `lp`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn new(lp: &LpProblem, use_scaling: bool) -> Self {
-        let n = lp.num_cols;
-        let m = lp.num_rows;
-        let total = n + m;
-        let scaling = if use_scaling && m > 0 {
-            Scaling::compute(lp)
-        } else {
-            Scaling::identity(m, n)
-        };
+        Self::from_shared_model(ScaledLpModel::from_lp_with_scaling(lp, use_scaling))
+    }
 
-        // Build scaled CSC and CSR matrices once.
-        let mut col_vals = Vec::with_capacity(lp.col_vals.len());
-        for c in 0..n {
-            let cs = scaling.col_scale[c];
-            for pos in lp.col_starts[c]..lp.col_starts[c + 1] {
-                let r = lp.col_rows[pos];
-                col_vals.push(lp.col_vals[pos] * scaling.row_scale[r] * cs);
-            }
-        }
-        let mut row_vals = Vec::with_capacity(lp.row_vals.len());
-        for r in 0..m {
-            let rs = scaling.row_scale[r];
-            for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-                let c = lp.row_cols[pos];
-                row_vals.push(lp.row_vals[pos] * rs * scaling.col_scale[c]);
-            }
-        }
+    /// Builds a persistent `DualSimplexSolver` sharing an immutable [`ScaledLpModel`].
+    #[must_use]
+    pub fn from_shared_model(model: Arc<ScaledLpModel>) -> Self {
+        let n = model.num_cols();
+        let m = model.num_rows();
+        let total = model.num_total();
 
-        // Build scaled bounds and base costs for structural + logical variables.
-        let mut lb = Vec::with_capacity(total);
-        let mut ub = Vec::with_capacity(total);
-        let mut base_cost = Vec::with_capacity(total);
-        let mut base_max_abs_cost = 1.0_f64;
-
-        for j in 0..n {
-            let cs = scaling.col_scale[j];
-            lb.push(scale_bound(lp.col_lb[j], 1.0 / cs));
-            ub.push(scale_bound(lp.col_ub[j], 1.0 / cs));
-            let c = lp.obj[j] * cs;
-            base_max_abs_cost = base_max_abs_cost.max(c.abs());
-            base_cost.push(c);
-        }
-        for i in 0..m {
-            let rs = scaling.row_scale[i];
-            lb.push(scale_bound(lp.row_lhs[i], rs));
-            ub.push(scale_bound(lp.row_rhs[i], rs));
-            base_cost.push(0.0);
-        }
-
-        let b = Basis::all_logical(n, m, &lb[..n], &ub[..n], &base_cost[..n]);
+        let lb = model.base_lb().to_vec();
+        let ub = model.base_ub().to_vec();
+        let cost = model.base_cost().to_vec();
+        let max_abs_cost = model.base_max_abs_cost();
+        let cur_col_lb = model.orig_col_lb().to_vec();
+        let cur_col_ub = model.orig_col_ub().to_vec();
+        let b = Basis::all_logical(n, m, &lb[..n], &ub[..n], &cost[..n]);
 
         Self {
-            orig_sense: lp.orig_sense,
-            min_obj_offset: lp.min_obj_offset,
-            trivially_infeasible: lp.trivially_infeasible,
-            orig_obj: lp.obj.clone(),
-            orig_col_lb: lp.col_lb.clone(),
-            orig_col_ub: lp.col_ub.clone(),
-            orig_row_lhs: lp.row_lhs.clone(),
-            orig_row_rhs: lp.row_rhs.clone(),
-            orig_col_starts: lp.col_starts.clone(),
-            orig_col_rows: lp.col_rows.clone(),
-            orig_col_vals: lp.col_vals.clone(),
-            scaling,
-            num_cols: n,
-            num_rows: m,
-            total_vars: total,
-            col_starts: lp.col_starts.clone(),
-            col_rows: lp.col_rows.clone(),
-            col_vals,
-            row_starts: lp.row_starts.clone(),
-            row_cols: lp.row_cols.clone(),
-            row_vals,
-            cost: base_cost.clone(),
-            base_cost,
-            base_max_abs_cost,
+            model,
+            cur_col_lb,
+            cur_col_ub,
             cost_dirty: false,
             lb,
             ub,
-            max_abs_cost: base_max_abs_cost,
+            cost,
+            max_abs_cost,
             basic_vars: b.basic_vars,
             var_status: b.var_status,
             x_basic: vec![0.0; m],
@@ -486,6 +314,21 @@ impl DualSimplexSolver {
             solve_telemetry: LpTelemetry::default(),
             accum_telemetry: SolverTelemetryAcc::default(),
         }
+    }
+
+    /// Returns a cloned handle to this solver's shared immutable [`ScaledLpModel`].
+    #[inline]
+    #[must_use]
+    pub fn shared_model(&self) -> Arc<ScaledLpModel> {
+        Arc::clone(&self.model)
+    }
+
+    /// Creates a fresh solver workspace sharing the exact same immutable [`ScaledLpModel`]
+    /// without copying the active LU basis factorization or scratch buffers.
+    #[inline]
+    #[must_use]
+    pub fn clone_fresh_workspace(&self) -> Self {
+        Self::from_shared_model(Arc::clone(&self.model))
     }
 
     /// Drains and returns accumulated LP telemetry since construction or the previous drain.
@@ -539,13 +382,19 @@ impl DualSimplexSolver {
         initial_basis: Option<&Basis>,
         config: &LpConfig,
     ) -> LpSolution {
-        let n = self.num_cols;
-        let m = self.num_rows;
+        let n = self.model.num_cols();
+        let m = self.model.num_rows();
+        let total = self.model.num_total();
 
-        if self.trivially_infeasible
-            || has_infeasible_bounds_slices(col_lb, col_ub, &self.orig_row_lhs, &self.orig_row_rhs)
+        if self.model.trivially_infeasible()
+            || has_infeasible_bounds_slices(
+                col_lb,
+                col_ub,
+                self.model.orig_row_lhs(),
+                self.model.orig_row_rhs(),
+            )
         {
-            let active_obj = obj_override.unwrap_or(&self.orig_obj);
+            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
             let basis = initial_basis
                 .cloned()
                 .unwrap_or_else(|| Basis::all_logical(n, m, col_lb, col_ub, active_obj));
@@ -553,10 +402,10 @@ impl DualSimplexSolver {
         }
 
         if m == 0 {
-            let active_obj = obj_override.unwrap_or(&self.orig_obj);
+            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
             return solve_zero_row_from_slices(
-                self.orig_sense,
-                self.min_obj_offset,
+                self.model.orig_sense(),
+                self.model.min_obj_offset(),
                 col_lb,
                 col_ub,
                 active_obj,
@@ -575,10 +424,11 @@ impl DualSimplexSolver {
         self.rng_state = if rng == 0 { 1 } else { rng };
 
         // Update unscaled & scaled structural bounds.
-        self.orig_col_lb.copy_from_slice(col_lb);
-        self.orig_col_ub.copy_from_slice(col_ub);
+        self.cur_col_lb.copy_from_slice(col_lb);
+        self.cur_col_ub.copy_from_slice(col_ub);
+        let col_scale = self.model.col_scale();
         for j in 0..n {
-            let inv_cs = 1.0 / self.scaling.col_scale[j];
+            let inv_cs = 1.0 / col_scale[j];
             self.lb[j] = scale_bound(col_lb[j], inv_cs);
             self.ub[j] = scale_bound(col_ub[j], inv_cs);
         }
@@ -587,7 +437,7 @@ impl DualSimplexSolver {
         if let Some(custom_obj) = obj_override {
             let mut max_c = 1.0_f64;
             for j in 0..n {
-                let c = custom_obj[j] * self.scaling.col_scale[j];
+                let c = custom_obj[j] * col_scale[j];
                 max_c = max_c.max(c.abs());
                 self.cost[j] = c;
             }
@@ -598,8 +448,8 @@ impl DualSimplexSolver {
             self.cost_dirty = true;
             self.factor_valid = false;
         } else if self.cost_dirty {
-            self.cost.copy_from_slice(&self.base_cost);
-            self.max_abs_cost = self.base_max_abs_cost;
+            self.cost.copy_from_slice(self.model.base_cost());
+            self.max_abs_cost = self.model.base_max_abs_cost();
             self.cost_dirty = false;
             self.factor_valid = false;
         }
@@ -610,7 +460,7 @@ impl DualSimplexSolver {
             && self.factor.num_etas() < refactor_freq / 2
             && initial_basis.is_some_and(|b| {
                 b.basic_vars.len() == m
-                    && b.var_status.len() == self.total_vars
+                    && b.var_status.len() == total
                     && b.basic_vars == self.basic_vars
             });
 
@@ -625,7 +475,7 @@ impl DualSimplexSolver {
             self.align_nonbasic_statuses();
         } else {
             match initial_basis {
-                Some(b) if b.basic_vars.len() == m && b.var_status.len() == self.total_vars => {
+                Some(b) if b.basic_vars.len() == m && b.var_status.len() == total => {
                     self.solve_telemetry.warm_starts = 1;
                     self.basic_vars.copy_from_slice(&b.basic_vars);
                     self.var_status.copy_from_slice(&b.var_status);
@@ -711,7 +561,7 @@ impl DualSimplexSolver {
         let orig_lb = self.lb.clone();
         let orig_ub = self.ub.clone();
 
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             let l_fin = orig_lb[v].is_finite();
             let u_fin = orig_ub[v].is_finite();
             let (pl, pu) = match (l_fin, u_fin) {
@@ -763,7 +613,7 @@ impl DualSimplexSolver {
         // With c = 0, every basis is dual feasible with d = 0.
         self.dual_y.fill(0.0);
         self.reduced_costs.fill(0.0);
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             if !matches!(self.var_status[v], VarStatus::Basic(_)) {
                 self.var_status[v] = default_nonbasic_status(self.lb[v], self.ub[v], 0.0);
             }
@@ -794,7 +644,7 @@ impl DualSimplexSolver {
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
     ) -> PhaseResult {
-        let m = self.num_rows;
+        let m = self.model.num_rows();
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let mut stall_iters = 0u64;
         let mut perturbed = false;
@@ -941,8 +791,9 @@ impl DualSimplexSolver {
                 // Extract unscaled Farkas dual ray `y_r = (-leaving_sign) * rho[r] * row_scale[r]`.
                 let ray_sign = -leaving_sign;
                 let mut ray: Vec<(usize, f64)> = Vec::with_capacity(self.rho.indices.len());
+                let row_scale = self.model.row_scale();
                 for (&r, &val) in self.rho.indices.iter().zip(self.rho.values.iter()) {
-                    let yr = ray_sign * val * self.scaling.row_scale[r];
+                    let yr = ray_sign * val * row_scale[r];
                     if yr.abs() > 1e-12 && yr.is_finite() {
                         ray.push((r, yr));
                     }
@@ -1152,7 +1003,7 @@ impl DualSimplexSolver {
         let p_tol = self.config.primal_tol;
         self.infeas_rows.clear();
         self.in_infeas.fill(false);
-        for p in 0..self.num_rows {
+        for p in 0..self.model.num_rows() {
             let v = self.basic_vars[p];
             let x = self.x_basic[p];
             if x < self.lb[v] - p_tol || x > self.ub[v] + p_tol {
@@ -1224,15 +1075,18 @@ impl DualSimplexSolver {
         let stamp = self.row_alpha_stamp;
         self.row_alpha_idx.clear();
 
-        let n = self.num_cols;
+        let n = self.model.num_cols();
+        let row_starts = self.model.row_starts();
+        let row_cols = self.model.row_cols();
+        let row_vals = self.model.row_vals();
         for (&r, &rho_r) in self.rho.indices.iter().zip(self.rho.values.iter()) {
             // Structural columns touching row r via CSR.
-            for pos in self.row_starts[r]..self.row_starts[r + 1] {
-                let c = self.row_cols[pos];
+            for pos in row_starts[r]..row_starts[r + 1] {
+                let c = row_cols[pos];
                 if matches!(self.var_status[c], VarStatus::Basic(_) | VarStatus::Fixed) {
                     continue;
                 }
-                let contrib = rho_r * self.row_vals[pos];
+                let contrib = rho_r * row_vals[pos];
                 if self.row_alpha_mark[c] == stamp {
                     self.row_alpha_vals[c] += contrib;
                 } else {
@@ -1505,7 +1359,11 @@ impl DualSimplexSolver {
     fn apply_bound_flips(&mut self) {
         self.flip_rhs.fill(0.0);
         let mut any_nz = false;
-        let n = self.num_cols;
+        let n = self.model.num_cols();
+        let m = self.model.num_rows();
+        let col_starts = self.model.col_starts();
+        let col_rows = self.model.col_rows();
+        let col_vals = self.model.col_vals();
 
         for idx in 0..self.flips_buf.len() {
             let j = self.flips_buf[idx];
@@ -1525,8 +1383,8 @@ impl DualSimplexSolver {
             }
             any_nz = true;
             if j < n {
-                for pos in self.col_starts[j]..self.col_starts[j + 1] {
-                    self.flip_rhs[self.col_rows[pos]] += self.col_vals[pos] * delta;
+                for pos in col_starts[j]..col_starts[j + 1] {
+                    self.flip_rhs[col_rows[pos]] += col_vals[pos] * delta;
                 }
             } else {
                 self.flip_rhs[j - n] -= delta;
@@ -1535,7 +1393,7 @@ impl DualSimplexSolver {
 
         if any_nz {
             self.factor.ftran_dense(&mut self.flip_rhs);
-            for i in 0..self.num_rows {
+            for i in 0..m {
                 let d = self.flip_rhs[i];
                 if d != 0.0 {
                     self.x_basic[i] -= d;
@@ -1546,14 +1404,16 @@ impl DualSimplexSolver {
     }
 
     fn ftran_var_col(&mut self, var: usize) {
-        let n = self.num_cols;
+        let n = self.model.num_cols();
         if var < n {
-            let start = self.col_starts[var];
-            let end = self.col_starts[var + 1];
+            let col_starts = self.model.col_starts();
+            let col_rows = self.model.col_rows();
+            let col_vals = self.model.col_vals();
+            let start = col_starts[var];
+            let end = col_starts[var + 1];
             self.col_entries.clear();
             for pos in start..end {
-                self.col_entries
-                    .push((self.col_rows[pos], self.col_vals[pos]));
+                self.col_entries.push((col_rows[pos], col_vals[pos]));
             }
             self.factor
                 .ftran_sparse_save_spike(&self.col_entries, &mut self.alpha_q);
@@ -1568,7 +1428,11 @@ impl DualSimplexSolver {
     /// Computes exact maximum unscaled primal row residual `||A x - s||_inf`.
     fn max_primal_row_residual(&mut self) -> f64 {
         self.flip_rhs.fill(0.0);
-        let n = self.num_cols;
+        let n = self.model.num_cols();
+        let m = self.model.num_rows();
+        let col_starts = self.model.col_starts();
+        let col_rows = self.model.col_rows();
+        let col_vals = self.model.col_vals();
         for j in 0..n {
             let x = match self.var_status[j] {
                 VarStatus::Basic(p) => self.x_basic[p],
@@ -1577,17 +1441,18 @@ impl DualSimplexSolver {
             if x == 0.0 {
                 continue;
             }
-            for pos in self.col_starts[j]..self.col_starts[j + 1] {
-                self.flip_rhs[self.col_rows[pos]] += self.col_vals[pos] * x;
+            for pos in col_starts[j]..col_starts[j + 1] {
+                self.flip_rhs[col_rows[pos]] += col_vals[pos] * x;
             }
         }
+        let row_scale = self.model.row_scale();
         let mut max_res = 0.0_f64;
-        for r in 0..self.num_rows {
+        for r in 0..m {
             let s = match self.var_status[n + r] {
                 VarStatus::Basic(p) => self.x_basic[p],
                 _ => self.nonbasic_val(n + r),
             };
-            let unscaled_res = (self.flip_rhs[r] - s).abs() / self.scaling.row_scale[r];
+            let unscaled_res = (self.flip_rhs[r] - s).abs() / row_scale[r];
             if unscaled_res > max_res {
                 max_res = unscaled_res;
             }
@@ -1596,16 +1461,16 @@ impl DualSimplexSolver {
     }
 
     fn refactorize_and_recompute(&mut self, reset_dse_if_singular: bool, cause: RefactorCause) {
-        let m = self.num_rows;
-        let n = self.num_cols;
+        let m = self.model.num_rows();
+        let n = self.model.num_cols();
         let mut cur_cause = cause;
 
         loop {
             let t_fac = Timer::start();
             let basic_vars = &self.basic_vars;
-            let col_starts = &self.col_starts;
-            let col_rows = &self.col_rows;
-            let col_vals = &self.col_vals;
+            let col_starts = self.model.col_starts();
+            let col_rows = self.model.col_rows();
+            let col_vals = self.model.col_vals();
 
             let res = self.factor.factorize(m, |pos, out| {
                 let v = basic_vars[pos];
@@ -1657,8 +1522,11 @@ impl DualSimplexSolver {
     }
 
     fn recompute_duals(&mut self) {
-        let m = self.num_rows;
-        let n = self.num_cols;
+        let m = self.model.num_rows();
+        let n = self.model.num_cols();
+        let col_starts = self.model.col_starts();
+        let col_rows = self.model.col_rows();
+        let col_vals = self.model.col_vals();
 
         for p in 0..m {
             self.dual_y[p] = self.cost[self.basic_vars[p]];
@@ -1671,8 +1539,8 @@ impl DualSimplexSolver {
                 self.reduced_costs[j] = 0.0;
             } else {
                 let mut dot = 0.0_f64;
-                for pos in self.col_starts[j]..self.col_starts[j + 1] {
-                    dot += self.col_vals[pos] * self.dual_y[self.col_rows[pos]];
+                for pos in col_starts[j]..col_starts[j + 1] {
+                    dot += col_vals[pos] * self.dual_y[col_rows[pos]];
                 }
                 self.reduced_costs[j] = self.cost[j] - dot;
             }
@@ -1688,8 +1556,11 @@ impl DualSimplexSolver {
     }
 
     fn recompute_primal(&mut self) {
-        let m = self.num_rows;
-        let n = self.num_cols;
+        let m = self.model.num_rows();
+        let n = self.model.num_cols();
+        let col_starts = self.model.col_starts();
+        let col_rows = self.model.col_rows();
+        let col_vals = self.model.col_vals();
         self.x_basic.fill(0.0);
 
         for j in 0..n {
@@ -1700,8 +1571,8 @@ impl DualSimplexSolver {
             if xj == 0.0 {
                 continue;
             }
-            for pos in self.col_starts[j]..self.col_starts[j + 1] {
-                self.x_basic[self.col_rows[pos]] -= self.col_vals[pos] * xj;
+            for pos in col_starts[j]..col_starts[j + 1] {
+                self.x_basic[col_rows[pos]] -= col_vals[pos] * xj;
             }
         }
         for r in 0..m {
@@ -1720,7 +1591,7 @@ impl DualSimplexSolver {
     }
 
     fn align_nonbasic_statuses(&mut self) {
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             if matches!(self.var_status[v], VarStatus::Basic(_)) {
                 continue;
             }
@@ -1734,7 +1605,7 @@ impl DualSimplexSolver {
     /// primal feasibility of an unperturbed basis is preserved.
     fn repair_dual_infeas_nonbasic(&mut self) {
         let d_tol = self.dual_tol();
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             match self.var_status[v] {
                 VarStatus::AtLower
                     if self.ub[v].is_finite()
@@ -1756,7 +1627,7 @@ impl DualSimplexSolver {
     }
 
     fn has_unbounded_dual_infeas(&self, d_tol: f64) -> bool {
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             let d = self.reduced_costs[v];
             let infeas = match self.var_status[v] {
                 VarStatus::AtLower => d < -d_tol && !self.ub[v].is_finite(),
@@ -1776,7 +1647,8 @@ impl DualSimplexSolver {
     /// one-sided or free variables without destroying primal feasibility).
     #[allow(clippy::too_many_lines)]
     fn run_primal_phase_ii_cleanup(&mut self) -> PhaseResult {
-        let m = self.num_rows;
+        let m = self.model.num_rows();
+        let total = self.model.num_total();
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let p_tol = self.config.primal_tol;
         let mut primal_iters = 0u64;
@@ -1795,7 +1667,7 @@ impl DualSimplexSolver {
             // 1. Primal pricing: find nonbasic variable with largest dual infeasibility.
             let d_tol = self.dual_tol();
             let mut best_q: Option<(usize, f64, f64)> = None; // (var, dir in {+1, -1}, viol)
-            for v in 0..self.total_vars {
+            for v in 0..total {
                 let d = self.reduced_costs[v];
                 let (dir, viol) = match self.var_status[v] {
                     VarStatus::AtLower if d < -d_tol => (1.0, -d),
@@ -1987,7 +1859,7 @@ impl DualSimplexSolver {
 
     fn max_dual_infeas(&self) -> f64 {
         let mut max_inf = 0.0_f64;
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             let d = self.reduced_costs[v];
             let inf = match self.var_status[v] {
                 VarStatus::AtLower => (-d).max(0.0),
@@ -2013,19 +1885,24 @@ impl DualSimplexSolver {
     }
 
     fn current_min_obj(&self) -> f64 {
-        let mut obj = self.min_obj_offset;
-        for p in 0..self.num_rows {
+        let mut obj = self.model.min_obj_offset();
+        for p in 0..self.model.num_rows() {
             let v = self.basic_vars[p];
             if self.cost[v] != 0.0 {
                 obj += self.cost[v] * self.x_basic[p];
             }
         }
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             if !matches!(self.var_status[v], VarStatus::Basic(_)) && self.cost[v] != 0.0 {
                 obj += self.cost[v] * self.nonbasic_val(v);
             }
         }
         obj
+    }
+
+    #[inline]
+    fn is_fixed_var(&self, v: usize) -> bool {
+        self.lb[v].is_finite() && self.ub[v].is_finite() && (self.ub[v] - self.lb[v]).abs() <= 1e-12
     }
 
     /// Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
@@ -2034,8 +1911,12 @@ impl DualSimplexSolver {
     /// Preserves dual feasibility on models with one-sided variables by restricting crash pivots
     /// to zero-cost or free structural columns whenever unbounded structural bounds exist.
     fn apply_triangular_crash_basis(&mut self) {
-        let n = self.num_cols;
-        let m = self.num_rows;
+        let (n, m) = (self.model.num_cols(), self.model.num_rows());
+        let (col_starts, col_rows, col_vals) = (
+            self.model.col_starts(),
+            self.model.col_rows(),
+            self.model.col_vals(),
+        );
 
         // Check if any structural variable lacks a finite bound (one-sided or free).
         let has_unbounded_struct =
@@ -2045,11 +1926,7 @@ impl DualSimplexSolver {
         let mut is_eq_row = vec![false; m];
         let mut eq_count = 0usize;
         for (r, slot) in is_eq_row.iter_mut().enumerate() {
-            let lv = n + r;
-            if self.lb[lv].is_finite()
-                && self.ub[lv].is_finite()
-                && (self.ub[lv] - self.lb[lv]).abs() <= 1e-12
-            {
+            if self.is_fixed_var(n + r) {
                 *slot = true;
                 eq_count += 1;
             }
@@ -2062,13 +1939,10 @@ impl DualSimplexSolver {
         // (priority_class, col_len, |cost|, col_idx).
         let mut cands: Vec<(u8, usize, f64, usize)> = Vec::new();
         for j in 0..n {
-            if self.lb[j].is_finite()
-                && self.ub[j].is_finite()
-                && (self.ub[j] - self.lb[j]).abs() <= 1e-12
-            {
+            if self.is_fixed_var(j) {
                 continue;
             }
-            let col_len = self.col_starts[j + 1] - self.col_starts[j];
+            let col_len = col_starts[j + 1] - col_starts[j];
             if col_len == 0 || col_len > 16 {
                 continue;
             }
@@ -2098,13 +1972,13 @@ impl DualSimplexSolver {
 
         let mut row_marked = vec![false; m];
         for (class, _, _, j) in cands {
-            let start = self.col_starts[j];
-            let end = self.col_starts[j + 1];
+            let start = col_starts[j];
+            let end = col_starts[j + 1];
             let mut max_abs = 0.0_f64;
             let mut touches_marked = false;
             for pos in start..end {
-                let r = self.col_rows[pos];
-                let a = self.col_vals[pos].abs();
+                let r = col_rows[pos];
+                let a = col_vals[pos].abs();
                 if a <= 1e-12 {
                     continue;
                 }
@@ -2124,11 +1998,11 @@ impl DualSimplexSolver {
             let piv_thresh = 0.1 * max_abs;
             let mut best_row: Option<(usize, f64)> = None;
             for pos in start..end {
-                let r = self.col_rows[pos];
+                let r = col_rows[pos];
                 if !is_eq_row[r] && class != 0 {
                     continue;
                 }
-                let a = self.col_vals[pos].abs();
+                let a = col_vals[pos].abs();
                 if a >= piv_thresh && best_row.is_none_or(|(_, ba)| a > ba) {
                     best_row = Some((r, a));
                 }
@@ -2147,7 +2021,7 @@ impl DualSimplexSolver {
 
     fn apply_cost_perturbation(&mut self) -> f64 {
         let base_mag = (1e-6 * self.max_abs_cost).clamp(1e-6, 1e-4);
-        for v in 0..self.total_vars {
+        for v in 0..self.model.num_total() {
             let shift = match self.var_status[v] {
                 VarStatus::AtLower => {
                     let u = self.next_rand_unit();
@@ -2181,31 +2055,34 @@ impl DualSimplexSolver {
         obj_override: Option<&[f64]>,
         want_safe_bound: bool,
     ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
-        let active_obj = obj_override.unwrap_or(&self.orig_obj);
-        let row_duals: Vec<f64> = (0..self.num_rows)
+        let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
+        let row_scale = self.model.row_scale();
+        let orig_row_lhs = self.model.orig_row_lhs();
+        let orig_row_rhs = self.model.orig_row_rhs();
+        let row_duals: Vec<f64> = (0..self.model.num_rows())
             .map(|i| {
                 clamp_row_dual(
-                    self.dual_y[i] * self.scaling.row_scale[i],
-                    self.orig_row_lhs[i],
-                    self.orig_row_rhs[i],
+                    self.dual_y[i] * row_scale[i],
+                    orig_row_lhs[i],
+                    orig_row_rhs[i],
                 )
             })
             .collect();
         let safe_in = SafeDualInput {
-            min_obj_offset: self.min_obj_offset,
+            min_obj_offset: self.model.min_obj_offset(),
             obj: active_obj,
-            col_lb: &self.orig_col_lb,
-            col_ub: &self.orig_col_ub,
-            row_lhs: &self.orig_row_lhs,
-            row_rhs: &self.orig_row_rhs,
-            col_starts: &self.orig_col_starts,
-            col_rows: &self.orig_col_rows,
-            col_vals: &self.orig_col_vals,
+            col_lb: &self.cur_col_lb,
+            col_ub: &self.cur_col_ub,
+            row_lhs: orig_row_lhs,
+            row_rhs: orig_row_rhs,
+            col_starts: self.model.col_starts(),
+            col_rows: self.model.col_rows(),
+            col_vals: self.model.orig_col_vals(),
         };
         let (rc, mut safe) =
             compute_unscaled_rc_and_safe_dual(&safe_in, &row_duals, want_safe_bound);
         if want_safe_bound && safe.is_none() {
-            let scales = (&self.scaling.col_scale[..], &self.scaling.row_scale[..]);
+            let scales = (self.model.col_scale(), row_scale);
             let factor = &mut self.factor;
             safe =
                 try_shifted_safe_dual(&safe_in, &row_duals, &rc, &self.basic_vars, scales, |dy| {
@@ -2220,18 +2097,19 @@ impl DualSimplexSolver {
     }
 
     fn build_solution(&mut self, status: LpStatus, obj_override: Option<&[f64]>) -> LpSolution {
-        let n = self.num_cols;
+        let n = self.model.num_cols();
+        let col_scale = self.model.col_scale();
         let mut primal = vec![0.0_f64; n];
         for j in 0..n {
             let scaled_x = match self.var_status[j] {
                 VarStatus::Basic(p) => self.x_basic[p],
                 _ => self.nonbasic_val(j),
             };
-            let mut x = scaled_x * self.scaling.col_scale[j];
-            if x < self.orig_col_lb[j] && self.orig_col_lb[j] - x <= 1e-7 {
-                x = self.orig_col_lb[j];
-            } else if x > self.orig_col_ub[j] && x - self.orig_col_ub[j] <= 1e-7 {
-                x = self.orig_col_ub[j];
+            let mut x = scaled_x * col_scale[j];
+            if x < self.cur_col_lb[j] && self.cur_col_lb[j] - x <= 1e-7 {
+                x = self.cur_col_lb[j];
+            } else if x > self.cur_col_ub[j] && x - self.cur_col_ub[j] <= 1e-7 {
+                x = self.cur_col_ub[j];
             }
             primal[j] = x;
         }
@@ -2244,20 +2122,21 @@ impl DualSimplexSolver {
         );
         let (row_duals, reduced_costs, min_safe_dual) =
             self.unscaled_duals_and_safe_bound(obj_override, want_safe);
-        let active_obj = obj_override.unwrap_or(&self.orig_obj);
+        let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
         let min_primal_obj = match status {
             LpStatus::Optimal => {
-                self.min_obj_offset + (0..n).map(|j| active_obj[j] * primal[j]).sum::<f64>()
+                self.model.min_obj_offset() + (0..n).map(|j| active_obj[j] * primal[j]).sum::<f64>()
             }
             LpStatus::Infeasible => f64::INFINITY,
             LpStatus::Unbounded => f64::NEG_INFINITY,
             _ => self.current_min_obj(),
         };
+        let orig_sense = self.model.orig_sense();
         LpSolution {
             status,
-            obj_value: to_orig_obj_sense(self.orig_sense, min_primal_obj),
+            obj_value: to_orig_obj_sense(orig_sense, min_primal_obj),
             safe_dual_bound: min_safe_dual
-                .map(|min_db| ExactLpDual(to_orig_obj_sense(self.orig_sense, min_db))),
+                .map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db))),
             primal,
             row_duals,
             reduced_costs,
@@ -2273,10 +2152,6 @@ impl DualSimplexSolver {
             telemetry: self.solve_telemetry,
         }
     }
-}
-
-fn scale_bound(b: f64, factor: f64) -> f64 {
-    if b.is_finite() { b * factor } else { b }
 }
 
 #[cfg(test)]
@@ -2970,5 +2845,201 @@ mod tests {
             (7.0 - 1e-5..=7.0 + 1e-12).contains(&db),
             "expected valid safe dual bound near 7.0, got {db}"
         );
+    }
+
+    #[test]
+    fn clone_shares_arc_model_and_isolates_workspace_mutations() {
+        let prob = MipProblem::new(
+            "shared_arc_isolation".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: -5.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 2.0,
+                    obj: -4.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 24.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![6.0, 4.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 6.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 2.0],
+                },
+                ConstraintRow {
+                    name: "r2".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![-1.0, 1.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let cfg = LpConfig::default();
+
+        let mut original = DualSimplexSolver::new(&lp, true);
+        let mut control = DualSimplexSolver::new(&lp, true);
+        let root_sol = original.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        let ctrl_root = control.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(root_sol.status, LpStatus::Optimal);
+        assert!((root_sol.obj_value - (-21.0)).abs() < 1e-9);
+        assert_sols_bit_identical(&root_sol, &ctrl_root);
+
+        let mut cloned = original.clone();
+        let mut fresh = original.clone_fresh_workspace();
+        assert!(Arc::ptr_eq(
+            &original.shared_model(),
+            &cloned.shared_model()
+        ));
+        assert!(Arc::ptr_eq(&original.shared_model(), &fresh.shared_model()));
+
+        // Mutate bounds & objective heavily on the clone and fresh workspace.
+        let mut tight_ub = lp.col_ub.clone();
+        tight_ub[1] = 1.0;
+        let clone_sol =
+            cloned.solve_with_bounds(&lp.col_lb, &tight_ub, Some(&root_sol.basis), &cfg);
+        assert_eq!(clone_sol.status, LpStatus::Optimal);
+        assert!((clone_sol.obj_value - (-62.0 / 3.0)).abs() < 1e-8);
+
+        let override_sol =
+            cloned.solve_with_bounds_and_obj(&lp.col_lb, &lp.col_ub, Some(&[1.0, 1.0]), None, &cfg);
+        assert_eq!(override_sol.status, LpStatus::Optimal);
+        assert!(override_sol.obj_value.abs() < 1e-9);
+
+        let fresh_sol = fresh.solve_with_bounds(&[0.0, 0.0], &[0.0, 2.0], None, &cfg);
+        assert_eq!(fresh_sol.status, LpStatus::Optimal);
+        assert!((fresh_sol.obj_value - (-4.0)).abs() < 1e-9);
+
+        // Original solver state must remain completely unaffected and bit-identical to `control`.
+        let orig_again =
+            original.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root_sol.basis), &cfg);
+        let ctrl_again =
+            control.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&ctrl_root.basis), &cfg);
+        assert_eq!(orig_again.status, LpStatus::Optimal);
+        assert_sols_bit_identical(&orig_again, &ctrl_again);
+        assert_eq!(orig_again.iters, 0);
+    }
+
+    fn assert_sols_bit_identical(a: &LpSolution, b: &LpSolution) {
+        assert_eq!(a.status, b.status);
+        assert_eq!(a.iters, b.iters);
+        assert_eq!(a.obj_value.to_bits(), b.obj_value.to_bits());
+        assert_eq!(
+            a.safe_dual_bound.map(|d| d.value().to_bits()),
+            b.safe_dual_bound.map(|d| d.value().to_bits())
+        );
+        for (&va, &vb) in a.primal.iter().zip(b.primal.iter()) {
+            assert_eq!(va.to_bits(), vb.to_bits());
+        }
+        for (&va, &vb) in a.row_duals.iter().zip(b.row_duals.iter()) {
+            assert_eq!(va.to_bits(), vb.to_bits());
+        }
+        for (&va, &vb) in a.reduced_costs.iter().zip(b.reduced_costs.iter()) {
+            assert_eq!(va.to_bits(), vb.to_bits());
+        }
+    }
+
+    #[test]
+    fn from_shared_model_matches_new_bit_identically() {
+        let prob = MipProblem::new(
+            "shared_model_equivalence".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            3.25,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 100.0,
+                    obj: -2.5,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 50.0,
+                    obj: -7.0,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 1.0,
+                    ub: 20.0,
+                    obj: 1.25,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 5000.0,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                    vals: vec![1e3, 2e2, 5.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 10.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                    vals: vec![0.01, 1.5, 2.0],
+                },
+                ConstraintRow {
+                    name: "r2".to_string(),
+                    sense: RowSense::Eq,
+                    lhs: 12.0,
+                    rhs: 12.0,
+                    cols: vec![ColIdx(0), ColIdx(2)],
+                    vals: vec![2.0, 3.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let cfg = LpConfig::default();
+
+        // Scaled path: `ScaledLpModel::from_lp` vs `DualSimplexSolver::new(&lp, true)`.
+        let shared = ScaledLpModel::from_lp(&lp);
+        let mut s_shared = DualSimplexSolver::from_shared_model(Arc::clone(&shared));
+        let mut s_direct = DualSimplexSolver::new(&lp, true);
+        assert!(Arc::ptr_eq(&s_shared.shared_model(), &shared));
+
+        let sol_shared = s_shared.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        let sol_direct = s_direct.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(sol_shared.status, LpStatus::Optimal);
+        assert_sols_bit_identical(&sol_shared, &sol_direct);
+
+        // Unscaled path: `ScaledLpModel::from_lp_with_scaling(&lp, false)` vs `new(&lp, false)`.
+        let unscaled_model = ScaledLpModel::from_lp_with_scaling(&lp, false);
+        let mut s_u_shared = DualSimplexSolver::from_shared_model(unscaled_model);
+        let mut s_u_direct = DualSimplexSolver::new(&lp, false);
+        let sol_u_shared = s_u_shared.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        let sol_u_direct = s_u_direct.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(sol_u_shared.status, LpStatus::Optimal);
+        assert_sols_bit_identical(&sol_u_shared, &sol_u_direct);
     }
 }
