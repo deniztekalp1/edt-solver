@@ -69,6 +69,9 @@ struct SolveArgs {
     /// Suppress stdout progress lines.
     #[arg(long)]
     quiet: bool,
+    /// Run a deterministic pre-search batched GPU primal epoch (CPU fallback if built without `--features gpu`).
+    #[arg(long)]
+    gpu: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -107,6 +110,9 @@ struct GpuBenchArgs {
     /// Emit machine-readable JSON instead of a human text summary.
     #[arg(long)]
     json: bool,
+    /// Optional path to write the best verified primal solution in MIPLIB `.sol` format.
+    #[arg(long)]
+    sol_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -196,6 +202,12 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         None => SolverToggles::default(),
     };
 
+    if args.gpu && !args.quiet && !cfg!(feature = "gpu") {
+        eprintln!(
+            "info: --gpu requested on build without `--features gpu`; using deterministic CPU multi-trajectory fallback"
+        );
+    }
+
     let config = SolveConfig {
         time_limit_s: args.time_limit,
         threads: args.threads.max(1),
@@ -205,6 +217,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         lp_iter_limit: args.lp_iteration_limit,
         debug_solution: debug_sol,
         verbose: !args.quiet,
+        enable_gpu: args.gpu,
         toggles,
     };
 
@@ -417,38 +430,66 @@ fn run_gpu_bench(args: &GpuBenchArgs) -> Result<ExitCode, String> {
                 verify_rep.failures.join("; ")
             ));
         }
+        if let Some(sol_path) = args.sol_out.as_deref() {
+            let sol = solver_core::solve::Solution {
+                obj_value: obj,
+                values: vals.clone(),
+            };
+            write_sol_file(sol_path, &problem, &sol)
+                .map_err(|e| format!("failed to write .sol: {e}"))?;
+        }
     }
 
-    if args.json {
+    print_gpu_bench_output(
+        &problem.name,
+        [pre.reduced.num_vars(), lp.num_rows, lp.row_vals.len()],
+        [parse_s, presolve_s],
+        &out.report,
+        args.json,
+    )?;
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_gpu_bench_output(
+    name: &str,
+    dims: [usize; 3],
+    timings: [f64; 2],
+    r: &solver_core::gpu::GpuPrimalReport,
+    json: bool,
+) -> Result<(), String> {
+    let [cols, rows, nnz] = dims;
+    let [parse_s, presolve_s] = timings;
+    if json {
         let payload = serde_json::json!({
-            "instance": problem.name,
-            "presolved_cols": pre.reduced.num_vars(),
-            "presolved_rows": lp.num_rows,
-            "presolved_nnz": lp.row_vals.len(),
+            "instance": name,
+            "presolved_cols": cols,
+            "presolved_rows": rows,
+            "presolved_nnz": nnz,
             "parse_s": parse_s,
             "presolve_s": presolve_s,
-            "report": out.report,
+            "report": r,
         });
         let text = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("failed to serialize gpu-bench JSON: {e}"))?;
         println!("{text}");
     } else {
-        let r = &out.report;
         println!(
             "instance={} cols={} rows={} nnz={} backend={:?} adapter=\"{}\" \
-             traj={} steps={} feasible={} verified={} best_obj={:?} \
+             traj={} steps={} feasible={} verified={} distinct={} best_obj={:?} \
              upload={:.4}s kernel={:.4}s readback={:.4}s verify={:.4}s total={:.4}s \
              throughput={:.1} traj-steps/s",
-            problem.name,
-            pre.reduced.num_vars(),
-            lp.num_rows,
-            lp.row_vals.len(),
+            name,
+            cols,
+            rows,
+            nnz,
             r.backend_used,
             r.adapter_name,
             r.trajectories_run,
             r.steps_per_trajectory,
             r.feasible_trajectories,
             r.verified_incumbents,
+            r.distinct_verified_solutions,
             r.best_verified_obj,
             r.upload_s,
             r.kernel_s,
@@ -458,8 +499,7 @@ fn run_gpu_bench(args: &GpuBenchArgs) -> Result<ExitCode, String> {
             r.traj_steps_per_sec,
         );
     }
-
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 #[cfg(test)]

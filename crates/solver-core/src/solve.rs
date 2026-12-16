@@ -2,6 +2,7 @@
 
 use crate::budget::{Budget, Timer};
 use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
+use crate::gpu::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
@@ -34,6 +35,8 @@ pub struct SolveConfig {
     pub lp_iter_limit: Option<u64>,
     pub debug_solution: Option<DebugSolution>,
     pub verbose: bool,
+    /// When `true`, runs a deterministic pre-search batched GPU primal epoch after presolve.
+    pub enable_gpu: bool,
     /// Optional per-component disable toggles for controlled ablations.
     pub toggles: SolverToggles,
 }
@@ -49,6 +52,7 @@ impl Default for SolveConfig {
             lp_iter_limit: None,
             debug_solution: None,
             verbose: false,
+            enable_gpu: false,
             toggles: SolverToggles::default(),
         }
     }
@@ -75,6 +79,22 @@ struct FinishMetrics {
     cuts_applied: u64,
     phases: PhaseTimings,
     telemetry: SubsystemTelemetry,
+}
+
+impl FinishMetrics {
+    fn presolve_only(presolve_s: f64, heuristics_s: f64, telemetry: SubsystemTelemetry) -> Self {
+        Self {
+            nodes: 0,
+            lp_iters: 0,
+            cuts_applied: 0,
+            phases: PhaseTimings {
+                presolve_s,
+                heuristics_s,
+                ..PhaseTimings::default()
+            },
+            telemetry,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,16 +145,7 @@ fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags
 
     if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
     {
-        let zero_metrics = FinishMetrics {
-            nodes: 0,
-            lp_iters: 0,
-            cuts_applied: 0,
-            phases: PhaseTimings {
-                presolve_s,
-                ..PhaseTimings::default()
-            },
-            telemetry: pre_telemetry,
-        };
+        let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry);
         return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
     }
 
@@ -165,7 +176,29 @@ fn solve_mip_inner(problem: &MipProblem, config: &SolveConfig, flags: StageFlags
     run_search_stage(&ctx, trace)
 }
 
-fn run_search_stage(ctx: &ReformCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput {
+fn run_search_stage(ctx: &ReformCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutput {
+    let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
+    let gpu_pre = ctx.config.enable_gpu.then(|| {
+        run_gpu_pre_search(
+            ctx.problem,
+            ctx.pre,
+            ctx.config.seed,
+            ctx.budget,
+            ctx.solve_timer,
+            fallback_dual,
+            &mut trace,
+        )
+    });
+    if let Some(GpuPreSearch::EarlyOptimal {
+        outcome,
+        heuristics_s,
+    }) = gpu_pre
+    {
+        let metrics =
+            FinishMetrics::presolve_only(ctx.presolve_s, heuristics_s, ctx.pre_telemetry.clone());
+        return ctx.finish(outcome, metrics, trace);
+    }
+
     let (search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
     let mut hook = |reduced: &MipProblem,
                     map: &crate::presolve::PresolveMap,
@@ -205,8 +238,7 @@ fn run_search_stage(ctx: &ReformCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput 
         Some(&mut hook),
     );
 
-    let metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
-    let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
+    let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
     let outcome = finalize_search_outcome(
         ctx.problem,
         &ctx.pre.reduced,
@@ -215,14 +247,14 @@ fn run_search_stage(ctx: &ReformCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput 
         fallback_dual,
         ctx.config.debug_solution.as_ref(),
     );
-    finish_output(
+    let outcome = apply_gpu_post_search(
         ctx.problem,
-        ctx.config,
         outcome,
-        metrics,
-        ctx.solve_timer,
-        out.trace,
-    )
+        gpu_pre,
+        &mut metrics.phases.heuristics_s,
+        &mut out.trace,
+    );
+    ctx.finish(outcome, metrics, out.trace)
 }
 
 struct ReformCtx<'a> {
@@ -233,6 +265,12 @@ struct ReformCtx<'a> {
     solve_timer: Timer,
     presolve_s: f64,
     pre_telemetry: &'a SubsystemTelemetry,
+}
+
+impl ReformCtx<'_> {
+    fn finish(&self, o: VerifiedOutcome, m: FinishMetrics, t: Vec<TraceEvent>) -> SolveOutput {
+        finish_output(self.problem, self.config, o, m, self.solve_timer, t)
+    }
 }
 
 fn try_stage_components(ctx: &ReformCtx<'_>, trace: &mut Vec<TraceEvent>) -> Option<SolveOutput> {
@@ -265,14 +303,7 @@ fn try_stage_components(ctx: &ReformCtx<'_>, trace: &mut Vec<TraceEvent>) -> Opt
         phases: comp_res.phases,
         telemetry: ctx.pre_telemetry.clone(),
     };
-    Some(finish_output(
-        ctx.problem,
-        ctx.config,
-        comp_res.outcome,
-        metrics,
-        ctx.solve_timer,
-        out_trace,
-    ))
+    Some(ctx.finish(comp_res.outcome, metrics, out_trace))
 }
 
 fn try_stage_reformulation(
@@ -287,16 +318,8 @@ fn try_stage_reformulation(
                 ctx.config.debug_solution.is_none(),
                 "PARANOIA: pattern reformulation declared problem infeasible while debug_solution exists"
             );
-            let zero_metrics = FinishMetrics {
-                nodes: 0,
-                lp_iters: 0,
-                cuts_applied: 0,
-                phases: PhaseTimings {
-                    presolve_s: ctx.presolve_s,
-                    ..PhaseTimings::default()
-                },
-                telemetry: ctx.pre_telemetry.clone(),
-            };
+            let zero_metrics =
+                FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone());
             let outcome = VerifiedOutcome::new(
                 ctx.problem.obj_sense,
                 SolveStatus::Infeasible,
@@ -304,14 +327,7 @@ fn try_stage_reformulation(
                 None,
                 None,
             );
-            Some(finish_output(
-                ctx.problem,
-                ctx.config,
-                outcome,
-                zero_metrics,
-                ctx.solve_timer,
-                std::mem::take(trace),
-            ))
+            Some(ctx.finish(outcome, zero_metrics, std::mem::take(trace)))
         }
         PatternReformulation::Reformulated(ref_mip) => Some(solve_via_reformulation(
             ctx,
@@ -344,14 +360,8 @@ fn solve_via_reformulation(
     };
     let sub_cfg = SolveConfig {
         time_limit_s: sub_time,
-        threads: ctx.config.threads,
-        seed: ctx.config.seed,
-        deterministic: ctx.config.deterministic,
-        node_limit: ctx.config.node_limit,
-        lp_iter_limit: ctx.config.lp_iter_limit,
         debug_solution: mapped_dbg,
-        verbose: ctx.config.verbose,
-        toggles: ctx.config.toggles.clone(),
+        ..ctx.config.clone()
     };
     let sub_out = solve_mip_inner(
         &ref_mip.model,
@@ -399,14 +409,7 @@ fn solve_via_reformulation(
         dual_bound,
         verified_sol,
     );
-    finish_output(
-        ctx.problem,
-        ctx.config,
-        outcome,
-        metrics,
-        ctx.solve_timer,
-        trace,
-    )
+    ctx.finish(outcome, metrics, trace)
 }
 
 fn merge_reform_trace_and_metrics(
@@ -487,15 +490,11 @@ fn build_pre_telemetry(
 }
 
 fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {
-    let mut rows = 0usize;
-    let mut nnz = 0usize;
-    for r in &problem.rows {
-        if r.sense != RowSense::Free {
-            rows += 1;
-            nnz += r.cols.len();
-        }
-    }
-    (rows, nnz)
+    problem
+        .rows
+        .iter()
+        .filter(|r| r.sense != RowSense::Free)
+        .fold((0, 0), |(rows, nnz), r| (rows + 1, nnz + r.cols.len()))
 }
 
 fn build_search_finish_metrics(

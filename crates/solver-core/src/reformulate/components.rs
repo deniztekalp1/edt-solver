@@ -477,14 +477,10 @@ fn build_component_config(
     )?;
     Ok(SolveConfig {
         time_limit_s,
-        threads: config.threads,
-        seed: config.seed,
-        deterministic: config.deterministic,
         node_limit,
         lp_iter_limit,
         debug_solution: comp_dbg,
-        verbose: config.verbose,
-        toggles: config.toggles.clone(),
+        ..config.clone()
     })
 }
 
