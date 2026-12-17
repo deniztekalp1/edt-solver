@@ -29,12 +29,14 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import bench_lp  # noqa: E402
+import mps_permute  # noqa: E402
 
 DEV_OPT_BIN = bench.ROOT / "target" / "dev-opt" / "edt-solver"
 RELEASE_BIN = bench.RUST_SOLVER_BIN
@@ -109,6 +111,50 @@ STAGE0_LP56_FIELDS = [
 ]
 
 ANCHOR_CSV_FIELDNAMES = ["seed"] + bench.CSV_FIELDNAMES
+PERMUTED_CSV_FIELDNAMES = ["order_id", "input_sha256"] + bench.CSV_FIELDNAMES
+ANCHOR_PERMUTED_CSV_FIELDNAMES = ["seed", "order_id", "input_sha256"] + bench.CSV_FIELDNAMES
+DEFAULT_HARD_LONG_N = 24
+DEFAULT_HARD_LONG_TIME_LIMIT = 300.0
+STAGE2_PANELS = ("order_240", "hard_long")
+ANCHOR_PANELS = ("anchor_60", "hard_long")
+
+
+def parse_orders(raw: str | list[int] | tuple[int, ...]) -> list[int]:
+    """Parses unique non-negative permutation order IDs while preserving order."""
+    if isinstance(raw, str):
+        tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+    else:
+        tokens = [str(tok).strip() for tok in raw if str(tok).strip()]
+    if not tokens:
+        raise ValueError("--orders must specify at least one non-negative integer")
+    orders: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        val = int(tok)
+        if val < 0:
+            raise ValueError(f"order_id must be >= 0, got {val}")
+        if val not in seen:
+            seen.add(val)
+            orders.append(val)
+    return orders
+
+
+def select_hard_long_panel(order_data: dict, n: int = DEFAULT_HARD_LONG_N) -> list[str]:
+    """Selects a preselected hard-instance confirmation panel in stratified family-spread order.
+
+    Excludes `fast_solvable` and `root_lp_stuck` so long-horizon runs focus on instances where
+    stronger bounding, cuts, or tree search can move the primal-dual gap or solved count.
+    """
+    order = list(order_data["order_240"])
+    meta = order_data.get("instance_metadata") or {}
+    eligible = [
+        name
+        for name in order
+        if (meta.get(name) or {}).get("stratum") in ("rival_solvable", "hard_tree")
+    ]
+    if not eligible:
+        eligible = order
+    return eligible[: max(0, int(n))]
 
 
 def _git_common_repo_root() -> Path | None:
@@ -254,6 +300,48 @@ def load_solver_results_csv(
                 row["solver"] = solver_name or bench.RUST_SOLVER_NAME
             out[inst] = bench.csv_row_to_result(row)
     return out
+
+
+def load_permuted_results_csv(
+    path: Path, solver_name: str = bench.RUST_SOLVER_NAME
+) -> tuple[dict[tuple[str, int], bench.RunResult], list[int], dict[tuple[str, int], str]]:
+    """Loads `(instance, order_id) -> RunResult` from a single- or multi-order CSV."""
+    resolved = resolve_input_path(path)
+    if not resolved.exists():
+        raise FileNotFoundError(f"CSV file not found: {path}")
+    out: dict[tuple[str, int], bench.RunResult] = {}
+    hashes: dict[tuple[str, int], str] = {}
+    orders: list[int] = []
+    seen_orders: set[int] = set()
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            inst = (row.get("instance") or "").strip()
+            sname = (row.get("solver") or bench.RUST_SOLVER_NAME).strip()
+            if not inst or not _matches_solver_name(sname, solver_name):
+                continue
+            oid_val = bench._parse_opt_int(row.get("order_id"))
+            oid = oid_val if oid_val is not None else 0
+            if oid not in seen_orders:
+                seen_orders.add(oid)
+                orders.append(oid)
+            out[(inst, oid)] = bench.csv_row_to_result(row)
+            h = (row.get("input_sha256") or "").strip()
+            if h:
+                hashes[(inst, oid)] = h
+    return out, (orders or [0]), hashes
+
+
+def write_permuted_csv_atomic(
+    path: Path, rows: list[tuple[int, str, bench.RunResult]]
+) -> None:
+    dict_rows = []
+    for order_id, input_sha256, r in rows:
+        d = bench.result_to_csv_row(r)
+        d["order_id"] = order_id
+        d["input_sha256"] = input_sha256
+        dict_rows.append(d)
+    _write_dict_csv_atomic(path, PERMUTED_CSV_FIELDNAMES, dict_rows)
 
 
 def load_all_solvers_csv(path: Path) -> dict[str, dict[str, bench.RunResult]]:
@@ -813,6 +901,18 @@ def evaluate_stage1_verdict(
     }
 
 
+@dataclass
+class _OrderAccumulator:
+    n_paired: int = 0
+    candidate_failures: int = 0
+    delta_solved: int = 0
+    delta_feasible: int = 0
+    pdi_deltas: list[float] = field(default_factory=list)
+    gap_deltas: list[float] = field(default_factory=list)
+    base_times: list[float] = field(default_factory=list)
+    cand_times: list[float] = field(default_factory=list)
+
+
 def evaluate_stage2_batch(
     baseline_map: dict[str, bench.RunResult],
     candidate_map: dict[str, bench.RunResult],
@@ -828,29 +928,94 @@ def evaluate_stage2_batch(
     collapse_untouched: bool = False,
 ) -> dict:
     """Computes paired Stage 2 metrics with alpha-adjusted bootstrap CIs and emits a verdict."""
+    return evaluate_stage2_permuted_batch(
+        {(k, 0): v for k, v in baseline_map.items()},
+        {(k, 0): v for k, v in candidate_map.items()},
+        instances,
+        [0],
+        time_limit=time_limit,
+        is_final_batch=is_final_batch,
+        allow_accept=allow_accept,
+        n_boot=n_boot,
+        boot_seed=boot_seed,
+        primary_metric=primary_metric,
+        num_looks=num_looks,
+        collapse_untouched=collapse_untouched,
+    )
+
+
+def replay_sequential_batches(
+    baseline_map: dict[str, bench.RunResult],
+    candidate_map: dict[str, bench.RunResult],
+    order: list[str],
+    *,
+    batch_sizes: tuple[int, ...] = (24, 48, 96, 240),
+    time_limit: float = 10.0,
+    n_boot: int = 2000,
+    boot_seed: int = 2026,
+    primary_metric: str = "pdi",
+    collapse_untouched: bool = False,
+) -> dict:
+    """Replays the Stage 2 sequential decision funnel across `batch_sizes` on existing CSVs."""
+    return replay_sequential_permuted_batches(
+        {(k, 0): v for k, v in baseline_map.items()},
+        {(k, 0): v for k, v in candidate_map.items()},
+        order,
+        [0],
+        batch_sizes=batch_sizes,
+        time_limit=time_limit,
+        n_boot=n_boot,
+        boot_seed=boot_seed,
+        primary_metric=primary_metric,
+        collapse_untouched=collapse_untouched,
+    )
+
+
+def evaluate_stage2_permuted_batch(
+    baseline_map: dict[tuple[str, int], bench.RunResult],
+    candidate_map: dict[tuple[str, int], bench.RunResult],
+    instances: list[str],
+    orders: list[int],
+    *,
+    time_limit: float = 10.0,
+    is_final_batch: bool = False,
+    allow_accept: bool = False,
+    n_boot: int = 2000,
+    boot_seed: int = 2026,
+    primary_metric: str = "pdi",
+    num_looks: int = 1,
+    collapse_untouched: bool = False,
+) -> dict:
+    """Aggregates paired deltas across permutations within each model before bootstrapping."""
     if primary_metric not in PRIMARY_METRICS:
         raise ValueError(
             f"Unsupported primary_metric '{primary_metric}'; expected one of {PRIMARY_METRICS}"
         )
+    if not orders:
+        raise ValueError("orders must be non-empty")
 
     looks = max(1, int(num_looks))
     conf = 1.0 - (0.05 / looks)
     conf_label = f"{conf * 100.0:g}%"
     sgm_shift = 10.0
 
-    paired = [x for x in instances if x in baseline_map and x in candidate_map]
-    cand_present = [x for x in instances if x in candidate_map]
-
-    cand_failures = sum(1 for x in cand_present if _is_failed(candidate_map[x]))
-    base_failures = sum(1 for x in paired if _is_failed(baseline_map[x]))
+    cand_failures = 0
+    base_failures = 0
+    for x in instances:
+        for oid in orders:
+            if (x, oid) in candidate_map and _is_failed(candidate_map[(x, oid)]):
+                cand_failures += 1
+            if (x, oid) in baseline_map and (x, oid) in candidate_map and _is_failed(baseline_map[(x, oid)]):
+                base_failures += 1
 
     pdi_deltas: list[float] = []
     gap_deltas: list[float] = []
     feas_deltas: list[float] = []
     solved_deltas: list[float] = []
     presolve_deltas: list[float] = []
-    base_times: list[float] = []
-    cand_times: list[float] = []
+    log_time_ratios: list[float] = []
+    all_base_times: list[float] = []
+    all_cand_times: list[float] = []
     changed_base_times: list[float] = []
     changed_cand_times: list[float] = []
     classified_pairs: list[tuple[bench.RunResult, bench.RunResult, str]] = []
@@ -859,64 +1024,130 @@ def evaluate_stage2_batch(
     divergence_counts: dict[str, int] = {"presolve": 0, "root": 0, "tree": 0}
     pre_base_sum = 0.0
     pre_cand_sum = 0.0
+    paired_models = 0
+    paired_order_rows = 0
+    base_solved_sum = 0.0
+    cand_solved_sum = 0.0
+    base_feas_sum = 0.0
+    cand_feas_sum = 0.0
 
-    for x in paired:
-        b = baseline_map[x]
-        c = candidate_map[x]
-        pair_kind, div_where = classify_det_pair(b, c, time_limit_s=time_limit)
-        classified_pairs.append((b, c, pair_kind))
-        if pair_kind == "untouched":
-            n_untouched += 1
-        else:
-            n_changed += 1
-            if div_where in divergence_counts:
-                divergence_counts[div_where] += 1
+    per_order_acc: dict[int, _OrderAccumulator] = {oid: _OrderAccumulator() for oid in orders}
+    for x in instances:
+        for oid in orders:
+            if (x, oid) in candidate_map and _is_failed(candidate_map[(x, oid)]):
+                per_order_acc[oid].candidate_failures += 1
 
-        b_sol = _is_verified_solved(b)
-        c_sol = _is_verified_solved(c)
-        b_feas = _has_feasible_or_infeasible_proof(b)
-        c_feas = _has_feasible_or_infeasible_proof(c)
+    for x in instances:
+        m_orders = [oid for oid in orders if (x, oid) in baseline_map and (x, oid) in candidate_map]
+        if not m_orders:
+            continue
+        paired_models += 1
+        m_solved: list[float] = []
+        m_feas: list[float] = []
+        m_base_sol: list[float] = []
+        m_cand_sol: list[float] = []
+        m_base_feas: list[float] = []
+        m_cand_feas: list[float] = []
+        m_pdi: list[float] = []
+        m_gap: list[float] = []
+        m_pre: list[float] = []
+        m_log_tr: list[float] = []
 
-        solved_deltas.append(float(int(c_sol) - int(b_sol)))
-        feas_deltas.append(float(int(c_feas) - int(b_feas)))
-
-        tb = min(b.wall_time_s, time_limit) if b_sol else time_limit
-        tc = min(c.wall_time_s, time_limit) if c_sol else time_limit
-        if pair_kind == "changed":
-            changed_base_times.append(tb)
-            changed_cand_times.append(tc)
-        elif collapse_untouched:
-            m = math.sqrt((max(0.0, tb) + sgm_shift) * (max(0.0, tc) + sgm_shift)) - sgm_shift
-            tb = m
-            tc = m
-        base_times.append(tb)
-        cand_times.append(tc)
-
-        if b.primal_dual_integral is not None and c.primal_dual_integral is not None:
-            if collapse_untouched and pair_kind == "untouched":
-                pdi_deltas.append(0.0)
+        for oid in m_orders:
+            paired_order_rows += 1
+            b = baseline_map[(x, oid)]
+            c = candidate_map[(x, oid)]
+            pair_kind, div_where = classify_det_pair(b, c, time_limit_s=time_limit)
+            classified_pairs.append((b, c, pair_kind))
+            if pair_kind == "untouched":
+                n_untouched += 1
             else:
-                pdi_deltas.append(float(c.primal_dual_integral) - float(b.primal_dual_integral))
+                n_changed += 1
+                if div_where in divergence_counts:
+                    divergence_counts[div_where] += 1
 
-        if (
-            (not b_sol)
-            and (not c_sol)
-            and b.gap_pct is not None
-            and c.gap_pct is not None
-            and math.isfinite(b.gap_pct)
-            and math.isfinite(c.gap_pct)
-        ):
-            if collapse_untouched and pair_kind == "untouched":
-                gap_deltas.append(0.0)
-            else:
-                gap_deltas.append(float(c.gap_pct) - float(b.gap_pct))
+            b_sol = _is_verified_solved(b)
+            c_sol = _is_verified_solved(c)
+            b_feas = _has_feasible_or_infeasible_proof(b)
+            c_feas = _has_feasible_or_infeasible_proof(c)
 
-        if b.presolve_s is not None and c.presolve_s is not None:
-            pb = max(0.0, float(b.presolve_s))
-            pc = max(0.0, float(c.presolve_s))
-            pre_base_sum += pb
-            pre_cand_sum += pc
-            presolve_deltas.append(pc - pb)
+            ds = int(c_sol) - int(b_sol)
+            df = int(c_feas) - int(b_feas)
+            m_solved.append(float(ds))
+            m_feas.append(float(df))
+            m_base_sol.append(float(int(b_sol)))
+            m_cand_sol.append(float(int(c_sol)))
+            m_base_feas.append(float(int(b_feas)))
+            m_cand_feas.append(float(int(c_feas)))
+
+            oa = per_order_acc[oid]
+            oa.n_paired += 1
+            oa.delta_solved += ds
+            oa.delta_feasible += df
+
+            tb = min(b.wall_time_s, time_limit) if b_sol else time_limit
+            tc = min(c.wall_time_s, time_limit) if c_sol else time_limit
+            if pair_kind == "changed":
+                changed_base_times.append(tb)
+                changed_cand_times.append(tc)
+            elif collapse_untouched:
+                m_t = math.sqrt((max(0.0, tb) + sgm_shift) * (max(0.0, tc) + sgm_shift)) - sgm_shift
+                tb = m_t
+                tc = m_t
+            all_base_times.append(tb)
+            all_cand_times.append(tc)
+            oa.base_times.append(tb)
+            oa.cand_times.append(tc)
+            m_log_tr.append(
+                math.log(max(0.0, float(tc)) + sgm_shift) - math.log(max(0.0, float(tb)) + sgm_shift)
+            )
+
+            if b.primal_dual_integral is not None and c.primal_dual_integral is not None:
+                pd = (
+                    0.0
+                    if (collapse_untouched and pair_kind == "untouched")
+                    else float(c.primal_dual_integral) - float(b.primal_dual_integral)
+                )
+                m_pdi.append(pd)
+                oa.pdi_deltas.append(pd)
+
+            if (
+                (not b_sol)
+                and (not c_sol)
+                and b.gap_pct is not None
+                and c.gap_pct is not None
+                and math.isfinite(b.gap_pct)
+                and math.isfinite(c.gap_pct)
+            ):
+                gd = (
+                    0.0
+                    if (collapse_untouched and pair_kind == "untouched")
+                    else float(c.gap_pct) - float(b.gap_pct)
+                )
+                m_gap.append(gd)
+                oa.gap_deltas.append(gd)
+
+            if b.presolve_s is not None and c.presolve_s is not None:
+                pb = max(0.0, float(b.presolve_s))
+                pc = max(0.0, float(c.presolve_s))
+                pre_base_sum += pb
+                pre_cand_sum += pc
+                m_pre.append(pc - pb)
+
+        inv_k = 1.0 / len(m_orders)
+        solved_deltas.append(sum(m_solved) * inv_k)
+        feas_deltas.append(sum(m_feas) * inv_k)
+        base_solved_sum += sum(m_base_sol) * inv_k
+        cand_solved_sum += sum(m_cand_sol) * inv_k
+        base_feas_sum += sum(m_base_feas) * inv_k
+        cand_feas_sum += sum(m_cand_feas) * inv_k
+        log_time_ratios.append(sum(m_log_tr) * inv_k)
+        if m_pdi:
+            pdi_deltas.append(sum(m_pdi) / len(m_pdi))
+        if m_gap:
+            gap_deltas.append(sum(m_gap) / len(m_gap))
+        if m_pre:
+            presolve_deltas.append(sum(m_pre) / len(m_pre))
 
     ci_pdi = paired_bootstrap_ci(
         pdi_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 1, confidence=conf
@@ -933,29 +1164,31 @@ def evaluate_stage2_batch(
     ci_pre = paired_bootstrap_ci(
         presolve_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 5, confidence=conf
     )
-    ci_sgm_ratio = paired_sgm_ratio_ci(
-        base_times,
-        cand_times,
-        shift=sgm_shift,
-        n_boot=n_boot,
-        seed=boot_seed + 6,
-        confidence=conf,
-    )
+    if log_time_ratios:
+        log_ci = paired_bootstrap_ci(
+            log_time_ratios, stat="mean", n_boot=n_boot, seed=boot_seed + 6, confidence=conf
+        )
+        ci_sgm_ratio: dict[str, float | int | None] = {
+            "n": log_ci["n"],
+            "point": math.exp(float(log_ci["point"])),
+            "ci_lo": math.exp(float(log_ci["ci_lo"])),
+            "ci_hi": math.exp(float(log_ci["ci_hi"])),
+        }
+    else:
+        ci_sgm_ratio = {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
 
-    delta_solved = int(round(sum(solved_deltas)))
-    delta_feasible = int(round(sum(feas_deltas)))
-    base_solved = sum(1 for x in paired if _is_verified_solved(baseline_map[x]))
-    cand_solved = sum(1 for x in paired if _is_verified_solved(candidate_map[x]))
-    base_feasible = sum(
-        1 for x in paired if _has_feasible_or_infeasible_proof(baseline_map[x])
-    )
-    cand_feasible = sum(
-        1 for x in paired if _has_feasible_or_infeasible_proof(candidate_map[x])
-    )
+    delta_solved_mean = sum(solved_deltas)
+    delta_feasible_mean = sum(feas_deltas)
+    delta_solved = int(round(delta_solved_mean))
+    delta_feasible = int(round(delta_feasible_mean))
 
-    sgm_base = bench.shifted_geom_mean(base_times, shift=sgm_shift) if base_times else 0.0
-    sgm_cand = bench.shifted_geom_mean(cand_times, shift=sgm_shift) if cand_times else 0.0
-    sgm_ratio = ((sgm_cand + sgm_shift) / (sgm_base + sgm_shift)) if base_times else 1.0
+    sgm_base = bench.shifted_geom_mean(all_base_times, shift=sgm_shift) if all_base_times else 0.0
+    sgm_cand = bench.shifted_geom_mean(all_cand_times, shift=sgm_shift) if all_cand_times else 0.0
+    sgm_ratio = (
+        float(ci_sgm_ratio["point"])
+        if ci_sgm_ratio["point"] is not None
+        else (((sgm_cand + sgm_shift) / (sgm_base + sgm_shift)) if all_base_times else 1.0)
+    )
     if changed_base_times:
         sgm_base_ch = bench.shifted_geom_mean(changed_base_times, shift=sgm_shift)
         sgm_cand_ch = bench.shifted_geom_mean(changed_cand_times, shift=sgm_shift)
@@ -967,13 +1200,34 @@ def evaluate_stage2_batch(
         classified_pairs, collapse_untouched=collapse_untouched
     )
 
+    per_order: dict[int, dict[str, float | int | None]] = {}
+    for oid in orders:
+        oa = per_order_acc[oid]
+        if oa.base_times:
+            ob = bench.shifted_geom_mean(oa.base_times, shift=sgm_shift)
+            oc = bench.shifted_geom_mean(oa.cand_times, shift=sgm_shift)
+            o_ratio = (oc + sgm_shift) / (ob + sgm_shift)
+        else:
+            o_ratio = 1.0
+        per_order[oid] = {
+            "n_paired": oa.n_paired,
+            "candidate_failures": oa.candidate_failures,
+            "delta_solved": oa.delta_solved,
+            "delta_feasible": oa.delta_feasible,
+            "mean_delta_pdi": (sum(oa.pdi_deltas) / len(oa.pdi_deltas)) if oa.pdi_deltas else None,
+            "mean_delta_gap_pp": (sum(oa.gap_deltas) / len(oa.gap_deltas)) if oa.gap_deltas else None,
+            "sgm_time_ratio": o_ratio,
+        }
+
     reject_reasons: list[str] = []
     if cand_failures > 0:
         reject_reasons.append(f"candidate_failures={cand_failures}")
-    if delta_feasible <= -2:
-        reject_reasons.append(f"delta_feasible={delta_feasible:+d} (<= -2)")
-    if delta_solved <= -2:
-        reject_reasons.append(f"delta_solved={delta_solved:+d} (<= -2)")
+    if delta_feasible_mean <= -2.0 + 1e-12:
+        df_txt = f"{delta_feasible:+d}" if len(orders) == 1 else f"{delta_feasible_mean:+.2f}"
+        reject_reasons.append(f"delta_feasible={df_txt} (<= -2)")
+    if delta_solved_mean <= -2.0 + 1e-12:
+        ds_txt = f"{delta_solved:+d}" if len(orders) == 1 else f"{delta_solved_mean:+.2f}"
+        reject_reasons.append(f"delta_solved={ds_txt} (<= -2)")
     if ci_pdi["ci_lo"] is not None and float(ci_pdi["ci_lo"]) > 0.0:
         reject_reasons.append(
             f"delta_pdi {conf_label} CI strictly worse: [{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
@@ -1005,8 +1259,8 @@ def evaluate_stage2_batch(
         pdi_pt = float(ci_pdi["point"]) if ci_pdi["point"] is not None else 0.0
         gap_pt = float(ci_gap["point"]) if ci_gap["point"] is not None else 0.0
         no_contradiction = (
-            delta_feasible >= 0
-            and delta_solved >= 0
+            delta_feasible_mean >= -1e-12
+            and delta_solved_mean >= -1e-12
             and presolve_ratio <= 1.20
             and pdi_pt <= 0.05
             and gap_pt <= 1.0
@@ -1051,7 +1305,10 @@ def evaluate_stage2_batch(
 
     return {
         "n_requested": len(instances),
-        "n_paired": len(paired),
+        "n_paired": paired_models,
+        "n_order_pairs": paired_order_rows,
+        "orders": list(orders),
+        "per_order": per_order,
         "verdict": verdict,
         "reasons": reasons,
         "primary_metric": primary_metric,
@@ -1060,12 +1317,14 @@ def evaluate_stage2_batch(
         "collapse_untouched": collapse_untouched,
         "candidate_failures": cand_failures,
         "baseline_failures": base_failures,
-        "baseline_solved": base_solved,
-        "candidate_solved": cand_solved,
+        "baseline_solved": int(round(base_solved_sum)),
+        "candidate_solved": int(round(cand_solved_sum)),
         "delta_solved": delta_solved,
-        "baseline_feasible": base_feasible,
-        "candidate_feasible": cand_feasible,
+        "delta_solved_mean": delta_solved_mean,
+        "baseline_feasible": int(round(base_feas_sum)),
+        "candidate_feasible": int(round(cand_feas_sum)),
         "delta_feasible": delta_feasible,
+        "delta_feasible_mean": delta_feasible_mean,
         "ci_pdi": ci_pdi,
         "ci_gap_pp": ci_gap,
         "ci_sgm_ratio": ci_sgm_ratio,
@@ -1086,10 +1345,11 @@ def evaluate_stage2_batch(
     }
 
 
-def replay_sequential_batches(
-    baseline_map: dict[str, bench.RunResult],
-    candidate_map: dict[str, bench.RunResult],
+def replay_sequential_permuted_batches(
+    baseline_map: dict[tuple[str, int], bench.RunResult],
+    candidate_map: dict[tuple[str, int], bench.RunResult],
     order: list[str],
+    orders: list[int],
     *,
     batch_sizes: tuple[int, ...] = (24, 48, 96, 240),
     time_limit: float = 10.0,
@@ -1098,7 +1358,7 @@ def replay_sequential_batches(
     primary_metric: str = "pdi",
     collapse_untouched: bool = False,
 ) -> dict:
-    """Replays the Stage 2 sequential decision funnel across `batch_sizes` on existing CSVs."""
+    """Replays Stage 2 sequential decision funnel across multi-order CSVs."""
     effective_batches = [b for b in batch_sizes if b <= len(order)]
     if not effective_batches or effective_batches[-1] < len(order):
         if len(order) not in effective_batches:
@@ -1113,10 +1373,11 @@ def replay_sequential_batches(
     for idx, bsize in enumerate(effective_batches):
         is_final = idx == len(effective_batches) - 1
         allow_accept = (idx >= 1) or (len(effective_batches) == 1)
-        rep = evaluate_stage2_batch(
+        rep = evaluate_stage2_permuted_batch(
             baseline_map,
             candidate_map,
             order[:bsize],
+            orders,
             time_limit=time_limit,
             is_final_batch=is_final,
             allow_accept=allow_accept,
@@ -1145,6 +1406,7 @@ def replay_sequential_batches(
         "verdict": final_verdict,
         "reasons": final_reasons,
         "primary_metric": primary_metric,
+        "orders": list(orders),
         "num_looks": num_looks,
         "collapse_untouched": collapse_untouched,
         "batches": batch_reports,
@@ -1199,13 +1461,17 @@ def run_solver_eval(
     deterministic: bool = False,
     node_limit: int | None = None,
     lp_iteration_limit: int | None = None,
+    work_limit: int | None = None,
     watchdog_s: float | None = None,
+    verify_mps: Path | None = None,
+    instance_override: str | None = None,
 ) -> bench.RunResult:
     """Runs `solver solve` on one MPS file and verifies its output via `solver check`,
     MIPLIB `solchecker`, and `.solu`."""
     mps = mps.resolve()
+    verify_target = verify_mps.resolve() if verify_mps is not None else mps
     solver_bin = solver_bin.resolve()
-    inst = bench.instance_name(mps)
+    inst = instance_override if instance_override is not None else bench.instance_name(verify_target)
     if not solver_bin.exists():
         raise RuntimeError(f"Solver binary missing at {solver_bin}")
 
@@ -1237,6 +1503,8 @@ def run_solver_eval(
             cmd.extend(["--node-limit", str(node_limit)])
         if lp_iteration_limit is not None:
             cmd.extend(["--lp-iteration-limit", str(lp_iteration_limit)])
+        if work_limit is not None:
+            cmd.extend(["--work-limit", str(work_limit)])
 
         if watchdog_s is not None:
             wdog = watchdog_s
@@ -1300,7 +1568,7 @@ def run_solver_eval(
         has_sol = sol_path.exists() and sol_path.stat().st_size > 0
         if has_sol:
             check_ok, solchecker_ok, v_errs = _verify_solution_with_fallback(
-                mps, sol_path, solver_bin
+                verify_target, sol_path, solver_bin
             )
             errors.extend(v_errs)
 
@@ -1381,7 +1649,48 @@ def run_solver_eval(
                 (phases, "strong_branch_time_s"),
                 (data, "strong_branch_time_s"),
             ),
+            work_units=data.get("work_units"),
         )
+
+
+def run_permuted_solver_eval(
+    orig_mps: Path,
+    solver_bin: Path,
+    *,
+    order_id: int = 0,
+    time_limit: float,
+    seed: int,
+    solu_map: dict[str, bench.SoluEntry],
+    disable: str | None = None,
+    deterministic: bool = False,
+    node_limit: int | None = None,
+    lp_iteration_limit: int | None = None,
+    work_limit: int | None = None,
+    watchdog_s: float | None = None,
+) -> tuple[bench.RunResult, str]:
+    """Solves a deterministic row/column permutation of `orig_mps` and verifies against `orig_mps`."""
+    orig_mps = orig_mps.resolve()
+    inst = bench.instance_name(orig_mps)
+    with tempfile.TemporaryDirectory(prefix="gate_perm_") as td:
+        input_mps, _orig_sha, input_sha = mps_permute.materialize_permuted_mps(
+            orig_mps, order_id, Path(td)
+        )
+        res = run_solver_eval(
+            input_mps,
+            solver_bin,
+            time_limit=time_limit,
+            seed=seed,
+            solu_map=solu_map,
+            disable=disable,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            watchdog_s=watchdog_s,
+            verify_mps=orig_mps,
+            instance_override=inst,
+        )
+        return res, input_sha
 
 
 def _write_dict_csv_atomic(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
@@ -1978,6 +2287,7 @@ def run_stage1_instances(
     *,
     time_limit: float = 3.0,
     lp_iteration_limit: int = STAGE1_DEFAULT_LP_ITERATION_LIMIT,
+    work_limit: int | None = None,
     seed: int = 42,
     jobs: int = 4,
     disable: str | None = None,
@@ -1999,7 +2309,8 @@ def run_stage1_instances(
                 solu_map=solu_map,
                 disable=disable,
                 deterministic=True,
-                lp_iteration_limit=lp_iteration_limit,
+                lp_iteration_limit=None if work_limit is not None else lp_iteration_limit,
+                work_limit=work_limit,
                 watchdog_s=wdog,
             )
             for mps in mps_list
@@ -2073,9 +2384,14 @@ def run_stage1(args: argparse.Namespace) -> int:
     else:
         out_path = bench.BENCH_DIR / "results" / "latest" / f"stage1_{ts}.csv"
 
+    work_limit: int | None = getattr(args, "work_limit", None)
+    eff_lp_iters = None if work_limit is not None else args.lp_iteration_limit
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
+    lim_str = (
+        f"work_limit={work_limit}" if work_limit is not None else f"lp_iters={args.lp_iteration_limit}"
+    )
     print(
-        f"[Stage 1] n={len(names)} | det=ON | lp_iters={args.lp_iteration_limit} | "
+        f"[Stage 1] n={len(names)} | det=ON | {lim_str} | "
         f"tl={args.time_limit}s | seed={args.seed} | jobs={args.jobs} | "
         f"solchecker={sc_status} | bin={solver_bin} | disable={args.disable or 'none'}"
     )
@@ -2085,6 +2401,7 @@ def run_stage1(args: argparse.Namespace) -> int:
         solver_bin,
         time_limit=args.time_limit,
         lp_iteration_limit=args.lp_iteration_limit,
+        work_limit=work_limit,
         seed=args.seed,
         jobs=args.jobs,
         disable=args.disable,
@@ -2098,7 +2415,8 @@ def run_stage1(args: argparse.Namespace) -> int:
             seed=args.seed,
             jobs=args.jobs,
             node_limit=None,
-            lp_iteration_limit=args.lp_iteration_limit,
+            lp_iteration_limit=eff_lp_iters,
+            work_limit=work_limit,
             disable=args.disable,
             deterministic=True,
             baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
@@ -2235,6 +2553,26 @@ def print_stage2_batch_table(batches: list[dict]) -> None:
             f"dual +{ub.get('dual_better', 0)}/-{ub.get('dual_worse', 0)}, "
             f"mean_gap_delta={mg_s}"
         )
+        per_order = last.get("per_order")
+        orders = last.get("orders") or []
+        if per_order and len(orders) > 1:
+            print(
+                f"\n### Per-Order Breakdown (models={last.get('n_paired', 0)}, "
+                f"order_pairs={last.get('n_order_pairs', 0)}, orders={orders})"
+            )
+            print("| Order | Paired | Fail | dSolved | dFeas | Mean dPDI | Mean dGap_pp | SGM Ratio |")
+            print("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            for oid in orders:
+                row = per_order.get(oid) or per_order.get(str(oid)) or {}
+                mp = row.get("mean_delta_pdi")
+                mgp = row.get("mean_delta_gap_pp")
+                mp_s = f"{mp:+.4f}" if mp is not None else "—"
+                mgp_s = f"{mgp:+.2f}pp" if mgp is not None else "—"
+                print(
+                    f"| {oid} | {row.get('n_paired', 0)} | {row.get('candidate_failures', 0)} | "
+                    f"{row.get('delta_solved', 0):+d} | {row.get('delta_feasible', 0):+d} | "
+                    f"{mp_s} | {mgp_s} | {row.get('sgm_time_ratio', 1.0):.4f}x |"
+                )
 
 
 def run_interleaved_pair(
@@ -2250,6 +2588,9 @@ def run_interleaved_pair(
     deterministic: bool = False,
     node_limit: int | None = None,
     lp_iteration_limit: int | None = None,
+    work_limit: int | None = None,
+    verify_mps: Path | None = None,
+    instance_override: str | None = None,
 ) -> tuple[bench.RunResult, bench.RunResult]:
     """Runs baseline and candidate back-to-back in alternating order (B,C on even; C,B on odd)
     to cancel monotonic thermal drift and transient host CPU contention."""
@@ -2264,6 +2605,9 @@ def run_interleaved_pair(
             deterministic=deterministic,
             node_limit=node_limit,
             lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            verify_mps=verify_mps,
+            instance_override=instance_override,
         )
         c = run_solver_eval(
             mps,
@@ -2275,6 +2619,9 @@ def run_interleaved_pair(
             deterministic=deterministic,
             node_limit=node_limit,
             lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            verify_mps=verify_mps,
+            instance_override=instance_override,
         )
     else:
         c = run_solver_eval(
@@ -2287,6 +2634,9 @@ def run_interleaved_pair(
             deterministic=deterministic,
             node_limit=node_limit,
             lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            verify_mps=verify_mps,
+            instance_override=instance_override,
         )
         b = run_solver_eval(
             mps,
@@ -2298,14 +2648,71 @@ def run_interleaved_pair(
             deterministic=deterministic,
             node_limit=node_limit,
             lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            verify_mps=verify_mps,
+            instance_override=instance_override,
         )
     return b, c
 
 
+def run_interleaved_permuted_pair(
+    pair_idx: int,
+    orig_mps: Path,
+    base_bin: Path,
+    cand_bin: Path,
+    *,
+    order_id: int = 0,
+    time_limit: float,
+    seed: int,
+    solu_map: dict[str, tuple[str, float | None]],
+    disable: str | None = None,
+    deterministic: bool = False,
+    node_limit: int | None = None,
+    lp_iteration_limit: int | None = None,
+    work_limit: int | None = None,
+) -> tuple[bench.RunResult, bench.RunResult, str]:
+    """Materializes one permuted MPS file and runs baseline/candidate interleaved on it."""
+    orig_mps = orig_mps.resolve()
+    inst = bench.instance_name(orig_mps)
+    with tempfile.TemporaryDirectory(prefix="gate_perm_pair_") as td:
+        input_mps, _orig_sha, input_sha = mps_permute.materialize_permuted_mps(
+            orig_mps, order_id, Path(td)
+        )
+        b, c = run_interleaved_pair(
+            pair_idx,
+            input_mps,
+            base_bin,
+            cand_bin,
+            time_limit=time_limit,
+            seed=seed,
+            solu_map=solu_map,
+            disable=disable,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            verify_mps=orig_mps,
+            instance_override=inst,
+        )
+        return b, c, input_sha
+
+
 def run_stage2(args: argparse.Namespace) -> int:
     order_data = load_stratified_order(args.order_json)
-    order = list(order_data["order_240"])
+    panel = getattr(args, "panel", "order_240")
+    try:
+        orders = parse_orders(getattr(args, "orders", "0"))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    use_permuted = orders != [0]
+
     raw_batches = [int(tok.strip()) for tok in args.batches.split(",") if tok.strip()]
+    if panel == "hard_long":
+        max_req = max(raw_batches) if raw_batches else DEFAULT_HARD_LONG_N
+        order = select_hard_long_panel(order_data, n=max_req)
+    else:
+        order = list(order_data["order_240"])
     batch_sizes = tuple(sorted({min(b, len(order)) for b in raw_batches if b > 0}))
     if not batch_sizes:
         print("error: --batches must specify at least one positive integer", file=sys.stderr)
@@ -2333,10 +2740,11 @@ def run_stage2(args: argparse.Namespace) -> int:
     deterministic = bool(getattr(args, "deterministic", False))
     node_limit: int | None = getattr(args, "node_limit", None)
     lp_iteration_limit: int | None = getattr(args, "lp_iteration_limit", None)
-    if deterministic and node_limit is None and lp_iteration_limit is None:
+    work_limit: int | None = getattr(args, "work_limit", None)
+    if deterministic and node_limit is None and lp_iteration_limit is None and work_limit is None:
         print(
-            "error: `gate.py stage2 --deterministic` requires --node-limit or --lp-iteration-limit "
-            "(because `solver --deterministic` ignores --time-limit)",
+            "error: `gate.py stage2 --deterministic` requires --node-limit, --lp-iteration-limit, "
+            "or --work-limit (because `edt-solver --deterministic` ignores --time-limit)",
             file=sys.stderr,
         )
         return 2
@@ -2358,12 +2766,15 @@ def run_stage2(args: argparse.Namespace) -> int:
         jobs=args.jobs,
         node_limit=node_limit,
         lp_iteration_limit=lp_iteration_limit,
+        work_limit=work_limit,
         disable=args.disable,
         deterministic=deterministic,
         baseline=bench._display_path(baseline_ref) if baseline_ref is not None else None,
         extra={
             "tool": "gate",
             "stage": "stage2",
+            "panel": panel,
+            "orders": orders,
             "batches": list(batch_sizes),
             "primary_metric": primary_metric,
             "collapse_untouched": collapse_untouched,
@@ -2372,7 +2783,8 @@ def run_stage2(args: argparse.Namespace) -> int:
     base_meta: dict | None = None
     base_out: Path | None = None
     base_results: list[bench.RunResult] = []
-    base_map: dict[str, bench.RunResult] = {}
+    base_perm_rows: list[tuple[int, str, bench.RunResult]] = []
+    base_map: dict[tuple[str, int], bench.RunResult] = {}
     if baseline_bin is not None:
         base_out = (
             args.baseline_out
@@ -2386,36 +2798,74 @@ def run_stage2(args: argparse.Namespace) -> int:
             jobs=args.jobs,
             node_limit=node_limit,
             lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
             disable=None,
             deterministic=deterministic,
             baseline=None,
-            extra={"tool": "gate", "stage": "stage2_baseline", "batches": list(batch_sizes)},
+            extra={
+                "tool": "gate",
+                "stage": "stage2_baseline",
+                "panel": panel,
+                "orders": orders,
+                "batches": list(batch_sizes),
+            },
         )
         if base_out.exists() and base_out.stat().st_size > 0:
             if not _guard_resume_csv(base_out, base_meta, force_resume=force_resume):
                 return 2
-            loaded_b, _ = bench.load_resume_csv(base_out)
-            for r in loaded_b:
-                if bench.is_rust_solver_name(r.solver):
-                    base_results.append(r)
-                    base_map[r.instance] = r
+            if use_permuted:
+                loaded_b_map, _, loaded_b_h = load_permuted_results_csv(
+                    base_out, solver_name=bench.RUST_SOLVER_NAME
+                )
+                for (inst, oid), r in loaded_b_map.items():
+                    base_map[(inst, oid)] = r
+                    base_perm_rows.append((oid, loaded_b_h.get((inst, oid), ""), r))
+            else:
+                loaded_b, _ = bench.load_resume_csv(base_out)
+                for r in loaded_b:
+                    if bench.is_rust_solver_name(r.solver):
+                        base_results.append(r)
+                        base_map[(r.instance, 0)] = r
             print(
-                f"[Stage 2] Resuming baseline from {base_out} ({len(base_map)} completed instances)"
+                f"[Stage 2] Resuming baseline from {base_out} ({len(base_map)} completed rows)"
             )
     else:
-        base_map = load_solver_results_csv(args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME)
+        if use_permuted:
+            base_map, base_orders, _ = load_permuted_results_csv(
+                args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME
+            )
+            missing_orders = [oid for oid in orders if oid not in set(base_orders)]
+            if missing_orders:
+                print(
+                    f"error: baseline CSV {args.baseline_csv} is missing requested orders {missing_orders} "
+                    f"(found {base_orders})",
+                    file=sys.stderr,
+                )
+                return 2
+        else:
+            raw_base = load_solver_results_csv(args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME)
+            base_map = {(inst, 0): r for inst, r in raw_base.items()}
 
     all_results: list[bench.RunResult] = []
-    cand_map: dict[str, bench.RunResult] = {}
+    cand_perm_rows: list[tuple[int, str, bench.RunResult]] = []
+    cand_map: dict[tuple[str, int], bench.RunResult] = {}
     if out_path.exists() and out_path.stat().st_size > 0:
         if not _guard_resume_csv(out_path, cand_meta, force_resume=force_resume):
             return 2
-        loaded, _ = bench.load_resume_csv(out_path)
-        for r in loaded:
-            if bench.is_rust_solver_name(r.solver):
-                all_results.append(r)
-                cand_map[r.instance] = r
-        print(f"[Stage 2] Resuming from {out_path} ({len(cand_map)} completed instances)")
+        if use_permuted:
+            loaded_c_map, _, loaded_c_h = load_permuted_results_csv(
+                out_path, solver_name=bench.RUST_SOLVER_NAME
+            )
+            for (inst, oid), r in loaded_c_map.items():
+                cand_map[(inst, oid)] = r
+                cand_perm_rows.append((oid, loaded_c_h.get((inst, oid), ""), r))
+        else:
+            loaded, _ = bench.load_resume_csv(out_path)
+            for r in loaded:
+                if bench.is_rust_solver_name(r.solver):
+                    all_results.append(r)
+                    cand_map[(r.instance, 0)] = r
+        print(f"[Stage 2] Resuming from {out_path} ({len(cand_map)} completed rows)")
 
     bench.write_run_metadata_atomic(out_path, cand_meta)
     if base_out is not None and base_meta is not None:
@@ -2425,7 +2875,7 @@ def run_stage2(args: argparse.Namespace) -> int:
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
     mode_str = f"interleaved base={baseline_bin}" if baseline_bin is not None else f"base_csv={args.baseline_csv}"
     print(
-        f"[Stage 2] batches={list(batch_sizes)} | primary={primary_metric} | "
+        f"[Stage 2] panel={panel} | batches={list(batch_sizes)} | orders={orders} | primary={primary_metric} | "
         f"det={'ON' if deterministic else 'OFF'} | collapse={'ON' if collapse_untouched else 'OFF'} | "
         f"tl={args.time_limit}s | jobs={args.jobs} | seed={args.seed} | "
         f"solchecker={sc_status} | bin={solver_bin} | {mode_str} | disable={args.disable or 'none'}"
@@ -2439,79 +2889,164 @@ def run_stage2(args: argparse.Namespace) -> int:
     for idx, bsize in enumerate(batch_sizes):
         target_names = order[:bsize]
         if baseline_bin is not None:
-            pending = [n for n in target_names if n not in cand_map or n not in base_map]
+            pending_pairs = [
+                (n, oid)
+                for n in target_names
+                for oid in orders
+                if (n, oid) not in cand_map or (n, oid) not in base_map
+            ]
         else:
-            pending = [n for n in target_names if n not in cand_map]
-        if pending:
-            mps_map = resolve_mps_paths(pending, jobs=max(2, args.jobs))
-            mps_list = [mps_map[n] for n in pending if n in mps_map]
+            pending_pairs = [
+                (n, oid) for n in target_names for oid in orders if (n, oid) not in cand_map
+            ]
+        if pending_pairs:
+            pending_names = list(dict.fromkeys(n for n, _ in pending_pairs))
+            mps_map = resolve_mps_paths(pending_names, jobs=max(2, args.jobs))
+            task_list = [
+                (n, oid, mps_map[n]) for n, oid in pending_pairs if n in mps_map
+            ]
             print(
-                f"  Running Batch {idx + 1} (prefix={bsize}, executing {len(mps_list)} new instances) ..."
+                f"  Running Batch {idx + 1} (prefix={bsize}, executing {len(task_list)} new (instance, order) runs) ..."
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 if baseline_bin is not None and base_out is not None:
-                    futs = [
-                        pool.submit(
-                            run_interleaved_pair,
-                            p_idx,
-                            mps,
-                            baseline_bin,
-                            solver_bin,
-                            time_limit=args.time_limit,
-                            seed=args.seed,
-                            solu_map=solu_map,
-                            disable=args.disable,
-                            deterministic=deterministic,
-                            node_limit=node_limit,
-                            lp_iteration_limit=lp_iteration_limit,
-                        )
-                        for p_idx, mps in enumerate(mps_list)
-                    ]
-                    for fut in concurrent.futures.as_completed(futs):
-                        rb, rc = fut.result()
-                        base_map[rb.instance] = rb
-                        cand_map[rc.instance] = rc
-                        base_results.append(rb)
-                        all_results.append(rc)
-                        bench.write_results_csv_atomic(base_out, base_results)
-                        bench.write_results_csv_atomic(out_path, all_results)
+                    if use_permuted:
+                        fut_to_oid = {
+                            pool.submit(
+                                run_interleaved_permuted_pair,
+                                p_idx,
+                                mps,
+                                baseline_bin,
+                                solver_bin,
+                                order_id=oid,
+                                time_limit=args.time_limit,
+                                seed=args.seed,
+                                solu_map=solu_map,
+                                disable=args.disable,
+                                deterministic=deterministic,
+                                node_limit=node_limit,
+                                lp_iteration_limit=lp_iteration_limit,
+                                work_limit=work_limit,
+                            ): oid
+                            for p_idx, (_n, oid, mps) in enumerate(task_list)
+                        }
+                        for fut in concurrent.futures.as_completed(fut_to_oid):
+                            oid = fut_to_oid[fut]
+                            rb, rc, input_sha = fut.result()
+                            base_map[(rb.instance, oid)] = rb
+                            cand_map[(rc.instance, oid)] = rc
+                            base_perm_rows.append((oid, input_sha, rb))
+                            cand_perm_rows.append((oid, input_sha, rc))
+                            write_permuted_csv_atomic(base_out, base_perm_rows)
+                            write_permuted_csv_atomic(out_path, cand_perm_rows)
+                    else:
+                        futs = [
+                            pool.submit(
+                                run_interleaved_pair,
+                                p_idx,
+                                mps,
+                                baseline_bin,
+                                solver_bin,
+                                time_limit=args.time_limit,
+                                seed=args.seed,
+                                solu_map=solu_map,
+                                disable=args.disable,
+                                deterministic=deterministic,
+                                node_limit=node_limit,
+                                lp_iteration_limit=lp_iteration_limit,
+                                work_limit=work_limit,
+                            )
+                            for p_idx, (_n, _oid, mps) in enumerate(task_list)
+                        ]
+                        for fut in concurrent.futures.as_completed(futs):
+                            rb, rc = fut.result()
+                            base_map[(rb.instance, 0)] = rb
+                            cand_map[(rc.instance, 0)] = rc
+                            base_results.append(rb)
+                            all_results.append(rc)
+                            bench.write_results_csv_atomic(base_out, base_results)
+                            bench.write_results_csv_atomic(out_path, all_results)
                 else:
-                    futs = [
-                        pool.submit(
-                            run_solver_eval,
-                            mps,
-                            solver_bin,
-                            time_limit=args.time_limit,
-                            seed=args.seed,
-                            solu_map=solu_map,
-                            disable=args.disable,
-                            deterministic=deterministic,
-                            node_limit=node_limit,
-                            lp_iteration_limit=lp_iteration_limit,
-                        )
-                        for mps in mps_list
-                    ]
-                    for fut in concurrent.futures.as_completed(futs):
-                        r = fut.result()
-                        cand_map[r.instance] = r
-                        all_results.append(r)
-                        bench.write_results_csv_atomic(out_path, all_results)
+                    if use_permuted:
+                        fut_to_oid = {
+                            pool.submit(
+                                run_permuted_solver_eval,
+                                mps,
+                                solver_bin,
+                                order_id=oid,
+                                time_limit=args.time_limit,
+                                seed=args.seed,
+                                solu_map=solu_map,
+                                disable=args.disable,
+                                deterministic=deterministic,
+                                node_limit=node_limit,
+                                lp_iteration_limit=lp_iteration_limit,
+                                work_limit=work_limit,
+                            ): oid
+                            for _n, oid, mps in task_list
+                        }
+                        for fut in concurrent.futures.as_completed(fut_to_oid):
+                            oid = fut_to_oid[fut]
+                            r, input_sha = fut.result()
+                            cand_map[(r.instance, oid)] = r
+                            cand_perm_rows.append((oid, input_sha, r))
+                            write_permuted_csv_atomic(out_path, cand_perm_rows)
+                    else:
+                        futs = [
+                            pool.submit(
+                                run_solver_eval,
+                                mps,
+                                solver_bin,
+                                time_limit=args.time_limit,
+                                seed=args.seed,
+                                solu_map=solu_map,
+                                disable=args.disable,
+                                deterministic=deterministic,
+                                node_limit=node_limit,
+                                lp_iteration_limit=lp_iteration_limit,
+                                work_limit=work_limit,
+                            )
+                            for _n, _oid, mps in task_list
+                        ]
+                        for fut in concurrent.futures.as_completed(futs):
+                            r = fut.result()
+                            cand_map[(r.instance, 0)] = r
+                            all_results.append(r)
+                            bench.write_results_csv_atomic(out_path, all_results)
 
         is_final = idx == len(batch_sizes) - 1
         allow_accept = (idx >= 1) or (len(batch_sizes) == 1)
-        rep = evaluate_stage2_batch(
-            base_map,
-            cand_map,
-            target_names,
-            time_limit=args.time_limit,
-            is_final_batch=is_final,
-            allow_accept=allow_accept,
-            n_boot=args.bootstrap_samples,
-            boot_seed=args.bootstrap_seed,
-            primary_metric=primary_metric,
-            num_looks=num_looks,
-            collapse_untouched=collapse_untouched,
-        )
+        if use_permuted:
+            rep = evaluate_stage2_permuted_batch(
+                base_map,
+                cand_map,
+                target_names,
+                orders,
+                time_limit=args.time_limit,
+                is_final_batch=is_final,
+                allow_accept=allow_accept,
+                n_boot=args.bootstrap_samples,
+                boot_seed=args.bootstrap_seed,
+                primary_metric=primary_metric,
+                num_looks=num_looks,
+                collapse_untouched=collapse_untouched,
+            )
+        else:
+            single_base = {inst: r for (inst, oid), r in base_map.items() if oid == 0}
+            single_cand = {inst: r for (inst, oid), r in cand_map.items() if oid == 0}
+            rep = evaluate_stage2_batch(
+                single_base,
+                single_cand,
+                target_names,
+                time_limit=args.time_limit,
+                is_final_batch=is_final,
+                allow_accept=allow_accept,
+                n_boot=args.bootstrap_samples,
+                boot_seed=args.bootstrap_seed,
+                primary_metric=primary_metric,
+                num_looks=num_looks,
+                collapse_untouched=collapse_untouched,
+            )
         rep["batch_index"] = idx + 1
         rep["batch_size"] = bsize
         batch_reports.append(rep)
@@ -2549,7 +3084,10 @@ def run_stage2(args: argparse.Namespace) -> int:
             "time_limit_s": args.time_limit,
             "node_limit": node_limit,
             "lp_iteration_limit": lp_iteration_limit,
+            "work_limit": work_limit,
             "seed": args.seed,
+            "orders": orders,
+            "panel": panel,
             "batches": list(batch_sizes),
             "deterministic": deterministic,
         },
@@ -2568,6 +3106,7 @@ def run_stage2(args: argparse.Namespace) -> int:
             "divergence_counts": last_rep.get("divergence_counts"),
             "sgm_ratio_changed": last_rep.get("sgm_ratio_changed"),
             "unsolved_bounds": last_rep.get("unsolved_bounds"),
+            "per_order": last_rep.get("per_order"),
             "reasons": final_reasons,
         },
     )
@@ -2576,29 +3115,60 @@ def run_stage2(args: argparse.Namespace) -> int:
 
 def run_compare(args: argparse.Namespace) -> int:
     order_data = load_stratified_order(args.order_json)
-    order = list(order_data["order_240"])
+    panel = getattr(args, "panel", "order_240")
     batch_sizes = tuple(
         sorted({int(tok.strip()) for tok in args.batches.split(",") if tok.strip()})
     )
-    base_map = load_solver_results_csv(args.baseline_csv, solver_name=args.solver)
-    cand_map = load_solver_results_csv(args.candidate_csv, solver_name=args.solver)
+    if panel == "hard_long":
+        max_req = max(batch_sizes) if batch_sizes else DEFAULT_HARD_LONG_N
+        order = select_hard_long_panel(order_data, n=max_req)
+    else:
+        order = list(order_data["order_240"])
 
-    replay = replay_sequential_batches(
-        base_map,
-        cand_map,
-        order,
-        batch_sizes=batch_sizes,
-        time_limit=args.time_limit,
-        n_boot=args.bootstrap_samples,
-        boot_seed=args.bootstrap_seed,
-        primary_metric=args.primary_metric,
-        collapse_untouched=args.collapse_untouched,
-    )
+    base_perm, base_orders, _ = load_permuted_results_csv(args.baseline_csv, solver_name=args.solver)
+    cand_perm, cand_orders, _ = load_permuted_results_csv(args.candidate_csv, solver_name=args.solver)
+    shared_orders = [o for o in base_orders if o in set(cand_orders)]
+    if getattr(args, "orders", None):
+        try:
+            shared_orders = parse_orders(args.orders)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if not shared_orders:
+        shared_orders = [0]
+
+    if shared_orders == [0]:
+        base_map = {inst: r for (inst, oid), r in base_perm.items() if oid == 0}
+        cand_map = {inst: r for (inst, oid), r in cand_perm.items() if oid == 0}
+        replay = replay_sequential_batches(
+            base_map,
+            cand_map,
+            order,
+            batch_sizes=batch_sizes,
+            time_limit=args.time_limit,
+            n_boot=args.bootstrap_samples,
+            boot_seed=args.bootstrap_seed,
+            primary_metric=args.primary_metric,
+            collapse_untouched=args.collapse_untouched,
+        )
+    else:
+        replay = replay_sequential_permuted_batches(
+            base_perm,
+            cand_perm,
+            order,
+            shared_orders,
+            batch_sizes=batch_sizes,
+            time_limit=args.time_limit,
+            n_boot=args.bootstrap_samples,
+            boot_seed=args.bootstrap_seed,
+            primary_metric=args.primary_metric,
+            collapse_untouched=args.collapse_untouched,
+        )
 
     print(
         f"## Stage 2 Sequential Replay: `{args.baseline_csv.name}` -> `{args.candidate_csv.name}` "
-        f"(primary={args.primary_metric}, collapse={args.collapse_untouched}, "
-        f"B={args.bootstrap_samples}, seed={args.bootstrap_seed})"
+        f"(panel={panel}, orders={shared_orders}, primary={args.primary_metric}, "
+        f"collapse={args.collapse_untouched}, B={args.bootstrap_samples}, seed={args.bootstrap_seed})"
     )
     print_stage2_batch_table(replay["batches"])
     print(
@@ -2617,6 +3187,36 @@ def run_compare(args: argparse.Namespace) -> int:
 # =============================================================================
 # 7. Anchor Subcommand (3-Seed 30s Ground-Truth Confirmation & Noise Floor)
 # =============================================================================
+
+
+def load_anchor_permuted_csv(
+    path: Path,
+) -> tuple[list[tuple[int, int, str, bench.RunResult]], set[tuple[str, int, int]]]:
+    """Loads multi-seed, multi-order anchor CSV rows deduplicated by `(instance, seed, order_id)`."""
+    resolved = resolve_input_path(path)
+    rows: list[tuple[int, int, str, bench.RunResult]] = []
+    done: set[tuple[str, int, int]] = set()
+    if not resolved.exists() or resolved.stat().st_size == 0:
+        return rows, done
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        for raw in csv.DictReader(f):
+            inst = (raw.get("instance") or "").strip()
+            if not inst:
+                continue
+            seed_val = bench._parse_opt_int(raw.get("seed"))
+            seed = seed_val if seed_val is not None else 42
+            order_val = bench._parse_opt_int(raw.get("order_id"))
+            oid = order_val if order_val is not None else 0
+            if not raw.get("solver"):
+                raw["solver"] = bench.RUST_SOLVER_NAME
+            if not bench.is_rust_solver_name(raw["solver"]):
+                continue
+            key = (inst, seed, oid)
+            if key in done:
+                continue
+            done.add(key)
+            rows.append((seed, oid, (raw.get("input_sha256") or "").strip(), bench.csv_row_to_result(raw)))
+    return rows, done
 
 
 def load_anchor_csv(path: Path) -> tuple[list[tuple[int, bench.RunResult]], set[tuple[str, int]]]:
@@ -2720,9 +3320,21 @@ def summarize_anchor_seeds(
 
 def run_anchor(args: argparse.Namespace) -> int:
     order_data = load_stratified_order(args.order_json)
-    names = list(order_data["anchor_60"])
-    if args.n is not None:
-        names = names[: args.n]
+    panel = getattr(args, "panel", "anchor_60")
+    try:
+        orders = parse_orders(getattr(args, "orders", "0"))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    use_permuted = orders != [0]
+
+    if panel == "hard_long":
+        target_n = args.n if args.n is not None else DEFAULT_HARD_LONG_N
+        names = select_hard_long_panel(order_data, n=target_n)
+    else:
+        names = list(order_data["anchor_60"])
+        if args.n is not None:
+            names = names[: args.n]
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
 
     solver_bin = args.solver_bin
@@ -2747,16 +3359,33 @@ def run_anchor(args: argparse.Namespace) -> int:
         disable=args.disable,
         deterministic=False,
         baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
-        extra={"tool": "gate", "stage": "anchor", "seeds": seeds, "n": len(names)},
+        extra={
+            "tool": "gate",
+            "stage": "anchor",
+            "panel": panel,
+            "orders": orders,
+            "seeds": seeds,
+            "n": len(names),
+        },
     )
 
     all_rows: list[tuple[int, bench.RunResult]] = []
-    completed: set[tuple[str, int]] = set()
+    perm_rows: list[tuple[int, int, str, bench.RunResult]] = []
+    completed: set[tuple[str, int, int]] = set()
     if args.resume and out_path.exists() and out_path.stat().st_size > 0:
         if not _guard_resume_csv(out_path, anc_meta, force_resume=force_resume):
             return 2
-        all_rows, completed = load_anchor_csv(out_path)
-        print(f"[Anchor-60] Resuming from {out_path} ({len(completed)} completed (instance, seed) rows)")
+        if use_permuted:
+            loaded_perm, done_triples = load_anchor_permuted_csv(out_path)
+            perm_rows.extend(loaded_perm)
+            completed.update(done_triples)
+            all_rows.extend((s_v, r_v) for s_v, _o_v, _h_v, r_v in loaded_perm)
+        else:
+            loaded_rows, done_pairs = load_anchor_csv(out_path)
+            all_rows.extend(loaded_rows)
+            for inst, s in done_pairs:
+                completed.add((inst, s, 0))
+        print(f"[Anchor] Resuming from {out_path} ({len(completed)} completed rows)")
 
     bench.write_run_metadata_atomic(out_path, anc_meta)
 
@@ -2764,33 +3393,75 @@ def run_anchor(args: argparse.Namespace) -> int:
     mps_map = resolve_mps_paths(names, jobs=max(2, args.jobs))
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
     print(
-        f"[Anchor-60] n={len(names)} | seeds={seeds} | tl={args.time_limit}s | jobs={args.jobs} | "
-        f"solchecker={sc_status} | bin={solver_bin} | disable={args.disable or 'none'}"
+        f"[Anchor] panel={panel} | n={len(names)} | seeds={seeds} | orders={orders} | "
+        f"tl={args.time_limit}s | jobs={args.jobs} | solchecker={sc_status} | "
+        f"bin={solver_bin} | disable={args.disable or 'none'}"
     )
 
-    tasks = [(s, mps_map[n]) for s in seeds for n in names if n in mps_map and (n, s) not in completed]
+    def _write_anchor_perm(path: Path) -> None:
+        dict_rows = []
+        for s_v, o_v, h_v, r_v in perm_rows:
+            d = bench.result_to_csv_row(r_v)
+            d["seed"] = s_v
+            d["order_id"] = o_v
+            d["input_sha256"] = h_v
+            dict_rows.append(d)
+        _write_dict_csv_atomic(path, ANCHOR_PERMUTED_CSV_FIELDNAMES, dict_rows)
+
+    tasks = [
+        (s, oid, mps_map[n])
+        for s in seeds
+        for oid in orders
+        for n in names
+        if n in mps_map and (n, s, oid) not in completed
+    ]
     if tasks:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            fut_to_seed = {
-                pool.submit(
-                    run_solver_eval,
-                    mps,
-                    solver_bin,
-                    time_limit=args.time_limit,
-                    seed=s,
-                    solu_map=solu_map,
-                    disable=args.disable,
-                ): s
-                for s, mps in tasks
-            }
-            for fut in concurrent.futures.as_completed(fut_to_seed):
-                s = fut_to_seed[fut]
-                r = fut.result()
-                all_rows.append((s, r))
-                completed.add((r.instance, s))
-                write_anchor_csv_atomic(out_path, all_rows)
+            if use_permuted:
+                fut_to_key = {
+                    pool.submit(
+                        run_permuted_solver_eval,
+                        mps,
+                        solver_bin,
+                        order_id=oid,
+                        time_limit=args.time_limit,
+                        seed=s,
+                        solu_map=solu_map,
+                        disable=args.disable,
+                    ): (s, oid)
+                    for s, oid, mps in tasks
+                }
+                for fut in concurrent.futures.as_completed(fut_to_key):
+                    s, oid = fut_to_key[fut]
+                    r, input_sha = fut.result()
+                    perm_rows.append((s, oid, input_sha, r))
+                    all_rows.append((s, r))
+                    completed.add((r.instance, s, oid))
+                    _write_anchor_perm(out_path)
+            else:
+                fut_to_seed = {
+                    pool.submit(
+                        run_solver_eval,
+                        mps,
+                        solver_bin,
+                        time_limit=args.time_limit,
+                        seed=s,
+                        solu_map=solu_map,
+                        disable=args.disable,
+                    ): s
+                    for s, _oid, mps in tasks
+                }
+                for fut in concurrent.futures.as_completed(fut_to_seed):
+                    s = fut_to_seed[fut]
+                    r = fut.result()
+                    all_rows.append((s, r))
+                    completed.add((r.instance, s, 0))
+                    write_anchor_csv_atomic(out_path, all_rows)
     else:
-        write_anchor_csv_atomic(out_path, all_rows)
+        if use_permuted:
+            _write_anchor_perm(out_path)
+        else:
+            write_anchor_csv_atomic(out_path, all_rows)
 
     summary = summarize_anchor_seeds(all_rows, seeds, args.time_limit)
     print("\n### Anchor-60 Per-Seed Summary & Cross-Seed Noise Floor")
@@ -2803,8 +3474,9 @@ def run_anchor(args: argparse.Namespace) -> int:
             f"{row['mean_gap_pct']:.2f}% | {row['mean_pdi']:.4f} |"
         )
     nf = summary["noise_floor"]
+    runs_per_seed = len(names) * len(orders)
     print(
-        f"| **Mean ± Std** | {len(names)} | "
+        f"| **Mean ± Std** | {runs_per_seed} | "
         f"{nf['solved']['mean']:.2f} ± {nf['solved']['std']:.2f} | — | "
         f"{nf['feasible']['mean']:.2f} ± {nf['feasible']['std']:.2f} | "
         f"{nf['sgm_time_s']['mean']:.3f} ± {nf['sgm_time_s']['std']:.3f}s | "
@@ -2814,7 +3486,21 @@ def run_anchor(args: argparse.Namespace) -> int:
     )
 
     if args.baseline_csv is not None:
-        base_rows, _ = load_anchor_csv(args.baseline_csv)
+        if use_permuted:
+            base_perm_rows, _ = load_anchor_permuted_csv(args.baseline_csv)
+            order_set = set(orders)
+            found_orders = {o_v for _s_v, o_v, _h_v, _r_v in base_perm_rows}
+            missing_orders = [oid for oid in orders if oid not in found_orders]
+            if missing_orders:
+                print(
+                    f"error: anchor baseline CSV {args.baseline_csv} is missing requested orders "
+                    f"{missing_orders} (found {sorted(found_orders)})",
+                    file=sys.stderr,
+                )
+                return 2
+            base_rows = [(s_v, r_v) for s_v, o_v, _h_v, r_v in base_perm_rows if o_v in order_set]
+        else:
+            base_rows, _ = load_anchor_csv(args.baseline_csv)
         base_summary = summarize_anchor_seeds(base_rows, seeds, args.time_limit)
         bnf = base_summary["noise_floor"]
         print("\n### Anchor-60 Paired 3-Seed Delta (Candidate - Baseline)")
@@ -2851,6 +3537,8 @@ def run_anchor(args: argparse.Namespace) -> int:
             "node_limit": None,
             "lp_iteration_limit": None,
             "seeds": seeds,
+            "orders": orders,
+            "panel": panel,
             "n": len(names),
             "deterministic": False,
         },
@@ -2953,6 +3641,7 @@ def main(argv: list[str] | None = None) -> int:
     p_s1 = sub.add_parser("stage1", help="Noise-free deterministic fixed-work gate on stage1_48.")
     p_s1.add_argument("--n", type=int, default=None)
     p_s1.add_argument("--lp-iteration-limit", type=int, default=STAGE1_DEFAULT_LP_ITERATION_LIMIT)
+    p_s1.add_argument("--work-limit", type=int, default=None)
     p_s1.add_argument("--time-limit", type=float, default=3.0)
     p_s1.add_argument("--save-baseline", action="store_true")
     _add_common_runner_args(p_s1, default_bin=DEV_OPT_BIN, default_jobs=4)
@@ -2962,9 +3651,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Sequential timed 10s batches with alpha-adjusted single-metric CI & early rejection.",
     )
     p_s2.add_argument("--batches", type=str, default="24,48")
+    p_s2.add_argument("--orders", type=str, default="0")
+    p_s2.add_argument("--panel", choices=list(STAGE2_PANELS), default="order_240")
     p_s2.add_argument("--time-limit", type=float, default=10.0)
     p_s2.add_argument("--node-limit", type=int, default=None)
     p_s2.add_argument("--lp-iteration-limit", type=int, default=None)
+    p_s2.add_argument("--work-limit", type=int, default=None)
     p_s2.add_argument("--bootstrap-samples", type=int, default=2000)
     p_s2.add_argument("--bootstrap-seed", type=int, default=2026)
     p_s2.add_argument(
@@ -2976,7 +3668,7 @@ def main(argv: list[str] | None = None) -> int:
     p_s2.add_argument(
         "--deterministic",
         action="store_true",
-        help="Pass --deterministic to solver runs and enable untouched-pair collapse (requires --node-limit or --lp-iteration-limit).",
+        help="Pass --deterministic to solver runs and enable untouched-pair collapse (requires --node-limit, --lp-iteration-limit, or --work-limit).",
     )
     p_s2.add_argument(
         "--collapse-untouched",
@@ -3001,6 +3693,8 @@ def main(argv: list[str] | None = None) -> int:
         "anchor", help="3-seed 30s ground-truth confirmation & noise floor on anchor_60."
     )
     p_anc.add_argument("--seeds", type=str, default="42,43,44")
+    p_anc.add_argument("--orders", type=str, default="0")
+    p_anc.add_argument("--panel", choices=list(ANCHOR_PANELS), default="anchor_60")
     p_anc.add_argument("--time-limit", type=float, default=30.0)
     p_anc.add_argument("--n", type=int, default=None)
     p_anc.add_argument("--resume", action="store_true")
@@ -3017,6 +3711,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--baseline-csv", type=Path, required=True)
     p_cmp.add_argument("--candidate-csv", type=Path, required=True)
     p_cmp.add_argument("--order-json", type=Path, default=STRATIFIED_ORDER_PATH)
+    p_cmp.add_argument("--panel", choices=list(STAGE2_PANELS), default="order_240")
+    p_cmp.add_argument("--orders", type=str, default=None)
     p_cmp.add_argument("--batches", type=str, default="24,48,96,240")
     p_cmp.add_argument("--time-limit", type=float, default=10.0)
     p_cmp.add_argument("--bootstrap-samples", type=int, default=2000)

@@ -25,6 +25,7 @@ import bench  # noqa: E402
 import bench_lp  # noqa: E402
 import e2e_diff  # noqa: E402
 import gate  # noqa: E402
+import mps_permute  # noqa: E402
 import oracle_ablation  # noqa: E402
 
 
@@ -3120,6 +3121,471 @@ class TestTier0FuzzCli(unittest.TestCase):
             md, summ = e2e_diff.format_report("legacy.csv", legacy_rows, time_limit=10.0)
             self.assertIn("solver_vs_highs", summ["paired_coverage"])
             self.assertIn("`solver` vs `highs`", md)
+
+
+class TestPermutationGate(unittest.TestCase):
+    SAMPLE_MPS = (
+        "NAME          sample\n"
+        "OBJSENSE\n"
+        "  MIN\n"
+        "OBJNAME\n"
+        "  OBJ\n"
+        "ROWS\n"
+        " N  OBJ\n"
+        " N  FREE2\n"
+        " L  R1\n"
+        " G  R2\n"
+        " E  R3\n"
+        " L  R4\n"
+        "COLUMNS\n"
+        "    C1        OBJ       1.0   R1        2.0\n"
+        "    C1        R2        3.0\n"
+        "\n"
+        "    C2        OBJ       2.0   R3        1.0\n"
+        "    M0001     'MARKER'                 'INTORG'\n"
+        "    X1        OBJ       3.0   R1        1.0\n"
+        "    X2        OBJ       4.0   R2        1.0\n"
+        "    X3        OBJ       5.0   R4        1.0\n"
+        "    M0002     'MARKER'                 'INTEND'\n"
+        "    C3        OBJ       6.0   R4        2.0\n"
+        "RHS\n"
+        "    RHS1      R1       10.0   R2        2.0\n"
+        "    RHS1      R3        4.0   R4        8.0\n"
+        "RANGES\n"
+        "    RNG1      R1        3.0\n"
+        "BOUNDS\n"
+        " UP BND1      X1        1.0\n"
+        " UP BND1      X2        1.0\n"
+        " UP BND1      X3        1.0\n"
+        "ENDATA\n"
+    )
+
+    def _mk_res(
+        self,
+        inst: str,
+        *,
+        status: str = "TIME_LIMIT",
+        pdi: float = 1.0,
+        gap: float = 20.0,
+        wall: float = 10.0,
+        primal: float | None = 120.0,
+        dual: float | None = 100.0,
+        check_ok: bool = True,
+    ) -> bench.RunResult:
+        return bench.RunResult(
+            instance=inst,
+            solver=bench.RUST_SOLVER_NAME,
+            status=status,
+            primal=primal,
+            dual=dual,
+            gap_pct=0.0 if status == "OPTIMAL" else gap,
+            nodes=10,
+            wall_time_s=wall,
+            check_ok=check_ok,
+            solchecker_ok=True if check_ok else False,
+            solu_ok=True,
+            errors=[] if check_ok else ["check failed"],
+            lp_iters=100,
+            presolve_s=0.1,
+            primal_dual_integral=pdi,
+        )
+
+    def test_mps_permute_preserves_semantics_and_rejects_invalid(self) -> None:
+        p0 = mps_permute.permute_mps_text(self.SAMPLE_MPS, 0)
+        self.assertEqual(p0.text, self.SAMPLE_MPS)
+        self.assertEqual(p0.orig_sha256, p0.input_sha256)
+        self.assertEqual(p0.num_rows_shuffled, 0)
+
+        p17a = mps_permute.permute_mps_text(self.SAMPLE_MPS, 17)
+        p17b = mps_permute.permute_mps_text(self.SAMPLE_MPS, 17)
+        p29 = mps_permute.permute_mps_text(self.SAMPLE_MPS, 29)
+        self.assertEqual(p17a.text, p17b.text)
+        self.assertEqual(p17a.input_sha256, p17b.input_sha256)
+        self.assertNotEqual(p17a.input_sha256, p0.input_sha256)
+        self.assertNotEqual(p17a.input_sha256, p29.input_sha256)
+        self.assertEqual(p17a.num_rows_shuffled, 4)
+        self.assertEqual(p17a.num_col_groups_shuffled, 6)
+
+        lines = p17a.text.splitlines()
+        r_idx = lines.index("ROWS")
+        self.assertEqual(lines[r_idx + 1].strip(), "N  OBJ")
+        self.assertEqual(lines[r_idx + 2].strip(), "N  FREE2")
+
+        c1_lines = [ln for ln in lines if ln.strip().startswith("C1 ")]
+        self.assertEqual(len(c1_lines), 2)
+        self.assertIn("OBJ", c1_lines[0])
+        self.assertIn("R2", c1_lines[1])
+
+        int_start = next(i for i, ln in enumerate(lines) if "'INTORG'" in ln)
+        int_end = next(i for i, ln in enumerate(lines) if "'INTEND'" in ln)
+        int_cols = {ln.split()[0] for ln in lines[int_start + 1 : int_end]}
+        self.assertEqual(int_cols, {"X1", "X2", "X3"})
+
+        self.assertIn("RANGES", lines)
+        self.assertIn("BOUNDS", lines)
+        self.assertIn("OBJSENSE", lines)
+        self.assertIn("OBJNAME", lines)
+
+        with self.assertRaises(ValueError):
+            mps_permute.permute_mps_text(self.SAMPLE_MPS, -1)
+
+        bad_section = self.SAMPLE_MPS.replace("ENDATA\n", "SOS\nENDATA\n")
+        with self.assertRaises(ValueError):
+            mps_permute.permute_mps_text(bad_section, 17)
+
+        split_col = self.SAMPLE_MPS.replace(
+            "    C3        OBJ       6.0   R4        2.0\n",
+            "    C1        R4        1.0\n",
+        )
+        with self.assertRaises(ValueError):
+            mps_permute.permute_mps_text(split_col, 17)
+
+    def test_permuted_batch_aggregates_within_model_before_bootstrap(self) -> None:
+        models = [f"m{i}" for i in range(16)]
+        orders = [0, 17, 29]
+        base: dict[tuple[str, int], bench.RunResult] = {}
+        cand_order_fragile: dict[tuple[str, int], bench.RunResult] = {}
+        cand_consistent: dict[tuple[str, int], bench.RunResult] = {}
+
+        for m in models:
+            for oid in orders:
+                base[(m, oid)] = self._mk_res(m, pdi=1.00, gap=20.0)
+                if oid == 0:
+                    cand_order_fragile[(m, oid)] = self._mk_res(m, pdi=0.70, gap=14.0)
+                elif oid == 17:
+                    cand_order_fragile[(m, oid)] = self._mk_res(m, pdi=1.18, gap=24.0)
+                else:
+                    cand_order_fragile[(m, oid)] = self._mk_res(m, pdi=1.12, gap=22.0)
+                cand_consistent[(m, oid)] = self._mk_res(m, pdi=0.84, gap=16.0)
+
+        rep_fragile = gate.evaluate_stage2_permuted_batch(
+            base,
+            cand_order_fragile,
+            models,
+            orders,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+        )
+        self.assertEqual(rep_fragile["n_paired"], len(models))
+        self.assertEqual(rep_fragile["n_order_pairs"], len(models) * len(orders))
+        self.assertEqual(rep_fragile["ci_pdi"]["n"], len(models))
+        self.assertEqual(rep_fragile["verdict"], "REJECT_NEUTRAL")
+        self.assertLess(rep_fragile["per_order"][0]["mean_delta_pdi"], 0.0)
+        self.assertGreater(rep_fragile["per_order"][17]["mean_delta_pdi"], 0.0)
+
+        rep_good = gate.evaluate_stage2_permuted_batch(
+            base,
+            cand_consistent,
+            models,
+            orders,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+        )
+        self.assertEqual(rep_good["verdict"], "ACCEPT")
+        self.assertEqual(rep_good["ci_pdi"]["n"], len(models))
+
+        cand_fail = dict(cand_consistent)
+        cand_fail[(models[0], 29)] = self._mk_res(models[0], pdi=0.84, check_ok=False)
+        rep_fail = gate.evaluate_stage2_permuted_batch(
+            base,
+            cand_fail,
+            models,
+            orders,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+        )
+        self.assertEqual(rep_fail["verdict"], "EARLY_REJECT")
+        self.assertEqual(rep_fail["candidate_failures"], 1)
+
+        single_base = {m: base[(m, 0)] for m in models}
+        single_cand = {m: cand_consistent[(m, 0)] for m in models}
+        rep_single = gate.evaluate_stage2_batch(
+            single_base,
+            single_cand,
+            models,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+        )
+        rep_perm_zero = gate.evaluate_stage2_permuted_batch(
+            base,
+            cand_consistent,
+            models,
+            [0],
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+        )
+        self.assertEqual(rep_single["verdict"], rep_perm_zero["verdict"])
+        self.assertEqual(rep_single["ci_pdi"], rep_perm_zero["ci_pdi"])
+        self.assertEqual(rep_single["ci_sgm_ratio"], rep_perm_zero["ci_sgm_ratio"])
+
+    def test_select_hard_long_panel_filters_strata(self) -> None:
+        order_data = {
+            "order_240": ["f1", "r1", "lp1", "h1", "h2", "f2", "r2"],
+            "instance_metadata": {
+                "f1": {"stratum": "fast_solvable"},
+                "r1": {"stratum": "rival_solvable"},
+                "lp1": {"stratum": "root_lp_stuck"},
+                "h1": {"stratum": "hard_tree"},
+                "h2": {"stratum": "hard_tree"},
+                "f2": {"stratum": "fast_solvable"},
+                "r2": {"stratum": "rival_solvable"},
+            },
+        }
+        self.assertEqual(gate.select_hard_long_panel(order_data, n=3), ["r1", "h1", "h2"])
+
+    def test_stage2_permuted_interleaved_verifies_against_original_and_replays(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mps_a = root / "m0.mps"
+            mps_b = root / "m1.mps"
+            mps_a.write_text(self.SAMPLE_MPS, encoding="utf-8")
+            mps_b.write_text(self.SAMPLE_MPS.replace("sample", "sample2"), encoding="utf-8")
+            base_bin = root / "base_bin"
+            cand_bin = root / "cand_bin"
+            base_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            cand_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            order_path = root / "order.json"
+            order_path.write_text(
+                json.dumps(
+                    {
+                        "order_240": ["m0", "m1"],
+                        "stage1_48": ["m0", "m1"],
+                        "anchor_60": ["m0", "m1"],
+                        "lp_stuck_56": [],
+                        "instance_metadata": {
+                            "m0": {"stratum": "hard_tree"},
+                            "m1": {"stratum": "rival_solvable"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_cand = root / "cand.csv"
+            out_base = root / "base.csv"
+            seen_verify: list[tuple[Path, Path, str | None]] = []
+
+            def fake_eval(
+                mps: Path,
+                solver_bin: Path,
+                *,
+                verify_mps: Path | None = None,
+                instance_override: str | None = None,
+                **_kwargs,
+            ) -> bench.RunResult:
+                seen_verify.append((mps, verify_mps if verify_mps is not None else mps, instance_override))
+                inst = instance_override or bench.instance_name(mps)
+                is_cand = solver_bin.resolve() == cand_bin.resolve()
+                return self._mk_res(inst, pdi=0.70 if is_cand else 1.00, gap=10.0 if is_cand else 20.0)
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"m0": mps_a, "m1": mps_b}),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(gate, "_append_gate_ledger"),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = gate.main(
+                    [
+                        "stage2",
+                        "--batches",
+                        "2",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--baseline-bin",
+                        str(base_bin),
+                        "--baseline-out",
+                        str(out_base),
+                        "--solver-bin",
+                        str(cand_bin),
+                        "--out",
+                        str(out_cand),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_verify), 8)
+            for inp, ver, inst_ov in seen_verify:
+                self.assertIn(ver, {mps_a.resolve(), mps_b.resolve()})
+                self.assertIn(inst_ov, {"m0", "m1"})
+                if inp != ver:
+                    self.assertIn(".order17.mps", inp.name)
+
+            cand_map, cand_orders, cand_hashes = gate.load_permuted_results_csv(out_cand)
+            self.assertEqual(cand_orders, [0, 17])
+            self.assertEqual(len(cand_map), 4)
+            self.assertNotEqual(cand_hashes[("m0", 0)], cand_hashes[("m0", 17)])
+
+            cmp_json = root / "compare.json"
+            with redirect_stdout(io.StringIO()):
+                rc_cmp = gate.main(
+                    [
+                        "compare",
+                        "--baseline-csv",
+                        str(out_base),
+                        "--candidate-csv",
+                        str(out_cand),
+                        "--order-json",
+                        str(order_path),
+                        "--batches",
+                        "2",
+                        "--json-out",
+                        str(cmp_json),
+                    ]
+                )
+            self.assertEqual(rc_cmp, 0)
+            replay = json.loads(cmp_json.read_text(encoding="utf-8"))
+            self.assertEqual(replay["verdict"], "ACCEPT")
+            self.assertEqual(replay["orders"], [0, 17])
+
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_bad_resume = gate.main(
+                    [
+                        "stage2",
+                        "--batches",
+                        "2",
+                        "--orders",
+                        "0,17,29",
+                        "--jobs",
+                        "1",
+                        "--baseline-bin",
+                        str(base_bin),
+                        "--baseline-out",
+                        str(out_base),
+                        "--solver-bin",
+                        str(cand_bin),
+                        "--out",
+                        str(out_cand),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_bad_resume, 2)
+            self.assertIn("orders", err_buf.getvalue())
+
+            single_base_csv = root / "single_base.csv"
+            bench.write_results_csv_atomic(single_base_csv, [self._mk_res("m0"), self._mk_res("m1")])
+            err_missing = io.StringIO()
+            with redirect_stderr(err_missing):
+                rc_missing = gate.main(
+                    [
+                        "stage2",
+                        "--batches",
+                        "2",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--baseline-csv",
+                        str(single_base_csv),
+                        "--solver-bin",
+                        str(cand_bin),
+                        "--out",
+                        str(root / "cand_missing.csv"),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_missing, 2)
+            self.assertIn("missing requested orders", err_missing.getvalue())
+
+            err_bad_ord = io.StringIO()
+            with redirect_stderr(err_bad_ord):
+                rc_bad_ord = gate.main(
+                    [
+                        "compare",
+                        "--baseline-csv",
+                        str(out_base),
+                        "--candidate-csv",
+                        str(out_cand),
+                        "--order-json",
+                        str(order_path),
+                        "--orders",
+                        "bad",
+                    ]
+                )
+            self.assertEqual(rc_bad_ord, 2)
+
+            anc_base = root / "anc_base.csv"
+            anc_cand = root / "anc_cand.csv"
+            out_anc_buf = io.StringIO()
+
+            def fake_anchor_eval(mps: Path, solver_bin: Path, **kwargs) -> bench.RunResult:
+                is_o17 = ".order17.mps" in mps.name
+                inst = kwargs.get("instance_override") or bench.instance_name(mps)
+                return self._mk_res(inst, pdi=1.20 if is_o17 else 1.00)
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"m0": mps_a}),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_anchor_eval),
+                mock.patch.object(gate, "_append_gate_ledger"),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_a1 = gate.main(
+                    [
+                        "anchor",
+                        "--panel",
+                        "hard_long",
+                        "--n",
+                        "1",
+                        "--seeds",
+                        "42",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--solver-bin",
+                        str(base_bin),
+                        "--out",
+                        str(anc_base),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_a1, 0)
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"m0": mps_a}),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_anchor_eval),
+                mock.patch.object(gate, "_append_gate_ledger"),
+                redirect_stdout(out_anc_buf),
+            ):
+                rc_a2 = gate.main(
+                    [
+                        "anchor",
+                        "--panel",
+                        "hard_long",
+                        "--n",
+                        "1",
+                        "--seeds",
+                        "42",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--solver-bin",
+                        str(cand_bin),
+                        "--baseline-csv",
+                        str(anc_base),
+                        "--out",
+                        str(anc_cand),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_a2, 0)
+            anc_text = out_anc_buf.getvalue()
+            self.assertIn("| **Mean ± Std** | 2 |", anc_text)
+            self.assertIn("Feasible : 2.00 -> 2.00 (+0.00", anc_text)
+            self.assertIn("Mean PDI : 1.1000 -> 1.1000 (+0.0000", anc_text)
 
 
 if __name__ == "__main__":
