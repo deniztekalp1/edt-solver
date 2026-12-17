@@ -4,13 +4,11 @@
 use crate::budget::Budget;
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
-use crate::problem::ObjSense;
 use crate::search::branching::BranchDecision;
 use crate::search::conflict_trail::apply_node_bounds_trailed;
 use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
-    paranoia_assert_node_not_pruned, paranoia_check_node_bounds, record_unresolved_dual,
-    resolve_integral_leaf,
+    paranoia_assert_node_not_pruned, paranoia_check_node_bounds, resolve_integral_leaf,
 };
 use crate::search::restart::{
     apply_sb_common_deductions, pop_adaptive_serial_node, push_domain_fixed_child,
@@ -19,11 +17,11 @@ use crate::search::restart::{
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::types::{
-    BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, round_min_dual,
+    BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
     to_min_obj,
 };
 use crate::search::worker::{NodeLpOut, solve_unscaled_fallback};
-use crate::search::{ABS_GAP_TOL, BOUND_TOL, LoopControl, TreeEnv, TreeState, check_stop_limits};
+use crate::search::{ABS_GAP_TOL, LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
 
@@ -48,30 +46,6 @@ pub(super) fn build_node_lp_config(
         }),
         ..LpConfig::default()
     }
-}
-
-/// Reconstructs `[node_lb, node_ub]` from `[root_lb, root_ub]` + `changes`. Returns `false` if domain is empty.
-pub(super) fn apply_node_bounds(
-    root_lb: &[f64],
-    root_ub: &[f64],
-    changes: &[BoundChange],
-    node_lb: &mut [f64],
-    node_ub: &mut [f64],
-) -> bool {
-    node_lb.copy_from_slice(root_lb);
-    node_ub.copy_from_slice(root_ub);
-    for bc in changes {
-        let c = bc.col as usize;
-        if bc.is_lower {
-            node_lb[c] = node_lb[c].max(bc.bound);
-        } else {
-            node_ub[c] = node_ub[c].min(bc.bound);
-        }
-        if node_lb[c] > node_ub[c] + BOUND_TOL {
-            return false;
-        }
-    }
-    true
 }
 
 /// Solves a node LP with warm-start, cold scaled retry, and unscaled fallback on `NumericalError`.
@@ -126,13 +100,6 @@ pub(super) fn solve_node_lp_with_retry(
         recovered,
         extra_tel,
     }
-}
-
-pub(super) fn node_safe_dual(sol: &LpSolution, dual: f64, sense: ObjSense, integral: bool) -> f64 {
-    let db = sol
-        .safe_dual_bound
-        .map_or(dual, |d| d.to_min(sense).value());
-    round_min_dual(db.max(dual), integral)
 }
 
 enum SerialPop {
@@ -346,11 +313,12 @@ fn handle_serial_lp_infeasible(
 fn handle_serial_integral_leaf(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
-    node_id: NodeId,
+    node_meta: (NodeId, u32),
     lp_sol: &mut LpSolution,
     bounds_pair: (&mut f64, &mut f64),
     dbg_in_node: bool,
 ) -> Option<LoopControl> {
+    let (node_id, depth) = node_meta;
     let (node_lp_min_obj, node_safe_min_dual) = bounds_pair;
     let leaf_ctx = LeafVerifyCtx {
         orig_problem: env.orig_problem,
@@ -358,6 +326,7 @@ fn handle_serial_integral_leaf(
         map: &st.map,
         lp: &st.lp,
         int_vars: &st.int_vars,
+        obj_is_integral: env.obj_is_integral,
         budget: env.budget,
         seed: env.config.seed,
     };
@@ -390,7 +359,13 @@ fn handle_serial_integral_leaf(
             st.plunge_steps = 0;
             Some(LoopControl::Continue)
         }
-        IntegralLeafOutcome::Fractional(tight_sol) => {
+        IntegralLeafOutcome::Fractional {
+            lp_sol: tight_sol,
+            incumbent,
+        } => {
+            if let Some(orig_vals) = incumbent {
+                st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
+            }
             *lp_sol = *tight_sol;
             *node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
             *node_safe_min_dual = node_safe_dual(
@@ -399,21 +374,31 @@ fn handle_serial_integral_leaf(
                 env.orig_problem.obj_sense,
                 env.obj_is_integral,
             );
+            if st
+                .inc
+                .min_obj
+                .is_some_and(|bm| gap_closed(bm, *node_safe_min_dual))
+            {
+                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                st.plunge_steps = 0;
+                return Some(LoopControl::Continue);
+            }
             None
         }
-        IntegralLeafOutcome::Unresolved { incumbent } => {
+        IntegralLeafOutcome::Unresolved {
+            incumbent,
+            safe_min_dual,
+        } => {
             if let Some(orig_vals) = incumbent {
                 st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
             }
-            st.incomplete = true;
-            st.stop_reason = SolveStatus::Unknown;
-            record_unresolved_dual(
-                &mut st.lost_node_min_dual,
-                *node_safe_min_dual,
-                env.orig_problem.obj_sense,
-            );
+            *node_safe_min_dual = node_safe_min_dual.max(safe_min_dual);
             st.plunge_steps = 0;
-            Some(LoopControl::Continue)
+            if st.record_unresolved_dual_node(node_id, depth, *node_safe_min_dual) {
+                Some(LoopControl::Break)
+            } else {
+                Some(LoopControl::Continue)
+            }
         }
     }
 }
@@ -462,7 +447,7 @@ fn process_optimal_serial_node(
         && let Some(ctrl) = handle_serial_integral_leaf(
             env,
             st,
-            node.id,
+            (node.id, node.depth),
             &mut lp_sol,
             (&mut node_lp_min_obj, &mut node_safe_min_dual),
             dbg_in_node,
@@ -494,8 +479,7 @@ fn process_optimal_serial_node(
         &lp_sol.primal,
         Arc::new(lp_sol.basis),
         (extra_changes, dbg_in_node),
-    );
-    LoopControl::Continue
+    )
 }
 
 fn branch_serial_node(
@@ -506,7 +490,7 @@ fn branch_serial_node(
     primal: &[f64],
     child_basis: Arc<Basis>,
     changes_and_dbg: (Vec<BoundChange>, bool),
-) {
+) -> LoopControl {
     let (node_id, depth) = node_meta;
     let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
     let (mut extra_changes, dbg_in_node) = changes_and_dbg;
@@ -520,14 +504,10 @@ fn branch_serial_node(
             st.plunge_steps = 0;
         }
         BranchDecision::AllIntegral => {
-            st.incomplete = true;
-            st.stop_reason = SolveStatus::Unknown;
-            record_unresolved_dual(
-                &mut st.lost_node_min_dual,
-                node_safe_min_dual,
-                env.orig_problem.obj_sense,
-            );
             st.plunge_steps = 0;
+            if st.record_unresolved_dual_node(node_id, depth, node_safe_min_dual) {
+                return LoopControl::Break;
+            }
         }
         BranchDecision::DomainFixed {
             var,
@@ -547,14 +527,14 @@ fn branch_serial_node(
             ) {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 st.plunge_steps = 0;
-                return;
+                return LoopControl::Continue;
             }
             let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
             if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
                 paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
                 st.plunge_steps = 0;
-                return;
+                return LoopControl::Continue;
             }
             extra_changes.push(BoundChange {
                 col: var as u32,
@@ -588,7 +568,7 @@ fn branch_serial_node(
             ) {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 st.plunge_steps = 0;
-                return;
+                return LoopControl::Continue;
             }
             let meta = BranchParentMeta {
                 parent_id: node_id,
@@ -608,6 +588,7 @@ fn branch_serial_node(
             );
         }
     }
+    LoopControl::Continue
 }
 
 enum DomainProp {

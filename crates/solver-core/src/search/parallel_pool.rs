@@ -78,10 +78,7 @@ impl StepNodeMeta {
 }
 
 pub(super) enum OptimalStepOutcome {
-    LeafUnresolved {
-        node_safe_min_dual: f64,
-        int_orig_sol: Option<Vec<f64>>,
-    },
+    LeafUnresolved(f64),
     IntegralLeaf(Vec<f64>),
     PrunedByBound,
     AllIntegralUnresolved(f64),
@@ -104,6 +101,7 @@ pub(super) enum SlotStepKind {
     Optimal {
         meta: StepNodeMeta,
         node_lp_min_obj: f64,
+        extra_incumbent: Option<Vec<f64>>,
         outcome: OptimalStepOutcome,
     },
 }

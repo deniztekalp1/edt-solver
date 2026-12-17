@@ -2,7 +2,7 @@
 
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpMethod, LpProblem};
+use crate::lp::{Basis, LpMethod, LpProblem, LpSolution};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
@@ -10,7 +10,9 @@ use crate::problem::{MipProblem, ObjSense, VarType};
 pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
 use crate::replay_trace::ReplayTrace;
 use crate::search::heuristics::verify_original_solution;
-use crate::search::{ABS_GAP_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT};
+use crate::search::{
+    ABS_GAP_TOL, BOUND_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL,
+};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
 use std::cmp::Ordering;
@@ -109,6 +111,23 @@ pub(super) struct SearchNode {
     pub(super) branch_dir: BranchDir,
     pub(super) parent_lp_obj: f64,
     pub(super) parent_frac: f64,
+}
+
+impl SearchNode {
+    pub(super) fn unresolved_dual(id: NodeId, depth: u32, dual_bound: f64) -> Self {
+        Self {
+            id,
+            parent_id: None,
+            depth,
+            dual_bound,
+            bound_changes: Vec::new(),
+            basis: None,
+            branched_var: None,
+            branch_dir: BranchDir::Down,
+            parent_lp_obj: dual_bound,
+            parent_frac: 0.5,
+        }
+    }
 }
 
 impl PartialEq for SearchNode {
@@ -347,6 +366,121 @@ pub(super) fn is_integer_feasible(primal: &[f64], int_vars: &[usize]) -> bool {
     int_vars
         .iter()
         .all(|&j| (primal[j] - primal[j].round()).abs() <= INT_TOL)
+}
+
+#[inline]
+pub(super) fn is_strictly_fractional_in_bounds(x: f64, lb: f64, ub: f64, tol: f64) -> bool {
+    let (fl, cl) = (x.floor(), x.ceil());
+    (x - fl).min(cl - x) > tol && fl + 0.5 < cl && fl >= lb - BOUND_TOL && cl <= ub + BOUND_TOL
+}
+
+pub(super) fn has_sub_int_fractional(
+    primal: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    int_vars: &[usize],
+) -> bool {
+    int_vars
+        .iter()
+        .any(|&j| is_strictly_fractional_in_bounds(primal[j], lb[j], ub[j], SUB_INT_TOL))
+}
+
+pub(super) fn collect_fractional_vars(
+    int_vars: &[usize],
+    primal: &[f64],
+    node_bounds: (&[f64], &[f64]),
+    pc: &Pseudocosts,
+) -> (Vec<(usize, f64, f64)>, f64) {
+    let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
+    let mut max_pscore = 0.0_f64;
+    for &j in int_vars {
+        let x = primal[j];
+        let (f_down, f_up) = (x - x.floor(), x.ceil() - x);
+        if f_down.min(f_up) > INT_TOL {
+            let pscore = pc.product_score(j, f_down);
+            max_pscore = max_pscore.max(pscore);
+            fracs.push((j, f_down, pscore));
+        }
+    }
+    if fracs.is_empty() {
+        let (node_lb, node_ub) = node_bounds;
+        for &j in int_vars {
+            let x = primal[j];
+            if is_strictly_fractional_in_bounds(x, node_lb[j], node_ub[j], SUB_INT_TOL) {
+                let f_down = x - x.floor();
+                let pscore = pc.product_score(j, f_down);
+                max_pscore = max_pscore.max(pscore);
+                fracs.push((j, f_down, pscore));
+            }
+        }
+    }
+    (fracs, max_pscore)
+}
+
+pub(super) fn select_plunge_branch_var(
+    int_vars: &[usize],
+    primal: &[f64],
+    node_bounds: (&[f64], &[f64]),
+    pseudocosts: &Pseudocosts,
+    max_activity: f64,
+    activity: &[f64],
+) -> Option<usize> {
+    let mut best: Option<(usize, f64, f64)> = None;
+    let (fracs, max_pscore) = collect_fractional_vars(int_vars, primal, node_bounds, pseudocosts);
+    let w = if max_pscore > 1e-6 {
+        0.15 * max_pscore
+    } else {
+        1.0
+    };
+    for (j, f_down, mut score) in fracs {
+        if max_activity > 0.0 && j < activity.len() {
+            score += w * (activity[j] / max_activity);
+        }
+        let better = match best {
+            None => true,
+            Some((bj, bf, bs)) => {
+                score
+                    .total_cmp(&bs)
+                    .then_with(|| (bf - 0.5).abs().total_cmp(&(f_down - 0.5).abs()))
+                    .then_with(|| bj.cmp(&j))
+                    == Ordering::Greater
+            }
+        };
+        if better {
+            best = Some((j, f_down, score));
+        }
+    }
+    best.map(|(j, _, _)| j)
+}
+
+pub(super) fn apply_node_bounds(
+    root_lb: &[f64],
+    root_ub: &[f64],
+    changes: &[BoundChange],
+    node_lb: &mut [f64],
+    node_ub: &mut [f64],
+) -> bool {
+    node_lb.copy_from_slice(root_lb);
+    node_ub.copy_from_slice(root_ub);
+    for bc in changes {
+        let c = bc.col as usize;
+        if bc.is_lower {
+            node_lb[c] = node_lb[c].max(bc.bound);
+        } else {
+            node_ub[c] = node_ub[c].min(bc.bound);
+        }
+        if node_lb[c] > node_ub[c] + BOUND_TOL {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn node_safe_dual(sol: &LpSolution, dual: f64, sense: ObjSense, integral: bool) -> f64 {
+    let db = sol
+        .safe_dual_bound
+        .map_or(dual, |d| d.to_min(sense).value());
+    round_min_dual(db.max(dual), integral)
 }
 
 pub(super) const fn to_min_obj(sense: ObjSense, orig_obj: f64) -> f64 {
