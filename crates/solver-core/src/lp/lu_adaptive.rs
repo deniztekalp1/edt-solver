@@ -6,6 +6,9 @@
 
 use super::lu::{BasisFactor, DROP_TOL, SparseVec};
 
+mod snapshot;
+pub(in crate::lp) use snapshot::AdaptiveSnapshot;
+
 /// Minimum basis dimension `m` before enabling hyper-sparse traversal.
 pub(crate) const MIN_HYPERSPARSE_DIM: usize = 384;
 
