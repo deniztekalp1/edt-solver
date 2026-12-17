@@ -170,8 +170,6 @@ pub fn solve_lp_barrier_with_crossover(
     solve_lp_barrier_with_crossover_profiled(lp, config, &mut prof)
 }
 
-/// Like [`solve_lp_barrier_with_crossover`], recording `RootLpBarrier`, `RootLpCrossover`,
-/// fallback `RootLpSimplex`, and `SafeDual` into `profiler`.
 #[must_use]
 pub(crate) fn solve_lp_barrier_with_crossover_profiled(
     lp: &LpProblem,

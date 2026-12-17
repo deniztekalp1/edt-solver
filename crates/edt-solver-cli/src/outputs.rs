@@ -1,6 +1,4 @@
-//! Live JSONL trace streaming, signal interruption setup, and atomic CLI output writers.
-
-use edt_solver_core::budget::{clear_interrupt, request_interrupt};
+use edt_solver_core::budget::request_interrupt;
 use edt_solver_core::problem::MipProblem;
 use edt_solver_core::solve::SolveOutput;
 use edt_solver_core::stats::{SolveStats, TraceEvent};
@@ -8,27 +6,19 @@ use edt_solver_verify::{CheckTolerances, check_solution, write_sol_file};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::OnceLock;
 
-static SIGNAL_HANDLER_INIT: Once = Once::new();
+static SIGNAL_HANDLER_RESULT: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Installs a safe process-wide `SIGINT`/`SIGTERM` handler that requests graceful solver
-/// interruption, and clears any stale interrupt flag before starting a new solve.
-pub(crate) fn init_interrupt_handler() -> Result<(), String> {
-    let mut init_err: Option<String> = None;
-    SIGNAL_HANDLER_INIT.call_once(|| {
-        if let Err(err) = ctrlc::set_handler(request_interrupt) {
-            init_err = Some(format!("failed to install signal handler: {err}"));
-        }
-    });
-    if let Some(err) = init_err {
-        return Err(err);
-    }
-    clear_interrupt();
-    Ok(())
+pub(crate) fn install_interrupt_handler() -> Result<(), String> {
+    SIGNAL_HANDLER_RESULT
+        .get_or_init(|| {
+            ctrlc::set_handler(request_interrupt)
+                .map_err(|err| format!("failed to install signal handler: {err}"))
+        })
+        .clone()
 }
 
-/// Live line-flushed JSONL writer fed directly by `solve_mip_with_trace_sink`.
 pub(crate) struct LiveTraceWriter {
     writer: BufWriter<File>,
     first_error: Option<String>,
@@ -83,7 +73,6 @@ fn atomic_temp_path(target: &Path) -> PathBuf {
     }
 }
 
-/// Atomically writes `stats` as pretty JSON to `target` via a sibling temp file + rename.
 pub(crate) fn write_json_atomic(target: &Path, stats: &SolveStats) -> Result<(), String> {
     let tmp_path = atomic_temp_path(target);
     let write_res = (|| -> Result<(), String> {
@@ -108,13 +97,9 @@ pub(crate) fn write_json_atomic(target: &Path, stats: &SolveStats) -> Result<(),
     Ok(())
 }
 
-/// Writes diagnostics (`--json-out`, `--replay-trace`) before solution verification so any
-/// internal check failure leaves full telemetry on disk, then verifies and writes `--sol-out`.
-pub(crate) fn write_solve_outputs(
+pub(crate) fn write_diagnostic_outputs(
     json_out: Option<&Path>,
     replay_trace: Option<&Path>,
-    sol_out: Option<&Path>,
-    problem: &MipProblem,
     output: &SolveOutput,
 ) -> Result<(), String> {
     if let Some(json_path) = json_out {
@@ -140,7 +125,14 @@ pub(crate) fn write_solve_outputs(
             .flush()
             .map_err(|e| format!("failed to flush --replay-trace: {e}"))?;
     }
+    Ok(())
+}
 
+pub(crate) fn verify_and_write_solution(
+    sol_out: Option<&Path>,
+    problem: &MipProblem,
+    output: &SolveOutput,
+) -> Result<(), String> {
     if let Some(ref sol) = output.solution {
         let report = check_solution(
             problem,

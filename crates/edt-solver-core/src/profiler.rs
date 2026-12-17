@@ -1,8 +1,7 @@
-//! Zero-allocation scoped component profiler for solver telemetry.
+//! Zero-allocation component profiler for solver telemetry.
 //!
-//! Uses [`crate::budget::Timer`] (never raw `std::time::Instant`) and [`crate::work::current`]
-//! to record non-overlapping call counts, wall-clock seconds, and deterministic work units
-//! across fixed solver components.
+//! Uses [`crate::budget::Timer`] and [`crate::work::current`] to record non-overlapping
+//! call counts, wall-clock seconds, and deterministic work units across fixed solver components.
 
 use crate::budget::Timer;
 use crate::stats::LpTelemetry;
@@ -216,12 +215,6 @@ impl ComponentProfiler {
         for (dst, src) in self.slots.iter_mut().zip(other.slots.iter()) {
             dst.merge(src);
         }
-    }
-
-    /// Returns a single component's accumulated profile.
-    #[must_use]
-    pub const fn get(&self, comp: ProfileComponent) -> ComponentProfile {
-        self.slots[comp as usize]
     }
 
     /// Serializes all non-zero-call components into a deterministic sorted map.

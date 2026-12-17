@@ -1,5 +1,3 @@
-//! Shared LP configuration, warm-start/unscaled fallback retry, and root LP recovery helpers.
-
 use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
@@ -7,7 +5,6 @@ use crate::search::ABS_GAP_TOL;
 use crate::search::telemetry::SearchMetrics;
 use crate::stats::LpTelemetry;
 
-/// Output of a node LP solve including retry/fallback metadata and accumulated safe-dual stats.
 pub(super) struct NodeLpOut {
     pub(super) sol: LpSolution,
     pub(super) iters: u64,
@@ -16,7 +13,6 @@ pub(super) struct NodeLpOut {
     pub(super) safe_dual_tel: LpTelemetry,
 }
 
-/// Builds the node LP configuration with optional objective cutoff.
 pub(super) fn build_node_lp_config(
     budget: Budget,
     lp_iters: u64,
@@ -39,7 +35,6 @@ pub(super) fn build_node_lp_config(
     }
 }
 
-/// Runs one deterministic unscaled LP fallback solve using remaining budget.
 pub(super) fn solve_unscaled_fallback(
     lp: &LpProblem,
     bounds: (&[f64], &[f64]),
@@ -60,7 +55,6 @@ pub(super) fn solve_unscaled_fallback(
     (unscaled, sol)
 }
 
-/// Solves a node LP with warm-start, cold scaled retry, and unscaled fallback on `NumericalError`.
 pub(super) fn solve_node_lp_with_retry(
     lp_solver: &mut DualSimplexSolver,
     lp: &LpProblem,
@@ -119,7 +113,6 @@ pub(super) fn solve_node_lp_with_retry(
     }
 }
 
-/// Solves a root LP with scaling and retries once unscaled on `LpStatus::NumericalError`.
 pub(super) fn solve_root_lp_with_recovery(
     lp: &LpProblem,
     budget: Budget,

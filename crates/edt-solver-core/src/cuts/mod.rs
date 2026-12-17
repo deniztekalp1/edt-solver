@@ -265,7 +265,6 @@ fn finish_optimal_round(
     }
 }
 
-/// Mutable profiling, bound high-water mark, and streaming heartbeat state for root cuts.
 pub(crate) struct CutLoopProfileCtx<'a, 'b> {
     pub(crate) lp_iters: &'a mut u64,
     pub(crate) telemetry: &'a mut SubsystemTelemetry,
@@ -385,8 +384,6 @@ fn handle_cut_round_outcome(
     }
 }
 
-/// Profiled root cutting-plane loop sharing a cumulative `best_root_cut_obj` high-water mark
-/// and optional streaming heartbeat sink across RC re-cuts and root restarts.
 pub(crate) fn run_root_cut_loop_profiled(
     env: &CutEnv<'_>,
     lp: &mut LpProblem,

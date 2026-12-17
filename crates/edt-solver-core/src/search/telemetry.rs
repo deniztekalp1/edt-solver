@@ -46,7 +46,6 @@ impl SearchMetrics {
         (self.total_timer.elapsed_s() - self.root_lp_s - self.cuts_s - self.heuristics_s).max(0.0)
     }
 
-    /// Builds a [`SearchOutput`] with strictly exclusive phase timings and populated profiler map.
     pub(crate) fn finish(
         mut self,
         status: SolveStatus,

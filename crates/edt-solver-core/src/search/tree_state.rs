@@ -1,6 +1,3 @@
-//! `TreeState` helpers for conflict learning, unresolved-node tracking, queue management,
-//! dual-bound / heartbeat emission, and deterministic stop-limit checks.
-
 use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
 use crate::problem::MipProblem;

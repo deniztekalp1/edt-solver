@@ -23,7 +23,9 @@ use edt_solver_core::stats::{SolveStatus, TraceEvent};
 use edt_solver_core::toggles::SolverToggles;
 use edt_solver_mps::read_mps_file;
 use edt_solver_verify::{CheckTolerances, check_solution, read_sol_file, write_sol_file};
-use outputs::{LiveTraceWriter, init_interrupt_handler, write_solve_outputs};
+use outputs::{
+    LiveTraceWriter, install_interrupt_handler, verify_and_write_solution, write_diagnostic_outputs,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -254,7 +256,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 }
 
 fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
-    init_interrupt_handler()?;
+    install_interrupt_handler()?;
+    edt_solver_core::budget::clear_interrupt();
 
     let parse_timer = Timer::start();
     let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
@@ -325,13 +328,12 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
     output.stats.phases.parse_s = parse_s;
     output.stats.wall_time_s += parse_s;
 
-    write_solve_outputs(
+    write_diagnostic_outputs(
         args.json_out.as_deref(),
         args.replay_trace.as_deref(),
-        args.sol_out.as_deref(),
-        &problem,
         &output,
     )?;
+    verify_and_write_solution(args.sol_out.as_deref(), &problem, &output)?;
 
     if !args.quiet {
         println!(
@@ -872,8 +874,8 @@ mod tests {
     }
 
     #[test]
-    fn write_solve_outputs_writes_json_atomically_before_solution_check_failure() {
-        use super::outputs::write_solve_outputs;
+    fn diagnostic_outputs_persist_when_solution_verification_fails() {
+        use super::outputs::{verify_and_write_solution, write_diagnostic_outputs};
         use edt_solver_core::solve::Solution;
         use std::fs;
 
@@ -910,7 +912,8 @@ mod tests {
         let json_path = dir.join("stats.json");
         let sol_path = dir.join("bad.sol");
 
-        let res = write_solve_outputs(Some(&json_path), None, Some(&sol_path), &prob, &out);
+        assert!(write_diagnostic_outputs(Some(&json_path), None, &out).is_ok());
+        let res = verify_and_write_solution(Some(&sol_path), &prob, &out);
         assert!(res.is_err(), "infeasible solution must fail verification");
         assert!(
             json_path.exists(),
