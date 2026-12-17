@@ -318,7 +318,11 @@ def run_fast_gate_ablation(args: argparse.Namespace, comps: list[str]) -> int:
         else list(order_data["stage1_48"])
     )
     solver_bin = args.solver_bin if args.solver_bin is not None else gate.DEV_OPT_BIN
-    lp_limit = args.lp_iteration_limit if args.lp_iteration_limit is not None else 25000
+    lp_limit = (
+        args.lp_iteration_limit
+        if args.lp_iteration_limit is not None
+        else gate.STAGE1_DEFAULT_LP_ITERATION_LIMIT
+    )
     tl = args.time_limit if args.time_limit is not None else 3.0
 
     print(

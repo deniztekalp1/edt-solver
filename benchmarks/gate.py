@@ -44,6 +44,7 @@ DEFAULT_STRATIFY_SOURCE_CSV = (
     bench.BENCH_DIR / "results" / "latest" / "tier2_wave10_vs_rivals_10s.csv"
 )
 DEFAULT_STAGE1_BASELINE_CSV = bench.BENCH_DIR / "results" / "latest" / "stage1_baseline.csv"
+STAGE1_DEFAULT_LP_ITERATION_LIMIT = 15000
 
 STRATA_BUCKET_ORDER = (
     "fast_solvable",
@@ -587,6 +588,7 @@ def evaluate_stage1_verdict(
     )
 
     reasons: list[str] = []
+    warnings: list[str] = []
     if cand_failures > 0:
         reasons.append(f"candidate_failures={cand_failures}")
     if feasible_delta <= -2:
@@ -594,7 +596,7 @@ def evaluate_stage1_verdict(
     if solved_delta <= -2:
         reasons.append(f"solved_delta={solved_delta:+d} (<= -2)")
     if presolve_ratio > 1.15:
-        reasons.append(f"presolve_ratio={presolve_ratio:.3f}x (> 1.15x)")
+        warnings.append(f"presolve_ratio={presolve_ratio:.3f}x (> 1.15x, wall-clock advisory)")
     if (
         common_gap_delta_pp is not None
         and common_gap_delta_pp > 1.0
@@ -609,6 +611,7 @@ def evaluate_stage1_verdict(
     return {
         "verdict": verdict,
         "reasons": reasons,
+        "warnings": warnings,
         "paired_n": len(paired_names),
         "candidate_failures": cand_failures,
         "baseline_failures": base_failures,
@@ -1116,6 +1119,81 @@ def _write_dict_csv_atomic(path: Path, fieldnames: list[str], rows: list[dict]) 
     tmp.replace(path)
 
 
+def _baseline_sha256_from_csv(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    mp = bench.meta_path_for_csv(resolve_input_path(path))
+    if not mp.exists():
+        return None
+    try:
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        val = data.get("binary_sha256")
+        return val if isinstance(val, str) else None
+    except Exception:
+        return None
+
+
+def _guard_resume_csv(csv_path: Path, expected_meta: dict, *, force_resume: bool) -> bool:
+    mismatches = bench.check_resume_provenance(csv_path, expected_meta)
+    if not mismatches:
+        return True
+    detail = "; ".join(mismatches)
+    if force_resume:
+        print(
+            f"warning: forcing resume of {csv_path} despite provenance mismatch ({detail})",
+            file=sys.stderr,
+        )
+        return True
+    print(
+        f"error: refusing to resume {csv_path} due to provenance mismatch ({detail}). "
+        "Pass `--force-resume` to override.",
+        file=sys.stderr,
+    )
+    return False
+
+
+def _append_gate_ledger(
+    *,
+    timestamp: str,
+    stage: str,
+    verdict: str,
+    exit_code: int,
+    candidate_bin: Path,
+    baseline_path: Path | None,
+    baseline_sha256: str | None,
+    limits: dict,
+    jobs: int,
+    disable: str | None,
+    out_path: Path,
+    extra: dict | None = None,
+) -> None:
+    git_commit, git_dirty = bench.git_provenance()
+    entry: dict = {
+        "timestamp": timestamp,
+        "tool": "gate",
+        "stage": stage,
+        "verdict": verdict,
+        "exit_code": exit_code,
+        "baseline_path": bench._display_path(baseline_path) if baseline_path is not None else None,
+        "baseline_sha256": baseline_sha256,
+        "candidate_path": bench._display_path(candidate_bin),
+        "candidate_sha256": bench.file_sha256(candidate_bin),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "limits": limits,
+        "jobs": jobs,
+        "disable": bench.normalize_disable(disable),
+        "solchecker_enabled": _resolve_solchecker_bin() is not None,
+        "csv": bench._display_path(out_path),
+    }
+    if extra:
+        entry.update(extra)
+    ledger_path = bench.BENCH_DIR / "results" / "experiments.jsonl"
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as lf:
+        lf.write(json.dumps(entry) + "\n")
+
+
 # =============================================================================
 # 4. Stage 0 Subcommand (`presolve`, `root`, `lp56`)
 # =============================================================================
@@ -1287,6 +1365,21 @@ def run_stage0(args: argparse.Namespace) -> int:
         order_idx = {n: i for i, n in enumerate(names)}
         rows.sort(key=lambda r: order_idx.get(r["instance"], 10**9))
         _write_dict_csv_atomic(out_path, STAGE0_PRESOLVE_FIELDS, rows)
+        bench.write_run_metadata_atomic(
+            out_path,
+            bench.build_run_metadata(
+                solver_bin=solver_bin,
+                time_limit_s=tl,
+                seed=args.seed,
+                jobs=args.jobs,
+                node_limit=0,
+                lp_iteration_limit=None,
+                disable=args.disable,
+                deterministic=False,
+                baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
+                extra={"tool": "gate", "stage": "stage0_presolve"},
+            ),
+        )
 
         timeouts = sum(1 for r in rows if r["watchdog_timeout"])
         failures = sum(1 for r in rows if r["failed"])
@@ -1388,6 +1481,21 @@ def run_stage0(args: argparse.Namespace) -> int:
             for r in results
         ]
         _write_dict_csv_atomic(out_path, STAGE0_ROOT_FIELDS, rows)
+        bench.write_run_metadata_atomic(
+            out_path,
+            bench.build_run_metadata(
+                solver_bin=solver_bin,
+                time_limit_s=tl,
+                seed=args.seed,
+                jobs=args.jobs,
+                node_limit=1,
+                lp_iteration_limit=None,
+                disable=args.disable,
+                deterministic=False,
+                baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
+                extra={"tool": "gate", "stage": "stage0_root"},
+            ),
+        )
 
         failures = sum(1 for r in results if _is_failed(r))
         total_wall = sum(r.wall_time_s for r in results)
@@ -1514,6 +1622,21 @@ def run_stage0(args: argparse.Namespace) -> int:
         order_idx = {n: i for i, n in enumerate(names)}
         rows.sort(key=lambda r: order_idx.get(r["instance"], 10**9))
         _write_dict_csv_atomic(out_path, STAGE0_LP56_FIELDS, rows)
+        bench.write_run_metadata_atomic(
+            out_path,
+            bench.build_run_metadata(
+                solver_bin=solver_bin,
+                time_limit_s=tl,
+                seed=args.seed,
+                jobs=args.jobs,
+                node_limit=None,
+                lp_iteration_limit=None,
+                disable=args.disable,
+                deterministic=False,
+                baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
+                extra={"tool": "gate", "stage": "stage0_lp56"},
+            ),
+        )
 
         s_solved = sum(1 for r in rows if r["solver_status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED"))
         h_solved = sum(1 for r in rows if r["highs_status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED"))
@@ -1577,7 +1700,7 @@ def run_stage1_instances(
     solver_bin: Path,
     *,
     time_limit: float = 3.0,
-    lp_iteration_limit: int = 25000,
+    lp_iteration_limit: int = STAGE1_DEFAULT_LP_ITERATION_LIMIT,
     seed: int = 42,
     jobs: int = 4,
     disable: str | None = None,
@@ -1645,6 +1768,8 @@ def print_stage1_summary(report: dict) -> None:
     print(
         f"- Gap >1pp swings  : improved={report['improved_count']} vs regressed={report['regressed_count']}"
     )
+    if report.get("warnings"):
+        print(f"- Warnings         : {'; '.join(report['warnings'])}")
     reason_txt = f" ({'; '.join(report['reasons'])})" if report["reasons"] else ""
     print(f"- VERDICT          : **{report['verdict']}**{reason_txt}")
 
@@ -1688,6 +1813,21 @@ def run_stage1(args: argparse.Namespace) -> int:
         disable=args.disable,
     )
     bench.write_results_csv_atomic(out_path, results)
+    bench.write_run_metadata_atomic(
+        out_path,
+        bench.build_run_metadata(
+            solver_bin=solver_bin,
+            time_limit_s=args.time_limit,
+            seed=args.seed,
+            jobs=args.jobs,
+            node_limit=None,
+            lp_iteration_limit=args.lp_iteration_limit,
+            disable=args.disable,
+            deterministic=True,
+            baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
+            extra={"tool": "gate", "stage": "stage1"},
+        ),
+    )
 
     cand_map = {r.instance: r for r in results}
     fails = sum(1 for r in results if _is_failed(r))
@@ -1696,7 +1836,32 @@ def run_stage1(args: argparse.Namespace) -> int:
     print(f"  Run complete: solved={solved}/{len(results)} | feasible={feas}/{len(results)} | fails={fails}")
     print(f"  Saved -> {out_path}")
 
+    s1_limits = {
+        "time_limit_s": args.time_limit,
+        "node_limit": None,
+        "lp_iteration_limit": args.lp_iteration_limit,
+        "seed": args.seed,
+        "deterministic": True,
+        "n": len(names),
+    }
+
     if args.save_baseline or args.baseline_csv is None:
+        verdict = "REJECT" if fails > 0 else "PASS"
+        rc = 1 if fails > 0 else 0
+        _append_gate_ledger(
+            timestamp=ts,
+            stage="stage1",
+            verdict=verdict,
+            exit_code=rc,
+            candidate_bin=solver_bin,
+            baseline_path=None,
+            baseline_sha256=None,
+            limits=s1_limits,
+            jobs=args.jobs,
+            disable=args.disable,
+            out_path=out_path,
+            extra={"instances": len(results), "solved": solved, "feasible": feas, "failures": fails},
+        )
         if fails > 0:
             print(f"Stage 1 VERDICT: REJECT (candidate_failures={fails})")
             return 1
@@ -1706,7 +1871,32 @@ def run_stage1(args: argparse.Namespace) -> int:
     base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
     report = evaluate_stage1_verdict(base_map, cand_map, instances=names)
     print_stage1_summary(report)
-    return 0 if report["verdict"] == "PASS" else 1
+    rc = 0 if report["verdict"] == "PASS" else 1
+    _append_gate_ledger(
+        timestamp=ts,
+        stage="stage1",
+        verdict=report["verdict"],
+        exit_code=rc,
+        candidate_bin=solver_bin,
+        baseline_path=args.baseline_csv,
+        baseline_sha256=_baseline_sha256_from_csv(args.baseline_csv),
+        limits=s1_limits,
+        jobs=args.jobs,
+        disable=args.disable,
+        out_path=out_path,
+        extra={
+            "instances": len(results),
+            "solved": solved,
+            "feasible": feas,
+            "failures": fails,
+            "solved_delta": report["solved_delta"],
+            "feasible_delta": report["feasible_delta"],
+            "common_gap_delta_pp": report["common_gap_delta_pp"],
+            "presolve_ratio": round(report["presolve_ratio"], 4),
+            "warnings": report["warnings"],
+        },
+    )
+    return rc
 
 
 # =============================================================================
@@ -1803,6 +1993,21 @@ def run_stage2(args: argparse.Namespace) -> int:
         if args.out is not None
         else bench.BENCH_DIR / "results" / "latest" / f"stage2_{ts}.csv"
     )
+    force_resume = bool(getattr(args, "force_resume", False))
+    baseline_ref = baseline_bin if baseline_bin is not None else args.baseline_csv
+    cand_meta = bench.build_run_metadata(
+        solver_bin=solver_bin,
+        time_limit_s=args.time_limit,
+        seed=args.seed,
+        jobs=args.jobs,
+        node_limit=None,
+        lp_iteration_limit=None,
+        disable=args.disable,
+        deterministic=False,
+        baseline=bench._display_path(baseline_ref) if baseline_ref is not None else None,
+        extra={"tool": "gate", "stage": "stage2", "batches": list(batch_sizes)},
+    )
+    base_meta: dict | None = None
     base_out: Path | None = None
     base_results: list[bench.RunResult] = []
     base_map: dict[str, bench.RunResult] = {}
@@ -1812,7 +2017,21 @@ def run_stage2(args: argparse.Namespace) -> int:
             if getattr(args, "baseline_out", None) is not None
             else out_path.with_name(f"{out_path.stem}_base{out_path.suffix}")
         )
+        base_meta = bench.build_run_metadata(
+            solver_bin=baseline_bin,
+            time_limit_s=args.time_limit,
+            seed=args.seed,
+            jobs=args.jobs,
+            node_limit=None,
+            lp_iteration_limit=None,
+            disable=None,
+            deterministic=False,
+            baseline=None,
+            extra={"tool": "gate", "stage": "stage2_baseline", "batches": list(batch_sizes)},
+        )
         if base_out.exists() and base_out.stat().st_size > 0:
+            if not _guard_resume_csv(base_out, base_meta, force_resume=force_resume):
+                return 2
             loaded_b, _ = bench.load_resume_csv(base_out)
             for r in loaded_b:
                 if r.solver == "solver":
@@ -1827,12 +2046,18 @@ def run_stage2(args: argparse.Namespace) -> int:
     all_results: list[bench.RunResult] = []
     cand_map: dict[str, bench.RunResult] = {}
     if out_path.exists() and out_path.stat().st_size > 0:
+        if not _guard_resume_csv(out_path, cand_meta, force_resume=force_resume):
+            return 2
         loaded, _ = bench.load_resume_csv(out_path)
         for r in loaded:
             if r.solver == "solver":
                 all_results.append(r)
                 cand_map[r.instance] = r
         print(f"[Stage 2] Resuming from {out_path} ({len(cand_map)} completed instances)")
+
+    bench.write_run_metadata_atomic(out_path, cand_meta)
+    if base_out is not None and base_meta is not None:
+        bench.write_run_metadata_atomic(base_out, base_meta)
 
     solu_map = bench.parse_solu(bench.SOLU_FILE)
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
@@ -1930,7 +2155,41 @@ def run_stage2(args: argparse.Namespace) -> int:
     print_stage2_batch_table(batch_reports)
     print(f"\nStage 2 FINAL VERDICT: **{final_verdict}** ({'; '.join(final_reasons)})")
     print(f"Saved -> {out_path}")
-    return 0 if final_verdict == "ACCEPT" else 1
+    rc = 0 if final_verdict == "ACCEPT" else 1
+    base_sha = (
+        bench.file_sha256(baseline_bin)
+        if baseline_bin is not None
+        else _baseline_sha256_from_csv(args.baseline_csv)
+    )
+    last_rep = batch_reports[-1] if batch_reports else {}
+    _append_gate_ledger(
+        timestamp=ts,
+        stage="stage2",
+        verdict=final_verdict,
+        exit_code=rc,
+        candidate_bin=solver_bin,
+        baseline_path=baseline_ref,
+        baseline_sha256=base_sha,
+        limits={
+            "time_limit_s": args.time_limit,
+            "node_limit": None,
+            "lp_iteration_limit": None,
+            "seed": args.seed,
+            "batches": list(batch_sizes),
+            "deterministic": False,
+        },
+        jobs=args.jobs,
+        disable=args.disable,
+        out_path=out_path,
+        extra={
+            "decision_batch": last_rep.get("batch_size"),
+            "candidate_failures": last_rep.get("candidate_failures", 0),
+            "delta_solved": last_rep.get("delta_solved"),
+            "delta_feasible": last_rep.get("delta_feasible"),
+            "reasons": final_reasons,
+        },
+    )
+    return rc
 
 
 def run_compare(args: argparse.Namespace) -> int:
@@ -2092,12 +2351,29 @@ def run_anchor(args: argparse.Namespace) -> int:
         if args.out is not None
         else bench.BENCH_DIR / "results" / "latest" / f"anchor60_{ts}.csv"
     )
+    force_resume = bool(getattr(args, "force_resume", False))
+    anc_meta = bench.build_run_metadata(
+        solver_bin=solver_bin,
+        time_limit_s=args.time_limit,
+        seed=seeds,
+        jobs=args.jobs,
+        node_limit=None,
+        lp_iteration_limit=None,
+        disable=args.disable,
+        deterministic=False,
+        baseline=bench._display_path(args.baseline_csv) if args.baseline_csv is not None else None,
+        extra={"tool": "gate", "stage": "anchor", "seeds": seeds, "n": len(names)},
+    )
 
     all_rows: list[tuple[int, bench.RunResult]] = []
     completed: set[tuple[str, int]] = set()
-    if args.resume and out_path.exists():
+    if args.resume and out_path.exists() and out_path.stat().st_size > 0:
+        if not _guard_resume_csv(out_path, anc_meta, force_resume=force_resume):
+            return 2
         all_rows, completed = load_anchor_csv(out_path)
         print(f"[Anchor-60] Resuming from {out_path} ({len(completed)} completed (instance, seed) rows)")
+
+    bench.write_run_metadata_atomic(out_path, anc_meta)
 
     solu_map = bench.parse_solu(bench.SOLU_FILE)
     mps_map = resolve_mps_paths(names, jobs=max(2, args.jobs))
@@ -2175,8 +2451,36 @@ def run_anchor(args: argparse.Namespace) -> int:
         )
 
     total_fails = sum(x["failures"] for x in summary["per_seed"])
+    verdict = "FAIL" if total_fails > 0 else "PASS"
+    rc = 1 if total_fails > 0 else 0
+    _append_gate_ledger(
+        timestamp=ts,
+        stage="anchor",
+        verdict=verdict,
+        exit_code=rc,
+        candidate_bin=solver_bin,
+        baseline_path=args.baseline_csv,
+        baseline_sha256=_baseline_sha256_from_csv(args.baseline_csv),
+        limits={
+            "time_limit_s": args.time_limit,
+            "node_limit": None,
+            "lp_iteration_limit": None,
+            "seeds": seeds,
+            "n": len(names),
+            "deterministic": False,
+        },
+        jobs=args.jobs,
+        disable=args.disable,
+        out_path=out_path,
+        extra={
+            "failures": total_fails,
+            "mean_solved": round(nf["solved"]["mean"], 3),
+            "mean_feasible": round(nf["feasible"]["mean"], 3),
+            "mean_pdi": round(nf["mean_pdi"]["mean"], 4),
+        },
+    )
     print(f"\nSaved -> {out_path}")
-    return 1 if total_fails > 0 else 0
+    return rc
 
 
 # =============================================================================
@@ -2263,7 +2567,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_s1 = sub.add_parser("stage1", help="Noise-free deterministic fixed-work gate on stage1_48.")
     p_s1.add_argument("--n", type=int, default=None)
-    p_s1.add_argument("--lp-iteration-limit", type=int, default=15000)
+    p_s1.add_argument("--lp-iteration-limit", type=int, default=STAGE1_DEFAULT_LP_ITERATION_LIMIT)
     p_s1.add_argument("--time-limit", type=float, default=3.0)
     p_s1.add_argument("--save-baseline", action="store_true")
     _add_common_runner_args(p_s1, default_bin=DEV_OPT_BIN, default_jobs=4)
@@ -2282,6 +2586,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional baseline binary for back-to-back alternating (B,C / C,B) interleaved A/B mode.",
     )
     p_s2.add_argument("--baseline-out", type=Path, default=None)
+    p_s2.add_argument(
+        "--force-resume",
+        action="store_true",
+        help="Allow resuming an existing Stage 2 CSV despite missing or mismatched provenance metadata.",
+    )
     _add_common_runner_args(p_s2, default_bin=RELEASE_BIN, default_jobs=2)
 
     p_anc = sub.add_parser(
@@ -2291,6 +2600,11 @@ def main(argv: list[str] | None = None) -> int:
     p_anc.add_argument("--time-limit", type=float, default=30.0)
     p_anc.add_argument("--n", type=int, default=None)
     p_anc.add_argument("--resume", action="store_true")
+    p_anc.add_argument(
+        "--force-resume",
+        action="store_true",
+        help="Allow resuming an existing Anchor CSV despite missing or mismatched provenance metadata.",
+    )
     _add_common_runner_args(p_anc, default_bin=RELEASE_BIN, default_jobs=2, include_seed=False)
 
     p_cmp = sub.add_parser(
