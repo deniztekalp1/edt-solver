@@ -437,42 +437,40 @@ impl DualSimplexSolver {
     }
 
     fn update_primal_from_snapshot(&mut self, snap: &ProbeParentSnapshot) {
-        const MAX_SPARSE_DIFFS: usize = 32;
         let n = self.model.num_cols();
-        let mut diffs: [(usize, f64); MAX_SPARSE_DIFFS] = [(0, 0.0); MAX_SPARSE_DIFFS];
-        let mut n_diffs = 0usize;
-
+        let m = self.model.num_rows();
+        let col_starts = self.model.col_starts();
+        let col_rows = self.model.col_rows();
+        let col_vals = self.model.col_vals();
+        // Charge the actual scatter work. A full rebuild also visits logical
+        // columns, so reserve one pass over those plus the structural entries.
+        let mut remaining = m + col_vals.len() / 2;
+        let mut changed = false;
         for j in 0..n {
             if matches!(self.var_status[j], VarStatus::Basic(_)) {
                 continue;
             }
-            let new_x = self.nonbasic_val(j);
-            let old_x = snap.nonbasic_vals[j];
-            let delta = new_x - old_x;
+            let delta = self.nonbasic_val(j) - snap.nonbasic_vals[j];
             if delta == 0.0 {
                 continue;
             }
-            if !delta.is_finite() || n_diffs == MAX_SPARSE_DIFFS {
+            let range = col_starts[j]..col_starts[j + 1];
+            if !delta.is_finite() || range.len() > remaining {
                 self.recompute_primal();
                 return;
             }
-            diffs[n_diffs] = (j, delta);
-            n_diffs += 1;
-        }
-
-        self.x_basic.copy_from_slice(&snap.x_basic);
-        if n_diffs > 0 {
-            let col_starts = self.model.col_starts();
-            let col_rows = self.model.col_rows();
-            let col_vals = self.model.col_vals();
-            let m = self.model.num_rows();
-            self.flip_rhs.resize(m, 0.0);
-            self.flip_rhs.fill(0.0);
-            for &(j, delta) in &diffs[..n_diffs] {
-                for pos in col_starts[j]..col_starts[j + 1] {
-                    self.flip_rhs[col_rows[pos]] -= col_vals[pos] * delta;
-                }
+            remaining -= range.len();
+            if !changed {
+                self.flip_rhs.resize(m, 0.0);
+                self.flip_rhs.fill(0.0);
+                changed = true;
             }
+            for pos in range {
+                self.flip_rhs[col_rows[pos]] -= col_vals[pos] * delta;
+            }
+        }
+        self.x_basic.copy_from_slice(&snap.x_basic);
+        if changed {
             self.factor.ftran_dense(&mut self.flip_rhs);
             for (xb, &dx) in self.x_basic.iter_mut().zip(&self.flip_rhs) {
                 *xb += dx;
@@ -778,6 +776,51 @@ mod tests {
             }
         } else {
             assert!(probe_out.safe_dual_bound.is_none());
+        }
+    }
+
+    #[test]
+    fn sparse_scatter_handles_more_than_32_nonbasic_bound_changes() {
+        // Independent rows x_i + y_i = 1/2, min sum(x_i + 2 y_i).
+        let m = 64;
+        let n = m * 2;
+        let lp = LpProblem {
+            orig_sense: ObjSense::Minimize,
+            min_obj_offset: 0.0,
+            num_cols: n,
+            num_rows: m,
+            obj: (0..n).map(|j| if j < m { 1.0 } else { 2.0 }).collect(),
+            col_lb: vec![0.0; n],
+            col_ub: vec![1.0; n],
+            row_lhs: vec![0.5; m],
+            row_rhs: vec![0.5; m],
+            orig_row_map: vec![None; m],
+            col_starts: (0..=n).collect(),
+            col_rows: (0..m).chain(0..m).collect(),
+            col_vals: vec![1.0; n],
+            row_starts: (0..=n).step_by(2).collect(),
+            row_cols: (0..m).flat_map(|i| [i, i + m]).collect(),
+            row_vals: vec![1.0; n],
+            trivially_infeasible: false,
+        };
+        let mut solver = DualSimplexSolver::new(&lp, false);
+        let cfg = LpConfig::default();
+        let root = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(root.obj_value, 32.0);
+        let snapshot = solver.capture_probe_snapshot(&root.basis);
+        assert!(snapshot.is_some());
+        let mut lb = lp.col_lb.clone();
+        for k in [48, 0, 1, 64] {
+            lb.fill(0.0);
+            lb[m..m + k].fill(0.25);
+            let out =
+                solver.probe_with_snapshot(&lb, &lp.col_ub, snapshot.as_ref(), &root.basis, &cfg);
+            assert_eq!(out.status, LpStatus::Optimal);
+            assert_eq!(out.obj_value, 32.0 + 0.25 * k as f64);
+            assert!(
+                out.safe_dual_bound
+                    .is_some_and(|v| v.value() <= out.obj_value)
+            );
         }
     }
 
