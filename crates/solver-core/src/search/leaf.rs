@@ -15,10 +15,10 @@ use crate::search::types::{
 };
 use crate::stats::{LpTelemetry, SolveStatus, TraceEvent};
 
-/// Result of verifying (and if needed, unscaled-repairing) an integer-feasible LP leaf.
 pub(super) enum IntegralLeafOutcome {
     Verified(Vec<f64>),
     Infeasible,
+    PrunedByBound(f64),
     Fractional {
         lp_sol: Box<LpSolution>,
         incumbent: Option<Vec<f64>>,
@@ -41,12 +41,12 @@ pub(super) struct LeafVerifyCtx<'a> {
     pub(super) seed: u64,
 }
 
-/// Node variable bounds and valid dual bound passed into [`resolve_integral_leaf`].
 #[derive(Clone, Copy)]
 pub(super) struct LeafBounds<'a> {
     pub(super) lb: &'a [f64],
     pub(super) ub: &'a [f64],
     pub(super) safe_min_dual: f64,
+    pub(super) inc_min_obj: Option<f64>,
 }
 
 fn try_polish_and_verify(
@@ -124,16 +124,21 @@ pub(super) fn resolve_integral_leaf(
         (lp_iters, lp_tel),
     );
 
-    let mut eff_safe_min_dual = bounds.safe_min_dual;
+    let eff_safe_min_dual = match tight.status {
+        LpStatus::Optimal
+        | LpStatus::DualCutoff
+        | LpStatus::IterationLimit
+        | LpStatus::TimeLimit => node_safe_dual(
+            &tight,
+            bounds.safe_min_dual,
+            ctx.orig_problem.obj_sense,
+            ctx.obj_is_integral,
+        ),
+        _ => bounds.safe_min_dual,
+    };
     match tight.status {
         LpStatus::Infeasible => return IntegralLeafOutcome::Infeasible,
         LpStatus::Optimal => {
-            eff_safe_min_dual = node_safe_dual(
-                &tight,
-                eff_safe_min_dual,
-                ctx.orig_problem.obj_sense,
-                ctx.obj_is_integral,
-            );
             if !is_integer_feasible(&tight.primal, ctx.int_vars) {
                 return IntegralLeafOutcome::Fractional {
                     lp_sol: Box::new(tight),
@@ -147,6 +152,13 @@ pub(super) fn resolve_integral_leaf(
             }
         }
         _ => {}
+    }
+
+    if bounds
+        .inc_min_obj
+        .is_some_and(|bm| gap_closed(bm, eff_safe_min_dual))
+    {
+        return IntegralLeafOutcome::PrunedByBound(eff_safe_min_dual);
     }
 
     let ref_primal = if tight.status == LpStatus::Optimal {
@@ -212,14 +224,22 @@ fn tighten_root_dual(st: &mut RootState, restart_idx: u32, dual: f64) {
     st.root_min_dual = st.root_min_dual.max(valid_dual);
 }
 
-fn finish_infeasible_root(
+fn finish_root_pruned(
     st: &mut RootState,
     restart_idx: u32,
     extra_cuts_s: f64,
-) -> Box<SearchOutput> {
+    by_bound: bool,
+) -> Option<Box<SearchOutput>> {
+    if by_bound && st.inc.orig_obj.is_none() {
+        return None;
+    }
     st.metrics.cuts_s += extra_cuts_s;
-    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    let (status, pb, db, s) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
+    if by_bound {
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    } else {
+        st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    }
+    let (status, pb, db, s) = if (by_bound || restart_idx > 0) && st.inc.orig_obj.is_some() {
         (
             SolveStatus::Optimal,
             st.inc.orig_obj,
@@ -229,14 +249,16 @@ fn finish_infeasible_root(
     } else {
         (SolveStatus::Infeasible, None, None, None)
     };
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, pb, db, s, 1, std::mem::take(&mut st.trace)),
-    )
+    Some(Box::new(st.metrics.clone().finish(
+        status,
+        pb,
+        db,
+        s,
+        1,
+        std::mem::take(&mut st.trace),
+    )))
 }
 
-/// Verifies (and unscaled-repairs if needed) an integer-feasible root LP solution.
 pub(super) fn try_finish_integral_root(
     env: &RootEnv<'_>,
     st: &mut RootState,
@@ -249,9 +271,11 @@ pub(super) fn try_finish_integral_root(
     if !is_integer_feasible(&sol.primal, int_vars) {
         return None;
     }
-    let root_min_dual = sol.safe_dual_bound.map_or_else(
-        || to_min_obj(env.orig_problem.obj_sense, sol.obj_value) - 1e-6,
-        |d| d.to_min(env.orig_problem.obj_sense).value(),
+    let root_min_dual = node_safe_dual(
+        sol,
+        f64::NEG_INFINITY,
+        env.orig_problem.obj_sense,
+        env.obj_is_integral,
     );
     let leaf_ctx = LeafVerifyCtx {
         orig_problem: env.orig_problem,
@@ -267,6 +291,7 @@ pub(super) fn try_finish_integral_root(
         lb: &lp.col_lb,
         ub: &lp.col_ub,
         safe_min_dual: root_min_dual,
+        inc_min_obj: st.inc.min_obj,
     };
     let orig_vals = match resolve_integral_leaf(
         &leaf_ctx,
@@ -277,7 +302,11 @@ pub(super) fn try_finish_integral_root(
     ) {
         IntegralLeafOutcome::Verified(vals) => vals,
         IntegralLeafOutcome::Infeasible => {
-            return Some(finish_infeasible_root(st, restart_idx, extra_cuts_s));
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, false);
+        }
+        IntegralLeafOutcome::PrunedByBound(db) => {
+            tighten_root_dual(st, restart_idx, db);
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
         }
         IntegralLeafOutcome::Fractional {
             lp_sol: tight_sol,
@@ -392,4 +421,250 @@ pub(super) fn paranoia_check_node_bounds(
         bounds,
         context,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColIdx;
+    use crate::lp::{LpMethod, solve_lp};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
+    use crate::search::telemetry::SearchMetrics;
+    use crate::search::types::{IncumbentTracker, SearchConfig};
+    use crate::toggles::SolverToggles;
+
+    fn identity_map(n: usize) -> PresolveMap {
+        PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: vec![None; n],
+            postsolve_ops: Vec::new(),
+        }
+    }
+
+    fn test_search_config() -> SearchConfig {
+        SearchConfig {
+            time_limit_s: 5.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+            lp_method: LpMethod::DualSimplex,
+        }
+    }
+
+    #[test]
+    fn try_finish_integral_root_does_not_declare_optimal_without_safe_dual_bound() {
+        let prob = MipProblem::new(
+            "uncertified_root_leaf".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 5.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1e7, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(is_integer_feasible(&sol.primal, &[0]));
+        sol.safe_dual_bound = None;
+        sol.obj_value = 5.0;
+
+        let cfg = test_search_config();
+        let env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: false,
+        };
+        let mut st = RootState {
+            reduced: prob.clone(),
+            map: identity_map(2),
+            init_conflicts: Vec::new(),
+            inc: IncumbentTracker::default(),
+            metrics: SearchMetrics::start(),
+            trace: Vec::new(),
+            root_min_dual: f64::NEG_INFINITY,
+            debug_sol: None,
+            root_rc_fixed_any: false,
+        };
+
+        let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));
+        assert!(
+            out.is_none(),
+            "must not declare Optimal when sol.safe_dual_bound is None and unscaled repair leaves gap open"
+        );
+    }
+
+    #[test]
+    fn resolve_integral_leaf_prunes_by_bound_using_tight_safe_dual() {
+        let prob = MipProblem::new(
+            "leaf_prune_by_tight_dual".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 100.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 1.0,
+                    ub: 10.0,
+                    obj: 10.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 5.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1e7, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let lp_sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(lp_sol.status, LpStatus::Optimal);
+        assert!(is_integer_feasible(&lp_sol.primal, &[0]));
+
+        let map = identity_map(3);
+        let ctx = LeafVerifyCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            int_vars: &[0],
+            obj_is_integral: false,
+            budget: Budget::unbounded(),
+            seed: 42,
+        };
+        let bounds = LeafBounds {
+            lb: &lp.col_lb,
+            ub: &lp.col_ub,
+            safe_min_dual: 0.0,
+            inc_min_obj: Some(10.0),
+        };
+        let mut lp_iters = 0u64;
+        let mut lp_tel = LpTelemetry::default();
+        let outcome = resolve_integral_leaf(&ctx, bounds, &lp_sol, &mut lp_iters, &mut lp_tel);
+        assert!(matches!(outcome, IntegralLeafOutcome::PrunedByBound(_)));
+        if let IntegralLeafOutcome::PrunedByBound(db) = outcome {
+            assert!(
+                db >= 10.0 - 1e-6,
+                "expected certified bound >= 10.0, got {db}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_integral_leaf_certifies_self_optimal_leaf_via_tight_safe_dual() {
+        let prob = MipProblem::new(
+            "leaf_self_optimal_tight_dual".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1e-3,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1e-7,
+                },
+                Variable {
+                    name: "x2".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 1.0,
+                    ub: 10.0,
+                    obj: 10.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 5.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1e7, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let lp_sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(lp_sol.status, LpStatus::Optimal);
+        assert!(is_integer_feasible(&lp_sol.primal, &[0]));
+
+        let map = identity_map(3);
+        let ctx = LeafVerifyCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            int_vars: &[0],
+            obj_is_integral: false,
+            budget: Budget::unbounded(),
+            seed: 42,
+        };
+        let bounds = LeafBounds {
+            lb: &lp.col_lb,
+            ub: &lp.col_ub,
+            safe_min_dual: 0.0,
+            inc_min_obj: None,
+        };
+        let mut lp_iters = 0u64;
+        let mut lp_tel = LpTelemetry::default();
+        let outcome = resolve_integral_leaf(&ctx, bounds, &lp_sol, &mut lp_iters, &mut lp_tel);
+        assert!(matches!(outcome, IntegralLeafOutcome::Verified(_)));
+        if let IntegralLeafOutcome::Verified(vals) = outcome {
+            assert!(verify_original_solution(&prob, &vals).is_some());
+            assert!((vals[0] - 0.0).abs() <= 1e-9);
+            assert!((vals[1] - 5.0).abs() <= 1e-6);
+        }
+    }
 }
