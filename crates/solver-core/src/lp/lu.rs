@@ -8,6 +8,7 @@
 //! on hyper-sparse right-hand sides with zero per-pivot heap allocations.
 
 use super::lu_adaptive::AdaptiveState;
+use super::lu_arena::{SparseLists, build_u_pair};
 
 const PIVOT_ZERO_TOL: f64 = 1e-12;
 pub(super) const DROP_TOL: f64 = 1e-15;
@@ -51,9 +52,9 @@ pub struct BasisFactor {
     /// Diagonal entries of `U` indexed by permuted ID `0..dim`.
     pub(super) u_diag: Vec<f64>,
     /// Strictly upper `U` stored by column ID (entries `(row_id, val)` with `row_id` before `col_id`).
-    pub(super) u_cols: Vec<Vec<(usize, f64)>>,
+    pub(super) u_cols: SparseLists,
     /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
-    pub(super) u_rows: Vec<Vec<(usize, f64)>>,
+    pub(super) u_rows: SparseLists,
     /// Doubly-linked topological order of `U` (`u_head` earliest, `u_tail` latest).
     pub(super) u_head: usize,
     pub(super) u_tail: usize,
@@ -71,6 +72,7 @@ pub struct BasisFactor {
     pub(super) ft_eta_starts: Vec<usize>,
     pub(super) ft_eta_cols: Vec<usize>,
     pub(super) ft_eta_vals: Vec<f64>,
+    pub(super) ft_eta_sigs: Vec<u128>,
 
     // Saved spike `v = R_t^{-1} ... R_1^{-1} L^{-1} P a_q` from `ftran_sparse_save_spike`.
     pub(super) last_spike: Vec<(usize, f64)>,
@@ -134,8 +136,8 @@ impl BasisFactor {
             l_row_cols: Vec::new(),
             l_row_vals: Vec::new(),
             u_diag: vec![1.0; dim],
-            u_cols: vec![Vec::new(); dim],
-            u_rows: vec![Vec::new(); dim],
+            u_cols: SparseLists::new(dim),
+            u_rows: SparseLists::new(dim),
             u_head,
             u_tail,
             u_next,
@@ -149,6 +151,7 @@ impl BasisFactor {
             ft_eta_starts: vec![0],
             ft_eta_cols: Vec::new(),
             ft_eta_vals: Vec::new(),
+            ft_eta_sigs: Vec::new(),
             last_spike: Vec::new(),
             work: vec![0.0; dim],
             mark: vec![0; dim],
@@ -211,6 +214,7 @@ impl BasisFactor {
         self.ft_eta_starts.push(0);
         self.ft_eta_cols.clear();
         self.ft_eta_vals.clear();
+        self.ft_eta_sigs.clear();
         self.last_spike.clear();
         self.adaptive.reset_for_dim(dim);
 
@@ -231,8 +235,8 @@ impl BasisFactor {
             self.l_row_cols.clear();
             self.l_row_vals.clear();
             self.u_diag.clear();
-            self.u_cols.clear();
-            self.u_rows.clear();
+            self.u_cols.clear_and_resize(0);
+            self.u_rows.clear_and_resize(0);
             self.u_head = usize::MAX;
             self.u_tail = usize::MAX;
             self.u_next.clear();
@@ -485,26 +489,8 @@ impl BasisFactor {
         let (l_row_starts, l_row_cols, l_row_vals) =
             transpose_sparse(dim, &l_col_starts, &l_col_rows, &l_col_vals);
 
-        // Convert U rows to permuted ID adjacency lists (reusing existing Vec capacities).
-        if self.u_rows.len() != dim {
-            self.u_rows.resize_with(dim, Vec::new);
-            self.u_cols.resize_with(dim, Vec::new);
-        }
-        for v in &mut self.u_rows {
-            v.clear();
-        }
-        for v in &mut self.u_cols {
-            v.clear();
-        }
-        let mut u_nnz = 0usize;
-        for (r_id, row) in u_raw_rows.iter().enumerate() {
-            for &(orig_c, val) in row {
-                let c_id = col_inv[orig_c];
-                self.u_rows[r_id].push((c_id, val));
-                self.u_cols[c_id].push((r_id, val));
-                u_nnz += 1;
-            }
-        }
+        // Pack permuted U rows and columns into contiguous flat arenas.
+        let u_nnz = build_u_pair(&mut self.u_rows, &mut self.u_cols, &u_raw_rows, &col_inv);
 
         let (u_head, u_tail, u_next, u_prev) = identity_order(dim);
         let lu_nnz = l_col_vals.len() + u_nnz + dim;
@@ -559,9 +545,9 @@ impl BasisFactor {
 
         // 1. Compute row-eta `r` solving `U^T r = u_rows[k]` (restricted to columns after `k`).
         self.ft_r_buf.clear();
-        if !self.u_rows[k].is_empty() {
+        if !self.u_rows.is_list_empty(k) {
             self.seeds_buf.clear();
-            self.seeds_buf.extend_from_slice(&self.u_rows[k]);
+            self.seeds_buf.extend_from_slice(self.u_rows.slice(k));
 
             let stamp_r = self.next_stamp();
             self.order.clear();
@@ -591,7 +577,7 @@ impl BasisFactor {
                 }
                 let rj = wj / self.u_diag[j];
                 self.work[j] = rj;
-                for &(c, val) in &self.u_rows[j] {
+                for &(c, val) in self.u_rows.slice(j) {
                     self.work[c] -= val * rj;
                 }
             }
@@ -634,32 +620,32 @@ impl BasisFactor {
         }
 
         // 3. Remove old off-diagonal entries of row `k` and column `k` from `U`.
-        let old_row_k = std::mem::take(&mut self.u_rows[k]);
-        self.u_nnz = self.u_nnz.saturating_sub(old_row_k.len());
-        for (j, _) in old_row_k {
-            if let Some(pos) = self.u_cols[j].iter().position(|&(r, _)| r == k) {
-                self.u_cols[j].swap_remove(pos);
-            }
+        let old_row_slice = self.u_rows.slice(k);
+        self.u_nnz = self.u_nnz.saturating_sub(old_row_slice.len());
+        for &(j, _) in old_row_slice {
+            self.u_cols.remove_first(j, k);
         }
+        self.u_rows.clear_list(k);
 
-        let old_col_k = std::mem::take(&mut self.u_cols[k]);
-        self.u_nnz = self.u_nnz.saturating_sub(old_col_k.len());
-        for (i, _) in old_col_k {
-            if let Some(pos) = self.u_rows[i].iter().position(|&(c, _)| c == k) {
-                self.u_rows[i].swap_remove(pos);
-            }
+        let old_col_slice = self.u_cols.slice(k);
+        self.u_nnz = self.u_nnz.saturating_sub(old_col_slice.len());
+        for &(i, _) in old_col_slice {
+            self.u_rows.remove_first(i, k);
         }
+        self.u_cols.clear_list(k);
 
         // 4. Insert new column `k` (all entries `i != k` come before `k` once `k` moves to tail).
         self.u_diag[k] = new_diag;
+        self.seeds_buf.clear();
         for idx in 0..self.last_spike.len() {
             let (i, val) = self.last_spike[idx];
             if i != k && val.abs() > DROP_TOL {
-                self.u_cols[k].push((i, val));
-                self.u_rows[i].push((k, val));
+                self.seeds_buf.push((i, val));
+                self.u_rows.push(i, (k, val));
                 self.u_nnz += 1;
             }
         }
+        self.u_cols.replace_list(k, &self.seeds_buf);
 
         // 5. Move `k` to the tail of the doubly-linked topological order in O(1).
         if k != self.u_tail {
@@ -685,10 +671,13 @@ impl BasisFactor {
         self.update_count += 1;
         if !self.ft_r_buf.is_empty() {
             self.ft_eta_rows.push(k);
+            let mut sig = 0u128;
             for &(j, val) in &self.ft_r_buf {
+                sig |= 1u128 << (j & 127);
                 self.ft_eta_cols.push(j);
                 self.ft_eta_vals.push(val);
             }
+            self.ft_eta_sigs.push(sig);
             self.ft_eta_starts.push(self.ft_eta_cols.len());
         }
 
@@ -750,7 +739,7 @@ impl BasisFactor {
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(r, val) in &self.u_cols[cur] {
+                for &(r, val) in self.u_cols.slice(cur) {
                     self.work[r] -= val * zk;
                 }
             }
@@ -822,12 +811,14 @@ impl BasisFactor {
         }
 
         // Process L in topological order (reverse of postorder in self.order).
+        let mut active_sig = 0u128;
         for idx_pos in (0..self.order.len()).rev() {
             let k = self.order[idx_pos];
             let wk = self.work[k];
             if wk == 0.0 {
                 continue;
             }
+            active_sig |= 1u128 << (k & 127);
             let start = self.l_col_starts[k];
             let end = self.l_col_starts[k + 1];
             for idx in start..end {
@@ -837,6 +828,9 @@ impl BasisFactor {
 
         // Phase 1b: Apply Forrest-Tomlin row-etas R_1^{-1}, ..., R_t^{-1} sparsely.
         for s in 0..self.ft_eta_rows.len() {
+            if (active_sig & self.ft_eta_sigs[s]) == 0 {
+                continue;
+            }
             let mut dot = 0.0_f64;
             for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
                 let j = self.ft_eta_cols[pos];
@@ -846,6 +840,7 @@ impl BasisFactor {
             }
             if dot != 0.0 {
                 let k = self.ft_eta_rows[s];
+                active_sig |= 1u128 << (k & 127);
                 if self.mark[k] == stamp_l {
                     self.work[k] -= dot;
                 } else {
@@ -899,7 +894,7 @@ impl BasisFactor {
             }
             let zk = wk / self.u_diag[k];
             self.work[k] = zk;
-            for &(r, val) in &self.u_cols[k] {
+            for &(r, val) in self.u_cols.slice(k) {
                 self.work[r] -= val * zk;
             }
         }
@@ -934,7 +929,7 @@ impl BasisFactor {
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(c, val) in &self.u_rows[cur] {
+                for &(c, val) in self.u_rows.slice(cur) {
                     self.work[c] -= val * zk;
                 }
             }
@@ -1011,7 +1006,7 @@ impl BasisFactor {
             }
             let zk = wk / self.u_diag[k];
             self.work[k] = zk;
-            for &(c, val) in &self.u_rows[k] {
+            for &(c, val) in self.u_rows.slice(k) {
                 self.work[c] -= val * zk;
             }
         }
@@ -1156,10 +1151,10 @@ fn dfs_reach(
     }
 }
 
-/// Iterative Gilbert-Peierls DFS on per-node `(target, val)` adjacency lists.
+/// Iterative Gilbert-Peierls DFS on per-node `(target, val)` flat-arena adjacency lists.
 fn dfs_reach_pairs(
     start_node: usize,
-    adj: &[Vec<(usize, f64)>],
+    adj: &SparseLists,
     mark: &mut [u32],
     stamp: u32,
     stack: &mut Vec<(usize, usize)>,
@@ -1172,7 +1167,7 @@ fn dfs_reach_pairs(
 
     while let Some((node, edge_pos)) = stack.last_mut() {
         let cur = *node;
-        let list = &adj[cur];
+        let list = adj.slice(cur);
         if *edge_pos < list.len() {
             let next = list[*edge_pos].0;
             *edge_pos += 1;
@@ -1740,6 +1735,125 @@ mod tests {
         for (a, b) in bx.iter().zip(rhs.iter()) {
             assert!((a - b).abs() < 1e-10, "post-FT residual {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn ft_eta_bloom_filter_matches_dense_bit_for_bit_across_48_updates() {
+        use super::super::lu_adaptive::AdaptiveMode;
+
+        // Use dim = 420 (> 128 bloom bits and >= MIN_HYPERSPARSE_DIM) with sparse blocks
+        // so both bloom skips and multi-eta chain hits are heavily exercised.
+        let dim = 420usize;
+        let mut cols = build_synthetic_basis(dim, 6, 4, 0xB100_1234);
+        let mut factor = BasisFactor::new(dim);
+        let res = factor.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+        assert_eq!(res.singular_cols, [] as [usize; 0]);
+        factor.set_adaptive_mode(AdaptiveMode::SparseOnly);
+
+        let mut rng = 0x5EED_B100_u64;
+        let mut sp = SparseVec::default();
+        let mut sp_bloom = SparseVec::default();
+        let mut sp_unfiltered = SparseVec::default();
+        let mut flip_out = SparseVec::default();
+
+        for step in 0..48usize {
+            let pos = (step * 17 + 3) % dim;
+            let mut new_col = vec![
+                (pos, 5.5 + ((step % 7) as f64) * 0.25),
+                ((pos + 1) % dim, -0.4),
+                ((pos + 131) % dim, 0.25),
+            ];
+            new_col.sort_by_key(|&(r, _)| r);
+            new_col.dedup_by_key(|e| e.0);
+
+            factor.ftran_sparse_save_spike(&new_col, &mut sp);
+            let alpha_p = sp
+                .indices
+                .iter()
+                .zip(sp.values.iter())
+                .find(|&(&i, _)| i == pos)
+                .map_or(0.0, |(_, &v)| v);
+            assert!(
+                factor.update_forrest_tomlin(pos, alpha_p),
+                "FT update failed at step {step}"
+            );
+            cols[pos] = new_col;
+            assert_eq!(factor.ft_eta_sigs.len(), factor.ft_eta_rows.len());
+
+            // Build a sparse RHS touching 3 rows across distinct 128-bit bloom buckets.
+            let r0 = (xorshift64(&mut rng) as usize) % dim;
+            let r1 = (r0 + 137) % dim;
+            let r2 = (r0 + 271) % dim;
+            let rhs_entries = [(r0, 1.5), (r1, -0.75), (r2, 0.25)];
+            let mut dense_rhs = vec![0.0_f64; dim];
+            for &(r, v) in &rhs_entries {
+                dense_rhs[r] += v;
+            }
+
+            // 1. Ordered sparse FTRAN (bloom-filtered) must match ftran_dense bit-for-bit.
+            factor.ftran_dense(&mut dense_rhs);
+            factor.ftran_flip_ordered_sparse(&rhs_entries, &mut flip_out);
+            let mut flip_dense = vec![0.0_f64; dim];
+            for (&i, &v) in flip_out.indices.iter().zip(flip_out.values.iter()) {
+                flip_dense[i] = v;
+            }
+            for i in 0..dim {
+                assert_eq!(
+                    flip_dense[i].to_bits(),
+                    dense_rhs[i].to_bits(),
+                    "ordered flip-FTRAN bloom mismatch at step {step}, idx {i}"
+                );
+            }
+
+            // 2. Bloom-filtered ftran_sparse must match unfiltered ftran_sparse bit-for-bit
+            //    and match ftran_dense within numerical tolerance.
+            let mut unfiltered = factor.clone();
+            unfiltered.ft_eta_sigs.fill(u128::MAX);
+            factor.ftran_sparse(&rhs_entries, &mut sp_bloom);
+            unfiltered.ftran_sparse(&rhs_entries, &mut sp_unfiltered);
+            assert_eq!(sp_bloom.indices, sp_unfiltered.indices);
+            for (&a, &b) in sp_bloom.values.iter().zip(sp_unfiltered.values.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "ftran_sparse bloom vs unfiltered mismatch at step {step}"
+                );
+            }
+
+            let mut sparse_dense = vec![0.0_f64; dim];
+            for (&i, &v) in sp_bloom.indices.iter().zip(sp_bloom.values.iter()) {
+                sparse_dense[i] = v;
+            }
+            for i in 0..dim {
+                assert!(
+                    (sparse_dense[i] - dense_rhs[i]).abs() < 1e-11,
+                    "ftran_sparse vs dense mismatch at step {step}, idx {i}: {} vs {}",
+                    sparse_dense[i],
+                    dense_rhs[i]
+                );
+            }
+
+            // 3. Also verify bloom-filtered ftran_sparse_via_dense matches unfiltered bit-for-bit.
+            factor.set_adaptive_mode(AdaptiveMode::DenseOnly);
+            unfiltered.set_adaptive_mode(AdaptiveMode::DenseOnly);
+            factor.ftran_sparse(&rhs_entries, &mut sp_bloom);
+            unfiltered.ftran_sparse(&rhs_entries, &mut sp_unfiltered);
+            assert_eq!(sp_bloom.indices, sp_unfiltered.indices);
+            for (&a, &b) in sp_bloom.values.iter().zip(sp_unfiltered.values.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "ftran_sparse_via_dense bloom vs unfiltered mismatch at step {step}"
+                );
+            }
+            factor.set_adaptive_mode(AdaptiveMode::SparseOnly);
+        }
+
+        assert!(
+            factor.ft_eta_rows.len() >= 20,
+            "expected substantial non-empty FT etas across 48 updates, got {}",
+            factor.ft_eta_rows.len()
+        );
     }
 
     #[test]

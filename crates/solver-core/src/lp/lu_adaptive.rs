@@ -291,22 +291,31 @@ impl BasisFactor {
             return;
         }
 
+        let mut active_sig = 0u128;
         for k in min_k..m {
             let wk = self.work[k];
             if wk == 0.0 {
                 continue;
             }
+            active_sig |= 1u128 << (k & 127);
             for idx in self.l_col_starts[k]..self.l_col_starts[k + 1] {
                 self.work[self.l_col_rows[idx]] -= self.l_col_vals[idx] * wk;
             }
         }
 
         for s in 0..self.ft_eta_rows.len() {
+            if (active_sig & self.ft_eta_sigs[s]) == 0 {
+                continue;
+            }
             let mut dot = 0.0_f64;
             for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
                 dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
             }
-            self.work[self.ft_eta_rows[s]] -= dot;
+            if dot != 0.0 {
+                let row_s = self.ft_eta_rows[s];
+                self.work[row_s] -= dot;
+                active_sig |= 1u128 << (row_s & 127);
+            }
         }
 
         if save_spike {
@@ -325,7 +334,7 @@ impl BasisFactor {
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(r, val) in &self.u_cols[cur] {
+                for &(r, val) in self.u_cols.slice(cur) {
                     self.work[r] -= val * zk;
                 }
             }
@@ -362,7 +371,7 @@ impl BasisFactor {
                 max_k = max_k.max(cur);
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(c, val) in &self.u_rows[cur] {
+                for &(c, val) in self.u_rows.slice(cur) {
                     self.work[c] -= val * zk;
                     max_k = max_k.max(c);
                 }
@@ -428,8 +437,8 @@ impl BasisFactor {
             return;
         }
 
-        self.ordered_l_solve();
-        self.ordered_ft_etas();
+        let active_sig = self.ordered_l_solve();
+        self.ordered_ft_etas(active_sig);
         self.ordered_u_solve();
         self.ordered_gather_and_clear(out);
 
@@ -442,7 +451,8 @@ impl BasisFactor {
         );
     }
 
-    fn ordered_l_solve(&mut self) {
+    fn ordered_l_solve(&mut self) -> u128 {
+        let mut active_sig = 0u128;
         let num_summary = self.adaptive.summary_bits.len();
         for sw in 0..num_summary {
             let mut cur_sb = 0u32;
@@ -464,6 +474,7 @@ impl BasisFactor {
                     let k = (w << 6) | (b as usize);
                     let wk = self.work[k];
                     if wk != 0.0 {
+                        active_sig |= 1u128 << (k & 127);
                         for idx in self.l_col_starts[k]..self.l_col_starts[k + 1] {
                             let r = self.l_col_rows[idx];
                             self.work[r] -= self.l_col_vals[idx] * wk;
@@ -482,10 +493,14 @@ impl BasisFactor {
                 }
             }
         }
+        active_sig
     }
 
-    fn ordered_ft_etas(&mut self) {
+    fn ordered_ft_etas(&mut self, mut active_sig: u128) {
         for s in 0..self.ft_eta_rows.len() {
+            if (active_sig & self.ft_eta_sigs[s]) == 0 {
+                continue;
+            }
             let mut dot = 0.0_f64;
             for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
                 dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
@@ -494,6 +509,7 @@ impl BasisFactor {
                 let row_s = self.ft_eta_rows[s];
                 self.work[row_s] -= dot;
                 self.adaptive.set_active(row_s);
+                active_sig |= 1u128 << (row_s & 127);
             }
         }
     }
@@ -508,7 +524,7 @@ impl BasisFactor {
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(r, val) in &self.u_cols[cur] {
+                for &(r, val) in self.u_cols.slice(cur) {
                     self.work[r] -= val * zk;
                     self.adaptive.set_active(r);
                 }
@@ -551,7 +567,7 @@ impl BasisFactor {
                         if wk != 0.0 {
                             let zk = wk / self.u_diag[k];
                             self.work[k] = zk;
-                            for &(r, val) in &self.u_cols[k] {
+                            for &(r, val) in self.u_cols.slice(k) {
                                 self.work[r] -= val * zk;
                                 self.adaptive.set_active(r);
                             }
