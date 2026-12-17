@@ -162,7 +162,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     let (feas0, row_stamp0) = probe_fbbt_step(st, work, j, stamp0, false);
 
     let mut b0_bounds = Vec::with_capacity(work.undo0.len());
-    let mut lifts0 = Vec::new();
+    let mut lifts = Vec::new();
     if feas0 {
         for &(col, _, _) in &work.undo0 {
             b0_bounds.push((col, st.lb[col], st.ub[col]));
@@ -173,7 +173,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
                 &work.col_rows[j],
                 (&work.row_touched_mark, row_stamp0),
                 (j, false),
-                &mut lifts0,
+                &mut lifts,
             );
         }
     }
@@ -220,14 +220,13 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         return PassResult::Changed;
     }
 
-    let mut lifts1 = Vec::new();
     if work.undo1.len() > 1 {
         collect_probe_lifts(
             st,
             &work.col_rows[j],
             (&work.row_touched_mark, row_stamp1),
             (j, true),
-            &mut lifts1,
+            &mut lifts,
         );
     }
     extract_probing_implications(st, j, &b0_bounds, &work.undo1);
@@ -239,10 +238,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         PassResult::Changed => true,
         PassResult::Unchanged => false,
     };
-    if apply_probe_lifts(st, &lifts0) {
-        changed = true;
-    }
-    if apply_probe_lifts(st, &lifts1) {
+    if apply_probe_lifts(st, &lifts) {
         changed = true;
     }
 
@@ -446,7 +442,7 @@ fn collect_probe_lifts(
 }
 
 fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
-    let mut changed = false;
+    let mut touched_rows = Vec::new();
     for &l in lifts {
         if !st.active_rows[l.row] {
             continue;
@@ -466,9 +462,14 @@ fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
         }
         st.check_row_paranoia(l.row, "presolve_probe_lift_le", "presolve_probe_lift_ge");
         st.stats.coeffs_tightened += 1;
-        changed = true;
+        touched_rows.push(l.row);
     }
-    changed
+    touched_rows.sort_unstable();
+    touched_rows.dedup();
+    for r in &touched_rows {
+        st.prune_row_zeros(*r);
+    }
+    !touched_rows.is_empty()
 }
 
 fn extract_probing_implications(

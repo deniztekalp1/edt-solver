@@ -348,6 +348,7 @@ fn lift_le_from_enum(
     }
     if row_changed {
         st.row_rhs[i] = cur_rhs;
+        st.prune_row_zeros(i);
         st.check_row_paranoia(i, "presolve_enum_lift_le", "presolve_enum_lift_ge");
     }
     row_changed
@@ -403,6 +404,7 @@ fn lift_ge_from_enum(
     }
     if row_changed {
         st.row_lhs[i] = cur_lhs;
+        st.prune_row_zeros(i);
         st.check_row_paranoia(i, "presolve_enum_lift_le", "presolve_enum_lift_ge");
     }
     row_changed
