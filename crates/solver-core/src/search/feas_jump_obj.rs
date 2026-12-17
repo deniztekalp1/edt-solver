@@ -7,14 +7,14 @@
 //! verified incumbents.
 
 use crate::budget::Budget;
-use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
+use crate::lp::{DualSimplexSolver, LpProblem};
 use crate::search::feas_jump::{
     BOUND_TOL, FeasJumpInput, FjState, MAX_WEIGHT_BEFORE_DECAY, clamp_to_bounds, row_violation,
-    verify_and_eval,
+    try_lp_continuous_repair, verify_and_eval,
 };
 
-const MAX_OBJ_IMPROVEMENTS: u32 = 256;
-const MAX_OBJ_STEPS: u64 = 4_000;
+const MAX_OBJ_IMPROVEMENTS: u32 = 4_096;
+const MAX_OBJ_STEPS: u64 = 12_000;
 const STALL_RESET_STEPS: u32 = 64;
 const MAX_STALL_RESETS: u32 = 6;
 const OBJ_SAMPLE_SIZE: usize = 40;
@@ -28,6 +28,13 @@ pub(super) struct BestFjInc {
     pub(super) min_obj: f64,
     pub(super) orig_sol: Option<Vec<f64>>,
     pub(super) reduced_x: Vec<f64>,
+}
+
+impl BestFjInc {
+    fn set(&mut self, orig_obj: f64, min_obj: f64, orig_sol: Vec<f64>, reduced_x: Vec<f64>) {
+        (self.orig_obj, self.min_obj, self.orig_sol, self.reduced_x) =
+            (Some(orig_obj), min_obj, Some(orig_sol), reduced_x);
+    }
 }
 
 /// Mutable state bundled for the objective-improvement jump phase.
@@ -66,26 +73,14 @@ fn can_improve_var(lp: &LpProblem, state: &FjState<'_>, j: usize) -> bool {
 
 #[inline]
 fn improving_step_target(lp: &LpProblem, state: &FjState<'_>, j: usize, is_int: bool) -> f64 {
-    let c = lp.obj[j];
-    let cur_x = state.x[j];
-    let (lb, ub) = (state.col_lb[j], state.col_ub[j]);
-    match (c > 0.0, is_int) {
-        (true, true) => clamp_to_bounds(cur_x - 1.0, lb, ub),
-        (true, false) => {
-            if lb.is_finite() {
-                lb
-            } else {
-                cur_x - 1.0
-            }
-        }
-        (false, true) => clamp_to_bounds(cur_x + 1.0, lb, ub),
-        (false, false) => {
-            if ub.is_finite() {
-                ub
-            } else {
-                cur_x + 1.0
-            }
-        }
+    let (c, cur_x, lb, ub) = (lp.obj[j], state.x[j], state.col_lb[j], state.col_ub[j]);
+    let (dir, lim) = if c > 0.0 { (-1.0, lb) } else { (1.0, ub) };
+    if is_int {
+        clamp_to_bounds(cur_x + dir, lb, ub)
+    } else if lim.is_finite() {
+        lim
+    } else {
+        cur_x + dir
     }
 }
 
@@ -405,38 +400,60 @@ enum FeasStepOutcome {
     Stop,
 }
 
+struct PendingBest {
+    min_obj: f64,
+    x: Vec<f64>,
+    dirty: bool,
+    unverified: u32,
+}
+
 fn handle_feasible_obj_step(
     ctx: &mut ObjImproveCtx<'_, '_>,
     p: &mut ObjPhaseParams,
+    pending: &mut PendingBest,
     step: u64,
     last_moved: &mut [u64],
 ) -> FeasStepOutcome {
-    let (lp, cfg) = (ctx.input.lp, ctx.input.cfg);
+    let (inp, lp, cfg) = (ctx.input, ctx.input.lp, ctx.input.cfg);
     dirty_row_greedy_polish(ctx);
-    let tol = 1e-7 * (1.0 + ctx.best.min_obj.abs());
-    if ctx.state.cur_min_obj < ctx.best.min_obj - tol {
-        *ctx.work_ops += (lp.row_vals.len() as u64 / 16).clamp(1, 50_000);
-        if let Some((orig_obj, min_obj, orig_sol)) = verify_and_eval(
-            ctx.input.orig_problem,
-            ctx.input.reduced,
-            ctx.input.map,
-            &ctx.state.x,
-            Some(ctx.best.min_obj),
-        ) {
-            *ctx.best = BestFjInc {
-                orig_obj: Some(orig_obj),
-                min_obj,
-                orig_sol: Some(orig_sol),
-                reduced_x: ctx.state.x.clone(),
-            };
-            ctx.state.reset_weights();
-            *p = ObjPhaseParams::new(
-                ctx.best.min_obj,
-                (p.step_frac * 1.5).min(0.50),
-                ctx.state.max_abs_obj,
-            );
-            return FeasStepOutcome::Improved;
+    let tol = 1e-7 * (1.0 + pending.min_obj.abs());
+    if ctx.state.cur_min_obj < pending.min_obj - tol {
+        pending.unverified += 1;
+        let stride = if inp.orig_problem.num_nnz() <= 200_000 {
+            1
+        } else {
+            32
+        };
+        if pending.unverified >= stride {
+            *ctx.work_ops += (lp.row_vals.len() as u64 / 16).clamp(1, 50_000);
+            if let Some((o, m, s)) = verify_and_eval(
+                inp.orig_problem,
+                inp.reduced,
+                inp.map,
+                &ctx.state.x,
+                Some(ctx.best.min_obj),
+            ) {
+                ctx.best.set(o, m, s, ctx.state.x.clone());
+                pending.min_obj = m;
+                pending.x.copy_from_slice(&ctx.state.x);
+                (pending.dirty, pending.unverified) = (false, 0);
+            } else {
+                pending.unverified = 0;
+                ctx.state.restore_x(lp, &pending.x, ctx.work_ops);
+            }
+        } else {
+            pending.min_obj = ctx.state.cur_min_obj;
+            pending.x.copy_from_slice(&ctx.state.x);
+            pending.dirty = true;
+            *ctx.work_ops += (lp.num_cols as u64 / 32).max(1);
         }
+        ctx.state.reset_weights();
+        *p = ObjPhaseParams::new(
+            pending.min_obj,
+            (p.step_frac * 1.5).min(0.50),
+            ctx.state.max_abs_obj,
+        );
+        return FeasStepOutcome::Improved;
     }
     if cfg.budget.is_time_exceeded() {
         return FeasStepOutcome::Stop;
@@ -458,11 +475,12 @@ fn handle_feasible_obj_step(
 
 fn record_near_improved(
     ctx: &ObjImproveCtx<'_, '_>,
+    ref_min_obj: f64,
     best_near: &mut Option<(usize, f64, Vec<f64>)>,
 ) {
     if ctx.has_continuous
         && ctx.state.viol_rows.len() <= 32
-        && ctx.state.cur_min_obj < ctx.best.min_obj - 1e-5 * (1.0 + ctx.best.min_obj.abs())
+        && ctx.state.cur_min_obj < ref_min_obj - 1e-5 * (1.0 + ref_min_obj.abs())
         && best_near.as_ref().is_none_or(|(bv, bo, _)| {
             ctx.state.viol_rows.len() < *bv
                 || (ctx.state.viol_rows.len() == *bv && ctx.state.cur_min_obj < *bo)
@@ -477,6 +495,7 @@ fn record_near_improved(
 }
 
 /// Runs the bounded objective-improvement jump phase starting from a verified incumbent.
+/// Defers full original-space postsolve verification to exit to avoid `O(orig_nnz)` per step.
 pub(super) fn run_obj_improvement_phase(
     ctx: &mut ObjImproveCtx<'_, '_>,
     lp_solver: Option<&mut DualSimplexSolver>,
@@ -492,7 +511,13 @@ pub(super) fn run_obj_improvement_phase(
 
     ctx.state.reset_weights();
     ctx.state.clear_dirty_rows();
-    let mut p = ObjPhaseParams::new(ctx.best.min_obj, 0.10, ctx.state.max_abs_obj);
+    let mut pending = PendingBest {
+        min_obj: ctx.best.min_obj,
+        x: ctx.best.reduced_x.clone(),
+        dirty: false,
+        unverified: 0,
+    };
+    let mut p = ObjPhaseParams::new(pending.min_obj, 0.10, ctx.state.max_abs_obj);
     let mut last_moved = vec![0u64; lp.num_cols];
     let mut best_near_imp_x: Option<(usize, f64, Vec<f64>)> = None;
     let (mut step, mut stalled, mut resets, mut improvements) = (0u64, 0u32, 0u32, 0u32);
@@ -507,7 +532,7 @@ pub(super) fn run_obj_improvement_phase(
         step += 1;
 
         if ctx.state.viol_rows.is_empty() {
-            match handle_feasible_obj_step(ctx, &mut p, step, &mut last_moved) {
+            match handle_feasible_obj_step(ctx, &mut p, &mut pending, step, &mut last_moved) {
                 FeasStepOutcome::Improved => {
                     improvements += 1;
                     (stalled, resets) = (0, 0);
@@ -518,18 +543,18 @@ pub(super) fn run_obj_improvement_phase(
             }
         }
 
-        record_near_improved(ctx, &mut best_near_imp_x);
+        record_near_improved(ctx, pending.min_obj, &mut best_near_imp_x);
         stalled += 1;
         if stalled >= STALL_RESET_STEPS {
             resets += 1;
             if resets >= MAX_STALL_RESETS {
                 break;
             }
-            ctx.state.restore_x(lp, &ctx.best.reduced_x, ctx.work_ops);
+            ctx.state.restore_x(lp, &pending.x, ctx.work_ops);
             ctx.state.reset_weights();
             ctx.state.clear_dirty_rows();
             p = ObjPhaseParams::new(
-                ctx.best.min_obj,
+                pending.min_obj,
                 (p.step_frac * 0.5).max(1e-3),
                 ctx.state.max_abs_obj,
             );
@@ -564,73 +589,45 @@ pub(super) fn run_obj_improvement_phase(
         }
     }
 
+    finalize_obj_improvement(ctx, pending, best_near_imp_x.as_ref(), lp_solver, lp_iters);
+}
+
+fn finalize_obj_improvement(
+    ctx: &mut ObjImproveCtx<'_, '_>,
+    pending: PendingBest,
+    best_near: Option<&(usize, f64, Vec<f64>)>,
+    lp_solver: Option<&mut DualSimplexSolver>,
+    lp_iters: &mut u64,
+) {
+    let (inp, lp, cfg) = (ctx.input, ctx.input.lp, ctx.input.cfg);
+    if pending.dirty
+        && let Some((o, m, s)) = verify_and_eval(
+            inp.orig_problem,
+            inp.reduced,
+            inp.map,
+            &pending.x,
+            Some(ctx.best.min_obj),
+        )
+    {
+        ctx.best.set(o, m, s, pending.x);
+    }
     if ctx.has_continuous
         && lp.num_rows <= 15_000
         && !cfg.budget.is_time_exceeded()
-        && let Some((_, _, near_x)) = best_near_imp_x
         && let Some(solver) = lp_solver
-        && let Some((orig_obj, min_obj, orig_sol, rep_x)) = try_lp_continuous_repair(
-            ctx.input,
+        && let Some(target_x) = best_near
+            .map(|(_, _, x)| x.as_slice())
+            .or_else(|| pending.dirty.then_some(ctx.best.reduced_x.as_slice()))
+        && let Some((o, m, s, rx)) = try_lp_continuous_repair(
+            inp,
             solver,
-            &near_x,
+            target_x,
             ctx.is_int,
             Some(ctx.best.min_obj),
             cfg.seed.wrapping_add(199),
             lp_iters,
         )
     {
-        ctx.best.orig_obj = Some(orig_obj);
-        ctx.best.min_obj = min_obj;
-        ctx.best.orig_sol = Some(orig_sol);
-        ctx.best.reduced_x = rep_x;
+        ctx.best.set(o, m, s, rx);
     }
-}
-
-/// Solves a single LP fixing integer variables at `candidate_x` to repair continuous variables.
-pub(super) fn try_lp_continuous_repair(
-    input: &FeasJumpInput<'_>,
-    lp_solver: &mut DualSimplexSolver,
-    candidate_x: &[f64],
-    is_int: &[bool],
-    best_min_obj: Option<f64>,
-    seed: u64,
-    lp_iters: &mut u64,
-) -> Option<(f64, f64, Vec<f64>, Vec<f64>)> {
-    let budget = input.cfg.budget;
-    let lp = input.lp;
-    if budget.remaining_secs() <= 0.02 || budget.lp_iters_exceeded(*lp_iters) {
-        return None;
-    }
-    let mut fix_lb = input.cur_lb.to_vec();
-    let mut fix_ub = input.cur_ub.to_vec();
-    for j in 0..lp.num_cols {
-        if is_int[j] {
-            let v = clamp_to_bounds(candidate_x[j].round(), input.cur_lb[j], input.cur_ub[j]);
-            fix_lb[j] = v;
-            fix_ub[j] = v;
-        }
-    }
-    let max_iters = budget.remaining_lp_iters(*lp_iters, 10_000) as u64;
-    if max_iters == 0 {
-        return None;
-    }
-    let lp_cfg = LpConfig {
-        max_iters,
-        time_limit_s: budget.lp_time_limit_s(0.25),
-        seed,
-        ..LpConfig::default()
-    };
-    let sol = lp_solver.solve_with_bounds(&fix_lb, &fix_ub, None, &lp_cfg);
-    *lp_iters += sol.iters;
-    if sol.status != LpStatus::Optimal {
-        return None;
-    }
-    let (orig_obj, min_obj, orig_sol) = verify_and_eval(
-        input.orig_problem,
-        input.reduced,
-        input.map,
-        &sol.primal,
-        best_min_obj,
-    )?;
-    Some((orig_obj, min_obj, orig_sol, sol.primal))
 }

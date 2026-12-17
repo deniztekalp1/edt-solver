@@ -15,7 +15,7 @@
 mod obj_improve;
 
 use crate::budget::Budget;
-use crate::lp::{DualSimplexSolver, LpProblem};
+use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
 use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
@@ -274,16 +274,15 @@ pub fn try_feasibility_jump_with_bounds(
             && !cfg.budget.is_time_exceeded()
             && let Some(ref mut solver) = lp_solver
             && let Some(px) = best_near_x.as_ref()
-            && let Some((orig_obj, min_obj, orig_sol, rep_x)) =
-                obj_improve::try_lp_continuous_repair(
-                    input,
-                    solver,
-                    px,
-                    &is_int,
-                    best_min_obj,
-                    cfg.seed.wrapping_add(restart as u64 + 77),
-                    lp_iters,
-                )
+            && let Some((orig_obj, min_obj, orig_sol, rep_x)) = try_lp_continuous_repair(
+                input,
+                solver,
+                px,
+                &is_int,
+                best_min_obj,
+                cfg.seed.wrapping_add(restart as u64 + 77),
+                lp_iters,
+            )
         {
             best_min_obj = Some(min_obj);
             best_inc = Some(obj_improve::BestFjInc {
@@ -901,6 +900,49 @@ pub(super) fn verify_and_eval(
         return None;
     }
     Some((orig_obj, min_obj, orig_vals))
+}
+
+/// Solves a single LP fixing integer variables at `candidate_x` to repair continuous variables.
+pub(super) fn try_lp_continuous_repair(
+    input: &FeasJumpInput<'_>,
+    lp_solver: &mut DualSimplexSolver,
+    candidate_x: &[f64],
+    is_int: &[bool],
+    best_min_obj: Option<f64>,
+    seed: u64,
+    lp_iters: &mut u64,
+) -> Option<(f64, f64, Vec<f64>, Vec<f64>)> {
+    let (budget, lp) = (input.cfg.budget, input.lp);
+    let max_iters = budget.remaining_lp_iters(*lp_iters, 10_000) as u64;
+    if max_iters == 0 || budget.remaining_secs() <= 0.02 || budget.lp_iters_exceeded(*lp_iters) {
+        return None;
+    }
+    let (mut fix_lb, mut fix_ub) = (input.cur_lb.to_vec(), input.cur_ub.to_vec());
+    for j in 0..lp.num_cols {
+        if is_int[j] {
+            let v = clamp_to_bounds(candidate_x[j].round(), input.cur_lb[j], input.cur_ub[j]);
+            (fix_lb[j], fix_ub[j]) = (v, v);
+        }
+    }
+    let lp_cfg = LpConfig {
+        max_iters,
+        time_limit_s: budget.lp_time_limit_s(0.25),
+        seed,
+        ..LpConfig::default()
+    };
+    let sol = lp_solver.solve_with_bounds(&fix_lb, &fix_ub, None, &lp_cfg);
+    *lp_iters += sol.iters;
+    if sol.status != LpStatus::Optimal {
+        return None;
+    }
+    let (o, m, s) = verify_and_eval(
+        input.orig_problem,
+        input.reduced,
+        input.map,
+        &sol.primal,
+        best_min_obj,
+    )?;
+    Some((o, m, s, sol.primal))
 }
 
 #[cfg(test)]
