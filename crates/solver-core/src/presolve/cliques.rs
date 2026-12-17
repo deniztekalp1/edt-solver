@@ -6,11 +6,11 @@
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
-use crate::presolve::BOUND_TOL;
 use crate::presolve::clique_vub::{
     aggregate_vub_rows_over_cliques, substitute_clique_equivalences,
 };
 use crate::presolve::state::{PassResult, PresolveState};
+use crate::presolve::{BOUND_TOL, MAX_EXPORTED_BINARY_CONFLICTS};
 use crate::problem::VarType;
 
 const MAX_CLIQUE_LEN: usize = 512;
@@ -89,6 +89,7 @@ pub(super) fn run_clique_presolve(st: &mut PresolveState<'_>, budget: Budget) ->
     }
 
     if changed {
+        export_clique_conflicts(st, &table);
         return PassResult::Changed;
     }
 
@@ -103,10 +104,35 @@ pub(super) fn run_clique_presolve(st: &mut PresolveState<'_>, budget: Budget) ->
         changed = true;
     }
 
+    export_clique_conflicts(st, &table);
     if changed {
         PassResult::Changed
     } else {
         PassResult::Unchanged
+    }
+}
+
+fn export_clique_conflicts(st: &mut PresolveState<'_>, table: &CliqueTable) {
+    st.clique_conflicts.clear();
+    for (l1, nbrs) in table.adj.iter().enumerate() {
+        if st.clique_conflicts.len() >= MAX_EXPORTED_BINARY_CONFLICTS {
+            break;
+        }
+        let c0 = lit_var(l1);
+        if !is_unfixed_bin01(st, c0) {
+            continue;
+        }
+        let v0 = !lit_is_neg(l1);
+        for &l2 in nbrs {
+            let c1 = lit_var(l2);
+            if c0 >= c1 || !is_unfixed_bin01(st, c1) {
+                continue;
+            }
+            st.clique_conflicts.push((c0, v0, c1, !lit_is_neg(l2)));
+            if st.clique_conflicts.len() >= MAX_EXPORTED_BINARY_CONFLICTS {
+                break;
+            }
+        }
     }
 }
 

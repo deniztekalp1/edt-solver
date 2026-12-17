@@ -5,7 +5,7 @@ use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
     BOUND_TOL, FEAS_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND, PostsolveOp, PresolveMap, PresolveOutput,
-    PresolveStats, PresolveStatus,
+    PresolveStats, PresolveStatus, remap_binary_conflicts,
 };
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 
@@ -35,6 +35,8 @@ pub(super) struct PresolveState<'a> {
     pub(super) substituted: Vec<bool>,
     pub(super) postsolve_ops: Vec<PostsolveOp>,
     pub(super) orig_conflicts: Vec<(usize, bool, usize, bool)>,
+    pub(super) impl_conflicts: Vec<(usize, bool, usize, bool)>,
+    pub(super) clique_conflicts: Vec<(usize, bool, usize, bool)>,
 }
 
 impl<'a> PresolveState<'a> {
@@ -84,6 +86,8 @@ impl<'a> PresolveState<'a> {
             substituted: vec![false; n],
             postsolve_ops: Vec::new(),
             orig_conflicts: Vec::new(),
+            impl_conflicts: Vec::new(),
+            clique_conflicts: Vec::new(),
         })
     }
 
@@ -339,7 +343,17 @@ impl<'a> PresolveState<'a> {
             return infeasible_output(self.problem, self.lb, self.ub, self.stats);
         }
 
-        let binary_conflicts = remap_binary_conflicts(&self.orig_conflicts, &orig_to_reduced);
+        let binary_conflicts = remap_binary_conflicts(
+            [
+                self.orig_conflicts.as_slice(),
+                self.impl_conflicts.as_slice(),
+                self.clique_conflicts.as_slice(),
+            ],
+            &orig_to_reduced,
+            &reduced.vars,
+            &map.reduced_to_orig,
+            self.debug_sol,
+        );
         PresolveOutput {
             status: PresolveStatus::Reduced,
             reduced,
@@ -429,27 +443,6 @@ impl<'a> PresolveState<'a> {
         }
         Some(reduced_rows)
     }
-}
-
-fn remap_binary_conflicts(
-    orig_conflicts: &[(usize, bool, usize, bool)],
-    orig_to_reduced: &[Option<usize>],
-) -> Vec<(usize, bool, usize, bool)> {
-    let mut binary_conflicts = Vec::new();
-    for &(c0, v0, c1, v1) in orig_conflicts {
-        if let (Some(r0), Some(r1)) = (orig_to_reduced[c0], orig_to_reduced[c1])
-            && r0 != r1
-        {
-            binary_conflicts.push(if r0 < r1 {
-                (r0, v0, r1, v1)
-            } else {
-                (r1, v1, r0, v0)
-            });
-        }
-    }
-    binary_conflicts.sort_unstable();
-    binary_conflicts.dedup();
-    binary_conflicts
 }
 
 #[derive(Debug, Clone, Copy)]

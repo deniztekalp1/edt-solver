@@ -6,13 +6,13 @@
 //! delegating root failed-literal probing and transitive implied bounds to `implications_probe`.
 
 use crate::budget::Budget;
-use crate::presolve::cliques::{is_unfixed_bin01, lit_neg, lit_pos};
+use crate::presolve::cliques::{is_unfixed_bin01, lit_is_neg, lit_neg, lit_pos, lit_var};
 use crate::presolve::implications_probe::{
     apply_direct_lit_fixings, fix_dag_self_contradictions, probe_implication_roots,
     substitute_scc_equivalences,
 };
 use crate::presolve::state::{PassResult, PresolveState};
-use crate::presolve::{FEAS_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND};
+use crate::presolve::{FEAS_TOL, INT_ROUND_TOL, MAX_EXPORTED_BINARY_CONFLICTS, MAX_FINITE_BOUND};
 use crate::problem::VarType;
 
 const MAX_IMPL_EDGES: usize = 500_000;
@@ -121,6 +121,7 @@ pub(super) fn run_implication_presolve(st: &mut PresolveState<'_>, budget: Budge
         };
 
     if budget.is_time_exceeded() {
+        export_impl_conflicts(st, &graph);
         return if changed {
             PassResult::Changed
         } else {
@@ -146,6 +147,7 @@ pub(super) fn run_implication_presolve(st: &mut PresolveState<'_>, budget: Budge
     }
 
     if changed || budget.is_time_exceeded() {
+        export_impl_conflicts(st, &graph);
         return if changed {
             PassResult::Changed
         } else {
@@ -153,7 +155,36 @@ pub(super) fn run_implication_presolve(st: &mut PresolveState<'_>, budget: Budge
         };
     }
 
-    probe_implication_roots(st, &graph, budget)
+    let res = probe_implication_roots(st, &graph, budget);
+    if res != PassResult::Infeasible {
+        export_impl_conflicts(st, &graph);
+    }
+    res
+}
+
+fn export_impl_conflicts(st: &mut PresolveState<'_>, graph: &ImplGraph) {
+    st.impl_conflicts.clear();
+    for (u, nbrs) in graph.adj.iter().enumerate() {
+        if st.impl_conflicts.len() >= MAX_EXPORTED_BINARY_CONFLICTS {
+            break;
+        }
+        let c0 = lit_var(u);
+        if !is_unfixed_bin01(st, c0) {
+            continue;
+        }
+        let v0 = !lit_is_neg(u);
+        for &v in nbrs {
+            let c1 = lit_var(v);
+            if c0 >= c1 || !is_unfixed_bin01(st, c1) {
+                continue;
+            }
+            // Directed implication `u -> v` forbids `(u == true && v == false)`.
+            st.impl_conflicts.push((c0, v0, c1, lit_is_neg(v)));
+            if st.impl_conflicts.len() >= MAX_EXPORTED_BINARY_CONFLICTS {
+                break;
+            }
+        }
+    }
 }
 
 fn build_impl_graph(st: &PresolveState<'_>, budget: Budget) -> Result<Option<ImplGraph>, ()> {

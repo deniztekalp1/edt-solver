@@ -6,7 +6,7 @@ use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::problem::ObjSense;
 use crate::search::branching::BranchDecision;
-use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
+use crate::search::conflict_trail::apply_node_bounds_trailed;
 use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, record_unresolved_dual,
@@ -23,10 +23,7 @@ use crate::search::types::{
     to_min_obj,
 };
 use crate::search::worker::{NodeLpOut, solve_unscaled_fallback};
-use crate::search::{
-    ABS_GAP_TOL, BOUND_TOL, LoopControl, MAX_CONFLICT_CLAUSES, TreeEnv, TreeState,
-    check_stop_limits,
-};
+use crate::search::{ABS_GAP_TOL, BOUND_TOL, LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
 
@@ -199,22 +196,10 @@ fn handle_serial_fbbt_infeasible(
 ) -> LoopControl {
     paranoia_assert_node_not_pruned(dbg_in_node, "node_fbbt_infeasible");
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    if learn_conflict && node.depth <= 20 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
-        let model = ConflictModel {
-            reduced: &st.reduced,
-            map: &st.map,
-            lp: &st.lp,
-            debug_sol: env.debug_sol,
-        };
-        learn_conflict_from_node(
-            &model,
-            &mut st.root_lb,
-            &mut st.root_ub,
-            &node.bound_changes,
-            true,
-            &mut st.conflict_ws,
-            (&mut st.fbbt, &mut st.conflicts),
-        );
+    if learn_conflict && st.handle_fbbt_infeasible(env, node) {
+        st.open_nodes.clear();
+        st.active_plunge = None;
+        return LoopControl::Break;
     }
     st.plunge_steps = 0;
     LoopControl::Continue
@@ -227,12 +212,13 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         SerialPop::Break => return LoopControl::Break,
     };
 
-    if !apply_node_bounds(
+    if !apply_node_bounds_trailed(
         &st.root_lb,
         &st.root_ub,
         &node.bound_changes,
         &mut st.node_lb,
         &mut st.node_ub,
+        &mut st.fbbt.trail,
     ) {
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
         st.plunge_steps = 0;
@@ -292,16 +278,13 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
 
     match lp_sol.status {
         LpStatus::Infeasible => {
-            paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible");
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            let (w_lb, w_ub) = (st.node_lb.clone(), st.node_ub.clone());
-            if st.handle_lp_infeasible(env, &node, lp_sol.farkas_ray.as_deref(), (&w_lb, &w_ub)) {
-                st.open_nodes.clear();
-                st.active_plunge = None;
-                return LoopControl::Break;
-            }
-            st.plunge_steps = 0;
-            return LoopControl::Continue;
+            return handle_serial_lp_infeasible(
+                env,
+                st,
+                &node,
+                lp_sol.farkas_ray.as_deref(),
+                dbg_in_node,
+            );
         }
         LpStatus::TimeLimit | LpStatus::IterationLimit => {
             st.open_nodes.push(node);
@@ -327,6 +310,25 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
     }
 
     process_optimal_serial_node(env, st, node, lp_sol, dbg_in_node)
+}
+
+fn handle_serial_lp_infeasible(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState,
+    node: &SearchNode,
+    farkas_ray: Option<&[(usize, f64)]>,
+    dbg_in_node: bool,
+) -> LoopControl {
+    paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible");
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    let (w_lb, w_ub) = (st.node_lb.clone(), st.node_ub.clone());
+    if st.handle_lp_infeasible(env, node, farkas_ray, (&w_lb, &w_ub), true) {
+        st.open_nodes.clear();
+        st.active_plunge = None;
+        return LoopControl::Break;
+    }
+    st.plunge_steps = 0;
+    LoopControl::Continue
 }
 
 fn handle_serial_integral_leaf(
@@ -605,13 +607,13 @@ fn propagate_serial_node_domains(
     node: &SearchNode,
     dbg_in_node: bool,
 ) -> DomainProp {
-    if !st.fbbt.propagate_from_changes(
+    if !st.fbbt.propagate_trailed(
         &st.reduced,
         &st.lp,
         &mut st.node_lb,
         &mut st.node_ub,
         &node.bound_changes,
-        &st.conflicts,
+        &mut st.conflicts,
     ) {
         return DomainProp::FbbtInfeasible;
     }
@@ -620,7 +622,7 @@ fn propagate_serial_node_domains(
             &st.reduced,
             &st.lp,
             &mut st.fbbt,
-            &st.conflicts,
+            &mut st.conflicts,
             (&mut st.node_lb, &mut st.node_ub),
             (dbg_in_node, env.debug_sol, &st.map.reduced_to_orig),
         )

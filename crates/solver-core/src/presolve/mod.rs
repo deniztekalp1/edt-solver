@@ -30,6 +30,7 @@ mod state;
 mod substitutions;
 
 use crate::budget::Budget;
+use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
     aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols},
@@ -51,7 +52,7 @@ use crate::presolve::{
     state::{PassResult, PresolveState},
     substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities},
 };
-use crate::problem::MipProblem;
+use crate::problem::{MipProblem, VarType, Variable};
 use crate::stats::PresolvePassStats;
 use crate::toggles::{Component, SolverToggles};
 use std::collections::BTreeMap;
@@ -65,6 +66,7 @@ const MAX_FAST_SWEEPS_PER_ROUND: usize = 32;
 const MAX_PROBE_VARS: usize = 2_048;
 const MAX_PROBE_ROW_POPS: usize = 200_000;
 const MAX_PROBING_CONFLICTS: usize = 4_000;
+const MAX_EXPORTED_BINARY_CONFLICTS: usize = 4_096;
 const MAX_PROBING_ROUNDS: u8 = 32;
 
 /// Result status of presolve.
@@ -107,7 +109,7 @@ pub struct PresolveOutput {
     /// Tightened original-space upper bounds.
     pub orig_ub: Vec<f64>,
     /// Globally valid 2-literal binary conflicts `(c0, v0, c1, v1)` (in reduced variable indices)
-    /// meaning `!(x[c0] == v0 && x[c1] == v1)`, extracted during root binary probing.
+    /// meaning `!(x[c0] == v0 && x[c1] == v1)`, exported from probing, implications, and cliques.
     pub binary_conflicts: Vec<(usize, bool, usize, bool)>,
 }
 
@@ -588,6 +590,54 @@ pub fn presolve_mip_with_options(
     }
 
     st.finalize()
+}
+
+pub(super) fn remap_binary_conflicts(
+    sources: [&[(usize, bool, usize, bool)]; 3],
+    orig_to_reduced: &[Option<usize>],
+    reduced_vars: &[Variable],
+    reduced_to_orig: &[usize],
+    debug_sol: Option<&DebugSolution>,
+) -> Vec<(usize, bool, usize, bool)> {
+    let mut out = Vec::new();
+    for src in sources {
+        for &(c0, v0, c1, v1) in src {
+            if let (Some(r0), Some(r1)) = (orig_to_reduced[c0], orig_to_reduced[c1])
+                && r0 != r1
+                && reduced_vars[r0].var_type == VarType::Binary
+                && reduced_vars[r1].var_type == VarType::Binary
+            {
+                out.push(if r0 < r1 {
+                    (r0, v0, r1, v1)
+                } else {
+                    (r1, v1, r0, v0)
+                });
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.truncate(MAX_EXPORTED_BINARY_CONFLICTS);
+    if let Some(dbg) = debug_sol {
+        for &(r0, v0, r1, v1) in &out {
+            let (a0, a1, rhs) = match (v0, v1) {
+                (true, true) => (1.0, 1.0, 1.0),
+                (true, false) => (1.0, -1.0, 0.0),
+                (false, true) => (-1.0, 1.0, 0.0),
+                (false, false) => (-1.0, -1.0, -1.0),
+            };
+            dbg.check_le_cut(
+                &[
+                    ColIdx(reduced_to_orig[r0] as u32),
+                    ColIdx(reduced_to_orig[r1] as u32),
+                ],
+                &[a0, a1],
+                rhs,
+                "presolve_export_binary_conflict",
+            );
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1117,5 +1167,90 @@ mod tests {
             "expected parallel_rows to merge duplicate row after two_var_sub, stats={:?}",
             out.stats.passes
         );
+    }
+
+    #[test]
+    fn presolve_exports_valid_reduced_space_binary_implications_with_paranoia() {
+        // Variable 0 is fixed to 1 by r_fix so surviving binary variables x1, x2, x3, x4
+        // remap to shifted reduced indices. Probing is disabled to verify the structural
+        // conflict bus exports implications & clique conflicts directly into binary_conflicts.
+        let mk_bin = |name: &str, obj: f64| Variable {
+            name: name.into(),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+        let prob = MipProblem::new(
+            "conflict_bus_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_bin("fixed0", 0.0),
+                mk_bin("x1", -3.0),
+                mk_bin("x2", -2.0),
+                mk_bin("x3", -4.0),
+                mk_bin("x4", -1.0),
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r_fix".into(),
+                    sense: RowSense::Ge,
+                    lhs: 1.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0)],
+                    vals: vec![1.0],
+                },
+                // x1 <= x2  (x1=1 => x2=1, i.e. !(x1=1 && x2=0))
+                ConstraintRow {
+                    name: "r_impl".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, -1.0],
+                },
+                // Clique: x2 + x3 + x4 <= 1 (pairwise !(xi=1 && xj=1))
+                ConstraintRow {
+                    name: "r_clq".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(2), ColIdx(3), ColIdx(4)],
+                    vals: vec![1.0, 1.0, 1.0],
+                },
+                // Coupling row preventing dual-locking from fixing everything:
+                ConstraintRow {
+                    name: "r_cov".into(),
+                    sense: RowSense::Ge,
+                    lhs: 1.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(1), ColIdx(3), ColIdx(4)],
+                    vals: vec![1.0, 1.0, 1.0],
+                },
+            ],
+        );
+        // Valid optimal-like debug solution: fixed0=1, x1=1, x2=1, x3=0, x4=0 (obj = -5).
+        let dbg = DebugSolution::new(vec![1.0, 1.0, 1.0, 0.0, 0.0], 1e-6);
+        let mut toggles = SolverToggles::default();
+        toggles.disable(Component::Probing);
+        let out = presolve_mip_with_options(&prob, Some(&dbg), Budget::unbounded(), &toggles);
+        assert_eq!(out.status, PresolveStatus::Reduced);
+        assert!(
+            !out.binary_conflicts.is_empty(),
+            "expected structural implications/cliques to populate binary_conflicts"
+        );
+        // Every exported conflict must reference valid reduced indices and hold on dbg.
+        let n_red = out.reduced.num_vars();
+        for &(r0, v0, r1, v1) in &out.binary_conflicts {
+            assert!(r0 < r1 && r1 < n_red);
+            let x0 = dbg.values[out.map.reduced_to_orig[r0]] > 0.5;
+            let x1 = dbg.values[out.map.reduced_to_orig[r1]] > 0.5;
+            assert!(
+                !(x0 == v0 && x1 == v1),
+                "exported conflict ({r0}={v0}, {r1}={v1}) violated by debug_sol"
+            );
+        }
     }
 }
