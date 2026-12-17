@@ -472,14 +472,17 @@ fn apply_parallel_col_merge(
         st.var_types[keep] = VarType::Integer;
     }
 
-    // Zero out `drop` in all active rows where it appears.
     for &(r, _) in &col_entries[drop] {
         if !st.active_rows[r] {
             continue;
         }
-        for (c, v) in st.row_cols[r].iter().zip(st.row_vals[r].iter_mut()) {
-            if *c == drop {
-                *v = 0.0;
+        let mut p = 0;
+        while p < st.row_cols[r].len() {
+            if st.row_cols[r][p] == drop {
+                st.row_cols[r].swap_remove(p);
+                st.row_vals[r].swap_remove(p);
+            } else {
+                p += 1;
             }
         }
     }

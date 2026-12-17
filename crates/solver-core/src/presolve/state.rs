@@ -61,6 +61,19 @@ impl<'a> PresolveState<'a> {
             ub[j] = u;
         }
 
+        let rows = &problem.rows;
+        let (row_cols, row_vals) = rows
+            .iter()
+            .map(|r| {
+                r.cols
+                    .iter()
+                    .zip(&r.vals)
+                    .filter(|&(_, &a)| a != 0.0)
+                    .map(|(&c, &a)| (c.as_usize(), a))
+                    .unzip()
+            })
+            .unzip();
+
         Ok(Self {
             problem,
             debug_sol,
@@ -68,19 +81,11 @@ impl<'a> PresolveState<'a> {
             lb,
             ub,
             var_types: problem.vars.iter().map(|v| v.var_type).collect(),
-            active_rows: problem
-                .rows
-                .iter()
-                .map(|r| r.sense != RowSense::Free)
-                .collect(),
-            row_lhs: problem.rows.iter().map(|r| r.lhs).collect(),
-            row_rhs: problem.rows.iter().map(|r| r.rhs).collect(),
-            row_cols: problem
-                .rows
-                .iter()
-                .map(|r| r.cols.iter().map(|c| c.as_usize()).collect())
-                .collect(),
-            row_vals: problem.rows.iter().map(|r| r.vals.clone()).collect(),
+            active_rows: rows.iter().map(|r| r.sense != RowSense::Free).collect(),
+            row_lhs: rows.iter().map(|r| r.lhs).collect(),
+            row_rhs: rows.iter().map(|r| r.rhs).collect(),
+            row_cols,
+            row_vals,
             work_obj: problem.vars.iter().map(|v| v.obj).collect(),
             obj_offset: problem.obj_offset,
             substituted: vec![false; n],
@@ -172,6 +177,19 @@ impl<'a> PresolveState<'a> {
         Some(col_rows)
     }
 
+    pub(super) fn prune_row_zeros(&mut self, r: usize) {
+        let mut w = 0usize;
+        for p in 0..self.row_cols[r].len() {
+            if self.row_vals[r][p].abs() > 1e-13 {
+                self.row_cols[r][w] = self.row_cols[r][p];
+                self.row_vals[r][w] = self.row_vals[r][p];
+                w += 1;
+            }
+        }
+        self.row_cols[r].truncate(w);
+        self.row_vals[r].truncate(w);
+    }
+
     pub(super) fn substitute_col_in_rows(
         &mut self,
         skip_row: usize,
@@ -207,12 +225,16 @@ impl<'a> PresolveState<'a> {
                 let mut w = 0usize;
                 for p in 0..self.row_cols[r].len() {
                     let c = self.row_cols[r][p];
-                    let mut v = self.row_vals[r][p];
+                    let old_v = self.row_vals[r][p];
+                    let mut v = old_v;
                     if let Ok(ti) = sorted_terms.binary_search_by_key(&c, |&(k, _)| k) {
                         matched[ti] = true;
                         v += coeff_e * sorted_terms[ti].1;
                     }
                     if v.abs() > 1e-13 {
+                        if old_v.abs() <= 1e-13 {
+                            col_rows[c].push(r);
+                        }
                         self.row_cols[r][w] = c;
                         self.row_vals[r][w] = v;
                         w += 1;
@@ -237,12 +259,16 @@ impl<'a> PresolveState<'a> {
                         continue;
                     }
                     if let Some(pos_k) = self.row_cols[r].iter().position(|&c| c == k) {
-                        let merged = self.row_vals[r][pos_k] + add_k;
+                        let old_v = self.row_vals[r][pos_k];
+                        let merged = old_v + add_k;
                         if merged.abs() <= 1e-13 {
                             self.row_cols[r].swap_remove(pos_k);
                             self.row_vals[r].swap_remove(pos_k);
                         } else {
                             self.row_vals[r][pos_k] = merged;
+                            if old_v.abs() <= 1e-13 {
+                                col_rows[k].push(r);
+                            }
                         }
                     } else {
                         self.row_cols[r].push(k);
@@ -572,19 +598,18 @@ pub(super) fn tighten_var_domain(var_type: VarType, lb: f64, ub: f64) -> (f64, f
     match var_type {
         VarType::Continuous => (lb, ub),
         VarType::Binary => (lb.max(0.0).ceil(), ub.min(1.0).floor()),
-        VarType::Integer => {
-            let l = if lb.is_finite() {
+        VarType::Integer => (
+            if lb.is_finite() {
                 (lb - BOUND_TOL).ceil()
             } else {
                 lb
-            };
-            let u = if ub.is_finite() {
+            },
+            if ub.is_finite() {
                 (ub + BOUND_TOL).floor()
             } else {
                 ub
-            };
-            (l, u)
-        }
+            },
+        ),
     }
 }
 
@@ -616,5 +641,87 @@ pub(super) fn infeasible_output(
         orig_lb,
         orig_ub,
         binary_conflicts: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PresolveState;
+    use crate::budget::Budget;
+    use crate::index::ColIdx;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+
+    fn bin_var(i: usize) -> Variable {
+        Variable {
+            name: format!("x{i}"),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj: 1.0,
+        }
+    }
+
+    #[test]
+    fn substitute_col_updates_col_rows_on_zero_entry_merge_small() {
+        let vars = (0..3).map(bin_var).collect();
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            sense: RowSense::Eq,
+            lhs: 1.0,
+            rhs: 1.0,
+            cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+            vals: vec![1.0, 1.0, 1.0],
+        }];
+        let prob = MipProblem::new("p".into(), "o".into(), ObjSense::Minimize, 0.0, vars, rows);
+        let Ok(mut st) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        st.row_vals[0][1] = 0.0;
+        let Some(mut col_rows) =
+            st.build_col_incidence_budgeted(usize::MAX, 1e-13, Budget::unbounded())
+        else {
+            return;
+        };
+        assert_eq!(col_rows[1], Vec::<usize>::new());
+
+        st.substitute_col_in_rows(usize::MAX, 0, 0.0, &[(1, 1.0)], &mut col_rows, None);
+        assert!(
+            col_rows[1].contains(&0),
+            "col_rows[1] missing row 0 after merging into zero entry"
+        );
+    }
+
+    #[test]
+    fn substitute_col_updates_col_rows_on_zero_entry_merge_large() {
+        let n = 132usize;
+        let vars = (0..n).map(bin_var).collect();
+        let cols: Vec<ColIdx> = (0..n).map(|i| ColIdx(i as u32)).collect();
+        let vals = vec![1.0; n];
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            sense: RowSense::Eq,
+            lhs: 1.0,
+            rhs: 1.0,
+            cols,
+            vals,
+        }];
+        let prob = MipProblem::new("p".into(), "o".into(), ObjSense::Minimize, 0.0, vars, rows);
+        let Ok(mut st) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        st.row_vals[0][1] = 0.0;
+        let Some(mut col_rows) =
+            st.build_col_incidence_budgeted(usize::MAX, 1e-13, Budget::unbounded())
+        else {
+            return;
+        };
+        assert_eq!(col_rows[1], Vec::<usize>::new());
+
+        let terms: Vec<(usize, f64)> = (1..18).map(|k| (k, 1.0)).collect();
+        st.substitute_col_in_rows(usize::MAX, 0, 0.0, &terms, &mut col_rows, None);
+        assert!(
+            col_rows[1].contains(&0),
+            "col_rows[1] missing row 0 after large-branch merge into zero entry"
+        );
     }
 }

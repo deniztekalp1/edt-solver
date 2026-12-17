@@ -162,7 +162,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     let (feas0, row_stamp0) = probe_fbbt_step(st, work, j, stamp0, false);
 
     let mut b0_bounds = Vec::with_capacity(work.undo0.len());
-    let mut lifts0 = Vec::new();
+    let mut lifts = Vec::new();
     if feas0 {
         for &(col, _, _) in &work.undo0 {
             b0_bounds.push((col, st.lb[col], st.ub[col]));
@@ -173,7 +173,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
                 &work.col_rows[j],
                 (&work.row_touched_mark, row_stamp0),
                 (j, false),
-                &mut lifts0,
+                &mut lifts,
             );
         }
     }
@@ -220,14 +220,13 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         return PassResult::Changed;
     }
 
-    let mut lifts1 = Vec::new();
     if work.undo1.len() > 1 {
         collect_probe_lifts(
             st,
             &work.col_rows[j],
             (&work.row_touched_mark, row_stamp1),
             (j, true),
-            &mut lifts1,
+            &mut lifts,
         );
     }
     extract_probing_implications(st, j, &b0_bounds, &work.undo1);
@@ -239,10 +238,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         PassResult::Changed => true,
         PassResult::Unchanged => false,
     };
-    if apply_probe_lifts(st, &lifts0) {
-        changed = true;
-    }
-    if apply_probe_lifts(st, &lifts1) {
+    if apply_probe_lifts(st, &lifts) {
         changed = true;
     }
 
@@ -446,7 +442,7 @@ fn collect_probe_lifts(
 }
 
 fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
-    let mut changed = false;
+    let mut touched_rows = Vec::new();
     for &l in lifts {
         if !st.active_rows[l.row] {
             continue;
@@ -466,9 +462,14 @@ fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
         }
         st.check_row_paranoia(l.row, "presolve_probe_lift_le", "presolve_probe_lift_ge");
         st.stats.coeffs_tightened += 1;
-        changed = true;
+        touched_rows.push(l.row);
     }
-    changed
+    touched_rows.sort_unstable();
+    touched_rows.dedup();
+    for r in &touched_rows {
+        st.prune_row_zeros(*r);
+    }
+    !touched_rows.is_empty()
 }
 
 fn extract_probing_implications(
@@ -610,4 +611,131 @@ fn probe_fbbt_step(
     work.total_pops += pops;
     work.total_nz += nz_scanned;
     (feasible, row_stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProbeLift, apply_probe_lifts};
+    use crate::index::ColIdx;
+    use crate::presolve::state::PresolveState;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+    use crate::search::heuristics::verify_original_solution;
+    use crate::solve::{SolveConfig, solve_mip};
+    use crate::stats::SolveStatus;
+
+    fn build_probe_lift_lost_term_problem() -> MipProblem {
+        let costs = [3.0, 2.0, 11.0, 10.0, 4.0, 9.0, 9.0, 6.0];
+        let vars: Vec<Variable> = costs
+            .iter()
+            .enumerate()
+            .map(|(i, &obj)| Variable {
+                name: format!("v{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj,
+            })
+            .collect();
+        let row = |name: &str, sense: RowSense, cols: &[u32]| {
+            let (lhs, rhs) = match sense {
+                RowSense::Eq => (1.0, 1.0),
+                RowSense::Le => (f64::NEG_INFINITY, 1.0),
+                RowSense::Ge => (1.0, f64::INFINITY),
+                RowSense::Free => (f64::NEG_INFINITY, f64::INFINITY),
+            };
+            ConstraintRow {
+                name: name.into(),
+                sense,
+                lhs,
+                rhs,
+                cols: cols.iter().map(|&c| ColIdx(c)).collect(),
+                vals: vec![1.0; cols.len()],
+            }
+        };
+        let rows = vec![
+            row("r0", RowSense::Eq, &[3, 4, 7]),
+            row("r1", RowSense::Eq, &[1, 2, 6]),
+            row("r2", RowSense::Le, &[6, 7]),
+            row("r3", RowSense::Le, &[0, 3, 4, 5]),
+            row("r4", RowSense::Eq, &[1, 3, 4, 5]),
+            row("r5", RowSense::Ge, &[0, 1, 3, 6]),
+            row("r6", RowSense::Eq, &[0, 4, 5, 6]),
+        ];
+        MipProblem::new(
+            "probe_lift_lost_term".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn probe_lift_lost_term_finds_true_optimum() {
+        let prob = build_probe_lift_lost_term_problem();
+        let res = solve_mip(&prob, &SolveConfig::default());
+        assert_eq!(res.stats.status, SolveStatus::Optimal);
+        assert!(
+            res.stats
+                .primal_bound
+                .is_some_and(|obj| (obj - 11.0).abs() <= 1e-6),
+            "expected optimum 11.0, got {:?}",
+            res.stats.primal_bound
+        );
+        assert!(
+            res.solution
+                .as_ref()
+                .is_some_and(|s| verify_original_solution(&prob, &s.values).is_some())
+        );
+    }
+
+    #[test]
+    fn apply_probe_lifts_prunes_zero_entries() {
+        let vars = (0..2)
+            .map(|i| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            })
+            .collect();
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 1.0,
+            cols: vec![ColIdx(0), ColIdx(1)],
+            vals: vec![1.0, 1.0],
+        }];
+        let prob = MipProblem::new("p".into(), "o".into(), ObjSense::Minimize, 0.0, vars, rows);
+        let Ok(mut st) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        let lifts = [
+            ProbeLift {
+                row: 0,
+                pos: 0,
+                is_le: true,
+                branch_one: false,
+                slack: 1.0,
+            },
+            ProbeLift {
+                row: 0,
+                pos: 1,
+                is_le: true,
+                branch_one: true,
+                slack: 0.5,
+            },
+        ];
+        assert!(apply_probe_lifts(&mut st, &lifts));
+        assert!(
+            st.row_vals[0].iter().all(|v| v.abs() > 1e-13),
+            "row_vals still contains zero entry: {:?}",
+            st.row_vals[0]
+        );
+        assert_eq!(st.row_cols[0], vec![1]);
+        assert!((st.row_vals[0][0] - 1.5).abs() <= 1e-12);
+    }
 }

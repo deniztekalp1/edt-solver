@@ -7,4 +7,5 @@
 =opt= near_parallel_rows 5000000000
 =opt= intorg_lo_bound_unbounded_up 10
 =opt= allint_scaled_residual_drop -103
+=opt= probe_lift_lost_term 11
 
