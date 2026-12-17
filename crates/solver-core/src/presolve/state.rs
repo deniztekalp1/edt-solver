@@ -4,8 +4,8 @@ use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
-    BOUND_TOL, FEAS_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND, PostsolveOp, PresolveMap, PresolveOutput,
-    PresolveStats, PresolveStatus, remap_binary_conflicts,
+    BOUND_TOL, FEAS_TOL, PostsolveOp, PresolveMap, PresolveOutput, PresolveStats, PresolveStatus,
+    remap_binary_conflicts,
 };
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 
@@ -458,128 +458,7 @@ impl<'a> PresolveState<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct RowActivity {
-    pub(super) fin_min: f64,
-    pub(super) fin_max: f64,
-    pub(super) inf_min: u32,
-    pub(super) inf_max: u32,
-}
-
-impl RowActivity {
-    pub(super) fn min_without(self, a: f64, l: f64, u: f64) -> Option<f64> {
-        let term = if a > 0.0 { a * l } else { a * u };
-        if term.is_finite() {
-            (self.inf_min == 0).then_some(self.fin_min - term)
-        } else {
-            (self.inf_min == 1).then_some(self.fin_min)
-        }
-    }
-
-    pub(super) fn max_without(self, a: f64, l: f64, u: f64) -> Option<f64> {
-        let term = if a > 0.0 { a * u } else { a * l };
-        if term.is_finite() {
-            (self.inf_max == 0).then_some(self.fin_max - term)
-        } else {
-            (self.inf_max == 1).then_some(self.fin_max)
-        }
-    }
-}
-
-pub(super) fn compute_row_activity(
-    cols: &[usize],
-    vals: &[f64],
-    lb: &[f64],
-    ub: &[f64],
-) -> RowActivity {
-    let mut fin_min = 0.0_f64;
-    let mut fin_max = 0.0_f64;
-    let mut inf_min = 0u32;
-    let mut inf_max = 0u32;
-
-    for (&j, &a) in cols.iter().zip(vals.iter()) {
-        if a == 0.0 {
-            continue;
-        }
-        let (tmin, tmax) = if a > 0.0 {
-            (a * lb[j], a * ub[j])
-        } else {
-            (a * ub[j], a * lb[j])
-        };
-        if tmin.is_finite() {
-            fin_min += tmin;
-        } else {
-            inf_min += 1;
-        }
-        if tmax.is_finite() {
-            fin_max += tmax;
-        } else {
-            inf_max += 1;
-        }
-    }
-
-    RowActivity {
-        fin_min,
-        fin_max,
-        inf_min,
-        inf_max,
-    }
-}
-
-/// Computes implied tightened `(new_lb, new_ub)` for variable `j` from a single row coefficient `a`.
-pub(super) fn implied_var_bounds(
-    var_type: VarType,
-    act: RowActivity,
-    lhs: f64,
-    rhs: f64,
-    a: f64,
-    cur_l: f64,
-    cur_u: f64,
-) -> Option<(f64, f64)> {
-    let (mut nl, mut nu) = (cur_l, cur_u);
-    if rhs.is_finite()
-        && let Some(mwo) = act.min_without(a, cur_l, cur_u)
-    {
-        let b = (rhs - mwo) / a;
-        if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
-            if a > 0.0 {
-                nu = nu.min(b);
-            } else {
-                nl = nl.max(b);
-            }
-        }
-    }
-    if lhs.is_finite()
-        && let Some(mwo) = act.max_without(a, cur_l, cur_u)
-    {
-        let b = (lhs - mwo) / a;
-        if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
-            if a > 0.0 {
-                nl = nl.max(b);
-            } else {
-                nu = nu.min(b);
-            }
-        }
-    }
-    if matches!(var_type, VarType::Binary | VarType::Integer) {
-        if nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + BOUND_TOL) {
-            nl = (nl - INT_ROUND_TOL).ceil();
-        }
-        if nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - BOUND_TOL) {
-            nu = (nu + INT_ROUND_TOL).floor();
-        }
-    }
-    let imp_l = nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + 1e-7 * (1.0 + cur_l.abs()));
-    let imp_u = nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - 1e-7 * (1.0 + cur_u.abs()));
-    if imp_l || imp_u {
-        Some((
-            if imp_l { nl } else { cur_l },
-            if imp_u { nu } else { cur_u },
-        ))
-    } else {
-        None
-    }
-}
+pub(super) use crate::row_activity::{RowActivity, compute_row_activity, implied_var_bounds};
 
 pub(super) fn tighten_var_domain(var_type: VarType, lb: f64, ub: f64) -> (f64, f64) {
     match var_type {
