@@ -4,7 +4,7 @@ use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
-use crate::search::conflict::ConflictPool;
+use crate::search::conflict::{ConflictPool, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
 use crate::search::node::{apply_node_bounds, node_safe_dual, solve_node_lp_with_retry};
@@ -17,6 +17,7 @@ use crate::stats::LpTelemetry;
 pub(super) struct ParallelWorker {
     pub(super) lp_solver: DualSimplexSolver,
     pub(super) fbbt: FbbtWork,
+    pub(super) watches: WatchState,
     pub(super) node_lb: Vec<f64>,
     pub(super) node_ub: Vec<f64>,
 }
@@ -259,14 +260,16 @@ pub(super) fn eval_node_on_worker(
         &mut worker.node_lb,
         &mut worker.node_ub,
     );
+    worker
+        .watches
+        .sync_from(env.conflicts.store(), env.root_lb, env.root_ub);
     if !bounds_ok
-        || !worker.fbbt.propagate_from_changes(
+        || !worker.fbbt.propagate_from_changes_readonly(
             env.reduced,
             env.lp,
-            &mut worker.node_lb,
-            &mut worker.node_ub,
+            (&mut worker.node_lb, &mut worker.node_ub),
             &node.bound_changes,
-            env.conflicts,
+            (env.conflicts.store(), &mut worker.watches),
         )
     {
         return BatchNodeOutcome {

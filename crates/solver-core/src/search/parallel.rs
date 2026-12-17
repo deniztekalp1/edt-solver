@@ -2,7 +2,7 @@
 
 use crate::budget::Budget;
 use crate::lp::{LpConfig, LpStatus};
-use crate::search::MAX_CONFLICT_CLAUSES;
+use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::branching::{BranchChoice, BranchCtx, BranchMut, select_branching_var};
 use crate::search::conflict::{ConflictModel, learn_conflict_from_node};
 use crate::search::heuristics::verify_original_solution;
@@ -259,7 +259,7 @@ fn pop_parallel_batch(st: &mut TreeState, target_batch: usize) -> Vec<SearchNode
 }
 
 fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState, node: &SearchNode) {
-    if node.depth <= 16 && st.conflicts.len() < MAX_CONFLICT_CLAUSES {
+    if node.depth <= MAX_CONFLICT_DEPTH {
         let model = ConflictModel {
             reduced: &st.reduced,
             map: &st.map,
@@ -323,6 +323,7 @@ fn merge_parallel_outcomes(
                     &outcome.node,
                     farkas_ray.as_deref(),
                     (&w_lb, &w_ub),
+                    false,
                 ) {
                     global_infeas_triggered = true;
                 }

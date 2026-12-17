@@ -1,8 +1,10 @@
-//! Event-driven dirty-queue FBBT + conflict-clause unit propagator for B&B nodes.
+//! Event-driven dirty-queue FBBT + 2-watched binary & general-integer bound-disjunction
+//! unit propagator with optional Achterberg 1-UIP reason-trail recording.
 
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
-use crate::search::conflict::ConflictPool;
+use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
+use crate::search::conflict_trail::{FbbtConflict, FbbtTrail, TrailEntry, TrailReason};
 use crate::search::types::BoundChange;
 use crate::search::{BOUND_TOL, FEAS_TOL};
 use std::collections::VecDeque;
@@ -11,7 +13,10 @@ use std::collections::VecDeque;
 pub(super) struct FbbtWork {
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
-    fixed_bin_queue: VecDeque<usize>,
+    pub(super) fixed_bin_queue: VecDeque<usize>,
+    pub(super) bound_change_queue: VecDeque<(usize, bool)>,
+    ext_watches: WatchState,
+    pub(super) trail: FbbtTrail,
 }
 
 impl FbbtWork {
@@ -20,17 +25,21 @@ impl FbbtWork {
             queue: VecDeque::with_capacity(num_rows.min(256)),
             in_queue: vec![false; num_rows],
             fixed_bin_queue: VecDeque::with_capacity(64),
+            bound_change_queue: VecDeque::with_capacity(64),
+            ext_watches: WatchState::new(0),
+            trail: FbbtTrail::new(0),
         }
     }
 
     pub(super) fn resize(&mut self, num_rows: usize) {
         self.queue.clear();
         self.fixed_bin_queue.clear();
+        self.bound_change_queue.clear();
         self.in_queue.resize(num_rows, false);
         self.in_queue.fill(false);
     }
 
-    fn enqueue_col_rows(&mut self, lp: &LpProblem, col: usize, skip_row: Option<usize>) {
+    pub(super) fn enqueue_col_rows(&mut self, lp: &LpProblem, col: usize, skip_row: Option<usize>) {
         for &r in &lp.col_rows[lp.col_starts[col]..lp.col_starts[col + 1]] {
             if skip_row != Some(r) && !self.in_queue[r] {
                 self.in_queue[r] = true;
@@ -44,6 +53,7 @@ impl FbbtWork {
             self.in_queue[r] = false;
         }
         self.fixed_bin_queue.clear();
+        self.bound_change_queue.clear();
     }
 
     /// Runs event-driven FBBT seeded by all rows (used at root after reduced-cost fixing).
@@ -54,20 +64,49 @@ impl FbbtWork {
         lb: &mut [f64],
         ub: &mut [f64],
     ) -> bool {
+        let mut empty = ConflictPool::new(0);
+        self.propagate_all_with_conflicts(reduced, lp, lb, ub, &mut empty)
+    }
+
+    /// Runs event-driven FBBT + conflict propagation seeded by all rows and root-fixed binaries.
+    pub(super) fn propagate_all_with_conflicts(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        conflicts: &mut ConflictPool,
+    ) -> bool {
         self.queue.clear();
         self.fixed_bin_queue.clear();
+        self.bound_change_queue.clear();
         self.in_queue.fill(false);
         for i in 0..lp.num_rows {
             self.queue.push_back(i);
             self.in_queue[i] = true;
         }
-        let empty = ConflictPool::new(0);
-        let ok = self.run_queue(reduced, lp, lb, ub, &empty, (lp.num_rows * 2).max(64));
+        let (store, watches) = conflicts.split_mut();
+        if !store.is_empty() {
+            for j in 0..reduced.vars.len() {
+                if reduced.vars[j].var_type == VarType::Binary && (ub[j] - lb[j]).abs() <= BOUND_TOL
+                {
+                    self.fixed_bin_queue.push_back(j);
+                }
+            }
+        }
+        let ok = self.run_queue(
+            reduced,
+            lp,
+            (lb, ub),
+            (store, watches),
+            (lp.num_rows * 2).max(64),
+            false,
+        );
         self.finish_queue();
         ok
     }
 
-    /// Runs event-driven FBBT + conflict unit propagation seeded by `changes`.
+    /// Runs event-driven FBBT + 2-watched conflict propagation seeded by `changes` (no trail).
     pub(super) fn propagate_from_changes(
         &mut self,
         reduced: &MipProblem,
@@ -75,26 +114,122 @@ impl FbbtWork {
         lb: &mut [f64],
         ub: &mut [f64],
         changes: &[BoundChange],
+        conflicts: &mut ConflictPool,
+    ) -> bool {
+        let (store, watches) = conflicts.split_mut();
+        self.propagate_from_changes_readonly(reduced, lp, (lb, ub), changes, (store, watches))
+    }
+
+    /// Runs event-driven FBBT + 2-watched conflict propagation using an internal synced `WatchState`
+    /// (used by immutable `&ConflictPool` callers such as strong branching without mutating the pool).
+    pub(super) fn propagate_from_changes_synced(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        lb: &mut [f64],
+        ub: &mut [f64],
+        ref_bounds: (&[f64], &[f64]),
+        changes: &[BoundChange],
         conflicts: &ConflictPool,
     ) -> bool {
         if changes.is_empty() {
             return true;
         }
+        let store = conflicts.store();
+        self.ext_watches
+            .sync_from(store, ref_bounds.0, ref_bounds.1);
+        let mut watches = std::mem::replace(&mut self.ext_watches, WatchState::new(0));
+        let ok = self.propagate_from_changes_readonly(
+            model.0,
+            model.1,
+            (lb, ub),
+            changes,
+            (store, &mut watches),
+        );
+        self.ext_watches = watches;
+        ok
+    }
+
+    /// Runs event-driven FBBT + 2-watched conflict propagation using an external `WatchState`
+    /// (used by parallel workers and strong branching without mutating `ConflictPool`).
+    pub(super) fn propagate_from_changes_readonly(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        bounds: (&mut [f64], &mut [f64]),
+        changes: &[BoundChange],
+        pool: (&ConflictStore, &mut WatchState),
+    ) -> bool {
+        if changes.is_empty() {
+            return true;
+        }
+        let (lb, ub) = bounds;
+        let (store, watches) = pool;
+        self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
+        let ok = self.run_queue(
+            reduced,
+            lp,
+            (lb, ub),
+            (store, watches),
+            (lp.num_rows * 2).max(64),
+            false,
+        );
+        self.finish_queue();
+        ok
+    }
+
+    /// Runs event-driven FBBT + 2-watched conflict propagation while recording a reason trail
+    /// in `self.trail` (decision entries must already be populated by `apply_node_bounds_trailed`).
+    pub(super) fn propagate_trailed(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        changes: &[BoundChange],
+        conflicts: &mut ConflictPool,
+    ) -> bool {
+        if changes.is_empty() {
+            return true;
+        }
+        let (store, watches) = conflicts.split_mut();
+        self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
+        let ok = self.run_queue(
+            reduced,
+            lp,
+            (lb, ub),
+            (store, watches),
+            (lp.num_rows * 2).max(64),
+            true,
+        );
+        self.finish_queue();
+        ok
+    }
+
+    fn seed_queues_from_changes(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        lb: &[f64],
+        ub: &[f64],
+        changes: &[BoundChange],
+        has_gen: bool,
+    ) {
         self.queue.clear();
         self.fixed_bin_queue.clear();
+        self.bound_change_queue.clear();
         for bc in changes {
             let c = bc.col as usize;
             if reduced.vars[c].var_type == VarType::Binary && (ub[c] - lb[c]).abs() <= BOUND_TOL {
                 self.fixed_bin_queue.push_back(c);
             }
+            if has_gen {
+                self.bound_change_queue.push_back((c, bc.is_lower));
+            }
             self.enqueue_col_rows(lp, c, None);
         }
-        let ok = self.run_queue(reduced, lp, lb, ub, conflicts, (lp.num_rows * 2).max(64));
-        self.finish_queue();
-        ok
     }
 
-    /// Runs event-driven FBBT + conflict unit propagation seeded by binary literals `[(col, val)]`.
+    /// Runs event-driven FBBT + 2-watched conflict propagation seeded by binary literals `[(col, val)]`.
     pub(super) fn propagate_from_literals(
         &mut self,
         reduced: &MipProblem,
@@ -102,10 +237,13 @@ impl FbbtWork {
         lb: &mut [f64],
         ub: &mut [f64],
         lits: &[(u32, bool)],
-        conflicts: &ConflictPool,
+        conflicts: &mut ConflictPool,
     ) -> bool {
         self.queue.clear();
         self.fixed_bin_queue.clear();
+        self.bound_change_queue.clear();
+        let (store, watches) = conflicts.split_mut();
+        let has_gen = store.has_gen_clauses();
         for &(col_u32, val) in lits {
             let c = col_u32 as usize;
             let b = if val { 1.0 } else { 0.0 };
@@ -116,80 +254,41 @@ impl FbbtWork {
                 return false;
             }
             self.fixed_bin_queue.push_back(c);
+            if has_gen {
+                self.bound_change_queue.push_back((c, val));
+            }
             self.enqueue_col_rows(lp, c, None);
         }
-        let ok = self.run_queue(reduced, lp, lb, ub, conflicts, (lp.num_rows * 2).max(64));
+        let ok = self.run_queue(
+            reduced,
+            lp,
+            (lb, ub),
+            (store, watches),
+            (lp.num_rows * 2).max(64),
+            false,
+        );
         self.finish_queue();
         ok
     }
 
-    fn drain_conflict_units(
+    #[inline]
+    fn record_row_tightening(
         &mut self,
-        lp: &LpProblem,
-        lb: &mut [f64],
-        ub: &mut [f64],
-        conflicts: &ConflictPool,
-    ) -> bool {
-        if conflicts.is_empty() {
-            self.fixed_bin_queue.clear();
-            return true;
-        }
-        while let Some(c) = self.fixed_bin_queue.pop_front() {
-            if lb[c] > ub[c] + BOUND_TOL {
-                return false;
-            }
-            let fixed_val = if lb[c] > 0.5 {
-                true
-            } else if ub[c] < 0.5 {
-                false
-            } else {
-                continue;
-            };
-            for &cid in conflicts.clauses_for_lit(c, fixed_val) {
-                let clause = conflicts.clause(cid);
-                if clause.is_empty() {
-                    continue;
-                }
-                let mut satisfied = false;
-                let mut unassigned_cnt = 0usize;
-                let mut unit_lit = (0usize, false);
-
-                for &(lc_u32, forbid_val) in clause {
-                    let lc = lc_u32 as usize;
-                    let is_one = lb[lc] > 0.5;
-                    let is_zero = ub[lc] < 0.5;
-                    if (forbid_val && is_zero) || (!forbid_val && is_one) {
-                        satisfied = true;
-                        break;
-                    }
-                    if !is_one && !is_zero {
-                        unassigned_cnt += 1;
-                        unit_lit = (lc, forbid_val);
-                        if unassigned_cnt > 1 {
-                            break;
-                        }
-                    }
-                }
-                if satisfied || unassigned_cnt > 1 {
-                    continue;
-                }
-                if unassigned_cnt == 0 {
-                    return false;
-                }
-                let (uc, forbid_val) = unit_lit;
-                if forbid_val {
-                    ub[uc] = 0.0;
-                } else {
-                    lb[uc] = 1.0;
-                }
-                if lb[uc] > ub[uc] + BOUND_TOL {
-                    return false;
-                }
-                self.fixed_bin_queue.push_back(uc);
-                self.enqueue_col_rows(lp, uc, None);
-            }
-        }
-        true
+        row_idx: usize,
+        col: usize,
+        is_lower: bool,
+        new_and_prev: (f64, f64),
+        from_rhs: bool,
+    ) {
+        self.trail.push(TrailEntry {
+            col: col as u32,
+            is_lower,
+            bound: new_and_prev.0,
+            prev_bound: new_and_prev.1,
+            decision_level: 0,
+            from_cutoff: false,
+            reason: TrailReason::Row { row_idx, from_rhs },
+        });
     }
 
     fn propagate_row(
@@ -197,38 +296,33 @@ impl FbbtWork {
         reduced: &MipProblem,
         lp: &LpProblem,
         i: usize,
-        lb: &mut [f64],
-        ub: &mut [f64],
+        bounds: (&mut [f64], &mut [f64]),
+        has_gen: bool,
+        record_trail: bool,
     ) -> bool {
+        let (lb, ub) = bounds;
         let start = lp.row_starts[i];
         let end = lp.row_starts[i + 1];
-        let (mut fin_min, mut fin_max) = (0.0_f64, 0.0_f64);
-        let (mut inf_min, mut inf_max) = (0u32, 0u32);
-
-        for pos in start..end {
-            let j = lp.row_cols[pos];
-            let a = lp.row_vals[pos];
-            let (tmin, tmax) = if a > 0.0 {
-                (a * lb[j], a * ub[j])
-            } else {
-                (a * ub[j], a * lb[j])
-            };
-            if tmin.is_finite() {
-                fin_min += tmin;
-            } else {
-                inf_min += 1;
-            }
-            if tmax.is_finite() {
-                fin_max += tmax;
-            } else {
-                inf_max += 1;
-            }
-        }
+        let (fin_min, fin_max, inf_min, inf_max) = compute_row_bounds(lp, start, end, lb, ub);
 
         let lhs = lp.row_lhs[i];
         let rhs = lp.row_rhs[i];
-        if (inf_min == 0 && fin_min > rhs + FEAS_TOL) || (inf_max == 0 && fin_max < lhs - FEAS_TOL)
-        {
+        if inf_min == 0 && fin_min > rhs + FEAS_TOL {
+            if record_trail {
+                self.trail.conflict = Some(FbbtConflict::RowActivity {
+                    row_idx: i,
+                    from_rhs: true,
+                });
+            }
+            return false;
+        }
+        if inf_max == 0 && fin_max < lhs - FEAS_TOL {
+            if record_trail {
+                self.trail.conflict = Some(FbbtConflict::RowActivity {
+                    row_idx: i,
+                    from_rhs: false,
+                });
+            }
             return false;
         }
         if inf_min > 1 && inf_max > 1 {
@@ -242,6 +336,7 @@ impl FbbtWork {
                 continue;
             }
             let (mut nl, mut nu) = (lb[j], ub[j]);
+            let (mut nl_from_rhs, mut nu_from_rhs) = (false, false);
             if rhs.is_finite()
                 && let Some(mwo) = activity_without(
                     fin_min,
@@ -249,6 +344,7 @@ impl FbbtWork {
                     if a > 0.0 { a * lb[j] } else { a * ub[j] },
                 )
             {
+                let (prev_nl, prev_nu) = (nl, nu);
                 let b = (rhs - mwo) / a;
                 if b.is_finite() && b.abs() <= 1e14 {
                     if a > 0.0 {
@@ -257,6 +353,8 @@ impl FbbtWork {
                         nl = nl.max(b);
                     }
                 }
+                nl_from_rhs |= nl > prev_nl;
+                nu_from_rhs |= nu < prev_nu;
             }
             if lhs.is_finite()
                 && let Some(mwo) = activity_without(
@@ -265,6 +363,7 @@ impl FbbtWork {
                     if a > 0.0 { a * ub[j] } else { a * lb[j] },
                 )
             {
+                let (prev_nl, prev_nu) = (nl, nu);
                 let b = (lhs - mwo) / a;
                 if b.is_finite() && b.abs() <= 1e14 {
                     if a > 0.0 {
@@ -273,34 +372,103 @@ impl FbbtWork {
                         nu = nu.min(b);
                     }
                 }
-            }
-            if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
-                if nl.is_finite() && nl > lb[j] + BOUND_TOL {
-                    nl = (nl - 1e-7).ceil();
+                if nl > prev_nl {
+                    nl_from_rhs = false;
                 }
-                if nu.is_finite() && nu < ub[j] - BOUND_TOL {
-                    nu = (nu + 1e-7).floor();
+                if nu < prev_nu {
+                    nu_from_rhs = false;
                 }
             }
-            let mut tightened = false;
-            if nl.is_finite() && (!lb[j].is_finite() || nl > lb[j] + 1e-7 * (1.0 + lb[j].abs())) {
-                lb[j] = nl;
-                tightened = true;
-            }
-            if nu.is_finite() && (!ub[j].is_finite() || nu < ub[j] - 1e-7 * (1.0 + ub[j].abs())) {
-                ub[j] = nu;
-                tightened = true;
-            }
-            if lb[j] > ub[j] + BOUND_TOL {
+            if !self.apply_row_var_update(
+                reduced,
+                lp,
+                (i, j),
+                (lb, ub),
+                (nl, nu, nl_from_rhs, nu_from_rhs),
+                (has_gen, record_trail),
+            ) {
                 return false;
             }
-            if tightened {
-                if reduced.vars[j].var_type == VarType::Binary && (ub[j] - lb[j]).abs() <= BOUND_TOL
-                {
-                    self.fixed_bin_queue.push_back(j);
-                }
-                self.enqueue_col_rows(lp, j, Some(i));
+        }
+        true
+    }
+
+    fn apply_row_var_update(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        row_col: (usize, usize),
+        bounds: (&mut [f64], &mut [f64]),
+        derived: (f64, f64, bool, bool),
+        flags: (bool, bool),
+    ) -> bool {
+        let (i, j) = row_col;
+        let (lb, ub) = bounds;
+        let (mut nl, mut nu, nl_from_rhs, nu_from_rhs) = derived;
+        let (has_gen, record_trail) = flags;
+        if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
+            if nl.is_finite() && nl > lb[j] + BOUND_TOL {
+                nl = (nl - 1e-7).ceil();
             }
+            if nu.is_finite() && nu < ub[j] - BOUND_TOL {
+                nu = (nu + 1e-7).floor();
+            }
+        }
+        let imp_l =
+            nl.is_finite() && (!lb[j].is_finite() || nl > lb[j] + 1e-7 * (1.0 + lb[j].abs()));
+        let imp_u =
+            nu.is_finite() && (!ub[j].is_finite() || nu < ub[j] - 1e-7 * (1.0 + ub[j].abs()));
+        let eff_l = if imp_l { nl } else { lb[j] };
+        let eff_u = if imp_u { nu } else { ub[j] };
+        if eff_l > eff_u + BOUND_TOL {
+            if record_trail {
+                if eff_l > ub[j] + BOUND_TOL {
+                    self.trail.conflict = Some(FbbtConflict::RowActivity {
+                        row_idx: i,
+                        from_rhs: nl_from_rhs,
+                    });
+                } else if lb[j] > eff_u + BOUND_TOL {
+                    self.trail.conflict = Some(FbbtConflict::RowActivity {
+                        row_idx: i,
+                        from_rhs: nu_from_rhs,
+                    });
+                } else {
+                    let prev = lb[j];
+                    lb[j] = eff_l;
+                    self.record_row_tightening(i, j, true, (eff_l, prev), nl_from_rhs);
+                    self.trail.conflict = Some(FbbtConflict::RowActivity {
+                        row_idx: i,
+                        from_rhs: nu_from_rhs,
+                    });
+                }
+            }
+            return false;
+        }
+        if imp_l {
+            let prev = lb[j];
+            lb[j] = nl;
+            if record_trail {
+                self.record_row_tightening(i, j, true, (nl, prev), nl_from_rhs);
+            }
+            if has_gen {
+                self.bound_change_queue.push_back((j, true));
+            }
+        }
+        if imp_u {
+            let prev = ub[j];
+            ub[j] = nu;
+            if record_trail {
+                self.record_row_tightening(i, j, false, (nu, prev), nu_from_rhs);
+            }
+            if has_gen {
+                self.bound_change_queue.push_back((j, false));
+            }
+        }
+        if imp_l || imp_u {
+            if reduced.vars[j].var_type == VarType::Binary && (ub[j] - lb[j]).abs() <= BOUND_TOL {
+                self.fixed_bin_queue.push_back(j);
+            }
+            self.enqueue_col_rows(lp, j, Some(i));
         }
         true
     }
@@ -309,14 +477,17 @@ impl FbbtWork {
         &mut self,
         reduced: &MipProblem,
         lp: &LpProblem,
-        lb: &mut [f64],
-        ub: &mut [f64],
-        conflicts: &ConflictPool,
+        bounds: (&mut [f64], &mut [f64]),
+        pool: (&ConflictStore, &mut WatchState),
         max_pops: usize,
+        record_trail: bool,
     ) -> bool {
+        let (lb, ub) = bounds;
+        let (store, watches) = pool;
+        let has_gen = store.has_gen_clauses();
         let mut pops = 0usize;
         loop {
-            if !self.drain_conflict_units(lp, lb, ub, conflicts) {
+            if !self.drain_conflict_units(reduced, lp, (lb, ub), (store, watches), record_trail) {
                 return false;
             }
             let Some(i) = self.queue.pop_front() else {
@@ -327,12 +498,43 @@ impl FbbtWork {
             if pops > max_pops {
                 break;
             }
-            if !self.propagate_row(reduced, lp, i, lb, ub) {
+            if !self.propagate_row(reduced, lp, i, (lb, ub), has_gen, record_trail) {
                 return false;
             }
         }
         true
     }
+}
+
+fn compute_row_bounds(
+    lp: &LpProblem,
+    start: usize,
+    end: usize,
+    lb: &[f64],
+    ub: &[f64],
+) -> (f64, f64, u32, u32) {
+    let (mut fin_min, mut fin_max) = (0.0_f64, 0.0_f64);
+    let (mut inf_min, mut inf_max) = (0u32, 0u32);
+    for pos in start..end {
+        let j = lp.row_cols[pos];
+        let a = lp.row_vals[pos];
+        let (tmin, tmax) = if a > 0.0 {
+            (a * lb[j], a * ub[j])
+        } else {
+            (a * ub[j], a * lb[j])
+        };
+        if tmin.is_finite() {
+            fin_min += tmin;
+        } else {
+            inf_min += 1;
+        }
+        if tmax.is_finite() {
+            fin_max += tmax;
+        } else {
+            inf_max += 1;
+        }
+    }
+    (fin_min, fin_max, inf_min, inf_max)
 }
 
 #[inline]

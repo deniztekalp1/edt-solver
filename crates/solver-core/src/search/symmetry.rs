@@ -48,7 +48,7 @@ impl SymmetryData {
         reduced: &MipProblem,
         lp: &LpProblem,
         fbbt: &mut FbbtWork,
-        conflicts: &ConflictPool,
+        conflicts: &mut ConflictPool,
         bounds: (&mut [f64], &mut [f64]),
         paranoia: (bool, Option<&DebugSolution>, &[usize]),
     ) -> bool {

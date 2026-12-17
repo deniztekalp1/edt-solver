@@ -148,11 +148,11 @@ impl SbScratch {
             return false;
         }
         ctx.lp.num_rows > MAX_PROBE_FBBT_ROWS
-            || self.fbbt.propagate_from_changes(
-                ctx.base.reduced,
-                ctx.lp,
+            || self.fbbt.propagate_from_changes_synced(
+                (ctx.base.reduced, ctx.lp),
                 lb,
                 ub,
+                (ctx.base.node_lb, ctx.base.node_ub),
                 &[mk_bc(var, is_lower, bound)],
                 ctx.base.conflicts,
             )

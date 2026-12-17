@@ -10,8 +10,12 @@
 
 mod branching;
 mod conflict;
+mod conflict_farkas;
+mod conflict_trail;
+mod conflict_uip;
 pub mod diving;
 mod fbbt;
+mod fbbt_watch;
 pub mod feas_jump;
 mod feas_pump;
 mod heur_schedule;
@@ -44,9 +48,10 @@ use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
 use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{
-    ConflictModel, ConflictPool, ConflictWorkspace, FarkasLearnResult, learn_conflict_from_node,
-    learn_farkas_conflict,
+    ConflictModel, ConflictPool, ConflictWorkspace, FarkasLearnResult, WatchState,
+    learn_conflict_from_node, learn_farkas_conflict,
 };
+use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::fbbt::FbbtWork;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
@@ -76,6 +81,7 @@ const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
 const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
 const MAX_ROOT_RESTARTS: u32 = 5;
 const MAX_CONFLICT_CLAUSES: usize = 4_096;
+const MAX_CONFLICT_DEPTH: u32 = 256;
 const MAX_UNRESOLVED_NODES: usize = 1_024;
 
 /// Immutable search environment shared throughout the B&B tree.
@@ -153,6 +159,7 @@ impl TreeState {
                 .map(|_| ParallelWorker {
                     lp_solver: ready.lp_solver.clone(),
                     fbbt: FbbtWork::new(ready.lp.num_rows),
+                    watches: WatchState::new(n),
                     node_lb: root_lb.clone(),
                     node_ub: root_ub.clone(),
                 })
@@ -226,16 +233,56 @@ impl TreeState {
     fn maybe_propagate_global_units(&mut self) -> bool {
         if self.global_unit_fixings >= self.last_global_prop_fixings + 4 {
             self.last_global_prop_fixings = self.global_unit_fixings;
-            if !self.fbbt.propagate_all(
+            if !self.fbbt.propagate_all_with_conflicts(
                 &self.reduced,
                 &self.lp,
                 &mut self.root_lb,
                 &mut self.root_ub,
+                &mut self.conflicts,
             ) {
                 return false;
             }
+            self.conflicts
+                .notify_root_fix(0, &self.root_lb, &self.root_ub);
         }
         true
+    }
+
+    pub(super) fn handle_fbbt_infeasible(&mut self, env: &TreeEnv<'_>, node: &SearchNode) -> bool {
+        if node.depth > MAX_CONFLICT_DEPTH {
+            return false;
+        }
+        let model = ConflictModel {
+            reduced: &self.reduced,
+            map: &self.map,
+            lp: &self.lp,
+            debug_sol: env.debug_sol,
+        };
+        match analyze_fbbt_uip_conflict(
+            &model,
+            &mut self.root_lb,
+            &mut self.root_ub,
+            (&self.node_lb, &self.node_ub),
+            &mut self.fbbt.trail,
+            &mut self.conflicts,
+        ) {
+            UipLearnResult::GlobalInfeasible => return true,
+            UipLearnResult::UnitFixed => {
+                self.global_unit_fixings += 1;
+                return !self.maybe_propagate_global_units();
+            }
+            UipLearnResult::ClauseAdded => {}
+            UipLearnResult::NoClause => learn_conflict_from_node(
+                &model,
+                &mut self.root_lb,
+                &mut self.root_ub,
+                &node.bound_changes,
+                true,
+                &mut self.conflict_ws,
+                (&mut self.fbbt, &mut self.conflicts),
+            ),
+        }
+        false
     }
 
     fn handle_lp_infeasible(
@@ -244,6 +291,7 @@ impl TreeState {
         node: &SearchNode,
         farkas_ray: Option<&[(usize, f64)]>,
         w_bounds: (&[f64], &[f64]),
+        use_trail: bool,
     ) -> bool {
         let model = ConflictModel {
             reduced: &self.reduced,
@@ -253,12 +301,13 @@ impl TreeState {
         };
         let mut learned_via_farkas = false;
         if let Some(ray) = farkas_ray {
+            let trail = use_trail.then_some(&mut self.fbbt.trail);
             match learn_farkas_conflict(
                 &model,
                 ray,
-                &mut self.root_lb,
-                &mut self.root_ub,
+                (&mut self.root_lb, &mut self.root_ub),
                 w_bounds,
+                trail,
                 &mut self.conflict_ws,
                 &mut self.conflicts,
             ) {
@@ -271,7 +320,7 @@ impl TreeState {
                 FarkasLearnResult::NoClause => {}
             }
         }
-        if !learned_via_farkas && node.depth <= 12 && self.conflicts.len() < MAX_CONFLICT_CLAUSES {
+        if !learned_via_farkas && node.depth <= MAX_CONFLICT_DEPTH {
             learn_conflict_from_node(
                 &model,
                 &mut self.root_lb,

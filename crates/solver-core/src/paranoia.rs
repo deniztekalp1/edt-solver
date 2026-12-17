@@ -202,6 +202,44 @@ impl DebugSolution {
             let _ = (cols, vals, rhs, context);
         }
     }
+
+    /// Asserts (under `--features paranoia`) that a bound-disjunction clause
+    /// `\/_i (x[c_i] >= b_i  if is_lower else  x[c_i] <= b_i)` is satisfied by `x*`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if every literal in the disjunction is violated by `x*`.
+    pub fn check_bound_disjunction(
+        &self,
+        reduced_to_orig: &[usize],
+        lits: &[(u32, bool, f64)],
+        context: &str,
+    ) {
+        #[cfg(feature = "paranoia")]
+        {
+            let satisfied = lits.iter().any(|&(c, is_lower, bound)| {
+                let Some(&orig_j) = reduced_to_orig.get(c as usize) else {
+                    return true;
+                };
+                let Some(&val) = self.values.get(orig_j) else {
+                    return true;
+                };
+                let sc = 1.0_f64.max(bound.abs());
+                if is_lower {
+                    val + self.tol * sc >= bound
+                } else {
+                    val - self.tol * sc <= bound
+                }
+            });
+            assert!(
+                satisfied,
+                "PARANOIA: {context} bound-disjunction clause cut off debug solution: lits={lits:?}"
+            );
+        }
+        #[cfg(not(feature = "paranoia"))]
+        {
+            let _ = (reduced_to_orig, lits, context);
+        }
+    }
 }
 
 #[cfg(test)]
