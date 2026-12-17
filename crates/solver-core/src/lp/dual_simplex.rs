@@ -53,6 +53,8 @@ pub struct DualSimplexSolver {
     pub(super) basic_lb: Vec<f64>,
     pub(super) basic_ub: Vec<f64>,
     pub(super) var_status: Vec<VarStatus>,
+    /// Compact 1-byte nonbasic-active flag (`1` iff `AtLower | AtUpper | Zero`, `0` iff `Basic | Fixed`).
+    pub(super) nb_active: Vec<u8>,
     pub(super) x_basic: Vec<f64>,
     pub(super) dual_y: Vec<f64>,
     pub(super) reduced_costs: Vec<f64>,
@@ -71,17 +73,17 @@ pub struct DualSimplexSolver {
     flip_deltas: Vec<(usize, f64)>,
     flip_sparse_rhs: Vec<(usize, f64)>,
     flip_out: SparseVec,
-    row_alpha_vals: Vec<f64>,
-    row_alpha_idx: Vec<usize>,
-    row_alpha_mark: Vec<u32>,
-    row_alpha_stamp: u32,
+    pub(super) row_alpha_vals: Vec<f64>,
+    pub(super) row_alpha_idx: Vec<usize>,
+    pub(super) row_alpha_mark: Vec<u32>,
+    pub(super) row_alpha_stamp: u32,
     candidates: Vec<RatioCandidate>,
     tentative_flips: Vec<(usize, f64)>,
     flips_buf: Vec<usize>,
 
     // Sparse dirty-maintained list of primal-infeasible basic rows for O(|infeas|) dual pricing.
-    infeas_rows: Vec<usize>,
-    in_infeas: Vec<bool>,
+    pub(super) infeas_rows: Vec<usize>,
+    pub(super) in_infeas: Vec<bool>,
 
     // Per-solve anti-cycling / telemetry state.
     pub(super) iters: u64,
@@ -279,6 +281,12 @@ impl DualSimplexSolver {
         let basic_lb: Vec<f64> = b.basic_vars.iter().map(|&v| lb[v]).collect();
         let basic_ub: Vec<f64> = b.basic_vars.iter().map(|&v| ub[v]).collect();
 
+        let nb_active: Vec<u8> = b
+            .var_status
+            .iter()
+            .map(|st| u8::from(!matches!(st, VarStatus::Basic(_) | VarStatus::Fixed)))
+            .collect();
+
         Self {
             model,
             cur_col_lb,
@@ -292,6 +300,7 @@ impl DualSimplexSolver {
             basic_lb,
             basic_ub,
             var_status: b.var_status,
+            nb_active,
             x_basic: vec![0.0; m],
             dual_y: vec![0.0; m],
             reduced_costs: vec![0.0; total],
@@ -629,8 +638,12 @@ impl DualSimplexSolver {
         self.dual_y.fill(0.0);
         self.reduced_costs.fill(0.0);
         for v in 0..self.model.num_total() {
-            if !matches!(self.var_status[v], VarStatus::Basic(_)) {
-                self.var_status[v] = default_nonbasic_status(self.lb[v], self.ub[v], 0.0);
+            if matches!(self.var_status[v], VarStatus::Basic(_)) {
+                self.nb_active[v] = 0;
+            } else {
+                let st = default_nonbasic_status(self.lb[v], self.ub[v], 0.0);
+                self.var_status[v] = st;
+                self.nb_active[v] = u8::from(!matches!(st, VarStatus::Fixed));
             }
         }
         self.recompute_primal();
@@ -876,16 +889,22 @@ impl DualSimplexSolver {
             }
 
             // 6. Compute tau = B^{-1} rho for exact DSE weight update (before basis update).
-            self.rho_pairs.clear();
+            // Skip FTRAN(rho) entirely when `alpha_q` only touches leaving row `p`.
             let mut rho_norm_sq = 0.0_f64;
-            for (&r, &v) in self.rho.indices.iter().zip(self.rho.values.iter()) {
-                self.rho_pairs.push((r, v));
+            for &v in &self.rho.values {
                 rho_norm_sq += v * v;
             }
-            let t_ftran2 = sample.then(Timer::start);
-            self.factor.ftran_sparse(&self.rho_pairs, &mut self.tau);
-            if let Some(t) = t_ftran2 {
-                self.solve_telemetry.ftran_time_s += t.elapsed_s() * 64.0;
+            let need_tau = self.alpha_q.len() > 1;
+            if need_tau {
+                self.rho_pairs.clear();
+                for (&r, &v) in self.rho.indices.iter().zip(self.rho.values.iter()) {
+                    self.rho_pairs.push((r, v));
+                }
+                let t_ftran2 = sample.then(Timer::start);
+                self.factor.ftran_sparse(&self.rho_pairs, &mut self.tau);
+                if let Some(t) = t_ftran2 {
+                    self.solve_telemetry.ftran_time_s += t.elapsed_s() * 64.0;
+                }
             }
 
             // 7. Apply BFRT bound flips (update var_status and shift x_basic).
@@ -913,28 +932,31 @@ impl DualSimplexSolver {
             let p_tol = self.config.primal_tol;
 
             // Scatter tau once, then fuse x_basic, DSE weight, and infeas_rows updates over alpha_q.
-            for (&i, &v) in self.tau.indices.iter().zip(self.tau.values.iter()) {
-                self.tau_dense[i] = v;
-            }
-            for (&idx, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
-                if idx != p {
-                    let x_new = self.x_basic[idx] - a_i * delta_xq;
-                    self.x_basic[idx] = x_new;
-                    let r = a_i * inv_piv;
-                    self.dse_weights[idx] = (self.dse_weights[idx] - 2.0 * r * self.tau_dense[idx]
-                        + r * r * rho_norm_sq)
-                        .max(1e-4);
-                    if !self.in_infeas[idx]
-                        && (x_new < self.basic_lb[idx] - p_tol
-                            || x_new > self.basic_ub[idx] + p_tol)
-                    {
-                        self.in_infeas[idx] = true;
-                        self.infeas_rows.push(idx);
+            if need_tau {
+                for (&i, &v) in self.tau.indices.iter().zip(self.tau.values.iter()) {
+                    self.tau_dense[i] = v;
+                }
+                for (&idx, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+                    if idx != p {
+                        let x_new = self.x_basic[idx] - a_i * delta_xq;
+                        self.x_basic[idx] = x_new;
+                        let r = a_i * inv_piv;
+                        self.dse_weights[idx] = (self.dse_weights[idx]
+                            - 2.0 * r * self.tau_dense[idx]
+                            + r * r * rho_norm_sq)
+                            .max(1e-4);
+                        if !self.in_infeas[idx]
+                            && (x_new < self.basic_lb[idx] - p_tol
+                                || x_new > self.basic_ub[idx] + p_tol)
+                        {
+                            self.in_infeas[idx] = true;
+                            self.infeas_rows.push(idx);
+                        }
                     }
                 }
-            }
-            for &i in &self.tau.indices {
-                self.tau_dense[i] = 0.0;
+                for &i in &self.tau.indices {
+                    self.tau_dense[i] = 0.0;
+                }
             }
             self.x_basic[p] = xq_old + delta_xq;
             self.dse_weights[p] = (rho_norm_sq * inv_piv * inv_piv).max(1e-4);
@@ -976,13 +998,16 @@ impl DualSimplexSolver {
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
             self.var_status[q] = VarStatus::Basic(p);
-            self.var_status[v_p] = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
+            self.nb_active[q] = 0;
+            let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
                 VarStatus::Fixed
             } else if leaving_sign < 0.0 {
                 VarStatus::AtLower
             } else {
                 VarStatus::AtUpper
             };
+            self.var_status[v_p] = vp_status;
+            self.nb_active[v_p] = u8::from(!matches!(vp_status, VarStatus::Fixed));
             self.track_infeas_row(p);
 
             // Under cost perturbation, if the leaving variable exited with near-zero reduced cost,
@@ -1045,121 +1070,6 @@ impl DualSimplexSolver {
         }
     }
 
-    pub(super) fn rebuild_infeas_rows(&mut self) {
-        let p_tol = self.config.primal_tol;
-        self.infeas_rows.clear();
-        self.in_infeas.fill(false);
-        for p in 0..self.model.num_rows() {
-            debug_assert_eq!(
-                self.basic_lb[p].to_bits(),
-                self.lb[self.basic_vars[p]].to_bits()
-            );
-            debug_assert_eq!(
-                self.basic_ub[p].to_bits(),
-                self.ub[self.basic_vars[p]].to_bits()
-            );
-            let x = self.x_basic[p];
-            if x < self.basic_lb[p] - p_tol || x > self.basic_ub[p] + p_tol {
-                self.in_infeas[p] = true;
-                self.infeas_rows.push(p);
-            }
-        }
-    }
-
-    #[inline]
-    fn track_infeas_row(&mut self, p: usize) {
-        if self.in_infeas[p] {
-            return;
-        }
-        let p_tol = self.config.primal_tol;
-        let x = self.x_basic[p];
-        if x < self.basic_lb[p] - p_tol || x > self.basic_ub[p] + p_tol {
-            self.in_infeas[p] = true;
-            self.infeas_rows.push(p);
-        }
-    }
-
-    fn select_leaving_row(&mut self) -> Option<(usize, f64, f64)> {
-        let p_tol = self.config.primal_tol;
-        let mut best_p: Option<usize> = None;
-        let mut best_sign = 0.0_f64;
-        let mut best_viol = 0.0_f64;
-        let mut best_score = 0.0_f64;
-
-        let mut idx = 0usize;
-        while idx < self.infeas_rows.len() {
-            let row_p = self.infeas_rows[idx];
-            let x_val = self.x_basic[row_p];
-            let lb_v = self.basic_lb[row_p];
-            let ub_v = self.basic_ub[row_p];
-            let (viol, sign) = if x_val < lb_v - p_tol {
-                (lb_v - x_val, -1.0)
-            } else if x_val > ub_v + p_tol {
-                (x_val - ub_v, 1.0)
-            } else {
-                self.in_infeas[row_p] = false;
-                self.infeas_rows.swap_remove(idx);
-                continue;
-            };
-            let score = (viol * viol) / self.dse_weights[row_p].max(1e-4);
-            if score > best_score
-                || (score.total_cmp(&best_score).is_eq() && best_p.is_none_or(|bp| row_p < bp))
-            {
-                best_score = score;
-                best_p = Some(row_p);
-                best_sign = sign;
-                best_viol = viol;
-            }
-            idx += 1;
-        }
-
-        best_p.map(|p| (p, best_sign, best_viol))
-    }
-
-    /// Computes pivot row `alpha_p[j] = rho^T a_j` for all nonbasic `j` touching `supp(rho)`.
-    fn compute_pivot_row(&mut self) {
-        self.row_alpha_stamp = self.row_alpha_stamp.wrapping_add(1);
-        if self.row_alpha_stamp == 0 {
-            self.row_alpha_mark.fill(0);
-            self.row_alpha_stamp = 1;
-        }
-        let stamp = self.row_alpha_stamp;
-        self.row_alpha_idx.clear();
-
-        let n = self.model.num_cols();
-        let row_starts = self.model.row_starts();
-        let row_cols = self.model.row_cols();
-        let row_vals = self.model.row_vals();
-        for (&r, &rho_r) in self.rho.indices.iter().zip(self.rho.values.iter()) {
-            // Structural columns touching row r via CSR.
-            for pos in row_starts[r]..row_starts[r + 1] {
-                let c = row_cols[pos];
-                if matches!(self.var_status[c], VarStatus::Basic(_) | VarStatus::Fixed) {
-                    continue;
-                }
-                let contrib = rho_r * row_vals[pos];
-                if self.row_alpha_mark[c] == stamp {
-                    self.row_alpha_vals[c] += contrib;
-                } else {
-                    self.row_alpha_mark[c] = stamp;
-                    self.row_alpha_vals[c] = contrib;
-                    self.row_alpha_idx.push(c);
-                }
-            }
-
-            // Logical variable for row r has column `-e_r`, so alpha_{p, n+r} = -rho_r.
-            let logical = n + r;
-            if !matches!(
-                self.var_status[logical],
-                VarStatus::Basic(_) | VarStatus::Fixed
-            ) {
-                self.row_alpha_mark[logical] = stamp;
-                self.row_alpha_vals[logical] = -rho_r;
-                self.row_alpha_idx.push(logical);
-            }
-        }
-    }
-
     /// Harris two-pass dual ratio test with `$O(k)$` non-flipping fast path and BFRT fallback.
     ///
     /// Returns `Some((entering_var, alpha_pq, has_flips))` with any flips stored in `self.flips_buf`.
@@ -1216,7 +1126,9 @@ impl DualSimplexSolver {
                 }
                 VarStatus::Zero => {
                     let abs_a = alpha_eff.abs();
-                    if best_free.is_none_or(|(_, ba)| abs_a > ba) {
+                    if best_free.is_none_or(|(bj, ba)| {
+                        abs_a > ba || (abs_a.total_cmp(&ba).is_eq() && j < bj)
+                    }) {
                         best_free = Some((j, abs_a));
                     }
                     RatioCandidate {
@@ -1592,17 +1504,21 @@ impl DualSimplexSolver {
             // Repair singular basis positions by inserting the unmatched logical variables.
             for (&s_pos, &s_row) in res.singular_cols.iter().zip(res.singular_rows.iter()) {
                 let old_v = self.basic_vars[s_pos];
-                self.var_status[old_v] =
+                let old_st =
                     default_nonbasic_status(self.lb[old_v], self.ub[old_v], self.cost[old_v]);
+                self.var_status[old_v] = old_st;
+                self.nb_active[old_v] = u8::from(!matches!(old_st, VarStatus::Fixed));
 
                 let logical = n + s_row;
                 // If that logical was somehow already basic elsewhere, swap cleanly.
                 if let VarStatus::Basic(other_pos) = self.var_status[logical] {
                     self.basic_vars[other_pos] = old_v;
                     self.var_status[old_v] = VarStatus::Basic(other_pos);
+                    self.nb_active[old_v] = 0;
                 }
                 self.basic_vars[s_pos] = logical;
                 self.var_status[logical] = VarStatus::Basic(s_pos);
+                self.nb_active[logical] = 0;
                 if reset_dse_if_singular {
                     self.dse_weights[s_pos] = 1.0;
                 }
@@ -1686,10 +1602,12 @@ impl DualSimplexSolver {
     pub(super) fn align_nonbasic_statuses(&mut self) {
         for v in 0..self.model.num_total() {
             if matches!(self.var_status[v], VarStatus::Basic(_)) {
+                self.nb_active[v] = 0;
                 continue;
             }
-            self.var_status[v] =
-                default_nonbasic_status(self.lb[v], self.ub[v], self.reduced_costs[v]);
+            let st = default_nonbasic_status(self.lb[v], self.ub[v], self.reduced_costs[v]);
+            self.var_status[v] = st;
+            self.nb_active[v] = u8::from(!matches!(st, VarStatus::Fixed));
         }
     }
 
@@ -1927,13 +1845,16 @@ impl DualSimplexSolver {
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
             self.var_status[q] = VarStatus::Basic(p);
-            self.var_status[v_p] = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
+            self.nb_active[q] = 0;
+            let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
                 VarStatus::Fixed
             } else if leaving_sign < 0.0 {
                 VarStatus::AtLower
             } else {
                 VarStatus::AtUpper
             };
+            self.var_status[v_p] = vp_status;
+            self.nb_active[v_p] = u8::from(!matches!(vp_status, VarStatus::Fixed));
 
             self.iters += 1;
             primal_iters += 1;

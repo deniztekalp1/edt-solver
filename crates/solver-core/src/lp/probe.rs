@@ -597,10 +597,6 @@ fn restore_factor_from(dst: &mut BasisFactor, src: &BasisFactor) {
     dst.u_diag.clone_from(&src.u_diag);
     dst.u_cols.clone_from(&src.u_cols);
     dst.u_rows.clone_from(&src.u_rows);
-    dst.u_head = src.u_head;
-    dst.u_tail = src.u_tail;
-    dst.u_next.clone_from(&src.u_next);
-    dst.u_prev.clone_from(&src.u_prev);
     dst.u_nnz = src.u_nnz;
     dst.update_count = src.update_count;
 
@@ -630,7 +626,7 @@ fn restore_adaptive_from(
     }
     dst.u_moved_mark.clone_from(&src.u_moved_mark);
     dst.u_moved_stamp = src.u_moved_stamp;
-    dst.u_num_moved = src.u_num_moved;
+    dst.u_moved_order.clone_from(&src.u_moved_order);
 }
 
 #[cfg(test)]
