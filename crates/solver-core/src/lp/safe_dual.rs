@@ -256,11 +256,70 @@ pub(crate) fn compute_safe_dual_bound(
     b.is_finite().then_some(b)
 }
 
-/// Shifts `B^T dy` slightly toward interior dual feasibility on basic columns with a one-sided
-/// infinite bound (`ub = +inf` or `lb = -inf`) so tiny BTRAN rounding residuals (`-1e-16`) do not
-/// force `compute_unscaled_rc_and_safe_dual` to return `None`. Every candidate dual vector is
-/// still certified strictly by `compute_unscaled_rc_and_safe_dual`.
-pub(crate) fn try_shifted_safe_dual(
+fn try_radial_safe_dual(
+    input: &SafeDualInput<'_>,
+    base_duals: &[f64],
+    base_rc: &[f64],
+) -> Option<f64> {
+    const MAX_ALPHA: f64 = 1e-3;
+    let mut req = 0.0_f64;
+    let mut max_alpha = MAX_ALPHA;
+    for j in 0..input.obj.len() {
+        let lb = input.col_lb[j];
+        let ub = input.col_ub[j];
+        let rc = base_rc[j];
+        let obj = input.obj[j];
+        if !rc.is_finite() || !obj.is_finite() {
+            return None;
+        }
+        if term_bound_down(rc, lb, ub).is_none() {
+            let need = if lb.is_finite() && !ub.is_finite() && rc < 0.0 && obj > 0.0 {
+                (-rc) / obj
+            } else if !lb.is_finite() && ub.is_finite() && rc > 0.0 && obj < 0.0 {
+                rc / (-obj)
+            } else {
+                return None;
+            };
+            if !need.is_finite() {
+                return None;
+            }
+            req = req.max(need);
+        } else if lb.is_finite() && !ub.is_finite() && obj < 0.0 {
+            max_alpha = max_alpha.min(rc / (rc - obj));
+        } else if !lb.is_finite() && ub.is_finite() && obj > 0.0 {
+            max_alpha = max_alpha.min((-rc) / (obj - rc));
+        } else if !lb.is_finite() && !ub.is_finite() && obj != 0.0 {
+            return None;
+        }
+    }
+    if req > max_alpha || max_alpha <= 0.0 {
+        return None;
+    }
+
+    let candidates = if req > 0.0 {
+        let base = req.max(1e-12);
+        [base * 2.0, base * 8.0]
+    } else {
+        [1e-12, 1e-9]
+    };
+    let mut shifted_duals = vec![0.0_f64; base_duals.len()];
+    for alpha in candidates {
+        if alpha > max_alpha {
+            continue;
+        }
+        let scale = 1.0 - alpha;
+        for i in 0..base_duals.len() {
+            shifted_duals[i] =
+                clamp_row_dual(scale * base_duals[i], input.row_lhs[i], input.row_rhs[i]);
+        }
+        if let (_, Some(b)) = compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+pub(crate) fn try_recover_safe_dual(
     input: &SafeDualInput<'_>,
     base_duals: &[f64],
     base_rc: &[f64],
@@ -271,61 +330,62 @@ pub(crate) fn try_shifted_safe_dual(
     let m = base_duals.len();
     let n = input.obj.len();
     let (col_scale, row_scale) = scales;
-    if m == 0
-        || !basic_vars
-            .iter()
-            .any(|&v| v < n && (input.col_lb[v].is_finite() ^ input.col_ub[v].is_finite()))
-    {
+    if m == 0 {
         return None;
     }
 
-    let mut dy = vec![0.0_f64; m];
-    let mut shifted_duals = vec![0.0_f64; m];
-    for eps in [1e-10_f64, 1e-7_f64] {
-        dy.fill(0.0);
-        let mut any_rhs = false;
-        for (p, &v) in basic_vars.iter().enumerate() {
-            if v >= n {
-                continue;
-            }
-            let scale_mag = eps * (1.0 + input.obj[v].abs());
-            let max_shift = 1e-4 * (1.0 + input.obj[v].abs());
-            if input.col_lb[v].is_finite()
-                && !input.col_ub[v].is_finite()
-                && base_rc[v] <= scale_mag
-            {
-                let shift = scale_mag.max((-base_rc[v]).max(0.0) * 4.0);
-                if shift <= max_shift {
-                    dy[p] = -shift * col_scale[v];
-                    any_rhs = true;
+    if basic_vars
+        .iter()
+        .any(|&v| v < n && (input.col_lb[v].is_finite() ^ input.col_ub[v].is_finite()))
+    {
+        let mut dy = vec![0.0_f64; m];
+        let mut shifted_duals = vec![0.0_f64; m];
+        for eps in [1e-10_f64, 1e-7_f64] {
+            dy.fill(0.0);
+            let mut any_rhs = false;
+            for (p, &v) in basic_vars.iter().enumerate() {
+                if v >= n {
+                    continue;
                 }
-            } else if !input.col_lb[v].is_finite()
-                && input.col_ub[v].is_finite()
-                && base_rc[v] >= -scale_mag
-            {
-                let shift = scale_mag.max(base_rc[v].max(0.0) * 4.0);
-                if shift <= max_shift {
-                    dy[p] = shift * col_scale[v];
-                    any_rhs = true;
+                let scale_mag = eps * (1.0 + input.obj[v].abs());
+                let max_shift = 1e-4 * (1.0 + input.obj[v].abs());
+                if input.col_lb[v].is_finite()
+                    && !input.col_ub[v].is_finite()
+                    && base_rc[v] <= scale_mag
+                {
+                    let shift = scale_mag.max((-base_rc[v]).max(0.0) * 4.0);
+                    if shift <= max_shift {
+                        dy[p] = -shift * col_scale[v];
+                        any_rhs = true;
+                    }
+                } else if !input.col_lb[v].is_finite()
+                    && input.col_ub[v].is_finite()
+                    && base_rc[v] >= -scale_mag
+                {
+                    let shift = scale_mag.max(base_rc[v].max(0.0) * 4.0);
+                    if shift <= max_shift {
+                        dy[p] = shift * col_scale[v];
+                        any_rhs = true;
+                    }
                 }
             }
-        }
-        if !any_rhs {
-            return None;
-        }
-        btran_dense(&mut dy);
-        for i in 0..m {
-            shifted_duals[i] = clamp_row_dual(
-                base_duals[i] + dy[i] * row_scale[i],
-                input.row_lhs[i],
-                input.row_rhs[i],
-            );
-        }
-        if let (_, Some(b)) = compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true) {
-            return Some(b);
+            if !any_rhs {
+                break;
+            }
+            btran_dense(&mut dy);
+            for i in 0..m {
+                shifted_duals[i] = clamp_row_dual(
+                    base_duals[i] + dy[i] * row_scale[i],
+                    input.row_lhs[i],
+                    input.row_rhs[i],
+                );
+            }
+            if let (_, Some(b)) = compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true) {
+                return Some(b);
+            }
         }
     }
-    None
+    try_radial_safe_dual(input, base_duals, base_rc)
 }
 
 #[cfg(test)]
@@ -402,6 +462,114 @@ mod tests {
             assert!(
                 bound <= -0.1 + 1e-9,
                 "bound {bound} must not exceed true optimum -0.1"
+            );
+        }
+    }
+
+    #[test]
+    fn radial_fallback_recovers_nonbasic_one_sided_tiny_negative_rc() {
+        let input = SafeDualInput {
+            min_obj_offset: 0.0,
+            obj: &[2.0, 2.0],
+            col_lb: &[0.0, 0.0],
+            col_ub: &[10.0, f64::INFINITY],
+            row_lhs: &[1.0],
+            row_rhs: &[f64::INFINITY],
+            col_starts: &[0, 1, 2],
+            col_rows: &[0, 0],
+            col_vals: &[1.0, 1.0],
+        };
+        let base_duals = [2.0 + 1.4e-6];
+        let (base_rc, direct) = compute_unscaled_rc_and_safe_dual(&input, &base_duals, true);
+        assert!(base_rc[1] < -1e-6);
+        assert!(direct.is_none());
+
+        let mut btran_called = false;
+        let recovered = try_recover_safe_dual(
+            &input,
+            &base_duals,
+            &base_rc,
+            &[0],
+            (&[1.0, 1.0], &[1.0]),
+            |_| btran_called = true,
+        );
+        assert!(!btran_called);
+        assert!(recovered.is_some());
+        if let Some(bound) = recovered {
+            assert!(
+                bound <= 2.0 && bound > 1.999,
+                "expected certified bound near 2.0 and <= 2.0, got {bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn radial_fallback_recovers_degenerate_ge_row_where_btran_clamps_to_zero() {
+        let input = SafeDualInput {
+            min_obj_offset: 0.0,
+            obj: &[2.0, 2.0],
+            col_lb: &[0.0, 0.0],
+            col_ub: &[f64::INFINITY, 1.0],
+            row_lhs: &[200.0, 1.0],
+            row_rhs: &[f64::INFINITY, f64::INFINITY],
+            col_starts: &[0, 2, 3],
+            col_rows: &[0, 1, 0],
+            col_vals: &[200.0, 1.0, 200.0],
+        };
+        let base_duals = [0.01_f64, 0.0];
+        let (base_rc, direct) = compute_unscaled_rc_and_safe_dual(&input, &base_duals, true);
+        assert!(direct.is_none());
+
+        let recovered = try_recover_safe_dual(
+            &input,
+            &base_duals,
+            &base_rc,
+            &[1, 0],
+            (&[1.0, 1.0], &[1.0, 1.0]),
+            |dy| {
+                let z0 = dy[0] / 200.0;
+                let z1 = dy[1] - 200.0 * z0;
+                dy[0] = z0;
+                dy[1] = z1;
+            },
+        );
+        assert!(recovered.is_some());
+        if let Some(bound) = recovered {
+            assert!(
+                bound <= 2.0 && bound > 1.999,
+                "expected certified bound near 2.0 and <= 2.0, got {bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn radial_fallback_rejects_unbounded_col_with_nonpositive_obj_and_negative_rc() {
+        for (obj, dual) in [(-1.0_f64, 0.0_f64), (0.0_f64, 1e-6_f64)] {
+            let input = SafeDualInput {
+                min_obj_offset: 0.0,
+                obj: &[obj],
+                col_lb: &[0.0],
+                col_ub: &[f64::INFINITY],
+                row_lhs: &[1.0],
+                row_rhs: &[f64::INFINITY],
+                col_starts: &[0, 1],
+                col_rows: &[0],
+                col_vals: &[1.0],
+            };
+            let base_duals = [dual];
+            let (base_rc, direct) = compute_unscaled_rc_and_safe_dual(&input, &base_duals, true);
+            assert!(base_rc[0] < 0.0);
+            assert!(direct.is_none());
+            assert!(
+                try_recover_safe_dual(
+                    &input,
+                    &base_duals,
+                    &base_rc,
+                    &[1],
+                    (&[1.0], &[1.0]),
+                    |_| {}
+                )
+                .is_none()
             );
         }
     }
