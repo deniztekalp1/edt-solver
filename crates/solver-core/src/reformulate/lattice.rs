@@ -9,7 +9,7 @@ use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::SearchOutput;
 use crate::search::heuristics::verify_original_solution;
 use crate::solve::Solution;
-use crate::stats::{SolveStatus, TraceEvent};
+use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::types::VerifiedOutcome;
 
 const GAP_ABS_TOL: f64 = 1e-6;
@@ -228,6 +228,21 @@ impl ScaledSearchModels {
             }
         }
     }
+
+    pub(crate) fn unscale_telemetry(&self, telemetry: &mut SubsystemTelemetry) {
+        if let Some(v) = &mut telemetry.root_lp_bound {
+            *v = self.unscale_val(*v);
+        }
+        if let Some(v) = &mut telemetry.search.root_bound_before_cuts {
+            *v = self.unscale_val(*v);
+        }
+        if let Some(v) = &mut telemetry.search.root_bound_after_cuts {
+            *v = self.unscale_val(*v);
+        }
+        for cut in telemetry.cuts_by_family.values_mut() {
+            cut.bound_gain *= self.step;
+        }
+    }
 }
 
 /// Finalizes a `SearchOutput` into a `VerifiedOutcome`, unscaling any active objective lattice
@@ -243,6 +258,7 @@ pub(crate) fn finalize_search_outcome(
 ) -> VerifiedOutcome {
     if let Some(sc) = scaled {
         sc.unscale_trace(&mut out.trace);
+        sc.unscale_telemetry(&mut out.telemetry);
     }
 
     let solution = out.solution.take().and_then(|values| {

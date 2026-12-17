@@ -194,7 +194,6 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         Some(&mut hook),
     );
 
-    let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
     let outcome = finalize_search_outcome(
         ctx.problem,
         &ctx.pre.reduced,
@@ -204,6 +203,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         ctx.config.debug_solution.as_ref(),
         enable_lattice,
     );
+    let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
     let outcome = apply_gpu_post_search(
         ctx.problem,
         outcome,
@@ -370,5 +370,167 @@ mod tests {
             !out.stats.telemetry.presolve_passes.is_empty(),
             "presolve_passes telemetry should be populated"
         );
+    }
+
+    fn coupled_knapsack_problem(
+        name: &str,
+        sense: ObjSense,
+        obj_scale: f64,
+        obj_offset: f64,
+    ) -> MipProblem {
+        let base_profits = [
+            13.0, 11.0, 9.0, 8.0, 7.0, 6.0, 12.0, 10.0, 8.0, 7.0, 5.0, 4.0,
+        ];
+        let sign = match sense {
+            ObjSense::Minimize => -1.0,
+            ObjSense::Maximize => 1.0,
+        };
+        let vars: Vec<Variable> = base_profits
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: sign * p * obj_scale,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "k1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![0, 1, 2, 3, 4, 5].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 4.0, 3.0],
+            },
+            ConstraintRow {
+                name: "k2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![6, 7, 8, 9, 10, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 3.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![0, 2, 4, 6, 8, 10].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![1, 3, 5, 7, 9, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+        ];
+        MipProblem::new(
+            name.to_string(),
+            "obj".to_string(),
+            sense,
+            obj_offset,
+            vars,
+            rows,
+        )
+    }
+
+    fn assert_root_telemetry_matches_unscaled(sense: ObjSense, obj_scale: f64, obj_offset: f64) {
+        let prob = coupled_knapsack_problem("lattice_tel", sense, obj_scale, obj_offset);
+        let cfg_scaled = SolveConfig {
+            time_limit_s: 10.0,
+            threads: 1,
+            seed: 42,
+            ..SolveConfig::default()
+        };
+        let mut no_lattice_toggles = SolverToggles::default();
+        no_lattice_toggles.disable(Component::Lattice);
+        let cfg_unscaled = SolveConfig {
+            toggles: no_lattice_toggles,
+            ..cfg_scaled.clone()
+        };
+
+        let out_scaled = solve_mip(&prob, &cfg_scaled);
+        let out_unscaled = solve_mip(&prob, &cfg_unscaled);
+
+        assert_eq!(out_scaled.stats.status, SolveStatus::Optimal);
+        assert_eq!(out_unscaled.stats.status, SolveStatus::Optimal);
+        assert!(out_scaled.stats.dual_bound.is_some());
+        assert!(out_unscaled.stats.dual_bound.is_some());
+        let dual = out_scaled.stats.dual_bound.unwrap_or(f64::NAN);
+        let ref_dual = out_unscaled.stats.dual_bound.unwrap_or(f64::NAN);
+        assert!(
+            (dual - ref_dual).abs() < 1e-5,
+            "dual mismatch: scaled={dual} unscaled={ref_dual}"
+        );
+
+        let tel = &out_scaled.stats.telemetry;
+        let ref_tel = &out_unscaled.stats.telemetry;
+
+        assert!(tel.root_lp_bound.is_some());
+        assert!(ref_tel.root_lp_bound.is_some());
+        let rlp = tel.root_lp_bound.unwrap_or(f64::NAN);
+        let ref_rlp = ref_tel.root_lp_bound.unwrap_or(f64::NAN);
+        assert!(
+            (rlp - ref_rlp).abs() < 1e-4,
+            "root_lp_bound not unscaled: got {rlp}, expected {ref_rlp}"
+        );
+
+        assert!(tel.search.root_bound_before_cuts.is_some());
+        let before = tel.search.root_bound_before_cuts.unwrap_or(f64::NAN);
+        assert!(
+            (before - ref_rlp).abs() < 1e-4,
+            "root_bound_before_cuts not unscaled: got {before}, expected {ref_rlp}"
+        );
+
+        assert!(tel.search.root_bound_after_cuts.is_some());
+        assert!(ref_tel.search.root_bound_after_cuts.is_some());
+        let after = tel.search.root_bound_after_cuts.unwrap_or(f64::NAN);
+        let ref_after = ref_tel.search.root_bound_after_cuts.unwrap_or(f64::NAN);
+        match sense {
+            ObjSense::Minimize => {
+                assert!(
+                    after >= before - 1e-4 && after <= dual + 1e-4,
+                    "minimize root_bound_after_cuts out of [before={before}, dual={dual}]: got {after}"
+                );
+            }
+            ObjSense::Maximize => {
+                assert!(
+                    after <= before + 1e-4 && after >= dual - 1e-4,
+                    "maximize root_bound_after_cuts out of [dual={dual}, before={before}]: got {after}"
+                );
+            }
+        }
+        assert!(
+            (after - ref_after).abs() < 1e-2 * obj_scale.max(1.0),
+            "root_bound_after_cuts far from unscaled reference: got {after}, ref {ref_after}"
+        );
+
+        let cut_gain: f64 = tel.cuts_by_family.values().map(|c| c.bound_gain).sum();
+        let observed_root_gain = match sense {
+            ObjSense::Minimize => (after - before).max(0.0),
+            ObjSense::Maximize => (before - after).max(0.0),
+        };
+        if observed_root_gain > 1e-3 * obj_scale {
+            assert!(
+                cut_gain >= 0.5 * observed_root_gain,
+                "cuts_by_family bound_gain not unscaled: cut_gain={cut_gain}, observed_root_gain={observed_root_gain}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_telemetry_bounds_unscaled_under_lattice_minimize() {
+        assert_root_telemetry_matches_unscaled(ObjSense::Minimize, 200.0, 17.5);
+    }
+
+    #[test]
+    fn root_telemetry_bounds_unscaled_under_lattice_maximize() {
+        assert_root_telemetry_matches_unscaled(ObjSense::Maximize, 50.0, 37.25);
     }
 }
