@@ -115,6 +115,7 @@ class RunResult:
     time_to_first_feasible_s: float | None = None
     lp_refactorizations: int | None = None
     strong_branch_time_s: float | None = None
+    work_units: int | None = None
 
 
 CSV_FIELDNAMES: list[str] = [
@@ -151,6 +152,7 @@ CSV_FIELDNAMES: list[str] = [
     "time_to_first_feasible_s",
     "lp_refactorizations",
     "strong_branch_time_s",
+    "work_units",
 ]
 
 
@@ -1791,6 +1793,7 @@ def csv_row_to_result(row: dict[str, str]) -> RunResult:
         time_to_first_feasible_s=_parse_opt_float(row.get("time_to_first_feasible_s")),
         lp_refactorizations=_parse_opt_int(row.get("lp_refactorizations")),
         strong_branch_time_s=_parse_opt_float(row.get("strong_branch_time_s")),
+        work_units=_parse_opt_int(row.get("work_units")),
     )
 
 
@@ -1835,6 +1838,8 @@ RESUME_GUARD_FIELDS = (
     "deterministic",
     "node_limit",
     "lp_iteration_limit",
+    "work_limit",
+    "orders",
 )
 
 
@@ -1888,6 +1893,7 @@ def build_run_metadata(
     jobs: int,
     node_limit: int | None = None,
     lp_iteration_limit: int | None = None,
+    work_limit: int | None = None,
     disable: str | list[str] | tuple[str, ...] | None = None,
     deterministic: bool = False,
     baseline: str | None = None,
@@ -1903,6 +1909,7 @@ def build_run_metadata(
         "jobs": jobs,
         "node_limit": node_limit,
         "lp_iteration_limit": lp_iteration_limit,
+        "work_limit": work_limit,
         "disable": normalize_disable(disable),
         "deterministic": bool(deterministic),
         "baseline": baseline,
@@ -1949,6 +1956,11 @@ def check_resume_provenance(csv_path: Path, expected_meta: dict) -> list[str]:
         elif field == "time_limit_s" and isinstance(old_val, (int, float)) and isinstance(new_val, (int, float)):
             if not math.isclose(float(old_val), float(new_val), rel_tol=1e-9, abs_tol=1e-9):
                 mismatches.append(f"{field}: existing={old_val!r} != current={new_val!r}")
+        elif field == "orders":
+            old_ord = [0] if old_val is None else list(old_val)
+            new_ord = [0] if new_val is None else list(new_val)
+            if old_ord != new_ord:
+                mismatches.append(f"{field}: existing={old_ord!r} != current={new_ord!r}")
         elif old_val != new_val:
             mismatches.append(f"{field}: existing={old_val!r} != current={new_val!r}")
     return mismatches
