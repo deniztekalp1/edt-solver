@@ -21,8 +21,13 @@ use crate::types::ExactLpDual;
 
 use rins_relax::CompactSubMip;
 
-const RINS_MAX_ORIG_VARS: usize = 80_000;
-const RINS_MAX_ORIG_NNZ: usize = 300_000;
+/// Bound construction separately from the residual neighborhood sent to the solver.
+/// Charge each variable and matrix entry once per structural pass.
+const MAX_COMPACT_NNZ: usize = 300_000;
+
+fn can_scan_neighborhood(problem: &MipProblem) -> bool {
+    problem.num_vars().saturating_add(problem.num_nnz()) <= 2 * MAX_COMPACT_NNZ
+}
 
 /// Relative primal-dual gap in `[0, +inf)`.
 #[inline]
@@ -340,7 +345,7 @@ pub(super) fn try_rens_submip(
         return None;
     }
     let n = req.reduced.num_vars();
-    if n > RINS_MAX_ORIG_VARS || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
+    if !can_scan_neighborhood(req.reduced) {
         return None;
     }
     let (mut sub_lb, mut sub_ub, mut fixed_cnt, mut int_cnt) =
@@ -395,7 +400,7 @@ pub(super) fn try_rins_submip(
         return None;
     }
     let n = req.reduced.num_vars();
-    if n > RINS_MAX_ORIG_VARS || req.reduced.num_nnz() > RINS_MAX_ORIG_NNZ {
+    if !can_scan_neighborhood(req.reduced) {
         return None;
     }
     let (mut sub_lb, mut sub_ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
@@ -643,9 +648,22 @@ mod tests {
 
     #[test]
     fn compact_submip_propagates_fixed_vub_continuous_vars_below_caps() {
-        let prob = make_vub_compact_mip();
-        let lb = vec![0.0; 88];
+        check_vub_neighborhood(&make_vub_compact_mip());
+    }
+
+    #[test]
+    fn large_parent_with_small_residual_neighborhood() {
+        let mut prob = make_vub_compact_mip();
+        let mut fixed = prob.vars[8].clone();
+        fixed.ub = 0.0;
+        prob.vars.resize(80_001, fixed);
+        check_vub_neighborhood(&prob);
+    }
+
+    fn check_vub_neighborhood(prob: &MipProblem) {
+        let lb = vec![0.0; prob.num_vars()];
         let mut ub = vec![10.0; 88];
+        ub.resize(prob.num_vars(), 0.0);
         for u in ub.iter_mut().take(8) {
             *u = 1.0;
         }
@@ -653,7 +671,7 @@ mod tests {
         for u in ub.iter_mut().take(6) {
             *u = 0.0;
         }
-        let compact = rins_relax::build_compact_rins_submip(&prob, &lb, &ub, 25, 25);
+        let compact = rins_relax::build_compact_rins_submip(prob, &lb, &ub, 25, 25);
         assert!(
             compact.is_some(),
             "bound propagation must collapse 88 vars x 81 rows to <= 22 vars x 21 rows"
@@ -673,14 +691,14 @@ mod tests {
         for u in ub.iter_mut().take(6) {
             *u = 1.0;
         }
-        let mut lp_primal = vec![0.0; 88];
+        let mut lp_primal = vec![0.0; prob.num_vars()];
         lp_primal[6] = 0.5;
         lp_primal[7] = 0.5;
         lp_primal[8 + 60] = 5.0;
         let toggles = SolverToggles::default();
         let req = SubMipReq {
-            orig_problem: &prob,
-            reduced: &prob,
+            orig_problem: prob,
+            reduced: prob,
             map: &map,
             cur_lb: &lb,
             cur_ub: &ub,
@@ -697,7 +715,7 @@ mod tests {
         assert!(res.is_some(), "compact RENS must solve VUB sub-MIP");
         assert!(iters <= 1_000);
         if let Some((obj, sol)) = res {
-            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert_eq!(verify_original_solution(prob, &sol), Some(obj));
         }
     }
 }

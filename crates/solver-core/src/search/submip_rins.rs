@@ -465,6 +465,7 @@ fn build_compact_rows(
     max_active_rows: usize,
 ) -> Option<Vec<ConstraintRow>> {
     let mut rows = Vec::new();
+    let mut remaining = super::MAX_COMPACT_NNZ;
     for row in &reduced.rows {
         let mut fixed_act = 0.0_f64;
         let (mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64);
@@ -521,6 +522,7 @@ fn build_compact_rows(
         if rows.len() >= max_active_rows {
             return None;
         }
+        remaining = remaining.checked_sub(cols.len())?;
         rows.push(ConstraintRow {
             name: row.name.clone(),
             sense: row.sense,
