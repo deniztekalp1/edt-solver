@@ -13,7 +13,6 @@ use crate::search::{ABS_GAP_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CN
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 /// Problem views handed to [`crate::search::run_branch_and_bound`].
@@ -305,17 +304,6 @@ pub(super) fn make_branch_children(
     };
     *next_node_id += 1;
     (left, right)
-}
-
-pub(super) fn push_children(
-    meta: &BranchParentMeta<'_>,
-    base_changes: &[BoundChange],
-    next_node_id: &mut u64,
-    open_nodes: &mut BinaryHeap<SearchNode>,
-) {
-    let (left, right) = make_branch_children(meta, base_changes.to_vec(), next_node_id);
-    open_nodes.push(left);
-    open_nodes.push(right);
 }
 
 pub(super) fn compute_var_locks(lp: &LpProblem) -> (Vec<u32>, Vec<u32>) {

@@ -27,6 +27,7 @@ mod local_mip_model;
 mod local_mip_moves;
 mod node;
 mod parallel;
+mod parallel_pool;
 pub mod polish;
 mod restart;
 mod root;
@@ -60,6 +61,7 @@ use crate::search::fbbt::FbbtWork;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
+use crate::search::parallel_pool::ParallelTreePool;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
 };
@@ -69,7 +71,6 @@ use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     IncumbentTracker, Pseudocosts, SearchNode, gap_closed, is_objective_integral, to_min_obj,
 };
-use crate::search::worker::ParallelWorker;
 use crate::stats::{SolveStatus, TraceEvent};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -113,8 +114,6 @@ struct TreeState {
     root_ub: Vec<f64>,
     node_lb: Vec<f64>,
     node_ub: Vec<f64>,
-    sb_lb: Vec<f64>,
-    sb_ub: Vec<f64>,
     sb_scratch: SbScratch,
     fbbt: FbbtWork,
     symmetry: SymmetryData,
@@ -135,7 +134,10 @@ struct TreeState {
     inc: IncumbentTracker,
     metrics: SearchMetrics,
     trace: Vec<TraceEvent>,
-    par_workers: Vec<ParallelWorker>,
+    par_pool: Option<ParallelTreePool>,
+    carried_plunge: Vec<Option<SearchNode>>,
+    carry_steps: Vec<u32>,
+    slot_watches: Vec<WatchState>,
     active_plunge: Option<SearchNode>,
     plunge_steps: u32,
     incomplete: bool,
@@ -158,19 +160,10 @@ impl TreeState {
                 conflicts.add_clause(vec![(c0 as u32, v0), (c1 as u32, v1)]);
             }
         }
-        let par_workers = if num_workers > 1 {
-            (0..num_workers)
-                .map(|_| ParallelWorker {
-                    lp_solver: ready.lp_solver.clone(),
-                    fbbt: FbbtWork::new(ready.lp.num_rows),
-                    watches: WatchState::new(n),
-                    node_lb: root_lb.clone(),
-                    node_ub: root_ub.clone(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
+        let carried_plunge = vec![None; num_slots];
+        let carry_steps = vec![0u32; num_slots];
+        let slot_watches = (0..num_slots).map(|_| WatchState::new(n)).collect();
         let root_basis = Arc::new(ready.root_sol.basis);
         let root_primal = ready.root_sol.primal;
         let root_obj = ready.root_sol.obj_value;
@@ -196,8 +189,6 @@ impl TreeState {
             has_continuous: ready.has_continuous,
             node_lb: root_lb.clone(),
             node_ub: root_ub.clone(),
-            sb_lb: root_lb.clone(),
-            sb_ub: root_ub.clone(),
             sb_scratch,
             root_lb,
             root_ub,
@@ -220,7 +211,10 @@ impl TreeState {
             inc: ready.inc,
             metrics: ready.metrics,
             trace: ready.trace,
-            par_workers,
+            par_pool: None,
+            carried_plunge,
+            carry_steps,
+            slot_watches,
             active_plunge: None,
             plunge_steps: 0,
             incomplete: false,
@@ -339,8 +333,20 @@ impl TreeState {
     }
 
     #[inline]
+    pub(super) fn carried_plunge_count(&self) -> usize {
+        self.carried_plunge.iter().filter(|s| s.is_some()).count()
+    }
+
+    #[inline]
+    pub(super) fn total_open_nodes(&self) -> usize {
+        self.open_nodes.len()
+            + usize::from(self.active_plunge.is_some())
+            + self.carried_plunge_count()
+    }
+
+    #[inline]
     pub(super) fn record_open_nodes(&mut self) {
-        let open = self.open_nodes.len() + usize::from(self.active_plunge.is_some());
+        let open = self.total_open_nodes();
         if open > self.metrics.telemetry.search.peak_open_nodes {
             self.metrics.telemetry.search.peak_open_nodes = open;
         }
@@ -404,6 +410,9 @@ impl TreeState {
         if let Some(ref p_node) = self.active_plunge {
             min_db = min_db.min(p_node.dual_bound);
         }
+        for c_node in self.carried_plunge.iter().flatten() {
+            min_db = min_db.min(c_node.dual_bound);
+        }
         if let Some(top) = self.open_nodes.peek() {
             min_db = min_db.min(top.dual_bound);
         }
@@ -420,24 +429,21 @@ impl TreeState {
     }
 
     fn finish(mut self) -> SearchOutput {
+        self.par_pool = None;
         self.fathom_unresolved_nodes();
+        self.fathom_carried_plunge();
         self.metrics.telemetry.search.unresolved_nodes_remaining = self.unresolved_nodes.len();
         self.metrics
             .telemetry
             .lp
             .merge(&self.lp_solver.take_telemetry());
-        for w in &mut self.par_workers {
-            self.metrics
-                .telemetry
-                .lp
-                .merge(&w.lp_solver.take_telemetry());
-        }
         self.lp.col_lb = std::mem::take(&mut self.root_lb);
         self.lp.col_ub = std::mem::take(&mut self.root_ub);
 
         if !self.incomplete
             && !self.worker_failed
             && self.active_plunge.is_none()
+            && self.carried_plunge_count() == 0
             && self.open_nodes.is_empty()
             && self.unresolved_nodes.is_empty()
         {
@@ -549,14 +555,17 @@ pub fn run_branch_and_bound(
             RestartExec::Restarted => continue,
             RestartExec::NoRestart => {}
         }
-        if env.num_workers > 1
-            && st.nodes_processed >= 32
-            && st.open_nodes.len() + usize::from(st.active_plunge.is_some()) >= 2
-        {
+        if env.num_workers > 1 && st.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
             match run_parallel_batch_step(&env, &mut st) {
                 LoopControl::Break => break,
                 LoopControl::Continue => continue,
                 LoopControl::FallthroughToSerial => {}
+            }
+        }
+        for (slot, carry) in st.carried_plunge.iter_mut().enumerate() {
+            if let Some(node) = carry.take() {
+                st.open_nodes.push(node);
+                st.carry_steps[slot] = 0;
             }
         }
         if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {

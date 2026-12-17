@@ -14,26 +14,23 @@ mod flow_cover;
 mod gmi;
 mod implied_bound;
 mod manage;
+mod parallel_sep;
 mod pool;
 mod zero_half;
 
-use crate::budget::{Budget, Timer};
-use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
-use crate::cuts::cmir::separate_cmir_cuts;
-use crate::cuts::cover::separate_knapsack_cover_cuts;
-use crate::cuts::flow_cover::separate_flow_cover_cuts;
-use crate::cuts::gmi::separate_gmi_cuts;
-use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
+use crate::budget::Budget;
+use crate::cuts::clique::CliqueGraph;
+use crate::cuts::implied_bound::ImpliedBoundTable;
 use crate::cuts::manage::{
-    CutLoopState, MAX_CUT_INACTIVE_AGE, RoundDecision, RoundOutcome, clique_cap_reached,
-    effective_cut_limits, extended_max_rounds, max_primal_diff, prepare_round_capacity,
-    purge_aged_cuts, revert_appended_rows, update_cut_ages,
+    CutLoopState, MAX_CUT_INACTIVE_AGE, RoundDecision, RoundOutcome, effective_cut_limits,
+    extended_max_rounds, max_primal_diff, prepare_round_capacity, purge_aged_cuts,
+    revert_appended_rows, update_cut_ages,
 };
+use crate::cuts::parallel_sep::separate_cut_pool_dispatch;
 use crate::cuts::pool::{
-    CutContext, compute_cut_score, detect_integer_slack_rows, detect_vubs, eval_min_obj,
+    compute_cut_score, detect_integer_slack_rows, detect_vubs, eval_min_obj,
     select_fair_orthogonal_cuts,
 };
-use crate::cuts::zero_half::separate_zero_half_cuts;
 use crate::index::ColIdx;
 use crate::lp::{Basis, LpConfig, LpProblem, LpStatus, solve_lp_with_basis};
 use crate::paranoia::DebugSolution;
@@ -71,6 +68,7 @@ pub struct CutConfig {
     pub max_active_cuts: usize,
     pub time_budget_s: f64,
     pub seed: u64,
+    pub threads: usize,
     pub budget: Budget,
     pub toggles: SolverToggles,
 }
@@ -83,6 +81,7 @@ impl Default for CutConfig {
             max_active_cuts: 300,
             time_budget_s: 1.5,
             seed: 42,
+            threads: 1,
             budget: Budget::wall_clock(1.5),
             toggles: SolverToggles::default(),
         }
@@ -382,95 +381,7 @@ fn separate_cut_pool(
     round_budget: &Budget,
     telemetry: &mut SubsystemTelemetry,
 ) -> Vec<Cut> {
-    let ctx = CutContext {
-        lp,
-        primal: cur_primal,
-        is_int: &pre.is_int,
-        is_bin: &pre.is_bin,
-        row_is_int_slack: &pre.row_is_int_slack,
-        vubs: &pre.vubs,
-        orig_num_rows: pre.orig_num_rows,
-        max_cut_nnz: pre.max_cut_nnz,
-    };
-    let mut pool = Vec::new();
-    let toggles = &env.cut_cfg.toggles;
-
-    let mut run_family = |pool: &mut Vec<Cut>,
-                          enabled: bool,
-                          fam: &'static str,
-                          label: &'static str,
-                          sep: &mut dyn FnMut(&mut Vec<Cut>)| {
-        if !enabled {
-            return;
-        }
-        let t = Timer::start();
-        let mark = pool.len();
-        sep(pool);
-        for c in &mut pool[mark..] {
-            c.family = fam;
-        }
-        verify_cuts_paranoia(env, &pool[mark..], label);
-        let generated = pool.len() - mark;
-        crate::work::add(
-            (lp.num_rows + lp.num_cols + lp.row_vals.len() / 4 + generated * 16).max(1) as u64,
-        );
-        telemetry.record_cut_generated(fam, generated as u64, t.elapsed_s());
-    };
-
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::Cmir),
-        Component::Cmir.as_str(),
-        "root_cut_cmir",
-        &mut |p| separate_cmir_cuts(&ctx, p),
-    );
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::FlowCover),
-        Component::FlowCover.as_str(),
-        "root_cut_flow_cover",
-        &mut |p| separate_flow_cover_cuts(&ctx, p),
-    );
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::KnapsackCover),
-        Component::KnapsackCover.as_str(),
-        "root_cut_knapsack_cover",
-        &mut |p| separate_knapsack_cover_cuts(&ctx, p),
-    );
-    let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::CliqueCuts)
-            && !clique_cap_reached(pre.orig_num_rows, active_cuts),
-        "clique",
-        "root_cut_clique",
-        &mut |p| separate_clique_cuts(&ctx, &pre.clique_graph, p),
-    );
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::ImpliedBoundCuts),
-        "implied_bound",
-        "root_cut_implied_bound",
-        &mut |p| separate_implied_bound_cuts(&ctx, &pre.implied_bounds, p),
-    );
-    run_family(
-        &mut pool,
-        toggles.is_enabled(Component::ZeroHalf),
-        Component::ZeroHalf.as_str(),
-        "root_cut_zero_half",
-        &mut |p| separate_zero_half_cuts(&ctx, p),
-    );
-    if round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85 {
-        run_family(
-            &mut pool,
-            toggles.is_enabled(Component::Gmi),
-            Component::Gmi.as_str(),
-            "root_cut_gmi",
-            &mut |p| separate_gmi_cuts(&ctx, basis, p),
-        );
-    }
-    pool
+    separate_cut_pool_dispatch(env, pre, lp, basis, cur_primal, round_budget, telemetry)
 }
 
 fn separate_and_apply_round(
@@ -549,8 +460,14 @@ fn separate_and_apply_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuts::cmir::{AggPrecomp, find_next_aggregation_row};
-    use crate::cuts::pool::DenseAcc;
+    use crate::cuts::clique::separate_clique_cuts;
+    use crate::cuts::cmir::{AggPrecomp, find_next_aggregation_row, separate_cmir_cuts};
+    use crate::cuts::cover::separate_knapsack_cover_cuts;
+    use crate::cuts::flow_cover::separate_flow_cover_cuts;
+    use crate::cuts::implied_bound::separate_implied_bound_cuts;
+    use crate::cuts::manage::clique_cap_reached;
+    use crate::cuts::pool::{CutContext, DenseAcc};
+    use crate::cuts::zero_half::separate_zero_half_cuts;
     use crate::lp::solve_lp;
     use crate::presolve::presolve_mip;
     use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};

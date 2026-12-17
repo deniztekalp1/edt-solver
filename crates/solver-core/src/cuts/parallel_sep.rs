@@ -1,0 +1,489 @@
+use crate::budget::{Budget, Timer};
+use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
+use crate::cuts::cmir::separate_cmir_cuts;
+use crate::cuts::cover::separate_knapsack_cover_cuts;
+use crate::cuts::flow_cover::separate_flow_cover_cuts;
+use crate::cuts::gmi::separate_gmi_cuts;
+use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
+use crate::cuts::manage::clique_cap_reached;
+use crate::cuts::pool::CutContext;
+use crate::cuts::zero_half::separate_zero_half_cuts;
+use crate::cuts::{Cut, CutEnv, RootCutPrecomp, verify_cuts_paranoia};
+use crate::lp::{Basis, LpProblem};
+use crate::stats::SubsystemTelemetry;
+use crate::toggles::Component;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const NUM_FAMILIES: usize = 7;
+
+#[derive(Clone, Copy)]
+enum SepFamily {
+    Cmir = 0,
+    FlowCover = 1,
+    KnapsackCover = 2,
+    Clique = 3,
+    ImpliedBound = 4,
+    ZeroHalf = 5,
+    Gmi = 6,
+}
+
+impl SepFamily {
+    const fn canonical_idx(self) -> usize {
+        self as usize
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Cmir => Component::Cmir.as_str(),
+            Self::FlowCover => Component::FlowCover.as_str(),
+            Self::KnapsackCover => Component::KnapsackCover.as_str(),
+            Self::Clique => "clique",
+            Self::ImpliedBound => "implied_bound",
+            Self::ZeroHalf => Component::ZeroHalf.as_str(),
+            Self::Gmi => Component::Gmi.as_str(),
+        }
+    }
+
+    const fn paranoia_label(self) -> &'static str {
+        match self {
+            Self::Cmir => "root_cut_cmir",
+            Self::FlowCover => "root_cut_flow_cover",
+            Self::KnapsackCover => "root_cut_knapsack_cover",
+            Self::Clique => "root_cut_clique",
+            Self::ImpliedBound => "root_cut_implied_bound",
+            Self::ZeroHalf => "root_cut_zero_half",
+            Self::Gmi => "root_cut_gmi",
+        }
+    }
+}
+
+struct SepOutcome {
+    family: &'static str,
+    label: &'static str,
+    cuts: Vec<Cut>,
+    work: u64,
+    elapsed_s: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SepInputs<'a> {
+    ctx: &'a CutContext<'a>,
+    clique_graph: &'a CliqueGraph,
+    implied_bounds: &'a ImpliedBoundTable,
+    basis: &'a Basis,
+}
+
+fn family_work_units(lp: &LpProblem, generated: usize) -> u64 {
+    (lp.num_rows + lp.num_cols + lp.row_vals.len() / 4 + generated * 16).max(1) as u64
+}
+
+fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
+    let t = Timer::start();
+    let mut cuts = Vec::new();
+    let mut work = 0u64;
+    {
+        let _collect = crate::work::WorkCollect::new(&mut work);
+        match fam {
+            SepFamily::Cmir => separate_cmir_cuts(inputs.ctx, &mut cuts),
+            SepFamily::FlowCover => separate_flow_cover_cuts(inputs.ctx, &mut cuts),
+            SepFamily::KnapsackCover => separate_knapsack_cover_cuts(inputs.ctx, &mut cuts),
+            SepFamily::Clique => separate_clique_cuts(inputs.ctx, inputs.clique_graph, &mut cuts),
+            SepFamily::ImpliedBound => {
+                separate_implied_bound_cuts(inputs.ctx, inputs.implied_bounds, &mut cuts);
+            }
+            SepFamily::ZeroHalf => separate_zero_half_cuts(inputs.ctx, &mut cuts),
+            SepFamily::Gmi => separate_gmi_cuts(inputs.ctx, inputs.basis, &mut cuts),
+        }
+    }
+    let name = fam.name();
+    for cut in &mut cuts {
+        cut.family = name;
+    }
+    SepOutcome {
+        family: name,
+        label: fam.paranoia_label(),
+        cuts,
+        work,
+        elapsed_s: t.elapsed_s(),
+    }
+}
+
+fn merge_family_outcome(
+    env: &CutEnv<'_>,
+    lp: &LpProblem,
+    outcome: SepOutcome,
+    pool: &mut Vec<Cut>,
+    telemetry: &mut SubsystemTelemetry,
+) {
+    verify_cuts_paranoia(env, &outcome.cuts, outcome.label);
+    let generated = outcome.cuts.len();
+    crate::work::add(outcome.work);
+    crate::work::add(family_work_units(lp, generated));
+    telemetry.record_cut_generated(outcome.family, generated as u64, outcome.elapsed_s);
+    pool.extend(outcome.cuts);
+}
+
+fn run_serial_cut_pool(
+    env: &CutEnv<'_>,
+    pre: &RootCutPrecomp,
+    inputs: SepInputs<'_>,
+    round_budget: &Budget,
+    telemetry: &mut SubsystemTelemetry,
+) -> Vec<Cut> {
+    let toggles = &env.cut_cfg.toggles;
+    let active_cuts = inputs.ctx.lp.num_rows.saturating_sub(pre.orig_num_rows);
+    let non_gmi = [
+        (SepFamily::Cmir, toggles.is_enabled(Component::Cmir)),
+        (
+            SepFamily::FlowCover,
+            toggles.is_enabled(Component::FlowCover),
+        ),
+        (
+            SepFamily::KnapsackCover,
+            toggles.is_enabled(Component::KnapsackCover),
+        ),
+        (
+            SepFamily::Clique,
+            toggles.is_enabled(Component::CliqueCuts)
+                && !clique_cap_reached(pre.orig_num_rows, active_cuts),
+        ),
+        (
+            SepFamily::ImpliedBound,
+            toggles.is_enabled(Component::ImpliedBoundCuts),
+        ),
+        (SepFamily::ZeroHalf, toggles.is_enabled(Component::ZeroHalf)),
+    ];
+    let mut pool = Vec::new();
+    for (fam, enabled) in non_gmi {
+        if enabled {
+            let outcome = run_single_family(fam, inputs);
+            merge_family_outcome(env, inputs.ctx.lp, outcome, &mut pool, telemetry);
+        }
+    }
+    if round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85
+        && toggles.is_enabled(Component::Gmi)
+    {
+        let outcome = run_single_family(SepFamily::Gmi, inputs);
+        merge_family_outcome(env, inputs.ctx.lp, outcome, &mut pool, telemetry);
+    }
+    pool
+}
+
+fn build_parallel_schedule(
+    env: &CutEnv<'_>,
+    pre: &RootCutPrecomp,
+    lp: &LpProblem,
+    round_budget: &Budget,
+) -> Vec<SepFamily> {
+    let toggles = &env.cut_cfg.toggles;
+    let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
+    let candidates = [
+        (SepFamily::Cmir, toggles.is_enabled(Component::Cmir)),
+        (
+            SepFamily::Gmi,
+            toggles.is_enabled(Component::Gmi)
+                && round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85,
+        ),
+        (SepFamily::ZeroHalf, toggles.is_enabled(Component::ZeroHalf)),
+        (
+            SepFamily::FlowCover,
+            toggles.is_enabled(Component::FlowCover),
+        ),
+        (
+            SepFamily::KnapsackCover,
+            toggles.is_enabled(Component::KnapsackCover),
+        ),
+        (
+            SepFamily::Clique,
+            toggles.is_enabled(Component::CliqueCuts)
+                && !clique_cap_reached(pre.orig_num_rows, active_cuts),
+        ),
+        (
+            SepFamily::ImpliedBound,
+            toggles.is_enabled(Component::ImpliedBoundCuts),
+        ),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|(fam, enabled)| enabled.then_some(fam))
+        .collect()
+}
+
+pub(super) fn separate_cut_pool_dispatch(
+    env: &CutEnv<'_>,
+    pre: &RootCutPrecomp,
+    lp: &LpProblem,
+    basis: &Basis,
+    cur_primal: &[f64],
+    round_budget: &Budget,
+    telemetry: &mut SubsystemTelemetry,
+) -> Vec<Cut> {
+    let ctx = CutContext {
+        lp,
+        primal: cur_primal,
+        is_int: &pre.is_int,
+        is_bin: &pre.is_bin,
+        row_is_int_slack: &pre.row_is_int_slack,
+        vubs: &pre.vubs,
+        orig_num_rows: pre.orig_num_rows,
+        max_cut_nnz: pre.max_cut_nnz,
+    };
+    let inputs = SepInputs {
+        ctx: &ctx,
+        clique_graph: &pre.clique_graph,
+        implied_bounds: &pre.implied_bounds,
+        basis,
+    };
+    let threads = env.cut_cfg.threads.max(1);
+    if threads <= 1 {
+        return run_serial_cut_pool(env, pre, inputs, round_budget, telemetry);
+    }
+
+    let schedule = build_parallel_schedule(env, pre, lp, round_budget);
+    if schedule.len() <= 1 {
+        return run_serial_cut_pool(env, pre, inputs, round_budget, telemetry);
+    }
+
+    let slots: Vec<Mutex<Option<SepOutcome>>> =
+        (0..NUM_FAMILIES).map(|_| Mutex::new(None)).collect();
+    let next_task = AtomicUsize::new(0);
+    let worker_count = threads.min(schedule.len());
+    let run_worker = || loop {
+        let idx = next_task.fetch_add(1, Ordering::Relaxed);
+        let Some(&fam) = schedule.get(idx) else {
+            break;
+        };
+        let outcome = run_single_family(fam, inputs);
+        if let Ok(mut slot) = slots[fam.canonical_idx()].lock() {
+            *slot = Some(outcome);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..worker_count {
+            scope.spawn(run_worker);
+        }
+        run_worker();
+    });
+
+    let mut pool = Vec::new();
+    for slot in slots {
+        if let Ok(mut guard) = slot.into_inner()
+            && let Some(outcome) = guard.take()
+        {
+            merge_family_outcome(env, lp, outcome, &mut pool, telemetry);
+        }
+    }
+    pool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuts::{CutConfig, run_root_cut_loop};
+    use crate::index::ColIdx;
+    use crate::lp::solve_lp;
+    use crate::presolve::PresolveMap;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+    use crate::work::WorkSession;
+
+    fn le_row(name: &str, cols: &[u32], vals: &[f64], rhs: f64) -> ConstraintRow {
+        ConstraintRow {
+            name: name.into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs,
+            cols: cols.iter().copied().map(ColIdx).collect(),
+            vals: vals.to_vec(),
+        }
+    }
+
+    fn make_multi_family_cut_mip() -> MipProblem {
+        let mut vars = Vec::new();
+        for j in 0..8u32 {
+            vars.push(Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -f64::from(10 - j),
+            });
+        }
+        for k in 0..4u32 {
+            vars.push(Variable {
+                name: format!("y{k}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: -1.5,
+            });
+        }
+        let rows = vec![
+            le_row(
+                "knap1",
+                &[0, 1, 2, 3, 4, 5],
+                &[7.0, 6.0, 5.0, 4.0, 4.0, 3.0],
+                11.0,
+            ),
+            le_row(
+                "knap2",
+                &[2, 3, 4, 5, 6, 7],
+                &[5.0, 5.0, 4.0, 4.0, 3.0, 3.0],
+                9.0,
+            ),
+            le_row("clq1", &[0, 1], &[1.0, 1.0], 1.0),
+            le_row("clq2", &[1, 2], &[1.0, 1.0], 1.0),
+            le_row("clq3", &[0, 2], &[1.0, 1.0], 1.0),
+            le_row("vub0", &[8, 0], &[1.0, -4.0], 0.0),
+            le_row("vub1", &[9, 1], &[1.0, -4.0], 0.0),
+            le_row("vub2", &[10, 2], &[1.0, -4.0], 0.0),
+            le_row("vub3", &[11, 3], &[1.0, -4.0], 0.0),
+            le_row("flow", &[8, 9, 10, 11], &[1.0, 1.0, 1.0, 1.0], 7.5),
+            le_row("zh1", &[4, 5, 6, 7], &[2.0, 2.0, 2.0, 2.0], 3.0),
+        ];
+        MipProblem::new(
+            "par_sep_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    fn assert_cuts_bit_identical(a: &[Cut], b: &[Cut], label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: cut count mismatch");
+        for (idx, (ca, cb)) in a.iter().zip(b.iter()).enumerate() {
+            assert_eq!(ca.family, cb.family, "{label}[{idx}]: family mismatch");
+            assert_eq!(ca.cols, cb.cols, "{label}[{idx}]: cols mismatch");
+            assert_eq!(
+                ca.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                cb.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}[{idx}]: vals mismatch"
+            );
+            assert_eq!(
+                ca.rhs.to_bits(),
+                cb.rhs.to_bits(),
+                "{label}[{idx}]: rhs mismatch"
+            );
+            assert_eq!(
+                ca.efficacy.to_bits(),
+                cb.efficacy.to_bits(),
+                "{label}[{idx}]: efficacy mismatch"
+            );
+            assert_eq!(
+                ca.norm.to_bits(),
+                cb.norm.to_bits(),
+                "{label}[{idx}]: norm mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_root_cut_separation_is_bit_identical_to_serial() {
+        let prob = make_multi_family_cut_mip();
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let base_lp = LpProblem::from_mip(&prob, None, None);
+        let root_sol = solve_lp(&base_lp, &crate::lp::LpConfig::default());
+        assert_eq!(root_sol.status, crate::lp::LpStatus::Optimal);
+
+        let run_pool = |threads: usize| {
+            let cut_cfg = CutConfig {
+                threads,
+                budget: Budget::deterministic(None, None),
+                ..CutConfig::default()
+            };
+            let env = CutEnv {
+                reduced: &prob,
+                map: &map,
+                debug_sol: None,
+                cut_cfg: &cut_cfg,
+            };
+            let pre = RootCutPrecomp::build(&prob, &base_lp, base_lp.num_rows, &cut_cfg.toggles);
+            assert!(pre.is_some(), "expected integer precomp");
+            let Some(pre) = pre else {
+                return (Vec::new(), 0);
+            };
+            let mut tel = SubsystemTelemetry::default();
+            let session = WorkSession::new(None);
+            let cuts = separate_cut_pool_dispatch(
+                &env,
+                &pre,
+                &base_lp,
+                &root_sol.basis,
+                &root_sol.primal,
+                &cut_cfg.budget,
+                &mut tel,
+            );
+            (cuts, session.elapsed())
+        };
+
+        let (cuts1, work1) = run_pool(1);
+        assert!(
+            cuts1.len() >= 3,
+            "expected multi-family cuts, got {}",
+            cuts1.len()
+        );
+        for threads in [2usize, 4usize] {
+            let (cuts_t, work_t) = run_pool(threads);
+            assert_cuts_bit_identical(&cuts1, &cuts_t, &format!("pool_t{threads}"));
+            assert_eq!(work1, work_t, "work mismatch on threads={threads}");
+        }
+
+        let run_loop = |threads: usize| {
+            let mut lp = base_lp.clone();
+            let mut basis = root_sol.basis.clone();
+            let mut iters = 0u64;
+            let mut tel = SubsystemTelemetry::default();
+            let cut_cfg = CutConfig {
+                threads,
+                budget: Budget::deterministic(None, None),
+                ..CutConfig::default()
+            };
+            let env = CutEnv {
+                reduced: &prob,
+                map: &map,
+                debug_sol: None,
+                cut_cfg: &cut_cfg,
+            };
+            let session = WorkSession::new(None);
+            let applied = run_root_cut_loop(
+                &env,
+                &mut lp,
+                &mut basis,
+                &root_sol.primal,
+                &mut iters,
+                &mut tel,
+            );
+            (applied, iters, session.elapsed(), lp)
+        };
+
+        let (app1, it1, w1, lp1) = run_loop(1);
+        assert!(app1 > 0, "expected root cut loop to apply cuts");
+        for threads in [2usize, 4usize] {
+            let (app_t, it_t, w_t, lp_t) = run_loop(threads);
+            assert_eq!(app1, app_t);
+            assert_eq!(it1, it_t);
+            assert_eq!(w1, w_t);
+            assert_eq!(lp1.num_rows, lp_t.num_rows);
+            assert_eq!(lp1.row_cols, lp_t.row_cols);
+            assert_eq!(
+                lp1.row_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                lp_t.row_vals
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                lp1.row_rhs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                lp_t.row_rhs.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+    }
+}

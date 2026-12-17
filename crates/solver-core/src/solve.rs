@@ -292,6 +292,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         max_active_cuts: 450,
         time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
         seed: config.seed,
+        threads: config.threads.max(1),
         budget,
         toggles: config.toggles.clone(),
     };

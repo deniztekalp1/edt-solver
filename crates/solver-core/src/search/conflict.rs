@@ -140,6 +140,7 @@ fn pick_initial_watches(clause: &[(u32, bool)], root_lb: &[f64], root_ub: &[f64]
 }
 
 /// Immutable-during-propagation clause store shared across serial and parallel propagators.
+#[derive(Clone)]
 pub(super) struct ConflictStore {
     clauses: Vec<Vec<(u32, bool)>>,
     clause_activity: Vec<f64>,
@@ -243,9 +244,16 @@ impl ConflictPool {
         self.store.clauses.len()
     }
 
-    #[cfg(test)]
     pub(super) fn gen_len(&self) -> usize {
         self.store.gen_clauses.len()
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.store.epoch
+    }
+
+    pub(super) fn activity_snapshot(&self) -> (f64, Vec<f64>) {
+        (self.max_activity, self.activity.clone())
     }
 
     #[cfg(test)]

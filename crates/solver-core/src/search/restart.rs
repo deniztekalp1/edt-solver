@@ -269,7 +269,7 @@ fn can_safely_restart(st: &TreeState) -> bool {
         && !st.worker_failed
         && st.unresolved_nodes.is_empty()
         && st.lost_node_min_dual.is_none()
-        && st.open_nodes.len() + usize::from(st.active_plunge.is_some()) >= 2
+        && st.total_open_nodes() >= 2
 }
 
 /// Executes a sound tree restart preserving incumbents, pseudocosts, conflict clauses,
@@ -282,11 +282,8 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
     if let Some(best_min) = st.inc.min_obj
         && gap_closed(best_min, cur_dual)
     {
-        st.metrics.telemetry.search.nodes_pruned_bound +=
-            (st.open_nodes.len() + usize::from(st.active_plunge.is_some())) as u64;
-        st.open_nodes.clear();
-        st.active_plunge = None;
-        st.plunge_steps = 0;
+        st.metrics.telemetry.search.nodes_pruned_bound += st.total_open_nodes() as u64;
+        st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
 
@@ -301,9 +298,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
         });
         paranoia_assert_node_not_pruned(dbg_better, "search_restart_root_fbbt_infeasible");
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-        st.open_nodes.clear();
-        st.active_plunge = None;
-        st.plunge_steps = 0;
+        st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
 
@@ -333,9 +328,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
         }
     }
 
-    st.open_nodes.clear();
-    st.active_plunge = None;
-    st.plunge_steps = 0;
+    st.clear_all_open_nodes();
     push_domain_fixed_child(
         st,
         0,

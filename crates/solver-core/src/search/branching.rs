@@ -20,18 +20,6 @@ use crate::stats::{LpTelemetry, SubsystemTelemetry};
 const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
 const VARIANCE_EXTRA_REL_CNT: u32 = 2;
 
-#[allow(dead_code)]
-pub(super) enum BranchChoice {
-    Branch(usize),
-    DomainFixed {
-        var: usize,
-        is_lower: bool,
-        bound: f64,
-    },
-    Infeasible,
-    AllIntegral,
-}
-
 pub(super) enum BranchDecision {
     Branch {
         var: usize,
@@ -178,7 +166,6 @@ impl SbScratch {
     }
 }
 
-/// Bundled context for [`select_branching_var`] (kept compatible with `parallel.rs`).
 pub(super) struct BranchCtx<'a> {
     pub(super) reduced: &'a MipProblem,
     pub(super) node_lb: &'a [f64],
@@ -194,17 +181,6 @@ pub(super) struct BranchCtx<'a> {
     pub(super) seed: u64,
     pub(super) threads: usize,
     pub(super) budget: Budget,
-}
-
-#[allow(dead_code)]
-pub(super) struct BranchMut<'a> {
-    pub(super) lp_solver: &'a mut DualSimplexSolver,
-    pub(super) sb_lb: &'a mut [f64],
-    pub(super) sb_ub: &'a mut [f64],
-    pub(super) pseudocosts: &'a mut Pseudocosts,
-    pub(super) lp_iters: &'a mut u64,
-    pub(super) sb_lp_iters: &'a mut u64,
-    pub(super) telemetry: &'a mut SubsystemTelemetry,
 }
 
 /// Extended context for [`select_branching_decision`] with LP matrix & objective integrality.
@@ -252,16 +228,6 @@ fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f6
             .then_with(|| a.0.cmp(&b.0))
     });
     fracs
-}
-
-/// Fast pseudocost + VSIDS branching selection (used by `parallel.rs`).
-pub(super) fn select_branching_var(ctx: &BranchCtx<'_>, state: &mut BranchMut<'_>) -> BranchChoice {
-    let fracs = rank_fractional_vars(ctx, state.pseudocosts);
-    fracs
-        .first()
-        .map_or(BranchChoice::AllIntegral, |&(j, _, _)| {
-            BranchChoice::Branch(j)
-        })
 }
 
 /// Selects the next branching decision with pre-probe FBBT, weaker-bound common deductions,

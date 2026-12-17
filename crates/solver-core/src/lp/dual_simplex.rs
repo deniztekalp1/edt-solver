@@ -357,6 +357,11 @@ impl DualSimplexSolver {
         std::mem::take(&mut self.accum_telemetry.0)
     }
 
+    pub fn reset_slot_state(&mut self) {
+        self.factor_valid = false;
+        self.sample_counter = 0;
+    }
+
     /// Solves the LP under updated structural variable bounds `[col_lb, col_ub]`,
     /// reusing the precomputed scaling, scratch buffers, and live basis factorization
     /// whenever `initial_basis` matches the active factorized basis.

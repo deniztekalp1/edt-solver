@@ -102,7 +102,7 @@ fn deterministic_work_limit_stops_cleanly_and_repeats_bit_identically() {
     );
 
     let tight_limit = (probe.stats.work_units / 3).max(2_000);
-    for threads in [1usize, 2usize] {
+    for threads in [1usize, 2usize, 4usize] {
         let cfg = SolveConfig {
             deterministic: true,
             time_limit_s: 0.0,
@@ -132,13 +132,13 @@ fn deterministic_work_limit_stops_cleanly_and_repeats_bit_identically() {
 #[test]
 fn clock_scale_does_not_affect_deterministic_solve() {
     let prob = make_multinode_mip();
-    for threads in [1usize, 2usize] {
+    for threads in [1usize, 2usize, 4usize] {
         let base_cfg = SolveConfig {
             deterministic: true,
             time_limit_s: 0.01,
             threads,
             seed: 42,
-            node_limit: Some(90),
+            node_limit: Some(160),
             clock_scale: 1.0,
             ..SolveConfig::default()
         };
@@ -161,13 +161,13 @@ fn clock_scale_does_not_affect_deterministic_solve() {
 #[test]
 fn cpu_contention_does_not_affect_deterministic_solve() {
     let prob = make_multinode_mip();
-    for threads in [1usize, 2usize] {
+    for threads in [1usize, 2usize, 4usize] {
         let cfg = SolveConfig {
             deterministic: true,
             time_limit_s: 0.0,
             threads,
             seed: 42,
-            node_limit: Some(90),
+            node_limit: Some(160),
             ..SolveConfig::default()
         };
         let idle = solve_mip(&prob, &cfg);
@@ -198,5 +198,29 @@ fn cpu_contention_does_not_affect_deterministic_solve() {
         }
 
         assert_bit_identical(&idle, &contended, &format!("cpu_contention_t{threads}"));
+    }
+}
+
+#[test]
+fn parallel_plunge_carry_repeats_bit_identically_on_2_and_4_threads() {
+    let prob = make_multinode_mip();
+    for threads in [2usize, 4usize] {
+        let cfg = SolveConfig {
+            deterministic: true,
+            time_limit_s: 0.0,
+            threads,
+            seed: 42,
+            node_limit: Some(250),
+            ..SolveConfig::default()
+        };
+        let r1 = solve_mip(&prob, &cfg);
+        let r2 = solve_mip(&prob, &cfg);
+        assert!(
+            r1.stats.nodes >= 120,
+            "expected multi-round parallel plunge carry on threads={threads}, got {} nodes",
+            r1.stats.nodes
+        );
+        assert_eq!(r1.stats.cuts_applied, r2.stats.cuts_applied);
+        assert_bit_identical(&r1, &r2, &format!("plunge_carry_t{threads}"));
     }
 }
