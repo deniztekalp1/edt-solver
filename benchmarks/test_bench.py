@@ -2851,5 +2851,132 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
         )
 
 
+class TestTier0FuzzCli(unittest.TestCase):
+    def test_resolve_seed_and_dir_scoping(self) -> None:
+        self.assertEqual(bench.resolve_tier0_fuzz_seed(None), 2026)
+        self.assertEqual(bench.resolve_tier0_fuzz_seed(2026), 2026)
+        self.assertEqual(bench.resolve_tier0_fuzz_seed("987654"), 987654)
+        rnd_seed = bench.resolve_tier0_fuzz_seed("random")
+        self.assertIsInstance(rnd_seed, int)
+        self.assertGreater(rnd_seed, 0)
+        with self.assertRaises(ValueError):
+            bench.resolve_tier0_fuzz_seed("not-a-seed")
+        with self.assertRaises(ValueError):
+            bench.resolve_tier0_fuzz_seed(True)
+
+        base = Path("/tmp/tier0_fuzz")
+        self.assertEqual(bench.tier0_fuzz_dir(base, count=16, seed=2026), base)
+        self.assertEqual(bench.tier0_fuzz_dir(base, count=16, seed=999), base / "seed_999_n16")
+        self.assertEqual(bench.tier0_fuzz_dir(base, count=8, seed=2026), base / "seed_2026_n8")
+        self.assertEqual(bench.tier0_fuzz_dir(base, count=20, seed=987654), base / "seed_987654_n20")
+
+    def test_distinct_deterministic_instances_per_seed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1 = bench.tier0_fuzz_dir(root, count=6, seed=111)
+            d2 = bench.tier0_fuzz_dir(root, count=6, seed=222)
+            d1_repeat = root / "repeat_111"
+            p1 = bench.generate_tier0_random_milps(d1, count=6, seed=111)
+            p2 = bench.generate_tier0_random_milps(d2, count=6, seed=222)
+            p1_rep = bench.generate_tier0_random_milps(d1_repeat, count=6, seed=111)
+
+            self.assertEqual(len(p1), 6)
+            self.assertEqual(len(p2), 6)
+            self.assertEqual([p.read_text() for p in p1], [p.read_text() for p in p1_rep])
+            self.assertNotEqual([p.read_text() for p in p1], [p.read_text() for p in p2])
+            self.assertEqual(bench.generate_tier0_random_milps(root / "empty", count=0, seed=111), [])
+
+            def_dir = bench.tier0_fuzz_dir(root, count=16, seed=2026)
+            self.assertEqual(def_dir, root)
+            p_def = bench.generate_tier0_random_milps(def_dir, count=16, seed=2026)
+            self.assertEqual(len(p_def), 16)
+            self.assertTrue(all(p.parent == root for p in p_def))
+
+    def test_run_benchmark_fuzz_only_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "solver"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_solchecker = root / "solchecker"
+            fake_solchecker.write_text("#!/bin/sh\n", encoding="utf-8")
+            out_csv = root / "out.csv"
+
+            seen_paths: list[Path] = []
+
+            def fake_run_one(mps_path: Path, solver_name: str, *_args, **_kwargs) -> bench.RunResult:
+                seen_paths.append(mps_path)
+                return bench.RunResult(
+                    instance=bench.instance_name(mps_path),
+                    solver=solver_name,
+                    status="OPTIMAL",
+                    primal=0.0,
+                    dual=0.0,
+                    gap_pct=0.0,
+                    nodes=1,
+                    wall_time_s=0.01,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                )
+
+            with (
+                mock.patch.object(bench, "BENCH_DIR", root / "bench"),
+                mock.patch.object(bench, "SOLCHECKER_BIN", fake_solchecker),
+                mock.patch.object(bench, "eval_one", side_effect=fake_run_one),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_bad_tier = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver"],
+                    time_limit=1.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    out_csv=out_csv,
+                    solver_bin=fake_bin,
+                    fuzz_only=True,
+                )
+                self.assertEqual(rc_bad_tier, 2)
+
+                rc_bad_cnt = bench.run_benchmark(
+                    tier=0,
+                    solvers=["solver"],
+                    time_limit=1.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    out_csv=out_csv,
+                    solver_bin=fake_bin,
+                    fuzz_count=-1,
+                )
+                self.assertEqual(rc_bad_cnt, 2)
+
+                rc_ok = bench.run_benchmark(
+                    tier=0,
+                    solvers=["solver"],
+                    time_limit=1.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    out_csv=out_csv,
+                    solver_bin=fake_bin,
+                    fuzz_count=4,
+                    fuzz_seed="987654",
+                    fuzz_only=True,
+                )
+                self.assertEqual(rc_ok, 0)
+
+            self.assertEqual(len(seen_paths), 4)
+            expected_dir = root / "bench" / "cache" / "tier0_fuzz" / "seed_987654_n4"
+            self.assertTrue(all(p.parent == expected_dir for p in seen_paths))
+            meta = json.loads(bench.meta_path_for_csv(out_csv).read_text(encoding="utf-8"))
+            self.assertEqual(meta["fuzz_count"], 4)
+            self.assertEqual(meta["fuzz_seed"], 987654)
+            self.assertTrue(meta["fuzz_only"])
+
+
 if __name__ == "__main__":
     unittest.main()
