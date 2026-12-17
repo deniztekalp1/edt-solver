@@ -194,7 +194,6 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         Some(&mut hook),
     );
 
-    let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
     let outcome = finalize_search_outcome(
         ctx.problem,
         &ctx.pre.reduced,
@@ -204,6 +203,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         ctx.config.debug_solution.as_ref(),
         enable_lattice,
     );
+    let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
     let outcome = apply_gpu_post_search(
         ctx.problem,
         outcome,
