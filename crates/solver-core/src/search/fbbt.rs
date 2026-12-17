@@ -271,23 +271,22 @@ impl FbbtWork {
         ok
     }
 
+    #[inline]
     fn record_row_tightening(
         &mut self,
-        lp: &LpProblem,
         row_idx: usize,
         col: usize,
         is_lower: bool,
         new_and_prev: (f64, f64),
         from_rhs: bool,
     ) {
-        let (lvl, cut) = self.trail.row_reason_meta(lp, row_idx, from_rhs, Some(col));
         self.trail.push(TrailEntry {
             col: col as u32,
             is_lower,
             bound: new_and_prev.0,
             prev_bound: new_and_prev.1,
-            decision_level: lvl,
-            from_cutoff: cut,
+            decision_level: 0,
+            from_cutoff: false,
             reason: TrailReason::Row { row_idx, from_rhs },
         });
     }
@@ -436,7 +435,7 @@ impl FbbtWork {
                 } else {
                     let prev = lb[j];
                     lb[j] = eff_l;
-                    self.record_row_tightening(lp, i, j, true, (eff_l, prev), nl_from_rhs);
+                    self.record_row_tightening(i, j, true, (eff_l, prev), nl_from_rhs);
                     self.trail.conflict = Some(FbbtConflict::RowActivity {
                         row_idx: i,
                         from_rhs: nu_from_rhs,
@@ -449,7 +448,7 @@ impl FbbtWork {
             let prev = lb[j];
             lb[j] = nl;
             if record_trail {
-                self.record_row_tightening(lp, i, j, true, (nl, prev), nl_from_rhs);
+                self.record_row_tightening(i, j, true, (nl, prev), nl_from_rhs);
             }
             if has_gen {
                 self.bound_change_queue.push_back((j, true));
@@ -459,7 +458,7 @@ impl FbbtWork {
             let prev = ub[j];
             ub[j] = nu;
             if record_trail {
-                self.record_row_tightening(lp, i, j, false, (nu, prev), nu_from_rhs);
+                self.record_row_tightening(i, j, false, (nu, prev), nu_from_rhs);
             }
             if has_gen {
                 self.bound_change_queue.push_back((j, false));

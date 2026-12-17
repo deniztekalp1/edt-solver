@@ -263,7 +263,7 @@ impl TreeState {
             &mut self.root_lb,
             &mut self.root_ub,
             (&self.node_lb, &self.node_ub),
-            &self.fbbt.trail,
+            &mut self.fbbt.trail,
             &mut self.conflicts,
         ) {
             UipLearnResult::GlobalInfeasible => return true,
@@ -301,7 +301,7 @@ impl TreeState {
         };
         let mut learned_via_farkas = false;
         if let Some(ray) = farkas_ray {
-            let trail = use_trail.then_some(&self.fbbt.trail);
+            let trail = use_trail.then_some(&mut self.fbbt.trail);
             match learn_farkas_conflict(
                 &model,
                 ray,

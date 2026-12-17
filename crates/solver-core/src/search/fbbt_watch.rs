@@ -40,14 +40,13 @@ impl FbbtWork {
             return false;
         }
         if record_trail {
-            let (lvl, cut) = self.trail.bin_clause_reason_meta(store.clause(cid), uc);
             self.trail.push(TrailEntry {
                 col: uc as u32,
                 is_lower,
                 bound: new_bnd,
                 prev_bound: prev,
-                decision_level: lvl,
-                from_cutoff: cut,
+                decision_level: 0,
+                from_cutoff: false,
                 reason: TrailReason::BinaryClause(cid),
             });
         }
@@ -271,7 +270,7 @@ impl FbbtWork {
                 let Some(ul) = unit_lit else {
                     continue;
                 };
-                if !self.apply_gen_unit(reduced, lp, (lb, ub), lits, (ul, gid), record_trail) {
+                if !self.apply_gen_unit(reduced, lp, (lb, ub), (ul, gid), record_trail) {
                     return false;
                 }
             }
@@ -284,7 +283,6 @@ impl FbbtWork {
         reduced: &MipProblem,
         lp: &LpProblem,
         bounds: (&mut [f64], &mut [f64]),
-        lits: &[BoundDisjLit],
         unit: (BoundDisjLit, usize),
         record_trail: bool,
     ) -> bool {
@@ -311,14 +309,13 @@ impl FbbtWork {
                 let prev = lb[uc];
                 lb[uc] = nl;
                 if record_trail {
-                    let (lvl, cut) = self.trail.gen_clause_reason_meta(lits, uc);
                     self.trail.push(TrailEntry {
                         col: uc as u32,
                         is_lower: true,
                         bound: nl,
                         prev_bound: prev,
-                        decision_level: lvl,
-                        from_cutoff: cut,
+                        decision_level: 0,
+                        from_cutoff: false,
                         reason: TrailReason::GenClause(gid),
                     });
                 }
@@ -342,14 +339,13 @@ impl FbbtWork {
                 let prev = ub[uc];
                 ub[uc] = nu;
                 if record_trail {
-                    let (lvl, cut) = self.trail.gen_clause_reason_meta(lits, uc);
                     self.trail.push(TrailEntry {
                         col: uc as u32,
                         is_lower: false,
                         bound: nu,
                         prev_bound: prev,
-                        decision_level: lvl,
-                        from_cutoff: cut,
+                        decision_level: 0,
+                        from_cutoff: false,
                         reason: TrailReason::GenClause(gid),
                     });
                 }

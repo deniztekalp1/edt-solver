@@ -3,6 +3,7 @@
 
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
+use crate::search::conflict::ConflictStore;
 use crate::search::types::BoundChange;
 use crate::search::{BOUND_TOL, FEAS_TOL};
 
@@ -101,9 +102,11 @@ pub(super) enum FbbtConflict {
     DirectBound,
 }
 
-/// Reusable node propagation trail with `O(trail.len())` reset.
+/// Reusable node propagation trail with `O(1)` non-conflict recording and lazy level materialization.
 pub(super) struct FbbtTrail {
     pub(super) entries: Vec<TrailEntry>,
+    num_cols: usize,
+    levels_ready: bool,
     pub(super) lb_level: Vec<u32>,
     pub(super) ub_level: Vec<u32>,
     pub(super) lb_cutoff: Vec<bool>,
@@ -115,87 +118,144 @@ impl FbbtTrail {
     pub(super) fn new(num_cols: usize) -> Self {
         Self {
             entries: Vec::with_capacity(64),
-            lb_level: vec![0; num_cols],
-            ub_level: vec![0; num_cols],
-            lb_cutoff: vec![false; num_cols],
-            ub_cutoff: vec![false; num_cols],
+            num_cols,
+            levels_ready: false,
+            lb_level: Vec::new(),
+            ub_level: Vec::new(),
+            lb_cutoff: Vec::new(),
+            ub_cutoff: Vec::new(),
             conflict: None,
         }
     }
 
     pub(super) fn clear(&mut self, num_cols: usize) {
-        if self.lb_level.len() != num_cols {
-            self.lb_level.resize(num_cols, 0);
-            self.ub_level.resize(num_cols, 0);
-            self.lb_cutoff.resize(num_cols, false);
-            self.ub_cutoff.resize(num_cols, false);
-            self.lb_level.fill(0);
-            self.ub_level.fill(0);
-            self.lb_cutoff.fill(false);
-            self.ub_cutoff.fill(false);
-            self.entries.clear();
-            self.conflict = None;
-            return;
+        if self.levels_ready {
+            for e in &self.entries {
+                let c = e.col as usize;
+                if c < self.lb_level.len() {
+                    self.lb_level[c] = 0;
+                    self.ub_level[c] = 0;
+                    self.lb_cutoff[c] = false;
+                    self.ub_cutoff[c] = false;
+                }
+            }
+            self.levels_ready = false;
         }
-        for e in &self.entries {
-            let c = e.col as usize;
-            self.lb_level[c] = 0;
-            self.ub_level[c] = 0;
-            self.lb_cutoff[c] = false;
-            self.ub_cutoff[c] = false;
-        }
+        self.num_cols = num_cols;
         self.entries.clear();
         self.conflict = None;
     }
 
+    #[inline]
     pub(super) fn push(&mut self, entry: TrailEntry) {
-        let c = entry.col as usize;
-        if c < self.lb_level.len() {
-            if entry.is_lower {
-                self.lb_level[c] = entry.decision_level;
-                self.lb_cutoff[c] = self.lb_cutoff[c] || entry.from_cutoff;
-            } else {
-                self.ub_level[c] = entry.decision_level;
-                self.ub_cutoff[c] = self.ub_cutoff[c] || entry.from_cutoff;
-            }
-        }
         self.entries.push(entry);
     }
 
-    /// Computes `(max_level, any_cutoff)` over the contributing bounds of row `row_idx`.
-    pub(super) fn row_reason_meta(
+    /// Lazily computes `decision_level` and `from_cutoff` for every propagated trail entry.
+    /// Called only when a conflict actually occurs, avoiding `O(row_len^2)` work on normal nodes.
+    pub(super) fn materialize_levels(&mut self, lp: &LpProblem, store: &ConflictStore) {
+        if self.levels_ready {
+            return;
+        }
+        if self.lb_level.len() != self.num_cols {
+            self.lb_level.resize(self.num_cols, 0);
+            self.ub_level.resize(self.num_cols, 0);
+            self.lb_cutoff.resize(self.num_cols, false);
+            self.ub_cutoff.resize(self.num_cols, false);
+            self.lb_level.fill(0);
+            self.ub_level.fill(0);
+            self.lb_cutoff.fill(false);
+            self.ub_cutoff.fill(false);
+        }
+        let mut cached_row: Option<(usize, bool, u32, usize, u32, u32, usize)> = None;
+        for idx in 0..self.entries.len() {
+            let e = self.entries[idx];
+            let c = e.col as usize;
+            let (lvl, cut) = match e.reason {
+                TrailReason::Decision | TrailReason::LocalCutoff => {
+                    cached_row = None;
+                    (e.decision_level, e.from_cutoff)
+                }
+                TrailReason::Row { row_idx, from_rhs } => {
+                    let summary = match cached_row {
+                        Some((r, fr, t1, t1c, t2, cc, ccol)) if r == row_idx && fr == from_rhs => {
+                            (t1, t1c, t2, cc, ccol)
+                        }
+                        _ => {
+                            let s = self.row_reason_summary(lp, row_idx, from_rhs);
+                            cached_row = Some((row_idx, from_rhs, s.0, s.1, s.2, s.3, s.4));
+                            s
+                        }
+                    };
+                    let lvl = if c == summary.1 { summary.2 } else { summary.0 };
+                    let cut = summary.3 > 1 || (summary.3 == 1 && summary.4 != c);
+                    (lvl, cut)
+                }
+                TrailReason::BinaryClause(cid) => {
+                    cached_row = None;
+                    self.bin_clause_reason_meta(store.clause(cid), c)
+                }
+                TrailReason::GenClause(gid) => {
+                    cached_row = None;
+                    self.gen_clause_reason_meta(&store.gen_clause(gid).lits, c)
+                }
+            };
+            self.entries[idx].decision_level = lvl;
+            self.entries[idx].from_cutoff = cut;
+            if c < self.lb_level.len() {
+                if e.is_lower {
+                    self.lb_level[c] = lvl;
+                    self.lb_cutoff[c] = self.lb_cutoff[c] || cut;
+                } else {
+                    self.ub_level[c] = lvl;
+                    self.ub_cutoff[c] = self.ub_cutoff[c] || cut;
+                }
+            }
+        }
+        self.levels_ready = true;
+    }
+
+    /// Computes `(top1_lvl, top1_col, top2_lvl, cut_cnt, cut_col)` over the contributing bounds
+    /// of row `row_idx` in a single `O(row_len)` pass.
+    fn row_reason_summary(
         &self,
         lp: &LpProblem,
         row_idx: usize,
         from_rhs: bool,
-        skip_col: Option<usize>,
-    ) -> (u32, bool) {
-        let mut max_lvl = 0u32;
-        let mut any_cut = false;
+    ) -> (u32, usize, u32, u32, usize) {
+        let mut top1_lvl = 0u32;
+        let mut top1_col = usize::MAX;
+        let mut top2_lvl = 0u32;
+        let mut cut_cnt = 0u32;
+        let mut cut_col = usize::MAX;
         let sign = if from_rhs { 1.0 } else { -1.0 };
         for pos in lp.row_starts[row_idx]..lp.row_starts[row_idx + 1] {
             let j = lp.row_cols[pos];
-            if skip_col == Some(j) {
-                continue;
-            }
             let a = sign * lp.row_vals[pos];
-            if a > 1e-12 {
-                max_lvl = max_lvl.max(self.lb_level[j]);
-                any_cut |= self.lb_cutoff[j];
+            let (lvl, cut) = if a > 1e-12 {
+                (self.lb_level[j], self.lb_cutoff[j])
             } else if a < -1e-12 {
-                max_lvl = max_lvl.max(self.ub_level[j]);
-                any_cut |= self.ub_cutoff[j];
+                (self.ub_level[j], self.ub_cutoff[j])
+            } else {
+                continue;
+            };
+            if lvl > top1_lvl {
+                top2_lvl = top1_lvl;
+                top1_lvl = lvl;
+                top1_col = j;
+            } else if lvl > top2_lvl {
+                top2_lvl = lvl;
+            }
+            if cut {
+                cut_cnt = cut_cnt.saturating_add(1);
+                cut_col = j;
             }
         }
-        (max_lvl, any_cut)
+        (top1_lvl, top1_col, top2_lvl, cut_cnt, cut_col)
     }
 
     /// Computes `(max_level, any_cutoff)` over all falsified literals of a binary clause.
-    pub(super) fn bin_clause_reason_meta(
-        &self,
-        clause: &[(u32, bool)],
-        skip_col: usize,
-    ) -> (u32, bool) {
+    fn bin_clause_reason_meta(&self, clause: &[(u32, bool)], skip_col: usize) -> (u32, bool) {
         let mut max_lvl = 0u32;
         let mut any_cut = false;
         for &(lc_u32, forbid_val) in clause {
@@ -215,11 +275,7 @@ impl FbbtTrail {
     }
 
     /// Computes `(max_level, any_cutoff)` over all falsified literals of a general bound disjunction.
-    pub(super) fn gen_clause_reason_meta(
-        &self,
-        lits: &[BoundDisjLit],
-        skip_col: usize,
-    ) -> (u32, bool) {
+    fn gen_clause_reason_meta(&self, lits: &[BoundDisjLit], skip_col: usize) -> (u32, bool) {
         let mut max_lvl = 0u32;
         let mut any_cut = false;
         for lit in lits {

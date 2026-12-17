@@ -140,7 +140,7 @@ pub(super) fn learn_farkas_conflict(
     ray: &[(usize, f64)],
     root_bounds: (&mut [f64], &mut [f64]),
     node_bounds: (&[f64], &[f64]),
-    trail: Option<&FbbtTrail>,
+    trail: Option<&mut FbbtTrail>,
     ws: &mut ConflictWorkspace,
     conflicts: &mut ConflictPool,
 ) -> FarkasLearnResult {

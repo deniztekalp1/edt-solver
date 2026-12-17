@@ -411,12 +411,13 @@ pub(super) fn analyze_fbbt_uip_conflict(
     root_lb: &mut [f64],
     root_ub: &mut [f64],
     node_bounds: (&[f64], &[f64]),
-    trail: &FbbtTrail,
+    trail: &mut FbbtTrail,
     conflicts: &mut ConflictPool,
 ) -> UipLearnResult {
     let Some(conflict) = trail.conflict else {
         return UipLearnResult::NoClause;
     };
+    trail.materialize_levels(model.lp, conflicts.store());
     if let FbbtConflict::BinaryClause { cid } = conflict {
         conflicts.bump_clause(cid);
     } else if let FbbtConflict::GenClause { gid } = conflict {
@@ -460,7 +461,7 @@ pub(super) fn learn_farkas_uip_conflict(
     rhs: f64,
     root_bounds: (&mut [f64], &mut [f64]),
     node_bounds: (&[f64], &[f64]),
-    trail: Option<&FbbtTrail>,
+    trail: Option<&mut FbbtTrail>,
     conflicts: &mut ConflictPool,
 ) -> UipLearnResult {
     let (root_lb, root_ub) = root_bounds;
@@ -479,6 +480,7 @@ pub(super) fn learn_farkas_uip_conflict(
         return UipLearnResult::NoClause;
     }
     let (clause, lbd, bumped) = if let Some(tr) = trail {
+        tr.materialize_levels(model.lp, conflicts.store());
         let Some(res) = resolve_to_1uip(
             model,
             conflicts.store(),
@@ -721,7 +723,7 @@ mod tests {
             &mut root_lb,
             &mut root_ub,
             (&node_lb, &node_ub),
-            &fbbt.trail,
+            &mut fbbt.trail,
             &mut pool,
         );
         assert_eq!(res, UipLearnResult::ClauseAdded);
@@ -816,7 +818,7 @@ mod tests {
             &mut root_lb,
             &mut root_ub,
             (&node_lb, &node_ub),
-            &fbbt.trail,
+            &mut fbbt.trail,
             &mut pool,
         );
         assert_eq!(res, UipLearnResult::ClauseAdded);
