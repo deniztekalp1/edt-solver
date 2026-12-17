@@ -791,9 +791,12 @@ mod tests {
         let bytes = solver.snapshot_bytes();
         assert!(solver.capture_with_budget(&root.basis, bytes - 1).is_none());
         assert!(solver.capture_with_budget(&root.basis, bytes).is_some());
+        let mut reference = solver.clone();
+        let warm = reference.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root.basis), &cfg);
         let fallback = solver.probe_with_snapshot(&lp.col_lb, &lp.col_ub, None, &root.basis, &cfg);
         assert_eq!(fallback.status, root.status);
-        assert_eq!(fallback.obj_value, root.obj_value);
+        assert_eq!(fallback.obj_value, warm.obj_value);
+        assert_eq!(fallback.iters, warm.iters);
         let bytes = solver.snapshot_bytes();
         solver.factor.last_spike.push((0, 1.0));
         assert_eq!(solver.snapshot_bytes(), bytes + size_of::<(usize, f64)>());
