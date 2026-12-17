@@ -458,7 +458,7 @@ fn check_implied_integer_eq(st: &mut PresolveState<'_>, i: usize) -> PassResult 
     if nl > nu + BOUND_TOL {
         return PassResult::Infeasible;
     }
-    if let Some(dbg) = st.debug_sol {
+    if let Some(dbg) = st.debug_sol.as_ref() {
         dbg.check_var_bound(ColIdx(y as u32), nl, nu, "presolve_implied_int");
     }
     st.var_types[y] = if nl.abs() <= BOUND_TOL && (nu - 1.0).abs() <= BOUND_TOL {

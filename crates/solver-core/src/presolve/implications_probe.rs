@@ -322,7 +322,7 @@ pub(super) fn apply_direct_lit_fixings(
             return PassResult::Infeasible;
         }
         if nl > st.lb[col] + 1e-7 || nu < st.ub[col] - 1e-7 {
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(col as u32), nl, nu, label);
             }
             st.lb[col] = nl;
@@ -371,7 +371,7 @@ fn apply_var_bound_tightening(
     if eff_l > eff_u + BOUND_TOL {
         return PassResult::Infeasible;
     }
-    if let Some(dbg) = st.debug_sol {
+    if let Some(dbg) = st.debug_sol.as_ref() {
         dbg.check_var_bound(ColIdx(col as u32), eff_l, eff_u, label);
     }
     st.lb[col] = eff_l;
@@ -515,7 +515,7 @@ pub(super) fn substitute_scc_equivalences(
         if !is_unfixed_bin01(st, elim) || !is_unfixed_bin01(st, target) {
             continue;
         }
-        if let Some(dbg) = st.debug_sol {
+        if let Some(dbg) = st.debug_sol.as_ref() {
             dbg.check_le_cut(
                 &[ColIdx(elim as u32), ColIdx(target as u32)],
                 &[1.0, -slope],

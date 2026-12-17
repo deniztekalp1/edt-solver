@@ -192,7 +192,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
         return PassResult::Infeasible;
     }
     if !feas0 && feas1 {
-        if let Some(dbg) = st.debug_sol {
+        if let Some(dbg) = st.debug_sol.as_ref() {
             for &(col, _, _) in &work.undo1 {
                 dbg.check_var_bound(
                     ColIdx(col as u32),
@@ -209,7 +209,7 @@ fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usiz
     if feas0 && !feas1 {
         restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
         for &(col, nl, nu) in &b0_bounds {
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(col as u32), nl, nu, "presolve_probe_fix0");
             }
             st.lb[col] = nl;
@@ -265,7 +265,7 @@ fn apply_common_probe_bounds(
             if eff_l > eff_u + BOUND_TOL {
                 return PassResult::Infeasible;
             }
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(col as u32), eff_l, eff_u, "presolve_probe_common");
             }
             st.lb[col] = eff_l;
@@ -499,7 +499,7 @@ fn extract_probing_implications(
             return;
         };
         let forbidden_c = !imp;
-        if let Some(dbg) = st.debug_sol {
+        if let Some(dbg) = st.debug_sol.as_ref() {
             let (cj, cc, rhs, label) = match (v_j, forbidden_c) {
                 (false, true) => (-1.0, 1.0, 0.0, "presolve_probe_impl_00"),
                 (false, false) => (-1.0, -1.0, -1.0, "presolve_probe_impl_01"),

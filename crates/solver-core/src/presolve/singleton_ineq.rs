@@ -9,9 +9,6 @@ use crate::problem::{ObjSense, VarType};
 /// Pass E2b (dual-valid): Eliminates singleton columns in inequality/ranged rows when the
 /// objective pushes them tightly against an implied-binding row side (`HiGHS` Rules 7 & 18).
 pub(super) fn eliminate_singleton_ineq_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool {
-    if st.debug_sol.is_some() {
-        return false;
-    }
     let m = st.active_rows.len();
     let mut col_deg = vec![0u8; st.num_vars()];
     for i in 0..m {
@@ -47,6 +44,9 @@ pub(super) fn eliminate_singleton_ineq_cols(st: &mut PresolveState<'_>, budget: 
         if try_eliminate_singleton_ineq_in_row(st, i, &col_deg, obj_sign) {
             changed = true;
         }
+    }
+    if changed {
+        st.verify_debug_witness("presolve_singleton_ineq");
     }
     changed
 }
@@ -206,11 +206,13 @@ fn apply_singleton_ineq_elim(
         }
         sub_terms.push((k, -a_k / a_j));
     }
+    let offset = limit_rhs / a_j;
+    st.witness_linear_sub(elim, offset, &sub_terms, "presolve_singleton_ineq");
     st.work_obj[elim] = 0.0;
     st.substituted[elim] = true;
     st.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
         elim_orig: elim,
-        offset: limit_rhs / a_j,
+        offset,
         terms: sub_terms,
     }));
     st.stats.vars_substituted += 1;
@@ -221,6 +223,8 @@ fn apply_singleton_ineq_elim(
     if !new_lhs.is_finite() && !new_rhs.is_finite() {
         st.active_rows[i] = false;
         st.stats.rows_removed += 1;
+    } else {
+        st.check_row_paranoia(i, "presolve_sing_ineq_le", "presolve_sing_ineq_ge");
     }
 }
 
@@ -395,6 +399,9 @@ pub(super) fn eliminate_doubleton_ineq_cols(st: &mut PresolveState<'_>, budget: 
             break;
         }
     }
+    if changed {
+        st.verify_debug_witness("presolve_doubleton_ineq");
+    }
     changed
 }
 
@@ -408,9 +415,6 @@ fn try_eliminate_doubleton_col(
 ) -> bool {
     let (ci, j) = cand;
     let c_min = obj_sign * st.work_obj[j];
-    if st.debug_sol.is_some() && c_min.abs() > 1e-12 {
-        return false;
-    }
     let d_rows = locks.down_slice(ci);
     let u_rows = locks.up_slice(ci);
     let can_sub_lo = d_rows.len() == 1 && c_min >= 0.0;
@@ -438,23 +442,21 @@ fn try_eliminate_doubleton_col(
     }
 
     if targets.len() == 1 {
-        if st.row_cols[r_sub].len() + st.row_cols[targets[0].0].len() > 128 {
-            return false;
-        }
-        if count_unfixed_nz(st, r_sub) < 2 {
+        if st.row_cols[r_sub].len() + st.row_cols[targets[0].0].len() > 128
+            || count_unfixed_nz(st, r_sub) < 2
+        {
             return false;
         }
     } else {
-        if targets.iter().any(|&(r, _)| st.row_cols[r].len() > 64) {
-            return false;
-        }
         let max_sub = match targets.len() {
             2 => 5,
             3 => 3,
             _ => 2,
         };
         let sub_unfixed = count_unfixed_nz(st, r_sub);
-        if sub_unfixed < 2 || sub_unfixed > max_sub {
+        if targets.iter().any(|&(r, _)| st.row_cols[r].len() > 64)
+            || !(2..=max_sub).contains(&sub_unfixed)
+        {
             return false;
         }
     }
@@ -531,36 +533,27 @@ fn row_implies_bound(
     if a.abs() < 1e-9 {
         return false;
     }
-    let act = if let Some(cached) = row_acts[r] {
-        cached
+    let act = *row_acts[r].get_or_insert_with(|| {
+        compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub)
+    });
+    let use_lhs = check_lb == (a > 0.0);
+    let imp = if use_lhs && st.row_lhs[r].is_finite() {
+        act.max_without(a, st.lb[j], st.ub[j])
+            .map(|mx| (st.row_lhs[r] - mx) / a)
+    } else if !use_lhs && st.row_rhs[r].is_finite() {
+        act.min_without(a, st.lb[j], st.ub[j])
+            .map(|mn| (st.row_rhs[r] - mn) / a)
     } else {
-        let computed = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
-        row_acts[r] = Some(computed);
-        computed
+        None
     };
-    if check_lb {
-        let imp = if a > 0.0 && st.row_lhs[r].is_finite() {
-            act.max_without(a, st.lb[j], st.ub[j])
-                .map(|mx| (st.row_lhs[r] - mx) / a)
-        } else if a < 0.0 && st.row_rhs[r].is_finite() {
-            act.min_without(a, st.lb[j], st.ub[j])
-                .map(|mn| (st.row_rhs[r] - mn) / a)
-        } else {
-            None
-        };
-        imp.is_some_and(|v| v.is_finite() && v >= bound - 1e-9)
-    } else {
-        let imp = if a > 0.0 && st.row_rhs[r].is_finite() {
-            act.min_without(a, st.lb[j], st.ub[j])
-                .map(|mn| (st.row_rhs[r] - mn) / a)
-        } else if a < 0.0 && st.row_lhs[r].is_finite() {
-            act.max_without(a, st.lb[j], st.ub[j])
-                .map(|mx| (st.row_lhs[r] - mx) / a)
-        } else {
-            None
-        };
-        imp.is_some_and(|v| v.is_finite() && v <= bound + 1e-9)
-    }
+    imp.is_some_and(|v| {
+        v.is_finite()
+            && if check_lb {
+                v >= bound - 1e-9
+            } else {
+                v <= bound + 1e-9
+            }
+    })
 }
 
 fn apply_doubleton_sub(
@@ -590,6 +583,7 @@ fn apply_doubleton_sub(
             sub_terms.push((k, -a_k / a_sub));
         }
     }
+    st.witness_linear_sub(elim, offset, &sub_terms, "presolve_doubleton_ineq");
 
     let obj_e = st.work_obj[elim];
     if obj_e != 0.0 {

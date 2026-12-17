@@ -202,7 +202,7 @@ fn enumerate_single_row(
     for (t, &(j, _, _)) in slice.bins.iter().enumerate().take(k) {
         let bit = 1u64 << t;
         if (always_1 & bit) != 0 {
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(j as u32), 1.0, 1.0, "presolve_row_enum_fix1");
             }
             st.lb[j] = 1.0;
@@ -211,7 +211,7 @@ fn enumerate_single_row(
             fixed_bits |= bit;
             changed = true;
         } else if (always_0 & bit) != 0 {
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(j as u32), 0.0, 0.0, "presolve_row_enum_fix0");
             }
             st.lb[j] = 0.0;

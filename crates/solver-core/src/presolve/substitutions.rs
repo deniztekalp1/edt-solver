@@ -183,7 +183,7 @@ fn transfer_two_var_bounds(
         return false;
     }
     if new_l > st.lb[target] + BOUND_TOL || new_u < st.ub[target] - BOUND_TOL {
-        if let Some(dbg) = st.debug_sol {
+        if let Some(dbg) = st.debug_sol.as_ref() {
             dbg.check_var_bound(ColIdx(target as u32), new_l, new_u, "presolve_two_var_sub");
         }
         st.lb[target] = new_l;

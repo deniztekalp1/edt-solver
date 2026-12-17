@@ -498,15 +498,16 @@ pub fn run_branch_and_bound(
         budget,
         obj_is_integral,
     };
-    let ready = match solve_root_with_restarts(&root_env, *prob, trace, cut_hook) {
+    let mut ready = match solve_root_with_restarts(&root_env, *prob, trace, cut_hook) {
         RootOutcome::Finished(out) => return *out,
         RootOutcome::Ready(r) => *r,
     };
+    let ready_dbg = ready.debug_sol.take();
 
     let env = TreeEnv {
         orig_problem: prob.orig,
         config,
-        debug_sol,
+        debug_sol: ready_dbg.as_ref().or(debug_sol),
         budget,
         obj_is_integral,
         effective_node_limit: match (budget.node_limit(), config.max_nodes) {

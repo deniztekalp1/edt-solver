@@ -262,7 +262,7 @@ fn apply_weight1_parity(st: &mut PresolveState<'_>, c: usize, need_odd: bool) ->
         return PassResult::Infeasible;
     }
     if nl > st.lb[c] + 1e-7 || nu < st.ub[c] - 1e-7 {
-        if let Some(dbg) = st.debug_sol {
+        if let Some(dbg) = st.debug_sol.as_ref() {
             dbg.check_var_bound(ColIdx(c as u32), nl, nu, label);
         }
         st.lb[c] = nl;
@@ -286,7 +286,7 @@ fn add_weight2_binary_eq(st: &mut PresolveState<'_>, c0: usize, c1: usize, rhs_o
         return false;
     }
     let (v1, rhs) = if rhs_odd { (1.0, 1.0) } else { (-1.0, 0.0) };
-    if let Some(dbg) = st.debug_sol {
+    if let Some(dbg) = st.debug_sol.as_ref() {
         dbg.check_le_cut(
             &[ColIdx(c0 as u32), ColIdx(c1 as u32)],
             &[1.0, v1],

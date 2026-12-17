@@ -13,12 +13,31 @@ use crate::problem::{MipProblem, ObjSense};
 pub struct DebugSolution {
     pub values: Vec<f64>,
     pub tol: f64,
+    /// Optional original-space unmapped witness used by `min_obj` after presolve
+    /// dual reductions or parallel-column merges transform reduced coordinates.
+    orig_values: Option<Vec<f64>>,
 }
 
 impl DebugSolution {
     #[must_use]
     pub const fn new(values: Vec<f64>, tol: f64) -> Self {
-        Self { values, tol }
+        Self {
+            values,
+            tol,
+            orig_values: None,
+        }
+    }
+
+    /// Attaches an original-space witness vector used when evaluating `min_obj` on `orig`.
+    #[must_use]
+    pub fn with_orig_values(mut self, orig_values: Vec<f64>) -> Self {
+        self.orig_values = Some(orig_values);
+        self
+    }
+
+    /// Updates the original-space witness vector in place.
+    pub(crate) fn set_orig_values(&mut self, orig_values: Vec<f64>) {
+        self.orig_values = Some(orig_values);
     }
 
     /// Projects this original-space debug solution onto a reduced variable mapping.
@@ -31,13 +50,15 @@ impl DebugSolution {
         Self {
             values,
             tol: self.tol,
+            orig_values: None,
         }
     }
 
     /// Returns the objective of `x*` in canonical minimization form.
     #[must_use]
     pub fn min_obj(&self, orig: &MipProblem) -> f64 {
-        let v = orig.eval_obj(&self.values);
+        let vals = self.orig_values.as_deref().unwrap_or(&self.values);
+        let v = orig.eval_obj(vals);
         match orig.obj_sense {
             ObjSense::Minimize => v,
             ObjSense::Maximize => -v,

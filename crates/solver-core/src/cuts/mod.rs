@@ -933,7 +933,7 @@ mod tests {
         let env = CutEnv {
             reduced: &pre.reduced,
             map: &pre.map,
-            debug_sol: Some(&dbg),
+            debug_sol: pre.debug_sol.as_ref().or(Some(&dbg)),
             cut_cfg: &cfg,
         };
         let added = run_root_cut_loop(

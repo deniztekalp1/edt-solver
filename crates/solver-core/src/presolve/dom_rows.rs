@@ -299,7 +299,7 @@ fn apply_subset_partition_pair(
             return false;
         }
         if st.ub[c2] > lb + BOUND_TOL {
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(c2 as u32), lb, lb, "presolve_subset_partition");
             }
             st.ub[c2] = lb;
@@ -702,10 +702,24 @@ mod tests {
             ],
         );
         let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0, 0.0, 0.0], 1e-6);
-        let pre = presolve_mip(&prob, Some(&dbg));
+        let mut toggles = crate::toggles::SolverToggles::default();
+        toggles.disable(crate::toggles::Component::SingletonCol);
+        toggles.disable(crate::toggles::Component::ParallelCols);
+        let pre = crate::presolve::presolve_mip_with_options(
+            &prob,
+            Some(&dbg),
+            crate::budget::Budget::unbounded(),
+            &toggles,
+        );
         assert_eq!(pre.map.fixed_values[3], Some(0.0));
         assert_eq!(pre.map.fixed_values[4], Some(0.0));
-        let out = solve_mip(&prob, &SolveConfig::default());
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                debug_solution: Some(dbg),
+                ..SolveConfig::default()
+            },
+        );
         assert_eq!(out.stats.primal_bound, Some(2.0));
     }
 

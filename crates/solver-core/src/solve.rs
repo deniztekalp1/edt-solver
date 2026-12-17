@@ -185,10 +185,15 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         map: &ctx.pre.map,
         initial_conflicts: &ctx.pre.binary_conflicts,
     };
+    let search_dbg = ctx
+        .pre
+        .debug_sol
+        .as_ref()
+        .or(ctx.config.debug_solution.as_ref());
     let mut out = run_branch_and_bound(
         &sp,
         &search_cfg,
-        ctx.config.debug_solution.as_ref(),
+        search_dbg,
         ctx.budget,
         trace,
         Some(&mut hook),
@@ -200,7 +205,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         scaled.as_ref(),
         &mut out,
         fallback_dual,
-        ctx.config.debug_solution.as_ref(),
+        search_dbg,
         enable_lattice,
     );
     let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);

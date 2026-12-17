@@ -254,7 +254,7 @@ fn process_fbbt_row(
             if eff_l > eff_u + BOUND_TOL {
                 return RowFbbtStep::Infeasible;
             }
-            if let Some(dbg) = st.debug_sol {
+            if let Some(dbg) = st.debug_sol.as_ref() {
                 dbg.check_var_bound(ColIdx(j as u32), eff_l, eff_u, "presolve_fbbt");
             }
             st.lb[j] = eff_l;
