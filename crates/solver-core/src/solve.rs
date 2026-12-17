@@ -87,11 +87,12 @@ pub struct SolveOutput {
 /// Runs the MIP solver on `problem` with `config`.
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
+    let time_limit_s = sanitize_time_limit_s(config.time_limit_s);
     let work_session = WorkSession::new(config.work_limit);
     let solve_timer = Timer::start_scaled(config.clock_scale);
     let budget = Budget::from_config(
         config.deterministic,
-        config.time_limit_s,
+        time_limit_s,
         config.node_limit,
         config.lp_iter_limit,
     )
@@ -105,7 +106,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     }];
 
     let presolve_timer = Timer::start_scaled(config.clock_scale);
-    let presolve_cap = (config.time_limit_s * 0.45).clamp(0.2, 15.0);
+    let presolve_cap = (time_limit_s * 0.45).clamp(0.2, 15.0);
     let pre = presolve_mip_with_options(
         problem,
         config.debug_solution.as_ref(),
@@ -278,9 +279,18 @@ fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutp
     )
 }
 
+fn sanitize_time_limit_s(time_limit_s: f64) -> f64 {
+    if time_limit_s.is_nan() {
+        f64::INFINITY
+    } else {
+        time_limit_s.max(0.0)
+    }
+}
+
 fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, CutConfig) {
+    let time_limit_s = sanitize_time_limit_s(config.time_limit_s);
     let search_cfg = SearchConfig {
-        time_limit_s: config.time_limit_s,
+        time_limit_s,
         seed: config.seed,
         threads: config.threads.max(1),
         verbose: config.verbose,
@@ -295,7 +305,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         max_rounds: 24,
         max_cuts_per_round: 60,
         max_active_cuts: 450,
-        time_budget_s: (config.time_limit_s * 0.28).clamp(0.1, 2.0),
+        time_budget_s: (time_limit_s * 0.28).clamp(0.1, 2.0),
         seed: config.seed,
         threads: config.threads.max(1),
         budget,

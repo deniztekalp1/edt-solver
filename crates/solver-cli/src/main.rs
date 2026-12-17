@@ -1,8 +1,9 @@
 //! Command-line interface for the MIP solver (`solve`, `inspect`, `check`, `lp`, `gpu-bench`).
 //!
 //! Exit codes:
-//! - `0`: Optimal/infeasible/unbounded proven, or `inspect`/`check` succeeded.
-//! - `2`: Hit time limit, node limit, or LP iteration limit without proving optimality.
+//! - `0`: Optimal/infeasible/unbounded proven, or `inspect`/`check`/`gpu-bench` succeeded.
+//! - `2`: Hit time, node, LP iteration, or work limit without proving optimality.
+//! - `3`: Solver terminated with `Unknown` status.
 //! - `10`: Verification failure, parse error, or I/O error.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -32,13 +33,23 @@ struct Cli {
     command: Command,
 }
 
+fn parse_time_limit(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --time-limit '{raw}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("--time-limit must be finite and >= 0, got '{raw}'"));
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 struct SolveArgs {
     /// Path to the input `.mps` or `.mps.gz` problem file.
     mps: PathBuf,
     /// Wall-clock time limit in seconds (ignored when `--deterministic` is set).
-    #[arg(long, default_value_t = 60.0)]
+    #[arg(long, default_value_t = 60.0, value_parser = parse_time_limit)]
     time_limit: f64,
     /// Number of worker threads (1 = deterministic single-threaded).
     #[arg(long, default_value_t = 1)]
@@ -172,7 +183,7 @@ enum Command {
         /// Path to the input `.mps` or `.mps.gz` file.
         mps: PathBuf,
         /// Wall-clock time limit in seconds.
-        #[arg(long, default_value_t = 30.0)]
+        #[arg(long, default_value_t = 30.0, value_parser = parse_time_limit)]
         time_limit: f64,
         /// Fixed random seed.
         #[arg(long, default_value_t = 42)]
@@ -312,7 +323,11 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         );
     }
 
-    let code = match output.stats.status {
+    Ok(exit_code_for_status(output.stats.status))
+}
+
+fn exit_code_for_status(status: SolveStatus) -> ExitCode {
+    match status {
         SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Unbounded => {
             ExitCode::SUCCESS
         }
@@ -320,9 +335,8 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         | SolveStatus::NodeLimit
         | SolveStatus::IterationLimit
         | SolveStatus::WorkLimit => ExitCode::from(2),
-        SolveStatus::Unknown => ExitCode::from(10),
-    };
-    Ok(code)
+        SolveStatus::Unknown => ExitCode::from(3),
+    }
 }
 
 fn run_inspect(mps: &Path, json: bool) -> Result<ExitCode, String> {
@@ -740,6 +754,33 @@ mod tests {
         assert!(
             Cli::try_parse_from(["solver", "solve", "dummy.mps", "--time-limit", "0"]).is_ok(),
             "solve rejected valid --time-limit 0"
+        );
+    }
+
+    #[test]
+    fn exit_code_for_status_separates_unknown_from_io_errors() {
+        use super::exit_code_for_status;
+        use std::process::ExitCode;
+
+        let dbg = |code: ExitCode| format!("{code:?}");
+        for status in [
+            SolveStatus::Optimal,
+            SolveStatus::Infeasible,
+            SolveStatus::Unbounded,
+        ] {
+            assert_eq!(dbg(exit_code_for_status(status)), dbg(ExitCode::SUCCESS));
+        }
+        for status in [
+            SolveStatus::TimeLimit,
+            SolveStatus::NodeLimit,
+            SolveStatus::IterationLimit,
+            SolveStatus::WorkLimit,
+        ] {
+            assert_eq!(dbg(exit_code_for_status(status)), dbg(ExitCode::from(2)));
+        }
+        assert_eq!(
+            dbg(exit_code_for_status(SolveStatus::Unknown)),
+            dbg(ExitCode::from(3))
         );
     }
 }
