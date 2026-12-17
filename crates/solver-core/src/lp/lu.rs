@@ -55,11 +55,6 @@ pub struct BasisFactor {
     pub(super) u_cols: SparseLists,
     /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
     pub(super) u_rows: SparseLists,
-    /// Doubly-linked topological order of `U` (`u_head` earliest, `u_tail` latest).
-    pub(super) u_head: usize,
-    pub(super) u_tail: usize,
-    pub(super) u_next: Vec<usize>,
-    pub(super) u_prev: Vec<usize>,
 
     pub(super) lu_nnz: usize,
     pub(super) initial_u_nnz: usize,
@@ -122,7 +117,6 @@ impl BasisFactor {
     #[must_use]
     pub fn new(dim: usize) -> Self {
         let perm: Vec<usize> = (0..dim).collect();
-        let (u_head, u_tail, u_next, u_prev) = identity_order(dim);
         Self {
             dim,
             row_perm: perm.clone(),
@@ -138,10 +132,6 @@ impl BasisFactor {
             u_diag: vec![1.0; dim],
             u_cols: SparseLists::new(dim),
             u_rows: SparseLists::new(dim),
-            u_head,
-            u_tail,
-            u_next,
-            u_prev,
             lu_nnz: dim,
             initial_u_nnz: 0,
             u_nnz: 0,
@@ -237,10 +227,6 @@ impl BasisFactor {
             self.u_diag.clear();
             self.u_cols.clear_and_resize(0);
             self.u_rows.clear_and_resize(0);
-            self.u_head = usize::MAX;
-            self.u_tail = usize::MAX;
-            self.u_next.clear();
-            self.u_prev.clear();
             self.lu_nnz = 0;
             self.initial_u_nnz = 0;
             self.u_nnz = 0;
@@ -492,7 +478,6 @@ impl BasisFactor {
         // Pack permuted U rows and columns into contiguous flat arenas.
         let u_nnz = build_u_pair(&mut self.u_rows, &mut self.u_cols, &u_raw_rows, &col_inv);
 
-        let (u_head, u_tail, u_next, u_prev) = identity_order(dim);
         let lu_nnz = l_col_vals.len() + u_nnz + dim;
 
         self.row_perm = row_perm;
@@ -506,10 +491,6 @@ impl BasisFactor {
         self.l_row_cols = l_row_cols;
         self.l_row_vals = l_row_vals;
         self.u_diag = u_diag;
-        self.u_head = u_head;
-        self.u_tail = u_tail;
-        self.u_next = u_next;
-        self.u_prev = u_prev;
         self.lu_nnz = lu_nnz;
         self.initial_u_nnz = u_nnz;
         self.u_nnz = u_nnz;
@@ -647,24 +628,7 @@ impl BasisFactor {
         }
         self.u_cols.replace_list(k, &self.seeds_buf);
 
-        // 5. Move `k` to the tail of the doubly-linked topological order in O(1).
-        if k != self.u_tail {
-            let prev = self.u_prev[k];
-            let next = self.u_next[k];
-            if prev == usize::MAX {
-                self.u_head = next;
-            } else {
-                self.u_next[prev] = next;
-            }
-            if next != usize::MAX {
-                self.u_prev[next] = prev;
-            }
-            let old_tail = self.u_tail;
-            self.u_next[old_tail] = k;
-            self.u_prev[k] = old_tail;
-            self.u_next[k] = usize::MAX;
-            self.u_tail = k;
-        }
+        // 5. Move `k` to the topological tail of `U`.
         self.adaptive.mark_u_moved(k);
 
         // 6. Append non-empty row-eta to flat arena.
@@ -732,9 +696,22 @@ impl BasisFactor {
             }
         }
 
-        // 4. Backward solve U z = y walking reverse topological order (u_tail -> u_prev).
-        let mut cur = self.u_tail;
-        while cur != usize::MAX {
+        // 4. Backward solve U z = y walking reverse topological order sequentially.
+        self.solve_u_dense_backward();
+
+        // 5. Unpermute: rhs[col_perm[k]] = work[k]
+        for k in 0..m {
+            rhs[self.col_perm[k]] = self.work[k];
+            self.work[k] = 0.0;
+        }
+    }
+
+    /// Sequential reverse-topological `U z = y` solve without linked-list pointer chasing.
+    #[inline]
+    pub(super) fn solve_u_dense_backward(&mut self) {
+        let m = self.dim;
+        for idx in (0..self.adaptive.u_moved_order.len()).rev() {
+            let cur = self.adaptive.u_moved_order[idx];
             let wk = self.work[cur];
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
@@ -743,13 +720,47 @@ impl BasisFactor {
                     self.work[r] -= val * zk;
                 }
             }
-            cur = self.u_prev[cur];
         }
+        let moved_stamp = self.adaptive.u_moved_stamp;
+        let moved_mark = &self.adaptive.u_moved_mark;
+        for cur in (0..m).rev() {
+            let wk = self.work[cur];
+            if wk != 0.0 && moved_mark[cur] != moved_stamp {
+                let zk = wk / self.u_diag[cur];
+                self.work[cur] = zk;
+                for &(r, val) in self.u_cols.slice(cur) {
+                    self.work[r] -= val * zk;
+                }
+            }
+        }
+    }
 
-        // 5. Unpermute: rhs[col_perm[k]] = work[k]
-        for k in 0..m {
-            rhs[self.col_perm[k]] = self.work[k];
-            self.work[k] = 0.0;
+    /// Sequential forward-topological `U^T z = work` solve without linked-list pointer chasing.
+    #[inline]
+    pub(super) fn solve_ut_dense_forward(&mut self) {
+        let m = self.dim;
+        let moved_stamp = self.adaptive.u_moved_stamp;
+        let moved_mark = &self.adaptive.u_moved_mark;
+        for cur in 0..m {
+            let wk = self.work[cur];
+            if wk != 0.0 && moved_mark[cur] != moved_stamp {
+                let zk = wk / self.u_diag[cur];
+                self.work[cur] = zk;
+                for &(c, val) in self.u_rows.slice(cur) {
+                    self.work[c] -= val * zk;
+                }
+            }
+        }
+        for idx in 0..self.adaptive.u_moved_order.len() {
+            let cur = self.adaptive.u_moved_order[idx];
+            let wk = self.work[cur];
+            if wk != 0.0 {
+                let zk = wk / self.u_diag[cur];
+                self.work[cur] = zk;
+                for &(c, val) in self.u_rows.slice(cur) {
+                    self.work[c] -= val * zk;
+                }
+            }
         }
     }
 
@@ -922,19 +933,8 @@ impl BasisFactor {
             self.work[k] = rhs[self.col_perm[k]];
         }
 
-        // 2. Forward solve U^T z = work walking forward topological order (u_head -> u_next).
-        let mut cur = self.u_head;
-        while cur != usize::MAX {
-            let wk = self.work[cur];
-            if wk != 0.0 {
-                let zk = wk / self.u_diag[cur];
-                self.work[cur] = zk;
-                for &(c, val) in self.u_rows.slice(cur) {
-                    self.work[c] -= val * zk;
-                }
-            }
-            cur = self.u_next[cur];
-        }
+        // 2. Forward solve U^T z = work walking forward topological order sequentially.
+        self.solve_ut_dense_forward();
 
         // 3. Apply Forrest-Tomlin row-etas R_t^{-T}, ..., R_1^{-T} in reverse order.
         for s in (0..self.ft_eta_rows.len()).rev() {
@@ -1098,23 +1098,6 @@ impl BasisFactor {
         }
         self.stamp
     }
-}
-
-fn identity_order(dim: usize) -> (usize, usize, Vec<usize>, Vec<usize>) {
-    if dim == 0 {
-        return (usize::MAX, usize::MAX, Vec::new(), Vec::new());
-    }
-    let mut next = vec![usize::MAX; dim];
-    let mut prev = vec![usize::MAX; dim];
-    for k in 0..dim {
-        if k + 1 < dim {
-            next[k] = k + 1;
-        }
-        if k > 0 {
-            prev[k] = k - 1;
-        }
-    }
-    (0, dim - 1, next, prev)
 }
 
 /// Iterative Gilbert-Peierls DFS on CSR/CSC arrays marking reachable vertices in postorder.

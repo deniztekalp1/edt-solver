@@ -137,7 +137,7 @@ pub(super) struct AdaptiveState {
     // Tracks columns moved to the topological tail of `U` by Forrest-Tomlin updates.
     pub(super) u_moved_mark: Vec<u32>,
     pub(super) u_moved_stamp: u32,
-    pub(super) u_num_moved: usize,
+    pub(super) u_moved_order: Vec<usize>,
 }
 
 impl AdaptiveState {
@@ -154,7 +154,7 @@ impl AdaptiveState {
             summary_bits: vec![0; num_summary],
             u_moved_mark: vec![0; dim],
             u_moved_stamp: 1,
-            u_num_moved: 0,
+            u_moved_order: Vec::with_capacity(64),
         }
     }
 
@@ -184,15 +184,19 @@ impl AdaptiveState {
             self.u_moved_mark.fill(0);
             self.u_moved_stamp = 1;
         }
-        self.u_num_moved = 0;
+        self.u_moved_order.clear();
     }
 
     #[inline]
     pub(super) fn mark_u_moved(&mut self, k: usize) {
-        if self.u_moved_mark[k] != self.u_moved_stamp {
+        if self.u_moved_mark[k] == self.u_moved_stamp {
+            if let Some(pos) = self.u_moved_order.iter().position(|&x| x == k) {
+                self.u_moved_order.remove(pos);
+            }
+        } else {
             self.u_moved_mark[k] = self.u_moved_stamp;
-            self.u_num_moved += 1;
         }
+        self.u_moved_order.push(k);
     }
 
     #[inline]
@@ -328,18 +332,7 @@ impl BasisFactor {
             }
         }
 
-        let mut cur = self.u_tail;
-        while cur != usize::MAX {
-            let wk = self.work[cur];
-            if wk != 0.0 {
-                let zk = wk / self.u_diag[cur];
-                self.work[cur] = zk;
-                for &(r, val) in self.u_cols.slice(cur) {
-                    self.work[r] -= val * zk;
-                }
-            }
-            cur = self.u_prev[cur];
-        }
+        self.solve_u_dense_backward();
 
         for k in 0..m {
             let v = self.work[k];
@@ -364,8 +357,31 @@ impl BasisFactor {
         self.work[k0] = 1.0;
         let mut max_k = k0;
 
-        let mut cur = k0;
-        while cur != usize::MAX {
+        let moved_stamp = self.adaptive.u_moved_stamp;
+        let tail_start = if self.adaptive.u_moved_mark[k0] == moved_stamp {
+            self.adaptive
+                .u_moved_order
+                .iter()
+                .position(|&x| x == k0)
+                .unwrap_or(0)
+        } else {
+            let moved_mark = &self.adaptive.u_moved_mark;
+            for cur in k0..m {
+                let wk = self.work[cur];
+                if wk != 0.0 && moved_mark[cur] != moved_stamp {
+                    max_k = max_k.max(cur);
+                    let zk = wk / self.u_diag[cur];
+                    self.work[cur] = zk;
+                    for &(c, val) in self.u_rows.slice(cur) {
+                        self.work[c] -= val * zk;
+                        max_k = max_k.max(c);
+                    }
+                }
+            }
+            0
+        };
+        for idx in tail_start..self.adaptive.u_moved_order.len() {
+            let cur = self.adaptive.u_moved_order[idx];
             let wk = self.work[cur];
             if wk != 0.0 {
                 max_k = max_k.max(cur);
@@ -376,7 +392,6 @@ impl BasisFactor {
                     max_k = max_k.max(c);
                 }
             }
-            cur = self.u_next[cur];
         }
 
         for s in (0..self.ft_eta_rows.len()).rev() {
@@ -515,11 +530,10 @@ impl BasisFactor {
     }
 
     fn ordered_u_solve(&mut self) {
-        // 4a. Moved topological tail in reverse order (`u_tail -> u_prev`).
+        // 4a. Moved topological tail in reverse order (`u_moved_order`).
         let moved_stamp = self.adaptive.u_moved_stamp;
-        let mut cur = self.u_tail;
-        for _ in 0..self.adaptive.u_num_moved {
-            debug_assert_ne!(cur, usize::MAX);
+        for idx in (0..self.adaptive.u_moved_order.len()).rev() {
+            let cur = self.adaptive.u_moved_order[idx];
             let wk = self.work[cur];
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
@@ -529,7 +543,6 @@ impl BasisFactor {
                     self.adaptive.set_active(r);
                 }
             }
-            cur = self.u_prev[cur];
         }
 
         // 4b. Unmoved topological prefix in strictly descending index order.
