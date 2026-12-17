@@ -268,7 +268,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         category="reduced-cost-fixing",
         rel_path="crates/solver-core/src/search/submip.rs",
         target=(
-            "            VarStatus::AtLower if d > 1e-6 && lp.col_lb[j].is_finite() => {\n"
+            "            VarStatus::AT_LOWER if d > 1e-6 && lp.col_lb[j].is_finite() => {\n"
             "                let new_ub = (lp.col_lb[j] + gap / d + 1e-6).floor();\n"
             "                if new_ub < lp.col_ub[j] - 0.5 && new_ub >= lp.col_lb[j] - BOUND_TOL {\n"
             "                    let orig_c = ColIdx(map.reduced_to_orig[j] as u32);\n"
@@ -281,7 +281,7 @@ MUTATIONS: tuple[Mutation, ...] = (
             "            }"
         ),
         replacement=(
-            "            VarStatus::AtLower if d > 1e-6 && lp.col_lb[j].is_finite() => {\n"
+            "            VarStatus::AT_LOWER if d > 1e-6 && lp.col_lb[j].is_finite() => {\n"
             "                let new_ub = (lp.col_lb[j] + gap / d + 1e-6).floor();\n"
             "                if new_ub < lp.col_ub[j] - 0.5 && new_ub >= lp.col_lb[j] - BOUND_TOL {\n"
             "                    let bad_lb = (new_ub + 1.0).min(lp.col_ub[j]);\n"
