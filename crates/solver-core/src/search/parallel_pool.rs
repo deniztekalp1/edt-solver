@@ -1,0 +1,476 @@
+use crate::budget::Budget;
+use crate::index::NodeId;
+use crate::lp::{DualSimplexSolver, LpConfig, LpProblem};
+use crate::presolve::PresolveMap;
+use crate::problem::{MipProblem, ObjSense};
+use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
+use crate::search::fbbt::FbbtWork;
+use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
+use crate::search::worker::{ParallelWorker, eval_virtual_slot};
+use crate::search::{TreeEnv, TreeState};
+use crate::stats::LpTelemetry;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+
+pub(super) const MAX_PLUNGE_NODES: usize = 4;
+pub(super) const MAX_PLUNGE_ITERS: u64 = 400;
+
+pub(super) struct StaticTreeData {
+    pub(super) orig_problem: MipProblem,
+    pub(super) reduced: MipProblem,
+    pub(super) map: PresolveMap,
+    pub(super) lp: LpProblem,
+    pub(super) int_vars: Vec<usize>,
+    pub(super) orig_sense: ObjSense,
+    pub(super) obj_is_integral: bool,
+    pub(super) seed: u64,
+}
+
+pub(super) struct RoundSnapshot {
+    pub(super) root_lb: Arc<Vec<f64>>,
+    pub(super) root_ub: Arc<Vec<f64>>,
+    pub(super) conflicts: Arc<ConflictStore>,
+    pub(super) max_activity: f64,
+    pub(super) activity: Arc<Vec<f64>>,
+    pub(super) pseudocosts: Arc<Pseudocosts>,
+    pub(super) inc_min_snap: Option<f64>,
+    pub(super) budget: Budget,
+    pub(super) lp_cfg: LpConfig,
+    pub(super) slot_iter_cap: Option<u64>,
+    pub(super) slot_work_cap: Option<u64>,
+    pub(super) max_plunge_nodes: usize,
+    pub(super) max_plunge_iters: u64,
+}
+
+pub(super) struct SlotInput {
+    pub(super) slot_idx: usize,
+    pub(super) start_node: SearchNode,
+    pub(super) watches: WatchState,
+}
+
+pub(super) struct RoundParams {
+    pub(super) lp_cfg: LpConfig,
+    pub(super) slot_iter_cap: Option<u64>,
+    pub(super) slot_work_cap: Option<u64>,
+    pub(super) max_plunge_nodes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StepNodeMeta {
+    pub(super) branched_var: Option<usize>,
+    pub(super) branch_dir: BranchDir,
+    pub(super) parent_lp_obj: f64,
+    pub(super) parent_frac: f64,
+}
+
+impl StepNodeMeta {
+    pub(super) fn from_node(node: &SearchNode) -> Self {
+        Self {
+            branched_var: node.branched_var,
+            branch_dir: node.branch_dir,
+            parent_lp_obj: node.parent_lp_obj,
+            parent_frac: node.parent_frac,
+        }
+    }
+}
+
+pub(super) enum OptimalStepOutcome {
+    LeafUnresolved {
+        node_safe_min_dual: f64,
+        int_orig_sol: Option<Vec<f64>>,
+    },
+    IntegralLeaf(Vec<f64>),
+    PrunedByBound,
+    AllIntegralUnresolved(f64),
+    Branched(SearchNode),
+}
+
+pub(super) enum SlotStepKind {
+    FbbtInfeasible(SearchNode),
+    LpInfeasible {
+        node: SearchNode,
+        farkas_ray: Option<Vec<(usize, f64)>>,
+        node_lb: Vec<f64>,
+        node_ub: Vec<f64>,
+    },
+    Incomplete {
+        node: SearchNode,
+        budget_throttled: bool,
+    },
+    UnresolvedNumerical(SearchNode),
+    Optimal {
+        meta: StepNodeMeta,
+        node_lp_min_obj: f64,
+        outcome: OptimalStepOutcome,
+    },
+}
+
+pub(super) struct SlotStep {
+    pub(super) depth: u32,
+    pub(super) iters: u64,
+    pub(super) recovered: bool,
+    pub(super) extra_lp_tel: Option<LpTelemetry>,
+    pub(super) kind: SlotStepKind,
+}
+
+pub(super) struct VirtualSlotOutcome {
+    pub(super) slot_idx: usize,
+    pub(super) start_node_id: NodeId,
+    pub(super) watches: WatchState,
+    pub(super) steps: Vec<SlotStep>,
+    pub(super) carry_next: Option<SearchNode>,
+    pub(super) worker_work: u64,
+    pub(super) lp_tel: LpTelemetry,
+}
+
+struct RoundJob {
+    snap: RoundSnapshot,
+    slots: Vec<Mutex<Option<SlotInput>>>,
+    next_slot: AtomicUsize,
+    abort: AtomicBool,
+    results: Vec<Mutex<Option<VirtualSlotOutcome>>>,
+    #[cfg(test)]
+    inject_panic_slot: Option<usize>,
+}
+
+struct PoolSync {
+    generation: u64,
+    shutdown: bool,
+    active_round: Option<Arc<RoundJob>>,
+    workers_done: usize,
+    worker_panicked: bool,
+}
+
+struct PoolShared {
+    state: Mutex<PoolSync>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+pub(super) struct ParallelTreePool {
+    num_threads: usize,
+    shared: Arc<PoolShared>,
+    handles: Vec<JoinHandle<()>>,
+    cached_root_lb: Arc<Vec<f64>>,
+    cached_root_ub: Arc<Vec<f64>>,
+    cached_conflict_key: (usize, usize, u64),
+    cached_conflicts: Arc<ConflictStore>,
+}
+
+impl ParallelTreePool {
+    pub(super) fn new(
+        num_threads: usize,
+        static_data: StaticTreeData,
+        base_solver: &DualSimplexSolver,
+        root_lb: &[f64],
+        root_ub: &[f64],
+        conflicts: &ConflictPool,
+    ) -> Self {
+        let num_threads = num_threads.max(1);
+        let num_rows = static_data.lp.num_rows;
+        let num_cols = static_data.lp.num_cols;
+        let shared_static = Arc::new(static_data);
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolSync {
+                generation: 0,
+                shutdown: false,
+                active_round: None,
+                workers_done: 0,
+                worker_panicked: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+
+        let mut handles = Vec::with_capacity(num_threads);
+        for _ in 0..num_threads {
+            let worker = ParallelWorker {
+                lp_solver: base_solver.clone_fresh_workspace(),
+                fbbt: FbbtWork::new(num_rows),
+                node_lb: vec![0.0; num_cols],
+                node_ub: vec![0.0; num_cols],
+            };
+            let thread_static = Arc::clone(&shared_static);
+            let thread_shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                worker_thread_loop(num_threads, worker, &thread_static, &thread_shared);
+            }));
+        }
+
+        Self {
+            num_threads,
+            shared,
+            handles,
+            cached_root_lb: Arc::new(root_lb.to_vec()),
+            cached_root_ub: Arc::new(root_ub.to_vec()),
+            cached_conflict_key: (conflicts.len(), conflicts.gen_len(), conflicts.epoch()),
+            cached_conflicts: Arc::new(conflicts.store().clone()),
+        }
+    }
+
+    pub(super) fn refresh_cached_refs(
+        &mut self,
+        root_lb: &[f64],
+        root_ub: &[f64],
+        conflicts: &ConflictPool,
+    ) -> (Arc<Vec<f64>>, Arc<Vec<f64>>, Arc<ConflictStore>) {
+        if self.cached_root_lb.as_slice() != root_lb {
+            self.cached_root_lb = Arc::new(root_lb.to_vec());
+        }
+        if self.cached_root_ub.as_slice() != root_ub {
+            self.cached_root_ub = Arc::new(root_ub.to_vec());
+        }
+        let key = (conflicts.len(), conflicts.gen_len(), conflicts.epoch());
+        if self.cached_conflict_key != key {
+            self.cached_conflict_key = key;
+            self.cached_conflicts = Arc::new(conflicts.store().clone());
+        }
+        (
+            Arc::clone(&self.cached_root_lb),
+            Arc::clone(&self.cached_root_ub),
+            Arc::clone(&self.cached_conflicts),
+        )
+    }
+
+    pub(super) fn execute_round(
+        &mut self,
+        snap: RoundSnapshot,
+        inputs: Vec<SlotInput>,
+    ) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
+        self.execute_round_inner(
+            snap,
+            inputs,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn execute_round_inner(
+        &mut self,
+        snap: RoundSnapshot,
+        inputs: Vec<SlotInput>,
+        #[cfg(test)] inject_panic_slot: Option<usize>,
+    ) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
+        let count = inputs.len();
+        let slots = inputs
+            .into_iter()
+            .map(|inp| Mutex::new(Some(inp)))
+            .collect();
+        let results = (0..count).map(|_| Mutex::new(None)).collect();
+        let job = Arc::new(RoundJob {
+            snap,
+            slots,
+            next_slot: AtomicUsize::new(0),
+            abort: AtomicBool::new(false),
+            results,
+            #[cfg(test)]
+            inject_panic_slot,
+        });
+
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.shutdown || guard.worker_panicked {
+            return ((0..count).map(|_| None).collect(), true);
+        }
+        guard.active_round = Some(Arc::clone(&job));
+        guard.workers_done = 0;
+        guard.worker_panicked = false;
+        guard.generation = guard.generation.wrapping_add(1);
+        self.shared.work_cv.notify_all();
+
+        while guard.workers_done < self.num_threads {
+            guard = self
+                .shared
+                .done_cv
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.active_round = None;
+        let panicked = guard.worker_panicked;
+        drop(guard);
+
+        let outcomes = job
+            .results
+            .iter()
+            .map(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            })
+            .collect();
+        (outcomes, panicked)
+    }
+}
+
+impl Drop for ParallelTreePool {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.shutdown = true;
+            guard.active_round = None;
+            self.shared.work_cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(super) fn dispatch_tree_round(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState,
+    params: RoundParams,
+    inputs: Vec<SlotInput>,
+) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
+    let reduced = &st.reduced;
+    let map = &st.map;
+    let lp = &st.lp;
+    let int_vars = &st.int_vars;
+    let lp_solver = &st.lp_solver;
+    let root_lb = &st.root_lb;
+    let root_ub = &st.root_ub;
+    let conflicts = &st.conflicts;
+    let (max_activity, activity) = conflicts.activity_snapshot();
+    let pseudocosts = Arc::new(st.pseudocosts.clone());
+    let inc_min_snap = st.inc.min_obj;
+    let pool = st.par_pool.get_or_insert_with(|| {
+        let static_data = StaticTreeData {
+            orig_problem: env.orig_problem.clone(),
+            reduced: reduced.clone(),
+            map: map.clone(),
+            lp: lp.clone(),
+            int_vars: int_vars.clone(),
+            orig_sense: env.orig_problem.obj_sense,
+            obj_is_integral: env.obj_is_integral,
+            seed: env.config.seed,
+        };
+        ParallelTreePool::new(
+            env.num_workers,
+            static_data,
+            lp_solver,
+            root_lb,
+            root_ub,
+            conflicts,
+        )
+    });
+    let (cached_lb, cached_ub, cached_conflicts) =
+        pool.refresh_cached_refs(root_lb, root_ub, conflicts);
+    let snap = RoundSnapshot {
+        root_lb: cached_lb,
+        root_ub: cached_ub,
+        conflicts: cached_conflicts,
+        max_activity,
+        activity: Arc::new(activity),
+        pseudocosts,
+        inc_min_snap,
+        budget: env.budget.with_work_limit(None),
+        lp_cfg: params.lp_cfg,
+        slot_iter_cap: params.slot_iter_cap,
+        slot_work_cap: params.slot_work_cap,
+        max_plunge_nodes: params.max_plunge_nodes,
+        max_plunge_iters: MAX_PLUNGE_ITERS,
+    };
+    pool.execute_round(snap, inputs)
+}
+
+fn worker_thread_loop(
+    num_threads: usize,
+    mut worker: ParallelWorker,
+    static_data: &StaticTreeData,
+    shared: &PoolShared,
+) {
+    let mut seen_gen = 0u64;
+    loop {
+        let job = {
+            let mut guard = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !guard.shutdown && guard.generation == seen_gen {
+                guard = shared
+                    .work_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            if guard.shutdown {
+                break;
+            }
+            seen_gen = guard.generation;
+            guard.active_round.clone()
+        };
+
+        let failed = if let Some(round) = job {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_worker_round(&mut worker, static_data, &round);
+            }));
+            if res.is_err() {
+                round.abort.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut guard = shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failed {
+            guard.worker_panicked = true;
+        }
+        guard.workers_done += 1;
+        if guard.workers_done == num_threads {
+            shared.done_cv.notify_one();
+        }
+    }
+}
+
+fn run_worker_round(worker: &mut ParallelWorker, static_data: &StaticTreeData, round: &RoundJob) {
+    loop {
+        if round.abort.load(Ordering::Relaxed) {
+            break;
+        }
+        let idx = round.next_slot.fetch_add(1, Ordering::Relaxed);
+        if idx >= round.slots.len() {
+            break;
+        }
+        let input = round.slots[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(slot_input) = input else {
+            continue;
+        };
+        #[cfg(test)]
+        if round.inject_panic_slot == Some(slot_input.slot_idx) {
+            std::panic::resume_unwind(Box::new("simulated persistent worker crash"));
+        }
+        let outcome = eval_virtual_slot(slot_input, worker, static_data, &round.snap);
+        let mut res_guard = round.results[idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *res_guard = Some(outcome);
+    }
+}
+
+#[cfg(test)]
+impl ParallelTreePool {
+    pub(super) fn execute_round_with_injected_panic(
+        &mut self,
+        snap: RoundSnapshot,
+        inputs: Vec<SlotInput>,
+        panic_slot: usize,
+    ) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
+        self.execute_round_inner(snap, inputs, Some(panic_slot))
+    }
+}
