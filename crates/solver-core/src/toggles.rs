@@ -37,6 +37,7 @@ pub enum Component {
     Rounding,
     Diving,
     FeasJump,
+    LocalMip,
     Rens,
     RinsDive,
     RinsSubmip,
@@ -73,6 +74,7 @@ impl Component {
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
+            Self::LocalMip => "local_mip",
             Self::Rens => "rens",
             Self::RinsDive => "rins_dive",
             Self::RinsSubmip => "rins_submip",
@@ -109,6 +111,7 @@ impl Component {
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
+            "local_mip" => Some(Self::LocalMip),
             "rens" => Some(Self::Rens),
             "rins_dive" => Some(Self::RinsDive),
             "rins_submip" => Some(Self::RinsSubmip),
@@ -144,6 +147,7 @@ impl Component {
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
+        Self::LocalMip,
         Self::Rens,
         Self::RinsDive,
         Self::RinsSubmip,
@@ -243,7 +247,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 29);
+        assert_eq!(Component::ALL.len(), 30);
     }
 
     #[test]

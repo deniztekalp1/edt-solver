@@ -11,6 +11,7 @@ use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
+use crate::search::root_local_mip::run_pre_lp_local_mip;
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::run_branch_and_bound;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
@@ -255,6 +256,7 @@ fn solve_root_lp_phase(
 
     if restart_idx == 0 {
         run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
+        run_pre_lp_local_mip(env, st, &lean_lp, &int_vars);
     }
 
     let root_t0 = Timer::start();
