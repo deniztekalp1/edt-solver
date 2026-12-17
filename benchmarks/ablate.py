@@ -60,6 +60,7 @@ ALL_HEURISTICS = [
     "rounding",
     "diving",
     "feas_jump",
+    "local_mip",
     "rens",
     "rins_dive",
     "rins_submip",
