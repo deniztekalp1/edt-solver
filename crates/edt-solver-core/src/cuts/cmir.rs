@@ -72,6 +72,8 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let lp = ctx.lp;
     let pre = AggPrecomp::build(ctx);
     let mut ws = CmirWorkspace::new(lp.num_cols, ctx.orig_num_rows);
+    let init_work_rem = ws.work_rem;
+    let mut scan_work = ctx.orig_num_rows as u64;
 
     for r in 0..ctx.orig_num_rows {
         let start = lp.row_starts[r];
@@ -80,6 +82,7 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
         if row_len == 0 || row_len > 250 {
             continue;
         }
+        scan_work = scan_work.saturating_add(row_len as u64);
         let is_eq = is_eq_row(lp, r);
 
         let mut sides: [(f64, f64); 2] = [(0.0, 0.0); 2];
@@ -142,6 +145,8 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
             retain_top_seed_cuts(seed_agg_cuts, 3, out);
         }
     }
+    let agg_work = init_work_rem.saturating_sub(ws.work_rem) as u64;
+    crate::work::add(scan_work.saturating_add(agg_work).max(1));
 }
 
 /// Retains up to `max_keep` highest-efficacy distinct aggregated cuts for one seed row-side,

@@ -7,7 +7,26 @@
 
 #![allow(clippy::disallowed_types)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Requests graceful interruption of any active solve in this process.
+pub fn request_interrupt() {
+    INTERRUPTED.store(true, Ordering::Release);
+}
+
+/// Clears the process-wide graceful interruption flag.
+pub fn clear_interrupt() {
+    INTERRUPTED.store(false, Ordering::Release);
+}
+
+/// Returns `true` if a graceful external interruption has been requested.
+#[must_use]
+pub fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Timer {
@@ -155,7 +174,7 @@ impl Budget {
 
     #[must_use]
     pub fn is_time_exceeded(&self) -> bool {
-        if self.is_work_exceeded() {
+        if is_interrupted() || self.is_work_exceeded() {
             return true;
         }
         if self.deterministic {
@@ -166,12 +185,12 @@ impl Budget {
 
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.is_time_exceeded() || self.is_work_exceeded()
+        is_interrupted() || self.is_time_exceeded() || self.is_work_exceeded()
     }
 
     #[must_use]
     pub fn remaining_secs(&self) -> f64 {
-        if self.is_work_exceeded() {
+        if is_interrupted() || self.is_work_exceeded() {
             return 0.0;
         }
         if self.deterministic {
@@ -180,6 +199,15 @@ impl Budget {
         match self.deadline {
             Some(d) => d.saturating_duration_since(Instant::now()).as_secs_f64() * self.clock_scale,
             None => f64::INFINITY,
+        }
+    }
+
+    /// Returns a [`Timer`] anchored at the exact same start instant and clock scale as `self`.
+    #[must_use]
+    pub const fn start_timer(&self) -> Timer {
+        Timer {
+            start: self.started_at,
+            clock_scale: self.clock_scale,
         }
     }
 

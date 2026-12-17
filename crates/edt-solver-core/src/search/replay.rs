@@ -4,10 +4,10 @@ use crate::replay_trace::{
     EpochReason, EpochStartInput, NodeLpRecordInput, ReplayHeader, ReplayRecorder,
 };
 use crate::search::TreeState;
+use crate::search::node_lp::NodeLpOut;
 use crate::search::parallel_pool::{OptimalStepOutcome, SlotStepKind, VirtualSlotOutcome};
 use crate::search::root::RootReady;
 use crate::search::types::SearchNode;
-use crate::search::worker::NodeLpOut;
 
 pub(super) struct WorkerReplaySnap {
     pub(super) parent_id: Option<NodeId>,
@@ -71,7 +71,7 @@ pub(super) fn init_replay_state(
     }
 }
 
-impl TreeState {
+impl TreeState<'_, '_> {
     pub(super) fn start_replay_epoch(&mut self, reason: EpochReason) {
         if let Some(ref mut rec) = self.replay {
             let inc_dep = rec.epoch_incumbent_dependent();

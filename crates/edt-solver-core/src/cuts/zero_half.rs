@@ -137,6 +137,8 @@ impl<'a> ZhEmitter<'a> {
 pub(super) fn separate_zero_half_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let best_bound = compute_best_int_bounds(ctx);
     let zh_rows = collect_zh_rows(ctx, &best_bound);
+    let base_work = (ctx.lp.num_cols + ctx.orig_num_rows + zh_rows.len() * 8).max(1) as u64;
+    crate::work::add(base_work);
     if zh_rows.is_empty() {
         return;
     }

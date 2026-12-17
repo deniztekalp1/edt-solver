@@ -166,9 +166,24 @@ pub fn solve_lp_barrier_with_crossover(
     lp: &LpProblem,
     config: &LpConfig,
 ) -> (DualSimplexSolver, LpSolution) {
+    let mut prof = crate::profiler::ComponentProfiler::default();
+    solve_lp_barrier_with_crossover_profiled(lp, config, &mut prof)
+}
+
+/// Like [`solve_lp_barrier_with_crossover`], recording `RootLpBarrier`, `RootLpCrossover`,
+/// fallback `RootLpSimplex`, and `SafeDual` into `profiler`.
+#[must_use]
+pub(crate) fn solve_lp_barrier_with_crossover_profiled(
+    lp: &LpProblem,
+    config: &LpConfig,
+    profiler: &mut crate::profiler::ComponentProfiler,
+) -> (DualSimplexSolver, LpSolution) {
+    use crate::profiler::{ProfileComponent, ProfileMark};
     if lp.num_rows == 0 || lp.trivially_infeasible {
+        let mark = ProfileMark::start();
         let mut solver = DualSimplexSolver::new(lp, config.use_scaling);
         let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, config);
+        profiler.record_lp_split(ProfileComponent::RootLpSimplex, mark, &sol.telemetry);
         return (solver, sol);
     }
 
@@ -186,7 +201,9 @@ pub fn solve_lp_barrier_with_crossover(
         cancel_flag: config.cancel_flag.clone(),
     };
 
+    let bar_mark = ProfileMark::start();
     let bar = solve_barrier(lp, &bar_cfg);
+    profiler.record(ProfileComponent::RootLpBarrier, bar_mark);
     if bar.status == BarrierStatus::TimeLimit && (budget.is_time_exceeded() || is_cancelled(config))
     {
         let solver = DualSimplexSolver::new(lp, config.use_scaling);
@@ -203,6 +220,7 @@ pub fn solve_lp_barrier_with_crossover(
         && !is_cancelled(config)
         && !budget.is_time_exceeded()
     {
+        let cross_mark = ProfileMark::start();
         let basis = build_crossover_basis(lp, point);
         let mut solver = DualSimplexSolver::new(lp, config.use_scaling);
         let cleanup_cfg = LpConfig {
@@ -210,12 +228,20 @@ pub fn solve_lp_barrier_with_crossover(
             ..config.clone()
         };
         let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&basis), &cleanup_cfg);
+        profiler.record_lp_split(
+            ProfileComponent::RootLpCrossover,
+            cross_mark,
+            &sol.telemetry,
+        );
         if is_conclusive_or_stopped(sol.status, &budget, config) {
             return (solver, sol);
         }
     }
 
-    fallback_dual_simplex(lp, config, budget)
+    let fb_mark = ProfileMark::start();
+    let (solver, sol) = fallback_dual_simplex(lp, config, budget);
+    profiler.record_lp_split(ProfileComponent::RootLpSimplex, fb_mark, &sol.telemetry);
+    (solver, sol)
 }
 
 fn fallback_dual_simplex(

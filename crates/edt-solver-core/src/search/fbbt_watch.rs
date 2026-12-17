@@ -75,10 +75,12 @@ impl FbbtWork {
         }
         let mut wlist = std::mem::take(&mut watches.watches[c][slot]);
         let (mut i, mut j, mut conflict, mut tightened) = (0usize, 0usize, false, false);
+        let mut work = 0u64;
 
         while i < wlist.len() {
             let mut w = wlist[i];
             i += 1;
+            work = work.saturating_add(1);
             let (bc, bf) = (w.blocker.0 as usize, w.blocker.1);
             if (bf && ub[bc] < 0.5) || (!bf && lb[bc] > 0.5) {
                 wlist[j] = w;
@@ -102,6 +104,7 @@ impl FbbtWork {
                 continue;
             }
             let other_falsified = (of && lb[oc] > 0.5) || (!of && ub[oc] < 0.5);
+            work = work.saturating_add(clause.len() as u64);
             let (sat_pos, repl_pos, unass_other) =
                 scan_clause_replacement(clause, (p0, p1), other_falsified, lb, ub);
             if let Some(sk) = sat_pos {
@@ -152,6 +155,9 @@ impl FbbtWork {
         }
         wlist.truncate(j);
         watches.watches[c][slot] = wlist;
+        if work > 0 {
+            crate::work::add(work);
+        }
         if conflict {
             ProbePropOutcome::Infeasible
         } else {
@@ -175,11 +181,14 @@ impl FbbtWork {
         }
         let (lb, ub) = bounds;
         let mut tightened = false;
+        let mut bin_work = 0u64;
         loop {
             let mut progressed = false;
             while let Some(c) = self.fixed_bin_queue.pop_front() {
                 progressed = true;
+                bin_work = bin_work.saturating_add(1);
                 if lb[c] > ub[c] + BOUND_TOL {
+                    crate::work::add(bin_work);
                     return ProbePropOutcome::Infeasible;
                 }
                 let fixed_val = if lb[c] > 0.5 {
@@ -190,6 +199,7 @@ impl FbbtWork {
                     continue;
                 };
                 for bw in store.bin_watches_for(c, fixed_val) {
+                    bin_work = bin_work.saturating_add(1);
                     let (oc, of) = (bw.other_col as usize, bw.other_forbid);
                     if (of && ub[oc] < 0.5) || (!of && lb[oc] > 0.5) {
                         continue;
@@ -200,6 +210,7 @@ impl FbbtWork {
                                 cid: bw.cid as usize,
                             });
                         }
+                        crate::work::add(bin_work);
                         return ProbePropOutcome::Infeasible;
                     }
                     if !self.apply_bin_unit(
@@ -210,6 +221,7 @@ impl FbbtWork {
                         bw.cid as usize,
                         record_trail,
                     ) {
+                        crate::work::add(bin_work);
                         return ProbePropOutcome::Infeasible;
                     }
                     tightened = true;
@@ -222,7 +234,10 @@ impl FbbtWork {
                     (c, fixed_val),
                     record_trail,
                 ) {
-                    ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
+                    ProbePropOutcome::Infeasible => {
+                        crate::work::add(bin_work);
+                        return ProbePropOutcome::Infeasible;
+                    }
                     ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
                 }
             }
@@ -230,12 +245,20 @@ impl FbbtWork {
                 break;
             }
             match self.drain_gen_clauses(reduced, lp, (lb, ub), store, record_trail) {
-                ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
+                ProbePropOutcome::Infeasible => {
+                    if bin_work > 0 {
+                        crate::work::add(bin_work);
+                    }
+                    return ProbePropOutcome::Infeasible;
+                }
                 ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
             }
             if !progressed && self.fixed_bin_queue.is_empty() {
                 break;
             }
+        }
+        if bin_work > 0 {
+            crate::work::add(bin_work);
         }
         ProbePropOutcome::Feasible { tightened }
     }
@@ -250,9 +273,11 @@ impl FbbtWork {
     ) -> ProbePropOutcome {
         let (lb, ub) = bounds;
         let mut tightened = false;
+        let mut gen_work = 0u64;
         while let Some((c, lb_increased)) = self.bound_change_queue.pop_front() {
             for &gid in store.gen_clauses_for(c, lb_increased) {
                 let lits = &store.gen_clause(gid).lits;
+                gen_work = gen_work.saturating_add(lits.len() as u64 + 1);
                 let mut satisfied = false;
                 let mut non_falsified = 0usize;
                 let mut unit_lit = None;
@@ -276,16 +301,23 @@ impl FbbtWork {
                     if record_trail {
                         self.trail.conflict = Some(FbbtConflict::GenClause { gid });
                     }
+                    crate::work::add(gen_work);
                     return ProbePropOutcome::Infeasible;
                 }
                 let Some(ul) = unit_lit else {
                     continue;
                 };
                 match self.apply_gen_unit(reduced, lp, (lb, ub), (ul, gid), record_trail) {
-                    ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
+                    ProbePropOutcome::Infeasible => {
+                        crate::work::add(gen_work);
+                        return ProbePropOutcome::Infeasible;
+                    }
                     ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
                 }
             }
+        }
+        if gen_work > 0 {
+            crate::work::add(gen_work);
         }
         ProbePropOutcome::Feasible { tightened }
     }

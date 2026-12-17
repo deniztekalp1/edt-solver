@@ -19,6 +19,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+ctrlc.workspace = true
 edt-solver-core = { path = "../edt-solver-core" }
 edt-solver-mps = { path = "../edt-solver-mps" }
 edt-solver-verify = { path = "../edt-solver-verify" }

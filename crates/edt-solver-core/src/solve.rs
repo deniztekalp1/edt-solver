@@ -3,14 +3,15 @@
 #[path = "solve_metrics.rs"]
 mod metrics;
 
-use crate::budget::{Budget, Timer};
-use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
+use crate::budget::{Budget, Timer, is_interrupted};
+use crate::cuts::{CutConfig, CutEnv, CutLoopProfileCtx, run_root_cut_loop_profiled};
 use crate::gpu::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
 use crate::index::NodeId;
 use crate::lp::LpMethod;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::MipProblem;
+use crate::profiler::{ComponentProfile, ProfileComponent, ProfileMark, merge_profile_maps};
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
 };
@@ -18,14 +19,16 @@ use crate::replay_trace::{
     REPLAY_TRACE_SCHEMA_VERSION, ReplayHeader, ReplayRecorder, ReplayTrace, ReplayTraceConfig,
     disabled_component_names, fingerprint_mip,
 };
-use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound_with_replay};
+use crate::search::{CutHookArgs, SearchConfig, SearchProblem, run_branch_and_bound_with_trace};
 use crate::solve::metrics::{
     FinishMetrics, build_pre_telemetry, build_search_finish_metrics, finish_output,
 };
 use crate::stats::{SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
+use crate::trace_log::{TraceLog, TraceSink};
 use crate::types::VerifiedOutcome;
 use crate::work::WorkSession;
+use std::collections::BTreeMap;
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
@@ -118,9 +121,22 @@ fn build_replay_header(problem: &MipProblem, config: &SolveConfig) -> Option<Rep
 /// Runs the MIP solver on `problem` with `config`.
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
+    solve_mip_with_trace_sink(problem, config, None, None)
+}
+
+/// Runs the MIP solver with an optional live trace sink and periodic heartbeat interval.
+///
+/// Events streamed to `sink` are always unscaled into original problem space, and `Heartbeat`
+/// events are emitted solely to `sink` (never added to `SolveOutput::trace`).
+#[must_use]
+pub fn solve_mip_with_trace_sink(
+    problem: &MipProblem,
+    config: &SolveConfig,
+    sink: Option<TraceSink<'_>>,
+    heartbeat_interval_s: Option<f64>,
+) -> SolveOutput {
     let time_limit_s = sanitize_time_limit_s(config.time_limit_s);
     let work_session = WorkSession::new(config.work_limit);
-    let solve_timer = Timer::start_scaled(config.clock_scale);
     let budget = Budget::from_config(
         config.deterministic,
         time_limit_s,
@@ -129,14 +145,16 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     )
     .with_work_limit(config.work_limit)
     .with_clock_scale(config.clock_scale);
-    let mut trace = vec![TraceEvent::Start {
+    let solve_timer = budget.start_timer();
+    let mut trace = TraceLog::new(sink, heartbeat_interval_s);
+    trace.push(TraceEvent::Start {
         instance: problem.name.clone(),
         num_vars: problem.num_vars(),
         num_rows: problem.num_rows(),
         seed: config.seed,
-    }];
+    });
 
-    let presolve_timer = Timer::start_scaled(config.clock_scale);
+    let presolve_mark = ProfileMark::start_scaled(config.clock_scale);
     let presolve_cap = (time_limit_s * 0.45).clamp(0.2, 15.0);
     let pre = presolve_mip_with_options(
         problem,
@@ -144,8 +162,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         budget.sub_budget(presolve_cap),
         &config.toggles,
     );
-    let presolve_s = presolve_timer.elapsed_s();
-    let pre_telemetry = build_pre_telemetry(problem, &pre);
+    let (pre_telemetry, presolve_s) = build_pre_telemetry(problem, &pre, presolve_mark);
 
     if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
     {
@@ -179,7 +196,31 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     run_search_stage(&ctx, trace)
 }
 
-fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutput {
+fn finish_gpu_early_optimal(
+    ctx: &SolveCtx<'_>,
+    outcome: VerifiedOutcome,
+    heuristics_s: f64,
+    heuristics_work: u64,
+    trace: TraceLog<'_>,
+) -> SolveOutput {
+    let replay =
+        build_replay_header(ctx.problem, ctx.config).map(|h| ReplayRecorder::new(h).finish());
+    let mut tel = ctx.pre_telemetry.clone();
+    let mut gpu_prof = BTreeMap::new();
+    gpu_prof.insert(
+        ProfileComponent::Heuristics.as_str().to_string(),
+        ComponentProfile {
+            calls: 1,
+            time_s: heuristics_s,
+            work_units: heuristics_work,
+        },
+    );
+    merge_profile_maps(&mut tel.profiler, &gpu_prof);
+    let metrics = FinishMetrics::presolve_only(ctx.presolve_s, heuristics_s, tel, replay);
+    ctx.finish(outcome, metrics, trace)
+}
+
+fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput {
     let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let gpu_pre = ctx.config.enable_gpu.then(|| {
         run_gpu_pre_search(
@@ -195,35 +236,29 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
     if let Some(GpuPreSearch::EarlyOptimal {
         outcome,
         heuristics_s,
+        heuristics_work,
     }) = gpu_pre
     {
-        let replay =
-            build_replay_header(ctx.problem, ctx.config).map(|h| ReplayRecorder::new(h).finish());
-        let metrics = FinishMetrics::presolve_only(
-            ctx.presolve_s,
-            heuristics_s,
-            ctx.pre_telemetry.clone(),
-            replay,
-        );
-        return ctx.finish(outcome, metrics, trace);
+        return finish_gpu_early_optimal(ctx, outcome, heuristics_s, heuristics_work, trace);
     }
 
     let (search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
-    let mut hook = |reduced: &MipProblem,
-                    map: &crate::presolve::PresolveMap,
-                    lp: &mut crate::lp::LpProblem,
-                    basis: &mut crate::lp::Basis,
-                    primal: &[f64],
-                    dbg: Option<&DebugSolution>,
-                    lp_iters: &mut u64,
-                    telemetry: &mut SubsystemTelemetry| {
+    let mut hook = |args: &mut CutHookArgs<'_, '_>| {
         let env = CutEnv {
-            reduced,
-            map,
-            debug_sol: dbg,
+            reduced: args.reduced,
+            map: args.map,
+            debug_sol: args.debug_sol,
             cut_cfg: &cut_cfg,
         };
-        run_root_cut_loop(&env, lp, basis, primal, lp_iters, telemetry)
+        let mut pctx = CutLoopProfileCtx {
+            lp_iters: args.lp_iters,
+            telemetry: args.telemetry,
+            profiler: args.profiler,
+            best_root_cut_obj: args.best_root_cut_obj,
+            trace: Some(&mut *args.trace),
+            primal_orig: args.primal_orig,
+        };
+        run_root_cut_loop_profiled(&env, args.lp, args.basis, args.primal, &mut pctx)
     };
 
     let enable_lattice = ctx.config.toggles.is_enabled(Component::Lattice);
@@ -247,15 +282,18 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         .as_ref()
         .or(ctx.config.debug_solution.as_ref());
     let replay_header = build_replay_header(ctx.problem, ctx.config);
-    let mut out = run_branch_and_bound_with_replay(
+    trace.set_lattice_unscale(scaled.as_ref().map(|sc| (sc.step, sc.orig_offset)));
+    let mut out = run_branch_and_bound_with_trace(
         &sp,
         &search_cfg,
         search_dbg,
         ctx.budget,
-        trace,
+        &mut trace,
         Some(&mut hook),
         replay_header,
     );
+    trace.set_lattice_unscale(None);
+    out.trace = trace.take_events();
 
     let outcome = finalize_search_outcome(
         ctx.problem,
@@ -272,9 +310,11 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         outcome,
         gpu_pre,
         &mut metrics.phases.heuristics_s,
+        &mut metrics.telemetry,
         &mut out.trace,
     );
-    ctx.finish(outcome, metrics, out.trace)
+    trace.replace_events(out.trace);
+    ctx.finish(outcome, metrics, trace)
 }
 
 struct SolveCtx<'a> {
@@ -289,7 +329,7 @@ struct SolveCtx<'a> {
 }
 
 impl SolveCtx<'_> {
-    fn finish(&self, o: VerifiedOutcome, m: FinishMetrics, t: Vec<TraceEvent>) -> SolveOutput {
+    fn finish(&self, o: VerifiedOutcome, m: FinishMetrics, t: TraceLog<'_>) -> SolveOutput {
         finish_output(
             self.problem,
             self.config,
@@ -302,8 +342,10 @@ impl SolveCtx<'_> {
     }
 }
 
-fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput {
-    let status = if ctx.budget.is_work_exceeded() {
+fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: TraceLog<'_>) -> SolveOutput {
+    let status = if is_interrupted() {
+        SolveStatus::Interrupted
+    } else if ctx.budget.is_work_exceeded() {
         SolveStatus::WorkLimit
     } else if ctx.budget.is_time_exceeded() {
         SolveStatus::TimeLimit
@@ -361,7 +403,7 @@ fn resolve_presolve_outcome(
     pre: &crate::presolve::PresolveOutput,
     budget: Budget,
     solve_timer: Timer,
-    trace: &mut Vec<TraceEvent>,
+    trace: &mut TraceLog<'_>,
 ) -> Option<VerifiedOutcome> {
     match pre.status {
         PresolveStatus::Infeasible => Some(VerifiedOutcome::new(
@@ -392,7 +434,9 @@ fn resolve_presolve_outcome(
         }),
         PresolveStatus::Reduced => budget.is_time_exceeded().then(|| {
             let dual = compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub);
-            let status = if budget.is_work_exceeded() {
+            let status = if is_interrupted() {
+                SolveStatus::Interrupted
+            } else if budget.is_work_exceeded() {
                 SolveStatus::WorkLimit
             } else {
                 SolveStatus::TimeLimit

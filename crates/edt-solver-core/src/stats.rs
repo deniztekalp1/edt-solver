@@ -1,6 +1,8 @@
 //! Structured solver telemetry, exclusive phase timings, primal-dual integral, and trace events.
 
 use crate::index::NodeId;
+use crate::problem::ObjSense;
+use crate::profiler::ComponentProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -15,6 +17,7 @@ pub enum SolveStatus {
     NodeLimit,
     IterationLimit,
     WorkLimit,
+    Interrupted,
     Unknown,
 }
 
@@ -86,6 +89,12 @@ pub struct LpTelemetry {
     pub factor_time_s: f64,
     #[serde(default)]
     pub solve_time_s: f64,
+    #[serde(default)]
+    pub safe_dual_calls: u64,
+    #[serde(default)]
+    pub safe_dual_time_s: f64,
+    #[serde(default)]
+    pub safe_dual_work: u64,
 }
 
 impl LpTelemetry {
@@ -109,6 +118,9 @@ impl LpTelemetry {
             pricing_time_s: 0.0,
             factor_time_s: 0.0,
             solve_time_s: 0.0,
+            safe_dual_calls: 0,
+            safe_dual_time_s: 0.0,
+            safe_dual_work: 0,
         }
     }
 
@@ -130,6 +142,9 @@ impl LpTelemetry {
         self.pricing_time_s += other.pricing_time_s;
         self.factor_time_s += other.factor_time_s;
         self.solve_time_s += other.solve_time_s;
+        self.safe_dual_calls = self.safe_dual_calls.saturating_add(other.safe_dual_calls);
+        self.safe_dual_time_s += other.safe_dual_time_s;
+        self.safe_dual_work = self.safe_dual_work.saturating_add(other.safe_dual_work);
     }
 }
 
@@ -223,6 +238,8 @@ pub struct SubsystemTelemetry {
     pub lp: LpTelemetry,
     #[serde(default)]
     pub search: SearchTelemetry,
+    #[serde(default)]
+    pub profiler: BTreeMap<String, ComponentProfile>,
 }
 
 impl SubsystemTelemetry {
@@ -273,6 +290,8 @@ pub struct SolveStats {
     pub solver: String,
     pub version: String,
     pub instance: String,
+    #[serde(default)]
+    pub sense: ObjSense,
     pub status: SolveStatus,
     pub primal_bound: Option<f64>,
     pub dual_bound: Option<f64>,
@@ -310,6 +329,19 @@ pub enum TraceEvent {
         node: NodeId,
         primal_bound: f64,
         elapsed_s: f64,
+    },
+    DualBound {
+        node: u64,
+        dual_bound: f64,
+        elapsed_s: f64,
+    },
+    Heartbeat {
+        elapsed_s: f64,
+        nodes: u64,
+        lp_iters: u64,
+        work_units: u64,
+        primal_bound: Option<f64>,
+        dual_bound: Option<f64>,
     },
     Finish {
         status: SolveStatus,
@@ -351,6 +383,11 @@ pub fn compute_primal_dual_integral(trace: &[TraceEvent]) -> f64 {
             TraceEvent::RootBound {
                 dual_bound,
                 elapsed_s,
+            }
+            | TraceEvent::DualBound {
+                dual_bound,
+                elapsed_s,
+                ..
             } => {
                 let dt = (elapsed_s - cur_t).max(0.0);
                 integral += normalized_gap(cur_p, cur_d) * dt;
@@ -369,6 +406,22 @@ pub fn compute_primal_dual_integral(trace: &[TraceEvent]) -> f64 {
                 cur_t = cur_t.max(elapsed_s);
                 if primal_bound.is_finite() {
                     cur_p = Some(primal_bound);
+                }
+            }
+            TraceEvent::Heartbeat {
+                elapsed_s,
+                primal_bound,
+                dual_bound,
+                ..
+            } => {
+                let dt = (elapsed_s - cur_t).max(0.0);
+                integral += normalized_gap(cur_p, cur_d) * dt;
+                cur_t = cur_t.max(elapsed_s);
+                if let Some(p) = primal_bound.filter(|v| v.is_finite()) {
+                    cur_p = Some(p);
+                }
+                if let Some(d) = dual_bound.filter(|v| v.is_finite()) {
+                    cur_d = Some(d);
                 }
             }
             TraceEvent::Finish {

@@ -1,28 +1,28 @@
 //! Root-node solve pipeline: pre-LP Feasibility Jump, root LP, cuts, and handoff to B&B.
 
-use crate::budget::{Budget, Timer};
+use crate::budget::{Budget, Timer, is_interrupted};
 use crate::index::NodeId;
-use crate::lp::{DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus};
+use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
+use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::fbbt::FbbtWork;
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
-use crate::search::heuristics::verify_original_solution;
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::run_pre_lp_local_mip;
-use crate::search::root_lp::solve_root_lp_dispatch;
+use crate::search::root_lp::{resolve_unbounded_root_lp, solve_root_lp_dispatch};
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
-use crate::search::run_branch_and_bound;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
 use crate::search::types::{
-    CutHook, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem, compute_var_locks,
-    gap_closed, round_min_dual, to_min_obj,
+    CutHook, CutHookArgs, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem,
+    compute_var_locks, gap_closed, round_min_dual, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
+use crate::trace_log::TraceLog;
 use crate::types::ExactLpDual;
 
 /// Prepared root state handed off to the main B&B tree when root processing doesn't terminate early.
@@ -42,13 +42,12 @@ pub(super) struct RootReady {
     pub(super) root_min_dual: f64,
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
-    pub(super) trace: Vec<TraceEvent>,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
 }
 
 impl RootReady {
-    fn from_state(st: RootState, iter: RootIterData, fbbt: FbbtWork) -> Self {
+    fn from_state(st: RootState<'_, '_>, iter: RootIterData, fbbt: FbbtWork) -> Self {
         Self {
             reduced: st.reduced,
             map: st.map,
@@ -65,7 +64,6 @@ impl RootReady {
             root_min_dual: st.root_min_dual,
             inc: st.inc,
             metrics: st.metrics,
-            trace: st.trace,
             debug_sol: st.debug_sol,
             root_rc_fixed_any: st.root_rc_fixed_any,
         }
@@ -86,14 +84,15 @@ pub(super) struct RootEnv<'a> {
     pub(super) obj_is_integral: bool,
 }
 
-pub(super) struct RootState {
+pub(super) struct RootState<'a, 'b> {
     pub(super) reduced: MipProblem,
     pub(super) map: PresolveMap,
     pub(super) init_conflicts: Vec<(usize, bool, usize, bool)>,
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
-    pub(super) trace: Vec<TraceEvent>,
+    pub(super) trace: &'a mut TraceLog<'b>,
     pub(super) root_min_dual: f64,
+    pub(super) best_root_cut_obj: f64,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
 }
@@ -113,7 +112,7 @@ pub(super) struct RootIterData {
 
 fn paranoia_check_root_state(
     env: &RootEnv<'_>,
-    st: &RootState,
+    st: &RootState<'_, '_>,
     lp: &LpProblem,
     check_dual: bool,
     context: &str,
@@ -136,7 +135,7 @@ fn paranoia_check_root_state(
 pub(super) fn solve_root_with_restarts(
     env: &RootEnv<'_>,
     prob: SearchProblem<'_>,
-    trace: Vec<TraceEvent>,
+    trace: &mut TraceLog<'_>,
     mut cut_hook: Option<CutHook<'_>>,
 ) -> RootOutcome {
     let mut st = RootState {
@@ -147,6 +146,7 @@ pub(super) fn solve_root_with_restarts(
         metrics: SearchMetrics::start(),
         trace,
         root_min_dual: f64::NEG_INFINITY,
+        best_root_cut_obj: f64::NEG_INFINITY,
         debug_sol: env.debug_sol.cloned(),
         root_rc_fixed_any: false,
     };
@@ -180,11 +180,16 @@ pub(super) fn solve_root_with_restarts(
         st.root_min_dual = st.root_min_dual.max(valid_min_dual);
         paranoia_check_root_state(env, &st, &iter.lp, true, "root_after_cuts");
 
+        let orig_dual = iter.lp.to_orig_obj(st.root_min_dual);
         if restart_idx == 0 {
             st.trace.push(TraceEvent::RootBound {
-                dual_bound: iter.lp.to_orig_obj(st.root_min_dual),
+                dual_bound: orig_dual,
                 elapsed_s: env.budget.elapsed_secs(),
             });
+            st.trace.seed_dual_bound(st.root_min_dual);
+        } else {
+            st.trace
+                .record_dual_bound(0, st.root_min_dual, orig_dual, env.budget.elapsed_secs());
         }
 
         if env.config.enable_heuristics {
@@ -201,7 +206,7 @@ pub(super) fn solve_root_with_restarts(
                 st.inc.orig_obj,
                 st.inc.orig_sol,
                 1,
-                st.trace,
+                st.trace.events(),
             )));
         }
 
@@ -234,25 +239,36 @@ pub(super) fn solve_root_with_restarts(
 
 fn solve_root_lp_phase(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     restart_idx: u32,
 ) -> Result<RootIterData, Box<SearchOutput>> {
+    let setup_mark = ProfileMark::start();
     let n = st.reduced.num_vars();
     let mut lp = LpProblem::from_mip(&st.reduced, None, None);
+    crate::work::add((lp.num_rows + lp.num_cols + lp.row_vals.len()).max(1) as u64);
+    st.metrics
+        .profiler
+        .record(ProfileComponent::RootSetup, setup_mark);
     let symmetry = if env.config.toggles.is_enabled(Component::Symmetry) {
-        let Ok(sym) = detect_and_apply_root_symmetry(
+        let sym_mark = ProfileMark::start();
+        let sym_res = detect_and_apply_root_symmetry(
             &st.reduced,
             &mut lp,
             &st.map,
             st.debug_sol.as_ref(),
             &mut st.init_conflicts,
-        ) else {
+        );
+        st.metrics
+            .profiler
+            .record(ProfileComponent::SymmetryProp, sym_mark);
+        let Ok(sym) = sym_res else {
             return Err(finish_root_infeasible(st, restart_idx));
         };
         sym
     } else {
         SymmetryData::default()
     };
+    let setup2_mark = ProfileMark::start();
     let lean_lp = lp.clone();
     let int_vars: Vec<usize> = (0..n)
         .filter(|&j| {
@@ -264,6 +280,9 @@ fn solve_root_lp_phase(
         .collect();
     let has_continuous = int_vars.len() < n;
     let (down_locks, up_locks) = compute_var_locks(&lp);
+    st.metrics
+        .profiler
+        .record(ProfileComponent::RootSetup, setup2_mark);
 
     if restart_idx == 0 {
         run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
@@ -281,31 +300,7 @@ fn solve_root_lp_phase(
             return Err(Box::new(resolve_unbounded_root_lp(env, st, &lp, &int_vars)));
         }
         LpStatus::TimeLimit | LpStatus::IterationLimit | LpStatus::NumericalError => {
-            let db = if st.root_min_dual.is_finite() {
-                Some(lp.to_orig_obj(st.root_min_dual))
-            } else {
-                root_sol.safe_dual_bound.map(ExactLpDual::value)
-            };
-            let status = if root_sol.status == LpStatus::NumericalError {
-                st.metrics.telemetry.search.numerical_errors += 1;
-                SolveStatus::Unknown
-            } else if env.budget.is_work_exceeded() {
-                SolveStatus::WorkLimit
-            } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-                || root_sol.status == LpStatus::IterationLimit
-            {
-                SolveStatus::IterationLimit
-            } else {
-                SolveStatus::TimeLimit
-            };
-            return Err(Box::new(st.metrics.clone().finish(
-                status,
-                st.inc.orig_obj,
-                db,
-                st.inc.orig_sol.take(),
-                1,
-                std::mem::take(&mut st.trace),
-            )));
+            return Err(finish_root_lp_stopped(env, st, &lp, &root_sol));
         }
         LpStatus::DualCutoff => return Err(finish_root_dual_cutoff(st, &lp, &root_sol)),
         LpStatus::Optimal => {
@@ -373,7 +368,7 @@ fn pre_lp_feas_jump_schedule(nnz: usize) -> [(u64, u64); 2] {
 
 fn run_pre_lp_feas_jump(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
     int_vars: &[usize],
 ) {
@@ -424,91 +419,15 @@ fn run_pre_lp_feas_jump(
             },
             |sol| {
                 st.inc
-                    .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                    .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
             },
         );
     }
 }
 
-fn resolve_unbounded_root_lp(
-    env: &RootEnv<'_>,
-    st: &mut RootState,
-    lp: &LpProblem,
-    int_vars: &[usize],
-) -> SearchOutput {
-    if int_vars.is_empty() || st.inc.orig_sol.is_some() {
-        return st.metrics.clone().finish(
-            SolveStatus::Unbounded,
-            None,
-            None,
-            None,
-            1,
-            std::mem::take(&mut st.trace),
-        );
-    }
-    let mut feas_orig = env.orig_problem.clone();
-    feas_orig.obj_offset = 0.0;
-    for v in &mut feas_orig.vars {
-        v.obj = 0.0;
-    }
-    let mut feas_reduced = st.reduced.clone();
-    feas_reduced.obj_offset = 0.0;
-    for (j, v) in feas_reduced.vars.iter_mut().enumerate() {
-        v.obj = 0.0;
-        v.lb = lp.col_lb[j];
-        v.ub = lp.col_ub[j];
-    }
-    let feas_cfg = SearchConfig {
-        time_limit_s: env.budget.remaining_secs(),
-        seed: env.config.seed.wrapping_add(0x5A5A),
-        threads: 1,
-        verbose: false,
-        enable_strong_branching: env.config.enable_strong_branching,
-        enable_heuristics: true,
-        max_nodes: env.config.max_nodes,
-        allow_submip: false,
-        toggles: env.config.toggles.clone(),
-        lp_method: LpMethod::DualSimplex,
-    };
-    let feas_prob = SearchProblem {
-        orig: &feas_orig,
-        reduced: &feas_reduced,
-        map: &st.map,
-        initial_conflicts: &st.init_conflicts,
-    };
-    let feas_out = run_branch_and_bound(&feas_prob, &feas_cfg, None, env.budget, Vec::new(), None);
-    st.metrics.lp_iters += feas_out.lp_iters;
-    st.metrics.telemetry.lp.merge(&feas_out.telemetry.lp);
-    let total_nodes = 1 + feas_out.nodes;
-    let resolved_status = match feas_out.status {
-        SolveStatus::Infeasible => SolveStatus::Infeasible,
-        SolveStatus::Optimal
-            if feas_out
-                .solution
-                .as_deref()
-                .is_some_and(|s| verify_original_solution(env.orig_problem, s).is_some()) =>
-        {
-            SolveStatus::Unbounded
-        }
-        SolveStatus::NodeLimit => SolveStatus::NodeLimit,
-        SolveStatus::IterationLimit => SolveStatus::IterationLimit,
-        SolveStatus::WorkLimit => SolveStatus::WorkLimit,
-        _ if env.budget.is_work_exceeded() => SolveStatus::WorkLimit,
-        _ => SolveStatus::TimeLimit,
-    };
-    st.metrics.clone().finish(
-        resolved_status,
-        None,
-        None,
-        None,
-        total_nodes,
-        std::mem::take(&mut st.trace),
-    )
-}
-
 fn apply_root_cuts_phase(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
     cut_hook: &mut Option<CutHook<'_>>,
@@ -523,16 +442,20 @@ fn apply_root_cuts_phase(
         return None;
     };
 
-    let added = hook(
-        &st.reduced,
-        &st.map,
-        &mut iter.lp,
-        &mut iter.root_sol.basis,
-        &iter.root_sol.primal,
-        st.debug_sol.as_ref(),
-        &mut st.metrics.lp_iters,
-        &mut st.metrics.telemetry,
-    );
+    let added = hook(&mut CutHookArgs {
+        reduced: &st.reduced,
+        map: &st.map,
+        lp: &mut iter.lp,
+        basis: &mut iter.root_sol.basis,
+        primal: &iter.root_sol.primal,
+        debug_sol: st.debug_sol.as_ref(),
+        lp_iters: &mut st.metrics.lp_iters,
+        telemetry: &mut st.metrics.telemetry,
+        profiler: &mut st.metrics.profiler,
+        best_root_cut_obj: &mut st.best_root_cut_obj,
+        trace: st.trace,
+        primal_orig: st.inc.orig_obj,
+    });
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
         if restart_idx == 0 {
@@ -543,6 +466,7 @@ fn apply_root_cuts_phase(
         return None;
     }
 
+    let lp_mark = ProfileMark::start();
     let mut cut_solver = DualSimplexSolver::new(&iter.lp, true);
     let cfg = LpConfig {
         max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 100_000) as u64,
@@ -555,6 +479,11 @@ fn apply_root_cuts_phase(
         &iter.lp.col_ub,
         Some(&iter.root_sol.basis),
         &cfg,
+    );
+    st.metrics.profiler.record_lp_split(
+        ProfileComponent::CutLpResolve,
+        lp_mark,
+        &after_cuts.telemetry,
     );
     st.metrics.lp_iters += after_cuts.iters;
     st.metrics.telemetry.lp.merge(&cut_solver.take_telemetry());
@@ -595,7 +524,42 @@ fn apply_root_cuts_phase(
     None
 }
 
-fn finish_root_infeasible(st: &mut RootState, restart_idx: u32) -> Box<SearchOutput> {
+fn finish_root_lp_stopped(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    root_sol: &LpSolution,
+) -> Box<SearchOutput> {
+    let db = if st.root_min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.root_min_dual))
+    } else {
+        root_sol.safe_dual_bound.map(ExactLpDual::value)
+    };
+    let status = if is_interrupted() {
+        SolveStatus::Interrupted
+    } else if root_sol.status == LpStatus::NumericalError {
+        st.metrics.telemetry.search.numerical_errors += 1;
+        SolveStatus::Unknown
+    } else if env.budget.is_work_exceeded() {
+        SolveStatus::WorkLimit
+    } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || root_sol.status == LpStatus::IterationLimit
+    {
+        SolveStatus::IterationLimit
+    } else {
+        SolveStatus::TimeLimit
+    };
+    Box::new(st.metrics.clone().finish(
+        status,
+        st.inc.orig_obj,
+        db,
+        st.inc.orig_sol.take(),
+        1,
+        st.trace.events(),
+    ))
+}
+
+fn finish_root_infeasible(st: &mut RootState<'_, '_>, restart_idx: u32) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
         (
@@ -610,12 +574,12 @@ fn finish_root_infeasible(st: &mut RootState, restart_idx: u32) -> Box<SearchOut
     Box::new(
         st.metrics
             .clone()
-            .finish(status, pb, db, sol, 1, std::mem::take(&mut st.trace)),
+            .finish(status, pb, db, sol, 1, st.trace.events()),
     )
 }
 
 fn finish_root_dual_cutoff(
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     lp: &LpProblem,
     sol: &LpSolution,
 ) -> Box<SearchOutput> {
@@ -627,7 +591,7 @@ fn finish_root_dual_cutoff(
             Some(inc_obj),
             st.inc.orig_sol.take(),
             1,
-            std::mem::take(&mut st.trace),
+            st.trace.events(),
         ));
     }
     let db = if st.root_min_dual.is_finite() {
@@ -635,14 +599,16 @@ fn finish_root_dual_cutoff(
     } else {
         sol.safe_dual_bound.map(ExactLpDual::value)
     };
-    Box::new(st.metrics.clone().finish(
-        SolveStatus::TimeLimit,
-        None,
-        db,
-        None,
-        1,
-        std::mem::take(&mut st.trace),
-    ))
+    let status = if is_interrupted() {
+        SolveStatus::Interrupted
+    } else {
+        SolveStatus::TimeLimit
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, None, db, None, 1, st.trace.events()),
+    )
 }
 
 #[cfg(test)]

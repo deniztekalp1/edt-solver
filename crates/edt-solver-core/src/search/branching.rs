@@ -6,6 +6,7 @@ use crate::lp::{
     Basis, DualSimplexSolver, LpConfig, LpProbeOutcome, LpProblem, LpStatus, ProbeParentSnapshot,
 };
 use crate::problem::{MipProblem, ObjSense};
+use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::conflict::ConflictPool;
 use crate::search::fbbt::{FbbtWork, ProbePropOutcome};
 use crate::search::types::{
@@ -199,6 +200,7 @@ pub(super) struct SoundBranchMut<'a> {
     pub(super) lp_iters: &'a mut u64,
     pub(super) sb_lp_iters: &'a mut u64,
     pub(super) telemetry: &'a mut SubsystemTelemetry,
+    pub(super) profiler: &'a mut ComponentProfiler,
 }
 
 fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f64, f64)> {
@@ -248,13 +250,17 @@ pub(super) fn select_branching_decision(
             sb_cands.extend(fracs.iter().take(4).map(|&(j, fd, _)| (j, fd)));
         }
         if !sb_cands.is_empty() {
-            let (sb_t0, sb_before) = (Timer::start(), *state.sb_lp_iters);
+            let (sb_t0, sb_mark, sb_before) =
+                (Timer::start(), ProfileMark::start(), *state.sb_lp_iters);
             state.telemetry.search.strong_branch_calls += 1;
             let res = if ctx.base.threads > 1 && sb_cands.len() >= 2 {
                 run_parallel_strong_branching(ctx, state, &sb_cands)
             } else {
                 run_serial_strong_branching(ctx, state, &sb_cands)
             };
+            state
+                .profiler
+                .record(ProfileComponent::StrongBranching, sb_mark);
             state.telemetry.search.strong_branch_time_s += sb_t0.elapsed_s();
             state.telemetry.search.strong_branch_lp_iters +=
                 state.sb_lp_iters.saturating_sub(sb_before);

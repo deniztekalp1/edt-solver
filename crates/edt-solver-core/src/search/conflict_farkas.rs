@@ -276,8 +276,10 @@ fn accumulate_farkas_ray(
     let inv_max_y = 1.0 / max_y;
     ws.clear_dense();
     let (mut b, mut abs_b_sum) = (0.0_f64, 0.0_f64);
+    let mut work = ray.len() as u64;
     for &(r, raw_y) in ray {
         if r >= lp.num_rows {
+            crate::work::add(work.max(1));
             return None;
         }
         let yr = raw_y * inv_max_y;
@@ -291,14 +293,17 @@ fn accumulate_farkas_ray(
         };
         let term = yr * side;
         if !side.is_finite() || !term.is_finite() {
+            crate::work::add(work.max(1));
             return None;
         }
         b += term;
         abs_b_sum += term.abs();
+        work = work.saturating_add((lp.row_starts[r + 1] - lp.row_starts[r]) as u64);
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
             ws.add_dense(lp.row_cols[pos], yr * lp.row_vals[pos]);
         }
     }
+    crate::work::add(work.max(1));
     (b.is_finite() && !ws.idx.is_empty()).then_some((b, abs_b_sum))
 }
 
@@ -316,6 +321,7 @@ pub(super) fn learn_conflict_from_node(
     if changes.is_empty() || changes.len() > MAX_CONFLICT_CLAUSE_LEN {
         return;
     }
+    crate::work::add(changes.len() as u64);
     let mut lits: Vec<(u32, bool)> = Vec::with_capacity(changes.len());
     for bc in changes {
         let c = bc.col as usize;

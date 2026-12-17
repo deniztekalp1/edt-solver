@@ -6,6 +6,7 @@ use crate::lp::{Basis, LpMethod, LpProblem, LpSolution};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
+use crate::profiler::ComponentProfiler;
 #[allow(unused_imports)]
 pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
 use crate::replay_trace::ReplayTrace;
@@ -15,6 +16,7 @@ use crate::search::{
 };
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
+use crate::trace_log::TraceLog;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -67,17 +69,34 @@ pub struct SearchOutput {
     pub replay_trace: Option<ReplayTrace>,
 }
 
+/// Arguments passed to a root cutting-plane [`CutHook`].
+pub struct CutHookArgs<'a, 'b> {
+    pub reduced: &'a MipProblem,
+    pub map: &'a PresolveMap,
+    pub lp: &'a mut LpProblem,
+    pub basis: &'a mut Basis,
+    pub primal: &'a [f64],
+    pub debug_sol: Option<&'a DebugSolution>,
+    pub lp_iters: &'a mut u64,
+    pub telemetry: &'a mut SubsystemTelemetry,
+    pub profiler: &'a mut ComponentProfiler,
+    pub best_root_cut_obj: &'a mut f64,
+    pub trace: &'a mut TraceLog<'b>,
+    pub primal_orig: Option<f64>,
+}
+
+impl std::fmt::Debug for CutHookArgs<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CutHookArgs")
+            .field("lp_iters", &self.lp_iters)
+            .field("best_root_cut_obj", &self.best_root_cut_obj)
+            .field("primal_orig", &self.primal_orig)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Optional callback hook invoked after root LP to add valid cutting planes.
-pub type CutHook<'a> = &'a mut dyn FnMut(
-    &MipProblem,
-    &PresolveMap,
-    &mut LpProblem,
-    &mut Basis,
-    &[f64],
-    Option<&DebugSolution>,
-    &mut u64,
-    &mut SubsystemTelemetry,
-) -> usize;
+pub type CutHook<'a> = &'a mut dyn FnMut(&mut CutHookArgs<'_, '_>) -> usize;
 
 /// Single bound tightening applied on the path from root to a B&B node.
 #[derive(Debug, Clone, Copy)]
@@ -246,7 +265,7 @@ impl IncumbentTracker {
         orig_vals: Vec<f64>,
         node_id: NodeId,
         budget: Budget,
-        trace: &mut Vec<TraceEvent>,
+        trace: &mut TraceLog<'_>,
     ) -> bool {
         let Some(orig_obj) = verify_original_solution(orig_problem, &orig_vals) else {
             return false;

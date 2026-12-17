@@ -534,10 +534,15 @@ impl FbbtWork {
         let has_gen = store.has_gen_clauses();
         let mut pops = 0usize;
         let mut terms_left = budget.max_terms;
+        let mut scanned_work = 0u64;
         let mut tightened = false;
+        let mut infeasible = false;
         loop {
             match self.drain_conflict_units(reduced, lp, (lb, ub), (store, watches), record_trail) {
-                ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
+                ProbePropOutcome::Infeasible => {
+                    infeasible = true;
+                    break;
+                }
                 ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
             }
             let Some(i) = self.queue.pop_front() else {
@@ -553,10 +558,20 @@ impl FbbtWork {
                 break;
             };
             terms_left = left;
+            scanned_work = scanned_work.saturating_add(terms as u64 + 1);
             match self.propagate_row(reduced, lp, i, (lb, ub), has_gen, record_trail) {
-                ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
+                ProbePropOutcome::Infeasible => {
+                    infeasible = true;
+                    break;
+                }
                 ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
             }
+        }
+        if scanned_work > 0 {
+            crate::work::add(scanned_work);
+        }
+        if infeasible {
+            return ProbePropOutcome::Infeasible;
         }
         ProbePropOutcome::Feasible { tightened }
     }

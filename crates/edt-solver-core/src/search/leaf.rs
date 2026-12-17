@@ -216,7 +216,7 @@ pub(super) fn resolve_integral_leaf(
     }
 }
 
-fn tighten_root_dual(st: &mut RootState, restart_idx: u32, dual: f64) {
+fn tighten_root_dual(st: &mut RootState<'_, '_>, restart_idx: u32, dual: f64) {
     let valid_dual = match (restart_idx > 0, st.inc.min_obj) {
         (true, Some(bm)) => dual.min(bm),
         _ => dual,
@@ -225,7 +225,7 @@ fn tighten_root_dual(st: &mut RootState, restart_idx: u32, dual: f64) {
 }
 
 fn finish_root_pruned(
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     restart_idx: u32,
     extra_cuts_s: f64,
     by_bound: bool,
@@ -255,13 +255,13 @@ fn finish_root_pruned(
         db,
         s,
         1,
-        std::mem::take(&mut st.trace),
+        st.trace.events(),
     )))
 }
 
 pub(super) fn try_finish_integral_root(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     lp: &LpProblem,
     sol: &mut LpSolution,
     int_vars: &[usize],
@@ -314,7 +314,7 @@ pub(super) fn try_finish_integral_root(
         } => {
             if let Some(vals) = incumbent {
                 st.inc
-                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, &mut st.trace);
+                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, st.trace);
             }
             let tight_dual = node_safe_dual(
                 &tight_sol,
@@ -332,19 +332,15 @@ pub(super) fn try_finish_integral_root(
         } => {
             if let Some(vals) = incumbent {
                 st.inc
-                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, &mut st.trace);
+                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, st.trace);
             }
             tighten_root_dual(st, restart_idx, safe_min_dual);
             return None;
         }
     };
-    let accepted = st.inc.try_accept(
-        env.orig_problem,
-        orig_vals,
-        NodeId(0),
-        env.budget,
-        &mut st.trace,
-    );
+    let accepted = st
+        .inc
+        .try_accept(env.orig_problem, orig_vals, NodeId(0), env.budget, st.trace);
     if !(accepted || (restart_idx > 0 && st.inc.orig_obj.is_some())) {
         return None;
     }
@@ -356,6 +352,8 @@ pub(super) fn try_finish_integral_root(
             dual_bound: obj,
             elapsed_s: env.budget.elapsed_secs(),
         });
+        st.trace
+            .seed_dual_bound(to_min_obj(env.orig_problem.obj_sense, obj));
     }
     Some(Box::new(st.metrics.clone().finish(
         SolveStatus::Optimal,
@@ -363,7 +361,7 @@ pub(super) fn try_finish_integral_root(
         Some(obj),
         st.inc.orig_sol.take(),
         1,
-        std::mem::take(&mut st.trace),
+        st.trace.events(),
     )))
 }
 
@@ -504,14 +502,16 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral: false,
         };
+        let mut trace_log = crate::trace_log::TraceLog::default();
         let mut st = RootState {
             reduced: prob.clone(),
             map: identity_map(2),
             init_conflicts: Vec::new(),
             inc: IncumbentTracker::default(),
             metrics: SearchMetrics::start(),
-            trace: Vec::new(),
+            trace: &mut trace_log,
             root_min_dual: f64::NEG_INFINITY,
+            best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,
         };

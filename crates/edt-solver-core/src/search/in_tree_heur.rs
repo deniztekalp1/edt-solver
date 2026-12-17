@@ -28,7 +28,7 @@ fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
 }
 
 #[inline]
-fn current_global_min_dual(st: &TreeState, node_safe_min_dual: f64) -> f64 {
+fn current_global_min_dual(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> f64 {
     let tree_min = st.open_nodes.peek().map_or(node_safe_min_dual, |top| {
         top.dual_bound.min(node_safe_min_dual)
     });
@@ -36,7 +36,7 @@ fn current_global_min_dual(st: &TreeState, node_safe_min_dual: f64) -> f64 {
 }
 
 #[inline]
-fn budget_allows(env: &TreeEnv<'_>, st: &TreeState, min_rem_s: f64) -> bool {
+fn budget_allows(env: &TreeEnv<'_>, st: &TreeState<'_, '_>, min_rem_s: f64) -> bool {
     env.budget.remaining_secs() > min_rem_s && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
 }
 
@@ -50,7 +50,7 @@ struct NodeHeurInput<'a> {
 /// Returns `true` if the node is now pruned by bound.
 pub(super) fn run_serial_node_heuristics(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node_id: NodeId,
     safe_min_dual: f64,
     lp_sol: &LpSolution,
@@ -77,7 +77,7 @@ pub(super) fn run_serial_node_heuristics(
 
 fn run_node_heur_with_ctx<F>(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     comp: Component,
     n: &NodeHeurInput<'_>,
     opts: (f64, u64, Option<f64>, u64),
@@ -112,14 +112,14 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, n.node_id, env.budget, st.trace)
         },
     )
 }
 
 fn run_node_submip<F>(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     comp: Component,
     n: &NodeHeurInput<'_>,
     opts: (bool, u64, f64, u64),
@@ -157,14 +157,14 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, n.node_id, env.budget, st.trace)
         },
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
     improved
 }
 
-fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_>) -> bool {
+fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeurInput<'_>) -> bool {
     let no_inc = st.inc.min_obj.is_none();
     let ms = st
         .nodes_processed
@@ -202,7 +202,11 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_
 /// Continuously rotates across Diving, Objective/Pure Feasibility Pump, Compact RENS,
 /// and Feasibility Jump while no incumbent exists, strictly bounded by the 18% LP-iter
 /// aggregate work-ratio cap and deterministic LP-iteration spacing.
-fn run_missing_feas_rotation(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_>) -> bool {
+fn run_missing_feas_rotation(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    n: &NodeHeurInput<'_>,
+) -> bool {
     if !st
         .heur
         .missing_feas_ready(st.metrics.lp_iters, st.nodes_processed)
@@ -238,7 +242,7 @@ fn run_missing_feas_rotation(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeur
 
 fn exec_missing_feas_strategy(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
     kind: MissingFeasKind,
 ) -> (bool, bool) {
@@ -321,7 +325,7 @@ fn exec_missing_feas_strategy(
 
 fn run_post_incumbent_swap_polish(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
 ) -> bool {
     let Some(inc_sol) = st.inc.orig_sol.clone() else {
@@ -364,7 +368,7 @@ fn run_post_incumbent_swap_polish(
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, n.node_id, env.budget, st.trace)
         },
     );
     st.heur.swap_polish_lp_iters += st.metrics.lp_iters.saturating_sub(before);
@@ -379,7 +383,7 @@ fn run_post_incumbent_swap_polish(
 /// verified incumbent is accepted while open gap exceeds 0.5%.
 fn run_post_incumbent_improvement(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
 ) -> bool {
     let Some(best_min) = st.inc.min_obj else {
@@ -399,7 +403,7 @@ fn run_post_incumbent_improvement(
 
 fn run_periodic_rins_submip(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
     global_dual: f64,
     open_gap: f64,
@@ -472,7 +476,11 @@ fn run_periodic_rins_submip(
     false
 }
 
-fn run_serial_node_lns(env: &TreeEnv<'_>, st: &mut TreeState, n: &NodeHeurInput<'_>) -> bool {
+fn run_serial_node_lns(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    n: &NodeHeurInput<'_>,
+) -> bool {
     let Some(best_min) = st.inc.min_obj else {
         return false;
     };

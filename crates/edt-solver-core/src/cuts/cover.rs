@@ -20,12 +20,14 @@ struct KnapItem {
 /// and GNS down-lifting of variables at `y_lp == 1`.
 pub(super) fn separate_knapsack_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let mut cut_acc = DenseAcc::new(ctx.lp.num_cols);
+    let mut work = ctx.orig_num_rows as u64;
 
     for r in 0..ctx.orig_num_rows {
         let len = ctx.lp.row_starts[r + 1] - ctx.lp.row_starts[r];
         if !(3..=200).contains(&len) {
             continue;
         }
+        work = work.saturating_add(len as u64);
 
         for dir in 0..2u8 {
             let (sign, raw_rhs) = if dir == 0 {
@@ -44,6 +46,7 @@ pub(super) fn separate_knapsack_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<C
             else {
                 continue;
             };
+            work = work.saturating_add((items.len() * 4) as u64);
 
             let mut best_std: Option<Cut> = None;
             for order_mode in 0..2u8 {
@@ -88,6 +91,7 @@ pub(super) fn separate_knapsack_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<C
             }
         }
     }
+    crate::work::add(work.max(1));
 }
 
 fn extract_binary_knapsack(

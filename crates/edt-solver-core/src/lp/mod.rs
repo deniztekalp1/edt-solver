@@ -16,6 +16,7 @@ pub mod probe;
 mod safe_dual;
 
 pub use crossover::solve_lp_barrier_with_crossover;
+pub(crate) use crossover::solve_lp_barrier_with_crossover_profiled;
 pub use dual_simplex::DualSimplexSolver;
 pub use model::ScaledLpModel;
 pub use probe::{LpProbeOutcome, ProbeParentSnapshot};

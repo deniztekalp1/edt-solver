@@ -56,6 +56,7 @@ struct EqEdge {
 /// single fixed-charge flow rows and bounded (2..=4 row) linking-variable equality aggregations.
 pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let mut cut_acc = DenseAcc::new(ctx.lp.num_cols);
+    let mut work = ctx.orig_num_rows as u64;
 
     for r in 0..ctx.orig_num_rows {
         let start = ctx.lp.row_starts[r];
@@ -63,6 +64,7 @@ pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>)
         if !(2..=MAX_SINGLE_ROW_LEN).contains(&(end - start)) {
             continue;
         }
+        work = work.saturating_add((end - start) as u64);
         separate_row_both_dirs(
             ctx,
             &ctx.lp.row_cols[start..end]
@@ -76,6 +78,7 @@ pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>)
         );
     }
 
+    crate::work::add(work.max(1));
     separate_aggregated_eq_flow_covers(ctx, &mut cut_acc, out);
 }
 
@@ -167,6 +170,7 @@ fn build_eq_link_graph(ctx: &CutContext<'_>) -> Vec<Vec<EqEdge>> {
         });
         edges.truncate(MAX_NEIGHBORS_PER_ROW);
     }
+    crate::work::add((m + lp.num_cols).max(1) as u64);
     adj
 }
 

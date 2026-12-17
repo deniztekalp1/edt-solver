@@ -80,10 +80,6 @@ struct SepInputs<'a> {
     basis: &'a Basis,
 }
 
-fn family_work_units(lp: &LpProblem, generated: usize) -> u64 {
-    (lp.num_rows + lp.num_cols + lp.row_vals.len() / 4 + generated * 16).max(1) as u64
-}
-
 fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
     let t = Timer::start();
     let mut cuts = Vec::new();
@@ -118,15 +114,13 @@ fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
 
 fn merge_family_outcome(
     env: &CutEnv<'_>,
-    lp: &LpProblem,
     outcome: SepOutcome,
     pool: &mut Vec<Cut>,
     telemetry: &mut SubsystemTelemetry,
 ) {
     verify_cuts_paranoia(env, &outcome.cuts, outcome.label);
     let generated = outcome.cuts.len();
-    crate::work::add(outcome.work);
-    crate::work::add(family_work_units(lp, generated));
+    crate::work::add(outcome.work.max(1));
     telemetry.record_cut_generated(outcome.family, generated as u64, outcome.elapsed_s);
     pool.extend(outcome.cuts);
 }
@@ -169,14 +163,14 @@ fn run_serial_cut_pool(
     for (fam, enabled) in non_gmi {
         if enabled {
             let outcome = run_single_family(fam, inputs);
-            merge_family_outcome(env, inputs.ctx.lp, outcome, &mut pool, telemetry);
+            merge_family_outcome(env, outcome, &mut pool, telemetry);
         }
     }
     if round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85
         && toggles.is_enabled(Component::Gmi)
     {
         let outcome = run_single_family(SepFamily::Gmi, inputs);
-        merge_family_outcome(env, inputs.ctx.lp, outcome, &mut pool, telemetry);
+        merge_family_outcome(env, outcome, &mut pool, telemetry);
     }
     pool
 }
@@ -288,7 +282,7 @@ pub(super) fn separate_cut_pool_dispatch(
         if let Ok(mut guard) = slot.into_inner()
             && let Some(outcome) = guard.take()
         {
-            merge_family_outcome(env, lp, outcome, &mut pool, telemetry);
+            merge_family_outcome(env, outcome, &mut pool, telemetry);
         }
     }
     pool

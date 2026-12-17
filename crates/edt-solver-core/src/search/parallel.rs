@@ -1,9 +1,10 @@
-use crate::budget::Budget;
+use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
 use crate::lp::{LpConfig, LpStatus};
+use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
-use crate::search::node::build_node_lp_config;
+use crate::search::node_lp::build_node_lp_config;
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, RoundParams, SlotInput, SlotStep, SlotStepKind,
     StepNodeMeta, VirtualSlotOutcome, dispatch_tree_round,
@@ -18,42 +19,7 @@ use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::Component;
 
-impl TreeState {
-    pub(super) fn drain_carried_into_open(&mut self) {
-        for slot in &mut self.carried_plunge {
-            if let Some(node) = slot.take() {
-                self.open_nodes.push(node);
-            }
-        }
-        self.carry_steps.fill(0);
-    }
-
-    pub(super) fn clear_all_open_nodes(&mut self) {
-        self.open_nodes.clear();
-        self.active_plunge = None;
-        self.plunge_steps = 0;
-        self.carried_plunge.fill(None);
-        self.carry_steps.fill(0);
-    }
-
-    pub(super) fn fathom_carried_plunge(&mut self) {
-        let Some(best_min) = self.inc.min_obj else {
-            return;
-        };
-        for (v, slot) in self.carried_plunge.iter_mut().enumerate() {
-            if slot
-                .as_ref()
-                .is_some_and(|n| gap_closed(best_min, n.dual_bound))
-            {
-                *slot = None;
-                self.carry_steps[v] = 0;
-                self.metrics.telemetry.search.nodes_pruned_bound += 1;
-            }
-        }
-    }
-}
-
-fn assign_node_id(st: &mut TreeState, node: &mut SearchNode) {
+fn assign_node_id(st: &mut TreeState<'_, '_>, node: &mut SearchNode) {
     if node.id == NodeId(0) {
         node.id = NodeId(st.next_node_id);
         st.next_node_id += 1;
@@ -61,13 +27,14 @@ fn assign_node_id(st: &mut TreeState, node: &mut SearchNode) {
 }
 
 fn handle_worker_failure(
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     batch_min_dual: f64,
     outcomes: Vec<Option<VirtualSlotOutcome>>,
 ) {
     for outcome in outcomes.into_iter().flatten() {
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
+        st.metrics.profiler.merge(&outcome.profiler);
         if outcome.slot_idx < st.slot_watches.len() {
             st.slot_watches[outcome.slot_idx] = outcome.watches;
         }
@@ -103,7 +70,7 @@ fn handle_worker_failure(
     );
 }
 
-fn pop_next_open_node(st: &mut TreeState) -> Option<SearchNode> {
+fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
     if let Some(p_node) = st.active_plunge.take() {
         st.plunge_steps = 0;
         if st
@@ -126,7 +93,10 @@ fn pop_next_open_node(st: &mut TreeState) -> Option<SearchNode> {
     Some(top)
 }
 
-fn fill_virtual_slots(st: &mut TreeState, max_rem_nodes: usize) -> Vec<(usize, SearchNode)> {
+fn fill_virtual_slots(
+    st: &mut TreeState<'_, '_>,
+    max_rem_nodes: usize,
+) -> Vec<(usize, SearchNode)> {
     let num_slots = st.carried_plunge.len();
     let mut occupied = Vec::with_capacity(num_slots.min(max_rem_nodes));
     for v in 0..num_slots {
@@ -153,7 +123,10 @@ fn fill_virtual_slots(st: &mut TreeState, max_rem_nodes: usize) -> Vec<(usize, S
     occupied
 }
 
-pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> LoopControl {
+pub(super) fn run_parallel_batch_step(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+) -> LoopControl {
     if check_stop_limits(env, st) {
         return LoopControl::Break;
     }
@@ -234,7 +207,12 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         handle_worker_failure(st, batch_min_dual, outcomes);
         return LoopControl::Break;
     }
-    if merge_virtual_slot_outcomes(env, st, outcomes) {
+    let merge_mark = ProfileMark::start();
+    let stop = merge_virtual_slot_outcomes(env, st, outcomes);
+    st.metrics
+        .profiler
+        .record(ProfileComponent::ParallelMerge, merge_mark);
+    if stop {
         return LoopControl::Break;
     }
     maybe_run_parallel_rins(env, st);
@@ -242,7 +220,7 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
     LoopControl::Continue
 }
 
-fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState) {
+fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
     if env.config.verbose && st.nodes_processed >= st.last_log_nodes + 500 {
         st.last_log_nodes = (st.nodes_processed / 500) * 500;
         let cur_dual = st.current_dual_bound(None);
@@ -258,8 +236,9 @@ fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState) {
     }
 }
 
-fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState, node: &SearchNode) {
+fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &SearchNode) {
     if node.depth <= MAX_CONFLICT_DEPTH {
+        let mark = ProfileMark::start();
         let model = ConflictModel {
             reduced: &st.reduced,
             map: &st.map,
@@ -275,10 +254,13 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState, node: &SearchNode)
             &mut st.conflict_ws,
             (&mut st.fbbt, &mut st.conflicts),
         );
+        st.metrics
+            .profiler
+            .record(ProfileComponent::ConflictAnalysis, mark);
     }
 }
 
-fn record_step_pseudocost(st: &mut TreeState, meta: StepNodeMeta, node_lp_min_obj: f64) {
+fn record_step_pseudocost(st: &mut TreeState<'_, '_>, meta: StepNodeMeta, node_lp_min_obj: f64) {
     if let Some(bvar) = meta.branched_var {
         let gain = (node_lp_min_obj - meta.parent_lp_obj).max(0.0);
         st.pseudocosts
@@ -286,7 +268,7 @@ fn record_step_pseudocost(st: &mut TreeState, meta: StepNodeMeta, node_lp_min_ob
     }
 }
 
-fn step_node_id(st: &mut TreeState, start_node_id: NodeId, step_idx: usize) -> NodeId {
+fn step_node_id(st: &mut TreeState<'_, '_>, start_node_id: NodeId, step_idx: usize) -> NodeId {
     if step_idx == 0 {
         start_node_id
     } else {
@@ -298,7 +280,7 @@ fn step_node_id(st: &mut TreeState, start_node_id: NodeId, step_idx: usize) -> N
 
 fn merge_single_step(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     start_node_id: NodeId,
     step_idx: usize,
     step: SlotStep,
@@ -387,14 +369,14 @@ fn merge_single_step(
 
 fn merge_optimal_step(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     pos: (NodeId, usize, u32),
     extra_incumbent: Option<Vec<f64>>,
     outcome: OptimalStepOutcome,
 ) -> bool {
     let (start_node_id, step_idx, depth) = pos;
     let mut nid_cache = None;
-    let mut get_nid = |st: &mut TreeState| {
+    let mut get_nid = |st: &mut TreeState<'_, '_>| {
         *nid_cache.get_or_insert_with(|| step_node_id(st, start_node_id, step_idx))
     };
     if let Some(orig_vals) = extra_incumbent {
@@ -436,7 +418,7 @@ fn merge_optimal_step(
 }
 
 fn store_carried_plunge(
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     slot_idx: usize,
     mut carry: SearchNode,
     steps_plunged: u32,
@@ -479,7 +461,7 @@ fn store_carried_plunge(
 
 fn merge_virtual_slot_outcomes(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     outcomes: Vec<Option<VirtualSlotOutcome>>,
 ) -> bool {
     let mut global_infeas_triggered = false;
@@ -487,6 +469,7 @@ fn merge_virtual_slot_outcomes(
         let slot_idx = outcome.slot_idx;
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
+        st.metrics.profiler.merge(&outcome.profiler);
         if !global_infeas_triggered && st.replay.is_some() {
             st.record_virtual_slot_replay(&mut outcome);
         }
@@ -517,6 +500,11 @@ fn merge_virtual_slot_outcomes(
         st.clear_all_open_nodes();
         return true;
     }
+    if is_interrupted() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::Interrupted;
+        return true;
+    }
     if env.budget.is_work_exceeded() {
         st.incomplete = true;
         st.stop_reason = SolveStatus::WorkLimit;
@@ -539,7 +527,7 @@ fn merge_virtual_slot_outcomes(
     false
 }
 
-fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
+fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
     if !env.config.enable_heuristics
         || !env.config.allow_submip
         || st.nodes_processed < st.next_par_rins_nodes
@@ -634,7 +622,7 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
             },
             |sol| {
                 st.inc
-                    .try_accept(env.orig_problem, sol, top_id, env.budget, &mut st.trace)
+                    .try_accept(env.orig_problem, sol, top_id, env.budget, st.trace)
             },
         );
         st.fathom_unresolved_nodes();
@@ -656,7 +644,7 @@ mod tests {
     use crate::toggles::SolverToggles;
     use std::sync::Arc;
 
-    fn test_pool_from_state(env: &TreeEnv<'_>, st: &mut TreeState) -> ParallelTreePool {
+    fn test_pool_from_state(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> ParallelTreePool {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
             reduced: st.reduced.clone(),
@@ -677,7 +665,10 @@ mod tests {
         )
     }
 
-    fn make_panic_test_tree(threads: usize) -> Option<(MipProblem, SearchConfig, TreeState)> {
+    fn make_panic_test_tree<'a>(
+        threads: usize,
+        trace: &'a mut crate::trace_log::TraceLog<'a>,
+    ) -> Option<(MipProblem, SearchConfig, TreeState<'a, 'a>)> {
         let prob = MipProblem::new(
             "panic_test".to_string(),
             "obj".to_string(),
@@ -746,17 +737,18 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral: true,
         };
-        let root_out = solve_root_with_restarts(&root_env, sp, Vec::new(), None);
+        let root_out = solve_root_with_restarts(&root_env, sp, trace, None);
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, threads, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, threads, trace, None);
         Some((prob, cfg, st))
     }
 
     #[test]
     fn persistent_pool_panic_forces_unknown_status_and_preserves_dual_bound() {
-        let built = make_panic_test_tree(2);
+        let mut trace = crate::trace_log::TraceLog::default();
+        let built = make_panic_test_tree(2, &mut trace);
         assert!(built.is_some(), "expected root to hand off to B&B");
         let Some((prob, cfg, mut st)) = built else {
             return;
@@ -847,7 +839,8 @@ mod tests {
 
     #[test]
     fn persistent_pool_drops_cleanly_after_multiple_rounds() {
-        let built = make_panic_test_tree(4);
+        let mut trace = crate::trace_log::TraceLog::default();
+        let built = make_panic_test_tree(4, &mut trace);
         assert!(built.is_some(), "expected root to hand off to B&B");
         let Some((prob, cfg, mut st)) = built else {
             return;

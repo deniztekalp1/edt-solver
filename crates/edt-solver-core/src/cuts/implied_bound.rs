@@ -272,6 +272,7 @@ impl ImpliedBoundTable {
             return Self::default();
         }
         let mut builder = TableBuilder::new(lp, is_int);
+        let init_work_rem = builder.work_rem;
         let mut terms: Vec<(usize, f64)> = Vec::new();
 
         for r in 0..orig_num_rows {
@@ -289,6 +290,8 @@ impl ImpliedBoundTable {
                 }
             }
         }
+        let used = init_work_rem.saturating_sub(builder.work_rem) as u64;
+        crate::work::add(used.saturating_add(orig_num_rows as u64).max(1));
         builder.finalize()
     }
 
@@ -543,6 +546,8 @@ pub(super) fn separate_implied_bound_cuts(
         return;
     }
     let mut cut_acc = DenseAcc::new(ctx.lp.num_cols);
+    let impl_count: usize = table.lit_impls.iter().map(Vec::len).sum();
+    crate::work::add((ctx.orig_num_rows + ctx.lp.num_cols + impl_count).max(1) as u64);
     separate_direct_ib_cuts(ctx, table, &mut cut_acc, out);
     separate_row_strengthening(ctx, table, &mut cut_acc, out);
 }

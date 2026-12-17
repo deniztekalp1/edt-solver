@@ -94,6 +94,7 @@ pub(super) struct CutLoopState {
     pub(super) orig_num_rows: usize,
     pub(super) cur_primal: Vec<f64>,
     pub(super) prev_obj: f64,
+    pub(super) best_obj: f64,
     pub(super) best_frac_count: usize,
     pub(super) best_total_frac: f64,
     pub(super) stall_rounds: usize,
@@ -110,12 +111,20 @@ impl CutLoopState {
         initial_primal: &[f64],
         is_int: &[bool],
         orig_num_rows: usize,
+        prior_best_obj: f64,
     ) -> Self {
         let (best_frac_count, best_total_frac) = fractionality_stats(initial_primal, is_int);
+        let init_obj = eval_min_obj(lp, initial_primal);
+        let best_obj = if init_obj.is_finite() {
+            init_obj.max(prior_best_obj)
+        } else {
+            prior_best_obj
+        };
         Self {
             orig_num_rows,
             cur_primal: initial_primal.to_vec(),
-            prev_obj: eval_min_obj(lp, initial_primal),
+            prev_obj: init_obj,
+            best_obj,
             best_frac_count,
             best_total_frac,
             stall_rounds: 0,

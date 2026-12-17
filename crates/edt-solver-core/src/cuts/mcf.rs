@@ -52,6 +52,7 @@ pub(super) fn separate_mcf_cuts(ctx: &CutContext<'_>, graph: &McfGraph, out: &mu
         .filter_map(|(u, n)| (n.demand.abs() > 1e-6).then_some((u, n.demand.abs())))
         .collect();
     if seeds.is_empty() {
+        crate::work::add(graph.nodes.len().max(1) as u64);
         return;
     }
     seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -79,6 +80,7 @@ pub(super) fn separate_mcf_cuts(ctx: &CutContext<'_>, graph: &McfGraph, out: &mu
     if ws.cuts_added < MAX_MCF_CUTS_PER_ROUND && saved.len() >= 2 {
         separate_multi_commodity(ctx, graph, &saved, &mut ws, out);
     }
+    crate::work::add((graph.nodes.len() + seeds.len() * 16 + saved.len() * 8).max(1) as u64);
 }
 
 fn explore_seed(
