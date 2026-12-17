@@ -443,50 +443,218 @@ def load_stratified_order(path: Path = STRATIFIED_ORDER_PATH) -> dict:
 # =============================================================================
 
 
+PRIMARY_METRICS = ("pdi", "sgm_time", "gap")
+_SOLVED_STATUSES = frozenset({"OPTIMAL", "INFEASIBLE", "UNBOUNDED"})
+_WORK_LIMIT_STATUSES = frozenset({"NODE_LIMIT", "LP_ITERATION_LIMIT", "ITERATION_LIMIT"})
+_UNTOUCHED_ELIGIBLE_STATUSES = _SOLVED_STATUSES | _WORK_LIMIT_STATUSES
+_DET_BOUND_TOL = 1e-9
+
+
 def paired_bootstrap_ci(
     deltas: list[float],
     *,
     stat: str = "mean",
     n_boot: int = 2000,
     seed: int = 2026,
-    alpha: float = 0.05,
+    alpha: float | None = None,
+    confidence: float = 0.95,
 ) -> dict[str, float | int | None]:
     """Computes deterministic paired bootstrap percentile confidence interval.
 
     `stat`: `"mean"` or `"sum"`.
     """
+    eff_alpha = (1.0 - confidence) if alpha is None else float(alpha)
+    if not (0.0 < eff_alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {eff_alpha}")
+
     n = len(deltas)
     if n == 0:
         return {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
 
     point = (sum(deltas) / n) if stat == "mean" else sum(deltas)
-    if n == 1:
-        return {"n": 1, "point": point, "ci_lo": point, "ci_hi": point}
+    if n == 1 or min(deltas) == max(deltas):
+        return {"n": n, "point": point, "ci_lo": point, "ci_hi": point}
 
     rng = random.Random(seed)
-    samples: list[float] = []
+    choices = rng.choices
     if stat == "mean":
         inv_n = 1.0 / n
-        for _ in range(n_boot):
-            acc = 0.0
-            for _j in range(n):
-                acc += deltas[rng.randrange(n)]
-            samples.append(acc * inv_n)
+        samples = [sum(choices(deltas, k=n)) * inv_n for _ in range(n_boot)]
     else:
-        for _ in range(n_boot):
-            acc = 0.0
-            for _j in range(n):
-                acc += deltas[rng.randrange(n)]
-            samples.append(acc)
+        samples = [sum(choices(deltas, k=n)) for _ in range(n_boot)]
 
     samples.sort()
-    lo_idx = max(0, min(n_boot - 1, int(math.floor((alpha / 2.0) * n_boot))))
-    hi_idx = max(0, min(n_boot - 1, int(math.ceil((1.0 - alpha / 2.0) * n_boot)) - 1))
+    lo_idx = max(0, min(n_boot - 1, int(math.floor((eff_alpha / 2.0) * n_boot))))
+    hi_idx = max(0, min(n_boot - 1, int(math.ceil((1.0 - eff_alpha / 2.0) * n_boot)) - 1))
     return {
         "n": n,
         "point": point,
         "ci_lo": samples[lo_idx],
         "ci_hi": samples[hi_idx],
+    }
+
+
+def paired_sgm_ratio_ci(
+    base_times: list[float],
+    cand_times: list[float],
+    *,
+    shift: float = 10.0,
+    n_boot: int = 2000,
+    seed: int = 2026,
+    alpha: float | None = None,
+    confidence: float = 0.95,
+) -> dict[str, float | int | None]:
+    """Computes deterministic paired bootstrap CI for the shifted geometric mean ratio."""
+    if len(base_times) != len(cand_times):
+        raise ValueError("base_times and cand_times must have identical length")
+    if shift <= 0.0:
+        raise ValueError(f"shift must be positive, got {shift}")
+    n = len(base_times)
+    if n == 0:
+        return {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
+
+    log_ratios = [
+        math.log(max(0.0, float(tc)) + shift) - math.log(max(0.0, float(tb)) + shift)
+        for tb, tc in zip(base_times, cand_times)
+    ]
+    log_ci = paired_bootstrap_ci(
+        log_ratios,
+        stat="mean",
+        n_boot=n_boot,
+        seed=seed,
+        alpha=alpha,
+        confidence=confidence,
+    )
+    return {
+        "n": n,
+        "point": math.exp(float(log_ci["point"])),
+        "ci_lo": math.exp(float(log_ci["ci_lo"])),
+        "ci_hi": math.exp(float(log_ci["ci_hi"])),
+    }
+
+
+def _opt_float_close(a: float | None, b: float | None, tol: float = _DET_BOUND_TOL) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return a == b
+    return abs(float(a) - float(b)) <= tol
+
+
+def _presolve_dims_differ(base: bench.RunResult, cand: bench.RunResult) -> bool:
+    for attr in ("presolved_rows", "presolved_cols", "presolved_nnz"):
+        bv = getattr(base, attr)
+        cv = getattr(cand, attr)
+        if (bv is not None or cv is not None) and bv != cv:
+            return True
+    return False
+
+
+def _root_bounds_differ(
+    base: bench.RunResult, cand: bench.RunResult, tol: float = _DET_BOUND_TOL
+) -> bool:
+    return (not _opt_float_close(base.root_lp_bound, cand.root_lp_bound, tol)) or (
+        not _opt_float_close(base.root_bound_after_cuts, cand.root_bound_after_cuts, tol)
+    )
+
+
+def classify_det_pair(
+    base: bench.RunResult,
+    cand: bench.RunResult,
+    time_limit_s: float = 10.0,
+) -> tuple[str, str | None]:
+    """Classifies a paired run as `("untouched", None)` or `("changed", first_divergence)`."""
+    del time_limit_s
+    if _presolve_dims_differ(base, cand):
+        return ("changed", "presolve")
+    if _root_bounds_differ(base, cand):
+        return ("changed", "root")
+
+    work_ok = base.nodes == cand.nodes and base.lp_iters == cand.lp_iters
+    if base.status in _WORK_LIMIT_STATUSES:
+        work_ok = work_ok and (base.nodes is not None) and (base.lp_iters is not None)
+
+    if (
+        (not _is_failed(base))
+        and (not _is_failed(cand))
+        and base.status == cand.status
+        and base.status in _UNTOUCHED_ELIGIBLE_STATUSES
+        and work_ok
+        and _opt_float_close(base.primal, cand.primal)
+        and _opt_float_close(base.dual, cand.dual)
+    ):
+        return ("untouched", None)
+
+    return ("changed", "tree")
+
+
+def _summarize_unsolved_bounds(
+    paired_rows: list[tuple[bench.RunResult, bench.RunResult, str]],
+    *,
+    collapse_untouched: bool = False,
+) -> dict[str, int | float | None]:
+    common_unsolved = 0
+    primal_better = 0
+    primal_worse = 0
+    dual_better = 0
+    dual_worse = 0
+    unsolved_gap_deltas: list[float] = []
+
+    for b, c, pair_kind in paired_rows:
+        if _is_failed(b) or _is_failed(c):
+            continue
+        if _is_verified_solved(b) or _is_verified_solved(c):
+            continue
+        common_unsolved += 1
+
+        b_has_p = b.primal is not None and math.isfinite(b.primal)
+        c_has_p = c.primal is not None and math.isfinite(c.primal)
+        if c_has_p and not b_has_p:
+            primal_better += 1
+        elif b_has_p and not c_has_p:
+            primal_worse += 1
+        elif b_has_p and c_has_p:
+            tol = 1e-6 * max(1.0, abs(float(b.primal)), abs(float(c.primal)))
+            if float(c.primal) < float(b.primal) - tol:
+                primal_better += 1
+            elif float(c.primal) > float(b.primal) + tol:
+                primal_worse += 1
+
+        b_has_d = b.dual is not None and math.isfinite(b.dual)
+        c_has_d = c.dual is not None and math.isfinite(c.dual)
+        if c_has_d and not b_has_d:
+            dual_better += 1
+        elif b_has_d and not c_has_d:
+            dual_worse += 1
+        elif b_has_d and c_has_d:
+            tol = 1e-6 * max(1.0, abs(float(b.dual)), abs(float(c.dual)))
+            if float(c.dual) > float(b.dual) + tol:
+                dual_better += 1
+            elif float(c.dual) < float(b.dual) - tol:
+                dual_worse += 1
+
+        if (
+            b.gap_pct is not None
+            and c.gap_pct is not None
+            and math.isfinite(b.gap_pct)
+            and math.isfinite(c.gap_pct)
+        ):
+            if collapse_untouched and pair_kind == "untouched":
+                unsolved_gap_deltas.append(0.0)
+            else:
+                unsolved_gap_deltas.append(float(c.gap_pct) - float(b.gap_pct))
+
+    return {
+        "common_unsolved": common_unsolved,
+        "primal_better": primal_better,
+        "primal_worse": primal_worse,
+        "dual_better": dual_better,
+        "dual_worse": dual_worse,
+        "mean_gap_delta_pp": (
+            (sum(unsolved_gap_deltas) / len(unsolved_gap_deltas)) if unsolved_gap_deltas else None
+        ),
     }
 
 
@@ -645,15 +813,21 @@ def evaluate_stage2_batch(
     allow_accept: bool = False,
     n_boot: int = 2000,
     boot_seed: int = 2026,
+    primary_metric: str = "pdi",
+    num_looks: int = 1,
+    collapse_untouched: bool = False,
 ) -> dict:
-    """Computes paired Stage 2 metrics + bootstrap 95% CIs on a prefix batch and returns verdict.
+    """Computes paired Stage 2 metrics with alpha-adjusted bootstrap CIs and emits a verdict."""
+    if primary_metric not in PRIMARY_METRICS:
+        raise ValueError(
+            f"Unsupported primary_metric '{primary_metric}'; expected one of {PRIMARY_METRICS}"
+        )
 
-    Possible verdicts:
-      - `EARLY_REJECT`: strict regression or failure detected (stop immediately!).
-      - `ACCEPT`: `allow_accept=True`, zero failures, non-regression guards satisfied, clear net win.
-      - `CONTINUE`: not final batch and not early-rejected (run next batch).
-      - `REJECT_NEUTRAL`: final batch with zero failures and no clear win above noise.
-    """
+    looks = max(1, int(num_looks))
+    conf = 1.0 - (0.05 / looks)
+    conf_label = f"{conf * 100.0:g}%"
+    sgm_shift = 10.0
+
     paired = [x for x in instances if x in baseline_map and x in candidate_map]
     cand_present = [x for x in instances if x in candidate_map]
 
@@ -667,12 +841,27 @@ def evaluate_stage2_batch(
     presolve_deltas: list[float] = []
     base_times: list[float] = []
     cand_times: list[float] = []
+    changed_base_times: list[float] = []
+    changed_cand_times: list[float] = []
+    classified_pairs: list[tuple[bench.RunResult, bench.RunResult, str]] = []
+    n_untouched = 0
+    n_changed = 0
+    divergence_counts: dict[str, int] = {"presolve": 0, "root": 0, "tree": 0}
     pre_base_sum = 0.0
     pre_cand_sum = 0.0
 
     for x in paired:
         b = baseline_map[x]
         c = candidate_map[x]
+        pair_kind, div_where = classify_det_pair(b, c, time_limit_s=time_limit)
+        classified_pairs.append((b, c, pair_kind))
+        if pair_kind == "untouched":
+            n_untouched += 1
+        else:
+            n_changed += 1
+            if div_where in divergence_counts:
+                divergence_counts[div_where] += 1
+
         b_sol = _is_verified_solved(b)
         c_sol = _is_verified_solved(c)
         b_feas = _has_feasible_or_infeasible_proof(b)
@@ -681,11 +870,23 @@ def evaluate_stage2_batch(
         solved_deltas.append(float(int(c_sol) - int(b_sol)))
         feas_deltas.append(float(int(c_feas) - int(b_feas)))
 
-        base_times.append(min(b.wall_time_s, time_limit) if b_sol else time_limit)
-        cand_times.append(min(c.wall_time_s, time_limit) if c_sol else time_limit)
+        tb = min(b.wall_time_s, time_limit) if b_sol else time_limit
+        tc = min(c.wall_time_s, time_limit) if c_sol else time_limit
+        if pair_kind == "changed":
+            changed_base_times.append(tb)
+            changed_cand_times.append(tc)
+        elif collapse_untouched:
+            m = math.sqrt((max(0.0, tb) + sgm_shift) * (max(0.0, tc) + sgm_shift)) - sgm_shift
+            tb = m
+            tc = m
+        base_times.append(tb)
+        cand_times.append(tc)
 
         if b.primal_dual_integral is not None and c.primal_dual_integral is not None:
-            pdi_deltas.append(float(c.primal_dual_integral) - float(b.primal_dual_integral))
+            if collapse_untouched and pair_kind == "untouched":
+                pdi_deltas.append(0.0)
+            else:
+                pdi_deltas.append(float(c.primal_dual_integral) - float(b.primal_dual_integral))
 
         if (
             (not b_sol)
@@ -695,7 +896,10 @@ def evaluate_stage2_batch(
             and math.isfinite(b.gap_pct)
             and math.isfinite(c.gap_pct)
         ):
-            gap_deltas.append(float(c.gap_pct) - float(b.gap_pct))
+            if collapse_untouched and pair_kind == "untouched":
+                gap_deltas.append(0.0)
+            else:
+                gap_deltas.append(float(c.gap_pct) - float(b.gap_pct))
 
         if b.presolve_s is not None and c.presolve_s is not None:
             pb = max(0.0, float(b.presolve_s))
@@ -704,11 +908,29 @@ def evaluate_stage2_batch(
             pre_cand_sum += pc
             presolve_deltas.append(pc - pb)
 
-    ci_pdi = paired_bootstrap_ci(pdi_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 1)
-    ci_gap = paired_bootstrap_ci(gap_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 2)
-    ci_feas = paired_bootstrap_ci(feas_deltas, stat="sum", n_boot=n_boot, seed=boot_seed + 3)
-    ci_solved = paired_bootstrap_ci(solved_deltas, stat="sum", n_boot=n_boot, seed=boot_seed + 4)
-    ci_pre = paired_bootstrap_ci(presolve_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 5)
+    ci_pdi = paired_bootstrap_ci(
+        pdi_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 1, confidence=conf
+    )
+    ci_gap = paired_bootstrap_ci(
+        gap_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 2, confidence=conf
+    )
+    ci_feas = paired_bootstrap_ci(
+        feas_deltas, stat="sum", n_boot=n_boot, seed=boot_seed + 3, confidence=conf
+    )
+    ci_solved = paired_bootstrap_ci(
+        solved_deltas, stat="sum", n_boot=n_boot, seed=boot_seed + 4, confidence=conf
+    )
+    ci_pre = paired_bootstrap_ci(
+        presolve_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 5, confidence=conf
+    )
+    ci_sgm_ratio = paired_sgm_ratio_ci(
+        base_times,
+        cand_times,
+        shift=sgm_shift,
+        n_boot=n_boot,
+        seed=boot_seed + 6,
+        confidence=conf,
+    )
 
     delta_solved = int(round(sum(solved_deltas)))
     delta_feasible = int(round(sum(feas_deltas)))
@@ -721,12 +943,20 @@ def evaluate_stage2_batch(
         1 for x in paired if _has_feasible_or_infeasible_proof(candidate_map[x])
     )
 
-    sgm_base = bench.shifted_geom_mean(base_times, shift=10.0) if base_times else 0.0
-    sgm_cand = bench.shifted_geom_mean(cand_times, shift=10.0) if cand_times else 0.0
-    sgm_ratio = ((sgm_cand + 10.0) / (sgm_base + 10.0)) if base_times else 1.0
+    sgm_base = bench.shifted_geom_mean(base_times, shift=sgm_shift) if base_times else 0.0
+    sgm_cand = bench.shifted_geom_mean(cand_times, shift=sgm_shift) if cand_times else 0.0
+    sgm_ratio = ((sgm_cand + sgm_shift) / (sgm_base + sgm_shift)) if base_times else 1.0
+    if changed_base_times:
+        sgm_base_ch = bench.shifted_geom_mean(changed_base_times, shift=sgm_shift)
+        sgm_cand_ch = bench.shifted_geom_mean(changed_cand_times, shift=sgm_shift)
+        sgm_ratio_changed: float | None = (sgm_cand_ch + sgm_shift) / (sgm_base_ch + sgm_shift)
+    else:
+        sgm_ratio_changed = None
     presolve_ratio = (pre_cand_sum / pre_base_sum) if pre_base_sum > 0.1 else 1.0
+    unsolved_bounds = _summarize_unsolved_bounds(
+        classified_pairs, collapse_untouched=collapse_untouched
+    )
 
-    # --- Early-rejection checks (applied at EVERY batch starting at Batch 1 = 24) ---
     reject_reasons: list[str] = []
     if cand_failures > 0:
         reject_reasons.append(f"candidate_failures={cand_failures}")
@@ -736,11 +966,20 @@ def evaluate_stage2_batch(
         reject_reasons.append(f"delta_solved={delta_solved:+d} (<= -2)")
     if ci_pdi["ci_lo"] is not None and float(ci_pdi["ci_lo"]) > 0.0:
         reject_reasons.append(
-            f"delta_pdi 95% CI strictly worse: [{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
+            f"delta_pdi {conf_label} CI strictly worse: [{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
         )
     if ci_gap["ci_lo"] is not None and float(ci_gap["ci_lo"]) > 0.0:
         reject_reasons.append(
-            f"delta_gap_pp 95% CI strictly worse: [{ci_gap['ci_lo']:+.2f}, {ci_gap['ci_hi']:+.2f}]"
+            f"delta_gap_pp {conf_label} CI strictly worse: [{ci_gap['ci_lo']:+.2f}, {ci_gap['ci_hi']:+.2f}]"
+        )
+    if (
+        primary_metric == "sgm_time"
+        and ci_sgm_ratio["ci_lo"] is not None
+        and float(ci_sgm_ratio["ci_lo"]) > 1.0
+    ):
+        reject_reasons.append(
+            f"sgm_time_ratio {conf_label} CI strictly worse: "
+            f"[{ci_sgm_ratio['ci_lo']:.4f}, {ci_sgm_ratio['ci_hi']:.4f}]"
         )
     if presolve_ratio > 1.20:
         reject_reasons.append(
@@ -753,7 +992,6 @@ def evaluate_stage2_batch(
         verdict = "EARLY_REJECT"
         reasons = reject_reasons
     elif allow_accept:
-        # Check non-regression guards + clear net win on at least one primary metric
         pdi_pt = float(ci_pdi["point"]) if ci_pdi["point"] is not None else 0.0
         gap_pt = float(ci_gap["point"]) if ci_gap["point"] is not None else 0.0
         no_contradiction = (
@@ -765,20 +1003,24 @@ def evaluate_stage2_batch(
             and sgm_ratio <= 1.02
         )
         if no_contradiction:
-            if ci_pdi["ci_hi"] is not None and float(ci_pdi["ci_hi"]) < 0.0:
-                accept_wins.append(
-                    f"delta_pdi 95% CI strictly better: [{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
-                )
-            if ci_gap["ci_hi"] is not None and float(ci_gap["ci_hi"]) < 0.0:
-                accept_wins.append(
-                    f"delta_gap_pp 95% CI strictly better: [{ci_gap['ci_lo']:+.2f}, {ci_gap['ci_hi']:+.2f}]"
-                )
-            if delta_solved >= 1 and (pdi_pt <= 0.0 or sgm_ratio <= 0.995):
-                accept_wins.append(f"delta_solved={delta_solved:+d} with non-worse PDI/SGM")
-            if delta_feasible >= 2 and pdi_pt <= 0.0:
-                accept_wins.append(f"delta_feasible={delta_feasible:+d} with improved PDI ({pdi_pt:+.4f})")
-            if sgm_ratio <= 0.98:
-                accept_wins.append(f"sgm_time speedup {(1.0 - sgm_ratio) * 100.0:.2f}%")
+            if primary_metric == "pdi":
+                if ci_pdi["ci_hi"] is not None and float(ci_pdi["ci_hi"]) < 0.0:
+                    accept_wins.append(
+                        f"delta_pdi {conf_label} CI strictly better: "
+                        f"[{ci_pdi['ci_lo']:+.4f}, {ci_pdi['ci_hi']:+.4f}]"
+                    )
+            elif primary_metric == "gap":
+                if ci_gap["ci_hi"] is not None and float(ci_gap["ci_hi"]) < 0.0:
+                    accept_wins.append(
+                        f"delta_gap_pp {conf_label} CI strictly better: "
+                        f"[{ci_gap['ci_lo']:+.2f}, {ci_gap['ci_hi']:+.2f}]"
+                    )
+            elif primary_metric == "sgm_time":
+                if ci_sgm_ratio["ci_hi"] is not None and float(ci_sgm_ratio["ci_hi"]) < 1.0:
+                    accept_wins.append(
+                        f"sgm_time_ratio {conf_label} CI strictly better: "
+                        f"[{ci_sgm_ratio['ci_lo']:.4f}, {ci_sgm_ratio['ci_hi']:.4f}]"
+                    )
 
         if accept_wins:
             verdict = "ACCEPT"
@@ -802,6 +1044,10 @@ def evaluate_stage2_batch(
         "n_paired": len(paired),
         "verdict": verdict,
         "reasons": reasons,
+        "primary_metric": primary_metric,
+        "num_looks": looks,
+        "confidence": conf,
+        "collapse_untouched": collapse_untouched,
         "candidate_failures": cand_failures,
         "baseline_failures": base_failures,
         "baseline_solved": base_solved,
@@ -812,6 +1058,7 @@ def evaluate_stage2_batch(
         "delta_feasible": delta_feasible,
         "ci_pdi": ci_pdi,
         "ci_gap_pp": ci_gap,
+        "ci_sgm_ratio": ci_sgm_ratio,
         "ci_feasible": ci_feas,
         "ci_solved": ci_solved,
         "ci_presolve_s": ci_pre,
@@ -821,6 +1068,11 @@ def evaluate_stage2_batch(
         "sgm_time_base_s": sgm_base,
         "sgm_time_cand_s": sgm_cand,
         "sgm_time_ratio": sgm_ratio,
+        "n_untouched": n_untouched,
+        "n_changed": n_changed,
+        "divergence_counts": divergence_counts,
+        "sgm_ratio_changed": sgm_ratio_changed,
+        "unsolved_bounds": unsolved_bounds,
     }
 
 
@@ -833,6 +1085,8 @@ def replay_sequential_batches(
     time_limit: float = 10.0,
     n_boot: int = 2000,
     boot_seed: int = 2026,
+    primary_metric: str = "pdi",
+    collapse_untouched: bool = False,
 ) -> dict:
     """Replays the Stage 2 sequential decision funnel across `batch_sizes` on existing CSVs."""
     effective_batches = [b for b in batch_sizes if b <= len(order)]
@@ -840,6 +1094,7 @@ def replay_sequential_batches(
         if len(order) not in effective_batches:
             effective_batches.append(len(order))
 
+    num_looks = max(1, len(effective_batches))
     batch_reports: list[dict] = []
     decision_batch: int | None = None
     final_verdict: str | None = None
@@ -847,7 +1102,6 @@ def replay_sequential_batches(
 
     for idx, bsize in enumerate(effective_batches):
         is_final = idx == len(effective_batches) - 1
-        # Batch 1 (first batch, e.g. n=24) is early-rejection only unless it is the only batch.
         allow_accept = (idx >= 1) or (len(effective_batches) == 1)
         rep = evaluate_stage2_batch(
             baseline_map,
@@ -858,6 +1112,9 @@ def replay_sequential_batches(
             allow_accept=allow_accept,
             n_boot=n_boot,
             boot_seed=boot_seed,
+            primary_metric=primary_metric,
+            num_looks=num_looks,
+            collapse_untouched=collapse_untouched,
         )
         rep["batch_index"] = idx + 1
         rep["batch_size"] = bsize
@@ -877,6 +1134,9 @@ def replay_sequential_batches(
         "decision_batch": decision_batch,
         "verdict": final_verdict,
         "reasons": final_reasons,
+        "primary_metric": primary_metric,
+        "num_looks": num_looks,
+        "collapse_untouched": collapse_untouched,
         "batches": batch_reports,
     }
 
@@ -933,6 +1193,8 @@ def run_solver_eval(
 ) -> bench.RunResult:
     """Runs `solver solve` on one MPS file and verifies its output via `solver check`,
     MIPLIB `solchecker`, and `.solu`."""
+    mps = mps.resolve()
+    solver_bin = solver_bin.resolve()
     inst = bench.instance_name(mps)
     if not solver_bin.exists():
         raise RuntimeError(f"Solver binary missing at {solver_bin}")
@@ -966,7 +1228,12 @@ def run_solver_eval(
         if lp_iteration_limit is not None:
             cmd.extend(["--lp-iteration-limit", str(lp_iteration_limit)])
 
-        wdog = watchdog_s if watchdog_s is not None else max(time_limit + 30.0, 35.0)
+        if watchdog_s is not None:
+            wdog = watchdog_s
+        elif deterministic:
+            wdog = max(time_limit * 4.0, 60.0)
+        else:
+            wdog = max(time_limit + 30.0, 35.0)
         t0 = time.perf_counter()
         try:
             proc = subprocess.run(
@@ -1911,19 +2178,52 @@ def _fmt_ci(ci: dict, fmt: str = "+.4f", suffix: str = "") -> str:
 
 
 def print_stage2_batch_table(batches: list[dict]) -> None:
+    conf_label = f"{batches[0].get('confidence', 0.95) * 100.0:g}%" if batches else "95%"
     print(
-        "\n| Batch | n | Fail | dSolved | dFeas | dPDI [95% CI] | dGap_pp [95% CI] | Presolve | SGM Time | Decision |"
+        f"\n| Batch | n | Fail | dSolved | dFeas | dPDI [{conf_label} CI] | dGap_pp [{conf_label} CI] | "
+        f"Presolve | SGM Time [{conf_label} CI] | Decision |"
     )
-    print("| :--- | ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: | :--- |")
+    print("| :--- | ---: | ---: | ---: | ---: | :--- | :--- | ---: | :--- | :--- |")
     for b in batches:
         pdi_s = _fmt_ci(b["ci_pdi"], "+.4f")
         gap_s = _fmt_ci(b["ci_gap_pp"], "+.2f", "pp")
         pre_s = f"{b['presolve_ratio']:.3f}x"
-        sgm_s = f"{b['sgm_time_cand_s']:.3f}s ({b['sgm_time_ratio']:.3f}x)"
+        sgm_ci = b.get("ci_sgm_ratio")
+        if sgm_ci and sgm_ci.get("point") is not None:
+            sgm_s = (
+                f"{b['sgm_time_cand_s']:.3f}s ({sgm_ci['point']:.3f}x "
+                f"[{sgm_ci['ci_lo']:.3f}, {sgm_ci['ci_hi']:.3f}])"
+            )
+        else:
+            sgm_s = f"{b['sgm_time_cand_s']:.3f}s ({b['sgm_time_ratio']:.3f}x)"
         print(
             f"| B{b['batch_index']} ({b['batch_size']}) | {b['n_paired']} | {b['candidate_failures']} | "
             f"{b['delta_solved']:+d} | {b['delta_feasible']:+d} | {pdi_s} | {gap_s} | "
             f"{pre_s} | {sgm_s} | **{b['verdict']}** |"
+        )
+    if batches:
+        last = batches[-1]
+        div = last.get("divergence_counts") or {}
+        sgm_ch = last.get("sgm_ratio_changed")
+        sgm_ch_s = f"{sgm_ch:.4f}x" if sgm_ch is not None else "—"
+        print(
+            f"\n- Primary metric: `{last.get('primary_metric', 'pdi')}` "
+            f"(looks={last.get('num_looks', 1)}, CI={conf_label}, "
+            f"collapse_untouched={'ON' if last.get('collapse_untouched') else 'OFF'})"
+        )
+        print(
+            f"- Trace diff: untouched={last.get('n_untouched', 0)}, changed={last.get('n_changed', 0)} "
+            f"(presolve={div.get('presolve', 0)}, root={div.get('root', 0)}, tree={div.get('tree', 0)}) | "
+            f"sgm_ratio_changed={sgm_ch_s}"
+        )
+        ub = last.get("unsolved_bounds") or {}
+        mg = ub.get("mean_gap_delta_pp")
+        mg_s = f"{mg:+.2f}pp" if mg is not None else "—"
+        print(
+            f"- Unsolved bounds (common={ub.get('common_unsolved', 0)}): "
+            f"primal +{ub.get('primal_better', 0)}/-{ub.get('primal_worse', 0)}, "
+            f"dual +{ub.get('dual_better', 0)}/-{ub.get('dual_worse', 0)}, "
+            f"mean_gap_delta={mg_s}"
         )
 
 
@@ -1937,22 +2237,57 @@ def run_interleaved_pair(
     seed: int,
     solu_map: dict[str, tuple[str, float | None]],
     disable: str | None = None,
+    deterministic: bool = False,
+    node_limit: int | None = None,
+    lp_iteration_limit: int | None = None,
 ) -> tuple[bench.RunResult, bench.RunResult]:
     """Runs baseline and candidate back-to-back in alternating order (B,C on even; C,B on odd)
     to cancel monotonic thermal drift and transient host CPU contention."""
     if pair_idx % 2 == 0:
         b = run_solver_eval(
-            mps, base_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=None
+            mps,
+            base_bin,
+            time_limit=time_limit,
+            seed=seed,
+            solu_map=solu_map,
+            disable=None,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
         )
         c = run_solver_eval(
-            mps, cand_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=disable
+            mps,
+            cand_bin,
+            time_limit=time_limit,
+            seed=seed,
+            solu_map=solu_map,
+            disable=disable,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
         )
     else:
         c = run_solver_eval(
-            mps, cand_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=disable
+            mps,
+            cand_bin,
+            time_limit=time_limit,
+            seed=seed,
+            solu_map=solu_map,
+            disable=disable,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
         )
         b = run_solver_eval(
-            mps, base_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=None
+            mps,
+            base_bin,
+            time_limit=time_limit,
+            seed=seed,
+            solu_map=solu_map,
+            disable=None,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
         )
     return b, c
 
@@ -1960,13 +2295,11 @@ def run_interleaved_pair(
 def run_stage2(args: argparse.Namespace) -> int:
     order_data = load_stratified_order(args.order_json)
     order = list(order_data["order_240"])
-    batch_sizes = tuple(
-        sorted({int(tok.strip()) for tok in args.batches.split(",") if tok.strip()})
-    )
+    raw_batches = [int(tok.strip()) for tok in args.batches.split(",") if tok.strip()]
+    batch_sizes = tuple(sorted({min(b, len(order)) for b in raw_batches if b > 0}))
     if not batch_sizes:
         print("error: --batches must specify at least one positive integer", file=sys.stderr)
         return 2
-    batch_sizes = tuple(min(b, len(order)) for b in batch_sizes)
 
     solver_bin = args.solver_bin.resolve()
     if not solver_bin.exists():
@@ -1987,6 +2320,19 @@ def run_stage2(args: argparse.Namespace) -> int:
         )
         return 2
 
+    deterministic = bool(getattr(args, "deterministic", False))
+    node_limit: int | None = getattr(args, "node_limit", None)
+    lp_iteration_limit: int | None = getattr(args, "lp_iteration_limit", None)
+    if deterministic and node_limit is None and lp_iteration_limit is None:
+        print(
+            "error: `gate.py stage2 --deterministic` requires --node-limit or --lp-iteration-limit "
+            "(because `solver --deterministic` ignores --time-limit)",
+            file=sys.stderr,
+        )
+        return 2
+    collapse_untouched = bool(getattr(args, "collapse_untouched", False)) or deterministic
+    primary_metric = getattr(args, "primary_metric", "pdi")
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = (
         args.out
@@ -2000,12 +2346,18 @@ def run_stage2(args: argparse.Namespace) -> int:
         time_limit_s=args.time_limit,
         seed=args.seed,
         jobs=args.jobs,
-        node_limit=None,
-        lp_iteration_limit=None,
+        node_limit=node_limit,
+        lp_iteration_limit=lp_iteration_limit,
         disable=args.disable,
-        deterministic=False,
+        deterministic=deterministic,
         baseline=bench._display_path(baseline_ref) if baseline_ref is not None else None,
-        extra={"tool": "gate", "stage": "stage2", "batches": list(batch_sizes)},
+        extra={
+            "tool": "gate",
+            "stage": "stage2",
+            "batches": list(batch_sizes),
+            "primary_metric": primary_metric,
+            "collapse_untouched": collapse_untouched,
+        },
     )
     base_meta: dict | None = None
     base_out: Path | None = None
@@ -2022,10 +2374,10 @@ def run_stage2(args: argparse.Namespace) -> int:
             time_limit_s=args.time_limit,
             seed=args.seed,
             jobs=args.jobs,
-            node_limit=None,
-            lp_iteration_limit=None,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
             disable=None,
-            deterministic=False,
+            deterministic=deterministic,
             baseline=None,
             extra={"tool": "gate", "stage": "stage2_baseline", "batches": list(batch_sizes)},
         )
@@ -2063,13 +2415,16 @@ def run_stage2(args: argparse.Namespace) -> int:
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
     mode_str = f"interleaved base={baseline_bin}" if baseline_bin is not None else f"base_csv={args.baseline_csv}"
     print(
-        f"[Stage 2] batches={list(batch_sizes)} | tl={args.time_limit}s | jobs={args.jobs} | "
-        f"seed={args.seed} | solchecker={sc_status} | bin={solver_bin} | {mode_str} | disable={args.disable or 'none'}"
+        f"[Stage 2] batches={list(batch_sizes)} | primary={primary_metric} | "
+        f"det={'ON' if deterministic else 'OFF'} | collapse={'ON' if collapse_untouched else 'OFF'} | "
+        f"tl={args.time_limit}s | jobs={args.jobs} | seed={args.seed} | "
+        f"solchecker={sc_status} | bin={solver_bin} | {mode_str} | disable={args.disable or 'none'}"
     )
 
     batch_reports: list[dict] = []
     final_verdict = "REJECT_NEUTRAL"
     final_reasons: list[str] = []
+    num_looks = max(1, len(batch_sizes))
 
     for idx, bsize in enumerate(batch_sizes):
         target_names = order[:bsize]
@@ -2096,6 +2451,9 @@ def run_stage2(args: argparse.Namespace) -> int:
                             seed=args.seed,
                             solu_map=solu_map,
                             disable=args.disable,
+                            deterministic=deterministic,
+                            node_limit=node_limit,
+                            lp_iteration_limit=lp_iteration_limit,
                         )
                         for p_idx, mps in enumerate(mps_list)
                     ]
@@ -2117,6 +2475,9 @@ def run_stage2(args: argparse.Namespace) -> int:
                             seed=args.seed,
                             solu_map=solu_map,
                             disable=args.disable,
+                            deterministic=deterministic,
+                            node_limit=node_limit,
+                            lp_iteration_limit=lp_iteration_limit,
                         )
                         for mps in mps_list
                     ]
@@ -2137,6 +2498,9 @@ def run_stage2(args: argparse.Namespace) -> int:
             allow_accept=allow_accept,
             n_boot=args.bootstrap_samples,
             boot_seed=args.bootstrap_seed,
+            primary_metric=primary_metric,
+            num_looks=num_looks,
+            collapse_untouched=collapse_untouched,
         )
         rep["batch_index"] = idx + 1
         rep["batch_size"] = bsize
@@ -2147,7 +2511,8 @@ def run_stage2(args: argparse.Namespace) -> int:
         print(
             f"  Batch {idx + 1} (n={rep['n_paired']}): verdict={rep['verdict']} | "
             f"dSolved={rep['delta_solved']:+d} dFeas={rep['delta_feasible']:+d} | "
-            f"dPDI={_fmt_ci(rep['ci_pdi'], '+.4f')} | pre={rep['presolve_ratio']:.3f}x"
+            f"dPDI={_fmt_ci(rep['ci_pdi'], '+.4f')} | pre={rep['presolve_ratio']:.3f}x | "
+            f"untouched={rep['n_untouched']} changed={rep['n_changed']}"
         )
         if rep["verdict"] in ("EARLY_REJECT", "ACCEPT", "REJECT_NEUTRAL"):
             break
@@ -2172,20 +2537,27 @@ def run_stage2(args: argparse.Namespace) -> int:
         baseline_sha256=base_sha,
         limits={
             "time_limit_s": args.time_limit,
-            "node_limit": None,
-            "lp_iteration_limit": None,
+            "node_limit": node_limit,
+            "lp_iteration_limit": lp_iteration_limit,
             "seed": args.seed,
             "batches": list(batch_sizes),
-            "deterministic": False,
+            "deterministic": deterministic,
         },
         jobs=args.jobs,
         disable=args.disable,
         out_path=out_path,
         extra={
             "decision_batch": last_rep.get("batch_size"),
+            "primary_metric": primary_metric,
+            "collapse_untouched": collapse_untouched,
             "candidate_failures": last_rep.get("candidate_failures", 0),
             "delta_solved": last_rep.get("delta_solved"),
             "delta_feasible": last_rep.get("delta_feasible"),
+            "n_untouched": last_rep.get("n_untouched"),
+            "n_changed": last_rep.get("n_changed"),
+            "divergence_counts": last_rep.get("divergence_counts"),
+            "sgm_ratio_changed": last_rep.get("sgm_ratio_changed"),
+            "unsolved_bounds": last_rep.get("unsolved_bounds"),
             "reasons": final_reasons,
         },
     )
@@ -2209,11 +2581,14 @@ def run_compare(args: argparse.Namespace) -> int:
         time_limit=args.time_limit,
         n_boot=args.bootstrap_samples,
         boot_seed=args.bootstrap_seed,
+        primary_metric=args.primary_metric,
+        collapse_untouched=args.collapse_untouched,
     )
 
     print(
         f"## Stage 2 Sequential Replay: `{args.baseline_csv.name}` -> `{args.candidate_csv.name}` "
-        f"(B={args.bootstrap_samples}, seed={args.bootstrap_seed})"
+        f"(primary={args.primary_metric}, collapse={args.collapse_untouched}, "
+        f"B={args.bootstrap_samples}, seed={args.bootstrap_seed})"
     )
     print_stage2_batch_table(replay["batches"])
     print(
@@ -2573,12 +2948,31 @@ def main(argv: list[str] | None = None) -> int:
     _add_common_runner_args(p_s1, default_bin=DEV_OPT_BIN, default_jobs=4)
 
     p_s2 = sub.add_parser(
-        "stage2", help="Sequential timed 10s batches with paired bootstrap 95% CI & early rejection."
+        "stage2",
+        help="Sequential timed 10s batches with alpha-adjusted single-metric CI & early rejection.",
     )
     p_s2.add_argument("--batches", type=str, default="24,48")
     p_s2.add_argument("--time-limit", type=float, default=10.0)
+    p_s2.add_argument("--node-limit", type=int, default=None)
+    p_s2.add_argument("--lp-iteration-limit", type=int, default=None)
     p_s2.add_argument("--bootstrap-samples", type=int, default=2000)
     p_s2.add_argument("--bootstrap-seed", type=int, default=2026)
+    p_s2.add_argument(
+        "--primary-metric",
+        choices=list(PRIMARY_METRICS),
+        default="pdi",
+        help="Single primary metric gated for ACCEPT (pdi, sgm_time, or gap).",
+    )
+    p_s2.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Pass --deterministic to solver runs and enable untouched-pair collapse (requires --node-limit or --lp-iteration-limit).",
+    )
+    p_s2.add_argument(
+        "--collapse-untouched",
+        action="store_true",
+        help="Collapse untouched deterministic pairs to ratio=1.0 and zero delta_pdi/delta_gap_pp.",
+    )
     p_s2.add_argument(
         "--baseline-bin",
         type=Path,
@@ -2617,6 +3011,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--time-limit", type=float, default=10.0)
     p_cmp.add_argument("--bootstrap-samples", type=int, default=2000)
     p_cmp.add_argument("--bootstrap-seed", type=int, default=2026)
+    p_cmp.add_argument("--primary-metric", choices=list(PRIMARY_METRICS), default="pdi")
+    p_cmp.add_argument("--collapse-untouched", action="store_true")
     p_cmp.add_argument("--solver", type=str, default="solver")
     p_cmp.add_argument("--json-out", type=Path, default=None)
 

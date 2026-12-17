@@ -10,6 +10,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
+import random
 import sys
 import tempfile
 import unittest
@@ -1284,9 +1286,15 @@ class TestGateFunnelAndStratification(unittest.TestCase):
         dual: float | None = 80.0,
         gap_pct: float | None = 20.0,
         nodes: int | None = 50,
+        lp_iters: int | None = None,
         wall_time_s: float = 10.0,
         presolve_s: float | None = 0.2,
         pdi: float | None = 5.0,
+        presolved_rows: int | None = None,
+        presolved_cols: int | None = None,
+        presolved_nnz: int | None = None,
+        root_lp_bound: float | None = None,
+        root_bound_after_cuts: float | None = None,
         failed: bool = False,
     ) -> bench.RunResult:
         return bench.RunResult(
@@ -1297,6 +1305,7 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             dual=dual,
             gap_pct=gap_pct,
             nodes=nodes,
+            lp_iters=lp_iters,
             wall_time_s=wall_time_s,
             check_ok=not failed,
             solchecker_ok=True if (primal is not None and not failed) else (False if failed else None),
@@ -1304,6 +1313,11 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             errors=["synthetic failure"] if failed else [],
             presolve_s=presolve_s,
             primal_dual_integral=pdi,
+            presolved_rows=presolved_rows,
+            presolved_cols=presolved_cols,
+            presolved_nnz=presolved_nnz,
+            root_lp_bound=root_lp_bound,
+            root_bound_after_cuts=root_bound_after_cuts,
         )
 
     def test_extract_family_prefix_groups_miplib_families(self) -> None:
@@ -1712,6 +1726,629 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             self.assertTrue(bench.meta_path_for_csv(out_cand).exists())
             self.assertIn("ACCEPT", buf.getvalue())
 
+    def test_stage2_single_primary_metric_and_bonferroni_alpha(self) -> None:
+        noisy = [-0.4, 0.2, -0.3, 0.1, -0.5, 0.3, -0.2, 0.0, -0.1, 0.2, -0.3, 0.1]
+        ci95 = gate.paired_bootstrap_ci(noisy, n_boot=2000, seed=7, confidence=0.95)
+        ci9875 = gate.paired_bootstrap_ci(noisy, n_boot=2000, seed=7, confidence=0.9875)
+        self.assertLessEqual(ci9875["ci_lo"], ci95["ci_lo"])
+        self.assertGreaterEqual(ci9875["ci_hi"], ci95["ci_hi"])
+
+        sgm_fast = gate.paired_sgm_ratio_ci([4.0, 5.0, 6.0, 8.0], [1.0, 2.0, 2.5, 3.0], n_boot=500, seed=7)
+        sgm_same = gate.paired_sgm_ratio_ci([4.0, 5.0, 6.0, 8.0], [4.0, 5.0, 6.0, 8.0], n_boot=500, seed=7)
+        self.assertLess(sgm_fast["ci_hi"], 1.0)
+        self.assertAlmostEqual(sgm_same["point"], 1.0, places=12)
+        self.assertAlmostEqual(sgm_same["ci_lo"], 1.0, places=12)
+        self.assertAlmostEqual(sgm_same["ci_hi"], 1.0, places=12)
+
+        order = [f"m_{i:02d}" for i in range(48)]
+        base = {
+            n: self._mk(
+                n,
+                status="OPTIMAL" if i < 12 else "TIME_LIMIT",
+                primal=100.0 if i < 36 else None,
+                dual=100.0 if i < 12 else 80.0,
+                gap_pct=0.0 if i < 12 else (20.0 if i < 36 else None),
+                wall_time_s=4.0 if i < 12 else 10.0,
+                presolve_s=0.3,
+                pdi=5.0,
+            )
+            for i, n in enumerate(order)
+        }
+
+        rep_4looks = gate.evaluate_stage2_batch(
+            base, dict(base), order, is_final_batch=True, allow_accept=True, n_boot=200, num_looks=4
+        )
+        self.assertAlmostEqual(rep_4looks["confidence"], 0.9875, places=9)
+        self.assertEqual(rep_4looks["num_looks"], 4)
+
+        cand_solved_only = dict(base)
+        cand_solved_only[order[12]] = self._mk(
+            order[12], status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, wall_time_s=9.0, presolve_s=0.3, pdi=5.0
+        )
+        rep_sol = gate.evaluate_stage2_batch(
+            base, cand_solved_only, order, is_final_batch=True, allow_accept=True, n_boot=400, primary_metric="pdi"
+        )
+        self.assertEqual(rep_sol["delta_solved"], 1)
+        self.assertEqual(rep_sol["verdict"], "REJECT_NEUTRAL")
+
+        cand_feas_only = dict(base)
+        for idx in (36, 37):
+            cand_feas_only[order[idx]] = self._mk(
+                order[idx], status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0, wall_time_s=10.0, presolve_s=0.3, pdi=5.0
+            )
+        rep_feas = gate.evaluate_stage2_batch(
+            base, cand_feas_only, order, is_final_batch=True, allow_accept=True, n_boot=400, primary_metric="pdi"
+        )
+        self.assertEqual(rep_feas["delta_feasible"], 2)
+        self.assertEqual(rep_feas["verdict"], "REJECT_NEUTRAL")
+
+        cand_fast_only = {
+            n: self._mk(
+                n,
+                status=r.status,
+                primal=r.primal,
+                dual=r.dual,
+                gap_pct=r.gap_pct,
+                wall_time_s=1.0 if r.status == "OPTIMAL" else 10.0,
+                presolve_s=0.3,
+                pdi=5.0,
+            )
+            for n, r in base.items()
+        }
+        rep_fast_pdi = gate.evaluate_stage2_batch(
+            base, cand_fast_only, order, is_final_batch=True, allow_accept=True, n_boot=400, primary_metric="pdi"
+        )
+        self.assertLess(rep_fast_pdi["sgm_time_ratio"], 0.98)
+        self.assertEqual(rep_fast_pdi["verdict"], "REJECT_NEUTRAL")
+
+        rep_fast_sgm = gate.evaluate_stage2_batch(
+            base, cand_fast_only, order, is_final_batch=True, allow_accept=True, n_boot=400, primary_metric="sgm_time"
+        )
+        self.assertEqual(rep_fast_sgm["verdict"], "ACCEPT")
+        self.assertLess(rep_fast_sgm["ci_sgm_ratio"]["ci_hi"], 1.0)
+
+        cand_slow = {
+            n: self._mk(
+                n,
+                status=r.status,
+                primal=r.primal,
+                dual=r.dual,
+                gap_pct=r.gap_pct,
+                wall_time_s=8.0 if r.status == "OPTIMAL" else 10.0,
+                presolve_s=0.3,
+                pdi=5.0,
+            )
+            for n, r in base.items()
+        }
+        rep_slow_sgm = gate.evaluate_stage2_batch(
+            base, cand_slow, order[:24], is_final_batch=False, allow_accept=False, n_boot=400, primary_metric="sgm_time"
+        )
+        self.assertEqual(rep_slow_sgm["verdict"], "EARLY_REJECT")
+
+        cand_gap_only = {
+            n: self._mk(
+                n,
+                status=r.status,
+                primal=r.primal,
+                dual=r.dual,
+                gap_pct=15.0 if r.gap_pct == 20.0 else r.gap_pct,
+                wall_time_s=r.wall_time_s,
+                presolve_s=0.3,
+                pdi=5.0,
+            )
+            for n, r in base.items()
+        }
+        rep_gap_under_pdi = gate.evaluate_stage2_batch(
+            base, cand_gap_only, order, is_final_batch=True, allow_accept=True, n_boot=400, primary_metric="pdi"
+        )
+        self.assertEqual(rep_gap_under_pdi["verdict"], "REJECT_NEUTRAL")
+        rep_gap_under_gap = gate.evaluate_stage2_batch(
+            base, cand_gap_only, order, is_final_batch=True, allow_accept=True, n_boot=400, primary_metric="gap"
+        )
+        self.assertEqual(rep_gap_under_gap["verdict"], "ACCEPT")
+
+    def test_classify_det_pair_and_first_divergence(self) -> None:
+        base_opt = self._mk(
+            "p1",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=12,
+            lp_iters=450,
+            wall_time_s=1.2,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=92.0,
+            root_bound_after_cuts=96.5,
+        )
+        cand_untouched = self._mk(
+            "p1",
+            status="OPTIMAL",
+            primal=100.0 + 5e-10,
+            dual=100.0 - 5e-10,
+            gap_pct=0.0,
+            nodes=12,
+            lp_iters=450,
+            wall_time_s=1.6,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=92.0 + 1e-10,
+            root_bound_after_cuts=96.5,
+        )
+        self.assertEqual(gate.classify_det_pair(base_opt, cand_untouched, 10.0), ("untouched", None))
+
+        base_nl = self._mk(
+            "p_nl",
+            status="NODE_LIMIT",
+            primal=110.0,
+            dual=95.0,
+            gap_pct=13.63,
+            nodes=500,
+            lp_iters=15000,
+            wall_time_s=2.0,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=90.0,
+            root_bound_after_cuts=93.0,
+        )
+        cand_nl = self._mk(
+            "p_nl",
+            status="NODE_LIMIT",
+            primal=110.0,
+            dual=95.0,
+            gap_pct=13.63,
+            nodes=500,
+            lp_iters=15000,
+            wall_time_s=2.4,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=90.0,
+            root_bound_after_cuts=93.0,
+        )
+        self.assertEqual(gate.classify_det_pair(base_nl, cand_nl, 10.0), ("untouched", None))
+
+        cand_pre = self._mk(
+            "p1",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=10,
+            lp_iters=400,
+            presolved_rows=39,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=93.0,
+            root_bound_after_cuts=97.0,
+        )
+        self.assertEqual(gate.classify_det_pair(base_opt, cand_pre, 10.0), ("changed", "presolve"))
+
+        cand_root_lp = self._mk(
+            "p1",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=12,
+            lp_iters=450,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=92.001,
+            root_bound_after_cuts=96.5,
+        )
+        self.assertEqual(gate.classify_det_pair(base_opt, cand_root_lp, 10.0), ("changed", "root"))
+
+        cand_root_cuts = self._mk(
+            "p1",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=12,
+            lp_iters=450,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=92.0,
+            root_bound_after_cuts=97.0,
+        )
+        self.assertEqual(gate.classify_det_pair(base_opt, cand_root_cuts, 10.0), ("changed", "root"))
+
+        cand_tree = self._mk(
+            "p1",
+            status="OPTIMAL",
+            primal=100.0,
+            dual=100.0,
+            gap_pct=0.0,
+            nodes=14,
+            lp_iters=450,
+            presolved_rows=40,
+            presolved_cols=60,
+            presolved_nnz=240,
+            root_lp_bound=92.0,
+            root_bound_after_cuts=96.5,
+        )
+        self.assertEqual(gate.classify_det_pair(base_opt, cand_tree, 10.0), ("changed", "tree"))
+
+        base_tl = self._mk("p_tl", status="TIME_LIMIT", nodes=100, lp_iters=5000, root_lp_bound=80.0)
+        cand_tl = self._mk("p_tl", status="TIME_LIMIT", nodes=100, lp_iters=5000, root_lp_bound=80.0)
+        self.assertEqual(gate.classify_det_pair(base_tl, cand_tl, 10.0), ("changed", "tree"))
+
+    def test_collapse_untouched_eliminates_wall_clock_noise_and_deterministic_cli(self) -> None:
+        names = [f"u_{i}" for i in range(6)]
+        base: dict[str, bench.RunResult] = {}
+        cand: dict[str, bench.RunResult] = {}
+        for i, n in enumerate(names):
+            tb = 1.0 + 0.5 * i
+            tc = tb * 1.25
+            base[n] = self._mk(
+                n,
+                status="OPTIMAL",
+                primal=50.0,
+                dual=50.0,
+                gap_pct=0.0,
+                nodes=20 + i,
+                lp_iters=400 + 10 * i,
+                wall_time_s=tb,
+                pdi=0.20,
+                presolved_rows=30,
+                presolved_cols=40,
+                presolved_nnz=120,
+                root_lp_bound=48.0,
+                root_bound_after_cuts=49.0,
+            )
+            cand[n] = self._mk(
+                n,
+                status="OPTIMAL",
+                primal=50.0,
+                dual=50.0,
+                gap_pct=0.0,
+                nodes=20 + i,
+                lp_iters=400 + 10 * i,
+                wall_time_s=tc,
+                pdi=0.28,
+                presolved_rows=30,
+                presolved_cols=40,
+                presolved_nnz=120,
+                root_lp_bound=48.0,
+                root_bound_after_cuts=49.0,
+            )
+
+        raw = gate.evaluate_stage2_batch(
+            base, cand, names, is_final_batch=True, allow_accept=True, n_boot=300, collapse_untouched=False
+        )
+        self.assertGreater(raw["sgm_time_ratio"], 1.02)
+        self.assertGreater(raw["ci_pdi"]["point"], 0.05)
+        self.assertEqual(raw["n_untouched"], 6)
+        self.assertEqual(raw["n_changed"], 0)
+        self.assertIsNone(raw["sgm_ratio_changed"])
+
+        col = gate.evaluate_stage2_batch(
+            base, cand, names, is_final_batch=True, allow_accept=True, n_boot=300, collapse_untouched=True
+        )
+        self.assertAlmostEqual(col["sgm_time_ratio"], 1.0, places=12)
+        self.assertAlmostEqual(col["ci_sgm_ratio"]["point"], 1.0, places=12)
+        self.assertAlmostEqual(col["ci_sgm_ratio"]["ci_lo"], 1.0, places=12)
+        self.assertAlmostEqual(col["ci_sgm_ratio"]["ci_hi"], 1.0, places=12)
+        self.assertAlmostEqual(col["ci_pdi"]["point"], 0.0, places=12)
+        self.assertAlmostEqual(col["sgm_time_base_s"], col["sgm_time_cand_s"], places=12)
+        expected_mid = [
+            math.sqrt((base[n].wall_time_s + 10.0) * (cand[n].wall_time_s + 10.0)) - 10.0
+            for n in names
+        ]
+        self.assertAlmostEqual(
+            col["sgm_time_base_s"], bench.shifted_geom_mean(expected_mid, shift=10.0), places=9
+        )
+
+        mix_names = names + ["ch_pre", "ch_root", "ch_tree"]
+        base["ch_pre"] = self._mk(
+            "ch_pre", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=6.0, presolved_rows=50
+        )
+        cand["ch_pre"] = self._mk(
+            "ch_pre", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=2.0, presolved_rows=40
+        )
+        base["ch_root"] = self._mk(
+            "ch_root", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=6.0, root_lp_bound=8.0
+        )
+        cand["ch_root"] = self._mk(
+            "ch_root", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=2.0, root_lp_bound=9.0
+        )
+        base["ch_tree"] = self._mk(
+            "ch_tree", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=6.0, nodes=100
+        )
+        cand["ch_tree"] = self._mk(
+            "ch_tree", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=2.0, nodes=50
+        )
+        mix = gate.evaluate_stage2_batch(
+            base, cand, mix_names, is_final_batch=True, allow_accept=True, n_boot=300, collapse_untouched=True
+        )
+        self.assertEqual(mix["n_untouched"], 6)
+        self.assertEqual(mix["n_changed"], 3)
+        self.assertEqual(mix["divergence_counts"], {"presolve": 1, "root": 1, "tree": 1})
+        self.assertAlmostEqual(mix["sgm_ratio_changed"], (2.0 + 10.0) / (6.0 + 10.0), places=9)
+
+        with tempfile.TemporaryDirectory(prefix="gate_det_stage2_") as td:
+            root = Path(td)
+            cand_bin = root / "solver_cand"
+            cand_bin.write_bytes(b"cand")
+            base_csv = root / "base.csv"
+            out_csv = root / "cand.csv"
+            order_path = root / "order.json"
+            order_path.write_text(json.dumps({"order_240": names[:4]}), encoding="utf-8")
+            bench.write_results_csv_atomic(base_csv, [base[n] for n in names[:4]])
+            fake_mps = {n: root / f"{n}.mps" for n in names[:4]}
+            seen_det: list[bool] = []
+            seen_lp_limits: list[int | None] = []
+            seen_node_limits: list[int | None] = []
+
+            def fake_eval(mps: Path, binary: Path, **kwargs):
+                seen_det.append(bool(kwargs.get("deterministic")))
+                seen_lp_limits.append(kwargs.get("lp_iteration_limit"))
+                seen_node_limits.append(kwargs.get("node_limit"))
+                return cand[mps.stem]
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(buf),
+            ):
+                rc = gate.main([
+                    "stage2",
+                    "--batches", "4",
+                    "--jobs", "1",
+                    "--deterministic",
+                    "--lp-iteration-limit", "15000",
+                    "--baseline-csv", str(base_csv),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(out_csv),
+                    "--order-json", str(order_path),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertEqual(seen_det, [True, True, True, True])
+            self.assertEqual(seen_lp_limits, [15000, 15000, 15000, 15000])
+            self.assertEqual(seen_node_limits, [None, None, None, None])
+            self.assertIn("collapse_untouched=ON", buf.getvalue())
+            meta = json.loads(bench.meta_path_for_csv(out_csv).read_text(encoding="utf-8"))
+            self.assertTrue(meta["deterministic"])
+            self.assertEqual(meta["lp_iteration_limit"], 15000)
+            self.assertIsNone(meta["node_limit"])
+            ledger = root / "results" / "experiments.jsonl"
+            entry = json.loads(ledger.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertTrue(entry["collapse_untouched"])
+            self.assertTrue(entry["limits"]["deterministic"])
+            self.assertEqual(entry["limits"]["lp_iteration_limit"], 15000)
+            self.assertIsNone(entry["limits"]["node_limit"])
+            self.assertEqual(entry["n_untouched"], 4)
+            self.assertEqual(entry["verdict"], "REJECT_NEUTRAL")
+
+    def test_stage2_deterministic_requires_work_limit_and_forwards_interleaved(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_det_guard_") as td:
+            root = Path(td)
+            base_bin = root / "solver_base"
+            cand_bin = root / "solver_cand"
+            base_bin.write_bytes(b"base")
+            cand_bin.write_bytes(b"cand")
+            names = ["d0", "d1", "d2", "d3"]
+            order_path = root / "order.json"
+            order_path.write_text(json.dumps({"order_240": names}), encoding="utf-8")
+            base_csv = root / "base.csv"
+            out_csv = root / "cand.csv"
+            out_base = root / "inter_base.csv"
+            out_inter = root / "inter_cand.csv"
+            bench.write_results_csv_atomic(
+                base_csv,
+                [self._mk(n, status="NODE_LIMIT", nodes=500, lp_iters=2000) for n in names],
+            )
+            fake_mps = {n: root / f"{n}.mps" for n in names}
+            seen_calls: list[tuple[bool, int | None, int | None]] = []
+
+            def fake_eval(mps: Path, binary: Path, **kwargs):
+                seen_calls.append(
+                    (
+                        bool(kwargs.get("deterministic")),
+                        kwargs.get("node_limit"),
+                        kwargs.get("lp_iteration_limit"),
+                    )
+                )
+                return self._mk(mps.stem, status="NODE_LIMIT", nodes=500, lp_iters=2000)
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stderr(err_buf),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_err = gate.main([
+                    "stage2",
+                    "--batches", "4",
+                    "--jobs", "1",
+                    "--deterministic",
+                    "--baseline-csv", str(base_csv),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(out_csv),
+                    "--order-json", str(order_path),
+                ])
+            self.assertEqual(rc_err, 2)
+            self.assertIn("--node-limit", err_buf.getvalue())
+            self.assertIn("--lp-iteration-limit", err_buf.getvalue())
+            self.assertEqual(seen_calls, [])
+            self.assertFalse(bench.meta_path_for_csv(out_csv).exists())
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_ok = gate.main([
+                    "stage2",
+                    "--batches", "4",
+                    "--jobs", "1",
+                    "--deterministic",
+                    "--node-limit", "500",
+                    "--baseline-bin", str(base_bin),
+                    "--baseline-out", str(out_base),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(out_inter),
+                    "--order-json", str(order_path),
+                ])
+            self.assertEqual(rc_ok, 1)
+            self.assertEqual(len(seen_calls), 8)
+            self.assertTrue(all(c == (True, 500, None) for c in seen_calls))
+            for p in (out_base, out_inter):
+                meta = json.loads(bench.meta_path_for_csv(p).read_text(encoding="utf-8"))
+                self.assertTrue(meta["deterministic"])
+                self.assertEqual(meta["node_limit"], 500)
+                self.assertIsNone(meta["lp_iteration_limit"])
+            ledger = root / "results" / "experiments.jsonl"
+            entry = json.loads(ledger.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertEqual(entry["limits"]["node_limit"], 500)
+            self.assertIsNone(entry["limits"]["lp_iteration_limit"])
+
+    def test_stage2_unsolved_bounds_head_to_head(self) -> None:
+        base = {
+            "p_better": self._mk("p_better", status="TIME_LIMIT", primal=120.0, dual=80.0, gap_pct=33.33),
+            "p_worse": self._mk("p_worse", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
+            "p_gain": self._mk("p_gain", status="TIME_LIMIT", primal=None, dual=80.0, gap_pct=None),
+            "p_lose": self._mk("p_lose", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
+            "d_better": self._mk("d_better", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
+            "d_worse": self._mk("d_worse", status="TIME_LIMIT", primal=100.0, dual=85.0, gap_pct=15.0),
+            "solved": self._mk("solved", status="OPTIMAL", primal=50.0, dual=50.0, gap_pct=0.0, wall_time_s=1.0),
+            "failed": self._mk("failed", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
+        }
+        cand = {
+            "p_better": self._mk("p_better", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
+            "p_worse": self._mk("p_worse", status="TIME_LIMIT", primal=110.0, dual=80.0, gap_pct=27.27),
+            "p_gain": self._mk("p_gain", status="TIME_LIMIT", primal=105.0, dual=80.0, gap_pct=23.81),
+            "p_lose": self._mk("p_lose", status="TIME_LIMIT", primal=None, dual=80.0, gap_pct=None),
+            "d_better": self._mk("d_better", status="TIME_LIMIT", primal=100.0, dual=90.0, gap_pct=10.0),
+            "d_worse": self._mk("d_worse", status="TIME_LIMIT", primal=100.0, dual=75.0, gap_pct=25.0),
+            "solved": self._mk("solved", status="OPTIMAL", primal=50.0, dual=50.0, gap_pct=0.0, wall_time_s=0.9),
+            "failed": self._mk("failed", status="TIME_LIMIT", primal=90.0, dual=85.0, gap_pct=5.5, failed=True),
+        }
+        rep = gate.evaluate_stage2_batch(
+            base, cand, list(base.keys()), is_final_batch=True, allow_accept=True, n_boot=200
+        )
+        ub = rep["unsolved_bounds"]
+        self.assertEqual(ub["common_unsolved"], 6)
+        self.assertEqual(ub["primal_better"], 2)
+        self.assertEqual(ub["primal_worse"], 2)
+        self.assertEqual(ub["dual_better"], 1)
+        self.assertEqual(ub["dual_worse"], 1)
+        expected_mean = ((20.0 - 33.33) + (27.27 - 20.0) + (10.0 - 20.0) + (25.0 - 15.0)) / 4.0
+        self.assertAlmostEqual(ub["mean_gap_delta_pp"], expected_mean, places=6)
+
+    def test_stage2_aa_false_accept_rate_below_5pct(self) -> None:
+        order = [f"aa_{i:02d}" for i in range(48)]
+        n_trials = 200
+        rng = random.Random(20260417)
+        false_accepts = {"pdi": 0, "sgm_time": 0}
+
+        for trial in range(n_trials):
+            base: dict[str, bench.RunResult] = {}
+            cand: dict[str, bench.RunResult] = {}
+            for i, name in enumerate(order):
+                sign = rng.choice((-1.0, 1.0))
+                pre_delta = sign * rng.uniform(-0.02, 0.02)
+                if i % 4 == 0:
+                    if rng.random() < 0.08:
+                        arm_a = self._mk(
+                            name, status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0,
+                            wall_time_s=8.5, presolve_s=0.2, pdi=1.4,
+                        )
+                        arm_b = self._mk(
+                            name, status="TIME_LIMIT", primal=102.0, dual=99.0, gap_pct=2.94,
+                            wall_time_s=10.0, presolve_s=0.2, pdi=2.1,
+                        )
+                        base[name], cand[name] = (arm_a, arm_b) if sign > 0 else (arm_b, arm_a)
+                    else:
+                        t0 = 1.0 + (i % 7) * 0.8
+                        t_noise = math.exp(abs(rng.gauss(0.0, 0.15)))
+                        tb = max(0.05, min(9.8, t0))
+                        tc = max(0.05, min(9.8, t0 * t_noise))
+                        pdi_noise = abs(rng.gauss(0.0, 0.15))
+                        arm_a = self._mk(
+                            name, status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0,
+                            wall_time_s=tb, presolve_s=0.2, pdi=0.8,
+                        )
+                        arm_b = self._mk(
+                            name, status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0,
+                            wall_time_s=tc, presolve_s=max(0.01, 0.2 + pre_delta), pdi=0.8 + pdi_noise,
+                        )
+                        base[name], cand[name] = (arm_a, arm_b) if sign > 0 else (arm_b, arm_a)
+                elif i % 4 == 3:
+                    if rng.random() < 0.08:
+                        arm_a = self._mk(
+                            name, status="TIME_LIMIT", primal=140.0, dual=80.0, gap_pct=42.86,
+                            wall_time_s=10.0, presolve_s=0.2, pdi=6.5,
+                        )
+                        arm_b = self._mk(
+                            name, status="TIME_LIMIT", primal=None, dual=80.0, gap_pct=None,
+                            wall_time_s=10.0, presolve_s=0.2, pdi=9.5,
+                        )
+                        base[name], cand[name] = (arm_a, arm_b) if sign > 0 else (arm_b, arm_a)
+                    else:
+                        pdi_d = sign * abs(rng.gauss(0.0, 0.35))
+                        base[name] = self._mk(
+                            name, status="TIME_LIMIT", primal=None, dual=80.0, gap_pct=None,
+                            wall_time_s=10.0, presolve_s=0.2, pdi=9.0,
+                        )
+                        cand[name] = self._mk(
+                            name, status="TIME_LIMIT", primal=None, dual=80.0, gap_pct=None,
+                            wall_time_s=10.0, presolve_s=max(0.01, 0.2 + pre_delta), pdi=max(0.0, 9.0 + pdi_d),
+                        )
+                else:
+                    pdi_d = sign * abs(rng.gauss(0.0, 0.40))
+                    gap_d = sign * abs(rng.gauss(0.0, 2.5))
+                    base[name] = self._mk(
+                        name, status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0,
+                        wall_time_s=10.0, presolve_s=0.2, pdi=4.5,
+                    )
+                    cand[name] = self._mk(
+                        name, status="TIME_LIMIT", primal=100.0, dual=80.0,
+                        gap_pct=max(0.1, 20.0 + gap_d), wall_time_s=10.0,
+                        presolve_s=max(0.01, 0.2 + pre_delta), pdi=max(0.0, 4.5 + pdi_d),
+                    )
+
+            for metric in ("pdi", "sgm_time"):
+                rep = gate.replay_sequential_batches(
+                    base,
+                    cand,
+                    order,
+                    batch_sizes=(24, 48),
+                    n_boot=400,
+                    boot_seed=5000 + trial,
+                    primary_metric=metric,
+                )
+                if rep["verdict"] == "ACCEPT":
+                    false_accepts[metric] += 1
+
+        for metric, count in false_accepts.items():
+            rate = count / n_trials
+            self.assertLess(
+                rate,
+                0.05,
+                f"A/A false-accept rate for primary_metric={metric} was {count}/{n_trials} ({rate:.1%}), expected < 5%",
+            )
+            self.assertLessEqual(
+                count,
+                8,
+                f"A/A false-accept count for primary_metric={metric} was {count}/{n_trials}, expected <= 8",
+            )
+
 
 class TestLedgerProvenanceAndHygiene(unittest.TestCase):
     @staticmethod
@@ -1724,9 +2361,15 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
         dual: float | None = 80.0,
         gap_pct: float | None = 20.0,
         nodes: int | None = 50,
+        lp_iters: int | None = None,
         wall_time_s: float = 10.0,
         presolve_s: float | None = 0.2,
         pdi: float | None = 5.0,
+        presolved_rows: int | None = None,
+        presolved_cols: int | None = None,
+        presolved_nnz: int | None = None,
+        root_lp_bound: float | None = None,
+        root_bound_after_cuts: float | None = None,
         failed: bool = False,
     ) -> bench.RunResult:
         return bench.RunResult(
@@ -1737,6 +2380,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             dual=dual,
             gap_pct=gap_pct,
             nodes=nodes,
+            lp_iters=lp_iters,
             wall_time_s=wall_time_s,
             check_ok=not failed,
             solchecker_ok=True if (primal is not None and not failed) else (False if failed else None),
@@ -1744,6 +2388,11 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             errors=["synthetic failure"] if failed else [],
             presolve_s=presolve_s,
             primal_dual_integral=pdi,
+            presolved_rows=presolved_rows,
+            presolved_cols=presolved_cols,
+            presolved_nnz=presolved_nnz,
+            root_lp_bound=root_lp_bound,
+            root_bound_after_cuts=root_bound_after_cuts,
         )
 
     def test_bench_persists_ledger_and_provenance_on_candidate_failure(self) -> None:
