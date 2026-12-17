@@ -710,7 +710,7 @@ mod tests {
         primal.resize(n, 0.0);
         let basis = Basis {
             basic_vars: Vec::new(),
-            var_status: vec![VarStatus::AtLower; n],
+            var_status: vec![VarStatus::AT_LOWER; n],
             dse_weights: None,
         };
         let conflicts = ConflictPool::new(n);
@@ -800,7 +800,7 @@ mod tests {
         let primal = vec![3.5, 10.0];
         let basis = Basis {
             basic_vars: Vec::new(),
-            var_status: vec![VarStatus::AtLower; 2],
+            var_status: vec![VarStatus::AT_LOWER; 2],
             dse_weights: None,
         };
         let conflicts = ConflictPool::new(2);
@@ -961,7 +961,7 @@ mod tests {
         let primal = vec![3.5, 10.0];
         let basis = Basis {
             basic_vars: Vec::new(),
-            var_status: vec![VarStatus::AtLower; 2],
+            var_status: vec![VarStatus::AT_LOWER; 2],
             dse_weights: None,
         };
         let conflicts = ConflictPool::new(2);

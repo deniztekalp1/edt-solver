@@ -1,6 +1,6 @@
 //! Dual Simplex leaving-row pricing and adaptive dense/sparse pivot-row (`alpha_p`) evaluation.
 
-use crate::lp::{DualSimplexSolver, VarStatus};
+use crate::lp::DualSimplexSolver;
 
 impl DualSimplexSolver {
     pub(super) fn rebuild_infeas_rows(&mut self) {
@@ -74,10 +74,6 @@ impl DualSimplexSolver {
         best_p.map(|p| (p, best_sign, best_viol))
     }
 
-    /// Computes pivot row `alpha_p[j] = rho^T a_j` for all nonbasic `j` touching `supp(rho)`.
-    ///
-    /// Uses a branchless dense accumulator when CSR work touches a substantial share of columns,
-    /// and a 1-byte `nb_active` filter on the hyper-sparse path to avoid 16-byte `VarStatus` misses.
     pub(super) fn compute_pivot_row(&mut self) {
         self.row_alpha_idx.clear();
 
@@ -108,10 +104,7 @@ impl DualSimplexSolver {
                 let c = row_cols[pos];
                 debug_assert_eq!(
                     self.nb_active[c],
-                    u8::from(!matches!(
-                        self.var_status[c],
-                        VarStatus::Basic(_) | VarStatus::Fixed
-                    ))
+                    u8::from(self.var_status[c].is_nb_active())
                 );
                 if self.nb_active[c] == 0 {
                     continue;
@@ -129,10 +122,7 @@ impl DualSimplexSolver {
             let logical = n + r;
             debug_assert_eq!(
                 self.nb_active[logical],
-                u8::from(!matches!(
-                    self.var_status[logical],
-                    VarStatus::Basic(_) | VarStatus::Fixed
-                ))
+                u8::from(self.var_status[logical].is_nb_active())
             );
             if self.nb_active[logical] != 0 {
                 self.row_alpha_mark[logical] = stamp;
@@ -156,10 +146,7 @@ impl DualSimplexSolver {
         for c in 0..n {
             debug_assert_eq!(
                 self.nb_active[c],
-                u8::from(!matches!(
-                    self.var_status[c],
-                    VarStatus::Basic(_) | VarStatus::Fixed
-                ))
+                u8::from(self.var_status[c].is_nb_active())
             );
             if self.nb_active[c] != 0 && self.row_alpha_vals[c] != 0.0 {
                 self.row_alpha_idx.push(c);
@@ -169,10 +156,7 @@ impl DualSimplexSolver {
             let logical = n + r;
             debug_assert_eq!(
                 self.nb_active[logical],
-                u8::from(!matches!(
-                    self.var_status[logical],
-                    VarStatus::Basic(_) | VarStatus::Fixed
-                ))
+                u8::from(self.var_status[logical].is_nb_active())
             );
             if self.nb_active[logical] != 0 {
                 self.row_alpha_vals[logical] = -rho_r;

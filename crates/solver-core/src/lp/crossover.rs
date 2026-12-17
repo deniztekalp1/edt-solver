@@ -11,6 +11,10 @@ const PIVOT_REL_TOL: f64 = 1e-3;
 const BARRIER_USABLE_ERR: f64 = 1e-2;
 
 /// Constructs a structurally nonsingular starting [`Basis`] from an interior-point [`BarrierPoint`].
+///
+/// # Panics
+///
+/// Panics if `lp.num_rows > VarStatus::MAX_BASIS_ROWS`.
 #[must_use]
 pub fn build_crossover_basis(lp: &LpProblem, point: &BarrierPoint) -> Basis {
     let n = lp.num_cols;
@@ -19,21 +23,26 @@ pub fn build_crossover_basis(lp: &LpProblem, point: &BarrierPoint) -> Basis {
     if m == 0 {
         return Basis::all_logical(n, m, &lp.col_lb, &lp.col_ub, &lp.obj);
     }
+    assert!(
+        m <= VarStatus::MAX_BASIS_ROWS,
+        "basis row count {m} exceeds VarStatus::MAX_BASIS_ROWS ({})",
+        VarStatus::MAX_BASIS_ROWS
+    );
 
     let row_act = compute_row_activities(lp, &point.primal);
     let candidates = rank_basis_candidates(lp, point, &row_act);
     let row_owner = match_basis_rows(lp, &candidates);
 
     let mut basic_vars = Vec::with_capacity(m);
-    let mut var_status = vec![VarStatus::Zero; total];
+    let mut var_status = vec![VarStatus::ZERO; total];
     for (r, slot) in row_owner.iter().enumerate() {
         let bv = slot.unwrap_or(n + r);
         basic_vars.push(bv);
-        var_status[bv] = VarStatus::Basic(r);
+        var_status[bv] = VarStatus::basic(r);
     }
 
     for j in 0..n {
-        if !matches!(var_status[j], VarStatus::Basic(_)) {
+        if !var_status[j].is_basic() {
             var_status[j] = nonbasic_status_from_point(
                 point.primal[j],
                 lp.col_lb[j],
@@ -44,7 +53,7 @@ pub fn build_crossover_basis(lp: &LpProblem, point: &BarrierPoint) -> Basis {
     }
     for r in 0..m {
         let v = n + r;
-        if !matches!(var_status[v], VarStatus::Basic(_)) {
+        if !var_status[v].is_basic() {
             var_status[v] = nonbasic_status_from_point(
                 row_act[r],
                 lp.row_lhs[r],
@@ -399,24 +408,24 @@ fn nonbasic_status_from_point(val: f64, lb: f64, ub: f64, rc: f64) -> VarStatus 
     let u_fin = ub.is_finite();
     if l_fin && u_fin {
         if (ub - lb).abs() <= FIXED_TOL {
-            VarStatus::Fixed
+            VarStatus::FIXED
         } else {
             let d_lo = (val - lb).abs();
             let d_hi = (ub - val).abs();
             if d_lo + 1e-8 < d_hi {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
             } else if d_hi + 1e-8 < d_lo || rc < 0.0 {
-                VarStatus::AtUpper
+                VarStatus::AT_UPPER
             } else {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
             }
         }
     } else if l_fin {
-        VarStatus::AtLower
+        VarStatus::AT_LOWER
     } else if u_fin {
-        VarStatus::AtUpper
+        VarStatus::AT_UPPER
     } else {
-        VarStatus::Zero
+        VarStatus::ZERO
     }
 }
 

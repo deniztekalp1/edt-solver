@@ -144,7 +144,7 @@ impl DualSimplexSolver {
         let n = self.model.num_cols();
         let nonbasic_vals: Vec<f64> = (0..n)
             .map(|j| {
-                if matches!(self.var_status[j], VarStatus::Basic(_)) {
+                if self.var_status[j].is_basic() {
                     0.0
                 } else {
                     self.nonbasic_val(j)
@@ -426,7 +426,7 @@ impl DualSimplexSolver {
         let mut n_diffs = 0usize;
 
         for j in 0..n {
-            if matches!(self.var_status[j], VarStatus::Basic(_)) {
+            if self.var_status[j].is_basic() {
                 continue;
             }
             let new_x = self.nonbasic_val(j);
@@ -495,10 +495,9 @@ impl DualSimplexSolver {
             if cj == 0.0 {
                 continue;
             }
-            let scaled_x = match self.var_status[j] {
-                VarStatus::Basic(p) => self.x_basic[p],
-                _ => self.nonbasic_val(j),
-            };
+            let scaled_x = self.var_status[j]
+                .basic_pos()
+                .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
             let mut x = scaled_x * col_scale[j];
             if x < self.cur_col_lb[j] && self.cur_col_lb[j] - x <= 1e-7 {
                 x = self.cur_col_lb[j];

@@ -80,23 +80,20 @@ fn extract_tableau_row(
         }
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
             let c = lp.row_cols[pos];
-            if matches!(basis.var_status[c], VarStatus::Basic(_) | VarStatus::Fixed) {
+            if !basis.var_status[c].is_nb_active() {
                 continue;
             }
             alpha_acc.add(c, rho_r * lp.row_vals[pos]);
         }
         let logical = n + r;
-        if !matches!(
-            basis.var_status[logical],
-            VarStatus::Basic(_) | VarStatus::Fixed
-        ) {
+        if basis.var_status[logical].is_nb_active() {
             alpha_acc.add(logical, -rho_r);
         }
     }
 
     for &j in &alpha_acc.idx {
         let a = alpha_acc.vals[j];
-        if a.abs() > 1e7 || (basis.var_status[j] == VarStatus::Zero && a.abs() > 1e-10) {
+        if a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a.abs() > 1e-10) {
             return false;
         }
     }
@@ -121,8 +118,8 @@ fn build_gmi_cut_from_row(
             continue;
         }
         let (a_bar, bound_val, is_lower) = match basis.var_status[j] {
-            VarStatus::AtLower => (alpha, var_lb(lp, j), true),
-            VarStatus::AtUpper => (-alpha, var_ub(lp, j), false),
+            VarStatus::AT_LOWER => (alpha, var_lb(lp, j), true),
+            VarStatus::AT_UPPER => (-alpha, var_ub(lp, j), false),
             _ => continue,
         };
         if !bound_val.is_finite() {

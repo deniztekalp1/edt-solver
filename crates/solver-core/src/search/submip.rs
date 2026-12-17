@@ -102,7 +102,7 @@ pub(super) fn apply_root_reduced_cost_fixing(
         }
         let d = input.reduced_costs[j];
         match input.basis.var_status[j] {
-            VarStatus::AtLower if d > 1e-6 && lp.col_lb[j].is_finite() => {
+            VarStatus::AT_LOWER if d > 1e-6 && lp.col_lb[j].is_finite() => {
                 let new_ub = (lp.col_lb[j] + gap / d + 1e-6).floor();
                 if new_ub < lp.col_ub[j] - 0.5 && new_ub >= lp.col_lb[j] - BOUND_TOL {
                     let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
@@ -113,7 +113,7 @@ pub(super) fn apply_root_reduced_cost_fixing(
                     fixed += 1;
                 }
             }
-            VarStatus::AtUpper if d < -1e-6 && lp.col_ub[j].is_finite() => {
+            VarStatus::AT_UPPER if d < -1e-6 && lp.col_ub[j].is_finite() => {
                 let new_lb = (lp.col_ub[j] - gap / (-d) - 1e-6).ceil();
                 if new_lb > lp.col_lb[j] + 0.5 && new_lb <= lp.col_ub[j] + BOUND_TOL {
                     let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
@@ -152,7 +152,7 @@ pub(super) fn apply_local_reduced_cost_fixing(
         }
         let d = input.reduced_costs[j];
         match input.basis.var_status[j] {
-            VarStatus::AtLower if d > 1e-6 && node_lb[j].is_finite() => {
+            VarStatus::AT_LOWER if d > 1e-6 && node_lb[j].is_finite() => {
                 let new_ub = (node_lb[j] + gap / d + 1e-6).floor();
                 if new_ub < node_ub[j] - 0.5 {
                     if new_ub < node_lb[j] - BOUND_TOL {
@@ -167,7 +167,7 @@ pub(super) fn apply_local_reduced_cost_fixing(
                     });
                 }
             }
-            VarStatus::AtUpper if d < -1e-6 && node_ub[j].is_finite() => {
+            VarStatus::AT_UPPER if d < -1e-6 && node_ub[j].is_finite() => {
                 let new_lb = (node_ub[j] - gap / (-d) - 1e-6).ceil();
                 if new_lb > node_lb[j] + 0.5 {
                     if new_lb > node_ub[j] + BOUND_TOL {

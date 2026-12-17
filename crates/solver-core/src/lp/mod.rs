@@ -40,9 +40,9 @@ pub enum LpMethod {
     Barrier,
 }
 
-/// Status of a variable (structural or logical) in a simplex basis.
+/// Unpacked view of a [`VarStatus`] for exhaustive pattern matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VarStatus {
+pub enum VarStatusKind {
     /// Basic at position `pos` in `0..num_rows`.
     Basic(usize),
     /// Nonbasic at its finite lower bound.
@@ -53,6 +53,99 @@ pub enum VarStatus {
     Fixed,
     /// Nonbasic free variable fixed at `0.0` (`lb = -inf, ub = +inf`).
     Zero,
+}
+
+/// Compact 4-byte status of a variable (structural or logical) in a simplex basis.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct VarStatus(u32);
+
+const _: () = assert!(size_of::<VarStatus>() == 4);
+
+impl VarStatus {
+    const FIXED_TAG: u32 = u32::MAX - 3;
+    const AT_LOWER_TAG: u32 = u32::MAX - 2;
+    const AT_UPPER_TAG: u32 = u32::MAX - 1;
+    const ZERO_TAG: u32 = u32::MAX;
+
+    /// Maximum representable zero-based basis position (`u32::MAX - 4`).
+    pub const MAX_BASIC_POS: usize = (Self::FIXED_TAG - 1) as usize;
+    /// Maximum number of basis rows representable by [`VarStatus`] (`u32::MAX - 3`).
+    pub const MAX_BASIS_ROWS: usize = Self::FIXED_TAG as usize;
+
+    /// Nonbasic at its finite lower bound.
+    pub const AT_LOWER: Self = Self(Self::AT_LOWER_TAG);
+    /// Nonbasic at its finite upper bound.
+    pub const AT_UPPER: Self = Self(Self::AT_UPPER_TAG);
+    /// Nonbasic fixed (`lb == ub`).
+    pub const FIXED: Self = Self(Self::FIXED_TAG);
+    /// Nonbasic free variable fixed at `0.0` (`lb = -inf, ub = +inf`).
+    pub const ZERO: Self = Self(Self::ZERO_TAG);
+
+    /// Constructs a basic status at `pos`, returning `None` if `pos > Self::MAX_BASIC_POS`.
+    #[inline]
+    #[must_use]
+    pub const fn try_basic(pos: usize) -> Option<Self> {
+        if pos <= Self::MAX_BASIC_POS {
+            Some(Self(pos as u32))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn basic(pos: usize) -> Self {
+        debug_assert!(
+            pos <= Self::MAX_BASIC_POS,
+            "basis position {pos} exceeds VarStatus::MAX_BASIC_POS ({})",
+            Self::MAX_BASIC_POS
+        );
+        Self(pos as u32)
+    }
+
+    /// Returns `true` if this variable is basic.
+    #[inline]
+    #[must_use]
+    pub const fn is_basic(self) -> bool {
+        self.0 < Self::FIXED_TAG
+    }
+
+    /// Returns `true` if this variable is nonbasic and movable (`AtLower`, `AtUpper`, or `Zero`).
+    #[inline]
+    #[must_use]
+    pub const fn is_nb_active(self) -> bool {
+        self.0 > Self::FIXED_TAG
+    }
+
+    /// Returns the zero-based basis position if this variable is basic.
+    #[inline]
+    #[must_use]
+    pub const fn basic_pos(self) -> Option<usize> {
+        if self.0 < Self::FIXED_TAG {
+            Some(self.0 as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Unpacks into [`VarStatusKind`] for exhaustive pattern matching.
+    #[inline]
+    #[must_use]
+    pub const fn kind(self) -> VarStatusKind {
+        match self.0 {
+            Self::AT_LOWER_TAG => VarStatusKind::AtLower,
+            Self::AT_UPPER_TAG => VarStatusKind::AtUpper,
+            Self::FIXED_TAG => VarStatusKind::Fixed,
+            Self::ZERO_TAG => VarStatusKind::Zero,
+            pos => VarStatusKind::Basic(pos as usize),
+        }
+    }
+}
+
+impl std::fmt::Debug for VarStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.kind().fmt(f)
+    }
 }
 
 /// Reusable simplex basis for warm-starting child B&B nodes and cutting-plane rounds.
@@ -68,6 +161,10 @@ pub struct Basis {
 
 impl Basis {
     /// Constructs the initial all-logical basis (`B = -I`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `num_rows > VarStatus::MAX_BASIS_ROWS`.
     #[must_use]
     pub fn all_logical(
         num_cols: usize,
@@ -76,6 +173,11 @@ impl Basis {
         ub: &[f64],
         obj: &[f64],
     ) -> Self {
+        assert!(
+            num_rows <= VarStatus::MAX_BASIS_ROWS,
+            "basis row count {num_rows} exceeds VarStatus::MAX_BASIS_ROWS ({})",
+            VarStatus::MAX_BASIS_ROWS
+        );
         let total = num_cols + num_rows;
         let mut var_status = Vec::with_capacity(total);
         for j in 0..num_cols {
@@ -84,7 +186,7 @@ impl Basis {
         let mut basic_vars = Vec::with_capacity(num_rows);
         for i in 0..num_rows {
             basic_vars.push(num_cols + i);
-            var_status.push(VarStatus::Basic(i));
+            var_status.push(VarStatus::basic(i));
         }
         Self {
             basic_vars,
@@ -96,13 +198,24 @@ impl Basis {
     /// Extends an existing basis after appending `extra_rows` new constraints (e.g., cuts).
     ///
     /// Appended logical variables enter the basis as `-I` rows, which preserves dual feasibility.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.basic_vars.len() + extra_rows` overflows or exceeds `VarStatus::MAX_BASIS_ROWS`.
     pub fn extend_for_new_rows(&mut self, old_num_cols: usize, extra_rows: usize) {
         let old_num_rows = self.basic_vars.len();
+        assert!(
+            old_num_rows
+                .checked_add(extra_rows)
+                .is_some_and(|n| n <= VarStatus::MAX_BASIS_ROWS),
+            "basis row count exceeds VarStatus::MAX_BASIS_ROWS ({})",
+            VarStatus::MAX_BASIS_ROWS
+        );
         for k in 0..extra_rows {
             let pos = old_num_rows + k;
             let var_idx = old_num_cols + pos;
             self.basic_vars.push(var_idx);
-            self.var_status.push(VarStatus::Basic(pos));
+            self.var_status.push(VarStatus::basic(pos));
             if let Some(ref mut w) = self.dse_weights {
                 w.push(1.0);
             }
@@ -117,18 +230,18 @@ pub fn default_nonbasic_status(l: f64, u: f64, d: f64) -> VarStatus {
     let u_fin = u.is_finite();
     if l_fin && u_fin {
         if (u - l).abs() <= 1e-12 {
-            VarStatus::Fixed
+            VarStatus::FIXED
         } else if d < 0.0 {
-            VarStatus::AtUpper
+            VarStatus::AT_UPPER
         } else {
-            VarStatus::AtLower
+            VarStatus::AT_LOWER
         }
     } else if l_fin {
-        VarStatus::AtLower
+        VarStatus::AT_LOWER
     } else if u_fin {
-        VarStatus::AtUpper
+        VarStatus::AT_UPPER
     } else {
-        VarStatus::Zero
+        VarStatus::ZERO
     }
 }
 
@@ -233,7 +346,7 @@ impl LpSolution {
             reduced_costs: obj.to_vec(),
             basis: Basis {
                 basic_vars: Vec::new(),
-                var_status: vec![VarStatus::Zero; n],
+                var_status: vec![VarStatus::ZERO; n],
                 dse_weights: Some(Vec::new()),
             },
             farkas_ray: None,
@@ -503,4 +616,63 @@ pub fn solve_lp(lp: &LpProblem, config: &LpConfig) -> LpSolution {
 #[must_use]
 pub fn solve_lp_with_basis(lp: &LpProblem, basis: &Basis, config: &LpConfig) -> LpSolution {
     dual_simplex::solve_dual_simplex(lp, Some(basis), config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Basis, VarStatus, VarStatusKind};
+
+    #[test]
+    fn var_status_layout_and_roundtrip() {
+        assert_eq!(size_of::<VarStatus>(), 4);
+        assert_eq!(align_of::<VarStatus>(), 4);
+        assert_eq!(VarStatus::MAX_BASIC_POS, (u32::MAX - 4) as usize);
+        assert_eq!(VarStatus::MAX_BASIS_ROWS, (u32::MAX - 3) as usize);
+
+        for pos in [0, 1, 7, 1024, VarStatus::MAX_BASIC_POS] {
+            let st = VarStatus::try_basic(pos);
+            assert!(st.is_some());
+            if let Some(st) = st {
+                assert!(st.is_basic());
+                assert!(!st.is_nb_active());
+                assert_eq!(st.basic_pos(), Some(pos));
+                assert_eq!(st.kind(), VarStatusKind::Basic(pos));
+                assert_eq!(format!("{st:?}"), format!("Basic({pos})"));
+            }
+        }
+
+        assert_eq!(VarStatus::try_basic(VarStatus::MAX_BASIC_POS + 1), None);
+        assert_eq!(VarStatus::try_basic(u32::MAX as usize), None);
+        assert_eq!(VarStatus::try_basic(usize::MAX), None);
+
+        let nonbasics = [
+            (VarStatus::FIXED, VarStatusKind::Fixed, false, "Fixed"),
+            (VarStatus::AT_LOWER, VarStatusKind::AtLower, true, "AtLower"),
+            (VarStatus::AT_UPPER, VarStatusKind::AtUpper, true, "AtUpper"),
+            (VarStatus::ZERO, VarStatusKind::Zero, true, "Zero"),
+        ];
+        for (i, &(st, kind, active, dbg)) in nonbasics.iter().enumerate() {
+            assert!(!st.is_basic());
+            assert_eq!(st.basic_pos(), None);
+            assert_eq!(st.is_nb_active(), active);
+            assert_eq!(st.kind(), kind);
+            assert_eq!(format!("{st:?}"), dbg);
+            for (j, &(other, _, _, _)) in nonbasics.iter().enumerate() {
+                assert_eq!(st == other, i == j);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds VarStatus::MAX_BASIS_ROWS")]
+    fn all_logical_rejects_row_count_above_max_basis_rows() {
+        let _ = Basis::all_logical(0, VarStatus::MAX_BASIS_ROWS + 1, &[], &[], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds VarStatus::MAX_BASIS_ROWS")]
+    fn extend_for_new_rows_rejects_overflow_above_max_basis_rows() {
+        let mut basis = Basis::all_logical(1, 1, &[0.0], &[1.0], &[0.0]);
+        basis.extend_for_new_rows(1, VarStatus::MAX_BASIS_ROWS);
+    }
 }

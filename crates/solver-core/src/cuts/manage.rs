@@ -235,7 +235,7 @@ pub(super) fn update_cut_ages(
     }
     for (idx, age) in cut_age.iter_mut().enumerate() {
         let r = orig_num_rows + idx;
-        if matches!(basis.var_status[n + r], VarStatus::Basic(_)) {
+        if basis.var_status[n + r].is_basic() {
             *age = age.saturating_add(1);
         } else {
             *age = 0;
@@ -263,7 +263,7 @@ pub(super) fn purge_aged_cuts(
     let mut keep_row = vec![true; m];
     let mut dropped = 0usize;
     for r in orig_num_rows..m {
-        if !matches!(basis.var_status[n + r], VarStatus::Basic(_)) {
+        if !basis.var_status[n + r].is_basic() {
             continue;
         }
         let age = cut_age
@@ -375,8 +375,13 @@ fn compact_lp_and_basis(lp: &mut LpProblem, basis: &mut Basis, keep_row: &[bool]
     lp.col_rows = col_rows;
     lp.col_vals = col_vals;
 
+    assert!(
+        new_m <= VarStatus::MAX_BASIS_ROWS,
+        "basis row count {new_m} exceeds VarStatus::MAX_BASIS_ROWS ({})",
+        VarStatus::MAX_BASIS_ROWS
+    );
     let mut new_basic_vars = Vec::with_capacity(new_m);
-    let mut new_var_status = vec![VarStatus::AtLower; n + new_m];
+    let mut new_var_status = vec![VarStatus::AT_LOWER; n + new_m];
     new_var_status[..n].copy_from_slice(&basis.var_status[..n]);
     for r in 0..m {
         if let Some(nr) = old_to_new[r] {
@@ -395,7 +400,7 @@ fn compact_lp_and_basis(lp: &mut LpProblem, basis: &mut Basis, keep_row: &[bool]
         if let Some(new_v) = remapped {
             let new_pos = new_basic_vars.len();
             new_basic_vars.push(new_v);
-            new_var_status[new_v] = VarStatus::Basic(new_pos);
+            new_var_status[new_v] = VarStatus::basic(new_pos);
             new_dse.push(old_dse.and_then(|d| d.get(pos).copied()).unwrap_or(1.0));
         }
     }
