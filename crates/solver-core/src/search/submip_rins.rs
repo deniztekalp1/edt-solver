@@ -1,13 +1,4 @@
 //! Relaxed-fixing and bound-propagating compact sub-MIP extraction helpers for RINS/RENS.
-//!
-//! When standard agreeing-variable fixing pins `> 85%` of free binary variables,
-//! `relax_overfixed_rins_binaries` deterministically unfixes a prioritized subset
-//! (preferring variables sharing tight rows with disagreeing variables or carrying
-//! nonzero objective coefficients) to restore a tractable `25%..65%` free-binary
-//! window. `build_compact_rins_submip` propagates fixed bounds through rows and
-//! substitutes fixed variables directly into row bounds BEFORE checking sub-MIP
-//! size caps, collapsing large structured models (e.g. VUB/flow/lot-sizing) into
-//! small tractable sub-MIPs.
 
 use crate::index::ColIdx;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, VarType, Variable};
@@ -18,6 +9,41 @@ const RINS_MAX_UNFIXED_BINS: usize = 350;
 const PROP_MAX_PASSES: usize = 6;
 const PROP_ACT_LIMIT: f64 = 1e12;
 const PROP_FEAS_TOL: f64 = 1e-5;
+
+#[derive(Clone, Copy)]
+pub(super) struct CompactPropBudget {
+    pub(super) max_passes: usize,
+    pub(super) max_entry_visits: usize,
+}
+
+impl CompactPropBudget {
+    pub(super) const STANDARD: Self = Self {
+        max_passes: PROP_MAX_PASSES,
+        max_entry_visits: usize::MAX,
+    };
+}
+
+fn unfix_top_scored(
+    mut scored: Vec<(usize, f64, u64)>,
+    need_unfix: usize,
+    req: &SubMipReq<'_>,
+    bounds: (&mut [f64], &mut [f64]),
+    fixed_cnt: &mut usize,
+) -> usize {
+    let (lb, ub) = bounds;
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut unfixed = 0usize;
+    for &(j, _, _) in scored.iter().take(need_unfix) {
+        (lb[j], ub[j]) = (req.cur_lb[j], req.cur_ub[j]);
+        *fixed_cnt = fixed_cnt.saturating_sub(1);
+        unfixed += 1;
+    }
+    unfixed
+}
 
 #[inline]
 fn det_tie_hash(seed: u64, col: usize) -> u64 {
@@ -143,7 +169,7 @@ pub(super) fn relax_overfixed_rins_binaries(
     });
     let max_rc = max_finite_rc(req.lp_reduced_costs, fixed_bins.iter().map(|&(j, _, _)| j));
     let jit_w = if max_rc > 1e-9 { 0.35 } else { 1.5 };
-    let mut scored: Vec<(usize, f64, u64)> = fixed_bins
+    let scored: Vec<(usize, f64, u64)> = fixed_bins
         .into_iter()
         .map(|(j, inc_val, diff)| {
             let c = sign * req.reduced.vars[j].obj;
@@ -160,19 +186,7 @@ pub(super) fn relax_overfixed_rins_binaries(
             (j, row_score[j] + obj_b + rc_b + 0.25 * diff + jitter, h)
         })
         .collect();
-    scored.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut unfixed = 0usize;
-    for &(j, _, _) in scored.iter().take(need_unfix) {
-        (lb[j], ub[j]) = (req.cur_lb[j], req.cur_ub[j]);
-        *fixed_cnt = fixed_cnt.saturating_sub(1);
-        unfixed += 1;
-    }
-    unfixed
+    unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
 }
 
 /// Unfixes a prioritized subset of RENS-fixed binaries when fixing all LP-integral
@@ -243,7 +257,7 @@ pub(super) fn relax_overfixed_rens_binaries(
         .fold(1.0_f64, |acc, &j| acc.max(req.reduced.vars[j].obj.abs()));
     let max_rc = max_finite_rc(req.lp_reduced_costs, rens_fixed_bins.iter().copied());
     let jit_w = if max_rc > 1e-9 { 0.45 } else { 2.0 };
-    let mut scored: Vec<(usize, f64, u64)> = rens_fixed_bins
+    let scored: Vec<(usize, f64, u64)> = rens_fixed_bins
         .into_iter()
         .map(|j| {
             let obj_bonus = 1.5 / (1.0 + req.reduced.vars[j].obj.abs() / max_obj);
@@ -253,19 +267,7 @@ pub(super) fn relax_overfixed_rens_binaries(
             (j, row_score[j] + obj_bonus + rc_b + jitter, h)
         })
         .collect();
-    scored.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut unfixed = 0usize;
-    for &(j, _, _) in scored.iter().take(need_unfix) {
-        (lb[j], ub[j]) = (req.cur_lb[j], req.cur_ub[j]);
-        *fixed_cnt = fixed_cnt.saturating_sub(1);
-        unfixed += 1;
-    }
-    unfixed
+    unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
 }
 
 /// Compact sub-MIP with fixed and propagated variables substituted out.
@@ -410,16 +412,29 @@ fn tighten_from_side(
 
 /// Fast O(nnz) iterative row-activity bound propagation over fixed sub-MIP bounds.
 /// Returns `false` if the fixed bounds are proven infeasible.
-fn propagate_submip_bounds(reduced: &MipProblem, lb: &mut [f64], ub: &mut [f64]) -> bool {
+fn propagate_submip_bounds(
+    reduced: &MipProblem,
+    lb: &mut [f64],
+    ub: &mut [f64],
+    budget: CompactPropBudget,
+) -> bool {
     let is_int: Vec<bool> = reduced
         .vars
         .iter()
         .map(|v| matches!(v.var_type, VarType::Binary | VarType::Integer))
         .collect();
+    let mut entry_visits = 0usize;
 
-    for _pass in 0..PROP_MAX_PASSES {
+    for _pass in 0..budget.max_passes {
         let mut changed = 0usize;
         for row in &reduced.rows {
+            if budget.max_entry_visits < usize::MAX {
+                let next = entry_visits.saturating_add(row.cols.len());
+                if entry_visits >= budget.max_entry_visits || next > budget.max_entry_visits {
+                    return true;
+                }
+                entry_visits = next;
+            }
             let (min_act, min_inf, max_act, max_inf) = row_activity_bounds(row, lb, ub);
             if (max_inf == 0 && row.lhs.is_finite() && max_act < row.lhs - PROP_FEAS_TOL)
                 || (min_inf == 0 && row.rhs.is_finite() && min_act > row.rhs + PROP_FEAS_TOL)
@@ -545,9 +560,27 @@ pub(in crate::search) fn build_compact_rins_submip(
     max_free_vars: usize,
     max_active_rows: usize,
 ) -> Option<CompactSubMip> {
+    build_compact_rins_submip_budgeted(
+        reduced,
+        lb,
+        ub,
+        max_free_vars,
+        max_active_rows,
+        CompactPropBudget::STANDARD,
+    )
+}
+
+pub(super) fn build_compact_rins_submip_budgeted(
+    reduced: &MipProblem,
+    lb: &[f64],
+    ub: &[f64],
+    max_free_vars: usize,
+    max_active_rows: usize,
+    budget: CompactPropBudget,
+) -> Option<CompactSubMip> {
     let mut prop_lb = lb.to_vec();
     let mut prop_ub = ub.to_vec();
-    if !propagate_submip_bounds(reduced, &mut prop_lb, &mut prop_ub) {
+    if !propagate_submip_bounds(reduced, &mut prop_lb, &mut prop_ub, budget) {
         return None;
     }
 
@@ -606,45 +639,6 @@ pub(in crate::search) fn build_compact_rins_submip(
         sub_to_red,
         fixed_vals,
     })
-}
-
-/// Builds a compacted RENS sub-MIP, automatically unfixing over-constrained LP-integral
-/// binaries when strict RENS is infeasible or pins `> 85%` of integers.
-pub(super) fn build_rens_compact(
-    req: &SubMipReq<'_>,
-    sub_lb: &mut [f64],
-    sub_ub: &mut [f64],
-    int_cnt: usize,
-    fixed_cnt: &mut usize,
-) -> Option<(CompactSubMip, usize, usize)> {
-    let caps = |fc: usize| {
-        if fc * 100 >= int_cnt * 60 {
-            (12_000, 14_000)
-        } else if fc * 2 >= int_cnt {
-            (3_000, 4_000)
-        } else {
-            (1_200, 2_500)
-        }
-    };
-    let (mv, mr) = caps(*fixed_cnt);
-    let compact = build_compact_rins_submip(req.reduced, sub_lb, sub_ub, mv, mr);
-    if compact.is_none() || *fixed_cnt * 100 > int_cnt * 85 {
-        let stages: &[(usize, usize)] = if req.reduced.num_vars() <= 4_000 {
-            &[(30, 320), (55, 650)]
-        } else {
-            &[(30, 320)]
-        };
-        for &(pct, max_free) in stages {
-            if relax_overfixed_rens_binaries(req, (sub_lb, sub_ub), fixed_cnt, pct, max_free) == 0 {
-                continue;
-            }
-            let (rv, rr) = caps(*fixed_cnt);
-            if let Some(c) = build_compact_rins_submip(req.reduced, sub_lb, sub_ub, rv, rr) {
-                return Some((c, rv, rr));
-            }
-        }
-    }
-    compact.map(|c| (c, mv, mr))
 }
 
 #[cfg(test)]
@@ -750,6 +744,124 @@ mod tests {
                 u <= 0.5,
                 "uncoupled high-RC variable x{j} must remain fixed"
             );
+        }
+    }
+
+    fn make_vub_budget_mip() -> MipProblem {
+        let mut vars = vec![
+            Variable {
+                name: "y0".into(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+            Variable {
+                name: "y1".into(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+        ];
+        for k in 0..21 {
+            vars.push(Variable {
+                name: format!("f{k}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 0.1,
+            });
+        }
+        let mut rows = Vec::new();
+        for k in 0..20 {
+            rows.push(ConstraintRow {
+                name: format!("vub0_{k}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.0,
+                cols: vec![ColIdx((2 + k) as u32), ColIdx(0)],
+                vals: vec![1.0, -10.0],
+            });
+        }
+        rows.push(ConstraintRow {
+            name: "vub1".into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 0.0,
+            cols: vec![ColIdx(22), ColIdx(1)],
+            vals: vec![1.0, -10.0],
+        });
+        rows.push(ConstraintRow {
+            name: "demand".into(),
+            sense: RowSense::Ge,
+            lhs: 2.0,
+            rhs: f64::INFINITY,
+            cols: vec![ColIdx(22)],
+            vals: vec![1.0],
+        });
+        MipProblem::new(
+            "prop_budget_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn compact_prop_budget_stops_cleanly_on_entry_exhaustion_without_false_infeasibility() {
+        let prob = make_vub_budget_mip();
+        let lb = vec![0.0; prob.num_vars()];
+        let mut ub = vec![10.0; prob.num_vars()];
+        ub[0] = 0.0;
+        ub[1] = 1.0;
+
+        let tight = CompactPropBudget {
+            max_passes: 2,
+            max_entry_visits: 10,
+        };
+        let mut prop_lb = lb.clone();
+        let mut prop_ub = ub.clone();
+        assert!(
+            propagate_submip_bounds(&prob, &mut prop_lb, &mut prop_ub, tight),
+            "entry-visit exhaustion must return true (sound partial bounds), never false infeasible"
+        );
+        for k in 0..5 {
+            assert!(
+                prop_ub[2 + k] <= BOUND_TOL,
+                "first 5 VUB rows within entry budget must propagate f{k} to 0"
+            );
+        }
+        for k in 5..20 {
+            assert!(
+                (prop_ub[2 + k] - 10.0).abs() <= 1e-9,
+                "rows beyond entry budget must remain untouched (f{k} ub = {})",
+                prop_ub[2 + k]
+            );
+        }
+
+        let mut zero_lb = lb.clone();
+        let mut zero_ub = ub.clone();
+        let zero_budget = CompactPropBudget {
+            max_passes: 2,
+            max_entry_visits: 0,
+        };
+        assert!(propagate_submip_bounds(
+            &prob,
+            &mut zero_lb,
+            &mut zero_ub,
+            zero_budget
+        ));
+        assert_eq!(zero_ub, ub);
+
+        let partial = build_compact_rins_submip_budgeted(&prob, &lb, &ub, 30, 30, tight);
+        let full = build_compact_rins_submip(&prob, &lb, &ub, 30, 30);
+        assert!(partial.is_some() && full.is_some());
+        if let (Some(partial), Some(full)) = (partial, full) {
+            assert_eq!(full.mip.num_vars(), 1);
+            assert_eq!(partial.mip.num_vars(), 17);
         }
     }
 }
