@@ -2831,9 +2831,17 @@ def run_stage2(args: argparse.Namespace) -> int:
             )
     else:
         if use_permuted:
-            base_map, _, _ = load_permuted_results_csv(
+            base_map, base_orders, _ = load_permuted_results_csv(
                 args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME
             )
+            missing_orders = [oid for oid in orders if oid not in set(base_orders)]
+            if missing_orders:
+                print(
+                    f"error: baseline CSV {args.baseline_csv} is missing requested orders {missing_orders} "
+                    f"(found {base_orders})",
+                    file=sys.stderr,
+                )
+                return 2
         else:
             raw_base = load_solver_results_csv(args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME)
             base_map = {(inst, 0): r for inst, r in raw_base.items()}
@@ -3121,7 +3129,11 @@ def run_compare(args: argparse.Namespace) -> int:
     cand_perm, cand_orders, _ = load_permuted_results_csv(args.candidate_csv, solver_name=args.solver)
     shared_orders = [o for o in base_orders if o in set(cand_orders)]
     if getattr(args, "orders", None):
-        shared_orders = parse_orders(args.orders)
+        try:
+            shared_orders = parse_orders(args.orders)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if not shared_orders:
         shared_orders = [0]
 
@@ -3175,6 +3187,36 @@ def run_compare(args: argparse.Namespace) -> int:
 # =============================================================================
 # 7. Anchor Subcommand (3-Seed 30s Ground-Truth Confirmation & Noise Floor)
 # =============================================================================
+
+
+def load_anchor_permuted_csv(
+    path: Path,
+) -> tuple[list[tuple[int, int, str, bench.RunResult]], set[tuple[str, int, int]]]:
+    """Loads multi-seed, multi-order anchor CSV rows deduplicated by `(instance, seed, order_id)`."""
+    resolved = resolve_input_path(path)
+    rows: list[tuple[int, int, str, bench.RunResult]] = []
+    done: set[tuple[str, int, int]] = set()
+    if not resolved.exists() or resolved.stat().st_size == 0:
+        return rows, done
+    with resolved.open("r", newline="", encoding="utf-8") as f:
+        for raw in csv.DictReader(f):
+            inst = (raw.get("instance") or "").strip()
+            if not inst:
+                continue
+            seed_val = bench._parse_opt_int(raw.get("seed"))
+            seed = seed_val if seed_val is not None else 42
+            order_val = bench._parse_opt_int(raw.get("order_id"))
+            oid = order_val if order_val is not None else 0
+            if not raw.get("solver"):
+                raw["solver"] = bench.RUST_SOLVER_NAME
+            if not bench.is_rust_solver_name(raw["solver"]):
+                continue
+            key = (inst, seed, oid)
+            if key in done:
+                continue
+            done.add(key)
+            rows.append((seed, oid, (raw.get("input_sha256") or "").strip(), bench.csv_row_to_result(raw)))
+    return rows, done
 
 
 def load_anchor_csv(path: Path) -> tuple[list[tuple[int, bench.RunResult]], set[tuple[str, int]]]:
@@ -3334,27 +3376,10 @@ def run_anchor(args: argparse.Namespace) -> int:
         if not _guard_resume_csv(out_path, anc_meta, force_resume=force_resume):
             return 2
         if use_permuted:
-            resolved = resolve_input_path(out_path)
-            with resolved.open("r", newline="", encoding="utf-8") as f:
-                for raw in csv.DictReader(f):
-                    inst = (raw.get("instance") or "").strip()
-                    if not inst:
-                        continue
-                    s_val = bench._parse_opt_int(raw.get("seed"))
-                    seed_v = s_val if s_val is not None else 42
-                    o_val = bench._parse_opt_int(raw.get("order_id"))
-                    oid_v = o_val if o_val is not None else 0
-                    if not raw.get("solver"):
-                        raw["solver"] = bench.RUST_SOLVER_NAME
-                    if not bench.is_rust_solver_name(raw["solver"]):
-                        continue
-                    key = (inst, seed_v, oid_v)
-                    if key in completed:
-                        continue
-                    completed.add(key)
-                    r = bench.csv_row_to_result(raw)
-                    perm_rows.append((seed_v, oid_v, (raw.get("input_sha256") or "").strip(), r))
-                    all_rows.append((seed_v, r))
+            loaded_perm, done_triples = load_anchor_permuted_csv(out_path)
+            perm_rows.extend(loaded_perm)
+            completed.update(done_triples)
+            all_rows.extend((s_v, r_v) for s_v, _o_v, _h_v, r_v in loaded_perm)
         else:
             loaded_rows, done_pairs = load_anchor_csv(out_path)
             all_rows.extend(loaded_rows)
@@ -3449,8 +3474,9 @@ def run_anchor(args: argparse.Namespace) -> int:
             f"{row['mean_gap_pct']:.2f}% | {row['mean_pdi']:.4f} |"
         )
     nf = summary["noise_floor"]
+    runs_per_seed = len(names) * len(orders)
     print(
-        f"| **Mean ± Std** | {len(names)} | "
+        f"| **Mean ± Std** | {runs_per_seed} | "
         f"{nf['solved']['mean']:.2f} ± {nf['solved']['std']:.2f} | — | "
         f"{nf['feasible']['mean']:.2f} ± {nf['feasible']['std']:.2f} | "
         f"{nf['sgm_time_s']['mean']:.3f} ± {nf['sgm_time_s']['std']:.3f}s | "
@@ -3460,7 +3486,21 @@ def run_anchor(args: argparse.Namespace) -> int:
     )
 
     if args.baseline_csv is not None:
-        base_rows, _ = load_anchor_csv(args.baseline_csv)
+        if use_permuted:
+            base_perm_rows, _ = load_anchor_permuted_csv(args.baseline_csv)
+            order_set = set(orders)
+            found_orders = {o_v for _s_v, o_v, _h_v, _r_v in base_perm_rows}
+            missing_orders = [oid for oid in orders if oid not in found_orders]
+            if missing_orders:
+                print(
+                    f"error: anchor baseline CSV {args.baseline_csv} is missing requested orders "
+                    f"{missing_orders} (found {sorted(found_orders)})",
+                    file=sys.stderr,
+                )
+                return 2
+            base_rows = [(s_v, r_v) for s_v, o_v, _h_v, r_v in base_perm_rows if o_v in order_set]
+        else:
+            base_rows, _ = load_anchor_csv(args.baseline_csv)
         base_summary = summarize_anchor_seeds(base_rows, seeds, args.time_limit)
         bnf = base_summary["noise_floor"]
         print("\n### Anchor-60 Paired 3-Seed Delta (Candidate - Baseline)")

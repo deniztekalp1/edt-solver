@@ -3471,6 +3471,122 @@ class TestPermutationGate(unittest.TestCase):
             self.assertEqual(rc_bad_resume, 2)
             self.assertIn("orders", err_buf.getvalue())
 
+            single_base_csv = root / "single_base.csv"
+            bench.write_results_csv_atomic(single_base_csv, [self._mk_res("m0"), self._mk_res("m1")])
+            err_missing = io.StringIO()
+            with redirect_stderr(err_missing):
+                rc_missing = gate.main(
+                    [
+                        "stage2",
+                        "--batches",
+                        "2",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--baseline-csv",
+                        str(single_base_csv),
+                        "--solver-bin",
+                        str(cand_bin),
+                        "--out",
+                        str(root / "cand_missing.csv"),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_missing, 2)
+            self.assertIn("missing requested orders", err_missing.getvalue())
+
+            err_bad_ord = io.StringIO()
+            with redirect_stderr(err_bad_ord):
+                rc_bad_ord = gate.main(
+                    [
+                        "compare",
+                        "--baseline-csv",
+                        str(out_base),
+                        "--candidate-csv",
+                        str(out_cand),
+                        "--order-json",
+                        str(order_path),
+                        "--orders",
+                        "bad",
+                    ]
+                )
+            self.assertEqual(rc_bad_ord, 2)
+
+            anc_base = root / "anc_base.csv"
+            anc_cand = root / "anc_cand.csv"
+            out_anc_buf = io.StringIO()
+
+            def fake_anchor_eval(mps: Path, solver_bin: Path, **kwargs) -> bench.RunResult:
+                is_o17 = ".order17.mps" in mps.name
+                inst = kwargs.get("instance_override") or bench.instance_name(mps)
+                return self._mk_res(inst, pdi=1.20 if is_o17 else 1.00)
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"m0": mps_a}),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_anchor_eval),
+                mock.patch.object(gate, "_append_gate_ledger"),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_a1 = gate.main(
+                    [
+                        "anchor",
+                        "--panel",
+                        "hard_long",
+                        "--n",
+                        "1",
+                        "--seeds",
+                        "42",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--solver-bin",
+                        str(base_bin),
+                        "--out",
+                        str(anc_base),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_a1, 0)
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"m0": mps_a}),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_anchor_eval),
+                mock.patch.object(gate, "_append_gate_ledger"),
+                redirect_stdout(out_anc_buf),
+            ):
+                rc_a2 = gate.main(
+                    [
+                        "anchor",
+                        "--panel",
+                        "hard_long",
+                        "--n",
+                        "1",
+                        "--seeds",
+                        "42",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--solver-bin",
+                        str(cand_bin),
+                        "--baseline-csv",
+                        str(anc_base),
+                        "--out",
+                        str(anc_cand),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_a2, 0)
+            anc_text = out_anc_buf.getvalue()
+            self.assertIn("| **Mean ± Std** | 2 |", anc_text)
+            self.assertIn("Feasible : 2.00 -> 2.00 (+0.00", anc_text)
+            self.assertIn("Mean PDI : 1.1000 -> 1.1000 (+0.0000", anc_text)
+
 
 if __name__ == "__main__":
     unittest.main()
