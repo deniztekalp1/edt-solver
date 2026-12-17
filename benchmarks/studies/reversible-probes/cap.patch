@@ -1,0 +1,13 @@
+diff --git a/crates/solver-core/src/lp/probe.rs b/crates/solver-core/src/lp/probe.rs
+index 74c488e..d7e1138 100644
+--- a/crates/solver-core/src/lp/probe.rs
++++ b/crates/solver-core/src/lp/probe.rs
+@@ -16,7 +16,7 @@ use crate::stats::LpTelemetry;
+ use crate::types::ExactLpDual;
+
+ /// Maximum LU nonzeros eligible for per-node rollback snapshotting.
+-const MAX_SNAPSHOT_LU_NNZ: usize = 80_000;
++const MAX_SNAPSHOT_LU_NNZ: usize = 320_000;
+
+ /// Lightweight strong-branching LP probe result avoiding primal/dual/basis allocations.
+ #[derive(Debug, Clone, Copy)]

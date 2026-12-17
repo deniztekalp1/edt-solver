@@ -1,0 +1,613 @@
+diff --git a/crates/solver-core/src/lp/dual_simplex.rs b/crates/solver-core/src/lp/dual_simplex.rs
+index 37a0fba..04d84e8 100644
+--- a/crates/solver-core/src/lp/dual_simplex.rs
++++ b/crates/solver-core/src/lp/dual_simplex.rs
+@@ -1023,7 +1023,11 @@ impl DualSimplexSolver {
+             }
+
+             // Apply Forrest-Tomlin update or refactorize.
+-            let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
++            let ft_ok = if self.factor.pfi {
++                self.factor.append_product(p, pivot_ftran, &self.alpha_q)
++            } else {
++                self.factor.update_forrest_tomlin(p, pivot_ftran)
++            };
+             if !ft_ok || self.factor.needs_refactor(refactor_freq) {
+                 self.refactorize_and_recompute(
+                     false,
+@@ -1459,6 +1463,9 @@ impl DualSimplexSolver {
+             }
+             self.factor
+                 .ftran_flip_ordered_sparse(&self.flip_sparse_rhs, &mut self.flip_out);
++            if !self.factor.eta.is_empty() {
++                self.factor.overlay_forward(&mut self.flip_out);
++            }
+             for idx_pos in 0..self.flip_out.indices.len() {
+                 let i = self.flip_out.indices[idx_pos];
+                 let d = self.flip_out.values[idx_pos];
+@@ -1938,7 +1945,11 @@ impl DualSimplexSolver {
+             self.iters += 1;
+             primal_iters += 1;
+
+-            let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
++            let ft_ok = if self.factor.pfi {
++                self.factor.append_product(p, pivot_ftran, &self.alpha_q)
++            } else {
++                self.factor.update_forrest_tomlin(p, pivot_ftran)
++            };
+             if !ft_ok || self.factor.needs_refactor(refactor_freq) {
+                 self.refactorize_and_recompute(
+                     false,
+diff --git a/crates/solver-core/src/lp/lu.rs b/crates/solver-core/src/lp/lu.rs
+index 045a391..8c714db 100644
+--- a/crates/solver-core/src/lp/lu.rs
++++ b/crates/solver-core/src/lp/lu.rs
+@@ -29,6 +29,14 @@ pub struct FactorResult {
+ /// Sparse LU factorization of a basis matrix with Forrest-Tomlin row-eta updates.
+ #[derive(Debug, Clone)]
+ pub struct BasisFactor {
++    pub(super) pfi: bool,
++    pub(super) eta: Vec<(usize, f64, usize)>,
++    pub(super) data: Vec<(usize, f64)>,
++    overlay: Vec<f64>,
++    pub(super) track: bool,
++    pub(super) changed_rows: Vec<usize>,
++    pub(super) changed_cols: Vec<usize>,
++    pub(super) links: Vec<usize>,
+     pub(super) dim: usize,
+     /// Row permutation: permuted row `k` corresponds to original row `row_perm[k]`.
+     pub(super) row_perm: Vec<usize>,
+@@ -146,6 +154,14 @@ impl BasisFactor {
+             initial_u_nnz: 0,
+             u_nnz: 0,
+             update_count: 0,
++            pfi: false,
++            eta: vec![],
++            data: vec![],
++            overlay: vec![],
++            track: false,
++            changed_rows: vec![],
++            changed_cols: vec![],
++            links: vec![],
+             factor_epoch: 0,
+             ft_eta_rows: Vec::new(),
+             ft_eta_starts: vec![0],
+@@ -171,7 +187,7 @@ impl BasisFactor {
+
+     #[must_use]
+     pub const fn num_etas(&self) -> usize {
+-        self.update_count
++        self.update_count + self.eta.len()
+     }
+
+     #[must_use]
+@@ -187,7 +203,7 @@ impl BasisFactor {
+     /// Returns true if FT updates or `U` fill-in have grown enough to warrant refactorization.
+     #[must_use]
+     pub fn needs_refactor(&self, max_updates: usize) -> bool {
+-        self.update_count >= max_updates
++        self.num_etas() >= max_updates
+             || self.ft_eta_vals.len() > self.lu_nnz.max(4 * self.dim).max(128)
+             || self.u_nnz
+                 > self
+@@ -207,6 +223,9 @@ impl BasisFactor {
+     where
+         F: FnMut(usize, &mut Vec<(usize, f64)>),
+     {
++        self.eta.clear();
++        self.data.clear();
++        self.track = false;
+         self.dim = dim;
+         self.update_count = 0;
+         self.ft_eta_rows.clear();
+@@ -619,6 +638,18 @@ impl BasisFactor {
+             return false;
+         }
+
++        if self.track {
++            self.changed_rows.push(k);
++            self.changed_cols.push(k);
++            self.changed_rows
++                .extend(self.u_cols.slice(k).iter().map(|e| e.0));
++            self.changed_cols
++                .extend(self.u_rows.slice(k).iter().map(|e| e.0));
++            self.changed_rows
++                .extend(self.last_spike.iter().map(|e| e.0));
++            self.links
++                .extend([k, self.u_prev[k], self.u_next[k], self.u_tail]);
++        }
+         // 3. Remove old off-diagonal entries of row `k` and column `k` from `U`.
+         let old_row_slice = self.u_rows.slice(k);
+         self.u_nnz = self.u_nnz.saturating_sub(old_row_slice.len());
+@@ -687,6 +718,18 @@ impl BasisFactor {
+     /// Solves `B x = b` for dense right-hand side `b` (overwriting `rhs` in place with `x`).
+     pub fn ftran_dense(&mut self, rhs: &mut [f64]) {
+         self.ftran_dense_inner(rhs, false);
++        for &(p, d, end) in &self.eta {
++            let z = rhs[p] / d;
++            rhs[p] = z;
++            if z != 0.0 {
++                for &(j, v) in &self.data[end..] {
++                    if j == usize::MAX {
++                        break;
++                    }
++                    rhs[j] -= z * v;
++                }
++            }
++        }
+     }
+
+     fn ftran_dense_inner(&mut self, rhs: &mut [f64], save_spike: bool) {
+@@ -756,12 +799,18 @@ impl BasisFactor {
+     /// Solves `B x = b` for a sparse right-hand side `rhs_entries` and writes sparse result into `out`.
+     pub fn ftran_sparse(&mut self, rhs_entries: &[(usize, f64)], out: &mut SparseVec) {
+         self.ftran_sparse_inner(rhs_entries, out, false);
++        if !self.eta.is_empty() {
++            self.overlay_forward(out);
++        }
+     }
+
+     /// Solves `B x = b` for an entering column and saves the intermediate spike vector
+     /// for a subsequent `update_forrest_tomlin` call.
+     pub fn ftran_sparse_save_spike(&mut self, rhs_entries: &[(usize, f64)], out: &mut SparseVec) {
+-        self.ftran_sparse_inner(rhs_entries, out, true);
++        self.ftran_sparse_inner(rhs_entries, out, !self.pfi);
++        if !self.eta.is_empty() {
++            self.overlay_forward(out);
++        }
+     }
+
+     #[allow(clippy::too_many_lines)]
+@@ -912,6 +961,17 @@ impl BasisFactor {
+
+     /// Solves `B^T y = c` for dense right-hand side `c` (overwriting `rhs` in place with `y`).
+     pub fn btran_dense(&mut self, rhs: &mut [f64]) {
++        for &(p, d, offset) in self.eta.iter().rev() {
++            let mut val = rhs[p];
++            for &(j, v) in &self.data[offset..] {
++                if j == usize::MAX {
++                    break;
++                }
++                val -= rhs[j] * v;
++            }
++            rhs[p] = val / d;
++        }
++
+         let m = self.dim;
+         if m == 0 {
+             return;
+@@ -977,27 +1037,58 @@ impl BasisFactor {
+             return;
+         }
+
+-        if !self.should_use_sparse_btran() {
++        if self.eta.is_empty() && !self.should_use_sparse_btran() {
+             self.btran_unit_via_dense(basis_pos, out);
+             self.record_btran_density(out.len(), false);
+             return;
+         }
+-
+-        // Phase 1: U^T solve via Gilbert-Peierls reachability on dynamic `u_rows`.
+-        let k0 = self.col_inv[basis_pos];
+         let stamp_u = self.next_stamp();
+         self.order.clear();
+-        self.work[k0] = 1.0;
+-        dfs_reach_pairs(
+-            k0,
+-            &self.u_rows,
+-            &mut self.mark,
+-            stamp_u,
+-            &mut self.dfs_stack,
+-            &mut self.order,
+-            &mut self.work,
+-        );
+-
++        if self.eta.is_empty() {
++            let k0 = self.col_inv[basis_pos];
++            self.work[k0] = 1.0;
++            dfs_reach_pairs(
++                k0,
++                &self.u_rows,
++                &mut self.mark,
++                stamp_u,
++                &mut self.dfs_stack,
++                &mut self.order,
++                &mut self.work,
++            );
++        } else {
++            self.overlay.resize(m, 0.0);
++            self.overlay[basis_pos] = 1.0;
++            for &(p, d, offset) in self.eta.iter().rev() {
++                let mut val = self.overlay[p];
++                for &(j, v) in &self.data[offset..] {
++                    if j == usize::MAX {
++                        break;
++                    }
++                    val -= self.overlay[j] * v;
++                }
++                self.overlay[p] = val / d;
++            }
++            for p in std::iter::once(basis_pos).chain(self.eta.iter().map(|e| e.0)) {
++                let x = std::mem::take(&mut self.overlay[p]);
++                if x == 0.0 {
++                    continue;
++                }
++                let k = self.col_inv[p];
++                self.work[k] = x;
++                if self.mark[k] != stamp_u {
++                    dfs_reach_pairs(
++                        k,
++                        &self.u_rows,
++                        &mut self.mark,
++                        stamp_u,
++                        &mut self.dfs_stack,
++                        &mut self.order,
++                        &mut self.work,
++                    );
++                }
++            }
++        }
+         for idx_pos in (0..self.order.len()).rev() {
+             let k = self.order[idx_pos];
+             let wk = self.work[k];
+@@ -2046,3 +2137,52 @@ mod tests {
+         }
+     }
+ }
++
++impl BasisFactor {
++    pub(super) fn append_product(&mut self, p: usize, d: f64, a: &SparseVec) -> bool {
++        if !d.is_finite() || d.abs() <= 1e-12 {
++            return false;
++        }
++        self.eta.push((p, d, self.data.len()));
++        for (&j, &v) in a.indices.iter().zip(&a.values) {
++            if j != p {
++                self.data.push((j, v));
++            }
++        }
++        self.data.push((usize::MAX, 0.0));
++        true
++    }
++    pub(super) fn overlay_forward(&mut self, out: &mut SparseVec) {
++        let stamp = self.next_stamp();
++        self.order.clear();
++        for (&i, &v) in out.indices.iter().zip(&out.values) {
++            self.mark[i] = stamp;
++            self.order.push(i);
++            self.work[i] = v;
++        }
++        for &(p, d, offset) in &self.eta {
++            let z = self.work[p] / d;
++            self.work[p] = z;
++            if z == 0.0 {
++                continue;
++            }
++            for &(j, v) in &self.data[offset..] {
++                if j == usize::MAX {
++                    break;
++                }
++                if self.mark[j] != stamp {
++                    self.mark[j] = stamp;
++                    self.order.push(j);
++                }
++                self.work[j] -= z * v;
++            }
++        }
++        out.clear();
++        for &j in &self.order {
++            let x = std::mem::take(&mut self.work[j]);
++            if x != 0.0 {
++                out.push(j, x);
++            }
++        }
++    }
++}
+diff --git a/crates/solver-core/src/lp/lu_arena.rs b/crates/solver-core/src/lp/lu_arena.rs
+index 2965fd9..940aaca 100644
+--- a/crates/solver-core/src/lp/lu_arena.rs
++++ b/crates/solver-core/src/lp/lu_arena.rs
+@@ -277,3 +277,15 @@ mod tests {
+         assert_eq!(u_cols.slice(2), &[(0, -2.0)]);
+     }
+ }
++
++impl SparseLists {
++    pub(super) fn rewind(&mut self, src: &Self, ids: &[usize]) {
++        self.entries.truncate(src.entries.len());
++        for &k in ids {
++            self.offsets[k] = src.offsets[k];
++            self.caps[k] = src.caps[k];
++            self.lens[k] = src.lens[k];
++            self.slice_mut(k).copy_from_slice(src.slice(k));
++        }
++    }
++}
+diff --git a/crates/solver-core/src/lp/probe.rs b/crates/solver-core/src/lp/probe.rs
+index 74c488e..8edd0ea 100644
+--- a/crates/solver-core/src/lp/probe.rs
++++ b/crates/solver-core/src/lp/probe.rs
+@@ -212,12 +212,15 @@ impl DualSimplexSolver {
+             return self.probe_zero_row(col_lb, col_ub);
+         }
+
++        let t = Timer::start();
+         self.prepare_probe_bounds_and_config(col_lb, col_ub, config);
++        let prep = t.elapsed_s();
+         if !self.load_probe_basis(snapshot, parent_basis) {
+             self.factor_valid = false;
+             return self.build_probe_outcome(LpStatus::TimeLimit);
+         }
+
++        let loaded = t.elapsed_s();
+         let dual_tol_scaled = self.dual_tol();
+         let mut ran_phase1 = false;
+         if self.max_dual_infeas() > dual_tol_scaled {
+@@ -253,6 +256,7 @@ impl DualSimplexSolver {
+         } else {
+             self.recompute_primal();
+         }
++        let prim = t.elapsed_s();
+         let cutoff = self.config.dual_obj_cutoff;
+         let phase2_res = self.run_dual_phase_ii(true, cutoff, None, true);
+         self.factor_valid = matches!(
+@@ -267,7 +271,21 @@ impl DualSimplexSolver {
+             PhaseResult::TimeLimit => LpStatus::TimeLimit,
+             PhaseResult::NumericalError => LpStatus::NumericalError,
+         };
+-        self.build_probe_outcome(status)
++        let end = t.elapsed_s();
++        let o = self.build_probe_outcome(status);
++        let cert = t.elapsed_s() - end;
++        LAB.with(|cell| {
++            cell.set([
++                prep,
++                loaded - prep,
++                prim - loaded,
++                end - prim,
++                cert,
++                self.solve_telemetry.refactorizations as f64,
++                self.solve_telemetry.factor_time_s,
++            ])
++        });
++        o
+     }
+
+     fn prepare_probe_bounds_and_config(
+@@ -327,7 +345,19 @@ impl DualSimplexSolver {
+             self.dual_y.copy_from_slice(&snap.dual_y);
+             self.reduced_costs.copy_from_slice(&snap.reduced_costs);
+             self.dse_weights.copy_from_slice(&snap.dse_weights);
+-            restore_factor_from(&mut self.factor, &snap.factor);
++            let tr = Timer::start();
++            if self.factor.track && self.factor.factor_epoch == snap.factor.factor_epoch {
++                rewind(&mut self.factor, &snap.factor);
++            } else {
++                restore_factor_from(&mut self.factor, &snap.factor);
++            }
++            if JOURNAL.with(std::cell::Cell::get) {
++                self.factor.track = true;
++                self.factor.changed_rows.clear();
++                self.factor.changed_cols.clear();
++                self.factor.links.clear();
++            }
++            RESTORE.with(|cell| cell.set(tr.elapsed_s()));
+             self.factor_valid = true;
+             self.align_nonbasic_statuses();
+             return true;
+@@ -1098,3 +1128,179 @@ mod tests {
+         );
+     }
+ }
++
++thread_local! {
++    static JOURNAL:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
++    static RESTORE:std::cell::Cell<f64>=const {std::cell::Cell::new(0.0)};
++    static LAB:std::cell::Cell<[f64;7]>=const {std::cell::Cell::new([0.0;7])};
++    static WORKERS:std::cell::RefCell<Vec<DualSimplexSolver>>=const {std::cell::RefCell::new(Vec::new())};
++    static COUNT:std::cell::Cell<usize>=const {std::cell::Cell::new(0)};
++}
++fn rewind(dst: &mut BasisFactor, src: &BasisFactor) {
++    dst.u_rows.rewind(&src.u_rows, &dst.changed_rows);
++    dst.u_cols.rewind(&src.u_cols, &dst.changed_cols);
++    for &i in &dst.links {
++        if i < dst.dim {
++            dst.u_next[i] = src.u_next[i];
++            dst.u_prev[i] = src.u_prev[i];
++            dst.u_diag[i] = src.u_diag[i];
++        }
++    }
++    dst.u_head = src.u_head;
++    dst.u_tail = src.u_tail;
++    dst.u_nnz = src.u_nnz;
++    dst.update_count = src.update_count;
++    dst.ft_eta_rows.truncate(src.ft_eta_rows.len());
++    dst.ft_eta_starts.truncate(src.ft_eta_starts.len());
++    dst.ft_eta_cols.truncate(src.ft_eta_cols.len());
++    dst.ft_eta_vals.truncate(src.ft_eta_vals.len());
++    dst.ft_eta_sigs.truncate(src.ft_eta_sigs.len());
++    dst.last_spike.clear();
++    restore_adaptive_from(&mut dst.adaptive, &src.adaptive);
++}
++pub(crate) fn start_lab(solver: &DualSimplexSolver) {
++    WORKERS.with(|w| *w.borrow_mut() = vec![solver.clone(); 4]);
++}
++pub(crate) fn run_lab(
++    lb: &[f64],
++    ub: &[f64],
++    snap: Option<&ProbeParentSnapshot>,
++    basis: &Basis,
++    cfg: &LpConfig,
++    reference: &LpProbeOutcome,
++) {
++    let seq = COUNT.with(|c| {
++        c.set(c.get() + 1);
++        c.get()
++    });
++    WORKERS.with(|w| {
++        let mut workers=w.borrow_mut();
++        for shift in 0..4 {
++            let mode=(seq+shift)%4;
++            let worker=&mut workers[mode];
++            JOURNAL.with(|c|c.set(mode==2));
++            LAB.with(|c|c.set([0.0;7]));
++            RESTORE.with(|c|c.set(0.0));
++            worker.factor.pfi=mode==3 && snap.is_some();
++            worker.factor.eta.clear();
++            worker.factor.data.clear();
++            let t=Timer::start();
++            let r=worker.probe_with_snapshot(lb,ub,if mode==1 {None}else{snap},basis,cfg);
++            let elapsed=t.elapsed_s();
++            let [prep,load,prim,solve,cert,refs,ft]=LAB.with(std::cell::Cell::get);
++            let restore=RESTORE.with(std::cell::Cell::get);
++            let eq=r.status==reference.status && r.iters==reference.iters && r.obj_value.to_bits()==reference.obj_value.to_bits() && r.safe_dual_bound.map(|x|x.0.to_bits())==reference.safe_dual_bound.map(|x|x.0.to_bits());
++            eprintln!("D,{seq},{mode},{:?},{:?},{},{},{},{},{}",reference.status,r.status,reference.obj_value,r.obj_value,reference.safe_dual_bound.map_or(f64::NAN,|x|x.0),r.safe_dual_bound.map_or(f64::NAN,|x|x.0),reference.iters);
++            eprintln!("P,{seq},{mode},{elapsed},{prep},{load},{prim},{solve},{cert},{refs},{ft},{restore},{},{:?},{},{},{},{},{}",r.iters,r.status,u8::from(eq),u8::from(r.status==reference.status),worker.factor.dim,lb.len(),snap.map_or(0,ProbeParentSnapshot::lu_nnz));
++        }
++        JOURNAL.with(|c|c.set(false));
++    });
++}
++#[test]
++#[ignore = "manual paired shadow run"]
++fn synthetic_probes() {
++    use crate::lp::{LpProblem, csr_to_csc};
++    // B(x+y)=B(1/2), min sum(x+2y), triangular B with unit diagonal.
++    // Fix k x's at zero. Exact optimum (m+k)/2 independent of B.
++    for m in [64usize, 512, 4096, 41000] {
++        for (family, link, width) in [
++            ("identity", 0.0, 1),
++            ("blocks", 0.5, 16),
++            ("chain", 0.999, m),
++        ] {
++            if m == 41000 && family != "chain" {
++                continue;
++            }
++            let n = 2 * m;
++            let (mut starts, mut cols, mut vals, mut rhs) = (vec![0], vec![], vec![], vec![]);
++            for i in 0..m {
++                let pred = i % width != 0;
++                if pred {
++                    cols.extend([i - 1, m + i - 1]);
++                    vals.extend([link, link]);
++                }
++                cols.extend([i, m + i]);
++                vals.extend([1.0, 1.0]);
++                starts.push(cols.len());
++                rhs.push(if pred { 0.5 * (1.0 + link) } else { 0.5 });
++            }
++            let (col_starts, col_rows, col_vals) = csr_to_csc(m, n, &starts, &cols, &vals);
++            let lp = LpProblem {
++                orig_sense: ObjSense::Minimize,
++                min_obj_offset: 0.0,
++                num_cols: n,
++                num_rows: m,
++                obj: (0..n).map(|j| if j < m { 1.0 } else { 2.0 }).collect(),
++                col_lb: vec![0.0; n],
++                col_ub: vec![1.0; n],
++                row_lhs: rhs.clone(),
++                row_rhs: rhs,
++                orig_row_map: vec![None; m],
++                col_starts,
++                col_rows,
++                col_vals,
++                row_starts: starts,
++                row_cols: cols,
++                row_vals: vals,
++                trivially_infeasible: false,
++            };
++            let basis = Basis {
++                basic_vars: (0..m).collect(),
++                var_status: (0..3 * m)
++                    .map(|j| {
++                        if j < m {
++                            VarStatus::Basic(j)
++                        } else if j < n {
++                            VarStatus::AtLower
++                        } else {
++                            VarStatus::Fixed
++                        }
++                    })
++                    .collect(),
++                dse_weights: None,
++            };
++            let cfg = LpConfig {
++                time_limit_s: f64::INFINITY,
++                seed: 42,
++                max_iters: 100,
++                ..LpConfig::default()
++            };
++            let mut solver = DualSimplexSolver::new(&lp, true);
++            let root = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&basis), &cfg);
++            assert_eq!(root.status, LpStatus::Optimal);
++            let t = Timer::start();
++            let snap = solver.capture_probe_snapshot(&root.basis);
++            let cap = t.elapsed_s();
++            eprintln!(
++                "C,{cap},0,{}",
++                snap.as_ref().map_or(0, ProbeParentSnapshot::lu_nnz)
++            );
++            start_lab(&solver);
++            for k in [1usize, 4, 16, 48] {
++                if m > 4096 && k > 4 {
++                    continue;
++                }
++                eprintln!("S,{m},{family},{k}");
++                let mut ub = lp.col_ub.clone();
++                for rep in 0..if m > 4096 { 4 } else { 16 } {
++                    ub.fill(1.0);
++                    for j in 0..k {
++                        ub[(rep * 31 + j * 17) % m] = 0.0;
++                    }
++                    let result = solver.probe_with_snapshot(
++                        &lp.col_lb,
++                        &ub,
++                        snap.as_ref(),
++                        &root.basis,
++                        &cfg,
++                    );
++                    let exact = (m + k) as f64 * 0.5;
++                    assert_eq!(result.status, LpStatus::Optimal);
++                    assert!((result.obj_value - exact).abs() < 1e-7);
++                    assert!(result.safe_dual_bound.is_some_and(|x| x.0 <= exact + 1e-8));
++                    run_lab(&lp.col_lb, &ub, snap.as_ref(), &root.basis, &cfg, &result);
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/solver-core/src/search/branching.rs b/crates/solver-core/src/search/branching.rs
+index 6b0635b..b475176 100644
+--- a/crates/solver-core/src/search/branching.rs
++++ b/crates/solver-core/src/search/branching.rs
+@@ -261,6 +261,7 @@ fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f6
+
+ /// Fast pseudocost + VSIDS branching selection (used by `parallel.rs`).
+ pub(super) fn select_branching_var(ctx: &BranchCtx<'_>, state: &mut BranchMut<'_>) -> BranchChoice {
++    assert_eq!(ctx.threads, 1);
+     let fracs = rank_fractional_vars(ctx, state.pseudocosts);
+     fracs
+         .first()
+@@ -456,6 +457,7 @@ fn probe_candidate_pair(
+             return None;
+         }
+         let s = solver.probe_with_snapshot(lb, ub, snap, ctx.base.basis, &probe_lp_cfg(ctx, cap));
++        crate::lp::probe::run_lab(lb, ub, snap, ctx.base.basis, &probe_lp_cfg(ctx, cap), &s);
+         iters = iters.saturating_add(s.iters);
+         Some(s)
+     };
+@@ -608,7 +610,15 @@ fn run_serial_strong_branching(
+     sb_cands: &[(usize, f64)],
+ ) -> Option<BranchDecision> {
+     let node_cap = if ctx.base.depth == 0 { 800u64 } else { 360u64 };
++    let t = Timer::start();
+     let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
++    let capture = t.elapsed_s();
++    eprintln!(
++        "C,{capture},{},{}",
++        ctx.base.depth,
++        snap.as_ref().map_or(0, ProbeParentSnapshot::lu_nnz)
++    );
++    crate::lp::probe::start_lab(state.lp_solver);
+     let (mut node_iters, mut streak) = (0u64, 0u32);
+     let (mut extra, mut best, mut early) = (Vec::new(), None, None);
+     for &(j, fd) in sb_cands {
