@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -76,6 +76,7 @@ STAGE0_PRESOLVE_FIELDS = [
 STAGE0_ROOT_FIELDS = [
     "instance",
     "status",
+    "sense",
     "primal",
     "dual",
     "root_bound_before_cuts",
@@ -541,11 +542,13 @@ def load_stratified_order(path: Path = STRATIFIED_ORDER_PATH) -> dict:
 # =============================================================================
 
 
-PRIMARY_METRICS = ("pdi", "sgm_time", "gap")
+PRIMARY_METRICS = ("pdi", "sgm_time", "gap", "cpu_time")
 _SOLVED_STATUSES = frozenset({"OPTIMAL", "INFEASIBLE", "UNBOUNDED"})
 _WORK_LIMIT_STATUSES = frozenset({"NODE_LIMIT", "LP_ITERATION_LIMIT", "ITERATION_LIMIT", "WORK_LIMIT"})
 _UNTOUCHED_ELIGIBLE_STATUSES = _SOLVED_STATUSES | _WORK_LIMIT_STATUSES
 _DET_BOUND_TOL = 1e-9
+_UNTOUCHED_MIN_BASE_TIME_S = 0.05
+_UNTOUCHED_SPEED_MIN_MODELS = 5
 
 
 def paired_bootstrap_ci(
@@ -707,6 +710,7 @@ def _summarize_unsolved_bounds(
             continue
         common_unsolved += 1
 
+        s = bench.normalize_obj_sense(c.sense or b.sense)
         b_has_p = b.primal is not None and math.isfinite(b.primal)
         c_has_p = c.primal is not None and math.isfinite(c.primal)
         if c_has_p and not b_has_p:
@@ -715,10 +719,16 @@ def _summarize_unsolved_bounds(
             primal_worse += 1
         elif b_has_p and c_has_p:
             tol = 1e-6 * max(1.0, abs(float(b.primal)), abs(float(c.primal)))
-            if float(c.primal) < float(b.primal) - tol:
-                primal_better += 1
-            elif float(c.primal) > float(b.primal) + tol:
-                primal_worse += 1
+            if s == "max":
+                if float(c.primal) > float(b.primal) + tol:
+                    primal_better += 1
+                elif float(c.primal) < float(b.primal) - tol:
+                    primal_worse += 1
+            else:
+                if float(c.primal) < float(b.primal) - tol:
+                    primal_better += 1
+                elif float(c.primal) > float(b.primal) + tol:
+                    primal_worse += 1
 
         b_has_d = b.dual is not None and math.isfinite(b.dual)
         c_has_d = c.dual is not None and math.isfinite(c.dual)
@@ -728,10 +738,16 @@ def _summarize_unsolved_bounds(
             dual_worse += 1
         elif b_has_d and c_has_d:
             tol = 1e-6 * max(1.0, abs(float(b.dual)), abs(float(c.dual)))
-            if float(c.dual) > float(b.dual) + tol:
-                dual_better += 1
-            elif float(c.dual) < float(b.dual) - tol:
-                dual_worse += 1
+            if s == "max":
+                if float(c.dual) < float(b.dual) - tol:
+                    dual_better += 1
+                elif float(c.dual) > float(b.dual) + tol:
+                    dual_worse += 1
+            else:
+                if float(c.dual) > float(b.dual) + tol:
+                    dual_better += 1
+                elif float(c.dual) < float(b.dual) - tol:
+                    dual_worse += 1
 
         if (
             b.gap_pct is not None
@@ -971,6 +987,91 @@ def replay_sequential_batches(
     )
 
 
+def _audit_time_s(r: bench.RunResult) -> float:
+    if r.cpu_time_s is not None and math.isfinite(r.cpu_time_s):
+        return max(0.0, float(r.cpu_time_s))
+    return max(0.0, float(r.wall_time_s))
+
+
+def _extract_profiler_times(raw_json_path: str | None) -> dict[str, float]:
+    if not raw_json_path:
+        return {}
+    p = resolve_input_path(Path(raw_json_path))
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    tel = data.get("telemetry")
+    if not isinstance(tel, dict):
+        return {}
+    prof = tel.get("profiler")
+    if not isinstance(prof, dict):
+        return {}
+    if isinstance(prof.get("components"), dict):
+        prof = prof["components"]
+    elif isinstance(prof.get("entries"), dict):
+        prof = prof["entries"]
+    out: dict[str, float] = {}
+    for comp, val in prof.items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fv = float(val)
+            if math.isfinite(fv) and fv >= 0.0:
+                out[str(comp)] = fv
+        elif isinstance(val, dict):
+            for key in ("time_s", "exclusive_s", "total_s", "wall_s", "cpu_s"):
+                v = val.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    fv = float(v)
+                    if math.isfinite(fv) and fv >= 0.0:
+                        out[str(comp)] = fv
+                        break
+    return out
+
+
+def _aggregate_profiler_deltas(
+    json_pairs: list[tuple[str | None, str | None]],
+) -> tuple[dict[str, dict[str, float | None]], list[str], list[str]]:
+    base_sums: dict[str, float] = {}
+    cand_sums: dict[str, float] = {}
+    for bp, cp in json_pairs:
+        if not bp or not cp:
+            continue
+        b_prof = _extract_profiler_times(bp)
+        c_prof = _extract_profiler_times(cp)
+        if not b_prof and not c_prof:
+            continue
+        for comp in set(b_prof.keys()) | set(c_prof.keys()):
+            base_sums[comp] = base_sums.get(comp, 0.0) + b_prof.get(comp, 0.0)
+            cand_sums[comp] = cand_sums.get(comp, 0.0) + c_prof.get(comp, 0.0)
+
+    deltas: dict[str, dict[str, float | None]] = {}
+    regressed: list[tuple[float, str]] = []
+    improved: list[tuple[float, str]] = []
+    for comp in sorted(base_sums.keys()):
+        bs = base_sums[comp]
+        cs = cand_sums[comp]
+        ds = cs - bs
+        ratio: float | None = (cs / bs) if bs > 1e-6 else (None if cs > 1e-6 else 1.0)
+        deltas[comp] = {"base_s": bs, "cand_s": cs, "delta_s": ds, "ratio": ratio}
+        if ds > 0.005 and (ratio is None or ratio > 1.05):
+            r_txt = f"{ratio:.2f}x" if ratio is not None else "new"
+            regressed.append((ds, f"{comp}: {r_txt} ({ds:+.3f}s)"))
+        elif ds < -0.005 and ratio is not None and ratio < 0.95:
+            improved.append((ds, f"{comp}: {ratio:.2f}x ({ds:+.3f}s)"))
+
+    regressed.sort(key=lambda item: (-item[0], item[1]))
+    improved.sort(key=lambda item: (item[0], item[1]))
+    return (
+        deltas,
+        [label for _, label in regressed[:3]],
+        [label for _, label in improved[:3]],
+    )
+
+
 def evaluate_stage2_permuted_batch(
     baseline_map: dict[tuple[str, int], bench.RunResult],
     candidate_map: dict[tuple[str, int], bench.RunResult],
@@ -1014,6 +1115,9 @@ def evaluate_stage2_permuted_batch(
     solved_deltas: list[float] = []
     presolve_deltas: list[float] = []
     log_time_ratios: list[float] = []
+    untouched_log_cpu_ratios: list[float] = []
+    all_log_cpu_ratios: list[float] = []
+    untouched_json_pairs: list[tuple[str | None, str | None]] = []
     all_base_times: list[float] = []
     all_cand_times: list[float] = []
     changed_base_times: list[float] = []
@@ -1052,6 +1156,8 @@ def evaluate_stage2_permuted_batch(
         m_gap: list[float] = []
         m_pre: list[float] = []
         m_log_tr: list[float] = []
+        m_untouched_log_cpu: list[float] = []
+        m_all_log_cpu: list[float] = []
 
         for oid in m_orders:
             paired_order_rows += 1
@@ -1059,8 +1165,15 @@ def evaluate_stage2_permuted_batch(
             c = candidate_map[(x, oid)]
             pair_kind, div_where = classify_det_pair(b, c, time_limit_s=time_limit)
             classified_pairs.append((b, c, pair_kind))
+            tb_cpu = _audit_time_s(b)
+            tc_cpu = _audit_time_s(c)
+            if tb_cpu >= _UNTOUCHED_MIN_BASE_TIME_S:
+                m_all_log_cpu.append(math.log(max(tc_cpu, 1e-6)) - math.log(tb_cpu))
             if pair_kind == "untouched":
                 n_untouched += 1
+                if tb_cpu >= _UNTOUCHED_MIN_BASE_TIME_S:
+                    m_untouched_log_cpu.append(math.log(max(tc_cpu, 1e-6)) - math.log(tb_cpu))
+                    untouched_json_pairs.append((b.raw_json_path, c.raw_json_path))
             else:
                 n_changed += 1
                 if div_where in divergence_counts:
@@ -1148,6 +1261,10 @@ def evaluate_stage2_permuted_batch(
             gap_deltas.append(sum(m_gap) / len(m_gap))
         if m_pre:
             presolve_deltas.append(sum(m_pre) / len(m_pre))
+        if m_untouched_log_cpu:
+            untouched_log_cpu_ratios.append(sum(m_untouched_log_cpu) / len(m_untouched_log_cpu))
+        if m_all_log_cpu:
+            all_log_cpu_ratios.append(sum(m_all_log_cpu) / len(m_all_log_cpu))
 
     ci_pdi = paired_bootstrap_ci(
         pdi_deltas, stat="mean", n_boot=n_boot, seed=boot_seed + 1, confidence=conf
@@ -1176,6 +1293,38 @@ def evaluate_stage2_permuted_batch(
         }
     else:
         ci_sgm_ratio = {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
+
+    if untouched_log_cpu_ratios:
+        u_log_ci = paired_bootstrap_ci(
+            untouched_log_cpu_ratios, stat="mean", n_boot=n_boot, seed=boot_seed + 7, confidence=conf
+        )
+        ci_untouched_cpu_ratio: dict[str, float | int | None] = {
+            "n": u_log_ci["n"],
+            "point": math.exp(float(u_log_ci["point"])),
+            "ci_lo": math.exp(float(u_log_ci["ci_lo"])),
+            "ci_hi": math.exp(float(u_log_ci["ci_hi"])),
+        }
+        untouched_cpu_ratio: float | None = float(ci_untouched_cpu_ratio["point"])
+    else:
+        ci_untouched_cpu_ratio = {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
+        untouched_cpu_ratio = None
+
+    if all_log_cpu_ratios:
+        a_log_ci = paired_bootstrap_ci(
+            all_log_cpu_ratios, stat="mean", n_boot=n_boot, seed=boot_seed + 8, confidence=conf
+        )
+        ci_cpu_ratio: dict[str, float | int | None] = {
+            "n": a_log_ci["n"],
+            "point": math.exp(float(a_log_ci["point"])),
+            "ci_lo": math.exp(float(a_log_ci["ci_lo"])),
+            "ci_hi": math.exp(float(a_log_ci["ci_hi"])),
+        }
+    else:
+        ci_cpu_ratio = {"n": 0, "point": None, "ci_lo": None, "ci_hi": None}
+
+    untouched_profiler_deltas, top_regressed_components, top_improved_components = (
+        _aggregate_profiler_deltas(untouched_json_pairs)
+    )
 
     delta_solved_mean = sum(solved_deltas)
     delta_feasible_mean = sum(feas_deltas)
@@ -1250,6 +1399,23 @@ def evaluate_stage2_permuted_batch(
             f"presolve_s regressed {(presolve_ratio - 1.0) * 100.0:+.1f}% "
             f"({pre_base_sum:.2f}s -> {pre_cand_sum:.2f}s, > 20%)"
         )
+    if (
+        ci_untouched_cpu_ratio["n"] >= _UNTOUCHED_SPEED_MIN_MODELS
+        and untouched_cpu_ratio is not None
+        and ci_untouched_cpu_ratio["ci_lo"] is not None
+        and untouched_cpu_ratio > 1.05
+        and float(ci_untouched_cpu_ratio["ci_lo"]) > 1.05
+    ):
+        comp_note = (
+            f" [top regressed: {', '.join(top_regressed_components)}]"
+            if top_regressed_components
+            else ""
+        )
+        reject_reasons.append(
+            f"untouched_cpu_ratio {conf_label} CI regressed >5%: "
+            f"{untouched_cpu_ratio:.3f}x [{ci_untouched_cpu_ratio['ci_lo']:.3f}, "
+            f"{ci_untouched_cpu_ratio['ci_hi']:.3f}] (n={ci_untouched_cpu_ratio['n']}){comp_note}"
+        )
 
     accept_wins: list[str] = []
     if reject_reasons:
@@ -1265,6 +1431,11 @@ def evaluate_stage2_permuted_batch(
             and pdi_pt <= 0.05
             and gap_pt <= 1.0
             and sgm_ratio <= 1.02
+            and (
+                untouched_cpu_ratio is None
+                or ci_untouched_cpu_ratio["n"] < _UNTOUCHED_SPEED_MIN_MODELS
+                or untouched_cpu_ratio <= 1.05
+            )
         )
         if no_contradiction:
             if primary_metric == "pdi":
@@ -1284,6 +1455,34 @@ def evaluate_stage2_permuted_batch(
                     accept_wins.append(
                         f"sgm_time_ratio {conf_label} CI strictly better: "
                         f"[{ci_sgm_ratio['ci_lo']:.4f}, {ci_sgm_ratio['ci_hi']:.4f}]"
+                    )
+            elif primary_metric == "cpu_time":
+                if (
+                    n_changed == 0
+                    and ci_untouched_cpu_ratio["n"] >= _UNTOUCHED_SPEED_MIN_MODELS
+                    and ci_untouched_cpu_ratio["ci_hi"] is not None
+                    and float(ci_untouched_cpu_ratio["ci_hi"]) < 0.98
+                ):
+                    imp_note = (
+                        f" [top improved: {', '.join(top_improved_components)}]"
+                        if top_improved_components
+                        else ""
+                    )
+                    accept_wins.append(
+                        f"untouched_cpu_ratio {conf_label} CI strictly faster (<0.98x): "
+                        f"{untouched_cpu_ratio:.3f}x [{ci_untouched_cpu_ratio['ci_lo']:.3f}, "
+                        f"{ci_untouched_cpu_ratio['ci_hi']:.3f}]{imp_note}"
+                    )
+                elif (
+                    n_changed > 0
+                    and ci_cpu_ratio["n"] >= _UNTOUCHED_SPEED_MIN_MODELS
+                    and ci_cpu_ratio["ci_hi"] is not None
+                    and float(ci_cpu_ratio["ci_hi"]) < 0.98
+                ):
+                    accept_wins.append(
+                        f"cpu_time_ratio {conf_label} CI strictly faster (<0.98x): "
+                        f"{ci_cpu_ratio['point']:.3f}x [{ci_cpu_ratio['ci_lo']:.3f}, "
+                        f"{ci_cpu_ratio['ci_hi']:.3f}]"
                     )
 
         if accept_wins:
@@ -1341,6 +1540,12 @@ def evaluate_stage2_permuted_batch(
         "n_changed": n_changed,
         "divergence_counts": divergence_counts,
         "sgm_ratio_changed": sgm_ratio_changed,
+        "untouched_cpu_ratio": untouched_cpu_ratio,
+        "ci_untouched_cpu_ratio": ci_untouched_cpu_ratio,
+        "ci_cpu_ratio": ci_cpu_ratio,
+        "untouched_profiler_deltas": untouched_profiler_deltas,
+        "top_regressed_components": top_regressed_components,
+        "top_improved_components": top_improved_components,
         "unsolved_bounds": unsolved_bounds,
     }
 
@@ -1465,6 +1670,8 @@ def run_solver_eval(
     watchdog_s: float | None = None,
     verify_mps: Path | None = None,
     instance_override: str | None = None,
+    artifacts_dir: Path | None = None,
+    artifact_name: str | None = None,
 ) -> bench.RunResult:
     """Runs `solver solve` on one MPS file and verifies its output via `solver check`,
     MIPLIB `solchecker`, and `.solu`."""
@@ -1477,107 +1684,54 @@ def run_solver_eval(
 
     with tempfile.TemporaryDirectory(prefix="gate_solve_") as td:
         wd = Path(td)
-        sol_path = wd / "solver.sol"
-        json_path = wd / "solver.json"
-        cmd = [
-            str(solver_bin),
-            "solve",
-            str(mps),
-            "--time-limit",
-            str(time_limit),
-            "--threads",
-            "1",
-            "--seed",
-            str(seed),
-            "--sol-out",
-            str(sol_path),
-            "--json-out",
-            str(json_path),
-            "--quiet",
-        ]
-        if disable:
-            cmd.extend(["--disable", disable])
-        if deterministic:
-            cmd.append("--deterministic")
-        if node_limit is not None:
-            cmd.extend(["--node-limit", str(node_limit)])
-        if lp_iteration_limit is not None:
-            cmd.extend(["--lp-iteration-limit", str(lp_iteration_limit)])
-        if work_limit is not None:
-            cmd.extend(["--work-limit", str(work_limit)])
+        res, sol_path = bench.run_rust_solver(
+            mps,
+            time_limit,
+            seed,
+            wd,
+            solver_bin=solver_bin,
+            disable=disable,
+            deterministic=deterministic,
+            node_limit=node_limit,
+            lp_iteration_limit=lp_iteration_limit,
+            work_limit=work_limit,
+            watchdog_s=watchdog_s,
+        )
 
-        if watchdog_s is not None:
-            wdog = watchdog_s
-        elif deterministic:
-            wdog = max(time_limit * 4.0, 60.0)
-        else:
-            wdog = max(time_limit + 30.0, 35.0)
-        t0 = time.perf_counter()
-        try:
-            proc = subprocess.run(
-                cmd, cwd=wd, capture_output=True, text=True, check=False, timeout=wdog
-            )
-        except subprocess.TimeoutExpired:
-            elapsed = time.perf_counter() - t0
-            return bench.RunResult(
-                instance=inst,
-                solver=bench.RUST_SOLVER_NAME,
-                status="TIMEOUT",
-                primal=None,
-                dual=None,
-                gap_pct=None,
-                nodes=None,
-                wall_time_s=elapsed,
-                check_ok=False,
-                solchecker_ok=None,
-                solu_ok=False,
-                errors=[f"process watchdog timeout after {wdog:.1f}s"],
-            )
-        elapsed = time.perf_counter() - t0
-
-        if not json_path.exists():
-            return bench.RunResult(
-                instance=inst,
-                solver=bench.RUST_SOLVER_NAME,
-                status="ERROR",
-                primal=None,
-                dual=None,
-                gap_pct=None,
-                nodes=None,
-                wall_time_s=elapsed,
-                check_ok=False,
-                solchecker_ok=None,
-                solu_ok=False,
-                errors=[f"exit={proc.returncode} stderr={proc.stderr.strip()[:300]}"],
-            )
-
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-        phases = data.get("phases") or {}
-        tel = data.get("telemetry") or {}
-        mat = tel.get("matrix") or {}
-        lp_tel = tel.get("lp") or {}
-        search_tel = tel.get("search") or {}
-
-        status = data.get("status", "UNKNOWN")
-        primal = data.get("primal_bound")
-        dual = data.get("dual_bound")
+        status = res["status"]
+        primal = res["primal"]
+        dual = res["dual"]
+        sense = bench.normalize_obj_sense(res.get("sense") or bench.parse_mps_obj_sense(verify_target))
 
         errors: list[str] = []
+        if res.get("error"):
+            errors.append(str(res["error"]))
         check_ok = True
         solchecker_ok: bool | None = None
-        has_sol = sol_path.exists() and sol_path.stat().st_size > 0
-        if has_sol:
+        has_sol = sol_path is not None and sol_path.exists() and sol_path.stat().st_size > 0
+        if has_sol and sol_path is not None:
             check_ok, solchecker_ok, v_errs = _verify_solution_with_fallback(
                 verify_target, sol_path, solver_bin
             )
             errors.extend(v_errs)
 
         solu_ok, s_errs = bench.check_solu_consistency(
-            status, primal, dual, solu_map.get(inst), has_sol=has_sol
+            status, primal, dual, solu_map.get(inst), has_sol=has_sol, sense=sense
         )
         errors.extend(s_errs)
-        if not solu_ok and status in ("ERROR", "UNKNOWN", "TIMEOUT"):
+        if not solu_ok and status in ("ERROR", "UNKNOWN", "TIMEOUT", "KILLED", "INTERRUPTED"):
             check_ok = False
+
+        verification_failed = (not check_ok) or (solchecker_ok is False) or (not solu_ok)
+        raw_json_path, raw_trace_path = bench.persist_raw_artifacts(
+            artifacts_dir,
+            bench.RUST_SOLVER_NAME,
+            artifact_name or bench.artifact_stem(inst),
+            json_path=wd / "solver.json",
+            trace_path=wd / "solver.trace.jsonl",
+            sol_path=sol_path,
+            keep_sol=verification_failed,
+        )
 
         gap_pct: float | None = None
         if primal is not None and dual is not None:
@@ -1593,64 +1747,87 @@ def run_solver_eval(
             primal=primal,
             dual=dual,
             gap_pct=gap_pct,
-            nodes=data.get("nodes"),
-            wall_time_s=elapsed,
+            nodes=res.get("nodes"),
+            wall_time_s=float(res["wall_time_s"]),
             check_ok=check_ok,
             solchecker_ok=solchecker_ok,
             solu_ok=solu_ok,
             errors=errors,
-            internal_time_s=(
-                float(data["wall_time_s"]) if data.get("wall_time_s") is not None else None
-            ),
-            lp_iters=data.get("lp_iters"),
-            cuts_applied=data.get("cuts_applied"),
-            parse_s=phases.get("parse_s"),
-            presolve_s=phases.get("presolve_s"),
-            root_lp_s=phases.get("root_lp_s"),
-            cuts_s=phases.get("cuts_s"),
-            heuristics_s=phases.get("heuristics_s"),
-            search_s=phases.get("search_s"),
-            primal_dual_integral=data.get("primal_dual_integral"),
-            root_lp_bound=_opt_from_dicts(
-                (tel, "root_lp_bound"),
-                (search_tel, "root_bound_before_cuts"),
-                (data, "root_lp_bound"),
-            ),
-            orig_rows=_opt_from_dicts((mat, "orig_rows"), (tel, "orig_rows"), (data, "orig_rows")),
-            orig_cols=_opt_from_dicts((mat, "orig_cols"), (tel, "orig_cols"), (data, "orig_cols")),
-            orig_nnz=_opt_from_dicts((mat, "orig_nnz"), (tel, "orig_nnz"), (data, "orig_nnz")),
-            presolved_rows=_opt_from_dicts(
-                (mat, "presolved_rows"), (tel, "presolved_rows"), (data, "presolved_rows")
-            ),
-            presolved_cols=_opt_from_dicts(
-                (mat, "presolved_cols"), (tel, "presolved_cols"), (data, "presolved_cols")
-            ),
-            presolved_nnz=_opt_from_dicts(
-                (mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")
-            ),
-            root_bound_after_cuts=_opt_from_dicts(
-                (search_tel, "root_bound_after_cuts"),
-                (tel, "root_bound_after_cuts"),
-                (data, "root_bound_after_cuts"),
-            ),
-            time_to_first_feasible_s=_opt_from_dicts(
-                (search_tel, "time_to_first_feasible_s"),
-                (tel, "time_to_first_feasible_s"),
-                (data, "time_to_first_feasible_s"),
-            ),
-            lp_refactorizations=_opt_from_dicts(
-                (lp_tel, "refactorizations"),
-                (tel, "lp_refactorizations"),
-                (data, "lp_refactorizations"),
-            ),
-            strong_branch_time_s=_opt_from_dicts(
-                (search_tel, "strong_branch_time_s"),
-                (tel, "strong_branch_time_s"),
-                (phases, "strong_branch_time_s"),
-                (data, "strong_branch_time_s"),
-            ),
-            work_units=data.get("work_units"),
+            internal_time_s=res.get("internal_time_s"),
+            lp_iters=res.get("lp_iters"),
+            cuts_applied=res.get("cuts_applied"),
+            parse_s=res.get("parse_s"),
+            presolve_s=res.get("presolve_s"),
+            root_lp_s=res.get("root_lp_s"),
+            cuts_s=res.get("cuts_s"),
+            heuristics_s=res.get("heuristics_s"),
+            search_s=res.get("search_s"),
+            primal_dual_integral=res.get("primal_dual_integral"),
+            root_lp_bound=res.get("root_lp_bound"),
+            orig_rows=res.get("orig_rows"),
+            orig_cols=res.get("orig_cols"),
+            orig_nnz=res.get("orig_nnz"),
+            presolved_rows=res.get("presolved_rows"),
+            presolved_cols=res.get("presolved_cols"),
+            presolved_nnz=res.get("presolved_nnz"),
+            root_bound_after_cuts=res.get("root_bound_after_cuts"),
+            time_to_first_feasible_s=res.get("time_to_first_feasible_s"),
+            lp_refactorizations=res.get("lp_refactorizations"),
+            strong_branch_time_s=res.get("strong_branch_time_s"),
+            work_units=res.get("work_units"),
+            cpu_time_s=res.get("cpu_time_s"),
+            peak_rss_mb=res.get("peak_rss_mb"),
+            exit_code=res.get("exit_code"),
+            signal_name=res.get("signal_name"),
+            cpu_starved=bool(res.get("cpu_starved", False)),
+            sense=sense,
+            raw_json_path=raw_json_path,
+            raw_trace_path=raw_trace_path,
         )
+
+
+def _median_repeat_result(runs: list[bench.RunResult]) -> bench.RunResult:
+    if len(runs) == 1:
+        return runs[0]
+    for r in runs:
+        if _is_failed(r):
+            return r
+    ranked = sorted(runs, key=_audit_time_s)
+    rep = ranked[len(ranked) // 2]
+    cpu_vals = [float(r.cpu_time_s) for r in runs if r.cpu_time_s is not None and math.isfinite(r.cpu_time_s)]
+    wall_vals = [float(r.wall_time_s) for r in runs if math.isfinite(r.wall_time_s)]
+    med_cpu = statistics.median(cpu_vals) if cpu_vals else rep.cpu_time_s
+    med_wall = statistics.median(wall_vals) if wall_vals else rep.wall_time_s
+    return replace(
+        rep,
+        cpu_time_s=med_cpu,
+        wall_time_s=med_wall,
+        cpu_starved=any(r.cpu_starved for r in runs),
+    )
+
+
+def _run_repeated_solver_eval(
+    mps: Path,
+    solver_bin: Path,
+    *,
+    repeats: int = 1,
+    artifact_name: str | None = None,
+    **kwargs,
+) -> bench.RunResult:
+    n_rep = max(1, int(repeats))
+    if n_rep == 1:
+        if artifact_name is not None:
+            kwargs["artifact_name"] = artifact_name
+        return run_solver_eval(mps, solver_bin, **kwargs)
+    base_stem = artifact_name or bench.artifact_stem(
+        kwargs.get("instance_override") or bench.instance_name(kwargs.get("verify_mps") or mps)
+    )
+    runs: list[bench.RunResult] = []
+    for rep_idx in range(n_rep):
+        call_kw = dict(kwargs)
+        call_kw["artifact_name"] = bench.artifact_stem(base_stem, repeat_idx=rep_idx)
+        runs.append(run_solver_eval(mps, solver_bin, **call_kw))
+    return _median_repeat_result(runs)
 
 
 def run_permuted_solver_eval(
@@ -1667,17 +1844,22 @@ def run_permuted_solver_eval(
     lp_iteration_limit: int | None = None,
     work_limit: int | None = None,
     watchdog_s: float | None = None,
+    artifacts_dir: Path | None = None,
+    artifact_name: str | None = None,
+    repeats: int = 1,
 ) -> tuple[bench.RunResult, str]:
     """Solves a deterministic row/column permutation of `orig_mps` and verifies against `orig_mps`."""
     orig_mps = orig_mps.resolve()
     inst = bench.instance_name(orig_mps)
+    stem = artifact_name or bench.artifact_stem(inst, order_id=order_id)
     with tempfile.TemporaryDirectory(prefix="gate_perm_") as td:
         input_mps, _orig_sha, input_sha = mps_permute.materialize_permuted_mps(
             orig_mps, order_id, Path(td)
         )
-        res = run_solver_eval(
+        res = _run_repeated_solver_eval(
             input_mps,
             solver_bin,
+            repeats=repeats,
             time_limit=time_limit,
             seed=seed,
             solu_map=solu_map,
@@ -1689,6 +1871,8 @@ def run_permuted_solver_eval(
             watchdog_s=watchdog_s,
             verify_mps=orig_mps,
             instance_override=inst,
+            artifacts_dir=artifacts_dir,
+            artifact_name=stem,
         )
         return res, input_sha
 
@@ -1751,11 +1935,19 @@ def _append_gate_ledger(
     jobs: int,
     disable: str | None,
     out_path: Path,
+    run_id: str | None = None,
+    raw_artifacts_dir: Path | None = None,
+    threads: int = 1,
+    cpu_starved_runs: int | None = None,
     extra: dict | None = None,
 ) -> None:
     git_commit, git_dirty = bench.git_provenance()
     entry: dict = {
         "timestamp": timestamp,
+        "run_id": run_id or out_path.stem,
+        "raw_artifacts_dir": (
+            bench._display_path(raw_artifacts_dir) if raw_artifacts_dir is not None else None
+        ),
         "tool": "gate",
         "stage": stage,
         "verdict": verdict,
@@ -1764,14 +1956,18 @@ def _append_gate_ledger(
         "baseline_sha256": baseline_sha256,
         "candidate_path": bench._display_path(candidate_bin),
         "candidate_sha256": bench.file_sha256(candidate_bin),
+        "binary_sha256": bench.file_sha256(candidate_bin),
         "git_commit": git_commit,
         "git_dirty": git_dirty,
         "limits": limits,
+        "threads": threads,
         "jobs": jobs,
         "disable": bench.normalize_disable(disable),
         "solchecker_enabled": _resolve_solchecker_bin() is not None,
+        "cpu_starved_runs": cpu_starved_runs,
         "csv": bench._display_path(out_path),
     }
+    entry.update(bench.machine_provenance())
     if extra:
         entry.update(extra)
     ledger_path = bench.BENCH_DIR / "results" / "experiments.jsonl"
@@ -1792,6 +1988,7 @@ def _run_stage0_presolve_one(
     seed: int,
     disable: str | None,
     solu_map: dict[str, bench.SoluEntry],
+    artifacts_dir: Path | None = None,
 ) -> dict:
     inst = bench.instance_name(mps)
     with tempfile.TemporaryDirectory(prefix="gate_pre_") as td:
@@ -1816,13 +2013,10 @@ def _run_stage0_presolve_one(
             cmd.extend(["--disable", disable])
 
         wdog = max(time_limit + 7.0, 12.0)
-        t0 = time.perf_counter()
-        try:
-            proc = subprocess.run(
-                cmd, cwd=wd, capture_output=True, text=True, check=False, timeout=wdog
-            )
-        except subprocess.TimeoutExpired:
-            elapsed = time.perf_counter() - t0
+        proc = bench.run_subprocess_measured(cmd, cwd=wd, timeout_s=wdog)
+        elapsed = proc.wall_time_s
+        starved = bench.is_cpu_starved(elapsed, proc.cpu_time_s, threads=1)
+        if proc.timed_out:
             return {
                 "instance": inst,
                 "status": "TIMEOUT",
@@ -1835,16 +2029,42 @@ def _run_stage0_presolve_one(
                 "presolved_cols": None,
                 "presolved_nnz": None,
                 "watchdog_timeout": True,
+                "cpu_starved": starved,
                 "solu_ok": False,
                 "failed": True,
                 "errors": f"watchdog timeout (>{wdog:.1f}s)",
             }
-        elapsed = time.perf_counter() - t0
 
-        if not json_path.exists():
+        data: dict | None = None
+        json_err: str | None = None
+        if json_path.exists():
+            try:
+                raw_txt = json_path.read_text(encoding="utf-8")
+                parsed_obj = json.loads(raw_txt) if raw_txt.strip() else None
+                if isinstance(parsed_obj, dict):
+                    data = parsed_obj
+                else:
+                    json_err = "empty or invalid pre.json"
+            except (OSError, json.JSONDecodeError) as exc:
+                json_err = f"corrupt pre.json: {exc}"
+
+        bench.persist_raw_artifacts(
+            artifacts_dir,
+            bench.RUST_SOLVER_NAME,
+            bench.artifact_stem(inst),
+            json_path=json_path,
+        )
+
+        if data is None or proc.returncode not in (0, 2, 3):
+            sig_note = f" ({proc.signal_name})" if proc.signal_name else ""
+            detail = f"exit={proc.returncode}{sig_note}"
+            if json_err:
+                detail += f" {json_err}"
+            if proc.stderr.strip():
+                detail += f" {proc.stderr.strip()[:250]}"
             return {
                 "instance": inst,
-                "status": "ERROR",
+                "status": "KILLED" if (proc.returncode is not None and proc.returncode < 0) else "ERROR",
                 "wall_time_s": elapsed,
                 "presolve_s": None,
                 "orig_rows": None,
@@ -1854,12 +2074,12 @@ def _run_stage0_presolve_one(
                 "presolved_cols": None,
                 "presolved_nnz": None,
                 "watchdog_timeout": elapsed > 12.0,
+                "cpu_starved": starved,
                 "solu_ok": False,
                 "failed": True,
-                "errors": f"exit={proc.returncode} {proc.stderr.strip()[:250]}",
+                "errors": detail,
             }
 
-        data = json.loads(json_path.read_text(encoding="utf-8"))
         phases = data.get("phases") or {}
         tel = data.get("telemetry") or {}
         mat = tel.get("matrix") or {}
@@ -1867,16 +2087,15 @@ def _run_stage0_presolve_one(
         status = data.get("status", "UNKNOWN")
         primal = data.get("primal_bound")
         dual = data.get("dual_bound")
-        # In `--presolve-only` mode, non-terminal statuses (e.g. TIME_LIMIT / NODE_LIMIT / PRESOLVE_ONLY)
-        # are normal; only check `.solu` contradictions on terminal claims or invalid bounds.
+        sense = bench.normalize_obj_sense(data.get("sense") or bench.parse_mps_obj_sense(mps))
         solu_ok = True
         errs: list[str] = []
         if status in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
             solu_ok, s_errs = bench.check_solu_consistency(
-                status, primal, dual, solu_map.get(inst), has_sol=(primal is not None)
+                status, primal, dual, solu_map.get(inst), has_sol=(primal is not None), sense=sense
             )
             errs.extend(s_errs)
-        elif status in ("ERROR", "UNKNOWN", "TIMEOUT"):
+        elif status in ("ERROR", "UNKNOWN", "TIMEOUT", "KILLED", "INTERRUPTED"):
             solu_ok = False
             errs.append(f"invalid status '{status}'")
 
@@ -1902,6 +2121,7 @@ def _run_stage0_presolve_one(
                 (mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")
             ),
             "watchdog_timeout": wdog_hit,
+            "cpu_starved": starved,
             "solu_ok": solu_ok,
             "failed": (not solu_ok) or wdog_hit or bool(errs),
             "errors": "; ".join(errs),
@@ -1921,6 +2141,9 @@ def run_stage0(args: argparse.Namespace) -> int:
         if args.out is not None
         else bench.BENCH_DIR / "results" / "latest" / f"stage0_{args.mode}_{ts}.csv"
     )
+    keep_raw = not bool(getattr(args, "no_raw_artifacts", False))
+    run_id = out_path.stem
+    raw_artifacts_dir = (out_path.parent / f"{run_id}_artifacts") if keep_raw else None
     solu_map = bench.parse_solu(bench.SOLU_FILE)
 
     if args.mode == "presolve":
@@ -1943,6 +2166,7 @@ def run_stage0(args: argparse.Namespace) -> int:
                     args.seed,
                     args.disable,
                     solu_map,
+                    raw_artifacts_dir,
                 )
                 for mps in mps_list
             ]
@@ -1958,6 +2182,10 @@ def run_stage0(args: argparse.Namespace) -> int:
                 time_limit_s=tl,
                 seed=args.seed,
                 jobs=args.jobs,
+                threads=1,
+                run_id=run_id,
+                raw_artifacts_dir=raw_artifacts_dir,
+                cpu_starved_runs=sum(1 for r in rows if r.get("cpu_starved")),
                 node_limit=0,
                 lp_iteration_limit=None,
                 disable=args.disable,
@@ -2036,6 +2264,7 @@ def run_stage0(args: argparse.Namespace) -> int:
                     disable=args.disable,
                     node_limit=1,
                     watchdog_s=max(tl + 15.0, 20.0),
+                    artifacts_dir=raw_artifacts_dir,
                 )
                 for mps in mps_list
             ]
@@ -2048,6 +2277,7 @@ def run_stage0(args: argparse.Namespace) -> int:
             {
                 "instance": r.instance,
                 "status": r.status,
+                "sense": r.sense or "min",
                 "primal": r.primal,
                 "dual": r.dual,
                 "root_bound_before_cuts": r.root_lp_bound,
@@ -2074,6 +2304,10 @@ def run_stage0(args: argparse.Namespace) -> int:
                 time_limit_s=tl,
                 seed=args.seed,
                 jobs=args.jobs,
+                threads=1,
+                run_id=run_id,
+                raw_artifacts_dir=raw_artifacts_dir,
+                cpu_starved_runs=sum(1 for r in results if r.cpu_starved),
                 node_limit=1,
                 lp_iteration_limit=None,
                 disable=args.disable,
@@ -2113,22 +2347,30 @@ def run_stage0(args: argparse.Namespace) -> int:
                 c_after = r.root_bound_after_cuts
                 if b_after is not None and c_after is not None:
                     scale = max(1.0, abs(b_after), abs(c_after))
-                    if c_after > b_after + 1e-5 * scale:
-                        tightened += 1
-                    elif c_after < b_after - 1e-5 * scale:
-                        loosened += 1
+                    sense = bench.normalize_obj_sense(r.sense or b.get("sense"))
+                    if sense == "max":
+                        if c_after < b_after - 1e-5 * scale:
+                            tightened += 1
+                        elif c_after > b_after + 1e-5 * scale:
+                            loosened += 1
+                    else:
+                        if c_after > b_after + 1e-5 * scale:
+                            tightened += 1
+                        elif c_after < b_after - 1e-5 * scale:
+                            loosened += 1
                     entry = solu_map.get(r.instance)
                     b_before = b.get("root_bound_before_cuts")
-                    if (
-                        entry is not None
-                        and entry.value is not None
-                        and b_before is not None
-                        and entry.value > b_before + 1e-6
-                    ):
-                        denom = entry.value - b_before
-                        b_cl = max(0.0, min(1.0, (b_after - b_before) / denom))
-                        c_cl = max(0.0, min(1.0, (c_after - b_before) / denom))
-                        closure_deltas.append((c_cl - b_cl) * 100.0)
+                    if entry is not None and entry.value is not None and b_before is not None:
+                        if sense == "max" and b_before > entry.value + 1e-6:
+                            denom = b_before - entry.value
+                            b_cl = max(0.0, min(1.0, (b_before - b_after) / denom))
+                            c_cl = max(0.0, min(1.0, (b_before - c_after) / denom))
+                            closure_deltas.append((c_cl - b_cl) * 100.0)
+                        elif sense != "max" and entry.value > b_before + 1e-6:
+                            denom = entry.value - b_before
+                            b_cl = max(0.0, min(1.0, (b_after - b_before) / denom))
+                            c_cl = max(0.0, min(1.0, (c_after - b_before) / denom))
+                            closure_deltas.append((c_cl - b_cl) * 100.0)
             w_ratio = (c_wall_sum / b_wall_sum) if b_wall_sum > 1e-6 else 1.0
             mean_cl = (sum(closure_deltas) / len(closure_deltas)) if closure_deltas else 0.0
             print(
@@ -2266,6 +2508,7 @@ def _load_root_csv(path: Path) -> dict[str, dict]:
             if not inst:
                 continue
             out[inst] = {
+                "sense": (row.get("sense") or "").strip().lower() or None,
                 "wall_time_s": bench._parse_opt_float(row.get("wall_time_s")),
                 "root_bound_before_cuts": bench._parse_opt_float(
                     row.get("root_bound_before_cuts") or row.get("root_lp_bound")
@@ -2291,6 +2534,7 @@ def run_stage1_instances(
     seed: int = 42,
     jobs: int = 4,
     disable: str | None = None,
+    artifacts_dir: Path | None = None,
 ) -> list[bench.RunResult]:
     """Runs deterministic fixed-work Stage 1 evaluation on a list of Tier 2 instances."""
     solu_map = bench.parse_solu(bench.SOLU_FILE)
@@ -2312,6 +2556,7 @@ def run_stage1_instances(
                 lp_iteration_limit=None if work_limit is not None else lp_iteration_limit,
                 work_limit=work_limit,
                 watchdog_s=wdog,
+                artifacts_dir=artifacts_dir,
             )
             for mps in mps_list
         ]
@@ -2386,6 +2631,9 @@ def run_stage1(args: argparse.Namespace) -> int:
 
     work_limit: int | None = getattr(args, "work_limit", None)
     eff_lp_iters = None if work_limit is not None else args.lp_iteration_limit
+    keep_raw = not bool(getattr(args, "no_raw_artifacts", False))
+    run_id = out_path.stem
+    raw_artifacts_dir = (out_path.parent / f"{run_id}_artifacts") if keep_raw else None
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
     lim_str = (
         f"work_limit={work_limit}" if work_limit is not None else f"lp_iters={args.lp_iteration_limit}"
@@ -2405,7 +2653,9 @@ def run_stage1(args: argparse.Namespace) -> int:
         seed=args.seed,
         jobs=args.jobs,
         disable=args.disable,
+        artifacts_dir=raw_artifacts_dir,
     )
+    starved_runs = sum(1 for r in results if r.cpu_starved)
     bench.write_results_csv_atomic(out_path, results)
     bench.write_run_metadata_atomic(
         out_path,
@@ -2414,6 +2664,10 @@ def run_stage1(args: argparse.Namespace) -> int:
             time_limit_s=args.time_limit,
             seed=args.seed,
             jobs=args.jobs,
+            threads=1,
+            run_id=run_id,
+            raw_artifacts_dir=raw_artifacts_dir,
+            cpu_starved_runs=starved_runs,
             node_limit=None,
             lp_iteration_limit=eff_lp_iters,
             work_limit=work_limit,
@@ -2455,6 +2709,9 @@ def run_stage1(args: argparse.Namespace) -> int:
             jobs=args.jobs,
             disable=args.disable,
             out_path=out_path,
+            run_id=run_id,
+            raw_artifacts_dir=raw_artifacts_dir,
+            cpu_starved_runs=starved_runs,
             extra={"instances": len(results), "solved": solved, "feasible": feas, "failures": fails},
         )
         if fails > 0:
@@ -2479,6 +2736,9 @@ def run_stage1(args: argparse.Namespace) -> int:
         jobs=args.jobs,
         disable=args.disable,
         out_path=out_path,
+        run_id=run_id,
+        raw_artifacts_dir=raw_artifacts_dir,
+        cpu_starved_runs=starved_runs,
         extra={
             "instances": len(results),
             "solved": solved,
@@ -2544,6 +2804,22 @@ def print_stage2_batch_table(batches: list[dict]) -> None:
             f"(presolve={div.get('presolve', 0)}, root={div.get('root', 0)}, tree={div.get('tree', 0)}) | "
             f"sgm_ratio_changed={sgm_ch_s}"
         )
+        u_ci = last.get("ci_untouched_cpu_ratio") or {}
+        if u_ci.get("n", 0) and u_ci.get("point") is not None:
+            reg_c = last.get("top_regressed_components") or []
+            imp_c = last.get("top_improved_components") or []
+            extra_parts: list[str] = []
+            if int(u_ci["n"]) < _UNTOUCHED_SPEED_MIN_MODELS:
+                extra_parts.append(f"underpowered n<{_UNTOUCHED_SPEED_MIN_MODELS}, not gated")
+            if reg_c:
+                extra_parts.append(f"top_regressed={'; '.join(reg_c)}")
+            if imp_c:
+                extra_parts.append(f"top_improved={'; '.join(imp_c)}")
+            extra_s = f" | {' | '.join(extra_parts)}" if extra_parts else ""
+            print(
+                f"- Untouched speed audit (n={u_ci['n']}): "
+                f"{u_ci['point']:.3f}x [{u_ci['ci_lo']:.3f}, {u_ci['ci_hi']:.3f}]{extra_s}"
+            )
         ub = last.get("unsolved_bounds") or {}
         mg = ub.get("mean_gap_delta_pp")
         mg_s = f"{mg:+.2f}pp" if mg is not None else "—"
@@ -2591,68 +2867,64 @@ def run_interleaved_pair(
     work_limit: int | None = None,
     verify_mps: Path | None = None,
     instance_override: str | None = None,
+    base_artifacts_dir: Path | None = None,
+    cand_artifacts_dir: Path | None = None,
+    artifact_name: str | None = None,
+    repeats: int = 1,
 ) -> tuple[bench.RunResult, bench.RunResult]:
     """Runs baseline and candidate back-to-back in alternating order (B,C on even; C,B on odd)
     to cancel monotonic thermal drift and transient host CPU contention."""
-    if pair_idx % 2 == 0:
-        b = run_solver_eval(
-            mps,
-            base_bin,
-            time_limit=time_limit,
-            seed=seed,
-            solu_map=solu_map,
-            disable=None,
-            deterministic=deterministic,
-            node_limit=node_limit,
-            lp_iteration_limit=lp_iteration_limit,
-            work_limit=work_limit,
-            verify_mps=verify_mps,
-            instance_override=instance_override,
+    n_rep = max(1, int(repeats))
+    b_runs: list[bench.RunResult] = []
+    c_runs: list[bench.RunResult] = []
+    base_stem = artifact_name or bench.artifact_stem(
+        instance_override or bench.instance_name(verify_mps or mps)
+    )
+    for rep_idx in range(n_rep):
+        rep_stem = (
+            bench.artifact_stem(base_stem, repeat_idx=rep_idx)
+            if n_rep > 1
+            else artifact_name
         )
-        c = run_solver_eval(
-            mps,
-            cand_bin,
-            time_limit=time_limit,
-            seed=seed,
-            solu_map=solu_map,
-            disable=disable,
-            deterministic=deterministic,
-            node_limit=node_limit,
-            lp_iteration_limit=lp_iteration_limit,
-            work_limit=work_limit,
-            verify_mps=verify_mps,
-            instance_override=instance_override,
-        )
-    else:
-        c = run_solver_eval(
-            mps,
-            cand_bin,
-            time_limit=time_limit,
-            seed=seed,
-            solu_map=solu_map,
-            disable=disable,
-            deterministic=deterministic,
-            node_limit=node_limit,
-            lp_iteration_limit=lp_iteration_limit,
-            work_limit=work_limit,
-            verify_mps=verify_mps,
-            instance_override=instance_override,
-        )
-        b = run_solver_eval(
-            mps,
-            base_bin,
-            time_limit=time_limit,
-            seed=seed,
-            solu_map=solu_map,
-            disable=None,
-            deterministic=deterministic,
-            node_limit=node_limit,
-            lp_iteration_limit=lp_iteration_limit,
-            work_limit=work_limit,
-            verify_mps=verify_mps,
-            instance_override=instance_override,
-        )
-    return b, c
+        base_kw: dict = {
+            "time_limit": time_limit,
+            "seed": seed,
+            "solu_map": solu_map,
+            "disable": None,
+            "deterministic": deterministic,
+            "node_limit": node_limit,
+            "lp_iteration_limit": lp_iteration_limit,
+            "work_limit": work_limit,
+            "verify_mps": verify_mps,
+            "instance_override": instance_override,
+        }
+        cand_kw: dict = {
+            "time_limit": time_limit,
+            "seed": seed,
+            "solu_map": solu_map,
+            "disable": disable,
+            "deterministic": deterministic,
+            "node_limit": node_limit,
+            "lp_iteration_limit": lp_iteration_limit,
+            "work_limit": work_limit,
+            "verify_mps": verify_mps,
+            "instance_override": instance_override,
+        }
+        if base_artifacts_dir is not None:
+            base_kw["artifacts_dir"] = base_artifacts_dir
+        if cand_artifacts_dir is not None:
+            cand_kw["artifacts_dir"] = cand_artifacts_dir
+        if rep_stem is not None:
+            base_kw["artifact_name"] = rep_stem
+            cand_kw["artifact_name"] = rep_stem
+
+        if (pair_idx + rep_idx) % 2 == 0:
+            b_runs.append(run_solver_eval(mps, base_bin, **base_kw))
+            c_runs.append(run_solver_eval(mps, cand_bin, **cand_kw))
+        else:
+            c_runs.append(run_solver_eval(mps, cand_bin, **cand_kw))
+            b_runs.append(run_solver_eval(mps, base_bin, **base_kw))
+    return _median_repeat_result(b_runs), _median_repeat_result(c_runs)
 
 
 def run_interleaved_permuted_pair(
@@ -2670,10 +2942,14 @@ def run_interleaved_permuted_pair(
     node_limit: int | None = None,
     lp_iteration_limit: int | None = None,
     work_limit: int | None = None,
+    base_artifacts_dir: Path | None = None,
+    cand_artifacts_dir: Path | None = None,
+    repeats: int = 1,
 ) -> tuple[bench.RunResult, bench.RunResult, str]:
     """Materializes one permuted MPS file and runs baseline/candidate interleaved on it."""
     orig_mps = orig_mps.resolve()
     inst = bench.instance_name(orig_mps)
+    stem = bench.artifact_stem(inst, order_id=order_id)
     with tempfile.TemporaryDirectory(prefix="gate_perm_pair_") as td:
         input_mps, _orig_sha, input_sha = mps_permute.materialize_permuted_mps(
             orig_mps, order_id, Path(td)
@@ -2693,6 +2969,10 @@ def run_interleaved_permuted_pair(
             work_limit=work_limit,
             verify_mps=orig_mps,
             instance_override=inst,
+            base_artifacts_dir=base_artifacts_dir,
+            cand_artifacts_dir=cand_artifacts_dir,
+            artifact_name=stem,
+            repeats=repeats,
         )
         return b, c, input_sha
 
@@ -2750,6 +3030,11 @@ def run_stage2(args: argparse.Namespace) -> int:
         return 2
     collapse_untouched = bool(getattr(args, "collapse_untouched", False)) or deterministic
     primary_metric = getattr(args, "primary_metric", "pdi")
+    repeats = int(getattr(args, "repeats", 1))
+    if repeats < 1:
+        print(f"error: --repeats must be >= 1 (got {repeats})", file=sys.stderr)
+        return 2
+    keep_raw = not bool(getattr(args, "no_raw_artifacts", False))
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = (
@@ -2757,6 +3042,8 @@ def run_stage2(args: argparse.Namespace) -> int:
         if args.out is not None
         else bench.BENCH_DIR / "results" / "latest" / f"stage2_{ts}.csv"
     )
+    cand_run_id = out_path.stem
+    cand_artifacts_dir = (out_path.parent / f"{cand_run_id}_artifacts") if keep_raw else None
     force_resume = bool(getattr(args, "force_resume", False))
     baseline_ref = baseline_bin if baseline_bin is not None else args.baseline_csv
     cand_meta = bench.build_run_metadata(
@@ -2764,6 +3051,10 @@ def run_stage2(args: argparse.Namespace) -> int:
         time_limit_s=args.time_limit,
         seed=args.seed,
         jobs=args.jobs,
+        threads=1,
+        run_id=cand_run_id,
+        raw_artifacts_dir=cand_artifacts_dir,
+        cpu_starved_runs=0,
         node_limit=node_limit,
         lp_iteration_limit=lp_iteration_limit,
         work_limit=work_limit,
@@ -2778,10 +3069,12 @@ def run_stage2(args: argparse.Namespace) -> int:
             "batches": list(batch_sizes),
             "primary_metric": primary_metric,
             "collapse_untouched": collapse_untouched,
+            "repeats": repeats,
         },
     )
     base_meta: dict | None = None
     base_out: Path | None = None
+    base_artifacts_dir: Path | None = None
     base_results: list[bench.RunResult] = []
     base_perm_rows: list[tuple[int, str, bench.RunResult]] = []
     base_map: dict[tuple[str, int], bench.RunResult] = {}
@@ -2791,11 +3084,17 @@ def run_stage2(args: argparse.Namespace) -> int:
             if getattr(args, "baseline_out", None) is not None
             else out_path.with_name(f"{out_path.stem}_base{out_path.suffix}")
         )
+        base_run_id = base_out.stem
+        base_artifacts_dir = (base_out.parent / f"{base_run_id}_artifacts") if keep_raw else None
         base_meta = bench.build_run_metadata(
             solver_bin=baseline_bin,
             time_limit_s=args.time_limit,
             seed=args.seed,
             jobs=args.jobs,
+            threads=1,
+            run_id=base_run_id,
+            raw_artifacts_dir=base_artifacts_dir,
+            cpu_starved_runs=0,
             node_limit=node_limit,
             lp_iteration_limit=lp_iteration_limit,
             work_limit=work_limit,
@@ -2808,6 +3107,7 @@ def run_stage2(args: argparse.Namespace) -> int:
                 "panel": panel,
                 "orders": orders,
                 "batches": list(batch_sizes),
+                "repeats": repeats,
             },
         )
         if base_out.exists() and base_out.stat().st_size > 0:
@@ -2927,6 +3227,9 @@ def run_stage2(args: argparse.Namespace) -> int:
                                 node_limit=node_limit,
                                 lp_iteration_limit=lp_iteration_limit,
                                 work_limit=work_limit,
+                                base_artifacts_dir=base_artifacts_dir,
+                                cand_artifacts_dir=cand_artifacts_dir,
+                                repeats=repeats,
                             ): oid
                             for p_idx, (_n, oid, mps) in enumerate(task_list)
                         }
@@ -2955,6 +3258,9 @@ def run_stage2(args: argparse.Namespace) -> int:
                                 node_limit=node_limit,
                                 lp_iteration_limit=lp_iteration_limit,
                                 work_limit=work_limit,
+                                base_artifacts_dir=base_artifacts_dir,
+                                cand_artifacts_dir=cand_artifacts_dir,
+                                repeats=repeats,
                             )
                             for p_idx, (_n, _oid, mps) in enumerate(task_list)
                         ]
@@ -2982,6 +3288,8 @@ def run_stage2(args: argparse.Namespace) -> int:
                                 node_limit=node_limit,
                                 lp_iteration_limit=lp_iteration_limit,
                                 work_limit=work_limit,
+                                artifacts_dir=cand_artifacts_dir,
+                                repeats=repeats,
                             ): oid
                             for _n, oid, mps in task_list
                         }
@@ -2994,9 +3302,10 @@ def run_stage2(args: argparse.Namespace) -> int:
                     else:
                         futs = [
                             pool.submit(
-                                run_solver_eval,
+                                _run_repeated_solver_eval,
                                 mps,
                                 solver_bin,
+                                repeats=repeats,
                                 time_limit=args.time_limit,
                                 seed=args.seed,
                                 solu_map=solu_map,
@@ -3005,6 +3314,7 @@ def run_stage2(args: argparse.Namespace) -> int:
                                 node_limit=node_limit,
                                 lp_iteration_limit=lp_iteration_limit,
                                 work_limit=work_limit,
+                                artifacts_dir=cand_artifacts_dir,
                             )
                             for _n, _oid, mps in task_list
                         ]
@@ -3062,6 +3372,13 @@ def run_stage2(args: argparse.Namespace) -> int:
         if rep["verdict"] in ("EARLY_REJECT", "ACCEPT", "REJECT_NEUTRAL"):
             break
 
+    cand_starved = sum(1 for r in cand_map.values() if r.cpu_starved)
+    cand_meta["cpu_starved_runs"] = cand_starved
+    bench.write_run_metadata_atomic(out_path, cand_meta)
+    if base_out is not None and base_meta is not None:
+        base_meta["cpu_starved_runs"] = sum(1 for r in base_map.values() if r.cpu_starved)
+        bench.write_run_metadata_atomic(base_out, base_meta)
+
     print_stage2_batch_table(batch_reports)
     print(f"\nStage 2 FINAL VERDICT: **{final_verdict}** ({'; '.join(final_reasons)})")
     print(f"Saved -> {out_path}")
@@ -3090,10 +3407,14 @@ def run_stage2(args: argparse.Namespace) -> int:
             "panel": panel,
             "batches": list(batch_sizes),
             "deterministic": deterministic,
+            "repeats": repeats,
         },
         jobs=args.jobs,
         disable=args.disable,
         out_path=out_path,
+        run_id=cand_run_id,
+        raw_artifacts_dir=cand_artifacts_dir,
+        cpu_starved_runs=cand_starved,
         extra={
             "decision_batch": last_rep.get("batch_size"),
             "primary_metric": primary_metric,
@@ -3105,6 +3426,10 @@ def run_stage2(args: argparse.Namespace) -> int:
             "n_changed": last_rep.get("n_changed"),
             "divergence_counts": last_rep.get("divergence_counts"),
             "sgm_ratio_changed": last_rep.get("sgm_ratio_changed"),
+            "untouched_cpu_ratio": last_rep.get("untouched_cpu_ratio"),
+            "ci_untouched_cpu_ratio": last_rep.get("ci_untouched_cpu_ratio"),
+            "top_regressed_components": last_rep.get("top_regressed_components"),
+            "top_improved_components": last_rep.get("top_improved_components"),
             "unsolved_bounds": last_rep.get("unsolved_bounds"),
             "per_order": last_rep.get("per_order"),
             "reasons": final_reasons,
@@ -3342,18 +3667,45 @@ def run_anchor(args: argparse.Namespace) -> int:
         print(f"error: solver binary not found at {solver_bin}", file=sys.stderr)
         return 2
 
+    anchor_base_rows: list[tuple[int, bench.RunResult]] | None = None
+    if args.baseline_csv is not None:
+        if use_permuted:
+            base_perm_rows, _ = load_anchor_permuted_csv(args.baseline_csv)
+            order_set = set(orders)
+            found_orders = {o_v for _s_v, o_v, _h_v, _r_v in base_perm_rows}
+            missing_orders = [oid for oid in orders if oid not in found_orders]
+            if missing_orders:
+                print(
+                    f"error: anchor baseline CSV {args.baseline_csv} is missing requested orders "
+                    f"{missing_orders} (found {sorted(found_orders)})",
+                    file=sys.stderr,
+                )
+                return 2
+            anchor_base_rows = [
+                (s_v, r_v) for s_v, o_v, _h_v, r_v in base_perm_rows if o_v in order_set
+            ]
+        else:
+            anchor_base_rows, _ = load_anchor_csv(args.baseline_csv)
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = (
         args.out
         if args.out is not None
         else bench.BENCH_DIR / "results" / "latest" / f"anchor60_{ts}.csv"
     )
+    keep_raw = not bool(getattr(args, "no_raw_artifacts", False))
+    anc_run_id = out_path.stem
+    anc_artifacts_dir = (out_path.parent / f"{anc_run_id}_artifacts") if keep_raw else None
     force_resume = bool(getattr(args, "force_resume", False))
     anc_meta = bench.build_run_metadata(
         solver_bin=solver_bin,
         time_limit_s=args.time_limit,
         seed=seeds,
         jobs=args.jobs,
+        threads=1,
+        run_id=anc_run_id,
+        raw_artifacts_dir=anc_artifacts_dir,
+        cpu_starved_runs=0,
         node_limit=None,
         lp_iteration_limit=None,
         disable=args.disable,
@@ -3428,6 +3780,10 @@ def run_anchor(args: argparse.Namespace) -> int:
                         seed=s,
                         solu_map=solu_map,
                         disable=args.disable,
+                        artifacts_dir=anc_artifacts_dir,
+                        artifact_name=bench.artifact_stem(
+                            bench.instance_name(mps), order_id=oid, seed_tag=s
+                        ),
                     ): (s, oid)
                     for s, oid, mps in tasks
                 }
@@ -3448,6 +3804,8 @@ def run_anchor(args: argparse.Namespace) -> int:
                         seed=s,
                         solu_map=solu_map,
                         disable=args.disable,
+                        artifacts_dir=anc_artifacts_dir,
+                        artifact_name=bench.artifact_stem(bench.instance_name(mps), seed_tag=s),
                     ): s
                     for s, _oid, mps in tasks
                 }
@@ -3485,23 +3843,8 @@ def run_anchor(args: argparse.Namespace) -> int:
         f"{nf['mean_pdi']['mean']:.4f} ± {nf['mean_pdi']['std']:.4f} |"
     )
 
-    if args.baseline_csv is not None:
-        if use_permuted:
-            base_perm_rows, _ = load_anchor_permuted_csv(args.baseline_csv)
-            order_set = set(orders)
-            found_orders = {o_v for _s_v, o_v, _h_v, _r_v in base_perm_rows}
-            missing_orders = [oid for oid in orders if oid not in found_orders]
-            if missing_orders:
-                print(
-                    f"error: anchor baseline CSV {args.baseline_csv} is missing requested orders "
-                    f"{missing_orders} (found {sorted(found_orders)})",
-                    file=sys.stderr,
-                )
-                return 2
-            base_rows = [(s_v, r_v) for s_v, o_v, _h_v, r_v in base_perm_rows if o_v in order_set]
-        else:
-            base_rows, _ = load_anchor_csv(args.baseline_csv)
-        base_summary = summarize_anchor_seeds(base_rows, seeds, args.time_limit)
+    if anchor_base_rows is not None:
+        base_summary = summarize_anchor_seeds(anchor_base_rows, seeds, args.time_limit)
         bnf = base_summary["noise_floor"]
         print("\n### Anchor-60 Paired 3-Seed Delta (Candidate - Baseline)")
         print(
@@ -3520,6 +3863,10 @@ def run_anchor(args: argparse.Namespace) -> int:
             f"- Mean PDI : {bnf['mean_pdi']['mean']:.4f} -> {nf['mean_pdi']['mean']:.4f} "
             f"({nf['mean_pdi']['mean'] - bnf['mean_pdi']['mean']:+.4f}, noise_std={bnf['mean_pdi']['std']:.4f})"
         )
+
+    anc_starved = sum(1 for _s, r in all_rows if r.cpu_starved)
+    anc_meta["cpu_starved_runs"] = anc_starved
+    bench.write_run_metadata_atomic(out_path, anc_meta)
 
     total_fails = sum(x["failures"] for x in summary["per_seed"])
     verdict = "FAIL" if total_fails > 0 else "PASS"
@@ -3545,6 +3892,9 @@ def run_anchor(args: argparse.Namespace) -> int:
         jobs=args.jobs,
         disable=args.disable,
         out_path=out_path,
+        run_id=anc_run_id,
+        raw_artifacts_dir=anc_artifacts_dir,
+        cpu_starved_runs=anc_starved,
         extra={
             "failures": total_fails,
             "mean_solved": round(nf["solved"]["mean"], 3),
@@ -3619,6 +3969,11 @@ def _add_common_runner_args(
         parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--jobs", type=int, default=default_jobs)
     parser.add_argument("--order-json", type=Path, default=STRATIFIED_ORDER_PATH)
+    parser.add_argument(
+        "--no-raw-artifacts",
+        action="store_true",
+        help="Do not retain per-solve raw JSON/trace artifacts alongside the output CSV.",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3663,7 +4018,13 @@ def main(argv: list[str] | None = None) -> int:
         "--primary-metric",
         choices=list(PRIMARY_METRICS),
         default="pdi",
-        help="Single primary metric gated for ACCEPT (pdi, sgm_time, or gap).",
+        help="Single primary metric gated for ACCEPT (pdi, sgm_time, gap, or cpu_time).",
+    )
+    p_s2.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of repeated runs per arm (takes median cpu_time_s when > 1).",
     )
     p_s2.add_argument(
         "--deterministic",

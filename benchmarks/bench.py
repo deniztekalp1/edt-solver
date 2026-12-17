@@ -13,18 +13,23 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import functools
 import gzip
 import hashlib
 import json
 import math
 import os
+import platform
 import random
 import re
 import secrets
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -116,6 +121,14 @@ class RunResult:
     lp_refactorizations: int | None = None
     strong_branch_time_s: float | None = None
     work_units: int | None = None
+    cpu_time_s: float | None = None
+    peak_rss_mb: float | None = None
+    exit_code: int | None = None
+    signal_name: str | None = None
+    cpu_starved: bool = False
+    sense: str | None = None
+    raw_json_path: str | None = None
+    raw_trace_path: str | None = None
 
 
 CSV_FIELDNAMES: list[str] = [
@@ -153,6 +166,14 @@ CSV_FIELDNAMES: list[str] = [
     "lp_refactorizations",
     "strong_branch_time_s",
     "work_units",
+    "cpu_time_s",
+    "peak_rss_mb",
+    "exit_code",
+    "signal_name",
+    "cpu_starved",
+    "sense",
+    "raw_json_path",
+    "raw_trace_path",
 ]
 
 
@@ -470,72 +491,443 @@ def write_miplib_sol(dest: Path, obj: float | None, values: dict[str, float]) ->
     dest.write_text("\n".join(lines) + "\n")
 
 
-def run_rust_solver(
-    mps: Path,
-    time_limit: float,
-    seed: int,
-    workdir: Path,
+@dataclass
+class MeasuredProcessResult:
+    returncode: int | None
+    stdout: str
+    stderr: str
+    wall_time_s: float
+    cpu_time_s: float | None
+    peak_rss_mb: float | None
+    timed_out: bool
+    signal_name: str | None
+
+
+def decode_signal_name(returncode: int | None) -> str | None:
+    if returncode is None or returncode >= 0:
+        return None
+    signum = -returncode
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"SIG{signum}"
+
+
+def is_cpu_starved(wall_time_s: float, cpu_time_s: float | None, threads: int = 1) -> bool:
+    return (
+        threads == 1
+        and wall_time_s >= 1.0
+        and cpu_time_s is not None
+        and math.isfinite(cpu_time_s)
+        and cpu_time_s < 0.70 * wall_time_s
+    )
+
+
+def _ru_maxrss_to_mb(ru_maxrss: int | float) -> float | None:
+    if ru_maxrss <= 0:
+        return None
+    if sys.platform == "darwin":
+        return float(ru_maxrss) / (1024.0 * 1024.0)
+    return float(ru_maxrss) / 1024.0
+
+
+def run_subprocess_measured(
+    cmd: list[str],
     *,
-    solver_bin: Path | None = None,
-) -> tuple[dict, Path | None]:
-    bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
-    if not bin_path.exists():
-        raise RuntimeError(f"Rust solver binary missing at {bin_path}; run `cargo build --release`")
-    sol_path = workdir / "solver.sol"
-    json_path = workdir / "solver.json"
-    cmd = [
-        str(bin_path),
-        "solve",
-        str(mps),
-        "--time-limit",
-        str(time_limit),
-        "--threads",
-        "1",
-        "--seed",
-        str(seed),
-        "--sol-out",
-        str(sol_path),
-        "--json-out",
-        str(json_path),
-        "--quiet",
-    ]
+    cwd: Path | None = None,
+    timeout_s: float,
+    grace_s: float = 2.0,
+    env: dict[str, str] | None = None,
+) -> MeasuredProcessResult:
+    """Runs a subprocess with `os.wait4` resource accounting and SIGTERM -> SIGKILL watchdog."""
     t0 = time.perf_counter()
-    watchdog = max(time_limit + 30.0, 35.0)
+    with tempfile.TemporaryFile() as stdout_f, tempfile.TemporaryFile() as stderr_f:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdout=stdout_f,
+            stderr=stderr_f,
+            env=env,
+        )
+        lock = threading.Lock()
+        done = False
+        timed_out = False
+        kill_timer: threading.Timer | None = None
+
+        def _on_kill() -> None:
+            with lock:
+                if done:
+                    return
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        def _on_term() -> None:
+            nonlocal timed_out, kill_timer
+            with lock:
+                if done:
+                    return
+                timed_out = True
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                kill_timer = threading.Timer(max(0.05, float(grace_s)), _on_kill)
+                kill_timer.daemon = True
+                kill_timer.start()
+
+        term_timer = threading.Timer(max(0.001, float(timeout_s)), _on_term)
+        term_timer.daemon = True
+        term_timer.start()
+
+        rusage = None
+        rc: int | None = None
+        try:
+            while True:
+                try:
+                    _, wait_status, rusage = os.wait4(proc.pid, 0)
+                    break
+                except InterruptedError:
+                    continue
+            rc = os.waitstatus_to_exitcode(wait_status)
+            proc.returncode = rc
+        finally:
+            with lock:
+                done = True
+                was_timed_out = timed_out
+                kt = kill_timer
+            term_timer.cancel()
+            if kt is not None:
+                kt.cancel()
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+        elapsed = time.perf_counter() - t0
+        stdout_f.seek(0)
+        stderr_f.seek(0)
+        stdout_text = stdout_f.read().decode("utf-8", errors="replace")
+        stderr_text = stderr_f.read().decode("utf-8", errors="replace")
+
+    cpu_time_s: float | None = None
+    peak_rss_mb: float | None = None
+    if rusage is not None:
+        cpu_time_s = float(rusage.ru_utime) + float(rusage.ru_stime)
+        peak_rss_mb = _ru_maxrss_to_mb(rusage.ru_maxrss)
+
+    return MeasuredProcessResult(
+        returncode=rc,
+        stdout=stdout_text,
+        stderr=stderr_text,
+        wall_time_s=elapsed,
+        cpu_time_s=cpu_time_s,
+        peak_rss_mb=peak_rss_mb,
+        timed_out=was_timed_out,
+        signal_name=decode_signal_name(rc),
+    )
+
+
+def _berthold_normalized_gap(primal: float | None, dual: float | None) -> float:
+    if primal is None or dual is None:
+        return 1.0
+    if not (math.isfinite(primal) and math.isfinite(dual)):
+        return 1.0
+    denom = max(abs(primal), abs(dual))
+    if denom <= 1e-10:
+        return 0.0 if abs(primal - dual) <= 1e-10 else 1.0
+    return min(1.0, max(0.0, abs(primal - dual) / denom))
+
+
+def recover_from_trace_jsonl(
+    trace_path: Path,
+    *,
+    end_time_s: float | None = None,
+) -> dict | None:
+    """Recovers last known bounds, work counters, and partial Berthold PDI from streamed trace JSONL."""
+    if not trace_path.exists():
+        return None
+    try:
+        raw_lines = trace_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+    cur_t = 0.0
+    cur_p: float | None = None
+    cur_d: float | None = None
+    integral = 0.0
+    nodes: int | None = None
+    lp_iters: int | None = None
+    work_units: int | None = None
+    status: str | None = None
+    events_parsed = 0
+
+    def _fin(val: object) -> float | None:
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fv = float(val)
+            if math.isfinite(fv):
+                return fv
+        return None
+
+    def _iint(val: object) -> int | None:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        return None
+
+    for line in raw_lines:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        events_parsed += 1
+        ev = str(obj.get("event") or "").strip().lower().replace("_", "")
+        t = _fin(obj.get("elapsed_s"))
+
+        n_val = _iint(obj.get("nodes"))
+        if n_val is not None:
+            nodes = n_val
+        li_val = _iint(obj.get("lp_iters"))
+        if li_val is not None:
+            lp_iters = li_val
+        wu_val = _iint(obj.get("work_units"))
+        if wu_val is not None:
+            work_units = wu_val
+
+        if ev == "start":
+            continue
+        if ev in ("rootbound", "dualbound"):
+            if t is not None:
+                dt = max(0.0, t - cur_t)
+                integral += _berthold_normalized_gap(cur_p, cur_d) * dt
+                cur_t = max(cur_t, t)
+            d = _fin(obj.get("dual_bound"))
+            if d is not None:
+                cur_d = d
+        elif ev == "incumbent":
+            if t is not None:
+                dt = max(0.0, t - cur_t)
+                integral += _berthold_normalized_gap(cur_p, cur_d) * dt
+                cur_t = max(cur_t, t)
+            p = _fin(obj.get("primal_bound"))
+            if p is not None:
+                cur_p = p
+        elif ev == "heartbeat":
+            if t is not None:
+                dt = max(0.0, t - cur_t)
+                integral += _berthold_normalized_gap(cur_p, cur_d) * dt
+                cur_t = max(cur_t, t)
+            p = _fin(obj.get("primal_bound"))
+            if p is not None:
+                cur_p = p
+            d = _fin(obj.get("dual_bound"))
+            if d is not None:
+                cur_d = d
+        elif ev == "finish":
+            st = obj.get("status")
+            if isinstance(st, str) and st:
+                status = st
+            if t is not None:
+                dt = max(0.0, t - cur_t)
+                gap = (
+                    0.0
+                    if (status == "INFEASIBLE" and cur_p is None and cur_d is None)
+                    else _berthold_normalized_gap(cur_p, cur_d)
+                )
+                integral += gap * dt
+                cur_t = max(cur_t, t)
+            p = _fin(obj.get("primal_bound"))
+            if p is not None:
+                cur_p = p
+            d = _fin(obj.get("dual_bound"))
+            if d is not None:
+                cur_d = d
+
+    if events_parsed == 0:
+        return None
+    if end_time_s is not None and math.isfinite(end_time_s) and end_time_s > cur_t and status is None:
+        integral += _berthold_normalized_gap(cur_p, cur_d) * (end_time_s - cur_t)
+        cur_t = end_time_s
+
+    return {
+        "status": status,
+        "primal_bound": cur_p,
+        "dual_bound": cur_d,
+        "nodes": nodes,
+        "lp_iters": lp_iters,
+        "work_units": work_units,
+        "primal_dual_integral": integral,
+        "elapsed_s": cur_t,
+        "events_parsed": events_parsed,
+    }
+
+
+def normalize_obj_sense(raw: str | None) -> str:
+    if not raw:
+        return "min"
+    tok = str(raw).strip().lower()
+    if tok in ("max", "maximize", "maximise"):
+        return "max"
+    return "min"
+
+
+def parse_mps_obj_sense(mps_path: Path) -> str:
+    """Scans an `.mps` or `.mps.gz` header until `ROWS`/`COLUMNS` and returns `'min'` or `'max'`."""
+    if not mps_path.exists():
+        return "min"
+    opener = gzip.open if mps_path.suffix == ".gz" else open
+    in_objsense = False
+    try:
+        with opener(mps_path, "rt", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line or line[0] == "*":
+                    continue
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if not line[0].isspace():
+                    parts = stripped.split()
+                    head = parts[0].upper()
+                    if head in ("ROWS", "COLUMNS", "ENDATA"):
+                        break
+                    if head == "OBJSENSE":
+                        if len(parts) >= 2:
+                            return normalize_obj_sense(parts[1])
+                        in_objsense = True
+                    else:
+                        in_objsense = False
+                elif in_objsense:
+                    return normalize_obj_sense(stripped.split()[0])
+    except OSError:
+        return "min"
+    return "min"
+
+
+_SOLVER_HELP_FLAGS_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_SOLVER_HELP_LOCK = threading.Lock()
+
+
+def solver_supports_flag(solver_bin: Path, flag: str) -> bool:
+    """Checks and caches whether `<solver_bin> solve --help` advertises `flag`."""
+    try:
+        resolved = solver_bin.resolve()
+        st = resolved.stat()
+        cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return False
+    with _SOLVER_HELP_LOCK:
+        cached = _SOLVER_HELP_FLAGS_CACHE.get(cache_key)
+    if cached is not None:
+        return flag in cached
+    flags: set[str] = set()
     try:
         proc = subprocess.run(
-            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
+            [str(resolved), "solve", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         )
-    except subprocess.TimeoutExpired:
-        elapsed = time.perf_counter() - t0
-        return (
-            {
-                "status": "TIMEOUT",
-                "primal": None,
-                "dual": None,
-                "nodes": None,
-                "wall_time_s": elapsed,
-                "internal_time_s": None,
-                "error": f"process watchdog timeout after {watchdog:.1f}s",
-            },
-            None,
-        )
-    elapsed = time.perf_counter() - t0
-    if not json_path.exists():
-        return (
-            {
-                "status": "ERROR",
-                "primal": None,
-                "dual": None,
-                "nodes": None,
-                "wall_time_s": elapsed,
-                "internal_time_s": None,
-                "error": f"exit={proc.returncode} stderr={proc.stderr.strip()}",
-            },
-            None,
-        )
-    data = json.loads(json_path.read_text())
-    phases = data.get("phases") or {}
-    tel = data.get("telemetry") or {}
+        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        for m in re.finditer(r"(--[a-zA-Z0-9][a-zA-Z0-9-]*)", text):
+            flags.add(m.group(1))
+    except Exception:
+        pass
+    frozen = frozenset(flags)
+    with _SOLVER_HELP_LOCK:
+        _SOLVER_HELP_FLAGS_CACHE[cache_key] = frozen
+    return flag in frozen
+
+
+def artifact_stem(
+    instance: str,
+    *,
+    order_id: int | None = None,
+    seed_tag: int | None = None,
+    repeat_idx: int | None = None,
+) -> str:
+    parts = [instance]
+    if order_id is not None:
+        parts.append(f"order{order_id}")
+    if seed_tag is not None:
+        parts.append(f"seed{seed_tag}")
+    if repeat_idx is not None:
+        parts.append(f"rep{repeat_idx}")
+    return ".".join(parts)
+
+
+def persist_raw_artifacts(
+    artifacts_dir: Path | None,
+    solver_name: str,
+    stem: str,
+    *,
+    json_path: Path | None = None,
+    trace_path: Path | None = None,
+    sol_path: Path | None = None,
+    keep_sol: bool = False,
+) -> tuple[str | None, str | None]:
+    if artifacts_dir is None:
+        return None, None
+    dest_dir = artifacts_dir / solver_name
+    raw_json_str: str | None = None
+    raw_trace_str: str | None = None
+    if json_path is not None and json_path.exists():
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_json = dest_dir / f"{stem}.json"
+        shutil.copy2(json_path, dest_json)
+        raw_json_str = _display_path(dest_json)
+    if trace_path is not None and trace_path.exists():
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_trace = dest_dir / f"{stem}.trace.jsonl"
+        shutil.copy2(trace_path, dest_trace)
+        raw_trace_str = _display_path(dest_trace)
+    if keep_sol and sol_path is not None and sol_path.exists():
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(sol_path, dest_dir / f"{stem}.sol")
+    return raw_json_str, raw_trace_str
+
+
+def parse_rust_solver_output(
+    proc: MeasuredProcessResult,
+    json_path: Path,
+    trace_path: Path,
+    *,
+    watchdog_s: float,
+    threads: int = 1,
+    mps_sense: str = "min",
+) -> dict:
+    """Parses `edt-solver` outputs with strict exit-code/signal checks and trace JSONL fallback."""
+    data: dict | None = None
+    json_err: str | None = None
+    if json_path.exists():
+        try:
+            raw_text = json_path.read_text(encoding="utf-8")
+            if not raw_text.strip():
+                json_err = "empty solver.json"
+            else:
+                parsed_obj = json.loads(raw_text)
+                if isinstance(parsed_obj, dict):
+                    data = parsed_obj
+                else:
+                    json_err = f"invalid solver.json root type: {type(parsed_obj).__name__}"
+        except (OSError, json.JSONDecodeError) as exc:
+            json_err = f"corrupt solver.json: {exc}"
+
+    trace_rec = (
+        recover_from_trace_jsonl(trace_path, end_time_s=proc.wall_time_s)
+        if data is None
+        else None
+    )
+
+    phases = (data.get("phases") or {}) if data else {}
+    tel = (data.get("telemetry") or {}) if data else {}
     mat = tel.get("matrix") or {}
     lp_tel = tel.get("lp") or {}
     search_tel = tel.get("search") or {}
@@ -546,43 +938,209 @@ def run_rust_solver(
                 return src.get(key)
         return None
 
-    return (
-        {
-            "status": data.get("status", "UNKNOWN"),
-            "primal": data.get("primal_bound"),
-            "dual": data.get("dual_bound"),
-            "nodes": data.get("nodes"),
-            "wall_time_s": elapsed,
-            "internal_time_s": float(data["wall_time_s"]) if data.get("wall_time_s") is not None else None,
-            "lp_iters": data.get("lp_iters"),
-            "cuts_applied": data.get("cuts_applied"),
-            "parse_s": phases.get("parse_s"),
-            "presolve_s": phases.get("presolve_s"),
-            "root_lp_s": phases.get("root_lp_s"),
-            "cuts_s": phases.get("cuts_s"),
-            "heuristics_s": phases.get("heuristics_s"),
-            "search_s": phases.get("search_s"),
-            "primal_dual_integral": data.get("primal_dual_integral"),
-            "root_lp_bound": _opt((tel, "root_lp_bound"), (search_tel, "root_bound_before_cuts"), (data, "root_lp_bound")),
-            "orig_rows": _opt((mat, "orig_rows"), (tel, "orig_rows"), (data, "orig_rows")),
-            "orig_cols": _opt((mat, "orig_cols"), (tel, "orig_cols"), (data, "orig_cols")),
-            "orig_nnz": _opt((mat, "orig_nnz"), (tel, "orig_nnz"), (data, "orig_nnz")),
-            "presolved_rows": _opt((mat, "presolved_rows"), (tel, "presolved_rows"), (data, "presolved_rows")),
-            "presolved_cols": _opt((mat, "presolved_cols"), (tel, "presolved_cols"), (data, "presolved_cols")),
-            "presolved_nnz": _opt((mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")),
-            "root_bound_after_cuts": _opt((search_tel, "root_bound_after_cuts"), (tel, "root_bound_after_cuts"), (data, "root_bound_after_cuts")),
-            "time_to_first_feasible_s": _opt((search_tel, "time_to_first_feasible_s"), (tel, "time_to_first_feasible_s"), (data, "time_to_first_feasible_s")),
-            "lp_refactorizations": _opt((lp_tel, "refactorizations"), (tel, "lp_refactorizations"), (data, "lp_refactorizations")),
-            "strong_branch_time_s": _opt(
-                (search_tel, "strong_branch_time_s"),
-                (tel, "strong_branch_time_s"),
-                (phases, "strong_branch_time_s"),
-                (data, "strong_branch_time_s"),
-            ),
-            "error": None,
-        },
-        sol_path if sol_path.exists() else None,
+    sense = normalize_obj_sense((data.get("sense") if data else None) or mps_sense)
+    cpu_starved = is_cpu_starved(proc.wall_time_s, proc.cpu_time_s, threads=threads)
+    stderr_snip = proc.stderr.strip()[:300]
+    normal_exit = proc.returncode in (0, 2, 3)
+
+    if proc.timed_out:
+        detail = (
+            f" ({proc.signal_name})"
+            if proc.signal_name
+            else (f" (graceful {data.get('status')})" if data and data.get("status") else "")
+        )
+        error: str | None = f"process watchdog timeout after {watchdog_s:.1f}s{detail}"
+        status = "TIMEOUT"
+    elif proc.returncode is not None and proc.returncode < 0:
+        sig_label = proc.signal_name or f"SIG{-proc.returncode}"
+        parts = [f"killed by {sig_label} (exit={proc.returncode})"]
+        if json_err:
+            parts.append(json_err)
+        if stderr_snip:
+            parts.append(f"stderr={stderr_snip}")
+        error = "; ".join(parts)
+        status = "KILLED"
+    elif not normal_exit:
+        parts = [f"exit={proc.returncode}"]
+        if json_err:
+            parts.append(json_err)
+        if stderr_snip:
+            parts.append(f"stderr={stderr_snip}")
+        error = " ".join(parts)
+        status = "ERROR"
+    elif data is None:
+        parts = [json_err or "missing solver.json", f"exit={proc.returncode}"]
+        if stderr_snip:
+            parts.append(f"stderr={stderr_snip}")
+        error = "; ".join(parts)
+        status = "ERROR"
+    else:
+        status = str(data.get("status", "UNKNOWN"))
+        error = None
+
+    if data is not None:
+        primal = data.get("primal_bound")
+        dual = data.get("dual_bound")
+        nodes = data.get("nodes")
+        lp_iters = data.get("lp_iters")
+        work_units = data.get("work_units")
+        pdi = data.get("primal_dual_integral")
+        internal_time_s = (
+            float(data["wall_time_s"]) if data.get("wall_time_s") is not None else None
+        )
+        cuts_applied = data.get("cuts_applied")
+    elif trace_rec is not None:
+        primal = trace_rec["primal_bound"]
+        dual = trace_rec["dual_bound"]
+        nodes = trace_rec["nodes"]
+        lp_iters = trace_rec["lp_iters"]
+        work_units = trace_rec["work_units"]
+        pdi = trace_rec["primal_dual_integral"]
+        internal_time_s = trace_rec["elapsed_s"]
+        cuts_applied = None
+    else:
+        primal = None
+        dual = None
+        nodes = None
+        lp_iters = None
+        work_units = None
+        pdi = None
+        internal_time_s = None
+        cuts_applied = None
+
+    return {
+        "status": status,
+        "primal": primal,
+        "dual": dual,
+        "nodes": nodes,
+        "wall_time_s": proc.wall_time_s,
+        "internal_time_s": internal_time_s,
+        "lp_iters": lp_iters,
+        "cuts_applied": cuts_applied,
+        "parse_s": phases.get("parse_s"),
+        "presolve_s": phases.get("presolve_s"),
+        "root_lp_s": phases.get("root_lp_s"),
+        "cuts_s": phases.get("cuts_s"),
+        "heuristics_s": phases.get("heuristics_s"),
+        "search_s": phases.get("search_s"),
+        "primal_dual_integral": pdi,
+        "root_lp_bound": _opt(
+            (tel, "root_lp_bound"), (search_tel, "root_bound_before_cuts"), (data or {}, "root_lp_bound")
+        ),
+        "orig_rows": _opt((mat, "orig_rows"), (tel, "orig_rows"), (data or {}, "orig_rows")),
+        "orig_cols": _opt((mat, "orig_cols"), (tel, "orig_cols"), (data or {}, "orig_cols")),
+        "orig_nnz": _opt((mat, "orig_nnz"), (tel, "orig_nnz"), (data or {}, "orig_nnz")),
+        "presolved_rows": _opt(
+            (mat, "presolved_rows"), (tel, "presolved_rows"), (data or {}, "presolved_rows")
+        ),
+        "presolved_cols": _opt(
+            (mat, "presolved_cols"), (tel, "presolved_cols"), (data or {}, "presolved_cols")
+        ),
+        "presolved_nnz": _opt(
+            (mat, "presolved_nnz"), (tel, "presolved_nnz"), (data or {}, "presolved_nnz")
+        ),
+        "root_bound_after_cuts": _opt(
+            (search_tel, "root_bound_after_cuts"),
+            (tel, "root_bound_after_cuts"),
+            (data or {}, "root_bound_after_cuts"),
+        ),
+        "time_to_first_feasible_s": _opt(
+            (search_tel, "time_to_first_feasible_s"),
+            (tel, "time_to_first_feasible_s"),
+            (data or {}, "time_to_first_feasible_s"),
+        ),
+        "lp_refactorizations": _opt(
+            (lp_tel, "refactorizations"),
+            (tel, "lp_refactorizations"),
+            (data or {}, "lp_refactorizations"),
+        ),
+        "strong_branch_time_s": _opt(
+            (search_tel, "strong_branch_time_s"),
+            (tel, "strong_branch_time_s"),
+            (phases, "strong_branch_time_s"),
+            (data or {}, "strong_branch_time_s"),
+        ),
+        "work_units": work_units,
+        "cpu_time_s": proc.cpu_time_s,
+        "peak_rss_mb": proc.peak_rss_mb,
+        "exit_code": proc.returncode,
+        "signal_name": proc.signal_name,
+        "cpu_starved": cpu_starved,
+        "sense": sense,
+        "error": error,
+    }
+
+
+def run_rust_solver(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    workdir: Path,
+    *,
+    solver_bin: Path | None = None,
+    disable: str | None = None,
+    deterministic: bool = False,
+    node_limit: int | None = None,
+    lp_iteration_limit: int | None = None,
+    work_limit: int | None = None,
+    watchdog_s: float | None = None,
+    heartbeat_s: float | None = 1.0,
+    threads: int = 1,
+) -> tuple[dict, Path | None]:
+    bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
+    if not bin_path.exists():
+        raise RuntimeError(f"Rust solver binary missing at {bin_path}; run `cargo build --release`")
+    sol_path = workdir / "solver.sol"
+    json_path = workdir / "solver.json"
+    trace_path = workdir / "solver.trace.jsonl"
+    cmd = [
+        str(bin_path),
+        "solve",
+        str(mps),
+        "--time-limit",
+        str(time_limit),
+        "--threads",
+        str(threads),
+        "--seed",
+        str(seed),
+        "--sol-out",
+        str(sol_path),
+        "--json-out",
+        str(json_path),
+        "--trace-jsonl",
+        str(trace_path),
+        "--quiet",
+    ]
+    if heartbeat_s is not None and solver_supports_flag(bin_path, "--heartbeat-s"):
+        cmd.extend(["--heartbeat-s", str(heartbeat_s)])
+    if disable:
+        cmd.extend(["--disable", disable])
+    if deterministic:
+        cmd.append("--deterministic")
+    if node_limit is not None:
+        cmd.extend(["--node-limit", str(node_limit)])
+    if lp_iteration_limit is not None:
+        cmd.extend(["--lp-iteration-limit", str(lp_iteration_limit)])
+    if work_limit is not None:
+        cmd.extend(["--work-limit", str(work_limit)])
+
+    if watchdog_s is not None:
+        watchdog = watchdog_s
+    elif deterministic:
+        watchdog = max(time_limit * 4.0, 60.0)
+    else:
+        watchdog = max(time_limit + 30.0, 35.0)
+
+    proc = run_subprocess_measured(cmd, cwd=workdir, timeout_s=watchdog)
+    res = parse_rust_solver_output(
+        proc,
+        json_path,
+        trace_path,
+        watchdog_s=watchdog,
+        threads=threads,
+        mps_sense=parse_mps_obj_sense(mps),
     )
+    return res, (sol_path if sol_path.exists() else None)
 
 
 def parse_highs_model_status(ms: str) -> str:
@@ -805,6 +1363,7 @@ def _run_highspy(
             "lp_iters": lp_iters,
             "primal_dual_integral": pdi,
             "wall_time_s": elapsed,
+            "sense": parse_mps_obj_sense(mps),
             "error": None,
         },
         miplib_sol if miplib_sol.exists() else None,
@@ -851,14 +1410,12 @@ def run_highs(
     raw_sol = workdir / "highs_raw.sol"
     miplib_sol = workdir / "highs.sol"
     cmd = build_highs_cmd(mps, time_limit, seed, raw_sol, workdir, rival_gap=rival_gap)
-    t0 = time.perf_counter()
     watchdog = max(time_limit + 30.0, 35.0)
-    try:
-        proc = subprocess.run(
-            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
-        )
-    except subprocess.TimeoutExpired:
-        elapsed = time.perf_counter() - t0
+    proc = run_subprocess_measured(cmd, cwd=workdir, timeout_s=watchdog)
+    elapsed = proc.wall_time_s
+    sense = parse_mps_obj_sense(mps)
+    cpu_starved = is_cpu_starved(elapsed, proc.cpu_time_s, threads=1)
+    if proc.timed_out:
         return (
             {
                 "status": "TIMEOUT",
@@ -866,11 +1423,16 @@ def run_highs(
                 "dual": None,
                 "nodes": None,
                 "wall_time_s": elapsed,
+                "cpu_time_s": proc.cpu_time_s,
+                "peak_rss_mb": proc.peak_rss_mb,
+                "exit_code": proc.returncode,
+                "signal_name": proc.signal_name,
+                "cpu_starved": cpu_starved,
+                "sense": sense,
                 "error": f"highs watchdog timeout after {watchdog:.1f}s",
             },
             None,
         )
-    elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
     parsed = parse_highs_log(out)
 
@@ -932,7 +1494,10 @@ def run_highs(
         primal = None
 
     err = None
-    if proc.returncode not in (0, 1) and status != "TIME_LIMIT":
+    if proc.returncode is not None and proc.returncode < 0:
+        status = "KILLED"
+        err = f"highs killed by {proc.signal_name or f'SIG{-proc.returncode}'} (exit={proc.returncode})"
+    elif proc.returncode not in (0, 1) and status != "TIME_LIMIT":
         err = f"highs exit={proc.returncode}"
 
     return (
@@ -956,6 +1521,12 @@ def run_highs(
             "presolved_rows": parsed.get("presolved_rows"),
             "presolved_cols": parsed.get("presolved_cols"),
             "presolved_nnz": parsed.get("presolved_nnz"),
+            "cpu_time_s": proc.cpu_time_s,
+            "peak_rss_mb": proc.peak_rss_mb,
+            "exit_code": proc.returncode,
+            "signal_name": proc.signal_name,
+            "cpu_starved": cpu_starved,
+            "sense": sense,
             "error": err,
         },
         miplib_sol if miplib_sol.exists() else None,
@@ -1270,14 +1841,12 @@ def run_scip(
     raw_sol = workdir / "scip_raw.sol"
     miplib_sol = workdir / "scip.sol"
     cmd = build_scip_cmd(mps, time_limit, seed, raw_sol, rival_gap=rival_gap)
-    t0 = time.perf_counter()
     watchdog = max(time_limit + 30.0, 35.0)
-    try:
-        proc = subprocess.run(
-            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
-        )
-    except subprocess.TimeoutExpired:
-        elapsed = time.perf_counter() - t0
+    proc = run_subprocess_measured(cmd, cwd=workdir, timeout_s=watchdog)
+    elapsed = proc.wall_time_s
+    sense = parse_mps_obj_sense(mps)
+    cpu_starved = is_cpu_starved(elapsed, proc.cpu_time_s, threads=1)
+    if proc.timed_out:
         return (
             {
                 "status": "TIMEOUT",
@@ -1285,11 +1854,16 @@ def run_scip(
                 "dual": None,
                 "nodes": None,
                 "wall_time_s": elapsed,
+                "cpu_time_s": proc.cpu_time_s,
+                "peak_rss_mb": proc.peak_rss_mb,
+                "exit_code": proc.returncode,
+                "signal_name": proc.signal_name,
+                "cpu_starved": cpu_starved,
+                "sense": sense,
                 "error": f"scip watchdog timeout after {watchdog:.1f}s",
             },
             None,
         )
-    elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
     parsed = parse_scip_log(out)
     primal = parsed["primal"]
@@ -1310,7 +1884,17 @@ def run_scip(
         write_miplib_sol(miplib_sol, sol_obj, vals)
 
     parsed["wall_time_s"] = elapsed
-    parsed["error"] = None if proc.returncode == 0 else f"scip exit={proc.returncode}"
+    parsed["cpu_time_s"] = proc.cpu_time_s
+    parsed["peak_rss_mb"] = proc.peak_rss_mb
+    parsed["exit_code"] = proc.returncode
+    parsed["signal_name"] = proc.signal_name
+    parsed["cpu_starved"] = cpu_starved
+    parsed["sense"] = sense
+    if proc.returncode is not None and proc.returncode < 0:
+        parsed["status"] = "KILLED"
+        parsed["error"] = f"scip killed by {proc.signal_name or f'SIG{-proc.returncode}'} (exit={proc.returncode})"
+    else:
+        parsed["error"] = None if proc.returncode == 0 else f"scip exit={proc.returncode}"
     return (
         parsed,
         miplib_sol if miplib_sol.exists() else None,
@@ -1340,14 +1924,12 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
         "-solu",
         str(raw_sol),
     ]
-    t0 = time.perf_counter()
     watchdog = max(time_limit + 30.0, 35.0)
-    try:
-        proc = subprocess.run(
-            cmd, cwd=workdir, capture_output=True, text=True, check=False, timeout=watchdog
-        )
-    except subprocess.TimeoutExpired:
-        elapsed = time.perf_counter() - t0
+    proc = run_subprocess_measured(cmd, cwd=workdir, timeout_s=watchdog)
+    elapsed = proc.wall_time_s
+    sense = parse_mps_obj_sense(mps)
+    cpu_starved = is_cpu_starved(elapsed, proc.cpu_time_s, threads=1)
+    if proc.timed_out:
         return (
             {
                 "status": "TIMEOUT",
@@ -1355,11 +1937,16 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
                 "dual": None,
                 "nodes": None,
                 "wall_time_s": elapsed,
+                "cpu_time_s": proc.cpu_time_s,
+                "peak_rss_mb": proc.peak_rss_mb,
+                "exit_code": proc.returncode,
+                "signal_name": proc.signal_name,
+                "cpu_starved": cpu_starved,
+                "sense": sense,
                 "error": f"cbc watchdog timeout after {watchdog:.1f}s",
             },
             None,
         )
-    elapsed = time.perf_counter() - t0
     out = proc.stdout + "\n" + proc.stderr
 
     status = "UNKNOWN"
@@ -1405,6 +1992,13 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
             if primal is not None:
                 write_miplib_sol(miplib_sol, primal, vals)
 
+    cbc_err: str | None = None
+    if proc.returncode is not None and proc.returncode < 0:
+        status = "KILLED"
+        cbc_err = f"cbc killed by {proc.signal_name or f'SIG{-proc.returncode}'} (exit={proc.returncode})"
+    elif proc.returncode != 0:
+        cbc_err = f"cbc exit={proc.returncode}"
+
     return (
         {
             "status": status,
@@ -1412,7 +2006,13 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
             "dual": dual,
             "nodes": nodes,
             "wall_time_s": elapsed,
-            "error": None if proc.returncode == 0 else f"cbc exit={proc.returncode}",
+            "cpu_time_s": proc.cpu_time_s,
+            "peak_rss_mb": proc.peak_rss_mb,
+            "exit_code": proc.returncode,
+            "signal_name": proc.signal_name,
+            "cpu_starved": cpu_starved,
+            "sense": sense,
+            "error": cbc_err,
         },
         miplib_sol if miplib_sol.exists() else None,
     )
@@ -1488,13 +2088,16 @@ def validate_self_consistency(
     primal: float | None,
     dual: float | None,
     has_sol: bool,
+    *,
+    sense: str = "min",
 ) -> list[str]:
     """Validates status/bound/solution invariants independent of any external .solu oracle."""
     errors: list[str] = []
-    if status in ("ERROR", "UNKNOWN", "TIMEOUT"):
+    if status in ("ERROR", "UNKNOWN", "TIMEOUT", "KILLED", "INTERRUPTED"):
         errors.append(f"invalid or inconclusive solver status '{status}'")
         return errors
 
+    s = normalize_obj_sense(sense)
     if status == "OPTIMAL":
         if primal is None or not math.isfinite(primal):
             errors.append("claimed OPTIMAL without finite primal bound")
@@ -1514,8 +2117,12 @@ def validate_self_consistency(
 
     if primal is not None and dual is not None and math.isfinite(primal) and math.isfinite(dual):
         tol = obj_tol(primal, dual)
-        if dual > primal + tol:
-            errors.append(f"inverted bounds: dual={dual} > primal={primal}")
+        if s == "max":
+            if primal > dual + tol:
+                errors.append(f"inverted bounds (max): primal={primal} > dual={dual}")
+        else:
+            if dual > primal + tol:
+                errors.append(f"inverted bounds: dual={dual} > primal={primal}")
 
     return errors
 
@@ -1527,11 +2134,13 @@ def check_solu_consistency(
     entry: SoluEntry | None,
     *,
     has_sol: bool | None = None,
+    sense: str = "min",
 ) -> tuple[bool, list[str]]:
     errors: list[str] = []
     if has_sol is None:
         has_sol = primal is not None
-    errors.extend(validate_self_consistency(status, primal, dual, has_sol))
+    s = normalize_obj_sense(sense)
+    errors.extend(validate_self_consistency(status, primal, dual, has_sol, sense=s))
 
     if entry is None or entry.kind == "unkn":
         return len(errors) == 0, errors
@@ -1546,17 +2155,27 @@ def check_solu_consistency(
                 errors.append(f"claimed OPTIMAL primal {primal} != known opt {opt}")
             if dual is not None and abs(dual - opt) > tol:
                 errors.append(f"claimed OPTIMAL dual {dual} != known opt {opt}")
-        if dual is not None and dual > opt + tol:
-            errors.append(f"invalid dual bound {dual} > known opt {opt}")
-        if primal is not None and primal < opt - tol:
-            errors.append(f"impossible primal {primal} < known opt {opt}")
+        if s == "max":
+            if dual is not None and dual < opt - tol:
+                errors.append(f"invalid dual bound (max) {dual} < known opt {opt}")
+            if primal is not None and primal > opt + tol:
+                errors.append(f"impossible primal (max) {primal} > known opt {opt}")
+        else:
+            if dual is not None and dual > opt + tol:
+                errors.append(f"invalid dual bound {dual} > known opt {opt}")
+            if primal is not None and primal < opt - tol:
+                errors.append(f"impossible primal {primal} < known opt {opt}")
     elif entry.kind == "best" and entry.value is not None:
         bks = entry.value
         tol = obj_tol(bks)
         if status in ("INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
             errors.append(f"claimed {status} on known feasible BKS ({bks})")
-        if dual is not None and dual > bks + tol:
-            errors.append(f"invalid dual bound {dual} > known BKS {bks}")
+        if s == "max":
+            if dual is not None and dual < bks - tol:
+                errors.append(f"invalid dual bound (max) {dual} < known BKS {bks}")
+        else:
+            if dual is not None and dual > bks + tol:
+                errors.append(f"invalid dual bound {dual} > known BKS {bks}")
     elif entry.kind == "inf":
         if primal is not None or status in ("OPTIMAL", "UNBOUNDED"):
             errors.append(f"claimed {status}/feasible on known INFEASIBLE instance")
@@ -1566,7 +2185,11 @@ def check_solu_consistency(
     return len(errors) == 0, errors
 
 
-def check_cross_solver_consistency(all_results: list[RunResult]) -> None:
+def check_cross_solver_consistency(
+    all_results: list[RunResult],
+    *,
+    sense_by_instance: dict[str, str] | None = None,
+) -> None:
     """Flags contradictions between solvers evaluated on the same instance."""
     by_inst: dict[str, list[RunResult]] = {}
     for r in all_results:
@@ -1575,6 +2198,12 @@ def check_cross_solver_consistency(all_results: list[RunResult]) -> None:
     for inst, rows in by_inst.items():
         if len(rows) < 2:
             continue
+        raw_sense = (
+            sense_by_instance.get(inst)
+            if sense_by_instance is not None and inst in sense_by_instance
+            else next((r.sense for r in rows if r.sense), "min")
+        )
+        s = normalize_obj_sense(raw_sense)
         opt_rows = [
             r
             for r in rows
@@ -1601,11 +2230,28 @@ def check_cross_solver_consistency(all_results: list[RunResult]) -> None:
                         f"cross-solver contradiction on {inst}: OPTIMAL {r.primal} != {opt_rows[0].solver} OPTIMAL {ref_opt}"
                     )
                     r.solu_ok = False
-                elif r.dual is not None and r.dual > ref_opt + tol:
-                    r.errors.append(
-                        f"cross-solver contradiction on {inst}: dual {r.dual} > {opt_rows[0].solver} OPTIMAL {ref_opt}"
-                    )
-                    r.solu_ok = False
+                elif s == "max":
+                    if r.dual is not None and r.dual < ref_opt - tol:
+                        r.errors.append(
+                            f"cross-solver contradiction on {inst}: dual (max) {r.dual} < {opt_rows[0].solver} OPTIMAL {ref_opt}"
+                        )
+                        r.solu_ok = False
+                    elif r.primal is not None and r.primal > ref_opt + tol:
+                        r.errors.append(
+                            f"cross-solver contradiction on {inst}: primal (max) {r.primal} > {opt_rows[0].solver} OPTIMAL {ref_opt}"
+                        )
+                        r.solu_ok = False
+                else:
+                    if r.dual is not None and r.dual > ref_opt + tol:
+                        r.errors.append(
+                            f"cross-solver contradiction on {inst}: dual {r.dual} > {opt_rows[0].solver} OPTIMAL {ref_opt}"
+                        )
+                        r.solu_ok = False
+                    elif r.primal is not None and r.primal < ref_opt - tol:
+                        r.errors.append(
+                            f"cross-solver contradiction on {inst}: primal {r.primal} < {opt_rows[0].solver} OPTIMAL {ref_opt}"
+                        )
+                        r.solu_ok = False
         if inf_rows:
             for r in rows:
                 if r.status in ("OPTIMAL", "UNBOUNDED") or r.primal is not None:
@@ -1624,6 +2270,8 @@ def eval_one(
     check_repeatability: bool,
     rival_gap: float | None = None,
     solver_bin: Path | None = None,
+    artifacts_dir: Path | None = None,
+    artifact_name: str | None = None,
 ) -> RunResult:
     inst = instance_name(mps)
     adapter = SOLVER_ADAPTERS[solver_name]
@@ -1639,6 +2287,7 @@ def eval_one(
         if res.get("error"):
             errors.append(str(res["error"]))
 
+        sense = normalize_obj_sense(res.get("sense") or parse_mps_obj_sense(mps))
         check_ok = True
         solchecker_ok: bool | None = None
         has_sol = sol_path is not None and sol_path.exists() and sol_path.stat().st_size > 0
@@ -1652,10 +2301,10 @@ def eval_one(
             errors.extend(v_errs)
 
         solu_ok, s_errs = check_solu_consistency(
-            res["status"], res["primal"], res["dual"], solu_map.get(inst), has_sol=has_sol
+            res["status"], res["primal"], res["dual"], solu_map.get(inst), has_sol=has_sol, sense=sense
         )
         errors.extend(s_errs)
-        if not solu_ok and res["status"] in ("ERROR", "UNKNOWN", "TIMEOUT"):
+        if not solu_ok and res["status"] in ("ERROR", "UNKNOWN", "TIMEOUT", "KILLED", "INTERRUPTED"):
             check_ok = False
 
         if check_repeatability and is_rust_solver_name(solver_name):
@@ -1673,6 +2322,17 @@ def eval_one(
             ):
                 errors.append(f"non-deterministic solver run: {res} vs {res2}")
                 check_ok = False
+
+        verification_failed = (not check_ok) or (solchecker_ok is False) or (not solu_ok)
+        raw_json_path, raw_trace_path = persist_raw_artifacts(
+            artifacts_dir,
+            solver_name,
+            artifact_name or artifact_stem(inst),
+            json_path=workdir / "solver.json" if is_rust_solver_name(solver_name) else None,
+            trace_path=workdir / "solver.trace.jsonl" if is_rust_solver_name(solver_name) else None,
+            sol_path=sol_path,
+            keep_sol=verification_failed,
+        )
 
         gap_pct: float | None = None
         if res["primal"] is not None and res["dual"] is not None:
@@ -1715,6 +2375,15 @@ def eval_one(
             time_to_first_feasible_s=res.get("time_to_first_feasible_s"),
             lp_refactorizations=res.get("lp_refactorizations"),
             strong_branch_time_s=res.get("strong_branch_time_s"),
+            work_units=res.get("work_units"),
+            cpu_time_s=res.get("cpu_time_s"),
+            peak_rss_mb=res.get("peak_rss_mb"),
+            exit_code=res.get("exit_code"),
+            signal_name=res.get("signal_name"),
+            cpu_starved=bool(res.get("cpu_starved", False)),
+            sense=sense,
+            raw_json_path=raw_json_path,
+            raw_trace_path=raw_trace_path,
         )
 
 
@@ -1794,6 +2463,14 @@ def csv_row_to_result(row: dict[str, str]) -> RunResult:
         lp_refactorizations=_parse_opt_int(row.get("lp_refactorizations")),
         strong_branch_time_s=_parse_opt_float(row.get("strong_branch_time_s")),
         work_units=_parse_opt_int(row.get("work_units")),
+        cpu_time_s=_parse_opt_float(row.get("cpu_time_s")),
+        peak_rss_mb=_parse_opt_float(row.get("peak_rss_mb")),
+        exit_code=_parse_opt_int(row.get("exit_code")),
+        signal_name=(row.get("signal_name") or "").strip() or None,
+        cpu_starved=bool(_parse_opt_bool(row.get("cpu_starved"))),
+        sense=(row.get("sense") or "").strip().lower() or None,
+        raw_json_path=(row.get("raw_json_path") or "").strip() or None,
+        raw_trace_path=(row.get("raw_trace_path") or "").strip() or None,
     )
 
 
@@ -1845,7 +2522,7 @@ RESUME_GUARD_FIELDS = (
 
 def git_provenance(root: Path = ROOT) -> tuple[str, bool]:
     rev = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"],
+        ["git", "rev-parse", "HEAD"],
         cwd=root,
         capture_output=True,
         text=True,
@@ -1859,6 +2536,107 @@ def git_provenance(root: Path = ROOT) -> tuple[str, bool]:
         check=False,
     ).stdout.strip()
     return rev, bool(status)
+
+
+@functools.lru_cache(maxsize=1)
+def _static_machine_provenance() -> dict[str, str | int | float | None]:
+    cpu_model: str | None = None
+    cpu_count_physical: int | None = None
+    ram_gb: float | None = None
+
+    if sys.platform == "darwin":
+        try:
+            p = subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if p.returncode == 0 and p.stdout.strip():
+                cpu_model = p.stdout.strip()
+        except Exception:
+            pass
+        try:
+            p = subprocess.run(
+                ["sysctl", "-n", "hw.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if p.returncode == 0 and p.stdout.strip().isdigit():
+                cpu_count_physical = int(p.stdout.strip())
+        except Exception:
+            pass
+        try:
+            p = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if p.returncode == 0 and p.stdout.strip().isdigit():
+                ram_gb = round(int(p.stdout.strip()) / (1024.0**3), 2)
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.exists():
+            try:
+                text = cpuinfo.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"^\s*model name\s*:\s*(.+)$", text, re.MULTILINE)
+                if m:
+                    cpu_model = m.group(1).strip()
+                cores: set[tuple[str, str]] = set()
+                phys_id: str | None = None
+                for line in text.splitlines():
+                    if line.startswith("physical id"):
+                        phys_id = line.split(":", 1)[1].strip()
+                    elif line.startswith("core id") and phys_id is not None:
+                        cores.add((phys_id, line.split(":", 1)[1].strip()))
+                if cores:
+                    cpu_count_physical = len(cores)
+            except OSError:
+                pass
+        meminfo = Path("/proc/meminfo")
+        if meminfo.exists():
+            try:
+                text = meminfo.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"^\s*MemTotal\s*:\s*(\d+)\s*kB", text, re.MULTILINE)
+                if m:
+                    ram_gb = round(int(m.group(1)) / (1024.0**2), 2)
+            except OSError:
+                pass
+
+    if not cpu_model:
+        cpu_model = platform.processor() or platform.machine() or "unknown"
+    if ram_gb is None:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                ram_gb = round((pages * page_size) / (1024.0**3), 2)
+        except (ValueError, OSError, AttributeError):
+            pass
+
+    return {
+        "cpu_model": cpu_model,
+        "cpu_count_logical": os.cpu_count(),
+        "cpu_count_physical": cpu_count_physical,
+        "ram_gb": ram_gb,
+        "os_platform": platform.platform(),
+        "kernel": platform.release(),
+        "hostname": socket.gethostname(),
+    }
+
+
+def machine_provenance() -> dict[str, str | int | float | None]:
+    info = dict(_static_machine_provenance())
+    cloud = (os.environ.get("CLOUD_INSTANCE_TYPE") or "").strip()
+    info["cloud_instance_type"] = cloud if cloud else None
+    return info
 
 
 def file_sha256(path: Path | None) -> str | None:
@@ -1891,6 +2669,10 @@ def build_run_metadata(
     time_limit_s: float | None,
     seed: int | list[int] | None,
     jobs: int,
+    threads: int = 1,
+    run_id: str | None = None,
+    raw_artifacts_dir: Path | str | None = None,
+    cpu_starved_runs: int | None = None,
     node_limit: int | None = None,
     lp_iteration_limit: int | None = None,
     work_limit: int | None = None,
@@ -1900,12 +2682,20 @@ def build_run_metadata(
     extra: dict | None = None,
 ) -> dict:
     git_commit, git_dirty = git_provenance()
+    art_str = (
+        _display_path(raw_artifacts_dir)
+        if isinstance(raw_artifacts_dir, Path)
+        else raw_artifacts_dir
+    )
     meta: dict = {
+        "run_id": run_id,
+        "raw_artifacts_dir": art_str,
         "binary_sha256": file_sha256(solver_bin),
         "git_commit": git_commit,
         "git_dirty": git_dirty,
         "time_limit_s": time_limit_s,
         "seed": seed,
+        "threads": threads,
         "jobs": jobs,
         "node_limit": node_limit,
         "lp_iteration_limit": lp_iteration_limit,
@@ -1913,7 +2703,9 @@ def build_run_metadata(
         "disable": normalize_disable(disable),
         "deterministic": bool(deterministic),
         "baseline": baseline,
+        "cpu_starved_runs": cpu_starved_runs,
     }
+    meta.update(machine_provenance())
     if extra:
         meta.update(extra)
     return meta
@@ -2048,6 +2840,7 @@ def run_benchmark(
     fuzz_count: int = DEFAULT_TIER0_FUZZ_COUNT,
     fuzz_seed: int | str = DEFAULT_TIER0_FUZZ_SEED,
     fuzz_only: bool = False,
+    keep_raw_artifacts: bool = True,
 ) -> int:
     solchecker_enabled = SOLCHECKER_BIN.exists()
     if not solchecker_enabled and not allow_missing_solchecker:
@@ -2071,6 +2864,17 @@ def run_benchmark(
         print(f"error: invalid --fuzz-seed {fuzz_seed!r}: {exc}", file=sys.stderr)
         return 2
 
+    out_dir = BENCH_DIR / "results" / "latest"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    if out_csv is not None:
+        csv_out = out_csv
+    elif resume_csv is not None:
+        csv_out = resume_csv
+    else:
+        csv_out = out_dir / f"tier{tier}_{ts}.csv"
+    run_id = csv_out.stem
+    raw_artifacts_dir = (csv_out.parent / f"{run_id}_artifacts") if keep_raw_artifacts else None
+
     effective_solver_bin = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
     extra_meta: dict = {
         "tool": "bench",
@@ -2088,6 +2892,10 @@ def run_benchmark(
         time_limit_s=time_limit,
         seed=seed,
         jobs=jobs,
+        threads=1,
+        run_id=run_id,
+        raw_artifacts_dir=raw_artifacts_dir,
+        cpu_starved_runs=0,
         node_limit=None,
         lp_iteration_limit=None,
         disable=None,
@@ -2130,15 +2938,7 @@ def run_benchmark(
     else:
         instances = fetch_tier(tier, jobs=max(2, jobs))
 
-    out_dir = BENCH_DIR / "results" / "latest"
     out_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    if out_csv is not None:
-        csv_out = out_csv
-    elif resume_csv is not None:
-        csv_out = resume_csv
-    else:
-        csv_out = out_dir / f"tier{tier}_{ts}.csv"
     csv_out.parent.mkdir(parents=True, exist_ok=True)
     json_out = csv_out.with_suffix(".json")
 
@@ -2213,6 +3013,7 @@ def run_benchmark(
                             seed,
                             tier0_ref,
                             check_repeatability,
+                            artifacts_dir=raw_artifacts_dir,
                             **extra_eval_kwargs,
                         )
                         for mps in pending
@@ -2238,6 +3039,9 @@ def run_benchmark(
     check_cross_solver_consistency(all_results)
     if [len(r.errors) for r in all_results] != err_counts_before:
         write_results_csv_atomic(csv_out, all_results)
+
+    run_meta["cpu_starved_runs"] = sum(1 for r in all_results if r.cpu_starved)
+    write_run_metadata_atomic(csv_out, run_meta)
 
     json_out.write_text(json.dumps([asdict(r) for r in all_results], indent=2))
 
@@ -2335,8 +3139,11 @@ def run_benchmark(
             ]
             pdis = [r.primal_dual_integral for r in srows if r.primal_dual_integral is not None]
             ver = solver_version(sname, solver_bin=solver_bin) if solver_bin is not None else solver_version(sname)
+            starved_cnt = sum(1 for r in srows if r.cpu_starved)
             entry = {
                 "timestamp": ts,
+                "run_id": run_id,
+                "raw_artifacts_dir": run_meta["raw_artifacts_dir"],
                 "tool": "bench",
                 "exit_code": exit_code,
                 "git_commit": run_meta["git_commit"],
@@ -2347,6 +3154,7 @@ def run_benchmark(
                 "version": ver,
                 "time_limit_s": time_limit,
                 "seed": seed,
+                "threads": 1,
                 "jobs": jobs,
                 "disable": [],
                 "node_limit": None,
@@ -2355,12 +3163,24 @@ def run_benchmark(
                 "instances": len(srows),
                 "solved": ok_solved,
                 "failures": fails,
+                "cpu_starved_runs": starved_cnt,
                 "sgm_time_s": round(shifted_geom_mean(times, shift=10.0), 4),
                 "mean_unsolved_gap_pct": round(sum(gaps) / len(gaps), 3) if gaps else None,
                 "mean_pdi": round(sum(pdis) / len(pdis), 4) if pdis else None,
                 "rival_gap": rival_gap,
                 "csv": _display_path(csv_out),
             }
+            for k in (
+                "cpu_model",
+                "cpu_count_logical",
+                "cpu_count_physical",
+                "ram_gb",
+                "os_platform",
+                "kernel",
+                "hostname",
+                "cloud_instance_type",
+            ):
+                entry[k] = run_meta.get(k)
             lf.write(json.dumps(entry) + "\n")
     return exit_code
 
@@ -2433,6 +3253,11 @@ def main() -> int:
         action="store_true",
         help="With --tier 0, run only generated fuzz MILPs and skip static fixtures and regressions.",
     )
+    p_run.add_argument(
+        "--no-raw-artifacts",
+        action="store_true",
+        help="Do not retain per-solve raw JSON/trace artifacts alongside the benchmark CSV.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "build-solchecker":
@@ -2460,6 +3285,7 @@ def main() -> int:
             fuzz_count=args.fuzz_count,
             fuzz_seed=args.fuzz_seed,
             fuzz_only=args.fuzz_only,
+            keep_raw_artifacts=not args.no_raw_artifacts,
         )
     return 1
 
