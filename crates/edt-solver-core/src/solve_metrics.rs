@@ -3,6 +3,7 @@
 use crate::budget::Timer;
 use crate::presolve::PresolveOutput;
 use crate::problem::{MipProblem, RowSense};
+use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark, merge_profile_maps};
 use crate::replay_trace::ReplayTrace;
 use crate::search::SearchOutput;
 use crate::solve::{SolveConfig, SolveOutput};
@@ -10,6 +11,7 @@ use crate::stats::{
     MatrixDimensions, PhaseTimings, SolveStats, SubsystemTelemetry, TraceEvent,
     compute_primal_dual_integral,
 };
+use crate::trace_log::TraceLog;
 use crate::types::VerifiedOutcome;
 
 pub(super) struct FinishMetrics {
@@ -54,10 +56,14 @@ fn count_active_rows_nnz(problem: &MipProblem) -> (usize, usize) {
 pub(super) fn build_pre_telemetry(
     problem: &MipProblem,
     pre: &PresolveOutput,
-) -> SubsystemTelemetry {
+    presolve_mark: ProfileMark,
+) -> (SubsystemTelemetry, f64) {
+    let (presolve_s, presolve_work) = presolve_mark.elapsed();
+    let mut prof = ComponentProfiler::default();
+    prof.record_raw(ProfileComponent::Presolve, 1, presolve_s, presolve_work);
     let (orig_rows, orig_nnz) = count_active_rows_nnz(problem);
     let (presolved_rows, presolved_nnz) = count_active_rows_nnz(&pre.reduced);
-    SubsystemTelemetry {
+    let tel = SubsystemTelemetry {
         matrix: MatrixDimensions {
             orig_rows,
             orig_cols: problem.num_vars(),
@@ -70,8 +76,10 @@ pub(super) fn build_pre_telemetry(
         presolve_removed_rows: pre.stats.rows_removed as u64,
         presolve_substitutions: pre.stats.vars_substituted as u64,
         presolve_passes: pre.stats.passes.clone(),
+        profiler: prof.to_map(),
         ..SubsystemTelemetry::default()
-    }
+    };
+    (tel, presolve_s)
 }
 
 pub(super) fn build_search_finish_metrics(
@@ -85,6 +93,7 @@ pub(super) fn build_search_finish_metrics(
     telemetry.presolve_removed_rows = pre_telemetry.presolve_removed_rows;
     telemetry.presolve_substitutions = pre_telemetry.presolve_substitutions;
     telemetry.presolve_passes = pre_telemetry.presolve_passes.clone();
+    merge_profile_maps(&mut telemetry.profiler, &pre_telemetry.profiler);
     FinishMetrics {
         nodes: out.nodes,
         lp_iters: out.lp_iters,
@@ -109,7 +118,7 @@ pub(super) fn finish_output(
     metrics: FinishMetrics,
     work_units: u64,
     timer: Timer,
-    mut trace: Vec<TraceEvent>,
+    mut trace: TraceLog<'_>,
 ) -> SolveOutput {
     let elapsed = timer.elapsed_s();
     let status = outcome.status();
@@ -124,19 +133,22 @@ pub(super) fn finish_output(
         _ => None,
     };
 
+    trace.set_lattice_unscale(None);
     trace.push(TraceEvent::Finish {
         status,
         primal_bound,
         dual_bound,
         elapsed_s: elapsed,
     });
-    let primal_dual_integral = compute_primal_dual_integral(&trace);
+    let trace_events = trace.into_events();
+    let primal_dual_integral = compute_primal_dual_integral(&trace_events);
 
     SolveOutput {
         stats: SolveStats {
             solver: "edt-solver".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             instance: problem.name.clone(),
+            sense: problem.obj_sense,
             status,
             primal_bound,
             dual_bound,
@@ -153,7 +165,7 @@ pub(super) fn finish_output(
             telemetry: metrics.telemetry,
         },
         solution,
-        trace,
+        trace: trace_events,
         replay_trace: metrics.replay_trace,
     }
 }

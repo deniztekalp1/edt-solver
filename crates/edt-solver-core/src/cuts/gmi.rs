@@ -23,6 +23,7 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
             }
         }
     }
+    crate::work::add((m + frac_rows.len()).max(1) as u64);
     if frac_rows.is_empty() {
         return;
     }
@@ -42,12 +43,14 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
         }
     });
     if !fac_res.singular_cols.is_empty() {
+        crate::work::add((m + ctx.lp.row_vals.len() / 2).max(1) as u64);
         return;
     }
 
     let mut rho = SparseVec::default();
     let mut alpha_acc = DenseAcc::new(n + m);
     let mut cut_acc = DenseAcc::new(n);
+    let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
 
     for (p, v_p, _) in frac_rows {
         let x_p = ctx.primal[v_p];
@@ -56,13 +59,17 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
             continue;
         }
         factor.btran_unit(p, &mut rho);
+        work = work.saturating_add(rho.indices.len() as u64 + 1);
         if rho.is_empty() || !extract_tableau_row(ctx.lp, basis, &rho, &mut alpha_acc) {
             continue;
         }
+        work = work.saturating_add(alpha_acc.idx.len() as u64 + 1);
         if let Some(cut) = build_gmi_cut_from_row(ctx, basis, f0, &alpha_acc, &mut cut_acc) {
+            work = work.saturating_add(cut.cols.len() as u64 + 1);
             out.push(cut);
         }
     }
+    crate::work::add(work);
 }
 
 fn extract_tableau_row(

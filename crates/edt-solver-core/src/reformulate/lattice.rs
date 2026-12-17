@@ -218,11 +218,24 @@ impl ScaledSearchModels {
     pub(crate) fn unscale_trace(&self, trace: &mut [TraceEvent]) {
         for ev in trace {
             match ev {
-                TraceEvent::RootBound { dual_bound, .. } => {
+                TraceEvent::RootBound { dual_bound, .. }
+                | TraceEvent::DualBound { dual_bound, .. } => {
                     *dual_bound = self.unscale_val(*dual_bound);
                 }
                 TraceEvent::Incumbent { primal_bound, .. } => {
                     *primal_bound = self.unscale_val(*primal_bound);
+                }
+                TraceEvent::Heartbeat {
+                    primal_bound,
+                    dual_bound,
+                    ..
+                } => {
+                    if let Some(p) = primal_bound {
+                        *p = self.unscale_val(*p);
+                    }
+                    if let Some(d) = dual_bound {
+                        *d = self.unscale_val(*d);
+                    }
                 }
                 TraceEvent::Start { .. } | TraceEvent::Finish { .. } => {}
             }
@@ -295,6 +308,7 @@ pub(crate) fn finalize_search_outcome(
             | SolveStatus::NodeLimit
             | SolveStatus::IterationLimit
             | SolveStatus::WorkLimit
+            | SolveStatus::Interrupted
     ) && let (Some(p), Some(d)) = (primal_bound, dual_bound)
         && gap_closed_min(
             to_min_val(problem.obj_sense, p),

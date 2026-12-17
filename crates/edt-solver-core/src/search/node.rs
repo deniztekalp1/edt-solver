@@ -1,15 +1,17 @@
 //! Unified B&B node evaluation (bound reconstruction, FBBT, LP solve + retry, and worker execution)
 //! shared by both the 1-thread serial loop and the deterministic batch-parallel workers.
 
-use crate::budget::Budget;
+use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
+use crate::lp::{Basis, LpSolution, LpStatus};
+use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::branching::BranchDecision;
 use crate::search::conflict_trail::apply_node_bounds_trailed;
 use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, resolve_integral_leaf,
 };
+use crate::search::node_lp::{build_node_lp_config, solve_node_lp_with_retry};
 use crate::search::restart::{
     apply_sb_common_deductions, pop_adaptive_serial_node, push_domain_fixed_child,
     push_serial_branch_children, select_tree_branch_decision,
@@ -20,87 +22,9 @@ use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
     to_min_obj,
 };
-use crate::search::worker::{NodeLpOut, solve_unscaled_fallback};
-use crate::search::{ABS_GAP_TOL, LoopControl, TreeEnv, TreeState, check_stop_limits};
+use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
-
-/// Builds the node LP configuration with optional objective cutoff.
-pub(super) fn build_node_lp_config(
-    budget: Budget,
-    lp_iters: u64,
-    seed: u64,
-    inc_min_obj: Option<f64>,
-    obj_is_integral: bool,
-) -> LpConfig {
-    LpConfig {
-        max_iters: budget.remaining_lp_iters(lp_iters, 25_000) as u64,
-        time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
-        seed,
-        dual_obj_cutoff: inc_min_obj.map(|b| {
-            if obj_is_integral {
-                b - 0.999
-            } else {
-                b - ABS_GAP_TOL * 0.5
-            }
-        }),
-        ..LpConfig::default()
-    }
-}
-
-/// Solves a node LP with warm-start, cold scaled retry, and unscaled fallback on `NumericalError`.
-pub(super) fn solve_node_lp_with_retry(
-    lp_solver: &mut DualSimplexSolver,
-    lp: &LpProblem,
-    bounds: (&[f64], &[f64]),
-    basis: Option<&Basis>,
-    lp_cfg: &LpConfig,
-    budget: Budget,
-) -> NodeLpOut {
-    let mut lp_sol = lp_solver.solve_with_bounds(bounds.0, bounds.1, basis, lp_cfg);
-    let mut iters = lp_sol.iters;
-    let mut extra_tel = None;
-    if lp_sol.status != LpStatus::NumericalError {
-        return NodeLpOut {
-            sol: lp_sol,
-            iters,
-            recovered: false,
-            extra_tel,
-        };
-    }
-    if basis.is_some() && !budget.is_time_exceeded() {
-        let rem = lp_cfg.max_iters.saturating_sub(iters);
-        if rem > 0 {
-            let retry_cfg = LpConfig {
-                max_iters: rem,
-                time_limit_s: budget.lp_time_limit_s(lp_cfg.time_limit_s),
-                use_scaling: true,
-                ..lp_cfg.clone()
-            };
-            lp_sol = lp_solver.solve_with_bounds(bounds.0, bounds.1, None, &retry_cfg);
-            iters += lp_sol.iters;
-        }
-    }
-    if lp_sol.status == LpStatus::NumericalError && !budget.is_time_exceeded() {
-        let rem = lp_cfg.max_iters.saturating_sub(iters);
-        if rem > 0 {
-            let (mut unscaled, sol) = solve_unscaled_fallback(lp, bounds, lp_cfg, rem, budget);
-            iters += sol.iters;
-            extra_tel = Some(unscaled.take_telemetry());
-            lp_sol = sol;
-        }
-    }
-    let recovered = matches!(
-        lp_sol.status,
-        LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible
-    );
-    NodeLpOut {
-        sol: lp_sol,
-        iters,
-        recovered,
-        extra_tel,
-    }
-}
 
 enum SerialPop {
     Node(SearchNode),
@@ -108,7 +32,7 @@ enum SerialPop {
     Break,
 }
 
-fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
+fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> SerialPop {
     let Some(node) = pop_adaptive_serial_node(st) else {
         return SerialPop::Break;
     };
@@ -157,7 +81,7 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
 
 fn handle_serial_fbbt_infeasible(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     dbg_in_node: bool,
     learn_conflict: bool,
@@ -173,9 +97,14 @@ fn handle_serial_fbbt_infeasible(
     LoopControl::Continue
 }
 
-pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> LoopControl {
+pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> LoopControl {
     let work_before = st.replay.is_some().then(crate::work::current).unwrap_or(0);
-    let node = match pop_next_serial_node(env, st) {
+    let q_mark = ProfileMark::start();
+    let pop_res = pop_next_serial_node(env, st);
+    st.metrics
+        .profiler
+        .record(ProfileComponent::BranchAndQueue, q_mark);
+    let node = match pop_res {
         SerialPop::Node(n) => n,
         SerialPop::Continue => return LoopControl::Continue,
         SerialPop::Break => return LoopControl::Break,
@@ -228,6 +157,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         st.inc.min_obj,
         env.obj_is_integral,
     );
+    let lp_mark = ProfileMark::start();
     let lp_out = solve_node_lp_with_retry(
         &mut st.lp_solver,
         &st.lp,
@@ -236,6 +166,9 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         &lp_cfg,
         env.budget,
     );
+    st.metrics
+        .profiler
+        .record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
     st.metrics.lp_iters += lp_out.iters;
     if let Some(tel) = lp_out.extra_tel {
         st.metrics.telemetry.lp.merge(&tel);
@@ -250,39 +183,44 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         work_before,
     );
     let lp_sol = lp_out.sol;
+    dispatch_serial_lp_result(env, st, node, lp_sol, dbg_in_node)
+}
 
+fn dispatch_serial_lp_result(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: SearchNode,
+    lp_sol: LpSolution,
+    dbg_in_node: bool,
+) -> LoopControl {
     match lp_sol.status {
         LpStatus::Infeasible => {
-            return handle_serial_lp_infeasible(
-                env,
-                st,
-                &node,
-                lp_sol.farkas_ray.as_deref(),
-                dbg_in_node,
-            );
+            handle_serial_lp_infeasible(env, st, &node, lp_sol.farkas_ray.as_deref(), dbg_in_node)
         }
         LpStatus::TimeLimit | LpStatus::IterationLimit => {
             st.open_nodes.push(node);
             st.incomplete = true;
             st.stop_reason = serial_lp_stop_reason(env.budget, st.metrics.lp_iters, lp_sol.status);
-            return LoopControl::Break;
+            LoopControl::Break
         }
         LpStatus::NumericalError | LpStatus::Unbounded => {
             st.plunge_steps = 0;
-            return if st.record_unresolved_node(node) {
+            if st.record_unresolved_node(node) {
                 LoopControl::Break
             } else {
                 LoopControl::Continue
-            };
+            }
         }
-        LpStatus::DualCutoff | LpStatus::Optimal => {}
+        LpStatus::DualCutoff | LpStatus::Optimal => {
+            process_optimal_serial_node(env, st, node, lp_sol, dbg_in_node)
+        }
     }
-
-    process_optimal_serial_node(env, st, node, lp_sol, dbg_in_node)
 }
 
 fn serial_lp_stop_reason(budget: Budget, lp_iters: u64, status: LpStatus) -> SolveStatus {
-    if budget.is_work_exceeded() {
+    if is_interrupted() {
+        SolveStatus::Interrupted
+    } else if budget.is_work_exceeded() {
         SolveStatus::WorkLimit
     } else if budget.lp_iters_exceeded(lp_iters) || status == LpStatus::IterationLimit {
         SolveStatus::IterationLimit
@@ -293,7 +231,7 @@ fn serial_lp_stop_reason(budget: Budget, lp_iters: u64, status: LpStatus) -> Sol
 
 fn handle_serial_lp_infeasible(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     farkas_ray: Option<&[(usize, f64)]>,
     dbg_in_node: bool,
@@ -312,7 +250,7 @@ fn handle_serial_lp_infeasible(
 
 fn handle_serial_integral_leaf(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node_meta: (NodeId, u32),
     lp_sol: &mut LpSolution,
     bounds_pair: (&mut f64, &mut f64),
@@ -413,7 +351,7 @@ fn handle_serial_integral_leaf(
 
 fn process_optimal_serial_node(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node: SearchNode,
     mut lp_sol: LpSolution,
     dbg_in_node: bool,
@@ -492,7 +430,7 @@ fn process_optimal_serial_node(
 
 fn branch_serial_node(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node_meta: (NodeId, u32),
     node_bounds: (f64, f64),
     primal: &[f64],
@@ -501,20 +439,51 @@ fn branch_serial_node(
 ) -> LoopControl {
     let (node_id, depth) = node_meta;
     let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
-    let (mut extra_changes, dbg_in_node) = changes_and_dbg;
+    let (extra_changes, dbg_in_node) = changes_and_dbg;
     let decision =
         select_tree_branch_decision(env, st, depth, node_lp_min_obj, primal, &child_basis, false);
+    let bq_mark = ProfileMark::start();
+    let ctrl = apply_serial_branch_decision(
+        env,
+        st,
+        decision,
+        (node_id, depth),
+        (node_lp_min_obj, node_safe_min_dual),
+        (primal, child_basis),
+        (extra_changes, dbg_in_node),
+    );
+    st.metrics
+        .profiler
+        .record(ProfileComponent::BranchAndQueue, bq_mark);
+    ctrl
+}
 
+fn apply_serial_branch_decision(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    decision: BranchDecision,
+    node_meta: (NodeId, u32),
+    node_bounds: (f64, f64),
+    primal_and_basis: (&[f64], Arc<Basis>),
+    changes_and_dbg: (Vec<BoundChange>, bool),
+) -> LoopControl {
+    let (node_id, depth) = node_meta;
+    let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
+    let (primal, child_basis) = primal_and_basis;
+    let (mut extra_changes, dbg_in_node) = changes_and_dbg;
     match decision {
         BranchDecision::Infeasible => {
             paranoia_assert_node_not_pruned(dbg_in_node, "sb_both_pruned");
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             st.plunge_steps = 0;
+            LoopControl::Continue
         }
         BranchDecision::AllIntegral => {
             st.plunge_steps = 0;
             if st.record_unresolved_dual_node(node_id, depth, node_safe_min_dual) {
-                return LoopControl::Break;
+                LoopControl::Break
+            } else {
+                LoopControl::Continue
             }
         }
         BranchDecision::DomainFixed {
@@ -525,7 +494,7 @@ fn branch_serial_node(
             cert_dual,
             extra_deductions,
         } => {
-            if !apply_sb_common_deductions(
+            if apply_sb_common_deductions(
                 env,
                 st,
                 Some(&mut extra_changes),
@@ -533,32 +502,33 @@ fn branch_serial_node(
                 false,
                 dbg_in_node,
             ) {
+                let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
+                if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
+                    paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
+                    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                    st.plunge_steps = 0;
+                } else {
+                    extra_changes.push(BoundChange {
+                        col: var as u32,
+                        is_lower,
+                        bound,
+                        from_rc_fix: from_cutoff,
+                    });
+                    push_domain_fixed_child(
+                        st,
+                        Some(node_id),
+                        depth + 1,
+                        (node_lp_min_obj, child_dual),
+                        Some(child_basis),
+                        extra_changes,
+                        true,
+                    );
+                }
+            } else {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 st.plunge_steps = 0;
-                return LoopControl::Continue;
             }
-            let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
-            if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
-                paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
-                st.plunge_steps = 0;
-                return LoopControl::Continue;
-            }
-            extra_changes.push(BoundChange {
-                col: var as u32,
-                is_lower,
-                bound,
-                from_rc_fix: from_cutoff,
-            });
-            push_domain_fixed_child(
-                st,
-                Some(node_id),
-                depth + 1,
-                (node_lp_min_obj, child_dual),
-                Some(child_basis),
-                extra_changes,
-                true,
-            );
+            LoopControl::Continue
         }
         BranchDecision::Branch {
             var,
@@ -566,7 +536,7 @@ fn branch_serial_node(
             up_cert_dual,
             extra_deductions,
         } => {
-            if !apply_sb_common_deductions(
+            if apply_sb_common_deductions(
                 env,
                 st,
                 Some(&mut extra_changes),
@@ -574,29 +544,29 @@ fn branch_serial_node(
                 false,
                 dbg_in_node,
             ) {
+                let meta = BranchParentMeta {
+                    parent_id: node_id,
+                    bvar: var,
+                    x_val: primal[var],
+                    depth,
+                    dual_bound: node_safe_min_dual,
+                    parent_lp_obj: node_lp_min_obj,
+                    basis: &child_basis,
+                };
+                push_serial_branch_children(
+                    env,
+                    st,
+                    &meta,
+                    extra_changes,
+                    (down_cert_dual, up_cert_dual),
+                );
+            } else {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 st.plunge_steps = 0;
-                return LoopControl::Continue;
             }
-            let meta = BranchParentMeta {
-                parent_id: node_id,
-                bvar: var,
-                x_val: primal[var],
-                depth,
-                dual_bound: node_safe_min_dual,
-                parent_lp_obj: node_lp_min_obj,
-                basis: &child_basis,
-            };
-            push_serial_branch_children(
-                env,
-                st,
-                &meta,
-                extra_changes,
-                (down_cert_dual, up_cert_dual),
-            );
+            LoopControl::Continue
         }
     }
-    LoopControl::Continue
 }
 
 enum DomainProp {
@@ -607,31 +577,41 @@ enum DomainProp {
 
 fn propagate_serial_node_domains(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     dbg_in_node: bool,
 ) -> DomainProp {
-    if !st.fbbt.propagate_trailed(
+    let prop_mark = ProfileMark::start();
+    let fbbt_ok = st.fbbt.propagate_trailed(
         &st.reduced,
         &st.lp,
         &mut st.node_lb,
         &mut st.node_ub,
         &node.bound_changes,
         &mut st.conflicts,
-    ) {
+    );
+    st.metrics
+        .profiler
+        .record(ProfileComponent::Propagation, prop_mark);
+    if !fbbt_ok {
         return DomainProp::FbbtInfeasible;
     }
-    if st.symmetry.has_node_lex_symmetry()
-        && !st.symmetry.propagate_node(
+    if st.symmetry.has_node_lex_symmetry() {
+        let sym_mark = ProfileMark::start();
+        let sym_ok = st.symmetry.propagate_node(
             &st.reduced,
             &st.lp,
             &mut st.fbbt,
             &mut st.conflicts,
             (&mut st.node_lb, &mut st.node_ub),
             (dbg_in_node, env.debug_sol, &st.map.reduced_to_orig),
-        )
-    {
-        return DomainProp::SymmetryPruned;
+        );
+        st.metrics
+            .profiler
+            .record(ProfileComponent::SymmetryProp, sym_mark);
+        if !sym_ok {
+            return DomainProp::SymmetryPruned;
+        }
     }
     DomainProp::Feasible
 }

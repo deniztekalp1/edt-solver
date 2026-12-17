@@ -5,17 +5,17 @@ use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
+use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::conflict::{ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
-use crate::search::node::solve_node_lp_with_retry;
+use crate::search::node_lp::solve_node_lp_with_retry;
 use crate::search::parallel_pool::{
     OptimalStepOutcome, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
     StepNodeMeta, VirtualSlotOutcome,
 };
 use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
-use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, apply_node_bounds, gap_closed, is_integer_feasible,
     make_branch_children, node_safe_dual, select_plunge_branch_var, to_min_obj,
@@ -47,74 +47,6 @@ pub(super) struct WorkerEvalEnv<'a> {
     pub(super) seed: u64,
     pub(super) lp_cfg: &'a LpConfig,
     pub(super) capture_replay: bool,
-}
-
-/// Output of a node LP solve including retry/fallback metadata.
-pub(super) struct NodeLpOut {
-    pub(super) sol: LpSolution,
-    pub(super) iters: u64,
-    pub(super) recovered: bool,
-    pub(super) extra_tel: Option<LpTelemetry>,
-}
-
-/// Runs one deterministic unscaled LP fallback solve using remaining budget.
-pub(super) fn solve_unscaled_fallback(
-    lp: &LpProblem,
-    bounds: (&[f64], &[f64]),
-    base_cfg: &LpConfig,
-    rem_iters: u64,
-    budget: Budget,
-) -> (DualSimplexSolver, LpSolution) {
-    let mut unscaled = DualSimplexSolver::new(lp, false);
-    let cfg = LpConfig {
-        max_iters: rem_iters,
-        time_limit_s: budget.lp_time_limit_s(base_cfg.time_limit_s),
-        seed: base_cfg.seed.wrapping_add(0x9e37_79b9),
-        use_scaling: false,
-        ..base_cfg.clone()
-    };
-    let mut sol = unscaled.solve_with_bounds(bounds.0, bounds.1, None, &cfg);
-    sol.basis.dse_weights = None;
-    (unscaled, sol)
-}
-
-/// Solves a root LP with scaling and retries once unscaled on `LpStatus::NumericalError`.
-pub(super) fn solve_root_lp_with_recovery(
-    lp: &LpProblem,
-    budget: Budget,
-    seed: u64,
-    metrics: &mut SearchMetrics,
-) -> (DualSimplexSolver, LpSolution) {
-    let mut solver = DualSimplexSolver::new(lp, true);
-    let base_cfg = LpConfig {
-        max_iters: budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64,
-        time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
-        seed,
-        ..LpConfig::default()
-    };
-    let mut sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &base_cfg);
-    metrics.lp_iters += sol.iters;
-    metrics.telemetry.lp.merge(&solver.take_telemetry());
-    if sol.status != LpStatus::NumericalError {
-        return (solver, sol);
-    }
-    let retry_iters = budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64;
-    if budget.is_time_exceeded() || retry_iters == 0 {
-        return (solver, sol);
-    }
-    let (mut unscaled, retry_sol) =
-        solve_unscaled_fallback(lp, (&lp.col_lb, &lp.col_ub), &base_cfg, retry_iters, budget);
-    metrics.lp_iters += retry_sol.iters;
-    metrics.telemetry.lp.merge(&unscaled.take_telemetry());
-    if !matches!(
-        retry_sol.status,
-        LpStatus::NumericalError | LpStatus::TimeLimit | LpStatus::IterationLimit
-    ) {
-        metrics.telemetry.search.numerical_recoveries += 1;
-        solver = unscaled;
-    }
-    sol = retry_sol;
-    (solver, sol)
 }
 
 pub(super) struct BatchNodeOutcome {
@@ -286,8 +218,10 @@ pub(super) fn eval_node_on_worker(
     worker: &mut ParallelWorker,
     watches: &mut WatchState,
     env: &WorkerEvalEnv<'_>,
+    profiler: &mut ComponentProfiler,
 ) -> BatchNodeOutcome {
     crate::work::add((env.lp.num_rows + env.lp.num_cols + 64) as u64);
+    let prop_mark = ProfileMark::start();
     let bounds_ok = apply_node_bounds(
         env.root_lb,
         env.root_ub,
@@ -296,15 +230,16 @@ pub(super) fn eval_node_on_worker(
         &mut worker.node_ub,
     );
     watches.sync_from(env.conflicts, env.root_lb, env.root_ub);
-    if !bounds_ok
-        || !worker.fbbt.propagate_from_changes_readonly(
+    let prop_ok = bounds_ok
+        && worker.fbbt.propagate_from_changes_readonly(
             env.reduced,
             env.lp,
             (&mut worker.node_lb, &mut worker.node_ub),
             &node.bound_changes,
             (env.conflicts, watches),
-        )
-    {
+        );
+    profiler.record(ProfileComponent::Propagation, prop_mark);
+    if !prop_ok {
         return BatchNodeOutcome {
             node,
             recovered: false,
@@ -314,6 +249,7 @@ pub(super) fn eval_node_on_worker(
         };
     }
 
+    let lp_mark = ProfileMark::start();
     let lp_out = solve_node_lp_with_retry(
         &mut worker.lp_solver,
         env.lp,
@@ -322,6 +258,7 @@ pub(super) fn eval_node_on_worker(
         env.lp_cfg,
         env.budget,
     );
+    profiler.record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
     let iters = lp_out.iters;
     let lp_sol = lp_out.sol;
     let replay = env.capture_replay.then(|| {
@@ -404,6 +341,7 @@ pub(super) fn eval_virtual_slot(
     let mut slot_used_iters = 0u64;
     let mut slot_work = 0u64;
     let mut carry_next = None;
+    let mut slot_profiler = ComponentProfiler::default();
 
     while let Some(node) = cur_node.take() {
         let Some((node_cfg, throttled_cap)) = make_slot_lp_cfg(snap, slot_used_iters) else {
@@ -441,12 +379,19 @@ pub(super) fn eval_virtual_slot(
         let mut step_work = 0u64;
         let mut outcome = {
             let _collect = crate::work::WorkCollect::with_limit(&mut step_work, rem_work_cap);
-            eval_node_on_worker(node, worker, &mut input.watches, &eval_env)
+            eval_node_on_worker(
+                node,
+                worker,
+                &mut input.watches,
+                &eval_env,
+                &mut slot_profiler,
+            )
         };
         if let Some(ref mut r) = outcome.replay {
             r.step_work = step_work;
         }
         slot_work = slot_work.saturating_add(step_work);
+        let bq_mark = ProfileMark::start();
         let (step, next_dive) = convert_node_outcome(
             outcome,
             (&worker.node_lb, &worker.node_ub),
@@ -454,6 +399,7 @@ pub(super) fn eval_virtual_slot(
             static_data,
             snap,
         );
+        slot_profiler.record(ProfileComponent::BranchAndQueue, bq_mark);
         slot_used_iters = slot_used_iters.saturating_add(step.iters);
         steps.push(step);
         if let Some(dive_child) = next_dive {
@@ -473,6 +419,7 @@ pub(super) fn eval_virtual_slot(
         carry_next,
         worker_work: slot_work,
         lp_tel: worker.lp_solver.take_telemetry(),
+        profiler: slot_profiler,
     }
 }
 

@@ -6,6 +6,7 @@
 
 use crate::index::NodeId;
 use crate::lp::Basis;
+use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::replay_trace::EpochReason;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
@@ -96,7 +97,7 @@ pub(super) const fn should_force_best_bound(mode: NodeSelectionMode, nodes_proce
 }
 
 /// Pops the next serial B&B node according to the active adaptive [`NodeSelectionMode`].
-pub(super) fn pop_adaptive_serial_node(st: &mut TreeState) -> Option<SearchNode> {
+pub(super) fn pop_adaptive_serial_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
     let cur_dual = st.current_dual_bound(None);
     let mode = select_node_mode(st.inc.min_obj, cur_dual);
     if should_force_best_bound(mode, st.nodes_processed) && !st.open_nodes.is_empty() {
@@ -130,7 +131,7 @@ pub(super) fn within_best_bound_frontier(
 }
 
 /// Pushes a single preferred child either into `active_plunge` or `open_nodes` per [`NodeSelectionMode`].
-pub(super) fn push_adaptive_single_child(st: &mut TreeState, child: SearchNode) {
+pub(super) fn push_adaptive_single_child(st: &mut TreeState<'_, '_>, child: SearchNode) {
     let cur_dual = st.current_dual_bound(Some(child.dual_bound));
     let mode = select_node_mode(st.inc.min_obj, cur_dual);
     let cap = max_plunge_depth_for_mode(mode);
@@ -246,7 +247,10 @@ pub(super) enum RestartExec {
 }
 
 /// Checks deterministic restart triggers and executes a sound mid-tree restart if warranted.
-pub(super) fn maybe_run_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> RestartExec {
+pub(super) fn maybe_run_search_restart(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+) -> RestartExec {
     if !env.config.toggles.is_enabled(Component::Restarts) || !can_safely_restart(st) {
         return RestartExec::NoRestart;
     }
@@ -263,7 +267,7 @@ pub(super) fn maybe_run_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) ->
     execute_search_restart(env, st)
 }
 
-fn can_safely_restart(st: &TreeState) -> bool {
+fn can_safely_restart(st: &TreeState<'_, '_>) -> bool {
     !st.incomplete
         && !st.worker_failed
         && st.unresolved_nodes.is_empty()
@@ -273,7 +277,7 @@ fn can_safely_restart(st: &TreeState) -> bool {
 
 /// Executes a sound tree restart preserving incumbents, pseudocosts, conflict clauses,
 /// global root bounds, and certified dual bound.
-pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> RestartExec {
+pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> RestartExec {
     if !can_safely_restart(st) {
         return RestartExec::NoRestart;
     }
@@ -286,10 +290,14 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
         return RestartExec::TreeFinished;
     }
 
-    if !st
+    let prop_mark = ProfileMark::start();
+    let prop_ok = st
         .fbbt
-        .propagate_all(&st.reduced, &st.lp, &mut st.root_lb, &mut st.root_ub)
-    {
+        .propagate_all(&st.reduced, &st.lp, &mut st.root_lb, &mut st.root_ub);
+    st.metrics
+        .profiler
+        .record(ProfileComponent::Propagation, prop_mark);
+    if !prop_ok {
         let dbg_better = env.debug_sol.is_some_and(|dbg| {
             st.inc
                 .min_obj
@@ -355,7 +363,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
 /// Returns `false` iff the combined common deductions prove the node domain empty.
 pub(super) fn apply_sb_common_deductions(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     extra_changes: Option<&mut Vec<BoundChange>>,
     deductions: &[BoundChange],
     is_root: bool,
@@ -409,7 +417,7 @@ pub(super) fn apply_sb_common_deductions(
 /// Shared tree-level strong-branching / pseudocost selector used by both root seeding and serial nodes.
 pub(super) fn select_tree_branch_decision(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     depth: u32,
     parent_min_obj: f64,
     primal: &[f64],
@@ -457,6 +465,7 @@ pub(super) fn select_tree_branch_decision(
             lp_iters: &mut st.metrics.lp_iters,
             sb_lp_iters: &mut st.sb_lp_iters,
             telemetry: &mut st.metrics.telemetry,
+            profiler: &mut st.metrics.profiler,
         },
     )
 }
@@ -464,7 +473,7 @@ pub(super) fn select_tree_branch_decision(
 /// Seeds initial B&B children from the solved root LP with sound common deductions and certified duals.
 pub(super) fn seed_root_children(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     root_primal: &[f64],
     root_basis: &Arc<Basis>,
     root_min_obj: f64,
@@ -566,7 +575,7 @@ pub(super) fn seed_root_children(
 /// Pushes both children of a serial B&B branch using certified child duals and adaptive plunging.
 pub(super) fn push_serial_branch_children(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     meta: &BranchParentMeta<'_>,
     extra_changes: Vec<BoundChange>,
     cert_duals: (Option<f64>, Option<f64>),
@@ -604,7 +613,7 @@ pub(super) fn push_serial_branch_children(
 
 /// Pushes a single child (or restarted root) via adaptive plunging or directly onto `open_nodes`.
 pub(super) fn push_domain_fixed_child(
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     parent_id: Option<NodeId>,
     child_depth: u32,
     objs: (f64, f64),
@@ -820,7 +829,8 @@ mod tests {
             budget: Budget::deterministic(None, None),
             obj_is_integral: true,
         };
-        let RootOutcome::Ready(ready) = solve_root_with_restarts(&root_env, sp, Vec::new(), None)
+        let mut trace = crate::trace_log::TraceLog::default();
+        let RootOutcome::Ready(ready) = solve_root_with_restarts(&root_env, sp, &mut trace, None)
         else {
             return None;
         };
@@ -833,7 +843,8 @@ mod tests {
             effective_node_limit: None,
             num_workers: 1,
         };
-        let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(*ready, 1, None);
+        let (mut st, root_primal, root_basis, root_obj) =
+            TreeState::from_root(*ready, 1, &mut trace, None);
         let root_min_obj = crate::search::types::to_min_obj(prob.obj_sense, root_obj);
         assert!(seed_root_children(
             &env,

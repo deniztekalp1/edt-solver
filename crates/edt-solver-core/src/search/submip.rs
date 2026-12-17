@@ -191,7 +191,7 @@ pub(super) fn apply_local_reduced_cost_fixing(
 /// Applies node-level local reduced-cost fixing on `[st.node_lb, st.node_ub]`.
 pub(super) fn try_serial_local_rc_fix(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     lp_sol: &LpSolution,
     extra_changes: &mut Vec<BoundChange>,
     dbg_in_node: bool,

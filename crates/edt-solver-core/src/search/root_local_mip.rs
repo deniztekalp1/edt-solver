@@ -14,7 +14,7 @@ const LOCAL_MIP_MAX_NNZ: usize = 2_000_000;
 
 fn dispatch_local_mip(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     lp: &LpProblem,
     init_x: Option<&[f64]>,
     lp_solver: Option<&mut DualSimplexSolver>,
@@ -37,14 +37,14 @@ fn dispatch_local_mip(
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
         },
     );
 }
 
 pub(super) fn run_pre_lp_local_mip(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
     int_vars: &[usize],
 ) {
@@ -74,7 +74,7 @@ pub(super) fn run_pre_lp_local_mip(
 
 pub(super) fn run_root_local_mip(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     scale: f64,
 ) {

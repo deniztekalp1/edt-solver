@@ -3,6 +3,7 @@ use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
+use crate::profiler::ComponentProfiler;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::replay::WorkerReplaySnap;
@@ -123,6 +124,7 @@ pub(super) struct VirtualSlotOutcome {
     pub(super) carry_next: Option<SearchNode>,
     pub(super) worker_work: u64,
     pub(super) lp_tel: LpTelemetry,
+    pub(super) profiler: ComponentProfiler,
 }
 
 struct RoundJob {
@@ -327,7 +329,7 @@ impl Drop for ParallelTreePool {
 
 pub(super) fn dispatch_tree_round(
     env: &TreeEnv<'_>,
-    st: &mut TreeState,
+    st: &mut TreeState<'_, '_>,
     params: RoundParams,
     inputs: Vec<SlotInput>,
 ) -> (Vec<Option<VirtualSlotOutcome>>, bool) {

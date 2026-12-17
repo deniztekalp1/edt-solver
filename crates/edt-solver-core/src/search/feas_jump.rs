@@ -309,12 +309,14 @@ pub fn try_feasibility_jump_with_bounds(
             };
             obj_improve::run_obj_improvement_phase(&mut obj_ctx, lp_solver, lp_iters);
         }
+        crate::work::add(work_ops.max(1));
         return match (inc.orig_obj, inc.orig_sol) {
             (Some(obj), Some(sol)) => Some((obj, sol)),
             _ => None,
         };
     }
 
+    crate::work::add(work_ops.max(1));
     None
 }
 

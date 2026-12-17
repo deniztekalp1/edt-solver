@@ -5,9 +5,12 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 /// Objective optimization direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ObjSense {
+    #[default]
+    #[serde(rename = "min", alias = "Minimize", alias = "minimize")]
     Minimize,
+    #[serde(rename = "max", alias = "Maximize", alias = "maximize")]
     Maximize,
 }
 

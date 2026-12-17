@@ -29,7 +29,7 @@ fn heur_time_scale(env: &RootEnv<'_>) -> f64 {
 
 fn run_root_lp_heur<F>(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     comp: Component,
     opts: (bool, f64, u64, Option<f64>),
@@ -69,14 +69,14 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
         },
     )
 }
 
 pub(super) fn run_pre_cut_heuristics(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
@@ -137,7 +137,7 @@ pub(super) fn run_pre_cut_heuristics(
 
 pub(super) fn run_root_heuristics_phase(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
@@ -176,7 +176,7 @@ pub(super) fn run_root_heuristics_phase(
 
 fn run_root_diving_phase(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
@@ -250,7 +250,7 @@ fn run_root_diving_phase(
 
 fn run_root_heavy_heuristics(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
     inc_before_phase: Option<f64>,
@@ -292,7 +292,7 @@ fn run_root_heavy_heuristics(
                 },
                 |sol| {
                     st.inc
-                        .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                        .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
                 },
             );
         }
@@ -326,7 +326,12 @@ fn run_root_heavy_heuristics(
     run_root_incumbent_polish(env, st, iter, restart_idx, inc_before_phase);
 }
 
-fn run_root_feas_pump(env: &RootEnv<'_>, st: &mut RootState, iter: &mut RootIterData, scale: f64) {
+fn run_root_feas_pump(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    scale: f64,
+) {
     let rem_fp = env.budget.remaining_secs();
     if st.inc.min_obj.is_some()
         || rem_fp <= 0.25
@@ -347,7 +352,7 @@ fn run_root_feas_pump(env: &RootEnv<'_>, st: &mut RootState, iter: &mut RootIter
 
 fn run_root_incumbent_polish(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
     inc_before_phase: Option<f64>,
@@ -401,7 +406,7 @@ fn run_root_incumbent_polish(
 
 fn run_root_1opt_polish(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
     inc_changed: bool,
@@ -448,14 +453,14 @@ fn run_root_1opt_polish(
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
         },
     );
 }
 
 fn run_root_2opt_swap_polish(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
     cap_s: f64,
@@ -504,14 +509,14 @@ fn run_root_2opt_swap_polish(
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
         },
     );
 }
 
 fn run_root_submip<F>(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &RootIterData,
     comp: Component,
     opts: (u64, f64, u64),
@@ -544,7 +549,7 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, &mut st.trace)
+                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
         },
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
@@ -553,7 +558,7 @@ where
 
 fn run_root_rins_submip_polish(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     iter: &RootIterData,
     restart_idx: u32,
 ) {
@@ -592,7 +597,7 @@ fn run_root_rins_submip_polish(
 /// Runs periodic node-level heuristics in serial B&B. Returns `true` if node is now pruned by bound.
 pub(super) fn run_serial_node_heuristics(
     env: &crate::search::TreeEnv<'_>,
-    st: &mut crate::search::TreeState,
+    st: &mut crate::search::TreeState<'_, '_>,
     node_id: NodeId,
     node_safe_min_dual: f64,
     lp_sol: &LpSolution,

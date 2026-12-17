@@ -25,10 +25,12 @@ pub(super) fn detect_structural_symmetries(
 ) -> StructuralSymmetries {
     let mut ops = 0u64;
     let Some((col_color, row_color)) = run_wl_refinement(model, &mut ops, MAX_SYM_OPS / 2) else {
+        crate::work::add(ops.max(1));
         return StructuralSymmetries::default();
     };
     let seed_classes = select_seed_classes(model, &col_color, interchangeable_col);
     if seed_classes.is_empty() {
+        crate::work::add(ops.max(1));
         return StructuralSymmetries::default();
     }
 
@@ -45,6 +47,7 @@ pub(super) fn detect_structural_symmetries(
         }
         explore_seed_class(model, (&col_color, &row_color), &class_cols, &mut ctx);
     }
+    crate::work::add(ctx.ops.max(1));
     ctx.out
 }
 

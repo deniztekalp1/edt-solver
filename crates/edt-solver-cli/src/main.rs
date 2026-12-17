@@ -6,6 +6,8 @@
 //! - `3`: Solver terminated with `Unknown` status.
 //! - `10`: Verification failure, parse error, or I/O error.
 
+mod outputs;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use edt_solver_core::budget::{Budget, Timer};
 use edt_solver_core::gpu::{GpuBackend, GpuPrimalConfig, run_batched_primal_search};
@@ -16,16 +18,19 @@ use edt_solver_core::lp::{
 use edt_solver_core::paranoia::DebugSolution;
 use edt_solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
 use edt_solver_core::replay_trace::{DEFAULT_REPLAY_TRACE_MAX_BYTES, ReplayTraceConfig};
-use edt_solver_core::solve::{SolveConfig, SolveOutput, solve_mip};
-use edt_solver_core::stats::SolveStatus;
+use edt_solver_core::solve::{SolveConfig, solve_mip_with_trace_sink};
+use edt_solver_core::stats::{SolveStatus, TraceEvent};
 use edt_solver_core::toggles::SolverToggles;
 use edt_solver_mps::read_mps_file;
 use edt_solver_verify::{CheckTolerances, check_solution, read_sol_file, write_sol_file};
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use outputs::{
+    LiveTraceWriter, install_interrupt_handler, verify_and_write_solution, write_diagnostic_outputs,
+};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
+
+const DEFAULT_HEARTBEAT_S: f64 = 2.0;
 
 #[derive(Debug, Parser)]
 #[command(name = "edt-solver", version, about = "Open-source Rust MIP solver")]
@@ -40,6 +45,18 @@ fn parse_time_limit(raw: &str) -> Result<f64, String> {
         .map_err(|_| format!("invalid --time-limit '{raw}'"))?;
     if !val.is_finite() || val < 0.0 {
         return Err(format!("--time-limit must be finite and >= 0, got '{raw}'"));
+    }
+    Ok(val)
+}
+
+fn parse_heartbeat_s(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --heartbeat-s '{raw}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "--heartbeat-s must be finite and >= 0, got '{raw}'"
+        ));
     }
     Ok(val)
 }
@@ -79,9 +96,12 @@ struct SolveArgs {
     /// Write machine-readable JSON stats.
     #[arg(long)]
     json_out: Option<PathBuf>,
-    /// Write structured JSONL trace events for debugging.
+    /// Write structured JSONL trace events live as they occur.
     #[arg(long)]
     trace_jsonl: Option<PathBuf>,
+    /// Live heartbeat interval in seconds when `--trace-jsonl` is enabled (0 disables; default 2.0).
+    #[arg(long, value_parser = parse_heartbeat_s)]
+    heartbeat_s: Option<f64>,
     /// Write opt-in versioned, byte-bounded counterfactual replay trace JSONL.
     #[arg(long)]
     replay_trace: Option<PathBuf>,
@@ -236,6 +256,9 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
 }
 
 fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
+    install_interrupt_handler()?;
+    edt_solver_core::budget::clear_interrupt();
+
     let parse_timer = Timer::start();
     let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
     let parse_s = parse_timer.elapsed_s();
@@ -280,11 +303,37 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         }),
     };
 
-    let mut output = solve_mip(&problem, &config);
+    let mut live_trace = args
+        .trace_jsonl
+        .as_deref()
+        .map(LiveTraceWriter::create)
+        .transpose()?;
+    let heartbeat_interval = if live_trace.is_some() {
+        let iv = args.heartbeat_s.unwrap_or(DEFAULT_HEARTBEAT_S);
+        (iv > 0.0).then_some(iv)
+    } else {
+        None
+    };
+
+    let mut output = if let Some(ref mut writer) = live_trace {
+        let mut sink = |ev: &TraceEvent| writer.write_event(ev);
+        solve_mip_with_trace_sink(&problem, &config, Some(&mut sink), heartbeat_interval)
+    } else {
+        solve_mip_with_trace_sink(&problem, &config, None, None)
+    };
+    if let Some(writer) = live_trace {
+        writer.finish()?;
+    }
+
     output.stats.phases.parse_s = parse_s;
     output.stats.wall_time_s += parse_s;
 
-    write_solve_outputs(args, &problem, &output)?;
+    write_diagnostic_outputs(
+        args.json_out.as_deref(),
+        args.replay_trace.as_deref(),
+        &output,
+    )?;
+    verify_and_write_solution(args.sol_out.as_deref(), &problem, &output)?;
 
     if !args.quiet {
         println!(
@@ -309,70 +358,10 @@ fn exit_code_for_status(status: SolveStatus) -> ExitCode {
         SolveStatus::TimeLimit
         | SolveStatus::NodeLimit
         | SolveStatus::IterationLimit
-        | SolveStatus::WorkLimit => ExitCode::from(2),
+        | SolveStatus::WorkLimit
+        | SolveStatus::Interrupted => ExitCode::from(2),
         SolveStatus::Unknown => ExitCode::from(3),
     }
-}
-
-fn write_solve_outputs(
-    args: &SolveArgs,
-    problem: &edt_solver_core::problem::MipProblem,
-    output: &SolveOutput,
-) -> Result<(), String> {
-    if let Some(ref sol) = output.solution {
-        let report = check_solution(
-            problem,
-            &sol.values,
-            Some(sol.obj_value),
-            CheckTolerances::default(),
-        );
-        if !report.passed {
-            return Err(format!(
-                "internal solution check failed: {}",
-                report.failures.join("; ")
-            ));
-        }
-        if let Some(sol_path) = args.sol_out.as_deref() {
-            write_sol_file(sol_path, problem, sol)
-                .map_err(|e| format!("failed to write .sol: {e}"))?;
-        }
-    }
-
-    if let Some(json_path) = args.json_out.as_deref() {
-        let file =
-            File::create(json_path).map_err(|e| format!("failed to create --json-out: {e}"))?;
-        serde_json::to_writer_pretty(BufWriter::new(file), &output.stats)
-            .map_err(|e| format!("failed to serialize stats JSON: {e}"))?;
-    }
-
-    if let Some(trace_path) = args.trace_jsonl.as_deref() {
-        let mut writer = BufWriter::new(
-            File::create(trace_path).map_err(|e| format!("failed to create --trace-jsonl: {e}"))?,
-        );
-        for ev in &output.trace {
-            let line = serde_json::to_string(ev)
-                .map_err(|e| format!("failed to serialize trace event: {e}"))?;
-            writeln!(writer, "{line}").map_err(|e| format!("failed to write trace event: {e}"))?;
-        }
-    }
-
-    if let Some(replay_path) = args.replay_trace.as_deref() {
-        let trace = output
-            .replay_trace
-            .as_ref()
-            .ok_or_else(|| "missing replay trace output".to_string())?;
-        let mut writer = BufWriter::new(
-            File::create(replay_path)
-                .map_err(|e| format!("failed to create --replay-trace: {e}"))?,
-        );
-        for rec in &trace.records {
-            let line = serde_json::to_string(rec)
-                .map_err(|e| format!("failed to serialize replay record: {e}"))?;
-            writeln!(writer, "{line}")
-                .map_err(|e| format!("failed to write replay record: {e}"))?;
-        }
-    }
-    Ok(())
 }
 
 fn run_inspect(mps: &Path, json: bool) -> Result<ExitCode, String> {
@@ -844,6 +833,7 @@ mod tests {
             SolveStatus::NodeLimit,
             SolveStatus::IterationLimit,
             SolveStatus::WorkLimit,
+            SolveStatus::Interrupted,
         ] {
             assert_eq!(dbg(exit_code_for_status(status)), dbg(ExitCode::from(2)));
         }
@@ -851,5 +841,91 @@ mod tests {
             dbg(exit_code_for_status(SolveStatus::Unknown)),
             dbg(ExitCode::from(3))
         );
+    }
+
+    #[test]
+    fn cli_parses_and_validates_heartbeat_s_flag() {
+        use super::{Cli, Command};
+        use clap::Parser;
+
+        for bad in ["nan", "inf", "-0.5"] {
+            assert!(
+                Cli::try_parse_from(["edt-solver", "solve", "dummy.mps", "--heartbeat-s", bad])
+                    .is_err(),
+                "accepted invalid --heartbeat-s {bad}"
+            );
+        }
+        let parsed = Cli::try_parse_from([
+            "edt-solver",
+            "solve",
+            "dummy.mps",
+            "--trace-jsonl",
+            "t.jsonl",
+            "--heartbeat-s",
+            "0.25",
+        ]);
+        assert!(parsed.is_ok(), "failed to parse --heartbeat-s: {parsed:?}");
+        if let Ok(cli) = parsed {
+            match cli.command {
+                Command::Solve(args) => assert_eq!(args.heartbeat_s, Some(0.25)),
+                other => assert!(matches!(other, Command::Solve(_))),
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostic_outputs_persist_when_solution_verification_fails() {
+        use super::outputs::{verify_and_write_solution, write_diagnostic_outputs};
+        use edt_solver_core::solve::Solution;
+        use std::fs;
+
+        let prob = MipProblem::new(
+            "check_fail_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -1.0,
+            }],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.0,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            }],
+        );
+        let mut out = solve_mip(&prob, &SolveConfig::default());
+        out.solution = Some(Solution {
+            obj_value: -1.0,
+            values: vec![1.0],
+        });
+
+        let dir = std::env::temp_dir().join("edt_solver_write_before_check_test");
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let json_path = dir.join("stats.json");
+        let sol_path = dir.join("bad.sol");
+
+        assert!(write_diagnostic_outputs(Some(&json_path), None, &out).is_ok());
+        let res = verify_and_write_solution(Some(&sol_path), &prob, &out);
+        assert!(res.is_err(), "infeasible solution must fail verification");
+        assert!(
+            json_path.exists(),
+            "--json-out must still be written before solution check fails"
+        );
+        assert!(
+            !sol_path.exists(),
+            "--sol-out must NOT be written when solution check fails"
+        );
+        let decoded: Result<SolveStats, _> =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap_or_default());
+        assert!(decoded.is_ok(), "atomic --json-out must be valid JSON");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

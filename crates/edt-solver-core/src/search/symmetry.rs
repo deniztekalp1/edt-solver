@@ -65,7 +65,10 @@ impl SymmetryData {
         };
 
         let mut newly_fixed: Vec<BoundChange> = Vec::new();
+        let pass_work =
+            (self.interchangeable_orbits.len() + self.lex_block_families.len()).max(1) as u64;
         for _ in 0..8 {
+            crate::work::add(pass_work);
             newly_fixed.clear();
             if !self.propagate_interchangeable_pass(node_lb, node_ub, &mut newly_fixed)
                 || !self.propagate_lex_blocks_pass(node_lb, node_ub, &mut newly_fixed)
@@ -182,6 +185,7 @@ impl SymmetryData {
         {
             return Vec::new();
         }
+        crate::work::add(self.orbital_involutions.len().max(1) as u64);
 
         let active_invs: Vec<usize> = self
             .orbital_involutions
@@ -337,6 +341,7 @@ pub(super) fn detect_and_apply_root_symmetry(
     let Some(model) = build_symmetry_model(reduced, &lp.col_lb, &lp.col_ub) else {
         return Ok(SymmetryData::default());
     };
+    crate::work::add((model.num_cols + model.num_rows).max(1) as u64);
 
     let raw_orbits = detect_interchangeable_orbits(&model);
     let mut interchangeable_col = vec![false; model.num_cols];
@@ -624,24 +629,15 @@ fn col_moved_by_orbital(c: u32, families: &[BlockFamily], invs: &[VerifiedInvolu
 }
 
 fn apply_involution_col(inv: &VerifiedInvolution, col: u32) -> Option<u32> {
-    for &(u, v) in &inv.col_pairs {
-        if u == col {
-            return Some(v);
-        }
-        if v == col {
-            return Some(u);
-        }
-    }
-    None
+    inv.col_pairs
+        .iter()
+        .find_map(|&(u, v)| (u == col).then_some(v).or_else(|| (v == col).then_some(u)))
 }
 
 fn find_col_in_block_group(fam: &BlockFamily, group: &[usize], col: u32) -> Option<usize> {
-    for &blk_idx in group {
-        if let Some(pos) = fam.blocks[blk_idx].iter().position(|&c| c == col) {
-            return Some(pos);
-        }
-    }
-    None
+    group
+        .iter()
+        .find_map(|&blk_idx| fam.blocks[blk_idx].iter().position(|&c| c == col))
 }
 
 #[cfg(test)]

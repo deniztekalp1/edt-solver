@@ -362,10 +362,12 @@ impl DualSimplexSolver {
 
     #[inline]
     pub(super) fn is_cancelled(&self) -> bool {
-        self.config
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        crate::budget::is_interrupted()
+            || self
+                .config
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 
     /// Drains and returns accumulated LP telemetry since construction or the previous drain.
@@ -2163,6 +2165,7 @@ impl DualSimplexSolver {
         mode: SafeDualMode,
     ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
         let want_safe_bound = !matches!(mode, SafeDualMode::Skip);
+        let sd_mark = want_safe_bound.then(crate::profiler::ProfileMark::start);
         let (mut row_duals, mut rc, mut safe) =
             self.eval_unscaled_safe_dual(obj_override, want_safe_bound);
         if matches!(mode, SafeDualMode::AllowRefactor)
@@ -2191,6 +2194,13 @@ impl DualSimplexSolver {
                 try_recover_safe_dual(&safe_in, &row_duals, &rc, &self.basic_vars, scales, |dy| {
                     factor.btran_dense(dy);
                 });
+        }
+        if let Some(mark) = sd_mark {
+            let (dt, dw) = mark.elapsed();
+            self.solve_telemetry.safe_dual_calls += 1;
+            self.solve_telemetry.safe_dual_time_s += dt;
+            self.solve_telemetry.safe_dual_work =
+                self.solve_telemetry.safe_dual_work.saturating_add(dw);
         }
         (row_duals, rc, safe)
     }

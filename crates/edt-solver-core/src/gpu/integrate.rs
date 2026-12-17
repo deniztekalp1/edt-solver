@@ -6,10 +6,13 @@ use crate::index::NodeId;
 use crate::lp::{LpProblem, ScaledLpModel};
 use crate::presolve::{PresolveMap, PresolveOutput};
 use crate::problem::{MipProblem, ObjSense};
+use crate::profiler::{ComponentProfile, ProfileComponent, ProfileMark, merge_profile_maps};
 use crate::reformulate::lattice::{gap_closed_min, to_min_val};
 use crate::solve::Solution;
-use crate::stats::{SolveStatus, TraceEvent};
+use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
+use crate::trace_log::TraceLog;
 use crate::types::VerifiedOutcome;
+use std::collections::BTreeMap;
 
 /// Result returned by [`run_gpu_primal_epoch`] for pre-search solver integration.
 #[derive(Debug, Clone)]
@@ -53,10 +56,12 @@ pub(crate) enum GpuPreSearch {
     EarlyOptimal {
         outcome: VerifiedOutcome,
         heuristics_s: f64,
+        heuristics_work: u64,
     },
     Carry {
         sol: Option<Solution>,
         heuristics_s: f64,
+        heuristics_work: u64,
         elapsed_s: f64,
     },
 }
@@ -70,18 +75,19 @@ pub(crate) fn run_gpu_pre_search(
     budget: Budget,
     solve_timer: Timer,
     fallback_dual: Option<f64>,
-    trace: &mut Vec<TraceEvent>,
+    trace: &mut TraceLog<'_>,
 ) -> GpuPreSearch {
     if budget.is_time_exceeded() || pre.reduced.num_vars() == 0 {
         return GpuPreSearch::Carry {
             sol: None,
             heuristics_s: 0.0,
+            heuristics_work: 0,
             elapsed_s: 0.0,
         };
     }
-    let gt = Timer::start();
+    let mark = ProfileMark::start();
     let res = run_gpu_primal_epoch(problem, &pre.reduced, &pre.map, seed);
-    let heuristics_s = gt.elapsed_s();
+    let (heuristics_s, heuristics_work) = mark.elapsed();
     let elapsed_s = solve_timer.elapsed_s();
 
     if let Some(ref sol) = res.best_solution
@@ -106,12 +112,14 @@ pub(crate) fn run_gpu_pre_search(
         return GpuPreSearch::EarlyOptimal {
             outcome,
             heuristics_s,
+            heuristics_work,
         };
     }
 
     GpuPreSearch::Carry {
         sol: res.best_solution,
         heuristics_s,
+        heuristics_work,
         elapsed_s,
     }
 }
@@ -122,17 +130,31 @@ pub(crate) fn apply_gpu_post_search(
     outcome: VerifiedOutcome,
     carried: Option<GpuPreSearch>,
     heuristics_s: &mut f64,
+    telemetry: &mut SubsystemTelemetry,
     trace: &mut Vec<TraceEvent>,
 ) -> VerifiedOutcome {
     let Some(GpuPreSearch::Carry {
         sol,
         heuristics_s: gpu_s,
+        heuristics_work,
         elapsed_s,
     }) = carried
     else {
         return outcome;
     };
     *heuristics_s += gpu_s;
+    if gpu_s > 0.0 || heuristics_work > 0 {
+        let mut gpu_prof = BTreeMap::new();
+        gpu_prof.insert(
+            ProfileComponent::Heuristics.as_str().to_string(),
+            ComponentProfile {
+                calls: 1,
+                time_s: gpu_s,
+                work_units: heuristics_work,
+            },
+        );
+        merge_profile_maps(&mut telemetry.profiler, &gpu_prof);
+    }
     if let Some(ref s) = sol {
         trace.insert(
             1.min(trace.len()),
@@ -187,6 +209,7 @@ pub fn merge_gpu_incumbent(
             | SolveStatus::NodeLimit
             | SolveStatus::IterationLimit
             | SolveStatus::WorkLimit
+            | SolveStatus::Interrupted
             | SolveStatus::Unknown
     ) && dual.is_some_and(|d| {
         gap_closed_min(

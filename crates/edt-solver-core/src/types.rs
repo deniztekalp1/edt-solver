@@ -162,6 +162,7 @@ impl VerifiedOutcome {
             | SolveStatus::NodeLimit
             | SolveStatus::IterationLimit
             | SolveStatus::WorkLimit
+            | SolveStatus::Interrupted
             | SolveStatus::Unknown => {
                 // Keep primal_bound and solution strictly paired.
                 let (p, s) = match (primal_bound, solution) {

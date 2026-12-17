@@ -26,6 +26,7 @@ pub mod local_mip;
 mod local_mip_model;
 mod local_mip_moves;
 mod node;
+mod node_lp;
 mod parallel;
 mod parallel_pool;
 pub mod polish;
@@ -42,24 +43,20 @@ mod symmetry_detect;
 mod symmetry_model;
 mod symmetry_verify;
 mod telemetry;
+mod tree_state;
 mod types;
 mod worker;
 
-pub use crate::search::types::{CutHook, SearchConfig, SearchOutput, SearchProblem};
+pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
 
 use crate::budget::Budget;
-use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
 use crate::replay_trace::{ReplayHeader, ReplayRecorder};
 use crate::search::branching::{PseudocostVariance, SbScratch};
-use crate::search::conflict::{
-    ConflictModel, ConflictPool, ConflictWorkspace, FarkasLearnResult, WatchState,
-    learn_conflict_from_node, learn_farkas_conflict,
-};
-use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
+use crate::search::conflict::{ConflictPool, ConflictWorkspace, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
@@ -72,10 +69,12 @@ use crate::search::restart::{
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
+use crate::search::tree_state::check_stop_limits;
 use crate::search::types::{
-    IncumbentTracker, Pseudocosts, SearchNode, gap_closed, is_objective_integral, to_min_obj,
+    IncumbentTracker, Pseudocosts, SearchNode, is_objective_integral, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
+use crate::trace_log::TraceLog;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
@@ -106,7 +105,7 @@ struct TreeEnv<'a> {
 }
 
 /// Mutable state owned by the B&B tree loop.
-struct TreeState {
+struct TreeState<'a, 'b> {
     reduced: MipProblem,
     map: PresolveMap,
     lp: LpProblem,
@@ -138,7 +137,7 @@ struct TreeState {
     root_min_dual: f64,
     inc: IncumbentTracker,
     metrics: SearchMetrics,
-    trace: Vec<TraceEvent>,
+    trace: &'a mut TraceLog<'b>,
     par_pool: Option<ParallelTreePool>,
     carried_plunge: Vec<Option<SearchNode>>,
     carry_steps: Vec<u32>,
@@ -157,10 +156,11 @@ struct TreeState {
     replay_base_ub: Vec<f64>,
 }
 
-impl TreeState {
+impl<'a, 'b> TreeState<'a, 'b> {
     fn from_root(
         ready: RootReady,
         num_workers: usize,
+        trace: &'a mut TraceLog<'b>,
         replay_header: Option<ReplayHeader>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
@@ -224,7 +224,7 @@ impl TreeState {
             root_min_dual: ready.root_min_dual,
             inc: ready.inc,
             metrics: ready.metrics,
-            trace: ready.trace,
+            trace,
             par_pool: None,
             carried_plunge,
             carry_steps,
@@ -243,215 +243,6 @@ impl TreeState {
             replay_base_ub,
         };
         (state, root_primal, root_basis, root_obj)
-    }
-
-    fn maybe_propagate_global_units(&mut self) -> bool {
-        if self.global_unit_fixings >= self.last_global_prop_fixings + 4 {
-            self.last_global_prop_fixings = self.global_unit_fixings;
-            if !self.fbbt.propagate_all_with_conflicts(
-                &self.reduced,
-                &self.lp,
-                &mut self.root_lb,
-                &mut self.root_ub,
-                &mut self.conflicts,
-            ) {
-                return false;
-            }
-            self.conflicts
-                .notify_root_fix(0, &self.root_lb, &self.root_ub);
-        }
-        true
-    }
-
-    pub(super) fn handle_fbbt_infeasible(&mut self, env: &TreeEnv<'_>, node: &SearchNode) -> bool {
-        if node.depth > MAX_CONFLICT_DEPTH {
-            return false;
-        }
-        let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
-            lp: &self.lp,
-            debug_sol: env.debug_sol,
-        };
-        match analyze_fbbt_uip_conflict(
-            &model,
-            &mut self.root_lb,
-            &mut self.root_ub,
-            (&self.node_lb, &self.node_ub),
-            &mut self.fbbt.trail,
-            &mut self.conflicts,
-        ) {
-            UipLearnResult::GlobalInfeasible => return true,
-            UipLearnResult::UnitFixed => {
-                self.global_unit_fixings += 1;
-                return !self.maybe_propagate_global_units();
-            }
-            UipLearnResult::ClauseAdded => {}
-            UipLearnResult::NoClause => learn_conflict_from_node(
-                &model,
-                &mut self.root_lb,
-                &mut self.root_ub,
-                &node.bound_changes,
-                true,
-                &mut self.conflict_ws,
-                (&mut self.fbbt, &mut self.conflicts),
-            ),
-        }
-        false
-    }
-
-    fn handle_lp_infeasible(
-        &mut self,
-        env: &TreeEnv<'_>,
-        node: &SearchNode,
-        farkas_ray: Option<&[(usize, f64)]>,
-        w_bounds: (&[f64], &[f64]),
-        use_trail: bool,
-    ) -> bool {
-        let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
-            lp: &self.lp,
-            debug_sol: env.debug_sol,
-        };
-        let mut learned_via_farkas = false;
-        if let Some(ray) = farkas_ray {
-            let trail = use_trail.then_some(&mut self.fbbt.trail);
-            match learn_farkas_conflict(
-                &model,
-                ray,
-                (&mut self.root_lb, &mut self.root_ub),
-                w_bounds,
-                trail,
-                &mut self.conflict_ws,
-                &mut self.conflicts,
-            ) {
-                FarkasLearnResult::GlobalInfeasible => return true,
-                FarkasLearnResult::UnitFixed => {
-                    learned_via_farkas = true;
-                    self.global_unit_fixings += 1;
-                }
-                FarkasLearnResult::ClauseAdded => learned_via_farkas = true,
-                FarkasLearnResult::NoClause => {}
-            }
-        }
-        if !learned_via_farkas && node.depth <= MAX_CONFLICT_DEPTH {
-            learn_conflict_from_node(
-                &model,
-                &mut self.root_lb,
-                &mut self.root_ub,
-                &node.bound_changes,
-                false,
-                &mut self.conflict_ws,
-                (&mut self.fbbt, &mut self.conflicts),
-            );
-        }
-        !self.maybe_propagate_global_units()
-    }
-
-    #[inline]
-    pub(super) fn carried_plunge_count(&self) -> usize {
-        self.carried_plunge.iter().filter(|s| s.is_some()).count()
-    }
-
-    #[inline]
-    pub(super) fn total_open_nodes(&self) -> usize {
-        self.open_nodes.len()
-            + usize::from(self.active_plunge.is_some())
-            + self.carried_plunge_count()
-    }
-
-    #[inline]
-    pub(super) fn record_open_nodes(&mut self) {
-        let open = self.total_open_nodes();
-        if open > self.metrics.telemetry.search.peak_open_nodes {
-            self.metrics.telemetry.search.peak_open_nodes = open;
-        }
-    }
-
-    pub(super) fn record_unresolved_dual_node(
-        &mut self,
-        id: NodeId,
-        depth: u32,
-        dual_bound: f64,
-    ) -> bool {
-        self.record_unresolved_node(SearchNode::unresolved_dual(id, depth, dual_bound))
-    }
-
-    pub(super) fn record_unresolved_node(&mut self, node: SearchNode) -> bool {
-        self.metrics.telemetry.search.numerical_errors += 1;
-        if self
-            .inc
-            .min_obj
-            .is_some_and(|bm| gap_closed(bm, node.dual_bound))
-        {
-            self.metrics.telemetry.search.nodes_pruned_bound += 1;
-            self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
-            return false;
-        }
-        self.unresolved_nodes.push(node);
-        if self.unresolved_nodes.len() >= MAX_UNRESOLVED_NODES {
-            self.incomplete = true;
-            self.stop_reason = SolveStatus::Unknown;
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn fathom_unresolved_nodes(&mut self) {
-        if self.unresolved_nodes.is_empty() {
-            return;
-        }
-        let Some(best_min) = self.inc.min_obj else {
-            return;
-        };
-        let before = self.unresolved_nodes.len();
-        self.unresolved_nodes
-            .retain(|n| !gap_closed(best_min, n.dual_bound));
-        let fathomed = (before - self.unresolved_nodes.len()) as u64;
-        if fathomed > 0 {
-            self.metrics.telemetry.search.nodes_pruned_bound += fathomed;
-            self.metrics.telemetry.search.unresolved_nodes_fathomed += fathomed;
-        }
-    }
-
-    pub(super) fn try_accept_incumbent(
-        &mut self,
-        orig_problem: &MipProblem,
-        orig_vals: Vec<f64>,
-        node_id: NodeId,
-        budget: Budget,
-    ) -> bool {
-        let accepted =
-            self.inc
-                .try_accept(orig_problem, orig_vals, node_id, budget, &mut self.trace);
-        if accepted {
-            self.fathom_unresolved_nodes();
-        }
-        accepted
-    }
-
-    pub(super) fn current_dual_bound(&self, extra_node_dual: Option<f64>) -> f64 {
-        let mut min_db = extra_node_dual.unwrap_or(f64::INFINITY);
-        if let Some(ref p_node) = self.active_plunge {
-            min_db = min_db.min(p_node.dual_bound);
-        }
-        for c_node in self.carried_plunge.iter().flatten() {
-            min_db = min_db.min(c_node.dual_bound);
-        }
-        if let Some(top) = self.open_nodes.peek() {
-            min_db = min_db.min(top.dual_bound);
-        }
-        for u in &self.unresolved_nodes {
-            min_db = min_db.min(u.dual_bound);
-        }
-        if let Some(lost_db) = self.lost_node_min_dual {
-            min_db = min_db.min(lost_db);
-        }
-        if !min_db.is_finite() {
-            min_db = self.root_min_dual;
-        }
-        min_db
     }
 
     fn finish(mut self) -> SearchOutput {
@@ -481,7 +272,7 @@ impl TreeState {
                     Some(p),
                     self.inc.orig_sol,
                     self.nodes_processed,
-                    self.trace,
+                    self.trace.events(),
                 )
             } else {
                 self.metrics.finish(
@@ -490,7 +281,7 @@ impl TreeState {
                     None,
                     None,
                     self.nodes_processed,
-                    self.trace,
+                    self.trace.events(),
                 )
             }
         } else {
@@ -511,7 +302,7 @@ impl TreeState {
                 Some(orig_db),
                 self.inc.orig_sol,
                 self.nodes_processed,
-                self.trace,
+                self.trace.events(),
             )
         };
         out.replay_trace = replay_trace;
@@ -540,6 +331,31 @@ pub fn run_branch_and_bound_with_replay(
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
     trace: Vec<TraceEvent>,
+    cut_hook: Option<CutHook<'_>>,
+    replay_header: Option<ReplayHeader>,
+) -> SearchOutput {
+    let mut trace_log = TraceLog::from_events(trace);
+    let mut out = run_branch_and_bound_with_trace(
+        prob,
+        config,
+        debug_sol,
+        budget,
+        &mut trace_log,
+        cut_hook,
+        replay_header,
+    );
+    out.trace = trace_log.into_events();
+    out
+}
+
+/// Runs exact Branch-and-Bound recording structured trace events directly into `trace`.
+#[must_use]
+pub fn run_branch_and_bound_with_trace(
+    prob: &SearchProblem<'_>,
+    config: &SearchConfig,
+    debug_sol: Option<&DebugSolution>,
+    budget: Budget,
+    trace: &mut TraceLog<'_>,
     cut_hook: Option<CutHook<'_>>,
     replay_header: Option<ReplayHeader>,
 ) -> SearchOutput {
@@ -573,7 +389,7 @@ pub fn run_branch_and_bound_with_replay(
         num_workers: config.threads.max(1),
     };
     let (mut st, root_primal, root_basis, root_obj) =
-        TreeState::from_root(ready, env.num_workers, replay_header);
+        TreeState::from_root(ready, env.num_workers, trace, replay_header);
 
     let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
     if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
@@ -583,13 +399,19 @@ pub fn run_branch_and_bound_with_replay(
     loop {
         match maybe_run_search_restart(&env, &mut st) {
             RestartExec::TreeFinished => break,
-            RestartExec::Restarted => continue,
+            RestartExec::Restarted => {
+                st.emit_dual_bound_and_heartbeat(&env);
+                continue;
+            }
             RestartExec::NoRestart => {}
         }
         if env.num_workers > 1 && st.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
             match run_parallel_batch_step(&env, &mut st) {
                 LoopControl::Break => break,
-                LoopControl::Continue => continue,
+                LoopControl::Continue => {
+                    st.emit_dual_bound_and_heartbeat(&env);
+                    continue;
+                }
                 LoopControl::FallthroughToSerial => {}
             }
         }
@@ -602,6 +424,7 @@ pub fn run_branch_and_bound_with_replay(
         if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {
             break;
         }
+        st.emit_dual_bound_and_heartbeat(&env);
     }
 
     st.finish()
@@ -613,37 +436,10 @@ enum LoopControl {
     FallthroughToSerial,
 }
 
-fn check_stop_limits(env: &TreeEnv<'_>, st: &mut TreeState) -> bool {
-    if env.budget.is_work_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::WorkLimit;
-        return true;
-    }
-    if env.budget.is_time_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::TimeLimit;
-        return true;
-    }
-    if env
-        .effective_node_limit
-        .is_some_and(|cap| st.nodes_processed >= cap)
-    {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::NodeLimit;
-        return true;
-    }
-    if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::IterationLimit;
-        return true;
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::ColIdx;
+    use crate::index::{ColIdx, NodeId};
     use crate::presolve::{PresolveStatus, presolve_mip_with_options};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
     use crate::search::types::BranchDir;
@@ -891,7 +687,9 @@ mod tests {
         }
     }
 
-    fn make_unresolved_test_tree() -> Option<(MipProblem, TreeState)> {
+    fn make_unresolved_test_tree<'a>(
+        trace: &'a mut TraceLog<'a>,
+    ) -> Option<(MipProblem, TreeState<'a, 'a>)> {
         let prob = MipProblem::new(
             "unresolved_test".to_string(),
             "obj".to_string(),
@@ -960,7 +758,7 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral: true,
         };
-        let root_out = solve_root_with_restarts(&root_env, sp, Vec::new(), None);
+        let root_out = solve_root_with_restarts(&root_env, sp, trace, None);
         assert!(
             matches!(root_out, RootOutcome::Ready(_)),
             "expected fractional root LP to hand off to B&B"
@@ -968,7 +766,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, 1, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, 1, trace, None);
         Some((prob, st))
     }
 
@@ -989,7 +787,8 @@ mod tests {
 
     #[test]
     fn unresolved_numerical_node_forces_unknown_and_preserves_dual_bound() {
-        let Some((prob, mut st)) = make_unresolved_test_tree() else {
+        let mut trace = TraceLog::default();
+        let Some((prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
             return;
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
@@ -1014,7 +813,8 @@ mod tests {
 
     #[test]
     fn unresolved_numerical_node_fathomed_by_later_incumbent_proves_optimal() {
-        let Some((prob, mut st)) = make_unresolved_test_tree() else {
+        let mut trace = TraceLog::default();
+        let Some((prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
             return;
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.0)));
@@ -1047,7 +847,8 @@ mod tests {
 
     #[test]
     fn unresolved_numerical_node_with_no_incumbent_never_proves_infeasible() {
-        let Some((_prob, mut st)) = make_unresolved_test_tree() else {
+        let mut trace = TraceLog::default();
+        let Some((_prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
             return;
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
@@ -1064,7 +865,8 @@ mod tests {
 
     #[test]
     fn unresolved_numerical_node_cap_stops_gracefully_with_unknown() {
-        let Some((_prob, mut st)) = make_unresolved_test_tree() else {
+        let mut trace = TraceLog::default();
+        let Some((_prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
             return;
         };
         for i in 1..MAX_UNRESOLVED_NODES {
@@ -1086,7 +888,8 @@ mod tests {
 
     #[test]
     fn record_unresolved_dual_node_fathoms_on_later_incumbent_and_stays_unknown_otherwise() {
-        let Some((prob, mut st_fathom)) = make_unresolved_test_tree() else {
+        let mut trace_fathom = TraceLog::default();
+        let Some((prob, mut st_fathom)) = make_unresolved_test_tree(&mut trace_fathom) else {
             return;
         };
         assert!(!st_fathom.record_unresolved_dual_node(NodeId(7), 2, -2.0));
@@ -1104,7 +907,8 @@ mod tests {
         assert_eq!(out_opt.primal_bound, Some(-2.0));
         assert_eq!(out_opt.dual_bound, Some(-2.0));
 
-        let Some((prob, mut st_unk)) = make_unresolved_test_tree() else {
+        let mut trace_unk = TraceLog::default();
+        let Some((prob, mut st_unk)) = make_unresolved_test_tree(&mut trace_unk) else {
             return;
         };
         assert!(!st_unk.record_unresolved_dual_node(NodeId(9), 2, -2.5));

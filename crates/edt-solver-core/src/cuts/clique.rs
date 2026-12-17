@@ -255,6 +255,7 @@ impl CliqueGraph {
             return Self::default();
         }
         let mut builder = GraphBuilder::new(lp, is_int);
+        let init_work_rem = builder.work_rem;
         let (mut terms, mut bin_buf) = (Vec::new(), Vec::new());
 
         for r in 0..orig_num_rows {
@@ -271,6 +272,8 @@ impl CliqueGraph {
                 }
             }
         }
+        let used = init_work_rem.saturating_sub(builder.work_rem) as u64;
+        crate::work::add(used.saturating_add(orig_num_rows as u64).max(1));
         builder.finalize()
     }
 
@@ -510,6 +513,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
         })
         .collect();
     if seeds.is_empty() {
+        crate::work::add(graph.num_lits.max(1) as u64);
         return;
     }
     seeds.sort_by(|lhs, rhs| {
@@ -523,6 +527,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
     let max_len = ctx.max_cut_nnz.min(MAX_CLIQUE_CUT_LEN);
     let (mut mark, mut stamp) = (vec![0u32; graph.num_lits], 0u32);
     let (mut nbrs, mut seen) = (Vec::new(), BTreeSet::new());
+    let mut work = graph.num_lits as u64;
 
     for (seed, seed_w, _) in seeds {
         if emitted >= round_cap {
@@ -534,6 +539,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
             stamp = 1;
         }
         graph.collect_active_neighbors(seed, ctx.primal, &mut mark, stamp, &mut nbrs);
+        work = work.saturating_add(nbrs.len() as u64 + 1);
         if nbrs.is_empty()
             || seed_w + nbrs.iter().map(|&(_, w)| w).sum::<f64>() <= 1.0 + MIN_CLIQUE_VIOL
         {
@@ -544,6 +550,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
             continue;
         };
         graph.lift_clique(&mut clique, max_len);
+        work = work.saturating_add((clique.len() * 4) as u64);
         clique.sort_unstable();
         if seen.insert(clique.clone())
             && let Some(cut) = emit_clique_cut(ctx, &clique, &mut cut_acc)
@@ -552,4 +559,5 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
             emitted += 1;
         }
     }
+    crate::work::add(work.max(1));
 }

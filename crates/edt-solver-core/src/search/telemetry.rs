@@ -4,6 +4,7 @@ use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
 use crate::lp::DualSimplexSolver;
 use crate::problem::MipProblem;
+use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::SearchOutput;
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::Component;
@@ -18,6 +19,7 @@ pub(crate) struct SearchMetrics {
     pub(crate) cuts_s: f64,
     pub(crate) heuristics_s: f64,
     pub(crate) telemetry: SubsystemTelemetry,
+    pub(crate) profiler: ComponentProfiler,
 }
 
 impl SearchMetrics {
@@ -30,6 +32,7 @@ impl SearchMetrics {
             cuts_s: 0.0,
             heuristics_s: 0.0,
             telemetry: SubsystemTelemetry::default(),
+            profiler: ComponentProfiler::default(),
         }
     }
 
@@ -43,7 +46,6 @@ impl SearchMetrics {
         (self.total_timer.elapsed_s() - self.root_lp_s - self.cuts_s - self.heuristics_s).max(0.0)
     }
 
-    /// Builds a [`SearchOutput`] with strictly exclusive phase timings.
     pub(crate) fn finish(
         mut self,
         status: SolveStatus,
@@ -51,12 +53,13 @@ impl SearchMetrics {
         dual_bound: Option<f64>,
         solution: Option<Vec<f64>>,
         nodes: u64,
-        trace: Vec<TraceEvent>,
+        trace_events: &[TraceEvent],
     ) -> SearchOutput {
         let search_s = self.exclusive_search_s();
+        self.telemetry.profiler = self.profiler.to_map();
         if self.telemetry.search.time_to_first_feasible_s.is_none() {
             self.telemetry.search.time_to_first_feasible_s =
-                trace.iter().find_map(|ev| match *ev {
+                trace_events.iter().find_map(|ev| match *ev {
                     TraceEvent::Incumbent { elapsed_s, .. } => Some(elapsed_s),
                     _ => None,
                 });
@@ -73,7 +76,7 @@ impl SearchMetrics {
             cuts_s: self.cuts_s,
             heuristics_s: self.heuristics_s,
             search_s,
-            trace,
+            trace: Vec::new(),
             telemetry: self.telemetry,
             replay_trace: None,
         }
@@ -116,9 +119,12 @@ where
     if !enabled {
         return false;
     }
-    let t = Timer::start();
+    let mark = ProfileMark::start();
     let res = run(&mut metrics.lp_iters);
-    let dt = t.elapsed_s();
+    let (dt, dw) = mark.elapsed();
+    metrics
+        .profiler
+        .record_raw(ProfileComponent::Heuristics, 1, dt, dw);
     metrics.record_heur(comp, res, dt, accept)
 }
 

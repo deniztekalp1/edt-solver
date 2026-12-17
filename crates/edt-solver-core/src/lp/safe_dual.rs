@@ -186,6 +186,7 @@ pub(crate) fn compute_unscaled_rc_and_safe_dual(
     let mut bound = want_safe_bound
         .then_some(input.min_obj_offset)
         .filter(|v| v.is_finite());
+    let mut work = (input.obj.len() + input.row_lhs.len() + input.col_vals.len()) as u64;
     for j in 0..input.obj.len() {
         let (s, e) = (input.col_starts[j], input.col_starts[j + 1]);
         let rows = &input.col_rows[s..e];
@@ -208,6 +209,7 @@ pub(crate) fn compute_unscaled_rc_and_safe_dual(
             }
         };
         let interval = if needs_exact {
+            work = work.saturating_add((e - s) as u64 + 1);
             compute_reduced_cost_interval(input.obj[j], rows, vals, row_duals)
         } else {
             fast
@@ -235,6 +237,7 @@ pub(crate) fn compute_unscaled_rc_and_safe_dual(
             next.is_finite().then_some(next)
         });
     }
+    crate::work::add(work.max(1));
     (reduced_costs, bound.filter(|v| v.is_finite()))
 }
 
@@ -246,6 +249,7 @@ pub(crate) fn compute_safe_dual_bound(
     row_duals: &[f64],
     reduced_costs: &[f64],
 ) -> Option<f64> {
+    crate::work::add((reduced_costs.len() + row_duals.len()).max(1) as u64);
     let mut b = min_obj_offset.is_finite().then_some(min_obj_offset)?;
     for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {
         b = add_directed(b, term_bound_down(c, l, u)?, false);
@@ -333,6 +337,7 @@ pub(crate) fn try_recover_safe_dual(
     if m == 0 {
         return None;
     }
+    crate::work::add((n + m).max(1) as u64);
 
     if basic_vars
         .iter()

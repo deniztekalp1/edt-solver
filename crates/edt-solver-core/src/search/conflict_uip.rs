@@ -417,6 +417,7 @@ pub(super) fn analyze_fbbt_uip_conflict(
     let Some(conflict) = trail.conflict else {
         return UipLearnResult::NoClause;
     };
+    crate::work::add(trail.entries.len().max(1) as u64);
     trail.materialize_levels(model.lp, conflicts.store());
     if let FbbtConflict::BinaryClause { cid } = conflict {
         conflicts.bump_clause(cid);
@@ -466,6 +467,7 @@ pub(super) fn learn_farkas_uip_conflict(
 ) -> UipLearnResult {
     let (root_lb, root_ub) = root_bounds;
     let iter = ws.dense_terms();
+    crate::work::add(iter.clone().count().max(1) as u64);
     let Some(mut init_clause) = explain_linear_infeasibility(
         model.reduced,
         iter,

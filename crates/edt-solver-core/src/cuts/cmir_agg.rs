@@ -83,6 +83,7 @@ impl AggPrecomp {
             row_active_cont,
         };
         pre.index_dense_columns(ctx);
+        crate::work::add((orig_num_rows + lp.num_cols + lp.row_vals.len()).max(1) as u64);
         pre
     }
 }

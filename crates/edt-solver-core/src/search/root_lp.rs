@@ -2,15 +2,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::budget::Budget;
+use crate::budget::{Budget, is_interrupted};
 use crate::lp::{
     DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus,
-    solve_lp_barrier_with_crossover,
+    solve_lp_barrier_with_crossover_profiled,
 };
+use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
+use crate::search::heuristics::verify_original_solution;
+use crate::search::node_lp::{solve_root_lp_with_recovery, solve_unscaled_fallback};
 use crate::search::root::{RootEnv, RootState};
+use crate::search::run_branch_and_bound;
 use crate::search::telemetry::SearchMetrics;
-use crate::search::worker::{solve_root_lp_with_recovery, solve_unscaled_fallback};
-use crate::stats::LpTelemetry;
+use crate::search::types::{SearchConfig, SearchOutput, SearchProblem};
+use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::Component;
 use crate::work::WorkCollect;
 
@@ -33,14 +37,15 @@ pub(super) fn should_run_concurrent_root_race(
 
 pub(super) fn solve_root_lp_dispatch(
     env: &RootEnv<'_>,
-    st: &mut RootState,
+    st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
     seed: u64,
 ) -> (DualSimplexSolver, LpSolution) {
     let barrier_enabled = env.config.toggles.is_enabled(Component::Barrier);
     if env.config.lp_method == LpMethod::Barrier && barrier_enabled {
         let cfg = root_lp_config(env.budget, st.metrics.lp_iters, seed, None);
-        let (mut solver, sol) = solve_lp_barrier_with_crossover(lean_lp, &cfg);
+        let (mut solver, sol) =
+            solve_lp_barrier_with_crossover_profiled(lean_lp, &cfg, &mut st.metrics.profiler);
         st.metrics.lp_iters += sol.iters;
         st.metrics.telemetry.lp.merge(&solver.take_telemetry());
         return (solver, sol);
@@ -86,6 +91,7 @@ struct RaceResult {
     sol: LpSolution,
     iters: u64,
     telemetry: LpTelemetry,
+    profiler: ComponentProfiler,
     recoveries: u64,
     work_units: u64,
 }
@@ -101,13 +107,17 @@ fn run_cancellable_dual(
     let mut recoveries = 0u64;
     let mut total_iters = 0u64;
     let mut telemetry = LpTelemetry::default();
+    let mut profiler = ComponentProfiler::default();
     let (mut solver, mut sol) = {
         let _collect = WorkCollect::new(&mut work_units);
+        let mark = ProfileMark::start();
         let mut s = DualSimplexSolver::new(lp, true);
         let base_cfg = root_lp_config(budget, used_iters, seed, Some(Arc::clone(cancel)));
         let sol0 = s.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &base_cfg);
         total_iters += sol0.iters;
-        telemetry.merge(&s.take_telemetry());
+        let t0 = s.take_telemetry();
+        profiler.record_lp_split(ProfileComponent::RootLpSimplex, mark, &t0);
+        telemetry.merge(&t0);
 
         let mut res = (s, sol0);
         if res.1.status == LpStatus::NumericalError
@@ -116,6 +126,7 @@ fn run_cancellable_dual(
         {
             let retry_iters = budget.remaining_lp_iters(used_iters + total_iters, 200_000) as u64;
             if retry_iters > 0 {
+                let rmark = ProfileMark::start();
                 let (mut unscaled, retry_sol) = solve_unscaled_fallback(
                     lp,
                     (&lp.col_lb, &lp.col_ub),
@@ -124,7 +135,9 @@ fn run_cancellable_dual(
                     budget,
                 );
                 total_iters += retry_sol.iters;
-                telemetry.merge(&unscaled.take_telemetry());
+                let rt = unscaled.take_telemetry();
+                profiler.record_lp_split(ProfileComponent::RootLpSimplex, rmark, &rt);
+                telemetry.merge(&rt);
                 if matches!(
                     retry_sol.status,
                     LpStatus::NumericalError | LpStatus::TimeLimit | LpStatus::IterationLimit
@@ -148,6 +161,7 @@ fn run_cancellable_dual(
         sol,
         iters: total_iters,
         telemetry,
+        profiler,
         recoveries,
         work_units,
     }
@@ -194,10 +208,11 @@ fn solve_root_lp_concurrent_race(
             drop(done_guard);
 
             let mut work_units = 0u64;
+            let mut profiler = ComponentProfiler::default();
             let (mut solver, sol) = {
                 let _collect = WorkCollect::new(&mut work_units);
                 let cfg = root_lp_config(budget, used_iters, seed, Some(Arc::clone(&cancel_bar)));
-                solve_lp_barrier_with_crossover(lp, &cfg)
+                solve_lp_barrier_with_crossover_profiled(lp, &cfg, &mut profiler)
             };
             let telemetry = solver.take_telemetry();
             let iters = sol.iters;
@@ -209,6 +224,7 @@ fn solve_root_lp_concurrent_race(
                 sol,
                 iters,
                 telemetry,
+                profiler,
                 recoveries: 0,
                 work_units,
             })
@@ -230,8 +246,87 @@ fn solve_root_lp_concurrent_race(
     crate::work::add(winner.work_units);
     metrics.lp_iters += winner.iters;
     metrics.telemetry.lp.merge(&winner.telemetry);
+    metrics.profiler.merge(&winner.profiler);
     metrics.telemetry.search.numerical_recoveries += winner.recoveries;
     (winner.solver, winner.sol)
+}
+
+pub(super) fn resolve_unbounded_root_lp(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    int_vars: &[usize],
+) -> SearchOutput {
+    if int_vars.is_empty() || st.inc.orig_sol.is_some() {
+        return st.metrics.clone().finish(
+            SolveStatus::Unbounded,
+            None,
+            None,
+            None,
+            1,
+            st.trace.events(),
+        );
+    }
+    let mut feas_orig = env.orig_problem.clone();
+    feas_orig.obj_offset = 0.0;
+    for v in &mut feas_orig.vars {
+        v.obj = 0.0;
+    }
+    let mut feas_reduced = st.reduced.clone();
+    feas_reduced.obj_offset = 0.0;
+    for (j, v) in feas_reduced.vars.iter_mut().enumerate() {
+        v.obj = 0.0;
+        v.lb = lp.col_lb[j];
+        v.ub = lp.col_ub[j];
+    }
+    let feas_cfg = SearchConfig {
+        time_limit_s: env.budget.remaining_secs(),
+        seed: env.config.seed.wrapping_add(0x5A5A),
+        threads: 1,
+        verbose: false,
+        enable_strong_branching: env.config.enable_strong_branching,
+        enable_heuristics: true,
+        max_nodes: env.config.max_nodes,
+        allow_submip: false,
+        toggles: env.config.toggles.clone(),
+        lp_method: LpMethod::DualSimplex,
+    };
+    let feas_prob = SearchProblem {
+        orig: &feas_orig,
+        reduced: &feas_reduced,
+        map: &st.map,
+        initial_conflicts: &st.init_conflicts,
+    };
+    let feas_out = run_branch_and_bound(&feas_prob, &feas_cfg, None, env.budget, Vec::new(), None);
+    st.metrics.lp_iters += feas_out.lp_iters;
+    st.metrics.telemetry.lp.merge(&feas_out.telemetry.lp);
+    let total_nodes = 1 + feas_out.nodes;
+    let resolved_status = match feas_out.status {
+        SolveStatus::Infeasible => SolveStatus::Infeasible,
+        SolveStatus::Optimal
+            if feas_out
+                .solution
+                .as_deref()
+                .is_some_and(|s| verify_original_solution(env.orig_problem, s).is_some()) =>
+        {
+            SolveStatus::Unbounded
+        }
+        SolveStatus::Interrupted => SolveStatus::Interrupted,
+        SolveStatus::NodeLimit => SolveStatus::NodeLimit,
+        SolveStatus::IterationLimit => SolveStatus::IterationLimit,
+        SolveStatus::WorkLimit => SolveStatus::WorkLimit,
+        _ if is_interrupted() => SolveStatus::Interrupted,
+        _ if env.budget.is_work_exceeded() => SolveStatus::WorkLimit,
+        _ => SolveStatus::TimeLimit,
+    };
+    st.metrics.clone().finish(
+        resolved_status,
+        None,
+        None,
+        None,
+        total_nodes,
+        st.trace.events(),
+    )
 }
 
 #[cfg(test)]

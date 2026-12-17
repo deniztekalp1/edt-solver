@@ -74,6 +74,7 @@ impl McfGraph {
         }
         build_flow_adjacency(lp, is_int, &mut terms, &mut g);
         assign_components(&mut g);
+        crate::work::add((orig_num_rows + lp.num_cols + lp.row_vals.len()).max(1) as u64);
         g
     }
 }

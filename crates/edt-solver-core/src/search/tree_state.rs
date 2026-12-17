@@ -1,0 +1,333 @@
+use crate::budget::{Budget, is_interrupted};
+use crate::index::NodeId;
+use crate::problem::MipProblem;
+use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::search::conflict::{
+    ConflictModel, FarkasLearnResult, learn_conflict_from_node, learn_farkas_conflict,
+};
+use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
+use crate::search::types::{SearchNode, gap_closed};
+use crate::search::{MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
+use crate::stats::SolveStatus;
+
+impl TreeState<'_, '_> {
+    pub(super) fn maybe_propagate_global_units(&mut self) -> bool {
+        if self.global_unit_fixings >= self.last_global_prop_fixings + 4 {
+            self.last_global_prop_fixings = self.global_unit_fixings;
+            let mark = ProfileMark::start();
+            let ok = self.fbbt.propagate_all_with_conflicts(
+                &self.reduced,
+                &self.lp,
+                &mut self.root_lb,
+                &mut self.root_ub,
+                &mut self.conflicts,
+            );
+            self.metrics
+                .profiler
+                .record(ProfileComponent::Propagation, mark);
+            if !ok {
+                return false;
+            }
+            self.conflicts
+                .notify_root_fix(0, &self.root_lb, &self.root_ub);
+        }
+        true
+    }
+
+    pub(super) fn handle_fbbt_infeasible(&mut self, env: &TreeEnv<'_>, node: &SearchNode) -> bool {
+        if node.depth > MAX_CONFLICT_DEPTH {
+            return false;
+        }
+        let mark = ProfileMark::start();
+        let model = ConflictModel {
+            reduced: &self.reduced,
+            map: &self.map,
+            lp: &self.lp,
+            debug_sol: env.debug_sol,
+        };
+        let mut global_infeas = false;
+        let mut need_prop = false;
+        match analyze_fbbt_uip_conflict(
+            &model,
+            &mut self.root_lb,
+            &mut self.root_ub,
+            (&self.node_lb, &self.node_ub),
+            &mut self.fbbt.trail,
+            &mut self.conflicts,
+        ) {
+            UipLearnResult::GlobalInfeasible => global_infeas = true,
+            UipLearnResult::UnitFixed => {
+                self.global_unit_fixings += 1;
+                need_prop = true;
+            }
+            UipLearnResult::ClauseAdded => {}
+            UipLearnResult::NoClause => learn_conflict_from_node(
+                &model,
+                &mut self.root_lb,
+                &mut self.root_ub,
+                &node.bound_changes,
+                true,
+                &mut self.conflict_ws,
+                (&mut self.fbbt, &mut self.conflicts),
+            ),
+        }
+        self.metrics
+            .profiler
+            .record(ProfileComponent::ConflictAnalysis, mark);
+        global_infeas || (need_prop && !self.maybe_propagate_global_units())
+    }
+
+    pub(super) fn handle_lp_infeasible(
+        &mut self,
+        env: &TreeEnv<'_>,
+        node: &SearchNode,
+        farkas_ray: Option<&[(usize, f64)]>,
+        w_bounds: (&[f64], &[f64]),
+        use_trail: bool,
+    ) -> bool {
+        let mark = ProfileMark::start();
+        let model = ConflictModel {
+            reduced: &self.reduced,
+            map: &self.map,
+            lp: &self.lp,
+            debug_sol: env.debug_sol,
+        };
+        let mut learned_via_farkas = false;
+        if let Some(ray) = farkas_ray {
+            let trail = use_trail.then_some(&mut self.fbbt.trail);
+            match learn_farkas_conflict(
+                &model,
+                ray,
+                (&mut self.root_lb, &mut self.root_ub),
+                w_bounds,
+                trail,
+                &mut self.conflict_ws,
+                &mut self.conflicts,
+            ) {
+                FarkasLearnResult::GlobalInfeasible => {
+                    self.metrics
+                        .profiler
+                        .record(ProfileComponent::ConflictAnalysis, mark);
+                    return true;
+                }
+                FarkasLearnResult::UnitFixed => {
+                    learned_via_farkas = true;
+                    self.global_unit_fixings += 1;
+                }
+                FarkasLearnResult::ClauseAdded => learned_via_farkas = true,
+                FarkasLearnResult::NoClause => {}
+            }
+        }
+        if !learned_via_farkas && node.depth <= MAX_CONFLICT_DEPTH {
+            learn_conflict_from_node(
+                &model,
+                &mut self.root_lb,
+                &mut self.root_ub,
+                &node.bound_changes,
+                false,
+                &mut self.conflict_ws,
+                (&mut self.fbbt, &mut self.conflicts),
+            );
+        }
+        self.metrics
+            .profiler
+            .record(ProfileComponent::ConflictAnalysis, mark);
+        !self.maybe_propagate_global_units()
+    }
+
+    #[inline]
+    pub(super) fn carried_plunge_count(&self) -> usize {
+        self.carried_plunge.iter().filter(|s| s.is_some()).count()
+    }
+
+    #[inline]
+    pub(super) fn total_open_nodes(&self) -> usize {
+        self.open_nodes.len()
+            + usize::from(self.active_plunge.is_some())
+            + self.carried_plunge_count()
+    }
+
+    #[inline]
+    pub(super) fn record_open_nodes(&mut self) {
+        let open = self.total_open_nodes();
+        if open > self.metrics.telemetry.search.peak_open_nodes {
+            self.metrics.telemetry.search.peak_open_nodes = open;
+        }
+    }
+
+    pub(super) fn drain_carried_into_open(&mut self) {
+        for slot in &mut self.carried_plunge {
+            if let Some(node) = slot.take() {
+                self.open_nodes.push(node);
+            }
+        }
+        self.carry_steps.fill(0);
+    }
+
+    pub(super) fn clear_all_open_nodes(&mut self) {
+        self.open_nodes.clear();
+        self.active_plunge = None;
+        self.plunge_steps = 0;
+        self.carried_plunge.fill(None);
+        self.carry_steps.fill(0);
+    }
+
+    pub(super) fn fathom_carried_plunge(&mut self) {
+        let Some(best_min) = self.inc.min_obj else {
+            return;
+        };
+        for (v, slot) in self.carried_plunge.iter_mut().enumerate() {
+            if slot
+                .as_ref()
+                .is_some_and(|n| gap_closed(best_min, n.dual_bound))
+            {
+                *slot = None;
+                self.carry_steps[v] = 0;
+                self.metrics.telemetry.search.nodes_pruned_bound += 1;
+            }
+        }
+    }
+
+    pub(super) fn record_unresolved_dual_node(
+        &mut self,
+        id: NodeId,
+        depth: u32,
+        dual_bound: f64,
+    ) -> bool {
+        self.record_unresolved_node(SearchNode::unresolved_dual(id, depth, dual_bound))
+    }
+
+    pub(super) fn record_unresolved_node(&mut self, node: SearchNode) -> bool {
+        self.metrics.telemetry.search.numerical_errors += 1;
+        if self
+            .inc
+            .min_obj
+            .is_some_and(|bm| gap_closed(bm, node.dual_bound))
+        {
+            self.metrics.telemetry.search.nodes_pruned_bound += 1;
+            self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
+            return false;
+        }
+        self.unresolved_nodes.push(node);
+        if self.unresolved_nodes.len() >= MAX_UNRESOLVED_NODES {
+            self.incomplete = true;
+            self.stop_reason = SolveStatus::Unknown;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn fathom_unresolved_nodes(&mut self) {
+        if self.unresolved_nodes.is_empty() {
+            return;
+        }
+        let Some(best_min) = self.inc.min_obj else {
+            return;
+        };
+        let before = self.unresolved_nodes.len();
+        self.unresolved_nodes
+            .retain(|n| !gap_closed(best_min, n.dual_bound));
+        let fathomed = (before - self.unresolved_nodes.len()) as u64;
+        if fathomed > 0 {
+            self.metrics.telemetry.search.nodes_pruned_bound += fathomed;
+            self.metrics.telemetry.search.unresolved_nodes_fathomed += fathomed;
+        }
+    }
+
+    pub(super) fn try_accept_incumbent(
+        &mut self,
+        orig_problem: &MipProblem,
+        orig_vals: Vec<f64>,
+        node_id: NodeId,
+        budget: Budget,
+    ) -> bool {
+        let accepted = self
+            .inc
+            .try_accept(orig_problem, orig_vals, node_id, budget, self.trace);
+        if accepted {
+            self.fathom_unresolved_nodes();
+        }
+        accepted
+    }
+
+    pub(super) fn emit_dual_bound_and_heartbeat(&mut self, env: &TreeEnv<'_>) {
+        let min_db = self.current_dual_bound(None);
+        let clamped = self.inc.min_obj.map_or(min_db, |bm| min_db.min(bm));
+        let want_dual = self.trace.would_improve_dual(clamped);
+        let want_hb = self.trace.has_heartbeat_sink();
+        if !want_dual && !want_hb {
+            return;
+        }
+        let elapsed = env.budget.elapsed_secs();
+        let orig_dual = clamped.is_finite().then(|| self.lp.to_orig_obj(clamped));
+        if want_dual && let Some(d) = orig_dual {
+            self.trace
+                .record_dual_bound(self.nodes_processed, clamped, d, elapsed);
+        }
+        if want_hb {
+            self.trace.maybe_heartbeat(
+                elapsed,
+                self.nodes_processed,
+                self.metrics.lp_iters,
+                crate::work::current(),
+                self.inc.orig_obj,
+                orig_dual,
+            );
+        }
+    }
+
+    pub(super) fn current_dual_bound(&self, extra_node_dual: Option<f64>) -> f64 {
+        let mut min_db = extra_node_dual.unwrap_or(f64::INFINITY);
+        if let Some(ref p_node) = self.active_plunge {
+            min_db = min_db.min(p_node.dual_bound);
+        }
+        for c_node in self.carried_plunge.iter().flatten() {
+            min_db = min_db.min(c_node.dual_bound);
+        }
+        if let Some(top) = self.open_nodes.peek() {
+            min_db = min_db.min(top.dual_bound);
+        }
+        for u in &self.unresolved_nodes {
+            min_db = min_db.min(u.dual_bound);
+        }
+        if let Some(lost_db) = self.lost_node_min_dual {
+            min_db = min_db.min(lost_db);
+        }
+        if !min_db.is_finite() {
+            min_db = self.root_min_dual;
+        }
+        min_db
+    }
+}
+
+pub(super) fn check_stop_limits(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> bool {
+    if is_interrupted() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::Interrupted;
+        return true;
+    }
+    if env.budget.is_work_exceeded() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::WorkLimit;
+        return true;
+    }
+    if env.budget.is_time_exceeded() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::TimeLimit;
+        return true;
+    }
+    if env
+        .effective_node_limit
+        .is_some_and(|cap| st.nodes_processed >= cap)
+    {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::NodeLimit;
+        return true;
+    }
+    if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::IterationLimit;
+        return true;
+    }
+    false
+}
