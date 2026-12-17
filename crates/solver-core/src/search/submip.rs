@@ -305,7 +305,9 @@ fn solve_submip_raw(
         req.budget.remaining_secs(),
         Some(req.max_nodes),
         eff_lp_cap,
-    );
+    )
+    .with_work_limit(req.budget.work_limit())
+    .with_clock_scale(req.budget.clock_scale());
 
     if caps.skip_presolve {
         if sub_mip.num_vars() > caps.max_vars || sub_mip.num_rows() > caps.max_rows {

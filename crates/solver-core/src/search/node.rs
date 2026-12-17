@@ -169,6 +169,7 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState) -> SerialPop {
         return SerialPop::Break;
     }
     st.nodes_processed += 1;
+    crate::work::add((st.lp.num_rows + st.lp.num_cols + 64) as u64);
     let max_d = &mut st.metrics.telemetry.search.max_depth;
     *max_d = (*max_d).max(node.depth as usize);
     if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
@@ -289,13 +290,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
         LpStatus::TimeLimit | LpStatus::IterationLimit => {
             st.open_nodes.push(node);
             st.incomplete = true;
-            st.stop_reason = if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-                || lp_sol.status == LpStatus::IterationLimit
-            {
-                SolveStatus::IterationLimit
-            } else {
-                SolveStatus::TimeLimit
-            };
+            st.stop_reason = serial_lp_stop_reason(env.budget, st.metrics.lp_iters, lp_sol.status);
             return LoopControl::Break;
         }
         LpStatus::NumericalError | LpStatus::Unbounded => {
@@ -310,6 +305,16 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
     }
 
     process_optimal_serial_node(env, st, node, lp_sol, dbg_in_node)
+}
+
+fn serial_lp_stop_reason(budget: Budget, lp_iters: u64, status: LpStatus) -> SolveStatus {
+    if budget.is_work_exceeded() {
+        SolveStatus::WorkLimit
+    } else if budget.lp_iters_exceeded(lp_iters) || status == LpStatus::IterationLimit {
+        SolveStatus::IterationLimit
+    } else {
+        SolveStatus::TimeLimit
+    }
 }
 
 fn handle_serial_lp_infeasible(

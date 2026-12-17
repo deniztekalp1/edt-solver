@@ -610,6 +610,7 @@ fn probe_fbbt_step(
     }
     work.total_pops += pops;
     work.total_nz += nz_scanned;
+    crate::work::add((pops + nz_scanned) as u64);
     (feasible, row_stamp)
 }
 

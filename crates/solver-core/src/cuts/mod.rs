@@ -410,7 +410,11 @@ fn separate_cut_pool(
             c.family = fam;
         }
         verify_cuts_paranoia(env, &pool[mark..], label);
-        telemetry.record_cut_generated(fam, (pool.len() - mark) as u64, t.elapsed_s());
+        let generated = pool.len() - mark;
+        crate::work::add(
+            (lp.num_rows + lp.num_cols + lp.row_vals.len() / 4 + generated * 16).max(1) as u64,
+        );
+        telemetry.record_cut_generated(fam, generated as u64, t.elapsed_s());
     };
 
     run_family(
@@ -501,6 +505,7 @@ fn separate_and_apply_round(
     }
 
     let selected = select_fair_orthogonal_cuts(&pool, &scores, budget, &mut pre.cos_work);
+    crate::work::add((pool.len() * 8 + selected.len() * 16) as u64);
     if selected.is_empty() {
         return empty;
     }

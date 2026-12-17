@@ -186,6 +186,7 @@ pub fn merge_gpu_incumbent(
         SolveStatus::TimeLimit
             | SolveStatus::NodeLimit
             | SolveStatus::IterationLimit
+            | SolveStatus::WorkLimit
             | SolveStatus::Unknown
     ) && dual.is_some_and(|d| {
         gap_closed_min(

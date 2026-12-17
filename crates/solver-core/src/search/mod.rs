@@ -570,6 +570,11 @@ enum LoopControl {
 }
 
 fn check_stop_limits(env: &TreeEnv<'_>, st: &mut TreeState) -> bool {
+    if env.budget.is_work_exceeded() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::WorkLimit;
+        return true;
+    }
     if env.budget.is_time_exceeded() {
         st.incomplete = true;
         st.stop_reason = SolveStatus::TimeLimit;

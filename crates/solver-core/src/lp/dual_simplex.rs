@@ -706,7 +706,9 @@ impl DualSimplexSolver {
                 }
                 return PhaseResult::IterationLimit;
             }
-            if self.iters.is_multiple_of(128) && self.budget.is_time_exceeded() {
+            if (self.iters.is_multiple_of(128) && self.budget.is_time_exceeded())
+                || crate::work::stop_reached()
+            {
                 if let Some(orig_c) = saved_cost {
                     self.cost = orig_c;
                 }
@@ -1041,6 +1043,15 @@ impl DualSimplexSolver {
             }
 
             self.iters += 1;
+            let tau_nnz = if need_tau { self.tau.len() } else { 0 };
+            crate::work::add(
+                ((m / 4)
+                    + self.rho.len()
+                    + self.row_alpha_idx.len()
+                    + self.alpha_q.len()
+                    + tau_nnz
+                    + 1) as u64,
+            );
 
             // Incremental objective tracking and one-time Koberstein anti-cycling perturbation.
             let step_obj = (lambda * primal_diff).abs();
@@ -1499,6 +1510,7 @@ impl DualSimplexSolver {
                 }
             });
             self.solve_telemetry.refactorizations += 1;
+            crate::work::add((res.lu_nnz + m) as u64);
             match cur_cause {
                 RefactorCause::BasisChange => self.solve_telemetry.refactor_basis_change += 1,
                 RefactorCause::UpdateLimit => self.solve_telemetry.refactor_update_limit += 1,
@@ -1683,7 +1695,9 @@ impl DualSimplexSolver {
             if self.iters >= self.config.max_iters || primal_iters >= max_primal_iters {
                 return PhaseResult::NumericalError;
             }
-            if primal_iters.is_multiple_of(128) && self.budget.is_time_exceeded() {
+            if (primal_iters.is_multiple_of(128) && self.budget.is_time_exceeded())
+                || crate::work::stop_reached()
+            {
                 return PhaseResult::TimeLimit;
             }
 
@@ -1870,6 +1884,10 @@ impl DualSimplexSolver {
 
             self.iters += 1;
             primal_iters += 1;
+            crate::work::add(
+                ((m / 4) + self.rho.len() + self.row_alpha_idx.len() + self.alpha_q.len() + 1)
+                    as u64,
+            );
 
             let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
             if !ft_ok || self.factor.needs_refactor(refactor_freq) {

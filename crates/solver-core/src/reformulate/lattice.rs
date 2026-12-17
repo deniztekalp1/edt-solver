@@ -291,7 +291,10 @@ pub(crate) fn finalize_search_outcome(
     }
     if matches!(
         status,
-        SolveStatus::TimeLimit | SolveStatus::NodeLimit | SolveStatus::IterationLimit
+        SolveStatus::TimeLimit
+            | SolveStatus::NodeLimit
+            | SolveStatus::IterationLimit
+            | SolveStatus::WorkLimit
     ) && let (Some(p), Some(d)) = (primal_bound, dual_bound)
         && gap_closed_min(
             to_min_val(problem.obj_sense, p),

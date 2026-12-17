@@ -14,6 +14,7 @@ pub enum SolveStatus {
     TimeLimit,
     NodeLimit,
     IterationLimit,
+    WorkLimit,
     Unknown,
 }
 
@@ -280,6 +281,8 @@ pub struct SolveStats {
     pub primal_dual_integral: f64,
     pub nodes: u64,
     pub lp_iters: u64,
+    #[serde(default)]
+    pub work_units: u64,
     pub cuts_applied: u64,
     pub wall_time_s: f64,
     pub seed: u64,

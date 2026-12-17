@@ -20,6 +20,7 @@ use crate::solve::metrics::{
 use crate::stats::{SolveStats, SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
 use crate::types::VerifiedOutcome;
+use crate::work::WorkSession;
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
@@ -30,10 +31,10 @@ pub struct SolveConfig {
     pub seed: u64,
     /// When `true`, wall-clock checks are disabled so runs depend strictly on work limits.
     pub deterministic: bool,
-    /// Optional deterministic B&B node cap.
     pub node_limit: Option<u64>,
-    /// Optional deterministic LP simplex iteration cap.
     pub lp_iter_limit: Option<u64>,
+    pub work_limit: Option<u64>,
+    pub clock_scale: f64,
     pub debug_solution: Option<DebugSolution>,
     pub verbose: bool,
     /// When `true`, runs a deterministic pre-search batched GPU primal epoch after presolve.
@@ -53,6 +54,8 @@ impl Default for SolveConfig {
             deterministic: false,
             node_limit: None,
             lp_iter_limit: None,
+            work_limit: None,
+            clock_scale: 1.0,
             debug_solution: None,
             verbose: false,
             enable_gpu: false,
@@ -80,13 +83,16 @@ pub struct SolveOutput {
 /// Runs the MIP solver on `problem` with `config`.
 #[must_use]
 pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
-    let solve_timer = Timer::start();
+    let work_session = WorkSession::new(config.work_limit);
+    let solve_timer = Timer::start_scaled(config.clock_scale);
     let budget = Budget::from_config(
         config.deterministic,
         config.time_limit_s,
         config.node_limit,
         config.lp_iter_limit,
-    );
+    )
+    .with_work_limit(config.work_limit)
+    .with_clock_scale(config.clock_scale);
     let mut trace = vec![TraceEvent::Start {
         instance: problem.name.clone(),
         num_vars: problem.num_vars(),
@@ -94,8 +100,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         seed: config.seed,
     }];
 
-    // Stage 1: Sound presolve reductions (checked live by --features paranoia), respecting budget.
-    let presolve_timer = Timer::start();
+    let presolve_timer = Timer::start_scaled(config.clock_scale);
     let presolve_cap = (config.time_limit_s * 0.45).clamp(0.2, 15.0);
     let pre = presolve_mip_with_options(
         problem,
@@ -109,7 +114,15 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
     if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
     {
         let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry);
-        return finish_output(problem, config, outcome, zero_metrics, solve_timer, trace);
+        return finish_output(
+            problem,
+            config,
+            outcome,
+            zero_metrics,
+            work_session.elapsed(),
+            solve_timer,
+            trace,
+        );
     }
 
     let ctx = SolveCtx {
@@ -118,6 +131,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         pre: &pre,
         budget,
         solve_timer,
+        work_session: &work_session,
         presolve_s,
         pre_telemetry: &pre_telemetry,
     };
@@ -125,7 +139,6 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
         return finish_presolve_only(&ctx, trace);
     }
 
-    // Stage 2: Exact Branch-and-Bound with warm-started Dual Simplex (and certified GCD lattice scaling).
     run_search_stage(&ctx, trace)
 }
 
@@ -225,18 +238,29 @@ struct SolveCtx<'a> {
     pre: &'a crate::presolve::PresolveOutput,
     budget: Budget,
     solve_timer: Timer,
+    work_session: &'a WorkSession,
     presolve_s: f64,
     pre_telemetry: &'a SubsystemTelemetry,
 }
 
 impl SolveCtx<'_> {
     fn finish(&self, o: VerifiedOutcome, m: FinishMetrics, t: Vec<TraceEvent>) -> SolveOutput {
-        finish_output(self.problem, self.config, o, m, self.solve_timer, t)
+        finish_output(
+            self.problem,
+            self.config,
+            o,
+            m,
+            self.work_session.elapsed(),
+            self.solve_timer,
+            t,
+        )
     }
 }
 
 fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutput {
-    let status = if ctx.budget.is_time_exceeded() {
+    let status = if ctx.budget.is_work_exceeded() {
+        SolveStatus::WorkLimit
+    } else if ctx.budget.is_time_exceeded() {
         SolveStatus::TimeLimit
     } else {
         SolveStatus::NodeLimit
@@ -310,7 +334,12 @@ fn resolve_presolve_outcome(
         }),
         PresolveStatus::Reduced => budget.is_time_exceeded().then(|| {
             let dual = compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub);
-            VerifiedOutcome::new(problem.obj_sense, SolveStatus::TimeLimit, None, dual, None)
+            let status = if budget.is_work_exceeded() {
+                SolveStatus::WorkLimit
+            } else {
+                SolveStatus::TimeLimit
+            };
+            VerifiedOutcome::new(problem.obj_sense, status, None, dual, None)
         }),
     }
 }
