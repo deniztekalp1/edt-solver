@@ -207,6 +207,7 @@ fn handle_serial_fbbt_infeasible(
 }
 
 pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> LoopControl {
+    let work_before = st.replay.is_some().then(crate::work::current).unwrap_or(0);
     let node = match pop_next_serial_node(env, st) {
         SerialPop::Node(n) => n,
         SerialPop::Continue => return LoopControl::Continue,
@@ -275,6 +276,12 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState) -> Loo
     if lp_out.recovered {
         st.metrics.telemetry.search.numerical_recoveries += 1;
     }
+    st.record_serial_replay(
+        &node,
+        lp_cfg.dual_obj_cutoff.is_some(),
+        &lp_out,
+        work_before,
+    );
     let lp_sol = lp_out.sol;
 
     match lp_sol.status {
@@ -482,7 +489,7 @@ fn process_optimal_serial_node(
     branch_serial_node(
         env,
         st,
-        node.depth,
+        (node.id, node.depth),
         (node_lp_min_obj, node_safe_min_dual),
         &lp_sol.primal,
         Arc::new(lp_sol.basis),
@@ -494,12 +501,13 @@ fn process_optimal_serial_node(
 fn branch_serial_node(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
-    depth: u32,
+    node_meta: (NodeId, u32),
     node_bounds: (f64, f64),
     primal: &[f64],
     child_basis: Arc<Basis>,
     changes_and_dbg: (Vec<BoundChange>, bool),
 ) {
+    let (node_id, depth) = node_meta;
     let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
     let (mut extra_changes, dbg_in_node) = changes_and_dbg;
     let decision =
@@ -556,6 +564,7 @@ fn branch_serial_node(
             });
             push_domain_fixed_child(
                 st,
+                Some(node_id),
                 depth + 1,
                 (node_lp_min_obj, child_dual),
                 Some(child_basis),
@@ -582,6 +591,7 @@ fn branch_serial_node(
                 return;
             }
             let meta = BranchParentMeta {
+                parent_id: node_id,
                 bvar: var,
                 x_val: primal[var],
                 depth,

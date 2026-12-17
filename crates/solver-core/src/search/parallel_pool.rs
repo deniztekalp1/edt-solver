@@ -5,6 +5,7 @@ use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
+use crate::search::replay::WorkerReplaySnap;
 use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
@@ -41,6 +42,7 @@ pub(super) struct RoundSnapshot {
     pub(super) slot_work_cap: Option<u64>,
     pub(super) max_plunge_nodes: usize,
     pub(super) max_plunge_iters: u64,
+    pub(super) capture_replay: bool,
 }
 
 pub(super) struct SlotInput {
@@ -112,6 +114,7 @@ pub(super) struct SlotStep {
     pub(super) recovered: bool,
     pub(super) extra_lp_tel: Option<LpTelemetry>,
     pub(super) kind: SlotStepKind,
+    pub(super) replay: Option<Box<WorkerReplaySnap>>,
 }
 
 pub(super) struct VirtualSlotOutcome {
@@ -341,6 +344,7 @@ pub(super) fn dispatch_tree_round(
     let (max_activity, activity) = conflicts.activity_snapshot();
     let pseudocosts = Arc::new(st.pseudocosts.clone());
     let inc_min_snap = st.inc.min_obj;
+    let capture_replay = st.replay.is_some();
     let pool = st.par_pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
@@ -377,6 +381,7 @@ pub(super) fn dispatch_tree_round(
         slot_work_cap: params.slot_work_cap,
         max_plunge_nodes: params.max_plunge_nodes,
         max_plunge_iters: MAX_PLUNGE_ITERS,
+        capture_replay,
     };
     pool.execute_round(snap, inputs)
 }

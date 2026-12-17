@@ -487,10 +487,13 @@ fn merge_virtual_slot_outcomes(
     outcomes: Vec<Option<VirtualSlotOutcome>>,
 ) -> bool {
     let mut global_infeas_triggered = false;
-    for outcome in outcomes.into_iter().flatten() {
+    for mut outcome in outcomes.into_iter().flatten() {
         let slot_idx = outcome.slot_idx;
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
+        if !global_infeas_triggered && st.replay.is_some() {
+            st.record_virtual_slot_replay(&mut outcome);
+        }
         st.slot_watches[slot_idx] = outcome.watches;
         let mut steps_plunged = 0u32;
         for (step_idx, step) in outcome.steps.into_iter().enumerate() {
@@ -751,7 +754,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, threads);
+        let (st, _, _, _) = TreeState::from_root(*ready, threads, None);
         Some((prob, cfg, st))
     }
 
@@ -779,6 +782,7 @@ mod tests {
                 slot_idx: 0,
                 start_node: SearchNode {
                     id: NodeId(1),
+                    parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
                     bound_changes: Vec::new(),
@@ -794,6 +798,7 @@ mod tests {
                 slot_idx: 1,
                 start_node: SearchNode {
                     id: NodeId(2),
+                    parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
                     bound_changes: Vec::new(),
@@ -824,6 +829,7 @@ mod tests {
             slot_work_cap: None,
             max_plunge_nodes: MAX_PLUNGE_NODES,
             max_plunge_iters: MAX_PLUNGE_ITERS,
+            capture_replay: false,
         };
         let (outcomes, worker_failed) = pool.execute_round_with_injected_panic(snap, inputs, 0);
         drop(pool);
@@ -878,6 +884,7 @@ mod tests {
                 slot_work_cap: None,
                 max_plunge_nodes: MAX_PLUNGE_NODES,
                 max_plunge_iters: MAX_PLUNGE_ITERS,
+                capture_replay: false,
             };
             let (outcomes, failed) = pool.execute_round(snap, Vec::new());
             assert!(!failed);

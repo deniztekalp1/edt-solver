@@ -75,6 +75,7 @@ impl SearchMetrics {
             search_s,
             trace,
             telemetry: self.telemetry,
+            replay_trace: None,
         }
     }
 

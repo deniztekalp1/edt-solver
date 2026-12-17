@@ -14,7 +14,11 @@ use crate::problem::MipProblem;
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
 };
-use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound};
+use crate::replay_trace::{
+    REPLAY_TRACE_SCHEMA_VERSION, ReplayHeader, ReplayRecorder, ReplayTrace, ReplayTraceConfig,
+    disabled_component_names, fingerprint_mip,
+};
+use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound_with_replay};
 use crate::solve::metrics::{
     FinishMetrics, build_pre_telemetry, build_search_finish_metrics, finish_output,
 };
@@ -46,6 +50,8 @@ pub struct SolveConfig {
     pub toggles: SolverToggles,
     /// Root LP algorithm selection (`Auto`, `DualSimplex`, or `Barrier`).
     pub lp_method: LpMethod,
+    /// Optional opt-in counterfactual replay trace capture (disabled by default).
+    pub replay_trace: Option<ReplayTraceConfig>,
 }
 
 impl Default for SolveConfig {
@@ -65,6 +71,7 @@ impl Default for SolveConfig {
             presolve_only: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::Auto,
+            replay_trace: None,
         }
     }
 }
@@ -82,6 +89,30 @@ pub struct SolveOutput {
     pub stats: SolveStats,
     pub solution: Option<Solution>,
     pub trace: Vec<TraceEvent>,
+    pub replay_trace: Option<ReplayTrace>,
+}
+
+fn build_replay_header(problem: &MipProblem, config: &SolveConfig) -> Option<ReplayHeader> {
+    let rc = config.replay_trace?;
+    let lp_method = match config.lp_method {
+        LpMethod::Auto => "auto",
+        LpMethod::DualSimplex => "dual_simplex",
+        LpMethod::Barrier => "barrier",
+    };
+    Some(ReplayHeader {
+        schema_version: REPLAY_TRACE_SCHEMA_VERSION,
+        instance: problem.name.clone(),
+        model_fingerprint: fingerprint_mip(problem),
+        seed: config.seed,
+        threads: config.threads.max(1),
+        deterministic: config.deterministic,
+        node_limit: config.node_limit,
+        lp_iter_limit: config.lp_iter_limit,
+        work_limit: config.work_limit,
+        max_bytes: rc.max_bytes,
+        lp_method: lp_method.to_string(),
+        disabled_components: disabled_component_names(&config.toggles),
+    })
 }
 
 /// Runs the MIP solver on `problem` with `config`.
@@ -117,7 +148,8 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
 
     if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
     {
-        let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry);
+        let replay = build_replay_header(problem, config).map(|h| ReplayRecorder::new(h).finish());
+        let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry, replay);
         return finish_output(
             problem,
             config,
@@ -164,8 +196,14 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         heuristics_s,
     }) = gpu_pre
     {
-        let metrics =
-            FinishMetrics::presolve_only(ctx.presolve_s, heuristics_s, ctx.pre_telemetry.clone());
+        let replay =
+            build_replay_header(ctx.problem, ctx.config).map(|h| ReplayRecorder::new(h).finish());
+        let metrics = FinishMetrics::presolve_only(
+            ctx.presolve_s,
+            heuristics_s,
+            ctx.pre_telemetry.clone(),
+            replay,
+        );
         return ctx.finish(outcome, metrics, trace);
     }
 
@@ -207,13 +245,15 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: Vec<TraceEvent>) -> SolveOutp
         .debug_sol
         .as_ref()
         .or(ctx.config.debug_solution.as_ref());
-    let mut out = run_branch_and_bound(
+    let replay_header = build_replay_header(ctx.problem, ctx.config);
+    let mut out = run_branch_and_bound_with_replay(
         &sp,
         &search_cfg,
         search_dbg,
         ctx.budget,
         trace,
         Some(&mut hook),
+        replay_header,
     );
 
     let outcome = finalize_search_outcome(
@@ -271,9 +311,11 @@ fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: Vec<TraceEvent>) -> SolveOutp
     };
     let dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let outcome = VerifiedOutcome::new(ctx.problem.obj_sense, status, None, dual, None);
+    let replay =
+        build_replay_header(ctx.problem, ctx.config).map(|h| ReplayRecorder::new(h).finish());
     ctx.finish(
         outcome,
-        FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone()),
+        FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone(), replay),
         trace,
     )
 }

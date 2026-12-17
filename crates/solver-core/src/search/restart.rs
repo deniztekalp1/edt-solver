@@ -6,6 +6,7 @@
 
 use crate::index::NodeId;
 use crate::lp::Basis;
+use crate::replay_trace::EpochReason;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
@@ -331,6 +332,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
     st.clear_all_open_nodes();
     push_domain_fixed_child(
         st,
+        None,
         0,
         (st.root_min_dual, st.root_min_dual),
         st.root_basis.clone(),
@@ -345,6 +347,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState) -> R
         st.conflicts.len(),
         st.root_min_dual,
     );
+    st.start_replay_epoch(EpochReason::SearchRestart);
     RestartExec::Restarted
 }
 
@@ -487,6 +490,7 @@ pub(super) fn seed_root_children(
                 return false;
             }
             let meta = BranchParentMeta {
+                parent_id: NodeId(0),
                 bvar,
                 x_val: root_primal[bvar],
                 depth: 0,
@@ -535,6 +539,7 @@ pub(super) fn seed_root_children(
             }
             push_domain_fixed_child(
                 st,
+                Some(NodeId(0)),
                 1,
                 (root_min_obj, child_dual),
                 Some(Arc::clone(root_basis)),
@@ -608,6 +613,7 @@ pub(super) fn push_serial_branch_children(
 /// Pushes a single child (or restarted root) via adaptive plunging or directly onto `open_nodes`.
 pub(super) fn push_domain_fixed_child(
     st: &mut TreeState,
+    parent_id: Option<NodeId>,
     child_depth: u32,
     objs: (f64, f64),
     basis: Option<Arc<Basis>>,
@@ -616,6 +622,7 @@ pub(super) fn push_domain_fixed_child(
 ) {
     let child = SearchNode {
         id: NodeId(st.next_node_id),
+        parent_id,
         depth: child_depth,
         dual_bound: objs.1,
         bound_changes,
@@ -834,7 +841,7 @@ mod tests {
             effective_node_limit: None,
             num_workers: 1,
         };
-        let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(*ready, 1);
+        let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(*ready, 1, None);
         let root_min_obj = crate::search::types::to_min_obj(prob.obj_sense, root_obj);
         assert!(seed_root_children(
             &env,
