@@ -618,3 +618,85 @@ pub(super) fn infeasible_output(
         binary_conflicts: Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PresolveState;
+    use crate::budget::Budget;
+    use crate::index::ColIdx;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+
+    fn bin_var(i: usize) -> Variable {
+        Variable {
+            name: format!("x{i}"),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj: 1.0,
+        }
+    }
+
+    #[test]
+    fn substitute_col_updates_col_rows_on_zero_entry_merge_small() {
+        let vars = (0..3).map(bin_var).collect();
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            sense: RowSense::Eq,
+            lhs: 1.0,
+            rhs: 1.0,
+            cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+            vals: vec![1.0, 1.0, 1.0],
+        }];
+        let prob = MipProblem::new("p".into(), "o".into(), ObjSense::Minimize, 0.0, vars, rows);
+        let Ok(mut st) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        st.row_vals[0][1] = 0.0;
+        let Some(mut col_rows) =
+            st.build_col_incidence_budgeted(usize::MAX, 1e-13, Budget::unbounded())
+        else {
+            return;
+        };
+        assert_eq!(col_rows[1], Vec::<usize>::new());
+
+        st.substitute_col_in_rows(usize::MAX, 0, 0.0, &[(1, 1.0)], &mut col_rows, None);
+        assert!(
+            col_rows[1].contains(&0),
+            "col_rows[1] missing row 0 after merging into zero entry"
+        );
+    }
+
+    #[test]
+    fn substitute_col_updates_col_rows_on_zero_entry_merge_large() {
+        let n = 132usize;
+        let vars = (0..n).map(bin_var).collect();
+        let cols: Vec<ColIdx> = (0..n).map(|i| ColIdx(i as u32)).collect();
+        let vals = vec![1.0; n];
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            sense: RowSense::Eq,
+            lhs: 1.0,
+            rhs: 1.0,
+            cols,
+            vals,
+        }];
+        let prob = MipProblem::new("p".into(), "o".into(), ObjSense::Minimize, 0.0, vars, rows);
+        let Ok(mut st) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        st.row_vals[0][1] = 0.0;
+        let Some(mut col_rows) =
+            st.build_col_incidence_budgeted(usize::MAX, 1e-13, Budget::unbounded())
+        else {
+            return;
+        };
+        assert_eq!(col_rows[1], Vec::<usize>::new());
+
+        let terms: Vec<(usize, f64)> = (1..18).map(|k| (k, 1.0)).collect();
+        st.substitute_col_in_rows(usize::MAX, 0, 0.0, &terms, &mut col_rows, None);
+        assert!(
+            col_rows[1].contains(&0),
+            "col_rows[1] missing row 0 after large-branch merge into zero entry"
+        );
+    }
+}
