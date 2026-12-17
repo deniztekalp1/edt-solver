@@ -8,7 +8,7 @@ use crate::budget::Timer;
 use crate::lp::dual_simplex::{
     MAX_REFACTOR_FREQ, PhaseResult, RefactorCause, has_infeasible_bounds_slices, to_orig_obj_sense,
 };
-use crate::lp::lu::{BasisFactor, SparseVec};
+use crate::lp::lu::{FactorSnapshot, SparseVec};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpStatus, VarStatus, compute_safe_dual_bound};
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
@@ -16,9 +16,15 @@ use crate::types::ExactLpDual;
 
 mod footprint;
 
-/// Payload budget per parent checkpoint, shared by sibling probe workers.
+/// Payload budget per parent checkpoint for a single worker.
 /// Excludes allocator metadata and the workers' own pre-existing workspace.
 const SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+
+#[inline]
+const fn snapshot_budget_for_workers(workers: usize) -> usize {
+    let effective_workers = if workers == 0 { 1 } else { workers };
+    (SNAPSHOT_BYTES * 2) / 1usize.saturating_add(effective_workers)
+}
 
 /// Lightweight strong-branching LP probe result avoiding primal/dual/basis allocations.
 #[derive(Debug, Clone, Copy)]
@@ -42,7 +48,7 @@ pub struct ProbeParentSnapshot {
     dual_y: Vec<f64>,
     reduced_costs: Vec<f64>,
     dse_weights: Vec<f64>,
-    factor: BasisFactor,
+    factor: FactorSnapshot,
     refactor_count_at_snap: u64,
 }
 
@@ -64,9 +70,19 @@ impl ProbeParentSnapshot {
 
 impl DualSimplexSolver {
     /// Ensures `parent_basis` is loaded and cleanly factored on `self`, returning a reusable
-    /// rollback snapshot if the cloned payload fits the per-parent budget.
+    /// rollback snapshot if the cloned payload fits the single-worker checkpoint budget.
     pub fn capture_probe_snapshot(&mut self, parent_basis: &Basis) -> Option<ProbeParentSnapshot> {
-        self.capture_with_budget(parent_basis, SNAPSHOT_BYTES)
+        self.capture_probe_snapshot_for_workers(parent_basis, 1)
+    }
+
+    /// Ensures `parent_basis` is loaded and cleanly factored on `self`, returning a reusable
+    /// rollback snapshot if the cloned payload fits the worker-scaled checkpoint budget.
+    pub fn capture_probe_snapshot_for_workers(
+        &mut self,
+        parent_basis: &Basis,
+        workers: usize,
+    ) -> Option<ProbeParentSnapshot> {
+        self.capture_with_budget(parent_basis, snapshot_budget_for_workers(workers))
     }
 
     fn capture_with_budget(
@@ -120,7 +136,8 @@ impl DualSimplexSolver {
             self.factor_valid = true;
         }
 
-        if self.snapshot_bytes() > budget {
+        let est_bytes = self.snapshot_bytes();
+        if est_bytes > budget {
             return None;
         }
 
@@ -135,7 +152,7 @@ impl DualSimplexSolver {
             })
             .collect();
 
-        Some(ProbeParentSnapshot {
+        let snap = ProbeParentSnapshot {
             basic_vars: self.basic_vars.clone(),
             var_status: self.var_status.clone(),
             x_basic: self.x_basic.clone(),
@@ -143,9 +160,11 @@ impl DualSimplexSolver {
             dual_y: self.dual_y.clone(),
             reduced_costs: self.reduced_costs.clone(),
             dse_weights: self.dse_weights.clone(),
-            factor: self.factor.clone(),
+            factor: self.factor.capture_snapshot(),
             refactor_count_at_snap: self.accum_telemetry.0.refactorizations,
-        })
+        };
+        debug_assert_eq!(snap.payload_bytes(), est_bytes);
+        Some(snap)
     }
 
     /// Restores the factored parent simplex state from `snapshot` without refactoring.
@@ -167,7 +186,7 @@ impl DualSimplexSolver {
         self.dual_y.copy_from_slice(&snapshot.dual_y);
         self.reduced_costs.copy_from_slice(&snapshot.reduced_costs);
         self.dse_weights.copy_from_slice(&snapshot.dse_weights);
-        restore_factor_from(&mut self.factor, &snapshot.factor);
+        self.factor.restore_snapshot(&snapshot.factor);
         self.factor_valid = true;
     }
 
@@ -302,7 +321,7 @@ impl DualSimplexSolver {
             self.dual_y.copy_from_slice(&snap.dual_y);
             self.reduced_costs.copy_from_slice(&snap.reduced_costs);
             self.dse_weights.copy_from_slice(&snap.dse_weights);
-            restore_factor_from(&mut self.factor, &snap.factor);
+            self.factor.restore_snapshot(&snap.factor);
             self.factor_valid = true;
             self.align_nonbasic_statuses();
             return true;
@@ -538,72 +557,6 @@ impl DualSimplexSolver {
     }
 }
 
-/// Restores `dst` from `src` in place, reusing allocated `Vec` capacities and skipping `L`
-/// (and `U` if untouched) whenever `factor_epoch` proves they are already identical.
-fn restore_factor_from(dst: &mut BasisFactor, src: &BasisFactor) {
-    if dst.dim != src.dim {
-        dst.clone_from(src);
-        return;
-    }
-
-    let same_l = src.factor_epoch != 0 && dst.factor_epoch == src.factor_epoch;
-    if same_l && dst.update_count == src.update_count {
-        restore_adaptive_from(&mut dst.adaptive, &src.adaptive);
-        dst.last_spike.clear();
-        return;
-    }
-
-    if !same_l {
-        dst.row_perm.clone_from(&src.row_perm);
-        dst.row_inv.clone_from(&src.row_inv);
-        dst.col_perm.clone_from(&src.col_perm);
-        dst.col_inv.clone_from(&src.col_inv);
-        dst.l_col_starts.clone_from(&src.l_col_starts);
-        dst.l_col_rows.clone_from(&src.l_col_rows);
-        dst.l_col_vals.clone_from(&src.l_col_vals);
-        dst.l_row_starts.clone_from(&src.l_row_starts);
-        dst.l_row_cols.clone_from(&src.l_row_cols);
-        dst.l_row_vals.clone_from(&src.l_row_vals);
-        dst.lu_nnz = src.lu_nnz;
-        dst.initial_u_nnz = src.initial_u_nnz;
-        dst.factor_epoch = src.factor_epoch;
-    }
-
-    dst.u_diag.clone_from(&src.u_diag);
-    dst.u_cols.clone_from(&src.u_cols);
-    dst.u_rows.clone_from(&src.u_rows);
-    dst.u_nnz = src.u_nnz;
-    dst.update_count = src.update_count;
-
-    dst.ft_eta_rows.clone_from(&src.ft_eta_rows);
-    dst.ft_eta_starts.clone_from(&src.ft_eta_starts);
-    dst.ft_eta_cols.clone_from(&src.ft_eta_cols);
-    dst.ft_eta_vals.clone_from(&src.ft_eta_vals);
-    dst.ft_eta_sigs.clone_from(&src.ft_eta_sigs);
-    dst.last_spike.clear();
-    restore_adaptive_from(&mut dst.adaptive, &src.adaptive);
-}
-
-fn restore_adaptive_from(
-    dst: &mut crate::lp::lu_adaptive::AdaptiveState,
-    src: &crate::lp::lu_adaptive::AdaptiveState,
-) {
-    dst.ftran_col = src.ftran_col;
-    dst.ftran_tau = src.ftran_tau;
-    dst.ftran_flip = src.ftran_flip;
-    dst.btran = src.btran;
-    dst.mode = src.mode;
-    if dst.active_bits.len() != src.active_bits.len() {
-        dst.active_bits.resize(src.active_bits.len(), 0);
-    }
-    if dst.summary_bits.len() != src.summary_bits.len() {
-        dst.summary_bits.resize(src.summary_bits.len(), 0);
-    }
-    dst.u_moved_mark.clone_from(&src.u_moved_mark);
-    dst.u_moved_stamp = src.u_moved_stamp;
-    dst.u_moved_order.clone_from(&src.u_moved_order);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,16 +707,117 @@ mod tests {
         assert!(solver.capture_with_budget(&root.basis, 0).is_none());
         let bytes = solver.snapshot_bytes();
         assert!(solver.capture_with_budget(&root.basis, bytes - 1).is_none());
-        assert!(solver.capture_with_budget(&root.basis, bytes).is_some());
+        assert_eq!(
+            solver
+                .capture_with_budget(&root.basis, bytes)
+                .map(|s| s.payload_bytes()),
+            Some(bytes)
+        );
+
         let mut reference = solver.clone();
         let warm = reference.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root.basis), &cfg);
         let fallback = solver.probe_with_snapshot(&lp.col_lb, &lp.col_ub, None, &root.basis, &cfg);
         assert_eq!(fallback.status, root.status);
         assert_eq!(fallback.obj_value, warm.obj_value);
         assert_eq!(fallback.iters, warm.iters);
-        let bytes = solver.snapshot_bytes();
+
+        // Growing transient solve scratch must not inflate snapshot_bytes or payload_bytes.
+        let before_scratch = solver.snapshot_bytes();
         solver.factor.last_spike.push((0, 1.0));
-        assert_eq!(solver.snapshot_bytes(), bytes + size_of::<(usize, f64)>());
+        solver.factor.last_spike.push((1, -2.5));
+        assert_eq!(solver.snapshot_bytes(), before_scratch);
+        assert_eq!(
+            solver
+                .capture_with_budget(&root.basis, before_scratch)
+                .map(|s| s.payload_bytes()),
+            Some(before_scratch)
+        );
+    }
+
+    #[test]
+    fn worker_budget_scales_down_and_matches_single_worker_default() {
+        assert_eq!(snapshot_budget_for_workers(0), SNAPSHOT_BYTES);
+        assert_eq!(snapshot_budget_for_workers(1), SNAPSHOT_BYTES);
+        assert_eq!(snapshot_budget_for_workers(2), (SNAPSHOT_BYTES * 2) / 3);
+        assert_eq!(snapshot_budget_for_workers(4), (SNAPSHOT_BYTES * 2) / 5);
+        assert!(snapshot_budget_for_workers(2) < SNAPSHOT_BYTES);
+        assert!(snapshot_budget_for_workers(4) < snapshot_budget_for_workers(2));
+        assert!(snapshot_budget_for_workers(8) < snapshot_budget_for_workers(4));
+
+        let lp = make_multi_probe_lp();
+        let cfg = LpConfig::default();
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        let bytes_1 = solver
+            .capture_probe_snapshot_for_workers(&root.basis, 1)
+            .map(|s| s.payload_bytes());
+        let bytes_4 = solver
+            .capture_probe_snapshot_for_workers(&root.basis, 4)
+            .map(|s| s.payload_bytes());
+        assert!(bytes_1.is_some());
+        assert_eq!(bytes_1, bytes_4);
+        assert!(
+            solver
+                .capture_probe_snapshot_for_workers(&root.basis, usize::MAX)
+                .is_none(),
+            "extreme worker count must scale budget to zero and fall back cleanly"
+        );
+    }
+
+    #[test]
+    fn restore_snapshot_handles_same_and_mismatched_dims_bit_identically() {
+        use crate::lp::lu::BasisFactor;
+
+        let lp = make_multi_probe_lp();
+        let cfg = LpConfig::default();
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(root.status, LpStatus::Optimal);
+
+        // Mutate bounds slightly via warm-start so the factor carries live FT etas before capture.
+        let mut mid_ub = lp.col_ub.clone();
+        mid_ub[0] = 2.5;
+        let mid = solver.solve_with_bounds(&lp.col_lb, &mid_ub, Some(&root.basis), &cfg);
+        assert_eq!(mid.status, LpStatus::Optimal);
+        let snap = solver.capture_probe_snapshot(&mid.basis);
+        assert!(snap.is_some(), "snapshot must capture cleanly");
+        let snap_ref = snap.as_ref();
+
+        let mut probe_ub = mid_ub.clone();
+        probe_ub[0] = 2.0;
+
+        // 1. Reference probe on same-dim solver (fast path, then after a sibling mutation).
+        let mut same_dim_solver = solver.clone();
+        let out_fast =
+            same_dim_solver.probe_with_snapshot(&lp.col_lb, &probe_ub, snap_ref, &mid.basis, &cfg);
+        let mut other_lb = lp.col_lb.clone();
+        other_lb[1] = 2.0;
+        let _ = same_dim_solver.probe_with_snapshot(&other_lb, &mid_ub, snap_ref, &mid.basis, &cfg);
+        let out_after_mutation =
+            same_dim_solver.probe_with_snapshot(&lp.col_lb, &probe_ub, snap_ref, &mid.basis, &cfg);
+
+        // 2. Smaller-dim destination (dim = 0) and larger-dim destination (dim = 12) with dirty scratch.
+        let mut small_dim_solver = solver.clone();
+        small_dim_solver.factor = BasisFactor::new(0);
+        let out_small_dim =
+            small_dim_solver.probe_with_snapshot(&lp.col_lb, &probe_ub, snap_ref, &mid.basis, &cfg);
+
+        let mut large_dim_solver = solver.clone();
+        large_dim_solver.factor = BasisFactor::new(12);
+        large_dim_solver.factor.work.fill(99.0);
+        large_dim_solver.factor.last_spike.push((7, 42.0));
+        let out_large_dim =
+            large_dim_solver.probe_with_snapshot(&lp.col_lb, &probe_ub, snap_ref, &mid.basis, &cfg);
+
+        for out in [out_after_mutation, out_small_dim, out_large_dim] {
+            assert_eq!(out.status, out_fast.status);
+            assert_eq!(out.iters, out_fast.iters);
+            assert_eq!(out.obj_value.to_bits(), out_fast.obj_value.to_bits());
+            assert_eq!(
+                out.safe_dual_bound.map(|d| d.value().to_bits()),
+                out_fast.safe_dual_bound.map(|d| d.value().to_bits())
+            );
+        }
     }
 
     #[test]
