@@ -564,9 +564,10 @@ fn run_parallel_strong_branching(
     for (i, &(j, fd)) in sb_cands.iter().enumerate() {
         buckets[i % n_par].push((i, j, fd));
     }
-    let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
+    let lp = &mut *state.lp_solver;
+    let snap = lp.capture_probe_snapshot_for_workers(ctx.base.basis, n_par);
     let (mut par_results, mut failed) = (Vec::with_capacity(sb_cands.len()), false);
-    let (base_ref, snap_ref) = (&*state.lp_solver, snap.as_ref());
+    let (base_ref, snap_ref) = (&*lp, snap.as_ref());
     std::thread::scope(|s| {
         let handles: Vec<_> = buckets
             .into_iter()

@@ -112,7 +112,8 @@ impl SparseVec {
     }
 }
 
-mod footprint;
+mod snapshot;
+pub(in crate::lp) use snapshot::FactorSnapshot;
 
 impl BasisFactor {
     /// Creates an empty factorization for dimension `dim` (representing the identity matrix).

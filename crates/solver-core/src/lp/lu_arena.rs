@@ -35,10 +35,16 @@ impl Clone for SparseLists {
 impl SparseLists {
     /// `Vec::clone` copies initialized elements, including unused arena slots.
     pub(super) fn clone_bytes(&self) -> usize {
-        size_of_val(self.offsets.as_slice())
-            + size_of_val(self.lens.as_slice())
-            + size_of_val(self.caps.as_slice())
-            + size_of_val(self.entries.as_slice())
+        let Self {
+            offsets,
+            lens,
+            caps,
+            entries,
+        } = self;
+        size_of_val(offsets.as_slice())
+            + size_of_val(lens.as_slice())
+            + size_of_val(caps.as_slice())
+            + size_of_val(entries.as_slice())
     }
 
     /// Creates an arena with `dim` empty lists and zero entry allocations.
