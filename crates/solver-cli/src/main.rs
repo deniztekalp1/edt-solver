@@ -8,7 +8,10 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use solver_core::budget::{Budget, Timer};
 use solver_core::gpu::{GpuBackend, GpuPrimalConfig, run_batched_primal_search};
-use solver_core::lp::{LpConfig, LpProblem, LpStatus, ScaledLpModel, solve_lp};
+use solver_core::lp::{
+    LpConfig, LpMethod, LpProblem, LpStatus, ScaledLpModel, solve_lp,
+    solve_lp_barrier_with_crossover,
+};
 use solver_core::paranoia::DebugSolution;
 use solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
 use solver_core::solve::{SolveConfig, solve_mip};
@@ -79,6 +82,26 @@ struct SolveArgs {
     /// Stop after presolve without running LP or B&B search.
     #[arg(long)]
     presolve_only: bool,
+    /// Root LP algorithm (`auto`, `dual`, or `barrier`).
+    #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
+    lp_method: LpMethodArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LpMethodArg {
+    Auto,
+    Dual,
+    Barrier,
+}
+
+impl From<LpMethodArg> for LpMethod {
+    fn from(value: LpMethodArg) -> Self {
+        match value {
+            LpMethodArg::Auto => Self::Auto,
+            LpMethodArg::Dual => Self::DualSimplex,
+            LpMethodArg::Barrier => Self::Barrier,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -154,6 +177,9 @@ enum Command {
         /// Fixed random seed.
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// LP algorithm (`auto`, `dual`, or `barrier`).
+        #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
+        lp_method: LpMethodArg,
     },
     /// Benchmark batched primal Feasibility Jump on Apple Metal GPU vs CPU reference.
     GpuBench(GpuBenchArgs),
@@ -185,7 +211,8 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             mps,
             time_limit,
             seed,
-        } => run_lp(&mps, time_limit, seed),
+            lp_method,
+        } => run_lp(&mps, time_limit, seed, lp_method.into()),
         Command::GpuBench(args) => run_gpu_bench(&args),
     }
 }
@@ -229,6 +256,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         enable_gpu: args.gpu,
         presolve_only: args.presolve_only,
         toggles,
+        lp_method: args.lp_method.into(),
     };
 
     let mut output = solve_mip(&problem, &config);
@@ -356,7 +384,7 @@ fn run_check(mps: &Path, sol: &Path, json: bool) -> Result<ExitCode, String> {
     }
 }
 
-fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
+fn run_lp(mps: &Path, time_limit: f64, seed: u64, lp_method: LpMethod) -> Result<ExitCode, String> {
     let t0 = Timer::start();
     let problem = read_mps_file(mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
     let lp = LpProblem::from_mip(&problem, None, None);
@@ -365,7 +393,10 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64) -> Result<ExitCode, String> {
         seed,
         ..LpConfig::default()
     };
-    let sol = solve_lp(&lp, &config);
+    let sol = match lp_method {
+        LpMethod::Barrier => solve_lp_barrier_with_crossover(&lp, &config).1,
+        LpMethod::Auto | LpMethod::DualSimplex => solve_lp(&lp, &config),
+    };
     let elapsed = t0.elapsed_s();
     println!(
         "instance={} status={:?} obj={:.12e} safe_dual={:?} iters={} time={:.4}s",
@@ -591,6 +622,32 @@ mod tests {
                 rt.telemetry.search.peak_open_nodes,
                 out.stats.telemetry.search.peak_open_nodes
             );
+        }
+    }
+
+    #[test]
+    fn cli_parses_lp_method_barrier_flag() {
+        use super::{Cli, Command, LpMethodArg};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "solver",
+            "solve",
+            "dummy.mps",
+            "--lp-method",
+            "barrier",
+            "--disable",
+            "barrier",
+        ]);
+        assert!(parsed.is_ok(), "failed to parse --lp-method: {parsed:?}");
+        if let Ok(cli) = parsed {
+            match cli.command {
+                Command::Solve(args) => {
+                    assert_eq!(args.lp_method, LpMethodArg::Barrier);
+                    assert_eq!(args.disable.as_deref(), Some("barrier"));
+                }
+                other => assert!(matches!(other, Command::Solve(_))),
+            }
         }
     }
 

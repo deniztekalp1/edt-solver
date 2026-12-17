@@ -71,6 +71,7 @@ ALL_OTHER = [
     "symmetry",
     "restarts",
     "lattice",
+    "barrier",
 ]
 ALL_COMPONENTS = ALL_PRESOLVE + ALL_CUTS + ALL_HEURISTICS + ALL_OTHER
 

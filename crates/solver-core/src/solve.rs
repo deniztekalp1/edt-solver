@@ -7,6 +7,7 @@ use crate::budget::{Budget, Timer};
 use crate::cuts::{CutConfig, CutEnv, run_root_cut_loop};
 use crate::gpu::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
 use crate::index::NodeId;
+use crate::lp::LpMethod;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::MipProblem;
@@ -43,6 +44,8 @@ pub struct SolveConfig {
     pub presolve_only: bool,
     /// Optional per-component disable toggles for controlled ablations.
     pub toggles: SolverToggles,
+    /// Root LP algorithm selection (`Auto`, `DualSimplex`, or `Barrier`).
+    pub lp_method: LpMethod,
 }
 
 impl Default for SolveConfig {
@@ -61,6 +64,7 @@ impl Default for SolveConfig {
             enable_gpu: false,
             presolve_only: false,
             toggles: SolverToggles::default(),
+            lp_method: LpMethod::Auto,
         }
     }
 }
@@ -285,6 +289,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         max_nodes: config.node_limit,
         allow_submip: true,
         toggles: config.toggles.clone(),
+        lp_method: config.lp_method,
     };
     let cut_cfg = CutConfig {
         max_rounds: 24,
@@ -567,5 +572,42 @@ mod tests {
     #[test]
     fn root_telemetry_bounds_unscaled_under_lattice_maximize() {
         assert_root_telemetry_matches_unscaled(ObjSense::Maximize, 50.0, 37.25);
+    }
+
+    #[test]
+    fn lp_method_barrier_and_disable_toggle_match_dual_simplex() {
+        let prob = coupled_knapsack_problem("barrier_toggle_test", ObjSense::Minimize, 1.0, 5.0);
+        let out_dual = solve_mip(
+            &prob,
+            &SolveConfig {
+                lp_method: LpMethod::DualSimplex,
+                ..SolveConfig::default()
+            },
+        );
+        let out_bar = solve_mip(
+            &prob,
+            &SolveConfig {
+                lp_method: LpMethod::Barrier,
+                ..SolveConfig::default()
+            },
+        );
+        let mut disabled = SolverToggles::default();
+        disabled.disable(Component::Barrier);
+        let out_disabled = solve_mip(
+            &prob,
+            &SolveConfig {
+                lp_method: LpMethod::Barrier,
+                toggles: disabled,
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out_dual.stats.status, SolveStatus::Optimal);
+        assert_eq!(out_bar.stats.status, SolveStatus::Optimal);
+        assert_eq!(out_disabled.stats.status, SolveStatus::Optimal);
+        let d_obj = out_dual.stats.primal_bound.unwrap_or(f64::NAN);
+        let b_obj = out_bar.stats.primal_bound.unwrap_or(f64::NAN);
+        let dis_obj = out_disabled.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!((d_obj - b_obj).abs() < 1e-6);
+        assert!((d_obj - dis_obj).abs() < 1e-6);
     }
 }

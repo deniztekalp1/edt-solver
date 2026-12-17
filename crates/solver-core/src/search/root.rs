@@ -2,7 +2,7 @@
 
 use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
-use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
+use crate::lp::{DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
@@ -12,6 +12,7 @@ use crate::search::heuristics::verify_original_solution;
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::run_pre_lp_local_mip;
+use crate::search::root_lp::solve_root_lp_dispatch;
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::run_branch_and_bound;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
@@ -20,7 +21,6 @@ use crate::search::types::{
     CutHook, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem, compute_var_locks,
     gap_closed, round_min_dual, to_min_obj,
 };
-use crate::search::worker::solve_root_lp_with_recovery;
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
 use crate::types::ExactLpDual;
@@ -261,8 +261,7 @@ fn solve_root_lp_phase(
 
     let root_t0 = Timer::start();
     let seed = env.config.seed.wrapping_add(u64::from(restart_idx) * 1009);
-    let (lean_solver, mut root_sol) =
-        solve_root_lp_with_recovery(&lean_lp, env.budget, seed, &mut st.metrics);
+    let (lean_solver, mut root_sol) = solve_root_lp_dispatch(env, st, &lean_lp, seed);
     st.metrics.root_lp_s += root_t0.elapsed_s();
 
     match root_sol.status {
@@ -458,6 +457,7 @@ fn resolve_unbounded_root_lp(
         max_nodes: env.config.max_nodes,
         allow_submip: false,
         toggles: env.config.toggles.clone(),
+        lp_method: LpMethod::DualSimplex,
     };
     let feas_prob = SearchProblem {
         orig: &feas_orig,

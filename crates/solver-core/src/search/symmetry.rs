@@ -801,6 +801,7 @@ mod tests {
             max_nodes: None,
             allow_submip: false,
             toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -838,6 +839,7 @@ mod tests {
             max_nodes: None,
             allow_submip: false,
             toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -904,6 +906,7 @@ mod tests {
             max_nodes: None,
             allow_submip: false,
             toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
         };
         let sp = SearchProblem {
             orig: &prob,
