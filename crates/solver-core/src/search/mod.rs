@@ -80,6 +80,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 const INT_TOL: f64 = 1e-6;
+const SUB_INT_TOL: f64 = 1e-12;
 const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
 const ABS_GAP_TOL: f64 = 1e-6;
@@ -366,6 +367,15 @@ impl TreeState {
         if open > self.metrics.telemetry.search.peak_open_nodes {
             self.metrics.telemetry.search.peak_open_nodes = open;
         }
+    }
+
+    pub(super) fn record_unresolved_dual_node(
+        &mut self,
+        id: NodeId,
+        depth: u32,
+        dual_bound: f64,
+    ) -> bool {
+        self.record_unresolved_node(SearchNode::unresolved_dual(id, depth, dual_bound))
     }
 
     pub(super) fn record_unresolved_node(&mut self, node: SearchNode) -> bool {
@@ -1072,5 +1082,46 @@ mod tests {
             out.telemetry.search.unresolved_nodes_remaining,
             MAX_UNRESOLVED_NODES
         );
+    }
+
+    #[test]
+    fn record_unresolved_dual_node_fathoms_on_later_incumbent_and_stays_unknown_otherwise() {
+        let Some((prob, mut st_fathom)) = make_unresolved_test_tree() else {
+            return;
+        };
+        assert!(!st_fathom.record_unresolved_dual_node(NodeId(7), 2, -2.0));
+        assert!(!st_fathom.incomplete);
+        assert_eq!(st_fathom.unresolved_nodes.len(), 1);
+        assert!(st_fathom.try_accept_incumbent(
+            &prob,
+            vec![1.0, 1.0, 0.0],
+            NodeId(8),
+            Budget::unbounded()
+        ));
+        assert_eq!(st_fathom.unresolved_nodes.len(), 0);
+        let out_opt = st_fathom.finish();
+        assert_eq!(out_opt.status, SolveStatus::Optimal);
+        assert_eq!(out_opt.primal_bound, Some(-2.0));
+        assert_eq!(out_opt.dual_bound, Some(-2.0));
+
+        let Some((prob, mut st_unk)) = make_unresolved_test_tree() else {
+            return;
+        };
+        assert!(!st_unk.record_unresolved_dual_node(NodeId(9), 2, -2.5));
+        assert!(st_unk.try_accept_incumbent(
+            &prob,
+            vec![1.0, 0.0, 0.0],
+            NodeId(10),
+            Budget::unbounded()
+        ));
+        let out_unk = st_unk.finish();
+        assert_eq!(out_unk.status, SolveStatus::Unknown);
+        assert_eq!(out_unk.primal_bound, Some(-1.0));
+        assert!(
+            out_unk
+                .dual_bound
+                .is_some_and(|db| (db - (-2.5)).abs() < 1e-6)
+        );
+        assert_eq!(out_unk.telemetry.search.unresolved_nodes_remaining, 1);
     }
 }

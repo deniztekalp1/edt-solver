@@ -5,11 +5,10 @@ use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
-use crate::search::INT_TOL;
 use crate::search::conflict::{ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
-use crate::search::node::{apply_node_bounds, node_safe_dual, solve_node_lp_with_retry};
+use crate::search::node::solve_node_lp_with_retry;
 use crate::search::parallel_pool::{
     OptimalStepOutcome, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
     StepNodeMeta, VirtualSlotOutcome,
@@ -18,8 +17,8 @@ use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
-    BoundChange, BranchParentMeta, Pseudocosts, SearchNode, gap_closed, is_integer_feasible,
-    make_branch_children, to_min_obj,
+    BoundChange, BranchParentMeta, SearchNode, apply_node_bounds, gap_closed, is_integer_feasible,
+    make_branch_children, node_safe_dual, select_plunge_branch_var, to_min_obj,
 };
 use crate::stats::LpTelemetry;
 use std::sync::Arc;
@@ -135,6 +134,7 @@ pub(super) struct OptimalNodeResult {
     pub(super) basis: Basis,
     pub(super) extra_changes: Vec<BoundChange>,
     pub(super) int_orig_sol: Option<Vec<f64>>,
+    pub(super) extra_incumbent: Option<Vec<f64>>,
     pub(super) leaf_unresolved: bool,
 }
 
@@ -155,6 +155,32 @@ pub(super) enum WorkerNodeResult {
     Optimal(Box<OptimalNodeResult>),
 }
 
+fn resolve_worker_leaf(
+    env: &WorkerEvalEnv<'_>,
+    worker: &ParallelWorker,
+    lp_sol: &LpSolution,
+    safe_min_dual: f64,
+    iters: &mut u64,
+) -> IntegralLeafOutcome {
+    let leaf_ctx = LeafVerifyCtx {
+        orig_problem: env.orig_problem,
+        reduced: env.reduced,
+        map: env.map,
+        lp: env.lp,
+        int_vars: env.int_vars,
+        obj_is_integral: env.obj_is_integral,
+        budget: env.budget,
+        seed: env.seed,
+    };
+    let bounds = LeafBounds {
+        lb: &worker.node_lb,
+        ub: &worker.node_ub,
+        safe_min_dual,
+    };
+    let mut dummy_tel = LpTelemetry::default();
+    resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel)
+}
+
 fn finish_worker_lp(
     mut iters: u64,
     mut lp_sol: LpSolution,
@@ -171,24 +197,10 @@ fn finish_worker_lp(
     );
     let is_cutoff = lp_sol.status == LpStatus::DualCutoff;
     let mut int_orig_sol = None;
+    let mut extra_incumbent = None;
     let mut leaf_unresolved = false;
     if !is_cutoff && is_integer_feasible(&lp_sol.primal, env.int_vars) {
-        let leaf_ctx = LeafVerifyCtx {
-            orig_problem: env.orig_problem,
-            reduced: env.reduced,
-            map: env.map,
-            lp: env.lp,
-            int_vars: env.int_vars,
-            budget: env.budget,
-            seed: env.seed,
-        };
-        let bounds = LeafBounds {
-            lb: &worker.node_lb,
-            ub: &worker.node_ub,
-            safe_min_dual: node_safe_min_dual,
-        };
-        let mut dummy_tel = LpTelemetry::default();
-        match resolve_integral_leaf(&leaf_ctx, bounds, &lp_sol, &mut iters, &mut dummy_tel) {
+        match resolve_worker_leaf(env, worker, &lp_sol, node_safe_min_dual, &mut iters) {
             IntegralLeafOutcome::Verified(vals) => int_orig_sol = Some(vals),
             IntegralLeafOutcome::Infeasible => {
                 return WorkerNodeResult::LpInfeasible {
@@ -198,7 +210,11 @@ fn finish_worker_lp(
                     node_ub: worker.node_ub.clone(),
                 };
             }
-            IntegralLeafOutcome::Fractional(tight_sol) => {
+            IntegralLeafOutcome::Fractional {
+                lp_sol: tight_sol,
+                incumbent,
+            } => {
+                extra_incumbent = incumbent;
                 lp_sol = *tight_sol;
                 node_lp_min_obj = to_min_obj(env.orig_sense, lp_sol.obj_value);
                 node_safe_min_dual = node_safe_dual(
@@ -208,8 +224,12 @@ fn finish_worker_lp(
                     env.obj_is_integral,
                 );
             }
-            IntegralLeafOutcome::Unresolved { incumbent } => {
-                int_orig_sol = incumbent;
+            IntegralLeafOutcome::Unresolved {
+                incumbent,
+                safe_min_dual,
+            } => {
+                extra_incumbent = incumbent;
+                node_safe_min_dual = node_safe_min_dual.max(safe_min_dual);
                 leaf_unresolved = true;
             }
         }
@@ -251,53 +271,9 @@ fn finish_worker_lp(
         extra_changes,
         rc_infeasible,
         int_orig_sol,
+        extra_incumbent,
         leaf_unresolved,
     }))
-}
-
-pub(super) fn select_plunge_branch_var(
-    int_vars: &[usize],
-    primal: &[f64],
-    pseudocosts: &Pseudocosts,
-    max_activity: f64,
-    activity: &[f64],
-) -> Option<usize> {
-    let mut best: Option<(usize, f64, f64)> = None;
-    let mut max_pscore = 0.0_f64;
-    let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
-    for &j in int_vars {
-        let x = primal[j];
-        let (f_down, f_up) = (x - x.floor(), x.ceil() - x);
-        if f_down.min(f_up) > INT_TOL {
-            let pscore = pseudocosts.product_score(j, f_down);
-            max_pscore = max_pscore.max(pscore);
-            fracs.push((j, f_down, pscore));
-        }
-    }
-    let w = if max_pscore > 1e-6 {
-        0.15 * max_pscore
-    } else {
-        1.0
-    };
-    for (j, f_down, mut score) in fracs {
-        if max_activity > 0.0 && j < activity.len() {
-            score += w * (activity[j] / max_activity);
-        }
-        let better = match best {
-            None => true,
-            Some((bj, bf, bs)) => {
-                score
-                    .total_cmp(&bs)
-                    .then_with(|| (bf - 0.5).abs().total_cmp(&(f_down - 0.5).abs()))
-                    .then_with(|| bj.cmp(&j))
-                    == std::cmp::Ordering::Greater
-            }
-        };
-        if better {
-            best = Some((j, f_down, score));
-        }
-    }
-    best.map(|(j, _, _)| j)
 }
 
 pub(super) fn eval_node_on_worker(
@@ -466,7 +442,13 @@ pub(super) fn eval_virtual_slot(
             r.step_work = step_work;
         }
         slot_work = slot_work.saturating_add(step_work);
-        let (step, next_dive) = convert_node_outcome(outcome, throttled_cap, static_data, snap);
+        let (step, next_dive) = convert_node_outcome(
+            outcome,
+            (&worker.node_lb, &worker.node_ub),
+            throttled_cap,
+            static_data,
+            snap,
+        );
         slot_used_iters = slot_used_iters.saturating_add(step.iters);
         steps.push(step);
         if let Some(dive_child) = next_dive {
@@ -491,6 +473,7 @@ pub(super) fn eval_virtual_slot(
 
 fn convert_node_outcome(
     outcome: BatchNodeOutcome,
+    node_bounds: (&[f64], &[f64]),
     throttled_cap: Option<u64>,
     static_data: &StaticTreeData,
     snap: &RoundSnapshot,
@@ -530,13 +513,15 @@ fn convert_node_outcome(
         }
         WorkerNodeResult::Optimal(opt) => {
             let meta = StepNodeMeta::from_node(&outcome.node);
-            let (opt_out, dive) = classify_optimal_step(node_id, depth, *opt, static_data, snap);
+            let (opt_out, dive) =
+                classify_optimal_step(node_id, depth, *opt, node_bounds, static_data, snap);
             (
                 opt_out.0,
                 SlotStepKind::Optimal {
                     meta,
                     node_lp_min_obj: opt_out.1,
-                    outcome: opt_out.2,
+                    extra_incumbent: opt_out.2,
+                    outcome: opt_out.3,
                 },
                 dive,
             )
@@ -555,30 +540,36 @@ fn convert_node_outcome(
     )
 }
 
+type ClassifiedOpt = (u64, f64, Option<Vec<f64>>, OptimalStepOutcome);
+
 fn classify_optimal_step(
     parent_id: NodeId,
     depth: u32,
     opt: OptimalNodeResult,
+    node_bounds: (&[f64], &[f64]),
     static_data: &StaticTreeData,
     snap: &RoundSnapshot,
-) -> ((u64, f64, OptimalStepOutcome), Option<SearchNode>) {
-    let (iters, lp_obj) = (opt.iters, opt.node_lp_min_obj);
+) -> (ClassifiedOpt, Option<SearchNode>) {
+    let (iters, lp_obj, extra_inc) = (opt.iters, opt.node_lp_min_obj, opt.extra_incumbent);
     if opt.leaf_unresolved {
         return (
             (
                 iters,
                 lp_obj,
-                OptimalStepOutcome::LeafUnresolved {
-                    node_safe_min_dual: opt.node_safe_min_dual,
-                    int_orig_sol: opt.int_orig_sol,
-                },
+                extra_inc,
+                OptimalStepOutcome::LeafUnresolved(opt.node_safe_min_dual),
             ),
             None,
         );
     }
     if let Some(orig_sol) = opt.int_orig_sol {
         return (
-            (iters, lp_obj, OptimalStepOutcome::IntegralLeaf(orig_sol)),
+            (
+                iters,
+                lp_obj,
+                extra_inc,
+                OptimalStepOutcome::IntegralLeaf(orig_sol),
+            ),
             None,
         );
     }
@@ -587,11 +578,15 @@ fn classify_optimal_step(
             .inc_min_snap
             .is_some_and(|bm| gap_closed(bm, opt.node_safe_min_dual))
     {
-        return ((iters, lp_obj, OptimalStepOutcome::PrunedByBound), None);
+        return (
+            (iters, lp_obj, extra_inc, OptimalStepOutcome::PrunedByBound),
+            None,
+        );
     }
     let Some(bvar) = select_plunge_branch_var(
         &static_data.int_vars,
         &opt.primal,
+        node_bounds,
         &snap.pseudocosts,
         snap.max_activity,
         &snap.activity,
@@ -600,6 +595,7 @@ fn classify_optimal_step(
             (
                 iters,
                 lp_obj,
+                extra_inc,
                 OptimalStepOutcome::AllIntegralUnresolved(opt.node_safe_min_dual),
             ),
             None,
@@ -627,7 +623,12 @@ fn classify_optimal_step(
         (right, left)
     };
     (
-        (iters, lp_obj, OptimalStepOutcome::Branched(sibling)),
+        (
+            iters,
+            lp_obj,
+            extra_inc,
+            OptimalStepOutcome::Branched(sibling),
+        ),
         Some(dive_child),
     )
 }

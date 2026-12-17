@@ -3,7 +3,6 @@ use crate::index::NodeId;
 use crate::lp::{LpConfig, LpStatus};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
-use crate::search::leaf::record_unresolved_dual;
 use crate::search::node::build_node_lp_config;
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, RoundParams, SlotInput, SlotStep, SlotStepKind,
@@ -279,16 +278,6 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState, node: &SearchNode)
     }
 }
 
-fn mark_parallel_unresolved(env: &TreeEnv<'_>, st: &mut TreeState, min_dual: f64) {
-    st.incomplete = true;
-    st.stop_reason = SolveStatus::Unknown;
-    record_unresolved_dual(
-        &mut st.lost_node_min_dual,
-        min_dual,
-        env.orig_problem.obj_sense,
-    );
-}
-
 fn record_step_pseudocost(st: &mut TreeState, meta: StepNodeMeta, node_lp_min_obj: f64) {
     if let Some(bvar) = meta.branched_var {
         let gain = (node_lp_min_obj - meta.parent_lp_obj).max(0.0);
@@ -381,10 +370,17 @@ fn merge_single_step(
         SlotStepKind::Optimal {
             meta,
             node_lp_min_obj,
+            extra_incumbent,
             outcome,
         } => {
             record_step_pseudocost(st, meta, node_lp_min_obj);
-            merge_optimal_step(env, st, start_node_id, step_idx, outcome)
+            merge_optimal_step(
+                env,
+                st,
+                (start_node_id, step_idx, step.depth),
+                extra_incumbent,
+                outcome,
+            )
         }
     }
 }
@@ -392,34 +388,34 @@ fn merge_single_step(
 fn merge_optimal_step(
     env: &TreeEnv<'_>,
     st: &mut TreeState,
-    start_node_id: NodeId,
-    step_idx: usize,
+    pos: (NodeId, usize, u32),
+    extra_incumbent: Option<Vec<f64>>,
     outcome: OptimalStepOutcome,
 ) -> bool {
+    let (start_node_id, step_idx, depth) = pos;
+    let mut nid_cache = None;
+    let mut get_nid = |st: &mut TreeState| {
+        *nid_cache.get_or_insert_with(|| step_node_id(st, start_node_id, step_idx))
+    };
+    if let Some(orig_vals) = extra_incumbent {
+        let nid = get_nid(st);
+        st.try_accept_incumbent(env.orig_problem, orig_vals, nid, env.budget);
+    }
     match outcome {
-        OptimalStepOutcome::LeafUnresolved {
-            node_safe_min_dual,
-            int_orig_sol,
-        } => {
-            if let Some(orig_vals) = int_orig_sol {
-                let nid = step_node_id(st, start_node_id, step_idx);
-                st.try_accept_incumbent(env.orig_problem, orig_vals, nid, env.budget);
-            }
-            mark_parallel_unresolved(env, st, node_safe_min_dual);
+        OptimalStepOutcome::LeafUnresolved(min_dual)
+        | OptimalStepOutcome::AllIntegralUnresolved(min_dual) => {
+            let nid = get_nid(st);
+            st.record_unresolved_dual_node(nid, depth, min_dual);
             false
         }
         OptimalStepOutcome::IntegralLeaf(orig_sol) => {
-            let nid = step_node_id(st, start_node_id, step_idx);
+            let nid = get_nid(st);
             st.try_accept_incumbent(env.orig_problem, orig_sol, nid, env.budget);
             st.metrics.telemetry.search.nodes_integral += 1;
             false
         }
         OptimalStepOutcome::PrunedByBound => {
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            false
-        }
-        OptimalStepOutcome::AllIntegralUnresolved(min_dual) => {
-            mark_parallel_unresolved(env, st, min_dual);
             false
         }
         OptimalStepOutcome::Branched(mut sibling) => {

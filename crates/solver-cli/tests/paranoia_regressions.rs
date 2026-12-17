@@ -77,6 +77,11 @@ fn mps_parser_regressions_solve_to_expected_outcomes() {
         ("mps_nameless_bounds.mps", SolveStatus::Optimal, Some(-8.0)),
         ("mps_large_inf_bound.mps", SolveStatus::Unbounded, None),
         ("mps_neg_up_infeasible.mps", SolveStatus::Infeasible, None),
+        (
+            "sub_int_tol_leaf_unknown.mps",
+            SolveStatus::Optimal,
+            Some(-0.75),
+        ),
     ];
 
     for &(file, expected_status, expected_obj) in cases {

@@ -7,6 +7,7 @@ use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarTyp
 use solver_core::search::heuristics::verify_original_solution;
 use solver_core::solve::{SolveConfig, solve_mip};
 use solver_core::stats::SolveStatus;
+use solver_core::toggles::{Component, SolverToggles};
 
 fn bin_var(name: &str, obj: f64) -> Variable {
     Variable {
@@ -153,6 +154,105 @@ fn allint_scaled_residual_leaf_is_repaired_and_not_dropped() {
                 .as_ref()
                 .is_some_and(|s| verify_original_solution(&prob, &s.values).is_some()),
             "threads={threads} solution must pass original verifier"
+        );
+    }
+}
+
+fn int_var(name: &str, lb: f64, ub: f64, obj: f64) -> Variable {
+    Variable {
+        name: name.into(),
+        var_type: VarType::Integer,
+        lb,
+        ub,
+        obj,
+    }
+}
+
+#[test]
+fn sub_int_tol_fractional_leaf_branches_to_optimal_in_root_and_bnb() {
+    let vars = vec![
+        bin_var("b0", -5.0),
+        bin_var("b1", -7.0),
+        bin_var("b2", -6.0),
+        bin_var("b3", -8.0),
+        bin_var("b4", -4.0),
+        bin_var("b5", -9.0),
+        int_var("x", 0.0, 10.0, -1.0),
+        int_var("y", 0.0, 10.0, 1.0),
+        cont_var("s", 0.0, 100.0, 0.5),
+    ];
+    let rows = vec![
+        le_row(
+            "cap1",
+            &[0, 1, 2, 3, 4, 5],
+            &[3.0, 4.0, 5.0, 6.0, 2.0, 7.0],
+            11.5,
+        ),
+        le_row(
+            "cap2",
+            &[0, 1, 2, 3, 4, 5],
+            &[4.0, 3.0, 2.0, 5.0, 5.0, 6.0],
+            11.5,
+        ),
+        le_row(
+            "c1",
+            &[6, 7, 8],
+            &[1_000_000.0, -1_000_000.0, -1.0],
+            999_999.5,
+        ),
+        le_row("c2", &[6, 7, 8], &[1.0, -1.0, 1.0], 5.0),
+    ];
+    let prob = MipProblem::new(
+        "sub_int_tol_bnb_leaf".into(),
+        "obj".into(),
+        ObjSense::Minimize,
+        0.0,
+        vars,
+        rows,
+    );
+    let mut no_cuts = SolverToggles::default();
+    for c in [
+        Component::Cmir,
+        Component::FlowCover,
+        Component::KnapsackCover,
+        Component::CliqueCuts,
+        Component::ImpliedBoundCuts,
+        Component::ZeroHalf,
+        Component::Gmi,
+    ] {
+        no_cuts.disable(c);
+    }
+
+    for (label, toggles, threads) in [
+        ("default_1t", SolverToggles::default(), 1usize),
+        ("default_4t", SolverToggles::default(), 4usize),
+        ("no_cuts_1t", no_cuts.clone(), 1usize),
+        ("no_cuts_4t", no_cuts, 4usize),
+    ] {
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                time_limit_s: 5.0,
+                seed: 42,
+                threads,
+                toggles,
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::Optimal, "case={label}");
+        assert!(
+            out.stats
+                .primal_bound
+                .is_some_and(|p| (p - (-17.75)).abs() <= 1e-5),
+            "case={label} primal={:?}",
+            out.stats.primal_bound
+        );
+        assert!(
+            out.stats
+                .dual_bound
+                .is_some_and(|d| (d - (-17.75)).abs() <= 1e-5),
+            "case={label} dual={:?}",
+            out.stats.dual_bound
         );
     }
 }

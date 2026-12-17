@@ -9,10 +9,11 @@ use crate::problem::{MipProblem, ObjSense};
 use crate::search::conflict::ConflictPool;
 use crate::search::fbbt::{FbbtWork, ProbePropOutcome};
 use crate::search::types::{
-    BoundChange, BranchDir, Pseudocosts, gap_closed, round_min_dual, to_min_obj,
+    BoundChange, BranchDir, Pseudocosts, collect_fractional_vars, gap_closed, round_min_dual,
+    to_min_obj,
 };
 use crate::search::{
-    ABS_GAP_TOL, BOUND_TOL, INT_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS,
+    ABS_GAP_TOL, BOUND_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS,
     STRONG_BRANCH_RELIABLE_CNT,
 };
 use crate::stats::{LpTelemetry, SubsystemTelemetry};
@@ -201,17 +202,8 @@ pub(super) struct SoundBranchMut<'a> {
 }
 
 fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f64, f64)> {
-    let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
-    let mut max_pscore = 0.0_f64;
-    for &j in ctx.int_vars {
-        let x = ctx.primal[j];
-        let (f_down, f_up) = (x - x.floor(), x.ceil() - x);
-        if f_down.min(f_up) > INT_TOL {
-            let pscore = pc.product_score(j, f_down);
-            max_pscore = max_pscore.max(pscore);
-            fracs.push((j, f_down, pscore));
-        }
-    }
+    let (mut fracs, max_pscore) =
+        collect_fractional_vars(ctx.int_vars, ctx.primal, (ctx.node_lb, ctx.node_ub), pc);
     let w = if max_pscore > 1e-6 {
         0.15 * max_pscore
     } else {

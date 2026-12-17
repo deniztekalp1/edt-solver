@@ -12,13 +12,11 @@ use crate::search::branching::{
 };
 use crate::search::leaf::{
     debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,
-    record_unresolved_dual,
 };
 use crate::search::types::{
     BoundChange, BranchDir, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
 };
 use crate::search::{BOUND_TOL, MAX_PLUNGE_DEPTH, TreeEnv, TreeState};
-use crate::stats::SolveStatus;
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -559,14 +557,8 @@ pub(super) fn seed_root_children(
             false
         }
         BranchDecision::AllIntegral => {
-            st.incomplete = true;
-            st.stop_reason = SolveStatus::Unknown;
-            record_unresolved_dual(
-                &mut st.lost_node_min_dual,
-                st.root_min_dual,
-                env.orig_problem.obj_sense,
-            );
-            true
+            st.record_unresolved_dual_node(NodeId(0), 0, st.root_min_dual);
+            false
         }
     }
 }

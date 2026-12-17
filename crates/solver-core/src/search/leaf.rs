@@ -6,28 +6,29 @@ use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
-use crate::problem::{MipProblem, ObjSense};
+use crate::problem::MipProblem;
 use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
 use crate::search::root::{RootEnv, RootState};
-use crate::search::types::{SearchOutput, gap_closed, is_integer_feasible, to_min_obj};
+use crate::search::types::{
+    SearchOutput, gap_closed, has_sub_int_fractional, is_integer_feasible, node_safe_dual,
+    to_min_obj,
+};
 use crate::stats::{LpTelemetry, SolveStatus, TraceEvent};
 
 /// Result of verifying (and if needed, unscaled-repairing) an integer-feasible LP leaf.
 pub(super) enum IntegralLeafOutcome {
-    /// Original-space solution verified against the unmodified `MipProblem`; safe to admit & fathom.
     Verified(Vec<f64>),
-    /// Unscaled tight-tolerance LP proved the node `[node_lb, node_ub]` is LP-infeasible.
     Infeasible,
-    /// Unscaled tight-tolerance LP revealed a fractional solution; caller should branch on it.
-    Fractional(Box<LpSolution>),
-    /// Integral LP solution could neither be verified nor refuted; caller must NOT fathom the node.
-    Unresolved {
-        /// Optional verified feasible incumbent found at the rounded integers, though gap remained open.
+    Fractional {
+        lp_sol: Box<LpSolution>,
         incumbent: Option<Vec<f64>>,
+    },
+    Unresolved {
+        incumbent: Option<Vec<f64>>,
+        safe_min_dual: f64,
     },
 }
 
-/// Shared read-only context for [`resolve_integral_leaf`].
 #[derive(Clone, Copy)]
 pub(super) struct LeafVerifyCtx<'a> {
     pub(super) orig_problem: &'a MipProblem,
@@ -35,6 +36,7 @@ pub(super) struct LeafVerifyCtx<'a> {
     pub(super) map: &'a PresolveMap,
     pub(super) lp: &'a LpProblem,
     pub(super) int_vars: &'a [usize],
+    pub(super) obj_is_integral: bool,
     pub(super) budget: Budget,
     pub(super) seed: u64,
 }
@@ -122,11 +124,21 @@ pub(super) fn resolve_integral_leaf(
         (lp_iters, lp_tel),
     );
 
+    let mut eff_safe_min_dual = bounds.safe_min_dual;
     match tight.status {
         LpStatus::Infeasible => return IntegralLeafOutcome::Infeasible,
         LpStatus::Optimal => {
+            eff_safe_min_dual = node_safe_dual(
+                &tight,
+                eff_safe_min_dual,
+                ctx.orig_problem.obj_sense,
+                ctx.obj_is_integral,
+            );
             if !is_integer_feasible(&tight.primal, ctx.int_vars) {
-                return IntegralLeafOutcome::Fractional(Box::new(tight));
+                return IntegralLeafOutcome::Fractional {
+                    lp_sol: Box::new(tight),
+                    incumbent: None,
+                };
             }
             if let Some((orig_vals, _)) =
                 try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &tight.primal)
@@ -162,20 +174,66 @@ pub(super) fn resolve_integral_leaf(
         ctx.seed.wrapping_add(1),
         (lp_iters, lp_tel),
     );
+    let mut incumbent = None;
     if fixed_sol.status == LpStatus::Optimal
         && let Some((orig_vals, orig_obj)) =
             try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &fixed_sol.primal)
     {
         let min_obj = to_min_obj(ctx.orig_problem.obj_sense, orig_obj);
-        if all_ints_already_fixed || gap_closed(min_obj, bounds.safe_min_dual) {
+        if all_ints_already_fixed || gap_closed(min_obj, eff_safe_min_dual) {
             return IntegralLeafOutcome::Verified(orig_vals);
         }
-        return IntegralLeafOutcome::Unresolved {
-            incumbent: Some(orig_vals),
+        incumbent = Some(orig_vals);
+    }
+
+    let ref_sol = if tight.status == LpStatus::Optimal {
+        tight
+    } else {
+        lp_sol.clone()
+    };
+    if has_sub_int_fractional(&ref_sol.primal, bounds.lb, bounds.ub, ctx.int_vars) {
+        return IntegralLeafOutcome::Fractional {
+            lp_sol: Box::new(ref_sol),
+            incumbent,
         };
     }
 
-    IntegralLeafOutcome::Unresolved { incumbent: None }
+    IntegralLeafOutcome::Unresolved {
+        incumbent,
+        safe_min_dual: eff_safe_min_dual,
+    }
+}
+
+fn tighten_root_dual(st: &mut RootState, restart_idx: u32, dual: f64) {
+    let valid_dual = match (restart_idx > 0, st.inc.min_obj) {
+        (true, Some(bm)) => dual.min(bm),
+        _ => dual,
+    };
+    st.root_min_dual = st.root_min_dual.max(valid_dual);
+}
+
+fn finish_infeasible_root(
+    st: &mut RootState,
+    restart_idx: u32,
+    extra_cuts_s: f64,
+) -> Box<SearchOutput> {
+    st.metrics.cuts_s += extra_cuts_s;
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    let (status, pb, db, s) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
+        (
+            SolveStatus::Optimal,
+            st.inc.orig_obj,
+            st.inc.orig_obj,
+            st.inc.orig_sol.take(),
+        )
+    } else {
+        (SolveStatus::Infeasible, None, None, None)
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, s, 1, std::mem::take(&mut st.trace)),
+    )
 }
 
 /// Verifies (and unscaled-repairs if needed) an integer-feasible root LP solution.
@@ -201,6 +259,7 @@ pub(super) fn try_finish_integral_root(
         map: &st.map,
         lp,
         int_vars,
+        obj_is_integral: env.obj_is_integral,
         budget: env.budget,
         seed: env.config.seed,
     };
@@ -218,36 +277,35 @@ pub(super) fn try_finish_integral_root(
     ) {
         IntegralLeafOutcome::Verified(vals) => vals,
         IntegralLeafOutcome::Infeasible => {
-            st.metrics.cuts_s += extra_cuts_s;
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            let (status, pb, db, s) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
-                (
-                    SolveStatus::Optimal,
-                    st.inc.orig_obj,
-                    st.inc.orig_obj,
-                    st.inc.orig_sol.take(),
-                )
-            } else {
-                (SolveStatus::Infeasible, None, None, None)
-            };
-            return Some(Box::new(st.metrics.clone().finish(
-                status,
-                pb,
-                db,
-                s,
-                1,
-                std::mem::take(&mut st.trace),
-            )));
+            return Some(finish_infeasible_root(st, restart_idx, extra_cuts_s));
         }
-        IntegralLeafOutcome::Fractional(tight_sol) => {
-            *sol = *tight_sol;
-            return None;
-        }
-        IntegralLeafOutcome::Unresolved { incumbent } => {
+        IntegralLeafOutcome::Fractional {
+            lp_sol: tight_sol,
+            incumbent,
+        } => {
             if let Some(vals) = incumbent {
                 st.inc
                     .try_accept(env.orig_problem, vals, NodeId(0), env.budget, &mut st.trace);
             }
+            let tight_dual = node_safe_dual(
+                &tight_sol,
+                root_min_dual,
+                env.orig_problem.obj_sense,
+                env.obj_is_integral,
+            );
+            tighten_root_dual(st, restart_idx, tight_dual);
+            *sol = *tight_sol;
+            return None;
+        }
+        IntegralLeafOutcome::Unresolved {
+            incumbent,
+            safe_min_dual,
+        } => {
+            if let Some(vals) = incumbent {
+                st.inc
+                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, &mut st.trace);
+            }
+            tighten_root_dual(st, restart_idx, safe_min_dual);
             return None;
         }
     };
@@ -334,10 +392,4 @@ pub(super) fn paranoia_check_node_bounds(
         bounds,
         context,
     );
-}
-
-/// Helper for marking an unresolved node in `TreeState` so `finish()` never falsely claims `Optimal`/`Infeasible`.
-#[inline]
-pub(super) fn record_unresolved_dual(slot: &mut Option<f64>, node_min_dual: f64, _sense: ObjSense) {
-    *slot = Some(slot.map_or(node_min_dual, |cur| cur.min(node_min_dual)));
 }
