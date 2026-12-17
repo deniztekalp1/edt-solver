@@ -254,7 +254,7 @@ def generate_tier0_random_milps(
     count: int = DEFAULT_TIER0_FUZZ_COUNT,
     seed: int = DEFAULT_TIER0_FUZZ_SEED,
 ) -> list[Path]:
-    """Generates repeatable small MILPs (binary, integer, mixed, tight) for Tier 0 fuzzing."""
+    """Generates repeatable small MILPs exercising MPS sections and bound types for Tier 0 fuzzing."""
     if count <= 0:
         return []
     rng = random.Random(seed)
@@ -265,60 +265,173 @@ def generate_tier0_random_milps(
         name = f"fuzz_milp_{idx:02d}"
         n_vars = rng.randint(6, 12)
         n_rows = rng.randint(4, 8)
-        n_int = rng.randint(n_vars // 2, n_vars)
-        # Pick a guaranteed feasible anchor point on most instances so we test real optima too.
+        n_int = rng.randint(n_vars // 2, max(1, n_vars - 1))
         ensure_feas = idx % 5 != 4
-        anchor = [
-            float(rng.randint(0, 1)) if j < n_int else round(rng.uniform(0.0, 3.0), 2)
-            for j in range(n_vars)
-        ]
+        is_max = idx % 3 == 1
+        nameless_bounds = idx % 4 == 2
 
-        lines = [f"NAME          {name}", "ROWS", " N  obj"]
-        senses = [rng.choice(["L", "G"]) for _ in range(n_rows)]
+        var_names = [f"x{j}" if j < n_int else f"y{j}" for j in range(n_vars)]
+        bound_specs: list[tuple[str, float | None, float | None]] = []
+        anchor: list[float] = []
+        unbounded_vars: list[int] = []
+
+        for j in range(n_vars):
+            if j < n_int:
+                mode = (idx + j) % 4
+                if mode == 0:
+                    bound_specs.append(("BV", None, None))
+                    anchor.append(float(rng.randint(0, 1)))
+                elif mode == 1:
+                    bound_specs.append(("UI", None, 3.0))
+                    anchor.append(float(rng.randint(0, 3)))
+                elif mode == 2:
+                    lo = float(rng.randint(-3, -1))
+                    up = float(rng.randint(1, 3))
+                    bound_specs.append(("LO_UI", lo, up))
+                    anchor.append(float(rng.randint(int(lo), int(up))))
+                else:
+                    up = float(rng.randint(-2, -1))
+                    bound_specs.append(("MI_UI_NEG", None, up))
+                    anchor.append(float(rng.randint(-4, int(up))))
+                    unbounded_vars.append(j)
+            else:
+                mode = (idx + j) % 5
+                if mode == 0:
+                    bound_specs.append(("UP", None, 5.0))
+                    anchor.append(round(rng.uniform(0.0, 4.0), 1))
+                elif mode == 1:
+                    lo = round(rng.uniform(-4.0, -2.0), 1)
+                    up = round(rng.uniform(-1.5, -0.5), 1)
+                    bound_specs.append(("LO_UP_NEG", lo, up))
+                    anchor.append(round(rng.uniform(lo, up), 1))
+                elif mode == 2:
+                    bound_specs.append(("MI_OPEN", None, None))
+                    anchor.append(round(rng.uniform(-2.0, 3.0), 1))
+                    unbounded_vars.append(j)
+                elif mode == 3:
+                    up = round(rng.uniform(-2.0, -0.5), 1)
+                    bound_specs.append(("MI_UP_NEG", None, up))
+                    anchor.append(round(rng.uniform(-4.0, up), 1))
+                    unbounded_vars.append(j)
+                else:
+                    bound_specs.append(("FR", None, None))
+                    anchor.append(round(rng.uniform(-3.0, 3.0), 1))
+                    unbounded_vars.append(j)
+
+        lines = [f"NAME          {name}"]
+        if is_max:
+            lines.extend(["OBJSENSE", " MAX"])
+        lines.extend(["ROWS", " N  obj"])
+        senses: list[str] = []
+        for i in range(n_rows):
+            if i == 0 and idx % 2 == 0:
+                senses.append("E")
+            elif i == 1 and idx % 4 == 1:
+                senses.append("E")
+            else:
+                senses.append(rng.choice(["L", "G"]))
         for i, s in enumerate(senses):
             lines.append(f" {s}  r{i}")
+        for j in unbounded_vars:
+            lines.append(f" L  b{j}")
 
         lines.append("COLUMNS")
         mat = [[0.0] * n_vars for _ in range(n_rows)]
-        obj = [round(rng.uniform(-10.0, 10.0), 2) for _ in range(n_vars)]
+        obj = [round(rng.uniform(-10.0, 10.0), 1) for _ in range(n_vars)]
         for i in range(n_rows):
             for j in range(n_vars):
                 if rng.random() < 0.65:
-                    mat[i][j] = round(rng.uniform(-5.0, 8.0), 2)
+                    mat[i][j] = round(rng.uniform(-5.0, 8.0), 1)
 
+        unbounded_set = set(unbounded_vars)
         lines.append("    MARK0000  'MARKER'                 'INTORG'")
         for j in range(n_int):
-            vname = f"x{j}"
+            vname = var_names[j]
             lines.append(f"    {vname:<10s}obj       {obj[j]:.2f}")
             for i in range(n_rows):
                 if mat[i][j] != 0.0:
                     lines.append(f"    {vname:<10s}{f'r{i}':<10s}{mat[i][j]:.2f}")
+            if j in unbounded_set:
+                lines.append(f"    {vname:<10s}{f'b{j}':<10s}1.00")
         lines.append("    MARK0001  'MARKER'                 'INTEND'")
         for j in range(n_int, n_vars):
-            vname = f"y{j}"
+            vname = var_names[j]
             lines.append(f"    {vname:<10s}obj       {obj[j]:.2f}")
             for i in range(n_rows):
                 if mat[i][j] != 0.0:
                     lines.append(f"    {vname:<10s}{f'r{i}':<10s}{mat[i][j]:.2f}")
+            if j in unbounded_set:
+                lines.append(f"    {vname:<10s}{f'b{j}':<10s}1.00")
 
         lines.append("RHS")
+        margins: list[float] = []
         for i, s in enumerate(senses):
-            act = sum(mat[i][j] * anchor[j] for j in range(n_vars))
+            act = round(sum(mat[i][j] * anchor[j] for j in range(n_vars)), 2)
             if ensure_feas:
-                margin = round(rng.uniform(0.0, 4.0), 2)
-                rhs = act + margin if s == "L" else act - margin
+                if s == "E":
+                    margin = 0.0
+                    rhs = act
+                else:
+                    margin = round(rng.uniform(0.0, 4.0), 1)
+                    rhs = round(act + margin, 2) if s == "L" else round(act - margin, 2)
             else:
-                rhs = round(rng.uniform(-5.0, 5.0), 2)
+                margin = 0.0
+                rhs = round(rng.uniform(-5.0, 5.0), 1)
+            margins.append(margin)
             lines.append(f"    rhs1      {f'r{i}':<10s}{rhs:.2f}")
+        for j in unbounded_vars:
+            b_rhs = round(anchor[j] + 4.0, 2) if ensure_feas else 5.0
+            lines.append(f"    rhs1      {f'b{j}':<10s}{b_rhs:.2f}")
+
+        range_entries: list[tuple[str, float]] = []
+        for i, s in enumerate(senses):
+            if i == 0 and s == "E":
+                continue
+            if rng.random() < 0.35:
+                extra = round(rng.uniform(0.5, 4.0), 1)
+                sign = rng.choice([-1.0, 1.0])
+                rval = round(sign * (margins[i] + extra), 2)
+                range_entries.append((f"r{i}", rval))
+        for j in unbounded_vars:
+            range_entries.append((f"b{j}", 8.0 if ensure_feas else 10.0))
+        if range_entries:
+            lines.append("RANGES")
+            for rname, rval in range_entries:
+                lines.append(f"    rng1      {rname:<10s}{rval:.2f}")
 
         lines.append("BOUNDS")
-        for j in range(n_int):
-            if idx % 3 == 0:
-                lines.append(f" UI bnd1      x{j:<9d} 3")
-            else:
-                lines.append(f" BV bnd1      x{j}")
-        for j in range(n_int, n_vars):
-            lines.append(f" UP bnd1      y{j:<9d} 5.0")
+
+        def _fmt_bnd(btype: str, vname: str, val: float | None = None) -> str:
+            if nameless_bounds:
+                return f" {btype} {vname}" if val is None else f" {btype} {vname:<10s}{val:.2f}"
+            if val is None:
+                return f" {btype} bnd1      {vname}"
+            return f" {btype} bnd1      {vname:<10s}{val:.2f}"
+
+        for j, (kind, lo, up) in enumerate(bound_specs):
+            vname = var_names[j]
+            if kind == "BV":
+                lines.append(_fmt_bnd("BV", vname))
+            elif kind == "UI":
+                lines.append(_fmt_bnd("UI", vname, up))
+            elif kind == "LO_UI":
+                lines.append(_fmt_bnd("LO", vname, lo))
+                lines.append(_fmt_bnd("UI", vname, up))
+            elif kind == "MI_UI_NEG":
+                lines.append(_fmt_bnd("MI", vname))
+                lines.append(_fmt_bnd("UI", vname, up))
+            elif kind == "UP":
+                lines.append(_fmt_bnd("UP", vname, up))
+            elif kind == "LO_UP_NEG":
+                lines.append(_fmt_bnd("LO", vname, lo))
+                lines.append(_fmt_bnd("UP", vname, up))
+            elif kind == "MI_OPEN":
+                lines.append(_fmt_bnd("MI", vname))
+            elif kind == "MI_UP_NEG":
+                lines.append(_fmt_bnd("MI", vname))
+                lines.append(_fmt_bnd("UP", vname, up))
+            elif kind == "FR":
+                lines.append(_fmt_bnd("FR", vname))
         lines.append("ENDATA\n")
 
         path = out_dir / f"{name}.mps"

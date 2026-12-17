@@ -2893,6 +2893,70 @@ class TestTier0FuzzCli(unittest.TestCase):
             self.assertEqual(len(p_def), 16)
             self.assertTrue(all(p.parent == root for p in p_def))
 
+    def test_fuzz_mps_coverage_and_no_up_after_fr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = bench.generate_tier0_random_milps(Path(td), count=16, seed=2026)
+            seen = {
+                "E_row": False,
+                "RANGES": False,
+                "MAX": False,
+                "MI": False,
+                "LO": False,
+                "FR": False,
+                "neg_bound": False,
+                "nameless_2tok": False,
+                "nameless_3tok": False,
+            }
+            for p in paths:
+                section = ""
+                fr_vars: set[str] = set()
+                for raw in p.read_text(encoding="utf-8").splitlines():
+                    stripped = raw.strip()
+                    if not stripped or raw.startswith("*"):
+                        continue
+                    if not raw[0].isspace():
+                        section = stripped.split()[0]
+                        if section == "RANGES":
+                            seen["RANGES"] = True
+                        continue
+                    toks = stripped.split()
+                    if section == "OBJSENSE" and toks[0] == "MAX":
+                        seen["MAX"] = True
+                    elif section == "ROWS" and toks[0] == "E":
+                        seen["E_row"] = True
+                    elif section == "BOUNDS":
+                        btype = toks[0]
+                        if btype == "MI":
+                            seen["MI"] = True
+                        elif btype == "LO":
+                            seen["LO"] = True
+                        elif btype == "FR":
+                            seen["FR"] = True
+                        if btype in ("FR", "MI", "PL", "BV"):
+                            if len(toks) == 2:
+                                seen["nameless_2tok"] = True
+                                vname = toks[1]
+                            else:
+                                vname = toks[2]
+                            if btype == "FR":
+                                fr_vars.add(vname)
+                        else:
+                            if len(toks) == 3:
+                                seen["nameless_3tok"] = True
+                                vname, val_s = toks[1], toks[2]
+                            else:
+                                vname, val_s = toks[2], toks[3]
+                            if float(val_s) < 0.0:
+                                seen["neg_bound"] = True
+                            if btype in ("UP", "UI"):
+                                self.assertNotIn(
+                                    vname,
+                                    fr_vars,
+                                    f"{p.name}: emitted {btype} after FR for {vname}",
+                                )
+            for key, present in seen.items():
+                self.assertTrue(present, f"Tier 0 fuzz suite missing coverage for {key}")
+
     def test_run_benchmark_fuzz_only_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
