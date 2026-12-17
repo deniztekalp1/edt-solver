@@ -15,8 +15,11 @@ use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
 
-/// Maximum LU nonzeros eligible for per-node rollback snapshotting.
-const MAX_SNAPSHOT_LU_NNZ: usize = 80_000;
+mod footprint;
+
+/// Payload budget per parent checkpoint, shared by sibling probe workers.
+/// Excludes allocator metadata and the workers' own pre-existing workspace.
+const SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Lightweight strong-branching LP probe result avoiding primal/dual/basis allocations.
 #[derive(Debug, Clone, Copy)]
@@ -62,8 +65,16 @@ impl ProbeParentSnapshot {
 
 impl DualSimplexSolver {
     /// Ensures `parent_basis` is loaded and cleanly factored on `self`, returning a reusable
-    /// rollback snapshot when `factor.lu_nnz() <= 80_000`.
+    /// rollback snapshot if the cloned payload fits the per-parent budget.
     pub fn capture_probe_snapshot(&mut self, parent_basis: &Basis) -> Option<ProbeParentSnapshot> {
+        self.capture_with_budget(parent_basis, SNAPSHOT_BYTES)
+    }
+
+    fn capture_with_budget(
+        &mut self,
+        parent_basis: &Basis,
+        budget: usize,
+    ) -> Option<ProbeParentSnapshot> {
         let m = self.model.num_rows();
         let total = self.model.num_total();
         if m == 0 || parent_basis.basic_vars.len() != m || parent_basis.var_status.len() != total {
@@ -110,7 +121,7 @@ impl DualSimplexSolver {
             self.factor_valid = true;
         }
 
-        if self.factor.lu_nnz() > MAX_SNAPSHOT_LU_NNZ {
+        if self.snapshot_bytes() > budget {
             return None;
         }
 
@@ -768,6 +779,27 @@ mod tests {
         } else {
             assert!(probe_out.safe_dual_bound.is_none());
         }
+    }
+
+    #[test]
+    fn checkpoint_budget_accounts_for_actual_payload_and_falls_back() {
+        let lp = make_multi_probe_lp();
+        let cfg = LpConfig::default();
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert!(solver.capture_with_budget(&root.basis, 0).is_none());
+        let bytes = solver.snapshot_bytes();
+        assert!(solver.capture_with_budget(&root.basis, bytes - 1).is_none());
+        assert!(solver.capture_with_budget(&root.basis, bytes).is_some());
+        let mut reference = solver.clone();
+        let warm = reference.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(&root.basis), &cfg);
+        let fallback = solver.probe_with_snapshot(&lp.col_lb, &lp.col_ub, None, &root.basis, &cfg);
+        assert_eq!(fallback.status, root.status);
+        assert_eq!(fallback.obj_value, warm.obj_value);
+        assert_eq!(fallback.iters, warm.iters);
+        let bytes = solver.snapshot_bytes();
+        solver.factor.last_spike.push((0, 1.0));
+        assert_eq!(solver.snapshot_bytes(), bytes + size_of::<(usize, f64)>());
     }
 
     #[test]

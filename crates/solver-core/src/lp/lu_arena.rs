@@ -4,6 +4,7 @@
 //! vectors so LU traversals (`ftran`, `btran`, Gilbert-Peierls DFS) and strong-branching
 //! snapshot rollbacks stay cache-resident with amortized `O(1)` in-place Forrest-Tomlin updates.
 
+use std::mem::size_of_val;
 /// Flat contiguous arena storing `dim` dynamic sparse `(index, value)` lists.
 #[derive(Debug)]
 pub(crate) struct SparseLists {
@@ -32,6 +33,14 @@ impl Clone for SparseLists {
 }
 
 impl SparseLists {
+    /// `Vec::clone` copies initialized elements, including unused arena slots.
+    pub(super) fn clone_bytes(&self) -> usize {
+        size_of_val(self.offsets.as_slice())
+            + size_of_val(self.lens.as_slice())
+            + size_of_val(self.caps.as_slice())
+            + size_of_val(self.entries.as_slice())
+    }
+
     /// Creates an arena with `dim` empty lists and zero entry allocations.
     #[must_use]
     pub(crate) fn new(dim: usize) -> Self {
