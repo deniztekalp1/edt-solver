@@ -16,7 +16,6 @@ import csv
 import functools
 import gzip
 import hashlib
-import inspect
 import json
 import math
 import os
@@ -893,19 +892,6 @@ def persist_raw_artifacts(
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(sol_path, dest_dir / f"{stem}.sol")
     return raw_json_str, raw_trace_str
-
-
-def _callable_accepts_kwarg(fn: object, name: str) -> bool:
-    target = getattr(fn, "side_effect", None)
-    inspect_target = target if callable(target) else fn
-    try:
-        sig = inspect.signature(inspect_target)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return False
-    for p in sig.parameters.values():
-        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name:
-            return True
-    return False
 
 
 def parse_rust_solver_output(
@@ -3017,8 +3003,6 @@ def run_benchmark(
                     extra_eval_kwargs["rival_gap"] = rival_gap
                 if solver_bin is not None:
                     extra_eval_kwargs["solver_bin"] = solver_bin
-                if raw_artifacts_dir is not None and _callable_accepts_kwarg(eval_one, "artifacts_dir"):
-                    extra_eval_kwargs["artifacts_dir"] = raw_artifacts_dir
                 with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
                     futs = [
                         pool.submit(
@@ -3029,6 +3013,7 @@ def run_benchmark(
                             seed,
                             tier0_ref,
                             check_repeatability,
+                            artifacts_dir=raw_artifacts_dir,
                             **extra_eval_kwargs,
                         )
                         for mps in pending

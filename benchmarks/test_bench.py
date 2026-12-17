@@ -389,7 +389,9 @@ class TestResumeSupport(unittest.TestCase):
 
             called: list[tuple[str, str]] = []
 
-            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, *, solver_bin=None):
+            def fake_eval_one(
+                mps, sname, time_limit, seed, solu_map, check_rep, *, solver_bin=None, **_kwargs
+            ):
                 called.append((bench.instance_name(mps), sname))
                 return bench.RunResult(
                     instance=bench.instance_name(mps),
@@ -794,7 +796,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             inst = td_path / "near_parallel_rows.mps"
             inst.write_text("NAME near_parallel_rows\nENDATA\n", encoding="utf-8")
 
-            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, **_kwargs):
                 if sname == "edt-solver":
                     return bench.RunResult(
                         instance="near_parallel_rows",
@@ -863,7 +865,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             inst = td_path / "bad_inst.mps"
             inst.write_text("NAME bad_inst\nENDATA\n", encoding="utf-8")
 
-            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, **_kwargs):
                 if sname == "edt-solver":
                     return bench.RunResult(
                         instance="bad_inst",
@@ -944,7 +946,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             # Ledger records rival_gap
             seen_gaps: list[float | None] = []
 
-            def fake_eval_one(mps_p, sname, tl, seed, solu_map, check_rep, rival_gap=None):
+            def fake_eval_one(mps_p, sname, tl, seed, solu_map, check_rep, rival_gap=None, **_kwargs):
                 seen_gaps.append(rival_gap)
                 return bench.RunResult(
                     instance="m",
@@ -1218,7 +1220,16 @@ class TestSolverBinFlag(unittest.TestCase):
             seen_ver_bins: list[Path | None] = []
 
             def fake_eval_one(
-                mps_p, sname, tl, seed, solu_map, check_rep, *, rival_gap=None, solver_bin=None
+                mps_p,
+                sname,
+                tl,
+                seed,
+                solu_map,
+                check_rep,
+                *,
+                rival_gap=None,
+                solver_bin=None,
+                **_kwargs,
             ):
                 seen_bins.append(solver_bin)
                 return bench.RunResult(
@@ -2099,9 +2110,9 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             base_csv = root / "base.csv"
             out_csv = root / "cand.csv"
             order_path = root / "order.json"
-            order_path.write_text(json.dumps({"order_240": names[:4]}), encoding="utf-8")
-            bench.write_results_csv_atomic(base_csv, [base[n] for n in names[:4]])
-            fake_mps = {n: root / f"{n}.mps" for n in names[:4]}
+            order_path.write_text(json.dumps({"order_240": names[:5]}), encoding="utf-8")
+            bench.write_results_csv_atomic(base_csv, [base[n] for n in names[:5]])
+            fake_mps = {n: root / f"{n}.mps" for n in names[:5]}
             seen_det: list[bool] = []
             seen_lp_limits: list[int | None] = []
             seen_node_limits: list[int | None] = []
@@ -2122,7 +2133,7 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             ):
                 rc = gate.main([
                     "stage2",
-                    "--batches", "4",
+                    "--batches", "5",
                     "--jobs", "1",
                     "--deterministic",
                     "--lp-iteration-limit", "15000",
@@ -2132,9 +2143,9 @@ class TestGateFunnelAndStratification(unittest.TestCase):
                     "--order-json", str(order_path),
                 ])
             self.assertEqual(rc, 1)
-            self.assertEqual(seen_det, [True, True, True, True])
-            self.assertEqual(seen_lp_limits, [15000, 15000, 15000, 15000])
-            self.assertEqual(seen_node_limits, [None, None, None, None])
+            self.assertEqual(seen_det, [True, True, True, True, True])
+            self.assertEqual(seen_lp_limits, [15000, 15000, 15000, 15000, 15000])
+            self.assertEqual(seen_node_limits, [None, None, None, None, None])
             self.assertIn("collapse_untouched=ON", buf.getvalue())
             meta = json.loads(bench.meta_path_for_csv(out_csv).read_text(encoding="utf-8"))
             self.assertTrue(meta["deterministic"])
@@ -2146,7 +2157,7 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             self.assertTrue(entry["limits"]["deterministic"])
             self.assertEqual(entry["limits"]["lp_iteration_limit"], 15000)
             self.assertIsNone(entry["limits"]["node_limit"])
-            self.assertEqual(entry["n_untouched"], 4)
+            self.assertEqual(entry["n_untouched"], 5)
             self.assertEqual(entry["verdict"], "EARLY_REJECT")
             self.assertAlmostEqual(entry["untouched_cpu_ratio"], 1.25, places=4)
 
@@ -2424,7 +2435,9 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             solver_bin.write_bytes(b"candidate-binary-v1")
             out_csv = root / "tier1_fail.csv"
 
-            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, *, solver_bin=None):
+            def fake_eval_one(
+                mps, sname, time_limit, seed, solu_map, check_rep, *, solver_bin=None, **_kwargs
+            ):
                 return self._mk("bad_inst", solver=sname, status="INFEASIBLE", primal=None, dual=None, gap_pct=None, failed=True)
 
             with (
@@ -2481,7 +2494,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             inst.write_text("NAME m\nENDATA\n", encoding="utf-8")
             missing_sc = root / "nonexistent_solchecker"
 
-            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, **_kwargs):
                 return self._mk("m", solver=sname, status="OPTIMAL", primal=1.0, dual=1.0, gap_pct=0.0)
 
             err_buf = io.StringIO()
@@ -4283,6 +4296,307 @@ sys.exit(1)
             self.assertIn("missing requested orders [17]", err_buf.getvalue())
             self.assertEqual(eval_mock.call_count, 0)
             self.assertEqual(resolve_mock.call_count, 0)
+
+    def test_untouched_speed_audit_underpowered_below_min_models(self) -> None:
+        changed_names = [f"ch_{i:02d}" for i in range(47)]
+        all_48 = changed_names + ["u_00"]
+        base_48: dict[str, bench.RunResult] = {}
+        cand_48_neutral: dict[str, bench.RunResult] = {}
+        cand_48_win: dict[str, bench.RunResult] = {}
+        for i, m in enumerate(changed_names):
+            base_48[m] = self._mk_res(m, nodes=100 + i, lp_iters=1000, wall_time_s=1.0, cpu_time_s=1.0, pdi=0.50)
+            cand_48_neutral[m] = self._mk_res(m, nodes=90 + i, lp_iters=950, wall_time_s=1.0, cpu_time_s=1.0, pdi=0.50)
+            cand_48_win[m] = self._mk_res(m, nodes=80 + i, lp_iters=900, wall_time_s=0.9, cpu_time_s=0.9, pdi=0.30)
+        base_48["u_00"] = self._mk_res("u_00", nodes=50, lp_iters=500, wall_time_s=1.0, cpu_time_s=1.0, pdi=0.20)
+        cand_48_neutral["u_00"] = self._mk_res("u_00", nodes=50, lp_iters=500, wall_time_s=1.08, cpu_time_s=1.08, pdi=0.20)
+        cand_48_win["u_00"] = self._mk_res("u_00", nodes=50, lp_iters=500, wall_time_s=1.08, cpu_time_s=1.08, pdi=0.20)
+
+        rep_neutral = gate.evaluate_stage2_batch(
+            base_48,
+            cand_48_neutral,
+            all_48,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+            collapse_untouched=True,
+            n_boot=300,
+        )
+        self.assertEqual(rep_neutral["n_changed"], 47)
+        self.assertEqual(rep_neutral["n_untouched"], 1)
+        self.assertEqual(rep_neutral["ci_untouched_cpu_ratio"]["n"], 1)
+        self.assertAlmostEqual(rep_neutral["untouched_cpu_ratio"], 1.08, places=6)
+        self.assertEqual(rep_neutral["verdict"], "REJECT_NEUTRAL")
+        self.assertFalse(any("untouched_cpu_ratio" in r for r in rep_neutral["reasons"]))
+
+        rep_neutral["batch_index"] = 1
+        rep_neutral["batch_size"] = 48
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            gate.print_stage2_batch_table([rep_neutral])
+        out = buf.getvalue()
+        self.assertIn("Untouched speed audit (n=1): 1.080x", out)
+        self.assertIn("underpowered n<5, not gated", out)
+
+        rep_win = gate.evaluate_stage2_batch(
+            base_48,
+            cand_48_win,
+            all_48,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+            collapse_untouched=True,
+            n_boot=300,
+        )
+        self.assertEqual(rep_win["verdict"], "ACCEPT")
+
+        base_one = {"u_00": self._mk_res("u_00", wall_time_s=1.0, cpu_time_s=1.0)}
+        cand_one_fast = {"u_00": self._mk_res("u_00", wall_time_s=0.95, cpu_time_s=0.95)}
+        rep_one_fast = gate.evaluate_stage2_batch(
+            base_one,
+            cand_one_fast,
+            ["u_00"],
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="cpu_time",
+            collapse_untouched=True,
+            n_boot=300,
+        )
+        self.assertEqual(rep_one_fast["ci_untouched_cpu_ratio"]["n"], 1)
+        self.assertAlmostEqual(rep_one_fast["untouched_cpu_ratio"], 0.95, places=6)
+        self.assertEqual(rep_one_fast["verdict"], "REJECT_NEUTRAL")
+
+        four_names = [f"m_{i}" for i in range(4)]
+        base_four = {m: self._mk_res(m, nodes=50, wall_time_s=1.0, cpu_time_s=1.0) for m in four_names}
+        cand_four = {
+            m: self._mk_res(m, nodes=(40 if i < 2 else 50), wall_time_s=0.90, cpu_time_s=0.90)
+            for i, m in enumerate(four_names)
+        }
+        rep_four = gate.evaluate_stage2_batch(
+            base_four,
+            cand_four,
+            four_names,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="cpu_time",
+            collapse_untouched=True,
+            n_boot=300,
+        )
+        self.assertEqual(rep_four["ci_cpu_ratio"]["n"], 4)
+        self.assertEqual(rep_four["verdict"], "REJECT_NEUTRAL")
+
+        five_names = [f"u_{i}" for i in range(5)]
+        base_five = {m: self._mk_res(m, wall_time_s=1.0, cpu_time_s=1.0) for m in five_names}
+        cand_five_slow = {m: self._mk_res(m, wall_time_s=1.08, cpu_time_s=1.08) for m in five_names}
+        cand_five_fast = {m: self._mk_res(m, wall_time_s=0.95, cpu_time_s=0.95) for m in five_names}
+        rep_five_slow = gate.evaluate_stage2_batch(
+            base_five,
+            cand_five_slow,
+            five_names,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="pdi",
+            collapse_untouched=True,
+            n_boot=300,
+        )
+        self.assertEqual(rep_five_slow["verdict"], "EARLY_REJECT")
+        rep_five_fast = gate.evaluate_stage2_batch(
+            base_five,
+            cand_five_fast,
+            five_names,
+            is_final_batch=True,
+            allow_accept=True,
+            primary_metric="cpu_time",
+            collapse_untouched=True,
+            n_boot=300,
+        )
+        self.assertEqual(rep_five_fast["verdict"], "ACCEPT")
+
+    def test_non_permuted_repeats_preserve_distinct_raw_artifacts_and_median_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_nonperm_repeats_") as td:
+            root = Path(td)
+            mps = root / "inst_r.mps"
+            mps.write_text("NAME inst_r\nROWS\n N  obj\nENDATA\n", encoding="utf-8")
+            order_path = root / "order.json"
+            order_path.write_text(json.dumps({"order_240": ["inst_r"]}), encoding="utf-8")
+
+            def _make_counting_solver(path: Path, counter_file: Path, tag: str) -> None:
+                self._write_exec_script(
+                    path,
+                    f"""
+import json, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("edt-solver 0.1.0")
+    sys.exit(0)
+if args[:1] == ["solve"] and "--help" in args:
+    print("Usage: solve [--trace-jsonl PATH] [--heartbeat-s SEC]")
+    sys.exit(0)
+if args[:1] == ["check"]:
+    print("PASS")
+    sys.exit(0)
+if args[:1] == ["solve"]:
+    cpath = Path({str(counter_file)!r})
+    idx = int(cpath.read_text(encoding="utf-8")) if cpath.exists() else 0
+    cpath.write_text(str(idx + 1), encoding="utf-8")
+    if idx == 0:
+        t0 = time.perf_counter()
+        x = 0
+        while time.perf_counter() - t0 < 0.08:
+            x = (x + 1) & 0xffff
+    sol_path = Path(args[args.index("--sol-out") + 1])
+    json_path = Path(args[args.index("--json-out") + 1])
+    trace_path = Path(args[args.index("--trace-jsonl") + 1])
+    sol_path.write_text("=obj= 10.0\\nx1 1.0\\n", encoding="utf-8")
+    json_path.write_text(json.dumps({{
+        "status": "OPTIMAL",
+        "primal_bound": 10.0,
+        "dual_bound": 10.0,
+        "nodes": 1,
+        "lp_iters": 5,
+        "wall_time_s": 0.08 if idx == 0 else 0.01,
+        "sense": "min",
+        "repeat_marker": f"{tag}_call_{{idx}}",
+    }}), encoding="utf-8")
+    trace_path.write_text(
+        json.dumps({{"event": "start", "marker": f"{tag}_call_{{idx}}"}}) + "\\n"
+        + json.dumps({{"event": "finish", "status": "OPTIMAL", "primal_bound": 10.0, "dual_bound": 10.0, "elapsed_s": 0.02}}) + "\\n",
+        encoding="utf-8",
+    )
+    sys.exit(0)
+sys.exit(1)
+""",
+                )
+
+            cand_bin = root / "cand_solver"
+            base_bin = root / "base_solver"
+            _make_counting_solver(cand_bin, root / "cand_cnt.txt", "cand")
+            _make_counting_solver(base_bin, root / "base_cnt.txt", "base")
+
+            base_csv = root / "base.csv"
+            bench.write_results_csv_atomic(base_csv, [self._mk_res("inst_r", wall_time_s=0.05, cpu_time_s=0.05)])
+            out_standalone = root / "cand_standalone.csv"
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"inst_r": mps}),
+                mock.patch.object(bench, "SOLCHECKER_BIN", root / "no_solchecker"),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                gate.main([
+                    "stage2",
+                    "--batches", "1",
+                    "--jobs", "1",
+                    "--repeats", "2",
+                    "--baseline-csv", str(base_csv),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(out_standalone),
+                    "--order-json", str(order_path),
+                ])
+
+            art_standalone = root / "cand_standalone_artifacts" / "edt-solver"
+            self.assertTrue((art_standalone / "inst_r.rep0.json").exists())
+            self.assertTrue((art_standalone / "inst_r.rep1.json").exists())
+            self.assertTrue((art_standalone / "inst_r.rep0.trace.jsonl").exists())
+            self.assertTrue((art_standalone / "inst_r.rep1.trace.jsonl").exists())
+            self.assertFalse((art_standalone / "inst_r.json").exists())
+            rep0_data = json.loads((art_standalone / "inst_r.rep0.json").read_text(encoding="utf-8"))
+            rep1_data = json.loads((art_standalone / "inst_r.rep1.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep0_data["repeat_marker"], "cand_call_0")
+            self.assertEqual(rep1_data["repeat_marker"], "cand_call_1")
+            loaded_standalone = gate.load_solver_results_csv(out_standalone)["inst_r"]
+            self.assertIsNotNone(loaded_standalone.raw_json_path)
+            self.assertTrue(loaded_standalone.raw_json_path.endswith("inst_r.rep0.json"))
+            chosen_data = json.loads(Path(loaded_standalone.raw_json_path).read_text(encoding="utf-8"))
+            self.assertEqual(chosen_data["repeat_marker"], "cand_call_0")
+
+            (root / "cand_cnt.txt").unlink(missing_ok=True)
+            (root / "base_cnt.txt").unlink(missing_ok=True)
+            out_inter_cand = root / "inter_cand.csv"
+            out_inter_base = root / "inter_base.csv"
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"inst_r": mps}),
+                mock.patch.object(bench, "SOLCHECKER_BIN", root / "no_solchecker"),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                gate.main([
+                    "stage2",
+                    "--batches", "1",
+                    "--jobs", "1",
+                    "--repeats", "2",
+                    "--baseline-bin", str(base_bin),
+                    "--baseline-out", str(out_inter_base),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(out_inter_cand),
+                    "--order-json", str(order_path),
+                ])
+
+            for art_root in (root / "inter_cand_artifacts", root / "inter_base_artifacts"):
+                sdir = art_root / "edt-solver"
+                self.assertTrue((sdir / "inst_r.rep0.json").exists())
+                self.assertTrue((sdir / "inst_r.rep1.json").exists())
+                self.assertTrue((sdir / "inst_r.rep0.trace.jsonl").exists())
+                self.assertTrue((sdir / "inst_r.rep1.trace.jsonl").exists())
+                self.assertFalse((sdir / "inst_r.json").exists())
+            loaded_ic = gate.load_solver_results_csv(out_inter_cand)["inst_r"]
+            loaded_ib = gate.load_solver_results_csv(out_inter_base)["inst_r"]
+            self.assertTrue((loaded_ic.raw_json_path or "").endswith("inst_r.rep0.json"))
+            self.assertTrue((loaded_ib.raw_json_path or "").endswith("inst_r.rep0.json"))
+
+    def test_stage0_presolve_counts_actual_cpu_starved_runs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_stage0_pre_starved_") as td:
+            root = Path(td)
+            mps_a = root / "a.mps"
+            mps_b = root / "b.mps"
+            mps_a.write_text("NAME a\nROWS\n N  obj\nENDATA\n", encoding="utf-8")
+            mps_b.write_text("NAME b\nROWS\n N  obj\nENDATA\n", encoding="utf-8")
+            order_path = root / "order.json"
+            order_path.write_text(json.dumps({"order_240": ["a", "b"]}), encoding="utf-8")
+            fake_bin = root / "fake_bin"
+            fake_bin.write_bytes(b"bin")
+            out_csv = root / "stage0_pre.csv"
+
+            def fake_measured(cmd, *, cwd=None, timeout_s=10.0, **_kwargs):
+                json_out = Path(cmd[cmd.index("--json-out") + 1])
+                mps_arg = Path(cmd[2]).stem
+                json_out.write_text(
+                    json.dumps({"status": "TIME_LIMIT", "phases": {"presolve_s": 0.1}}),
+                    encoding="utf-8",
+                )
+                is_starved_inst = mps_arg == "a"
+                return bench.MeasuredProcessResult(
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    wall_time_s=2.0,
+                    cpu_time_s=0.5 if is_starved_inst else 1.9,
+                    peak_rss_mb=12.0,
+                    timed_out=False,
+                    signal_name=None,
+                )
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"a": mps_a, "b": mps_b}),
+                mock.patch.object(bench, "run_subprocess_measured", side_effect=fake_measured),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = gate.main([
+                    "stage0",
+                    "--mode", "presolve",
+                    "--n", "2",
+                    "--jobs", "1",
+                    "--solver-bin", str(fake_bin),
+                    "--out", str(out_csv),
+                    "--order-json", str(order_path),
+                ])
+            self.assertEqual(rc, 0)
+            meta = json.loads(bench.meta_path_for_csv(out_csv).read_text(encoding="utf-8"))
+            self.assertEqual(meta["cpu_starved_runs"], 1)
 
 
 if __name__ == "__main__":

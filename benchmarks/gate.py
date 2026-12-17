@@ -548,6 +548,7 @@ _WORK_LIMIT_STATUSES = frozenset({"NODE_LIMIT", "LP_ITERATION_LIMIT", "ITERATION
 _UNTOUCHED_ELIGIBLE_STATUSES = _SOLVED_STATUSES | _WORK_LIMIT_STATUSES
 _DET_BOUND_TOL = 1e-9
 _UNTOUCHED_MIN_BASE_TIME_S = 0.05
+_UNTOUCHED_SPEED_MIN_MODELS = 5
 
 
 def paired_bootstrap_ci(
@@ -1399,7 +1400,7 @@ def evaluate_stage2_permuted_batch(
             f"({pre_base_sum:.2f}s -> {pre_cand_sum:.2f}s, > 20%)"
         )
     if (
-        ci_untouched_cpu_ratio["n"] >= 1
+        ci_untouched_cpu_ratio["n"] >= _UNTOUCHED_SPEED_MIN_MODELS
         and untouched_cpu_ratio is not None
         and ci_untouched_cpu_ratio["ci_lo"] is not None
         and untouched_cpu_ratio > 1.05
@@ -1430,7 +1431,11 @@ def evaluate_stage2_permuted_batch(
             and pdi_pt <= 0.05
             and gap_pt <= 1.0
             and sgm_ratio <= 1.02
-            and (untouched_cpu_ratio is None or untouched_cpu_ratio <= 1.05)
+            and (
+                untouched_cpu_ratio is None
+                or ci_untouched_cpu_ratio["n"] < _UNTOUCHED_SPEED_MIN_MODELS
+                or untouched_cpu_ratio <= 1.05
+            )
         )
         if no_contradiction:
             if primary_metric == "pdi":
@@ -1454,7 +1459,7 @@ def evaluate_stage2_permuted_batch(
             elif primary_metric == "cpu_time":
                 if (
                     n_changed == 0
-                    and ci_untouched_cpu_ratio["n"] >= 1
+                    and ci_untouched_cpu_ratio["n"] >= _UNTOUCHED_SPEED_MIN_MODELS
                     and ci_untouched_cpu_ratio["ci_hi"] is not None
                     and float(ci_untouched_cpu_ratio["ci_hi"]) < 0.98
                 ):
@@ -1470,7 +1475,7 @@ def evaluate_stage2_permuted_batch(
                     )
                 elif (
                     n_changed > 0
-                    and ci_cpu_ratio["n"] >= 1
+                    and ci_cpu_ratio["n"] >= _UNTOUCHED_SPEED_MIN_MODELS
                     and ci_cpu_ratio["ci_hi"] is not None
                     and float(ci_cpu_ratio["ci_hi"]) < 0.98
                 ):
@@ -1814,11 +1819,13 @@ def _run_repeated_solver_eval(
         if artifact_name is not None:
             kwargs["artifact_name"] = artifact_name
         return run_solver_eval(mps, solver_bin, **kwargs)
+    base_stem = artifact_name or bench.artifact_stem(
+        kwargs.get("instance_override") or bench.instance_name(kwargs.get("verify_mps") or mps)
+    )
     runs: list[bench.RunResult] = []
     for rep_idx in range(n_rep):
         call_kw = dict(kwargs)
-        if artifact_name is not None:
-            call_kw["artifact_name"] = f"{artifact_name}.rep{rep_idx}"
+        call_kw["artifact_name"] = bench.artifact_stem(base_stem, repeat_idx=rep_idx)
         runs.append(run_solver_eval(mps, solver_bin, **call_kw))
     return _median_repeat_result(runs)
 
@@ -2008,6 +2015,7 @@ def _run_stage0_presolve_one(
         wdog = max(time_limit + 7.0, 12.0)
         proc = bench.run_subprocess_measured(cmd, cwd=wd, timeout_s=wdog)
         elapsed = proc.wall_time_s
+        starved = bench.is_cpu_starved(elapsed, proc.cpu_time_s, threads=1)
         if proc.timed_out:
             return {
                 "instance": inst,
@@ -2021,6 +2029,7 @@ def _run_stage0_presolve_one(
                 "presolved_cols": None,
                 "presolved_nnz": None,
                 "watchdog_timeout": True,
+                "cpu_starved": starved,
                 "solu_ok": False,
                 "failed": True,
                 "errors": f"watchdog timeout (>{wdog:.1f}s)",
@@ -2065,6 +2074,7 @@ def _run_stage0_presolve_one(
                 "presolved_cols": None,
                 "presolved_nnz": None,
                 "watchdog_timeout": elapsed > 12.0,
+                "cpu_starved": starved,
                 "solu_ok": False,
                 "failed": True,
                 "errors": detail,
@@ -2111,6 +2121,7 @@ def _run_stage0_presolve_one(
                 (mat, "presolved_nnz"), (tel, "presolved_nnz"), (data, "presolved_nnz")
             ),
             "watchdog_timeout": wdog_hit,
+            "cpu_starved": starved,
             "solu_ok": solu_ok,
             "failed": (not solu_ok) or wdog_hit or bool(errs),
             "errors": "; ".join(errs),
@@ -2174,7 +2185,7 @@ def run_stage0(args: argparse.Namespace) -> int:
                 threads=1,
                 run_id=run_id,
                 raw_artifacts_dir=raw_artifacts_dir,
-                cpu_starved_runs=0,
+                cpu_starved_runs=sum(1 for r in rows if r.get("cpu_starved")),
                 node_limit=0,
                 lp_iteration_limit=None,
                 disable=args.disable,
@@ -2798,6 +2809,8 @@ def print_stage2_batch_table(batches: list[dict]) -> None:
             reg_c = last.get("top_regressed_components") or []
             imp_c = last.get("top_improved_components") or []
             extra_parts: list[str] = []
+            if int(u_ci["n"]) < _UNTOUCHED_SPEED_MIN_MODELS:
+                extra_parts.append(f"underpowered n<{_UNTOUCHED_SPEED_MIN_MODELS}, not gated")
             if reg_c:
                 extra_parts.append(f"top_regressed={'; '.join(reg_c)}")
             if imp_c:
@@ -2864,10 +2877,13 @@ def run_interleaved_pair(
     n_rep = max(1, int(repeats))
     b_runs: list[bench.RunResult] = []
     c_runs: list[bench.RunResult] = []
+    base_stem = artifact_name or bench.artifact_stem(
+        instance_override or bench.instance_name(verify_mps or mps)
+    )
     for rep_idx in range(n_rep):
         rep_stem = (
-            f"{artifact_name}.rep{rep_idx}"
-            if (artifact_name is not None and n_rep > 1)
+            bench.artifact_stem(base_stem, repeat_idx=rep_idx)
+            if n_rep > 1
             else artifact_name
         )
         base_kw: dict = {
