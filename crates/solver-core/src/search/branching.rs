@@ -7,7 +7,7 @@ use crate::lp::{
 };
 use crate::problem::{MipProblem, ObjSense};
 use crate::search::conflict::ConflictPool;
-use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt::{FbbtWork, ProbePropOutcome};
 use crate::search::types::{
     BoundChange, BranchDir, Pseudocosts, gap_closed, round_min_dual, to_min_obj,
 };
@@ -129,7 +129,7 @@ impl SbScratch {
         ctx: &SoundBranchCtx<'_>,
         branch: (usize, bool, f64),
         down: bool,
-    ) -> bool {
+    ) -> ProbePropOutcome {
         let (var, is_lower, bound) = branch;
         let (lb, ub) = if down {
             (&mut self.down_lb, &mut self.down_ub)
@@ -144,7 +144,7 @@ impl SbScratch {
             ub[var] = ub[var].min(bound);
         }
         if lb[var] > ub[var] + BOUND_TOL {
-            return false;
+            return ProbePropOutcome::Infeasible;
         }
         self.fbbt.propagate_from_changes_synced(
             (ctx.base.reduced, ctx.lp),
@@ -438,9 +438,10 @@ fn probe_candidate_pair(
 ) -> ProbePairOut {
     let (ctx, snap) = ctx_snap;
     let x = ctx.base.primal[col];
-    let d_ok = sc.run_probe_fbbt(ctx, (col, false, x.floor()), true);
-    let u_ok = sc.run_probe_fbbt(ctx, (col, true, x.ceil()), false);
-    if d_ok && u_ok {
+    let d_out = sc.run_probe_fbbt(ctx, (col, false, x.floor()), true);
+    let u_out = sc.run_probe_fbbt(ctx, (col, true, x.ceil()), false);
+    let (d_ok, u_ok) = (d_out.is_feasible(), u_out.is_feasible());
+    if d_out.tightened() && u_out.tightened() {
         sc.collect_common_deductions(col, ctx.base.node_lb, ctx.base.node_ub, common_out);
     }
     let (mut iters, mut exh) = (0u64, false);
@@ -769,11 +770,17 @@ mod tests {
         };
         let mut scratch = SbScratch::new(n, lp.num_rows);
 
-        assert!(scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true));
+        assert_eq!(
+            scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true),
+            ProbePropOutcome::Feasible { tightened: true }
+        );
         assert!((scratch.down_lb[1] - 3.0).abs() < 1e-9);
         assert!((scratch.down_ub[1] - 10.0).abs() < 1e-9);
 
-        assert!(scratch.run_probe_fbbt(&ctx, (0, true, 4.0), false));
+        assert_eq!(
+            scratch.run_probe_fbbt(&ctx, (0, true, 4.0), false),
+            ProbePropOutcome::Feasible { tightened: true }
+        );
         assert!((scratch.up_lb[1] - 6.0).abs() < 1e-9);
         assert!((scratch.up_ub[1] - 7.0).abs() < 1e-9);
 
@@ -941,5 +948,115 @@ mod tests {
                 assert!(!pv.is_unreliable(&pc, 1));
             }
         }
+    }
+
+    fn assert_untightened_probe_case(
+        sense: RowSense,
+        lhs: f64,
+        rhs: f64,
+        exp_d: ProbePropOutcome,
+        exp_u: ProbePropOutcome,
+    ) {
+        let vars = vec![
+            Variable {
+                name: "x".to_string(),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 0.0,
+            },
+            Variable {
+                name: "y".to_string(),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 20.0,
+                obj: -1.0,
+            },
+        ];
+        let rows = vec![ConstraintRow {
+            name: "r0".to_string(),
+            sense,
+            lhs,
+            rhs,
+            cols: vec![ColIdx(0), ColIdx(1)],
+            vals: vec![1.0, 1.0],
+        }];
+        let mip = MipProblem::new(
+            "no_tighten".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&mip, None, None);
+        let node_lb = vec![0.0, 0.0];
+        let node_ub = vec![10.0, 20.0];
+        let primal = vec![3.5, 10.0];
+        let basis = Basis {
+            basic_vars: Vec::new(),
+            var_status: vec![VarStatus::AtLower; 2],
+            dse_weights: None,
+        };
+        let conflicts = ConflictPool::new(2);
+        let ctx = SoundBranchCtx {
+            base: BranchCtx {
+                reduced: &mip,
+                node_lb: &node_lb,
+                node_ub: &node_ub,
+                primal: &primal,
+                basis: &basis,
+                int_vars: &[0, 1],
+                conflicts: &conflicts,
+                parent_min_obj: -12.0,
+                inc_min_obj: None,
+                enable_strong_branching: true,
+                depth: 0,
+                seed: 42,
+                threads: 1,
+                budget: Budget::deterministic(None, None),
+            },
+            lp: &lp,
+            obj_is_integral: true,
+        };
+        let mut scratch = SbScratch::new(2, lp.num_rows);
+        assert_eq!(scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true), exp_d);
+        assert_eq!(scratch.run_probe_fbbt(&ctx, (0, true, 4.0), false), exp_u);
+
+        let mut full_scan = Vec::new();
+        scratch.collect_common_deductions(0, &node_lb, &node_ub, &mut full_scan);
+        assert!(full_scan.is_empty());
+
+        let mut solver = DualSimplexSolver::new(&lp, false);
+        let mut common_out = Vec::new();
+        let pair = probe_candidate_pair(
+            &mut solver,
+            &mut scratch,
+            (&ctx, None),
+            0,
+            |_| 0,
+            &mut common_out,
+        );
+        assert!(pair.down_fbbt_ok);
+        assert!(pair.up_fbbt_ok);
+        assert!(common_out.is_empty());
+    }
+
+    #[test]
+    fn untightened_probe_skips_common_deductions_without_losing_any() {
+        assert_untightened_probe_case(
+            RowSense::Le,
+            f64::NEG_INFINITY,
+            100.0,
+            ProbePropOutcome::Feasible { tightened: false },
+            ProbePropOutcome::Feasible { tightened: false },
+        );
+        assert_untightened_probe_case(
+            RowSense::Ge,
+            6.0,
+            f64::INFINITY,
+            ProbePropOutcome::Feasible { tightened: true },
+            ProbePropOutcome::Feasible { tightened: false },
+        );
     }
 }
