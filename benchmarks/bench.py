@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 import csv
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -1673,6 +1674,133 @@ def write_results_csv_atomic(path: Path, results: list[RunResult]) -> None:
     tmp.replace(path)
 
 
+RESUME_GUARD_FIELDS = (
+    "binary_sha256",
+    "time_limit_s",
+    "seed",
+    "disable",
+    "deterministic",
+    "node_limit",
+    "lp_iteration_limit",
+)
+
+
+def git_provenance(root: Path = ROOT) -> tuple[str, bool]:
+    rev = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return rev, bool(status)
+
+
+def file_sha256(path: Path | None) -> str | None:
+    if path is None or not path.exists() or not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def normalize_disable(disable: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    if disable is None:
+        return []
+    if isinstance(disable, str):
+        items = [c.strip() for c in disable.split(",") if c.strip()]
+    else:
+        items = [str(c).strip() for c in disable if str(c).strip()]
+    return sorted(set(items))
+
+
+def meta_path_for_csv(csv_path: Path) -> Path:
+    return csv_path.with_suffix(".meta.json")
+
+
+def build_run_metadata(
+    *,
+    solver_bin: Path | None,
+    time_limit_s: float | None,
+    seed: int | list[int] | None,
+    jobs: int,
+    node_limit: int | None = None,
+    lp_iteration_limit: int | None = None,
+    disable: str | list[str] | tuple[str, ...] | None = None,
+    deterministic: bool = False,
+    baseline: str | None = None,
+    extra: dict | None = None,
+) -> dict:
+    git_commit, git_dirty = git_provenance()
+    meta: dict = {
+        "binary_sha256": file_sha256(solver_bin),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "time_limit_s": time_limit_s,
+        "seed": seed,
+        "jobs": jobs,
+        "node_limit": node_limit,
+        "lp_iteration_limit": lp_iteration_limit,
+        "disable": normalize_disable(disable),
+        "deterministic": bool(deterministic),
+        "baseline": baseline,
+    }
+    if extra:
+        meta.update(extra)
+    return meta
+
+
+def write_run_metadata_atomic(csv_path: Path, meta: dict) -> Path:
+    mp = meta_path_for_csv(csv_path)
+    mp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = mp.with_suffix(mp.suffix + ".tmp")
+    tmp.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(mp)
+    return mp
+
+
+def check_resume_provenance(csv_path: Path, expected_meta: dict) -> list[str]:
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return []
+    mp = meta_path_for_csv(csv_path)
+    if not mp.exists():
+        return [f"missing provenance sidecar {mp.name} for existing CSV {csv_path.name}"]
+    try:
+        existing = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"corrupt provenance sidecar {mp.name}: {exc}"]
+    if not isinstance(existing, dict):
+        return [f"invalid provenance sidecar {mp.name}: expected JSON object"]
+
+    mismatches: list[str] = []
+    for field in RESUME_GUARD_FIELDS:
+        old_val = existing.get(field)
+        new_val = expected_meta.get(field)
+        if field == "disable":
+            old_cmp = normalize_disable(old_val)
+            new_cmp = normalize_disable(new_val)
+            if old_cmp != new_cmp:
+                mismatches.append(f"{field}: existing={old_cmp!r} != current={new_cmp!r}")
+        elif field == "deterministic":
+            if bool(old_val) != bool(new_val):
+                mismatches.append(f"{field}: existing={bool(old_val)!r} != current={bool(new_val)!r}")
+        elif field == "time_limit_s" and isinstance(old_val, (int, float)) and isinstance(new_val, (int, float)):
+            if not math.isclose(float(old_val), float(new_val), rel_tol=1e-9, abs_tol=1e-9):
+                mismatches.append(f"{field}: existing={old_val!r} != current={new_val!r}")
+        elif old_val != new_val:
+            mismatches.append(f"{field}: existing={old_val!r} != current={new_val!r}")
+    return mismatches
+
+
 def shifted_geom_mean(values: list[float], shift: float = 10.0) -> float:
     if not values:
         return 0.0
@@ -1750,7 +1878,55 @@ def run_benchmark(
     out_csv: Path | None = None,
     rival_gap: float | None = None,
     solver_bin: Path | None = None,
+    force_resume: bool = False,
+    allow_missing_solchecker: bool = False,
 ) -> int:
+    solchecker_enabled = SOLCHECKER_BIN.exists()
+    if not solchecker_enabled and not allow_missing_solchecker:
+        print(
+            f"error: MIPLIB solchecker not found at {SOLCHECKER_BIN}. "
+            "Run `just build-solchecker` (or `python3 benchmarks/bench.py build-solchecker`), "
+            "or pass `--allow-missing-solchecker` to bypass GMP verification.",
+            file=sys.stderr,
+        )
+        return 2
+
+    effective_solver_bin = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
+    run_meta = build_run_metadata(
+        solver_bin=effective_solver_bin,
+        time_limit_s=time_limit,
+        seed=seed,
+        jobs=jobs,
+        node_limit=None,
+        lp_iteration_limit=None,
+        disable=None,
+        deterministic=False,
+        baseline=None,
+        extra={
+            "tool": "bench",
+            "tier": tier,
+            "solvers": list(solvers),
+            "rival_gap": rival_gap,
+            "solchecker_enabled": solchecker_enabled,
+        },
+    )
+
+    if resume_csv is not None and resume_csv.exists() and resume_csv.stat().st_size > 0:
+        mismatches = check_resume_provenance(resume_csv, run_meta)
+        if mismatches:
+            detail = "; ".join(mismatches)
+            if not force_resume:
+                print(
+                    f"error: refusing to resume {resume_csv} due to provenance mismatch ({detail}). "
+                    "Pass `--force-resume` to override.",
+                    file=sys.stderr,
+                )
+                return 2
+            print(
+                f"warning: forcing resume of {resume_csv} despite provenance mismatch ({detail})",
+                file=sys.stderr,
+            )
+
     solu_map = parse_solu(SOLU_FILE)
     if tier == 0 and TIER0_SOLU_FILE.exists():
         solu_map.update(parse_solu(TIER0_SOLU_FILE))
@@ -1782,17 +1958,17 @@ def run_benchmark(
         if resume_csv.exists():
             all_results, completed_keys = load_resume_csv(resume_csv)
             print(f"Resuming from {resume_csv} ({len(completed_keys)} completed (instance, solver) rows)")
-            # Ensure target CSV has the complete up-to-date header before appending new rows.
             write_results_csv_atomic(csv_out, all_results)
         else:
             print(f"Resume file {resume_csv} does not exist yet; starting fresh -> {csv_out}")
             write_results_csv_atomic(csv_out, [])
     else:
         write_results_csv_atomic(csv_out, [])
+    write_run_metadata_atomic(csv_out, run_meta)
 
     print(
         f"Running Tier {tier} ({len(instances)} instances) | solvers={','.join(solvers)} | "
-        f"limit={time_limit}s | jobs={jobs} | solchecker={'ON' if SOLCHECKER_BIN.exists() else 'OFF'} | "
+        f"limit={time_limit}s | jobs={jobs} | solchecker={'ON' if solchecker_enabled else 'OFF'} | "
         f"out={_display_path(csv_out)}"
     )
 
@@ -1901,6 +2077,7 @@ def run_benchmark(
             f"| {sname} | {ver} | {len(rows)} | {solved}/{len(rows)} | {failures} | {sgm:.3f}s | {gap_str} |"
         )
 
+    exit_code = 0
     if total_failures > 0:
         peers_by_inst: dict[str, list[RunResult]] = {}
         for r in all_results:
@@ -1919,23 +2096,15 @@ def run_benchmark(
                 for r in rival_failed:
                     print(_format_failure_line(r, peers_by_inst))
             if solver_failures > 0:
-                return 1
+                exit_code = 1
         else:
             print("\nCANDIDATE FAILURES:")
             for r in failed_rows:
                 print(_format_failure_line(r, peers_by_inst))
-            return 1
+            exit_code = 1
 
     print(f"\nSaved detailed results -> {_display_path(csv_out)}")
 
-    # Append compact run summary to persistent experiment ledger (`experiments.jsonl`).
-    git_rev = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
     ledger_path = BENCH_DIR / "results" / "experiments.jsonl"
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     with ledger_path.open("a", encoding="utf-8") as lf:
@@ -1972,12 +2141,21 @@ def run_benchmark(
             ver = solver_version(sname, solver_bin=solver_bin) if solver_bin is not None else solver_version(sname)
             entry = {
                 "timestamp": ts,
-                "git_commit": git_rev,
+                "tool": "bench",
+                "exit_code": exit_code,
+                "git_commit": run_meta["git_commit"],
+                "git_dirty": run_meta["git_dirty"],
+                "binary_sha256": run_meta["binary_sha256"] if sname == "solver" else None,
                 "tier": tier,
                 "solver": sname,
                 "version": ver,
                 "time_limit_s": time_limit,
                 "seed": seed,
+                "jobs": jobs,
+                "disable": [],
+                "node_limit": None,
+                "lp_iteration_limit": None,
+                "solchecker_enabled": solchecker_enabled,
                 "instances": len(srows),
                 "solved": ok_solved,
                 "failures": fails,
@@ -1988,7 +2166,7 @@ def run_benchmark(
                 "csv": _display_path(csv_out),
             }
             lf.write(json.dumps(entry) + "\n")
-    return 0
+    return exit_code
 
 
 def main() -> int:
@@ -2032,6 +2210,16 @@ def main() -> int:
         default=None,
         help="Optional path to the Rust `solver` binary (defaults to $SOLVER_BIN or target/release/solver).",
     )
+    p_run.add_argument(
+        "--force-resume",
+        action="store_true",
+        help="Allow resuming an existing CSV even if its provenance sidecar is missing or mismatched.",
+    )
+    p_run.add_argument(
+        "--allow-missing-solchecker",
+        action="store_true",
+        help="Allow running even when the MIPLIB C++ solchecker binary is not installed.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "build-solchecker":
@@ -2054,6 +2242,8 @@ def main() -> int:
             out_csv=args.out,
             rival_gap=args.rival_gap,
             solver_bin=args.solver_bin,
+            force_resume=args.force_resume,
+            allow_missing_solchecker=args.allow_missing_solchecker,
         )
     return 1
 

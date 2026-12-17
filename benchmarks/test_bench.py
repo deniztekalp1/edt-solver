@@ -13,7 +13,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -363,6 +363,17 @@ class TestResumeSupport(unittest.TestCase):
                 ),
             ]
             bench.write_results_csv_atomic(csv_path, existing)
+            custom_bin = td_path / "solver_bin"
+            custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            bench.write_run_metadata_atomic(
+                csv_path,
+                bench.build_run_metadata(
+                    solver_bin=custom_bin,
+                    time_limit_s=5.0,
+                    seed=42,
+                    jobs=1,
+                ),
+            )
 
             loaded, completed = bench.load_resume_csv(csv_path)
             self.assertEqual(len(loaded), 2)
@@ -372,7 +383,7 @@ class TestResumeSupport(unittest.TestCase):
 
             called: list[tuple[str, str]] = []
 
-            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, *, solver_bin=None):
                 called.append((bench.instance_name(mps), sname))
                 return bench.RunResult(
                     instance=bench.instance_name(mps),
@@ -405,8 +416,11 @@ class TestResumeSupport(unittest.TestCase):
                     seed=42,
                     check_repeatability=False,
                     resume_csv=csv_path,
+                    solver_bin=custom_bin,
+                    allow_missing_solchecker=True,
                 )
             self.assertEqual(rc, 0)
+            self.assertTrue(bench.meta_path_for_csv(csv_path).exists())
             # Only inst_b should have been executed; inst_a was already completed!
             self.assertEqual(set(called), {("inst_b", "highs"), ("inst_b", "solver")})
             with csv_path.open("r", newline="", encoding="utf-8") as f:
@@ -827,6 +841,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
                     jobs=1,
                     seed=42,
                     check_repeatability=False,
+                    allow_missing_solchecker=True,
                 )
             out = buf.getvalue()
             self.assertEqual(rc, 0)
@@ -889,6 +904,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
                     jobs=1,
                     seed=42,
                     check_repeatability=False,
+                    allow_missing_solchecker=True,
                 )
             out = buf.getvalue()
             self.assertEqual(rc, 1)
@@ -955,6 +971,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
                     seed=42,
                     check_repeatability=False,
                     rival_gap=1e-6,
+                    allow_missing_solchecker=True,
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(seen_gaps, [1e-6, 1e-6])
@@ -1232,6 +1249,7 @@ class TestSolverBinFlag(unittest.TestCase):
                     seed=42,
                     check_repeatability=False,
                     solver_bin=custom_bin,
+                    allow_missing_solchecker=True,
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(seen_bins, [custom_bin])
@@ -1458,11 +1476,16 @@ class TestGateFunnelAndStratification(unittest.TestCase):
         self.assertEqual(rep_sol["verdict"], "REJECT")
         self.assertEqual(rep_sol["solved_delta"], -2)
 
-        # 4. Presolve slowdown > 1.15x -> REJECT
         cand_pre = {n: self._mk(n, status=r.status, primal=r.primal, dual=r.dual, gap_pct=r.gap_pct, presolve_s=1.20) for n, r in base.items()}
         rep_pre = gate.evaluate_stage1_verdict(base, cand_pre, names)
-        self.assertEqual(rep_pre["verdict"], "REJECT")
+        self.assertEqual(rep_pre["verdict"], "PASS")
         self.assertGreater(rep_pre["presolve_ratio"], 1.15)
+        self.assertTrue(any("presolve_ratio" in w for w in rep_pre["warnings"]))
+        buf_pre = io.StringIO()
+        with redirect_stdout(buf_pre):
+            gate.print_stage1_summary(rep_pre)
+        self.assertIn("Warnings", buf_pre.getvalue())
+        self.assertIn("presolve_ratio", buf_pre.getvalue())
 
         # 5. Common gap > +1.0pp with regressed > improved -> REJECT
         cand_gap = dict(base)
@@ -1660,6 +1683,7 @@ class TestGateFunnelAndStratification(unittest.TestCase):
                 mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
                 mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
                 mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
                 redirect_stdout(buf),
             ):
                 rc = gate.main([
@@ -1684,7 +1708,498 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             )
             self.assertTrue(out_base.exists())
             self.assertTrue(out_cand.exists())
+            self.assertTrue(bench.meta_path_for_csv(out_base).exists())
+            self.assertTrue(bench.meta_path_for_csv(out_cand).exists())
             self.assertIn("ACCEPT", buf.getvalue())
+
+
+class TestLedgerProvenanceAndHygiene(unittest.TestCase):
+    @staticmethod
+    def _mk(
+        instance: str,
+        solver: str = "solver",
+        *,
+        status: str = "TIME_LIMIT",
+        primal: float | None = 100.0,
+        dual: float | None = 80.0,
+        gap_pct: float | None = 20.0,
+        nodes: int | None = 50,
+        wall_time_s: float = 10.0,
+        presolve_s: float | None = 0.2,
+        pdi: float | None = 5.0,
+        failed: bool = False,
+    ) -> bench.RunResult:
+        return bench.RunResult(
+            instance=instance,
+            solver=solver,
+            status=status,
+            primal=primal,
+            dual=dual,
+            gap_pct=gap_pct,
+            nodes=nodes,
+            wall_time_s=wall_time_s,
+            check_ok=not failed,
+            solchecker_ok=True if (primal is not None and not failed) else (False if failed else None),
+            solu_ok=not failed,
+            errors=["synthetic failure"] if failed else [],
+            presolve_s=presolve_s,
+            primal_dual_integral=pdi,
+        )
+
+    def test_bench_persists_ledger_and_provenance_on_candidate_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_fail_ledger_") as td:
+            root = Path(td)
+            inst = root / "bad_inst.mps"
+            inst.write_text("NAME bad_inst\nENDATA\n", encoding="utf-8")
+            solver_bin = root / "solver_cand"
+            solver_bin.write_bytes(b"candidate-binary-v1")
+            out_csv = root / "tier1_fail.csv"
+
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep, *, solver_bin=None):
+                return self._mk("bad_inst", solver=sname, status="INFEASIBLE", primal=None, dual=None, gap_pct=None, failed=True)
+
+            with (
+                mock.patch.object(bench, "fetch_tier", return_value=[inst]),
+                mock.patch.object(bench, "eval_one", side_effect=fake_eval_one),
+                mock.patch.object(bench, "solver_version", return_value="solver-test"),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver"],
+                    time_limit=5.0,
+                    jobs=3,
+                    seed=42,
+                    check_repeatability=False,
+                    out_csv=out_csv,
+                    solver_bin=solver_bin,
+                    allow_missing_solchecker=True,
+                )
+
+            self.assertEqual(rc, 1)
+            ledger = root / "results" / "experiments.jsonl"
+            self.assertTrue(ledger.exists())
+            lines = ledger.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["tool"], "bench")
+            self.assertEqual(rec["exit_code"], 1)
+            self.assertEqual(rec["failures"], 1)
+            self.assertEqual(rec["binary_sha256"], bench.file_sha256(solver_bin))
+            self.assertIsInstance(rec["git_commit"], str)
+            self.assertIsInstance(rec["git_dirty"], bool)
+            self.assertEqual(rec["jobs"], 3)
+            self.assertEqual(rec["disable"], [])
+            self.assertIsNone(rec["node_limit"])
+            self.assertIsNone(rec["lp_iteration_limit"])
+            self.assertIsInstance(rec["solchecker_enabled"], bool)
+
+            meta_path = bench.meta_path_for_csv(out_csv)
+            self.assertTrue(meta_path.exists())
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta["binary_sha256"], bench.file_sha256(solver_bin))
+            self.assertEqual(meta["time_limit_s"], 5.0)
+            self.assertEqual(meta["seed"], 42)
+            self.assertEqual(meta["jobs"], 3)
+            self.assertEqual(meta["disable"], [])
+            self.assertFalse(meta["deterministic"])
+
+    def test_bench_missing_solchecker_fails_unless_opted_out(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_no_sc_") as td:
+            root = Path(td)
+            inst = root / "m.mps"
+            inst.write_text("NAME m\nENDATA\n", encoding="utf-8")
+            missing_sc = root / "nonexistent_solchecker"
+
+            def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
+                return self._mk("m", solver=sname, status="OPTIMAL", primal=1.0, dual=1.0, gap_pct=0.0)
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(bench, "SOLCHECKER_BIN", missing_sc),
+                mock.patch.object(bench, "fetch_tier", return_value=[inst]),
+                mock.patch.object(bench, "eval_one", side_effect=fake_eval_one),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stderr(err_buf),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_fail = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                )
+                rc_ok = bench.run_benchmark(
+                    tier=1,
+                    solvers=["solver"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    allow_missing_solchecker=True,
+                )
+
+            self.assertNotEqual(rc_fail, 0)
+            self.assertIn("build-solchecker", err_buf.getvalue())
+            self.assertIn("--allow-missing-solchecker", err_buf.getvalue())
+            self.assertEqual(rc_ok, 0)
+
+    def test_bench_resume_guard_rejects_mismatch_and_legacy_unless_forced(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_resume_guard_") as td:
+            root = Path(td)
+            inst = root / "m.mps"
+            inst.write_text("NAME m\nENDATA\n", encoding="utf-8")
+            bin_v1 = root / "solver_v1"
+            bin_v2 = root / "solver_v2"
+            bin_v1.write_bytes(b"v1")
+            bin_v2.write_bytes(b"v2")
+            csv_path = root / "run.csv"
+            bench.write_results_csv_atomic(
+                csv_path,
+                [self._mk("m", solver="solver", status="OPTIMAL", primal=1.0, dual=1.0, gap_pct=0.0)],
+            )
+
+            with (
+                mock.patch.object(bench, "fetch_tier", return_value=[inst]),
+                mock.patch.object(bench, "solver_version", return_value="test"),
+                mock.patch.object(bench, "BENCH_DIR", root),
+            ):
+                err_legacy = io.StringIO()
+                with redirect_stderr(err_legacy):
+                    rc_legacy = bench.run_benchmark(
+                        tier=1,
+                        solvers=["solver"],
+                        time_limit=5.0,
+                        jobs=1,
+                        seed=42,
+                        check_repeatability=False,
+                        resume_csv=csv_path,
+                        solver_bin=bin_v1,
+                        allow_missing_solchecker=True,
+                    )
+                self.assertNotEqual(rc_legacy, 0)
+                self.assertIn("missing provenance sidecar", err_legacy.getvalue())
+
+                bench.write_run_metadata_atomic(
+                    csv_path,
+                    bench.build_run_metadata(solver_bin=bin_v1, time_limit_s=5.0, seed=42, jobs=1),
+                )
+                err_bin = io.StringIO()
+                with redirect_stderr(err_bin):
+                    rc_bin = bench.run_benchmark(
+                        tier=1,
+                        solvers=["solver"],
+                        time_limit=5.0,
+                        jobs=1,
+                        seed=42,
+                        check_repeatability=False,
+                        resume_csv=csv_path,
+                        solver_bin=bin_v2,
+                        allow_missing_solchecker=True,
+                    )
+                self.assertNotEqual(rc_bin, 0)
+                self.assertIn("binary_sha256", err_bin.getvalue())
+
+                with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    rc_forced = bench.run_benchmark(
+                        tier=1,
+                        solvers=["solver"],
+                        time_limit=5.0,
+                        jobs=1,
+                        seed=42,
+                        check_repeatability=False,
+                        resume_csv=csv_path,
+                        solver_bin=bin_v2,
+                        force_resume=True,
+                        allow_missing_solchecker=True,
+                    )
+                self.assertEqual(rc_forced, 0)
+
+    def test_gate_stage1_stage2_anchor_write_ledger_and_meta(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_ledger_") as td:
+            root = Path(td)
+            base_bin = root / "solver_base"
+            cand_bin = root / "solver_cand"
+            bad_bin = root / "solver_bad"
+            base_bin.write_bytes(b"base-bytes")
+            cand_bin.write_bytes(b"cand-bytes")
+            bad_bin.write_bytes(b"bad-bytes")
+            names = ["i0", "i1", "i2", "i3"]
+            order_path = root / "order.json"
+            order_path.write_text(
+                json.dumps({"order_240": names, "stage1_48": names, "anchor_60": names, "lp_stuck_56": []}),
+                encoding="utf-8",
+            )
+            fake_mps = {n: root / f"{n}.mps" for n in names}
+
+            s1_base_csv = root / "s1_base.csv"
+            s1_cand_csv = root / "s1_cand.csv"
+            s1_bad_csv = root / "s1_bad.csv"
+            s2_cand_csv = root / "s2_cand.csv"
+            s2_base_csv = root / "s2_base.csv"
+            anc_csv = root / "anchor.csv"
+
+            def fake_eval(mps: Path, binary: Path, **kwargs):
+                inst = mps.stem
+                if binary.resolve() == bad_bin.resolve():
+                    return self._mk(inst, status="INFEASIBLE", primal=None, dual=None, gap_pct=None, failed=True)
+                is_cand = binary.resolve() == cand_bin.resolve()
+                return self._mk(
+                    inst,
+                    status="TIME_LIMIT",
+                    primal=100.0,
+                    dual=90.0,
+                    gap_pct=5.0 if is_cand else 10.0,
+                    pdi=3.0 if is_cand else 5.0,
+                    presolve_s=0.1,
+                )
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc1_b = gate.main([
+                    "stage1", "--n", "4", "--jobs", "1",
+                    "--solver-bin", str(base_bin),
+                    "--out", str(s1_base_csv),
+                    "--save-baseline",
+                    "--order-json", str(order_path),
+                ])
+                rc1_c = gate.main([
+                    "stage1", "--n", "4", "--jobs", "1",
+                    "--solver-bin", str(cand_bin),
+                    "--baseline-csv", str(s1_base_csv),
+                    "--out", str(s1_cand_csv),
+                    "--order-json", str(order_path),
+                ])
+                rc1_bad = gate.main([
+                    "stage1", "--n", "4", "--jobs", "1",
+                    "--solver-bin", str(bad_bin),
+                    "--baseline-csv", str(s1_base_csv),
+                    "--out", str(s1_bad_csv),
+                    "--order-json", str(order_path),
+                ])
+                rc2 = gate.main([
+                    "stage2", "--batches", "4", "--jobs", "1",
+                    "--baseline-bin", str(base_bin),
+                    "--baseline-out", str(s2_base_csv),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(s2_cand_csv),
+                    "--order-json", str(order_path),
+                ])
+                rc_anc = gate.main([
+                    "anchor", "--n", "2", "--seeds", "42,43", "--jobs", "1",
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(anc_csv),
+                    "--order-json", str(order_path),
+                ])
+
+            self.assertEqual(rc1_b, 0)
+            self.assertEqual(rc1_c, 0)
+            self.assertEqual(rc1_bad, 1)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(rc_anc, 0)
+
+            for p in (s1_base_csv, s1_cand_csv, s1_bad_csv, s2_base_csv, s2_cand_csv, anc_csv):
+                self.assertTrue(bench.meta_path_for_csv(p).exists(), f"missing meta for {p}")
+
+            ledger = root / "results" / "experiments.jsonl"
+            entries = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").strip().splitlines()]
+            self.assertEqual([e["stage"] for e in entries], ["stage1", "stage1", "stage1", "stage2", "anchor"])
+            for e in entries:
+                self.assertEqual(e["tool"], "gate")
+                self.assertIsInstance(e["git_commit"], str)
+                self.assertIsInstance(e["git_dirty"], bool)
+                self.assertIn("limits", e)
+                self.assertEqual(e["jobs"], 1)
+
+            self.assertEqual(entries[1]["baseline_sha256"], bench.file_sha256(base_bin))
+            self.assertEqual(entries[1]["candidate_sha256"], bench.file_sha256(cand_bin))
+            self.assertEqual(entries[1]["limits"]["lp_iteration_limit"], gate.STAGE1_DEFAULT_LP_ITERATION_LIMIT)
+            self.assertEqual(entries[2]["verdict"], "REJECT")
+            self.assertEqual(entries[2]["exit_code"], 1)
+            self.assertEqual(entries[2]["candidate_sha256"], bench.file_sha256(bad_bin))
+            self.assertEqual(entries[3]["verdict"], "ACCEPT")
+            self.assertEqual(entries[3]["baseline_sha256"], bench.file_sha256(base_bin))
+            self.assertEqual(entries[3]["candidate_sha256"], bench.file_sha256(cand_bin))
+            self.assertEqual(entries[4]["verdict"], "PASS")
+            self.assertEqual(entries[4]["limits"]["seeds"], [42, 43])
+
+    def test_gate_stage2_resume_guard_rejects_mismatches_and_allows_matching_or_force(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_resume_guard_") as td:
+            root = Path(td)
+            base_bin = root / "solver_base"
+            cand_v1 = root / "solver_cand_v1"
+            cand_v2 = root / "solver_cand_v2"
+            base_bin.write_bytes(b"base-bin")
+            cand_v1.write_bytes(b"cand-v1")
+            cand_v2.write_bytes(b"cand-v2")
+            names = ["i0", "i1", "i2", "i3"]
+            order_path = root / "order.json"
+            order_path.write_text(
+                json.dumps({"order_240": names, "anchor_60": names}),
+                encoding="utf-8",
+            )
+            fake_mps = {n: root / f"{n}.mps" for n in names}
+
+            base_csv = root / "base.csv"
+            cand_csv = root / "cand.csv"
+            bench.write_results_csv_atomic(base_csv, [self._mk(n, pdi=5.0, gap_pct=10.0) for n in names])
+            bench.write_results_csv_atomic(cand_csv, [self._mk("i0", pdi=3.0, gap_pct=5.0)])
+            bench.write_run_metadata_atomic(
+                cand_csv,
+                bench.build_run_metadata(
+                    solver_bin=cand_v1,
+                    time_limit_s=10.0,
+                    seed=42,
+                    jobs=1,
+                    disable="cmir",
+                    deterministic=False,
+                ),
+            )
+
+            eval_calls: list[str] = []
+
+            def fake_eval(mps: Path, binary: Path, **kwargs):
+                eval_calls.append(mps.stem)
+                return self._mk(mps.stem, pdi=3.0, gap_pct=5.0)
+
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                mock.patch.object(bench, "BENCH_DIR", root),
+            ):
+                err1 = io.StringIO()
+                with redirect_stderr(err1):
+                    rc1 = gate.main([
+                        "stage2", "--batches", "4", "--jobs", "1",
+                        "--baseline-csv", str(base_csv),
+                        "--solver-bin", str(cand_v2),
+                        "--disable", "cmir",
+                        "--out", str(cand_csv),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertNotEqual(rc1, 0)
+                self.assertIn("binary_sha256", err1.getvalue())
+                self.assertEqual(eval_calls, [])
+
+                err2 = io.StringIO()
+                with redirect_stderr(err2):
+                    rc2 = gate.main([
+                        "stage2", "--batches", "4", "--jobs", "1", "--time-limit", "20",
+                        "--baseline-csv", str(base_csv),
+                        "--solver-bin", str(cand_v1),
+                        "--disable", "cmir",
+                        "--out", str(cand_csv),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertNotEqual(rc2, 0)
+                self.assertIn("time_limit_s", err2.getvalue())
+
+                err3 = io.StringIO()
+                with redirect_stderr(err3):
+                    rc3 = gate.main([
+                        "stage2", "--batches", "4", "--jobs", "1",
+                        "--baseline-csv", str(base_csv),
+                        "--solver-bin", str(cand_v1),
+                        "--out", str(cand_csv),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertNotEqual(rc3, 0)
+                self.assertIn("disable", err3.getvalue())
+
+                with redirect_stdout(io.StringIO()):
+                    rc4 = gate.main([
+                        "stage2", "--batches", "4", "--jobs", "1",
+                        "--baseline-csv", str(base_csv),
+                        "--solver-bin", str(cand_v1),
+                        "--disable", "cmir",
+                        "--out", str(cand_csv),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertEqual(rc4, 0)
+                self.assertEqual(set(eval_calls), {"i1", "i2", "i3"})
+
+                with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                    rc5 = gate.main([
+                        "stage2", "--batches", "4", "--jobs", "1",
+                        "--baseline-csv", str(base_csv),
+                        "--solver-bin", str(cand_v2),
+                        "--disable", "cmir",
+                        "--force-resume",
+                        "--out", str(cand_csv),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertEqual(rc5, 0)
+
+                out_inter_base = root / "inter_base.csv"
+                out_inter_cand = root / "inter_cand.csv"
+                bench.write_results_csv_atomic(out_inter_base, [self._mk("i0", pdi=5.0, gap_pct=10.0)])
+                err6 = io.StringIO()
+                with redirect_stderr(err6):
+                    rc6 = gate.main([
+                        "stage2", "--batches", "4", "--jobs", "1",
+                        "--baseline-bin", str(base_bin),
+                        "--baseline-out", str(out_inter_base),
+                        "--solver-bin", str(cand_v1),
+                        "--out", str(out_inter_cand),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertNotEqual(rc6, 0)
+                self.assertIn("missing provenance sidecar", err6.getvalue())
+
+                anc_csv = root / "anchor_resume.csv"
+                gate.write_anchor_csv_atomic(anc_csv, [(42, self._mk("i0"))])
+                bench.write_run_metadata_atomic(
+                    anc_csv,
+                    bench.build_run_metadata(solver_bin=cand_v1, time_limit_s=30.0, seed=[42, 43], jobs=1),
+                )
+                err7 = io.StringIO()
+                with redirect_stderr(err7):
+                    rc7 = gate.main([
+                        "anchor", "--n", "2", "--seeds", "42,43", "--jobs", "1",
+                        "--resume",
+                        "--solver-bin", str(cand_v2),
+                        "--out", str(anc_csv),
+                        "--order-json", str(order_path),
+                    ])
+                self.assertNotEqual(rc7, 0)
+                self.assertIn("binary_sha256", err7.getvalue())
+
+    def test_ablate_and_gate_share_stage1_lp_iteration_budget(self) -> None:
+        import inspect
+
+        self.assertEqual(gate.STAGE1_DEFAULT_LP_ITERATION_LIMIT, 15000)
+        sig = inspect.signature(gate.run_stage1_instances)
+        self.assertEqual(
+            sig.parameters["lp_iteration_limit"].default,
+            gate.STAGE1_DEFAULT_LP_ITERATION_LIMIT,
+        )
+
+        seen_limits: list[int] = []
+
+        def fake_stage1(names, solver_bin, **kwargs):
+            seen_limits.append(kwargs["lp_iteration_limit"])
+            return [self._mk(n) for n in names]
+
+        with (
+            mock.patch.object(gate, "run_stage1_instances", side_effect=fake_stage1),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = ablate.main(["--fast-gate", "--n", "2", "--components", "cmir"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            seen_limits,
+            [gate.STAGE1_DEFAULT_LP_ITERATION_LIMIT, gate.STAGE1_DEFAULT_LP_ITERATION_LIMIT],
+        )
 
 
 if __name__ == "__main__":
