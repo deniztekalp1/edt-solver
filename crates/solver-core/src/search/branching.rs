@@ -17,7 +17,6 @@ use crate::search::{
 };
 use crate::stats::{LpTelemetry, SubsystemTelemetry};
 
-const MAX_PROBE_FBBT_ROWS: usize = 4_000;
 const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
 const VARIANCE_EXTRA_REL_CNT: u32 = 2;
 
@@ -147,15 +146,14 @@ impl SbScratch {
         if lb[var] > ub[var] + BOUND_TOL {
             return false;
         }
-        ctx.lp.num_rows > MAX_PROBE_FBBT_ROWS
-            || self.fbbt.propagate_from_changes_synced(
-                (ctx.base.reduced, ctx.lp),
-                lb,
-                ub,
-                (ctx.base.node_lb, ctx.base.node_ub),
-                &[mk_bc(var, is_lower, bound)],
-                ctx.base.conflicts,
-            )
+        self.fbbt.propagate_from_changes_synced(
+            (ctx.base.reduced, ctx.lp),
+            lb,
+            ub,
+            (ctx.base.node_lb, ctx.base.node_ub),
+            &[mk_bc(var, is_lower, bound)],
+            ctx.base.conflicts,
+        )
     }
 
     /// Sound complementary-branch common deductions using the WEAKER shared bound:
@@ -721,18 +719,37 @@ mod tests {
     #[test]
     fn complementary_common_deduction_inherits_weaker_bound_and_passes_paranoia() {
         let (mip, lp) = make_common_deduction_mip();
-        let node_lb = vec![0.0, 0.0];
-        let node_ub = vec![10.0, 20.0];
-        let primal = vec![3.5, 10.0];
+        check_common_deduction(&mip, &lp);
+    }
+
+    #[test]
+    fn unrelated_rows_do_not_disable_sibling_propagation() {
+        let (mut mip, _) = make_common_deduction_mip();
+        let mut inactive = mip.rows[0].clone();
+        mip.vars.push(mip.vars[0].clone());
+        mip.vars.push(mip.vars[1].clone());
+        inactive.cols = vec![ColIdx(2), ColIdx(3)];
+        mip.rows.resize(4097, inactive);
+        let lp = LpProblem::from_mip(&mip, None, None);
+        assert!(lp.num_rows > 4000);
+        check_common_deduction(&mip, &lp);
+    }
+
+    fn check_common_deduction(mip: &MipProblem, lp: &LpProblem) {
+        let n = lp.num_cols;
+        let node_lb = vec![0.0; n];
+        let node_ub = lp.col_ub.clone();
+        let mut primal = vec![3.5, 10.0];
+        primal.resize(n, 0.0);
         let basis = Basis {
             basic_vars: Vec::new(),
-            var_status: vec![VarStatus::AtLower; 2],
+            var_status: vec![VarStatus::AtLower; n],
             dse_weights: None,
         };
-        let conflicts = ConflictPool::new(2);
+        let conflicts = ConflictPool::new(n);
         let ctx = SoundBranchCtx {
             base: BranchCtx {
-                reduced: &mip,
+                reduced: mip,
                 node_lb: &node_lb,
                 node_ub: &node_ub,
                 primal: &primal,
@@ -747,10 +764,10 @@ mod tests {
                 threads: 1,
                 budget: Budget::deterministic(None, None),
             },
-            lp: &lp,
+            lp,
             obj_is_integral: true,
         };
-        let mut scratch = SbScratch::new(2, lp.num_rows);
+        let mut scratch = SbScratch::new(n, lp.num_rows);
 
         assert!(scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true));
         assert!((scratch.down_lb[1] - 3.0).abs() < 1e-9);
@@ -760,6 +777,10 @@ mod tests {
         assert!((scratch.up_lb[1] - 6.0).abs() < 1e-9);
         assert!((scratch.up_ub[1] - 7.0).abs() < 1e-9);
 
+        if n > 2 {
+            assert_eq!(&scratch.down_ub[2..], &node_ub[2..]);
+            return;
+        }
         let mut common = Vec::new();
         scratch.collect_common_deductions(0, &node_lb, &node_ub, &mut common);
         let mut applied_lb = node_lb;

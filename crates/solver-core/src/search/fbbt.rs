@@ -94,14 +94,7 @@ impl FbbtWork {
                 }
             }
         }
-        let ok = self.run_queue(
-            reduced,
-            lp,
-            (lb, ub),
-            (store, watches),
-            (lp.num_rows * 2).max(64),
-            false,
-        );
+        let ok = self.run_queue(reduced, lp, (lb, ub), (store, watches), usize::MAX, false);
         self.finish_queue();
         ok
     }
@@ -138,12 +131,16 @@ impl FbbtWork {
         self.ext_watches
             .sync_from(store, ref_bounds.0, ref_bounds.1);
         let mut watches = std::mem::replace(&mut self.ext_watches, WatchState::new(0));
-        let ok = self.propagate_from_changes_readonly(
+        // Allow coefficient visits proportional to two bound vectors over
+        // structural and logical variables, independent of matrix density.
+        let terms = 2 * (model.1.num_cols + model.1.num_rows);
+        let ok = self.propagate_dirty(
             model.0,
             model.1,
             (lb, ub),
             changes,
             (store, &mut watches),
+            terms,
         );
         self.ext_watches = watches;
         ok
@@ -159,20 +156,25 @@ impl FbbtWork {
         changes: &[BoundChange],
         pool: (&ConflictStore, &mut WatchState),
     ) -> bool {
+        self.propagate_dirty(reduced, lp, bounds, changes, pool, usize::MAX)
+    }
+
+    fn propagate_dirty(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        bounds: (&mut [f64], &mut [f64]),
+        changes: &[BoundChange],
+        pool: (&ConflictStore, &mut WatchState),
+        terms: usize,
+    ) -> bool {
         if changes.is_empty() {
             return true;
         }
         let (lb, ub) = bounds;
         let (store, watches) = pool;
         self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
-        let ok = self.run_queue(
-            reduced,
-            lp,
-            (lb, ub),
-            (store, watches),
-            (lp.num_rows * 2).max(64),
-            false,
-        );
+        let ok = self.run_queue(reduced, lp, (lb, ub), (store, watches), terms, false);
         self.finish_queue();
         ok
     }
@@ -193,14 +195,7 @@ impl FbbtWork {
         }
         let (store, watches) = conflicts.split_mut();
         self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
-        let ok = self.run_queue(
-            reduced,
-            lp,
-            (lb, ub),
-            (store, watches),
-            (lp.num_rows * 2).max(64),
-            true,
-        );
+        let ok = self.run_queue(reduced, lp, (lb, ub), (store, watches), usize::MAX, true);
         self.finish_queue();
         ok
     }
@@ -259,14 +254,7 @@ impl FbbtWork {
             }
             self.enqueue_col_rows(lp, c, None);
         }
-        let ok = self.run_queue(
-            reduced,
-            lp,
-            (lb, ub),
-            (store, watches),
-            (lp.num_rows * 2).max(64),
-            false,
-        );
+        let ok = self.run_queue(reduced, lp, (lb, ub), (store, watches), usize::MAX, false);
         self.finish_queue();
         ok
     }
@@ -479,13 +467,14 @@ impl FbbtWork {
         lp: &LpProblem,
         bounds: (&mut [f64], &mut [f64]),
         pool: (&ConflictStore, &mut WatchState),
-        max_pops: usize,
+        mut terms_left: usize,
         record_trail: bool,
     ) -> bool {
         let (lb, ub) = bounds;
         let (store, watches) = pool;
         let has_gen = store.has_gen_clauses();
         let mut pops = 0usize;
+        let max_pops = (lp.num_rows * 2).max(64);
         loop {
             if !self.drain_conflict_units(reduced, lp, (lb, ub), (store, watches), record_trail) {
                 return false;
@@ -498,6 +487,13 @@ impl FbbtWork {
             if pops > max_pops {
                 break;
             }
+            // End on a row boundary. Incomplete propagation leaves sound bounds
+            // for the LP and never constitutes an infeasibility certificate.
+            let terms = lp.row_starts[i + 1] - lp.row_starts[i];
+            let Some(left) = terms_left.checked_sub(terms) else {
+                break;
+            };
+            terms_left = left;
             if !self.propagate_row(reduced, lp, i, (lb, ub), has_gen, record_trail) {
                 return false;
             }
