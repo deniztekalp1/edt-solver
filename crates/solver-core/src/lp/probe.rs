@@ -4,12 +4,11 @@
 //! strong-branching probes roll back `U` + Forrest-Tomlin etas in place without
 //! recomputing LU factorizations or allocating primal/dual/basis vectors.
 
-use crate::budget::{Budget, Timer};
+use crate::budget::Timer;
 use crate::lp::dual_simplex::{
     MAX_REFACTOR_FREQ, PhaseResult, RefactorCause, has_infeasible_bounds_slices, to_orig_obj_sense,
 };
 use crate::lp::lu::{BasisFactor, SparseVec};
-use crate::lp::model::scale_bound;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpStatus, VarStatus, compute_safe_dual_bound};
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
@@ -223,7 +222,7 @@ impl DualSimplexSolver {
             return self.probe_zero_row(col_lb, col_ub);
         }
 
-        self.prepare_probe_bounds_and_config(col_lb, col_ub, config);
+        self.prepare_solve(col_lb, col_ub, None, config);
         if !self.load_probe_basis(snapshot, parent_basis) {
             self.factor_valid = false;
             return self.build_probe_outcome(LpStatus::TimeLimit);
@@ -279,41 +278,6 @@ impl DualSimplexSolver {
             PhaseResult::NumericalError => LpStatus::NumericalError,
         };
         self.build_probe_outcome(status)
-    }
-
-    fn prepare_probe_bounds_and_config(
-        &mut self,
-        col_lb: &[f64],
-        col_ub: &[f64],
-        config: &LpConfig,
-    ) {
-        let n = self.model.num_cols();
-        self.budget = if config.time_limit_s.is_finite() {
-            Budget::wall_clock(config.time_limit_s)
-        } else {
-            Budget::unbounded()
-        };
-        self.iters = 0;
-        self.last_farkas_ray = None;
-        self.config = config.clone();
-        let rng = config.seed ^ 0x9E37_79B9_7F4A_7C15;
-        self.rng_state = if rng == 0 { 1 } else { rng };
-
-        self.cur_col_lb.copy_from_slice(col_lb);
-        self.cur_col_ub.copy_from_slice(col_ub);
-        let col_scale = self.model.col_scale();
-        for j in 0..n {
-            let inv_cs = 1.0 / col_scale[j];
-            self.lb[j] = scale_bound(col_lb[j], inv_cs);
-            self.ub[j] = scale_bound(col_ub[j], inv_cs);
-        }
-
-        if self.cost_dirty {
-            self.cost.copy_from_slice(self.model.base_cost());
-            self.max_abs_cost = self.model.base_max_abs_cost();
-            self.cost_dirty = false;
-            self.factor_valid = false;
-        }
     }
 
     /// Loads parent basis from `snapshot` (zero refactor) or warm-starts from `parent_basis`.
