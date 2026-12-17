@@ -1631,6 +1631,61 @@ class TestGateFunnelAndStratification(unittest.TestCase):
         self.assertIn("`- cmir`", out)
         self.assertIn("`- gmi`", out)
 
+    def test_stage2_interleaved_baseline_bin_alternates_order(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_interleaved_") as td:
+            root = Path(td)
+            base_bin = root / "solver_base"
+            cand_bin = root / "solver_cand"
+            base_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            cand_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            order_path = root / "order.json"
+            order_names = [f"inst{i}" for i in range(4)]
+            order_path.write_text(json.dumps({"order_240": order_names}), encoding="utf-8")
+            out_cand = root / "cand.csv"
+            out_base = root / "base.csv"
+
+            call_order: list[tuple[str, str]] = []
+
+            def fake_eval(mps: Path, binary: Path, **kwargs):
+                inst = mps.stem
+                tag = "B" if binary == base_bin.resolve() else "C"
+                call_order.append((inst, tag))
+                pdi = 5.0 if tag == "B" else 3.0
+                gap = 10.0 if tag == "B" else 5.0
+                return self._mk(inst, status="TIME_LIMIT", primal=100.0, dual=90.0, gap_pct=gap, pdi=pdi, presolve_s=0.1)
+
+            fake_mps = {n: root / f"{n}.mps" for n in order_names}
+            buf = io.StringIO()
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value=fake_mps),
+                mock.patch.object(gate, "run_solver_eval", side_effect=fake_eval),
+                mock.patch.object(bench, "parse_solu", return_value={}),
+                redirect_stdout(buf),
+            ):
+                rc = gate.main([
+                    "stage2",
+                    "--batches", "4",
+                    "--jobs", "1",
+                    "--baseline-bin", str(base_bin),
+                    "--baseline-out", str(out_base),
+                    "--solver-bin", str(cand_bin),
+                    "--out", str(out_cand),
+                    "--order-json", str(order_path),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                call_order,
+                [
+                    ("inst0", "B"), ("inst0", "C"),
+                    ("inst1", "C"), ("inst1", "B"),
+                    ("inst2", "B"), ("inst2", "C"),
+                    ("inst3", "C"), ("inst3", "B"),
+                ],
+            )
+            self.assertTrue(out_base.exists())
+            self.assertTrue(out_cand.exists())
+            self.assertIn("ACCEPT", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

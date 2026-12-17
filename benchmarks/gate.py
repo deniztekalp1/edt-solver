@@ -1737,6 +1737,36 @@ def print_stage2_batch_table(batches: list[dict]) -> None:
         )
 
 
+def run_interleaved_pair(
+    pair_idx: int,
+    mps: Path,
+    base_bin: Path,
+    cand_bin: Path,
+    *,
+    time_limit: float,
+    seed: int,
+    solu_map: dict[str, tuple[str, float | None]],
+    disable: str | None = None,
+) -> tuple[bench.RunResult, bench.RunResult]:
+    """Runs baseline and candidate back-to-back in alternating order (B,C on even; C,B on odd)
+    to cancel monotonic thermal drift and transient host CPU contention."""
+    if pair_idx % 2 == 0:
+        b = run_solver_eval(
+            mps, base_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=None
+        )
+        c = run_solver_eval(
+            mps, cand_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=disable
+        )
+    else:
+        c = run_solver_eval(
+            mps, cand_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=disable
+        )
+        b = run_solver_eval(
+            mps, base_bin, time_limit=time_limit, seed=seed, solu_map=solu_map, disable=None
+        )
+    return b, c
+
+
 def run_stage2(args: argparse.Namespace) -> int:
     order_data = load_stratified_order(args.order_json)
     order = list(order_data["order_240"])
@@ -1748,15 +1778,24 @@ def run_stage2(args: argparse.Namespace) -> int:
         return 2
     batch_sizes = tuple(min(b, len(order)) for b in batch_sizes)
 
-    solver_bin = args.solver_bin
+    solver_bin = args.solver_bin.resolve()
     if not solver_bin.exists():
         print(f"error: solver binary not found at {solver_bin}", file=sys.stderr)
         return 2
 
-    if args.baseline_csv is None:
-        print("error: `gate.py stage2` requires --baseline-csv", file=sys.stderr)
+    baseline_bin: Path | None = (
+        args.baseline_bin.resolve() if getattr(args, "baseline_bin", None) is not None else None
+    )
+    if baseline_bin is not None:
+        if not baseline_bin.exists():
+            print(f"error: baseline binary not found at {baseline_bin}", file=sys.stderr)
+            return 2
+    elif args.baseline_csv is None:
+        print(
+            "error: `gate.py stage2` requires --baseline-csv or --baseline-bin",
+            file=sys.stderr,
+        )
         return 2
-    base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = (
@@ -1764,6 +1803,26 @@ def run_stage2(args: argparse.Namespace) -> int:
         if args.out is not None
         else bench.BENCH_DIR / "results" / "latest" / f"stage2_{ts}.csv"
     )
+    base_out: Path | None = None
+    base_results: list[bench.RunResult] = []
+    base_map: dict[str, bench.RunResult] = {}
+    if baseline_bin is not None:
+        base_out = (
+            args.baseline_out
+            if getattr(args, "baseline_out", None) is not None
+            else out_path.with_name(f"{out_path.stem}_base{out_path.suffix}")
+        )
+        if base_out.exists() and base_out.stat().st_size > 0:
+            loaded_b, _ = bench.load_resume_csv(base_out)
+            for r in loaded_b:
+                if r.solver == "solver":
+                    base_results.append(r)
+                    base_map[r.instance] = r
+            print(
+                f"[Stage 2] Resuming baseline from {base_out} ({len(base_map)} completed instances)"
+            )
+    else:
+        base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
 
     all_results: list[bench.RunResult] = []
     cand_map: dict[str, bench.RunResult] = {}
@@ -1777,9 +1836,10 @@ def run_stage2(args: argparse.Namespace) -> int:
 
     solu_map = bench.parse_solu(bench.SOLU_FILE)
     sc_status = "ON" if _resolve_solchecker_bin() is not None else "OFF"
+    mode_str = f"interleaved base={baseline_bin}" if baseline_bin is not None else f"base_csv={args.baseline_csv}"
     print(
         f"[Stage 2] batches={list(batch_sizes)} | tl={args.time_limit}s | jobs={args.jobs} | "
-        f"seed={args.seed} | solchecker={sc_status} | bin={solver_bin} | disable={args.disable or 'none'}"
+        f"seed={args.seed} | solchecker={sc_status} | bin={solver_bin} | {mode_str} | disable={args.disable or 'none'}"
     )
 
     batch_reports: list[dict] = []
@@ -1788,7 +1848,10 @@ def run_stage2(args: argparse.Namespace) -> int:
 
     for idx, bsize in enumerate(batch_sizes):
         target_names = order[:bsize]
-        pending = [n for n in target_names if n not in cand_map]
+        if baseline_bin is not None:
+            pending = [n for n in target_names if n not in cand_map or n not in base_map]
+        else:
+            pending = [n for n in target_names if n not in cand_map]
         if pending:
             mps_map = resolve_mps_paths(pending, jobs=max(2, args.jobs))
             mps_list = [mps_map[n] for n in pending if n in mps_map]
@@ -1796,23 +1859,47 @@ def run_stage2(args: argparse.Namespace) -> int:
                 f"  Running Batch {idx + 1} (prefix={bsize}, executing {len(mps_list)} new instances) ..."
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                futs = [
-                    pool.submit(
-                        run_solver_eval,
-                        mps,
-                        solver_bin,
-                        time_limit=args.time_limit,
-                        seed=args.seed,
-                        solu_map=solu_map,
-                        disable=args.disable,
-                    )
-                    for mps in mps_list
-                ]
-                for fut in concurrent.futures.as_completed(futs):
-                    r = fut.result()
-                    cand_map[r.instance] = r
-                    all_results.append(r)
-                    bench.write_results_csv_atomic(out_path, all_results)
+                if baseline_bin is not None and base_out is not None:
+                    futs = [
+                        pool.submit(
+                            run_interleaved_pair,
+                            p_idx,
+                            mps,
+                            baseline_bin,
+                            solver_bin,
+                            time_limit=args.time_limit,
+                            seed=args.seed,
+                            solu_map=solu_map,
+                            disable=args.disable,
+                        )
+                        for p_idx, mps in enumerate(mps_list)
+                    ]
+                    for fut in concurrent.futures.as_completed(futs):
+                        rb, rc = fut.result()
+                        base_map[rb.instance] = rb
+                        cand_map[rc.instance] = rc
+                        base_results.append(rb)
+                        all_results.append(rc)
+                        bench.write_results_csv_atomic(base_out, base_results)
+                        bench.write_results_csv_atomic(out_path, all_results)
+                else:
+                    futs = [
+                        pool.submit(
+                            run_solver_eval,
+                            mps,
+                            solver_bin,
+                            time_limit=args.time_limit,
+                            seed=args.seed,
+                            solu_map=solu_map,
+                            disable=args.disable,
+                        )
+                        for mps in mps_list
+                    ]
+                    for fut in concurrent.futures.as_completed(futs):
+                        r = fut.result()
+                        cand_map[r.instance] = r
+                        all_results.append(r)
+                        bench.write_results_csv_atomic(out_path, all_results)
 
         is_final = idx == len(batch_sizes) - 1
         allow_accept = (idx >= 1) or (len(batch_sizes) == 1)
@@ -2188,6 +2275,13 @@ def main(argv: list[str] | None = None) -> int:
     p_s2.add_argument("--time-limit", type=float, default=10.0)
     p_s2.add_argument("--bootstrap-samples", type=int, default=2000)
     p_s2.add_argument("--bootstrap-seed", type=int, default=2026)
+    p_s2.add_argument(
+        "--baseline-bin",
+        type=Path,
+        default=None,
+        help="Optional baseline binary for back-to-back alternating (B,C / C,B) interleaved A/B mode.",
+    )
+    p_s2.add_argument("--baseline-out", type=Path, default=None)
     _add_common_runner_args(p_s2, default_bin=RELEASE_BIN, default_jobs=2)
 
     p_anc = sub.add_parser(
