@@ -14,6 +14,8 @@ mod flow_cover;
 mod gmi;
 mod implied_bound;
 mod manage;
+mod mcf;
+mod mcf_graph;
 mod parallel_sep;
 mod pool;
 mod zero_half;
@@ -26,6 +28,7 @@ use crate::cuts::manage::{
     extended_max_rounds, max_primal_diff, prepare_round_capacity, purge_aged_cuts,
     revert_appended_rows, update_cut_ages,
 };
+use crate::cuts::mcf_graph::McfGraph;
 use crate::cuts::parallel_sep::separate_cut_pool_dispatch;
 use crate::cuts::pool::{
     compute_cut_score, detect_integer_slack_rows, detect_vubs, eval_min_obj,
@@ -115,6 +118,7 @@ struct RootCutPrecomp {
     vubs: Vec<Option<VubInfo>>,
     clique_graph: CliqueGraph,
     implied_bounds: ImpliedBoundTable,
+    mcf_graph: McfGraph,
     cos_work: Vec<f64>,
 }
 
@@ -152,14 +156,21 @@ impl RootCutPrecomp {
         } else {
             ImpliedBoundTable::default()
         };
+        let vubs = detect_vubs(reduced, lp);
+        let mcf_graph = if toggles.is_enabled(Component::McfCuts) {
+            McfGraph::build(lp, &is_int, &vubs, orig_num_rows)
+        } else {
+            McfGraph::default()
+        };
         Some(Self {
             orig_num_rows,
             max_cut_nnz: (lp.num_cols / 3).clamp(60, 180),
             obj_norm,
             row_is_int_slack: detect_integer_slack_rows(lp, &is_int),
-            vubs: detect_vubs(reduced, lp),
+            vubs,
             clique_graph,
             implied_bounds,
+            mcf_graph,
             is_int,
             is_bin,
             cos_work: vec![0.0_f64; lp.num_cols],

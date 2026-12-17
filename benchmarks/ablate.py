@@ -52,6 +52,7 @@ ALL_CUTS = [
     "flow_cover",
     "knapsack_cover",
     "zero_half",
+    "mcf_cuts",
     "gmi",
     "clique_cuts",
     "implied_bound_cuts",

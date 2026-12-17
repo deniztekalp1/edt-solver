@@ -6,6 +6,8 @@ use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
 use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
 use crate::cuts::manage::clique_cap_reached;
+use crate::cuts::mcf::separate_mcf_cuts;
+use crate::cuts::mcf_graph::McfGraph;
 use crate::cuts::pool::CutContext;
 use crate::cuts::zero_half::separate_zero_half_cuts;
 use crate::cuts::{Cut, CutEnv, RootCutPrecomp, verify_cuts_paranoia};
@@ -15,7 +17,7 @@ use crate::toggles::Component;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const NUM_FAMILIES: usize = 7;
+const NUM_FAMILIES: usize = 8;
 
 #[derive(Clone, Copy)]
 enum SepFamily {
@@ -25,7 +27,8 @@ enum SepFamily {
     Clique = 3,
     ImpliedBound = 4,
     ZeroHalf = 5,
-    Gmi = 6,
+    Mcf = 6,
+    Gmi = 7,
 }
 
 impl SepFamily {
@@ -41,6 +44,7 @@ impl SepFamily {
             Self::Clique => "clique",
             Self::ImpliedBound => "implied_bound",
             Self::ZeroHalf => Component::ZeroHalf.as_str(),
+            Self::Mcf => Component::McfCuts.as_str(),
             Self::Gmi => Component::Gmi.as_str(),
         }
     }
@@ -53,6 +57,7 @@ impl SepFamily {
             Self::Clique => "root_cut_clique",
             Self::ImpliedBound => "root_cut_implied_bound",
             Self::ZeroHalf => "root_cut_zero_half",
+            Self::Mcf => "root_cut_mcf",
             Self::Gmi => "root_cut_gmi",
         }
     }
@@ -71,6 +76,7 @@ struct SepInputs<'a> {
     ctx: &'a CutContext<'a>,
     clique_graph: &'a CliqueGraph,
     implied_bounds: &'a ImpliedBoundTable,
+    mcf_graph: &'a McfGraph,
     basis: &'a Basis,
 }
 
@@ -93,6 +99,7 @@ fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
                 separate_implied_bound_cuts(inputs.ctx, inputs.implied_bounds, &mut cuts);
             }
             SepFamily::ZeroHalf => separate_zero_half_cuts(inputs.ctx, &mut cuts),
+            SepFamily::Mcf => separate_mcf_cuts(inputs.ctx, inputs.mcf_graph, &mut cuts),
             SepFamily::Gmi => separate_gmi_cuts(inputs.ctx, inputs.basis, &mut cuts),
         }
     }
@@ -153,6 +160,10 @@ fn run_serial_cut_pool(
             toggles.is_enabled(Component::ImpliedBoundCuts),
         ),
         (SepFamily::ZeroHalf, toggles.is_enabled(Component::ZeroHalf)),
+        (
+            SepFamily::Mcf,
+            toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty(),
+        ),
     ];
     let mut pool = Vec::new();
     for (fam, enabled) in non_gmi {
@@ -184,6 +195,10 @@ fn build_parallel_schedule(
             SepFamily::Gmi,
             toggles.is_enabled(Component::Gmi)
                 && round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85,
+        ),
+        (
+            SepFamily::Mcf,
+            toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty(),
         ),
         (SepFamily::ZeroHalf, toggles.is_enabled(Component::ZeroHalf)),
         (
@@ -233,6 +248,7 @@ pub(super) fn separate_cut_pool_dispatch(
         ctx: &ctx,
         clique_graph: &pre.clique_graph,
         implied_bounds: &pre.implied_bounds,
+        mcf_graph: &pre.mcf_graph,
         basis,
     };
     let threads = env.cut_cfg.threads.max(1);
@@ -484,6 +500,117 @@ mod tests {
                 lp1.row_rhs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 lp_t.row_rhs.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             );
+        }
+    }
+
+    fn make_mcf_cut_mip() -> MipProblem {
+        let eq_row = |name: &str, cols: &[u32], vals: &[f64], rhs: f64| ConstraintRow {
+            name: name.into(),
+            sense: RowSense::Eq,
+            lhs: rhs,
+            rhs,
+            cols: cols.iter().copied().map(ColIdx).collect(),
+            vals: vals.to_vec(),
+        };
+        let cont = |name: &str| Variable {
+            name: name.into(),
+            var_type: VarType::Continuous,
+            lb: 0.0,
+            ub: 5.0,
+            obj: 0.0,
+        };
+        let bin = |name: &str, obj: f64| Variable {
+            name: name.into(),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+        let vars = vec![
+            cont("f1a"),
+            cont("f1b"),
+            cont("f2a"),
+            cont("f2b"),
+            bin("ya", 10.0),
+            bin("yb", 15.0),
+        ];
+        let rows = vec![
+            eq_row("c1_s", &[0, 1], &[1.0, 1.0], 3.0),
+            eq_row("c1_t", &[0, 1], &[-1.0, -1.0], -3.0),
+            eq_row("c2_s", &[2, 3], &[1.0, 1.0], 4.0),
+            eq_row("c2_t", &[2, 3], &[-1.0, -1.0], -4.0),
+            le_row("cap_a", &[0, 2, 4], &[1.0, 1.0, -5.0], 0.0),
+            le_row("cap_b", &[1, 3, 5], &[1.0, 1.0, -5.0], 0.0),
+        ];
+        MipProblem::new(
+            "par_sep_mcf".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn parallel_root_cut_separation_includes_mcf_bit_identically() {
+        let prob = make_mcf_cut_mip();
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let base_lp = LpProblem::from_mip(&prob, None, None);
+        let root_sol = solve_lp(&base_lp, &crate::lp::LpConfig::default());
+        assert_eq!(root_sol.status, crate::lp::LpStatus::Optimal);
+
+        let run_pool = |threads: usize| {
+            let cut_cfg = CutConfig {
+                threads,
+                budget: Budget::deterministic(None, None),
+                ..CutConfig::default()
+            };
+            let env = CutEnv {
+                reduced: &prob,
+                map: &map,
+                debug_sol: None,
+                cut_cfg: &cut_cfg,
+            };
+            let pre = RootCutPrecomp::build(&prob, &base_lp, base_lp.num_rows, &cut_cfg.toggles);
+            assert!(pre.is_some());
+            let Some(pre) = pre else {
+                return (Vec::new(), 0);
+            };
+            assert!(
+                !pre.mcf_graph.is_empty(),
+                "expected MCF graph on multi-commodity instance"
+            );
+            let mut tel = SubsystemTelemetry::default();
+            let session = WorkSession::new(None);
+            let cuts = separate_cut_pool_dispatch(
+                &env,
+                &pre,
+                &base_lp,
+                &root_sol.basis,
+                &root_sol.primal,
+                &cut_cfg.budget,
+                &mut tel,
+            );
+            (cuts, session.elapsed())
+        };
+
+        let (cuts1, work1) = run_pool(1);
+        assert!(
+            cuts1
+                .iter()
+                .any(|c| c.family == Component::McfCuts.as_str()),
+            "expected MCF cuts in pool"
+        );
+        for threads in [2usize, 4usize] {
+            let (cuts_t, work_t) = run_pool(threads);
+            assert_cuts_bit_identical(&cuts1, &cuts_t, &format!("mcf_pool_t{threads}"));
+            assert_eq!(work1, work_t, "mcf work mismatch on threads={threads}");
         }
     }
 }
