@@ -11,6 +11,7 @@
 //! - Full basis warm-starting for child B&B nodes and cutting-plane rounds.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
 use crate::lp::lu::{BasisFactor, SparseVec};
@@ -352,6 +353,14 @@ impl DualSimplexSolver {
         Self::from_shared_model(Arc::clone(&self.model))
     }
 
+    #[inline]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.config
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// Drains and returns accumulated LP telemetry since construction or the previous drain.
     pub fn take_telemetry(&mut self) -> LpTelemetry {
         std::mem::take(&mut self.accum_telemetry.0)
@@ -538,7 +547,7 @@ impl DualSimplexSolver {
             }
             self.refactorize_and_recompute(true, RefactorCause::BasisChange);
             self.align_nonbasic_statuses();
-            if self.budget.is_time_exceeded() {
+            if self.budget.is_time_exceeded() || self.is_cancelled() {
                 self.factor_valid = false;
                 return self.build_solution(LpStatus::TimeLimit, obj_override);
             }
@@ -711,7 +720,8 @@ impl DualSimplexSolver {
                 }
                 return PhaseResult::IterationLimit;
             }
-            if (self.iters.is_multiple_of(128) && self.budget.is_time_exceeded())
+            if (self.iters.is_multiple_of(128)
+                && (self.budget.is_time_exceeded() || self.is_cancelled()))
                 || crate::work::stop_reached()
             {
                 if let Some(orig_c) = saved_cost {
@@ -1700,7 +1710,8 @@ impl DualSimplexSolver {
             if self.iters >= self.config.max_iters || primal_iters >= max_primal_iters {
                 return PhaseResult::NumericalError;
             }
-            if (primal_iters.is_multiple_of(128) && self.budget.is_time_exceeded())
+            if (primal_iters.is_multiple_of(128)
+                && (self.budget.is_time_exceeded() || self.is_cancelled()))
                 || crate::work::stop_reached()
             {
                 return PhaseResult::TimeLimit;

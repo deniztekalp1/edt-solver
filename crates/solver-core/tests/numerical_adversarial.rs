@@ -102,6 +102,7 @@ fn search_cfg(threads: usize, sb: bool, heur: bool) -> SearchConfig {
         max_nodes: None,
         allow_submip: false,
         toggles: SolverToggles::default(),
+        lp_method: solver_core::lp::LpMethod::Auto,
     }
 }
 

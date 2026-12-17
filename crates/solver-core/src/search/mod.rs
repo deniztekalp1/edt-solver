@@ -33,6 +33,7 @@ mod restart;
 mod root;
 mod root_heuristics;
 mod root_local_mip;
+mod root_lp;
 mod root_rc;
 mod submip;
 mod symmetry;
@@ -681,6 +682,7 @@ mod tests {
                 max_nodes: None,
                 allow_submip: false,
                 toggles: SolverToggles::default(),
+                lp_method: crate::lp::LpMethod::Auto,
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -777,6 +779,7 @@ mod tests {
                     max_nodes: None,
                     allow_submip: false,
                     toggles: SolverToggles::default(),
+                    lp_method: crate::lp::LpMethod::Auto,
                 };
                 let sp = SearchProblem {
                     orig: &prob,
@@ -821,6 +824,7 @@ mod tests {
                 max_nodes: None,
                 allow_submip: true,
                 toggles: SolverToggles::default(),
+                lp_method: crate::lp::LpMethod::Auto,
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -911,6 +915,7 @@ mod tests {
             max_nodes: None,
             allow_submip: false,
             toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
         };
         let sp = SearchProblem {
             orig: &prob,

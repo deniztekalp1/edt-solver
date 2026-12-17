@@ -1,5 +1,11 @@
 //! Sparse Revised Dual Simplex LP engine with Ruiz equilibration and basis warm-starting.
 
+pub mod barrier;
+mod barrier_std;
+mod barrier_step;
+pub mod cholesky;
+mod cholesky_sym;
+pub mod crossover;
 pub mod dual_simplex;
 pub mod lu;
 pub(crate) mod lu_adaptive;
@@ -9,6 +15,7 @@ mod pricing;
 pub mod probe;
 mod safe_dual;
 
+pub use crossover::solve_lp_barrier_with_crossover;
 pub use dual_simplex::DualSimplexSolver;
 pub use model::ScaledLpModel;
 pub use probe::{LpProbeOutcome, ProbeParentSnapshot};
@@ -17,9 +24,21 @@ pub(crate) use safe_dual::{
     try_shifted_safe_dual,
 };
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use crate::problem::{MipProblem, ObjSense, RowSense};
 use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
+
+/// Root LP algorithm selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LpMethod {
+    #[default]
+    Auto,
+    DualSimplex,
+    Barrier,
+}
 
 /// Status of a variable (structural or logical) in a simplex basis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +155,8 @@ pub struct LpConfig {
     pub use_scaling: bool,
     /// Optional dual objective cutoff (in minimization canonical form) for early pruning.
     pub dual_obj_cutoff: Option<f64>,
+    /// Optional cooperative cancellation flag for concurrent root LP races.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl Default for LpConfig {
@@ -148,6 +169,7 @@ impl Default for LpConfig {
             dual_tol: 1e-7,
             use_scaling: true,
             dual_obj_cutoff: None,
+            cancel_flag: None,
         }
     }
 }

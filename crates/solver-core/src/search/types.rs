@@ -2,7 +2,7 @@
 
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpProblem};
+use crate::lp::{Basis, LpMethod, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
@@ -41,6 +41,8 @@ pub struct SearchConfig {
     pub allow_submip: bool,
     /// Per-component ablation toggles.
     pub toggles: SolverToggles,
+    /// Root LP algorithm selection policy.
+    pub lp_method: LpMethod,
 }
 
 /// Output produced by the B&B engine (in original problem space).
