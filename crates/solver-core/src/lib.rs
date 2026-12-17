@@ -9,6 +9,7 @@ pub mod paranoia;
 pub mod presolve;
 pub mod problem;
 pub mod reformulate;
+pub mod replay_trace;
 pub mod row_activity;
 pub mod search;
 pub mod solve;
@@ -21,6 +22,7 @@ pub use budget::{Budget, Timer};
 pub use index::{ColIdx, NodeId, RowIdx};
 pub use paranoia::DebugSolution;
 pub use problem::{MipProblem, ObjSense, ProblemStats, RowSense, VarType};
+pub use replay_trace::{ReplayTrace, ReplayTraceConfig};
 pub use solve::{Solution, SolveConfig, SolveOutput, solve_mip};
 pub use stats::{
     CutFamilyStats, HeuristicStats, PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry,

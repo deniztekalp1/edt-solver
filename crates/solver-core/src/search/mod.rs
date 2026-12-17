@@ -29,6 +29,7 @@ mod node;
 mod parallel;
 mod parallel_pool;
 pub mod polish;
+mod replay;
 mod restart;
 mod root;
 mod root_heuristics;
@@ -52,6 +53,7 @@ use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
+use crate::replay_trace::{ReplayHeader, ReplayRecorder};
 use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{
     ConflictModel, ConflictPool, ConflictWorkspace, FarkasLearnResult, WatchState,
@@ -63,6 +65,7 @@ use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
+use crate::search::replay::init_replay_state;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
 };
@@ -148,13 +151,22 @@ struct TreeState {
     last_log_nodes: u64,
     next_par_rins_nodes: u64,
     heur: InTreeHeurState,
+    replay: Option<ReplayRecorder>,
+    replay_base_lb: Vec<f64>,
+    replay_base_ub: Vec<f64>,
 }
 
 impl TreeState {
-    fn from_root(ready: RootReady, num_workers: usize) -> (Self, Vec<f64>, Arc<Basis>, f64) {
+    fn from_root(
+        ready: RootReady,
+        num_workers: usize,
+        replay_header: Option<ReplayHeader>,
+    ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
         let root_lb = ready.lp.col_lb.clone();
         let root_ub = ready.lp.col_ub.clone();
+        let (replay, replay_base_lb, replay_base_ub) =
+            init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let mut conflicts = ConflictPool::new(n);
         for &(c0, v0, c1, v1) in &ready.init_conflicts {
             if c0 < n && c1 < n && c0 != c1 {
@@ -225,6 +237,9 @@ impl TreeState {
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
             heur: init_heur,
+            replay,
+            replay_base_lb,
+            replay_base_ub,
         };
         (state, root_primal, root_basis, root_obj)
     }
@@ -440,8 +455,9 @@ impl TreeState {
             .merge(&self.lp_solver.take_telemetry());
         self.lp.col_lb = std::mem::take(&mut self.root_lb);
         self.lp.col_ub = std::mem::take(&mut self.root_ub);
+        let replay_trace = self.replay.take().map(ReplayRecorder::finish);
 
-        if !self.incomplete
+        let mut out = if !self.incomplete
             && !self.worker_failed
             && self.active_plunge.is_none()
             && self.carried_plunge_count() == 0
@@ -487,7 +503,9 @@ impl TreeState {
                 self.nodes_processed,
                 self.trace,
             )
-        }
+        };
+        out.replay_trace = replay_trace;
+        out
     }
 }
 
@@ -501,6 +519,20 @@ pub fn run_branch_and_bound(
     trace: Vec<TraceEvent>,
     cut_hook: Option<CutHook<'_>>,
 ) -> SearchOutput {
+    run_branch_and_bound_with_replay(prob, config, debug_sol, budget, trace, cut_hook, None)
+}
+
+/// Runs exact Branch-and-Bound with optional opt-in counterfactual replay trace recording.
+#[must_use]
+pub fn run_branch_and_bound_with_replay(
+    prob: &SearchProblem<'_>,
+    config: &SearchConfig,
+    debug_sol: Option<&DebugSolution>,
+    budget: Budget,
+    trace: Vec<TraceEvent>,
+    cut_hook: Option<CutHook<'_>>,
+    replay_header: Option<ReplayHeader>,
+) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
     let root_env = RootEnv {
         orig_problem: prob.orig,
@@ -510,7 +542,10 @@ pub fn run_branch_and_bound(
         obj_is_integral,
     };
     let mut ready = match solve_root_with_restarts(&root_env, *prob, trace, cut_hook) {
-        RootOutcome::Finished(out) => return *out,
+        RootOutcome::Finished(mut out) => {
+            out.replay_trace = replay_header.map(|h| ReplayRecorder::new(h).finish());
+            return *out;
+        }
         RootOutcome::Ready(r) => *r,
     };
     let ready_dbg = ready.debug_sol.take();
@@ -527,27 +562,12 @@ pub fn run_branch_and_bound(
         },
         num_workers: config.threads.max(1),
     };
-    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(ready, env.num_workers);
+    let (mut st, root_primal, root_basis, root_obj) =
+        TreeState::from_root(ready, env.num_workers, replay_header);
 
     let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
     if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
-        st.metrics
-            .telemetry
-            .lp
-            .merge(&st.lp_solver.take_telemetry());
-        let (status, db) = if let Some(p) = st.inc.orig_obj {
-            (SolveStatus::Optimal, Some(p))
-        } else {
-            (SolveStatus::Infeasible, None)
-        };
-        return st.metrics.finish(
-            status,
-            st.inc.orig_obj,
-            db,
-            st.inc.orig_sol,
-            st.nodes_processed,
-            st.trace,
-        );
+        return st.finish();
     }
 
     loop {
@@ -938,13 +958,14 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, 1);
+        let (st, _, _, _) = TreeState::from_root(*ready, 1, None);
         Some((prob, st))
     }
 
     fn dummy_unresolved_node(id: u64, dual_bound: f64) -> SearchNode {
         SearchNode {
             id: NodeId(id),
+            parent_id: None,
             depth: 1,
             dual_bound,
             bound_changes: Vec::new(),

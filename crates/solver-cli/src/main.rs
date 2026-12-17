@@ -14,7 +14,8 @@ use solver_core::lp::{
 };
 use solver_core::paranoia::DebugSolution;
 use solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
-use solver_core::solve::{SolveConfig, solve_mip};
+use solver_core::replay_trace::{DEFAULT_REPLAY_TRACE_MAX_BYTES, ReplayTraceConfig};
+use solver_core::solve::{SolveConfig, SolveOutput, solve_mip};
 use solver_core::stats::SolveStatus;
 use solver_core::toggles::SolverToggles;
 use solver_mps::read_mps_file;
@@ -70,6 +71,12 @@ struct SolveArgs {
     /// Write structured JSONL trace events for debugging.
     #[arg(long)]
     trace_jsonl: Option<PathBuf>,
+    /// Write opt-in versioned, byte-bounded counterfactual replay trace JSONL.
+    #[arg(long)]
+    replay_trace: Option<PathBuf>,
+    /// Explicit serialized byte budget for `--replay-trace`.
+    #[arg(long, default_value_t = DEFAULT_REPLAY_TRACE_MAX_BYTES)]
+    replay_trace_max_bytes: usize,
     /// Known reference `.sol` file checked live under `--features paranoia`.
     #[arg(long)]
     debug_solution: Option<PathBuf>,
@@ -257,48 +264,16 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         presolve_only: args.presolve_only,
         toggles,
         lp_method: args.lp_method.into(),
+        replay_trace: args.replay_trace.is_some().then_some(ReplayTraceConfig {
+            max_bytes: args.replay_trace_max_bytes,
+        }),
     };
 
     let mut output = solve_mip(&problem, &config);
     output.stats.phases.parse_s = parse_s;
     output.stats.wall_time_s += parse_s;
 
-    if let Some(ref sol) = output.solution {
-        let report = check_solution(
-            &problem,
-            &sol.values,
-            Some(sol.obj_value),
-            CheckTolerances::default(),
-        );
-        if !report.passed {
-            return Err(format!(
-                "internal solution check failed: {}",
-                report.failures.join("; ")
-            ));
-        }
-        if let Some(sol_path) = args.sol_out.as_deref() {
-            write_sol_file(sol_path, &problem, sol)
-                .map_err(|e| format!("failed to write .sol: {e}"))?;
-        }
-    }
-
-    if let Some(json_path) = args.json_out.as_deref() {
-        let file =
-            File::create(json_path).map_err(|e| format!("failed to create --json-out: {e}"))?;
-        serde_json::to_writer_pretty(BufWriter::new(file), &output.stats)
-            .map_err(|e| format!("failed to serialize stats JSON: {e}"))?;
-    }
-
-    if let Some(trace_path) = args.trace_jsonl.as_deref() {
-        let mut writer = BufWriter::new(
-            File::create(trace_path).map_err(|e| format!("failed to create --trace-jsonl: {e}"))?,
-        );
-        for ev in &output.trace {
-            let line = serde_json::to_string(ev)
-                .map_err(|e| format!("failed to serialize trace event: {e}"))?;
-            writeln!(writer, "{line}").map_err(|e| format!("failed to write trace event: {e}"))?;
-        }
-    }
+    write_solve_outputs(args, &problem, &output)?;
 
     if !args.quiet {
         println!(
@@ -323,6 +298,67 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         SolveStatus::Unknown => ExitCode::from(10),
     };
     Ok(code)
+}
+
+fn write_solve_outputs(
+    args: &SolveArgs,
+    problem: &solver_core::problem::MipProblem,
+    output: &SolveOutput,
+) -> Result<(), String> {
+    if let Some(ref sol) = output.solution {
+        let report = check_solution(
+            problem,
+            &sol.values,
+            Some(sol.obj_value),
+            CheckTolerances::default(),
+        );
+        if !report.passed {
+            return Err(format!(
+                "internal solution check failed: {}",
+                report.failures.join("; ")
+            ));
+        }
+        if let Some(sol_path) = args.sol_out.as_deref() {
+            write_sol_file(sol_path, problem, sol)
+                .map_err(|e| format!("failed to write .sol: {e}"))?;
+        }
+    }
+
+    if let Some(json_path) = args.json_out.as_deref() {
+        let file =
+            File::create(json_path).map_err(|e| format!("failed to create --json-out: {e}"))?;
+        serde_json::to_writer_pretty(BufWriter::new(file), &output.stats)
+            .map_err(|e| format!("failed to serialize stats JSON: {e}"))?;
+    }
+
+    if let Some(trace_path) = args.trace_jsonl.as_deref() {
+        let mut writer = BufWriter::new(
+            File::create(trace_path).map_err(|e| format!("failed to create --trace-jsonl: {e}"))?,
+        );
+        for ev in &output.trace {
+            let line = serde_json::to_string(ev)
+                .map_err(|e| format!("failed to serialize trace event: {e}"))?;
+            writeln!(writer, "{line}").map_err(|e| format!("failed to write trace event: {e}"))?;
+        }
+    }
+
+    if let Some(replay_path) = args.replay_trace.as_deref() {
+        let trace = output
+            .replay_trace
+            .as_ref()
+            .ok_or_else(|| "missing replay trace output".to_string())?;
+        let mut writer = BufWriter::new(
+            File::create(replay_path)
+                .map_err(|e| format!("failed to create --replay-trace: {e}"))?,
+        );
+        for rec in &trace.records {
+            let line = serde_json::to_string(rec)
+                .map_err(|e| format!("failed to serialize replay record: {e}"))?;
+            writeln!(writer, "{line}")
+                .map_err(|e| format!("failed to write replay record: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn run_inspect(mps: &Path, json: bool) -> Result<ExitCode, String> {
@@ -670,6 +706,35 @@ mod tests {
                 Command::Solve(args) => {
                     assert!(args.deterministic);
                     assert_eq!(args.work_limit, Some(12_345));
+                }
+                other => assert!(matches!(other, Command::Solve(_))),
+            }
+        }
+    }
+
+    #[test]
+    fn cli_parses_replay_trace_flags() {
+        use super::{Cli, Command};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "solver",
+            "solve",
+            "dummy.mps",
+            "--replay-trace",
+            "out.jsonl",
+            "--replay-trace-max-bytes",
+            "8192",
+        ]);
+        assert!(parsed.is_ok(), "failed to parse --replay-trace: {parsed:?}");
+        if let Ok(cli) = parsed {
+            match cli.command {
+                Command::Solve(args) => {
+                    assert_eq!(
+                        args.replay_trace.as_deref(),
+                        Some(std::path::Path::new("out.jsonl"))
+                    );
+                    assert_eq!(args.replay_trace_max_bytes, 8_192);
                 }
                 other => assert!(matches!(other, Command::Solve(_))),
             }

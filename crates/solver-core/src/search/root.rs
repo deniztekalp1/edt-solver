@@ -44,6 +44,32 @@ pub(super) struct RootReady {
     pub(super) metrics: SearchMetrics,
     pub(super) trace: Vec<TraceEvent>,
     pub(super) debug_sol: Option<DebugSolution>,
+    pub(super) root_rc_fixed_any: bool,
+}
+
+impl RootReady {
+    fn from_state(st: RootState, iter: RootIterData, fbbt: FbbtWork) -> Self {
+        Self {
+            reduced: st.reduced,
+            map: st.map,
+            init_conflicts: st.init_conflicts,
+            lp: iter.lp,
+            lp_solver: iter.lp_solver,
+            root_sol: iter.root_sol,
+            int_vars: iter.int_vars,
+            down_locks: iter.down_locks,
+            up_locks: iter.up_locks,
+            has_continuous: iter.has_continuous,
+            fbbt,
+            symmetry: iter.symmetry,
+            root_min_dual: st.root_min_dual,
+            inc: st.inc,
+            metrics: st.metrics,
+            trace: st.trace,
+            debug_sol: st.debug_sol,
+            root_rc_fixed_any: st.root_rc_fixed_any,
+        }
+    }
 }
 
 pub(super) enum RootOutcome {
@@ -69,6 +95,7 @@ pub(super) struct RootState {
     pub(super) trace: Vec<TraceEvent>,
     pub(super) root_min_dual: f64,
     pub(super) debug_sol: Option<DebugSolution>,
+    pub(super) root_rc_fixed_any: bool,
 }
 
 pub(super) struct RootIterData {
@@ -121,6 +148,7 @@ pub(super) fn solve_root_with_restarts(
         trace,
         root_min_dual: f64::NEG_INFINITY,
         debug_sol: env.debug_sol.cloned(),
+        root_rc_fixed_any: false,
     };
 
     let mut restart_idx = 0u32;
@@ -189,6 +217,7 @@ pub(super) fn solve_root_with_restarts(
             Ok(fixed) => fixed,
             Err(out) => return RootOutcome::Finished(out),
         };
+        st.root_rc_fixed_any |= total_rc_fixed > 0;
 
         match try_root_restart(env, &mut st, &iter.lp, total_rc_fixed, restart_idx) {
             RestartAction::Restart => {
@@ -197,25 +226,7 @@ pub(super) fn solve_root_with_restarts(
             RestartAction::Finished(out) => return RootOutcome::Finished(out),
             RestartAction::Proceed => {
                 paranoia_check_root_state(env, &st, &iter.lp, false, "root_handoff_to_bnb");
-                return RootOutcome::Ready(Box::new(RootReady {
-                    reduced: st.reduced,
-                    map: st.map,
-                    init_conflicts: st.init_conflicts,
-                    lp: iter.lp,
-                    lp_solver: iter.lp_solver,
-                    root_sol: iter.root_sol,
-                    int_vars: iter.int_vars,
-                    down_locks: iter.down_locks,
-                    up_locks: iter.up_locks,
-                    has_continuous: iter.has_continuous,
-                    fbbt,
-                    symmetry: iter.symmetry,
-                    root_min_dual: st.root_min_dual,
-                    inc: st.inc,
-                    metrics: st.metrics,
-                    trace: st.trace,
-                    debug_sol: st.debug_sol,
-                }));
+                return RootOutcome::Ready(Box::new(RootReady::from_state(st, iter, fbbt)));
             }
         }
     }

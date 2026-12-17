@@ -14,6 +14,7 @@ use crate::search::parallel_pool::{
     OptimalStepOutcome, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
     StepNodeMeta, VirtualSlotOutcome,
 };
+use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
@@ -46,6 +47,7 @@ pub(super) struct WorkerEvalEnv<'a> {
     pub(super) budget: Budget,
     pub(super) seed: u64,
     pub(super) lp_cfg: &'a LpConfig,
+    pub(super) capture_replay: bool,
 }
 
 /// Output of a node LP solve including retry/fallback metadata.
@@ -121,6 +123,7 @@ pub(super) struct BatchNodeOutcome {
     pub(super) recovered: bool,
     pub(super) extra_lp_tel: Option<LpTelemetry>,
     pub(super) result: WorkerNodeResult,
+    pub(super) replay: Option<Box<WorkerReplaySnap>>,
 }
 
 pub(super) struct OptimalNodeResult {
@@ -326,6 +329,7 @@ pub(super) fn eval_node_on_worker(
             recovered: false,
             extra_lp_tel: None,
             result: WorkerNodeResult::FbbtInfeasible,
+            replay: None,
         };
     }
 
@@ -339,6 +343,16 @@ pub(super) fn eval_node_on_worker(
     );
     let iters = lp_out.iters;
     let lp_sol = lp_out.sol;
+    let replay = env.capture_replay.then(|| {
+        Box::new(capture_worker_replay_snap(
+            &node,
+            env.lp_cfg,
+            &worker.node_lb,
+            &worker.node_ub,
+            &lp_sol,
+            iters,
+        ))
+    });
 
     let result = match lp_sol.status {
         LpStatus::Infeasible => WorkerNodeResult::LpInfeasible {
@@ -361,6 +375,7 @@ pub(super) fn eval_node_on_worker(
         recovered: lp_out.recovered,
         extra_lp_tel: lp_out.extra_tel,
         result,
+        replay,
     }
 }
 
@@ -420,6 +435,7 @@ pub(super) fn eval_virtual_slot(
                     node,
                     budget_throttled: true,
                 },
+                replay: None,
             });
             break;
         };
@@ -438,13 +454,17 @@ pub(super) fn eval_virtual_slot(
             budget: snap.budget,
             seed: static_data.seed,
             lp_cfg: &node_cfg,
+            capture_replay: snap.capture_replay,
         };
         let rem_work_cap = snap.slot_work_cap.map(|cap| cap.saturating_sub(slot_work));
         let mut step_work = 0u64;
-        let outcome = {
+        let mut outcome = {
             let _collect = crate::work::WorkCollect::with_limit(&mut step_work, rem_work_cap);
             eval_node_on_worker(node, worker, &mut input.watches, &eval_env)
         };
+        if let Some(ref mut r) = outcome.replay {
+            r.step_work = step_work;
+        }
         slot_work = slot_work.saturating_add(step_work);
         let (step, next_dive) = convert_node_outcome(outcome, throttled_cap, static_data, snap);
         slot_used_iters = slot_used_iters.saturating_add(step.iters);
@@ -476,8 +496,10 @@ fn convert_node_outcome(
     snap: &RoundSnapshot,
 ) -> (SlotStep, Option<SearchNode>) {
     let depth = outcome.node.depth;
+    let node_id = outcome.node.id;
     let recovered = outcome.recovered;
     let extra_lp_tel = outcome.extra_lp_tel;
+    let replay = outcome.replay;
     let (iters, kind, dive) = match outcome.result {
         WorkerNodeResult::FbbtInfeasible => (0, SlotStepKind::FbbtInfeasible(outcome.node), None),
         WorkerNodeResult::LpInfeasible {
@@ -508,7 +530,7 @@ fn convert_node_outcome(
         }
         WorkerNodeResult::Optimal(opt) => {
             let meta = StepNodeMeta::from_node(&outcome.node);
-            let (opt_out, dive) = classify_optimal_step(depth, *opt, static_data, snap);
+            let (opt_out, dive) = classify_optimal_step(node_id, depth, *opt, static_data, snap);
             (
                 opt_out.0,
                 SlotStepKind::Optimal {
@@ -527,12 +549,14 @@ fn convert_node_outcome(
             recovered,
             extra_lp_tel,
             kind,
+            replay,
         },
         dive,
     )
 }
 
 fn classify_optimal_step(
+    parent_id: NodeId,
     depth: u32,
     opt: OptimalNodeResult,
     static_data: &StaticTreeData,
@@ -583,6 +607,7 @@ fn classify_optimal_step(
     };
     let arc_basis = Arc::new(opt.basis);
     let branch_meta = BranchParentMeta {
+        parent_id,
         bvar,
         x_val: opt.primal[bvar],
         depth,

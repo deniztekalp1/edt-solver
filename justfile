@@ -26,6 +26,7 @@ test-paranoia:
 
 test-bench:
     python3 -m unittest benchmarks/test_bench.py
+    python3 -m unittest scripts/test_replay_counterfactual.py
 
 build-release:
     cargo build --release --bin solver

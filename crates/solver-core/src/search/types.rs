@@ -8,6 +8,7 @@ use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
 #[allow(unused_imports)]
 pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
+use crate::replay_trace::ReplayTrace;
 use crate::search::heuristics::verify_original_solution;
 use crate::search::{ABS_GAP_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
@@ -61,6 +62,7 @@ pub struct SearchOutput {
     pub search_s: f64,
     pub trace: Vec<TraceEvent>,
     pub telemetry: SubsystemTelemetry,
+    pub replay_trace: Option<ReplayTrace>,
 }
 
 /// Optional callback hook invoked after root LP to add valid cutting planes.
@@ -94,6 +96,7 @@ pub(super) enum BranchDir {
 #[derive(Debug, Clone)]
 pub(super) struct SearchNode {
     pub(super) id: NodeId,
+    pub(super) parent_id: Option<NodeId>,
     pub(super) depth: u32,
     /// Provably valid lower bound in minimization canonical form.
     pub(super) dual_bound: f64,
@@ -247,6 +250,7 @@ impl IncumbentTracker {
 }
 
 pub(super) struct BranchParentMeta<'a> {
+    pub(super) parent_id: NodeId,
     pub(super) bvar: usize,
     pub(super) x_val: f64,
     pub(super) depth: u32,
@@ -275,6 +279,7 @@ pub(super) fn make_branch_children(
     });
     let left = SearchNode {
         id: NodeId(*next_node_id),
+        parent_id: Some(meta.parent_id),
         depth: meta.depth + 1,
         dual_bound: meta.dual_bound,
         bound_changes: left_changes,
@@ -295,6 +300,7 @@ pub(super) fn make_branch_children(
     });
     let right = SearchNode {
         id: NodeId(*next_node_id),
+        parent_id: Some(meta.parent_id),
         depth: meta.depth + 1,
         dual_bound: meta.dual_bound,
         bound_changes: right_changes,
