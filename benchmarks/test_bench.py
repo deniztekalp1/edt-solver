@@ -2893,6 +2893,70 @@ class TestTier0FuzzCli(unittest.TestCase):
             self.assertEqual(len(p_def), 16)
             self.assertTrue(all(p.parent == root for p in p_def))
 
+    def test_fuzz_mps_coverage_and_no_up_after_fr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = bench.generate_tier0_random_milps(Path(td), count=16, seed=2026)
+            seen = {
+                "E_row": False,
+                "RANGES": False,
+                "MAX": False,
+                "MI": False,
+                "LO": False,
+                "FR": False,
+                "neg_bound": False,
+                "nameless_2tok": False,
+                "nameless_3tok": False,
+            }
+            for p in paths:
+                section = ""
+                fr_vars: set[str] = set()
+                for raw in p.read_text(encoding="utf-8").splitlines():
+                    stripped = raw.strip()
+                    if not stripped or raw.startswith("*"):
+                        continue
+                    if not raw[0].isspace():
+                        section = stripped.split()[0]
+                        if section == "RANGES":
+                            seen["RANGES"] = True
+                        continue
+                    toks = stripped.split()
+                    if section == "OBJSENSE" and toks[0] == "MAX":
+                        seen["MAX"] = True
+                    elif section == "ROWS" and toks[0] == "E":
+                        seen["E_row"] = True
+                    elif section == "BOUNDS":
+                        btype = toks[0]
+                        if btype == "MI":
+                            seen["MI"] = True
+                        elif btype == "LO":
+                            seen["LO"] = True
+                        elif btype == "FR":
+                            seen["FR"] = True
+                        if btype in ("FR", "MI", "PL", "BV"):
+                            if len(toks) == 2:
+                                seen["nameless_2tok"] = True
+                                vname = toks[1]
+                            else:
+                                vname = toks[2]
+                            if btype == "FR":
+                                fr_vars.add(vname)
+                        else:
+                            if len(toks) == 3:
+                                seen["nameless_3tok"] = True
+                                vname, val_s = toks[1], toks[2]
+                            else:
+                                vname, val_s = toks[2], toks[3]
+                            if float(val_s) < 0.0:
+                                seen["neg_bound"] = True
+                            if btype in ("UP", "UI"):
+                                self.assertNotIn(
+                                    vname,
+                                    fr_vars,
+                                    f"{p.name}: emitted {btype} after FR for {vname}",
+                                )
+            for key, present in seen.items():
+                self.assertTrue(present, f"Tier 0 fuzz suite missing coverage for {key}")
+
     def test_run_benchmark_fuzz_only_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2977,6 +3041,38 @@ class TestTier0FuzzCli(unittest.TestCase):
             self.assertEqual(meta["fuzz_count"], 4)
             self.assertEqual(meta["fuzz_seed"], 987654)
             self.assertTrue(meta["fuzz_only"])
+
+    def test_run_highs_stops_after_primal_columns_on_lp_solution(self) -> None:
+        raw_text = (
+            "Model status\nOptimal\n\n"
+            "# Primal solution values\nFeasible\nObjective -5\n# Columns 1\nx 5\n# Rows 1\nc1 5\n\n"
+            "# Dual solution values\nFeasible\n# Columns 1\nx 0\n# Rows 1\nc1 -1\n\n"
+            "# Basis\nHiGHS_basis_file v2\nValid\n# Columns 1\nx 1\n# Rows 1\nc1 2\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mps = root / "lp.mps"
+            mps.write_text("NAME lp\nENDATA\n", encoding="utf-8")
+
+            def fake_run(cmd, **_kwargs):
+                for i, arg in enumerate(cmd):
+                    if arg == "--solution_file" and i + 1 < len(cmd):
+                        Path(cmd[i + 1]).write_text(raw_text, encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(bench.shutil, "which", return_value="/usr/bin/highs"),
+                mock.patch.object(bench.subprocess, "run", side_effect=fake_run),
+            ):
+                res, sol_path = bench.run_highs(mps, 5.0, 42, root)
+
+            self.assertEqual(res["status"], "OPTIMAL")
+            self.assertEqual(res["primal"], -5.0)
+            self.assertIsNotNone(sol_path)
+            assert sol_path is not None
+            sol_text = sol_path.read_text(encoding="utf-8")
+            self.assertIn("x 5.000000000000000e+00", sol_text)
+            self.assertNotIn("x 1.000000000000000e+00", sol_text)
 
 
 if __name__ == "__main__":

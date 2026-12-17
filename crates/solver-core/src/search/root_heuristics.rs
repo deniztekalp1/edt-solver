@@ -19,8 +19,12 @@ use crate::toggles::Component;
 
 const ROOT_POLISH_MIN_GAP: f64 = 0.005;
 
+fn sanitize_heur_time_limit_s(raw: f64) -> f64 {
+    if raw.is_nan() { 10.0 } else { raw.max(0.0) }
+}
+
 fn heur_time_scale(env: &RootEnv<'_>) -> f64 {
-    (env.config.time_limit_s / 10.0).clamp(1.0, 4.0)
+    (sanitize_heur_time_limit_s(env.config.time_limit_s) / 10.0).clamp(1.0, 4.0)
 }
 
 fn run_root_lp_heur<F>(
@@ -177,10 +181,11 @@ fn run_root_diving_phase(
     restart_idx: u32,
 ) {
     let scale = heur_time_scale(env);
+    let time_limit_s = sanitize_heur_time_limit_s(env.config.time_limit_s);
     let max_dive_budget = if restart_idx == 0 {
-        (env.config.time_limit_s * 0.16).clamp(0.05, 0.8 * scale)
+        (time_limit_s * 0.16).clamp(0.05, 0.8 * scale)
     } else {
-        (env.config.time_limit_s * 0.06).clamp(0.03, 0.25 * scale)
+        (time_limit_s * 0.06).clamp(0.03, 0.25 * scale)
     };
     let has_tight_inc = st
         .inc

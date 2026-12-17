@@ -63,3 +63,41 @@ fn probe_lift_lost_term_mps_presolve_parity_and_paranoia_solve() {
     let obj = out.stats.primal_bound.unwrap_or(f64::NAN);
     assert!((obj - 11.0).abs() <= 1e-6, "expected opt 11.0, got {obj}");
 }
+
+#[test]
+fn mps_parser_regressions_solve_to_expected_outcomes() {
+    let reg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("regressions");
+
+    let cases: &[(&str, SolveStatus, Option<f64>)] = &[
+        ("mps_mi_unbounded_up.mps", SolveStatus::Optimal, Some(-5.0)),
+        ("mps_nameless_bounds.mps", SolveStatus::Optimal, Some(-8.0)),
+        ("mps_large_inf_bound.mps", SolveStatus::Unbounded, None),
+        ("mps_neg_up_infeasible.mps", SolveStatus::Infeasible, None),
+    ];
+
+    for &(file, expected_status, expected_obj) in cases {
+        let path = reg_dir.join(file);
+        let prob = read_mps_file(&path);
+        assert!(prob.is_ok(), "failed to parse {file}: {:?}", prob.err());
+        let Ok(prob) = prob else {
+            continue;
+        };
+        let out = solve_mip(&prob, &SolveConfig::default());
+        assert_eq!(
+            out.stats.status, expected_status,
+            "{file}: expected {expected_status:?}, got {:?}",
+            out.stats.status
+        );
+        if let Some(exp) = expected_obj {
+            let got = out.stats.primal_bound.unwrap_or(f64::NAN);
+            assert!(
+                (got - exp).abs() <= 1e-6,
+                "{file}: expected obj {exp}, got {got}"
+            );
+        }
+    }
+}

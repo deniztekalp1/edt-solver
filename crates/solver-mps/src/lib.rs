@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use thiserror::Error;
 
+const MPS_INF_BOUND: f64 = 1e20;
+
 /// Errors raised while reading or parsing an MPS file.
 #[derive(Debug, Error)]
 pub enum MpsError {
@@ -258,10 +260,7 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
 
                 for pair in tokens[1..].as_chunks::<2>().0 {
                     let rname = pair[0];
-                    let val: f64 = pair[1].parse().map_err(|_| MpsError::Parse {
-                        line: line_no,
-                        message: format!("invalid float '{}'", pair[1]),
-                    })?;
+                    let val = parse_mps_float(pair[1], line_no, "COLUMNS", false)?;
                     if val == 0.0 {
                         continue;
                     }
@@ -306,18 +305,27 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
                 }
                 for pair in pairs.as_chunks::<2>().0 {
                     let rname = pair[0];
-                    let val: f64 = pair[1].parse().map_err(|_| MpsError::Parse {
-                        line: line_no,
-                        message: format!("invalid RHS float '{}'", pair[1]),
-                    })?;
+                    let val = parse_mps_float(pair[1], line_no, "RHS", false)?;
                     if obj_row_name.as_deref() == Some(rname) {
                         obj_offset = -val;
                     } else if let Some(&r_idx) = row_map.get(rname) {
                         let row = &mut rows[r_idx];
                         row.has_rhs = true;
                         match row.sense {
-                            RowSense::Le => row.rhs = val,
-                            RowSense::Ge => row.lhs = val,
+                            RowSense::Le => {
+                                row.rhs = if val >= MPS_INF_BOUND {
+                                    f64::INFINITY
+                                } else {
+                                    val
+                                };
+                            }
+                            RowSense::Ge => {
+                                row.lhs = if val <= -MPS_INF_BOUND {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    val
+                                };
+                            }
                             RowSense::Eq => {
                                 row.lhs = val;
                                 row.rhs = val;
@@ -338,10 +346,7 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
                 }
                 for pair in pairs.as_chunks::<2>().0 {
                     let rname = pair[0];
-                    let rval: f64 = pair[1].parse().map_err(|_| MpsError::Parse {
-                        line: line_no,
-                        message: format!("invalid RANGES float '{}'", pair[1]),
-                    })?;
+                    let rval = parse_mps_float(pair[1], line_no, "RANGES", false)?;
                     if let Some(&r_idx) = row_map.get(rname) {
                         let row = &mut rows[r_idx];
                         match row.sense {
@@ -364,97 +369,21 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
                 }
             }
             Section::Bounds => {
-                if tokens.len() < 3 {
+                let entry = parse_bound_entry(&tokens, line_no)?;
+                if let Some(bn) = entry.bname {
+                    match &active_bound {
+                        None => active_bound = Some(bn.to_string()),
+                        Some(active) if active != bn => continue,
+                        Some(_) => {}
+                    }
+                }
+                let Some(&v_idx) = var_map.get(entry.vname) else {
                     return Err(MpsError::Parse {
                         line: line_no,
-                        message: "BOUNDS entry requires bound type, bound name, and variable"
-                            .to_string(),
+                        message: format!("unknown variable '{}' in BOUNDS", entry.vname),
                     });
-                }
-                let btype = tokens[0];
-                let bname = tokens[1];
-                match &active_bound {
-                    None => active_bound = Some(bname.to_string()),
-                    Some(active) if active != bname => continue,
-                    Some(_) => {}
-                }
-                let vname = tokens[2];
-                let Some(&v_idx) = var_map.get(vname) else {
-                    continue;
                 };
-                let var = &mut vars[v_idx];
-                match btype {
-                    "LO" => {
-                        let val = parse_bound_val(&tokens, line_no)?;
-                        var.lb = val;
-                        var.has_lb = true;
-                    }
-                    "UP" => {
-                        let val = parse_bound_val(&tokens, line_no)?;
-                        var.ub = val;
-                        var.has_ub = true;
-                        if val < 0.0 && !var.has_lb {
-                            var.lb = f64::NEG_INFINITY;
-                        }
-                    }
-                    "FX" => {
-                        let val = parse_bound_val(&tokens, line_no)?;
-                        var.lb = val;
-                        var.ub = val;
-                        var.has_lb = true;
-                        var.has_ub = true;
-                    }
-                    "FR" => {
-                        var.lb = f64::NEG_INFINITY;
-                        var.ub = f64::INFINITY;
-                        var.has_lb = true;
-                        var.has_ub = true;
-                    }
-                    "MI" => {
-                        var.lb = f64::NEG_INFINITY;
-                        var.has_lb = true;
-                        if !var.has_ub {
-                            var.ub = 0.0;
-                            var.has_ub = true;
-                        }
-                    }
-                    "PL" => {
-                        var.ub = f64::INFINITY;
-                        var.has_ub = true;
-                    }
-                    "BV" => {
-                        var.is_int = true;
-                        var.lb = 0.0;
-                        var.ub = 1.0;
-                        var.has_lb = true;
-                        var.has_ub = true;
-                    }
-                    "LI" => {
-                        let val = parse_bound_val(&tokens, line_no)?;
-                        var.is_int = true;
-                        var.lb = val;
-                        var.has_lb = true;
-                        if !var.has_ub {
-                            var.ub = f64::INFINITY;
-                            var.has_ub = true;
-                        }
-                    }
-                    "UI" => {
-                        let val = parse_bound_val(&tokens, line_no)?;
-                        var.is_int = true;
-                        var.ub = val;
-                        var.has_ub = true;
-                        if val < 0.0 && !var.has_lb {
-                            var.lb = f64::NEG_INFINITY;
-                        }
-                    }
-                    other => {
-                        return Err(MpsError::Parse {
-                            line: line_no,
-                            message: format!("unsupported bound type '{other}'"),
-                        });
-                    }
-                }
+                apply_bound(&mut vars[v_idx], entry.btype, entry.raw_val, line_no)?;
             }
             Section::None | Section::Endata => {}
         }
@@ -578,15 +507,125 @@ fn split_optional_vector_name<'a>(
     }
 }
 
-fn parse_bound_val(tokens: &[&str], line: usize) -> Result<f64, MpsError> {
-    let raw = tokens.get(3).ok_or_else(|| MpsError::Parse {
+fn parse_mps_float(
+    raw: &str,
+    line: usize,
+    section: &str,
+    allow_inf: bool,
+) -> Result<f64, MpsError> {
+    let val: f64 = raw.parse().map_err(|_| MpsError::Parse {
         line,
-        message: "BOUNDS entry missing numeric value".to_string(),
+        message: format!("invalid {section} float '{raw}'"),
     })?;
-    raw.parse().map_err(|_| MpsError::Parse {
-        line,
-        message: format!("invalid BOUNDS float '{raw}'"),
-    })
+    if val.is_nan() || (!allow_inf && !val.is_finite()) {
+        return Err(MpsError::Parse {
+            line,
+            message: format!("non-finite {section} float '{raw}'"),
+        });
+    }
+    Ok(val)
+}
+
+fn normalize_bound_inf(val: f64) -> f64 {
+    if val >= MPS_INF_BOUND {
+        f64::INFINITY
+    } else if val <= -MPS_INF_BOUND {
+        f64::NEG_INFINITY
+    } else {
+        val
+    }
+}
+
+struct BoundEntry<'a> {
+    btype: &'a str,
+    bname: Option<&'a str>,
+    vname: &'a str,
+    raw_val: Option<&'a str>,
+}
+
+fn parse_bound_entry<'a>(tokens: &'a [&'a str], line: usize) -> Result<BoundEntry<'a>, MpsError> {
+    let btype = tokens[0];
+    let mk = |bname, vname, raw_val| BoundEntry {
+        btype,
+        bname,
+        vname,
+        raw_val,
+    };
+    match btype {
+        "FR" | "MI" | "PL" | "BV" if tokens.len() == 2 => Ok(mk(None, tokens[1], None)),
+        "FR" | "MI" | "PL" | "BV" if tokens.len() >= 3 => Ok(mk(Some(tokens[1]), tokens[2], None)),
+        "LO" | "UP" | "FX" | "LI" | "UI" if tokens.len() == 3 => {
+            Ok(mk(None, tokens[1], Some(tokens[2])))
+        }
+        "LO" | "UP" | "FX" | "LI" | "UI" if tokens.len() >= 4 => {
+            Ok(mk(Some(tokens[1]), tokens[2], Some(tokens[3])))
+        }
+        "FR" | "MI" | "PL" | "BV" | "LO" | "UP" | "FX" | "LI" | "UI" => Err(MpsError::Parse {
+            line,
+            message: format!("malformed {btype} BOUNDS line"),
+        }),
+        other => Err(MpsError::Parse {
+            line,
+            message: format!("unsupported bound type '{other}'"),
+        }),
+    }
+}
+
+fn apply_bound(
+    var: &mut RawVar,
+    btype: &str,
+    raw_val: Option<&str>,
+    line: usize,
+) -> Result<(), MpsError> {
+    let parse_val = |allow_inf| {
+        let raw = raw_val.ok_or_else(|| MpsError::Parse {
+            line,
+            message: "BOUNDS entry missing numeric value".to_string(),
+        })?;
+        parse_mps_float(raw, line, "BOUNDS", allow_inf)
+    };
+    match btype {
+        "LO" | "LI" => {
+            var.is_int |= btype == "LI";
+            var.lb = normalize_bound_inf(parse_val(true)?);
+            var.has_lb = true;
+            if btype == "LI" && !var.has_ub {
+                var.ub = f64::INFINITY;
+                var.has_ub = true;
+            }
+        }
+        "UP" | "UI" => {
+            var.is_int |= btype == "UI";
+            var.ub = normalize_bound_inf(parse_val(true)?);
+            var.has_ub = true;
+        }
+        "FX" => {
+            let val = parse_val(false)?;
+            if val.abs() >= MPS_INF_BOUND {
+                return Err(MpsError::Parse {
+                    line,
+                    message: format!("invalid FX bound value '{val}'"),
+                });
+            }
+            (var.lb, var.ub, var.has_lb, var.has_ub) = (val, val, true, true);
+        }
+        "FR" => {
+            (var.lb, var.ub, var.has_lb, var.has_ub) =
+                (f64::NEG_INFINITY, f64::INFINITY, true, true);
+        }
+        "MI" => (var.lb, var.has_lb) = (f64::NEG_INFINITY, true),
+        "PL" => (var.ub, var.has_ub) = (f64::INFINITY, true),
+        "BV" => {
+            (var.is_int, var.lb, var.ub, var.has_lb, var.has_ub) = (true, 0.0, 1.0, true, true);
+        }
+        other => {
+            return Err(MpsError::Parse {
+                line,
+                message: format!("unsupported bound type '{other}'"),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -692,7 +731,151 @@ ENDATA
 
         assert_eq!(prob.vars[4].var_type, VarType::Integer);
         assert!(prob.vars[4].lb.is_infinite() && prob.vars[4].lb.is_sign_negative());
-        assert_eq!(prob.vars[4].ub, 0.0);
+        assert!(prob.vars[4].ub.is_infinite() && prob.vars[4].ub.is_sign_positive());
         Ok(())
+    }
+
+    #[test]
+    fn mi_bound_leaves_upper_bound_infinite() -> Result<(), MpsError> {
+        let mps = "\
+NAME          mi_ub
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+RHS
+    rhs1      c1         5.0
+BOUNDS
+ MI BND1      x
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!(prob.vars[0].lb.is_infinite() && prob.vars[0].lb.is_sign_negative());
+        assert!(prob.vars[0].ub.is_infinite() && prob.vars[0].ub.is_sign_positive());
+        Ok(())
+    }
+
+    #[test]
+    fn nameless_bounds_handle_three_and_two_token_forms() -> Result<(), MpsError> {
+        let mps = "\
+NAME          nameless_bounds
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+    y         obj       -1.0           c1        1.0
+    z         obj        1.0           c1        1.0
+    w         obj        1.0           c1        1.0
+RHS
+    rhs1      c1        50.0
+BOUNDS
+ UP x         7.0
+ BV y
+ MI z
+ FR w
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!((prob.vars[0].ub - 7.0).abs() < 1e-12);
+        assert_eq!(prob.vars[1].var_type, VarType::Binary);
+        assert!((prob.vars[1].ub - 1.0).abs() < 1e-12);
+        assert!(prob.vars[2].lb.is_infinite() && prob.vars[2].lb.is_sign_negative());
+        assert!(prob.vars[2].ub.is_infinite() && prob.vars[2].ub.is_sign_positive());
+        assert!(prob.vars[3].lb.is_infinite() && prob.vars[3].lb.is_sign_negative());
+        assert!(prob.vars[3].ub.is_infinite() && prob.vars[3].ub.is_sign_positive());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_variable_in_bounds_returns_parse_error() {
+        let mps = "\
+NAME          unknown_bnd
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+RHS
+    rhs1      c1         5.0
+BOUNDS
+ UP BND1      ghost      3.0
+ENDATA
+";
+        assert!(matches!(
+            parse_mps(Cursor::new(mps)),
+            Err(MpsError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn large_infinity_sentinel_bounds_and_rhs_map_to_infinity() -> Result<(), MpsError> {
+        let mps = "\
+NAME          inf_sentinels
+ROWS
+ N  obj
+ L  c1
+ G  c2
+COLUMNS
+    x         obj       -1.0           c1        1.0
+    y         obj        1.0           c2        1.0
+RHS
+    rhs1      c1        1e25
+    rhs1      c2       -1e25
+BOUNDS
+ UP BND1      x         1e20
+ LO BND1      y        -1e20
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!(prob.vars[0].ub.is_infinite() && prob.vars[0].ub.is_sign_positive());
+        assert!(prob.vars[1].lb.is_infinite() && prob.vars[1].lb.is_sign_negative());
+        assert!(prob.rows[0].rhs.is_infinite() && prob.rows[0].rhs.is_sign_positive());
+        assert!(prob.rows[1].lhs.is_infinite() && prob.rows[1].lhs.is_sign_negative());
+        Ok(())
+    }
+
+    #[test]
+    fn negative_up_and_ui_bounds_preserve_default_zero_lower_bound() -> Result<(), MpsError> {
+        let mps = "\
+NAME          neg_up
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+    y         obj       -1.0           c1        1.0
+RHS
+    rhs1      c1        50.0
+BOUNDS
+ UP BND1      x         -5.0
+ UI BND1      y         -2.0
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!((prob.vars[0].lb - 0.0).abs() < 1e-12);
+        assert!((prob.vars[0].ub - (-5.0)).abs() < 1e-12);
+        assert!((prob.vars[1].lb - 0.0).abs() < 1e-12);
+        assert!((prob.vars[1].ub - (-2.0)).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_finite_coefficients_rhs_ranges_and_nan_bounds() {
+        let bad_cases = [
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj nan\n x c1 1\nRHS\n r c1 5\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj inf\n x c1 1\nRHS\n r c1 5\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 nan\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 5\nRANGES\n rg c1 nan\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 5\nBOUNDS\n UP B x nan\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 5\nBOUNDS\n FX B x 1e30\nENDATA\n",
+        ];
+        for case in bad_cases {
+            assert!(
+                matches!(parse_mps(Cursor::new(case)), Err(MpsError::Parse { .. })),
+                "expected parse error for:\n{case}"
+            );
+        }
     }
 }
