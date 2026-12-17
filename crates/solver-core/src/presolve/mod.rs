@@ -564,6 +564,7 @@ pub fn presolve_mip_with_options(
     budget: Budget,
     toggles: &SolverToggles,
 ) -> PresolveOutput {
+    crate::work::add((problem.num_rows() + problem.num_vars() + problem.num_nnz()).max(1) as u64);
     let mut st = match PresolveState::init(problem, debug_sol) {
         Ok(s) => s,
         Err(inf) => return *inf,

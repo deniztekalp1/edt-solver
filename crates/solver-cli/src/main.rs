@@ -52,6 +52,9 @@ struct SolveArgs {
     /// Optional deterministic LP simplex iteration limit.
     #[arg(long)]
     lp_iteration_limit: Option<u64>,
+    /// Optional deterministic work-unit limit.
+    #[arg(long)]
+    work_limit: Option<u64>,
     /// Comma-separated list of solver components to disable for A/B ablations.
     #[arg(long)]
     disable: Option<String>,
@@ -219,6 +222,8 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         deterministic: args.deterministic,
         node_limit: args.node_limit,
         lp_iter_limit: args.lp_iteration_limit,
+        work_limit: args.work_limit,
+        clock_scale: 1.0,
         debug_solution: debug_sol,
         verbose: !args.quiet,
         enable_gpu: args.gpu,
@@ -283,9 +288,10 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Unbounded => {
             ExitCode::SUCCESS
         }
-        SolveStatus::TimeLimit | SolveStatus::NodeLimit | SolveStatus::IterationLimit => {
-            ExitCode::from(2)
-        }
+        SolveStatus::TimeLimit
+        | SolveStatus::NodeLimit
+        | SolveStatus::IterationLimit
+        | SolveStatus::WorkLimit => ExitCode::from(2),
         SolveStatus::Unknown => ExitCode::from(10),
     };
     Ok(code)
@@ -559,6 +565,8 @@ mod tests {
         assert_eq!(out.stats.status, SolveStatus::Optimal);
 
         let json = serde_json::to_string_pretty(&out.stats).unwrap_or_default();
+        assert!(json.contains("\"work_units\""));
+        assert!(out.stats.work_units > 0);
         assert!(json.contains("\"lp\""));
         assert!(json.contains("\"search\""));
         assert!(json.contains("\"root_bound_before_cuts\""));
@@ -569,6 +577,7 @@ mod tests {
         let decoded: Result<SolveStats, _> = serde_json::from_str(&json);
         assert!(decoded.is_ok(), "roundtrip failed: {decoded:?}");
         if let Ok(rt) = decoded {
+            assert_eq!(rt.work_units, out.stats.work_units);
             assert_eq!(rt.telemetry.lp.solves, out.stats.telemetry.lp.solves);
             assert_eq!(
                 rt.telemetry.lp.warm_starts,
@@ -582,6 +591,31 @@ mod tests {
                 rt.telemetry.search.peak_open_nodes,
                 out.stats.telemetry.search.peak_open_nodes
             );
+        }
+    }
+
+    #[test]
+    fn cli_parses_work_limit_flag() {
+        use super::{Cli, Command};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "solver",
+            "solve",
+            "dummy.mps",
+            "--deterministic",
+            "--work-limit",
+            "12345",
+        ]);
+        assert!(parsed.is_ok(), "failed to parse --work-limit: {parsed:?}");
+        if let Ok(cli) = parsed {
+            match cli.command {
+                Command::Solve(args) => {
+                    assert!(args.deterministic);
+                    assert_eq!(args.work_limit, Some(12_345));
+                }
+                other => assert!(matches!(other, Command::Solve(_))),
+            }
         }
     }
 
@@ -617,6 +651,7 @@ mod tests {
         let parsed: Result<SolveStats, _> = serde_json::from_str(legacy);
         assert!(parsed.is_ok(), "legacy JSON failed to parse: {parsed:?}");
         if let Ok(stats) = parsed {
+            assert_eq!(stats.work_units, 0);
             assert_eq!(stats.telemetry.lp.solves, 0);
             assert_eq!(stats.telemetry.search.strong_branch_calls, 0);
             assert_eq!(stats.telemetry.search.root_bound_after_cuts, None);

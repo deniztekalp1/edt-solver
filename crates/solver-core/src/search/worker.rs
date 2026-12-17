@@ -253,6 +253,7 @@ pub(super) fn eval_node_on_worker(
     worker: &mut ParallelWorker,
     env: &WorkerEvalEnv<'_>,
 ) -> BatchNodeOutcome {
+    crate::work::add((env.lp.num_rows + env.lp.num_cols + 64) as u64);
     let bounds_ok = apply_node_bounds(
         env.root_lb,
         env.root_ub,

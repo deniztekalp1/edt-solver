@@ -277,6 +277,8 @@ fn solve_root_lp_phase(
             let status = if root_sol.status == LpStatus::NumericalError {
                 st.metrics.telemetry.search.numerical_errors += 1;
                 SolveStatus::Unknown
+            } else if env.budget.is_work_exceeded() {
+                SolveStatus::WorkLimit
             } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
                 || root_sol.status == LpStatus::IterationLimit
             {
@@ -477,6 +479,8 @@ fn resolve_unbounded_root_lp(
         }
         SolveStatus::NodeLimit => SolveStatus::NodeLimit,
         SolveStatus::IterationLimit => SolveStatus::IterationLimit,
+        SolveStatus::WorkLimit => SolveStatus::WorkLimit,
+        _ if env.budget.is_work_exceeded() => SolveStatus::WorkLimit,
         _ => SolveStatus::TimeLimit,
     };
     st.metrics.clone().finish(

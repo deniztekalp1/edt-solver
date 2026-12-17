@@ -20,7 +20,6 @@ use crate::stats::{LpTelemetry, SubsystemTelemetry};
 const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
 const VARIANCE_EXTRA_REL_CNT: u32 = 2;
 
-/// Legacy branching outcome kept compatible with `parallel.rs`.
 #[allow(dead_code)]
 pub(super) enum BranchChoice {
     Branch(usize),
@@ -33,7 +32,6 @@ pub(super) enum BranchChoice {
     AllIntegral,
 }
 
-/// Rich branching outcome carrying sound common deductions and certified child dual bounds.
 pub(super) enum BranchDecision {
     Branch {
         var: usize,
@@ -53,7 +51,6 @@ pub(super) enum BranchDecision {
     AllIntegral,
 }
 
-/// Welford online variance companion to [`Pseudocosts`] (`[0] = Down`, `[1] = Up`).
 #[derive(Debug, Clone)]
 pub(super) struct PseudocostVariance {
     mean: [Vec<f64>; 2],
@@ -502,10 +499,8 @@ fn best_sb_to_decision(best: BestSb, extra_deductions: Vec<BoundChange>) -> Opti
     })
 }
 
-type WorkerSbChunk = (
-    Vec<(usize, usize, f64, ProbePairOut, Vec<BoundChange>)>,
-    LpTelemetry,
-);
+type WorkerSbItem = (usize, usize, f64, ProbePairOut, Vec<BoundChange>);
+type WorkerSbChunk = (Vec<WorkerSbItem>, LpTelemetry, u64);
 
 fn eval_sb_worker_bucket(
     bucket: Vec<(usize, usize, f64)>,
@@ -514,15 +509,17 @@ fn eval_sb_worker_bucket(
     ctx: &SoundBranchCtx<'_>,
     worker_cap: Option<u64>,
 ) -> WorkerSbChunk {
+    let mut work = 0u64;
+    let collect = crate::work::WorkCollect::new(&mut work);
     let mut w_solver = snap.map_or_else(
         || base_solver_ref.clone(),
         |_| base_solver_ref.clone_fresh_workspace(),
     );
-    let lim = STRONG_BRANCH_ITER_LIMIT;
     let mut sc = SbScratch::new(ctx.lp.num_cols, ctx.lp.num_rows);
     let (mut used, mut out) = (0u64, Vec::with_capacity(bucket.len()));
     for (c_idx, col, fd) in bucket {
         let mut common = Vec::new();
+        let lim = STRONG_BRANCH_ITER_LIMIT;
         let pair = probe_candidate_pair(
             &mut w_solver,
             &mut sc,
@@ -538,7 +535,8 @@ fn eval_sb_worker_bucket(
             break;
         }
     }
-    (out, w_solver.take_telemetry())
+    drop(collect);
+    (out, w_solver.take_telemetry(), work)
 }
 
 fn run_parallel_strong_branching(
@@ -574,7 +572,8 @@ fn run_parallel_strong_branching(
             .map(|b| s.spawn(move || eval_sb_worker_bucket(b, base_ref, snap_ref, ctx, worker_cap)))
             .collect();
         for h in handles {
-            if let Ok((mut chunk, tel)) = h.join() {
+            if let Ok((mut chunk, tel, work)) = h.join() {
+                crate::work::add(work);
                 state.telemetry.lp.merge(&tel);
                 par_results.append(&mut chunk);
             } else {

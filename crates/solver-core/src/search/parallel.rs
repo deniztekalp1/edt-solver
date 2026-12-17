@@ -23,6 +23,7 @@ use std::sync::Arc;
 struct WorkerBatchItem {
     outcome: BatchNodeOutcome,
     budget_throttled: bool,
+    worker_work: u64,
 }
 
 fn outcome_lp_iters(res: &WorkerNodeResult) -> u64 {
@@ -51,6 +52,7 @@ fn collect_scoped_results<T>(
 
 fn handle_worker_failure(st: &mut TreeState, batch_min_dual: f64, items: Vec<WorkerBatchItem>) {
     for item in items {
+        crate::work::add(item.worker_work);
         st.metrics.lp_iters += outcome_lp_iters(&item.outcome.result);
         st.open_nodes.push(item.outcome.node);
     }
@@ -69,6 +71,7 @@ fn run_worker_bucket(
     eval_env: WorkerEvalEnv<'_>,
     base_lp_cfg: &LpConfig,
     worker_iter_cap: Option<u64>,
+    worker_work_cap: Option<u64>,
 ) -> Vec<WorkerBatchItem> {
     let mut worker_used_iters = 0u64;
     let mut out = Vec::with_capacity(jobs.len());
@@ -87,6 +90,7 @@ fn run_worker_bucket(
                         result: WorkerNodeResult::Incomplete { iters: 0 },
                     },
                     budget_throttled: true,
+                    worker_work: 0,
                 });
                 continue;
             }
@@ -99,7 +103,11 @@ fn run_worker_bucket(
             lp_cfg: &node_cfg,
             ..eval_env
         };
-        let outcome = eval_node_on_worker(b_idx, node, worker, &node_env);
+        let mut worker_work = 0u64;
+        let outcome = {
+            let _collect = crate::work::WorkCollect::with_limit(&mut worker_work, worker_work_cap);
+            eval_node_on_worker(b_idx, node, worker, &node_env)
+        };
         let used = outcome_lp_iters(&outcome.result);
         worker_used_iters = worker_used_iters.saturating_add(used);
         let budget_throttled = matches!(outcome.result, WorkerNodeResult::Incomplete { iters }
@@ -107,6 +115,7 @@ fn run_worker_bucket(
         out.push(WorkerBatchItem {
             outcome,
             budget_throttled,
+            worker_work,
         });
     }
     out
@@ -167,6 +176,10 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         buckets[b_idx % active_w].push((b_idx, b_node));
     }
 
+    let rem_global_work = env
+        .budget
+        .work_limit()
+        .map(|lim| lim.saturating_sub(crate::work::current()));
     let eval_env = WorkerEvalEnv {
         orig_problem: env.orig_problem,
         reduced: &st.reduced,
@@ -179,7 +192,7 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         orig_sense: env.orig_problem.obj_sense,
         obj_is_integral: env.obj_is_integral,
         inc_min_snap: st.inc.min_obj,
-        budget: env.budget,
+        budget: env.budget.with_work_limit(None),
         seed: env.config.seed,
         lp_cfg: &lp_cfg,
     };
@@ -189,7 +202,14 @@ pub(super) fn run_parallel_batch_step(env: &TreeEnv<'_>, st: &mut TreeState) -> 
         for (worker, jobs) in st.par_workers.iter_mut().take(active_w).zip(buckets) {
             let base_cfg = &lp_cfg;
             handles.push(s.spawn(move || {
-                run_worker_bucket(jobs, worker, eval_env, base_cfg, worker_iter_cap)
+                run_worker_bucket(
+                    jobs,
+                    worker,
+                    eval_env,
+                    base_cfg,
+                    worker_iter_cap,
+                    rem_global_work,
+                )
             }));
         }
         collect_scoped_results(handles)
@@ -287,6 +307,7 @@ fn merge_parallel_outcomes(
     let mut global_infeas_triggered = false;
 
     for item in items {
+        crate::work::add(item.worker_work);
         let outcome = item.outcome;
         let iters = outcome_lp_iters(&outcome.result);
         if let Some(tel) = outcome.extra_lp_tel {
@@ -346,6 +367,11 @@ fn merge_parallel_outcomes(
     if global_infeas_triggered {
         st.open_nodes.clear();
         st.active_plunge = None;
+        return true;
+    }
+    if env.budget.is_work_exceeded() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::WorkLimit;
         return true;
     }
     if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
@@ -563,6 +589,8 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState) {
                     Some(60),
                     Some(rem_iters),
                 )
+                .with_work_limit(env.budget.work_limit())
+                .with_clock_scale(env.budget.clock_scale())
             }
             None => env.budget.sub_budget(rins_time),
         };

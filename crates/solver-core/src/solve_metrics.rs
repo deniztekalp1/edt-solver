@@ -102,6 +102,7 @@ pub(super) fn finish_output(
     config: &SolveConfig,
     outcome: VerifiedOutcome,
     metrics: FinishMetrics,
+    work_units: u64,
     timer: Timer,
     mut trace: Vec<TraceEvent>,
 ) -> SolveOutput {
@@ -138,6 +139,7 @@ pub(super) fn finish_output(
             primal_dual_integral,
             nodes: metrics.nodes,
             lp_iters: metrics.lp_iters,
+            work_units,
             cuts_applied: metrics.cuts_applied,
             wall_time_s: elapsed,
             seed: config.seed,

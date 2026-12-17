@@ -9,71 +9,79 @@
 
 use std::time::{Duration, Instant};
 
-/// Wall-clock stopwatch reserved strictly for telemetry and observability timings.
 #[derive(Debug, Clone, Copy)]
 pub struct Timer {
     start: Instant,
+    clock_scale: f64,
 }
 
 impl Timer {
-    /// Starts a new stopwatch now.
     #[must_use]
     pub fn start() -> Self {
         Self {
             start: Instant::now(),
+            clock_scale: 1.0,
         }
     }
 
-    /// Elapsed wall-clock seconds since [`Timer::start`].
+    #[must_use]
+    pub fn start_scaled(clock_scale: f64) -> Self {
+        Self {
+            start: Instant::now(),
+            clock_scale: sanitize_clock_scale(clock_scale),
+        }
+    }
+
     #[must_use]
     pub fn elapsed_s(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
+        self.start.elapsed().as_secs_f64() * self.clock_scale
     }
 }
 
-/// Execution budget supporting wall-clock limits and strictly deterministic work budgets.
-///
-/// When `deterministic` is `true`, [`Budget::is_time_exceeded`] unconditionally returns
-/// `false`, [`Budget::remaining_secs`] returns `f64::INFINITY`, and
-/// [`Budget::elapsed_fraction`] returns `0.0`, guaranteeing identical control flow
-/// regardless of host CPU speed or load.
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
     deterministic: bool,
     started_at: Instant,
     deadline: Option<Instant>,
+    time_limit_s: Option<f64>,
     node_limit: Option<u64>,
     lp_iter_limit: Option<u64>,
+    work_limit: Option<u64>,
+    clock_scale: f64,
 }
 
 impl Budget {
-    /// Builds a wall-clock budget with an optional finite time limit in seconds.
     #[must_use]
     pub fn wall_clock(time_limit_s: f64) -> Self {
         let now = Instant::now();
-        let deadline = finite_deadline(now, time_limit_s);
+        let finite = finite_secs(time_limit_s);
+        let deadline = finite.and_then(|s| finite_deadline(now, s, 1.0));
         Self {
             deterministic: false,
             started_at: now,
             deadline,
+            time_limit_s: finite,
             node_limit: None,
             lp_iter_limit: None,
+            work_limit: None,
+            clock_scale: 1.0,
         }
     }
 
-    /// Builds a strictly deterministic budget bounded only by work limits (nodes / LP iters).
     #[must_use]
     pub fn deterministic(node_limit: Option<u64>, lp_iter_limit: Option<u64>) -> Self {
         Self {
             deterministic: true,
             started_at: Instant::now(),
             deadline: None,
+            time_limit_s: None,
             node_limit,
             lp_iter_limit,
+            work_limit: None,
+            clock_scale: 1.0,
         }
     }
 
-    /// Builds a budget from top-level solver configuration.
     #[must_use]
     pub fn from_config(
         deterministic: bool,
@@ -82,75 +90,112 @@ impl Budget {
         lp_iter_limit: Option<u64>,
     ) -> Self {
         let now = Instant::now();
-        let deadline = if deterministic {
+        let finite = if deterministic {
             None
         } else {
-            finite_deadline(now, time_limit_s)
+            finite_secs(time_limit_s)
         };
+        let deadline = finite.and_then(|s| finite_deadline(now, s, 1.0));
         Self {
             deterministic,
             started_at: now,
             deadline,
+            time_limit_s: finite,
             node_limit,
             lp_iter_limit,
+            work_limit: None,
+            clock_scale: 1.0,
         }
     }
 
-    /// Builds an unbounded budget (useful in unit tests and internal sub-solves).
     #[must_use]
     pub fn unbounded() -> Self {
         Self {
             deterministic: true,
             started_at: Instant::now(),
             deadline: None,
+            time_limit_s: None,
             node_limit: None,
             lp_iter_limit: None,
+            work_limit: None,
+            clock_scale: 1.0,
         }
     }
 
-    /// Returns `true` when wall-clock branching is disabled.
+    #[must_use]
+    pub const fn with_work_limit(mut self, work_limit: Option<u64>) -> Self {
+        self.work_limit = work_limit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_clock_scale(mut self, clock_scale: f64) -> Self {
+        let scale = sanitize_clock_scale(clock_scale);
+        self.clock_scale = scale;
+        if !self.deterministic {
+            self.deadline = self
+                .time_limit_s
+                .and_then(|s| finite_deadline(self.started_at, s, scale));
+        }
+        self
+    }
+
     #[must_use]
     pub const fn is_deterministic(&self) -> bool {
         self.deterministic
     }
 
-    /// Returns `true` iff this is a wall-clock budget whose deadline has passed.
+    #[must_use]
+    pub fn is_work_exceeded(&self) -> bool {
+        crate::work::stop_reached()
+            || self
+                .work_limit
+                .is_some_and(|lim| crate::work::current() >= lim)
+    }
+
     #[must_use]
     pub fn is_time_exceeded(&self) -> bool {
+        if self.is_work_exceeded() {
+            return true;
+        }
         if self.deterministic {
             return false;
         }
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
-    /// Remaining wall-clock seconds, or `f64::INFINITY` in deterministic / unbounded mode.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.is_time_exceeded() || self.is_work_exceeded()
+    }
+
     #[must_use]
     pub fn remaining_secs(&self) -> f64 {
+        if self.is_work_exceeded() {
+            return 0.0;
+        }
         if self.deterministic {
             return f64::INFINITY;
         }
         match self.deadline {
-            Some(d) => d.saturating_duration_since(Instant::now()).as_secs_f64(),
+            Some(d) => d.saturating_duration_since(Instant::now()).as_secs_f64() * self.clock_scale,
             None => f64::INFINITY,
         }
     }
 
-    /// Wall-clock seconds elapsed since this budget was created (for telemetry only).
     #[must_use]
     pub fn elapsed_secs(&self) -> f64 {
-        self.started_at.elapsed().as_secs_f64()
+        self.started_at.elapsed().as_secs_f64() * self.clock_scale
     }
 
-    /// Fraction of `total_budget_s` elapsed (`0.0` in deterministic mode).
     #[must_use]
     pub fn elapsed_fraction(&self, total_budget_s: f64) -> f64 {
         if self.deterministic || !total_budget_s.is_finite() || total_budget_s <= 0.0 {
             return 0.0;
         }
-        (self.started_at.elapsed().as_secs_f64() / total_budget_s).clamp(0.0, 1.0)
+        (self.elapsed_secs() / total_budget_s).clamp(0.0, 1.0)
     }
 
-    /// Derives a child budget capped at `max_secs` from now (no-op deadline in deterministic mode).
     #[must_use]
     pub fn sub_budget(&self, max_secs: f64) -> Self {
         let now = Instant::now();
@@ -159,38 +204,45 @@ impl Budget {
                 deterministic: true,
                 started_at: now,
                 deadline: None,
+                time_limit_s: None,
                 node_limit: self.node_limit,
                 lp_iter_limit: self.lp_iter_limit,
+                work_limit: self.work_limit,
+                clock_scale: self.clock_scale,
             };
         }
-        let local = finite_deadline(now, max_secs);
+        let local_secs = finite_secs(max_secs);
+        let local = local_secs.and_then(|s| finite_deadline(now, s, self.clock_scale));
         let deadline = match (self.deadline, local) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let eff_secs = match (self.time_limit_s, local_secs) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         Self {
             deterministic: false,
             started_at: now,
             deadline,
+            time_limit_s: eff_secs,
             node_limit: self.node_limit,
             lp_iter_limit: self.lp_iter_limit,
+            work_limit: self.work_limit,
+            clock_scale: self.clock_scale,
         }
     }
 
-    /// Returns the `LpConfig::time_limit_s` value to pass to an LP solve capped at `cap_s`.
-    ///
-    /// In deterministic mode returns `f64::INFINITY` so LP simplex stops only on `max_iters`.
     #[must_use]
     pub fn lp_time_limit_s(&self, cap_s: f64) -> f64 {
         if self.deterministic {
             return f64::INFINITY;
         }
-        self.remaining_secs().min(cap_s).max(0.001)
+        (self.remaining_secs().min(cap_s) / self.clock_scale).max(0.001)
     }
 
-    /// Returns `true` if a configured node limit has been reached.
     #[must_use]
     pub const fn nodes_exceeded(&self, nodes: u64) -> bool {
         match self.node_limit {
@@ -199,7 +251,6 @@ impl Budget {
         }
     }
 
-    /// Returns `true` if a configured LP iteration limit has been reached.
     #[must_use]
     pub const fn lp_iters_exceeded(&self, lp_iters: u64) -> bool {
         match self.lp_iter_limit {
@@ -208,7 +259,6 @@ impl Budget {
         }
     }
 
-    /// Caps a single LP call's `max_iters` against the remaining global LP iteration budget.
     #[must_use]
     pub fn remaining_lp_iters(&self, used_iters: u64, default_cap: usize) -> usize {
         match self.lp_iter_limit {
@@ -220,25 +270,45 @@ impl Budget {
         }
     }
 
-    /// Optional configured node limit.
     #[must_use]
     pub const fn node_limit(&self) -> Option<u64> {
         self.node_limit
     }
 
-    /// Optional configured LP iteration limit.
     #[must_use]
     pub const fn lp_iter_limit(&self) -> Option<u64> {
         self.lp_iter_limit
     }
+
+    #[must_use]
+    pub const fn work_limit(&self) -> Option<u64> {
+        self.work_limit
+    }
+
+    #[must_use]
+    pub const fn clock_scale(&self) -> f64 {
+        self.clock_scale
+    }
 }
 
-fn finite_deadline(now: Instant, secs: f64) -> Option<Instant> {
+fn sanitize_clock_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn finite_secs(secs: f64) -> Option<f64> {
+    secs.is_finite().then_some(secs.clamp(0.0, 1e9))
+}
+
+fn finite_deadline(now: Instant, secs: f64, clock_scale: f64) -> Option<Instant> {
     if !secs.is_finite() {
         return None;
     }
-    let clamped = secs.clamp(0.0, 1e9);
-    now.checked_add(Duration::from_secs_f64(clamped))
+    let real_secs = (secs / sanitize_clock_scale(clock_scale)).clamp(0.0, 1e9);
+    now.checked_add(Duration::from_secs_f64(real_secs))
 }
 
 #[cfg(test)]
@@ -270,6 +340,50 @@ mod tests {
         let b = Budget::wall_clock(0.0);
         assert!(!b.is_deterministic());
         assert!(b.is_time_exceeded());
+        assert!(b.is_stopped());
         assert!(b.remaining_secs() <= 1e-6);
+    }
+
+    #[test]
+    fn work_limit_stops_deterministic_and_wall_clock_budgets() {
+        let _session = crate::work::WorkSession::new(Some(100));
+        let b = Budget::from_config(true, 0.0, None, None).with_work_limit(Some(100));
+        assert!(!b.is_work_exceeded());
+        assert!(!b.is_time_exceeded());
+        assert!(!b.is_stopped());
+        assert!(b.remaining_secs().is_infinite());
+
+        crate::work::add(99);
+        assert!(!b.is_work_exceeded());
+        assert!(!b.is_stopped());
+
+        crate::work::add(1);
+        assert!(b.is_work_exceeded());
+        assert!(b.is_time_exceeded());
+        assert!(b.is_stopped());
+        assert_eq!(b.remaining_secs().to_bits(), 0.0_f64.to_bits());
+    }
+
+    #[test]
+    fn clock_scale_scales_wall_clock_budget_and_is_ignored_in_deterministic_mode() {
+        let det = Budget::from_config(true, 0.01, None, None).with_clock_scale(1000.0);
+        assert_eq!(det.clock_scale().to_bits(), 1000.0_f64.to_bits());
+        assert!(!det.is_time_exceeded());
+        assert!(det.remaining_secs().is_infinite());
+        assert!(det.lp_time_limit_s(1.0).is_infinite());
+        assert_eq!(det.elapsed_fraction(0.001).to_bits(), 0.0_f64.to_bits());
+
+        let wall = Budget::wall_clock(10.0).with_clock_scale(4.0);
+        assert_eq!(wall.clock_scale().to_bits(), 4.0_f64.to_bits());
+        assert!(wall.lp_time_limit_s(4.0) <= 1.0 + 1e-6);
+
+        let sub = wall.sub_budget(2.0);
+        assert_eq!(sub.clock_scale().to_bits(), 4.0_f64.to_bits());
+
+        let invalid = Budget::wall_clock(10.0).with_clock_scale(-2.0);
+        assert_eq!(invalid.clock_scale().to_bits(), 1.0_f64.to_bits());
+
+        let timer = Timer::start_scaled(4.0);
+        assert!(timer.elapsed_s() >= 0.0);
     }
 }

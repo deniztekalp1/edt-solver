@@ -293,6 +293,7 @@ where
     let s0 = st.stats.vars_substituted;
     let r0 = st.stats.rows_removed;
     let nnz0 = nnz.cur_nnz;
+    crate::work::add((nnz0 + st.active_rows.len() + st.num_vars()).max(1) as u64);
     let t0 = Timer::start();
     let res = f(st);
     let dt = t0.elapsed_s();

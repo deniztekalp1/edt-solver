@@ -14,6 +14,7 @@ pub mod solve;
 pub mod stats;
 pub mod toggles;
 pub mod types;
+pub mod work;
 
 pub use budget::{Budget, Timer};
 pub use index::{ColIdx, NodeId, RowIdx};
@@ -26,3 +27,4 @@ pub use stats::{
 };
 pub use toggles::{Component, SolverToggles};
 pub use types::{ExactLpDual, MinObj, MipDualBound, OrigObj, VerifiedOutcome};
+pub use work::{WorkCollect, WorkSession, WorkStopGuard};
