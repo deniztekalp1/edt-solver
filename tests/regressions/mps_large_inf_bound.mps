@@ -1,6 +1,4 @@
 NAME          mps_large_inf_bound
-* Expected UNBOUNDED.
-* Regression for treating large MPS infinity sentinel bounds (>= 1e20) as finite.
 ROWS
  N  obj
  L  c1

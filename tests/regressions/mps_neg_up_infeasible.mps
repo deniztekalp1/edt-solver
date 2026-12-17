@@ -1,6 +1,4 @@
 NAME          mps_neg_up_infeasible
-* Expected INFEASIBLE (default lb = 0 > ub = -5).
-* Regression for negative UP bound overriding default lb = 0 to -inf.
 ROWS
  N  obj
  L  c1

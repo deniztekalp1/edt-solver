@@ -3042,6 +3042,38 @@ class TestTier0FuzzCli(unittest.TestCase):
             self.assertEqual(meta["fuzz_seed"], 987654)
             self.assertTrue(meta["fuzz_only"])
 
+    def test_run_highs_stops_after_primal_columns_on_lp_solution(self) -> None:
+        raw_text = (
+            "Model status\nOptimal\n\n"
+            "# Primal solution values\nFeasible\nObjective -5\n# Columns 1\nx 5\n# Rows 1\nc1 5\n\n"
+            "# Dual solution values\nFeasible\n# Columns 1\nx 0\n# Rows 1\nc1 -1\n\n"
+            "# Basis\nHiGHS_basis_file v2\nValid\n# Columns 1\nx 1\n# Rows 1\nc1 2\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mps = root / "lp.mps"
+            mps.write_text("NAME lp\nENDATA\n", encoding="utf-8")
+
+            def fake_run(cmd, **_kwargs):
+                for i, arg in enumerate(cmd):
+                    if arg == "--solution_file" and i + 1 < len(cmd):
+                        Path(cmd[i + 1]).write_text(raw_text, encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(bench.shutil, "which", return_value="/usr/bin/highs"),
+                mock.patch.object(bench.subprocess, "run", side_effect=fake_run),
+            ):
+                res, sol_path = bench.run_highs(mps, 5.0, 42, root)
+
+            self.assertEqual(res["status"], "OPTIMAL")
+            self.assertEqual(res["primal"], -5.0)
+            self.assertIsNotNone(sol_path)
+            assert sol_path is not None
+            sol_text = sol_path.read_text(encoding="utf-8")
+            self.assertIn("x 5.000000000000000e+00", sol_text)
+            self.assertNotIn("x 1.000000000000000e+00", sol_text)
+
 
 if __name__ == "__main__":
     unittest.main()

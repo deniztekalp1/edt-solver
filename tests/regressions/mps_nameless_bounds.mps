@@ -1,6 +1,4 @@
 NAME          mps_nameless_bounds
-* Expected OPTIMAL = -8 (x = 7, y = 1).
-* Regression for nameless 3-token (UP x 7) and 2-token (BV y) BOUNDS entries.
 ROWS
  N  obj
  L  c1

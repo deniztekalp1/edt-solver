@@ -890,12 +890,13 @@ def run_highs(
             vals: dict[str, float] = {}
             in_cols = False
             for line in lines:
+                if line.startswith("# Dual") or line.startswith("# Basis"):
+                    break
                 if line.startswith("# Columns"):
                     in_cols = True
                     continue
-                if line.startswith("# Rows") or line.startswith("# Dual"):
-                    in_cols = False
-                    continue
+                if line.startswith("# Rows"):
+                    break
                 if in_cols and line.strip():
                     parts = line.split()
                     if len(parts) >= 2:

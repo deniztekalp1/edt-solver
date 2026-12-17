@@ -1,6 +1,4 @@
 NAME          mps_mi_unbounded_up
-* Expected OPTIMAL = -5 (x = 5).
-* Regression for MI bound setting ub = 0.0 instead of leaving ub = +inf.
 ROWS
  N  obj
  L  c1
