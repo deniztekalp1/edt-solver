@@ -692,7 +692,151 @@ ENDATA
 
         assert_eq!(prob.vars[4].var_type, VarType::Integer);
         assert!(prob.vars[4].lb.is_infinite() && prob.vars[4].lb.is_sign_negative());
-        assert_eq!(prob.vars[4].ub, 0.0);
+        assert!(prob.vars[4].ub.is_infinite() && prob.vars[4].ub.is_sign_positive());
         Ok(())
+    }
+
+    #[test]
+    fn mi_bound_leaves_upper_bound_infinite() -> Result<(), MpsError> {
+        let mps = "\
+NAME          mi_ub
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+RHS
+    rhs1      c1         5.0
+BOUNDS
+ MI BND1      x
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!(prob.vars[0].lb.is_infinite() && prob.vars[0].lb.is_sign_negative());
+        assert!(prob.vars[0].ub.is_infinite() && prob.vars[0].ub.is_sign_positive());
+        Ok(())
+    }
+
+    #[test]
+    fn nameless_bounds_handle_three_and_two_token_forms() -> Result<(), MpsError> {
+        let mps = "\
+NAME          nameless_bounds
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+    y         obj       -1.0           c1        1.0
+    z         obj        1.0           c1        1.0
+    w         obj        1.0           c1        1.0
+RHS
+    rhs1      c1        50.0
+BOUNDS
+ UP x         7.0
+ BV y
+ MI z
+ FR w
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!((prob.vars[0].ub - 7.0).abs() < 1e-12);
+        assert_eq!(prob.vars[1].var_type, VarType::Binary);
+        assert!((prob.vars[1].ub - 1.0).abs() < 1e-12);
+        assert!(prob.vars[2].lb.is_infinite() && prob.vars[2].lb.is_sign_negative());
+        assert!(prob.vars[2].ub.is_infinite() && prob.vars[2].ub.is_sign_positive());
+        assert!(prob.vars[3].lb.is_infinite() && prob.vars[3].lb.is_sign_negative());
+        assert!(prob.vars[3].ub.is_infinite() && prob.vars[3].ub.is_sign_positive());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_variable_in_bounds_returns_parse_error() {
+        let mps = "\
+NAME          unknown_bnd
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+RHS
+    rhs1      c1         5.0
+BOUNDS
+ UP BND1      ghost      3.0
+ENDATA
+";
+        assert!(matches!(
+            parse_mps(Cursor::new(mps)),
+            Err(MpsError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn large_infinity_sentinel_bounds_and_rhs_map_to_infinity() -> Result<(), MpsError> {
+        let mps = "\
+NAME          inf_sentinels
+ROWS
+ N  obj
+ L  c1
+ G  c2
+COLUMNS
+    x         obj       -1.0           c1        1.0
+    y         obj        1.0           c2        1.0
+RHS
+    rhs1      c1        1e25
+    rhs1      c2       -1e25
+BOUNDS
+ UP BND1      x         1e20
+ LO BND1      y        -1e20
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!(prob.vars[0].ub.is_infinite() && prob.vars[0].ub.is_sign_positive());
+        assert!(prob.vars[1].lb.is_infinite() && prob.vars[1].lb.is_sign_negative());
+        assert!(prob.rows[0].rhs.is_infinite() && prob.rows[0].rhs.is_sign_positive());
+        assert!(prob.rows[1].lhs.is_infinite() && prob.rows[1].lhs.is_sign_negative());
+        Ok(())
+    }
+
+    #[test]
+    fn negative_up_and_ui_bounds_preserve_default_zero_lower_bound() -> Result<(), MpsError> {
+        let mps = "\
+NAME          neg_up
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x         obj       -1.0           c1        1.0
+    y         obj       -1.0           c1        1.0
+RHS
+    rhs1      c1        50.0
+BOUNDS
+ UP BND1      x         -5.0
+ UI BND1      y         -2.0
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert!((prob.vars[0].lb - 0.0).abs() < 1e-12);
+        assert!((prob.vars[0].ub - (-5.0)).abs() < 1e-12);
+        assert!((prob.vars[1].lb - 0.0).abs() < 1e-12);
+        assert!((prob.vars[1].ub - (-2.0)).abs() < 1e-12);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_finite_coefficients_rhs_ranges_and_nan_bounds() {
+        let bad_cases = [
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj nan\n x c1 1\nRHS\n r c1 5\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj inf\n x c1 1\nRHS\n r c1 5\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 nan\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 5\nRANGES\n rg c1 nan\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 5\nBOUNDS\n UP B x nan\nENDATA\n",
+            "NAME t\nROWS\n N obj\n L c1\nCOLUMNS\n x obj 1\n x c1 1\nRHS\n r c1 5\nBOUNDS\n FX B x 1e30\nENDATA\n",
+        ];
+        for case in bad_cases {
+            assert!(
+                matches!(parse_mps(Cursor::new(case)), Err(MpsError::Parse { .. })),
+                "expected parse error for:\n{case}"
+            );
+        }
     }
 }

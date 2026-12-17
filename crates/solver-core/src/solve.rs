@@ -610,4 +610,17 @@ mod tests {
         assert!((d_obj - b_obj).abs() < 1e-6);
         assert!((d_obj - dis_obj).abs() < 1e-6);
     }
+
+    #[test]
+    fn solve_mip_with_nan_time_limit_does_not_panic() {
+        let prob = coupled_knapsack_problem("nan_tl_test", ObjSense::Minimize, 1.0, 5.0);
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                time_limit_s: f64::NAN,
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::Optimal);
+    }
 }

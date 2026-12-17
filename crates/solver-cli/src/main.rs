@@ -721,4 +721,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cli_rejects_invalid_time_limit_values() {
+        use super::Cli;
+        use clap::Parser;
+
+        for bad in ["nan", "NaN", "inf", "-inf", "-1.0"] {
+            assert!(
+                Cli::try_parse_from(["solver", "solve", "dummy.mps", "--time-limit", bad]).is_err(),
+                "solve accepted invalid --time-limit {bad}"
+            );
+            assert!(
+                Cli::try_parse_from(["solver", "lp", "dummy.mps", "--time-limit", bad]).is_err(),
+                "lp accepted invalid --time-limit {bad}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["solver", "solve", "dummy.mps", "--time-limit", "0"]).is_ok(),
+            "solve rejected valid --time-limit 0"
+        );
+    }
 }
