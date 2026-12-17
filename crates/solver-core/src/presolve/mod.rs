@@ -54,14 +54,12 @@ use crate::presolve::{
     substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities},
 };
 use crate::problem::{MipProblem, VarType, Variable};
+use crate::row_activity::{BOUND_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND};
 use crate::stats::PresolvePassStats;
 use crate::toggles::{Component, SolverToggles};
 use std::collections::BTreeMap;
 
-const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
-const INT_ROUND_TOL: f64 = 1e-7;
-const MAX_FINITE_BOUND: f64 = 1e14;
 const MAX_PRESOLVE_ROUNDS: usize = 256;
 const MAX_FAST_SWEEPS_PER_ROUND: usize = 32;
 const MAX_PROBE_VARS: usize = 2_048;

@@ -1,25 +1,10 @@
 //! Lightweight row bound propagation with undo trail for LP-guided diving.
 
 use crate::lp::LpProblem;
-use crate::problem::{MipProblem, VarType};
+use crate::problem::MipProblem;
+use crate::row_activity::{RowActivity, implied_var_bounds, scan};
 use crate::search::heuristics::FEAS_TOL;
 use std::collections::VecDeque;
-
-#[inline]
-fn improved_bounds(nl: f64, nu: f64, cur_l: f64, cur_u: f64) -> (bool, bool) {
-    let imp_l = nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + 1e-7 * (1.0 + cur_l.abs()));
-    let imp_u = nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - 1e-7 * (1.0 + cur_u.abs()));
-    (imp_l, imp_u)
-}
-
-#[inline]
-fn act_without(fin_sum: f64, inf_cnt: u32, term: f64) -> Option<f64> {
-    if term.is_finite() {
-        (inf_cnt == 0).then_some(fin_sum - term)
-    } else {
-        (inf_cnt == 1).then_some(fin_sum)
-    }
-}
 
 pub(super) struct DivePropWork {
     queue: VecDeque<usize>,
@@ -84,27 +69,13 @@ impl DivePropWork {
         let (lb, ub) = bounds;
         let start = lp.row_starts[i];
         let end = lp.row_starts[i + 1];
-        let (mut fin_min, mut fin_max) = (0.0_f64, 0.0_f64);
-        let (mut inf_min, mut inf_max) = (0u32, 0u32);
-
-        for pos in start..end {
-            let (j, a) = (lp.row_cols[pos], lp.row_vals[pos]);
-            let (tmin, tmax) = if a > 0.0 {
-                (a * lb[j], a * ub[j])
-            } else {
-                (a * ub[j], a * lb[j])
-            };
-            if tmin.is_finite() {
-                fin_min += tmin;
-            } else {
-                inf_min += 1;
-            }
-            if tmax.is_finite() {
-                fin_max += tmax;
-            } else {
-                inf_max += 1;
-            }
-        }
+        let act = scan::<false>(&lp.row_cols[start..end], &lp.row_vals[start..end], lb, ub);
+        let RowActivity {
+            fin_min,
+            fin_max,
+            inf_min,
+            inf_max,
+        } = act;
         let (lhs, rhs) = (lp.row_lhs[i], lp.row_rhs[i]);
         if (inf_min == 0 && fin_min > rhs + FEAS_TOL) || (inf_max == 0 && fin_max < lhs - FEAS_TOL)
         {
@@ -119,51 +90,9 @@ impl DivePropWork {
             if a.abs() <= 1e-9 {
                 continue;
             }
-            let (mut nl, mut nu) = (lb[j], ub[j]);
-            if rhs.is_finite()
-                && let Some(mwo) = act_without(
-                    fin_min,
-                    inf_min,
-                    if a > 0.0 { a * lb[j] } else { a * ub[j] },
-                )
+            if let Some((eff_l, eff_u)) =
+                implied_var_bounds(reduced.vars[j].var_type, act, lhs, rhs, a, lb[j], ub[j])
             {
-                let b = (rhs - mwo) / a;
-                if b.is_finite() && b.abs() <= 1e14 {
-                    if a > 0.0 {
-                        nu = nu.min(b);
-                    } else {
-                        nl = nl.max(b);
-                    }
-                }
-            }
-            if lhs.is_finite()
-                && let Some(mwo) = act_without(
-                    fin_max,
-                    inf_max,
-                    if a > 0.0 { a * ub[j] } else { a * lb[j] },
-                )
-            {
-                let b = (lhs - mwo) / a;
-                if b.is_finite() && b.abs() <= 1e14 {
-                    if a > 0.0 {
-                        nl = nl.max(b);
-                    } else {
-                        nu = nu.min(b);
-                    }
-                }
-            }
-            if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
-                if nl.is_finite() && nl > lb[j] + 1e-9 {
-                    nl = (nl - 1e-7).ceil();
-                }
-                if nu.is_finite() && nu < ub[j] - 1e-9 {
-                    nu = (nu + 1e-7).floor();
-                }
-            }
-            let (imp_l, imp_u) = improved_bounds(nl, nu, lb[j], ub[j]);
-            if imp_l || imp_u {
-                let eff_l = if imp_l { nl } else { lb[j] };
-                let eff_u = if imp_u { nu } else { ub[j] };
                 if eff_l > eff_u + 1e-9 {
                     return false;
                 }

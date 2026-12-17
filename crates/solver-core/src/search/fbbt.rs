@@ -366,7 +366,18 @@ impl FbbtWork {
         let (lb, ub) = bounds;
         let start = lp.row_starts[i];
         let end = lp.row_starts[i + 1];
-        let (fin_min, fin_max, inf_min, inf_max) = compute_row_bounds(lp, start, end, lb, ub);
+        let act = crate::row_activity::scan::<false>(
+            &lp.row_cols[start..end],
+            &lp.row_vals[start..end],
+            lb,
+            ub,
+        );
+        let crate::row_activity::RowActivity {
+            fin_min,
+            fin_max,
+            inf_min,
+            inf_max,
+        } = act;
 
         let lhs = lp.row_lhs[i];
         let rhs = lp.row_rhs[i];
@@ -404,50 +415,15 @@ impl FbbtWork {
             if a.abs() <= 1e-9 {
                 continue;
             }
-            let (mut nl, mut nu) = (lb[j], ub[j]);
-            let (mut nl_from_rhs, mut nu_from_rhs) = (false, false);
-            if check_rhs
-                && let Some(mwo) = activity_without(
-                    fin_min,
-                    inf_min,
-                    if a > 0.0 { a * lb[j] } else { a * ub[j] },
-                )
-            {
-                let (prev_nl, prev_nu) = (nl, nu);
-                let b = (rhs - mwo) / a;
-                if b.is_finite() && b.abs() <= 1e14 {
-                    if a > 0.0 {
-                        nu = nu.min(b);
-                    } else {
-                        nl = nl.max(b);
-                    }
-                }
-                nl_from_rhs |= nl > prev_nl;
-                nu_from_rhs |= nu < prev_nu;
-            }
-            if check_lhs
-                && let Some(mwo) = activity_without(
-                    fin_max,
-                    inf_max,
-                    if a > 0.0 { a * ub[j] } else { a * lb[j] },
-                )
-            {
-                let (prev_nl, prev_nu) = (nl, nu);
-                let b = (lhs - mwo) / a;
-                if b.is_finite() && b.abs() <= 1e14 {
-                    if a > 0.0 {
-                        nl = nl.max(b);
-                    } else {
-                        nu = nu.min(b);
-                    }
-                }
-                if nl > prev_nl {
-                    nl_from_rhs = false;
-                }
-                if nu < prev_nu {
-                    nu_from_rhs = false;
-                }
-            }
+            let (nl, nu) = act.derive(
+                check_lhs.then_some(lhs),
+                check_rhs.then_some(rhs),
+                a,
+                lb[j],
+                ub[j],
+            );
+            let nl_from_rhs = a < 0.0 && nl > lb[j];
+            let nu_from_rhs = a > 0.0 && nu < ub[j];
             match self.apply_row_var_update(
                 reduced,
                 lp,
@@ -604,46 +580,6 @@ fn row_sides_can_tighten(
     (check_rhs, check_lhs)
 }
 
-fn compute_row_bounds(
-    lp: &LpProblem,
-    start: usize,
-    end: usize,
-    lb: &[f64],
-    ub: &[f64],
-) -> (f64, f64, u32, u32) {
-    let (mut fin_min, mut fin_max) = (0.0_f64, 0.0_f64);
-    let (mut inf_min, mut inf_max) = (0u32, 0u32);
-    for pos in start..end {
-        let j = lp.row_cols[pos];
-        let a = lp.row_vals[pos];
-        let (tmin, tmax) = if a > 0.0 {
-            (a * lb[j], a * ub[j])
-        } else {
-            (a * ub[j], a * lb[j])
-        };
-        if tmin.is_finite() {
-            fin_min += tmin;
-        } else {
-            inf_min += 1;
-        }
-        if tmax.is_finite() {
-            fin_max += tmax;
-        } else {
-            inf_max += 1;
-        }
-    }
-    (fin_min, fin_max, inf_min, inf_max)
-}
-
-#[inline]
-fn activity_without(fin_sum: f64, inf_cnt: u32, term: f64) -> Option<f64> {
-    if term.is_finite() {
-        (inf_cnt == 0).then_some(fin_sum - term)
-    } else {
-        (inf_cnt == 1).then_some(fin_sum)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +693,90 @@ mod tests {
         );
         assert_eq!(out3, ProbePropOutcome::Feasible { tightened: true });
         assert!((lb3[1] - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn signed_and_infinite_bound_trails_record_exact_source_side() {
+        let var = |name: &str, lb: f64, ub: f64| Variable {
+            name: name.to_string(),
+            var_type: VarType::Continuous,
+            lb,
+            ub,
+            obj: 0.0,
+        };
+        let vars = vec![
+            var("x0", f64::NEG_INFINITY, f64::INFINITY),
+            var("x1", 0.0, 2.0),
+            var("x2", 0.0, 10.0),
+            var("y0", f64::NEG_INFINITY, f64::INFINITY),
+            var("y1", 0.0, 10.0),
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "r_pos".to_string(),
+                sense: RowSense::Le,
+                lhs: 2.0,
+                rhs: 8.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![2.0, -3.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r_neg".to_string(),
+                sense: RowSense::Le,
+                lhs: 1.0,
+                rhs: 5.0,
+                cols: vec![ColIdx(3), ColIdx(4)],
+                vals: vec![-2.0, 1.0],
+            },
+        ];
+        let mip = MipProblem::new(
+            "source_side".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&mip, None, None);
+        let mut lb = vec![f64::NEG_INFINITY, 0.0, 0.0, f64::NEG_INFINITY, 1.0];
+        let mut ub = vec![f64::INFINITY, 2.0, 0.0, f64::INFINITY, 1.0];
+        let changes = vec![
+            BoundChange {
+                col: 2,
+                is_lower: false,
+                bound: 0.0,
+                from_rc_fix: false,
+            },
+            BoundChange {
+                col: 4,
+                is_lower: true,
+                bound: 1.0,
+                from_rc_fix: false,
+            },
+        ];
+        let mut conflicts = ConflictPool::new(mip.vars.len());
+        let mut work = FbbtWork::new(lp.num_rows);
+        work.trail.clear(mip.vars.len());
+
+        assert!(work.propagate_trailed(&mip, &lp, &mut lb, &mut ub, &changes, &mut conflicts));
+        assert!((lb[0] - 1.0).abs() < 1e-9);
+        assert!((ub[0] - 7.0).abs() < 1e-9);
+        assert!((lb[3] - (-2.0)).abs() < 1e-9);
+        assert!((ub[3] - 0.0).abs() < 1e-9);
+
+        let find_side = |col: u32, is_lower: bool| {
+            work.trail.entries.iter().find_map(|e| {
+                (e.col == col && e.is_lower == is_lower)
+                    .then_some(e.reason)
+                    .and_then(|r| match r {
+                        TrailReason::Row { from_rhs, .. } => Some(from_rhs),
+                        _ => None,
+                    })
+            })
+        };
+        assert_eq!(find_side(0, true), Some(false));
+        assert_eq!(find_side(0, false), Some(true));
+        assert_eq!(find_side(3, true), Some(true));
+        assert_eq!(find_side(3, false), Some(false));
     }
 }
