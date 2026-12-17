@@ -112,6 +112,8 @@ impl SparseVec {
     }
 }
 
+mod footprint;
+
 impl BasisFactor {
     /// Creates an empty factorization for dimension `dim` (representing the identity matrix).
     #[must_use]
