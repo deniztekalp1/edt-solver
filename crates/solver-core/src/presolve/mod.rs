@@ -28,6 +28,7 @@ mod singleton_ineq;
 mod sparsify;
 mod state;
 mod substitutions;
+mod witness;
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
@@ -111,6 +112,8 @@ pub struct PresolveOutput {
     /// Globally valid 2-literal binary conflicts `(c0, v0, c1, v1)` (in reduced variable indices)
     /// meaning `!(x[c0] == v0 && x[c1] == v1)`, exported from probing, implications, and cliques.
     pub binary_conflicts: Vec<(usize, bool, usize, bool)>,
+    /// Transformed debug witness (when a `--debug-solution` was provided), valid on `reduced`.
+    pub debug_sol: Option<DebugSolution>,
 }
 
 /// Runs sound presolve reductions on `problem`.
@@ -719,7 +722,11 @@ mod tests {
             }],
         );
         let dbg = DebugSolution::new(vec![1.0, 0.0], 1e-6);
-        let out = presolve_mip(&prob, Some(&dbg));
+        let mut toggles = SolverToggles::default();
+        toggles.disable(Component::SingletonCol);
+        toggles.disable(Component::ParallelCols);
+        toggles.disable(Component::DomCols);
+        let out = presolve_mip_with_options(&prob, Some(&dbg), Budget::unbounded(), &toggles);
         assert_eq!(out.status, PresolveStatus::Reduced);
         assert!(out.stats.coeffs_tightened >= 2);
         assert!((out.reduced.rows[0].rhs - 2.0).abs() < 1e-9);
@@ -1192,6 +1199,7 @@ mod tests {
                 mk_bin("x2", -2.0),
                 mk_bin("x3", -4.0),
                 mk_bin("x4", -1.0),
+                mk_bin("x5", -0.5),
             ],
             vec![
                 ConstraintRow {
@@ -1220,7 +1228,6 @@ mod tests {
                     cols: vec![ColIdx(2), ColIdx(3), ColIdx(4)],
                     vals: vec![1.0, 1.0, 1.0],
                 },
-                // Coupling row preventing dual-locking from fixing everything:
                 ConstraintRow {
                     name: "r_cov".into(),
                     sense: RowSense::Ge,
@@ -1229,10 +1236,25 @@ mod tests {
                     cols: vec![ColIdx(1), ColIdx(3), ColIdx(4)],
                     vals: vec![1.0, 1.0, 1.0],
                 },
+                ConstraintRow {
+                    name: "r_knap_u".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 5.0,
+                    cols: vec![ColIdx(1), ColIdx(2), ColIdx(3), ColIdx(4), ColIdx(5)],
+                    vals: vec![2.0, 3.0, 2.0, 4.0, 3.0],
+                },
+                ConstraintRow {
+                    name: "r_knap_l".into(),
+                    sense: RowSense::Ge,
+                    lhs: 2.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(1), ColIdx(2), ColIdx(3), ColIdx(4), ColIdx(5)],
+                    vals: vec![1.0, 2.0, 3.0, 2.0, 4.0],
+                },
             ],
         );
-        // Valid optimal-like debug solution: fixed0=1, x1=1, x2=1, x3=0, x4=0 (obj = -5).
-        let dbg = DebugSolution::new(vec![1.0, 1.0, 1.0, 0.0, 0.0], 1e-6);
+        let dbg = DebugSolution::new(vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 1e-6);
         let mut toggles = SolverToggles::default();
         toggles.disable(Component::Probing);
         let out = presolve_mip_with_options(&prob, Some(&dbg), Budget::unbounded(), &toggles);
@@ -1241,12 +1263,12 @@ mod tests {
             !out.binary_conflicts.is_empty(),
             "expected structural implications/cliques to populate binary_conflicts"
         );
-        // Every exported conflict must reference valid reduced indices and hold on dbg.
+        let witness = out.debug_sol.as_ref().unwrap_or(&dbg);
         let n_red = out.reduced.num_vars();
         for &(r0, v0, r1, v1) in &out.binary_conflicts {
             assert!(r0 < r1 && r1 < n_red);
-            let x0 = dbg.values[out.map.reduced_to_orig[r0]] > 0.5;
-            let x1 = dbg.values[out.map.reduced_to_orig[r1]] > 0.5;
+            let x0 = witness.values[out.map.reduced_to_orig[r0]] > 0.5;
+            let x1 = witness.values[out.map.reduced_to_orig[r1]] > 0.5;
             assert!(
                 !(x0 == v0 && x1 == v1),
                 "exported conflict ({r0}={v0}, {r1}={v1}) violated by debug_sol"

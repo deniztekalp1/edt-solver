@@ -911,8 +911,14 @@ mod tests {
             map: &pre.map,
             initial_conflicts: &pre.binary_conflicts,
         };
-        let out =
-            run_branch_and_bound(&sp, &cfg, Some(&dbg), Budget::unbounded(), Vec::new(), None);
+        let out = run_branch_and_bound(
+            &sp,
+            &cfg,
+            pre.debug_sol.as_ref().or(Some(&dbg)),
+            Budget::unbounded(),
+            Vec::new(),
+            None,
+        );
         assert_eq!(out.status, SolveStatus::Optimal);
         assert!((out.primal_bound.unwrap_or(0.0) - (-13.0)).abs() < 1e-6);
     }

@@ -13,7 +13,7 @@ const MAX_DOM_WORK: usize = 5_000_000;
 const MAX_EQ_DOM_BUCKET: usize = 256;
 
 /// Pass D2: Eliminates redundant/subset-partitioning rows (primal-exact) and
-/// subset-dominated binary/equality-sharing columns (dual-valid, skipped with `--debug-solution`).
+/// subset-dominated binary/equality-sharing columns (dual-valid, witness-verified under paranoia).
 pub(super) fn run_dominated_rows_and_cols(
     st: &mut PresolveState<'_>,
     budget: Budget,
@@ -23,14 +23,10 @@ pub(super) fn run_dominated_rows_and_cols(
         PassResult::Changed => true,
         PassResult::Unchanged => false,
     };
-    if st.debug_sol.is_none() && !budget.is_time_exceeded() && eliminate_dominated_cols(st, budget)
-    {
+    if !budget.is_time_exceeded() && eliminate_dominated_cols(st, budget) {
         changed = true;
     }
-    if st.debug_sol.is_none()
-        && !budget.is_time_exceeded()
-        && eliminate_eq_dominated_cols(st, budget)
-    {
+    if !budget.is_time_exceeded() && eliminate_eq_dominated_cols(st, budget) {
         changed = true;
     }
     if changed {
@@ -188,7 +184,7 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
         };
         let dsig2 = graph.down_sig[j2];
         let usig2 = graph.up_sig[j2];
-        let mut dominated = false;
+        let mut dom_col: Option<usize> = None;
         for &j1 in &graph.down_row_cols[pivot_r] {
             if j1 == j2 || !graph.is_cover_bin[j1] || st.is_fixed(j1) {
                 continue;
@@ -218,17 +214,21 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
             }
             work += d2.len() + u1.len();
             if is_up_dominated(u1, u2) && is_down_dominated(st, d1, d2, &mut row_acts) {
-                dominated = true;
+                dom_col = Some(j1);
                 break;
             }
         }
-        if dominated {
+        if let Some(j1) = dom_col {
+            st.witness_dom_binary_zero(j1, j2);
             st.ub[j2] = 0.0;
             st.stats.bounds_tightened += 1;
             changed = true;
         }
     }
 
+    if changed {
+        st.verify_debug_witness("presolve_dom_cols");
+    }
     changed
 }
 
@@ -435,6 +435,7 @@ fn eliminate_eq_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bo
                     if !pair_sum_fits_ub(st, j1, j2, &tables, &mut row_acts) {
                         continue;
                     }
+                    st.witness_transfer_to_dom(j1, j2, st.lb[j2], 1.0, "presolve_eq_dom_cols");
                     st.ub[j2] = st.lb[j2];
                     st.stats.bounds_tightened += 1;
                     used_as_dom[j1] = true;
@@ -444,6 +445,9 @@ fn eliminate_eq_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bo
             }
         }
         start = end;
+    }
+    if changed {
+        st.verify_debug_witness("presolve_eq_dom_cols");
     }
     changed
 }

@@ -56,7 +56,8 @@ pub(super) fn run_root_rc_fix_loop(
             orig_sense: env.orig_problem.obj_sense,
             inc_min_obj: best_min,
         };
-        let fixed = apply_root_reduced_cost_fixing(&rc_in, &st.map, &mut iter.lp, env.debug_sol);
+        let fixed =
+            apply_root_reduced_cost_fixing(&rc_in, &st.map, &mut iter.lp, st.debug_sol.as_ref());
         if fixed == 0 {
             break;
         }
@@ -195,7 +196,7 @@ fn run_rc_recut_and_rins(
             &mut iter.lp,
             &mut iter.root_sol.basis,
             &iter.root_sol.primal,
-            env.debug_sol,
+            st.debug_sol.as_ref(),
             &mut st.metrics.lp_iters,
             &mut st.metrics.telemetry,
         );
@@ -312,7 +313,10 @@ pub(super) fn try_root_restart(
         tightened.vars[j].lb = lp.col_lb[j];
         tightened.vars[j].ub = lp.col_ub[j];
     }
-    let sub_dbg = env.debug_sol.map(|d| d.project(&st.map.reduced_to_orig));
+    let sub_dbg = st
+        .debug_sol
+        .as_ref()
+        .map(|d| d.project(&st.map.reduced_to_orig));
     let re_pre = presolve_mip_with_options(
         &tightened,
         sub_dbg.as_ref(),
@@ -350,7 +354,27 @@ pub(super) fn try_root_restart(
         }
         PresolveStatus::Reduced => {
             if re_pre.reduced.num_vars() < st.reduced.num_vars() {
-                st.map = st.map.compose(&re_pre.map);
+                let old_map = &st.map;
+                let new_map = old_map.compose(&re_pre.map);
+                if let (Some(cur_dbg), Some(re_dbg)) =
+                    (st.debug_sol.as_mut(), re_pre.debug_sol.as_ref())
+                {
+                    for &mid_j in &re_pre.map.reduced_to_orig {
+                        let orig_j = old_map.reduced_to_orig[mid_j];
+                        if let Some(&v) = re_dbg.values.get(mid_j)
+                            && let Some(slot) = cur_dbg.values.get_mut(orig_j)
+                        {
+                            *slot = v;
+                        }
+                    }
+                    let x_red: Vec<f64> = new_map
+                        .reduced_to_orig
+                        .iter()
+                        .map(|&orig_j| cur_dbg.values.get(orig_j).copied().unwrap_or(0.0))
+                        .collect();
+                    cur_dbg.set_orig_values(new_map.unmap_solution(&x_red));
+                }
+                st.map = new_map;
                 st.reduced = re_pre.reduced;
                 st.init_conflicts = re_pre.binary_conflicts;
                 RestartAction::Restart

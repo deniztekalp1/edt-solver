@@ -1,7 +1,6 @@
 //! Dual-locking variable fixing and single-lock inequality tightening to equality.
 
 use crate::budget::Budget;
-use crate::index::ColIdx;
 use crate::presolve::BOUND_TOL;
 use crate::presolve::state::{PresolveState, RowActivity, compute_row_activity};
 use crate::presolve::substitutions::is_exact_int_row_pivot;
@@ -72,45 +71,28 @@ pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>, budget: Budget) -> 
         ObjSense::Maximize => -1.0,
     };
 
-    let allow_zero_cost = st.debug_sol.is_none();
     let mut changed = false;
     for j in 0..n {
         if st.substituted[j] || (st.ub[j] - st.lb[j]).abs() <= BOUND_TOL {
             continue;
         }
         let c_min = obj_sign * st.work_obj[j];
-        let fix_lb = locks.down[j] == 0
-            && st.lb[j].is_finite()
-            && (c_min > 1e-9 || (allow_zero_cost && c_min >= 0.0));
-        let fix_ub = !fix_lb
-            && locks.up[j] == 0
-            && st.ub[j].is_finite()
-            && (c_min < -1e-9 || (allow_zero_cost && c_min <= 0.0));
+        let fix_lb = locks.down[j] == 0 && st.lb[j].is_finite() && c_min >= 0.0;
+        let fix_ub = !fix_lb && locks.up[j] == 0 && st.ub[j].is_finite() && c_min <= 0.0;
         if fix_lb {
-            if let Some(dbg) = st.debug_sol {
-                dbg.check_var_bound(
-                    ColIdx(j as u32),
-                    st.lb[j],
-                    st.lb[j],
-                    "presolve_dual_lock_lb",
-                );
-            }
+            st.witness_fix_var(j, st.lb[j], "presolve_dual_lock_lb");
             st.ub[j] = st.lb[j];
             st.stats.bounds_tightened += 1;
             changed = true;
         } else if fix_ub {
-            if let Some(dbg) = st.debug_sol {
-                dbg.check_var_bound(
-                    ColIdx(j as u32),
-                    st.ub[j],
-                    st.ub[j],
-                    "presolve_dual_lock_ub",
-                );
-            }
+            st.witness_fix_var(j, st.ub[j], "presolve_dual_lock_ub");
             st.lb[j] = st.ub[j];
             st.stats.bounds_tightened += 1;
             changed = true;
         }
+    }
+    if changed {
+        st.verify_debug_witness("presolve_dual_locking");
     }
     changed
 }
@@ -122,9 +104,6 @@ pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>, budget: Budget) -> 
 /// is tightened to an equality. Simultaneous tightenings in one pass forbid any pivot `j_a` from
 /// appearing in any other tightened row `r_b` (`a != b`), keeping every move independent.
 pub(super) fn tighten_single_lock_rows_to_eq(st: &mut PresolveState<'_>, budget: Budget) -> bool {
-    if st.debug_sol.is_some() {
-        return false;
-    }
     let Some(locks) = compute_var_locks(st, budget) else {
         return false;
     };
@@ -166,17 +145,28 @@ pub(super) fn tighten_single_lock_rows_to_eq(st: &mut PresolveState<'_>, budget:
         }) else {
             continue;
         };
-        if st.row_rhs[r].is_finite() {
+        let bound = if st.row_rhs[r].is_finite() {
             st.row_lhs[r] = st.row_rhs[r];
+            st.row_rhs[r]
         } else {
             st.row_rhs[r] = st.row_lhs[r];
-        }
+            st.row_lhs[r]
+        };
+        st.witness_solve_row_for_col(r, j, bound, "presolve_single_lock_eq");
+        st.check_row_paranoia(
+            r,
+            "presolve_single_lock_eq_le",
+            "presolve_single_lock_eq_ge",
+        );
         row_tightened[r] = true;
         col_is_pivot[j] = true;
         for &c in &st.row_cols[r] {
             col_in_tightened[c] = true;
         }
         changed = true;
+    }
+    if changed {
+        st.verify_debug_witness("presolve_single_lock_eq");
     }
     changed
 }

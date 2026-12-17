@@ -359,7 +359,7 @@ fn fix_clique_contradictions(st: &mut PresolveState<'_>, table: &CliqueTable) ->
         if nl > nu + BOUND_TOL {
             return PassResult::Infeasible;
         }
-        if let Some(dbg) = st.debug_sol {
+        if let Some(dbg) = st.debug_sol.as_ref() {
             dbg.check_var_bound(ColIdx(col as u32), nl, nu, "presolve_clique_contra");
         }
         st.lb[col] = nl;
@@ -681,6 +681,10 @@ mod tests {
 
     #[test]
     fn fbbt_tightens_free_variable_bounds_from_singleton_ranged_row() {
+        use crate::budget::Budget;
+        use crate::presolve::fbbt::run_fbbt_and_coeff_tightening;
+        use crate::presolve::state::PresolveState;
+
         let prob = MipProblem::new(
             "free_var_fbbt".into(),
             "obj".into(),
@@ -703,10 +707,20 @@ mod tests {
             }],
         );
         let dbg = DebugSolution::new(vec![10.0], 1e-6);
-        let pre = presolve_mip(&prob, Some(&dbg));
-        assert_eq!(pre.reduced.rows.len(), 0);
-        assert!((pre.orig_lb[0] - 0.0).abs() < 1e-9);
-        assert!((pre.orig_ub[0] - 20.0).abs() < 1e-9);
+        let Ok(mut st) = PresolveState::init(&prob, Some(&dbg)) else {
+            return;
+        };
+        let mut cache = None;
+        let _ = run_fbbt_and_coeff_tightening(&mut st, Budget::unbounded(), &mut cache);
+        assert!(!st.active_rows[0]);
+        assert!((st.lb[0] - 0.0).abs() < 1e-9);
+        assert!((st.ub[0] - 20.0).abs() < 1e-9);
+
+        let pre_dbg = presolve_mip(&prob, Some(&dbg));
+        let pre_none = presolve_mip(&prob, None);
+        assert_eq!(pre_dbg.status, pre_none.status);
+        assert_eq!(pre_dbg.reduced.rows.len(), 0);
+        assert!((pre_dbg.orig_lb[0] - 0.0).abs() < 1e-9);
     }
 
     #[test]

@@ -20,7 +20,9 @@ pub(super) enum PassResult {
 /// Shared working state mutated across presolve passes.
 pub(super) struct PresolveState<'a> {
     pub(super) problem: &'a MipProblem,
-    pub(super) debug_sol: Option<&'a DebugSolution>,
+    pub(super) debug_sol: Option<DebugSolution>,
+    #[cfg(feature = "paranoia")]
+    pub(super) orig_debug_min_obj: Option<f64>,
     pub(super) stats: PresolveStats,
     pub(super) lb: Vec<f64>,
     pub(super) ub: Vec<f64>,
@@ -74,9 +76,13 @@ impl<'a> PresolveState<'a> {
             })
             .unzip();
 
+        #[cfg(feature = "paranoia")]
+        let orig_debug_min_obj = debug_sol.map(|d| d.min_obj(problem));
         Ok(Self {
             problem,
-            debug_sol,
+            debug_sol: debug_sol.cloned(),
+            #[cfg(feature = "paranoia")]
+            orig_debug_min_obj,
             stats,
             lb,
             ub,
@@ -139,19 +145,6 @@ impl<'a> PresolveState<'a> {
             }
         }
         nnz
-    }
-
-    pub(super) fn check_row_paranoia(&self, i: usize, le_label: &str, ge_label: &str) {
-        if let Some(dbg) = self.debug_sol {
-            let c_idxs: Vec<ColIdx> = self.row_cols[i].iter().map(|&c| ColIdx(c as u32)).collect();
-            if self.row_rhs[i].is_finite() {
-                dbg.check_le_cut(&c_idxs, &self.row_vals[i], self.row_rhs[i], le_label);
-            }
-            if self.row_lhs[i].is_finite() {
-                let neg_v: Vec<f64> = self.row_vals[i].iter().map(|&v| -v).collect();
-                dbg.check_le_cut(&c_idxs, &neg_v, -self.row_lhs[i], ge_label);
-            }
-        }
     }
 
     pub(super) fn build_col_incidence_budgeted(
@@ -288,6 +281,7 @@ impl<'a> PresolveState<'a> {
     }
 
     pub(super) fn finalize(mut self) -> PresolveOutput {
+        self.verify_debug_witness("presolve_finalize");
         let n = self.num_vars();
         let mut fixed_values: Vec<Option<f64>> = vec![None; n];
         let mut orig_to_reduced: Vec<Option<usize>> = vec![None; n];
@@ -329,7 +323,7 @@ impl<'a> PresolveState<'a> {
             orig_num_vars: n,
             reduced_to_orig,
             fixed_values,
-            postsolve_ops: self.postsolve_ops,
+            postsolve_ops: std::mem::take(&mut self.postsolve_ops),
         };
         let reduced = MipProblem::new(
             self.problem.name.clone(),
@@ -341,32 +335,7 @@ impl<'a> PresolveState<'a> {
         );
 
         if reduced.num_vars() == 0 {
-            let orig_vals = map.unmap_solution(&[]);
-            let feasible = self.problem.rows.iter().all(|row| {
-                if row.sense == RowSense::Free {
-                    return true;
-                }
-                let act: f64 = row
-                    .cols
-                    .iter()
-                    .zip(row.vals.iter())
-                    .map(|(&c, &a)| a * orig_vals[c.as_usize()])
-                    .sum();
-                act >= row.lhs - FEAS_TOL && act <= row.rhs + FEAS_TOL
-            });
-            if feasible {
-                return PresolveOutput {
-                    status: PresolveStatus::Solved,
-                    reduced,
-                    map,
-                    stats: self.stats,
-                    fixed_solution: Some(orig_vals),
-                    orig_lb: self.lb,
-                    orig_ub: self.ub,
-                    binary_conflicts: Vec::new(),
-                };
-            }
-            return infeasible_output(self.problem, self.lb, self.ub, self.stats);
+            return self.finalize_all_fixed(reduced, map);
         }
 
         let binary_conflicts = remap_binary_conflicts(
@@ -378,8 +347,9 @@ impl<'a> PresolveState<'a> {
             &orig_to_reduced,
             &reduced.vars,
             &map.reduced_to_orig,
-            self.debug_sol,
+            self.debug_sol.as_ref(),
         );
+        let debug_sol = self.finalize_debug_sol(&map, &reduced);
         PresolveOutput {
             status: PresolveStatus::Reduced,
             reduced,
@@ -389,7 +359,41 @@ impl<'a> PresolveState<'a> {
             orig_lb: self.lb,
             orig_ub: self.ub,
             binary_conflicts,
+            debug_sol,
         }
+    }
+
+    fn finalize_all_fixed(self, reduced: MipProblem, map: PresolveMap) -> PresolveOutput {
+        let orig_vals = map.unmap_solution(&[]);
+        let feasible = self.problem.rows.iter().all(|row| {
+            row.sense == RowSense::Free || {
+                let act: f64 = row
+                    .cols
+                    .iter()
+                    .zip(&row.vals)
+                    .map(|(&c, &a)| a * orig_vals[c.as_usize()])
+                    .sum();
+                act >= row.lhs - FEAS_TOL && act <= row.rhs + FEAS_TOL
+            }
+        });
+        if feasible {
+            self.verify_solved_debug_witness(&orig_vals);
+            let debug_sol = self
+                .debug_sol
+                .map(|d| d.with_orig_values(orig_vals.clone()));
+            return PresolveOutput {
+                status: PresolveStatus::Solved,
+                reduced,
+                map,
+                stats: self.stats,
+                fixed_solution: Some(orig_vals),
+                orig_lb: self.lb,
+                orig_ub: self.ub,
+                binary_conflicts: Vec::new(),
+                debug_sol,
+            };
+        }
+        infeasible_output(self.problem, self.lb, self.ub, self.stats)
     }
 
     fn build_reduced_rows(
@@ -416,16 +420,8 @@ impl<'a> PresolveState<'a> {
                     r_vals.push(a);
                 }
             }
-            let new_lhs = if self.row_lhs[i].is_finite() {
-                self.row_lhs[i] - shift
-            } else {
-                self.row_lhs[i]
-            };
-            let new_rhs = if self.row_rhs[i].is_finite() {
-                self.row_rhs[i] - shift
-            } else {
-                self.row_rhs[i]
-            };
+            let shift_b = |b: f64| if b.is_finite() { b - shift } else { b };
+            let (new_lhs, new_rhs) = (shift_b(self.row_lhs[i]), shift_b(self.row_rhs[i]));
 
             if r_cols.is_empty() {
                 if 0.0 < new_lhs - FEAS_TOL || 0.0 > new_rhs + FEAS_TOL {
@@ -435,17 +431,12 @@ impl<'a> PresolveState<'a> {
                 continue;
             }
 
+            let orig_row = self.problem.rows.get(i);
             let sense = match (new_lhs.is_finite(), new_rhs.is_finite()) {
                 (true, true) if (new_rhs - new_lhs).abs() <= 1e-12 => RowSense::Eq,
                 (false, true) => RowSense::Le,
                 (true, false) => RowSense::Ge,
-                (true, true) => {
-                    if i < self.problem.rows.len() {
-                        self.problem.rows[i].sense
-                    } else {
-                        RowSense::Le
-                    }
-                }
+                (true, true) => orig_row.map_or(RowSense::Le, |r| r.sense),
                 (false, false) => RowSense::Free,
             };
             if sense == RowSense::Free {
@@ -453,11 +444,7 @@ impl<'a> PresolveState<'a> {
                 continue;
             }
 
-            let name = if i < self.problem.rows.len() {
-                self.problem.rows[i].name.clone()
-            } else {
-                format!("gf2_{i}")
-            };
+            let name = orig_row.map_or_else(|| format!("gf2_{i}"), |r| r.name.clone());
             reduced_rows.push(ConstraintRow {
                 name,
                 sense,
@@ -641,6 +628,7 @@ pub(super) fn infeasible_output(
         orig_lb,
         orig_ub,
         binary_conflicts: Vec::new(),
+        debug_sol: None,
     }
 }
 

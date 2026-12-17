@@ -422,7 +422,7 @@ fn check_bnb_matches_opt(
     let out = run_branch_and_bound(
         &sp,
         cfg,
-        Some(dbg),
+        pre.debug_sol.as_ref().or(Some(dbg)),
         Budget::wall_clock(15.0),
         Vec::new(),
         None,

@@ -42,6 +42,7 @@ pub(super) struct RootReady {
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
     pub(super) trace: Vec<TraceEvent>,
+    pub(super) debug_sol: Option<DebugSolution>,
 }
 
 pub(super) enum RootOutcome {
@@ -66,6 +67,7 @@ pub(super) struct RootState {
     pub(super) metrics: SearchMetrics,
     pub(super) trace: Vec<TraceEvent>,
     pub(super) root_min_dual: f64,
+    pub(super) debug_sol: Option<DebugSolution>,
 }
 
 pub(super) struct RootIterData {
@@ -88,7 +90,7 @@ fn paranoia_check_root_state(
     check_dual: bool,
     context: &str,
 ) {
-    if let Some(dbg) = env.debug_sol {
+    if let Some(dbg) = st.debug_sol.as_ref() {
         let dbg_better = st
             .inc
             .min_obj
@@ -117,6 +119,7 @@ pub(super) fn solve_root_with_restarts(
         metrics: SearchMetrics::start(),
         trace,
         root_min_dual: f64::NEG_INFINITY,
+        debug_sol: env.debug_sol.cloned(),
     };
 
     let mut restart_idx = 0u32;
@@ -210,6 +213,7 @@ pub(super) fn solve_root_with_restarts(
                     inc: st.inc,
                     metrics: st.metrics,
                     trace: st.trace,
+                    debug_sol: st.debug_sol,
                 }));
             }
         }
@@ -228,7 +232,7 @@ fn solve_root_lp_phase(
             &st.reduced,
             &mut lp,
             &st.map,
-            env.debug_sol,
+            st.debug_sol.as_ref(),
             &mut st.init_conflicts,
         ) else {
             return Err(finish_root_infeasible(st, restart_idx));
@@ -508,7 +512,7 @@ fn apply_root_cuts_phase(
         &mut iter.lp,
         &mut iter.root_sol.basis,
         &iter.root_sol.primal,
-        env.debug_sol,
+        st.debug_sol.as_ref(),
         &mut st.metrics.lp_iters,
         &mut st.metrics.telemetry,
     );

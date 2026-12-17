@@ -46,10 +46,10 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
     }
 
     let mut changed = fix_empty_cols(st, &col_entries, obj_sign);
-
-    // Parallel-column dominance and merging can change non-optimal feasible points or coordinates;
-    // keep them off when checking a specific `--debug-solution`.
-    if st.debug_sol.is_some() || budget.is_time_exceeded() {
+    if budget.is_time_exceeded() {
+        if changed {
+            st.verify_debug_witness("presolve_parallel_cols");
+        }
         return changed;
     }
 
@@ -71,6 +71,9 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
         buckets.push((col_entries[j].len(), h, j));
     }
     if buckets.len() < 2 {
+        if changed {
+            st.verify_debug_witness("presolve_parallel_cols");
+        }
         return changed;
     }
     buckets.sort_unstable();
@@ -102,6 +105,9 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
         start = end;
     }
 
+    if changed {
+        st.verify_debug_witness("presolve_parallel_cols");
+    }
     changed
 }
 
@@ -120,7 +126,7 @@ fn fix_empty_cols(
             Some(st.lb[j])
         } else if c_min < -1e-9 && st.ub[j].is_finite() {
             Some(st.ub[j])
-        } else if c_min.abs() <= 1e-9 && st.debug_sol.is_none() {
+        } else if c_min.abs() <= 1e-9 {
             if st.lb[j].is_finite() {
                 Some(st.lb[j])
             } else if st.ub[j].is_finite() {
@@ -132,6 +138,7 @@ fn fix_empty_cols(
             None
         };
         if let Some(v) = target {
+            st.witness_fix_var(j, v, "presolve_empty_col");
             st.lb[j] = v;
             st.ub[j] = v;
             st.stats.bounds_tightened += 1;
@@ -227,6 +234,13 @@ fn reduce_continuous_group(
             }
             let c_other = obj_sign * st.work_obj[other] / s_other;
             if c_dom <= c_other + 1e-11 && st.lb[other].is_finite() {
+                st.witness_transfer_to_dom(
+                    dom,
+                    other,
+                    st.lb[other],
+                    s_other / s_dom,
+                    "presolve_par_cont_p2a",
+                );
                 st.ub[other] = st.lb[other];
                 st.stats.bounds_tightened += 1;
                 changed = true;
@@ -242,6 +256,13 @@ fn reduce_continuous_group(
             }
             let c_other = obj_sign * st.work_obj[other] / s_other;
             if c_dom >= c_other - 1e-11 && st.ub[other].is_finite() {
+                st.witness_transfer_to_dom(
+                    dom,
+                    other,
+                    st.ub[other],
+                    s_other / s_dom,
+                    "presolve_par_cont_p2b",
+                );
                 st.lb[other] = st.ub[other];
                 st.stats.bounds_tightened += 1;
                 changed = true;
@@ -348,6 +369,7 @@ fn reduce_unit_integer_subgroup(
                     c_other >= -1e-11 && c_best <= c_other + 1e-11
                 };
                 if dominated {
+                    st.witness_dom_binary_zero(best, other);
                     st.ub[other] = 0.0;
                     st.stats.bounds_tightened += 1;
                     changed = true;
@@ -471,6 +493,7 @@ fn apply_parallel_col_merge(
     {
         st.var_types[keep] = VarType::Integer;
     }
+    st.witness_merge_parallel_cols(keep, drop, scale, is_int, "presolve_par_col_merge");
 
     for &(r, _) in &col_entries[drop] {
         if !st.active_rows[r] {
