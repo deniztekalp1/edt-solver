@@ -602,49 +602,9 @@ fn run_parallel_strong_branching(
     best_sb_to_decision(best, extra)
 }
 
-fn run_serial_strong_branching(
-    ctx: &SoundBranchCtx<'_>,
-    state: &mut SoundBranchMut<'_>,
-    sb_cands: &[(usize, f64)],
-) -> Option<BranchDecision> {
-    let node_cap = if ctx.base.depth == 0 { 800u64 } else { 360u64 };
-    let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
-    let (mut node_iters, mut streak) = (0u64, 0u32);
-    let (mut extra, mut best, mut early) = (Vec::new(), None, None);
-    for &(j, fd) in sb_cands {
-        if node_iters >= node_cap || streak >= 4 {
-            break;
-        }
-        let base_iters = *state.lp_iters;
-        let lim = STRONG_BRANCH_ITER_LIMIT as usize;
-        let pair = probe_candidate_pair(
-            state.lp_solver,
-            state.sb_scratch,
-            (ctx, snap.as_ref()),
-            j,
-            |spent| ctx.base.budget.remaining_lp_iters(base_iters + spent, lim) as u64,
-            &mut extra,
-        );
-        *state.lp_iters += pair.iters;
-        *state.sb_lp_iters += pair.iters;
-        node_iters += pair.iters;
-        if pair.exhausted {
-            break;
-        }
-        match apply_sb_eval(ctx, state, (j, fd), &pair, &mut extra, &mut best) {
-            Err(dec) => {
-                early = Some(dec);
-                break;
-            }
-            Ok(true) => streak = 0,
-            Ok(false) => streak += 1,
-        }
-    }
-    if let Some(ref s) = snap {
-        state.lp_solver.restore_probe_snapshot(s);
-    }
-    early.or_else(|| best_sb_to_decision(best, extra))
-}
+mod refine;
+
+use refine::run_serial_strong_branching;
 
 #[cfg(test)]
 mod tests {
