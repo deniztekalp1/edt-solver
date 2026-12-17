@@ -43,7 +43,7 @@ pub(super) enum NodeSelectionMode {
     HybridBalanced,
     /// Incumbent exists with 2% < relative gap <= 5%: short plunges with strong best-bound bias.
     ProofClosing,
-    /// Incumbent exists with relative gap <= 2%: 100% best-bound to close optimality proofs quickly.
+    /// Incumbent exists with relative gap <= 2%: best-bound with short frontier plunging to reuse LU factors.
     PureBestBound,
 }
 
@@ -81,7 +81,7 @@ pub(super) const fn max_plunge_depth_for_mode(mode: NodeSelectionMode) -> u32 {
         NodeSelectionMode::FeasibilitySeeking => MAX_PLUNGE_DEPTH + 4,
         NodeSelectionMode::HybridBalanced => MAX_PLUNGE_DEPTH,
         NodeSelectionMode::ProofClosing => 3,
-        NodeSelectionMode::PureBestBound => 0,
+        NodeSelectionMode::PureBestBound => 2,
     }
 }
 
@@ -89,7 +89,7 @@ pub(super) const fn max_plunge_depth_for_mode(mode: NodeSelectionMode) -> u32 {
 #[inline]
 pub(super) const fn should_force_best_bound(mode: NodeSelectionMode, nodes_processed: u64) -> bool {
     match mode {
-        NodeSelectionMode::PureBestBound => true,
+        NodeSelectionMode::PureBestBound => nodes_processed.is_multiple_of(3),
         NodeSelectionMode::ProofClosing => nodes_processed.is_multiple_of(8),
         NodeSelectionMode::FeasibilitySeeking => nodes_processed.is_multiple_of(16),
         NodeSelectionMode::HybridBalanced => nodes_processed.is_multiple_of(32),
@@ -114,12 +114,34 @@ pub(super) fn pop_adaptive_serial_node(st: &mut TreeState) -> Option<SearchNode>
     st.open_nodes.pop()
 }
 
+/// Returns `true` if `child_dual` stays close enough to the global best open bound
+/// to justify short plunging under `PureBestBound` without drifting from the proof frontier.
+#[inline]
+pub(super) fn within_best_bound_frontier(
+    child_dual: f64,
+    best_open_dual: Option<f64>,
+    inc_min_obj: Option<f64>,
+) -> bool {
+    let Some(best_open) = best_open_dual else {
+        return true;
+    };
+    let gap_margin = inc_min_obj.map_or(0.0, |inc| 0.05 * (inc - best_open).max(0.0));
+    let tol = gap_margin.max(1e-6 * (1.0 + best_open.abs()));
+    child_dual <= best_open + tol
+}
+
 /// Pushes a single preferred child either into `active_plunge` or `open_nodes` per [`NodeSelectionMode`].
 pub(super) fn push_adaptive_single_child(st: &mut TreeState, child: SearchNode) {
     let cur_dual = st.current_dual_bound(Some(child.dual_bound));
     let mode = select_node_mode(st.inc.min_obj, cur_dual);
     let cap = max_plunge_depth_for_mode(mode);
-    if st.plunge_steps < cap {
+    let frontier_ok = mode != NodeSelectionMode::PureBestBound
+        || within_best_bound_frontier(
+            child.dual_bound,
+            st.open_nodes.peek().map(|n| n.dual_bound),
+            st.inc.min_obj,
+        );
+    if st.plunge_steps < cap && frontier_ok {
         st.active_plunge = Some(child);
         st.plunge_steps += 1;
     } else {
@@ -667,16 +689,22 @@ mod tests {
             max_plunge_depth_for_mode(NodeSelectionMode::ProofClosing),
             3
         );
-        // Gap = (100 - 98.5) / 100 = 1.5% -> PureBestBound (0 plunge depth!)
+        // Gap = (100 - 98.5) / 100 = 1.5% -> PureBestBound (short frontier plunge depth 2!)
         assert_eq!(
             select_node_mode(Some(100.0), 98.5),
             NodeSelectionMode::PureBestBound
         );
         assert_eq!(
             max_plunge_depth_for_mode(NodeSelectionMode::PureBestBound),
-            0
+            2
         );
-        assert!(should_force_best_bound(NodeSelectionMode::PureBestBound, 7));
+        assert!(should_force_best_bound(NodeSelectionMode::PureBestBound, 6));
+        assert!(!should_force_best_bound(
+            NodeSelectionMode::PureBestBound,
+            7
+        ));
+        assert!(within_best_bound_frontier(98.55, Some(98.5), Some(100.0)));
+        assert!(!within_best_bound_frontier(98.7, Some(98.5), Some(100.0)));
     }
 
     #[test]

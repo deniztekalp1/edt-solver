@@ -130,6 +130,51 @@ fn compute_reduced_cost_interval(
     ))
 }
 
+/// Fast rigorous Higham error-bound enclosure for `c_j - sum_k a_{i_k, j} * y_{i_k}`.
+///
+/// Uses a single IEEE-754 accumulation pass plus an outward-rounded Higham `(k + 2) * 1.15e-16`
+/// bound on `|obj_j| + sum |a_k * y_k|` and subnormal floor `(k + 1) * f64::MIN_POSITIVE`.
+/// Callers fall back to [`compute_reduced_cost_interval`] whenever cancellation, giant variable
+/// bounds, or an unbounded sign ambiguity makes the fast enclosure wider than `1e-10`.
+#[inline]
+fn compute_reduced_cost_interval_fast(
+    obj_j: f64,
+    col_rows: &[usize],
+    col_vals: &[f64],
+    row_duals: &[f64],
+) -> Option<(f64, f64, f64)> {
+    const MAX_FAST_TERMS: usize = 10_000_000;
+    if !obj_j.is_finite() || col_rows.len() > MAX_FAST_TERMS {
+        return None;
+    }
+    let mut sum = obj_j;
+    let mut abs_sum = obj_j.abs();
+    let mut k = 0usize;
+    for (&r, &a) in col_rows.iter().zip(col_vals.iter()) {
+        let y = row_duals[r];
+        if !a.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if a == 0.0 || y == 0.0 {
+            continue;
+        }
+        let p = (-a) * y;
+        sum += p;
+        abs_sum += p.abs();
+        k += 1;
+    }
+    if !sum.is_finite() || !abs_sum.is_finite() {
+        return None;
+    }
+    if k == 0 {
+        return Some((sum, sum, sum));
+    }
+    let err = ((k + 2) as f64) * 1.15e-16 * abs_sum + ((k + 1) as f64) * f64::MIN_POSITIVE;
+    let d_lo = (sum - err).next_down();
+    let d_hi = (sum + err).next_up();
+    (d_lo.is_finite() && d_hi.is_finite()).then_some((sum, d_lo, d_hi))
+}
+
 /// Computes exact unscaled reduced costs and a Neumaier-Shcherbina safe dual lower bound
 /// (in minimization canonical form) from already-clamped `row_duals`.
 pub(crate) fn compute_unscaled_rc_and_safe_dual(
@@ -143,16 +188,35 @@ pub(crate) fn compute_unscaled_rc_and_safe_dual(
         .filter(|v| v.is_finite());
     for j in 0..input.obj.len() {
         let (s, e) = (input.col_starts[j], input.col_starts[j + 1]);
-        if let Some((mid, d_lo, d_hi)) = compute_reduced_cost_interval(
-            input.obj[j],
-            &input.col_rows[s..e],
-            &input.col_vals[s..e],
-            row_duals,
-        ) {
+        let rows = &input.col_rows[s..e];
+        let vals = &input.col_vals[s..e];
+        let lb = input.col_lb[j];
+        let ub = input.col_ub[j];
+        let fast = compute_reduced_cost_interval_fast(input.obj[j], rows, vals, row_duals);
+        let needs_exact = match fast {
+            None => true,
+            Some((mid, d_lo, d_hi)) => {
+                let width = d_hi - d_lo;
+                let inf_ambiguous =
+                    (d_lo < 0.0 && d_hi > 0.0) && (!lb.is_finite() || !ub.is_finite());
+                let scale = if lb.is_finite() && ub.is_finite() {
+                    lb.abs().max(ub.abs())
+                } else {
+                    1.0
+                };
+                inf_ambiguous || width * scale > 1e-10 || width > 1e-10 * (1.0 + mid.abs())
+            }
+        };
+        let interval = if needs_exact {
+            compute_reduced_cost_interval(input.obj[j], rows, vals, row_duals)
+        } else {
+            fast
+        };
+        if let Some((mid, d_lo, d_hi)) = interval {
             reduced_costs[j] = mid;
             bound = bound.and_then(|b| {
-                let lo = term_bound_down(d_lo, input.col_lb[j], input.col_ub[j])?;
-                let hi = term_bound_down(d_hi, input.col_lb[j], input.col_ub[j])?;
+                let lo = term_bound_down(d_lo, lb, ub)?;
+                let hi = term_bound_down(d_hi, lb, ub)?;
                 let next = add_directed(b, lo.min(hi), false);
                 next.is_finite().then_some(next)
             });
@@ -262,4 +326,83 @@ pub(crate) fn try_shifted_safe_dual(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let u = ((*state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        2.0 * u - 1.0
+    }
+
+    #[test]
+    fn fast_interval_strictly_encloses_exact_interval_across_random_and_cancelling_columns() {
+        let mut seed = 0x5A17_CAFE_1234_5678u64;
+        let row_duals: Vec<f64> = (0i32..64)
+            .map(|i| {
+                let scale = 10.0_f64.powi((i % 13) - 6);
+                lcg(&mut seed) * scale
+            })
+            .collect();
+
+        for trial in 0..2_000usize {
+            let k = (trial % 24) + 1;
+            let mut rows = Vec::with_capacity(k);
+            let mut vals = Vec::with_capacity(k);
+            let mut approx_dot = 0.0_f64;
+            for j in 0..k {
+                let r = (trial * 7 + j * 3) % row_duals.len();
+                let exp = i32::try_from((trial + j) % 9).unwrap_or(0) - 4;
+                let scale = 10.0_f64.powi(exp);
+                let a = lcg(&mut seed) * scale;
+                rows.push(r);
+                vals.push(a);
+                approx_dot += a * row_duals[r];
+            }
+            // Half the trials test heavy cancellation where obj ≈ a^T y.
+            let obj = if trial % 2 == 0 {
+                approx_dot + lcg(&mut seed) * 1e-12
+            } else {
+                lcg(&mut seed) * 100.0
+            };
+            let fast = compute_reduced_cost_interval_fast(obj, &rows, &vals, &row_duals);
+            let exact = compute_reduced_cost_interval(obj, &rows, &vals, &row_duals);
+            if let (Some((_, flo, fhi)), Some((_, elo, ehi))) = (fast, exact) {
+                assert!(
+                    flo <= elo && ehi <= fhi,
+                    "trial {trial}: fast [{flo:e}, {fhi:e}] failed to enclose exact [{elo:e}, {ehi:e}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn giant_bound_and_cancellation_falls_back_to_exact_and_stays_sound() {
+        let input = SafeDualInput {
+            min_obj_offset: 0.0,
+            obj: &[1.0 - 1e-13],
+            col_lb: &[0.0],
+            col_ub: &[1e12],
+            row_lhs: &[0.0],
+            row_rhs: &[0.0],
+            col_starts: &[0, 1],
+            col_rows: &[0],
+            col_vals: &[1.0],
+        };
+        let row_duals = [1.0];
+        let (rc, safe) = compute_unscaled_rc_and_safe_dual(&input, &row_duals, true);
+        assert!(rc[0] < 0.0);
+        assert!(safe.is_some());
+        if let Some(bound) = safe {
+            assert!(
+                bound <= -0.1 + 1e-9,
+                "bound {bound} must not exceed true optimum -0.1"
+            );
+        }
+    }
 }

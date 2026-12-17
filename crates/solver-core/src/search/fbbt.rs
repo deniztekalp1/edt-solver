@@ -325,19 +325,24 @@ impl FbbtWork {
             }
             return false;
         }
-        if inf_min > 1 && inf_max > 1 {
+        let (check_rhs, check_lhs) =
+            row_sides_can_tighten(lhs, rhs, fin_min, fin_max, inf_min, inf_max);
+        if !check_rhs && !check_lhs {
             return true;
         }
 
         for pos in start..end {
             let j = lp.row_cols[pos];
+            if ub[j] - lb[j] <= BOUND_TOL {
+                continue;
+            }
             let a = lp.row_vals[pos];
             if a.abs() <= 1e-9 {
                 continue;
             }
             let (mut nl, mut nu) = (lb[j], ub[j]);
             let (mut nl_from_rhs, mut nu_from_rhs) = (false, false);
-            if rhs.is_finite()
+            if check_rhs
                 && let Some(mwo) = activity_without(
                     fin_min,
                     inf_min,
@@ -356,7 +361,7 @@ impl FbbtWork {
                 nl_from_rhs |= nl > prev_nl;
                 nu_from_rhs |= nu < prev_nu;
             }
-            if lhs.is_finite()
+            if check_lhs
                 && let Some(mwo) = activity_without(
                     fin_max,
                     inf_max,
@@ -504,6 +509,24 @@ impl FbbtWork {
         }
         true
     }
+}
+
+#[inline]
+fn row_sides_can_tighten(
+    lhs: f64,
+    rhs: f64,
+    fin_min: f64,
+    fin_max: f64,
+    inf_min: u32,
+    inf_max: u32,
+) -> (bool, bool) {
+    let check_rhs = rhs.is_finite()
+        && (inf_min == 1
+            || (inf_min == 0 && (inf_max > 0 || fin_max > rhs - 1e-7 * (1.0 + rhs.abs()))));
+    let check_lhs = lhs.is_finite()
+        && (inf_max == 1
+            || (inf_max == 0 && (inf_min > 0 || fin_min < lhs + 1e-7 * (1.0 + lhs.abs()))));
+    (check_rhs, check_lhs)
 }
 
 fn compute_row_bounds(
