@@ -28,6 +28,7 @@ pub enum Component {
     CliqueCuts,
     ImpliedBoundCuts,
     ZeroHalf,
+    McfCuts,
     Gmi,
     // Search & reformulation
     Symmetry,
@@ -68,6 +69,7 @@ impl Component {
             Self::CliqueCuts => "clique_cuts",
             Self::ImpliedBoundCuts => "implied_bound_cuts",
             Self::ZeroHalf => "zero_half",
+            Self::McfCuts => "mcf_cuts",
             Self::Gmi => "gmi",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
@@ -106,6 +108,7 @@ impl Component {
             "clique_cuts" => Some(Self::CliqueCuts),
             "implied_bound_cuts" => Some(Self::ImpliedBoundCuts),
             "zero_half" => Some(Self::ZeroHalf),
+            "mcf_cuts" => Some(Self::McfCuts),
             "gmi" => Some(Self::Gmi),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
@@ -143,6 +146,7 @@ impl Component {
         Self::CliqueCuts,
         Self::ImpliedBoundCuts,
         Self::ZeroHalf,
+        Self::McfCuts,
         Self::Gmi,
         Self::Symmetry,
         Self::Restarts,
@@ -251,7 +255,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 31);
+        assert_eq!(Component::ALL.len(), 32);
     }
 
     #[test]
