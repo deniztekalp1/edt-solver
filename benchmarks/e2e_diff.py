@@ -47,7 +47,7 @@ FAILURE_TAGS = (
     "numerical_unknown",
 )
 
-SOLVER_ORDER = ("solver", "highs", "scip", "cbc")
+SOLVER_ORDER = ("edt-solver", "solver", "highs", "scip", "cbc")
 
 
 def load_csv_results(path: Path) -> list[bench.RunResult]:
@@ -779,10 +779,14 @@ def compute_bottleneck_pareto(
     by_inst: dict[str, dict[str, bench.RunResult]],
     rivals: list[str],
     time_limit: float,
+    ours_name: str | None = None,
 ) -> dict[str, list[dict]]:
     buckets: dict[str, list[dict]] = {b: [] for b in BOTTLENECK_BUCKETS}
     for inst, smap in sorted(by_inst.items()):
-        s = smap.get("solver")
+        if ours_name is not None:
+            s = smap.get(ours_name)
+        else:
+            s = smap.get(bench.RUST_SOLVER_NAME) or smap.get("solver")
         if s is None:
             continue
         worst_rival: str | None = None
@@ -881,10 +885,13 @@ def format_report(
 
     # 1B. Paired Coverage & Common-Subset Unsolved Gap (valid pairs only)
     paired_all: dict[str, dict] = {}
+    ours_name = next((s for s in solvers if bench.is_rust_solver_name(s)), None)
     rivals = [s for s in ("highs", "scip", "cbc") if s in solvers]
-    if "solver" in solvers and rivals:
+    if ours_name is not None and rivals:
         lines.append("")
-        lines.append("### 1B. Paired Coverage & Common-Subset Gap (`solver` vs Rivals, valid pairs only)")
+        lines.append(
+            f"### 1B. Paired Coverage & Common-Subset Gap (`{ours_name}` vs Rivals, valid pairs only)"
+        )
         lines.append(
             "| Matchup | Valid Pairs | Both | Only Ours (p+inf) | Only Rival (p+inf) | Neither | "
             "Proofs Only Ours / Rival | Common Unsolved Gap (ours vs rival, n) | "
@@ -892,8 +899,8 @@ def format_report(
         )
         lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for rival in rivals:
-            pc = compute_paired_coverage(by_inst, "solver", rival)
-            paired_all[f"solver_vs_{rival}"] = pc
+            pc = compute_paired_coverage(by_inst, ours_name, rival)
+            paired_all[f"{ours_name}_vs_{rival}"] = pc
             if pc["common_unsolved_finite_gaps"] > 0:
                 cg_str = (
                     f"{pc['common_mean_gap_ours_pct']:.2f}% vs "
@@ -909,7 +916,7 @@ def format_report(
             else:
                 gd_str = "— (n=0)"
             lines.append(
-                f"| `solver` vs `{rival}` | {pc['valid_pairs']} | {pc['both_covered']} | "
+                f"| `{ours_name}` vs `{rival}` | {pc['valid_pairs']} | {pc['both_covered']} | "
                 f"{pc['only_ours']} ({pc['only_ours_primal']}p+{pc['only_ours_proof_no_primal']}inf) | "
                 f"{pc['only_rival']} ({pc['only_rival_primal']}p+{pc['only_rival_proof_no_primal']}inf) | "
                 f"{pc['neither']} | {pc['proofs_only_ours']} / {pc['proofs_only_rival']} | "
@@ -917,11 +924,11 @@ def format_report(
             )
         excluded_notes: list[str] = []
         for rival in rivals:
-            for ex in paired_all[f"solver_vs_{rival}"]["excluded_failures"]:
+            for ex in paired_all[f"{ours_name}_vs_{rival}"]["excluded_failures"]:
                 who = (
                     "both"
                     if ex["ours_failed"] and ex["rival_failed"]
-                    else ("solver" if ex["ours_failed"] else rival)
+                    else (ours_name if ex["ours_failed"] else rival)
                 )
                 excluded_notes.append(f"`{ex['instance']}` vs `{rival}` ({who} failed)")
         if excluded_notes:
@@ -930,14 +937,14 @@ def format_report(
 
     # 2. Head-to-head win/tie/loss matrix
     h2h_all: dict[str, dict] = {}
-    if "solver" in solvers and rivals:
+    if ours_name is not None and rivals:
         lines.append("")
-        lines.append("### 2. Head-to-Head Matrix (`solver` vs Rivals: Win / Tie / Loss)")
+        lines.append(f"### 2. Head-to-Head Matrix (`{ours_name}` vs Rivals: Win / Tie / Loss)")
         lines.append("| Matchup | Metric | Compared | Win | Tie | Loss |")
         lines.append("| :--- | :--- | ---: | ---: | ---: | ---: |")
         for rival in rivals:
-            wtl = compute_head_to_head(by_inst, "solver", rival)
-            h2h_all[f"solver_vs_{rival}"] = wtl
+            wtl = compute_head_to_head(by_inst, ours_name, rival)
+            h2h_all[f"{ours_name}_vs_{rival}"] = wtl
             for mkey, mlabel in (
                 ("solved_time", "Solved Time"),
                 ("final_gap", "Final Gap"),
@@ -945,7 +952,7 @@ def format_report(
             ):
                 d = wtl[mkey]
                 lines.append(
-                    f"| `solver` vs `{rival}` | {mlabel} | {d['compared']} | "
+                    f"| `{ours_name}` vs `{rival}` | {mlabel} | {d['compared']} | "
                     f"{d['win']} | {d['tie']} | {d['loss']} |"
                 )
 
@@ -955,9 +962,9 @@ def format_report(
     weak_root_breakdown: dict[str, int] = {sub: 0 for sub in WEAK_ROOT_SUBBUCKETS}
     failure_tag_counts: dict[str, int] = {t: 0 for t in FAILURE_TAGS}
     failure_tag_cooccurrence: dict[str, int] = {}
-    if "solver" in solvers and rivals:
+    if ours_name is not None and rivals:
         compare_rivals = [r for r in ("highs", "scip") if r in rivals] or rivals
-        pareto = compute_bottleneck_pareto(by_inst, compare_rivals, time_limit)
+        pareto = compute_bottleneck_pareto(by_inst, compare_rivals, time_limit, ours_name=ours_name)
         total_losses = sum(len(v) for v in pareto.values())
         pareto_counts = {b: len(pareto[b]) for b in BOTTLENECK_BUCKETS}
         weak_root_breakdown = {

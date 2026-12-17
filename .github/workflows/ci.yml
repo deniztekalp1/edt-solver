@@ -39,12 +39,12 @@ jobs:
       - name: Run unit, integration, and paranoia tests
         run: |
           cargo test --workspace
-          cargo test --workspace --features solver-cli/paranoia
+          cargo test --workspace --features edt-solver-cli/paranoia
           python3 -m unittest benchmarks/test_bench.py
           python3 -m unittest scripts/test_replay_counterfactual.py
 
       - name: Build release binary
-        run: cargo build --release --bin solver
+        run: cargo build --release --bin edt-solver
 
       - name: Install GMP, zlib, and HiGHS differential oracle
         run: |
@@ -55,7 +55,7 @@ jobs:
         run: python3 benchmarks/bench.py build-solchecker
 
       - name: Run Tier 0 soundness, differential, and repeatability checks
-        run: python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
+        run: python3 benchmarks/bench.py run --tier 0 --solvers edt-solver,highs --time-limit 5 --jobs 2 --check-repeatability
 
       - name: Run fresh-seed Tier 0 differential fuzz
-        run: python3 benchmarks/bench.py run --tier 0 --fuzz-only --fuzz-count 16 --fuzz-seed ${{ github.run_id }} --solvers solver,highs --time-limit 5 --jobs 2
+        run: python3 benchmarks/bench.py run --tier 0 --fuzz-only --fuzz-count 16 --fuzz-seed ${{ github.run_id }} --solvers edt-solver,highs --time-limit 5 --jobs 2

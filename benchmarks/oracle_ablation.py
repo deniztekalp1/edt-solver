@@ -27,11 +27,16 @@ import e2e_diff  # noqa: E402
 DEFAULT_CUT_FAMILIES = ("cmir", "flow_cover", "knapsack_cover", "zero_half", "gmi")
 
 
-def load_config_map(csv_path: Path, solver_filter: str | None = "solver") -> dict[str, bench.RunResult]:
+def load_config_map(
+    csv_path: Path, solver_filter: str | None = bench.RUST_SOLVER_NAME
+) -> dict[str, bench.RunResult]:
     """Loads a CSV into `{instance: RunResult}`, optionally filtering to a single solver column."""
     rows = e2e_diff.load_csv_results(csv_path)
     if solver_filter:
-        filtered = [r for r in rows if r.solver == solver_filter]
+        if bench.is_rust_solver_name(solver_filter):
+            filtered = [r for r in rows if bench.is_rust_solver_name(r.solver)]
+        else:
+            filtered = [r for r in rows if r.solver == solver_filter]
         if filtered:
             rows = filtered
     return {r.instance: r for r in rows}
@@ -783,8 +788,8 @@ def main() -> int:
     p_port.add_argument(
         "--solver",
         type=str,
-        default="solver",
-        help="Solver column value to extract from multi-solver CSVs (default: solver; pass '' for all).",
+        default=bench.RUST_SOLVER_NAME,
+        help="Solver column value to extract from multi-solver CSVs (default: edt-solver; pass '' for all).",
     )
     p_port.add_argument("--time-limit", type=float, default=None)
     p_port.add_argument(
@@ -819,7 +824,7 @@ def main() -> int:
         default=None,
         help="Directory containing `<family>.csv` files (and optional `baseline.csv`).",
     )
-    p_cut.add_argument("--solver", type=str, default="solver")
+    p_cut.add_argument("--solver", type=str, default=bench.RUST_SOLVER_NAME)
     p_cut.add_argument("--solu", type=Path, default=bench.SOLU_FILE)
     p_cut.add_argument("--run", action="store_true", help="Execute leave-one-out root runs directly.")
     p_cut.add_argument("--mps", nargs="*", type=Path, default=[], help="Instance paths for `--run`.")

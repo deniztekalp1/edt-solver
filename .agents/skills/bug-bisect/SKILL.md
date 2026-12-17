@@ -8,7 +8,7 @@ description: >-
 
 # Bug Bisect
 
-Use this whenever a solver run fails `solver check`, external `solchecker`, or `.solu` bound verification.
+Use this whenever a solver run fails `edt-solver check`, external `solchecker`, or `.solu` bound verification.
 
 ## Steps
 

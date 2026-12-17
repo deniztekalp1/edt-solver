@@ -1,14 +1,15 @@
 [package]
-name = "solver-mps"
+name = "edt-solver-mps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
+edt-solver-core = { path = "../edt-solver-core" }
 flate2.workspace = true
 rustc-hash.workspace = true
-solver-core = { path = "../solver-core" }
 thiserror.workspace = true

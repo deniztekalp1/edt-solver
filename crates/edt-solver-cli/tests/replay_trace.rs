@@ -1,11 +1,11 @@
-use solver_core::replay_trace::{REPLAY_TRACE_SCHEMA_VERSION, ReplayRecord};
+use edt_solver_core::replay_trace::{REPLAY_TRACE_SCHEMA_VERSION, ReplayRecord};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn solver_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_solver")
+    env!("CARGO_BIN_EXE_edt-solver")
 }
 
 fn repo_root() -> PathBuf {

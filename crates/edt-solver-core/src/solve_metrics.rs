@@ -134,7 +134,7 @@ pub(super) fn finish_output(
 
     SolveOutput {
         stats: SolveStats {
-            solver: "solver".to_string(),
+            solver: "edt-solver".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             instance: problem.name.clone(),
             status,

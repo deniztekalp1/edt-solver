@@ -1,6 +1,6 @@
-# solver
+# edt-solver
 
-`solver` is an open-source Mixed-Integer Linear Programming (MILP) solver in Rust with automated solution verification and MIPLIB 2017 benchmark scripts.
+`edt-solver` is an open-source Mixed-Integer Linear Programming (MILP) solver in Rust with automated solution verification and MIPLIB 2017 benchmark scripts.
 
 ## Toolchain
 
@@ -10,30 +10,30 @@ This workspace uses Rust `1.100.1` with Rust edition `2024`. The file `rust-tool
 
 The repository separates solver internals, file parsing, solution checking, CLI entry points, and benchmark scripts:
 
-- `crates/solver-core`: strongly typed indices (`ColIdx`, `RowIdx`, `NodeId`), MILP IR, LP and branch-and-bound engines, `--features paranoia` debug-solution checks, and JSON telemetry.
-- `crates/solver-mps`: streaming `.mps` and `.mps.gz` parser.
-- `crates/solver-verify`: independent `.sol` and MIPLIB `.solu` checker.
-- `crates/solver-cli`: `solver` binary with the `solve`, `inspect`, `check`, `lp`, and `gpu-bench` subcommands.
-- `benchmarks/`: MIPLIB 2017 manifests (`tier1_dev20`, `tier2_benchmark240`, `tier3_holdout100`), `miplib2017-v38.solu`, `solchecker` build script, and multi-solver runner for `solver`, `cbc`, `scip`, and `highs`.
+- `crates/edt-solver-core`: strongly typed indices (`ColIdx`, `RowIdx`, `NodeId`), MILP IR, LP and branch-and-bound engines, `--features paranoia` debug-solution checks, and JSON telemetry.
+- `crates/edt-solver-mps`: streaming `.mps` and `.mps.gz` parser.
+- `crates/edt-solver-verify`: independent `.sol` and MIPLIB `.solu` checker.
+- `crates/edt-solver-cli`: `edt-solver` binary with the `solve`, `inspect`, `check`, `lp`, and `gpu-bench` subcommands.
+- `benchmarks/`: MIPLIB 2017 manifests (`tier1_dev20`, `tier2_benchmark240`, `tier3_holdout100`), `miplib2017-v38.solu`, `solchecker` build script, and multi-solver runner for `edt-solver`, `cbc`, `scip`, and `highs`.
 - `AGENTS.md` and `.agents/skills/`: repository rules and verification procedures.
 
 ## CLI reference
 
-Run `cargo run --release --bin solver -- <subcommand> --help` to list every flag for a subcommand.
+Run `cargo run --release --bin edt-solver -- <subcommand> --help` to list every flag for a subcommand.
 
 ### Subcommands
 
 | Subcommand | Purpose |
 | :--- | :--- |
-| `solver solve <MPS>` | Solve a MILP in `.mps` or `.mps.gz` format. |
-| `solver inspect <MPS>` | Print problem dimensions and coefficient conditioning. Pass `--json` for JSON output. |
-| `solver check <MPS> <SOL>` | Verify a `.sol` file against an `.mps` or `.mps.gz` model. Pass `--json` for JSON output. |
-| `solver lp <MPS>` | Solve only the continuous LP relaxation. |
-| `solver gpu-bench <MPS>` | Benchmark batched primal Feasibility Jump on Apple Metal GPU or the CPU reference backend. |
+| `edt-solver solve <MPS>` | Solve a MILP in `.mps` or `.mps.gz` format. |
+| `edt-solver inspect <MPS>` | Print problem dimensions and coefficient conditioning. Pass `--json` for JSON output. |
+| `edt-solver check <MPS> <SOL>` | Verify a `.sol` file against an `.mps` or `.mps.gz` model. Pass `--json` for JSON output. |
+| `edt-solver lp <MPS>` | Solve only the continuous LP relaxation. |
+| `edt-solver gpu-bench <MPS>` | Benchmark batched primal Feasibility Jump on Apple Metal GPU or the CPU reference backend. |
 
 ### Key flags
 
-`solver solve <MPS>` accepts these flags:
+`edt-solver solve <MPS>` accepts these flags:
 
 - `--time-limit <SECONDS>`: finite non-negative wall-clock limit in seconds. The default is `60`. The solver ignores this limit when you pass `--deterministic`.
 - `--threads <N>`: worker thread count. The default is `1`.
@@ -46,13 +46,13 @@ Run `cargo run --release --bin solver -- <subcommand> --help` to list every flag
 - `--debug-solution <PATH>`: check a reference `.sol` file during solve under `--features paranoia`.
 - `--gpu`, `--presolve-only`, and `--quiet`: enable the pre-search GPU primal epoch, stop after presolve, or suppress stdout progress lines.
 
-`solver lp <MPS>` accepts these flags:
+`edt-solver lp <MPS>` accepts these flags:
 
 - `--time-limit <SECONDS>`: finite non-negative wall-clock limit in seconds. The default is `30`.
 - `--seed <U64>`: RNG seed. The default is `42`.
 - `--lp-method <METHOD>`: LP algorithm (`auto`, `dual`, or `barrier`). The default is `auto`.
 
-`solver gpu-bench <MPS>` accepts these flags:
+`edt-solver gpu-bench <MPS>` accepts these flags:
 
 - `--trajectories <N>`: parallel seeded trajectories per batch. The default is `256`.
 - `--steps <N>`: local-search steps per trajectory. The default is `120`.
@@ -63,7 +63,7 @@ Run `cargo run --release --bin solver -- <subcommand> --help` to list every flag
 
 ### Exit codes
 
-The `solver` binary returns these exit codes:
+The `edt-solver` binary returns these exit codes:
 
 | Code | Meaning |
 | :--- | :--- |
@@ -83,7 +83,7 @@ just verify
 # Download and compile the MIPLIB 2017 C++ solchecker
 just build-solchecker
 
-# Run Tier 0 across solver, CBC, SCIP, and HiGHS
+# Run Tier 0 across edt-solver, CBC, SCIP, and HiGHS
 just bench-tier0
 
 # Fetch and run Tier 1 (20 MIPLIB 2017 instances)

@@ -131,7 +131,7 @@ class TestBenchVerification(unittest.TestCase):
         )
         r_bad = bench.RunResult(
             instance="x",
-            solver="solver",
+            solver="edt-solver",
             status="UNBOUNDED",
             primal=None,
             dual=None,
@@ -348,7 +348,7 @@ class TestResumeSupport(unittest.TestCase):
                 ),
                 bench.RunResult(
                     instance="inst_a",
-                    solver="solver",
+                    solver="edt-solver",
                     status="OPTIMAL",
                     primal=10.0,
                     dual=10.0,
@@ -379,7 +379,7 @@ class TestResumeSupport(unittest.TestCase):
 
             loaded, completed = bench.load_resume_csv(csv_path)
             self.assertEqual(len(loaded), 2)
-            self.assertEqual(completed, {("inst_a", "highs"), ("inst_a", "solver")})
+            self.assertEqual(completed, {("inst_a", "highs"), ("inst_a", "edt-solver")})
             self.assertEqual(loaded[0].presolved_nnz, 100)
             self.assertAlmostEqual(loaded[0].root_lp_bound, 9.5)
 
@@ -412,7 +412,7 @@ class TestResumeSupport(unittest.TestCase):
             ):
                 rc = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver", "highs"],
+                    solvers=["edt-solver", "highs"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -424,13 +424,13 @@ class TestResumeSupport(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(bench.meta_path_for_csv(csv_path).exists())
             # Only inst_b should have been executed; inst_a was already completed!
-            self.assertEqual(set(called), {("inst_b", "highs"), ("inst_b", "solver")})
+            self.assertEqual(set(called), {("inst_b", "highs"), ("inst_b", "edt-solver")})
             with csv_path.open("r", newline="", encoding="utf-8") as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 4)
             self.assertEqual(
                 {(r["instance"], r["solver"]) for r in rows},
-                {("inst_a", "highs"), ("inst_a", "solver"), ("inst_b", "highs"), ("inst_b", "solver")},
+                {("inst_a", "highs"), ("inst_a", "edt-solver"), ("inst_b", "highs"), ("inst_b", "edt-solver")},
             )
 
 
@@ -473,53 +473,53 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         )
 
     def test_classify_presolve_slow(self) -> None:
-        s = self._mk("p1", "solver", presolve_s=3.5, wall_time_s=10.0)
+        s = self._mk("p1", "edt-solver", presolve_s=3.5, wall_time_s=10.0)
         r = self._mk("p1", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.2, wall_time_s=1.0)
         bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
         self.assertEqual(bucket, "presolve_slow")
 
         # Also triggers when >3x rival presolve (and >0.5s) even if <25% of time limit
-        s2 = self._mk("p2", "solver", presolve_s=1.2, wall_time_s=10.0)
+        s2 = self._mk("p2", "edt-solver", presolve_s=1.2, wall_time_s=10.0)
         r2 = self._mk("p2", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.1, wall_time_s=1.0)
         bucket2, _ = e2e_diff.classify_bottleneck(s2, r2, time_limit=10.0)
         self.assertEqual(bucket2, "presolve_slow")
 
     def test_classify_weak_root_bound(self) -> None:
-        s = self._mk("r1", "solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        s = self._mk("r1", "edt-solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
         r = self._mk("r1", "highs", status="OPTIMAL", root_lp_bound=95.0, root_bound_after_cuts=99.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
         bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
         self.assertEqual(bucket, "weak_root_bound")
 
     def test_classify_slow_lp_throughput(self) -> None:
-        s = self._mk("l1", "solver", nodes=20, lp_iters=5000, wall_time_s=10.0, root_bound_after_cuts=90.0, dual=95.0, primal=100.0, gap_pct=5.0)
+        s = self._mk("l1", "edt-solver", nodes=20, lp_iters=5000, wall_time_s=10.0, root_bound_after_cuts=90.0, dual=95.0, primal=100.0, gap_pct=5.0)
         r = self._mk("l1", "scip", status="OPTIMAL", nodes=50, lp_iters=10000, wall_time_s=1.0, root_bound_after_cuts=90.0, dual=100.0, primal=100.0, gap_pct=0.0)
         bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
         self.assertEqual(bucket, "slow_lp_throughput")
 
     def test_classify_excess_nodes(self) -> None:
-        s = self._mk("n1", "solver", nodes=5000, lp_iters=100000, wall_time_s=10.0, root_bound_after_cuts=90.0, dual=95.0, primal=100.0, gap_pct=5.0)
+        s = self._mk("n1", "edt-solver", nodes=5000, lp_iters=100000, wall_time_s=10.0, root_bound_after_cuts=90.0, dual=95.0, primal=100.0, gap_pct=5.0)
         r = self._mk("n1", "highs", status="OPTIMAL", nodes=40, lp_iters=10000, wall_time_s=1.0, root_bound_after_cuts=90.0, dual=100.0, primal=100.0, gap_pct=0.0)
         bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
         self.assertEqual(bucket, "excess_nodes")
 
     def test_classify_weak_primal(self) -> None:
-        s = self._mk("pr1", "solver", primal=None, dual=99.5, gap_pct=None, root_bound_after_cuts=99.5, nodes=500, lp_iters=50000)
+        s = self._mk("pr1", "edt-solver", primal=None, dual=99.5, gap_pct=None, root_bound_after_cuts=99.5, nodes=500, lp_iters=50000)
         r = self._mk("pr1", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, root_bound_after_cuts=99.5, nodes=5, lp_iters=500, wall_time_s=0.5)
         bucket, _ = e2e_diff.classify_bottleneck(s, r, time_limit=10.0)
         self.assertEqual(bucket, "weak_primal")
 
         # Also triggers when primal lags significantly while dual is competitive
-        s2 = self._mk("pr2", "solver", primal=130.0, dual=99.5, gap_pct=23.5, root_bound_after_cuts=99.5, nodes=200, lp_iters=20000)
+        s2 = self._mk("pr2", "edt-solver", primal=130.0, dual=99.5, gap_pct=23.5, root_bound_after_cuts=99.5, nodes=200, lp_iters=20000)
         r2 = self._mk("pr2", "scip", status="TIME_LIMIT", primal=100.0, dual=99.5, gap_pct=0.5, root_bound_after_cuts=99.5, nodes=100, lp_iters=20000)
         bucket2, _ = e2e_diff.classify_bottleneck(s2, r2, time_limit=10.0)
         self.assertEqual(bucket2, "weak_primal")
 
     def test_format_report_and_record_experiment(self) -> None:
         rows = [
-            self._mk("i1", "solver", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.5, pdi=0.1),
+            self._mk("i1", "edt-solver", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.5, pdi=0.1),
             self._mk("i1", "highs", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.4, pdi=0.1),
             self._mk("i1", "scip", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=0.6, pdi=0.12),
-            self._mk("i2", "solver", presolve_s=4.0, wall_time_s=10.0, pdi=5.0),
+            self._mk("i2", "edt-solver", presolve_s=4.0, wall_time_s=10.0, pdi=5.0),
             self._mk("i2", "highs", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.1, wall_time_s=1.0, pdi=0.2),
             self._mk("i2", "scip", status="OPTIMAL", primal=100.0, dual=100.0, gap_pct=0.0, presolve_s=0.2, wall_time_s=1.2, pdi=0.3),
         ]
@@ -553,13 +553,13 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         # 3. p_inf_proof: rival proves INFEASIBLE without primal, solver TIME_LIMIT -> counted in only_rival_proof_no_primal & proofs_only_rival
         # 4. p_rejected: rival fails independent check -> entire pair excluded and named
         rows = [
-            self._mk("p_common", "solver", status="TIME_LIMIT", primal=140.0, dual=84.0, gap_pct=40.0),
+            self._mk("p_common", "edt-solver", status="TIME_LIMIT", primal=140.0, dual=84.0, gap_pct=40.0),
             self._mk("p_common", "highs", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0),
-            self._mk("p_missing", "solver", status="TIME_LIMIT", primal=None, dual=50.0, gap_pct=None),
+            self._mk("p_missing", "edt-solver", status="TIME_LIMIT", primal=None, dual=50.0, gap_pct=None),
             self._mk("p_missing", "highs", status="TIME_LIMIT", primal=250.0, dual=50.0, gap_pct=80.0),
-            self._mk("p_inf_proof", "solver", status="TIME_LIMIT", primal=None, dual=None, gap_pct=None),
+            self._mk("p_inf_proof", "edt-solver", status="TIME_LIMIT", primal=None, dual=None, gap_pct=None),
             self._mk("p_inf_proof", "highs", status="INFEASIBLE", primal=None, dual=None, gap_pct=0.0, wall_time_s=0.3),
-            self._mk("p_rejected", "solver", status="TIME_LIMIT", primal=10.0, dual=9.0, gap_pct=10.0),
+            self._mk("p_rejected", "edt-solver", status="TIME_LIMIT", primal=10.0, dual=9.0, gap_pct=10.0),
             bench.RunResult(
                 instance="p_rejected",
                 solver="highs",
@@ -577,7 +577,7 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
             ),
         ]
         md, summ = e2e_diff.format_report("paired.csv", rows, time_limit=10.0)
-        pc = summ["paired_coverage"]["solver_vs_highs"]
+        pc = summ["paired_coverage"]["edt-solver_vs_highs"]
         self.assertEqual(pc["valid_pairs"], 3)
         self.assertEqual(pc["both_covered"], 1)
         self.assertEqual(pc["only_ours"], 0)
@@ -595,7 +595,7 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         self.assertIn("Paired Coverage & Common-Subset Gap", md)
         self.assertIn("`p_rejected` vs `highs` (highs failed)", md)
         # Unmatched scorecard still shows misleading 25% vs 50%, proving why paired table is needed:
-        self.assertEqual(summ["scorecard"]["solver"]["unsolved_gap_n"], 2)
+        self.assertEqual(summ["scorecard"]["edt-solver"]["unsolved_gap_n"], 2)
         self.assertEqual(summ["scorecard"]["highs"]["unsolved_gap_n"], 3)
         self.assertEqual(e2e_diff.validate_unique_balanced_pairs(rows), [])
         # Duplicate or unbalanced rows must be flagged:
@@ -614,13 +614,13 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
 
     def test_weak_root_bound_subbucket_attribution_and_totals(self) -> None:
         # 1. pre_cut_lag: root LP already trails rival (50 vs 95), cuts gain more (+5 vs +4).
-        s_pre = self._mk("w_pre", "solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        s_pre = self._mk("w_pre", "edt-solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
         r_pre = self._mk("w_pre", "highs", status="OPTIMAL", root_lp_bound=95.0, root_bound_after_cuts=99.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
         # 2. separation_lag: root LP matches (50 vs 50), rival cuts tighten to 95 while ours reach 55.
-        s_sep = self._mk("w_sep", "solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        s_sep = self._mk("w_sep", "edt-solver", root_lp_bound=50.0, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
         r_sep = self._mk("w_sep", "highs", status="OPTIMAL", root_lp_bound=50.0, root_bound_after_cuts=95.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
         # 3. missing_root_snapshot: solver or rival lacks root_lp_bound / root_bound_after_cuts.
-        s_miss = self._mk("w_miss", "solver", root_lp_bound=None, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
+        s_miss = self._mk("w_miss", "edt-solver", root_lp_bound=None, root_bound_after_cuts=55.0, dual=60.0, primal=100.0, gap_pct=40.0)
         r_miss = self._mk("w_miss", "highs", status="OPTIMAL", root_lp_bound=90.0, root_bound_after_cuts=99.0, dual=100.0, primal=100.0, gap_pct=0.0, wall_time_s=1.0)
 
         for s, r, expected_sub in (
@@ -654,7 +654,7 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
 
     def test_gap_decomposition_pure_primal_and_pure_dual(self) -> None:
         # Pure primal lag (same dual=80, primal 160 vs 100 -> gaps 50% vs 20%, diff=+30pp)
-        s_p = self._mk("gp", "solver", primal=160.0, dual=80.0, gap_pct=50.0)
+        s_p = self._mk("gp", "edt-solver", primal=160.0, dual=80.0, gap_pct=50.0)
         r_p = self._mk("gp", "highs", primal=100.0, dual=80.0, gap_pct=20.0)
         dec_p = e2e_diff.decompose_gap_difference(s_p, r_p)
         self.assertIsNotNone(dec_p)
@@ -663,7 +663,7 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         self.assertAlmostEqual(dec_p[1], 0.0, places=6)
 
         # Pure dual lag (same primal=100, dual 50 vs 80 -> gaps 50% vs 20%, diff=+30pp)
-        s_d = self._mk("gd", "solver", primal=100.0, dual=50.0, gap_pct=50.0)
+        s_d = self._mk("gd", "edt-solver", primal=100.0, dual=50.0, gap_pct=50.0)
         r_d = self._mk("gd", "highs", primal=100.0, dual=80.0, gap_pct=20.0)
         dec_d = e2e_diff.decompose_gap_difference(s_d, r_d)
         self.assertIsNotNone(dec_d)
@@ -672,14 +672,14 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         self.assertAlmostEqual(dec_d[1], 30.0, places=6)
 
         # Missing primal returns None
-        s_none = self._mk("gn", "solver", primal=None, dual=50.0, gap_pct=None)
+        s_none = self._mk("gn", "edt-solver", primal=None, dual=50.0, gap_pct=None)
         self.assertIsNone(e2e_diff.decompose_gap_difference(s_none, r_d))
 
     def test_multilabel_failure_tags_and_cooccurrences(self) -> None:
         # 1. Compound failure: missing feasible + weak root separation + excess nodes + slow LP
         s1 = self._mk(
             "air05_like",
-            "solver",
+            "edt-solver",
             status="TIME_LIMIT",
             primal=None,
             dual=60.0,
@@ -712,7 +712,7 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         # 2. Compound failure: weak primal + weak root pre-cut + presolve slow
         s2 = self._mk(
             "pre_primal",
-            "solver",
+            "edt-solver",
             status="TIME_LIMIT",
             primal=140.0,
             dual=70.0,
@@ -744,7 +744,7 @@ class TestE2EDiffBottlenecks(unittest.TestCase):
         # 3. Numerical/unknown status + missing feasible
         s3 = bench.RunResult(
             instance="num_err",
-            solver="solver",
+            solver="edt-solver",
             status="UNKNOWN",
             primal=None,
             dual=None,
@@ -791,10 +791,10 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             inst.write_text("NAME near_parallel_rows\nENDATA\n", encoding="utf-8")
 
             def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
-                if sname == "solver":
+                if sname == "edt-solver":
                     return bench.RunResult(
                         instance="near_parallel_rows",
-                        solver="solver",
+                        solver="edt-solver",
                         status="OPTIMAL",
                         primal=5e9,
                         dual=5e9,
@@ -838,7 +838,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             ):
                 rc = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver", "highs"],
+                    solvers=["edt-solver", "highs"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -851,7 +851,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             self.assertNotIn("CANDIDATE FAILURES:", out)
             self.assertNotIn("FAILURES DETECTED:", out)
             self.assertIn("matrix=2x2 (nnz=4)", out)
-            self.assertIn("status=INFEASIBLE vs solver=OPTIMAL", out)
+            self.assertIn("status=INFEASIBLE vs edt-solver=OPTIMAL", out)
 
     def test_candidate_failure_prints_candidate_failures_and_exits_one(self) -> None:
         with tempfile.TemporaryDirectory(prefix="bench_cand_fail_") as td:
@@ -860,10 +860,10 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             inst.write_text("NAME bad_inst\nENDATA\n", encoding="utf-8")
 
             def fake_eval_one(mps, sname, time_limit, seed, solu_map, check_rep):
-                if sname == "solver":
+                if sname == "edt-solver":
                     return bench.RunResult(
                         instance="bad_inst",
-                        solver="solver",
+                        solver="edt-solver",
                         status="INFEASIBLE",
                         primal=None,
                         dual=None,
@@ -901,7 +901,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             ):
                 rc = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver", "highs"],
+                    solvers=["edt-solver", "highs"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -967,7 +967,7 @@ class TestFailureSeparationAndRivalGap(unittest.TestCase):
             ):
                 rc = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver", "highs"],
+                    solvers=["edt-solver", "highs"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -1092,16 +1092,16 @@ class TestOracleAndCutAblation(unittest.TestCase):
         #        -> virtual-best primal+dual gap = |100-95|/100 = 5.0% (strictly better than both single configs!)
         # inst4: neither solves; cfgA primal=50, cfgB dual=50 -> virtual-best closes instance!
         cfg_a = {
-            "inst1": self._mk("inst1", "solver", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=2.0),
-            "inst2": self._mk("inst2", "solver", status="TIME_LIMIT", primal=None, dual=40.0, gap_pct=None, wall_time_s=10.0),
-            "inst3": self._mk("inst3", "solver", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0, wall_time_s=10.0, ttf=1.0),
-            "inst4": self._mk("inst4", "solver", status="TIME_LIMIT", primal=50.0, dual=40.0, gap_pct=20.0, wall_time_s=10.0, ttf=6.0),
+            "inst1": self._mk("inst1", "edt-solver", status="OPTIMAL", primal=10.0, dual=10.0, gap_pct=0.0, wall_time_s=2.0),
+            "inst2": self._mk("inst2", "edt-solver", status="TIME_LIMIT", primal=None, dual=40.0, gap_pct=None, wall_time_s=10.0),
+            "inst3": self._mk("inst3", "edt-solver", status="TIME_LIMIT", primal=100.0, dual=80.0, gap_pct=20.0, wall_time_s=10.0, ttf=1.0),
+            "inst4": self._mk("inst4", "edt-solver", status="TIME_LIMIT", primal=50.0, dual=40.0, gap_pct=20.0, wall_time_s=10.0, ttf=6.0),
         }
         cfg_b = {
-            "inst1": self._mk("inst1", "solver", status="TIME_LIMIT", primal=12.0, dual=8.0, gap_pct=33.3, wall_time_s=10.0),
-            "inst2": self._mk("inst2", "solver", status="OPTIMAL", primal=50.0, dual=50.0, gap_pct=0.0, wall_time_s=8.0),
-            "inst3": self._mk("inst3", "solver", status="TIME_LIMIT", primal=120.0, dual=95.0, gap_pct=20.83, wall_time_s=10.0, ttf=7.0),
-            "inst4": self._mk("inst4", "solver", status="TIME_LIMIT", primal=60.0, dual=50.0, gap_pct=16.67, wall_time_s=10.0, ttf=8.0),
+            "inst1": self._mk("inst1", "edt-solver", status="TIME_LIMIT", primal=12.0, dual=8.0, gap_pct=33.3, wall_time_s=10.0),
+            "inst2": self._mk("inst2", "edt-solver", status="OPTIMAL", primal=50.0, dual=50.0, gap_pct=0.0, wall_time_s=8.0),
+            "inst3": self._mk("inst3", "edt-solver", status="TIME_LIMIT", primal=120.0, dual=95.0, gap_pct=20.83, wall_time_s=10.0, ttf=7.0),
+            "inst4": self._mk("inst4", "edt-solver", status="TIME_LIMIT", primal=60.0, dual=50.0, gap_pct=16.67, wall_time_s=10.0, ttf=8.0),
         }
 
         rep = oracle_ablation.compute_portfolio_analysis(
@@ -1130,16 +1130,16 @@ class TestOracleAndCutAblation(unittest.TestCase):
         # Disabling cmir drops i1 to 70 (-20 gain -> +40pp gap closed!) and i2 to 75 (-5 gain -> +10pp); wall drops 0.3s+0.2s
         # Disabling gmi leaves i1 at 90 (0 gain) and raises i2 to 82 (-2 hurt) while costing +0.1s each
         baseline = {
-            "i1": self._mk("i1", "solver", primal=100.0, dual=90.0, root_lp_bound=50.0, root_bound_after_cuts=90.0, wall_time_s=1.0, cuts_s=0.4, lp_iters=500),
-            "i2": self._mk("i2", "solver", primal=100.0, dual=80.0, root_lp_bound=50.0, root_bound_after_cuts=80.0, wall_time_s=1.2, cuts_s=0.5, lp_iters=600),
+            "i1": self._mk("i1", "edt-solver", primal=100.0, dual=90.0, root_lp_bound=50.0, root_bound_after_cuts=90.0, wall_time_s=1.0, cuts_s=0.4, lp_iters=500),
+            "i2": self._mk("i2", "edt-solver", primal=100.0, dual=80.0, root_lp_bound=50.0, root_bound_after_cuts=80.0, wall_time_s=1.2, cuts_s=0.5, lp_iters=600),
         }
         no_cmir = {
-            "i1": self._mk("i1", "solver", primal=100.0, dual=70.0, root_lp_bound=50.0, root_bound_after_cuts=70.0, wall_time_s=0.7, cuts_s=0.1, lp_iters=350),
-            "i2": self._mk("i2", "solver", primal=100.0, dual=75.0, root_lp_bound=50.0, root_bound_after_cuts=75.0, wall_time_s=1.0, cuts_s=0.3, lp_iters=500),
+            "i1": self._mk("i1", "edt-solver", primal=100.0, dual=70.0, root_lp_bound=50.0, root_bound_after_cuts=70.0, wall_time_s=0.7, cuts_s=0.1, lp_iters=350),
+            "i2": self._mk("i2", "edt-solver", primal=100.0, dual=75.0, root_lp_bound=50.0, root_bound_after_cuts=75.0, wall_time_s=1.0, cuts_s=0.3, lp_iters=500),
         }
         no_gmi = {
-            "i1": self._mk("i1", "solver", primal=100.0, dual=90.0, root_lp_bound=50.0, root_bound_after_cuts=90.0, wall_time_s=0.9, cuts_s=0.3, lp_iters=450),
-            "i2": self._mk("i2", "solver", primal=100.0, dual=82.0, root_lp_bound=50.0, root_bound_after_cuts=82.0, wall_time_s=1.1, cuts_s=0.4, lp_iters=550),
+            "i1": self._mk("i1", "edt-solver", primal=100.0, dual=90.0, root_lp_bound=50.0, root_bound_after_cuts=90.0, wall_time_s=0.9, cuts_s=0.3, lp_iters=450),
+            "i2": self._mk("i2", "edt-solver", primal=100.0, dual=82.0, root_lp_bound=50.0, root_bound_after_cuts=82.0, wall_time_s=1.1, cuts_s=0.4, lp_iters=550),
         }
 
         rep = oracle_ablation.compute_cut_ablation(baseline, {"cmir": no_cmir, "gmi": no_gmi})
@@ -1245,7 +1245,7 @@ class TestSolverBinFlag(unittest.TestCase):
             ):
                 rc = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -1279,7 +1279,7 @@ class TestGateFunnelAndStratification(unittest.TestCase):
     @staticmethod
     def _mk(
         instance: str,
-        solver: str = "solver",
+        solver: str = "edt-solver",
         *,
         status: str = "TIME_LIMIT",
         primal: float | None = 100.0,
@@ -1338,7 +1338,7 @@ class TestGateFunnelAndStratification(unittest.TestCase):
 
         def add_inst(name: str, s: bench.RunResult, h: bench.RunResult) -> None:
             names.append(name)
-            results[name] = {"solver": s, "highs": h}
+            results[name] = {"edt-solver": s, "highs": h}
 
         # Include a large family (`neos-*`) and 2-member families (`pair00a`/`pair00b`)
         for i in range(15):
@@ -2356,7 +2356,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
     @staticmethod
     def _mk(
         instance: str,
-        solver: str = "solver",
+        solver: str = "edt-solver",
         *,
         status: str = "TIME_LIMIT",
         primal: float | None = 100.0,
@@ -2418,7 +2418,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             ):
                 rc = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=5.0,
                     jobs=3,
                     seed=42,
@@ -2478,7 +2478,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             ):
                 rc_fail = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -2486,7 +2486,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
                 )
                 rc_ok = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=5.0,
                     jobs=1,
                     seed=42,
@@ -2511,7 +2511,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
             csv_path = root / "run.csv"
             bench.write_results_csv_atomic(
                 csv_path,
-                [self._mk("m", solver="solver", status="OPTIMAL", primal=1.0, dual=1.0, gap_pct=0.0)],
+                [self._mk("m", solver="edt-solver", status="OPTIMAL", primal=1.0, dual=1.0, gap_pct=0.0)],
             )
 
             with (
@@ -2523,7 +2523,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
                 with redirect_stderr(err_legacy):
                     rc_legacy = bench.run_benchmark(
                         tier=1,
-                        solvers=["solver"],
+                        solvers=["edt-solver"],
                         time_limit=5.0,
                         jobs=1,
                         seed=42,
@@ -2543,7 +2543,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
                 with redirect_stderr(err_bin):
                     rc_bin = bench.run_benchmark(
                         tier=1,
-                        solvers=["solver"],
+                        solvers=["edt-solver"],
                         time_limit=5.0,
                         jobs=1,
                         seed=42,
@@ -2558,7 +2558,7 @@ class TestLedgerProvenanceAndHygiene(unittest.TestCase):
                 with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                     rc_forced = bench.run_benchmark(
                         tier=1,
-                        solvers=["solver"],
+                        solvers=["edt-solver"],
                         time_limit=5.0,
                         jobs=1,
                         seed=42,
@@ -2961,7 +2961,7 @@ class TestTier0FuzzCli(unittest.TestCase):
     def test_run_benchmark_fuzz_only_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            fake_bin = root / "solver"
+            fake_bin = root / "edt-solver"
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             fake_solchecker = root / "solchecker"
             fake_solchecker.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -2996,7 +2996,7 @@ class TestTier0FuzzCli(unittest.TestCase):
             ):
                 rc_bad_tier = bench.run_benchmark(
                     tier=1,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=1.0,
                     jobs=1,
                     seed=42,
@@ -3009,7 +3009,7 @@ class TestTier0FuzzCli(unittest.TestCase):
 
                 rc_bad_cnt = bench.run_benchmark(
                     tier=0,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=1.0,
                     jobs=1,
                     seed=42,
@@ -3022,7 +3022,7 @@ class TestTier0FuzzCli(unittest.TestCase):
 
                 rc_ok = bench.run_benchmark(
                     tier=0,
-                    solvers=["solver"],
+                    solvers=["edt-solver"],
                     time_limit=1.0,
                     jobs=1,
                     seed=42,
@@ -3074,6 +3074,52 @@ class TestTier0FuzzCli(unittest.TestCase):
             sol_text = sol_path.read_text(encoding="utf-8")
             self.assertIn("x 5.000000000000000e+00", sol_text)
             self.assertNotIn("x 1.000000000000000e+00", sol_text)
+
+    def test_legacy_solver_name_csv_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "legacy_baseline.csv"
+            legacy_rows = [
+                bench.RunResult(
+                    instance="inst1",
+                    solver="solver",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=5,
+                    wall_time_s=0.4,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                ),
+                bench.RunResult(
+                    instance="inst1",
+                    solver="highs",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=2,
+                    wall_time_s=0.2,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                ),
+            ]
+            bench.write_results_csv_atomic(csv_path, legacy_rows)
+
+            loaded_gate = gate.load_solver_results_csv(csv_path)
+            self.assertEqual(set(loaded_gate.keys()), {"inst1"})
+            self.assertEqual(loaded_gate["inst1"].solver, "solver")
+
+            loaded_oracle = oracle_ablation.load_config_map(csv_path)
+            self.assertEqual(set(loaded_oracle.keys()), {"inst1"})
+
+            md, summ = e2e_diff.format_report("legacy.csv", legacy_rows, time_limit=10.0)
+            self.assertIn("solver_vs_highs", summ["paired_coverage"])
+            self.assertIn("`solver` vs `highs`", md)
 
 
 if __name__ == "__main__":

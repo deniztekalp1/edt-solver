@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MIPLIB 2017 benchmark, verification, and baseline runner for `solver`.
+"""MIPLIB 2017 benchmark, verification, and baseline runner for `edt-solver`.
 
 Commands:
   build-solchecker  Download and compile MIPLIB 2017's official C++ solchecker.
@@ -46,10 +46,18 @@ SOLCHECKER_BIN = (
 )
 SOLU_FILE = MANIFEST_DIR / "miplib2017-v38.solu"
 TIER0_SOLU_FILE = FIXTURE_DIR / "tier0.solu"
+RUST_SOLVER_NAME = "edt-solver"
+LEGACY_RUST_SOLVER_NAMES = frozenset({"edt-solver", "solver"})
+
+
+def is_rust_solver_name(name: str) -> bool:
+    return name in LEGACY_RUST_SOLVER_NAMES
+
+
 RUST_SOLVER_BIN = (
     Path(os.environ["SOLVER_BIN"])
     if os.environ.get("SOLVER_BIN")
-    else ROOT / "target" / "release" / "solver"
+    else ROOT / "target" / "release" / "edt-solver"
 )
 
 MIPLIB_INSTANCE_BASE = "https://miplib.zib.de/WebData/instances"
@@ -1409,6 +1417,7 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
 
 
 SOLVER_ADAPTERS = {
+    "edt-solver": run_rust_solver,
     "solver": run_rust_solver,
     "highs": run_highs,
     "scip": run_scip,
@@ -1423,7 +1432,7 @@ def verify_solution_files(
     solver_bin: Path | None = None,
 ) -> tuple[bool, bool | None, list[str]]:
     errors: list[str] = []
-    # 1. Internal independent Rust verifier (`solver check`)
+    # 1. Internal independent Rust verifier (`edt-solver check`)
     check_ok = True
     bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
     if bin_path.exists():
@@ -1435,7 +1444,7 @@ def verify_solution_files(
         )
         if proc.returncode != 0:
             check_ok = False
-            errors.append(f"solver check failed: {(proc.stdout + proc.stderr).strip()}")
+            errors.append(f"edt-solver check failed: {(proc.stdout + proc.stderr).strip()}")
 
     # 2. Official MIPLIB 2017 C++ solchecker (exact GMP rational arithmetic)
     solchecker_ok: bool | None = None
@@ -1618,7 +1627,7 @@ def eval_one(
     adapter = SOLVER_ADAPTERS[solver_name]
     with tempfile.TemporaryDirectory(prefix=f"bench_{solver_name}_") as td:
         workdir = Path(td)
-        if solver_name == "solver" and solver_bin is not None:
+        if is_rust_solver_name(solver_name) and solver_bin is not None:
             res, sol_path = adapter(mps, time_limit, seed, workdir, solver_bin=solver_bin)
         elif rival_gap is not None and solver_name in ("highs", "scip"):
             res, sol_path = adapter(mps, time_limit, seed, workdir, rival_gap=rival_gap)
@@ -1647,7 +1656,7 @@ def eval_one(
         if not solu_ok and res["status"] in ("ERROR", "UNKNOWN", "TIMEOUT"):
             check_ok = False
 
-        if check_repeatability and solver_name == "solver":
+        if check_repeatability and is_rust_solver_name(solver_name):
             rep_dir = workdir / "rep"
             rep_dir.mkdir(exist_ok=True)
             if solver_bin is not None:
@@ -1954,7 +1963,7 @@ def shifted_geom_mean(values: list[float], shift: float = 10.0) -> float:
 
 def solver_version(name: str, *, solver_bin: Path | None = None) -> str:
     try:
-        if name == "solver":
+        if is_rust_solver_name(name):
             bin_path = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
             p = subprocess.run([str(bin_path), "--version"], capture_output=True, text=True, timeout=5, check=False)
             return (p.stdout or p.stderr).strip()
@@ -2166,7 +2175,7 @@ def run_benchmark(
                 if not highs_available():
                     print("SKIP highs: binary and highspy not found")
                     continue
-            elif sname != "solver" and shutil.which(sname) is None:
+            elif not is_rust_solver_name(sname) and shutil.which(sname) is None:
                 print(f"SKIP {sname}: binary not found on PATH")
                 continue
 
@@ -2238,7 +2247,7 @@ def run_benchmark(
         solved = sum(1 for r in rows if is_verified_solved(r))
         failures = sum(1 for r in rows if is_failed(r))
         total_failures += failures
-        if sname == "solver":
+        if is_rust_solver_name(sname):
             solver_failures += failures
         times = [
             min(r.wall_time_s, time_limit) if is_verified_solved(r) else time_limit
@@ -2259,9 +2268,9 @@ def run_benchmark(
             peers_by_inst.setdefault(r.instance, []).append(r)
 
         failed_rows = [r for r in all_results if _is_failed_result(r)]
-        if "solver" in solvers:
-            cand_failed = [r for r in failed_rows if r.solver == "solver"]
-            rival_failed = [r for r in failed_rows if r.solver != "solver"]
+        if any(is_rust_solver_name(s) for s in solvers):
+            cand_failed = [r for r in failed_rows if is_rust_solver_name(r.solver)]
+            rival_failed = [r for r in failed_rows if not is_rust_solver_name(r.solver)]
             if cand_failed:
                 print("\nCANDIDATE FAILURES:")
                 for r in cand_failed:
@@ -2320,7 +2329,7 @@ def run_benchmark(
                 "exit_code": exit_code,
                 "git_commit": run_meta["git_commit"],
                 "git_dirty": run_meta["git_dirty"],
-                "binary_sha256": run_meta["binary_sha256"] if sname == "solver" else None,
+                "binary_sha256": run_meta["binary_sha256"] if is_rust_solver_name(sname) else None,
                 "tier": tier,
                 "solver": sname,
                 "version": ver,
@@ -2356,7 +2365,7 @@ def main() -> int:
 
     p_run = sub.add_parser("run", help="Run solvers and verify every answer")
     p_run.add_argument("--tier", type=int, choices=[0, 1, 2, 3], required=True)
-    p_run.add_argument("--solvers", type=str, default="solver,cbc,scip,highs")
+    p_run.add_argument("--solvers", type=str, default="edt-solver,cbc,scip,highs")
     p_run.add_argument("--time-limit", type=float, default=15.0)
     p_run.add_argument("--jobs", type=int, default=2)
     p_run.add_argument("--seed", type=int, default=42)
@@ -2383,7 +2392,7 @@ def main() -> int:
         "--solver-bin",
         type=Path,
         default=None,
-        help="Optional path to the Rust `solver` binary (defaults to $SOLVER_BIN or target/release/solver).",
+        help="Optional path to the Rust `edt-solver` binary (defaults to $SOLVER_BIN or target/release/edt-solver).",
     )
     p_run.add_argument(
         "--force-resume",

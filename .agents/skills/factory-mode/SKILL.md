@@ -41,5 +41,5 @@ Pick the matching playbook, copy its steps into your checklist, and do not finis
 5. Discard the change if soundness breaks or SGM gets worse.
 
 ### 4. Investigation (read-only)
-1. Read code, `solver inspect`, and `trace.jsonl` without editing source files.
+1. Read code, `edt-solver inspect`, and `trace.jsonl` without editing source files.
 2. Report exact file paths, line numbers, and measured numbers.

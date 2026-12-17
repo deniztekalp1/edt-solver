@@ -1,7 +1,7 @@
 """Generate a deterministic MPS stress case for presolve and c-MIR aggregation.
 
     python3 benchmarks/shared_column.py 20000 > /tmp/shared.mps
-    target/release/solver solve /tmp/shared.mps --seed 42 --threads 1 --json-out /tmp/shared.json
+    target/release/edt-solver solve /tmp/shared.mps --seed 42 --threads 1 --json-out /tmp/shared.json
 
 Each equality shares X and links two adjacent binary variables on a cycle.
 All zeros attain the lower bound of zero. At 15,000 rows and above, the

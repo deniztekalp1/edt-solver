@@ -6,13 +6,13 @@ isolated temporary `git worktree` checkouts (sharing a dedicated `CARGO_TARGET_D
 for fast incremental rebuilds), runs the verification suite:
   1. `cargo test --workspace --no-run` (compile gate — never counts as a kill)
   2. `cargo test --workspace`
-  3. `cargo test --workspace --features solver-cli/paranoia --no-run`
-  4. `cargo test --workspace --features solver-cli/paranoia`
+  3. `cargo test --workspace --features edt-solver-cli/paranoia --no-run`
+  4. `cargo test --workspace --features edt-solver-cli/paranoia`
   5. `python3 -m unittest benchmarks/test_bench.py`
 
 and classifies each mutation as:
   - KILLED_BY_TEST      : caught by standard `cargo test --workspace`
-  - KILLED_BY_PARANOIA  : escaped standard tests, caught by `--features solver-cli/paranoia`
+  - KILLED_BY_PARANOIA  : escaped standard tests, caught by `--features edt-solver-cli/paranoia`
   - KILLED_BY_BENCH     : escaped Rust tests, caught by `benchmarks/test_bench.py`
   - ESCAPED             : compiled cleanly and passed every verification stage
   - TIMEOUT             : exceeded per-stage timeout (e.g. infinite loop)
@@ -64,7 +64,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M01_dual_bound_drop_small_rc",
         category="dual-bound",
-        rel_path="crates/solver-core/src/lp/safe_dual.rs",
+        rel_path="crates/edt-solver-core/src/lp/safe_dual.rs",
         target=(
             "    for ((&c, &l), &u) in reduced_costs.iter().zip(col_bounds.0).zip(col_bounds.1) {\n"
             "        b = add_directed(b, term_bound_down(c, l, u)?, false);\n"
@@ -86,7 +86,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M02_dual_cutoff_as_optimal",
         category="lp-status",
-        rel_path="crates/solver-core/src/lp/dual_simplex.rs",
+        rel_path="crates/edt-solver-core/src/lp/dual_simplex.rs",
         target=(
             "            PhaseResult::DualCutoff => self.build_solution(LpStatus::DualCutoff, obj_override),"
         ),
@@ -101,7 +101,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M03_parallel_swallow_panic",
         category="parallel-soundness",
-        rel_path="crates/solver-core/src/search/parallel.rs",
+        rel_path="crates/edt-solver-core/src/search/parallel.rs",
         target=(
             "        match h.join() {\n"
             "            Ok(mut chunk) => out.append(&mut chunk),\n"
@@ -125,7 +125,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M04_verify_accept_nan",
         category="verifier-soundness",
-        rel_path="crates/solver-verify/src/lib.rs",
+        rel_path="crates/edt-solver-verify/src/lib.rs",
         target=(
             "        if !val.is_finite() {\n"
             "            max_bound_viol = f64::INFINITY;\n"
@@ -142,13 +142,13 @@ MUTATIONS: tuple[Mutation, ...] = (
             "        }"
         ),
         description=(
-            "Skips rejecting non-finite (NaN/Inf) variable values in solver-verify::check_solution."
+            "Skips rejecting non-finite (NaN/Inf) variable values in edt-solver-verify::check_solution."
         ),
     ),
     Mutation(
         id="M05_fbbt_overtighten",
         category="domain-propagation",
-        rel_path="crates/solver-core/src/search/fbbt.rs",
+        rel_path="crates/edt-solver-core/src/search/fbbt.rs",
         target=(
             "                let b = (rhs - mwo) / a;\n"
             "                if b.is_finite() && b.abs() <= 1e14 {\n"
@@ -177,7 +177,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M06_postsolve_sign_flip",
         category="presolve-postsolve",
-        rel_path="crates/solver-core/src/presolve/postsolve.rs",
+        rel_path="crates/edt-solver-core/src/presolve/postsolve.rs",
         target=(
             "                PostsolveOp::Linear(sub) => {\n"
             "                    let mut val = sub.offset;\n"
@@ -203,7 +203,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M07_cut_rhs_tighten",
         category="cutting-planes",
-        rel_path="crates/solver-core/src/cuts/mod.rs",
+        rel_path="crates/edt-solver-core/src/cuts/mod.rs",
         target=(
             "        for c in &mut pool[mark..] {\n"
             "            c.family = fam;\n"
@@ -224,7 +224,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M08_incumbent_skip_feas",
         category="incumbent-verification",
-        rel_path="crates/solver-core/src/search/heuristics.rs",
+        rel_path="crates/edt-solver-core/src/search/heuristics.rs",
         target=(
             "        if !within_tol(low_viol.max(high_viol), FEAS_TOL) {\n"
             "            return None;\n"
@@ -239,7 +239,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M09_obj_int_round_up",
         category="dual-rounding",
-        rel_path="crates/solver-core/src/search/types.rs",
+        rel_path="crates/edt-solver-core/src/search/types.rs",
         target=(
             "pub(super) fn round_min_dual(min_dual: f64, obj_is_integral: bool) -> f64 {\n"
             "    if obj_is_integral && min_dual.is_finite() && min_dual.abs() < 1e14 {\n"
@@ -266,7 +266,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M10_rc_fix_wrong_sign",
         category="reduced-cost-fixing",
-        rel_path="crates/solver-core/src/search/submip.rs",
+        rel_path="crates/edt-solver-core/src/search/submip.rs",
         target=(
             "            VarStatus::AT_LOWER if d > 1e-6 && lp.col_lb[j].is_finite() => {\n"
             "                let new_ub = (lp.col_lb[j] + gap / d + 1e-6).floor();\n"
@@ -302,7 +302,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M11_bnb_prune_loose",
         category="bnb-pruning",
-        rel_path="crates/solver-core/src/search/node.rs",
+        rel_path="crates/edt-solver-core/src/search/node.rs",
         target=(
             "    if lp_sol.status == LpStatus::DualCutoff\n"
             "        || st\n"
@@ -326,7 +326,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M12_det_budget_ignore",
         category="deterministic-budget",
-        rel_path="crates/solver-core/src/lp/dual_simplex.rs",
+        rel_path="crates/edt-solver-core/src/lp/dual_simplex.rs",
         target=(
             "        loop {\n"
             "            if self.iters >= self.config.max_iters {\n"
@@ -352,7 +352,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M13_near_parallel_merge",
         category="presolve-parallel-rows",
-        rel_path="crates/solver-core/src/presolve/fbbt.rs",
+        rel_path="crates/edt-solver-core/src/presolve/fbbt.rs",
         target=(
             "        if !lb.is_finite() || !ub.is_finite() {\n"
             "            return None;\n"
@@ -370,7 +370,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M14_intorg_lo_ub_clobber",
         category="mps-parser",
-        rel_path="crates/solver-mps/src/lib.rs",
+        rel_path="crates/edt-solver-mps/src/lib.rs",
         target=(
             "            if v.is_int && !v.has_lb && !v.has_ub {\n"
             "                v.ub = 1.0;\n"
@@ -388,7 +388,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M15_allint_silent_drop",
         category="integral-leaf-soundness",
-        rel_path="crates/solver-core/src/search/leaf.rs",
+        rel_path="crates/edt-solver-core/src/search/leaf.rs",
         target=(
             "    if let Some((orig_vals, _)) =\n"
             "        try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &lp_sol.primal)\n"
@@ -417,7 +417,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         id="M16_drop_unresolved_numerical_node",
         category="numerical-recovery-soundness",
-        rel_path="crates/solver-core/src/search/mod.rs",
+        rel_path="crates/edt-solver-core/src/search/mod.rs",
         target=(
             "        if !self.incomplete\n"
             "            && !self.worker_failed\n"
@@ -657,7 +657,7 @@ def evaluate_mutation(
 
         # Stage 2a: compile check for paranoia feature.
         rc, out = run_cmd(
-            ["cargo", "test", "--workspace", "--features", "solver-cli/paranoia", "--no-run"],
+            ["cargo", "test", "--workspace", "--features", "edt-solver-cli/paranoia", "--no-run"],
             cwd=wt_dir,
             env=env,
             timeout_s=timeout_s,
@@ -680,14 +680,14 @@ def evaluate_mutation(
                 rel_path=mut.rel_path,
                 description=mut.description,
                 outcome="COMPILE_ERROR",
-                killed_by="cargo test --features solver-cli/paranoia --no-run",
+                killed_by="cargo test --features edt-solver-cli/paranoia --no-run",
                 elapsed_s=time.monotonic() - t0,
                 detail=summarize_error_tail(out),
             )
 
         # Stage 2b: paranoia workspace tests.
         rc, out = run_cmd(
-            ["cargo", "test", "--workspace", "--features", "solver-cli/paranoia"],
+            ["cargo", "test", "--workspace", "--features", "edt-solver-cli/paranoia"],
             cwd=wt_dir,
             env=env,
             timeout_s=timeout_s,
@@ -783,8 +783,8 @@ def warm_baseline_worktree(
         for label, cmd in (
             ("cargo test --workspace", ["cargo", "test", "--workspace"]),
             (
-                "cargo test --workspace --features solver-cli/paranoia",
-                ["cargo", "test", "--workspace", "--features", "solver-cli/paranoia"],
+                "cargo test --workspace --features edt-solver-cli/paranoia",
+                ["cargo", "test", "--workspace", "--features", "edt-solver-cli/paranoia"],
             ),
             (
                 "benchmarks/test_bench.py",

@@ -334,7 +334,7 @@ def run_fast_gate_ablation(args: argparse.Namespace, comps: list[str]) -> int:
     )
 
     if args.baseline_csv is not None:
-        base_map = gate.load_solver_results_csv(args.baseline_csv, solver_name="solver")
+        base_map = gate.load_solver_results_csv(args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME)
         print(f"Loaded cached Stage 1 baseline ({len(base_map)} rows) from {args.baseline_csv}")
     else:
         base_results = gate.run_stage1_instances(

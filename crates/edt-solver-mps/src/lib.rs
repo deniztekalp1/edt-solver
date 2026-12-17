@@ -1,9 +1,9 @@
 //! Streaming free-format MPS and `.mps.gz` parser compliant with MIPLIB 2017 conventions.
 
+use edt_solver_core::ColIdx;
+use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use flate2::read::GzDecoder;
 use rustc_hash::FxHashMap;
-use solver_core::ColIdx;
-use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;

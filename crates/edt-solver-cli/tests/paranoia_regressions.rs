@@ -2,11 +2,11 @@
 
 use std::path::PathBuf;
 
-use solver_core::paranoia::DebugSolution;
-use solver_core::presolve::presolve_mip;
-use solver_core::solve::{SolveConfig, solve_mip};
-use solver_core::stats::SolveStatus;
-use solver_mps::read_mps_file;
+use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::presolve::presolve_mip;
+use edt_solver_core::solve::{SolveConfig, solve_mip};
+use edt_solver_core::stats::SolveStatus;
+use edt_solver_mps::read_mps_file;
 
 #[test]
 fn probe_lift_lost_term_mps_presolve_parity_and_paranoia_solve() {

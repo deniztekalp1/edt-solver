@@ -26,16 +26,16 @@ DEFAULT_MAX_PROD_LINES = 650
 # Per-file legacy ceilings: (max_prod_lines, max_too_many_waivers).
 # Ratchet strictly downward as monoliths are split.
 LEGACY_CEILINGS: dict[str, tuple[int, int]] = {
-    "crates/solver-core/src/lp/dual_simplex.rs": (2300, 6),
-    "crates/solver-core/src/lp/lu.rs": (1400, 7),
-    "crates/solver-core/src/search/feas_jump.rs": (990, 4),
-    "crates/solver-core/tests/metamorphic_and_exhaustive.rs": (750, 2),
-    "crates/solver-mps/src/lib.rs": (650, 1),
+    "crates/edt-solver-core/src/lp/dual_simplex.rs": (2300, 6),
+    "crates/edt-solver-core/src/lp/lu.rs": (1400, 7),
+    "crates/edt-solver-core/src/search/feas_jump.rs": (990, 4),
+    "crates/edt-solver-core/tests/metamorphic_and_exhaustive.rs": (750, 2),
+    "crates/edt-solver-mps/src/lib.rs": (650, 1),
 }
 
 # Only `budget.rs` may allow `disallowed_types` (to encapsulate `std::time::Instant`).
 ALLOWED_DISALLOWED_TYPES_FILES: set[str] = {
-    "crates/solver-core/src/budget.rs",
+    "crates/edt-solver-core/src/budget.rs",
 }
 
 WAIVER_RE = re.compile(r"too_many_(?:lines|arguments)")

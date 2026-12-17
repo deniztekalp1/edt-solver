@@ -11,7 +11,7 @@ description: >-
 ## Rules
 
 - Never compare runs with different time limits, thread counts, or seeds.
-- Every primal solution must pass external `solchecker` (when built) and `solver check`.
+- Every primal solution must pass external `solchecker` (when built) and `edt-solver check`.
 - Every dual bound and status must match the `.solu` reference file.
 - On Tier 1 and Tier 2, run single-threaded (`--threads 1`) per solver for repeatable baselines.
 

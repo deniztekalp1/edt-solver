@@ -1,18 +1,18 @@
 //! Adversarial numerical, cut-validity, reduced-cost-fixing, and deterministic
-//! parallel work-accounting invariant tests for `solver-core`.
+//! parallel work-accounting invariant tests for `edt-solver-core`.
 
-use solver_core::budget::Budget;
-use solver_core::cuts::{CutConfig, CutEnv, run_root_cut_loop};
-use solver_core::index::ColIdx;
-use solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
-use solver_core::paranoia::DebugSolution;
-use solver_core::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
-use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-use solver_core::search::heuristics::verify_original_solution;
-use solver_core::search::{SearchConfig, SearchProblem, run_branch_and_bound};
-use solver_core::solve::{SolveConfig, solve_mip};
-use solver_core::stats::{SolveStatus, SubsystemTelemetry};
-use solver_core::toggles::SolverToggles;
+use edt_solver_core::budget::Budget;
+use edt_solver_core::cuts::{CutConfig, CutEnv, run_root_cut_loop};
+use edt_solver_core::index::ColIdx;
+use edt_solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
+use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
+use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use edt_solver_core::search::heuristics::verify_original_solution;
+use edt_solver_core::search::{SearchConfig, SearchProblem, run_branch_and_bound};
+use edt_solver_core::solve::{SolveConfig, solve_mip};
+use edt_solver_core::stats::{SolveStatus, SubsystemTelemetry};
+use edt_solver_core::toggles::SolverToggles;
 
 struct XorShift64(u64);
 
@@ -102,7 +102,7 @@ fn search_cfg(threads: usize, sb: bool, heur: bool) -> SearchConfig {
         max_nodes: None,
         allow_submip: false,
         toggles: SolverToggles::default(),
-        lp_method: solver_core::lp::LpMethod::Auto,
+        lp_method: edt_solver_core::lp::LpMethod::Auto,
     }
 }
 

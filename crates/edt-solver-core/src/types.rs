@@ -104,7 +104,7 @@ impl OrigObj {
 ///
 /// Constructing this enum validates status/bound/solution self-consistency so contradictory
 /// outputs (such as `Optimal` with no primal solution or crossed dual/primal bounds) are
-/// caught before leaving `solver-core`.
+/// caught before leaving `edt-solver-core`.
 #[derive(Debug, Clone)]
 pub struct VerifiedOutcome {
     status: SolveStatus,

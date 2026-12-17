@@ -1,6 +1,6 @@
 //! Execution budget and telemetry timer abstraction.
 //!
-//! This is the **only** module in `solver-core` permitted to construct or read
+//! This is the **only** module in `edt-solver-core` permitted to construct or read
 //! `std::time::Instant` (enforced via `clippy.toml`). All algorithmic stages must
 //! check limits through [`Budget`] so that `--deterministic` mode never branches on
 //! wall-clock time.

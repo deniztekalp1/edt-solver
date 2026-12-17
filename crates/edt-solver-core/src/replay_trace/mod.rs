@@ -1,4 +1,4 @@
-//! Opt-in, versioned, byte-bounded counterfactual replay trace emitted by `solver-core`.
+//! Opt-in, versioned, byte-bounded counterfactual replay trace emitted by `edt-solver-core`.
 
 mod codec;
 

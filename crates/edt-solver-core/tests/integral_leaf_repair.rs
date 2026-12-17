@@ -1,13 +1,13 @@
 //! Regression tests for integer-feasible LP leaf verification, unscaled repair,
 //! and live `--features paranoia` node-containment assertions.
 
-use solver_core::index::ColIdx;
-use solver_core::paranoia::DebugSolution;
-use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-use solver_core::search::heuristics::verify_original_solution;
-use solver_core::solve::{SolveConfig, solve_mip};
-use solver_core::stats::SolveStatus;
-use solver_core::toggles::{Component, SolverToggles};
+use edt_solver_core::index::ColIdx;
+use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use edt_solver_core::search::heuristics::verify_original_solution;
+use edt_solver_core::solve::{SolveConfig, solve_mip};
+use edt_solver_core::stats::SolveStatus;
+use edt_solver_core::toggles::{Component, SolverToggles};
 
 fn bin_var(name: &str, obj: f64) -> Variable {
     Variable {

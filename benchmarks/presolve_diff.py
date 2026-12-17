@@ -2,7 +2,7 @@
 """Compare solver presolve + pre-cut root LP against HiGHS and SCIP across a benchmark tier.
 
 Usage:
-    python3 benchmarks/presolve_diff.py --tier 2 --solvers solver,highs,scip --time-limit 1.5 --jobs 2
+    python3 benchmarks/presolve_diff.py --tier 2 --solvers edt-solver,highs,scip --time-limit 1.5 --jobs 2
 """
 
 from __future__ import annotations
@@ -270,7 +270,7 @@ def run_solver_root(mps: Path, time_limit: float) -> dict:
 def eval_instance(mps: Path, time_limit: float, solvers: list[str]) -> dict:
     inst = bench.instance_name(mps)
     row: dict = {"instance": inst}
-    if "solver" in solvers:
+    if any(bench.is_rust_solver_name(s) for s in solvers):
         row.update(run_solver_root(mps, time_limit))
     if "highs" in solvers:
         row.update(run_highs_root(mps, time_limit))
@@ -380,22 +380,23 @@ def _print_lp_gaps(diffs: list[tuple[float, dict]], rival_label: str, rival_pref
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="3-way presolve + pre-cut root LP comparison (solver vs HiGHS vs SCIP)."
+        description="3-way presolve + pre-cut root LP comparison (edt-solver vs HiGHS vs SCIP)."
     )
     parser.add_argument("--tier", type=int, default=2, choices=[0, 1, 2])
     parser.add_argument(
         "--solvers",
         type=str,
-        default="solver,highs,scip",
-        help="Comma-separated solvers to compare (subset of solver,highs,scip).",
+        default="edt-solver,highs,scip",
+        help="Comma-separated solvers to compare (subset of edt-solver,highs,scip).",
     )
     parser.add_argument("--time-limit", type=float, default=1.5)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on instance count.")
     args = parser.parse_args()
 
-    valid_solvers = ("solver", "highs", "scip")
-    solvers = [s.strip() for s in args.solvers.split(",") if s.strip()]
+    valid_solvers = ("edt-solver", "highs", "scip")
+    raw_solvers = [s.strip() for s in args.solvers.split(",") if s.strip()]
+    solvers = [bench.RUST_SOLVER_NAME if bench.is_rust_solver_name(s) else s for s in raw_solvers]
     for s in solvers:
         if s not in valid_solvers:
             parser.error(f"Unknown solver '{s}'; choose from {','.join(valid_solvers)}")
@@ -459,7 +460,7 @@ def main() -> int:
         for r in rows:
             w.writerow(r)
 
-    prefix_map = {"solver": ("s", "solver"), "highs": ("h", "HiGHS"), "scip": ("sc", "SCIP")}
+    prefix_map = {"edt-solver": ("s", "edt-solver"), "highs": ("h", "HiGHS"), "scip": ("sc", "SCIP")}
     ok_counts = {
         s: sum(1 for r in rows if r.get(f"{prefix_map[s][0]}_err") is None)
         for s in solvers
@@ -472,8 +473,8 @@ def main() -> int:
     print(f"\nCompleted in {total_wall:.1f}s | {ok_summary} | common={len(common)}/{len(rows)}")
     print(f"Saved CSV -> {csv_path}")
 
-    # 1. Per-pass presolve telemetry for solver
-    if "solver" in solvers:
+    # 1. Per-pass presolve telemetry for edt-solver
+    if "edt-solver" in solvers:
         s_ok = [r for r in rows if r.get("s_err") is None]
         pass_agg: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
         for r in s_ok:
@@ -520,7 +521,7 @@ def main() -> int:
                 nz_pct.append(np_)
             if r.get(f"{pfx}_nnz") is not None and orig_nz is not None and r[f"{pfx}_nnz"] > orig_nz:
                 nz_grew_n += 1
-                if s == "solver":
+                if s == "edt-solver":
                     s_nz_grew.append((r["s_nnz"] - orig_nz, r))
             if r.get(f"{pfx}_pre_solved"):
                 pre_solved_n += 1
@@ -599,18 +600,18 @@ def main() -> int:
     print("\n### 3. Pre-Cut Root LP Bound Comparison")
     h_lp_diffs: list[tuple[float, dict]] = []
     sc_lp_diffs: list[tuple[float, dict]] = []
-    if "solver" in solvers and "highs" in solvers:
+    if "edt-solver" in solvers and "highs" in solvers:
         sh_rows = [r for r in rows if r.get("s_err") is None and r.get("h_err") is None]
-        h_lp_diffs = _print_lp_comparison(sh_rows, "solver", "s_root_lp", "HiGHS", "h_root_lp")
-    if "solver" in solvers and "scip" in solvers:
+        h_lp_diffs = _print_lp_comparison(sh_rows, "edt-solver", "s_root_lp", "HiGHS", "h_root_lp")
+    if "edt-solver" in solvers and "scip" in solvers:
         ssc_rows = [r for r in rows if r.get("s_err") is None and r.get("sc_err") is None]
-        sc_lp_diffs = _print_lp_comparison(ssc_rows, "solver", "s_root_lp", "SCIP", "sc_root_lp")
+        sc_lp_diffs = _print_lp_comparison(ssc_rows, "edt-solver", "s_root_lp", "SCIP", "sc_root_lp")
     if "highs" in solvers and "scip" in solvers:
         hsc_rows = [r for r in rows if r.get("h_err") is None and r.get("sc_err") is None]
         _print_lp_comparison(hsc_rows, "HiGHS", "h_root_lp", "SCIP", "sc_root_lp")
 
     # 4. Top Matrix Reduction Gaps vs HiGHS and vs SCIP
-    if "solver" in solvers and ("highs" in solvers or "scip" in solvers):
+    if "edt-solver" in solvers and ("highs" in solvers or "scip" in solvers):
         print("\n### 4. Matrix Reduction Gaps")
         if "highs" in solvers:
             sh_rows = [r for r in rows if r.get("s_err") is None and r.get("h_err") is None]
@@ -620,7 +621,7 @@ def main() -> int:
             _print_reduction_gaps(ssc_rows, "SCIP", "sc", solvers)
 
     # 5. Top Pre-Cut Root LP Gaps vs HiGHS and vs SCIP
-    if "solver" in solvers and ("highs" in solvers or "scip" in solvers):
+    if "edt-solver" in solvers and ("highs" in solvers or "scip" in solvers):
         print("\n### 5. Pre-Cut Root LP Gaps")
         if "highs" in solvers:
             _print_lp_gaps(h_lp_diffs, "HiGHS", "h")
@@ -629,8 +630,8 @@ def main() -> int:
 
     # 6. Fill-In
     if s_nz_grew:
-        print("\n### 6. Top 10 Instances Where solver Presolve Increased NNZ (Fill-In)")
-        hdr_cols = ["Instance", "Orig NNZ", "solver NNZ"]
+        print("\n### 6. Top 10 Instances Where edt-solver Presolve Increased NNZ (Fill-In)")
+        hdr_cols = ["Instance", "Orig NNZ", "edt-solver NNZ"]
         if "highs" in solvers:
             hdr_cols.append("HiGHS NNZ")
         if "scip" in solvers:

@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bench  # noqa: E402
 import bench_lp  # noqa: E402
 
-DEV_OPT_BIN = bench.ROOT / "target" / "dev-opt" / "solver"
+DEV_OPT_BIN = bench.ROOT / "target" / "dev-opt" / "edt-solver"
 RELEASE_BIN = bench.RUST_SOLVER_BIN
 TIER2_MANIFEST = bench.TIER_MANIFESTS[2]
 STRATIFIED_ORDER_PATH = bench.BENCH_DIR / "studies" / "tier2_stratified_order.json"
@@ -225,7 +225,17 @@ def _has_feasible_or_infeasible_proof(r: bench.RunResult) -> bool:
     return (r.primal is not None) or (r.status == "INFEASIBLE")
 
 
-def load_solver_results_csv(path: Path, solver_name: str = "solver") -> dict[str, bench.RunResult]:
+def _matches_solver_name(row_solver: str, expected: str) -> bool:
+    if not expected:
+        return True
+    if bench.is_rust_solver_name(expected):
+        return bench.is_rust_solver_name(row_solver)
+    return row_solver == expected
+
+
+def load_solver_results_csv(
+    path: Path, solver_name: str = bench.RUST_SOLVER_NAME
+) -> dict[str, bench.RunResult]:
     """Loads per-instance `RunResult` rows for a given solver from a benchmark CSV."""
     resolved = resolve_input_path(path)
     if not resolved.exists():
@@ -235,13 +245,13 @@ def load_solver_results_csv(path: Path, solver_name: str = "solver") -> dict[str
         reader = csv.DictReader(f)
         for row in reader:
             inst = (row.get("instance") or "").strip()
-            sname = (row.get("solver") or "solver").strip()
+            sname = (row.get("solver") or bench.RUST_SOLVER_NAME).strip()
             if not inst:
                 continue
-            if solver_name and sname != solver_name:
+            if not _matches_solver_name(sname, solver_name):
                 continue
             if "solver" not in row or not row["solver"]:
-                row["solver"] = solver_name or "solver"
+                row["solver"] = solver_name or bench.RUST_SOLVER_NAME
             out[inst] = bench.csv_row_to_result(row)
     return out
 
@@ -290,7 +300,7 @@ def build_stratified_order(
 
     for name in unique_names:
         per_solver = results_by_inst.get(name, {})
-        s = per_solver.get("solver")
+        s = per_solver.get(bench.RUST_SOLVER_NAME) or per_solver.get("solver")
         h = per_solver.get("highs")
         sc = per_solver.get("scip")
 
@@ -1243,7 +1253,7 @@ def run_solver_eval(
             elapsed = time.perf_counter() - t0
             return bench.RunResult(
                 instance=inst,
-                solver="solver",
+                solver=bench.RUST_SOLVER_NAME,
                 status="TIMEOUT",
                 primal=None,
                 dual=None,
@@ -1260,7 +1270,7 @@ def run_solver_eval(
         if not json_path.exists():
             return bench.RunResult(
                 instance=inst,
-                solver="solver",
+                solver=bench.RUST_SOLVER_NAME,
                 status="ERROR",
                 primal=None,
                 dual=None,
@@ -1310,7 +1320,7 @@ def run_solver_eval(
 
         return bench.RunResult(
             instance=inst,
-            solver="solver",
+            solver=bench.RUST_SOLVER_NAME,
             status=status,
             primal=primal,
             dual=dual,
@@ -1668,7 +1678,7 @@ def run_stage0(args: argparse.Namespace) -> int:
             base_pre_by_inst: dict[str, float] = {}
             with b_resolved.open("r", newline="", encoding="utf-8") as f:
                 for brow in csv.DictReader(f):
-                    if brow.get("solver") and brow["solver"] != "solver":
+                    if brow.get("solver") and not bench.is_rust_solver_name(brow["solver"]):
                         continue
                     v = bench._parse_opt_float(brow.get("presolve_s"))
                     if v is not None:
@@ -1941,7 +1951,7 @@ def _load_root_csv(path: Path) -> dict[str, dict]:
     out: dict[str, dict] = {}
     with resolved.open("r", newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
-            if row.get("solver") and row["solver"] != "solver":
+            if row.get("solver") and not bench.is_rust_solver_name(row["solver"]):
                 continue
             inst = (row.get("instance") or "").strip()
             if not inst:
@@ -2135,7 +2145,7 @@ def run_stage1(args: argparse.Namespace) -> int:
         print("Stage 1 baseline saved cleanly.")
         return 0
 
-    base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
+    base_map = load_solver_results_csv(args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME)
     report = evaluate_stage1_verdict(base_map, cand_map, instances=names)
     print_stage1_summary(report)
     rc = 0 if report["verdict"] == "PASS" else 1
@@ -2386,14 +2396,14 @@ def run_stage2(args: argparse.Namespace) -> int:
                 return 2
             loaded_b, _ = bench.load_resume_csv(base_out)
             for r in loaded_b:
-                if r.solver == "solver":
+                if bench.is_rust_solver_name(r.solver):
                     base_results.append(r)
                     base_map[r.instance] = r
             print(
                 f"[Stage 2] Resuming baseline from {base_out} ({len(base_map)} completed instances)"
             )
     else:
-        base_map = load_solver_results_csv(args.baseline_csv, solver_name="solver")
+        base_map = load_solver_results_csv(args.baseline_csv, solver_name=bench.RUST_SOLVER_NAME)
 
     all_results: list[bench.RunResult] = []
     cand_map: dict[str, bench.RunResult] = {}
@@ -2402,7 +2412,7 @@ def run_stage2(args: argparse.Namespace) -> int:
             return 2
         loaded, _ = bench.load_resume_csv(out_path)
         for r in loaded:
-            if r.solver == "solver":
+            if bench.is_rust_solver_name(r.solver):
                 all_results.append(r)
                 cand_map[r.instance] = r
         print(f"[Stage 2] Resuming from {out_path} ({len(cand_map)} completed instances)")
@@ -2624,8 +2634,8 @@ def load_anchor_csv(path: Path) -> tuple[list[tuple[int, bench.RunResult]], set[
             seed_val = bench._parse_opt_int(raw.get("seed"))
             seed = seed_val if seed_val is not None else 42
             if not raw.get("solver"):
-                raw["solver"] = "solver"
-            if raw["solver"] != "solver":
+                raw["solver"] = bench.RUST_SOLVER_NAME
+            if not bench.is_rust_solver_name(raw["solver"]):
                 continue
             key = (inst, seed)
             if key in done:
@@ -3013,7 +3023,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--bootstrap-seed", type=int, default=2026)
     p_cmp.add_argument("--primary-metric", choices=list(PRIMARY_METRICS), default="pdi")
     p_cmp.add_argument("--collapse-untouched", action="store_true")
-    p_cmp.add_argument("--solver", type=str, default="solver")
+    p_cmp.add_argument("--solver", type=str, default=bench.RUST_SOLVER_NAME)
     p_cmp.add_argument("--json-out", type=Path, default=None)
 
     args = parser.parse_args(argv)

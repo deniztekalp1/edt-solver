@@ -22,17 +22,17 @@ test:
     cargo test --workspace
 
 test-paranoia:
-    cargo test --workspace --features solver-cli/paranoia
+    cargo test --workspace --features edt-solver-cli/paranoia
 
 test-bench:
     python3 -m unittest benchmarks/test_bench.py
     python3 -m unittest scripts/test_replay_counterfactual.py
 
 build-release:
-    cargo build --release --bin solver
+    cargo build --release --bin edt-solver
 
 build-dev-opt:
-    cargo build --profile dev-opt --bin solver
+    cargo build --profile dev-opt --bin edt-solver
 
 # Download and compile official MIPLIB 2017 C++ solchecker
 build-solchecker:
@@ -47,20 +47,20 @@ fetch-tier2:
 
 # Inner loop: fast soundness + repeatability check on Tier 0 fixtures + random MILP fuzzing
 tier0-check: build-release
-    python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
+    python3 benchmarks/bench.py run --tier 0 --solvers edt-solver,highs --time-limit 5 --jobs 2 --check-repeatability
 
 # Fast inner loop using dev-opt binary (no release LTO)
 tier0-fast: build-dev-opt
-    SOLVER_BIN="{{justfile_directory()}}/target/dev-opt/solver" python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
+    SOLVER_BIN="{{justfile_directory()}}/target/dev-opt/edt-solver" python3 benchmarks/bench.py run --tier 0 --solvers edt-solver,highs --time-limit 5 --jobs 2 --check-repeatability
 
 # Full Tier 0 comparison across all 4 solvers
 bench-tier0: build-release
-    python3 benchmarks/bench.py run --tier 0 --solvers solver,cbc,scip,highs --time-limit 10 --jobs 2
+    python3 benchmarks/bench.py run --tier 0 --solvers edt-solver,cbc,scip,highs --time-limit 10 --jobs 2
 
 # Middle loop: Tier 1 MIPLIB 2017 subset (20 small/medium instances, safe on 8 GB RAM with --jobs 2)
 bench-tier1: build-release fetch-tier1
-    python3 benchmarks/bench.py run --tier 1 --solvers solver,cbc,scip,highs --time-limit 15 --jobs 2
+    python3 benchmarks/bench.py run --tier 1 --solvers edt-solver,cbc,scip,highs --time-limit 15 --jobs 2
 
 # Outer loop: full 240 MIPLIB 2017 Benchmark set (recommended on 16+ GB RAM)
 bench-tier2: build-release fetch-tier2
-    python3 benchmarks/bench.py run --tier 2 --solvers solver,cbc,scip,highs --time-limit 60 --jobs 4
+    python3 benchmarks/bench.py run --tier 2 --solvers edt-solver,cbc,scip,highs --time-limit 60 --jobs 4

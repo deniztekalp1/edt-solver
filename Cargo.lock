@@ -276,6 +276,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "edt-solver-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "edt-solver-core",
+ "edt-solver-mps",
+ "edt-solver-verify",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "edt-solver-core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "rustc-hash 2.1.4",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
+name = "edt-solver-mps"
+version = "0.1.0"
+dependencies = [
+ "edt-solver-core",
+ "flate2",
+ "rustc-hash 2.1.4",
+ "thiserror",
+]
+
+[[package]]
+name = "edt-solver-verify"
+version = "0.1.0"
+dependencies = [
+ "edt-solver-core",
+ "rustc-hash 2.1.4",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -896,50 +940,6 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
-
-[[package]]
-name = "solver-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde_json",
- "solver-core",
- "solver-mps",
- "solver-verify",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "solver-core"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "pollster",
- "rustc-hash 2.1.4",
- "serde",
- "wgpu",
-]
-
-[[package]]
-name = "solver-mps"
-version = "0.1.0"
-dependencies = [
- "flate2",
- "rustc-hash 2.1.4",
- "solver-core",
- "thiserror",
-]
-
-[[package]]
-name = "solver-verify"
-version = "0.1.0"
-dependencies = [
- "rustc-hash 2.1.4",
- "serde",
- "solver-core",
- "thiserror",
-]
 
 [[package]]
 name = "spirv"

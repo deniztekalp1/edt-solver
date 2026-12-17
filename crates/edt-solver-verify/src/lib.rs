@@ -1,10 +1,10 @@
 //! Independent solution checker, `.sol` I/O, and MIPLIB `.solu` reference validator.
 
+use edt_solver_core::problem::{MipProblem, ObjSense, RowSense, VarType};
+use edt_solver_core::solve::Solution;
+use edt_solver_core::stats::SolveStatus;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use solver_core::problem::{MipProblem, ObjSense, RowSense, VarType};
-use solver_core::solve::Solution;
-use solver_core::stats::SolveStatus;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -81,7 +81,7 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) -> bool {
 }
 
 fn eval_row_activity_compensated(
-    cols: &[solver_core::ColIdx],
+    cols: &[edt_solver_core::ColIdx],
     vals: &[f64],
     values: &[f64],
 ) -> Option<f64> {
@@ -435,8 +435,8 @@ pub fn read_solu_file(path: &Path) -> Result<FxHashMap<String, SoluStatus>, Veri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solver_core::ColIdx;
-    use solver_core::problem::{ConstraintRow, Variable};
+    use edt_solver_core::ColIdx;
+    use edt_solver_core::problem::{ConstraintRow, Variable};
 
     #[test]
     fn catches_integrality_and_row_violations() {

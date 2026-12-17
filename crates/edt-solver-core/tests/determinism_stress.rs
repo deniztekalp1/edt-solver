@@ -1,7 +1,7 @@
-use solver_core::index::ColIdx;
-use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-use solver_core::solve::{SolveConfig, SolveOutput, solve_mip};
-use solver_core::stats::SolveStatus;
+use edt_solver_core::index::ColIdx;
+use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use edt_solver_core::solve::{SolveConfig, SolveOutput, solve_mip};
+use edt_solver_core::stats::SolveStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 

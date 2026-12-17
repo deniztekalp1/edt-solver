@@ -1,4 +1,4 @@
-//! Exhaustive-enumeration and metamorphic invariance tests for `solver-core`.
+//! Exhaustive-enumeration and metamorphic invariance tests for `edt-solver-core`.
 //!
 //! Verifies end-to-end MIP solver soundness against:
 //! 1. Exact `2^n` brute-force enumeration on deterministic random binary MIPs.
@@ -8,11 +8,11 @@
 //!    minimization<->maximization flip, and multi-thread vs single-thread agreement),
 //!    all checked live with `DebugSolution` under `--features paranoia`.
 
-use solver_core::index::ColIdx;
-use solver_core::paranoia::DebugSolution;
-use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-use solver_core::solve::{SolveConfig, solve_mip};
-use solver_core::stats::SolveStatus;
+use edt_solver_core::index::ColIdx;
+use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use edt_solver_core::solve::{SolveConfig, solve_mip};
+use edt_solver_core::stats::SolveStatus;
 
 struct XorShift64(u64);
 

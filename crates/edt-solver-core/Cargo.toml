@@ -1,8 +1,9 @@
 [package]
-name = "solver-core"
+name = "edt-solver-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = []

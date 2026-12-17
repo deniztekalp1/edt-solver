@@ -665,7 +665,7 @@ def compare_lp_instances(
 def format_compare_markdown(report: dict) -> str:
     lines: list[str] = []
     lines.append(
-        f"## Root-LP Comparison (`solver` vs `HiGHS`, n={report['instances']}, "
+        f"## Root-LP Comparison (`edt-solver` vs `HiGHS`, n={report['instances']}, "
         f"highs_presolve={report['highs_presolve']}, relax={report['relax']})"
     )
     lines.append(
@@ -673,12 +673,12 @@ def format_compare_markdown(report: dict) -> str:
         f"(tol=`1e-6 * (1 + |obj|)`)"
     )
     lines.append(
-        f"- SGM time (shift=1s): `solver`={report['solver_sgm_time_s']}s vs `highs`={report['highs_sgm_time_s']}s | "
-        f"Median LP it/s: `solver`={report['solver_median_ips']} vs `highs`={report['highs_median_ips']}"
+        f"- SGM time (shift=1s): `edt-solver`={report['solver_sgm_time_s']}s vs `highs`={report['highs_sgm_time_s']}s | "
+        f"Median LP it/s: `edt-solver`={report['solver_median_ips']} vs `highs`={report['highs_median_ips']}"
     )
     lines.append("")
     lines.append(
-        "| Instance | Family | solver Status / Time / Iters / It/s | highs Status / Time / Iters / It/s | Obj Agree | Rel Diff | Time Ratio |"
+        "| Instance | Family | edt-solver Status / Time / Iters / It/s | highs Status / Time / Iters / It/s | Obj Agree | Rel Diff | Time Ratio |"
     )
     lines.append("| :--- | :--- | :--- | :--- | :---: | ---: | ---: |")
     for r in report["rows"]:
@@ -699,7 +699,7 @@ def format_compare_markdown(report: dict) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Synthetic LP basis generator and identical-LP `solver` vs `HiGHS` comparator."
+        description="Synthetic LP basis generator and identical-LP `edt-solver` vs `HiGHS` comparator."
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -720,7 +720,7 @@ def main() -> int:
         help="Inter-block coupling fraction [0.0..0.1] for block_diag family.",
     )
     p_synth.add_argument("--scale", choices=["small", "standard"], default="standard")
-    p_synth.add_argument("--run", action="store_true", help="Benchmark `solver` vs `highs` on generated suite.")
+    p_synth.add_argument("--run", action="store_true", help="Benchmark `edt-solver` vs `highs` on generated suite.")
     p_synth.add_argument("--solver-bin", type=Path, default=bench.RUST_SOLVER_BIN)
     p_synth.add_argument("--time-limit", type=float, default=30.0)
     p_synth.add_argument("--highs-presolve", choices=["off", "on"], default="off")

@@ -7,20 +7,20 @@
 //! - `10`: Verification failure, parse error, or I/O error.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use solver_core::budget::{Budget, Timer};
-use solver_core::gpu::{GpuBackend, GpuPrimalConfig, run_batched_primal_search};
-use solver_core::lp::{
+use edt_solver_core::budget::{Budget, Timer};
+use edt_solver_core::gpu::{GpuBackend, GpuPrimalConfig, run_batched_primal_search};
+use edt_solver_core::lp::{
     LpConfig, LpMethod, LpProblem, LpStatus, ScaledLpModel, solve_lp,
     solve_lp_barrier_with_crossover,
 };
-use solver_core::paranoia::DebugSolution;
-use solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
-use solver_core::replay_trace::{DEFAULT_REPLAY_TRACE_MAX_BYTES, ReplayTraceConfig};
-use solver_core::solve::{SolveConfig, SolveOutput, solve_mip};
-use solver_core::stats::SolveStatus;
-use solver_core::toggles::SolverToggles;
-use solver_mps::read_mps_file;
-use solver_verify::{CheckTolerances, check_solution, read_sol_file, write_sol_file};
+use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
+use edt_solver_core::replay_trace::{DEFAULT_REPLAY_TRACE_MAX_BYTES, ReplayTraceConfig};
+use edt_solver_core::solve::{SolveConfig, SolveOutput, solve_mip};
+use edt_solver_core::stats::SolveStatus;
+use edt_solver_core::toggles::SolverToggles;
+use edt_solver_mps::read_mps_file;
+use edt_solver_verify::{CheckTolerances, check_solution, read_sol_file, write_sol_file};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -28,7 +28,7 @@ use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
-#[command(name = "solver", version, about = "Open-source Rust MIP solver")]
+#[command(name = "edt-solver", version, about = "Open-source Rust MIP solver")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -316,7 +316,7 @@ fn exit_code_for_status(status: SolveStatus) -> ExitCode {
 
 fn write_solve_outputs(
     args: &SolveArgs,
-    problem: &solver_core::problem::MipProblem,
+    problem: &edt_solver_core::problem::MipProblem,
     output: &SolveOutput,
 ) -> Result<(), String> {
     if let Some(ref sol) = output.solution {
@@ -453,7 +453,7 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64, lp_method: LpMethod) -> Result
         problem.name,
         sol.status,
         sol.obj_value,
-        sol.safe_dual_bound.map(solver_core::ExactLpDual::value),
+        sol.safe_dual_bound.map(edt_solver_core::ExactLpDual::value),
         sol.iters,
         elapsed
     );
@@ -518,12 +518,12 @@ fn run_gpu_bench(args: &GpuBenchArgs) -> Result<ExitCode, String> {
         let verify_rep = check_solution(&problem, vals, Some(obj), CheckTolerances::default());
         if !verify_rep.passed {
             return Err(format!(
-                "solver-verify failed on GPU/CPU candidate: {}",
+                "edt-solver-verify failed on GPU/CPU candidate: {}",
                 verify_rep.failures.join("; ")
             ));
         }
         if let Some(sol_path) = args.sol_out.as_deref() {
-            let sol = solver_core::solve::Solution {
+            let sol = edt_solver_core::solve::Solution {
                 obj_value: obj,
                 values: vals.clone(),
             };
@@ -547,7 +547,7 @@ fn print_gpu_bench_output(
     name: &str,
     dims: [usize; 3],
     timings: [f64; 2],
-    r: &solver_core::gpu::GpuPrimalReport,
+    r: &edt_solver_core::gpu::GpuPrimalReport,
     json: bool,
 ) -> Result<(), String> {
     let [cols, rows, nnz] = dims;
@@ -596,10 +596,12 @@ fn print_gpu_bench_output(
 
 #[cfg(test)]
 mod tests {
-    use solver_core::index::ColIdx;
-    use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-    use solver_core::solve::{SolveConfig, solve_mip};
-    use solver_core::stats::{SolveStats, SolveStatus};
+    use edt_solver_core::index::ColIdx;
+    use edt_solver_core::problem::{
+        ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable,
+    };
+    use edt_solver_core::solve::{SolveConfig, solve_mip};
+    use edt_solver_core::stats::{SolveStats, SolveStatus};
 
     #[test]
     fn solve_stats_telemetry_serializes_and_roundtrips_json() {
@@ -681,7 +683,7 @@ mod tests {
         use clap::Parser;
 
         let parsed = Cli::try_parse_from([
-            "solver",
+            "edt-solver",
             "solve",
             "dummy.mps",
             "--lp-method",
@@ -707,7 +709,7 @@ mod tests {
         use clap::Parser;
 
         let parsed = Cli::try_parse_from([
-            "solver",
+            "edt-solver",
             "solve",
             "dummy.mps",
             "--deterministic",
@@ -732,7 +734,7 @@ mod tests {
         use clap::Parser;
 
         let parsed = Cli::try_parse_from([
-            "solver",
+            "edt-solver",
             "solve",
             "dummy.mps",
             "--replay-trace",
@@ -808,16 +810,18 @@ mod tests {
 
         for bad in ["nan", "NaN", "inf", "-inf", "-1.0"] {
             assert!(
-                Cli::try_parse_from(["solver", "solve", "dummy.mps", "--time-limit", bad]).is_err(),
+                Cli::try_parse_from(["edt-solver", "solve", "dummy.mps", "--time-limit", bad])
+                    .is_err(),
                 "solve accepted invalid --time-limit {bad}"
             );
             assert!(
-                Cli::try_parse_from(["solver", "lp", "dummy.mps", "--time-limit", bad]).is_err(),
+                Cli::try_parse_from(["edt-solver", "lp", "dummy.mps", "--time-limit", bad])
+                    .is_err(),
                 "lp accepted invalid --time-limit {bad}"
             );
         }
         assert!(
-            Cli::try_parse_from(["solver", "solve", "dummy.mps", "--time-limit", "0"]).is_ok(),
+            Cli::try_parse_from(["edt-solver", "solve", "dummy.mps", "--time-limit", "0"]).is_ok(),
             "solve rejected valid --time-limit 0"
         );
     }

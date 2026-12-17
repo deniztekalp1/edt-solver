@@ -1,12 +1,12 @@
 //! Parity and end-to-end paranoia tests proving `--debug-solution` never changes presolve
 //! reductions and verifies every dual reduction via constructive witness transformation.
 
-use solver_core::index::ColIdx;
-use solver_core::paranoia::DebugSolution;
-use solver_core::presolve::{PresolveOutput, PresolveStatus, presolve_mip};
-use solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-use solver_core::solve::{SolveConfig, solve_mip};
-use solver_core::stats::SolveStatus;
+use edt_solver_core::index::ColIdx;
+use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::presolve::{PresolveOutput, PresolveStatus, presolve_mip};
+use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use edt_solver_core::solve::{SolveConfig, solve_mip};
+use edt_solver_core::stats::SolveStatus;
 
 fn var(name: &str, var_type: VarType, lb: f64, ub: f64, obj: f64) -> Variable {
     Variable {

@@ -1,0 +1,27 @@
+[package]
+name = "edt-solver-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "edt-solver"
+path = "src/main.rs"
+
+[features]
+default = []
+paranoia = ["edt-solver-core/paranoia"]
+gpu = ["edt-solver-core/gpu"]
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+edt-solver-core = { path = "../edt-solver-core" }
+edt-solver-mps = { path = "../edt-solver-mps" }
+edt-solver-verify = { path = "../edt-solver-verify" }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
