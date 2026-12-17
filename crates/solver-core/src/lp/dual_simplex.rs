@@ -18,7 +18,7 @@ use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
-    clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
+    VarStatusKind, clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
     default_nonbasic_status, try_shifted_safe_dual,
 };
 use crate::problem::ObjSense;
@@ -204,9 +204,9 @@ fn solve_zero_row_from_slices(
             }
             primal[j] = l;
             var_status.push(if (u - l).abs() <= 1e-12 {
-                VarStatus::Fixed
+                VarStatus::FIXED
             } else {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
             });
             min_obj += c * l;
         } else if c < 0.0 {
@@ -215,24 +215,24 @@ fn solve_zero_row_from_slices(
             }
             primal[j] = u;
             var_status.push(if (u - l).abs() <= 1e-12 {
-                VarStatus::Fixed
+                VarStatus::FIXED
             } else {
-                VarStatus::AtUpper
+                VarStatus::AT_UPPER
             });
             min_obj += c * u;
         } else if l.is_finite() {
             primal[j] = l;
             var_status.push(if (u - l).abs() <= 1e-12 {
-                VarStatus::Fixed
+                VarStatus::FIXED
             } else {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
             });
         } else if u.is_finite() {
             primal[j] = u;
-            var_status.push(VarStatus::AtUpper);
+            var_status.push(VarStatus::AT_UPPER);
         } else {
             primal[j] = 0.0;
-            var_status.push(VarStatus::Zero);
+            var_status.push(VarStatus::ZERO);
         }
     }
 
@@ -285,7 +285,7 @@ impl DualSimplexSolver {
         let nb_active: Vec<u8> = b
             .var_status
             .iter()
-            .map(|st| u8::from(!matches!(st, VarStatus::Basic(_) | VarStatus::Fixed)))
+            .map(|st| u8::from(st.is_nb_active()))
             .collect();
 
         Self {
@@ -664,12 +664,12 @@ impl DualSimplexSolver {
         self.dual_y.fill(0.0);
         self.reduced_costs.fill(0.0);
         for v in 0..self.model.num_total() {
-            if matches!(self.var_status[v], VarStatus::Basic(_)) {
+            if self.var_status[v].is_basic() {
                 self.nb_active[v] = 0;
             } else {
                 let st = default_nonbasic_status(self.lb[v], self.ub[v], 0.0);
                 self.var_status[v] = st;
-                self.nb_active[v] = u8::from(!matches!(st, VarStatus::Fixed));
+                self.nb_active[v] = u8::from(st.is_nb_active());
             }
         }
         self.recompute_primal();
@@ -1026,17 +1026,17 @@ impl DualSimplexSolver {
             self.basic_vars[p] = q;
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
-            self.var_status[q] = VarStatus::Basic(p);
+            self.var_status[q] = VarStatus::basic(p);
             self.nb_active[q] = 0;
             let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
-                VarStatus::Fixed
+                VarStatus::FIXED
             } else if leaving_sign < 0.0 {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
             } else {
-                VarStatus::AtUpper
+                VarStatus::AT_UPPER
             };
             self.var_status[v_p] = vp_status;
-            self.nb_active[v_p] = u8::from(!matches!(vp_status, VarStatus::Fixed));
+            self.nb_active[v_p] = u8::from(vp_status.is_nb_active());
             self.track_infeas_row(p);
 
             // Under cost perturbation, if the leaving variable exited with near-zero reduced cost,
@@ -1047,8 +1047,8 @@ impl DualSimplexSolver {
             {
                 let u = self.next_rand_unit();
                 let shift = match self.var_status[v_p] {
-                    VarStatus::AtLower => pert_base_mag * (0.25 + u),
-                    VarStatus::AtUpper => -pert_base_mag * (0.25 + u),
+                    VarStatus::AT_LOWER => pert_base_mag * (0.25 + u),
+                    VarStatus::AT_UPPER => -pert_base_mag * (0.25 + u),
                     _ => 0.0,
                 };
                 if shift != 0.0 {
@@ -1141,7 +1141,7 @@ impl DualSimplexSolver {
             let status = self.var_status[j];
             let dj = self.reduced_costs[j];
             let cand = match status {
-                VarStatus::AtLower if alpha_eff > PIVOT_TOL => {
+                VarStatus::AT_LOWER if alpha_eff > PIVOT_TOL => {
                     let ratio = dj.max(0.0) / alpha_eff;
                     let harris_ratio = (dj.max(0.0) + d_tol) / alpha_eff;
                     RatioCandidate {
@@ -1151,7 +1151,7 @@ impl DualSimplexSolver {
                         harris_ratio,
                     }
                 }
-                VarStatus::AtUpper if alpha_eff < -PIVOT_TOL => {
+                VarStatus::AT_UPPER if alpha_eff < -PIVOT_TOL => {
                     let abs_a = -alpha_eff;
                     let ratio = (-dj).max(0.0) / abs_a;
                     let harris_ratio = ((-dj).max(0.0) + d_tol) / abs_a;
@@ -1162,7 +1162,7 @@ impl DualSimplexSolver {
                         harris_ratio,
                     }
                 }
-                VarStatus::Zero => {
+                VarStatus::ZERO => {
                     let abs_a = alpha_eff.abs();
                     if best_free.is_none_or(|(bj, ba)| {
                         abs_a > ba || (abs_a.total_cmp(&ba).is_eq() && j < bj)
@@ -1369,12 +1369,12 @@ impl DualSimplexSolver {
         for idx in 0..self.flips_buf.len() {
             let j = self.flips_buf[idx];
             let delta = match self.var_status[j] {
-                VarStatus::AtLower => {
-                    self.var_status[j] = VarStatus::AtUpper;
+                VarStatus::AT_LOWER => {
+                    self.var_status[j] = VarStatus::AT_UPPER;
                     self.ub[j] - self.lb[j]
                 }
-                VarStatus::AtUpper => {
-                    self.var_status[j] = VarStatus::AtLower;
+                VarStatus::AT_UPPER => {
+                    self.var_status[j] = VarStatus::AT_LOWER;
                     self.lb[j] - self.ub[j]
                 }
                 _ => continue,
@@ -1472,10 +1472,9 @@ impl DualSimplexSolver {
         let col_rows = self.model.col_rows();
         let col_vals = self.model.col_vals();
         for j in 0..n {
-            let x = match self.var_status[j] {
-                VarStatus::Basic(p) => self.x_basic[p],
-                _ => self.nonbasic_val(j),
-            };
+            let x = self.var_status[j]
+                .basic_pos()
+                .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
             if x == 0.0 {
                 continue;
             }
@@ -1486,10 +1485,9 @@ impl DualSimplexSolver {
         let row_scale = self.model.row_scale();
         let mut max_res = 0.0_f64;
         for r in 0..m {
-            let s = match self.var_status[n + r] {
-                VarStatus::Basic(p) => self.x_basic[p],
-                _ => self.nonbasic_val(n + r),
-            };
+            let s = self.var_status[n + r]
+                .basic_pos()
+                .map_or_else(|| self.nonbasic_val(n + r), |p| self.x_basic[p]);
             let unscaled_res = (self.flip_rhs[r] - s).abs() / row_scale[r];
             if unscaled_res > max_res {
                 max_res = unscaled_res;
@@ -1546,17 +1544,18 @@ impl DualSimplexSolver {
                 let old_st =
                     default_nonbasic_status(self.lb[old_v], self.ub[old_v], self.cost[old_v]);
                 self.var_status[old_v] = old_st;
-                self.nb_active[old_v] = u8::from(!matches!(old_st, VarStatus::Fixed));
+                self.nb_active[old_v] = u8::from(old_st.is_nb_active());
 
                 let logical = n + s_row;
                 // If that logical was somehow already basic elsewhere, swap cleanly.
-                if let VarStatus::Basic(other_pos) = self.var_status[logical] {
+                let prev_logical_st = self.var_status[logical];
+                if let Some(other_pos) = prev_logical_st.basic_pos() {
                     self.basic_vars[other_pos] = old_v;
-                    self.var_status[old_v] = VarStatus::Basic(other_pos);
+                    self.var_status[old_v] = prev_logical_st;
                     self.nb_active[old_v] = 0;
                 }
                 self.basic_vars[s_pos] = logical;
-                self.var_status[logical] = VarStatus::Basic(s_pos);
+                self.var_status[logical] = VarStatus::basic(s_pos);
                 self.nb_active[logical] = 0;
                 if reset_dse_if_singular {
                     self.dse_weights[s_pos] = 1.0;
@@ -1583,7 +1582,7 @@ impl DualSimplexSolver {
 
         // Compute reduced costs for all structural and logical variables.
         for j in 0..n {
-            if matches!(self.var_status[j], VarStatus::Basic(_)) {
+            if self.var_status[j].is_basic() {
                 self.reduced_costs[j] = 0.0;
             } else {
                 let mut dot = 0.0_f64;
@@ -1595,7 +1594,7 @@ impl DualSimplexSolver {
         }
         for r in 0..m {
             let v = n + r;
-            if matches!(self.var_status[v], VarStatus::Basic(_)) {
+            if self.var_status[v].is_basic() {
                 self.reduced_costs[v] = 0.0;
             } else {
                 self.reduced_costs[v] = self.cost[v] + self.dual_y[r];
@@ -1612,7 +1611,7 @@ impl DualSimplexSolver {
         self.x_basic.fill(0.0);
 
         for j in 0..n {
-            if matches!(self.var_status[j], VarStatus::Basic(_)) {
+            if self.var_status[j].is_basic() {
                 continue;
             }
             let xj = self.nonbasic_val(j);
@@ -1625,7 +1624,7 @@ impl DualSimplexSolver {
         }
         for r in 0..m {
             let v = n + r;
-            if matches!(self.var_status[v], VarStatus::Basic(_)) {
+            if self.var_status[v].is_basic() {
                 continue;
             }
             let xv = self.nonbasic_val(v);
@@ -1640,13 +1639,13 @@ impl DualSimplexSolver {
 
     pub(super) fn align_nonbasic_statuses(&mut self) {
         for v in 0..self.model.num_total() {
-            if matches!(self.var_status[v], VarStatus::Basic(_)) {
+            if self.var_status[v].is_basic() {
                 self.nb_active[v] = 0;
                 continue;
             }
             let st = default_nonbasic_status(self.lb[v], self.ub[v], self.reduced_costs[v]);
             self.var_status[v] = st;
-            self.nb_active[v] = u8::from(!matches!(st, VarStatus::Fixed));
+            self.nb_active[v] = u8::from(st.is_nb_active());
         }
     }
 
@@ -1657,19 +1656,19 @@ impl DualSimplexSolver {
         let d_tol = self.dual_tol();
         for v in 0..self.model.num_total() {
             match self.var_status[v] {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
                     if self.ub[v].is_finite()
                         && (self.ub[v] - self.lb[v]).abs() > 1e-12
                         && self.reduced_costs[v] < -d_tol =>
                 {
-                    self.var_status[v] = VarStatus::AtUpper;
+                    self.var_status[v] = VarStatus::AT_UPPER;
                 }
-                VarStatus::AtUpper
+                VarStatus::AT_UPPER
                     if self.lb[v].is_finite()
                         && (self.ub[v] - self.lb[v]).abs() > 1e-12
                         && self.reduced_costs[v] > d_tol =>
                 {
-                    self.var_status[v] = VarStatus::AtLower;
+                    self.var_status[v] = VarStatus::AT_LOWER;
                 }
                 _ => {}
             }
@@ -1679,11 +1678,11 @@ impl DualSimplexSolver {
     fn has_unbounded_dual_infeas(&self, d_tol: f64) -> bool {
         for v in 0..self.model.num_total() {
             let d = self.reduced_costs[v];
-            let infeas = match self.var_status[v] {
-                VarStatus::AtLower => d < -d_tol && !self.ub[v].is_finite(),
-                VarStatus::AtUpper => d > d_tol && !self.lb[v].is_finite(),
-                VarStatus::Zero => d.abs() > d_tol,
-                VarStatus::Basic(_) | VarStatus::Fixed => false,
+            let infeas = match self.var_status[v].kind() {
+                VarStatusKind::AtLower => d < -d_tol && !self.ub[v].is_finite(),
+                VarStatusKind::AtUpper => d > d_tol && !self.lb[v].is_finite(),
+                VarStatusKind::Zero => d.abs() > d_tol,
+                VarStatusKind::Basic(_) | VarStatusKind::Fixed => false,
             };
             if infeas {
                 return true;
@@ -1723,9 +1722,9 @@ impl DualSimplexSolver {
             for v in 0..total {
                 let d = self.reduced_costs[v];
                 let (dir, viol) = match self.var_status[v] {
-                    VarStatus::AtLower if d < -d_tol => (1.0, -d),
-                    VarStatus::AtUpper if d > d_tol => (-1.0, d),
-                    VarStatus::Zero if d.abs() > d_tol => {
+                    VarStatus::AT_LOWER if d < -d_tol => (1.0, -d),
+                    VarStatus::AT_UPPER if d > d_tol => (-1.0, d),
+                    VarStatus::ZERO if d.abs() > d_tol => {
                         if d < 0.0 {
                             (1.0, -d)
                         } else {
@@ -1827,9 +1826,9 @@ impl DualSimplexSolver {
                     self.x_basic[i] -= a_i * delta_q;
                 }
                 self.var_status[q] = if enter_dir > 0.0 {
-                    VarStatus::AtUpper
+                    VarStatus::AT_UPPER
                 } else {
-                    VarStatus::AtLower
+                    VarStatus::AT_LOWER
                 };
                 self.iters += 1;
                 primal_iters += 1;
@@ -1886,17 +1885,17 @@ impl DualSimplexSolver {
             self.basic_vars[p] = q;
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
-            self.var_status[q] = VarStatus::Basic(p);
+            self.var_status[q] = VarStatus::basic(p);
             self.nb_active[q] = 0;
             let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
-                VarStatus::Fixed
+                VarStatus::FIXED
             } else if leaving_sign < 0.0 {
-                VarStatus::AtLower
+                VarStatus::AT_LOWER
             } else {
-                VarStatus::AtUpper
+                VarStatus::AT_UPPER
             };
             self.var_status[v_p] = vp_status;
-            self.nb_active[v_p] = u8::from(!matches!(vp_status, VarStatus::Fixed));
+            self.nb_active[v_p] = u8::from(vp_status.is_nb_active());
 
             self.iters += 1;
             primal_iters += 1;
@@ -1923,11 +1922,11 @@ impl DualSimplexSolver {
         let mut max_inf = 0.0_f64;
         for v in 0..self.model.num_total() {
             let d = self.reduced_costs[v];
-            let inf = match self.var_status[v] {
-                VarStatus::AtLower => (-d).max(0.0),
-                VarStatus::AtUpper => d.max(0.0),
-                VarStatus::Zero => d.abs(),
-                VarStatus::Basic(_) | VarStatus::Fixed => 0.0,
+            let inf = match self.var_status[v].kind() {
+                VarStatusKind::AtLower => (-d).max(0.0),
+                VarStatusKind::AtUpper => d.max(0.0),
+                VarStatusKind::Zero => d.abs(),
+                VarStatusKind::Basic(_) | VarStatusKind::Fixed => 0.0,
             };
             max_inf = max_inf.max(inf);
         }
@@ -1939,10 +1938,10 @@ impl DualSimplexSolver {
     }
 
     pub(super) fn nonbasic_val(&self, v: usize) -> f64 {
-        match self.var_status[v] {
-            VarStatus::AtLower | VarStatus::Fixed => self.lb[v],
-            VarStatus::AtUpper => self.ub[v],
-            VarStatus::Zero | VarStatus::Basic(_) => 0.0,
+        match self.var_status[v].kind() {
+            VarStatusKind::AtLower | VarStatusKind::Fixed => self.lb[v],
+            VarStatusKind::AtUpper => self.ub[v],
+            VarStatusKind::Zero | VarStatusKind::Basic(_) => 0.0,
         }
     }
 
@@ -1955,7 +1954,7 @@ impl DualSimplexSolver {
             }
         }
         for v in 0..self.model.num_total() {
-            if !matches!(self.var_status[v], VarStatus::Basic(_)) && self.cost[v] != 0.0 {
+            if !self.var_status[v].is_basic() && self.cost[v] != 0.0 {
                 obj += self.cost[v] * self.nonbasic_val(v);
             }
         }
@@ -2074,7 +2073,7 @@ impl DualSimplexSolver {
                 row_marked[r] = true;
                 let logical = n + r;
                 self.basic_vars[r] = j;
-                self.var_status[j] = VarStatus::Basic(r);
+                self.var_status[j] = VarStatus::basic(r);
                 self.var_status[logical] =
                     default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
             }
@@ -2084,16 +2083,16 @@ impl DualSimplexSolver {
     fn apply_cost_perturbation(&mut self) -> f64 {
         let base_mag = (1e-6 * self.max_abs_cost).clamp(1e-6, 1e-4);
         for v in 0..self.model.num_total() {
-            let shift = match self.var_status[v] {
-                VarStatus::AtLower => {
+            let shift = match self.var_status[v].kind() {
+                VarStatusKind::AtLower => {
                     let u = self.next_rand_unit();
                     base_mag * (0.25 + u)
                 }
-                VarStatus::AtUpper => {
+                VarStatusKind::AtUpper => {
                     let u = self.next_rand_unit();
                     -base_mag * (0.25 + u)
                 }
-                VarStatus::Basic(_) | VarStatus::Fixed | VarStatus::Zero => 0.0,
+                VarStatusKind::Basic(_) | VarStatusKind::Fixed | VarStatusKind::Zero => 0.0,
             };
             if shift != 0.0 {
                 self.cost[v] += shift;
@@ -2166,10 +2165,9 @@ impl DualSimplexSolver {
         let col_scale = self.model.col_scale();
         let mut primal = vec![0.0_f64; n];
         for j in 0..n {
-            let scaled_x = match self.var_status[j] {
-                VarStatus::Basic(p) => self.x_basic[p],
-                _ => self.nonbasic_val(j),
-            };
+            let scaled_x = self.var_status[j]
+                .basic_pos()
+                .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
             let mut x = scaled_x * col_scale[j];
             if x < self.cur_col_lb[j] && self.cur_col_lb[j] - x <= 1e-7 {
                 x = self.cur_col_lb[j];
