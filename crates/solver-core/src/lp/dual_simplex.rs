@@ -394,45 +394,15 @@ impl DualSimplexSolver {
         sol
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn solve_with_bounds_and_obj_inner(
+    pub(super) fn prepare_solve(
         &mut self,
         col_lb: &[f64],
         col_ub: &[f64],
         obj_override: Option<&[f64]>,
-        initial_basis: Option<&Basis>,
         config: &LpConfig,
-    ) -> LpSolution {
+    ) {
         let n = self.model.num_cols();
         let m = self.model.num_rows();
-        let total = self.model.num_total();
-
-        if self.model.trivially_infeasible()
-            || has_infeasible_bounds_slices(
-                col_lb,
-                col_ub,
-                self.model.orig_row_lhs(),
-                self.model.orig_row_rhs(),
-            )
-        {
-            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
-            let basis = initial_basis
-                .cloned()
-                .unwrap_or_else(|| Basis::all_logical(n, m, col_lb, col_ub, active_obj));
-            return LpSolution::trivially_infeasible(n, m, basis);
-        }
-
-        if m == 0 {
-            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
-            return solve_zero_row_from_slices(
-                self.model.orig_sense(),
-                self.model.min_obj_offset(),
-                col_lb,
-                col_ub,
-                active_obj,
-            );
-        }
-
         self.budget = if config.time_limit_s.is_finite() {
             Budget::wall_clock(config.time_limit_s)
         } else {
@@ -474,6 +444,48 @@ impl DualSimplexSolver {
             self.cost_dirty = false;
             self.factor_valid = false;
         }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn solve_with_bounds_and_obj_inner(
+        &mut self,
+        col_lb: &[f64],
+        col_ub: &[f64],
+        obj_override: Option<&[f64]>,
+        initial_basis: Option<&Basis>,
+        config: &LpConfig,
+    ) -> LpSolution {
+        let n = self.model.num_cols();
+        let m = self.model.num_rows();
+        let total = self.model.num_total();
+
+        if self.model.trivially_infeasible()
+            || has_infeasible_bounds_slices(
+                col_lb,
+                col_ub,
+                self.model.orig_row_lhs(),
+                self.model.orig_row_rhs(),
+            )
+        {
+            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
+            let basis = initial_basis
+                .cloned()
+                .unwrap_or_else(|| Basis::all_logical(n, m, col_lb, col_ub, active_obj));
+            return LpSolution::trivially_infeasible(n, m, basis);
+        }
+
+        if m == 0 {
+            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
+            return solve_zero_row_from_slices(
+                self.model.orig_sense(),
+                self.model.min_obj_offset(),
+                col_lb,
+                col_ub,
+                active_obj,
+            );
+        }
+
+        self.prepare_solve(col_lb, col_ub, obj_override, config);
 
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let can_reuse_factor = obj_override.is_none()
