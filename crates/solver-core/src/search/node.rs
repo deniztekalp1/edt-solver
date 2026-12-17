@@ -334,6 +334,7 @@ fn handle_serial_integral_leaf(
         lb: &st.node_lb,
         ub: &st.node_ub,
         safe_min_dual: *node_safe_min_dual,
+        inc_min_obj: st.inc.min_obj,
     };
     match resolve_integral_leaf(
         &leaf_ctx,
@@ -356,6 +357,13 @@ fn handle_serial_integral_leaf(
         IntegralLeafOutcome::Infeasible => {
             paranoia_assert_node_not_pruned(dbg_in_node, "integral_leaf_unscaled_infeasible");
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            st.plunge_steps = 0;
+            Some(LoopControl::Continue)
+        }
+        IntegralLeafOutcome::PrunedByBound(db) => {
+            *node_safe_min_dual = (*node_safe_min_dual).max(db);
+            paranoia_assert_node_not_pruned(dbg_in_node, "integral_leaf_safe_dual_cutoff");
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
             st.plunge_steps = 0;
             Some(LoopControl::Continue)
         }

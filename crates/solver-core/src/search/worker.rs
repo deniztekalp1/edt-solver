@@ -176,6 +176,7 @@ fn resolve_worker_leaf(
         lb: &worker.node_lb,
         ub: &worker.node_ub,
         safe_min_dual,
+        inc_min_obj: env.inc_min_snap,
     };
     let mut dummy_tel = LpTelemetry::default();
     resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel)
@@ -195,7 +196,7 @@ fn finish_worker_lp(
         env.orig_sense,
         env.obj_is_integral,
     );
-    let is_cutoff = lp_sol.status == LpStatus::DualCutoff;
+    let mut is_cutoff = lp_sol.status == LpStatus::DualCutoff;
     let mut int_orig_sol = None;
     let mut extra_incumbent = None;
     let mut leaf_unresolved = false;
@@ -209,6 +210,10 @@ fn finish_worker_lp(
                     node_lb: worker.node_lb.clone(),
                     node_ub: worker.node_ub.clone(),
                 };
+            }
+            IntegralLeafOutcome::PrunedByBound(db) => {
+                node_safe_min_dual = node_safe_min_dual.max(db);
+                is_cutoff = true;
             }
             IntegralLeafOutcome::Fractional {
                 lp_sol: tight_sol,
