@@ -1,0 +1,196 @@
+diff --git a/crates/solver-core/src/lp/mod.rs b/crates/solver-core/src/lp/mod.rs
+index 669d840..9f00def 100644
+--- a/crates/solver-core/src/lp/mod.rs
++++ b/crates/solver-core/src/lp/mod.rs
+@@ -7,6 +7,7 @@ pub(crate) mod lu_arena;
+ pub mod model;
+ pub mod probe;
+ mod safe_dual;
++pub(crate) mod session;
+
+ pub use dual_simplex::DualSimplexSolver;
+ pub use model::ScaledLpModel;
+diff --git a/crates/solver-core/src/lp/probe.rs b/crates/solver-core/src/lp/probe.rs
+index 74c488e..384896a 100644
+--- a/crates/solver-core/src/lp/probe.rs
++++ b/crates/solver-core/src/lp/probe.rs
+@@ -857,6 +857,58 @@ mod tests {
+         assert_eq!(solver.take_telemetry().refactorizations, 0);
+     }
+
++    #[test]
++    fn isolated_batch_discards_interrupted_and_infeasible_children() {
++        use crate::lp::session::ProbeSession;
++        let lp = make_multi_probe_lp();
++        let cfg = LpConfig {
++            time_limit_s: f64::INFINITY,
++            seed: 42,
++            ..LpConfig::default()
++        };
++        let mut parent = DualSimplexSolver::new(&lp, true);
++        let root = parent.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
++        assert_eq!(root.status, LpStatus::Optimal);
++        let _ = parent.take_telemetry();
++        let mut s = ProbeSession::new(&parent, &root.basis);
++        let mut ub = lp.col_ub.clone();
++        ub[0] = 2.0;
++        let first = s.probe(&lp.col_lb, &ub, &cfg);
++        assert_eq!(first.status, LpStatus::Optimal);
++        let mut other = ub.clone();
++        other[0] = 1.0;
++        let mut lb = lp.col_lb.clone();
++        lb[2] = 3.0;
++        let limited = s.probe(
++            &lb,
++            &other,
++            &LpConfig {
++                max_iters: 1,
++                ..cfg.clone()
++            },
++        );
++        assert_eq!(limited.status, LpStatus::IterationLimit);
++        assert!(limited.safe_dual_bound.is_none());
++        other[1] = 1.0;
++        assert_eq!(
++            s.probe(&lp.col_lb, &other, &cfg).status,
++            LpStatus::Infeasible
++        );
++        let again = s.probe(&lp.col_lb, &ub, &cfg);
++        assert_eq!(again.status, first.status);
++        assert_eq!(again.iters, first.iters);
++        assert_eq!(again.obj_value.to_bits(), first.obj_value.to_bits());
++        assert_eq!(
++            again.safe_dual_bound.map(|x| x.0.to_bits()),
++            first.safe_dual_bound.map(|x| x.0.to_bits())
++        );
++        assert_eq!(s.finish().solves, 4);
++        assert_eq!(parent.take_telemetry().solves, 0);
++        assert_eq!(parent.cur_col_lb, lp.col_lb);
++        assert_eq!(parent.cur_col_ub, lp.col_ub);
++        assert_eq!(parent.basic_vars, root.basis.basic_vars);
++    }
++
+     fn make_skewed_btran_lp() -> LpProblem {
+         let vars = vec![
+             Variable {
+diff --git a/crates/solver-core/src/lp/session.rs b/crates/solver-core/src/lp/session.rs
+new file mode 100644
+index 0000000..f5af4af
+--- /dev/null
++++ b/crates/solver-core/src/lp/session.rs
+@@ -0,0 +1,33 @@
++//! A speculative batch owns a private simplex workspace. The parent cannot
++//! acquire a child's scaled bounds, factor, cost shifts or interruption state.
++use super::{Basis, DualSimplexSolver, LpConfig, LpProbeOutcome, ProbeParentSnapshot};
++use crate::stats::LpTelemetry;
++
++/// Parent basis, checkpoint and scratch are bound together for the entire batch.
++/// Only outcomes and telemetry escape. No speculative state is committed.
++pub(crate) struct ProbeSession<'a> {
++    worker: DualSimplexSolver,
++    basis: &'a Basis,
++    checkpoint: Option<ProbeParentSnapshot>,
++}
++
++impl<'a> ProbeSession<'a> {
++    pub(crate) fn new(parent: &DualSimplexSolver, basis: &'a Basis) -> Self {
++        let mut worker = parent.clone();
++        let checkpoint = worker.capture_probe_snapshot(basis);
++        Self {
++            worker,
++            basis,
++            checkpoint,
++        }
++    }
++
++    pub(crate) fn probe(&mut self, lower: &[f64], upper: &[f64], cfg: &LpConfig) -> LpProbeOutcome {
++        self.worker
++            .probe_with_snapshot(lower, upper, self.checkpoint.as_ref(), self.basis, cfg)
++    }
++
++    pub(crate) fn finish(mut self) -> LpTelemetry {
++        self.worker.take_telemetry()
++    }
++}
+diff --git a/crates/solver-core/src/search/branching.rs b/crates/solver-core/src/search/branching.rs
+index 6b0635b..3c2093e 100644
+--- a/crates/solver-core/src/search/branching.rs
++++ b/crates/solver-core/src/search/branching.rs
+@@ -2,6 +2,7 @@
+ //! certified child dual reuse, variance-aware pseudocosts, and deterministic serial/parallel SB.
+
+ use crate::budget::{Budget, Timer};
++use crate::lp::session::ProbeSession;
+ use crate::lp::{
+     Basis, DualSimplexSolver, LpConfig, LpProbeOutcome, LpProblem, LpStatus, ProbeParentSnapshot,
+ };
+@@ -431,14 +432,13 @@ fn probe_lp_cfg(ctx: &SoundBranchCtx<'_>, max_iters: u64) -> LpConfig {
+ }
+
+ fn probe_candidate_pair(
+-    solver: &mut DualSimplexSolver,
++    mut probe: impl FnMut(&[f64], &[f64], &LpConfig) -> LpProbeOutcome,
+     sc: &mut SbScratch,
+-    ctx_snap: (&SoundBranchCtx<'_>, Option<&ProbeParentSnapshot>),
++    ctx: &SoundBranchCtx<'_>,
+     col: usize,
+     mut cap_fn: impl FnMut(u64) -> u64,
+     common_out: &mut Vec<BoundChange>,
+ ) -> ProbePairOut {
+-    let (ctx, snap) = ctx_snap;
+     let x = ctx.base.primal[col];
+     let d_ok = sc.run_probe_fbbt(ctx, (col, false, x.floor()), true);
+     let u_ok = sc.run_probe_fbbt(ctx, (col, true, x.ceil()), false);
+@@ -455,7 +455,7 @@ fn probe_candidate_pair(
+             exh = true;
+             return None;
+         }
+-        let s = solver.probe_with_snapshot(lb, ub, snap, ctx.base.basis, &probe_lp_cfg(ctx, cap));
++        let s = probe(lb, ub, &probe_lp_cfg(ctx, cap));
+         iters = iters.saturating_add(s.iters);
+         Some(s)
+     };
+@@ -525,9 +525,9 @@ fn eval_sb_worker_bucket(
+     for (c_idx, col, fd) in bucket {
+         let mut common = Vec::new();
+         let pair = probe_candidate_pair(
+-            &mut w_solver,
++            |lb, ub, cfg| w_solver.probe_with_snapshot(lb, ub, snap, ctx.base.basis, cfg),
+             &mut sc,
+-            (ctx, snap),
++            ctx,
+             col,
+             |spent| worker_cap.map_or(lim, |c| c.saturating_sub(used + spent).min(lim)),
+             &mut common,
+@@ -608,7 +608,7 @@ fn run_serial_strong_branching(
+     sb_cands: &[(usize, f64)],
+ ) -> Option<BranchDecision> {
+     let node_cap = if ctx.base.depth == 0 { 800u64 } else { 360u64 };
+-    let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
++    let mut session = ProbeSession::new(state.lp_solver, ctx.base.basis);
+     let (mut node_iters, mut streak) = (0u64, 0u32);
+     let (mut extra, mut best, mut early) = (Vec::new(), None, None);
+     for &(j, fd) in sb_cands {
+@@ -618,9 +618,9 @@ fn run_serial_strong_branching(
+         let base_iters = *state.lp_iters;
+         let lim = STRONG_BRANCH_ITER_LIMIT as usize;
+         let pair = probe_candidate_pair(
+-            state.lp_solver,
++            |lb, ub, cfg| session.probe(lb, ub, cfg),
+             state.sb_scratch,
+-            (ctx, snap.as_ref()),
++            ctx,
+             j,
+             |spent| ctx.base.budget.remaining_lp_iters(base_iters + spent, lim) as u64,
+             &mut extra,
+@@ -640,9 +640,7 @@ fn run_serial_strong_branching(
+             Ok(false) => streak += 1,
+         }
+     }
+-    if let Some(ref s) = snap {
+-        state.lp_solver.restore_probe_snapshot(s);
+-    }
++    state.telemetry.lp.merge(&session.finish());
+     early.or_else(|| best_sb_to_decision(best, extra))
+ }
+ 

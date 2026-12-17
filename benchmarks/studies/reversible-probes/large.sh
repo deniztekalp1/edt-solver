@@ -1,0 +1,1 @@
+BIN=./large OUT=large-runs NODES=3 ITERS=30000 python3 "$(dirname "$0")/run.py rd-rplusc-21 neos-4300652-rahue neos-4722843-widden neos-4763324-toguru sorrell3 neos-4532248-waihi neos-950242 chromaticindex512-7
