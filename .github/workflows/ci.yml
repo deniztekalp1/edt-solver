@@ -55,3 +55,6 @@ jobs:
 
       - name: Run Tier 0 soundness, differential, and repeatability checks
         run: python3 benchmarks/bench.py run --tier 0 --solvers solver,highs --time-limit 5 --jobs 2 --check-repeatability
+
+      - name: Run fresh-seed Tier 0 differential fuzz
+        run: python3 benchmarks/bench.py run --tier 0 --fuzz-only --fuzz-count 16 --fuzz-seed ${{ github.run_id }} --solvers solver,highs --time-limit 5 --jobs 2

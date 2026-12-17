@@ -20,6 +20,7 @@ import math
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -225,8 +226,37 @@ def fetch_tier(tier: int, jobs: int = 4) -> list[Path]:
     return [CACHE_DIR / n for n in names]
 
 
-def generate_tier0_random_milps(out_dir: Path, count: int = 16, seed: int = 2026) -> list[Path]:
+DEFAULT_TIER0_FUZZ_COUNT = 16
+DEFAULT_TIER0_FUZZ_SEED = 2026
+
+
+def resolve_tier0_fuzz_seed(raw: int | str | None) -> int:
+    if raw is None:
+        return DEFAULT_TIER0_FUZZ_SEED
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid --fuzz-seed value: {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip().lower()
+    if text == "random":
+        return secrets.randbelow(2**31 - 1) + 1
+    return int(text)
+
+
+def tier0_fuzz_dir(base_dir: Path, count: int, seed: int) -> Path:
+    if seed == DEFAULT_TIER0_FUZZ_SEED and count == DEFAULT_TIER0_FUZZ_COUNT:
+        return base_dir
+    return base_dir / f"seed_{seed}_n{count}"
+
+
+def generate_tier0_random_milps(
+    out_dir: Path,
+    count: int = DEFAULT_TIER0_FUZZ_COUNT,
+    seed: int = DEFAULT_TIER0_FUZZ_SEED,
+) -> list[Path]:
     """Generates repeatable small MILPs (binary, integer, mixed, tight) for Tier 0 fuzzing."""
+    if count <= 0:
+        return []
     rng = random.Random(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
@@ -1880,6 +1910,9 @@ def run_benchmark(
     solver_bin: Path | None = None,
     force_resume: bool = False,
     allow_missing_solchecker: bool = False,
+    fuzz_count: int = DEFAULT_TIER0_FUZZ_COUNT,
+    fuzz_seed: int | str = DEFAULT_TIER0_FUZZ_SEED,
+    fuzz_only: bool = False,
 ) -> int:
     solchecker_enabled = SOLCHECKER_BIN.exists()
     if not solchecker_enabled and not allow_missing_solchecker:
@@ -1891,7 +1924,30 @@ def run_benchmark(
         )
         return 2
 
+    if fuzz_count < 0:
+        print(f"error: --fuzz-count must be >= 0 (got {fuzz_count})", file=sys.stderr)
+        return 2
+    if fuzz_only and tier != 0:
+        print("error: --fuzz-only is only valid with --tier 0", file=sys.stderr)
+        return 2
+    try:
+        resolved_fuzz_seed = resolve_tier0_fuzz_seed(fuzz_seed) if tier == 0 else None
+    except ValueError as exc:
+        print(f"error: invalid --fuzz-seed {fuzz_seed!r}: {exc}", file=sys.stderr)
+        return 2
+
     effective_solver_bin = solver_bin if solver_bin is not None else RUST_SOLVER_BIN
+    extra_meta: dict = {
+        "tool": "bench",
+        "tier": tier,
+        "solvers": list(solvers),
+        "rival_gap": rival_gap,
+        "solchecker_enabled": solchecker_enabled,
+    }
+    if tier == 0:
+        extra_meta["fuzz_count"] = fuzz_count
+        extra_meta["fuzz_seed"] = resolved_fuzz_seed
+        extra_meta["fuzz_only"] = bool(fuzz_only)
     run_meta = build_run_metadata(
         solver_bin=effective_solver_bin,
         time_limit_s=time_limit,
@@ -1902,13 +1958,7 @@ def run_benchmark(
         disable=None,
         deterministic=False,
         baseline=None,
-        extra={
-            "tool": "bench",
-            "tier": tier,
-            "solvers": list(solvers),
-            "rival_gap": rival_gap,
-            "solchecker_enabled": solchecker_enabled,
-        },
+        extra=extra_meta,
     )
 
     if resume_csv is not None and resume_csv.exists() and resume_csv.stat().st_size > 0:
@@ -1932,11 +1982,16 @@ def run_benchmark(
         solu_map.update(parse_solu(TIER0_SOLU_FILE))
 
     if tier == 0:
-        fixtures = sorted(FIXTURE_DIR.glob("*.mps"))
-        regressions = sorted(REGRESSION_DIR.glob("*.mps")) if REGRESSION_DIR.exists() else []
-        fuzz_dir = BENCH_DIR / "cache" / "tier0_fuzz"
-        fuzzed = generate_tier0_random_milps(fuzz_dir, count=16, seed=2026)
-        instances = fixtures + regressions + fuzzed
+        assert resolved_fuzz_seed is not None
+        fuzz_base = BENCH_DIR / "cache" / "tier0_fuzz"
+        fuzz_dir = tier0_fuzz_dir(fuzz_base, count=fuzz_count, seed=resolved_fuzz_seed)
+        fuzzed = generate_tier0_random_milps(fuzz_dir, count=fuzz_count, seed=resolved_fuzz_seed)
+        if fuzz_only:
+            instances = fuzzed
+        else:
+            fixtures = sorted(FIXTURE_DIR.glob("*.mps"))
+            regressions = sorted(REGRESSION_DIR.glob("*.mps")) if REGRESSION_DIR.exists() else []
+            instances = fixtures + regressions + fuzzed
     else:
         instances = fetch_tier(tier, jobs=max(2, jobs))
 
@@ -1966,10 +2021,16 @@ def run_benchmark(
         write_results_csv_atomic(csv_out, [])
     write_run_metadata_atomic(csv_out, run_meta)
 
+    fuzz_info = (
+        f" | fuzz_seed={resolved_fuzz_seed} fuzz_count={fuzz_count}"
+        f"{' (fuzz-only)' if fuzz_only else ''}"
+        if tier == 0
+        else ""
+    )
     print(
         f"Running Tier {tier} ({len(instances)} instances) | solvers={','.join(solvers)} | "
-        f"limit={time_limit}s | jobs={jobs} | solchecker={'ON' if solchecker_enabled else 'OFF'} | "
-        f"out={_display_path(csv_out)}"
+        f"limit={time_limit}s | jobs={jobs} | solchecker={'ON' if solchecker_enabled else 'OFF'}"
+        f"{fuzz_info} | out={_display_path(csv_out)}"
     )
 
     # Run solver-by-solver so Tier 0 can optionally derive reference .solu from HiGHS for synthetic fixtures.
@@ -2220,6 +2281,23 @@ def main() -> int:
         action="store_true",
         help="Allow running even when the MIPLIB C++ solchecker binary is not installed.",
     )
+    p_run.add_argument(
+        "--fuzz-count",
+        type=int,
+        default=DEFAULT_TIER0_FUZZ_COUNT,
+        help="Number of random MILPs to generate for Tier 0 fuzzing (default 16).",
+    )
+    p_run.add_argument(
+        "--fuzz-seed",
+        type=str,
+        default=str(DEFAULT_TIER0_FUZZ_SEED),
+        help="RNG seed for Tier 0 random MILPs: integer or 'random' (default 2026).",
+    )
+    p_run.add_argument(
+        "--fuzz-only",
+        action="store_true",
+        help="With --tier 0, run only generated fuzz MILPs and skip static fixtures and regressions.",
+    )
 
     args = parser.parse_args()
     if args.cmd == "build-solchecker":
@@ -2244,6 +2322,9 @@ def main() -> int:
             solver_bin=args.solver_bin,
             force_resume=args.force_resume,
             allow_missing_solchecker=args.allow_missing_solchecker,
+            fuzz_count=args.fuzz_count,
+            fuzz_seed=args.fuzz_seed,
+            fuzz_only=args.fuzz_only,
         )
     return 1
 
