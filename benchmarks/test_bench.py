@@ -8,10 +8,13 @@ and never silently approves invalid answers.
 from __future__ import annotations
 
 import csv
+import gzip
 import io
 import json
 import math
+import os
 import random
+import stat
 import sys
 import tempfile
 import unittest
@@ -1261,19 +1264,29 @@ class TestSolverBinFlag(unittest.TestCase):
             # Verify run_rust_solver invokes custom_bin directly when provided
             captured_cmds: list[list[str]] = []
 
-            def fake_run(cmd, **kwargs):
+            def fake_measured(cmd, **kwargs):
                 captured_cmds.append(cmd)
                 json_idx = cmd.index("--json-out") + 1
                 Path(cmd[json_idx]).write_text(
                     json.dumps({"status": "TIME_LIMIT", "nodes": 3, "wall_time_s": 0.1}),
                     encoding="utf-8",
                 )
-                return mock.Mock(returncode=2, stdout="", stderr="")
+                return bench.MeasuredProcessResult(
+                    returncode=2,
+                    stdout="",
+                    stderr="",
+                    wall_time_s=0.1,
+                    cpu_time_s=0.09,
+                    peak_rss_mb=12.0,
+                    timed_out=False,
+                    signal_name=None,
+                )
 
-            with mock.patch.object(bench.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(bench, "run_subprocess_measured", side_effect=fake_measured):
                 res, _ = bench.run_rust_solver(mps, 5.0, 42, td_path, solver_bin=custom_bin)
             self.assertEqual(res["status"], "TIME_LIMIT")
             self.assertEqual(captured_cmds[0][0], str(custom_bin))
+            self.assertIn("--trace-jsonl", captured_cmds[0])
 
 
 class TestGateFunnelAndStratification(unittest.TestCase):
@@ -2048,6 +2061,9 @@ class TestGateFunnelAndStratification(unittest.TestCase):
         self.assertAlmostEqual(
             col["sgm_time_base_s"], bench.shifted_geom_mean(expected_mid, shift=10.0), places=9
         )
+        self.assertAlmostEqual(col["untouched_cpu_ratio"], 1.25, places=6)
+        self.assertEqual(col["verdict"], "EARLY_REJECT")
+        self.assertTrue(any("untouched_cpu_ratio" in r for r in col["reasons"]))
 
         mix_names = names + ["ch_pre", "ch_root", "ch_tree"]
         base["ch_pre"] = self._mk(
@@ -2131,7 +2147,8 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             self.assertEqual(entry["limits"]["lp_iteration_limit"], 15000)
             self.assertIsNone(entry["limits"]["node_limit"])
             self.assertEqual(entry["n_untouched"], 4)
-            self.assertEqual(entry["verdict"], "REJECT_NEUTRAL")
+            self.assertEqual(entry["verdict"], "EARLY_REJECT")
+            self.assertAlmostEqual(entry["untouched_cpu_ratio"], 1.25, places=4)
 
     def test_stage2_deterministic_requires_work_limit_and_forwards_interleaved(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gate_det_guard_") as td:
@@ -3056,15 +3073,24 @@ class TestTier0FuzzCli(unittest.TestCase):
             mps = root / "lp.mps"
             mps.write_text("NAME lp\nENDATA\n", encoding="utf-8")
 
-            def fake_run(cmd, **_kwargs):
+            def fake_measured(cmd, **_kwargs):
                 for i, arg in enumerate(cmd):
                     if arg == "--solution_file" and i + 1 < len(cmd):
                         Path(cmd[i + 1]).write_text(raw_text, encoding="utf-8")
-                return mock.Mock(returncode=0, stdout="", stderr="")
+                return bench.MeasuredProcessResult(
+                    returncode=0,
+                    stdout="",
+                    stderr="",
+                    wall_time_s=0.05,
+                    cpu_time_s=0.04,
+                    peak_rss_mb=10.0,
+                    timed_out=False,
+                    signal_name=None,
+                )
 
             with (
                 mock.patch.object(bench.shutil, "which", return_value="/usr/bin/highs"),
-                mock.patch.object(bench.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(bench, "run_subprocess_measured", side_effect=fake_measured),
             ):
                 res, sol_path = bench.run_highs(mps, 5.0, 42, root)
 
@@ -3586,6 +3612,677 @@ class TestPermutationGate(unittest.TestCase):
             self.assertIn("| **Mean ± Std** | 2 |", anc_text)
             self.assertIn("Feasible : 2.00 -> 2.00 (+0.00", anc_text)
             self.assertIn("Mean PDI : 1.1000 -> 1.1000 (+0.0000", anc_text)
+
+
+class TestTelemetryHarnessAndSplitGate(unittest.TestCase):
+    @staticmethod
+    def _mk_res(
+        instance: str,
+        *,
+        solver: str = "edt-solver",
+        status: str = "OPTIMAL",
+        primal: float | None = 50.0,
+        dual: float | None = 50.0,
+        gap_pct: float | None = 0.0,
+        nodes: int | None = 25,
+        lp_iters: int | None = 500,
+        wall_time_s: float = 1.0,
+        cpu_time_s: float | None = 1.0,
+        pdi: float | None = 0.25,
+        presolve_s: float | None = 0.05,
+        presolved_rows: int | None = 20,
+        presolved_cols: int | None = 30,
+        presolved_nnz: int | None = 90,
+        root_lp_bound: float | None = 45.0,
+        root_bound_after_cuts: float | None = 48.0,
+        sense: str = "min",
+        raw_json_path: str | None = None,
+        check_ok: bool = True,
+        solu_ok: bool = True,
+        errors: list[str] | None = None,
+    ) -> bench.RunResult:
+        return bench.RunResult(
+            instance=instance,
+            solver=solver,
+            status=status,
+            primal=primal,
+            dual=dual,
+            gap_pct=gap_pct,
+            nodes=nodes,
+            lp_iters=lp_iters,
+            wall_time_s=wall_time_s,
+            cpu_time_s=cpu_time_s,
+            check_ok=check_ok,
+            solchecker_ok=True if (primal is not None and check_ok) else None,
+            solu_ok=solu_ok,
+            errors=list(errors) if errors else [],
+            presolve_s=presolve_s,
+            primal_dual_integral=pdi,
+            presolved_rows=presolved_rows,
+            presolved_cols=presolved_cols,
+            presolved_nnz=presolved_nnz,
+            root_lp_bound=root_lp_bound,
+            root_bound_after_cuts=root_bound_after_cuts,
+            sense=sense,
+            raw_json_path=raw_json_path,
+        )
+
+    @staticmethod
+    def _write_exec_script(path: Path, body: str) -> None:
+        path.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+    def test_measured_subprocess_sigkill_watchdog_and_trace_recovery(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_measured_") as td:
+            root = Path(td)
+
+            cpu_res = bench.run_subprocess_measured(
+                [sys.executable, "-c", "s = sum(i * i for i in range(250000)); print(s)"],
+                timeout_s=10.0,
+            )
+            self.assertEqual(cpu_res.returncode, 0)
+            self.assertFalse(cpu_res.timed_out)
+            self.assertIsNone(cpu_res.signal_name)
+            self.assertIsNotNone(cpu_res.cpu_time_s)
+            assert cpu_res.cpu_time_s is not None
+            self.assertGreater(cpu_res.cpu_time_s, 0.0)
+            self.assertIsNotNone(cpu_res.peak_rss_mb)
+            assert cpu_res.peak_rss_mb is not None
+            self.assertGreater(cpu_res.peak_rss_mb, 0.0)
+
+            mps = root / "killed.mps"
+            mps.write_text("NAME killed\nROWS\n N  obj\nENDATA\n", encoding="utf-8")
+            killer_bin = root / "fake_killed_solver"
+            self._write_exec_script(
+                killer_bin,
+                """
+import json, os, signal, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: solve [--trace-jsonl PATH] [--heartbeat-s SEC]")
+    sys.exit(0)
+trace_path = Path(args[args.index("--trace-jsonl") + 1])
+events = [
+    {"event": "start", "instance": "killed", "num_vars": 4, "num_rows": 2, "seed": 42},
+    {"event": "root_bound", "dual_bound": 50.0, "elapsed_s": 0.2},
+    {"event": "incumbent", "node": 1, "primal_bound": 100.0, "elapsed_s": 0.4},
+    {"event": "heartbeat", "primal_bound": 100.0, "dual_bound": 75.0, "nodes": 42, "lp_iters": 1200, "work_units": 9000, "elapsed_s": 1.0},
+]
+with trace_path.open("w", encoding="utf-8") as f:
+    for ev in events:
+        f.write(json.dumps(ev) + "\\n")
+    f.write('{"event": "heartbeat", "trunc')
+    f.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+""",
+            )
+            res, sol_path = bench.run_rust_solver(mps, 5.0, 42, root, solver_bin=killer_bin)
+            self.assertIsNone(sol_path)
+            self.assertEqual(res["status"], "KILLED")
+            self.assertEqual(res["signal_name"], "SIGKILL")
+            self.assertEqual(res["exit_code"], -9)
+            self.assertIn("SIGKILL", res["error"])
+            self.assertEqual(res["primal"], 100.0)
+            self.assertEqual(res["dual"], 75.0)
+            self.assertEqual(res["nodes"], 42)
+            self.assertEqual(res["lp_iters"], 1200)
+            self.assertEqual(res["work_units"], 9000)
+            self.assertIsNotNone(res["primal_dual_integral"])
+            trace_only = bench.recover_from_trace_jsonl(root / "solver.trace.jsonl")
+            self.assertIsNotNone(trace_only)
+            assert trace_only is not None
+            self.assertAlmostEqual(trace_only["primal_dual_integral"], 0.7, places=6)
+            self.assertGreaterEqual(res["primal_dual_integral"], 0.7)
+
+            graceful_bin = root / "fake_graceful_solver"
+            self._write_exec_script(
+                graceful_bin,
+                """
+import json, signal, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("Usage: solve [--trace-jsonl PATH]")
+    sys.exit(0)
+json_path = Path(args[args.index("--json-out") + 1])
+
+def on_term(_sig, _frame):
+    json_path.write_text(json.dumps({
+        "status": "INTERRUPTED",
+        "primal_bound": 88.0,
+        "dual_bound": 80.0,
+        "nodes": 17,
+        "wall_time_s": 0.2,
+    }), encoding="utf-8")
+    sys.exit(2)
+
+signal.signal(signal.SIGTERM, on_term)
+time.sleep(10.0)
+""",
+            )
+            wd_dir = root / "wd_graceful"
+            wd_dir.mkdir()
+            g_res, _ = bench.run_rust_solver(
+                mps, 5.0, 42, wd_dir, solver_bin=graceful_bin, watchdog_s=0.15
+            )
+            self.assertEqual(g_res["status"], "TIMEOUT")
+            self.assertEqual(g_res["exit_code"], 2)
+            self.assertIsNone(g_res["signal_name"])
+            self.assertEqual(g_res["primal"], 88.0)
+            self.assertEqual(g_res["dual"], 80.0)
+            self.assertIn("watchdog timeout", g_res["error"])
+
+            stubborn_proc = bench.run_subprocess_measured(
+                [
+                    sys.executable,
+                    "-c",
+                    "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10.0)",
+                ],
+                timeout_s=0.1,
+                grace_s=0.15,
+            )
+            self.assertTrue(stubborn_proc.timed_out)
+            self.assertEqual(stubborn_proc.signal_name, "SIGKILL")
+            self.assertEqual(stubborn_proc.returncode, -9)
+
+            bad_exit_dir = root / "wd_bad_exit"
+            bad_exit_dir.mkdir()
+            (bad_exit_dir / "solver.json").write_text(
+                json.dumps({"status": "OPTIMAL", "primal_bound": 10.0, "dual_bound": 10.0}),
+                encoding="utf-8",
+            )
+            parsed_bad = bench.parse_rust_solver_output(
+                bench.MeasuredProcessResult(
+                    returncode=10,
+                    stdout="",
+                    stderr="verification failed",
+                    wall_time_s=0.2,
+                    cpu_time_s=0.18,
+                    peak_rss_mb=15.0,
+                    timed_out=False,
+                    signal_name=None,
+                ),
+                bad_exit_dir / "solver.json",
+                bad_exit_dir / "solver.trace.jsonl",
+                watchdog_s=30.0,
+            )
+            self.assertEqual(parsed_bad["status"], "ERROR")
+            self.assertIn("exit=10", parsed_bad["error"])
+
+            corrupt_dir = root / "wd_corrupt"
+            corrupt_dir.mkdir()
+            (corrupt_dir / "solver.json").write_text('{"status": "TIME_', encoding="utf-8")
+            (corrupt_dir / "solver.trace.jsonl").write_text(
+                json.dumps({"event": "heartbeat", "primal_bound": 42.0, "dual_bound": 30.0, "nodes": 9, "elapsed_s": 0.5})
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed_corrupt = bench.parse_rust_solver_output(
+                bench.MeasuredProcessResult(
+                    returncode=2,
+                    stdout="",
+                    stderr="",
+                    wall_time_s=0.5,
+                    cpu_time_s=0.45,
+                    peak_rss_mb=15.0,
+                    timed_out=False,
+                    signal_name=None,
+                ),
+                corrupt_dir / "solver.json",
+                corrupt_dir / "solver.trace.jsonl",
+                watchdog_s=30.0,
+            )
+            self.assertEqual(parsed_corrupt["status"], "ERROR")
+            self.assertIn("corrupt solver.json", parsed_corrupt["error"])
+            self.assertEqual(parsed_corrupt["primal"], 42.0)
+            self.assertEqual(parsed_corrupt["dual"], 30.0)
+            self.assertEqual(parsed_corrupt["nodes"], 9)
+
+    def test_cpu_starvation_flag_on_sleeping_vs_cpu_bound_subprocesses(self) -> None:
+        self.assertTrue(bench.is_cpu_starved(1.0, 0.69, threads=1))
+        self.assertFalse(bench.is_cpu_starved(1.0, 0.70, threads=1))
+        self.assertFalse(bench.is_cpu_starved(0.99, 0.01, threads=1))
+        self.assertFalse(bench.is_cpu_starved(2.0, 0.50, threads=2))
+        self.assertFalse(bench.is_cpu_starved(2.0, None, threads=1))
+
+        sleep_proc = bench.run_subprocess_measured(
+            [sys.executable, "-c", "import time; time.sleep(1.05)"],
+            timeout_s=10.0,
+        )
+        self.assertGreaterEqual(sleep_proc.wall_time_s, 1.0)
+        self.assertTrue(bench.is_cpu_starved(sleep_proc.wall_time_s, sleep_proc.cpu_time_s, threads=1))
+
+        busy_proc = bench.run_subprocess_measured(
+            [
+                sys.executable,
+                "-c",
+                "import time; t=time.perf_counter(); x=0\n"
+                "while time.perf_counter()-t < 1.05: x = (x + 1) & 0xffff",
+            ],
+            timeout_s=10.0,
+        )
+        self.assertGreaterEqual(busy_proc.wall_time_s, 1.0)
+        self.assertFalse(bench.is_cpu_starved(busy_proc.wall_time_s, busy_proc.cpu_time_s, threads=1))
+
+    def test_raw_artifact_persistence_failed_sol_and_full_provenance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_artifacts_") as td:
+            root = Path(td)
+            mps_ok = root / "ok_inst.mps"
+            mps_bad = root / "bad_inst.mps"
+            mps_text = "NAME t\nROWS\n N  obj\nENDATA\n"
+            mps_ok.write_text(mps_text, encoding="utf-8")
+            mps_bad.write_text(mps_text, encoding="utf-8")
+
+            fake_bin = root / "fake_edt_solver"
+            self._write_exec_script(
+                fake_bin,
+                """
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("edt-solver 0.1.0")
+    sys.exit(0)
+if args[:1] == ["solve"] and "--help" in args:
+    print("Usage: solve [--trace-jsonl PATH] [--heartbeat-s SEC]")
+    sys.exit(0)
+if args[:1] == ["check"]:
+    if "bad_inst" in args[1]:
+        print("FAIL row violation")
+        sys.exit(10)
+    print("PASS")
+    sys.exit(0)
+if args[:1] == ["solve"]:
+    mps_arg = args[1]
+    sol_path = Path(args[args.index("--sol-out") + 1])
+    json_path = Path(args[args.index("--json-out") + 1])
+    trace_path = Path(args[args.index("--trace-jsonl") + 1])
+    assert "--heartbeat-s" in args
+    sol_path.write_text("=obj= 10.0\\nx1 1.0\\n", encoding="utf-8")
+    json_path.write_text(json.dumps({
+        "status": "OPTIMAL",
+        "primal_bound": 10.0,
+        "dual_bound": 10.0,
+        "nodes": 1,
+        "lp_iters": 5,
+        "work_units": 50,
+        "wall_time_s": 0.02,
+        "sense": "min",
+    }), encoding="utf-8")
+    trace_path.write_text(
+        json.dumps({"event": "start", "instance": Path(mps_arg).stem, "num_vars": 1, "num_rows": 0, "seed": 42}) + "\\n"
+        + json.dumps({"event": "finish", "status": "OPTIMAL", "primal_bound": 10.0, "dual_bound": 10.0, "elapsed_s": 0.02}) + "\\n",
+        encoding="utf-8",
+    )
+    sys.exit(0)
+sys.exit(1)
+""",
+            )
+            out_csv = root / "my_run_001.csv"
+            with (
+                mock.patch.dict(os.environ, {"CLOUD_INSTANCE_TYPE": "c7g.4xlarge"}),
+                mock.patch.object(bench, "fetch_tier", return_value=[mps_ok, mps_bad]),
+                mock.patch.object(bench, "SOLCHECKER_BIN", root / "no_solchecker"),
+                mock.patch.object(bench, "BENCH_DIR", root),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = bench.run_benchmark(
+                    tier=1,
+                    solvers=["edt-solver"],
+                    time_limit=5.0,
+                    jobs=1,
+                    seed=42,
+                    check_repeatability=False,
+                    out_csv=out_csv,
+                    solver_bin=fake_bin,
+                    allow_missing_solchecker=True,
+                )
+            self.assertEqual(rc, 1)
+            art_dir = root / "my_run_001_artifacts" / "edt-solver"
+            self.assertTrue((art_dir / "ok_inst.json").exists())
+            self.assertTrue((art_dir / "ok_inst.trace.jsonl").exists())
+            self.assertFalse((art_dir / "ok_inst.sol").exists())
+            self.assertTrue((art_dir / "bad_inst.json").exists())
+            self.assertTrue((art_dir / "bad_inst.trace.jsonl").exists())
+            self.assertTrue((art_dir / "bad_inst.sol").exists())
+
+            meta = json.loads(bench.meta_path_for_csv(out_csv).read_text(encoding="utf-8"))
+            self.assertEqual(meta["run_id"], "my_run_001")
+            self.assertEqual(meta["raw_artifacts_dir"], str(root / "my_run_001_artifacts"))
+            self.assertEqual(len(meta["git_commit"]), 40)
+            self.assertEqual(meta["binary_sha256"], bench.file_sha256(fake_bin))
+            self.assertEqual(meta["threads"], 1)
+            self.assertEqual(meta["jobs"], 1)
+            self.assertEqual(meta["cloud_instance_type"], "c7g.4xlarge")
+            self.assertEqual(meta["cpu_starved_runs"], 0)
+            for field_name in (
+                "cpu_model",
+                "cpu_count_logical",
+                "os_platform",
+                "kernel",
+                "hostname",
+            ):
+                self.assertTrue(meta.get(field_name), f"missing provenance field {field_name}")
+
+            ledger_lines = (root / "results" / "experiments.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            rec = json.loads(ledger_lines[-1])
+            self.assertEqual(rec["run_id"], "my_run_001")
+            self.assertEqual(rec["cloud_instance_type"], "c7g.4xlarge")
+            self.assertEqual(rec["cpu_starved_runs"], 0)
+
+    def test_split_deterministic_gate_slowdown_attribution_speedup_and_aa_null(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_split_det_") as td:
+            root = Path(td)
+            models = [f"m{i:02d}" for i in range(12)]
+            base: dict[str, bench.RunResult] = {}
+            cand_slow: dict[str, bench.RunResult] = {}
+            cand_fast: dict[str, bench.RunResult] = {}
+
+            for i, m in enumerate(models):
+                b_json = root / f"{m}_base.json"
+                s_json = root / f"{m}_slow.json"
+                f_json = root / f"{m}_fast.json"
+                b_time = 1.0 + 0.1 * i
+                b_json.write_text(
+                    json.dumps(
+                        {
+                            "telemetry": {
+                                "profiler": {
+                                    "lp_solve": {"time_s": 0.4 * b_time},
+                                    "propagation": {"time_s": 0.5 * b_time},
+                                    "cuts": {"time_s": 0.1 * b_time},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                s_json.write_text(
+                    json.dumps(
+                        {
+                            "telemetry": {
+                                "profiler": {
+                                    "lp_solve": {"time_s": 0.4 * b_time},
+                                    "propagation": {"time_s": 1.5 * b_time},
+                                    "cuts": {"time_s": 0.1 * b_time},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                f_json.write_text(
+                    json.dumps(
+                        {
+                            "telemetry": {
+                                "profiler": {
+                                    "lp_solve": {"time_s": 0.25 * b_time},
+                                    "propagation": {"time_s": 0.45 * b_time},
+                                    "cuts": {"time_s": 0.1 * b_time},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                base[m] = self._mk_res(m, wall_time_s=b_time, cpu_time_s=b_time, raw_json_path=str(b_json))
+                cand_slow[m] = self._mk_res(
+                    m, wall_time_s=2.0 * b_time, cpu_time_s=2.0 * b_time, raw_json_path=str(s_json)
+                )
+                cand_fast[m] = self._mk_res(
+                    m, wall_time_s=0.8 * b_time, cpu_time_s=0.8 * b_time, raw_json_path=str(f_json)
+                )
+
+            rep_slow = gate.evaluate_stage2_batch(
+                base,
+                cand_slow,
+                models,
+                is_final_batch=True,
+                allow_accept=True,
+                primary_metric="pdi",
+                collapse_untouched=True,
+                n_boot=400,
+            )
+            self.assertEqual(rep_slow["n_untouched"], len(models))
+            self.assertEqual(rep_slow["n_changed"], 0)
+            self.assertEqual(rep_slow["verdict"], "EARLY_REJECT")
+            self.assertAlmostEqual(rep_slow["untouched_cpu_ratio"], 2.0, places=4)
+            self.assertTrue(any("propagation" in r for r in rep_slow["reasons"]))
+            self.assertTrue(any("propagation" in c for c in rep_slow["top_regressed_components"]))
+
+            rep_fast = gate.evaluate_stage2_batch(
+                base,
+                cand_fast,
+                models,
+                is_final_batch=True,
+                allow_accept=True,
+                primary_metric="cpu_time",
+                collapse_untouched=True,
+                n_boot=400,
+            )
+            self.assertEqual(rep_fast["verdict"], "ACCEPT")
+            self.assertAlmostEqual(rep_fast["untouched_cpu_ratio"], 0.8, places=4)
+            self.assertTrue(any("lp_solve" in c for c in rep_fast["top_improved_components"]))
+
+            med = gate._median_repeat_result(
+                [
+                    self._mk_res("r", wall_time_s=1.5, cpu_time_s=1.4),
+                    self._mk_res("r", wall_time_s=1.0, cpu_time_s=0.9),
+                    self._mk_res("r", wall_time_s=1.2, cpu_time_s=1.1),
+                ]
+            )
+            self.assertAlmostEqual(med.cpu_time_s, 1.1, places=9)
+
+            rng = random.Random(20261217)
+            aa_models = [f"aa_{i:02d}" for i in range(24)]
+            false_accepts = 0
+            n_trials = 200
+            for trial in range(n_trials):
+                aa_base: dict[str, bench.RunResult] = {}
+                aa_cand: dict[str, bench.RunResult] = {}
+                for i, m in enumerate(aa_models):
+                    t0 = 0.5 + 0.1 * i
+                    tb = t0 * math.exp(rng.gauss(0.0, 0.04))
+                    tc = t0 * math.exp(rng.gauss(0.0, 0.04))
+                    aa_base[m] = self._mk_res(m, wall_time_s=tb, cpu_time_s=tb)
+                    aa_cand[m] = self._mk_res(m, wall_time_s=tc, cpu_time_s=tc)
+                rep = gate.replay_sequential_batches(
+                    aa_base,
+                    aa_cand,
+                    aa_models,
+                    batch_sizes=(12, 24),
+                    n_boot=300,
+                    boot_seed=7000 + trial,
+                    primary_metric="cpu_time",
+                    collapse_untouched=True,
+                )
+                if rep["verdict"] == "ACCEPT":
+                    false_accepts += 1
+            self.assertLess(
+                false_accepts / n_trials,
+                0.05,
+                f"cpu_time A/A false-accept rate too high: {false_accepts}/{n_trials}",
+            )
+
+    def test_maximisation_sense_consistency_and_gate_bounds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_max_sense_") as td:
+            root = Path(td)
+            mps_max_2line = root / "max_two.mps"
+            mps_max_2line.write_text("NAME m1\nOBJSENSE\n MAX\nROWS\n N  obj\nENDATA\n", encoding="utf-8")
+            mps_max_gz = root / "max_inline.mps.gz"
+            with gzip.open(mps_max_gz, "wt", encoding="utf-8") as fh:
+                fh.write("NAME m2\nOBJSENSE MAXIMIZE\nROWS\n N  obj\nENDATA\n")
+            mps_min = root / "min_def.mps"
+            mps_min.write_text("NAME m3\nROWS\n N  obj\nENDATA\n", encoding="utf-8")
+
+            self.assertEqual(bench.parse_mps_obj_sense(mps_max_2line), "max")
+            self.assertEqual(bench.parse_mps_obj_sense(mps_max_gz), "max")
+            self.assertEqual(bench.parse_mps_obj_sense(mps_min), "min")
+
+            self.assertEqual(
+                bench.validate_self_consistency("TIME_LIMIT", 80.0, 100.0, True, sense="max"), []
+            )
+            ok_max, errs_max = bench.check_solu_consistency(
+                "TIME_LIMIT", 80.0, 100.0, bench.SoluEntry("opt", 90.0), has_sol=True, sense="max"
+            )
+            self.assertTrue(ok_max, errs_max)
+
+            inv_errs = bench.validate_self_consistency("TIME_LIMIT", 105.0, 100.0, True, sense="max")
+            self.assertTrue(any("inverted bounds" in e for e in inv_errs))
+
+            ok_bad_d, errs_bad_d = bench.check_solu_consistency(
+                "TIME_LIMIT", 80.0, 85.0, bench.SoluEntry("opt", 90.0), has_sol=True, sense="max"
+            )
+            self.assertFalse(ok_bad_d)
+            self.assertTrue(any("invalid dual bound" in e for e in errs_bad_d))
+
+            ok_bad_p, errs_bad_p = bench.check_solu_consistency(
+                "TIME_LIMIT", 95.0, 100.0, bench.SoluEntry("opt", 90.0), has_sol=True, sense="max"
+            )
+            self.assertFalse(ok_bad_p)
+            self.assertTrue(any("impossible primal" in e for e in errs_bad_p))
+
+            r_opt = self._mk_res("max_p", solver="highs", status="OPTIMAL", primal=90.0, dual=90.0, sense="max")
+            r_tl_ok = self._mk_res("max_p", solver="edt-solver", status="TIME_LIMIT", primal=80.0, dual=100.0, sense="max")
+            bench.check_cross_solver_consistency([r_opt, r_tl_ok])
+            self.assertTrue(r_tl_ok.solu_ok)
+            self.assertEqual(r_tl_ok.errors, [])
+
+            r_tl_bad = self._mk_res("max_p", solver="edt-solver", status="TIME_LIMIT", primal=80.0, dual=85.0, sense="max")
+            bench.check_cross_solver_consistency([r_opt, r_tl_bad])
+            self.assertFalse(r_tl_bad.solu_ok)
+            self.assertTrue(any("cross-solver contradiction" in e for e in r_tl_bad.errors))
+
+            b_max = self._mk_res("mx", status="TIME_LIMIT", primal=80.0, dual=110.0, gap_pct=27.27, sense="max")
+            c_max = self._mk_res("mx", status="TIME_LIMIT", primal=85.0, dual=100.0, gap_pct=15.0, sense="max")
+            ub = gate._summarize_unsolved_bounds([(b_max, c_max, "changed")])
+            self.assertEqual(ub["primal_better"], 1)
+            self.assertEqual(ub["primal_worse"], 0)
+            self.assertEqual(ub["dual_better"], 1)
+            self.assertEqual(ub["dual_worse"], 0)
+
+            order_path = root / "order.json"
+            order_path.write_text(json.dumps({"order_240": ["mx"]}), encoding="utf-8")
+            base_root_csv = root / "root_base.csv"
+            gate._write_dict_csv_atomic(
+                base_root_csv,
+                gate.STAGE0_ROOT_FIELDS,
+                [
+                    {
+                        "instance": "mx",
+                        "status": "NODE_LIMIT",
+                        "sense": "max",
+                        "primal": 80.0,
+                        "dual": 110.0,
+                        "root_bound_before_cuts": 120.0,
+                        "root_bound_after_cuts": 110.0,
+                        "cuts_s": 0.1,
+                        "cuts_applied": 2,
+                        "lp_iters": 50,
+                        "presolve_s": 0.01,
+                        "root_lp_s": 0.02,
+                        "wall_time_s": 0.2,
+                        "check_ok": True,
+                        "solchecker_ok": True,
+                        "solu_ok": True,
+                        "failed": False,
+                        "errors": "",
+                    }
+                ],
+            )
+            fake_bin = root / "fake_root_bin"
+            fake_bin.write_bytes(b"bin")
+            cand_root_res = self._mk_res(
+                "mx",
+                status="NODE_LIMIT",
+                primal=80.0,
+                dual=100.0,
+                root_lp_bound=120.0,
+                root_bound_after_cuts=100.0,
+                wall_time_s=0.2,
+                sense="max",
+            )
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(gate, "resolve_mps_paths", return_value={"mx": mps_max_2line}),
+                mock.patch.object(gate, "run_solver_eval", return_value=cand_root_res),
+                mock.patch.object(bench, "parse_solu", return_value={"mx": bench.SoluEntry("opt", 90.0)}),
+                redirect_stdout(out_buf),
+            ):
+                rc_root = gate.main(
+                    [
+                        "stage0",
+                        "--mode",
+                        "root",
+                        "--n",
+                        "1",
+                        "--jobs",
+                        "1",
+                        "--solver-bin",
+                        str(fake_bin),
+                        "--baseline-csv",
+                        str(base_root_csv),
+                        "--out",
+                        str(root / "root_cand.csv"),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc_root, 0)
+            self.assertIn("tightened=1 loosened=0", out_buf.getvalue())
+            self.assertIn("mean_gap_closed_delta=+33.33pp", out_buf.getvalue())
+
+    def test_run_anchor_fails_upfront_on_missing_baseline_orders(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate_anchor_upfront_") as td:
+            root = Path(td)
+            solver_bin = root / "solver_bin"
+            solver_bin.write_bytes(b"bin")
+            order_path = root / "order.json"
+            order_path.write_text(
+                json.dumps({"order_240": ["m0"], "anchor_60": ["m0"]}),
+                encoding="utf-8",
+            )
+            base_csv = root / "anchor_base_only_order0.csv"
+            gate.write_anchor_csv_atomic(base_csv, [(42, self._mk_res("m0"))])
+            out_csv = root / "anchor_out.csv"
+
+            eval_mock = mock.Mock()
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(gate, "run_solver_eval", eval_mock),
+                mock.patch.object(gate, "resolve_mps_paths") as resolve_mock,
+                redirect_stderr(err_buf),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = gate.main(
+                    [
+                        "anchor",
+                        "--n",
+                        "1",
+                        "--seeds",
+                        "42",
+                        "--orders",
+                        "0,17",
+                        "--jobs",
+                        "1",
+                        "--solver-bin",
+                        str(solver_bin),
+                        "--baseline-csv",
+                        str(base_csv),
+                        "--out",
+                        str(out_csv),
+                        "--order-json",
+                        str(order_path),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("missing requested orders [17]", err_buf.getvalue())
+            self.assertEqual(eval_mock.call_count, 0)
+            self.assertEqual(resolve_mock.call_count, 0)
 
 
 if __name__ == "__main__":
