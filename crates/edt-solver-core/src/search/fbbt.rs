@@ -11,6 +11,13 @@ use std::collections::VecDeque;
 
 const MAX_PROBE_FBBT_TERMS: usize = 8_192;
 const MAX_PROBE_FBBT_POPS: usize = 1_024;
+const MAX_CUT_FBBT_ROW_LEN: usize = 32;
+
+#[inline]
+fn should_propagate_row(lp: &LpProblem, r: usize) -> bool {
+    lp.orig_row_map.get(r).is_some_and(Option::is_some)
+        || (lp.row_starts[r + 1] - lp.row_starts[r]) <= MAX_CUT_FBBT_ROW_LEN
+}
 
 /// Result of a bounded strong-branching FBBT probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,7 +91,7 @@ impl FbbtWork {
 
     pub(super) fn enqueue_col_rows(&mut self, lp: &LpProblem, col: usize, skip_row: Option<usize>) {
         for &r in &lp.col_rows[lp.col_starts[col]..lp.col_starts[col + 1]] {
-            if skip_row != Some(r) && !self.in_queue[r] {
+            if skip_row != Some(r) && !self.in_queue[r] && should_propagate_row(lp, r) {
                 self.in_queue[r] = true;
                 self.queue.push_back(r);
             }
@@ -125,8 +132,10 @@ impl FbbtWork {
         self.bound_change_queue.clear();
         self.in_queue.fill(false);
         for i in 0..lp.num_rows {
-            self.queue.push_back(i);
-            self.in_queue[i] = true;
+            if should_propagate_row(lp, i) {
+                self.queue.push_back(i);
+                self.in_queue[i] = true;
+            }
         }
         let (store, watches) = conflicts.split_mut();
         if !store.is_empty() {
@@ -793,5 +802,56 @@ mod tests {
         assert_eq!(find_side(0, false), Some(true));
         assert_eq!(find_side(3, true), Some(true));
         assert_eq!(find_side(3, false), Some(false));
+    }
+
+    #[test]
+    fn should_propagate_row_keeps_original_and_sparse_cuts_but_skips_dense_cuts() {
+        let n = MAX_CUT_FBBT_ROW_LEN + 8;
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            })
+            .collect();
+        let orig_row = ConstraintRow {
+            name: "orig_dense".to_string(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 10.0,
+            cols: (0..n).map(|j| ColIdx(j as u32)).collect(),
+            vals: vec![1.0; n],
+        };
+        let mip = MipProblem::new(
+            "fbbt_cut_filter".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            vec![orig_row],
+        );
+        let mut lp = LpProblem::from_mip(&mip, None, None);
+        let sparse_cols: Vec<usize> = (0..MAX_CUT_FBBT_ROW_LEN).collect();
+        let sparse_vals = vec![1.0; MAX_CUT_FBBT_ROW_LEN];
+        let dense_cols: Vec<usize> = (0..n).collect();
+        let dense_vals = vec![1.0; n];
+        lp.add_rows_batch(&[
+            (sparse_cols, sparse_vals, f64::NEG_INFINITY, 5.0),
+            (dense_cols, dense_vals, f64::NEG_INFINITY, 5.0),
+        ]);
+        assert!(
+            should_propagate_row(&lp, 0),
+            "original dense row must propagate"
+        );
+        assert!(
+            should_propagate_row(&lp, 1),
+            "sparse cut row must propagate"
+        );
+        assert!(
+            !should_propagate_row(&lp, 2),
+            "dense cut row must be skipped"
+        );
     }
 }

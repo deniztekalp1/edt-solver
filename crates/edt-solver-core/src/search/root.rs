@@ -108,6 +108,7 @@ pub(super) struct RootIterData {
     pub(super) up_locks: Vec<u32>,
     pub(super) has_continuous: bool,
     pub(super) symmetry: SymmetryData,
+    pub(super) root_lp_work: u64,
 }
 
 fn paranoia_check_root_state(
@@ -289,10 +290,12 @@ fn solve_root_lp_phase(
         run_pre_lp_local_mip(env, st, &lean_lp, &int_vars);
     }
 
+    let root_work0 = crate::work::current();
     let root_t0 = Timer::start();
     let seed = env.config.seed.wrapping_add(u64::from(restart_idx) * 1009);
     let (lean_solver, mut root_sol) = solve_root_lp_dispatch(env, st, &lean_lp, seed);
     st.metrics.root_lp_s += root_t0.elapsed_s();
+    let root_lp_work = crate::work::current().saturating_sub(root_work0);
 
     match root_sol.status {
         LpStatus::Infeasible => return Err(finish_root_infeasible(st, restart_idx)),
@@ -329,6 +332,7 @@ fn solve_root_lp_phase(
         up_locks,
         has_continuous,
         symmetry,
+        root_lp_work,
     })
 }
 
@@ -455,6 +459,7 @@ fn apply_root_cuts_phase(
         best_root_cut_obj: &mut st.best_root_cut_obj,
         trace: st.trace,
         primal_orig: st.inc.orig_obj,
+        is_secondary_pass: restart_idx > 0,
     });
     st.metrics.cuts_applied += added as u64;
     if added == 0 {

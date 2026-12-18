@@ -9,7 +9,8 @@ use crate::lp::{Basis, LpProblem, VarStatus, csr_to_csc};
 /// Number of consecutive optimal cut rounds a cut may remain basic (inactive) before removal.
 pub(super) const MAX_CUT_INACTIVE_AGE: u16 = 2;
 pub(super) const TINY_ROW_CLIQUE_THRESHOLD: usize = 100;
-pub(super) const MAX_STALL_ROUNDS_BASE: usize = 2;
+pub(super) const MAX_STALL_ROUNDS_ZERO_OBJ: usize = 2;
+pub(super) const MAX_STALL_ROUNDS_BASE: usize = 5;
 pub(super) const MAX_STALL_ROUNDS_DEGEN: usize = 8;
 pub(super) const PRIMAL_MOVE_TOL: f64 = 1e-4;
 pub(super) const MAX_STALL_LP_ITERS: u64 = 12_000;
@@ -20,7 +21,10 @@ pub(super) const MAX_STALL_CUTS_APPLIED: usize = 320;
 pub(super) const PRODUCTIVE_REL_GAIN: f64 = 5e-4;
 pub(super) const PRODUCTIVE_ABS_GAIN: f64 = 1e-4;
 pub(super) const MAX_EXTENDED_EXTRA_ROUNDS: usize = 10;
-pub(super) const MAX_EXTENDED_ROUNDS_CAP: usize = 28;
+pub(super) const MAX_EXTENDED_ROUNDS_CAP: usize = 200;
+pub(super) const DEFAULT_TAILOFF_WINDOW: usize = 8;
+pub(super) const DEFAULT_TAILOFF_MIN_FRAC: f64 = 0.01;
+pub(super) const DEFAULT_RESTART_BUDGET_FRAC: f64 = 0.25;
 
 /// Outcome of a single completed `Optimal` cutting-plane round.
 #[derive(Debug, Clone, Copy)]
@@ -44,9 +48,27 @@ pub(super) enum RoundDecision {
 pub(super) fn effective_cut_limits(cut_cfg: &CutConfig, orig_num_rows: usize) -> (usize, usize) {
     let max_active = cut_cfg
         .max_active_cuts
-        .min(orig_num_rows.saturating_mul(3).max(80));
+        .min(orig_num_rows.saturating_mul(10).max(80));
     let max_per_round = cut_cfg.max_cuts_per_round.min(orig_num_rows.max(24));
     (max_active, max_per_round)
+}
+
+pub(super) fn compute_loop_cut_limits(
+    cut_cfg: &CutConfig,
+    orig_num_rows: usize,
+    obj_norm: f64,
+    init_obj: f64,
+) -> (usize, usize, usize) {
+    let (eff_max_active, raw_max_per_round) = effective_cut_limits(cut_cfg, orig_num_rows);
+    let eff_max_per_round = if obj_norm <= 1e-12 || init_obj.abs() <= 1e-6 {
+        raw_max_per_round.min(60)
+    } else {
+        raw_max_per_round
+    };
+    let max_stall_cuts = eff_max_per_round
+        .saturating_mul(6)
+        .max(MAX_STALL_CUTS_APPLIED);
+    (eff_max_active, eff_max_per_round, max_stall_cuts)
 }
 
 /// Returns `true` when tiny-row models (`orig_num_rows <= 100`) have hit their clique-cut cap.
@@ -103,9 +125,15 @@ pub(super) struct CutLoopState {
     pub(super) stall_cuts_applied: usize,
     pub(super) total_applied: usize,
     pub(super) cut_age: Vec<u16>,
+    pub(super) init_obj: f64,
+    pub(super) obj_hist: Vec<f64>,
+    pub(super) tailoff_window: usize,
+    pub(super) tailoff_min_frac: f64,
+    pub(super) max_stall_cuts: usize,
 }
 
 impl CutLoopState {
+    #[cfg(test)]
     pub(super) fn new(
         lp: &LpProblem,
         initial_primal: &[f64],
@@ -113,6 +141,29 @@ impl CutLoopState {
         orig_num_rows: usize,
         prior_best_obj: f64,
     ) -> Self {
+        Self::with_tailoff(
+            lp,
+            initial_primal,
+            is_int,
+            orig_num_rows,
+            prior_best_obj,
+            (
+                DEFAULT_TAILOFF_WINDOW,
+                DEFAULT_TAILOFF_MIN_FRAC,
+                MAX_STALL_CUTS_APPLIED,
+            ),
+        )
+    }
+
+    pub(super) fn with_tailoff(
+        lp: &LpProblem,
+        initial_primal: &[f64],
+        is_int: &[bool],
+        orig_num_rows: usize,
+        prior_best_obj: f64,
+        tailoff: (usize, f64, usize),
+    ) -> Self {
+        let (tailoff_window, tailoff_min_frac, max_stall_cuts) = tailoff;
         let (best_frac_count, best_total_frac) = fractionality_stats(initial_primal, is_int);
         let init_obj = eval_min_obj(lp, initial_primal);
         let best_obj = if init_obj.is_finite() {
@@ -133,6 +184,11 @@ impl CutLoopState {
             stall_cuts_applied: 0,
             total_applied: 0,
             cut_age: vec![0; lp.num_rows.saturating_sub(orig_num_rows)],
+            init_obj,
+            obj_hist: Vec::new(),
+            tailoff_window,
+            tailoff_min_frac,
+            max_stall_cuts,
         }
     }
 
@@ -151,6 +207,17 @@ impl CutLoopState {
         let (frac_count, total_frac) = fractionality_stats(&self.cur_primal, is_int);
         if frac_count == 0 {
             return RoundDecision::Stop;
+        }
+
+        self.obj_hist.push(outcome.new_obj);
+        let total = outcome.new_obj - self.init_obj;
+        let scale = 1e-9 * (1.0 + outcome.new_obj.abs());
+        if self.tailoff_window > 0 && total > scale && self.obj_hist.len() > self.tailoff_window {
+            let prev_w = self.obj_hist[self.obj_hist.len() - 1 - self.tailoff_window];
+            if outcome.new_obj - prev_w <= self.tailoff_min_frac * total {
+                return RoundDecision::Stop;
+            }
+            return RoundDecision::ContinueProductive;
         }
 
         if rel_gain >= 1e-5 || gain >= 1e-5 {
@@ -187,21 +254,24 @@ impl CutLoopState {
             self.frac_stall_rounds += 1;
         }
 
+        let stall_base = if prev_obj.abs() <= 1e-6 {
+            MAX_STALL_ROUNDS_ZERO_OBJ
+        } else {
+            MAX_STALL_ROUNDS_BASE
+        };
         if self.stall_rounds >= MAX_STALL_ROUNDS_DEGEN
-            || self.frac_stall_rounds >= MAX_STALL_ROUNDS_BASE
+            || self.frac_stall_rounds >= stall_base
+            || round_budget.elapsed_fraction(time_budget_s) > MAX_STALL_TIME_FRAC
         {
             return RoundDecision::Stop;
         }
-        if self.stall_rounds >= MAX_STALL_ROUNDS_BASE {
+        if self.stall_rounds >= stall_base {
             let degen_allowed = self.orig_num_rows <= MAX_DEGEN_STALL_ROWS
                 && (frac_count_decreased
                     || (prev_obj.abs() > 1e-6
                         && outcome.mean_efficacy >= MIN_DEGEN_MEAN_EFFICACY
-                        && self.stall_cuts_applied <= MAX_STALL_CUTS_APPLIED));
-            if !degen_allowed
-                || self.stall_lp_iters > MAX_STALL_LP_ITERS
-                || round_budget.elapsed_fraction(time_budget_s) > MAX_STALL_TIME_FRAC
-            {
+                        && self.stall_cuts_applied <= self.max_stall_cuts));
+            if !degen_allowed || self.stall_lp_iters > MAX_STALL_LP_ITERS {
                 return RoundDecision::Stop;
             }
         }

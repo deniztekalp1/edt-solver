@@ -233,6 +233,7 @@ fn run_rc_recut(
         best_root_cut_obj: &mut st.best_root_cut_obj,
         trace: st.trace,
         primal_orig: st.inc.orig_obj,
+        is_secondary_pass: true,
     });
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;

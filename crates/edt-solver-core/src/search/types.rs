@@ -84,6 +84,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub best_root_cut_obj: &'a mut f64,
     pub trace: &'a mut TraceLog<'b>,
     pub primal_orig: Option<f64>,
+    pub is_secondary_pass: bool,
 }
 
 impl std::fmt::Debug for CutHookArgs<'_, '_> {
