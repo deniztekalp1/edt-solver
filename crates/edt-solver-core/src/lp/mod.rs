@@ -271,6 +271,8 @@ pub struct LpConfig {
     pub dual_obj_cutoff: Option<f64>,
     /// Optional cooperative cancellation flag for concurrent root LP races.
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    /// Attempt cheap dual-certificate recovery before rebuilding LU for safe dual bounds.
+    pub recover_safe_dual_before_refactor: bool,
 }
 
 impl Default for LpConfig {
@@ -284,6 +286,7 @@ impl Default for LpConfig {
             use_scaling: true,
             dual_obj_cutoff: None,
             cancel_flag: None,
+            recover_safe_dual_before_refactor: false,
         }
     }
 }
