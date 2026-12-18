@@ -35,7 +35,7 @@ pub(super) fn capture_worker_replay_snap(
         parent_id: node.parent_id,
         depth: node.depth,
         dual_cutoff_active: lp_cfg.dual_obj_cutoff.is_some(),
-        has_rc_fix_delta: node.bound_changes.iter().any(|bc| bc.from_rc_fix),
+        has_rc_fix_delta: node.bound_changes.has_rc_fix(),
         node_lb: node_lb.to_vec(),
         node_ub: node_ub.to_vec(),
         lp_status: lp_sol.status,
@@ -101,7 +101,7 @@ impl TreeState<'_, '_> {
             return;
         };
         let node_work = crate::work::current().saturating_sub(work_before);
-        let has_rc_fix_delta = node.bound_changes.iter().any(|bc| bc.from_rc_fix);
+        let has_rc_fix_delta = node.bound_changes.has_rc_fix();
         rec.record_node_lp(&NodeLpRecordInput {
             worker: 0,
             node_id: node.id.0,
