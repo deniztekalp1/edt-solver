@@ -263,6 +263,18 @@ impl Budget {
         }
     }
 
+    /// Returns a child budget bounded by both `max_secs` and `max_extra_work` work units.
+    #[must_use]
+    pub fn sub_budget_with_work(&self, max_secs: f64, max_extra_work: u64) -> Self {
+        let mut sub = self.sub_budget(max_secs);
+        let cap = crate::work::current().saturating_add(max_extra_work);
+        sub.work_limit = Some(match sub.work_limit {
+            Some(existing) => existing.min(cap),
+            None => cap,
+        });
+        sub
+    }
+
     #[must_use]
     pub fn lp_time_limit_s(&self, cap_s: f64) -> f64 {
         if self.deterministic {
@@ -426,5 +438,21 @@ mod tests {
 
         let timer = Timer::start_scaled(4.0);
         assert!(timer.elapsed_s() >= 0.0);
+    }
+
+    #[test]
+    fn sub_budget_with_work_enforces_tighter_of_parent_and_child_work_caps() {
+        let _session = crate::work::WorkSession::new(None);
+        let parent = Budget::deterministic(None, None).with_work_limit(Some(500));
+        let sub_tight = parent.sub_budget_with_work(10.0, 50);
+        let sub_loose = parent.sub_budget_with_work(10.0, 1_000);
+        assert_eq!(sub_tight.work_limit(), Some(50));
+        assert_eq!(sub_loose.work_limit(), Some(500));
+
+        crate::work::add(49);
+        assert!(!sub_tight.is_time_exceeded());
+        crate::work::add(1);
+        assert!(sub_tight.is_time_exceeded());
+        assert!(!sub_loose.is_time_exceeded());
     }
 }

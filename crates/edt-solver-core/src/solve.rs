@@ -244,11 +244,15 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
 
     let (search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
     let mut hook = |args: &mut CutHookArgs<'_, '_>| {
+        let mut call_cfg = cut_cfg.clone();
+        if args.is_secondary_pass {
+            call_cfg.time_budget_s *= call_cfg.restart_budget_frac;
+        }
         let env = CutEnv {
             reduced: args.reduced,
             map: args.map,
             debug_sol: args.debug_sol,
-            cut_cfg: &cut_cfg,
+            cut_cfg: &call_cfg,
         };
         let mut pctx = CutLoopProfileCtx {
             lp_iters: args.lp_iters,
@@ -386,14 +390,15 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         lp_method: config.lp_method,
     };
     let cut_cfg = CutConfig {
-        max_rounds: 24,
-        max_cuts_per_round: 60,
-        max_active_cuts: 450,
-        time_budget_s: (time_limit_s * 0.28).clamp(0.1, 2.0),
+        max_rounds: 100,
+        max_cuts_per_round: 200,
+        max_active_cuts: 2_000,
+        time_budget_s: (time_limit_s * 0.28).clamp(0.1, 30.0),
         seed: config.seed,
         threads: config.threads.max(1),
         budget,
         toggles: config.toggles.clone(),
+        ..CutConfig::default()
     };
     (search_cfg, cut_cfg)
 }
