@@ -13,9 +13,10 @@ use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::run_root_local_mip;
 use crate::search::submip::{SubMipReq, relative_gap, try_rens_submip, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
-use crate::search::types::{gap_closed, to_min_obj};
+use crate::search::types::{IncumbentTracker, gap_closed, to_min_obj};
 use crate::stats::LpTelemetry;
 use crate::toggles::Component;
+use crate::trace_log::TraceLog;
 
 const ROOT_POLISH_MIN_GAP: f64 = 0.005;
 const ROOT_DIVE_WORK_MULT: u64 = 5;
@@ -36,17 +37,28 @@ fn heur_time_scale(env: &RootEnv<'_>) -> f64 {
     (sanitize_heur_time_limit_s(env.config.time_limit_s) / 10.0).clamp(1.0, 4.0)
 }
 
+fn accept_root(
+    env: &RootEnv<'_>,
+    inc: &mut IncumbentTracker,
+    trace: &mut TraceLog<'_>,
+    sol: Vec<f64>,
+    src: &str,
+) -> bool {
+    inc.try_accept(env.orig_problem, sol, NodeId(0), src, env.budget, trace)
+}
+
 fn run_root_lp_heur<F>(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
-    comp: Component,
+    comp_src: (Component, &str),
     opts: (bool, f64, u64, Option<f64>, Option<u64>),
     f: F,
 ) -> bool
 where
     F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
+    let (comp, src) = comp_src;
     let (use_lean, cap_s, seed, best_min_obj, work_cap) = opts;
     run_timed_heuristic(
         comp,
@@ -80,10 +92,7 @@ where
             };
             f(&ctx, solver, iters)
         },
-        |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
-        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, src),
     )
 }
 
@@ -103,7 +112,7 @@ pub(super) fn run_pre_cut_heuristics(
         env,
         st,
         iter,
-        Component::Rounding,
+        (Component::Rounding, "root_pre_cut:rounding"),
         (
             true,
             0.12 * scale,
@@ -133,7 +142,7 @@ pub(super) fn run_pre_cut_heuristics(
             env,
             st,
             iter,
-            Component::Diving,
+            (Component::Diving, "root_pre_cut:diving"),
             (
                 true,
                 cap_s,
@@ -170,7 +179,7 @@ pub(super) fn run_root_heuristics_phase(
         env,
         st,
         iter,
-        Component::Rounding,
+        (Component::Rounding, "root:rounding"),
         (
             false,
             0.4 * scale,
@@ -266,7 +275,7 @@ fn run_root_diving_phase(
             env,
             st,
             iter,
-            Component::Diving,
+            (Component::Diving, "root:diving"),
             (false, slice_s, seed, None, Some(rem_work)),
             |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, dive_steps, iters),
         );
@@ -320,10 +329,7 @@ fn run_root_heavy_heuristics(
                         iters,
                     )
                 },
-                |sol| {
-                    st.inc
-                        .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
-                },
+                |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:feas_jump"),
             );
         }
 
@@ -374,7 +380,7 @@ fn run_root_feas_pump(
         env,
         st,
         iter,
-        Component::Diving,
+        (Component::Diving, "root:feas_pump"),
         (
             false,
             fp_cap,
@@ -413,7 +419,7 @@ fn run_root_incumbent_polish(
                 env,
                 st,
                 iter,
-                Component::RinsDive,
+                (Component::RinsDive, "root:rins_dive"),
                 (
                     false,
                     (rem_total * 0.1).min(0.25 * scale),
@@ -489,10 +495,7 @@ fn run_root_1opt_polish(
             };
             polish_binary_incumbent(&pctx, &mut iter.lean_solver, iters)
         },
-        |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
-        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:polish_1opt"),
     );
 }
 
@@ -545,10 +548,7 @@ fn run_root_2opt_swap_polish(
                 polish_binary_2opt(&sctx, None, iters)
             }
         },
-        |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
-        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:polish_2opt"),
     );
 }
 
@@ -564,6 +564,7 @@ where
     F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> Option<(f64, Vec<f64>)>,
 {
     let (max_nodes, cap_s, seed) = opts;
+    let src = format!("root:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let improved = run_timed_heuristic(
         comp,
@@ -585,10 +586,7 @@ where
             };
             f(&req, iters, &mut sub_lp)
         },
-        |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
-        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, &src),
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
     improved

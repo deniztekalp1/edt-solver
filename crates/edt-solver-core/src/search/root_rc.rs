@@ -170,8 +170,14 @@ fn resolve_rc_lp_step(
                 let mut polished = iter.root_sol.primal.clone();
                 polish_reduced_solution(&st.reduced, &mut polished);
                 let orig_vals = st.map.unmap_solution(&polished);
-                st.inc
-                    .try_accept(env.orig_problem, orig_vals, NodeId(0), env.budget, st.trace);
+                st.inc.try_accept(
+                    env.orig_problem,
+                    orig_vals,
+                    NodeId(0),
+                    "root_rc:lp_integral",
+                    env.budget,
+                    st.trace,
+                );
             }
             if let Some(db) = iter.root_sol.safe_dual_bound {
                 let clamped = round_min_dual(
@@ -335,8 +341,14 @@ fn run_rc_rins_dive(
             try_rins_dive(&rctx, &mut iter.lp_solver, &inc_sol, iters)
         },
         |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
+            st.inc.try_accept(
+                env.orig_problem,
+                sol,
+                NodeId(0),
+                "root_rc:rins_dive",
+                env.budget,
+                st.trace,
+            )
         },
     );
     st.metrics.drain_lp(&mut iter.lp_solver);
@@ -396,8 +408,14 @@ pub(super) fn try_root_restart(
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
                 let orig_vals = st.map.unmap_solution(&sub_sol);
-                st.inc
-                    .try_accept(env.orig_problem, orig_vals, NodeId(0), env.budget, st.trace);
+                st.inc.try_accept(
+                    env.orig_problem,
+                    orig_vals,
+                    NodeId(0),
+                    "root_restart:presolve_fixed",
+                    env.budget,
+                    st.trace,
+                );
             }
             RestartAction::Finished(Box::new(st.metrics.clone().finish(
                 SolveStatus::Optimal,

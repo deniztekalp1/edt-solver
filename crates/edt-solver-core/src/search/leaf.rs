@@ -259,6 +259,16 @@ fn finish_root_pruned(
     )))
 }
 
+fn accept_root_leaf(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    vals: Vec<f64>,
+    src: &str,
+) -> bool {
+    st.inc
+        .try_accept(env.orig_problem, vals, NodeId(0), src, env.budget, st.trace)
+}
+
 pub(super) fn try_finish_integral_root(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -313,8 +323,7 @@ pub(super) fn try_finish_integral_root(
             incumbent,
         } => {
             if let Some(vals) = incumbent {
-                st.inc
-                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, st.trace);
+                accept_root_leaf(env, st, vals, "root:leaf_repair");
             }
             let tight_dual = node_safe_dual(
                 &tight_sol,
@@ -331,16 +340,13 @@ pub(super) fn try_finish_integral_root(
             safe_min_dual,
         } => {
             if let Some(vals) = incumbent {
-                st.inc
-                    .try_accept(env.orig_problem, vals, NodeId(0), env.budget, st.trace);
+                accept_root_leaf(env, st, vals, "root:leaf_repair");
             }
             tighten_root_dual(st, restart_idx, safe_min_dual);
             return None;
         }
     };
-    let accepted = st
-        .inc
-        .try_accept(env.orig_problem, orig_vals, NodeId(0), env.budget, st.trace);
+    let accepted = accept_root_leaf(env, st, orig_vals, "root:lp_integral");
     if !(accepted || (restart_idx > 0 && st.inc.orig_obj.is_some())) {
         return None;
     }

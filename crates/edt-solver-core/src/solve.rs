@@ -424,6 +424,7 @@ fn resolve_presolve_outcome(
                 node: NodeId(0),
                 primal_bound: obj,
                 elapsed_s: solve_timer.elapsed_s(),
+                source: Some("presolve:fixed".into()),
             });
             let sol = Some(Solution {
                 obj_value: obj,

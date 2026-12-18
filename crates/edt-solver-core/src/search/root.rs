@@ -422,8 +422,14 @@ fn run_pre_lp_feas_jump(
                 )
             },
             |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
+                st.inc.try_accept(
+                    env.orig_problem,
+                    sol,
+                    NodeId(0),
+                    "root_pre_lp:feas_jump",
+                    env.budget,
+                    st.trace,
+                )
             },
         );
     }

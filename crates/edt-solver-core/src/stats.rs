@@ -369,6 +369,8 @@ pub enum TraceEvent {
         node: NodeId,
         primal_bound: f64,
         elapsed_s: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     DualBound {
         node: u64,
@@ -515,12 +517,14 @@ mod tests {
                 node: NodeId(0),
                 primal_bound: 100.0,
                 elapsed_s: 2.0,
+                source: Some("root:rounding".into()),
             },
             // [2.0, 4.0): gap = |100 - 50| / 100 = 0.5 -> area 1.0
             TraceEvent::Incumbent {
                 node: NodeId(5),
                 primal_bound: 50.0,
                 elapsed_s: 4.0,
+                source: Some("tree:lp_integral".into()),
             },
             // [4.0, 5.0): gap = 0.0 -> area 0.0
             TraceEvent::Finish {

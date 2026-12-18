@@ -69,47 +69,38 @@ fn make_branching_knapsack(
     )
 }
 
+fn pdi_base_trace(instance: &str) -> Vec<TraceEvent> {
+    vec![
+        TraceEvent::Start {
+            instance: instance.to_string(),
+            num_vars: 10,
+            num_rows: 4,
+            seed: 1,
+        },
+        TraceEvent::RootBound {
+            dual_bound: 50.0,
+            elapsed_s: 0.0,
+        },
+        TraceEvent::Incumbent {
+            node: NodeId(1),
+            primal_bound: 100.0,
+            elapsed_s: 0.0,
+            source: None,
+        },
+    ]
+}
+
 #[test]
 fn dual_bound_pdi_is_strictly_smaller_than_root_only_and_integrates_partial_heartbeats() {
-    let root_only = vec![
-        TraceEvent::Start {
-            instance: "pdi_test".to_string(),
-            num_vars: 10,
-            num_rows: 4,
-            seed: 1,
-        },
-        TraceEvent::RootBound {
-            dual_bound: 50.0,
-            elapsed_s: 0.0,
-        },
-        TraceEvent::Incumbent {
-            node: NodeId(1),
-            primal_bound: 100.0,
-            elapsed_s: 0.0,
-        },
-        TraceEvent::Finish {
-            status: SolveStatus::TimeLimit,
-            primal_bound: Some(100.0),
-            dual_bound: Some(90.0),
-            elapsed_s: 10.0,
-        },
-    ];
-    let with_tree_dual = vec![
-        TraceEvent::Start {
-            instance: "pdi_test".to_string(),
-            num_vars: 10,
-            num_rows: 4,
-            seed: 1,
-        },
-        TraceEvent::RootBound {
-            dual_bound: 50.0,
-            elapsed_s: 0.0,
-        },
-        TraceEvent::Incumbent {
-            node: NodeId(1),
-            primal_bound: 100.0,
-            elapsed_s: 0.0,
-        },
+    let mut root_only = pdi_base_trace("pdi_test");
+    root_only.push(TraceEvent::Finish {
+        status: SolveStatus::TimeLimit,
+        primal_bound: Some(100.0),
+        dual_bound: Some(90.0),
+        elapsed_s: 10.0,
+    });
+    let mut with_tree_dual = pdi_base_trace("pdi_test");
+    with_tree_dual.extend([
         TraceEvent::DualBound {
             node: 20,
             dual_bound: 90.0,
@@ -121,7 +112,7 @@ fn dual_bound_pdi_is_strictly_smaller_than_root_only_and_integrates_partial_hear
             dual_bound: Some(90.0),
             elapsed_s: 10.0,
         },
-    ];
+    ]);
 
     let pdi_root = compute_primal_dual_integral(&root_only);
     let pdi_tree = compute_primal_dual_integral(&with_tree_dual);
@@ -134,22 +125,8 @@ fn dual_bound_pdi_is_strictly_smaller_than_root_only_and_integrates_partial_hear
         "expected exact tree PDI 1.8, got {pdi_tree}"
     );
 
-    let partial_hb = vec![
-        TraceEvent::Start {
-            instance: "sigkill_test".to_string(),
-            num_vars: 10,
-            num_rows: 4,
-            seed: 1,
-        },
-        TraceEvent::RootBound {
-            dual_bound: 50.0,
-            elapsed_s: 0.0,
-        },
-        TraceEvent::Incumbent {
-            node: NodeId(1),
-            primal_bound: 100.0,
-            elapsed_s: 0.0,
-        },
+    let mut partial_hb = pdi_base_trace("sigkill_test");
+    partial_hb.extend([
         TraceEvent::Heartbeat {
             elapsed_s: 4.0,
             nodes: 50,
@@ -166,7 +143,7 @@ fn dual_bound_pdi_is_strictly_smaller_than_root_only_and_integrates_partial_hear
             primal_bound: Some(100.0),
             dual_bound: Some(75.0),
         },
-    ];
+    ]);
     let pdi_hb = compute_primal_dual_integral(&partial_hb);
     assert!(
         (pdi_hb - 3.0).abs() < 1e-9,
@@ -234,15 +211,24 @@ fn live_trace_sink_unscales_lattice_emits_monotonic_dual_bounds_and_sink_only_he
                 }
                 (
                     TraceEvent::Incumbent {
-                        primal_bound: lp, ..
+                        primal_bound: lp,
+                        source: lsrc,
+                        ..
                     },
                     TraceEvent::Incumbent {
-                        primal_bound: sp, ..
+                        primal_bound: sp,
+                        source: ssrc,
+                        ..
                     },
                 ) => {
                     assert!(
                         (lp - sp).abs() < 1e-6 * (1.0 + sp.abs()),
                         "unscaled live primal {lp} != finalized primal {sp}"
+                    );
+                    assert_eq!(lsrc, ssrc, "live and stored incumbent source must match");
+                    assert!(
+                        ssrc.as_deref().is_some_and(|s| s.contains(':')),
+                        "incumbent event must carry a phase:source tag, got {ssrc:?}"
                     );
                 }
                 _ => {}

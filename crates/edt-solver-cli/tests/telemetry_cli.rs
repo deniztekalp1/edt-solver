@@ -114,7 +114,61 @@ fn cli_live_trace_streaming_writes_heartbeats_dual_bounds_and_sense_json() {
             .any(|e| matches!(e, TraceEvent::Heartbeat { .. })),
         "expected at least one live Heartbeat event in trace.jsonl"
     );
+    let incumbents: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TraceEvent::Incumbent { source, .. } => Some(source.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !incumbents.is_empty(),
+        "expected at least one Incumbent event in trace.jsonl"
+    );
+    assert!(
+        incumbents
+            .iter()
+            .all(|src| src.is_some_and(|s| s.contains(':'))),
+        "every Incumbent event must carry a phase:source tag, got {incumbents:?}"
+    );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn incumbent_trace_event_serde_preserves_source_and_stays_backward_compatible() {
+    let legacy = r#"{"event":"incumbent","node":3,"primal_bound":12.5,"elapsed_s":0.4}"#;
+    let parsed: Result<TraceEvent, _> = serde_json::from_str(legacy);
+    assert!(parsed.is_ok(), "legacy incumbent JSON failed: {parsed:?}");
+    let parsed = parsed.unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        parsed,
+        TraceEvent::Incumbent {
+            primal_bound,
+            elapsed_s,
+            source: None,
+            ..
+        } if (primal_bound - 12.5).abs() < 1e-12 && (elapsed_s - 0.4).abs() < 1e-12
+    ));
+    let serialized_none = serde_json::to_string(&parsed).unwrap_or_default();
+    assert!(!serialized_none.contains("source"));
+
+    let with_src = TraceEvent::Incumbent {
+        node: edt_solver_core::index::NodeId(7),
+        primal_bound: 9.0,
+        elapsed_s: 1.5,
+        source: Some("tree:rins_submip".to_string()),
+    };
+    let encoded = serde_json::to_string(&with_src).unwrap_or_default();
+    assert!(encoded.contains("\"source\":\"tree:rins_submip\""));
+    let decoded: Result<TraceEvent, _> = serde_json::from_str(&encoded);
+    assert!(decoded.is_ok(), "round-trip incumbent failed: {decoded:?}");
+    assert!(matches!(
+        decoded,
+        Ok(TraceEvent::Incumbent {
+            source: Some(ref s),
+            ..
+        }) if s == "tree:rins_submip"
+    ));
 }
 
 #[cfg(unix)]

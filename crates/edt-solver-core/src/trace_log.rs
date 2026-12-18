@@ -195,32 +195,34 @@ impl<'a> TraceLog<'a> {
         if self.lattice_unscale.is_none() {
             return ev.clone();
         }
-        match *ev {
+        match ev {
             TraceEvent::Start { .. } | TraceEvent::Finish { .. } => ev.clone(),
             TraceEvent::RootBound {
                 dual_bound,
                 elapsed_s,
             } => TraceEvent::RootBound {
-                dual_bound: self.unscale_val(dual_bound),
-                elapsed_s,
+                dual_bound: self.unscale_val(*dual_bound),
+                elapsed_s: *elapsed_s,
             },
             TraceEvent::Incumbent {
                 node,
                 primal_bound,
                 elapsed_s,
+                source,
             } => TraceEvent::Incumbent {
-                node,
-                primal_bound: self.unscale_val(primal_bound),
-                elapsed_s,
+                node: *node,
+                primal_bound: self.unscale_val(*primal_bound),
+                elapsed_s: *elapsed_s,
+                source: source.clone(),
             },
             TraceEvent::DualBound {
                 node,
                 dual_bound,
                 elapsed_s,
             } => TraceEvent::DualBound {
-                node,
-                dual_bound: self.unscale_val(dual_bound),
-                elapsed_s,
+                node: *node,
+                dual_bound: self.unscale_val(*dual_bound),
+                elapsed_s: *elapsed_s,
             },
             TraceEvent::Heartbeat {
                 elapsed_s,
@@ -230,10 +232,10 @@ impl<'a> TraceLog<'a> {
                 primal_bound,
                 dual_bound,
             } => TraceEvent::Heartbeat {
-                elapsed_s,
-                nodes,
-                lp_iters,
-                work_units,
+                elapsed_s: *elapsed_s,
+                nodes: *nodes,
+                lp_iters: *lp_iters,
+                work_units: *work_units,
                 primal_bound: primal_bound.map(|v| self.unscale_val(v)),
                 dual_bound: dual_bound.map(|v| self.unscale_val(v)),
             },
@@ -267,6 +269,7 @@ mod tests {
             node: NodeId(4),
             primal_bound: 4.0,
             elapsed_s: 1.2,
+            source: Some("root:diving".to_string()),
         });
 
         assert_eq!(log.events().len(), 3);
@@ -294,8 +297,12 @@ mod tests {
             } if (p - 45.0).abs() < 1e-12 && (d - 35.0).abs() < 1e-12
         ));
         assert!(matches!(
-            streamed[3],
-            TraceEvent::Incumbent { primal_bound, .. } if (primal_bound - 45.0).abs() < 1e-12
+            &streamed[3],
+            TraceEvent::Incumbent {
+                primal_bound,
+                source,
+                ..
+            } if (*primal_bound - 45.0).abs() < 1e-12 && source.as_deref() == Some("root:diving")
         ));
     }
 }

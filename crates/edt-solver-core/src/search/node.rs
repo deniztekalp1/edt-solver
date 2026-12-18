@@ -271,6 +271,16 @@ fn handle_serial_lp_infeasible(
     LoopControl::Continue
 }
 
+fn accept_node(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    vals: Vec<f64>,
+    id: NodeId,
+    src: &str,
+) {
+    st.try_accept_incumbent(env.orig_problem, vals, id, src, env.budget);
+}
+
 fn handle_serial_integral_leaf(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -305,7 +315,7 @@ fn handle_serial_integral_leaf(
         &mut st.metrics.telemetry.lp,
     ) {
         IntegralLeafOutcome::Verified(orig_vals) => {
-            st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
+            accept_node(env, st, orig_vals, node_id, "tree:lp_integral");
             st.metrics.telemetry.search.nodes_integral += 1;
             if !st.maybe_propagate_global_units() {
                 st.open_nodes.clear();
@@ -333,7 +343,7 @@ fn handle_serial_integral_leaf(
             incumbent,
         } => {
             if let Some(orig_vals) = incumbent {
-                st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
+                accept_node(env, st, orig_vals, node_id, "tree:leaf_repair");
             }
             *lp_sol = *tight_sol;
             *node_lp_min_obj = to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value);
@@ -359,7 +369,7 @@ fn handle_serial_integral_leaf(
             safe_min_dual,
         } => {
             if let Some(orig_vals) = incumbent {
-                st.try_accept_incumbent(env.orig_problem, orig_vals, node_id, env.budget);
+                accept_node(env, st, orig_vals, node_id, "tree:leaf_repair");
             }
             *node_safe_min_dual = node_safe_min_dual.max(safe_min_dual);
             st.plunge_steps = 0;
