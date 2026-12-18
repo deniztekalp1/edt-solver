@@ -197,11 +197,27 @@ fn dispatch_serial_lp_result(
         LpStatus::Infeasible => {
             handle_serial_lp_infeasible(env, st, &node, lp_sol.farkas_ray.as_deref(), dbg_in_node)
         }
-        LpStatus::TimeLimit | LpStatus::IterationLimit => {
+        LpStatus::TimeLimit => {
             st.open_nodes.push(node);
             st.incomplete = true;
             st.stop_reason = serial_lp_stop_reason(env.budget, st.metrics.lp_iters, lp_sol.status);
             LoopControl::Break
+        }
+        LpStatus::IterationLimit => {
+            if env.budget.lp_iters_exceeded(st.metrics.lp_iters) || env.budget.is_stopped() {
+                st.open_nodes.push(node);
+                st.incomplete = true;
+                st.stop_reason =
+                    serial_lp_stop_reason(env.budget, st.metrics.lp_iters, lp_sol.status);
+                LoopControl::Break
+            } else {
+                st.plunge_steps = 0;
+                if st.record_unresolved_node(node) {
+                    LoopControl::Break
+                } else {
+                    LoopControl::Continue
+                }
+            }
         }
         LpStatus::NumericalError | LpStatus::Unbounded => {
             st.plunge_steps = 0;

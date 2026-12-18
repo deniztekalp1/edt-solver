@@ -469,7 +469,7 @@ fn apply_root_cuts_phase(
     let lp_mark = ProfileMark::start();
     let mut cut_solver = DualSimplexSolver::new(&iter.lp, true);
     let cfg = LpConfig {
-        max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 100_000) as u64,
+        max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
         time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
         seed: env.config.seed,
         ..LpConfig::default()

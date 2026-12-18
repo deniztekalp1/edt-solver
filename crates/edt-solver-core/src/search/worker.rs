@@ -279,7 +279,17 @@ pub(super) fn eval_node_on_worker(
             node_lb: worker.node_lb.clone(),
             node_ub: worker.node_ub.clone(),
         },
-        LpStatus::TimeLimit | LpStatus::IterationLimit => WorkerNodeResult::Incomplete { iters },
+        LpStatus::TimeLimit => WorkerNodeResult::Incomplete { iters },
+        LpStatus::IterationLimit => {
+            if env.budget.lp_iter_limit().is_some()
+                || env.budget.is_stopped()
+                || env.lp_cfg.max_iters < u64::MAX
+            {
+                WorkerNodeResult::Incomplete { iters }
+            } else {
+                WorkerNodeResult::UnresolvedNumerical { iters }
+            }
+        }
         LpStatus::NumericalError | LpStatus::Unbounded => {
             WorkerNodeResult::UnresolvedNumerical { iters }
         }

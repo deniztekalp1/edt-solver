@@ -21,7 +21,7 @@ pub(super) fn build_node_lp_config(
     obj_is_integral: bool,
 ) -> LpConfig {
     LpConfig {
-        max_iters: budget.remaining_lp_iters(lp_iters, 25_000) as u64,
+        max_iters: budget.global_remaining_lp_iters(lp_iters),
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         dual_obj_cutoff: inc_min_obj.map(|b| {
@@ -122,7 +122,7 @@ pub(super) fn solve_root_lp_with_recovery(
     let mark = ProfileMark::start();
     let mut solver = DualSimplexSolver::new(lp, true);
     let base_cfg = LpConfig {
-        max_iters: budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64,
+        max_iters: budget.global_remaining_lp_iters(metrics.lp_iters),
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         ..LpConfig::default()
@@ -136,7 +136,7 @@ pub(super) fn solve_root_lp_with_recovery(
     if sol.status != LpStatus::NumericalError {
         return (solver, sol);
     }
-    let retry_iters = budget.remaining_lp_iters(metrics.lp_iters, 200_000) as u64;
+    let retry_iters = budget.global_remaining_lp_iters(metrics.lp_iters);
     if budget.is_time_exceeded() || retry_iters == 0 {
         return (solver, sol);
     }
