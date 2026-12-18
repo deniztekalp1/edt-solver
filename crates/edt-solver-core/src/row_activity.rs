@@ -222,6 +222,148 @@ impl MinRowActivity {
     }
 }
 
+const CONSERVATIVE_SCREEN_TOL: f64 = 1e-5;
+
+#[inline]
+fn outward_min_sum(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64]) -> Option<f64> {
+    let mut min_lo = 0.0_f64;
+    for (&j, &a) in cols.iter().zip(vals.iter()) {
+        if a == 0.0 {
+            continue;
+        }
+        let b = if a > 0.0 { lb[j] } else { ub[j] };
+        if !b.is_finite() {
+            return None;
+        }
+        let prod = a * b;
+        if !prod.is_finite() {
+            return None;
+        }
+        let p_lo = if b == 0.0 { 0.0 } else { prod.next_down() };
+        min_lo = (min_lo + p_lo).next_down();
+        if !min_lo.is_finite() {
+            return None;
+        }
+    }
+    Some(min_lo)
+}
+
+#[inline]
+fn outward_max_sum(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64]) -> Option<f64> {
+    let mut max_hi = 0.0_f64;
+    for (&j, &a) in cols.iter().zip(vals.iter()) {
+        if a == 0.0 {
+            continue;
+        }
+        let b = if a > 0.0 { ub[j] } else { lb[j] };
+        if !b.is_finite() {
+            return None;
+        }
+        let prod = a * b;
+        if !prod.is_finite() {
+            return None;
+        }
+        let p_hi = if b == 0.0 { 0.0 } else { prod.next_up() };
+        max_hi = (max_hi + p_hi).next_up();
+        if !max_hi.is_finite() {
+            return None;
+        }
+    }
+    Some(max_hi)
+}
+
+/// Conservatively screens whether `lhs <= sum_k vals[k] * x[cols[k]] <= rhs` is impossible
+/// under `[lb, ub]`.
+///
+/// Uses a fast floating-point activity scan followed by an outward-rounded (`next_down` /
+/// `next_up`) confirmation whenever a violation is suspected. Any non-finite bound, overflow,
+/// or numerical uncertainty conservatively returns `false`.
+#[inline]
+#[must_use]
+pub fn row_activity_contradicts(
+    cols: &[usize],
+    vals: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    lhs: f64,
+    rhs: f64,
+) -> bool {
+    let act = compute_row_activity(cols, vals, lb, ub);
+    let hit_u = act.inf_min == 0
+        && rhs.is_finite()
+        && act.fin_min.is_finite()
+        && act.fin_min > rhs + CONSERVATIVE_SCREEN_TOL * (1.0 + rhs.abs());
+    let hit_l = act.inf_max == 0
+        && lhs.is_finite()
+        && act.fin_max.is_finite()
+        && act.fin_max < lhs - CONSERVATIVE_SCREEN_TOL * (1.0 + lhs.abs());
+    if hit_u
+        && let Some(min_lo) = outward_min_sum(cols, vals, lb, ub)
+        && min_lo > (rhs + CONSERVATIVE_SCREEN_TOL * (1.0 + rhs.abs())).next_up()
+    {
+        return true;
+    }
+    if hit_l
+        && let Some(max_hi) = outward_max_sum(cols, vals, lb, ub)
+        && max_hi < (lhs - CONSERVATIVE_SCREEN_TOL * (1.0 + lhs.abs())).next_down()
+    {
+        return true;
+    }
+    false
+}
+
+/// Conservatively screens whether `offset + sum_j obj[j] * x[j] > cutoff` for every `x` in
+/// `[lb, ub]`, using fast screening followed by outward-rounded lower-bound confirmation.
+#[must_use]
+pub fn obj_lower_bound_exceeds_cutoff(
+    offset: f64,
+    obj: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+    cutoff: f64,
+) -> bool {
+    if !offset.is_finite() || !cutoff.is_finite() {
+        return false;
+    }
+    let mut fast_min = offset;
+    for (j, &c) in obj.iter().enumerate() {
+        if c == 0.0 {
+            continue;
+        }
+        let b = if c > 0.0 { lb[j] } else { ub[j] };
+        if !b.is_finite() {
+            return false;
+        }
+        fast_min += c * b;
+        if !fast_min.is_finite() {
+            return false;
+        }
+    }
+    if fast_min <= cutoff + CONSERVATIVE_SCREEN_TOL * (1.0 + cutoff.abs()) {
+        return false;
+    }
+    let mut min_lo = offset;
+    for (j, &c) in obj.iter().enumerate() {
+        if c == 0.0 {
+            continue;
+        }
+        let b = if c > 0.0 { lb[j] } else { ub[j] };
+        if !b.is_finite() {
+            return false;
+        }
+        let prod = c * b;
+        if !prod.is_finite() {
+            return false;
+        }
+        let p_lo = if b == 0.0 { 0.0 } else { prod.next_down() };
+        min_lo = (min_lo + p_lo).next_down();
+        if !min_lo.is_finite() {
+            return false;
+        }
+    }
+    min_lo > (cutoff + CONSERVATIVE_SCREEN_TOL * (1.0 + cutoff.abs())).next_up()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,5 +492,83 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn conservative_row_screen_rejects_impossible_and_preserves_boundary_and_uncertain() {
+        // 3*x0 + 4*x1 + 2*y <= 6 with x0=1, x1=1, y>=0 -> min activity 7 > 6.
+        let cols = [0usize, 1, 2];
+        let vals = [3.0, 4.0, 2.0];
+        assert!(row_activity_contradicts(
+            &cols,
+            &vals,
+            &[1.0, 1.0, 0.0],
+            &[1.0, 1.0, f64::INFINITY],
+            f64::NEG_INFINITY,
+            6.0
+        ));
+        // Exact boundary 3*1 + 4*0.75 + 2*0 = 6 must never be rejected.
+        assert!(!row_activity_contradicts(
+            &cols,
+            &vals,
+            &[1.0, 0.75, 0.0],
+            &[1.0, 0.75, f64::INFINITY],
+            f64::NEG_INFINITY,
+            6.0
+        ));
+        // Lower-bound contradiction: max activity 5 < lhs 6.
+        assert!(row_activity_contradicts(
+            &cols,
+            &vals,
+            &[0.0, 0.0, 0.0],
+            &[1.0, 0.5, 0.0],
+            6.0,
+            f64::INFINITY
+        ));
+        // Unbounded helpful continuous variable (y in [-inf, +inf]) cannot certify contradiction.
+        assert!(!row_activity_contradicts(
+            &cols,
+            &vals,
+            &[1.0, 1.0, f64::NEG_INFINITY],
+            &[1.0, 1.0, f64::INFINITY],
+            f64::NEG_INFINITY,
+            6.0
+        ));
+        // Cancellation/overflow safety: giant cancelling terms hitting exact boundary must not reject.
+        assert!(!row_activity_contradicts(
+            &[0, 1, 2],
+            &[1.0, -1.0, 1.0],
+            &[1e15, 1e15, 6.0],
+            &[1e15, 1e15, 6.0],
+            f64::NEG_INFINITY,
+            6.0
+        ));
+        // Overflowing product conservatively returns false.
+        assert!(!row_activity_contradicts(
+            &[0],
+            &[1e200],
+            &[1e200],
+            &[1e200],
+            f64::NEG_INFINITY,
+            0.0
+        ));
+    }
+
+    #[test]
+    fn conservative_obj_cutoff_screen_matches_exact_bounds() {
+        let obj = [2.0, -3.0, 5.0];
+        let lb = [1.0, 0.0, 2.0];
+        let ub = [1.0, 1.0, 4.0];
+        // Min obj = 1.0 + (2*1 - 3*1 + 5*2) = 10.0.
+        assert!(obj_lower_bound_exceeds_cutoff(1.0, &obj, &lb, &ub, 9.9));
+        assert!(!obj_lower_bound_exceeds_cutoff(1.0, &obj, &lb, &ub, 10.0));
+        // Unbounded helpful variable conservatively returns false.
+        assert!(!obj_lower_bound_exceeds_cutoff(
+            1.0,
+            &obj,
+            &[1.0, 0.0, f64::NEG_INFINITY],
+            &ub,
+            9.9
+        ));
     }
 }

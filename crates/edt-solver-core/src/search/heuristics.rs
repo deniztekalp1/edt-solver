@@ -8,6 +8,7 @@ use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, RowSense, VarType};
+use crate::row_activity::{obj_lower_bound_exceeds_cutoff, row_activity_contradicts};
 use crate::search::types::to_min_obj;
 
 pub(super) const INT_TOL: f64 = 1e-6;
@@ -191,6 +192,60 @@ fn round_var_for_strategy(ctx: &HeurCtx<'_>, j: usize, x: f64, strategy: u8) -> 
     rounded.clamp(ctx.cur_lb[j], ctx.cur_ub[j])
 }
 
+fn collect_integer_touched_rows(
+    reduced: &MipProblem,
+    lp: &LpProblem,
+    cur_lb: &[f64],
+    cur_ub: &[f64],
+) -> Vec<usize> {
+    let mut seen = vec![false; lp.num_rows];
+    let mut rows = Vec::new();
+    for (j, var) in reduced.vars.iter().enumerate() {
+        if matches!(var.var_type, VarType::Binary | VarType::Integer)
+            && (cur_ub[j] - cur_lb[j]).abs() > 1e-9
+        {
+            for &r in &lp.col_rows[lp.col_starts[j]..lp.col_starts[j + 1]] {
+                if !seen[r] {
+                    seen[r] = true;
+                    rows.push(r);
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn repair_bounds_screened_infeasible(
+    lp: &LpProblem,
+    touched_rows: &[usize],
+    lb: &[f64],
+    ub: &[f64],
+    cutoff: Option<f64>,
+) -> bool {
+    for &r in touched_rows {
+        let s = lp.row_starts[r];
+        let e = lp.row_starts[r + 1];
+        crate::work::add((e - s) as u64);
+        if row_activity_contradicts(
+            &lp.row_cols[s..e],
+            &lp.row_vals[s..e],
+            lb,
+            ub,
+            lp.row_lhs[r],
+            lp.row_rhs[r],
+        ) {
+            return true;
+        }
+    }
+    if let Some(c) = cutoff {
+        crate::work::add(lp.num_cols as u64);
+        if obj_lower_bound_exceeds_cutoff(lp.min_obj_offset, &lp.obj, lb, ub, c) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs a single cutoff-pruned Dual Simplex LP repair for a rounded integer assignment.
 fn repair_rounded_candidate(
     ctx: &HeurCtx<'_>,
@@ -198,6 +253,7 @@ fn repair_rounded_candidate(
     cand: &[f64],
     cur_best_min: Option<f64>,
     work: (&mut Vec<f64>, &mut Vec<f64>),
+    touched_rows: &[usize],
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if ctx.max_repair_iters == 0
@@ -217,13 +273,16 @@ fn repair_rounded_candidate(
             repair_ub[j] = cand[j];
         }
     }
+    let cutoff = cur_best_min.map(|b| b - 1e-7);
+    if repair_bounds_screened_infeasible(ctx.lp, touched_rows, repair_lb, repair_ub, cutoff) {
+        return None;
+    }
     let max_iters =
         ctx.budget
             .remaining_lp_iters(*lp_iters_used, ctx.max_repair_iters as usize) as u64;
     if max_iters == 0 {
         return None;
     }
-    let cutoff = cur_best_min.map(|b| b - 1e-7);
     let cfg = LpConfig {
         max_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(0.25),
@@ -287,6 +346,7 @@ pub fn try_rounding_heuristic(
     let mut repair_ub = Vec::new();
     let max_repairs: u8 = 4;
     let mut repairs_done = 0u8;
+    let mut touched_rows: Option<Vec<usize>> = None;
 
     for strategy in 0..4u8 {
         let mut frac_vals = Vec::with_capacity(frac_ints.len());
@@ -318,12 +378,16 @@ pub fn try_rounding_heuristic(
 
         if has_continuous && repairs_done < max_repairs {
             repairs_done += 1;
+            let rows = touched_rows.get_or_insert_with(|| {
+                collect_integer_touched_rows(ctx.reduced, ctx.lp, ctx.cur_lb, ctx.cur_ub)
+            });
             if let Some((obj, orig_rep)) = repair_rounded_candidate(
                 ctx,
                 lp_solver,
                 &cand,
                 cur_best_min,
                 (&mut repair_lb, &mut repair_ub),
+                rows,
                 lp_iters_used,
             ) {
                 let min_obj = to_min_obj(ctx.orig_problem.obj_sense, obj);
