@@ -45,6 +45,7 @@ ALL_PRESOLVE = [
     "cliques",
     "gf2",
     "probing",
+    "integer_div",
     "implications",
 ]
 ALL_CUTS = [

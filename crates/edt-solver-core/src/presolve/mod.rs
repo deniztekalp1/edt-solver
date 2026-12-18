@@ -18,6 +18,8 @@ mod fbbt;
 mod gf2;
 mod implications;
 mod implications_probe;
+mod integer_div;
+mod integer_div_rref;
 mod locks;
 mod parallel_cols;
 mod postsolve;
@@ -42,11 +44,11 @@ use crate::presolve::{
     implications::run_implication_presolve,
     locks::{apply_dual_locking, tighten_single_lock_rows_to_eq},
     parallel_cols::eliminate_parallel_cols,
-    probing::run_binary_probing,
     row_enum::run_small_row_enumeration,
     schedule::{
         RoundTrack, clique_sig, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
-        run_timed_pass, should_rerun_heavy3, state_sig, timed_bool, timed_pass,
+        run_integer_div_deep_pass, run_probing_deep_pass, run_timed_pass, should_rerun_heavy3,
+        state_sig, timed_bool, timed_pass,
     },
     singleton_ineq::{eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols},
     sparsify::{run_implied_int_and_gcd, run_sparsify},
@@ -414,6 +416,12 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
+    if toggles.is_enabled(Component::IntegerDiv) && !budget.is_time_exceeded() {
+        let r = run_integer_div_deep_pass(st, budget, track, sf);
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
     if toggles.is_enabled(Component::DomCols)
         && should_rerun_heavy3(
             track.last_dom_sig,
@@ -532,26 +540,6 @@ fn run_late_deep_passes(
         return run_probing_deep_pass(st, budget, track);
     }
     PassResult::Unchanged
-}
-
-fn run_probing_deep_pass(
-    st: &mut PresolveState<'_>,
-    budget: Budget,
-    track: &mut RoundTrack,
-) -> PassResult {
-    track.probing_rounds += 1;
-    let r = timed_pass(st, "probing", &mut track.nnz, |s| {
-        run_binary_probing(s, budget, &mut track.probe_cursor)
-    });
-    if r == PassResult::Unchanged {
-        track.probing_empty_rounds += 1;
-        if track.probing_empty_rounds >= 3 {
-            track.probing_exhausted = true;
-        }
-    } else {
-        track.probing_empty_rounds = 0;
-    }
-    r
 }
 
 /// Runs sound presolve reductions on `problem` respecting `budget` and component `toggles`.
