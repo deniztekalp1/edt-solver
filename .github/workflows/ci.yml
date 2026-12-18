@@ -41,6 +41,7 @@ jobs:
           cargo test --workspace
           cargo test --workspace --features edt-solver-cli/paranoia
           python3 -m unittest benchmarks/test_bench.py
+          python3 -m unittest benchmarks/test_modal_run.py
           python3 -m unittest scripts/test_replay_counterfactual.py
 
       - name: Build release binary

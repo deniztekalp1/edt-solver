@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Unit tests for Modal runner assembly and deep profile analyzer (no Modal network required)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import sys
+import tempfile
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BENCH_DIR = ROOT / "benchmarks"
+if str(BENCH_DIR) not in sys.path:
+    sys.path.insert(0, str(BENCH_DIR))
+
+import analyze_profile  # noqa: E402
+import bench  # noqa: E402
+import modal_run  # noqa: E402
+
+
+class TestModalRunHelpers(unittest.TestCase):
+    def test_parse_solver_list_valid_and_invalid(self) -> None:
+        self.assertEqual(
+            modal_run.parse_solver_list("edt-solver, highs, scip"),
+            ["edt-solver", "highs", "scip"],
+        )
+        with self.assertRaises(ValueError):
+            modal_run.parse_solver_list("")
+        with self.assertRaises(ValueError):
+            modal_run.parse_solver_list("edt-solver,cbc")
+
+    def test_resolve_instance_filenames_custom_and_capped(self) -> None:
+        names = modal_run.resolve_instance_filenames(
+            tier=2,
+            instances_arg="air05, bell5.mps.gz",
+            max_instances=1,
+        )
+        self.assertEqual(names, ["air05.mps.gz"])
+        t2 = modal_run.resolve_instance_filenames(tier=2)
+        self.assertEqual(len(t2), 240)
+        dev24 = modal_run.resolve_instance_filenames(tier=2, panel="dev24")
+        self.assertEqual(len(dev24), 24)
+
+    def test_source_hash_and_tarball_deterministic(self) -> None:
+        h1 = modal_run.compute_source_hash()
+        h2 = modal_run.compute_source_hash()
+        self.assertEqual(h1, h2)
+        t1 = modal_run.pack_rust_source_tarball()
+        t2 = modal_run.pack_rust_source_tarball()
+        self.assertEqual(t1, t2)
+        self.assertGreater(len(t1), 1024)
+
+    def test_assemble_local_bundle_and_analyze_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            run_id = "modal_test_300s"
+            raw_dir = base / f"{run_id}_raw"
+            artifacts_dir = base / f"{run_id}_artifacts"
+            out_dir = base
+
+            edt_art_dir = artifacts_dir / "edt-solver"
+            edt_art_dir.mkdir(parents=True)
+            (edt_art_dir / "inst_a.json").write_text(
+                json.dumps(
+                    {
+                        "status": "OPTIMAL",
+                        "telemetry": {
+                            "profiler": {
+                                "presolve": {"calls": 1, "time_s": 0.4, "work_units": 100},
+                                "node_lp": {"calls": 10, "time_s": 1.6, "work_units": 900},
+                            },
+                            "cuts_by_family": {
+                                "GMI": {"generated": 12, "applied": 4, "time_s": 0.2, "bound_gain": 1.5}
+                            },
+                            "heuristics": {
+                                "FeasibilityJump": {"calls": 1, "feasible": 1, "improved": 1, "time_s": 0.1}
+                            },
+                            "presolve_passes": {
+                                "singleton": {"calls": 2, "bounds_tightened": 5, "rows_removed": 3, "time_s": 0.05}
+                            },
+                            "lp": {"solves": 12, "warm_starts": 10, "refactorizations": 2, "solve_time_s": 1.4},
+                            "search": {"strong_branch_calls": 3, "strong_branch_time_s": 0.3},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (edt_art_dir / "inst_b.json").write_text(
+                json.dumps(
+                    {
+                        "status": "TIME_LIMIT",
+                        "telemetry": {
+                            "profiler": {
+                                "root_lp_simplex": {"calls": 1, "time_s": 250.0, "work_units": 50000},
+                                "presolve": {"calls": 1, "time_s": 5.0, "work_units": 200},
+                            },
+                            "lp": {"solves": 1, "refactorizations": 25, "solve_time_s": 250.0},
+                            "search": {},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with gzip.open(edt_art_dir / "inst_b.trace.jsonl.gz", "wt", encoding="utf-8") as gz_f:
+                gz_f.write(
+                    "\n".join(
+                        [
+                            json.dumps({"elapsed_s": 30.0, "event": "heartbeat", "primal_bound": 120.0, "dual_bound": 80.0}),
+                            json.dumps({"elapsed_s": 240.0, "event": "heartbeat", "primal_bound": 120.0, "dual_bound": 80.0}),
+                            json.dumps({"elapsed_s": 300.0, "event": "finish", "primal_bound": 120.0, "dual_bound": 80.0}),
+                        ]
+                    )
+                    + "\n"
+                )
+
+            records = [
+                bench.RunResult(
+                    instance="inst_a",
+                    solver="edt-solver",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=5,
+                    wall_time_s=2.0,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    presolve_s=0.4,
+                    search_s=1.6,
+                    cpu_time_s=1.95,
+                    peak_rss_mb=42.0,
+                    raw_json_path=f"/results/{run_id}/artifacts/edt-solver/inst_a.json",
+                ),
+                bench.RunResult(
+                    instance="inst_a",
+                    solver="highs",
+                    status="OPTIMAL",
+                    primal=10.0,
+                    dual=10.0,
+                    gap_pct=0.0,
+                    nodes=1,
+                    wall_time_s=0.5,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    cpu_time_s=0.48,
+                    peak_rss_mb=30.0,
+                ),
+                bench.RunResult(
+                    instance="inst_b",
+                    solver="edt-solver",
+                    status="TIME_LIMIT",
+                    primal=120.0,
+                    dual=80.0,
+                    gap_pct=33.33,
+                    nodes=0,
+                    wall_time_s=300.0,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    root_lp_s=250.0,
+                    presolve_s=5.0,
+                    cpu_time_s=299.0,
+                    peak_rss_mb=512.0,
+                    raw_json_path=f"/results/{run_id}/artifacts/edt-solver/inst_b.json",
+                    raw_trace_path=f"/results/{run_id}/artifacts/edt-solver/inst_b.trace.jsonl.gz",
+                ),
+                bench.RunResult(
+                    instance="inst_b",
+                    solver="highs",
+                    status="OPTIMAL",
+                    primal=100.0,
+                    dual=100.0,
+                    gap_pct=0.0,
+                    nodes=12,
+                    wall_time_s=3.2,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    cpu_time_s=3.1,
+                    peak_rss_mb=88.0,
+                ),
+            ]
+            for r in records:
+                p = raw_dir / r.instance / f"{r.solver}.result.json"
+                modal_run.atomic_write_json(
+                    p,
+                    {
+                        "result": asdict(r),
+                        "host": {"cpu_model": "Test Xeon", "solver_version": f"{r.solver} 1.0"},
+                    },
+                )
+
+            bundle = modal_run.assemble_local_bundle(
+                run_id=run_id,
+                raw_dir=raw_dir,
+                artifacts_dir=artifacts_dir,
+                output_dir=out_dir,
+                expected_instances=["inst_a.mps.gz", "inst_b.mps.gz"],
+                expected_solvers=["edt-solver", "highs"],
+                time_limit=300.0,
+                seed=42,
+                tier=2,
+                root=base,
+            )
+            self.assertEqual(bundle["total_results"], 4)
+            self.assertEqual(bundle["missing_pairs"], [])
+            self.assertEqual(bundle["summary"]["edt-solver"]["solved"], 1)
+            self.assertEqual(bundle["summary"]["highs"]["solved"], 2)
+
+            summary = analyze_profile.analyze_run(Path(bundle["csv_path"]), artifacts_dir=artifacts_dir)
+            self.assertEqual(summary["raw_telemetry_coverage"]["raw_json_loaded"], 2)
+            self.assertEqual(summary["raw_telemetry_coverage"]["raw_trace_loaded"], 1)
+            self.assertEqual(summary["bottlenecks_rival_solved"].get("root_lp_bound"), 1)
+            self.assertEqual(summary["raw_telemetry_coverage"]["unsolved_flatlined_last_60s"], 1)
+            md = analyze_profile.render_markdown_report(summary)
+            self.assertIn("Headline Mittelmann comparison", md)
+            self.assertIn("root_lp_bound", md)
+
+    def test_classifier_handles_iteration_limit_and_signed_root_bound(self) -> None:
+        edt_iter = bench.RunResult(
+            instance="dano3_3",
+            solver="edt-solver",
+            status="ITERATION_LIMIT",
+            primal=None,
+            dual=576.0,
+            gap_pct=None,
+            nodes=2,
+            wall_time_s=40.7,
+            check_ok=True,
+            solchecker_ok=None,
+            solu_ok=True,
+            errors=[],
+            root_lp_s=35.0,
+        )
+        self.assertEqual(
+            analyze_profile.classify_unsolved_bottleneck(edt_iter, None, {}, {}),
+            "iteration_limit_abort",
+        )
+
+        edt_stronger_root = bench.RunResult(
+            instance="neos-787933",
+            solver="edt-solver",
+            status="TIME_LIMIT",
+            primal=30.0,
+            dual=10.0,
+            gap_pct=66.7,
+            nodes=5000,
+            wall_time_s=300.0,
+            check_ok=True,
+            solchecker_ok=True,
+            solu_ok=True,
+            errors=[],
+            search_s=285.0,
+            root_bound_after_cuts=15.0,
+            sense="min",
+        )
+        highs_weaker_root = bench.RunResult(
+            instance="neos-787933",
+            solver="highs",
+            status="OPTIMAL",
+            primal=30.0,
+            dual=30.0,
+            gap_pct=0.0,
+            nodes=10,
+            wall_time_s=20.0,
+            check_ok=True,
+            solchecker_ok=True,
+            solu_ok=True,
+            errors=[],
+            root_bound_after_cuts=10.0,
+            sense="min",
+        )
+        self.assertEqual(
+            analyze_profile.classify_unsolved_bottleneck(
+                edt_stronger_root, None, {"still_improving_last_60s": True}, {"highs": highs_weaker_root}
+            ),
+            "tree_search_progressing",
+        )
+        self.assertEqual(
+            analyze_profile.classify_unsolved_bottleneck(
+                edt_stronger_root, None, {"still_improving_last_60s": False}, {"highs": highs_weaker_root}
+            ),
+            "tree_search_stalled",
+        )
+        self.assertEqual(
+            analyze_profile.classify_unsolved_bottleneck(
+                edt_stronger_root, None, {}, {}, solu_entry=bench.SoluEntry("inf", None)
+            ),
+            "infeasible_unproven",
+        )
+        self.assertEqual(
+            analyze_profile.classify_reference_state(edt_stronger_root, bench.SoluEntry("opt", 30.0)),
+            "found_opt_need_dual",
+        )
+        self.assertEqual(
+            analyze_profile.classify_reference_state(edt_stronger_root, bench.SoluEntry("opt", 10.0)),
+            "dual_at_opt_need_primal",
+        )
+        highs_stronger_root = bench.RunResult(
+            instance="neos-787933",
+            solver="highs",
+            status="OPTIMAL",
+            primal=30.0,
+            dual=30.0,
+            gap_pct=0.0,
+            nodes=10,
+            wall_time_s=20.0,
+            check_ok=True,
+            solchecker_ok=True,
+            solu_ok=True,
+            errors=[],
+            root_bound_after_cuts=25.0,
+            sense="min",
+        )
+        self.assertEqual(
+            analyze_profile.classify_unsolved_bottleneck(
+                edt_stronger_root, None, {}, {"highs": highs_stronger_root}
+            ),
+            "weak_root_dual_bound",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
