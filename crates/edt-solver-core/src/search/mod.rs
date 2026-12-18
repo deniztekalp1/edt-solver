@@ -797,6 +797,7 @@ mod tests {
             &prob,
             vec![1.0, 0.0, 0.0],
             NodeId(2),
+            "test",
             Budget::unbounded()
         ));
         assert_eq!(st.unresolved_nodes.len(), 1);
@@ -822,6 +823,7 @@ mod tests {
             &prob,
             vec![1.0, 0.0, 0.0],
             NodeId(2),
+            "test",
             Budget::unbounded()
         ));
         assert_eq!(st.unresolved_nodes.len(), 1);
@@ -831,6 +833,7 @@ mod tests {
             &prob,
             vec![1.0, 1.0, 0.0],
             NodeId(3),
+            "test",
             Budget::unbounded()
         ));
         assert_eq!(st.unresolved_nodes.len(), 0);
@@ -899,6 +902,7 @@ mod tests {
             &prob,
             vec![1.0, 1.0, 0.0],
             NodeId(8),
+            "test",
             Budget::unbounded()
         ));
         assert_eq!(st_fathom.unresolved_nodes.len(), 0);
@@ -916,6 +920,7 @@ mod tests {
             &prob,
             vec![1.0, 0.0, 0.0],
             NodeId(10),
+            "test",
             Budget::unbounded()
         ));
         let out_unk = st_unk.finish();

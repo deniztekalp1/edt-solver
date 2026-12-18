@@ -266,6 +266,7 @@ impl IncumbentTracker {
         orig_problem: &MipProblem,
         orig_vals: Vec<f64>,
         node_id: NodeId,
+        source: &str,
         budget: Budget,
         trace: &mut TraceLog<'_>,
     ) -> bool {
@@ -282,6 +283,7 @@ impl IncumbentTracker {
                 node: node_id,
                 primal_bound: orig_obj,
                 elapsed_s: budget.elapsed_secs(),
+                source: Some(source.to_string()),
             });
             return true;
         }

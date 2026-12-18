@@ -1766,7 +1766,11 @@ def parse_scip_log(out: str) -> dict:
     if saw_heur:
         heuristics_s = round(heur_time, 6)
     if root_bound_after_cuts is None and root_lp_bound is not None:
-        root_bound_after_cuts = root_lp_bound
+        # SCIP prints `Final Dual Bound : -` when solving or stopping at the root node (nodes <= 1)
+        # without branching; in that case `dual` is the post-cut root bound. Never silently fall
+        # back to `root_lp_bound` when SCIP branched (nodes > 1) and omitted `Final Dual Bound`.
+        if nodes is not None and nodes <= 1 and dual is not None:
+            root_bound_after_cuts = dual
 
     return {
         "status": status,

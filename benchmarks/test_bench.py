@@ -321,6 +321,36 @@ Presolved Problem  :
         self.assertEqual(p["presolved_cols"], 0)
         self.assertEqual(p["presolved_nnz"], 0)
 
+    def test_parse_scip_log_root_solved_dash_final_dual_bound(self) -> None:
+        # SCIP 10 prints `Final Dual Bound : -` when closing the problem at the root (nodes == 1).
+        log_root_solved = """
+SCIP Status        : problem is solved [optimal solution found]
+Solving Nodes      : 1
+Primal Bound       : +1.50780000000000e+04
+Dual Bound         : +1.50780000000000e+04
+Root Node          :
+  First LP value   : +5.67860708860759e+03
+  First LP Time    :       0.01
+  Final Dual Bound :          -
+"""
+        p1 = bench.parse_scip_log(log_root_solved)
+        self.assertAlmostEqual(p1["root_lp_bound"], 5678.60708860759)
+        self.assertAlmostEqual(p1["root_bound_after_cuts"], 15078.0)
+
+        # When SCIP branched (nodes > 1) and printed `-`, do not silently copy `root_lp_bound`.
+        log_branched_dash = """
+SCIP Status        : solving was interrupted [time limit reached]
+Solving Nodes      : 42
+Primal Bound       : +1.00000000000000e+02
+Dual Bound         : +9.00000000000000e+01
+Root Node          :
+  First LP value   : +5.00000000000000e+01
+  Final Dual Bound :          -
+"""
+        p2 = bench.parse_scip_log(log_branched_dash)
+        self.assertAlmostEqual(p2["root_lp_bound"], 50.0)
+        self.assertIsNone(p2["root_bound_after_cuts"])
+
 
 class TestResumeSupport(unittest.TestCase):
     def test_resume_skips_completed_and_appends_new_rows(self) -> None:

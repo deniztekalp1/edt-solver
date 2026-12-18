@@ -78,7 +78,7 @@ pub(super) fn run_serial_node_heuristics(
 fn run_node_heur_with_ctx<F>(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
-    comp: Component,
+    comp_src: (Component, &str),
     n: &NodeHeurInput<'_>,
     opts: (f64, u64, Option<f64>, u64),
     f: F,
@@ -86,6 +86,7 @@ fn run_node_heur_with_ctx<F>(
 where
     F: FnOnce(&HeurCtx<'_>, &mut DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
+    let (comp, src) = comp_src;
     let (cap_s, seed, best_min_obj, max_repair_iters) = opts;
     run_timed_heuristic(
         comp,
@@ -112,7 +113,7 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, env.budget, st.trace)
+                .try_accept(env.orig_problem, sol, n.node_id, src, env.budget, st.trace)
         },
     )
 }
@@ -129,6 +130,7 @@ where
     F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> Option<(f64, Vec<f64>)>,
 {
     let (use_node_bounds, max_nodes, cap_s, seed) = opts;
+    let src = format!("tree:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let improved = run_timed_heuristic(
         comp,
@@ -157,7 +159,7 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, env.budget, st.trace)
+                .try_accept(env.orig_problem, sol, n.node_id, &src, env.budget, st.trace)
         },
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
@@ -187,9 +189,14 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         if no_inc { 800 } else { 250 },
     );
     let (has_cont, before) = (st.has_continuous, st.metrics.lp_iters);
-    let imp = run_node_heur_with_ctx(env, st, Component::Rounding, n, opts, |ctx, s, iters| {
-        try_rounding_heuristic(ctx, s, has_cont, iters)
-    });
+    let imp = run_node_heur_with_ctx(
+        env,
+        st,
+        (Component::Rounding, "tree:rounding"),
+        n,
+        opts,
+        |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, iters),
+    );
     st.heur.round.lp_iters += st.metrics.lp_iters.saturating_sub(before);
     let delta = if st.inc.min_obj.is_none() {
         1_500
@@ -261,9 +268,14 @@ fn exec_missing_feas_strategy(
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 0, st.nodes_processed, idx, (17, 97));
             let opts = ((rem * 0.05).min(0.18), seed, None, 800);
-            let imp = run_node_heur_with_ctx(env, st, Component::Diving, n, opts, |ctx, s, it| {
-                try_diving_heuristic(ctx, s, mode, steps, it)
-            });
+            let imp = run_node_heur_with_ctx(
+                env,
+                st,
+                (Component::Diving, "tree:diving"),
+                n,
+                opts,
+                |ctx, s, it| try_diving_heuristic(ctx, s, mode, steps, it),
+            );
             (imp, &mut st.heur.dive.lp_iters, false)
         }
         MissingFeasKind::FeasPump => {
@@ -272,9 +284,14 @@ fn exec_missing_feas_strategy(
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 919, st.nodes_processed, idx, (19, 53));
             let opts = ((rem * 0.06).min(0.24), seed, None, 800);
-            let imp = run_node_heur_with_ctx(env, st, Component::Diving, n, opts, |ctx, s, it| {
-                try_feasibility_pump(ctx, s, 30, it)
-            });
+            let imp = run_node_heur_with_ctx(
+                env,
+                st,
+                (Component::Diving, "tree:feas_pump"),
+                n,
+                opts,
+                |ctx, s, it| try_feasibility_pump(ctx, s, 30, it),
+            );
             (imp, &mut st.heur.fp.lp_iters, false)
         }
         MissingFeasKind::Rens => {
@@ -292,8 +309,13 @@ fn exec_missing_feas_strategy(
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 733, st.nodes_processed, idx, (31, 67));
             let opts = ((rem * 0.04).min(IN_TREE_FJ_CAP_S), seed, None, 0);
-            let imp =
-                run_node_heur_with_ctx(env, st, Component::FeasJump, n, opts, |ctx, s, it| {
+            let imp = run_node_heur_with_ctx(
+                env,
+                st,
+                (Component::FeasJump, "tree:feas_jump"),
+                n,
+                opts,
+                |ctx, s, it| {
                     let input = FeasJumpInput {
                         orig_problem: ctx.orig_problem,
                         reduced: ctx.reduced,
@@ -310,7 +332,8 @@ fn exec_missing_feas_strategy(
                         },
                     };
                     try_feasibility_jump_with_bounds(&input, Some(s), it)
-                });
+                },
+            );
             (
                 imp,
                 &mut st.heur.fj.lp_iters,
@@ -367,8 +390,14 @@ fn run_post_incumbent_swap_polish(
             }
         },
         |sol| {
-            st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, env.budget, st.trace)
+            st.inc.try_accept(
+                env.orig_problem,
+                sol,
+                n.node_id,
+                "tree:polish_2opt",
+                env.budget,
+                st.trace,
+            )
         },
     );
     st.heur.swap_polish_lp_iters += st.metrics.lp_iters.saturating_sub(before);
@@ -511,9 +540,14 @@ fn run_serial_node_lns(
             250,
         );
         let before = st.metrics.lp_iters;
-        let imp = run_node_heur_with_ctx(env, st, Component::RinsDive, n, opts, |ctx, s, iters| {
-            try_rins_dive(ctx, s, &inc_sol2, iters)
-        });
+        let imp = run_node_heur_with_ctx(
+            env,
+            st,
+            (Component::RinsDive, "tree:rins_dive"),
+            n,
+            opts,
+            |ctx, s, iters| try_rins_dive(ctx, s, &inc_sol2, iters),
+        );
         st.heur.rins_dive.lp_iters += st.metrics.lp_iters.saturating_sub(before);
         st.heur.rins_dive.next_lp_iters = st.metrics.lp_iters.saturating_add(5_000);
         if imp {

@@ -383,7 +383,13 @@ fn merge_optimal_step(
     };
     if let Some(orig_vals) = extra_incumbent {
         let nid = get_nid(st);
-        st.try_accept_incumbent(env.orig_problem, orig_vals, nid, env.budget);
+        st.try_accept_incumbent(
+            env.orig_problem,
+            orig_vals,
+            nid,
+            "tree:leaf_repair",
+            env.budget,
+        );
     }
     match outcome {
         OptimalStepOutcome::LeafUnresolved(min_dual)
@@ -394,7 +400,13 @@ fn merge_optimal_step(
         }
         OptimalStepOutcome::IntegralLeaf(orig_sol) => {
             let nid = get_nid(st);
-            st.try_accept_incumbent(env.orig_problem, orig_sol, nid, env.budget);
+            st.try_accept_incumbent(
+                env.orig_problem,
+                orig_sol,
+                nid,
+                "tree:lp_integral",
+                env.budget,
+            );
             st.metrics.telemetry.search.nodes_integral += 1;
             false
         }
@@ -602,8 +614,14 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
                 try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
             },
             |sol| {
-                st.inc
-                    .try_accept(env.orig_problem, sol, top_id, env.budget, st.trace)
+                st.inc.try_accept(
+                    env.orig_problem,
+                    sol,
+                    top_id,
+                    "tree:rins_submip",
+                    env.budget,
+                    st.trace,
+                )
             },
         );
         st.fathom_unresolved_nodes();

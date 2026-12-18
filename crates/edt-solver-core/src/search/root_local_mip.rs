@@ -36,8 +36,13 @@ fn dispatch_local_mip(
             try_local_mip(&input, lp_solver, iters)
         },
         |sol| {
+            let src = if init_x.is_none() {
+                "root_pre_lp:local_mip"
+            } else {
+                "root:local_mip"
+            };
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), env.budget, st.trace)
+                .try_accept(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
         },
     );
 }

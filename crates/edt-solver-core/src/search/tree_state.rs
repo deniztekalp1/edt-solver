@@ -325,11 +325,12 @@ impl TreeState<'_, '_> {
         orig_problem: &MipProblem,
         orig_vals: Vec<f64>,
         node_id: NodeId,
+        source: &str,
         budget: Budget,
     ) -> bool {
-        let accepted = self
-            .inc
-            .try_accept(orig_problem, orig_vals, node_id, budget, self.trace);
+        let accepted =
+            self.inc
+                .try_accept(orig_problem, orig_vals, node_id, source, budget, self.trace);
         if accepted {
             self.fathom_unresolved_nodes();
         }
