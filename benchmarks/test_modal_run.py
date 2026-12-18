@@ -16,8 +16,10 @@ BENCH_DIR = ROOT / "benchmarks"
 if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
+import ablate  # noqa: E402
 import analyze_profile  # noqa: E402
 import bench  # noqa: E402
+import gate  # noqa: E402
 import modal_run  # noqa: E402
 
 
@@ -43,6 +45,10 @@ class TestModalRunHelpers(unittest.TestCase):
         self.assertEqual(len(t2), 240)
         dev24 = modal_run.resolve_instance_filenames(tier=2, panel="dev24")
         self.assertEqual(len(dev24), 24)
+        stage3_36 = modal_run.resolve_instance_filenames(tier=2, panel="stage3_36")
+        self.assertEqual(len(stage3_36), 36)
+        self.assertEqual(len(set(stage3_36)), 36)
+        self.assertTrue(set(stage3_36).issubset(set(t2)))
 
     def test_source_hash_and_tarball_deterministic(self) -> None:
         h1 = modal_run.compute_source_hash()
@@ -327,6 +333,65 @@ class TestModalRunHelpers(unittest.TestCase):
             ),
             "weak_root_dual_bound",
         )
+
+    def test_deletion_guard_blocks_sole_proof_loss_and_passes_safe_removal(self) -> None:
+        base_rows = [
+            {"instance": "neos859080", "status": "INFEASIBLE", "failed": False},
+            {"instance": "air05", "status": "OPTIMAL", "failed": False},
+            {"instance": "hard1", "status": "TIME_LIMIT", "failed": False},
+        ]
+        lost_rows = [
+            {"instance": "neos859080", "status": "TIME_LIMIT", "failed": False},
+            {"instance": "air05", "status": "OPTIMAL", "failed": False},
+            {"instance": "hard1", "status": "OPTIMAL", "failed": False},
+        ]
+        rep_block = ablate.evaluate_deletion_guard(base_rows, lost_rows)
+        self.assertTrue(rep_block["blocked"])
+        self.assertEqual(rep_block["solved_to_unsolved"], ["neos859080"])
+        self.assertEqual(rep_block["unsolved_to_solved"], ["hard1"])
+
+        safe_rows = [
+            {"instance": "neos859080", "status": "INFEASIBLE", "failed": False},
+            {"instance": "air05", "status": "OPTIMAL", "failed": False},
+            {"instance": "hard1", "status": "TIME_LIMIT", "failed": False},
+        ]
+        rep_pass = ablate.evaluate_deletion_guard(base_rows, safe_rows)
+        self.assertFalse(rep_pass["blocked"])
+        self.assertEqual(rep_pass["solved_to_unsolved"], [])
+
+    def test_stage3_ab_evaluator_reports_metrics_transitions_and_root_gap_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base_dir = Path(td)
+            solu_file = base_dir / "test.solu"
+            solu_file.write_text("=opt= m_easy 100.0\n=opt= m_hard 100.0\n=opt= m_gain 50.0\n", encoding="utf-8")
+            csv_file = base_dir / "ab.csv"
+            csv_file.write_text(
+                "\n".join(
+                    [
+                        "instance,solver,status,gap_pct,wall_time_s,primal_dual_integral,check_ok,solchecker_ok,solu_ok,errors,root_lp_bound,root_bound_after_cuts",
+                        "m_easy,base,OPTIMAL,0.0,2.0,0.5,True,True,True,,80.0,90.0",
+                        "m_easy,cand,TIME_LIMIT,5.0,60.0,3.0,True,True,True,,80.0,95.0",
+                        "m_hard,base,TIME_LIMIT,20.0,60.0,10.0,True,True,True,,60.0,60.0",
+                        "m_hard,cand,TIME_LIMIT,10.0,60.0,6.0,True,True,True,,60.0,80.0",
+                        "m_gain,base,TIME_LIMIT,8.0,60.0,5.0,True,True,True,,30.0,30.0",
+                        "m_gain,cand,OPTIMAL,0.0,15.0,1.0,True,True,True,,30.0,50.0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = gate.evaluate_stage3_ab(csv_file, time_limit=60.0, solu_path=solu_file)
+            self.assertEqual(rep["n"], 3)
+            self.assertEqual(rep["base"]["solved"], 1)
+            self.assertEqual(rep["cand"]["solved"], 1)
+            self.assertEqual(rep["solved_to_unsolved"], ["m_easy"])
+            self.assertEqual(rep["unsolved_to_solved"], ["m_gain"])
+            self.assertEqual(rep["common_unsolved_with_gap"], 1)
+            self.assertAlmostEqual(rep["base"]["mean_common_unsolved_gap_pct"], 20.0)
+            self.assertAlmostEqual(rep["cand"]["mean_common_unsolved_gap_pct"], 10.0)
+            self.assertEqual(rep["base"]["root_gap_closed_zeros"], 2)
+            self.assertEqual(rep["cand"]["root_gap_closed_zeros"], 0)
+            self.assertAlmostEqual(rep["cand"]["root_gap_closed_median"], 0.75)
 
 
 if __name__ == "__main__":
