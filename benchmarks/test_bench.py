@@ -1662,13 +1662,14 @@ class TestGateFunnelAndStratification(unittest.TestCase):
             self.assertAlmostEqual(summ["noise_floor"]["solved"]["std"], 0.0)
             self.assertGreater(summ["noise_floor"]["mean_pdi"]["std"], 0.0)
 
-    def test_ablate_32_components_and_fast_gate_delegation(self) -> None:
-        self.assertEqual(len(ablate.ALL_PRESOLVE), 11)
+    def test_ablate_33_components_and_fast_gate_delegation(self) -> None:
+        self.assertEqual(len(ablate.ALL_PRESOLVE), 12)
         self.assertEqual(len(ablate.ALL_CUTS), 8)
         self.assertEqual(len(ablate.ALL_HEURISTICS), 9)
         self.assertEqual(len(ablate.ALL_OTHER), 4)
-        self.assertEqual(len(ablate.ALL_COMPONENTS), 32)
-        self.assertEqual(len(set(ablate.ALL_COMPONENTS)), 32)
+        self.assertEqual(len(ablate.ALL_COMPONENTS), 33)
+        self.assertEqual(len(set(ablate.ALL_COMPONENTS)), 33)
+        self.assertIn("integer_div", ablate.ALL_PRESOLVE)
         self.assertIn("barrier", ablate.ALL_OTHER)
         self.assertIn("mcf_cuts", ablate.ALL_CUTS)
 

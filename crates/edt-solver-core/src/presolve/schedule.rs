@@ -1,6 +1,8 @@
 //! Presolve round state, deferred `active_nnz` tracking, and lossless cooldown gates.
 
-use crate::budget::Timer;
+use crate::budget::{Budget, Timer};
+use crate::presolve::integer_div::run_integer_div_presolve;
+use crate::presolve::probing::run_binary_probing;
 use crate::presolve::state::{PassResult, PresolveState};
 
 pub(super) type StateSig = (usize, usize, usize, usize);
@@ -98,6 +100,8 @@ pub(super) struct RoundTrack {
     pub(super) nnz: NnzTrack,
     pub(super) scale: usize,
     pub(super) gf2_done: bool,
+    pub(super) int_div_subsys_runs: u8,
+    pub(super) last_int_div_subsys_sig: Option<(usize, usize, usize)>,
     pub(super) sparsify_runs: u8,
     pub(super) last_sparsify_sig: Option<(usize, usize)>,
     pub(super) probing_rounds: u8,
@@ -119,6 +123,7 @@ pub(super) struct RoundTrack {
     pub(super) gate_dbl_ineq: PassGate,
     pub(super) gate_imp_free: PassGate,
     pub(super) gate_impl_gcd: PassGate,
+    pub(super) gate_int_div: PassGate,
     pub(super) gate_single_lock: PassGate,
     pub(super) gate_row_enum: PassGate,
 }
@@ -129,6 +134,8 @@ impl RoundTrack {
             nnz: NnzTrack::new(st),
             scale,
             gf2_done: false,
+            int_div_subsys_runs: 0,
+            last_int_div_subsys_sig: None,
             sparsify_runs: 0,
             last_sparsify_sig: None,
             probing_rounds: 0,
@@ -150,6 +157,7 @@ impl RoundTrack {
             gate_dbl_ineq: PassGate::default(),
             gate_imp_free: PassGate::default(),
             gate_impl_gcd: PassGate::default(),
+            gate_int_div: PassGate::default(),
             gate_single_lock: PassGate::default(),
             gate_row_enum: PassGate::default(),
         }
@@ -167,6 +175,7 @@ impl RoundTrack {
             || self.gate_dbl_ineq.is_pending(p)
             || self.gate_imp_free.is_pending(p)
             || self.gate_impl_gcd.is_pending(p)
+            || self.gate_int_div.is_pending(p)
             || self.gate_single_lock.is_pending(p)
             || self.gate_row_enum.is_pending(p)
             || self.last_pcols_sig.is_some_and(|s| s != col_struct_sig(st))
@@ -303,7 +312,13 @@ where
         let bounds_changed = st.stats.bounds_tightened != b0;
         let row_edit = matches!(
             name,
-            "sparsify" | "gf2" | "implications" | "row_enum" | "cliques" | "probing"
+            "sparsify"
+                | "gf2"
+                | "integer_div"
+                | "implications"
+                | "row_enum"
+                | "cliques"
+                | "probing"
         );
         if defer {
             if struct_changed || bounds_changed {
@@ -399,4 +414,52 @@ pub(super) fn gated_bool(
     let c = timed_bool(st, name, nnz, f);
     gate.record(progress_sig(st), c);
     c
+}
+
+pub(super) fn run_integer_div_deep_pass(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    track: &mut RoundTrack,
+    sf: (usize, bool),
+) -> PassResult {
+    let cur_sub_sig = dom_sig(st);
+    let run_subsys =
+        track.int_div_subsys_runs < 6 && track.last_int_div_subsys_sig != Some(cur_sub_sig);
+    let mut did_run_subsys = false;
+    let r = gated_pass(
+        st,
+        "integer_div",
+        &mut track.gate_int_div,
+        &mut track.nnz,
+        sf,
+        |s| {
+            did_run_subsys = run_subsys;
+            run_integer_div_presolve(s, budget, run_subsys)
+        },
+    );
+    if did_run_subsys {
+        track.int_div_subsys_runs += 1;
+        track.last_int_div_subsys_sig = Some(dom_sig(st));
+    }
+    r
+}
+
+pub(super) fn run_probing_deep_pass(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    track: &mut RoundTrack,
+) -> PassResult {
+    track.probing_rounds += 1;
+    let r = timed_pass(st, "probing", &mut track.nnz, |s| {
+        run_binary_probing(s, budget, &mut track.probe_cursor)
+    });
+    if r == PassResult::Unchanged {
+        track.probing_empty_rounds += 1;
+        if track.probing_empty_rounds >= 3 {
+            track.probing_exhausted = true;
+        }
+    } else {
+        track.probing_empty_rounds = 0;
+    }
+    r
 }
