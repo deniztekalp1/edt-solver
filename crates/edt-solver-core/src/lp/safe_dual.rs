@@ -1,5 +1,14 @@
 //! Exact outward-rounded Neumaier-Shcherbina safe dual bounding on unscaled LP data.
 
+use crate::lp::ScaledLpModel;
+
+/// Mutually consistent certified dual bound, row duals, and reduced costs from one dual vector.
+pub(crate) struct SafeDualCertificate {
+    pub(crate) bound: f64,
+    pub(crate) row_duals: Vec<f64>,
+    pub(crate) reduced_costs: Vec<f64>,
+}
+
 /// Inputs for exact Neumaier-Shcherbina safe dual bounding on an unscaled LP matrix.
 pub(crate) struct SafeDualInput<'a> {
     pub(crate) min_obj_offset: f64,
@@ -11,6 +20,27 @@ pub(crate) struct SafeDualInput<'a> {
     pub(crate) col_starts: &'a [usize],
     pub(crate) col_rows: &'a [usize],
     pub(crate) col_vals: &'a [f64],
+}
+
+impl<'a> SafeDualInput<'a> {
+    pub(crate) fn from_model(
+        model: &'a ScaledLpModel,
+        col_lb: &'a [f64],
+        col_ub: &'a [f64],
+        obj_override: Option<&'a [f64]>,
+    ) -> Self {
+        Self {
+            min_obj_offset: model.min_obj_offset(),
+            obj: obj_override.unwrap_or_else(|| model.orig_obj()),
+            col_lb,
+            col_ub,
+            row_lhs: model.orig_row_lhs(),
+            row_rhs: model.orig_row_rhs(),
+            col_starts: model.col_starts(),
+            col_rows: model.col_rows(),
+            col_vals: model.orig_col_vals(),
+        }
+    }
 }
 
 #[inline]
@@ -264,7 +294,7 @@ fn try_radial_safe_dual(
     input: &SafeDualInput<'_>,
     base_duals: &[f64],
     base_rc: &[f64],
-) -> Option<f64> {
+) -> Option<SafeDualCertificate> {
     const MAX_ALPHA: f64 = 1e-3;
     let mut req = 0.0_f64;
     let mut max_alpha = MAX_ALPHA;
@@ -316,8 +346,14 @@ fn try_radial_safe_dual(
             shifted_duals[i] =
                 clamp_row_dual(scale * base_duals[i], input.row_lhs[i], input.row_rhs[i]);
         }
-        if let (_, Some(b)) = compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true) {
-            return Some(b);
+        if let (shifted_rc, Some(bound)) =
+            compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true)
+        {
+            return Some(SafeDualCertificate {
+                bound,
+                row_duals: shifted_duals,
+                reduced_costs: shifted_rc,
+            });
         }
     }
     None
@@ -330,7 +366,7 @@ pub(crate) fn try_recover_safe_dual(
     basic_vars: &[usize],
     scales: (&[f64], &[f64]),
     mut btran_dense: impl FnMut(&mut [f64]),
-) -> Option<f64> {
+) -> Option<SafeDualCertificate> {
     let m = base_duals.len();
     let n = input.obj.len();
     let (col_scale, row_scale) = scales;
@@ -385,8 +421,14 @@ pub(crate) fn try_recover_safe_dual(
                     input.row_rhs[i],
                 );
             }
-            if let (_, Some(b)) = compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true) {
-                return Some(b);
+            if let (shifted_rc, Some(bound)) =
+                compute_unscaled_rc_and_safe_dual(input, &shifted_duals, true)
+            {
+                return Some(SafeDualCertificate {
+                    bound,
+                    row_duals: shifted_duals,
+                    reduced_costs: shifted_rc,
+                });
             }
         }
     }
@@ -500,11 +542,29 @@ mod tests {
         );
         assert!(!btran_called);
         assert!(recovered.is_some());
-        if let Some(bound) = recovered {
+        if let Some(cert) = recovered {
             assert!(
-                bound <= 2.0 && bound > 1.999,
-                "expected certified bound near 2.0 and <= 2.0, got {bound}"
+                cert.bound <= 2.0 && cert.bound > 1.999,
+                "expected certified bound near 2.0 and <= 2.0, got {}",
+                cert.bound
             );
+            assert_ne!(cert.row_duals, base_duals);
+            assert!(
+                cert.reduced_costs[1] >= 0.0,
+                "recovered reduced cost for unbounded col must be non-negative, got {}",
+                cert.reduced_costs[1]
+            );
+            let recomputed = compute_safe_dual_bound(
+                input.min_obj_offset,
+                (input.col_lb, input.col_ub),
+                (input.row_lhs, input.row_rhs),
+                &cert.row_duals,
+                &cert.reduced_costs,
+            );
+            assert!(recomputed.is_some());
+            if let Some(rb) = recomputed {
+                assert!((rb - cert.bound).abs() <= 1e-10);
+            }
         }
     }
 
@@ -539,11 +599,24 @@ mod tests {
             },
         );
         assert!(recovered.is_some());
-        if let Some(bound) = recovered {
+        if let Some(cert) = recovered {
             assert!(
-                bound <= 2.0 && bound > 1.999,
-                "expected certified bound near 2.0 and <= 2.0, got {bound}"
+                cert.bound <= 2.0 && cert.bound > 1.999,
+                "expected certified bound near 2.0 and <= 2.0, got {}",
+                cert.bound
             );
+            for j in 0..input.obj.len() {
+                let (s, e) = (input.col_starts[j], input.col_starts[j + 1]);
+                let dot: f64 = (s..e)
+                    .map(|p| input.col_vals[p] * cert.row_duals[input.col_rows[p]])
+                    .sum();
+                let expected_rc = input.obj[j] - dot;
+                assert!(
+                    (cert.reduced_costs[j] - expected_rc).abs() <= 1e-12,
+                    "col {j}: cert rc {} != c - A^T y' ({expected_rc})",
+                    cert.reduced_costs[j]
+                );
+            }
         }
     }
 

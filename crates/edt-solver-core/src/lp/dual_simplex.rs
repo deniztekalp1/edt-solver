@@ -2131,7 +2131,6 @@ impl DualSimplexSolver {
         obj_override: Option<&[f64]>,
         want_safe_bound: bool,
     ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
-        let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
         let row_scale = self.model.row_scale();
         let orig_row_lhs = self.model.orig_row_lhs();
         let orig_row_rhs = self.model.orig_row_rhs();
@@ -2144,17 +2143,12 @@ impl DualSimplexSolver {
                 )
             })
             .collect();
-        let safe_in = SafeDualInput {
-            min_obj_offset: self.model.min_obj_offset(),
-            obj: active_obj,
-            col_lb: &self.cur_col_lb,
-            col_ub: &self.cur_col_ub,
-            row_lhs: orig_row_lhs,
-            row_rhs: orig_row_rhs,
-            col_starts: self.model.col_starts(),
-            col_rows: self.model.col_rows(),
-            col_vals: self.model.orig_col_vals(),
-        };
+        let safe_in = SafeDualInput::from_model(
+            &self.model,
+            &self.cur_col_lb,
+            &self.cur_col_ub,
+            obj_override,
+        );
         let (rc, safe) = compute_unscaled_rc_and_safe_dual(&safe_in, &row_duals, want_safe_bound);
         (row_duals, rc, safe)
     }
@@ -2176,24 +2170,23 @@ impl DualSimplexSolver {
             (row_duals, rc, safe) = self.eval_unscaled_safe_dual(obj_override, true);
         }
         if want_safe_bound && safe.is_none() {
-            let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
-            let safe_in = SafeDualInput {
-                min_obj_offset: self.model.min_obj_offset(),
-                obj: active_obj,
-                col_lb: &self.cur_col_lb,
-                col_ub: &self.cur_col_ub,
-                row_lhs: self.model.orig_row_lhs(),
-                row_rhs: self.model.orig_row_rhs(),
-                col_starts: self.model.col_starts(),
-                col_rows: self.model.col_rows(),
-                col_vals: self.model.orig_col_vals(),
-            };
+            let safe_in = SafeDualInput::from_model(
+                &self.model,
+                &self.cur_col_lb,
+                &self.cur_col_ub,
+                obj_override,
+            );
             let scales = (self.model.col_scale(), self.model.row_scale());
             let factor = &mut self.factor;
-            safe =
+            if let Some(cert) =
                 try_recover_safe_dual(&safe_in, &row_duals, &rc, &self.basic_vars, scales, |dy| {
                     factor.btran_dense(dy);
-                });
+                })
+            {
+                row_duals = cert.row_duals;
+                rc = cert.reduced_costs;
+                safe = Some(cert.bound);
+            }
         }
         if let Some(mark) = sd_mark {
             let (dt, dw) = mark.elapsed();
