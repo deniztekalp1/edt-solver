@@ -178,6 +178,7 @@ impl SparseLists {
 
 /// Packs permuted strictly-upper `U` rows and columns contiguously into two flat arenas,
 /// preserving exact insertion order and returning total off-diagonal nonzeros `u_nnz`.
+#[cfg(test)]
 pub(crate) fn build_u_pair(
     u_rows: &mut SparseLists,
     u_cols: &mut SparseLists,
@@ -200,6 +201,47 @@ pub(crate) fn build_u_pair(
     for (r_id, row) in u_raw_rows.iter().enumerate() {
         for &(orig_c, val) in row {
             let c_id = col_inv[orig_c];
+            u_rows.push(r_id, (c_id, val));
+            u_cols.push(c_id, (r_id, val));
+        }
+    }
+    u_nnz
+}
+
+/// Packs permuted `U` rows and columns directly from flat CSR arrays using reusable count
+/// scratch buffers, returning total off-diagonal nonzeros `u_nnz`.
+pub(crate) fn build_u_pair_flat(
+    u_rows: &mut SparseLists,
+    u_cols: &mut SparseLists,
+    u_raw: (&[usize], &[usize], &[f64]),
+    col_inv: &[usize],
+    scratch: (&mut Vec<usize>, &mut Vec<usize>),
+) -> usize {
+    let (u_raw_starts, u_raw_cols, u_raw_vals) = u_raw;
+    let (row_counts, col_counts) = scratch;
+    let dim = u_raw_starts.len().saturating_sub(1);
+    row_counts.clear();
+    row_counts.resize(dim, 0);
+    col_counts.clear();
+    col_counts.resize(dim, 0);
+    let mut u_nnz = 0usize;
+    for r_id in 0..dim {
+        let s = u_raw_starts[r_id];
+        let e = u_raw_starts[r_id + 1];
+        row_counts[r_id] = e - s;
+        u_nnz += e - s;
+        for &orig_c in &u_raw_cols[s..e] {
+            col_counts[col_inv[orig_c]] += 1;
+        }
+    }
+    u_rows.reset_with_counts(row_counts);
+    u_cols.reset_with_counts(col_counts);
+    for r_id in 0..dim {
+        let s = u_raw_starts[r_id];
+        let e = u_raw_starts[r_id + 1];
+        for pos in s..e {
+            let c_id = col_inv[u_raw_cols[pos]];
+            let val = u_raw_vals[pos];
             u_rows.push(r_id, (c_id, val));
             u_cols.push(c_id, (r_id, val));
         }
