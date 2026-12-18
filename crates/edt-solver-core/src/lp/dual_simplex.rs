@@ -1086,7 +1086,12 @@ impl DualSimplexSolver {
             // Incremental objective tracking and one-time Koberstein anti-cycling perturbation.
             let step_obj = (lambda * primal_diff).abs();
             cur_obj += step_obj;
-            if step_obj <= 1e-12 * (1.0 + cur_obj.abs()) {
+            let is_stalled = if perturbed {
+                step_obj <= 1e-15 * (1.0 + pert_base_mag)
+            } else {
+                step_obj <= 1e-12 * (1.0 + cur_obj.abs())
+            };
+            if is_stalled {
                 self.solve_telemetry.degenerate_pivots += 1;
                 stall_iters += 1;
                 if allow_perturb && !perturbed && stall_iters >= STALL_PERTURB_THRESHOLD {
@@ -1095,6 +1100,11 @@ impl DualSimplexSolver {
                     perturbed = true;
                     stall_iters = 0;
                     cur_obj = self.current_min_obj();
+                } else if perturbed && stall_iters >= (m as u64).saturating_mul(10).max(20_000) {
+                    if let Some(orig_c) = saved_cost {
+                        self.cost = orig_c;
+                    }
+                    return PhaseResult::NumericalError;
                 }
             } else {
                 stall_iters = 0;

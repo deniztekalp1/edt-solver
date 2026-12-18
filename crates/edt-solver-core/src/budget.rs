@@ -299,6 +299,14 @@ impl Budget {
     }
 
     #[must_use]
+    pub const fn global_remaining_lp_iters(&self, used_iters: u64) -> u64 {
+        match self.lp_iter_limit {
+            Some(lim) => lim.saturating_sub(used_iters),
+            None => u64::MAX,
+        }
+    }
+
+    #[must_use]
     pub const fn node_limit(&self) -> Option<u64> {
         self.node_limit
     }
@@ -361,6 +369,11 @@ mod tests {
         assert!(!b.lp_iters_exceeded(499));
         assert!(b.lp_iters_exceeded(500));
         assert_eq!(b.remaining_lp_iters(480, 100), 20);
+        assert_eq!(b.global_remaining_lp_iters(480), 20);
+        assert_eq!(b.global_remaining_lp_iters(600), 0);
+
+        let unlimited = Budget::wall_clock(60.0);
+        assert_eq!(unlimited.global_remaining_lp_iters(1_000_000), u64::MAX);
     }
 
     #[test]

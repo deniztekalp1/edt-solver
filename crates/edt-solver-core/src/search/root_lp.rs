@@ -71,7 +71,7 @@ fn root_lp_config(
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> LpConfig {
     LpConfig {
-        max_iters: budget.remaining_lp_iters(used_iters, 200_000) as u64,
+        max_iters: budget.global_remaining_lp_iters(used_iters),
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         cancel_flag,
@@ -124,7 +124,7 @@ fn run_cancellable_dual(
             && !cancel.load(Ordering::Relaxed)
             && !budget.is_time_exceeded()
         {
-            let retry_iters = budget.remaining_lp_iters(used_iters + total_iters, 200_000) as u64;
+            let retry_iters = budget.global_remaining_lp_iters(used_iters + total_iters);
             if retry_iters > 0 {
                 let rmark = ProfileMark::start();
                 let (mut unscaled, retry_sol) = solve_unscaled_fallback(
