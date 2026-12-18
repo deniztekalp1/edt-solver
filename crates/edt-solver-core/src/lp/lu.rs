@@ -8,7 +8,7 @@
 //! on hyper-sparse right-hand sides with zero per-pivot heap allocations.
 
 use super::lu_adaptive::AdaptiveState;
-use super::lu_arena::{SparseLists, build_u_pair};
+use super::lu_arena::{SparseLists, build_u_pair_flat};
 
 const PIVOT_ZERO_TOL: f64 = 1e-12;
 pub(super) const DROP_TOL: f64 = 1e-15;
@@ -80,6 +80,7 @@ pub struct BasisFactor {
     order: Vec<usize>,
     seeds_buf: Vec<(usize, f64)>,
     ft_r_buf: Vec<(usize, f64)>,
+    fac_ws: workspace::FactorWorkspace,
     pub(super) adaptive: AdaptiveState,
 }
 
@@ -113,6 +114,7 @@ impl SparseVec {
 }
 
 mod snapshot;
+mod workspace;
 pub(in crate::lp) use snapshot::FactorSnapshot;
 
 impl BasisFactor {
@@ -153,6 +155,7 @@ impl BasisFactor {
             order: Vec::new(),
             seeds_buf: Vec::new(),
             ft_r_buf: Vec::new(),
+            fac_ws: workspace::FactorWorkspace::default(),
             adaptive: AdaptiveState::new(dim),
         }
     }
@@ -240,129 +243,118 @@ impl BasisFactor {
             };
         }
 
-        // Build dynamic active row and column adjacency lists.
-        let mut active_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); dim];
-        let mut active_cols: Vec<Vec<usize>> = vec![Vec::new(); dim];
-        let mut col_buf: Vec<(usize, f64)> = Vec::new();
+        let ws = &mut self.fac_ws;
+        ws.prepare(dim);
 
-        for (c, col_vec) in active_cols.iter_mut().enumerate().take(dim) {
-            col_buf.clear();
-            fill_col(c, &mut col_buf);
-            for &(r, v) in &col_buf {
+        for c in 0..dim {
+            ws.col_buf.clear();
+            fill_col(c, &mut ws.col_buf);
+            let col_vec = &mut ws.active_cols[c];
+            for &(r, v) in &ws.col_buf {
                 if v.abs() > DROP_TOL {
-                    active_rows[r].push((c, v));
+                    ws.active_rows[r].push((c, v));
                     col_vec.push(r);
                 }
             }
+            ws.col_deg[c] = col_vec.len();
         }
 
-        let mut row_eliminated = vec![false; dim];
-        let mut col_eliminated = vec![false; dim];
-
-        // Degree buckets for O(1) lowest-degree lookup (entries are lazily validated).
-        // `row_buckets` grows only to the actual maximum row degree (not `dim + 1`),
-        // and `col_deg` tracks exact active column degrees in O(1) without linear scans of `active_cols`.
-        let mut row_buckets: Vec<Vec<usize>> = vec![Vec::new(); 2];
-        let mut col_deg: Vec<usize> = active_cols.iter().map(Vec::len).collect();
-        let mut col_singletons: Vec<usize> = Vec::new();
-        for (r, row) in active_rows.iter().enumerate().take(dim) {
-            push_row_bucket(&mut row_buckets, row.len(), r);
+        for r in 0..dim {
+            push_row_bucket(&mut ws.row_buckets, ws.active_rows[r].len(), r);
         }
-        for (c, &deg) in col_deg.iter().enumerate().take(dim) {
-            if deg == 1 {
-                col_singletons.push(c);
+        for c in 0..dim {
+            if ws.col_deg[c] == 1 {
+                ws.col_singletons.push(c);
             }
         }
         let mut min_row_deg = 1usize;
 
-        let mut row_perm = Vec::with_capacity(dim);
-        let mut col_perm = Vec::with_capacity(dim);
-        let mut u_diag = Vec::with_capacity(dim);
-
-        // Temporarily store L columns in original row indices and U rows in original col indices.
-        let mut l_raw_cols: Vec<Vec<(usize, f64)>> = Vec::with_capacity(dim);
-        let mut u_raw_rows: Vec<Vec<(usize, f64)>> = Vec::with_capacity(dim);
+        self.row_perm.clear();
+        self.row_perm.reserve(dim);
+        self.col_perm.clear();
+        self.col_perm.reserve(dim);
+        self.u_diag.clear();
+        self.u_diag.reserve(dim);
 
         let mut singular_cols = Vec::new();
         let mut singular_rows = Vec::new();
 
-        // Dense workspace for row elimination (reused every step).
-        let mut elim_vals = vec![0.0_f64; dim];
-        let mut elim_mark = vec![0u32; dim];
-        let mut elim_stamp = 1u32;
-        let mut touched_cols: Vec<usize> = Vec::new();
-
         for _step in 0..dim {
             let pivot_choice = select_pivot(
                 dim,
-                &active_rows,
-                &active_cols,
-                &col_deg,
-                &row_eliminated,
-                &col_eliminated,
-                &mut row_buckets,
-                &mut col_singletons,
+                &ws.active_rows,
+                &ws.active_cols,
+                &ws.col_deg,
+                &ws.row_eliminated,
+                &ws.col_eliminated,
+                &mut ws.row_buckets,
+                &mut ws.col_singletons,
+                &mut ws.kept_buf,
                 &mut min_row_deg,
             );
 
             let Some((piv_r, piv_c, piv_val)) = pivot_choice else {
-                // Remaining active rows/columns are numerically singular.
-                for (r, &elim) in row_eliminated.iter().enumerate().take(dim) {
+                for (r, &elim) in ws.row_eliminated.iter().enumerate().take(dim) {
                     if !elim {
                         singular_rows.push(r);
                     }
                 }
-                for (c, &elim) in col_eliminated.iter().enumerate().take(dim) {
+                for (c, &elim) in ws.col_eliminated.iter().enumerate().take(dim) {
                     if !elim {
                         singular_cols.push(c);
                     }
                 }
                 for (&r, &c) in singular_rows.iter().zip(singular_cols.iter()) {
-                    row_eliminated[r] = true;
-                    col_eliminated[c] = true;
-                    row_perm.push(r);
-                    col_perm.push(c);
-                    u_diag.push(1.0);
-                    l_raw_cols.push(Vec::new());
-                    u_raw_rows.push(Vec::new());
+                    ws.row_eliminated[r] = true;
+                    ws.col_eliminated[c] = true;
+                    self.row_perm.push(r);
+                    self.col_perm.push(c);
+                    self.u_diag.push(1.0);
+                    ws.l_raw_starts.push(ws.l_raw_rows.len());
+                    ws.u_raw_starts.push(ws.u_raw_cols.len());
                 }
                 break;
             };
 
-            row_eliminated[piv_r] = true;
-            col_eliminated[piv_c] = true;
-            row_perm.push(piv_r);
-            col_perm.push(piv_c);
-            u_diag.push(piv_val);
+            ws.row_eliminated[piv_r] = true;
+            ws.col_eliminated[piv_c] = true;
+            self.row_perm.push(piv_r);
+            self.col_perm.push(piv_c);
+            self.u_diag.push(piv_val);
 
-            // Extract pivot row entries (excluding piv_c) into U.
-            let piv_row_entries = std::mem::take(&mut active_rows[piv_r]);
-            let mut u_row = Vec::with_capacity(piv_row_entries.len().saturating_sub(1));
-            for (c, v) in piv_row_entries {
-                if c != piv_c && !col_eliminated[c] {
-                    u_row.push((c, v));
+            // Extract pivot row entries (excluding piv_c) directly into flat U arena.
+            let u_start = ws.u_raw_cols.len();
+            for &(c, v) in &ws.active_rows[piv_r] {
+                if c != piv_c && !ws.col_eliminated[c] {
+                    ws.u_raw_cols.push(c);
+                    ws.u_raw_vals.push(v);
                 }
             }
+            ws.active_rows[piv_r].clear();
+            let u_end = ws.u_raw_cols.len();
+            ws.u_raw_starts.push(u_end);
 
-            // Collect active rows containing piv_c (excluding piv_r).
-            let piv_col_rows = std::mem::take(&mut active_cols[piv_c]);
-            let mut l_col = Vec::new();
+            // Copy active rows containing piv_c into reusable buffer (retains active_cols capacity).
+            ws.piv_col_buf.clear();
+            ws.piv_col_buf.extend_from_slice(&ws.active_cols[piv_c]);
+            ws.active_cols[piv_c].clear();
 
-            if u_row.is_empty() {
-                // Row singleton: no fill-in! Just record L multipliers and remove piv_c from those rows.
-                for r in piv_col_rows {
-                    if r == piv_r || row_eliminated[r] {
+            if u_start == u_end {
+                // Row singleton: no fill-in!
+                for &r in &ws.piv_col_buf {
+                    if r == piv_r || ws.row_eliminated[r] {
                         continue;
                     }
-                    if let Some(pos) = active_rows[r].iter().position(|&(c, _)| c == piv_c) {
-                        let a_rc = active_rows[r][pos].1;
-                        active_rows[r].swap_remove(pos);
+                    if let Some(pos) = ws.active_rows[r].iter().position(|&(c, _)| c == piv_c) {
+                        let a_rc = ws.active_rows[r][pos].1;
+                        ws.active_rows[r].swap_remove(pos);
                         let mult = a_rc / piv_val;
                         if mult.abs() > DROP_TOL {
-                            l_col.push((r, mult));
+                            ws.l_raw_rows.push(r);
+                            ws.l_raw_vals.push(mult);
                         }
-                        let new_deg = active_rows[r].len();
-                        push_row_bucket(&mut row_buckets, new_deg, r);
+                        let new_deg = ws.active_rows[r].len();
+                        push_row_bucket(&mut ws.row_buckets, new_deg, r);
                         if new_deg > 0 && new_deg < min_row_deg {
                             min_row_deg = new_deg;
                         }
@@ -370,130 +362,127 @@ impl BasisFactor {
                 }
             } else {
                 // Decrement active column degrees for columns in u_row in O(1).
-                for &(c, _) in &u_row {
-                    col_deg[c] = col_deg[c].saturating_sub(1);
-                    if col_deg[c] == 1 {
-                        col_singletons.push(c);
+                for &c in &ws.u_raw_cols[u_start..u_end] {
+                    ws.col_deg[c] = ws.col_deg[c].saturating_sub(1);
+                    if ws.col_deg[c] == 1 {
+                        ws.col_singletons.push(c);
                     }
                 }
 
                 // Perform Gaussian elimination on each remaining row containing piv_c.
-                for r in piv_col_rows {
-                    if r == piv_r || row_eliminated[r] {
+                for &r in &ws.piv_col_buf {
+                    if r == piv_r || ws.row_eliminated[r] {
                         continue;
                     }
-                    let Some(pos) = active_rows[r].iter().position(|&(c, _)| c == piv_c) else {
+                    let Some(pos) = ws.active_rows[r].iter().position(|&(c, _)| c == piv_c) else {
                         continue;
                     };
-                    let a_rc = active_rows[r][pos].1;
-                    active_rows[r].swap_remove(pos);
+                    let a_rc = ws.active_rows[r][pos].1;
+                    ws.active_rows[r].swap_remove(pos);
                     let mult = a_rc / piv_val;
                     if mult.abs() <= DROP_TOL {
-                        let new_deg = active_rows[r].len();
-                        push_row_bucket(&mut row_buckets, new_deg, r);
+                        let new_deg = ws.active_rows[r].len();
+                        push_row_bucket(&mut ws.row_buckets, new_deg, r);
                         if new_deg > 0 && new_deg < min_row_deg {
                             min_row_deg = new_deg;
                         }
                         continue;
                     }
-                    l_col.push((r, mult));
+                    ws.l_raw_rows.push(r);
+                    ws.l_raw_vals.push(mult);
 
-                    // Scatter active_rows[r] into elim_vals.
-                    elim_stamp = elim_stamp.wrapping_add(1);
-                    if elim_stamp == 0 {
-                        elim_mark.fill(0);
-                        elim_stamp = 1;
+                    ws.elim_stamp = ws.elim_stamp.wrapping_add(1);
+                    if ws.elim_stamp == 0 {
+                        ws.elim_mark[..dim].fill(0);
+                        ws.elim_stamp = 1;
                     }
-                    touched_cols.clear();
+                    let stamp = ws.elim_stamp;
+                    ws.touched_cols.clear();
 
-                    for &(c, v) in &active_rows[r] {
-                        if !col_eliminated[c] {
-                            elim_mark[c] = elim_stamp;
-                            elim_vals[c] = v;
-                            touched_cols.push(c);
+                    for &(c, v) in &ws.active_rows[r] {
+                        if !ws.col_eliminated[c] {
+                            ws.elim_mark[c] = stamp;
+                            ws.elim_vals[c] = v;
+                            ws.touched_cols.push(c);
                         }
                     }
 
-                    // Subtract mult * u_row.
-                    for &(c, u_val) in &u_row {
-                        let delta = -mult * u_val;
-                        if elim_mark[c] == elim_stamp {
-                            elim_vals[c] += delta;
+                    for pos in u_start..u_end {
+                        let c = ws.u_raw_cols[pos];
+                        let delta = -mult * ws.u_raw_vals[pos];
+                        if ws.elim_mark[c] == stamp {
+                            ws.elim_vals[c] += delta;
                         } else {
-                            elim_mark[c] = elim_stamp;
-                            elim_vals[c] = delta;
-                            touched_cols.push(c);
-                            // New fill-in in column c.
-                            active_cols[c].push(r);
-                            col_deg[c] += 1;
+                            ws.elim_mark[c] = stamp;
+                            ws.elim_vals[c] = delta;
+                            ws.touched_cols.push(c);
+                            ws.active_cols[c].push(r);
+                            ws.col_deg[c] += 1;
                         }
                     }
 
-                    // Gather back into active_rows[r], dropping numerical zeros.
-                    active_rows[r].clear();
-                    for &c in &touched_cols {
-                        let v = elim_vals[c];
+                    ws.active_rows[r].clear();
+                    for &c in &ws.touched_cols {
+                        let v = ws.elim_vals[c];
                         if v.abs() > DROP_TOL {
-                            active_rows[r].push((c, v));
+                            ws.active_rows[r].push((c, v));
                         } else {
-                            col_deg[c] = col_deg[c].saturating_sub(1);
-                            if col_deg[c] == 1 {
-                                col_singletons.push(c);
+                            ws.col_deg[c] = ws.col_deg[c].saturating_sub(1);
+                            if ws.col_deg[c] == 1 {
+                                ws.col_singletons.push(c);
                             }
                         }
                     }
 
-                    let new_deg = active_rows[r].len();
-                    push_row_bucket(&mut row_buckets, new_deg, r);
+                    let new_deg = ws.active_rows[r].len();
+                    push_row_bucket(&mut ws.row_buckets, new_deg, r);
                     if new_deg > 0 && new_deg < min_row_deg {
                         min_row_deg = new_deg;
                     }
                 }
             }
-
-            l_raw_cols.push(l_col);
-            u_raw_rows.push(u_row);
+            ws.l_raw_starts.push(ws.l_raw_rows.len());
         }
 
-        // Build inverse permutations.
-        let mut row_inv = vec![0usize; dim];
-        let mut col_inv = vec![0usize; dim];
+        // Build inverse permutations in place.
+        self.row_inv.resize(dim, 0);
+        self.col_inv.resize(dim, 0);
         for k in 0..dim {
-            row_inv[row_perm[k]] = k;
-            col_inv[col_perm[k]] = k;
+            self.row_inv[self.row_perm[k]] = k;
+            self.col_inv[self.col_perm[k]] = k;
         }
 
-        // Convert L columns to permuted row indices (CSC) and transpose to CSR.
-        let mut l_col_starts = Vec::with_capacity(dim + 1);
-        let mut l_col_rows = Vec::new();
-        let mut l_col_vals = Vec::new();
-        l_col_starts.push(0);
-        for col in &l_raw_cols {
-            for &(orig_r, val) in col {
-                l_col_rows.push(row_inv[orig_r]);
-                l_col_vals.push(val);
-            }
-            l_col_starts.push(l_col_rows.len());
+        // Convert L columns to permuted row indices (CSC) and transpose to CSR in place.
+        self.l_col_starts.clear();
+        self.l_col_starts.extend_from_slice(&ws.l_raw_starts);
+        self.l_col_rows.clear();
+        self.l_col_rows.reserve(ws.l_raw_rows.len());
+        for &orig_r in &ws.l_raw_rows {
+            self.l_col_rows.push(self.row_inv[orig_r]);
         }
-        let (l_row_starts, l_row_cols, l_row_vals) =
-            transpose_sparse(dim, &l_col_starts, &l_col_rows, &l_col_vals);
+        self.l_col_vals.clear();
+        self.l_col_vals.extend_from_slice(&ws.l_raw_vals);
+        workspace::transpose_sparse_into(
+            dim,
+            (&self.l_col_starts, &self.l_col_rows, &self.l_col_vals),
+            (&mut ws.counts_a, &mut ws.counts_b),
+            (
+                &mut self.l_row_starts,
+                &mut self.l_row_cols,
+                &mut self.l_row_vals,
+            ),
+        );
 
         // Pack permuted U rows and columns into contiguous flat arenas.
-        let u_nnz = build_u_pair(&mut self.u_rows, &mut self.u_cols, &u_raw_rows, &col_inv);
+        let u_nnz = build_u_pair_flat(
+            &mut self.u_rows,
+            &mut self.u_cols,
+            (&ws.u_raw_starts, &ws.u_raw_cols, &ws.u_raw_vals),
+            &self.col_inv,
+            (&mut ws.counts_a, &mut ws.counts_b),
+        );
 
-        let lu_nnz = l_col_vals.len() + u_nnz + dim;
-
-        self.row_perm = row_perm;
-        self.row_inv = row_inv;
-        self.col_perm = col_perm;
-        self.col_inv = col_inv;
-        self.l_col_starts = l_col_starts;
-        self.l_col_rows = l_col_rows;
-        self.l_col_vals = l_col_vals;
-        self.l_row_starts = l_row_starts;
-        self.l_row_cols = l_row_cols;
-        self.l_row_vals = l_row_vals;
-        self.u_diag = u_diag;
+        let lu_nnz = self.l_col_vals.len() + u_nnz + dim;
         self.lu_nnz = lu_nnz;
         self.initial_u_nnz = u_nnz;
         self.u_nnz = u_nnz;
@@ -1191,6 +1180,7 @@ fn select_pivot(
     col_eliminated: &[bool],
     row_buckets: &mut [Vec<usize>],
     col_singletons: &mut Vec<usize>,
+    kept: &mut Vec<usize>,
     min_row_deg: &mut usize,
 ) -> Option<(usize, usize, f64)> {
     // 1. Row singletons (Markowitz count 0).
@@ -1243,7 +1233,7 @@ fn select_pivot(
         }
 
         // Inspect entries from the back of this bucket without losing them.
-        let mut kept = Vec::new();
+        kept.clear();
         while let Some(r) = row_buckets[deg].pop() {
             if row_eliminated[r] || active_rows[r].len() != deg {
                 continue;
@@ -1282,7 +1272,7 @@ fn select_pivot(
             }
         }
         // Reinsert inspected rows.
-        for r in kept {
+        for &r in kept.iter() {
             row_buckets[deg].push(r);
         }
 
@@ -1334,41 +1324,6 @@ fn select_pivot(
     }
 
     fallback.map(|(r, c, v, _, _)| (r, c, v))
-}
-
-/// Transposes a `dim x dim` sparse matrix from compressed major-axis format to minor-axis format.
-fn transpose_sparse(
-    dim: usize,
-    starts: &[usize],
-    indices: &[usize],
-    vals: &[f64],
-) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
-    let nnz = vals.len();
-    let mut counts = vec![0usize; dim];
-    for &idx in indices {
-        counts[idx] += 1;
-    }
-
-    let mut out_starts = vec![0usize; dim + 1];
-    for i in 0..dim {
-        out_starts[i + 1] = out_starts[i] + counts[i];
-    }
-
-    let mut out_indices = vec![0usize; nnz];
-    let mut out_vals = vec![0.0_f64; nnz];
-    let mut cursor = out_starts[..dim].to_vec();
-
-    for major in 0..dim {
-        for pos in starts[major]..starts[major + 1] {
-            let minor = indices[pos];
-            let dst = cursor[minor];
-            out_indices[dst] = major;
-            out_vals[dst] = vals[pos];
-            cursor[minor] += 1;
-        }
-    }
-
-    (out_starts, out_indices, out_vals)
 }
 
 #[cfg(test)]
@@ -2030,5 +1985,49 @@ mod tests {
         for &(dim, blk, cpl, reps) in configs {
             bench_crossover_row(dim, blk, cpl, reps);
         }
+    }
+
+    #[test]
+    fn workspace_reuse_matches_fresh_factor_across_dims_and_singular_matrices() {
+        let mut reused = BasisFactor::new(4);
+        // 1) Non-singular 4x4 with fill-in
+        let cols4 = [
+            vec![(0, 2.0), (1, 1.0), (3, -0.5)],
+            vec![(0, -1.0), (1, 3.0), (2, 2.0)],
+            vec![(1, 0.5), (2, 4.0), (3, 1.0)],
+            vec![(0, 1.5), (2, -1.0), (3, 5.0)],
+        ];
+        let res_r1 = reused.factorize(4, |c, out| out.extend_from_slice(&cols4[c]));
+        assert_eq!(res_r1.singular_cols, []);
+
+        // 2) Singular 3x3 (smaller dim after larger dim)
+        let cols3_sing = [
+            vec![(0, 1.0), (1, 2.0)],
+            vec![(0, 2.0), (1, 4.0)],
+            vec![(2, 3.0)],
+        ];
+        let res_sing = reused.factorize(3, |c, out| out.extend_from_slice(&cols3_sing[c]));
+        assert_eq!(res_sing.singular_cols.len(), 1);
+
+        // 3) Back to 4x4: must match a brand-new BasisFactor bit-for-bit on FTRAN and BTRAN.
+        let res_r2 = reused.factorize(4, |c, out| out.extend_from_slice(&cols4[c]));
+        let mut fresh = BasisFactor::new(4);
+        let res_f = fresh.factorize(4, |c, out| out.extend_from_slice(&cols4[c]));
+        assert_eq!(res_r2.lu_nnz, res_f.lu_nnz);
+        assert_eq!(reused.row_perm, fresh.row_perm);
+        assert_eq!(reused.col_perm, fresh.col_perm);
+        assert_eq!(reused.u_diag, fresh.u_diag);
+
+        let mut x_r = vec![1.0, -2.0, 3.5, 0.25];
+        let mut x_f = x_r.clone();
+        reused.ftran_dense(&mut x_r);
+        fresh.ftran_dense(&mut x_f);
+        assert_eq!(x_r, x_f);
+
+        let mut y_r = vec![-0.5, 4.0, 1.25, -3.0];
+        let mut y_f = y_r.clone();
+        reused.btran_dense(&mut y_r);
+        fresh.btran_dense(&mut y_f);
+        assert_eq!(y_r, y_f);
     }
 }

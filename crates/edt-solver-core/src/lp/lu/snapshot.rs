@@ -133,6 +133,7 @@ impl BasisFactor {
             order: _,
             seeds_buf: _,
             ft_r_buf: _,
+            fac_ws: _,
             adaptive,
         } = self;
         u_cols.clone_bytes()
@@ -191,6 +192,7 @@ impl BasisFactor {
             order: _,
             seeds_buf: _,
             ft_r_buf: _,
+            fac_ws: _,
             adaptive,
         } = self;
         FactorSnapshot {
