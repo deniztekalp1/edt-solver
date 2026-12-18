@@ -218,6 +218,43 @@ def run_config(
         return [f.result() for f in futs]
 
 
+SOLVED_STATUSES = frozenset({"OPTIMAL", "INFEASIBLE", "UNBOUNDED"})
+
+
+def is_solved_row(row: dict) -> bool:
+    return (not row.get("failed", False)) and row.get("status") in SOLVED_STATUSES
+
+
+def evaluate_deletion_guard(base_rows: list[dict], ablated_rows: list[dict]) -> dict:
+    """Checks whether disabling a component causes any solved -> unsolved transition."""
+    base_by = {r["instance"]: r for r in base_rows}
+    abl_by = {r["instance"]: r for r in ablated_rows}
+    common = sorted(set(base_by) & set(abl_by))
+    solved_to_unsolved: list[str] = []
+    unsolved_to_solved: list[str] = []
+    failures: list[str] = []
+    for inst in common:
+        b = base_by[inst]
+        a = abl_by[inst]
+        if a.get("failed"):
+            failures.append(inst)
+        b_ok = is_solved_row(b)
+        a_ok = is_solved_row(a)
+        if b_ok and not a_ok:
+            solved_to_unsolved.append(inst)
+        elif (not b_ok) and a_ok:
+            unsolved_to_solved.append(inst)
+    return {
+        "n": len(common),
+        "base_solved": sum(1 for inst in common if is_solved_row(base_by[inst])),
+        "ablated_solved": sum(1 for inst in common if is_solved_row(abl_by[inst])),
+        "solved_to_unsolved": solved_to_unsolved,
+        "unsolved_to_solved": unsolved_to_solved,
+        "failures": failures,
+        "blocked": bool(solved_to_unsolved or failures),
+    }
+
+
 def summarize(rows: list[dict], time_limit: float) -> dict:
     solved = sum(
         1 for r in rows if (not r["failed"]) and r["status"] in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED")
@@ -405,25 +442,52 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run leave-one-out ablation via `gate.py stage1` (`stage1_48` deterministic fixed-work gate).",
     )
+    parser.add_argument(
+        "--deletion-guard",
+        action="store_true",
+        help="Run local leave-one-out deletion guard (blocks removal on any solved -> unsolved transition; defaults to Tier 2, 10s).",
+    )
+    parser.add_argument(
+        "--instances",
+        type=str,
+        default="",
+        help="Optional comma-separated instance names (from Tier 2 cache) to run instead of full tier.",
+    )
     parser.add_argument("--baseline-csv", type=Path, default=None)
     parser.add_argument("--order-json", type=Path, default=gate.STRATIFIED_ORDER_PATH)
     parser.add_argument("--n", type=int, default=None)
     args = parser.parse_args(argv)
 
+    if args.solver_bin is not None:
+        args.solver_bin = args.solver_bin.resolve()
     comps = collect_components(args)
     if args.fast_gate:
         return run_fast_gate_ablation(args, comps)
 
-    time_limit = args.time_limit if args.time_limit is not None else 5.0
+    eff_tier = 2 if (args.deletion_guard and args.tier == 1 and not args.instances) else args.tier
+    time_limit = args.time_limit if args.time_limit is not None else (10.0 if args.deletion_guard else 5.0)
     solu_map = bench.parse_solu(bench.SOLU_FILE)
-    if args.tier == 0 and bench.TIER0_SOLU_FILE.exists():
+    if args.instances.strip():
+        inst_names = [t.strip() for t in args.instances.split(",") if t.strip()]
+        instances = []
+        for raw in inst_names:
+            fname = raw if raw.endswith((".mps", ".mps.gz")) else f"{raw}.mps.gz"
+            p = bench.CACHE_DIR / fname
+            if not p.exists():
+                p = bench.CACHE_DIR / raw
+            if not p.exists():
+                raise SystemExit(f"error: cached instance not found: {raw}")
+            instances.append(p)
+    elif eff_tier == 0 and bench.TIER0_SOLU_FILE.exists():
         solu_map.update(bench.parse_solu(bench.TIER0_SOLU_FILE))
         instances = sorted(bench.FIXTURE_DIR.glob("*.mps")) + sorted(bench.REGRESSION_DIR.glob("*.mps"))
     else:
-        instances = bench.fetch_tier(args.tier, jobs=max(2, args.jobs))
+        instances = bench.fetch_tier(eff_tier, jobs=max(2, args.jobs))
+        if args.n is not None and args.n > 0:
+            instances = instances[: args.n]
 
     print(
-        f"Ablation on Tier {args.tier} ({len(instances)} instances) | limit={time_limit}s | "
+        f"Ablation on Tier {eff_tier} ({len(instances)} instances) | limit={time_limit}s | "
         f"det={args.deterministic} | nodes={args.node_limit} | iters={args.lp_iteration_limit} | jobs={args.jobs}"
     )
 
@@ -441,6 +505,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     base = summarize(base_rows, time_limit)
     print_baseline_telemetry(base_rows)
+
+    if args.deletion_guard:
+        print("\n### Deletion Guard Results (blocks on any solved -> unsolved transition)")
+        print("| Component | Base Solved | Ablated Solved | Lost Proofs | Gained | Verdict |")
+        print("| :--- | ---: | ---: | :--- | :--- | :--- |")
+        any_blocked = base["failures"] > 0
+        for comp in comps:
+            rows = run_config(
+                instances,
+                time_limit,
+                args.jobs,
+                args.seed,
+                comp,
+                args.deterministic,
+                args.node_limit,
+                args.lp_iteration_limit,
+                solu_map,
+                solver_bin=args.solver_bin,
+            )
+            rep = evaluate_deletion_guard(base_rows, rows)
+            any_blocked = any_blocked or rep["blocked"]
+            verdict = "BLOCKED" if rep["blocked"] else "PASS"
+            lost = ", ".join(rep["solved_to_unsolved"]) or "—"
+            gained = ", ".join(rep["unsolved_to_solved"]) or "—"
+            print(
+                f"| `{comp}` | {rep['base_solved']}/{rep['n']} | "
+                f"{rep['ablated_solved']}/{rep['n']} | {lost} | {gained} | **{verdict}** |"
+            )
+        return 2 if any_blocked else 0
 
     print("\n### Leave-One-Out Ablation Results")
     print("| Config | Solved | Fail | Primals | SGM Time | Mean Gap | Mean PDI | Nodes |")

@@ -3954,6 +3954,242 @@ def run_stratify(args: argparse.Namespace) -> int:
     return 0
 
 
+STAGE3_SOLVED_STATUSES = frozenset({"OPTIMAL", "INFEASIBLE", "UNBOUNDED"})
+
+
+def _parse_opt_float(raw: str | None) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _row_failed(row: dict[str, str]) -> bool:
+    for col in ("check_ok", "solchecker_ok", "solu_ok"):
+        val = (row.get(col) or "").strip().lower()
+        if val == "false":
+            return True
+    return bool((row.get("errors") or "").strip())
+
+
+def _row_solved(row: dict[str, str]) -> bool:
+    return (not _row_failed(row)) and (row.get("status") in STAGE3_SOLVED_STATUSES)
+
+
+def evaluate_stage3_ab(
+    csv_path: Path,
+    *,
+    time_limit: float = 60.0,
+    solu_path: Path = bench.SOLU_FILE,
+    base_solver: str = "base",
+    cand_solver: str = "cand",
+) -> dict:
+    """Computes paired Stage 3 A/B metrics from a Modal `--mode ab` CSV."""
+    solu_map = bench.parse_solu(solu_path) if solu_path.exists() else {}
+    by_pair: dict[tuple[str, str], dict[str, str]] = {}
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            by_pair[(row["instance"], row["solver"])] = row
+
+    insts = sorted(
+        {i for (i, s) in by_pair if s == base_solver}
+        & {i for (i, s) in by_pair if s == cand_solver}
+    )
+
+    def arm_times(arm: str) -> list[float]:
+        out: list[float] = []
+        for inst in insts:
+            r = by_pair[(inst, arm)]
+            wt = _parse_opt_float(r.get("wall_time_s"))
+            if _row_solved(r) and wt is not None:
+                out.append(min(wt, time_limit))
+            else:
+                out.append(time_limit)
+        return out
+
+    base_solved = [i for i in insts if _row_solved(by_pair[(i, base_solver)])]
+    cand_solved = [i for i in insts if _row_solved(by_pair[(i, cand_solver)])]
+    base_fails = [i for i in insts if _row_failed(by_pair[(i, base_solver)])]
+    cand_fails = [i for i in insts if _row_failed(by_pair[(i, cand_solver)])]
+
+    solved_to_unsolved = [i for i in insts if i in base_solved and i not in cand_solved]
+    unsolved_to_solved = [i for i in insts if i not in base_solved and i in cand_solved]
+
+    common_unsolved_base_gaps: list[float] = []
+    common_unsolved_cand_gaps: list[float] = []
+    base_pdis: list[float] = []
+    cand_pdis: list[float] = []
+    base_rgcs: list[float] = []
+    cand_rgcs: list[float] = []
+
+    for inst in insts:
+        rb = by_pair[(inst, base_solver)]
+        rc = by_pair[(inst, cand_solver)]
+        bp = _parse_opt_float(rb.get("primal_dual_integral"))
+        cp = _parse_opt_float(rc.get("primal_dual_integral"))
+        if bp is not None and cp is not None:
+            base_pdis.append(bp)
+            cand_pdis.append(cp)
+
+        if (not _row_solved(rb)) and (not _row_solved(rc)):
+            bg = _parse_opt_float(rb.get("gap_pct"))
+            cg = _parse_opt_float(rc.get("gap_pct"))
+            if bg is not None and cg is not None:
+                common_unsolved_base_gaps.append(bg)
+                common_unsolved_cand_gaps.append(cg)
+
+        solu = solu_map.get(inst)
+        if solu is not None and solu.kind == "opt" and solu.value is not None:
+            opt_v = solu.value
+            for r, acc in ((rb, base_rgcs), (rc, cand_rgcs)):
+                b0 = _parse_opt_float(r.get("root_lp_bound"))
+                b1 = _parse_opt_float(r.get("root_bound_after_cuts"))
+                if b0 is not None and b1 is not None and abs(opt_v - b0) > 1e-6:
+                    acc.append((b1 - b0) / (opt_v - b0))
+
+    def _mean(vals: list[float]) -> float | None:
+        return (sum(vals) / len(vals)) if vals else None
+
+    def _median(vals: list[float]) -> float | None:
+        if not vals:
+            return None
+        s = sorted(vals)
+        mid = len(s) // 2
+        return s[mid] if len(s) % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
+
+    return {
+        "n": len(insts),
+        "time_limit_s": time_limit,
+        "base": {
+            "solved": len(base_solved),
+            "failures": len(base_fails),
+            "sgm10_s": bench.shifted_geom_mean(arm_times(base_solver), shift=10.0),
+            "mean_common_unsolved_gap_pct": _mean(common_unsolved_base_gaps),
+            "mean_pdi": _mean(base_pdis),
+            "root_gap_closed_median": _median(base_rgcs),
+            "root_gap_closed_mean": _mean(base_rgcs),
+            "root_gap_closed_zeros": sum(1 for g in base_rgcs if g < 1e-6),
+        },
+        "cand": {
+            "solved": len(cand_solved),
+            "failures": len(cand_fails),
+            "sgm10_s": bench.shifted_geom_mean(arm_times(cand_solver), shift=10.0),
+            "mean_common_unsolved_gap_pct": _mean(common_unsolved_cand_gaps),
+            "mean_pdi": _mean(cand_pdis),
+            "root_gap_closed_median": _median(cand_rgcs),
+            "root_gap_closed_mean": _mean(cand_rgcs),
+            "root_gap_closed_zeros": sum(1 for g in cand_rgcs if g < 1e-6),
+        },
+        "common_unsolved_with_gap": len(common_unsolved_base_gaps),
+        "measurable_root_gap_closed": min(len(base_rgcs), len(cand_rgcs)),
+        "solved_to_unsolved": solved_to_unsolved,
+        "unsolved_to_solved": unsolved_to_solved,
+    }
+
+
+def print_stage3_report(rep: dict) -> None:
+    b = rep["base"]
+    c = rep["cand"]
+
+    def _fmt(v: float | None, suffix: str = "") -> str:
+        return f"{v:.3f}{suffix}" if v is not None else "—"
+
+    print(
+        f"\n### Stage 3 Paired A/B Report (n={rep['n']}, limit={rep['time_limit_s']}s)"
+    )
+    print("| Metric | Base | Cand | Delta |")
+    print("| :--- | ---: | ---: | ---: |")
+    print(f"| Solved | {b['solved']}/{rep['n']} | {c['solved']}/{rep['n']} | {c['solved'] - b['solved']:+d} |")
+    print(f"| Failures | {b['failures']} | {c['failures']} | {c['failures'] - b['failures']:+d} |")
+    print(
+        f"| SGM10s | {b['sgm10_s']:.3f}s | {c['sgm10_s']:.3f}s | "
+        f"{c['sgm10_s'] - b['sgm10_s']:+.3f}s |"
+    )
+    bg = b["mean_common_unsolved_gap_pct"]
+    cg = c["mean_common_unsolved_gap_pct"]
+    dg = f"{cg - bg:+.2f}pp" if (bg is not None and cg is not None) else "—"
+    print(
+        f"| Mean gap (common unsolved, n={rep['common_unsolved_with_gap']}) | "
+        f"{_fmt(bg, '%')} | {_fmt(cg, '%')} | {dg} |"
+    )
+    bp = b["mean_pdi"]
+    cp = c["mean_pdi"]
+    dp = f"{cp - bp:+.3f}" if (bp is not None and cp is not None) else "—"
+    print(f"| Mean PDI | {_fmt(bp)} | {_fmt(cp)} | {dp} |")
+    bm = b["root_gap_closed_median"]
+    cm = c["root_gap_closed_median"]
+    dm = f"{cm - bm:+.3f}" if (bm is not None and cm is not None) else "—"
+    print(
+        f"| Root gap closed median (n={rep['measurable_root_gap_closed']}) | "
+        f"{_fmt(bm)} | {_fmt(cm)} | {dm} |"
+    )
+    bmean = b["root_gap_closed_mean"]
+    cmean = c["root_gap_closed_mean"]
+    dmean = f"{cmean - bmean:+.3f}" if (bmean is not None and cmean is not None) else "—"
+    print(f"| Root gap closed mean | {_fmt(bmean)} | {_fmt(cmean)} | {dmean} |")
+    print(
+        f"| Root gap closed == 0 | {b['root_gap_closed_zeros']} | "
+        f"{c['root_gap_closed_zeros']} | {c['root_gap_closed_zeros'] - b['root_gap_closed_zeros']:+d} |"
+    )
+    print(
+        f"Transitions: unsolved -> solved = {rep['unsolved_to_solved'] or 'none'} | "
+        f"solved -> unsolved = {rep['solved_to_unsolved'] or 'none'}"
+    )
+
+
+def run_stage3(args: argparse.Namespace) -> int:
+    csv_path: Path
+    if args.csv is not None:
+        csv_path = args.csv
+    else:
+        if not args.base_build_key:
+            raise SystemExit("error: `gate.py stage3` requires either --csv or --base-build-key")
+        modal_bin = Path(args.modal_bin)
+        if not modal_bin.exists():
+            modal_bin = Path(shutil.which(args.modal_bin) or args.modal_bin)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        run_id = args.run_id or f"stage3_{args.panel}_{int(args.time_limit)}s_{ts}"
+        cmd = [
+            str(modal_bin),
+            "run",
+            str(bench.BENCH_DIR / "modal_run.py"),
+            "--mode",
+            "ab",
+            "--time-limit",
+            str(args.time_limit),
+            "--seed",
+            str(args.seed),
+            "--base-build-key",
+            args.base_build_key,
+            "--run-id",
+            run_id,
+            "--download-dir",
+            str(args.download_dir),
+        ]
+        if args.panel != "all":
+            cmd.extend(["--panel", args.panel])
+        else:
+            cmd.extend(["--tier", "2"])
+        print("Running Modal Stage 3:", " ".join(cmd))
+        cp = subprocess.run(cmd, cwd=bench.ROOT)
+        if cp.returncode != 0:
+            return cp.returncode
+        csv_path = Path(args.download_dir) / f"{run_id}.csv"
+
+    if not csv_path.exists():
+        raise SystemExit(f"error: Stage 3 CSV not found: {csv_path}")
+
+    rep = evaluate_stage3_ab(csv_path, time_limit=args.time_limit)
+    print_stage3_report(rep)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    return 1 if rep["cand"]["failures"] > 0 else 0
+
+
 def _add_common_runner_args(
     parser: argparse.ArgumentParser,
     *,
@@ -4083,6 +4319,30 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--solver", type=str, default=bench.RUST_SOLVER_NAME)
     p_cmp.add_argument("--json-out", type=Path, default=None)
 
+    p_s3 = sub.add_parser(
+        "stage3",
+        help="Medium/long-horizon Modal paired A/B gate (default: curated stage3_36 at 60s; --panel all for 240).",
+    )
+    p_s3.add_argument(
+        "--panel",
+        choices=["stage3_36", "dev24", "smoke", "all"],
+        default="stage3_36",
+        help="Instance panel (default stage3_36 keeps Modal cost ~$0.12 at 60s; use 'all' for 240-model milestones).",
+    )
+    p_s3.add_argument("--time-limit", type=float, default=60.0)
+    p_s3.add_argument("--seed", type=int, default=42)
+    p_s3.add_argument("--base-build-key", type=str, default="")
+    p_s3.add_argument("--run-id", type=str, default="")
+    p_s3.add_argument("--download-dir", type=Path, default=bench.BENCH_DIR / "results" / "latest")
+    p_s3.add_argument("--modal-bin", type=str, default=str(bench.ROOT / ".venv" / "bin" / "modal"))
+    p_s3.add_argument(
+        "--csv",
+        type=Path,
+        default=None,
+        help="Offline mode: evaluate an already-downloaded Modal `--mode ab` CSV without running Modal.",
+    )
+    p_s3.add_argument("--json-out", type=Path, default=None)
+
     args = parser.parse_args(argv)
     if args.cmd == "stratify":
         return run_stratify(args)
@@ -4092,6 +4352,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_stage1(args)
     if args.cmd == "stage2":
         return run_stage2(args)
+    if args.cmd == "stage3":
+        return run_stage3(args)
     if args.cmd == "anchor":
         return run_anchor(args)
     if args.cmd == "compare":
