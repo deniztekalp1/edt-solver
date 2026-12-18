@@ -31,6 +31,7 @@ pub(super) fn build_node_lp_config(
                 b - ABS_GAP_TOL * 0.5
             }
         }),
+        recover_safe_dual_before_refactor: true,
         ..LpConfig::default()
     }
 }

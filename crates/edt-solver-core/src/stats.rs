@@ -88,6 +88,14 @@ pub struct LpTelemetry {
     #[serde(default)]
     pub factor_time_s: f64,
     #[serde(default)]
+    pub factor_basis_change_s: f64,
+    #[serde(default)]
+    pub factor_update_limit_s: f64,
+    #[serde(default)]
+    pub factor_numerical_s: f64,
+    #[serde(default)]
+    pub factor_certificate_s: f64,
+    #[serde(default)]
     pub solve_time_s: f64,
     #[serde(default)]
     pub safe_dual_calls: u64,
@@ -117,10 +125,38 @@ impl LpTelemetry {
             btran_time_s: 0.0,
             pricing_time_s: 0.0,
             factor_time_s: 0.0,
+            factor_basis_change_s: 0.0,
+            factor_update_limit_s: 0.0,
+            factor_numerical_s: 0.0,
+            factor_certificate_s: 0.0,
             solve_time_s: 0.0,
             safe_dual_calls: 0,
             safe_dual_time_s: 0.0,
             safe_dual_work: 0,
+        }
+    }
+
+    /// Records one LU refactorization event and its elapsed seconds by cause tag
+    /// (`0 = basis_change`, `1 = update_limit`, `2 = numerical`, `3 = certificate`).
+    pub fn record_refactor(&mut self, cause_tag: u8, elapsed_s: f64) {
+        self.factor_time_s += elapsed_s;
+        match cause_tag {
+            0 => {
+                self.refactor_basis_change += 1;
+                self.factor_basis_change_s += elapsed_s;
+            }
+            1 => {
+                self.refactor_update_limit += 1;
+                self.factor_update_limit_s += elapsed_s;
+            }
+            2 => {
+                self.refactor_numerical += 1;
+                self.factor_numerical_s += elapsed_s;
+            }
+            _ => {
+                self.refactor_certificate += 1;
+                self.factor_certificate_s += elapsed_s;
+            }
         }
     }
 
@@ -141,6 +177,10 @@ impl LpTelemetry {
         self.btran_time_s += other.btran_time_s;
         self.pricing_time_s += other.pricing_time_s;
         self.factor_time_s += other.factor_time_s;
+        self.factor_basis_change_s += other.factor_basis_change_s;
+        self.factor_update_limit_s += other.factor_update_limit_s;
+        self.factor_numerical_s += other.factor_numerical_s;
+        self.factor_certificate_s += other.factor_certificate_s;
         self.solve_time_s += other.solve_time_s;
         self.safe_dual_calls = self.safe_dual_calls.saturating_add(other.safe_dual_calls);
         self.safe_dual_time_s += other.safe_dual_time_s;

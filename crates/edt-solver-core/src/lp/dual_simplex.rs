@@ -98,11 +98,12 @@ pub struct DualSimplexSolver {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub(super) enum RefactorCause {
-    BasisChange,
-    UpdateLimit,
-    Numerical,
-    Certificate,
+    BasisChange = 0,
+    UpdateLimit = 1,
+    Numerical = 2,
+    Certificate = 3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +129,7 @@ enum SafeDualMode {
     Skip,
     CurrentBasis,
     AllowRefactor,
+    RecoverBeforeRefactor,
 }
 
 /// Entry point for a one-shot Revised Dual Simplex LP solve.
@@ -765,7 +767,7 @@ impl DualSimplexSolver {
                     if self.max_dual_infeas() <= self.dual_tol() * 10.0
                         && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
                         && self
-                            .compute_current_safe_min_dual(obj_override)
+                            .compute_current_safe_min_dual_no_refactor(obj_override)
                             .is_some_and(|db| db > cut)
                     {
                         return PhaseResult::DualCutoff;
@@ -1549,13 +1551,9 @@ impl DualSimplexSolver {
             });
             self.solve_telemetry.refactorizations += 1;
             crate::work::add((res.lu_nnz + m) as u64);
-            match cur_cause {
-                RefactorCause::BasisChange => self.solve_telemetry.refactor_basis_change += 1,
-                RefactorCause::UpdateLimit => self.solve_telemetry.refactor_update_limit += 1,
-                RefactorCause::Numerical => self.solve_telemetry.refactor_numerical += 1,
-                RefactorCause::Certificate => self.solve_telemetry.refactor_certificate += 1,
-            }
-            self.solve_telemetry.factor_time_s += t_fac.elapsed_s();
+            let fac_dt = t_fac.elapsed_s();
+            self.solve_telemetry
+                .record_refactor(cur_cause as u8, fac_dt);
 
             if res.singular_cols.is_empty() {
                 break;
@@ -2142,16 +2140,9 @@ impl DualSimplexSolver {
         want_safe_bound: bool,
     ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
         let row_scale = self.model.row_scale();
-        let orig_row_lhs = self.model.orig_row_lhs();
-        let orig_row_rhs = self.model.orig_row_rhs();
+        let (lhs, rhs) = (self.model.orig_row_lhs(), self.model.orig_row_rhs());
         let row_duals: Vec<f64> = (0..self.model.num_rows())
-            .map(|i| {
-                clamp_row_dual(
-                    self.dual_y[i] * row_scale[i],
-                    orig_row_lhs[i],
-                    orig_row_rhs[i],
-                )
-            })
+            .map(|i| clamp_row_dual(self.dual_y[i] * row_scale[i], lhs[i], rhs[i]))
             .collect();
         let safe_in = SafeDualInput::from_model(
             &self.model,
@@ -2163,6 +2154,32 @@ impl DualSimplexSolver {
         (row_duals, rc, safe)
     }
 
+    fn try_recover_cert(
+        &mut self,
+        obj_override: Option<&[f64]>,
+        row_duals: &mut Vec<f64>,
+        rc: &mut Vec<f64>,
+        safe: &mut Option<f64>,
+    ) {
+        let safe_in = SafeDualInput::from_model(
+            &self.model,
+            &self.cur_col_lb,
+            &self.cur_col_ub,
+            obj_override,
+        );
+        let scales = (self.model.col_scale(), self.model.row_scale());
+        let factor = &mut self.factor;
+        if let Some(cert) =
+            try_recover_safe_dual(&safe_in, row_duals, rc, &self.basic_vars, scales, |dy| {
+                factor.btran_dense(dy);
+            })
+        {
+            *row_duals = cert.row_duals;
+            *rc = cert.reduced_costs;
+            *safe = Some(cert.bound);
+        }
+    }
+
     fn unscaled_duals_and_safe_bound(
         &mut self,
         obj_override: Option<&[f64]>,
@@ -2172,31 +2189,20 @@ impl DualSimplexSolver {
         let sd_mark = want_safe_bound.then(crate::profiler::ProfileMark::start);
         let (mut row_duals, mut rc, mut safe) =
             self.eval_unscaled_safe_dual(obj_override, want_safe_bound);
-        if matches!(mode, SafeDualMode::AllowRefactor)
-            && safe.is_none()
+        if matches!(mode, SafeDualMode::RecoverBeforeRefactor) && safe.is_none() {
+            self.try_recover_cert(obj_override, &mut row_duals, &mut rc, &mut safe);
+        }
+        if matches!(
+            mode,
+            SafeDualMode::AllowRefactor | SafeDualMode::RecoverBeforeRefactor
+        ) && safe.is_none()
             && self.factor.num_etas() > 0
         {
             self.refactorize_and_recompute(false, RefactorCause::Certificate);
             (row_duals, rc, safe) = self.eval_unscaled_safe_dual(obj_override, true);
         }
         if want_safe_bound && safe.is_none() {
-            let safe_in = SafeDualInput::from_model(
-                &self.model,
-                &self.cur_col_lb,
-                &self.cur_col_ub,
-                obj_override,
-            );
-            let scales = (self.model.col_scale(), self.model.row_scale());
-            let factor = &mut self.factor;
-            if let Some(cert) =
-                try_recover_safe_dual(&safe_in, &row_duals, &rc, &self.basic_vars, scales, |dy| {
-                    factor.btran_dense(dy);
-                })
-            {
-                row_duals = cert.row_duals;
-                rc = cert.reduced_costs;
-                safe = Some(cert.bound);
-            }
+            self.try_recover_cert(obj_override, &mut row_duals, &mut rc, &mut safe);
         }
         if let Some(mark) = sd_mark {
             let (dt, dw) = mark.elapsed();
@@ -2244,7 +2250,13 @@ impl DualSimplexSolver {
             LpStatus::Optimal
             | LpStatus::DualCutoff
             | LpStatus::IterationLimit
-            | LpStatus::TimeLimit => SafeDualMode::AllowRefactor,
+            | LpStatus::TimeLimit => {
+                if self.config.recover_safe_dual_before_refactor {
+                    SafeDualMode::RecoverBeforeRefactor
+                } else {
+                    SafeDualMode::AllowRefactor
+                }
+            }
             _ => SafeDualMode::Skip,
         };
         let (row_duals, reduced_costs, min_safe_dual) =
@@ -3358,5 +3370,62 @@ mod tests {
 
         solver.reduced_costs.fill(0.0);
         assert_eq!(solver.run_dual_phase_i(), PhaseResult::NumericalError);
+    }
+
+    #[test]
+    fn recover_before_refactor_matches_optimal_and_records_per_cause_factor_timing() {
+        let prob = MipProblem::new(
+            "recover_and_timing".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 2.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: 3.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 4.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let cfg = LpConfig {
+            recover_safe_dual_before_refactor: true,
+            ..LpConfig::default()
+        };
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!((sol.obj_value - 8.0).abs() <= 1e-8);
+        assert!(sol.safe_dual_bound.is_some());
+        let tel = solver.take_telemetry();
+        let sum_cause = tel.factor_basis_change_s
+            + tel.factor_update_limit_s
+            + tel.factor_numerical_s
+            + tel.factor_certificate_s;
+        assert!((tel.factor_time_s - sum_cause).abs() <= 1e-12);
+        assert_eq!(
+            tel.refactorizations,
+            tel.refactor_basis_change
+                + tel.refactor_update_limit
+                + tel.refactor_numerical
+                + tel.refactor_certificate
+        );
     }
 }
