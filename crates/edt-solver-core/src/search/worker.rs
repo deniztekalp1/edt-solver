@@ -6,6 +6,7 @@ use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpSta
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
+use crate::search::bound_chain::BoundChain;
 use crate::search::conflict::{ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
@@ -28,6 +29,8 @@ pub(super) struct ParallelWorker {
     pub(super) fbbt: FbbtWork,
     pub(super) node_lb: Vec<f64>,
     pub(super) node_ub: Vec<f64>,
+    pub(super) node_changes_buf: Vec<BoundChange>,
+    pub(super) basis_unpack_buf: Option<Basis>,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +67,7 @@ pub(super) struct OptimalNodeResult {
     pub(super) rc_infeasible: bool,
     pub(super) primal: Vec<f64>,
     pub(super) basis: Basis,
+    pub(super) parent_chain: BoundChain,
     pub(super) extra_changes: Vec<BoundChange>,
     pub(super) int_orig_sol: Option<Vec<f64>>,
     pub(super) extra_incumbent: Option<Vec<f64>>,
@@ -171,8 +175,9 @@ fn finish_worker_lp(
             }
         }
     }
-    let mut extra_changes = if is_cutoff {
-        Vec::new()
+    let mut extra_changes = Vec::new();
+    let parent_chain = if is_cutoff {
+        BoundChain::empty()
     } else {
         node.bound_changes.clone()
     };
@@ -205,6 +210,7 @@ fn finish_worker_lp(
         node_safe_min_dual,
         primal: if is_cutoff { Vec::new() } else { lp_sol.primal },
         basis: lp_sol.basis,
+        parent_chain,
         extra_changes,
         rc_infeasible,
         int_orig_sol,
@@ -222,10 +228,12 @@ pub(super) fn eval_node_on_worker(
 ) -> BatchNodeOutcome {
     crate::work::add((env.lp.num_rows + env.lp.num_cols + 64) as u64);
     let prop_mark = ProfileMark::start();
+    node.bound_changes
+        .materialize_into(&mut worker.node_changes_buf);
     let bounds_ok = apply_node_bounds(
         env.root_lb,
         env.root_ub,
-        &node.bound_changes,
+        &worker.node_changes_buf,
         &mut worker.node_lb,
         &mut worker.node_ub,
     );
@@ -235,7 +243,7 @@ pub(super) fn eval_node_on_worker(
             env.reduced,
             env.lp,
             (&mut worker.node_lb, &mut worker.node_ub),
-            &node.bound_changes,
+            &worker.node_changes_buf,
             (env.conflicts, watches),
         );
     profiler.record(ProfileComponent::Propagation, prop_mark);
@@ -250,11 +258,15 @@ pub(super) fn eval_node_on_worker(
     }
 
     let lp_mark = ProfileMark::start();
+    let warm_basis = node
+        .basis
+        .as_ref()
+        .map(|nb| nb.resolve(&mut worker.basis_unpack_buf));
     let lp_out = solve_node_lp_with_retry(
         &mut worker.lp_solver,
         env.lp,
         (&worker.node_lb, &worker.node_ub),
-        node.basis.as_deref(),
+        warm_basis,
         env.lp_cfg,
         env.budget,
     );
@@ -574,7 +586,12 @@ fn classify_optimal_step(
         basis: &arc_basis,
     };
     let mut tmp_id = 0u64;
-    let (mut left, mut right) = make_branch_children(&branch_meta, opt.extra_changes, &mut tmp_id);
+    let (mut left, mut right) = make_branch_children(
+        &branch_meta,
+        &opt.parent_chain,
+        opt.extra_changes,
+        &mut tmp_id,
+    );
     left.id = NodeId(0);
     right.id = NodeId(0);
     let down_better = snap.pseudocosts.avg_down(bvar) * left.parent_frac

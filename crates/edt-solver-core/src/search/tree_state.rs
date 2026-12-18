@@ -1,14 +1,17 @@
 use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
+use crate::lp::{Basis, LpConfig, LpSolution, NodeBasis};
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::search::bound_chain::BoundChain;
 use crate::search::conflict::{
     ConflictModel, FarkasLearnResult, learn_conflict_from_node, learn_farkas_conflict,
 };
 use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
-use crate::search::types::{SearchNode, gap_closed};
+use crate::search::types::{BranchDir, SearchNode, apply_node_bounds, gap_closed};
 use crate::search::{MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
 use crate::stats::SolveStatus;
+use std::sync::Arc;
 
 impl TreeState<'_, '_> {
     pub(super) fn maybe_propagate_global_units(&mut self) -> bool {
@@ -61,15 +64,19 @@ impl TreeState<'_, '_> {
                 need_prop = true;
             }
             UipLearnResult::ClauseAdded => {}
-            UipLearnResult::NoClause => learn_conflict_from_node(
-                &model,
-                &mut self.root_lb,
-                &mut self.root_ub,
-                &node.bound_changes,
-                true,
-                &mut self.conflict_ws,
-                (&mut self.fbbt, &mut self.conflicts),
-            ),
+            UipLearnResult::NoClause => {
+                node.bound_changes
+                    .materialize_into(&mut self.node_changes_buf);
+                learn_conflict_from_node(
+                    &model,
+                    &mut self.root_lb,
+                    &mut self.root_ub,
+                    &self.node_changes_buf,
+                    true,
+                    &mut self.conflict_ws,
+                    (&mut self.fbbt, &mut self.conflicts),
+                );
+            }
         }
         self.metrics
             .profiler
@@ -119,11 +126,13 @@ impl TreeState<'_, '_> {
             }
         }
         if !learned_via_farkas && node.depth <= MAX_CONFLICT_DEPTH {
+            node.bound_changes
+                .materialize_into(&mut self.node_changes_buf);
             learn_conflict_from_node(
                 &model,
                 &mut self.root_lb,
                 &mut self.root_ub,
-                &node.bound_changes,
+                &self.node_changes_buf,
                 false,
                 &mut self.conflict_ws,
                 (&mut self.fbbt, &mut self.conflicts),
@@ -155,10 +164,87 @@ impl TreeState<'_, '_> {
         }
     }
 
+    pub(super) fn push_open_node(&mut self, mut node: SearchNode) {
+        const MAX_OPEN_BASIS_BYTES: usize = 256 * 1024 * 1024;
+        if let Some(basis) = node.basis.take() {
+            let open_cnt = self.open_nodes.len().saturating_add(1);
+            let (no_dse_b, with_dse_b) = basis.compact_byte_estimates();
+            if open_cnt.saturating_mul(with_dse_b) <= MAX_OPEN_BASIS_BYTES {
+                node.basis = Some(basis.into_compact(true));
+            } else if open_cnt.saturating_mul(no_dse_b) <= MAX_OPEN_BASIS_BYTES {
+                node.basis = Some(basis.into_compact(false));
+            }
+        }
+        self.open_nodes.push(node);
+    }
+
+    pub(super) fn make_domain_fixed_child(
+        &mut self,
+        parent_id: Option<NodeId>,
+        child_depth: u32,
+        objs: (f64, f64),
+        basis: Option<Arc<Basis>>,
+        bound_changes: BoundChain,
+    ) -> SearchNode {
+        let child = SearchNode {
+            id: NodeId(self.next_node_id),
+            parent_id,
+            depth: child_depth,
+            dual_bound: objs.1,
+            bound_changes,
+            basis: basis.map(NodeBasis::Full),
+            branched_var: None,
+            branch_dir: BranchDir::Down,
+            parent_lp_obj: objs.0,
+            parent_frac: 0.5,
+        };
+        self.next_node_id += 1;
+        child
+    }
+
+    pub(super) fn solve_top_node_lp_for_rins(
+        &mut self,
+        env: &TreeEnv<'_>,
+        top: &SearchNode,
+    ) -> Option<(LpSolution, Vec<f64>, Vec<f64>)> {
+        let mut r_lb = vec![0.0; self.root_lb.len()];
+        let mut r_ub = vec![0.0; self.root_ub.len()];
+        top.bound_changes
+            .materialize_into(&mut self.node_changes_buf);
+        if !apply_node_bounds(
+            &self.root_lb,
+            &self.root_ub,
+            &self.node_changes_buf,
+            &mut r_lb,
+            &mut r_ub,
+        ) {
+            return None;
+        }
+        let r_max_iters = env.budget.remaining_lp_iters(self.metrics.lp_iters, 5_000) as u64;
+        if r_max_iters == 0 {
+            return None;
+        }
+        let r_cfg = LpConfig {
+            max_iters: r_max_iters,
+            time_limit_s: env.budget.lp_time_limit_s(0.15),
+            seed: env.config.seed.wrapping_add(self.nodes_processed),
+            ..LpConfig::default()
+        };
+        let r_basis = match top.basis.as_ref() {
+            Some(nb) => Some(nb.resolve(&mut self.basis_unpack_buf)),
+            None => self.root_basis.as_deref(),
+        };
+        let r_sol = self
+            .lp_solver
+            .solve_with_bounds(&r_lb, &r_ub, r_basis, &r_cfg);
+        self.metrics.lp_iters += r_sol.iters;
+        Some((r_sol, r_lb, r_ub))
+    }
+
     pub(super) fn drain_carried_into_open(&mut self) {
-        for slot in &mut self.carried_plunge {
-            if let Some(node) = slot.take() {
-                self.open_nodes.push(node);
+        for idx in 0..self.carried_plunge.len() {
+            if let Some(node) = self.carried_plunge[idx].take() {
+                self.push_open_node(node);
             }
         }
         self.carry_steps.fill(0);

@@ -8,6 +8,7 @@ use crate::index::NodeId;
 use crate::lp::Basis;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::replay_trace::EpochReason;
+use crate::search::bound_chain::BoundChain;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
@@ -15,7 +16,7 @@ use crate::search::leaf::{
     debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,
 };
 use crate::search::types::{
-    BoundChange, BranchDir, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
+    BoundChange, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
 };
 use crate::search::{BOUND_TOL, MAX_PLUNGE_DEPTH, TreeEnv, TreeState};
 use crate::toggles::Component;
@@ -102,7 +103,7 @@ pub(super) fn pop_adaptive_serial_node(st: &mut TreeState<'_, '_>) -> Option<Sea
     let mode = select_node_mode(st.inc.min_obj, cur_dual);
     if should_force_best_bound(mode, st.nodes_processed) && !st.open_nodes.is_empty() {
         if let Some(p_node) = st.active_plunge.take() {
-            st.open_nodes.push(p_node);
+            st.push_open_node(p_node);
         }
         st.plunge_steps = 0;
         return st.open_nodes.pop();
@@ -145,7 +146,7 @@ pub(super) fn push_adaptive_single_child(st: &mut TreeState<'_, '_>, child: Sear
         st.active_plunge = Some(child);
         st.plunge_steps += 1;
     } else {
-        st.open_nodes.push(child);
+        st.push_open_node(child);
         st.plunge_steps = 0;
     }
     st.record_open_nodes();
@@ -342,7 +343,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         0,
         (st.root_min_dual, st.root_min_dual),
         st.root_basis.clone(),
-        Vec::new(),
+        BoundChain::empty(),
         false,
     );
 
@@ -505,24 +506,29 @@ pub(super) fn seed_root_children(
                 parent_lp_obj: root_min_obj,
                 basis: root_basis,
             };
-            let (mut left, mut right) =
-                make_branch_children(&meta, Vec::new(), &mut st.next_node_id);
-            if let Some(dc) = down_cert_dual {
-                left.dual_bound = left.dual_bound.max(dc);
-            }
-            if let Some(uc) = up_cert_dual {
-                right.dual_bound = right.dual_bound.max(uc);
-            }
-            left.bound_changes
-                .extend(st.symmetry.orbital_fixings_for_zero_branch(
-                    &st.reduced,
-                    bvar,
-                    &st.root_lb,
-                    &st.root_ub,
-                    (env.debug_sol, &st.map.reduced_to_orig),
-                ));
-            st.open_nodes.push(left);
-            st.open_nodes.push(right);
+            let (mut left, mut right) = make_branch_children(
+                &meta,
+                &BoundChain::empty(),
+                Vec::new(),
+                &mut st.next_node_id,
+            );
+            left.dual_bound = left
+                .dual_bound
+                .max(down_cert_dual.unwrap_or(f64::NEG_INFINITY));
+            right.dual_bound = right
+                .dual_bound
+                .max(up_cert_dual.unwrap_or(f64::NEG_INFINITY));
+            left.bound_changes =
+                left.bound_changes
+                    .extend_with(st.symmetry.orbital_fixings_for_zero_branch(
+                        &st.reduced,
+                        bvar,
+                        &st.root_lb,
+                        &st.root_ub,
+                        (env.debug_sol, &st.map.reduced_to_orig),
+                    ));
+            st.push_open_node(left);
+            st.push_open_node(right);
             st.record_open_nodes();
             true
         }
@@ -550,12 +556,12 @@ pub(super) fn seed_root_children(
                 1,
                 (root_min_obj, child_dual),
                 Some(Arc::clone(root_basis)),
-                vec![BoundChange {
+                BoundChain::from_vec(vec![BoundChange {
                     col: var as u32,
                     is_lower,
                     bound,
                     from_rc_fix: from_cutoff,
-                }],
+                }]),
                 false,
             );
             true
@@ -577,24 +583,27 @@ pub(super) fn push_serial_branch_children(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     meta: &BranchParentMeta<'_>,
-    extra_changes: Vec<BoundChange>,
+    parent_chain: &BoundChain,
+    extra_delta: Vec<BoundChange>,
     cert_duals: (Option<f64>, Option<f64>),
 ) {
-    let (mut left, mut right) = make_branch_children(meta, extra_changes, &mut st.next_node_id);
-    if let Some(dc) = cert_duals.0 {
-        left.dual_bound = left.dual_bound.max(dc);
-    }
-    if let Some(uc) = cert_duals.1 {
-        right.dual_bound = right.dual_bound.max(uc);
-    }
-    left.bound_changes
-        .extend(st.symmetry.orbital_fixings_for_zero_branch(
-            &st.reduced,
-            meta.bvar,
-            &st.node_lb,
-            &st.node_ub,
-            (env.debug_sol, &st.map.reduced_to_orig),
-        ));
+    let (mut left, mut right) =
+        make_branch_children(meta, parent_chain, extra_delta, &mut st.next_node_id);
+    left.dual_bound = left
+        .dual_bound
+        .max(cert_duals.0.unwrap_or(f64::NEG_INFINITY));
+    right.dual_bound = right
+        .dual_bound
+        .max(cert_duals.1.unwrap_or(f64::NEG_INFINITY));
+    left.bound_changes =
+        left.bound_changes
+            .extend_with(st.symmetry.orbital_fixings_for_zero_branch(
+                &st.reduced,
+                meta.bvar,
+                &st.node_lb,
+                &st.node_ub,
+                (env.debug_sol, &st.map.reduced_to_orig),
+            ));
     let down_better = match cert_duals {
         (Some(dc), Some(uc)) => dc <= uc,
         _ => {
@@ -607,7 +616,7 @@ pub(super) fn push_serial_branch_children(
     } else {
         (right, left)
     };
-    st.open_nodes.push(other);
+    st.push_open_node(other);
     push_adaptive_single_child(st, preferred);
 }
 
@@ -618,26 +627,14 @@ pub(super) fn push_domain_fixed_child(
     child_depth: u32,
     objs: (f64, f64),
     basis: Option<Arc<Basis>>,
-    bound_changes: Vec<BoundChange>,
+    bound_changes: BoundChain,
     use_plunge: bool,
 ) {
-    let child = SearchNode {
-        id: NodeId(st.next_node_id),
-        parent_id,
-        depth: child_depth,
-        dual_bound: objs.1,
-        bound_changes,
-        basis,
-        branched_var: None,
-        branch_dir: BranchDir::Down,
-        parent_lp_obj: objs.0,
-        parent_frac: 0.5,
-    };
-    st.next_node_id += 1;
+    let child = st.make_domain_fixed_child(parent_id, child_depth, objs, basis, bound_changes);
     if use_plunge {
         push_adaptive_single_child(st, child);
     } else {
-        st.open_nodes.push(child);
+        st.push_open_node(child);
         st.record_open_nodes();
     }
 }

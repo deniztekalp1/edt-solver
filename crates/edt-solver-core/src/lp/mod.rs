@@ -3,6 +3,7 @@
 pub mod barrier;
 mod barrier_std;
 mod barrier_step;
+pub mod basis_compact;
 pub mod cholesky;
 mod cholesky_sym;
 pub mod crossover;
@@ -15,6 +16,7 @@ mod pricing;
 pub mod probe;
 mod safe_dual;
 
+pub use basis_compact::{NodeBasis, PackedBasis};
 pub use crossover::solve_lp_barrier_with_crossover;
 pub(crate) use crossover::solve_lp_barrier_with_crossover_profiled;
 pub use dual_simplex::DualSimplexSolver;

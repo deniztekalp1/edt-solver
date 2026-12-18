@@ -516,21 +516,16 @@ impl DualSimplexSolver {
         let can_reuse_factor = obj_override.is_none()
             && self.factor_valid
             && self.factor.num_etas() < refactor_freq / 2
-            && initial_basis.is_some_and(|b| {
-                b.basic_vars.len() == m
-                    && b.var_status.len() == total
-                    && b.basic_vars == self.basic_vars
-            });
+            && initial_basis.is_some_and(|b| b.matches_basic_set(&self.basic_vars, total));
 
         if can_reuse_factor && let Some(b) = initial_basis {
             self.solve_telemetry.warm_starts = 1;
             self.sync_basic_bounds();
-            self.var_status.copy_from_slice(&b.var_status);
-            if let Some(ref w) = b.dse_weights
-                && w.len() == m
-            {
-                self.dse_weights.copy_from_slice(w);
-            }
+            b.apply_reused_status_and_weights(
+                &self.basic_vars,
+                &mut self.var_status,
+                &mut self.dse_weights,
+            );
             self.align_nonbasic_statuses();
         } else {
             match initial_basis {
@@ -3427,5 +3422,75 @@ mod tests {
                 + tel.refactor_numerical
                 + tel.refactor_certificate
         );
+    }
+
+    #[test]
+    fn packed_basis_warm_start_reuses_lu_factor_across_permuted_basic_order() {
+        // Row 0 forces x1 >= 3 and row 1 forces x0 >= 2, so the solver places [x1, x0]
+        // (descending variable order) in `basic_vars`, while `PackedBasis::unpack` emits
+        // ascending `[x0, x1]`. Reusing the unpacked basis must hit `can_reuse_factor`.
+        let prob = MipProblem::new(
+            "permuted_pack_reuse".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 2.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 3.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 3.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(1)],
+                    vals: vec![1.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 2.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0)],
+                    vals: vec![1.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let cfg = LpConfig::default();
+        let sol1 = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(sol1.status, LpStatus::Optimal);
+        assert!((sol1.obj_value - 13.0).abs() <= 1e-8);
+        let _ = solver.take_telemetry();
+
+        let packed = crate::lp::PackedBasis::from_basis(&sol1.basis, true);
+        let unpacked = packed.unpack();
+        assert_eq!(unpacked.basic_vars, vec![0, 1]);
+        assert_eq!(sol1.basis.basic_vars, vec![1, 0]);
+        assert!(unpacked.matches_basic_set(&sol1.basis.basic_vars, 4));
+
+        // Re-solve with slightly tightened bounds using the permuted unpacked basis.
+        let lb2 = vec![2.5, 3.5];
+        let sol2 = solver.solve_with_bounds(&lb2, &lp.col_ub, Some(&unpacked), &cfg);
+        assert_eq!(sol2.status, LpStatus::Optimal);
+        assert!((sol2.obj_value - 15.5).abs() <= 1e-8);
+        assert!(sol2.safe_dual_bound.is_some());
+        let tel2 = solver.take_telemetry();
+        assert_eq!(tel2.warm_starts, 1);
+        assert_eq!(tel2.refactor_basis_change, 0);
     }
 }

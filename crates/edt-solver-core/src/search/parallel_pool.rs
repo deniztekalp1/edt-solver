@@ -193,6 +193,8 @@ impl ParallelTreePool {
                 fbbt: FbbtWork::new(num_rows),
                 node_lb: vec![0.0; num_cols],
                 node_ub: vec![0.0; num_cols],
+                node_changes_buf: Vec::new(),
+                basis_unpack_buf: None,
             };
             let thread_static = Arc::clone(&shared_static);
             let thread_shared = Arc::clone(&shared);

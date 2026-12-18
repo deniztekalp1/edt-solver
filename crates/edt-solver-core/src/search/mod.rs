@@ -8,6 +8,7 @@
 //! - Reduced-cost fixing at root and child nodes, plus true root restarts.
 //! - Root and periodic primal heuristics (rounding, diving, Feasibility Jump, RENS, RINS, 1-opt polish).
 
+mod bound_chain;
 mod branching;
 mod conflict;
 mod conflict_farkas;
@@ -71,7 +72,7 @@ use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_state::check_stop_limits;
 use crate::search::types::{
-    IncumbentTracker, Pseudocosts, SearchNode, is_objective_integral, to_min_obj,
+    BoundChange, IncumbentTracker, Pseudocosts, SearchNode, is_objective_integral, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::trace_log::TraceLog;
@@ -118,6 +119,8 @@ struct TreeState<'a, 'b> {
     root_ub: Vec<f64>,
     node_lb: Vec<f64>,
     node_ub: Vec<f64>,
+    node_changes_buf: Vec<BoundChange>,
+    basis_unpack_buf: Option<Basis>,
     sb_scratch: SbScratch,
     fbbt: FbbtWork,
     symmetry: SymmetryData,
@@ -203,6 +206,8 @@ impl<'a, 'b> TreeState<'a, 'b> {
             has_continuous: ready.has_continuous,
             node_lb: root_lb.clone(),
             node_ub: root_ub.clone(),
+            node_changes_buf: Vec::new(),
+            basis_unpack_buf: None,
             sb_scratch,
             root_lb,
             root_ub,
@@ -415,12 +420,7 @@ pub fn run_branch_and_bound_with_trace(
                 LoopControl::FallthroughToSerial => {}
             }
         }
-        for (slot, carry) in st.carried_plunge.iter_mut().enumerate() {
-            if let Some(node) = carry.take() {
-                st.open_nodes.push(node);
-                st.carry_steps[slot] = 0;
-            }
-        }
+        st.drain_carried_into_open();
         if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {
             break;
         }
@@ -776,7 +776,7 @@ mod tests {
             parent_id: None,
             depth: 1,
             dual_bound,
-            bound_changes: Vec::new(),
+            bound_changes: bound_chain::BoundChain::empty(),
             basis: None,
             branched_var: None,
             branch_dir: BranchDir::Down,

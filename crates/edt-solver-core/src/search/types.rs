@@ -2,7 +2,7 @@
 
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpMethod, LpProblem, LpSolution};
+use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
@@ -10,6 +10,7 @@ use crate::profiler::ComponentProfiler;
 #[allow(unused_imports)]
 pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
 use crate::replay_trace::ReplayTrace;
+use crate::search::bound_chain::BoundChain;
 use crate::search::heuristics::verify_original_solution;
 use crate::search::{
     ABS_GAP_TOL, BOUND_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL,
@@ -101,9 +102,9 @@ pub type CutHook<'a> = &'a mut dyn FnMut(&mut CutHookArgs<'_, '_>) -> usize;
 /// Single bound tightening applied on the path from root to a B&B node.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BoundChange {
+    pub(super) bound: f64,
     pub(super) col: u32,
     pub(super) is_lower: bool,
-    pub(super) bound: f64,
     pub(super) from_rc_fix: bool,
 }
 
@@ -121,10 +122,10 @@ pub(super) struct SearchNode {
     pub(super) depth: u32,
     /// Provably valid lower bound in minimization canonical form.
     pub(super) dual_bound: f64,
-    /// Path of bound changes from the root bounds.
-    pub(super) bound_changes: Vec<BoundChange>,
-    /// Parent's optimal basis for warm-starting Dual Simplex.
-    pub(super) basis: Option<Arc<Basis>>,
+    /// Persistent root-to-node bound-change chain.
+    pub(super) bound_changes: BoundChain,
+    /// Parent's optimal basis for warm-starting Dual Simplex (full on plunge, compact when queued).
+    pub(super) basis: Option<NodeBasis>,
     /// Branching metadata for pseudocost updates.
     pub(super) branched_var: Option<usize>,
     pub(super) branch_dir: BranchDir,
@@ -139,7 +140,7 @@ impl SearchNode {
             parent_id: None,
             depth,
             dual_bound,
-            bound_changes: Vec::new(),
+            bound_changes: BoundChain::empty(),
             basis: None,
             branched_var: None,
             branch_dir: BranchDir::Down,
@@ -300,7 +301,8 @@ pub(super) struct BranchParentMeta<'a> {
 /// Builds `(left_down, right_up)` child nodes for branching on `meta.bvar`.
 pub(super) fn make_branch_children(
     meta: &BranchParentMeta<'_>,
-    base_changes: Vec<BoundChange>,
+    parent_chain: &BoundChain,
+    extra_delta: Vec<BoundChange>,
     next_node_id: &mut u64,
 ) -> (SearchNode, SearchNode) {
     let fl = meta.x_val.floor();
@@ -308,8 +310,8 @@ pub(super) fn make_branch_children(
     let frac_down = (meta.x_val - fl).max(1e-6);
     let frac_up = (cl - meta.x_val).max(1e-6);
 
-    let mut left_changes = base_changes.clone();
-    left_changes.push(BoundChange {
+    let shared_prefix = parent_chain.extend_with(extra_delta);
+    let left_changes = shared_prefix.push_one(BoundChange {
         col: meta.bvar as u32,
         is_lower: false,
         bound: fl,
@@ -321,7 +323,7 @@ pub(super) fn make_branch_children(
         depth: meta.depth + 1,
         dual_bound: meta.dual_bound,
         bound_changes: left_changes,
-        basis: Some(Arc::clone(meta.basis)),
+        basis: Some(NodeBasis::Full(Arc::clone(meta.basis))),
         branched_var: Some(meta.bvar),
         branch_dir: BranchDir::Down,
         parent_lp_obj: meta.parent_lp_obj,
@@ -329,8 +331,7 @@ pub(super) fn make_branch_children(
     };
     *next_node_id += 1;
 
-    let mut right_changes = base_changes;
-    right_changes.push(BoundChange {
+    let right_changes = shared_prefix.push_one(BoundChange {
         col: meta.bvar as u32,
         is_lower: true,
         bound: cl,
@@ -342,7 +343,7 @@ pub(super) fn make_branch_children(
         depth: meta.depth + 1,
         dual_bound: meta.dual_bound,
         bound_changes: right_changes,
-        basis: Some(Arc::clone(meta.basis)),
+        basis: Some(NodeBasis::Full(Arc::clone(meta.basis))),
         branched_var: Some(meta.bvar),
         branch_dir: BranchDir::Up,
         parent_lp_obj: meta.parent_lp_obj,

@@ -1,6 +1,6 @@
 use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
-use crate::lp::{LpConfig, LpStatus};
+use crate::lp::LpStatus;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
@@ -46,19 +46,19 @@ fn handle_worker_failure(
                     ..
                 } => {
                     assign_node_id(st, &mut sibling);
-                    st.open_nodes.push(sibling);
+                    st.push_open_node(sibling);
                 }
                 SlotStepKind::Incomplete { mut node, .. }
                 | SlotStepKind::UnresolvedNumerical(mut node) => {
                     assign_node_id(st, &mut node);
-                    st.open_nodes.push(node);
+                    st.push_open_node(node);
                 }
                 _ => {}
             }
         }
         if let Some(mut carry) = outcome.carry_next {
             assign_node_id(st, &mut carry);
-            st.open_nodes.push(carry);
+            st.push_open_node(carry);
         }
     }
     st.worker_failed = true;
@@ -162,7 +162,7 @@ pub(super) fn run_parallel_batch_step(
     let slot_iter_cap = match rem_global_lp {
         Some(rem) if rem < active_slots as u64 => {
             for (_, node) in occupied {
-                st.open_nodes.push(node);
+                st.push_open_node(node);
             }
             st.drain_carried_into_open();
             return LoopControl::FallthroughToSerial;
@@ -245,11 +245,13 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
             lp: &st.lp,
             debug_sol: env.debug_sol,
         };
+        node.bound_changes
+            .materialize_into(&mut st.node_changes_buf);
         learn_conflict_from_node(
             &model,
             &mut st.root_lb,
             &mut st.root_ub,
-            &node.bound_changes,
+            &st.node_changes_buf,
             true,
             &mut st.conflict_ws,
             (&mut st.fbbt, &mut st.conflicts),
@@ -337,7 +339,7 @@ fn merge_single_step(
             budget_throttled,
         } => {
             assign_node_id(st, &mut node);
-            st.open_nodes.push(node);
+            st.push_open_node(node);
             st.incomplete = true;
             if budget_throttled {
                 st.stop_reason = SolveStatus::IterationLimit;
@@ -409,7 +411,7 @@ fn merge_optimal_step(
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
             } else {
                 assign_node_id(st, &mut sibling);
-                st.open_nodes.push(sibling);
+                st.push_open_node(sibling);
                 st.record_open_nodes();
             }
             true
@@ -434,7 +436,7 @@ fn store_carried_plunge(
         return;
     }
     if st.incomplete {
-        st.open_nodes.push(carry);
+        st.push_open_node(carry);
         st.carry_steps[slot_idx] = 0;
         st.record_open_nodes();
         return;
@@ -453,7 +455,7 @@ fn store_carried_plunge(
         st.carried_plunge[slot_idx] = Some(carry);
         st.carry_steps[slot_idx] = new_steps;
     } else {
-        st.open_nodes.push(carry);
+        st.push_open_node(carry);
         st.carry_steps[slot_idx] = 0;
     }
     st.record_open_nodes();
@@ -545,7 +547,7 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
     {
         return;
     }
-    let Some(top) = st.open_nodes.peek() else {
+    let Some(top) = st.open_nodes.peek().cloned() else {
         return;
     };
     if st
@@ -556,30 +558,9 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
         return;
     }
     let top_id = top.id;
-    let mut r_lb = st.root_lb.clone();
-    let mut r_ub = st.root_ub.clone();
-    for bc in &top.bound_changes {
-        let c = bc.col as usize;
-        if bc.is_lower {
-            r_lb[c] = r_lb[c].max(bc.bound);
-        } else {
-            r_ub[c] = r_ub[c].min(bc.bound);
-        }
-    }
-    let r_max_iters = env.budget.remaining_lp_iters(st.metrics.lp_iters, 5_000) as u64;
-    if r_max_iters == 0 {
+    let Some((r_sol, r_lb, r_ub)) = st.solve_top_node_lp_for_rins(env, &top) else {
         return;
-    }
-    let r_cfg = LpConfig {
-        max_iters: r_max_iters,
-        time_limit_s: env.budget.lp_time_limit_s(0.15),
-        seed: env.config.seed.wrapping_add(st.nodes_processed),
-        ..LpConfig::default()
     };
-    let r_sol = st
-        .lp_solver
-        .solve_with_bounds(&r_lb, &r_ub, top.basis.as_deref(), &r_cfg);
-    st.metrics.lp_iters += r_sol.iters;
     if r_sol.status == LpStatus::Optimal && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         let rins_time = (rem_r * 0.08).min(0.25);
         let rins_budget = match env.budget.lp_iter_limit() {
@@ -634,6 +615,7 @@ fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
 mod tests {
     use super::*;
     use crate::index::ColIdx;
+    use crate::lp::LpConfig;
     use crate::presolve::PresolveMap;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
     use crate::search::parallel_pool::{
@@ -773,7 +755,7 @@ mod tests {
                     parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
-                    bound_changes: Vec::new(),
+                    bound_changes: crate::search::bound_chain::BoundChain::empty(),
                     basis: None,
                     branched_var: None,
                     branch_dir: BranchDir::Down,
@@ -789,7 +771,7 @@ mod tests {
                     parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
-                    bound_changes: Vec::new(),
+                    bound_changes: crate::search::bound_chain::BoundChain::empty(),
                     basis: None,
                     branched_var: None,
                     branch_dir: BranchDir::Up,
