@@ -54,7 +54,7 @@ mod worker;
 pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
 
 use crate::budget::Budget;
-use crate::cuts::{RootCutCache, ShadowCutPool};
+use crate::cuts::{CutScope, RootCutCache, ShadowCutPool};
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
@@ -164,12 +164,28 @@ struct TreeState<'a, 'b> {
     shadow: Option<ShadowCutPool>,
     cut_cache: RootCutCache,
     tree_cuts: TreeCutManageState,
+    lp_bounds_scope: CutScope,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
     #[inline]
     pub(super) fn lp(&self) -> &LpProblem {
         &self.lp_epoch.lp
+    }
+
+    fn compute_lp_bounds_scope(
+        root_rc_fixed_any: bool,
+        model_generation: u64,
+        inc_min_obj: Option<f64>,
+    ) -> CutScope {
+        if root_rc_fixed_any || model_generation > 0 {
+            match inc_min_obj {
+                Some(cutoff_min_obj) => CutScope::CutoffDependent { cutoff_min_obj },
+                None => CutScope::Local(crate::index::NodeId(0)),
+            }
+        } else {
+            CutScope::Global
+        }
     }
 
     fn from_root(
@@ -208,10 +224,16 @@ impl<'a, 'b> TreeState<'a, 'b> {
             ready.root_min_dual,
         );
         let sb_scratch = SbScratch::new(n, ready.lp.num_rows);
+        let lp_bounds_scope = Self::compute_lp_bounds_scope(
+            ready.root_rc_fixed_any,
+            ready.cut_cache.pool.model_generation(),
+            ready.inc.min_obj,
+        );
         let lp_epoch = build_initial_lp_epoch(
             ready.lp,
             ready.lp_solver.shared_model(),
             &mut ready.cut_cache,
+            lp_bounds_scope,
             pool_enabled,
         );
         let tree_cuts =
@@ -270,6 +292,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             shadow: ready.shadow,
             cut_cache: ready.cut_cache,
             tree_cuts,
+            lp_bounds_scope,
         };
         (state, root_primal, root_basis, root_obj)
     }

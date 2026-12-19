@@ -179,6 +179,21 @@ impl CutScope {
     }
 
     #[inline]
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Global, s) | (s, Self::Global) if s.is_global_repository_eligible() => Some(s),
+            (
+                Self::CutoffDependent { cutoff_min_obj: a },
+                Self::CutoffDependent { cutoff_min_obj: b },
+            ) => Some(Self::CutoffDependent {
+                cutoff_min_obj: a.min(b),
+            }),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(crate) fn covers(self, other: Self) -> bool {
         match (self, other) {
             (Self::Global, _) => true,
@@ -213,6 +228,16 @@ impl GlobalCut {
             cut,
             scope: CutScope::Global,
         }
+    }
+
+    #[must_use]
+    pub const fn cut(&self) -> &Cut {
+        &self.cut
+    }
+
+    #[must_use]
+    pub const fn scope(&self) -> CutScope {
+        self.scope
     }
 
     #[must_use]
@@ -256,6 +281,10 @@ pub struct CutPolicy {
     pub tree_purge_max_fallback_rate: f64,
     pub tree_pool_min_efficacy: f64,
     pub tree_pool_max_reactivate: usize,
+    pub tree_fresh_max_depth: u32,
+    pub tree_fresh_min_efficacy: f64,
+    pub tree_fresh_max_add: usize,
+    pub tree_fresh_pool_yield_threshold: usize,
 }
 
 impl Default for CutPolicy {
@@ -273,6 +302,10 @@ impl Default for CutPolicy {
             tree_purge_max_fallback_rate: 0.20,
             tree_pool_min_efficacy: 0.02,
             tree_pool_max_reactivate: 16,
+            tree_fresh_max_depth: 4,
+            tree_fresh_min_efficacy: 0.05,
+            tree_fresh_max_add: 6,
+            tree_fresh_pool_yield_threshold: 4,
         }
     }
 }
@@ -391,6 +424,24 @@ impl RootCutCache {
 
     fn store_precomp(&mut self, model_generation: u64, pre: RootCutPrecomp) {
         self.precomp = Some((model_generation, pre));
+    }
+
+    fn ensure_precomp(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        orig_num_rows: usize,
+        toggles: &SolverToggles,
+    ) -> Option<&mut RootCutPrecomp> {
+        let cur_gen = self.pool.model_generation();
+        let valid = self.precomp.as_ref().is_some_and(|(g, pre)| {
+            *g == cur_gen && pre.orig_num_rows == orig_num_rows && pre.is_int.len() == lp.num_cols
+        });
+        if !valid {
+            let built = RootCutPrecomp::build(reduced, lp, orig_num_rows, toggles)?;
+            self.precomp = Some((cur_gen, built));
+        }
+        self.precomp.as_mut().map(|(_, pre)| pre)
     }
 }
 
