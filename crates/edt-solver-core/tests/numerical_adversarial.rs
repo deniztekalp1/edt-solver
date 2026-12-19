@@ -103,6 +103,7 @@ fn search_cfg(threads: usize, sb: bool, heur: bool) -> SearchConfig {
         allow_submip: false,
         toggles: SolverToggles::default(),
         lp_method: edt_solver_core::lp::LpMethod::Auto,
+        shadow_cut_pool: false,
     }
 }
 

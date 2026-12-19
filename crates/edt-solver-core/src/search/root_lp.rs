@@ -290,6 +290,7 @@ pub(super) fn resolve_unbounded_root_lp(
         allow_submip: false,
         toggles: env.config.toggles.clone(),
         lp_method: LpMethod::DualSimplex,
+        shadow_cut_pool: false,
     };
     let feas_prob = SearchProblem {
         orig: &feas_orig,

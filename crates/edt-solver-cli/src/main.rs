@@ -123,6 +123,9 @@ struct SolveArgs {
     /// Root LP algorithm (`auto`, `dual`, or `barrier`).
     #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
     lp_method: LpMethodArg,
+    /// Opt-in read-only shadow cut pool study (retains unselected/retired cuts and emits telemetry).
+    #[arg(long)]
+    shadow_cut_pool: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -301,6 +304,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         replay_trace: args.replay_trace.is_some().then_some(ReplayTraceConfig {
             max_bytes: args.replay_trace_max_bytes,
         }),
+        shadow_cut_pool: args.shadow_cut_pool,
     };
 
     let mut live_trace = args

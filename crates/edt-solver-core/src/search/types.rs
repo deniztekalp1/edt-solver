@@ -1,6 +1,7 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
 use crate::budget::Budget;
+use crate::cuts::ShadowCutPool;
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis};
 use crate::paranoia::DebugSolution;
@@ -49,6 +50,8 @@ pub struct SearchConfig {
     pub toggles: SolverToggles,
     /// Root LP algorithm selection policy.
     pub lp_method: LpMethod,
+    /// Opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
+    pub shadow_cut_pool: bool,
 }
 
 /// Output produced by the B&B engine (in original problem space).
@@ -85,6 +88,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub trace: &'a mut TraceLog<'b>,
     pub primal_orig: Option<f64>,
     pub is_secondary_pass: bool,
+    pub shadow: Option<&'a mut ShadowCutPool>,
 }
 
 impl std::fmt::Debug for CutHookArgs<'_, '_> {

@@ -255,6 +255,56 @@ pub struct PresolvePassStats {
     pub time_s: f64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShadowDepthStats {
+    pub vertices_scanned: u64,
+    pub vertices_with_viol: u64,
+    pub total_viols: u64,
+    pub mean_max_efficacy: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShadowFamilyStats {
+    pub stored: u64,
+    pub reused_distinct: u64,
+    pub total_viols: u64,
+    pub mean_nnz: f64,
+    pub mean_efficacy: f64,
+}
+
+/// Read-only shadow cut pool study summary (emitted only when `--shadow-cut-pool` is enabled).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShadowCutReport {
+    pub stored_unselected: u64,
+    pub stored_retired: u64,
+    pub dedup_dropped: u64,
+    pub cap_dropped: u64,
+    pub model_resets: u64,
+    pub peak_cuts: usize,
+    pub peak_nnz: usize,
+    pub mean_density_nnz: f64,
+    pub vertices_scanned: u64,
+    pub scan_nnz_touched: u64,
+    pub scan_time_s: f64,
+    pub reused_distinct_total: u64,
+    pub reused_distinct_retired: u64,
+    pub reused_distinct_unselected: u64,
+    pub cuts_for_80pct_viols: usize,
+    pub cuts_for_95pct_viols: usize,
+    pub reuse_dist_p50: Option<u64>,
+    pub reuse_dist_p90: Option<u64>,
+    pub reuse_dist_max: Option<u64>,
+    pub by_depth: BTreeMap<String, ShadowDepthStats>,
+    pub by_family: BTreeMap<String, ShadowFamilyStats>,
+    pub simulated_epoch_changes: BTreeMap<String, u64>,
+    pub isolated_probes: u64,
+    pub isolated_probes_with_gain: u64,
+    pub isolated_probes_infeasible: u64,
+    pub isolated_mean_bound_gain: f64,
+    pub isolated_max_bound_gain: f64,
+    pub isolated_mean_probe_iters: f64,
+}
+
 /// Fine-grained subsystem telemetry for evidence-based ablation and profiling.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubsystemTelemetry {
@@ -280,6 +330,8 @@ pub struct SubsystemTelemetry {
     pub search: SearchTelemetry,
     #[serde(default)]
     pub profiler: BTreeMap<String, ComponentProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_cuts: Option<ShadowCutReport>,
 }
 
 impl SubsystemTelemetry {
@@ -781,6 +833,7 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -792,20 +845,14 @@ mod tests {
         assert_eq!(out.status, SolveStatus::Optimal);
         assert!(out.nodes > 1);
 
-        let s = &out.telemetry.search;
-        let lp = &out.telemetry.lp;
-        assert!(s.root_bound_before_cuts.is_some());
-        assert!(s.root_bound_after_cuts.is_some());
+        let (s, lp) = (&out.telemetry.search, &out.telemetry.lp);
+        assert!(s.root_bound_before_cuts.is_some() && s.root_bound_after_cuts.is_some());
         assert!(s.time_to_first_feasible_s.is_some());
-        assert!(s.strong_branch_calls >= 1);
-        assert!(s.strong_branch_lp_iters >= 1);
+        assert!(s.strong_branch_calls >= 1 && s.strong_branch_lp_iters >= 1);
         assert!(s.strong_branch_time_s >= 0.0 && s.strong_branch_time_s.is_finite());
-        assert!(s.peak_open_nodes >= 1);
-        assert!(s.max_depth >= 1);
-        assert!(s.nodes_integral >= 1);
+        assert!(s.peak_open_nodes >= 1 && s.max_depth >= 1 && s.nodes_integral >= 1);
         assert!(s.nodes_pruned_bound + s.nodes_pruned_infeasible >= 1);
-        assert!(lp.solves >= 2);
-        assert!(lp.warm_starts >= 1);
+        assert!(lp.solves >= 2 && lp.warm_starts >= 1);
     }
 
     #[test]

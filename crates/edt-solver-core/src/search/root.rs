@@ -1,6 +1,7 @@
 //! Root-node solve pipeline: pre-LP Feasibility Jump, root LP, cuts, and handoff to B&B.
 
 use crate::budget::{Budget, Timer, is_interrupted};
+use crate::cuts::ShadowCutPool;
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
@@ -44,6 +45,7 @@ pub(super) struct RootReady {
     pub(super) metrics: SearchMetrics,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
+    pub(super) shadow: Option<ShadowCutPool>,
 }
 
 impl RootReady {
@@ -66,6 +68,7 @@ impl RootReady {
             metrics: st.metrics,
             debug_sol: st.debug_sol,
             root_rc_fixed_any: st.root_rc_fixed_any,
+            shadow: st.shadow,
         }
     }
 }
@@ -95,6 +98,7 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) best_root_cut_obj: f64,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
+    pub(super) shadow: Option<ShadowCutPool>,
 }
 
 pub(super) struct RootIterData {
@@ -150,13 +154,21 @@ pub(super) fn solve_root_with_restarts(
         best_root_cut_obj: f64::NEG_INFINITY,
         debug_sol: env.debug_sol.cloned(),
         root_rc_fixed_any: false,
+        shadow: env.config.shadow_cut_pool.then(ShadowCutPool::new),
+    };
+
+    let finish_root = |shadow: Option<ShadowCutPool>, mut out: Box<SearchOutput>| {
+        if let Some(s) = shadow {
+            out.telemetry.shadow_cuts = Some(s.into_report());
+        }
+        RootOutcome::Finished(out)
     };
 
     let mut restart_idx = 0u32;
     loop {
         let mut iter = match solve_root_lp_phase(env, &mut st, restart_idx) {
             Ok(d) => d,
-            Err(out) => return RootOutcome::Finished(out),
+            Err(out) => return finish_root(st.shadow, out),
         };
 
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
@@ -164,7 +176,7 @@ pub(super) fn solve_root_with_restarts(
         if let Some(early) =
             apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, &mut cut_hook)
         {
-            return RootOutcome::Finished(early);
+            return finish_root(st.shadow, early);
         }
 
         let this_min_dual = round_min_dual(
@@ -201,14 +213,17 @@ pub(super) fn solve_root_with_restarts(
             && gap_closed(best_min, st.root_min_dual)
         {
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            return RootOutcome::Finished(Box::new(st.metrics.finish(
-                SolveStatus::Optimal,
-                st.inc.orig_obj,
-                st.inc.orig_obj,
-                st.inc.orig_sol,
-                1,
-                st.trace.events(),
-            )));
+            return finish_root(
+                st.shadow,
+                Box::new(st.metrics.finish(
+                    SolveStatus::Optimal,
+                    st.inc.orig_obj,
+                    st.inc.orig_obj,
+                    st.inc.orig_sol,
+                    1,
+                    st.trace.events(),
+                )),
+            );
         }
 
         let mut fbbt = FbbtWork::new(iter.lp.num_rows);
@@ -221,7 +236,7 @@ pub(super) fn solve_root_with_restarts(
             &mut cut_hook,
         ) {
             Ok(fixed) => fixed,
-            Err(out) => return RootOutcome::Finished(out),
+            Err(out) => return finish_root(st.shadow, out),
         };
         st.root_rc_fixed_any |= total_rc_fixed > 0;
 
@@ -229,7 +244,7 @@ pub(super) fn solve_root_with_restarts(
             RestartAction::Restart => {
                 restart_idx += 1;
             }
-            RestartAction::Finished(out) => return RootOutcome::Finished(out),
+            RestartAction::Finished(out) => return finish_root(st.shadow, out),
             RestartAction::Proceed => {
                 paranoia_check_root_state(env, &st, &iter.lp, false, "root_handoff_to_bnb");
                 return RootOutcome::Ready(Box::new(RootReady::from_state(st, iter, fbbt)));
@@ -466,6 +481,7 @@ fn apply_root_cuts_phase(
         trace: st.trace,
         primal_orig: st.inc.orig_obj,
         is_secondary_pass: restart_idx > 0,
+        shadow: st.shadow.as_mut(),
     });
     st.metrics.cuts_applied += added as u64;
     if added == 0 {

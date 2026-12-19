@@ -458,6 +458,7 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
+            shadow_cut_pool: false,
         }
     }
 
@@ -520,6 +521,7 @@ mod tests {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,
+            shadow: None,
         };
 
         let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));
