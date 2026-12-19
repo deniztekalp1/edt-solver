@@ -25,14 +25,12 @@ mod zero_half;
 
 pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
 pub use shadow::ShadowCutPool;
-pub use store::{
-    CutId, CutLocation, CutPolicy, CutPoolLimits, CutScope, GlobalCut, GlobalCutPool, StoredCut,
-};
+pub use store::{GlobalCutPool, StoredCut};
 
 use crate::budget::Budget;
 use crate::cuts::manage::AppliedRound;
 use crate::cuts::pool::RootCutPrecomp;
-use crate::index::ColIdx;
+use crate::index::{ColIdx, NodeId};
 use crate::lp::{Basis, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
@@ -111,6 +109,124 @@ pub(super) struct VubInfo {
     pub(super) bin_col: usize,
     pub(super) coeff: f64,
     pub(super) const_ub: f64,
+}
+
+/// Stable identifier of a cut stored in [`GlobalCutPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CutId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CutScope {
+    /// Valid for every integer-feasible solution of the current reduced model.
+    Global,
+    /// Valid for every integer-feasible solution with minimization objective `< cutoff_min_obj`.
+    CutoffDependent { cutoff_min_obj: f64 },
+    /// Valid only inside the subtree rooted at the given B&B node.
+    Local(NodeId),
+}
+
+impl CutScope {
+    #[inline]
+    #[must_use]
+    pub const fn is_global_repository_eligible(self) -> bool {
+        !matches!(self, Self::Local(_))
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_valid_for_cutoff(self, cur_inc_min_obj: Option<f64>) -> bool {
+        match self {
+            Self::Global => true,
+            Self::CutoffDependent { cutoff_min_obj } => {
+                cur_inc_min_obj.is_some_and(|inc| inc <= cutoff_min_obj + 1e-9)
+            }
+            Self::Local(_) => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn covers(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Global, _) => true,
+            (
+                Self::CutoffDependent { cutoff_min_obj: a },
+                Self::CutoffDependent { cutoff_min_obj: b },
+            ) => a >= b - 1e-9,
+            _ => false,
+        }
+    }
+}
+
+/// Certified globally insertable cut (never [`CutScope::Local`]).
+#[derive(Debug, Clone)]
+pub struct GlobalCut {
+    cut: Cut,
+    scope: CutScope,
+}
+
+impl GlobalCut {
+    #[must_use]
+    pub fn try_certify(cut: Cut, scope: CutScope) -> Option<Self> {
+        if !scope.is_global_repository_eligible() {
+            return None;
+        }
+        Some(Self { cut, scope })
+    }
+
+    #[must_use]
+    pub const fn global(cut: Cut) -> Self {
+        Self {
+            cut,
+            scope: CutScope::Global,
+        }
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (Cut, CutScope) {
+        (self.cut, self.scope)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutLocation {
+    Pooled { pool_age: u16 },
+    InLp { lp_row: usize, lp_age: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutPoolLimits {
+    pub max_cuts: usize,
+    pub max_nnz: usize,
+}
+
+impl Default for CutPoolLimits {
+    fn default() -> Self {
+        Self {
+            max_cuts: 8_192,
+            max_nnz: 2_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CutPolicy {
+    pub root_lp_age_limit: u16,
+    pub pool_age_limit: u16,
+    pub limits: CutPoolLimits,
+    pub degenerate_slack_tol: f64,
+    pub min_reactivate_efficacy: f64,
+}
+
+impl Default for CutPolicy {
+    fn default() -> Self {
+        Self {
+            root_lp_age_limit: 2,
+            pool_age_limit: 20,
+            limits: CutPoolLimits::default(),
+            degenerate_slack_tol: 1e-6,
+            min_reactivate_efficacy: MIN_EFFICACY,
+        }
+    }
 }
 
 /// Mapping from active LP cut rows `orig_num_rows..lp.num_rows` to [`CutId`]s in [`GlobalCutPool`].
@@ -272,6 +388,7 @@ fn sync_existing_lp_cuts(
     cache: &mut RootCutCache,
     orig_num_rows: usize,
     scope: CutScope,
+    pool_enabled: bool,
 ) {
     let cur_cuts = lp.num_rows.saturating_sub(orig_num_rows);
     if cache.active.orig_num_rows == orig_num_rows && cache.active.row_cuts.len() == cur_cuts {
@@ -279,10 +396,15 @@ fn sync_existing_lp_cuts(
     }
     cache.active.orig_num_rows = orig_num_rows;
     if cache.active.row_cuts.len() > cur_cuts {
-        cache.active.row_cuts.truncate(cur_cuts);
+        for id in cache.active.truncate_to_lp_rows(lp.num_rows) {
+            cache.pool.retire_from_lp(id, false);
+        }
     }
     for r in (orig_num_rows + cache.active.row_cuts.len())..lp.num_rows {
-        if let Some(id) = cache.pool.insert_lp_row(lp, r, "prior", scope) {
+        if let Some(id) = cache
+            .pool
+            .insert_lp_row(lp, r, "prior", scope, pool_enabled)
+        {
             cache.active.push(id);
         }
     }
@@ -322,6 +444,7 @@ fn apply_selected_cuts(
     cache: &mut RootCutCache,
     selected: Vec<(Option<CutId>, Cut)>,
     scope: CutScope,
+    pool_enabled: bool,
 ) -> AppliedRound {
     let first_new_row = lp.num_rows;
     let empty = AppliedRound {
@@ -377,9 +500,7 @@ fn apply_selected_cuts(
             let Some(gcut) = GlobalCut::try_certify(cut, scope) else {
                 continue;
             };
-            let id = cache.pool.insert(gcut);
-            cache.pool.mark_in_lp(id, lp_row, false);
-            id
+            cache.pool.insert_in_lp(gcut, lp_row, pool_enabled)
         };
         cache.active.push(id);
     }
@@ -1133,13 +1254,13 @@ mod tests {
         lp.add_row(&[0], &[1.0], f64::NEG_INFINITY, 5.0);
         basis.extend_for_new_rows(lp.num_cols, 1);
         let mut cache = RootCutCache::default();
-        sync_existing_lp_cuts(&lp, &mut cache, orig_m, CutScope::Global);
+        sync_existing_lp_cuts(&lp, &mut cache, orig_m, CutScope::Global, true);
         let zero_duals = vec![0.0; lp.num_rows];
 
         let min_lp_age = cache.pool.policy().root_lp_age_limit;
         cache
             .pool
-            .update_lp_activity(&lp, &basis, &sol0.primal, &zero_duals, &cache.active);
+            .update_lp_activity(&lp, &basis, &sol0.primal, &zero_duals, &cache.active, true);
         assert_eq!(
             purge_pool_cuts_with_duals(
                 &mut lp,
@@ -1161,7 +1282,7 @@ mod tests {
 
         cache
             .pool
-            .update_lp_activity(&lp, &basis, &sol0.primal, &zero_duals, &cache.active);
+            .update_lp_activity(&lp, &basis, &sol0.primal, &zero_duals, &cache.active, true);
         assert_eq!(
             purge_pool_cuts_with_duals(
                 &mut lp,
@@ -2412,7 +2533,7 @@ mod tests {
         let mut sol = solve_lp(&lp, &LpConfig::default());
         assert_eq!(sol.status, LpStatus::Optimal);
         let mut cache = RootCutCache::default();
-        sync_existing_lp_cuts(&lp, &mut cache, 1, CutScope::Global);
+        sync_existing_lp_cuts(&lp, &mut cache, 1, CutScope::Global, true);
         let purge = purge_pool_cuts_with_duals(
             &mut lp,
             &mut sol.basis,
@@ -2517,6 +2638,7 @@ mod tests {
             &mut pctx,
         );
         assert!(added > 0);
+        assert_eq!(tel.cut_pool.pool_inserted, 0);
         assert_eq!(tel.cut_pool.pool_reentered, 0);
         assert_eq!(tel.cut_pool.lp_retired_to_pool, 0);
     }

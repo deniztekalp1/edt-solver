@@ -89,9 +89,14 @@ pub(super) fn finish_optimal_round(
         shadow.observe_root_vertex(lp, basis, &state.cur_primal, new_obj);
     }
 
-    cache
-        .pool
-        .update_lp_activity(lp, basis, &sol.primal, &sol.row_duals, &cache.active);
+    cache.pool.update_lp_activity(
+        lp,
+        basis,
+        &sol.primal,
+        &sol.row_duals,
+        &cache.active,
+        ctx.pool_enabled,
+    );
     let sf = pctx
         .shadow
         .as_deref_mut()
@@ -436,7 +441,7 @@ pub(crate) fn run_root_cut_loop_profiled(
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
     let scope = active_cut_scope(pctx.use_cutoff_scope, pctx.cur_inc_min_obj);
     cache.ensure_generation(pctx.model_generation, orig_num_rows);
-    sync_existing_lp_cuts(lp, cache, orig_num_rows, scope);
+    sync_existing_lp_cuts(lp, cache, orig_num_rows, scope, pool_enabled);
     purge_prior_lp_cuts(
         lp,
         basis,
@@ -598,5 +603,13 @@ fn separate_and_apply_round(
         .iter()
         .map(|&i| (cand_pool_id[i], candidates[i].clone()))
         .collect();
-    apply_selected_cuts(env, target.lp, target.basis, target.cache, selected, scope)
+    apply_selected_cuts(
+        env,
+        target.lp,
+        target.basis,
+        target.cache,
+        selected,
+        scope,
+        pool_enabled,
+    )
 }

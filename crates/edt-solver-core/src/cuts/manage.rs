@@ -409,7 +409,7 @@ pub(super) fn prepare_round_capacity(
             PurgeParams {
                 orig_num_rows,
                 min_lp_age: 1,
-                protect_degenerate: true,
+                protect_degenerate: retain_in_pool,
                 retain_in_pool,
             },
             shadow_fams,

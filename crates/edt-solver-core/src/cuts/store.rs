@@ -1,126 +1,8 @@
-use crate::cuts::{ActiveCutTable, Cut, MIN_EFFICACY};
-use crate::index::NodeId;
+use crate::cuts::ActiveCutTable;
+pub use crate::cuts::{Cut, CutId, CutLocation, CutPolicy, CutPoolLimits, CutScope, GlobalCut};
 use crate::lp::{Basis, LpProblem};
 use crate::stats::CutPoolTelemetry;
 use std::collections::BTreeMap;
-
-/// Stable identifier of a cut stored in [`GlobalCutPool`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CutId(pub u32);
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CutScope {
-    /// Valid for every integer-feasible solution of the current reduced model.
-    Global,
-    /// Valid for every integer-feasible solution with minimization objective `< cutoff_min_obj`.
-    CutoffDependent { cutoff_min_obj: f64 },
-    /// Valid only inside the subtree rooted at the given B&B node.
-    Local(NodeId),
-}
-
-impl CutScope {
-    #[inline]
-    #[must_use]
-    pub const fn is_global_repository_eligible(self) -> bool {
-        !matches!(self, Self::Local(_))
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn is_valid_for_cutoff(self, cur_inc_min_obj: Option<f64>) -> bool {
-        match self {
-            Self::Global => true,
-            Self::CutoffDependent { cutoff_min_obj } => {
-                cur_inc_min_obj.is_some_and(|inc| inc <= cutoff_min_obj + 1e-9)
-            }
-            Self::Local(_) => false,
-        }
-    }
-
-    #[inline]
-    fn covers(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Global, _) => true,
-            (
-                Self::CutoffDependent { cutoff_min_obj: a },
-                Self::CutoffDependent { cutoff_min_obj: b },
-            ) => a >= b - 1e-9,
-            _ => false,
-        }
-    }
-}
-
-/// Certified globally insertable cut (never [`CutScope::Local`]).
-#[derive(Debug, Clone)]
-pub struct GlobalCut {
-    cut: Cut,
-    scope: CutScope,
-}
-
-impl GlobalCut {
-    #[must_use]
-    pub fn try_certify(cut: Cut, scope: CutScope) -> Option<Self> {
-        if !scope.is_global_repository_eligible() {
-            return None;
-        }
-        Some(Self { cut, scope })
-    }
-
-    #[must_use]
-    pub const fn global(cut: Cut) -> Self {
-        Self {
-            cut,
-            scope: CutScope::Global,
-        }
-    }
-
-    #[must_use]
-    pub fn into_parts(self) -> (Cut, CutScope) {
-        (self.cut, self.scope)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CutLocation {
-    Pooled { pool_age: u16 },
-    InLp { lp_row: usize, lp_age: u16 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CutPoolLimits {
-    pub max_cuts: usize,
-    pub max_nnz: usize,
-}
-
-impl Default for CutPoolLimits {
-    fn default() -> Self {
-        Self {
-            max_cuts: 8_192,
-            max_nnz: 2_000_000,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CutPolicy {
-    pub root_lp_age_limit: u16,
-    pub pool_age_limit: u16,
-    pub limits: CutPoolLimits,
-    pub degenerate_slack_tol: f64,
-    pub min_reactivate_efficacy: f64,
-}
-
-impl Default for CutPolicy {
-    fn default() -> Self {
-        Self {
-            root_lp_age_limit: 2,
-            pool_age_limit: 20,
-            limits: CutPoolLimits::default(),
-            degenerate_slack_tol: 1e-6,
-            min_reactivate_efficacy: MIN_EFFICACY,
-        }
-    }
-}
 
 type CutBucketKey = (usize, u64);
 
@@ -284,12 +166,87 @@ impl GlobalCutPool {
             }
         }
 
+        self.insert_fresh(
+            cut,
+            scope,
+            norm,
+            key,
+            CutLocation::Pooled { pool_age: 0 },
+            true,
+        )
+    }
+
+    /// Inserts a cut that was just appended to the LP at `lp_row`, guaranteeing a unique `InLp`
+    /// [`CutId`] that never aliases an already-`InLp` cut or a strictly tighter `Pooled` cut.
+    pub fn insert_in_lp(
+        &mut self,
+        global_cut: GlobalCut,
+        lp_row: usize,
+        record_stats: bool,
+    ) -> CutId {
+        let (cut, scope) = global_cut.into_parts();
+        let norm = if cut.norm > 1e-12 {
+            cut.norm
+        } else {
+            cut.vals.iter().map(|v| v * v).sum::<f64>().sqrt()
+        };
+        let key = bucket_key(&cut.cols, &cut.vals, norm);
+        let new_norm_rhs = cut.rhs / norm.max(1e-12);
+
+        if record_stats && let Some(bucket) = self.buckets.get(&key) {
+            for &existing_id in bucket {
+                let Some(existing) = self.cuts.get_mut(&existing_id) else {
+                    continue;
+                };
+                if !matches!(existing.location, CutLocation::Pooled { .. }) {
+                    continue;
+                }
+                if !exact_coeffs_match(
+                    &existing.cols,
+                    &existing.vals,
+                    existing.norm,
+                    &cut.cols,
+                    &cut.vals,
+                    norm,
+                ) {
+                    continue;
+                }
+                let old_norm_rhs = existing.rhs / existing.norm.max(1e-12);
+                if (new_norm_rhs - old_norm_rhs).abs() <= 1e-9 {
+                    existing.scope = merge_more_general_scope(existing.scope, scope);
+                    existing.location = CutLocation::InLp { lp_row, lp_age: 0 };
+                    return existing_id;
+                }
+            }
+        }
+
+        self.insert_fresh(
+            cut,
+            scope,
+            norm,
+            key,
+            CutLocation::InLp { lp_row, lp_age: 0 },
+            record_stats,
+        )
+    }
+
+    fn insert_fresh(
+        &mut self,
+        cut: Cut,
+        scope: CutScope,
+        norm: f64,
+        key: CutBucketKey,
+        location: CutLocation,
+        record_stats: bool,
+    ) -> CutId {
         let id = CutId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
         let nnz = cut.cols.len();
         self.total_nnz += nnz;
-        self.stats.pool_inserted += 1;
-        self.stats.pool_peak_nnz = self.stats.pool_peak_nnz.max(self.total_nnz);
+        if record_stats {
+            self.stats.pool_inserted += 1;
+            self.stats.pool_peak_nnz = self.stats.pool_peak_nnz.max(self.total_nnz);
+        }
         self.cuts.insert(
             id,
             StoredCut {
@@ -300,7 +257,7 @@ impl GlobalCutPool {
                 rhs: cut.rhs,
                 norm,
                 scope,
-                location: CutLocation::Pooled { pool_age: 0 },
+                location,
                 active_solves: 0,
                 reactivations: 0,
                 dual_contrib: 0.0,
@@ -320,6 +277,7 @@ impl GlobalCutPool {
         row: usize,
         family: &'static str,
         scope: CutScope,
+        record_stats: bool,
     ) -> Option<CutId> {
         let start = lp.row_starts[row];
         let end = lp.row_starts[row + 1];
@@ -340,9 +298,7 @@ impl GlobalCutPool {
             },
             scope,
         )?;
-        let id = self.insert(gcut);
-        self.mark_in_lp(id, row, false);
-        Some(id)
+        Some(self.insert_in_lp(gcut, row, record_stats))
     }
 
     pub fn mark_in_lp(&mut self, id: CutId, lp_row: usize, is_reentry: bool) {
@@ -374,6 +330,7 @@ impl GlobalCutPool {
         primal: &[f64],
         row_duals: &[f64],
         active: &ActiveCutTable,
+        protect_degenerate: bool,
     ) {
         let n = lp.num_cols;
         let m = lp.num_rows;
@@ -388,8 +345,9 @@ impl GlobalCutPool {
             let slack = row_le_slack(lp, r, primal);
             let dual_abs = row_duals.get(r).copied().unwrap_or(0.0).abs();
             let is_basic = basis.var_status[n + r].is_basic();
-            let is_tight =
-                !is_basic || slack <= self.policy.degenerate_slack_tol || dual_abs > 1e-9;
+            let is_tight = !is_basic
+                || (protect_degenerate
+                    && (slack <= self.policy.degenerate_slack_tol || dual_abs > 1e-9));
 
             if let Some(entry) = self.cuts.get_mut(&id) {
                 entry.last_slack = slack;
@@ -620,7 +578,7 @@ fn row_le_slack(lp: &LpProblem, row: usize, primal: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::cuts::RootCutCache;
-    use crate::index::ColIdx;
+    use crate::index::{ColIdx, NodeId};
     use crate::lp::{LpConfig, solve_lp};
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 
@@ -860,12 +818,51 @@ mod tests {
             orig_num_rows: 1,
             row_cuts: Vec::new(),
         };
-        let id_opt = pool.insert_lp_row(&lp, 1, "cmir", CutScope::Global);
+        let id_opt = pool.insert_lp_row(&lp, 1, "cmir", CutScope::Global, true);
         assert!(id_opt.is_some());
         if let Some(id) = id_opt {
             active.push(id);
-            pool.update_lp_activity(&lp, &sol.basis, &sol.primal, &sol.row_duals, &active);
+            pool.update_lp_activity(&lp, &sol.basis, &sol.primal, &sol.row_duals, &active, true);
             assert!(!pool.should_retire_row(id, 1, true));
+            pool.update_lp_activity(&lp, &sol.basis, &sol.primal, &sol.row_duals, &active, false);
+            assert!(pool.should_retire_row(id, 1, false));
         }
+    }
+
+    #[test]
+    fn insert_in_lp_never_aliases_existing_in_lp_or_tighter_pooled_cut() {
+        let mut pool = GlobalCutPool::default();
+        let c1 = pool.insert(GlobalCut::global(make_cut(
+            &[0, 1],
+            &[1.0, 1.0],
+            1.0,
+            "cmir",
+        )));
+        let c2 = pool.insert_in_lp(
+            GlobalCut::global(make_cut(&[0, 1], &[1.0, 1.0], 1.05, "cmir")),
+            1,
+            true,
+        );
+        assert_ne!(c1, c2);
+        assert!(matches!(
+            pool.get(c1).map(|c| c.location),
+            Some(CutLocation::Pooled { .. })
+        ));
+        assert!(matches!(
+            pool.get(c2).map(|c| c.location),
+            Some(CutLocation::InLp { lp_row: 1, .. })
+        ));
+
+        let c3 = pool.insert_in_lp(
+            GlobalCut::global(make_cut(&[0, 1], &[1.0, 1.0], 1.05, "cmir")),
+            2,
+            true,
+        );
+        assert_ne!(c3, c2);
+        assert_ne!(c3, c1);
+        assert!(matches!(
+            pool.get(c3).map(|c| c.location),
+            Some(CutLocation::InLp { lp_row: 2, .. })
+        ));
     }
 }
