@@ -1,9 +1,12 @@
-use crate::budget::Budget;
+use crate::budget::{Budget, is_interrupted};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::ABS_GAP_TOL;
 use crate::search::telemetry::SearchMetrics;
-use crate::stats::LpTelemetry;
+use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::types::SearchNode;
+use crate::search::{TreeEnv, TreeState};
+use crate::stats::{LpTelemetry, SolveStatus};
 
 pub(super) struct NodeLpOut {
     pub(super) sol: LpSolution,
@@ -158,4 +161,61 @@ pub(super) fn solve_root_lp_with_recovery(
     }
     sol = retry_sol;
     (solver, sol)
+}
+
+pub(super) fn solve_serial_node_lp(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: &SearchNode,
+    lp_cfg: &LpConfig,
+) -> NodeLpOut {
+    let lp_mark = ProfileMark::start();
+    let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
+        node.basis.as_ref(),
+        st.root_basis.as_deref(),
+        true,
+        &st.lp_epoch,
+        &mut st.basis_unpack_buf,
+    );
+    let lp_out = solve_node_lp_with_retry(
+        &mut st.lp_solver,
+        &st.lp_epoch.lp,
+        (&st.node_lb, &st.node_ub),
+        warm_basis,
+        lp_cfg,
+        env.budget,
+    );
+    record_basis_migration_tel(
+        &mut st.metrics.telemetry.lp_epochs,
+        resolve_kind,
+        lp_out.iters,
+        lp_out.safe_dual_tel.refactorizations,
+    );
+    st.metrics
+        .profiler
+        .record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
+    st.metrics.lp_iters += lp_out.iters;
+    if let Some(tel) = lp_out.extra_tel {
+        st.metrics.telemetry.lp.merge(&tel);
+    }
+    if lp_out.recovered {
+        st.metrics.telemetry.search.numerical_recoveries += 1;
+    }
+    lp_out
+}
+
+pub(super) fn serial_lp_stop_reason(
+    budget: Budget,
+    lp_iters: u64,
+    status: LpStatus,
+) -> SolveStatus {
+    if is_interrupted() {
+        SolveStatus::Interrupted
+    } else if budget.is_work_exceeded() {
+        SolveStatus::WorkLimit
+    } else if budget.lp_iters_exceeded(lp_iters) || status == LpStatus::IterationLimit {
+        SolveStatus::IterationLimit
+    } else {
+        SolveStatus::TimeLimit
+    }
 }

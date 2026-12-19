@@ -1,6 +1,7 @@
 //! Immutable LP epoch snapshots and lazy `O(n + m)` basis migration for B&B tree search.
 
 use crate::budget::Timer;
+use crate::cuts::tree_sep::TreePoolSepState;
 use crate::cuts::{CutId, CutPolicy, CutScope, RootCutCache};
 use crate::lp::{
     Basis, DualSimplexSolver, LpProblem, NodeBasis, ScaledLpModel, remap_basis_to_epoch,
@@ -12,24 +13,26 @@ use crate::stats::LpEpochTelemetry;
 use crate::toggles::Component;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct TreeCutManageState {
     pub(super) last_purge_nodes: u64,
     pub(super) effective_spacing_nodes: u64,
     pub(super) last_epoch_rebuild_work: u64,
     pub(super) window_remap_ok_base: u64,
     pub(super) window_remap_fb_base: u64,
+    pub(super) sep: TreePoolSepState,
 }
 
 impl TreeCutManageState {
     #[must_use]
-    pub(super) const fn new(policy: CutPolicy) -> Self {
+    pub(super) fn new(policy: CutPolicy, num_cols: usize, tree_start_work: u64) -> Self {
         Self {
             last_purge_nodes: 0,
             effective_spacing_nodes: policy.tree_purge_min_spacing_nodes,
             last_epoch_rebuild_work: 0,
             window_remap_ok_base: 0,
             window_remap_fb_base: 0,
+            sep: TreePoolSepState::new(num_cols, tree_start_work),
         }
     }
 }
@@ -314,7 +317,6 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
 
     let orig_num_rows = st.lp_epoch.orig_num_rows;
     let m = st.lp_epoch.lp.num_rows;
-    let mut keep_row = vec![true; m];
     let mut aged_count = 0usize;
     let mut aged_nnz = 0usize;
     for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
@@ -325,7 +327,6 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
                 .pool
                 .should_retire_row(id, policy.tree_lp_age_limit, true)
         {
-            keep_row[r] = false;
             aged_count += 1;
             aged_nnz += st.lp_epoch.lp.row_starts[r + 1] - st.lp_epoch.lp.row_starts[r];
         }
@@ -336,6 +337,19 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
         || !purge_cost_benefit_passes(st, aged_nnz, remaps_total, win_fb)
     {
         return 0;
+    }
+
+    let mut keep_row = vec![true; m];
+    for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
+        let r = orig_num_rows + idx;
+        if r < m
+            && st
+                .cut_cache
+                .pool
+                .should_retire_row(id, policy.tree_lp_age_limit, true)
+        {
+            keep_row[r] = false;
+        }
     }
 
     let mut new_lp = st.lp_epoch.lp.clone();

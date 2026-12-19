@@ -46,6 +46,7 @@ mod symmetry_model;
 mod symmetry_verify;
 mod telemetry;
 mod tree_cuts;
+mod tree_sep;
 mod tree_state;
 mod types;
 mod worker;
@@ -213,7 +214,8 @@ impl<'a, 'b> TreeState<'a, 'b> {
             &mut ready.cut_cache,
             pool_enabled,
         );
-        let tree_cuts = TreeCutManageState::new(ready.cut_cache.pool.policy());
+        let tree_cuts =
+            TreeCutManageState::new(ready.cut_cache.pool.policy(), n, crate::work::current());
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,

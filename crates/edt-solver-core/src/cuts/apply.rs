@@ -9,7 +9,7 @@ use crate::index::ColIdx;
 use crate::lp::LpProblem;
 use crate::toggles::Component;
 
-pub(super) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
+pub(crate) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
     let nnz = cut.cols.len() as f64;
     let denom_nnz = max_cut_nnz.max(1) as f64;
     let density = (nnz / denom_nnz).clamp(0.0, 1.0);

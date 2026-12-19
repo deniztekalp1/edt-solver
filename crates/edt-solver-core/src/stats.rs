@@ -352,6 +352,14 @@ pub struct LpEpochTelemetry {
     pub peak_live_epoch_bytes: usize,
     #[serde(default)]
     pub tree_lp_cuts_purged: u64,
+    #[serde(default)]
+    pub tree_pool_scans: u64,
+    #[serde(default)]
+    pub tree_cuts_from_pool: u64,
+    #[serde(default)]
+    pub tree_sep_merge_s: f64,
+    #[serde(default)]
+    pub tree_sep_merge_work: u64,
 }
 
 impl LpEpochTelemetry {
@@ -379,6 +387,14 @@ impl LpEpochTelemetry {
         self.tree_lp_cuts_purged = self
             .tree_lp_cuts_purged
             .saturating_add(other.tree_lp_cuts_purged);
+        self.tree_pool_scans = self.tree_pool_scans.saturating_add(other.tree_pool_scans);
+        self.tree_cuts_from_pool = self
+            .tree_cuts_from_pool
+            .saturating_add(other.tree_cuts_from_pool);
+        self.tree_sep_merge_s += other.tree_sep_merge_s;
+        self.tree_sep_merge_work = self
+            .tree_sep_merge_work
+            .saturating_add(other.tree_sep_merge_work);
     }
 }
 

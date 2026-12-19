@@ -1,7 +1,7 @@
 //! Thread-private parallel B&B worker evaluation using the shared node core helpers.
 
 use crate::budget::Budget;
-use crate::cuts::{CutRowObs, observe_lp_cut_activity};
+use crate::cuts::CutRowObs;
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
@@ -14,7 +14,7 @@ use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolv
 use crate::search::node_lp::solve_node_lp_with_retry;
 use crate::search::parallel_pool::{
     OptimalStepOutcome, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
-    StepNodeMeta, VirtualSlotOutcome,
+    StepNodeMeta, VirtualSlotOutcome, maybe_capture_sep_candidate,
 };
 use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
@@ -127,24 +127,6 @@ fn resolve_worker_leaf(
     resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel)
 }
 
-fn collect_worker_cut_obs(
-    env: &WorkerEvalEnv<'_>,
-    lp_sol: &LpSolution,
-    is_cutoff: bool,
-) -> Option<Vec<CutRowObs>> {
-    (!is_cutoff && env.track_cut_activity && !env.lp_epoch.active_cuts.is_empty()).then(|| {
-        observe_lp_cut_activity(
-            &env.lp_epoch.lp,
-            env.lp_epoch.orig_num_rows,
-            env.lp_epoch.active_cuts.len(),
-            &lp_sol.basis,
-            &lp_sol.primal,
-            &lp_sol.row_duals,
-            env.degenerate_slack_tol,
-        )
-    })
-}
-
 fn finish_worker_lp(
     mut iters: u64,
     mut lp_sol: LpSolution,
@@ -160,7 +142,13 @@ fn finish_worker_lp(
         env.obj_is_integral,
     );
     let mut is_cutoff = lp_sol.status == LpStatus::DualCutoff;
-    let cut_obs = collect_worker_cut_obs(env, &lp_sol, is_cutoff);
+    let cut_obs = crate::search::parallel_pool::collect_worker_cut_obs(
+        env.lp_epoch,
+        &lp_sol,
+        is_cutoff,
+        env.track_cut_activity,
+        env.degenerate_slack_tol,
+    );
     let mut int_orig_sol = None;
     let mut extra_incumbent = None;
     let mut leaf_unresolved = false;
@@ -359,12 +347,7 @@ pub(super) fn eval_node_on_worker(
     }
 }
 
-pub(super) fn eval_virtual_slot(
-    mut input: SlotInput,
-    worker: &mut ParallelWorker,
-    static_data: &StaticTreeData,
-    snap: &RoundSnapshot,
-) -> VirtualSlotOutcome {
+fn sync_worker_epoch(worker: &mut ParallelWorker, snap: &RoundSnapshot) {
     if worker.epoch_id != snap.lp_epoch.id {
         worker.lp_solver = DualSimplexSolver::from_shared_model(Arc::clone(&snap.lp_epoch.model));
         worker.fbbt = FbbtWork::new(snap.lp_epoch.lp.num_rows);
@@ -372,6 +355,15 @@ pub(super) fn eval_virtual_slot(
     }
     worker.lp_solver.reset_slot_state();
     let _ = worker.lp_solver.take_telemetry();
+}
+
+pub(super) fn eval_virtual_slot(
+    mut input: SlotInput,
+    worker: &mut ParallelWorker,
+    static_data: &StaticTreeData,
+    snap: &RoundSnapshot,
+) -> VirtualSlotOutcome {
+    sync_worker_epoch(worker, snap);
 
     let start_node_id = input.start_node.id;
     let mut cur_node = Some(input.start_node);
@@ -381,6 +373,7 @@ pub(super) fn eval_virtual_slot(
     let mut carry_next = None;
     let mut slot_profiler = ComponentProfiler::default();
     let mut slot_epoch_tel = LpEpochTelemetry::default();
+    let mut sep_candidate: Option<(u32, f64, Vec<f64>)> = None;
 
     while let Some(node) = cur_node.take() {
         let Some((node_cfg, throttled_cap)) = snap.make_slot_lp_cfg(slot_used_iters) else {
@@ -435,6 +428,9 @@ pub(super) fn eval_virtual_slot(
         }
         slot_work = slot_work.saturating_add(step_work);
         let bq_mark = ProfileMark::start();
+        if let WorkerNodeResult::Optimal(ref opt) = outcome.result {
+            maybe_capture_sep_candidate(snap, outcome.node.depth, opt, &mut sep_candidate);
+        }
         let (step, next_dive) = convert_node_outcome(
             outcome,
             (&worker.node_lb, &worker.node_ub),
@@ -463,6 +459,7 @@ pub(super) fn eval_virtual_slot(
         worker_work: slot_work,
         lp_tel: worker.lp_solver.take_telemetry(),
         epoch_tel: slot_epoch_tel,
+        sep_candidate,
         profiler: slot_profiler,
     }
 }

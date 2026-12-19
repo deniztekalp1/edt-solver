@@ -49,6 +49,7 @@ pub(super) struct RoundSnapshot {
     pub(super) capture_replay: bool,
     pub(super) track_cut_activity: bool,
     pub(super) degenerate_slack_tol: f64,
+    pub(super) collect_sep_primal: bool,
 }
 
 impl RoundSnapshot {
@@ -79,6 +80,67 @@ impl RoundSnapshot {
             && self.slot_iter_cap.is_none_or(|cap| slot_used_iters < cap)
             && self.slot_work_cap.is_none_or(|cap| slot_work < cap)
             && !self.budget.is_time_exceeded()
+    }
+}
+
+pub(super) fn collect_worker_cut_obs(
+    lp_epoch: &LpEpochData,
+    lp_sol: &crate::lp::LpSolution,
+    is_cutoff: bool,
+    track_cut_activity: bool,
+    degenerate_slack_tol: f64,
+) -> Option<Vec<CutRowObs>> {
+    (!is_cutoff && track_cut_activity && !lp_epoch.active_cuts.is_empty()).then(|| {
+        crate::cuts::observe_lp_cut_activity(
+            &lp_epoch.lp,
+            lp_epoch.orig_num_rows,
+            lp_epoch.active_cuts.len(),
+            &lp_sol.basis,
+            &lp_sol.primal,
+            &lp_sol.row_duals,
+            degenerate_slack_tol,
+        )
+    })
+}
+
+pub(super) fn maybe_capture_sep_candidate(
+    snap: &RoundSnapshot,
+    depth: u32,
+    opt: &crate::search::worker::OptimalNodeResult,
+    best: &mut Option<(u32, f64, Vec<f64>)>,
+) {
+    if snap.collect_sep_primal
+        && !opt.rc_infeasible
+        && !opt.leaf_unresolved
+        && opt.int_orig_sol.is_none()
+        && !opt.primal.is_empty()
+        && !snap
+            .inc_min_snap
+            .is_some_and(|bm| crate::search::types::gap_closed(bm, opt.node_safe_min_dual))
+        && best.as_ref().is_none_or(|(bd, bdual, _)| {
+            opt.node_safe_min_dual
+                .total_cmp(bdual)
+                .then_with(|| depth.cmp(bd))
+                == std::cmp::Ordering::Less
+        })
+    {
+        *best = Some((depth, opt.node_safe_min_dual, opt.primal.clone()));
+    }
+}
+
+pub(super) fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
+    if env.config.verbose && st.nodes_processed >= st.last_log_nodes + 500 {
+        st.last_log_nodes = (st.nodes_processed / 500) * 500;
+        let cur_dual = st.current_dual_bound(None);
+        println!(
+            "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
+            st.nodes_processed,
+            st.total_open_nodes(),
+            st.lp().to_orig_obj(cur_dual),
+            st.inc.orig_obj,
+            st.metrics.lp_iters,
+            env.budget.elapsed_secs(),
+        );
     }
 }
 
@@ -162,6 +224,7 @@ pub(super) struct VirtualSlotOutcome {
     pub(super) worker_work: u64,
     pub(super) lp_tel: LpTelemetry,
     pub(super) epoch_tel: LpEpochTelemetry,
+    pub(super) sep_candidate: Option<(u32, f64, Vec<f64>)>,
     pub(super) profiler: ComponentProfiler,
 }
 
@@ -392,6 +455,16 @@ pub(super) fn dispatch_tree_round(
         .is_enabled(crate::toggles::Component::TreeLpPurge)
         && !lp_epoch.active_cuts.is_empty();
     let degenerate_slack_tol = st.cut_cache.pool.policy().degenerate_slack_tol;
+    let collect_sep_primal = env
+        .config
+        .toggles
+        .is_enabled(crate::toggles::Component::TreePoolCuts)
+        && env
+            .config
+            .toggles
+            .is_enabled(crate::toggles::Component::CutPool)
+        && st.cut_cache.pool.has_pooled()
+        && st.nodes_processed >= st.tree_cuts.sep.next_allowed_node();
     let pool = st.par_pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
@@ -432,6 +505,7 @@ pub(super) fn dispatch_tree_round(
         capture_replay,
         track_cut_activity,
         degenerate_slack_tol,
+        collect_sep_primal,
     };
     pool.execute_round(snap, inputs)
 }

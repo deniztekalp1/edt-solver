@@ -22,11 +22,13 @@ mod pool;
 mod root_loop;
 pub mod shadow;
 pub mod store;
+pub(crate) mod tree_sep;
 mod zero_half;
 
 pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
 pub use shadow::ShadowCutPool;
-pub use store::{CutRowObs, GlobalCutPool, StoredCut, observe_lp_cut_activity};
+pub use store::{GlobalCutPool, StoredCut};
+pub use tree_sep::{CutRowObs, observe_lp_cut_activity};
 
 use crate::budget::Budget;
 use crate::cuts::apply::verify_cuts_paranoia;
@@ -252,6 +254,8 @@ pub struct CutPolicy {
     pub tree_purge_min_frac: f64,
     pub tree_purge_min_spacing_nodes: u64,
     pub tree_purge_max_fallback_rate: f64,
+    pub tree_pool_min_efficacy: f64,
+    pub tree_pool_max_reactivate: usize,
 }
 
 impl Default for CutPolicy {
@@ -267,6 +271,8 @@ impl Default for CutPolicy {
             tree_purge_min_frac: 0.25,
             tree_purge_min_spacing_nodes: 64,
             tree_purge_max_fallback_rate: 0.20,
+            tree_pool_min_efficacy: 0.02,
+            tree_pool_max_reactivate: 16,
         }
     }
 }

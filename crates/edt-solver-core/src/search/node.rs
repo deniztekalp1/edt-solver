@@ -1,7 +1,6 @@
 //! Unified B&B node evaluation (bound reconstruction, FBBT, LP solve + retry, and worker execution)
 //! shared by both the 1-thread serial loop and the deterministic batch-parallel workers.
 
-use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
@@ -12,23 +11,21 @@ use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, resolve_integral_leaf,
 };
-use crate::search::node_lp::{build_node_lp_config, solve_node_lp_with_retry};
+use crate::search::node_lp::{build_node_lp_config, serial_lp_stop_reason, solve_serial_node_lp};
 use crate::search::restart::{
     apply_sb_common_deductions, pop_adaptive_serial_node, push_domain_fixed_child,
     push_serial_branch_children, select_tree_branch_decision,
 };
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
-use crate::search::tree_cuts::{
-    maybe_purge_tree_lp_cuts, record_basis_migration_tel, resolve_node_basis_for_epoch,
-};
+use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
+use crate::search::tree_sep::{TreeSepAction, maybe_reactivate_tree_pool_cuts_serial};
 use crate::search::tree_state::DomainProp;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
     to_min_obj,
 };
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
-use crate::stats::SolveStatus;
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -174,52 +171,12 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     );
     let lp_sol = lp_out.sol;
     let was_optimal = lp_sol.status == LpStatus::Optimal;
+    let epoch_before = st.lp_epoch.id;
     let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, dbg_in_node);
-    if was_optimal && matches!(ctrl, LoopControl::Continue) {
+    if was_optimal && st.lp_epoch.id == epoch_before && matches!(ctrl, LoopControl::Continue) {
         let _ = maybe_purge_tree_lp_cuts(env, st);
     }
     ctrl
-}
-
-fn solve_serial_node_lp(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    node: &SearchNode,
-    lp_cfg: &crate::lp::LpConfig,
-) -> crate::search::node_lp::NodeLpOut {
-    let lp_mark = ProfileMark::start();
-    let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
-        node.basis.as_ref(),
-        st.root_basis.as_deref(),
-        true,
-        &st.lp_epoch,
-        &mut st.basis_unpack_buf,
-    );
-    let lp_out = solve_node_lp_with_retry(
-        &mut st.lp_solver,
-        &st.lp_epoch.lp,
-        (&st.node_lb, &st.node_ub),
-        warm_basis,
-        lp_cfg,
-        env.budget,
-    );
-    record_basis_migration_tel(
-        &mut st.metrics.telemetry.lp_epochs,
-        resolve_kind,
-        lp_out.iters,
-        lp_out.safe_dual_tel.refactorizations,
-    );
-    st.metrics
-        .profiler
-        .record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
-    st.metrics.lp_iters += lp_out.iters;
-    if let Some(tel) = lp_out.extra_tel {
-        st.metrics.telemetry.lp.merge(&tel);
-    }
-    if lp_out.recovered {
-        st.metrics.telemetry.search.numerical_recoveries += 1;
-    }
-    lp_out
 }
 
 fn dispatch_serial_lp_result(
@@ -266,18 +223,6 @@ fn dispatch_serial_lp_result(
         LpStatus::DualCutoff | LpStatus::Optimal => {
             process_optimal_serial_node(env, st, &node, lp_sol, dbg_in_node)
         }
-    }
-}
-
-fn serial_lp_stop_reason(budget: Budget, lp_iters: u64, status: LpStatus) -> SolveStatus {
-    if is_interrupted() {
-        SolveStatus::Interrupted
-    } else if budget.is_work_exceeded() {
-        SolveStatus::WorkLimit
-    } else if budget.lp_iters_exceeded(lp_iters) || status == LpStatus::IterationLimit {
-        SolveStatus::IterationLimit
-    } else {
-        SolveStatus::TimeLimit
     }
 }
 
@@ -411,6 +356,50 @@ fn handle_serial_integral_leaf(
     }
 }
 
+fn apply_serial_tree_pool_cuts(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: &SearchNode,
+    lp_sol: &mut LpSolution,
+    bounds_pair: (&mut f64, &mut f64),
+    dbg_in_node: bool,
+) -> Option<LoopControl> {
+    match maybe_reactivate_tree_pool_cuts_serial(
+        env,
+        st,
+        node,
+        lp_sol,
+        (bounds_pair.0, bounds_pair.1),
+        dbg_in_node,
+    ) {
+        TreeSepAction::None => None,
+        TreeSepAction::PrunedInfeasible => {
+            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            st.plunge_steps = 0;
+            Some(LoopControl::Continue)
+        }
+        TreeSepAction::PrunedByBound => {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.plunge_steps = 0;
+            Some(LoopControl::Continue)
+        }
+        TreeSepAction::Tightened => {
+            if is_integer_feasible(&lp_sol.primal, &st.int_vars) {
+                handle_serial_integral_leaf(
+                    env,
+                    st,
+                    (node.id, node.depth),
+                    lp_sol,
+                    bounds_pair,
+                    dbg_in_node,
+                )
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn process_optimal_serial_node(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -476,6 +465,17 @@ fn process_optimal_serial_node(
             dbg_in_node,
         )
     {
+        return ctrl;
+    }
+
+    if let Some(ctrl) = apply_serial_tree_pool_cuts(
+        env,
+        st,
+        node,
+        &mut lp_sol,
+        (&mut node_lp_min_obj, &mut node_safe_min_dual),
+        dbg_in_node,
+    ) {
         return ctrl;
     }
 
