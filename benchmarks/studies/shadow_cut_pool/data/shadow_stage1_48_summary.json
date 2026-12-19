@@ -1,0 +1,119 @@
+{
+  "completed": 48,
+  "errors": 0,
+  "parity_mismatches": 0,
+  "stored_total": 45012,
+  "stored_unselected": 36193,
+  "stored_retired": 8819,
+  "reused_distinct_total": 20040,
+  "reused_distinct_retired": 4654,
+  "reused_distinct_unselected": 15386,
+  "scan_time_s": 0.677141972,
+  "wall_time_s": 166.95212533400002,
+  "isolated_probes": 368,
+  "isolated_probes_with_gain": 258,
+  "isolated_probes_infeasible": 0,
+  "simulated_epoch_changes": {
+    "lp_age_16": 2984,
+    "lp_age_2": 3558,
+    "lp_age_4": 3319,
+    "lp_age_8": 3139
+  },
+  "by_depth": {
+    "root": {
+      "verts": 629.0,
+      "verts_viol": 569.0,
+      "viols": 45902.0,
+      "eff_sum": 57.47478365029321
+    },
+    "depth_1_2": {
+      "verts": 51.0,
+      "verts_viol": 42.0,
+      "viols": 2127.0,
+      "eff_sum": 10.779956883205479
+    },
+    "depth_3_6": {
+      "verts": 241.0,
+      "verts_viol": 105.0,
+      "viols": 3558.0,
+      "eff_sum": 15.638409270458318
+    },
+    "depth_13_plus": {
+      "verts": 1367.0,
+      "verts_viol": 853.0,
+      "viols": 42155.0,
+      "eff_sum": 100.80176033830895
+    },
+    "depth_7_12": {
+      "verts": 633.0,
+      "verts_viol": 118.0,
+      "viols": 3972.0,
+      "eff_sum": 13.644035838584571
+    }
+  },
+  "by_family": {
+    "clique": {
+      "stored": 1690.0,
+      "reused": 1059.0,
+      "viols": 4617.0,
+      "nnz_sum": 21946.0,
+      "eff_sum": 89.72270045784774
+    },
+    "cmir": {
+      "stored": 21995.0,
+      "reused": 12955.0,
+      "viols": 59542.0,
+      "nnz_sum": 220160.0,
+      "eff_sum": 9376.479490411451
+    },
+    "flow_cover": {
+      "stored": 81.0,
+      "reused": 1.0,
+      "viols": 1.0,
+      "nnz_sum": 564.0,
+      "eff_sum": 0.006233489070313514
+    },
+    "gmi": {
+      "stored": 16375.0,
+      "reused": 3882.0,
+      "viols": 27608.0,
+      "nnz_sum": 26664436.0,
+      "eff_sum": 1172.9522973978649
+    },
+    "zero_half": {
+      "stored": 2155.0,
+      "reused": 1031.0,
+      "viols": 3041.0,
+      "nnz_sum": 30699.0,
+      "eff_sum": 107.42189689563489
+    },
+    "knapsack_cover": {
+      "stored": 1125.0,
+      "reused": 414.0,
+      "viols": 957.0,
+      "nnz_sum": 9269.0,
+      "eff_sum": 144.23066291066144
+    },
+    "implied_bound": {
+      "stored": 1359.0,
+      "reused": 639.0,
+      "viols": 1851.0,
+      "nnz_sum": 5649.0,
+      "eff_sum": 227.56279902588182
+    },
+    "prior": {
+      "stored": 21.0,
+      "reused": 11.0,
+      "viols": 31.0,
+      "nnz_sum": 7001.0,
+      "eff_sum": 1.4093208462304352
+    },
+    "mcf_cuts": {
+      "stored": 211.0,
+      "reused": 48.0,
+      "viols": 66.0,
+      "nnz_sum": 68382.0,
+      "eff_sum": 0.2709053547530836
+    }
+  }
+}

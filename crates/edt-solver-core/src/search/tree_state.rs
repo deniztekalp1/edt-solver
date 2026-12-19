@@ -14,6 +14,24 @@ use crate::stats::SolveStatus;
 use std::sync::Arc;
 
 impl TreeState<'_, '_> {
+    pub(super) fn observe_shadow_node(
+        &mut self,
+        depth: u32,
+        lp_sol: &LpSolution,
+        node_min_obj: f64,
+    ) {
+        if let Some(ref mut shadow) = self.shadow {
+            shadow.observe_tree_node(
+                &self.lp,
+                (&self.node_lb, &self.node_ub),
+                &lp_sol.basis,
+                &lp_sol.primal,
+                depth,
+                node_min_obj,
+            );
+        }
+    }
+
     pub(super) fn maybe_propagate_global_units(&mut self) -> bool {
         if self.global_unit_fixings >= self.last_global_prop_fixings + 4 {
             self.last_global_prop_fixings = self.global_unit_fixings;

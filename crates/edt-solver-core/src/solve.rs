@@ -55,6 +55,8 @@ pub struct SolveConfig {
     pub lp_method: LpMethod,
     /// Optional opt-in counterfactual replay trace capture (disabled by default).
     pub replay_trace: Option<ReplayTraceConfig>,
+    /// Optional opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
+    pub shadow_cut_pool: bool,
 }
 
 impl Default for SolveConfig {
@@ -75,6 +77,7 @@ impl Default for SolveConfig {
             toggles: SolverToggles::default(),
             lp_method: LpMethod::Auto,
             replay_trace: None,
+            shadow_cut_pool: false,
         }
     }
 }
@@ -261,6 +264,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
             best_root_cut_obj: args.best_root_cut_obj,
             trace: Some(&mut *args.trace),
             primal_orig: args.primal_orig,
+            shadow: args.shadow.as_deref_mut(),
         };
         run_root_cut_loop_profiled(&env, args.lp, args.basis, args.primal, &mut pctx)
     };
@@ -388,6 +392,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         allow_submip: true,
         toggles: config.toggles.clone(),
         lp_method: config.lp_method,
+        shadow_cut_pool: config.shadow_cut_pool,
     };
     let cut_cfg = CutConfig {
         max_rounds: 100,

@@ -798,6 +798,7 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -836,6 +837,7 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -903,6 +905,7 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
         };
         let sp = SearchProblem {
             orig: &prob,

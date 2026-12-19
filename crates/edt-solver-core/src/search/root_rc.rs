@@ -240,6 +240,7 @@ fn run_rc_recut(
         trace: st.trace,
         primal_orig: st.inc.orig_obj,
         is_secondary_pass: true,
+        shadow: st.shadow.as_mut(),
     });
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;
@@ -451,6 +452,9 @@ pub(super) fn try_root_restart(
                 st.map = new_map;
                 st.reduced = re_pre.reduced;
                 st.init_conflicts = re_pre.binary_conflicts;
+                if let Some(shadow) = st.shadow.as_mut() {
+                    shadow.reset_for_new_model();
+                }
                 RestartAction::Restart
             } else {
                 RestartAction::Proceed

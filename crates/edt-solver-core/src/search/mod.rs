@@ -51,6 +51,7 @@ mod worker;
 pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
 
 use crate::budget::Budget;
+use crate::cuts::ShadowCutPool;
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
@@ -157,6 +158,7 @@ struct TreeState<'a, 'b> {
     replay: Option<ReplayRecorder>,
     replay_base_lb: Vec<f64>,
     replay_base_ub: Vec<f64>,
+    shadow: Option<ShadowCutPool>,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
@@ -246,6 +248,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             replay,
             replay_base_lb,
             replay_base_ub,
+            shadow: ready.shadow,
         };
         (state, root_primal, root_basis, root_obj)
     }
@@ -261,6 +264,9 @@ impl<'a, 'b> TreeState<'a, 'b> {
             .merge(&self.lp_solver.take_telemetry());
         self.lp.col_lb = std::mem::take(&mut self.root_lb);
         self.lp.col_ub = std::mem::take(&mut self.root_ub);
+        if let Some(shadow) = self.shadow.take() {
+            self.metrics.telemetry.shadow_cuts = Some(shadow.into_report());
+        }
         let replay_trace = self.replay.take().map(ReplayRecorder::finish);
 
         let mut out = if !self.incomplete
@@ -509,6 +515,7 @@ mod tests {
                 allow_submip: false,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
+                shadow_cut_pool: false,
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -606,6 +613,7 @@ mod tests {
                     allow_submip: false,
                     toggles: SolverToggles::default(),
                     lp_method: crate::lp::LpMethod::Auto,
+                    shadow_cut_pool: false,
                 };
                 let sp = SearchProblem {
                     orig: &prob,
@@ -651,6 +659,7 @@ mod tests {
                 allow_submip: true,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
+                shadow_cut_pool: false,
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -744,6 +753,7 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
         };
         let sp = SearchProblem {
             orig: &prob,

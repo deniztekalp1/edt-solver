@@ -278,6 +278,7 @@ fn run_submip_bnb(
         allow_submip: false,
         toggles: req.toggles.clone(),
         lp_method: crate::lp::LpMethod::DualSimplex,
+        shadow_cut_pool: false,
     };
     let sub_out = run_branch_and_bound(sub_prob, &sub_cfg, None, sub_budget, Vec::new(), None);
     *lp_iters += sub_out.lp_iters;

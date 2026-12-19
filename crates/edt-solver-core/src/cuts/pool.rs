@@ -1,11 +1,85 @@
 //! Cut finalization, orthogonality filtering, VUB detection, and dense-accumulator helpers.
 
+use crate::cuts::clique::CliqueGraph;
+use crate::cuts::implied_bound::ImpliedBoundTable;
+use crate::cuts::mcf_graph::McfGraph;
 use crate::cuts::{
     Cut, DROP_COEFF_TOL, MAX_COSINE_SIM, MAX_DYN_RANGE, MIN_EFFICACY, RHS_SAFETY_EPS, VubInfo,
 };
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
-use crate::toggles::Component;
+use crate::toggles::{Component, SolverToggles};
+
+pub(super) struct RootCutPrecomp {
+    pub(super) orig_num_rows: usize,
+    pub(super) max_cut_nnz: usize,
+    pub(super) obj_norm: f64,
+    pub(super) is_int: Vec<bool>,
+    pub(super) is_bin: Vec<bool>,
+    pub(super) row_is_int_slack: Vec<bool>,
+    pub(super) vubs: Vec<Option<VubInfo>>,
+    pub(super) clique_graph: CliqueGraph,
+    pub(super) implied_bounds: ImpliedBoundTable,
+    pub(super) mcf_graph: McfGraph,
+    pub(super) cos_work: Vec<f64>,
+}
+
+impl RootCutPrecomp {
+    pub(super) fn build(
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        orig_num_rows: usize,
+        toggles: &SolverToggles,
+    ) -> Option<Self> {
+        let is_int: Vec<bool> = reduced
+            .vars
+            .iter()
+            .map(|v| matches!(v.var_type, VarType::Binary | VarType::Integer))
+            .collect();
+        if !is_int.iter().any(|&b| b) {
+            return None;
+        }
+        let is_bin: Vec<bool> = reduced
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(j, v)| {
+                v.var_type == VarType::Binary && lp.col_lb[j] >= -1e-9 && lp.col_ub[j] <= 1.0 + 1e-9
+            })
+            .collect();
+        let obj_norm = lp.obj.iter().map(|c| c * c).sum::<f64>().sqrt();
+        let clique_graph = if toggles.is_enabled(Component::CliqueCuts) {
+            CliqueGraph::build(lp, &is_int, orig_num_rows)
+        } else {
+            CliqueGraph::default()
+        };
+        let implied_bounds = if toggles.is_enabled(Component::ImpliedBoundCuts) {
+            ImpliedBoundTable::build(lp, &is_int, orig_num_rows)
+        } else {
+            ImpliedBoundTable::default()
+        };
+        let vubs = detect_vubs(reduced, lp);
+        let mcf_graph = if toggles.is_enabled(Component::McfCuts) {
+            McfGraph::build(lp, &is_int, &vubs, orig_num_rows)
+        } else {
+            McfGraph::default()
+        };
+        crate::work::add((lp.num_rows + lp.num_cols + lp.row_vals.len()).max(1) as u64);
+        Some(Self {
+            orig_num_rows,
+            max_cut_nnz: lp.num_cols.max(60),
+            obj_norm,
+            row_is_int_slack: detect_integer_slack_rows(lp, &is_int),
+            vubs,
+            clique_graph,
+            implied_bounds,
+            mcf_graph,
+            is_int,
+            is_bin,
+            cos_work: vec![0.0_f64; lp.num_cols],
+        })
+    }
+}
 
 const CUT_FAMILIES: [&str; 8] = [
     Component::Cmir.as_str(),
@@ -250,14 +324,24 @@ fn is_orthogonal(cand: &Cut, selected: &[Cut], cos_work: &mut [f64]) -> bool {
 
 /// Selects up to `limit` mutually orthogonal cuts in `O(selected * cut_nnz)`, reserving fair
 /// per-family quotas across active cut families before filling remaining slots by global score.
+#[cfg(test)]
 pub(super) fn select_fair_orthogonal_cuts(
     pool: &[Cut],
     scores: &[f64],
     limit: usize,
     cos_work: &mut [f64],
 ) -> Vec<Cut> {
+    select_fair_orthogonal_cuts_with_mask(pool, scores, limit, cos_work).0
+}
+
+pub(super) fn select_fair_orthogonal_cuts_with_mask(
+    pool: &[Cut],
+    scores: &[f64],
+    limit: usize,
+    cos_work: &mut [f64],
+) -> (Vec<Cut>, Vec<bool>) {
     if limit == 0 || pool.is_empty() {
-        return Vec::new();
+        return (Vec::new(), vec![false; pool.len()]);
     }
 
     let mut order: Vec<usize> = (0..pool.len()).collect();
@@ -332,7 +416,7 @@ pub(super) fn select_fair_orthogonal_cuts(
             selected.push(pool[cand_idx].clone());
         }
     }
-    selected
+    (selected, used)
 }
 
 /// Detects rows whose slack `s_i = sum_j a_ij x_j` is guaranteed to be integer-valued.

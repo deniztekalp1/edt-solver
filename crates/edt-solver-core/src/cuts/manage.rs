@@ -4,6 +4,7 @@
 use crate::budget::Budget;
 use crate::cuts::CutConfig;
 use crate::cuts::pool::eval_min_obj;
+use crate::cuts::shadow::ShadowCutPool;
 use crate::lp::{Basis, LpProblem, VarStatus, csr_to_csc};
 
 /// Number of consecutive optimal cut rounds a cut may remain basic (inactive) before removal.
@@ -125,6 +126,7 @@ pub(super) struct CutLoopState {
     pub(super) stall_cuts_applied: usize,
     pub(super) total_applied: usize,
     pub(super) cut_age: Vec<u16>,
+    pub(super) cut_families: Vec<&'static str>,
     pub(super) init_obj: f64,
     pub(super) obj_hist: Vec<f64>,
     pub(super) tailoff_window: usize,
@@ -184,6 +186,7 @@ impl CutLoopState {
             stall_cuts_applied: 0,
             total_applied: 0,
             cut_age: vec![0; lp.num_rows.saturating_sub(orig_num_rows)],
+            cut_families: vec!["prior"; lp.num_rows.saturating_sub(orig_num_rows)],
             init_obj,
             obj_hist: Vec::new(),
             tailoff_window,
@@ -285,15 +288,40 @@ pub(super) fn prepare_round_capacity(
     basis: &mut Basis,
     orig_num_rows: usize,
     cut_age: &mut Vec<u16>,
+    mut shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
     effective_max_active: usize,
     effective_max_per_round: usize,
 ) -> bool {
     if lp.num_rows + effective_max_per_round > orig_num_rows + effective_max_active {
-        purge_aged_cuts(lp, basis, orig_num_rows, Some(cut_age), 0);
+        purge_aged_cuts_shadow(
+            lp,
+            basis,
+            orig_num_rows,
+            Some(cut_age),
+            shadow_fams.as_deref_mut_tuple(),
+            0,
+        );
     } else if lp.num_rows > orig_num_rows + (effective_max_active / 2).min(200) {
-        purge_aged_cuts(lp, basis, orig_num_rows, Some(cut_age), 1);
+        purge_aged_cuts_shadow(
+            lp,
+            basis,
+            orig_num_rows,
+            Some(cut_age),
+            shadow_fams.as_deref_mut_tuple(),
+            1,
+        );
     }
     lp.num_rows < orig_num_rows + effective_max_active
+}
+
+pub(super) trait ShadowFamsExt {
+    fn as_deref_mut_tuple(&mut self) -> Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>;
+}
+
+impl ShadowFamsExt for Option<(&mut ShadowCutPool, &mut Vec<&'static str>)> {
+    fn as_deref_mut_tuple(&mut self) -> Option<(&mut ShadowCutPool, &mut Vec<&'static str>)> {
+        self.as_mut().map(|(s, f)| (&mut **s, &mut **f))
+    }
 }
 
 /// Updates per-cut inactivity ages after an `Optimal` LP reoptimization.
@@ -322,15 +350,23 @@ pub(super) fn update_cut_ages(
     }
 }
 
-/// Removes added cut rows (`r >= orig_num_rows`) whose logical slack is `Basic` in `basis`
-/// and whose recorded inactivity age is at least `min_age`.
-///
-/// Passing `min_age == 0` purges every currently inactive cut (used at loop start/end).
+#[cfg(test)]
 pub(super) fn purge_aged_cuts(
     lp: &mut LpProblem,
     basis: &mut Basis,
     orig_num_rows: usize,
     cut_age: Option<&mut Vec<u16>>,
+    min_age: u16,
+) -> usize {
+    purge_aged_cuts_shadow(lp, basis, orig_num_rows, cut_age, None, min_age)
+}
+
+pub(super) fn purge_aged_cuts_shadow(
+    lp: &mut LpProblem,
+    basis: &mut Basis,
+    orig_num_rows: usize,
+    cut_age: Option<&mut Vec<u16>>,
+    shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
     min_age: u16,
 ) -> usize {
     let n = lp.num_cols;
@@ -356,6 +392,22 @@ pub(super) fn purge_aged_cuts(
     }
     if dropped == 0 {
         return 0;
+    }
+
+    if let Some((shadow, fams)) = shadow_fams {
+        for (idx, &keep) in keep_row[orig_num_rows..].iter().enumerate() {
+            if !keep {
+                let fam = fams.get(idx).copied().unwrap_or("root_cut");
+                shadow.record_retired_row(lp, orig_num_rows + idx, fam);
+            }
+        }
+        let mut new_fams = Vec::with_capacity(m - orig_num_rows - dropped);
+        for (idx, &keep) in keep_row[orig_num_rows..].iter().enumerate() {
+            if keep {
+                new_fams.push(fams.get(idx).copied().unwrap_or("root_cut"));
+            }
+        }
+        *fams = new_fams;
     }
 
     compact_lp_and_basis(lp, basis, &keep_row);

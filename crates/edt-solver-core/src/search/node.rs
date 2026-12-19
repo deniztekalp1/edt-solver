@@ -411,6 +411,9 @@ fn process_optimal_serial_node(
             .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
 
+    if lp_sol.status == LpStatus::Optimal {
+        st.observe_shadow_node(node.depth, &lp_sol, node_lp_min_obj);
+    }
     if lp_sol.status == LpStatus::DualCutoff
         || st
             .inc
