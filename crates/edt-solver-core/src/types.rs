@@ -83,6 +83,17 @@ impl MinObj {
 #[repr(transparent)]
 pub struct OrigObj(pub f64);
 
+pub(crate) const ABS_GAP_TOL: f64 = 1e-6;
+pub(crate) const REL_GAP_TOL: f64 = 1e-6;
+
+#[inline]
+#[must_use]
+pub(crate) fn min_obj_gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
+    let diff = inc_min_obj - dual_min_bound;
+    let tol = ABS_GAP_TOL.max(REL_GAP_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
+    diff <= tol
+}
+
 impl OrigObj {
     /// Converts from original space into internal minimization space.
     #[must_use]

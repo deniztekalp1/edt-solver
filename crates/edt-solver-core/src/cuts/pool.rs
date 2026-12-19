@@ -279,27 +279,6 @@ pub(super) fn finalize_and_filter_cut(
     })
 }
 
-/// Scale-invariant cut quality score combining efficacy, support sparsity, and objective alignment.
-pub(super) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
-    let nnz = cut.cols.len() as f64;
-    let denom_nnz = max_cut_nnz.max(1) as f64;
-    let density = (nnz / denom_nnz).clamp(0.0, 1.0);
-    let sparsity_mult = 1.0 - 0.15 * density;
-
-    let obj_parallel = if obj_norm > 1e-12 && cut.norm > 1e-12 {
-        let mut dot = 0.0_f64;
-        for (&c, &v) in cut.cols.iter().zip(cut.vals.iter()) {
-            dot += obj[c] * v;
-        }
-        (dot.abs() / (obj_norm * cut.norm)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let obj_mult = 1.0 + 0.25 * obj_parallel;
-
-    cut.efficacy * sparsity_mult * obj_mult
-}
-
 fn is_orthogonal(cand: &Cut, selected: &[Cut], cos_work: &mut [f64]) -> bool {
     for (&c, &v) in cand.cols.iter().zip(cand.vals.iter()) {
         cos_work[c] = v;

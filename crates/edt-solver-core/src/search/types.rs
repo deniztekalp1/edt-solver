@@ -1,7 +1,7 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
 use crate::budget::Budget;
-use crate::cuts::{RootCutCache, ShadowCutPool};
+use crate::cuts::{RootCutCache, RoundHeurHook, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
 use crate::paranoia::DebugSolution;
@@ -13,9 +13,7 @@ pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dua
 use crate::replay_trace::ReplayTrace;
 use crate::search::bound_chain::BoundChain;
 use crate::search::heuristics::verify_original_solution;
-use crate::search::{
-    ABS_GAP_TOL, BOUND_TOL, INT_TOL, REL_GAP_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL,
-};
+use crate::search::{BOUND_TOL, INT_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
 use crate::trace_log::TraceLog;
@@ -94,6 +92,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub model_generation: u64,
     pub cur_inc_min_obj: Option<f64>,
     pub use_cutoff_scope: bool,
+    pub round_heur: Option<RoundHeurHook<'a>>,
 }
 
 impl std::fmt::Debug for CutHookArgs<'_, '_> {
@@ -279,6 +278,25 @@ impl IncumbentTracker {
         budget: Budget,
         trace: &mut TraceLog<'_>,
     ) -> bool {
+        self.try_accept_opt_trace(
+            orig_problem,
+            orig_vals,
+            node_id,
+            source,
+            budget,
+            Some(trace),
+        )
+    }
+
+    pub(super) fn try_accept_opt_trace(
+        &mut self,
+        orig_problem: &MipProblem,
+        orig_vals: Vec<f64>,
+        node_id: NodeId,
+        source: &str,
+        budget: Budget,
+        trace: Option<&mut TraceLog<'_>>,
+    ) -> bool {
         let Some(orig_obj) = verify_original_solution(orig_problem, &orig_vals) else {
             return false;
         };
@@ -288,12 +306,14 @@ impl IncumbentTracker {
             self.min_obj = Some(min_obj);
             self.orig_obj = Some(orig_obj);
             self.orig_sol = Some(orig_vals);
-            trace.push(TraceEvent::Incumbent {
-                node: node_id,
-                primal_bound: orig_obj,
-                elapsed_s: budget.elapsed_secs(),
-                source: Some(source.to_string()),
-            });
+            if let Some(tr) = trace {
+                tr.push(TraceEvent::Incumbent {
+                    node: node_id,
+                    primal_bound: orig_obj,
+                    elapsed_s: budget.elapsed_secs(),
+                    source: Some(source.to_string()),
+                });
+            }
             return true;
         }
         false
@@ -560,9 +580,7 @@ pub(super) fn round_min_dual(min_dual: f64, obj_is_integral: bool) -> f64 {
 }
 
 pub(super) fn gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
-    let diff = inc_min_obj - dual_min_bound;
-    let tol = ABS_GAP_TOL.max(REL_GAP_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
-    diff <= tol
+    crate::types::min_obj_gap_closed(inc_min_obj, dual_min_bound)
 }
 
 #[cfg(test)]

@@ -33,6 +33,8 @@ pub enum Component {
     Gmi,
     // Cut management
     CutPool,
+    InterRoundHeur,
+    CutIncumbentCutoff,
     // Search & reformulation
     Symmetry,
     Restarts,
@@ -76,6 +78,8 @@ impl Component {
             Self::McfCuts => "mcf_cuts",
             Self::Gmi => "gmi",
             Self::CutPool => "cut_pool",
+            Self::InterRoundHeur => "inter_round_heur",
+            Self::CutIncumbentCutoff => "cut_incumbent_cutoff",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
@@ -117,6 +121,8 @@ impl Component {
             "mcf_cuts" => Some(Self::McfCuts),
             "gmi" => Some(Self::Gmi),
             "cut_pool" => Some(Self::CutPool),
+            "inter_round_heur" => Some(Self::InterRoundHeur),
+            "cut_incumbent_cutoff" => Some(Self::CutIncumbentCutoff),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
@@ -157,6 +163,8 @@ impl Component {
         Self::McfCuts,
         Self::Gmi,
         Self::CutPool,
+        Self::InterRoundHeur,
+        Self::CutIncumbentCutoff,
         Self::Symmetry,
         Self::Restarts,
         Self::Lattice,
@@ -264,7 +272,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 34);
+        assert_eq!(Component::ALL.len(), 36);
     }
 
     #[test]

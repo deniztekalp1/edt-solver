@@ -6,6 +6,7 @@
 //! 2. Filtered for numerical conditioning (coefficient dynamic range, sparsity, efficacy, orthogonality).
 //! 3. Verified live against `DebugSolution` under `--features paranoia` before being added.
 
+mod apply;
 mod clique;
 mod cmir;
 mod cmir_agg;
@@ -28,16 +29,18 @@ pub use shadow::ShadowCutPool;
 pub use store::{GlobalCutPool, StoredCut};
 
 use crate::budget::Budget;
-use crate::cuts::manage::AppliedRound;
+use crate::cuts::apply::verify_cuts_paranoia;
 use crate::cuts::pool::RootCutPrecomp;
-use crate::index::{ColIdx, NodeId};
+use crate::index::NodeId;
 use crate::lp::{Basis, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
-use crate::problem::MipProblem;
+use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::ComponentProfiler;
 use crate::stats::SubsystemTelemetry;
 use crate::toggles::SolverToggles;
+use crate::trace_log::TraceLog;
+use crate::types::ExactLpDual;
 
 const GMI_FRAC_MIN: f64 = 2e-3;
 const GMI_FRAC_MAX: f64 = 1.0 - 2e-3;
@@ -102,6 +105,35 @@ pub struct CutEnv<'a> {
     pub debug_sol: Option<&'a DebugSolution>,
     pub cut_cfg: &'a CutConfig,
 }
+
+pub struct RoundHeurRequest<'a, 'b> {
+    pub round: usize,
+    pub primal: &'a [f64],
+    pub cur_min_dual: f64,
+    pub cut_work_so_far: u64,
+    pub lp_iters: &'a mut u64,
+    pub telemetry: &'a mut SubsystemTelemetry,
+    pub profiler: &'a mut ComponentProfiler,
+    pub trace: Option<&'a mut TraceLog<'b>>,
+}
+
+impl std::fmt::Debug for RoundHeurRequest<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoundHeurRequest")
+            .field("round", &self.round)
+            .field("cur_min_dual", &self.cur_min_dual)
+            .field("cut_work_so_far", &self.cut_work_so_far)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RoundHeurFeedback {
+    pub inc_min_obj: Option<f64>,
+    pub gap_closed: bool,
+}
+
+pub type RoundHeurHook<'a> = &'a mut dyn FnMut(&mut RoundHeurRequest<'_, '_>) -> RoundHeurFeedback;
 
 /// Detected Variable Upper Bound `x_cont <= coeff * x_bin + const_ub` (`coeff > 0`, `x_bin` binary).
 #[derive(Debug, Clone, Copy)]
@@ -371,164 +403,24 @@ pub fn run_root_cut_loop(
         model_generation: 0,
         cur_inc_min_obj: None,
         use_cutoff_scope: false,
+        round_heur: None,
     };
     run_root_cut_loop_profiled(env, lp, basis, &mut cache, initial_primal, &mut ctx)
 }
 
-fn active_cut_scope(use_cutoff_scope: bool, cur_inc_min_obj: Option<f64>) -> CutScope {
-    if use_cutoff_scope && let Some(cutoff_min_obj) = cur_inc_min_obj {
-        CutScope::CutoffDependent { cutoff_min_obj }
-    } else {
-        CutScope::Global
-    }
+fn cut_dual_cutoff(inc_min_obj: Option<f64>) -> Option<f64> {
+    inc_min_obj.map(|b| b - 5e-7)
 }
 
-fn sync_existing_lp_cuts(
-    lp: &LpProblem,
-    cache: &mut RootCutCache,
-    orig_num_rows: usize,
-    scope: CutScope,
-    pool_enabled: bool,
-) {
-    let cur_cuts = lp.num_rows.saturating_sub(orig_num_rows);
-    if cache.active.orig_num_rows == orig_num_rows && cache.active.row_cuts.len() == cur_cuts {
-        return;
-    }
-    cache.active.orig_num_rows = orig_num_rows;
-    if cache.active.row_cuts.len() > cur_cuts {
-        for id in cache.active.truncate_to_lp_rows(lp.num_rows) {
-            cache.pool.retire_from_lp(id, false);
-        }
-    }
-    for r in (orig_num_rows + cache.active.row_cuts.len())..lp.num_rows {
-        if let Some(id) = cache
-            .pool
-            .insert_lp_row(lp, r, "prior", scope, pool_enabled)
-        {
-            cache.active.push(id);
-        }
-    }
-}
-
-fn verify_cut_paranoia(env: &CutEnv<'_>, cut: &Cut, label: &str) {
-    if let Some(dbg) = env.debug_sol {
-        let orig_cols: Vec<ColIdx> = cut
-            .cols
-            .iter()
-            .map(|&c| ColIdx(env.map.reduced_to_orig[c] as u32))
-            .collect();
-        dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, label);
-    }
-}
-
-fn verify_cuts_paranoia(env: &CutEnv<'_>, cuts: &[Cut], label: &str) {
-    if env.debug_sol.is_some() {
-        for cut in cuts {
-            verify_cut_paranoia(env, cut, label);
-        }
-    }
-}
-
-fn verify_selected_cuts_paranoia(env: &CutEnv<'_>, selected: &[(Option<CutId>, Cut)], label: &str) {
-    if env.debug_sol.is_some() {
-        for (_, cut) in selected {
-            verify_cut_paranoia(env, cut, label);
-        }
-    }
-}
-
-fn apply_selected_cuts(
-    env: &CutEnv<'_>,
-    lp: &mut LpProblem,
-    basis: &mut Basis,
-    cache: &mut RootCutCache,
-    selected: Vec<(Option<CutId>, Cut)>,
-    scope: CutScope,
-    pool_enabled: bool,
-) -> AppliedRound {
-    let first_new_row = lp.num_rows;
-    let empty = AppliedRound {
-        added: 0,
-        first_new_row,
-        mean_efficacy: 0.0,
-        row_efficacies: Vec::new(),
-        families: Vec::new(),
-        row_families: Vec::new(),
-    };
-    verify_selected_cuts_paranoia(env, &selected, "root_cut_plane");
-
-    let prev_infeas = lp.trivially_infeasible;
-    let mut row_families = Vec::with_capacity(selected.len());
-    let mut row_efficacies = Vec::with_capacity(selected.len());
-    let mut batch = Vec::with_capacity(selected.len());
-    let mut kept_meta: Vec<(Option<CutId>, Option<Cut>)> = Vec::with_capacity(selected.len());
-    for (pool_id_opt, cut) in selected {
-        if !cut.vals.iter().any(|v| v.abs() > 1e-15) {
-            continue;
-        }
-        row_families.push(cut.family);
-        row_efficacies.push(cut.efficacy);
-        let fresh_cut = pool_id_opt.is_none().then(|| cut.clone());
-        kept_meta.push((pool_id_opt, fresh_cut));
-        batch.push((cut.cols, cut.vals, f64::NEG_INFINITY, cut.rhs));
-    }
-    let added = lp.add_rows_batch(&batch);
-    if added == 0 {
-        if !prev_infeas && lp.trivially_infeasible {
-            let fam = row_families.first().copied().unwrap_or("root_cut");
-            return AppliedRound {
-                added: 1,
-                first_new_row,
-                mean_efficacy: 1.0,
-                row_efficacies: vec![1.0],
-                families: vec![(fam, 1)],
-                row_families: Vec::new(),
-            };
-        }
-        return empty;
-    }
-
-    for (k, (pool_id_opt, fresh_cut_opt)) in kept_meta.into_iter().take(added).enumerate() {
-        let lp_row = first_new_row + k;
-        let id = if let Some(existing_id) = pool_id_opt {
-            cache.pool.mark_in_lp(existing_id, lp_row, true);
-            existing_id
-        } else {
-            let Some(cut) = fresh_cut_opt else {
-                continue;
-            };
-            let Some(gcut) = GlobalCut::try_certify(cut, scope) else {
-                continue;
-            };
-            cache.pool.insert_in_lp(gcut, lp_row, pool_enabled)
-        };
-        cache.active.push(id);
-    }
-    row_families.truncate(added);
-    row_efficacies.truncate(added);
-    let mean_efficacy = row_efficacies.iter().sum::<f64>() / (added as f64);
-    let mut fam_counts: Vec<(&'static str, usize)> = Vec::new();
-    for &fam in &row_families {
-        if let Some((_, cnt)) = fam_counts.iter_mut().find(|(f, _)| *f == fam) {
-            *cnt += 1;
-        } else {
-            fam_counts.push((fam, 1));
-        }
-    }
-    basis.extend_for_new_rows(lp.num_cols, added);
-    AppliedRound {
-        added,
-        first_new_row,
-        mean_efficacy,
-        row_efficacies,
-        families: fam_counts,
-        row_families,
-    }
+fn cut_gap_closed(inc_min_obj: f64, safe_dual: Option<ExactLpDual>, sense: ObjSense) -> bool {
+    safe_dual
+        .is_some_and(|db| crate::types::min_obj_gap_closed(inc_min_obj, db.to_min(sense).value()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cuts::apply::{compute_cut_score, sync_existing_lp_cuts};
     use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
     use crate::cuts::cmir::{AggPrecomp, find_next_aggregation_row, separate_cmir_cuts};
     use crate::cuts::cover::separate_knapsack_cover_cuts;
@@ -540,11 +432,11 @@ mod tests {
         record_accepted_families_dual_weighted, revert_appended_rows,
     };
     use crate::cuts::pool::{
-        CutContext, DenseAcc, compute_cut_score, detect_integer_slack_rows, detect_vubs,
-        select_fair_orthogonal_cuts,
+        CutContext, DenseAcc, detect_integer_slack_rows, detect_vubs, select_fair_orthogonal_cuts,
     };
     use crate::cuts::root_loop::{OptimalRoundCtx, finish_optimal_round};
     use crate::cuts::zero_half::separate_zero_half_cuts;
+    use crate::index::ColIdx;
     use crate::lp::{
         DualSimplexSolver, LpConfig, LpStatus, ReusableLp, solve_lp, solve_lp_with_basis,
     };
@@ -2297,6 +2189,9 @@ mod tests {
             base_max_rounds: 4,
             round: 0,
             pool_enabled: true,
+            cutoff_enabled: true,
+            obj_sense: ObjSense::Minimize,
+            cut_work_start: 0,
             is_int: &is_int,
             round_budget: &budget,
             time_budget_s: 1.0,
@@ -2317,6 +2212,7 @@ mod tests {
             model_generation: 0,
             cur_inc_min_obj: None,
             use_cutoff_scope: false,
+            round_heur: None,
         };
         for (x0, x1) in [(0.6, 0.6), (0.7, 0.7), (0.55, 0.55)] {
             let s = make_sol(x0, x1, &basis);
@@ -2478,6 +2374,7 @@ mod tests {
             model_generation: 0,
             cur_inc_min_obj: None,
             use_cutoff_scope: false,
+            round_heur: None,
         };
         let added = run_root_cut_loop_profiled(
             &env,
@@ -2628,6 +2525,7 @@ mod tests {
             model_generation: 0,
             cur_inc_min_obj: None,
             use_cutoff_scope: false,
+            round_heur: None,
         };
         let added = run_root_cut_loop_profiled(
             &env,
@@ -2667,5 +2565,78 @@ mod tests {
             Some(&mut out),
         );
         assert!(out.is_none());
+    }
+
+    #[test]
+    fn cut_loop_exits_early_when_round_heur_closes_gap() {
+        let prob = MipProblem::new(
+            "early_exit".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                bin_var("x0", -1.0),
+                bin_var("x1", -2.0),
+                bin_var("x2", -3.0),
+            ],
+            vec![le_row("r0", &[0, 1, 2], &[2.0, 2.0, 2.0], 3.0)],
+        );
+        let map = PresolveMap {
+            orig_num_vars: 3,
+            reduced_to_orig: vec![0, 1, 2],
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let init = solve_lp(&lp, &LpConfig::default());
+        let mut basis = init.basis;
+        let cut_cfg = CutConfig {
+            max_rounds: 8,
+            budget: Budget::deterministic(None, None),
+            ..CutConfig::default()
+        };
+        let env = CutEnv {
+            reduced: &prob,
+            map: &map,
+            debug_sol: None,
+            cut_cfg: &cut_cfg,
+        };
+        let mut cache = RootCutCache::default();
+        let mut lp_iters = 0u64;
+        let mut tel = SubsystemTelemetry::default();
+        let mut prof = ComponentProfiler::default();
+        let mut best_obj = f64::NEG_INFINITY;
+        let mut cb_calls = 0usize;
+        let mut cb = |_req: &mut RoundHeurRequest<'_, '_>| {
+            cb_calls += 1;
+            RoundHeurFeedback {
+                inc_min_obj: Some(-3.0),
+                gap_closed: true,
+            }
+        };
+        let mut pctx = CutLoopProfileCtx {
+            lp_iters: &mut lp_iters,
+            telemetry: &mut tel,
+            profiler: &mut prof,
+            best_root_cut_obj: &mut best_obj,
+            trace: None,
+            primal_orig: None,
+            shadow: None,
+            final_lp: None,
+            model_generation: 0,
+            cur_inc_min_obj: None,
+            use_cutoff_scope: false,
+            round_heur: Some(&mut cb),
+        };
+        let added = run_root_cut_loop_profiled(
+            &env,
+            &mut lp,
+            &mut basis,
+            &mut cache,
+            &init.primal,
+            &mut pctx,
+        );
+        assert!(added > 0);
+        assert_eq!(cb_calls, 1);
     }
 }

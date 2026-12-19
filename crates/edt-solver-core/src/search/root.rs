@@ -18,6 +18,7 @@ use crate::search::root_lp::{
     resolve_unbounded_root_lp, solve_root_lp_dispatch,
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
+use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
 use crate::search::types::{
@@ -475,27 +476,7 @@ fn apply_root_cuts_phase(
     };
 
     let mut final_lp = None;
-    let added = hook(&mut CutHookArgs {
-        reduced: &st.reduced,
-        map: &st.map,
-        lp: &mut iter.lp,
-        basis: &mut iter.root_sol.basis,
-        primal: &iter.root_sol.primal,
-        debug_sol: st.debug_sol.as_ref(),
-        lp_iters: &mut st.metrics.lp_iters,
-        telemetry: &mut st.metrics.telemetry,
-        profiler: &mut st.metrics.profiler,
-        best_root_cut_obj: &mut st.best_root_cut_obj,
-        trace: st.trace,
-        primal_orig: st.inc.orig_obj,
-        is_secondary_pass: restart_idx > 0,
-        shadow: st.shadow.as_mut(),
-        final_lp: &mut final_lp,
-        cut_cache: &mut st.cut_cache,
-        model_generation: st.model_generation,
-        cur_inc_min_obj: st.inc.min_obj,
-        use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
-    });
+    let added = invoke_root_cuts_with_inter_heur(env, st, iter, restart_idx, hook, &mut final_lp);
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
         if restart_idx == 0 {
@@ -551,6 +532,57 @@ fn apply_root_cuts_phase(
     iter.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
+}
+
+fn invoke_root_cuts_with_inter_heur(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    restart_idx: u32,
+    hook: &mut CutHook<'_>,
+    final_lp: &mut Option<crate::lp::ReusableLp>,
+) -> usize {
+    let cur_inc_min_obj = st.inc.min_obj;
+    let primal_orig = st.inc.orig_obj;
+    let lean_basis = iter.root_sol.basis.clone();
+    let mut inter_heur = InterRoundHeurView::new(InterRoundHeurParams {
+        env,
+        reduced: &st.reduced,
+        map: &st.map,
+        lean_lp: &iter.lean_lp,
+        lean_solver: &mut iter.lean_solver,
+        lean_basis,
+        down_locks: &iter.down_locks,
+        up_locks: &iter.up_locks,
+        has_continuous: iter.has_continuous,
+        inc: &mut st.inc,
+        heuristics_s: &mut st.metrics.heuristics_s,
+        restart_idx,
+    });
+    let mut round_heur_cb =
+        |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| inter_heur.run_round(req);
+    hook(&mut CutHookArgs {
+        reduced: &st.reduced,
+        map: &st.map,
+        lp: &mut iter.lp,
+        basis: &mut iter.root_sol.basis,
+        primal: &iter.root_sol.primal,
+        debug_sol: st.debug_sol.as_ref(),
+        lp_iters: &mut st.metrics.lp_iters,
+        telemetry: &mut st.metrics.telemetry,
+        profiler: &mut st.metrics.profiler,
+        best_root_cut_obj: &mut st.best_root_cut_obj,
+        trace: st.trace,
+        primal_orig,
+        is_secondary_pass: restart_idx > 0,
+        shadow: st.shadow.as_mut(),
+        final_lp,
+        cut_cache: &mut st.cut_cache,
+        model_generation: st.model_generation,
+        cur_inc_min_obj,
+        use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
+        round_heur: Some(&mut round_heur_cb),
+    })
 }
 
 fn fallback_post_cut_lp_solve(
