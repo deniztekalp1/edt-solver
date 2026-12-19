@@ -544,23 +544,33 @@ fn invoke_root_cuts_with_inter_heur(
 ) -> usize {
     let cur_inc_min_obj = st.inc.min_obj;
     let primal_orig = st.inc.orig_obj;
-    let lean_basis = iter.root_sol.basis.clone();
-    let mut inter_heur = InterRoundHeurView::new(InterRoundHeurParams {
-        env,
-        reduced: &st.reduced,
-        map: &st.map,
-        lean_lp: &iter.lean_lp,
-        lean_solver: &mut iter.lean_solver,
-        lean_basis,
-        down_locks: &iter.down_locks,
-        up_locks: &iter.up_locks,
-        has_continuous: iter.has_continuous,
-        inc: &mut st.inc,
-        heuristics_s: &mut st.metrics.heuristics_s,
-        restart_idx,
+    let use_inter_heur =
+        env.config.enable_heuristics && env.config.toggles.is_enabled(Component::InterRoundHeur);
+    let mut inter_heur = use_inter_heur.then(|| {
+        InterRoundHeurView::new(InterRoundHeurParams {
+            env,
+            reduced: &st.reduced,
+            map: &st.map,
+            lean_lp: &iter.lean_lp,
+            lean_solver: &mut iter.lean_solver,
+            lean_basis: iter.root_sol.basis.clone(),
+            down_locks: &iter.down_locks,
+            up_locks: &iter.up_locks,
+            has_continuous: iter.has_continuous,
+            inc: &mut st.inc,
+            heuristics_s: &mut st.metrics.heuristics_s,
+            restart_idx,
+        })
     });
-    let mut round_heur_cb =
-        |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| inter_heur.run_round(req);
+    let mut round_heur_cb = |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| {
+        if let Some(view) = inter_heur.as_mut() {
+            view.run_round(req)
+        } else {
+            crate::cuts::RoundHeurFeedback::default()
+        }
+    };
+    let round_heur: Option<crate::cuts::RoundHeurHook<'_>> =
+        use_inter_heur.then_some(&mut round_heur_cb);
     hook(&mut CutHookArgs {
         reduced: &st.reduced,
         map: &st.map,
@@ -581,7 +591,7 @@ fn invoke_root_cuts_with_inter_heur(
         model_generation: st.model_generation,
         cur_inc_min_obj,
         use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
-        round_heur: Some(&mut round_heur_cb),
+        round_heur,
     })
 }
 

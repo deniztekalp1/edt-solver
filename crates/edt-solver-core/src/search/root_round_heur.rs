@@ -75,6 +75,19 @@ impl<'a> InterRoundHeurView<'a> {
     }
 
     pub(super) fn run_round(&mut self, req: &mut RoundHeurRequest<'_, '_>) -> RoundHeurFeedback {
+        if !self.params.env.config.enable_heuristics
+            || !self
+                .params
+                .env
+                .config
+                .toggles
+                .is_enabled(Component::InterRoundHeur)
+        {
+            return RoundHeurFeedback {
+                inc_min_obj: self.params.inc.min_obj,
+                gap_closed: false,
+            };
+        }
         if self
             .params
             .inc
@@ -86,14 +99,7 @@ impl<'a> InterRoundHeurView<'a> {
                 gap_closed: true,
             };
         }
-        if !self.params.env.config.enable_heuristics
-            || !self
-                .params
-                .env
-                .config
-                .toggles
-                .is_enabled(Component::InterRoundHeur)
-            || self.params.env.budget.is_time_exceeded()
+        if self.params.env.budget.is_time_exceeded()
             || self.params.env.budget.lp_iters_exceeded(*req.lp_iters)
             || !should_run_inter_round(req.round, self.heur_work_spent, req.cut_work_so_far)
         {
@@ -113,7 +119,7 @@ impl<'a> InterRoundHeurView<'a> {
             );
 
         let has_cont = self.params.has_continuous;
-        let round_work = (round_cap / 2).max(10_000);
+        let round_work = (round_cap / 2).max(10_000).min(round_cap);
         self.run_one(
             req,
             RoundHeurRun {

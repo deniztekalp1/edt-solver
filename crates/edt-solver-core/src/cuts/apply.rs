@@ -247,6 +247,16 @@ pub(super) fn separate_and_apply_round(
     if let Some(shadow) = pctx.shadow.as_deref_mut() {
         shadow.record_unselected(&candidates, &selected_mask);
     }
+    crate::work::add((candidates.len() * 8 + selected_idx.len() * 16) as u64);
+    let applied = if selected_idx.is_empty() {
+        empty
+    } else {
+        let selected: Vec<(Option<CutId>, Cut)> = selected_idx
+            .iter()
+            .map(|&i| (cand_pool_id[i], candidates[i].clone()))
+            .collect();
+        apply_selected_cuts(env, target, selected, scope, pool_enabled)
+    };
     if pool_enabled {
         for (i, cut) in candidates.iter().enumerate() {
             if !selected_mask[i]
@@ -257,13 +267,5 @@ pub(super) fn separate_and_apply_round(
             }
         }
     }
-    crate::work::add((candidates.len() * 8 + selected_idx.len() * 16) as u64);
-    if selected_idx.is_empty() {
-        return empty;
-    }
-    let selected: Vec<(Option<CutId>, Cut)> = selected_idx
-        .iter()
-        .map(|&i| (cand_pool_id[i], candidates[i].clone()))
-        .collect();
-    apply_selected_cuts(env, target, selected, scope, pool_enabled)
+    applied
 }

@@ -146,7 +146,7 @@ pub(super) fn finish_optimal_round(
     {
         return false;
     }
-    if run_inter_round_heur(ctx, &state.cur_primal, state.best_obj, pctx) {
+    if run_inter_round_heur(ctx, lp, &state.cur_primal, state.best_obj, pctx) {
         return false;
     }
 
@@ -171,6 +171,7 @@ pub(super) fn finish_optimal_round(
 
 fn run_inter_round_heur(
     ctx: &OptimalRoundCtx<'_>,
+    lp: &LpProblem,
     cur_primal: &[f64],
     best_obj: f64,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
@@ -190,6 +191,9 @@ fn run_inter_round_heur(
     };
     let fb = cb(&mut req);
     pctx.cur_inc_min_obj = fb.inc_min_obj;
+    if let Some(inc_min) = fb.inc_min_obj {
+        pctx.primal_orig = Some(lp.to_orig_obj(inc_min));
+    }
     fb.gap_closed && ctx.cutoff_enabled
 }
 
