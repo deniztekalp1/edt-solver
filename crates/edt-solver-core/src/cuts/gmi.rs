@@ -75,29 +75,46 @@ fn extract_tableau_row(
     alpha_acc.clear();
 
     for (&r, &rho_r) in rho.indices.iter().zip(rho.values.iter()) {
-        if rho_r.abs() > 1e8 {
+        if !rho_r.is_finite() || rho_r.abs() > 1e8 {
             return false;
         }
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
             let c = lp.row_cols[pos];
-            let keep = if include_fixed_structural {
-                !basis.var_status[c].is_basic()
-            } else {
-                basis.var_status[c].is_nb_active()
-            };
-            if keep {
-                alpha_acc.add(c, rho_r * lp.row_vals[pos]);
+            let status = basis.var_status[c];
+            if status.is_basic() {
+                continue;
+            }
+            let contrib = rho_r * lp.row_vals[pos];
+            if include_fixed_structural || status.is_nb_active() {
+                alpha_acc.add(c, contrib);
+            } else if status == VarStatus::FIXED {
+                let width = (lp.col_ub[c] - lp.col_lb[c]).abs();
+                if !lp.col_lb[c].is_finite()
+                    || !lp.col_ub[c].is_finite()
+                    || contrib.abs() * width > 1e-12
+                {
+                    return false;
+                }
             }
         }
         let logical = n + r;
-        if basis.var_status[logical].is_nb_active() {
+        let lstatus = basis.var_status[logical];
+        if lstatus.is_nb_active() {
             alpha_acc.add(logical, -rho_r);
+        } else if lstatus == VarStatus::FIXED {
+            let width = (lp.row_rhs[r] - lp.row_lhs[r]).abs();
+            if !lp.row_lhs[r].is_finite()
+                || !lp.row_rhs[r].is_finite()
+                || rho_r.abs() * width > 1e-12
+            {
+                return false;
+            }
         }
     }
 
     for &j in &alpha_acc.idx {
         let a = alpha_acc.vals[j];
-        if a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a.abs() > 1e-10) {
+        if !a.is_finite() || a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a != 0.0) {
             return false;
         }
     }
@@ -112,13 +129,75 @@ struct GmiTerm {
     is_lower: bool,
 }
 
-fn accumulate_gmi_term(
-    ctx: &CutContext<'_>,
+fn gmi_gamma(a_bar: f64, f0: f64, y_is_int: bool) -> f64 {
+    if y_is_int {
+        let dist_to_int = a_bar - a_bar.round();
+        if dist_to_int == 0.0 {
+            0.0
+        } else if dist_to_int > 0.0 {
+            if dist_to_int <= f0 {
+                dist_to_int / f0
+            } else {
+                (1.0 - dist_to_int) / (1.0 - f0)
+            }
+        } else {
+            let one_minus_fj = -dist_to_int;
+            let fj = 1.0 - one_minus_fj;
+            if fj <= f0 {
+                fj / f0
+            } else {
+                one_minus_fj / (1.0 - f0)
+            }
+        }
+    } else if a_bar >= 0.0 {
+        a_bar / f0
+    } else {
+        -a_bar / (1.0 - f0)
+    }
+}
+
+struct GmiAccum<'a> {
+    col_lb: &'a [f64],
+    col_ub: &'a [f64],
     f0: f64,
-    term: GmiTerm,
-    cut_acc: &mut DenseAcc,
-    cut_rhs: &mut f64,
-) -> bool {
+    cut_acc: &'a mut DenseAcc,
+    cut_rhs: f64,
+    total_relax: f64,
+}
+
+fn try_relax_tiny_gmi_term(
+    lp: &LpProblem,
+    j: usize,
+    gamma: f64,
+    acc: &mut GmiAccum<'_>,
+) -> Option<bool> {
+    if gamma > crate::cuts::DROP_COEFF_TOL {
+        return None;
+    }
+    let (lo, hi) = if j < lp.num_cols {
+        (acc.col_lb[j], acc.col_ub[j])
+    } else {
+        let r = j - lp.num_cols;
+        (lp.row_lhs[r], lp.row_rhs[r])
+    };
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let y_max = hi - lo;
+    if !y_max.is_finite() || y_max < -1e-9 {
+        return Some(false);
+    }
+    let relax = gamma * y_max.max(0.0);
+    if !relax.is_finite() {
+        return Some(false);
+    }
+    let cushion = 4.0 * f64::EPSILON * (acc.cut_rhs.abs() + relax);
+    acc.cut_rhs += relax + cushion;
+    acc.total_relax += relax + cushion;
+    Some(acc.total_relax < 1.0 - 1e-6)
+}
+
+fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'_>) -> bool {
     let GmiTerm {
         j,
         a_bar,
@@ -139,34 +218,28 @@ fn accumulate_gmi_term(
             && (bound_val - bound_val.round()).abs() <= 1e-9
     };
 
-    let gamma = if y_is_int {
-        let fj = a_bar - a_bar.floor();
-        if fj <= f0 {
-            fj / f0
-        } else {
-            (1.0 - fj) / (1.0 - f0)
-        }
-    } else if a_bar >= 0.0 {
-        a_bar / f0
-    } else {
-        -a_bar / (1.0 - f0)
-    };
-
-    if gamma <= 1e-12 || !gamma.is_finite() {
+    let gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
+    if !gamma.is_finite() || gamma < 0.0 {
+        return false;
+    }
+    if gamma == 0.0 {
         return true;
+    }
+    if let Some(keep_going) = try_relax_tiny_gmi_term(lp, j, gamma, acc) {
+        return keep_going;
     }
 
     let sign = if is_lower { -gamma } else { gamma };
-    *cut_rhs += sign * bound_val;
+    acc.cut_rhs += sign * bound_val;
     if j < n {
-        cut_acc.add(j, sign);
+        acc.cut_acc.add(j, sign);
     } else {
         let r = j - n;
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            cut_acc.add(lp.row_cols[pos], sign * lp.row_vals[pos]);
+            acc.cut_acc.add(lp.row_cols[pos], sign * lp.row_vals[pos]);
         }
     }
-    cut_acc.idx.len() <= ctx.max_cut_nnz * 2
+    gamma <= crate::cuts::DROP_COEFF_TOL || acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
 }
 
 pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut Vec<Cut>) {
@@ -212,38 +285,44 @@ fn build_gmi_cut_from_row(
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
     cut_acc.clear();
-    let mut cut_rhs = -1.0_f64;
+    let mut acc = GmiAccum {
+        col_lb: &ctx.lp.col_lb,
+        col_ub: &ctx.lp.col_ub,
+        f0,
+        cut_acc,
+        cut_rhs: -1.0_f64,
+        total_relax: 0.0_f64,
+    };
 
     for &j in &alpha_acc.idx {
         let alpha = alpha_acc.vals[j];
-        if alpha.abs() <= 1e-12 {
+        if alpha == 0.0 {
             continue;
         }
         let (a_bar, bound_val, is_lower) = match basis.var_status[j] {
             VarStatus::AT_LOWER => (alpha, var_lb(ctx.lp, j), true),
             VarStatus::AT_UPPER => (-alpha, var_ub(ctx.lp, j), false),
-            _ => continue,
+            _ => return None,
         };
         if !accumulate_gmi_term(
             ctx,
-            f0,
             GmiTerm {
                 j,
                 a_bar,
                 bound_val,
                 is_lower,
             },
-            cut_acc,
-            &mut cut_rhs,
+            &mut acc,
         ) {
             return None;
         }
     }
 
-    if cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
+    let cut_rhs = acc.cut_rhs;
+    if acc.cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
         return None;
     }
-    ctx.finalize_cut(cut_acc, cut_rhs)
+    ctx.finalize_cut(acc.cut_acc, cut_rhs)
 }
 
 pub(super) fn separate_gmi_cuts_global_certified(
@@ -325,7 +404,11 @@ fn certify_tableau_row_scopes(
         if basis.var_status[n + r] == VarStatus::FIXED {
             let lhs = lp.row_lhs[r];
             let rhs = lp.row_rhs[r];
-            if !lhs.is_finite() || !rhs.is_finite() || (rhs - lhs).abs() > 1e-9 {
+            if !lhs.is_finite()
+                || !rhs.is_finite()
+                || (rhs - lhs).abs() > 1e-9
+                || rho_r.abs() * (rhs - lhs).abs() > 1e-12
+            {
                 return None;
             }
         }
@@ -439,7 +522,14 @@ fn build_global_gmi_cut_from_row(
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
     cut_acc.clear();
-    let mut cut_rhs = -1.0_f64;
+    let mut acc = GmiAccum {
+        col_lb: guard.global_lb,
+        col_ub: guard.global_ub,
+        f0,
+        cut_acc,
+        cut_rhs: -1.0_f64,
+        total_relax: 0.0_f64,
+    };
 
     for &j in &alpha_acc.idx {
         let alpha = alpha_acc.vals[j];
@@ -456,34 +546,30 @@ fn build_global_gmi_cut_from_row(
                     is_lower,
                 } => (a_bar, bound_val, is_lower),
             };
-        if alpha.abs() <= 1e-12 {
-            continue;
-        }
         if !accumulate_gmi_term(
             ctx,
-            f0,
             GmiTerm {
                 j,
                 a_bar,
                 bound_val,
                 is_lower,
             },
-            cut_acc,
-            &mut cut_rhs,
+            &mut acc,
         ) {
             return None;
         }
     }
 
-    if cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
+    let cut_rhs = acc.cut_rhs;
+    if acc.cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
         return None;
     }
     finalize_and_filter_cut_with_bounds(
         guard.global_lb,
         guard.global_ub,
         ctx.primal,
-        &cut_acc.idx,
-        &cut_acc.vals,
+        &acc.cut_acc.idx,
+        &acc.cut_acc.vals,
         cut_rhs,
         ctx.max_cut_nnz,
     )

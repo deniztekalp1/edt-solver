@@ -134,6 +134,7 @@ fn apply_selected_cuts(
     }
     let added = target.lp.add_rows_batch(&batch);
     if added == 0 {
+        target.cache.pool.clear_selected_pins();
         if !prev_infeas && target.lp.trivially_infeasible {
             let fam = row_families.first().copied().unwrap_or("root_cut");
             return AppliedRound {
@@ -148,20 +149,33 @@ fn apply_selected_cuts(
         return empty;
     }
 
+    let mut assigned_ids: Vec<Option<CutId>> = vec![None; added];
+    let mut fresh_pending: Vec<(usize, Cut)> = Vec::new();
     for (k, source) in kept_sources.into_iter().take(added).enumerate() {
         let lp_row = first_new_row + k;
-        let id = match source {
+        match source {
             SelectedCutSource::Pooled(existing_id) => {
-                target.cache.pool.mark_in_lp(existing_id, lp_row, true);
-                existing_id
+                if target.cache.pool.mark_in_lp(existing_id, lp_row, true) {
+                    assigned_ids[k] = Some(existing_id);
+                }
             }
             SelectedCutSource::Fresh(cut) => {
-                let Some(gcut) = GlobalCut::try_certify(cut, scope) else {
-                    continue;
-                };
-                target.cache.pool.insert_in_lp(gcut, lp_row, pool_enabled)
+                fresh_pending.push((k, cut));
             }
+        }
+    }
+    target.cache.pool.clear_selected_pins();
+    for (k, cut) in fresh_pending {
+        let Some(gcut) = GlobalCut::try_certify(cut, scope) else {
+            continue;
         };
+        let id = target
+            .cache
+            .pool
+            .insert_in_lp(gcut, first_new_row + k, pool_enabled);
+        assigned_ids[k] = Some(id);
+    }
+    for id in assigned_ids.into_iter().flatten() {
         target.cache.active.push(id);
     }
     row_families.truncate(added);
@@ -239,6 +253,7 @@ pub(super) fn separate_and_apply_round(
         (pre.orig_num_rows + limits.max_active).saturating_sub(target.lp.num_rows);
     let budget = limits.max_per_round.min(remaining_slots);
     if budget == 0 {
+        target.cache.pool.clear_selected_pins();
         return empty;
     }
 
@@ -249,13 +264,16 @@ pub(super) fn separate_and_apply_round(
     }
     crate::work::add((candidates.len() * 8 + selected_idx.len() * 16) as u64);
     let applied = if selected_idx.is_empty() {
+        target.cache.pool.clear_selected_pins();
         empty
     } else {
         let selected: Vec<(Option<CutId>, Cut)> = selected_idx
             .iter()
             .map(|&i| (cand_pool_id[i], candidates[i].clone()))
             .collect();
-        apply_selected_cuts(env, target, selected, scope, pool_enabled)
+        let res = apply_selected_cuts(env, target, selected, scope, pool_enabled);
+        target.cache.pool.clear_selected_pins();
+        res
     };
     if pool_enabled {
         for (i, cut) in candidates.iter().enumerate() {
@@ -268,4 +286,104 @@ pub(super) fn separate_and_apply_round(
         }
     }
     applied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuts::{CutConfig, CutLocation, CutPolicy};
+    use crate::lp::{Basis, LpProblem};
+    use crate::presolve::PresolveMap;
+    use crate::problem::{MipProblem, ObjSense, VarType, Variable};
+
+    #[test]
+    fn apply_selected_cuts_preserves_pooled_id_after_fresh_under_tight_cap() {
+        let prob = MipProblem::new(
+            "tight_batch".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    obj: -1.0,
+                    lb: 0.0,
+                    ub: 2.0,
+                    var_type: VarType::Integer,
+                },
+                Variable {
+                    name: "x1".into(),
+                    obj: -1.0,
+                    lb: 0.0,
+                    ub: 2.0,
+                    var_type: VarType::Integer,
+                },
+            ],
+            vec![],
+        );
+        let map = PresolveMap {
+            orig_num_vars: 2,
+            reduced_to_orig: vec![0, 1],
+            fixed_values: vec![],
+            postsolve_ops: vec![],
+        };
+        let cut_cfg = CutConfig::default();
+        let env = CutEnv {
+            reduced: &prob,
+            map: &map,
+            debug_sol: None,
+            cut_cfg: &cut_cfg,
+        };
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let mut basis =
+            Basis::all_logical(lp.num_cols, lp.num_rows, &lp.col_lb, &lp.col_ub, &lp.obj);
+        let mut policy = CutPolicy::default();
+        policy.limits.max_cuts = 1;
+        let mut cache = RootCutCache::new(0, policy);
+        let pooled_cut = Cut {
+            cols: vec![0],
+            vals: vec![1.0],
+            rhs: 1.0,
+            efficacy: 1.0,
+            norm: 1.0,
+            family: "cmir",
+        };
+        let pooled_id = cache.pool.insert(GlobalCut::global(pooled_cut));
+        let sep = cache.pool.separate(&[2.0, 2.0], None, 1);
+        assert_eq!(sep.len(), 1);
+        assert_eq!(sep[0].0, pooled_id);
+
+        let fresh_cut = Cut {
+            cols: vec![1],
+            vals: vec![1.0],
+            rhs: 1.0,
+            efficacy: 1.0,
+            norm: 1.0,
+            family: "gmi",
+        };
+        let mut target = RoundTarget {
+            lp: &mut lp,
+            basis: &mut basis,
+            cache: &mut cache,
+        };
+        let applied = apply_selected_cuts(
+            &env,
+            &mut target,
+            vec![(None, fresh_cut), (Some(pooled_id), sep[0].1.clone())],
+            CutScope::Global,
+            true,
+        );
+        assert_eq!(applied.added, 2);
+        assert_eq!(target.cache.active.row_cuts.len(), 2);
+        assert_eq!(target.cache.active.row_cuts[1], pooled_id);
+        let fresh_id = target.cache.active.row_cuts[0];
+        assert!(matches!(
+            target.cache.pool.get(fresh_id).map(|e| e.location),
+            Some(CutLocation::InLp { lp_row: 0, .. })
+        ));
+        assert!(matches!(
+            target.cache.pool.get(pooled_id).map(|e| e.location),
+            Some(CutLocation::InLp { lp_row: 1, .. })
+        ));
+    }
 }

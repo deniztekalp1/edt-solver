@@ -552,7 +552,7 @@ fn eval_cmir_divisor(
             } else {
                 a_hat.floor()
             }
-        } else if a_hat < -1e-12 {
+        } else if a_hat < 0.0 {
             a_hat * inv_1mf
         } else {
             0.0

@@ -233,7 +233,8 @@ pub(super) fn finalize_and_filter_cut_with_bounds(
         if v.abs() <= DROP_COEFF_TOL {
             if v > 0.0 {
                 if col_lb[c].is_finite() {
-                    rhs -= v * col_lb[c];
+                    let delta = v * col_lb[c];
+                    rhs = rhs - delta + 4.0 * f64::EPSILON * (rhs.abs() + delta.abs());
                 } else {
                     cols.push(c);
                     vals.push(v);
@@ -241,7 +242,8 @@ pub(super) fn finalize_and_filter_cut_with_bounds(
                 }
             } else if v < 0.0 {
                 if col_ub[c].is_finite() {
-                    rhs -= v * col_ub[c];
+                    let delta = v * col_ub[c];
+                    rhs = rhs - delta + 4.0 * f64::EPSILON * (rhs.abs() + delta.abs());
                 } else {
                     cols.push(c);
                     vals.push(v);

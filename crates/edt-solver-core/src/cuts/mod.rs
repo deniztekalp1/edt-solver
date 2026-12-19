@@ -22,6 +22,7 @@ mod pool;
 mod root_loop;
 pub mod shadow;
 pub mod store;
+mod store_match;
 pub(crate) mod tree_sep;
 mod zero_half;
 
