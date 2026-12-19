@@ -20,12 +20,17 @@ struct VubSlackTerm {
     s_coeff: f64,
 }
 
-struct CmirWorkspace {
-    base: DenseAcc,
-    branch: DenseAcc,
+struct CmirEvalScratch {
     agg: DenseAcc,
     cut: DenseAcc,
     vub_slacks: Vec<VubSlackTerm>,
+    shifted: Vec<(usize, f64, bool, f64)>,
+}
+
+struct CmirWorkspace {
+    base: DenseAcc,
+    branch: DenseAcc,
+    eval: CmirEvalScratch,
     used_rows: Vec<u32>,
     used_stamp: u32,
     seen_pairs: BTreeSet<(usize, bool, usize, bool)>,
@@ -37,9 +42,12 @@ impl CmirWorkspace {
         Self {
             base: DenseAcc::new(num_cols),
             branch: DenseAcc::new(num_cols),
-            agg: DenseAcc::new(num_cols),
-            cut: DenseAcc::new(num_cols),
-            vub_slacks: Vec::new(),
+            eval: CmirEvalScratch {
+                agg: DenseAcc::new(num_cols),
+                cut: DenseAcc::new(num_cols),
+                vub_slacks: Vec::new(),
+                shifted: Vec::new(),
+            },
             used_rows: vec![0; orig_num_rows],
             used_stamp: 1,
             seen_pairs: BTreeSet::new(),
@@ -108,15 +116,7 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
                 ws.base.add(lp.row_cols[pos], row_sign * lp.row_vals[pos]);
             }
 
-            // Always evaluate single-row c-MIR on the original row.
-            if let Some(cut) = eval_vub_modes_cmir(
-                ctx,
-                &ws.base,
-                init_rhs,
-                &mut ws.agg,
-                &mut ws.vub_slacks,
-                &mut ws.cut,
-            ) {
+            if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.base, init_rhs, &mut ws.eval) {
                 out.push(cut);
             }
 
@@ -202,14 +202,7 @@ fn run_greedy_agg_chain(
         if !apply_row_aggregation(lp, &mut ws.branch, &mut cur_rhs, r2, mult, row2_rhs) {
             break;
         }
-        if let Some(cut) = eval_vub_modes_cmir(
-            ctx,
-            &ws.branch,
-            cur_rhs,
-            &mut ws.agg,
-            &mut ws.vub_slacks,
-            &mut ws.cut,
-        ) {
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
             out.push(cut);
         }
     }
@@ -247,14 +240,7 @@ fn run_scored_multirow_agg(
         }
 
         // 2-row c-MIR cut evaluation.
-        if let Some(cut) = eval_vub_modes_cmir(
-            ctx,
-            &ws.branch,
-            cur_rhs,
-            &mut ws.agg,
-            &mut ws.vub_slacks,
-            &mut ws.cut,
-        ) {
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
             out.push(cut);
         }
 
@@ -288,14 +274,7 @@ fn run_scored_multirow_agg(
             ) {
                 break;
             }
-            if let Some(cut) = eval_vub_modes_cmir(
-                ctx,
-                &ws.branch,
-                cur_rhs,
-                &mut ws.agg,
-                &mut ws.vub_slacks,
-                &mut ws.cut,
-            ) {
+            if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
                 out.push(cut);
             }
         }
@@ -306,28 +285,30 @@ fn eval_vub_modes_cmir(
     ctx: &CutContext<'_>,
     row: &DenseAcc,
     cur_rhs: f64,
-    agg: &mut DenseAcc,
-    vub_slacks: &mut Vec<VubSlackTerm>,
-    cut_acc: &mut DenseAcc,
+    eval: &mut CmirEvalScratch,
 ) -> Option<Cut> {
-    let mut best_step_cut: Option<Cut> = None;
-    for vub_mode in 0..3u8 {
-        let (agg_rhs, any_vub_diff, any_pos_vub) =
-            apply_vub_mode(ctx, row, cur_rhs, vub_mode, agg, vub_slacks);
-        if let Some(cut) = generate_cmir_from_row(ctx, agg, agg_rhs, vub_slacks, cut_acc)
+    let (agg_rhs, any_vub_diff, any_pos_vub) =
+        apply_vub_mode(ctx, row, cur_rhs, 0, &mut eval.agg, &mut eval.vub_slacks);
+    let mut best_step_cut = generate_cmir_from_row(ctx, agg_rhs, eval);
+
+    if any_vub_diff {
+        let (agg_rhs, _, _) =
+            apply_vub_mode(ctx, row, cur_rhs, 1, &mut eval.agg, &mut eval.vub_slacks);
+        if let Some(cut) = generate_cmir_from_row(ctx, agg_rhs, eval)
             && best_step_cut
                 .as_ref()
                 .is_none_or(|prev| cut.efficacy > prev.efficacy)
         {
             best_step_cut = Some(cut);
         }
-        if vub_mode == 0 && !any_vub_diff && !any_pos_vub {
-            break;
-        }
-        if vub_mode == 1 && (!any_pos_vub || best_step_cut.is_some()) {
-            break;
-        }
     }
+
+    if any_pos_vub && best_step_cut.is_none() {
+        let (agg_rhs, _, _) =
+            apply_vub_mode(ctx, row, cur_rhs, 2, &mut eval.agg, &mut eval.vub_slacks);
+        best_step_cut = generate_cmir_from_row(ctx, agg_rhs, eval);
+    }
+
     best_step_cut
 }
 
@@ -447,19 +428,19 @@ fn collect_cmir_divisors(ctx: &CutContext<'_>, agg: &DenseAcc) -> Vec<f64> {
 /// Applies the exact c-MIR procedure across candidate divisors on a single aggregated row.
 fn generate_cmir_from_row(
     ctx: &CutContext<'_>,
-    agg: &DenseAcc,
     agg_rhs: f64,
-    vub_slacks: &[VubSlackTerm],
-    cut_acc: &mut DenseAcc,
+    eval: &mut CmirEvalScratch,
 ) -> Option<Cut> {
-    let deltas = collect_cmir_divisors(ctx, agg);
+    let deltas = collect_cmir_divisors(ctx, &eval.agg);
+    eval.shifted.clear();
+    eval.shifted.reserve(eval.agg.idx.len());
     let mut best_row_cut: Option<Cut> = None;
 
     for &delta in &deltas {
         if delta <= 1e-9 {
             continue;
         }
-        if let Some(cut) = eval_cmir_divisor(ctx, agg, agg_rhs, vub_slacks, delta, cut_acc)
+        if let Some(cut) = eval_cmir_divisor(ctx, agg_rhs, delta, eval)
             && best_row_cut
                 .as_ref()
                 .is_none_or(|prev| cut.efficacy > prev.efficacy)
@@ -472,16 +453,16 @@ fn generate_cmir_from_row(
 
 fn eval_cmir_divisor(
     ctx: &CutContext<'_>,
-    agg: &DenseAcc,
     agg_rhs: f64,
-    vub_slacks: &[VubSlackTerm],
     delta: f64,
-    cut_acc: &mut DenseAcc,
+    eval: &mut CmirEvalScratch,
 ) -> Option<Cut> {
     let lp = ctx.lp;
     let inv_d = 1.0 / delta;
     let mut b_hat = agg_rhs * inv_d;
-    let mut shifted: Vec<(usize, f64, bool, f64)> = Vec::with_capacity(agg.idx.len());
+    let agg = &eval.agg;
+    let shifted = &mut eval.shifted;
+    shifted.clear();
 
     for &c in &agg.idx {
         let a_tilde = agg.vals[c] * inv_d;
@@ -542,9 +523,10 @@ fn eval_cmir_divisor(
     }
     let inv_1mf = 1.0 / (1.0 - f);
 
+    let cut_acc = &mut eval.cut;
     cut_acc.clear();
     let mut rhs_x = b_hat.floor();
-    for &(c, a_hat, is_lower, bound_val) in &shifted {
+    for &(c, a_hat, is_lower, bound_val) in shifted.iter() {
         let mir_coeff = if ctx.is_int[c] {
             let fj = a_hat - a_hat.floor();
             if fj > f + 1e-12 {
@@ -569,7 +551,7 @@ fn eval_cmir_divisor(
         }
     }
 
-    for term in vub_slacks {
+    for term in &eval.vub_slacks {
         let mir_s = (term.s_coeff * inv_d) * inv_1mf;
         if mir_s == 0.0 {
             continue;
@@ -580,4 +562,301 @@ fn eval_cmir_divisor(
     }
 
     ctx.finalize_cut(cut_acc, rhs_x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuts::VubInfo;
+    use crate::index::ColIdx;
+    use crate::lp::LpProblem;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+
+    fn assert_cuts_bitwise_eq(a: Option<&Cut>, b: Option<&Cut>, label: &str) {
+        match (a, b) {
+            (None, None) => {}
+            (Some(ca), Some(cb)) => {
+                assert_eq!(ca.cols, cb.cols, "{label}: cols mismatch");
+                let a_bits: Vec<u64> = ca.vals.iter().map(|v| v.to_bits()).collect();
+                let b_bits: Vec<u64> = cb.vals.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(a_bits, b_bits, "{label}: vals mismatch");
+                assert_eq!(ca.rhs.to_bits(), cb.rhs.to_bits(), "{label}: rhs mismatch");
+                assert_eq!(
+                    ca.efficacy.to_bits(),
+                    cb.efficacy.to_bits(),
+                    "{label}: efficacy mismatch"
+                );
+                assert_eq!(
+                    ca.norm.to_bits(),
+                    cb.norm.to_bits(),
+                    "{label}: norm mismatch"
+                );
+            }
+            _ => assert_eq!(a.is_some(), b.is_some(), "{label}: Some vs None mismatch"),
+        }
+    }
+
+    fn eval_vub_modes_cmir_reference(
+        ctx: &CutContext<'_>,
+        row: &DenseAcc,
+        cur_rhs: f64,
+    ) -> (Option<Cut>, bool, bool, bool) {
+        let mut agg = DenseAcc::new(ctx.lp.num_cols);
+        let mut vub_slacks = Vec::new();
+        let mut best: Option<Cut> = None;
+        let mut m0_diff = false;
+        let mut m0_pos = false;
+        let mut m0_hit = false;
+
+        for vub_mode in 0..3u8 {
+            let (agg_rhs, any_vub_diff, any_pos_vub) =
+                apply_vub_mode(ctx, row, cur_rhs, vub_mode, &mut agg, &mut vub_slacks);
+            let deltas = collect_cmir_divisors(ctx, &agg);
+            let mut mode_best: Option<Cut> = None;
+            for &delta in &deltas {
+                if delta <= 1e-9 {
+                    continue;
+                }
+                let mut fresh = CmirEvalScratch {
+                    agg: DenseAcc::new(ctx.lp.num_cols),
+                    cut: DenseAcc::new(ctx.lp.num_cols),
+                    vub_slacks: vub_slacks.clone(),
+                    shifted: Vec::with_capacity(agg.idx.len()),
+                };
+                fresh.agg.copy_from(&agg);
+                if let Some(cut) = eval_cmir_divisor(ctx, agg_rhs, delta, &mut fresh)
+                    && mode_best
+                        .as_ref()
+                        .is_none_or(|prev| cut.efficacy > prev.efficacy)
+                {
+                    mode_best = Some(cut);
+                }
+            }
+            if vub_mode == 0 {
+                m0_diff = any_vub_diff;
+                m0_pos = any_pos_vub;
+                m0_hit = mode_best.is_some();
+            }
+            if let Some(cut) = mode_best
+                && best
+                    .as_ref()
+                    .is_none_or(|prev| cut.efficacy > prev.efficacy)
+            {
+                best = Some(cut);
+            }
+            if vub_mode == 0 && !any_vub_diff && !any_pos_vub {
+                break;
+            }
+            if vub_mode == 1 && (!any_pos_vub || best.is_some()) {
+                break;
+            }
+        }
+        (best, m0_diff, m0_pos, m0_hit)
+    }
+
+    fn build_vub_test_lp() -> (LpProblem, Vec<bool>, Vec<bool>, Vec<Option<VubInfo>>) {
+        let vars = vec![
+            Variable {
+                name: "y0".into(),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            },
+            Variable {
+                name: "y1".into(),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            },
+            Variable {
+                name: "y2".into(),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            },
+            Variable {
+                name: "x0".into(),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 10.0,
+                var_type: VarType::Continuous,
+            },
+            Variable {
+                name: "x1".into(),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 10.0,
+                var_type: VarType::Continuous,
+            },
+        ];
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            cols: vec![ColIdx(0)],
+            vals: vec![1.0],
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 1.0,
+        }];
+        let prob = MipProblem::new(
+            "cmir_vub_equiv".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let is_int = vec![true, true, true, false, false];
+        let is_bin = vec![true, true, true, false, false];
+        let vubs = vec![
+            None,
+            None,
+            None,
+            Some(VubInfo {
+                bin_col: 0,
+                coeff: 4.0,
+                const_ub: 0.0,
+            }),
+            Some(VubInfo {
+                bin_col: 1,
+                coeff: 4.0,
+                const_ub: 0.0,
+            }),
+        ];
+        (lp, is_int, is_bin, vubs)
+    }
+
+    type PrimalRowGrid<'a> = ([f64; 5], &'a [(&'a [(usize, f64)], f64)]);
+
+    fn vub_mode_test_grid() -> &'static [PrimalRowGrid<'static>] {
+        &[
+            (
+                [0.4, 0.4, 0.5, 1.5, 1.5],
+                &[
+                    (&[(2, 2.0)], 1.5),
+                    (&[(2, 2.0)], 2.0),
+                    (&[(3, 1.0), (2, 1.0)], 2.0),
+                    (&[(3, 1.0), (4, -1.0)], 1.5),
+                    (&[(3, 1.0), (4, 1.0)], 3.0),
+                    (&[(2, 2.0), (3, 0.1)], 1.2),
+                ],
+            ),
+            (
+                [0.9, 0.4, 0.5, 1.0, 1.5],
+                &[
+                    (&[(3, -1.0), (2, 2.0)], 1.5),
+                    (&[(3, -1.0), (2, 2.0)], 2.0),
+                    (&[(3, -1.0), (4, 1.0)], 0.5),
+                    (&[(3, -1.0), (4, 1.0), (2, 2.0)], 1.5),
+                    (&[(3, -1.0), (4, 1.0), (2, 1.0)], 0.5),
+                    (&[(3, -1.0), (4, -1.0), (2, 2.0)], -0.5),
+                    (&[(2, 2.0), (3, -0.1)], 1.2),
+                    (&[(2, 2.0), (3, -0.1), (4, 0.1)], 1.2),
+                    (&[(0, 1.0), (1, 1.0), (2, 2.0), (3, -0.1), (4, 0.1)], 1.7),
+                ],
+            ),
+            (
+                [0.9, 0.4, 0.0, 1.0, 1.5],
+                &[
+                    (&[(3, -1.0), (4, 1.0)], 1.5),
+                    (&[(3, -1.0), (4, 1.0)], 2.5),
+                    (&[(3, -1.0)], -0.5),
+                    (&[(4, 1.0)], 1.5),
+                    (&[(4, 1.0), (2, 2.0)], 1.5),
+                ],
+            ),
+            (
+                [0.4, 0.4, 0.0, 1.5, 1.5],
+                &[
+                    (&[(3, 1.0), (4, 1.0)], 3.5),
+                    (&[(3, 1.0)], 1.5),
+                    (&[(3, -1.0), (4, 1.0)], 0.5),
+                    (&[(3, -1.0), (0, 2.0)], 0.5),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn eval_vub_modes_cmir_matches_reference_across_all_mode_combinations() {
+        let (lp, is_int, is_bin, vubs) = build_vub_test_lp();
+        let row_is_int_slack = vec![false];
+        let mut eval = CmirEvalScratch {
+            agg: DenseAcc::new(lp.num_cols),
+            cut: DenseAcc::new(lp.num_cols),
+            vub_slacks: Vec::new(),
+            shifted: Vec::new(),
+        };
+        let mut row = DenseAcc::new(lp.num_cols);
+        let mut seen = [[false; 4]; 2];
+        let mut mode2_fallback_hit = false;
+        let mut mode1_improved_over_mode0 = false;
+
+        for (p_idx, &(primal, row_cases)) in vub_mode_test_grid().iter().enumerate() {
+            let ctx = CutContext {
+                lp: &lp,
+                primal: &primal,
+                is_int: &is_int,
+                is_bin: &is_bin,
+                row_is_int_slack: &row_is_int_slack,
+                vubs: &vubs,
+                orig_num_rows: 1,
+                max_cut_nnz: 10,
+            };
+            for (r_idx, &(terms, rhs)) in row_cases.iter().enumerate() {
+                row.clear();
+                for &(c, v) in terms {
+                    row.add(c, v);
+                }
+                let got = eval_vub_modes_cmir(&ctx, &row, rhs, &mut eval);
+                let (expected, m0_diff, m0_pos, m0_hit) =
+                    eval_vub_modes_cmir_reference(&ctx, &row, rhs);
+                assert_cuts_bitwise_eq(
+                    got.as_ref(),
+                    expected.as_ref(),
+                    &format!("p{p_idx}_r{r_idx}"),
+                );
+                let combo = (usize::from(m0_diff) << 1) | usize::from(m0_pos);
+                seen[usize::from(m0_hit)][combo] = true;
+                if !m0_diff && m0_pos && !m0_hit && got.is_some() {
+                    mode2_fallback_hit = true;
+                }
+                if m0_diff && !m0_pos && got.is_some() {
+                    let (m0_rhs, _, _) =
+                        apply_vub_mode(&ctx, &row, rhs, 0, &mut eval.agg, &mut eval.vub_slacks);
+                    let m0_cut = generate_cmir_from_row(&ctx, m0_rhs, &mut eval);
+                    if m0_cut.is_none()
+                        || got
+                            .as_ref()
+                            .zip(m0_cut.as_ref())
+                            .is_some_and(|(g, m0)| g.efficacy > m0.efficacy)
+                    {
+                        mode1_improved_over_mode0 = true;
+                    }
+                }
+            }
+        }
+
+        for (m0_hit, row_seen) in seen.iter().enumerate() {
+            for (combo, &hit) in row_seen.iter().enumerate() {
+                assert!(
+                    hit,
+                    "uncovered VUB mode combination: mode0_hit={m0_hit} diff={} pos={}",
+                    (combo >> 1) & 1,
+                    combo & 1
+                );
+            }
+        }
+        assert!(
+            mode2_fallback_hit,
+            "must cover mode-0 empty + any_vub_diff=false + any_pos_vub=true -> mode-2 cut"
+        );
+        assert!(
+            mode1_improved_over_mode0,
+            "must cover mode-1 producing a better cut than mode-0 when any_vub_diff=true"
+        );
+    }
 }
