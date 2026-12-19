@@ -1,6 +1,8 @@
 //! Gomory Mixed-Integer (GMI) tableau cutting-plane separator.
 
-use crate::cuts::gmi_tableau::{TableauExtractSpec, TableauScratch, extract_tableau_row};
+use crate::cuts::gmi_tableau::{
+    TableauExtractSpec, TableauRowCert, TableauScratch, extract_tableau_row,
+};
 use crate::cuts::pool::{
     CutContext, DenseAcc, finalize_and_filter_cut_with_bounds, var_lb, var_ub,
 };
@@ -71,6 +73,7 @@ struct GmiTerm {
     a_bar: f64,
     bound_val: f64,
     is_lower: bool,
+    unbdd_err: f64,
 }
 
 fn gmi_gamma(a_bar: f64, f0: f64, y_is_int: bool) -> f64 {
@@ -147,6 +150,7 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
         a_bar,
         bound_val,
         is_lower,
+        unbdd_err,
     } = term;
     if !bound_val.is_finite() {
         return false;
@@ -162,7 +166,10 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
             && (bound_val - bound_val.round()).abs() <= 1e-9
     };
 
-    let gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
+    let mut gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
+    if unbdd_err > 0.0 {
+        gamma += unbdd_err / acc.f0.min(1.0 - acc.f0);
+    }
     if !gamma.is_finite() || gamma < 0.0 {
         return false;
     }
@@ -217,16 +224,17 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
             basis,
             col_lb: &ctx.lp.col_lb,
             col_ub: &ctx.lp.col_ub,
+            node_lb: &ctx.lp.col_lb,
+            node_ub: &ctx.lp.col_ub,
             target_pos: p,
+            target_primal: x_p,
             include_fixed_structural: false,
         };
-        let Some(row_err) = extract_tableau_row(&spec, &rho, &mut scratch) else {
+        let Some(cert) = extract_tableau_row(&spec, &rho, &mut scratch) else {
             continue;
         };
         work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
-        if let Some(cut) =
-            build_gmi_cut_from_row(ctx, basis, f0, row_err, &scratch.alpha, &mut cut_acc)
-        {
+        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, cert, &scratch, &mut cut_acc) {
             work = work.saturating_add(cut.cols.len() as u64 + 1);
             out.push(cut);
         }
@@ -237,12 +245,12 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
 fn build_gmi_cut_from_row(
     ctx: &CutContext<'_>,
     basis: &Basis,
-    f0: f64,
-    row_err: f64,
-    alpha_acc: &DenseAcc,
+    cert: TableauRowCert,
+    scratch: &TableauScratch,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
-    let gmi_resid = row_err / f0.min(1.0 - f0);
+    let f0 = cert.f0;
+    let gmi_resid = cert.row_err / f0.min(1.0 - f0);
     if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
         return None;
     }
@@ -256,8 +264,8 @@ fn build_gmi_cut_from_row(
         total_relax: gmi_resid,
     };
 
-    for &j in &alpha_acc.idx {
-        let alpha = alpha_acc.vals[j];
+    for &j in &scratch.alpha.idx {
+        let alpha = scratch.alpha.vals[j];
         if alpha == 0.0 {
             continue;
         }
@@ -266,6 +274,13 @@ fn build_gmi_cut_from_row(
             VarStatus::AT_UPPER => (-alpha, var_ub(ctx.lp, j), false),
             _ => return None,
         };
+        let unbdd_err = scratch.unbounded_nb_err(
+            ctx.lp,
+            &ctx.lp.col_lb,
+            &ctx.lp.col_ub,
+            j,
+            cert.max_basic_err,
+        );
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -273,6 +288,7 @@ fn build_gmi_cut_from_row(
                 a_bar,
                 bound_val,
                 is_lower,
+                unbdd_err,
             },
             &mut acc,
         ) {
@@ -336,22 +352,19 @@ pub(super) fn separate_gmi_cuts_global_certified(
             basis,
             col_lb: guard.global_lb,
             col_ub: guard.global_ub,
+            node_lb: guard.node_lb,
+            node_ub: guard.node_ub,
             target_pos: p,
+            target_primal: x_p,
             include_fixed_structural: true,
         };
-        let Some(row_err) = extract_tableau_row(&spec, &rho, &mut scratch) else {
+        let Some(cert) = extract_tableau_row(&spec, &rho, &mut scratch) else {
             continue;
         };
         work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
-        if let Some(mut cut) = build_global_gmi_cut_from_row(
-            ctx,
-            basis,
-            guard,
-            f0,
-            row_err,
-            &scratch.alpha,
-            &mut cut_acc,
-        ) {
+        if let Some(mut cut) =
+            build_global_gmi_cut_from_row(ctx, basis, guard, cert, &scratch, &mut cut_acc)
+        {
             cut.family = Component::Gmi.as_str();
             work = work.saturating_add(cut.cols.len() as u64 + 1);
             if let Some(gc) = GlobalCut::try_certify(cut, row_scope) {
@@ -398,12 +411,22 @@ fn certify_tableau_row_scopes(
 
 enum GlobalNonbasicShift {
     Reject,
-    SkipGlobalFixed,
+    SkipGlobalFixed(f64),
     Shift {
         a_bar: f64,
         bound_val: f64,
         is_lower: bool,
     },
+}
+
+fn bound_match_ok(alpha: f64, node_b: f64, global_b: f64, x: f64) -> bool {
+    let b_diff = (node_b - global_b).abs();
+    let x_diff = (x - global_b).abs();
+    global_b.is_finite()
+        && b_diff <= 1e-9
+        && alpha.abs() * b_diff <= 1e-12
+        && x_diff <= 1e-6
+        && alpha.abs() * x_diff <= 1e-6
 }
 
 fn resolve_global_nonbasic_shift(
@@ -436,7 +459,7 @@ fn resolve_global_nonbasic_shift(
     let x = ctx.primal[j];
     match basis.var_status[j] {
         VarStatus::AT_LOWER => {
-            if g_lb.is_finite() && (n_lb - g_lb).abs() <= 1e-9 && (x - g_lb).abs() <= 1e-6 {
+            if bound_match_ok(alpha, n_lb, g_lb, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: alpha,
                     bound_val: g_lb,
@@ -447,7 +470,7 @@ fn resolve_global_nonbasic_shift(
             }
         }
         VarStatus::AT_UPPER => {
-            if g_ub.is_finite() && (n_ub - g_ub).abs() <= 1e-9 && (x - g_ub).abs() <= 1e-6 {
+            if bound_match_ok(alpha, n_ub, g_ub, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: -alpha,
                     bound_val: g_ub,
@@ -461,21 +484,21 @@ fn resolve_global_nonbasic_shift(
             if (n_ub - n_lb).abs() > 1e-9 {
                 return GlobalNonbasicShift::Reject;
             }
+            let fix_err = alpha.abs() * (g_ub - g_lb).abs();
             if g_lb.is_finite()
                 && g_ub.is_finite()
                 && (g_ub - g_lb).abs() <= 1e-9
-                && alpha.abs() * (g_ub - g_lb).abs() <= 1e-12
-                && (n_lb - g_lb).abs() <= 1e-9
-                && (x - g_lb).abs() <= 1e-6
+                && fix_err <= 1e-12
+                && bound_match_ok(alpha, n_lb, g_lb, x)
             {
-                GlobalNonbasicShift::SkipGlobalFixed
-            } else if g_lb.is_finite() && (n_lb - g_lb).abs() <= 1e-9 && (x - g_lb).abs() <= 1e-6 {
+                GlobalNonbasicShift::SkipGlobalFixed(fix_err)
+            } else if bound_match_ok(alpha, n_lb, g_lb, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: alpha,
                     bound_val: g_lb,
                     is_lower: true,
                 }
-            } else if g_ub.is_finite() && (n_ub - g_ub).abs() <= 1e-9 && (x - g_ub).abs() <= 1e-6 {
+            } else if bound_match_ok(alpha, n_ub, g_ub, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: -alpha,
                     bound_val: g_ub,
@@ -493,12 +516,13 @@ fn build_global_gmi_cut_from_row(
     ctx: &CutContext<'_>,
     basis: &Basis,
     guard: &GlobalGmiGuard<'_>,
-    f0: f64,
-    row_err: f64,
-    alpha_acc: &DenseAcc,
+    cert: TableauRowCert,
+    scratch: &TableauScratch,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
-    let gmi_resid = row_err / f0.min(1.0 - f0);
+    let f0 = cert.f0;
+    let inv_f = 1.0 / f0.min(1.0 - f0);
+    let gmi_resid = cert.row_err * inv_f;
     if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
         return None;
     }
@@ -512,21 +536,36 @@ fn build_global_gmi_cut_from_row(
         total_relax: gmi_resid,
     };
 
-    for &j in &alpha_acc.idx {
-        let alpha = alpha_acc.vals[j];
+    for &j in &scratch.alpha.idx {
+        let alpha = scratch.alpha.vals[j];
         if alpha == 0.0 {
             continue;
         }
         let (a_bar, bound_val, is_lower) =
             match resolve_global_nonbasic_shift(ctx, basis, guard, j, alpha) {
                 GlobalNonbasicShift::Reject => return None,
-                GlobalNonbasicShift::SkipGlobalFixed => continue,
+                GlobalNonbasicShift::SkipGlobalFixed(fix_err) => {
+                    let relax = fix_err * inv_f;
+                    acc.cut_rhs += relax;
+                    acc.total_relax += relax;
+                    if acc.total_relax >= 1.0 - 1e-6 {
+                        return None;
+                    }
+                    continue;
+                }
                 GlobalNonbasicShift::Shift {
                     a_bar,
                     bound_val,
                     is_lower,
                 } => (a_bar, bound_val, is_lower),
             };
+        let unbdd_err = scratch.unbounded_nb_err(
+            ctx.lp,
+            guard.global_lb,
+            guard.global_ub,
+            j,
+            cert.max_basic_err,
+        );
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -534,6 +573,7 @@ fn build_global_gmi_cut_from_row(
                 a_bar,
                 bound_val,
                 is_lower,
+                unbdd_err,
             },
             &mut acc,
         ) {
