@@ -319,6 +319,20 @@ pub struct LpSolution {
     pub telemetry: LpTelemetry,
 }
 
+/// Completed LP solution paired with an optional matching [`DualSimplexSolver`].
+#[derive(Debug)]
+pub struct ReusableLp {
+    pub solver: Option<DualSimplexSolver>,
+    pub solution: LpSolution,
+}
+
+impl ReusableLp {
+    #[must_use]
+    pub const fn new(solver: Option<DualSimplexSolver>, solution: LpSolution) -> Self {
+        Self { solver, solution }
+    }
+}
+
 impl LpSolution {
     pub(crate) fn trivially_infeasible(num_cols: usize, num_rows: usize, basis: Basis) -> Self {
         Self {

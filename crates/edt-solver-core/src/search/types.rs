@@ -3,7 +3,7 @@
 use crate::budget::Budget;
 use crate::cuts::ShadowCutPool;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis};
+use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
@@ -89,6 +89,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub primal_orig: Option<f64>,
     pub is_secondary_pass: bool,
     pub shadow: Option<&'a mut ShadowCutPool>,
+    pub final_lp: &'a mut Option<ReusableLp>,
 }
 
 impl std::fmt::Debug for CutHookArgs<'_, '_> {

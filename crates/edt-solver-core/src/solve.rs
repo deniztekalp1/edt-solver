@@ -265,6 +265,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
             trace: Some(&mut *args.trace),
             primal_orig: args.primal_orig,
             shadow: args.shadow.as_deref_mut(),
+            final_lp: Some(args.final_lp),
         };
         run_root_cut_loop_profiled(&env, args.lp, args.basis, args.primal, &mut pctx)
     };
