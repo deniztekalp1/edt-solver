@@ -1,4 +1,5 @@
 use crate::cuts::ActiveCutTable;
+use crate::cuts::tree_sep::CutRowObs;
 pub use crate::cuts::{Cut, CutId, CutLocation, CutPolicy, CutPoolLimits, CutScope, GlobalCut};
 use crate::lp::{Basis, LpProblem};
 use crate::stats::CutPoolTelemetry;
@@ -42,6 +43,7 @@ pub struct GlobalCutPool {
     cuts: BTreeMap<CutId, StoredCut>,
     buckets: BTreeMap<CutBucketKey, Vec<CutId>>,
     total_nnz: usize,
+    pooled_count: usize,
     stats: CutPoolTelemetry,
 }
 
@@ -49,47 +51,6 @@ impl Default for GlobalCutPool {
     fn default() -> Self {
         Self::new(0, CutPolicy::default())
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CutRowObs {
-    pub is_tight: bool,
-    pub slack: f64,
-    pub dual_abs: f64,
-}
-
-#[must_use]
-pub fn observe_lp_cut_activity(
-    lp: &LpProblem,
-    orig_num_rows: usize,
-    num_cuts: usize,
-    basis: &Basis,
-    primal: &[f64],
-    row_duals: &[f64],
-    degenerate_slack_tol: f64,
-) -> Vec<CutRowObs> {
-    let n = lp.num_cols;
-    let m = lp.num_rows;
-    if num_cuts == 0 || basis.var_status.len() != n + m {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(num_cuts);
-    for idx in 0..num_cuts {
-        let r = orig_num_rows + idx;
-        if r >= m {
-            break;
-        }
-        let slack = row_le_slack(lp, r, primal);
-        let dual_abs = row_duals.get(r).copied().unwrap_or(0.0).abs();
-        let is_basic = basis.var_status[n + r].is_basic();
-        let is_tight = !is_basic || slack <= degenerate_slack_tol || dual_abs > 1e-9;
-        out.push(CutRowObs {
-            is_tight,
-            slack,
-            dual_abs,
-        });
-    }
-    out
 }
 
 impl GlobalCutPool {
@@ -102,6 +63,7 @@ impl GlobalCutPool {
             cuts: BTreeMap::new(),
             buckets: BTreeMap::new(),
             total_nnz: 0,
+            pooled_count: 0,
             stats: CutPoolTelemetry::zero(),
         }
     }
@@ -136,6 +98,12 @@ impl GlobalCutPool {
         self.stats
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn has_pooled(&self) -> bool {
+        self.pooled_count > 0
+    }
+
     #[must_use]
     pub fn get(&self, id: CutId) -> Option<&StoredCut> {
         self.cuts.get(&id)
@@ -149,6 +117,7 @@ impl GlobalCutPool {
         self.cuts.clear();
         self.buckets.clear();
         self.total_nnz = 0;
+        self.pooled_count = 0;
     }
 
     pub fn insert(&mut self, global_cut: GlobalCut) -> CutId {
@@ -255,6 +224,9 @@ impl GlobalCutPool {
                 let old_norm_rhs = existing.rhs / existing.norm.max(1e-12);
                 if (new_norm_rhs - old_norm_rhs).abs() <= 1e-9 {
                     existing.scope = merge_more_general_scope(existing.scope, scope);
+                    if matches!(existing.location, CutLocation::Pooled { .. }) {
+                        self.pooled_count = self.pooled_count.saturating_sub(1);
+                    }
                     existing.location = CutLocation::InLp { lp_row, lp_age: 0 };
                     return existing_id;
                 }
@@ -284,6 +256,9 @@ impl GlobalCutPool {
         self.next_id = self.next_id.wrapping_add(1);
         let nnz = cut.cols.len();
         self.total_nnz += nnz;
+        if matches!(location, CutLocation::Pooled { .. }) {
+            self.pooled_count += 1;
+        }
         if record_stats {
             self.stats.pool_inserted += 1;
             self.stats.pool_peak_nnz = self.stats.pool_peak_nnz.max(self.total_nnz);
@@ -344,6 +319,9 @@ impl GlobalCutPool {
 
     pub fn mark_in_lp(&mut self, id: CutId, lp_row: usize, is_reentry: bool) {
         if let Some(entry) = self.cuts.get_mut(&id) {
+            if matches!(entry.location, CutLocation::Pooled { .. }) {
+                self.pooled_count = self.pooled_count.saturating_sub(1);
+            }
             entry.location = CutLocation::InLp { lp_row, lp_age: 0 };
             if is_reentry {
                 entry.reactivations = entry.reactivations.saturating_add(1);
@@ -358,6 +336,9 @@ impl GlobalCutPool {
             return;
         }
         if let Some(entry) = self.cuts.get_mut(&id) {
+            if !matches!(entry.location, CutLocation::Pooled { .. }) {
+                self.pooled_count += 1;
+            }
             entry.location = CutLocation::Pooled { pool_age: 0 };
             self.stats.lp_retired_to_pool += 1;
         }
@@ -366,6 +347,9 @@ impl GlobalCutPool {
 
     fn record_cut_obs(&mut self, id: CutId, lp_row: usize, o: CutRowObs) {
         if let Some(entry) = self.cuts.get_mut(&id) {
+            if matches!(entry.location, CutLocation::Pooled { .. }) {
+                self.pooled_count = self.pooled_count.saturating_sub(1);
+            }
             entry.last_slack = o.slack;
             entry.last_dual = o.dual_abs;
             let prev_lp_age = match entry.location {
@@ -463,6 +447,22 @@ impl GlobalCutPool {
         cur_inc_min_obj: Option<f64>,
         max_out: usize,
     ) -> Vec<(CutId, Cut)> {
+        self.separate_with_min_efficacy(
+            primal,
+            cur_inc_min_obj,
+            self.policy.min_reactivate_efficacy,
+            max_out,
+        )
+    }
+
+    /// Scans `Pooled` cuts against `primal` with an explicit minimum efficacy threshold.
+    pub fn separate_with_min_efficacy(
+        &mut self,
+        primal: &[f64],
+        cur_inc_min_obj: Option<f64>,
+        min_efficacy: f64,
+        max_out: usize,
+    ) -> Vec<(CutId, Cut)> {
         let mut violated: Vec<(CutId, f64)> = Vec::new();
         let mut expired: Vec<CutId> = Vec::new();
         let mut touched_nnz = 0usize;
@@ -480,7 +480,7 @@ impl GlobalCutPool {
                 lhs += v * primal.get(c).copied().unwrap_or(0.0);
             }
             let eff = (lhs - entry.rhs) / entry.norm.max(1e-12);
-            if eff >= self.policy.min_reactivate_efficacy {
+            if eff >= min_efficacy {
                 *pool_age = 0;
                 violated.push((id, eff));
             } else {
@@ -564,6 +564,9 @@ impl GlobalCutPool {
             return false;
         };
         self.total_nnz = self.total_nnz.saturating_sub(removed.cols.len());
+        if matches!(removed.location, CutLocation::Pooled { .. }) {
+            self.pooled_count = self.pooled_count.saturating_sub(1);
+        }
         if let Some(bucket) = self.buckets.get_mut(&removed.bucket_key) {
             bucket.retain(|&x| x != id);
             if bucket.is_empty() {

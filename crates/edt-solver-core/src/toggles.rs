@@ -36,6 +36,7 @@ pub enum Component {
     InterRoundHeur,
     CutIncumbentCutoff,
     TreeLpPurge,
+    TreePoolCuts,
     // Search & reformulation
     Symmetry,
     Restarts,
@@ -82,6 +83,7 @@ impl Component {
             Self::InterRoundHeur => "inter_round_heur",
             Self::CutIncumbentCutoff => "cut_incumbent_cutoff",
             Self::TreeLpPurge => "tree_lp_purge",
+            Self::TreePoolCuts => "tree_pool_cuts",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
@@ -126,6 +128,7 @@ impl Component {
             "inter_round_heur" => Some(Self::InterRoundHeur),
             "cut_incumbent_cutoff" => Some(Self::CutIncumbentCutoff),
             "tree_lp_purge" => Some(Self::TreeLpPurge),
+            "tree_pool_cuts" => Some(Self::TreePoolCuts),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
@@ -169,6 +172,7 @@ impl Component {
         Self::InterRoundHeur,
         Self::CutIncumbentCutoff,
         Self::TreeLpPurge,
+        Self::TreePoolCuts,
         Self::Symmetry,
         Self::Restarts,
         Self::Lattice,
@@ -276,7 +280,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 37);
+        assert_eq!(Component::ALL.len(), 38);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_nod
 use crate::search::node_lp::build_node_lp_config;
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, RoundParams, SlotInput, SlotStep, SlotStepKind,
-    StepNodeMeta, VirtualSlotOutcome, dispatch_tree_round,
+    StepNodeMeta, VirtualSlotOutcome, dispatch_tree_round, log_parallel_progress,
 };
 use crate::search::restart::{
     NodeSelectionMode, max_plunge_depth_for_mode, select_node_mode, within_best_bound_frontier,
@@ -15,6 +15,7 @@ use crate::search::restart::{
 use crate::search::submip::{SubMipReq, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
+use crate::search::tree_sep::maybe_reactivate_tree_pool_cuts_parallel;
 use crate::search::types::{SearchNode, gap_closed};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
@@ -210,33 +211,21 @@ pub(super) fn run_parallel_batch_step(
         return LoopControl::Break;
     }
     let merge_mark = ProfileMark::start();
-    let stop = merge_virtual_slot_outcomes(env, st, outcomes);
+    let (stop, sep_candidates) = merge_virtual_slot_outcomes(env, st, outcomes);
     st.metrics
         .profiler
         .record(ProfileComponent::ParallelMerge, merge_mark);
     if stop {
         return LoopControl::Break;
     }
-    let _ = maybe_purge_tree_lp_cuts(env, st);
+    let epoch_before = st.lp_epoch.id;
+    let _ = maybe_reactivate_tree_pool_cuts_parallel(env, st, &sep_candidates);
+    if st.lp_epoch.id == epoch_before {
+        let _ = maybe_purge_tree_lp_cuts(env, st);
+    }
     maybe_run_parallel_rins(env, st);
     log_parallel_progress(env, st);
     LoopControl::Continue
-}
-
-fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
-    if env.config.verbose && st.nodes_processed >= st.last_log_nodes + 500 {
-        st.last_log_nodes = (st.nodes_processed / 500) * 500;
-        let cur_dual = st.current_dual_bound(None);
-        println!(
-            "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
-            st.nodes_processed,
-            st.total_open_nodes(),
-            st.lp().to_orig_obj(cur_dual),
-            st.inc.orig_obj,
-            st.metrics.lp_iters,
-            env.budget.elapsed_secs(),
-        );
-    }
 }
 
 fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &SearchNode) {
@@ -486,10 +475,14 @@ fn merge_virtual_slot_outcomes(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     outcomes: Vec<Option<VirtualSlotOutcome>>,
-) -> bool {
+) -> (bool, Vec<(u32, f64, Vec<f64>)>) {
     let mut global_infeas_triggered = false;
+    let mut sep_candidates = Vec::new();
     for mut outcome in outcomes.into_iter().flatten() {
         let slot_idx = outcome.slot_idx;
+        if let Some(cand) = outcome.sep_candidate.take() {
+            sep_candidates.push(cand);
+        }
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
         st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
@@ -522,22 +515,22 @@ fn merge_virtual_slot_outcomes(
 
     if global_infeas_triggered {
         st.clear_all_open_nodes();
-        return true;
+        return (true, sep_candidates);
     }
     if is_interrupted() {
         st.incomplete = true;
         st.stop_reason = SolveStatus::Interrupted;
-        return true;
+        return (true, sep_candidates);
     }
     if env.budget.is_work_exceeded() {
         st.incomplete = true;
         st.stop_reason = SolveStatus::WorkLimit;
-        return true;
+        return (true, sep_candidates);
     }
     if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         st.incomplete = true;
         st.stop_reason = SolveStatus::IterationLimit;
-        return true;
+        return (true, sep_candidates);
     }
     if st.incomplete {
         if st.stop_reason != SolveStatus::Unknown
@@ -546,9 +539,9 @@ fn merge_virtual_slot_outcomes(
         {
             st.stop_reason = SolveStatus::IterationLimit;
         }
-        return true;
+        return (true, sep_candidates);
     }
-    false
+    (false, sep_candidates)
 }
 
 fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
@@ -832,6 +825,7 @@ mod tests {
             capture_replay: false,
             track_cut_activity: false,
             degenerate_slack_tol: 1e-6,
+            collect_sep_primal: false,
         };
         let (outcomes, worker_failed) = pool.execute_round_with_injected_panic(snap, inputs, 0);
         drop(pool);
@@ -892,6 +886,7 @@ mod tests {
                 capture_replay: false,
                 track_cut_activity: false,
                 degenerate_slack_tol: 1e-6,
+                collect_sep_primal: false,
             };
             let (outcomes, failed) = pool.execute_round(snap, Vec::new());
             assert!(!failed);
