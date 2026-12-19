@@ -1,6 +1,6 @@
 //! Root-node solve pipeline: pre-LP Feasibility Jump, root LP, cuts, and handoff to B&B.
 
-use crate::budget::{Budget, Timer, is_interrupted};
+use crate::budget::{Budget, Timer};
 use crate::cuts::ShadowCutPool;
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
@@ -13,7 +13,10 @@ use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::run_pre_lp_local_mip;
-use crate::search::root_lp::{resolve_unbounded_root_lp, solve_root_lp_dispatch};
+use crate::search::root_lp::{
+    finish_root_dual_cutoff, finish_root_infeasible, finish_root_lp_stopped,
+    resolve_unbounded_root_lp, solve_root_lp_dispatch,
+};
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
@@ -24,7 +27,6 @@ use crate::search::types::{
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
-use crate::types::ExactLpDual;
 
 /// Prepared root state handed off to the main B&B tree when root processing doesn't terminate early.
 pub(super) struct RootReady {
@@ -462,11 +464,11 @@ fn apply_root_cuts_phase(
         if restart_idx == 0 {
             st.metrics.telemetry.search.root_bound_after_cuts = Some(iter.root_sol.obj_value);
         }
-        iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
     };
 
+    let mut final_lp = None;
     let added = hook(&mut CutHookArgs {
         reduced: &st.reduced,
         map: &st.map,
@@ -482,38 +484,49 @@ fn apply_root_cuts_phase(
         primal_orig: st.inc.orig_obj,
         is_secondary_pass: restart_idx > 0,
         shadow: st.shadow.as_mut(),
+        final_lp: &mut final_lp,
     });
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
         if restart_idx == 0 {
             st.metrics.telemetry.search.root_bound_after_cuts = Some(iter.root_sol.obj_value);
         }
-        iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+        if iter.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
+            iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+        }
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
     }
 
-    let lp_mark = ProfileMark::start();
-    let mut cut_solver = DualSimplexSolver::new(&iter.lp, true);
-    let cfg = LpConfig {
-        max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
-        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
-        seed: env.config.seed,
-        ..LpConfig::default()
+    let (cut_solver, after_cuts) = if let Some(reused) = final_lp {
+        let solver = reused
+            .solver
+            .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true));
+        (solver, reused.solution)
+    } else {
+        let lp_mark = ProfileMark::start();
+        let mut solver = DualSimplexSolver::new(&iter.lp, true);
+        let cfg = LpConfig {
+            max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
+            time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
+            seed: env.config.seed,
+            ..LpConfig::default()
+        };
+        let sol = solver.solve_with_bounds(
+            &iter.lp.col_lb,
+            &iter.lp.col_ub,
+            Some(&iter.root_sol.basis),
+            &cfg,
+        );
+        st.metrics.profiler.record_lp_split(
+            ProfileComponent::CutLpResolve,
+            lp_mark,
+            &sol.telemetry,
+        );
+        st.metrics.lp_iters += sol.iters;
+        st.metrics.telemetry.lp.merge(&solver.take_telemetry());
+        (solver, sol)
     };
-    let after_cuts = cut_solver.solve_with_bounds(
-        &iter.lp.col_lb,
-        &iter.lp.col_ub,
-        Some(&iter.root_sol.basis),
-        &cfg,
-    );
-    st.metrics.profiler.record_lp_split(
-        ProfileComponent::CutLpResolve,
-        lp_mark,
-        &after_cuts.telemetry,
-    );
-    st.metrics.lp_iters += after_cuts.iters;
-    st.metrics.telemetry.lp.merge(&cut_solver.take_telemetry());
 
     match after_cuts.status {
         LpStatus::Infeasible => {
@@ -549,93 +562,6 @@ fn apply_root_cuts_phase(
     iter.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
-}
-
-fn finish_root_lp_stopped(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    lp: &LpProblem,
-    root_sol: &LpSolution,
-) -> Box<SearchOutput> {
-    let db = if st.root_min_dual.is_finite() {
-        Some(lp.to_orig_obj(st.root_min_dual))
-    } else {
-        root_sol.safe_dual_bound.map(ExactLpDual::value)
-    };
-    let status = if is_interrupted() {
-        SolveStatus::Interrupted
-    } else if root_sol.status == LpStatus::NumericalError {
-        st.metrics.telemetry.search.numerical_errors += 1;
-        SolveStatus::Unknown
-    } else if env.budget.is_work_exceeded() {
-        SolveStatus::WorkLimit
-    } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || root_sol.status == LpStatus::IterationLimit
-    {
-        SolveStatus::IterationLimit
-    } else {
-        SolveStatus::TimeLimit
-    };
-    Box::new(st.metrics.clone().finish(
-        status,
-        st.inc.orig_obj,
-        db,
-        st.inc.orig_sol.take(),
-        1,
-        st.trace.events(),
-    ))
-}
-
-fn finish_root_infeasible(st: &mut RootState<'_, '_>, restart_idx: u32) -> Box<SearchOutput> {
-    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
-        (
-            SolveStatus::Optimal,
-            st.inc.orig_obj,
-            st.inc.orig_obj,
-            st.inc.orig_sol.take(),
-        )
-    } else {
-        (SolveStatus::Infeasible, None, None, None)
-    };
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, pb, db, sol, 1, st.trace.events()),
-    )
-}
-
-fn finish_root_dual_cutoff(
-    st: &mut RootState<'_, '_>,
-    lp: &LpProblem,
-    sol: &LpSolution,
-) -> Box<SearchOutput> {
-    st.metrics.telemetry.search.nodes_pruned_bound += 1;
-    if let Some(inc_obj) = st.inc.orig_obj {
-        return Box::new(st.metrics.clone().finish(
-            SolveStatus::Optimal,
-            Some(inc_obj),
-            Some(inc_obj),
-            st.inc.orig_sol.take(),
-            1,
-            st.trace.events(),
-        ));
-    }
-    let db = if st.root_min_dual.is_finite() {
-        Some(lp.to_orig_obj(st.root_min_dual))
-    } else {
-        sol.safe_dual_bound.map(ExactLpDual::value)
-    };
-    let status = if is_interrupted() {
-        SolveStatus::Interrupted
-    } else {
-        SolveStatus::TimeLimit
-    };
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, None, db, None, 1, st.trace.events()),
-    )
 }
 
 #[cfg(test)]

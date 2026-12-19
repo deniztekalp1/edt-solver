@@ -330,6 +330,98 @@ pub(super) fn resolve_unbounded_root_lp(
     )
 }
 
+pub(super) fn finish_root_lp_stopped(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    root_sol: &LpSolution,
+) -> Box<SearchOutput> {
+    let db = if st.root_min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.root_min_dual))
+    } else {
+        root_sol
+            .safe_dual_bound
+            .map(crate::types::ExactLpDual::value)
+    };
+    let status = if crate::budget::is_interrupted() {
+        SolveStatus::Interrupted
+    } else if root_sol.status == LpStatus::NumericalError {
+        st.metrics.telemetry.search.numerical_errors += 1;
+        SolveStatus::Unknown
+    } else if env.budget.is_work_exceeded() {
+        SolveStatus::WorkLimit
+    } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || root_sol.status == LpStatus::IterationLimit
+    {
+        SolveStatus::IterationLimit
+    } else {
+        SolveStatus::TimeLimit
+    };
+    Box::new(st.metrics.clone().finish(
+        status,
+        st.inc.orig_obj,
+        db,
+        st.inc.orig_sol.take(),
+        1,
+        st.trace.events(),
+    ))
+}
+
+pub(super) fn finish_root_infeasible(
+    st: &mut RootState<'_, '_>,
+    restart_idx: u32,
+) -> Box<SearchOutput> {
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
+        (
+            SolveStatus::Optimal,
+            st.inc.orig_obj,
+            st.inc.orig_obj,
+            st.inc.orig_sol.take(),
+        )
+    } else {
+        (SolveStatus::Infeasible, None, None, None)
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, sol, 1, st.trace.events()),
+    )
+}
+
+pub(super) fn finish_root_dual_cutoff(
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    sol: &LpSolution,
+) -> Box<SearchOutput> {
+    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    if let Some(inc_obj) = st.inc.orig_obj {
+        return Box::new(st.metrics.clone().finish(
+            SolveStatus::Optimal,
+            Some(inc_obj),
+            Some(inc_obj),
+            st.inc.orig_sol.take(),
+            1,
+            st.trace.events(),
+        ));
+    }
+    let db = if st.root_min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.root_min_dual))
+    } else {
+        sol.safe_dual_bound.map(crate::types::ExactLpDual::value)
+    };
+    let status = if crate::budget::is_interrupted() {
+        SolveStatus::Interrupted
+    } else {
+        SolveStatus::TimeLimit
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, None, db, None, 1, st.trace.events()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -226,6 +226,7 @@ fn run_rc_recut(
     let (rc_pass, best_min) = pass_info;
     let hook = cut_hook.as_mut()?;
     let c_t0 = Timer::start();
+    let mut final_lp = None;
     let added = hook(&mut CutHookArgs {
         reduced: &st.reduced,
         map: &st.map,
@@ -241,35 +242,48 @@ fn run_rc_recut(
         primal_orig: st.inc.orig_obj,
         is_secondary_pass: true,
         shadow: st.shadow.as_mut(),
+        final_lp: &mut final_lp,
     });
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
+        if iter.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
+            fbbt.resize(iter.lp.num_rows);
+            iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+        }
         return None;
     }
-    let lp_mark = ProfileMark::start();
-    iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
     fbbt.resize(iter.lp.num_rows);
-    let rem2 = env.budget.remaining_secs();
-    let cfg2 = LpConfig {
-        max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
-        time_limit_s: env.budget.lp_time_limit_s((rem2 * 0.2).min(0.4)),
-        seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 50),
-        ..LpConfig::default()
+    let after_c = if let Some(reused) = final_lp {
+        iter.lp_solver = reused
+            .solver
+            .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true));
+        reused.solution
+    } else {
+        let lp_mark = ProfileMark::start();
+        iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+        let rem2 = env.budget.remaining_secs();
+        let cfg2 = LpConfig {
+            max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
+            time_limit_s: env.budget.lp_time_limit_s((rem2 * 0.2).min(0.4)),
+            seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 50),
+            ..LpConfig::default()
+        };
+        let sol = iter.lp_solver.solve_with_bounds(
+            &iter.lp.col_lb,
+            &iter.lp.col_ub,
+            Some(&iter.root_sol.basis),
+            &cfg2,
+        );
+        st.metrics.profiler.record_lp_split(
+            ProfileComponent::CutLpResolve,
+            lp_mark,
+            &sol.telemetry,
+        );
+        st.metrics.lp_iters += sol.iters;
+        st.metrics.drain_lp(&mut iter.lp_solver);
+        sol
     };
-    let after_c = iter.lp_solver.solve_with_bounds(
-        &iter.lp.col_lb,
-        &iter.lp.col_ub,
-        Some(&iter.root_sol.basis),
-        &cfg2,
-    );
-    st.metrics.profiler.record_lp_split(
-        ProfileComponent::CutLpResolve,
-        lp_mark,
-        &after_c.telemetry,
-    );
-    st.metrics.lp_iters += after_c.iters;
-    st.metrics.drain_lp(&mut iter.lp_solver);
     if after_c.status == LpStatus::Infeasible {
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         return Some(Box::new(st.metrics.clone().finish(

@@ -5,7 +5,8 @@ use crate::budget::Budget;
 use crate::cuts::CutConfig;
 use crate::cuts::pool::eval_min_obj;
 use crate::cuts::shadow::ShadowCutPool;
-use crate::lp::{Basis, LpProblem, VarStatus, csr_to_csc};
+use crate::lp::{Basis, LpProblem, ReusableLp, VarStatus, csr_to_csc};
+use crate::stats::SubsystemTelemetry;
 
 /// Number of consecutive optimal cut rounds a cut may remain basic (inactive) before removal.
 pub(super) const MAX_CUT_INACTIVE_AGE: u16 = 2;
@@ -26,6 +27,61 @@ pub(super) const MAX_EXTENDED_ROUNDS_CAP: usize = 200;
 pub(super) const DEFAULT_TAILOFF_WINDOW: usize = 8;
 pub(super) const DEFAULT_TAILOFF_MIN_FRAC: f64 = 0.01;
 pub(super) const DEFAULT_RESTART_BUDGET_FRAC: f64 = 0.25;
+
+pub(super) struct AppliedRound {
+    pub(super) added: usize,
+    pub(super) mean_efficacy: f64,
+    pub(super) families: Vec<(&'static str, usize)>,
+    pub(super) row_families: Vec<&'static str>,
+}
+
+pub(super) fn record_accepted_families(
+    telemetry: &mut SubsystemTelemetry,
+    round_families: &[(&'static str, usize)],
+    gain: f64,
+    added: usize,
+) {
+    let denom = added as f64;
+    for &(fam, cnt) in round_families {
+        for _ in 0..cnt {
+            telemetry.record_cut_applied(fam);
+        }
+        if gain > 0.0 && denom > 0.0 {
+            telemetry.record_cut_bound_gain(fam, gain * (cnt as f64) / denom);
+        }
+    }
+}
+
+pub(super) struct RoundCapacity {
+    pub(super) has_capacity: bool,
+    pub(super) rows_dropped: usize,
+}
+
+#[derive(Default)]
+pub(super) struct PurgeOutcome {
+    pub(super) dropped: usize,
+    pub(super) duals_compacted: bool,
+}
+
+pub(super) fn publish_reusable_lp(
+    lp: &LpProblem,
+    solved: Option<ReusableLp>,
+    out: Option<&mut Option<ReusableLp>>,
+) {
+    if let (Some(slot), Some(reusable)) = (out, solved)
+        && reusable.solution.row_duals.len() == lp.num_rows
+        && reusable.solution.basis.basic_vars.len() == lp.num_rows
+        && reusable.solution.basis.var_status.len() == lp.num_cols + lp.num_rows
+    {
+        let valid_solver = reusable
+            .solver
+            .filter(|s| s.shared_model().num_rows() == lp.num_rows);
+        *slot = Some(ReusableLp {
+            solver: valid_solver,
+            solution: reusable.solution,
+        });
+    }
+}
 
 /// Outcome of a single completed `Optimal` cutting-plane round.
 #[derive(Debug, Clone, Copy)]
@@ -132,6 +188,7 @@ pub(super) struct CutLoopState {
     pub(super) tailoff_window: usize,
     pub(super) tailoff_min_frac: f64,
     pub(super) max_stall_cuts: usize,
+    pub(super) last_solved: Option<ReusableLp>,
 }
 
 impl CutLoopState {
@@ -192,6 +249,7 @@ impl CutLoopState {
             tailoff_window,
             tailoff_min_frac,
             max_stall_cuts,
+            last_solved: None,
         }
     }
 
@@ -282,7 +340,6 @@ impl CutLoopState {
     }
 }
 
-/// Ensures there is active-cut capacity for the next round, purging inactive cuts when needed.
 pub(super) fn prepare_round_capacity(
     lp: &mut LpProblem,
     basis: &mut Basis,
@@ -291,27 +348,33 @@ pub(super) fn prepare_round_capacity(
     mut shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
     effective_max_active: usize,
     effective_max_per_round: usize,
-) -> bool {
-    if lp.num_rows + effective_max_per_round > orig_num_rows + effective_max_active {
-        purge_aged_cuts_shadow(
-            lp,
-            basis,
-            orig_num_rows,
-            Some(cut_age),
-            shadow_fams.as_deref_mut_tuple(),
-            0,
-        );
-    } else if lp.num_rows > orig_num_rows + (effective_max_active / 2).min(200) {
-        purge_aged_cuts_shadow(
-            lp,
-            basis,
-            orig_num_rows,
-            Some(cut_age),
-            shadow_fams.as_deref_mut_tuple(),
-            1,
-        );
+) -> RoundCapacity {
+    let rows_dropped =
+        if lp.num_rows + effective_max_per_round > orig_num_rows + effective_max_active {
+            purge_aged_cuts_shadow(
+                lp,
+                basis,
+                orig_num_rows,
+                Some(cut_age),
+                shadow_fams.as_deref_mut_tuple(),
+                0,
+            )
+        } else if lp.num_rows > orig_num_rows + (effective_max_active / 2).min(200) {
+            purge_aged_cuts_shadow(
+                lp,
+                basis,
+                orig_num_rows,
+                Some(cut_age),
+                shadow_fams.as_deref_mut_tuple(),
+                1,
+            )
+        } else {
+            0
+        };
+    RoundCapacity {
+        has_capacity: lp.num_rows < orig_num_rows + effective_max_active,
+        rows_dropped,
     }
-    lp.num_rows < orig_num_rows + effective_max_active
 }
 
 pub(super) trait ShadowFamsExt {
@@ -369,10 +432,31 @@ pub(super) fn purge_aged_cuts_shadow(
     shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
     min_age: u16,
 ) -> usize {
+    purge_aged_cuts_with_duals(
+        lp,
+        basis,
+        orig_num_rows,
+        cut_age,
+        shadow_fams,
+        min_age,
+        None,
+    )
+    .dropped
+}
+
+pub(super) fn purge_aged_cuts_with_duals(
+    lp: &mut LpProblem,
+    basis: &mut Basis,
+    orig_num_rows: usize,
+    cut_age: Option<&mut Vec<u16>>,
+    shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
+    min_age: u16,
+    opt_row_duals: Option<&mut Vec<f64>>,
+) -> PurgeOutcome {
     let n = lp.num_cols;
     let m = lp.num_rows;
     if m <= orig_num_rows || basis.basic_vars.len() != m || basis.var_status.len() != n + m {
-        return 0;
+        return PurgeOutcome::default();
     }
 
     let mut keep_row = vec![true; m];
@@ -391,8 +475,25 @@ pub(super) fn purge_aged_cuts_shadow(
         }
     }
     if dropped == 0 {
-        return 0;
+        return PurgeOutcome::default();
     }
+
+    let duals_compacted = if let Some(duals) = opt_row_duals {
+        if duals.len() == m && (orig_num_rows..m).all(|r| keep_row[r] || duals[r] == 0.0) {
+            let mut compacted = Vec::with_capacity(m - dropped);
+            for (r, &keep) in keep_row.iter().enumerate() {
+                if keep {
+                    compacted.push(duals[r]);
+                }
+            }
+            *duals = compacted;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
 
     if let Some((shadow, fams)) = shadow_fams {
         for (idx, &keep) in keep_row[orig_num_rows..].iter().enumerate() {
@@ -420,7 +521,10 @@ pub(super) fn purge_aged_cuts_shadow(
         }
         *ages = new_ages;
     }
-    dropped
+    PurgeOutcome {
+        dropped,
+        duals_compacted,
+    }
 }
 
 /// Reverts the trailing cut rows appended during an interrupted cut round (`IterationLimit`,
