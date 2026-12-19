@@ -198,11 +198,28 @@ impl BasisFactor {
     /// Uses singleton peeling followed by Markowitz pivot selection with threshold pivoting.
     /// If the basis is numerically singular, singular columns and rows are reported in
     /// `FactorResult` while still completing a valid nonsingular fallback on the remaining space.
-    #[allow(clippy::too_many_lines)]
-    pub fn factorize<F>(&mut self, dim: usize, mut fill_col: F) -> FactorResult
+    pub fn factorize<F>(&mut self, dim: usize, fill_col: F) -> FactorResult
     where
         F: FnMut(usize, &mut Vec<(usize, f64)>),
     {
+        self.factorize_inner::<false, F>(dim, fill_col)
+    }
+
+    /// Factorizes an `m x m` basis matrix without dropping small nonzero entries (`drop_tol = 0.0`),
+    /// preserving tiny multipliers required by numerically certified cutting-plane extraction.
+    pub fn factorize_exact<F>(&mut self, dim: usize, fill_col: F) -> FactorResult
+    where
+        F: FnMut(usize, &mut Vec<(usize, f64)>),
+    {
+        self.factorize_inner::<true, F>(dim, fill_col)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn factorize_inner<const EXACT: bool, F>(&mut self, dim: usize, mut fill_col: F) -> FactorResult
+    where
+        F: FnMut(usize, &mut Vec<(usize, f64)>),
+    {
+        let drop_tol = if EXACT { 0.0 } else { DROP_TOL };
         self.dim = dim;
         self.update_count = 0;
         self.ft_eta_rows.clear();
@@ -251,7 +268,7 @@ impl BasisFactor {
             fill_col(c, &mut ws.col_buf);
             let col_vec = &mut ws.active_cols[c];
             for &(r, v) in &ws.col_buf {
-                if v.abs() > DROP_TOL {
+                if v.abs() > drop_tol {
                     ws.active_rows[r].push((c, v));
                     col_vec.push(r);
                 }
@@ -349,7 +366,7 @@ impl BasisFactor {
                         let a_rc = ws.active_rows[r][pos].1;
                         ws.active_rows[r].swap_remove(pos);
                         let mult = a_rc / piv_val;
-                        if mult.abs() > DROP_TOL {
+                        if mult.abs() > drop_tol {
                             ws.l_raw_rows.push(r);
                             ws.l_raw_vals.push(mult);
                         }
@@ -380,7 +397,7 @@ impl BasisFactor {
                     let a_rc = ws.active_rows[r][pos].1;
                     ws.active_rows[r].swap_remove(pos);
                     let mult = a_rc / piv_val;
-                    if mult.abs() <= DROP_TOL {
+                    if mult.abs() <= drop_tol {
                         let new_deg = ws.active_rows[r].len();
                         push_row_bucket(&mut ws.row_buckets, new_deg, r);
                         if new_deg > 0 && new_deg < min_row_deg {
@@ -424,7 +441,7 @@ impl BasisFactor {
                     ws.active_rows[r].clear();
                     for &c in &ws.touched_cols {
                         let v = ws.elim_vals[c];
-                        if v.abs() > DROP_TOL {
+                        if v.abs() > drop_tol {
                             ws.active_rows[r].push((c, v));
                         } else {
                             ws.col_deg[c] = ws.col_deg[c].saturating_sub(1);
@@ -961,8 +978,18 @@ impl BasisFactor {
 
     /// Solves `B^T y = e_{basis_pos}` (single unit vector — the hot path of Dual Simplex)
     /// into sparse vector `out`.
-    #[allow(clippy::too_many_lines)]
     pub fn btran_unit(&mut self, basis_pos: usize, out: &mut SparseVec) {
+        self.btran_unit_inner::<false>(basis_pos, out);
+    }
+
+    /// Solves `B^T y = e_{basis_pos}` into sparse vector `out` without `DROP_TOL` truncation,
+    /// retaining every nonzero multiplier for certified GMI tableau extraction.
+    pub fn btran_unit_exact(&mut self, basis_pos: usize, out: &mut SparseVec) {
+        self.btran_unit_inner::<true>(basis_pos, out);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn btran_unit_inner<const EXACT: bool>(&mut self, basis_pos: usize, out: &mut SparseVec) {
         out.clear();
         let m = self.dim;
         if m == 0 {
@@ -970,7 +997,7 @@ impl BasisFactor {
         }
 
         if !self.should_use_sparse_btran() {
-            self.btran_unit_via_dense(basis_pos, out);
+            self.btran_unit_via_dense_inner::<EXACT>(basis_pos, out);
             self.record_btran_density(out.len(), false);
             return;
         }
@@ -1031,7 +1058,7 @@ impl BasisFactor {
         for &k in &self.order {
             let v = self.work[k];
             self.work[k] = 0.0;
-            if v.abs() > DROP_TOL {
+            if (EXACT && v != 0.0) || v.abs() > DROP_TOL {
                 self.seeds_buf.push((k, v));
             }
         }
@@ -1075,7 +1102,7 @@ impl BasisFactor {
         for &k in &self.order {
             let v = self.work[k];
             self.work[k] = 0.0;
-            if v.abs() > DROP_TOL {
+            if (EXACT && v != 0.0) || v.abs() > DROP_TOL {
                 out.push(self.row_perm[k], v);
             }
         }
@@ -2029,5 +2056,82 @@ mod tests {
         reused.btran_dense(&mut y_r);
         fresh.btran_dense(&mut y_f);
         assert_eq!(y_r, y_f);
+    }
+
+    #[test]
+    fn btran_unit_exact_and_factorize_exact_preserve_sub_drop_tol_multipliers() {
+        let mut fac_dense = BasisFactor::new(2);
+        let res = fac_dense.factorize_exact(2, |c, out| {
+            if c == 0 {
+                out.push((0, 1_048_576.0));
+            } else {
+                out.push((0, 2.0_f64.powi(-20)));
+                out.push((1, 2.0_f64.powi(35)));
+            }
+        });
+        assert_eq!(res.singular_cols, []);
+        let mut rho = SparseVec::default();
+        fac_dense.btran_unit_exact(0, &mut rho);
+        let r1 = rho
+            .indices
+            .iter()
+            .zip(rho.values.iter())
+            .find_map(|(&i, &v)| (i == 1).then_some(v));
+        let expected = -2.0_f64.powi(-75);
+        assert!(
+            r1.is_some_and(|v| (v - expected).abs() <= 1e-12 * expected.abs()),
+            "dense exact BTRAN/LU lost sub-DROP_TOL multiplier: got {r1:?}, expected {expected:e}"
+        );
+
+        let dim = 400;
+        let mut fac_sparse = BasisFactor::new(dim);
+        let res_s = fac_sparse.factorize_exact(dim, |c, out| match c {
+            0 => out.push((0, 1_048_576.0)),
+            1 => {
+                out.push((0, 0.000_976_562_5));
+                out.push((1, 2_097_152.0));
+            }
+            _ => out.push((c, 1.0)),
+        });
+        assert_eq!(res_s.singular_cols, []);
+        fac_sparse.adaptive.mode = crate::lp::lu_adaptive::AdaptiveMode::SparseOnly;
+        fac_sparse.btran_unit_exact(0, &mut rho);
+        let r1_s = rho
+            .indices
+            .iter()
+            .zip(rho.values.iter())
+            .find_map(|(&i, &v)| (i == 1).then_some(v));
+        let expected_s = -2.0_f64.powi(-51);
+        assert!(
+            r1_s.is_some_and(|v| (v - expected_s).abs() <= 1e-12 * expected_s.abs()),
+            "hypersparse exact BTRAN lost sub-DROP_TOL multiplier: got {r1_s:?}, expected {expected_s:e}"
+        );
+
+        let mut fac_seed = BasisFactor::new(dim);
+        let res_seed = fac_seed.factorize_exact(dim, |c, out| match c {
+            0 => out.push((0, 1.0)),
+            1 => {
+                out.push((1, 1.0));
+                out.push((2, 2.0_f64.powi(30)));
+            }
+            2 => {
+                out.push((0, 2.0_f64.powi(-51)));
+                out.push((2, 1.0));
+            }
+            _ => out.push((c, 1.0)),
+        });
+        assert_eq!(res_seed.singular_cols, []);
+        fac_seed.adaptive.mode = crate::lp::lu_adaptive::AdaptiveMode::SparseOnly;
+        fac_seed.btran_unit_exact(0, &mut rho);
+        let r1_seed = rho
+            .indices
+            .iter()
+            .zip(rho.values.iter())
+            .find_map(|(&i, &v)| (i == 1).then_some(v));
+        let expected_seed = 2.0_f64.powi(-21);
+        assert!(
+            r1_seed.is_some_and(|v| (v - expected_seed).abs() <= 1e-12 * expected_seed),
+            "hypersparse exact BTRAN lost sub-DROP_TOL U^T->L^T seed: got {r1_seed:?}, expected {expected_seed:e}"
+        );
     }
 }

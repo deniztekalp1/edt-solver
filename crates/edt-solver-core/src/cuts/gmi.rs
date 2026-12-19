@@ -1,5 +1,6 @@
 //! Gomory Mixed-Integer (GMI) tableau cutting-plane separator.
 
+use crate::cuts::gmi_tableau::{TableauExtractSpec, TableauScratch, extract_tableau_row};
 use crate::cuts::pool::{
     CutContext, DenseAcc, finalize_and_filter_cut_with_bounds, var_lb, var_ub,
 };
@@ -47,7 +48,7 @@ fn collect_frac_rows_and_factorize(
     frac_rows.truncate(max_frac_rows);
 
     let mut factor = BasisFactor::new(m);
-    let fac_res = factor.factorize(m, |pos, col_out| {
+    let fac_res = factor.factorize_exact(m, |pos, col_out| {
         let v = basis.basic_vars[pos];
         if v < n {
             for idx in ctx.lp.col_starts[v]..ctx.lp.col_starts[v + 1] {
@@ -62,63 +63,6 @@ fn collect_frac_rows_and_factorize(
         return None;
     }
     Some((frac_rows, factor))
-}
-
-fn extract_tableau_row(
-    lp: &LpProblem,
-    basis: &Basis,
-    rho: &SparseVec,
-    include_fixed_structural: bool,
-    alpha_acc: &mut DenseAcc,
-) -> bool {
-    let n = lp.num_cols;
-    alpha_acc.clear();
-
-    for (&r, &rho_r) in rho.indices.iter().zip(rho.values.iter()) {
-        if !rho_r.is_finite() || rho_r.abs() > 1e8 {
-            return false;
-        }
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            let c = lp.row_cols[pos];
-            let status = basis.var_status[c];
-            if status.is_basic() {
-                continue;
-            }
-            let contrib = rho_r * lp.row_vals[pos];
-            if include_fixed_structural || status.is_nb_active() {
-                alpha_acc.add(c, contrib);
-            } else if status == VarStatus::FIXED {
-                let width = (lp.col_ub[c] - lp.col_lb[c]).abs();
-                if !lp.col_lb[c].is_finite()
-                    || !lp.col_ub[c].is_finite()
-                    || contrib.abs() * width > 1e-12
-                {
-                    return false;
-                }
-            }
-        }
-        let logical = n + r;
-        let lstatus = basis.var_status[logical];
-        if lstatus.is_nb_active() {
-            alpha_acc.add(logical, -rho_r);
-        } else if lstatus == VarStatus::FIXED {
-            let width = (lp.row_rhs[r] - lp.row_lhs[r]).abs();
-            if !lp.row_lhs[r].is_finite()
-                || !lp.row_rhs[r].is_finite()
-                || rho_r.abs() * width > 1e-12
-            {
-                return false;
-            }
-        }
-    }
-
-    for &j in &alpha_acc.idx {
-        let a = alpha_acc.vals[j];
-        if !a.is_finite() || a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a != 0.0) {
-            return false;
-        }
-    }
-    true
 }
 
 #[derive(Clone, Copy)]
@@ -253,7 +197,7 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
     };
 
     let mut rho = SparseVec::default();
-    let mut alpha_acc = DenseAcc::new(n + m);
+    let mut scratch = TableauScratch::new(n, m);
     let mut cut_acc = DenseAcc::new(n);
     let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
 
@@ -263,13 +207,26 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
         if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
             continue;
         }
-        factor.btran_unit(p, &mut rho);
+        factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
-        if rho.is_empty() || !extract_tableau_row(ctx.lp, basis, &rho, false, &mut alpha_acc) {
+        if rho.is_empty() {
             continue;
         }
-        work = work.saturating_add(alpha_acc.idx.len() as u64 + 1);
-        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, f0, &alpha_acc, &mut cut_acc) {
+        let spec = TableauExtractSpec {
+            lp: ctx.lp,
+            basis,
+            col_lb: &ctx.lp.col_lb,
+            col_ub: &ctx.lp.col_ub,
+            target_pos: p,
+            include_fixed_structural: false,
+        };
+        let Some(row_err) = extract_tableau_row(&spec, &rho, &mut scratch) else {
+            continue;
+        };
+        work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
+        if let Some(cut) =
+            build_gmi_cut_from_row(ctx, basis, f0, row_err, &scratch.alpha, &mut cut_acc)
+        {
             work = work.saturating_add(cut.cols.len() as u64 + 1);
             out.push(cut);
         }
@@ -281,17 +238,22 @@ fn build_gmi_cut_from_row(
     ctx: &CutContext<'_>,
     basis: &Basis,
     f0: f64,
+    row_err: f64,
     alpha_acc: &DenseAcc,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
+    let gmi_resid = row_err / f0.min(1.0 - f0);
+    if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
+        return None;
+    }
     cut_acc.clear();
     let mut acc = GmiAccum {
         col_lb: &ctx.lp.col_lb,
         col_ub: &ctx.lp.col_ub,
         f0,
         cut_acc,
-        cut_rhs: -1.0_f64,
-        total_relax: 0.0_f64,
+        cut_rhs: -1.0_f64 + gmi_resid,
+        total_relax: gmi_resid,
     };
 
     for &j in &alpha_acc.idx {
@@ -354,7 +316,7 @@ pub(super) fn separate_gmi_cuts_global_certified(
     };
 
     let mut rho = SparseVec::default();
-    let mut alpha_acc = DenseAcc::new(n + m);
+    let mut scratch = TableauScratch::new(n, m);
     let mut cut_acc = DenseAcc::new(n);
     let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
 
@@ -364,18 +326,32 @@ pub(super) fn separate_gmi_cuts_global_certified(
         if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
             continue;
         }
-        factor.btran_unit(p, &mut rho);
+        factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
         let Some(row_scope) = certify_tableau_row_scopes(ctx.lp, basis, &rho, guard) else {
             continue;
         };
-        if !extract_tableau_row(ctx.lp, basis, &rho, true, &mut alpha_acc) {
+        let spec = TableauExtractSpec {
+            lp: ctx.lp,
+            basis,
+            col_lb: guard.global_lb,
+            col_ub: guard.global_ub,
+            target_pos: p,
+            include_fixed_structural: true,
+        };
+        let Some(row_err) = extract_tableau_row(&spec, &rho, &mut scratch) else {
             continue;
-        }
-        work = work.saturating_add(alpha_acc.idx.len() as u64 + 1);
-        if let Some(mut cut) =
-            build_global_gmi_cut_from_row(ctx, basis, guard, f0, &alpha_acc, &mut cut_acc)
-        {
+        };
+        work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
+        if let Some(mut cut) = build_global_gmi_cut_from_row(
+            ctx,
+            basis,
+            guard,
+            f0,
+            row_err,
+            &scratch.alpha,
+            &mut cut_acc,
+        ) {
             cut.family = Component::Gmi.as_str();
             work = work.saturating_add(cut.cols.len() as u64 + 1);
             if let Some(gc) = GlobalCut::try_certify(cut, row_scope) {
@@ -518,17 +494,22 @@ fn build_global_gmi_cut_from_row(
     basis: &Basis,
     guard: &GlobalGmiGuard<'_>,
     f0: f64,
+    row_err: f64,
     alpha_acc: &DenseAcc,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
+    let gmi_resid = row_err / f0.min(1.0 - f0);
+    if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
+        return None;
+    }
     cut_acc.clear();
     let mut acc = GmiAccum {
         col_lb: guard.global_lb,
         col_ub: guard.global_ub,
         f0,
         cut_acc,
-        cut_rhs: -1.0_f64,
-        total_relax: 0.0_f64,
+        cut_rhs: -1.0_f64 + gmi_resid,
+        total_relax: gmi_resid,
     };
 
     for &j in &alpha_acc.idx {

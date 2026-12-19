@@ -1718,6 +1718,7 @@ mod tests {
 
     fn assert_btran_or_lu_drop_gmi_case(
         name: &str,
+        x_coeff: f64,
         w_bal: f64,
         w_link: f64,
         w_opt: f64,
@@ -1726,7 +1727,8 @@ mod tests {
         use crate::cuts::gmi::separate_gmi_cuts;
         use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
 
-        let bal_rhs = 524_288.0 + w_bal;
+        let y_coeff = 0.5 * x_coeff;
+        let bal_rhs = y_coeff + w_bal;
         let prob = make_mip_from_rows(
             name,
             &[
@@ -1740,7 +1742,7 @@ mod tests {
                     RowSense::Eq,
                     bal_rhs,
                     bal_rhs,
-                    vec![(0, 1_048_576.0), (1, 524_288.0), (2, w_bal)],
+                    vec![(0, x_coeff), (1, y_coeff), (2, w_bal)],
                 ),
                 (
                     RowSense::Eq,
@@ -1801,7 +1803,7 @@ mod tests {
         };
         let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
         let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();
-        verify_cuts_against_all_feasible(name, &tree_cuts, &[x_opt.clone()]);
+        verify_cuts_against_all_feasible(name, &tree_cuts, std::slice::from_ref(&x_opt));
 
         let mut root_cuts = Vec::new();
         separate_gmi_cuts(
@@ -1826,6 +1828,7 @@ mod tests {
     fn gmi_btran_small_multiplier_root_and_tree_soundness() {
         assert_btran_or_lu_drop_gmi_case(
             "small_btran",
+            1_048_576.0,
             0.000_976_562_5,
             2_097_152.0,
             536_870_913.0,
@@ -1838,6 +1841,170 @@ mod tests {
         let w_bal = 2.0_f64.powi(-20);
         let w_link = 2.0_f64.powi(35);
         let z_opt = 2.0_f64.powi(39);
-        assert_btran_or_lu_drop_gmi_case("small_lu_mult", w_bal, w_link, z_opt + 1.0, z_opt);
+        assert_btran_or_lu_drop_gmi_case(
+            "small_lu_mult",
+            1_048_576.0,
+            w_bal,
+            w_link,
+            z_opt + 1.0,
+            z_opt,
+        );
+
+        let w_bal_tiny = 2.0_f64.powi(-52);
+        let z_opt_exact = 2.0_f64.powi(52);
+        assert_btran_or_lu_drop_gmi_case(
+            "small_lu_input_entry",
+            2.0,
+            w_bal_tiny,
+            1.0,
+            z_opt_exact + 1.0,
+            z_opt_exact,
+        );
+    }
+
+    #[test]
+    fn gmi_three_row_extreme_scale_chain_root_and_tree_soundness() {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let w1_bal = 2.0_f64.powi(-10);
+        let w1_link = 2.0_f64.powi(10);
+        let w2_link = 2.0_f64.powi(15);
+        let z_opt = 2.0_f64.powi(29);
+        let prob = make_mip_from_rows(
+            "chain3_extreme",
+            &[
+                (VarType::Integer, 0.0, 2.0, -1.0),
+                (VarType::Integer, 0.0, 2.0, 1.0),
+                (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+                (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+                (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+            ],
+            &[
+                (
+                    RowSense::Eq,
+                    524_288.0 + w1_bal,
+                    524_288.0 + w1_bal,
+                    vec![(0, 1_048_576.0), (1, 524_288.0), (2, w1_bal)],
+                ),
+                (
+                    RowSense::Eq,
+                    w1_link,
+                    w1_link,
+                    vec![(2, w1_link), (3, -w1_link)],
+                ),
+                (RowSense::Eq, 0.0, 0.0, vec![(3, w2_link), (4, -w2_link)]),
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!((sol.primal[0] - 0.5).abs() < 1e-6);
+        let x_opt = vec![0.0, 0.0, z_opt + 1.0, z_opt, z_opt];
+
+        let map = PresolveMap {
+            orig_num_vars: 5,
+            reduced_to_orig: vec![0, 1, 2, 3, 4],
+            fixed_values: vec![],
+            postsolve_ops: vec![],
+        };
+        let mut cache = RootCutCache::new(0, CutPolicy::default());
+        cache.ensure_generation(0, 3);
+        let ctx = TreeFreshSepCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            orig_num_rows: 3,
+            active_cuts: &[],
+            primal: &sol.primal,
+            gmi: Some(TreeFreshGmiInput {
+                basis: &sol.basis,
+                node_lb: &lp.col_lb,
+                node_ub: &lp.col_ub,
+            }),
+            preselected: &[],
+            lp_bounds_scope: CutScope::Global,
+            cur_inc_min_obj: None,
+            toggles: &SolverToggles::default(),
+            debug_sol: None,
+            max_add: 6,
+        };
+        let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
+        let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();
+        verify_cuts_against_all_feasible("chain3_tree", &tree_cuts, std::slice::from_ref(&x_opt));
+
+        let mut root_cuts = Vec::new();
+        separate_gmi_cuts(
+            &CutContext {
+                lp: &lp,
+                primal: &sol.primal,
+                is_int: &[true; 5],
+                is_bin: &[false; 5],
+                row_is_int_slack: &[false, true, true],
+                vubs: &[None; 5],
+                orig_num_rows: 3,
+                max_cut_nnz: 60,
+            },
+            &sol.basis,
+            &mut root_cuts,
+        );
+        let root_gcs: Vec<GlobalCut> = root_cuts.into_iter().map(GlobalCut::global).collect();
+        verify_cuts_against_all_feasible("chain3_root", &root_gcs, &[x_opt]);
+    }
+
+    #[test]
+    fn gmi_unbounded_extreme_coeff_rounding_counterexample_rejected() {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let c_w = 2.0_f64.powi(52) - 1.0;
+        let c_z = 2.0_f64.powi(53) - 1.0;
+        let prob = make_mip_from_rows(
+            "unbdd_extreme_round",
+            &[
+                (VarType::Integer, 0.0, f64::INFINITY, -1.0),
+                (VarType::Integer, 0.0, 2.0, 1.0),
+                (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+                (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+            ],
+            &[
+                (
+                    RowSense::Eq,
+                    -0.5,
+                    -0.5,
+                    vec![(0, -1.0), (1, 0.5), (2, 0.5)],
+                ),
+                (RowSense::Eq, 0.0, 0.0, vec![(2, c_w), (3, -c_z)]),
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!((sol.primal[0] - 0.5).abs() < 1e-6);
+        let x_opt = vec![2.0_f64.powi(52), 0.0, c_z, c_w];
+
+        let (cert, _) = run_certified_gmi_case(&lp, &lp.col_lb, &lp.col_ub, &[CutScope::Global; 2]);
+        verify_cuts_against_all_feasible("unbdd_extreme_tree", &cert, std::slice::from_ref(&x_opt));
+
+        let mut root_cuts = Vec::new();
+        separate_gmi_cuts(
+            &CutContext {
+                lp: &lp,
+                primal: &sol.primal,
+                is_int: &[true; 4],
+                is_bin: &[false; 4],
+                row_is_int_slack: &[false, true],
+                vubs: &[None; 4],
+                orig_num_rows: 2,
+                max_cut_nnz: 60,
+            },
+            &sol.basis,
+            &mut root_cuts,
+        );
+        let root_gcs: Vec<GlobalCut> = root_cuts.into_iter().map(GlobalCut::global).collect();
+        verify_cuts_against_all_feasible("unbdd_extreme_root", &root_gcs, &[x_opt]);
     }
 }

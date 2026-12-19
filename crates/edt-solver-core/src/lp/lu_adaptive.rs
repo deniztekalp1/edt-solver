@@ -350,7 +350,11 @@ impl BasisFactor {
 
     /// Direct zero-copy dense BTRAN for unit vector `e_{basis_pos}`, starting `U^T`
     /// at `col_inv[basis_pos]` and sweeping `L^T` downward from `max_k`.
-    pub(super) fn btran_unit_via_dense(&mut self, basis_pos: usize, out: &mut SparseVec) {
+    pub(super) fn btran_unit_via_dense_inner<const EXACT: bool>(
+        &mut self,
+        basis_pos: usize,
+        out: &mut SparseVec,
+    ) {
         let m = self.dim;
         if m == 0 {
             return;
@@ -423,7 +427,7 @@ impl BasisFactor {
             let v = self.work[k];
             if v != 0.0 {
                 self.work[k] = 0.0;
-                if v.abs() > DROP_TOL {
+                if EXACT || v.abs() > DROP_TOL {
                     out.push(self.row_perm[k], v);
                 }
             }
