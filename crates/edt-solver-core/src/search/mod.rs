@@ -73,7 +73,7 @@ use crate::search::restart::{
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
-use crate::search::tree_cuts::{LpEpochData, build_initial_lp_epoch};
+use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
 use crate::search::tree_state::check_stop_limits;
 use crate::search::types::{
     BoundChange, IncumbentTracker, Pseudocosts, SearchNode, is_objective_integral, to_min_obj,
@@ -162,6 +162,7 @@ struct TreeState<'a, 'b> {
     replay_base_ub: Vec<f64>,
     shadow: Option<ShadowCutPool>,
     cut_cache: RootCutCache,
+    tree_cuts: TreeCutManageState,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
@@ -212,6 +213,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             &mut ready.cut_cache,
             pool_enabled,
         );
+        let tree_cuts = TreeCutManageState::new(ready.cut_cache.pool.policy());
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,
@@ -265,6 +267,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             replay_base_ub,
             shadow: ready.shadow,
             cut_cache: ready.cut_cache,
+            tree_cuts,
         };
         (state, root_primal, root_basis, root_obj)
     }

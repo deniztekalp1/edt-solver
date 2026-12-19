@@ -1,6 +1,7 @@
 //! Thread-private parallel B&B worker evaluation using the shared node core helpers.
 
 use crate::budget::Budget;
+use crate::cuts::{CutRowObs, observe_lp_cut_activity};
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
@@ -55,6 +56,8 @@ pub(super) struct WorkerEvalEnv<'a> {
     pub(super) seed: u64,
     pub(super) lp_cfg: &'a LpConfig,
     pub(super) capture_replay: bool,
+    pub(super) track_cut_activity: bool,
+    pub(super) degenerate_slack_tol: f64,
 }
 
 pub(super) struct BatchNodeOutcome {
@@ -76,6 +79,7 @@ pub(super) struct OptimalNodeResult {
     pub(super) extra_changes: Vec<BoundChange>,
     pub(super) int_orig_sol: Option<Vec<f64>>,
     pub(super) extra_incumbent: Option<Vec<f64>>,
+    pub(super) cut_obs: Option<Vec<CutRowObs>>,
     pub(super) leaf_unresolved: bool,
 }
 
@@ -123,6 +127,24 @@ fn resolve_worker_leaf(
     resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel)
 }
 
+fn collect_worker_cut_obs(
+    env: &WorkerEvalEnv<'_>,
+    lp_sol: &LpSolution,
+    is_cutoff: bool,
+) -> Option<Vec<CutRowObs>> {
+    (!is_cutoff && env.track_cut_activity && !env.lp_epoch.active_cuts.is_empty()).then(|| {
+        observe_lp_cut_activity(
+            &env.lp_epoch.lp,
+            env.lp_epoch.orig_num_rows,
+            env.lp_epoch.active_cuts.len(),
+            &lp_sol.basis,
+            &lp_sol.primal,
+            &lp_sol.row_duals,
+            env.degenerate_slack_tol,
+        )
+    })
+}
+
 fn finish_worker_lp(
     mut iters: u64,
     mut lp_sol: LpSolution,
@@ -138,6 +160,7 @@ fn finish_worker_lp(
         env.obj_is_integral,
     );
     let mut is_cutoff = lp_sol.status == LpStatus::DualCutoff;
+    let cut_obs = collect_worker_cut_obs(env, &lp_sol, is_cutoff);
     let mut int_orig_sol = None;
     let mut extra_incumbent = None;
     let mut leaf_unresolved = false;
@@ -220,6 +243,7 @@ fn finish_worker_lp(
         rc_infeasible,
         int_orig_sol,
         extra_incumbent,
+        cut_obs,
         leaf_unresolved,
     }))
 }
@@ -335,35 +359,6 @@ pub(super) fn eval_node_on_worker(
     }
 }
 
-fn make_slot_lp_cfg(snap: &RoundSnapshot, slot_used_iters: u64) -> Option<(LpConfig, Option<u64>)> {
-    let mut cfg = snap.lp_cfg.clone();
-    let mut throttled_cap = None;
-    if let Some(cap) = snap.slot_iter_cap {
-        let rem = cap.saturating_sub(slot_used_iters);
-        if rem == 0 {
-            return None;
-        }
-        if rem < cfg.max_iters {
-            cfg.max_iters = rem;
-            throttled_cap = Some(rem);
-        }
-    }
-    Some((cfg, throttled_cap))
-}
-
-fn can_continue_plunge(
-    snap: &RoundSnapshot,
-    steps_done: usize,
-    slot_used_iters: u64,
-    slot_work: u64,
-) -> bool {
-    steps_done < snap.max_plunge_nodes
-        && slot_used_iters < snap.max_plunge_iters
-        && snap.slot_iter_cap.is_none_or(|cap| slot_used_iters < cap)
-        && snap.slot_work_cap.is_none_or(|cap| slot_work < cap)
-        && !snap.budget.is_time_exceeded()
-}
-
 pub(super) fn eval_virtual_slot(
     mut input: SlotInput,
     worker: &mut ParallelWorker,
@@ -388,7 +383,7 @@ pub(super) fn eval_virtual_slot(
     let mut slot_epoch_tel = LpEpochTelemetry::default();
 
     while let Some(node) = cur_node.take() {
-        let Some((node_cfg, throttled_cap)) = make_slot_lp_cfg(snap, slot_used_iters) else {
+        let Some((node_cfg, throttled_cap)) = snap.make_slot_lp_cfg(slot_used_iters) else {
             steps.push(SlotStep {
                 depth: node.depth,
                 iters: 0,
@@ -419,6 +414,8 @@ pub(super) fn eval_virtual_slot(
             seed: static_data.seed,
             lp_cfg: &node_cfg,
             capture_replay: snap.capture_replay,
+            track_cut_activity: snap.track_cut_activity,
+            degenerate_slack_tol: snap.degenerate_slack_tol,
         };
         let rem_work_cap = snap.slot_work_cap.map(|cap| cap.saturating_sub(slot_work));
         let mut step_work = 0u64;
@@ -449,7 +446,7 @@ pub(super) fn eval_virtual_slot(
         slot_used_iters = slot_used_iters.saturating_add(step.iters);
         steps.push(step);
         if let Some(dive_child) = next_dive {
-            if can_continue_plunge(snap, steps.len(), slot_used_iters, slot_work) {
+            if snap.can_continue_plunge(steps.len(), slot_used_iters, slot_work) {
                 cur_node = Some(dive_child);
             } else {
                 carry_next = Some(dive_child);
@@ -510,8 +507,9 @@ fn convert_node_outcome(
         WorkerNodeResult::UnresolvedNumerical { iters } => {
             (iters, SlotStepKind::UnresolvedNumerical(outcome.node), None)
         }
-        WorkerNodeResult::Optimal(opt) => {
+        WorkerNodeResult::Optimal(mut opt) => {
             let meta = StepNodeMeta::from_node(&outcome.node);
+            let cut_obs = opt.cut_obs.take();
             let (opt_out, dive) =
                 classify_optimal_step(node_id, depth, *opt, node_bounds, static_data, snap);
             (
@@ -520,6 +518,7 @@ fn convert_node_outcome(
                     meta,
                     node_lp_min_obj: opt_out.1,
                     extra_incumbent: opt_out.2,
+                    cut_obs,
                     outcome: opt_out.3,
                 },
                 dive,

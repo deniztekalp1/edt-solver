@@ -350,6 +350,8 @@ pub struct LpEpochTelemetry {
     pub lp_epoch_rebuild_work: u64,
     #[serde(default)]
     pub peak_live_epoch_bytes: usize,
+    #[serde(default)]
+    pub tree_lp_cuts_purged: u64,
 }
 
 impl LpEpochTelemetry {
@@ -374,6 +376,9 @@ impl LpEpochTelemetry {
             .lp_epoch_rebuild_work
             .saturating_add(other.lp_epoch_rebuild_work);
         self.peak_live_epoch_bytes = self.peak_live_epoch_bytes.max(other.peak_live_epoch_bytes);
+        self.tree_lp_cuts_purged = self
+            .tree_lp_cuts_purged
+            .saturating_add(other.tree_lp_cuts_purged);
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::budget::Budget;
+use crate::cuts::CutRowObs;
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig};
 use crate::presolve::PresolveMap;
@@ -46,6 +47,39 @@ pub(super) struct RoundSnapshot {
     pub(super) max_plunge_nodes: usize,
     pub(super) max_plunge_iters: u64,
     pub(super) capture_replay: bool,
+    pub(super) track_cut_activity: bool,
+    pub(super) degenerate_slack_tol: f64,
+}
+
+impl RoundSnapshot {
+    pub(super) fn make_slot_lp_cfg(&self, slot_used_iters: u64) -> Option<(LpConfig, Option<u64>)> {
+        let mut cfg = self.lp_cfg.clone();
+        let mut throttled_cap = None;
+        if let Some(cap) = self.slot_iter_cap {
+            let rem = cap.saturating_sub(slot_used_iters);
+            if rem == 0 {
+                return None;
+            }
+            if rem < cfg.max_iters {
+                cfg.max_iters = rem;
+                throttled_cap = Some(rem);
+            }
+        }
+        Some((cfg, throttled_cap))
+    }
+
+    pub(super) fn can_continue_plunge(
+        &self,
+        steps_done: usize,
+        slot_used_iters: u64,
+        slot_work: u64,
+    ) -> bool {
+        steps_done < self.max_plunge_nodes
+            && slot_used_iters < self.max_plunge_iters
+            && self.slot_iter_cap.is_none_or(|cap| slot_used_iters < cap)
+            && self.slot_work_cap.is_none_or(|cap| slot_work < cap)
+            && !self.budget.is_time_exceeded()
+    }
 }
 
 pub(super) struct SlotInput {
@@ -105,6 +139,7 @@ pub(super) enum SlotStepKind {
         meta: StepNodeMeta,
         node_lp_min_obj: f64,
         extra_incumbent: Option<Vec<f64>>,
+        cut_obs: Option<Vec<CutRowObs>>,
         outcome: OptimalStepOutcome,
     },
 }
@@ -351,6 +386,12 @@ pub(super) fn dispatch_tree_round(
     let pseudocosts = Arc::new(st.pseudocosts.clone());
     let inc_min_snap = st.inc.min_obj;
     let capture_replay = st.replay.is_some();
+    let track_cut_activity = env
+        .config
+        .toggles
+        .is_enabled(crate::toggles::Component::TreeLpPurge)
+        && !lp_epoch.active_cuts.is_empty();
+    let degenerate_slack_tol = st.cut_cache.pool.policy().degenerate_slack_tol;
     let pool = st.par_pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
@@ -389,6 +430,8 @@ pub(super) fn dispatch_tree_round(
         max_plunge_nodes: params.max_plunge_nodes,
         max_plunge_iters: MAX_PLUNGE_ITERS,
         capture_replay,
+        track_cut_activity,
+        degenerate_slack_tol,
     };
     pool.execute_round(snap, inputs)
 }
