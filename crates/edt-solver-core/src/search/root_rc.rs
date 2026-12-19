@@ -247,6 +247,7 @@ fn run_rc_recut(
         model_generation: st.model_generation,
         cur_inc_min_obj: st.inc.min_obj,
         use_cutoff_scope: true,
+        round_heur: None,
     });
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;
@@ -288,7 +289,7 @@ fn run_rc_recut(
         st.metrics.drain_lp(&mut iter.lp_solver);
         sol
     };
-    if after_c.status == LpStatus::Infeasible {
+    if matches!(after_c.status, LpStatus::Infeasible | LpStatus::DualCutoff) {
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         return Some(Box::new(st.metrics.clone().finish(
             SolveStatus::Optimal,

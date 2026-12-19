@@ -246,6 +246,7 @@ fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> 
         model_generation: args.model_generation,
         cur_inc_min_obj: args.cur_inc_min_obj,
         use_cutoff_scope: args.use_cutoff_scope,
+        round_heur: args.round_heur.take(),
     };
     run_root_cut_loop_profiled(
         &env,

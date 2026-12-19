@@ -1,17 +1,14 @@
 use crate::budget::Budget;
+use crate::cuts::apply::{active_cut_scope, separate_and_apply_round, sync_existing_lp_cuts};
 use crate::cuts::manage::{
     AppliedRound, CutLoopState, PurgeParams, RoundDecision, RoundOutcome, compute_loop_cut_limits,
     extended_max_rounds, max_primal_diff, prepare_round_capacity, publish_reusable_lp,
     purge_pool_cuts_with_duals, record_accepted_families_dual_weighted, revert_appended_rows,
 };
-use crate::cuts::parallel_sep::separate_cut_pool_dispatch;
-use crate::cuts::pool::{
-    RootCutPrecomp, compute_cut_score, eval_min_obj, select_fair_orthogonal_indices,
-};
+use crate::cuts::pool::{RootCutPrecomp, eval_min_obj};
 use crate::cuts::shadow::ShadowCutPool;
-use crate::cuts::store::{CutId, GlobalCut};
 use crate::cuts::{
-    Cut, CutEnv, RootCutCache, active_cut_scope, apply_selected_cuts, sync_existing_lp_cuts,
+    CutEnv, RootCutCache, RoundHeurHook, RoundHeurRequest, cut_dual_cutoff, cut_gap_closed,
 };
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, ReusableLp};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
@@ -19,7 +16,7 @@ use crate::stats::SubsystemTelemetry;
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 
-pub(crate) struct CutLoopProfileCtx<'a, 'b> {
+pub(crate) struct CutLoopProfileCtx<'a, 'b, 'c> {
     pub(crate) lp_iters: &'a mut u64,
     pub(crate) telemetry: &'a mut SubsystemTelemetry,
     pub(crate) profiler: &'a mut ComponentProfiler,
@@ -31,6 +28,7 @@ pub(crate) struct CutLoopProfileCtx<'a, 'b> {
     pub(crate) model_generation: u64,
     pub(crate) cur_inc_min_obj: Option<f64>,
     pub(crate) use_cutoff_scope: bool,
+    pub(crate) round_heur: Option<RoundHeurHook<'c>>,
 }
 
 pub(super) struct OptimalRoundCtx<'a> {
@@ -38,15 +36,32 @@ pub(super) struct OptimalRoundCtx<'a> {
     pub(super) base_max_rounds: usize,
     pub(super) round: usize,
     pub(super) pool_enabled: bool,
+    pub(super) cutoff_enabled: bool,
+    pub(super) obj_sense: crate::problem::ObjSense,
+    pub(super) cut_work_start: u64,
     pub(super) is_int: &'a [bool],
     pub(super) round_budget: &'a Budget,
     pub(super) time_budget_s: f64,
 }
 
-struct RoundTarget<'a> {
-    lp: &'a mut LpProblem,
-    basis: &'a mut Basis,
-    cache: &'a mut RootCutCache,
+pub(super) struct RoundTarget<'a> {
+    pub(super) lp: &'a mut LpProblem,
+    pub(super) basis: &'a mut Basis,
+    pub(super) cache: &'a mut RootCutCache,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RoundCutLimits {
+    pub(super) max_active: usize,
+    pub(super) max_per_round: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RoundMeta {
+    round: usize,
+    base_max_rounds: usize,
+    limits: RoundCutLimits,
+    cut_work_start: u64,
 }
 
 enum CutRoundFlow {
@@ -62,7 +77,7 @@ pub(super) fn finish_optimal_round(
     state: &mut CutLoopState,
     solved: ReusableLp,
     applied: &AppliedRound,
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> bool {
     let (lp, basis) = lp_basis;
     let ReusableLp {
@@ -114,6 +129,7 @@ pub(super) fn finish_optimal_round(
         sf,
         Some(&mut sol.row_duals),
     );
+    let safe_dual = sol.safe_dual_bound;
     state.last_solved = if purge.dropped == 0 {
         Some(ReusableLp::new(solver_opt, sol))
     } else if purge.duals_compacted {
@@ -122,6 +138,17 @@ pub(super) fn finish_optimal_round(
     } else {
         None
     };
+
+    if ctx.cutoff_enabled
+        && pctx
+            .cur_inc_min_obj
+            .is_some_and(|inc| cut_gap_closed(inc, safe_dual, ctx.obj_sense))
+    {
+        return false;
+    }
+    if run_inter_round_heur(ctx, lp, &state.cur_primal, state.best_obj, pctx) {
+        return false;
+    }
 
     let decision = state.should_continue_after_optimal(
         RoundOutcome {
@@ -142,11 +169,39 @@ pub(super) fn finish_optimal_round(
     }
 }
 
+fn run_inter_round_heur(
+    ctx: &OptimalRoundCtx<'_>,
+    lp: &LpProblem,
+    cur_primal: &[f64],
+    best_obj: f64,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
+) -> bool {
+    let Some(cb) = pctx.round_heur.as_deref_mut() else {
+        return false;
+    };
+    let mut req = RoundHeurRequest {
+        round: ctx.round,
+        primal: cur_primal,
+        cur_min_dual: best_obj,
+        cut_work_so_far: crate::work::current().saturating_sub(ctx.cut_work_start),
+        lp_iters: pctx.lp_iters,
+        telemetry: pctx.telemetry,
+        profiler: pctx.profiler,
+        trace: pctx.trace.as_deref_mut(),
+    };
+    let fb = cb(&mut req);
+    pctx.cur_inc_min_obj = fb.inc_min_obj;
+    if let Some(inc_min) = fb.inc_min_obj {
+        pctx.primal_orig = Some(lp.to_orig_obj(inc_min));
+    }
+    fb.gap_closed && ctx.cutoff_enabled
+}
+
 fn emit_cut_round_heartbeat(
     env: &CutEnv<'_>,
     lp: &LpProblem,
     best_obj: f64,
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) {
     if let Some(trace) = pctx.trace.as_deref_mut() {
         let dual_orig = best_obj.is_finite().then(|| lp.to_orig_obj(best_obj));
@@ -168,12 +223,22 @@ fn solve_cut_round_lp(
     round: usize,
     max_lp_iters: u64,
     round_budget: &Budget,
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> (DualSimplexSolver, LpSolution) {
+    let dual_obj_cutoff = if env
+        .cut_cfg
+        .toggles
+        .is_enabled(Component::CutIncumbentCutoff)
+    {
+        cut_dual_cutoff(pctx.cur_inc_min_obj)
+    } else {
+        None
+    };
     let lp_cfg = LpConfig {
         max_iters: max_lp_iters,
         time_limit_s: round_budget.lp_time_limit_s(env.cut_cfg.time_budget_s),
         seed: env.cut_cfg.seed.wrapping_add(round as u64),
+        dual_obj_cutoff,
         ..LpConfig::default()
     };
     let lp_mark = ProfileMark::start();
@@ -193,7 +258,7 @@ fn handle_cut_round_outcome(
     state: &mut CutLoopState,
     round_res: (DualSimplexSolver, LpSolution, &AppliedRound),
     rollback_meta: (usize, bool),
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> CutRoundFlow {
     let (solver, sol, applied) = round_res;
     match sol.status {
@@ -214,13 +279,29 @@ fn handle_cut_round_outcome(
                 CutRoundFlow::Break
             }
         }
-        LpStatus::Infeasible | LpStatus::DualCutoff => {
+        LpStatus::Infeasible => {
             state.total_applied += applied.added;
             state.cut_families.extend_from_slice(&applied.row_families);
             record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, 0.0);
             *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
             state.last_solved = Some(ReusableLp::new(Some(solver), sol));
             CutRoundFlow::ReturnEarly
+        }
+        LpStatus::DualCutoff => {
+            let certified = pctx
+                .cur_inc_min_obj
+                .is_some_and(|inc| cut_gap_closed(inc, sol.safe_dual_bound, opt_ctx.obj_sense));
+            state.total_applied += applied.added;
+            state.cut_families.extend_from_slice(&applied.row_families);
+            record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, 0.0);
+            *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
+            if certified {
+                state.last_solved = Some(ReusableLp::new(Some(solver), sol));
+                CutRoundFlow::ReturnEarly
+            } else {
+                state.last_solved = None;
+                CutRoundFlow::Break
+            }
         }
         _ => {
             revert_appended_rows(target.lp, target.basis, rollback_meta.0, rollback_meta.1);
@@ -239,17 +320,16 @@ fn run_single_cut_round(
     pre: &mut RootCutPrecomp,
     target: &mut RoundTarget<'_>,
     state: &mut CutLoopState,
-    round_meta: (usize, usize, usize, usize),
+    meta: RoundMeta,
     round_budget: &Budget,
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> CutRoundFlow {
-    let (round, base_max_rounds, eff_max_active, eff_max_per_round) = round_meta;
     let orig_num_rows = pre.orig_num_rows;
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
     if round_budget.is_time_exceeded() || round_budget.lp_iters_exceeded(*pctx.lp_iters) {
         return CutRoundFlow::Break;
     }
-    if round >= base_max_rounds {
+    if meta.round >= meta.base_max_rounds {
         let sf = pctx
             .shadow
             .as_deref_mut()
@@ -284,7 +364,7 @@ fn run_single_cut_round(
         orig_num_rows,
         pool_enabled,
         sf,
-        (eff_max_active, eff_max_per_round),
+        (meta.limits.max_active, meta.limits.max_per_round),
     );
     if cap.rows_dropped > 0 {
         state.last_solved = None;
@@ -301,7 +381,7 @@ fn run_single_cut_round(
         pre,
         target,
         &state.cur_primal,
-        (eff_max_active, eff_max_per_round),
+        meta.limits,
         round_budget,
         pctx,
     );
@@ -315,16 +395,22 @@ fn run_single_cut_round(
         env,
         target.lp,
         target.basis,
-        round,
+        meta.round,
         max_lp_iters,
         round_budget,
         pctx,
     );
     let opt_ctx = OptimalRoundCtx {
         orig_num_rows,
-        base_max_rounds,
-        round,
+        base_max_rounds: meta.base_max_rounds,
+        round: meta.round,
         pool_enabled,
+        cutoff_enabled: env
+            .cut_cfg
+            .toggles
+            .is_enabled(Component::CutIncumbentCutoff),
+        obj_sense: env.reduced.obj_sense,
+        cut_work_start: meta.cut_work_start,
         is_int: &pre.is_int,
         round_budget,
         time_budget_s: env.cut_cfg.time_budget_s,
@@ -345,7 +431,7 @@ fn finish_root_cut_cleanup(
     state: &mut CutLoopState,
     orig_num_rows: usize,
     pool_enabled: bool,
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) {
     if target.lp.num_rows <= orig_num_rows {
         return;
@@ -427,7 +513,7 @@ pub(crate) fn run_root_cut_loop_profiled(
     basis: &mut Basis,
     cache: &mut RootCutCache,
     initial_primal: &[f64],
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> usize {
     let round_budget = env.cut_cfg.budget.sub_budget(env.cut_cfg.time_budget_s);
     let orig_num_rows = lp
@@ -485,15 +571,25 @@ pub(crate) fn run_root_cut_loop_profiled(
             max_stall_cuts,
         ),
     );
+    let cut_work_start = crate::work::current();
     let mut target = RoundTarget { lp, basis, cache };
 
+    let limits = RoundCutLimits {
+        max_active: eff_max_active,
+        max_per_round: eff_max_per_round,
+    };
     for round in 0..ext_max_rounds {
         match run_single_cut_round(
             env,
             &mut pre,
             &mut target,
             &mut state,
-            (round, base_max_rounds, eff_max_active, eff_max_per_round),
+            RoundMeta {
+                round,
+                base_max_rounds,
+                limits,
+                cut_work_start,
+            },
             &round_budget,
             pctx,
         ) {
@@ -522,94 +618,4 @@ pub(crate) fn run_root_cut_loop_profiled(
         pctx.final_lp.as_deref_mut(),
     );
     state.total_applied
-}
-
-fn separate_and_apply_round(
-    env: &CutEnv<'_>,
-    pre: &mut RootCutPrecomp,
-    target: &mut RoundTarget<'_>,
-    cur_primal: &[f64],
-    limits: (usize, usize),
-    round_budget: &Budget,
-    pctx: &mut CutLoopProfileCtx<'_, '_>,
-) -> AppliedRound {
-    let empty = AppliedRound {
-        added: 0,
-        first_new_row: target.lp.num_rows,
-        mean_efficacy: 0.0,
-        row_efficacies: Vec::new(),
-        families: Vec::new(),
-        row_families: Vec::new(),
-    };
-    let (eff_max_active, eff_max_per_round) = limits;
-    let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
-    let scope = active_cut_scope(pctx.use_cutoff_scope, pctx.cur_inc_min_obj);
-
-    let mut candidates = separate_cut_pool_dispatch(
-        env,
-        pre,
-        target.lp,
-        target.basis,
-        cur_primal,
-        round_budget,
-        pctx.telemetry,
-    );
-    let mut cand_pool_id: Vec<Option<CutId>> = vec![None; candidates.len()];
-    if pool_enabled {
-        let pooled =
-            target
-                .cache
-                .pool
-                .separate(cur_primal, pctx.cur_inc_min_obj, eff_max_per_round * 2);
-        for (id, cut) in pooled {
-            candidates.push(cut);
-            cand_pool_id.push(Some(id));
-        }
-    }
-    if candidates.is_empty() {
-        return empty;
-    }
-
-    let scores: Vec<f64> = candidates
-        .iter()
-        .map(|cut| compute_cut_score(cut, &target.lp.obj, pre.obj_norm, pre.max_cut_nnz))
-        .collect();
-    let remaining_slots = (pre.orig_num_rows + eff_max_active).saturating_sub(target.lp.num_rows);
-    let budget = eff_max_per_round.min(remaining_slots);
-    if budget == 0 {
-        return empty;
-    }
-
-    let (selected_idx, selected_mask) =
-        select_fair_orthogonal_indices(&candidates, &scores, budget, &mut pre.cos_work);
-    if let Some(shadow) = pctx.shadow.as_deref_mut() {
-        shadow.record_unselected(&candidates, &selected_mask);
-    }
-    if pool_enabled {
-        for (i, cut) in candidates.iter().enumerate() {
-            if !selected_mask[i]
-                && cand_pool_id[i].is_none()
-                && let Some(gcut) = GlobalCut::try_certify(cut.clone(), scope)
-            {
-                let _ = target.cache.pool.insert(gcut);
-            }
-        }
-    }
-    crate::work::add((candidates.len() * 8 + selected_idx.len() * 16) as u64);
-    if selected_idx.is_empty() {
-        return empty;
-    }
-    let selected: Vec<(Option<CutId>, Cut)> = selected_idx
-        .iter()
-        .map(|&i| (cand_pool_id[i], candidates[i].clone()))
-        .collect();
-    apply_selected_cuts(
-        env,
-        target.lp,
-        target.basis,
-        target.cache,
-        selected,
-        scope,
-        pool_enabled,
-    )
 }
