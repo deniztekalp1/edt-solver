@@ -153,10 +153,12 @@ struct TreeResolveCtx<'a> {
 }
 
 fn sync_non_optimal_basis(st: &TreeState<'_, '_>, warm: Option<Basis>, lp_sol: &mut LpSolution) {
+    lp_sol.row_duals.clear();
     if let Some(remapped) = warm {
         lp_sol.basis = remapped;
     } else {
         lp_sol.reduced_costs.clear();
+        lp_sol.safe_dual_bound = None;
         lp_sol.basis = st.root_basis.as_deref().cloned().unwrap_or_else(|| {
             Basis::all_logical(
                 st.lp_epoch.lp.num_cols,
@@ -610,5 +612,86 @@ mod tests {
             p_a.telemetry.lp_epochs.tree_cuts_from_pool,
             p_b.telemetry.lp_epochs.tree_cuts_from_pool
         );
+    }
+
+    #[test]
+    fn sync_non_optimal_basis_fallback_clears_dual_and_avoids_rc_fix_panic() {
+        use crate::search::submip::try_serial_local_rc_fix;
+        use crate::types::ExactLpDual;
+
+        let prob = make_reactivate_mip();
+        let n = prob.num_vars();
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let cfg = SearchConfig {
+            time_limit_s: 10.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
+        };
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &prob,
+            map: &map,
+            initial_conflicts: &[],
+        };
+        let mut trace = TraceLog::default();
+        let root_env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+        };
+        let root_out = solve_root_with_restarts(&root_env, sp, &mut trace, None);
+        assert!(matches!(root_out, RootOutcome::Ready(_)));
+        let RootOutcome::Ready(ready) = root_out else {
+            return;
+        };
+        let env = TreeEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            effective_node_limit: None,
+            num_workers: 1,
+        };
+        let (mut st, root_primal, root_basis, root_obj) =
+            TreeState::from_root(*ready, 1, true, &mut trace, None);
+        st.inc.min_obj = Some(root_obj + 5.0);
+
+        let mut lp_sol = LpSolution {
+            status: LpStatus::Optimal,
+            obj_value: root_obj,
+            primal: root_primal,
+            reduced_costs: vec![1.0; n],
+            row_duals: vec![0.0; st.lp_epoch.lp.num_rows],
+            basis: (*root_basis).clone(),
+            iters: 0,
+            farkas_ray: None,
+            safe_dual_bound: Some(ExactLpDual(root_obj)),
+            telemetry: crate::stats::LpTelemetry::default(),
+        };
+
+        sync_non_optimal_basis(&st, None, &mut lp_sol);
+        assert_eq!(lp_sol.reduced_costs.len(), 0);
+        assert_eq!(lp_sol.row_duals.len(), 0);
+        assert!(lp_sol.safe_dual_bound.is_none());
+
+        let mut extra = Vec::new();
+        assert!(try_serial_local_rc_fix(&env, &mut st, &lp_sol, &mut extra, false).is_none());
+        assert_eq!(extra.len(), 0);
     }
 }

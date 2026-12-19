@@ -143,7 +143,11 @@ pub(super) fn apply_local_reduced_cost_fixing(
         return false;
     }
 
-    for j in 0..input.reduced.num_vars() {
+    let n = input.reduced.num_vars();
+    if input.reduced_costs.len() < n || input.basis.var_status.len() < n {
+        return true;
+    }
+    for j in 0..n {
         if !matches!(
             input.reduced.vars[j].var_type,
             VarType::Binary | VarType::Integer
