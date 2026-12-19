@@ -1,7 +1,7 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
 use crate::budget::Budget;
-use crate::cuts::{RootCutCache, RoundHeurHook, ShadowCutPool};
+use crate::cuts::{CutId, RootCutCache, RoundHeurHook, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
 use crate::paranoia::DebugSolution;
@@ -328,6 +328,7 @@ pub(super) struct BranchParentMeta<'a> {
     pub(super) dual_bound: f64,
     pub(super) parent_lp_obj: f64,
     pub(super) basis: &'a Arc<Basis>,
+    pub(super) active_cuts: &'a Arc<[CutId]>,
 }
 
 /// Builds `(left_down, right_up)` child nodes for branching on `meta.bvar`.
@@ -355,7 +356,10 @@ pub(super) fn make_branch_children(
         depth: meta.depth + 1,
         dual_bound: meta.dual_bound,
         bound_changes: left_changes,
-        basis: Some(NodeBasis::Full(Arc::clone(meta.basis))),
+        basis: Some(NodeBasis::full(
+            Arc::clone(meta.basis),
+            Arc::clone(meta.active_cuts),
+        )),
         branched_var: Some(meta.bvar),
         branch_dir: BranchDir::Down,
         parent_lp_obj: meta.parent_lp_obj,
@@ -375,7 +379,10 @@ pub(super) fn make_branch_children(
         depth: meta.depth + 1,
         dual_bound: meta.dual_bound,
         bound_changes: right_changes,
-        basis: Some(NodeBasis::Full(Arc::clone(meta.basis))),
+        basis: Some(NodeBasis::full(
+            Arc::clone(meta.basis),
+            Arc::clone(meta.active_cuts),
+        )),
         branched_var: Some(meta.bvar),
         branch_dir: BranchDir::Up,
         parent_lp_obj: meta.parent_lp_obj,

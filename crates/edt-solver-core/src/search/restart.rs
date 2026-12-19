@@ -292,9 +292,12 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     }
 
     let prop_mark = ProfileMark::start();
-    let prop_ok = st
-        .fbbt
-        .propagate_all(&st.reduced, &st.lp, &mut st.root_lb, &mut st.root_ub);
+    let prop_ok = st.fbbt.propagate_all(
+        &st.reduced,
+        &st.lp_epoch.lp,
+        &mut st.root_lb,
+        &mut st.root_ub,
+    );
     st.metrics
         .profiler
         .record(ProfileComponent::Propagation, prop_mark);
@@ -455,7 +458,7 @@ pub(super) fn select_tree_branch_decision(
                 threads: env.num_workers,
                 budget: env.budget,
             },
-            lp: &st.lp,
+            lp: &st.lp_epoch.lp,
             obj_is_integral: env.obj_is_integral,
         },
         &mut SoundBranchMut {
@@ -497,6 +500,7 @@ pub(super) fn seed_root_children(
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 return false;
             }
+            let active_cuts = Arc::clone(&st.lp_epoch.active_cuts);
             let meta = BranchParentMeta {
                 parent_id: NodeId(0),
                 bvar,
@@ -505,6 +509,7 @@ pub(super) fn seed_root_children(
                 dual_bound: st.root_min_dual,
                 parent_lp_obj: root_min_obj,
                 basis: root_basis,
+                active_cuts: &active_cuts,
             };
             let (mut left, mut right) = make_branch_children(
                 &meta,
@@ -841,7 +846,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace, None);
         let root_min_obj = crate::search::types::to_min_obj(prob.obj_sense, root_obj);
         assert!(seed_root_children(
             &env,

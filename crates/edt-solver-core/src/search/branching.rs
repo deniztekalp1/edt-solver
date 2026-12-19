@@ -111,6 +111,16 @@ impl SbScratch {
         }
     }
 
+    pub(super) fn resize(&mut self, num_cols: usize, num_rows: usize) {
+        if self.down_lb.len() != num_cols {
+            self.down_lb.resize(num_cols, 0.0);
+            self.down_ub.resize(num_cols, 0.0);
+            self.up_lb.resize(num_cols, 0.0);
+            self.up_ub.resize(num_cols, 0.0);
+        }
+        self.fbbt = FbbtWork::new(num_rows);
+    }
+
     fn run_probe_fbbt(
         &mut self,
         ctx: &SoundBranchCtx<'_>,

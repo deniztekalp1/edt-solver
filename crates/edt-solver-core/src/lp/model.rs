@@ -50,11 +50,56 @@ pub struct ScaledLpModel {
     base_ub: Vec<f64>,
 }
 
+impl LpProblem {
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let f64_sz = std::mem::size_of::<f64>();
+        let usize_sz = std::mem::size_of::<usize>();
+        let f64s = self.obj.len()
+            + self.col_lb.len()
+            + self.col_ub.len()
+            + self.row_lhs.len()
+            + self.row_rhs.len()
+            + self.col_vals.len()
+            + self.row_vals.len();
+        let usizes = self.col_starts.len()
+            + self.col_rows.len()
+            + self.row_starts.len()
+            + self.row_cols.len();
+        let row_map = self.orig_row_map.len() * std::mem::size_of::<Option<usize>>();
+        std::mem::size_of::<Self>() + f64s * f64_sz + usizes * usize_sz + row_map
+    }
+}
+
 impl ScaledLpModel {
     /// Constructs a shared immutable [`ScaledLpModel`] with power-of-two Ruiz equilibration enabled.
     #[must_use]
     pub fn from_lp(lp: &LpProblem) -> Arc<Self> {
         Self::from_lp_with_scaling(lp, true)
+    }
+
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        let f64_sz = std::mem::size_of::<f64>();
+        let usize_sz = std::mem::size_of::<usize>();
+        let vec_f64 = self.orig_obj.len()
+            + self.orig_col_lb.len()
+            + self.orig_col_ub.len()
+            + self.orig_row_lhs.len()
+            + self.orig_row_rhs.len()
+            + self.row_scale.len()
+            + self.col_scale.len()
+            + self.orig_col_vals.len()
+            + self.col_vals.len()
+            + self.row_vals.len()
+            + self.base_cost.len()
+            + self.base_lb.len()
+            + self.base_ub.len();
+        let vec_usize = self.col_starts.len()
+            + self.col_rows.len()
+            + self.row_starts.len()
+            + self.row_cols.len();
+        std::mem::size_of::<Self>() + vec_f64 * f64_sz + vec_usize * usize_sz
     }
 
     /// Constructs a shared immutable [`ScaledLpModel`] with optional power-of-two Ruiz scaling.

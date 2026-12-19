@@ -16,7 +16,7 @@ mod pricing;
 pub mod probe;
 mod safe_dual;
 
-pub use basis_compact::{NodeBasis, PackedBasis};
+pub use basis_compact::{NodeBasis, PackedBasis, remap_basis_to_epoch};
 pub use crossover::solve_lp_barrier_with_crossover;
 pub(crate) use crossover::solve_lp_barrier_with_crossover_profiled;
 pub use dual_simplex::DualSimplexSolver;

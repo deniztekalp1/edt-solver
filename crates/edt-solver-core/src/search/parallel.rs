@@ -34,6 +34,7 @@ fn handle_worker_failure(
     for outcome in outcomes.into_iter().flatten() {
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
+        st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
         st.metrics.profiler.merge(&outcome.profiler);
         if outcome.slot_idx < st.slot_watches.len() {
             st.slot_watches[outcome.slot_idx] = outcome.watches;
@@ -228,7 +229,7 @@ fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
             st.nodes_processed,
             st.total_open_nodes(),
-            st.lp.to_orig_obj(cur_dual),
+            st.lp().to_orig_obj(cur_dual),
             st.inc.orig_obj,
             st.metrics.lp_iters,
             env.budget.elapsed_secs(),
@@ -242,7 +243,7 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
         let model = ConflictModel {
             reduced: &st.reduced,
             map: &st.map,
-            lp: &st.lp,
+            lp: &st.lp_epoch.lp,
             debug_sol: env.debug_sol,
         };
         node.bound_changes
@@ -483,6 +484,7 @@ fn merge_virtual_slot_outcomes(
         let slot_idx = outcome.slot_idx;
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
+        st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
         st.metrics.profiler.merge(&outcome.profiler);
         if !global_infeas_triggered && st.replay.is_some() {
             st.record_virtual_slot_replay(&mut outcome);
@@ -649,7 +651,6 @@ mod tests {
             orig_problem: env.orig_problem.clone(),
             reduced: st.reduced.clone(),
             map: st.map.clone(),
-            lp: st.lp.clone(),
             int_vars: st.int_vars.clone(),
             orig_sense: env.orig_problem.obj_sense,
             obj_is_integral: env.obj_is_integral,
@@ -658,7 +659,7 @@ mod tests {
         ParallelTreePool::new(
             env.num_workers,
             static_data,
-            &st.lp_solver,
+            &st.lp_epoch,
             &st.root_lb,
             &st.root_ub,
             &st.conflicts,
@@ -742,7 +743,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, threads, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, threads, true, trace, None);
         Some((prob, cfg, st))
     }
 
@@ -805,6 +806,8 @@ mod tests {
         let (cached_lb, cached_ub, cached_conflicts) =
             pool.refresh_cached_refs(&st.root_lb, &st.root_ub, &st.conflicts);
         let snap = RoundSnapshot {
+            lp_epoch: Arc::clone(&st.lp_epoch),
+            root_basis: st.root_basis.clone(),
             root_lb: cached_lb,
             root_ub: cached_ub,
             conflicts: cached_conflicts,
@@ -861,6 +864,8 @@ mod tests {
             let (cached_lb, cached_ub, cached_conflicts) =
                 pool.refresh_cached_refs(&st.root_lb, &st.root_ub, &st.conflicts);
             let snap = RoundSnapshot {
+                lp_epoch: Arc::clone(&st.lp_epoch),
+                root_basis: st.root_basis.clone(),
                 root_lb: cached_lb,
                 root_ub: cached_ub,
                 conflicts: cached_conflicts,

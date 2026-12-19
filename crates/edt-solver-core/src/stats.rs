@@ -332,6 +332,51 @@ impl CutPoolTelemetry {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct LpEpochTelemetry {
+    #[serde(default)]
+    pub epoch_transitions: u64,
+    #[serde(default)]
+    pub basis_remap_success: u64,
+    #[serde(default)]
+    pub basis_remap_fallback: u64,
+    #[serde(default)]
+    pub post_remap_lp_iters: u64,
+    #[serde(default)]
+    pub post_remap_refactors: u64,
+    #[serde(default)]
+    pub lp_epoch_rebuild_s: f64,
+    #[serde(default)]
+    pub lp_epoch_rebuild_work: u64,
+    #[serde(default)]
+    pub peak_live_epoch_bytes: usize,
+}
+
+impl LpEpochTelemetry {
+    pub fn merge(&mut self, other: &Self) {
+        self.epoch_transitions = self
+            .epoch_transitions
+            .saturating_add(other.epoch_transitions);
+        self.basis_remap_success = self
+            .basis_remap_success
+            .saturating_add(other.basis_remap_success);
+        self.basis_remap_fallback = self
+            .basis_remap_fallback
+            .saturating_add(other.basis_remap_fallback);
+        self.post_remap_lp_iters = self
+            .post_remap_lp_iters
+            .saturating_add(other.post_remap_lp_iters);
+        self.post_remap_refactors = self
+            .post_remap_refactors
+            .saturating_add(other.post_remap_refactors);
+        self.lp_epoch_rebuild_s += other.lp_epoch_rebuild_s;
+        self.lp_epoch_rebuild_work = self
+            .lp_epoch_rebuild_work
+            .saturating_add(other.lp_epoch_rebuild_work);
+        self.peak_live_epoch_bytes = self.peak_live_epoch_bytes.max(other.peak_live_epoch_bytes);
+    }
+}
+
 /// Fine-grained subsystem telemetry for evidence-based ablation and profiling.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubsystemTelemetry {
@@ -351,6 +396,8 @@ pub struct SubsystemTelemetry {
     pub cuts_by_family: BTreeMap<String, CutFamilyStats>,
     #[serde(default)]
     pub cut_pool: CutPoolTelemetry,
+    #[serde(default)]
+    pub lp_epochs: LpEpochTelemetry,
     #[serde(default)]
     pub heuristics: BTreeMap<String, HeuristicStats>,
     #[serde(default)]

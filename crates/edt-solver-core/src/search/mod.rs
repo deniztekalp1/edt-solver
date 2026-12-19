@@ -45,6 +45,7 @@ mod symmetry_detect;
 mod symmetry_model;
 mod symmetry_verify;
 mod telemetry;
+mod tree_cuts;
 mod tree_state;
 mod types;
 mod worker;
@@ -72,6 +73,7 @@ use crate::search::restart::{
 use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
+use crate::search::tree_cuts::{LpEpochData, build_initial_lp_epoch};
 use crate::search::tree_state::check_stop_limits;
 use crate::search::types::{
     BoundChange, IncumbentTracker, Pseudocosts, SearchNode, is_objective_integral, to_min_obj,
@@ -110,7 +112,7 @@ struct TreeEnv<'a> {
 struct TreeState<'a, 'b> {
     reduced: MipProblem,
     map: PresolveMap,
-    lp: LpProblem,
+    lp_epoch: Arc<LpEpochData>,
     lp_solver: DualSimplexSolver,
     int_vars: Vec<usize>,
     down_locks: Vec<u32>,
@@ -163,9 +165,15 @@ struct TreeState<'a, 'b> {
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
+    #[inline]
+    pub(super) fn lp(&self) -> &LpProblem {
+        &self.lp_epoch.lp
+    }
+
     fn from_root(
-        ready: RootReady,
+        mut ready: RootReady,
         num_workers: usize,
+        pool_enabled: bool,
         trace: &'a mut TraceLog<'b>,
         replay_header: Option<ReplayHeader>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
@@ -198,10 +206,16 @@ impl<'a, 'b> TreeState<'a, 'b> {
             ready.root_min_dual,
         );
         let sb_scratch = SbScratch::new(n, ready.lp.num_rows);
+        let lp_epoch = build_initial_lp_epoch(
+            ready.lp,
+            ready.lp_solver.shared_model(),
+            &mut ready.cut_cache,
+            pool_enabled,
+        );
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,
-            lp: ready.lp,
+            lp_epoch,
             lp_solver: ready.lp_solver,
             int_vars: ready.int_vars,
             down_locks: ready.down_locks,
@@ -265,8 +279,6 @@ impl<'a, 'b> TreeState<'a, 'b> {
             .lp
             .merge(&self.lp_solver.take_telemetry());
         self.metrics.telemetry.cut_pool = self.cut_cache.pool.stats();
-        self.lp.col_lb = std::mem::take(&mut self.root_lb);
-        self.lp.col_ub = std::mem::take(&mut self.root_ub);
         if let Some(shadow) = self.shadow.take() {
             self.metrics.telemetry.shadow_cuts = Some(shadow.into_report());
         }
@@ -309,7 +321,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
                 } else {
                     self.stop_reason
                 };
-            let orig_db = self.lp.to_orig_obj(min_db);
+            let orig_db = self.lp().to_orig_obj(min_db);
             self.metrics.finish(
                 status,
                 self.inc.orig_obj,
@@ -402,8 +414,15 @@ pub fn run_branch_and_bound_with_trace(
         },
         num_workers: config.threads.max(1),
     };
-    let (mut st, root_primal, root_basis, root_obj) =
-        TreeState::from_root(ready, env.num_workers, trace, replay_header);
+    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(
+        ready,
+        env.num_workers,
+        config
+            .toggles
+            .is_enabled(crate::toggles::Component::CutPool),
+        trace,
+        replay_header,
+    );
 
     let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
     if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
@@ -779,7 +798,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, 1, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace, None);
         Some((prob, st))
     }
 

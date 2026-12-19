@@ -8,12 +8,59 @@ use crate::search::conflict::{
     ConflictModel, FarkasLearnResult, learn_conflict_from_node, learn_farkas_conflict,
 };
 use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
+use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::types::{BranchDir, SearchNode, apply_node_bounds, gap_closed};
 use crate::search::{MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
 
+pub(super) enum DomainProp {
+    Feasible,
+    FbbtInfeasible,
+    SymmetryPruned,
+}
+
 impl TreeState<'_, '_> {
+    pub(super) fn propagate_serial_node_domains(
+        &mut self,
+        env: &TreeEnv<'_>,
+        dbg_in_node: bool,
+    ) -> DomainProp {
+        let prop_mark = ProfileMark::start();
+        let fbbt_ok = self.fbbt.propagate_trailed(
+            &self.reduced,
+            &self.lp_epoch.lp,
+            &mut self.node_lb,
+            &mut self.node_ub,
+            &self.node_changes_buf,
+            &mut self.conflicts,
+        );
+        self.metrics
+            .profiler
+            .record(ProfileComponent::Propagation, prop_mark);
+        if !fbbt_ok {
+            return DomainProp::FbbtInfeasible;
+        }
+        if self.symmetry.has_node_lex_symmetry() {
+            let sym_mark = ProfileMark::start();
+            let sym_ok = self.symmetry.propagate_node(
+                &self.reduced,
+                &self.lp_epoch.lp,
+                &mut self.fbbt,
+                &mut self.conflicts,
+                (&mut self.node_lb, &mut self.node_ub),
+                (dbg_in_node, env.debug_sol, &self.map.reduced_to_orig),
+            );
+            self.metrics
+                .profiler
+                .record(ProfileComponent::SymmetryProp, sym_mark);
+            if !sym_ok {
+                return DomainProp::SymmetryPruned;
+            }
+        }
+        DomainProp::Feasible
+    }
+
     pub(super) fn observe_shadow_node(
         &mut self,
         depth: u32,
@@ -22,7 +69,7 @@ impl TreeState<'_, '_> {
     ) {
         if let Some(ref mut shadow) = self.shadow {
             shadow.observe_tree_node(
-                &self.lp,
+                &self.lp_epoch.lp,
                 (&self.node_lb, &self.node_ub),
                 &lp_sol.basis,
                 &lp_sol.primal,
@@ -38,7 +85,7 @@ impl TreeState<'_, '_> {
             let mark = ProfileMark::start();
             let ok = self.fbbt.propagate_all_with_conflicts(
                 &self.reduced,
-                &self.lp,
+                &self.lp_epoch.lp,
                 &mut self.root_lb,
                 &mut self.root_ub,
                 &mut self.conflicts,
@@ -63,7 +110,7 @@ impl TreeState<'_, '_> {
         let model = ConflictModel {
             reduced: &self.reduced,
             map: &self.map,
-            lp: &self.lp,
+            lp: &self.lp_epoch.lp,
             debug_sol: env.debug_sol,
         };
         let mut global_infeas = false;
@@ -114,7 +161,7 @@ impl TreeState<'_, '_> {
         let model = ConflictModel {
             reduced: &self.reduced,
             map: &self.map,
-            lp: &self.lp,
+            lp: &self.lp_epoch.lp,
             debug_sol: env.debug_sol,
         };
         let mut learned_via_farkas = false;
@@ -204,13 +251,14 @@ impl TreeState<'_, '_> {
         basis: Option<Arc<Basis>>,
         bound_changes: BoundChain,
     ) -> SearchNode {
+        let active_cuts = Arc::clone(&self.lp_epoch.active_cuts);
         let child = SearchNode {
             id: NodeId(self.next_node_id),
             parent_id,
             depth: child_depth,
             dual_bound: objs.1,
             bound_changes,
-            basis: basis.map(NodeBasis::Full),
+            basis: basis.map(|b| NodeBasis::full(b, active_cuts)),
             branched_var: None,
             branch_dir: BranchDir::Down,
             parent_lp_obj: objs.0,
@@ -248,13 +296,22 @@ impl TreeState<'_, '_> {
             seed: env.config.seed.wrapping_add(self.nodes_processed),
             ..LpConfig::default()
         };
-        let r_basis = match top.basis.as_ref() {
-            Some(nb) => Some(nb.resolve(&mut self.basis_unpack_buf)),
-            None => self.root_basis.as_deref(),
-        };
+        let (r_basis, resolve_kind) = resolve_node_basis_for_epoch(
+            top.basis.as_ref(),
+            self.root_basis.as_deref(),
+            true,
+            &self.lp_epoch,
+            &mut self.basis_unpack_buf,
+        );
         let r_sol = self
             .lp_solver
             .solve_with_bounds(&r_lb, &r_ub, r_basis, &r_cfg);
+        record_basis_migration_tel(
+            &mut self.metrics.telemetry.lp_epochs,
+            resolve_kind,
+            r_sol.iters,
+            r_sol.telemetry.refactorizations,
+        );
         self.metrics.lp_iters += r_sol.iters;
         Some((r_sol, r_lb, r_ub))
     }
@@ -364,7 +421,7 @@ impl TreeState<'_, '_> {
             return;
         }
         let elapsed = env.budget.elapsed_secs();
-        let orig_dual = clamped.is_finite().then(|| self.lp.to_orig_obj(clamped));
+        let orig_dual = clamped.is_finite().then(|| self.lp().to_orig_obj(clamped));
         if want_dual && let Some(d) = orig_dual {
             self.trace
                 .record_dual_bound(self.nodes_processed, clamped, d, elapsed);

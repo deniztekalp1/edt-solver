@@ -2,7 +2,7 @@
 
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
@@ -17,14 +17,18 @@ use crate::search::parallel_pool::{
 };
 use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
+use crate::search::tree_cuts::{
+    LpEpochData, record_basis_migration_tel, resolve_node_basis_for_epoch,
+};
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, apply_node_bounds, gap_closed, is_integer_feasible,
     make_branch_children, node_safe_dual, select_plunge_branch_var, to_min_obj,
 };
-use crate::stats::LpTelemetry;
+use crate::stats::{LpEpochTelemetry, LpTelemetry};
 use std::sync::Arc;
 
 pub(super) struct ParallelWorker {
+    pub(super) epoch_id: u32,
     pub(super) lp_solver: DualSimplexSolver,
     pub(super) fbbt: FbbtWork,
     pub(super) node_lb: Vec<f64>,
@@ -38,7 +42,8 @@ pub(super) struct WorkerEvalEnv<'a> {
     pub(super) orig_problem: &'a MipProblem,
     pub(super) reduced: &'a MipProblem,
     pub(super) map: &'a PresolveMap,
-    pub(super) lp: &'a LpProblem,
+    pub(super) lp_epoch: &'a LpEpochData,
+    pub(super) root_basis: Option<&'a Basis>,
     pub(super) root_lb: &'a [f64],
     pub(super) root_ub: &'a [f64],
     pub(super) conflicts: &'a ConflictStore,
@@ -102,7 +107,7 @@ fn resolve_worker_leaf(
         orig_problem: env.orig_problem,
         reduced: env.reduced,
         map: env.map,
-        lp: env.lp,
+        lp: &env.lp_epoch.lp,
         int_vars: env.int_vars,
         obj_is_integral: env.obj_is_integral,
         budget: env.budget,
@@ -225,8 +230,10 @@ pub(super) fn eval_node_on_worker(
     watches: &mut WatchState,
     env: &WorkerEvalEnv<'_>,
     profiler: &mut ComponentProfiler,
+    epoch_tel: &mut LpEpochTelemetry,
 ) -> BatchNodeOutcome {
-    crate::work::add((env.lp.num_rows + env.lp.num_cols + 64) as u64);
+    let lp = &env.lp_epoch.lp;
+    crate::work::add((lp.num_rows + lp.num_cols + 64) as u64);
     let prop_mark = ProfileMark::start();
     node.bound_changes
         .materialize_into(&mut worker.node_changes_buf);
@@ -241,7 +248,7 @@ pub(super) fn eval_node_on_worker(
     let prop_ok = bounds_ok
         && worker.fbbt.propagate_from_changes_readonly(
             env.reduced,
-            env.lp,
+            lp,
             (&mut worker.node_lb, &mut worker.node_ub),
             &worker.node_changes_buf,
             (env.conflicts, watches),
@@ -258,17 +265,26 @@ pub(super) fn eval_node_on_worker(
     }
 
     let lp_mark = ProfileMark::start();
-    let warm_basis = node
-        .basis
-        .as_ref()
-        .map(|nb| nb.resolve(&mut worker.basis_unpack_buf));
+    let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
+        node.basis.as_ref(),
+        env.root_basis,
+        false,
+        env.lp_epoch,
+        &mut worker.basis_unpack_buf,
+    );
     let lp_out = solve_node_lp_with_retry(
         &mut worker.lp_solver,
-        env.lp,
+        lp,
         (&worker.node_lb, &worker.node_ub),
         warm_basis,
         env.lp_cfg,
         env.budget,
+    );
+    record_basis_migration_tel(
+        epoch_tel,
+        resolve_kind,
+        lp_out.iters,
+        lp_out.safe_dual_tel.refactorizations,
     );
     profiler.record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
     let iters = lp_out.iters;
@@ -354,6 +370,11 @@ pub(super) fn eval_virtual_slot(
     static_data: &StaticTreeData,
     snap: &RoundSnapshot,
 ) -> VirtualSlotOutcome {
+    if worker.epoch_id != snap.lp_epoch.id {
+        worker.lp_solver = DualSimplexSolver::from_shared_model(Arc::clone(&snap.lp_epoch.model));
+        worker.fbbt = FbbtWork::new(snap.lp_epoch.lp.num_rows);
+        worker.epoch_id = snap.lp_epoch.id;
+    }
     worker.lp_solver.reset_slot_state();
     let _ = worker.lp_solver.take_telemetry();
 
@@ -364,6 +385,7 @@ pub(super) fn eval_virtual_slot(
     let mut slot_work = 0u64;
     let mut carry_next = None;
     let mut slot_profiler = ComponentProfiler::default();
+    let mut slot_epoch_tel = LpEpochTelemetry::default();
 
     while let Some(node) = cur_node.take() {
         let Some((node_cfg, throttled_cap)) = make_slot_lp_cfg(snap, slot_used_iters) else {
@@ -384,7 +406,8 @@ pub(super) fn eval_virtual_slot(
             orig_problem: &static_data.orig_problem,
             reduced: &static_data.reduced,
             map: &static_data.map,
-            lp: &static_data.lp,
+            lp_epoch: &snap.lp_epoch,
+            root_basis: snap.root_basis.as_deref(),
             root_lb: &snap.root_lb,
             root_ub: &snap.root_ub,
             conflicts: &snap.conflicts,
@@ -407,6 +430,7 @@ pub(super) fn eval_virtual_slot(
                 &mut input.watches,
                 &eval_env,
                 &mut slot_profiler,
+                &mut slot_epoch_tel,
             )
         };
         if let Some(ref mut r) = outcome.replay {
@@ -441,6 +465,7 @@ pub(super) fn eval_virtual_slot(
         carry_next,
         worker_work: slot_work,
         lp_tel: worker.lp_solver.take_telemetry(),
+        epoch_tel: slot_epoch_tel,
         profiler: slot_profiler,
     }
 }
@@ -584,6 +609,7 @@ fn classify_optimal_step(
         dual_bound: opt.node_safe_min_dual,
         parent_lp_obj: lp_obj,
         basis: &arc_basis,
+        active_cuts: &snap.lp_epoch.active_cuts,
     };
     let mut tmp_id = 0u64;
     let (mut left, mut right) = make_branch_children(
