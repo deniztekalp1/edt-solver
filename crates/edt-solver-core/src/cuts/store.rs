@@ -923,4 +923,77 @@ mod tests {
             Some(CutLocation::InLp { lp_row: 2, .. })
         ));
     }
+
+    #[test]
+    fn scope_promotion_requires_exact_implication() {
+        let mut pool = GlobalCutPool::default();
+        let narrow = GlobalCut::try_certify(
+            make_cut(&[0, 1], &[1.0, -1.0], 0.0, "gmi"),
+            CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0,
+            },
+        )
+        .unwrap();
+        let narrow_id = pool.insert(narrow);
+        let global_approx =
+            GlobalCut::global(make_cut(&[0, 1], &[1.0, -1.000_000_000_5], 0.0, "cmir"));
+        let global_id = pool.insert(global_approx);
+        assert_ne!(narrow_id, global_id);
+        assert_eq!(
+            pool.get(narrow_id).map(|e| e.scope),
+            Some(CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0
+            })
+        );
+        let hits =
+            pool.separate_with_min_efficacy(&[10_000_000_005.0, 10_000_000_000.0], None, 1e-6, 10);
+        assert!(
+            hits.is_empty(),
+            "approx scope promotion returned invalid cut: {hits:?}"
+        );
+
+        let mut pool_lp = GlobalCutPool::default();
+        let lp_narrow_id = pool_lp.insert(
+            GlobalCut::try_certify(
+                make_cut(&[0, 1], &[1.0, -1.0], 0.0, "gmi"),
+                CutScope::CutoffDependent {
+                    cutoff_min_obj: 10.0,
+                },
+            )
+            .unwrap(),
+        );
+        let lp_global_id = pool_lp.insert_in_lp(
+            GlobalCut::global(make_cut(&[0, 1], &[1.0, -1.000_000_000_5], 0.0, "cmir")),
+            0,
+            true,
+        );
+        assert_ne!(lp_narrow_id, lp_global_id);
+        assert_eq!(
+            pool_lp.get(lp_narrow_id).map(|e| e.scope),
+            Some(CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0
+            })
+        );
+    }
+
+    #[test]
+    fn selected_pool_cut_id_survives_mixed_batch_eviction() {
+        let mut policy = CutPolicy::default();
+        policy.limits.max_cuts = 1;
+        let mut pool = GlobalCutPool::new(0, policy);
+        let id = pool.insert(GlobalCut::global(make_cut(&[0], &[1.0], 1.0, "cmir")));
+        let selected = pool.separate(&[2.0, 2.0], None, 1);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0, id);
+        let _fresh_id = pool.insert_in_lp(
+            GlobalCut::global(make_cut(&[1], &[1.0], 1.0, "cmir")),
+            0,
+            true,
+        );
+        pool.mark_in_lp(id, 1, true);
+        assert!(matches!(
+            pool.get(id).map(|e| e.location),
+            Some(CutLocation::InLp { lp_row: 1, .. })
+        ));
+    }
 }

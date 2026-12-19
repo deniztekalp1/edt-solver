@@ -1473,4 +1473,86 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn gmi_tiny_nonbasic_large_range_tree_and_root_soundness() {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        for z_ub in [1e12, f64::INFINITY] {
+            let prob = make_mip_from_rows(
+                "tiny_large",
+                &[
+                    (VarType::Integer, 0.0, 2.0, -1.0),
+                    (VarType::Integer, 0.0, 2.0, 1.0),
+                    (VarType::Integer, 0.0, z_ub, 0.0),
+                ],
+                &[(
+                    RowSense::Eq,
+                    5000.0,
+                    5000.0,
+                    vec![(0, 10_000.0), (1, 5000.0), (2, 5e-9)],
+                )],
+            );
+            let lp = LpProblem::from_mip(&prob, None, None);
+            let mut solver = DualSimplexSolver::new(&lp, true);
+            let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+            assert_eq!(sol.status, LpStatus::Optimal);
+            let map = PresolveMap {
+                orig_num_vars: 3,
+                reduced_to_orig: vec![0, 1, 2],
+                fixed_values: vec![],
+                postsolve_ops: vec![],
+            };
+            let mut cache = RootCutCache::new(0, CutPolicy::default());
+            cache.ensure_generation(0, 1);
+            let ctx = TreeFreshSepCtx {
+                orig_problem: &prob,
+                reduced: &prob,
+                map: &map,
+                lp: &lp,
+                orig_num_rows: 1,
+                active_cuts: &[],
+                primal: &sol.primal,
+                gmi: Some(TreeFreshGmiInput {
+                    basis: &sol.basis,
+                    node_lb: &lp.col_lb,
+                    node_ub: &lp.col_ub,
+                }),
+                preselected: &[],
+                lp_bounds_scope: CutScope::Global,
+                cur_inc_min_obj: None,
+                toggles: &SolverToggles::default(),
+                debug_sol: None,
+                max_add: 6,
+            };
+            let res =
+                separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
+            let tree_cuts: Vec<GlobalCut> =
+                res.selected.into_iter().chain(res.unselected).collect();
+            verify_cuts_against_all_feasible(
+                "tiny_large_tree",
+                &tree_cuts,
+                &[vec![0.0, 0.0, 1e12]],
+            );
+
+            let mut root_cuts = Vec::new();
+            separate_gmi_cuts(
+                &CutContext {
+                    lp: &lp,
+                    primal: &sol.primal,
+                    is_int: &[true, true, true],
+                    is_bin: &[false, false, false],
+                    row_is_int_slack: &[false],
+                    vubs: &[None, None, None],
+                    orig_num_rows: 1,
+                    max_cut_nnz: 10,
+                },
+                &sol.basis,
+                &mut root_cuts,
+            );
+            let root_gcs: Vec<GlobalCut> = root_cuts.into_iter().map(GlobalCut::global).collect();
+            verify_cuts_against_all_feasible("tiny_large_root", &root_gcs, &[vec![0.0, 0.0, 1e12]]);
+        }
+    }
 }
