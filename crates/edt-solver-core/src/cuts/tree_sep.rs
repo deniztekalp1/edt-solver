@@ -1715,4 +1715,129 @@ mod tests {
         );
         assert!(cert_free.is_empty());
     }
+
+    fn assert_btran_or_lu_drop_gmi_case(
+        name: &str,
+        w_bal: f64,
+        w_link: f64,
+        w_opt: f64,
+        z_opt: f64,
+    ) {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let bal_rhs = 524_288.0 + w_bal;
+        let prob = make_mip_from_rows(
+            name,
+            &[
+                (VarType::Integer, 0.0, 2.0, -1.0),
+                (VarType::Integer, 0.0, 2.0, 1.0),
+                (VarType::Integer, 0.0, w_opt + 1.0, 0.0),
+                (VarType::Integer, 0.0, z_opt, 0.0),
+            ],
+            &[
+                (
+                    RowSense::Eq,
+                    bal_rhs,
+                    bal_rhs,
+                    vec![(0, 1_048_576.0), (1, 524_288.0), (2, w_bal)],
+                ),
+                (
+                    RowSense::Eq,
+                    w_link,
+                    w_link,
+                    vec![(2, w_link), (3, -w_link)],
+                ),
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal, "case {name} LP not optimal");
+        assert!(
+            (sol.primal[0] - 0.5).abs() < 1e-6,
+            "case {name} expected fractional x0=0.5, got {:?}",
+            sol.primal
+        );
+        let x_opt = vec![0.0, 0.0, w_opt, z_opt];
+        for r in 0..2 {
+            let lhs: f64 = (lp.row_starts[r]..lp.row_starts[r + 1])
+                .map(|k| lp.row_vals[k] * x_opt[lp.row_cols[k]])
+                .sum();
+            assert!(
+                (lhs - lp.row_rhs[r]).abs() <= 1e-9,
+                "witness infeasible on {name} row {r}: lhs={lhs} rhs={}",
+                lp.row_rhs[r]
+            );
+        }
+
+        let map = PresolveMap {
+            orig_num_vars: 4,
+            reduced_to_orig: vec![0, 1, 2, 3],
+            fixed_values: vec![],
+            postsolve_ops: vec![],
+        };
+        let mut cache = RootCutCache::new(0, CutPolicy::default());
+        cache.ensure_generation(0, 2);
+        let ctx = TreeFreshSepCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            orig_num_rows: 2,
+            active_cuts: &[],
+            primal: &sol.primal,
+            gmi: Some(TreeFreshGmiInput {
+                basis: &sol.basis,
+                node_lb: &lp.col_lb,
+                node_ub: &lp.col_ub,
+            }),
+            preselected: &[],
+            lp_bounds_scope: CutScope::Global,
+            cur_inc_min_obj: None,
+            toggles: &SolverToggles::default(),
+            debug_sol: None,
+            max_add: 6,
+        };
+        let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
+        let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();
+        verify_cuts_against_all_feasible(name, &tree_cuts, &[x_opt.clone()]);
+
+        let mut root_cuts = Vec::new();
+        separate_gmi_cuts(
+            &CutContext {
+                lp: &lp,
+                primal: &sol.primal,
+                is_int: &[true; 4],
+                is_bin: &[false; 4],
+                row_is_int_slack: &[false, true],
+                vubs: &[None; 4],
+                orig_num_rows: 2,
+                max_cut_nnz: 60,
+            },
+            &sol.basis,
+            &mut root_cuts,
+        );
+        let root_gcs: Vec<GlobalCut> = root_cuts.into_iter().map(GlobalCut::global).collect();
+        verify_cuts_against_all_feasible(name, &root_gcs, &[x_opt]);
+    }
+
+    #[test]
+    fn gmi_btran_small_multiplier_root_and_tree_soundness() {
+        assert_btran_or_lu_drop_gmi_case(
+            "small_btran",
+            0.000_976_562_5,
+            2_097_152.0,
+            536_870_913.0,
+            536_870_912.0,
+        );
+    }
+
+    #[test]
+    fn gmi_lu_factorize_small_multiplier_root_and_tree_soundness() {
+        let w_bal = 2.0_f64.powi(-20);
+        let w_link = 2.0_f64.powi(35);
+        let z_opt = 2.0_f64.powi(39);
+        assert_btran_or_lu_drop_gmi_case("small_lu_mult", w_bal, w_link, z_opt + 1.0, z_opt);
+    }
 }
