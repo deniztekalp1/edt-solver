@@ -69,6 +69,49 @@ impl LpProblem {
         let row_map = self.orig_row_map.len() * std::mem::size_of::<Option<usize>>();
         std::mem::size_of::<Self>() + f64s * f64_sz + usizes * usize_sz + row_map
     }
+
+    pub fn retain_rows(&mut self, keep_row: &[bool]) {
+        let n = self.num_cols;
+        let m = self.num_rows;
+        let new_m = keep_row.iter().take(m).filter(|&&k| k).count();
+        if new_m == m {
+            return;
+        }
+        let mut new_lhs = Vec::with_capacity(new_m);
+        let mut new_rhs = Vec::with_capacity(new_m);
+        let mut new_orig_map = Vec::with_capacity(new_m);
+        let mut new_row_starts = Vec::with_capacity(new_m + 1);
+        let mut new_row_cols = Vec::with_capacity(self.row_cols.len());
+        let mut new_row_vals = Vec::with_capacity(self.row_vals.len());
+        new_row_starts.push(0);
+
+        for r in 0..m {
+            if !keep_row.get(r).copied().unwrap_or(false) {
+                continue;
+            }
+            new_lhs.push(self.row_lhs[r]);
+            new_rhs.push(self.row_rhs[r]);
+            new_orig_map.push(self.orig_row_map[r]);
+            let start = self.row_starts[r];
+            let end = self.row_starts[r + 1];
+            new_row_cols.extend_from_slice(&self.row_cols[start..end]);
+            new_row_vals.extend_from_slice(&self.row_vals[start..end]);
+            new_row_starts.push(new_row_cols.len());
+        }
+
+        let (col_starts, col_rows, col_vals) =
+            crate::lp::csr_to_csc(new_m, n, &new_row_starts, &new_row_cols, &new_row_vals);
+        self.num_rows = new_m;
+        self.row_lhs = new_lhs;
+        self.row_rhs = new_rhs;
+        self.orig_row_map = new_orig_map;
+        self.row_starts = new_row_starts;
+        self.row_cols = new_row_cols;
+        self.row_vals = new_row_vals;
+        self.col_starts = col_starts;
+        self.col_rows = col_rows;
+        self.col_vals = col_vals;
+    }
 }
 
 impl ScaledLpModel {

@@ -556,41 +556,7 @@ fn compact_lp_and_basis(lp: &mut LpProblem, basis: &mut Basis, keep_row: &[bool]
         }
     }
 
-    let mut new_lhs = Vec::with_capacity(new_m);
-    let mut new_rhs = Vec::with_capacity(new_m);
-    let mut new_orig_map = Vec::with_capacity(new_m);
-    let mut new_row_starts = Vec::with_capacity(new_m + 1);
-    let mut new_row_cols = Vec::with_capacity(lp.row_cols.len());
-    let mut new_row_vals = Vec::with_capacity(lp.row_vals.len());
-    new_row_starts.push(0);
-
-    for r in 0..m {
-        if !keep_row[r] {
-            continue;
-        }
-        new_lhs.push(lp.row_lhs[r]);
-        new_rhs.push(lp.row_rhs[r]);
-        new_orig_map.push(lp.orig_row_map[r]);
-        let start = lp.row_starts[r];
-        let end = lp.row_starts[r + 1];
-        new_row_cols.extend_from_slice(&lp.row_cols[start..end]);
-        new_row_vals.extend_from_slice(&lp.row_vals[start..end]);
-        new_row_starts.push(new_row_cols.len());
-    }
-
-    let (col_starts, col_rows, col_vals) =
-        csr_to_csc(new_m, n, &new_row_starts, &new_row_cols, &new_row_vals);
-
-    lp.num_rows = new_m;
-    lp.row_lhs = new_lhs;
-    lp.row_rhs = new_rhs;
-    lp.orig_row_map = new_orig_map;
-    lp.row_starts = new_row_starts;
-    lp.row_cols = new_row_cols;
-    lp.row_vals = new_row_vals;
-    lp.col_starts = col_starts;
-    lp.col_rows = col_rows;
-    lp.col_vals = col_vals;
+    lp.retain_rows(keep_row);
 
     assert!(
         new_m <= VarStatus::MAX_BASIS_ROWS,

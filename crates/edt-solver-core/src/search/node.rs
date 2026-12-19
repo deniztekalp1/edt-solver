@@ -19,7 +19,9 @@ use crate::search::restart::{
 };
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
-use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::tree_cuts::{
+    maybe_purge_tree_lp_cuts, record_basis_migration_tel, resolve_node_basis_for_epoch,
+};
 use crate::search::tree_state::DomainProp;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
@@ -27,6 +29,7 @@ use crate::search::types::{
 };
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::SolveStatus;
+use crate::toggles::Component;
 use std::sync::Arc;
 
 enum SerialPop {
@@ -162,6 +165,28 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         st.inc.min_obj,
         env.obj_is_integral,
     );
+    let lp_out = solve_serial_node_lp(env, st, &node, &lp_cfg);
+    st.record_serial_replay(
+        &node,
+        lp_cfg.dual_obj_cutoff.is_some(),
+        &lp_out,
+        work_before,
+    );
+    let lp_sol = lp_out.sol;
+    let was_optimal = lp_sol.status == LpStatus::Optimal;
+    let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, dbg_in_node);
+    if was_optimal && matches!(ctrl, LoopControl::Continue) {
+        let _ = maybe_purge_tree_lp_cuts(env, st);
+    }
+    ctrl
+}
+
+fn solve_serial_node_lp(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: &SearchNode,
+    lp_cfg: &crate::lp::LpConfig,
+) -> crate::search::node_lp::NodeLpOut {
     let lp_mark = ProfileMark::start();
     let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
         node.basis.as_ref(),
@@ -175,7 +200,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         &st.lp_epoch.lp,
         (&st.node_lb, &st.node_ub),
         warm_basis,
-        &lp_cfg,
+        lp_cfg,
         env.budget,
     );
     record_basis_migration_tel(
@@ -194,14 +219,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     if lp_out.recovered {
         st.metrics.telemetry.search.numerical_recoveries += 1;
     }
-    st.record_serial_replay(
-        &node,
-        lp_cfg.dual_obj_cutoff.is_some(),
-        &lp_out,
-        work_before,
-    );
-    let lp_sol = lp_out.sol;
-    dispatch_serial_lp_result(env, st, node, lp_sol, dbg_in_node)
+    lp_out
 }
 
 fn dispatch_serial_lp_result(
@@ -424,6 +442,18 @@ fn process_optimal_serial_node(
 
     if lp_sol.status == LpStatus::Optimal {
         st.observe_shadow_node(node.depth, &lp_sol, node_lp_min_obj);
+        if env.config.toggles.is_enabled(Component::TreeLpPurge)
+            && !st.lp_epoch.active_cuts.is_empty()
+        {
+            st.cut_cache.pool.update_lp_activity(
+                &st.lp_epoch.lp,
+                &lp_sol.basis,
+                &lp_sol.primal,
+                &lp_sol.row_duals,
+                &st.cut_cache.active,
+                true,
+            );
+        }
     }
     if lp_sol.status == LpStatus::DualCutoff
         || st

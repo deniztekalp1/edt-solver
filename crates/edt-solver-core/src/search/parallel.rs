@@ -14,6 +14,7 @@ use crate::search::restart::{
 };
 use crate::search::submip::{SubMipReq, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
+use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::types::{SearchNode, gap_closed};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
@@ -216,6 +217,7 @@ pub(super) fn run_parallel_batch_step(
     if stop {
         return LoopControl::Break;
     }
+    let _ = maybe_purge_tree_lp_cuts(env, st);
     maybe_run_parallel_rins(env, st);
     log_parallel_progress(env, st);
     LoopControl::Continue
@@ -356,8 +358,14 @@ fn merge_single_step(
             meta,
             node_lp_min_obj,
             extra_incumbent,
+            cut_obs,
             outcome,
         } => {
+            if let Some(obs) = cut_obs {
+                st.cut_cache
+                    .pool
+                    .apply_lp_activity_obs(&obs, &st.cut_cache.active);
+            }
             record_step_pseudocost(st, meta, node_lp_min_obj);
             merge_optimal_step(
                 env,
@@ -822,6 +830,8 @@ mod tests {
             max_plunge_nodes: MAX_PLUNGE_NODES,
             max_plunge_iters: MAX_PLUNGE_ITERS,
             capture_replay: false,
+            track_cut_activity: false,
+            degenerate_slack_tol: 1e-6,
         };
         let (outcomes, worker_failed) = pool.execute_round_with_injected_panic(snap, inputs, 0);
         drop(pool);
@@ -880,6 +890,8 @@ mod tests {
                 max_plunge_nodes: MAX_PLUNGE_NODES,
                 max_plunge_iters: MAX_PLUNGE_ITERS,
                 capture_replay: false,
+                track_cut_activity: false,
+                degenerate_slack_tol: 1e-6,
             };
             let (outcomes, failed) = pool.execute_round(snap, Vec::new());
             assert!(!failed);

@@ -51,6 +51,47 @@ impl Default for GlobalCutPool {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CutRowObs {
+    pub is_tight: bool,
+    pub slack: f64,
+    pub dual_abs: f64,
+}
+
+#[must_use]
+pub fn observe_lp_cut_activity(
+    lp: &LpProblem,
+    orig_num_rows: usize,
+    num_cuts: usize,
+    basis: &Basis,
+    primal: &[f64],
+    row_duals: &[f64],
+    degenerate_slack_tol: f64,
+) -> Vec<CutRowObs> {
+    let n = lp.num_cols;
+    let m = lp.num_rows;
+    if num_cuts == 0 || basis.var_status.len() != n + m {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(num_cuts);
+    for idx in 0..num_cuts {
+        let r = orig_num_rows + idx;
+        if r >= m {
+            break;
+        }
+        let slack = row_le_slack(lp, r, primal);
+        let dual_abs = row_duals.get(r).copied().unwrap_or(0.0).abs();
+        let is_basic = basis.var_status[n + r].is_basic();
+        let is_tight = !is_basic || slack <= degenerate_slack_tol || dual_abs > 1e-9;
+        out.push(CutRowObs {
+            is_tight,
+            slack,
+            dual_abs,
+        });
+    }
+    out
+}
+
 impl GlobalCutPool {
     #[must_use]
     pub const fn new(model_generation: u64, policy: CutPolicy) -> Self {
@@ -323,6 +364,33 @@ impl GlobalCutPool {
         self.enforce_limits(None);
     }
 
+    fn record_cut_obs(&mut self, id: CutId, lp_row: usize, o: CutRowObs) {
+        if let Some(entry) = self.cuts.get_mut(&id) {
+            entry.last_slack = o.slack;
+            entry.last_dual = o.dual_abs;
+            let prev_lp_age = match entry.location {
+                CutLocation::InLp { lp_age, .. } => lp_age,
+                CutLocation::Pooled { .. } => 0,
+            };
+            if o.is_tight {
+                entry.active_solves = entry.active_solves.saturating_add(1);
+                entry.dual_contrib += o.dual_abs;
+                entry.location = CutLocation::InLp { lp_row, lp_age: 0 };
+            } else {
+                entry.location = CutLocation::InLp {
+                    lp_row,
+                    lp_age: prev_lp_age.saturating_add(1),
+                };
+            }
+        }
+    }
+
+    pub fn apply_lp_activity_obs(&mut self, obs: &[CutRowObs], active: &ActiveCutTable) {
+        for (idx, (&id, &o)) in active.row_cuts.iter().zip(obs.iter()).enumerate() {
+            self.record_cut_obs(id, active.orig_num_rows + idx, o);
+        }
+    }
+
     pub fn update_lp_activity(
         &mut self,
         lp: &LpProblem,
@@ -348,28 +416,15 @@ impl GlobalCutPool {
             let is_tight = !is_basic
                 || (protect_degenerate
                     && (slack <= self.policy.degenerate_slack_tol || dual_abs > 1e-9));
-
-            if let Some(entry) = self.cuts.get_mut(&id) {
-                entry.last_slack = slack;
-                entry.last_dual = dual_abs;
-                let prev_lp_age = match entry.location {
-                    CutLocation::InLp { lp_age, .. } => lp_age,
-                    CutLocation::Pooled { .. } => 0,
-                };
-                if is_tight {
-                    entry.active_solves = entry.active_solves.saturating_add(1);
-                    entry.dual_contrib += dual_abs;
-                    entry.location = CutLocation::InLp {
-                        lp_row: r,
-                        lp_age: 0,
-                    };
-                } else {
-                    entry.location = CutLocation::InLp {
-                        lp_row: r,
-                        lp_age: prev_lp_age.saturating_add(1),
-                    };
-                }
-            }
+            self.record_cut_obs(
+                id,
+                r,
+                CutRowObs {
+                    is_tight,
+                    slack,
+                    dual_abs,
+                },
+            );
         }
     }
 

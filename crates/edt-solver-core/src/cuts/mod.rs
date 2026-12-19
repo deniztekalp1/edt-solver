@@ -26,7 +26,7 @@ mod zero_half;
 
 pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
 pub use shadow::ShadowCutPool;
-pub use store::{GlobalCutPool, StoredCut};
+pub use store::{CutRowObs, GlobalCutPool, StoredCut, observe_lp_cut_activity};
 
 use crate::budget::Budget;
 use crate::cuts::apply::verify_cuts_paranoia;
@@ -247,6 +247,11 @@ pub struct CutPolicy {
     pub limits: CutPoolLimits,
     pub degenerate_slack_tol: f64,
     pub min_reactivate_efficacy: f64,
+    pub tree_lp_age_limit: u16,
+    pub tree_purge_min_aged: usize,
+    pub tree_purge_min_frac: f64,
+    pub tree_purge_min_spacing_nodes: u64,
+    pub tree_purge_max_fallback_rate: f64,
 }
 
 impl Default for CutPolicy {
@@ -257,6 +262,11 @@ impl Default for CutPolicy {
             limits: CutPoolLimits::default(),
             degenerate_slack_tol: 1e-6,
             min_reactivate_efficacy: MIN_EFFICACY,
+            tree_lp_age_limit: 8,
+            tree_purge_min_aged: 32,
+            tree_purge_min_frac: 0.25,
+            tree_purge_min_spacing_nodes: 64,
+            tree_purge_max_fallback_rate: 0.20,
         }
     }
 }
