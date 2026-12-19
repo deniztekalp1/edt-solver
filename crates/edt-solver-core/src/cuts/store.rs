@@ -1,11 +1,13 @@
 use crate::cuts::ActiveCutTable;
+use crate::cuts::store_match::{
+    CutBucketKey, approx_coeffs_match, bucket_key, cut_norm, exact_identical, exact_implies,
+    merge_more_general_scope, row_le_slack,
+};
 use crate::cuts::tree_sep::CutRowObs;
 pub use crate::cuts::{Cut, CutId, CutLocation, CutPolicy, CutPoolLimits, CutScope, GlobalCut};
 use crate::lp::{Basis, LpProblem};
 use crate::stats::CutPoolTelemetry;
-use std::collections::BTreeMap;
-
-type CutBucketKey = (usize, u64);
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone)]
 pub struct StoredCut {
@@ -42,6 +44,7 @@ pub struct GlobalCutPool {
     policy: CutPolicy,
     cuts: BTreeMap<CutId, StoredCut>,
     buckets: BTreeMap<CutBucketKey, Vec<CutId>>,
+    pinned_selected: BTreeSet<CutId>,
     total_nnz: usize,
     pooled_count: usize,
     stats: CutPoolTelemetry,
@@ -62,6 +65,7 @@ impl GlobalCutPool {
             policy,
             cuts: BTreeMap::new(),
             buckets: BTreeMap::new(),
+            pinned_selected: BTreeSet::new(),
             total_nnz: 0,
             pooled_count: 0,
             stats: CutPoolTelemetry::zero(),
@@ -116,17 +120,21 @@ impl GlobalCutPool {
         self.model_generation = model_generation;
         self.cuts.clear();
         self.buckets.clear();
+        self.pinned_selected.clear();
         self.total_nnz = 0;
         self.pooled_count = 0;
     }
 
+    pub fn clear_selected_pins(&mut self) {
+        if !self.pinned_selected.is_empty() {
+            self.pinned_selected.clear();
+            self.enforce_limits(None);
+        }
+    }
+
     pub fn insert(&mut self, global_cut: GlobalCut) -> CutId {
         let (cut, scope) = global_cut.into_parts();
-        let norm = if cut.norm > 1e-12 {
-            cut.norm
-        } else {
-            cut.vals.iter().map(|v| v * v).sum::<f64>().sqrt()
-        };
+        let norm = cut_norm(&cut);
         let key = bucket_key(&cut.cols, &cut.vals, norm);
         let new_norm_rhs = cut.rhs / norm.max(1e-12);
 
@@ -135,7 +143,7 @@ impl GlobalCutPool {
                 let Some(existing) = self.cuts.get_mut(&existing_id) else {
                     continue;
                 };
-                if !exact_coeffs_match(
+                if !approx_coeffs_match(
                     &existing.cols,
                     &existing.vals,
                     existing.norm,
@@ -148,6 +156,7 @@ impl GlobalCutPool {
                 let old_norm_rhs = existing.rhs / existing.norm.max(1e-12);
                 if new_norm_rhs < old_norm_rhs - 1e-9 {
                     if matches!(existing.location, CutLocation::Pooled { .. })
+                        && !self.pinned_selected.contains(&existing_id)
                         && scope.covers(existing.scope)
                     {
                         existing.vals = cut.vals;
@@ -161,7 +170,19 @@ impl GlobalCutPool {
                     continue;
                 }
                 if (new_norm_rhs - old_norm_rhs).abs() <= 1e-9 {
-                    existing.scope = merge_more_general_scope(existing.scope, scope);
+                    if !existing.scope.covers(scope) {
+                        if !exact_implies(
+                            &existing.cols,
+                            &existing.vals,
+                            existing.rhs,
+                            &cut.cols,
+                            &cut.vals,
+                            cut.rhs,
+                        ) {
+                            continue;
+                        }
+                        existing.scope = merge_more_general_scope(existing.scope, scope);
+                    }
                     if let CutLocation::Pooled { pool_age } = &mut existing.location {
                         *pool_age = 0;
                     }
@@ -187,7 +208,7 @@ impl GlobalCutPool {
     }
 
     /// Inserts a cut that was just appended to the LP at `lp_row`, guaranteeing a unique `InLp`
-    /// [`CutId`] that never aliases an already-`InLp` cut or a strictly tighter `Pooled` cut.
+    /// [`CutId`] that never aliases an already-`InLp`, pinned, or non-identical `Pooled` cut.
     pub fn insert_in_lp(
         &mut self,
         global_cut: GlobalCut,
@@ -195,38 +216,30 @@ impl GlobalCutPool {
         record_stats: bool,
     ) -> CutId {
         let (cut, scope) = global_cut.into_parts();
-        let norm = if cut.norm > 1e-12 {
-            cut.norm
-        } else {
-            cut.vals.iter().map(|v| v * v).sum::<f64>().sqrt()
-        };
+        let norm = cut_norm(&cut);
         let key = bucket_key(&cut.cols, &cut.vals, norm);
-        let new_norm_rhs = cut.rhs / norm.max(1e-12);
 
         if record_stats && let Some(bucket) = self.buckets.get(&key) {
             for &existing_id in bucket {
+                if self.pinned_selected.contains(&existing_id) {
+                    continue;
+                }
                 let Some(existing) = self.cuts.get_mut(&existing_id) else {
                     continue;
                 };
                 if !matches!(existing.location, CutLocation::Pooled { .. }) {
                     continue;
                 }
-                if !exact_coeffs_match(
+                if exact_identical(
                     &existing.cols,
                     &existing.vals,
-                    existing.norm,
+                    existing.rhs,
                     &cut.cols,
                     &cut.vals,
-                    norm,
+                    cut.rhs,
                 ) {
-                    continue;
-                }
-                let old_norm_rhs = existing.rhs / existing.norm.max(1e-12);
-                if (new_norm_rhs - old_norm_rhs).abs() <= 1e-9 {
                     existing.scope = merge_more_general_scope(existing.scope, scope);
-                    if matches!(existing.location, CutLocation::Pooled { .. }) {
-                        self.pooled_count = self.pooled_count.saturating_sub(1);
-                    }
+                    self.pooled_count = self.pooled_count.saturating_sub(1);
                     existing.location = CutLocation::InLp { lp_row, lp_age: 0 };
                     return existing_id;
                 }
@@ -317,17 +330,21 @@ impl GlobalCutPool {
         Some(self.insert_in_lp(gcut, row, record_stats))
     }
 
-    pub fn mark_in_lp(&mut self, id: CutId, lp_row: usize, is_reentry: bool) {
-        if let Some(entry) = self.cuts.get_mut(&id) {
-            if matches!(entry.location, CutLocation::Pooled { .. }) {
-                self.pooled_count = self.pooled_count.saturating_sub(1);
-            }
-            entry.location = CutLocation::InLp { lp_row, lp_age: 0 };
-            if is_reentry {
-                entry.reactivations = entry.reactivations.saturating_add(1);
-                self.stats.pool_reentered += 1;
-            }
+    pub fn mark_in_lp(&mut self, id: CutId, lp_row: usize, is_reentry: bool) -> bool {
+        self.pinned_selected.remove(&id);
+        let Some(entry) = self.cuts.get_mut(&id) else {
+            debug_assert!(false, "mark_in_lp called for missing CutId {id:?}");
+            return false;
+        };
+        if matches!(entry.location, CutLocation::Pooled { .. }) {
+            self.pooled_count = self.pooled_count.saturating_sub(1);
         }
+        entry.location = CutLocation::InLp { lp_row, lp_age: 0 };
+        if is_reentry {
+            entry.reactivations = entry.reactivations.saturating_add(1);
+            self.stats.pool_reentered += 1;
+        }
+        true
     }
 
     pub fn retire_from_lp(&mut self, id: CutId, retain_in_pool: bool) {
@@ -439,7 +456,8 @@ impl GlobalCutPool {
         }
     }
 
-    /// Scans `Pooled` cuts against `primal`, evicts expired entries, and returns up to `max_out`
+    /// Scans `Pooled` cuts against `primal`, evicts expired entries, pins the returned IDs against
+    /// eviction/aliasing until `mark_in_lp` or `clear_selected_pins`, and returns up to `max_out`
     /// violated cuts ordered by `(efficacy desc, id asc)`.
     pub fn separate(
         &mut self,
@@ -455,7 +473,8 @@ impl GlobalCutPool {
         )
     }
 
-    /// Scans `Pooled` cuts against `primal` with an explicit minimum efficacy threshold.
+    /// Scans `Pooled` cuts against `primal` with an explicit minimum efficacy threshold and pins
+    /// the returned IDs until `mark_in_lp` or `clear_selected_pins`.
     pub fn separate_with_min_efficacy(
         &mut self,
         primal: &[f64],
@@ -463,6 +482,7 @@ impl GlobalCutPool {
         min_efficacy: f64,
         max_out: usize,
     ) -> Vec<(CutId, Cut)> {
+        self.pinned_selected.clear();
         let mut violated: Vec<(CutId, f64)> = Vec::new();
         let mut expired: Vec<CutId> = Vec::new();
         let mut touched_nnz = 0usize;
@@ -502,11 +522,11 @@ impl GlobalCutPool {
 
         violated.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         violated.truncate(max_out);
-        violated
-            .into_iter()
-            .filter_map(|(id, eff)| {
-                let e = self.cuts.get(&id)?;
-                Some((
+        let mut out = Vec::with_capacity(violated.len());
+        for (id, eff) in violated {
+            if let Some(e) = self.cuts.get(&id) {
+                self.pinned_selected.insert(id);
+                out.push((
                     id,
                     Cut {
                         cols: e.cols.clone(),
@@ -516,9 +536,10 @@ impl GlobalCutPool {
                         norm: e.norm,
                         family: e.family,
                     },
-                ))
-            })
-            .collect()
+                ));
+            }
+        }
+        out
     }
 
     fn enforce_limits(&mut self, protect_id: Option<CutId>) {
@@ -531,7 +552,7 @@ impl GlobalCutPool {
             .cuts
             .values()
             .filter_map(|e| {
-                if protect_id == Some(e.id) {
+                if protect_id == Some(e.id) || self.pinned_selected.contains(&e.id) {
                     return None;
                 }
                 let CutLocation::Pooled { pool_age } = e.location else {
@@ -560,6 +581,7 @@ impl GlobalCutPool {
     }
 
     fn remove_entry(&mut self, id: CutId) -> bool {
+        self.pinned_selected.remove(&id);
         let Some(removed) = self.cuts.remove(&id) else {
             return false;
         };
@@ -575,61 +597,6 @@ impl GlobalCutPool {
         }
         true
     }
-}
-
-fn bucket_key(cols: &[usize], vals: &[f64], norm: f64) -> CutBucketKey {
-    let inv = 1.0 / norm.max(1e-12);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for (&c, &v) in cols.iter().zip(vals.iter()) {
-        let q = (v * inv * 1e4).round() as i64;
-        h ^= c as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-        h ^= q as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    (cols.len(), h)
-}
-
-fn exact_coeffs_match(
-    cols_a: &[usize],
-    vals_a: &[f64],
-    norm_a: f64,
-    cols_b: &[usize],
-    vals_b: &[f64],
-    norm_b: f64,
-) -> bool {
-    if cols_a != cols_b {
-        return false;
-    }
-    let inv_a = 1.0 / norm_a.max(1e-12);
-    let inv_b = 1.0 / norm_b.max(1e-12);
-    vals_a
-        .iter()
-        .zip(vals_b.iter())
-        .all(|(&a, &b)| (a * inv_a - b * inv_b).abs() <= 1e-9)
-}
-
-fn merge_more_general_scope(a: CutScope, b: CutScope) -> CutScope {
-    match (a, b) {
-        (CutScope::Global, _) | (_, CutScope::Global) => CutScope::Global,
-        (
-            CutScope::CutoffDependent { cutoff_min_obj: ca },
-            CutScope::CutoffDependent { cutoff_min_obj: cb },
-        ) => CutScope::CutoffDependent {
-            cutoff_min_obj: ca.max(cb),
-        },
-        (s, _) => s,
-    }
-}
-
-fn row_le_slack(lp: &LpProblem, row: usize, primal: &[f64]) -> f64 {
-    let start = lp.row_starts[row];
-    let end = lp.row_starts[row + 1];
-    let mut act = 0.0;
-    for k in start..end {
-        act += lp.row_vals[k] * primal.get(lp.row_cols[k]).copied().unwrap_or(0.0);
-    }
-    lp.row_rhs[row] - act
 }
 
 #[cfg(test)]
@@ -922,5 +889,104 @@ mod tests {
             pool.get(c3).map(|c| c.location),
             Some(CutLocation::InLp { lp_row: 2, .. })
         ));
+    }
+
+    #[test]
+    fn scope_promotion_requires_exact_implication() {
+        let mut pool = GlobalCutPool::default();
+        let narrow_opt = GlobalCut::try_certify(
+            make_cut(&[0, 1], &[1.0, -1.0], 0.0, "gmi"),
+            CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0,
+            },
+        );
+        assert!(narrow_opt.is_some());
+        let Some(narrow) = narrow_opt else {
+            return;
+        };
+        let narrow_id = pool.insert(narrow);
+        let global_approx =
+            GlobalCut::global(make_cut(&[0, 1], &[1.0, -1.000_000_000_5], 0.0, "cmir"));
+        let global_id = pool.insert(global_approx);
+        assert_ne!(narrow_id, global_id);
+        assert_eq!(
+            pool.get(narrow_id).map(|e| e.scope),
+            Some(CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0
+            })
+        );
+        let hits =
+            pool.separate_with_min_efficacy(&[10_000_000_005.0, 10_000_000_000.0], None, 1e-6, 10);
+        assert!(
+            hits.is_empty(),
+            "approx scope promotion returned invalid cut: {hits:?}"
+        );
+
+        let mut pool_lp = GlobalCutPool::default();
+        let lp_narrow_opt = GlobalCut::try_certify(
+            make_cut(&[0, 1], &[1.0, -1.0], 0.0, "gmi"),
+            CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0,
+            },
+        );
+        assert!(lp_narrow_opt.is_some());
+        let Some(lp_narrow) = lp_narrow_opt else {
+            return;
+        };
+        let lp_narrow_id = pool_lp.insert(lp_narrow);
+        let lp_global_id = pool_lp.insert_in_lp(
+            GlobalCut::global(make_cut(&[0, 1], &[1.0, -1.000_000_000_5], 0.0, "cmir")),
+            0,
+            true,
+        );
+        assert_ne!(lp_narrow_id, lp_global_id);
+        assert_eq!(
+            pool_lp.get(lp_narrow_id).map(|e| e.scope),
+            Some(CutScope::CutoffDependent {
+                cutoff_min_obj: 10.0
+            })
+        );
+
+        let exact_same_id = pool.insert(GlobalCut::global(make_cut(
+            &[0, 1],
+            &[1.0, -1.0],
+            0.0,
+            "cmir",
+        )));
+        assert_eq!(exact_same_id, narrow_id);
+        assert_eq!(pool.get(narrow_id).map(|e| e.scope), Some(CutScope::Global));
+    }
+
+    #[test]
+    fn selected_pool_cut_id_survives_mixed_batch_eviction() {
+        let mut policy = CutPolicy::default();
+        policy.limits.max_cuts = 1;
+        let mut pool = GlobalCutPool::new(0, policy);
+        let id = pool.insert(GlobalCut::global(make_cut(&[0], &[1.0], 1.0, "cmir")));
+        let selected = pool.separate(&[2.0, 2.0], None, 1);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0, id);
+        let _fresh_id = pool.insert_in_lp(
+            GlobalCut::global(make_cut(&[1], &[1.0], 1.0, "cmir")),
+            0,
+            true,
+        );
+        assert!(pool.mark_in_lp(id, 1, true));
+        assert!(matches!(
+            pool.get(id).map(|e| e.location),
+            Some(CutLocation::InLp { lp_row: 1, .. })
+        ));
+
+        let id2 = pool.insert(GlobalCut::global(make_cut(
+            &[0, 1],
+            &[1.0, 1.0],
+            1.0,
+            "cmir",
+        )));
+        let sel2 = pool.separate(&[2.0, 2.0], None, 1);
+        assert_eq!(sel2.len(), 1);
+        assert_eq!(sel2[0].0, id2);
+        pool.clear_selected_pins();
+        assert!(pool.get(id2).is_none());
     }
 }

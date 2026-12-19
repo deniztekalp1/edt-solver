@@ -215,6 +215,9 @@ pub(crate) fn select_tree_pool_cuts(
         verify_tree_cut_paranoia(pool, ids[i], &cut, ctx);
         chosen.push((ids[i], cut));
     }
+    if chosen.is_empty() {
+        pool.clear_selected_pins();
+    }
     chosen
 }
 
@@ -1121,7 +1124,7 @@ mod tests {
         results
     }
 
-    fn collect_all_feasible_completions(prob: &MipProblem, lp: &LpProblem) -> Vec<Vec<f64>> {
+    fn collect_feasible_int_assignments(prob: &MipProblem, lp: &LpProblem) -> Vec<Vec<f64>> {
         use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
 
         let has_cont = prob.vars.iter().any(|v| v.var_type == VarType::Continuous);
@@ -1146,7 +1149,7 @@ mod tests {
         let cfg = LpConfig::default();
         let mut lb = lp.col_lb.clone();
         let mut ub = lp.col_ub.clone();
-        let mut feasible = Vec::new();
+        let mut feasible_ints = Vec::new();
         for x_int in assignments {
             lb.copy_from_slice(&lp.col_lb);
             ub.copy_from_slice(&lp.col_ub);
@@ -1158,10 +1161,71 @@ mod tests {
             }
             let sol = solver.solve_with_bounds(&lb, &ub, None, &cfg);
             if sol.status == LpStatus::Optimal {
-                feasible.push(sol.primal);
+                feasible_ints.push(x_int);
             }
         }
-        feasible
+        feasible_ints
+    }
+
+    fn verify_cuts_over_full_mixed_integer_region(
+        prob: &MipProblem,
+        base_lp: &LpProblem,
+        cuts: &[GlobalCut],
+        feasible_ints: &[Vec<f64>],
+    ) {
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let has_cont = prob.vars.iter().any(|v| v.var_type == VarType::Continuous);
+        if !has_cont {
+            verify_cuts_against_all_feasible(&prob.name, cuts, feasible_ints);
+            return;
+        }
+        let cfg = LpConfig::default();
+        let mut lb = base_lp.col_lb.clone();
+        let mut ub = base_lp.col_ub.clone();
+        for (cut_idx, gc) in cuts.iter().enumerate() {
+            let cut = gc.cut();
+            let mut max_lp = base_lp.clone();
+            max_lp.obj.fill(0.0);
+            max_lp.min_obj_offset = 0.0;
+            for (&c, &a) in cut.cols.iter().zip(cut.vals.iter()) {
+                max_lp.obj[c] = -a;
+            }
+            let mut solver = DualSimplexSolver::new(&max_lp, true);
+            for (int_idx, x_int) in feasible_ints.iter().enumerate() {
+                lb.copy_from_slice(&base_lp.col_lb);
+                ub.copy_from_slice(&base_lp.col_ub);
+                for (j, v) in prob.vars.iter().enumerate() {
+                    if matches!(v.var_type, VarType::Binary | VarType::Integer) {
+                        lb[j] = x_int[j];
+                        ub[j] = x_int[j];
+                    }
+                }
+                let sol = solver.solve_with_bounds(&lb, &ub, None, &cfg);
+                assert_eq!(
+                    sol.status,
+                    LpStatus::Optimal,
+                    "model={} cut#{cut_idx} family={} non-optimal continuous max on feasible int#{int_idx} (status={:?})",
+                    prob.name,
+                    cut.family,
+                    sol.status,
+                );
+                let max_lhs: f64 = cut
+                    .cols
+                    .iter()
+                    .zip(cut.vals.iter())
+                    .map(|(&c, &a)| a * sol.primal[c])
+                    .sum();
+                assert!(
+                    max_lhs <= cut.rhs + 1e-7,
+                    "model={} cut#{cut_idx} family={} VIOLATED continuous completion of int#{int_idx} (max_lhs={max_lhs} > rhs={}): x={:?}",
+                    prob.name,
+                    cut.family,
+                    cut.rhs,
+                    sol.primal,
+                );
+            }
+        }
     }
 
     fn verify_cuts_against_all_feasible(
@@ -1221,8 +1285,8 @@ mod tests {
         };
         let base_lp = LpProblem::from_mip(prob, None, None);
         let orig_num_rows = base_lp.num_rows;
-        let all_feasible = collect_all_feasible_completions(prob, &base_lp);
-        assert!(!all_feasible.is_empty(), "model {} infeasible", prob.name);
+        let feasible_ints = collect_feasible_int_assignments(prob, &base_lp);
+        assert!(!feasible_ints.is_empty(), "model {} infeasible", prob.name);
 
         let policy = CutPolicy {
             tree_fresh_min_efficacy: 1e-3,
@@ -1235,7 +1299,11 @@ mod tests {
         let mut generated: Vec<GlobalCut> = Vec::new();
         let mut tel = SubsystemTelemetry::default();
         let lp_cfg = LpConfig::default();
-        let mut queue = std::collections::VecDeque::from([(0u32, base_lp.col_lb, base_lp.col_ub)]);
+        let mut queue = std::collections::VecDeque::from([(
+            0u32,
+            base_lp.col_lb.clone(),
+            base_lp.col_ub.clone(),
+        )]);
         let (mut gmi_cnt, mut struct_cnt, mut visited) = (0usize, 0usize, 0usize);
         while let Some((depth, lb, ub)) = queue.pop_front() {
             if visited >= 48 {
@@ -1303,7 +1371,7 @@ mod tests {
                 push_test_branch_children(&mut queue, depth, lb, ub, bv, sol.primal[bv]);
             }
         }
-        verify_cuts_against_all_feasible(&prob.name, &generated, &all_feasible);
+        verify_cuts_over_full_mixed_integer_region(prob, &base_lp, &generated, &feasible_ints);
         (gmi_cnt, struct_cnt)
     }
 
@@ -1472,5 +1540,179 @@ mod tests {
                 lc.rhs
             );
         }
+    }
+
+    fn assert_tiny_nonbasic_gmi_case(
+        name: &str,
+        z_ty: VarType,
+        z_lb: f64,
+        z_ub: f64,
+        z_coeff: f64,
+        z_opt: f64,
+    ) {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let prob = make_mip_from_rows(
+            name,
+            &[
+                (VarType::Integer, 0.0, 2.0, -1.0),
+                (VarType::Integer, 0.0, 2.0, 1.0),
+                (z_ty, z_lb, z_ub, 0.0),
+            ],
+            &[(
+                RowSense::Eq,
+                5000.0,
+                5000.0,
+                vec![(0, 10_000.0), (1, 5000.0), (2, z_coeff)],
+            )],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal, "case {name} LP not optimal");
+        assert!(
+            (sol.primal[0] - 0.5).abs() < 1e-6,
+            "case {name} expected fractional x0=0.5, got {:?}",
+            sol.primal
+        );
+        let map = PresolveMap {
+            orig_num_vars: 3,
+            reduced_to_orig: vec![0, 1, 2],
+            fixed_values: vec![],
+            postsolve_ops: vec![],
+        };
+        let mut cache = RootCutCache::new(0, CutPolicy::default());
+        cache.ensure_generation(0, 1);
+        let ctx = TreeFreshSepCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            orig_num_rows: 1,
+            active_cuts: &[],
+            primal: &sol.primal,
+            gmi: Some(TreeFreshGmiInput {
+                basis: &sol.basis,
+                node_lb: &lp.col_lb,
+                node_ub: &lp.col_ub,
+            }),
+            preselected: &[],
+            lp_bounds_scope: CutScope::Global,
+            cur_inc_min_obj: None,
+            toggles: &SolverToggles::default(),
+            debug_sol: None,
+            max_add: 6,
+        };
+        let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
+        let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();
+        verify_cuts_against_all_feasible(name, &tree_cuts, &[vec![0.0, 0.0, z_opt]]);
+
+        let z_is_int = z_ty == VarType::Integer;
+        let mut root_cuts = Vec::new();
+        separate_gmi_cuts(
+            &CutContext {
+                lp: &lp,
+                primal: &sol.primal,
+                is_int: &[true, true, z_is_int],
+                is_bin: &[false, false, false],
+                row_is_int_slack: &[false],
+                vubs: &[None, None, None],
+                orig_num_rows: 1,
+                max_cut_nnz: 10,
+            },
+            &sol.basis,
+            &mut root_cuts,
+        );
+        let root_gcs: Vec<GlobalCut> = root_cuts.into_iter().map(GlobalCut::global).collect();
+        verify_cuts_against_all_feasible(name, &root_gcs, &[vec![0.0, 0.0, z_opt]]);
+    }
+
+    #[test]
+    fn gmi_tiny_nonbasic_large_range_tree_and_root_soundness() {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{Basis, VarStatus};
+
+        let cases = [
+            ("int_pos_bdd", VarType::Integer, 0.0, 1e12, 5e-9, 1e12),
+            (
+                "int_pos_unbdd",
+                VarType::Integer,
+                0.0,
+                f64::INFINITY,
+                5e-9,
+                1e12,
+            ),
+            ("int_neg_bdd", VarType::Integer, -1e12, 0.0, -5e-9, -1e12),
+            ("cont_pos_bdd", VarType::Continuous, 0.0, 1e12, 5e-9, 1e12),
+            (
+                "cont_pos_unbdd",
+                VarType::Continuous,
+                0.0,
+                f64::INFINITY,
+                5e-9,
+                1e12,
+            ),
+        ];
+        for (name, z_ty, z_lb, z_ub, z_coeff, z_opt) in cases {
+            assert_tiny_nonbasic_gmi_case(name, z_ty, z_lb, z_ub, z_coeff, z_opt);
+        }
+
+        let free_prob = make_mip_from_rows(
+            "free_var_tiny",
+            &[
+                (VarType::Integer, 0.0, 2.0, -1.0),
+                (VarType::Integer, 0.0, 2.0, 1.0),
+                (VarType::Continuous, f64::NEG_INFINITY, f64::INFINITY, 0.0),
+            ],
+            &[(
+                RowSense::Eq,
+                5000.0,
+                5000.0,
+                vec![(0, 10_000.0), (1, 5000.0), (2, 5e-7)],
+            )],
+        );
+        let free_lp = LpProblem::from_mip(&free_prob, None, None);
+        let free_basis = Basis {
+            basic_vars: vec![0],
+            var_status: vec![
+                VarStatus::basic(0),
+                VarStatus::AT_LOWER,
+                VarStatus::ZERO,
+                VarStatus::FIXED,
+            ],
+            dse_weights: None,
+        };
+        let free_primal = [0.5, 0.0, 0.0];
+        let free_ctx = CutContext {
+            lp: &free_lp,
+            primal: &free_primal,
+            is_int: &[true, true, false],
+            is_bin: &[false, false, false],
+            row_is_int_slack: &[false],
+            vubs: &[None, None, None],
+            orig_num_rows: 1,
+            max_cut_nnz: 10,
+        };
+        let mut root_free = Vec::new();
+        separate_gmi_cuts(&free_ctx, &free_basis, &mut root_free);
+        assert!(root_free.is_empty());
+        let mut cert_free = Vec::new();
+        separate_gmi_cuts_global_certified(
+            &free_ctx,
+            &free_basis,
+            &GlobalGmiGuard {
+                global_lb: &free_lp.col_lb,
+                global_ub: &free_lp.col_ub,
+                node_lb: &free_lp.col_lb,
+                node_ub: &free_lp.col_ub,
+                row_scopes: &[CutScope::Global],
+                base_scope: CutScope::Global,
+                cur_inc_min_obj: None,
+                max_frac_rows: 10,
+            },
+            &mut cert_free,
+        );
+        assert!(cert_free.is_empty());
     }
 }

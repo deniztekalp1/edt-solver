@@ -74,6 +74,7 @@ fn install_tree_cuts_batched(
         fresh_kept.push(gc);
     }
     if batch.is_empty() {
+        st.cut_cache.pool.clear_selected_pins();
         insert_unselected_into_pool(st, fresh_unselected, pool_enabled);
         return (0, 0);
     }
@@ -82,16 +83,19 @@ fn install_tree_cuts_batched(
     let first_new_row = new_lp.num_rows;
     let added = new_lp.add_rows_batch(&batch);
     if added == 0 {
+        st.cut_cache.pool.clear_selected_pins();
         insert_unselected_into_pool(st, fresh_unselected, pool_enabled);
         return (0, 0);
     }
 
     let pool_added = added.min(pool_meta.len());
     for (k, &(id, fam)) in pool_meta.iter().take(pool_added).enumerate() {
-        st.cut_cache.pool.mark_in_lp(id, first_new_row + k, true);
-        st.metrics.telemetry.record_cut_applied(fam);
-        new_active_cuts.push(id);
+        if st.cut_cache.pool.mark_in_lp(id, first_new_row + k, true) {
+            st.metrics.telemetry.record_cut_applied(fam);
+            new_active_cuts.push(id);
+        }
     }
+    st.cut_cache.pool.clear_selected_pins();
     let purged_count = retired.len();
     for id in retired {
         st.cut_cache.pool.retire_from_lp(id, pool_enabled);
