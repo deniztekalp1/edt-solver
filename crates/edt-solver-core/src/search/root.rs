@@ -1,7 +1,7 @@
 //! Root-node solve pipeline: pre-LP Feasibility Jump, root LP, cuts, and handoff to B&B.
 
 use crate::budget::{Budget, Timer};
-use crate::cuts::ShadowCutPool;
+use crate::cuts::{RootCutCache, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
@@ -48,6 +48,7 @@ pub(super) struct RootReady {
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
     pub(super) shadow: Option<ShadowCutPool>,
+    pub(super) cut_cache: RootCutCache,
 }
 
 impl RootReady {
@@ -71,6 +72,7 @@ impl RootReady {
             debug_sol: st.debug_sol,
             root_rc_fixed_any: st.root_rc_fixed_any,
             shadow: st.shadow,
+            cut_cache: st.cut_cache,
         }
     }
 }
@@ -101,6 +103,8 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
     pub(super) shadow: Option<ShadowCutPool>,
+    pub(super) model_generation: u64,
+    pub(super) cut_cache: RootCutCache,
 }
 
 pub(super) struct RootIterData {
@@ -157,6 +161,8 @@ pub(super) fn solve_root_with_restarts(
         debug_sol: env.debug_sol.cloned(),
         root_rc_fixed_any: false,
         shadow: env.config.shadow_cut_pool.then(ShadowCutPool::new),
+        model_generation: 0,
+        cut_cache: RootCutCache::default(),
     };
 
     let finish_root = |shadow: Option<ShadowCutPool>, mut out: Box<SearchOutput>| {
@@ -485,6 +491,10 @@ fn apply_root_cuts_phase(
         is_secondary_pass: restart_idx > 0,
         shadow: st.shadow.as_mut(),
         final_lp: &mut final_lp,
+        cut_cache: &mut st.cut_cache,
+        model_generation: st.model_generation,
+        cur_inc_min_obj: st.inc.min_obj,
+        use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
     });
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
@@ -504,28 +514,7 @@ fn apply_root_cuts_phase(
             .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true));
         (solver, reused.solution)
     } else {
-        let lp_mark = ProfileMark::start();
-        let mut solver = DualSimplexSolver::new(&iter.lp, true);
-        let cfg = LpConfig {
-            max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
-            time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
-            seed: env.config.seed,
-            ..LpConfig::default()
-        };
-        let sol = solver.solve_with_bounds(
-            &iter.lp.col_lb,
-            &iter.lp.col_ub,
-            Some(&iter.root_sol.basis),
-            &cfg,
-        );
-        st.metrics.profiler.record_lp_split(
-            ProfileComponent::CutLpResolve,
-            lp_mark,
-            &sol.telemetry,
-        );
-        st.metrics.lp_iters += sol.iters;
-        st.metrics.telemetry.lp.merge(&solver.take_telemetry());
-        (solver, sol)
+        fallback_post_cut_lp_solve(env, st, iter)
     };
 
     match after_cuts.status {
@@ -562,6 +551,33 @@ fn apply_root_cuts_phase(
     iter.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
+}
+
+fn fallback_post_cut_lp_solve(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+) -> (DualSimplexSolver, LpSolution) {
+    let lp_mark = ProfileMark::start();
+    let mut solver = DualSimplexSolver::new(&iter.lp, true);
+    let cfg = LpConfig {
+        max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
+        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
+        seed: env.config.seed,
+        ..LpConfig::default()
+    };
+    let sol = solver.solve_with_bounds(
+        &iter.lp.col_lb,
+        &iter.lp.col_ub,
+        Some(&iter.root_sol.basis),
+        &cfg,
+    );
+    st.metrics
+        .profiler
+        .record_lp_split(ProfileComponent::CutLpResolve, lp_mark, &sol.telemetry);
+    st.metrics.lp_iters += sol.iters;
+    st.metrics.telemetry.lp.merge(&solver.take_telemetry());
+    (solver, sol)
 }
 
 #[cfg(test)]

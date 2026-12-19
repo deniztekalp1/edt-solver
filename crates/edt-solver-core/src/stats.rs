@@ -305,6 +305,33 @@ pub struct ShadowCutReport {
     pub isolated_mean_probe_iters: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutPoolTelemetry {
+    #[serde(default)]
+    pub pool_inserted: u64,
+    #[serde(default)]
+    pub pool_reentered: u64,
+    #[serde(default)]
+    pub pool_evicted: u64,
+    #[serde(default)]
+    pub pool_peak_nnz: usize,
+    #[serde(default)]
+    pub lp_retired_to_pool: u64,
+}
+
+impl CutPoolTelemetry {
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            pool_inserted: 0,
+            pool_reentered: 0,
+            pool_evicted: 0,
+            pool_peak_nnz: 0,
+            lp_retired_to_pool: 0,
+        }
+    }
+}
+
 /// Fine-grained subsystem telemetry for evidence-based ablation and profiling.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubsystemTelemetry {
@@ -322,6 +349,8 @@ pub struct SubsystemTelemetry {
     pub presolve_passes: BTreeMap<String, PresolvePassStats>,
     #[serde(default)]
     pub cuts_by_family: BTreeMap<String, CutFamilyStats>,
+    #[serde(default)]
+    pub cut_pool: CutPoolTelemetry,
     #[serde(default)]
     pub heuristics: BTreeMap<String, HeuristicStats>,
     #[serde(default)]

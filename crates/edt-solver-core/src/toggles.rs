@@ -31,6 +31,8 @@ pub enum Component {
     ZeroHalf,
     McfCuts,
     Gmi,
+    // Cut management
+    CutPool,
     // Search & reformulation
     Symmetry,
     Restarts,
@@ -73,6 +75,7 @@ impl Component {
             Self::ZeroHalf => "zero_half",
             Self::McfCuts => "mcf_cuts",
             Self::Gmi => "gmi",
+            Self::CutPool => "cut_pool",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
@@ -113,6 +116,7 @@ impl Component {
             "zero_half" => Some(Self::ZeroHalf),
             "mcf_cuts" => Some(Self::McfCuts),
             "gmi" => Some(Self::Gmi),
+            "cut_pool" => Some(Self::CutPool),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
@@ -152,6 +156,7 @@ impl Component {
         Self::ZeroHalf,
         Self::McfCuts,
         Self::Gmi,
+        Self::CutPool,
         Self::Symmetry,
         Self::Restarts,
         Self::Lattice,
@@ -259,7 +264,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 33);
+        assert_eq!(Component::ALL.len(), 34);
     }
 
     #[test]

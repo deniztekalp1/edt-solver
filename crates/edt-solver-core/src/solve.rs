@@ -223,6 +223,40 @@ fn finish_gpu_early_optimal(
     ctx.finish(outcome, metrics, trace)
 }
 
+fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> usize {
+    let mut call_cfg = cut_cfg.clone();
+    if args.is_secondary_pass {
+        call_cfg.time_budget_s *= call_cfg.restart_budget_frac;
+    }
+    let env = CutEnv {
+        reduced: args.reduced,
+        map: args.map,
+        debug_sol: args.debug_sol,
+        cut_cfg: &call_cfg,
+    };
+    let mut pctx = CutLoopProfileCtx {
+        lp_iters: args.lp_iters,
+        telemetry: args.telemetry,
+        profiler: args.profiler,
+        best_root_cut_obj: args.best_root_cut_obj,
+        trace: Some(&mut *args.trace),
+        primal_orig: args.primal_orig,
+        shadow: args.shadow.as_deref_mut(),
+        final_lp: Some(args.final_lp),
+        model_generation: args.model_generation,
+        cur_inc_min_obj: args.cur_inc_min_obj,
+        use_cutoff_scope: args.use_cutoff_scope,
+    };
+    run_root_cut_loop_profiled(
+        &env,
+        args.lp,
+        args.basis,
+        args.cut_cache,
+        args.primal,
+        &mut pctx,
+    )
+}
+
 fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput {
     let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let gpu_pre = ctx.config.enable_gpu.then(|| {
@@ -246,29 +280,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
     }
 
     let (search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
-    let mut hook = |args: &mut CutHookArgs<'_, '_>| {
-        let mut call_cfg = cut_cfg.clone();
-        if args.is_secondary_pass {
-            call_cfg.time_budget_s *= call_cfg.restart_budget_frac;
-        }
-        let env = CutEnv {
-            reduced: args.reduced,
-            map: args.map,
-            debug_sol: args.debug_sol,
-            cut_cfg: &call_cfg,
-        };
-        let mut pctx = CutLoopProfileCtx {
-            lp_iters: args.lp_iters,
-            telemetry: args.telemetry,
-            profiler: args.profiler,
-            best_root_cut_obj: args.best_root_cut_obj,
-            trace: Some(&mut *args.trace),
-            primal_orig: args.primal_orig,
-            shadow: args.shadow.as_deref_mut(),
-            final_lp: Some(args.final_lp),
-        };
-        run_root_cut_loop_profiled(&env, args.lp, args.basis, args.primal, &mut pctx)
-    };
+    let mut hook = |args: &mut CutHookArgs<'_, '_>| invoke_root_cut_hook(&cut_cfg, args);
 
     let enable_lattice = ctx.config.toggles.is_enabled(Component::Lattice);
     let scaled = enable_lattice

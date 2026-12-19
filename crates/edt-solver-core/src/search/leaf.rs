@@ -522,6 +522,8 @@ mod tests {
             debug_sol: None,
             root_rc_fixed_any: false,
             shadow: None,
+            model_generation: 0,
+            cut_cache: crate::cuts::RootCutCache::default(),
         };
 
         let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));
