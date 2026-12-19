@@ -1,7 +1,7 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
 use crate::budget::Budget;
-use crate::cuts::ShadowCutPool;
+use crate::cuts::{RootCutCache, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
 use crate::paranoia::DebugSolution;
@@ -90,6 +90,10 @@ pub struct CutHookArgs<'a, 'b> {
     pub is_secondary_pass: bool,
     pub shadow: Option<&'a mut ShadowCutPool>,
     pub final_lp: &'a mut Option<ReusableLp>,
+    pub cut_cache: &'a mut RootCutCache,
+    pub model_generation: u64,
+    pub cur_inc_min_obj: Option<f64>,
+    pub use_cutoff_scope: bool,
 }
 
 impl std::fmt::Debug for CutHookArgs<'_, '_> {

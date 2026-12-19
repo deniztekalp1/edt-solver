@@ -243,6 +243,10 @@ fn run_rc_recut(
         is_secondary_pass: true,
         shadow: st.shadow.as_mut(),
         final_lp: &mut final_lp,
+        cut_cache: &mut st.cut_cache,
+        model_generation: st.model_generation,
+        cur_inc_min_obj: st.inc.min_obj,
+        use_cutoff_scope: true,
     });
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;
@@ -466,6 +470,8 @@ pub(super) fn try_root_restart(
                 st.map = new_map;
                 st.reduced = re_pre.reduced;
                 st.init_conflicts = re_pre.binary_conflicts;
+                st.model_generation = st.model_generation.wrapping_add(1);
+                st.cut_cache.ensure_generation(st.model_generation, 0);
                 if let Some(shadow) = st.shadow.as_mut() {
                     shadow.reset_for_new_model();
                 }

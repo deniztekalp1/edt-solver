@@ -51,7 +51,7 @@ mod worker;
 pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
 
 use crate::budget::Budget;
-use crate::cuts::ShadowCutPool;
+use crate::cuts::{RootCutCache, ShadowCutPool};
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
@@ -159,6 +159,7 @@ struct TreeState<'a, 'b> {
     replay_base_lb: Vec<f64>,
     replay_base_ub: Vec<f64>,
     shadow: Option<ShadowCutPool>,
+    cut_cache: RootCutCache,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
@@ -249,6 +250,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             replay_base_lb,
             replay_base_ub,
             shadow: ready.shadow,
+            cut_cache: ready.cut_cache,
         };
         (state, root_primal, root_basis, root_obj)
     }
@@ -262,6 +264,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             .telemetry
             .lp
             .merge(&self.lp_solver.take_telemetry());
+        self.metrics.telemetry.cut_pool = self.cut_cache.pool.stats();
         self.lp.col_lb = std::mem::take(&mut self.root_lb);
         self.lp.col_ub = std::mem::take(&mut self.root_ub);
         if let Some(shadow) = self.shadow.take() {

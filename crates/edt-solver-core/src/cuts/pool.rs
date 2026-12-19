@@ -322,8 +322,6 @@ fn is_orthogonal(cand: &Cut, selected: &[Cut], cos_work: &mut [f64]) -> bool {
     !parallel
 }
 
-/// Selects up to `limit` mutually orthogonal cuts in `O(selected * cut_nnz)`, reserving fair
-/// per-family quotas across active cut families before filling remaining slots by global score.
 #[cfg(test)]
 pub(super) fn select_fair_orthogonal_cuts(
     pool: &[Cut],
@@ -331,15 +329,16 @@ pub(super) fn select_fair_orthogonal_cuts(
     limit: usize,
     cos_work: &mut [f64],
 ) -> Vec<Cut> {
-    select_fair_orthogonal_cuts_with_mask(pool, scores, limit, cos_work).0
+    let (indices, _) = select_fair_orthogonal_indices(pool, scores, limit, cos_work);
+    indices.into_iter().map(|i| pool[i].clone()).collect()
 }
 
-pub(super) fn select_fair_orthogonal_cuts_with_mask(
+pub(super) fn select_fair_orthogonal_indices(
     pool: &[Cut],
     scores: &[f64],
     limit: usize,
     cos_work: &mut [f64],
-) -> (Vec<Cut>, Vec<bool>) {
+) -> (Vec<usize>, Vec<bool>) {
     if limit == 0 || pool.is_empty() {
         return (Vec::new(), vec![false; pool.len()]);
     }
@@ -367,20 +366,20 @@ pub(super) fn select_fair_orthogonal_cuts_with_mask(
     }
     fam_buckets.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut selected: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
+    let mut selected_idx: Vec<usize> = Vec::with_capacity(limit.min(pool.len()));
+    let mut selected_cuts: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
     let mut used = vec![false; pool.len()];
 
-    // Phase 1: Round-robin per-family quota reservation across active families (~75% of budget).
     if fam_buckets.len() > 1 {
         let quota = ((limit * 3) / (4 * fam_buckets.len())).clamp(1, 20);
         let mut cursors = vec![0usize; fam_buckets.len()];
         for _ in 0..quota {
-            if selected.len() >= limit {
+            if selected_idx.len() >= limit {
                 break;
             }
             let mut any_picked = false;
             for (f_idx, (_, _, bucket)) in fam_buckets.iter().enumerate() {
-                if selected.len() >= limit {
+                if selected_idx.len() >= limit {
                     break;
                 }
                 while cursors[f_idx] < bucket.len() {
@@ -389,9 +388,10 @@ pub(super) fn select_fair_orthogonal_cuts_with_mask(
                     if used[cand_idx] {
                         continue;
                     }
-                    if is_orthogonal(&pool[cand_idx], &selected, cos_work) {
+                    if is_orthogonal(&pool[cand_idx], &selected_cuts, cos_work) {
                         used[cand_idx] = true;
-                        selected.push(pool[cand_idx].clone());
+                        selected_idx.push(cand_idx);
+                        selected_cuts.push(pool[cand_idx].clone());
                         any_picked = true;
                         break;
                     }
@@ -403,20 +403,20 @@ pub(super) fn select_fair_orthogonal_cuts_with_mask(
         }
     }
 
-    // Phase 2: Fill remaining budget globally by descending score.
     for &cand_idx in &order {
-        if selected.len() >= limit {
+        if selected_idx.len() >= limit {
             break;
         }
         if used[cand_idx] {
             continue;
         }
-        if is_orthogonal(&pool[cand_idx], &selected, cos_work) {
+        if is_orthogonal(&pool[cand_idx], &selected_cuts, cos_work) {
             used[cand_idx] = true;
-            selected.push(pool[cand_idx].clone());
+            selected_idx.push(cand_idx);
+            selected_cuts.push(pool[cand_idx].clone());
         }
     }
-    (selected, used)
+    (selected_idx, used)
 }
 
 /// Detects rows whose slack `s_i = sum_j a_ij x_j` is guaranteed to be integer-valued.
