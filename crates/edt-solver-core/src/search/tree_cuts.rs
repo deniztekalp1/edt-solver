@@ -1,7 +1,7 @@
 //! Immutable LP epoch snapshots and lazy `O(n + m)` basis migration for B&B tree search.
 
 use crate::budget::Timer;
-use crate::cuts::tree_sep::TreePoolSepState;
+use crate::cuts::tree_sep::{TreeFreshSepState, TreePoolSepState};
 use crate::cuts::{CutId, CutPolicy, CutScope, RootCutCache};
 use crate::lp::{
     Basis, DualSimplexSolver, LpProblem, NodeBasis, ScaledLpModel, remap_basis_to_epoch,
@@ -21,6 +21,7 @@ pub(super) struct TreeCutManageState {
     pub(super) window_remap_ok_base: u64,
     pub(super) window_remap_fb_base: u64,
     pub(super) sep: TreePoolSepState,
+    pub(super) fresh: TreeFreshSepState,
 }
 
 impl TreeCutManageState {
@@ -33,6 +34,7 @@ impl TreeCutManageState {
             window_remap_ok_base: 0,
             window_remap_fb_base: 0,
             sep: TreePoolSepState::new(num_cols, tree_start_work),
+            fresh: TreeFreshSepState::new(tree_start_work),
         }
     }
 }
@@ -133,6 +135,7 @@ pub(super) fn build_initial_lp_epoch(
     lp: LpProblem,
     model: Arc<ScaledLpModel>,
     cut_cache: &mut RootCutCache,
+    lp_bounds_scope: CutScope,
     pool_enabled: bool,
 ) -> Arc<LpEpochData> {
     let orig_num_rows = lp
@@ -156,7 +159,7 @@ pub(super) fn build_initial_lp_epoch(
         if let Some(id) =
             cut_cache
                 .pool
-                .insert_lp_row(&lp, r, "root_prior", CutScope::Global, pool_enabled)
+                .insert_lp_row(&lp, r, "root_prior", lp_bounds_scope, pool_enabled)
         {
             cut_cache.active.push(id);
         }
@@ -382,6 +385,120 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
     aged_count
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SepCaptureMode {
+    Off,
+    PrimalOnly,
+    PrimalAndGmi { max_depth: u32 },
+}
+
+pub(super) struct ParallelGmiCtx {
+    pub(super) node_lb: Vec<f64>,
+    pub(super) node_ub: Vec<f64>,
+    pub(super) basis: Basis,
+}
+
+pub(super) struct ParallelSepCandidate {
+    pub(super) depth: u32,
+    pub(super) min_obj: f64,
+    pub(super) primal: Vec<f64>,
+    pub(super) gmi_ctx: Option<Box<ParallelGmiCtx>>,
+}
+
+pub(super) fn maybe_capture_sep_candidate(
+    snap: &crate::search::parallel_pool::RoundSnapshot,
+    depth: u32,
+    opt: &crate::search::worker::OptimalNodeResult,
+    node_bounds: (&[f64], &[f64]),
+    best: &mut Option<ParallelSepCandidate>,
+) {
+    if snap.sep_capture != SepCaptureMode::Off
+        && !opt.rc_infeasible
+        && !opt.leaf_unresolved
+        && opt.int_orig_sol.is_none()
+        && !opt.primal.is_empty()
+        && !snap
+            .inc_min_snap
+            .is_some_and(|bm| crate::search::types::gap_closed(bm, opt.node_safe_min_dual))
+        && best.as_ref().is_none_or(|prev| {
+            opt.node_safe_min_dual
+                .total_cmp(&prev.min_obj)
+                .then_with(|| depth.cmp(&prev.depth))
+                == std::cmp::Ordering::Less
+        })
+    {
+        let gmi_ctx = match snap.sep_capture {
+            SepCaptureMode::PrimalAndGmi { max_depth } if depth <= max_depth => {
+                Some(Box::new(ParallelGmiCtx {
+                    node_lb: node_bounds.0.to_vec(),
+                    node_ub: node_bounds.1.to_vec(),
+                    basis: opt.basis.clone(),
+                }))
+            }
+            _ => None,
+        };
+        *best = Some(ParallelSepCandidate {
+            depth,
+            min_obj: opt.node_safe_min_dual,
+            primal: opt.primal.clone(),
+            gmi_ctx,
+        });
+    }
+}
+
+pub(super) fn compact_due_aged_cuts(
+    env: &TreeEnv<'_>,
+    st: &TreeState<'_, '_>,
+    extra_cap: usize,
+) -> (LpProblem, Vec<CutId>, Vec<CutId>) {
+    let policy = st.cut_cache.pool.policy();
+    let orig_num_rows = st.lp_epoch.orig_num_rows;
+    let m = st.lp_epoch.lp.num_rows;
+    let active_len = st.lp_epoch.active_cuts.len();
+    let purge_enabled = env.config.toggles.is_enabled(Component::TreeLpPurge);
+    let aged_count = if purge_enabled {
+        st.lp_epoch
+            .active_cuts
+            .iter()
+            .enumerate()
+            .filter(|&(idx, &id)| {
+                orig_num_rows + idx < m
+                    && st
+                        .cut_cache
+                        .pool
+                        .should_retire_row(id, policy.tree_lp_age_limit, true)
+            })
+            .count()
+    } else {
+        0
+    };
+
+    let mut new_lp = st.lp_epoch.lp.clone();
+    let mut new_active_cuts = Vec::with_capacity(active_len + extra_cap);
+    if !purge_enabled || aged_count < (policy.tree_purge_min_aged / 2).max(8) {
+        new_active_cuts.extend_from_slice(&st.lp_epoch.active_cuts);
+        return (new_lp, new_active_cuts, Vec::new());
+    }
+    let mut keep_row = vec![true; m];
+    let mut retired = Vec::with_capacity(aged_count);
+    for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
+        let r = orig_num_rows + idx;
+        if r < m
+            && st
+                .cut_cache
+                .pool
+                .should_retire_row(id, policy.tree_lp_age_limit, true)
+        {
+            keep_row[r] = false;
+            retired.push(id);
+        } else {
+            new_active_cuts.push(id);
+        }
+    }
+    new_lp.retain_rows(&keep_row);
+    (new_lp, new_active_cuts, retired)
+}
+
 fn collect_historical_cut_slice_bytes(st: &TreeState<'_, '_>, cur_cuts: &Arc<[CutId]>) -> usize {
     let mut seen_ptrs: Vec<usize> = Vec::new();
     let mut total = 0usize;
@@ -505,6 +622,8 @@ mod tests {
             fixed_values: Vec::new(),
             postsolve_ops: Vec::new(),
         };
+        let mut toggles = SolverToggles::default();
+        toggles.disable(Component::TreeFreshCuts);
         let cfg = SearchConfig {
             time_limit_s: 10.0,
             seed: 42,
@@ -514,7 +633,7 @@ mod tests {
             enable_heuristics: false,
             max_nodes: None,
             allow_submip: false,
-            toggles: SolverToggles::default(),
+            toggles,
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
         };

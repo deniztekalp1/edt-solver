@@ -6,8 +6,8 @@ use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
 use crate::search::node_lp::build_node_lp_config;
 use crate::search::parallel_pool::{
-    MAX_PLUNGE_NODES, OptimalStepOutcome, RoundParams, SlotInput, SlotStep, SlotStepKind,
-    StepNodeMeta, VirtualSlotOutcome, dispatch_tree_round, log_parallel_progress,
+    MAX_PLUNGE_NODES, OptimalStepOutcome, ParallelSepCandidate, RoundParams, SlotInput, SlotStep,
+    SlotStepKind, StepNodeMeta, VirtualSlotOutcome, dispatch_tree_round, log_parallel_progress,
 };
 use crate::search::restart::{
     NodeSelectionMode, max_plunge_depth_for_mode, select_node_mode, within_best_bound_frontier,
@@ -15,7 +15,7 @@ use crate::search::restart::{
 use crate::search::submip::{SubMipReq, try_rins_submip};
 use crate::search::telemetry::run_timed_heuristic;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
-use crate::search::tree_sep::maybe_reactivate_tree_pool_cuts_parallel;
+use crate::search::tree_sep::maybe_separate_tree_cuts_parallel;
 use crate::search::types::{SearchNode, gap_closed};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
@@ -219,7 +219,7 @@ pub(super) fn run_parallel_batch_step(
         return LoopControl::Break;
     }
     let epoch_before = st.lp_epoch.id;
-    let _ = maybe_reactivate_tree_pool_cuts_parallel(env, st, &sep_candidates);
+    let _ = maybe_separate_tree_cuts_parallel(env, st, &sep_candidates);
     if st.lp_epoch.id == epoch_before {
         let _ = maybe_purge_tree_lp_cuts(env, st);
     }
@@ -475,7 +475,7 @@ fn merge_virtual_slot_outcomes(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     outcomes: Vec<Option<VirtualSlotOutcome>>,
-) -> (bool, Vec<(u32, f64, Vec<f64>)>) {
+) -> (bool, Vec<ParallelSepCandidate>) {
     let mut global_infeas_triggered = false;
     let mut sep_candidates = Vec::new();
     for mut outcome in outcomes.into_iter().flatten() {
@@ -825,7 +825,7 @@ mod tests {
             capture_replay: false,
             track_cut_activity: false,
             degenerate_slack_tol: 1e-6,
-            collect_sep_primal: false,
+            sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
         };
         let (outcomes, worker_failed) = pool.execute_round_with_injected_panic(snap, inputs, 0);
         drop(pool);
@@ -886,7 +886,7 @@ mod tests {
                 capture_replay: false,
                 track_cut_activity: false,
                 degenerate_slack_tol: 1e-6,
-                collect_sep_primal: false,
+                sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
             };
             let (outcomes, failed) = pool.execute_round(snap, Vec::new());
             assert!(!failed);

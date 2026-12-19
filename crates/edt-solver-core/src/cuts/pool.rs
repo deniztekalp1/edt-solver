@@ -58,7 +58,7 @@ impl RootCutPrecomp {
         } else {
             ImpliedBoundTable::default()
         };
-        let vubs = detect_vubs(reduced, lp);
+        let vubs = detect_vubs_in_prefix(reduced, lp, orig_num_rows);
         let mcf_graph = if toggles.is_enabled(Component::McfCuts) {
             McfGraph::build(lp, &is_int, &vubs, orig_num_rows)
         } else {
@@ -69,7 +69,7 @@ impl RootCutPrecomp {
             orig_num_rows,
             max_cut_nnz: lp.num_cols.max(60),
             obj_norm,
-            row_is_int_slack: detect_integer_slack_rows(lp, &is_int),
+            row_is_int_slack: detect_integer_slack_rows_in_prefix(lp, &is_int, orig_num_rows),
             vubs,
             clique_graph,
             implied_bounds,
@@ -196,6 +196,26 @@ pub(super) fn finalize_and_filter_cut(
     raw_rhs: f64,
     max_cut_nnz: usize,
 ) -> Option<Cut> {
+    finalize_and_filter_cut_with_bounds(
+        &lp.col_lb,
+        &lp.col_ub,
+        primal,
+        indices,
+        dense_vals,
+        raw_rhs,
+        max_cut_nnz,
+    )
+}
+
+pub(super) fn finalize_and_filter_cut_with_bounds(
+    col_lb: &[f64],
+    col_ub: &[f64],
+    primal: &[f64],
+    indices: &[usize],
+    dense_vals: &[f64],
+    raw_rhs: f64,
+    max_cut_nnz: usize,
+) -> Option<Cut> {
     if !raw_rhs.is_finite() {
         return None;
     }
@@ -212,16 +232,16 @@ pub(super) fn finalize_and_filter_cut(
         }
         if v.abs() <= DROP_COEFF_TOL {
             if v > 0.0 {
-                if lp.col_lb[c].is_finite() {
-                    rhs -= v * lp.col_lb[c];
+                if col_lb[c].is_finite() {
+                    rhs -= v * col_lb[c];
                 } else {
                     cols.push(c);
                     vals.push(v);
                     max_abs = max_abs.max(v.abs());
                 }
             } else if v < 0.0 {
-                if lp.col_ub[c].is_finite() {
-                    rhs -= v * lp.col_ub[c];
+                if col_ub[c].is_finite() {
+                    rhs -= v * col_ub[c];
                 } else {
                     cols.push(c);
                     vals.push(v);
@@ -279,7 +299,7 @@ pub(super) fn finalize_and_filter_cut(
     })
 }
 
-fn is_orthogonal(cand: &Cut, selected: &[Cut], cos_work: &mut [f64]) -> bool {
+pub(super) fn is_orthogonal(cand: &Cut, selected: &[Cut], cos_work: &mut [f64]) -> bool {
     for (&c, &v) in cand.cols.iter().zip(cand.vals.iter()) {
         cos_work[c] = v;
     }
@@ -399,8 +419,18 @@ pub(super) fn select_fair_orthogonal_indices(
 }
 
 /// Detects rows whose slack `s_i = sum_j a_ij x_j` is guaranteed to be integer-valued.
+#[cfg(test)]
 pub(super) fn detect_integer_slack_rows(lp: &LpProblem, is_int: &[bool]) -> Vec<bool> {
-    let mut res = vec![false; lp.num_rows];
+    detect_integer_slack_rows_in_prefix(lp, is_int, lp.num_rows)
+}
+
+pub(super) fn detect_integer_slack_rows_in_prefix(
+    lp: &LpProblem,
+    is_int: &[bool],
+    orig_num_rows: usize,
+) -> Vec<bool> {
+    let limit = orig_num_rows.min(lp.num_rows);
+    let mut res = vec![false; limit];
     for (r, flag) in res.iter_mut().enumerate() {
         let mut all_int = true;
         let mut err_bound = 0.0_f64;
@@ -437,10 +467,19 @@ pub(super) fn detect_integer_slack_rows(lp: &LpProblem, is_int: &[bool]) -> Vec<
 
 /// Detects simple Variable Upper Bounds `y <= coeff * z + const_ub` (`coeff > 0`, `z` binary)
 /// from 2-variable `<=` or `>=` rows in `lp`.
+#[cfg(test)]
 pub(super) fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<VubInfo>> {
+    detect_vubs_in_prefix(reduced, lp, lp.num_rows)
+}
+
+pub(super) fn detect_vubs_in_prefix(
+    reduced: &MipProblem,
+    lp: &LpProblem,
+    orig_num_rows: usize,
+) -> Vec<Option<VubInfo>> {
     let mut vubs: Vec<Option<VubInfo>> = vec![None; lp.num_cols];
 
-    for r in 0..lp.num_rows {
+    for r in 0..orig_num_rows.min(lp.num_rows) {
         let start = lp.row_starts[r];
         let end = lp.row_starts[r + 1];
         if end - start != 2 {

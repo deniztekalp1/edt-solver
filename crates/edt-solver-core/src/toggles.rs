@@ -37,6 +37,7 @@ pub enum Component {
     CutIncumbentCutoff,
     TreeLpPurge,
     TreePoolCuts,
+    TreeFreshCuts,
     // Search & reformulation
     Symmetry,
     Restarts,
@@ -84,6 +85,7 @@ impl Component {
             Self::CutIncumbentCutoff => "cut_incumbent_cutoff",
             Self::TreeLpPurge => "tree_lp_purge",
             Self::TreePoolCuts => "tree_pool_cuts",
+            Self::TreeFreshCuts => "tree_fresh_cuts",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
@@ -129,6 +131,7 @@ impl Component {
             "cut_incumbent_cutoff" => Some(Self::CutIncumbentCutoff),
             "tree_lp_purge" => Some(Self::TreeLpPurge),
             "tree_pool_cuts" => Some(Self::TreePoolCuts),
+            "tree_fresh_cuts" => Some(Self::TreeFreshCuts),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
@@ -173,6 +176,7 @@ impl Component {
         Self::CutIncumbentCutoff,
         Self::TreeLpPurge,
         Self::TreePoolCuts,
+        Self::TreeFreshCuts,
         Self::Symmetry,
         Self::Restarts,
         Self::Lattice,
@@ -235,6 +239,15 @@ impl SolverToggles {
     pub fn disable(&mut self, component: Component) {
         self.disabled.insert(component);
     }
+
+    /// Returns a clone with below-root tree cut separation disabled (for primal-only sub-MIPs).
+    #[must_use]
+    pub fn without_tree_cuts(&self) -> Self {
+        let mut copy = self.clone();
+        copy.disable(Component::TreePoolCuts);
+        copy.disable(Component::TreeFreshCuts);
+        copy
+    }
 }
 
 #[cfg(test)]
@@ -280,7 +293,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 38);
+        assert_eq!(Component::ALL.len(), 39);
     }
 
     #[test]

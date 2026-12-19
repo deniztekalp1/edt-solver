@@ -358,6 +358,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         st.root_min_dual,
     );
     st.tree_cuts.sep.on_restart(st.nodes_processed);
+    st.tree_cuts.fresh.on_restart(st.nodes_processed);
     st.start_replay_epoch(EpochReason::SearchRestart);
     RestartExec::Restarted
 }

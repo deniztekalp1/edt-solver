@@ -373,7 +373,7 @@ pub(super) fn eval_virtual_slot(
     let mut carry_next = None;
     let mut slot_profiler = ComponentProfiler::default();
     let mut slot_epoch_tel = LpEpochTelemetry::default();
-    let mut sep_candidate: Option<(u32, f64, Vec<f64>)> = None;
+    let mut sep_candidate = None;
 
     while let Some(node) = cur_node.take() {
         let Some((node_cfg, throttled_cap)) = snap.make_slot_lp_cfg(slot_used_iters) else {
@@ -429,7 +429,8 @@ pub(super) fn eval_virtual_slot(
         slot_work = slot_work.saturating_add(step_work);
         let bq_mark = ProfileMark::start();
         if let WorkerNodeResult::Optimal(ref opt) = outcome.result {
-            maybe_capture_sep_candidate(snap, outcome.node.depth, opt, &mut sep_candidate);
+            let bounds = (&worker.node_lb[..], &worker.node_ub[..]);
+            maybe_capture_sep_candidate(snap, outcome.node.depth, opt, bounds, &mut sep_candidate);
         }
         let (step, next_dive) = convert_node_outcome(
             outcome,

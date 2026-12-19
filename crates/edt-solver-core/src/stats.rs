@@ -357,6 +357,10 @@ pub struct LpEpochTelemetry {
     #[serde(default)]
     pub tree_cuts_from_pool: u64,
     #[serde(default)]
+    pub tree_fresh_scans: u64,
+    #[serde(default)]
+    pub tree_cuts_fresh: u64,
+    #[serde(default)]
     pub tree_sep_merge_s: f64,
     #[serde(default)]
     pub tree_sep_merge_work: u64,
@@ -364,37 +368,22 @@ pub struct LpEpochTelemetry {
 
 impl LpEpochTelemetry {
     pub fn merge(&mut self, other: &Self) {
-        self.epoch_transitions = self
-            .epoch_transitions
-            .saturating_add(other.epoch_transitions);
-        self.basis_remap_success = self
-            .basis_remap_success
-            .saturating_add(other.basis_remap_success);
-        self.basis_remap_fallback = self
-            .basis_remap_fallback
-            .saturating_add(other.basis_remap_fallback);
-        self.post_remap_lp_iters = self
-            .post_remap_lp_iters
-            .saturating_add(other.post_remap_lp_iters);
-        self.post_remap_refactors = self
-            .post_remap_refactors
-            .saturating_add(other.post_remap_refactors);
+        let add = |dst: &mut u64, src: u64| *dst = dst.saturating_add(src);
+        add(&mut self.epoch_transitions, other.epoch_transitions);
+        add(&mut self.basis_remap_success, other.basis_remap_success);
+        add(&mut self.basis_remap_fallback, other.basis_remap_fallback);
+        add(&mut self.post_remap_lp_iters, other.post_remap_lp_iters);
+        add(&mut self.post_remap_refactors, other.post_remap_refactors);
         self.lp_epoch_rebuild_s += other.lp_epoch_rebuild_s;
-        self.lp_epoch_rebuild_work = self
-            .lp_epoch_rebuild_work
-            .saturating_add(other.lp_epoch_rebuild_work);
+        add(&mut self.lp_epoch_rebuild_work, other.lp_epoch_rebuild_work);
         self.peak_live_epoch_bytes = self.peak_live_epoch_bytes.max(other.peak_live_epoch_bytes);
-        self.tree_lp_cuts_purged = self
-            .tree_lp_cuts_purged
-            .saturating_add(other.tree_lp_cuts_purged);
-        self.tree_pool_scans = self.tree_pool_scans.saturating_add(other.tree_pool_scans);
-        self.tree_cuts_from_pool = self
-            .tree_cuts_from_pool
-            .saturating_add(other.tree_cuts_from_pool);
+        add(&mut self.tree_lp_cuts_purged, other.tree_lp_cuts_purged);
+        add(&mut self.tree_pool_scans, other.tree_pool_scans);
+        add(&mut self.tree_cuts_from_pool, other.tree_cuts_from_pool);
+        add(&mut self.tree_fresh_scans, other.tree_fresh_scans);
+        add(&mut self.tree_cuts_fresh, other.tree_cuts_fresh);
         self.tree_sep_merge_s += other.tree_sep_merge_s;
-        self.tree_sep_merge_work = self
-            .tree_sep_merge_work
-            .saturating_add(other.tree_sep_merge_work);
+        add(&mut self.tree_sep_merge_work, other.tree_sep_merge_work);
     }
 }
 

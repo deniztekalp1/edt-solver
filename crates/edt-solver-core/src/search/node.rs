@@ -19,7 +19,7 @@ use crate::search::restart::{
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
-use crate::search::tree_sep::{TreeSepAction, maybe_reactivate_tree_pool_cuts_serial};
+use crate::search::tree_sep::{TreeSepAction, maybe_separate_tree_cuts_serial};
 use crate::search::tree_state::DomainProp;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
@@ -356,7 +356,7 @@ fn handle_serial_integral_leaf(
     }
 }
 
-fn apply_serial_tree_pool_cuts(
+fn apply_serial_tree_cuts(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     node: &SearchNode,
@@ -364,7 +364,7 @@ fn apply_serial_tree_pool_cuts(
     bounds_pair: (&mut f64, &mut f64),
     dbg_in_node: bool,
 ) -> Option<LoopControl> {
-    match maybe_reactivate_tree_pool_cuts_serial(
+    match maybe_separate_tree_cuts_serial(
         env,
         st,
         node,
@@ -468,7 +468,7 @@ fn process_optimal_serial_node(
         return ctrl;
     }
 
-    if let Some(ctrl) = apply_serial_tree_pool_cuts(
+    if let Some(ctrl) = apply_serial_tree_cuts(
         env,
         st,
         node,

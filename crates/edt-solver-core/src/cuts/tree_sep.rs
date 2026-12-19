@@ -1,13 +1,25 @@
-//! Selective below-root cut pool reactivation with yield-based deterministic gating.
+//! Selective below-root cut pool reactivation and globally certified fresh separation.
 
+use crate::budget::Timer;
 use crate::cuts::apply::compute_cut_score;
-use crate::cuts::pool::select_fair_orthogonal_indices;
-use crate::cuts::{Cut, CutId, CutScope, GlobalCutPool};
-use crate::index::ColIdx;
+use crate::cuts::clique::separate_clique_cuts;
+use crate::cuts::cmir::separate_cmir_cuts;
+use crate::cuts::cover::separate_knapsack_cover_cuts;
+use crate::cuts::flow_cover::separate_flow_cover_cuts;
+use crate::cuts::gmi::{GlobalGmiGuard, separate_gmi_cuts_global_certified};
+use crate::cuts::implied_bound::separate_implied_bound_cuts;
+use crate::cuts::manage::clique_cap_reached;
+use crate::cuts::mcf::separate_mcf_cuts;
+use crate::cuts::pool::{CutContext, is_orthogonal, select_fair_orthogonal_indices};
+use crate::cuts::zero_half::separate_zero_half_cuts;
+use crate::cuts::{Cut, CutId, CutScope, GlobalCut, GlobalCutPool, RootCutCache};
+use crate::index::{ColIdx, NodeId};
 use crate::lp::{Basis, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
+use crate::stats::SubsystemTelemetry;
+use crate::toggles::{Component, SolverToggles};
 
 #[derive(Debug, Clone, Copy)]
 pub struct CutRowObs {
@@ -88,16 +100,15 @@ impl TreePoolSepState {
         self.next_allowed_node = nodes_processed;
     }
 
-    #[inline]
-    #[must_use]
-    pub(crate) const fn next_allowed_node(&self) -> u64 {
-        self.next_allowed_node
-    }
-
     #[must_use]
     fn work_cap(&self, cur_work: u64) -> u64 {
         let tree_work = cur_work.saturating_sub(self.tree_start_work);
         (tree_work / TREE_POOL_WORK_DIVISOR).max(TREE_POOL_WORK_FLOOR)
+    }
+
+    #[must_use]
+    pub(crate) fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
+        nodes_processed >= self.next_allowed_node && self.pool_work_spent < self.work_cap(cur_work)
     }
 
     #[must_use]
@@ -207,20 +218,21 @@ pub(crate) fn select_tree_pool_cuts(
     chosen
 }
 
-fn verify_tree_cut_paranoia(
-    pool: &GlobalCutPool,
-    id: CutId,
+fn verify_scoped_cut_paranoia(
+    orig_problem: &MipProblem,
+    map: &PresolveMap,
+    debug_sol: Option<&DebugSolution>,
+    scope: CutScope,
     cut: &Cut,
-    ctx: &TreePoolSelectCtx<'_>,
+    label: &str,
 ) {
-    let Some(dbg) = ctx.debug_sol else {
+    let Some(dbg) = debug_sol else {
         return;
     };
-    let scope = pool.get(id).map_or(CutScope::Global, |e| e.scope);
     let should_check = match scope {
         CutScope::Global => true,
         CutScope::CutoffDependent { cutoff_min_obj } => {
-            dbg.min_obj(ctx.orig_problem) < cutoff_min_obj - 1e-5
+            dbg.min_obj(orig_problem) < cutoff_min_obj - 1e-5
         }
         CutScope::Local(_) => false,
     };
@@ -230,9 +242,389 @@ fn verify_tree_cut_paranoia(
     let orig_cols: Vec<ColIdx> = cut
         .cols
         .iter()
-        .map(|&c| ColIdx(ctx.map.reduced_to_orig[c] as u32))
+        .map(|&c| ColIdx(map.reduced_to_orig[c] as u32))
         .collect();
-    dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, "tree_pool_reactivate");
+    dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, label);
+}
+
+fn verify_tree_cut_paranoia(
+    pool: &GlobalCutPool,
+    id: CutId,
+    cut: &Cut,
+    ctx: &TreePoolSelectCtx<'_>,
+) {
+    let scope = pool.get(id).map_or(CutScope::Global, |e| e.scope);
+    verify_scoped_cut_paranoia(
+        ctx.orig_problem,
+        ctx.map,
+        ctx.debug_sol,
+        scope,
+        cut,
+        "tree_pool_reactivate",
+    );
+}
+
+const TREE_FRESH_WORK_FLOOR: u64 = 40_000;
+const TREE_FRESH_WORK_DIVISOR: u64 = 25;
+const TREE_FRESH_MAX_BACKOFF_NODES: u64 = 512;
+const TREE_FRESH_GMI_MAX_ROWS: usize = 12;
+const TREE_FRESH_HEAVY_ROW_LIMIT: usize = 2_000;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TreeFreshSepState {
+    tree_start_work: u64,
+    fresh_work_spent: u64,
+    total_scans: u64,
+    productive_scans: u64,
+    consecutive_empty: u32,
+    next_allowed_node: u64,
+}
+
+impl TreeFreshSepState {
+    #[must_use]
+    pub(crate) const fn new(tree_start_work: u64) -> Self {
+        Self {
+            tree_start_work,
+            fresh_work_spent: 0,
+            total_scans: 0,
+            productive_scans: 0,
+            consecutive_empty: 0,
+            next_allowed_node: 0,
+        }
+    }
+
+    pub(crate) fn on_restart(&mut self, nodes_processed: u64) {
+        self.consecutive_empty = 0;
+        self.next_allowed_node = nodes_processed;
+    }
+
+    #[must_use]
+    fn work_cap(&self, cur_work: u64) -> u64 {
+        let tree_work = cur_work.saturating_sub(self.tree_start_work);
+        (tree_work / TREE_FRESH_WORK_DIVISOR).max(TREE_FRESH_WORK_FLOOR)
+    }
+
+    #[must_use]
+    pub(crate) fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
+        nodes_processed >= self.next_allowed_node && self.fresh_work_spent < self.work_cap(cur_work)
+    }
+
+    #[must_use]
+    pub(crate) fn should_separate(
+        &self,
+        depth: u32,
+        max_depth: u32,
+        nodes_processed: u64,
+        cur_work: u64,
+    ) -> bool {
+        if depth == 0 || depth > max_depth || !self.has_round_budget(nodes_processed, cur_work) {
+            return false;
+        }
+        if depth <= 2 || self.total_scans < 4 {
+            return true;
+        }
+        let yield_rate = (self.productive_scans as f64) / (self.total_scans as f64);
+        yield_rate >= 0.25
+    }
+
+    pub(crate) fn record_outcome(
+        &mut self,
+        depth: u32,
+        nodes_processed: u64,
+        work_delta: u64,
+        productive: bool,
+    ) {
+        self.total_scans = self.total_scans.saturating_add(1);
+        self.fresh_work_spent = self.fresh_work_spent.saturating_add(work_delta);
+        if productive {
+            self.productive_scans = self.productive_scans.saturating_add(1);
+            self.consecutive_empty = 0;
+            let cooldown = if depth <= 2 { 32 } else { 64 };
+            self.next_allowed_node = nodes_processed.saturating_add(cooldown);
+        } else {
+            self.consecutive_empty = self.consecutive_empty.saturating_add(1);
+            let shift = self.consecutive_empty.min(4);
+            let skip = (32u64 << shift).min(TREE_FRESH_MAX_BACKOFF_NODES);
+            self.next_allowed_node = nodes_processed.saturating_add(skip);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TreeFreshGmiInput<'a> {
+    pub(crate) basis: &'a Basis,
+    pub(crate) node_lb: &'a [f64],
+    pub(crate) node_ub: &'a [f64],
+}
+
+pub(crate) struct TreeFreshSepCtx<'a> {
+    pub(crate) orig_problem: &'a MipProblem,
+    pub(crate) reduced: &'a MipProblem,
+    pub(crate) map: &'a PresolveMap,
+    pub(crate) lp: &'a LpProblem,
+    pub(crate) orig_num_rows: usize,
+    pub(crate) active_cuts: &'a [CutId],
+    pub(crate) primal: &'a [f64],
+    pub(crate) gmi: Option<TreeFreshGmiInput<'a>>,
+    pub(crate) preselected: &'a [Cut],
+    pub(crate) lp_bounds_scope: CutScope,
+    pub(crate) cur_inc_min_obj: Option<f64>,
+    pub(crate) toggles: &'a SolverToggles,
+    pub(crate) debug_sol: Option<&'a DebugSolution>,
+    pub(crate) max_add: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct TreeFreshSepResult {
+    pub(crate) selected: Vec<GlobalCut>,
+    pub(crate) unselected: Vec<GlobalCut>,
+}
+
+fn collect_structural_family(
+    family: &'static str,
+    scope: CutScope,
+    min_efficacy: f64,
+    telemetry: &mut SubsystemTelemetry,
+    out: &mut Vec<GlobalCut>,
+    run: impl FnOnce(&mut Vec<Cut>),
+) {
+    let t = Timer::start();
+    let mut raw = Vec::new();
+    run(&mut raw);
+    let elapsed_s = t.elapsed_s();
+    let mut kept = 0u64;
+    for mut cut in raw {
+        cut.family = family;
+        if cut.efficacy < min_efficacy {
+            continue;
+        }
+        if let Some(gc) = GlobalCut::try_certify(cut, scope) {
+            out.push(gc);
+            kept += 1;
+        }
+    }
+    if kept > 0 || elapsed_s > 0.0 {
+        telemetry.record_cut_generated(family, kept, elapsed_s);
+    }
+}
+
+fn collect_tree_fresh_gmi(
+    cut_ctx: &CutContext<'_>,
+    ctx: &TreeFreshSepCtx<'_>,
+    row_scopes: &[CutScope],
+    min_eff: f64,
+    telemetry: &mut SubsystemTelemetry,
+    out: &mut Vec<GlobalCut>,
+) {
+    let Some(gmi_in) = ctx.gmi else {
+        return;
+    };
+    let t = Timer::start();
+    let guard = GlobalGmiGuard {
+        global_lb: &ctx.lp.col_lb,
+        global_ub: &ctx.lp.col_ub,
+        node_lb: gmi_in.node_lb,
+        node_ub: gmi_in.node_ub,
+        row_scopes,
+        base_scope: ctx.lp_bounds_scope,
+        cur_inc_min_obj: ctx.cur_inc_min_obj,
+        max_frac_rows: TREE_FRESH_GMI_MAX_ROWS,
+    };
+    let mut gmi_out = Vec::new();
+    separate_gmi_cuts_global_certified(cut_ctx, gmi_in.basis, &guard, &mut gmi_out);
+    let elapsed_s = t.elapsed_s();
+    let mut kept = 0u64;
+    for gc in gmi_out {
+        if gc.cut().efficacy >= min_eff {
+            out.push(gc);
+            kept += 1;
+        }
+    }
+    if kept > 0 || elapsed_s > 0.0 {
+        telemetry.record_cut_generated(Component::Gmi.as_str(), kept, elapsed_s);
+    }
+}
+
+fn collect_tree_fresh_candidates(
+    pre: &crate::cuts::pool::RootCutPrecomp,
+    ctx: &TreeFreshSepCtx<'_>,
+    row_scopes: &[CutScope],
+    min_eff: f64,
+    telemetry: &mut SubsystemTelemetry,
+) -> Vec<GlobalCut> {
+    let cut_ctx = CutContext {
+        lp: ctx.lp,
+        primal: ctx.primal,
+        is_int: &pre.is_int,
+        is_bin: &pre.is_bin,
+        row_is_int_slack: &pre.row_is_int_slack,
+        vubs: &pre.vubs,
+        orig_num_rows: ctx.orig_num_rows,
+        max_cut_nnz: pre.max_cut_nnz,
+    };
+    let mut certified: Vec<GlobalCut> = Vec::new();
+    let active_cuts = ctx.lp.num_rows.saturating_sub(ctx.orig_num_rows);
+    let scope = ctx.lp_bounds_scope;
+    let run_heavy = ctx.orig_num_rows <= TREE_FRESH_HEAVY_ROW_LIMIT;
+    if run_heavy && ctx.toggles.is_enabled(Component::Cmir) {
+        collect_structural_family(
+            Component::Cmir.as_str(),
+            scope,
+            min_eff,
+            telemetry,
+            &mut certified,
+            |buf| separate_cmir_cuts(&cut_ctx, buf),
+        );
+    }
+    if run_heavy && ctx.toggles.is_enabled(Component::FlowCover) {
+        collect_structural_family(
+            Component::FlowCover.as_str(),
+            scope,
+            min_eff,
+            telemetry,
+            &mut certified,
+            |buf| separate_flow_cover_cuts(&cut_ctx, buf),
+        );
+    }
+    if run_heavy && ctx.toggles.is_enabled(Component::KnapsackCover) {
+        collect_structural_family(
+            Component::KnapsackCover.as_str(),
+            scope,
+            min_eff,
+            telemetry,
+            &mut certified,
+            |buf| separate_knapsack_cover_cuts(&cut_ctx, buf),
+        );
+    }
+    if ctx.toggles.is_enabled(Component::CliqueCuts)
+        && !clique_cap_reached(ctx.orig_num_rows, active_cuts)
+    {
+        collect_structural_family("clique", scope, min_eff, telemetry, &mut certified, |buf| {
+            separate_clique_cuts(&cut_ctx, &pre.clique_graph, buf);
+        });
+    }
+    if ctx.toggles.is_enabled(Component::ImpliedBoundCuts) {
+        collect_structural_family(
+            "implied_bound",
+            scope,
+            min_eff,
+            telemetry,
+            &mut certified,
+            |buf| separate_implied_bound_cuts(&cut_ctx, &pre.implied_bounds, buf),
+        );
+    }
+    if run_heavy && ctx.toggles.is_enabled(Component::ZeroHalf) {
+        collect_structural_family(
+            Component::ZeroHalf.as_str(),
+            scope,
+            min_eff,
+            telemetry,
+            &mut certified,
+            |buf| separate_zero_half_cuts(&cut_ctx, buf),
+        );
+    }
+    if ctx.toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty() {
+        collect_structural_family(
+            Component::McfCuts.as_str(),
+            scope,
+            min_eff,
+            telemetry,
+            &mut certified,
+            |buf| separate_mcf_cuts(&cut_ctx, &pre.mcf_graph, buf),
+        );
+    }
+    if ctx.toggles.is_enabled(Component::Gmi) {
+        collect_tree_fresh_gmi(
+            &cut_ctx,
+            ctx,
+            row_scopes,
+            min_eff,
+            telemetry,
+            &mut certified,
+        );
+    }
+    certified
+}
+
+pub(crate) fn separate_tree_fresh_cuts(
+    cache: &mut RootCutCache,
+    ctx: &TreeFreshSepCtx<'_>,
+    telemetry: &mut SubsystemTelemetry,
+) -> TreeFreshSepResult {
+    if ctx.max_add == 0
+        || !ctx.lp_bounds_scope.is_global_repository_eligible()
+        || !ctx.lp_bounds_scope.is_valid_for_cutoff(ctx.cur_inc_min_obj)
+    {
+        return TreeFreshSepResult::default();
+    }
+
+    let min_eff = cache.pool.policy().tree_fresh_min_efficacy;
+    let row_scopes: Vec<CutScope> = (0..ctx.lp.num_rows)
+        .map(|r| {
+            if r < ctx.orig_num_rows {
+                ctx.lp_bounds_scope
+            } else {
+                ctx.active_cuts
+                    .get(r - ctx.orig_num_rows)
+                    .and_then(|&id| cache.pool.get(id))
+                    .map_or(CutScope::Local(NodeId(0)), |e| e.scope)
+            }
+        })
+        .collect();
+
+    let Some(pre) = cache.ensure_precomp(ctx.reduced, ctx.lp, ctx.orig_num_rows, ctx.toggles)
+    else {
+        return TreeFreshSepResult::default();
+    };
+    if pre.cos_work.len() != ctx.lp.num_cols {
+        pre.cos_work.resize(ctx.lp.num_cols, 0.0);
+    }
+    let mut certified = collect_tree_fresh_candidates(pre, ctx, &row_scopes, min_eff, telemetry);
+    if !ctx.preselected.is_empty() {
+        certified.retain(|gc| is_orthogonal(gc.cut(), ctx.preselected, &mut pre.cos_work));
+    }
+    if certified.is_empty() {
+        return TreeFreshSepResult::default();
+    }
+
+    for gc in &certified {
+        verify_scoped_cut_paranoia(
+            ctx.orig_problem,
+            ctx.map,
+            ctx.debug_sol,
+            gc.scope(),
+            gc.cut(),
+            "tree_fresh_cut",
+        );
+    }
+
+    let raw_cuts: Vec<Cut> = certified.iter().map(|gc| gc.cut().clone()).collect();
+    let scores: Vec<f64> = raw_cuts
+        .iter()
+        .map(|c| compute_cut_score(c, &ctx.lp.obj, pre.obj_norm, pre.max_cut_nnz))
+        .collect();
+    let (selected_idx, _) =
+        select_fair_orthogonal_indices(&raw_cuts, &scores, ctx.max_add, &mut pre.cos_work);
+
+    let mut slots: Vec<Option<GlobalCut>> = certified.into_iter().map(Some).collect();
+    let mut selected = Vec::with_capacity(selected_idx.len());
+    for i in selected_idx {
+        if let Some(gc) = slots[i].take() {
+            selected.push(gc);
+        }
+    }
+    let max_unselected = ctx.max_add.saturating_mul(2);
+    let mut remaining: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_some()).collect();
+    remaining.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+    let unselected: Vec<GlobalCut> = remaining
+        .into_iter()
+        .take(max_unselected)
+        .filter_map(|i| slots[i].take())
+        .collect();
+    TreeFreshSepResult {
+        selected,
+        unselected,
+    }
 }
 
 #[cfg(test)]
@@ -359,5 +751,726 @@ mod tests {
         let chosen = select_tree_pool_cuts(&mut pool, &mut sep, &ctx);
         assert_eq!(chosen.len(), 1);
         assert_eq!(chosen[0].0, id);
+    }
+
+    type TestRowSpec = (RowSense, f64, f64, Vec<(usize, f64)>);
+
+    fn make_mip_from_rows(
+        name: &str,
+        var_specs: &[(VarType, f64, f64, f64)],
+        row_specs: &[TestRowSpec],
+    ) -> MipProblem {
+        let vars = var_specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(vt, lb, ub, obj))| Variable {
+                name: format!("x{i}"),
+                var_type: vt,
+                lb,
+                ub,
+                obj,
+            })
+            .collect();
+        let rows = row_specs
+            .iter()
+            .enumerate()
+            .map(|(r, (sense, lhs, rhs, terms))| ConstraintRow {
+                name: format!("r{r}"),
+                sense: *sense,
+                lhs: *lhs,
+                rhs: *rhs,
+                cols: terms.iter().map(|&(c, _)| ColIdx(c as u32)).collect(),
+                vals: terms.iter().map(|&(_, v)| v).collect(),
+            })
+            .collect();
+        MipProblem::new(
+            name.to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    fn build_small_mips_part1() -> Vec<MipProblem> {
+        let b = |obj| (VarType::Binary, 0.0, 1.0, obj);
+        let gi = |lb, ub, obj| (VarType::Integer, lb, ub, obj);
+        let le = |rhs, terms: Vec<(usize, f64)>| (RowSense::Le, f64::NEG_INFINITY, rhs, terms);
+        let bs = |objs: &[f64]| objs.iter().map(|&o| b(o)).collect::<Vec<_>>();
+
+        vec![
+            make_mip_from_rows(
+                "bin_multiknap",
+                &bs(&[-7.0, -6.0, -5.0, -8.0, -4.0, -9.0, -3.0]),
+                &[
+                    le(
+                        11.0,
+                        vec![
+                            (0, 4.0),
+                            (1, 3.0),
+                            (2, 2.0),
+                            (3, 5.0),
+                            (4, 2.0),
+                            (5, 6.0),
+                            (6, 1.0),
+                        ],
+                    ),
+                    le(
+                        8.0,
+                        vec![
+                            (0, 2.0),
+                            (1, 4.0),
+                            (2, 3.0),
+                            (3, 2.0),
+                            (4, 3.0),
+                            (5, 3.0),
+                            (6, 2.0),
+                        ],
+                    ),
+                    le(
+                        3.0,
+                        vec![
+                            (0, 1.0),
+                            (1, 1.0),
+                            (2, 1.0),
+                            (3, 1.0),
+                            (4, 1.0),
+                            (5, 1.0),
+                            (6, 1.0),
+                        ],
+                    ),
+                ],
+            ),
+            // 2. Binary set packing / clique + cover
+            make_mip_from_rows(
+                "bin_clique_cover",
+                &[
+                    b(-5.0),
+                    b(-4.0),
+                    b(-6.0),
+                    b(-5.0),
+                    b(-7.0),
+                    b(-3.0),
+                    b(-4.0),
+                    b(-6.0),
+                ],
+                &[
+                    le(1.0, vec![(0, 1.0), (1, 1.0)]),
+                    le(1.0, vec![(1, 1.0), (2, 1.0)]),
+                    le(1.0, vec![(0, 1.0), (2, 1.0)]),
+                    le(1.0, vec![(3, 1.0), (4, 1.0)]),
+                    le(1.0, vec![(4, 1.0), (5, 1.0)]),
+                    le(1.0, vec![(3, 1.0), (5, 1.0)]),
+                    le(7.0, vec![(0, 3.0), (2, 4.0), (4, 3.0), (6, 4.0), (7, 5.0)]),
+                ],
+            ),
+            // 3. Binary odd-cycle / zero-half parity
+            make_mip_from_rows(
+                "bin_zero_half",
+                &[b(-3.0), b(-4.0), b(-5.0), b(-2.0), b(-6.0), b(-3.0)],
+                &[
+                    le(3.0, vec![(0, 2.0), (1, 2.0), (2, 1.0)]),
+                    le(3.0, vec![(1, 2.0), (2, 2.0), (3, 1.0)]),
+                    le(3.0, vec![(2, 2.0), (3, 2.0), (4, 1.0)]),
+                    le(3.0, vec![(3, 2.0), (4, 2.0), (5, 1.0)]),
+                    le(3.0, vec![(4, 2.0), (5, 2.0), (0, 1.0)]),
+                ],
+            ),
+            // 4. General integer multi-knapsack [0, 3]
+            make_mip_from_rows(
+                "gen_int_knap",
+                &[
+                    gi(0.0, 3.0, -5.0),
+                    gi(0.0, 3.0, -7.0),
+                    gi(0.0, 3.0, -4.0),
+                    gi(0.0, 3.0, -6.0),
+                ],
+                &[
+                    le(13.0, vec![(0, 3.0), (1, 5.0), (2, 2.0), (3, 4.0)]),
+                    le(11.0, vec![(0, 4.0), (1, 2.0), (2, 3.0), (3, 3.0)]),
+                    le(7.0, vec![(0, 2.0), (1, 2.0), (2, 1.0), (3, 2.0)]),
+                ],
+            ),
+        ]
+    }
+
+    fn build_small_mips_part2() -> Vec<MipProblem> {
+        let b = |obj| (VarType::Binary, 0.0, 1.0, obj);
+        let gi = |lb, ub, obj| (VarType::Integer, lb, ub, obj);
+        let ct = |lb, ub, obj| (VarType::Continuous, lb, ub, obj);
+        let le = |rhs, terms: Vec<(usize, f64)>| (RowSense::Le, f64::NEG_INFINITY, rhs, terms);
+        let eq = |rhs, terms: Vec<(usize, f64)>| (RowSense::Eq, rhs, rhs, terms);
+
+        vec![
+            // 5. General integer with negative lower bounds [-2, 2]
+            make_mip_from_rows(
+                "gen_int_neg_bounds",
+                &[
+                    gi(-2.0, 2.0, -4.0),
+                    gi(-2.0, 2.0, -5.0),
+                    gi(-2.0, 2.0, -3.0),
+                    gi(-2.0, 2.0, -6.0),
+                ],
+                &[
+                    le(3.0, vec![(0, 2.0), (1, 3.0), (2, 1.0), (3, 2.0)]),
+                    le(2.0, vec![(0, 3.0), (1, -1.0), (2, 2.0), (3, 3.0)]),
+                    le(4.0, vec![(0, -1.0), (1, 2.0), (2, 3.0), (3, 2.0)]),
+                ],
+            ),
+            // 6. Mixed binary + continuous VUB / flow-cover fixed-charge
+            make_mip_from_rows(
+                "mixed_flow_cover",
+                &[
+                    b(4.0),
+                    b(5.0),
+                    b(3.0),
+                    b(6.0),
+                    ct(0.0, 5.0, -2.0),
+                    ct(0.0, 4.0, -2.5),
+                    ct(0.0, 6.0, -1.5),
+                    ct(0.0, 3.0, -3.0),
+                ],
+                &[
+                    le(0.0, vec![(4, 1.0), (0, -5.0)]),
+                    le(0.0, vec![(5, 1.0), (1, -4.0)]),
+                    le(0.0, vec![(6, 1.0), (2, -6.0)]),
+                    le(0.0, vec![(7, 1.0), (3, -3.0)]),
+                    le(9.5, vec![(4, 1.0), (5, 1.0), (6, 1.0), (7, 1.0)]),
+                    le(-5.5, vec![(4, -1.0), (5, -1.0), (6, -1.0), (7, -1.0)]),
+                ],
+            ),
+            // 7. Mixed general integer [0, 3] + continuous [0, 5]
+            make_mip_from_rows(
+                "mixed_gen_int_cont",
+                &[
+                    gi(0.0, 3.0, -5.0),
+                    gi(0.0, 3.0, -4.0),
+                    gi(0.0, 3.0, -6.0),
+                    ct(0.0, 5.0, -2.0),
+                    ct(0.0, 5.0, -1.5),
+                ],
+                &[
+                    le(10.5, vec![(0, 3.0), (1, 2.0), (2, 4.0), (3, 1.0)]),
+                    le(8.5, vec![(0, 1.0), (1, 3.0), (2, 2.0), (4, 1.5)]),
+                    le(2.0, vec![(3, 1.0), (0, -2.0)]),
+                    le(1.0, vec![(4, 1.0), (1, -1.5)]),
+                ],
+            ),
+            // 8. Equality + inequality mixed binary
+            make_mip_from_rows(
+                "bin_eq_and_le",
+                &[
+                    b(-6.0),
+                    b(-5.0),
+                    b(-7.0),
+                    b(-4.0),
+                    b(-8.0),
+                    b(-3.0),
+                    b(-5.0),
+                ],
+                &[
+                    eq(
+                        3.0,
+                        vec![
+                            (0, 1.0),
+                            (1, 1.0),
+                            (2, 1.0),
+                            (3, 1.0),
+                            (4, 1.0),
+                            (5, 1.0),
+                            (6, 1.0),
+                        ],
+                    ),
+                    le(
+                        9.0,
+                        vec![
+                            (0, 4.0),
+                            (1, 2.0),
+                            (2, 5.0),
+                            (3, 1.0),
+                            (4, 6.0),
+                            (5, 2.0),
+                            (6, 3.0),
+                        ],
+                    ),
+                    le(5.0, vec![(0, 2.0), (1, 3.0), (2, 1.0), (4, 3.0), (6, 2.0)]),
+                ],
+            ),
+        ]
+    }
+
+    fn build_small_mips_part3() -> Vec<MipProblem> {
+        let b = |obj| (VarType::Binary, 0.0, 1.0, obj);
+        let gi = |lb, ub, obj| (VarType::Integer, lb, ub, obj);
+        let ct = |lb, ub, obj| (VarType::Continuous, lb, ub, obj);
+        let le = |rhs, terms: Vec<(usize, f64)>| (RowSense::Le, f64::NEG_INFINITY, rhs, terms);
+        let rng = |lhs, rhs, terms: Vec<(usize, f64)>| (RowSense::Le, lhs, rhs, terms);
+
+        vec![
+            // 9. Ranged constraint mixed-integer
+            make_mip_from_rows(
+                "ranged_mip",
+                &[
+                    gi(0.0, 2.0, -4.0),
+                    gi(0.0, 2.0, -5.0),
+                    gi(0.0, 2.0, -3.0),
+                    ct(0.0, 4.0, -1.0),
+                ],
+                &[
+                    rng(3.5, 8.5, vec![(0, 2.0), (1, 3.0), (2, 2.0), (3, 1.0)]),
+                    le(5.5, vec![(0, 3.0), (1, 1.0), (2, 2.0)]),
+                    le(0.0, vec![(3, 1.0), (0, -2.0), (2, -1.0)]),
+                ],
+            ),
+            // 10. Negative-coefficient general integer
+            make_mip_from_rows(
+                "neg_coeff_int",
+                &[
+                    gi(0.0, 3.0, -6.0),
+                    gi(0.0, 3.0, -5.0),
+                    gi(0.0, 3.0, -4.0),
+                    gi(0.0, 3.0, -3.0),
+                ],
+                &[
+                    le(4.0, vec![(0, 3.0), (1, -2.0), (2, 2.0), (3, 1.0)]),
+                    le(5.0, vec![(0, -1.0), (1, 3.0), (2, 2.0), (3, 2.0)]),
+                    le(7.0, vec![(0, 2.0), (1, 2.0), (2, -1.0), (3, 3.0)]),
+                ],
+            ),
+            // 11. Coupled lot-sizing binary + continuous
+            make_mip_from_rows(
+                "lot_size_mip",
+                &[
+                    b(7.0),
+                    b(6.0),
+                    b(8.0),
+                    b(5.0),
+                    ct(0.0, 6.0, 1.0),
+                    ct(0.0, 6.0, 1.2),
+                    ct(0.0, 6.0, 0.9),
+                    ct(0.0, 6.0, 1.1),
+                ],
+                &[
+                    le(0.0, vec![(4, 1.0), (0, -5.0)]),
+                    le(0.0, vec![(5, 1.0), (1, -5.0)]),
+                    le(0.0, vec![(6, 1.0), (2, -5.0)]),
+                    le(0.0, vec![(7, 1.0), (3, -5.0)]),
+                    le(-2.5, vec![(4, -1.0)]),
+                    le(-6.5, vec![(4, -1.0), (5, -1.0)]),
+                    le(-10.5, vec![(4, -1.0), (5, -1.0), (6, -1.0)]),
+                    le(-13.5, vec![(4, -1.0), (5, -1.0), (6, -1.0), (7, -1.0)]),
+                ],
+            ),
+            // 12. Prime-weight dense integer knapsack (strong GMI at depths 1..4)
+            make_mip_from_rows(
+                "prime_knap",
+                &[
+                    gi(0.0, 2.0, -11.0),
+                    gi(0.0, 2.0, -13.0),
+                    gi(0.0, 2.0, -17.0),
+                    gi(0.0, 2.0, -19.0),
+                    gi(0.0, 2.0, -7.0),
+                ],
+                &[
+                    le(
+                        19.0,
+                        vec![(0, 5.0), (1, 7.0), (2, 11.0), (3, 13.0), (4, 3.0)],
+                    ),
+                    le(14.0, vec![(0, 7.0), (1, 3.0), (2, 5.0), (3, 7.0), (4, 5.0)]),
+                ],
+            ),
+        ]
+    }
+
+    fn build_12_exhaustive_small_mips() -> Vec<MipProblem> {
+        let mut out = build_small_mips_part1();
+        out.extend(build_small_mips_part2());
+        out.extend(build_small_mips_part3());
+        out
+    }
+
+    fn enumerate_int_assignments_rec(
+        idx: usize,
+        int_cols: &[(usize, i64, i64)],
+        cur: &mut [f64],
+        out: &mut Vec<Vec<f64>>,
+    ) {
+        if idx == int_cols.len() {
+            out.push(cur.to_vec());
+            return;
+        }
+        let (col, lo, hi) = int_cols[idx];
+        for val in lo..=hi {
+            cur[col] = val as f64;
+            enumerate_int_assignments_rec(idx + 1, int_cols, cur, out);
+        }
+    }
+
+    fn enumerate_int_assignments(prob: &MipProblem) -> Vec<Vec<f64>> {
+        let int_cols: Vec<(usize, i64, i64)> = prob
+            .vars
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| matches!(v.var_type, VarType::Binary | VarType::Integer))
+            .map(|(j, v)| (j, v.lb.ceil() as i64, v.ub.floor() as i64))
+            .collect();
+        let mut results = Vec::new();
+        let mut cur = vec![0.0; prob.num_vars()];
+        enumerate_int_assignments_rec(0, &int_cols, &mut cur, &mut results);
+        results
+    }
+
+    fn collect_all_feasible_completions(prob: &MipProblem, lp: &LpProblem) -> Vec<Vec<f64>> {
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let has_cont = prob.vars.iter().any(|v| v.var_type == VarType::Continuous);
+        let assignments = enumerate_int_assignments(prob);
+        if !has_cont {
+            return assignments
+                .into_iter()
+                .filter(|x| {
+                    prob.rows.iter().all(|row| {
+                        let lhs: f64 = row
+                            .cols
+                            .iter()
+                            .zip(row.vals.iter())
+                            .map(|(&c, &a)| a * x[c.as_usize()])
+                            .sum();
+                        lhs >= row.lhs - 1e-8 && lhs <= row.rhs + 1e-8
+                    })
+                })
+                .collect();
+        }
+        let mut solver = DualSimplexSolver::new(lp, true);
+        let cfg = LpConfig::default();
+        let mut lb = lp.col_lb.clone();
+        let mut ub = lp.col_ub.clone();
+        let mut feasible = Vec::new();
+        for x_int in assignments {
+            lb.copy_from_slice(&lp.col_lb);
+            ub.copy_from_slice(&lp.col_ub);
+            for (j, v) in prob.vars.iter().enumerate() {
+                if matches!(v.var_type, VarType::Binary | VarType::Integer) {
+                    lb[j] = x_int[j];
+                    ub[j] = x_int[j];
+                }
+            }
+            let sol = solver.solve_with_bounds(&lb, &ub, None, &cfg);
+            if sol.status == LpStatus::Optimal {
+                feasible.push(sol.primal);
+            }
+        }
+        feasible
+    }
+
+    fn verify_cuts_against_all_feasible(
+        model_name: &str,
+        cuts: &[GlobalCut],
+        all_feasible: &[Vec<f64>],
+    ) {
+        for (cut_idx, gc) in cuts.iter().enumerate() {
+            let cut = gc.cut();
+            for (sol_idx, x) in all_feasible.iter().enumerate() {
+                let lhs: f64 = cut
+                    .cols
+                    .iter()
+                    .zip(cut.vals.iter())
+                    .map(|(&c, &a)| a * x[c])
+                    .sum();
+                assert!(
+                    lhs <= cut.rhs + 1e-7,
+                    "model={model_name} cut#{cut_idx} family={} VIOLATED global feasible solution#{sol_idx} (lhs={lhs} > rhs={}): x={x:?}",
+                    cut.family,
+                    cut.rhs,
+                );
+            }
+        }
+    }
+
+    fn pick_most_frac_int(prob: &MipProblem, primal: &[f64]) -> Option<usize> {
+        prob.vars
+            .iter()
+            .enumerate()
+            .filter(|(j, v)| {
+                matches!(v.var_type, VarType::Binary | VarType::Integer)
+                    && (primal[*j] - primal[*j].round()).abs() > 1e-4
+            })
+            .max_by(|(ja, _), (jb, _)| {
+                let fa = (primal[*ja] - primal[*ja].floor())
+                    .min(1.0 - (primal[*ja] - primal[*ja].floor()));
+                let fb = (primal[*jb] - primal[*jb].floor())
+                    .min(1.0 - (primal[*jb] - primal[*jb].floor()));
+                fa.total_cmp(&fb).then_with(|| jb.cmp(ja))
+            })
+            .map(|(j, _)| j)
+    }
+
+    fn run_exhaustive_tree_fresh_for_model(
+        prob: &MipProblem,
+        toggles: &SolverToggles,
+    ) -> (usize, usize) {
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let n = prob.num_vars();
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let base_lp = LpProblem::from_mip(prob, None, None);
+        let orig_num_rows = base_lp.num_rows;
+        let all_feasible = collect_all_feasible_completions(prob, &base_lp);
+        assert!(!all_feasible.is_empty(), "model {} infeasible", prob.name);
+
+        let policy = CutPolicy {
+            tree_fresh_min_efficacy: 1e-3,
+            ..CutPolicy::default()
+        };
+        let mut cache = RootCutCache::new(0, policy);
+        cache.ensure_generation(0, orig_num_rows);
+        let mut cur_lp = base_lp.clone();
+        let mut active_cuts: Vec<CutId> = Vec::new();
+        let mut generated: Vec<GlobalCut> = Vec::new();
+        let mut tel = SubsystemTelemetry::default();
+        let lp_cfg = LpConfig::default();
+        let mut queue = std::collections::VecDeque::from([(0u32, base_lp.col_lb, base_lp.col_ub)]);
+        let (mut gmi_cnt, mut struct_cnt, mut visited) = (0usize, 0usize, 0usize);
+        while let Some((depth, lb, ub)) = queue.pop_front() {
+            if visited >= 48 {
+                break;
+            }
+            visited += 1;
+            let mut solver = DualSimplexSolver::new(&cur_lp, true);
+            let sol = solver.solve_with_bounds(&lb, &ub, None, &lp_cfg);
+            if sol.status != LpStatus::Optimal {
+                continue;
+            }
+            if depth >= 1 {
+                let gmi = Some(TreeFreshGmiInput {
+                    basis: &sol.basis,
+                    node_lb: &lb,
+                    node_ub: &ub,
+                });
+                let ctx = TreeFreshSepCtx {
+                    orig_problem: prob,
+                    reduced: prob,
+                    map: &map,
+                    lp: &cur_lp,
+                    orig_num_rows,
+                    active_cuts: &active_cuts,
+                    primal: &sol.primal,
+                    gmi,
+                    preselected: &[],
+                    lp_bounds_scope: CutScope::Global,
+                    cur_inc_min_obj: None,
+                    toggles,
+                    debug_sol: None,
+                    max_add: 8,
+                };
+                let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut tel);
+                let (mut batch, mut new_gcs) = (Vec::new(), Vec::new());
+                for gc in res.selected.into_iter().chain(res.unselected) {
+                    assert_eq!(gc.scope(), CutScope::Global);
+                    if gc.cut().family == Component::Gmi.as_str() {
+                        gmi_cnt += 1;
+                    } else {
+                        struct_cnt += 1;
+                    }
+                    generated.push(gc.clone());
+                    if batch.len() < 2 && active_cuts.len() + batch.len() < 12 {
+                        batch.push((
+                            gc.cut().cols.clone(),
+                            gc.cut().vals.clone(),
+                            f64::NEG_INFINITY,
+                            gc.cut().rhs,
+                        ));
+                        new_gcs.push(gc);
+                    }
+                }
+                if !batch.is_empty() {
+                    let first_row = cur_lp.num_rows;
+                    let added = cur_lp.add_rows_batch(&batch);
+                    for (k, gc) in new_gcs.into_iter().take(added).enumerate() {
+                        active_cuts.push(cache.pool.insert_in_lp(gc, first_row + k, true));
+                    }
+                }
+            }
+            if depth < 4
+                && let Some(bv) = pick_most_frac_int(prob, &sol.primal)
+            {
+                push_test_branch_children(&mut queue, depth, lb, ub, bv, sol.primal[bv]);
+            }
+        }
+        verify_cuts_against_all_feasible(&prob.name, &generated, &all_feasible);
+        (gmi_cnt, struct_cnt)
+    }
+
+    fn push_test_branch_children(
+        queue: &mut std::collections::VecDeque<(u32, Vec<f64>, Vec<f64>)>,
+        depth: u32,
+        lb: Vec<f64>,
+        ub: Vec<f64>,
+        bv: usize,
+        v: f64,
+    ) {
+        let (mut ub_dn, mut lb_up) = (ub.clone(), lb.clone());
+        ub_dn[bv] = ub_dn[bv].min(v.floor());
+        lb_up[bv] = lb_up[bv].max(v.ceil());
+        if lb[bv] <= ub_dn[bv] + 1e-9 {
+            queue.push_back((depth + 1, lb, ub_dn));
+        }
+        if lb_up[bv] <= ub[bv] + 1e-9 {
+            queue.push_back((depth + 1, lb_up, ub));
+        }
+    }
+
+    #[test]
+    fn exhaustive_small_mip_tree_fresh_cuts_valid_across_all_integer_solutions_and_sibling_subtrees()
+     {
+        let models = build_12_exhaustive_small_mips();
+        assert_eq!(models.len(), 12);
+        let toggles = SolverToggles::default();
+        let (mut total_gmi, mut total_structural) = (0usize, 0usize);
+        for prob in &models {
+            let (g, s) = run_exhaustive_tree_fresh_for_model(prob, &toggles);
+            total_gmi += g;
+            total_structural += s;
+        }
+        assert!(total_gmi + total_structural >= 20);
+        assert!(total_gmi >= 5);
+        assert!(total_structural >= 5);
+    }
+
+    fn run_certified_gmi_case(
+        lp: &LpProblem,
+        node_lb: &[f64],
+        node_ub: &[f64],
+        row_scopes: &[CutScope],
+    ) -> (Vec<GlobalCut>, crate::lp::LpSolution) {
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+
+        let mut solver = DualSimplexSolver::new(lp, true);
+        let sol = solver.solve_with_bounds(node_lb, node_ub, None, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        let is_int = vec![true; lp.num_cols];
+        let is_bin = vec![false; lp.num_cols];
+        let row_is_int_slack = vec![true; lp.num_rows];
+        let vubs = vec![None; lp.num_cols];
+        let ctx = CutContext {
+            lp,
+            primal: &sol.primal,
+            is_int: &is_int,
+            is_bin: &is_bin,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            orig_num_rows: lp.num_rows,
+            max_cut_nnz: 10,
+        };
+        let guard = GlobalGmiGuard {
+            global_lb: &lp.col_lb,
+            global_ub: &lp.col_ub,
+            node_lb,
+            node_ub,
+            row_scopes,
+            base_scope: CutScope::Global,
+            cur_inc_min_obj: None,
+            max_frac_rows: 10,
+        };
+        let mut certified = Vec::new();
+        separate_gmi_cuts_global_certified(&ctx, &sol.basis, &guard, &mut certified);
+        (certified, sol)
+    }
+
+    #[test]
+    fn global_gmi_guard_rejects_local_bound_nonbasic_and_local_source_rows() {
+        use crate::cuts::gmi::separate_gmi_cuts;
+
+        let prob = make_mip_from_rows(
+            "local_gmi_reject",
+            &[
+                (VarType::Integer, 0.0, 5.0, 1.0),
+                (VarType::Integer, 0.0, 5.0, -3.0),
+            ],
+            &[(
+                RowSense::Le,
+                f64::NEG_INFINITY,
+                5.0,
+                vec![(0, 1.0), (1, 2.0)],
+            )],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+
+        let (cert_lb, sol_lb) =
+            run_certified_gmi_case(&lp, &[2.0, 0.0], &[5.0, 5.0], &[CutScope::Global]);
+        assert!((sol_lb.primal[0] - 2.0).abs() < 1e-6 && (sol_lb.primal[1] - 1.5).abs() < 1e-6);
+        assert_eq!(cert_lb.len(), 0);
+        let mut local_lp = lp.clone();
+        local_lp.col_lb = vec![2.0, 0.0];
+        let mut unguarded = Vec::new();
+        separate_gmi_cuts(
+            &CutContext {
+                lp: &local_lp,
+                primal: &sol_lb.primal,
+                is_int: &[true, true],
+                is_bin: &[false, false],
+                row_is_int_slack: &[true],
+                vubs: &[None, None],
+                orig_num_rows: 1,
+                max_cut_nnz: 10,
+            },
+            &sol_lb.basis,
+            &mut unguarded,
+        );
+        assert!(!unguarded.is_empty());
+
+        let (cert_fix, _) =
+            run_certified_gmi_case(&lp, &[2.0, 0.0], &[2.0, 5.0], &[CutScope::Global]);
+        assert_eq!(cert_fix.len(), 0);
+
+        let (cert_ok, _) = run_certified_gmi_case(&lp, &lp.col_lb, &lp.col_ub, &[CutScope::Global]);
+        assert!(!cert_ok.is_empty());
+        let (cert_local_row, _) =
+            run_certified_gmi_case(&lp, &lp.col_lb, &lp.col_ub, &[CutScope::Local(NodeId(7))]);
+        assert_eq!(cert_local_row.len(), 0);
+    }
+
+    #[test]
+    fn finalize_with_global_bounds_never_drops_tiny_coeff_against_local_bounds() {
+        use crate::cuts::pool::finalize_and_filter_cut_with_bounds;
+
+        let global_lb = [0.0, -1e10];
+        let global_ub = [2.0, 1e10];
+        let local_lb = [0.0, 1e9];
+        let primal = [1.8, 1e9];
+        let dense = [1.0, 5e-11];
+        let indices = [0usize, 1usize];
+
+        let global_cut = finalize_and_filter_cut_with_bounds(
+            &global_lb, &global_ub, &primal, &indices, &dense, 1.0, 10,
+        );
+        assert!(global_cut.is_some());
+        let Some(gc) = global_cut else {
+            return;
+        };
+        assert_eq!(gc.cols, vec![0]);
+        assert!(
+            1.4 <= gc.rhs + 1e-9,
+            "global-bound coeff drop must keep sibling solution x0=1.4 feasible (rhs={})",
+            gc.rhs
+        );
+
+        let local_cut = finalize_and_filter_cut_with_bounds(
+            &local_lb, &global_ub, &primal, &indices, &dense, 1.0, 10,
+        );
+        assert!(local_cut.is_some());
+        if let Some(lc) = local_cut {
+            assert!(
+                lc.rhs < 1.0,
+                "local-bound coeff drop would tighten rhs below 1.0 and cut off sibling (rhs={})",
+                lc.rhs
+            );
+        }
     }
 }

@@ -9,6 +9,9 @@ use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::replay::WorkerReplaySnap;
 use crate::search::tree_cuts::LpEpochData;
+pub(super) use crate::search::tree_cuts::{
+    ParallelSepCandidate, SepCaptureMode, maybe_capture_sep_candidate,
+};
 use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
@@ -49,7 +52,7 @@ pub(super) struct RoundSnapshot {
     pub(super) capture_replay: bool,
     pub(super) track_cut_activity: bool,
     pub(super) degenerate_slack_tol: f64,
-    pub(super) collect_sep_primal: bool,
+    pub(super) sep_capture: SepCaptureMode,
 }
 
 impl RoundSnapshot {
@@ -101,31 +104,6 @@ pub(super) fn collect_worker_cut_obs(
             degenerate_slack_tol,
         )
     })
-}
-
-pub(super) fn maybe_capture_sep_candidate(
-    snap: &RoundSnapshot,
-    depth: u32,
-    opt: &crate::search::worker::OptimalNodeResult,
-    best: &mut Option<(u32, f64, Vec<f64>)>,
-) {
-    if snap.collect_sep_primal
-        && !opt.rc_infeasible
-        && !opt.leaf_unresolved
-        && opt.int_orig_sol.is_none()
-        && !opt.primal.is_empty()
-        && !snap
-            .inc_min_snap
-            .is_some_and(|bm| crate::search::types::gap_closed(bm, opt.node_safe_min_dual))
-        && best.as_ref().is_none_or(|(bd, bdual, _)| {
-            opt.node_safe_min_dual
-                .total_cmp(bdual)
-                .then_with(|| depth.cmp(bd))
-                == std::cmp::Ordering::Less
-        })
-    {
-        *best = Some((depth, opt.node_safe_min_dual, opt.primal.clone()));
-    }
 }
 
 pub(super) fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
@@ -224,7 +202,7 @@ pub(super) struct VirtualSlotOutcome {
     pub(super) worker_work: u64,
     pub(super) lp_tel: LpTelemetry,
     pub(super) epoch_tel: LpEpochTelemetry,
-    pub(super) sep_candidate: Option<(u32, f64, Vec<f64>)>,
+    pub(super) sep_candidate: Option<ParallelSepCandidate>,
     pub(super) profiler: ComponentProfiler,
 }
 
@@ -454,8 +432,10 @@ pub(super) fn dispatch_tree_round(
         .toggles
         .is_enabled(crate::toggles::Component::TreeLpPurge)
         && !lp_epoch.active_cuts.is_empty();
-    let degenerate_slack_tol = st.cut_cache.pool.policy().degenerate_slack_tol;
-    let collect_sep_primal = env
+    let policy = st.cut_cache.pool.policy();
+    let degenerate_slack_tol = policy.degenerate_slack_tol;
+    let cur_work = crate::work::current();
+    let pool_due = env
         .config
         .toggles
         .is_enabled(crate::toggles::Component::TreePoolCuts)
@@ -464,7 +444,32 @@ pub(super) fn dispatch_tree_round(
             .toggles
             .is_enabled(crate::toggles::Component::CutPool)
         && st.cut_cache.pool.has_pooled()
-        && st.nodes_processed >= st.tree_cuts.sep.next_allowed_node();
+        && st
+            .tree_cuts
+            .sep
+            .has_round_budget(st.nodes_processed, cur_work);
+    let fresh_due = env
+        .config
+        .toggles
+        .is_enabled(crate::toggles::Component::TreeFreshCuts)
+        && st
+            .tree_cuts
+            .fresh
+            .has_round_budget(st.nodes_processed, cur_work);
+    let sep_capture = if fresh_due
+        && env
+            .config
+            .toggles
+            .is_enabled(crate::toggles::Component::Gmi)
+    {
+        SepCaptureMode::PrimalAndGmi {
+            max_depth: policy.tree_fresh_max_depth,
+        }
+    } else if pool_due || fresh_due {
+        SepCaptureMode::PrimalOnly
+    } else {
+        SepCaptureMode::Off
+    };
     let pool = st.par_pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
@@ -505,7 +510,7 @@ pub(super) fn dispatch_tree_round(
         capture_replay,
         track_cut_activity,
         degenerate_slack_tol,
-        collect_sep_primal,
+        sep_capture,
     };
     pool.execute_round(snap, inputs)
 }

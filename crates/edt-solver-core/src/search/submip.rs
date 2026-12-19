@@ -280,7 +280,7 @@ fn run_submip_bnb(
         enable_heuristics: true,
         max_nodes: Some(req.max_nodes),
         allow_submip: false,
-        toggles: req.toggles.clone(),
+        toggles: req.toggles.without_tree_cuts(),
         lp_method: crate::lp::LpMethod::DualSimplex,
         shadow_cut_pool: false,
     };
