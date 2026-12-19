@@ -11,6 +11,7 @@ pub(super) struct TableauScratch {
     nb_err: DenseAcc,
     basic: DenseAcc,
     abs_basic: DenseAcc,
+    basic_err: DenseAcc,
 }
 
 impl TableauScratch {
@@ -21,6 +22,7 @@ impl TableauScratch {
             nb_err: DenseAcc::new(n + m),
             basic: DenseAcc::new(m),
             abs_basic: DenseAcc::new(m),
+            basic_err: DenseAcc::new(m),
         }
     }
 
@@ -30,6 +32,7 @@ impl TableauScratch {
         self.nb_err.clear();
         self.basic.clear();
         self.abs_basic.clear();
+        self.basic_err.clear();
     }
 
     #[inline]
@@ -39,19 +42,12 @@ impl TableauScratch {
         col_lb: &[f64],
         col_ub: &[f64],
         j: usize,
-        max_basic_err: f64,
     ) -> f64 {
         let (lo, hi) = var_bounds(lp, col_lb, col_ub, j);
         if lo.is_finite() && hi.is_finite() {
-            return 0.0;
-        }
-        let err_j = self.nb_err.get(j);
-        if err_j == 0.0 && max_basic_err == 0.0 {
             0.0
-        } else if j < lp.num_cols {
-            err_j + (4.0 * f64::EPSILON + max_basic_err) * self.abs_nb.get(j)
         } else {
-            max_basic_err * self.abs_nb.get(j)
+            2.0 * self.nb_err.get(j)
         }
     }
 }
@@ -72,7 +68,50 @@ pub(super) struct TableauExtractSpec<'a> {
 pub(super) struct TableauRowCert {
     pub(super) f0: f64,
     pub(super) row_err: f64,
-    pub(super) max_basic_err: f64,
+}
+
+#[derive(Default)]
+struct RhsAcc {
+    val: f64,
+    err: f64,
+}
+
+impl RhsAcc {
+    fn add_prod(&mut self, a: f64, b: f64) -> bool {
+        let Some((prod, prod_err)) = exact_prod(a, b) else {
+            return false;
+        };
+        let Some((sum, sum_err)) = exact_sum(self.val, prod) else {
+            return false;
+        };
+        self.val = sum;
+        self.err += prod_err + sum_err;
+        self.err.is_finite()
+    }
+}
+
+#[inline]
+fn exact_prod(a: f64, b: f64) -> Option<(f64, f64)> {
+    let prod = a * b;
+    if !prod.is_finite() {
+        return None;
+    }
+    if a != 0.0 && b != 0.0 && prod.abs() < 1e-290 {
+        return None;
+    }
+    let prod_err = a.mul_add(b, -prod).abs();
+    prod_err.is_finite().then_some((prod, prod_err))
+}
+
+#[inline]
+fn exact_sum(prev: f64, term: f64) -> Option<(f64, f64)> {
+    let sum = prev + term;
+    if !sum.is_finite() {
+        return None;
+    }
+    let v = sum - prev;
+    let sum_err = ((prev - (sum - v)) + (term - v)).abs();
+    sum_err.is_finite().then_some((sum, sum_err))
 }
 
 fn var_bounds(lp: &LpProblem, col_lb: &[f64], col_ub: &[f64], j: usize) -> (f64, f64) {
@@ -88,86 +127,162 @@ fn bounded_basic_var_err(
     spec: &TableauExtractSpec<'_>,
     v: usize,
     err: f64,
+    basic_err: f64,
     abs_sum: f64,
 ) -> Option<f64> {
-    if !err.is_finite() || !abs_sum.is_finite() || err > 1e-9 {
+    let delta = err + 2.0 * basic_err;
+    if !delta.is_finite() || !abs_sum.is_finite() || delta > 1e-9 {
         return None;
     }
     let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, v);
     if lo.is_finite() && hi.is_finite() {
-        let tot = (err + 4.0 * f64::EPSILON * abs_sum) * (hi - lo).max(0.0);
+        let scale = lo.abs().max(hi.abs());
+        let tot = delta * scale;
         tot.is_finite().then_some(tot)
-    } else if err <= 1e-12 && err <= 16.0 * f64::EPSILON * abs_sum && abs_sum <= 1e4 {
+    } else if delta == 0.0 && abs_sum <= 1e4 {
         Some(0.0)
     } else {
         None
     }
 }
 
-fn add_nb_term(scratch: &mut TableauScratch, j: usize, contrib: f64, prod_err: f64) {
-    let prev = scratch.alpha.get(j);
-    let sum = prev + contrib;
-    let v = sum - prev;
-    let sum_err = ((prev - (sum - v)) + (contrib - v)).abs();
-    scratch.alpha.add(j, contrib);
-    scratch.abs_nb.add(j, contrib.abs());
+fn add_acc_term(
+    acc: &mut DenseAcc,
+    abs_acc: &mut DenseAcc,
+    err_acc: &mut DenseAcc,
+    j: usize,
+    contrib: f64,
+    prod_err: f64,
+) -> bool {
+    let prev = acc.get(j);
+    let Some((_, sum_err)) = exact_sum(prev, contrib) else {
+        return false;
+    };
+    acc.add(j, contrib);
+    abs_acc.add(j, contrib.abs());
     let tot_err = prod_err + sum_err;
     if tot_err != 0.0 {
-        scratch.nb_err.add(j, tot_err);
+        err_acc.add(j, tot_err);
     }
+    true
+}
+
+fn accumulate_rho_row_cols(
+    spec: &TableauExtractSpec<'_>,
+    r: usize,
+    rho_r: f64,
+    scratch: &mut TableauScratch,
+    fixed_err: &mut f64,
+    b_bar: &mut RhsAcc,
+) -> bool {
+    let lp = spec.lp;
+    let basis = spec.basis;
+    let tiny_rho = rho_r.abs() < 1e-8;
+    for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+        let c = lp.row_cols[pos];
+        let a_rc = lp.row_vals[pos];
+        if a_rc == 0.0 {
+            continue;
+        }
+        let Some((contrib, prod_err)) = exact_prod(rho_r, a_rc) else {
+            return false;
+        };
+        if (!spec.col_lb[c].is_finite() || !spec.col_ub[c].is_finite())
+            && (a_rc.abs() > 1e8 || tiny_rho)
+        {
+            return false;
+        }
+        let status = basis.var_status[c];
+        if let Some(q) = status.basic_pos() {
+            if !add_acc_term(
+                &mut scratch.basic,
+                &mut scratch.abs_basic,
+                &mut scratch.basic_err,
+                q,
+                contrib,
+                prod_err,
+            ) {
+                return false;
+            }
+        } else if spec.include_fixed_structural || status.is_nb_active() {
+            if !add_acc_term(
+                &mut scratch.alpha,
+                &mut scratch.abs_nb,
+                &mut scratch.nb_err,
+                c,
+                contrib,
+                prod_err,
+            ) {
+                return false;
+            }
+        } else if status == VarStatus::FIXED {
+            let width = (spec.col_ub[c] - spec.col_lb[c]).abs();
+            let scale = spec.col_lb[c].abs().max(spec.col_ub[c].abs());
+            let err = contrib.abs() * width + 2.0 * prod_err * scale;
+            if !spec.col_lb[c].is_finite() || !spec.col_ub[c].is_finite() || err > 1e-12 {
+                return false;
+            }
+            *fixed_err += err;
+            if !b_bar.add_prod(-contrib, spec.col_lb[c]) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn accumulate_rho_into_tableau(
     spec: &TableauExtractSpec<'_>,
     rho: &SparseVec,
     scratch: &mut TableauScratch,
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, RhsAcc)> {
     let lp = spec.lp;
     let basis = spec.basis;
     let n = lp.num_cols;
-    let (mut fixed_err, mut b_bar, mut b_bar_abs) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut fixed_err = 0.0_f64;
+    let mut b_bar = RhsAcc::default();
     for (&r, &rho_r) in rho.indices.iter().zip(rho.values.iter()) {
+        if rho_r == 0.0 {
+            continue;
+        }
         if !rho_r.is_finite() || rho_r.abs() > 1e8 {
             return None;
         }
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            let c = lp.row_cols[pos];
-            let a_rc = lp.row_vals[pos];
-            let contrib = rho_r * a_rc;
-            if !contrib.is_finite() {
-                return None;
-            }
-            if (!spec.col_lb[c].is_finite() || !spec.col_ub[c].is_finite())
-                && (a_rc.abs() > 1e8 || (rho_r != 0.0 && rho_r.abs() < 1e-8))
-            {
-                return None;
-            }
-            let status = basis.var_status[c];
-            if let Some(q) = status.basic_pos() {
-                scratch.basic.add(q, contrib);
-                scratch.abs_basic.add(q, contrib.abs());
-            } else if spec.include_fixed_structural || status.is_nb_active() {
-                let prod_err = rho_r.mul_add(a_rc, -contrib).abs();
-                add_nb_term(scratch, c, contrib, prod_err);
-            } else if status == VarStatus::FIXED {
-                let width = (spec.col_ub[c] - spec.col_lb[c]).abs();
-                let err = contrib.abs() * width;
-                if !spec.col_lb[c].is_finite() || !spec.col_ub[c].is_finite() || err > 1e-12 {
-                    return None;
-                }
-                fixed_err += err;
-                let term = -contrib * spec.node_lb[c];
-                b_bar += term;
-                b_bar_abs += term.abs();
-            }
-        }
         let logical = n + r;
         let lstatus = basis.var_status[logical];
+        if let Some(q) = lstatus.basic_pos()
+            && q != spec.target_pos
+        {
+            if rho_r.abs() > 1e-9 {
+                return None;
+            }
+            continue;
+        }
+        if !accumulate_rho_row_cols(spec, r, rho_r, scratch, &mut fixed_err, &mut b_bar) {
+            return None;
+        }
         if let Some(q) = lstatus.basic_pos() {
-            scratch.basic.add(q, -rho_r);
-            scratch.abs_basic.add(q, rho_r.abs());
+            if !add_acc_term(
+                &mut scratch.basic,
+                &mut scratch.abs_basic,
+                &mut scratch.basic_err,
+                q,
+                -rho_r,
+                0.0,
+            ) {
+                return None;
+            }
         } else if lstatus.is_nb_active() {
-            add_nb_term(scratch, logical, -rho_r, 0.0);
+            if !add_acc_term(
+                &mut scratch.alpha,
+                &mut scratch.abs_nb,
+                &mut scratch.nb_err,
+                logical,
+                -rho_r,
+                0.0,
+            ) {
+                return None;
+            }
         } else if lstatus == VarStatus::FIXED {
             let width = (lp.row_rhs[r] - lp.row_lhs[r]).abs();
             let err = rho_r.abs() * width;
@@ -175,13 +290,12 @@ fn accumulate_rho_into_tableau(
                 return None;
             }
             fixed_err += err;
-            let term = rho_r * lp.row_rhs[r];
-            b_bar += term;
-            b_bar_abs += term.abs();
+            if !b_bar.add_prod(rho_r, lp.row_rhs[r]) {
+                return None;
+            }
         }
     }
-    (fixed_err.is_finite() && b_bar.is_finite() && b_bar_abs.is_finite())
-        .then_some((fixed_err, b_bar, b_bar_abs))
+    fixed_err.is_finite().then_some((fixed_err, b_bar))
 }
 
 fn nonbasic_active_bound(spec: &TableauExtractSpec<'_>, j: usize) -> Option<f64> {
@@ -208,30 +322,37 @@ fn nonbasic_active_bound(spec: &TableauExtractSpec<'_>, j: usize) -> Option<f64>
     }
 }
 
-/// Extracts `alpha = rho^T [A | -I]` on nonbasic variables while certifying `rho^T B = e_p^T`,
-/// verifying the exact tableau RHS `b_bar` against `target_primal`, and bounding reconstruction error.
 pub(super) fn extract_tableau_row(
     spec: &TableauExtractSpec<'_>,
     rho: &SparseVec,
     scratch: &mut TableauScratch,
 ) -> Option<TableauRowCert> {
     scratch.clear();
-    let (mut row_err, mut b_bar, mut b_bar_abs) = accumulate_rho_into_tableau(spec, rho, scratch)?;
+    let (mut row_err, mut b_bar) = accumulate_rho_into_tableau(spec, rho, scratch)?;
 
     let basis = spec.basis;
     let p = spec.target_pos;
     let err_p = (scratch.basic.get(p) - 1.0).abs();
     let abs_p = scratch.abs_basic.get(p).max(1.0);
-    let mut max_basic_err = err_p;
-    row_err += bounded_basic_var_err(spec, basis.basic_vars[p], err_p, abs_p)?;
+    row_err += bounded_basic_var_err(
+        spec,
+        basis.basic_vars[p],
+        err_p,
+        scratch.basic_err.get(p),
+        abs_p,
+    )?;
     for &q in &scratch.basic.idx {
         if q == p {
             continue;
         }
         let err_q = scratch.basic.vals[q].abs();
-        max_basic_err = max_basic_err.max(err_q);
-        row_err +=
-            bounded_basic_var_err(spec, basis.basic_vars[q], err_q, scratch.abs_basic.vals[q])?;
+        row_err += bounded_basic_var_err(
+            spec,
+            basis.basic_vars[q],
+            err_q,
+            scratch.basic_err.get(q),
+            scratch.abs_basic.vals[q],
+        )?;
     }
 
     for &j in &scratch.alpha.idx {
@@ -240,35 +361,35 @@ pub(super) fn extract_tableau_row(
             return None;
         }
         let abs_j = scratch.abs_nb.vals[j];
+        let nb_err_j = 2.0 * scratch.nb_err.get(j);
+        let b_j = nonbasic_active_bound(spec, j)?;
         let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, j);
         if lo.is_finite() && hi.is_finite() {
-            row_err += 4.0 * f64::EPSILON * abs_j * (hi - lo).max(0.0);
-        } else if (a == 0.0 && abs_j > 0.0) || abs_j > 1e4 * a.abs().max(1e-9) {
+            let scale = lo.abs().max(hi.abs()).max(b_j.abs());
+            row_err += nb_err_j * scale;
+        } else {
+            if (a == 0.0 && abs_j > 0.0) || abs_j > 1e4 * a.abs().max(1e-9) {
+                return None;
+            }
+            row_err += nb_err_j * b_j.abs();
+        }
+        if !b_bar.add_prod(-a, b_j) {
             return None;
         }
-        let b_j = nonbasic_active_bound(spec, j)?;
-        let term = -a * b_j;
-        if !term.is_finite() {
-            return None;
-        }
-        b_bar += term;
-        b_bar_abs += term.abs();
     }
 
-    let rhs_diff = (b_bar - spec.target_primal).abs();
-    if !b_bar.is_finite() || !b_bar_abs.is_finite() || rhs_diff > 1e-6 {
+    let rhs_diff = (b_bar.val - spec.target_primal).abs();
+    if !b_bar.val.is_finite() || !b_bar.err.is_finite() || rhs_diff > 1e-6 {
         return None;
     }
-    let f0 = b_bar - b_bar.floor();
+    let f0 = b_bar.val - b_bar.val.floor();
     if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
         return None;
     }
-    row_err += 4.0 * f64::EPSILON * b_bar_abs;
-    row_err.is_finite().then_some(TableauRowCert {
-        f0,
-        row_err,
-        max_basic_err,
-    })
+    row_err = (row_err + 2.0 * b_bar.err) * (1.0 + 1e-6);
+    row_err
+        .is_finite()
+        .then_some(TableauRowCert { f0, row_err })
 }
 
 #[cfg(test)]
@@ -423,18 +544,18 @@ mod tests {
                 ConstraintRow {
                     name: "r0".into(),
                     cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
-                    vals: vec![1.0, 1.0, 1e6],
+                    vals: vec![3.0, 3.0, 3e6],
                     sense: RowSense::Eq,
-                    lhs: 1.5,
-                    rhs: 1.5,
+                    lhs: 4.5,
+                    rhs: 4.5,
                 },
                 ConstraintRow {
                     name: "r1".into(),
                     cols: vec![ColIdx(1), ColIdx(2)],
-                    vals: vec![1.0, 1e6],
+                    vals: vec![3.0, 3e6],
                     sense: RowSense::Eq,
-                    lhs: 1.0,
-                    rhs: 1.0,
+                    lhs: 3.0,
+                    rhs: 3.0,
                 },
             ],
         );
@@ -451,8 +572,8 @@ mod tests {
             dse_weights: None,
         };
         let mut rho = SparseVec::default();
-        rho.push(0, 1.0);
-        rho.push(1, -1.0);
+        rho.push(0, 1.0 / 3.0);
+        rho.push(1, -1.0 / 3.0);
         let mut scratch = TableauScratch::new(lp.num_cols, lp.num_rows);
         let spec_bdd = TableauExtractSpec {
             lp: &lp,

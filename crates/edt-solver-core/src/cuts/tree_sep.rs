@@ -2010,30 +2010,50 @@ mod tests {
 
     fn check_root_and_certified_gmi_valid(
         name: &str,
-        lp: &LpProblem,
+        prob: &MipProblem,
         row_is_int_slack: &[bool],
         witness: Option<&[f64]>,
     ) {
         use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
 
+        let lp = LpProblem::from_mip(prob, None, None);
         let n = lp.num_cols;
+        let is_int: Vec<bool> = prob
+            .vars
+            .iter()
+            .map(|v| v.var_type != VarType::Continuous)
+            .collect();
+        let is_bin = vec![false; n];
+        let vubs = vec![None; n];
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &sol.primal,
+            is_int: &is_int,
+            is_bin: &is_bin,
+            row_is_int_slack,
+            vubs: &vubs,
+            orig_num_rows: lp.num_rows,
+            max_cut_nnz: 60,
+        };
         let scopes = vec![CutScope::Global; lp.num_rows];
-        let (cert, sol) = run_certified_gmi_case(lp, &lp.col_lb, &lp.col_ub, &scopes);
+        let guard = GlobalGmiGuard {
+            global_lb: &lp.col_lb,
+            global_ub: &lp.col_ub,
+            node_lb: &lp.col_lb,
+            node_ub: &lp.col_ub,
+            row_scopes: &scopes,
+            base_scope: CutScope::Global,
+            cur_inc_min_obj: None,
+            max_frac_rows: 10,
+        };
+        let mut cert = Vec::new();
+        separate_gmi_cuts_global_certified(&ctx, &sol.basis, &guard, &mut cert);
         let mut root = Vec::new();
-        separate_gmi_cuts(
-            &CutContext {
-                lp,
-                primal: &sol.primal,
-                is_int: &vec![true; n],
-                is_bin: &vec![false; n],
-                row_is_int_slack,
-                vubs: &vec![None; n],
-                orig_num_rows: lp.num_rows,
-                max_cut_nnz: 60,
-            },
-            &sol.basis,
-            &mut root,
-        );
+        separate_gmi_cuts(&ctx, &sol.basis, &mut root);
         let root_gcs: Vec<GlobalCut> = root.into_iter().map(GlobalCut::global).collect();
         if let Some(x) = witness {
             let x_vec = x.to_vec();
@@ -2051,7 +2071,7 @@ mod tests {
     #[test]
     fn gmi_rejects_uncertified_primal_residual_rhs() {
         let prob = make_mip_from_rows(
-            "ce1e_primal_resid",
+            "gmi_primal_resid_rhs",
             &[
                 (VarType::Integer, 0.0, 2.0, -1.0),
                 (VarType::Integer, 0.0, 2.0, 10.0),
@@ -2078,10 +2098,9 @@ mod tests {
                 ),
             ],
         );
-        let lp = LpProblem::from_mip(&prob, None, None);
         check_root_and_certified_gmi_valid(
-            "ce1e",
-            &lp,
+            "gmi_primal_resid_rhs",
+            &prob,
             &[false, true],
             Some(&[0.0, 0.0, 2.0_f64.powi(51), 0.0, 0.0]),
         );
@@ -2090,7 +2109,7 @@ mod tests {
     #[test]
     fn gmi_rejects_unbounded_nonbasic_ulp_absorption() {
         let prob = make_mip_from_rows(
-            "ce2h_ulp_absorb",
+            "gmi_unbdd_ulp_absorb",
             &[
                 (VarType::Integer, 0.0, f64::INFINITY, 0.0),
                 (VarType::Integer, 0.0, f64::INFINITY, 0.0),
@@ -2113,10 +2132,9 @@ mod tests {
                 ),
             ],
         );
-        let lp = LpProblem::from_mip(&prob, None, None);
         check_root_and_certified_gmi_valid(
-            "ce2h",
-            &lp,
+            "gmi_unbdd_ulp_absorb",
+            &prob,
             &[false, false],
             Some(&[2.0_f64.powi(45), 2.0_f64.powi(52) + 1.0, 0.0, 2.0, 0.0]),
         );
@@ -2125,7 +2143,7 @@ mod tests {
     #[test]
     fn gmi_rejects_unbounded_1ulp_well_conditioned_rounding() {
         let prob = make_mip_from_rows(
-            "ce3g_49_unbdd",
+            "gmi_unbdd_1ulp_well_cond",
             &[
                 (VarType::Integer, 0.0, f64::INFINITY, 0.0),
                 (VarType::Integer, 0.0, f64::INFINITY, 0.0),
@@ -2143,7 +2161,100 @@ mod tests {
                 ),
             ],
         );
-        let lp = LpProblem::from_mip(&prob, None, None);
-        check_root_and_certified_gmi_valid("ce3g", &lp, &[false, false], None);
+        check_root_and_certified_gmi_valid(
+            "gmi_unbdd_1ulp_well_cond",
+            &prob,
+            &[false, false],
+            None,
+        );
+    }
+
+    #[test]
+    fn gmi_rejects_unbounded_basic_residual_inexact_product() {
+        for (tag, d, eps) in [
+            ("unbdd_basic_zero_float_resid", 3.0, 2.0_f64.powi(-51)),
+            ("unbdd_basic_nonzero_float_resid", 49.0, 2.0_f64.powi(-47)),
+        ] {
+            let prob = make_mip_from_rows(
+                tag,
+                &[
+                    (VarType::Integer, 0.0, 2.0, -1.0),
+                    (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+                    (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+                    (VarType::Integer, 0.0, 2.0, 10.0),
+                    (VarType::Integer, 0.0, 2.0, 10.0),
+                    (VarType::Integer, 0.0, f64::INFINITY, 0.0),
+                    (VarType::Integer, 0.0, 2.0, 10.0),
+                ],
+                &[
+                    (
+                        RowSense::Eq,
+                        0.5,
+                        0.5,
+                        vec![(0, 1.0), (1, 0.5), (2, -0.5), (3, -0.5)],
+                    ),
+                    (
+                        RowSense::Eq,
+                        0.0,
+                        0.0,
+                        vec![(1, d), (2, -(d + eps)), (4, d)],
+                    ),
+                    (RowSense::Eq, 1.0, 1.0, vec![(2, 1.0), (5, -1.0), (6, 1.0)]),
+                ],
+            );
+            check_root_and_certified_gmi_valid(tag, &prob, &[false, false, true], None);
+        }
+    }
+
+    #[test]
+    fn gmi_rejects_bounded_shifted_domain_basic_residual() {
+        let b0 = 6_442_450_944.0_f64;
+        let prob = make_mip_from_rows(
+            "bounded_shifted_basic_resid",
+            &[
+                (VarType::Integer, 0.0, 2.0, -1.0),
+                (VarType::Integer, 0.0, 1.0, 1.0),
+                (VarType::Integer, 0.0, 2.0, 10_000.0),
+                (VarType::Integer, 0.0, 2.0, 10.0),
+                (VarType::Continuous, b0 - 1.0, b0 + 1.0, 0.0),
+                (VarType::Continuous, b0 - 1.0, b0 + 1.0, 0.0),
+                (VarType::Continuous, b0, b0 + 1.0, 0.0),
+            ],
+            &[
+                (
+                    RowSense::Eq,
+                    2.0_f64.powi(-8),
+                    2.0_f64.powi(-8),
+                    vec![
+                        (0, 1.0),
+                        (1, 2.0_f64.powi(-8) - 2.0_f64.powi(-21)),
+                        (4, 0.5),
+                        (5, -0.5),
+                    ],
+                ),
+                (
+                    RowSense::Eq,
+                    0.0,
+                    0.0,
+                    vec![(4, 3.0), (5, -(3.0 + 2.0_f64.powi(-51))), (2, 3.0)],
+                ),
+                (RowSense::Eq, 0.0, 0.0, vec![(5, 1.0), (6, -1.0), (3, 1.0)]),
+            ],
+        );
+        let witness = [
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            b0 + (b0 * 2.0_f64.powi(-51)) / 3.0,
+            b0,
+            b0,
+        ];
+        check_root_and_certified_gmi_valid(
+            "bounded_shifted_basic_resid",
+            &prob,
+            &[false, false, false],
+            Some(&witness),
+        );
     }
 }

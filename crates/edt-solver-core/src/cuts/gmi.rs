@@ -31,7 +31,7 @@ fn collect_frac_rows_and_factorize(
 ) -> Option<(Vec<FracRow>, BasisFactor)> {
     let n = ctx.lp.num_cols;
     let m = ctx.lp.num_rows;
-    let mut frac_rows: Vec<(usize, usize, f64)> = Vec::new();
+    let mut frac_rows: Vec<FracRow> = Vec::new();
     for (p, &v) in basis.basic_vars.iter().enumerate() {
         if v < n && ctx.is_int[v] {
             let x = ctx.primal[v];
@@ -168,7 +168,18 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
 
     let mut gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
     if unbdd_err > 0.0 {
-        gamma += unbdd_err / acc.f0.min(1.0 - acc.f0);
+        gamma += (unbdd_err / acc.f0.min(1.0 - acc.f0)) * (1.0 + 1e-6);
+    }
+    if gamma > 0.0 {
+        let (lo, hi) = if j < n {
+            (acc.col_lb[j], acc.col_ub[j])
+        } else {
+            let r = j - n;
+            (lp.row_lhs[r], lp.row_rhs[r])
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            gamma *= 1.0 + 16.0 * f64::EPSILON;
+        }
     }
     if !gamma.is_finite() || gamma < 0.0 {
         return false;
@@ -190,7 +201,7 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
             acc.cut_acc.add(lp.row_cols[pos], sign * lp.row_vals[pos]);
         }
     }
-    gamma <= crate::cuts::DROP_COEFF_TOL || acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
+    acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
 }
 
 pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut Vec<Cut>) {
@@ -210,10 +221,6 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
 
     for (p, v_p, _) in frac_rows {
         let x_p = ctx.primal[v_p];
-        let f0 = x_p - x_p.floor();
-        if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
-            continue;
-        }
         factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
         if rho.is_empty() {
@@ -274,13 +281,7 @@ fn build_gmi_cut_from_row(
             VarStatus::AT_UPPER => (-alpha, var_ub(ctx.lp, j), false),
             _ => return None,
         };
-        let unbdd_err = scratch.unbounded_nb_err(
-            ctx.lp,
-            &ctx.lp.col_lb,
-            &ctx.lp.col_ub,
-            j,
-            cert.max_basic_err,
-        );
+        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, &ctx.lp.col_lb, &ctx.lp.col_ub, j);
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -338,10 +339,6 @@ pub(super) fn separate_gmi_cuts_global_certified(
 
     for (p, v_p, _) in frac_rows {
         let x_p = ctx.primal[v_p];
-        let f0 = x_p - x_p.floor();
-        if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
-            continue;
-        }
         factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
         let Some(row_scope) = certify_tableau_row_scopes(ctx.lp, basis, &rho, guard) else {
@@ -559,13 +556,7 @@ fn build_global_gmi_cut_from_row(
                     is_lower,
                 } => (a_bar, bound_val, is_lower),
             };
-        let unbdd_err = scratch.unbounded_nb_err(
-            ctx.lp,
-            guard.global_lb,
-            guard.global_ub,
-            j,
-            cert.max_basic_err,
-        );
+        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, guard.global_lb, guard.global_ub, j);
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
