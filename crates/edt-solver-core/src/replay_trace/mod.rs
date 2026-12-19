@@ -87,6 +87,7 @@ pub enum EpochReason {
     InitialTree,
     SearchRestart,
     ModelChanged,
+    CutEpoch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

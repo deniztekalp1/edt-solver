@@ -1,16 +1,17 @@
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{DualSimplexSolver, LpConfig, LpProblem};
+use crate::lp::{Basis, DualSimplexSolver, LpConfig};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::ComponentProfiler;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
 use crate::search::replay::WorkerReplaySnap;
+use crate::search::tree_cuts::LpEpochData;
 use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
-use crate::stats::LpTelemetry;
+use crate::stats::{LpEpochTelemetry, LpTelemetry};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -22,7 +23,6 @@ pub(super) struct StaticTreeData {
     pub(super) orig_problem: MipProblem,
     pub(super) reduced: MipProblem,
     pub(super) map: PresolveMap,
-    pub(super) lp: LpProblem,
     pub(super) int_vars: Vec<usize>,
     pub(super) orig_sense: ObjSense,
     pub(super) obj_is_integral: bool,
@@ -30,6 +30,8 @@ pub(super) struct StaticTreeData {
 }
 
 pub(super) struct RoundSnapshot {
+    pub(super) lp_epoch: Arc<LpEpochData>,
+    pub(super) root_basis: Option<Arc<Basis>>,
     pub(super) root_lb: Arc<Vec<f64>>,
     pub(super) root_ub: Arc<Vec<f64>>,
     pub(super) conflicts: Arc<ConflictStore>,
@@ -124,6 +126,7 @@ pub(super) struct VirtualSlotOutcome {
     pub(super) carry_next: Option<SearchNode>,
     pub(super) worker_work: u64,
     pub(super) lp_tel: LpTelemetry,
+    pub(super) epoch_tel: LpEpochTelemetry,
     pub(super) profiler: ComponentProfiler,
 }
 
@@ -165,14 +168,14 @@ impl ParallelTreePool {
     pub(super) fn new(
         num_threads: usize,
         static_data: StaticTreeData,
-        base_solver: &DualSimplexSolver,
+        initial_epoch: &LpEpochData,
         root_lb: &[f64],
         root_ub: &[f64],
         conflicts: &ConflictPool,
     ) -> Self {
         let num_threads = num_threads.max(1);
-        let num_rows = static_data.lp.num_rows;
-        let num_cols = static_data.lp.num_cols;
+        let num_rows = initial_epoch.lp.num_rows;
+        let num_cols = initial_epoch.lp.num_cols;
         let shared_static = Arc::new(static_data);
         let shared = Arc::new(PoolShared {
             state: Mutex::new(PoolSync {
@@ -189,7 +192,8 @@ impl ParallelTreePool {
         let mut handles = Vec::with_capacity(num_threads);
         for _ in 0..num_threads {
             let worker = ParallelWorker {
-                lp_solver: base_solver.clone_fresh_workspace(),
+                epoch_id: initial_epoch.id,
+                lp_solver: DualSimplexSolver::from_shared_model(Arc::clone(&initial_epoch.model)),
                 fbbt: FbbtWork::new(num_rows),
                 node_lb: vec![0.0; num_cols],
                 node_ub: vec![0.0; num_cols],
@@ -337,9 +341,9 @@ pub(super) fn dispatch_tree_round(
 ) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
     let reduced = &st.reduced;
     let map = &st.map;
-    let lp = &st.lp;
     let int_vars = &st.int_vars;
-    let lp_solver = &st.lp_solver;
+    let lp_epoch = Arc::clone(&st.lp_epoch);
+    let root_basis = st.root_basis.clone();
     let root_lb = &st.root_lb;
     let root_ub = &st.root_ub;
     let conflicts = &st.conflicts;
@@ -352,7 +356,6 @@ pub(super) fn dispatch_tree_round(
             orig_problem: env.orig_problem.clone(),
             reduced: reduced.clone(),
             map: map.clone(),
-            lp: lp.clone(),
             int_vars: int_vars.clone(),
             orig_sense: env.orig_problem.obj_sense,
             obj_is_integral: env.obj_is_integral,
@@ -361,7 +364,7 @@ pub(super) fn dispatch_tree_round(
         ParallelTreePool::new(
             env.num_workers,
             static_data,
-            lp_solver,
+            &lp_epoch,
             root_lb,
             root_ub,
             conflicts,
@@ -370,6 +373,8 @@ pub(super) fn dispatch_tree_round(
     let (cached_lb, cached_ub, cached_conflicts) =
         pool.refresh_cached_refs(root_lb, root_ub, conflicts);
     let snap = RoundSnapshot {
+        lp_epoch,
+        root_basis,
         root_lb: cached_lb,
         root_ub: cached_ub,
         conflicts: cached_conflicts,

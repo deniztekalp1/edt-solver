@@ -19,6 +19,8 @@ use crate::search::restart::{
 };
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
+use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::tree_state::DomainProp;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
     to_min_obj,
@@ -61,7 +63,7 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> Serial
         return SerialPop::Break;
     }
     st.nodes_processed += 1;
-    crate::work::add((st.lp.num_rows + st.lp.num_cols + 64) as u64);
+    crate::work::add((st.lp().num_rows + st.lp().num_cols + 64) as u64);
     let max_d = &mut st.metrics.telemetry.search.max_depth;
     *max_d = (*max_d).max(node.depth as usize);
     if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
@@ -70,7 +72,7 @@ fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> Serial
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
             st.nodes_processed,
             st.open_nodes.len(),
-            st.lp
+            st.lp()
                 .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
             st.inc.orig_obj,
             st.metrics.lp_iters,
@@ -134,7 +136,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         (&st.node_lb, &st.node_ub),
     );
 
-    match propagate_serial_node_domains(env, st, dbg_in_node) {
+    match st.propagate_serial_node_domains(env, dbg_in_node) {
         DomainProp::Feasible => {}
         DomainProp::FbbtInfeasible => {
             return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, true);
@@ -161,17 +163,26 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.obj_is_integral,
     );
     let lp_mark = ProfileMark::start();
-    let warm_basis = match node.basis.as_ref() {
-        Some(nb) => Some(nb.resolve(&mut st.basis_unpack_buf)),
-        None => st.root_basis.as_deref(),
-    };
+    let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
+        node.basis.as_ref(),
+        st.root_basis.as_deref(),
+        true,
+        &st.lp_epoch,
+        &mut st.basis_unpack_buf,
+    );
     let lp_out = solve_node_lp_with_retry(
         &mut st.lp_solver,
-        &st.lp,
+        &st.lp_epoch.lp,
         (&st.node_lb, &st.node_ub),
         warm_basis,
         &lp_cfg,
         env.budget,
+    );
+    record_basis_migration_tel(
+        &mut st.metrics.telemetry.lp_epochs,
+        resolve_kind,
+        lp_out.iters,
+        lp_out.safe_dual_tel.refactorizations,
     );
     st.metrics
         .profiler
@@ -295,7 +306,7 @@ fn handle_serial_integral_leaf(
         orig_problem: env.orig_problem,
         reduced: &st.reduced,
         map: &st.map,
-        lp: &st.lp,
+        lp: &st.lp_epoch.lp,
         int_vars: &st.int_vars,
         obj_is_integral: env.obj_is_integral,
         budget: env.budget,
@@ -580,6 +591,7 @@ fn apply_serial_branch_decision(
                 st.plunge_steps = 0;
                 return LoopControl::Continue;
             }
+            let active_cuts = Arc::clone(&st.lp_epoch.active_cuts);
             let meta = BranchParentMeta {
                 parent_id: node_id,
                 bvar: var,
@@ -588,6 +600,7 @@ fn apply_serial_branch_decision(
                 dual_bound: node_safe_min_dual,
                 parent_lp_obj: node_lp_min_obj,
                 basis: &child_basis,
+                active_cuts: &active_cuts,
             };
             push_serial_branch_children(
                 env,
@@ -600,50 +613,4 @@ fn apply_serial_branch_decision(
             LoopControl::Continue
         }
     }
-}
-
-enum DomainProp {
-    Feasible,
-    FbbtInfeasible,
-    SymmetryPruned,
-}
-
-fn propagate_serial_node_domains(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    dbg_in_node: bool,
-) -> DomainProp {
-    let prop_mark = ProfileMark::start();
-    let fbbt_ok = st.fbbt.propagate_trailed(
-        &st.reduced,
-        &st.lp,
-        &mut st.node_lb,
-        &mut st.node_ub,
-        &st.node_changes_buf,
-        &mut st.conflicts,
-    );
-    st.metrics
-        .profiler
-        .record(ProfileComponent::Propagation, prop_mark);
-    if !fbbt_ok {
-        return DomainProp::FbbtInfeasible;
-    }
-    if st.symmetry.has_node_lex_symmetry() {
-        let sym_mark = ProfileMark::start();
-        let sym_ok = st.symmetry.propagate_node(
-            &st.reduced,
-            &st.lp,
-            &mut st.fbbt,
-            &mut st.conflicts,
-            (&mut st.node_lb, &mut st.node_ub),
-            (dbg_in_node, env.debug_sol, &st.map.reduced_to_orig),
-        );
-        st.metrics
-            .profiler
-            .record(ProfileComponent::SymmetryProp, sym_mark);
-        if !sym_ok {
-            return DomainProp::SymmetryPruned;
-        }
-    }
-    DomainProp::Feasible
 }
