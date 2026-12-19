@@ -13,6 +13,7 @@ mod cmir_agg;
 mod cover;
 mod flow_cover;
 mod gmi;
+mod gmi_tableau;
 mod implied_bound;
 mod manage;
 mod mcf;

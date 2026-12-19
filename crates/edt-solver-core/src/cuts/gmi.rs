@@ -1,5 +1,8 @@
 //! Gomory Mixed-Integer (GMI) tableau cutting-plane separator.
 
+use crate::cuts::gmi_tableau::{
+    TableauExtractSpec, TableauRowCert, TableauScratch, extract_tableau_row,
+};
 use crate::cuts::pool::{
     CutContext, DenseAcc, finalize_and_filter_cut_with_bounds, var_lb, var_ub,
 };
@@ -28,7 +31,7 @@ fn collect_frac_rows_and_factorize(
 ) -> Option<(Vec<FracRow>, BasisFactor)> {
     let n = ctx.lp.num_cols;
     let m = ctx.lp.num_rows;
-    let mut frac_rows: Vec<(usize, usize, f64)> = Vec::new();
+    let mut frac_rows: Vec<FracRow> = Vec::new();
     for (p, &v) in basis.basic_vars.iter().enumerate() {
         if v < n && ctx.is_int[v] {
             let x = ctx.primal[v];
@@ -47,7 +50,7 @@ fn collect_frac_rows_and_factorize(
     frac_rows.truncate(max_frac_rows);
 
     let mut factor = BasisFactor::new(m);
-    let fac_res = factor.factorize(m, |pos, col_out| {
+    let fac_res = factor.factorize_exact(m, |pos, col_out| {
         let v = basis.basic_vars[pos];
         if v < n {
             for idx in ctx.lp.col_starts[v]..ctx.lp.col_starts[v + 1] {
@@ -64,69 +67,13 @@ fn collect_frac_rows_and_factorize(
     Some((frac_rows, factor))
 }
 
-fn extract_tableau_row(
-    lp: &LpProblem,
-    basis: &Basis,
-    rho: &SparseVec,
-    include_fixed_structural: bool,
-    alpha_acc: &mut DenseAcc,
-) -> bool {
-    let n = lp.num_cols;
-    alpha_acc.clear();
-
-    for (&r, &rho_r) in rho.indices.iter().zip(rho.values.iter()) {
-        if !rho_r.is_finite() || rho_r.abs() > 1e8 {
-            return false;
-        }
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            let c = lp.row_cols[pos];
-            let status = basis.var_status[c];
-            if status.is_basic() {
-                continue;
-            }
-            let contrib = rho_r * lp.row_vals[pos];
-            if include_fixed_structural || status.is_nb_active() {
-                alpha_acc.add(c, contrib);
-            } else if status == VarStatus::FIXED {
-                let width = (lp.col_ub[c] - lp.col_lb[c]).abs();
-                if !lp.col_lb[c].is_finite()
-                    || !lp.col_ub[c].is_finite()
-                    || contrib.abs() * width > 1e-12
-                {
-                    return false;
-                }
-            }
-        }
-        let logical = n + r;
-        let lstatus = basis.var_status[logical];
-        if lstatus.is_nb_active() {
-            alpha_acc.add(logical, -rho_r);
-        } else if lstatus == VarStatus::FIXED {
-            let width = (lp.row_rhs[r] - lp.row_lhs[r]).abs();
-            if !lp.row_lhs[r].is_finite()
-                || !lp.row_rhs[r].is_finite()
-                || rho_r.abs() * width > 1e-12
-            {
-                return false;
-            }
-        }
-    }
-
-    for &j in &alpha_acc.idx {
-        let a = alpha_acc.vals[j];
-        if !a.is_finite() || a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a != 0.0) {
-            return false;
-        }
-    }
-    true
-}
-
 #[derive(Clone, Copy)]
 struct GmiTerm {
     j: usize,
     a_bar: f64,
     bound_val: f64,
     is_lower: bool,
+    unbdd_err: f64,
 }
 
 fn gmi_gamma(a_bar: f64, f0: f64, y_is_int: bool) -> f64 {
@@ -203,6 +150,7 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
         a_bar,
         bound_val,
         is_lower,
+        unbdd_err,
     } = term;
     if !bound_val.is_finite() {
         return false;
@@ -218,7 +166,21 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
             && (bound_val - bound_val.round()).abs() <= 1e-9
     };
 
-    let gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
+    let mut gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
+    if unbdd_err > 0.0 {
+        gamma += (unbdd_err / acc.f0.min(1.0 - acc.f0)) * (1.0 + 1e-6);
+    }
+    if gamma > 0.0 {
+        let (lo, hi) = if j < n {
+            (acc.col_lb[j], acc.col_ub[j])
+        } else {
+            let r = j - n;
+            (lp.row_lhs[r], lp.row_rhs[r])
+        };
+        if !lo.is_finite() || !hi.is_finite() {
+            gamma *= 1.0 + 16.0 * f64::EPSILON;
+        }
+    }
     if !gamma.is_finite() || gamma < 0.0 {
         return false;
     }
@@ -239,7 +201,7 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
             acc.cut_acc.add(lp.row_cols[pos], sign * lp.row_vals[pos]);
         }
     }
-    gamma <= crate::cuts::DROP_COEFF_TOL || acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
+    acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
 }
 
 pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut Vec<Cut>) {
@@ -253,23 +215,33 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
     };
 
     let mut rho = SparseVec::default();
-    let mut alpha_acc = DenseAcc::new(n + m);
+    let mut scratch = TableauScratch::new(n, m);
     let mut cut_acc = DenseAcc::new(n);
     let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
 
     for (p, v_p, _) in frac_rows {
         let x_p = ctx.primal[v_p];
-        let f0 = x_p - x_p.floor();
-        if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
-            continue;
-        }
-        factor.btran_unit(p, &mut rho);
+        factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
-        if rho.is_empty() || !extract_tableau_row(ctx.lp, basis, &rho, false, &mut alpha_acc) {
+        if rho.is_empty() {
             continue;
         }
-        work = work.saturating_add(alpha_acc.idx.len() as u64 + 1);
-        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, f0, &alpha_acc, &mut cut_acc) {
+        let spec = TableauExtractSpec {
+            lp: ctx.lp,
+            basis,
+            col_lb: &ctx.lp.col_lb,
+            col_ub: &ctx.lp.col_ub,
+            node_lb: &ctx.lp.col_lb,
+            node_ub: &ctx.lp.col_ub,
+            target_pos: p,
+            target_primal: x_p,
+            include_fixed_structural: false,
+        };
+        let Some(cert) = extract_tableau_row(&spec, &rho, &mut scratch) else {
+            continue;
+        };
+        work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
+        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, cert, &scratch, &mut cut_acc) {
             work = work.saturating_add(cut.cols.len() as u64 + 1);
             out.push(cut);
         }
@@ -280,22 +252,27 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
 fn build_gmi_cut_from_row(
     ctx: &CutContext<'_>,
     basis: &Basis,
-    f0: f64,
-    alpha_acc: &DenseAcc,
+    cert: TableauRowCert,
+    scratch: &TableauScratch,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
+    let f0 = cert.f0;
+    let gmi_resid = cert.row_err / f0.min(1.0 - f0);
+    if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
+        return None;
+    }
     cut_acc.clear();
     let mut acc = GmiAccum {
         col_lb: &ctx.lp.col_lb,
         col_ub: &ctx.lp.col_ub,
         f0,
         cut_acc,
-        cut_rhs: -1.0_f64,
-        total_relax: 0.0_f64,
+        cut_rhs: -1.0_f64 + gmi_resid,
+        total_relax: gmi_resid,
     };
 
-    for &j in &alpha_acc.idx {
-        let alpha = alpha_acc.vals[j];
+    for &j in &scratch.alpha.idx {
+        let alpha = scratch.alpha.vals[j];
         if alpha == 0.0 {
             continue;
         }
@@ -304,6 +281,7 @@ fn build_gmi_cut_from_row(
             VarStatus::AT_UPPER => (-alpha, var_ub(ctx.lp, j), false),
             _ => return None,
         };
+        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, &ctx.lp.col_lb, &ctx.lp.col_ub, j);
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -311,6 +289,7 @@ fn build_gmi_cut_from_row(
                 a_bar,
                 bound_val,
                 is_lower,
+                unbdd_err,
             },
             &mut acc,
         ) {
@@ -354,27 +333,34 @@ pub(super) fn separate_gmi_cuts_global_certified(
     };
 
     let mut rho = SparseVec::default();
-    let mut alpha_acc = DenseAcc::new(n + m);
+    let mut scratch = TableauScratch::new(n, m);
     let mut cut_acc = DenseAcc::new(n);
     let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
 
     for (p, v_p, _) in frac_rows {
         let x_p = ctx.primal[v_p];
-        let f0 = x_p - x_p.floor();
-        if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
-            continue;
-        }
-        factor.btran_unit(p, &mut rho);
+        factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
         let Some(row_scope) = certify_tableau_row_scopes(ctx.lp, basis, &rho, guard) else {
             continue;
         };
-        if !extract_tableau_row(ctx.lp, basis, &rho, true, &mut alpha_acc) {
+        let spec = TableauExtractSpec {
+            lp: ctx.lp,
+            basis,
+            col_lb: guard.global_lb,
+            col_ub: guard.global_ub,
+            node_lb: guard.node_lb,
+            node_ub: guard.node_ub,
+            target_pos: p,
+            target_primal: x_p,
+            include_fixed_structural: true,
+        };
+        let Some(cert) = extract_tableau_row(&spec, &rho, &mut scratch) else {
             continue;
-        }
-        work = work.saturating_add(alpha_acc.idx.len() as u64 + 1);
+        };
+        work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
         if let Some(mut cut) =
-            build_global_gmi_cut_from_row(ctx, basis, guard, f0, &alpha_acc, &mut cut_acc)
+            build_global_gmi_cut_from_row(ctx, basis, guard, cert, &scratch, &mut cut_acc)
         {
             cut.family = Component::Gmi.as_str();
             work = work.saturating_add(cut.cols.len() as u64 + 1);
@@ -422,12 +408,22 @@ fn certify_tableau_row_scopes(
 
 enum GlobalNonbasicShift {
     Reject,
-    SkipGlobalFixed,
+    SkipGlobalFixed(f64),
     Shift {
         a_bar: f64,
         bound_val: f64,
         is_lower: bool,
     },
+}
+
+fn bound_match_ok(alpha: f64, node_b: f64, global_b: f64, x: f64) -> bool {
+    let b_diff = (node_b - global_b).abs();
+    let x_diff = (x - global_b).abs();
+    global_b.is_finite()
+        && b_diff <= 1e-9
+        && alpha.abs() * b_diff <= 1e-12
+        && x_diff <= 1e-6
+        && alpha.abs() * x_diff <= 1e-6
 }
 
 fn resolve_global_nonbasic_shift(
@@ -460,7 +456,7 @@ fn resolve_global_nonbasic_shift(
     let x = ctx.primal[j];
     match basis.var_status[j] {
         VarStatus::AT_LOWER => {
-            if g_lb.is_finite() && (n_lb - g_lb).abs() <= 1e-9 && (x - g_lb).abs() <= 1e-6 {
+            if bound_match_ok(alpha, n_lb, g_lb, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: alpha,
                     bound_val: g_lb,
@@ -471,7 +467,7 @@ fn resolve_global_nonbasic_shift(
             }
         }
         VarStatus::AT_UPPER => {
-            if g_ub.is_finite() && (n_ub - g_ub).abs() <= 1e-9 && (x - g_ub).abs() <= 1e-6 {
+            if bound_match_ok(alpha, n_ub, g_ub, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: -alpha,
                     bound_val: g_ub,
@@ -485,21 +481,21 @@ fn resolve_global_nonbasic_shift(
             if (n_ub - n_lb).abs() > 1e-9 {
                 return GlobalNonbasicShift::Reject;
             }
+            let fix_err = alpha.abs() * (g_ub - g_lb).abs();
             if g_lb.is_finite()
                 && g_ub.is_finite()
                 && (g_ub - g_lb).abs() <= 1e-9
-                && alpha.abs() * (g_ub - g_lb).abs() <= 1e-12
-                && (n_lb - g_lb).abs() <= 1e-9
-                && (x - g_lb).abs() <= 1e-6
+                && fix_err <= 1e-12
+                && bound_match_ok(alpha, n_lb, g_lb, x)
             {
-                GlobalNonbasicShift::SkipGlobalFixed
-            } else if g_lb.is_finite() && (n_lb - g_lb).abs() <= 1e-9 && (x - g_lb).abs() <= 1e-6 {
+                GlobalNonbasicShift::SkipGlobalFixed(fix_err)
+            } else if bound_match_ok(alpha, n_lb, g_lb, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: alpha,
                     bound_val: g_lb,
                     is_lower: true,
                 }
-            } else if g_ub.is_finite() && (n_ub - g_ub).abs() <= 1e-9 && (x - g_ub).abs() <= 1e-6 {
+            } else if bound_match_ok(alpha, n_ub, g_ub, x) {
                 GlobalNonbasicShift::Shift {
                     a_bar: -alpha,
                     bound_val: g_ub,
@@ -517,35 +513,50 @@ fn build_global_gmi_cut_from_row(
     ctx: &CutContext<'_>,
     basis: &Basis,
     guard: &GlobalGmiGuard<'_>,
-    f0: f64,
-    alpha_acc: &DenseAcc,
+    cert: TableauRowCert,
+    scratch: &TableauScratch,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
+    let f0 = cert.f0;
+    let inv_f = 1.0 / f0.min(1.0 - f0);
+    let gmi_resid = cert.row_err * inv_f;
+    if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
+        return None;
+    }
     cut_acc.clear();
     let mut acc = GmiAccum {
         col_lb: guard.global_lb,
         col_ub: guard.global_ub,
         f0,
         cut_acc,
-        cut_rhs: -1.0_f64,
-        total_relax: 0.0_f64,
+        cut_rhs: -1.0_f64 + gmi_resid,
+        total_relax: gmi_resid,
     };
 
-    for &j in &alpha_acc.idx {
-        let alpha = alpha_acc.vals[j];
+    for &j in &scratch.alpha.idx {
+        let alpha = scratch.alpha.vals[j];
         if alpha == 0.0 {
             continue;
         }
         let (a_bar, bound_val, is_lower) =
             match resolve_global_nonbasic_shift(ctx, basis, guard, j, alpha) {
                 GlobalNonbasicShift::Reject => return None,
-                GlobalNonbasicShift::SkipGlobalFixed => continue,
+                GlobalNonbasicShift::SkipGlobalFixed(fix_err) => {
+                    let relax = fix_err * inv_f;
+                    acc.cut_rhs += relax;
+                    acc.total_relax += relax;
+                    if acc.total_relax >= 1.0 - 1e-6 {
+                        return None;
+                    }
+                    continue;
+                }
                 GlobalNonbasicShift::Shift {
                     a_bar,
                     bound_val,
                     is_lower,
                 } => (a_bar, bound_val, is_lower),
             };
+        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, guard.global_lb, guard.global_ub, j);
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -553,6 +564,7 @@ fn build_global_gmi_cut_from_row(
                 a_bar,
                 bound_val,
                 is_lower,
+                unbdd_err,
             },
             &mut acc,
         ) {

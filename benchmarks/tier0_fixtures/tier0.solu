@@ -9,4 +9,5 @@
 =opt= allint_scaled_residual_drop -103
 =opt= probe_lift_lost_term 11
 =opt= gmi_tiny_nonbasic_large_range 0
+=opt= gmi_btran_small_multiplier 0
 
