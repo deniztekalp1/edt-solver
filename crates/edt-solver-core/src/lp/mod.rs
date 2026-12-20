@@ -15,6 +15,7 @@ pub mod model;
 mod pricing;
 pub mod probe;
 mod safe_dual;
+mod safe_dual_csr;
 
 pub use basis_compact::{NodeBasis, PackedBasis, remap_basis_to_epoch};
 pub use crossover::solve_lp_barrier_with_crossover;
@@ -23,8 +24,8 @@ pub use dual_simplex::DualSimplexSolver;
 pub use model::ScaledLpModel;
 pub use probe::{LpProbeOutcome, ProbeParentSnapshot};
 pub(crate) use safe_dual::{
-    SafeDualInput, clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
-    try_recover_safe_dual,
+    SafeDualInput, add_directed, clamp_row_dual, compute_safe_dual_bound,
+    compute_unscaled_rc_and_safe_dual_stats, term_bound_down, try_recover_safe_dual,
 };
 
 use std::sync::Arc;
@@ -275,6 +276,8 @@ pub struct LpConfig {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     /// Attempt cheap dual-certificate recovery before rebuilding LU for safe dual bounds.
     pub recover_safe_dual_before_refactor: bool,
+    /// Skip Neumaier-Shcherbina safe dual certification (ONLY for non-certifying primal heuristics).
+    pub skip_safe_dual: bool,
 }
 
 impl Default for LpConfig {
@@ -289,6 +292,7 @@ impl Default for LpConfig {
             dual_obj_cutoff: None,
             cancel_flag: None,
             recover_safe_dual_before_refactor: false,
+            skip_safe_dual: false,
         }
     }
 }

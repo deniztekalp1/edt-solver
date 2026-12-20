@@ -6,7 +6,7 @@ use crate::cuts::RootCutCache;
 use crate::cuts::pool::eval_min_obj;
 use crate::cuts::shadow::ShadowCutPool;
 use crate::lp::{Basis, LpProblem, ReusableLp, VarStatus, csr_to_csc};
-use crate::stats::SubsystemTelemetry;
+use crate::stats::{RootCutStopReason, SubsystemTelemetry};
 
 pub(super) const TINY_ROW_CLIQUE_THRESHOLD: usize = 100;
 pub(super) const MAX_STALL_ROUNDS_ZERO_OBJ: usize = 2;
@@ -126,7 +126,7 @@ pub(super) struct RoundOutcome {
 /// Loop continuation decision after an `Optimal` cutting-plane round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RoundDecision {
-    Stop,
+    Stop(RootCutStopReason),
     Continue,
     ContinueProductive,
 }
@@ -295,7 +295,7 @@ impl CutLoopState {
 
         let (frac_count, total_frac) = fractionality_stats(&self.cur_primal, is_int);
         if frac_count == 0 {
-            return RoundDecision::Stop;
+            return RoundDecision::Stop(RootCutStopReason::Integral);
         }
 
         self.obj_hist.push(outcome.new_obj);
@@ -304,7 +304,7 @@ impl CutLoopState {
         if self.tailoff_window > 0 && total > scale && self.obj_hist.len() > self.tailoff_window {
             let prev_w = self.obj_hist[self.obj_hist.len() - 1 - self.tailoff_window];
             if outcome.new_obj - prev_w <= self.tailoff_min_frac * total {
-                return RoundDecision::Stop;
+                return RoundDecision::Stop(RootCutStopReason::Tailoff);
             }
             return RoundDecision::ContinueProductive;
         }
@@ -348,11 +348,14 @@ impl CutLoopState {
         } else {
             MAX_STALL_ROUNDS_BASE
         };
-        if self.stall_rounds >= MAX_STALL_ROUNDS_DEGEN
-            || self.frac_stall_rounds >= stall_base
-            || round_budget.elapsed_fraction(time_budget_s) > MAX_STALL_TIME_FRAC
-        {
-            return RoundDecision::Stop;
+        if self.stall_rounds >= MAX_STALL_ROUNDS_DEGEN {
+            return RoundDecision::Stop(RootCutStopReason::StallRounds);
+        }
+        if self.frac_stall_rounds >= stall_base {
+            return RoundDecision::Stop(RootCutStopReason::StallFracRounds);
+        }
+        if round_budget.elapsed_fraction(time_budget_s) > MAX_STALL_TIME_FRAC {
+            return RoundDecision::Stop(RootCutStopReason::StallTimeFrac);
         }
         if self.stall_rounds >= stall_base {
             let degen_allowed = self.orig_num_rows <= MAX_DEGEN_STALL_ROWS
@@ -360,8 +363,11 @@ impl CutLoopState {
                     || (prev_obj.abs() > 1e-6
                         && outcome.mean_efficacy >= MIN_DEGEN_MEAN_EFFICACY
                         && self.stall_cuts_applied <= self.max_stall_cuts));
-            if !degen_allowed || self.stall_lp_iters > MAX_STALL_LP_ITERS {
-                return RoundDecision::Stop;
+            if !degen_allowed {
+                return RoundDecision::Stop(RootCutStopReason::StallDegenDisallowed);
+            }
+            if self.stall_lp_iters > MAX_STALL_LP_ITERS {
+                return RoundDecision::Stop(RootCutStopReason::StallLpIters);
             }
         }
         RoundDecision::Continue
@@ -591,4 +597,41 @@ fn compact_lp_and_basis(lp: &mut LpProblem, basis: &mut Basis, keep_row: &[bool]
     basis.basic_vars = new_basic_vars;
     basis.var_status = new_var_status;
     basis.dse_weights = Some(new_dse);
+}
+
+pub(super) fn purge_prior_lp_cuts(
+    lp: &mut LpProblem,
+    basis: &mut Basis,
+    cache: &mut RootCutCache,
+    orig_num_rows: usize,
+    pool_enabled: bool,
+    shadow: Option<&mut ShadowCutPool>,
+) {
+    if lp.num_rows <= orig_num_rows {
+        return;
+    }
+    let mut prior_fams: Vec<&'static str> = (orig_num_rows..lp.num_rows)
+        .map(|r| {
+            cache
+                .active
+                .row_cuts
+                .get(r - orig_num_rows)
+                .and_then(|&id| cache.pool.get(id))
+                .map_or("prior", |c| c.family)
+        })
+        .collect();
+    let sf = shadow.map(|s| (s, &mut prior_fams));
+    purge_pool_cuts_with_duals(
+        lp,
+        basis,
+        cache,
+        PurgeParams {
+            orig_num_rows,
+            min_lp_age: 0,
+            protect_degenerate: false,
+            retain_in_pool: pool_enabled,
+        },
+        sf,
+        None,
+    );
 }

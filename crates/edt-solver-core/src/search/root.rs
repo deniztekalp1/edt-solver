@@ -12,7 +12,9 @@ use crate::search::fbbt::FbbtWork;
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
-use crate::search::root_local_mip::run_pre_lp_local_mip;
+use crate::search::root_local_mip::{
+    run_pre_lp_cdsearch, run_pre_lp_local_mip, try_finish_pre_lp_trivial_optimal,
+};
 use crate::search::root_lp::{
     finish_root_dual_cutoff, finish_root_infeasible, finish_root_lp_stopped,
     resolve_unbounded_root_lp, solve_root_lp_dispatch,
@@ -143,14 +145,12 @@ fn paranoia_check_root_state(
     }
 }
 
-/// Runs the root-node loop (including up to `MAX_ROOT_RESTARTS` re-presolve restarts).
-pub(super) fn solve_root_with_restarts(
+fn init_root_state<'a, 'b>(
     env: &RootEnv<'_>,
     prob: SearchProblem<'_>,
-    trace: &mut TraceLog<'_>,
-    mut cut_hook: Option<CutHook<'_>>,
-) -> RootOutcome {
-    let mut st = RootState {
+    trace: &'a mut TraceLog<'b>,
+) -> RootState<'a, 'b> {
+    RootState {
         reduced: prob.reduced.clone(),
         map: prob.map.clone(),
         init_conflicts: prob.initial_conflicts.to_vec(),
@@ -164,7 +164,17 @@ pub(super) fn solve_root_with_restarts(
         shadow: env.config.shadow_cut_pool.then(ShadowCutPool::new),
         model_generation: 0,
         cut_cache: RootCutCache::default(),
-    };
+    }
+}
+
+/// Runs the root-node loop (including up to `MAX_ROOT_RESTARTS` re-presolve restarts).
+pub(super) fn solve_root_with_restarts(
+    env: &RootEnv<'_>,
+    prob: SearchProblem<'_>,
+    trace: &mut TraceLog<'_>,
+    mut cut_hook: Option<CutHook<'_>>,
+) -> RootOutcome {
+    let mut st = init_root_state(env, prob, trace);
 
     let finish_root = |shadow: Option<ShadowCutPool>, mut out: Box<SearchOutput>| {
         if let Some(s) = shadow {
@@ -248,10 +258,10 @@ pub(super) fn solve_root_with_restarts(
             Err(out) => return finish_root(st.shadow, out),
         };
         st.root_rc_fixed_any |= total_rc_fixed > 0;
-
         match try_root_restart(env, &mut st, &iter.lp, total_rc_fixed, restart_idx) {
             RestartAction::Restart => {
                 restart_idx += 1;
+                st.metrics.telemetry.search.root_restarts += 1;
             }
             RestartAction::Finished(out) => return finish_root(st.shadow, out),
             RestartAction::Proceed => {
@@ -312,6 +322,10 @@ fn solve_root_lp_phase(
     if restart_idx == 0 {
         run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
         run_pre_lp_local_mip(env, st, &lean_lp, &int_vars);
+        run_pre_lp_cdsearch(env, st, &lean_lp, &int_vars);
+        if let Some(early) = try_finish_pre_lp_trivial_optimal(env, st, &lean_lp) {
+            return Err(early);
+        }
     }
 
     let root_work0 = crate::work::current();

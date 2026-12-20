@@ -10,6 +10,8 @@
 
 mod bound_chain;
 mod branching;
+mod cdsearch;
+mod cdsearch_prop;
 mod conflict;
 mod conflict_farkas;
 mod conflict_trail;
@@ -461,6 +463,8 @@ pub fn run_branch_and_bound_with_trace(
         match maybe_run_search_restart(&env, &mut st) {
             RestartExec::TreeFinished => break,
             RestartExec::Restarted => {
+                st.metrics.telemetry.search.tree_restarts =
+                    st.metrics.telemetry.search.tree_restarts.saturating_add(1);
                 st.emit_dual_bound_and_heartbeat(&env);
                 continue;
             }

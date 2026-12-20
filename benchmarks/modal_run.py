@@ -145,6 +145,26 @@ NAMED_PANELS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+def _load_anchor60_panel(root: Path = ROOT) -> tuple[str, ...]:
+    order_path = root / "benchmarks" / "studies" / "tier2_stratified_order.json"
+    if not order_path.exists():
+        return ()
+    try:
+        data = json.loads(order_path.read_text(encoding="utf-8"))
+        names = data.get("anchor_60") or []
+        return tuple(
+            n if n.endswith(".mps.gz") or n.endswith(".mps") else f"{n}.mps.gz"
+            for n in names
+            if isinstance(n, str) and n.strip()
+        )
+    except (OSError, json.JSONDecodeError):
+        return ()
+
+
+if _load_anchor60_panel():
+    NAMED_PANELS["anchor_60"] = _load_anchor60_panel()
+
+
 SOURCE_INCLUDE_FILES = ("Cargo.toml", "Cargo.lock")
 SOURCE_INCLUDE_DIRS = ("crates",)
 
@@ -235,7 +255,7 @@ def parse_solver_list(raw: str) -> list[str]:
     solvers = [s.strip() for s in raw.split(",") if s.strip()]
     if not solvers:
         raise ValueError("Solver list must not be empty")
-    allowed = {"edt-solver", "highs", "scip"}
+    allowed = {"edt-solver", "highs", "scip", "popso"}
     unknown = [s for s in solvers if s not in allowed]
     if unknown:
         raise ValueError(f"Unsupported Modal solvers: {unknown}; supported: {sorted(allowed)}")
@@ -260,10 +280,22 @@ def read_cpu_model_linux() -> str:
     try:
         for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.lower().startswith("model name"):
-                return line.split(":", 1)[1].strip()
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    return val
     except OSError:
         pass
-    return platform.processor() or platform.machine()
+    try:
+        proc = subprocess.run(["lscpu"], capture_output=True, text=True, timeout=3, check=False)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.lower().startswith("model name:"):
+                    val = line.split(":", 1)[1].strip()
+                    if val and val != "-":
+                        return val
+    except OSError:
+        pass
+    return platform.processor() or platform.machine() or "unknown"
 
 
 def remap_artifact_path(
@@ -539,9 +571,10 @@ if modal is not None:
             "unzip",
         )
         .micromamba_install("highs", "scip", channels=["conda-forge"])
+        .pip_install("popso==0.17.7")
         .run_commands(
             SOLCHECKER_BUILD_CMD,
-            "which highs && highs --version | head -n 1 && which scip && scip --version | head -n 1 && test -x /usr/local/bin/solchecker",
+            "which highs && highs --version | head -n 1 && which scip && scip --version | head -n 1 && which popso && popso --version | head -n 1 && test -x /usr/local/bin/solchecker",
         )
         .env(
             {

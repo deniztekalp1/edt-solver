@@ -533,6 +533,10 @@ fn check_parallel_err(
             return None;
         }
     }
+    let rep_err = err_bound / scale.abs();
+    if !rep_err.is_finite() || rep_err > 1e-9 {
+        return None;
+    }
     Some(err_bound)
 }
 

@@ -15,6 +15,7 @@ pub mod row_activity;
 pub mod search;
 pub mod solve;
 pub mod stats;
+mod stats_telemetry;
 pub mod toggles;
 pub mod trace_log;
 pub mod types;

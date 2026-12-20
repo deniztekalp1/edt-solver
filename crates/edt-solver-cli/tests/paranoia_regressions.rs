@@ -82,6 +82,32 @@ fn mps_parser_regressions_solve_to_expected_outcomes() {
             SolveStatus::Optimal,
             Some(-0.75),
         ),
+        (
+            "single_lock_tiny_unfavorable_cost.mps",
+            SolveStatus::Optimal,
+            Some(100.0),
+        ),
+        ("vub_dual_agg_pos.mps", SolveStatus::Optimal, Some(-1.0)),
+        (
+            "vub_dual_agg_neg_tiny_cost.mps",
+            SolveStatus::Optimal,
+            Some(0.0),
+        ),
+        (
+            "vub_dual_agg_scaled_cancellation.mps",
+            SolveStatus::Optimal,
+            Some(-5.0),
+        ),
+        (
+            "implications_scaled_cancellation.mps",
+            SolveStatus::Optimal,
+            Some(-4.5),
+        ),
+        (
+            "coeff_lift_scaled_cancellation.mps",
+            SolveStatus::Optimal,
+            Some(-10.0),
+        ),
     ];
 
     for &(file, expected_status, expected_obj) in cases {
@@ -104,5 +130,48 @@ fn mps_parser_regressions_solve_to_expected_outcomes() {
                 "{file}: expected obj {exp}, got {got}"
             );
         }
+    }
+}
+
+#[test]
+fn scaled_cancellation_presolve_regressions_preserve_paranoia_witnesses() {
+    let reg_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("regressions");
+    let cases: &[(&str, &[&str], f64)] = &[
+        (
+            "vub_dual_agg_scaled_cancellation.mps",
+            &["X1", "X2", "X4", "X5"],
+            -5.0,
+        ),
+        ("implications_scaled_cancellation.mps", &["Y", "Z"], -4.5),
+    ];
+    for &(file, ones, expected_obj) in cases {
+        let parsed = read_mps_file(&reg_dir.join(file));
+        assert!(parsed.is_ok(), "failed to parse {file}: {:?}", parsed.err());
+        let Ok(prob) = parsed else {
+            continue;
+        };
+        let vals: Vec<f64> = prob
+            .vars
+            .iter()
+            .map(|v| f64::from(u8::from(ones.contains(&v.name.as_str()))))
+            .collect();
+        let dbg = DebugSolution::new(vals, 1e-6);
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                debug_solution: Some(dbg),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::Optimal, "{file}");
+        let got = out.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!(
+            (got - expected_obj).abs() <= 1e-6,
+            "{file}: expected {expected_obj}, got {got}"
+        );
     }
 }

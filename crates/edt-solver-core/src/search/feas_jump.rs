@@ -930,6 +930,7 @@ pub(super) fn try_lp_continuous_repair(
         max_iters,
         time_limit_s: budget.lp_time_limit_s(0.25),
         seed,
+        skip_safe_dual: true,
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(&fix_lb, &fix_ub, None, &lp_cfg);

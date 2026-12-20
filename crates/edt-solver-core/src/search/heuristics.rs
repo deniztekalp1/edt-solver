@@ -288,6 +288,7 @@ fn repair_rounded_candidate(
         time_limit_s: ctx.budget.lp_time_limit_s(0.25),
         seed: ctx.seed,
         dual_obj_cutoff: cutoff,
+        skip_safe_dual: true,
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(repair_lb, repair_ub, Some(ctx.basis), &cfg);
@@ -452,6 +453,7 @@ pub fn polish_binary_incumbent(
             .budget
             .lp_time_limit_s((ctx.budget.remaining_secs() * 0.25).max(0.01)),
         seed: ctx.seed,
+        skip_safe_dual: true,
         ..LpConfig::default()
     };
     let base_sol = lean_solver.solve_with_bounds(&polish_lb, &polish_ub, None, &base_cfg);
@@ -557,6 +559,7 @@ fn run_polish_1opt_pass(
             time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
             seed: ctx.seed,
             dual_obj_cutoff: Some(st.best_min_obj - 1e-6),
+            skip_safe_dual: true,
             ..LpConfig::default()
         };
         let sol =

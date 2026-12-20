@@ -10,4 +10,10 @@
 =opt= probe_lift_lost_term 11
 =opt= gmi_tiny_nonbasic_large_range 0
 =opt= gmi_btran_small_multiplier 0
+=opt= single_lock_tiny_unfavorable_cost 100
+=opt= vub_dual_agg_pos -1
+=opt= vub_dual_agg_neg_tiny_cost 0
+=opt= vub_dual_agg_scaled_cancellation -5
+=opt= implications_scaled_cancellation -4.5
+=opt= coeff_lift_scaled_cancellation -10
 

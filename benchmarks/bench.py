@@ -2022,12 +2022,340 @@ def run_cbc(mps: Path, time_limit: float, seed: int, workdir: Path) -> tuple[dic
     )
 
 
+POPSO_DEFAULT_REL_GAP = 1e-6
+
+
+def find_popso_bin() -> str | None:
+    found = shutil.which("popso")
+    if found:
+        return found
+    venv_bin = ROOT / ".venv" / "bin" / "popso"
+    if venv_bin.exists() and os.access(venv_bin, os.X_OK):
+        return str(venv_bin)
+    return None
+
+
+def parse_popso_status(raw: str) -> str:
+    up = raw.strip().upper().replace(" ", "_")
+    if up in ("OPTIMAL", "INFEASIBLE", "UNBOUNDED", "INFEASIBLE_OR_UNBOUNDED"):
+        return up
+    if up in ("INF_OR_UNBD", "INFEASIBLE_OR_UNBD", "UNBOUNDED_OR_INFEASIBLE"):
+        return "INFEASIBLE_OR_UNBOUNDED"
+    if up in ("TIME_LIMIT", "TIMELIMIT"):
+        return "TIME_LIMIT"
+    if up in ("NODE_LIMIT", "NODELIMIT"):
+        return "NODE_LIMIT"
+    if up in ("MEM_LIMIT", "MEMORY_LIMIT"):
+        return "MEMORY_LIMIT"
+    if up == "INTERRUPTED":
+        return "INTERRUPTED"
+    return "UNKNOWN"
+
+
+def _parse_finite_float_token(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if s in ("", "-", "none", "null", "inf", "+inf", "-inf", "nan"):
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) else None
+
+
+def parse_popso_log(out: str) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    m_read = re.search(r"read in\s+([0-9.]+)s", out)
+    if m_read:
+        parsed["parse_s"] = float(m_read.group(1))
+
+    m_rootstat = re.search(
+        r"ROOTSTAT\s+bound=(\S+)\s+lp=(\S+)\s+nodelp=(\S+)\s+rounds=(\d+)\s+cuts=(\d+)\s+rows=(\d+)\s+time=([0-9.]+)",
+        out,
+    )
+    if m_rootstat:
+        parsed["root_bound_after_cuts"] = _parse_finite_float_token(m_rootstat.group(1))
+        parsed["root_lp_bound"] = _parse_finite_float_token(m_rootstat.group(2))
+        parsed["root_node_lp_bound"] = _parse_finite_float_token(m_rootstat.group(3))
+        parsed["root_cut_rounds"] = int(m_rootstat.group(4))
+        parsed["cuts_applied"] = int(m_rootstat.group(5))
+        parsed["root_cut_rows"] = int(m_rootstat.group(6))
+        parsed["root_time_s"] = float(m_rootstat.group(7))
+
+    m_rt = re.search(
+        r"Root time:\s*([0-9.]+)s:\s*first LP\s+([0-9.]+),\s*cut separation\s+([0-9.]+),\s*"
+        r"cut re-solves\s+([0-9.]+),\s*rest of the cut loops\s+([0-9.]+),\s*"
+        r"heuristics\s+([0-9.]+),\s*strong branching\s+([0-9.]+),\s*symmetry\s+([0-9.]+),\s*other\s+([0-9.]+)",
+        out,
+    )
+    if m_rt:
+        parsed["root_total_s"] = float(m_rt.group(1))
+        parsed["root_lp_s"] = float(m_rt.group(2))
+        parsed["cut_sep_s"] = float(m_rt.group(3))
+        parsed["cut_resolve_s"] = float(m_rt.group(4))
+        parsed["cut_rest_s"] = float(m_rt.group(5))
+        parsed["cuts_s"] = parsed["cut_sep_s"] + parsed["cut_resolve_s"] + parsed["cut_rest_s"]
+        parsed["heuristics_s"] = float(m_rt.group(6))
+        parsed["strong_branch_time_s"] = float(m_rt.group(7))
+        parsed["symmetry_s"] = float(m_rt.group(8))
+        parsed["root_other_s"] = float(m_rt.group(9))
+
+    m_work = re.search(r"^\s*Work:\s*(\d+)\s*$", out, re.MULTILINE)
+    if m_work:
+        parsed["work_units"] = int(m_work.group(1))
+
+    m_status = re.search(r"^\s*Status:\s*(\S+)\s*$", out, re.MULTILINE)
+    if m_status:
+        parsed["status"] = parse_popso_status(m_status.group(1))
+    m_obj = re.search(r"^\s*Objective:\s*(\S+)\s*$", out, re.MULTILINE)
+    if m_obj:
+        parsed["primal"] = _parse_finite_float_token(m_obj.group(1))
+    m_bnd = re.search(r"^\s*Bound:\s*(\S+)\s*$", out, re.MULTILINE)
+    if m_bnd:
+        parsed["dual"] = _parse_finite_float_token(m_bnd.group(1))
+    m_nodes = re.search(r"^\s*Nodes:\s*(\d+)\s*$", out, re.MULTILINE)
+    if m_nodes:
+        parsed["nodes"] = int(m_nodes.group(1))
+    m_iters = re.search(r"^\s*LP iterations:\s*(\d+)\s*$", out, re.MULTILINE)
+    if m_iters:
+        parsed["lp_iters"] = int(m_iters.group(1))
+    m_time = re.search(r"^\s*Time:\s*([0-9.]+)s", out, re.MULTILINE)
+    if m_time:
+        parsed["internal_time_s"] = float(m_time.group(1))
+    return parsed
+
+
+def parse_popso_sol_file(raw_sol: Path) -> dict[str, float]:
+    vals: dict[str, float] = {}
+    for line in raw_sol.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) >= 2:
+            try:
+                vals[parts[0]] = float(parts[1])
+            except ValueError:
+                continue
+    return vals
+
+
+def build_popso_cmd(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    raw_sol: Path,
+    profile_json: Path,
+    *,
+    rival_gap: float | None = None,
+    popso_bin: str | None = None,
+) -> list[str]:
+    exe = popso_bin or find_popso_bin() or "popso"
+    eff_gap = float(rival_gap) if rival_gap is not None else POPSO_DEFAULT_REL_GAP
+    return [
+        exe,
+        str(mps),
+        "--threads",
+        "1",
+        "--time-limit",
+        str(time_limit),
+        "--seed",
+        str(seed),
+        "--gap",
+        str(eff_gap),
+        "--sol",
+        str(raw_sol),
+        "--profile",
+        str(profile_json),
+        "--verbosity",
+        "1",
+    ]
+
+
+def run_popso(
+    mps: Path,
+    time_limit: float,
+    seed: int,
+    workdir: Path,
+    rival_gap: float | None = None,
+) -> tuple[dict, Path | None]:
+    raw_sol = workdir / "popso_raw.sol"
+    miplib_sol = workdir / "popso.sol"
+    profile_path = workdir / "popso_profile.json"
+    enriched_json_path = workdir / "popso.json"
+    cmd = build_popso_cmd(
+        mps,
+        time_limit,
+        seed,
+        raw_sol,
+        profile_path,
+        rival_gap=rival_gap,
+    )
+    watchdog = max(time_limit + 30.0, 35.0)
+    proc = run_subprocess_measured(cmd, cwd=workdir, timeout_s=watchdog)
+    elapsed = proc.wall_time_s
+    sense = parse_mps_obj_sense(mps)
+    cpu_starved = is_cpu_starved(elapsed, proc.cpu_time_s, threads=1)
+    if proc.timed_out:
+        return (
+            {
+                "status": "TIMEOUT",
+                "primal": None,
+                "dual": None,
+                "nodes": None,
+                "wall_time_s": elapsed,
+                "cpu_time_s": proc.cpu_time_s,
+                "peak_rss_mb": proc.peak_rss_mb,
+                "exit_code": proc.returncode,
+                "signal_name": proc.signal_name,
+                "cpu_starved": cpu_starved,
+                "sense": sense,
+                "error": f"popso watchdog timeout after {watchdog:.1f}s",
+            },
+            None,
+        )
+
+    out = proc.stdout + "\n" + proc.stderr
+    parsed = parse_popso_log(out)
+    profile: dict[str, Any] = {}
+    if profile_path.exists():
+        try:
+            obj = json.loads(profile_path.read_text(encoding="utf-8"))
+            if isinstance(obj, dict):
+                profile = obj
+        except (OSError, json.JSONDecodeError):
+            profile = {}
+
+    if profile or parsed:
+        enriched = dict(profile)
+        enriched["stdout_parsed"] = parsed
+        enriched_json_path.write_text(json.dumps(enriched, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    model_info = profile.get("model") if isinstance(profile.get("model"), dict) else {}
+    pre_info = profile.get("presolve") if isinstance(profile.get("presolve"), dict) else {}
+    run_info = profile.get("run") if isinstance(profile.get("run"), dict) else {}
+
+    if isinstance(model_info.get("sense"), str):
+        sense = normalize_obj_sense(model_info["sense"])
+
+    raw_status = run_info.get("status")
+    status = parse_popso_status(str(raw_status)) if isinstance(raw_status, str) else parsed.get("status", "UNKNOWN")
+
+    has_solution = bool(run_info.get("has_solution")) if "has_solution" in run_info else False
+    primal: float | None = None
+    if isinstance(run_info.get("objective"), (int, float)) and math.isfinite(float(run_info["objective"])):
+        primal = float(run_info["objective"])
+        has_solution = True
+    elif parsed.get("primal") is not None:
+        primal = float(parsed["primal"])
+        has_solution = True
+
+    dual: float | None = None
+    if isinstance(run_info.get("bound"), (int, float)) and math.isfinite(float(run_info["bound"])):
+        dual = float(run_info["bound"])
+    elif parsed.get("dual") is not None:
+        dual = float(parsed["dual"])
+
+    nodes = int(run_info["nodes"]) if isinstance(run_info.get("nodes"), int) else parsed.get("nodes")
+    lp_iters = (
+        int(run_info["lp_iterations"])
+        if isinstance(run_info.get("lp_iterations"), int)
+        else parsed.get("lp_iters")
+    )
+    internal_time_s = (
+        float(run_info["time"])
+        if isinstance(run_info.get("time"), (int, float)) and math.isfinite(float(run_info["time"]))
+        else parsed.get("internal_time_s")
+    )
+    presolve_s = (
+        float(pre_info["time"])
+        if isinstance(pre_info.get("time"), (int, float)) and math.isfinite(float(pre_info["time"]))
+        else None
+    )
+    root_bound_after_cuts: float | None = None
+    if isinstance(run_info.get("root_bound"), (int, float)) and math.isfinite(float(run_info["root_bound"])):
+        root_bound_after_cuts = float(run_info["root_bound"])
+    elif parsed.get("root_bound_after_cuts") is not None:
+        root_bound_after_cuts = parsed["root_bound_after_cuts"]
+
+    time_to_first_feasible_s: float | None = None
+    incumbents = run_info.get("incumbents")
+    if isinstance(incumbents, list) and incumbents:
+        first_inc = incumbents[0]
+        if isinstance(first_inc, dict) and isinstance(first_inc.get("time"), (int, float)):
+            t0 = float(first_inc["time"])
+            if math.isfinite(t0):
+                time_to_first_feasible_s = t0
+
+    if has_solution and raw_sol.exists() and raw_sol.stat().st_size > 0:
+        vals = parse_popso_sol_file(raw_sol)
+        write_miplib_sol(miplib_sol, primal, vals)
+
+    search_s: float | None = None
+    if internal_time_s is not None:
+        accounted = (
+            (presolve_s or 0.0)
+            + (parsed.get("root_lp_s") or 0.0)
+            + (parsed.get("cuts_s") or 0.0)
+            + (parsed.get("heuristics_s") or 0.0)
+        )
+        search_s = max(0.0, internal_time_s - accounted)
+
+    popso_err: str | None = None
+    if proc.returncode is not None and proc.returncode < 0:
+        status = "KILLED"
+        popso_err = f"popso killed by {proc.signal_name or f'SIG{-proc.returncode}'} (exit={proc.returncode})"
+    elif proc.returncode != 0 and status not in ("TIME_LIMIT", "NODE_LIMIT", "MEMORY_LIMIT"):
+        popso_err = f"popso exit={proc.returncode}"
+
+    return (
+        {
+            "status": status,
+            "primal": primal if has_solution else None,
+            "dual": dual,
+            "nodes": nodes,
+            "wall_time_s": elapsed,
+            "internal_time_s": internal_time_s,
+            "lp_iters": lp_iters,
+            "cuts_applied": parsed.get("cuts_applied"),
+            "parse_s": parsed.get("parse_s"),
+            "presolve_s": presolve_s,
+            "root_lp_s": parsed.get("root_lp_s"),
+            "cuts_s": parsed.get("cuts_s"),
+            "heuristics_s": parsed.get("heuristics_s"),
+            "search_s": search_s,
+            "root_lp_bound": parsed.get("root_lp_bound"),
+            "orig_rows": pre_info.get("rows_before", model_info.get("rows")),
+            "orig_cols": pre_info.get("cols_before", model_info.get("cols")),
+            "orig_nnz": pre_info.get("nonzeros_before", model_info.get("nonzeros")),
+            "presolved_rows": pre_info.get("rows"),
+            "presolved_cols": pre_info.get("cols"),
+            "presolved_nnz": pre_info.get("nonzeros"),
+            "root_bound_after_cuts": root_bound_after_cuts,
+            "time_to_first_feasible_s": time_to_first_feasible_s,
+            "strong_branch_time_s": parsed.get("strong_branch_time_s"),
+            "work_units": parsed.get("work_units"),
+            "cpu_time_s": proc.cpu_time_s,
+            "peak_rss_mb": proc.peak_rss_mb,
+            "exit_code": proc.returncode,
+            "signal_name": proc.signal_name,
+            "cpu_starved": cpu_starved,
+            "sense": sense,
+            "error": popso_err,
+        },
+        miplib_sol if miplib_sol.exists() else None,
+    )
+
+
 SOLVER_ADAPTERS = {
     "edt-solver": run_rust_solver,
     "solver": run_rust_solver,
     "highs": run_highs,
     "scip": run_scip,
     "cbc": run_cbc,
+    "popso": run_popso,
 }
 
 
@@ -2283,7 +2611,7 @@ def eval_one(
         workdir = Path(td)
         if is_rust_solver_name(solver_name) and solver_bin is not None:
             res, sol_path = adapter(mps, time_limit, seed, workdir, solver_bin=solver_bin)
-        elif rival_gap is not None and solver_name in ("highs", "scip"):
+        elif rival_gap is not None and solver_name in ("highs", "scip", "popso"):
             res, sol_path = adapter(mps, time_limit, seed, workdir, rival_gap=rival_gap)
         else:
             res, sol_path = adapter(mps, time_limit, seed, workdir)
@@ -2328,11 +2656,16 @@ def eval_one(
                 check_ok = False
 
         verification_failed = (not check_ok) or (solchecker_ok is False) or (not solu_ok)
+        raw_json_src = (
+            workdir / "solver.json"
+            if is_rust_solver_name(solver_name)
+            else (workdir / "popso.json" if solver_name == "popso" else None)
+        )
         raw_json_path, raw_trace_path = persist_raw_artifacts(
             artifacts_dir,
             solver_name,
             artifact_name or artifact_stem(inst),
-            json_path=workdir / "solver.json" if is_rust_solver_name(solver_name) else None,
+            json_path=raw_json_src,
             trace_path=workdir / "solver.trace.jsonl" if is_rust_solver_name(solver_name) else None,
             sol_path=sol_path,
             keep_sol=verification_failed,
@@ -2791,6 +3124,11 @@ def solver_version(name: str, *, solver_bin: Path | None = None) -> str:
             p = subprocess.run(["cbc"], input="quit\n", capture_output=True, text=True, timeout=3, check=False)
             m = re.search(r"Version:\s*([\d.]+)", p.stdout + p.stderr)
             return f"CBC {m.group(1)}" if m else "CBC"
+        if name == "popso":
+            exe = find_popso_bin() or "popso"
+            p = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=5, check=False)
+            out = (p.stdout or p.stderr).strip()
+            return out.splitlines()[0] if out else "popso"
     except Exception:
         pass
     return name
@@ -2990,6 +3328,10 @@ def run_benchmark(
             if sname == "highs":
                 if not highs_available():
                     print("SKIP highs: binary and highspy not found")
+                    continue
+            elif sname == "popso":
+                if find_popso_bin() is None:
+                    print("SKIP popso: binary not found on PATH or .venv/bin")
                     continue
             elif not is_rust_solver_name(sname) and shutil.which(sname) is None:
                 print(f"SKIP {sname}: binary not found on PATH")

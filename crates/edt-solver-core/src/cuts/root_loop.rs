@@ -3,7 +3,8 @@ use crate::cuts::apply::{active_cut_scope, separate_and_apply_round, sync_existi
 use crate::cuts::manage::{
     AppliedRound, CutLoopState, PurgeParams, RoundDecision, RoundOutcome, compute_loop_cut_limits,
     extended_max_rounds, max_primal_diff, prepare_round_capacity, publish_reusable_lp,
-    purge_pool_cuts_with_duals, record_accepted_families_dual_weighted, revert_appended_rows,
+    purge_pool_cuts_with_duals, purge_prior_lp_cuts, record_accepted_families_dual_weighted,
+    revert_appended_rows,
 };
 use crate::cuts::pool::{RootCutPrecomp, eval_min_obj};
 use crate::cuts::shadow::ShadowCutPool;
@@ -12,7 +13,7 @@ use crate::cuts::{
 };
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, ReusableLp};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
-use crate::stats::SubsystemTelemetry;
+use crate::stats::{RootCutStopReason, SubsystemTelemetry};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 
@@ -66,8 +67,8 @@ struct RoundMeta {
 
 enum CutRoundFlow {
     Continue,
-    Break,
-    ReturnEarly,
+    Break(RootCutStopReason),
+    ReturnEarly(RootCutStopReason),
 }
 
 pub(super) fn finish_optimal_round(
@@ -78,7 +79,7 @@ pub(super) fn finish_optimal_round(
     solved: ReusableLp,
     applied: &AppliedRound,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
-) -> bool {
+) -> Option<RootCutStopReason> {
     let (lp, basis) = lp_basis;
     let ReusableLp {
         solver: solver_opt,
@@ -144,10 +145,10 @@ pub(super) fn finish_optimal_round(
             .cur_inc_min_obj
             .is_some_and(|inc| cut_gap_closed(inc, safe_dual, ctx.obj_sense))
     {
-        return false;
+        return Some(RootCutStopReason::GapClosed);
     }
     if run_inter_round_heur(ctx, lp, &state.cur_primal, state.best_obj, pctx) {
-        return false;
+        return Some(RootCutStopReason::GapClosed);
     }
 
     let decision = state.should_continue_after_optimal(
@@ -163,9 +164,15 @@ pub(super) fn finish_optimal_round(
         ctx.time_budget_s,
     );
     match decision {
-        RoundDecision::Stop => false,
-        RoundDecision::Continue => ctx.round + 1 < ctx.base_max_rounds,
-        RoundDecision::ContinueProductive => true,
+        RoundDecision::Stop(reason) => Some(reason),
+        RoundDecision::Continue => {
+            if ctx.round + 1 < ctx.base_max_rounds {
+                None
+            } else {
+                Some(RootCutStopReason::MaxRounds)
+            }
+        }
+        RoundDecision::ContinueProductive => None,
     }
 }
 
@@ -263,7 +270,7 @@ fn handle_cut_round_outcome(
     let (solver, sol, applied) = round_res;
     match sol.status {
         LpStatus::Optimal => {
-            let keep_going = finish_optimal_round(
+            let stop_reason = finish_optimal_round(
                 opt_ctx,
                 (target.lp, target.basis),
                 target.cache,
@@ -273,10 +280,9 @@ fn handle_cut_round_outcome(
                 pctx,
             );
             emit_cut_round_heartbeat(env, target.lp, state.best_obj, pctx);
-            if keep_going {
-                CutRoundFlow::Continue
-            } else {
-                CutRoundFlow::Break
+            match stop_reason {
+                None => CutRoundFlow::Continue,
+                Some(r) => CutRoundFlow::Break(r),
             }
         }
         LpStatus::Infeasible => {
@@ -285,7 +291,7 @@ fn handle_cut_round_outcome(
             record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, 0.0);
             *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
             state.last_solved = Some(ReusableLp::new(Some(solver), sol));
-            CutRoundFlow::ReturnEarly
+            CutRoundFlow::ReturnEarly(RootCutStopReason::Infeasible)
         }
         LpStatus::DualCutoff => {
             let certified = pctx
@@ -297,10 +303,10 @@ fn handle_cut_round_outcome(
             *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
             if certified {
                 state.last_solved = Some(ReusableLp::new(Some(solver), sol));
-                CutRoundFlow::ReturnEarly
+                CutRoundFlow::ReturnEarly(RootCutStopReason::GapClosed)
             } else {
                 state.last_solved = None;
-                CutRoundFlow::Break
+                CutRoundFlow::Break(RootCutStopReason::DualCutoffUncertified)
             }
         }
         _ => {
@@ -310,8 +316,38 @@ fn handle_cut_round_outcome(
             }
             let keep = rollback_meta.0.saturating_sub(opt_ctx.orig_num_rows);
             state.cut_families.truncate(keep);
-            CutRoundFlow::Break
+            CutRoundFlow::Break(RootCutStopReason::LpRollback)
         }
+    }
+}
+
+fn purge_before_extended_round(
+    target: &mut RoundTarget<'_>,
+    state: &mut CutLoopState,
+    orig_num_rows: usize,
+    pool_enabled: bool,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
+) {
+    let sf = pctx
+        .shadow
+        .as_deref_mut()
+        .map(|s| (s, &mut state.cut_families));
+    let dropped = purge_pool_cuts_with_duals(
+        target.lp,
+        target.basis,
+        target.cache,
+        PurgeParams {
+            orig_num_rows,
+            min_lp_age: 0,
+            protect_degenerate: false,
+            retain_in_pool: pool_enabled,
+        },
+        sf,
+        None,
+    )
+    .dropped;
+    if dropped > 0 {
+        state.last_solved = None;
     }
 }
 
@@ -327,30 +363,10 @@ fn run_single_cut_round(
     let orig_num_rows = pre.orig_num_rows;
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
     if round_budget.is_time_exceeded() || round_budget.lp_iters_exceeded(*pctx.lp_iters) {
-        return CutRoundFlow::Break;
+        return CutRoundFlow::Break(RootCutStopReason::Budget);
     }
     if meta.round >= meta.base_max_rounds {
-        let sf = pctx
-            .shadow
-            .as_deref_mut()
-            .map(|s| (s, &mut state.cut_families));
-        let dropped = purge_pool_cuts_with_duals(
-            target.lp,
-            target.basis,
-            target.cache,
-            PurgeParams {
-                orig_num_rows,
-                min_lp_age: 0,
-                protect_degenerate: false,
-                retain_in_pool: pool_enabled,
-            },
-            sf,
-            None,
-        )
-        .dropped;
-        if dropped > 0 {
-            state.last_solved = None;
-        }
+        purge_before_extended_round(target, state, orig_num_rows, pool_enabled, pctx);
     }
     let max_lp_iters = round_budget.remaining_lp_iters(*pctx.lp_iters, 15_000) as u64;
     let sf = pctx
@@ -369,12 +385,14 @@ fn run_single_cut_round(
     if cap.rows_dropped > 0 {
         state.last_solved = None;
     }
-    if max_lp_iters == 0 || !cap.has_capacity {
-        return CutRoundFlow::Break;
+    if max_lp_iters == 0 {
+        return CutRoundFlow::Break(RootCutStopReason::Budget);
+    }
+    if !cap.has_capacity {
+        return CutRoundFlow::Break(RootCutStopReason::Capacity);
     }
 
-    let prev_num_rows = target.lp.num_rows;
-    let prev_trivially_infeasible = target.lp.trivially_infeasible;
+    let rollback = (target.lp.num_rows, target.lp.trivially_infeasible);
     let sep_mark = ProfileMark::start();
     let applied = separate_and_apply_round(
         env,
@@ -388,8 +406,9 @@ fn run_single_cut_round(
     pctx.profiler
         .record(ProfileComponent::CutSeparation, sep_mark);
     if applied.added == 0 {
-        return CutRoundFlow::Break;
+        return CutRoundFlow::Break(RootCutStopReason::NoCuts);
     }
+    pctx.telemetry.search.root_cut_rounds = pctx.telemetry.search.root_cut_rounds.saturating_add(1);
 
     let (solver, sol) = solve_cut_round_lp(
         env,
@@ -421,7 +440,7 @@ fn run_single_cut_round(
         target,
         state,
         (solver, sol, &applied),
-        (prev_num_rows, prev_trivially_infeasible),
+        rollback,
         pctx,
     )
 }
@@ -470,41 +489,27 @@ fn finish_root_cut_cleanup(
     }
 }
 
-fn purge_prior_lp_cuts(
-    lp: &mut LpProblem,
-    basis: &mut Basis,
-    cache: &mut RootCutCache,
+fn finalize_root_cut_loop(
+    pre: RootCutPrecomp,
+    target: &mut RoundTarget<'_>,
+    state: &mut CutLoopState,
     orig_num_rows: usize,
     pool_enabled: bool,
-    shadow: Option<&mut ShadowCutPool>,
-) {
-    if lp.num_rows <= orig_num_rows {
-        return;
+    returned_early: bool,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
+) -> usize {
+    if !returned_early {
+        *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
+        finish_root_cut_cleanup(target, state, orig_num_rows, pool_enabled, pctx);
     }
-    let mut prior_fams: Vec<&'static str> = (orig_num_rows..lp.num_rows)
-        .map(|r| {
-            cache
-                .active
-                .row_cuts
-                .get(r - orig_num_rows)
-                .and_then(|&id| cache.pool.get(id))
-                .map_or("prior", |c| c.family)
-        })
-        .collect();
-    let sf = shadow.map(|s| (s, &mut prior_fams));
-    purge_pool_cuts_with_duals(
-        lp,
-        basis,
-        cache,
-        PurgeParams {
-            orig_num_rows,
-            min_lp_age: 0,
-            protect_degenerate: false,
-            retain_in_pool: pool_enabled,
-        },
-        sf,
-        None,
+    target.cache.store_precomp(pctx.model_generation, pre);
+    pctx.telemetry.cut_pool = target.cache.pool.stats();
+    publish_reusable_lp(
+        target.lp,
+        state.last_solved.take(),
+        pctx.final_lp.as_deref_mut(),
     );
+    state.total_applied
 }
 
 pub(crate) fn run_root_cut_loop_profiled(
@@ -578,44 +583,44 @@ pub(crate) fn run_root_cut_loop_profiled(
         max_active: eff_max_active,
         max_per_round: eff_max_per_round,
     };
+    let mut stop_reason = RootCutStopReason::MaxRounds;
+    let mut returned_early = false;
     for round in 0..ext_max_rounds {
+        let meta = RoundMeta {
+            round,
+            base_max_rounds,
+            limits,
+            cut_work_start,
+        };
         match run_single_cut_round(
             env,
             &mut pre,
             &mut target,
             &mut state,
-            RoundMeta {
-                round,
-                base_max_rounds,
-                limits,
-                cut_work_start,
-            },
+            meta,
             &round_budget,
             pctx,
         ) {
             CutRoundFlow::Continue => {}
-            CutRoundFlow::Break => break,
-            CutRoundFlow::ReturnEarly => {
-                target.cache.store_precomp(pctx.model_generation, pre);
-                pctx.telemetry.cut_pool = target.cache.pool.stats();
-                publish_reusable_lp(
-                    target.lp,
-                    state.last_solved.take(),
-                    pctx.final_lp.as_deref_mut(),
-                );
-                return state.total_applied;
+            CutRoundFlow::Break(reason) => {
+                stop_reason = reason;
+                break;
+            }
+            CutRoundFlow::ReturnEarly(reason) => {
+                stop_reason = reason;
+                returned_early = true;
+                break;
             }
         }
     }
-
-    *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
-    finish_root_cut_cleanup(&mut target, &mut state, orig_num_rows, pool_enabled, pctx);
-    target.cache.store_precomp(pctx.model_generation, pre);
-    pctx.telemetry.cut_pool = target.cache.pool.stats();
-    publish_reusable_lp(
-        target.lp,
-        state.last_solved.take(),
-        pctx.final_lp.as_deref_mut(),
-    );
-    state.total_applied
+    pctx.telemetry.search.root_cut_stop_reason = Some(stop_reason);
+    finalize_root_cut_loop(
+        pre,
+        &mut target,
+        &mut state,
+        orig_num_rows,
+        pool_enabled,
+        returned_early,
+        pctx,
+    )
 }

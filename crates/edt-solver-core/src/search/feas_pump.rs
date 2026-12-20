@@ -159,6 +159,7 @@ fn solve_pump_lp(
         max_iters: step_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(0.08),
         seed: ctx.seed.wrapping_add(pump_iter as u64 + 1),
+        skip_safe_dual: true,
         ..LpConfig::default()
     };
     let mut sol = lp_solver.solve_with_bounds_and_obj(
@@ -215,6 +216,7 @@ fn try_fixed_int_lp_repair(
         max_iters: step_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(0.06),
         seed: ctx.seed.wrapping_add(7_919),
+        skip_safe_dual: true,
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(&work.pump_lb, &work.pump_ub, Some(cur_basis), &lp_cfg);

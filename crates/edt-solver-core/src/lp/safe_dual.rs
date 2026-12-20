@@ -20,6 +20,9 @@ pub(crate) struct SafeDualInput<'a> {
     pub(crate) col_starts: &'a [usize],
     pub(crate) col_rows: &'a [usize],
     pub(crate) col_vals: &'a [f64],
+    pub(crate) row_starts: &'a [usize],
+    pub(crate) row_cols: &'a [usize],
+    pub(crate) row_vals: &'a [f64],
 }
 
 impl<'a> SafeDualInput<'a> {
@@ -39,6 +42,9 @@ impl<'a> SafeDualInput<'a> {
             col_starts: model.col_starts(),
             col_rows: model.col_rows(),
             col_vals: model.orig_col_vals(),
+            row_starts: model.row_starts(),
+            row_cols: model.row_cols(),
+            row_vals: model.orig_row_vals(),
         }
     }
 }
@@ -160,14 +166,20 @@ fn compute_reduced_cost_interval(
     ))
 }
 
+#[cfg(feature = "paranoia")]
+use crate::lp::safe_dual_csr::paranoia_crosscheck_sparse_vs_dense;
 /// Fast rigorous Higham error-bound enclosure for `c_j - sum_k a_{i_k, j} * y_{i_k}`.
 ///
 /// Uses a single IEEE-754 accumulation pass plus an outward-rounded Higham `(k + 2) * 1.15e-16`
 /// bound on `|obj_j| + sum |a_k * y_k|` and subnormal floor `(k + 1) * f64::MIN_POSITIVE`.
+use crate::lp::safe_dual_csr::{
+    compute_plain_unscaled_rc, eval_safe_dual_dense, eval_safe_dual_sparse_csr,
+};
+
 /// Callers fall back to [`compute_reduced_cost_interval`] whenever cancellation, giant variable
 /// bounds, or an unbounded sign ambiguity makes the fast enclosure wider than `1e-10`.
 #[inline]
-fn compute_reduced_cost_interval_fast(
+pub(super) fn compute_reduced_cost_interval_fast(
     obj_j: f64,
     col_rows: &[usize],
     col_vals: &[f64],
@@ -205,6 +217,12 @@ fn compute_reduced_cost_interval_fast(
     (d_lo.is_finite() && d_hi.is_finite()).then_some((sum, d_lo, d_hi))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SafeDualColStats {
+    pub(crate) fast_cols: u64,
+    pub(crate) exact_cols: u64,
+}
+
 /// Computes exact unscaled reduced costs and a Neumaier-Shcherbina safe dual lower bound
 /// (in minimization canonical form) from already-clamped `row_duals`.
 pub(crate) fn compute_unscaled_rc_and_safe_dual(
@@ -212,63 +230,143 @@ pub(crate) fn compute_unscaled_rc_and_safe_dual(
     row_duals: &[f64],
     want_safe_bound: bool,
 ) -> (Vec<f64>, Option<f64>) {
-    let mut reduced_costs = vec![0.0_f64; input.obj.len()];
-    let mut bound = want_safe_bound
+    let (rc, bound, _) = compute_unscaled_rc_and_safe_dual_stats(input, row_duals, want_safe_bound);
+    (rc, bound)
+}
+
+pub(super) fn finalize_col_safe_term(
+    input: &SafeDualInput<'_>,
+    row_duals: &[f64],
+    j: usize,
+    fast: Option<(f64, f64, f64)>,
+    bound: &mut Option<f64>,
+    col_stats: &mut SafeDualColStats,
+    work: &mut u64,
+) -> f64 {
+    let (s, e) = (input.col_starts[j], input.col_starts[j + 1]);
+    let lb = input.col_lb[j];
+    let ub = input.col_ub[j];
+    let needs_exact = match fast {
+        None => true,
+        Some((mid, d_lo, d_hi)) => {
+            let width = d_hi - d_lo;
+            let inf_ambiguous = (d_lo < 0.0 && d_hi > 0.0) && (!lb.is_finite() || !ub.is_finite());
+            let scale = if lb.is_finite() && ub.is_finite() {
+                lb.abs().max(ub.abs())
+            } else {
+                1.0
+            };
+            inf_ambiguous || width * scale > 1e-10 || width > 1e-10 * (1.0 + mid.abs())
+        }
+    };
+    let interval = if needs_exact {
+        col_stats.exact_cols += 1;
+        *work = work.saturating_add((e - s) as u64 + 1);
+        compute_reduced_cost_interval(
+            input.obj[j],
+            &input.col_rows[s..e],
+            &input.col_vals[s..e],
+            row_duals,
+        )
+    } else {
+        col_stats.fast_cols += 1;
+        fast
+    };
+    if let Some((mid, d_lo, d_hi)) = interval {
+        *bound = bound.and_then(|b| {
+            let lo = term_bound_down(d_lo, lb, ub)?;
+            let hi = term_bound_down(d_hi, lb, ub)?;
+            let next = add_directed(b, lo.min(hi), false);
+            next.is_finite().then_some(next)
+        });
+        mid
+    } else {
+        let dot: f64 = (s..e)
+            .map(|p| input.col_vals[p] * row_duals[input.col_rows[p]])
+            .sum();
+        *bound = None;
+        input.obj[j] - dot
+    }
+}
+
+pub(crate) fn compute_unscaled_rc_and_safe_dual_stats(
+    input: &SafeDualInput<'_>,
+    row_duals: &[f64],
+    want_safe_bound: bool,
+) -> (Vec<f64>, Option<f64>, SafeDualColStats) {
+    let num_rows = input.row_lhs.len();
+    let num_cols = input.obj.len();
+    let nnz = input.col_vals.len();
+    let has_csr = input.row_starts.len() == num_rows + 1
+        && input.row_starts.first() == Some(&0)
+        && input.row_starts.last() == Some(&nnz)
+        && input.row_cols.len() == nnz
+        && input.row_vals.len() == nnz;
+    let mut all_duals_finite = true;
+    let mut active_nnz = 0usize;
+    if has_csr {
+        for (row, &dual) in row_duals.iter().enumerate() {
+            if !dual.is_finite() {
+                all_duals_finite = false;
+                break;
+            }
+            if dual != 0.0 {
+                active_nnz += input.row_starts[row + 1] - input.row_starts[row];
+            }
+        }
+    } else {
+        all_duals_finite = row_duals.iter().all(|dual| dual.is_finite());
+    }
+    let use_sparse_csr = has_csr && all_duals_finite && active_nnz.saturating_mul(2) < nnz;
+
+    // `want_safe_bound == false` is strictly for primal-heuristic LP solves (`skip_safe_dual`)
+    // that never perform reduced-cost fixing, dual pruning, or bound certification.
+    if !want_safe_bound {
+        let rc = compute_plain_unscaled_rc(input, row_duals, use_sparse_csr, active_nnz);
+        return (rc, None, SafeDualColStats::default());
+    }
+
+    let mut reduced_costs = vec![0.0_f64; num_cols];
+    let mut col_stats = SafeDualColStats::default();
+    let mut bound = all_duals_finite
         .then_some(input.min_obj_offset)
         .filter(|v| v.is_finite());
-    let mut work = (input.obj.len() + input.row_lhs.len() + input.col_vals.len()) as u64;
-    for j in 0..input.obj.len() {
-        let (s, e) = (input.col_starts[j], input.col_starts[j + 1]);
-        let rows = &input.col_rows[s..e];
-        let vals = &input.col_vals[s..e];
-        let lb = input.col_lb[j];
-        let ub = input.col_ub[j];
-        let fast = compute_reduced_cost_interval_fast(input.obj[j], rows, vals, row_duals);
-        let needs_exact = match fast {
-            None => true,
-            Some((mid, d_lo, d_hi)) => {
-                let width = d_hi - d_lo;
-                let inf_ambiguous =
-                    (d_lo < 0.0 && d_hi > 0.0) && (!lb.is_finite() || !ub.is_finite());
-                let scale = if lb.is_finite() && ub.is_finite() {
-                    lb.abs().max(ub.abs())
-                } else {
-                    1.0
-                };
-                inf_ambiguous || width * scale > 1e-10 || width > 1e-10 * (1.0 + mid.abs())
-            }
-        };
-        let interval = if needs_exact {
-            work = work.saturating_add((e - s) as u64 + 1);
-            compute_reduced_cost_interval(input.obj[j], rows, vals, row_duals)
-        } else {
-            fast
-        };
-        if let Some((mid, d_lo, d_hi)) = interval {
-            reduced_costs[j] = mid;
-            bound = bound.and_then(|b| {
-                let lo = term_bound_down(d_lo, lb, ub)?;
-                let hi = term_bound_down(d_hi, lb, ub)?;
-                let next = add_directed(b, lo.min(hi), false);
-                next.is_finite().then_some(next)
-            });
-        } else {
-            let dot: f64 = (s..e)
-                .map(|p| input.col_vals[p] * row_duals[input.col_rows[p]])
-                .sum();
-            reduced_costs[j] = input.obj[j] - dot;
-            bound = None;
-        }
+    let mut work = (num_cols + num_rows + if use_sparse_csr { active_nnz } else { nnz }) as u64;
+
+    if use_sparse_csr {
+        eval_safe_dual_sparse_csr(
+            input,
+            row_duals,
+            &mut reduced_costs,
+            &mut bound,
+            &mut col_stats,
+            &mut work,
+        );
+        #[cfg(feature = "paranoia")]
+        paranoia_crosscheck_sparse_vs_dense(input, row_duals, &reduced_costs, bound);
+    } else {
+        eval_safe_dual_dense(
+            input,
+            row_duals,
+            all_duals_finite,
+            &mut reduced_costs,
+            &mut bound,
+            &mut col_stats,
+            &mut work,
+        );
     }
-    for i in 0..input.row_lhs.len() {
-        bound = bound.and_then(|b| {
-            let t = term_bound_down(row_duals[i], input.row_lhs[i], input.row_rhs[i])?;
-            let next = add_directed(b, t, false);
+    for (row, &dual) in row_duals.iter().enumerate().take(num_rows) {
+        if dual == 0.0 {
+            continue;
+        }
+        bound = bound.and_then(|acc| {
+            let term = term_bound_down(dual, input.row_lhs[row], input.row_rhs[row])?;
+            let next = add_directed(acc, term, false);
             next.is_finite().then_some(next)
         });
     }
     crate::work::add(work.max(1));
-    (reduced_costs, bound.filter(|v| v.is_finite()))
+    (reduced_costs, bound.filter(|v| v.is_finite()), col_stats)
 }
 
 /// Computes an exact Neumaier-Shcherbina safe dual lower bound (in minimization canonical form).
@@ -500,6 +598,9 @@ mod tests {
             col_starts: &[0, 1],
             col_rows: &[0],
             col_vals: &[1.0],
+            row_starts: &[],
+            row_cols: &[],
+            row_vals: &[],
         };
         let row_duals = [1.0];
         let (rc, safe) = compute_unscaled_rc_and_safe_dual(&input, &row_duals, true);
@@ -525,6 +626,9 @@ mod tests {
             col_starts: &[0, 1, 2],
             col_rows: &[0, 0],
             col_vals: &[1.0, 1.0],
+            row_starts: &[],
+            row_cols: &[],
+            row_vals: &[],
         };
         let base_duals = [2.0 + 1.4e-6];
         let (base_rc, direct) = compute_unscaled_rc_and_safe_dual(&input, &base_duals, true);
@@ -580,6 +684,9 @@ mod tests {
             col_starts: &[0, 2, 3],
             col_rows: &[0, 1, 0],
             col_vals: &[200.0, 1.0, 200.0],
+            row_starts: &[],
+            row_cols: &[],
+            row_vals: &[],
         };
         let base_duals = [0.01_f64, 0.0];
         let (base_rc, direct) = compute_unscaled_rc_and_safe_dual(&input, &base_duals, true);
@@ -633,6 +740,9 @@ mod tests {
                 col_starts: &[0, 1],
                 col_rows: &[0],
                 col_vals: &[1.0],
+                row_starts: &[],
+                row_cols: &[],
+                row_vals: &[],
             };
             let base_duals = [dual];
             let (base_rc, direct) = compute_unscaled_rc_and_safe_dual(&input, &base_duals, true);
@@ -650,5 +760,57 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn sparse_csr_safe_dual_matches_dense_and_rejects_nan() {
+        let col_starts = [0, 2, 4, 6, 8];
+        let col_rows = [0, 1, 0, 2, 1, 2, 0, 2];
+        let col_vals = [1.5, -2.0, 0.5, 3.0, -1.0, 4.0, 2.0, -0.25];
+        let row_starts = [0, 3, 5, 8];
+        let row_cols = [0, 1, 3, 0, 2, 1, 2, 3];
+        let row_vals = [1.5, 0.5, 2.0, -2.0, -1.0, 3.0, 4.0, -0.25];
+        let obj = [1.0, -2.0, 3.0, 0.5];
+        let col_lb = [0.0, -1.0, 0.0, 0.0];
+        let col_ub = [5.0, 4.0, 2.0, 10.0];
+        let row_lhs = [1.0, -5.0, 0.0];
+        let row_rhs = [10.0, 5.0, 8.0];
+        let dense = SafeDualInput {
+            min_obj_offset: 1.25,
+            obj: &obj,
+            col_lb: &col_lb,
+            col_ub: &col_ub,
+            row_lhs: &row_lhs,
+            row_rhs: &row_rhs,
+            col_starts: &col_starts,
+            col_rows: &col_rows,
+            col_vals: &col_vals,
+            row_starts: &[],
+            row_cols: &[],
+            row_vals: &[],
+        };
+        let sparse = SafeDualInput {
+            row_starts: &row_starts,
+            row_cols: &row_cols,
+            row_vals: &row_vals,
+            ..dense
+        };
+        // Only row 1 has a nonzero dual (active_nnz=2, 2*2 < 8 -> sparse CSR path).
+        let row_duals = [0.0, -0.75, 0.0];
+        let (rc_d, bound_d) = compute_unscaled_rc_and_safe_dual(&dense, &row_duals, true);
+        let (rc_s, bound_s) = compute_unscaled_rc_and_safe_dual(&sparse, &row_duals, true);
+        assert_eq!(rc_d, rc_s);
+        assert_eq!(bound_d, bound_s);
+        assert!(bound_s.is_some());
+
+        // Non-finite dual must be rejected explicitly (no valid bound).
+        let (_, bound_nan) =
+            compute_unscaled_rc_and_safe_dual(&sparse, &[0.0, f64::NAN, 0.0], true);
+        assert!(bound_nan.is_none());
+
+        // Skip-safe-dual mode computes reduced costs without certifying a bound.
+        let (rc_skip, bound_skip) = compute_unscaled_rc_and_safe_dual(&sparse, &row_duals, false);
+        assert_eq!(rc_skip, rc_d);
+        assert!(bound_skip.is_none());
     }
 }

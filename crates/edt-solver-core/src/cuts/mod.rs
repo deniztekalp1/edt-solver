@@ -1297,10 +1297,10 @@ mod tests {
                 "expected continuation at stalled round {step}"
             );
         }
-        assert_eq!(
+        assert!(matches!(
             st_a.should_continue_after_optimal(stale, &is_int, &budget, 1.5),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
 
         // Case B: fractionality improves every round -> continues past 2 and caps at 8.
         let mut st_b = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1, f64::NEG_INFINITY);
@@ -1320,10 +1320,10 @@ mod tests {
             );
         }
         st_b.cur_primal = vec![0.1, 0.5];
-        assert_eq!(
+        assert!(matches!(
             st_b.should_continue_after_optimal(moving, &is_int, &budget, 1.5),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
     }
 
     #[test]
@@ -1851,10 +1851,10 @@ mod tests {
             added: 20,
             mean_efficacy: 0.05,
         };
-        assert_eq!(
+        assert!(matches!(
             st.should_continue_after_optimal(round8, &is_int, &budget, 1.5),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
 
         // Deterministic LP-iteration cap stops at MAX_STALL_ROUNDS_BASE = 5 when stall_lp_iters > MAX_STALL_LP_ITERS.
         let mut st_cap = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1, f64::NEG_INFINITY);
@@ -1876,7 +1876,7 @@ mod tests {
                 "expected continuation before MAX_STALL_ROUNDS_BASE at round {round}"
             );
         }
-        assert_eq!(
+        assert!(matches!(
             st_cap.should_continue_after_optimal(
                 RoundOutcome {
                     new_obj: 1.0,
@@ -1889,8 +1889,8 @@ mod tests {
                 &budget,
                 1.5,
             ),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
     }
 
     #[test]
@@ -2005,10 +2005,10 @@ mod tests {
             st_large.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
             RoundDecision::Continue
         );
-        assert_eq!(
+        assert!(matches!(
             st_large.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
 
         // Case 2: Moderate-row LP (<= 4,000 rows) with zero objective and constant frac_count
         // also stops at MAX_STALL_ROUNDS_BASE = 2.
@@ -2018,10 +2018,10 @@ mod tests {
             st_zero_obj.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
             RoundDecision::Continue
         );
-        assert_eq!(
+        assert!(matches!(
             st_zero_obj.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
 
         // Case 3: Moderate-row LP with nonzero objective continues while efficacy >= 5e-3 and
         // cumulative zero-gain cuts <= 320, then stops once cumulative cuts exceed 320.
@@ -2054,7 +2054,7 @@ mod tests {
             );
         }
         // 6th zero-gain round pushes cumulative zero-gain cuts to 360 > 320 -> stops.
-        assert_eq!(
+        assert!(matches!(
             st_nz.should_continue_after_optimal(
                 RoundOutcome {
                     new_obj: 23.26,
@@ -2067,8 +2067,8 @@ mod tests {
                 &budget,
                 2.0,
             ),
-            RoundDecision::Stop
-        );
+            RoundDecision::Stop(_)
+        ));
     }
 
     #[test]
@@ -2360,9 +2360,10 @@ mod tests {
         for r in 0..25 {
             cur += step;
             step *= 0.25;
-            if st_decay.should_continue_after_optimal(make_out(cur), &is_int, &budget, 10.0)
-                == RoundDecision::Stop
-            {
+            if matches!(
+                st_decay.should_continue_after_optimal(make_out(cur), &is_int, &budget, 10.0),
+                RoundDecision::Stop(_)
+            ) {
                 stopped_at = Some(r);
                 break;
             }
@@ -2377,9 +2378,10 @@ mod tests {
         let mut osc_stopped = false;
         for r in 0..10 {
             let obj = if r % 2 == 0 { 20.01 } else { 19.99 };
-            if st_osc.should_continue_after_optimal(make_out(obj), &is_int, &budget, 10.0)
-                == RoundDecision::Stop
-            {
+            if matches!(
+                st_osc.should_continue_after_optimal(make_out(obj), &is_int, &budget, 10.0),
+                RoundDecision::Stop(_)
+            ) {
                 osc_stopped = true;
                 break;
             }

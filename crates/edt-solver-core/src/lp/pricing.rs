@@ -88,9 +88,13 @@ impl DualSimplexSolver {
         }
 
         if n > 0 && est_work.saturating_mul(3) >= n {
+            self.solve_telemetry.pricing_dense_pivots =
+                self.solve_telemetry.pricing_dense_pivots.saturating_add(1);
             self.compute_pivot_row_dense();
             return;
         }
+        self.solve_telemetry.pricing_sparse_pivots =
+            self.solve_telemetry.pricing_sparse_pivots.saturating_add(1);
 
         self.row_alpha_stamp = self.row_alpha_stamp.wrapping_add(1);
         if self.row_alpha_stamp == 0 {
