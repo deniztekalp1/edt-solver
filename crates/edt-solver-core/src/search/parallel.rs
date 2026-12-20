@@ -37,6 +37,9 @@ fn handle_worker_failure(
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
         st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
+        st.metrics.telemetry.search.obj_prop_calls += outcome.obj_stats.calls;
+        st.metrics.telemetry.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
+        st.metrics.telemetry.search.obj_prop_pruned += outcome.obj_stats.pruned;
         st.metrics.profiler.merge(&outcome.profiler);
         if outcome.slot_idx < st.slot_watches.len() {
             st.slot_watches[outcome.slot_idx] = outcome.watches;
@@ -235,7 +238,7 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
             reduced: &st.reduced,
             map: &st.map,
             lp: &st.lp_epoch.lp,
-            debug_sol: env.debug_sol,
+            debug_sol: st.conflict_debug_sol(env),
         };
         node.bound_changes
             .materialize_into(&mut st.node_changes_buf);
@@ -248,6 +251,7 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
             &mut st.conflict_ws,
             (&mut st.fbbt, &mut st.conflicts),
         );
+        st.refresh_obj_prop_baseline();
         st.metrics
             .profiler
             .record(ProfileComponent::ConflictAnalysis, mark);
@@ -306,6 +310,10 @@ fn merge_single_step(
         SlotStepKind::FbbtInfeasible(node) => {
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             learn_fbbt_conflict(env, st, &node);
+            false
+        }
+        SlotStepKind::CutoffPruned => {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
             false
         }
         SlotStepKind::LpInfeasible {
@@ -486,6 +494,9 @@ fn merge_virtual_slot_outcomes(
         crate::work::add(outcome.worker_work);
         st.metrics.telemetry.lp.merge(&outcome.lp_tel);
         st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
+        st.metrics.telemetry.search.obj_prop_calls += outcome.obj_stats.calls;
+        st.metrics.telemetry.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
+        st.metrics.telemetry.search.obj_prop_pruned += outcome.obj_stats.pruned;
         st.metrics.profiler.merge(&outcome.profiler);
         if !global_infeas_triggered && st.replay.is_some() {
             st.record_virtual_slot_replay(&mut outcome);
@@ -739,6 +750,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
         };
         let root_out = solve_root_with_restarts(&root_env, sp, trace, None);
         let RootOutcome::Ready(ready) = root_out else {
@@ -762,6 +774,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
             effective_node_limit: None,
             num_workers: 2,
         };
@@ -816,6 +829,9 @@ mod tests {
             activity: Arc::new(activity),
             pseudocosts,
             inc_min_snap: None,
+            obj_prop: Arc::clone(&st.obj_prop.model),
+            obj_cutoff: None,
+            root_cutoff_tightened: false,
             budget: Budget::unbounded(),
             lp_cfg: LpConfig::default(),
             slot_iter_cap: None,
@@ -859,6 +875,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
             effective_node_limit: None,
             num_workers: 4,
         };
@@ -877,6 +894,9 @@ mod tests {
                 activity: Arc::new(activity),
                 pseudocosts: Arc::new(st.pseudocosts.clone()),
                 inc_min_snap: None,
+                obj_prop: Arc::clone(&st.obj_prop.model),
+                obj_cutoff: None,
+                root_cutoff_tightened: false,
                 budget: Budget::unbounded(),
                 lp_cfg: LpConfig::default(),
                 slot_iter_cap: None,

@@ -1,12 +1,24 @@
 use crate::budget::{Budget, is_interrupted};
+use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::ABS_GAP_TOL;
+use crate::search::bound_chain::BoundChain;
+use crate::search::leaf::paranoia_assert_node_not_pruned;
+use crate::search::parallel_pool::{
+    OptimalStepOutcome, RoundSnapshot, SlotStep, SlotStepKind, StaticTreeData, StepNodeMeta,
+};
+use crate::search::restart::{pop_adaptive_serial_node, push_domain_fixed_child};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
-use crate::search::types::SearchNode;
-use crate::search::{TreeEnv, TreeState};
+use crate::search::types::{
+    BoundChange, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
+    select_plunge_branch_var,
+};
+use crate::search::worker::{BatchNodeOutcome, OptimalNodeResult, WorkerNodeResult};
+use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{LpTelemetry, SolveStatus};
+use std::sync::Arc;
 
 pub(super) struct NodeLpOut {
     pub(super) sol: LpSolution,
@@ -202,6 +214,256 @@ pub(super) fn solve_serial_node_lp(
         st.metrics.telemetry.search.numerical_recoveries += 1;
     }
     lp_out
+}
+
+pub(super) enum SerialPop {
+    Node(SearchNode),
+    Continue,
+    Break,
+}
+
+pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> SerialPop {
+    let Some(node) = pop_adaptive_serial_node(st) else {
+        return SerialPop::Break;
+    };
+    if let Some(best_min) = st.inc.min_obj
+        && gap_closed(best_min, node.dual_bound)
+    {
+        if st.plunge_steps == 0
+            && st
+                .open_nodes
+                .peek()
+                .is_none_or(|n2| gap_closed(best_min, n2.dual_bound))
+        {
+            st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
+            st.open_nodes.clear();
+            return SerialPop::Break;
+        }
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.plunge_steps = 0;
+        return SerialPop::Continue;
+    }
+    if check_stop_limits(env, st) {
+        st.push_open_node(node);
+        return SerialPop::Break;
+    }
+    st.nodes_processed += 1;
+    crate::work::add((st.lp().num_rows + st.lp().num_cols + 64) as u64);
+    let max_d = &mut st.metrics.telemetry.search.max_depth;
+    *max_d = (*max_d).max(node.depth as usize);
+    if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
+        st.last_log_nodes = st.nodes_processed;
+        eprintln!(
+            "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
+            st.nodes_processed,
+            st.open_nodes.len(),
+            st.lp()
+                .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
+            st.inc.orig_obj,
+            st.metrics.lp_iters,
+            env.budget.elapsed_secs()
+        );
+    }
+    SerialPop::Node(node)
+}
+
+pub(super) fn convert_node_outcome(
+    outcome: BatchNodeOutcome,
+    node_bounds: (&[f64], &[f64]),
+    throttled_cap: Option<u64>,
+    static_data: &StaticTreeData,
+    snap: &RoundSnapshot,
+) -> (SlotStep, Option<SearchNode>) {
+    let depth = outcome.node.depth;
+    let node_id = outcome.node.id;
+    let recovered = outcome.recovered;
+    let extra_lp_tel = outcome.extra_lp_tel;
+    let replay = outcome.replay;
+    let (iters, kind, dive) = match outcome.result {
+        WorkerNodeResult::FbbtInfeasible => (0, SlotStepKind::FbbtInfeasible(outcome.node), None),
+        WorkerNodeResult::CutoffPruned { iters } => (iters, SlotStepKind::CutoffPruned, None),
+        WorkerNodeResult::LpInfeasible {
+            iters,
+            farkas_ray,
+            node_lb,
+            node_ub,
+        } => (
+            iters,
+            SlotStepKind::LpInfeasible {
+                node: outcome.node,
+                farkas_ray,
+                node_lb,
+                node_ub,
+            },
+            None,
+        ),
+        WorkerNodeResult::Incomplete { iters } => (
+            iters,
+            SlotStepKind::Incomplete {
+                node: outcome.node,
+                budget_throttled: throttled_cap.is_some_and(|cap| iters >= cap),
+            },
+            None,
+        ),
+        WorkerNodeResult::UnresolvedNumerical { iters } => {
+            (iters, SlotStepKind::UnresolvedNumerical(outcome.node), None)
+        }
+        WorkerNodeResult::Optimal(mut opt) => {
+            let meta = StepNodeMeta::from_node(&outcome.node);
+            let cut_obs = opt.cut_obs.take();
+            let (opt_out, dive) =
+                classify_optimal_step(node_id, depth, *opt, node_bounds, static_data, snap);
+            (
+                opt_out.0,
+                SlotStepKind::Optimal {
+                    meta,
+                    node_lp_min_obj: opt_out.1,
+                    extra_incumbent: opt_out.2,
+                    cut_obs,
+                    outcome: opt_out.3,
+                },
+                dive,
+            )
+        }
+    };
+    (
+        SlotStep {
+            depth,
+            iters,
+            recovered,
+            extra_lp_tel,
+            kind,
+            replay,
+        },
+        dive,
+    )
+}
+
+type ClassifiedOpt = (u64, f64, Option<Vec<f64>>, OptimalStepOutcome);
+
+fn classify_optimal_step(
+    parent_id: NodeId,
+    depth: u32,
+    opt: OptimalNodeResult,
+    node_bounds: (&[f64], &[f64]),
+    static_data: &StaticTreeData,
+    snap: &RoundSnapshot,
+) -> (ClassifiedOpt, Option<SearchNode>) {
+    let (iters, lp_obj, extra_inc) = (opt.iters, opt.node_lp_min_obj, opt.extra_incumbent);
+    if opt.leaf_unresolved {
+        return (
+            (
+                iters,
+                lp_obj,
+                extra_inc,
+                OptimalStepOutcome::LeafUnresolved(opt.node_safe_min_dual),
+            ),
+            None,
+        );
+    }
+    if let Some(orig_sol) = opt.int_orig_sol {
+        return (
+            (
+                iters,
+                lp_obj,
+                extra_inc,
+                OptimalStepOutcome::IntegralLeaf(orig_sol),
+            ),
+            None,
+        );
+    }
+    if opt.rc_infeasible
+        || snap
+            .inc_min_snap
+            .is_some_and(|bm| gap_closed(bm, opt.node_safe_min_dual))
+    {
+        return (
+            (iters, lp_obj, extra_inc, OptimalStepOutcome::PrunedByBound),
+            None,
+        );
+    }
+    let Some(bvar) = select_plunge_branch_var(
+        &static_data.int_vars,
+        &opt.primal,
+        node_bounds,
+        &snap.pseudocosts,
+        snap.max_activity,
+        &snap.activity,
+    ) else {
+        return (
+            (
+                iters,
+                lp_obj,
+                extra_inc,
+                OptimalStepOutcome::AllIntegralUnresolved(opt.node_safe_min_dual),
+            ),
+            None,
+        );
+    };
+    let arc_basis = Arc::new(opt.basis);
+    let branch_meta = BranchParentMeta {
+        parent_id,
+        bvar,
+        x_val: opt.primal[bvar],
+        depth,
+        dual_bound: opt.node_safe_min_dual,
+        parent_lp_obj: lp_obj,
+        basis: &arc_basis,
+        active_cuts: &snap.lp_epoch.active_cuts,
+    };
+    let mut tmp_id = 0u64;
+    let (mut left, mut right) = make_branch_children(
+        &branch_meta,
+        &opt.parent_chain,
+        opt.extra_changes,
+        &mut tmp_id,
+    );
+    left.id = NodeId(0);
+    right.id = NodeId(0);
+    let down_better = snap.pseudocosts.avg_down(bvar) * left.parent_frac
+        <= snap.pseudocosts.avg_up(bvar) * right.parent_frac;
+    let (dive_child, sibling) = if down_better {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    (
+        (
+            iters,
+            lp_obj,
+            extra_inc,
+            OptimalStepOutcome::Branched(sibling),
+        ),
+        Some(dive_child),
+    )
+}
+
+pub(super) fn push_serial_domain_fixed(
+    st: &mut TreeState<'_, '_>,
+    (node_id, depth): (NodeId, u32),
+    (node_lp_min_obj, node_safe_min_dual, cert_dual): (f64, f64, Option<f64>),
+    child_basis: Arc<Basis>,
+    (parent_chain, mut extra_delta, dbg_in_node): (&BoundChain, Vec<BoundChange>, bool),
+    fix_bc: BoundChange,
+) -> LoopControl {
+    let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
+    if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
+        paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
+        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.plunge_steps = 0;
+        return LoopControl::Continue;
+    }
+    extra_delta.push(fix_bc);
+    push_domain_fixed_child(
+        st,
+        Some(node_id),
+        depth + 1,
+        (node_lp_min_obj, child_dual),
+        Some(child_basis),
+        parent_chain.extend_with(extra_delta),
+        true,
+    );
+    LoopControl::Continue
 }
 
 pub(super) fn serial_lp_stop_reason(

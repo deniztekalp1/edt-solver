@@ -5,6 +5,7 @@ use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_trail::{FbbtConflict, FbbtTrail, TrailEntry, TrailReason};
+use crate::search::obj_prop::ObjPropModel;
 use crate::search::types::BoundChange;
 use crate::search::{BOUND_TOL, FEAS_TOL};
 use std::collections::VecDeque;
@@ -31,30 +32,49 @@ impl ProbePropOutcome {
     pub(super) const fn is_feasible(self) -> bool {
         !matches!(self, Self::Infeasible)
     }
-
-    #[inline]
-    pub(super) const fn tightened(self) -> bool {
-        matches!(self, Self::Feasible { tightened: true })
-    }
 }
 
-#[derive(Clone, Copy)]
-struct PropBudget {
-    max_pops: usize,
-    max_terms: usize,
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PropBudget {
+    pub(super) max_pops: usize,
+    pub(super) max_terms: usize,
 }
 
 impl PropBudget {
-    const PROBE: Self = Self {
+    pub(super) const PROBE: Self = Self {
         max_pops: MAX_PROBE_FBBT_POPS,
         max_terms: MAX_PROBE_FBBT_TERMS,
     };
 
     #[inline]
-    fn full(num_rows: usize) -> Self {
+    pub(super) fn full(num_rows: usize) -> Self {
         Self {
             max_pops: (num_rows * 2).max(64),
             max_terms: usize::MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct QueueOpts<'a> {
+    pub(super) record_trail: bool,
+    pub(super) obj_prop: Option<&'a ObjPropModel>,
+}
+
+impl<'a> QueueOpts<'a> {
+    #[inline]
+    pub(super) const fn plain(record_trail: bool) -> Self {
+        Self {
+            record_trail,
+            obj_prop: None,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn with_obj(record_trail: bool, obj_prop: Option<&'a ObjPropModel>) -> Self {
+        Self {
+            record_trail,
+            obj_prop,
         }
     }
 }
@@ -65,8 +85,13 @@ pub(super) struct FbbtWork {
     in_queue: Vec<bool>,
     pub(super) fixed_bin_queue: VecDeque<usize>,
     pub(super) bound_change_queue: VecDeque<(usize, bool)>,
-    ext_watches: WatchState,
+    pub(super) ext_watches: WatchState,
     pub(super) trail: FbbtTrail,
+    pub(super) touched_obj_terms: Vec<usize>,
+    pub(super) touched_obj_stamp: Vec<u32>,
+    pub(super) touched_stamp: u32,
+    pub(super) obj_dirty: bool,
+    pub(super) obj_tight_buf: Vec<(usize, bool, f64, f64)>,
 }
 
 impl FbbtWork {
@@ -78,6 +103,11 @@ impl FbbtWork {
             bound_change_queue: VecDeque::with_capacity(64),
             ext_watches: WatchState::new(0),
             trail: FbbtTrail::new(0),
+            touched_obj_terms: Vec::new(),
+            touched_obj_stamp: Vec::new(),
+            touched_stamp: 0,
+            obj_dirty: false,
+            obj_tight_buf: Vec::new(),
         }
     }
 
@@ -98,7 +128,7 @@ impl FbbtWork {
         }
     }
 
-    fn finish_queue(&mut self) {
+    pub(super) fn finish_queue(&mut self) {
         while let Some(r) = self.queue.pop_front() {
             self.in_queue[r] = false;
         }
@@ -146,14 +176,14 @@ impl FbbtWork {
                 }
             }
         }
+        let mut budget = PropBudget::full(lp.num_rows);
         let ok = self
             .run_queue(
-                reduced,
-                lp,
+                (reduced, lp),
                 (lb, ub),
                 (store, watches),
-                PropBudget::full(lp.num_rows),
-                false,
+                &mut budget,
+                QueueOpts::plain(false),
             )
             .is_feasible();
         self.finish_queue();
@@ -174,8 +204,7 @@ impl FbbtWork {
         self.propagate_from_changes_readonly(reduced, lp, (lb, ub), changes, (store, watches))
     }
 
-    /// Runs event-driven FBBT + 2-watched conflict propagation using an internal synced `WatchState`
-    /// (used by immutable `&ConflictPool` callers such as strong branching without mutating the pool).
+    #[cfg(test)]
     pub(super) fn propagate_from_changes_synced(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -192,20 +221,19 @@ impl FbbtWork {
         self.ext_watches
             .sync_from(store, ref_bounds.0, ref_bounds.1);
         let mut watches = std::mem::replace(&mut self.ext_watches, WatchState::new(0));
+        let mut budget = PropBudget::PROBE;
         let out = self.propagate_dirty(
-            model.0,
-            model.1,
+            model,
             (lb, ub),
             changes,
             (store, &mut watches),
-            PropBudget::PROBE,
+            &mut budget,
+            QueueOpts::plain(false),
         );
         self.ext_watches = watches;
         out
     }
 
-    /// Runs event-driven FBBT + 2-watched conflict propagation using an external `WatchState`
-    /// (used by parallel workers and strong branching without mutating `ConflictPool`).
     pub(super) fn propagate_from_changes_readonly(
         &mut self,
         reduced: &MipProblem,
@@ -214,39 +242,31 @@ impl FbbtWork {
         changes: &[BoundChange],
         pool: (&ConflictStore, &mut WatchState),
     ) -> bool {
-        self.propagate_dirty(
-            reduced,
-            lp,
-            bounds,
-            changes,
-            pool,
-            PropBudget::full(lp.num_rows),
-        )
-        .is_feasible()
+        self.propagate_from_changes_readonly_tracked((reduced, lp), bounds, changes, pool, None)
     }
 
-    fn propagate_dirty(
+    pub(super) fn propagate_dirty(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         bounds: (&mut [f64], &mut [f64]),
         changes: &[BoundChange],
         pool: (&ConflictStore, &mut WatchState),
-        budget: PropBudget,
+        budget: &mut PropBudget,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
         if changes.is_empty() {
             return ProbePropOutcome::Feasible { tightened: false };
         }
+        let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let (store, watches) = pool;
         self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
-        let out = self.run_queue(reduced, lp, (lb, ub), (store, watches), budget, false);
+        let out = self.run_queue((reduced, lp), (lb, ub), (store, watches), budget, opts);
         self.finish_queue();
         out
     }
 
-    /// Runs event-driven FBBT + 2-watched conflict propagation while recording a reason trail
-    /// in `self.trail` (decision entries must already be populated by `apply_node_bounds_trailed`).
+    #[cfg(test)]
     pub(super) fn propagate_trailed(
         &mut self,
         reduced: &MipProblem,
@@ -256,26 +276,10 @@ impl FbbtWork {
         changes: &[BoundChange],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        if changes.is_empty() {
-            return true;
-        }
-        let (store, watches) = conflicts.split_mut();
-        self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
-        let ok = self
-            .run_queue(
-                reduced,
-                lp,
-                (lb, ub),
-                (store, watches),
-                PropBudget::full(lp.num_rows),
-                true,
-            )
-            .is_feasible();
-        self.finish_queue();
-        ok
+        self.propagate_trailed_tracked((reduced, lp), (lb, ub), changes, conflicts, None)
     }
 
-    fn seed_queues_from_changes(
+    pub(super) fn seed_queues_from_changes(
         &mut self,
         reduced: &MipProblem,
         lp: &LpProblem,
@@ -329,14 +333,14 @@ impl FbbtWork {
             }
             self.enqueue_col_rows(lp, c, None);
         }
+        let mut budget = PropBudget::full(lp.num_rows);
         let ok = self
             .run_queue(
-                reduced,
-                lp,
+                (reduced, lp),
                 (lb, ub),
                 (store, watches),
-                PropBudget::full(lp.num_rows),
-                false,
+                &mut budget,
+                QueueOpts::plain(false),
             )
             .is_feasible();
         self.finish_queue();
@@ -365,13 +369,13 @@ impl FbbtWork {
 
     fn propagate_row(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         i: usize,
         bounds: (&mut [f64], &mut [f64]),
         has_gen: bool,
-        record_trail: bool,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
+        let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let start = lp.row_starts[i];
         let end = lp.row_starts[i + 1];
@@ -391,7 +395,7 @@ impl FbbtWork {
         let lhs = lp.row_lhs[i];
         let rhs = lp.row_rhs[i];
         if inf_min == 0 && fin_min > rhs + FEAS_TOL {
-            if record_trail {
+            if opts.record_trail {
                 self.trail.conflict = Some(FbbtConflict::RowActivity {
                     row_idx: i,
                     from_rhs: true,
@@ -400,7 +404,7 @@ impl FbbtWork {
             return ProbePropOutcome::Infeasible;
         }
         if inf_max == 0 && fin_max < lhs - FEAS_TOL {
-            if record_trail {
+            if opts.record_trail {
                 self.trail.conflict = Some(FbbtConflict::RowActivity {
                     row_idx: i,
                     from_rhs: false,
@@ -434,12 +438,12 @@ impl FbbtWork {
             let nl_from_rhs = a < 0.0 && nl > lb[j];
             let nu_from_rhs = a > 0.0 && nu < ub[j];
             match self.apply_row_var_update(
-                reduced,
-                lp,
+                (reduced, lp),
                 (i, j),
                 (lb, ub),
                 (nl, nu, nl_from_rhs, nu_from_rhs),
-                (has_gen, record_trail),
+                has_gen,
+                opts,
             ) {
                 ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
                 ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
@@ -450,17 +454,18 @@ impl FbbtWork {
 
     fn apply_row_var_update(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         row_col: (usize, usize),
         bounds: (&mut [f64], &mut [f64]),
         derived: (f64, f64, bool, bool),
-        flags: (bool, bool),
+        has_gen: bool,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
+        let (reduced, lp) = model;
         let (i, j) = row_col;
         let (lb, ub) = bounds;
         let (mut nl, mut nu, nl_from_rhs, nu_from_rhs) = derived;
-        let (has_gen, record_trail) = flags;
+        let record_trail = opts.record_trail;
         if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
             if nl.is_finite() && nl > lb[j] + BOUND_TOL {
                 nl = (nl - 1e-7).ceil();
@@ -505,6 +510,7 @@ impl FbbtWork {
             if record_trail {
                 self.record_row_tightening(i, j, true, (nl, prev), nl_from_rhs);
             }
+            self.record_obj_col_touch(opts.obj_prop, j, true);
             if has_gen {
                 self.bound_change_queue.push_back((j, true));
             }
@@ -515,6 +521,7 @@ impl FbbtWork {
             if record_trail {
                 self.record_row_tightening(i, j, false, (nu, prev), nu_from_rhs);
             }
+            self.record_obj_col_touch(opts.obj_prop, j, false);
             if has_gen {
                 self.bound_change_queue.push_back((j, false));
             }
@@ -529,25 +536,24 @@ impl FbbtWork {
         ProbePropOutcome::Feasible { tightened }
     }
 
-    fn run_queue(
+    pub(super) fn run_queue(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         bounds: (&mut [f64], &mut [f64]),
         pool: (&ConflictStore, &mut WatchState),
-        budget: PropBudget,
-        record_trail: bool,
+        budget: &mut PropBudget,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
+        let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let (store, watches) = pool;
         let has_gen = store.has_gen_clauses();
         let mut pops = 0usize;
-        let mut terms_left = budget.max_terms;
         let mut scanned_work = 0u64;
         let mut tightened = false;
         let mut infeasible = false;
         loop {
-            match self.drain_conflict_units(reduced, lp, (lb, ub), (store, watches), record_trail) {
+            match self.drain_conflict_units((reduced, lp), (lb, ub), (store, watches), opts) {
                 ProbePropOutcome::Infeasible => {
                     infeasible = true;
                     break;
@@ -563,12 +569,12 @@ impl FbbtWork {
                 break;
             }
             let terms = lp.row_starts[i + 1] - lp.row_starts[i];
-            let Some(left) = terms_left.checked_sub(terms) else {
+            let Some(left) = budget.max_terms.checked_sub(terms) else {
                 break;
             };
-            terms_left = left;
+            budget.max_terms = left;
             scanned_work = scanned_work.saturating_add(terms as u64 + 1);
-            match self.propagate_row(reduced, lp, i, (lb, ub), has_gen, record_trail) {
+            match self.propagate_row((reduced, lp), i, (lb, ub), has_gen, opts) {
                 ProbePropOutcome::Infeasible => {
                     infeasible = true;
                     break;

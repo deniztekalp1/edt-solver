@@ -8,19 +8,16 @@ use crate::lp::{
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::conflict::ConflictPool;
-use crate::search::fbbt::{FbbtWork, ProbePropOutcome};
+use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt_obj::ProbePropResult;
+use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
+pub(super) use crate::search::types::PseudocostVariance;
 use crate::search::types::{
     BoundChange, BranchDir, Pseudocosts, collect_fractional_vars, gap_closed, round_min_dual,
     to_min_obj,
 };
-use crate::search::{
-    ABS_GAP_TOL, BOUND_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS,
-    STRONG_BRANCH_RELIABLE_CNT,
-};
+use crate::search::{ABS_GAP_TOL, BOUND_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS};
 use crate::stats::{LpTelemetry, SubsystemTelemetry};
-
-const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
-const VARIANCE_EXTRA_REL_CNT: u32 = 2;
 
 pub(super) enum BranchDecision {
     Branch {
@@ -37,48 +34,10 @@ pub(super) enum BranchDecision {
         cert_dual: Option<f64>,
         extra_deductions: Vec<BoundChange>,
     },
-    Infeasible,
+    Infeasible {
+        from_cutoff: bool,
+    },
     AllIntegral,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PseudocostVariance {
-    mean: [Vec<f64>; 2],
-    m2: [Vec<f64>; 2],
-    cnt: [Vec<u32>; 2],
-}
-
-impl PseudocostVariance {
-    pub(super) fn new(num_cols: usize) -> Self {
-        Self {
-            mean: [vec![0.0; num_cols], vec![0.0; num_cols]],
-            m2: [vec![0.0; num_cols], vec![0.0; num_cols]],
-            cnt: [vec![0; num_cols], vec![0; num_cols]],
-        }
-    }
-
-    pub(super) fn record(&mut self, col: usize, dir: BranchDir, gain: f64, frac: f64) {
-        let d = usize::from(dir == BranchDir::Up);
-        let unit_gain = (gain.max(0.0) / frac.max(1e-4)).min(1e9);
-        let c = self.cnt[d][col].saturating_add(1);
-        self.cnt[d][col] = c;
-        let delta = unit_gain - self.mean[d][col];
-        self.mean[d][col] += delta / f64::from(c);
-        self.m2[d][col] += delta * (unit_gain - self.mean[d][col]);
-    }
-
-    pub(super) fn is_unreliable(&self, pc: &Pseudocosts, col: usize) -> bool {
-        let max_cnt = STRONG_BRANCH_RELIABLE_CNT + VARIANCE_EXTRA_REL_CNT;
-        pc.is_unreliable(col)
-            || (0..2).any(|d| {
-                let c = self.cnt[d][col];
-                let mean = self.mean[d][col].abs().max(1e-6);
-                c >= 2
-                    && c < max_cnt
-                    && (self.m2[d][col] / f64::from(c - 1)).max(0.0).sqrt()
-                        > VARIANCE_REL_STD_THRESHOLD * mean
-            })
-    }
 }
 
 /// Reusable zero-per-probe-allocation scratch buffers for pre-probe FBBT and common deductions.
@@ -91,12 +50,12 @@ pub(super) struct SbScratch {
 }
 
 #[inline]
-const fn mk_bc(col: usize, is_lower: bool, bound: f64) -> BoundChange {
+const fn mk_bc(col: usize, is_lower: bool, bound: f64, from_rc_fix: bool) -> BoundChange {
     BoundChange {
         col: col as u32,
         is_lower,
         bound,
-        from_rc_fix: false,
+        from_rc_fix,
     }
 }
 
@@ -126,7 +85,7 @@ impl SbScratch {
         ctx: &SoundBranchCtx<'_>,
         branch: (usize, bool, f64),
         down: bool,
-    ) -> ProbePropOutcome {
+    ) -> ProbePropResult {
         let (var, is_lower, bound) = branch;
         let (lb, ub) = if down {
             (&mut self.down_lb, &mut self.down_ub)
@@ -141,15 +100,15 @@ impl SbScratch {
             ub[var] = ub[var].min(bound);
         }
         if lb[var] > ub[var] + BOUND_TOL {
-            return ProbePropOutcome::Infeasible;
+            return ProbePropResult::Infeasible;
         }
-        self.fbbt.propagate_from_changes_synced(
+        self.fbbt.propagate_probe_with_obj(
             (ctx.base.reduced, ctx.lp),
-            lb,
-            ub,
+            (lb, ub),
             (ctx.base.node_lb, ctx.base.node_ub),
-            &[mk_bc(var, is_lower, bound)],
+            &[mk_bc(var, is_lower, bound, false)],
             ctx.base.conflicts,
+            (ctx.obj_prop, ctx.obj_cutoff),
         )
     }
 
@@ -160,6 +119,7 @@ impl SbScratch {
         branch_var: usize,
         node_lb: &[f64],
         node_ub: &[f64],
+        from_cutoff: bool,
         out: &mut Vec<BoundChange>,
     ) {
         for k in 0..node_lb.len() {
@@ -168,11 +128,11 @@ impl SbScratch {
             }
             let common_lb = self.down_lb[k].min(self.up_lb[k]);
             if common_lb.is_finite() && common_lb > node_lb[k] + 1e-7 * (1.0 + node_lb[k].abs()) {
-                out.push(mk_bc(k, true, common_lb));
+                out.push(mk_bc(k, true, common_lb, from_cutoff));
             }
             let common_ub = self.down_ub[k].max(self.up_ub[k]);
             if common_ub.is_finite() && common_ub < node_ub[k] - 1e-7 * (1.0 + node_ub[k].abs()) {
-                out.push(mk_bc(k, false, common_ub));
+                out.push(mk_bc(k, false, common_ub, from_cutoff));
             }
         }
     }
@@ -200,6 +160,9 @@ pub(super) struct SoundBranchCtx<'a> {
     pub(super) base: BranchCtx<'a>,
     pub(super) lp: &'a LpProblem,
     pub(super) obj_is_integral: bool,
+    pub(super) obj_prop: &'a ObjPropModel,
+    pub(super) obj_cutoff: Option<ObjCutoff>,
+    pub(super) parent_cutoff_tightened: bool,
 }
 
 pub(super) struct SoundBranchMut<'a> {
@@ -323,29 +286,59 @@ fn score_sb_pair(
     pc: &mut Pseudocosts,
     pc_var: &mut PseudocostVariance,
     cand: (usize, f64),
-    down: (bool, Option<&LpProbeOutcome>),
-    up: (bool, Option<&LpProbeOutcome>),
+    down: (ProbePropResult, Option<&LpProbeOutcome>),
+    up: (ProbePropResult, Option<&LpProbeOutcome>),
     extra: &mut Vec<BoundChange>,
 ) -> SbEval {
     let sense = ctx.base.reduced.obj_sense;
     let (int_obj, inc) = (ctx.obj_is_integral, ctx.base.inc_min_obj);
-    let ((j, f_down), (d_ok, sol_d), (u_ok, sol_u)) = (cand, down, up);
-    let d_infeas = !d_ok || sol_d.is_some_and(|s| s.status == LpStatus::Infeasible);
-    let u_infeas = !u_ok || sol_u.is_some_and(|s| s.status == LpStatus::Infeasible);
-    let d_pruned = d_infeas || sol_d.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
-    let u_pruned = u_infeas || sol_u.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
-    let d_cert = sol_d.and_then(|s| certified_child_min_dual(s, sense, int_obj));
-    let u_cert = sol_u.and_then(|s| certified_child_min_dual(s, sense, int_obj));
+    let ((j, f_down), (d_prop, sol_d), (u_prop, sol_u)) = (cand, down, up);
+    let d_tainted = ctx.parent_cutoff_tightened || d_prop.cutoff_tightened();
+    let u_tainted = ctx.parent_cutoff_tightened || u_prop.cutoff_tightened();
+    let d_lp_infeas = sol_d.is_some_and(|s| s.status == LpStatus::Infeasible);
+    let u_lp_infeas = sol_u.is_some_and(|s| s.status == LpStatus::Infeasible);
+    let d_infeas = matches!(d_prop, ProbePropResult::Infeasible) || (d_lp_infeas && !d_tainted);
+    let u_infeas = matches!(u_prop, ProbePropResult::Infeasible) || (u_lp_infeas && !u_tainted);
+    let d_pruned = d_infeas
+        || d_prop.is_cutoff_pruned()
+        || d_lp_infeas
+        || sol_d.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
+    let u_pruned = u_infeas
+        || u_prop.is_cutoff_pruned()
+        || u_lp_infeas
+        || sol_u.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
+    let clamp = |db: Option<f64>, tainted: bool| {
+        if tainted {
+            db.map(|v| inc.map_or(v, |bm| v.min(bm)))
+        } else {
+            db
+        }
+    };
+    let d_cert = clamp(
+        sol_d.and_then(|s| certified_child_min_dual(s, sense, int_obj)),
+        d_tainted,
+    );
+    let u_cert = clamp(
+        sol_u.and_then(|s| certified_child_min_dual(s, sense, int_obj)),
+        u_tainted,
+    );
     if d_pruned && u_pruned {
-        return SbEval::Immediate(BranchDecision::Infeasible);
+        return SbEval::Immediate(BranchDecision::Infeasible {
+            from_cutoff: !d_infeas || !u_infeas,
+        });
     }
     if d_pruned || u_pruned {
         let x = ctx.base.primal[j];
+        let from_cutoff = if d_pruned {
+            !d_infeas || u_tainted
+        } else {
+            !u_infeas || d_tainted
+        };
         return SbEval::Immediate(BranchDecision::DomainFixed {
             var: j,
             is_lower: d_pruned,
             bound: if d_pruned { x.ceil() } else { x.floor() },
-            from_cutoff: if d_pruned { !d_infeas } else { !u_infeas },
+            from_cutoff,
             cert_dual: if d_pruned { u_cert } else { d_cert },
             extra_deductions: std::mem::take(extra),
         });
@@ -376,8 +369,8 @@ fn score_sb_pair(
 }
 
 struct ProbePairOut {
-    down_fbbt_ok: bool,
-    up_fbbt_ok: bool,
+    down_prop: ProbePropResult,
+    up_prop: ProbePropResult,
     sol_d: Option<LpProbeOutcome>,
     sol_u: Option<LpProbeOutcome>,
     iters: u64,
@@ -413,7 +406,15 @@ fn probe_candidate_pair(
     let u_out = sc.run_probe_fbbt(ctx, (col, true, x.ceil()), false);
     let (d_ok, u_ok) = (d_out.is_feasible(), u_out.is_feasible());
     if d_out.tightened() && u_out.tightened() {
-        sc.collect_common_deductions(col, ctx.base.node_lb, ctx.base.node_ub, common_out);
+        let from_cutoff =
+            ctx.parent_cutoff_tightened || d_out.cutoff_tightened() || u_out.cutoff_tightened();
+        sc.collect_common_deductions(
+            col,
+            ctx.base.node_lb,
+            ctx.base.node_ub,
+            from_cutoff,
+            common_out,
+        );
     }
     let (mut iters, mut exh) = (0u64, false);
     let mut run = |ok: bool, lb: &[f64], ub: &[f64]| -> Option<LpProbeOutcome> {
@@ -432,8 +433,8 @@ fn probe_candidate_pair(
     let sol_d = run(d_ok, &sc.down_lb, &sc.down_ub);
     let sol_u = run(u_ok, &sc.up_lb, &sc.up_ub);
     ProbePairOut {
-        down_fbbt_ok: d_ok,
-        up_fbbt_ok: u_ok,
+        down_prop: d_out,
+        up_prop: u_out,
         sol_d,
         sol_u,
         iters,
@@ -451,8 +452,13 @@ fn apply_sb_eval(
     extra: &mut Vec<BoundChange>,
     best: &mut BestSb,
 ) -> Result<bool, BranchDecision> {
-    let down = (p.down_fbbt_ok, p.sol_d.as_ref());
-    let up = (p.up_fbbt_ok, p.sol_u.as_ref());
+    let (dc, dt, dp) = p.down_prop.obj_stats();
+    let (uc, ut, up_p) = p.up_prop.obj_stats();
+    st.telemetry.search.obj_prop_calls += dc + uc;
+    st.telemetry.search.obj_prop_tightenings += dt + ut;
+    st.telemetry.search.obj_prop_pruned += dp + up_p;
+    let down = (p.down_prop, p.sol_d.as_ref());
+    let up = (p.up_prop, p.sol_u.as_ref());
     match score_sb_pair(ctx, st.pseudocosts, st.pc_var, cand, down, up, extra) {
         SbEval::Immediate(dec) => Err(dec),
         SbEval::Scored(sc, dc, uc) if best.is_none_or(|(_, bs, _, _)| sc > bs) => {
@@ -722,6 +728,7 @@ mod tests {
             dse_weights: None,
         };
         let conflicts = ConflictPool::new(n);
+        let obj_prop = ObjPropModel::build(lp, &node_lb, &node_ub);
         let ctx = SoundBranchCtx {
             base: BranchCtx {
                 reduced: mip,
@@ -741,19 +748,24 @@ mod tests {
             },
             lp,
             obj_is_integral: true,
+            obj_prop: &obj_prop,
+            obj_cutoff: None,
+            parent_cutoff_tightened: false,
         };
         let mut scratch = SbScratch::new(n, lp.num_rows);
 
-        assert_eq!(
-            scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true),
-            ProbePropOutcome::Feasible { tightened: true }
+        assert!(
+            scratch
+                .run_probe_fbbt(&ctx, (0, false, 3.0), true)
+                .tightened()
         );
         assert!((scratch.down_lb[1] - 3.0).abs() < 1e-9);
         assert!((scratch.down_ub[1] - 10.0).abs() < 1e-9);
 
-        assert_eq!(
-            scratch.run_probe_fbbt(&ctx, (0, true, 4.0), false),
-            ProbePropOutcome::Feasible { tightened: true }
+        assert!(
+            scratch
+                .run_probe_fbbt(&ctx, (0, true, 4.0), false)
+                .tightened()
         );
         assert!((scratch.up_lb[1] - 6.0).abs() < 1e-9);
         assert!((scratch.up_ub[1] - 7.0).abs() < 1e-9);
@@ -763,7 +775,7 @@ mod tests {
             return;
         }
         let mut common = Vec::new();
-        scratch.collect_common_deductions(0, &node_lb, &node_ub, &mut common);
+        scratch.collect_common_deductions(0, &node_lb, &node_ub, false, &mut common);
         let mut applied_lb = node_lb;
         let mut applied_ub = node_ub;
         for bc in &common {
@@ -812,6 +824,7 @@ mod tests {
             dse_weights: None,
         };
         let conflicts = ConflictPool::new(2);
+        let obj_prop = ObjPropModel::build(&lp, &node_lb, &node_ub);
         let ctx = SoundBranchCtx {
             base: BranchCtx {
                 reduced: &mip,
@@ -831,6 +844,9 @@ mod tests {
             },
             lp: &lp,
             obj_is_integral: true,
+            obj_prop: &obj_prop,
+            obj_cutoff: None,
+            parent_cutoff_tightened: false,
         };
 
         let iter_lim = fake_lp_sol(LpStatus::IterationLimit, -5.0, Some(-5.0));
@@ -881,13 +897,19 @@ mod tests {
         let mut pc = Pseudocosts::new(2);
         let mut pc_var = PseudocostVariance::new(2);
         let mut extra = Vec::new();
+        let ok_probe = ProbePropResult::Feasible {
+            tightened: false,
+            cutoff_tightened: false,
+            calls: 0,
+            tightenings: 0,
+        };
         let eval = score_sb_pair(
             &ctx,
             &mut pc,
             &mut pc_var,
             (0, 0.5),
-            (true, Some(&iter_lim)),
-            (true, Some(&opt_below)),
+            (ok_probe, Some(&iter_lim)),
+            (ok_probe, Some(&opt_below)),
             &mut extra,
         );
         assert!(
@@ -914,11 +936,11 @@ mod tests {
             pv.record(1, BranchDir::Up, hv, 0.5);
 
             let cnt = (i + 1) as u32;
-            if cnt == STRONG_BRANCH_RELIABLE_CNT {
+            if cnt == crate::search::STRONG_BRANCH_RELIABLE_CNT {
                 assert!(!pv.is_unreliable(&pc, 0));
                 assert!(pv.is_unreliable(&pc, 1));
             }
-            if cnt == STRONG_BRANCH_RELIABLE_CNT + VARIANCE_EXTRA_REL_CNT {
+            if cnt == crate::search::STRONG_BRANCH_RELIABLE_CNT + 2 {
                 assert!(!pv.is_unreliable(&pc, 1));
             }
         }
@@ -928,8 +950,8 @@ mod tests {
         sense: RowSense,
         lhs: f64,
         rhs: f64,
-        exp_d: ProbePropOutcome,
-        exp_u: ProbePropOutcome,
+        exp_d: bool,
+        exp_u: bool,
     ) {
         let vars = vec![
             Variable {
@@ -973,6 +995,7 @@ mod tests {
             dse_weights: None,
         };
         let conflicts = ConflictPool::new(2);
+        let obj_prop = ObjPropModel::build(&lp, &node_lb, &node_ub);
         let ctx = SoundBranchCtx {
             base: BranchCtx {
                 reduced: &mip,
@@ -992,13 +1015,26 @@ mod tests {
             },
             lp: &lp,
             obj_is_integral: true,
+            obj_prop: &obj_prop,
+            obj_cutoff: None,
+            parent_cutoff_tightened: false,
         };
         let mut scratch = SbScratch::new(2, lp.num_rows);
-        assert_eq!(scratch.run_probe_fbbt(&ctx, (0, false, 3.0), true), exp_d);
-        assert_eq!(scratch.run_probe_fbbt(&ctx, (0, true, 4.0), false), exp_u);
+        assert_eq!(
+            scratch
+                .run_probe_fbbt(&ctx, (0, false, 3.0), true)
+                .tightened(),
+            exp_d
+        );
+        assert_eq!(
+            scratch
+                .run_probe_fbbt(&ctx, (0, true, 4.0), false)
+                .tightened(),
+            exp_u
+        );
 
         let mut full_scan = Vec::new();
-        scratch.collect_common_deductions(0, &node_lb, &node_ub, &mut full_scan);
+        scratch.collect_common_deductions(0, &node_lb, &node_ub, false, &mut full_scan);
         assert!(full_scan.is_empty());
 
         let mut solver = DualSimplexSolver::new(&lp, false);
@@ -1011,26 +1047,14 @@ mod tests {
             |_| 0,
             &mut common_out,
         );
-        assert!(pair.down_fbbt_ok);
-        assert!(pair.up_fbbt_ok);
+        assert!(pair.down_prop.is_feasible());
+        assert!(pair.up_prop.is_feasible());
         assert!(common_out.is_empty());
     }
 
     #[test]
     fn untightened_probe_skips_common_deductions_without_losing_any() {
-        assert_untightened_probe_case(
-            RowSense::Le,
-            f64::NEG_INFINITY,
-            100.0,
-            ProbePropOutcome::Feasible { tightened: false },
-            ProbePropOutcome::Feasible { tightened: false },
-        );
-        assert_untightened_probe_case(
-            RowSense::Ge,
-            6.0,
-            f64::INFINITY,
-            ProbePropOutcome::Feasible { tightened: true },
-            ProbePropOutcome::Feasible { tightened: false },
-        );
+        assert_untightened_probe_case(RowSense::Le, f64::NEG_INFINITY, 100.0, false, false);
+        assert_untightened_probe_case(RowSense::Ge, 6.0, f64::INFINITY, true, false);
     }
 }

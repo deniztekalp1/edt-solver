@@ -365,7 +365,7 @@ impl ObjPropModel {
             let j = term.col as usize;
             let new_bnd = if term.coeff > 0.0 { lb[j] } else { ub[j] };
             let old_bnd = self.root_min_bnd[t_idx];
-            if new_bnd == old_bnd {
+            if new_bnd.to_bits() == old_bnd.to_bits() {
                 continue;
             }
             let old_hi = self.root_term_hi[t_idx];
@@ -926,11 +926,8 @@ mod tests {
         assert_eq!(out_inf2.result, ObjSweepResult::NoTightening);
     }
 
-    #[test]
-    fn incremental_baseline_matches_direct_scan_above_256_terms_for_inf0_and_inf1() {
-        let n = 300usize;
-        // Case A: all finite (inf_min == 0).
-        let vars: Vec<Variable> = (0..n)
+    fn make_300_term_vars() -> Vec<Variable> {
+        (0..300usize)
             .map(|j| {
                 let c = if j % 3 == 0 {
                     -((j % 7 + 1) as f64)
@@ -939,30 +936,19 @@ mod tests {
                 };
                 mk_var(&format!("x{j}"), VarType::Integer, 0.0, 5.0, c)
             })
-            .collect();
-        let (mip, lp) = mk_mip(ObjSense::Minimize, 3.0, vars, Vec::new());
-        let model = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
+            .collect()
+    }
 
-        let mut lb_inc = lp.col_lb.clone();
-        let mut ub_inc = lp.col_ub.clone();
-        let mut touched_cols = vec![0usize, 1, 5, 17, 42, 128, 299];
-        for &c in &touched_cols {
-            if lp.obj[c] > 0.0 {
-                lb_inc[c] = 3.0;
-            } else {
-                ub_inc[c] = 2.0;
-            }
-        }
-        let mut lb_dir = lb_inc.clone();
-        let mut ub_dir = ub_inc.clone();
-        let touched_terms: Vec<usize> = touched_cols
-            .drain(..)
-            .filter_map(|c| model.term_index(c))
-            .collect();
-
-        // Pick cutoff slightly above current min activity so several terms tighten.
+    fn assert_incremental_matches_direct(
+        mip: &MipProblem,
+        model: &ObjPropModel,
+        lb: &[f64],
+        ub: &[f64],
+        touched_terms: &[usize],
+        slack_add: f64,
+    ) {
         let act_dir = model
-            .eval_min_activity_direct(&lb_dir, &ub_dir)
+            .eval_min_activity_direct(lb, ub)
             .unwrap_or(MinActivity {
                 fin_min_lo: 0.0,
                 inf_min: 0,
@@ -970,23 +956,24 @@ mod tests {
                 terms_used: 0,
             });
         let cutoff = ObjCutoff {
-            inc_min_obj: act_dir.fin_min_lo + 12.0,
-            cutoff_rhs: act_dir.fin_min_lo + 11.0001,
+            inc_min_obj: act_dir.fin_min_lo + slack_add + 1.0,
+            cutoff_rhs: act_dir.fin_min_lo + slack_add + 0.0001,
         };
-
+        let (mut lb_inc, mut ub_inc) = (lb.to_vec(), ub.to_vec());
+        let (mut lb_dir, mut ub_dir) = (lb.to_vec(), ub.to_vec());
         let out_inc = model.sweep(
-            &mip,
+            mip,
             cutoff,
             (&mut lb_inc, &mut ub_inc),
             ObjSweepOpts {
-                touched_from_root: Some(&touched_terms),
+                touched_from_root: Some(touched_terms),
                 can_use_root_span_break: true,
                 max_terms: usize::MAX,
             },
             |_, _, _, _| {},
         );
         let out_dir = model.sweep(
-            &mip,
+            mip,
             cutoff,
             (&mut lb_dir, &mut ub_dir),
             ObjSweepOpts {
@@ -999,56 +986,46 @@ mod tests {
         assert_eq!(out_inc.result, out_dir.result);
         assert_eq!(lb_inc, lb_dir);
         assert_eq!(ub_inc, ub_dir);
+    }
 
-        // Case B: root has inf_min == 1, node tightens that column to finite (inf_min 1 -> 0).
+    #[test]
+    fn incremental_baseline_matches_direct_scan_above_256_terms_for_inf0_and_inf1() {
+        let vars = make_300_term_vars();
+        let (mip, lp) = mk_mip(ObjSense::Minimize, 3.0, vars, Vec::new());
+        let model = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
+
+        let mut lb = lp.col_lb.clone();
+        let mut ub = lp.col_ub.clone();
+        let touched_cols = [0usize, 1, 5, 17, 42, 128, 299];
+        for &c in &touched_cols {
+            if lp.obj[c] > 0.0 {
+                lb[c] = 3.0;
+            } else {
+                ub[c] = 2.0;
+            }
+        }
+        let touched_terms: Vec<usize> = touched_cols
+            .iter()
+            .filter_map(|&c| model.term_index(c))
+            .collect();
+        assert_incremental_matches_direct(&mip, &model, &lb, &ub, &touched_terms, 11.0);
+
         let mut vars_inf = mip.vars.clone();
         vars_inf[10].lb = f64::NEG_INFINITY;
         vars_inf[10].obj = 4.0;
         let (mip_inf, lp_inf) = mk_mip(ObjSense::Minimize, 0.0, vars_inf, Vec::new());
         let model_inf = ObjPropModel::build(&lp_inf, &lp_inf.col_lb, &lp_inf.col_ub);
         let mut lb_i = lp_inf.col_lb.clone();
-        let mut ub_i = lp_inf.col_ub.clone();
         lb_i[10] = 1.0;
-        let mut lb_d = lb_i.clone();
-        let mut ub_d = ub_i.clone();
-        let act_d = model_inf
-            .eval_min_activity_direct(&lb_d, &ub_d)
-            .unwrap_or(MinActivity {
-                fin_min_lo: 0.0,
-                inf_min: 0,
-                unique_inf: None,
-                terms_used: 0,
-            });
-        let cutoff_inf = ObjCutoff {
-            inc_min_obj: act_d.fin_min_lo + 6.0,
-            cutoff_rhs: act_d.fin_min_lo + 5.0001,
-        };
         let t_terms = vec![model_inf.term_index(10).unwrap_or(0)];
-        let oi = model_inf.sweep(
+        assert_incremental_matches_direct(
             &mip_inf,
-            cutoff_inf,
-            (&mut lb_i, &mut ub_i),
-            ObjSweepOpts {
-                touched_from_root: Some(&t_terms),
-                can_use_root_span_break: true,
-                max_terms: usize::MAX,
-            },
-            |_, _, _, _| {},
+            &model_inf,
+            &lb_i,
+            &lp_inf.col_ub,
+            &t_terms,
+            5.0,
         );
-        let od = model_inf.sweep(
-            &mip_inf,
-            cutoff_inf,
-            (&mut lb_d, &mut ub_d),
-            ObjSweepOpts {
-                touched_from_root: None,
-                can_use_root_span_break: false,
-                max_terms: usize::MAX,
-            },
-            |_, _, _, _| {},
-        );
-        assert_eq!(oi.result, od.result);
-        assert_eq!(lb_i, lb_d);
-        assert_eq!(ub_i, ub_d);
     }
 
     #[test]
@@ -1103,146 +1080,138 @@ mod tests {
         }
     }
 
+    fn enumerate_small_pts(sense: ObjSense, offset: f64, has_cont: bool) -> Vec<([f64; 4], f64)> {
+        let c3 = if has_cont { -1.5 } else { -2.0 };
+        let mut pts = Vec::new();
+        for x0 in 0..=1 {
+            for x1 in 0..=1 {
+                for x2 in -1..=2 {
+                    if f64::from(x0 + x1 + x2) > 2.0 + 1e-9 {
+                        continue;
+                    }
+                    let steps = if has_cont { 4 } else { 2 };
+                    for s3 in 0..=steps {
+                        let x3 = if has_cont {
+                            f64::from(s3) * 0.5
+                        } else {
+                            f64::from(s3)
+                        };
+                        let orig_obj = offset + 3.0 * f64::from(x0) - 5.0 * f64::from(x1)
+                            + 4.0 * f64::from(x2)
+                            + c3 * x3;
+                        pts.push((
+                            [f64::from(x0), f64::from(x1), f64::from(x2), x3],
+                            to_min_obj(sense, orig_obj),
+                        ));
+                    }
+                }
+            }
+        }
+        pts
+    }
+
+    fn check_exhaustive_case(sense: ObjSense, offset: f64, has_cont: bool) {
+        let vars = vec![
+            mk_var("b0", VarType::Binary, 0.0, 1.0, 3.0),
+            mk_var("b1", VarType::Binary, 0.0, 1.0, -5.0),
+            mk_var("g0", VarType::Integer, -1.0, 2.0, 4.0),
+            mk_var(
+                "c0",
+                if has_cont {
+                    VarType::Continuous
+                } else {
+                    VarType::Integer
+                },
+                0.0,
+                2.0,
+                if has_cont { -1.5 } else { -2.0 },
+            ),
+        ];
+        let rows = vec![ConstraintRow {
+            name: "r0".into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 2.0,
+            cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+            vals: vec![1.0, 1.0, 1.0],
+        }];
+        let (mip, lp) = mk_mip(sense, offset, vars, rows);
+        let model = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
+        let lattice = detect_exact_obj_lattice(&mip);
+        let is_int = is_objective_integral(&mip);
+        let pts = enumerate_small_pts(sense, offset, has_cont);
+
+        let mut unique_objs: Vec<f64> = pts.iter().map(|p| p.1).collect();
+        unique_objs.sort_by(f64::total_cmp);
+        unique_objs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+        for &inc_min in &unique_objs {
+            let cutoff = ObjCutoff::from_incumbent(inc_min, lattice, is_int).unwrap_or(ObjCutoff {
+                inc_min_obj: inc_min,
+                cutoff_rhs: inc_min,
+            });
+            let (mut lb, mut ub) = (lp.col_lb.clone(), lp.col_ub.clone());
+            let out = model.sweep(
+                &mip,
+                cutoff,
+                (&mut lb, &mut ub),
+                ObjSweepOpts {
+                    touched_from_root: None,
+                    can_use_root_span_break: true,
+                    max_terms: usize::MAX,
+                },
+                |_, _, _, _| {},
+            );
+            let has_strictly_better = pts.iter().any(|p| p.1 < inc_min - 1e-7);
+            if out.result == ObjSweepResult::CutoffPruned {
+                assert!(!has_strictly_better, "pruned strictly better point!");
+            } else {
+                for (x, min_obj) in &pts {
+                    if *min_obj < inc_min - 1e-7 {
+                        for j in 0..4 {
+                            assert!(x[j] >= lb[j] - 1e-7 && x[j] <= ub[j] + 1e-7);
+                        }
+                    }
+                }
+            }
+        }
+
+        let best_box_min = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let tight_inc = if has_cont {
+            best_box_min - 0.1
+        } else {
+            best_box_min
+        };
+        let cutoff_prune =
+            ObjCutoff::from_incumbent(tight_inc, lattice, is_int).unwrap_or(ObjCutoff {
+                inc_min_obj: tight_inc,
+                cutoff_rhs: tight_inc,
+            });
+        let worst = pts
+            .iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or([0.0; 4], |p| p.0);
+        let (mut lb_w, mut ub_w) = (worst.to_vec(), worst.to_vec());
+        let out_w = model.sweep(
+            &mip,
+            cutoff_prune,
+            (&mut lb_w, &mut ub_w),
+            ObjSweepOpts {
+                touched_from_root: None,
+                can_use_root_span_break: false,
+                max_terms: usize::MAX,
+            },
+            |_, _, _, _| {},
+        );
+        assert_eq!(out_w.result, ObjSweepResult::CutoffPruned);
+    }
+
     #[test]
     fn exhaustive_small_domain_soundness_min_max_offset_mixed_vars() {
         for sense in [ObjSense::Minimize, ObjSense::Maximize] {
             for offset in [0.0, 2.5, -3.0] {
                 for has_cont in [false, true] {
-                    let vars = vec![
-                        mk_var("b0", VarType::Binary, 0.0, 1.0, 3.0),
-                        mk_var("b1", VarType::Binary, 0.0, 1.0, -5.0),
-                        mk_var("g0", VarType::Integer, -1.0, 2.0, 4.0),
-                        mk_var(
-                            "c0",
-                            if has_cont {
-                                VarType::Continuous
-                            } else {
-                                VarType::Integer
-                            },
-                            0.0,
-                            2.0,
-                            if has_cont { -1.5 } else { -2.0 },
-                        ),
-                    ];
-                    let rows = vec![ConstraintRow {
-                        name: "r0".into(),
-                        sense: RowSense::Le,
-                        lhs: f64::NEG_INFINITY,
-                        rhs: 2.0,
-                        cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
-                        vals: vec![1.0, 1.0, 1.0],
-                    }];
-                    let (mip, lp) = mk_mip(sense, offset, vars, rows);
-                    let model = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
-                    let lattice = detect_exact_obj_lattice(&mip);
-                    let is_int = is_objective_integral(&mip);
-
-                    // Enumerate feasible sample points (all integer combos + half steps for c0).
-                    let mut pts = Vec::new();
-                    for x0 in 0..=1 {
-                        for x1 in 0..=1 {
-                            for x2 in -1..=2 {
-                                if f64::from(x0 + x1 + x2) > 2.0 + 1e-9 {
-                                    continue;
-                                }
-                                let steps = if has_cont { 4 } else { 2 };
-                                for s3 in 0..=steps {
-                                    let x3 = if has_cont {
-                                        f64::from(s3) * 0.5
-                                    } else {
-                                        f64::from(s3)
-                                    };
-                                    let orig_obj = offset + 3.0 * f64::from(x0)
-                                        - 5.0 * f64::from(x1)
-                                        + 4.0 * f64::from(x2)
-                                        + mip.vars[3].obj * x3;
-                                    let min_obj = to_min_obj(sense, orig_obj);
-                                    pts.push((
-                                        [f64::from(x0), f64::from(x1), f64::from(x2), x3],
-                                        min_obj,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-
-                    let mut unique_objs: Vec<f64> = pts.iter().map(|p| p.1).collect();
-                    unique_objs.sort_by(f64::total_cmp);
-                    unique_objs.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
-
-                    for &inc_min in &unique_objs {
-                        let cutoff = ObjCutoff::from_incumbent(inc_min, lattice, is_int).unwrap_or(
-                            ObjCutoff {
-                                inc_min_obj: inc_min,
-                                cutoff_rhs: inc_min,
-                            },
-                        );
-                        let mut lb = lp.col_lb.clone();
-                        let mut ub = lp.col_ub.clone();
-                        let out = model.sweep(
-                            &mip,
-                            cutoff,
-                            (&mut lb, &mut ub),
-                            ObjSweepOpts {
-                                touched_from_root: None,
-                                can_use_root_span_break: true,
-                                max_terms: usize::MAX,
-                            },
-                            |_, _, _, _| {},
-                        );
-                        let has_strictly_better = pts.iter().any(|p| p.1 < inc_min - 1e-7);
-                        if out.result == ObjSweepResult::CutoffPruned {
-                            assert!(
-                                !has_strictly_better,
-                                "sense={sense:?} offset={offset} cont={has_cont} inc={inc_min}: pruned strictly better feasible point!"
-                            );
-                        } else {
-                            for (x, min_obj) in &pts {
-                                if *min_obj < inc_min - 1e-7 {
-                                    for j in 0..4 {
-                                        assert!(
-                                            x[j] >= lb[j] - 1e-7 && x[j] <= ub[j] + 1e-7,
-                                            "sense={sense:?} offset={offset} cont={has_cont} inc={inc_min}: cut off strictly better point x={x:?} obj={min_obj} with [{lb:?}, {ub:?}]"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Box whose minimum objective is already >= inc_min (integral) or > inc_min (cont)
-                    // MUST be pruned!
-                    let best_box_min = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                    let tight_inc = if !has_cont {
-                        best_box_min
-                    } else {
-                        best_box_min - 0.1
-                    };
-                    let cutoff_prune = ObjCutoff::from_incumbent(tight_inc, lattice, is_int)
-                        .unwrap_or(ObjCutoff {
-                            inc_min_obj: tight_inc,
-                            cutoff_rhs: tight_inc,
-                        });
-                    // Fix box to the worst point so every point in the box has obj >= best_box_min.
-                    let worst = pts
-                        .iter()
-                        .max_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|p| p.0)
-                        .unwrap_or([0.0; 4]);
-                    let mut lb_w = worst.to_vec();
-                    let mut ub_w = worst.to_vec();
-                    let out_w = model.sweep(
-                        &mip,
-                        cutoff_prune,
-                        (&mut lb_w, &mut ub_w),
-                        ObjSweepOpts {
-                            touched_from_root: None,
-                            can_use_root_span_break: false,
-                            max_terms: usize::MAX,
-                        },
-                        |_, _, _, _| {},
-                    );
-                    assert_eq!(out_w.result, ObjSweepResult::CutoffPruned);
+                    check_exhaustive_case(sense, offset, has_cont);
                 }
             }
         }

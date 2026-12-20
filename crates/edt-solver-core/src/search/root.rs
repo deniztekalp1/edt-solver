@@ -24,7 +24,7 @@ use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
 use crate::search::types::{
-    CutHook, CutHookArgs, IncumbentTracker, SearchConfig, SearchOutput, SearchProblem,
+    CutHook, CutHookArgs, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
     compute_var_locks, gap_closed, round_min_dual, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
@@ -92,6 +92,7 @@ pub(super) struct RootEnv<'a> {
     pub(super) debug_sol: Option<&'a DebugSolution>,
     pub(super) budget: Budget,
     pub(super) obj_is_integral: bool,
+    pub(super) obj_lattice: Option<ObjLattice>,
 }
 
 pub(super) struct RootState<'a, 'b> {

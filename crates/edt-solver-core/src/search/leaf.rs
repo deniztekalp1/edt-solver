@@ -95,11 +95,82 @@ fn solve_unscaled_tight(
     sol
 }
 
+fn leaf_obj_matches(
+    sense: crate::problem::ObjSense,
+    orig_obj: f64,
+    lp_sol: &LpSolution,
+    safe_min_dual: f64,
+    int_vars: &[usize],
+) -> bool {
+    let min_obj = to_min_obj(sense, orig_obj);
+    let lp_min = to_min_obj(sense, lp_sol.obj_value);
+    let ref_min = if safe_min_dual.is_finite() {
+        lp_min.min(safe_min_dual)
+    } else {
+        lp_min
+    };
+    let tol = 1e-9 * (1.0 + ref_min.abs().max(min_obj.abs()));
+    if min_obj <= ref_min + tol {
+        return true;
+    }
+    int_vars
+        .iter()
+        .all(|&j| (lp_sol.primal[j] - lp_sol.primal[j].round()).abs() <= 1e-12)
+}
+
+fn keep_better_incumbent(
+    slot: &mut Option<(Vec<f64>, f64)>,
+    sense: crate::problem::ObjSense,
+    orig_vals: Vec<f64>,
+    orig_obj: f64,
+) {
+    let min_obj = to_min_obj(sense, orig_obj);
+    if slot.as_ref().is_none_or(|(_, best)| min_obj < *best) {
+        *slot = Some((orig_vals, min_obj));
+    }
+}
+
+fn try_fixed_int_leaf(
+    ctx: &LeafVerifyCtx<'_>,
+    bounds: LeafBounds<'_>,
+    ref_primal: &[f64],
+    basis: &crate::lp::Basis,
+    unscaled: &mut DualSimplexSolver,
+    work: (&mut u64, &mut LpTelemetry),
+) -> (bool, Option<(Vec<f64>, f64)>) {
+    let mut fix_lb = bounds.lb.to_vec();
+    let mut fix_ub = bounds.ub.to_vec();
+    let mut all_ints_already_fixed = true;
+    for &j in ctx.int_vars {
+        if bounds.ub[j] - bounds.lb[j] >= 0.5 {
+            all_ints_already_fixed = false;
+        }
+        let r = ref_primal[j].round().clamp(bounds.lb[j], bounds.ub[j]);
+        fix_lb[j] = r;
+        fix_ub[j] = r;
+    }
+    let fixed_sol = solve_unscaled_tight(
+        unscaled,
+        (&fix_lb, &fix_ub),
+        Some(basis),
+        ctx.budget,
+        ctx.seed.wrapping_add(1),
+        work,
+    );
+    let verified = if fixed_sol.status == LpStatus::Optimal {
+        try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &fixed_sol.primal)
+    } else {
+        None
+    };
+    (all_ints_already_fixed, verified)
+}
+
 /// Verifies an integer-feasible LP leaf against `orig_problem`.
 ///
 /// Fast path checks the polished LP primal directly. If scaled-LP residuals exceed
-/// `verify_original_solution`'s unscaled tolerance (`1e-6`), re-solves the node LP
-/// unscaled with `1e-9` tolerances so valid optima are recovered and unverified
+/// `verify_original_solution`'s unscaled tolerance (`1e-6`), or rounding sub-`INT_TOL`
+/// fractionality degrades the objective relative to the LP bound, re-solves the node
+/// LP unscaled with `1e-9` tolerances so valid optima are recovered and unverified
 /// leaves are never silently fathomed.
 pub(super) fn resolve_integral_leaf(
     ctx: &LeafVerifyCtx<'_>,
@@ -108,10 +179,15 @@ pub(super) fn resolve_integral_leaf(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> IntegralLeafOutcome {
-    if let Some((orig_vals, _)) =
+    let sense = ctx.orig_problem.obj_sense;
+    let mut best_inc: Option<(Vec<f64>, f64)> = None;
+    if let Some((orig_vals, orig_obj)) =
         try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &lp_sol.primal)
     {
-        return IntegralLeafOutcome::Verified(orig_vals);
+        if leaf_obj_matches(sense, orig_obj, lp_sol, bounds.safe_min_dual, ctx.int_vars) {
+            return IntegralLeafOutcome::Verified(orig_vals);
+        }
+        keep_better_incumbent(&mut best_inc, sense, orig_vals, orig_obj);
     }
 
     let mut unscaled = DualSimplexSolver::new(ctx.lp, false);
@@ -128,12 +204,9 @@ pub(super) fn resolve_integral_leaf(
         LpStatus::Optimal
         | LpStatus::DualCutoff
         | LpStatus::IterationLimit
-        | LpStatus::TimeLimit => node_safe_dual(
-            &tight,
-            bounds.safe_min_dual,
-            ctx.orig_problem.obj_sense,
-            ctx.obj_is_integral,
-        ),
+        | LpStatus::TimeLimit => {
+            node_safe_dual(&tight, bounds.safe_min_dual, sense, ctx.obj_is_integral)
+        }
         _ => bounds.safe_min_dual,
     };
     match tight.status {
@@ -142,13 +215,16 @@ pub(super) fn resolve_integral_leaf(
             if !is_integer_feasible(&tight.primal, ctx.int_vars) {
                 return IntegralLeafOutcome::Fractional {
                     lp_sol: Box::new(tight),
-                    incumbent: None,
+                    incumbent: best_inc.map(|(v, _)| v),
                 };
             }
-            if let Some((orig_vals, _)) =
+            if let Some((orig_vals, orig_obj)) =
                 try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &tight.primal)
             {
-                return IntegralLeafOutcome::Verified(orig_vals);
+                if leaf_obj_matches(sense, orig_obj, &tight, eff_safe_min_dual, ctx.int_vars) {
+                    return IntegralLeafOutcome::Verified(orig_vals);
+                }
+                keep_better_incumbent(&mut best_inc, sense, orig_vals, orig_obj);
             }
         }
         _ => {}
@@ -166,38 +242,23 @@ pub(super) fn resolve_integral_leaf(
     } else {
         &lp_sol.primal
     };
-    let mut fix_lb = bounds.lb.to_vec();
-    let mut fix_ub = bounds.ub.to_vec();
-    let mut all_ints_already_fixed = true;
-    for &j in ctx.int_vars {
-        if bounds.ub[j] - bounds.lb[j] >= 0.5 {
-            all_ints_already_fixed = false;
-        }
-        let r = ref_primal[j].round().clamp(bounds.lb[j], bounds.ub[j]);
-        fix_lb[j] = r;
-        fix_ub[j] = r;
-    }
-
-    let fixed_sol = solve_unscaled_tight(
+    let (all_ints_already_fixed, fixed_verified) = try_fixed_int_leaf(
+        ctx,
+        bounds,
+        ref_primal,
+        &lp_sol.basis,
         &mut unscaled,
-        (&fix_lb, &fix_ub),
-        Some(&lp_sol.basis),
-        ctx.budget,
-        ctx.seed.wrapping_add(1),
         (lp_iters, lp_tel),
     );
-    let mut incumbent = None;
-    if fixed_sol.status == LpStatus::Optimal
-        && let Some((orig_vals, orig_obj)) =
-            try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &fixed_sol.primal)
-    {
-        let min_obj = to_min_obj(ctx.orig_problem.obj_sense, orig_obj);
+    if let Some((orig_vals, orig_obj)) = fixed_verified {
+        let min_obj = to_min_obj(sense, orig_obj);
         if all_ints_already_fixed || gap_closed(min_obj, eff_safe_min_dual) {
             return IntegralLeafOutcome::Verified(orig_vals);
         }
-        incumbent = Some(orig_vals);
+        keep_better_incumbent(&mut best_inc, sense, orig_vals, orig_obj);
     }
 
+    let incumbent = best_inc.map(|(v, _)| v);
     let ref_sol = if tight.status == LpStatus::Optimal {
         tight
     } else {
@@ -508,6 +569,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: false,
+            obj_lattice: None,
         };
         let mut trace_log = crate::trace_log::TraceLog::default();
         let mut st = RootState {

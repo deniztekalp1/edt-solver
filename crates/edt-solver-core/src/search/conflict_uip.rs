@@ -73,7 +73,7 @@ fn build_initial_fbbt_conflict(
                 .collect(),
         ),
         FbbtConflict::GenClause { gid } => Some(store.gen_clause(gid).lits.clone()),
-        FbbtConflict::DirectBound => None,
+        FbbtConflict::DirectBound | FbbtConflict::ObjectiveCutoff => None,
     }
 }
 
@@ -176,7 +176,7 @@ fn explain_trail_entry(
 ) -> Option<Vec<BoundDisjLit>> {
     let col = e.col as usize;
     match e.reason {
-        TrailReason::Decision | TrailReason::LocalCutoff => None,
+        TrailReason::Decision | TrailReason::LocalCutoff | TrailReason::ObjectiveCutoff => None,
         TrailReason::BinaryClause(cid) => {
             let cl = store.clause(cid);
             let mut out = Vec::with_capacity(cl.len().saturating_sub(1));
@@ -285,7 +285,12 @@ fn resolve_to_1uip(
         let Some(pos) = find_relevant_clause_lit(&clause, *e) else {
             continue;
         };
-        if e.from_cutoff || e.reason == TrailReason::LocalCutoff {
+        if e.from_cutoff
+            || matches!(
+                e.reason,
+                TrailReason::LocalCutoff | TrailReason::ObjectiveCutoff
+            )
+        {
             return None;
         }
         if e.reason == TrailReason::Decision {

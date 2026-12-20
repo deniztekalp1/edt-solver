@@ -5,10 +5,14 @@ use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::search::BOUND_TOL;
 use crate::search::MAX_ROOT_RESTARTS;
 use crate::search::diving::try_rins_dive;
 use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt_obj::ObjPropStatus;
 use crate::search::heuristics::{HeurCtx, polish_reduced_solution};
+use crate::search::leaf::paranoia_assert_node_not_pruned;
+use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
 use crate::search::telemetry::run_timed_heuristic;
@@ -45,32 +49,29 @@ pub(super) fn run_root_rc_fix_loop(
         {
             break;
         }
-        let Some(exact_dual) = iter.root_sol.safe_dual_bound else {
-            break;
-        };
-
         let rc_mark = ProfileMark::start();
-        let rc_in = RcFixInput {
-            reduced: &st.reduced,
-            reduced_costs: &iter.root_sol.reduced_costs,
-            basis: &iter.root_sol.basis,
-            exact_dual,
-            orig_sense: env.orig_problem.obj_sense,
-            inc_min_obj: best_min,
+        let dbg_better = st
+            .debug_sol
+            .as_ref()
+            .filter(|dbg| dbg.min_obj(env.orig_problem) < best_min - 1e-5);
+        let rc_fixed = if let Some(exact_dual) = iter.root_sol.safe_dual_bound {
+            let rc_in = RcFixInput {
+                reduced: &st.reduced,
+                reduced_costs: &iter.root_sol.reduced_costs,
+                basis: &iter.root_sol.basis,
+                exact_dual,
+                orig_sense: env.orig_problem.obj_sense,
+                inc_min_obj: best_min,
+            };
+            apply_root_reduced_cost_fixing(&rc_in, &st.map, &mut iter.lp, dbg_better)
+        } else {
+            0
         };
-        let fixed =
-            apply_root_reduced_cost_fixing(&rc_in, &st.map, &mut iter.lp, st.debug_sol.as_ref());
-        if fixed == 0 {
-            st.metrics
-                .profiler
-                .record(ProfileComponent::RootRcFix, rc_mark);
-            break;
-        }
-        total_rc_fixed += fixed;
 
         let mut prop_lb = iter.lp.col_lb.clone();
         let mut prop_ub = iter.lp.col_ub.clone();
-        if !fbbt.propagate_all(&st.reduced, &iter.lp, &mut prop_lb, &mut prop_ub) {
+        if rc_fixed > 0 && !fbbt.propagate_all(&st.reduced, &iter.lp, &mut prop_lb, &mut prop_ub) {
+            paranoia_assert_node_not_pruned(dbg_better.is_some(), "root_rc_fbbt_pruned");
             st.metrics
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
@@ -84,6 +85,25 @@ pub(super) fn run_root_rc_fix_loop(
                 st.trace.events(),
             )));
         }
+
+        let obj_fixed = run_root_obj_prop_step(
+            env,
+            st,
+            iter,
+            fbbt,
+            (&mut prop_lb, &mut prop_ub),
+            (best_min, rc_mark),
+        )?;
+
+        let fixed = rc_fixed + obj_fixed;
+        if fixed == 0 {
+            st.metrics
+                .profiler
+                .record(ProfileComponent::RootRcFix, rc_mark);
+            break;
+        }
+        total_rc_fixed += fixed;
+        st.root_rc_fixed_any = true;
         iter.lp.col_lb = prop_lb;
         iter.lp.col_ub = prop_ub;
 
@@ -121,6 +141,74 @@ pub(super) fn run_root_rc_fix_loop(
         }
     }
     Ok(total_rc_fixed)
+}
+
+fn run_root_obj_prop_step(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+    fbbt: &mut FbbtWork,
+    prop_bounds: (&mut [f64], &mut [f64]),
+    pass_ctx: (f64, ProfileMark),
+) -> Result<usize, Box<SearchOutput>> {
+    let (best_min, rc_mark) = pass_ctx;
+    if !env.config.toggles.is_enabled(Component::ObjProp) {
+        return Ok(0);
+    }
+    let Some(cutoff) = ObjCutoff::from_incumbent(best_min, env.obj_lattice, env.obj_is_integral)
+    else {
+        return Ok(0);
+    };
+    let (prop_lb, prop_ub) = prop_bounds;
+    let obj_prop = ObjPropModel::build(&iter.lp, prop_lb, prop_ub);
+    let out = fbbt.propagate_objective_root_no_conflicts(
+        (&st.reduced, &iter.lp),
+        &obj_prop,
+        cutoff,
+        (prop_lb, prop_ub),
+    );
+    st.metrics.telemetry.search.obj_prop_calls += out.calls;
+    st.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
+    let dbg_better = st
+        .debug_sol
+        .as_ref()
+        .filter(|dbg| dbg.min_obj(env.orig_problem) < best_min - 1e-5);
+    match out.status {
+        ObjPropStatus::CutoffPruned => {
+            paranoia_assert_node_not_pruned(dbg_better.is_some(), "root_obj_prop_cutoff_pruned");
+            st.metrics
+                .profiler
+                .record(ProfileComponent::RootRcFix, rc_mark);
+            st.metrics.telemetry.search.obj_prop_pruned += 1;
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            Err(Box::new(st.metrics.clone().finish(
+                SolveStatus::Optimal,
+                st.inc.orig_obj,
+                st.inc.orig_obj,
+                st.inc.orig_sol.take(),
+                1,
+                st.trace.events(),
+            )))
+        }
+        ObjPropStatus::Feasible { cutoff_tightened } if cutoff_tightened => {
+            if let Some(dbg) = dbg_better {
+                dbg.check_reduced_bounds(
+                    &st.map.reduced_to_orig,
+                    prop_lb,
+                    prop_ub,
+                    "root_obj_prop_bounds",
+                );
+            }
+            let count = (0..prop_lb.len())
+                .filter(|&j| {
+                    (prop_lb[j] - iter.lp.col_lb[j]).abs() > BOUND_TOL
+                        || (prop_ub[j] - iter.lp.col_ub[j]).abs() > BOUND_TOL
+                })
+                .count();
+            Ok(count)
+        }
+        ObjPropStatus::Feasible { .. } => Ok(0),
+    }
 }
 
 fn resolve_rc_lp_step(
@@ -406,6 +494,7 @@ pub(super) fn try_root_restart(
     let sub_dbg = st
         .debug_sol
         .as_ref()
+        .filter(|d| d.min_obj(env.orig_problem) < best_min - 1e-5)
         .map(|d| d.project(&st.map.reduced_to_orig));
     let re_pre = presolve_mip_with_options(
         &tightened,
@@ -448,38 +537,40 @@ pub(super) fn try_root_restart(
         }
         PresolveStatus::Reduced => {
             if re_pre.reduced.num_vars() < st.reduced.num_vars() {
-                let old_map = &st.map;
-                let new_map = old_map.compose(&re_pre.map);
-                if let (Some(cur_dbg), Some(re_dbg)) =
-                    (st.debug_sol.as_mut(), re_pre.debug_sol.as_ref())
-                {
-                    for &mid_j in &re_pre.map.reduced_to_orig {
-                        let orig_j = old_map.reduced_to_orig[mid_j];
-                        if let Some(&v) = re_dbg.values.get(mid_j)
-                            && let Some(slot) = cur_dbg.values.get_mut(orig_j)
-                        {
-                            *slot = v;
-                        }
-                    }
-                    let x_red: Vec<f64> = new_map
-                        .reduced_to_orig
-                        .iter()
-                        .map(|&orig_j| cur_dbg.values.get(orig_j).copied().unwrap_or(0.0))
-                        .collect();
-                    cur_dbg.set_orig_values(new_map.unmap_solution(&x_red));
-                }
-                st.map = new_map;
-                st.reduced = re_pre.reduced;
-                st.init_conflicts = re_pre.binary_conflicts;
-                st.model_generation = st.model_generation.wrapping_add(1);
-                st.cut_cache.ensure_generation(st.model_generation, 0);
-                if let Some(shadow) = st.shadow.as_mut() {
-                    shadow.reset_for_new_model();
-                }
+                apply_root_restart_model(st, re_pre);
                 RestartAction::Restart
             } else {
                 RestartAction::Proceed
             }
         }
+    }
+}
+
+fn apply_root_restart_model(st: &mut RootState<'_, '_>, re_pre: crate::presolve::PresolveOutput) {
+    let old_map = &st.map;
+    let new_map = old_map.compose(&re_pre.map);
+    if let (Some(cur_dbg), Some(re_dbg)) = (st.debug_sol.as_mut(), re_pre.debug_sol.as_ref()) {
+        for &mid_j in &re_pre.map.reduced_to_orig {
+            let orig_j = old_map.reduced_to_orig[mid_j];
+            if let Some(&v) = re_dbg.values.get(mid_j)
+                && let Some(slot) = cur_dbg.values.get_mut(orig_j)
+            {
+                *slot = v;
+            }
+        }
+        let x_red: Vec<f64> = new_map
+            .reduced_to_orig
+            .iter()
+            .map(|&orig_j| cur_dbg.values.get(orig_j).copied().unwrap_or(0.0))
+            .collect();
+        cur_dbg.set_orig_values(new_map.unmap_solution(&x_red));
+    }
+    st.map = new_map;
+    st.reduced = re_pre.reduced;
+    st.init_conflicts = re_pre.binary_conflicts;
+    st.model_generation = st.model_generation.wrapping_add(1);
+    st.cut_cache.ensure_generation(st.model_generation, 0);
+    if let Some(shadow) = st.shadow.as_mut() {
+        shadow.reset_for_new_model();
     }
 }

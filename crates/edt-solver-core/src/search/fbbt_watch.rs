@@ -5,7 +5,7 @@ use crate::problem::{MipProblem, VarType};
 use crate::search::BOUND_TOL;
 use crate::search::conflict::{ConflictStore, WatchEntry, WatchState};
 use crate::search::conflict_trail::{BoundDisjLit, FbbtConflict, TrailEntry, TrailReason};
-use crate::search::fbbt::{FbbtWork, ProbePropOutcome};
+use crate::search::fbbt::{FbbtWork, ProbePropOutcome, QueueOpts};
 
 impl FbbtWork {
     pub(super) fn apply_bin_unit(
@@ -13,12 +13,12 @@ impl FbbtWork {
         lp: &LpProblem,
         store: &ConflictStore,
         bounds: (&mut [f64], &mut [f64]),
-        unit: (usize, bool),
-        cid: usize,
-        record_trail: bool,
+        unit: (usize, bool, usize),
+        opts: QueueOpts<'_>,
     ) -> bool {
         let (lb, ub) = bounds;
-        let (uc, forbid_val) = unit;
+        let (uc, forbid_val, cid) = unit;
+        let record_trail = opts.record_trail;
         let (prev, is_lower, new_bnd) = if forbid_val {
             let p = ub[uc];
             ub[uc] = 0.0;
@@ -50,6 +50,7 @@ impl FbbtWork {
                 reason: TrailReason::BinaryClause(cid),
             });
         }
+        self.record_obj_col_touch(opts.obj_prop, uc, is_lower);
         self.fixed_bin_queue.push_back(uc);
         if store.has_gen_clauses() {
             self.bound_change_queue.push_back((uc, is_lower));
@@ -62,12 +63,12 @@ impl FbbtWork {
         &mut self,
         lp: &LpProblem,
         bounds: (&mut [f64], &mut [f64]),
-        store: &ConflictStore,
-        watches: &mut WatchState,
+        pool: (&ConflictStore, &mut WatchState),
         lit: (usize, bool),
-        record_trail: bool,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
         let (lb, ub) = bounds;
+        let (store, watches) = pool;
         let (c, fixed_val) = lit;
         let slot = usize::from(fixed_val);
         if c >= watches.watches.len() || watches.watches[c][slot].is_empty() {
@@ -120,7 +121,7 @@ impl FbbtWork {
                 }
                 wlist[j] = w;
                 j += 1;
-                if !self.apply_bin_unit(lp, store, (lb, ub), (oc, of), cid, record_trail) {
+                if !self.apply_bin_unit(lp, store, (lb, ub), (oc, of, cid), opts) {
                     conflict = true;
                     break;
                 }
@@ -133,7 +134,7 @@ impl FbbtWork {
                 wlist[j] = w;
                 j += 1;
                 let (rc, rf) = (clause[rk].0 as usize, clause[rk].1);
-                if !self.apply_bin_unit(lp, store, (lb, ub), (rc, rf), cid, record_trail) {
+                if !self.apply_bin_unit(lp, store, (lb, ub), (rc, rf, cid), opts) {
                     conflict = true;
                     break;
                 }
@@ -141,7 +142,7 @@ impl FbbtWork {
             } else {
                 wlist[j] = w;
                 j += 1;
-                if record_trail {
+                if opts.record_trail {
                     self.trail.conflict = Some(FbbtConflict::BinaryClause { cid });
                 }
                 conflict = true;
@@ -167,12 +168,12 @@ impl FbbtWork {
 
     pub(super) fn drain_conflict_units(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         bounds: (&mut [f64], &mut [f64]),
         pool: (&ConflictStore, &mut WatchState),
-        record_trail: bool,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
+        let (reduced, lp) = model;
         let (store, watches) = pool;
         if store.is_empty() {
             self.fixed_bin_queue.clear();
@@ -205,7 +206,7 @@ impl FbbtWork {
                         continue;
                     }
                     if (of && lb[oc] > 0.5) || (!of && ub[oc] < 0.5) {
-                        if record_trail {
+                        if opts.record_trail {
                             self.trail.conflict = Some(FbbtConflict::BinaryClause {
                                 cid: bw.cid as usize,
                             });
@@ -213,14 +214,7 @@ impl FbbtWork {
                         crate::work::add(bin_work);
                         return ProbePropOutcome::Infeasible;
                     }
-                    if !self.apply_bin_unit(
-                        lp,
-                        store,
-                        (lb, ub),
-                        (oc, of),
-                        bw.cid as usize,
-                        record_trail,
-                    ) {
+                    if !self.apply_bin_unit(lp, store, (lb, ub), (oc, of, bw.cid as usize), opts) {
                         crate::work::add(bin_work);
                         return ProbePropOutcome::Infeasible;
                     }
@@ -229,10 +223,9 @@ impl FbbtWork {
                 match self.propagate_long_watches(
                     lp,
                     (lb, ub),
-                    store,
-                    watches,
+                    (store, watches),
                     (c, fixed_val),
-                    record_trail,
+                    opts,
                 ) {
                     ProbePropOutcome::Infeasible => {
                         crate::work::add(bin_work);
@@ -244,7 +237,7 @@ impl FbbtWork {
             if !store.has_gen_clauses() || self.bound_change_queue.is_empty() {
                 break;
             }
-            match self.drain_gen_clauses(reduced, lp, (lb, ub), store, record_trail) {
+            match self.drain_gen_clauses((reduced, lp), (lb, ub), store, opts) {
                 ProbePropOutcome::Infeasible => {
                     if bin_work > 0 {
                         crate::work::add(bin_work);
@@ -265,11 +258,10 @@ impl FbbtWork {
 
     fn drain_gen_clauses(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         bounds: (&mut [f64], &mut [f64]),
         store: &ConflictStore,
-        record_trail: bool,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
         let (lb, ub) = bounds;
         let mut tightened = false;
@@ -298,7 +290,7 @@ impl FbbtWork {
                     continue;
                 }
                 if non_falsified == 0 {
-                    if record_trail {
+                    if opts.record_trail {
                         self.trail.conflict = Some(FbbtConflict::GenClause { gid });
                     }
                     crate::work::add(gen_work);
@@ -307,7 +299,7 @@ impl FbbtWork {
                 let Some(ul) = unit_lit else {
                     continue;
                 };
-                match self.apply_gen_unit(reduced, lp, (lb, ub), (ul, gid), record_trail) {
+                match self.apply_gen_unit(model, (lb, ub), (ul, gid), opts) {
                     ProbePropOutcome::Infeasible => {
                         crate::work::add(gen_work);
                         return ProbePropOutcome::Infeasible;
@@ -324,14 +316,15 @@ impl FbbtWork {
 
     fn apply_gen_unit(
         &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem),
         bounds: (&mut [f64], &mut [f64]),
         unit: (BoundDisjLit, usize),
-        record_trail: bool,
+        opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
+        let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let (ul, gid) = unit;
+        let record_trail = opts.record_trail;
         let uc = ul.col as usize;
         let is_int = matches!(
             reduced.vars[uc].var_type,
@@ -399,6 +392,7 @@ impl FbbtWork {
             }
         };
         if tightened {
+            self.record_obj_col_touch(opts.obj_prop, uc, ul.is_lower);
             self.bound_change_queue.push_back((uc, ul.is_lower));
             if reduced.vars[uc].var_type == VarType::Binary && (ub[uc] - lb[uc]).abs() <= BOUND_TOL
             {
