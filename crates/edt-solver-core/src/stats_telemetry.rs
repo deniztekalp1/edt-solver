@@ -64,6 +64,12 @@ pub struct SearchTelemetry {
     pub unresolved_nodes_fathomed: u64,
     #[serde(default)]
     pub unresolved_nodes_remaining: usize,
+    #[serde(default)]
+    pub obj_prop_calls: u64,
+    #[serde(default)]
+    pub obj_prop_tightenings: u64,
+    #[serde(default)]
+    pub obj_prop_pruned: u64,
 }
 
 /// Per-heuristic effectiveness counters.

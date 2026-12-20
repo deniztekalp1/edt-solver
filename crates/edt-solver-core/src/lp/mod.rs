@@ -14,7 +14,7 @@ pub(crate) mod lu_arena;
 pub mod model;
 mod pricing;
 pub mod probe;
-mod safe_dual;
+pub(crate) mod safe_dual;
 mod safe_dual_csr;
 
 pub use basis_compact::{NodeBasis, PackedBasis, remap_basis_to_epoch};

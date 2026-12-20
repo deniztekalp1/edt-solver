@@ -30,6 +30,7 @@ mod local_mip_model;
 mod local_mip_moves;
 mod node;
 mod node_lp;
+mod obj_prop;
 mod parallel;
 mod parallel_pool;
 pub mod polish;
