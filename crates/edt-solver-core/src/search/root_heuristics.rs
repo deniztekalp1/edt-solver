@@ -138,6 +138,7 @@ pub(super) fn run_pre_cut_heuristics(
                 continue;
             }
         }
+        let pre_cut_work = root_heur_work_cap(iter.root_lp_work, 1);
         run_root_lp_heur(
             env,
             st,
@@ -148,7 +149,7 @@ pub(super) fn run_pre_cut_heuristics(
                 cap_s,
                 env.config.seed.wrapping_add(seed_off),
                 None,
-                None,
+                Some(pre_cut_work),
             ),
             |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, steps, iters),
         );

@@ -38,9 +38,10 @@ pub struct ScaledLpModel {
     orig_col_vals: Vec<f64>,
     col_vals: Vec<f64>,
 
-    // Scaled sparse CSR matrix `A_hat`.
+    // Sparse CSR matrix (unscaled `orig_row_vals` and Ruiz-scaled `row_vals`).
     row_starts: Vec<usize>,
     row_cols: Vec<usize>,
+    orig_row_vals: Vec<f64>,
     row_vals: Vec<f64>,
 
     // Unperturbed base scaled costs and initial scaled bounds for `num_total = n + m`.
@@ -184,6 +185,7 @@ impl ScaledLpModel {
             col_vals,
             row_starts: lp.row_starts.clone(),
             row_cols: lp.row_cols.clone(),
+            orig_row_vals: lp.row_vals.clone(),
             row_vals,
             base_cost,
             base_max_abs_cost,
@@ -288,6 +290,13 @@ impl ScaledLpModel {
     #[must_use]
     pub fn orig_col_vals(&self) -> &[f64] {
         &self.orig_col_vals
+    }
+
+    /// Unscaled CSR nonzero values (aligned with [`Self::row_starts`] and [`Self::row_cols`]).
+    #[inline]
+    #[must_use]
+    pub fn orig_row_vals(&self) -> &[f64] {
+        &self.orig_row_vals
     }
 
     /// Power-of-two Ruiz row scaling factors `R` (`len == num_rows`).

@@ -278,6 +278,40 @@ fn purge_cost_benefit_passes(
     expected_saved > rebuild_cost.saturating_add(frontier_penalty)
 }
 
+fn is_cut_safe_to_retire(st: &TreeState<'_, '_>, idx: usize, id: CutId, min_age: u16) -> bool {
+    let r = st.lp_epoch.orig_num_rows + idx;
+    if r >= st.lp_epoch.lp.num_rows || !st.cut_cache.pool.should_retire_row(id, min_age, true) {
+        return false;
+    }
+    if let Some(rb) = st.root_basis.as_deref()
+        && rb.var_status.len() == st.lp_epoch.lp.num_cols + st.lp_epoch.lp.num_rows
+    {
+        let slack_var = st.lp_epoch.lp.num_cols + r;
+        if let Some(&status) = rb.var_status.get(slack_var)
+            && !status.is_basic()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn remap_fallback_brake_active(st: &TreeState<'_, '_>) -> bool {
+    let policy = st.cut_cache.pool.policy();
+    if st.tree_cuts.effective_spacing_nodes > policy.tree_purge_min_spacing_nodes {
+        return true;
+    }
+    let tel = st.metrics.telemetry.lp_epochs;
+    let win_ok = tel
+        .basis_remap_success
+        .saturating_sub(st.tree_cuts.window_remap_ok_base);
+    let win_fb = tel
+        .basis_remap_fallback
+        .saturating_sub(st.tree_cuts.window_remap_fb_base);
+    let total = win_ok.saturating_add(win_fb);
+    total >= 16 && (win_fb as f64) / (total as f64) > policy.tree_purge_max_fallback_rate
+}
+
 pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> usize {
     if !env.config.toggles.is_enabled(Component::TreeLpPurge) {
         return 0;
@@ -324,12 +358,7 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
     let mut aged_nnz = 0usize;
     for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
         let r = orig_num_rows + idx;
-        if r < m
-            && st
-                .cut_cache
-                .pool
-                .should_retire_row(id, policy.tree_lp_age_limit, true)
-        {
+        if is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit) {
             aged_count += 1;
             aged_nnz += st.lp_epoch.lp.row_starts[r + 1] - st.lp_epoch.lp.row_starts[r];
         }
@@ -345,12 +374,7 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
     let mut keep_row = vec![true; m];
     for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
         let r = orig_num_rows + idx;
-        if r < m
-            && st
-                .cut_cache
-                .pool
-                .should_retire_row(id, policy.tree_lp_age_limit, true)
-        {
+        if is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit) {
             keep_row[r] = false;
         }
     }
@@ -455,19 +479,14 @@ pub(super) fn compact_due_aged_cuts(
     let orig_num_rows = st.lp_epoch.orig_num_rows;
     let m = st.lp_epoch.lp.num_rows;
     let active_len = st.lp_epoch.active_cuts.len();
-    let purge_enabled = env.config.toggles.is_enabled(Component::TreeLpPurge);
+    let purge_enabled =
+        env.config.toggles.is_enabled(Component::TreeLpPurge) && !remap_fallback_brake_active(st);
     let aged_count = if purge_enabled {
         st.lp_epoch
             .active_cuts
             .iter()
             .enumerate()
-            .filter(|&(idx, &id)| {
-                orig_num_rows + idx < m
-                    && st
-                        .cut_cache
-                        .pool
-                        .should_retire_row(id, policy.tree_lp_age_limit, true)
-            })
+            .filter(|&(idx, &id)| is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit))
             .count()
     } else {
         0
@@ -483,12 +502,7 @@ pub(super) fn compact_due_aged_cuts(
     let mut retired = Vec::with_capacity(aged_count);
     for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
         let r = orig_num_rows + idx;
-        if r < m
-            && st
-                .cut_cache
-                .pool
-                .should_retire_row(id, policy.tree_lp_age_limit, true)
-        {
+        if is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit) {
             keep_row[r] = false;
             retired.push(id);
         } else {

@@ -181,6 +181,31 @@ impl InTreeHeurState {
         MODES[(call_index as usize) % MODES.len()]
     }
 
+    /// Returns `true` if a missing-feasible LP heuristic slot is off its zero-yield backoff.
+    #[inline]
+    pub(super) const fn missing_feas_slot_ready(slot: &HeurSlot, total_lp_iters: u64) -> bool {
+        slot.zero_yield < 2 || total_lp_iters >= slot.next_lp_iters
+    }
+
+    /// Updates a missing-feasible LP heuristic slot with exponential LP-iteration backoff on misses.
+    pub(super) fn record_missing_feas_slot_outcome(
+        slot: &mut HeurSlot,
+        total_lp_iters: u64,
+        improved: bool,
+    ) {
+        if improved {
+            slot.improved_calls = slot.improved_calls.saturating_add(1);
+            slot.zero_yield = 0;
+            slot.next_lp_iters = total_lp_iters;
+        } else {
+            slot.zero_yield = slot.zero_yield.saturating_add(1).min(5);
+            let backoff = MISSING_FEAS_BASE_LP_DELTA
+                .saturating_mul(1u64 << u32::from(slot.zero_yield.saturating_sub(1).min(4)))
+                .min(64_000);
+            slot.next_lp_iters = total_lp_iters.saturating_add(backoff);
+        }
+    }
+
     /// Advances the missing-feasible rotation and schedules the next deterministic LP-iter trigger.
     pub(super) fn record_missing_feas_round(&mut self, total_lp_iters: u64, phase_advance: u32) {
         self.feas_phase = self.feas_phase.wrapping_add(phase_advance.max(1));

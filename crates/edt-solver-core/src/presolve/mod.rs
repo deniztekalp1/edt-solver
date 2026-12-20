@@ -14,6 +14,8 @@ mod cliques;
 mod coeff_tighten;
 mod dom_cols;
 mod dom_rows;
+mod dual_agg;
+mod exact_sum;
 mod fbbt;
 mod gf2;
 mod implications;
@@ -24,6 +26,7 @@ mod locks;
 mod parallel_cols;
 mod postsolve;
 mod probing;
+mod probing_oneof;
 mod row_enum;
 mod schedule;
 mod singleton_ineq;
@@ -39,6 +42,7 @@ use crate::presolve::{
     aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols},
     cliques::run_clique_presolve,
     dom_cols::run_dominated_rows_and_cols,
+    dual_agg::apply_vub_dual_aggregation,
     fbbt::{merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed},
     gf2::run_gf2_parity_presolve,
     implications::run_implication_presolve,
@@ -421,6 +425,19 @@ fn run_presolve_deep_passes(
         if r != PassResult::Unchanged {
             return r;
         }
+    }
+    if !budget.is_time_exceeded()
+        && gated_bool(
+            st,
+            "vub_dual_agg",
+            &mut track.gate_dual_agg,
+            &mut track.nnz,
+            sf,
+            |s| apply_vub_dual_aggregation(s, budget),
+        )
+    {
+        track.last_slow_sig = None;
+        return PassResult::Changed;
     }
     if toggles.is_enabled(Component::DomCols)
         && should_rerun_heavy3(

@@ -620,6 +620,7 @@ fn try_swap_lp_repair(
         time_limit_s: ctx.budget.lp_time_limit_s(0.08),
         seed: ctx.seed.wrapping_add(u64::from(w.lp_repairs_done)),
         dual_obj_cutoff: Some(w.best_min_obj - 1e-6),
+        skip_safe_dual: true,
         ..LpConfig::default()
     };
     let sol = rep

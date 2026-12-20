@@ -5,7 +5,7 @@ use crate::presolve::state::{PresolveState, RowActivity};
 use crate::problem::VarType;
 
 #[inline]
-fn integer_bounds(st: &PresolveState<'_>, j: usize) -> Option<(f64, f64, bool)> {
+fn integer_bounds(st: &PresolveState<'_>, j: usize) -> Option<(f64, f64)> {
     if !matches!(st.var_types[j], VarType::Binary | VarType::Integer) {
         return None;
     }
@@ -19,11 +19,7 @@ fn integer_bounds(st: &PresolveState<'_>, j: usize) -> Option<(f64, f64, bool)> 
     if (l - lr).abs() > BOUND_TOL || (u - ur).abs() > BOUND_TOL || ur - lr < 0.5 {
         return None;
     }
-    Some((
-        lr,
-        ur,
-        lr.abs() <= BOUND_TOL && (ur - 1.0).abs() <= BOUND_TOL,
-    ))
+    Some((lr, ur))
 }
 
 fn compute_row_abs_act(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64], for_max: bool) -> f64 {
@@ -88,9 +84,21 @@ pub(super) fn tighten_le_row_coeffs(
     let mut abs_act: Option<f64> = None;
     let mut err_accum = 0.0_f64;
 
+    let mut min_nz = 1.0_f64;
+    for &v in &st.row_vals[i] {
+        let av = v.abs();
+        if av > 0.0 && av < min_nz {
+            min_nz = av;
+        }
+    }
+    let err_cap = 1e-9 * min_nz;
+    if !err_cap.is_finite() || err_cap <= 0.0 {
+        return false;
+    }
+
     for idx in 0..row_len {
         let j = st.row_cols[i][idx];
-        let Some((lj, uj, is_bin)) = integer_bounds(st, j) else {
+        let Some((lj, uj)) = integer_bounds(st, j) else {
             continue;
         };
         let a = st.row_vals[i][idx];
@@ -101,21 +109,22 @@ pub(super) fn tighten_le_row_coeffs(
             }
             let new_rhs = cur_rhs - slack * uj;
             let new_max = cur_max - slack * uj;
-            if !is_bin {
-                let aa = *abs_act.get_or_insert_with(|| {
-                    compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, true)
-                });
-                let Some(next_err) = check_gen_int_step_safe(
-                    row_len,
-                    (lj, uj),
-                    (a, slack, cur_rhs, new_rhs, cur_max),
-                    aa,
-                    err_accum,
-                ) else {
-                    continue;
-                };
-                err_accum = next_err;
+            let aa = *abs_act.get_or_insert_with(|| {
+                compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, true)
+            });
+            let Some(next_err) = check_gen_int_step_safe(
+                row_len,
+                (lj, uj),
+                (a, slack, cur_rhs, new_rhs, cur_max),
+                aa,
+                err_accum,
+            ) else {
+                continue;
+            };
+            if next_err > err_cap {
+                continue;
             }
+            err_accum = next_err;
             st.row_vals[i][idx] = a - slack;
             cur_rhs = new_rhs;
             cur_max = new_max;
@@ -128,21 +137,22 @@ pub(super) fn tighten_le_row_coeffs(
             }
             let new_rhs = cur_rhs + slack * lj;
             let new_max = cur_max + slack * lj;
-            if !is_bin {
-                let aa = *abs_act.get_or_insert_with(|| {
-                    compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, true)
-                });
-                let Some(next_err) = check_gen_int_step_safe(
-                    row_len,
-                    (lj, uj),
-                    (a, slack, cur_rhs, new_rhs, cur_max),
-                    aa,
-                    err_accum,
-                ) else {
-                    continue;
-                };
-                err_accum = next_err;
+            let aa = *abs_act.get_or_insert_with(|| {
+                compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, true)
+            });
+            let Some(next_err) = check_gen_int_step_safe(
+                row_len,
+                (lj, uj),
+                (a, slack, cur_rhs, new_rhs, cur_max),
+                aa,
+                err_accum,
+            ) else {
+                continue;
+            };
+            if next_err > err_cap {
+                continue;
             }
+            err_accum = next_err;
             st.row_vals[i][idx] = a + slack;
             cur_rhs = new_rhs;
             cur_max = new_max;
@@ -177,9 +187,21 @@ pub(super) fn tighten_ge_row_coeffs(
     let mut abs_act: Option<f64> = None;
     let mut err_accum = 0.0_f64;
 
+    let mut min_nz = 1.0_f64;
+    for &v in &st.row_vals[i] {
+        let av = v.abs();
+        if av > 0.0 && av < min_nz {
+            min_nz = av;
+        }
+    }
+    let err_cap = 1e-9 * min_nz;
+    if !err_cap.is_finite() || err_cap <= 0.0 {
+        return false;
+    }
+
     for idx in 0..row_len {
         let j = st.row_cols[i][idx];
-        let Some((lj, uj, is_bin)) = integer_bounds(st, j) else {
+        let Some((lj, uj)) = integer_bounds(st, j) else {
             continue;
         };
         let a = st.row_vals[i][idx];
@@ -190,21 +212,22 @@ pub(super) fn tighten_ge_row_coeffs(
             }
             let new_lhs = cur_lhs - slack * lj;
             let new_min = cur_min - slack * lj;
-            if !is_bin {
-                let aa = *abs_act.get_or_insert_with(|| {
-                    compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, false)
-                });
-                let Some(next_err) = check_gen_int_step_safe(
-                    row_len,
-                    (lj, uj),
-                    (a, slack, cur_lhs, new_lhs, cur_min),
-                    aa,
-                    err_accum,
-                ) else {
-                    continue;
-                };
-                err_accum = next_err;
+            let aa = *abs_act.get_or_insert_with(|| {
+                compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, false)
+            });
+            let Some(next_err) = check_gen_int_step_safe(
+                row_len,
+                (lj, uj),
+                (a, slack, cur_lhs, new_lhs, cur_min),
+                aa,
+                err_accum,
+            ) else {
+                continue;
+            };
+            if next_err > err_cap {
+                continue;
             }
+            err_accum = next_err;
             st.row_vals[i][idx] = a - slack;
             cur_lhs = new_lhs;
             cur_min = new_min;
@@ -217,21 +240,22 @@ pub(super) fn tighten_ge_row_coeffs(
             }
             let new_lhs = cur_lhs + slack * uj;
             let new_min = cur_min + slack * uj;
-            if !is_bin {
-                let aa = *abs_act.get_or_insert_with(|| {
-                    compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, false)
-                });
-                let Some(next_err) = check_gen_int_step_safe(
-                    row_len,
-                    (lj, uj),
-                    (a, slack, cur_lhs, new_lhs, cur_min),
-                    aa,
-                    err_accum,
-                ) else {
-                    continue;
-                };
-                err_accum = next_err;
+            let aa = *abs_act.get_or_insert_with(|| {
+                compute_row_abs_act(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub, false)
+            });
+            let Some(next_err) = check_gen_int_step_safe(
+                row_len,
+                (lj, uj),
+                (a, slack, cur_lhs, new_lhs, cur_min),
+                aa,
+                err_accum,
+            ) else {
+                continue;
+            };
+            if next_err > err_cap {
+                continue;
             }
+            err_accum = next_err;
             st.row_vals[i][idx] = a + slack;
             cur_lhs = new_lhs;
             cur_min = new_min;

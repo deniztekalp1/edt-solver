@@ -124,6 +124,7 @@ pub(super) struct RoundTrack {
     pub(super) gate_imp_free: PassGate,
     pub(super) gate_impl_gcd: PassGate,
     pub(super) gate_int_div: PassGate,
+    pub(super) gate_dual_agg: PassGate,
     pub(super) gate_single_lock: PassGate,
     pub(super) gate_row_enum: PassGate,
 }
@@ -158,6 +159,7 @@ impl RoundTrack {
             gate_imp_free: PassGate::default(),
             gate_impl_gcd: PassGate::default(),
             gate_int_div: PassGate::default(),
+            gate_dual_agg: PassGate::default(),
             gate_single_lock: PassGate::default(),
             gate_row_enum: PassGate::default(),
         }
@@ -176,6 +178,7 @@ impl RoundTrack {
             || self.gate_imp_free.is_pending(p)
             || self.gate_impl_gcd.is_pending(p)
             || self.gate_int_div.is_pending(p)
+            || self.gate_dual_agg.is_pending(p)
             || self.gate_single_lock.is_pending(p)
             || self.gate_row_enum.is_pending(p)
             || self.last_pcols_sig.is_some_and(|s| s != col_struct_sig(st))
@@ -450,10 +453,13 @@ pub(super) fn run_probing_deep_pass(
     track: &mut RoundTrack,
 ) -> PassResult {
     track.probing_rounds += 1;
+    let b0 = st.stats.bounds_tightened;
+    let s0 = st.stats.vars_substituted;
     let r = timed_pass(st, "probing", &mut track.nnz, |s| {
         run_binary_probing(s, budget, &mut track.probe_cursor)
     });
-    if r == PassResult::Unchanged {
+    let made_domain_progress = st.stats.bounds_tightened > b0 || st.stats.vars_substituted > s0;
+    if r == PassResult::Unchanged || !made_domain_progress {
         track.probing_empty_rounds += 1;
         if track.probing_empty_rounds >= 3 {
             track.probing_exhausted = true;

@@ -298,6 +298,15 @@ fn lift_row_from_enum(
     false
 }
 
+fn lift_safety_margin(vals: &[f64], bound: f64, slack: f64, act_val: f64) -> Option<f64> {
+    let mut scale_mag = bound.abs().max(slack.abs()).max(act_val.abs());
+    for &v in vals {
+        scale_mag = scale_mag.max(v.abs());
+    }
+    let margin = (vals.len() as f64 + 16.0) * f64::EPSILON * scale_mag * 8.0;
+    margin.is_finite().then_some(margin)
+}
+
 fn lift_le_from_enum(
     st: &mut PresolveState<'_>,
     i: usize,
@@ -320,29 +329,48 @@ fn lift_le_from_enum(
         }
         let tol = 1e-6 * (1.0 + cur_rhs.abs());
         if m0.is_finite() && m0 < cur_rhs - tol {
-            let delta = cur_rhs - m0;
-            if delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                st.row_vals[i][pos] -= delta;
-                cur_rhs -= delta;
-                for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                    if (mask >> t) & 1 != 0 {
-                        *s -= delta;
+            let raw_delta = cur_rhs - m0;
+            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_rhs, raw_delta, m0) else {
+                continue;
+            };
+            let delta = raw_delta - safety;
+            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
+                let old_a = st.row_vals[i][pos];
+                let new_a = (old_a - delta).next_down();
+                let new_rhs = (cur_rhs - delta).next_up();
+                if new_a.is_finite() && new_rhs.is_finite() {
+                    let applied_a = new_a - old_a;
+                    st.row_vals[i][pos] = new_a;
+                    cur_rhs = new_rhs;
+                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
+                        if (mask >> t) & 1 != 0 {
+                            *s += applied_a;
+                        }
                     }
+                    st.stats.coeffs_tightened += 1;
+                    row_changed = true;
                 }
-                st.stats.coeffs_tightened += 1;
-                row_changed = true;
             }
         } else if m1.is_finite() && m1 < cur_rhs - tol {
-            let delta = cur_rhs - m1;
-            if delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                st.row_vals[i][pos] += delta;
-                for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                    if (mask >> t) & 1 != 0 {
-                        *s += delta;
+            let raw_delta = cur_rhs - m1;
+            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_rhs, raw_delta, m1) else {
+                continue;
+            };
+            let delta = raw_delta - safety;
+            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
+                let old_a = st.row_vals[i][pos];
+                let new_a = (old_a + delta).next_down();
+                if new_a.is_finite() {
+                    let applied_a = new_a - old_a;
+                    st.row_vals[i][pos] = new_a;
+                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
+                        if (mask >> t) & 1 != 0 {
+                            *s += applied_a;
+                        }
                     }
+                    st.stats.coeffs_tightened += 1;
+                    row_changed = true;
                 }
-                st.stats.coeffs_tightened += 1;
-                row_changed = true;
             }
         }
     }
@@ -376,29 +404,48 @@ fn lift_ge_from_enum(
         }
         let tol = 1e-6 * (1.0 + cur_lhs.abs());
         if m0.is_finite() && m0 > cur_lhs + tol {
-            let delta = m0 - cur_lhs;
-            if delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                st.row_vals[i][pos] += delta;
-                cur_lhs += delta;
-                for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                    if (mask >> t) & 1 != 0 {
-                        *s += delta;
+            let raw_delta = m0 - cur_lhs;
+            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_lhs, raw_delta, m0) else {
+                continue;
+            };
+            let delta = raw_delta - safety;
+            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
+                let old_a = st.row_vals[i][pos];
+                let new_a = (old_a + delta).next_up();
+                let new_lhs = (cur_lhs + delta).next_down();
+                if new_a.is_finite() && new_lhs.is_finite() {
+                    let applied_a = new_a - old_a;
+                    st.row_vals[i][pos] = new_a;
+                    cur_lhs = new_lhs;
+                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
+                        if (mask >> t) & 1 != 0 {
+                            *s += applied_a;
+                        }
                     }
+                    st.stats.coeffs_tightened += 1;
+                    row_changed = true;
                 }
-                st.stats.coeffs_tightened += 1;
-                row_changed = true;
             }
         } else if m1.is_finite() && m1 > cur_lhs + tol {
-            let delta = m1 - cur_lhs;
-            if delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                st.row_vals[i][pos] -= delta;
-                for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                    if (mask >> t) & 1 != 0 {
-                        *s -= delta;
+            let raw_delta = m1 - cur_lhs;
+            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_lhs, raw_delta, m1) else {
+                continue;
+            };
+            let delta = raw_delta - safety;
+            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
+                let old_a = st.row_vals[i][pos];
+                let new_a = (old_a - delta).next_up();
+                if new_a.is_finite() {
+                    let applied_a = new_a - old_a;
+                    st.row_vals[i][pos] = new_a;
+                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
+                        if (mask >> t) & 1 != 0 {
+                            *s += applied_a;
+                        }
                     }
+                    st.stats.coeffs_tightened += 1;
+                    row_changed = true;
                 }
-                st.stats.coeffs_tightened += 1;
-                row_changed = true;
             }
         }
     }

@@ -247,6 +247,62 @@ fn run_missing_feas_rotation(
     false
 }
 
+fn exec_missing_feas_dive_or_fp(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    n: &NodeHeurInput<'_>,
+    rem: f64,
+    is_dive: bool,
+) -> Option<bool> {
+    let slot = if is_dive {
+        &mut st.heur.dive
+    } else {
+        &mut st.heur.fp
+    };
+    if !InTreeHeurState::missing_feas_slot_ready(slot, st.metrics.lp_iters) {
+        return None;
+    }
+    let idx = slot.calls;
+    slot.calls = idx.saturating_add(1);
+    let imp = if is_dive {
+        let mode = InTreeHeurState::dive_mode_for_call(idx);
+        let steps = if mode == DIVE_MODE_COEFF_LOCK {
+            260
+        } else {
+            140
+        };
+        let seed = InTreeHeurState::mix_seed(env.config.seed, 0, st.nodes_processed, idx, (17, 97));
+        let opts = ((rem * 0.05).min(0.18), seed, None, 800);
+        run_node_heur_with_ctx(
+            env,
+            st,
+            (Component::Diving, "tree:diving"),
+            n,
+            opts,
+            |ctx, s, it| try_diving_heuristic(ctx, s, mode, steps, it),
+        )
+    } else {
+        let seed =
+            InTreeHeurState::mix_seed(env.config.seed, 919, st.nodes_processed, idx, (19, 53));
+        let opts = ((rem * 0.06).min(0.24), seed, None, 800);
+        run_node_heur_with_ctx(
+            env,
+            st,
+            (Component::Diving, "tree:feas_pump"),
+            n,
+            opts,
+            |ctx, s, it| try_feasibility_pump(ctx, s, 30, it),
+        )
+    };
+    let slot_after = if is_dive {
+        &mut st.heur.dive
+    } else {
+        &mut st.heur.fp
+    };
+    InTreeHeurState::record_missing_feas_slot_outcome(slot_after, st.metrics.lp_iters, imp);
+    Some(imp)
+}
+
 fn exec_missing_feas_strategy(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -257,41 +313,15 @@ fn exec_missing_feas_strategy(
     let rem = env.budget.remaining_secs();
     let (imp, lp_slot, always_work) = match kind {
         MissingFeasKind::Dive => {
-            let idx = st.heur.dive.calls;
-            st.heur.dive.calls = idx.saturating_add(1);
-            let mode = InTreeHeurState::dive_mode_for_call(idx);
-            let steps = if mode == DIVE_MODE_COEFF_LOCK {
-                260
-            } else {
-                140
+            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, rem, true) else {
+                return (false, false);
             };
-            let seed =
-                InTreeHeurState::mix_seed(env.config.seed, 0, st.nodes_processed, idx, (17, 97));
-            let opts = ((rem * 0.05).min(0.18), seed, None, 800);
-            let imp = run_node_heur_with_ctx(
-                env,
-                st,
-                (Component::Diving, "tree:diving"),
-                n,
-                opts,
-                |ctx, s, it| try_diving_heuristic(ctx, s, mode, steps, it),
-            );
             (imp, &mut st.heur.dive.lp_iters, false)
         }
         MissingFeasKind::FeasPump => {
-            let idx = st.heur.fp.calls;
-            st.heur.fp.calls = idx.saturating_add(1);
-            let seed =
-                InTreeHeurState::mix_seed(env.config.seed, 919, st.nodes_processed, idx, (19, 53));
-            let opts = ((rem * 0.06).min(0.24), seed, None, 800);
-            let imp = run_node_heur_with_ctx(
-                env,
-                st,
-                (Component::Diving, "tree:feas_pump"),
-                n,
-                opts,
-                |ctx, s, it| try_feasibility_pump(ctx, s, 30, it),
-            );
+            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, rem, false) else {
+                return (false, false);
+            };
             (imp, &mut st.heur.fp.lp_iters, false)
         }
         MissingFeasKind::Rens => {

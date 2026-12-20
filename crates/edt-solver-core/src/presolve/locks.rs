@@ -2,18 +2,19 @@
 
 use crate::budget::Budget;
 use crate::presolve::BOUND_TOL;
-use crate::presolve::state::{PresolveState, RowActivity, compute_row_activity};
+use crate::presolve::exact_sum::ExactExpansion;
+use crate::presolve::state::PresolveState;
 use crate::presolve::substitutions::is_exact_int_row_pivot;
 use crate::problem::{ObjSense, VarType};
 
-struct VarLocks {
-    down: Vec<u32>,
-    up: Vec<u32>,
-    down_row: Vec<u32>,
-    up_row: Vec<u32>,
+pub(super) struct VarLocks {
+    pub(super) down: Vec<u32>,
+    pub(super) up: Vec<u32>,
+    pub(super) down_row: Vec<u32>,
+    pub(super) up_row: Vec<u32>,
 }
 
-fn compute_var_locks(st: &PresolveState<'_>, budget: Budget) -> Option<VarLocks> {
+pub(super) fn compute_var_locks(st: &PresolveState<'_>, budget: Budget) -> Option<VarLocks> {
     let n = st.num_vars();
     let mut down = vec![0u32; n];
     let mut up = vec![0u32; n];
@@ -31,7 +32,7 @@ fn compute_var_locks(st: &PresolveState<'_>, budget: Budget) -> Option<VarLocks>
         let has_rhs = st.row_rhs[i].is_finite();
         let r_u32 = i as u32;
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-            if a > 1e-12 {
+            if a > 0.0 {
                 if has_rhs {
                     up[j] += 1;
                     up_row[j] = r_u32;
@@ -40,7 +41,7 @@ fn compute_var_locks(st: &PresolveState<'_>, budget: Budget) -> Option<VarLocks>
                     down[j] += 1;
                     down_row[j] = r_u32;
                 }
-            } else if a < -1e-12 {
+            } else if a < 0.0 {
                 if has_rhs {
                     down[j] += 1;
                     down_row[j] = r_u32;
@@ -123,12 +124,12 @@ pub(super) fn tighten_single_lock_rows_to_eq(st: &mut PresolveState<'_>, budget:
             continue;
         }
         let c_min = obj_sign * st.work_obj[j];
-        let up_cand = (locks.up[j] == 1 && locks.down[j] >= 1 && c_min <= 1e-12).then_some((
+        let up_cand = (locks.up[j] == 1 && locks.down[j] >= 1 && c_min <= 0.0).then_some((
             locks.up_row[j] as usize,
             true,
             locks.down[j] == 1,
         ));
-        let down_cand = (locks.down[j] == 1 && locks.up[j] >= 1 && c_min >= -1e-12).then_some((
+        let down_cand = (locks.down[j] == 1 && locks.up[j] >= 1 && c_min >= 0.0).then_some((
             locks.down_row[j] as usize,
             false,
             locks.up[j] == 1,
@@ -194,7 +195,7 @@ fn can_tighten_single_lock_row(
         if col_is_pivot[c] {
             return false;
         }
-        if a.abs() <= 1e-13 || st.substituted[c] || st.is_fixed(c) {
+        if a == 0.0 || st.substituted[c] || st.is_fixed(c) {
             continue;
         }
         unfixed += 1;
@@ -217,42 +218,55 @@ fn can_tighten_single_lock_row(
         return false;
     }
 
-    let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
     let bound = if has_rhs {
         st.row_rhs[r]
     } else {
         st.row_lhs[r]
     };
-    let bound_ok = if push_up {
-        !st.ub[j].is_finite()
-            || implied_row_bound(act, has_rhs, bound, piv_a, st.lb[j], st.ub[j])
-                .is_some_and(|imp| imp <= st.ub[j] + 1e-9)
-    } else {
-        !st.lb[j].is_finite()
-            || implied_row_bound(act, has_rhs, bound, piv_a, st.lb[j], st.ub[j])
-                .is_some_and(|imp| imp >= st.lb[j] - 1e-9)
-    };
+    let fav_bound = if push_up { st.ub[j] } else { st.lb[j] };
+    let bound_ok = !fav_bound.is_finite()
+        || single_lock_row_implies_favorable_bound_exact(st, r, j, has_rhs, bound, fav_bound);
     if !bound_ok {
         return false;
     }
     st.var_types[j] == VarType::Continuous || is_exact_int_row_pivot(st, r, pos, piv_a, bound)
 }
 
-fn implied_row_bound(
-    act: RowActivity,
+/// Certifies with zero tolerance that in normalized row `d^T x <= rhs_norm`, pushing pivot `j`
+/// to its favorable bound `fav_bound` always satisfies `d_j * fav_bound + min_{x_{-j}} d_{-j}^T x_{-j} >= rhs_norm`,
+/// i.e. `rhs_norm - d_j * fav_bound - sum_{k != j} min(d_k * x_k) <= 0`.
+fn single_lock_row_implies_favorable_bound_exact(
+    st: &PresolveState<'_>,
+    r: usize,
+    j: usize,
     has_rhs: bool,
     bound: f64,
-    piv_a: f64,
-    lb: f64,
-    ub: f64,
-) -> Option<f64> {
-    let w = if has_rhs {
-        act.min_without(piv_a, lb, ub)?
-    } else {
-        act.max_without(piv_a, lb, ub)?
-    };
-    let imp = (bound - w) / piv_a;
-    imp.is_finite().then_some(imp)
+    fav_bound: f64,
+) -> bool {
+    let sign = if has_rhs { 1.0 } else { -1.0 };
+    let mut exp = ExactExpansion::new();
+    exp.add(sign * bound);
+    for (&c, &a) in st.row_cols[r].iter().zip(st.row_vals[r].iter()) {
+        if a == 0.0 {
+            continue;
+        }
+        if st.substituted[c] {
+            return false;
+        }
+        let d = sign * a;
+        let x_val = if c == j {
+            fav_bound
+        } else if d > 0.0 {
+            st.lb[c]
+        } else {
+            st.ub[c]
+        };
+        if !x_val.is_finite() {
+            return false;
+        }
+        exp.add_prod(-d, x_val);
+    }
+    matches!(exp.exact_sign(), Some(-1 | 0))
 }
 
 #[cfg(test)]

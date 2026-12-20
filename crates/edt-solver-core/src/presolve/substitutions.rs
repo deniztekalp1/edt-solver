@@ -2,6 +2,7 @@
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
+use crate::presolve::exact_sum::ExactExpansion;
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::presolve::{BOUND_TOL, INT_ROUND_TOL, LinearSub, MAX_FINITE_BOUND, PostsolveOp};
 use crate::problem::VarType;
@@ -445,23 +446,51 @@ pub(super) fn is_exact_int_row_pivot(
     a_j: f64,
     rhs_b: f64,
 ) -> bool {
-    let mut fixed_shift = 0.0_f64;
+    if !a_j.is_finite() || a_j == 0.0 || !rhs_b.is_finite() {
+        return false;
+    }
+    let mut rhs_exp = ExactExpansion::new();
+    rhs_exp.add(rhs_b);
+    let mut rhs_scale = rhs_b.abs().max(a_j.abs());
     for (p, (&k, &a_k)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if p == piv_pos || a_k.abs() <= 1e-13 || st.substituted[k] {
+        if p == piv_pos || a_k == 0.0 || st.substituted[k] {
             continue;
         }
         if st.is_fixed(k) {
-            fixed_shift += a_k * st.fixed_val(k);
+            let fv = st.fixed_val(k);
+            rhs_exp.add_prod(-a_k, fv);
+            rhs_scale = rhs_scale.max((a_k * fv).abs());
             continue;
         }
         if !matches!(st.var_types[k], VarType::Binary | VarType::Integer) {
             return false;
         }
         let ratio = a_k / a_j;
-        if !ratio.is_finite() || (ratio - ratio.round()).abs() > 1e-9 {
+        let q = ratio.round();
+        if !q.is_finite() || q == 0.0 || q.abs() > 1e12 {
             return false;
         }
+        let res = q.mul_add(-a_j, a_k).abs();
+        if res > 4.0 * f64::EPSILON * a_k.abs() || res > 1e-12 {
+            return false;
+        }
+        if res > 0.0 {
+            let max_x = st.lb[k].abs().max(st.ub[k].abs());
+            if !max_x.is_finite() || res * max_x > 1e-12 * a_j.abs() {
+                return false;
+            }
+        }
     }
-    let b_div = (rhs_b - fixed_shift) / a_j;
-    b_div.is_finite() && (b_div - b_div.round()).abs() <= 1e-9
+    let Some(rhs_eff) = rhs_exp.approx_f64() else {
+        return false;
+    };
+    let q_b = (rhs_eff / a_j).round();
+    if !q_b.is_finite() || q_b.abs() > 1e12 {
+        return false;
+    }
+    rhs_exp.add_prod(-q_b, a_j);
+    let Some(rem) = rhs_exp.approx_f64() else {
+        return false;
+    };
+    rem.abs() <= 4.0 * f64::EPSILON * rhs_scale && rem.abs() <= 1e-12
 }

@@ -393,6 +393,142 @@ class TestModalRunHelpers(unittest.TestCase):
             self.assertEqual(rep["cand"]["root_gap_closed_zeros"], 0)
             self.assertAlmostEqual(rep["cand"]["root_gap_closed_median"], 0.75)
 
+    def test_popso_adapter_parsing_and_modal_support(self) -> None:
+        self.assertEqual(
+            modal_run.parse_solver_list("edt-solver, popso"),
+            ["edt-solver", "popso"],
+        )
+        anchor60 = modal_run.resolve_instance_filenames(tier=2, panel="anchor_60")
+        self.assertEqual(len(anchor60), 60)
+        self.assertEqual(len(set(anchor60)), 60)
+        self.assertEqual(bench.parse_popso_status("INF_OR_UNBD"), "INFEASIBLE_OR_UNBOUNDED")
+        self.assertEqual(bench.parse_popso_status("TIME_LIMIT"), "TIME_LIMIT")
+        sample_log = (
+            "Model demo: 4 rows, 18 columns (18 integer), 72 nonzeros, read in 0.012s\n"
+            "ROOTSTAT bound=11.0 lp=11.5 nodelp=11.0 rounds=2 cuts=5 rows=3 time=0.045\n"
+            "Root time: 0.04s: first LP 0.01, cut separation 0.01, cut re-solves 0.01, "
+            "rest of the cut loops 0.00, heuristics 0.01, strong branching 0.00, symmetry 0.00, other 0.00\n"
+            "Status: OPTIMAL\nObjective: 11\nBound: 11\nNodes: 3\nLP iterations: 42\nWork: 1234\nTime: 0.050s (total 0.062s)\n"
+        )
+        parsed = bench.parse_popso_log(sample_log)
+        self.assertAlmostEqual(parsed["parse_s"], 0.012)
+        self.assertAlmostEqual(parsed["root_lp_bound"], 11.5)
+        self.assertAlmostEqual(parsed["root_bound_after_cuts"], 11.0)
+        self.assertEqual(parsed["cuts_applied"], 5)
+        self.assertAlmostEqual(parsed["cuts_s"], 0.02)
+        self.assertEqual(parsed["work_units"], 1234)
+        self.assertEqual(parsed["nodes"], 3)
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_sol = Path(td) / "raw.sol"
+            raw_sol.write_text("# Solution\n# Status = OPTIMAL\nx0 0\nx1 2.5\n", encoding="utf-8")
+            vals = bench.parse_popso_sol_file(raw_sol)
+            self.assertEqual(vals, {"x0": 0.0, "x1": 2.5})
+
+    def test_analyze_profile_popso_peer_comparison_and_tail_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            run_id = "modal_popso_30s"
+            artifacts_dir = base / f"{run_id}_artifacts"
+            (artifacts_dir / "edt-solver").mkdir(parents=True)
+            (artifacts_dir / "popso").mkdir(parents=True)
+
+            (artifacts_dir / "edt-solver" / "inst_x.json").write_text(
+                json.dumps(
+                    {
+                        "status": "TIME_LIMIT",
+                        "telemetry": {
+                            "cut_pool": {"pool_inserted": 50, "pool_reentered": 10, "lp_retired_to_pool": 12},
+                            "lp_epochs": {"epoch_transitions": 3, "basis_remap_success": 2, "tree_lp_cuts_purged": 5},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (artifacts_dir / "edt-solver" / "inst_x.trace.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"event": "root_bound", "dual_bound": 80.0, "elapsed_s": 1.0}),
+                        json.dumps({"event": "incumbent", "node": 0, "primal_bound": 120.0, "elapsed_s": 5.0, "source": "feaspump"}),
+                        json.dumps({"event": "incumbent", "node": 10, "primal_bound": 105.0, "elapsed_s": 28.0, "source": "rens"}),
+                        json.dumps({"event": "finish", "status": "TIME_LIMIT", "primal_bound": 105.0, "dual_bound": 85.0, "elapsed_s": 30.0}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (artifacts_dir / "popso" / "inst_x.json").write_text(
+                json.dumps(
+                    {
+                        "model": {"row_classes": {"set_covering": 120, "knapsack": 5}},
+                        "run": {
+                            "status": "OPTIMAL",
+                            "barrier_iterations": 25,
+                            "restarts": 1,
+                            "incumbents": [{"time": 0.4, "objective": 100.0, "source": "conflict search", "count": 1}],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            csv_path = base / f"{run_id}.csv"
+            rows = [
+                bench.RunResult(
+                    instance="inst_x",
+                    solver="edt-solver",
+                    status="TIME_LIMIT",
+                    primal=105.0,
+                    dual=85.0,
+                    gap_pct=19.05,
+                    nodes=100,
+                    wall_time_s=30.0,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    orig_nnz=1000,
+                    presolved_nnz=900,
+                    time_to_first_feasible_s=5.0,
+                ),
+                bench.RunResult(
+                    instance="inst_x",
+                    solver="popso",
+                    status="OPTIMAL",
+                    primal=100.0,
+                    dual=100.0,
+                    gap_pct=0.0,
+                    nodes=10,
+                    wall_time_s=4.2,
+                    check_ok=True,
+                    solchecker_ok=True,
+                    solu_ok=True,
+                    errors=[],
+                    orig_nnz=1000,
+                    presolved_nnz=500,
+                    time_to_first_feasible_s=0.4,
+                ),
+            ]
+            bench.write_results_csv_atomic(csv_path, rows)
+            bench.write_run_metadata_atomic(
+                csv_path,
+                {"run_id": run_id, "time_limit_s": 30.0, "solver_versions": {"edt-solver": "0.1.0", "popso": "popso 0.17.7"}},
+            )
+            summary = analyze_profile.analyze_run(csv_path, artifacts_dir=artifacts_dir)
+            self.assertEqual(summary["overlap"]["popso_only_vs_edt"], 1)
+            self.assertEqual(summary["overlap"]["either_rival_not_edt"], 1)
+            self.assertEqual(summary["raw_telemetry_coverage"]["unsolved_still_improving_last_60s"], 1)
+            self.assertEqual(summary["cut_pool_telemetry"]["pool_inserted"], 50.0)
+            self.assertEqual(summary["lp_epochs_telemetry"]["epoch_transitions"], 3.0)
+            self.assertEqual(summary["edt_incumbent_first_sources"], {"feaspump": 1})
+            pc = summary["peer_comparisons"]["popso"]
+            self.assertEqual(pc["popso_barrier_used_count"], 1)
+            self.assertEqual(pc["popso_incumbent_first_sources"], {"conflict search": 1})
+            self.assertIn("set_covering", summary["structure_breakdown"])
+            md = analyze_profile.render_markdown_report(summary)
+            self.assertIn("Head-to-head stage comparison", md)
+            self.assertIn("popso (s)", md)
+            self.assertIn("Cut pool & LP epochs", md)
+
 
 if __name__ == "__main__":
     unittest.main()

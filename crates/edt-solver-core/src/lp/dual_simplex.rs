@@ -18,8 +18,8 @@ use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
-    VarStatusKind, clamp_row_dual, compute_safe_dual_bound, compute_unscaled_rc_and_safe_dual,
-    default_nonbasic_status, try_recover_safe_dual,
+    VarStatusKind, clamp_row_dual, compute_safe_dual_bound,
+    compute_unscaled_rc_and_safe_dual_stats, default_nonbasic_status, try_recover_safe_dual,
 };
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
@@ -2130,7 +2130,7 @@ impl DualSimplexSolver {
     }
 
     fn eval_unscaled_safe_dual(
-        &self,
+        &mut self,
         obj_override: Option<&[f64]>,
         want_safe_bound: bool,
     ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
@@ -2145,7 +2145,10 @@ impl DualSimplexSolver {
             &self.cur_col_ub,
             obj_override,
         );
-        let (rc, safe) = compute_unscaled_rc_and_safe_dual(&safe_in, &row_duals, want_safe_bound);
+        let (rc, safe, col_stats) =
+            compute_unscaled_rc_and_safe_dual_stats(&safe_in, &row_duals, want_safe_bound);
+        self.solve_telemetry.safe_dual_fast_cols += col_stats.fast_cols;
+        self.solve_telemetry.safe_dual_exact_cols += col_stats.exact_cols;
         (row_duals, rc, safe)
     }
 
@@ -2185,6 +2188,7 @@ impl DualSimplexSolver {
         let (mut row_duals, mut rc, mut safe) =
             self.eval_unscaled_safe_dual(obj_override, want_safe_bound);
         if matches!(mode, SafeDualMode::RecoverBeforeRefactor) && safe.is_none() {
+            self.solve_telemetry.safe_dual_recover_calls += 1;
             self.try_recover_cert(obj_override, &mut row_duals, &mut rc, &mut safe);
         }
         if matches!(
@@ -2193,10 +2197,12 @@ impl DualSimplexSolver {
         ) && safe.is_none()
             && self.factor.num_etas() > 0
         {
+            self.solve_telemetry.safe_dual_refactor_calls += 1;
             self.refactorize_and_recompute(false, RefactorCause::Certificate);
             (row_duals, rc, safe) = self.eval_unscaled_safe_dual(obj_override, true);
         }
         if want_safe_bound && safe.is_none() {
+            self.solve_telemetry.safe_dual_recover_calls += 1;
             self.try_recover_cert(obj_override, &mut row_duals, &mut rc, &mut safe);
         }
         if let Some(mark) = sd_mark {
@@ -2221,7 +2227,7 @@ impl DualSimplexSolver {
         &mut self,
         obj_override: Option<&[f64]>,
     ) -> Option<f64> {
-        self.unscaled_duals_and_safe_bound(obj_override, SafeDualMode::AllowRefactor)
+        self.unscaled_duals_and_safe_bound(obj_override, SafeDualMode::RecoverBeforeRefactor)
             .2
     }
 
@@ -2241,18 +2247,19 @@ impl DualSimplexSolver {
             }
             primal[j] = x;
         }
-        let safe_mode = match status {
-            LpStatus::Optimal
-            | LpStatus::DualCutoff
-            | LpStatus::IterationLimit
-            | LpStatus::TimeLimit => {
-                if self.config.recover_safe_dual_before_refactor {
-                    SafeDualMode::RecoverBeforeRefactor
-                } else {
-                    SafeDualMode::AllowRefactor
-                }
-            }
-            _ => SafeDualMode::Skip,
+        let safe_mode = if self.config.skip_safe_dual
+            || !matches!(
+                status,
+                LpStatus::Optimal
+                    | LpStatus::DualCutoff
+                    | LpStatus::IterationLimit
+                    | LpStatus::TimeLimit
+            ) {
+            SafeDualMode::Skip
+        } else if self.config.recover_safe_dual_before_refactor {
+            SafeDualMode::RecoverBeforeRefactor
+        } else {
+            SafeDualMode::AllowRefactor
         };
         let (row_duals, reduced_costs, min_safe_dual) =
             self.unscaled_duals_and_safe_bound(obj_override, safe_mode);
@@ -2758,8 +2765,11 @@ mod tests {
             col_starts: &[0, 1],
             col_rows: &[0],
             col_vals: &[1.0],
+            row_starts: &[],
+            row_cols: &[],
+            row_vals: &[],
         };
-        let (rc, db) = compute_unscaled_rc_and_safe_dual(&safe_in, &clamped_y, true);
+        let (rc, db, _) = compute_unscaled_rc_and_safe_dual_stats(&safe_in, &clamped_y, true);
         assert!((rc[0] - 2.0).abs() < 1e-15);
         assert!(
             db.is_some_and(|v| (v - 2.0).abs() < 1e-12),

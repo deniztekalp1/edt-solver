@@ -103,6 +103,18 @@ pub struct LpTelemetry {
     pub safe_dual_time_s: f64,
     #[serde(default)]
     pub safe_dual_work: u64,
+    #[serde(default)]
+    pub safe_dual_fast_cols: u64,
+    #[serde(default)]
+    pub safe_dual_exact_cols: u64,
+    #[serde(default)]
+    pub safe_dual_recover_calls: u64,
+    #[serde(default)]
+    pub safe_dual_refactor_calls: u64,
+    #[serde(default)]
+    pub pricing_dense_pivots: u64,
+    #[serde(default)]
+    pub pricing_sparse_pivots: u64,
 }
 
 impl LpTelemetry {
@@ -133,6 +145,12 @@ impl LpTelemetry {
             safe_dual_calls: 0,
             safe_dual_time_s: 0.0,
             safe_dual_work: 0,
+            safe_dual_fast_cols: 0,
+            safe_dual_exact_cols: 0,
+            safe_dual_recover_calls: 0,
+            safe_dual_refactor_calls: 0,
+            pricing_dense_pivots: 0,
+            pricing_sparse_pivots: 0,
         }
     }
 
@@ -185,75 +203,30 @@ impl LpTelemetry {
         self.safe_dual_calls = self.safe_dual_calls.saturating_add(other.safe_dual_calls);
         self.safe_dual_time_s += other.safe_dual_time_s;
         self.safe_dual_work = self.safe_dual_work.saturating_add(other.safe_dual_work);
+        self.safe_dual_fast_cols = self
+            .safe_dual_fast_cols
+            .saturating_add(other.safe_dual_fast_cols);
+        self.safe_dual_exact_cols = self
+            .safe_dual_exact_cols
+            .saturating_add(other.safe_dual_exact_cols);
+        self.safe_dual_recover_calls = self
+            .safe_dual_recover_calls
+            .saturating_add(other.safe_dual_recover_calls);
+        self.safe_dual_refactor_calls = self
+            .safe_dual_refactor_calls
+            .saturating_add(other.safe_dual_refactor_calls);
+        self.pricing_dense_pivots = self
+            .pricing_dense_pivots
+            .saturating_add(other.pricing_dense_pivots);
+        self.pricing_sparse_pivots = self
+            .pricing_sparse_pivots
+            .saturating_add(other.pricing_sparse_pivots);
     }
 }
 
-/// Branch-and-Bound tree search telemetry counters and root-bound progression.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct SearchTelemetry {
-    #[serde(default)]
-    pub root_bound_before_cuts: Option<f64>,
-    #[serde(default)]
-    pub root_bound_after_cuts: Option<f64>,
-    #[serde(default)]
-    pub time_to_first_feasible_s: Option<f64>,
-    #[serde(default)]
-    pub strong_branch_calls: u64,
-    #[serde(default)]
-    pub strong_branch_lp_iters: u64,
-    #[serde(default)]
-    pub strong_branch_time_s: f64,
-    #[serde(default)]
-    pub nodes_pruned_bound: u64,
-    #[serde(default)]
-    pub nodes_pruned_infeasible: u64,
-    #[serde(default)]
-    pub nodes_integral: u64,
-    #[serde(default)]
-    pub peak_open_nodes: usize,
-    #[serde(default)]
-    pub max_depth: usize,
-    #[serde(default)]
-    pub numerical_errors: u64,
-    #[serde(default)]
-    pub numerical_recoveries: u64,
-    #[serde(default)]
-    pub unresolved_nodes_fathomed: u64,
-    #[serde(default)]
-    pub unresolved_nodes_remaining: usize,
-}
-
-/// Per-heuristic effectiveness counters.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct HeuristicStats {
-    pub calls: u64,
-    pub feasible: u64,
-    pub improved: u64,
-    pub time_s: f64,
-}
-
-/// Original and presolved matrix dimensions for presolve diagnostics.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MatrixDimensions {
-    pub orig_rows: usize,
-    pub orig_cols: usize,
-    pub orig_nnz: usize,
-    pub presolved_rows: usize,
-    pub presolved_cols: usize,
-    pub presolved_nnz: usize,
-}
-
-/// Per-pass presolve effectiveness and timing counters.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PresolvePassStats {
-    pub calls: u64,
-    pub bounds_tightened: u64,
-    pub coeffs_tightened: u64,
-    pub vars_substituted: u64,
-    pub rows_removed: u64,
-    pub nnz_delta: i64,
-    pub time_s: f64,
-}
+pub use crate::stats_telemetry::{
+    HeuristicStats, MatrixDimensions, PresolvePassStats, RootCutStopReason, SearchTelemetry,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ShadowDepthStats {
