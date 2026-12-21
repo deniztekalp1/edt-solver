@@ -1,4 +1,5 @@
 use crate::budget::Budget;
+use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::CutRowObs;
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig};
@@ -45,6 +46,7 @@ pub(super) struct RoundSnapshot {
     pub(super) pseudocosts: Arc<Pseudocosts>,
     pub(super) inc_min_snap: Option<f64>,
     pub(super) obj_prop: Arc<ObjPropModel>,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) obj_cutoff: Option<ObjCutoff>,
     pub(super) root_cutoff_tightened: bool,
     pub(super) budget: Budget,
@@ -474,6 +476,7 @@ pub(super) fn dispatch_tree_round(
     let pseudocosts = Arc::new(st.pseudocosts.clone());
     let inc_min_snap = st.inc.min_obj;
     let obj_prop = Arc::clone(&st.obj_prop.model);
+    let conflict_graph = st.obj_prop.conflict_graph.clone();
     let obj_cutoff = st.current_obj_cutoff(env);
     let root_cutoff_tightened = st.obj_prop.root_cutoff_tightened;
     let capture_replay = st.replay.is_some();
@@ -522,6 +525,7 @@ pub(super) fn dispatch_tree_round(
         pseudocosts,
         inc_min_snap,
         obj_prop,
+        conflict_graph,
         obj_cutoff,
         root_cutoff_tightened,
         budget: env.budget.with_work_limit(None),

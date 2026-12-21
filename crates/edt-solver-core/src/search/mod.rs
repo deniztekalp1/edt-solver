@@ -32,6 +32,8 @@ mod local_mip_moves;
 mod node;
 mod node_lp;
 mod obj_prop;
+mod obj_prop_clique;
+mod obj_prop_clique_loop;
 mod parallel;
 mod parallel_pool;
 pub mod polish;
@@ -242,6 +244,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         );
         let obj_prop = TreeObjPropState::new(
             Arc::new(ObjPropModel::build(&ready.lp, &root_lb, &root_ub)),
+            ready.conflict_graph,
             ready.root_rc_fixed_any,
         );
         let lp_epoch = build_initial_lp_epoch(

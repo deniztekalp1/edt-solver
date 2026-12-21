@@ -13,6 +13,10 @@ use crate::search::fbbt_obj::ObjPropStatus;
 use crate::search::heuristics::{HeurCtx, polish_reduced_solution};
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
+use crate::search::obj_prop_clique::{
+    ROOT_CLIQUE_MAX_PROBES, ROOT_CLIQUE_WORK_BUDGET, build_global_conflict_graph,
+    run_root_obj_and_clique_rounds,
+};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
 use crate::search::telemetry::run_timed_heuristic;
@@ -75,15 +79,7 @@ pub(super) fn run_root_rc_fix_loop(
             st.metrics
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            return Err(Box::new(st.metrics.clone().finish(
-                SolveStatus::Optimal,
-                st.inc.orig_obj,
-                st.inc.orig_obj,
-                st.inc.orig_sol.take(),
-                1,
-                st.trace.events(),
-            )));
+            return Err(finish_root_rc_optimal(st));
         }
 
         let obj_fixed = run_root_obj_prop_step(
@@ -129,18 +125,33 @@ pub(super) fn run_root_rc_fix_loop(
             .min_obj
             .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
         {
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            return Err(Box::new(st.metrics.clone().finish(
-                SolveStatus::Optimal,
-                st.inc.orig_obj,
-                st.inc.orig_obj,
-                st.inc.orig_sol.take(),
-                1,
-                st.trace.events(),
-            )));
+            return Err(finish_root_rc_optimal(st));
         }
     }
+    ensure_root_conflict_graph(env, st, iter);
     Ok(total_rc_fixed)
+}
+
+fn finish_root_rc_optimal(st: &mut RootState<'_, '_>) -> Box<SearchOutput> {
+    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    Box::new(st.metrics.clone().finish(
+        SolveStatus::Optimal,
+        st.inc.orig_obj,
+        st.inc.orig_obj,
+        st.inc.orig_sol.take(),
+        1,
+        st.trace.events(),
+    ))
+}
+
+fn ensure_root_conflict_graph(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, iter: &RootIterData) {
+    if st.conflict_graph.is_none() && env.config.toggles.is_enabled(Component::ObjProp) {
+        st.conflict_graph = Some(build_global_conflict_graph(
+            &st.reduced,
+            &iter.lp,
+            &st.init_conflicts,
+        ));
+    }
 }
 
 fn run_root_obj_prop_step(
@@ -160,12 +171,21 @@ fn run_root_obj_prop_step(
         return Ok(0);
     };
     let (prop_lb, prop_ub) = prop_bounds;
+    let graph = st
+        .conflict_graph
+        .get_or_insert_with(|| {
+            build_global_conflict_graph(&st.reduced, &iter.lp, &st.init_conflicts)
+        })
+        .clone();
     let obj_prop = ObjPropModel::build(&iter.lp, prop_lb, prop_ub);
-    let out = fbbt.propagate_objective_root_no_conflicts(
+    let out = run_root_obj_and_clique_rounds(
         (&st.reduced, &iter.lp),
         &obj_prop,
+        Some(graph.as_ref()),
         cutoff,
         (prop_lb, prop_ub),
+        (fbbt, None),
+        (ROOT_CLIQUE_MAX_PROBES, ROOT_CLIQUE_WORK_BUDGET),
     );
     st.metrics.telemetry.search.obj_prop_calls += out.calls;
     st.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
@@ -568,6 +588,7 @@ fn apply_root_restart_model(st: &mut RootState<'_, '_>, re_pre: crate::presolve:
     st.map = new_map;
     st.reduced = re_pre.reduced;
     st.init_conflicts = re_pre.binary_conflicts;
+    st.conflict_graph = None;
     st.model_generation = st.model_generation.wrapping_add(1);
     st.cut_cache.ensure_generation(st.model_generation, 0);
     if let Some(shadow) = st.shadow.as_mut() {

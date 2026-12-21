@@ -5,6 +5,7 @@
 //! cutoff propagation), guaranteeing that cutoff-pruned nodes never enter unconditional conflict
 //! learning and that `PropBudget::PROBE` bounds total work across rows and objective sweeps.
 
+use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::CutScope;
 use crate::lp::LpProblem;
 use crate::paranoia::DebugSolution;
@@ -16,6 +17,9 @@ use crate::search::conflict_trail::{FbbtConflict, TrailEntry, TrailReason};
 use crate::search::fbbt::{FbbtWork, ProbePropOutcome, PropBudget, QueueOpts};
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel, ObjSweepOpts, ObjSweepResult};
+use crate::search::obj_prop_clique::{
+    TREE_ROOT_CLIQUE_MAX_PROBES, TREE_ROOT_CLIQUE_WORK_BUDGET, run_root_obj_and_clique_rounds,
+};
 use crate::search::types::BoundChange;
 use crate::search::{TreeEnv, TreeState};
 use crate::toggles::Component;
@@ -26,15 +30,21 @@ const MAX_OBJ_PROP_ROUNDS: usize = 8;
 /// Objective-propagation state owned by [`TreeState`].
 pub(super) struct TreeObjPropState {
     pub(super) model: Arc<ObjPropModel>,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) last_global_inc: Option<f64>,
     pub(super) root_cutoff_tightened: bool,
     pub(super) root_proven_optimal: bool,
 }
 
 impl TreeObjPropState {
-    pub(super) fn new(model: Arc<ObjPropModel>, root_cutoff_tightened: bool) -> Self {
+    pub(super) fn new(
+        model: Arc<ObjPropModel>,
+        conflict_graph: Option<Arc<BinaryConflictGraph>>,
+        root_cutoff_tightened: bool,
+    ) -> Self {
         Self {
             model,
+            conflict_graph,
             last_global_inc: None,
             root_cutoff_tightened,
             root_proven_optimal: false,
@@ -254,7 +264,7 @@ impl FbbtWork {
         ok
     }
 
-    fn enqueue_obj_tightenings(
+    pub(super) fn enqueue_obj_tightenings(
         &mut self,
         model: (&MipProblem, &LpProblem),
         obj_prop: &ObjPropModel,
@@ -556,14 +566,14 @@ impl TreeState<'_, '_> {
         let mark = ProfileMark::start();
         let old_lb = self.root_lb.clone();
         let old_ub = self.root_ub.clone();
-        let (store, watches) = self.conflicts.split_mut();
-        let out = self.fbbt.propagate_objective_phase(
+        let out = run_root_obj_and_clique_rounds(
             (&self.reduced, &self.lp_epoch.lp),
             &self.obj_prop.model,
+            self.obj_prop.conflict_graph.as_deref(),
             cutoff,
             (&mut self.root_lb, &mut self.root_ub),
-            (store, watches),
-            ObjPhaseOpts::full_root(self.lp_epoch.lp.num_rows),
+            (&mut self.fbbt, Some(&mut self.conflicts)),
+            (TREE_ROOT_CLIQUE_MAX_PROBES, TREE_ROOT_CLIQUE_WORK_BUDGET),
         );
         self.metrics
             .profiler

@@ -10,6 +10,7 @@ use crate::search::conflict::{
 use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
+use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::types::{BoundChange, BranchDir, SearchNode, apply_node_bounds, gap_closed};
 use crate::search::{BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
@@ -27,6 +28,7 @@ impl TreeState<'_, '_> {
     pub(super) fn propagate_serial_node_domains(
         &mut self,
         env: &TreeEnv<'_>,
+        depth: u32,
         dbg_in_node: bool,
     ) -> DomainProp {
         let obj_cutoff = self.current_obj_cutoff(env);
@@ -83,20 +85,49 @@ impl TreeState<'_, '_> {
             (store, watches),
             ObjPhaseOpts::full_node(self.lp_epoch.lp.num_rows, !ran_symmetry, true),
         );
+        self.metrics.telemetry.search.obj_prop_calls += out.calls;
+        self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
+        let mut cutoff_tightened = match out.status {
+            ObjPropStatus::CutoffPruned => {
+                self.metrics
+                    .profiler
+                    .record(ProfileComponent::Propagation, obj_mark);
+                self.metrics.telemetry.search.obj_prop_pruned += 1;
+                return DomainProp::CutoffPruned;
+            }
+            ObjPropStatus::Feasible { cutoff_tightened } => cutoff_tightened,
+        };
+        if depth <= NODE_CLIQUE_MAX_DEPTH
+            && let Some(graph) = self.obj_prop.conflict_graph.as_deref()
+            && !graph.is_empty()
+        {
+            let clq_out = propagate_clique_obj_at_node(
+                (&self.reduced, &self.lp_epoch.lp),
+                (&self.obj_prop.model, graph, cutoff),
+                (&mut self.node_lb, &mut self.node_ub),
+                &mut self.fbbt,
+                (store, watches),
+                true,
+            );
+            self.metrics.telemetry.search.obj_prop_calls += clq_out.calls;
+            self.metrics.telemetry.search.obj_prop_tightenings += clq_out.tightenings;
+            match clq_out.status {
+                ObjPropStatus::CutoffPruned => {
+                    self.metrics
+                        .profiler
+                        .record(ProfileComponent::Propagation, obj_mark);
+                    self.metrics.telemetry.search.obj_prop_pruned += 1;
+                    return DomainProp::CutoffPruned;
+                }
+                ObjPropStatus::Feasible {
+                    cutoff_tightened: clq_t,
+                } => cutoff_tightened |= clq_t,
+            }
+        }
         self.metrics
             .profiler
             .record(ProfileComponent::Propagation, obj_mark);
-        self.metrics.telemetry.search.obj_prop_calls += out.calls;
-        self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
-        match out.status {
-            ObjPropStatus::CutoffPruned => {
-                self.metrics.telemetry.search.obj_prop_pruned += 1;
-                DomainProp::CutoffPruned
-            }
-            ObjPropStatus::Feasible { cutoff_tightened } => {
-                DomainProp::Feasible { cutoff_tightened }
-            }
-        }
+        DomainProp::Feasible { cutoff_tightened }
     }
 
     pub(super) fn apply_sb_common_deductions(

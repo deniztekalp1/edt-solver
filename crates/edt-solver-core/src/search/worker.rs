@@ -1,6 +1,7 @@
 //! Thread-private parallel B&B worker evaluation using the shared node core helpers.
 
 use crate::budget::Budget;
+use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::CutRowObs;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::presolve::PresolveMap;
@@ -13,6 +14,7 @@ use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
 use crate::search::node_lp::{convert_node_outcome, solve_node_lp_with_retry};
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
+use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
 use crate::search::parallel_pool::{
     ObjPropStats, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
     VirtualSlotOutcome, maybe_capture_sep_candidate,
@@ -42,6 +44,7 @@ pub(super) struct ParallelWorker {
 #[derive(Clone, Copy)]
 pub(super) struct WorkerObjCtx<'a> {
     pub(super) model: &'a ObjPropModel,
+    pub(super) conflict_graph: Option<&'a BinaryConflictGraph>,
     pub(super) cutoff: Option<ObjCutoff>,
     pub(super) root_cutoff_tightened: bool,
 }
@@ -369,15 +372,37 @@ fn propagate_worker_node_domains(
     );
     obj_stats.calls += out.calls;
     obj_stats.tightenings += out.tightenings;
-    match out.status {
+    let mut cutoff_tightened = match out.status {
         ObjPropStatus::CutoffPruned => {
             obj_stats.pruned += 1;
-            WorkerPropRes::CutoffPruned
+            return WorkerPropRes::CutoffPruned;
         }
-        ObjPropStatus::Feasible { cutoff_tightened } => {
-            WorkerPropRes::Feasible { cutoff_tightened }
+        ObjPropStatus::Feasible { cutoff_tightened } => cutoff_tightened,
+    };
+    if node.depth <= NODE_CLIQUE_MAX_DEPTH
+        && let Some(graph) = env.obj.conflict_graph.filter(|g| !g.is_empty())
+    {
+        let clq = propagate_clique_obj_at_node(
+            (env.reduced, lp),
+            (env.obj.model, graph, cutoff),
+            (&mut worker.node_lb, &mut worker.node_ub),
+            &mut worker.fbbt,
+            (env.conflicts, watches),
+            false,
+        );
+        obj_stats.calls += clq.calls;
+        obj_stats.tightenings += clq.tightenings;
+        match clq.status {
+            ObjPropStatus::CutoffPruned => {
+                obj_stats.pruned += 1;
+                return WorkerPropRes::CutoffPruned;
+            }
+            ObjPropStatus::Feasible {
+                cutoff_tightened: clq_t,
+            } => cutoff_tightened |= clq_t,
         }
     }
+    WorkerPropRes::Feasible { cutoff_tightened }
 }
 
 pub(super) fn eval_node_on_worker(
@@ -520,6 +545,7 @@ fn make_worker_eval_env<'a>(
         inc_min_snap: snap.inc_min_snap,
         obj: WorkerObjCtx {
             model: &snap.obj_prop,
+            conflict_graph: snap.conflict_graph.as_deref(),
             cutoff: snap.obj_cutoff,
             root_cutoff_tightened: snap.root_cutoff_tightened,
         },

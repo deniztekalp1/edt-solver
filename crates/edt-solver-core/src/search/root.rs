@@ -1,6 +1,7 @@
 //! Root-node solve pipeline: pre-LP Feasibility Jump, root LP, cuts, and handoff to B&B.
 
 use crate::budget::{Budget, Timer};
+use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::{RootCutCache, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
@@ -30,6 +31,7 @@ use crate::search::types::{
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
+use std::sync::Arc;
 
 /// Prepared root state handed off to the main B&B tree when root processing doesn't terminate early.
 pub(super) struct RootReady {
@@ -52,6 +54,7 @@ pub(super) struct RootReady {
     pub(super) root_rc_fixed_any: bool,
     pub(super) shadow: Option<ShadowCutPool>,
     pub(super) cut_cache: RootCutCache,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
 }
 
 impl RootReady {
@@ -76,6 +79,7 @@ impl RootReady {
             root_rc_fixed_any: st.root_rc_fixed_any,
             shadow: st.shadow,
             cut_cache: st.cut_cache,
+            conflict_graph: st.conflict_graph,
         }
     }
 }
@@ -109,6 +113,7 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) shadow: Option<ShadowCutPool>,
     pub(super) model_generation: u64,
     pub(super) cut_cache: RootCutCache,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
 }
 
 pub(super) struct RootIterData {
@@ -165,6 +170,7 @@ fn init_root_state<'a, 'b>(
         shadow: env.config.shadow_cut_pool.then(ShadowCutPool::new),
         model_generation: 0,
         cut_cache: RootCutCache::default(),
+        conflict_graph: None,
     }
 }
 

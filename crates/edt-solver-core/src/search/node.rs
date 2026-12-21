@@ -83,7 +83,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         (&st.node_lb, &st.node_ub),
     );
 
-    let cutoff_tightened = match st.propagate_serial_node_domains(env, dbg_in_node) {
+    let cutoff_tightened = match st.propagate_serial_node_domains(env, node.depth, dbg_in_node) {
         DomainProp::Feasible { cutoff_tightened } => cutoff_tightened,
         DomainProp::FbbtInfeasible => {
             return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, true);
