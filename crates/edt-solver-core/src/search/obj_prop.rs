@@ -12,7 +12,7 @@ use crate::row_activity::MAX_FINITE_BOUND;
 use crate::search::BOUND_TOL;
 
 const NORM_THRESHOLD: f64 = f64::MIN_POSITIVE * ((1u64 << 53) as f64);
-const INCREMENTAL_MIN_TERMS: usize = 256;
+const INCREMENTAL_MIN_TERMS: usize = 8;
 const MIN_DERIVE_COEFF: f64 = 1e-9;
 
 /// Certified incumbent objective cutoff in canonical minimization space.
@@ -419,7 +419,7 @@ impl ObjPropModel {
         let can_incremental = opts.touched_from_root.is_some_and(|touched| {
             self.terms.len() > INCREMENTAL_MIN_TERMS
                 && self.root_inf_min <= 1
-                && touched.len() < self.terms.len() / 4
+                && touched.len().saturating_mul(2) < self.terms.len()
                 && self.root_fin_min_lo.is_finite()
                 && touched.len() <= opts.max_terms
         });
@@ -559,11 +559,19 @@ impl ObjPropModel {
             }
             scanned += 1;
             let j = term.col as usize;
-            if ub[j] - lb[j] <= BOUND_TOL {
+            let span = ub[j] - lb[j];
+            if span <= BOUND_TOL {
                 continue;
             }
             let c = term.coeff;
-            if c.abs() <= MIN_DERIVE_COEFF {
+            let c_abs = c.abs();
+            if c_abs <= MIN_DERIVE_COEFF {
+                continue;
+            }
+            if span.is_finite()
+                && slack_lo_break > 0.0
+                && c_abs * span <= slack_lo_break * (1.0 - 1e-6)
+            {
                 continue;
             }
             let (is_lower, raw) = if c > 0.0 {
