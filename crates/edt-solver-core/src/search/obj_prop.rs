@@ -1,9 +1,3 @@
-//! Certified outward-rounded objective-based bound propagation (`min_obj_offset + sum c_j x_j <= cutoff_rhs`).
-//!
-//! All lower-bound activity accumulations round strictly downward and all derived variable
-//! bounds round strictly outward (upper bounds up, lower bounds down), guaranteeing that no
-//! feasible solution strictly better than the verified incumbent is ever eliminated.
-
 use crate::lp::LpProblem;
 use crate::lp::safe_dual::{add_directed, term_bound_down};
 use crate::problem::{MipProblem, VarType};
@@ -15,18 +9,13 @@ const NORM_THRESHOLD: f64 = f64::MIN_POSITIVE * ((1u64 << 53) as f64);
 const INCREMENTAL_MIN_TERMS: usize = 8;
 const MIN_DERIVE_COEFF: f64 = 1e-9;
 
-/// Certified incumbent objective cutoff in canonical minimization space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ObjCutoff {
-    /// Verified incumbent objective in canonical minimization space (used for dual clamping).
     pub(super) inc_min_obj: f64,
-    /// Certified upper bound on `min_obj_offset + sum c_j x_j` satisfied by every strictly
-    /// better feasible solution.
     pub(super) cutoff_rhs: f64,
 }
 
 impl ObjCutoff {
-    /// Constructs a certified cutoff from a verified incumbent objective in canonical minimization space.
     #[must_use]
     pub(super) fn from_incumbent(
         inc_min_obj: f64,
@@ -62,7 +51,6 @@ impl ObjCutoff {
     }
 }
 
-/// Exact outward-rounded product `a * b` (`up = true` rounds toward `+inf`, `up = false` toward `-inf`).
 #[inline]
 pub(super) fn mul_directed(a: f64, b: f64, up: bool) -> Option<f64> {
     if !a.is_finite() || !b.is_finite() {
@@ -92,13 +80,11 @@ pub(super) fn mul_directed(a: f64, b: f64, up: bool) -> Option<f64> {
     out.is_finite().then_some(out)
 }
 
-/// Certified upper bound on `coeff * b` (`>= coeff * b`).
 #[inline]
 pub(super) fn term_bound_up(coeff: f64, b: f64) -> Option<f64> {
     mul_directed(coeff, b, true)
 }
 
-/// Exact outward-rounded quotient `num / den` (`up = true` rounds toward `+inf`, `up = false` toward `-inf`).
 #[inline]
 pub(super) fn div_directed(num: f64, den: f64, up: bool) -> Option<f64> {
     if !num.is_finite() || !den.is_finite() || den == 0.0 {
@@ -141,7 +127,6 @@ fn compute_span_up(coeff: f64, lb: f64, ub: f64) -> f64 {
     mul_directed(coeff.abs(), diff_up, true).unwrap_or(f64::INFINITY)
 }
 
-/// Single nonzero canonical minimization objective term.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ObjTerm {
     pub(super) col: u32,
@@ -149,7 +134,6 @@ pub(super) struct ObjTerm {
     pub(super) root_max_span: f64,
 }
 
-/// Cached objective term table and certified root lower-bound baseline for fast propagation.
 #[derive(Debug, Clone)]
 pub(super) struct ObjPropModel {
     min_obj_offset: f64,
@@ -162,19 +146,13 @@ pub(super) struct ObjPropModel {
     root_term_hi: Vec<f64>,
 }
 
-/// Options controlling a single objective propagation sweep.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ObjSweepOpts<'a> {
-    /// Deduplicated term indices whose bounds may differ from the cached root baseline.
-    /// Must only be `Some` when the caller certifies `[lb, ub]` is a tightening of the root baseline.
     pub(super) touched_from_root: Option<&'a [usize]>,
-    /// True iff `[lb, ub]` is a sub-box of the cached root baseline, enabling `root_max_span` early exit.
     pub(super) can_use_root_span_break: bool,
-    /// Hard upper bound on objective terms evaluated + scanned during this sweep.
     pub(super) max_terms: usize,
 }
 
-/// Result status of a single objective propagation sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObjSweepResult {
     CutoffPruned,
@@ -182,7 +160,6 @@ pub(super) enum ObjSweepResult {
     NoTightening,
 }
 
-/// Sweep result paired with the exact number of objective terms processed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ObjSweepOutcome {
     pub(super) result: ObjSweepResult,
@@ -198,9 +175,6 @@ struct MinActivity {
 }
 
 impl ObjPropModel {
-    /// Builds an objective propagation model from `lp` and initial root bounds `(root_lb, root_ub)`.
-    /// Retains ALL columns with `lp.obj[j] != 0.0` so tiny coefficients on unbounded variables
-    /// can never be silently dropped from `inf_min`.
     #[must_use]
     pub(super) fn build(lp: &LpProblem, root_lb: &[f64], root_ub: &[f64]) -> Self {
         let n = lp.num_cols.min(lp.obj.len());
@@ -234,8 +208,6 @@ impl ObjPropModel {
         model
     }
 
-    /// Recomputes `root_max_span`, re-sorts terms deterministically, and rebuilds `col_to_term`
-    /// plus the certified root lower-bound baseline.
     pub(super) fn refresh_root_baseline(&mut self, root_lb: &[f64], root_ub: &[f64]) {
         for term in &mut self.terms {
             let j = term.col as usize;
@@ -303,8 +275,6 @@ impl ObjPropModel {
             .map(|idx| idx as usize)
     }
 
-    /// Returns `true` iff tightening `col` in direction `is_lower` moves its minimizing endpoint
-    /// and can increase the objective's minimum activity.
     #[inline]
     #[must_use]
     pub(super) fn bound_change_tightens_min(&self, term_idx: usize, is_lower: bool) -> bool {
@@ -399,8 +369,6 @@ impl ObjPropModel {
         })
     }
 
-    /// Runs one certified objective propagation sweep over `[lb, ub]` against `cutoff`.
-    /// Calls `on_tighten(col, is_lower, new_bound, prev_bound)` for every tightened bound.
     pub(super) fn sweep(
         &self,
         reduced: &MipProblem,
@@ -687,7 +655,6 @@ mod tests {
 
     #[test]
     fn directed_mul_and_div_enclose_exact_values_including_negatives_and_subnormals() {
-        // 1/3 and -1/3
         let q_hi = div_directed(1.0, 3.0, true).unwrap_or(f64::NAN);
         let q_lo = div_directed(1.0, 3.0, false).unwrap_or(f64::NAN);
         assert!(q_lo < q_hi);
@@ -699,13 +666,11 @@ mod tests {
         assert!((-nq_lo).mul_add(-3.0, 1.0) <= 0.0);
         assert!((-nq_hi).mul_add(-3.0, 1.0) >= 0.0);
 
-        // Exact division stays exact (no unnecessary ULP drift).
         assert_eq!(div_directed(10.0, 4.0, true), Some(2.5));
         assert_eq!(div_directed(10.0, 4.0, false), Some(2.5));
         assert_eq!(div_directed(-10.0, -4.0, true), Some(2.5));
         assert_eq!(div_directed(-10.0, -4.0, false), Some(2.5));
 
-        // Exact multiplication stays exact; inexact encloses.
         assert_eq!(mul_directed(3.0, 7.0, true), Some(21.0));
         assert_eq!(mul_directed(3.0, 7.0, false), Some(21.0));
         let a = 1.0_f64 + 1e-12;
@@ -716,12 +681,10 @@ mod tests {
         assert!(a.mul_add(b, -m_lo) >= 0.0);
         assert!(a.mul_add(b, -m_hi) <= 0.0);
 
-        // Subnormal underflow encloses strictly away from zero.
         let sub_lo = mul_directed(1e-200, 1e-200, false).unwrap_or(f64::NAN);
         let sub_hi = mul_directed(1e-200, 1e-200, true).unwrap_or(f64::NAN);
         assert!(sub_lo <= 0.0 && sub_hi > 0.0);
 
-        // Non-finite / zero denominator rejected.
         assert_eq!(div_directed(1.0, 0.0, true), None);
         assert_eq!(mul_directed(f64::INFINITY, 2.0, true), None);
     }
@@ -731,7 +694,6 @@ mod tests {
         assert!(ObjCutoff::from_incumbent(f64::NAN, None, true).is_none());
         assert!(ObjCutoff::from_incumbent(f64::INFINITY, None, true).is_none());
 
-        // Step 5 lattice: z* = 20 -> strictly better <= 15, cutoff_rhs in (15, 17.5).
         let c5 = ObjCutoff::from_incumbent(
             20.0,
             Some(ObjLattice {
@@ -746,7 +708,6 @@ mod tests {
         });
         assert!(c5.cutoff_rhs > 15.0 && c5.cutoff_rhs < 17.5);
 
-        // Step 0.5 dyadic lattice: z* = 1.25 -> strictly better <= 0.75, cutoff_rhs in (0.75, 1.0).
         let c_half = ObjCutoff::from_incumbent(
             1.25,
             Some(ObjLattice {
@@ -761,21 +722,18 @@ mod tests {
         });
         assert!(c_half.cutoff_rhs > 0.75 && c_half.cutoff_rhs < 1.0);
 
-        // Integer objective without lattice: step = 1.0.
         let c1 = ObjCutoff::from_incumbent(10.0, None, true).unwrap_or(ObjCutoff {
             inc_min_obj: 0.0,
             cutoff_rhs: 0.0,
         });
         assert!(c1.cutoff_rhs > 9.0 && c1.cutoff_rhs < 9.5);
 
-        // Huge |z*| = 1e15 with step 1.0 falls back to non-lattice cutoff (> z*).
         let c_huge = ObjCutoff::from_incumbent(1e15, None, true).unwrap_or(ObjCutoff {
             inc_min_obj: 0.0,
             cutoff_rhs: 0.0,
         });
         assert!(c_huge.cutoff_rhs > 1e15);
 
-        // Continuous objective: cutoff_rhs > z*.
         let c_cont = ObjCutoff::from_incumbent(10.0, None, false).unwrap_or(ObjCutoff {
             inc_min_obj: 0.0,
             cutoff_rhs: 0.0,
@@ -796,8 +754,6 @@ mod tests {
             Vec::new(),
         );
         let model = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
-        // True objective is x in [0, 10]. With inc = 1.0 (continuous), cutoff_rhs > 1.0,
-        // x = 0 and x = 1 are feasible; must NOT prune and must NOT tighten x below 1.
         let cutoff = ObjCutoff::from_incumbent(1.0, None, false).unwrap_or(ObjCutoff {
             inc_min_obj: 1.0,
             cutoff_rhs: 1.0,
@@ -821,8 +777,6 @@ mod tests {
 
     #[test]
     fn tiny_nonzero_coeff_with_unbounded_var_is_never_dropped_from_inf_min() {
-        // x0 has tiny coeff 1e-12 and lb = -inf; x1 has coeff 10 and lb = 0, ub = 10.
-        // Because x0 can make objective arbitrarily small, we must NOT prune or tighten x1!
         let (mip, lp) = mk_mip(
             ObjSense::Minimize,
             0.0,
@@ -857,8 +811,6 @@ mod tests {
 
     #[test]
     fn unique_infinite_term_derives_finite_bound_and_two_infs_do_nothing() {
-        // inf_min == 1: -2 * x0 + 5 * x1 <= 4.0001 with x0 in [0, +inf), x1 in [2, 10].
-        // fin_min_lo = 10.0 -> -2 * x0 <= 4.0001 - 10 = -5.9999 -> x0 >= 2.99995 -> ceil => x0 >= 3.
         let (mip, lp) = mk_mip(
             ObjSense::Minimize,
             0.0,
@@ -890,8 +842,6 @@ mod tests {
         assert!((lb[0] - 3.0).abs() < 1e-9, "got lb[0]={}", lb[0]);
         assert_eq!(ub[1], 10.0);
 
-        // Once x0 gets an upper bound (e.g. from a constraint: x0 <= 4), inf_min drops to 0,
-        // fin_min = -8 + 10 = 2, slack = 2.0001 -> x1 <= 2 + 2.0001 / 5 = 2.4 -> x1 <= 2!
         ub[0] = 4.0;
         let out2 = model.sweep(
             &mip,
@@ -907,7 +857,6 @@ mod tests {
         assert_eq!(out2.result, ObjSweepResult::Tightened(1));
         assert!((ub[1] - 2.0).abs() < 1e-9, "got ub[1]={}", ub[1]);
 
-        // inf_min >= 2 conservatively does nothing.
         let (mip2, lp2) = mk_mip(
             ObjSense::Minimize,
             0.0,

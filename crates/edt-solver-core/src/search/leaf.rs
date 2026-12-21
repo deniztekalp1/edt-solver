@@ -165,13 +165,6 @@ fn try_fixed_int_leaf(
     (all_ints_already_fixed, verified)
 }
 
-/// Verifies an integer-feasible LP leaf against `orig_problem`.
-///
-/// Fast path checks the polished LP primal directly. If scaled-LP residuals exceed
-/// `verify_original_solution`'s unscaled tolerance (`1e-6`), or rounding sub-`INT_TOL`
-/// fractionality degrades the objective relative to the LP bound, re-solves the node
-/// LP unscaled with `1e-9` tolerances so valid optima are recovered and unverified
-/// leaves are never silently fathomed.
 pub(super) fn resolve_integral_leaf(
     ctx: &LeafVerifyCtx<'_>,
     bounds: LeafBounds<'_>,

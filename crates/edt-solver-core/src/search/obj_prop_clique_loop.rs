@@ -1,5 +1,3 @@
-//! Root alternating-round and shallow-node integration loops for clique-aware objective propagation.
-
 use crate::conflict_graph::BinaryConflictGraph;
 use crate::lp::LpProblem;
 use crate::problem::MipProblem;
@@ -10,7 +8,7 @@ use crate::search::fbbt::{FbbtWork, PropBudget, QueueOpts};
 use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropOutcome, ObjPropStatus};
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::obj_prop_clique::{
-    NODE_CLIQUE_MAX_PROBES, NODE_CLIQUE_WORK_BUDGET, propagate_clique_objective,
+    BinFix, NODE_CLIQUE_MAX_PROBES, NODE_CLIQUE_WORK_BUDGET, propagate_clique_objective,
 };
 
 const MAX_ROOT_ALT_ROUNDS: usize = 3;
@@ -25,7 +23,7 @@ const fn pruned_outcome(calls: u64, tightenings: u64) -> ObjPropOutcome {
 }
 
 fn apply_fixed_cols(
-    fixed_cols: &[(usize, bool, f64)],
+    fixed_cols: &[BinFix],
     lb: &mut [f64],
     ub: &mut [f64],
     mut record_buf: Option<&mut Vec<(usize, bool, f64, f64)>>,
@@ -34,7 +32,10 @@ fn apply_fixed_cols(
         buf.clear();
     }
     let mut applied = 0u64;
-    for &(col, is_lower, bound) in fixed_cols {
+    for &fix in fixed_cols {
+        let col = fix.col;
+        let is_lower = fix.val;
+        let bound = fix.bound();
         let prev = if is_lower { lb[col] } else { ub[col] };
         let tightened = if is_lower && bound > lb[col] + BOUND_TOL {
             lb[col] = bound;
@@ -58,7 +59,6 @@ fn apply_fixed_cols(
     Some(applied)
 }
 
-/// Runs alternating linear + clique objective propagation rounds with FBBT cascading at root.
 pub(super) fn run_root_obj_and_clique_rounds(
     model: (&MipProblem, &LpProblem),
     obj_prop: &ObjPropModel,
@@ -133,7 +133,6 @@ pub(super) fn run_root_obj_and_clique_rounds(
     }
 }
 
-/// Runs shallow-node clique objective propagation and cascades fixings with cutoff trail isolation.
 pub(super) fn propagate_clique_obj_at_node(
     model: (&MipProblem, &LpProblem),
     obj: (&ObjPropModel, &BinaryConflictGraph, ObjCutoff),

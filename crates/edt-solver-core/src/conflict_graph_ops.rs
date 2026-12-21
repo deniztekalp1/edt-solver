@@ -1,6 +1,3 @@
-//! Certified LP-row conflict extraction and greedy variable-disjoint clique covers
-//! for [`BinaryConflictGraph`].
-
 use crate::conflict_graph::{BinLit, BinaryConflictGraph, MAX_PAIRWISE_CLIQUE_LEN};
 use crate::lp::LpProblem;
 use crate::lp::safe_dual::{add_directed, term_bound_down};
@@ -14,8 +11,6 @@ pub(crate) type WeightedLit = (BinLit, f64);
 pub(crate) type CliqueCover = (Vec<Vec<WeightedLit>>, Vec<WeightedLit>);
 
 impl BinaryConflictGraph {
-    /// Extracts certified conflicts and cliques from a single `<=` row `sum a_k x_k <= raw_rhs`
-    /// using outward-rounded activity bounds.
     pub(crate) fn extract_from_row_terms(
         &mut self,
         terms: &[(usize, f64)],
@@ -134,7 +129,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    /// Extracts certified conflicts from both `rhs` and `-lhs` of original rows `0..orig_num_rows`.
     pub(crate) fn extract_from_lp_rows(
         &mut self,
         lp: &LpProblem,
@@ -203,8 +197,6 @@ impl BinaryConflictGraph {
         crate::work::add(used.max(1) as u64);
     }
 
-    /// Partitions positive-weight `(BinLit, f64)` pairs into variable-disjoint cliques (`len >= 2`)
-    /// and remaining singletons, with every clique sorted by weight descending.
     #[must_use]
     pub(crate) fn greedy_clique_cover(&self, weighted_lits: &[WeightedLit]) -> CliqueCover {
         let cands = self.prepare_cover_candidates(weighted_lits);
@@ -345,7 +337,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    /// Collects all distinct-column literals `v` conflicting with every literal in `lits`.
     #[allow(dead_code)]
     pub(crate) fn intersect_conflicts(
         &self,

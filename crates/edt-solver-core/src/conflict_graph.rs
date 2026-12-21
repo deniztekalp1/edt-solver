@@ -1,10 +1,3 @@
-//! Reusable binary conflict graph over positive (`x_j`) and complemented (`1 - x_j`) literals.
-//!
-//! Stores direct pairwise conflicts (`u + v <= 1`), compact large cliques (`sum l_k <= 1`),
-//! and forced-zero literals (`l == 0`), with bounded 1-step transitive closure, zero-allocation
-//! implication propagation, and clique intersection queries. Row extraction and greedy clique
-//! cover methods live in the sibling `conflict_graph_ops` module.
-
 use std::collections::VecDeque;
 
 pub(crate) const MAX_ADJ_EDGES: usize = 300_000;
@@ -15,61 +8,52 @@ const MAX_CLOSURE_DEG: usize = 24;
 const MAX_CLOSURE_EDGES: usize = 40_000;
 const MAX_CLOSURE_WORK: usize = 400_000;
 
-/// Compact binary literal encoding `x[col] == 1` (`pos`) or `x[col] == 0` (`neg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct BinLit(u32);
 
 impl BinLit {
-    /// Positive literal representing `x[col] == 1`.
     #[inline]
     #[must_use]
     pub(crate) const fn pos(col: usize) -> Self {
         Self((col as u32) << 1)
     }
 
-    /// Negated literal representing `x[col] == 0`.
     #[inline]
     #[must_use]
     pub(crate) const fn neg(col: usize) -> Self {
         Self(((col as u32) << 1) | 1)
     }
 
-    /// Literal representing `x[col] == val`.
     #[inline]
     #[must_use]
     pub(crate) const fn from_val(col: usize, val: bool) -> Self {
         if val { Self::pos(col) } else { Self::neg(col) }
     }
 
-    /// Variable column index.
     #[inline]
     #[must_use]
     pub(crate) const fn col(self) -> usize {
         (self.0 >> 1) as usize
     }
 
-    /// Truth value assigned to `x[col]` when this literal holds (`true` for `pos`, `false` for `neg`).
     #[inline]
     #[must_use]
     pub(crate) const fn val(self) -> bool {
         (self.0 & 1) == 0
     }
 
-    /// Returns `true` iff this literal represents `x[col] == 0`.
     #[inline]
     #[must_use]
     pub(crate) const fn is_neg(self) -> bool {
         (self.0 & 1) == 1
     }
 
-    /// Returns the complementary literal on the same binary variable.
     #[inline]
     #[must_use]
     pub(crate) const fn negated(self) -> Self {
         Self(self.0 ^ 1)
     }
 
-    /// Dense array index in `0..2 * num_cols`.
     #[inline]
     #[must_use]
     pub(crate) const fn index(self) -> usize {
@@ -77,24 +61,19 @@ impl BinLit {
     }
 }
 
-/// Validity scope of conflicts stored in a [`BinaryConflictGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConflictScope {
-    /// Valid for every feasible solution of the problem.
     Global,
-    /// Valid only for solutions strictly better than an incumbent cutoff.
     #[allow(dead_code)]
     CutoffDependent,
 }
 
-/// Result of propagating implied-false literals from an assumed true root literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImpliedFalseResult {
     Consistent,
     Contradiction,
 }
 
-/// Reusable timestamped workspace for zero-allocation implication propagation probes.
 #[derive(Debug, Default)]
 pub(crate) struct ImplicationWork {
     false_stamp: Vec<u32>,
@@ -104,7 +83,6 @@ pub(crate) struct ImplicationWork {
 }
 
 impl ImplicationWork {
-    /// Allocates a workspace sized for `num_lits` literals.
     #[must_use]
     pub(crate) fn new(num_lits: usize) -> Self {
         Self {
@@ -140,7 +118,6 @@ impl ImplicationWork {
         }
     }
 
-    /// Returns `true` iff `lit` was proven false in the most recent propagation call.
     #[inline]
     #[must_use]
     pub(crate) fn is_false(&self, lit: BinLit) -> bool {
@@ -151,7 +128,6 @@ impl ImplicationWork {
                 .is_some_and(|&s| s == self.stamp)
     }
 
-    /// Deduplicated slice of all literals proven false in the most recent propagation call.
     #[inline]
     #[must_use]
     pub(crate) fn implied_false(&self) -> &[BinLit] {
@@ -159,7 +135,6 @@ impl ImplicationWork {
     }
 }
 
-/// Binary conflict graph storing pairwise conflicts, compact large cliques, and forced-zero literals.
 #[derive(Debug, Clone)]
 pub(crate) struct BinaryConflictGraph {
     scope: ConflictScope,
@@ -175,7 +150,6 @@ pub(crate) struct BinaryConflictGraph {
 }
 
 impl BinaryConflictGraph {
-    /// Creates an empty conflict graph over `num_cols` variables with the given validity `scope`.
     #[must_use]
     pub(crate) fn new(num_cols: usize, scope: ConflictScope) -> Self {
         let num_lits = num_cols.saturating_mul(2);
@@ -207,13 +181,6 @@ impl BinaryConflictGraph {
 
     #[inline]
     #[must_use]
-    #[allow(dead_code)]
-    pub(crate) const fn num_lits(&self) -> usize {
-        self.num_lits
-    }
-
-    #[inline]
-    #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.edge_count == 0 && self.cliques.is_empty() && self.forced_zero.is_empty()
     }
@@ -224,21 +191,6 @@ impl BinaryConflictGraph {
         &self.forced_zero
     }
 
-    #[inline]
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) fn cliques(&self) -> &[Vec<BinLit>] {
-        &self.cliques
-    }
-
-    #[inline]
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) fn adj(&self, lit: BinLit) -> &[BinLit] {
-        self.adj.get(lit.index()).map_or(&[], Vec::as_slice)
-    }
-
-    /// Records a binary conflict `u + v <= 1` (`!(u && v)`).
     pub(crate) fn add_conflict(&mut self, u: BinLit, v: BinLit) -> bool {
         if u.index() >= self.num_lits || v.index() >= self.num_lits {
             return false;
@@ -262,13 +214,11 @@ impl BinaryConflictGraph {
         true
     }
 
-    /// Records the implication `from => to` (equivalently `from + ~to <= 1`).
     #[allow(dead_code)]
     pub(crate) fn add_implication(&mut self, from: BinLit, to: BinLit) -> bool {
         self.add_conflict(from, to.negated())
     }
 
-    /// Records a clique `sum_{l in lits} l <= 1`.
     pub(crate) fn add_clique(&mut self, lits: &mut Vec<BinLit>) {
         let num_lits = self.num_lits;
         lits.retain(|l| l.index() < num_lits);
@@ -322,7 +272,6 @@ impl BinaryConflictGraph {
         self.finalized = false;
     }
 
-    /// Ingests pairwise forbidden assignments `(c0, v0, c1, v1)` meaning `!(x[c0]==v0 && x[c1]==v1)`.
     pub(crate) fn ingest_binary_conflicts(
         &mut self,
         pairs: &[(usize, bool, usize, bool)],
@@ -336,7 +285,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    /// Sorts and deduplicates adjacency/clique lists, optionally runs bounded 1-step closure.
     pub(crate) fn finalize(&mut self, run_closure: bool) {
         self.sort_and_dedup_lists();
         if run_closure {
@@ -395,7 +343,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    /// Returns `true` iff distinct-column literals `u` and `v` satisfy `u + v <= 1` in this graph.
     #[must_use]
     pub(crate) fn conflicts(&self, u: BinLit, v: BinLit) -> bool {
         if u.index() >= self.num_lits || v.index() >= self.num_lits || u.col() == v.col() {
@@ -430,7 +377,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    /// Fast upper-bound estimate of the number of conflict neighbors of `u`.
     #[inline]
     #[must_use]
     pub(crate) fn degree_hint(&self, u: BinLit) -> usize {
@@ -444,7 +390,6 @@ impl BinaryConflictGraph {
         self.adj[u.index()].len().saturating_add(clq_deg)
     }
 
-    /// Invokes `f(v)` for every distinct-column literal `v` conflicting with `u`.
     #[allow(dead_code)]
     pub(crate) fn for_each_conflict(&self, u: BinLit, mut f: impl FnMut(BinLit)) {
         if u.index() >= self.num_lits {
@@ -465,7 +410,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    /// Propagates literals implied false when assuming `root == 1`, up to `max_hops` and `work_limit`.
     pub(crate) fn collect_implied_false(
         &self,
         root: BinLit,
@@ -594,7 +538,7 @@ mod tests {
         assert!(g.is_empty());
         assert_eq!(g.scope(), ConflictScope::Global);
         assert_eq!(g.num_cols(), 50);
-        assert_eq!(g.num_lits(), 100);
+        assert_eq!(g.num_lits, 100);
 
         assert!(g.add_conflict(BinLit::pos(0), BinLit::pos(0)));
         assert!(!g.add_conflict(BinLit::pos(1), BinLit::neg(1)));
@@ -613,8 +557,8 @@ mod tests {
         assert!(g.forced_zero().contains(&BinLit::pos(0)));
         assert!(g.forced_zero().contains(&BinLit::pos(5)));
         assert!(!g.forced_zero().contains(&BinLit::pos(4)));
-        assert_eq!(g.cliques().len(), 1);
-        assert_eq!(g.cliques()[0].len(), 36);
+        assert_eq!(g.cliques.len(), 1);
+        assert_eq!(g.cliques[0].len(), 36);
 
         assert!(g.conflicts(BinLit::pos(1), BinLit::neg(3)));
         assert!(!g.conflicts(BinLit::pos(1), BinLit::neg(1)));
@@ -644,7 +588,7 @@ mod tests {
         g.add_implication(BinLit::pos(4), BinLit::neg(5));
         g.finalize(false);
 
-        let mut ws = ImplicationWork::new(g.num_lits());
+        let mut ws = ImplicationWork::new(g.num_lits);
         let res = g.collect_implied_false(BinLit::pos(0), 3, 1_000, &mut ws);
         assert_eq!(res, ImpliedFalseResult::Consistent);
         assert!(ws.is_false(BinLit::neg(0)));

@@ -1,10 +1,3 @@
-//! Clique- and conflict-aware certified objective propagation.
-//!
-//! Partitions favorable binary objective literals into variable-disjoint cliques using a
-//! [`ConflictScope::Global`] [`BinaryConflictGraph`], derives an exact outward-rounded clique
-//! lower bound, and probes binary literals via bounded implication propagation to fix any
-//! literal whose assumption forces the certified lower bound past `cutoff.cutoff_rhs`.
-
 use std::sync::Arc;
 
 use crate::conflict_graph::{
@@ -31,12 +24,23 @@ const GRAPH_BUILD_WORK_BUDGET: usize = 2_000_000;
 const MAX_PROBE_HOPS: u8 = 2;
 const MAX_SINGLE_PROBE_WORK: usize = 2_048;
 
-/// Result of a single clique-aware objective propagation pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BinFix {
+    pub(super) col: usize,
+    pub(super) val: bool,
+}
+
+impl BinFix {
+    #[inline]
+    pub(super) const fn bound(self) -> f64 {
+        if self.val { 1.0 } else { 0.0 }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct CliqueObjPropOut {
     pub(super) pruned: bool,
-    /// `(col, is_lower, bound)` fixings: `(col, true, 1.0)` or `(col, false, 0.0)`.
-    pub(super) fixed_cols: Vec<(usize, bool, f64)>,
+    pub(super) fixed_cols: Vec<BinFix>,
     pub(super) calls: u64,
 }
 
@@ -57,8 +61,6 @@ fn is_unfixed_bin01(reduced: &MipProblem, lb: &[f64], ub: &[f64], col: usize) ->
         && ub[col] <= 1.0 + BOUND_TOL
 }
 
-/// Builds a [`ConflictScope::Global`] [`BinaryConflictGraph`] solely from pre-cutoff `reduced`
-/// bounds, original LP rows (`orig_row_map[r].is_some()`), and global `init_conflicts`.
 #[must_use]
 pub(super) fn build_global_conflict_graph(
     reduced: &MipProblem,
@@ -111,7 +113,7 @@ fn collect_forced_zero_fixings(
     bounds: (&[f64], &[f64]),
     n: usize,
     scheduled_fix: &mut [u8],
-    fixed_cols: &mut Vec<(usize, bool, f64)>,
+    fixed_cols: &mut Vec<BinFix>,
 ) -> bool {
     let (lb, ub) = bounds;
     for &lit in graph.forced_zero() {
@@ -125,7 +127,7 @@ fn collect_forced_zero_fixings(
             }
             if ub[j] > BOUND_TOL && scheduled_fix[j] == 0 {
                 scheduled_fix[j] = 1;
-                fixed_cols.push((j, false, 0.0));
+                fixed_cols.push(BinFix { col: j, val: false });
             }
         } else {
             if ub[j] < 1.0 - BOUND_TOL || scheduled_fix[j] == 1 {
@@ -133,7 +135,7 @@ fn collect_forced_zero_fixings(
             }
             if lb[j] < 1.0 - BOUND_TOL && scheduled_fix[j] == 0 {
                 scheduled_fix[j] = 2;
-                fixed_cols.push((j, true, 1.0));
+                fixed_cols.push(BinFix { col: j, val: true });
             }
         }
     }
@@ -336,9 +338,6 @@ fn eval_probe_penalty(
     Some(delta_lo)
 }
 
-/// Runs one certified clique-aware objective propagation pass on `bounds` against `cutoff`.
-///
-/// Rejects any graph whose scope is not [`ConflictScope::Global`].
 #[must_use]
 pub(super) fn propagate_clique_objective(
     reduced: &MipProblem,
@@ -432,7 +431,7 @@ fn run_probe_loop(
     cutoff: ObjCutoff,
     cands: &[(bool, f64, usize, BinLit)],
     work_budget: usize,
-    out: (&mut [u8], &mut Vec<(usize, bool, f64)>),
+    out: (&mut [u8], &mut Vec<BinFix>),
 ) -> usize {
     let (scheduled_fix, fixed_cols) = out;
     let n = scheduled_fix.len();
@@ -468,13 +467,9 @@ fn run_probe_loop(
             )
             .is_none_or(|d| add_directed(cover.base_min_lo, d, false) > cutoff.cutoff_rhs);
         if fix_cand {
-            let (tag, is_lower, bound) = if cand_lit.is_neg() {
-                (2, true, 1.0)
-            } else {
-                (1, false, 0.0)
-            };
-            scheduled_fix[col] = tag;
-            fixed_cols.push((col, is_lower, bound));
+            let val = cand_lit.is_neg();
+            scheduled_fix[col] = if val { 2 } else { 1 };
+            fixed_cols.push(BinFix { col, val });
         }
     }
     work_used
@@ -519,7 +514,6 @@ mod tests {
 
     #[test]
     fn canonical_single_clique_max_example_fixes_x3_zero() {
-        // max 10 x1 + 8 x2 + 5 x3 s.t. x1+x2<=1, x1+x3<=1, x2+x3<=1, incumbent 8 -> x3 = 0.
         let mip = MipProblem::new(
             "turn15_canonical".into(),
             "obj".into(),
@@ -534,7 +528,6 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&mip, None, None);
         let graph = build_global_conflict_graph(&mip, &lp, &[]);
-        // Incumbent 8 in Max -> -8 in Min; strictly better <= -9.
         let cutoff = ObjCutoff::from_incumbent(-8.0, None, true).unwrap_or(ObjCutoff {
             inc_min_obj: -8.0,
             cutoff_rhs: -8.999,
@@ -549,15 +542,13 @@ mod tests {
             100_000,
         );
         assert!(!out.pruned);
-        assert!(out.fixed_cols.contains(&(2, false, 0.0)));
-        assert!(out.fixed_cols.contains(&(0, true, 1.0)));
-        assert!(!out.fixed_cols.contains(&(0, false, 0.0)));
+        assert!(out.fixed_cols.contains(&BinFix { col: 2, val: false }));
+        assert!(out.fixed_cols.contains(&BinFix { col: 0, val: true }));
+        assert!(!out.fixed_cols.contains(&BinFix { col: 0, val: false }));
     }
 
     #[test]
     fn disjoint_multi_clique_fixes_x3_where_linear_box_fixes_nothing() {
-        // min -10 x1 - 8 x2 - 5 x3 - 10 y1 - 9 y2
-        // s.t. x1+x2+x3 <= 1, y1+y2 <= 1, incumbent -18 (strictly better <= -19).
         let mip = MipProblem::new(
             "multi_clique".into(),
             "obj".into(),
@@ -581,7 +572,6 @@ mod tests {
             cutoff_rhs: -18.999,
         });
 
-        // Linear box propagation fixes nothing (box min = -42, slack = 23).
         let model = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
         let mut fbbt = FbbtWork::new(lp.num_rows);
         let (mut lb, mut ub) = (lp.col_lb.clone(), lp.col_ub.clone());
@@ -598,8 +588,6 @@ mod tests {
             }
         );
 
-        // Clique cover propagation gets base_min_lo = -20 (slack = 1), so x3=1 -> -15 > -19 => x3=0!
-        // Also x2=1 -> -18 > -19 => x2=0 (since -8 - 10 = -18 is NOT strictly better than -18)!
         let graph = build_global_conflict_graph(&mip, &lp, &[]);
         let out = propagate_clique_objective(
             &mip,
@@ -611,21 +599,14 @@ mod tests {
             100_000,
         );
         assert!(!out.pruned);
-        assert!(out.fixed_cols.contains(&(2, false, 0.0)));
-        assert!(out.fixed_cols.contains(&(1, false, 0.0)));
-        assert!(out.fixed_cols.contains(&(0, true, 1.0)));
-        assert!(!out.fixed_cols.contains(&(0, false, 0.0)));
+        assert!(out.fixed_cols.contains(&BinFix { col: 2, val: false }));
+        assert!(out.fixed_cols.contains(&BinFix { col: 1, val: false }));
+        assert!(out.fixed_cols.contains(&BinFix { col: 0, val: true }));
+        assert!(!out.fixed_cols.contains(&BinFix { col: 0, val: false }));
     }
 
     #[test]
     fn mixed_sign_and_complemented_literal_clique_is_sound_and_fixes() {
-        // min -10 x0 + 8 x1 - 4 x2
-        // Constraint: x0 + (1 - x1) + x2 <= 1  <=>  x0 - x1 + x2 <= 0
-        // Favorable literals: pos(0) w=10, neg(1) w=8, pos(2) w=4 (worst terms: 0, 8, 0).
-        // Clique min = (0 + 8 + 0) - 10 = -2 (at x0=1, x1=1, x2=0 -> -10 + 8 = -2).
-        // At x0=0, x1=0, x2=0 -> 0. At x0=0, x1=1, x2=1 -> 8 - 4 = 4.
-        // With incumbent 0 (strictly better <= -1): x2=1 forces obj >= 8 - 4 = 4 > -1 => x2=0!
-        // And x1=0 forces neg(1)=1 -> obj >= 8 - 8 = 0 > -1 => x1=1!
         let mip = MipProblem::new(
             "mixed_sign_clique".into(),
             "obj".into(),
@@ -650,10 +631,10 @@ mod tests {
             100_000,
         );
         assert!(!out.pruned);
-        assert!(out.fixed_cols.contains(&(2, false, 0.0)));
-        assert!(out.fixed_cols.contains(&(1, true, 1.0)));
-        assert!(out.fixed_cols.contains(&(0, true, 1.0)));
-        assert!(!out.fixed_cols.contains(&(0, false, 0.0)));
+        assert!(out.fixed_cols.contains(&BinFix { col: 2, val: false }));
+        assert!(out.fixed_cols.contains(&BinFix { col: 1, val: true }));
+        assert!(out.fixed_cols.contains(&BinFix { col: 0, val: true }));
+        assert!(!out.fixed_cols.contains(&BinFix { col: 0, val: false }));
     }
 
     #[test]
@@ -792,11 +773,11 @@ mod tests {
             );
             let mut lb = lp.col_lb.clone();
             let mut ub = lp.col_ub.clone();
-            for &(col, is_lower, bound) in &out.fixed_cols {
-                if is_lower {
-                    lb[col] = lb[col].max(bound);
+            for &fix in &out.fixed_cols {
+                if fix.val {
+                    lb[fix.col] = lb[fix.col].max(1.0);
                 } else {
-                    ub[col] = ub[col].min(bound);
+                    ub[fix.col] = ub[fix.col].min(0.0);
                 }
             }
             for (x, min_obj) in &feasible {
@@ -821,7 +802,6 @@ mod tests {
 
     #[test]
     fn paranoia_end_to_end_with_tied_and_strictly_better_debug_solutions() {
-        // Multi-clique integer MIP with two tied optima (-20) and one strictly better check.
         let mip = MipProblem::new(
             "paranoia_clique".into(),
             "obj".into(),
@@ -841,7 +821,6 @@ mod tests {
                 mk_le("couple", &[0, 4], &[1.0, 1.0], 1.0),
             ],
         );
-        // Optimal solution: x0=1, y0=1 (obj = -20) or x1=1, y0=1 (obj = -20).
         let tied_dbg = DebugSolution::new(vec![0.0, 1.0, 0.0, 1.0, 0.0, 0.0], 1e-6);
         let pre = presolve_mip_with_options(
             &mip,
@@ -882,7 +861,6 @@ mod tests {
             assert!((out.primal_bound.unwrap_or(0.0) - (-20.0)).abs() < 1e-6);
         }
 
-        // Also check strictly better debug_sol directly against a suboptimal incumbent (-15).
         let lp = LpProblem::from_mip(&mip, None, None);
         let graph = build_global_conflict_graph(&mip, &lp, &[]);
         let cutoff = ObjCutoff::from_incumbent(-15.0, None, true).unwrap_or(ObjCutoff {
@@ -901,22 +879,20 @@ mod tests {
         assert!(!out.pruned);
         let mut lb = lp.col_lb.clone();
         let mut ub = lp.col_ub.clone();
-        for &(col, is_lower, bound) in &out.fixed_cols {
-            if is_lower {
-                lb[col] = lb[col].max(bound);
+        for &fix in &out.fixed_cols {
+            if fix.val {
+                lb[fix.col] = lb[fix.col].max(1.0);
             } else {
-                ub[col] = ub[col].min(bound);
+                ub[fix.col] = ub[fix.col].min(0.0);
             }
         }
-        // Strictly better debug_sol (-20 < -15) must remain inside propagated bounds.
         tied_dbg.check_reduced_bounds(
             &(0..6).collect::<Vec<_>>(),
             &lb,
             &ub,
             "strictly_better_clique_obj",
         );
-        // Suboptimal literal x2=1 (max -15) and y2=1 (max -14) are fixed to 0.
-        assert!(out.fixed_cols.contains(&(2, false, 0.0)));
-        assert!(out.fixed_cols.contains(&(5, false, 0.0)));
+        assert!(out.fixed_cols.contains(&BinFix { col: 2, val: false }));
+        assert!(out.fixed_cols.contains(&BinFix { col: 5, val: false }));
     }
 }

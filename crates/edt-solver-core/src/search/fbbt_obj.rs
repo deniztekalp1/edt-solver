@@ -1,10 +1,3 @@
-//! Phase 2 objective-coupled FBBT + conflict propagation, bounded strong-branching probes,
-//! and tree-level global root objective propagation.
-//!
-//! Keeps Phase 1 (unconditional FBBT + conflicts) strictly separated from Phase 2 (objective
-//! cutoff propagation), guaranteeing that cutoff-pruned nodes never enter unconditional conflict
-//! learning and that `PropBudget::PROBE` bounds total work across rows and objective sweeps.
-
 use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::CutScope;
 use crate::lp::LpProblem;
@@ -27,7 +20,6 @@ use std::sync::Arc;
 
 const MAX_OBJ_PROP_ROUNDS: usize = 8;
 
-/// Objective-propagation state owned by [`TreeState`].
 pub(super) struct TreeObjPropState {
     pub(super) model: Arc<ObjPropModel>,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
@@ -52,14 +44,12 @@ impl TreeObjPropState {
     }
 }
 
-/// Final status of Phase 2 objective-coupled propagation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObjPropStatus {
     Feasible { cutoff_tightened: bool },
     CutoffPruned,
 }
 
-/// Telemetry and status returned by one objective-coupled propagation phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ObjPropOutcome {
     pub(super) status: ObjPropStatus,
@@ -67,7 +57,6 @@ pub(super) struct ObjPropOutcome {
     pub(super) tightenings: u64,
 }
 
-/// Configuration for [`FbbtWork::propagate_objective_phase`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ObjPhaseOpts {
     pub(super) use_root_baseline: bool,
@@ -98,7 +87,6 @@ impl ObjPhaseOpts {
     }
 }
 
-/// Result of a strong-branching probe (Phase 1 unconditional FBBT + bounded Phase 2 obj prop).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbePropResult {
     Infeasible,
@@ -160,7 +148,6 @@ impl ProbePropResult {
 }
 
 impl FbbtWork {
-    /// Resets per-node objective touch tracking before Phase 1 propagation.
     pub(super) fn reset_obj_touch(&mut self, num_obj_terms: usize) {
         self.touched_obj_terms.clear();
         self.obj_dirty = false;
@@ -177,7 +164,6 @@ impl FbbtWork {
         }
     }
 
-    /// Records that `col` had its bound tightened in direction `is_lower`.
     #[inline]
     pub(super) fn record_obj_col_touch(
         &mut self,
@@ -206,14 +192,12 @@ impl FbbtWork {
         }
     }
 
-    /// Records all columns in `changes` as touched relative to the root objective baseline.
     pub(super) fn record_obj_changes(&mut self, obj_prop: &ObjPropModel, changes: &[BoundChange]) {
         for bc in changes {
             self.record_obj_col_touch(Some(obj_prop), bc.col as usize, bc.is_lower);
         }
     }
 
-    /// Runs Phase 1 readonly FBBT + conflict propagation while tracking touched objective terms.
     pub(super) fn propagate_from_changes_readonly_tracked(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -234,7 +218,6 @@ impl FbbtWork {
         .is_feasible()
     }
 
-    /// Runs Phase 1 trailed FBBT + conflict propagation while tracking touched objective terms.
     pub(super) fn propagate_trailed_tracked(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -300,7 +283,6 @@ impl FbbtWork {
         }
     }
 
-    /// Runs Phase 2 objective-coupled fixed-point propagation (`ObjProp -> FBBT/conflicts -> ObjProp`).
     pub(super) fn propagate_objective_phase(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -404,7 +386,6 @@ impl FbbtWork {
         }
     }
 
-    /// Runs root-level Phase 2 objective propagation without a conflict pool (used in `root_rc`).
     pub(super) fn propagate_objective_root_no_conflicts(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -424,8 +405,6 @@ impl FbbtWork {
         )
     }
 
-    /// Runs a bounded strong-branching probe: Phase 1 unconditional FBBT + Phase 2 objective
-    /// propagation sharing a single `PropBudget::PROBE` term budget.
     pub(super) fn propagate_probe_with_obj(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -873,7 +852,6 @@ mod tests {
             initial_conflicts: &[],
         };
 
-        // (a) Strictly better debug_sol passes paranoia and finds optimal.
         let dbg_opt = DebugSolution::new(vec![1.0, 1.0, 0.0, 0.0], 1e-6);
         let out_a = run_branch_and_bound(
             &sp,
@@ -886,7 +864,6 @@ mod tests {
         assert_eq!(out_a.status, SolveStatus::Optimal);
         assert!((out_a.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);
 
-        // (b) Tied debug_sol (obj = 2 at [0,1,1,0]) passes paranoia even when pruned by obj cutoff.
         let dbg_tied = DebugSolution::new(vec![0.0, 1.0, 1.0, 0.0], 1e-6);
         let mut trace = TraceLog::default();
         let Some((env, mut st, _, _, _)) =
@@ -937,8 +914,6 @@ mod tests {
     }
 
     fn make_fbbt_blind_lp_infeas_mip() -> MipProblem {
-        // When x0 = 0, y1+y2<=1, y2+y3<=1, y1+y3<=1, y1+y2+y3>=1.6 is FBBT-blind
-        // (zero row tightenings on [0,1]^3) yet LP-infeasible (2*(y1+y2+y3)<=3).
         let le_pair = |name: &str, a: u32, b: u32| ConstraintRow {
             name: name.into(),
             sense: RowSense::Le,
@@ -1120,10 +1095,6 @@ mod tests {
 
     #[test]
     fn mid_tree_incumbent_triggers_global_root_obj_prop_and_restart() {
-        // min 10*x0 + x1 + x2 + x3 s.t. x0 + x1 + x2 >= 1.5 (binary).
-        // Incumbent (0,1,1,1) obj=3 -> cutoff=2.0001 fixes x0=0, row forces x1=1, x2=1.
-        // Restart succeeds cleanly.
-        // Better incumbent (0,1,1,0) obj=2 -> cutoff=1.0001 sees min=2 > 1.0001 -> proves Optimal!
         let prob = MipProblem::new(
             "mid_tree_global_prop".into(),
             "obj".into(),
