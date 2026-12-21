@@ -261,6 +261,49 @@ impl Pseudocosts {
     }
 }
 
+const VARIANCE_REL_STD_THRESHOLD: f64 = 0.75;
+const VARIANCE_EXTRA_REL_CNT: u32 = 2;
+
+#[derive(Debug, Clone)]
+pub(super) struct PseudocostVariance {
+    mean: [Vec<f64>; 2],
+    m2: [Vec<f64>; 2],
+    cnt: [Vec<u32>; 2],
+}
+
+impl PseudocostVariance {
+    pub(super) fn new(num_cols: usize) -> Self {
+        Self {
+            mean: [vec![0.0; num_cols], vec![0.0; num_cols]],
+            m2: [vec![0.0; num_cols], vec![0.0; num_cols]],
+            cnt: [vec![0; num_cols], vec![0; num_cols]],
+        }
+    }
+
+    pub(super) fn record(&mut self, col: usize, dir: BranchDir, gain: f64, frac: f64) {
+        let d = usize::from(dir == BranchDir::Up);
+        let unit_gain = (gain.max(0.0) / frac.max(1e-4)).min(1e9);
+        let c = self.cnt[d][col].saturating_add(1);
+        self.cnt[d][col] = c;
+        let delta = unit_gain - self.mean[d][col];
+        self.mean[d][col] += delta / f64::from(c);
+        self.m2[d][col] += delta * (unit_gain - self.mean[d][col]);
+    }
+
+    pub(super) fn is_unreliable(&self, pc: &Pseudocosts, col: usize) -> bool {
+        let max_cnt = STRONG_BRANCH_RELIABLE_CNT + VARIANCE_EXTRA_REL_CNT;
+        pc.is_unreliable(col)
+            || (0..2).any(|d| {
+                let c = self.cnt[d][col];
+                let mean = self.mean[d][col].abs().max(1e-6);
+                c >= 2
+                    && c < max_cnt
+                    && (self.m2[d][col] / f64::from(c - 1)).max(0.0).sqrt()
+                        > VARIANCE_REL_STD_THRESHOLD * mean
+            })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct IncumbentTracker {
     pub(super) min_obj: Option<f64>,

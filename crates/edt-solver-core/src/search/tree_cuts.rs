@@ -664,6 +664,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
         };
         let RootOutcome::Ready(ready) = solve_root_with_restarts(&root_env, sp, &mut trace, None)
         else {
@@ -676,6 +677,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
             effective_node_limit: None,
             num_workers: threads,
         };
@@ -863,6 +865,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
             effective_node_limit: None,
             num_workers: cfg.threads,
         }
@@ -894,6 +897,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
         };
         let RootOutcome::Ready(ready) = solve_root_with_restarts(&root_env, sp, &mut trace, None)
         else {
@@ -988,6 +992,7 @@ mod tests {
                 debug_sol: None,
                 budget: Budget::unbounded(),
                 obj_is_integral: true,
+                obj_lattice: None,
             };
             let RootOutcome::Ready(ready) =
                 solve_root_with_restarts(&root_env, sp, &mut trace, None)
@@ -1000,6 +1005,7 @@ mod tests {
                 debug_sol: None,
                 budget: Budget::unbounded(),
                 obj_is_integral: true,
+                obj_lattice: None,
                 effective_node_limit: None,
                 num_workers: threads,
             };

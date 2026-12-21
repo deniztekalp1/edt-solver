@@ -1,4 +1,5 @@
 use crate::budget::Budget;
+use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::CutRowObs;
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig};
@@ -7,6 +8,7 @@ use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::ComponentProfiler;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::fbbt::FbbtWork;
+use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::replay::WorkerReplaySnap;
 use crate::search::tree_cuts::LpEpochData;
 pub(super) use crate::search::tree_cuts::{
@@ -43,6 +45,10 @@ pub(super) struct RoundSnapshot {
     pub(super) activity: Arc<Vec<f64>>,
     pub(super) pseudocosts: Arc<Pseudocosts>,
     pub(super) inc_min_snap: Option<f64>,
+    pub(super) obj_prop: Arc<ObjPropModel>,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
+    pub(super) obj_cutoff: Option<ObjCutoff>,
+    pub(super) root_cutoff_tightened: bool,
     pub(super) budget: Budget,
     pub(super) lp_cfg: LpConfig,
     pub(super) slot_iter_cap: Option<u64>,
@@ -162,8 +168,16 @@ pub(super) enum OptimalStepOutcome {
     Branched(SearchNode),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ObjPropStats {
+    pub(super) calls: u64,
+    pub(super) tightenings: u64,
+    pub(super) pruned: u64,
+}
+
 pub(super) enum SlotStepKind {
     FbbtInfeasible(SearchNode),
+    CutoffPruned,
     LpInfeasible {
         node: SearchNode,
         farkas_ray: Option<Vec<(usize, f64)>>,
@@ -204,6 +218,7 @@ pub(super) struct VirtualSlotOutcome {
     pub(super) epoch_tel: LpEpochTelemetry,
     pub(super) sep_candidate: Option<ParallelSepCandidate>,
     pub(super) profiler: ComponentProfiler,
+    pub(super) obj_stats: ObjPropStats,
 }
 
 struct RoundJob {
@@ -409,31 +424,8 @@ impl Drop for ParallelTreePool {
     }
 }
 
-pub(super) fn dispatch_tree_round(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    params: RoundParams,
-    inputs: Vec<SlotInput>,
-) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
-    let reduced = &st.reduced;
-    let map = &st.map;
-    let int_vars = &st.int_vars;
-    let lp_epoch = Arc::clone(&st.lp_epoch);
-    let root_basis = st.root_basis.clone();
-    let root_lb = &st.root_lb;
-    let root_ub = &st.root_ub;
-    let conflicts = &st.conflicts;
-    let (max_activity, activity) = conflicts.activity_snapshot();
-    let pseudocosts = Arc::new(st.pseudocosts.clone());
-    let inc_min_snap = st.inc.min_obj;
-    let capture_replay = st.replay.is_some();
-    let track_cut_activity = env
-        .config
-        .toggles
-        .is_enabled(crate::toggles::Component::TreeLpPurge)
-        && !lp_epoch.active_cuts.is_empty();
+fn compute_sep_capture(env: &TreeEnv<'_>, st: &TreeState<'_, '_>) -> SepCaptureMode {
     let policy = st.cut_cache.pool.policy();
-    let degenerate_slack_tol = policy.degenerate_slack_tol;
     let cur_work = crate::work::current();
     let pool_due = env
         .config
@@ -456,7 +448,7 @@ pub(super) fn dispatch_tree_round(
             .tree_cuts
             .fresh
             .has_round_budget(st.nodes_processed, cur_work);
-    let sep_capture = if fresh_due
+    if fresh_due
         && env
             .config
             .toggles
@@ -469,7 +461,38 @@ pub(super) fn dispatch_tree_round(
         SepCaptureMode::PrimalOnly
     } else {
         SepCaptureMode::Off
-    };
+    }
+}
+
+pub(super) fn dispatch_tree_round(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    params: RoundParams,
+    inputs: Vec<SlotInput>,
+) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
+    let lp_epoch = Arc::clone(&st.lp_epoch);
+    let root_basis = st.root_basis.clone();
+    let (max_activity, activity) = st.conflicts.activity_snapshot();
+    let pseudocosts = Arc::new(st.pseudocosts.clone());
+    let inc_min_snap = st.inc.min_obj;
+    let obj_prop = Arc::clone(&st.obj_prop.model);
+    let conflict_graph = st.obj_prop.conflict_graph.clone();
+    let obj_cutoff = st.current_obj_cutoff(env);
+    let root_cutoff_tightened = st.obj_prop.root_cutoff_tightened;
+    let capture_replay = st.replay.is_some();
+    let track_cut_activity = env
+        .config
+        .toggles
+        .is_enabled(crate::toggles::Component::TreeLpPurge)
+        && !lp_epoch.active_cuts.is_empty();
+    let degenerate_slack_tol = st.cut_cache.pool.policy().degenerate_slack_tol;
+    let sep_capture = compute_sep_capture(env, st);
+    let reduced = &st.reduced;
+    let map = &st.map;
+    let int_vars = &st.int_vars;
+    let root_lb = &st.root_lb;
+    let root_ub = &st.root_ub;
+    let conflicts = &st.conflicts;
     let pool = st.par_pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
@@ -501,6 +524,10 @@ pub(super) fn dispatch_tree_round(
         activity: Arc::new(activity),
         pseudocosts,
         inc_min_snap,
+        obj_prop,
+        conflict_graph,
+        obj_cutoff,
+        root_cutoff_tightened,
         budget: env.budget.with_work_limit(None),
         lp_cfg: params.lp_cfg,
         slot_iter_cap: params.slot_iter_cap,

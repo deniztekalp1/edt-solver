@@ -18,6 +18,7 @@ mod conflict_trail;
 mod conflict_uip;
 pub mod diving;
 mod fbbt;
+mod fbbt_obj;
 mod fbbt_watch;
 pub mod feas_jump;
 mod feas_pump;
@@ -30,6 +31,9 @@ mod local_mip_model;
 mod local_mip_moves;
 mod node;
 mod node_lp;
+mod obj_prop;
+mod obj_prop_clique;
+mod obj_prop_clique_loop;
 mod parallel;
 mod parallel_pool;
 pub mod polish;
@@ -65,8 +69,10 @@ use crate::replay_trace::{ReplayHeader, ReplayRecorder};
 use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{ConflictPool, ConflictWorkspace, WatchState};
 use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt_obj::TreeObjPropState;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
+use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
 use crate::search::replay::init_replay_state;
@@ -79,7 +85,8 @@ use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
 use crate::search::tree_state::check_stop_limits;
 use crate::search::types::{
-    BoundChange, IncumbentTracker, Pseudocosts, SearchNode, is_objective_integral, to_min_obj,
+    BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
+    is_objective_integral, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::trace_log::TraceLog;
@@ -107,6 +114,7 @@ struct TreeEnv<'a> {
     debug_sol: Option<&'a DebugSolution>,
     budget: Budget,
     obj_is_integral: bool,
+    obj_lattice: Option<ObjLattice>,
     effective_node_limit: Option<u64>,
     num_workers: usize,
 }
@@ -167,6 +175,7 @@ struct TreeState<'a, 'b> {
     cut_cache: RootCutCache,
     tree_cuts: TreeCutManageState,
     lp_bounds_scope: CutScope,
+    obj_prop: TreeObjPropState,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
@@ -190,6 +199,16 @@ impl<'a, 'b> TreeState<'a, 'b> {
         }
     }
 
+    fn init_root_conflicts(n: usize, init: &[(usize, bool, usize, bool)]) -> ConflictPool {
+        let mut conflicts = ConflictPool::new(n);
+        for &(c0, v0, c1, v1) in init {
+            if c0 < n && c1 < n && c0 != c1 {
+                conflicts.add_clause(vec![(c0 as u32, v0), (c1 as u32, v1)]);
+            }
+        }
+        conflicts
+    }
+
     fn from_root(
         mut ready: RootReady,
         num_workers: usize,
@@ -202,16 +221,8 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let root_ub = ready.lp.col_ub.clone();
         let (replay, replay_base_lb, replay_base_ub) =
             init_replay_state(replay_header, &ready, &root_lb, &root_ub);
-        let mut conflicts = ConflictPool::new(n);
-        for &(c0, v0, c1, v1) in &ready.init_conflicts {
-            if c0 < n && c1 < n && c0 != c1 {
-                conflicts.add_clause(vec![(c0 as u32, v0), (c1 as u32, v1)]);
-            }
-        }
+        let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
-        let carried_plunge = vec![None; num_slots];
-        let carry_steps = vec![0u32; num_slots];
-        let slot_watches = (0..num_slots).map(|_| WatchState::new(n)).collect();
         let root_basis = Arc::new(ready.root_sol.basis);
         let root_primal = ready.root_sol.primal;
         let root_obj = ready.root_sol.obj_value;
@@ -230,6 +241,11 @@ impl<'a, 'b> TreeState<'a, 'b> {
             ready.root_rc_fixed_any,
             ready.cut_cache.pool.model_generation(),
             ready.inc.min_obj,
+        );
+        let obj_prop = TreeObjPropState::new(
+            Arc::new(ObjPropModel::build(&ready.lp, &root_lb, &root_ub)),
+            ready.conflict_graph,
+            ready.root_rc_fixed_any,
         );
         let lp_epoch = build_initial_lp_epoch(
             ready.lp,
@@ -276,9 +292,9 @@ impl<'a, 'b> TreeState<'a, 'b> {
             metrics: ready.metrics,
             trace,
             par_pool: None,
-            carried_plunge,
-            carry_steps,
-            slot_watches,
+            carried_plunge: vec![None; num_slots],
+            carry_steps: vec![0u32; num_slots],
+            slot_watches: (0..num_slots).map(|_| WatchState::new(n)).collect(),
             active_plunge: None,
             plunge_steps: 0,
             incomplete: false,
@@ -295,6 +311,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             cut_cache: ready.cut_cache,
             tree_cuts,
             lp_bounds_scope,
+            obj_prop,
         };
         (state, root_primal, root_basis, root_obj)
     }
@@ -416,12 +433,14 @@ pub fn run_branch_and_bound_with_trace(
     replay_header: Option<ReplayHeader>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
+    let obj_lattice = detect_exact_obj_lattice(prob.orig);
     let root_env = RootEnv {
         orig_problem: prob.orig,
         config,
         debug_sol,
         budget,
         obj_is_integral,
+        obj_lattice,
     };
     let mut ready = match solve_root_with_restarts(&root_env, *prob, trace, cut_hook) {
         RootOutcome::Finished(mut out) => {
@@ -438,6 +457,7 @@ pub fn run_branch_and_bound_with_trace(
         debug_sol: ready_dbg.as_ref().or(debug_sol),
         budget,
         obj_is_integral,
+        obj_lattice,
         effective_node_limit: match (budget.node_limit(), config.max_nodes) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -460,6 +480,9 @@ pub fn run_branch_and_bound_with_trace(
     }
 
     loop {
+        if !st.maybe_propagate_root_objective(&env) {
+            break;
+        }
         match maybe_run_search_restart(&env, &mut st) {
             RestartExec::TreeFinished => break,
             RestartExec::Restarted => {
@@ -821,6 +844,7 @@ mod tests {
             debug_sol: None,
             budget: Budget::unbounded(),
             obj_is_integral: true,
+            obj_lattice: None,
         };
         let root_out = solve_root_with_restarts(&root_env, sp, trace, None);
         assert!(

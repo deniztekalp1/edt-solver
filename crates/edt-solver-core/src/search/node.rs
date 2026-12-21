@@ -11,11 +11,11 @@ use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, resolve_integral_leaf,
 };
-use crate::search::node_lp::{build_node_lp_config, serial_lp_stop_reason, solve_serial_node_lp};
-use crate::search::restart::{
-    apply_sb_common_deductions, pop_adaptive_serial_node, push_domain_fixed_child,
-    push_serial_branch_children, select_tree_branch_decision,
+use crate::search::node_lp::{
+    SerialPop, build_node_lp_config, pop_next_serial_node, push_serial_domain_fixed,
+    serial_lp_stop_reason, solve_serial_node_lp,
 };
+use crate::search::restart::{push_serial_branch_children, select_tree_branch_decision};
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
@@ -25,62 +25,9 @@ use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
     to_min_obj,
 };
-use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
+use crate::search::{LoopControl, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
-
-enum SerialPop {
-    Node(SearchNode),
-    Continue,
-    Break,
-}
-
-fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> SerialPop {
-    let Some(node) = pop_adaptive_serial_node(st) else {
-        return SerialPop::Break;
-    };
-
-    if let Some(best_min) = st.inc.min_obj
-        && gap_closed(best_min, node.dual_bound)
-    {
-        if st.plunge_steps == 0
-            && st
-                .open_nodes
-                .peek()
-                .is_none_or(|n2| gap_closed(best_min, n2.dual_bound))
-        {
-            st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
-            st.open_nodes.clear();
-            return SerialPop::Break;
-        }
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
-        st.plunge_steps = 0;
-        return SerialPop::Continue;
-    }
-
-    if check_stop_limits(env, st) {
-        st.push_open_node(node);
-        return SerialPop::Break;
-    }
-    st.nodes_processed += 1;
-    crate::work::add((st.lp().num_rows + st.lp().num_cols + 64) as u64);
-    let max_d = &mut st.metrics.telemetry.search.max_depth;
-    *max_d = (*max_d).max(node.depth as usize);
-    if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
-        st.last_log_nodes = st.nodes_processed;
-        eprintln!(
-            "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
-            st.nodes_processed,
-            st.open_nodes.len(),
-            st.lp()
-                .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
-            st.inc.orig_obj,
-            st.metrics.lp_iters,
-            env.budget.elapsed_secs()
-        );
-    }
-    SerialPop::Node(node)
-}
 
 fn handle_serial_fbbt_infeasible(
     env: &TreeEnv<'_>,
@@ -136,15 +83,21 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         (&st.node_lb, &st.node_ub),
     );
 
-    match st.propagate_serial_node_domains(env, dbg_in_node) {
-        DomainProp::Feasible => {}
+    let cutoff_tightened = match st.propagate_serial_node_domains(env, node.depth, dbg_in_node) {
+        DomainProp::Feasible { cutoff_tightened } => cutoff_tightened,
         DomainProp::FbbtInfeasible => {
             return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, true);
         }
         DomainProp::SymmetryPruned => {
             return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, false);
         }
-    }
+        DomainProp::CutoffPruned => {
+            paranoia_assert_node_not_pruned(dbg_in_node, "node_obj_cutoff_pruned");
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.plunge_steps = 0;
+            return LoopControl::Continue;
+        }
+    };
     paranoia_check_node_bounds(
         dbg_in_node,
         env.debug_sol,
@@ -172,7 +125,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let lp_sol = lp_out.sol;
     let was_optimal = lp_sol.status == LpStatus::Optimal;
     let epoch_before = st.lp_epoch.id;
-    let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, dbg_in_node);
+    let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, (dbg_in_node, cutoff_tightened));
     if was_optimal && st.lp_epoch.id == epoch_before && matches!(ctrl, LoopControl::Continue) {
         let _ = maybe_purge_tree_lp_cuts(env, st);
     }
@@ -184,9 +137,16 @@ fn dispatch_serial_lp_result(
     st: &mut TreeState<'_, '_>,
     node: SearchNode,
     lp_sol: LpSolution,
-    dbg_in_node: bool,
+    flags: (bool, bool),
 ) -> LoopControl {
+    let (dbg_in_node, cutoff_tightened) = flags;
     match lp_sol.status {
+        LpStatus::Infeasible if cutoff_tightened => {
+            paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible_after_obj_prop");
+            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.plunge_steps = 0;
+            LoopControl::Continue
+        }
         LpStatus::Infeasible => {
             handle_serial_lp_infeasible(env, st, &node, lp_sol.farkas_ray.as_deref(), dbg_in_node)
         }
@@ -221,7 +181,7 @@ fn dispatch_serial_lp_result(
             }
         }
         LpStatus::DualCutoff | LpStatus::Optimal => {
-            process_optimal_serial_node(env, st, &node, lp_sol, dbg_in_node)
+            process_optimal_serial_node(env, st, &node, lp_sol, flags)
         }
     }
 }
@@ -400,27 +360,13 @@ fn apply_serial_tree_cuts(
     }
 }
 
-fn process_optimal_serial_node(
+fn record_serial_node_lp_obs(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     node: &SearchNode,
-    mut lp_sol: LpSolution,
-    dbg_in_node: bool,
-) -> LoopControl {
-    let (mut node_lp_min_obj, mut node_safe_min_dual) = (
-        to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value),
-        node_safe_dual(
-            &lp_sol,
-            node.dual_bound,
-            env.orig_problem.obj_sense,
-            env.obj_is_integral,
-        ),
-    );
-    if dbg_in_node && let Some(dbg) = env.debug_sol {
-        paranoia_assert_node_not_pruned(lp_sol.status == LpStatus::DualCutoff, "node_dual_cutoff");
-        dbg.check_min_dual(env.orig_problem, node_safe_min_dual, "node_safe_min_dual");
-    }
-
+    lp_sol: &LpSolution,
+    node_lp_min_obj: f64,
+) {
     if let Some(bvar) = node.branched_var {
         let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
         st.pseudocosts
@@ -428,9 +374,8 @@ fn process_optimal_serial_node(
         st.pc_var
             .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
-
     if lp_sol.status == LpStatus::Optimal {
-        st.observe_shadow_node(node.depth, &lp_sol, node_lp_min_obj);
+        st.observe_shadow_node(node.depth, lp_sol, node_lp_min_obj);
         if env.config.toggles.is_enabled(Component::TreeLpPurge)
             && !st.lp_epoch.active_cuts.is_empty()
         {
@@ -444,6 +389,41 @@ fn process_optimal_serial_node(
             );
         }
     }
+}
+
+fn process_optimal_serial_node(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: &SearchNode,
+    mut lp_sol: LpSolution,
+    flags: (bool, bool),
+) -> LoopControl {
+    let (dbg_in_node, cutoff_tightened) = flags;
+    let clamp_dual = |st: &TreeState<'_, '_>, db: f64| -> f64 {
+        if cutoff_tightened || st.obj_prop.root_cutoff_tightened {
+            st.inc.min_obj.map_or(db, |bm| db.min(bm))
+        } else {
+            db
+        }
+    };
+    let (mut node_lp_min_obj, mut node_safe_min_dual) = (
+        to_min_obj(env.orig_problem.obj_sense, lp_sol.obj_value),
+        clamp_dual(
+            st,
+            node_safe_dual(
+                &lp_sol,
+                node.dual_bound,
+                env.orig_problem.obj_sense,
+                env.obj_is_integral,
+            ),
+        ),
+    );
+    if dbg_in_node && let Some(dbg) = env.debug_sol {
+        paranoia_assert_node_not_pruned(lp_sol.status == LpStatus::DualCutoff, "node_dual_cutoff");
+        dbg.check_min_dual(env.orig_problem, node_safe_min_dual, "node_safe_min_dual");
+    }
+
+    record_serial_node_lp_obs(env, st, node, &lp_sol, node_lp_min_obj);
     if lp_sol.status == LpStatus::DualCutoff
         || st
             .inc
@@ -478,6 +458,7 @@ fn process_optimal_serial_node(
     ) {
         return ctrl;
     }
+    node_safe_min_dual = clamp_dual(st, node_safe_min_dual);
 
     if env.config.enable_heuristics {
         let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol);
@@ -501,7 +482,12 @@ fn process_optimal_serial_node(
         (node_lp_min_obj, node_safe_min_dual),
         &lp_sol.primal,
         Arc::new(lp_sol.basis),
-        (&node.bound_changes, extra_delta, dbg_in_node),
+        (
+            &node.bound_changes,
+            extra_delta,
+            dbg_in_node,
+            cutoff_tightened,
+        ),
     )
 }
 
@@ -512,13 +498,20 @@ fn branch_serial_node(
     node_bounds: (f64, f64),
     primal: &[f64],
     child_basis: Arc<Basis>,
-    changes_and_dbg: (&BoundChain, Vec<BoundChange>, bool),
+    changes_and_dbg: (&BoundChain, Vec<BoundChange>, bool, bool),
 ) -> LoopControl {
     let (node_id, depth) = node_meta;
     let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
-    let (parent_chain, extra_delta, dbg_in_node) = changes_and_dbg;
-    let decision =
-        select_tree_branch_decision(env, st, depth, node_lp_min_obj, primal, &child_basis, false);
+    let (parent_chain, extra_delta, dbg_in_node, cutoff_tightened) = changes_and_dbg;
+    let decision = select_tree_branch_decision(
+        env,
+        st,
+        depth,
+        node_lp_min_obj,
+        primal,
+        &child_basis,
+        (false, cutoff_tightened),
+    );
     let bq_mark = ProfileMark::start();
     let ctrl = apply_serial_branch_decision(
         env,
@@ -545,9 +538,14 @@ fn apply_serial_branch_decision(
     (parent_chain, mut extra_delta, dbg_in_node): (&BoundChain, Vec<BoundChange>, bool),
 ) -> LoopControl {
     match decision {
-        BranchDecision::Infeasible => {
+        BranchDecision::Infeasible { from_cutoff } => {
             paranoia_assert_node_not_pruned(dbg_in_node, "sb_both_pruned");
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            let cnt = if from_cutoff {
+                &mut st.metrics.telemetry.search.nodes_pruned_bound
+            } else {
+                &mut st.metrics.telemetry.search.nodes_pruned_infeasible
+            };
+            *cnt += 1;
             st.plunge_steps = 0;
             LoopControl::Continue
         }
@@ -567,9 +565,8 @@ fn apply_serial_branch_decision(
             cert_dual,
             extra_deductions,
         } => {
-            if !apply_sb_common_deductions(
+            if !st.apply_sb_common_deductions(
                 env,
-                st,
                 Some(&mut extra_delta),
                 &extra_deductions,
                 false,
@@ -579,29 +576,19 @@ fn apply_serial_branch_decision(
                 st.plunge_steps = 0;
                 return LoopControl::Continue;
             }
-            let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
-            if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
-                paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
-                st.plunge_steps = 0;
-                return LoopControl::Continue;
-            }
-            extra_delta.push(BoundChange {
-                col: var as u32,
-                is_lower,
-                bound,
-                from_rc_fix: from_cutoff,
-            });
-            push_domain_fixed_child(
+            push_serial_domain_fixed(
                 st,
-                Some(node_id),
-                depth + 1,
-                (node_lp_min_obj, child_dual),
-                Some(child_basis),
-                parent_chain.extend_with(extra_delta),
-                true,
-            );
-            LoopControl::Continue
+                (node_id, depth),
+                (node_lp_min_obj, node_safe_min_dual, cert_dual),
+                child_basis,
+                (parent_chain, extra_delta, dbg_in_node),
+                BoundChange {
+                    col: var as u32,
+                    is_lower,
+                    bound,
+                    from_rc_fix: from_cutoff,
+                },
+            )
         }
         BranchDecision::Branch {
             var,
@@ -609,9 +596,8 @@ fn apply_serial_branch_decision(
             up_cert_dual,
             extra_deductions,
         } => {
-            if !apply_sb_common_deductions(
+            if !st.apply_sb_common_deductions(
                 env,
-                st,
                 Some(&mut extra_delta),
                 &extra_deductions,
                 false,

@@ -76,6 +76,7 @@ impl BoundDisjLit {
 pub(super) enum TrailReason {
     Decision,
     LocalCutoff,
+    ObjectiveCutoff,
     Row { row_idx: usize, from_rhs: bool },
     BinaryClause(usize),
     GenClause(usize),
@@ -100,6 +101,7 @@ pub(super) enum FbbtConflict {
     BinaryClause { cid: usize },
     GenClause { gid: usize },
     DirectBound,
+    ObjectiveCutoff,
 }
 
 /// Reusable node propagation trail with `O(1)` non-conflict recording and lazy level materialization.
@@ -172,9 +174,13 @@ impl FbbtTrail {
             let e = self.entries[idx];
             let c = e.col as usize;
             let (lvl, cut) = match e.reason {
-                TrailReason::Decision | TrailReason::LocalCutoff => {
+                TrailReason::Decision => {
                     cached_row = None;
                     (e.decision_level, e.from_cutoff)
+                }
+                TrailReason::LocalCutoff | TrailReason::ObjectiveCutoff => {
+                    cached_row = None;
+                    (e.decision_level, true)
                 }
                 TrailReason::Row { row_idx, from_rhs } => {
                     let summary = match cached_row {

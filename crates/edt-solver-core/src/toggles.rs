@@ -43,6 +43,7 @@ pub enum Component {
     Restarts,
     Lattice,
     Barrier,
+    ObjProp,
     // Primal heuristics
     Rounding,
     Diving,
@@ -90,6 +91,7 @@ impl Component {
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
             Self::Barrier => "barrier",
+            Self::ObjProp => "obj_prop",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
@@ -136,6 +138,7 @@ impl Component {
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
             "barrier" => Some(Self::Barrier),
+            "obj_prop" => Some(Self::ObjProp),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
@@ -181,6 +184,7 @@ impl Component {
         Self::Restarts,
         Self::Lattice,
         Self::Barrier,
+        Self::ObjProp,
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
@@ -293,7 +297,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 39);
+        assert_eq!(Component::ALL.len(), 40);
     }
 
     #[test]

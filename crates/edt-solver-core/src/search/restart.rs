@@ -12,9 +12,7 @@ use crate::search::bound_chain::BoundChain;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
-use crate::search::leaf::{
-    debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,
-};
+use crate::search::leaf::{debug_sol_in_node, paranoia_assert_node_not_pruned};
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
 };
@@ -312,6 +310,10 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
+    st.refresh_obj_prop_baseline();
+    if !st.run_restart_root_obj_prop(env) {
+        return RestartExec::TreeFinished;
+    }
 
     let valid_dual = match st.inc.min_obj {
         Some(bm) => cur_dual.min(bm),
@@ -363,63 +365,6 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     RestartExec::Restarted
 }
 
-/// Applies sound complementary-branch common deductions onto `lb`/`ub` and `extra_changes`,
-/// checking live `--features paranoia` invariants when `dbg_in_node` holds.
-///
-/// Returns `false` iff the combined common deductions prove the node domain empty.
-pub(super) fn apply_sb_common_deductions(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    extra_changes: Option<&mut Vec<BoundChange>>,
-    deductions: &[BoundChange],
-    is_root: bool,
-    dbg_in_node: bool,
-) -> bool {
-    if deductions.is_empty() {
-        return true;
-    }
-    let (lb, ub) = if is_root {
-        (&mut st.root_lb, &mut st.root_ub)
-    } else {
-        (&mut st.node_lb, &mut st.node_ub)
-    };
-    let mut changes = extra_changes;
-    for &bc in deductions {
-        let c = bc.col as usize;
-        let improved = if bc.is_lower && bc.bound > lb[c] + BOUND_TOL {
-            lb[c] = bc.bound;
-            true
-        } else if !bc.is_lower && bc.bound < ub[c] - BOUND_TOL {
-            ub[c] = bc.bound;
-            true
-        } else {
-            false
-        };
-        if lb[c] > ub[c] + BOUND_TOL {
-            paranoia_assert_node_not_pruned(dbg_in_node, "sb_common_deduction_infeasible");
-            return false;
-        }
-        if improved && let Some(ref mut list) = changes {
-            list.push(bc);
-        }
-    }
-    let bounds = if is_root {
-        (&st.root_lb[..], &st.root_ub[..])
-    } else {
-        (&st.node_lb[..], &st.node_ub[..])
-    };
-    paranoia_check_node_bounds(
-        dbg_in_node,
-        env.debug_sol,
-        env.orig_problem,
-        &st.map.reduced_to_orig,
-        st.inc.min_obj,
-        bounds,
-        "sb_common_deductions",
-    );
-    true
-}
-
 /// Shared tree-level strong-branching / pseudocost selector used by both root seeding and serial nodes.
 pub(super) fn select_tree_branch_decision(
     env: &TreeEnv<'_>,
@@ -428,8 +373,9 @@ pub(super) fn select_tree_branch_decision(
     parent_min_obj: f64,
     primal: &[f64],
     basis: &Basis,
-    is_root: bool,
+    flags: (bool, bool),
 ) -> BranchDecision {
+    let (is_root, parent_cutoff_tightened) = flags;
     let use_sb = if is_root {
         env.config.enable_strong_branching
     } else {
@@ -437,6 +383,7 @@ pub(super) fn select_tree_branch_decision(
             && depth <= 12
             && st.sb_lp_iters <= (st.metrics.lp_iters / 4) + 6_000
     };
+    let obj_cutoff = st.current_obj_cutoff(env);
     let (node_lb, node_ub) = if is_root {
         (&st.root_lb[..], &st.root_ub[..])
     } else {
@@ -462,6 +409,9 @@ pub(super) fn select_tree_branch_decision(
             },
             lp: &st.lp_epoch.lp,
             obj_is_integral: env.obj_is_integral,
+            obj_prop: &st.obj_prop.model,
+            obj_cutoff,
+            parent_cutoff_tightened: parent_cutoff_tightened || st.obj_prop.root_cutoff_tightened,
         },
         &mut SoundBranchMut {
             lp_solver: &mut st.lp_solver,
@@ -474,6 +424,52 @@ pub(super) fn select_tree_branch_decision(
             profiler: &mut st.metrics.profiler,
         },
     )
+}
+
+fn push_root_branch_pair(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    bvar: usize,
+    root_primal: &[f64],
+    root_basis: &Arc<Basis>,
+    objs: (f64, Option<f64>, Option<f64>),
+) {
+    let (root_min_obj, down_cert_dual, up_cert_dual) = objs;
+    let active_cuts = Arc::clone(&st.lp_epoch.active_cuts);
+    let meta = BranchParentMeta {
+        parent_id: NodeId(0),
+        bvar,
+        x_val: root_primal[bvar],
+        depth: 0,
+        dual_bound: st.root_min_dual,
+        parent_lp_obj: root_min_obj,
+        basis: root_basis,
+        active_cuts: &active_cuts,
+    };
+    let (mut left, mut right) = make_branch_children(
+        &meta,
+        &BoundChain::empty(),
+        Vec::new(),
+        &mut st.next_node_id,
+    );
+    left.dual_bound = left
+        .dual_bound
+        .max(down_cert_dual.unwrap_or(f64::NEG_INFINITY));
+    right.dual_bound = right
+        .dual_bound
+        .max(up_cert_dual.unwrap_or(f64::NEG_INFINITY));
+    left.bound_changes =
+        left.bound_changes
+            .extend_with(st.symmetry.orbital_fixings_for_zero_branch(
+                &st.reduced,
+                bvar,
+                &st.root_lb,
+                &st.root_ub,
+                (env.debug_sol, &st.map.reduced_to_orig),
+            ));
+    st.push_open_node(left);
+    st.push_open_node(right);
+    st.record_open_nodes();
 }
 
 /// Seeds initial B&B children from the solved root LP with sound common deductions and certified duals.
@@ -491,52 +487,33 @@ pub(super) fn seed_root_children(
         st.inc.min_obj,
         (&st.root_lb, &st.root_ub),
     );
-    match select_tree_branch_decision(env, st, 0, root_min_obj, root_primal, root_basis, true) {
+    match select_tree_branch_decision(
+        env,
+        st,
+        0,
+        root_min_obj,
+        root_primal,
+        root_basis,
+        (true, false),
+    ) {
         BranchDecision::Branch {
             var: bvar,
             down_cert_dual,
             up_cert_dual,
             extra_deductions,
         } => {
-            if !apply_sb_common_deductions(env, st, None, &extra_deductions, true, dbg_in_root) {
+            if !st.apply_sb_common_deductions(env, None, &extra_deductions, true, dbg_in_root) {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 return false;
             }
-            let active_cuts = Arc::clone(&st.lp_epoch.active_cuts);
-            let meta = BranchParentMeta {
-                parent_id: NodeId(0),
+            push_root_branch_pair(
+                env,
+                st,
                 bvar,
-                x_val: root_primal[bvar],
-                depth: 0,
-                dual_bound: st.root_min_dual,
-                parent_lp_obj: root_min_obj,
-                basis: root_basis,
-                active_cuts: &active_cuts,
-            };
-            let (mut left, mut right) = make_branch_children(
-                &meta,
-                &BoundChain::empty(),
-                Vec::new(),
-                &mut st.next_node_id,
+                root_primal,
+                root_basis,
+                (root_min_obj, down_cert_dual, up_cert_dual),
             );
-            left.dual_bound = left
-                .dual_bound
-                .max(down_cert_dual.unwrap_or(f64::NEG_INFINITY));
-            right.dual_bound = right
-                .dual_bound
-                .max(up_cert_dual.unwrap_or(f64::NEG_INFINITY));
-            left.bound_changes =
-                left.bound_changes
-                    .extend_with(st.symmetry.orbital_fixings_for_zero_branch(
-                        &st.reduced,
-                        bvar,
-                        &st.root_lb,
-                        &st.root_ub,
-                        (env.debug_sol, &st.map.reduced_to_orig),
-                    ));
-            st.push_open_node(left);
-            st.push_open_node(right);
-            st.record_open_nodes();
             true
         }
         BranchDecision::DomainFixed {
@@ -547,7 +524,7 @@ pub(super) fn seed_root_children(
             cert_dual,
             extra_deductions,
         } => {
-            if !apply_sb_common_deductions(env, st, None, &extra_deductions, true, dbg_in_root) {
+            if !st.apply_sb_common_deductions(env, None, &extra_deductions, true, dbg_in_root) {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 return false;
             }
@@ -573,9 +550,13 @@ pub(super) fn seed_root_children(
             );
             true
         }
-        BranchDecision::Infeasible => {
+        BranchDecision::Infeasible { from_cutoff } => {
             paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_both_pruned");
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            if from_cutoff {
+                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            } else {
+                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            }
             false
         }
         BranchDecision::AllIntegral => {
@@ -832,6 +813,7 @@ mod tests {
             debug_sol: Some(dbg),
             budget: Budget::deterministic(None, None),
             obj_is_integral: true,
+            obj_lattice: None,
         };
         let mut trace = crate::trace_log::TraceLog::default();
         let RootOutcome::Ready(ready) = solve_root_with_restarts(&root_env, sp, &mut trace, None)
@@ -844,6 +826,7 @@ mod tests {
             debug_sol: Some(dbg),
             budget: Budget::deterministic(None, None),
             obj_is_integral: true,
+            obj_lattice: None,
             effective_node_limit: None,
             num_workers: 1,
         };

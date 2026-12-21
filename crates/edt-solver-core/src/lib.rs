@@ -1,6 +1,8 @@
 //! Core data structures, strongly-typed indices, telemetry types, and the solver entrypoint.
 
 pub mod budget;
+pub(crate) mod conflict_graph;
+mod conflict_graph_ops;
 pub mod cuts;
 pub mod gpu;
 pub mod index;
