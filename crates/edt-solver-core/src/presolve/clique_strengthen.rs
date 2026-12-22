@@ -137,7 +137,11 @@ fn build_stage1(st: &PresolveState<'_>, budget: Budget) -> Option<Stage1Data> {
         }
         let has_rhs = st.row_rhs[i].is_finite();
         let has_lhs = st.row_lhs[i].is_finite();
-        let is_eq = st.is_eq_row(i, 1e-11);
+        let row_span = if has_rhs && has_lhs {
+            (st.row_rhs[i] - st.row_lhs[i]).abs()
+        } else {
+            f64::INFINITY
+        };
 
         if has_rhs {
             let had_budget = extract_work_rem > 0;
@@ -152,14 +156,13 @@ fn build_stage1(st: &PresolveState<'_>, budget: Budget) -> Option<Stage1Data> {
                 );
             }
             card_index.try_extract_side(st, &graph, &pos_terms, st.row_rhs[i], had_budget);
-            if is_eq {
-                if let Some(lits) = extract_uniform_clique(st, &pos_terms, st.row_rhs[i]) {
+            if let Some((lits, scale)) = extract_uniform_clique(st, &pos_terms, st.row_rhs[i]) {
+                let eq_tol = (1e-10 * scale).min(1e-9);
+                if has_lhs && row_span <= eq_tol {
                     sp_cliques.push(lits);
+                } else if !has_lhs {
+                    mod_cliques.push((i, lits));
                 }
-            } else if !has_lhs
-                && let Some(lits) = extract_uniform_clique(st, &pos_terms, st.row_rhs[i])
-            {
-                mod_cliques.push((i, lits));
             }
         }
         if has_lhs {
@@ -177,14 +180,13 @@ fn build_stage1(st: &PresolveState<'_>, budget: Budget) -> Option<Stage1Data> {
                 );
             }
             card_index.try_extract_side(st, &graph, &neg_terms, -st.row_lhs[i], had_budget);
-            if is_eq {
-                if let Some(lits) = extract_uniform_clique(st, &neg_terms, -st.row_lhs[i]) {
+            if let Some((lits, scale)) = extract_uniform_clique(st, &neg_terms, -st.row_lhs[i]) {
+                let eq_tol = (1e-10 * scale).min(1e-9);
+                if has_rhs && row_span <= eq_tol {
                     sp_cliques.push(lits);
+                } else if !has_rhs {
+                    mod_cliques.push((i, lits));
                 }
-            } else if !has_rhs
-                && let Some(lits) = extract_uniform_clique(st, &neg_terms, -st.row_lhs[i])
-            {
-                mod_cliques.push((i, lits));
             }
         }
     }
@@ -1074,5 +1076,73 @@ mod tests {
             "got {:?}",
             out_off.stats.primal_bound
         );
+    }
+
+    #[test]
+    fn uniform_clique_rejects_tiny_scale_large_excess_and_tiny_ranged_rows() {
+        use crate::presolve::clique_strengthen_card::extract_uniform_clique;
+
+        let tiny_prob = MipProblem::new(
+            "tiny_scale_non_clique".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin("x0", 1.0), bin("x1", 1.0), bin("x2", 1.0)],
+            vec![
+                le("tiny", vec![0, 1, 2], vec![7e-11, 7e-11, 7e-11], 1.5e-10),
+                ConstraintRow {
+                    name: "ranged_tiny".into(),
+                    sense: RowSense::Le,
+                    lhs: 0.0,
+                    rhs: 1e-11,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1e-11, 1e-11],
+                },
+                le("c0", vec![2, 0], vec![1.0, 1.0], 1.0),
+                le("c1", vec![2, 1], vec![1.0, 1.0], 1.0),
+            ],
+        );
+        let Ok(mut st_tiny) = PresolveState::init(&tiny_prob, None) else {
+            return;
+        };
+        let terms_tiny = vec![(0, 7e-11), (1, 7e-11), (2, 7e-11)];
+        assert!(extract_uniform_clique(&st_tiny, &terms_tiny, 1.5e-10).is_none());
+        let terms_ranged = vec![(0, 1e-11), (1, 1e-11)];
+        assert!(extract_uniform_clique(&st_tiny, &terms_ranged, 1e-11).is_none());
+        let _ = run_clique_strengthen_presolve(&mut st_tiny, Budget::unbounded());
+        assert!(!st_tiny.is_fixed(2));
+
+        let large_prob = MipProblem::new(
+            "large_scale_excess".into(),
+            "obj".into(),
+            ObjSense::Maximize,
+            0.0,
+            vec![
+                bin("x0", 1.0),
+                bin("x1", 10.0),
+                bin("x2", 5.0),
+                bin("x3", 1.0),
+            ],
+            vec![
+                le(
+                    "excess",
+                    vec![0, 1, 3],
+                    vec![1e8, 100_000_000.005, -1e8],
+                    0.0,
+                ),
+                le("c20", vec![2, 0], vec![1.0, 1.0], 1.0),
+                le("c21", vec![2, 1], vec![1.0, 1.0], 1.0),
+                le("c23", vec![2, 3], vec![1.0, -1.0], 0.0),
+            ],
+        );
+        let Ok(mut st_large) = PresolveState::init(&large_prob, None) else {
+            return;
+        };
+        let terms_large = vec![(0, 1e8), (1, 100_000_000.005), (3, -1e8)];
+        assert!(extract_uniform_clique(&st_large, &terms_large, 0.0).is_none());
+        let _ = run_clique_strengthen_presolve(&mut st_large, Budget::unbounded());
+        assert_eq!(st_large.row_cols[0], vec![0, 1, 3]);
+        assert!((st_large.row_vals[0][1] - 100_000_000.005).abs() < 1e-12);
+        assert!(st_large.row_rhs[0].abs() < 1e-12);
     }
 }

@@ -11,6 +11,7 @@ const MAX_EXTRACT_ROW_LEN: usize = 1_500;
 const MAX_CARD_ROW_LEN: usize = 256;
 const MAX_CARD_ROWS: usize = 100_000;
 const MIN_BIN_COEFF: f64 = 1e-12;
+const MIN_UNIFORM_CLIQUE_SCALE: f64 = 1e-6;
 const MAX_PROBES: usize = 4_096;
 const MAX_PROBE_WORK: usize = 2_000_000;
 const MAX_HOPS: u8 = 4;
@@ -132,13 +133,13 @@ pub(super) fn extract_uniform_clique(
     st: &PresolveState<'_>,
     terms: &[(usize, f64)],
     raw_rhs: f64,
-) -> Option<Vec<BinLit>> {
+) -> Option<(Vec<BinLit>, f64)> {
     if !raw_rhs.is_finite() || terms.len() < 2 {
         return None;
     }
     let mut rhs_lo = raw_rhs;
     let mut rhs_hi = raw_rhs;
-    let mut err_scale = add_directed(1.0, raw_rhs.abs(), true);
+    let mut err_scale = raw_rhs.abs();
     let mut weighted: Vec<(f64, BinLit)> = Vec::new();
 
     for &(col, a) in terms {
@@ -173,20 +174,20 @@ pub(super) fn extract_uniform_clique(
         return None;
     }
     let s = weighted[0].0;
-    if s <= MIN_BIN_COEFF || !s.is_finite() {
+    if s < MIN_UNIFORM_CLIQUE_SCALE || !s.is_finite() {
         return None;
     }
-    let tol = 1e-10 * (1.0 + s);
+    let tol = (1e-10 * s).min(1e-9);
     if (rhs_hi - s).abs() > tol
         || (rhs_lo - s).abs() > tol
-        || err_scale > 1e6 * (1.0 + s)
+        || err_scale > 1e6 * s
         || weighted.iter().any(|&(w, _)| (w - s).abs() > tol)
     {
         return None;
     }
     let mut lits: Vec<BinLit> = weighted.into_iter().map(|(_, l)| l).collect();
     lits.sort_unstable();
-    Some(lits)
+    Some((lits, s))
 }
 
 pub(super) fn has_duplicate_col(terms: &[(usize, f64)]) -> bool {
