@@ -18,6 +18,7 @@ pub enum Component {
     Sparsify,
     RowEnum,
     Cliques,
+    CliqueStrengthen,
     IntegerDiv,
     Implications,
     Gf2,
@@ -69,6 +70,7 @@ impl Component {
             Self::Sparsify => "sparsify",
             Self::RowEnum => "row_enum",
             Self::Cliques => "cliques",
+            Self::CliqueStrengthen => "clique_strengthen",
             Self::IntegerDiv => "integer_div",
             Self::Implications => "implications",
             Self::Gf2 => "gf2",
@@ -116,6 +118,7 @@ impl Component {
             "sparsify" => Some(Self::Sparsify),
             "row_enum" => Some(Self::RowEnum),
             "cliques" => Some(Self::Cliques),
+            "clique_strengthen" => Some(Self::CliqueStrengthen),
             "integer_div" => Some(Self::IntegerDiv),
             "implications" => Some(Self::Implications),
             "gf2" => Some(Self::Gf2),
@@ -162,6 +165,7 @@ impl Component {
         Self::Sparsify,
         Self::RowEnum,
         Self::Cliques,
+        Self::CliqueStrengthen,
         Self::IntegerDiv,
         Self::Implications,
         Self::Gf2,
@@ -297,7 +301,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 40);
+        assert_eq!(Component::ALL.len(), 41);
     }
 
     #[test]

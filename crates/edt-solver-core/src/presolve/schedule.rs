@@ -1,9 +1,13 @@
 //! Presolve round state, deferred `active_nnz` tracking, and lossless cooldown gates.
 
 use crate::budget::{Budget, Timer};
+use crate::presolve::clique_strengthen::run_clique_strengthen_presolve;
+use crate::presolve::cliques::run_clique_presolve;
+use crate::presolve::implications::run_implication_presolve;
 use crate::presolve::integer_div::run_integer_div_presolve;
 use crate::presolve::probing::run_binary_probing;
 use crate::presolve::state::{PassResult, PresolveState};
+use crate::toggles::{Component, SolverToggles};
 
 pub(super) type StateSig = (usize, usize, usize, usize);
 
@@ -113,6 +117,8 @@ pub(super) struct RoundTrack {
     pub(super) last_dom_sig: Option<(usize, usize, usize)>,
     pub(super) last_impl_sig: Option<(usize, usize, usize, usize)>,
     pub(super) last_clique_sig: Option<(usize, usize, usize, usize)>,
+    pub(super) clique_strengthen_runs: u8,
+    pub(super) last_clique_strengthen_sig: Option<(usize, usize, usize, usize)>,
     pub(super) gate_fbbt: PassGate,
     pub(super) gate_dual_lock: PassGate,
     pub(super) gate_par_rows: PassGate,
@@ -148,6 +154,8 @@ impl RoundTrack {
             last_dom_sig: None,
             last_impl_sig: None,
             last_clique_sig: None,
+            clique_strengthen_runs: 0,
+            last_clique_strengthen_sig: None,
             gate_fbbt: PassGate::default(),
             gate_dual_lock: PassGate::default(),
             gate_par_rows: PassGate::default(),
@@ -185,6 +193,10 @@ impl RoundTrack {
             || self.last_dom_sig.is_some_and(|s| s != dom_sig(st))
             || self.last_impl_sig.is_some_and(|s| s != clique_sig(st))
             || self.last_clique_sig.is_some_and(|s| s != clique_sig(st))
+            || (self.clique_strengthen_runs < 3
+                && self
+                    .last_clique_strengthen_sig
+                    .is_some_and(|s| s != clique_sig(st)))
     }
 
     pub(super) fn should_rerun_clique_sig(
@@ -321,6 +333,7 @@ where
                 | "implications"
                 | "row_enum"
                 | "cliques"
+                | "clique_strengthen"
                 | "probing"
         );
         if defer {
@@ -468,4 +481,52 @@ pub(super) fn run_probing_deep_pass(
         track.probing_empty_rounds = 0;
     }
     r
+}
+
+pub(super) fn run_impl_and_clique_passes(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    toggles: &SolverToggles,
+    track: &mut RoundTrack,
+    force_flush: bool,
+) -> PassResult {
+    if toggles.is_enabled(Component::Implications)
+        && track.should_rerun_clique_sig(track.last_impl_sig, st, force_flush)
+        && !budget.is_time_exceeded()
+    {
+        let r = timed_pass(st, "implications", &mut track.nnz, |s| {
+            run_implication_presolve(s, budget)
+        });
+        track.last_impl_sig = Some(clique_sig(st));
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
+    if toggles.is_enabled(Component::Cliques)
+        && track.should_rerun_clique_sig(track.last_clique_sig, st, force_flush)
+        && !budget.is_time_exceeded()
+    {
+        let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
+            run_clique_presolve(s, budget)
+        });
+        track.last_clique_sig = Some(clique_sig(st));
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
+    if toggles.is_enabled(Component::CliqueStrengthen)
+        && track.clique_strengthen_runs < 3
+        && track.should_rerun_clique_sig(track.last_clique_strengthen_sig, st, force_flush)
+        && !budget.is_time_exceeded()
+    {
+        track.clique_strengthen_runs += 1;
+        let r = timed_pass(st, "clique_strengthen", &mut track.nnz, |s| {
+            run_clique_strengthen_presolve(s, budget)
+        });
+        track.last_clique_strengthen_sig = Some(clique_sig(st));
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
+    PassResult::Unchanged
 }
