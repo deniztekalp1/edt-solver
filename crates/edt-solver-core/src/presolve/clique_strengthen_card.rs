@@ -1,12 +1,7 @@
-//! Certified cardinality/packing row indexing and budgeted conditional propagation
-//! for implication-driven clique strengthening (`ConflictScope::Global` only).
-
 use std::collections::VecDeque;
 
 use crate::budget::Budget;
-use crate::conflict_graph::{
-    BinLit, BinaryConflictGraph, ImplicationWork, ImpliedFalseResult, MAX_PAIRWISE_CLIQUE_LEN,
-};
+use crate::conflict_graph::{BinLit, BinaryConflictGraph, ImplicationWork, ImpliedFalseResult};
 use crate::index::ColIdx;
 use crate::lp::safe_dual::{add_directed, term_bound_down};
 use crate::presolve::cliques::is_unfixed_bin01;
@@ -25,13 +20,11 @@ const MAX_NEW_CONFLICTS: usize = 64_000;
 const MAX_MULTIHOP_PER_PROBE: usize = 64;
 const MAX_EXPAND_DEG: usize = 512;
 
-/// Outward-rounded packing/cardinality row `sum w_k l_k <= rhs_thresh` with `w_k > 0`.
 pub(super) struct CardRow {
     pub(super) lits: Vec<(BinLit, f64)>,
     pub(super) rhs_thresh: f64,
 }
 
-/// Inverted index from binary literals to certified cardinality/packing rows.
 pub(super) struct CardIndex {
     pub(super) rows: Vec<CardRow>,
     pub(super) lit_to_rows: Vec<Vec<u32>>,
@@ -116,15 +109,13 @@ impl CardIndex {
         }
         lits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        // Skip pure at-most-one rows already represented in `graph` unless `graph` is saturated.
         let len = lits.len();
         let is_pure_clique = add_directed(lits[len - 2].1, lits[len - 1].1, false) > rhs_thresh;
-        if is_pure_clique
-            && graph_has_budget
-            && (len > MAX_PAIRWISE_CLIQUE_LEN
-                || lits.iter().all(|&(l, _)| graph.adj[l.index()].len() < 500))
-        {
-            return;
+        if is_pure_clique && graph_has_budget {
+            let clique_lits: Vec<BinLit> = lits.iter().map(|&(l, _)| l).collect();
+            if graph.has_clique_capacity(&clique_lits) {
+                return;
+            }
         }
 
         let Ok(rid) = u32::try_from(self.rows.len()) else {
@@ -137,8 +128,6 @@ impl CardIndex {
     }
 }
 
-/// Certifies whether `sum a_j x_j <= raw_rhs` reduces (after exact interval folding of fixed
-/// variables) to a pure-binary uniform at-most-one clique `sum_{l in C} s * l <= s` with `|C| >= 2`.
 pub(super) fn extract_uniform_clique(
     st: &PresolveState<'_>,
     terms: &[(usize, f64)],
@@ -209,13 +198,11 @@ pub(super) fn has_duplicate_col(terms: &[(usize, f64)]) -> bool {
     cols.windows(2).any(|w| w[0] == w[1])
 }
 
-/// Result of Stage 2 conditional cardinality propagation.
 pub(super) struct CardPropOutput {
     pub(super) failed_lits: Vec<BinLit>,
     pub(super) new_conflicts: Vec<(BinLit, BinLit)>,
 }
 
-/// Reusable scratch buffers for conditional cardinality probing.
 struct ProbeState {
     false_stamp: Vec<u32>,
     cur_stamp: u32,
@@ -308,7 +295,6 @@ pub(super) fn check_conflict_paranoia(st: &PresolveState<'_>, u: BinLit, v: BinL
     }
 }
 
-/// Stage 2: budgeted conditional cardinality propagation over `graph` + `card_index`.
 #[must_use]
 pub(super) fn propagate_conditional_cardinality(
     st: &PresolveState<'_>,
@@ -349,7 +335,9 @@ pub(super) fn propagate_conditional_cardinality(
         {
             break;
         }
-        if probe_single_literal(st, graph, card_index, p, &mut ps) {
+        if probe_single_literal(st, graph, card_index, p, &mut ps)
+            == ImpliedFalseResult::Contradiction
+        {
             failed_lits.push(p);
         } else {
             let rem = MAX_NEW_CONFLICTS.saturating_sub(new_conflicts.len());
@@ -366,18 +354,17 @@ pub(super) fn propagate_conditional_cardinality(
     }
 }
 
-/// Probes `p = 1`. Returns `true` if `p = 1` leads to a global contradiction (`p = 0`).
 fn probe_single_literal(
     st: &PresolveState<'_>,
     graph: &BinaryConflictGraph,
     card_index: &CardIndex,
     p: BinLit,
     ps: &mut ProbeState,
-) -> bool {
+) -> ImpliedFalseResult {
     let res = graph.collect_implied_false(p, MAX_HOPS, HOP_WORK_LIMIT, &mut ps.impl_ws);
     ps.work += ps.impl_ws.implied_false().len().max(1);
     if res == ImpliedFalseResult::Contradiction {
-        return true;
+        return ImpliedFalseResult::Contradiction;
     }
 
     ps.next_probe_stamp();
@@ -385,7 +372,7 @@ fn probe_single_literal(
     for i in 0..ps.impl_ws.implied_false().len() {
         let f = ps.impl_ws.implied_false()[i];
         if ps.is_true(st, f) {
-            return true;
+            return ImpliedFalseResult::Contradiction;
         }
         if !ps.is_false(st, f) {
             ps.mark_false(f);
@@ -403,7 +390,7 @@ fn probe_single_literal(
     }
 
     if card_index.rows.is_empty() {
-        return false;
+        return ImpliedFalseResult::Consistent;
     }
 
     for _wave in 0..MAX_CARD_WAVES {
@@ -423,25 +410,24 @@ fn probe_single_literal(
         }
         ps.newly_true.clear();
 
-        if propagate_touched_rows(st, graph, card_index, p, ps) {
-            return true;
+        if propagate_touched_rows(st, graph, card_index, p, ps) == ImpliedFalseResult::Contradiction
+        {
+            return ImpliedFalseResult::Contradiction;
         }
     }
-    false
+    ImpliedFalseResult::Consistent
 }
 
-/// Evaluates all touched cardinality rows for the current wave and expands newly deduced
-/// literals through `graph`. Returns `true` on contradiction (`p = 0`).
 fn propagate_touched_rows(
     st: &PresolveState<'_>,
     graph: &BinaryConflictGraph,
     card_index: &CardIndex,
     p: BinLit,
     ps: &mut ProbeState,
-) -> bool {
+) -> ImpliedFalseResult {
     for idx in 0..ps.touched_rows.len() {
         if ps.work >= MAX_PROBE_WORK {
-            return false;
+            return ImpliedFalseResult::Consistent;
         }
         let rid = ps.touched_rows[idx] as usize;
         let row = &card_index.rows[rid];
@@ -454,7 +440,7 @@ fn propagate_touched_rows(
             }
         }
         if w_true_lo > row.rhs_thresh {
-            return true;
+            return ImpliedFalseResult::Contradiction;
         }
 
         for &(l_j, w_j) in &row.lits {
@@ -476,24 +462,23 @@ fn propagate_touched_rows(
             ps.expand_queue.push_back((t_new, 0));
         }
 
-        if expand_newly_true(st, graph, p, ps) {
-            return true;
+        if expand_newly_true(st, graph, p, ps) == ImpliedFalseResult::Contradiction {
+            return ImpliedFalseResult::Contradiction;
         }
     }
-    false
+    ImpliedFalseResult::Consistent
 }
 
-/// Expands literals newly forced TRUE by cardinality propagation through `graph` conflicts.
 fn expand_newly_true(
     st: &PresolveState<'_>,
     graph: &BinaryConflictGraph,
     p: BinLit,
     ps: &mut ProbeState,
-) -> bool {
+) -> ImpliedFalseResult {
     while let Some((t, depth)) = ps.expand_queue.pop_front() {
         if ps.work >= MAX_PROBE_WORK {
             ps.expand_queue.clear();
-            return false;
+            return ImpliedFalseResult::Consistent;
         }
         if graph.degree_hint(t) > MAX_EXPAND_DEG {
             continue;
@@ -525,8 +510,8 @@ fn expand_newly_true(
         });
         if contradiction {
             ps.expand_queue.clear();
-            return true;
+            return ImpliedFalseResult::Contradiction;
         }
     }
-    false
+    ImpliedFalseResult::Consistent
 }

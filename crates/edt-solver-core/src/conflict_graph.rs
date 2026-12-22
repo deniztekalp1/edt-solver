@@ -187,6 +187,19 @@ impl BinaryConflictGraph {
 
     #[inline]
     #[must_use]
+    pub(crate) fn has_clique_capacity(&self, lits: &[BinLit]) -> bool {
+        if lits.len() <= MAX_PAIRWISE_CLIQUE_LEN {
+            self.edge_count < MAX_ADJ_EDGES
+                && lits
+                    .iter()
+                    .all(|&l| l.index() < self.num_lits && self.adj[l.index()].len() < MAX_LIT_DEG)
+        } else {
+            self.clique_entries < MAX_CLIQUE_ENTRIES
+        }
+    }
+
+    #[inline]
+    #[must_use]
     pub(crate) fn forced_zero(&self) -> &[BinLit] {
         &self.forced_zero
     }

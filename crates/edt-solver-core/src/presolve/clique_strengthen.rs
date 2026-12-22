@@ -1,13 +1,3 @@
-//! Implication-driven clique strengthening and set-partitioning fixing in presolve
-//! (`ConflictScope::Global` only).
-//!
-//! Uses `crate::conflict_graph::BinaryConflictGraph` and budgeted conditional cardinality
-//! propagation (`clique_strengthen_card`) to:
-//! 1. Fix variables forced to 0 by global conflict closure, failed literals, or `== 1`
-//!    set-partitioning rows whose members all conflict with an external literal.
-//! 2. Extend modifiable `<= 1` clique rows with globally conflicting literals (`sum l_k <= 1`).
-//! 3. Export newly deduced global binary conflicts into `PresolveState::clique_conflicts`.
-
 use crate::budget::Budget;
 use crate::conflict_graph::{BinLit, BinaryConflictGraph, ConflictScope};
 use crate::index::ColIdx;
@@ -32,7 +22,6 @@ struct Stage1Data {
     mod_cliques: Vec<(usize, Vec<BinLit>)>,
 }
 
-/// Runs global implication-driven clique strengthening and set-partitioning fixing.
 pub(super) fn run_clique_strengthen_presolve(
     st: &mut PresolveState<'_>,
     budget: Budget,
@@ -794,8 +783,6 @@ mod tests {
 
     #[test]
     fn synthetic_triangle_clique_strengthens_lp_bound() {
-        // max 10 x0 + 8 x1 + 5 x2 s.t. x0+x1<=1, x0+x2<=1, x1+x2<=1
-        // Original LP optimum: x=(0.5, 0.5, 0.5) => 11.5; strengthened clique x0+x1+x2<=1 => 10.0.
         let prob = MipProblem::new(
             "triangle_clq".into(),
             "obj".into(),
@@ -830,10 +817,6 @@ mod tests {
 
     #[test]
     fn multihop_implication_and_conditional_cardinality_strengthen_lp() {
-        // Part A: 3-hop implication chain (beyond 1-step closure):
-        //   x2 -> a -> b -> !x0, and x2 -> c -> d -> !x1, plus x0 + x1 <= 1.
-        //   With objective max 10 x0 + 10 x1 + 10 x2, original LP allows x0=0.5, x1=0.5, x2=0.5 (15.0)
-        //   when a=b=c=d=0.5, while strengthened x0 + x1 + x2 <= 1 tightens LP bound to 10.0!
         let prob_mh = MipProblem::new(
             "multihop_clq".into(),
             "obj".into(),
@@ -850,12 +833,12 @@ mod tests {
             ],
             vec![
                 le("clq", vec![0, 1], vec![1.0, 1.0], 1.0),
-                le("m0", vec![2, 3], vec![1.0, -1.0], 0.0), // x2 <= a
-                le("m1", vec![3, 4], vec![1.0, -1.0], 0.0), // a <= b
-                le("m2", vec![4, 0], vec![1.0, 1.0], 1.0),  // b + x0 <= 1
-                le("m3", vec![2, 5], vec![1.0, -1.0], 0.0), // x2 <= c
-                le("m4", vec![5, 6], vec![1.0, -1.0], 0.0), // c <= d
-                le("m5", vec![6, 1], vec![1.0, 1.0], 1.0),  // d + x1 <= 1
+                le("m0", vec![2, 3], vec![1.0, -1.0], 0.0),
+                le("m1", vec![3, 4], vec![1.0, -1.0], 0.0),
+                le("m2", vec![4, 0], vec![1.0, 1.0], 1.0),
+                le("m3", vec![2, 5], vec![1.0, -1.0], 0.0),
+                le("m4", vec![5, 6], vec![1.0, -1.0], 0.0),
+                le("m5", vec![6, 1], vec![1.0, 1.0], 1.0),
             ],
         );
         let lp_mh_before = lp_opt_val(&prob_mh);
@@ -874,11 +857,6 @@ mod tests {
             "expected multi-hop strengthened LP bound 10.0, got {lp_mh_after}"
         );
 
-        // Part B: Conditional cardinality propagation:
-        //   x2 -> y0, x2 -> y1, y0 + y1 + x0 <= 2, y0 + y1 + x1 <= 2, x0 + x1 <= 1.
-        //   Notice no direct pairwise conflict exists between x2 and x0/x1 in any single row!
-        //   Only conditional cardinality propagation deduces x2=1 => y0=y1=1 => x0=0, x1=0,
-        //   extending x0 + x1 <= 1 to x0 + x1 + x2 <= 1 (LP bound 15.0 -> 10.0).
         let prob_card = MipProblem::new(
             "cond_card_clq".into(),
             "obj".into(),
@@ -918,9 +896,6 @@ mod tests {
 
     #[test]
     fn catastrophic_cancellation_row_produces_no_false_conflicts_or_extensions() {
-        // 1e9 x0 - 1e9 x1 + 5e-4 x2 <= 0:
-        // Outward-rounded err_scale is ~2e9, so tol is ~200 and the tiny 5e-4 term must NOT
-        // generate a conflict (x0, x2) or extend `x0 + x3 <= 1` with `x2`.
         for rhs in [0.0_f64, 1e-3] {
             let prob = MipProblem::new(
                 "cancel_guard".into(),
@@ -962,7 +937,6 @@ mod tests {
 
     #[test]
     fn set_partitioning_eq1_zero_fixing_and_complementary_infeasibility() {
-        // 1. x0 + x1 == 1, x2 + x0 <= 1, x2 + x1 <= 1 => x2 must be fixed to 0.
         let prob_sp = MipProblem::new(
             "sp_fix".into(),
             "obj".into(),
@@ -985,7 +959,6 @@ mod tests {
         );
         assert!(st.is_fixed(2) && st.fixed_val(2).abs() < 1e-9);
 
-        // 2. Complementary conflict on `== 1`: x0+x1==1, x2 conflicts with {x0,x1} AND !x2 conflicts with {x0,x1} => INFEASIBLE.
         let prob_inf = MipProblem::new(
             "sp_comp_inf".into(),
             "obj".into(),
@@ -996,8 +969,8 @@ mod tests {
                 eq("sp", vec![0, 1], vec![1.0, 1.0], 1.0),
                 le("c0", vec![2, 0], vec![1.0, 1.0], 1.0),
                 le("c1", vec![2, 1], vec![1.0, 1.0], 1.0),
-                le("c2", vec![2, 0], vec![-1.0, 1.0], 0.0), // (1-x2) + x0 <= 1
-                le("c3", vec![2, 1], vec![-1.0, 1.0], 0.0), // (1-x2) + x1 <= 1
+                le("c2", vec![2, 0], vec![-1.0, 1.0], 0.0),
+                le("c3", vec![2, 1], vec![-1.0, 1.0], 0.0),
             ],
         );
         let Ok(mut st_inf) = PresolveState::init(&prob_inf, None) else {
@@ -1008,7 +981,6 @@ mod tests {
             PassResult::Infeasible
         );
 
-        // 3. Complementary conflict on `<= 1`: x0+x1<=1, both x2 and !x2 conflict with {x0,x1} => x0=x1=0.
         let prob_le = MipProblem::new(
             "le_comp_fix".into(),
             "obj".into(),
@@ -1037,8 +1009,6 @@ mod tests {
 
     #[test]
     fn paranoia_debug_solution_and_disable_toggle_ablation() {
-        // Problem where conditional cardinality propagation strengthens x0 + x1 <= 1 to x0 + x1 + x2 <= 1,
-        // keeping all variables unfixed so presolve runs deep passes including `clique_strengthen`.
         let prob = MipProblem::new(
             "toggle_ablation".into(),
             "obj".into(),
@@ -1060,7 +1030,6 @@ mod tests {
                 le("cap", vec![3, 4, 0, 1], vec![1.0, 1.0, 1.0, 1.0], 2.0),
             ],
         );
-        // Optimum: x0=1, x1=0, x2=0, y0=1, y1=0 => obj = 11.0 (or x0=1,y0=1 => 11.0).
         let dbg = DebugSolution::new(vec![1.0, 0.0, 0.0, 1.0, 0.0], 1e-6);
 
         let pre_on = presolve_mip_with_options(
