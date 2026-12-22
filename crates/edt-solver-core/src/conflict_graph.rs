@@ -390,7 +390,6 @@ impl BinaryConflictGraph {
         self.adj[u.index()].len().saturating_add(clq_deg)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn for_each_conflict(&self, u: BinLit, mut f: impl FnMut(BinLit)) {
         if u.index() >= self.num_lits {
             return;

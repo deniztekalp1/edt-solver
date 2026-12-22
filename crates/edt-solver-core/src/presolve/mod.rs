@@ -9,6 +9,8 @@
 //! 6. Unbounded GF(2) parity presolve and budgeted deterministic binary probing.
 
 mod aggregator;
+mod clique_strengthen;
+mod clique_strengthen_card;
 mod clique_vub;
 mod cliques;
 mod coeff_tighten;
@@ -40,19 +42,17 @@ use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
     aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols},
-    cliques::run_clique_presolve,
     dom_cols::run_dominated_rows_and_cols,
     dual_agg::apply_vub_dual_aggregation,
     fbbt::{merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed},
     gf2::run_gf2_parity_presolve,
-    implications::run_implication_presolve,
     locks::{apply_dual_locking, tighten_single_lock_rows_to_eq},
     parallel_cols::eliminate_parallel_cols,
     row_enum::run_small_row_enumeration,
     schedule::{
-        RoundTrack, clique_sig, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
-        run_integer_div_deep_pass, run_probing_deep_pass, run_timed_pass, should_rerun_heavy3,
-        state_sig, timed_bool, timed_pass,
+        RoundTrack, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
+        run_impl_and_clique_passes, run_integer_div_deep_pass, run_probing_deep_pass,
+        run_timed_pass, should_rerun_heavy3, state_sig, timed_bool, timed_pass,
     },
     singleton_ineq::{eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols},
     sparsify::{run_implied_int_and_gcd, run_sparsify},
@@ -502,40 +502,6 @@ fn run_presolve_deep_passes(
     run_late_deep_passes(st, budget, toggles, track)
 }
 
-fn run_impl_and_clique_passes(
-    st: &mut PresolveState<'_>,
-    budget: Budget,
-    toggles: &SolverToggles,
-    track: &mut RoundTrack,
-    force_flush: bool,
-) -> PassResult {
-    if toggles.is_enabled(Component::Implications)
-        && track.should_rerun_clique_sig(track.last_impl_sig, st, force_flush)
-        && !budget.is_time_exceeded()
-    {
-        let r = timed_pass(st, "implications", &mut track.nnz, |s| {
-            run_implication_presolve(s, budget)
-        });
-        track.last_impl_sig = Some(clique_sig(st));
-        if r != PassResult::Unchanged {
-            return r;
-        }
-    }
-    if toggles.is_enabled(Component::Cliques)
-        && track.should_rerun_clique_sig(track.last_clique_sig, st, force_flush)
-        && !budget.is_time_exceeded()
-    {
-        let r = timed_pass(st, "cliques", &mut track.nnz, |s| {
-            run_clique_presolve(s, budget)
-        });
-        track.last_clique_sig = Some(clique_sig(st));
-        if r != PassResult::Unchanged {
-            return r;
-        }
-    }
-    PassResult::Unchanged
-}
-
 fn run_late_deep_passes(
     st: &mut PresolveState<'_>,
     budget: Budget,
@@ -813,6 +779,7 @@ mod tests {
 
         let mut no_cliques = SolverToggles::default();
         no_cliques.disable(Component::Cliques);
+        no_cliques.disable(Component::CliqueStrengthen);
         no_cliques.disable(Component::Implications);
         let out_probe =
             presolve_mip_with_options(&prob, Some(&dbg), Budget::unbounded(), &no_cliques);

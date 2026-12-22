@@ -337,7 +337,6 @@ impl BinaryConflictGraph {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn intersect_conflicts(
         &self,
         lits: &[BinLit],
