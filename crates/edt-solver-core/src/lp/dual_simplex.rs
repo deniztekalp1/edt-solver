@@ -81,7 +81,7 @@ pub struct DualSimplexSolver {
     pub(super) row_alpha_stamp: u32,
     candidates: Vec<RatioCandidate>,
     tentative_flips: Vec<(usize, f64)>,
-    flips_buf: Vec<usize>,
+    pub(super) flips_buf: Vec<usize>,
 
     // Sparse dirty-maintained list of primal-infeasible basic rows for O(|infeas|) dual pricing.
     pub(super) infeas_rows: Vec<usize>,
@@ -737,12 +737,6 @@ impl DualSimplexSolver {
                 return PhaseResult::TimeLimit;
             }
 
-            // Reduced costs were recomputed: restore the sign invariant for the working costs.
-            if signs_checked_at != Some(self.solve_telemetry.refactorizations) {
-                signs_checked_at = Some(self.solve_telemetry.refactorizations);
-                self.shift_all_signs(saved_cost);
-            }
-
             // Early dual cutoff pruning (only when unperturbed and certified by safe dual bound).
             if !perturbed
                 && let Some(cut) = dual_cutoff
@@ -772,6 +766,12 @@ impl DualSimplexSolver {
                         return PhaseResult::DualCutoff;
                     }
                 }
+            }
+
+            // Reduced costs were recomputed: restore the sign invariant for the working costs.
+            if signs_checked_at != Some(self.solve_telemetry.refactorizations) {
+                signs_checked_at = Some(self.solve_telemetry.refactorizations);
+                self.shift_all_signs(saved_cost);
             }
 
             // 1. Dual pricing: pick leaving basic row `p` with largest scaled violation^2 / dse[p].
@@ -1030,18 +1030,14 @@ impl DualSimplexSolver {
                 raw_lambda.max(0.0)
             };
             if lambda != 0.0 {
-                for &j in &self.row_alpha_idx {
-                    self.reduced_costs[j] -= lambda * self.row_alpha_vals[j];
-                }
+                self.step_reduced_costs(lambda);
                 for (&r, &v) in self.rho.indices.iter().zip(self.rho.values.iter()) {
                     self.dual_y[r] += lambda * v;
                 }
             }
             self.reduced_costs[q] = 0.0;
             self.reduced_costs[v_p] = -lambda;
-            if lambda != 0.0 {
-                self.shift_pivot_row_signs(saved_cost);
-            }
+            self.shift_after_step(saved_cost);
 
             // Commit basis status change and row-indexed basic bound cache.
             self.basic_vars[p] = q;

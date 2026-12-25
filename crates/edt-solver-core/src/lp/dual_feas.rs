@@ -181,10 +181,26 @@ impl DualSimplexSolver {
         }
     }
 
-    /// Re-establishes the invariant on the pivot row after a dual step.
-    pub(super) fn shift_pivot_row_signs(&mut self, saved_cost: &mut Option<Vec<f64>>) {
-        for i in 0..self.row_alpha_idx.len() {
-            self.shift_wrong_sign(self.row_alpha_idx[i], saved_cost);
+    /// Updates the reduced costs of the pivot row for a dual step of length `lambda`.
+    ///
+    /// The invariant held before the step, so it can only break where a reduced cost changes sign
+    /// or where a bound was just flipped. `flips_buf` already lists the flipped variables; the
+    /// sign changes are appended to it, which spares [`Self::shift_after_step`] a second pass.
+    pub(super) fn step_reduced_costs(&mut self, lambda: f64) {
+        for &j in &self.row_alpha_idx {
+            let before = self.reduced_costs[j];
+            let after = before - lambda * self.row_alpha_vals[j];
+            self.reduced_costs[j] = after;
+            if before * after <= 0.0 && after != 0.0 {
+                self.flips_buf.push(j);
+            }
+        }
+    }
+
+    /// Re-establishes the invariant for the variables collected by the last step.
+    pub(super) fn shift_after_step(&mut self, saved_cost: &mut Option<Vec<f64>>) {
+        for i in 0..self.flips_buf.len() {
+            self.shift_wrong_sign(self.flips_buf[i], saved_cost);
         }
     }
 
