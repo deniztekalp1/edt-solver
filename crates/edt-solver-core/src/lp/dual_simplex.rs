@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
+use crate::lp::dual_feas::{Progress, ProgressGuard};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
@@ -633,7 +634,8 @@ impl DualSimplexSolver {
         self.recompute_primal();
 
         let res = self.run_dual_phase_ii(true, None, None, false);
-        let p1_primal_feas = res == PhaseResult::Optimal && self.select_leaving_row().is_none();
+        let p1_primal_feas =
+            res == PhaseResult::Optimal && self.select_leaving_row(false).is_none();
         let p1_linear_obj = self.current_min_obj() - self.model.min_obj_offset();
 
         // Restore original bounds regardless of Phase I outcome.
@@ -702,21 +704,23 @@ impl DualSimplexSolver {
         self.build_solution(status, obj_override)
     }
 
-    /// Runs Dual Simplex Phase II on the current `lb`, `ub`, `cost`.
+    /// Pivot loop of [`Self::run_dual_phase_ii`]; `saved_cost` holds the true costs while shifted.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn run_dual_phase_ii(
+    pub(super) fn dual_phase_ii_loop(
         &mut self,
         allow_perturb: bool,
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
         is_probe: bool,
+        saved_cost: &mut Option<Vec<f64>>,
     ) -> PhaseResult {
         let m = self.model.num_rows();
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let mut stall_iters = 0u64;
         let mut perturbed = false;
         let mut pert_base_mag = 0.0_f64;
-        let mut saved_cost: Option<Vec<f64>> = None;
+        let mut guard = ProgressGuard::default();
+        let mut signs_checked_at = None;
         let mut cur_obj = self.current_min_obj();
         let mut cleanup_attempts = 0u32;
         let mut last_cutoff_refactor_iter: Option<u64> = None;
@@ -724,19 +728,19 @@ impl DualSimplexSolver {
 
         loop {
             if self.iters >= self.config.max_iters {
-                if let Some(orig_c) = saved_cost {
-                    self.cost = orig_c;
-                }
                 return PhaseResult::IterationLimit;
             }
             if (self.iters.is_multiple_of(128)
                 && (self.budget.is_time_exceeded() || self.is_cancelled()))
                 || crate::work::stop_reached()
             {
-                if let Some(orig_c) = saved_cost {
-                    self.cost = orig_c;
-                }
                 return PhaseResult::TimeLimit;
+            }
+
+            // Reduced costs were recomputed: restore the sign invariant for the working costs.
+            if signs_checked_at != Some(self.solve_telemetry.refactorizations) {
+                signs_checked_at = Some(self.solve_telemetry.refactorizations);
+                self.shift_all_signs(saved_cost);
             }
 
             // Early dual cutoff pruning (only when unperturbed and certified by safe dual bound).
@@ -771,9 +775,14 @@ impl DualSimplexSolver {
             }
 
             // 1. Dual pricing: pick leaving basic row `p` with largest scaled violation^2 / dse[p].
-            let leaving = self.select_leaving_row();
+            let leaving = self.select_leaving_row(guard.bland());
             let Some((p, leaving_sign, violation)) = leaving else {
                 // Candidate primal optimality: verify with fresh factorization and unperturbed costs.
+                if !perturbed && let Some(orig_c) = saved_cost.take() {
+                    self.cost = orig_c;
+                    self.recompute_duals();
+                    perturbed = self.max_dual_infeas() > self.dual_tol();
+                }
                 if perturbed {
                     if let Some(orig_c) = saved_cost.take() {
                         self.cost = orig_c;
@@ -784,7 +793,7 @@ impl DualSimplexSolver {
                     self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     // Only flip strictly dual-infeasible bounded vars; NEVER flip degenerate `d == 0` vars!
                     let dual_tol = self.dual_tol();
-                    let primal_feas = self.select_leaving_row().is_none();
+                    let primal_feas = self.select_leaving_row(false).is_none();
                     let max_dinf = self.max_dual_infeas();
                     if primal_feas && max_dinf <= dual_tol * 10.0 {
                         return PhaseResult::Optimal;
@@ -802,7 +811,12 @@ impl DualSimplexSolver {
                             _ => {}
                         }
                     }
+                    if guard.on_cleanup() == Progress::Exhausted {
+                        return PhaseResult::NumericalError;
+                    }
                     self.repair_dual_infeas_nonbasic();
+                    guard.invalidate();
+                    signs_checked_at = None;
                     if self.max_dual_infeas() > dual_tol * 20.0 {
                         if cleanup_attempts >= 4 {
                             return PhaseResult::NumericalError;
@@ -826,7 +840,7 @@ impl DualSimplexSolver {
                         self.refactorize_and_recompute(false, RefactorCause::Certificate);
                         cur_obj = self.current_min_obj();
                         // Re-check primal feasibility after clean recomputation.
-                        if self.select_leaving_row().is_some() {
+                        if self.select_leaving_row(false).is_some() {
                             continue;
                         }
                     }
@@ -851,7 +865,7 @@ impl DualSimplexSolver {
             self.compute_pivot_row();
 
             // 4. Dual ratio test (O(k) Harris fast path + BFRT fallback).
-            let ratio_res = self.dual_ratio_test(leaving_sign, violation, perturbed);
+            let ratio_res = self.dual_ratio_test(leaving_sign, violation, perturbed, guard.bland());
             if let Some(t) = t_price {
                 self.solve_telemetry.pricing_time_s += t.elapsed_s() * 64.0;
             }
@@ -870,6 +884,8 @@ impl DualSimplexSolver {
                     pert_base_mag = 0.0;
                     self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     self.repair_dual_infeas_nonbasic();
+                    guard.invalidate();
+                    signs_checked_at = None;
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
                     continue;
@@ -922,6 +938,8 @@ impl DualSimplexSolver {
                     pert_base_mag = 0.0;
                     self.refactorize_and_recompute(false, RefactorCause::Numerical);
                     self.repair_dual_infeas_nonbasic();
+                    guard.invalidate();
+                    signs_checked_at = None;
                     self.recompute_primal();
                     cur_obj = self.current_min_obj();
                     continue;
@@ -951,6 +969,7 @@ impl DualSimplexSolver {
             // 7. Apply BFRT bound flips (update var_status and shift x_basic).
             if has_flips {
                 let t_flip = sample.then(Timer::start);
+                guard.on_flips(&self.flips_buf);
                 self.apply_bound_flips();
                 if let Some(t) = t_flip {
                     let dt = t.elapsed_s() * 64.0;
@@ -1002,24 +1021,11 @@ impl DualSimplexSolver {
             self.x_basic[p] = xq_old + delta_xq;
             self.dse_weights[p] = (rho_norm_sq * inv_piv * inv_piv).max(1e-4);
 
-            // Update reduced costs and dual multipliers, shifting tiny Harris-induced wrong-sign steps
-            // when perturbed to preserve strict dual monotonicity.
+            // Update reduced costs and dual multipliers. The sign invariant fixes the sign of
+            // `lambda`, so the dual step never moves backwards.
             let raw_lambda = self.reduced_costs[q] / alpha_pq;
             let lambda = if leaving_sign < 0.0 {
-                if perturbed && raw_lambda > 0.0 {
-                    // Entering var `q` had tiny wrong-sign reduced cost from Harris drift: shift cost[q].
-                    let shift_q = -self.reduced_costs[q];
-                    self.cost[q] += shift_q;
-                    self.reduced_costs[q] = 0.0;
-                    0.0
-                } else {
-                    raw_lambda.min(0.0)
-                }
-            } else if perturbed && raw_lambda < 0.0 {
-                let shift_q = -self.reduced_costs[q];
-                self.cost[q] += shift_q;
-                self.reduced_costs[q] = 0.0;
-                0.0
+                raw_lambda.min(0.0)
             } else {
                 raw_lambda.max(0.0)
             };
@@ -1033,11 +1039,15 @@ impl DualSimplexSolver {
             }
             self.reduced_costs[q] = 0.0;
             self.reduced_costs[v_p] = -lambda;
+            if lambda != 0.0 {
+                self.shift_pivot_row_signs(saved_cost);
+            }
 
             // Commit basis status change and row-indexed basic bound cache.
             self.basic_vars[p] = q;
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
+            let q_status = self.var_status[q];
             self.var_status[q] = VarStatus::basic(p);
             self.nb_active[q] = 0;
             let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
@@ -1048,12 +1058,14 @@ impl DualSimplexSolver {
                 VarStatus::AT_UPPER
             };
             self.var_status[v_p] = vp_status;
+            guard.on_pivot((q, q_status), (v_p, vp_status));
             self.nb_active[v_p] = u8::from(vp_status.is_nb_active());
             self.track_infeas_row(p);
 
             // Under cost perturbation, if the leaving variable exited with near-zero reduced cost,
             // give it a small dual-feasible shift so it cannot immediately bounce back at ratio 0.
             if perturbed
+                && !guard.bland()
                 && pert_base_mag > 0.0
                 && self.reduced_costs[v_p].abs() < pert_base_mag * 0.1
             {
@@ -1091,20 +1103,27 @@ impl DualSimplexSolver {
             if is_stalled {
                 self.solve_telemetry.degenerate_pivots += 1;
                 stall_iters += 1;
-                if allow_perturb && !perturbed && stall_iters >= STALL_PERTURB_THRESHOLD {
-                    saved_cost = Some(self.cost.clone());
+                if allow_perturb
+                    && !perturbed
+                    && !guard.bland()
+                    && stall_iters >= STALL_PERTURB_THRESHOLD
+                {
+                    saved_cost.get_or_insert_with(|| self.cost.clone());
+                    guard.on_perturbation();
                     pert_base_mag = self.apply_cost_perturbation();
                     perturbed = true;
                     stall_iters = 0;
                     cur_obj = self.current_min_obj();
                 } else if perturbed && stall_iters >= (m as u64).saturating_mul(10).max(20_000) {
-                    if let Some(orig_c) = saved_cost {
-                        self.cost = orig_c;
-                    }
                     return PhaseResult::NumericalError;
                 }
             } else {
                 stall_iters = 0;
+            }
+
+            let refactorizations = self.solve_telemetry.refactorizations;
+            if guard.record(&self.var_status, refactorizations) == Progress::Exhausted {
+                return PhaseResult::NumericalError;
             }
 
             // Apply Forrest-Tomlin update or refactorize.
@@ -1139,6 +1158,7 @@ impl DualSimplexSolver {
         leaving_sign: f64,
         violation: f64,
         perturbed: bool,
+        bland: bool,
     ) -> Option<(usize, f64, bool)> {
         let d_tol = if perturbed {
             self.dual_tol() * 0.005
@@ -1228,6 +1248,15 @@ impl DualSimplexSolver {
 
         // If any free variable is eligible, immediately pick the one with largest |alpha|.
         if let Some((q, _)) = best_free {
+            return Some((q, self.row_alpha_vals[q], false));
+        }
+
+        // Bland's rule: exact minimum ratio, ties to the smallest index, no bound flips.
+        if bland {
+            let by_ratio = |a: &&RatioCandidate, b: &&RatioCandidate| {
+                a.ratio.total_cmp(&b.ratio).then(a.var.cmp(&b.var))
+            };
+            let q = self.candidates.iter().min_by(by_ratio)?.var;
             return Some((q, self.row_alpha_vals[q], false));
         }
 
@@ -1667,48 +1696,6 @@ impl DualSimplexSolver {
         }
     }
 
-    /// Repairs ONLY strictly dual-infeasible bounded nonbasic variables (`|d| > dual_tol`),
-    /// leaving all dual-degenerate (`|d| <= dual_tol`) variables at their current bounds so
-    /// primal feasibility of an unperturbed basis is preserved.
-    fn repair_dual_infeas_nonbasic(&mut self) {
-        let d_tol = self.dual_tol();
-        for v in 0..self.model.num_total() {
-            match self.var_status[v] {
-                VarStatus::AT_LOWER
-                    if self.ub[v].is_finite()
-                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
-                        && self.reduced_costs[v] < -d_tol =>
-                {
-                    self.var_status[v] = VarStatus::AT_UPPER;
-                }
-                VarStatus::AT_UPPER
-                    if self.lb[v].is_finite()
-                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
-                        && self.reduced_costs[v] > d_tol =>
-                {
-                    self.var_status[v] = VarStatus::AT_LOWER;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn has_unbounded_dual_infeas(&self, d_tol: f64) -> bool {
-        for v in 0..self.model.num_total() {
-            let d = self.reduced_costs[v];
-            let infeas = match self.var_status[v].kind() {
-                VarStatusKind::AtLower => d < -d_tol && !self.ub[v].is_finite(),
-                VarStatusKind::AtUpper => d > d_tol && !self.lb[v].is_finite(),
-                VarStatusKind::Zero => d.abs() > d_tol,
-                VarStatusKind::Basic(_) | VarStatusKind::Fixed => false,
-            };
-            if infeas {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Revised Primal Simplex Phase II cleanup starting from an already primal-feasible basis
     /// (used right after unperturbing Dual Simplex to eliminate residual dual infeasibility on
     /// one-sided or free variables without destroying primal feasibility).
@@ -1765,7 +1752,7 @@ impl DualSimplexSolver {
                     }
                 }
                 self.rebuild_infeas_rows();
-                if self.select_leaving_row().is_some() {
+                if self.select_leaving_row(false).is_some() {
                     return PhaseResult::NumericalError;
                 }
                 return PhaseResult::Optimal;

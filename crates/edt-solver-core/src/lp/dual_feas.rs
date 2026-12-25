@@ -1,0 +1,303 @@
+//! Dual-feasibility invariant and termination guard for Dual Simplex Phase II.
+//!
+//! **Invariant.** Between pivots every nonbasic reduced cost has the sign its bound requires, for
+//! the current working costs. The Harris ratio test may step past a breakpoint by up to its
+//! tolerance; the working cost of each overshot variable is then shifted so its reduced cost is
+//! exactly zero. Under fixed working costs no pivot or bound flip can then lower the dual
+//! objective. Without the shift, a later bound flip on a wrong-sign variable lowers it, and the
+//! basis can cycle even in exact arithmetic. Shifts are removed before any `Optimal` is returned.
+//!
+//! **Termination.** There are finitely many (basis, nonbasic bound) states, so an endless run must
+//! repeat one, and a repeat proves that the pivots in between gained nothing. [`ProgressGuard`]
+//! then switches the solve to Bland's rule with an exact ratio test, no bound flips and no new
+//! perturbation, which cannot cycle in exact arithmetic. A repeat in that mode can only come from
+//! rounding and is reported as a numerical error.
+
+use std::collections::BTreeSet;
+
+use crate::lp::dual_simplex::{DualSimplexSolver, PhaseResult};
+use crate::lp::{VarStatus, VarStatusKind};
+
+/// What a newly reached state says about progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Progress {
+    /// State not seen before, or its repeat was answered by switching to Bland's rule.
+    Continue,
+    /// State repeated under Bland's rule: rounding errors dominate.
+    Exhausted,
+}
+
+/// Detects repeated (basis, nonbasic bound) states within one Phase II run.
+///
+/// States are compared by a 64-bit Zobrist hash. A collision can at worst switch to Bland's rule
+/// early or report a numerical error; it can never produce a wrong status or bound.
+#[derive(Debug, Default)]
+pub(super) struct ProgressGuard {
+    seen: BTreeSet<u64>,
+    hash: u64,
+    /// Refactorization count at which `hash` was last rebuilt (repairs there may change the basis).
+    synced_at: Option<u64>,
+    bland: bool,
+    perturbed_before: bool,
+    cleaned_under_bland: bool,
+}
+
+impl ProgressGuard {
+    /// Whether the solve must use Bland's rule from now on.
+    pub(super) fn bland(&self) -> bool {
+        self.bland
+    }
+
+    /// The first perturbation starts a new problem, whose path may revisit earlier states. Later
+    /// ones keep the history, so the number of states recorded stays finite.
+    pub(super) fn on_perturbation(&mut self) {
+        if !self.perturbed_before {
+            self.perturbed_before = true;
+            self.seen.clear();
+        }
+    }
+
+    /// Called when the true costs are restored at a candidate optimum. Under Bland's rule only
+    /// rounding-level shifts can follow, so a second cleanup means rounding errors dominate.
+    pub(super) fn on_cleanup(&mut self) -> Progress {
+        if self.bland {
+            if self.cleaned_under_bland {
+                return Progress::Exhausted;
+            }
+            self.cleaned_under_bland = true;
+            self.seen.clear();
+        }
+        Progress::Continue
+    }
+
+    /// Forces the next [`Self::record`] to rebuild the hash after an untracked status change.
+    pub(super) fn invalidate(&mut self) {
+        self.synced_at = None;
+    }
+
+    fn toggle(&mut self, var: usize, at_upper: bool) {
+        self.hash ^= zobrist_key(var, at_upper);
+    }
+
+    /// Tracks the bound flips that are about to be applied.
+    pub(super) fn on_flips(&mut self, flips: &[usize]) {
+        for &j in flips {
+            self.toggle(j, false);
+            self.toggle(j, true);
+        }
+    }
+
+    /// Tracks `entering` leaving its bound and `leaving` settling on one.
+    pub(super) fn on_pivot(&mut self, entering: (usize, VarStatus), leaving: (usize, VarStatus)) {
+        for (v, st) in [entering, leaving] {
+            if let Some(at_upper) = bound_side(st) {
+                self.toggle(v, at_upper);
+            }
+        }
+    }
+
+    /// Records the state reached by the last pivot.
+    pub(super) fn record(&mut self, statuses: &[VarStatus], refactorizations: u64) -> Progress {
+        if self.synced_at != Some(refactorizations) {
+            self.synced_at = Some(refactorizations);
+            self.hash = 0;
+            for (v, &st) in statuses.iter().enumerate() {
+                if let Some(at_upper) = bound_side(st) {
+                    self.toggle(v, at_upper);
+                }
+            }
+        }
+        if self.seen.insert(self.hash) {
+            return Progress::Continue;
+        }
+        if self.bland {
+            return Progress::Exhausted;
+        }
+        self.bland = true;
+        self.seen.clear();
+        Progress::Continue
+    }
+}
+
+/// Bound a nonbasic variable sits at (`Some(true)` = upper); `None` for basic variables.
+fn bound_side(st: VarStatus) -> Option<bool> {
+    match st.kind() {
+        VarStatusKind::Basic(_) => None,
+        VarStatusKind::AtUpper => Some(true),
+        VarStatusKind::AtLower | VarStatusKind::Fixed | VarStatusKind::Zero => Some(false),
+    }
+}
+
+/// Pseudo-random key of one (variable, bound) pair: the standard `SplitMix64` finalizer.
+fn zobrist_key(var: usize, at_upper: bool) -> u64 {
+    let mut z = ((var as u64) << 1 | u64::from(at_upper)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+impl DualSimplexSolver {
+    /// Runs Dual Simplex Phase II on the current `lb`, `ub`, `cost`.
+    ///
+    /// Exits that prove nothing about the working costs (cutoff, infeasibility, limits) may leave
+    /// them shifted; the true costs are restored here and the stale duals marked for recomputation.
+    pub(super) fn run_dual_phase_ii(
+        &mut self,
+        allow_perturb: bool,
+        dual_cutoff: Option<f64>,
+        obj_override: Option<&[f64]>,
+        is_probe: bool,
+    ) -> PhaseResult {
+        let mut saved_cost = None;
+        let res = self.dual_phase_ii_loop(
+            allow_perturb,
+            dual_cutoff,
+            obj_override,
+            is_probe,
+            &mut saved_cost,
+        );
+        if let Some(true_cost) = saved_cost {
+            self.cost = true_cost;
+            self.cost_dirty = true;
+        }
+        res
+    }
+
+    /// Re-establishes the invariant for one variable, saving the true costs on the first shift.
+    fn shift_wrong_sign(&mut self, v: usize, saved_cost: &mut Option<Vec<f64>>) {
+        let d = self.reduced_costs[v];
+        let wrong_sign = match self.var_status[v].kind() {
+            VarStatusKind::AtLower => d < 0.0,
+            VarStatusKind::AtUpper => d > 0.0,
+            VarStatusKind::Zero => d != 0.0,
+            VarStatusKind::Basic(_) | VarStatusKind::Fixed => false,
+        };
+        if wrong_sign {
+            if saved_cost.is_none() {
+                *saved_cost = Some(self.cost.clone());
+            }
+            self.cost[v] -= d;
+            self.reduced_costs[v] = 0.0;
+        }
+    }
+
+    /// Re-establishes the invariant on the pivot row after a dual step.
+    pub(super) fn shift_pivot_row_signs(&mut self, saved_cost: &mut Option<Vec<f64>>) {
+        for i in 0..self.row_alpha_idx.len() {
+            self.shift_wrong_sign(self.row_alpha_idx[i], saved_cost);
+        }
+    }
+
+    /// Re-establishes the invariant after reduced costs were recomputed.
+    ///
+    /// Only violations that an `Optimal` exit would also accept are absorbed. A larger one is not
+    /// a ratio-test overshoot but a basis that is not dual feasible, which must stay visible.
+    pub(super) fn shift_all_signs(&mut self, saved_cost: &mut Option<Vec<f64>>) {
+        let accepted = self.dual_tol() * 10.0;
+        for v in 0..self.model.num_total() {
+            if self.reduced_costs[v].abs() <= accepted {
+                self.shift_wrong_sign(v, saved_cost);
+            }
+        }
+    }
+
+    /// Repairs ONLY strictly dual-infeasible bounded nonbasic variables (`|d| > dual_tol`),
+    /// leaving all dual-degenerate (`|d| <= dual_tol`) variables at their current bounds so
+    /// primal feasibility of an unperturbed basis is preserved.
+    pub(super) fn repair_dual_infeas_nonbasic(&mut self) {
+        let d_tol = self.dual_tol();
+        for v in 0..self.model.num_total() {
+            match self.var_status[v] {
+                VarStatus::AT_LOWER
+                    if self.ub[v].is_finite()
+                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
+                        && self.reduced_costs[v] < -d_tol =>
+                {
+                    self.var_status[v] = VarStatus::AT_UPPER;
+                }
+                VarStatus::AT_UPPER
+                    if self.lb[v].is_finite()
+                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
+                        && self.reduced_costs[v] > d_tol =>
+                {
+                    self.var_status[v] = VarStatus::AT_LOWER;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn has_unbounded_dual_infeas(&self, d_tol: f64) -> bool {
+        for v in 0..self.model.num_total() {
+            let d = self.reduced_costs[v];
+            let infeas = match self.var_status[v].kind() {
+                VarStatusKind::AtLower => d < -d_tol && !self.ub[v].is_finite(),
+                VarStatusKind::AtUpper => d > d_tol && !self.lb[v].is_finite(),
+                VarStatusKind::Zero => d.abs() > d_tol,
+                VarStatusKind::Basic(_) | VarStatusKind::Fixed => false,
+            };
+            if infeas {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_switches_to_bland_on_a_repeat_and_gives_up_on_the_next() {
+        let start = [
+            VarStatus::AT_LOWER,
+            VarStatus::AT_UPPER,
+            VarStatus::basic(0),
+        ];
+        let after = [
+            VarStatus::basic(0),
+            VarStatus::AT_UPPER,
+            VarStatus::AT_LOWER,
+        ];
+        let mut guard = ProgressGuard::default();
+        for expected_bland in [false, true] {
+            assert_eq!(guard.record(&start, 0), Progress::Continue);
+            guard.on_pivot((0, start[0]), (2, after[2]));
+            assert_eq!(guard.record(&after, 0), Progress::Continue);
+            assert_eq!(guard.bland(), expected_bland);
+            guard.on_pivot((2, after[2]), (0, start[0]));
+            if !expected_bland {
+                assert_eq!(guard.record(&start, 0), Progress::Continue);
+                assert!(
+                    guard.bland(),
+                    "a repeated state must switch to Bland's rule"
+                );
+            }
+        }
+        assert_eq!(guard.record(&start, 0), Progress::Exhausted);
+    }
+
+    #[test]
+    fn incremental_hash_equals_rebuilt_hash() {
+        let before = [
+            VarStatus::AT_LOWER,
+            VarStatus::AT_UPPER,
+            VarStatus::basic(0),
+            VarStatus::AT_LOWER,
+        ];
+        let after = [
+            VarStatus::basic(0),
+            VarStatus::AT_LOWER,
+            VarStatus::AT_UPPER,
+            VarStatus::AT_UPPER,
+        ];
+        let mut tracked = ProgressGuard::default();
+        assert_eq!(tracked.record(&before, 0), Progress::Continue);
+        tracked.on_flips(&[1, 3]);
+        tracked.on_pivot((0, before[0]), (2, after[2]));
+        let mut rebuilt = ProgressGuard::default();
+        assert_eq!(rebuilt.record(&after, 0), Progress::Continue);
+        assert_eq!(tracked.hash, rebuilt.hash);
+    }
+}

@@ -7,6 +7,7 @@ pub mod basis_compact;
 pub mod cholesky;
 mod cholesky_sym;
 pub mod crossover;
+mod dual_feas;
 pub mod dual_simplex;
 pub mod lu;
 pub(crate) mod lu_adaptive;
