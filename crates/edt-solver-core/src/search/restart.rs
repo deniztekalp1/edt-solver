@@ -765,7 +765,7 @@ mod tests {
             name: "cap".to_string(),
             sense: RowSense::Le,
             lhs: f64::NEG_INFINITY,
-            rhs: 7.0,
+            rhs: 9.0,
             cols: (0..n).map(|j| ColIdx(j as u32)).collect(),
             vals: vec![2.0; n],
         });
