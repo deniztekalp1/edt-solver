@@ -138,3 +138,16 @@ fn clearly_wrong_side_is_still_corrected() {
     assert!(sol.obj_value.abs() <= 1e-12);
     assert_eq!(sol.primal[1], 0.0);
 }
+
+#[test]
+fn cold_start_has_no_position_to_keep() {
+    // Cost signs suggest x1 = 1 at the slack basis, but that is a first guess, not a stored vertex.
+    // Phase I makes x0 basic and d1 = 0, where a cold start picks the bound by sign: x1 = 0.
+    let lp = lp(
+        &[-1.0, -1.0],
+        &[(0.0, INF), (0.0, 1.0)],
+        &[(&[1.0, 1.0], -INF, 4.0)],
+    );
+    let sol = solve_from(&lp, None);
+    assert_eq!(sol.primal, vec![4.0, 0.0]);
+}
