@@ -251,7 +251,7 @@ impl DualSimplexSolver {
         let mut ran_phase1 = false;
         if self.max_dual_infeas() > dual_tol_scaled {
             ran_phase1 = true;
-            match self.run_dual_phase_i() {
+            match self.run_dual_phase_i(true) {
                 PhaseResult::Optimal => {}
                 PhaseResult::IterationLimit => {
                     self.factor_valid = false;
