@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
-use crate::lp::dual_feas::{Progress, ProgressGuard};
+use crate::lp::dual_feas::{Progress, ProgressGuard, carried_nonbasic_status};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
@@ -615,6 +615,8 @@ impl DualSimplexSolver {
     pub(super) fn run_dual_phase_i(&mut self) -> PhaseResult {
         let orig_lb = self.lb.clone();
         let orig_ub = self.ub.clone();
+        // The auxiliary bounds fix every boxed variable, which would erase its position.
+        let orig_status = self.var_status.clone();
 
         for v in 0..self.model.num_total() {
             let l_fin = orig_lb[v].is_finite();
@@ -652,6 +654,11 @@ impl DualSimplexSolver {
 
         // Recompute exact duals and check dual feasibility on original bounds.
         self.refactorize_and_recompute(false, RefactorCause::Certificate);
+        for (st, &orig) in self.var_status.iter_mut().zip(&orig_status) {
+            if *st == VarStatus::FIXED && !orig.is_basic() {
+                *st = orig;
+            }
+        }
         self.align_nonbasic_statuses();
         let max_d_inf = self.max_dual_infeas();
         if max_d_inf <= self.dual_tol() * 100.0 {
@@ -674,15 +681,7 @@ impl DualSimplexSolver {
         // With c = 0, every basis is dual feasible with d = 0.
         self.dual_y.fill(0.0);
         self.reduced_costs.fill(0.0);
-        for v in 0..self.model.num_total() {
-            if self.var_status[v].is_basic() {
-                self.nb_active[v] = 0;
-            } else {
-                let st = default_nonbasic_status(self.lb[v], self.ub[v], 0.0);
-                self.var_status[v] = st;
-                self.nb_active[v] = u8::from(st.is_nb_active());
-            }
-        }
+        self.align_nonbasic_statuses();
         self.recompute_primal();
 
         let res = self.run_dual_phase_ii(false, None, None, false);
@@ -1680,13 +1679,22 @@ impl DualSimplexSolver {
         self.rebuild_infeas_rows();
     }
 
+    /// Makes nonbasic statuses consistent with the current bounds and reduced costs, moving a
+    /// variable off its stored position only where [`carried_nonbasic_status`] requires it.
     pub(super) fn align_nonbasic_statuses(&mut self) {
+        let dual_tol = self.dual_tol();
         for v in 0..self.model.num_total() {
             if self.var_status[v].is_basic() {
                 self.nb_active[v] = 0;
                 continue;
             }
-            let st = default_nonbasic_status(self.lb[v], self.ub[v], self.reduced_costs[v]);
+            let st = carried_nonbasic_status(
+                self.lb[v],
+                self.ub[v],
+                self.reduced_costs[v],
+                dual_tol,
+                self.var_status[v],
+            );
             self.var_status[v] = st;
             self.nb_active[v] = u8::from(st.is_nb_active());
         }

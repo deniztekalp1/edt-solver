@@ -75,7 +75,6 @@ fn zero_reduced_cost_keeps_the_upper_bound() {
 #[test]
 fn rounding_error_in_a_zero_reduced_cost_keeps_the_lower_bound() {
     // d1 = 0.3 - 3 * 0.1 is zero, but rounds to -5.6e-17. Moving x1 to 1 would force x0 = -2.
-    assert!(0.3 - 3.0 * 0.1_f64 < 0.0);
     let lp = lp(&[0.1, 0.3], &[(0.0, 5.0); 2], &[(&[1.0, 3.0], 1.0, INF)]);
     let start = basis(0, [VarStatus::AT_LOWER; 2]);
     let sol = solve_from(&lp, Some(&start));
@@ -87,7 +86,11 @@ fn rounding_error_in_a_zero_reduced_cost_keeps_the_lower_bound() {
 /// from three consecutive columns.
 fn degenerate_lp(n: usize) -> LpProblem {
     let rows: Vec<Vec<f64>> = (0..n - 2)
-        .map(|r| (0..n).map(|j| f64::from(u8::from(j >= r && j < r + 3))).collect())
+        .map(|r| {
+            (0..n)
+                .map(|j| f64::from(u8::from(j >= r && j < r + 3)))
+                .collect()
+        })
         .collect();
     let rows: Vec<(&[f64], f64, f64)> = rows.iter().map(|a| (a.as_slice(), 1.5, INF)).collect();
     lp(&vec![0.0; n], &vec![(0.0, 1.0); n], &rows)
