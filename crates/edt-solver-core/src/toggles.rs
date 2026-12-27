@@ -23,6 +23,8 @@ pub enum Component {
     Implications,
     Gf2,
     Probing,
+    RowAggregation,
+    RowAggregationCleanup,
     // Cut families
     Cmir,
     FlowCover,
@@ -75,6 +77,8 @@ impl Component {
             Self::Implications => "implications",
             Self::Gf2 => "gf2",
             Self::Probing => "probing",
+            Self::RowAggregation => "row_aggregation",
+            Self::RowAggregationCleanup => "row_aggregation_cleanup",
             Self::Cmir => "cmir",
             Self::FlowCover => "flow_cover",
             Self::KnapsackCover => "knapsack_cover",
@@ -123,6 +127,8 @@ impl Component {
             "implications" => Some(Self::Implications),
             "gf2" => Some(Self::Gf2),
             "probing" => Some(Self::Probing),
+            "row_aggregation" => Some(Self::RowAggregation),
+            "row_aggregation_cleanup" => Some(Self::RowAggregationCleanup),
             "cmir" => Some(Self::Cmir),
             "flow_cover" => Some(Self::FlowCover),
             "knapsack_cover" => Some(Self::KnapsackCover),
@@ -155,6 +161,12 @@ impl Component {
         }
     }
 
+    /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
+    #[must_use]
+    pub const fn default_enabled(self) -> bool {
+        !matches!(self, Self::RowAggregation)
+    }
+
     /// All toggleable component names (for error messages and tooling).
     pub const ALL: &'static [Self] = &[
         Self::TwoVarSub,
@@ -170,6 +182,8 @@ impl Component {
         Self::Implications,
         Self::Gf2,
         Self::Probing,
+        Self::RowAggregation,
+        Self::RowAggregationCleanup,
         Self::Cmir,
         Self::FlowCover,
         Self::KnapsackCover,
@@ -207,10 +221,30 @@ impl fmt::Display for Component {
     }
 }
 
-/// Set of disabled algorithmic components (empty = all components enabled).
+/// Set of disabled and explicitly enabled algorithmic components.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SolverToggles {
     disabled: BTreeSet<Component>,
+    enabled: BTreeSet<Component>,
+}
+
+fn parse_component_csv(csv: &str, flag: &str) -> Result<BTreeSet<Component>, String> {
+    let mut set = BTreeSet::new();
+    for raw in csv.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some(comp) = Component::parse(token) else {
+            let valid: Vec<&str> = Component::ALL.iter().map(|c| c.as_str()).collect();
+            return Err(format!(
+                "unknown {flag} component '{token}' (valid: {})",
+                valid.join(", ")
+            ));
+        };
+        set.insert(comp);
+    }
+    Ok(set)
 }
 
 impl SolverToggles {
@@ -219,28 +253,48 @@ impl SolverToggles {
     /// # Errors
     /// Returns an error listing valid component names if any token is unknown.
     pub fn from_disable_csv(csv: &str) -> Result<Self, String> {
-        let mut disabled = BTreeSet::new();
-        for raw in csv.split(',') {
-            let token = raw.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let Some(comp) = Component::parse(token) else {
-                let valid: Vec<&str> = Component::ALL.iter().map(|c| c.as_str()).collect();
-                return Err(format!(
-                    "unknown --disable component '{token}' (valid: {})",
-                    valid.join(", ")
-                ));
-            };
-            disabled.insert(comp);
-        }
-        Ok(Self { disabled })
+        Ok(Self {
+            disabled: parse_component_csv(csv, "--disable")?,
+            enabled: BTreeSet::new(),
+        })
     }
 
-    /// Returns `true` iff `component` is currently enabled.
+    /// Parses optional `--disable` and `--enable` CLI CSV lists (`--disable` wins over `--enable`).
+    ///
+    /// # Errors
+    /// Returns an error listing valid component names if any token is unknown.
+    pub fn from_cli_csvs(disable: Option<&str>, enable: Option<&str>) -> Result<Self, String> {
+        let mut toggles = match disable {
+            Some(csv) => Self::from_disable_csv(csv)?,
+            None => Self::default(),
+        };
+        if let Some(csv) = enable {
+            toggles.apply_enable_csv(csv)?;
+        }
+        Ok(toggles)
+    }
+
+    /// Applies a comma-separated list of component names to enable.
+    ///
+    /// # Errors
+    /// Returns an error listing valid component names if any token is unknown.
+    pub fn apply_enable_csv(&mut self, csv: &str) -> Result<(), String> {
+        for comp in parse_component_csv(csv, "--enable")? {
+            self.enabled.insert(comp);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff `component` is currently enabled (`--disable` overrides `--enable`).
     #[must_use]
     pub fn is_enabled(&self, component: Component) -> bool {
         !self.disabled.contains(&component)
+            && (component.default_enabled() || self.enabled.contains(&component))
+    }
+
+    /// Enables a single opt-in component programmatically.
+    pub fn enable(&mut self, component: Component) {
+        self.enabled.insert(component);
     }
 
     /// Disables a single component programmatically.
@@ -301,7 +355,48 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 41);
+        assert_eq!(Component::ALL.len(), 43);
+        assert!(!Component::RowAggregation.default_enabled());
+        assert!(Component::RowAggregationCleanup.default_enabled());
+        for &comp in Component::ALL {
+            if comp != Component::RowAggregation {
+                assert!(comp.default_enabled(), "{comp} should default to enabled");
+            }
+        }
+    }
+
+    #[test]
+    fn enable_and_disable_csvs_follow_default_off_and_disable_wins() {
+        let def = SolverToggles::default();
+        assert!(!def.is_enabled(Component::RowAggregation));
+        assert!(def.is_enabled(Component::RowAggregationCleanup));
+
+        let enabled = SolverToggles::from_cli_csvs(None, Some("row_aggregation"));
+        assert!(enabled.is_ok());
+        if let Ok(t) = enabled {
+            assert!(t.is_enabled(Component::RowAggregation));
+            assert!(t.is_enabled(Component::RowAggregationCleanup));
+        }
+
+        let both = SolverToggles::from_cli_csvs(
+            Some("row_aggregation,row_aggregation_cleanup"),
+            Some("row_aggregation"),
+        );
+        assert!(both.is_ok());
+        if let Ok(t) = both {
+            assert!(!t.is_enabled(Component::RowAggregation));
+            assert!(!t.is_enabled(Component::RowAggregationCleanup));
+        }
+
+        let no_cleanup =
+            SolverToggles::from_cli_csvs(Some("row_aggregation_cleanup"), Some("row_aggregation"));
+        assert!(no_cleanup.is_ok());
+        if let Ok(t) = no_cleanup {
+            assert!(t.is_enabled(Component::RowAggregation));
+            assert!(!t.is_enabled(Component::RowAggregationCleanup));
+        }
+
+        assert!(SolverToggles::from_cli_csvs(None, Some("unknown_comp")).is_err());
     }
 
     #[test]

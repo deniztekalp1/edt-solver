@@ -29,6 +29,8 @@ mod parallel_cols;
 mod postsolve;
 mod probing;
 mod probing_oneof;
+mod row_agg;
+mod row_agg_stage;
 mod row_enum;
 mod schedule;
 mod singleton_ineq;
@@ -98,7 +100,13 @@ pub struct PresolveStats {
     pub passes: BTreeMap<String, PresolvePassStats>,
 }
 
-pub use crate::presolve::postsolve::{LinearSub, PostsolveOp, PresolveMap};
+pub use crate::presolve::postsolve::{
+    LinearSub, PostsolveError, PostsolveOp, PresolveMap, RowAggregationOp,
+};
+pub use crate::presolve::row_agg::{
+    RowAggStep, aggregate_interchangeable_rows_once,
+    aggregate_interchangeable_rows_once_forced_collision,
+};
 
 /// Output of `presolve_mip`.
 #[derive(Debug, Clone)]
@@ -562,7 +570,14 @@ pub fn presolve_mip_with_options(
         }
     }
 
-    st.finalize()
+    let out = st.finalize();
+    if toggles.is_enabled(Component::RowAggregation)
+        && out.status == PresolveStatus::Reduced
+        && !budget.is_time_exceeded()
+    {
+        return row_agg_stage::apply_row_aggregation_stage(problem, out, budget, toggles);
+    }
+    out
 }
 
 pub(super) fn remap_binary_conflicts(

@@ -180,7 +180,7 @@ pub fn fingerprint_lp(lp: &LpProblem, reduced: &MipProblem) -> String {
 pub(crate) fn disabled_component_names(toggles: &SolverToggles) -> Vec<String> {
     Component::ALL
         .iter()
-        .filter(|&&c| !toggles.is_enabled(c))
+        .filter(|&&c| c.default_enabled() && !toggles.is_enabled(c))
         .map(|c| c.as_str().to_string())
         .collect()
 }
