@@ -543,11 +543,13 @@ impl GlobalCutPool {
     }
 
     fn enforce_limits(&mut self, protect_id: Option<CutId>) {
-        if self.cuts.len() <= self.policy.limits.max_cuts
-            && self.total_nnz <= self.policy.limits.max_nnz
-        {
+        let max_cuts = self.policy.limits.max_cuts;
+        let max_nnz = self.policy.limits.max_nnz;
+        if self.cuts.len() <= max_cuts && self.total_nnz <= max_nnz {
             return;
         }
+        let target_cuts = max_cuts - (max_cuts / 4);
+        let target_nnz = max_nnz - (max_nnz / 4);
         let mut candidates: Vec<(u16, f64, usize, CutId)> = self
             .cuts
             .values()
@@ -569,9 +571,7 @@ impl GlobalCutPool {
         });
 
         for (_, _, _, id) in candidates {
-            if self.cuts.len() <= self.policy.limits.max_cuts
-                && self.total_nnz <= self.policy.limits.max_nnz
-            {
+            if self.cuts.len() <= target_cuts && self.total_nnz <= target_nnz {
                 break;
             }
             if self.remove_entry(id) {
@@ -988,5 +988,95 @@ mod tests {
         assert_eq!(sel2[0].0, id2);
         pool.clear_selected_pins();
         assert!(pool.get(id2).is_none());
+    }
+
+    #[test]
+    fn batch_hysteresis_eviction_respects_caps_pins_protection_and_ordering() {
+        let max_cuts = 64usize;
+        let target_cuts = max_cuts - (max_cuts / 4);
+        let policy = CutPolicy {
+            limits: CutPoolLimits {
+                max_cuts,
+                max_nnz: 2_000_000,
+            },
+            ..CutPolicy::default()
+        };
+        let mut pool = GlobalCutPool::new(0, policy);
+
+        let high_util_id = pool.insert(GlobalCut::global(make_cut(&[0], &[1.0], 1.0, "cmir")));
+        let hit = pool.separate(&[2.0], None, 1);
+        assert_eq!(hit.len(), 1);
+        assert!(pool.mark_in_lp(high_util_id, 0, true));
+        pool.retire_from_lp(high_util_id, true);
+
+        let pinned_id = pool.insert(GlobalCut::global(make_cut(&[1], &[1.0], 1.0, "cmir")));
+        let aged_ids: Vec<CutId> = (0..20)
+            .map(|i| pool.insert(GlobalCut::global(make_cut(&[2 + i], &[1.0], 1.0, "cmir"))))
+            .collect();
+
+        let sel = pool.separate(&[0.0, 2.0], None, 1);
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0].0, pinned_id);
+
+        let mut next_col = 22usize;
+        while pool.len() < max_cuts {
+            pool.insert(GlobalCut::global(make_cut(
+                &[next_col],
+                &[1.0],
+                1.0,
+                "cmir",
+            )));
+            next_col += 1;
+        }
+        assert_eq!(pool.len(), max_cuts);
+        assert_eq!(pool.stats().pool_evicted, 0);
+
+        let trigger_id = pool.insert(GlobalCut::global(make_cut(
+            &[next_col],
+            &[1.0],
+            1.0,
+            "cmir",
+        )));
+        next_col += 1;
+        assert_eq!(pool.len(), target_cuts);
+        assert_eq!(
+            pool.stats().pool_evicted,
+            (max_cuts + 1 - target_cuts) as u64
+        );
+        assert!(pool.get(trigger_id).is_some());
+        assert!(pool.get(pinned_id).is_some());
+        assert!(pool.get(high_util_id).is_some());
+        for &id in &aged_ids[..17] {
+            assert!(pool.get(id).is_none());
+        }
+        for &id in &aged_ids[17..] {
+            assert!(pool.get(id).is_some());
+        }
+
+        let evicted_after_first_batch = pool.stats().pool_evicted;
+        for _ in 0..(max_cuts - target_cuts) {
+            pool.insert(GlobalCut::global(make_cut(
+                &[next_col],
+                &[1.0],
+                1.0,
+                "cmir",
+            )));
+            next_col += 1;
+        }
+        assert_eq!(pool.len(), max_cuts);
+        assert_eq!(pool.stats().pool_evicted, evicted_after_first_batch);
+
+        for _ in 0..1_000 {
+            let id = pool.insert(GlobalCut::global(make_cut(
+                &[next_col],
+                &[1.0],
+                1.0,
+                "cmir",
+            )));
+            next_col += 1;
+            assert!(pool.len() <= max_cuts);
+            assert!(pool.get(id).is_some());
+            assert!(pool.get(pinned_id).is_some());
+        }
     }
 }
