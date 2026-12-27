@@ -2,11 +2,13 @@ use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpProblem};
 use crate::search::cdsearch::{CdSearchInput, try_cdsearch};
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
+use crate::search::heuristics::{PolishCtx, polish_binary_incumbent};
 use crate::search::local_mip::{
     LocalMipConfig, LocalMipInput, post_lp_local_mip_efforts, pre_lp_local_mip_efforts,
     try_local_mip,
 };
 use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
+use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{accept_root, heur_time_scale, root_heur_ctx};
 use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rins_submip};
@@ -235,8 +237,23 @@ pub(super) fn run_root_local_mip(
     iter: &mut RootIterData,
     scale: f64,
 ) {
+    run_root_local_mip_capped(env, st, iter, scale, 0.05, None);
+}
+
+pub(super) fn run_root_local_mip_capped(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    scale: f64,
+    min_gap: f64,
+    work_cap: Option<u64>,
+) {
+    if work_cap == Some(0) {
+        return;
+    }
     let need = st.inc.min_obj.is_none_or(|best_min| {
-        !gap_closed(best_min, st.root_min_dual) && relative_gap(best_min, st.root_min_dual) > 0.05
+        !gap_closed(best_min, st.root_min_dual)
+            && relative_gap(best_min, st.root_min_dual) > min_gap
     });
     let (nnz, rem) = (iter.lean_lp.row_vals.len(), env.budget.remaining_secs());
     if !need
@@ -256,13 +273,18 @@ pub(super) fn run_root_local_mip(
     };
     let (max_effort, stall_effort) =
         post_lp_local_mip_efforts(iter.lean_lp.num_rows, iter.int_vars.len(), nnz, has_inc);
+    let budget = match work_cap {
+        Some(w) => env.budget.sub_budget_with_work(cap_s, w),
+        None => env.budget.sub_budget(cap_s),
+    };
     let cfg = LocalMipConfig {
         max_effort,
         stall_effort,
-        budget: env.budget.sub_budget(cap_s),
+        budget,
         seed: env.config.seed.wrapping_add(823),
         cutoff_min_obj: st.inc.min_obj,
     };
+    let _work_guard = work_cap.map(crate::work::WorkStopGuard::new);
     dispatch_local_mip(
         env,
         st,
@@ -368,6 +390,7 @@ pub(super) fn run_root_submip<F>(
     iter: &RootIterData,
     comp: Component,
     opts: (u64, f64, u64),
+    work_cap: Option<u64>,
     f: F,
 ) -> bool
 where
@@ -383,6 +406,11 @@ where
         hctx,
         &mut st.metrics,
         |iters| {
+            let budget = match work_cap {
+                Some(w) => env.budget.sub_budget_with_work(cap_s, w),
+                None => env.budget.sub_budget(cap_s),
+            };
+            let _work_guard = work_cap.map(crate::work::WorkStopGuard::new);
             let req = SubMipReq {
                 orig_problem: env.orig_problem,
                 reduced: &st.reduced,
@@ -392,7 +420,7 @@ where
                 lp_primal: &iter.root_sol.primal,
                 lp_reduced_costs: Some(&iter.root_sol.reduced_costs),
                 max_nodes,
-                budget: env.budget.sub_budget(cap_s),
+                budget,
                 seed,
                 toggles: &env.config.toggles,
             };
@@ -434,12 +462,141 @@ pub(super) fn run_root_rins_submip_polish(
             iter,
             Component::RinsSubmip,
             (80, (rem_total * 0.10).min(0.30 * scale), seed),
+            None,
             |req, iters, sub_lp| try_rins_submip(req, &inc_sol, iters, sub_lp),
         );
         if !improved {
             break;
         }
     }
+}
+
+pub(super) fn run_root_1opt_polish(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    restart_idx: u32,
+    inc_changed: bool,
+    work_cap: Option<u64>,
+) {
+    let (true, Some(inc_sol)) = (iter.has_continuous, st.inc.orig_sol.clone()) else {
+        return;
+    };
+    if work_cap == Some(0) {
+        return;
+    }
+    let polish_calls = st
+        .metrics
+        .telemetry
+        .heuristics
+        .get(Component::Polish1Opt.as_str())
+        .map_or(0, |h| h.calls);
+    let rem_total = env.budget.remaining_secs();
+    if !(restart_idx == 0 || polish_calls == 0 || inc_changed)
+        || rem_total <= 0.15
+        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || st
+            .inc
+            .min_obj
+            .is_none_or(|best_min| gap_closed(best_min, st.root_min_dual))
+    {
+        return;
+    }
+    let scale = heur_time_scale(env);
+    let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
+    run_recorded_heuristic(
+        Component::Polish1Opt,
+        env.config.toggles.is_enabled(Component::Polish1Opt),
+        hctx,
+        &mut st.metrics,
+        |iters| {
+            let cap_s = (rem_total * 0.14).min(0.55 * scale);
+            let budget = match work_cap {
+                Some(w) => env.budget.sub_budget_with_work(cap_s, w),
+                None => env.budget.sub_budget(cap_s),
+            };
+            let _work_guard = work_cap.map(crate::work::WorkStopGuard::new);
+            let pctx = PolishCtx {
+                orig_problem: env.orig_problem,
+                reduced: &st.reduced,
+                map: &st.map,
+                lean_lp: &iter.lean_lp,
+                inc_orig_sol: &inc_sol,
+                budget,
+                seed: env
+                    .config
+                    .seed
+                    .wrapping_add(177 + u64::from(restart_idx) * 37),
+            };
+            polish_binary_incumbent(&pctx, &mut iter.lean_solver, iters)
+        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:polish_1opt"),
+    );
+}
+
+pub(super) fn run_root_2opt_swap_polish(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    restart_phase: (u32, HeurPhase),
+    cap_s: f64,
+    max_lp_repairs: u32,
+    work_cap: Option<u64>,
+) {
+    let (restart_idx, phase) = restart_phase;
+    if work_cap == Some(0) {
+        return;
+    }
+    let Some(inc_sol) = st.inc.orig_sol.clone() else {
+        return;
+    };
+    let rem_total = env.budget.remaining_secs();
+    if rem_total <= 0.08 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        return;
+    }
+    let slice_s = (rem_total * 0.10).min(cap_s);
+    let seed = env
+        .config
+        .seed
+        .wrapping_add(313 + u64::from(restart_idx) * 41);
+    let hctx = root_heur_ctx(phase, st, iter);
+    run_recorded_heuristic(
+        Component::Polish2Opt,
+        env.config.toggles.is_enabled(Component::Polish2Opt),
+        hctx,
+        &mut st.metrics,
+        |iters| {
+            let budget = match work_cap {
+                Some(w) => env.budget.sub_budget_with_work(slice_s, w),
+                None => env.budget.sub_budget(slice_s),
+            };
+            let _work_guard = work_cap.map(crate::work::WorkStopGuard::new);
+            let sctx = SwapPolishCtx {
+                orig_problem: env.orig_problem,
+                reduced: &st.reduced,
+                map: &st.map,
+                lp: &iter.lean_lp,
+                cur_lb: &iter.lean_lp.col_lb,
+                cur_ub: &iter.lean_lp.col_ub,
+                inc_orig_sol: &inc_sol,
+                budget,
+                seed,
+            };
+            if iter.has_continuous {
+                let mut rep = SwapLpRepair {
+                    solver: &mut iter.lean_solver,
+                    basis: None,
+                    reduced_costs: None,
+                    max_repair_calls: max_lp_repairs,
+                    repair_iter_cap: 180,
+                };
+                polish_binary_2opt(&sctx, Some(&mut rep), iters)
+            } else {
+                polish_binary_2opt(&sctx, None, iters)
+            }
+        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:polish_2opt"),
+    );
 }
 
 #[cfg(test)]
