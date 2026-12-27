@@ -7,16 +7,18 @@ use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::{Basis, LpProblem, LpSolution, VarStatus};
 use crate::paranoia::DebugSolution;
-use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
+use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
-use crate::search::heuristics::verify_original_solution;
+pub(super) use crate::search::heur_outcome::{
+    SubMipOutcome, budget_skip_outcome, fixing_rate_pct, solve_compact_submip, solve_submip_raw,
+};
 use crate::search::leaf::{
     debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,
 };
-use crate::search::types::{BoundChange, SearchConfig};
-use crate::search::{BOUND_TOL, LoopControl, TreeEnv, TreeState, run_branch_and_bound};
-use crate::stats::LpTelemetry;
-use crate::toggles::{Component, SolverToggles};
+use crate::search::types::BoundChange;
+use crate::search::{BOUND_TOL, LoopControl, TreeEnv, TreeState};
+use crate::stats::{HeurOutcome, LpTelemetry};
+use crate::toggles::SolverToggles;
 use crate::types::ExactLpDual;
 
 use rins_relax::CompactPropBudget;
@@ -264,113 +266,6 @@ pub(super) struct SubMipCaps {
     pub(super) skip_presolve: bool,
 }
 
-fn run_submip_bnb(
-    req: &SubMipReq<'_>,
-    sub_prob: &crate::search::types::SearchProblem<'_>,
-    sub_budget: Budget,
-    lp_iters: &mut u64,
-    lp_tel: &mut LpTelemetry,
-) -> Option<Vec<f64>> {
-    let sub_cfg = SearchConfig {
-        time_limit_s: sub_budget.remaining_secs(),
-        seed: req.seed,
-        threads: 1,
-        verbose: false,
-        enable_strong_branching: false,
-        enable_heuristics: true,
-        max_nodes: Some(req.max_nodes),
-        allow_submip: false,
-        toggles: req.toggles.without_tree_cuts(),
-        lp_method: crate::lp::LpMethod::DualSimplex,
-        shadow_cut_pool: false,
-    };
-    let sub_out = run_branch_and_bound(sub_prob, &sub_cfg, None, sub_budget, Vec::new(), None);
-    *lp_iters += sub_out.lp_iters;
-    lp_tel.merge(&sub_out.telemetry.lp);
-    sub_out.solution
-}
-
-pub(super) fn solve_submip_raw(
-    req: &SubMipReq<'_>,
-    sub_mip: &MipProblem,
-    caps: SubMipCaps,
-    lp_iters: &mut u64,
-    lp_tel: &mut LpTelemetry,
-) -> Option<Vec<f64>> {
-    let eff_lp_cap = match (req.budget.lp_iter_limit(), caps.local_lp_iter_cap) {
-        (Some(glob), Some(loc)) => Some(glob.saturating_sub(*lp_iters).min(loc)),
-        (Some(glob), None) => Some(glob.saturating_sub(*lp_iters)),
-        (None, Some(loc)) => Some(loc),
-        (None, None) => None,
-    };
-    if eff_lp_cap == Some(0) {
-        return None;
-    }
-    let sub_budget = Budget::from_config(
-        req.budget.is_deterministic(),
-        req.budget.remaining_secs(),
-        Some(req.max_nodes),
-        eff_lp_cap,
-    )
-    .with_work_limit(req.budget.work_limit())
-    .with_clock_scale(req.budget.clock_scale());
-
-    if caps.skip_presolve {
-        if sub_mip.num_vars() > caps.max_vars || sub_mip.num_rows() > caps.max_rows {
-            return None;
-        }
-        let id_map = PresolveMap {
-            orig_num_vars: sub_mip.num_vars(),
-            reduced_to_orig: (0..sub_mip.num_vars()).collect(),
-            fixed_values: vec![None; sub_mip.num_vars()],
-            postsolve_ops: Vec::new(),
-        };
-        let sub_prob = crate::search::types::SearchProblem {
-            orig: sub_mip,
-            reduced: sub_mip,
-            map: &id_map,
-            initial_conflicts: &[],
-        };
-        run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
-    } else {
-        let mut sub_toggles = req.toggles.clone();
-        if sub_mip.num_vars() > 500 {
-            sub_toggles.disable(Component::Probing);
-        }
-        let sub_pre = presolve_mip_with_options(sub_mip, None, sub_budget, &sub_toggles);
-        match sub_pre.status {
-            PresolveStatus::Infeasible => None,
-            PresolveStatus::Solved => sub_pre.fixed_solution,
-            PresolveStatus::Reduced => {
-                if sub_pre.reduced.num_vars() > caps.max_vars
-                    || sub_pre.reduced.num_rows() > caps.max_rows
-                {
-                    return None;
-                }
-                let sub_prob = crate::search::types::SearchProblem {
-                    orig: sub_mip,
-                    reduced: &sub_pre.reduced,
-                    map: &sub_pre.map,
-                    initial_conflicts: &sub_pre.binary_conflicts,
-                };
-                run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
-            }
-        }
-    }
-}
-
-pub(super) fn solve_compact_submip(
-    req: &SubMipReq<'_>,
-    compact: &CompactSubMip,
-    caps: SubMipCaps,
-    lp_iters: &mut u64,
-    lp_tel: &mut LpTelemetry,
-) -> Option<(f64, Vec<f64>)> {
-    let sub_sol = solve_submip_raw(req, &compact.mip, caps, lp_iters, lp_tel)?;
-    let orig_sol = req.map.unmap_solution(&compact.expand(&sub_sol));
-    verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
-}
-
 fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
     if fixed_cnt * 100 >= int_cnt * 60 {
         (12_000, 14_000)
@@ -401,7 +296,7 @@ pub(super) fn compact_submip_for_parent(
     max_vars: usize,
     max_rows: usize,
     large_parent: bool,
-) -> Option<CompactSubMip> {
+) -> Result<CompactSubMip, HeurOutcome> {
     if large_parent {
         rins_relax::build_compact_rins_submip_budgeted(
             reduced,
@@ -422,16 +317,17 @@ fn build_rens_compact_budgeted(
     int_cnt: usize,
     fixed_cnt: &mut usize,
     large_parent: bool,
-) -> Option<(CompactSubMip, usize, usize)> {
+) -> Result<(CompactSubMip, usize, usize), HeurOutcome> {
     let (sub_lb, sub_ub) = bounds;
     let (mv, mr) = rens_caps(int_cnt, *fixed_cnt);
     let compact = compact_submip_for_parent(req.reduced, sub_lb, sub_ub, mv, mr, large_parent);
-    if !large_parent && (compact.is_none() || *fixed_cnt * 100 > int_cnt * 85) {
+    if !large_parent && (compact.is_err() || *fixed_cnt * 100 > int_cnt * 85) {
         let stages: &[(usize, usize)] = if req.reduced.num_vars() <= 4_000 {
             &[(30, 320), (55, 650)]
         } else {
             &[(30, 320)]
         };
+        let mut last_err = compact.as_ref().err().copied();
         for &(pct, max_free) in stages {
             if rins_relax::relax_overfixed_rens_binaries(
                 req,
@@ -444,11 +340,13 @@ fn build_rens_compact_budgeted(
                 continue;
             }
             let (rv, rr) = rens_caps(int_cnt, *fixed_cnt);
-            if let Some(c) =
-                rins_relax::build_compact_rins_submip(req.reduced, sub_lb, sub_ub, rv, rr)
-            {
-                return Some((c, rv, rr));
+            match rins_relax::build_compact_rins_submip(req.reduced, sub_lb, sub_ub, rv, rr) {
+                Ok(c) => return Ok((c, rv, rr)),
+                Err(e) => last_err = Some(e),
             }
+        }
+        if let Err(orig_e) = compact {
+            return Err(last_err.unwrap_or(orig_e));
         }
     }
     compact.map(|c| (c, mv, mr))
@@ -478,18 +376,20 @@ pub(super) fn try_rens_submip(
     req: &SubMipReq<'_>,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
-) -> Option<(f64, Vec<f64>)> {
+) -> SubMipOutcome {
     if req.budget.remaining_secs() <= 0.03 || req.budget.lp_iters_exceeded(*lp_iters) {
-        return None;
+        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
     }
-    let n = req.reduced.num_vars();
-    let reduced_nnz = req.reduced.num_nnz();
+    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
     if !can_scan_neighborhood(n, reduced_nnz) {
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
     }
     let large_parent = is_large_parent(n, reduced_nnz);
     let lp_cap_override = if large_parent {
-        Some(large_parent_lp_cap(req.budget, *lp_iters)?)
+        let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
+            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
+        };
+        Some(cap)
     } else {
         None
     };
@@ -516,21 +416,32 @@ pub(super) fn try_rens_submip(
     }
 
     if int_cnt < 2 || fixed_cnt >= int_cnt || fixed_cnt * 100 < int_cnt * 35 {
-        return None;
+        return SubMipOutcome::skipped(
+            HeurOutcome::SkippedNoDisagreement,
+            fixing_rate_pct(fixed_cnt, int_cnt),
+        );
     }
-    if large_parent {
-        let (max_vars, _) = rens_caps(int_cnt, fixed_cnt);
-        if !large_parent_passes_screen(int_cnt, fixed_cnt, max_vars) {
-            return None;
-        }
+    if large_parent
+        && !large_parent_passes_screen(int_cnt, fixed_cnt, rens_caps(int_cnt, fixed_cnt).0)
+    {
+        return SubMipOutcome::skipped(
+            HeurOutcome::CompactCapExceeded,
+            fixing_rate_pct(fixed_cnt, int_cnt),
+        );
     }
-    let (compact, max_vars, max_rows) = build_rens_compact_budgeted(
+    let (compact, max_vars, max_rows) = match build_rens_compact_budgeted(
         req,
         (&mut sub_lb, &mut sub_ub),
         int_cnt,
         &mut fixed_cnt,
         large_parent,
-    )?;
+    ) {
+        Ok(built) => built,
+        Err(outcome) => {
+            return SubMipOutcome::skipped(outcome, fixing_rate_pct(fixed_cnt, int_cnt));
+        }
+    };
+    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     let large_sub = compact.mip.num_vars() > 3_000;
     let mut sub_req = *req;
     let local_lp_iter_cap = if let Some(lp_cap) = lp_cap_override {
@@ -548,7 +459,7 @@ pub(super) fn try_rens_submip(
         local_lp_iter_cap,
         skip_presolve: compact.mip.num_vars() > 4_000,
     };
-    solve_compact_submip(&sub_req, &compact, caps, lp_iters, lp_tel)
+    solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
@@ -557,18 +468,20 @@ pub(super) fn try_rins_submip(
     inc_orig_sol: &[f64],
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
-) -> Option<(f64, Vec<f64>)> {
+) -> SubMipOutcome {
     if req.budget.remaining_secs() <= 0.02 || req.budget.lp_iters_exceeded(*lp_iters) {
-        return None;
+        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
     }
-    let n = req.reduced.num_vars();
-    let reduced_nnz = req.reduced.num_nnz();
+    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
     if !can_scan_neighborhood(n, reduced_nnz) {
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
     }
     let large_parent = is_large_parent(n, reduced_nnz);
     let lp_cap_override = if large_parent {
-        Some(large_parent_lp_cap(req.budget, *lp_iters)?)
+        let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
+            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
+        };
+        Some(cap)
     } else {
         None
     };
@@ -576,7 +489,7 @@ pub(super) fn try_rins_submip(
     let mut int_vars = collect_rins_int_vars(req, inc_orig_sol);
     let int_cnt = int_vars.len();
     if int_cnt < 4 {
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, None);
     }
     let mut fixed_cnt = 0usize;
     for &(j, inc_val, diff) in &int_vars {
@@ -600,9 +513,11 @@ pub(super) fn try_rins_submip(
     }
 
     if large_parent {
-        let (max_vars, _) = rins_caps(int_cnt, fixed_cnt);
-        if !large_parent_passes_screen(int_cnt, fixed_cnt, max_vars) {
-            return None;
+        if !large_parent_passes_screen(int_cnt, fixed_cnt, rins_caps(int_cnt, fixed_cnt).0) {
+            return SubMipOutcome::skipped(
+                HeurOutcome::CompactCapExceeded,
+                fixing_rate_pct(fixed_cnt, int_cnt),
+            );
         }
     } else {
         rins_relax::relax_overfixed_rins_binaries(
@@ -614,18 +529,22 @@ pub(super) fn try_rins_submip(
         );
     }
 
+    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, fix_pct);
     }
     let (max_vars, max_rows) = rins_caps(int_cnt, fixed_cnt);
-    let compact = compact_submip_for_parent(
+    let compact = match compact_submip_for_parent(
         req.reduced,
         &sub_lb,
         &sub_ub,
         max_vars,
         max_rows,
         large_parent,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(outcome) => return SubMipOutcome::skipped(outcome, fix_pct),
+    };
     let large_sub = compact.mip.num_vars() > 4_000;
     let mut sub_req = *req;
     let local_lp_iter_cap = if let Some(lp_cap) = lp_cap_override {
@@ -643,13 +562,14 @@ pub(super) fn try_rins_submip(
         local_lp_iter_cap,
         skip_presolve: large_sub,
     };
-    solve_compact_submip(&sub_req, &compact, caps, lp_iters, lp_tel)
+    solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::problem::{ConstraintRow, RowSense, Variable};
+    use crate::search::heuristics::verify_original_solution;
 
     #[test]
     fn relaxed_fixing_rins_unfixes_overconstrained_binaries_and_improves_incumbent() {
@@ -746,10 +666,10 @@ mod tests {
         assert_eq!(res_a, res_b, "relaxed-fixing RINS must be deterministic");
         assert!(iters_a <= 1_000, "LP iter budget must be strictly enforced");
         assert!(
-            res_a.is_some(),
+            res_a.solution.is_some(),
             "relaxed-fixing RINS must find a feasible solution"
         );
-        if let Some((obj, sol)) = res_a {
+        if let Some((obj, sol)) = res_a.solution {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!(
                 obj < 20.0 - 1e-6,
@@ -839,10 +759,10 @@ mod tests {
         }
         let compact = rins_relax::build_compact_rins_submip(prob, &lb, &ub, 25, 25);
         assert!(
-            compact.is_some(),
+            compact.is_ok(),
             "bound propagation must collapse 88 vars x 81 rows to <= 22 vars x 21 rows"
         );
-        if let Some(c) = compact {
+        if let Ok(c) = compact {
             assert_eq!(c.mip.num_vars(), 22);
             assert_eq!(c.mip.num_rows(), 21);
         }
@@ -878,9 +798,12 @@ mod tests {
         let mut iters = 0u64;
         let mut tel = LpTelemetry::default();
         let res = try_rens_submip(&req, &mut iters, &mut tel);
-        assert!(res.is_some(), "compact RENS must solve VUB sub-MIP");
+        assert!(
+            res.solution.is_some(),
+            "compact RENS must solve VUB sub-MIP"
+        );
         assert!(iters <= 1_000);
-        if let Some((obj, sol)) = res {
+        if let Some((obj, sol)) = res.solution {
             assert_eq!(verify_original_solution(prob, &sol), Some(obj));
         }
     }
@@ -974,7 +897,7 @@ mod tests {
             rens_iters <= 250,
             "large-parent RENS must use <= 25% of remaining budget (250), used {rens_iters}"
         );
-        if let Some((obj, sol)) = rens_res {
+        if let Some((obj, sol)) = rens_res.solution {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
 
@@ -985,18 +908,22 @@ mod tests {
             rins_iters <= 250,
             "large-parent RINS must use <= 25% of remaining budget (250), used {rins_iters}"
         );
-        if let Some((obj, sol)) = rins_res {
+        if let Some((obj, sol)) = rins_res.solution {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
 
         let mut low_rens_iters = 204u64;
         let mut tel = LpTelemetry::default();
-        assert!(try_rens_submip(&req, &mut low_rens_iters, &mut tel).is_none());
+        let low_rens = try_rens_submip(&req, &mut low_rens_iters, &mut tel);
+        assert!(low_rens.solution.is_none());
+        assert_eq!(low_rens.outcome, HeurOutcome::LpIterLimit);
         assert_eq!(low_rens_iters, 204);
 
         let mut low_rins_iters = 204u64;
         let mut tel = LpTelemetry::default();
-        assert!(try_rins_submip(&req, &inc, &mut low_rins_iters, &mut tel).is_none());
+        let low_rins = try_rins_submip(&req, &inc, &mut low_rins_iters, &mut tel);
+        assert!(low_rins.solution.is_none());
+        assert_eq!(low_rins.outcome, HeurOutcome::LpIterLimit);
         assert_eq!(low_rins_iters, 204);
     }
 }

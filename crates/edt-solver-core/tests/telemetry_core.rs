@@ -80,11 +80,13 @@ fn pdi_base_trace(instance: &str) -> Vec<TraceEvent> {
         TraceEvent::RootBound {
             dual_bound: 50.0,
             elapsed_s: 0.0,
+            work_units: 0,
         },
         TraceEvent::Incumbent {
             node: NodeId(1),
             primal_bound: 100.0,
             elapsed_s: 0.0,
+            work_units: 0,
             source: None,
         },
     ]
@@ -98,6 +100,7 @@ fn dual_bound_pdi_is_strictly_smaller_than_root_only_and_integrates_partial_hear
         primal_bound: Some(100.0),
         dual_bound: Some(90.0),
         elapsed_s: 10.0,
+        work_units: 1_000,
     });
     let mut with_tree_dual = pdi_base_trace("pdi_test");
     with_tree_dual.extend([
@@ -105,12 +108,14 @@ fn dual_bound_pdi_is_strictly_smaller_than_root_only_and_integrates_partial_hear
             node: 20,
             dual_bound: 90.0,
             elapsed_s: 2.0,
+            work_units: 200,
         },
         TraceEvent::Finish {
             status: SolveStatus::TimeLimit,
             primal_bound: Some(100.0),
             dual_bound: Some(90.0),
             elapsed_s: 10.0,
+            work_units: 1_000,
         },
     ]);
 

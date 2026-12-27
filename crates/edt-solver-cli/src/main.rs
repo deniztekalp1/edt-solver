@@ -61,6 +61,16 @@ fn parse_heartbeat_s(raw: &str) -> Result<f64, String> {
     Ok(val)
 }
 
+fn parse_primal_cutoff(raw: &str) -> Result<f64, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --primal-cutoff '{raw}'"))?;
+    if !val.is_finite() {
+        return Err(format!("--primal-cutoff must be finite, got '{raw}'"));
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 struct SolveArgs {
@@ -129,6 +139,9 @@ struct SolveArgs {
     /// Opt-in read-only shadow cut pool study (retains unselected/retired cuts and emits telemetry).
     #[arg(long)]
     shadow_cut_pool: bool,
+    /// Opt-in oracle primal cutoff in original objective space (prunes worse branches without emitting a fake .sol).
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_primal_cutoff)]
+    primal_cutoff: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -305,6 +318,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
             max_bytes: args.replay_trace_max_bytes,
         }),
         shadow_cut_pool: args.shadow_cut_pool,
+        initial_primal_cutoff: args.primal_cutoff,
     };
 
     let mut live_trace = args
@@ -967,5 +981,29 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&json_path).unwrap_or_default());
         assert!(decoded.is_ok(), "atomic --json-out must be valid JSON");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_negative_primal_cutoff_flag() {
+        use super::{Cli, Command};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "edt-solver",
+            "solve",
+            "dummy.mps",
+            "--primal-cutoff",
+            "-42.5",
+        ]);
+        assert!(
+            parsed.is_ok(),
+            "failed to parse --primal-cutoff: {parsed:?}"
+        );
+        if let Ok(cli) = parsed {
+            match cli.command {
+                Command::Solve(args) => assert_eq!(args.primal_cutoff, Some(-42.5)),
+                other => assert!(matches!(other, Command::Solve(_))),
+            }
+        }
     }
 }

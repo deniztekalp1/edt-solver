@@ -1,16 +1,20 @@
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpProblem};
 use crate::search::cdsearch::{CdSearchInput, try_cdsearch};
+use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::local_mip::{
     LocalMipConfig, LocalMipInput, post_lp_local_mip_efforts, pre_lp_local_mip_efforts,
     try_local_mip,
 };
 use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
 use crate::search::root::{RootEnv, RootIterData, RootState};
-use crate::search::submip::relative_gap;
-use crate::search::telemetry::run_timed_heuristic;
+use crate::search::root_heuristics::{accept_root, heur_time_scale, root_heur_ctx};
+use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rins_submip};
+use crate::search::telemetry::{
+    HeurRecordCtx, run_recorded_heuristic, run_recorded_submip_heuristic,
+};
 use crate::search::types::{SearchOutput, gap_closed};
-use crate::stats::{SolveStatus, TraceEvent};
+use crate::stats::{HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
 use crate::toggles::Component;
 
 const LOCAL_MIP_MAX_NNZ: usize = 2_000_000;
@@ -23,9 +27,20 @@ fn dispatch_local_mip(
     lp_solver: Option<&mut DualSimplexSolver>,
     cfg: LocalMipConfig,
 ) {
-    run_timed_heuristic(
+    let phase = if init_x.is_none() {
+        HeurPhase::PreLp
+    } else {
+        HeurPhase::RootPostCut
+    };
+    let dual = st
+        .root_min_dual
+        .is_finite()
+        .then(|| lp.to_orig_obj(st.root_min_dual));
+    let ctx = HeurRecordCtx::root(phase, st.inc.orig_obj, dual);
+    run_recorded_heuristic(
         Component::LocalMip,
         env.config.toggles.is_enabled(Component::LocalMip),
+        ctx,
         &mut st.metrics,
         |iters| {
             let input = LocalMipInput {
@@ -45,7 +60,7 @@ fn dispatch_local_mip(
                 "root:local_mip"
             };
             st.inc
-                .try_accept(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
+                .try_accept_obj(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
         },
     );
 }
@@ -64,13 +79,15 @@ pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, 
     let sub_budget = env
         .budget
         .sub_budget_with_work(env.budget.remaining_secs(), cfg.max_work_units);
-    run_timed_heuristic(
+    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj, None);
+    run_recorded_heuristic(
         Component::PackingHeur,
         enabled,
+        ctx,
         &mut st.metrics,
         |_iters| try_packing_incumbent(env.orig_problem, &st.reduced, &st.map, sub_budget, cfg),
         |sol| {
-            st.inc.try_accept(
+            st.inc.try_accept_obj(
                 env.orig_problem,
                 sol,
                 NodeId(0),
@@ -103,9 +120,11 @@ pub(super) fn run_pre_lp_cdsearch(
         .clamp(20_000_000, 80_000_000);
     let sub_budget = env.budget.sub_budget_with_work(rem, work_cap);
     let init_conflicts = st.init_conflicts.clone();
-    run_timed_heuristic(
+    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj, None);
+    run_recorded_heuristic(
         Component::FeasJump,
         env.config.toggles.is_enabled(Component::FeasJump),
+        ctx,
         &mut st.metrics,
         |iters| {
             let input = CdSearchInput {
@@ -120,7 +139,7 @@ pub(super) fn run_pre_lp_cdsearch(
             try_cdsearch(&input, iters)
         },
         |sol| {
-            st.inc.try_accept(
+            st.inc.try_accept_obj(
                 env.orig_problem,
                 sol,
                 NodeId(0),
@@ -165,7 +184,9 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     st.trace.push(TraceEvent::RootBound {
         dual_bound: dual_orig,
         elapsed_s: env.budget.elapsed_secs(),
+        work_units: crate::work::current(),
     });
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     Some(Box::new(st.metrics.clone().finish(
         SolveStatus::Optimal,
         Some(inc_orig),
@@ -250,4 +271,217 @@ pub(super) fn run_root_local_mip(
         Some(&mut iter.lean_solver),
         cfg,
     );
+}
+
+const fn should_run_pre_lp_feas_jump(
+    num_rows: usize,
+    num_cols: usize,
+    nnz: usize,
+    num_int_vars: usize,
+) -> bool {
+    if num_int_vars == 0 {
+        return false;
+    }
+    num_rows >= 4_000
+        || (num_rows >= 1_500 && (nnz >= 15_000 || num_cols >= 8_000))
+        || (num_rows >= 1_000 && nnz >= 40_000)
+}
+
+fn pre_lp_feas_jump_schedule(nnz: usize) -> [(u64, u64); 2] {
+    let n = nnz as u64;
+    [
+        (701, n.saturating_mul(100).clamp(750_000, 10_000_000)),
+        (1409, n.saturating_mul(250).clamp(1_500_000, 28_000_000)),
+    ]
+}
+
+pub(super) fn run_pre_lp_feas_jump(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lean_lp: &LpProblem,
+    int_vars: &[usize],
+) {
+    if !env.config.enable_heuristics
+        || !env.config.allow_submip
+        || !env.config.toggles.is_enabled(Component::FeasJump)
+        || st.inc.min_obj.is_some()
+        || !should_run_pre_lp_feas_jump(
+            lean_lp.num_rows,
+            lean_lp.num_cols,
+            lean_lp.row_vals.len(),
+            int_vars.len(),
+        )
+    {
+        return;
+    }
+    let rem = env.budget.remaining_secs();
+    if rem <= 0.5 {
+        return;
+    }
+    let cap_s = (rem * 0.06).min(0.30);
+    let pre_lp_budget = env.budget.sub_budget(cap_s);
+    for (seed_offset, max_work_ops) in pre_lp_feas_jump_schedule(lean_lp.row_vals.len()) {
+        if st.inc.min_obj.is_some() || pre_lp_budget.is_time_exceeded() {
+            break;
+        }
+        let best_min_snap = st.inc.min_obj;
+        let hctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj, None);
+        run_recorded_heuristic(
+            Component::FeasJump,
+            true,
+            hctx,
+            &mut st.metrics,
+            |iters| {
+                try_feasibility_jump(
+                    env.orig_problem,
+                    &st.reduced,
+                    &st.map,
+                    lean_lp,
+                    None,
+                    None,
+                    FeasJumpConfig {
+                        max_work_ops,
+                        budget: pre_lp_budget,
+                        seed: env.config.seed.wrapping_add(seed_offset),
+                        best_min_obj: best_min_snap,
+                    },
+                    iters,
+                )
+            },
+            |sol| {
+                st.inc.try_accept_obj(
+                    env.orig_problem,
+                    sol,
+                    NodeId(0),
+                    "root_pre_lp:feas_jump",
+                    env.budget,
+                    st.trace,
+                )
+            },
+        );
+    }
+}
+
+pub(super) fn run_root_submip<F>(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+    comp: Component,
+    opts: (u64, f64, u64),
+    f: F,
+) -> bool
+where
+    F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> SubMipOutcome,
+{
+    let (max_nodes, cap_s, seed) = opts;
+    let src = format!("root:{}", comp.as_str());
+    let mut sub_lp = LpTelemetry::default();
+    let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
+    let improved = run_recorded_submip_heuristic(
+        comp,
+        env.config.toggles.is_enabled(comp),
+        hctx,
+        &mut st.metrics,
+        |iters| {
+            let req = SubMipReq {
+                orig_problem: env.orig_problem,
+                reduced: &st.reduced,
+                map: &st.map,
+                cur_lb: &iter.lp.col_lb,
+                cur_ub: &iter.lp.col_ub,
+                lp_primal: &iter.root_sol.primal,
+                lp_reduced_costs: Some(&iter.root_sol.reduced_costs),
+                max_nodes,
+                budget: env.budget.sub_budget(cap_s),
+                seed,
+                toggles: &env.config.toggles,
+            };
+            f(&req, iters, &mut sub_lp)
+        },
+        |sol| accept_root(env, &mut st.inc, st.trace, sol, &src),
+    );
+    st.metrics.telemetry.lp.merge(&sub_lp);
+    improved
+}
+
+pub(super) fn run_root_rins_submip_polish(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+    restart_idx: u32,
+) {
+    for pass in 0..3u64 {
+        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+            return;
+        };
+        let rem_total = env.budget.remaining_secs();
+        let min_gap = if pass == 0 { 0.0 } else { 0.02 };
+        if rem_total <= 0.2
+            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+            || gap_closed(best_min, st.root_min_dual)
+            || (pass > 0 && relative_gap(best_min, st.root_min_dual) <= min_gap)
+        {
+            return;
+        }
+        let seed = env
+            .config
+            .seed
+            .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
+        let scale = heur_time_scale(env);
+        let improved = run_root_submip(
+            env,
+            st,
+            iter,
+            Component::RinsSubmip,
+            (80, (rem_total * 0.10).min(0.30 * scale), seed),
+            |req, iters, sub_lp| try_rins_submip(req, &inc_sol, iters, sub_lp),
+        );
+        if !improved {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_lp_gate_skips_pure_lps_and_small_fast_models() {
+        assert!(!should_run_pre_lp_feas_jump(50_000, 50_000, 300_000, 0));
+        assert!(!should_run_pre_lp_feas_jump(233, 2_013, 2_745, 2_013));
+        assert!(!should_run_pre_lp_feas_jump(811, 1_276, 3_106, 170));
+        assert!(!should_run_pre_lp_feas_jump(326, 6_080, 30_975, 6_080));
+        assert!(!should_run_pre_lp_feas_jump(32, 4_484, 44_211, 4_484));
+        assert!(!should_run_pre_lp_feas_jump(1_388, 2_376, 4_752, 2_376));
+        assert!(!should_run_pre_lp_feas_jump(1_153, 1_704, 3_408, 1_704));
+    }
+
+    #[test]
+    fn pre_lp_gate_triggers_on_medium_dense_and_large_milps() {
+        assert!(should_run_pre_lp_feas_jump(1_820, 4_150, 18_200, 4_150));
+        assert!(should_run_pre_lp_feas_jump(2_421, 72_732, 215_720, 72_732));
+        assert!(should_run_pre_lp_feas_jump(3_132, 10_210, 175_784, 10_210));
+        assert!(should_run_pre_lp_feas_jump(5_828, 4_618, 28_049, 4_618));
+        assert!(should_run_pre_lp_feas_jump(43_305, 47_426, 262_251, 47_426));
+        assert!(should_run_pre_lp_feas_jump(
+            99_583, 128_968, 495_882, 128_968
+        ));
+        assert!(should_run_pre_lp_feas_jump(1_000, 2_000, 40_000, 500));
+        assert!(!should_run_pre_lp_feas_jump(999, 2_000, 40_000, 500));
+    }
+
+    #[test]
+    fn pre_lp_schedule_is_deterministic_bounded_and_escalating() {
+        let small = pre_lp_feas_jump_schedule(1_000);
+        assert_eq!(small, [(701, 750_000), (1409, 1_500_000)]);
+
+        let mid = pre_lp_feas_jump_schedule(20_000);
+        assert_eq!(mid, [(701, 2_000_000), (1409, 5_000_000)]);
+
+        let huge = pre_lp_feas_jump_schedule(500_000);
+        assert_eq!(huge, [(701, 10_000_000), (1409, 28_000_000)]);
+        assert!(huge[0].1 < huge[1].1);
+        assert_ne!(huge[0].0, huge[1].0);
+    }
 }

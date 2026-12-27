@@ -1,6 +1,5 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
-use crate::budget::Budget;
 use crate::cuts::{CutId, RootCutCache, RoundHeurHook, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
@@ -12,7 +11,7 @@ use crate::profiler::ComponentProfiler;
 pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
 use crate::replay_trace::ReplayTrace;
 use crate::search::bound_chain::BoundChain;
-use crate::search::heuristics::verify_original_solution;
+pub(super) use crate::search::telemetry::IncumbentTracker;
 use crate::search::{BOUND_TOL, INT_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
@@ -50,6 +49,8 @@ pub struct SearchConfig {
     pub lp_method: LpMethod,
     /// Opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
     pub shadow_cut_pool: bool,
+    /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
+    pub initial_primal_cutoff: Option<f64>,
 }
 
 /// Output produced by the B&B engine (in original problem space).
@@ -302,65 +303,6 @@ impl PseudocostVariance {
                     && (self.m2[d][col] / f64::from(c - 1)).max(0.0).sqrt()
                         > VARIANCE_REL_STD_THRESHOLD * mean
             })
-    }
-}
-
-#[derive(Default)]
-pub(super) struct IncumbentTracker {
-    pub(super) min_obj: Option<f64>,
-    pub(super) orig_obj: Option<f64>,
-    pub(super) orig_sol: Option<Vec<f64>>,
-}
-
-impl IncumbentTracker {
-    pub(super) fn try_accept(
-        &mut self,
-        orig_problem: &MipProblem,
-        orig_vals: Vec<f64>,
-        node_id: NodeId,
-        source: &str,
-        budget: Budget,
-        trace: &mut TraceLog<'_>,
-    ) -> bool {
-        self.try_accept_opt_trace(
-            orig_problem,
-            orig_vals,
-            node_id,
-            source,
-            budget,
-            Some(trace),
-        )
-    }
-
-    pub(super) fn try_accept_opt_trace(
-        &mut self,
-        orig_problem: &MipProblem,
-        orig_vals: Vec<f64>,
-        node_id: NodeId,
-        source: &str,
-        budget: Budget,
-        trace: Option<&mut TraceLog<'_>>,
-    ) -> bool {
-        let Some(orig_obj) = verify_original_solution(orig_problem, &orig_vals) else {
-            return false;
-        };
-        let min_obj = to_min_obj(orig_problem.obj_sense, orig_obj);
-        let improved = self.min_obj.is_none_or(|best| min_obj < best - 1e-9);
-        if improved {
-            self.min_obj = Some(min_obj);
-            self.orig_obj = Some(orig_obj);
-            self.orig_sol = Some(orig_vals);
-            if let Some(tr) = trace {
-                tr.push(TraceEvent::Incumbent {
-                    node: node_id,
-                    primal_bound: orig_obj,
-                    elapsed_s: budget.elapsed_secs(),
-                    source: Some(source.to_string()),
-                });
-            }
-            return true;
-        }
-        false
     }
 }
 

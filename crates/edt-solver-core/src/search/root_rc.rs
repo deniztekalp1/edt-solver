@@ -19,11 +19,11 @@ use crate::search::obj_prop_clique::{
 };
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
-use crate::search::telemetry::run_timed_heuristic;
+use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
 use crate::search::types::{
     CutHook, CutHookArgs, SearchOutput, gap_closed, is_integer_feasible, round_min_dual,
 };
-use crate::stats::SolveStatus;
+use crate::stats::{HeurPhase, SolveStatus};
 use crate::toggles::Component;
 
 pub(super) enum RestartAction {
@@ -134,14 +134,22 @@ pub(super) fn run_root_rc_fix_loop(
 
 fn finish_root_rc_optimal(st: &mut RootState<'_, '_>) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_bound += 1;
-    Box::new(st.metrics.clone().finish(
-        SolveStatus::Optimal,
-        st.inc.orig_obj,
-        st.inc.orig_obj,
-        st.inc.orig_sol.take(),
-        1,
-        st.trace.events(),
-    ))
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+    let (status, pb, db, sol) = if let Some(p) = st.inc.orig_obj {
+        (
+            SolveStatus::Optimal,
+            Some(p),
+            Some(p),
+            st.inc.orig_sol.take(),
+        )
+    } else {
+        (SolveStatus::Infeasible, None, None, None)
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, sol, 1, st.trace.events()),
+    )
 }
 
 fn ensure_root_conflict_graph(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, iter: &RootIterData) {
@@ -200,15 +208,7 @@ fn run_root_obj_prop_step(
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
             st.metrics.telemetry.search.obj_prop_pruned += 1;
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            Err(Box::new(st.metrics.clone().finish(
-                SolveStatus::Optimal,
-                st.inc.orig_obj,
-                st.inc.orig_obj,
-                st.inc.orig_sol.take(),
-                1,
-                st.trace.events(),
-            )))
+            Err(finish_root_rc_optimal(st))
         }
         ObjPropStatus::Feasible { cutoff_tightened } if cutoff_tightened => {
             if let Some(dbg) = dbg_better {
@@ -261,17 +261,7 @@ fn resolve_rc_lp_step(
         .lp
         .merge(&iter.lp_solver.take_telemetry());
     match next_sol.status {
-        LpStatus::Infeasible => {
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            Err(Box::new(st.metrics.clone().finish(
-                SolveStatus::Optimal,
-                st.inc.orig_obj,
-                st.inc.orig_obj,
-                st.inc.orig_sol.take(),
-                1,
-                st.trace.events(),
-            )))
-        }
+        LpStatus::Infeasible => Err(finish_root_rc_optimal(st)),
         LpStatus::Optimal => {
             iter.root_sol = next_sol;
             if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
@@ -399,15 +389,7 @@ fn run_rc_recut(
         sol
     };
     if matches!(after_c.status, LpStatus::Infeasible | LpStatus::DualCutoff) {
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
-        return Some(Box::new(st.metrics.clone().finish(
-            SolveStatus::Optimal,
-            st.inc.orig_obj,
-            st.inc.orig_obj,
-            st.inc.orig_sol.take(),
-            1,
-            st.trace.events(),
-        )));
+        return Some(finish_root_rc_optimal(st));
     }
     if after_c.status == LpStatus::Optimal {
         iter.root_sol = after_c;
@@ -446,9 +428,15 @@ fn run_rc_rins_dive(
         return;
     }
     let best_min_snap = st.inc.min_obj;
-    run_timed_heuristic(
+    let dual = st
+        .root_min_dual
+        .is_finite()
+        .then(|| iter.lp.to_orig_obj(st.root_min_dual));
+    let hctx = HeurRecordCtx::root(HeurPhase::RootPostCut, st.inc.orig_obj, dual);
+    run_recorded_heuristic(
         Component::RinsDive,
         env.config.toggles.is_enabled(Component::RinsDive),
+        hctx,
         &mut st.metrics,
         |iters| {
             let rctx = HeurCtx {
@@ -470,7 +458,7 @@ fn run_rc_rins_dive(
             try_rins_dive(&rctx, &mut iter.lp_solver, &inc_sol, iters)
         },
         |sol| {
-            st.inc.try_accept(
+            st.inc.try_accept_obj(
                 env.orig_problem,
                 sol,
                 NodeId(0),
@@ -527,14 +515,7 @@ pub(super) fn try_root_restart(
         .profiler
         .record(ProfileComponent::RootRestartPresolve, rp_mark);
     match re_pre.status {
-        PresolveStatus::Infeasible => RestartAction::Finished(Box::new(st.metrics.clone().finish(
-            SolveStatus::Optimal,
-            st.inc.orig_obj,
-            st.inc.orig_obj,
-            st.inc.orig_sol.take(),
-            1,
-            st.trace.events(),
-        ))),
+        PresolveStatus::Infeasible => RestartAction::Finished(finish_root_rc_optimal(st)),
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
                 let orig_vals = st.map.unmap_solution(&sub_sol);
@@ -547,14 +528,7 @@ pub(super) fn try_root_restart(
                     st.trace,
                 );
             }
-            RestartAction::Finished(Box::new(st.metrics.clone().finish(
-                SolveStatus::Optimal,
-                st.inc.orig_obj,
-                st.inc.orig_obj,
-                st.inc.orig_sol.take(),
-                1,
-                st.trace.events(),
-            )))
+            RestartAction::Finished(finish_root_rc_optimal(st))
         }
         PresolveStatus::Reduced => {
             if re_pre.reduced.num_vars() < st.reduced.num_vars() {

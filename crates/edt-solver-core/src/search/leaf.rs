@@ -284,10 +284,11 @@ fn finish_root_pruned(
     extra_cuts_s: f64,
     by_bound: bool,
 ) -> Option<Box<SearchOutput>> {
-    if by_bound && st.inc.orig_obj.is_none() {
+    if by_bound && st.inc.min_obj.is_none() {
         return None;
     }
     st.metrics.cuts_s += extra_cuts_s;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     if by_bound {
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
     } else {
@@ -402,15 +403,20 @@ pub(super) fn try_finish_integral_root(
     };
     let accepted = accept_root_leaf(env, st, orig_vals, "root:lp_integral");
     if !(accepted || (restart_idx > 0 && st.inc.orig_obj.is_some())) {
+        if st.inc.min_obj.is_some() && st.inc.orig_obj.is_none() {
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
+        }
         return None;
     }
     let obj = st.inc.orig_obj.unwrap_or(sol.obj_value);
     st.metrics.cuts_s += extra_cuts_s;
     st.metrics.telemetry.search.nodes_integral += 1;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     if restart_idx == 0 {
         st.trace.push(TraceEvent::RootBound {
             dual_bound: obj,
             elapsed_s: env.budget.elapsed_secs(),
+            work_units: crate::work::current(),
         });
         st.trace
             .seed_dual_bound(to_min_obj(env.orig_problem.obj_sense, obj));
@@ -513,6 +519,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         }
     }
 

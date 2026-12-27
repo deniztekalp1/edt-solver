@@ -4,6 +4,7 @@ use crate::index::ColIdx;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, VarType, Variable};
 use crate::search::BOUND_TOL;
 use crate::search::submip::SubMipReq;
+use crate::stats::HeurOutcome;
 
 const RINS_MAX_UNFIXED_BINS: usize = 350;
 const PROP_MAX_PASSES: usize = 6;
@@ -478,7 +479,7 @@ fn build_compact_rows(
     prop_lb: &[f64],
     prop_ub: &[f64],
     max_active_rows: usize,
-) -> Option<Vec<ConstraintRow>> {
+) -> Result<Vec<ConstraintRow>, HeurOutcome> {
     let mut rows = Vec::new();
     let mut remaining = super::MAX_COMPACT_NNZ;
     for row in &reduced.rows {
@@ -525,7 +526,7 @@ fn build_compact_rows(
         if cols.is_empty() {
             if (lhs.is_finite() && lhs > PROP_FEAS_TOL) || (rhs.is_finite() && rhs < -PROP_FEAS_TOL)
             {
-                return None;
+                return Err(HeurOutcome::Infeasible);
             }
             continue;
         }
@@ -535,9 +536,11 @@ fn build_compact_rows(
             continue;
         }
         if rows.len() >= max_active_rows {
-            return None;
+            return Err(HeurOutcome::CompactCapExceeded);
         }
-        remaining = remaining.checked_sub(cols.len())?;
+        remaining = remaining
+            .checked_sub(cols.len())
+            .ok_or(HeurOutcome::CompactCapExceeded)?;
         rows.push(ConstraintRow {
             name: row.name.clone(),
             sense: row.sense,
@@ -547,7 +550,7 @@ fn build_compact_rows(
             vals,
         });
     }
-    Some(rows)
+    Ok(rows)
 }
 
 /// Propagates fixed bounds, substitutes all fixed columns (`ub - lb <= BOUND_TOL`)
@@ -559,7 +562,7 @@ pub(in crate::search) fn build_compact_rins_submip(
     ub: &[f64],
     max_free_vars: usize,
     max_active_rows: usize,
-) -> Option<CompactSubMip> {
+) -> Result<CompactSubMip, HeurOutcome> {
     build_compact_rins_submip_budgeted(
         reduced,
         lb,
@@ -577,11 +580,11 @@ pub(super) fn build_compact_rins_submip_budgeted(
     max_free_vars: usize,
     max_active_rows: usize,
     budget: CompactPropBudget,
-) -> Option<CompactSubMip> {
+) -> Result<CompactSubMip, HeurOutcome> {
     let mut prop_lb = lb.to_vec();
     let mut prop_ub = ub.to_vec();
     if !propagate_submip_bounds(reduced, &mut prop_lb, &mut prop_ub, budget) {
-        return None;
+        return Err(HeurOutcome::Infeasible);
     }
 
     let n = reduced.num_vars();
@@ -600,7 +603,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
         } else {
             let sub_j = sub_to_red.len();
             if sub_j >= max_free_vars {
-                return None;
+                return Err(HeurOutcome::CompactCapExceeded);
             }
             red_to_sub[j] = sub_j;
             sub_to_red.push(j);
@@ -615,7 +618,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
         }
     }
     if sub_to_red.is_empty() || !obj_offset.is_finite() {
-        return None;
+        return Err(HeurOutcome::SkippedNoDisagreement);
     }
 
     let rows = build_compact_rows(
@@ -634,7 +637,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
         vars,
         rows,
     );
-    Some(CompactSubMip {
+    Ok(CompactSubMip {
         mip,
         sub_to_red,
         fixed_vals,
@@ -858,8 +861,8 @@ mod tests {
 
         let partial = build_compact_rins_submip_budgeted(&prob, &lb, &ub, 30, 30, tight);
         let full = build_compact_rins_submip(&prob, &lb, &ub, 30, 30);
-        assert!(partial.is_some() && full.is_some());
-        if let (Some(partial), Some(full)) = (partial, full) {
+        assert!(partial.is_ok() && full.is_ok());
+        if let (Ok(partial), Ok(full)) = (partial, full) {
             assert_eq!(full.mip.num_vars(), 1);
             assert_eq!(partial.mip.num_vars(), 17);
         }

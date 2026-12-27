@@ -156,6 +156,7 @@ fn incumbent_trace_event_serde_preserves_source_and_stays_backward_compatible() 
         node: edt_solver_core::index::NodeId(7),
         primal_bound: 9.0,
         elapsed_s: 1.5,
+        work_units: 420,
         source: Some("tree:rins_submip".to_string()),
     };
     let encoded = serde_json::to_string(&with_src).unwrap_or_default();
