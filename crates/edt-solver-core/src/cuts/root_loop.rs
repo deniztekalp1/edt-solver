@@ -65,6 +65,7 @@ struct RoundMeta {
     cut_work_start: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum CutRoundFlow {
     Continue,
     Break(RootCutStopReason),
@@ -309,14 +310,22 @@ fn handle_cut_round_outcome(
                 CutRoundFlow::Break(RootCutStopReason::DualCutoffUncertified)
             }
         }
-        _ => {
+        status @ (LpStatus::TimeLimit
+        | LpStatus::IterationLimit
+        | LpStatus::Unbounded
+        | LpStatus::NumericalError) => {
             revert_appended_rows(target.lp, target.basis, rollback_meta.0, rollback_meta.1);
             for id in target.cache.active.truncate_to_lp_rows(rollback_meta.0) {
                 target.cache.pool.retire_from_lp(id, opt_ctx.pool_enabled);
             }
             let keep = rollback_meta.0.saturating_sub(opt_ctx.orig_num_rows);
             state.cut_families.truncate(keep);
-            CutRoundFlow::Break(RootCutStopReason::LpRollback)
+            let reason = if matches!(status, LpStatus::TimeLimit | LpStatus::IterationLimit) {
+                RootCutStopReason::Budget
+            } else {
+                RootCutStopReason::LpRollback
+            };
+            CutRoundFlow::Break(reason)
         }
     }
 }
@@ -623,4 +632,275 @@ pub(crate) fn run_root_cut_loop_profiled(
         returned_early,
         pctx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuts::{CutConfig, CutLocation, CutScope};
+    use crate::index::ColIdx;
+    use crate::lp::solve_lp;
+    use crate::presolve::PresolveMap;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+
+    fn fixed_charge_fixture() -> (MipProblem, PresolveMap) {
+        let prob = MipProblem::new(
+            "budget_stop_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "z0".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 10.0,
+                },
+                Variable {
+                    name: "z1".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 10.0,
+                },
+                Variable {
+                    name: "z2".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 10.0,
+                },
+                Variable {
+                    name: "y0".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 4.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "y1".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 4.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "y2".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 4.0,
+                    obj: 1.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "demand".into(),
+                    sense: RowSense::Ge,
+                    lhs: 5.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(3), ColIdx(4), ColIdx(5)],
+                    vals: vec![1.0, 1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "vub0".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(3), ColIdx(0)],
+                    vals: vec![1.0, -4.0],
+                },
+                ConstraintRow {
+                    name: "vub1".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(4), ColIdx(1)],
+                    vals: vec![1.0, -4.0],
+                },
+                ConstraintRow {
+                    name: "vub2".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(5), ColIdx(2)],
+                    vals: vec![1.0, -4.0],
+                },
+            ],
+        );
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        (prob, map)
+    }
+
+    fn assert_interrupted_status_outcome(status: LpStatus, expected_reason: RootCutStopReason) {
+        let (prob, map) = fixed_charge_fixture();
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let base_sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(base_sol.status, LpStatus::Optimal);
+        let orig_rows = lp.num_rows;
+        let orig_infeas = lp.trivially_infeasible;
+
+        let mut basis = base_sol.basis.clone();
+        let mut cache = RootCutCache::default();
+        cache.ensure_generation(0, orig_rows);
+
+        lp.add_row(&[0, 1, 2], &[-1.0, -1.0, -1.0], f64::NEG_INFINITY, -2.0);
+        basis.extend_for_new_rows(lp.num_cols, 1);
+        let cut_id = cache
+            .pool
+            .insert_lp_row(&lp, orig_rows, "cmir", CutScope::Global, true);
+        assert!(cut_id.is_some());
+        let Some(cut_id) = cut_id else {
+            return;
+        };
+        cache.active.push(cut_id);
+
+        let is_int = vec![true, true, true, false, false, false];
+        let mut state =
+            CutLoopState::new(&lp, &base_sol.primal, &is_int, orig_rows, f64::NEG_INFINITY);
+        let cfg = CutConfig {
+            budget: Budget::deterministic(None, Some(10)),
+            ..CutConfig::default()
+        };
+        let env = CutEnv {
+            reduced: &prob,
+            map: &map,
+            debug_sol: None,
+            cut_cfg: &cfg,
+        };
+        let opt_ctx = OptimalRoundCtx {
+            orig_num_rows: orig_rows,
+            base_max_rounds: cfg.max_rounds,
+            round: 0,
+            pool_enabled: true,
+            cutoff_enabled: false,
+            obj_sense: prob.obj_sense,
+            cut_work_start: 0,
+            is_int: &is_int,
+            round_budget: &cfg.budget,
+            time_budget_s: cfg.time_budget_s,
+        };
+        let solver = DualSimplexSolver::new(&lp, true);
+        let mut interrupted_sol = base_sol;
+        interrupted_sol.status = status;
+        let applied = AppliedRound {
+            added: 1,
+            first_new_row: orig_rows,
+            mean_efficacy: 0.5,
+            row_efficacies: vec![0.5],
+            families: vec![("cmir", 1)],
+            row_families: vec!["cmir"],
+        };
+        let mut lp_iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
+        let mut profiler = ComponentProfiler::default();
+        let mut best_root_cut_obj = f64::NEG_INFINITY;
+        let mut pctx = CutLoopProfileCtx {
+            lp_iters: &mut lp_iters,
+            telemetry: &mut telemetry,
+            profiler: &mut profiler,
+            best_root_cut_obj: &mut best_root_cut_obj,
+            trace: None,
+            primal_orig: None,
+            shadow: None,
+            final_lp: None,
+            model_generation: 0,
+            cur_inc_min_obj: None,
+            use_cutoff_scope: false,
+            round_heur: None,
+        };
+        let mut target = RoundTarget {
+            lp: &mut lp,
+            basis: &mut basis,
+            cache: &mut cache,
+        };
+        let flow = handle_cut_round_outcome(
+            &env,
+            &opt_ctx,
+            &mut target,
+            &mut state,
+            (solver, interrupted_sol, &applied),
+            (orig_rows, orig_infeas),
+            &mut pctx,
+        );
+        assert_eq!(flow, CutRoundFlow::Break(expected_reason));
+        assert_eq!(lp.num_rows, orig_rows);
+        assert_eq!(basis.basic_vars.len(), orig_rows);
+        assert_eq!(basis.var_status.len(), lp.num_cols + orig_rows);
+        assert_eq!(cache.active.row_cuts, []);
+        assert_eq!(state.cut_families, Vec::<&str>::new());
+        assert!(matches!(
+            cache.pool.get(cut_id).map(|c| c.location),
+            Some(CutLocation::Pooled { .. })
+        ));
+    }
+
+    #[test]
+    fn lp_budget_limits_revert_rows_and_report_budget_while_errors_report_lp_rollback() {
+        assert_interrupted_status_outcome(LpStatus::IterationLimit, RootCutStopReason::Budget);
+        assert_interrupted_status_outcome(LpStatus::TimeLimit, RootCutStopReason::Budget);
+        assert_interrupted_status_outcome(LpStatus::NumericalError, RootCutStopReason::LpRollback);
+        assert_interrupted_status_outcome(LpStatus::Unbounded, RootCutStopReason::LpRollback);
+    }
+
+    #[test]
+    fn root_cut_loop_iteration_limit_reverts_rows_and_records_budget_stop_reason() {
+        let (prob, map) = fixed_charge_fixture();
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let sol0 = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+        let orig_rows = lp.num_rows;
+
+        let mut basis = sol0.basis;
+        let mut cache = RootCutCache::default();
+        let mut lp_iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
+        let mut profiler = ComponentProfiler::default();
+        let mut best_root_cut_obj = f64::NEG_INFINITY;
+        let cfg = CutConfig {
+            budget: Budget::deterministic(None, Some(1)),
+            ..CutConfig::default()
+        };
+        let env = CutEnv {
+            reduced: &prob,
+            map: &map,
+            debug_sol: None,
+            cut_cfg: &cfg,
+        };
+        let mut pctx = CutLoopProfileCtx {
+            lp_iters: &mut lp_iters,
+            telemetry: &mut telemetry,
+            profiler: &mut profiler,
+            best_root_cut_obj: &mut best_root_cut_obj,
+            trace: None,
+            primal_orig: None,
+            shadow: None,
+            final_lp: None,
+            model_generation: 0,
+            cur_inc_min_obj: None,
+            use_cutoff_scope: false,
+            round_heur: None,
+        };
+        let added = run_root_cut_loop_profiled(
+            &env,
+            &mut lp,
+            &mut basis,
+            &mut cache,
+            &sol0.primal,
+            &mut pctx,
+        );
+        assert_eq!(added, 0);
+        assert_eq!(lp.num_rows, orig_rows);
+        assert_eq!(cache.active.row_cuts, []);
+        assert_eq!(telemetry.search.root_cut_rounds, 1);
+        assert_eq!(
+            telemetry.search.root_cut_stop_reason,
+            Some(RootCutStopReason::Budget)
+        );
+    }
 }
