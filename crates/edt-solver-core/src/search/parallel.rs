@@ -1,9 +1,9 @@
-use crate::budget::{Budget, is_interrupted};
+use crate::budget::is_interrupted;
 use crate::index::NodeId;
-use crate::lp::LpStatus;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
+use crate::search::heur_outcome::maybe_run_parallel_rins;
 use crate::search::node_lp::build_node_lp_config;
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, ParallelSepCandidate, RoundParams, SlotInput, SlotStep,
@@ -12,14 +12,11 @@ use crate::search::parallel_pool::{
 use crate::search::restart::{
     NodeSelectionMode, max_plunge_depth_for_mode, select_node_mode, within_best_bound_frontier,
 };
-use crate::search::submip::{SubMipReq, try_rins_submip};
-use crate::search::telemetry::run_timed_heuristic;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::maybe_separate_tree_cuts_parallel;
 use crate::search::types::{SearchNode, gap_closed};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
-use crate::stats::{LpTelemetry, SolveStatus};
-use crate::toggles::Component;
+use crate::stats::SolveStatus;
 
 fn assign_node_id(st: &mut TreeState<'_, '_>, node: &mut SearchNode) {
     if node.id == NodeId(0) {
@@ -86,6 +83,7 @@ fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
         {
             return Some(p_node);
         }
+        st.record_pruned_node_weight(p_node.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
     }
     let top = st.open_nodes.pop()?;
@@ -93,7 +91,10 @@ fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
         && gap_closed(best_min, top.dual_bound)
     {
         st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
-        st.open_nodes.clear();
+        st.record_pruned_node_weight(top.depth);
+        while let Some(n2) = st.open_nodes.pop() {
+            st.record_pruned_node_weight(n2.depth);
+        }
         return None;
     }
     Some(top)
@@ -118,6 +119,7 @@ fn fill_virtual_slots(
                 occupied.push((v, node));
                 continue;
             }
+            st.record_pruned_node_weight(node.depth);
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
             st.carry_steps[v] = 0;
         }
@@ -308,11 +310,13 @@ fn merge_single_step(
 
     match step.kind {
         SlotStepKind::FbbtInfeasible(node) => {
+            st.record_pruned_node_weight(step.depth);
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             learn_fbbt_conflict(env, st, &node);
             false
         }
         SlotStepKind::CutoffPruned => {
+            st.record_pruned_node_weight(step.depth);
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
             false
         }
@@ -322,6 +326,7 @@ fn merge_single_step(
             node_lb,
             node_ub,
         } => {
+            st.record_pruned_node_weight(step.depth);
             st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             if st.handle_lp_infeasible(
                 env,
@@ -413,10 +418,12 @@ fn merge_optimal_step(
                 "tree:lp_integral",
                 env.budget,
             );
+            st.record_pruned_node_weight(depth);
             st.metrics.telemetry.search.nodes_integral += 1;
             false
         }
         OptimalStepOutcome::PrunedByBound => {
+            st.record_pruned_node_weight(depth);
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
             false
         }
@@ -426,6 +433,7 @@ fn merge_optimal_step(
                 .min_obj
                 .is_some_and(|bm| gap_closed(bm, sibling.dual_bound))
             {
+                st.record_pruned_node_weight(sibling.depth);
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
             } else {
                 assign_node_id(st, &mut sibling);
@@ -449,6 +457,7 @@ fn store_carried_plunge(
         .min_obj
         .is_some_and(|bm| gap_closed(bm, carry.dual_bound))
     {
+        st.record_pruned_node_weight(carry.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.carry_steps[slot_idx] = 0;
         return;
@@ -525,6 +534,7 @@ fn merge_virtual_slot_outcomes(
     }
 
     if global_infeas_triggered {
+        st.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return (true, sep_candidates);
     }
@@ -555,97 +565,10 @@ fn merge_virtual_slot_outcomes(
     (false, sep_candidates)
 }
 
-fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
-    if !env.config.enable_heuristics
-        || !env.config.allow_submip
-        || st.nodes_processed < st.next_par_rins_nodes
-    {
-        return;
-    }
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
-        return;
-    };
-    st.next_par_rins_nodes = st.next_par_rins_nodes.saturating_mul(2);
-    let rem_r = env.budget.remaining_secs();
-    if rem_r <= 0.35
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || !env.config.toggles.is_enabled(Component::RinsSubmip)
-    {
-        return;
-    }
-    let Some(top) = st.open_nodes.peek().cloned() else {
-        return;
-    };
-    if st
-        .inc
-        .min_obj
-        .is_none_or(|best_min| gap_closed(best_min, top.dual_bound))
-    {
-        return;
-    }
-    let top_id = top.id;
-    let Some((r_sol, r_lb, r_ub)) = st.solve_top_node_lp_for_rins(env, &top) else {
-        return;
-    };
-    if r_sol.status == LpStatus::Optimal && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        let rins_time = (rem_r * 0.08).min(0.25);
-        let rins_budget = match env.budget.lp_iter_limit() {
-            Some(lim) => {
-                let rem_iters = lim.saturating_sub(st.metrics.lp_iters);
-                if rem_iters == 0 {
-                    return;
-                }
-                Budget::from_config(
-                    env.budget.is_deterministic(),
-                    rins_time,
-                    Some(60),
-                    Some(rem_iters),
-                )
-                .with_work_limit(env.budget.work_limit())
-                .with_clock_scale(env.budget.clock_scale())
-            }
-            None => env.budget.sub_budget(rins_time),
-        };
-        let mut sub_lp = LpTelemetry::default();
-        run_timed_heuristic(
-            Component::RinsSubmip,
-            true,
-            &mut st.metrics,
-            |iters| {
-                let req = SubMipReq {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    cur_lb: &r_lb,
-                    cur_ub: &r_ub,
-                    lp_primal: &r_sol.primal,
-                    lp_reduced_costs: Some(&r_sol.reduced_costs),
-                    max_nodes: 60,
-                    budget: rins_budget,
-                    seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
-                    toggles: &env.config.toggles,
-                };
-                try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
-            },
-            |sol| {
-                st.inc.try_accept(
-                    env.orig_problem,
-                    sol,
-                    top_id,
-                    "tree:rins_submip",
-                    env.budget,
-                    st.trace,
-                )
-            },
-        );
-        st.fathom_unresolved_nodes();
-        st.metrics.telemetry.lp.merge(&sub_lp);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::Budget;
     use crate::index::ColIdx;
     use crate::lp::LpConfig;
     use crate::presolve::PresolveMap;
@@ -737,6 +660,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
             orig: &prob,

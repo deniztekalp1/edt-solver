@@ -285,6 +285,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         && gap_closed(best_min, cur_dual)
     {
         st.metrics.telemetry.search.nodes_pruned_bound += st.total_open_nodes() as u64;
+        st.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
@@ -307,6 +308,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         });
         paranoia_assert_node_not_pruned(dbg_better, "search_restart_root_fbbt_infeasible");
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+        st.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
@@ -342,6 +344,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     }
 
     st.clear_all_open_nodes();
+    st.pruned_tree_weight = 0.0;
     push_domain_fixed_child(
         st,
         None,
@@ -503,6 +506,7 @@ pub(super) fn seed_root_children(
             extra_deductions,
         } => {
             if !st.apply_sb_common_deductions(env, None, &extra_deductions, true, dbg_in_root) {
+                st.record_pruned_node_weight(0);
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 return false;
             }
@@ -525,15 +529,18 @@ pub(super) fn seed_root_children(
             extra_deductions,
         } => {
             if !st.apply_sb_common_deductions(env, None, &extra_deductions, true, dbg_in_root) {
+                st.record_pruned_node_weight(0);
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 return false;
             }
             let child_dual = st.root_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
             if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
                 paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_domain_fixed_cutoff");
+                st.record_pruned_node_weight(0);
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
                 return false;
             }
+            st.record_pruned_node_weight(1);
             push_domain_fixed_child(
                 st,
                 Some(NodeId(0)),
@@ -552,6 +559,7 @@ pub(super) fn seed_root_children(
         }
         BranchDecision::Infeasible { from_cutoff } => {
             paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_both_pruned");
+            st.record_pruned_node_weight(0);
             if from_cutoff {
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
             } else {
@@ -889,6 +897,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
             orig: &prob,

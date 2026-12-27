@@ -1,4 +1,4 @@
-use crate::budget::{Budget, is_interrupted};
+use crate::budget::Budget;
 use crate::index::NodeId;
 use crate::lp::{Basis, LpConfig, LpSolution, NodeBasis};
 use crate::problem::MipProblem;
@@ -472,15 +472,20 @@ impl TreeState<'_, '_> {
         self.carry_steps.fill(0);
     }
 
+    #[inline]
+    pub(super) fn record_pruned_node_weight(&mut self, depth: u32) {
+        add_pruned_weight(&mut self.pruned_tree_weight, depth);
+    }
+
     pub(super) fn fathom_carried_plunge(&mut self) {
         let Some(best_min) = self.inc.min_obj else {
             return;
         };
         for (v, slot) in self.carried_plunge.iter_mut().enumerate() {
-            if slot
-                .as_ref()
-                .is_some_and(|n| gap_closed(best_min, n.dual_bound))
+            if let Some(n) = slot.as_ref()
+                && gap_closed(best_min, n.dual_bound)
             {
+                add_pruned_weight(&mut self.pruned_tree_weight, n.depth);
                 *slot = None;
                 self.carry_steps[v] = 0;
                 self.metrics.telemetry.search.nodes_pruned_bound += 1;
@@ -504,6 +509,7 @@ impl TreeState<'_, '_> {
             .min_obj
             .is_some_and(|bm| gap_closed(bm, node.dual_bound))
         {
+            self.record_pruned_node_weight(node.depth);
             self.metrics.telemetry.search.nodes_pruned_bound += 1;
             self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
             return false;
@@ -525,8 +531,14 @@ impl TreeState<'_, '_> {
             return;
         };
         let before = self.unresolved_nodes.len();
-        self.unresolved_nodes
-            .retain(|n| !gap_closed(best_min, n.dual_bound));
+        let weight = &mut self.pruned_tree_weight;
+        self.unresolved_nodes.retain(|n| {
+            let pruned = gap_closed(best_min, n.dual_bound);
+            if pruned {
+                add_pruned_weight(weight, n.depth);
+            }
+            !pruned
+        });
         let fathomed = (before - self.unresolved_nodes.len()) as u64;
         if fathomed > 0 {
             self.metrics.telemetry.search.nodes_pruned_bound += fathomed;
@@ -601,34 +613,8 @@ impl TreeState<'_, '_> {
     }
 }
 
-pub(super) fn check_stop_limits(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> bool {
-    if is_interrupted() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::Interrupted;
-        return true;
-    }
-    if env.budget.is_work_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::WorkLimit;
-        return true;
-    }
-    if env.budget.is_time_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::TimeLimit;
-        return true;
-    }
-    if env
-        .effective_node_limit
-        .is_some_and(|cap| st.nodes_processed >= cap)
-    {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::NodeLimit;
-        return true;
-    }
-    if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::IterationLimit;
-        return true;
-    }
-    false
+#[inline]
+fn add_pruned_weight(acc: &mut f64, depth: u32) {
+    let w = 2.0_f64.powi(-depth.min(60).cast_signed());
+    *acc = (*acc + w).min(1.0);
 }

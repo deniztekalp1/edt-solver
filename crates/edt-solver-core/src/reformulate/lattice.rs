@@ -255,6 +255,17 @@ impl ScaledSearchModels {
         for cut in telemetry.cuts_by_family.values_mut() {
             cut.bound_gain *= self.step;
         }
+        for rec in &mut telemetry.heur_calls {
+            if let Some(v) = &mut rec.primal_before {
+                *v = self.unscale_val(*v);
+            }
+            if let Some(v) = &mut rec.primal_after {
+                *v = self.unscale_val(*v);
+            }
+            if let Some(v) = &mut rec.dual_bound {
+                *v = self.unscale_val(*v);
+            }
+        }
     }
 }
 

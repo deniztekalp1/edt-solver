@@ -573,6 +573,7 @@ impl TreeState<'_, '_> {
                     self.unresolved_nodes.len() as u64;
                 self.clear_all_open_nodes();
                 self.unresolved_nodes.clear();
+                self.pruned_tree_weight = 1.0;
                 self.obj_prop.root_proven_optimal = true;
                 false
             }
@@ -658,6 +659,7 @@ mod tests {
             toggles,
             lp_method: LpMethod::DualSimplex,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         }
     }
 

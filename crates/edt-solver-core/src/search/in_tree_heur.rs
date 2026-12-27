@@ -10,8 +10,12 @@ pub(super) use crate::search::feas_pump::try_feasibility_pump;
 use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
-use crate::search::submip::{SubMipReq, relative_gap, try_rens_submip, try_rins_submip};
-use crate::search::telemetry::run_timed_heuristic;
+use crate::search::submip::{
+    SubMipOutcome, SubMipReq, relative_gap, try_rens_submip, try_rins_submip,
+};
+use crate::search::telemetry::{
+    HeurRecordCtx, run_recorded_heuristic, run_recorded_submip_heuristic,
+};
 use crate::search::types::{IncumbentTracker, gap_closed};
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::LpTelemetry;
@@ -75,6 +79,12 @@ pub(super) fn run_serial_node_heuristics(
     env.config.allow_submip && run_post_incumbent_improvement(env, st, &n)
 }
 
+fn tree_heur_ctx(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> HeurRecordCtx {
+    let min_dual = current_global_min_dual(st, node_safe_min_dual);
+    let dual = min_dual.is_finite().then(|| st.lp().to_orig_obj(min_dual));
+    HeurRecordCtx::tree(st.inc.orig_obj, dual, st.pruned_tree_weight)
+}
+
 fn run_node_heur_with_ctx<F>(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -88,9 +98,11 @@ where
 {
     let (comp, src) = comp_src;
     let (cap_s, seed, best_min_obj, max_repair_iters) = opts;
-    run_timed_heuristic(
+    let hctx = tree_heur_ctx(st, n.safe_min_dual);
+    run_recorded_heuristic(
         comp,
         env.config.toggles.is_enabled(comp),
+        hctx,
         &mut st.metrics,
         |iters| {
             let ctx = HeurCtx {
@@ -113,7 +125,7 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, src, env.budget, st.trace)
+                .try_accept_obj(env.orig_problem, sol, n.node_id, src, env.budget, st.trace)
         },
     )
 }
@@ -127,14 +139,16 @@ fn run_node_submip<F>(
     f: F,
 ) -> bool
 where
-    F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> Option<(f64, Vec<f64>)>,
+    F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> SubMipOutcome,
 {
     let (use_node_bounds, max_nodes, cap_s, seed) = opts;
     let src = format!("tree:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
-    let improved = run_timed_heuristic(
+    let hctx = tree_heur_ctx(st, n.safe_min_dual);
+    let improved = run_recorded_submip_heuristic(
         comp,
         env.config.toggles.is_enabled(comp),
+        hctx,
         &mut st.metrics,
         |iters| {
             let (cur_lb, cur_ub) = if use_node_bounds {
@@ -159,7 +173,7 @@ where
         },
         |sol| {
             st.inc
-                .try_accept(env.orig_problem, sol, n.node_id, &src, env.budget, st.trace)
+                .try_accept_obj(env.orig_problem, sol, n.node_id, &src, env.budget, st.trace)
         },
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
@@ -390,9 +404,11 @@ fn run_post_incumbent_swap_polish(
     let has_cont = st.has_continuous;
     let before = st.metrics.lp_iters;
     let seed = env.config.seed.wrapping_add(613 + st.nodes_processed * 17);
-    let imp_swap = run_timed_heuristic(
+    let hctx = tree_heur_ctx(st, n.safe_min_dual);
+    let imp_swap = run_recorded_heuristic(
         Component::Polish2Opt,
         env.config.toggles.is_enabled(Component::Polish2Opt),
+        hctx,
         &mut st.metrics,
         |iters| {
             let sctx = SwapPolishCtx {
@@ -420,7 +436,7 @@ fn run_post_incumbent_swap_polish(
             }
         },
         |sol| {
-            st.inc.try_accept(
+            st.inc.try_accept_obj(
                 env.orig_problem,
                 sol,
                 n.node_id,

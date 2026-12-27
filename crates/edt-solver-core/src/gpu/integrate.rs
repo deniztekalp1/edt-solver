@@ -101,6 +101,7 @@ pub(crate) fn run_gpu_pre_search(
             node: NodeId(0),
             primal_bound: sol.obj_value,
             elapsed_s,
+            work_units: crate::work::current(),
             source: Some("gpu:pre_search".into()),
         });
         let outcome = VerifiedOutcome::new(
@@ -163,6 +164,7 @@ pub(crate) fn apply_gpu_post_search(
                 node: NodeId(0),
                 primal_bound: s.obj_value,
                 elapsed_s,
+                work_units: crate::work::current(),
                 source: Some("gpu:post_search".into()),
             },
         );

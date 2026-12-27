@@ -3,18 +3,16 @@
 use crate::budget::{Budget, Timer};
 use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::{RootCutCache, ShadowCutPool};
-use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::fbbt::FbbtWork;
-use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::{
-    run_pre_lp_cdsearch, run_pre_lp_local_mip, run_pre_lp_packing_heur,
+    run_pre_lp_cdsearch, run_pre_lp_feas_jump, run_pre_lp_local_mip, run_pre_lp_packing_heur,
     try_finish_pre_lp_trivial_optimal,
 };
 use crate::search::root_lp::{
@@ -24,7 +22,7 @@ use crate::search::root_lp::{
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
-use crate::search::telemetry::{SearchMetrics, run_timed_heuristic};
+use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     CutHook, CutHookArgs, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
     compute_var_locks, gap_closed, round_min_dual, to_min_obj,
@@ -162,7 +160,10 @@ fn init_root_state<'a, 'b>(
         reduced: prob.reduced.clone(),
         map: prob.map.clone(),
         init_conflicts: prob.initial_conflicts.to_vec(),
-        inc: IncumbentTracker::default(),
+        inc: IncumbentTracker::with_cutoff(
+            env.orig_problem.obj_sense,
+            env.config.initial_primal_cutoff,
+        ),
         metrics: SearchMetrics::start(),
         trace,
         root_min_dual: f64::NEG_INFINITY,
@@ -224,6 +225,7 @@ pub(super) fn solve_root_with_restarts(
             st.trace.push(TraceEvent::RootBound {
                 dual_bound: orig_dual,
                 elapsed_s: env.budget.elapsed_secs(),
+                work_units: crate::work::current(),
             });
             st.trace.seed_dual_bound(st.root_min_dual);
         } else {
@@ -239,16 +241,15 @@ pub(super) fn solve_root_with_restarts(
             && gap_closed(best_min, st.root_min_dual)
         {
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+            let (status, pb, db, sol) = if let Some(p) = st.inc.orig_obj {
+                (SolveStatus::Optimal, Some(p), Some(p), st.inc.orig_sol)
+            } else {
+                (SolveStatus::Infeasible, None, None, None)
+            };
             return finish_root(
                 st.shadow,
-                Box::new(st.metrics.finish(
-                    SolveStatus::Optimal,
-                    st.inc.orig_obj,
-                    st.inc.orig_obj,
-                    st.inc.orig_sol,
-                    1,
-                    st.trace.events(),
-                )),
+                Box::new(st.metrics.finish(status, pb, db, sol, 1, st.trace.events())),
             );
         }
 
@@ -388,102 +389,6 @@ fn solve_root_lp_phase(
     })
 }
 
-/// Structural gate for running LP-free Feasibility Jump before the root LP solve.
-///
-/// Targets presolved MILPs whose basis factorization or matrix density can make the root LP
-/// expensive while keeping zero overhead on small/fast instances and pure LPs.
-const fn should_run_pre_lp_feas_jump(
-    num_rows: usize,
-    num_cols: usize,
-    nnz: usize,
-    num_int_vars: usize,
-) -> bool {
-    if num_int_vars == 0 {
-        return false;
-    }
-    num_rows >= 4_000
-        || (num_rows >= 1_500 && (nnz >= 15_000 || num_cols >= 8_000))
-        || (num_rows >= 1_000 && nnz >= 40_000)
-}
-
-/// Deterministic two-start `(seed_offset, max_work_ops)` schedule for pre-LP Feasibility Jump.
-///
-/// Start 0 runs a compact nnz-scaled budget so both internal restarts (cost-directed and neutral)
-/// finish well inside the pre-LP wall cap even on 50k–100k row models. If no verified incumbent
-/// is found and time remains, Start 1 runs a deeper trajectory with an independent seed.
-fn pre_lp_feas_jump_schedule(nnz: usize) -> [(u64, u64); 2] {
-    let n = nnz as u64;
-    [
-        (701, n.saturating_mul(100).clamp(750_000, 10_000_000)),
-        (1409, n.saturating_mul(250).clamp(1_500_000, 28_000_000)),
-    ]
-}
-
-fn run_pre_lp_feas_jump(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    lean_lp: &LpProblem,
-    int_vars: &[usize],
-) {
-    if !env.config.enable_heuristics
-        || !env.config.allow_submip
-        || !env.config.toggles.is_enabled(Component::FeasJump)
-        || st.inc.min_obj.is_some()
-        || !should_run_pre_lp_feas_jump(
-            lean_lp.num_rows,
-            lean_lp.num_cols,
-            lean_lp.row_vals.len(),
-            int_vars.len(),
-        )
-    {
-        return;
-    }
-    let rem = env.budget.remaining_secs();
-    if rem <= 0.5 {
-        return;
-    }
-    let cap_s = (rem * 0.06).min(0.30);
-    let pre_lp_budget = env.budget.sub_budget(cap_s);
-    for (seed_offset, max_work_ops) in pre_lp_feas_jump_schedule(lean_lp.row_vals.len()) {
-        if st.inc.min_obj.is_some() || pre_lp_budget.is_time_exceeded() {
-            break;
-        }
-        let best_min_snap = st.inc.min_obj;
-        run_timed_heuristic(
-            Component::FeasJump,
-            true,
-            &mut st.metrics,
-            |iters| {
-                try_feasibility_jump(
-                    env.orig_problem,
-                    &st.reduced,
-                    &st.map,
-                    lean_lp,
-                    None,
-                    None,
-                    FeasJumpConfig {
-                        max_work_ops,
-                        budget: pre_lp_budget,
-                        seed: env.config.seed.wrapping_add(seed_offset),
-                        best_min_obj: best_min_snap,
-                    },
-                    iters,
-                )
-            },
-            |sol| {
-                st.inc.try_accept(
-                    env.orig_problem,
-                    sol,
-                    NodeId(0),
-                    "root_pre_lp:feas_jump",
-                    env.budget,
-                    st.trace,
-                )
-            },
-        );
-    }
-}
-
 fn apply_root_cuts_phase(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -530,7 +435,7 @@ fn apply_root_cuts_phase(
         }
         LpStatus::DualCutoff => {
             st.metrics.cuts_s += cuts_t0.elapsed_s();
-            if st.inc.orig_obj.is_some() {
+            if st.inc.min_obj.is_some() {
                 return Some(finish_root_dual_cutoff(st, &iter.lp, &after_cuts));
             }
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
@@ -644,52 +549,4 @@ fn fallback_post_cut_lp_solve(
     st.metrics.lp_iters += sol.iters;
     st.metrics.telemetry.lp.merge(&solver.take_telemetry());
     (solver, sol)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pre_lp_gate_skips_pure_lps_and_small_fast_models() {
-        // Pure LP is never eligible regardless of matrix dimensions.
-        assert!(!should_run_pre_lp_feas_jump(50_000, 50_000, 300_000, 0));
-        // Small / fast Tier 0 and Tier 1 profiles (50v-10, binkar10_1, air05, eil33-2, p200x1188c).
-        assert!(!should_run_pre_lp_feas_jump(233, 2_013, 2_745, 2_013));
-        assert!(!should_run_pre_lp_feas_jump(811, 1_276, 3_106, 170));
-        assert!(!should_run_pre_lp_feas_jump(326, 6_080, 30_975, 6_080));
-        assert!(!should_run_pre_lp_feas_jump(32, 4_484, 44_211, 4_484));
-        assert!(!should_run_pre_lp_feas_jump(1_388, 2_376, 4_752, 2_376));
-        assert!(!should_run_pre_lp_feas_jump(1_153, 1_704, 3_408, 1_704));
-    }
-
-    #[test]
-    fn pre_lp_gate_triggers_on_medium_dense_and_large_milps() {
-        // qap10, tbfp-network, nursesched-sprint02, physiciansched6-2, sing326, netdiversion.
-        assert!(should_run_pre_lp_feas_jump(1_820, 4_150, 18_200, 4_150));
-        assert!(should_run_pre_lp_feas_jump(2_421, 72_732, 215_720, 72_732));
-        assert!(should_run_pre_lp_feas_jump(3_132, 10_210, 175_784, 10_210));
-        assert!(should_run_pre_lp_feas_jump(5_828, 4_618, 28_049, 4_618));
-        assert!(should_run_pre_lp_feas_jump(43_305, 47_426, 262_251, 47_426));
-        assert!(should_run_pre_lp_feas_jump(
-            99_583, 128_968, 495_882, 128_968
-        ));
-        // Dense 1k-row matrix triggers the density clause.
-        assert!(should_run_pre_lp_feas_jump(1_000, 2_000, 40_000, 500));
-        assert!(!should_run_pre_lp_feas_jump(999, 2_000, 40_000, 500));
-    }
-
-    #[test]
-    fn pre_lp_schedule_is_deterministic_bounded_and_escalating() {
-        let small = pre_lp_feas_jump_schedule(1_000);
-        assert_eq!(small, [(701, 750_000), (1409, 1_500_000)]);
-
-        let mid = pre_lp_feas_jump_schedule(20_000);
-        assert_eq!(mid, [(701, 2_000_000), (1409, 5_000_000)]);
-
-        let huge = pre_lp_feas_jump_schedule(500_000);
-        assert_eq!(huge, [(701, 10_000_000), (1409, 28_000_000)]);
-        assert!(huge[0].1 < huge[1].1);
-        assert_ne!(huge[0].0, huge[1].0);
-    }
 }
