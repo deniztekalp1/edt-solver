@@ -55,6 +55,31 @@ const MAX_DYN_RANGE: f64 = 1e5;
 const MAX_COSINE_SIM: f64 = 0.90;
 const DROP_COEFF_TOL: f64 = 1e-10;
 const RHS_SAFETY_EPS: f64 = 1e-8;
+const ROOT_CUT_WORK_LP_MULT: u64 = 16;
+const ROOT_CUT_WORK_NNZ_MULT: u64 = 1_000;
+const ROOT_CUT_WORK_FLOOR: u64 = 64_000_000;
+const ROOT_CUT_WORK_CAP: u64 = 200_000_000;
+
+/// Computes the deterministic root cutting-plane work budget from root LP work and original matrix nnz.
+#[must_use]
+pub fn root_cut_work_budget(root_lp_work: u64, orig_nnz: usize) -> u64 {
+    let lp_scaled = root_lp_work.saturating_mul(ROOT_CUT_WORK_LP_MULT);
+    let nnz_scaled = (orig_nnz as u64).saturating_mul(ROOT_CUT_WORK_NNZ_MULT);
+    lp_scaled
+        .max(nnz_scaled)
+        .clamp(ROOT_CUT_WORK_FLOOR, ROOT_CUT_WORK_CAP)
+}
+
+pub(super) fn work_fraction(cut_work_start: u64, work_budget: Option<u64>) -> f64 {
+    let Some(budget) = work_budget else {
+        return 0.0;
+    };
+    if budget == 0 {
+        return 1.0;
+    }
+    let used = crate::work::current().saturating_sub(cut_work_start);
+    ((used as f64) / (budget as f64)).clamp(0.0, 1.0)
+}
 
 /// A validated linear cutting plane `sum_k vals[k] * x[cols[k]] <= rhs` in reduced variable space.
 #[derive(Debug, Clone)]
@@ -73,7 +98,7 @@ pub struct CutConfig {
     pub max_rounds: usize,
     pub max_cuts_per_round: usize,
     pub max_active_cuts: usize,
-    pub time_budget_s: f64,
+    pub work_budget: Option<u64>,
     pub restart_budget_frac: f64,
     pub tailoff_window: usize,
     pub tailoff_min_frac: f64,
@@ -89,7 +114,7 @@ impl Default for CutConfig {
             max_rounds: 16,
             max_cuts_per_round: 60,
             max_active_cuts: 300,
-            time_budget_s: 1.5,
+            work_budget: None,
             restart_budget_frac: manage::DEFAULT_RESTART_BUDGET_FRAC,
             tailoff_window: manage::DEFAULT_TAILOFF_WINDOW,
             tailoff_min_frac: manage::DEFAULT_TAILOFF_MIN_FRAC,
@@ -1279,7 +1304,6 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&prob, None, None);
         let is_int = [true, true];
-        let budget = Budget::unbounded();
 
         // Case A: no fractionality improvement and no vertex movement -> stops at 5 stalled rounds.
         let mut st_a = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1, f64::NEG_INFINITY);
@@ -1292,13 +1316,13 @@ mod tests {
         };
         for step in 1..=4 {
             assert_eq!(
-                st_a.should_continue_after_optimal(stale, &is_int, &budget, 1.5),
+                st_a.should_continue_after_optimal(stale, &is_int, 0.0),
                 RoundDecision::Continue,
                 "expected continuation at stalled round {step}"
             );
         }
         assert!(matches!(
-            st_a.should_continue_after_optimal(stale, &is_int, &budget, 1.5),
+            st_a.should_continue_after_optimal(stale, &is_int, 0.0),
             RoundDecision::Stop(_)
         ));
 
@@ -1314,14 +1338,14 @@ mod tests {
         for step in 1..=7 {
             st_b.cur_primal = vec![0.5 - 0.05 * f64::from(step), 0.5];
             assert_eq!(
-                st_b.should_continue_after_optimal(moving, &is_int, &budget, 1.5),
+                st_b.should_continue_after_optimal(moving, &is_int, 0.0),
                 RoundDecision::Continue,
                 "expected continuation at stalled round {step}"
             );
         }
         st_b.cur_primal = vec![0.1, 0.5];
         assert!(matches!(
-            st_b.should_continue_after_optimal(moving, &is_int, &budget, 1.5),
+            st_b.should_continue_after_optimal(moving, &is_int, 0.0),
             RoundDecision::Stop(_)
         ));
     }
@@ -1824,7 +1848,6 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&prob, None, None);
         let is_int = [true, true];
-        let budget = Budget::unbounded();
 
         // Constant fractionality (total_frac stays 1.0) and zero objective gain on a small
         // nonzero-objective LP with effective cuts and primal vertex movement -> continues up to 8 rounds.
@@ -1838,7 +1861,7 @@ mod tests {
                 mean_efficacy: 0.05,
             };
             assert_eq!(
-                st.should_continue_after_optimal(outcome, &is_int, &budget, 1.5),
+                st.should_continue_after_optimal(outcome, &is_int, 0.0),
                 RoundDecision::Continue,
                 "expected vertex-movement continuation at zero-gain round {round}"
             );
@@ -1852,7 +1875,7 @@ mod tests {
             mean_efficacy: 0.05,
         };
         assert!(matches!(
-            st.should_continue_after_optimal(round8, &is_int, &budget, 1.5),
+            st.should_continue_after_optimal(round8, &is_int, 0.0),
             RoundDecision::Stop(_)
         ));
 
@@ -1869,8 +1892,7 @@ mod tests {
                         mean_efficacy: 0.05,
                     },
                     &is_int,
-                    &budget,
-                    1.5,
+                    0.0,
                 ),
                 RoundDecision::Continue,
                 "expected continuation before MAX_STALL_ROUNDS_BASE at round {round}"
@@ -1886,8 +1908,7 @@ mod tests {
                     mean_efficacy: 0.05,
                 },
                 &is_int,
-                &budget,
-                1.5,
+                0.0,
             ),
             RoundDecision::Stop(_)
         ));
@@ -1988,7 +2009,6 @@ mod tests {
         );
         let lp_zero = LpProblem::from_mip(&prob_zero, None, None);
         let is_int = [true, true];
-        let budget = Budget::unbounded();
 
         // Case 1: Large-row LP (9,965 rows, like cbs-cta) with zero objective and moving vertex
         // must stop at MAX_STALL_ROUNDS_BASE = 2 instead of dumping 8 zero-gain rounds.
@@ -2002,11 +2022,11 @@ mod tests {
             mean_efficacy: 0.2,
         };
         assert_eq!(
-            st_large.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            st_large.should_continue_after_optimal(round_out, &is_int, 0.0),
             RoundDecision::Continue
         );
         assert!(matches!(
-            st_large.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            st_large.should_continue_after_optimal(round_out, &is_int, 0.0),
             RoundDecision::Stop(_)
         ));
 
@@ -2015,11 +2035,11 @@ mod tests {
         let mut st_zero_obj =
             CutLoopState::new(&lp_zero, &[0.5, 0.5], &is_int, 500, f64::NEG_INFINITY);
         assert_eq!(
-            st_zero_obj.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            st_zero_obj.should_continue_after_optimal(round_out, &is_int, 0.0),
             RoundDecision::Continue
         );
         assert!(matches!(
-            st_zero_obj.should_continue_after_optimal(round_out, &is_int, &budget, 2.0),
+            st_zero_obj.should_continue_after_optimal(round_out, &is_int, 0.0),
             RoundDecision::Stop(_)
         ));
 
@@ -2047,8 +2067,7 @@ mod tests {
                         mean_efficacy: 0.02,
                     },
                     &is_int,
-                    &budget,
-                    2.0,
+                    0.0,
                 ),
                 RoundDecision::Continue
             );
@@ -2064,8 +2083,7 @@ mod tests {
                     mean_efficacy: 0.02,
                 },
                 &is_int,
-                &budget,
-                2.0,
+                0.0,
             ),
             RoundDecision::Stop(_)
         ));
@@ -2089,7 +2107,6 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&prob, None, None);
         let is_int = [true, true];
-        let budget = Budget::unbounded();
         let mut st = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1, f64::NEG_INFINITY);
 
         // Steep bound rise (10.0 -> 11.0: gain=1.0 >= 1e-4, rel_gain=1/11 >= 5e-4) -> ContinueProductive.
@@ -2103,8 +2120,7 @@ mod tests {
                     mean_efficacy: 0.1,
                 },
                 &is_int,
-                &budget,
-                1.5,
+                0.0,
             ),
             RoundDecision::ContinueProductive
         );
@@ -2119,8 +2135,7 @@ mod tests {
                     mean_efficacy: 0.01,
                 },
                 &is_int,
-                &budget,
-                1.5,
+                0.0,
             ),
             RoundDecision::Continue
         );
@@ -2230,7 +2245,6 @@ mod tests {
         let mut st = CutLoopState::new(&lp, &[0.75, 0.75], &is_int, 1, f64::NEG_INFINITY);
         let mut basis = solve_lp(&lp, &LpConfig::default()).basis;
         let mut tel = SubsystemTelemetry::default();
-        let budget = Budget::unbounded();
         let applied = AppliedRound {
             added: 1,
             first_new_row: 1,
@@ -2261,9 +2275,8 @@ mod tests {
             cutoff_enabled: true,
             obj_sense: ObjSense::Minimize,
             cut_work_start: 0,
+            work_budget: None,
             is_int: &is_int,
-            round_budget: &budget,
-            time_budget_s: 1.0,
         };
         let mut cache = RootCutCache::default();
         let mut lp_iters = 0u64;
@@ -2327,7 +2340,6 @@ mod tests {
         );
         let lp = LpProblem::from_mip(&prob, None, None);
         let is_int = [true, true];
-        let budget = Budget::unbounded();
         let make_out = |obj: f64| RoundOutcome {
             new_obj: obj,
             primal_move: 0.05,
@@ -2341,13 +2353,13 @@ mod tests {
         let mut st_flat = CutLoopState::new(&lp, &[0.5, 0.5], &is_int, 1, f64::NEG_INFINITY);
         for _ in 0..3 {
             assert_eq!(
-                st_flat.should_continue_after_optimal(make_out(10.0), &is_int, &budget, 10.0),
+                st_flat.should_continue_after_optimal(make_out(10.0), &is_int, 0.0),
                 RoundDecision::Continue
             );
         }
         for obj in [11.0, 12.0, 13.0, 14.0] {
             assert_eq!(
-                st_flat.should_continue_after_optimal(make_out(obj), &is_int, &budget, 10.0),
+                st_flat.should_continue_after_optimal(make_out(obj), &is_int, 0.0),
                 RoundDecision::ContinueProductive
             );
         }
@@ -2361,7 +2373,7 @@ mod tests {
             cur += step;
             step *= 0.25;
             if matches!(
-                st_decay.should_continue_after_optimal(make_out(cur), &is_int, &budget, 10.0),
+                st_decay.should_continue_after_optimal(make_out(cur), &is_int, 0.0),
                 RoundDecision::Stop(_)
             ) {
                 stopped_at = Some(r);
@@ -2379,7 +2391,7 @@ mod tests {
         for r in 0..10 {
             let obj = if r % 2 == 0 { 20.01 } else { 19.99 };
             if matches!(
-                st_osc.should_continue_after_optimal(make_out(obj), &is_int, &budget, 10.0),
+                st_osc.should_continue_after_optimal(make_out(obj), &is_int, 0.0),
                 RoundDecision::Stop(_)
             ) {
                 osc_stopped = true;

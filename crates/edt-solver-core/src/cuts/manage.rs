@@ -1,6 +1,5 @@
 //! Inactive-cut purging, adaptive cut budgeting, continuation guards, and round rollback helpers.
 
-use crate::budget::Budget;
 use crate::cuts::CutConfig;
 use crate::cuts::RootCutCache;
 use crate::cuts::pool::eval_min_obj;
@@ -14,7 +13,7 @@ pub(super) const MAX_STALL_ROUNDS_BASE: usize = 5;
 pub(super) const MAX_STALL_ROUNDS_DEGEN: usize = 8;
 pub(super) const PRIMAL_MOVE_TOL: f64 = 1e-4;
 pub(super) const MAX_STALL_LP_ITERS: u64 = 12_000;
-pub(super) const MAX_STALL_TIME_FRAC: f64 = 0.65;
+pub(super) const MAX_STALL_WORK_FRAC: f64 = 0.65;
 pub(super) const MAX_DEGEN_STALL_ROWS: usize = 4_000;
 pub(super) const MIN_DEGEN_MEAN_EFFICACY: f64 = 5e-3;
 pub(super) const MAX_STALL_CUTS_APPLIED: usize = 320;
@@ -285,8 +284,7 @@ impl CutLoopState {
         &mut self,
         outcome: RoundOutcome,
         is_int: &[bool],
-        round_budget: &Budget,
-        time_budget_s: f64,
+        work_frac: f64,
     ) -> RoundDecision {
         let prev_obj = self.prev_obj;
         let gain = outcome.new_obj - prev_obj;
@@ -354,8 +352,8 @@ impl CutLoopState {
         if self.frac_stall_rounds >= stall_base {
             return RoundDecision::Stop(RootCutStopReason::StallFracRounds);
         }
-        if round_budget.elapsed_fraction(time_budget_s) > MAX_STALL_TIME_FRAC {
-            return RoundDecision::Stop(RootCutStopReason::StallTimeFrac);
+        if work_frac > MAX_STALL_WORK_FRAC {
+            return RoundDecision::Stop(RootCutStopReason::StallWorkFrac);
         }
         if self.stall_rounds >= stall_base {
             let degen_allowed = self.orig_num_rows <= MAX_DEGEN_STALL_ROWS

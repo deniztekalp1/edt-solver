@@ -355,6 +355,7 @@ fn run_rc_recut(
         model_generation: st.model_generation,
         cur_inc_min_obj: st.inc.min_obj,
         use_cutoff_scope: true,
+        root_lp_work: iter.root_lp_work,
         round_heur: None,
     });
     st.metrics.cuts_s += c_t0.elapsed_s();

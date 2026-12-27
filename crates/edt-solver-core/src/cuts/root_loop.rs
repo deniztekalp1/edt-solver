@@ -1,15 +1,15 @@
 use crate::budget::Budget;
-use crate::cuts::apply::{active_cut_scope, separate_and_apply_round, sync_existing_lp_cuts};
+use crate::cuts::apply::{prepare_root_cut_precomp, separate_and_apply_round};
 use crate::cuts::manage::{
     AppliedRound, CutLoopState, PurgeParams, RoundDecision, RoundOutcome, compute_loop_cut_limits,
     extended_max_rounds, max_primal_diff, prepare_round_capacity, publish_reusable_lp,
-    purge_pool_cuts_with_duals, purge_prior_lp_cuts, record_accepted_families_dual_weighted,
-    revert_appended_rows,
+    purge_pool_cuts_with_duals, record_accepted_families_dual_weighted, revert_appended_rows,
 };
 use crate::cuts::pool::{RootCutPrecomp, eval_min_obj};
 use crate::cuts::shadow::ShadowCutPool;
 use crate::cuts::{
     CutEnv, RootCutCache, RoundHeurHook, RoundHeurRequest, cut_dual_cutoff, cut_gap_closed,
+    work_fraction,
 };
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, ReusableLp};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
@@ -40,9 +40,8 @@ pub(super) struct OptimalRoundCtx<'a> {
     pub(super) cutoff_enabled: bool,
     pub(super) obj_sense: crate::problem::ObjSense,
     pub(super) cut_work_start: u64,
+    pub(super) work_budget: Option<u64>,
     pub(super) is_int: &'a [bool],
-    pub(super) round_budget: &'a Budget,
-    pub(super) time_budget_s: f64,
 }
 
 pub(super) struct RoundTarget<'a> {
@@ -152,6 +151,7 @@ pub(super) fn finish_optimal_round(
         return Some(RootCutStopReason::GapClosed);
     }
 
+    let work_frac = work_fraction(ctx.cut_work_start, ctx.work_budget);
     let decision = state.should_continue_after_optimal(
         RoundOutcome {
             new_obj,
@@ -161,8 +161,7 @@ pub(super) fn finish_optimal_round(
             mean_efficacy: applied.mean_efficacy,
         },
         ctx.is_int,
-        ctx.round_budget,
-        ctx.time_budget_s,
+        work_frac,
     );
     match decision {
         RoundDecision::Stop(reason) => Some(reason),
@@ -244,14 +243,18 @@ fn solve_cut_round_lp(
     };
     let lp_cfg = LpConfig {
         max_iters: max_lp_iters,
-        time_limit_s: round_budget.lp_time_limit_s(env.cut_cfg.time_budget_s),
+        time_limit_s: round_budget.lp_time_limit_s(f64::INFINITY),
         seed: env.cut_cfg.seed.wrapping_add(round as u64),
         dual_obj_cutoff,
         ..LpConfig::default()
     };
+    let work_guard = round_budget
+        .work_limit()
+        .map(|lim| crate::work::WorkStopGuard::new(lim.saturating_sub(crate::work::current())));
     let lp_mark = ProfileMark::start();
     let mut solver = DualSimplexSolver::new(lp, lp_cfg.use_scaling);
     let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(basis), &lp_cfg);
+    drop(work_guard);
     pctx.profiler
         .record_lp_split(ProfileComponent::CutLpResolve, lp_mark, &sol.telemetry);
     *pctx.lp_iters += sol.iters;
@@ -402,6 +405,7 @@ fn run_single_cut_round(
     }
 
     let rollback = (target.lp.num_rows, target.lp.trivially_infeasible);
+    let work_frac = work_fraction(meta.cut_work_start, env.cut_cfg.work_budget);
     let sep_mark = ProfileMark::start();
     let applied = separate_and_apply_round(
         env,
@@ -409,7 +413,7 @@ fn run_single_cut_round(
         target,
         &state.cur_primal,
         meta.limits,
-        round_budget,
+        work_frac,
         pctx,
     );
     pctx.profiler
@@ -439,9 +443,8 @@ fn run_single_cut_round(
             .is_enabled(Component::CutIncumbentCutoff),
         obj_sense: env.reduced.obj_sense,
         cut_work_start: meta.cut_work_start,
+        work_budget: env.cut_cfg.work_budget,
         is_int: &pre.is_int,
-        round_budget,
-        time_budget_s: env.cut_cfg.time_budget_s,
     };
     handle_cut_round_outcome(
         env,
@@ -529,7 +532,6 @@ pub(crate) fn run_root_cut_loop_profiled(
     initial_primal: &[f64],
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> usize {
-    let round_budget = env.cut_cfg.budget.sub_budget(env.cut_cfg.time_budget_s);
     let orig_num_rows = lp
         .orig_row_map
         .iter()
@@ -539,29 +541,10 @@ pub(crate) fn run_root_cut_loop_profiled(
         return 0;
     }
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
-    let scope = active_cut_scope(pctx.use_cutoff_scope, pctx.cur_inc_min_obj);
-    cache.ensure_generation(pctx.model_generation, orig_num_rows);
-    sync_existing_lp_cuts(lp, cache, orig_num_rows, scope, pool_enabled);
-    purge_prior_lp_cuts(
-        lp,
-        basis,
-        cache,
-        orig_num_rows,
-        pool_enabled,
-        pctx.shadow.as_deref_mut(),
-    );
-
-    let pre_mark = ProfileMark::start();
-    let pre_opt = cache.take_or_build_precomp(
-        pctx.model_generation,
-        env.reduced,
-        lp,
-        orig_num_rows,
-        &env.cut_cfg.toggles,
-    );
-    pctx.profiler.record(ProfileComponent::CutPrecomp, pre_mark);
-    let Some(mut pre) = pre_opt else {
-        pctx.telemetry.cut_pool = cache.pool.stats();
+    let mut target = RoundTarget { lp, basis, cache };
+    let Some(mut pre) =
+        prepare_root_cut_precomp(env, &mut target, orig_num_rows, pool_enabled, pctx)
+    else {
         return 0;
     };
 
@@ -571,10 +554,10 @@ pub(crate) fn run_root_cut_loop_profiled(
         env.cut_cfg,
         orig_num_rows,
         pre.obj_norm,
-        eval_min_obj(lp, initial_primal),
+        eval_min_obj(target.lp, initial_primal),
     );
     let mut state = CutLoopState::with_tailoff(
-        lp,
+        target.lp,
         initial_primal,
         &pre.is_int,
         orig_num_rows,
@@ -586,8 +569,9 @@ pub(crate) fn run_root_cut_loop_profiled(
         ),
     );
     let cut_work_start = crate::work::current();
-    let mut target = RoundTarget { lp, basis, cache };
-
+    let round_budget = env.cut_cfg.work_budget.map_or(env.cut_cfg.budget, |w| {
+        env.cut_cfg.budget.sub_budget_with_work(f64::INFINITY, w)
+    });
     let limits = RoundCutLimits {
         max_active: eff_max_active,
         max_per_round: eff_max_per_round,
@@ -601,7 +585,7 @@ pub(crate) fn run_root_cut_loop_profiled(
             limits,
             cut_work_start,
         };
-        match run_single_cut_round(
+        let flow = run_single_cut_round(
             env,
             &mut pre,
             &mut target,
@@ -609,14 +593,15 @@ pub(crate) fn run_root_cut_loop_profiled(
             meta,
             &round_budget,
             pctx,
-        ) {
+        );
+        match flow {
             CutRoundFlow::Continue => {}
-            CutRoundFlow::Break(reason) => {
-                stop_reason = reason;
+            CutRoundFlow::Break(r) => {
+                stop_reason = r;
                 break;
             }
-            CutRoundFlow::ReturnEarly(reason) => {
-                stop_reason = reason;
+            CutRoundFlow::ReturnEarly(r) => {
+                stop_reason = r;
                 returned_early = true;
                 break;
             }
@@ -781,9 +766,8 @@ mod tests {
             cutoff_enabled: false,
             obj_sense: prob.obj_sense,
             cut_work_start: 0,
+            work_budget: cfg.work_budget,
             is_int: &is_int,
-            round_budget: &cfg.budget,
-            time_budget_s: cfg.time_budget_s,
         };
         let solver = DualSimplexSolver::new(&lp, true);
         let mut interrupted_sol = base_sol;
