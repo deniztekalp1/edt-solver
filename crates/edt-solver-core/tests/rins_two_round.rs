@@ -111,9 +111,9 @@ fn make_symmetric_assign_mip() -> MipProblem {
 }
 
 #[test]
-fn rins_two_round_is_on_by_default_and_toggle_independent() {
+fn rins_two_round_is_off_by_default_and_toggle_independent() {
     let def = SolverToggles::default();
-    assert!(def.is_enabled(Component::RinsTwoRound));
+    assert!(!def.is_enabled(Component::RinsTwoRound));
     assert!(def.is_enabled(Component::RinsSubmip));
 
     let isolated =
@@ -141,7 +141,7 @@ fn rins_two_round_is_on_by_default_and_toggle_independent() {
             deterministic: true,
             work_limit: Some(5_000_000),
             seed: 42,
-            toggles: expl_off.clone(),
+            toggles: SolverToggles::default(),
             ..SolveConfig::default()
         },
     );

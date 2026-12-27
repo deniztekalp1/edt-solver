@@ -174,8 +174,7 @@ impl Component {
     /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
     #[must_use]
     pub const fn default_enabled(self) -> bool {
-        let _ = self;
-        true
+        !matches!(self, Self::RinsTwoRound)
     }
 
     /// All toggleable component names (for error messages and tooling).
@@ -384,7 +383,12 @@ mod tests {
         }
         assert_eq!(Component::ALL.len(), 46);
         for &comp in Component::ALL {
-            assert!(comp.default_enabled(), "{comp} should default to enabled");
+            let expected = !matches!(comp, Component::RinsTwoRound);
+            assert_eq!(
+                comp.default_enabled(),
+                expected,
+                "{comp} default_enabled mismatch"
+            );
         }
     }
 
