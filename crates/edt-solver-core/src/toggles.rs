@@ -24,6 +24,7 @@ pub enum Component {
     Gf2,
     Probing,
     RowAggregation,
+    RowAggregationOptional,
     RowAggregationCleanup,
     // Cut families
     Cmir,
@@ -79,6 +80,7 @@ impl Component {
             Self::Gf2 => "gf2",
             Self::Probing => "probing",
             Self::RowAggregation => "row_aggregation",
+            Self::RowAggregationOptional => "row_aggregation_optional",
             Self::RowAggregationCleanup => "row_aggregation_cleanup",
             Self::Cmir => "cmir",
             Self::FlowCover => "flow_cover",
@@ -130,6 +132,7 @@ impl Component {
             "gf2" => Some(Self::Gf2),
             "probing" => Some(Self::Probing),
             "row_aggregation" => Some(Self::RowAggregation),
+            "row_aggregation_optional" => Some(Self::RowAggregationOptional),
             "row_aggregation_cleanup" => Some(Self::RowAggregationCleanup),
             "cmir" => Some(Self::Cmir),
             "flow_cover" => Some(Self::FlowCover),
@@ -167,7 +170,10 @@ impl Component {
     /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
     #[must_use]
     pub const fn default_enabled(self) -> bool {
-        !matches!(self, Self::RowAggregation | Self::PackingHeur)
+        !matches!(
+            self,
+            Self::RowAggregation | Self::RowAggregationOptional | Self::PackingHeur
+        )
     }
 
     /// All toggleable component names (for error messages and tooling).
@@ -186,6 +192,7 @@ impl Component {
         Self::Gf2,
         Self::Probing,
         Self::RowAggregation,
+        Self::RowAggregationOptional,
         Self::RowAggregationCleanup,
         Self::Cmir,
         Self::FlowCover,
@@ -359,12 +366,18 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 44);
+        assert_eq!(Component::ALL.len(), 45);
         assert!(!Component::RowAggregation.default_enabled());
+        assert!(!Component::RowAggregationOptional.default_enabled());
         assert!(!Component::PackingHeur.default_enabled());
         assert!(Component::RowAggregationCleanup.default_enabled());
         for &comp in Component::ALL {
-            if !matches!(comp, Component::RowAggregation | Component::PackingHeur) {
+            if !matches!(
+                comp,
+                Component::RowAggregation
+                    | Component::RowAggregationOptional
+                    | Component::PackingHeur
+            ) {
                 assert!(comp.default_enabled(), "{comp} should default to enabled");
             }
         }
@@ -401,6 +414,52 @@ mod tests {
         assert!(disable_wins.is_ok());
         if let Ok(t) = disable_wins {
             assert!(!t.is_enabled(Component::PackingHeur));
+        }
+    }
+
+    #[test]
+    fn row_aggregation_optional_is_off_by_default_and_independent() {
+        let def = SolverToggles::default();
+        assert!(!def.is_enabled(Component::RowAggregationOptional));
+        assert!(!def.is_enabled(Component::RowAggregation));
+        assert!(!def.is_enabled(Component::PackingHeur));
+
+        let opt_only = SolverToggles::from_cli_csvs(None, Some("row_aggregation_optional"));
+        assert!(opt_only.is_ok());
+        if let Ok(t) = opt_only {
+            assert!(t.is_enabled(Component::RowAggregationOptional));
+            assert!(!t.is_enabled(Component::RowAggregation));
+            assert!(!t.is_enabled(Component::PackingHeur));
+            assert!(t.is_enabled(Component::RowAggregationCleanup));
+        }
+
+        let exact_only = SolverToggles::from_cli_csvs(None, Some("row_aggregation"));
+        assert!(exact_only.is_ok());
+        if let Ok(t) = exact_only {
+            assert!(t.is_enabled(Component::RowAggregation));
+            assert!(!t.is_enabled(Component::RowAggregationOptional));
+            assert!(!t.is_enabled(Component::PackingHeur));
+        }
+
+        let both = SolverToggles::from_cli_csvs(
+            None,
+            Some("row_aggregation,row_aggregation_optional,packing_heur"),
+        );
+        assert!(both.is_ok());
+        if let Ok(t) = both {
+            assert!(t.is_enabled(Component::RowAggregation));
+            assert!(t.is_enabled(Component::RowAggregationOptional));
+            assert!(t.is_enabled(Component::PackingHeur));
+        }
+
+        let disable_wins = SolverToggles::from_cli_csvs(
+            Some("row_aggregation_optional"),
+            Some("row_aggregation,row_aggregation_optional"),
+        );
+        assert!(disable_wins.is_ok());
+        if let Ok(t) = disable_wins {
+            assert!(t.is_enabled(Component::RowAggregation));
+            assert!(!t.is_enabled(Component::RowAggregationOptional));
         }
     }
 

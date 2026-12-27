@@ -1,20 +1,52 @@
-//! Exact interchangeable exactly-one row aggregation presolve pass.
+//! Exact interchangeable row aggregation presolve pass.
 //!
-//! Detects groups of `m >= 2` column-disjoint equality rows `sum_{k=0..q-1} x_{r,k} = 1`
-//! (`q >= 2`) over nonnegative integer/binary variables (`lb == 0.0`, `ub >= 1.0` or `+inf`)
-//! whose option profiles `(obj, external_incidence)` match bit-for-bit identically, and replaces
-//! each group with `q` integer count variables `y_k in [0, m]` summing to `m`.
+//! Detects groups of `m >= 2` column-disjoint rows over `q >= 2` matched options:
+//! - `ExactlyOne`: `sum_{k=0..q-1} x_{r,k} = 1` over nonnegative integer/binary variables
+//!   (`lb == 0.0`, `ub >= 1.0` or `+inf`), replaced with `y_k in [0, m]` summing to `m`.
+//! - `AtMostOne`: `sum_{k=0..q-1} x_{r,k} <= 1` (no lower side) over `{0, 1}` binary/integer
+//!   variables (`lb == 0.0`, `ub == 1.0`), replaced with `y_k in [0, m]` summing to `<= m`.
+
+#[path = "row_agg_build.rs"]
+mod build;
 
 use crate::budget::Budget;
-use crate::index::ColIdx;
 use crate::presolve::fbbt::splitmix64;
-use crate::presolve::postsolve::{PostsolveOp, PresolveMap, RowAggregationOp};
-use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
+use crate::presolve::postsolve::{PresolveMap, RowAggKind};
+use crate::presolve::row_agg::build::{CandidateGroup, rebuild_aggregated_problem};
+use crate::problem::{MipProblem, RowSense, VarType};
 use std::cmp::Ordering;
 
 const ONE_BITS: u64 = 1.0_f64.to_bits();
 
-/// Result of one pass of exact interchangeable exactly-one row aggregation.
+/// Mode selector controlling which row kinds are eligible for aggregation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowAggModes {
+    pub exact_one: bool,
+    pub at_most_one: bool,
+}
+
+impl RowAggModes {
+    pub const EXACT_ONE_ONLY: Self = Self {
+        exact_one: true,
+        at_most_one: false,
+    };
+    pub const AT_MOST_ONE_ONLY: Self = Self {
+        exact_one: false,
+        at_most_one: true,
+    };
+    pub const BOTH: Self = Self {
+        exact_one: true,
+        at_most_one: true,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.exact_one || self.at_most_one
+    }
+}
+
+/// Result of one pass of exact interchangeable row aggregation.
 #[derive(Debug, Clone)]
 pub struct RowAggStep {
     pub reduced: MipProblem,
@@ -42,19 +74,7 @@ struct SortedRow {
     cols: Vec<usize>,
 }
 
-struct CandidateGroup {
-    rows: Vec<usize>,
-    row_cols: Vec<Vec<usize>>,
-}
-
-impl CandidateGroup {
-    fn saved_cols(&self) -> usize {
-        self.rows
-            .len()
-            .saturating_sub(1)
-            .saturating_mul(self.row_cols[0].len())
-    }
-}
+type CandidateBucket = (RowAggKind, usize, u64, u64, usize);
 
 #[inline]
 fn canonical_f64_bits(v: f64) -> u64 {
@@ -212,39 +232,61 @@ fn compute_col_fingerprints(
 fn find_candidate_buckets(
     problem: &MipProblem,
     inc: &ColIncidence,
+    modes: RowAggModes,
     budget: Budget,
     use_fingerprints: bool,
-) -> Option<Vec<(usize, u64, u64, usize)>> {
+) -> Option<Vec<CandidateBucket>> {
     let n = problem.num_vars();
-    let col_eligible: Vec<bool> = problem
-        .vars
-        .iter()
-        .enumerate()
-        .map(|(c, v)| {
-            !inc.col_bad[c]
-                && matches!(v.var_type, VarType::Binary | VarType::Integer)
-                && v.lb.is_finite()
-                && v.lb == 0.0
-                && ((v.ub.is_finite() && v.ub >= 1.0) || v.ub == f64::INFINITY)
-                && v.obj.is_finite()
-        })
-        .collect();
+    let mut col_exact_ok = vec![false; n];
+    let mut col_at_most_ok = vec![false; n];
+    for (c, v) in problem.vars.iter().enumerate() {
+        let base_ok = !inc.col_bad[c]
+            && matches!(v.var_type, VarType::Binary | VarType::Integer)
+            && v.lb.is_finite()
+            && v.lb == 0.0
+            && v.obj.is_finite();
+        if !base_ok {
+            continue;
+        }
+        if (v.ub.is_finite() && v.ub >= 1.0) || v.ub == f64::INFINITY {
+            col_exact_ok[c] = true;
+        }
+        if v.ub.is_finite() && v.ub.to_bits() == ONE_BITS {
+            col_at_most_ok[c] = true;
+        }
+    }
 
-    let mut cand_rows = Vec::new();
+    let mut cand_rows: Vec<(RowAggKind, usize)> = Vec::new();
     let mut col_in_cand = vec![false; n];
     for (r, row) in problem.rows.iter().enumerate() {
         if r.is_multiple_of(4096) && budget.is_time_exceeded() {
             return None;
         }
-        let is_cand = row.sense == RowSense::Eq
+        if row.cols.len() < 2
+            || inc.row_has_dup[r]
+            || !row.vals.iter().all(|&a| a.to_bits() == ONE_BITS)
+        {
+            continue;
+        }
+        let kind = if modes.exact_one
+            && row.sense == RowSense::Eq
             && row.lhs.to_bits() == ONE_BITS
             && row.rhs.to_bits() == ONE_BITS
-            && row.cols.len() >= 2
-            && !inc.row_has_dup[r]
-            && row.vals.iter().all(|&a| a.to_bits() == ONE_BITS)
-            && row.cols.iter().all(|c| col_eligible[c.as_usize()]);
-        if is_cand {
-            cand_rows.push(r);
+            && row.cols.iter().all(|c| col_exact_ok[c.as_usize()])
+        {
+            Some(RowAggKind::ExactlyOne)
+        } else if modes.at_most_one
+            && row.sense == RowSense::Le
+            && row.lhs == f64::NEG_INFINITY
+            && row.rhs.to_bits() == ONE_BITS
+            && row.cols.iter().all(|c| col_at_most_ok[c.as_usize()])
+        {
+            Some(RowAggKind::AtMostOne)
+        } else {
+            None
+        };
+        if let Some(k) = kind {
+            cand_rows.push((k, r));
             for &c in &row.cols {
                 col_in_cand[c.as_usize()] = true;
             }
@@ -260,8 +302,8 @@ fn find_candidate_buckets(
         None
     };
 
-    let mut buckets: Vec<(usize, u64, u64, usize)> = Vec::with_capacity(cand_rows.len());
-    for (idx, &r) in cand_rows.iter().enumerate() {
+    let mut buckets: Vec<CandidateBucket> = Vec::with_capacity(cand_rows.len());
+    for (idx, &(kind, r)) in cand_rows.iter().enumerate() {
         if idx.is_multiple_of(4096) && budget.is_time_exceeded() {
             return None;
         }
@@ -269,7 +311,7 @@ fn find_candidate_buckets(
         let q = row.cols.len();
         crate::work::add((q + 1) as u64);
         let Some(ref fp) = fps else {
-            buckets.push((q, 0, 0, r));
+            buckets.push((kind, q, 0, 0, r));
             continue;
         };
         let self_h = entry_hash(r, ONE_BITS);
@@ -290,7 +332,7 @@ fn find_candidate_buckets(
             row_fp_sum = row_fp_sum.wrapping_add(opt_h);
             row_fp_xor ^= opt_h;
         }
-        buckets.push((q, row_fp_sum, row_fp_xor, r));
+        buckets.push((kind, q, row_fp_sum, row_fp_xor, r));
     }
 
     buckets.sort_unstable();
@@ -307,13 +349,14 @@ struct BucketCollector {
 fn extract_bucket_groups(
     problem: &MipProblem,
     inc: &ColIncidence,
-    bucket: &[(usize, u64, u64, usize)],
+    bucket: &[CandidateBucket],
+    kind: RowAggKind,
     q: usize,
     budget: Budget,
     out: &mut BucketCollector,
 ) -> bool {
     let mut valid_rows: Vec<SortedRow> = Vec::with_capacity(bucket.len());
-    for &(_, _, _, r) in bucket {
+    for &(_, _, _, _, r) in bucket {
         if budget.is_time_exceeded() {
             return false;
         }
@@ -371,6 +414,7 @@ fn extract_bucket_groups(
             }
             if kept_rows.len() >= 2 {
                 out.groups.push(CandidateGroup {
+                    kind,
                     rows: kept_rows,
                     row_cols: kept_cols,
                 });
@@ -384,7 +428,7 @@ fn extract_bucket_groups(
 fn extract_exact_groups(
     problem: &MipProblem,
     inc: &ColIncidence,
-    buckets: &[(usize, u64, u64, usize)],
+    buckets: &[CandidateBucket],
     budget: Budget,
 ) -> Option<Vec<CandidateGroup>> {
     let mut out = BucketCollector {
@@ -397,17 +441,26 @@ fn extract_exact_groups(
         if budget.is_time_exceeded() {
             return None;
         }
-        let (q, fp_sum, fp_xor, _) = buckets[start];
+        let (kind, q, fp_sum, fp_xor, _) = buckets[start];
         let mut end = start + 1;
         while end < buckets.len()
-            && buckets[end].0 == q
-            && buckets[end].1 == fp_sum
-            && buckets[end].2 == fp_xor
+            && buckets[end].0 == kind
+            && buckets[end].1 == q
+            && buckets[end].2 == fp_sum
+            && buckets[end].3 == fp_xor
         {
             end += 1;
         }
         if end - start >= 2
-            && !extract_bucket_groups(problem, inc, &buckets[start..end], q, budget, &mut out)
+            && !extract_bucket_groups(
+                problem,
+                inc,
+                &buckets[start..end],
+                kind,
+                q,
+                budget,
+                &mut out,
+            )
         {
             return None;
         }
@@ -436,163 +489,14 @@ fn select_disjoint_groups(mut groups: Vec<CandidateGroup>, n: usize) -> Vec<Cand
     selected
 }
 
-fn build_reduced_rows(
-    problem: &MipProblem,
-    row_is_rep: &[Option<usize>],
-    row_removed: &[bool],
-    orig_to_reduced: &[Option<usize>],
-    rows_removed: usize,
-    budget: Budget,
-) -> Option<Vec<ConstraintRow>> {
-    let mut reduced_rows: Vec<ConstraintRow> =
-        Vec::with_capacity(problem.num_rows() - rows_removed);
-    for (r, row) in problem.rows.iter().enumerate() {
-        if r.is_multiple_of(4096) && budget.is_time_exceeded() {
-            return None;
-        }
-        if row_removed[r] {
-            continue;
-        }
-        crate::work::add((row.cols.len() + 1) as u64);
-        let (r_cols, r_vals): (Vec<ColIdx>, Vec<f64>) = row
-            .cols
-            .iter()
-            .zip(row.vals.iter())
-            .filter_map(|(&c, &a)| orig_to_reduced[c.as_usize()].map(|rc| (ColIdx(rc as u32), a)))
-            .unzip();
-        let (sense, lhs, rhs, vals) = if let Some(gm) = row_is_rep[r] {
-            let gm_f = gm as f64;
-            (RowSense::Eq, gm_f, gm_f, vec![1.0; r_cols.len()])
-        } else {
-            (row.sense, row.lhs, row.rhs, r_vals)
-        };
-        reduced_rows.push(ConstraintRow {
-            name: row.name.clone(),
-            sense,
-            lhs,
-            rhs,
-            cols: r_cols,
-            vals,
-        });
-    }
-    Some(reduced_rows)
-}
-
-fn rebuild_aggregated_problem(
-    problem: &MipProblem,
-    selected: &[CandidateGroup],
-    budget: Budget,
-) -> Option<RowAggStep> {
-    let n = problem.num_vars();
-    let m = problem.num_rows();
-    let mut row_is_rep: Vec<Option<usize>> = vec![None; m];
-    let mut row_removed = vec![false; m];
-    let mut col_is_rep: Vec<Option<usize>> = vec![None; n];
-    let mut col_removed = vec![false; n];
-    let mut rows_removed = 0usize;
-    let mut cols_removed = 0usize;
-
-    for grp in selected {
-        let gm = grp.rows.len();
-        let gq = grp.row_cols[0].len();
-        row_is_rep[grp.rows[0]] = Some(gm);
-        for &r in &grp.rows[1..] {
-            row_removed[r] = true;
-            rows_removed += 1;
-        }
-        for &c in &grp.row_cols[0] {
-            col_is_rep[c] = Some(gm);
-        }
-        for r_cols in &grp.row_cols[1..] {
-            for &c in r_cols {
-                col_removed[c] = true;
-            }
-        }
-        cols_removed += (gm - 1) * gq;
-    }
-
-    let mut orig_to_reduced: Vec<Option<usize>> = vec![None; n];
-    let mut reduced_to_orig: Vec<usize> = Vec::with_capacity(n - cols_removed);
-    let mut reduced_vars: Vec<Variable> = Vec::with_capacity(n - cols_removed);
-    for (c, var) in problem.vars.iter().enumerate() {
-        if col_removed[c] {
-            continue;
-        }
-        let red_c = reduced_vars.len();
-        orig_to_reduced[c] = Some(red_c);
-        reduced_to_orig.push(c);
-        let mut new_var = var.clone();
-        if let Some(gm) = col_is_rep[c] {
-            new_var.var_type = VarType::Integer;
-            new_var.lb = 0.0;
-            new_var.ub = gm as f64;
-        }
-        reduced_vars.push(new_var);
-    }
-    crate::work::add(n as u64);
-
-    let reduced_rows = build_reduced_rows(
-        problem,
-        &row_is_rep,
-        &row_removed,
-        &orig_to_reduced,
-        rows_removed,
-        budget,
-    )?;
-
-    let mut postsolve_ops = Vec::with_capacity(selected.len());
-    for grp in selected {
-        let num_rows = grp.rows.len();
-        let num_options = grp.row_cols[0].len();
-        let mut row_option_cols = Vec::with_capacity(num_rows * num_options);
-        for cols in &grp.row_cols {
-            row_option_cols.extend_from_slice(cols);
-        }
-        postsolve_ops.push(PostsolveOp::RowAggregation(RowAggregationOp {
-            num_rows,
-            num_options,
-            row_option_cols,
-        }));
-    }
-
-    if budget.is_time_exceeded() {
-        return None;
-    }
-
-    let orig_nnz = i64::try_from(problem.num_nnz()).unwrap_or(i64::MAX);
-    let reduced = MipProblem::new(
-        problem.name.clone(),
-        problem.obj_name.clone(),
-        problem.obj_sense,
-        problem.obj_offset,
-        reduced_vars,
-        reduced_rows,
-    );
-    let red_nnz = i64::try_from(reduced.num_nnz()).unwrap_or(i64::MAX);
-    let nnz_delta = red_nnz.saturating_sub(orig_nnz);
-    let map = PresolveMap {
-        orig_num_vars: n,
-        reduced_to_orig,
-        fixed_values: vec![None; n],
-        postsolve_ops,
-    };
-
-    Some(RowAggStep {
-        reduced,
-        map,
-        groups_merged: selected.len(),
-        rows_removed,
-        cols_removed,
-        nnz_delta,
-    })
-}
-
 fn aggregate_interchangeable_rows_impl(
     problem: &MipProblem,
+    modes: RowAggModes,
     budget: Budget,
     use_fingerprints: bool,
 ) -> Option<RowAggStep> {
-    if !problem.obj_offset.is_finite()
+    if !modes.any()
+        || !problem.obj_offset.is_finite()
         || problem.num_vars() < 4
         || problem.num_rows() < 2
         || budget.is_time_exceeded()
@@ -600,7 +504,7 @@ fn aggregate_interchangeable_rows_impl(
         return None;
     }
     let inc = build_col_incidence(problem, budget)?;
-    let buckets = find_candidate_buckets(problem, &inc, budget, use_fingerprints)?;
+    let buckets = find_candidate_buckets(problem, &inc, modes, budget, use_fingerprints)?;
     let groups = extract_exact_groups(problem, &inc, &buckets, budget)?;
     if groups.is_empty() || budget.is_time_exceeded() {
         return None;
@@ -612,6 +516,31 @@ fn aggregate_interchangeable_rows_impl(
     rebuild_aggregated_problem(problem, &selected, budget)
 }
 
+/// Runs one exact pass of interchangeable row aggregation with the selected `modes`.
+///
+/// Returns `None` if no column-disjoint groups can be merged or if `budget` expires before
+/// commit (never committing partial groups).
+#[must_use]
+pub fn aggregate_interchangeable_rows_with_modes(
+    problem: &MipProblem,
+    modes: RowAggModes,
+    budget: Budget,
+) -> Option<RowAggStep> {
+    aggregate_interchangeable_rows_impl(problem, modes, budget, true)
+}
+
+/// Runs the exact detector under `modes` with all equal-`(kind, q)` candidate rows forced into
+/// one hash bucket, verifying exact option-key comparison under hash collision.
+#[doc(hidden)]
+#[must_use]
+pub fn aggregate_interchangeable_rows_with_modes_forced_collision(
+    problem: &MipProblem,
+    modes: RowAggModes,
+    budget: Budget,
+) -> Option<RowAggStep> {
+    aggregate_interchangeable_rows_impl(problem, modes, budget, false)
+}
+
 /// Runs one exact pass of interchangeable exactly-one row aggregation on `problem`.
 ///
 /// Returns `None` if no column-disjoint groups can be merged or if `budget` expires before
@@ -621,7 +550,7 @@ pub fn aggregate_interchangeable_rows_once(
     problem: &MipProblem,
     budget: Budget,
 ) -> Option<RowAggStep> {
-    aggregate_interchangeable_rows_impl(problem, budget, true)
+    aggregate_interchangeable_rows_with_modes(problem, RowAggModes::EXACT_ONE_ONLY, budget)
 }
 
 /// Runs the exact detector with all equal-length candidate rows forced into one hash bucket,
@@ -632,5 +561,9 @@ pub fn aggregate_interchangeable_rows_once_forced_collision(
     problem: &MipProblem,
     budget: Budget,
 ) -> Option<RowAggStep> {
-    aggregate_interchangeable_rows_impl(problem, budget, false)
+    aggregate_interchangeable_rows_with_modes_forced_collision(
+        problem,
+        RowAggModes::EXACT_ONE_ONLY,
+        budget,
+    )
 }

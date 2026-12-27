@@ -101,11 +101,13 @@ pub struct PresolveStats {
 }
 
 pub use crate::presolve::postsolve::{
-    LinearSub, PostsolveError, PostsolveOp, PresolveMap, RowAggregationOp,
+    LinearSub, PostsolveError, PostsolveOp, PresolveMap, RowAggKind, RowAggregationOp,
 };
 pub use crate::presolve::row_agg::{
-    RowAggStep, aggregate_interchangeable_rows_once,
+    RowAggModes, RowAggStep, aggregate_interchangeable_rows_once,
     aggregate_interchangeable_rows_once_forced_collision,
+    aggregate_interchangeable_rows_with_modes,
+    aggregate_interchangeable_rows_with_modes_forced_collision,
 };
 
 /// Output of `presolve_mip`.
@@ -571,7 +573,8 @@ pub fn presolve_mip_with_options(
     }
 
     let out = st.finalize();
-    if toggles.is_enabled(Component::RowAggregation)
+    if (toggles.is_enabled(Component::RowAggregation)
+        || toggles.is_enabled(Component::RowAggregationOptional))
         && out.status == PresolveStatus::Reduced
         && !budget.is_time_exceeded()
     {

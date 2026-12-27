@@ -3,7 +3,9 @@
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
 use crate::presolve::postsolve::{PostsolveOp, PresolveMap};
-use crate::presolve::row_agg::{RowAggStep, aggregate_interchangeable_rows_once};
+use crate::presolve::row_agg::{
+    RowAggModes, RowAggStep, aggregate_interchangeable_rows_with_modes,
+};
 use crate::presolve::state::infeasible_output;
 use crate::presolve::{
     MAX_EXPORTED_BINARY_CONFLICTS, PresolveOutput, PresolveStats, PresolveStatus,
@@ -167,8 +169,12 @@ pub(super) fn apply_row_aggregation_stage(
     budget: Budget,
     toggles: &SolverToggles,
 ) -> PresolveOutput {
+    let modes = RowAggModes {
+        exact_one: toggles.is_enabled(Component::RowAggregation),
+        at_most_one: toggles.is_enabled(Component::RowAggregationOptional),
+    };
     let t1 = Timer::start();
-    let Some(step1) = aggregate_interchangeable_rows_once(&out.reduced, budget) else {
+    let Some(step1) = aggregate_interchangeable_rows_with_modes(&out.reduced, modes, budget) else {
         record_row_agg_pass(&mut out.stats, None, t1.elapsed_s());
         return out;
     };
@@ -178,7 +184,7 @@ pub(super) fn apply_row_aggregation_stage(
 
     if !budget.is_time_exceeded() {
         let t2 = Timer::start();
-        let step2 = aggregate_interchangeable_rows_once(&out.reduced, budget);
+        let step2 = aggregate_interchangeable_rows_with_modes(&out.reduced, modes, budget);
         let dt2 = t2.elapsed_s();
         if let Some(s2) = step2 {
             apply_step_to_output(problem, &mut out, s2, dt2);
@@ -320,6 +326,7 @@ fn run_post_aggregation_cleanup(
 ) -> PresolveOutput {
     let mut cleanup_toggles = toggles.clone();
     cleanup_toggles.disable(Component::RowAggregation);
+    cleanup_toggles.disable(Component::RowAggregationOptional);
     let cleanup_work = ((out.reduced.num_rows() + out.reduced.num_vars() + out.reduced.num_nnz())
         .max(1) as u64)
         .saturating_mul(64)

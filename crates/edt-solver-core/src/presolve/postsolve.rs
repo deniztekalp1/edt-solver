@@ -35,14 +35,21 @@ pub struct LinearSub {
     pub terms: Vec<(usize, f64)>,
 }
 
-/// Reverses aggregation of `num_rows` interchangeable exactly-one rows over `num_options`
-/// matched options.
+/// Kind of interchangeable row aggregation represented by [`RowAggregationOp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RowAggKind {
+    ExactlyOne,
+    AtMostOne,
+}
+
+/// Reverses aggregation of `num_rows` interchangeable rows over `num_options` matched options.
 ///
 /// `row_option_cols[r * num_options + opt]` is the original-space column index for row
 /// `r in 0..num_rows` and option `opt in 0..num_options`. Row `0` holds the representative
 /// count columns `y[opt]`.
 #[derive(Debug, Clone)]
 pub struct RowAggregationOp {
+    pub kind: RowAggKind,
     pub num_rows: usize,
     pub num_options: usize,
     pub row_option_cols: Vec<usize>,
@@ -72,7 +79,7 @@ pub enum PostsolveOp {
         drop_ub: f64,
         is_int: bool,
     },
-    /// Reverses an exact interchangeable exactly-one row aggregation.
+    /// Reverses an exact interchangeable row aggregation.
     RowAggregation(RowAggregationOp),
 }
 
@@ -154,10 +161,14 @@ fn unmap_row_aggregation_integral(
         if k > op.num_rows {
             return Err(PostsolveError::CountOutOfRange);
         }
-        total = total.saturating_add(k);
+        total = total.checked_add(k).ok_or(PostsolveError::TotalMismatch)?;
         counts.push(k);
     }
-    if total != op.num_rows {
+    let total_ok = match op.kind {
+        RowAggKind::ExactlyOne => total == op.num_rows,
+        RowAggKind::AtMostOne => total <= op.num_rows,
+    };
+    if !total_ok {
         return Err(PostsolveError::TotalMismatch);
     }
     for &col in &op.row_option_cols {
@@ -198,7 +209,12 @@ fn unmap_row_aggregation_fractional(
     if !sum.is_finite() {
         return Err(PostsolveError::NonFiniteCount);
     }
-    if (sum - m_f).abs() > POSTSOLVE_INT_TOL * m_f.max(1.0) {
+    let sum_tol = POSTSOLVE_INT_TOL * m_f.max(1.0);
+    let sum_ok = match op.kind {
+        RowAggKind::ExactlyOne => (sum - m_f).abs() <= sum_tol,
+        RowAggKind::AtMostOne => sum >= -sum_tol && sum <= m_f + sum_tol,
+    };
+    if !sum_ok {
         return Err(PostsolveError::TotalMismatch);
     }
     for r in 0..op.num_rows {
@@ -372,6 +388,7 @@ impl PresolveMap {
                     is_int,
                 },
                 PostsolveOp::RowAggregation(agg) => PostsolveOp::RowAggregation(RowAggregationOp {
+                    kind: agg.kind,
                     num_rows: agg.num_rows,
                     num_options: agg.num_options,
                     row_option_cols: agg

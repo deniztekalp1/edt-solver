@@ -174,6 +174,9 @@ pub fn solve_mip_with_trace_sink(
     if out.stats.status == SolveStatus::Unknown && row_agg_reduced && !budget.is_stopped() {
         let mut fallback_config = config.clone();
         fallback_config.toggles.disable(Component::RowAggregation);
+        fallback_config
+            .toggles
+            .disable(Component::RowAggregationOptional);
         return run_solve_attempt(
             problem,
             &fallback_config,
@@ -215,7 +218,8 @@ fn run_solve_attempt(
         env.budget.sub_budget(presolve_cap),
         &config.toggles,
     );
-    let row_agg_reduced = config.toggles.is_enabled(Component::RowAggregation)
+    let row_agg_reduced = (config.toggles.is_enabled(Component::RowAggregation)
+        || config.toggles.is_enabled(Component::RowAggregationOptional))
         && pre
             .stats
             .passes

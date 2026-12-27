@@ -7,9 +7,9 @@ use edt_solver_core::index::ColIdx;
 use edt_solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
 use edt_solver_core::paranoia::DebugSolution;
 use edt_solver_core::presolve::{
-    LinearSub, PostsolveError, PostsolveOp, PresolveMap, PresolveStatus, RowAggregationOp,
-    aggregate_interchangeable_rows_once, aggregate_interchangeable_rows_once_forced_collision,
-    presolve_mip_with_options,
+    LinearSub, PostsolveError, PostsolveOp, PresolveMap, PresolveStatus, RowAggKind,
+    RowAggregationOp, aggregate_interchangeable_rows_once,
+    aggregate_interchangeable_rows_once_forced_collision, presolve_mip_with_options,
 };
 use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use edt_solver_core::search::heuristics::verify_original_solution;
@@ -352,6 +352,7 @@ fn fail_closed_postsolve_rejects_invalid_counts_without_clipping() {
         reduced_to_orig: vec![0, 1],
         fixed_values: vec![None; 6],
         postsolve_ops: vec![PostsolveOp::RowAggregation(RowAggregationOp {
+            kind: RowAggKind::ExactlyOne,
             num_rows: 3,
             num_options: 2,
             row_option_cols: vec![0, 1, 2, 3, 4, 5],
@@ -516,6 +517,7 @@ fn fractional_lifting_preserves_lp_feasibility_and_objective_across_layers_and_o
                 is_int: true,
             },
             PostsolveOp::RowAggregation(RowAggregationOp {
+                kind: RowAggKind::ExactlyOne,
                 num_rows: 2,
                 num_options: 2,
                 row_option_cols: vec![0, 1, 2, 3],
