@@ -62,7 +62,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj,
+        st.inc.min_obj(),
         (&st.node_lb, &st.node_ub),
     );
 
@@ -87,7 +87,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj,
+        st.inc.min_obj(),
         (&st.node_lb, &st.node_ub),
         "node_fbbt_propagate",
     );
@@ -96,7 +96,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.budget,
         st.metrics.lp_iters,
         env.config.seed,
-        st.inc.min_obj,
+        st.inc.min_obj(),
         env.obj_is_integral,
     );
     let lp_out = solve_serial_node_lp(env, st, &node, &lp_cfg);
@@ -205,7 +205,7 @@ fn handle_serial_integral_leaf(
         lb: &st.node_lb,
         ub: &st.node_ub,
         safe_min_dual: *node_safe_min_dual,
-        inc_min_obj: st.inc.min_obj,
+        inc_min_obj: st.inc.min_obj(),
     };
     match resolve_integral_leaf(
         &leaf_ctx,
@@ -259,7 +259,7 @@ fn handle_serial_integral_leaf(
             );
             if st
                 .inc
-                .min_obj
+                .min_obj()
                 .is_some_and(|bm| gap_closed(bm, *node_safe_min_dual))
             {
                 st.record_pruned_node_weight(depth);
@@ -374,7 +374,7 @@ fn process_optimal_serial_node(
     let (dbg_in_node, cutoff_tightened) = flags;
     let clamp_dual = |st: &TreeState<'_, '_>, db: f64| -> f64 {
         if cutoff_tightened || st.obj_prop.root_cutoff_tightened {
-            st.inc.min_obj.map_or(db, |bm| db.min(bm))
+            st.inc.min_obj().map_or(db, |bm| db.min(bm))
         } else {
             db
         }
@@ -400,7 +400,7 @@ fn process_optimal_serial_node(
     if lp_sol.status == LpStatus::DualCutoff
         || st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))
     {
         st.record_pruned_node_weight(node.depth);

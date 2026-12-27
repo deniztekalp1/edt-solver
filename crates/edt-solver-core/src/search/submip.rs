@@ -202,7 +202,7 @@ pub(super) fn try_serial_local_rc_fix(
     extra_changes: &mut Vec<BoundChange>,
     dbg_in_node: bool,
 ) -> Option<LoopControl> {
-    let best_min = st.inc.min_obj?;
+    let best_min = st.inc.min_obj()?;
     let exact_dual = lp_sol.safe_dual_bound?;
     let rc_in = RcFixInput {
         reduced: &st.reduced,
@@ -217,7 +217,7 @@ pub(super) fn try_serial_local_rc_fix(
             env.debug_sol,
             env.orig_problem,
             &st.map.reduced_to_orig,
-            st.inc.min_obj,
+            st.inc.min_obj(),
             (&st.root_lb, &st.root_ub),
         );
         paranoia_assert_node_not_pruned(dbg_in_node && still_better, "node_local_rc_infeas");
@@ -235,7 +235,7 @@ pub(super) fn try_serial_local_rc_fix(
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj,
+        st.inc.min_obj(),
         (&st.node_lb, &st.node_ub),
         "node_local_rc_fix",
     );
@@ -534,7 +534,6 @@ fn apply_rins_fixing(
     fixed_cnt
 }
 
-/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with optional target fixing rate.
 pub(super) fn try_rins_submip_with_target(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],

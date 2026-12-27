@@ -407,10 +407,16 @@ fn exec_rins_two_round_iter(
     cfg: RinsTwoRoundConfig,
 ) -> (bool, RinsRoundDiag) {
     let (round, lp_source, parent_dual, scale) = meta;
-    let inc_sol = st.inc.orig_sol.clone().unwrap_or_default();
+    let inc_sol = st.inc.clone_orig_sol().unwrap_or_default();
     let rem_total = env.budget.remaining_secs();
     let work_before = crate::work::current();
-    let mut diag = RinsRoundDiag::new(round, lp_source, work_before, parent_dual, st.inc.orig_obj);
+    let mut diag = RinsRoundDiag::new(
+        round,
+        lp_source,
+        work_before,
+        parent_dual,
+        st.inc.orig_obj(),
+    );
     let round_seed = env
         .config
         .seed
@@ -426,7 +432,7 @@ fn exec_rins_two_round_iter(
     let mut sub_lp = LpTelemetry::default();
     let hctx = HeurRecordCtx::root(
         HeurPhase::RootPostCut,
-        st.inc.orig_obj,
+        st.inc.orig_obj(),
         parent_dual.is_finite().then_some(parent_dual),
     );
     let improved = {
@@ -460,7 +466,7 @@ fn exec_rins_two_round_iter(
     };
     st.metrics.telemetry.lp.merge(&sub_lp);
     diag.work_used = crate::work::current().saturating_sub(work_before);
-    diag.accepted_obj = improved.then_some(st.inc.orig_obj).flatten();
+    diag.accepted_obj = improved.then(|| st.inc.orig_obj()).flatten();
     (improved, diag)
 }
 
@@ -477,10 +483,10 @@ pub(super) fn run_root_rins_two_round(
     {
         return;
     }
-    if st.inc.orig_sol.is_none()
+    if !st.inc.has_verified_solution()
         || st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
     {
         return;
@@ -501,10 +507,10 @@ pub(super) fn run_root_rins_two_round(
     let parent_dual = iter.lp.to_orig_obj(st.root_min_dual);
 
     for round in 0..2u8 {
-        let Some(best_min) = st.inc.min_obj else {
+        let Some(best_min) = st.inc.min_obj() else {
             break;
         };
-        if st.inc.orig_sol.is_none()
+        if !st.inc.has_verified_solution()
             || gap_closed(best_min, st.root_min_dual)
             || env.budget.is_time_exceeded()
             || env.budget.remaining_secs() <= 0.05

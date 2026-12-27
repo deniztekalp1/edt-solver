@@ -226,7 +226,7 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let Some(node) = pop_adaptive_serial_node(st) else {
         return SerialPop::Break;
     };
-    if let Some(best_min) = st.inc.min_obj
+    if let Some(best_min) = st.inc.min_obj()
         && gap_closed(best_min, node.dual_bound)
     {
         if st.plunge_steps == 0
@@ -263,7 +263,7 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
             st.open_nodes.len(),
             st.lp()
                 .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
-            st.inc.orig_obj,
+            st.inc.orig_obj(),
             st.metrics.lp_iters,
             env.budget.elapsed_secs()
         );
@@ -451,7 +451,11 @@ pub(super) fn push_serial_domain_fixed(
     fix_bc: BoundChange,
 ) -> LoopControl {
     let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
-    if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
+    if st
+        .inc
+        .min_obj()
+        .is_some_and(|bm| gap_closed(bm, child_dual))
+    {
         paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
         st.record_pruned_node_weight(depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;

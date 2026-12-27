@@ -482,7 +482,7 @@ impl TreeState<'_, '_> {
 
     pub(super) fn mark_root_cutoff_tightened(&mut self) {
         self.obj_prop.root_cutoff_tightened = true;
-        if let Some(inc_min) = self.inc.min_obj {
+        if let Some(inc_min) = self.inc.min_obj() {
             let next = CutScope::CutoffDependent {
                 cutoff_min_obj: inc_min,
             };
@@ -498,7 +498,7 @@ impl TreeState<'_, '_> {
             return Some(dbg);
         }
         self.inc
-            .min_obj
+            .min_obj()
             .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5)
             .then_some(dbg)
     }
@@ -507,7 +507,7 @@ impl TreeState<'_, '_> {
         if !env.config.toggles.is_enabled(Component::ObjProp) || self.obj_prop.model.is_empty() {
             return None;
         }
-        let inc_min = self.inc.min_obj?;
+        let inc_min = self.inc.min_obj()?;
         ObjCutoff::from_incumbent(inc_min, env.obj_lattice, env.obj_is_integral)
     }
 
@@ -781,8 +781,8 @@ mod tests {
         else {
             return;
         };
-        st.inc.min_obj = Some(14.0);
-        st.inc.orig_obj = Some(14.0);
+        st.inc =
+            crate::search::telemetry::IncumbentTracker::with_cutoff(ObjSense::Minimize, Some(14.0));
         let lp_iters_before = st.metrics.lp_iters;
         st.push_open_node(SearchNode {
             id: NodeId(10),
@@ -970,8 +970,8 @@ mod tests {
         else {
             return;
         };
-        st.inc.min_obj = Some(10.0);
-        st.inc.orig_obj = Some(10.0);
+        st.inc =
+            crate::search::telemetry::IncumbentTracker::with_cutoff(ObjSense::Minimize, Some(10.0));
         st.push_open_node(SearchNode {
             id: NodeId(2),
             parent_id: None,

@@ -905,7 +905,6 @@ mod tests {
             let opt = base.stats.primal_bound.unwrap_or(f64::NAN);
             assert!(opt.is_finite());
 
-            // 1. Strict cutoff strictly better than true optimum: no feasible solution beats it.
             let strict_cutoff = match sense {
                 ObjSense::Minimize => opt - 10.0 * obj_scale,
                 ObjSense::Maximize => opt + 10.0 * obj_scale,
@@ -931,7 +930,6 @@ mod tests {
                 "cutoff-only solve must not report an unverified primal_bound"
             );
 
-            // 2. Cutoff strictly worse than true optimum: solver still finds true optimum.
             let loose_cutoff = match sense {
                 ObjSense::Minimize => opt + 2.0 * obj_scale,
                 ObjSense::Maximize => opt - 2.0 * obj_scale,

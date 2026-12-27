@@ -78,7 +78,7 @@ fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
         st.plunge_steps = 0;
         if st
             .inc
-            .min_obj
+            .min_obj()
             .is_none_or(|best_min| !gap_closed(best_min, p_node.dual_bound))
         {
             return Some(p_node);
@@ -87,7 +87,7 @@ fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
     }
     let top = st.open_nodes.pop()?;
-    if let Some(best_min) = st.inc.min_obj
+    if let Some(best_min) = st.inc.min_obj()
         && gap_closed(best_min, top.dual_bound)
     {
         st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
@@ -113,7 +113,7 @@ fn fill_virtual_slots(
         if let Some(node) = st.carried_plunge[v].take() {
             if st
                 .inc
-                .min_obj
+                .min_obj()
                 .is_none_or(|best_min| !gap_closed(best_min, node.dual_bound))
             {
                 occupied.push((v, node));
@@ -188,7 +188,7 @@ pub(super) fn run_parallel_batch_step(
         env.budget,
         st.metrics.lp_iters,
         env.config.seed,
-        st.inc.min_obj,
+        st.inc.min_obj(),
         env.obj_is_integral,
     );
     let rem_global_work = env
@@ -430,7 +430,7 @@ fn merge_optimal_step(
         OptimalStepOutcome::Branched(mut sibling) => {
             if st
                 .inc
-                .min_obj
+                .min_obj()
                 .is_some_and(|bm| gap_closed(bm, sibling.dual_bound))
             {
                 st.record_pruned_node_weight(sibling.depth);
@@ -454,7 +454,7 @@ fn store_carried_plunge(
     assign_node_id(st, &mut carry);
     if st
         .inc
-        .min_obj
+        .min_obj()
         .is_some_and(|bm| gap_closed(bm, carry.dual_bound))
     {
         st.record_pruned_node_weight(carry.depth);
@@ -469,14 +469,14 @@ fn store_carried_plunge(
         return;
     }
     let cur_dual = st.current_dual_bound(Some(carry.dual_bound));
-    let mode = select_node_mode(st.inc.min_obj, cur_dual);
+    let mode = select_node_mode(st.inc.min_obj(), cur_dual);
     let new_steps = st.carry_steps[slot_idx].saturating_add(steps_plunged);
     let cap = max_plunge_depth_for_mode(mode);
     let frontier_ok = mode != NodeSelectionMode::PureBestBound
         || within_best_bound_frontier(
             carry.dual_bound,
             st.open_nodes.peek().map(|n| n.dual_bound),
-            st.inc.min_obj,
+            st.inc.min_obj(),
         );
     if new_steps < cap && frontier_ok {
         st.carried_plunge[slot_idx] = Some(carry);

@@ -1,5 +1,3 @@
-//! Failure-mode-driven fixing-rate adaptation for RINS sub-MIP neighborhoods.
-
 use crate::stats::HeurOutcome;
 
 pub(in crate::search) const MIN_FIX_PCT: f64 = 30.0;
@@ -8,7 +6,6 @@ const RELAX_STEP_PCT: f64 = 12.0;
 const TIGHTEN_STEP_PCT: f64 = 12.0;
 const BRACKET_MIN_SPAN_PCT: f64 = 3.0;
 
-/// Bracketed target fixing-rate controller for RINS sub-MIPs.
 #[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(in crate::search) struct FixRateAdapter {
@@ -23,7 +20,6 @@ impl FixRateAdapter {
         self.target_fix_pct
     }
 
-    /// Clears failure brackets for a new incumbent while keeping the warm target.
     #[inline]
     pub(in crate::search) fn on_new_incumbent(&mut self) {
         self.min_tight_pct = None;
@@ -166,11 +162,9 @@ mod tests {
         a.record_outcome(HeurOutcome::Improved, Some(79.3));
         assert_target_near(&a, 79.3);
 
-        // With brackets cleared, a subsequent tight failure steps down by 12 instead of bisecting 60..85.
         a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(85.0));
         assert_target_near(&a, 73.0);
 
-        // Clamping on Improved outside [30, 92].
         a.record_outcome(HeurOutcome::Improved, Some(98.0));
         assert_target_near(&a, MAX_FIX_PCT);
         a.record_outcome(HeurOutcome::Improved, Some(15.0));
@@ -187,7 +181,6 @@ mod tests {
         a.on_new_incumbent();
         assert_target_near(&a, 74.0);
 
-        // Brackets are gone, so NodeLimit at 74 steps to 86 instead of bisecting with old 88.
         a.record_outcome(HeurOutcome::NodeLimit, Some(74.0));
         assert_target_near(&a, 86.0);
     }

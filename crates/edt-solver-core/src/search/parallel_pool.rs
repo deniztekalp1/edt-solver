@@ -121,7 +121,7 @@ pub(super) fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_
             st.nodes_processed,
             st.total_open_nodes(),
             st.lp().to_orig_obj(cur_dual),
-            st.inc.orig_obj,
+            st.inc.orig_obj(),
             st.metrics.lp_iters,
             env.budget.elapsed_secs(),
         );
@@ -474,7 +474,7 @@ pub(super) fn dispatch_tree_round(
     let root_basis = st.root_basis.clone();
     let (max_activity, activity) = st.conflicts.activity_snapshot();
     let pseudocosts = Arc::new(st.pseudocosts.clone());
-    let inc_min_snap = st.inc.min_obj;
+    let inc_min_snap = st.inc.min_obj();
     let obj_prop = Arc::clone(&st.obj_prop.model);
     let conflict_graph = st.obj_prop.conflict_graph.clone();
     let obj_cutoff = st.current_obj_cutoff(env);

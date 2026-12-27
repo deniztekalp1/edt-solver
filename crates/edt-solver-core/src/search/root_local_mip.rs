@@ -40,7 +40,7 @@ fn dispatch_local_mip(
         .root_min_dual
         .is_finite()
         .then(|| lp.to_orig_obj(st.root_min_dual));
-    let ctx = HeurRecordCtx::root(phase, st.inc.orig_obj, dual);
+    let ctx = HeurRecordCtx::root(phase, st.inc.orig_obj(), dual);
     run_recorded_heuristic(
         Component::LocalMip,
         env.config.toggles.is_enabled(Component::LocalMip),
@@ -74,7 +74,7 @@ pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, 
     if !enabled
         || !env.config.enable_heuristics
         || !env.config.allow_submip
-        || st.inc.min_obj.is_some()
+        || st.inc.min_obj().is_some()
         || env.budget.is_time_exceeded()
     {
         return;
@@ -83,7 +83,7 @@ pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, 
     let sub_budget = env
         .budget
         .sub_budget_with_work(env.budget.remaining_secs(), cfg.max_work_units);
-    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj, None);
+    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj(), None);
     run_recorded_heuristic(
         Component::PackingHeur,
         enabled,
@@ -112,7 +112,7 @@ pub(super) fn run_pre_lp_cdsearch(
     let rem = env.budget.remaining_secs();
     if !env.config.enable_heuristics
         || !env.config.allow_submip
-        || st.inc.min_obj.is_some()
+        || st.inc.min_obj().is_some()
         || int_vars.is_empty()
         || lean_lp.num_rows == 0
         || rem <= 0.25
@@ -124,7 +124,7 @@ pub(super) fn run_pre_lp_cdsearch(
         .clamp(20_000_000, 80_000_000);
     let sub_budget = env.budget.sub_budget_with_work(rem, work_cap);
     let init_conflicts = st.init_conflicts.clone();
-    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj, None);
+    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj(), None);
     run_recorded_heuristic(
         Component::FeasJump,
         env.config.toggles.is_enabled(Component::FeasJump),
@@ -172,8 +172,8 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
 ) -> Option<Box<SearchOutput>> {
-    let inc_min = st.inc.min_obj?;
-    let inc_orig = st.inc.orig_obj?;
+    let inc_min = st.inc.min_obj()?;
+    let inc_orig = st.inc.orig_obj()?;
     let triv_min = trivial_min_dual_bound(lp)?;
     if !gap_closed(inc_min, triv_min) {
         return None;
@@ -195,7 +195,7 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
         SolveStatus::Optimal,
         Some(inc_orig),
         Some(dual_orig),
-        st.inc.orig_sol.clone(),
+        st.inc.clone_orig_sol(),
         1,
         st.trace.events(),
     )))
@@ -210,7 +210,7 @@ pub(super) fn run_pre_lp_local_mip(
     let (nnz, rem) = (lean_lp.row_vals.len(), env.budget.remaining_secs());
     if !env.config.enable_heuristics
         || !env.config.allow_submip
-        || st.inc.min_obj.is_some()
+        || st.inc.min_obj().is_some()
         || int_vars.is_empty()
         || lean_lp.num_rows == 0
         || nnz > LOCAL_MIP_MAX_NNZ
@@ -253,7 +253,7 @@ pub(super) fn run_root_local_mip_capped(
     if work_cap == Some(0) {
         return;
     }
-    let need = st.inc.min_obj.is_none_or(|best_min| {
+    let need = st.inc.min_obj().is_none_or(|best_min| {
         !gap_closed(best_min, st.root_min_dual)
             && relative_gap(best_min, st.root_min_dual) > min_gap
     });
@@ -267,7 +267,7 @@ pub(super) fn run_root_local_mip_capped(
     {
         return;
     }
-    let has_inc = st.inc.min_obj.is_some();
+    let has_inc = st.inc.min_obj().is_some();
     let cap_s = if has_inc {
         (rem * 0.04).min(0.15 * scale)
     } else {
@@ -284,7 +284,7 @@ pub(super) fn run_root_local_mip_capped(
         stall_effort,
         budget,
         seed: env.config.seed.wrapping_add(823),
-        cutoff_min_obj: st.inc.min_obj,
+        cutoff_min_obj: st.inc.min_obj(),
     };
     let _work_guard = work_cap.map(crate::work::WorkStopGuard::new);
     dispatch_local_mip(
@@ -328,7 +328,7 @@ pub(super) fn run_pre_lp_feas_jump(
     if !env.config.enable_heuristics
         || !env.config.allow_submip
         || !env.config.toggles.is_enabled(Component::FeasJump)
-        || st.inc.min_obj.is_some()
+        || st.inc.min_obj().is_some()
         || !should_run_pre_lp_feas_jump(
             lean_lp.num_rows,
             lean_lp.num_cols,
@@ -345,11 +345,11 @@ pub(super) fn run_pre_lp_feas_jump(
     let cap_s = (rem * 0.06).min(0.30);
     let pre_lp_budget = env.budget.sub_budget(cap_s);
     for (seed_offset, max_work_ops) in pre_lp_feas_jump_schedule(lean_lp.row_vals.len()) {
-        if st.inc.min_obj.is_some() || pre_lp_budget.is_time_exceeded() {
+        if st.inc.min_obj().is_some() || pre_lp_budget.is_time_exceeded() {
             break;
         }
-        let best_min_snap = st.inc.min_obj;
-        let hctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj, None);
+        let best_min_snap = st.inc.min_obj();
+        let hctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj(), None);
         run_recorded_heuristic(
             Component::FeasJump,
             true,
@@ -455,7 +455,7 @@ pub(super) fn run_root_rins_submip_loop(
     let mut retries_used = 0u8;
     let mut had_improvement = false;
     for pass in 0..3u64 {
-        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
             return;
         };
         let rem_total = env.budget.remaining_secs();
@@ -515,7 +515,7 @@ pub(super) fn run_root_1opt_polish(
     inc_changed: bool,
     work_cap: Option<u64>,
 ) {
-    let (true, Some(inc_sol)) = (iter.has_continuous, st.inc.orig_sol.clone()) else {
+    let (true, Some(inc_sol)) = (iter.has_continuous, st.inc.clone_orig_sol()) else {
         return;
     };
     if work_cap == Some(0) {
@@ -533,7 +533,7 @@ pub(super) fn run_root_1opt_polish(
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || st
             .inc
-            .min_obj
+            .min_obj()
             .is_none_or(|best_min| gap_closed(best_min, st.root_min_dual))
     {
         return;
@@ -583,7 +583,7 @@ pub(super) fn run_root_2opt_swap_polish(
     if work_cap == Some(0) {
         return;
     }
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
+    let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
     let rem_total = env.budget.remaining_secs();

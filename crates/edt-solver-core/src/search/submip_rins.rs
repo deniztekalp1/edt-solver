@@ -114,8 +114,6 @@ fn compute_rins_row_scores(
     row_score
 }
 
-/// Unfixes prioritized agreeing binaries to either an explicit `target_free_pct` or,
-/// when `None`, restores a tractable `25%..65%` free-binary window when `> 85%` are fixed.
 pub(super) fn relax_rins_binaries_to_free_pct(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
