@@ -51,6 +51,7 @@ mod root_lp;
 mod root_rc;
 mod root_round_heur;
 mod submip;
+mod submip_fix_adapt;
 mod symmetry;
 mod symmetry_detect;
 mod symmetry_model;
@@ -223,8 +224,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         replay_header: Option<ReplayHeader>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
-        let root_lb = ready.lp.col_lb.clone();
-        let root_ub = ready.lp.col_ub.clone();
+        let (root_lb, root_ub) = (ready.lp.col_lb.clone(), ready.lp.col_ub.clone());
         let (replay, replay_base_lb, replay_base_ub) =
             init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
@@ -232,9 +232,11 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let root_basis = Arc::new(ready.root_sol.basis);
         let root_primal = ready.root_sol.primal;
         let root_obj = ready.root_sol.obj_value;
-        let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
-
-        let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
+        let heur = InTreeHeurState::new(
+            ready.metrics.lp_iters,
+            ready.inc.min_obj,
+            ready.rins_fix_adapter,
+        );
         let restart = RestartState::new(
             &ready.int_vars,
             &root_lb,
@@ -276,12 +278,12 @@ impl<'a, 'b> TreeState<'a, 'b> {
             node_changes_buf: Vec::new(),
             basis_unpack_buf: None,
             sb_scratch,
+            conflict_ws: ConflictWorkspace::new(&root_lb, &root_ub),
             root_lb,
             root_ub,
             fbbt: ready.fbbt,
             symmetry: ready.symmetry,
             conflicts,
-            conflict_ws,
             pseudocosts: Pseudocosts::new(n),
             pc_var: PseudocostVariance::new(n),
             restart,
@@ -310,7 +312,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             stop_reason: SolveStatus::TimeLimit,
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
-            heur: init_heur,
+            heur,
             replay,
             replay_base_lb,
             replay_base_ub,

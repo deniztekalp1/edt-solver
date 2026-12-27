@@ -537,6 +537,9 @@ fn run_root_incumbent_polish(
             None,
         );
     }
+    if restart_idx > 0 && inc_changed {
+        st.rins_fix_adapter.on_new_incumbent();
+    }
     run_root_rins_submip_polish(env, st, iter, restart_idx);
 }
 

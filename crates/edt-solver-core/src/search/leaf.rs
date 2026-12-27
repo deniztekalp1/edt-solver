@@ -587,6 +587,7 @@ mod tests {
             model_generation: 0,
             cut_cache: crate::cuts::RootCutCache::default(),
             conflict_graph: None,
+            rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
         };
 
         let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));

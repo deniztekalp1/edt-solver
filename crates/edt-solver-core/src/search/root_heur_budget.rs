@@ -10,9 +10,10 @@ use crate::search::root_heuristics::{
     run_root_lp_heur, run_root_rins_dive, sanitize_heur_time_limit_s,
 };
 use crate::search::root_local_mip::{
-    run_root_1opt_polish, run_root_2opt_swap_polish, run_root_local_mip_capped, run_root_submip,
+    run_root_1opt_polish, run_root_2opt_swap_polish, run_root_local_mip_capped,
+    run_root_rins_submip_loop, run_root_submip,
 };
-use crate::search::submip::{relative_gap, try_rens_submip, try_rins_submip};
+use crate::search::submip::{relative_gap, try_rens_submip};
 use crate::search::telemetry::run_recorded_heuristic;
 use crate::search::types::{gap_closed, to_min_obj};
 use crate::stats::HeurPhase;
@@ -445,52 +446,17 @@ fn run_budgeted_incumbent_polish(
             Some(caps.polish_cap),
         );
     }
-    run_budgeted_rins_submip(env, st, iter, restart_idx, caps.submip_call_cap);
-}
-
-fn run_budgeted_rins_submip(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &RootIterData,
-    restart_idx: u32,
-    call_cap: u64,
-) {
-    let scale = heur_time_scale(env);
-    for pass in 0..3u64 {
-        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
-            return;
-        };
-        let rem_total = env.budget.remaining_secs();
-        let min_gap = if pass == 0 {
-            0.0
-        } else {
-            BUDGETED_RINS_SECOND_PASS_MIN_GAP
-        };
-        if call_cap == 0
-            || rem_total <= 0.2
-            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-            || gap_closed(best_min, st.root_min_dual)
-            || (pass > 0 && relative_gap(best_min, st.root_min_dual) <= min_gap)
-        {
-            return;
-        }
-        let seed = env
-            .config
-            .seed
-            .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
-        let improved = run_root_submip(
-            env,
-            st,
-            iter,
-            Component::RinsSubmip,
-            (80, (rem_total * 0.10).min(0.30 * scale), seed),
-            Some(call_cap),
-            |req, iters, sub_lp| try_rins_submip(req, &inc_sol, iters, sub_lp),
-        );
-        if !improved {
-            break;
-        }
+    if restart_idx > 0 && inc_changed {
+        st.rins_fix_adapter.on_new_incumbent();
     }
+    run_root_rins_submip_loop(
+        env,
+        st,
+        iter,
+        restart_idx,
+        BUDGETED_RINS_SECOND_PASS_MIN_GAP,
+        Some(caps.submip_call_cap),
+    );
 }
 
 #[cfg(test)]

@@ -11,9 +11,11 @@ use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{accept_root, heur_time_scale, root_heur_ctx};
-use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rins_submip};
+use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rins_submip_with_target};
+use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::telemetry::{
-    HeurRecordCtx, run_recorded_heuristic, run_recorded_submip_heuristic,
+    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
+    run_recorded_submip_heuristic_outcome,
 };
 use crate::search::types::{SearchOutput, gap_closed};
 use crate::stats::{HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
@@ -392,7 +394,7 @@ pub(super) fn run_root_submip<F>(
     opts: (u64, f64, u64),
     work_cap: Option<u64>,
     f: F,
-) -> bool
+) -> RecordedHeurOutcome
 where
     F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> SubMipOutcome,
 {
@@ -400,7 +402,7 @@ where
     let src = format!("root:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
-    let improved = run_recorded_submip_heuristic(
+    let recorded = run_recorded_submip_heuristic_outcome(
         comp,
         env.config.toggles.is_enabled(comp),
         hctx,
@@ -429,7 +431,71 @@ where
         |sol| accept_root(env, &mut st.inc, st.trace, sol, &src),
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
-    improved
+    recorded
+}
+
+pub(super) fn run_root_rins_submip_loop(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+    restart_idx: u32,
+    second_pass_min_gap: f64,
+    work_cap: Option<u64>,
+) {
+    if work_cap == Some(0) {
+        return;
+    }
+    let adaptive = env.config.allow_submip
+        && env
+            .config
+            .toggles
+            .is_enabled(Component::HeurAdaptiveFixRate);
+    let rins_enabled = env.config.toggles.is_enabled(Component::RinsSubmip);
+    let scale = heur_time_scale(env);
+    let mut retries_used = 0u8;
+    let mut had_improvement = false;
+    for pass in 0..3u64 {
+        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+            return;
+        };
+        let rem_total = env.budget.remaining_secs();
+        if rem_total <= 0.2
+            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+            || gap_closed(best_min, st.root_min_dual)
+            || (had_improvement && relative_gap(best_min, st.root_min_dual) <= second_pass_min_gap)
+        {
+            return;
+        }
+        let seed = env
+            .config
+            .seed
+            .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
+        let target = adaptive.then(|| st.rins_fix_adapter.target()).flatten();
+        let res = run_root_submip(
+            env,
+            st,
+            iter,
+            Component::RinsSubmip,
+            (80, (rem_total * 0.10).min(0.30 * scale), seed),
+            work_cap,
+            |req, iters, sub_lp| try_rins_submip_with_target(req, &inc_sol, target, iters, sub_lp),
+        );
+        if adaptive && rins_enabled {
+            st.rins_fix_adapter
+                .record_outcome(res.outcome, res.fixing_rate_pct);
+        }
+        if res.improved {
+            had_improvement = true;
+        } else if adaptive
+            && rins_enabled
+            && retries_used < 1
+            && FixRateAdapter::should_immediate_retry(res.outcome)
+        {
+            retries_used += 1;
+        } else {
+            break;
+        }
+    }
 }
 
 pub(super) fn run_root_rins_submip_polish(
@@ -438,37 +504,7 @@ pub(super) fn run_root_rins_submip_polish(
     iter: &RootIterData,
     restart_idx: u32,
 ) {
-    for pass in 0..3u64 {
-        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
-            return;
-        };
-        let rem_total = env.budget.remaining_secs();
-        let min_gap = if pass == 0 { 0.0 } else { 0.02 };
-        if rem_total <= 0.2
-            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-            || gap_closed(best_min, st.root_min_dual)
-            || (pass > 0 && relative_gap(best_min, st.root_min_dual) <= min_gap)
-        {
-            return;
-        }
-        let seed = env
-            .config
-            .seed
-            .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
-        let scale = heur_time_scale(env);
-        let improved = run_root_submip(
-            env,
-            st,
-            iter,
-            Component::RinsSubmip,
-            (80, (rem_total * 0.10).min(0.30 * scale), seed),
-            None,
-            |req, iters, sub_lp| try_rins_submip(req, &inc_sol, iters, sub_lp),
-        );
-        if !improved {
-            break;
-        }
-    }
+    run_root_rins_submip_loop(env, st, iter, restart_idx, 0.02, None);
 }
 
 pub(super) fn run_root_1opt_polish(

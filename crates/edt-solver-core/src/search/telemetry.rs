@@ -140,6 +140,14 @@ impl HeurRecordCtx {
     }
 }
 
+/// Recorded result of a single heuristic invocation after incumbent acceptance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RecordedHeurOutcome {
+    pub(crate) improved: bool,
+    pub(crate) outcome: HeurOutcome,
+    pub(crate) fixing_rate_pct: Option<f64>,
+}
+
 /// Accumulates exclusive per-phase timings and subsystem counters across B&B execution.
 #[derive(Debug, Clone)]
 pub(crate) struct SearchMetrics {
@@ -221,7 +229,7 @@ impl SearchMetrics {
         cost: (u64, u64, u64, f64),
         sub: SubMipOutcome,
         accept: F,
-    ) -> bool
+    ) -> RecordedHeurOutcome
     where
         F: FnOnce(Vec<f64>) -> Option<f64>,
     {
@@ -256,7 +264,11 @@ impl SearchMetrics {
             pruned_tree_weight: ctx.pruned_tree_weight,
         };
         self.telemetry.record_heur_call(rec, found_feasible, dt);
-        improved
+        RecordedHeurOutcome {
+            improved,
+            outcome,
+            fixing_rate_pct: sub.fixing_rate_pct,
+        }
     }
 }
 
@@ -290,31 +302,37 @@ where
         Some(sol) => SubMipOutcome::plain_feasible(sol),
         None => SubMipOutcome::skipped(HeurOutcome::NoSolution, None),
     };
-    metrics.record_heur_outcome(
-        comp,
-        ctx,
-        (work_before, work_used, lp_iters_used, dt),
-        sub,
-        accept,
-    )
+    metrics
+        .record_heur_outcome(
+            comp,
+            ctx,
+            (work_before, work_used, lp_iters_used, dt),
+            sub,
+            accept,
+        )
+        .improved
 }
 
 /// Runs a toggle-gated sub-MIP heuristic returning [`SubMipOutcome`], preserving full solver
-/// status and neighborhood compaction metadata in telemetry.
-pub(crate) fn run_recorded_submip_heuristic<R, A>(
+/// status and neighborhood compaction metadata in telemetry and returning the recorded outcome.
+pub(crate) fn run_recorded_submip_heuristic_outcome<R, A>(
     comp: Component,
     enabled: bool,
     ctx: HeurRecordCtx,
     metrics: &mut SearchMetrics,
     run: R,
     accept: A,
-) -> bool
+) -> RecordedHeurOutcome
 where
     R: FnOnce(&mut u64) -> SubMipOutcome,
     A: FnOnce(Vec<f64>) -> Option<f64>,
 {
     if !enabled {
-        return false;
+        return RecordedHeurOutcome {
+            improved: false,
+            outcome: HeurOutcome::NoSolution,
+            fixing_rate_pct: None,
+        };
     }
     let work_before = crate::work::current();
     let lp_before = metrics.lp_iters;
@@ -332,4 +350,20 @@ where
         sub,
         accept,
     )
+}
+
+/// Runs a toggle-gated sub-MIP heuristic returning [`SubMipOutcome`], returning whether it improved.
+pub(crate) fn run_recorded_submip_heuristic<R, A>(
+    comp: Component,
+    enabled: bool,
+    ctx: HeurRecordCtx,
+    metrics: &mut SearchMetrics,
+    run: R,
+    accept: A,
+) -> bool
+where
+    R: FnOnce(&mut u64) -> SubMipOutcome,
+    A: FnOnce(Vec<f64>) -> Option<f64>,
+{
+    run_recorded_submip_heuristic_outcome(comp, enabled, ctx, metrics, run, accept).improved
 }

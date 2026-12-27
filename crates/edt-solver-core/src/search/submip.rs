@@ -462,10 +462,83 @@ pub(super) fn try_rens_submip(
     solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
 }
 
-/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
-pub(super) fn try_rins_submip(
+fn apply_rins_fixing(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
+    int_vars: &mut [(usize, f64, f64)],
+    bounds: (&mut [f64], &mut [f64]),
+    large_parent: bool,
+    target_fix_pct: Option<f64>,
+) -> usize {
+    let (sub_lb, sub_ub) = bounds;
+    let int_cnt = int_vars.len();
+    let mut fixed_cnt = 0usize;
+    for &(j, inc_val, diff) in int_vars.iter() {
+        if diff <= 1e-4 {
+            (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
+            fixed_cnt += 1;
+        }
+    }
+    if let Some(target) = target_fix_pct {
+        let cur_pct = (fixed_cnt as f64) * 100.0 / (int_cnt as f64);
+        if cur_pct < target - 3.0 {
+            int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let min_free = if int_cnt >= 6 { 4 } else { 2 };
+            let target_fixed = (((int_cnt as f64) * target / 100.0).round() as usize)
+                .min(int_cnt.saturating_sub(min_free));
+            for &(j, inc_val, diff) in int_vars.iter() {
+                if fixed_cnt >= target_fixed || diff > 0.48 {
+                    break;
+                }
+                if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
+                    (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
+                    fixed_cnt += 1;
+                }
+            }
+        } else if cur_pct > target + 3.0 && !large_parent {
+            let target_free_pct = (100.0 - target).clamp(8.0, 70.0);
+            rins_relax::relax_rins_binaries_to_free_pct(
+                req,
+                inc_orig_sol,
+                int_vars,
+                (sub_lb, sub_ub),
+                &mut fixed_cnt,
+                Some(target_free_pct),
+            );
+        }
+    } else {
+        if !large_parent && fixed_cnt * 10 < int_cnt * 3 {
+            int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+            let target_fix = (int_cnt / 2).min(int_cnt.saturating_sub(2));
+            for &(j, inc_val, diff) in int_vars.iter() {
+                if fixed_cnt >= target_fix || diff > 0.15 {
+                    break;
+                }
+                if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
+                    (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
+                    fixed_cnt += 1;
+                }
+            }
+        }
+        if !large_parent {
+            rins_relax::relax_rins_binaries_to_free_pct(
+                req,
+                inc_orig_sol,
+                int_vars,
+                (sub_lb, sub_ub),
+                &mut fixed_cnt,
+                None,
+            );
+        }
+    }
+    fixed_cnt
+}
+
+/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with optional target fixing rate.
+pub(super) fn try_rins_submip_with_target(
+    req: &SubMipReq<'_>,
+    inc_orig_sol: &[f64],
+    target_fix_pct: Option<f64>,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
@@ -491,45 +564,20 @@ pub(super) fn try_rins_submip(
     if int_cnt < 4 {
         return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, None);
     }
-    let mut fixed_cnt = 0usize;
-    for &(j, inc_val, diff) in &int_vars {
-        if diff <= 1e-4 {
-            (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
-            fixed_cnt += 1;
-        }
-    }
-    if !large_parent && fixed_cnt * 10 < int_cnt * 3 {
-        int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-        let target_fix = (int_cnt / 2).min(int_cnt.saturating_sub(2));
-        for &(j, inc_val, diff) in &int_vars {
-            if fixed_cnt >= target_fix || diff > 0.15 {
-                break;
-            }
-            if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
-                (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
-                fixed_cnt += 1;
-            }
-        }
-    }
-
-    if large_parent {
-        if !large_parent_passes_screen(int_cnt, fixed_cnt, rins_caps(int_cnt, fixed_cnt).0) {
-            return SubMipOutcome::skipped(
-                HeurOutcome::CompactCapExceeded,
-                fixing_rate_pct(fixed_cnt, int_cnt),
-            );
-        }
-    } else {
-        rins_relax::relax_overfixed_rins_binaries(
-            req,
-            inc_orig_sol,
-            &int_vars,
-            (&mut sub_lb, &mut sub_ub),
-            &mut fixed_cnt,
-        );
-    }
-
+    let fixed_cnt = apply_rins_fixing(
+        req,
+        inc_orig_sol,
+        &mut int_vars,
+        (&mut sub_lb, &mut sub_ub),
+        large_parent,
+        target_fix_pct,
+    );
     let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
+    if large_parent
+        && !large_parent_passes_screen(int_cnt, fixed_cnt, rins_caps(int_cnt, fixed_cnt).0)
+    {
+        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, fix_pct);
+    }
     if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
         return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, fix_pct);
     }
@@ -563,6 +611,16 @@ pub(super) fn try_rins_submip(
         skip_presolve: large_sub,
     };
     solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
+}
+
+/// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
+pub(super) fn try_rins_submip(
+    req: &SubMipReq<'_>,
+    inc_orig_sol: &[f64],
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> SubMipOutcome {
+    try_rins_submip_with_target(req, inc_orig_sol, None, lp_iters, lp_tel)
 }
 
 #[cfg(test)]
@@ -925,5 +983,119 @@ mod tests {
         assert!(low_rins.solution.is_none());
         assert_eq!(low_rins.outcome, HeurOutcome::LpIterLimit);
         assert_eq!(low_rins_iters, 204);
+    }
+
+    fn make_rins_target_test_mip() -> (MipProblem, PresolveMap) {
+        let n = 20usize;
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -((j % 5 + 1) as f64),
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "knap0".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 8.0,
+                cols: (0..n).map(|j| ColIdx(j as u32)).collect(),
+                vals: vec![1.0; n],
+            },
+            ConstraintRow {
+                name: "knap1".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 5.0,
+                cols: (0..10).map(|j| ColIdx(j as u32)).collect(),
+                vals: vec![1.0; 10],
+            },
+        ];
+        let prob = MipProblem::new(
+            "rins_target_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: vec![None; n],
+            postsolve_ops: Vec::new(),
+        };
+        (prob, map)
+    }
+
+    #[test]
+    fn rins_with_target_respects_tighter_and_looser_fixing_rates_deterministically() {
+        let (prob, map) = make_rins_target_test_mip();
+        let n = prob.num_vars();
+        let (lb, ub, inc) = (vec![0.0; n], vec![1.0; n], vec![0.0; n]);
+        let mut lp_loose = vec![0.0; n];
+        for (k, slot) in lp_loose.iter_mut().enumerate().skip(8) {
+            *slot = 0.10 + 0.03 * ((k - 8) as f64);
+        }
+        let toggles = SolverToggles::default();
+        let req_loose = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &lb,
+            cur_ub: &ub,
+            lp_primal: &lp_loose,
+            lp_reduced_costs: None,
+            max_nodes: 40,
+            budget: Budget::deterministic(Some(40), Some(1_000)),
+            seed: 42,
+            toggles: &toggles,
+        };
+        let (mut it0, mut tel0) = (0u64, LpTelemetry::default());
+        let base_loose = try_rins_submip_with_target(&req_loose, &inc, None, &mut it0, &mut tel0);
+        let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
+        let tight_a =
+            try_rins_submip_with_target(&req_loose, &inc, Some(75.0), &mut it1, &mut tel1);
+        let (mut it2, mut tel2) = (0u64, LpTelemetry::default());
+        let tight_b =
+            try_rins_submip_with_target(&req_loose, &inc, Some(75.0), &mut it2, &mut tel2);
+
+        assert_eq!(tight_a, tight_b, "tight target RINS must be deterministic");
+        assert_eq!(it1, it2);
+        assert_eq!(base_loose.fixing_rate_pct, Some(40.0));
+        assert_eq!(tight_a.fixing_rate_pct, Some(75.0));
+        assert!(tight_a.compact_vars < base_loose.compact_vars);
+        if let Some((obj, sol)) = tight_a.solution {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+        }
+
+        let mut lp_tight = vec![0.0; n];
+        for slot in lp_tight.iter_mut().skip(16) {
+            *slot = 0.5;
+        }
+        let req_tight = SubMipReq {
+            lp_primal: &lp_tight,
+            ..req_loose
+        };
+        let (mut it3, mut tel3) = (0u64, LpTelemetry::default());
+        let base_tight = try_rins_submip_with_target(&req_tight, &inc, None, &mut it3, &mut tel3);
+        let (mut it4, mut tel4) = (0u64, LpTelemetry::default());
+        let relax_a =
+            try_rins_submip_with_target(&req_tight, &inc, Some(50.0), &mut it4, &mut tel4);
+        let (mut it5, mut tel5) = (0u64, LpTelemetry::default());
+        let relax_b =
+            try_rins_submip_with_target(&req_tight, &inc, Some(50.0), &mut it5, &mut tel5);
+
+        assert_eq!(relax_a, relax_b, "looser target RINS must be deterministic");
+        assert_eq!(it4, it5);
+        assert_eq!(base_tight.fixing_rate_pct, Some(80.0));
+        assert_eq!(relax_a.fixing_rate_pct, Some(50.0));
+        assert!(relax_a.compact_vars > base_tight.compact_vars);
+        if let Some((obj, sol)) = relax_a.solution {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+        }
     }
 }
