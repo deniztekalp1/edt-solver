@@ -4,10 +4,23 @@ use std::collections::BTreeSet;
 
 pub(super) use crate::cuts::cmir_agg::{AggPrecomp, find_next_aggregation_row};
 use crate::cuts::cmir_agg::{
-    MAX_AGG_WORK_BUDGET, apply_row_aggregation, find_scored_agg_candidates, is_eq_row,
+    agg_seed_work_cap, agg_work_budget, apply_row_aggregation, find_scored_agg_candidates,
+    is_eq_row,
 };
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::cuts::{CMIR_FRAC_MAX, CMIR_FRAC_MIN, Cut};
+
+const MAX_CMIR_SINGLE_ENTRIES: usize = 250_000;
+
+#[derive(Clone, Copy)]
+struct CmirRowSide {
+    row: usize,
+    side_idx: u8,
+    is_tight: bool,
+    row_sign: f64,
+    init_rhs: f64,
+    rel_slack: f64,
+}
 
 /// Nonnegative VUB slack substitution `s_vub = coeff * x[bin_col] + const_ub - x[cont_col] >= 0`
 /// carrying negative coefficient `s_coeff < 0` in the aggregated inequality before c-MIR rounding.
@@ -38,7 +51,7 @@ struct CmirWorkspace {
 }
 
 impl CmirWorkspace {
-    fn new(num_cols: usize, orig_num_rows: usize) -> Self {
+    fn new(num_cols: usize, orig_num_rows: usize, agg_budget: usize) -> Self {
         Self {
             base: DenseAcc::new(num_cols),
             branch: DenseAcc::new(num_cols),
@@ -51,7 +64,7 @@ impl CmirWorkspace {
             used_rows: vec![0; orig_num_rows],
             used_stamp: 1,
             seen_pairs: BTreeSet::new(),
-            work_rem: MAX_AGG_WORK_BUDGET,
+            work_rem: agg_budget,
         }
     }
 
@@ -74,76 +87,144 @@ impl CmirWorkspace {
     }
 }
 
+fn load_row_side(lp: &crate::lp::LpProblem, r: usize, row_sign: f64, base: &mut DenseAcc) {
+    base.clear();
+    for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+        base.add(lp.row_cols[pos], row_sign * lp.row_vals[pos]);
+    }
+}
+
+fn collect_cmir_candidates(
+    ctx: &CutContext<'_>,
+    pre: &AggPrecomp,
+) -> (Vec<CmirRowSide>, Vec<CmirRowSide>) {
+    let lp = ctx.lp;
+    let mut single_cands = Vec::new();
+    let mut agg_cands = Vec::new();
+    for r in 0..ctx.orig_num_rows {
+        let row_len = lp.row_starts[r + 1] - lp.row_starts[r];
+        if row_len == 0 {
+            continue;
+        }
+        for (side_idx, row_sign, bound) in [(0u8, 1.0, lp.row_rhs[r]), (1u8, -1.0, lp.row_lhs[r])] {
+            if !bound.is_finite() {
+                continue;
+            }
+            let init_rhs = row_sign * bound;
+            let slack = init_rhs - row_sign * pre.row_act[r];
+            let scale = 1.0 + init_rhs.abs();
+            let is_tight = slack <= 1e-2 * scale;
+            if !is_tight && (!pre.row_has_frac_int[r] || row_len > 120) {
+                continue;
+            }
+            let cand = CmirRowSide {
+                row: r,
+                side_idx,
+                is_tight,
+                row_sign,
+                init_rhs,
+                rel_slack: (slack / scale).max(0.0),
+            };
+            single_cands.push(cand);
+            if is_tight && row_len <= 100 {
+                agg_cands.push(cand);
+            }
+        }
+    }
+    let row_len = |r: usize| lp.row_starts[r + 1] - lp.row_starts[r];
+    single_cands.sort_by(|a, b| {
+        let ha = pre.row_has_frac_int[a.row] || pre.row_active_cont[a.row] > 0;
+        let hb = pre.row_has_frac_int[b.row] || pre.row_active_cont[b.row] > 0;
+        b.is_tight
+            .cmp(&a.is_tight)
+            .then_with(|| hb.cmp(&ha))
+            .then_with(|| (b.rel_slack <= 1e-5).cmp(&(a.rel_slack <= 1e-5)))
+            .then_with(|| row_len(a.row).cmp(&row_len(b.row)))
+            .then_with(|| a.rel_slack.total_cmp(&b.rel_slack))
+            .then_with(|| a.row.cmp(&b.row))
+            .then_with(|| a.side_idx.cmp(&b.side_idx))
+    });
+    let agg_tier = |r: usize| -> u8 {
+        let ac = pre.row_active_cont[r] > 0;
+        let eq = is_eq_row(lp, r);
+        if ac && pre.row_has_frac_int[r] {
+            4
+        } else if ac && eq {
+            3
+        } else if ac {
+            2
+        } else {
+            u8::from(eq && row_len(r) <= 20)
+        }
+    };
+    agg_cands.sort_by(|a, b| {
+        agg_tier(b.row)
+            .cmp(&agg_tier(a.row))
+            .then_with(|| (b.rel_slack <= 1e-5).cmp(&(a.rel_slack <= 1e-5)))
+            .then_with(|| pre.row_has_int[b.row].cmp(&pre.row_has_int[a.row]))
+            .then_with(|| row_len(a.row).cmp(&row_len(b.row)))
+            .then_with(|| pre.row_active_cont[b.row].cmp(&pre.row_active_cont[a.row]))
+            .then_with(|| a.rel_slack.total_cmp(&b.rel_slack))
+            .then_with(|| a.row.cmp(&b.row))
+            .then_with(|| a.side_idx.cmp(&b.side_idx))
+    });
+    (single_cands, agg_cands)
+}
+
 /// Separates VUB-substituted c-MIR cuts from original constraint rows and
 /// Marchand-Wolsey multi-row continuous-elimination aggregations.
 pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let lp = ctx.lp;
     let pre = AggPrecomp::build(ctx);
-    let mut ws = CmirWorkspace::new(lp.num_cols, ctx.orig_num_rows);
-    let init_work_rem = ws.work_rem;
+    let orig_nnz = lp.row_starts[ctx.orig_num_rows];
+    let init_work_rem = agg_work_budget(orig_nnz);
+    let seed_work_cap = agg_seed_work_cap(init_work_rem);
+    let mut ws = CmirWorkspace::new(lp.num_cols, ctx.orig_num_rows, init_work_rem);
     let mut scan_work = ctx.orig_num_rows as u64;
+    let (single_cands, agg_cands) = collect_cmir_candidates(ctx, &pre);
 
-    for r in 0..ctx.orig_num_rows {
-        let start = lp.row_starts[r];
-        let end = lp.row_starts[r + 1];
-        let row_len = end - start;
-        if row_len == 0 || row_len > 250 {
-            continue;
+    let mut single_entries = 0usize;
+    for cand in single_cands {
+        if single_entries >= MAX_CMIR_SINGLE_ENTRIES {
+            break;
         }
+        let row_len = lp.row_starts[cand.row + 1] - lp.row_starts[cand.row];
+        single_entries = single_entries.saturating_add(row_len);
         scan_work = scan_work.saturating_add(row_len as u64);
+        load_row_side(lp, cand.row, cand.row_sign, &mut ws.base);
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.base, cand.init_rhs, &mut ws.eval) {
+            out.push(cut);
+        }
+    }
+
+    for cand in agg_cands {
+        let r = cand.row;
+        let row_len = lp.row_starts[r + 1] - lp.row_starts[r];
         let is_eq = is_eq_row(lp, r);
+        scan_work = scan_work.saturating_add(row_len as u64);
+        load_row_side(lp, r, cand.row_sign, &mut ws.base);
 
-        let mut sides: [(f64, f64); 2] = [(0.0, 0.0); 2];
-        let mut num_sides = 0usize;
-        if lp.row_rhs[r].is_finite() {
-            sides[num_sides] = (1.0, lp.row_rhs[r]);
-            num_sides += 1;
+        let mut seed_agg_cuts: Vec<Cut> = Vec::new();
+        ws.branch.copy_from(&ws.base);
+        ws.reset_used(r);
+        run_greedy_agg_chain(ctx, &pre, &mut ws, cand.init_rhs, is_eq, &mut seed_agg_cuts);
+
+        if ws.work_rem > 0 && (pre.row_active_cont[r] > 0 || (is_eq && row_len <= 20)) {
+            let saved_rem = ws.work_rem;
+            let seed_budget = saved_rem.min(seed_work_cap);
+            ws.work_rem = seed_budget;
+            run_scored_multirow_agg(
+                ctx,
+                &pre,
+                &mut ws,
+                (r, cand.row_sign > 0.0, cand.init_rhs),
+                &mut seed_agg_cuts,
+            );
+            let spent = seed_budget - ws.work_rem;
+            ws.work_rem = saved_rem - spent;
         }
-        if lp.row_lhs[r].is_finite() {
-            sides[num_sides] = (-1.0, -lp.row_lhs[r]);
-            num_sides += 1;
-        }
 
-        for &(row_sign, init_rhs) in &sides[..num_sides] {
-            let act = row_sign * pre.row_act[r];
-            let is_tight = init_rhs - act <= 1e-2 * (1.0 + init_rhs.abs());
-            if !is_tight && (!pre.row_has_frac_int[r] || row_len > 120) {
-                continue;
-            }
-
-            ws.base.clear();
-            for pos in start..end {
-                ws.base.add(lp.row_cols[pos], row_sign * lp.row_vals[pos]);
-            }
-
-            if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.base, init_rhs, &mut ws.eval) {
-                out.push(cut);
-            }
-
-            if !is_tight || row_len > 100 {
-                continue;
-            }
-
-            let mut seed_agg_cuts: Vec<Cut> = Vec::new();
-
-            // Pass 1: Equality-preferred greedy chain (allows tight inequalities when needed).
-            ws.branch.copy_from(&ws.base);
-            ws.reset_used(r);
-            run_greedy_agg_chain(ctx, &pre, &mut ws, init_rhs, is_eq, &mut seed_agg_cuts);
-
-            // Pass 2: Marchand-Wolsey scored 2-row / 3-row+ continuous-elimination aggregation.
-            if ws.work_rem > 0 && (pre.row_active_cont[r] > 0 || (is_eq && row_len <= 20)) {
-                run_scored_multirow_agg(
-                    ctx,
-                    &pre,
-                    &mut ws,
-                    (r, row_sign > 0.0, init_rhs),
-                    &mut seed_agg_cuts,
-                );
-            }
-
-            retain_top_seed_cuts(seed_agg_cuts, 3, out);
-        }
+        retain_top_seed_cuts(seed_agg_cuts, 3, out);
     }
     let agg_work = init_work_rem.saturating_sub(ws.work_rem) as u64;
     crate::work::add(scan_work.saturating_add(agg_work).max(1));
@@ -858,5 +939,250 @@ mod tests {
             mode1_improved_over_mode0,
             "must cover mode-1 producing a better cut than mode-0 when any_vub_diff=true"
         );
+    }
+
+    #[test]
+    fn long_tight_capacity_row_separates_valid_cmir_cut() {
+        let n = 320usize;
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                obj: -1.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            })
+            .collect();
+        let rows = vec![ConstraintRow {
+            name: "cap".into(),
+            cols: (0..n).map(|j| ColIdx(j as u32)).collect(),
+            vals: vec![2.0; n],
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 3.0,
+        }];
+        let prob = MipProblem::new(
+            "long_cmir".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut primal = vec![0.0; n];
+        primal[0] = 0.75;
+        primal[1] = 0.75;
+        let is_int = vec![true; n];
+        let is_bin = vec![true; n];
+        let row_is_int_slack = vec![true];
+        let vubs = vec![None; n];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_bin,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            orig_num_rows: 1,
+            max_cut_nnz: n,
+        };
+
+        let mut cuts = Vec::new();
+        separate_cmir_cuts(&ctx, &mut cuts);
+        assert!(
+            !cuts.is_empty(),
+            "expected c-MIR cut from 320-column tight capacity row"
+        );
+        for cut in &cuts {
+            let lhs_lp: f64 = cut
+                .cols
+                .iter()
+                .zip(cut.vals.iter())
+                .map(|(&c, &v)| v * primal[c])
+                .sum();
+            assert!(
+                lhs_lp > cut.rhs + 1e-4,
+                "cut not violated: lhs={lhs_lp} rhs={}",
+                cut.rhs
+            );
+            assert!(0.0 <= cut.rhs + 1e-7, "cut cuts off zero vector");
+            for j in 0..n {
+                let lhs_ej: f64 = cut
+                    .cols
+                    .iter()
+                    .zip(cut.vals.iter())
+                    .filter(|&(&c, _)| c == j)
+                    .map(|(_, &v)| v)
+                    .sum();
+                assert!(
+                    lhs_ej <= cut.rhs + 1e-7,
+                    "cut cuts off feasible unit vector e_{j}: lhs={lhs_ej} rhs={}",
+                    cut.rhs
+                );
+            }
+        }
+    }
+
+    fn build_agg_starvation_mip() -> (LpProblem, [usize; 5]) {
+        let mut vars = Vec::new();
+        for k in 0..8usize {
+            vars.push(Variable {
+                name: format!("s{k}"),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 10.0,
+                var_type: VarType::Continuous,
+            });
+        }
+        let col_f1 = vars.len();
+        vars.push(Variable {
+            name: "f1".into(),
+            obj: 0.0,
+            lb: 0.0,
+            ub: 10.0,
+            var_type: VarType::Continuous,
+        });
+        let col_dead = vars.len();
+        vars.push(Variable {
+            name: "d_dead".into(),
+            obj: 0.0,
+            lb: 0.0,
+            ub: 10.0,
+            var_type: VarType::Continuous,
+        });
+        let col_y0 = vars.len();
+        let col_y1 = col_y0 + 1;
+        let col_y2 = col_y0 + 2;
+        for j in 0..3 {
+            vars.push(Variable {
+                name: format!("y{j}"),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            });
+        }
+
+        let mut rows = Vec::new();
+        for r in 0..200usize {
+            rows.push(ConstraintRow {
+                name: format!("noise_{r}"),
+                cols: [r % 8, (r + 1) % 8, (r + 2) % 8, (r + 3) % 8]
+                    .into_iter()
+                    .map(|c| ColIdx(c as u32))
+                    .collect(),
+                vals: vec![1.0, 1.0, -1.0, 1.0],
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 10.0,
+            });
+        }
+        rows.push(ConstraintRow {
+            name: "decoy_eq".into(),
+            cols: vec![ColIdx(col_f1 as u32), ColIdx(col_dead as u32)],
+            vals: vec![1.0, 1.0],
+            sense: RowSense::Eq,
+            lhs: 3.5,
+            rhs: 3.5,
+        });
+        rows.push(ConstraintRow {
+            name: "seed_eq".into(),
+            cols: vec![ColIdx(col_f1 as u32), ColIdx(col_y0 as u32)],
+            vals: vec![1.0, -2.0],
+            sense: RowSense::Eq,
+            lhs: 0.0,
+            rhs: 0.0,
+        });
+        rows.push(ConstraintRow {
+            name: "partner_le".into(),
+            cols: vec![
+                ColIdx(col_f1 as u32),
+                ColIdx(col_y1 as u32),
+                ColIdx(col_y2 as u32),
+            ],
+            vals: vec![-1.0, 2.0, 2.0],
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: -0.5,
+        });
+
+        let prob = MipProblem::new(
+            "agg_starvation".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        (
+            LpProblem::from_mip(&prob, None, None),
+            [col_f1, col_dead, col_y0, col_y1, col_y2],
+        )
+    }
+
+    #[test]
+    fn high_index_promising_agg_pair_is_not_starved_by_early_scans() {
+        let (lp, [col_f1, col_dead, col_y0, col_y1, col_y2]) = build_agg_starvation_mip();
+        let num_cols = lp.num_cols;
+        let num_rows = lp.num_rows;
+        let mut primal = vec![5.0; num_cols];
+        primal[col_f1] = 1.5;
+        primal[col_dead] = 2.0;
+        primal[col_y0] = 0.75;
+        primal[col_y1] = 0.5;
+        primal[col_y2] = 0.0;
+        let mut is_int = vec![false; num_cols];
+        is_int[col_y0] = true;
+        is_int[col_y1] = true;
+        is_int[col_y2] = true;
+        let row_is_int_slack = vec![false; num_rows];
+        let vubs = vec![None; num_cols];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_int,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            orig_num_rows: num_rows,
+            max_cut_nnz: num_cols,
+        };
+
+        let mut cuts = Vec::new();
+        separate_cmir_cuts(&ctx, &mut cuts);
+        assert!(
+            !cuts.is_empty(),
+            "expected multi-row c-MIR cut from high-index tight pair despite 200 early noise rows"
+        );
+        let mut feasible_mip = vec![5.0; num_cols];
+        feasible_mip[col_f1] = 2.0;
+        feasible_mip[col_dead] = 1.5;
+        feasible_mip[col_y0] = 1.0;
+        feasible_mip[col_y1] = 0.0;
+        feasible_mip[col_y2] = 0.0;
+        for cut in &cuts {
+            let lhs_lp: f64 = cut
+                .cols
+                .iter()
+                .zip(cut.vals.iter())
+                .map(|(&c, &v)| v * primal[c])
+                .sum();
+            let lhs_mip: f64 = cut
+                .cols
+                .iter()
+                .zip(cut.vals.iter())
+                .map(|(&c, &v)| v * feasible_mip[c])
+                .sum();
+            assert!(
+                lhs_lp > cut.rhs + 1e-4,
+                "aggregated cut not violated at LP primal"
+            );
+            assert!(
+                lhs_mip <= cut.rhs + 1e-7,
+                "aggregated cut cuts off feasible MIP point: lhs={lhs_mip} rhs={}",
+                cut.rhs
+            );
+        }
     }
 }
