@@ -28,7 +28,7 @@ use crate::search::types::{
     CutHook, CutHookArgs, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
     compute_var_locks, gap_closed, round_min_dual, to_min_obj,
 };
-use crate::stats::{SolveStatus, TraceEvent};
+use crate::stats::TraceEvent;
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 use std::sync::Arc;
@@ -145,7 +145,7 @@ fn paranoia_check_root_state(
     if let Some(dbg) = st.debug_sol.as_ref()
         && st
             .inc
-            .min_obj
+            .min_obj()
             .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5)
     {
         dbg.check_lp_feasible(&st.map.reduced_to_orig, lp, context);
@@ -218,7 +218,7 @@ pub(super) fn solve_root_with_restarts(
             ),
             env.obj_is_integral,
         );
-        let valid_min_dual = match (restart_idx > 0, st.inc.min_obj) {
+        let valid_min_dual = match (restart_idx > 0, st.inc.min_obj()) {
             (true, Some(bm)) => this_min_dual.min(bm),
             _ => this_min_dual,
         };
@@ -242,19 +242,16 @@ pub(super) fn solve_root_with_restarts(
             run_root_heuristics_phase(env, &mut st, &mut iter, restart_idx);
         }
 
-        if let Some(best_min) = st.inc.min_obj
+        if let Some(best_min) = st.inc.min_obj()
             && gap_closed(best_min, st.root_min_dual)
         {
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
             st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-            let (status, pb, db, sol) = if let Some(p) = st.inc.orig_obj {
-                (SolveStatus::Optimal, Some(p), Some(p), st.inc.orig_sol)
-            } else {
-                (SolveStatus::Infeasible, None, None, None)
-            };
+            let status = st.inc.fathomed_status();
+            let (pb, sol) = st.inc.take_verified();
             return finish_root(
                 st.shadow,
-                Box::new(st.metrics.finish(status, pb, db, sol, 1, st.trace.events())),
+                Box::new(st.metrics.finish(status, pb, pb, sol, 1, st.trace.events())),
             );
         }
 
@@ -440,7 +437,7 @@ fn apply_root_cuts_phase(
         }
         LpStatus::DualCutoff => {
             st.metrics.cuts_s += cuts_t0.elapsed_s();
-            if st.inc.min_obj.is_some() {
+            if st.inc.min_obj().is_some() {
                 return Some(finish_root_dual_cutoff(st, &iter.lp, &after_cuts));
             }
             st.metrics.telemetry.search.nodes_pruned_bound += 1;
@@ -477,8 +474,8 @@ fn invoke_root_cuts_with_inter_heur(
     hook: &mut CutHook<'_>,
     final_lp: &mut Option<crate::lp::ReusableLp>,
 ) -> usize {
-    let cur_inc_min_obj = st.inc.min_obj;
-    let primal_orig = st.inc.orig_obj;
+    let cur_inc_min_obj = st.inc.min_obj();
+    let primal_orig = st.inc.orig_obj();
     let use_inter_heur =
         env.config.enable_heuristics && env.config.toggles.is_enabled(Component::InterRoundHeur);
     let mut inter_heur = use_inter_heur.then(|| {

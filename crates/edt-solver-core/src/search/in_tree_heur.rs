@@ -28,7 +28,7 @@ const POLISH_OPEN_GAP_THRESHOLD: f64 = 0.005;
 
 #[inline]
 fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
-    inc.min_obj
+    inc.min_obj()
         .is_some_and(|best_min| gap_closed(best_min, node_safe_min_dual))
 }
 
@@ -68,7 +68,7 @@ pub(super) fn run_serial_node_heuristics(
     if run_node_rounding(env, st, &n) {
         return true;
     }
-    if st.inc.min_obj.is_none() && run_missing_feas_rotation(env, st, &n) {
+    if st.inc.min_obj().is_none() && run_missing_feas_rotation(env, st, &n) {
         return true;
     }
     if env.config.allow_submip && run_post_incumbent_improvement(env, st, &n) {
@@ -83,7 +83,7 @@ pub(super) fn run_serial_node_heuristics(
 fn tree_heur_ctx(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> HeurRecordCtx {
     let min_dual = current_global_min_dual(st, node_safe_min_dual);
     let dual = min_dual.is_finite().then(|| st.lp().to_orig_obj(min_dual));
-    HeurRecordCtx::tree(st.inc.orig_obj, dual, st.pruned_tree_weight)
+    HeurRecordCtx::tree(st.inc.orig_obj(), dual, st.pruned_tree_weight)
 }
 
 fn run_node_heur_with_ctx<F>(
@@ -182,7 +182,7 @@ where
 }
 
 fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeurInput<'_>) -> bool {
-    let no_inc = st.inc.min_obj.is_none();
+    let no_inc = st.inc.min_obj().is_none();
     let ms = st
         .nodes_processed
         .is_multiple_of(if no_inc { 8 } else { 32 });
@@ -200,7 +200,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
     let opts = (
         0.05,
         env.config.seed.wrapping_add(st.nodes_processed),
-        st.inc.min_obj,
+        st.inc.min_obj(),
         if no_inc { 800 } else { 250 },
     );
     let (has_cont, before) = (st.has_continuous, st.metrics.lp_iters);
@@ -213,7 +213,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, iters),
     );
     st.heur.round.lp_iters += st.metrics.lp_iters.saturating_sub(before);
-    let delta = if st.inc.min_obj.is_none() {
+    let delta = if st.inc.min_obj().is_none() {
         1_500
     } else {
         4_000
@@ -396,7 +396,7 @@ fn run_post_incumbent_swap_polish(
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
 ) -> bool {
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
+    let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return false;
     };
     if !budget_allows(env, st, 0.08) {
@@ -449,7 +449,7 @@ fn run_post_incumbent_swap_polish(
     );
     st.heur.swap_polish_lp_iters += st.metrics.lp_iters.saturating_sub(before);
     if imp_swap {
-        st.heur.last_polish_inc_obj = st.inc.min_obj;
+        st.heur.last_polish_inc_obj = st.inc.min_obj();
         return node_pruned(&st.inc, n.safe_min_dual);
     }
     false
@@ -462,7 +462,7 @@ fn run_post_incumbent_improvement(
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
 ) -> bool {
-    let Some(best_min) = st.inc.min_obj else {
+    let Some(best_min) = st.inc.min_obj() else {
         return false;
     };
     if st.heur.last_polish_inc_obj == Some(best_min) {
@@ -510,7 +510,7 @@ fn run_periodic_rins_submip(
     let max_passes = if slow { 3usize } else { 1 };
     let (mut pass, mut compact_retries) = (0usize, 0u8);
     while pass < max_passes {
-        let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+        let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
             return false;
         };
         if pass > 0
@@ -570,7 +570,7 @@ fn run_periodic_rins_submip(
             break;
         }
         st.heur
-            .sync_new_incumbent(st.inc.min_obj, st.metrics.lp_iters);
+            .sync_new_incumbent(st.inc.min_obj(), st.metrics.lp_iters);
         if node_pruned(&st.inc, n.safe_min_dual) {
             return true;
         }
@@ -584,7 +584,7 @@ fn run_serial_node_lns(
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
 ) -> bool {
-    let Some(best_min) = st.inc.min_obj else {
+    let Some(best_min) = st.inc.min_obj() else {
         return false;
     };
     st.heur
@@ -604,13 +604,13 @@ fn run_serial_node_lns(
             (25, 1_000),
             true,
         )
-        && let Some(inc_sol2) = st.inc.orig_sol.clone()
+        && let Some(inc_sol2) = st.inc.clone_orig_sol()
         && budget_allows(env, st, 0.20)
     {
         let opts = (
             0.12,
             env.config.seed.wrapping_add(st.nodes_processed),
-            st.inc.min_obj,
+            st.inc.min_obj(),
             250,
         );
         let before = st.metrics.lp_iters;
@@ -626,7 +626,7 @@ fn run_serial_node_lns(
         st.heur.rins_dive.next_lp_iters = st.metrics.lp_iters.saturating_add(5_000);
         if imp {
             st.heur
-                .sync_new_incumbent(st.inc.min_obj, st.metrics.lp_iters);
+                .sync_new_incumbent(st.inc.min_obj(), st.metrics.lp_iters);
             return node_pruned(&st.inc, n.safe_min_dual);
         }
         st.heur.rins_dive.zero_yield = st.heur.rins_dive.zero_yield.saturating_add(1);

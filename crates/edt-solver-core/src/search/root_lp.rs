@@ -257,7 +257,7 @@ pub(super) fn resolve_unbounded_root_lp(
     lp: &LpProblem,
     int_vars: &[usize],
 ) -> SearchOutput {
-    if int_vars.is_empty() || st.inc.orig_sol.is_some() {
+    if int_vars.is_empty() || st.inc.has_verified_solution() {
         return st.metrics.clone().finish(
             SolveStatus::Unbounded,
             None,
@@ -358,14 +358,12 @@ pub(super) fn finish_root_lp_stopped(
     } else {
         SolveStatus::TimeLimit
     };
-    Box::new(st.metrics.clone().finish(
-        status,
-        st.inc.orig_obj,
-        db,
-        st.inc.orig_sol.take(),
-        1,
-        st.trace.events(),
-    ))
+    let (pb, sol) = st.inc.take_verified();
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, sol, 1, st.trace.events()),
+    )
 }
 
 pub(super) fn finish_root_infeasible(
@@ -374,13 +372,9 @@ pub(super) fn finish_root_infeasible(
 ) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-    let (status, pb, db, sol) = if restart_idx > 0 && st.inc.orig_obj.is_some() {
-        (
-            SolveStatus::Optimal,
-            st.inc.orig_obj,
-            st.inc.orig_obj,
-            st.inc.orig_sol.take(),
-        )
+    let (status, pb, db, sol) = if restart_idx > 0 && st.inc.has_verified_solution() {
+        let (pb, sol) = st.inc.take_verified();
+        (SolveStatus::Optimal, pb, pb, sol)
     } else {
         (SolveStatus::Infeasible, None, None, None)
     };
@@ -397,27 +391,15 @@ pub(super) fn finish_root_dual_cutoff(
     sol: &LpSolution,
 ) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_bound += 1;
-    if let Some(inc_obj) = st.inc.orig_obj {
+    if st.inc.min_obj().is_some() {
         st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-        return Box::new(st.metrics.clone().finish(
-            SolveStatus::Optimal,
-            Some(inc_obj),
-            Some(inc_obj),
-            st.inc.orig_sol.take(),
-            1,
-            st.trace.events(),
-        ));
-    }
-    if st.inc.min_obj.is_some() {
-        st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-        return Box::new(st.metrics.clone().finish(
-            SolveStatus::Infeasible,
-            None,
-            None,
-            None,
-            1,
-            st.trace.events(),
-        ));
+        let status = st.inc.fathomed_status();
+        let (pb, sol) = st.inc.take_verified();
+        return Box::new(
+            st.metrics
+                .clone()
+                .finish(status, pb, pb, sol, 1, st.trace.events()),
+        );
     }
     let db = if st.root_min_dual.is_finite() {
         Some(lp.to_orig_obj(st.root_min_dual))

@@ -1,5 +1,3 @@
-//! Typed sub-MIP heuristic outcomes, raw sub-MIP execution, and status-to-outcome mapping.
-
 use crate::budget::Budget;
 use crate::lp::LpStatus;
 use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
@@ -12,15 +10,12 @@ use crate::search::{TreeEnv, TreeState, run_branch_and_bound};
 use crate::stats::{HeurOutcome, LpTelemetry, SolveStatus};
 use crate::toggles::Component;
 
-/// Raw outcome from solving a sub-MIP in reduced space.
 #[derive(Debug, Clone)]
 pub(in crate::search) struct RawSubMipResult {
     pub(in crate::search) solution: Option<Vec<f64>>,
     pub(in crate::search) outcome: HeurOutcome,
 }
 
-/// Typed outcome returned by RENS/RINS/two-round sub-MIP heuristics, preserving
-/// solver termination status and neighborhood compaction metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::search) struct SubMipOutcome {
     pub(in crate::search) solution: Option<(f64, Vec<f64>)>,
@@ -83,14 +78,11 @@ impl SubMipOutcome {
     }
 }
 
-/// Computes fixing rate percentage in `[0.0, 100.0]` when `int_cnt > 0`.
 #[inline]
 pub(in crate::search) fn fixing_rate_pct(fixed_cnt: usize, int_cnt: usize) -> Option<f64> {
     (int_cnt > 0).then(|| (fixed_cnt as f64) * 100.0 / (int_cnt as f64))
 }
 
-/// Maps a sub-MIP's [`SolveStatus`] and solution presence into a structured [`HeurOutcome`]
-/// before incumbent-improvement promotion.
 #[inline]
 pub(in crate::search) const fn outcome_from_solve_status(
     status: SolveStatus,
@@ -119,7 +111,6 @@ pub(in crate::search) const fn outcome_from_solve_status(
     }
 }
 
-/// Classifies a budget-triggered early skip before sub-MIP construction.
 #[inline]
 pub(in crate::search) fn budget_skip_outcome(budget: Budget, lp_iters: u64) -> HeurOutcome {
     if budget.lp_iters_exceeded(lp_iters) {
@@ -282,7 +273,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
     {
         return;
     }
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
+    let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
     st.next_par_rins_nodes = st.next_par_rins_nodes.saturating_mul(2);
@@ -298,7 +289,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
     };
     if st
         .inc
-        .min_obj
+        .min_obj()
         .is_none_or(|best_min| gap_closed(best_min, top.dual_bound))
     {
         return;
@@ -329,7 +320,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
         let mut sub_lp = LpTelemetry::default();
         let min_d = st.current_dual_bound(None);
         let hctx = HeurRecordCtx::tree(
-            st.inc.orig_obj,
+            st.inc.orig_obj(),
             min_d.is_finite().then(|| st.lp().to_orig_obj(min_d)),
             st.pruned_tree_weight,
         );

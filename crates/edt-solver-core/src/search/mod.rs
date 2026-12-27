@@ -234,7 +234,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let root_obj = ready.root_sol.obj_value;
         let heur = InTreeHeurState::new(
             ready.metrics.lp_iters,
-            ready.inc.min_obj,
+            ready.inc.min_obj(),
             ready.rins_fix_adapter,
         );
         let restart = RestartState::new(
@@ -248,7 +248,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let lp_bounds_scope = Self::compute_lp_bounds_scope(
             ready.root_rc_fixed_any,
             ready.cut_cache.pool.model_generation(),
-            ready.inc.min_obj,
+            ready.inc.min_obj(),
         );
         let obj_prop = TreeObjPropState::new(
             Arc::new(ObjPropModel::build(&ready.lp, &root_lb, &root_ub)),
@@ -348,28 +348,19 @@ impl<'a, 'b> TreeState<'a, 'b> {
             && self.open_nodes.is_empty()
             && self.unresolved_nodes.is_empty()
         {
-            if let Some(p) = self.inc.orig_obj {
-                self.metrics.finish(
-                    SolveStatus::Optimal,
-                    Some(p),
-                    Some(p),
-                    self.inc.orig_sol,
-                    self.nodes_processed,
-                    self.trace.events(),
-                )
-            } else {
-                self.metrics.finish(
-                    SolveStatus::Infeasible,
-                    None,
-                    None,
-                    None,
-                    self.nodes_processed,
-                    self.trace.events(),
-                )
-            }
+            let status = self.inc.fathomed_status();
+            let (pb, sol) = self.inc.take_verified();
+            self.metrics.finish(
+                status,
+                pb,
+                pb,
+                sol,
+                self.nodes_processed,
+                self.trace.events(),
+            )
         } else {
             let mut min_db = self.current_dual_bound(None);
-            if let Some(best_min) = self.inc.min_obj {
+            if let Some(best_min) = self.inc.min_obj() {
                 min_db = min_db.min(best_min);
             }
             let status =
@@ -379,11 +370,12 @@ impl<'a, 'b> TreeState<'a, 'b> {
                     self.stop_reason
                 };
             let orig_db = self.lp().to_orig_obj(min_db);
+            let (pb, sol) = self.inc.take_verified();
             self.metrics.finish(
                 status,
-                self.inc.orig_obj,
+                pb,
                 Some(orig_db),
-                self.inc.orig_sol,
+                sol,
                 self.nodes_processed,
                 self.trace.events(),
             )
@@ -957,7 +949,7 @@ mod tests {
             return;
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
-        assert!(st.inc.orig_obj.is_none());
+        assert!(st.inc.orig_obj().is_none());
         assert!(st.open_nodes.is_empty());
 
         let out = st.finish();

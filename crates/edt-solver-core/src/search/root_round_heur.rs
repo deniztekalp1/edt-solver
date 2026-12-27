@@ -85,18 +85,18 @@ impl<'a> InterRoundHeurView<'a> {
                 .is_enabled(Component::InterRoundHeur)
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj,
+                inc_min_obj: self.params.inc.min_obj(),
                 gap_closed: false,
             };
         }
         if self
             .params
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, req.cur_min_dual))
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj,
+                inc_min_obj: self.params.inc.min_obj(),
                 gap_closed: true,
             };
         }
@@ -105,7 +105,7 @@ impl<'a> InterRoundHeurView<'a> {
             || !should_run_inter_round(req.round, self.heur_work_spent, req.cut_work_so_far)
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj,
+                inc_min_obj: self.params.inc.min_obj(),
                 gap_closed: false,
             };
         }
@@ -136,7 +136,7 @@ impl<'a> InterRoundHeurView<'a> {
         let gap_now = self
             .params
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, req.cur_min_dual));
         if !gap_now
             && spent_now < round_cap
@@ -153,10 +153,10 @@ impl<'a> InterRoundHeurView<'a> {
         let closed = self
             .params
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, req.cur_min_dual));
         RoundHeurFeedback {
-            inc_min_obj: self.params.inc.min_obj,
+            inc_min_obj: self.params.inc.min_obj(),
             gap_closed: closed,
         }
     }
@@ -167,7 +167,7 @@ impl<'a> InterRoundHeurView<'a> {
         seed_base: u64,
         dive_work: u64,
     ) {
-        if let Some(orig_inc) = self.params.inc.orig_sol.clone() {
+        if let Some(orig_inc) = self.params.inc.clone_orig_sol() {
             if req.round == 1 || (req.round >= 7 && (req.round - 7).is_multiple_of(8)) {
                 self.run_one(
                     req,
@@ -215,8 +215,8 @@ impl<'a> InterRoundHeurView<'a> {
         let work_before = crate::work::current();
         let lp_before = *req.lp_iters;
         let mark = ProfileMark::start();
-        let primal_before = self.params.inc.orig_obj;
-        let best_min_snap = self.params.inc.min_obj;
+        let primal_before = self.params.inc.orig_obj();
+        let best_min_snap = self.params.inc.min_obj();
         let dual_bound = req
             .cur_min_dual
             .is_finite()
@@ -288,7 +288,7 @@ impl<'a> InterRoundHeurView<'a> {
             outcome,
             primal_before,
             primal_after: if improved {
-                self.params.inc.orig_obj
+                self.params.inc.orig_obj()
             } else {
                 primal_before
             },

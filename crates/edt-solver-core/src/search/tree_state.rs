@@ -184,7 +184,7 @@ impl TreeState<'_, '_> {
             env.debug_sol,
             env.orig_problem,
             &self.map.reduced_to_orig,
-            self.inc.min_obj,
+            self.inc.min_obj(),
             bounds,
             "sb_common_deductions",
         );
@@ -478,7 +478,7 @@ impl TreeState<'_, '_> {
     }
 
     pub(super) fn fathom_carried_plunge(&mut self) {
-        let Some(best_min) = self.inc.min_obj else {
+        let Some(best_min) = self.inc.min_obj() else {
             return;
         };
         for (v, slot) in self.carried_plunge.iter_mut().enumerate() {
@@ -506,7 +506,7 @@ impl TreeState<'_, '_> {
         self.metrics.telemetry.search.numerical_errors += 1;
         if self
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, node.dual_bound))
         {
             self.record_pruned_node_weight(node.depth);
@@ -527,7 +527,7 @@ impl TreeState<'_, '_> {
         if self.unresolved_nodes.is_empty() {
             return;
         }
-        let Some(best_min) = self.inc.min_obj else {
+        let Some(best_min) = self.inc.min_obj() else {
             return;
         };
         let before = self.unresolved_nodes.len();
@@ -565,7 +565,7 @@ impl TreeState<'_, '_> {
 
     pub(super) fn emit_dual_bound_and_heartbeat(&mut self, env: &TreeEnv<'_>) {
         let min_db = self.current_dual_bound(None);
-        let clamped = self.inc.min_obj.map_or(min_db, |bm| min_db.min(bm));
+        let clamped = self.inc.min_obj().map_or(min_db, |bm| min_db.min(bm));
         let want_dual = self.trace.would_improve_dual(clamped);
         let want_hb = self.trace.has_heartbeat_sink();
         if !want_dual && !want_hb {
@@ -583,7 +583,7 @@ impl TreeState<'_, '_> {
                 self.nodes_processed,
                 self.metrics.lp_iters,
                 crate::work::current(),
-                self.inc.orig_obj,
+                self.inc.orig_obj(),
                 orig_dual,
             );
         }

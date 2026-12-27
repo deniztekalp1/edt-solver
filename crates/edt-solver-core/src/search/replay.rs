@@ -62,7 +62,7 @@ pub(super) fn init_replay_state(
                 base_lb: root_lb,
                 base_ub: root_ub,
                 int_vars: &ready.int_vars,
-                incumbent_min_obj: ready.inc.min_obj,
+                incumbent_min_obj: ready.inc.min_obj(),
                 incumbent_dependent_bounds: ready.root_rc_fixed_any,
             });
             (Some(rec), root_lb.to_vec(), root_ub.to_vec())
@@ -84,7 +84,7 @@ impl TreeState<'_, '_> {
                 base_lb: &self.replay_base_lb,
                 base_ub: &self.replay_base_ub,
                 int_vars: &self.int_vars,
-                incumbent_min_obj: self.inc.min_obj,
+                incumbent_min_obj: self.inc.min_obj(),
                 incumbent_dependent_bounds: inc_dep,
             });
         }
@@ -107,7 +107,7 @@ impl TreeState<'_, '_> {
             node_id: node.id.0,
             parent_id: node.parent_id.map(|p| p.0),
             depth: node.depth,
-            incumbent_min_obj: self.inc.min_obj,
+            incumbent_min_obj: self.inc.min_obj(),
             dual_cutoff_active,
             has_rc_fix_delta,
             lp: &self.lp_epoch.lp,
@@ -180,7 +180,7 @@ impl TreeState<'_, '_> {
             node_id,
             parent_id,
             depth: snap.depth,
-            incumbent_min_obj: self.inc.min_obj,
+            incumbent_min_obj: self.inc.min_obj(),
             dual_cutoff_active: snap.dual_cutoff_active,
             has_rc_fix_delta: snap.has_rc_fix_delta,
             lp: &self.lp_epoch.lp,

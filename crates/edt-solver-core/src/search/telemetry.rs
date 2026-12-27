@@ -15,23 +15,72 @@ use crate::stats::{
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 
-/// Tracks the best verified primal incumbent (or opt-in cutoff-only upper bound) across search.
+#[derive(Debug, Clone)]
+pub(in crate::search) struct VerifiedIncumbent {
+    pub(in crate::search) min_obj: f64,
+    pub(in crate::search) orig_obj: f64,
+    pub(in crate::search) orig_sol: Vec<f64>,
+}
+
 #[derive(Default)]
 pub(in crate::search) struct IncumbentTracker {
-    pub(in crate::search) min_obj: Option<f64>,
-    pub(in crate::search) orig_obj: Option<f64>,
-    pub(in crate::search) orig_sol: Option<Vec<f64>>,
+    cutoff_min_obj: Option<f64>,
+    verified: Option<VerifiedIncumbent>,
 }
 
 impl IncumbentTracker {
     pub(in crate::search) fn with_cutoff(sense: ObjSense, cutoff_orig: Option<f64>) -> Self {
-        let min_obj = cutoff_orig
+        let cutoff_min_obj = cutoff_orig
             .filter(|v| v.is_finite())
             .map(|v| to_min_obj(sense, v));
         Self {
-            min_obj,
-            orig_obj: None,
-            orig_sol: None,
+            cutoff_min_obj,
+            verified: None,
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) fn min_obj(&self) -> Option<f64> {
+        self.verified
+            .as_ref()
+            .map(|v| v.min_obj)
+            .or(self.cutoff_min_obj)
+    }
+
+    #[inline]
+    pub(in crate::search) fn orig_obj(&self) -> Option<f64> {
+        self.verified.as_ref().map(|v| v.orig_obj)
+    }
+
+    #[inline]
+    pub(in crate::search) fn orig_sol(&self) -> Option<&[f64]> {
+        self.verified.as_ref().map(|v| v.orig_sol.as_slice())
+    }
+
+    #[inline]
+    pub(in crate::search) fn clone_orig_sol(&self) -> Option<Vec<f64>> {
+        self.orig_sol().map(<[f64]>::to_vec)
+    }
+
+    #[inline]
+    pub(in crate::search) const fn has_verified_solution(&self) -> bool {
+        self.verified.is_some()
+    }
+
+    #[inline]
+    pub(in crate::search) const fn fathomed_status(&self) -> SolveStatus {
+        if self.verified.is_some() {
+            SolveStatus::Optimal
+        } else {
+            SolveStatus::Infeasible
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) fn take_verified(&mut self) -> (Option<f64>, Option<Vec<f64>>) {
+        match self.verified.take() {
+            Some(v) => (Some(v.orig_obj), Some(v.orig_sol)),
+            None => (None, None),
         }
     }
 
@@ -45,7 +94,7 @@ impl IncumbentTracker {
         trace: &mut TraceLog<'_>,
     ) -> Option<f64> {
         self.try_accept(orig_problem, orig_vals, node_id, source, budget, trace)
-            .then_some(self.orig_obj)
+            .then(|| self.orig_obj())
             .flatten()
     }
 
@@ -81,11 +130,13 @@ impl IncumbentTracker {
             return false;
         };
         let min_obj = to_min_obj(orig_problem.obj_sense, orig_obj);
-        let improved = self.min_obj.is_none_or(|best| min_obj < best - 1e-9);
+        let improved = self.min_obj().is_none_or(|best| min_obj < best - 1e-9);
         if improved {
-            self.min_obj = Some(min_obj);
-            self.orig_obj = Some(orig_obj);
-            self.orig_sol = Some(orig_vals);
+            self.verified = Some(VerifiedIncumbent {
+                min_obj,
+                orig_obj,
+                orig_sol: orig_vals,
+            });
             if let Some(tr) = trace {
                 tr.push(TraceEvent::Incumbent {
                     node: node_id,
@@ -101,7 +152,6 @@ impl IncumbentTracker {
     }
 }
 
-/// Context captured at heuristic invocation time for structured [`HeurCallRecord`] telemetry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HeurRecordCtx {
     pub(crate) phase: HeurPhase,
@@ -140,7 +190,6 @@ impl HeurRecordCtx {
     }
 }
 
-/// Recorded result of a single heuristic invocation after incumbent acceptance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RecordedHeurOutcome {
     pub(crate) improved: bool,
@@ -221,7 +270,6 @@ impl SearchMetrics {
         }
     }
 
-    /// Records a structured heuristic outcome and admits any improving incumbent.
     pub(crate) fn record_heur_outcome<F>(
         &mut self,
         comp: Component,
@@ -272,8 +320,6 @@ impl SearchMetrics {
     }
 }
 
-/// Runs a toggle-gated heuristic returning `Option<(f64, Vec<f64>)>`, recording exclusive time,
-/// work units, LP iterations, structured outcome, and bounded call log entry.
 pub(crate) fn run_recorded_heuristic<R, A>(
     comp: Component,
     enabled: bool,
@@ -313,8 +359,6 @@ where
         .improved
 }
 
-/// Runs a toggle-gated sub-MIP heuristic returning [`SubMipOutcome`], preserving full solver
-/// status and neighborhood compaction metadata in telemetry and returning the recorded outcome.
 pub(crate) fn run_recorded_submip_heuristic_outcome<R, A>(
     comp: Component,
     enabled: bool,
@@ -352,7 +396,6 @@ where
     )
 }
 
-/// Runs a toggle-gated sub-MIP heuristic returning [`SubMipOutcome`], returning whether it improved.
 pub(crate) fn run_recorded_submip_heuristic<R, A>(
     comp: Component,
     enabled: bool,
@@ -366,4 +409,82 @@ where
     A: FnOnce(Vec<f64>) -> Option<f64>,
 {
     run_recorded_submip_heuristic_outcome(comp, enabled, ctx, metrics, run, accept).improved
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::{VarType, Variable};
+
+    fn single_binary_problem(sense: ObjSense, obj: f64) -> MipProblem {
+        MipProblem::new(
+            "inc_tracker_test".into(),
+            "obj".into(),
+            sense,
+            0.0,
+            vec![Variable {
+                name: "x0".into(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj,
+            }],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn cutoff_only_state_never_reports_verified_solution_or_optimal_status() {
+        let mut tr = IncumbentTracker::with_cutoff(ObjSense::Maximize, Some(10.0));
+        assert_eq!(tr.min_obj(), Some(-10.0));
+        assert_eq!(tr.orig_obj(), None);
+        assert_eq!(tr.orig_sol(), None);
+        assert_eq!(tr.clone_orig_sol(), None);
+        assert!(!tr.has_verified_solution());
+        assert_eq!(tr.fathomed_status(), SolveStatus::Infeasible);
+        assert_eq!(tr.take_verified(), (None, None));
+        assert_eq!(tr.min_obj(), Some(-10.0));
+    }
+
+    #[test]
+    fn verified_incumbent_requires_strictly_beating_cutoff_and_takes_atomically() {
+        let prob = single_binary_problem(ObjSense::Minimize, -5.0);
+        let mut tr = IncumbentTracker::with_cutoff(ObjSense::Minimize, Some(-2.0));
+        let mut trace = TraceLog::default();
+        let budget = Budget::unbounded();
+
+        assert!(!tr.try_accept(
+            &prob,
+            vec![0.0],
+            NodeId(0),
+            "test:worse",
+            budget,
+            &mut trace
+        ));
+        assert!(!tr.has_verified_solution());
+        assert_eq!(tr.fathomed_status(), SolveStatus::Infeasible);
+
+        let accepted_obj = tr.try_accept_obj(
+            &prob,
+            vec![1.0],
+            NodeId(0),
+            "test:better",
+            budget,
+            &mut trace,
+        );
+        assert_eq!(accepted_obj, Some(-5.0));
+        assert_eq!(tr.min_obj(), Some(-5.0));
+        assert_eq!(tr.orig_obj(), Some(-5.0));
+        assert_eq!(tr.orig_sol(), Some([1.0].as_slice()));
+        assert_eq!(tr.clone_orig_sol(), Some(vec![1.0]));
+        assert!(tr.has_verified_solution());
+        assert_eq!(tr.fathomed_status(), SolveStatus::Optimal);
+
+        let (pb, sol) = tr.take_verified();
+        assert_eq!(pb, Some(-5.0));
+        assert_eq!(sol, Some(vec![1.0]));
+        assert!(!tr.has_verified_solution());
+        assert_eq!(tr.orig_obj(), None);
+        assert_eq!(tr.orig_sol(), None);
+    }
 }

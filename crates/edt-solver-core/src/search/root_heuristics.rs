@@ -66,7 +66,7 @@ pub(super) fn root_heur_ctx(
                     .then_some(iter.root_sol.obj_value)
             })
     };
-    HeurRecordCtx::root(phase, st.inc.orig_obj, dual)
+    HeurRecordCtx::root(phase, st.inc.orig_obj(), dual)
 }
 
 pub(super) fn run_root_lp_heur<F>(
@@ -139,7 +139,7 @@ pub(super) fn run_pre_cut_heuristics(
         return;
     }
     let scale = heur_time_scale(env);
-    let best_min_snap = st.inc.min_obj;
+    let best_min_snap = st.inc.min_obj();
     let has_cont = iter.has_continuous;
     run_root_lp_heur(
         env,
@@ -167,7 +167,7 @@ pub(super) fn run_pre_cut_heuristics(
         (0u8, 200usize, 0.12 * scale, 0u64),
         (DIVE_MODE_COEFF_LOCK, 260, 0.14 * scale, 11),
     ] {
-        if let Some(best_min) = st.inc.min_obj {
+        if let Some(best_min) = st.inc.min_obj() {
             if relative_gap(best_min, cur_min_dual) <= 0.05 {
                 break;
             }
@@ -195,7 +195,7 @@ pub(super) fn run_pre_cut_heuristics(
             |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, steps, iters),
         );
     }
-    if let Some(best_min) = st.inc.min_obj
+    if let Some(best_min) = st.inc.min_obj()
         && relative_gap(best_min, cur_min_dual) > ROOT_POLISH_MIN_GAP
     {
         run_root_2opt_swap_polish(
@@ -230,8 +230,8 @@ pub(super) fn run_root_heuristics_phase(
         return;
     }
     let scale = heur_time_scale(env);
-    let inc_before_phase = st.inc.min_obj;
-    let best_min_snap = st.inc.min_obj;
+    let inc_before_phase = st.inc.min_obj();
+    let best_min_snap = st.inc.min_obj();
     let has_cont = iter.has_continuous;
     let round_work = root_heur_work_cap(iter.root_lp_work, 2);
     run_root_lp_heur(
@@ -280,7 +280,7 @@ fn run_root_diving_phase(
     };
     let has_tight_inc = st
         .inc
-        .min_obj
+        .min_obj()
         .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
     let modes: &[u8] = match (restart_idx == 0, has_tight_inc) {
         (true, true) => &[0, 2, 1],
@@ -304,14 +304,14 @@ fn run_root_diving_phase(
         }
         let cur_tight_inc = st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
         if cur_tight_inc && zero_yield_post_inc_dives >= 2 {
             break;
         }
         if st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|best_min| gap_closed(best_min, st.root_min_dual))
         {
             break;
@@ -351,18 +351,18 @@ fn run_root_heavy_heuristics(
 ) {
     let scale = heur_time_scale(env);
     if restart_idx == 0 {
-        let need_fj = st.inc.min_obj.is_none_or(|best_min| {
+        let need_fj = st.inc.min_obj().is_none_or(|best_min| {
             !gap_closed(best_min, st.root_min_dual)
                 && (best_min - st.root_min_dual) > 0.05 * (1.0 + best_min.abs())
         });
         let rem_fj = env.budget.remaining_secs();
         if need_fj && rem_fj > 0.25 && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-            let (cap_s, work_budget) = if st.inc.min_obj.is_none() {
+            let (cap_s, work_budget) = if st.inc.min_obj().is_none() {
                 ((rem_fj * 0.10).min(0.35 * scale), 2_500_000)
             } else {
                 ((rem_fj * 0.04).min(0.12 * scale), 1_000_000)
             };
-            let best_min_snap = st.inc.min_obj;
+            let best_min_snap = st.inc.min_obj();
             let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
             run_recorded_heuristic(
                 Component::FeasJump,
@@ -395,10 +395,10 @@ fn run_root_heavy_heuristics(
         let rem_rens = env.budget.remaining_secs();
         let need_rens = st
             .inc
-            .min_obj
+            .min_obj()
             .is_none_or(|best_min| !gap_closed(best_min, st.root_min_dual));
         if need_rens && rem_rens > 0.25 && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-            let rens_cap = if st.inc.min_obj.is_none() {
+            let rens_cap = if st.inc.min_obj().is_none() {
                 (rem_rens * 0.14).min(0.45 * scale)
             } else {
                 (rem_rens * 0.08).min(0.25 * scale)
@@ -428,7 +428,7 @@ pub(super) fn run_root_feas_pump(
     work_cap_override: Option<u64>,
 ) {
     let rem_fp = env.budget.remaining_secs();
-    if st.inc.min_obj.is_some()
+    if st.inc.min_obj().is_some()
         || work_cap_override == Some(0)
         || rem_fp <= 0.25
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -464,7 +464,7 @@ pub(super) fn run_root_rins_dive(
     if work_cap_override == Some(0) {
         return;
     }
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
+    let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
     let rem_total = env.budget.remaining_secs();
@@ -472,13 +472,13 @@ pub(super) fn run_root_rins_dive(
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || st
             .inc
-            .min_obj
+            .min_obj()
             .is_none_or(|best_min| gap_closed(best_min, st.root_min_dual))
     {
         return;
     }
     let scale = heur_time_scale(env);
-    let best_min_snap = st.inc.min_obj;
+    let best_min_snap = st.inc.min_obj();
     let seed = env
         .config
         .seed
@@ -515,7 +515,7 @@ fn run_root_incumbent_polish(
     run_root_rins_two_round(env, st, iter, restart_idx);
     let scale = heur_time_scale(env);
     run_root_rins_dive(env, st, iter, restart_idx, None);
-    let inc_changed = match (inc_before_phase, st.inc.min_obj) {
+    let inc_changed = match (inc_before_phase, st.inc.min_obj()) {
         (None, Some(_)) => true,
         (Some(old), Some(cur)) => cur < old - 1e-9,
         _ => false,
@@ -524,7 +524,7 @@ fn run_root_incumbent_polish(
     if (restart_idx == 0 || inc_changed)
         && st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| !gap_closed(bm, st.root_min_dual))
     {
         run_root_2opt_swap_polish(

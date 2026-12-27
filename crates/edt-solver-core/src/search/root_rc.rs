@@ -23,7 +23,7 @@ use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
 use crate::search::types::{
     CutHook, CutHookArgs, SearchOutput, gap_closed, is_integer_feasible, round_min_dual,
 };
-use crate::stats::{HeurPhase, SolveStatus};
+use crate::stats::HeurPhase;
 use crate::toggles::Component;
 
 pub(super) enum RestartAction {
@@ -42,7 +42,7 @@ pub(super) fn run_root_rc_fix_loop(
 ) -> Result<usize, Box<SearchOutput>> {
     let mut total_rc_fixed = 0usize;
     for rc_pass in 0..5u32 {
-        let Some(best_min) = st.inc.min_obj else {
+        let Some(best_min) = st.inc.min_obj() else {
             break;
         };
         let rem_total = env.budget.remaining_secs();
@@ -122,7 +122,7 @@ pub(super) fn run_root_rc_fix_loop(
         }
         if st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
         {
             return Err(finish_root_rc_optimal(st));
@@ -135,20 +135,12 @@ pub(super) fn run_root_rc_fix_loop(
 fn finish_root_rc_optimal(st: &mut RootState<'_, '_>) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_bound += 1;
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-    let (status, pb, db, sol) = if let Some(p) = st.inc.orig_obj {
-        (
-            SolveStatus::Optimal,
-            Some(p),
-            Some(p),
-            st.inc.orig_sol.take(),
-        )
-    } else {
-        (SolveStatus::Infeasible, None, None, None)
-    };
+    let status = st.inc.fathomed_status();
+    let (pb, sol) = st.inc.take_verified();
     Box::new(
         st.metrics
             .clone()
-            .finish(status, pb, db, sol, 1, st.trace.events()),
+            .finish(status, pb, pb, sol, 1, st.trace.events()),
     )
 }
 
@@ -337,13 +329,13 @@ fn run_rc_recut(
         profiler: &mut st.metrics.profiler,
         best_root_cut_obj: &mut st.best_root_cut_obj,
         trace: st.trace,
-        primal_orig: st.inc.orig_obj,
+        primal_orig: st.inc.orig_obj(),
         is_secondary_pass: true,
         shadow: st.shadow.as_mut(),
         final_lp: &mut final_lp,
         cut_cache: &mut st.cut_cache,
         model_generation: st.model_generation,
-        cur_inc_min_obj: st.inc.min_obj,
+        cur_inc_min_obj: st.inc.min_obj(),
         use_cutoff_scope: true,
         root_lp_work: iter.root_lp_work,
         round_heur: None,
@@ -420,19 +412,19 @@ fn run_rc_rins_dive(
     if !env.config.enable_heuristics {
         return;
     }
-    let Some(inc_sol) = st.inc.orig_sol.clone() else {
+    let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
     let rem3 = env.budget.remaining_secs();
     if rem3 <= 0.15 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
     }
-    let best_min_snap = st.inc.min_obj;
+    let best_min_snap = st.inc.min_obj();
     let dual = st
         .root_min_dual
         .is_finite()
         .then(|| iter.lp.to_orig_obj(st.root_min_dual));
-    let hctx = HeurRecordCtx::root(HeurPhase::RootPostCut, st.inc.orig_obj, dual);
+    let hctx = HeurRecordCtx::root(HeurPhase::RootPostCut, st.inc.orig_obj(), dual);
     run_recorded_heuristic(
         Component::RinsDive,
         env.config.toggles.is_enabled(Component::RinsDive),
@@ -487,7 +479,7 @@ pub(super) fn try_root_restart(
     {
         return RestartAction::Proceed;
     }
-    let Some(best_min) = st.inc.min_obj else {
+    let Some(best_min) = st.inc.min_obj() else {
         return RestartAction::Proceed;
     };
     if gap_closed(best_min, st.root_min_dual) {

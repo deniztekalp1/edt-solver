@@ -587,7 +587,6 @@ mod tests {
         ];
         let pdi = compute_primal_dual_integral(&trace);
         assert!((pdi - 3.0).abs() < 1e-12, "expected 3.0, got {pdi}");
-        // Work integral: [0,100)*1.0 + [100,300)*1.0 + [300,700)*0.5 + [700,1000)*0.0 = 500.0
         let pdwi = compute_primal_dual_work_integral(&trace);
         assert!((pdwi - 500.0).abs() < 1e-9, "expected 500.0, got {pdwi}");
     }
@@ -601,13 +600,11 @@ mod tests {
                 num_rows: 2,
                 seed: 7,
             },
-            // [0, 50): gap = 1.0 -> 50
             TraceEvent::RootBound {
                 dual_bound: 20.0,
                 elapsed_s: 0.01,
                 work_units: 50,
             },
-            // [50, 150): gap = 1.0 -> 100
             TraceEvent::Incumbent {
                 node: NodeId(0),
                 primal_bound: 100.0,
@@ -615,14 +612,12 @@ mod tests {
                 work_units: 150,
                 source: Some("root:diving".into()),
             },
-            // [150, 350): gap = |100 - 20| / 100 = 0.8 -> 160
             TraceEvent::DualBound {
                 node: 10,
                 dual_bound: 60.0,
                 elapsed_s: 0.05,
                 work_units: 350,
             },
-            // [350, 600): gap = |100 - 60| / 100 = 0.4 -> 100
             TraceEvent::Finish {
                 status: SolveStatus::TimeLimit,
                 primal_bound: Some(100.0),
@@ -634,7 +629,6 @@ mod tests {
         let pdwi = compute_primal_dual_work_integral(&trace);
         assert!((pdwi - 410.0).abs() < 1e-9, "expected 410.0, got {pdwi}");
 
-        // Proven infeasible with no intermediate bounds has zero work integral.
         let infeas_trace = vec![
             TraceEvent::Start {
                 instance: "inf".into(),

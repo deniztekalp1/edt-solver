@@ -1,5 +1,3 @@
-//! Deterministic work-capped root heuristic budgets (`Component::HeurRootBudget`).
-
 use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic};
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
@@ -73,7 +71,7 @@ impl RootHeurWorkBudget {
 #[inline]
 fn root_gap_closed(st: &RootState<'_, '_>) -> bool {
     st.inc
-        .min_obj
+        .min_obj()
         .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
 }
 
@@ -118,8 +116,8 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
     restart_idx: u32,
 ) {
     let scale = heur_time_scale(env);
-    let caps = RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj.is_some());
-    let best_min_snap = st.inc.min_obj;
+    let caps = RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj().is_some());
+    let best_min_snap = st.inc.min_obj();
     let has_cont = iter.has_continuous;
     run_capped_lp_heur(
         env,
@@ -140,7 +138,7 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
         |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
     );
 
-    if st.inc.min_obj.is_none() {
+    if st.inc.min_obj().is_none() {
         run_capped_lp_heur(
             env,
             st,
@@ -167,7 +165,7 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
         || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
         |orig_db| orig_db.to_min(env.orig_problem.obj_sense).value(),
     );
-    if let Some(best_min) = st.inc.min_obj
+    if let Some(best_min) = st.inc.min_obj()
         && relative_gap(best_min, cur_min_dual) > ROOT_POLISH_MIN_GAP
     {
         run_root_2opt_swap_polish(
@@ -193,7 +191,7 @@ pub(super) fn run_budgeted_root_heuristics_phase(
     restart_idx: u32,
 ) {
     let scale = heur_time_scale(env);
-    let inc_before_phase = st.inc.min_obj;
+    let inc_before_phase = st.inc.min_obj();
     let init_caps =
         RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, inc_before_phase.is_some());
     let has_cont = iter.has_continuous;
@@ -214,7 +212,7 @@ pub(super) fn run_budgeted_root_heuristics_phase(
 
     run_root_rins_two_round(env, st, iter, restart_idx);
 
-    let caps = RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj.is_some());
+    let caps = RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj().is_some());
     if !root_gap_closed(st) {
         run_budgeted_root_diving_phase(env, st, iter, restart_idx, caps);
     }
@@ -250,7 +248,7 @@ fn run_budgeted_root_diving_phase(
     } else {
         (time_limit_s * 0.06).clamp(0.03, 0.25 * scale)
     };
-    let started_with_inc = st.inc.min_obj.is_some();
+    let started_with_inc = st.inc.min_obj().is_some();
     let stop_on_first_inc = !started_with_inc;
     let modes = budgeted_dive_modes(restart_idx, started_with_inc);
     let dive_deadline = crate::work::current().saturating_add(caps.post_cut_dive_cap);
@@ -266,12 +264,12 @@ fn run_budgeted_root_diving_phase(
         {
             break;
         }
-        if stop_on_first_inc && st.inc.min_obj.is_some() {
+        if stop_on_first_inc && st.inc.min_obj().is_some() {
             break;
         }
         let cur_tight_inc = st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
         let slice_s = (max_dive_budget / (modes.len() as f64)).min(rem_total * 0.5);
         let dive_steps = if mode == DIVE_MODE_COEFF_LOCK && !cur_tight_inc {
@@ -296,7 +294,7 @@ fn run_budgeted_root_diving_phase(
         } else {
             zero_yield_dives += 1;
         }
-        if stop_on_first_inc && st.inc.min_obj.is_some() {
+        if stop_on_first_inc && st.inc.min_obj().is_some() {
             break;
         }
     }
@@ -334,7 +332,7 @@ fn run_budgeted_feas_jump(
     iter: &mut RootIterData,
     scale: f64,
 ) {
-    let need_fj = st.inc.min_obj.is_none_or(|best_min| {
+    let need_fj = st.inc.min_obj().is_none_or(|best_min| {
         !gap_closed(best_min, st.root_min_dual)
             && (best_min - st.root_min_dual) > 0.05 * (1.0 + best_min.abs())
     });
@@ -342,12 +340,12 @@ fn run_budgeted_feas_jump(
     if !need_fj || rem_fj <= 0.25 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
     }
-    let (cap_s, work_budget) = if st.inc.min_obj.is_none() {
+    let (cap_s, work_budget) = if st.inc.min_obj().is_none() {
         ((rem_fj * 0.10).min(0.35 * scale), 2_500_000)
     } else {
         ((rem_fj * 0.04).min(0.12 * scale), 1_000_000)
     };
-    let best_min_snap = st.inc.min_obj;
+    let best_min_snap = st.inc.min_obj();
     let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
     run_recorded_heuristic(
         Component::FeasJump,
@@ -385,7 +383,7 @@ fn run_budgeted_rens(
     let rem_rens = env.budget.remaining_secs();
     let need_rens = st
         .inc
-        .min_obj
+        .min_obj()
         .is_none_or(|best_min| !gap_closed(best_min, st.root_min_dual));
     if !need_rens
         || call_cap == 0
@@ -394,7 +392,7 @@ fn run_budgeted_rens(
     {
         return;
     }
-    let rens_cap = if st.inc.min_obj.is_none() {
+    let rens_cap = if st.inc.min_obj().is_none() {
         (rem_rens * 0.14).min(0.45 * scale)
     } else {
         (rem_rens * 0.08).min(0.25 * scale)
@@ -422,7 +420,7 @@ fn run_budgeted_incumbent_polish(
     let scale = heur_time_scale(env);
     run_root_rins_dive(env, st, iter, restart_idx, Some(caps.polish_cap));
 
-    let inc_changed = match (inc_before_phase, st.inc.min_obj) {
+    let inc_changed = match (inc_before_phase, st.inc.min_obj()) {
         (None, Some(_)) => true,
         (Some(old), Some(cur)) => cur < old - 1e-9,
         _ => false,
@@ -435,7 +433,7 @@ fn run_budgeted_incumbent_polish(
         inc_changed,
         Some(caps.polish_cap),
     );
-    if (restart_idx == 0 || inc_changed) && st.inc.min_obj.is_some() && !root_gap_closed(st) {
+    if (restart_idx == 0 || inc_changed) && st.inc.min_obj().is_some() && !root_gap_closed(st) {
         run_root_2opt_swap_polish(
             env,
             st,
