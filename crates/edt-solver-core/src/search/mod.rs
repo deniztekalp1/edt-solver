@@ -41,6 +41,7 @@ mod parallel_pool;
 pub mod polish;
 mod replay;
 mod restart;
+pub mod rins_two_round;
 mod root;
 mod root_heuristics;
 mod root_local_mip;

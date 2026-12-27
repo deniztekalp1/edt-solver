@@ -391,6 +391,8 @@ pub struct SubsystemTelemetry {
     pub profiler: BTreeMap<String, ComponentProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_cuts: Option<ShadowCutReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rins_two_round: Vec<crate::search::rins_two_round::RinsRoundDiag>,
 }
 
 impl SubsystemTelemetry {

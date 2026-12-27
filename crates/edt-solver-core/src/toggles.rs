@@ -3,6 +3,7 @@
 //! Uses a deterministic `BTreeSet<Component>` so any presolve pass, cut family, or
 //! primal heuristic can be disabled via `--disable <comma-list>` without editing code.
 
+use crate::search::rins_two_round::RinsTwoRoundConfig;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -56,6 +57,7 @@ pub enum Component {
     Rens,
     RinsDive,
     RinsSubmip,
+    RinsTwoRound,
     Polish1Opt,
     Polish2Opt,
     PackingHeur,
@@ -108,6 +110,7 @@ impl Component {
             Self::Rens => "rens",
             Self::RinsDive => "rins_dive",
             Self::RinsSubmip => "rins_submip",
+            Self::RinsTwoRound => "rins_two_round",
             Self::Polish1Opt => "polish_1opt",
             Self::Polish2Opt => "polish_2opt",
             Self::PackingHeur => "packing_heur",
@@ -160,6 +163,7 @@ impl Component {
             "rens" => Some(Self::Rens),
             "rins_dive" => Some(Self::RinsDive),
             "rins_submip" => Some(Self::RinsSubmip),
+            "rins_two_round" => Some(Self::RinsTwoRound),
             "polish_1opt" => Some(Self::Polish1Opt),
             "polish_2opt" => Some(Self::Polish2Opt),
             "packing_heur" => Some(Self::PackingHeur),
@@ -172,7 +176,10 @@ impl Component {
     pub const fn default_enabled(self) -> bool {
         !matches!(
             self,
-            Self::RowAggregation | Self::RowAggregationOptional | Self::PackingHeur
+            Self::RowAggregation
+                | Self::RowAggregationOptional
+                | Self::PackingHeur
+                | Self::RinsTwoRound
         )
     }
 
@@ -220,6 +227,7 @@ impl Component {
         Self::Rens,
         Self::RinsDive,
         Self::RinsSubmip,
+        Self::RinsTwoRound,
         Self::Polish1Opt,
         Self::Polish2Opt,
         Self::PackingHeur,
@@ -237,6 +245,7 @@ impl fmt::Display for Component {
 pub struct SolverToggles {
     disabled: BTreeSet<Component>,
     enabled: BTreeSet<Component>,
+    rins_two_round_cfg: RinsTwoRoundConfig,
 }
 
 fn parse_component_csv(csv: &str, flag: &str) -> Result<BTreeSet<Component>, String> {
@@ -267,6 +276,7 @@ impl SolverToggles {
         Ok(Self {
             disabled: parse_component_csv(csv, "--disable")?,
             enabled: BTreeSet::new(),
+            rins_two_round_cfg: RinsTwoRoundConfig::default(),
         })
     }
 
@@ -311,6 +321,17 @@ impl SolverToggles {
     /// Disables a single component programmatically.
     pub fn disable(&mut self, component: Component) {
         self.disabled.insert(component);
+    }
+
+    /// Returns the active configuration for [`Component::RinsTwoRound`].
+    #[must_use]
+    pub const fn rins_two_round_config(&self) -> RinsTwoRoundConfig {
+        self.rins_two_round_cfg
+    }
+
+    /// Overrides the configuration for [`Component::RinsTwoRound`].
+    pub const fn set_rins_two_round_config(&mut self, cfg: RinsTwoRoundConfig) {
+        self.rins_two_round_cfg = cfg;
     }
 
     /// Returns a clone with below-root tree cut separation disabled (for primal-only sub-MIPs).
@@ -366,10 +387,11 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 45);
+        assert_eq!(Component::ALL.len(), 46);
         assert!(!Component::RowAggregation.default_enabled());
         assert!(!Component::RowAggregationOptional.default_enabled());
         assert!(!Component::PackingHeur.default_enabled());
+        assert!(!Component::RinsTwoRound.default_enabled());
         assert!(Component::RowAggregationCleanup.default_enabled());
         for &comp in Component::ALL {
             if !matches!(
@@ -377,6 +399,7 @@ mod tests {
                 Component::RowAggregation
                     | Component::RowAggregationOptional
                     | Component::PackingHeur
+                    | Component::RinsTwoRound
             ) {
                 assert!(comp.default_enabled(), "{comp} should default to enabled");
             }

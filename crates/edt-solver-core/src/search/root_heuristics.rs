@@ -9,6 +9,7 @@ use crate::search::heuristics::{
 };
 use crate::search::in_tree_heur::try_feasibility_pump;
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
+use crate::search::rins_two_round::run_root_rins_two_round;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::run_root_local_mip;
 use crate::search::submip::{SubMipReq, relative_gap, try_rens_submip, try_rins_submip};
@@ -191,6 +192,7 @@ pub(super) fn run_root_heuristics_phase(
         |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
     );
 
+    run_root_rins_two_round(env, st, iter, restart_idx);
     run_root_diving_phase(env, st, iter, restart_idx);
 
     if env.config.allow_submip {
@@ -223,16 +225,11 @@ fn run_root_diving_phase(
         .inc
         .min_obj
         .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
-    let modes: &[u8] = if restart_idx == 0 {
-        if has_tight_inc {
-            &[0, 2, 1]
-        } else {
-            &[DIVE_MODE_COEFF_LOCK, 0, 1, 2, 3]
-        }
-    } else if has_tight_inc {
-        &[0, 2]
-    } else {
-        &[DIVE_MODE_COEFF_LOCK, 0]
+    let modes: &[u8] = match (restart_idx == 0, has_tight_inc) {
+        (true, true) => &[0, 2, 1],
+        (true, false) => &[DIVE_MODE_COEFF_LOCK, 0, 1, 2, 3],
+        (false, true) => &[0, 2],
+        (false, false) => &[DIVE_MODE_COEFF_LOCK, 0],
     };
     let dive_mult = if restart_idx == 0 {
         ROOT_DIVE_WORK_MULT
@@ -400,6 +397,7 @@ fn run_root_incumbent_polish(
     restart_idx: u32,
     inc_before_phase: Option<f64>,
 ) {
+    run_root_rins_two_round(env, st, iter, restart_idx);
     let scale = heur_time_scale(env);
     if let Some(inc_sol) = st.inc.orig_sol.clone() {
         let rem_total = env.budget.remaining_secs();

@@ -19,31 +19,32 @@ use crate::stats::LpTelemetry;
 use crate::toggles::{Component, SolverToggles};
 use crate::types::ExactLpDual;
 
-use rins_relax::{CompactPropBudget, CompactSubMip};
+use rins_relax::CompactPropBudget;
+pub(super) use rins_relax::CompactSubMip;
 
 const STANDARD_MAX_VARS: usize = 80_000;
-const MAX_COMPACT_NNZ: usize = 300_000;
+pub(super) const MAX_COMPACT_NNZ: usize = 300_000;
 const MAX_SCAN_WORK: usize = 2 * MAX_COMPACT_NNZ;
 const LARGE_PARENT_MIN_FIXED_PCT: usize = 70;
 const LARGE_PARENT_PROP_PASSES: usize = 2;
 const LARGE_PARENT_PROP_ENTRY_BUDGET: usize = 600_000;
 const LARGE_PARENT_MAX_LP_ITERS: u64 = 2_500;
-const LARGE_PARENT_MAX_NODES: u64 = 25;
+pub(super) const LARGE_PARENT_MAX_NODES: u64 = 25;
 
 const LARGE_PARENT_PROP_BUDGET: CompactPropBudget = CompactPropBudget {
     max_passes: LARGE_PARENT_PROP_PASSES,
     max_entry_visits: LARGE_PARENT_PROP_ENTRY_BUDGET,
 };
 
-fn can_scan_neighborhood(n: usize, reduced_nnz: usize) -> bool {
+pub(super) fn can_scan_neighborhood(n: usize, reduced_nnz: usize) -> bool {
     n.saturating_add(reduced_nnz) <= MAX_SCAN_WORK
 }
 
-fn is_large_parent(n: usize, reduced_nnz: usize) -> bool {
+pub(super) fn is_large_parent(n: usize, reduced_nnz: usize) -> bool {
     n > STANDARD_MAX_VARS || reduced_nnz > MAX_COMPACT_NNZ
 }
 
-fn large_parent_lp_cap(budget: Budget, lp_iters: u64) -> Option<u64> {
+pub(super) fn large_parent_lp_cap(budget: Budget, lp_iters: u64) -> Option<u64> {
     match budget.lp_iter_limit() {
         Some(glob) => {
             let share_cap = glob.saturating_sub(lp_iters) / 4;
@@ -53,9 +54,8 @@ fn large_parent_lp_cap(budget: Budget, lp_iters: u64) -> Option<u64> {
     }
 }
 
-fn large_parent_passes_screen(int_cnt: usize, fixed_cnt: usize, max_vars: usize) -> bool {
-    fixed_cnt * 100 >= int_cnt * LARGE_PARENT_MIN_FIXED_PCT
-        && int_cnt.saturating_sub(fixed_cnt) <= max_vars
+pub(super) fn large_parent_passes_screen(int_n: usize, fix_n: usize, max_v: usize) -> bool {
+    fix_n * 100 >= int_n * LARGE_PARENT_MIN_FIXED_PCT && int_n.saturating_sub(fix_n) <= max_v
 }
 
 /// Relative primal-dual gap in `[0, +inf)`.
@@ -290,7 +290,7 @@ fn run_submip_bnb(
     sub_out.solution
 }
 
-fn solve_submip_raw(
+pub(super) fn solve_submip_raw(
     req: &SubMipReq<'_>,
     sub_mip: &MipProblem,
     caps: SubMipCaps,
@@ -381,7 +381,7 @@ fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
     }
 }
 
-fn rins_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
+pub(super) fn rins_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
     let free_ints = int_cnt.saturating_sub(fixed_cnt);
     if free_ints <= 160 && fixed_cnt * 5 >= int_cnt {
         (14_000, 28_000)
@@ -394,7 +394,7 @@ fn rins_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
     }
 }
 
-fn compact_submip_for_parent(
+pub(super) fn compact_submip_for_parent(
     reduced: &MipProblem,
     lb: &[f64],
     ub: &[f64],
