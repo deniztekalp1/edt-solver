@@ -765,4 +765,41 @@ mod tests {
         );
         assert_eq!(out.stats.status, SolveStatus::Optimal);
     }
+
+    #[test]
+    fn solve_mip_root_cuts_are_invariant_across_wall_clock_time_limits() {
+        let prob = coupled_knapsack_problem("cut_tl_invariance", ObjSense::Minimize, 1.0, 0.0);
+        let run = |time_limit_s: f64, clock_scale: f64| {
+            let out = solve_mip(
+                &prob,
+                &SolveConfig {
+                    time_limit_s,
+                    clock_scale,
+                    node_limit: Some(1),
+                    seed: 42,
+                    deterministic: false,
+                    ..SolveConfig::default()
+                },
+            );
+            let s = out.stats.telemetry.search;
+            (
+                s.root_cut_rounds,
+                out.stats.cuts_applied,
+                s.root_cut_stop_reason,
+                s.root_bound_after_cuts.map(f64::to_bits),
+                out.stats.dual_bound.map(f64::to_bits),
+            )
+        };
+
+        let r_10s = run(10.0, 1.0);
+        let r_300s = run(300.0, 1.0);
+        let r_scaled = run(300.0, 25.0);
+        assert!(r_10s.0 >= 1, "expected root cut rounds to execute");
+        assert!(r_10s.1 > 0, "expected root cuts to be applied");
+        assert_eq!(r_10s, r_300s, "10s vs 300s solve_mip root cuts diverged");
+        assert_eq!(
+            r_10s, r_scaled,
+            "1x vs 25x clock-scaled solve_mip root cuts diverged"
+        );
+    }
 }

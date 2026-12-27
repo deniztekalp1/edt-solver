@@ -887,4 +887,182 @@ mod tests {
             Some(RootCutStopReason::Budget)
         );
     }
+
+    #[test]
+    fn root_cut_loop_is_invariant_to_wall_clock_time_limit_and_clock_scale() {
+        let (prob, map) = fixed_charge_fixture();
+        let base_lp = LpProblem::from_mip(&prob, None, None);
+        let sol0 = solve_lp(&base_lp, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+
+        let run_with_budget = |budget: Budget| {
+            let _session = crate::work::WorkSession::new(None);
+            let mut lp = base_lp.clone();
+            let mut basis = sol0.basis.clone();
+            let mut cache = RootCutCache::default();
+            let mut lp_iters = 0u64;
+            let mut telemetry = SubsystemTelemetry::default();
+            let mut profiler = ComponentProfiler::default();
+            let mut best_root_cut_obj = f64::NEG_INFINITY;
+            let cfg = CutConfig {
+                max_rounds: 16,
+                work_budget: Some(500_000),
+                budget,
+                ..CutConfig::default()
+            };
+            let env = CutEnv {
+                reduced: &prob,
+                map: &map,
+                debug_sol: None,
+                cut_cfg: &cfg,
+            };
+            let mut pctx = CutLoopProfileCtx {
+                lp_iters: &mut lp_iters,
+                telemetry: &mut telemetry,
+                profiler: &mut profiler,
+                best_root_cut_obj: &mut best_root_cut_obj,
+                trace: None,
+                primal_orig: None,
+                shadow: None,
+                final_lp: None,
+                model_generation: 0,
+                cur_inc_min_obj: None,
+                use_cutoff_scope: false,
+                round_heur: None,
+            };
+            let applied = run_root_cut_loop_profiled(
+                &env,
+                &mut lp,
+                &mut basis,
+                &mut cache,
+                &sol0.primal,
+                &mut pctx,
+            );
+            (
+                applied,
+                telemetry.search.root_cut_rounds,
+                telemetry.search.root_cut_stop_reason,
+                lp_iters,
+                best_root_cut_obj.to_bits(),
+                lp.row_rhs.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            )
+        };
+
+        let r_10s = run_with_budget(Budget::wall_clock(10.0));
+        let r_300s = run_with_budget(Budget::wall_clock(300.0));
+        let r_scaled = run_with_budget(Budget::wall_clock(300.0).with_clock_scale(50.0));
+
+        assert!(r_10s.0 > 0, "expected cuts to be applied");
+        assert!(r_10s.1 >= 1, "expected at least one cut round");
+        assert!(
+            f64::from_bits(r_10s.4) > sol0.obj_value + 1e-6,
+            "expected cuts to improve root dual bound"
+        );
+        assert_eq!(r_10s, r_300s, "10s vs 300s wall-clock cut loop diverged");
+        assert_eq!(r_10s, r_scaled, "1x vs 50x clock-scaled cut loop diverged");
+    }
+
+    #[test]
+    fn stall_work_fraction_triggers_stall_work_frac_deterministically() {
+        use crate::cuts::root_cut_work_budget;
+
+        assert_eq!(root_cut_work_budget(0, 0), 64_000_000);
+        assert_eq!(root_cut_work_budget(7_000_000, 10_000), 112_000_000);
+        assert_eq!(root_cut_work_budget(1_000_000, 150_000), 150_000_000);
+        assert_eq!(root_cut_work_budget(50_000_000, 500_000), 200_000_000);
+
+        let _session = crate::work::WorkSession::new(None);
+        assert_eq!(work_fraction(0, None).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(work_fraction(0, Some(0)).to_bits(), 1.0_f64.to_bits());
+        crate::work::add(650);
+        assert!((work_fraction(0, Some(1_000)) - 0.65).abs() < 1e-12);
+        crate::work::add(1_000);
+        assert_eq!(work_fraction(0, Some(1_000)).to_bits(), 1.0_f64.to_bits());
+
+        let (prob, _) = fixed_charge_fixture();
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        let sol0 = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol0.status, LpStatus::Optimal);
+        let is_int = vec![true, true, true, false, false, false];
+        let mut st = CutLoopState::new(&lp, &sol0.primal, &is_int, lp.num_rows, f64::NEG_INFINITY);
+        let stall_out = RoundOutcome {
+            new_obj: st.prev_obj,
+            primal_move: 0.1,
+            round_iters: 10,
+            added: 2,
+            mean_efficacy: 0.05,
+        };
+        assert_eq!(
+            st.should_continue_after_optimal(stall_out, &is_int, 0.65),
+            RoundDecision::Continue
+        );
+        assert_eq!(
+            st.should_continue_after_optimal(stall_out, &is_int, 0.651),
+            RoundDecision::Stop(RootCutStopReason::StallWorkFrac)
+        );
+
+        let _session2 = crate::work::WorkSession::new(None);
+        let mut basis = sol0.basis.clone();
+        let mut cache = RootCutCache::default();
+        let mut st2 = CutLoopState::new(&lp, &sol0.primal, &is_int, lp.num_rows, f64::NEG_INFINITY);
+        let applied = AppliedRound {
+            added: 0,
+            first_new_row: lp.num_rows,
+            mean_efficacy: 0.05,
+            row_efficacies: Vec::new(),
+            families: Vec::new(),
+            row_families: Vec::new(),
+        };
+        let mut lp_iters = 0u64;
+        let mut telemetry = SubsystemTelemetry::default();
+        let mut profiler = ComponentProfiler::default();
+        let mut best_root_cut_obj = f64::NEG_INFINITY;
+        let mut pctx = CutLoopProfileCtx {
+            lp_iters: &mut lp_iters,
+            telemetry: &mut telemetry,
+            profiler: &mut profiler,
+            best_root_cut_obj: &mut best_root_cut_obj,
+            trace: None,
+            primal_orig: None,
+            shadow: None,
+            final_lp: None,
+            model_generation: 0,
+            cur_inc_min_obj: None,
+            use_cutoff_scope: false,
+            round_heur: None,
+        };
+        let opt_ctx = OptimalRoundCtx {
+            orig_num_rows: lp.num_rows,
+            base_max_rounds: 16,
+            round: 0,
+            pool_enabled: true,
+            cutoff_enabled: false,
+            obj_sense: prob.obj_sense,
+            cut_work_start: 0,
+            work_budget: Some(1_000),
+            is_int: &is_int,
+        };
+        crate::work::add(650);
+        let r1 = finish_optimal_round(
+            &opt_ctx,
+            (&mut lp, &mut basis),
+            &mut cache,
+            &mut st2,
+            ReusableLp::new(None, sol0.clone()),
+            &applied,
+            &mut pctx,
+        );
+        assert_eq!(r1, None);
+        crate::work::add(1);
+        let r2 = finish_optimal_round(
+            &opt_ctx,
+            (&mut lp, &mut basis),
+            &mut cache,
+            &mut st2,
+            ReusableLp::new(None, sol0),
+            &applied,
+            &mut pctx,
+        );
+        assert_eq!(r2, Some(RootCutStopReason::StallWorkFrac));
+    }
 }

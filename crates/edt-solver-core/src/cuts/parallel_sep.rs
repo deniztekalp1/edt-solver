@@ -606,4 +606,68 @@ mod tests {
             assert_eq!(work1, work_t, "mcf work mismatch on threads={threads}");
         }
     }
+
+    #[test]
+    fn gmi_separation_skips_deterministically_at_work_fraction_threshold() {
+        let prob = make_multi_family_cut_mip();
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let base_lp = LpProblem::from_mip(&prob, None, None);
+        let root_sol = solve_lp(&base_lp, &crate::lp::LpConfig::default());
+        assert_eq!(root_sol.status, crate::lp::LpStatus::Optimal);
+
+        let run_at_frac = |threads: usize, work_frac: f64| {
+            let cut_cfg = CutConfig {
+                threads,
+                budget: Budget::deterministic(None, None),
+                ..CutConfig::default()
+            };
+            let env = CutEnv {
+                reduced: &prob,
+                map: &map,
+                debug_sol: None,
+                cut_cfg: &cut_cfg,
+            };
+            let pre = RootCutPrecomp::build(&prob, &base_lp, base_lp.num_rows, &cut_cfg.toggles);
+            assert!(pre.is_some());
+            let Some(pre) = pre else {
+                return Vec::new();
+            };
+            let mut tel = SubsystemTelemetry::default();
+            let _session = WorkSession::new(None);
+            separate_cut_pool_dispatch(
+                &env,
+                &pre,
+                &base_lp,
+                &root_sol.basis,
+                &root_sol.primal,
+                work_frac,
+                &mut tel,
+            )
+        };
+
+        let below_t1 = run_at_frac(1, 0.84);
+        let below_t2 = run_at_frac(2, 0.84);
+        assert!(
+            below_t1.iter().any(|c| c.family == Component::Gmi.as_str()),
+            "expected GMI cuts below MAX_GMI_WORK_FRAC"
+        );
+        assert_cuts_bit_identical(&below_t1, &below_t2, "gmi_below_085");
+
+        let at_t1 = run_at_frac(1, 0.85);
+        let at_t2 = run_at_frac(2, 0.85);
+        assert!(
+            !at_t1.iter().any(|c| c.family == Component::Gmi.as_str()),
+            "expected GMI cuts to be skipped at work_frac == 0.85"
+        );
+        assert!(
+            !at_t1.is_empty(),
+            "expected non-GMI cuts to still be generated when GMI is skipped"
+        );
+        assert_cuts_bit_identical(&at_t1, &at_t2, "gmi_at_085");
+    }
 }
