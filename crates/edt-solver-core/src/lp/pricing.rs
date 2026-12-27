@@ -37,7 +37,7 @@ impl DualSimplexSolver {
         }
     }
 
-    pub(super) fn select_leaving_row(&mut self) -> Option<(usize, f64, f64)> {
+    pub(super) fn select_leaving_row(&mut self, bland: bool) -> Option<(usize, f64, f64)> {
         let p_tol = self.config.primal_tol;
         let mut best_p: Option<usize> = None;
         let mut best_sign = 0.0_f64;
@@ -60,9 +60,13 @@ impl DualSimplexSolver {
                 continue;
             };
             let score = (viol * viol) / self.dse_weights[row_p].max(1e-4);
-            if score > best_score
-                || (score.total_cmp(&best_score).is_eq() && best_p.is_none_or(|bp| row_p < bp))
-            {
+            let better = if bland {
+                best_p.is_none_or(|bp| self.basic_vars[row_p] < self.basic_vars[bp])
+            } else {
+                score > best_score
+                    || (score.total_cmp(&best_score).is_eq() && best_p.is_none_or(|bp| row_p < bp))
+            };
+            if better {
                 best_score = score;
                 best_p = Some(row_p);
                 best_sign = sign;
