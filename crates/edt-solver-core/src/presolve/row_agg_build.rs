@@ -1,5 +1,3 @@
-//! Reduced-problem builder for exact interchangeable row aggregation.
-
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::postsolve::{PostsolveOp, PresolveMap, RowAggKind, RowAggregationOp};

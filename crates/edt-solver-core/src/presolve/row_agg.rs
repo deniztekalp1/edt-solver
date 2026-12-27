@@ -1,11 +1,3 @@
-//! Exact interchangeable row aggregation presolve pass.
-//!
-//! Detects groups of `m >= 2` column-disjoint rows over `q >= 2` matched options:
-//! - `ExactlyOne`: `sum_{k=0..q-1} x_{r,k} = 1` over nonnegative integer/binary variables
-//!   (`lb == 0.0`, `ub >= 1.0` or `+inf`), replaced with `y_k in [0, m]` summing to `m`.
-//! - `AtMostOne`: `sum_{k=0..q-1} x_{r,k} <= 1` (no lower side) over `{0, 1}` binary/integer
-//!   variables (`lb == 0.0`, `ub == 1.0`), replaced with `y_k in [0, m]` summing to `<= m`.
-
 #[path = "row_agg_build.rs"]
 mod build;
 
@@ -529,8 +521,6 @@ pub fn aggregate_interchangeable_rows_with_modes(
     aggregate_interchangeable_rows_impl(problem, modes, budget, true)
 }
 
-/// Runs the exact detector under `modes` with all equal-`(kind, q)` candidate rows forced into
-/// one hash bucket, verifying exact option-key comparison under hash collision.
 #[doc(hidden)]
 #[must_use]
 pub fn aggregate_interchangeable_rows_with_modes_forced_collision(
@@ -553,8 +543,6 @@ pub fn aggregate_interchangeable_rows_once(
     aggregate_interchangeable_rows_with_modes(problem, RowAggModes::EXACT_ONE_ONLY, budget)
 }
 
-/// Runs the exact detector with all equal-length candidate rows forced into one hash bucket,
-/// verifying that exact option-key comparison rejects mismatched keys even under hash collision.
 #[doc(hidden)]
 #[must_use]
 pub fn aggregate_interchangeable_rows_once_forced_collision(

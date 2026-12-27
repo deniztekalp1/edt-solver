@@ -1,6 +1,3 @@
-//! Constructive packing, bounded iterative DFS repair, bipartite physical-bin matching,
-//! and direct physical-bin placement fallback for the pre-LP packing incumbent heuristic.
-
 use crate::budget::Budget;
 use crate::search::packing_heur::{PackingConfig, PackingModel, canonical_f64_bits};
 use std::collections::BTreeSet;

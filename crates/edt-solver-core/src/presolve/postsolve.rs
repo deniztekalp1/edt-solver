@@ -460,13 +460,6 @@ mod tests {
 
     #[test]
     fn project_to_reduced_roundtrips_row_agg_parallel_split_and_linear() {
-        // 8 original variables:
-        // - x0..x3: 2x2 interchangeable RowAggregation (rows 0,1 x opts 0,1)
-        //   row 0: (x0, x1), row 1: (x2, x3) -> aggregated counts stored in x0, x1
-        // - x4, x5: ParallelColSplit z = x4 + 2.0 * x5 (keep=4, drop=5)
-        // - x6: Linear substitution x6 = 3.0 + 1.0 * x4 (eliminated)
-        // - x7: untouched reduced variable
-        // Reduced variables correspond to original columns [0, 1, 4, 7].
         let map = PresolveMap {
             orig_num_vars: 8,
             reduced_to_orig: vec![0, 1, 4, 7],
@@ -496,19 +489,10 @@ mod tests {
             ],
         };
 
-        // Original feasible assignment:
-        // row 0 chooses opt 1 (x0=0, x1=1), row 1 chooses opt 0 (x2=1, x3=0) -> counts [1, 1]
-        // x4 = 2.0, x5 = 1.0 -> z = 2.0 + 2.0 * 1.0 = 4.0
-        // x6 = 3.0 + x4 = 5.0 (linear op after parallel split? Note forward order: Linear ran
-        // BEFORE ParallelColSplit in postsolve_ops, so x6 depended on pre-merge x4, and Linear
-        // is a no-op during forward projection.)
-        // x7 = 7.0
         let orig = vec![0.0, 1.0, 1.0, 0.0, 2.0, 1.0, 5.0, 7.0];
         let projected = map.project_to_reduced(&orig);
         assert_eq!(projected, Some(vec![1.0, 1.0, 4.0, 7.0]));
 
-        // Unmapping the projected vector back to original space must succeed and preserve
-        // aggregated option counts, merged parallel sum, linear relation, and untouched var.
         let Some(red) = projected else {
             return;
         };
@@ -522,11 +506,9 @@ mod tests {
             assert!((rec[4] + 2.0 * rec[5] - 4.0).abs() <= 1e-9);
             assert!((rec[6] - (3.0 + rec[4])).abs() <= 1e-9);
             assert!((rec[7] - 7.0).abs() <= 1e-9);
-            // Re-projecting the reconstructed vector yields the exact same reduced vector.
             assert_eq!(map.project_to_reduced(&rec), Some(red));
         }
 
-        // Wrong input length fails closed with None.
         assert_eq!(map.project_to_reduced(&[0.0; 7]), None);
         assert_eq!(map.project_to_reduced(&[0.0; 9]), None);
     }

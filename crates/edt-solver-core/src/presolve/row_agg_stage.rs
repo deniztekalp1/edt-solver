@@ -1,5 +1,3 @@
-//! Presolve pipeline stage for multi-layer exact row aggregation and bounded cleanup.
-
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
 use crate::presolve::postsolve::{PostsolveOp, PresolveMap};
@@ -161,8 +159,6 @@ fn apply_step_to_output(
     out.map = new_map;
 }
 
-/// Runs up to 2 passes of exact interchangeable row aggregation after ordinary presolve,
-/// followed by optional bounded ordinary presolve cleanup.
 pub(super) fn apply_row_aggregation_stage(
     problem: &MipProblem,
     mut out: PresolveOutput,

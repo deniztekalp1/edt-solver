@@ -289,7 +289,6 @@ fn build_rins_two_round_compact(
     Some((compact, max_vars, max_rows))
 }
 
-/// Executes one bounded two-round RINS step and returns `(verified_candidate, diag)`.
 pub(super) fn try_rins_two_round_step(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
@@ -377,7 +376,6 @@ fn should_continue_round2(cfg: RinsTwoRoundConfig, improved: bool, diag: &RinsRo
     }
 }
 
-/// Runs the opt-in bounded two-round RINS phase at root once per root solve (restart 0 only).
 pub(super) fn run_root_rins_two_round(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
