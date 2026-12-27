@@ -1,4 +1,4 @@
-use crate::budget::{Budget, Timer};
+use crate::budget::Timer;
 use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NUM_FAMILIES: usize = 8;
+pub(super) const MAX_GMI_WORK_FRAC: f64 = 0.85;
 
 #[derive(Clone, Copy)]
 enum SepFamily {
@@ -129,7 +130,7 @@ fn run_serial_cut_pool(
     env: &CutEnv<'_>,
     pre: &RootCutPrecomp,
     inputs: SepInputs<'_>,
-    round_budget: &Budget,
+    work_frac: f64,
     telemetry: &mut SubsystemTelemetry,
 ) -> Vec<Cut> {
     let toggles = &env.cut_cfg.toggles;
@@ -166,9 +167,7 @@ fn run_serial_cut_pool(
             merge_family_outcome(env, outcome, &mut pool, telemetry);
         }
     }
-    if round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85
-        && toggles.is_enabled(Component::Gmi)
-    {
+    if work_frac < MAX_GMI_WORK_FRAC && toggles.is_enabled(Component::Gmi) {
         let outcome = run_single_family(SepFamily::Gmi, inputs);
         merge_family_outcome(env, outcome, &mut pool, telemetry);
     }
@@ -179,7 +178,7 @@ fn build_parallel_schedule(
     env: &CutEnv<'_>,
     pre: &RootCutPrecomp,
     lp: &LpProblem,
-    round_budget: &Budget,
+    work_frac: f64,
 ) -> Vec<SepFamily> {
     let toggles = &env.cut_cfg.toggles;
     let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
@@ -187,8 +186,7 @@ fn build_parallel_schedule(
         (SepFamily::Cmir, toggles.is_enabled(Component::Cmir)),
         (
             SepFamily::Gmi,
-            toggles.is_enabled(Component::Gmi)
-                && round_budget.elapsed_fraction(env.cut_cfg.time_budget_s) < 0.85,
+            toggles.is_enabled(Component::Gmi) && work_frac < MAX_GMI_WORK_FRAC,
         ),
         (
             SepFamily::Mcf,
@@ -225,7 +223,7 @@ pub(super) fn separate_cut_pool_dispatch(
     lp: &LpProblem,
     basis: &Basis,
     cur_primal: &[f64],
-    round_budget: &Budget,
+    work_frac: f64,
     telemetry: &mut SubsystemTelemetry,
 ) -> Vec<Cut> {
     let ctx = CutContext {
@@ -247,12 +245,12 @@ pub(super) fn separate_cut_pool_dispatch(
     };
     let threads = env.cut_cfg.threads.max(1);
     if threads <= 1 {
-        return run_serial_cut_pool(env, pre, inputs, round_budget, telemetry);
+        return run_serial_cut_pool(env, pre, inputs, work_frac, telemetry);
     }
 
-    let schedule = build_parallel_schedule(env, pre, lp, round_budget);
+    let schedule = build_parallel_schedule(env, pre, lp, work_frac);
     if schedule.len() <= 1 {
-        return run_serial_cut_pool(env, pre, inputs, round_budget, telemetry);
+        return run_serial_cut_pool(env, pre, inputs, work_frac, telemetry);
     }
 
     let slots: Vec<Mutex<Option<SepOutcome>>> =
@@ -291,6 +289,7 @@ pub(super) fn separate_cut_pool_dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::Budget;
     use crate::cuts::{CutConfig, run_root_cut_loop};
     use crate::index::ColIdx;
     use crate::lp::solve_lp;
@@ -428,7 +427,7 @@ mod tests {
                 &base_lp,
                 &root_sol.basis,
                 &root_sol.primal,
-                &cut_cfg.budget,
+                0.0,
                 &mut tel,
             );
             (cuts, session.elapsed())
@@ -588,7 +587,7 @@ mod tests {
                 &base_lp,
                 &root_sol.basis,
                 &root_sol.primal,
-                &cut_cfg.budget,
+                0.0,
                 &mut tel,
             );
             (cuts, session.elapsed())
@@ -606,5 +605,69 @@ mod tests {
             assert_cuts_bit_identical(&cuts1, &cuts_t, &format!("mcf_pool_t{threads}"));
             assert_eq!(work1, work_t, "mcf work mismatch on threads={threads}");
         }
+    }
+
+    #[test]
+    fn gmi_separation_skips_deterministically_at_work_fraction_threshold() {
+        let prob = make_multi_family_cut_mip();
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let base_lp = LpProblem::from_mip(&prob, None, None);
+        let root_sol = solve_lp(&base_lp, &crate::lp::LpConfig::default());
+        assert_eq!(root_sol.status, crate::lp::LpStatus::Optimal);
+
+        let run_at_frac = |threads: usize, work_frac: f64| {
+            let cut_cfg = CutConfig {
+                threads,
+                budget: Budget::deterministic(None, None),
+                ..CutConfig::default()
+            };
+            let env = CutEnv {
+                reduced: &prob,
+                map: &map,
+                debug_sol: None,
+                cut_cfg: &cut_cfg,
+            };
+            let pre = RootCutPrecomp::build(&prob, &base_lp, base_lp.num_rows, &cut_cfg.toggles);
+            assert!(pre.is_some());
+            let Some(pre) = pre else {
+                return Vec::new();
+            };
+            let mut tel = SubsystemTelemetry::default();
+            let _session = WorkSession::new(None);
+            separate_cut_pool_dispatch(
+                &env,
+                &pre,
+                &base_lp,
+                &root_sol.basis,
+                &root_sol.primal,
+                work_frac,
+                &mut tel,
+            )
+        };
+
+        let below_t1 = run_at_frac(1, 0.84);
+        let below_t2 = run_at_frac(2, 0.84);
+        assert!(
+            below_t1.iter().any(|c| c.family == Component::Gmi.as_str()),
+            "expected GMI cuts below MAX_GMI_WORK_FRAC"
+        );
+        assert_cuts_bit_identical(&below_t1, &below_t2, "gmi_below_085");
+
+        let at_t1 = run_at_frac(1, 0.85);
+        let at_t2 = run_at_frac(2, 0.85);
+        assert!(
+            !at_t1.iter().any(|c| c.family == Component::Gmi.as_str()),
+            "expected GMI cuts to be skipped at work_frac == 0.85"
+        );
+        assert!(
+            !at_t1.is_empty(),
+            "expected non-GMI cuts to still be generated when GMI is skipped"
+        );
+        assert_cuts_bit_identical(&at_t1, &at_t2, "gmi_at_085");
     }
 }

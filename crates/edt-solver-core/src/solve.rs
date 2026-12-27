@@ -4,7 +4,9 @@
 mod metrics;
 
 use crate::budget::{Budget, Timer, is_interrupted};
-use crate::cuts::{CutConfig, CutEnv, CutLoopProfileCtx, run_root_cut_loop_profiled};
+use crate::cuts::{
+    CutConfig, CutEnv, CutLoopProfileCtx, root_cut_work_budget, run_root_cut_loop_profiled,
+};
 use crate::gpu::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
 use crate::index::NodeId;
 use crate::lp::LpMethod;
@@ -225,9 +227,29 @@ fn finish_gpu_early_optimal(
 
 fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> usize {
     let mut call_cfg = cut_cfg.clone();
-    if args.is_secondary_pass {
-        call_cfg.time_budget_s *= call_cfg.restart_budget_frac;
-    }
+    let orig_num_rows = args
+        .lp
+        .orig_row_map
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(args.lp.num_rows);
+    let orig_nnz = args
+        .lp
+        .row_starts
+        .get(orig_num_rows)
+        .copied()
+        .unwrap_or(args.lp.row_vals.len());
+    let base_work = call_cfg
+        .work_budget
+        .unwrap_or_else(|| root_cut_work_budget(args.root_lp_work, orig_nnz));
+    let work_budget = if args.is_secondary_pass {
+        ((base_work as f64) * call_cfg.restart_budget_frac)
+            .round()
+            .max(1.0) as u64
+    } else {
+        base_work
+    };
+    call_cfg.work_budget = Some(work_budget);
     let env = CutEnv {
         reduced: args.reduced,
         map: args.map,
@@ -412,7 +434,6 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         max_rounds: 100,
         max_cuts_per_round: 200,
         max_active_cuts: 2_000,
-        time_budget_s: (time_limit_s * 0.28).clamp(0.1, 30.0),
         seed: config.seed,
         threads: config.threads.max(1),
         budget,
@@ -743,5 +764,42 @@ mod tests {
             },
         );
         assert_eq!(out.stats.status, SolveStatus::Optimal);
+    }
+
+    #[test]
+    fn solve_mip_root_cuts_are_invariant_across_wall_clock_time_limits() {
+        let prob = coupled_knapsack_problem("cut_tl_invariance", ObjSense::Minimize, 1.0, 0.0);
+        let run = |time_limit_s: f64, clock_scale: f64| {
+            let out = solve_mip(
+                &prob,
+                &SolveConfig {
+                    time_limit_s,
+                    clock_scale,
+                    node_limit: Some(1),
+                    seed: 42,
+                    deterministic: false,
+                    ..SolveConfig::default()
+                },
+            );
+            let s = out.stats.telemetry.search;
+            (
+                s.root_cut_rounds,
+                out.stats.cuts_applied,
+                s.root_cut_stop_reason,
+                s.root_bound_after_cuts.map(f64::to_bits),
+                out.stats.dual_bound.map(f64::to_bits),
+            )
+        };
+
+        let r_10s = run(10.0, 1.0);
+        let r_300s = run(300.0, 1.0);
+        let r_scaled = run(300.0, 25.0);
+        assert!(r_10s.0 >= 1, "expected root cut rounds to execute");
+        assert!(r_10s.1 > 0, "expected root cuts to be applied");
+        assert_eq!(r_10s, r_300s, "10s vs 300s solve_mip root cuts diverged");
+        assert_eq!(
+            r_10s, r_scaled,
+            "1x vs 25x clock-scaled solve_mip root cuts diverged"
+        );
     }
 }

@@ -14,7 +14,8 @@ pub enum RootCutStopReason {
     Tailoff,
     StallRounds,
     StallFracRounds,
-    StallTimeFrac,
+    #[serde(alias = "stall_time_frac")]
+    StallWorkFrac,
     StallDegenDisallowed,
     StallLpIters,
     MaxRounds,

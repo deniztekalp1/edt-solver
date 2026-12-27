@@ -612,6 +612,7 @@ fn invoke_root_cuts_with_inter_heur(
         model_generation: st.model_generation,
         cur_inc_min_obj,
         use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
+        root_lp_work: iter.root_lp_work,
         round_heur,
     })
 }

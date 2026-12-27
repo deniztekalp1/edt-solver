@@ -1,5 +1,4 @@
-use crate::budget::Budget;
-use crate::cuts::manage::AppliedRound;
+use crate::cuts::manage::{AppliedRound, purge_prior_lp_cuts};
 use crate::cuts::parallel_sep::separate_cut_pool_dispatch;
 use crate::cuts::pool::{RootCutPrecomp, select_fair_orthogonal_indices};
 use crate::cuts::root_loop::{CutLoopProfileCtx, RoundCutLimits, RoundTarget};
@@ -7,6 +6,7 @@ use crate::cuts::store::{CutId, GlobalCut};
 use crate::cuts::{Cut, CutEnv, CutScope, RootCutCache};
 use crate::index::ColIdx;
 use crate::lp::LpProblem;
+use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::toggles::Component;
 
 pub(crate) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
@@ -35,6 +35,41 @@ pub(super) fn active_cut_scope(use_cutoff_scope: bool, cur_inc_min_obj: Option<f
     } else {
         CutScope::Global
     }
+}
+
+pub(super) fn prepare_root_cut_precomp(
+    env: &CutEnv<'_>,
+    target: &mut RoundTarget<'_>,
+    orig_num_rows: usize,
+    pool_enabled: bool,
+    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
+) -> Option<RootCutPrecomp> {
+    let scope = active_cut_scope(pctx.use_cutoff_scope, pctx.cur_inc_min_obj);
+    target
+        .cache
+        .ensure_generation(pctx.model_generation, orig_num_rows);
+    sync_existing_lp_cuts(target.lp, target.cache, orig_num_rows, scope, pool_enabled);
+    purge_prior_lp_cuts(
+        target.lp,
+        target.basis,
+        target.cache,
+        orig_num_rows,
+        pool_enabled,
+        pctx.shadow.as_deref_mut(),
+    );
+    let pre_mark = ProfileMark::start();
+    let pre_opt = target.cache.take_or_build_precomp(
+        pctx.model_generation,
+        env.reduced,
+        target.lp,
+        orig_num_rows,
+        &env.cut_cfg.toggles,
+    );
+    pctx.profiler.record(ProfileComponent::CutPrecomp, pre_mark);
+    if pre_opt.is_none() {
+        pctx.telemetry.cut_pool = target.cache.pool.stats();
+    }
+    pre_opt
 }
 
 pub(super) fn sync_existing_lp_cuts(
@@ -206,7 +241,7 @@ pub(super) fn separate_and_apply_round(
     target: &mut RoundTarget<'_>,
     cur_primal: &[f64],
     limits: RoundCutLimits,
-    round_budget: &Budget,
+    work_frac: f64,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> AppliedRound {
     let empty = AppliedRound {
@@ -226,7 +261,7 @@ pub(super) fn separate_and_apply_round(
         target.lp,
         target.basis,
         cur_primal,
-        round_budget,
+        work_frac,
         pctx.telemetry,
     );
     let mut cand_pool_id: Vec<Option<CutId>> = vec![None; candidates.len()];

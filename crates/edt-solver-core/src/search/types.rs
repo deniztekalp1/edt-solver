@@ -92,6 +92,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub model_generation: u64,
     pub cur_inc_min_obj: Option<f64>,
     pub use_cutoff_scope: bool,
+    pub root_lp_work: u64,
     pub round_heur: Option<RoundHeurHook<'a>>,
 }
 
