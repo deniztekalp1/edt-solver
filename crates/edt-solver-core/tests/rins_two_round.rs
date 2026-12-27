@@ -111,14 +111,15 @@ fn make_symmetric_assign_mip() -> MipProblem {
 }
 
 #[test]
-fn rins_two_round_is_off_by_default_and_toggle_independent() {
+fn rins_two_round_is_on_by_default_and_toggle_independent() {
     let def = SolverToggles::default();
-    assert!(!def.is_enabled(Component::RinsTwoRound));
+    assert!(def.is_enabled(Component::RinsTwoRound));
     assert!(def.is_enabled(Component::RinsSubmip));
 
-    let enabled = SolverToggles::from_cli_csvs(None, Some("rins_two_round"));
-    assert!(enabled.is_ok());
-    if let Ok(t) = enabled {
+    let isolated =
+        SolverToggles::from_cli_csvs(Some("packing_heur,row_aggregation"), Some("rins_two_round"));
+    assert!(isolated.is_ok());
+    if let Ok(t) = isolated {
         assert!(t.is_enabled(Component::RinsTwoRound));
         assert!(t.is_enabled(Component::RinsSubmip));
         assert!(!t.is_enabled(Component::PackingHeur));
@@ -131,19 +132,20 @@ fn rins_two_round_is_off_by_default_and_toggle_independent() {
         assert!(!t.is_enabled(Component::RinsTwoRound));
     }
 
-    let prob = make_coupled_binary_mip("default_off_invariance", ObjSense::Minimize, 36, 8);
-    let out_def = solve_mip(
+    let prob = make_coupled_binary_mip("disabled_invariance", ObjSense::Minimize, 36, 8);
+    let mut expl_off = SolverToggles::default();
+    expl_off.disable(Component::RinsTwoRound);
+    let out_off1 = solve_mip(
         &prob,
         &SolveConfig {
             deterministic: true,
             work_limit: Some(5_000_000),
             seed: 42,
+            toggles: expl_off.clone(),
             ..SolveConfig::default()
         },
     );
-    let mut expl_off = SolverToggles::default();
-    expl_off.disable(Component::RinsTwoRound);
-    let out_off = solve_mip(
+    let out_off2 = solve_mip(
         &prob,
         &SolveConfig {
             deterministic: true,
@@ -153,20 +155,20 @@ fn rins_two_round_is_off_by_default_and_toggle_independent() {
             ..SolveConfig::default()
         },
     );
-    assert!(out_def.stats.telemetry.rins_two_round.is_empty());
+    assert!(out_off1.stats.telemetry.rins_two_round.is_empty());
     assert!(
-        !out_def
+        !out_off1
             .stats
             .telemetry
             .heuristics
             .contains_key("rins_two_round")
     );
-    assert_eq!(out_def.stats.status, out_off.stats.status);
-    assert_eq!(out_def.stats.primal_bound, out_off.stats.primal_bound);
-    assert_eq!(out_def.stats.dual_bound, out_off.stats.dual_bound);
-    assert_eq!(out_def.stats.nodes, out_off.stats.nodes);
-    assert_eq!(out_def.stats.lp_iters, out_off.stats.lp_iters);
-    assert_eq!(out_def.stats.work_units, out_off.stats.work_units);
+    assert_eq!(out_off1.stats.status, out_off2.stats.status);
+    assert_eq!(out_off1.stats.primal_bound, out_off2.stats.primal_bound);
+    assert_eq!(out_off1.stats.dual_bound, out_off2.stats.dual_bound);
+    assert_eq!(out_off1.stats.nodes, out_off2.stats.nodes);
+    assert_eq!(out_off1.stats.lp_iters, out_off2.stats.lp_iters);
+    assert_eq!(out_off1.stats.work_units, out_off2.stats.work_units);
 }
 
 #[test]

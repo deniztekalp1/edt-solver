@@ -480,9 +480,13 @@ fn end_to_end_solve_paranoia_zero_and_partial_occupancy_min_and_max() {
             let (prob, witness) = build_e2e_optional_problem(sense, zero_occupied);
             let dbg = DebugSolution::new(witness, 1e-6);
 
+            let mut base_toggles = SolverToggles::default();
+            base_toggles.disable(Component::RowAggregation);
+            base_toggles.disable(Component::RowAggregationOptional);
             let base = solve_mip(
                 &prob,
                 &SolveConfig {
+                    toggles: base_toggles,
                     debug_solution: Some(dbg.clone()),
                     ..SolveConfig::default()
                 },
@@ -504,11 +508,11 @@ fn end_to_end_solve_paranoia_zero_and_partial_occupancy_min_and_max() {
                 (true, true, true),
             ] {
                 let mut toggles = SolverToggles::default();
-                if en_exact {
-                    toggles.enable(Component::RowAggregation);
+                if !en_exact {
+                    toggles.disable(Component::RowAggregation);
                 }
-                if en_opt {
-                    toggles.enable(Component::RowAggregationOptional);
+                if !en_opt {
+                    toggles.disable(Component::RowAggregationOptional);
                 }
                 if no_cleanup {
                     toggles.disable(Component::RowAggregationCleanup);

@@ -174,13 +174,8 @@ impl Component {
     /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
     #[must_use]
     pub const fn default_enabled(self) -> bool {
-        !matches!(
-            self,
-            Self::RowAggregation
-                | Self::RowAggregationOptional
-                | Self::PackingHeur
-                | Self::RinsTwoRound
-        )
+        let _ = self;
+        true
     }
 
     /// All toggleable component names (for error messages and tooling).
@@ -388,48 +383,29 @@ mod tests {
             );
         }
         assert_eq!(Component::ALL.len(), 46);
-        assert!(!Component::RowAggregation.default_enabled());
-        assert!(!Component::RowAggregationOptional.default_enabled());
-        assert!(!Component::PackingHeur.default_enabled());
-        assert!(!Component::RinsTwoRound.default_enabled());
-        assert!(Component::RowAggregationCleanup.default_enabled());
         for &comp in Component::ALL {
-            if !matches!(
-                comp,
-                Component::RowAggregation
-                    | Component::RowAggregationOptional
-                    | Component::PackingHeur
-                    | Component::RinsTwoRound
-            ) {
-                assert!(comp.default_enabled(), "{comp} should default to enabled");
-            }
+            assert!(comp.default_enabled(), "{comp} should default to enabled");
         }
     }
 
     #[test]
-    fn packing_heur_is_off_by_default_and_independent_of_row_aggregation() {
+    fn packing_heur_is_on_by_default_and_independent_of_row_aggregation() {
         let def = SolverToggles::default();
-        assert!(!def.is_enabled(Component::PackingHeur));
-        assert!(!def.is_enabled(Component::RowAggregation));
+        assert!(def.is_enabled(Component::PackingHeur));
+        assert!(def.is_enabled(Component::RowAggregation));
 
-        let pack_only = SolverToggles::from_cli_csvs(None, Some("packing_heur"));
+        let pack_only = SolverToggles::from_cli_csvs(Some("row_aggregation"), Some("packing_heur"));
         assert!(pack_only.is_ok());
         if let Ok(t) = pack_only {
             assert!(t.is_enabled(Component::PackingHeur));
             assert!(!t.is_enabled(Component::RowAggregation));
         }
 
-        let row_agg_only = SolverToggles::from_cli_csvs(None, Some("row_aggregation"));
+        let row_agg_only =
+            SolverToggles::from_cli_csvs(Some("packing_heur"), Some("row_aggregation"));
         assert!(row_agg_only.is_ok());
         if let Ok(t) = row_agg_only {
             assert!(!t.is_enabled(Component::PackingHeur));
-            assert!(t.is_enabled(Component::RowAggregation));
-        }
-
-        let both = SolverToggles::from_cli_csvs(None, Some("packing_heur,row_aggregation"));
-        assert!(both.is_ok());
-        if let Ok(t) = both {
-            assert!(t.is_enabled(Component::PackingHeur));
             assert!(t.is_enabled(Component::RowAggregation));
         }
 
@@ -441,13 +417,16 @@ mod tests {
     }
 
     #[test]
-    fn row_aggregation_optional_is_off_by_default_and_independent() {
+    fn row_aggregation_optional_is_on_by_default_and_independent() {
         let def = SolverToggles::default();
-        assert!(!def.is_enabled(Component::RowAggregationOptional));
-        assert!(!def.is_enabled(Component::RowAggregation));
-        assert!(!def.is_enabled(Component::PackingHeur));
+        assert!(def.is_enabled(Component::RowAggregationOptional));
+        assert!(def.is_enabled(Component::RowAggregation));
+        assert!(def.is_enabled(Component::PackingHeur));
 
-        let opt_only = SolverToggles::from_cli_csvs(None, Some("row_aggregation_optional"));
+        let opt_only = SolverToggles::from_cli_csvs(
+            Some("row_aggregation,packing_heur"),
+            Some("row_aggregation_optional"),
+        );
         assert!(opt_only.is_ok());
         if let Ok(t) = opt_only {
             assert!(t.is_enabled(Component::RowAggregationOptional));
@@ -456,23 +435,15 @@ mod tests {
             assert!(t.is_enabled(Component::RowAggregationCleanup));
         }
 
-        let exact_only = SolverToggles::from_cli_csvs(None, Some("row_aggregation"));
+        let exact_only = SolverToggles::from_cli_csvs(
+            Some("row_aggregation_optional,packing_heur"),
+            Some("row_aggregation"),
+        );
         assert!(exact_only.is_ok());
         if let Ok(t) = exact_only {
             assert!(t.is_enabled(Component::RowAggregation));
             assert!(!t.is_enabled(Component::RowAggregationOptional));
             assert!(!t.is_enabled(Component::PackingHeur));
-        }
-
-        let both = SolverToggles::from_cli_csvs(
-            None,
-            Some("row_aggregation,row_aggregation_optional,packing_heur"),
-        );
-        assert!(both.is_ok());
-        if let Ok(t) = both {
-            assert!(t.is_enabled(Component::RowAggregation));
-            assert!(t.is_enabled(Component::RowAggregationOptional));
-            assert!(t.is_enabled(Component::PackingHeur));
         }
 
         let disable_wins = SolverToggles::from_cli_csvs(
@@ -487,17 +458,10 @@ mod tests {
     }
 
     #[test]
-    fn enable_and_disable_csvs_follow_default_off_and_disable_wins() {
+    fn enable_and_disable_csvs_follow_default_on_and_disable_wins() {
         let def = SolverToggles::default();
-        assert!(!def.is_enabled(Component::RowAggregation));
+        assert!(def.is_enabled(Component::RowAggregation));
         assert!(def.is_enabled(Component::RowAggregationCleanup));
-
-        let enabled = SolverToggles::from_cli_csvs(None, Some("row_aggregation"));
-        assert!(enabled.is_ok());
-        if let Ok(t) = enabled {
-            assert!(t.is_enabled(Component::RowAggregation));
-            assert!(t.is_enabled(Component::RowAggregationCleanup));
-        }
 
         let both = SolverToggles::from_cli_csvs(
             Some("row_aggregation,row_aggregation_cleanup"),

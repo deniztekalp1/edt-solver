@@ -276,8 +276,23 @@ def parse_arms_enable(raw: str) -> list[dict[str, str]]:
         if not label or label in seen:
             raise ValueError(f"Invalid or duplicate arm label '{label}'")
         seen.add(label)
-        enable_parts = [p.strip() for p in spec.split("+") if p.strip()]
-        arms.append({"label": label, "enable": ",".join(enable_parts)})
+        enable_parts: list[str] = []
+        disable_parts: list[str] = []
+        for raw_part in spec.split("+"):
+            part = raw_part.strip()
+            if not part:
+                continue
+            if part.startswith("-"):
+                disable_parts.append(part[1:].strip())
+            else:
+                enable_parts.append(part)
+        arms.append(
+            {
+                "label": label,
+                "enable": ",".join(enable_parts),
+                "disable": ",".join(disable_parts),
+            }
+        )
     if not arms:
         raise ValueError("--arms-enable must define at least one arm")
     return arms
@@ -1089,7 +1104,12 @@ if modal is not None:
             ]
         elif mode == "arms":
             base_arms_payload = [
-                {"label": a["label"], "build_key": build_key, "enable": a["enable"]}
+                {
+                    "label": a["label"],
+                    "build_key": build_key,
+                    "enable": a["enable"],
+                    "disable": a["disable"],
+                }
                 for a in parsed_enable_arms
             ]
         else:

@@ -83,7 +83,101 @@ fn entry_hash(row_id: usize, val_bits: u64) -> u64 {
     splitmix64(mixed)
 }
 
-fn build_col_incidence(problem: &MipProblem, budget: Budget) -> Option<ColIncidence> {
+struct PrefilteredRows {
+    cands: Vec<(RowAggKind, usize)>,
+    col_in_cand: Vec<bool>,
+}
+
+fn prefilter_candidate_rows(
+    problem: &MipProblem,
+    modes: RowAggModes,
+    budget: Budget,
+) -> Option<PrefilteredRows> {
+    let n = problem.num_vars();
+    let mut col_exact_ok = vec![false; n];
+    let mut col_at_most_ok = vec![false; n];
+    for (c, v) in problem.vars.iter().enumerate() {
+        let base_ok = matches!(v.var_type, VarType::Binary | VarType::Integer)
+            && v.lb.is_finite()
+            && v.lb == 0.0
+            && v.obj.is_finite();
+        if !base_ok {
+            continue;
+        }
+        if (v.ub.is_finite() && v.ub >= 1.0) || v.ub == f64::INFINITY {
+            col_exact_ok[c] = true;
+        }
+        if v.ub.is_finite() && v.ub.to_bits() == ONE_BITS {
+            col_at_most_ok[c] = true;
+        }
+    }
+
+    let mut cand_rows: Vec<(RowAggKind, usize)> = Vec::new();
+    let mut col_in_cand = vec![false; n];
+    let mut exact_cnt = 0usize;
+    let mut at_most_cnt = 0usize;
+    for (r, row) in problem.rows.iter().enumerate() {
+        if r.is_multiple_of(4096) && budget.is_time_exceeded() {
+            return None;
+        }
+        crate::work::add(1);
+        if row.cols.len() < 2 || row.cols.len() != row.vals.len() {
+            continue;
+        }
+        let kind = if modes.exact_one
+            && row.sense == RowSense::Eq
+            && row.lhs.to_bits() == ONE_BITS
+            && row.rhs.to_bits() == ONE_BITS
+        {
+            RowAggKind::ExactlyOne
+        } else if modes.at_most_one
+            && row.sense == RowSense::Le
+            && row.lhs == f64::NEG_INFINITY
+            && row.rhs.to_bits() == ONE_BITS
+        {
+            RowAggKind::AtMostOne
+        } else {
+            continue;
+        };
+        if !row.vals.iter().all(|&a| a.to_bits() == ONE_BITS) {
+            continue;
+        }
+        let cols_ok = match kind {
+            RowAggKind::ExactlyOne => row
+                .cols
+                .iter()
+                .all(|c| c.as_usize() < n && col_exact_ok[c.as_usize()]),
+            RowAggKind::AtMostOne => row
+                .cols
+                .iter()
+                .all(|c| c.as_usize() < n && col_at_most_ok[c.as_usize()]),
+        };
+        if !cols_ok {
+            continue;
+        }
+        match kind {
+            RowAggKind::ExactlyOne => exact_cnt += 1,
+            RowAggKind::AtMostOne => at_most_cnt += 1,
+        }
+        cand_rows.push((kind, r));
+        for &c in &row.cols {
+            col_in_cand[c.as_usize()] = true;
+        }
+    }
+    if exact_cnt < 2 && at_most_cnt < 2 {
+        return None;
+    }
+    Some(PrefilteredRows {
+        cands: cand_rows,
+        col_in_cand,
+    })
+}
+
+fn build_col_incidence(
+    problem: &MipProblem,
+    col_in_cand: &[bool],
+    budget: Budget,
+) -> Option<ColIncidence> {
     let n = problem.num_vars();
     let m = problem.num_rows();
     let mut col_entries: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
@@ -107,6 +201,9 @@ fn build_col_incidence(problem: &MipProblem, budget: Budget) -> Option<ColIncide
             let c = col.as_usize();
             if c >= n {
                 return None;
+            }
+            if !col_in_cand[c] {
+                continue;
             }
             if last_row_seen[c] == r {
                 col_bad[c] = true;
@@ -224,64 +321,21 @@ fn compute_col_fingerprints(
 fn find_candidate_buckets(
     problem: &MipProblem,
     inc: &ColIncidence,
-    modes: RowAggModes,
+    pre_cands: &[(RowAggKind, usize)],
     budget: Budget,
     use_fingerprints: bool,
 ) -> Option<Vec<CandidateBucket>> {
     let n = problem.num_vars();
-    let mut col_exact_ok = vec![false; n];
-    let mut col_at_most_ok = vec![false; n];
-    for (c, v) in problem.vars.iter().enumerate() {
-        let base_ok = !inc.col_bad[c]
-            && matches!(v.var_type, VarType::Binary | VarType::Integer)
-            && v.lb.is_finite()
-            && v.lb == 0.0
-            && v.obj.is_finite();
-        if !base_ok {
-            continue;
-        }
-        if (v.ub.is_finite() && v.ub >= 1.0) || v.ub == f64::INFINITY {
-            col_exact_ok[c] = true;
-        }
-        if v.ub.is_finite() && v.ub.to_bits() == ONE_BITS {
-            col_at_most_ok[c] = true;
-        }
-    }
-
-    let mut cand_rows: Vec<(RowAggKind, usize)> = Vec::new();
+    let mut cand_rows: Vec<(RowAggKind, usize)> = Vec::with_capacity(pre_cands.len());
     let mut col_in_cand = vec![false; n];
-    for (r, row) in problem.rows.iter().enumerate() {
-        if r.is_multiple_of(4096) && budget.is_time_exceeded() {
-            return None;
-        }
-        if row.cols.len() < 2
-            || inc.row_has_dup[r]
-            || !row.vals.iter().all(|&a| a.to_bits() == ONE_BITS)
-        {
+    for &(kind, r) in pre_cands {
+        let row = &problem.rows[r];
+        if inc.row_has_dup[r] || row.cols.iter().any(|c| inc.col_bad[c.as_usize()]) {
             continue;
         }
-        let kind = if modes.exact_one
-            && row.sense == RowSense::Eq
-            && row.lhs.to_bits() == ONE_BITS
-            && row.rhs.to_bits() == ONE_BITS
-            && row.cols.iter().all(|c| col_exact_ok[c.as_usize()])
-        {
-            Some(RowAggKind::ExactlyOne)
-        } else if modes.at_most_one
-            && row.sense == RowSense::Le
-            && row.lhs == f64::NEG_INFINITY
-            && row.rhs.to_bits() == ONE_BITS
-            && row.cols.iter().all(|c| col_at_most_ok[c.as_usize()])
-        {
-            Some(RowAggKind::AtMostOne)
-        } else {
-            None
-        };
-        if let Some(k) = kind {
-            cand_rows.push((k, r));
-            for &c in &row.cols {
-                col_in_cand[c.as_usize()] = true;
-            }
+        cand_rows.push((kind, r));
+        for &c in &row.cols {
+            col_in_cand[c.as_usize()] = true;
         }
     }
     if cand_rows.len() < 2 {
@@ -495,8 +549,9 @@ fn aggregate_interchangeable_rows_impl(
     {
         return None;
     }
-    let inc = build_col_incidence(problem, budget)?;
-    let buckets = find_candidate_buckets(problem, &inc, modes, budget, use_fingerprints)?;
+    let pre = prefilter_candidate_rows(problem, modes, budget)?;
+    let inc = build_col_incidence(problem, &pre.col_in_cand, budget)?;
+    let buckets = find_candidate_buckets(problem, &inc, &pre.cands, budget, use_fingerprints)?;
     let groups = extract_exact_groups(problem, &inc, &buckets, budget)?;
     if groups.is_empty() || budget.is_time_exceeded() {
         return None;

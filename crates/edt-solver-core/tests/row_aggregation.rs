@@ -540,9 +540,13 @@ fn end_to_end_solve_paranoia_min_max_cleanup_toggle_and_composed_restart() {
         let (prob, witness) = build_composed_end_to_end_problem(sense);
         let dbg = DebugSolution::new(witness, 1e-6);
 
+        let mut base_toggles = SolverToggles::default();
+        base_toggles.disable(Component::RowAggregation);
+        base_toggles.disable(Component::RowAggregationOptional);
         let base_out = solve_mip(
             &prob,
             &SolveConfig {
+                toggles: base_toggles,
                 debug_solution: Some(dbg.clone()),
                 ..SolveConfig::default()
             },

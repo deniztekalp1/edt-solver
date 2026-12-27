@@ -476,34 +476,42 @@ fn e2e_packing_fixture() -> (MipProblem, DebugSolution) {
 }
 
 #[test]
-fn end_to_end_solve_mip_default_off_and_enabled_pre_lp_paranoia() {
+fn end_to_end_solve_mip_disabled_and_enabled_pre_lp_paranoia() {
     let (prob, dbg) = e2e_packing_fixture();
 
-    // 1) Default toggles: packing_heur must NOT run.
-    let out_def_a = solve_mip(
+    let mut t_off = SolverToggles::default();
+    t_off.disable(Component::PackingHeur);
+    let out_off_a = solve_mip(
         &prob,
         &SolveConfig {
+            toggles: t_off.clone(),
             debug_solution: Some(dbg.clone()),
             ..SolveConfig::default()
         },
     );
-    let out_def_b = solve_mip(&prob, &SolveConfig::default());
-    assert_eq!(out_def_a.stats.status, SolveStatus::Optimal);
-    assert!((out_def_a.stats.primal_bound.unwrap_or(0.0) - 2.0).abs() <= 1e-6);
+    let out_off_b = solve_mip(
+        &prob,
+        &SolveConfig {
+            toggles: t_off,
+            ..SolveConfig::default()
+        },
+    );
+    assert_eq!(out_off_a.stats.status, SolveStatus::Optimal);
+    assert!((out_off_a.stats.primal_bound.unwrap_or(0.0) - 2.0).abs() <= 1e-6);
     assert!(
-        !out_def_a
+        !out_off_a
             .stats
             .telemetry
             .heuristics
             .contains_key("packing_heur"),
-        "packing_heur must be OFF by default"
+        "packing_heur must not run when disabled"
     );
-    assert_eq!(out_def_a.stats.nodes, out_def_b.stats.nodes);
-    assert_eq!(out_def_a.stats.lp_iters, out_def_b.stats.lp_iters);
+    assert_eq!(out_off_a.stats.nodes, out_off_b.stats.nodes);
+    assert_eq!(out_off_a.stats.lp_iters, out_off_b.stats.lp_iters);
 
-    // 2) PackingHeur enabled alone: runs once before root LP, finds optimal 2.0, proves optimality.
     let mut t_pack = SolverToggles::default();
-    t_pack.enable(Component::PackingHeur);
+    t_pack.disable(Component::RowAggregation);
+    t_pack.disable(Component::RowAggregationOptional);
     let out_pack = solve_mip(
         &prob,
         &SolveConfig {
@@ -542,7 +550,7 @@ fn end_to_end_solve_mip_default_off_and_enabled_pre_lp_paranoia() {
             .telemetry
             .presolve_passes
             .contains_key("row_aggregation"),
-        "row_aggregation must remain OFF when only packing_heur is enabled"
+        "row_aggregation must not run when disabled"
     );
 }
 
@@ -550,9 +558,8 @@ fn end_to_end_solve_mip_default_off_and_enabled_pre_lp_paranoia() {
 fn end_to_end_packing_heur_independent_of_and_compatible_with_row_aggregation() {
     let (prob, dbg) = e2e_packing_fixture();
 
-    // RowAggregation alone: packing_heur stays OFF.
     let mut t_agg = SolverToggles::default();
-    t_agg.enable(Component::RowAggregation);
+    t_agg.disable(Component::PackingHeur);
     let out_agg = solve_mip(
         &prob,
         &SolveConfig {
@@ -569,17 +576,12 @@ fn end_to_end_packing_heur_independent_of_and_compatible_with_row_aggregation() 
             .telemetry
             .heuristics
             .contains_key("packing_heur"),
-        "packing_heur must remain OFF when only row_aggregation is enabled"
+        "packing_heur must remain OFF when disabled"
     );
 
-    // RowAggregation + PackingHeur both enabled together: clean optimality under paranoia.
-    let mut t_both = SolverToggles::default();
-    t_both.enable(Component::PackingHeur);
-    t_both.enable(Component::RowAggregation);
     let out_both = solve_mip(
         &prob,
         &SolveConfig {
-            toggles: t_both,
             debug_solution: Some(dbg),
             ..SolveConfig::default()
         },
