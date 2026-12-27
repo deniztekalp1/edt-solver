@@ -44,6 +44,7 @@ mod replay;
 mod restart;
 pub mod rins_two_round;
 mod root;
+mod root_heur_budget;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
