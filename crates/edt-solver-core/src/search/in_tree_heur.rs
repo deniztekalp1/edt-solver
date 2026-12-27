@@ -11,14 +11,15 @@ use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::submip::{
-    SubMipOutcome, SubMipReq, relative_gap, try_rens_submip, try_rins_submip,
+    SubMipOutcome, SubMipReq, relative_gap, try_rens_submip, try_rins_submip_with_target,
 };
 use crate::search::telemetry::{
-    HeurRecordCtx, run_recorded_heuristic, run_recorded_submip_heuristic,
+    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
+    run_recorded_submip_heuristic_outcome,
 };
 use crate::search::types::{IncumbentTracker, gap_closed};
 use crate::search::{TreeEnv, TreeState};
-use crate::stats::LpTelemetry;
+use crate::stats::{HeurOutcome, LpTelemetry};
 use crate::toggles::Component;
 
 const IN_TREE_FJ_WORK_OPS: u64 = 450_000;
@@ -137,7 +138,7 @@ fn run_node_submip<F>(
     n: &NodeHeurInput<'_>,
     opts: (bool, u64, f64, u64),
     f: F,
-) -> bool
+) -> RecordedHeurOutcome
 where
     F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> SubMipOutcome,
 {
@@ -145,7 +146,7 @@ where
     let src = format!("tree:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let hctx = tree_heur_ctx(st, n.safe_min_dual);
-    let improved = run_recorded_submip_heuristic(
+    let recorded = run_recorded_submip_heuristic_outcome(
         comp,
         env.config.toggles.is_enabled(comp),
         hctx,
@@ -177,7 +178,7 @@ where
         },
     );
     st.metrics.telemetry.lp.merge(&sub_lp);
-    improved
+    recorded
 }
 
 fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeurInput<'_>) -> bool {
@@ -344,7 +345,7 @@ fn exec_missing_feas_strategy(
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 503, st.nodes_processed, idx, (13, 71));
             let opts = (true, 55, (rem * 0.08).min(0.28), seed);
-            let imp = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip);
+            let imp = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip).improved;
             (imp, &mut st.heur.rens.lp_iters, false)
         }
         MissingFeasKind::FeasJump => {
@@ -497,10 +498,18 @@ fn run_periodic_rins_submip(
     {
         return false;
     }
+    let adaptive = env.config.allow_submip
+        && env
+            .config
+            .toggles
+            .is_enabled(Component::HeurAdaptiveFixRate);
+    let rins_enabled = env.config.toggles.is_enabled(Component::RinsSubmip);
     let slow = st
         .heur
         .is_slow_node(st.metrics.lp_iters, st.nodes_processed);
-    for pass in 0..if slow { 3usize } else { 1 } {
+    let max_passes = if slow { 3usize } else { 1 };
+    let (mut pass, mut compact_retries) = (0usize, 0u8);
+    while pass < max_passes {
         let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
             return false;
         };
@@ -522,24 +531,42 @@ fn run_periodic_rins_submip(
             env.config.seed,
             0,
             st.nodes_processed,
-            st.heur.rins_submip.calls,
+            st.heur
+                .rins_submip
+                .calls
+                .wrapping_add(u32::from(compact_retries)),
             (31, 101),
         );
         let before = st.metrics.lp_iters;
         let opts = (false, max_nodes, cap_s, seed);
-        let imp = run_node_submip(env, st, Component::RinsSubmip, n, opts, |req, it, tel| {
-            try_rins_submip(req, &inc_sol, it, tel)
+        let target = adaptive
+            .then(|| st.heur.rins_fix_adapter.target())
+            .flatten();
+        let res = run_node_submip(env, st, Component::RinsSubmip, n, opts, |req, it, tel| {
+            try_rins_submip_with_target(req, &inc_sol, target, it, tel)
         });
+        if adaptive && rins_enabled {
+            st.heur
+                .rins_fix_adapter
+                .record_outcome(res.outcome, res.fixing_rate_pct);
+            if !res.improved
+                && res.outcome == HeurOutcome::CompactCapExceeded
+                && compact_retries < 1
+            {
+                compact_retries += 1;
+                continue;
+            }
+        }
         let delta_lp = st.metrics.lp_iters.saturating_sub(before);
         InTreeHeurState::record_lns_outcome(
             &mut st.heur.rins_submip,
             st.metrics.lp_iters,
             delta_lp,
-            imp,
-            delta_lp == 0 && !imp,
+            res.improved,
+            delta_lp == 0 && !res.improved,
             slow,
         );
-        if !imp {
+        if !res.improved {
             break;
         }
         st.heur
@@ -547,6 +574,7 @@ fn run_periodic_rins_submip(
         if node_pruned(&st.inc, n.safe_min_dual) {
             return true;
         }
+        pass += 1;
     }
     false
 }

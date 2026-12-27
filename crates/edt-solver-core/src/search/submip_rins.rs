@@ -114,14 +114,15 @@ fn compute_rins_row_scores(
     row_score
 }
 
-/// Unfixes prioritized agreeing binaries when `> 85%` of free binaries are fixed,
-/// restoring a tractable `25%..65%` free-binary window.
-pub(super) fn relax_overfixed_rins_binaries(
+/// Unfixes prioritized agreeing binaries to either an explicit `target_free_pct` or,
+/// when `None`, restores a tractable `25%..65%` free-binary window when `> 85%` are fixed.
+pub(super) fn relax_rins_binaries_to_free_pct(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
     int_vars: &[(usize, f64, f64)],
     bounds: (&mut [f64], &mut [f64]),
     fixed_cnt: &mut usize,
+    target_free_pct: Option<f64>,
 ) -> usize {
     let (lb, ub) = bounds;
     let n = req.reduced.num_vars();
@@ -138,19 +139,25 @@ pub(super) fn relax_overfixed_rins_binaries(
             }
         }
     }
-    if bin_cnt < 6 || fixed_bins.len() * 100 <= bin_cnt * 85 {
-        return 0;
-    }
-
-    let min_free = (bin_cnt * 25).div_ceil(100).max(4);
-    let max_free = ((bin_cnt * 65) / 100).max(min_free);
+    let raw_target_free = if let Some(pct) = target_free_pct {
+        if bin_cnt < 4 || fixed_bins.is_empty() {
+            return 0;
+        }
+        (((bin_cnt as f64) * pct / 100.0).round() as usize).max(2)
+    } else {
+        if bin_cnt < 6 || fixed_bins.len() * 100 <= bin_cnt * 85 {
+            return 0;
+        }
+        let min_free = (bin_cnt * 25).div_ceil(100).max(4);
+        let max_free = ((bin_cnt * 65) / 100).max(min_free);
+        ((bin_cnt * 35) / 100).clamp(min_free, max_free)
+    };
     let max_unfix = if n > 10_000 {
         450
     } else {
         RINS_MAX_UNFIXED_BINS
     };
-    let target_free = ((bin_cnt * 35) / 100)
-        .clamp(min_free, max_free)
+    let target_free = raw_target_free
         .min(max_unfix)
         .min(bin_cnt.saturating_sub(2));
     let need_unfix = target_free.saturating_sub(bin_cnt.saturating_sub(fixed_bins.len()));
@@ -159,11 +166,9 @@ pub(super) fn relax_overfixed_rins_binaries(
     }
 
     let row_score = compute_rins_row_scores(req, inc_orig_sol, &is_dis, &is_fb);
-
-    let sign = if req.orig_problem.obj_sense == ObjSense::Minimize {
-        1.0
-    } else {
-        -1.0
+    let sign = match req.orig_problem.obj_sense {
+        ObjSense::Minimize => 1.0,
+        ObjSense::Maximize => -1.0,
     };
     let max_obj = fixed_bins.iter().fold(1.0_f64, |acc, &(j, _, _)| {
         acc.max(req.reduced.vars[j].obj.abs())
@@ -202,8 +207,7 @@ pub(super) fn relax_overfixed_rens_binaries(
     let (lb, ub) = bounds;
     let n = req.reduced.num_vars();
     let (mut is_frac, mut is_rens_fixed) = (vec![false; n], vec![false; n]);
-    let mut rens_fixed_bins = Vec::new();
-    let mut bin_cnt = 0usize;
+    let (mut rens_fixed_bins, mut bin_cnt) = (Vec::new(), 0usize);
 
     for j in 0..n {
         if !matches!(
@@ -483,11 +487,9 @@ fn build_compact_rows(
     let mut rows = Vec::new();
     let mut remaining = super::MAX_COMPACT_NNZ;
     for row in &reduced.rows {
-        let mut fixed_act = 0.0_f64;
-        let (mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64);
+        let (mut fixed_act, mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64, 0.0_f64);
         let (mut rem_min_inf, mut rem_max_inf) = (false, false);
-        let mut cols = Vec::new();
-        let mut vals = Vec::new();
+        let (mut cols, mut vals) = (Vec::new(), Vec::new());
         for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
             let c = col.as_usize();
             let sub_c = red_to_sub[c];
@@ -581,8 +583,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
     max_active_rows: usize,
     budget: CompactPropBudget,
 ) -> Result<CompactSubMip, HeurOutcome> {
-    let mut prop_lb = lb.to_vec();
-    let mut prop_ub = ub.to_vec();
+    let (mut prop_lb, mut prop_ub) = (lb.to_vec(), ub.to_vec());
     if !propagate_submip_bounds(reduced, &mut prop_lb, &mut prop_ub, budget) {
         return Err(HeurOutcome::Infeasible);
     }
@@ -726,12 +727,13 @@ mod tests {
         sub_ub[0] = 1.0; // x0 free (disagrees); x1..x9 fixed at 0
         let mut fixed_cnt = 9usize;
 
-        let unfixed = relax_overfixed_rins_binaries(
+        let unfixed = relax_rins_binaries_to_free_pct(
             &req,
             &inc,
             &int_vars,
             (&mut sub_lb, &mut sub_ub),
             &mut fixed_cnt,
+            None,
         );
         assert_eq!(unfixed, 3, "must restore 4 free binaries (3 newly unfixed)");
         assert!(

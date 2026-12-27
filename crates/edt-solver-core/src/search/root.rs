@@ -21,6 +21,7 @@ use crate::search::root_lp::{
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
+use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
@@ -54,6 +55,7 @@ pub(super) struct RootReady {
     pub(super) shadow: Option<ShadowCutPool>,
     pub(super) cut_cache: RootCutCache,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
+    pub(super) rins_fix_adapter: FixRateAdapter,
 }
 
 impl RootReady {
@@ -79,6 +81,7 @@ impl RootReady {
             shadow: st.shadow,
             cut_cache: st.cut_cache,
             conflict_graph: st.conflict_graph,
+            rins_fix_adapter: st.rins_fix_adapter,
         }
     }
 }
@@ -113,6 +116,7 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) model_generation: u64,
     pub(super) cut_cache: RootCutCache,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
+    pub(super) rins_fix_adapter: FixRateAdapter,
 }
 
 pub(super) struct RootIterData {
@@ -174,6 +178,7 @@ fn init_root_state<'a, 'b>(
         model_generation: 0,
         cut_cache: RootCutCache::default(),
         conflict_graph: None,
+        rins_fix_adapter: FixRateAdapter::default(),
     }
 }
 
