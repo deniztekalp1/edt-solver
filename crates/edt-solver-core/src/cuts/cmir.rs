@@ -47,11 +47,10 @@ struct CmirWorkspace {
     used_rows: Vec<u32>,
     used_stamp: u32,
     seen_pairs: BTreeSet<(usize, bool, usize, bool)>,
-    work_rem: usize,
 }
 
 impl CmirWorkspace {
-    fn new(num_cols: usize, orig_num_rows: usize, agg_budget: usize) -> Self {
+    fn new(num_cols: usize, orig_num_rows: usize) -> Self {
         Self {
             base: DenseAcc::new(num_cols),
             branch: DenseAcc::new(num_cols),
@@ -64,7 +63,6 @@ impl CmirWorkspace {
             used_rows: vec![0; orig_num_rows],
             used_stamp: 1,
             seen_pairs: BTreeSet::new(),
-            work_rem: agg_budget,
         }
     }
 
@@ -179,7 +177,8 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let orig_nnz = lp.row_starts[ctx.orig_num_rows];
     let init_work_rem = agg_work_budget(orig_nnz);
     let seed_work_cap = agg_seed_work_cap(init_work_rem);
-    let mut ws = CmirWorkspace::new(lp.num_cols, ctx.orig_num_rows, init_work_rem);
+    let mut agg_work_rem = init_work_rem;
+    let mut ws = CmirWorkspace::new(lp.num_cols, ctx.orig_num_rows);
     let mut scan_work = ctx.orig_num_rows as u64;
     let (single_cands, agg_cands) = collect_cmir_candidates(ctx, &pre);
 
@@ -209,24 +208,23 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
         ws.reset_used(r);
         run_greedy_agg_chain(ctx, &pre, &mut ws, cand.init_rhs, is_eq, &mut seed_agg_cuts);
 
-        if ws.work_rem > 0 && (pre.row_active_cont[r] > 0 || (is_eq && row_len <= 20)) {
-            let saved_rem = ws.work_rem;
-            let seed_budget = saved_rem.min(seed_work_cap);
-            ws.work_rem = seed_budget;
+        if agg_work_rem > 0 && (pre.row_active_cont[r] > 0 || (is_eq && row_len <= 20)) {
+            let seed_cap = agg_work_rem.min(seed_work_cap);
+            let mut seed_rem = seed_cap;
             run_scored_multirow_agg(
                 ctx,
                 &pre,
                 &mut ws,
                 (r, cand.row_sign > 0.0, cand.init_rhs),
+                &mut seed_rem,
                 &mut seed_agg_cuts,
             );
-            let spent = seed_budget - ws.work_rem;
-            ws.work_rem = saved_rem - spent;
+            agg_work_rem -= seed_cap - seed_rem;
         }
 
         retain_top_seed_cuts(seed_agg_cuts, 3, out);
     }
-    let agg_work = init_work_rem.saturating_sub(ws.work_rem) as u64;
+    let agg_work = init_work_rem.saturating_sub(agg_work_rem) as u64;
     crate::work::add(scan_work.saturating_add(agg_work).max(1));
 }
 
@@ -294,6 +292,7 @@ fn run_scored_multirow_agg(
     pre: &AggPrecomp,
     ws: &mut CmirWorkspace,
     seed: (usize, bool, f64),
+    work_rem: &mut usize,
     out: &mut Vec<Cut>,
 ) {
     let (r0, r0_pos, init_rhs) = seed;
@@ -307,7 +306,7 @@ fn run_scored_multirow_agg(
         &ws.used_rows,
         ws.used_stamp,
         2,
-        &mut ws.work_rem,
+        work_rem,
     );
 
     for (r2, mult2, rhs2) in first_steps {
@@ -320,16 +319,14 @@ fn run_scored_multirow_agg(
             continue;
         }
 
-        // 2-row c-MIR cut evaluation.
         if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
             out.push(cut);
         }
 
-        // Continue to 3-row (and up to 12-row when eliminating active continuous terms).
         ws.reset_used(r0);
         ws.used_rows[r2] = ws.used_stamp;
         for _step in 2..12 {
-            if ws.work_rem == 0 || ws.branch.idx.len() > 110 {
+            if *work_rem == 0 || ws.branch.idx.len() > 110 {
                 break;
             }
             let next_cands = find_scored_agg_candidates(
@@ -339,7 +336,7 @@ fn run_scored_multirow_agg(
                 &ws.used_rows,
                 ws.used_stamp,
                 1,
-                &mut ws.work_rem,
+                work_rem,
             );
             let Some(&(r_next, mult_next, rhs_next)) = next_cands.first() else {
                 break;
