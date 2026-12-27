@@ -34,6 +34,8 @@ mod node_lp;
 mod obj_prop;
 mod obj_prop_clique;
 mod obj_prop_clique_loop;
+pub mod packing_heur;
+mod packing_heur_solve;
 mod parallel;
 mod parallel_pool;
 pub mod polish;

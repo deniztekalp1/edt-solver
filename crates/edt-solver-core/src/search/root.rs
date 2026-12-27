@@ -14,7 +14,8 @@ use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::{
-    run_pre_lp_cdsearch, run_pre_lp_local_mip, try_finish_pre_lp_trivial_optimal,
+    run_pre_lp_cdsearch, run_pre_lp_local_mip, run_pre_lp_packing_heur,
+    try_finish_pre_lp_trivial_optimal,
 };
 use crate::search::root_lp::{
     finish_root_dual_cutoff, finish_root_infeasible, finish_root_lp_stopped,
@@ -327,6 +328,7 @@ fn solve_root_lp_phase(
         .record(ProfileComponent::RootSetup, setup2_mark);
 
     if restart_idx == 0 {
+        run_pre_lp_packing_heur(env, st);
         run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
         run_pre_lp_local_mip(env, st, &lean_lp, &int_vars);
         run_pre_lp_cdsearch(env, st, &lean_lp, &int_vars);
