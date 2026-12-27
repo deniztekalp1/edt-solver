@@ -7,7 +7,7 @@ use crate::cuts::Cut;
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::lp::LpProblem;
 
-const MAX_SINGLE_ROW_LEN: usize = 200;
+const MAX_FLOW_SINGLE_ENTRIES: usize = 250_000;
 const MAX_EQ_ROW_LEN: usize = 120;
 const MAX_AGG_ROWS: usize = 4;
 const MAX_AGG_ROW_NNZ: usize = 80;
@@ -52,27 +52,107 @@ struct EqEdge {
     lp_flow: f64,
 }
 
+#[derive(Clone, Copy)]
+struct FlowRowSide {
+    row: usize,
+    dir: u8,
+    sign: f64,
+    raw_rhs: f64,
+    len: usize,
+    is_tight: bool,
+    has_frac_vub_bin: bool,
+    rel_slack: f64,
+}
+
+fn collect_flow_single_candidates(ctx: &CutContext<'_>) -> Vec<FlowRowSide> {
+    let lp = ctx.lp;
+    let mut cands = Vec::new();
+    for r in 0..ctx.orig_num_rows {
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        let len = end - start;
+        if len < 2 {
+            continue;
+        }
+        let mut row_act = 0.0_f64;
+        let mut vub_count = 0usize;
+        let mut has_frac_vub_bin = false;
+        for pos in start..end {
+            let c = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            row_act += a * ctx.primal[c];
+            if a.abs() > 1e-12
+                && !ctx.is_int[c]
+                && let Some(vub) = ctx.vubs[c]
+            {
+                vub_count += 1;
+                let z = ctx.primal[vub.bin_col].clamp(0.0, 1.0);
+                if z > 1e-4 && z < 1.0 - 1e-4 {
+                    has_frac_vub_bin = true;
+                }
+            }
+        }
+        if vub_count < 2 {
+            continue;
+        }
+        for (dir, sign, bound) in [(0u8, 1.0, lp.row_rhs[r]), (1u8, -1.0, lp.row_lhs[r])] {
+            if !bound.is_finite() {
+                continue;
+            }
+            let raw_rhs = sign * bound;
+            let slack = raw_rhs - sign * row_act;
+            let scale = 1.0 + raw_rhs.abs();
+            cands.push(FlowRowSide {
+                row: r,
+                dir,
+                sign,
+                raw_rhs,
+                len,
+                is_tight: slack <= 1e-2 * scale,
+                has_frac_vub_bin,
+                rel_slack: (slack / scale).max(0.0),
+            });
+        }
+    }
+    cands.sort_by(|a, b| {
+        let va = a.rel_slack <= 1e-5;
+        let vb = b.rel_slack <= 1e-5;
+        b.is_tight
+            .cmp(&a.is_tight)
+            .then_with(|| b.has_frac_vub_bin.cmp(&a.has_frac_vub_bin))
+            .then_with(|| vb.cmp(&va))
+            .then_with(|| a.len.cmp(&b.len))
+            .then_with(|| a.rel_slack.total_cmp(&b.rel_slack))
+            .then_with(|| a.row.cmp(&b.row))
+            .then_with(|| a.dir.cmp(&b.dir))
+    });
+    cands
+}
+
 /// Separates Padberg-Van Roy-Wolsey Generalized Lifted Flow-Cover inequalities on
 /// single fixed-charge flow rows and bounded (2..=4 row) linking-variable equality aggregations.
 pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     let mut cut_acc = DenseAcc::new(ctx.lp.num_cols);
-    let mut work = ctx.orig_num_rows as u64;
+    let cands = collect_flow_single_candidates(ctx);
+    let mut work = (ctx.orig_num_rows + ctx.lp.row_starts[ctx.orig_num_rows]) as u64;
+    let mut entries_used = 0usize;
 
-    for r in 0..ctx.orig_num_rows {
-        let start = ctx.lp.row_starts[r];
-        let end = ctx.lp.row_starts[r + 1];
-        if !(2..=MAX_SINGLE_ROW_LEN).contains(&(end - start)) {
-            continue;
+    for cand in cands {
+        if entries_used >= MAX_FLOW_SINGLE_ENTRIES {
+            break;
         }
-        work = work.saturating_add((end - start) as u64);
-        separate_row_both_dirs(
+        entries_used = entries_used.saturating_add(cand.len);
+        work = work.saturating_add(cand.len as u64);
+        let start = ctx.lp.row_starts[cand.row];
+        let end = ctx.lp.row_starts[cand.row + 1];
+        separate_row_dir(
             ctx,
-            &ctx.lp.row_cols[start..end]
+            ctx.lp.row_cols[start..end]
                 .iter()
                 .copied()
                 .zip(ctx.lp.row_vals[start..end].iter().copied()),
-            ctx.lp.row_lhs[r],
-            ctx.lp.row_rhs[r],
+            cand.sign,
+            cand.raw_rhs,
             &mut cut_acc,
             out,
         );
@@ -314,6 +394,27 @@ fn separate_aggregated_eq_flow_covers(
     out.extend(agg_cuts);
 }
 
+fn separate_row_dir<I>(
+    ctx: &CutContext<'_>,
+    terms: I,
+    row_sign: f64,
+    raw_rhs: f64,
+    cut_acc: &mut DenseAcc,
+    out: &mut Vec<Cut>,
+) where
+    I: Iterator<Item = (usize, f64)>,
+{
+    let Some(flow) = extract_flow_row_from_terms(ctx, terms, row_sign, raw_rhs) else {
+        return;
+    };
+    let Some(cover) = build_minimal_flow_cover(&flow) else {
+        return;
+    };
+    if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, cut_acc) {
+        out.push(cut);
+    }
+}
+
 fn separate_row_both_dirs<I>(
     ctx: &CutContext<'_>,
     terms: &I,
@@ -324,28 +425,11 @@ fn separate_row_both_dirs<I>(
 ) where
     I: Iterator<Item = (usize, f64)> + Clone,
 {
-    for dir in 0..2u8 {
-        let (row_sign, raw_rhs) = if dir == 0 {
-            if !row_rhs.is_finite() {
-                continue;
-            }
-            (1.0, row_rhs)
-        } else {
-            if !row_lhs.is_finite() {
-                continue;
-            }
-            (-1.0, -row_lhs)
-        };
-
-        let Some(flow) = extract_flow_row_from_terms(ctx, terms.clone(), row_sign, raw_rhs) else {
-            continue;
-        };
-        let Some(cover) = build_minimal_flow_cover(&flow) else {
-            continue;
-        };
-        if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, cut_acc) {
-            out.push(cut);
-        }
+    if row_rhs.is_finite() {
+        separate_row_dir(ctx, terms.clone(), 1.0, row_rhs, cut_acc, out);
+    }
+    if row_lhs.is_finite() {
+        separate_row_dir(ctx, terms.clone(), -1.0, -row_lhs, cut_acc, out);
     }
 }
 
@@ -560,4 +644,120 @@ fn emit_lifted_flow_cover(
 
     ctx.finalize_cut(cut_acc, rhs_x)
         .filter(|cut| cut.efficacy > 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuts::VubInfo;
+    use crate::index::ColIdx;
+    use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+
+    #[test]
+    fn long_flow_row_separates_valid_flow_cover_cut() {
+        let num_arcs = 260usize;
+        let num_cols = num_arcs * 2;
+        let mut vars = Vec::with_capacity(num_cols);
+        for k in 0..num_arcs {
+            vars.push(Variable {
+                name: format!("y{k}"),
+                obj: -1.0,
+                lb: 0.0,
+                ub: 10.0,
+                var_type: VarType::Continuous,
+            });
+            vars.push(Variable {
+                name: format!("z{k}"),
+                obj: 0.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            });
+        }
+        let rows = vec![ConstraintRow {
+            name: "flow_cap".into(),
+            cols: (0..num_arcs).map(|k| ColIdx((2 * k) as u32)).collect(),
+            vals: vec![1.0; num_arcs],
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 6.0,
+        }];
+        let prob = MipProblem::new(
+            "long_flow".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+
+        let mut primal = vec![0.0; num_cols];
+        primal[0] = 4.0;
+        primal[1] = 1.0;
+        primal[2] = 2.0;
+        primal[3] = 0.5;
+        let mut is_int = vec![false; num_cols];
+        let mut vubs = vec![None; num_cols];
+        for k in 0..num_arcs {
+            is_int[2 * k + 1] = true;
+            vubs[2 * k] = Some(VubInfo {
+                bin_col: 2 * k + 1,
+                coeff: 4.0,
+                const_ub: 0.0,
+            });
+        }
+        let row_is_int_slack = vec![false];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_int,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            orig_num_rows: 1,
+            max_cut_nnz: num_cols,
+        };
+
+        let mut cuts = Vec::new();
+        separate_flow_cover_cuts(&ctx, &mut cuts);
+        assert!(
+            !cuts.is_empty(),
+            "expected flow-cover cut from 260-column flow row"
+        );
+
+        let eval = |cut: &Cut, pt: &[f64]| -> f64 {
+            cut.cols
+                .iter()
+                .zip(cut.vals.iter())
+                .map(|(&c, &v)| v * pt[c])
+                .sum()
+        };
+        let mut feas1 = vec![0.0; num_cols];
+        feas1[0] = 4.0;
+        feas1[1] = 1.0;
+        feas1[2] = 2.0;
+        feas1[3] = 1.0;
+        let mut feas2 = vec![0.0; num_cols];
+        feas2[0] = 4.0;
+        feas2[1] = 1.0;
+        feas2[4] = 2.0;
+        feas2[5] = 1.0;
+        let feas3 = vec![0.0; num_cols];
+
+        for cut in &cuts {
+            assert!(
+                eval(cut, &primal) > cut.rhs + 1e-4,
+                "flow-cover cut not violated at LP primal"
+            );
+            for (idx, pt) in [&feas1, &feas2, &feas3].iter().enumerate() {
+                assert!(
+                    eval(cut, pt) <= cut.rhs + 1e-7,
+                    "flow-cover cut cuts off feasible point {idx}: lhs={} rhs={}",
+                    eval(cut, pt),
+                    cut.rhs
+                );
+            }
+        }
+    }
 }

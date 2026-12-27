@@ -11,7 +11,20 @@ const MAX_AGG_ROW_LEN: usize = 80;
 const MAX_COL_DEGREE_SCAN: usize = 250;
 const MIN_MULT_ABS: f64 = 1e-4;
 const MAX_MULT_ABS: f64 = 1e4;
-pub(super) const MAX_AGG_WORK_BUDGET: usize = 40_000;
+const MIN_AGG_WORK_BUDGET: usize = 40_000;
+const MAX_AGG_WORK_BUDGET: usize = 300_000;
+const MIN_AGG_SEED_WORK_CAP: usize = 400;
+const MAX_AGG_SEED_WORK_CAP: usize = 2_000;
+
+pub(super) fn agg_work_budget(orig_nnz: usize) -> usize {
+    orig_nnz
+        .saturating_mul(4)
+        .clamp(MIN_AGG_WORK_BUDGET, MAX_AGG_WORK_BUDGET)
+}
+
+pub(super) fn agg_seed_work_cap(total_budget: usize) -> usize {
+    (total_budget / 40).clamp(MIN_AGG_SEED_WORK_CAP, MAX_AGG_SEED_WORK_CAP)
+}
 
 /// Precomputed LP row activities, integrality flags, and per-column aggregation priorities.
 pub(super) struct AggPrecomp {
