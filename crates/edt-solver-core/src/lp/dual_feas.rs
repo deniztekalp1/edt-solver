@@ -16,7 +16,7 @@
 use std::collections::BTreeSet;
 
 use crate::lp::dual_simplex::{DualSimplexSolver, PhaseResult};
-use crate::lp::{VarStatus, VarStatusKind};
+use crate::lp::{VarStatus, VarStatusKind, default_nonbasic_status};
 
 /// What a newly reached state says about progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +134,30 @@ fn zobrist_key(var: usize, at_upper: bool) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// Status of a nonbasic variable whose bounds or reduced cost may have changed since `prev`.
+///
+/// `prev` is part of the basis, not a hint: where `|d| <= dual_tol` both bounds are dual feasible,
+/// so only the stored position says which vertex the basis stands for. The position is given up
+/// only if its bound no longer exists or `d` clearly requires the other one.
+#[must_use]
+pub(super) fn carried_nonbasic_status(
+    l: f64,
+    u: f64,
+    d: f64,
+    dual_tol: f64,
+    prev: VarStatus,
+) -> VarStatus {
+    let st = default_nonbasic_status(l, u, d);
+    let both_bounds =
+        matches!(st, VarStatus::AT_LOWER | VarStatus::AT_UPPER) && l.is_finite() && u.is_finite();
+    let has_position = matches!(prev, VarStatus::AT_LOWER | VarStatus::AT_UPPER);
+    if both_bounds && has_position && d.abs() <= dual_tol {
+        prev
+    } else {
+        st
+    }
 }
 
 impl DualSimplexSolver {
@@ -263,6 +287,38 @@ impl DualSimplexSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carried_status_gives_up_the_position_only_when_it_must() {
+        const INF: f64 = f64::INFINITY;
+        const TOL: f64 = 1e-7;
+        let (lo, up) = (VarStatus::AT_LOWER, VarStatus::AT_UPPER);
+        let (fixed, zero) = (VarStatus::FIXED, VarStatus::ZERO);
+        let cases = [
+            // Zero within tolerance, either rounding sign: keep the position.
+            ((0.0, 1.0), 0.0, up, up),
+            ((0.0, 1.0), 1e-12, up, up),
+            ((0.0, 1.0), -1e-12, lo, lo),
+            ((0.0, 1.0), TOL, up, up),
+            // Clearly wrong side: move.
+            ((0.0, 1.0), 1.0, up, lo),
+            ((0.0, 1.0), -1.0, lo, up),
+            // The bound it sat at is gone, or both are.
+            ((0.0, INF), 0.0, up, lo),
+            ((-INF, 1.0), 0.0, lo, up),
+            ((-INF, INF), 0.0, up, zero),
+            // Fixed now: one point only.
+            ((1.0, 1.0), 0.0, up, fixed),
+            // No stored position (was fixed or free): choose by the sign of the reduced cost.
+            ((0.0, 1.0), 0.0, fixed, lo),
+            ((0.0, 1.0), -1.0, fixed, up),
+            ((0.0, 1.0), 0.0, zero, lo),
+        ];
+        for ((l, u), d, prev, want) in cases {
+            let got = carried_nonbasic_status(l, u, d, TOL, prev);
+            assert_eq!(got, want, "[{l}, {u}] d={d} prev={prev:?}");
+        }
+    }
 
     #[test]
     fn guard_switches_to_bland_on_a_repeat_and_gives_up_on_the_next() {

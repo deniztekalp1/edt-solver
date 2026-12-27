@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
-use crate::lp::dual_feas::{Progress, ProgressGuard};
+use crate::lp::dual_feas::{Progress, ProgressGuard, carried_nonbasic_status};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::{
@@ -519,6 +519,8 @@ impl DualSimplexSolver {
             && self.factor.num_etas() < refactor_freq / 2
             && initial_basis.is_some_and(|b| b.matches_basic_set(&self.basic_vars, total));
 
+        // A cold start only guesses positions from cost signs; it has none worth keeping.
+        let mut has_positions = true;
         if can_reuse_factor && let Some(b) = initial_basis {
             self.solve_telemetry.warm_starts = 1;
             self.sync_basic_bounds();
@@ -529,30 +531,35 @@ impl DualSimplexSolver {
             );
             self.align_nonbasic_statuses();
         } else {
-            match initial_basis {
-                Some(b) if b.basic_vars.len() == m && b.var_status.len() == total => {
-                    self.solve_telemetry.warm_starts = 1;
-                    self.basic_vars.copy_from_slice(&b.basic_vars);
-                    self.var_status.copy_from_slice(&b.var_status);
-                    if let Some(ref w) = b.dse_weights
-                        && w.len() == m
-                    {
-                        self.dse_weights.copy_from_slice(w);
-                    } else {
-                        self.dse_weights.fill(1.0);
-                    }
-                }
-                _ => {
-                    let b = Basis::all_logical(n, m, &self.lb[..n], &self.ub[..n], &self.cost[..n]);
-                    self.basic_vars = b.basic_vars;
-                    self.var_status = b.var_status;
+            if let Some(b) =
+                initial_basis.filter(|b| b.basic_vars.len() == m && b.var_status.len() == total)
+            {
+                self.solve_telemetry.warm_starts = 1;
+                self.basic_vars.copy_from_slice(&b.basic_vars);
+                self.var_status.copy_from_slice(&b.var_status);
+                if let Some(ref w) = b.dse_weights
+                    && w.len() == m
+                {
+                    self.dse_weights.copy_from_slice(w);
+                } else {
                     self.dse_weights.fill(1.0);
-                    if m >= 32 && obj_override.is_none() {
-                        self.apply_triangular_crash_basis();
-                    }
+                }
+            } else {
+                has_positions = false;
+                let b = Basis::all_logical(n, m, &self.lb[..n], &self.ub[..n], &self.cost[..n]);
+                self.basic_vars = b.basic_vars;
+                self.var_status = b.var_status;
+                self.dse_weights.fill(1.0);
+                if m >= 32 && obj_override.is_none() {
+                    self.apply_triangular_crash_basis();
                 }
             }
             self.refactorize_and_recompute(true, RefactorCause::BasisChange);
+            if !has_positions {
+                for st in self.var_status.iter_mut().filter(|st| !st.is_basic()) {
+                    *st = VarStatus::ZERO;
+                }
+            }
             self.align_nonbasic_statuses();
             if self.budget.is_time_exceeded() || self.is_cancelled() {
                 self.factor_valid = false;
@@ -563,7 +570,7 @@ impl DualSimplexSolver {
         // Check if Dual Phase I is required.
         let dual_tol_scaled = self.dual_tol();
         if self.max_dual_infeas() > dual_tol_scaled {
-            let phase1_status = self.run_dual_phase_i();
+            let phase1_status = self.run_dual_phase_i(has_positions);
             match phase1_status {
                 PhaseResult::Optimal => {}
                 PhaseResult::IterationLimit => {
@@ -612,9 +619,13 @@ impl DualSimplexSolver {
 
     /// Exact Dual Phase I using auxiliary box bounds `[-1, 1]` so the Phase I LP is
     /// always feasible and bounded, with optimal objective 0 iff a dual-feasible basis exists.
-    pub(super) fn run_dual_phase_i(&mut self) -> PhaseResult {
+    ///
+    /// The auxiliary bounds fix every boxed variable, which erases the bound it sat at;
+    /// `keep_positions` puts it back afterwards.
+    pub(super) fn run_dual_phase_i(&mut self, keep_positions: bool) -> PhaseResult {
         let orig_lb = self.lb.clone();
         let orig_ub = self.ub.clone();
+        let orig_status = keep_positions.then(|| self.var_status.clone());
 
         for v in 0..self.model.num_total() {
             let l_fin = orig_lb[v].is_finite();
@@ -652,6 +663,13 @@ impl DualSimplexSolver {
 
         // Recompute exact duals and check dual feasibility on original bounds.
         self.refactorize_and_recompute(false, RefactorCause::Certificate);
+        if let Some(orig_status) = orig_status {
+            for (st, orig) in self.var_status.iter_mut().zip(orig_status) {
+                if *st == VarStatus::FIXED && !orig.is_basic() {
+                    *st = orig;
+                }
+            }
+        }
         self.align_nonbasic_statuses();
         let max_d_inf = self.max_dual_infeas();
         if max_d_inf <= self.dual_tol() * 100.0 {
@@ -674,15 +692,7 @@ impl DualSimplexSolver {
         // With c = 0, every basis is dual feasible with d = 0.
         self.dual_y.fill(0.0);
         self.reduced_costs.fill(0.0);
-        for v in 0..self.model.num_total() {
-            if self.var_status[v].is_basic() {
-                self.nb_active[v] = 0;
-            } else {
-                let st = default_nonbasic_status(self.lb[v], self.ub[v], 0.0);
-                self.var_status[v] = st;
-                self.nb_active[v] = u8::from(st.is_nb_active());
-            }
-        }
+        self.align_nonbasic_statuses();
         self.recompute_primal();
 
         let res = self.run_dual_phase_ii(false, None, None, false);
@@ -822,7 +832,7 @@ impl DualSimplexSolver {
                             return PhaseResult::NumericalError;
                         }
                         cleanup_attempts += 1;
-                        let p1 = self.run_dual_phase_i();
+                        let p1 = self.run_dual_phase_i(true);
                         if p1 != PhaseResult::Optimal {
                             return p1;
                         }
@@ -1680,13 +1690,22 @@ impl DualSimplexSolver {
         self.rebuild_infeas_rows();
     }
 
+    /// Makes nonbasic statuses consistent with the current bounds and reduced costs, moving a
+    /// variable off its stored position only where [`carried_nonbasic_status`] requires it.
     pub(super) fn align_nonbasic_statuses(&mut self) {
+        let dual_tol = self.dual_tol();
         for v in 0..self.model.num_total() {
             if self.var_status[v].is_basic() {
                 self.nb_active[v] = 0;
                 continue;
             }
-            let st = default_nonbasic_status(self.lb[v], self.ub[v], self.reduced_costs[v]);
+            let st = carried_nonbasic_status(
+                self.lb[v],
+                self.ub[v],
+                self.reduced_costs[v],
+                dual_tol,
+                self.var_status[v],
+            );
             self.var_status[v] = st;
             self.nb_active[v] = u8::from(st.is_nb_active());
         }
@@ -3357,7 +3376,7 @@ mod tests {
         );
 
         solver.reduced_costs.fill(0.0);
-        assert_eq!(solver.run_dual_phase_i(), PhaseResult::NumericalError);
+        assert_eq!(solver.run_dual_phase_i(true), PhaseResult::NumericalError);
     }
 
     #[test]
