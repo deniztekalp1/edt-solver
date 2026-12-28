@@ -14,12 +14,14 @@ use crate::toggles::Component;
 pub(in crate::search) struct RawSubMipResult {
     pub(in crate::search) solution: Option<Vec<f64>>,
     pub(in crate::search) outcome: HeurOutcome,
+    pub(in crate::search) termination: Option<SolveStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::search) struct SubMipOutcome {
     pub(in crate::search) solution: Option<(f64, Vec<f64>)>,
     pub(in crate::search) outcome: HeurOutcome,
+    pub(in crate::search) termination: Option<SolveStatus>,
     pub(in crate::search) fixing_rate_pct: Option<f64>,
     pub(in crate::search) compact_vars: usize,
     pub(in crate::search) compact_nnz: usize,
@@ -33,6 +35,7 @@ impl SubMipOutcome {
     ) -> Self {
         Self {
             solution: None,
+            termination: None,
             outcome,
             fixing_rate_pct,
             compact_vars: 0,
@@ -44,6 +47,7 @@ impl SubMipOutcome {
     pub(in crate::search) const fn plain_feasible(sol: (f64, Vec<f64>)) -> Self {
         Self {
             solution: Some(sol),
+            termination: None,
             outcome: HeurOutcome::FeasibleNoImprove,
             fixing_rate_pct: None,
             compact_vars: 0,
@@ -55,6 +59,7 @@ impl SubMipOutcome {
     pub(in crate::search) const fn from_compact(
         solution: Option<(f64, Vec<f64>)>,
         raw_outcome: HeurOutcome,
+        termination: Option<SolveStatus>,
         fixing_rate_pct: Option<f64>,
         compact_vars: usize,
         compact_nnz: usize,
@@ -71,6 +76,7 @@ impl SubMipOutcome {
         Self {
             solution,
             outcome,
+            termination,
             fixing_rate_pct,
             compact_vars,
             compact_nnz,
@@ -149,6 +155,7 @@ fn run_submip_bnb(
     let outcome = outcome_from_solve_status(sub_out.status, sub_out.solution.is_some());
     RawSubMipResult {
         solution: sub_out.solution,
+        termination: Some(sub_out.status),
         outcome,
     }
 }
@@ -169,6 +176,7 @@ pub(in crate::search) fn solve_submip_raw(
     if eff_lp_cap == Some(0) {
         return RawSubMipResult {
             solution: None,
+            termination: None,
             outcome: HeurOutcome::LpIterLimit,
         };
     }
@@ -185,6 +193,7 @@ pub(in crate::search) fn solve_submip_raw(
         if sub_mip.num_vars() > caps.max_vars || sub_mip.num_rows() > caps.max_rows {
             return RawSubMipResult {
                 solution: None,
+                termination: None,
                 outcome: HeurOutcome::CompactCapExceeded,
             };
         }
@@ -210,6 +219,7 @@ pub(in crate::search) fn solve_submip_raw(
         match sub_pre.status {
             PresolveStatus::Infeasible => RawSubMipResult {
                 solution: None,
+                termination: Some(SolveStatus::Infeasible),
                 outcome: HeurOutcome::Infeasible,
             },
             PresolveStatus::Solved => {
@@ -220,6 +230,7 @@ pub(in crate::search) fn solve_submip_raw(
                 };
                 RawSubMipResult {
                     solution: sub_pre.fixed_solution,
+                    termination: Some(SolveStatus::Optimal),
                     outcome,
                 }
             }
@@ -229,6 +240,7 @@ pub(in crate::search) fn solve_submip_raw(
                 {
                     return RawSubMipResult {
                         solution: None,
+                        termination: None,
                         outcome: HeurOutcome::CompactCapExceeded,
                     };
                 }
@@ -260,6 +272,7 @@ pub(in crate::search) fn solve_compact_submip(
     SubMipOutcome::from_compact(
         sol,
         raw.outcome,
+        raw.termination,
         fix_pct,
         compact.mip.num_vars(),
         compact.mip.num_nnz(),
@@ -529,6 +542,7 @@ mod tests {
                 SubMipOutcome::from_compact(
                     Some((-7.0, sol_vec.clone())),
                     HeurOutcome::SubMipOptimalNoImprove,
+                    Some(SolveStatus::Optimal),
                     Some(50.0),
                     4,
                     4,
@@ -546,6 +560,7 @@ mod tests {
                 SubMipOutcome::from_compact(
                     Some((-7.0, sol_vec.clone())),
                     HeurOutcome::SubMipOptimalNoImprove,
+                    Some(SolveStatus::Optimal),
                     Some(50.0),
                     4,
                     4,
@@ -554,6 +569,10 @@ mod tests {
             |_| Some(-7.0),
         );
         assert!(imp_true);
+        assert_eq!(
+            metrics.telemetry.heur_calls[1].termination,
+            Some(SolveStatus::Optimal)
+        );
 
         let hs = metrics
             .telemetry

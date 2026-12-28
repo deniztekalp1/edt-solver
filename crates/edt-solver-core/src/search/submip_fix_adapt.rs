@@ -71,7 +71,10 @@ impl FixRateAdapter {
                 let base = actual.or(self.target_fix_pct).unwrap_or(95.0);
                 self.target_fix_pct = Some((base - 15.0).clamp(MIN_FIX_PCT, 80.0));
             }
-            HeurOutcome::FeasibleNoImprove | HeurOutcome::TimeLimit | HeurOutcome::NoSolution => {}
+            HeurOutcome::AlreadyExhausted
+            | HeurOutcome::FeasibleNoImprove
+            | HeurOutcome::TimeLimit
+            | HeurOutcome::NoSolution => {}
         }
     }
 

@@ -277,6 +277,7 @@ impl<'a> InterRoundHeurView<'a> {
             HeurOutcome::NoSolution
         };
         let rec = HeurCallRecord {
+            termination: None,
             phase: HeurPhase::RootInterRound,
             component: run.comp.as_str().to_string(),
             work_before,

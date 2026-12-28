@@ -236,6 +236,7 @@ fn build_rins_two_round_compact(
     cfg: RinsTwoRoundConfig,
     large_parent: bool,
     diag: &mut RinsRoundDiag,
+    history: &mut NeighborhoodHistory,
 ) -> Result<(crate::search::submip::CompactSubMip, usize, usize), HeurOutcome> {
     let cands = collect_int_cands(req, red_inc, cfg.disagreement_tol);
     let total_ints = cands.len();
@@ -247,6 +248,10 @@ fn build_rins_two_round_compact(
 
     let (sub_lb, sub_ub, fixed_ints) =
         select_bounds_with_guard(&cands, cfg, req.seed, req.cur_lb, req.cur_ub);
+    if history.contains(&sub_lb, &sub_ub) {
+        diag.skip_reason = Some("already_exhausted".to_string());
+        return Err(HeurOutcome::AlreadyExhausted);
+    }
     let free_ints = total_ints.saturating_sub(fixed_ints);
     diag.fixed_ints = fixed_ints;
     diag.free_ints = free_ints;
@@ -290,17 +295,19 @@ fn build_rins_two_round_compact(
         diag.skip_reason = Some("compact_nnz_cap".to_string());
         return Err(HeurOutcome::CompactCapExceeded);
     }
+    history.bounds = Some((sub_lb, sub_ub));
     Ok((compact, max_vars, max_rows))
 }
 
-pub(super) fn try_rins_two_round_step(
+fn try_rins_two_round_step(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
     cfg: RinsTwoRoundConfig,
-    diag: &mut RinsRoundDiag,
+    progress: (&mut RinsRoundDiag, &mut NeighborhoodHistory),
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
+    let (diag, history) = progress;
     if req.budget.is_time_exceeded()
         || req.budget.remaining_secs() <= 0.02
         || req.budget.lp_iters_exceeded(*lp_iters)
@@ -337,7 +344,7 @@ pub(super) fn try_rins_two_round_step(
     };
 
     let (compact, max_vars, max_rows) =
-        match build_rins_two_round_compact(req, &red_inc, cfg, large_parent, diag) {
+        match build_rins_two_round_compact(req, &red_inc, cfg, large_parent, diag, history) {
             Ok(built) => built,
             Err(outcome) => {
                 return SubMipOutcome::skipped(
@@ -367,6 +374,7 @@ pub(super) fn try_rins_two_round_step(
     };
 
     let raw = solve_submip_raw(&sub_req, &compact.mip, caps, lp_iters, lp_tel);
+    history.exhausted = raw.termination == Some(crate::stats::SolveStatus::Optimal);
     let sol = raw.solution.and_then(|sub_sol| {
         let expanded = compact.expand(&sub_sol);
         let orig_sol = req.map.try_unmap_solution(&expanded).ok()?;
@@ -375,6 +383,7 @@ pub(super) fn try_rins_two_round_step(
     SubMipOutcome::from_compact(
         sol,
         raw.outcome,
+        raw.termination,
         fix_pct,
         diag.compact_vars,
         diag.compact_nnz,
@@ -405,6 +414,7 @@ fn exec_rins_two_round_iter(
     lp_primal: &[f64],
     meta: (u8, &str, f64, f64),
     cfg: RinsTwoRoundConfig,
+    history: &mut NeighborhoodHistory,
 ) -> (bool, RinsRoundDiag) {
     let (round, lp_source, parent_dual, scale) = meta;
     let inc_sol = st.inc.clone_orig_sol().unwrap_or_default();
@@ -456,7 +466,14 @@ fn exec_rins_two_round_iter(
                     seed: round_seed,
                     toggles: &env.config.toggles,
                 };
-                try_rins_two_round_step(&req, &inc_sol, cfg, &mut diag, iters, &mut sub_lp)
+                try_rins_two_round_step(
+                    &req,
+                    &inc_sol,
+                    cfg,
+                    (&mut diag, history),
+                    iters,
+                    &mut sub_lp,
+                )
             },
             |sol| {
                 st.inc
@@ -506,6 +523,7 @@ pub(super) fn run_root_rins_two_round(
     let scale = (time_limit_s / 10.0).clamp(1.0, 4.0);
     let parent_dual = iter.lp.to_orig_obj(st.root_min_dual);
 
+    let mut history = NeighborhoodHistory::default();
     for round in 0..2u8 {
         let Some(best_min) = st.inc.min_obj() else {
             break;
@@ -525,11 +543,54 @@ pub(super) fn run_root_rins_two_round(
             lp_primal,
             (round, lp_source, parent_dual, scale),
             cfg,
+            &mut history,
         );
         let keep_going = round == 0 && should_continue_round2(cfg, improved, &diag);
         st.metrics.telemetry.rins_two_round.push(diag);
         if !keep_going {
             break;
         }
+    }
+}
+
+// Scoped to one invocation with immutable reduced model, objective, LP and map.
+// Only skips heuristic work. Never infer a bound or prune the parent from this.
+#[derive(Default)]
+struct NeighborhoodHistory {
+    bounds: Option<(Vec<f64>, Vec<f64>)>,
+    exhausted: bool,
+}
+
+impl NeighborhoodHistory {
+    fn contains(&self, lower: &[f64], upper: &[f64]) -> bool {
+        self.exhausted
+            && self.bounds.as_ref().is_some_and(|(lo, hi)| {
+                lo.len() == lower.len()
+                    && hi.len() == upper.len()
+                    && lower.len() == upper.len()
+                    && lo.iter().zip(lower).all(|(old, new)| new >= old)
+                    && hi.iter().zip(upper).all(|(old, new)| new <= old)
+            })
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    #[test]
+    fn containment_requires_same_domain_and_proven_completion() {
+        let mut h = NeighborhoodHistory {
+            bounds: Some((vec![0., 1.], vec![1., 1.])),
+            exhausted: false,
+        };
+        assert!(!h.contains(&[0., 1.], &[0., 1.]));
+        h.exhausted = true;
+        assert!(h.contains(&[0., 1.], &[0., 1.]));
+        assert!(h.contains(&[0., 1.], &[1., 1.]));
+        assert!(!h.contains(&[1., 0.], &[1., 1.]));
+        assert!(!h.contains(&[0., 1.], &[2., 1.]));
+        assert!(!h.contains(&[0.], &[1.]));
+        assert!(!h.contains(&[f64::NAN, 1.], &[1., 1.]));
+        assert!(!NeighborhoodHistory::default().contains(&[0., 1.], &[0., 1.]));
     }
 }

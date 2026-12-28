@@ -297,6 +297,7 @@ impl SearchMetrics {
             sub.outcome
         };
         let rec = HeurCallRecord {
+            termination: sub.termination,
             phase: ctx.phase,
             component: comp.as_str().to_string(),
             work_before,
