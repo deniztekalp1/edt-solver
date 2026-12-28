@@ -15,6 +15,7 @@ pub(crate) mod lu_arena;
 pub mod model;
 mod pricing;
 pub mod probe;
+mod ratio_test;
 pub(crate) mod safe_dual;
 mod safe_dual_csr;
 

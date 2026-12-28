@@ -17,6 +17,7 @@ use crate::budget::{Budget, Timer};
 use crate::lp::dual_feas::{Progress, ProgressGuard, carried_nonbasic_status};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
+use crate::lp::ratio_test::{RatioCandidate, status_move_dir};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
     VarStatusKind, clamp_row_dual, compute_safe_dual_bound,
@@ -26,7 +27,7 @@ use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
 
-const PIVOT_TOL: f64 = 1e-9;
+pub(super) const PIVOT_TOL: f64 = 1e-9;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
 pub(super) const MAX_REFACTOR_FREQ: usize = 240;
 
@@ -55,8 +56,8 @@ pub struct DualSimplexSolver {
     pub(super) basic_lb: Vec<f64>,
     pub(super) basic_ub: Vec<f64>,
     pub(super) var_status: Vec<VarStatus>,
-    /// Compact 1-byte nonbasic-active flag (`1` iff `AtLower | AtUpper | Zero`, `0` iff `Basic | Fixed`).
-    pub(super) nb_active: Vec<u8>,
+    /// Compact 1-byte signed movement code (`0` basic/fixed, `1` `AtLower`, `-1` `AtUpper`, `2` `Zero`).
+    pub(super) move_dir: Vec<i8>,
     pub(super) x_basic: Vec<f64>,
     pub(super) dual_y: Vec<f64>,
     pub(super) reduced_costs: Vec<f64>,
@@ -80,8 +81,8 @@ pub struct DualSimplexSolver {
     pub(super) row_alpha_idx: Vec<usize>,
     pub(super) row_alpha_mark: Vec<u32>,
     pub(super) row_alpha_stamp: u32,
-    candidates: Vec<RatioCandidate>,
-    tentative_flips: Vec<(usize, f64)>,
+    pub(super) candidates: Vec<RatioCandidate>,
+    pub(super) cand_heap: Vec<RatioCandidate>,
     pub(super) flips_buf: Vec<usize>,
 
     // Sparse dirty-maintained list of primal-infeasible basic rows for O(|infeas|) dual pricing.
@@ -106,14 +107,6 @@ pub(super) enum RefactorCause {
     UpdateLimit = 1,
     Numerical = 2,
     Certificate = 3,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct RatioCandidate {
-    var: usize,
-    abs_alpha: f64,
-    ratio: f64,
-    harris_ratio: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,11 +286,7 @@ impl DualSimplexSolver {
         let basic_lb: Vec<f64> = b.basic_vars.iter().map(|&v| lb[v]).collect();
         let basic_ub: Vec<f64> = b.basic_vars.iter().map(|&v| ub[v]).collect();
 
-        let nb_active: Vec<u8> = b
-            .var_status
-            .iter()
-            .map(|st| u8::from(st.is_nb_active()))
-            .collect();
+        let move_dir: Vec<i8> = b.var_status.iter().map(|&st| status_move_dir(st)).collect();
 
         Self {
             model,
@@ -312,7 +301,7 @@ impl DualSimplexSolver {
             basic_lb,
             basic_ub,
             var_status: b.var_status,
-            nb_active,
+            move_dir,
             x_basic: vec![0.0; m],
             dual_y: vec![0.0; m],
             reduced_costs: vec![0.0; total],
@@ -335,7 +324,7 @@ impl DualSimplexSolver {
             row_alpha_mark: vec![0; total],
             row_alpha_stamp: 1,
             candidates: Vec::new(),
-            tentative_flips: Vec::new(),
+            cand_heap: Vec::new(),
             flips_buf: Vec::new(),
             infeas_rows: Vec::new(),
             in_infeas: vec![false; m],
@@ -1042,8 +1031,7 @@ impl DualSimplexSolver {
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
             let q_status = self.var_status[q];
-            self.var_status[q] = VarStatus::basic(p);
-            self.nb_active[q] = 0;
+            self.set_var_status(q, VarStatus::basic(p));
             let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
                 VarStatus::FIXED
             } else if leaving_sign < 0.0 {
@@ -1051,9 +1039,8 @@ impl DualSimplexSolver {
             } else {
                 VarStatus::AT_UPPER
             };
-            self.var_status[v_p] = vp_status;
+            self.set_var_status(v_p, vp_status);
             guard.on_pivot((q, q_status), (v_p, vp_status));
-            self.nb_active[v_p] = u8::from(vp_status.is_nb_active());
             self.track_infeas_row(p);
 
             // Under cost perturbation, if the leaving variable exited with near-zero reduced cost,
@@ -1135,270 +1122,23 @@ impl DualSimplexSolver {
         }
     }
 
+    #[inline]
+    pub(super) fn set_var_status(&mut self, v: usize, st: VarStatus) {
+        self.var_status[v] = st;
+        self.move_dir[v] = status_move_dir(st);
+    }
+
+    pub(super) fn sync_move_dir(&mut self) {
+        for (dst, &st) in self.move_dir.iter_mut().zip(self.var_status.iter()) {
+            *dst = status_move_dir(st);
+        }
+    }
+
     pub(super) fn sync_basic_bounds(&mut self) {
         for (p, &v) in self.basic_vars.iter().enumerate() {
             self.basic_lb[p] = self.lb[v];
             self.basic_ub[p] = self.ub[v];
         }
-    }
-
-    /// Harris two-pass dual ratio test with `$O(k)$` non-flipping fast path and BFRT fallback.
-    ///
-    /// Returns `Some((entering_var, alpha_pq, has_flips))` with any flips stored in `self.flips_buf`.
-    #[allow(clippy::too_many_lines)]
-    fn dual_ratio_test(
-        &mut self,
-        leaving_sign: f64,
-        violation: f64,
-        perturbed: bool,
-        bland: bool,
-    ) -> Option<(usize, f64, bool)> {
-        let d_tol = if perturbed {
-            self.dual_tol() * 0.005
-        } else {
-            self.dual_tol()
-        };
-        self.candidates.clear();
-        self.flips_buf.clear();
-
-        let mut best_free: Option<(usize, f64)> = None;
-        let mut theta_max = f64::INFINITY;
-        let mut min_ratio_idx = 0usize;
-
-        // Collect all dual-eligible nonbasic candidates while tracking free vars, Harris Pass-1
-        // bound `theta_max`, and the minimum-ratio candidate in one pass.
-        for &j in &self.row_alpha_idx {
-            let alpha_pj = self.row_alpha_vals[j];
-            let alpha_eff = leaving_sign * alpha_pj;
-            if alpha_eff.abs() <= PIVOT_TOL {
-                continue;
-            }
-            let status = self.var_status[j];
-            let dj = self.reduced_costs[j];
-            let cand = match status {
-                VarStatus::AT_LOWER if alpha_eff > PIVOT_TOL => {
-                    let ratio = dj.max(0.0) / alpha_eff;
-                    let harris_ratio = (dj.max(0.0) + d_tol) / alpha_eff;
-                    RatioCandidate {
-                        var: j,
-                        abs_alpha: alpha_eff,
-                        ratio,
-                        harris_ratio,
-                    }
-                }
-                VarStatus::AT_UPPER if alpha_eff < -PIVOT_TOL => {
-                    let abs_a = -alpha_eff;
-                    let ratio = (-dj).max(0.0) / abs_a;
-                    let harris_ratio = ((-dj).max(0.0) + d_tol) / abs_a;
-                    RatioCandidate {
-                        var: j,
-                        abs_alpha: abs_a,
-                        ratio,
-                        harris_ratio,
-                    }
-                }
-                VarStatus::ZERO => {
-                    let abs_a = alpha_eff.abs();
-                    if best_free.is_none_or(|(bj, ba)| {
-                        abs_a > ba || (abs_a.total_cmp(&ba).is_eq() && j < bj)
-                    }) {
-                        best_free = Some((j, abs_a));
-                    }
-                    RatioCandidate {
-                        var: j,
-                        abs_alpha: abs_a,
-                        ratio: 0.0,
-                        harris_ratio: 0.0,
-                    }
-                }
-                _ => continue,
-            };
-
-            if cand.harris_ratio < theta_max {
-                theta_max = cand.harris_ratio;
-            }
-            let idx = self.candidates.len();
-            if idx == 0 {
-                min_ratio_idx = 0;
-            } else {
-                let cur_min = self.candidates[min_ratio_idx];
-                let is_smaller = cand
-                    .ratio
-                    .total_cmp(&cur_min.ratio)
-                    .then_with(|| cur_min.abs_alpha.total_cmp(&cand.abs_alpha))
-                    .then_with(|| cand.var.cmp(&cur_min.var))
-                    .is_lt();
-                if is_smaller {
-                    min_ratio_idx = idx;
-                }
-            }
-            self.candidates.push(cand);
-        }
-
-        if self.candidates.is_empty() {
-            return None;
-        }
-
-        // If any free variable is eligible, immediately pick the one with largest |alpha|.
-        if let Some((q, _)) = best_free {
-            return Some((q, self.row_alpha_vals[q], false));
-        }
-
-        // Bland's rule: exact minimum ratio, ties to the smallest index, no bound flips.
-        if bland {
-            let by_ratio = |a: &&RatioCandidate, b: &&RatioCandidate| {
-                a.ratio.total_cmp(&b.ratio).then(a.var.cmp(&b.var))
-            };
-            let q = self.candidates.iter().min_by(by_ratio)?.var;
-            return Some((q, self.row_alpha_vals[q], false));
-        }
-
-        // O(k) fast path: check whether the minimum-ratio candidate would flip under BFRT.
-        let first_cand = self.candidates[min_ratio_idx];
-        let fj = first_cand.var;
-        let fl = self.lb[fj];
-        let fu = self.ub[fj];
-        let can_flip_first = self.candidates.len() > 1
-            && fl.is_finite()
-            && fu.is_finite()
-            && violation > first_cand.abs_alpha * (fu - fl) + self.config.primal_tol;
-
-        if !can_flip_first {
-            // Zero-sort Harris Pass 2 over all candidates with exact ratio <= theta_max.
-            let mut best_cand = first_cand;
-            for &cand in &self.candidates {
-                if cand.ratio <= theta_max + 1e-15 {
-                    let better = if cand.abs_alpha > best_cand.abs_alpha * (1.0 + 1e-12) {
-                        true
-                    } else if (cand.abs_alpha - best_cand.abs_alpha).abs()
-                        <= 1e-12 * best_cand.abs_alpha
-                    {
-                        cand.ratio < best_cand.ratio
-                            || (cand.ratio.total_cmp(&best_cand.ratio).is_eq()
-                                && cand.var < best_cand.var)
-                    } else {
-                        false
-                    };
-                    if better {
-                        best_cand = cand;
-                    }
-                }
-            }
-            let q = best_cand.var;
-            return Some((q, self.row_alpha_vals[q], false));
-        }
-
-        // BFRT path: partition the smallest-ratio prefix in O(k) before falling back to full sort.
-        // Avoids O(k log k) full sorting on wide set-partitioning rows (e.g., 87k candidates).
-        let cand_cmp = |a: &RatioCandidate, b: &RatioCandidate| {
-            a.ratio
-                .total_cmp(&b.ratio)
-                .then_with(|| b.abs_alpha.total_cmp(&a.abs_alpha))
-                .then_with(|| a.var.cmp(&b.var))
-        };
-
-        let mut rem_viol = violation;
-        let mut stop_idx = 0usize;
-        self.tentative_flips.clear();
-
-        let partial_k = 64usize;
-        let mut fully_sorted = false;
-        if self.candidates.len() > partial_k * 2 {
-            self.candidates
-                .select_nth_unstable_by(partial_k - 1, cand_cmp);
-            self.candidates[..partial_k].sort_by(cand_cmp);
-
-            while stop_idx < partial_k {
-                let cand = self.candidates[stop_idx];
-                let j = cand.var;
-                let l = self.lb[j];
-                let u = self.ub[j];
-                if l.is_finite() && u.is_finite() {
-                    let span = u - l;
-                    let step_reduction = cand.abs_alpha * span;
-                    if rem_viol > step_reduction + self.config.primal_tol
-                        && stop_idx + 1 < self.candidates.len()
-                    {
-                        self.tentative_flips.push((j, cand.ratio));
-                        rem_viol -= step_reduction;
-                        stop_idx += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if stop_idx == partial_k {
-                // Rare case: more than 64 flips needed; sort the remainder.
-                self.candidates[partial_k..].sort_by(cand_cmp);
-                fully_sorted = true;
-            }
-        } else {
-            self.candidates.sort_by(cand_cmp);
-            fully_sorted = true;
-        }
-
-        if fully_sorted {
-            while stop_idx < self.candidates.len() {
-                let cand = self.candidates[stop_idx];
-                let j = cand.var;
-                let l = self.lb[j];
-                let u = self.ub[j];
-                if l.is_finite() && u.is_finite() {
-                    let span = u - l;
-                    let step_reduction = cand.abs_alpha * span;
-                    if rem_viol > step_reduction + self.config.primal_tol
-                        && stop_idx + 1 < self.candidates.len()
-                    {
-                        self.tentative_flips.push((j, cand.ratio));
-                        rem_viol -= step_reduction;
-                        stop_idx += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-        }
-
-        // Harris Pass 1 on remaining unflipped candidates [stop_idx..]:
-        let mut bfrt_theta = f64::INFINITY;
-        for cand in &self.candidates[stop_idx..] {
-            if cand.harris_ratio < bfrt_theta {
-                bfrt_theta = cand.harris_ratio;
-            }
-        }
-
-        // Harris Pass 2: pick numerically largest |alpha| among candidates with exact ratio <= bfrt_theta.
-        let mut best_cand = self.candidates[stop_idx];
-        for cand in &self.candidates[stop_idx..] {
-            if cand.ratio <= bfrt_theta + 1e-15 {
-                let better = if cand.abs_alpha > best_cand.abs_alpha * (1.0 + 1e-12) {
-                    true
-                } else if (cand.abs_alpha - best_cand.abs_alpha).abs()
-                    <= 1e-12 * best_cand.abs_alpha
-                {
-                    cand.ratio < best_cand.ratio
-                        || (cand.ratio.total_cmp(&best_cand.ratio).is_eq()
-                            && cand.var < best_cand.var)
-                } else {
-                    false
-                };
-                if better {
-                    best_cand = *cand;
-                }
-            } else if fully_sorted {
-                break;
-            }
-        }
-
-        // Commit only flips whose exact ratio <= best_cand.ratio (preserves dual feasibility).
-        for &(j, r) in &self.tentative_flips {
-            if r <= best_cand.ratio + 1e-15 {
-                self.flips_buf.push(j);
-            }
-        }
-
-        let q = best_cand.var;
-        Some((q, self.row_alpha_vals[q], !self.flips_buf.is_empty()))
     }
 
     fn apply_bound_flips(&mut self) {
@@ -1415,10 +1155,12 @@ impl DualSimplexSolver {
             let delta = match self.var_status[j] {
                 VarStatus::AT_LOWER => {
                     self.var_status[j] = VarStatus::AT_UPPER;
+                    self.move_dir[j] = status_move_dir(VarStatus::AT_UPPER);
                     self.ub[j] - self.lb[j]
                 }
                 VarStatus::AT_UPPER => {
                     self.var_status[j] = VarStatus::AT_LOWER;
+                    self.move_dir[j] = status_move_dir(VarStatus::AT_LOWER);
                     self.lb[j] - self.ub[j]
                 }
                 _ => continue,
@@ -1583,20 +1325,17 @@ impl DualSimplexSolver {
                 let old_v = self.basic_vars[s_pos];
                 let old_st =
                     default_nonbasic_status(self.lb[old_v], self.ub[old_v], self.cost[old_v]);
-                self.var_status[old_v] = old_st;
-                self.nb_active[old_v] = u8::from(old_st.is_nb_active());
+                self.set_var_status(old_v, old_st);
 
                 let logical = n + s_row;
                 // If that logical was somehow already basic elsewhere, swap cleanly.
                 let prev_logical_st = self.var_status[logical];
                 if let Some(other_pos) = prev_logical_st.basic_pos() {
                     self.basic_vars[other_pos] = old_v;
-                    self.var_status[old_v] = prev_logical_st;
-                    self.nb_active[old_v] = 0;
+                    self.set_var_status(old_v, prev_logical_st);
                 }
                 self.basic_vars[s_pos] = logical;
-                self.var_status[logical] = VarStatus::basic(s_pos);
-                self.nb_active[logical] = 0;
+                self.set_var_status(logical, VarStatus::basic(s_pos));
                 if reset_dse_if_singular {
                     self.dse_weights[s_pos] = 1.0;
                 }
@@ -1683,7 +1422,7 @@ impl DualSimplexSolver {
         let dual_tol = self.dual_tol();
         for v in 0..self.model.num_total() {
             if self.var_status[v].is_basic() {
-                self.nb_active[v] = 0;
+                self.move_dir[v] = 0;
                 continue;
             }
             let st = carried_nonbasic_status(
@@ -1693,8 +1432,7 @@ impl DualSimplexSolver {
                 dual_tol,
                 self.var_status[v],
             );
-            self.var_status[v] = st;
-            self.nb_active[v] = u8::from(st.is_nb_active());
+            self.set_var_status(v, st);
         }
     }
 
@@ -1832,11 +1570,14 @@ impl DualSimplexSolver {
                 for (&i, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
                     self.x_basic[i] -= a_i * delta_q;
                 }
-                self.var_status[q] = if enter_dir > 0.0 {
-                    VarStatus::AT_UPPER
-                } else {
-                    VarStatus::AT_LOWER
-                };
+                self.set_var_status(
+                    q,
+                    if enter_dir > 0.0 {
+                        VarStatus::AT_UPPER
+                    } else {
+                        VarStatus::AT_LOWER
+                    },
+                );
                 self.iters += 1;
                 primal_iters += 1;
                 primal_stall = 0;
@@ -1892,8 +1633,7 @@ impl DualSimplexSolver {
             self.basic_vars[p] = q;
             self.basic_lb[p] = self.lb[q];
             self.basic_ub[p] = self.ub[q];
-            self.var_status[q] = VarStatus::basic(p);
-            self.nb_active[q] = 0;
+            self.set_var_status(q, VarStatus::basic(p));
             let vp_status = if (self.ub[v_p] - self.lb[v_p]).abs() <= 1e-12 {
                 VarStatus::FIXED
             } else if leaving_sign < 0.0 {
@@ -1901,8 +1641,7 @@ impl DualSimplexSolver {
             } else {
                 VarStatus::AT_UPPER
             };
-            self.var_status[v_p] = vp_status;
-            self.nb_active[v_p] = u8::from(vp_status.is_nb_active());
+            self.set_var_status(v_p, vp_status);
 
             self.iters += 1;
             primal_iters += 1;
@@ -2081,8 +1820,10 @@ impl DualSimplexSolver {
                 let logical = n + r;
                 self.basic_vars[r] = j;
                 self.var_status[j] = VarStatus::basic(r);
-                self.var_status[logical] =
-                    default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
+                self.move_dir[j] = 0;
+                let log_st = default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
+                self.var_status[logical] = log_st;
+                self.move_dir[logical] = status_move_dir(log_st);
             }
         }
     }

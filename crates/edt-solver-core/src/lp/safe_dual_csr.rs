@@ -18,7 +18,7 @@ pub(super) fn compute_plain_unscaled_rc(
                 continue;
             }
             for pos in input.row_starts[r]..input.row_starts[r + 1] {
-                rc[input.row_cols[pos]] -= input.row_vals[pos] * y;
+                rc[input.row_cols[pos] as usize] -= input.row_vals[pos] * y;
             }
         }
         crate::work::add((n + row_duals.len() + active_nnz).max(1) as u64);
@@ -57,7 +57,7 @@ pub(super) fn eval_safe_dual_sparse_csr(
             continue;
         }
         for pos in input.row_starts[row]..input.row_starts[row + 1] {
-            let col = input.row_cols[pos];
+            let col = input.row_cols[pos] as usize;
             let coeff = input.row_vals[pos];
             if !coeff.is_finite() {
                 counts[col] = usize::MAX;

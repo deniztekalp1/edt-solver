@@ -1,6 +1,7 @@
 //! Dual Simplex leaving-row pricing and adaptive dense/sparse pivot-row (`alpha_p`) evaluation.
 
 use crate::lp::DualSimplexSolver;
+use crate::lp::ratio_test::status_move_dir;
 
 impl DualSimplexSolver {
     pub(super) fn rebuild_infeas_rows(&mut self) {
@@ -108,16 +109,15 @@ impl DualSimplexSolver {
         let stamp = self.row_alpha_stamp;
 
         for (&r, &rho_r) in self.rho.indices.iter().zip(self.rho.values.iter()) {
-            for pos in row_starts[r]..row_starts[r + 1] {
-                let c = row_cols[pos];
-                debug_assert_eq!(
-                    self.nb_active[c],
-                    u8::from(self.var_status[c].is_nb_active())
-                );
-                if self.nb_active[c] == 0 {
+            let start = row_starts[r];
+            let end = row_starts[r + 1];
+            for (&c_u32, &val) in row_cols[start..end].iter().zip(&row_vals[start..end]) {
+                let c = c_u32 as usize;
+                debug_assert_eq!(self.move_dir[c], status_move_dir(self.var_status[c]));
+                if self.move_dir[c] == 0 {
                     continue;
                 }
-                let contrib = rho_r * row_vals[pos];
+                let contrib = rho_r * val;
                 if self.row_alpha_mark[c] == stamp {
                     self.row_alpha_vals[c] += contrib;
                 } else {
@@ -129,10 +129,10 @@ impl DualSimplexSolver {
 
             let logical = n + r;
             debug_assert_eq!(
-                self.nb_active[logical],
-                u8::from(self.var_status[logical].is_nb_active())
+                self.move_dir[logical],
+                status_move_dir(self.var_status[logical])
             );
-            if self.nb_active[logical] != 0 {
+            if self.move_dir[logical] != 0 {
                 self.row_alpha_mark[logical] = stamp;
                 self.row_alpha_vals[logical] = -rho_r;
                 self.row_alpha_idx.push(logical);
@@ -145,28 +145,52 @@ impl DualSimplexSolver {
         let row_starts = self.model.row_starts();
         let row_cols = self.model.row_cols();
         let row_vals = self.model.row_vals();
-        self.row_alpha_vals[..n].fill(0.0);
+        let alpha_vals = &mut self.row_alpha_vals[..n];
+        alpha_vals.fill(0.0);
         for (&r, &rho_r) in self.rho.indices.iter().zip(self.rho.values.iter()) {
-            for pos in row_starts[r]..row_starts[r + 1] {
-                self.row_alpha_vals[row_cols[pos]] += rho_r * row_vals[pos];
+            let start = row_starts[r];
+            let end = row_starts[r + 1];
+            for (&c_u32, &val) in row_cols[start..end].iter().zip(&row_vals[start..end]) {
+                alpha_vals[c_u32 as usize] += rho_r * val;
             }
         }
-        for c in 0..n {
-            debug_assert_eq!(
-                self.nb_active[c],
-                u8::from(self.var_status[c].is_nb_active())
-            );
-            if self.nb_active[c] != 0 && self.row_alpha_vals[c] != 0.0 {
-                self.row_alpha_idx.push(c);
+        let move_dir = &self.move_dir[..n];
+        let mut c = 0usize;
+        while c + 8 <= n {
+            let block = &alpha_vals[c..c + 8];
+            if block[0] != 0.0
+                || block[1] != 0.0
+                || block[2] != 0.0
+                || block[3] != 0.0
+                || block[4] != 0.0
+                || block[5] != 0.0
+                || block[6] != 0.0
+                || block[7] != 0.0
+            {
+                let mv = &move_dir[c..c + 8];
+                for off in 0..8 {
+                    let col = c + off;
+                    debug_assert_eq!(mv[off], status_move_dir(self.var_status[col]));
+                    if mv[off] != 0 && block[off] != 0.0 {
+                        self.row_alpha_idx.push(col);
+                    }
+                }
+            }
+            c += 8;
+        }
+        for col in c..n {
+            debug_assert_eq!(move_dir[col], status_move_dir(self.var_status[col]));
+            if move_dir[col] != 0 && alpha_vals[col] != 0.0 {
+                self.row_alpha_idx.push(col);
             }
         }
         for (&r, &rho_r) in self.rho.indices.iter().zip(self.rho.values.iter()) {
             let logical = n + r;
             debug_assert_eq!(
-                self.nb_active[logical],
-                u8::from(self.var_status[logical].is_nb_active())
+                self.move_dir[logical],
+                status_move_dir(self.var_status[logical])
             );
-            if self.nb_active[logical] != 0 {
+            if self.move_dir[logical] != 0 {
                 self.row_alpha_vals[logical] = -rho_r;
                 self.row_alpha_idx.push(logical);
             }
