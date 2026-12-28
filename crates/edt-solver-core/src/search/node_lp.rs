@@ -252,6 +252,10 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         return SerialPop::Break;
     }
     st.nodes_processed += 1;
+    let cur_dual = st
+        .current_dual_bound(Some(node.dual_bound))
+        .max(st.root_min_dual);
+    st.dual_stagnation.observe(cur_dual, st.nodes_processed);
     crate::work::add((st.lp().num_rows + st.lp().num_cols + 64) as u64);
     let max_d = &mut st.metrics.telemetry.search.max_depth;
     *max_d = (*max_d).max(node.depth as usize);

@@ -476,6 +476,8 @@ impl TreeState<'_, '_> {
 
     pub(super) fn emit_dual_bound_and_heartbeat(&mut self, env: &TreeEnv<'_>) {
         let min_db = self.current_dual_bound(None);
+        self.dual_stagnation
+            .observe(min_db.max(self.root_min_dual), self.nodes_processed);
         let clamped = self.inc.min_obj().map_or(min_db, |bm| min_db.min(bm));
         let want_dual = self.trace.would_improve_dual(clamped);
         let want_hb = self.trace.has_heartbeat_sink();

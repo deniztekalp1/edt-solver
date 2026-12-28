@@ -24,7 +24,7 @@ impl CompactPropBudget {
     };
 }
 
-fn unfix_top_scored(
+pub(super) fn unfix_top_scored(
     mut scored: Vec<(usize, f64, u64)>,
     need_unfix: usize,
     req: &SubMipReq<'_>,
@@ -47,7 +47,7 @@ fn unfix_top_scored(
 }
 
 #[inline]
-fn det_tie_hash(seed: u64, col: usize) -> u64 {
+pub(super) fn det_tie_hash(seed: u64, col: usize) -> u64 {
     let mut z = seed
         .wrapping_add((col as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         .wrapping_add(0xBF58_476D_1CE4_E5B9);
@@ -56,7 +56,7 @@ fn det_tie_hash(seed: u64, col: usize) -> u64 {
 }
 
 #[inline]
-fn rc_release_term(rc: Option<&[f64]>, col: usize, max_rc: f64, coupled: bool) -> f64 {
+pub(super) fn rc_release_term(rc: Option<&[f64]>, col: usize, max_rc: f64, coupled: bool) -> f64 {
     let Some(rcs) = rc else { return 0.0 };
     if max_rc <= 1e-9 || col >= rcs.len() || !rcs[col].is_finite() {
         return 0.0;
@@ -71,7 +71,7 @@ fn rc_release_term(rc: Option<&[f64]>, col: usize, max_rc: f64, coupled: bool) -
     low_bonus - high_pen
 }
 
-fn max_finite_rc(rc: Option<&[f64]>, cols: impl Iterator<Item = usize>) -> f64 {
+pub(super) fn max_finite_rc(rc: Option<&[f64]>, cols: impl Iterator<Item = usize>) -> f64 {
     let Some(rcs) = rc else { return 0.0 };
     cols.fold(0.0_f64, |acc, j| {
         if j < rcs.len() && rcs[j].is_finite() {
@@ -716,6 +716,7 @@ mod tests {
             budget: Budget::unbounded(),
             seed: 42,
             toggles: &toggles,
+            root_lp_iters: 0,
         };
         let int_vars: Vec<(usize, f64, f64)> = (0..10)
             .map(|j| (j, inc[j], (lp_primal[j] - inc[j]).abs()))

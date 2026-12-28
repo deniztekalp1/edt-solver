@@ -416,6 +416,7 @@ where
                 budget,
                 seed,
                 toggles: &env.config.toggles,
+                root_lp_iters: iter.root_lp_iters,
             };
             f(&req, iters, &mut sub_lp)
         },

@@ -109,7 +109,6 @@ impl PumpWork {
         x_tilde: &[f64],
         int_cols: &[usize],
         alpha: f64,
-        perturbed: bool,
     ) {
         self.pump_lb.copy_from_slice(ctx.cur_lb);
         self.pump_ub.copy_from_slice(ctx.cur_ub);
@@ -122,7 +121,9 @@ impl PumpWork {
                 self.fp_obj[j] += 1.0;
             } else if xt >= ub - 1e-9 {
                 self.fp_obj[j] -= 1.0;
-            } else if !perturbed {
+            } else {
+                // Interior general integer: `cur_x[j]` stays strictly inside the tightened
+                // half-space whether perturbed or not, giving exact directional L1 pull toward `xt`.
                 let diff = cur_x[j] - xt;
                 if diff > INT_TOL {
                     self.pump_lb[j] = xt;
@@ -293,13 +294,11 @@ pub(super) fn try_feasibility_pump(
         }
 
         let is_cycle = seen_hashes.contains(&hash);
-        let mut perturbed = false;
         if is_cycle || (pump_iter > 0 && l1_dist >= prev_l1 - 1e-5) {
             stall_count += 1;
             if is_cycle || stall_count >= 2 {
                 let strong = stall_count >= 3;
                 perturb_rounded_vector(ctx, &cur_x, &int_cols, strong, &mut rng, &mut x_tilde);
-                perturbed = true;
                 if strong {
                     (stall_count, alpha) = (0, 0.0);
                 }
@@ -310,7 +309,7 @@ pub(super) fn try_feasibility_pump(
         seen_hashes.push(hash);
         prev_l1 = l1_dist;
 
-        work.prepare_step(ctx, &cur_x, &x_tilde, &int_cols, alpha, perturbed);
+        work.prepare_step(ctx, &cur_x, &x_tilde, &int_cols, alpha);
         alpha *= 0.80;
 
         let Some(sol) = solve_pump_lp(ctx, lp_solver, &work, &cur_basis, pump_iter, lp_iters_used)
@@ -441,5 +440,85 @@ mod tests {
         if let Some((_, sol)) = res1 {
             assert!(verify_original_solution(&prob, &sol).is_some());
         }
+    }
+
+    #[test]
+    fn feasibility_pump_pulls_interior_general_integers_toward_rounded_target() {
+        let vars = vec![
+            Variable {
+                name: "y0".into(),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            },
+            Variable {
+                name: "y1".into(),
+                var_type: VarType::Integer,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            },
+        ];
+        let rows = vec![ConstraintRow {
+            name: "sum".into(),
+            sense: RowSense::Eq,
+            lhs: 7.0,
+            rhs: 7.0,
+            cols: vec![ColIdx(0), ColIdx(1)],
+            vals: vec![1.0, 1.0],
+        }];
+        let prob = MipProblem::new(
+            "fp_interior_gen_int".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = PresolveMap {
+            orig_num_vars: 2,
+            reduced_to_orig: vec![0, 1],
+            fixed_values: vec![None; 2],
+            postsolve_ops: Vec::new(),
+        };
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let (down_locks, up_locks) = compute_var_locks(&lp);
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        let ctx = HeurCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            cur_lb: &lp.col_lb,
+            cur_ub: &lp.col_ub,
+            lp_primal: &root_sol.primal,
+            basis: &root_sol.basis,
+            down_locks: &down_locks,
+            up_locks: &up_locks,
+            budget: Budget::unbounded(),
+            seed: 42,
+            best_min_obj: None,
+            max_repair_iters: 400,
+        };
+
+        // Suppose LP sits at (3.4, 3.6) and perturbed target is interior (4.0, 3.0).
+        // y0 < 4.0 must get negative objective weight (-1.0) and pump_ub = 4.0;
+        // y1 > 3.0 must get positive objective weight (+1.0) and pump_lb = 3.0.
+        let mut work = PumpWork::new(&ctx);
+        work.prepare_step(&ctx, &[3.4, 3.6], &[4.0, 3.0], &[0, 1], 0.0);
+        assert!(
+            (work.fp_obj[0] - (-1.0)).abs() < 1e-12,
+            "interior y0 < target must get -1.0 pull, got {}",
+            work.fp_obj[0]
+        );
+        assert!((work.pump_ub[0] - 4.0).abs() < 1e-12);
+        assert!(
+            (work.fp_obj[1] - 1.0).abs() < 1e-12,
+            "interior y1 > target must get +1.0 pull, got {}",
+            work.fp_obj[1]
+        );
+        assert!((work.pump_lb[1] - 3.0).abs() < 1e-12);
     }
 }

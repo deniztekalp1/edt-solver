@@ -1,5 +1,7 @@
 //! RENS/RINS Sub-MIP heuristics and root/local reduced-cost bound fixing.
 
+#[path = "submip_lns.rs"]
+mod lns;
 #[path = "submip_rins.rs"]
 mod rins_relax;
 
@@ -21,6 +23,7 @@ use crate::stats::{HeurOutcome, LpTelemetry};
 use crate::toggles::SolverToggles;
 use crate::types::ExactLpDual;
 
+pub(super) use lns::{scaled_rins_lp_cap, try_crossover_submip};
 use rins_relax::CompactPropBudget;
 pub(super) use rins_relax::CompactSubMip;
 
@@ -256,6 +259,7 @@ pub(super) struct SubMipReq<'a> {
     pub(super) budget: Budget,
     pub(super) seed: u64,
     pub(super) toggles: &'a SolverToggles,
+    pub(super) root_lp_iters: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -266,7 +270,7 @@ pub(super) struct SubMipCaps {
     pub(super) skip_presolve: bool,
 }
 
-fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
+pub(super) fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
     if fixed_cnt * 100 >= int_cnt * 60 {
         (12_000, 14_000)
     } else if fixed_cnt * 2 >= int_cnt {
@@ -444,22 +448,40 @@ pub(super) fn try_rens_submip(
     let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     let large_sub = compact.mip.num_vars() > 3_000;
     let mut sub_req = *req;
-    let local_lp_iter_cap = if let Some(lp_cap) = lp_cap_override {
+    let local_lp_cap = if let Some(lp_cap) = lp_cap_override {
         sub_req.max_nodes = sub_req.max_nodes.min(LARGE_PARENT_MAX_NODES);
-        Some(lp_cap)
+        lp_cap
     } else {
         if large_sub {
             sub_req.max_nodes = sub_req.max_nodes.min(40);
         }
-        Some(if large_sub { 4_500 } else { 6_000 })
+        if large_sub { 4_500 } else { 6_000 }
     };
     let caps = SubMipCaps {
         max_vars,
         max_rows,
-        local_lp_iter_cap,
+        local_lp_iter_cap: Some(local_lp_cap),
         skip_presolve: compact.mip.num_vars() > 4_000,
     };
-    solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
+    let before_iters = *lp_iters;
+    let first = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
+    let first_iters = lp_iters.saturating_sub(before_iters);
+    if first.outcome == HeurOutcome::Infeasible
+        && !large_parent
+        && first_iters <= local_lp_cap / 2
+        && let Some(retried) = lns::retry_infeasible_rens(
+            req,
+            (&mut sub_lb, &mut sub_ub),
+            int_cnt,
+            &mut fixed_cnt,
+            local_lp_cap.saturating_sub(first_iters),
+            lp_iters,
+            lp_tel,
+        )
+    {
+        return retried;
+    }
+    first
 }
 
 fn apply_rins_fixing(
@@ -601,7 +623,7 @@ pub(super) fn try_rins_submip_with_target(
         if large_sub {
             sub_req.max_nodes = sub_req.max_nodes.min(30);
         }
-        Some(if large_sub { 3_500 } else { 5_000 })
+        Some(scaled_rins_lp_cap(req.root_lp_iters, large_sub))
     };
     let caps = SubMipCaps {
         max_vars,
@@ -712,6 +734,7 @@ mod tests {
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
             toggles: &toggles,
+            root_lp_iters: 0,
         };
         let mut iters_a = 0u64;
         let mut tel_a = LpTelemetry::default();
@@ -851,6 +874,7 @@ mod tests {
             budget: Budget::deterministic(Some(30), Some(1_000)),
             seed: 42,
             toggles: &toggles,
+            root_lp_iters: 0,
         };
         let mut iters = 0u64;
         let mut tel = LpTelemetry::default();
@@ -945,6 +969,7 @@ mod tests {
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
             toggles: &toggles,
+            root_lp_iters: 0,
         };
 
         let mut rens_iters = 0u64;
@@ -1052,6 +1077,7 @@ mod tests {
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,
+            root_lp_iters: 0,
         };
         let (mut it0, mut tel0) = (0u64, LpTelemetry::default());
         let base_loose = try_rins_submip_with_target(&req_loose, &inc, None, &mut it0, &mut tel0);

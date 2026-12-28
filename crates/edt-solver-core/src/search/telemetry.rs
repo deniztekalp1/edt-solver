@@ -15,6 +15,8 @@ use crate::stats::{
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 
+const MAX_INCUMBENT_POOL: usize = 4;
+
 #[derive(Debug, Clone)]
 pub(in crate::search) struct VerifiedIncumbent {
     pub(in crate::search) min_obj: f64,
@@ -26,6 +28,22 @@ pub(in crate::search) struct VerifiedIncumbent {
 pub(in crate::search) struct IncumbentTracker {
     cutoff_min_obj: Option<f64>,
     verified: Option<VerifiedIncumbent>,
+    pool: Vec<VerifiedIncumbent>,
+}
+
+fn solutions_distinct_on_ints(orig_problem: &MipProblem, a: &[f64], b: &[f64]) -> bool {
+    for (j, var) in orig_problem.vars.iter().enumerate() {
+        if matches!(
+            var.var_type,
+            crate::problem::VarType::Binary | crate::problem::VarType::Integer
+        ) && j < a.len()
+            && j < b.len()
+            && (a[j] - b[j]).abs() > 0.5
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl IncumbentTracker {
@@ -36,6 +54,51 @@ impl IncumbentTracker {
         Self {
             cutoff_min_obj,
             verified: None,
+            pool: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) const fn pool_len(&self) -> usize {
+        self.pool.len()
+    }
+
+    /// Returns `(best_incumbent, distinct_partner)` for Crossover LNS when `>= 2`
+    /// distinct verified incumbents exist in the pool.
+    pub(in crate::search) fn clone_crossover_pair(
+        &self,
+        partner_idx: usize,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        if self.pool.len() < 2 {
+            return None;
+        }
+        let best = self.verified.as_ref()?;
+        let partners = self.pool.len() - 1;
+        let pick = 1 + (partner_idx % partners);
+        let partner = self.pool.get(pick)?;
+        Some((best.orig_sol.clone(), partner.orig_sol.clone()))
+    }
+
+    fn record_in_pool(&mut self, orig_problem: &MipProblem, cand: VerifiedIncumbent) {
+        if let Some(existing) = self.pool.iter_mut().find(|e| {
+            (e.min_obj - cand.min_obj).abs() <= 1e-6
+                && !solutions_distinct_on_ints(orig_problem, &e.orig_sol, &cand.orig_sol)
+        }) {
+            if cand.min_obj < existing.min_obj - 1e-9 {
+                *existing = cand;
+            }
+            self.pool.sort_by(|a, b| a.min_obj.total_cmp(&b.min_obj));
+            return;
+        }
+        if self.pool.len() < MAX_INCUMBENT_POOL
+            || self
+                .pool
+                .last()
+                .is_some_and(|worst| cand.min_obj < worst.min_obj - 1e-9)
+        {
+            self.pool.push(cand);
+            self.pool.sort_by(|a, b| a.min_obj.total_cmp(&b.min_obj));
+            self.pool.truncate(MAX_INCUMBENT_POOL);
         }
     }
 
@@ -83,6 +146,7 @@ impl IncumbentTracker {
 
     #[inline]
     pub(in crate::search) fn take_verified(&mut self) -> (Option<f64>, Option<Vec<f64>>) {
+        self.pool.clear();
         match self.verified.take() {
             Some(v) => (Some(v.orig_obj), Some(v.orig_sol)),
             None => (None, None),
@@ -137,11 +201,13 @@ impl IncumbentTracker {
         let min_obj = to_min_obj(orig_problem.obj_sense, orig_obj);
         let improved = self.min_obj().is_none_or(|best| min_obj < best - 1e-9);
         if improved {
-            self.verified = Some(VerifiedIncumbent {
+            let cand = VerifiedIncumbent {
                 min_obj,
                 orig_obj,
                 orig_sol: orig_vals,
-            });
+            };
+            self.verified = Some(cand.clone());
+            self.record_in_pool(orig_problem, cand);
             if let Some(tr) = trace {
                 tr.push(TraceEvent::Incumbent {
                     node: node_id,
@@ -152,6 +218,14 @@ impl IncumbentTracker {
                 });
             }
             return true;
+        }
+        if self.verified.is_some() {
+            let cand = VerifiedIncumbent {
+                min_obj,
+                orig_obj,
+                orig_sol: orig_vals,
+            };
+            self.record_in_pool(orig_problem, cand);
         }
         false
     }
@@ -520,5 +594,98 @@ mod tests {
         assert!(!tr.has_verified_solution());
         assert_eq!(tr.orig_obj(), None);
         assert_eq!(tr.orig_sol(), None);
+        assert_eq!(tr.pool_len(), 0);
+    }
+
+    #[test]
+    fn incumbent_pool_stores_up_to_four_distinct_solutions_for_crossover() {
+        let vars: Vec<Variable> = (0..4)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: f64::from(j + 1),
+            })
+            .collect();
+        let prob = MipProblem::new(
+            "pool_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            Vec::new(),
+        );
+        let mut tr = IncumbentTracker::default();
+        let mut trace = TraceLog::default();
+        let budget = Budget::unbounded();
+
+        assert!(tr.try_accept(
+            &prob,
+            vec![1.0, 1.0, 1.0, 1.0],
+            NodeId(0),
+            "t",
+            budget,
+            &mut trace
+        ));
+        assert_eq!(tr.pool_len(), 1);
+        assert!(tr.clone_crossover_pair(0).is_none());
+
+        // Duplicate assignment does not increase pool size.
+        assert!(!tr.try_accept(
+            &prob,
+            vec![1.0, 1.0, 1.0, 1.0],
+            NodeId(1),
+            "t",
+            budget,
+            &mut trace
+        ));
+        assert_eq!(tr.pool_len(), 1);
+
+        // Add 4 more distinct solutions -> capped at 4 best distinct solutions.
+        assert!(tr.try_accept(
+            &prob,
+            vec![0.0, 1.0, 1.0, 1.0],
+            NodeId(2),
+            "t",
+            budget,
+            &mut trace
+        ));
+        assert!(tr.try_accept(
+            &prob,
+            vec![1.0, 0.0, 1.0, 0.0],
+            NodeId(3),
+            "t",
+            budget,
+            &mut trace
+        ));
+        assert!(tr.try_accept(
+            &prob,
+            vec![0.0, 1.0, 0.0, 0.0],
+            NodeId(4),
+            "t",
+            budget,
+            &mut trace
+        ));
+        assert!(tr.try_accept(
+            &prob,
+            vec![1.0, 0.0, 0.0, 0.0],
+            NodeId(5),
+            "t",
+            budget,
+            &mut trace
+        ));
+        assert_eq!(tr.pool_len(), 4);
+        assert_eq!(tr.orig_obj(), Some(1.0));
+
+        let pair0 = tr.clone_crossover_pair(0);
+        let pair1 = tr.clone_crossover_pair(1);
+        assert!(pair0.is_some() && pair1.is_some());
+        if let (Some((a0, b0)), Some((a1, b1))) = (pair0, pair1) {
+            assert_eq!(a0, vec![1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(a1, vec![1.0, 0.0, 0.0, 0.0]);
+            assert_ne!(a0, b0);
+            assert_ne!(b0, b1);
+        }
     }
 }
