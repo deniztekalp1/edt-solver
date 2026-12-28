@@ -159,6 +159,8 @@ impl BasisFactor {
             sinks_buf: _,
             seeds_buf: _,
             ft_r_buf: _,
+            last_ut_k: _,
+            last_ut_update_count: _,
             fac_ws: _,
             adaptive,
         } = self;
@@ -232,6 +234,8 @@ impl BasisFactor {
             sinks_buf: _,
             seeds_buf: _,
             ft_r_buf: _,
+            last_ut_k: _,
+            last_ut_update_count: _,
             fac_ws: _,
             adaptive,
         } = self;
@@ -289,6 +293,7 @@ impl BasisFactor {
         if same_l && self.update_count == snap.update_count {
             self.adaptive.restore_snapshot(&snap.adaptive, snap.dim);
             self.last_spike.clear();
+            self.last_ut_k = None;
             return;
         }
 
@@ -326,6 +331,7 @@ impl BasisFactor {
         self.ft_eta_vals.clone_from(&snap.ft_eta_vals);
         self.ft_eta_sigs.clone_from(&snap.ft_eta_sigs);
         self.last_spike.clear();
+        self.last_ut_k = None;
         self.adaptive.restore_snapshot(&snap.adaptive, snap.dim);
     }
 }

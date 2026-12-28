@@ -89,7 +89,9 @@ pub struct BasisFactor {
     order: Vec<usize>,
     sinks_buf: Vec<usize>,
     seeds_buf: Vec<(usize, f64)>,
-    ft_r_buf: Vec<(usize, f64)>,
+    pub(super) ft_r_buf: Vec<(usize, f64)>,
+    pub(super) last_ut_k: Option<usize>,
+    pub(super) last_ut_update_count: usize,
     fac_ws: workspace::FactorWorkspace,
     pub(super) adaptive: AdaptiveState,
 }
@@ -175,6 +177,8 @@ impl BasisFactor {
             sinks_buf: Vec::new(),
             seeds_buf: Vec::new(),
             ft_r_buf: Vec::new(),
+            last_ut_k: None,
+            last_ut_update_count: 0,
             fac_ws: workspace::FactorWorkspace::default(),
             adaptive: AdaptiveState::new(dim),
         }
@@ -249,6 +253,7 @@ impl BasisFactor {
         self.ft_eta_vals.clear();
         self.ft_eta_sigs.clear();
         self.last_spike.clear();
+        self.last_ut_k = None;
         self.adaptive.reset_for_dim(dim);
 
         if self.work.len() != dim {
@@ -557,54 +562,59 @@ impl BasisFactor {
         }
         let k = self.col_inv[pivot_pos];
 
-        // 1. Compute row-eta `r` solving `U^T r = u_rows[k]` (restricted to columns after `k`).
-        self.ft_r_buf.clear();
-        if !self.u_rows.is_list_empty(k) {
-            self.seeds_buf.clear();
-            let (rc, rv) = self.u_rows.slices(k);
-            for (&j, &v) in rc.iter().zip(rv.iter()) {
-                self.seeds_buf.push((j as usize, v));
-            }
-
-            let stamp_r = self.next_stamp();
-            self.order.clear();
-            for idx in 0..self.seeds_buf.len() {
-                let (j, v) = self.seeds_buf[idx];
-                if self.mark[j] == stamp_r {
-                    self.work[j] += v;
-                } else {
-                    self.work[j] = v;
-                    dfs_reach_pairs(
-                        j,
-                        &self.u_rows,
-                        &mut self.mark,
-                        stamp_r,
-                        &mut self.dfs_stack,
-                        &mut self.order,
-                        &mut self.work,
-                    );
+        // 1. Reuse row-eta `r = -u_diag[k] * z_{after k}` already computed by `btran_unit(pivot_pos)`,
+        //    or solve `U^T r = u_rows[k]` directly when no matching BTRAN preceded this update.
+        let cached = self.last_ut_k == Some(k) && self.last_ut_update_count == self.update_count;
+        self.last_ut_k = None;
+        if !cached {
+            self.ft_r_buf.clear();
+            if !self.u_rows.is_list_empty(k) {
+                self.seeds_buf.clear();
+                let (rc, rv) = self.u_rows.slices(k);
+                for (&j, &v) in rc.iter().zip(rv.iter()) {
+                    self.seeds_buf.push((j as usize, v));
                 }
-            }
 
-            for idx_pos in (0..self.order.len()).rev() {
-                let j = self.order[idx_pos];
-                let wj = self.work[j];
-                if wj == 0.0 {
-                    continue;
+                let stamp_r = self.next_stamp();
+                self.order.clear();
+                for idx in 0..self.seeds_buf.len() {
+                    let (j, v) = self.seeds_buf[idx];
+                    if self.mark[j] == stamp_r {
+                        self.work[j] += v;
+                    } else {
+                        self.work[j] = v;
+                        dfs_reach_pairs(
+                            j,
+                            &self.u_rows,
+                            &mut self.mark,
+                            stamp_r,
+                            &mut self.dfs_stack,
+                            &mut self.order,
+                            &mut self.work,
+                        );
+                    }
                 }
-                let rj = wj / self.u_diag[j];
-                self.work[j] = rj;
-                let (cols, vals) = self.u_rows.slices(j);
-                for (&c, &val) in cols.iter().zip(vals.iter()) {
-                    self.work[c as usize] -= val * rj;
-                }
-            }
 
-            for &j in &self.order {
-                let val = self.work[j];
-                self.work[j] = 0.0;
-                if val.abs() > DROP_TOL {
-                    self.ft_r_buf.push((j, val));
+                for idx_pos in (0..self.order.len()).rev() {
+                    let j = self.order[idx_pos];
+                    let wj = self.work[j];
+                    if wj == 0.0 {
+                        continue;
+                    }
+                    let rj = wj / self.u_diag[j];
+                    self.work[j] = rj;
+                    let (cols, vals) = self.u_rows.slices(j);
+                    for (&c, &val) in cols.iter().zip(vals.iter()) {
+                        self.work[c as usize] -= val * rj;
+                    }
+                }
+
+                for &j in &self.order {
+                    let val = self.work[j];
+                    self.work[j] = 0.0;
+                    if val.abs() > DROP_TOL {
+                        self.ft_r_buf.push((j, val));
+                    }
                 }
             }
         }
@@ -842,6 +852,24 @@ impl BasisFactor {
         }
 
         self.btran_unit_sparse_fast::<EXACT>(basis_pos, out);
+    }
+
+    #[inline]
+    pub(super) fn begin_btran_ut_cache(&mut self, k0: usize) -> f64 {
+        self.ft_r_buf.clear();
+        self.last_ut_k = Some(k0);
+        self.last_ut_update_count = self.update_count;
+        self.u_diag[k0]
+    }
+
+    #[inline]
+    pub(super) fn record_ft_eta_entry(&mut self, cur: usize, k0: usize, d_k0: f64, zk: f64) {
+        if cur != k0 {
+            let r_val = -d_k0 * zk;
+            if r_val.abs() > DROP_TOL {
+                self.ft_r_buf.push((cur, r_val));
+            }
+        }
     }
 
     pub(super) fn next_stamp(&mut self) -> u32 {
@@ -2136,6 +2164,59 @@ mod tests {
                         "dim={dim} btran({p}) mismatch at {i}: {} vs {}",
                         sp_full[i],
                         rho_dn[i]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ft_eta_reused_from_btran_matches_direct_ut_solve() {
+        let dim = 24;
+        let mut cols = build_synthetic_basis(dim, 4, 3, 0xF7E7A);
+        let mut lu_cached = BasisFactor::new(dim);
+        let mut lu_direct = BasisFactor::new(dim);
+        let r1 = lu_cached.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+        let r2 = lu_direct.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+        assert_eq!(r1.singular_cols, [] as [usize; 0]);
+        assert_eq!(r2.singular_cols, [] as [usize; 0]);
+
+        for step in 0..6 {
+            let p = (step * 3) % dim;
+            let enter = vec![(p, 2.0), ((p + 5) % dim, -0.75), ((p + 11) % dim, 1.25)];
+            let mut rho1 = SparseVec::default();
+            let mut rho2 = SparseVec::default();
+            lu_cached.btran_unit(p, &mut rho1);
+            lu_direct.btran_unit(p, &mut rho2);
+            lu_direct.last_ut_k = None;
+
+            let mut a1 = SparseVec::default();
+            let mut a2 = SparseVec::default();
+            lu_cached.ftran_sparse_save_spike(&enter, &mut a1);
+            lu_direct.ftran_sparse_save_spike(&enter, &mut a2);
+
+            let piv = a1
+                .indices
+                .iter()
+                .zip(a1.values.iter())
+                .find_map(|(&i, &v)| (i == p).then_some(v))
+                .unwrap_or(0.0);
+            if piv.abs() > 1e-6 {
+                assert!(lu_cached.update_forrest_tomlin(p, piv));
+                assert!(lu_direct.update_forrest_tomlin(p, piv));
+                cols[p] = enter;
+
+                let mut rhs1: Vec<f64> =
+                    (0..dim).map(|i| ((i + step) as f64) * 0.25 - 1.5).collect();
+                let mut rhs2 = rhs1.clone();
+                lu_cached.ftran_dense(&mut rhs1);
+                lu_direct.ftran_dense(&mut rhs2);
+                for i in 0..dim {
+                    assert!(
+                        (rhs1[i] - rhs2[i]).abs() < 1e-11,
+                        "step {step} ftran mismatch at {i}: {} vs {}",
+                        rhs1[i],
+                        rhs2[i]
                     );
                 }
             }

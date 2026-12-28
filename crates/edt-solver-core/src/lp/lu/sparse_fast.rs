@@ -317,6 +317,7 @@ impl BasisFactor {
             self.record_btran_density(out.len(), false);
             return;
         }
+        let d_k0 = self.begin_btran_ut_cache(k0);
         for idx_pos in (0..self.order.len()).rev() {
             let k = self.order[idx_pos];
             let wk = self.work[k];
@@ -325,15 +326,24 @@ impl BasisFactor {
             }
             let zk = wk / self.u_diag[k];
             self.work[k] = zk;
+            self.record_ft_eta_entry(k, k0, d_k0, zk);
             let (cols, vals) = self.u_rows.slices(k);
             for (&c, &val) in cols.iter().zip(vals.iter()) {
                 self.work[c as usize] -= val * zk;
             }
         }
-        for &k in &self.sinks_buf {
+        for idx_pos in 0..self.sinks_buf.len() {
+            let k = self.sinks_buf[idx_pos];
             let wk = self.work[k];
-            if wk != 0.0 && self.u_diag[k].to_bits() != 1.0_f64.to_bits() {
-                self.work[k] = wk / self.u_diag[k];
+            if wk != 0.0 {
+                let zk = if self.u_diag[k].to_bits() == 1.0_f64.to_bits() {
+                    wk
+                } else {
+                    let z = wk / self.u_diag[k];
+                    self.work[k] = z;
+                    z
+                };
+                self.record_ft_eta_entry(k, k0, d_k0, zk);
             }
         }
         self.apply_ft_etas_sparse_btran(stamp_u);

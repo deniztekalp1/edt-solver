@@ -316,6 +316,7 @@ impl BasisFactor {
         }
 
         let k0 = self.col_inv[basis_pos];
+        let d_k0 = self.begin_btran_ut_cache(k0);
         self.work[k0] = 1.0;
         let mut max_k = k0;
 
@@ -327,13 +328,13 @@ impl BasisFactor {
                 .position(|&x| x == k0)
                 .unwrap_or(0)
         } else {
-            let moved_mark = &self.adaptive.u_moved_mark;
             for cur in k0..m {
                 let wk = self.work[cur];
-                if wk != 0.0 && moved_mark[cur] != moved_stamp {
+                if wk != 0.0 && self.adaptive.u_moved_mark[cur] != moved_stamp {
                     max_k = max_k.max(cur);
                     let zk = wk / self.u_diag[cur];
                     self.work[cur] = zk;
+                    self.record_ft_eta_entry(cur, k0, d_k0, zk);
                     let (cols, vals) = self.u_rows.slices(cur);
                     for (&c, &val) in cols.iter().zip(vals.iter()) {
                         let cu = c as usize;
@@ -351,6 +352,7 @@ impl BasisFactor {
                 max_k = max_k.max(cur);
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
+                self.record_ft_eta_entry(cur, k0, d_k0, zk);
                 let (cols, vals) = self.u_rows.slices(cur);
                 for (&c, &val) in cols.iter().zip(vals.iter()) {
                     let cu = c as usize;
