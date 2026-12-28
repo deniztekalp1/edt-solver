@@ -262,7 +262,7 @@ def parse_solver_list(raw: str) -> list[str]:
     return solvers
 
 
-def parse_arms_enable(raw: str) -> list[dict[str, str]]:
+def parse_arms_disable(raw: str) -> list[dict[str, str]]:
     arms: list[dict[str, str]] = []
     seen: set[str] = set()
     for token in raw.split(","):
@@ -270,31 +270,31 @@ def parse_arms_enable(raw: str) -> list[dict[str, str]]:
         if not tok:
             continue
         if "=" not in tok:
-            raise ValueError(f"Invalid --arms-enable entry '{tok}'; expected label=comp1+comp2")
+            raise ValueError(f"Invalid --arms-disable entry '{tok}'; expected label=comp1+comp2")
         label, spec = tok.split("=", 1)
         label = label.strip()
         if not label or label in seen:
             raise ValueError(f"Invalid or duplicate arm label '{label}'")
         seen.add(label)
-        enable_parts: list[str] = []
         disable_parts: list[str] = []
         for raw_part in spec.split("+"):
             part = raw_part.strip()
             if not part:
                 continue
             if part.startswith("-"):
-                disable_parts.append(part[1:].strip())
-            else:
-                enable_parts.append(part)
+                raise ValueError(
+                    f"Invalid component '{part}' in --arms-disable arm '{label}'; "
+                    "list components to disable without a '-' prefix"
+                )
+            disable_parts.append(part)
         arms.append(
             {
                 "label": label,
-                "enable": ",".join(enable_parts),
                 "disable": ",".join(disable_parts),
             }
         )
     if not arms:
-        raise ValueError("--arms-enable must define at least one arm")
+        raise ValueError("--arms-disable must define at least one arm")
     return arms
 
 
@@ -747,16 +747,15 @@ if modal is not None:
         if not mps_path.exists():
             raise FileNotFoundError(f"Missing cached instance in volume: {mps_path}")
 
-        arm_specs: list[tuple[str, str, Path | None, str | None, str | None]] = []
+        arm_specs: list[tuple[str, str, Path | None, str | None]] = []
         if arms:
             for arm in arms:
                 arm_label = str(arm["label"])
                 arm_bin = Path(REMOTE_CARGO_MOUNT) / "builds" / str(arm["build_key"]) / "edt-solver"
                 if not arm_bin.exists():
                     raise FileNotFoundError(f"Missing compiled edt-solver binary for arm '{arm_label}': {arm_bin}")
-                arm_enable = str(arm.get("enable") or "").strip() or None
                 arm_disable = str(arm.get("disable") or "").strip() or None
-                arm_specs.append((arm_label, "edt-solver", arm_bin, arm_enable, arm_disable))
+                arm_specs.append((arm_label, "edt-solver", arm_bin, arm_disable))
         else:
             solver_bin = Path(REMOTE_CARGO_MOUNT) / "builds" / build_key / "edt-solver"
             if "edt-solver" in solvers and not solver_bin.exists():
@@ -767,7 +766,6 @@ if modal is not None:
                         solver,
                         solver,
                         solver_bin if remote_bench.is_rust_solver_name(solver) else None,
-                        None,
                         None,
                     )
                 )
@@ -787,7 +785,7 @@ if modal is not None:
         plain_mps_path: Path | None = None
 
         try:
-            for label, solver, cur_bin, arm_enable, arm_disable in arm_specs:
+            for label, solver, cur_bin, arm_disable in arm_specs:
                 ckpt_path = per_inst_dir / f"{label}.result.json"
                 if ckpt_path.exists() and not force:
                     existing = json.loads(ckpt_path.read_text(encoding="utf-8"))
@@ -829,7 +827,6 @@ if modal is not None:
                     artifacts_dir=arm_art_dir,
                     artifact_name=inst,
                     disable=arm_disable,
-                    enable=arm_enable,
                 )
                 res.solver = label
                 if res.raw_trace_path:
@@ -1004,12 +1001,12 @@ if modal is not None:
         max_instances: int = 0,
         rival_gap: float = -1.0,
         base_build_key: str = "",
-        arms_enable: str = "",
+        arms_disable: str = "",
         force: bool = False,
         download_dir: str = "benchmarks/results/latest",
     ) -> None:
-        parsed_enable_arms = parse_arms_enable(arms_enable) if arms_enable.strip() else []
-        solver_list = [a["label"] for a in parsed_enable_arms] if parsed_enable_arms else parse_solver_list(solvers)
+        parsed_disable_arms = parse_arms_disable(arms_disable) if arms_disable.strip() else []
+        solver_list = [a["label"] for a in parsed_disable_arms] if parsed_disable_arms else parse_solver_list(solvers)
         if mode == "smoke" and not instances and not panel:
             panel = "smoke"
         eff_rival_gap = rival_gap if rival_gap >= 0.0 else None
@@ -1071,8 +1068,8 @@ if modal is not None:
                 raise SystemExit("--base-build-key is required for --mode ab")
             solver_list = ["base", "cand"]
         elif mode == "arms":
-            if not parsed_enable_arms:
-                raise SystemExit("--arms-enable is required for --mode arms")
+            if not parsed_disable_arms:
+                raise SystemExit("--arms-disable is required for --mode arms")
 
         effective_run_id = run_id or make_run_id(tier, time_limit, mode)
         inst_files = resolve_instance_filenames(
@@ -1107,10 +1104,9 @@ if modal is not None:
                 {
                     "label": a["label"],
                     "build_key": build_key,
-                    "enable": a["enable"],
                     "disable": a["disable"],
                 }
-                for a in parsed_enable_arms
+                for a in parsed_disable_arms
             ]
         else:
             base_arms_payload = None

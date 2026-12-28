@@ -1,6 +1,7 @@
-//! Integration, determinism, and soundness tests for `Component::HeurRootBudget`.
+//! Integration, determinism, soundness, and paranoia tests for the budgeted root heuristic waterfall.
 
 use edt_solver_core::index::ColIdx;
+use edt_solver_core::paranoia::DebugSolution;
 use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use edt_solver_core::search::heuristics::verify_original_solution;
 use edt_solver_core::solve::{SolveConfig, solve_mip};
@@ -77,65 +78,17 @@ fn make_coupled_mixed_mip(name: &str, sense: ObjSense, n_bin: usize, m: usize) -
 }
 
 #[test]
-fn heur_root_budget_default_off_matches_explicit_disable() {
-    let prob = make_coupled_mixed_mip("heur_root_budget_off", ObjSense::Minimize, 32, 8);
-    let out_def = solve_mip(
-        &prob,
-        &SolveConfig {
-            deterministic: true,
-            work_limit: Some(5_000_000),
-            seed: 42,
-            ..SolveConfig::default()
-        },
-    );
-    let mut expl_off = SolverToggles::default();
-    expl_off.disable(Component::HeurRootBudget);
-    let out_off = solve_mip(
-        &prob,
-        &SolveConfig {
-            deterministic: true,
-            work_limit: Some(5_000_000),
-            seed: 42,
-            toggles: expl_off,
-            ..SolveConfig::default()
-        },
-    );
-    assert_eq!(out_def.stats.status, out_off.stats.status);
-    assert_eq!(out_def.stats.primal_bound, out_off.stats.primal_bound);
-    assert_eq!(out_def.stats.dual_bound, out_off.stats.dual_bound);
-    assert_eq!(out_def.stats.nodes, out_off.stats.nodes);
-    assert_eq!(out_def.stats.lp_iters, out_off.stats.lp_iters);
-    assert_eq!(out_def.stats.work_units, out_off.stats.work_units);
-}
-
-#[test]
-fn heur_root_budget_solves_verified_and_deterministic_across_repeated_runs() {
-    let toggles = SolverToggles::from_cli_csvs(None, Some("heur_root_budget"));
-    assert!(toggles.is_ok());
-    let Ok(toggles) = toggles else {
-        return;
-    };
-    assert!(toggles.is_enabled(Component::HeurRootBudget));
+fn budgeted_root_waterfall_solves_verified_deterministic_and_paranoia_checked() {
+    assert_eq!(Component::parse("heur_root_budget"), None);
 
     for (name, sense) in [
         ("heur_root_budget_min", ObjSense::Minimize),
         ("heur_root_budget_max", ObjSense::Maximize),
     ] {
         let prob = make_coupled_mixed_mip(name, sense, 28, 7);
-        let base_out = solve_mip(
-            &prob,
-            &SolveConfig {
-                deterministic: true,
-                seed: 42,
-                ..SolveConfig::default()
-            },
-        );
-        assert_eq!(base_out.stats.status, SolveStatus::Optimal);
-
         let cfg = SolveConfig {
             deterministic: true,
             seed: 42,
-            toggles: toggles.clone(),
             ..SolveConfig::default()
         };
         let out_a = solve_mip(&prob, &cfg);
@@ -154,31 +107,44 @@ fn heur_root_budget_solves_verified_and_deterministic_across_repeated_runs() {
         if let Some(sol) = sol {
             let verified_obj = verify_original_solution(&prob, &sol.values);
             assert!(verified_obj.is_some());
-            if let (Some(v_obj), Some(p_obj), Some(base_obj)) = (
-                verified_obj,
-                out_a.stats.primal_bound,
-                base_out.stats.primal_bound,
-            ) {
+            if let (Some(v_obj), Some(p_obj)) = (verified_obj, out_a.stats.primal_bound) {
                 assert!((v_obj - p_obj).abs() < 1e-6);
-                assert!((p_obj - base_obj).abs() < 1e-6);
+            }
+
+            let dbg = DebugSolution::new(sol.values.clone(), 1e-6);
+            let out_paranoia = solve_mip(
+                &prob,
+                &SolveConfig {
+                    debug_solution: Some(dbg),
+                    ..cfg.clone()
+                },
+            );
+            assert_eq!(out_paranoia.stats.status, SolveStatus::Optimal);
+            assert_eq!(out_paranoia.stats.primal_bound, out_a.stats.primal_bound);
+            assert_eq!(out_paranoia.stats.dual_bound, out_a.stats.dual_bound);
+        }
+
+        let no_heur = SolverToggles::from_disable_csv("rounding,diving,feas_jump,local_mip,rens");
+        assert!(no_heur.is_ok());
+        if let Ok(toggles) = no_heur {
+            let out_ablate = solve_mip(&prob, &SolveConfig { toggles, ..cfg });
+            assert_eq!(out_ablate.stats.status, SolveStatus::Optimal);
+            if let (Some(p_def), Some(p_ab)) =
+                (out_a.stats.primal_bound, out_ablate.stats.primal_bound)
+            {
+                assert!((p_def - p_ab).abs() < 1e-6);
             }
         }
     }
 }
 
 #[test]
-fn heur_root_budget_work_limited_repeatability_and_verified_primal() {
-    let toggles = SolverToggles::from_cli_csvs(None, Some("heur_root_budget"));
-    assert!(toggles.is_ok());
-    let Ok(toggles) = toggles else {
-        return;
-    };
+fn budgeted_root_waterfall_work_limited_repeatability_and_verified_primal() {
     let prob = make_coupled_mixed_mip("heur_root_budget_worklim", ObjSense::Minimize, 40, 10);
     let cfg = SolveConfig {
         deterministic: true,
         work_limit: Some(8_000_000),
         seed: 7,
-        toggles,
         ..SolveConfig::default()
     };
     let out_a = solve_mip(&prob, &cfg);

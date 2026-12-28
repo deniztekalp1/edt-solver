@@ -100,9 +100,6 @@ struct SolveArgs {
     /// Comma-separated list of solver components to disable for A/B ablations.
     #[arg(long)]
     disable: Option<String>,
-    /// Comma-separated list of opt-in solver components to enable.
-    #[arg(long)]
-    enable: Option<String>,
     /// Write primal solution in MIPLIB `.sol` format.
     #[arg(long)]
     sol_out: Option<PathBuf>,
@@ -291,7 +288,10 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         None => None,
     };
 
-    let toggles = SolverToggles::from_cli_csvs(args.disable.as_deref(), args.enable.as_deref())?;
+    let toggles = args.disable.as_deref().map_or_else(
+        || Ok(SolverToggles::default()),
+        SolverToggles::from_disable_csv,
+    )?;
 
     if args.gpu && !args.quiet && !cfg!(feature = "gpu") {
         eprintln!(
@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_enable_and_disable_flags() {
+    fn cli_parses_disable_and_rejects_removed_enable_flag() {
         use super::{Cli, Command};
         use clap::Parser;
         use edt_solver_core::toggles::{Component, SolverToggles};
@@ -720,30 +720,40 @@ mod tests {
             "edt-solver",
             "solve",
             "dummy.mps",
-            "--enable",
-            "row_aggregation",
             "--disable",
-            "row_aggregation_cleanup",
+            "row_aggregation_cleanup,heur_adaptive_fix_rate",
         ]);
-        assert!(parsed.is_ok(), "failed to parse --enable: {parsed:?}");
+        assert!(parsed.is_ok(), "failed to parse --disable: {parsed:?}");
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => {
-                    assert_eq!(args.enable.as_deref(), Some("row_aggregation"));
-                    assert_eq!(args.disable.as_deref(), Some("row_aggregation_cleanup"));
-                    let toggles = SolverToggles::from_cli_csvs(
+                    assert_eq!(
                         args.disable.as_deref(),
-                        args.enable.as_deref(),
+                        Some("row_aggregation_cleanup,heur_adaptive_fix_rate")
+                    );
+                    let toggles = args.disable.as_deref().map_or_else(
+                        || Ok(SolverToggles::default()),
+                        SolverToggles::from_disable_csv,
                     );
                     assert!(toggles.is_ok());
                     if let Ok(t) = toggles {
                         assert!(t.is_enabled(Component::RowAggregation));
                         assert!(!t.is_enabled(Component::RowAggregationCleanup));
+                        assert!(!t.is_enabled(Component::HeurAdaptiveFixRate));
                     }
                 }
                 other => assert!(matches!(other, Command::Solve(_))),
             }
         }
+
+        let rejected = Cli::try_parse_from([
+            "edt-solver",
+            "solve",
+            "dummy.mps",
+            "--enable",
+            "row_aggregation",
+        ]);
+        assert!(rejected.is_err(), "--enable flag must be rejected by clap");
     }
 
     #[test]

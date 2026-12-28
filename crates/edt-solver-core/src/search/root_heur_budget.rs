@@ -1,7 +1,7 @@
+use super::root_dispatch::dispatch;
 use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic};
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
-use crate::search::rins_two_round::run_root_rins_two_round;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{
     ROOT_POLISH_MIN_GAP, accept_root, heur_time_scale, root_heur_ctx, run_root_feas_pump,
@@ -190,30 +190,20 @@ pub(super) fn run_budgeted_root_heuristics_phase(
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
-    let scale = heur_time_scale(env);
     let inc_before_phase = st.inc.min_obj();
-    let init_caps =
+    let initial =
         RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, inc_before_phase.is_some());
-    let has_cont = iter.has_continuous;
-    run_capped_lp_heur(
+    let available = dispatch(
         env,
         st,
         iter,
-        (Component::Rounding, HeurPhase::RootPostCut, "root:rounding"),
-        (
-            false,
-            0.4 * scale,
-            env.config.seed.wrapping_add(u64::from(restart_idx) * 13),
-            inc_before_phase,
-            init_caps.post_cut_round_cap,
-        ),
-        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
+        restart_idx,
+        (initial.post_cut_round_cap, initial.post_cut_dive_cap),
     );
-
-    run_root_rins_two_round(env, st, iter, restart_idx);
-
-    let caps = RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj().is_some());
-    if !root_gap_closed(st) {
+    let mut caps =
+        RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj().is_some());
+    caps.post_cut_dive_cap = caps.post_cut_dive_cap.min(available);
+    if caps.post_cut_dive_cap > 0 && !root_gap_closed(st) {
         run_budgeted_root_diving_phase(env, st, iter, restart_idx, caps);
     }
 
@@ -347,6 +337,7 @@ fn run_budgeted_feas_jump(
     };
     let best_min_snap = st.inc.min_obj();
     let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
+    let _work_guard = crate::work::WorkStopGuard::new(work_budget);
     run_recorded_heuristic(
         Component::FeasJump,
         env.config.toggles.is_enabled(Component::FeasJump),
@@ -362,7 +353,7 @@ fn run_budgeted_feas_jump(
                 Some(&mut iter.lean_solver),
                 FeasJumpConfig {
                     max_work_ops: work_budget,
-                    budget: env.budget.sub_budget(cap_s),
+                    budget: env.budget.sub_budget_with_work(cap_s, work_budget),
                     seed: env.config.seed.wrapping_add(733),
                     best_min_obj: best_min_snap,
                 },
@@ -416,7 +407,6 @@ fn run_budgeted_incumbent_polish(
     inc_before_phase: Option<f64>,
     caps: RootHeurWorkBudget,
 ) {
-    run_root_rins_two_round(env, st, iter, restart_idx);
     let scale = heur_time_scale(env);
     run_root_rins_dive(env, st, iter, restart_idx, Some(caps.polish_cap));
 

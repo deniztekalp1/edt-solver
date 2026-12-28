@@ -71,7 +71,10 @@ impl FixRateAdapter {
                 let base = actual.or(self.target_fix_pct).unwrap_or(95.0);
                 self.target_fix_pct = Some((base - 15.0).clamp(MIN_FIX_PCT, 80.0));
             }
-            HeurOutcome::FeasibleNoImprove | HeurOutcome::TimeLimit | HeurOutcome::NoSolution => {}
+            HeurOutcome::AlreadyExhausted
+            | HeurOutcome::FeasibleNoImprove
+            | HeurOutcome::TimeLimit
+            | HeurOutcome::NoSolution => {}
         }
     }
 
@@ -232,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_fix_rate_default_off_invariant_and_enabled_deterministic() {
+    fn adaptive_fix_rate_default_on_and_disable_toggle_are_optimal_and_deterministic() {
         use crate::index::ColIdx;
         use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
         use crate::solve::{SolveConfig, solve_mip};
@@ -270,45 +273,47 @@ mod tests {
             rows,
         );
 
-        let def_out = solve_mip(&prob, &SolveConfig::default());
-        let mut disabled_toggles = SolverToggles::default();
-        disabled_toggles.disable(Component::HeurAdaptiveFixRate);
-        let dis_out = solve_mip(
+        let def_toggles = SolverToggles::default();
+        assert!(def_toggles.is_enabled(Component::HeurAdaptiveFixRate));
+        let def_a = solve_mip(&prob, &SolveConfig::default());
+        let def_b = solve_mip(&prob, &SolveConfig::default());
+        assert_eq!(def_a.stats.status, SolveStatus::Optimal);
+        assert_eq!(def_a.stats.status, def_b.stats.status);
+        assert_eq!(def_a.stats.primal_bound, def_b.stats.primal_bound);
+        assert_eq!(def_a.stats.nodes, def_b.stats.nodes);
+        assert_eq!(def_a.stats.lp_iters, def_b.stats.lp_iters);
+        assert_eq!(
+            def_a.solution.as_ref().map(|s| &s.values),
+            def_b.solution.as_ref().map(|s| &s.values)
+        );
+
+        let disabled_toggles = SolverToggles::from_disable_csv("heur_adaptive_fix_rate");
+        assert!(disabled_toggles.is_ok());
+        let Ok(disabled_toggles) = disabled_toggles else {
+            return;
+        };
+        assert!(!disabled_toggles.is_enabled(Component::HeurAdaptiveFixRate));
+        let dis_a = solve_mip(
+            &prob,
+            &SolveConfig {
+                toggles: disabled_toggles.clone(),
+                ..SolveConfig::default()
+            },
+        );
+        let dis_b = solve_mip(
             &prob,
             &SolveConfig {
                 toggles: disabled_toggles,
                 ..SolveConfig::default()
             },
         );
-        assert_eq!(def_out.stats.status, SolveStatus::Optimal);
-        assert_eq!(def_out.stats.status, dis_out.stats.status);
-        assert_eq!(def_out.stats.primal_bound, dis_out.stats.primal_bound);
-        assert_eq!(def_out.stats.nodes, dis_out.stats.nodes);
-        assert_eq!(def_out.stats.lp_iters, dis_out.stats.lp_iters);
-
-        let mut enabled_toggles = SolverToggles::default();
-        enabled_toggles.enable(Component::HeurAdaptiveFixRate);
-        let en_a = solve_mip(
-            &prob,
-            &SolveConfig {
-                toggles: enabled_toggles.clone(),
-                ..SolveConfig::default()
-            },
-        );
-        let en_b = solve_mip(
-            &prob,
-            &SolveConfig {
-                toggles: enabled_toggles,
-                ..SolveConfig::default()
-            },
-        );
-        assert_eq!(en_a.stats.status, SolveStatus::Optimal);
-        assert_eq!(en_a.stats.primal_bound, def_out.stats.primal_bound);
-        assert_eq!(en_a.stats.nodes, en_b.stats.nodes);
-        assert_eq!(en_a.stats.lp_iters, en_b.stats.lp_iters);
+        assert_eq!(dis_a.stats.status, SolveStatus::Optimal);
+        assert_eq!(dis_a.stats.primal_bound, def_a.stats.primal_bound);
+        assert_eq!(dis_a.stats.nodes, dis_b.stats.nodes);
+        assert_eq!(dis_a.stats.lp_iters, dis_b.stats.lp_iters);
         assert_eq!(
-            en_a.solution.as_ref().map(|s| &s.values),
-            en_b.solution.as_ref().map(|s| &s.values)
+            dis_a.solution.as_ref().map(|s| &s.values),
+            dis_b.solution.as_ref().map(|s| &s.values)
         );
     }
 }

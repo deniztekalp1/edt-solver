@@ -1079,7 +1079,6 @@ def run_rust_solver(
     *,
     solver_bin: Path | None = None,
     disable: str | None = None,
-    enable: str | None = None,
     deterministic: bool = False,
     node_limit: int | None = None,
     lp_iteration_limit: int | None = None,
@@ -1116,8 +1115,6 @@ def run_rust_solver(
         cmd.extend(["--heartbeat-s", str(heartbeat_s)])
     if disable:
         cmd.extend(["--disable", disable])
-    if enable:
-        cmd.extend(["--enable", enable])
     if deterministic:
         cmd.append("--deterministic")
     if node_limit is not None:
@@ -2608,7 +2605,6 @@ def eval_one(
     artifacts_dir: Path | None = None,
     artifact_name: str | None = None,
     disable: str | None = None,
-    enable: str | None = None,
 ) -> RunResult:
     inst = instance_name(mps)
     adapter = SOLVER_ADAPTERS[solver_name]
@@ -2620,8 +2616,6 @@ def eval_one(
                 rust_kwargs["solver_bin"] = solver_bin
             if disable:
                 rust_kwargs["disable"] = disable
-            if enable:
-                rust_kwargs["enable"] = enable
             res, sol_path = adapter(mps, time_limit, seed, workdir, **rust_kwargs)
         elif rival_gap is not None and solver_name in ("highs", "scip", "popso"):
             res, sol_path = adapter(mps, time_limit, seed, workdir, rival_gap=rival_gap)

@@ -21,6 +21,7 @@ pub enum HeurOutcome {
     TimeLimit,
     CompactCapExceeded,
     SkippedNoDisagreement,
+    AlreadyExhausted,
     NoSolution,
 }
 
@@ -49,6 +50,9 @@ pub struct HeurCallRecord {
     pub compact_vars: usize,
     #[serde(default)]
     pub compact_nnz: usize,
+    /// Child status before parent verification and incumbent acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<SolveStatus>,
     pub outcome: HeurOutcome,
     #[serde(default)]
     pub primal_before: Option<f64>,

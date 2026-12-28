@@ -233,15 +233,6 @@ pub(super) fn run_pre_lp_local_mip(
     dispatch_local_mip(env, st, lean_lp, None, None, cfg);
 }
 
-pub(super) fn run_root_local_mip(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    scale: f64,
-) {
-    run_root_local_mip_capped(env, st, iter, scale, 0.05, None);
-}
-
 pub(super) fn run_root_local_mip_capped(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -437,12 +428,12 @@ where
 pub(super) fn run_root_rins_submip_loop(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
-    iter: &RootIterData,
+    iter: &mut RootIterData,
     restart_idx: u32,
     second_pass_min_gap: f64,
     work_cap: Option<u64>,
 ) {
-    if work_cap == Some(0) {
+    if !env.config.toggles.is_enabled(Component::RinsSubmip) || work_cap == Some(0) {
         return;
     }
     let adaptive = env.config.allow_submip
@@ -471,15 +462,22 @@ pub(super) fn run_root_rins_submip_loop(
             .seed
             .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
         let target = adaptive.then(|| st.rins_fix_adapter.target()).flatten();
+        let allowance = iter.rins.remaining.min(work_cap.unwrap_or(u64::MAX));
+        if allowance == 0 || env.budget.is_stopped() {
+            return;
+        }
+        let before = crate::work::current();
         let res = run_root_submip(
             env,
             st,
             iter,
             Component::RinsSubmip,
             (80, (rem_total * 0.10).min(0.30 * scale), seed),
-            work_cap,
+            Some(allowance),
             |req, iters, sub_lp| try_rins_submip_with_target(req, &inc_sol, target, iters, sub_lp),
         );
+        iter.rins
+            .charge(crate::work::current().saturating_sub(before));
         if adaptive && rins_enabled {
             st.rins_fix_adapter
                 .record_outcome(res.outcome, res.fixing_rate_pct);
@@ -496,15 +494,6 @@ pub(super) fn run_root_rins_submip_loop(
             break;
         }
     }
-}
-
-pub(super) fn run_root_rins_submip_polish(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &RootIterData,
-    restart_idx: u32,
-) {
-    run_root_rins_submip_loop(env, st, iter, restart_idx, 0.02, None);
 }
 
 pub(super) fn run_root_1opt_polish(

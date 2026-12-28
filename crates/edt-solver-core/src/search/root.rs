@@ -131,8 +131,9 @@ pub(super) struct RootIterData {
     pub(super) has_continuous: bool,
     pub(super) symmetry: SymmetryData,
     pub(super) root_lp_work: u64,
+    pub(super) initial_incumbent: Option<f64>,
     pub(super) pre_cut_primal: Option<Vec<f64>>,
-    pub(super) rins_two_round_ran: bool,
+    pub(super) rins: super::rins_two_round::RootRins,
 }
 
 fn paranoia_check_root_state(
@@ -371,7 +372,7 @@ fn solve_root_lp_phase(
 
     let lp_solver = lean_solver.clone();
     let t = &env.config.toggles;
-    let pre_cut_primal = (t.is_enabled(Component::RinsTwoRound)
+    let pre_cut_primal = (t.is_enabled(Component::RinsSubmip)
         && t.rins_two_round_config().use_pre_cut_lp)
         .then(|| root_sol.primal.clone());
     Ok(RootIterData {
@@ -386,8 +387,9 @@ fn solve_root_lp_phase(
         has_continuous,
         symmetry,
         root_lp_work,
+        initial_incumbent: st.inc.verified_min_obj(),
         pre_cut_primal,
-        rins_two_round_ran: false,
+        rins: super::rins_two_round::RootRins::new(t.rins_two_round_config().round_work_cap),
     })
 }
 
