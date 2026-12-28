@@ -112,6 +112,7 @@ impl DualSimplexSolver {
         if already_factored {
             let status_changed = self.var_status != parent_basis.var_status;
             self.var_status.copy_from_slice(&parent_basis.var_status);
+            self.sync_move_dir();
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
             {
@@ -123,6 +124,7 @@ impl DualSimplexSolver {
         } else {
             self.basic_vars.copy_from_slice(&parent_basis.basic_vars);
             self.var_status.copy_from_slice(&parent_basis.var_status);
+            self.sync_move_dir();
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
             {
@@ -182,6 +184,7 @@ impl DualSimplexSolver {
         self.basic_vars.copy_from_slice(&snapshot.basic_vars);
         self.sync_basic_bounds();
         self.var_status.copy_from_slice(&snapshot.var_status);
+        self.sync_move_dir();
         self.x_basic.copy_from_slice(&snapshot.x_basic);
         self.dual_y.copy_from_slice(&snapshot.dual_y);
         self.reduced_costs.copy_from_slice(&snapshot.reduced_costs);

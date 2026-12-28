@@ -9,12 +9,14 @@ mod cholesky_sym;
 pub mod crossover;
 mod dual_feas;
 pub mod dual_simplex;
+mod leaving_row;
 pub mod lu;
 pub(crate) mod lu_adaptive;
 pub(crate) mod lu_arena;
 pub mod model;
 mod pricing;
 pub mod probe;
+mod ratio_test;
 pub(crate) mod safe_dual;
 mod safe_dual_csr;
 

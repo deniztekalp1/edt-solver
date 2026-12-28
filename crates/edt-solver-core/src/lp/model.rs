@@ -40,7 +40,7 @@ pub struct ScaledLpModel {
 
     // Sparse CSR matrix (unscaled `orig_row_vals` and Ruiz-scaled `row_vals`).
     row_starts: Vec<usize>,
-    row_cols: Vec<usize>,
+    row_cols: Vec<u32>,
     orig_row_vals: Vec<f64>,
     row_vals: Vec<f64>,
 
@@ -139,11 +139,11 @@ impl ScaledLpModel {
             + self.base_cost.len()
             + self.base_lb.len()
             + self.base_ub.len();
-        let vec_usize = self.col_starts.len()
-            + self.col_rows.len()
-            + self.row_starts.len()
-            + self.row_cols.len();
-        std::mem::size_of::<Self>() + vec_f64 * f64_sz + vec_usize * usize_sz
+        let vec_usize = self.col_starts.len() + self.col_rows.len() + self.row_starts.len();
+        std::mem::size_of::<Self>()
+            + vec_f64 * f64_sz
+            + vec_usize * usize_sz
+            + self.row_cols.len() * std::mem::size_of::<u32>()
     }
 
     /// Constructs a shared immutable [`ScaledLpModel`] with optional power-of-two Ruiz scaling.
@@ -184,7 +184,7 @@ impl ScaledLpModel {
             orig_col_vals: lp.col_vals.clone(),
             col_vals,
             row_starts: lp.row_starts.clone(),
-            row_cols: lp.row_cols.clone(),
+            row_cols: lp.row_cols.iter().map(|&c| c as u32).collect(),
             orig_row_vals: lp.row_vals.clone(),
             row_vals,
             base_cost,
@@ -341,10 +341,10 @@ impl ScaledLpModel {
         &self.row_starts
     }
 
-    /// CSR column index array (`len == nnz`).
+    /// CSR column index array (`len == nnz`, 32-bit indices for half memory traffic).
     #[inline]
     #[must_use]
-    pub fn row_cols(&self) -> &[usize] {
+    pub fn row_cols(&self) -> &[u32] {
         &self.row_cols
     }
 
@@ -647,7 +647,7 @@ mod tests {
                 .zip(&lp.row_vals[range.clone()])
                 .zip(&model.row_vals()[range])
             {
-                let expected = orig_v * rs * model.col_scale()[c];
+                let expected = orig_v * rs * model.col_scale()[c as usize];
                 assert_eq!(scaled_v.to_bits(), expected.to_bits());
             }
         }

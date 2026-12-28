@@ -133,10 +133,10 @@ impl BatchedPrimalModel {
         let col_scale = scaled.col_scale();
 
         let row_starts: Vec<u32> = scaled.row_starts().iter().map(|&p| p as u32).collect();
-        let row_cols: Vec<u32> = scaled.row_cols().iter().map(|&c| c as u32).collect();
+        let row_cols: Vec<u32> = scaled.row_cols().to_vec();
         let mut row_vals = Vec::with_capacity(nnz);
         for (&c, &v) in scaled.row_cols().iter().zip(scaled.row_vals().iter()) {
-            let cs = col_scale.get(c).copied().unwrap_or(1.0);
+            let cs = col_scale.get(c as usize).copied().unwrap_or(1.0);
             row_vals.push((v / cs) as f32);
         }
 

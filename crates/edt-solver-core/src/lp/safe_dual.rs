@@ -21,7 +21,7 @@ pub(crate) struct SafeDualInput<'a> {
     pub(crate) col_rows: &'a [usize],
     pub(crate) col_vals: &'a [f64],
     pub(crate) row_starts: &'a [usize],
-    pub(crate) row_cols: &'a [usize],
+    pub(crate) row_cols: &'a [u32],
     pub(crate) row_vals: &'a [f64],
 }
 
@@ -768,7 +768,7 @@ mod tests {
         let col_rows = [0, 1, 0, 2, 1, 2, 0, 2];
         let col_vals = [1.5, -2.0, 0.5, 3.0, -1.0, 4.0, 2.0, -0.25];
         let row_starts = [0, 3, 5, 8];
-        let row_cols = [0, 1, 3, 0, 2, 1, 2, 3];
+        let row_cols = [0u32, 1, 3, 0, 2, 1, 2, 3];
         let row_vals = [1.5, 0.5, 2.0, -2.0, -1.0, 3.0, 4.0, -0.25];
         let obj = [1.0, -2.0, 3.0, 0.5];
         let col_lb = [0.0, -1.0, 0.0, 0.0];

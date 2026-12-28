@@ -253,14 +253,14 @@ impl DualSimplexSolver {
                         && (self.ub[v] - self.lb[v]).abs() > 1e-12
                         && self.reduced_costs[v] < -d_tol =>
                 {
-                    self.var_status[v] = VarStatus::AT_UPPER;
+                    self.set_var_status(v, VarStatus::AT_UPPER);
                 }
                 VarStatus::AT_UPPER
                     if self.lb[v].is_finite()
                         && (self.ub[v] - self.lb[v]).abs() > 1e-12
                         && self.reduced_costs[v] > d_tol =>
                 {
-                    self.var_status[v] = VarStatus::AT_LOWER;
+                    self.set_var_status(v, VarStatus::AT_LOWER);
                 }
                 _ => {}
             }
