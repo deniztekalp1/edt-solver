@@ -172,4 +172,107 @@ impl DualSimplexSolver {
             }
         }
     }
+
+    pub(super) fn ftran_var_col_maybe_joint_tau(&mut self, var: usize) -> Option<usize> {
+        let n = self.model.num_cols();
+        let col_len = if var < n {
+            let cs = self.model.col_starts();
+            cs[var + 1] - cs[var]
+        } else {
+            1
+        };
+        if self
+            .factor
+            .prefer_joint_dense_ftran(col_len, self.rho.len())
+        {
+            if var < n {
+                let col_starts = self.model.col_starts();
+                let col_rows = self.model.col_rows();
+                let col_vals = self.model.col_vals();
+                self.col_entries.clear();
+                for pos in col_starts[var]..col_starts[var + 1] {
+                    self.col_entries.push((col_rows[pos], col_vals[pos]));
+                }
+                let tnnz = self.factor.ftran_col_and_tau_dense(
+                    &self.col_entries,
+                    &self.rho.indices,
+                    &self.rho.values,
+                    &mut self.alpha_q,
+                    &mut self.tau_at_alpha,
+                );
+                return Some(tnnz);
+            }
+            let r = var - n;
+            let col_entries = [(r, -1.0)];
+            let tnnz = self.factor.ftran_col_and_tau_dense(
+                &col_entries,
+                &self.rho.indices,
+                &self.rho.values,
+                &mut self.alpha_q,
+                &mut self.tau_at_alpha,
+            );
+            return Some(tnnz);
+        }
+        self.ftran_var_col(var);
+        None
+    }
+
+    pub(super) fn apply_primal_dse_update(
+        &mut self,
+        p: usize,
+        delta_xq: f64,
+        inv_piv: f64,
+        rho_norm_sq: f64,
+        tau_aligned: bool,
+    ) {
+        let p_tol = self.config.primal_tol;
+        if tau_aligned {
+            for ((&idx, &a_i), &t_i) in self
+                .alpha_q
+                .indices
+                .iter()
+                .zip(self.alpha_q.values.iter())
+                .zip(self.tau_at_alpha.iter())
+            {
+                if idx != p {
+                    let x_new = self.x_basic[idx] - a_i * delta_xq;
+                    self.x_basic[idx] = x_new;
+                    let r = a_i * inv_piv;
+                    self.dse_weights[idx] =
+                        (self.dse_weights[idx] - 2.0 * r * t_i + r * r * rho_norm_sq).max(1e-4);
+                    if !self.in_infeas[idx]
+                        && (x_new < self.basic_lb[idx] - p_tol
+                            || x_new > self.basic_ub[idx] + p_tol)
+                    {
+                        self.in_infeas[idx] = true;
+                        self.infeas_rows.push(idx);
+                    }
+                }
+            }
+        } else {
+            for (&i, &v) in self.tau.indices.iter().zip(self.tau.values.iter()) {
+                self.tau_dense[i] = v;
+            }
+            for (&idx, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
+                if idx != p {
+                    let x_new = self.x_basic[idx] - a_i * delta_xq;
+                    self.x_basic[idx] = x_new;
+                    let r = a_i * inv_piv;
+                    self.dse_weights[idx] = (self.dse_weights[idx] - 2.0 * r * self.tau_dense[idx]
+                        + r * r * rho_norm_sq)
+                        .max(1e-4);
+                    if !self.in_infeas[idx]
+                        && (x_new < self.basic_lb[idx] - p_tol
+                            || x_new > self.basic_ub[idx] + p_tol)
+                    {
+                        self.in_infeas[idx] = true;
+                        self.infeas_rows.push(idx);
+                    }
+                }
+            }
+            for &i in &self.tau.indices {
+                self.tau_dense[i] = 0.0;
+            }
+        }
+    }
 }

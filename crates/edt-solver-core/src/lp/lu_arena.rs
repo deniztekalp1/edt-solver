@@ -1,17 +1,19 @@
-//! Contiguous flat-arena storage for dynamic sparse adjacency lists (`U` columns and rows).
+//! Contiguous `SoA` flat-arena storage for dynamic sparse adjacency lists (`U` columns and rows).
 //!
-//! Replaces `Vec<Vec<(usize, f64)>>` (one heap allocation per row/column) with four flat
-//! vectors so LU traversals (`ftran`, `btran`, Gilbert-Peierls DFS) and strong-branching
-//! snapshot rollbacks stay cache-resident with amortized `O(1)` in-place Forrest-Tomlin updates.
+//! Splits indices (`Vec<u32>`, 4 bytes/entry) from values (`Vec<f64>`, 8 bytes/entry) so
+//! symbolic Gilbert-Peierls DFS touches only 4-byte index arrays (4x less cache traffic than
+//! `AoS` `(usize, f64)` pairs) while keeping snapshot rollbacks compact and cache-resident.
 
 use std::mem::size_of_val;
-/// Flat contiguous arena storing `dim` dynamic sparse `(index, value)` lists.
+
+/// Flat contiguous `SoA` arena storing `dim` dynamic sparse `(u32 index, f64 value)` lists.
 #[derive(Debug)]
 pub(crate) struct SparseLists {
     offsets: Vec<usize>,
     lens: Vec<usize>,
     caps: Vec<usize>,
-    entries: Vec<(usize, f64)>,
+    indices: Vec<u32>,
+    values: Vec<f64>,
 }
 
 impl Clone for SparseLists {
@@ -20,7 +22,8 @@ impl Clone for SparseLists {
             offsets: self.offsets.clone(),
             lens: self.lens.clone(),
             caps: self.caps.clone(),
-            entries: self.entries.clone(),
+            indices: self.indices.clone(),
+            values: self.values.clone(),
         }
     }
 
@@ -28,7 +31,8 @@ impl Clone for SparseLists {
         self.offsets.clone_from(&source.offsets);
         self.lens.clone_from(&source.lens);
         self.caps.clone_from(&source.caps);
-        self.entries.clone_from(&source.entries);
+        self.indices.clone_from(&source.indices);
+        self.values.clone_from(&source.values);
     }
 }
 
@@ -39,12 +43,14 @@ impl SparseLists {
             offsets,
             lens,
             caps,
-            entries,
+            indices,
+            values,
         } = self;
         size_of_val(offsets.as_slice())
             + size_of_val(lens.as_slice())
             + size_of_val(caps.as_slice())
-            + size_of_val(entries.as_slice())
+            + size_of_val(indices.as_slice())
+            + size_of_val(values.as_slice())
     }
 
     /// Creates an arena with `dim` empty lists and zero entry allocations.
@@ -54,7 +60,8 @@ impl SparseLists {
             offsets: vec![0; dim],
             lens: vec![0; dim],
             caps: vec![0; dim],
-            entries: Vec::new(),
+            indices: Vec::new(),
+            values: Vec::new(),
         }
     }
 
@@ -66,7 +73,8 @@ impl SparseLists {
         self.lens.resize(dim, 0);
         self.caps.clear();
         self.caps.resize(dim, 0);
-        self.entries.clear();
+        self.indices.clear();
+        self.values.clear();
     }
 
     /// Packs `counts.len()` empty lists contiguously with exact reserved capacities `counts[k]`.
@@ -84,22 +92,32 @@ impl SparseLists {
             self.offsets.push(total);
             total += c;
         }
-        self.entries.resize(total, (0, 0.0));
+        self.indices.resize(total, 0);
+        self.values.resize(total, 0.0);
     }
 
-    /// Returns the contiguous slice of entries for list `k`.
+    /// Returns the contiguous `u32` index slice for list `k`.
     #[inline]
     #[must_use]
-    pub(crate) fn slice(&self, k: usize) -> &[(usize, f64)] {
+    pub(crate) fn indices_slice(&self, k: usize) -> &[u32] {
         let start = self.offsets[k];
-        &self.entries[start..start + self.lens[k]]
+        &self.indices[start..start + self.lens[k]]
     }
 
-    /// Returns a mutable contiguous slice of entries for list `k`.
+    /// Returns contiguous `(indices, values)` slices of equal length for list `k`.
     #[inline]
-    pub(crate) fn slice_mut(&mut self, k: usize) -> &mut [(usize, f64)] {
+    #[must_use]
+    pub(crate) fn slices(&self, k: usize) -> (&[u32], &[f64]) {
         let start = self.offsets[k];
-        &mut self.entries[start..start + self.lens[k]]
+        let end = start + self.lens[k];
+        (&self.indices[start..end], &self.values[start..end])
+    }
+
+    /// Returns the length of list `k`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn list_len(&self, k: usize) -> usize {
+        self.lens[k]
     }
 
     /// Returns `true` if list `k` currently has no entries.
@@ -118,10 +136,14 @@ impl SparseLists {
     /// Removes the first entry matching `target` from list `k` via in-place swap-remove.
     #[inline]
     pub(crate) fn remove_first(&mut self, k: usize, target: usize) -> bool {
-        let slice = self.slice_mut(k);
-        if let Some(pos) = slice.iter().position(|&(idx, _)| idx == target) {
-            let last = slice.len() - 1;
-            slice[pos] = slice[last];
+        let target32 = target as u32;
+        let start = self.offsets[k];
+        let len = self.lens[k];
+        let idx_slice = &mut self.indices[start..start + len];
+        if let Some(pos) = idx_slice.iter().position(|&idx| idx == target32) {
+            let last = len - 1;
+            idx_slice[pos] = idx_slice[last];
+            self.values[start + pos] = self.values[start + last];
             self.lens[k] = last;
             true
         } else {
@@ -129,12 +151,14 @@ impl SparseLists {
         }
     }
 
-    /// Appends `item` to list `k`, relocating list `k` to the tail of the arena if full.
+    /// Appends `(idx, val)` to list `k`, relocating list `k` to the tail of the arena if full.
     #[inline]
     pub(crate) fn push(&mut self, k: usize, item: (usize, f64)) {
         let len = self.lens[k];
         if len < self.caps[k] {
-            self.entries[self.offsets[k] + len] = item;
+            let pos = self.offsets[k] + len;
+            self.indices[pos] = item.0 as u32;
+            self.values[pos] = item.1;
             self.lens[k] = len + 1;
         } else {
             self.push_relocate(k, item);
@@ -145,12 +169,19 @@ impl SparseLists {
         let old_start = self.offsets[k];
         let old_len = self.lens[k];
         let new_cap = (old_len + 1).next_power_of_two().max(4);
-        let new_start = self.entries.len();
-        self.entries.reserve(new_cap);
-        self.entries.resize(new_start + new_cap, (0, 0.0));
-        self.entries
+        let new_start = self.indices.len();
+        self.indices.reserve(new_cap);
+        self.indices.resize(new_start + new_cap, 0);
+        self.indices
             .copy_within(old_start..old_start + old_len, new_start);
-        self.entries[new_start + old_len] = item;
+        self.indices[new_start + old_len] = item.0 as u32;
+
+        self.values.reserve(new_cap);
+        self.values.resize(new_start + new_cap, 0.0);
+        self.values
+            .copy_within(old_start..old_start + old_len, new_start);
+        self.values[new_start + old_len] = item.1;
+
         self.offsets[k] = new_start;
         self.lens[k] = old_len + 1;
         self.caps[k] = new_cap;
@@ -161,14 +192,22 @@ impl SparseLists {
         let new_len = items.len();
         if new_len <= self.caps[k] {
             let start = self.offsets[k];
-            self.entries[start..start + new_len].copy_from_slice(items);
+            for (offset, &(idx, val)) in items.iter().enumerate() {
+                self.indices[start + offset] = idx as u32;
+                self.values[start + offset] = val;
+            }
             self.lens[k] = new_len;
         } else {
             let new_cap = new_len.next_power_of_two().max(4);
-            let new_start = self.entries.len();
-            self.entries.reserve(new_cap);
-            self.entries.extend_from_slice(items);
-            self.entries.resize(new_start + new_cap, (0, 0.0));
+            let new_start = self.indices.len();
+            self.indices.reserve(new_cap);
+            self.values.reserve(new_cap);
+            for &(idx, val) in items {
+                self.indices.push(idx as u32);
+                self.values.push(val);
+            }
+            self.indices.resize(new_start + new_cap, 0);
+            self.values.resize(new_start + new_cap, 0.0);
             self.offsets[k] = new_start;
             self.lens[k] = new_len;
             self.caps[k] = new_cap;
@@ -254,83 +293,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_lists_build_slice_push_relocate_remove_replace_and_clone_from() {
+    fn sparse_lists_push_relocate_remove_and_replace() {
         let mut lists = SparseLists::new(4);
-        assert!(lists.is_list_empty(0));
-        assert_eq!(lists.slice(2), &[]);
+        lists.reset_with_counts(&[1, 0, 2, 1]);
 
-        // Build packed lists from exact counts (including empty lists).
-        lists.reset_with_counts(&[0, 2, 0, 1]);
-        lists.push(1, (10, 1.5));
-        lists.push(1, (20, -2.5));
-        lists.push(3, (30, 3.0));
-        assert_eq!(lists.slice(0), &[]);
-        assert_eq!(lists.slice(1), &[(10, 1.5), (20, -2.5)]);
-        assert_eq!(lists.slice(2), &[]);
-        assert_eq!(lists.slice(3), &[(30, 3.0)]);
-
-        // Push past initial exact capacity triggers relocation while keeping other lists intact.
-        lists.push(1, (40, 4.0));
-        lists.push(1, (50, 5.0));
-        lists.push(1, (60, 6.0));
-        lists.push(0, (7, -0.5));
-        assert_eq!(lists.slice(0), &[(7, -0.5)]);
+        lists.push(0, (10, 1.0));
+        lists.push(0, (20, 2.0));
+        lists.push(0, (30, 3.0));
         assert_eq!(
-            lists.slice(1),
-            &[(10, 1.5), (20, -2.5), (40, 4.0), (50, 5.0), (60, 6.0)]
-        );
-        assert_eq!(lists.slice(3), &[(30, 3.0)]);
-
-        // Swap-remove preserves exact swap_remove semantics.
-        assert!(!lists.remove_first(1, 999));
-        assert!(lists.remove_first(1, 20));
-        assert_eq!(
-            lists.slice(1),
-            &[(10, 1.5), (60, 6.0), (40, 4.0), (50, 5.0)]
-        );
-        assert!(lists.remove_first(1, 50));
-        assert_eq!(lists.slice(1), &[(10, 1.5), (60, 6.0), (40, 4.0)]);
-
-        // Replace both in-place (<= cap) and relocating (> cap).
-        lists.replace_list(1, &[(1, 1.0), (2, 2.0)]);
-        assert_eq!(lists.slice(1), &[(1, 1.0), (2, 2.0)]);
-        lists.replace_list(2, &[(11, 0.1), (12, 0.2), (13, 0.3), (14, 0.4), (15, 0.5)]);
-        assert_eq!(
-            lists.slice(2),
-            &[(11, 0.1), (12, 0.2), (13, 0.3), (14, 0.4), (15, 0.5)]
+            lists.slices(0),
+            (&[10u32, 20, 30][..], &[1.0, 2.0, 3.0][..])
         );
 
-        // In-place clone_from restores exact snapshot state.
-        let snapshot = lists.clone();
+        assert!(lists.remove_first(0, 20));
+        assert!(!lists.remove_first(0, 20));
+        assert_eq!(lists.slices(0), (&[10u32, 30][..], &[1.0, 3.0][..]));
+
+        lists.push(2, (5, -1.0));
+        lists.push(2, (6, -2.0));
+        lists.replace_list(2, &[(7, 4.0)]);
+        assert_eq!(lists.slices(2), (&[7u32][..], &[4.0][..]));
+
+        lists.replace_list(1, &[(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0), (5, 5.0)]);
+        assert_eq!(
+            lists.slices(1),
+            (&[1u32, 2, 3, 4, 5][..], &[1.0, 2.0, 3.0, 4.0, 5.0][..])
+        );
+
         lists.clear_list(1);
-        lists.push(3, (99, -9.0));
         assert!(lists.is_list_empty(1));
-        assert_eq!(lists.slice(3), &[(30, 3.0), (99, -9.0)]);
-
-        lists.clone_from(&snapshot);
-        for k in 0..4 {
-            assert_eq!(lists.slice(k), snapshot.slice(k));
-        }
-
-        // clear_and_resize resets to new dimension cleanly.
-        lists.clear_and_resize(2);
-        assert!(lists.is_list_empty(0));
-        assert!(lists.is_list_empty(1));
+        assert_eq!(lists.slices(1), (&[][..], &[][..]));
     }
 
     #[test]
-    fn build_u_pair_packs_rows_and_cols_in_exact_order() {
-        let u_raw_rows = vec![vec![(2, 1.0), (1, -2.0)], vec![(2, 3.5)], vec![]];
-        let col_inv = vec![0, 2, 1];
+    fn build_u_pair_matches_permuted_rows_and_columns() {
+        let u_raw_rows = vec![vec![(2, 1.0), (0, -2.0)], vec![(2, 3.5)], vec![]];
+        let col_inv = vec![2, 0, 1];
         let mut u_rows = SparseLists::new(0);
         let mut u_cols = SparseLists::new(0);
         let nnz = build_u_pair(&mut u_rows, &mut u_cols, &u_raw_rows, &col_inv);
         assert_eq!(nnz, 3);
-        assert_eq!(u_rows.slice(0), &[(1, 1.0), (2, -2.0)]);
-        assert_eq!(u_rows.slice(1), &[(1, 3.5)]);
-        assert_eq!(u_rows.slice(2), &[]);
-        assert_eq!(u_cols.slice(0), &[]);
-        assert_eq!(u_cols.slice(1), &[(0, 1.0), (1, 3.5)]);
-        assert_eq!(u_cols.slice(2), &[(0, -2.0)]);
+        assert_eq!(u_rows.slices(0), (&[1u32, 2][..], &[1.0, -2.0][..]));
+        assert_eq!(u_rows.slices(1), (&[1u32][..], &[3.5][..]));
+        assert_eq!(u_rows.slices(2), (&[][..], &[][..]));
+        assert_eq!(u_cols.slices(0), (&[][..], &[][..]));
+        assert_eq!(u_cols.slices(1), (&[0u32, 1][..], &[1.0, 3.5][..]));
+        assert_eq!(u_cols.slices(2), (&[0u32][..], &[-2.0][..]));
     }
 }

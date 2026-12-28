@@ -282,10 +282,12 @@ impl BasisFactor {
     ) {
         let m = self.dim;
         let mut min_k = m;
+        let mut rhs_sig = 0u128;
         for &(r, v) in rhs_entries {
             if v != 0.0 {
                 let k = self.row_inv[r];
                 self.work[k] += v;
+                rhs_sig |= 1u128 << (k & 127);
                 if k < min_k {
                     min_k = k;
                 }
@@ -298,54 +300,7 @@ impl BasisFactor {
             return;
         }
 
-        let mut active_sig = 0u128;
-        for k in min_k..m {
-            let wk = self.work[k];
-            if wk == 0.0 {
-                continue;
-            }
-            active_sig |= 1u128 << (k & 127);
-            for idx in self.l_col_starts[k]..self.l_col_starts[k + 1] {
-                self.work[self.l_col_rows[idx]] -= self.l_col_vals[idx] * wk;
-            }
-        }
-
-        for s in 0..self.ft_eta_rows.len() {
-            if (active_sig & self.ft_eta_sigs[s]) == 0 {
-                continue;
-            }
-            let mut dot = 0.0_f64;
-            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
-                dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
-            }
-            if dot != 0.0 {
-                let row_s = self.ft_eta_rows[s];
-                self.work[row_s] -= dot;
-                active_sig |= 1u128 << (row_s & 127);
-            }
-        }
-
-        if save_spike {
-            self.last_spike.clear();
-            for k in 0..m {
-                let v = self.work[k];
-                if v.abs() > DROP_TOL {
-                    self.last_spike.push((k, v));
-                }
-            }
-        }
-
-        self.solve_u_dense_backward();
-
-        for k in 0..m {
-            let v = self.work[k];
-            if v != 0.0 {
-                self.work[k] = 0.0;
-                if v.abs() > DROP_TOL {
-                    out.push(self.col_perm[k], v);
-                }
-            }
-        }
+        self.finish_ftran_dense_from_work(min_k, rhs_sig, out, save_spike);
     }
 
     /// Direct zero-copy dense BTRAN for unit vector `e_{basis_pos}`, starting `U^T`
@@ -379,9 +334,11 @@ impl BasisFactor {
                     max_k = max_k.max(cur);
                     let zk = wk / self.u_diag[cur];
                     self.work[cur] = zk;
-                    for &(c, val) in self.u_rows.slice(cur) {
-                        self.work[c] -= val * zk;
-                        max_k = max_k.max(c);
+                    let (cols, vals) = self.u_rows.slices(cur);
+                    for (&c, &val) in cols.iter().zip(vals.iter()) {
+                        let cu = c as usize;
+                        self.work[cu] -= val * zk;
+                        max_k = max_k.max(cu);
                     }
                 }
             }
@@ -394,9 +351,11 @@ impl BasisFactor {
                 max_k = max_k.max(cur);
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(c, val) in self.u_rows.slice(cur) {
-                    self.work[c] -= val * zk;
-                    max_k = max_k.max(c);
+                let (cols, vals) = self.u_rows.slices(cur);
+                for (&c, &val) in cols.iter().zip(vals.iter()) {
+                    let cu = c as usize;
+                    self.work[cu] -= val * zk;
+                    max_k = max_k.max(cu);
                 }
             }
         }
@@ -413,7 +372,8 @@ impl BasisFactor {
             }
         }
 
-        for k in (0..=max_k).rev() {
+        let l_end = self.l_active_rows.partition_point(|&k| k <= max_k);
+        for &k in self.l_active_rows[..l_end].iter().rev() {
             let wk = self.work[k];
             if wk == 0.0 {
                 continue;
@@ -545,9 +505,11 @@ impl BasisFactor {
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
                 self.work[cur] = zk;
-                for &(r, val) in self.u_cols.slice(cur) {
-                    self.work[r] -= val * zk;
-                    self.adaptive.set_active(r);
+                let (rows, vals) = self.u_cols.slices(cur);
+                for (&r, &val) in rows.iter().zip(vals.iter()) {
+                    let ru = r as usize;
+                    self.work[ru] -= val * zk;
+                    self.adaptive.set_active(ru);
                 }
             }
         }
@@ -587,9 +549,11 @@ impl BasisFactor {
                         if wk != 0.0 {
                             let zk = wk / self.u_diag[k];
                             self.work[k] = zk;
-                            for &(r, val) in self.u_cols.slice(k) {
-                                self.work[r] -= val * zk;
-                                self.adaptive.set_active(r);
+                            let (rows, vals) = self.u_cols.slices(k);
+                            for (&r, &val) in rows.iter().zip(vals.iter()) {
+                                let ru = r as usize;
+                                self.work[ru] -= val * zk;
+                                self.adaptive.set_active(ru);
                             }
                         }
                     }

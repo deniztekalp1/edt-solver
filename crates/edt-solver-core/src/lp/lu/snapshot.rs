@@ -25,6 +25,12 @@ pub(in crate::lp) struct FactorSnapshot {
     u_diag: Vec<f64>,
     u_cols: SparseLists,
     u_rows: SparseLists,
+    l_active_cols: Vec<usize>,
+    l_active_rows: Vec<usize>,
+    u_active_cols: Vec<usize>,
+    u_div_only_cols: Vec<usize>,
+    u_active_rows: Vec<usize>,
+    u_div_only_rows: Vec<usize>,
     lu_nnz: usize,
     initial_u_nnz: usize,
     u_nnz: usize,
@@ -63,6 +69,12 @@ impl FactorSnapshot {
             u_diag,
             u_cols,
             u_rows,
+            l_active_cols,
+            l_active_rows,
+            u_active_cols,
+            u_div_only_cols,
+            u_active_rows,
+            u_div_only_rows,
             lu_nnz: _,
             initial_u_nnz: _,
             u_nnz: _,
@@ -88,6 +100,12 @@ impl FactorSnapshot {
             + size_of_val(l_row_cols.as_slice())
             + size_of_val(l_row_vals.as_slice())
             + size_of_val(u_diag.as_slice())
+            + size_of_val(l_active_cols.as_slice())
+            + size_of_val(l_active_rows.as_slice())
+            + size_of_val(u_active_cols.as_slice())
+            + size_of_val(u_div_only_cols.as_slice())
+            + size_of_val(u_active_rows.as_slice())
+            + size_of_val(u_div_only_rows.as_slice())
             + size_of_val(ft_eta_rows.as_slice())
             + size_of_val(ft_eta_starts.as_slice())
             + size_of_val(ft_eta_cols.as_slice())
@@ -115,6 +133,12 @@ impl BasisFactor {
             u_diag,
             u_cols,
             u_rows,
+            l_active_cols,
+            l_active_rows,
+            u_active_cols,
+            u_div_only_cols,
+            u_active_rows,
+            u_div_only_rows,
             lu_nnz: _,
             initial_u_nnz: _,
             u_nnz: _,
@@ -127,10 +151,12 @@ impl BasisFactor {
             ft_eta_sigs,
             last_spike: _,
             work: _,
+            work2: _,
             mark: _,
             stamp: _,
             dfs_stack: _,
             order: _,
+            sinks_buf: _,
             seeds_buf: _,
             ft_r_buf: _,
             fac_ws: _,
@@ -149,6 +175,12 @@ impl BasisFactor {
             + size_of_val(l_row_cols.as_slice())
             + size_of_val(l_row_vals.as_slice())
             + size_of_val(u_diag.as_slice())
+            + size_of_val(l_active_cols.as_slice())
+            + size_of_val(l_active_rows.as_slice())
+            + size_of_val(u_active_cols.as_slice())
+            + size_of_val(u_div_only_cols.as_slice())
+            + size_of_val(u_active_rows.as_slice())
+            + size_of_val(u_div_only_rows.as_slice())
             + size_of_val(ft_eta_rows.as_slice())
             + size_of_val(ft_eta_starts.as_slice())
             + size_of_val(ft_eta_cols.as_slice())
@@ -174,6 +206,12 @@ impl BasisFactor {
             u_diag,
             u_cols,
             u_rows,
+            l_active_cols,
+            l_active_rows,
+            u_active_cols,
+            u_div_only_cols,
+            u_active_rows,
+            u_div_only_rows,
             lu_nnz,
             initial_u_nnz,
             u_nnz,
@@ -186,10 +224,12 @@ impl BasisFactor {
             ft_eta_sigs,
             last_spike: _,
             work: _,
+            work2: _,
             mark: _,
             stamp: _,
             dfs_stack: _,
             order: _,
+            sinks_buf: _,
             seeds_buf: _,
             ft_r_buf: _,
             fac_ws: _,
@@ -210,6 +250,12 @@ impl BasisFactor {
             u_diag: u_diag.clone(),
             u_cols: u_cols.clone(),
             u_rows: u_rows.clone(),
+            l_active_cols: l_active_cols.clone(),
+            l_active_rows: l_active_rows.clone(),
+            u_active_cols: u_active_cols.clone(),
+            u_div_only_cols: u_div_only_cols.clone(),
+            u_active_rows: u_active_rows.clone(),
+            u_div_only_rows: u_div_only_rows.clone(),
             lu_nnz: *lu_nnz,
             initial_u_nnz: *initial_u_nnz,
             u_nnz: *u_nnz,
@@ -232,6 +278,8 @@ impl BasisFactor {
             self.dim = snap.dim;
             self.work.resize(snap.dim, 0.0);
             self.work.fill(0.0);
+            self.work2.resize(snap.dim, 0.0);
+            self.work2.fill(0.0);
             self.mark.resize(snap.dim, 0);
             self.mark.fill(0);
             self.stamp = 1;
@@ -255,6 +303,12 @@ impl BasisFactor {
             self.l_row_starts.clone_from(&snap.l_row_starts);
             self.l_row_cols.clone_from(&snap.l_row_cols);
             self.l_row_vals.clone_from(&snap.l_row_vals);
+            self.l_active_cols.clone_from(&snap.l_active_cols);
+            self.l_active_rows.clone_from(&snap.l_active_rows);
+            self.u_active_cols.clone_from(&snap.u_active_cols);
+            self.u_div_only_cols.clone_from(&snap.u_div_only_cols);
+            self.u_active_rows.clone_from(&snap.u_active_rows);
+            self.u_div_only_rows.clone_from(&snap.u_div_only_rows);
             self.lu_nnz = snap.lu_nnz;
             self.initial_u_nnz = snap.initial_u_nnz;
             self.factor_epoch = snap.factor_epoch;

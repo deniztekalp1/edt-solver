@@ -67,10 +67,11 @@ pub struct DualSimplexSolver {
     pub(super) factor: BasisFactor,
     pub(super) rho: SparseVec,
     rho_pairs: Vec<(usize, f64)>,
-    col_entries: Vec<(usize, f64)>,
-    alpha_q: SparseVec,
-    tau: SparseVec,
-    tau_dense: Vec<f64>,
+    pub(super) col_entries: Vec<(usize, f64)>,
+    pub(super) alpha_q: SparseVec,
+    pub(super) tau: SparseVec,
+    pub(super) tau_dense: Vec<f64>,
+    pub(super) tau_at_alpha: Vec<f64>,
     pub(super) flip_rhs: Vec<f64>,
     flip_deltas: Vec<(usize, f64)>,
     flip_sparse_rhs: Vec<(usize, f64)>,
@@ -324,6 +325,7 @@ impl DualSimplexSolver {
             alpha_q: SparseVec::default(),
             tau: SparseVec::default(),
             tau_dense: vec![0.0; m],
+            tau_at_alpha: Vec::new(),
             flip_rhs: vec![0.0; m],
             flip_deltas: Vec::new(),
             flip_sparse_rhs: Vec::new(),
@@ -916,9 +918,9 @@ impl DualSimplexSolver {
                 return PhaseResult::Infeasible;
             };
 
-            // 5. FTRAN: compute alpha_q = B^{-1} a_q.
+            // 5. FTRAN: compute alpha_q = B^{-1} a_q (and jointly tau = B^{-1} rho when both dense).
             let t_ftran = sample.then(Timer::start);
-            self.ftran_var_col(q);
+            let joint_tau_nnz = self.ftran_var_col_maybe_joint_tau(q);
             if let Some(t) = t_ftran {
                 self.solve_telemetry.ftran_time_s += t.elapsed_s() * 64.0;
             }
@@ -957,14 +959,15 @@ impl DualSimplexSolver {
                 return PhaseResult::NumericalError;
             }
 
-            // 6. Compute tau = B^{-1} rho for exact DSE weight update (before basis update).
-            // Skip FTRAN(rho) entirely when `alpha_q` only touches leaving row `p`.
+            // 6. Compute tau = B^{-1} rho for exact DSE weight update (if not already computed jointly).
             let mut rho_norm_sq = 0.0_f64;
             for &v in &self.rho.values {
                 rho_norm_sq += v * v;
             }
             let need_tau = self.alpha_q.len() > 1;
-            if need_tau {
+            let tau_nnz = if let Some(tnnz) = joint_tau_nnz {
+                tnnz
+            } else if need_tau {
                 self.rho_pairs.clear();
                 for (&r, &v) in self.rho.indices.iter().zip(self.rho.values.iter()) {
                     self.rho_pairs.push((r, v));
@@ -974,7 +977,10 @@ impl DualSimplexSolver {
                 if let Some(t) = t_ftran2 {
                     self.solve_telemetry.ftran_time_s += t.elapsed_s() * 64.0;
                 }
-            }
+                self.tau.len()
+            } else {
+                0
+            };
 
             // 7. Apply BFRT bound flips (update var_status and shift x_basic).
             if has_flips {
@@ -999,34 +1005,16 @@ impl DualSimplexSolver {
             let delta_xq = primal_diff / pivot_ftran;
             let xq_old = self.nonbasic_val(q);
             let inv_piv = 1.0 / pivot_ftran;
-            let p_tol = self.config.primal_tol;
 
-            // Scatter tau once, then fuse x_basic, DSE weight, and infeas_rows updates over alpha_q.
+            // Fuse x_basic, DSE weight, and infeas_rows updates over alpha_q.
             if need_tau {
-                for (&i, &v) in self.tau.indices.iter().zip(self.tau.values.iter()) {
-                    self.tau_dense[i] = v;
-                }
-                for (&idx, &a_i) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
-                    if idx != p {
-                        let x_new = self.x_basic[idx] - a_i * delta_xq;
-                        self.x_basic[idx] = x_new;
-                        let r = a_i * inv_piv;
-                        self.dse_weights[idx] = (self.dse_weights[idx]
-                            - 2.0 * r * self.tau_dense[idx]
-                            + r * r * rho_norm_sq)
-                            .max(1e-4);
-                        if !self.in_infeas[idx]
-                            && (x_new < self.basic_lb[idx] - p_tol
-                                || x_new > self.basic_ub[idx] + p_tol)
-                        {
-                            self.in_infeas[idx] = true;
-                            self.infeas_rows.push(idx);
-                        }
-                    }
-                }
-                for &i in &self.tau.indices {
-                    self.tau_dense[i] = 0.0;
-                }
+                self.apply_primal_dse_update(
+                    p,
+                    delta_xq,
+                    inv_piv,
+                    rho_norm_sq,
+                    joint_tau_nnz.is_some(),
+                );
             }
             self.x_basic[p] = xq_old + delta_xq;
             self.dse_weights[p] = (rho_norm_sq * inv_piv * inv_piv).max(1e-4);
@@ -1088,7 +1076,6 @@ impl DualSimplexSolver {
             }
 
             self.iters += 1;
-            let tau_nnz = if need_tau { self.tau.len() } else { 0 };
             crate::work::add(
                 ((m / 4)
                     + self.rho.len()
@@ -1498,7 +1485,7 @@ impl DualSimplexSolver {
         }
     }
 
-    fn ftran_var_col(&mut self, var: usize) {
+    pub(super) fn ftran_var_col(&mut self, var: usize) {
         let n = self.model.num_cols();
         if var < n {
             let col_starts = self.model.col_starts();
