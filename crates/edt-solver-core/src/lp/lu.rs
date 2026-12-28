@@ -260,27 +260,26 @@ impl BasisFactor {
             };
         }
 
+        debug_assert!(u32::try_from(dim).is_ok());
         let ws = &mut self.fac_ws;
         ws.prepare(dim);
 
         for c in 0..dim {
             ws.col_buf.clear();
             fill_col(c, &mut ws.col_buf);
-            let col_vec = &mut ws.active_cols[c];
-            for &(r, v) in &ws.col_buf {
+            for idx in 0..ws.col_buf.len() {
+                let (r, v) = ws.col_buf[idx];
                 if v.abs() > drop_tol {
-                    ws.active_rows[r].push((c, v));
-                    col_vec.push(r);
+                    ws.insert_entry(r, c, v);
                 }
             }
-            ws.col_deg[c] = col_vec.len();
         }
 
         for r in 0..dim {
             push_row_bucket(&mut ws.row_buckets, ws.active_rows[r].len(), r);
         }
         for c in 0..dim {
-            if ws.col_deg[c] == 1 {
+            if ws.active_cols[c].len() == 1 {
                 ws.col_singletons.push(c);
             }
         }
@@ -301,7 +300,6 @@ impl BasisFactor {
                 dim,
                 &ws.active_rows,
                 &ws.active_cols,
-                &ws.col_deg,
                 &ws.row_eliminated,
                 &ws.col_eliminated,
                 &mut ws.row_buckets,
@@ -339,63 +337,61 @@ impl BasisFactor {
             self.col_perm.push(piv_c);
             self.u_diag.push(piv_val);
 
-            // Extract pivot row entries (excluding piv_c) directly into flat U arena.
             let u_start = ws.u_raw_cols.len();
-            for &(c, v) in &ws.active_rows[piv_r] {
-                if c != piv_c && !ws.col_eliminated[c] {
+            for rp in 0..ws.active_rows[piv_r].len() {
+                let entry = ws.active_rows[piv_r][rp];
+                let c = entry.col as usize;
+                if c != piv_c {
+                    debug_assert!(!ws.col_eliminated[c]);
                     ws.u_raw_cols.push(c);
-                    ws.u_raw_vals.push(v);
+                    ws.u_raw_vals.push(entry.val);
+                    ws.swap_remove_from_col(c, entry.col_pos as usize);
+                    if ws.active_cols[c].len() == 1 {
+                        ws.col_singletons.push(c);
+                    }
                 }
             }
             ws.active_rows[piv_r].clear();
             let u_end = ws.u_raw_cols.len();
             ws.u_raw_starts.push(u_end);
 
-            // Copy active rows containing piv_c into reusable buffer (retains active_cols capacity).
             ws.piv_col_buf.clear();
             ws.piv_col_buf.extend_from_slice(&ws.active_cols[piv_c]);
             ws.active_cols[piv_c].clear();
 
             if u_start == u_end {
-                // Row singleton: no fill-in!
-                for &r in &ws.piv_col_buf {
-                    if r == piv_r || ws.row_eliminated[r] {
+                for idx in 0..ws.piv_col_buf.len() {
+                    let entry = ws.piv_col_buf[idx];
+                    let r = entry.row as usize;
+                    if r == piv_r {
                         continue;
                     }
-                    if let Some(pos) = ws.active_rows[r].iter().position(|&(c, _)| c == piv_c) {
-                        let a_rc = ws.active_rows[r][pos].1;
-                        ws.active_rows[r].swap_remove(pos);
-                        let mult = a_rc / piv_val;
-                        if mult.abs() > drop_tol {
-                            ws.l_raw_rows.push(r);
-                            ws.l_raw_vals.push(mult);
-                        }
-                        let new_deg = ws.active_rows[r].len();
-                        push_row_bucket(&mut ws.row_buckets, new_deg, r);
-                        if new_deg > 0 && new_deg < min_row_deg {
-                            min_row_deg = new_deg;
-                        }
+                    debug_assert!(!ws.row_eliminated[r]);
+                    let row_pos = entry.row_pos as usize;
+                    debug_assert_eq!(ws.active_rows[r][row_pos].col as usize, piv_c);
+                    let a_rc = ws.swap_remove_from_row(r, row_pos);
+                    let mult = a_rc / piv_val;
+                    if mult.abs() > drop_tol {
+                        ws.l_raw_rows.push(r);
+                        ws.l_raw_vals.push(mult);
+                    }
+                    let new_deg = ws.active_rows[r].len();
+                    push_row_bucket(&mut ws.row_buckets, new_deg, r);
+                    if new_deg > 0 && new_deg < min_row_deg {
+                        min_row_deg = new_deg;
                     }
                 }
             } else {
-                // Decrement active column degrees for columns in u_row in O(1).
-                for &c in &ws.u_raw_cols[u_start..u_end] {
-                    ws.col_deg[c] = ws.col_deg[c].saturating_sub(1);
-                    if ws.col_deg[c] == 1 {
-                        ws.col_singletons.push(c);
-                    }
-                }
-
-                // Perform Gaussian elimination on each remaining row containing piv_c.
-                for &r in &ws.piv_col_buf {
-                    if r == piv_r || ws.row_eliminated[r] {
+                for idx in 0..ws.piv_col_buf.len() {
+                    let entry = ws.piv_col_buf[idx];
+                    let r = entry.row as usize;
+                    if r == piv_r {
                         continue;
                     }
-                    let Some(pos) = ws.active_rows[r].iter().position(|&(c, _)| c == piv_c) else {
-                        continue;
-                    };
-                    let a_rc = ws.active_rows[r][pos].1;
-                    ws.active_rows[r].swap_remove(pos);
+                    debug_assert!(!ws.row_eliminated[r]);
+                    let row_pos = entry.row_pos as usize;
+                    debug_assert_eq!(ws.active_rows[r][row_pos].col as usize, piv_c);
+                    let a_rc = ws.swap_remove_from_row(r, row_pos);
                     let mult = a_rc / piv_val;
                     if mult.abs() <= drop_tol {
                         let new_deg = ws.active_rows[r].len();
@@ -414,40 +410,40 @@ impl BasisFactor {
                         ws.elim_stamp = 1;
                     }
                     let stamp = ws.elim_stamp;
-                    ws.touched_cols.clear();
 
-                    for &(c, v) in &ws.active_rows[r] {
-                        if !ws.col_eliminated[c] {
-                            ws.elim_mark[c] = stamp;
-                            ws.elim_vals[c] = v;
-                            ws.touched_cols.push(c);
-                        }
+                    for (rp, re) in ws.active_rows[r].iter().enumerate() {
+                        let c = re.col as usize;
+                        debug_assert!(!ws.col_eliminated[c]);
+                        ws.elim_mark[c] = stamp;
+                        ws.elim_pos[c] = rp;
                     }
 
                     for pos in u_start..u_end {
                         let c = ws.u_raw_cols[pos];
                         let delta = -mult * ws.u_raw_vals[pos];
                         if ws.elim_mark[c] == stamp {
-                            ws.elim_vals[c] += delta;
-                        } else {
-                            ws.elim_mark[c] = stamp;
-                            ws.elim_vals[c] = delta;
-                            ws.touched_cols.push(c);
-                            ws.active_cols[c].push(r);
-                            ws.col_deg[c] += 1;
-                        }
-                    }
-
-                    ws.active_rows[r].clear();
-                    for &c in &ws.touched_cols {
-                        let v = ws.elim_vals[c];
-                        if v.abs() > drop_tol {
-                            ws.active_rows[r].push((c, v));
-                        } else {
-                            ws.col_deg[c] = ws.col_deg[c].saturating_sub(1);
-                            if ws.col_deg[c] == 1 {
-                                ws.col_singletons.push(c);
+                            let rp = ws.elim_pos[c];
+                            debug_assert_eq!(ws.active_rows[r][rp].col as usize, c);
+                            let new_val = ws.active_rows[r][rp].val + delta;
+                            if new_val.abs() > drop_tol {
+                                ws.active_rows[r][rp].val = new_val;
+                            } else {
+                                let last_rp = ws.active_rows[r].len() - 1;
+                                if rp < last_rp {
+                                    let moved_col = ws.active_rows[r][last_rp].col as usize;
+                                    ws.elim_pos[moved_col] = rp;
+                                }
+                                ws.remove_entry(r, rp);
+                                ws.elim_mark[c] = 0;
+                                if ws.active_cols[c].len() == 1 {
+                                    ws.col_singletons.push(c);
+                                }
                             }
+                        } else if delta.abs() > drop_tol {
+                            let new_rp = ws.active_rows[r].len();
+                            ws.insert_entry(r, c, delta);
+                            ws.elim_mark[c] = stamp;
+                            ws.elim_pos[c] = new_rp;
                         }
                     }
 
@@ -1200,9 +1196,8 @@ fn push_row_bucket(row_buckets: &mut Vec<Vec<usize>>, deg: usize, r: usize) {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn select_pivot(
     dim: usize,
-    active_rows: &[Vec<(usize, f64)>],
-    active_cols: &[Vec<usize>],
-    col_deg: &[usize],
+    active_rows: &[Vec<workspace::RowEntry>],
+    active_cols: &[Vec<workspace::ColEntry>],
     row_eliminated: &[bool],
     col_eliminated: &[bool],
     row_buckets: &mut [Vec<usize>],
@@ -1210,34 +1205,34 @@ fn select_pivot(
     kept: &mut Vec<usize>,
     min_row_deg: &mut usize,
 ) -> Option<(usize, usize, f64)> {
-    // 1. Row singletons (Markowitz count 0).
     while let Some(r) = row_buckets[1].pop() {
         if row_eliminated[r] || active_rows[r].len() != 1 {
             continue;
         }
-        let (c, v) = active_rows[r][0];
-        if !col_eliminated[c] && v.abs() > PIVOT_ZERO_TOL {
-            return Some((r, c, v));
+        let entry = active_rows[r][0];
+        let c = entry.col as usize;
+        debug_assert!(!col_eliminated[c]);
+        if entry.val.abs() > PIVOT_ZERO_TOL {
+            return Some((r, c, entry.val));
         }
     }
 
-    // 2. Column singletons (Markowitz count 0).
     while let Some(c) = col_singletons.pop() {
-        if col_eliminated[c] || col_deg[c] != 1 {
+        if col_eliminated[c] || active_cols[c].len() != 1 {
             continue;
         }
-        for &r in &active_cols[c] {
-            if !row_eliminated[r]
-                && let Some(&(_, v)) = active_rows[r].iter().find(|&&(cc, _)| cc == c)
-                && v.abs() > PIVOT_ZERO_TOL
-            {
-                return Some((r, c, v));
-            }
+        let ce = active_cols[c][0];
+        let r = ce.row as usize;
+        let rp = ce.row_pos as usize;
+        debug_assert!(!row_eliminated[r]);
+        let re = active_rows[r][rp];
+        debug_assert_eq!(re.col as usize, c);
+        if re.val.abs() > PIVOT_ZERO_TOL {
+            return Some((r, c, re.val));
         }
     }
 
-    // 3. Zlatev Markowitz search across lowest-degree active rows.
-    let mut best: Option<(usize, usize, f64, usize, f64)> = None; // (r, c, v, markowitz, abs_v)
+    let mut best: Option<(usize, usize, f64, usize, f64)> = None;
     let mut inspected = 0usize;
 
     let mut deg = (*min_row_deg).max(2);
@@ -1246,20 +1241,17 @@ fn select_pivot(
             if row_eliminated[r] || active_rows[r].len() != deg {
                 continue;
             }
-            // Push back onto bucket in case it isn't picked this step.
             row_buckets[deg].push(r);
             break;
         }
         if row_buckets[deg].is_empty() {
             deg += 1;
-            // Only advance min_row_deg while every lower bucket is genuinely empty!
             if inspected == 0 && deg > *min_row_deg {
                 *min_row_deg = deg;
             }
             continue;
         }
 
-        // Inspect entries from the back of this bucket without losing them.
         kept.clear();
         while let Some(r) = row_buckets[deg].pop() {
             if row_eliminated[r] || active_rows[r].len() != deg {
@@ -1269,28 +1261,30 @@ fn select_pivot(
             inspected += 1;
 
             let mut row_max = 0.0_f64;
-            for &(_, v) in &active_rows[r] {
-                row_max = row_max.max(v.abs());
+            for entry in &active_rows[r] {
+                row_max = row_max.max(entry.val.abs());
             }
             if row_max <= PIVOT_ZERO_TOL {
                 continue;
             }
             let thresh = (THRESHOLD_U * row_max).max(PIVOT_ZERO_TOL);
 
-            for &(c, v) in &active_rows[r] {
-                if col_eliminated[c] || v.abs() < thresh {
+            for entry in &active_rows[r] {
+                let c = entry.col as usize;
+                debug_assert!(!col_eliminated[c]);
+                if entry.val.abs() < thresh {
                     continue;
                 }
-                let c_deg = col_deg[c];
+                let c_deg = active_cols[c].len();
                 let score = (deg - 1).saturating_mul(c_deg.saturating_sub(1));
                 let better = match best {
                     None => true,
                     Some((_, _, _, best_score, best_abs)) => {
-                        score < best_score || (score == best_score && v.abs() > best_abs)
+                        score < best_score || (score == best_score && entry.val.abs() > best_abs)
                     }
                 };
                 if better {
-                    best = Some((r, c, v, score, v.abs()));
+                    best = Some((r, c, entry.val, score, entry.val.abs()));
                 }
             }
 
@@ -1298,7 +1292,6 @@ fn select_pivot(
                 break;
             }
         }
-        // Reinsert inspected rows.
         for &r in kept.iter() {
             row_buckets[deg].push(r);
         }
@@ -1315,37 +1308,38 @@ fn select_pivot(
         return Some((r, c, v));
     }
 
-    // 4. Fallback full scan over all active rows (handles unusual bucket drift or very small pivots).
     let mut fallback: Option<(usize, usize, f64, usize, f64)> = None;
     for r in 0..dim {
         if row_eliminated[r] || active_rows[r].is_empty() {
             continue;
         }
         let mut row_max = 0.0_f64;
-        for &(_, v) in &active_rows[r] {
-            row_max = row_max.max(v.abs());
+        for entry in &active_rows[r] {
+            row_max = row_max.max(entry.val.abs());
         }
         if row_max <= PIVOT_ZERO_TOL {
             continue;
         }
         let thresh = (THRESHOLD_U * row_max).max(PIVOT_ZERO_TOL);
         let r_deg = active_rows[r].len();
-        for &(c, v) in &active_rows[r] {
-            if col_eliminated[c] || v.abs() < thresh {
+        for entry in &active_rows[r] {
+            let c = entry.col as usize;
+            debug_assert!(!col_eliminated[c]);
+            if entry.val.abs() < thresh {
                 continue;
             }
-            let c_deg = col_deg[c];
+            let c_deg = active_cols[c].len();
             let score = r_deg
                 .saturating_sub(1)
                 .saturating_mul(c_deg.saturating_sub(1));
             let better = match fallback {
                 None => true,
                 Some((_, _, _, best_score, best_abs)) => {
-                    score < best_score || (score == best_score && v.abs() > best_abs)
+                    score < best_score || (score == best_score && entry.val.abs() > best_abs)
                 }
             };
             if better {
-                fallback = Some((r, c, v, score, v.abs()));
+                fallback = Some((r, c, entry.val, score, entry.val.abs()));
             }
         }
     }
@@ -2133,5 +2127,183 @@ mod tests {
             r1_seed.is_some_and(|v| (v - expected_seed).abs() <= 1e-12 * expected_seed),
             "hypersparse exact BTRAN lost sub-DROP_TOL U^T->L^T seed: got {r1_seed:?}, expected {expected_seed:e}"
         );
+    }
+
+    #[test]
+    fn dense_rows_with_many_row_singleton_pivots_factorize_and_solve_accurately() {
+        let dim = 400usize;
+        let singletons = 200usize;
+        let mut cols = vec![Vec::new(); dim];
+
+        for (c, col) in cols.iter_mut().enumerate().take(singletons) {
+            col.push((c, 2.0 + ((c % 7) as f64) * 0.25));
+            for r in singletons..dim {
+                let sign = if (r + c).is_multiple_of(2) { 1.0 } else { -1.0 };
+                let val = sign * (0.05 + (((r * 13 + c * 7) % 11) as f64) * 0.01);
+                col.push((r, val));
+            }
+        }
+
+        for (offset, col) in cols[singletons..dim].iter_mut().enumerate() {
+            let c = singletons + offset;
+            col.push((c, 25.0 + ((offset % 5) as f64) * 0.5));
+            let r1 = singletons + (offset + 1) % (dim - singletons);
+            let r2 = singletons + (offset + 7) % (dim - singletons);
+            col.push((r1, -0.75));
+            col.push((r2, 0.35));
+            col.sort_by_key(|&(r, _)| r);
+        }
+
+        let mut factor = BasisFactor::new(dim);
+        let res = factor.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
+        assert_eq!(res.singular_cols, [] as [usize; 0]);
+        assert_eq!(res.singular_rows, [] as [usize; 0]);
+
+        let rhs: Vec<f64> = (0..dim)
+            .map(|i| (((i * 17 + 3) % 19) as f64 - 9.0) * 0.5)
+            .collect();
+
+        let mut x = rhs.clone();
+        factor.ftran_dense(&mut x);
+        let bx = mat_vec(&cols, &x);
+        for (i, (&a, &b)) in bx.iter().zip(rhs.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-10,
+                "dense-row singleton FTRAN mismatch at row {i}: {a} vs {b}"
+            );
+        }
+
+        let mut y = rhs.clone();
+        factor.btran_dense(&mut y);
+        let bty = mat_t_vec(&cols, &y);
+        for (i, (&a, &b)) in bty.iter().zip(rhs.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-10,
+                "dense-row singleton BTRAN mismatch at col {i}: {a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_b_cancellation_updates_moved_entry_and_creates_column_singleton() {
+        let cols: Vec<Vec<(usize, f64)>> = vec![
+            vec![(0, 2.0), (1, 2.0)],
+            vec![(0, 1.0), (1, 1.0), (2, 6.0)],
+            vec![(1, 1.0), (2, 0.5), (3, 7.0), (4, -0.5), (5, 0.25)],
+            vec![(0, 2.0), (1, 5.0), (3, 0.5), (4, 8.0), (5, -0.5)],
+            vec![(1, 1.0), (2, -0.5), (3, 1.0), (4, 1.0), (5, 9.0)],
+            vec![(2, 0.25), (3, -0.5), (4, 0.5), (5, 10.0)],
+        ];
+
+        let mut factor = BasisFactor::new(6);
+        let res = factor.factorize(6, |c, out| out.extend_from_slice(&cols[c]));
+        assert_eq!(res.singular_cols, [] as [usize; 0]);
+        assert_eq!(res.singular_rows, [] as [usize; 0]);
+
+        let rhs = vec![1.5, -2.25, 3.0, -0.75, 4.5, -1.0];
+        let mut x = rhs.clone();
+        factor.ftran_dense(&mut x);
+        let bx = mat_vec(&cols, &x);
+        for (i, (&a, &b)) in bx.iter().zip(rhs.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-11,
+                "Branch B cancellation FTRAN mismatch at row {i}: {a} vs {b}"
+            );
+        }
+
+        let mut y = rhs.clone();
+        factor.btran_dense(&mut y);
+        let bty = mat_t_vec(&cols, &y);
+        for (i, (&a, &b)) in bty.iter().zip(rhs.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-11,
+                "Branch B cancellation BTRAN mismatch at col {i}: {a} vs {b}"
+            );
+        }
+
+        let mut sp = SparseVec::default();
+        for p in 0..6 {
+            factor.btran_unit(p, &mut sp);
+            let mut v = vec![0.0; 6];
+            for (&i, &val) in sp.indices.iter().zip(sp.values.iter()) {
+                v[i] = val;
+            }
+            let btv = mat_t_vec(&cols, &v);
+            for (j, &val) in btv.iter().enumerate() {
+                let expected = if j == p { 1.0 } else { 0.0 };
+                assert!(
+                    (val - expected).abs() < 1e-11,
+                    "Branch B cancellation btran_unit({p}) mismatch at col {j}: {val} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn factorize_exact_handles_cancellations_sub_drop_tol_and_workspace_reuse() {
+        let tiny = 2.0_f64.powi(-60);
+        let cols_exact: Vec<Vec<(usize, f64)>> = vec![
+            vec![(0, 2.0), (1, 2.0), (2, 2.0 * tiny)],
+            vec![(0, 1.0), (1, 1.0), (2, 4.0)],
+            vec![(0, 3.0), (1, 7.0), (2, 1.0), (3, 5.0)],
+            vec![(1, 2.0), (2, -1.0), (3, 6.0)],
+        ];
+
+        let mut reused = BasisFactor::new(4);
+        let res_exact = reused.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
+        assert_eq!(res_exact.singular_cols, [] as [usize; 0]);
+
+        let mut fresh = BasisFactor::new(4);
+        fresh.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
+
+        let mut rho_reused = SparseVec::default();
+        let mut rho_fresh = SparseVec::default();
+        for p in 0..4 {
+            reused.btran_unit_exact(p, &mut rho_reused);
+            fresh.btran_unit_exact(p, &mut rho_fresh);
+            assert_eq!(rho_reused.indices, rho_fresh.indices);
+            for (&a, &b) in rho_reused.values.iter().zip(rho_fresh.values.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            let mut y = vec![0.0; 4];
+            for (&i, &v) in rho_reused.indices.iter().zip(rho_reused.values.iter()) {
+                y[i] = v;
+            }
+            let bty = mat_t_vec(&cols_exact, &y);
+            for (j, &val) in bty.iter().enumerate() {
+                let expected = if j == p { 1.0 } else { 0.0 };
+                assert!(
+                    (val - expected).abs() < 1e-11,
+                    "factorize_exact btran_unit_exact({p}) mismatch at col {j}: {val} vs {expected}"
+                );
+            }
+        }
+
+        let big_cols = build_synthetic_basis(16, 4, 2, 0x7777);
+        let res_big = reused.factorize(16, |c, out| out.extend_from_slice(&big_cols[c]));
+        assert_eq!(res_big.singular_cols, [] as [usize; 0]);
+
+        let res_zero = reused.factorize_exact(0, |_, _| {});
+        assert_eq!(res_zero.singular_cols, [] as [usize; 0]);
+        assert_eq!(res_zero.lu_nnz, 0);
+
+        let small_cols = [vec![(0, 3.0), (1, 1.0)], vec![(0, -2.0), (1, 5.0)]];
+        let res_small = reused.factorize_exact(2, |c, out| out.extend_from_slice(&small_cols[c]));
+        assert_eq!(res_small.singular_cols, [] as [usize; 0]);
+
+        let res_back = reused.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
+        assert_eq!(res_back.singular_cols, [] as [usize; 0]);
+        let rhs = vec![1.0, -3.0, 2.5, -0.5];
+        let mut x_reused = rhs.clone();
+        let mut x_fresh = rhs.clone();
+        reused.ftran_dense(&mut x_reused);
+        fresh.ftran_dense(&mut x_fresh);
+        for (i, (&a, &b)) in x_reused.iter().zip(x_fresh.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "workspace reuse mismatch vs fresh factorize_exact at {i}: {a} vs {b}"
+            );
+        }
     }
 }
