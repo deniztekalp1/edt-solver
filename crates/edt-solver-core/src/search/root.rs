@@ -131,6 +131,7 @@ pub(super) struct RootIterData {
     pub(super) has_continuous: bool,
     pub(super) symmetry: SymmetryData,
     pub(super) root_lp_work: u64,
+    pub(super) initial_incumbent: Option<f64>,
     pub(super) pre_cut_primal: Option<Vec<f64>>,
     pub(super) rins: super::rins_two_round::RootRins,
 }
@@ -282,6 +283,14 @@ pub(super) fn solve_root_with_restarts(
     }
 }
 
+fn verified_objective(st: &RootState<'_, '_>) -> Option<f64> {
+    if st.inc.has_verified_solution() {
+        st.inc.min_obj()
+    } else {
+        None
+    }
+}
+
 fn solve_root_lp_phase(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -386,6 +395,7 @@ fn solve_root_lp_phase(
         has_continuous,
         symmetry,
         root_lp_work,
+        initial_incumbent: verified_objective(st),
         pre_cut_primal,
         rins: super::rins_two_round::RootRins::new(t.rins_two_round_config().round_work_cap),
     })

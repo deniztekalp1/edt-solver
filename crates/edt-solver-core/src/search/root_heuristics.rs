@@ -1,12 +1,12 @@
 //! Root-node and periodic B&B node primal heuristic orchestration.
 
+use super::root_dispatch::dispatch;
 use crate::index::NodeId;
 use crate::lp::LpSolution;
 use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::in_tree_heur::try_feasibility_pump;
-use crate::search::rins_two_round::run_root_rins_two_round;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::{
     run_root_1opt_polish, run_root_2opt_swap_polish, run_root_local_mip,
@@ -229,29 +229,21 @@ pub(super) fn run_root_heuristics_phase(
         );
         return;
     }
-    let scale = heur_time_scale(env);
     let inc_before_phase = st.inc.min_obj();
-    let best_min_snap = st.inc.min_obj();
-    let has_cont = iter.has_continuous;
-    let round_work = root_heur_work_cap(iter.root_lp_work, 2);
-    run_root_lp_heur(
-        env,
-        st,
-        iter,
-        (Component::Rounding, HeurPhase::RootPostCut, "root:rounding"),
-        (
-            false,
-            0.4 * scale,
-            env.config.seed.wrapping_add(u64::from(restart_idx) * 13),
-            best_min_snap,
-            Some(round_work),
-        ),
-        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
+    let dive_mult = if restart_idx == 0 {
+        ROOT_DIVE_WORK_MULT
+    } else {
+        ROOT_DIVE_WORK_MULT / 2
+    };
+    let caps = (
+        root_heur_work_cap(iter.root_lp_work, 2),
+        root_heur_work_cap(iter.root_lp_work, dive_mult),
     );
-
-    run_root_rins_two_round(env, st, iter, restart_idx);
-    run_root_diving_phase(env, st, iter, restart_idx);
-
+    let available = dispatch(env, st, iter, restart_idx, caps);
+    if available > 0 {
+        let _guard = crate::work::WorkStopGuard::new(available);
+        run_root_diving_phase(env, st, iter, restart_idx, available);
+    }
     if env.config.allow_submip {
         run_root_heavy_heuristics(env, st, iter, restart_idx, inc_before_phase);
     }
@@ -270,6 +262,7 @@ fn run_root_diving_phase(
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
+    available: u64,
 ) {
     let scale = heur_time_scale(env);
     let time_limit_s = sanitize_heur_time_limit_s(env.config.time_limit_s);
@@ -288,13 +281,7 @@ fn run_root_diving_phase(
         (false, true) => &[0, 2],
         (false, false) => &[DIVE_MODE_COEFF_LOCK, 0],
     };
-    let dive_mult = if restart_idx == 0 {
-        ROOT_DIVE_WORK_MULT
-    } else {
-        ROOT_DIVE_WORK_MULT / 2
-    };
-    let phase_work_deadline =
-        crate::work::current().saturating_add(root_heur_work_cap(iter.root_lp_work, dive_mult));
+    let phase_work_deadline = crate::work::current().saturating_add(available);
     let mut zero_yield_post_inc_dives = 0u8;
     for &mode in modes {
         let rem_total = env.budget.remaining_secs();
@@ -512,7 +499,6 @@ fn run_root_incumbent_polish(
     restart_idx: u32,
     inc_before_phase: Option<f64>,
 ) {
-    run_root_rins_two_round(env, st, iter, restart_idx);
     let scale = heur_time_scale(env);
     run_root_rins_dive(env, st, iter, restart_idx, None);
     let inc_changed = match (inc_before_phase, st.inc.min_obj()) {
