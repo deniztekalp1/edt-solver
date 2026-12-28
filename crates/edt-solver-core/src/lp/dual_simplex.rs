@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
 use crate::lp::dual_feas::{Progress, ProgressGuard, carried_nonbasic_status};
+use crate::lp::farkas_cert::{FarkasScratch, try_certify_farkas_infeasible};
 use crate::lp::leaving_row::{InfeasRowTracker, LeavingRowChoice};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
@@ -66,6 +67,8 @@ pub struct DualSimplexSolver {
 
     // Basis factorization and reusable scratch buffers.
     pub(super) factor: BasisFactor,
+    farkas_scratch: FarkasScratch,
+    in_phase_i: bool,
     pub(super) rho: SparseVec,
     rho_pairs: Vec<(usize, f64)>,
     pub(super) col_entries: Vec<(usize, f64)>,
@@ -310,6 +313,8 @@ impl DualSimplexSolver {
             dse_weights: vec![1.0; m],
             factor_valid: false,
             factor: BasisFactor::new(m),
+            farkas_scratch: FarkasScratch::default(),
+            in_phase_i: false,
             rho: SparseVec::default(),
             rho_pairs: Vec::new(),
             col_entries: Vec::new(),
@@ -636,7 +641,9 @@ impl DualSimplexSolver {
         self.align_nonbasic_statuses();
         self.recompute_primal();
 
+        self.in_phase_i = true;
         let res = self.run_dual_phase_ii(true, None, None, false);
+        self.in_phase_i = false;
         let p1_primal_feas =
             res == PhaseResult::Optimal && self.select_leaving_row(false).is_none();
         let p1_linear_obj = self.current_min_obj() - self.model.min_obj_offset();
@@ -882,7 +889,23 @@ impl DualSimplexSolver {
                 has_flips,
             }) = ratio_res
             else {
-                // Candidate primal infeasibility: verify with fresh factorization before concluding.
+                // Candidate primal infeasibility: Farkas infeasibility depends only on constraints
+                // and bounds (never on cost perturbation), so an exact outward-rounded proof on
+                // unscaled node bounds certifies infeasibility immediately without refactoring.
+                if (self.factor.num_etas() > 0 || perturbed)
+                    && !self.in_phase_i
+                    && let Some(ray) = try_certify_farkas_infeasible(
+                        &self.model,
+                        &self.cur_col_lb,
+                        &self.cur_col_ub,
+                        &self.rho,
+                        leaving_sign,
+                        &mut self.farkas_scratch,
+                    )
+                {
+                    self.last_farkas_ray = Some(ray);
+                    return PhaseResult::Infeasible;
+                }
                 if self.factor.num_etas() > 0 {
                     self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     cur_obj = self.current_min_obj();
