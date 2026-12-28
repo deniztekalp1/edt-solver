@@ -8,15 +8,21 @@ use crate::index::NodeId;
 use crate::lp::Basis;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::replay_trace::EpochReason;
+#[cfg(test)]
+use crate::search::MAX_PLUNGE_DEPTH;
 use crate::search::bound_chain::BoundChain;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
 use crate::search::leaf::{debug_sol_in_node, paranoia_assert_node_not_pruned};
-use crate::search::types::{
-    BoundChange, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
+#[cfg(test)]
+use crate::search::node_select::should_force_best_bound;
+pub(super) use crate::search::node_select::{
+    NodeSelectionMode, max_plunge_depth_for_mode, pop_adaptive_serial_node,
+    push_adaptive_single_child, select_node_mode, within_best_bound_frontier,
 };
-use crate::search::{BOUND_TOL, MAX_PLUNGE_DEPTH, TreeEnv, TreeState};
+use crate::search::types::{BoundChange, BranchParentMeta, gap_closed, make_branch_children};
+use crate::search::{BOUND_TOL, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -32,123 +38,6 @@ pub(super) const RESTART_MIN_SPACING: u64 = 150;
 pub(super) const RESTART_FIXED_INT_PCT: usize = 8;
 /// Number of new global conflict clauses learned while dual bound is stuck to trigger a restart.
 pub(super) const RESTART_NEW_CONFLICTS: usize = 32;
-
-/// Deterministic adaptive node-selection regime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum NodeSelectionMode {
-    /// No feasible solution yet: deeper best-estimate plunging with periodic best-bound every 16 nodes.
-    FeasibilitySeeking,
-    /// Incumbent exists with relative gap > 5%: balanced hybrid plunging + best-bound.
-    HybridBalanced,
-    /// Incumbent exists with 2% < relative gap <= 5%: short plunges with strong best-bound bias.
-    ProofClosing,
-    /// Incumbent exists with relative gap <= 2%: best-bound with short frontier plunging to reuse LU factors.
-    PureBestBound,
-}
-
-/// Deterministic relative gap `max(0, inc - dual) / max(|inc|, |dual|, 1)` in minimization space.
-#[inline]
-pub(super) fn relative_gap(inc_min: f64, dual_min: f64) -> f64 {
-    if !inc_min.is_finite() || !dual_min.is_finite() {
-        return f64::INFINITY;
-    }
-    let diff = (inc_min - dual_min).max(0.0);
-    let denom = inc_min.abs().max(dual_min.abs()).max(1.0);
-    diff / denom
-}
-
-/// Selects the deterministic node-selection regime from current incumbent and global dual bound.
-#[inline]
-pub(super) fn select_node_mode(inc_min_obj: Option<f64>, cur_dual: f64) -> NodeSelectionMode {
-    let Some(inc) = inc_min_obj else {
-        return NodeSelectionMode::FeasibilitySeeking;
-    };
-    let gap = relative_gap(inc, cur_dual);
-    if gap <= 0.02 {
-        NodeSelectionMode::PureBestBound
-    } else if gap <= 0.05 {
-        NodeSelectionMode::ProofClosing
-    } else {
-        NodeSelectionMode::HybridBalanced
-    }
-}
-
-/// Maximum consecutive plunge steps allowed under `mode`.
-#[inline]
-pub(super) const fn max_plunge_depth_for_mode(mode: NodeSelectionMode) -> u32 {
-    match mode {
-        NodeSelectionMode::FeasibilitySeeking => MAX_PLUNGE_DEPTH + 4,
-        NodeSelectionMode::HybridBalanced => MAX_PLUNGE_DEPTH,
-        NodeSelectionMode::ProofClosing => 3,
-        NodeSelectionMode::PureBestBound => 2,
-    }
-}
-
-/// Returns `true` when the serial loop should interrupt plunging and pop the global best-bound node.
-#[inline]
-pub(super) const fn should_force_best_bound(mode: NodeSelectionMode, nodes_processed: u64) -> bool {
-    match mode {
-        NodeSelectionMode::PureBestBound => nodes_processed.is_multiple_of(3),
-        NodeSelectionMode::ProofClosing => nodes_processed.is_multiple_of(8),
-        NodeSelectionMode::FeasibilitySeeking => nodes_processed.is_multiple_of(16),
-        NodeSelectionMode::HybridBalanced => nodes_processed.is_multiple_of(32),
-    }
-}
-
-/// Pops the next serial B&B node according to the active adaptive [`NodeSelectionMode`].
-pub(super) fn pop_adaptive_serial_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
-    let cur_dual = st.current_dual_bound(None);
-    let mode = select_node_mode(st.inc.min_obj(), cur_dual);
-    if should_force_best_bound(mode, st.nodes_processed) && !st.open_nodes.is_empty() {
-        if let Some(p_node) = st.active_plunge.take() {
-            st.push_open_node(p_node);
-        }
-        st.plunge_steps = 0;
-        return st.open_nodes.pop();
-    }
-    if let Some(p_node) = st.active_plunge.take() {
-        return Some(p_node);
-    }
-    st.plunge_steps = 0;
-    st.open_nodes.pop()
-}
-
-/// Returns `true` if `child_dual` stays close enough to the global best open bound
-/// to justify short plunging under `PureBestBound` without drifting from the proof frontier.
-#[inline]
-pub(super) fn within_best_bound_frontier(
-    child_dual: f64,
-    best_open_dual: Option<f64>,
-    inc_min_obj: Option<f64>,
-) -> bool {
-    let Some(best_open) = best_open_dual else {
-        return true;
-    };
-    let gap_margin = inc_min_obj.map_or(0.0, |inc| 0.05 * (inc - best_open).max(0.0));
-    let tol = gap_margin.max(1e-6 * (1.0 + best_open.abs()));
-    child_dual <= best_open + tol
-}
-
-/// Pushes a single preferred child either into `active_plunge` or `open_nodes` per [`NodeSelectionMode`].
-pub(super) fn push_adaptive_single_child(st: &mut TreeState<'_, '_>, child: SearchNode) {
-    let cur_dual = st.current_dual_bound(Some(child.dual_bound));
-    let mode = select_node_mode(st.inc.min_obj(), cur_dual);
-    let cap = max_plunge_depth_for_mode(mode);
-    let frontier_ok = mode != NodeSelectionMode::PureBestBound
-        || within_best_bound_frontier(
-            child.dual_bound,
-            st.open_nodes.peek().map(|n| n.dual_bound),
-            st.inc.min_obj(),
-        );
-    if st.plunge_steps < cap && frontier_ok {
-        st.active_plunge = Some(child);
-        st.plunge_steps += 1;
-    } else {
-        st.push_open_node(child);
-        st.plunge_steps = 0;
-    }
-    st.record_open_nodes();
-}
 
 /// Counts integer variables whose root domain is not yet fixed (`ub - lb > BOUND_TOL`).
 pub(super) fn count_unfixed_ints(int_vars: &[usize], lb: &[f64], ub: &[f64]) -> usize {

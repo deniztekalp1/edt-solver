@@ -2,32 +2,34 @@
 //! missing-feasible recovery, productive-LNS reward scheduling, strict work-ratio
 //! caps, and immediate post-incumbent 2-opt swap polishing.
 
+#[path = "in_tree_lns.rs"]
+mod lns;
+
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpSolution};
-use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins_dive};
+use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
 pub(super) use crate::search::feas_pump::try_feasibility_pump;
 use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
-use crate::search::submip::{
-    SubMipOutcome, SubMipReq, relative_gap, try_rens_submip, try_rins_submip_with_target,
-};
+use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rens_submip};
 use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
 use crate::search::types::{IncumbentTracker, gap_closed};
 use crate::search::{TreeEnv, TreeState};
-use crate::stats::{HeurOutcome, LpTelemetry};
+use crate::stats::LpTelemetry;
 use crate::toggles::Component;
 
 const IN_TREE_FJ_WORK_OPS: u64 = 450_000;
 const IN_TREE_FJ_CAP_S: f64 = 0.10;
 const POLISH_OPEN_GAP_THRESHOLD: f64 = 0.005;
+const ROUND_DEAD_REPAIR_MISS_LIMIT: u8 = 16;
 
 #[inline]
-fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
+pub(super) fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
     inc.min_obj()
         .is_some_and(|best_min| gap_closed(best_min, node_safe_min_dual))
 }
@@ -41,14 +43,14 @@ fn current_global_min_dual(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> f
 }
 
 #[inline]
-fn budget_allows(env: &TreeEnv<'_>, st: &TreeState<'_, '_>, min_rem_s: f64) -> bool {
+pub(super) fn budget_allows(env: &TreeEnv<'_>, st: &TreeState<'_, '_>, min_rem_s: f64) -> bool {
     env.budget.remaining_secs() > min_rem_s && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
 }
 
-struct NodeHeurInput<'a> {
-    node_id: NodeId,
-    safe_min_dual: f64,
-    lp_sol: &'a LpSolution,
+pub(super) struct NodeHeurInput<'a> {
+    pub(super) node_id: NodeId,
+    pub(super) safe_min_dual: f64,
+    pub(super) lp_sol: &'a LpSolution,
 }
 
 /// Runs periodic and post-incumbent node-level heuristics in serial B&B.
@@ -74,7 +76,7 @@ pub(super) fn run_serial_node_heuristics(
     if env.config.allow_submip && run_post_incumbent_improvement(env, st, &n) {
         return true;
     }
-    if env.config.allow_submip && run_serial_node_lns(env, st, &n) {
+    if st.inc.min_obj().is_some() && run_serial_node_lns(env, st, &n) {
         return true;
     }
     env.config.allow_submip && run_post_incumbent_improvement(env, st, &n)
@@ -86,7 +88,7 @@ fn tree_heur_ctx(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> HeurRecordC
     HeurRecordCtx::tree(st.inc.orig_obj(), dual, st.pruned_tree_weight)
 }
 
-fn run_node_heur_with_ctx<F>(
+pub(super) fn run_node_heur_with_ctx<F>(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     comp_src: (Component, &str),
@@ -131,7 +133,7 @@ where
     )
 }
 
-fn run_node_submip<F>(
+pub(super) fn run_node_submip<F>(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     comp: Component,
@@ -169,6 +171,7 @@ where
                 budget: env.budget.sub_budget(cap_s),
                 seed,
                 toggles: &env.config.toggles,
+                root_lp_iters: st.heur.root_lp_iters,
             };
             f(&req, iters, &mut sub_lp)
         },
@@ -183,9 +186,16 @@ where
 
 fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeurInput<'_>) -> bool {
     let no_inc = st.inc.min_obj().is_none();
-    let ms = st
-        .nodes_processed
-        .is_multiple_of(if no_inc { 8 } else { 32 });
+    let dead_repairs = st.has_continuous
+        && st.heur.round.improved_calls == 0
+        && st.heur.round.zero_yield >= ROUND_DEAD_REPAIR_MISS_LIMIT;
+    let ms = st.nodes_processed.is_multiple_of(if dead_repairs {
+        128
+    } else if no_inc {
+        8
+    } else {
+        32
+    });
     let ratio = if no_inc { 10 } else { 25 };
     if !st.heur.work_ok(
         st.metrics.lp_iters,
@@ -197,11 +207,20 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
     {
         return false;
     }
+    let call_idx = st.heur.round.calls;
+    st.heur.round.calls = call_idx.saturating_add(1);
+    let max_repair_iters = if dead_repairs {
+        if call_idx.is_multiple_of(16) { 100 } else { 0 }
+    } else if no_inc {
+        800
+    } else {
+        250
+    };
     let opts = (
         0.05,
         env.config.seed.wrapping_add(st.nodes_processed),
         st.inc.min_obj(),
-        if no_inc { 800 } else { 250 },
+        max_repair_iters,
     );
     let (has_cont, before) = (st.has_continuous, st.metrics.lp_iters);
     let imp = run_node_heur_with_ctx(
@@ -212,8 +231,20 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         opts,
         |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, iters),
     );
-    st.heur.round.lp_iters += st.metrics.lp_iters.saturating_sub(before);
-    let delta = if st.inc.min_obj().is_none() {
+    let delta_lp = st.metrics.lp_iters.saturating_sub(before);
+    st.heur.round.lp_iters += delta_lp;
+    if imp {
+        st.heur.round.improved_calls = st.heur.round.improved_calls.saturating_add(1);
+        st.heur.round.zero_yield = 0;
+    } else if has_cont && max_repair_iters > 0 && delta_lp > 0 {
+        st.heur.round.zero_yield = st.heur.round.zero_yield.saturating_add(1);
+    }
+    let now_dead = has_cont
+        && st.heur.round.improved_calls == 0
+        && st.heur.round.zero_yield >= ROUND_DEAD_REPAIR_MISS_LIMIT;
+    let delta = if now_dead {
+        16_000
+    } else if st.inc.min_obj().is_none() {
         1_500
     } else {
         4_000
@@ -340,13 +371,21 @@ fn exec_missing_feas_strategy(
             (imp, &mut st.heur.fp.lp_iters, false)
         }
         MissingFeasKind::Rens => {
+            if !InTreeHeurState::missing_feas_slot_ready(&st.heur.rens, st.metrics.lp_iters) {
+                return (false, false);
+            }
             let idx = st.heur.rens.calls;
             st.heur.rens.calls = idx.saturating_add(1);
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 503, st.nodes_processed, idx, (13, 71));
             let opts = (true, 55, (rem * 0.08).min(0.28), seed);
-            let imp = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip).improved;
-            (imp, &mut st.heur.rens.lp_iters, false)
+            let res = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip);
+            InTreeHeurState::record_missing_feas_slot_outcome(
+                &mut st.heur.rens,
+                st.metrics.lp_iters,
+                res.improved,
+            );
+            (res.improved, &mut st.heur.rens.lp_iters, false)
         }
         MissingFeasKind::FeasJump => {
             let idx = st.heur.fj.calls;
@@ -477,108 +516,6 @@ fn run_post_incumbent_improvement(
     run_post_incumbent_swap_polish(env, st, n)
 }
 
-fn run_periodic_rins_submip(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    n: &NodeHeurInput<'_>,
-    global_dual: f64,
-    open_gap: f64,
-) -> bool {
-    let submip_ms = matches!(
-        st.nodes_processed,
-        256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
-    );
-    if !budget_allows(env, st, 0.20)
-        || !st.heur.lns_ready(
-            st.metrics.lp_iters,
-            submip_ms,
-            &st.heur.rins_submip,
-            open_gap,
-        )
-    {
-        return false;
-    }
-    let adaptive = env.config.allow_submip
-        && env
-            .config
-            .toggles
-            .is_enabled(Component::HeurAdaptiveFixRate);
-    let rins_enabled = env.config.toggles.is_enabled(Component::RinsSubmip);
-    let slow = st
-        .heur
-        .is_slow_node(st.metrics.lp_iters, st.nodes_processed);
-    let max_passes = if slow { 3usize } else { 1 };
-    let (mut pass, mut compact_retries) = (0usize, 0u8);
-    while pass < max_passes {
-        let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
-            return false;
-        };
-        if pass > 0
-            && (relative_gap(cur_best, global_dual) <= 0.02
-                || !budget_allows(env, st, 0.25)
-                || !st.heur.within_global_work_cap(st.metrics.lp_iters, true)
-                || !st.heur.within_lns_work_cap(st.metrics.lp_iters))
-        {
-            break;
-        }
-        let (max_nodes, cap_lim) = if st.heur.rins_submip.is_productive() {
-            (110, 0.28)
-        } else {
-            (80, 0.22)
-        };
-        let cap_s = (env.budget.remaining_secs() * 0.08).min(cap_lim);
-        let seed = InTreeHeurState::mix_seed(
-            env.config.seed,
-            0,
-            st.nodes_processed,
-            st.heur
-                .rins_submip
-                .calls
-                .wrapping_add(u32::from(compact_retries)),
-            (31, 101),
-        );
-        let before = st.metrics.lp_iters;
-        let opts = (false, max_nodes, cap_s, seed);
-        let target = adaptive
-            .then(|| st.heur.rins_fix_adapter.target())
-            .flatten();
-        let res = run_node_submip(env, st, Component::RinsSubmip, n, opts, |req, it, tel| {
-            try_rins_submip_with_target(req, &inc_sol, target, it, tel)
-        });
-        if adaptive && rins_enabled {
-            st.heur
-                .rins_fix_adapter
-                .record_outcome(res.outcome, res.fixing_rate_pct);
-            if !res.improved
-                && res.outcome == HeurOutcome::CompactCapExceeded
-                && compact_retries < 1
-            {
-                compact_retries += 1;
-                continue;
-            }
-        }
-        let delta_lp = st.metrics.lp_iters.saturating_sub(before);
-        InTreeHeurState::record_lns_outcome(
-            &mut st.heur.rins_submip,
-            st.metrics.lp_iters,
-            delta_lp,
-            res.improved,
-            delta_lp == 0 && !res.improved,
-            slow,
-        );
-        if !res.improved {
-            break;
-        }
-        st.heur
-            .sync_new_incumbent(st.inc.min_obj(), st.metrics.lp_iters);
-        if node_pruned(&st.inc, n.safe_min_dual) {
-            return true;
-        }
-        pass += 1;
-    }
-    false
-}
-
 fn run_serial_node_lns(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -591,45 +528,15 @@ fn run_serial_node_lns(
         .sync_new_incumbent(Some(best_min), st.metrics.lp_iters);
     let global_dual = current_global_min_dual(st, n.safe_min_dual);
     let open_gap = relative_gap(best_min, global_dual);
-    if run_periodic_rins_submip(env, st, n, global_dual, open_gap) {
+    if lns::run_post_incumbent_diving(env, st, n, open_gap) {
         return true;
     }
-
-    let dive_ms = st.nodes_processed.is_multiple_of(256);
-    if st.heur.rins_dive.zero_yield < 2
-        && st.heur.work_ok(
-            st.metrics.lp_iters,
-            dive_ms,
-            &st.heur.rins_dive,
-            (25, 1_000),
-            true,
-        )
-        && let Some(inc_sol2) = st.inc.clone_orig_sol()
-        && budget_allows(env, st, 0.20)
-    {
-        let opts = (
-            0.12,
-            env.config.seed.wrapping_add(st.nodes_processed),
-            st.inc.min_obj(),
-            250,
-        );
-        let before = st.metrics.lp_iters;
-        let imp = run_node_heur_with_ctx(
-            env,
-            st,
-            (Component::RinsDive, "tree:rins_dive"),
-            n,
-            opts,
-            |ctx, s, iters| try_rins_dive(ctx, s, &inc_sol2, iters),
-        );
-        st.heur.rins_dive.lp_iters += st.metrics.lp_iters.saturating_sub(before);
-        st.heur.rins_dive.next_lp_iters = st.metrics.lp_iters.saturating_add(5_000);
-        if imp {
-            st.heur
-                .sync_new_incumbent(st.inc.min_obj(), st.metrics.lp_iters);
-            return node_pruned(&st.inc, n.safe_min_dual);
-        }
-        st.heur.rins_dive.zero_yield = st.heur.rins_dive.zero_yield.saturating_add(1);
+    if !env.config.allow_submip {
+        return false;
     }
-    false
+    let Some(best_after_dive) = st.inc.min_obj() else {
+        return false;
+    };
+    let gap_after_dive = relative_gap(best_after_dive, global_dual);
+    lns::run_periodic_lns_and_rins(env, st, n, global_dual, gap_after_dive)
 }

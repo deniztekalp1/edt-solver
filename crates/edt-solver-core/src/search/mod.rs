@@ -32,6 +32,7 @@ mod local_mip_model;
 mod local_mip_moves;
 mod node;
 mod node_lp;
+mod node_select;
 mod obj_prop;
 mod obj_prop_clique;
 mod obj_prop_clique_loop;
@@ -81,6 +82,7 @@ use crate::search::fbbt_obj::TreeObjPropState;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::node_lp::check_stop_limits;
+use crate::search::node_select::DualStagnationTracker;
 use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
@@ -152,6 +154,7 @@ struct TreeState<'a, 'b> {
     pseudocosts: Pseudocosts,
     pc_var: PseudocostVariance,
     restart: RestartState,
+    dual_stagnation: DualStagnationTracker,
     root_basis: Option<Arc<Basis>>,
     sb_lp_iters: u64,
     global_unit_fixings: usize,
@@ -220,6 +223,40 @@ impl<'a, 'b> TreeState<'a, 'b> {
         conflicts
     }
 
+    fn init_root_components(
+        ready: &mut RootReady,
+        n: usize,
+        root_lb: &[f64],
+        root_ub: &[f64],
+        conflicts_len: usize,
+    ) -> (InTreeHeurState, RestartState, CutScope, TreeObjPropState) {
+        let heur = InTreeHeurState::new(
+            ready.metrics.lp_iters,
+            ready.root_lp_iters,
+            ready.inc.min_obj(),
+            ready.rins_fix_adapter,
+        );
+        let restart = RestartState::new(
+            &ready.int_vars,
+            root_lb,
+            root_ub,
+            conflicts_len,
+            ready.root_min_dual,
+        );
+        let lp_bounds_scope = Self::compute_lp_bounds_scope(
+            ready.root_rc_fixed_any,
+            ready.cut_cache.pool.model_generation(),
+            ready.inc.min_obj(),
+        );
+        let obj_prop = TreeObjPropState::new(
+            Arc::new(ObjPropModel::build(&ready.lp, root_lb, root_ub)),
+            ready.conflict_graph.take(),
+            ready.root_rc_fixed_any,
+        );
+        let _ = n;
+        (heur, restart, lp_bounds_scope, obj_prop)
+    }
+
     fn from_root(
         mut ready: RootReady,
         num_workers: usize,
@@ -233,31 +270,11 @@ impl<'a, 'b> TreeState<'a, 'b> {
             init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
+        let (heur, restart, lp_bounds_scope, obj_prop) =
+            Self::init_root_components(&mut ready, n, &root_lb, &root_ub, conflicts.len());
         let root_basis = Arc::new(ready.root_sol.basis);
         let (root_primal, root_obj) = (ready.root_sol.primal, ready.root_sol.obj_value);
-        let heur = InTreeHeurState::new(
-            ready.metrics.lp_iters,
-            ready.inc.min_obj(),
-            ready.rins_fix_adapter,
-        );
-        let restart = RestartState::new(
-            &ready.int_vars,
-            &root_lb,
-            &root_ub,
-            conflicts.len(),
-            ready.root_min_dual,
-        );
         let sb_scratch = SbScratch::new(n, ready.lp.num_rows);
-        let lp_bounds_scope = Self::compute_lp_bounds_scope(
-            ready.root_rc_fixed_any,
-            ready.cut_cache.pool.model_generation(),
-            ready.inc.min_obj(),
-        );
-        let obj_prop = TreeObjPropState::new(
-            Arc::new(ObjPropModel::build(&ready.lp, &root_lb, &root_ub)),
-            ready.conflict_graph,
-            ready.root_rc_fixed_any,
-        );
         let lp_epoch = build_initial_lp_epoch(
             ready.lp,
             ready.lp_solver.shared_model(),
@@ -290,6 +307,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             pseudocosts: Pseudocosts::new(n),
             pc_var: PseudocostVariance::new(n),
             restart,
+            dual_stagnation: DualStagnationTracker::new(ready.root_min_dual, 1),
             root_basis: Some(Arc::clone(&root_basis)),
             sb_lp_iters: 0,
             global_unit_fixings: 0,

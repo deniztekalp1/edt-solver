@@ -471,6 +471,7 @@ fn exec_rins_two_round_iter(
                     budget: round_budget,
                     seed: round_seed,
                     toggles: &env.config.toggles,
+                    root_lp_iters: iter.root_lp_iters,
                 };
                 try_rins_two_round_step(
                     &req,
@@ -679,6 +680,7 @@ mod tests {
                 budget: Budget::deterministic(Some(20), Some(1_000)),
                 seed: 7,
                 toggles: &toggles,
+                root_lp_iters: 0,
             };
             let mut diag = RinsRoundDiag::new(0, "post_cut", 0, -2.0, Some(0.0));
             let (mut iters, mut lp_tel) = (0u64, LpTelemetry::default());

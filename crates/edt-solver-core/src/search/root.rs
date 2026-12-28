@@ -56,6 +56,7 @@ pub(super) struct RootReady {
     pub(super) cut_cache: RootCutCache,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
+    pub(super) root_lp_iters: u64,
 }
 
 impl RootReady {
@@ -82,6 +83,7 @@ impl RootReady {
             cut_cache: st.cut_cache,
             conflict_graph: st.conflict_graph,
             rins_fix_adapter: st.rins_fix_adapter,
+            root_lp_iters: iter.root_lp_iters,
         }
     }
 }
@@ -131,6 +133,7 @@ pub(super) struct RootIterData {
     pub(super) has_continuous: bool,
     pub(super) symmetry: SymmetryData,
     pub(super) root_lp_work: u64,
+    pub(super) root_lp_iters: u64,
     pub(super) initial_incumbent: Option<f64>,
     pub(super) pre_cut_primal: Option<Vec<f64>>,
     pub(super) rins: super::rins_two_round::RootRins,
@@ -283,6 +286,19 @@ pub(super) fn solve_root_with_restarts(
     }
 }
 
+fn run_pre_lp_phase(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lean_lp: &LpProblem,
+    int_vars: &[usize],
+) -> Option<Box<SearchOutput>> {
+    run_pre_lp_packing_heur(env, st);
+    run_pre_lp_feas_jump(env, st, lean_lp, int_vars);
+    run_pre_lp_local_mip(env, st, lean_lp, int_vars);
+    run_pre_lp_cdsearch(env, st, lean_lp, int_vars);
+    try_finish_pre_lp_trivial_optimal(env, st, lean_lp)
+}
+
 fn solve_root_lp_phase(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -330,22 +346,23 @@ fn solve_root_lp_phase(
         .profiler
         .record(ProfileComponent::RootSetup, setup2_mark);
 
-    if restart_idx == 0 {
-        run_pre_lp_packing_heur(env, st);
-        run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
-        run_pre_lp_local_mip(env, st, &lean_lp, &int_vars);
-        run_pre_lp_cdsearch(env, st, &lean_lp, &int_vars);
-        if let Some(early) = try_finish_pre_lp_trivial_optimal(env, st, &lean_lp) {
-            return Err(early);
-        }
+    if restart_idx == 0
+        && let Some(early) = run_pre_lp_phase(env, st, &lean_lp, &int_vars)
+    {
+        return Err(early);
     }
 
-    let root_work0 = crate::work::current();
-    let root_t0 = Timer::start();
+    let (root_work0, root_lp_iters0, root_t0) =
+        (crate::work::current(), st.metrics.lp_iters, Timer::start());
     let seed = env.config.seed.wrapping_add(u64::from(restart_idx) * 1009);
     let (lean_solver, mut root_sol) = solve_root_lp_dispatch(env, st, &lean_lp, seed);
     st.metrics.root_lp_s += root_t0.elapsed_s();
     let root_lp_work = crate::work::current().saturating_sub(root_work0);
+    let root_lp_iters = st
+        .metrics
+        .lp_iters
+        .saturating_sub(root_lp_iters0)
+        .max(root_sol.iters);
 
     match root_sol.status {
         LpStatus::Infeasible => return Err(finish_root_infeasible(st, restart_idx)),
@@ -387,6 +404,7 @@ fn solve_root_lp_phase(
         has_continuous,
         symmetry,
         root_lp_work,
+        root_lp_iters,
         initial_incumbent: st.inc.verified_min_obj(),
         pre_cut_primal,
         rins: super::rins_two_round::RootRins::new(t.rins_two_round_config().round_work_cap),

@@ -359,6 +359,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
                     budget: rins_budget,
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
                     toggles: &env.config.toggles,
+                    root_lp_iters: st.heur.root_lp_iters,
                 };
                 try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
             },
@@ -503,6 +504,7 @@ mod tests {
             budget: Budget::deterministic(Some(20), Some(1_000)),
             seed: 42,
             toggles: &toggles,
+            root_lp_iters: 0,
         };
         let (mut iters, mut tel) = (0u64, LpTelemetry::default());
         let caps_ok = SubMipCaps {

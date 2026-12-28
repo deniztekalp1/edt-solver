@@ -2,87 +2,25 @@
 
 #[path = "diving_prop.rs"]
 mod prop;
+#[path = "diving_score.rs"]
+mod score;
 
 use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
 use crate::problem::VarType;
-use crate::search::heuristics::{
-    HeurCtx, INT_TOL, polish_reduced_solution, verify_original_solution,
-};
+use crate::search::heuristics::{HeurCtx, polish_reduced_solution, verify_original_solution};
 use crate::search::types::to_min_obj;
 use prop::DivePropWork;
+use score::{choose_dive_batch_size, collect_dive_fracs};
 
 /// Coefficient-lock diving mode: picks the fractional integer variable with minimum
 /// opposing locks, rounds in its safe lock direction, and breaks ties by lowest fractionality.
 pub const DIVE_MODE_COEFF_LOCK: u8 = 5;
-
-fn collect_dive_fracs(
-    ctx: &HeurCtx<'_>,
-    cur_primal: &[f64],
-    dive_lb: &[f64],
-    dive_ub: &[f64],
-    mode: u8,
-    fracs: &mut Vec<(usize, f64, f64)>,
-) {
-    fracs.clear();
-    for j in 0..ctx.reduced.num_vars() {
-        if !matches!(
-            ctx.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
-            continue;
-        }
-        let x = cur_primal[j];
-        let (fl, cl) = (x.floor(), x.ceil());
-        let (frac_down, frac_up) = (x - fl, cl - x);
-        let min_frac = frac_down.min(frac_up);
-        if min_frac <= INT_TOL {
-            continue;
-        }
-        let (target, score) = match mode {
-            0 => (if frac_down <= frac_up { fl } else { cl }, min_frac),
-            1 => match ctx.up_locks[j].cmp(&ctx.down_locks[j]) {
-                std::cmp::Ordering::Less => {
-                    (cl, frac_up * (1.0 + 0.1 * f64::from(ctx.up_locks[j])))
-                }
-                std::cmp::Ordering::Greater => {
-                    (fl, frac_down * (1.0 + 0.1 * f64::from(ctx.down_locks[j])))
-                }
-                std::cmp::Ordering::Equal => {
-                    (if frac_down <= frac_up { fl } else { cl }, min_frac * 1.5)
-                }
-            },
-            2 => {
-                if ctx.lp.obj[j] > 1e-9 {
-                    (fl, frac_down)
-                } else if ctx.lp.obj[j] < -1e-9 {
-                    (cl, frac_up)
-                } else {
-                    (if frac_down <= frac_up { fl } else { cl }, min_frac + 0.25)
-                }
-            }
-            DIVE_MODE_COEFF_LOCK => match ctx.up_locks[j].cmp(&ctx.down_locks[j]) {
-                std::cmp::Ordering::Less => (cl, f64::from(ctx.up_locks[j]) + frac_up),
-                std::cmp::Ordering::Greater => (fl, f64::from(ctx.down_locks[j]) + frac_down),
-                std::cmp::Ordering::Equal => {
-                    if frac_down <= frac_up {
-                        (fl, f64::from(ctx.down_locks[j]) + frac_down)
-                    } else {
-                        (cl, f64::from(ctx.up_locks[j]) + frac_up)
-                    }
-                }
-            },
-            _ => {
-                if frac_down >= 0.15 {
-                    (cl, frac_up)
-                } else {
-                    (fl, frac_down + 0.2)
-                }
-            }
-        };
-        fracs.push((j, target.clamp(dive_lb[j], dive_ub[j]), score));
-    }
-    fracs.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
-}
+/// Vectorlength diving mode: scores fractional integer variables by minimizing
+/// `(opposing_locks + 1) / (col_nnz + 1)` scaled by fractionality.
+pub const DIVE_MODE_VECTORLENGTH: u8 = 6;
+/// Guided diving mode: rounds fractional integer variables toward an incumbent solution,
+/// preferring variables closest to their incumbent value with fallback to fractionality.
+pub const DIVE_MODE_GUIDED: u8 = 7;
 
 #[inline]
 fn opposite_rounding(x: f64, target: f64, lb: f64, ub: f64) -> Option<f64> {
@@ -108,22 +46,6 @@ struct LastDiveBranch {
     saved_bounds: Vec<(usize, f64, f64)>,
     prev_primal: Vec<f64>,
     prev_basis: crate::lp::Basis,
-}
-
-#[inline]
-fn choose_dive_batch_size(mode: u8, single_var_mode: bool, fracs: &[(usize, f64, f64)]) -> usize {
-    if mode == DIVE_MODE_COEFF_LOCK {
-        if single_var_mode {
-            return 1;
-        }
-        let zero_locks = fracs.iter().take(8).take_while(|f| f.2 < 1.0).count();
-        return zero_locks.max(1);
-    }
-    if single_var_mode {
-        1
-    } else {
-        (fracs.len() / 12).clamp(1, 16)
-    }
 }
 
 enum StepStatus {
@@ -212,13 +134,27 @@ fn attempt_dive_step(
     StepStatus::Infeasible
 }
 
-/// LP-guided fractional/coefficient diving heuristic starting from a warm-started LP solution.
+/// LP-guided fractional/coefficient/vectorlength/guided diving heuristic starting
+/// from a warm-started LP solution.
 #[must_use]
 pub fn try_diving_heuristic(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
     mode: u8,
     max_dive_steps: usize,
+    lp_iters_used: &mut u64,
+) -> Option<(f64, Vec<f64>)> {
+    try_diving_heuristic_with_incumbent(ctx, lp_solver, mode, max_dive_steps, None, lp_iters_used)
+}
+
+/// LP-guided diving heuristic with an optional incumbent solution for [`DIVE_MODE_GUIDED`].
+#[must_use]
+pub fn try_diving_heuristic_with_incumbent(
+    ctx: &HeurCtx<'_>,
+    lp_solver: &mut DualSimplexSolver,
+    mode: u8,
+    max_dive_steps: usize,
+    inc_orig_sol: Option<&[f64]>,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     let mut dive_lb = ctx.cur_lb.to_vec();
@@ -243,7 +179,14 @@ pub fn try_diving_heuristic(
         if ctx.budget.is_time_exceeded() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
             return None;
         }
-        collect_dive_fracs(ctx, &cur_primal, &dive_lb, &dive_ub, mode, &mut fracs);
+        collect_dive_fracs(
+            ctx,
+            &cur_primal,
+            (&dive_lb, &dive_ub),
+            mode,
+            inc_orig_sol,
+            &mut fracs,
+        );
         if fracs.is_empty() {
             polish_reduced_solution(ctx.reduced, &mut cur_primal);
             let orig_sol = ctx.map.unmap_solution(&cur_primal);
@@ -715,6 +658,181 @@ mod tests {
         );
         if let Some((lock_obj, lock_sol)) = res_lock {
             assert_eq!(verify_original_solution(&prob, &lock_sol), Some(lock_obj));
+        }
+    }
+
+    fn make_set_cover_dive_mip() -> MipProblem {
+        let costs = [3.0, 3.0, 3.0, 4.0, 4.0, 5.0];
+        let vars: Vec<Variable> = costs
+            .iter()
+            .enumerate()
+            .map(|(j, &obj)| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "r0".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r1".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(1), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r2".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r3".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(3), ColIdx(4), ColIdx(5)],
+                vals: vec![1.0, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r4".into(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(4)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        MipProblem::new(
+            "dive_vl_guided_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn vectorlength_and_guided_diving_produce_deterministic_valid_improving_solutions() {
+        let prob = make_set_cover_dive_mip();
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let (down_locks, up_locks) = compute_var_locks(&lp);
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(root_sol.status, LpStatus::Optimal);
+
+        let inc = vec![1.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+        assert_eq!(verify_original_solution(&prob, &inc), Some(18.0));
+
+        let ctx = HeurCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            cur_lb: &lp.col_lb,
+            cur_ub: &lp.col_ub,
+            lp_primal: &root_sol.primal,
+            basis: &root_sol.basis,
+            down_locks: &down_locks,
+            up_locks: &up_locks,
+            budget: Budget::deterministic(None, Some(500)),
+            seed: 42,
+            best_min_obj: Some(18.0),
+            max_repair_iters: 200,
+        };
+
+        // Check scoring directly: vectorlength prefers x3 -> 1 on uniform fractionality.
+        let mut fracs = Vec::new();
+        let unif = vec![0.5; 6];
+        collect_dive_fracs(
+            &ctx,
+            &unif,
+            (&lp.col_lb, &lp.col_ub),
+            DIVE_MODE_VECTORLENGTH,
+            None,
+            &mut fracs,
+        );
+        assert_eq!(fracs[0].0, 3, "vectorlength must rank highest-nnz x3 first");
+        assert!((fracs[0].1 - 1.0).abs() < 1e-9);
+
+        // Check guided scoring directly: variable closest to incumbent value ranks first.
+        let near_inc = vec![0.2, 0.9, 0.6, 0.4, 0.5, 0.3];
+        collect_dive_fracs(
+            &ctx,
+            &near_inc,
+            (&lp.col_lb, &lp.col_ub),
+            DIVE_MODE_GUIDED,
+            Some(&inc),
+            &mut fracs,
+        );
+        assert_eq!(
+            fracs[0].0, 1,
+            "guided diving must prioritize x1 (0.9 closest to inc 1.0)"
+        );
+        assert!((fracs[0].1 - 1.0).abs() < 1e-9);
+
+        // End-to-end deterministic vectorlength dive.
+        let (mut it_vl1, mut it_vl2) = (0u64, 0u64);
+        let vl1 = try_diving_heuristic(&ctx, &mut solver, DIVE_MODE_VECTORLENGTH, 40, &mut it_vl1);
+        let mut solver2 = DualSimplexSolver::new(&lp, true);
+        let vl2 = try_diving_heuristic(&ctx, &mut solver2, DIVE_MODE_VECTORLENGTH, 40, &mut it_vl2);
+        assert_eq!(vl1, vl2, "vectorlength diving must be deterministic");
+        assert!(vl1.is_some(), "vectorlength diving must find improving sol");
+        if let Some((obj, sol)) = vl1 {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert!(obj < 18.0 - 1e-6, "must beat incumbent 18.0, got {obj}");
+        }
+
+        // End-to-end deterministic guided dive with a feasible incumbent that guides away from x5.
+        let inc_guide = vec![1.0, 0.0, 0.0, 1.0, 0.0, 1.0]; // obj = 12.0, optimal is 7.0 (x0=1,x3=1)
+        assert_eq!(verify_original_solution(&prob, &inc_guide), Some(12.0));
+        let ctx_g = HeurCtx {
+            best_min_obj: Some(12.0),
+            ..ctx
+        };
+        let (mut it_g1, mut it_g2) = (0u64, 0u64);
+        let g1 = try_diving_heuristic_with_incumbent(
+            &ctx_g,
+            &mut solver,
+            DIVE_MODE_GUIDED,
+            40,
+            Some(&inc_guide),
+            &mut it_g1,
+        );
+        let mut solver3 = DualSimplexSolver::new(&lp, true);
+        let g2 = try_diving_heuristic_with_incumbent(
+            &ctx_g,
+            &mut solver3,
+            DIVE_MODE_GUIDED,
+            40,
+            Some(&inc_guide),
+            &mut it_g2,
+        );
+        assert_eq!(g1, g2, "guided diving must be deterministic");
+        assert!(g1.is_some(), "guided diving must find improving sol");
+        if let Some((obj, sol)) = g1 {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert!(obj < 12.0 - 1e-6, "must beat incumbent 12.0, got {obj}");
         }
     }
 }
