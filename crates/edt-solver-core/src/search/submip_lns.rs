@@ -16,13 +16,14 @@ const RENS_INFEAS_RETRY_UNFIX_PCT: usize = 30;
 const RENS_INFEAS_RETRY_MAX_UNFIX: usize = 320;
 
 /// Scales RINS/Crossover local LP-iteration cap smoothly with observed root LP cost
-/// while strictly bounded inside `[4_000, 12_000]` (or `[3_500, 9_000]` for large sub-MIPs).
+/// while strictly bounded inside `[5_000, 12_000]` (or `[3_500, 9_000]` for large sub-MIPs)
+/// so medium models never shrink below the 5,000-iter baseline cap.
 #[inline]
 pub(in crate::search) fn scaled_rins_lp_cap(root_lp_iters: u64, large_sub: bool) -> u64 {
     if large_sub {
         (root_lp_iters / 3).clamp(3_500, 9_000)
     } else {
-        (root_lp_iters / 2).clamp(4_000, 12_000)
+        (root_lp_iters / 2).clamp(5_000, 12_000)
     }
 }
 
@@ -481,7 +482,7 @@ mod tests {
                 "common binaries stay fixed"
             );
         }
-        assert_eq!(scaled_rins_lp_cap(0, false), 4_000);
+        assert_eq!(scaled_rins_lp_cap(0, false), 5_000);
         assert_eq!(scaled_rins_lp_cap(16_000, false), 8_000);
         assert_eq!(scaled_rins_lp_cap(40_000, false), 12_000);
     }

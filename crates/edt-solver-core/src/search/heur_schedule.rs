@@ -18,14 +18,19 @@ pub(super) const PERIODIC_LNS_GAP_THRESHOLD: f64 = 0.02;
 pub(super) const STAGNANT_LNS_MIN_GAP: f64 = 1e-4;
 /// Processed nodes without dual improvement required to unblock small-gap LNS.
 pub(super) const STAGNANT_LNS_MIN_NODES: u64 = 24;
-/// Minimum open gap (`0.1%`) for post-incumbent periodic in-tree diving.
-pub(super) const POST_INC_DIVE_MIN_GAP: f64 = 0.001;
+/// Minimum open gap (`5%`) for post-incumbent periodic in-tree diving.
+pub(super) const POST_INC_DIVE_MIN_GAP: f64 = 0.05;
 /// Base LP-iteration cooldown for post-incumbent in-tree diving.
-pub(super) const POST_INC_DIVE_BASE_LP_DELTA: u64 = 6_000;
+pub(super) const POST_INC_DIVE_BASE_LP_DELTA: u64 = 12_000;
 /// Shortened cooldown after an improving post-incumbent dive.
-pub(super) const POST_INC_DIVE_REWARD_LP_DELTA: u64 = 3_000;
+pub(super) const POST_INC_DIVE_REWARD_LP_DELTA: u64 = 4_000;
 /// Maximum exponential backoff for consecutive zero-yield post-incumbent dives.
 pub(super) const POST_INC_DIVE_MAX_BACKOFF_DELTA: u64 = 192_000;
+/// Cap on zero-yield post-incumbent diving calls when diving has never improved.
+pub(super) const POST_INC_DIVE_MAX_ZERO_YIELD_CALLS: u32 = 2;
+/// Maximum global heuristic LP-iter share (`12%`) at which post-incumbent diving may fire,
+/// preserving headroom inside the `18%` global cap so diving never locks out RINS/LNS.
+pub(super) const POST_INC_DIVE_GLOBAL_HEADROOM_PCT: u64 = 12;
 /// Base LP-iteration spacing for periodic slow-node LNS triggers.
 pub(super) const LNS_BASE_LP_DELTA: u64 = 3_500;
 /// Shortened LP-iteration cooldown after a strictly improving LNS call.
@@ -227,15 +232,27 @@ impl InTreeHeurState {
     }
 
     /// Returns `true` when post-incumbent periodic in-tree diving is eligible to fire.
-    /// Tightly bounded to <= 2% of total LP iters plus exponential cooldown backoff on misses.
+    /// Fires only when `open_gap > 5%`, RINS has genuinely stalled (`zero_yield >= 2` when RINS
+    /// has never improved, or `zero_yield >= 4` if RINS previously proved productive), global
+    /// heuristic share is <= 12% (leaving headroom so diving never locks out RINS), and per-slot
+    /// LP work stays <= 2% of total LP iterations.
     pub(super) fn post_inc_dive_ready(
         &self,
         total_lp_iters: u64,
         nodes_processed: u64,
         open_gap: f64,
     ) -> bool {
+        let rins_stalled = if self.rins_submip.improved_calls == 0 {
+            self.rins_submip.zero_yield >= 2
+        } else {
+            self.rins_submip.zero_yield >= 4
+        };
         if open_gap <= POST_INC_DIVE_MIN_GAP
-            || !self.within_global_work_cap(total_lp_iters, true)
+            || !rins_stalled
+            || (self.post_inc_dive.improved_calls == 0
+                && self.post_inc_dive.calls >= POST_INC_DIVE_MAX_ZERO_YIELD_CALLS)
+            || self.total_heur_lp_iters().saturating_mul(100)
+                > total_lp_iters.saturating_mul(POST_INC_DIVE_GLOBAL_HEADROOM_PCT)
             || self.post_inc_dive.lp_iters.saturating_mul(50) > total_lp_iters.saturating_add(1_500)
         {
             return false;
@@ -244,7 +261,7 @@ impl InTreeHeurState {
             && (nodes_processed >= 8 || self.is_slow_node(total_lp_iters, nodes_processed))
     }
 
-    /// Updates post-incumbent diving slot with exponential LP-iteration backoff on misses.
+    /// Updates post-incumbent diving slot with aggressive exponential backoff on misses.
     pub(super) fn record_post_inc_dive_outcome(
         slot: &mut HeurSlot,
         total_lp_iters: u64,
@@ -259,8 +276,9 @@ impl InTreeHeurState {
             POST_INC_DIVE_REWARD_LP_DELTA
         } else {
             slot.zero_yield = slot.zero_yield.saturating_add(1).min(5);
+            let shift = u32::from(slot.zero_yield.min(3)).saturating_mul(2);
             POST_INC_DIVE_BASE_LP_DELTA
-                .saturating_mul(1u64 << u32::from(slot.zero_yield.min(5)))
+                .saturating_mul(1u64 << shift)
                 .min(POST_INC_DIVE_MAX_BACKOFF_DELTA)
         };
         slot.next_lp_iters = total_lp_iters.saturating_add(delta);
@@ -306,11 +324,11 @@ impl InTreeHeurState {
             self.last_rins_inc_obj = inc_min_obj;
             self.rins_dive.zero_yield = 0;
             self.rins_submip.zero_yield = 0;
-            self.post_inc_dive.zero_yield = self.post_inc_dive.zero_yield.min(1);
+            if self.post_inc_dive.improved_calls > 0 {
+                self.post_inc_dive.zero_yield = self.post_inc_dive.zero_yield.min(1);
+            }
             let soon = total_lp_iters.saturating_add(LNS_BASE_LP_DELTA);
             self.rins_submip.next_lp_iters = self.rins_submip.next_lp_iters.min(soon);
-            let dive_soon = total_lp_iters.saturating_add(POST_INC_DIVE_BASE_LP_DELTA);
-            self.post_inc_dive.next_lp_iters = self.post_inc_dive.next_lp_iters.min(dive_soon);
             self.rins_fix_adapter.on_new_incumbent();
         }
     }
@@ -523,18 +541,44 @@ mod tests {
     #[test]
     fn post_incumbent_diving_backs_off_exponentially_and_enforces_work_cap() {
         let mut st = InTreeHeurState::new(1_000, 1_000, Some(100.0), FixRateAdapter::default());
-        assert!(!st.post_inc_dive_ready(6_999, 10, 0.05));
-        assert!(!st.post_inc_dive_ready(7_000, 10, 0.0005));
-        assert!(st.post_inc_dive_ready(7_000, 10, 0.05));
+        // Blocked while RINS has not stalled (zero_yield < 2), even with gap > 5%.
+        assert!(!st.post_inc_dive_ready(13_000, 10, 0.10));
+        st.rins_submip.zero_yield = 1;
+        assert!(!st.post_inc_dive_ready(13_000, 10, 0.10));
 
-        InTreeHeurState::record_post_inc_dive_outcome(&mut st.post_inc_dive, 7_000, 300, false);
+        // Once RINS stalls (zero_yield >= 2 with 0 improvements), requires open_gap > 5% and cooldown.
+        st.rins_submip.zero_yield = 2;
+        assert!(!st.post_inc_dive_ready(12_999, 10, 0.10));
+        assert!(!st.post_inc_dive_ready(13_000, 10, 0.05));
+        assert!(st.post_inc_dive_ready(13_000, 10, 0.10));
+
+        // If RINS has previously improved, diving waits until zero_yield >= 4.
+        st.rins_submip.improved_calls = 1;
+        assert!(!st.post_inc_dive_ready(13_000, 10, 0.10));
+        st.rins_submip.zero_yield = 4;
+        assert!(st.post_inc_dive_ready(13_000, 10, 0.10));
+        st.rins_submip.improved_calls = 0;
+        st.rins_submip.zero_yield = 2;
+
+        // Global 12% headroom guard blocks diving so it never starves the 18% RINS cap.
+        st.rins_submip.lp_iters = 2_000;
+        assert!(!st.post_inc_dive_ready(13_000, 10, 0.10));
+        st.rins_submip.lp_iters = 0;
+
+        // Aggressive 4x backoff on first miss: 13_000 + (12_000 << 2) = 61_000.
+        InTreeHeurState::record_post_inc_dive_outcome(&mut st.post_inc_dive, 13_000, 300, false);
         assert_eq!(st.post_inc_dive.zero_yield, 1);
-        assert_eq!(st.post_inc_dive.next_lp_iters, 19_000);
-        assert!(!st.post_inc_dive_ready(18_999, 20, 0.05));
-        assert!(st.post_inc_dive_ready(19_000, 20, 0.05));
+        assert_eq!(st.post_inc_dive.next_lp_iters, 61_000);
+        assert!(!st.post_inc_dive_ready(60_999, 20, 0.10));
+        assert!(st.post_inc_dive_ready(61_000, 20, 0.10));
 
         // Exceeding 2% slot cap blocks even past cooldown.
-        st.post_inc_dive.lp_iters = 500;
-        assert!(!st.post_inc_dive_ready(19_000, 20, 0.05));
+        st.post_inc_dive.lp_iters = 1_300;
+        assert!(!st.post_inc_dive_ready(61_000, 20, 0.10));
+
+        // Capped after POST_INC_DIVE_MAX_ZERO_YIELD_CALLS zero-yield calls with 0 hits.
+        st.post_inc_dive.lp_iters = 100;
+        st.post_inc_dive.calls = POST_INC_DIVE_MAX_ZERO_YIELD_CALLS;
+        assert!(!st.post_inc_dive_ready(500_000, 100, 0.25));
     }
 }

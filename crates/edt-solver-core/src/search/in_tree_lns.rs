@@ -10,7 +10,7 @@ use crate::search::submip::{relative_gap, try_crossover_submip, try_rins_submip_
 use crate::stats::HeurOutcome;
 use crate::toggles::Component;
 
-const POST_INC_DIVE_LOCAL_LP_CAP: u64 = 1_500;
+const POST_INC_DIVE_LOCAL_LP_CAP: u64 = 600;
 
 fn post_inc_dive_budget(env: &TreeEnv<'_>, cur_lp_iters: u64, cap_s: f64) -> Option<Budget> {
     let local_cap = match env.budget.lp_iter_limit() {
@@ -38,7 +38,7 @@ fn post_inc_dive_budget(env: &TreeEnv<'_>, cur_lp_iters: u64, cap_s: f64) -> Opt
 }
 
 /// Periodic budgeted post-incumbent in-tree diving (rotating Guided + Vectorlength + Obj-direction)
-/// gated by open gap > 0.1%, strict 2% per-slot LP cap, and exponential miss backoff.
+/// gated by open gap > 5%, stalled RINS, strict 2% per-slot LP cap, and aggressive miss backoff.
 pub(super) fn run_post_incumbent_diving(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -174,6 +174,16 @@ fn run_lns_candidate_submip(
     (res, false)
 }
 
+#[inline]
+fn should_try_crossover(st: &TreeState<'_, '_>, pass: usize, compact_retries: u8) -> bool {
+    pass == 0
+        && compact_retries == 0
+        && st.inc.pool_len() >= 2
+        && !st.heur.rins_submip.is_productive()
+        && st.heur.rins_submip.zero_yield >= 2
+        && st.heur.rins_submip.calls % 4 == 3
+}
+
 fn run_periodic_rins_or_crossover(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -237,10 +247,7 @@ fn run_periodic_rins_or_crossover(
             (31, 101),
         );
         let before = st.metrics.lp_iters;
-        let try_crossover = pass == 0
-            && compact_retries == 0
-            && st.inc.pool_len() >= 2
-            && st.heur.rins_submip.calls % 2 == 1;
+        let try_crossover = should_try_crossover(st, pass, compact_retries);
         let (res, ran_crossover) = run_lns_candidate_submip(
             env,
             st,
