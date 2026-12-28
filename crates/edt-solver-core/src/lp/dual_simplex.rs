@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
 use crate::lp::dual_feas::{Progress, ProgressGuard, carried_nonbasic_status};
+use crate::lp::leaving_row::InfeasRowTracker;
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::ratio_test::{RatioCandidate, status_move_dir};
@@ -85,9 +86,8 @@ pub struct DualSimplexSolver {
     pub(super) cand_heap: Vec<RatioCandidate>,
     pub(super) flips_buf: Vec<usize>,
 
-    // Sparse dirty-maintained list of primal-infeasible basic rows for O(|infeas|) dual pricing.
-    pub(super) infeas_rows: Vec<usize>,
-    pub(super) in_infeas: Vec<bool>,
+    // Dirty-tracked 64-row block-max list of primal-infeasible basic rows for dual pricing.
+    pub(super) infeas: InfeasRowTracker,
 
     // Per-solve anti-cycling / telemetry state.
     pub(super) iters: u64,
@@ -326,8 +326,7 @@ impl DualSimplexSolver {
             candidates: Vec::new(),
             cand_heap: Vec::new(),
             flips_buf: Vec::new(),
-            infeas_rows: Vec::new(),
-            in_infeas: vec![false; m],
+            infeas: InfeasRowTracker::new(m),
             iters: 0,
             sample_counter: 0,
             rng_state: 1,
@@ -995,7 +994,7 @@ impl DualSimplexSolver {
             let xq_old = self.nonbasic_val(q);
             let inv_piv = 1.0 / pivot_ftran;
 
-            // Fuse x_basic, DSE weight, and infeas_rows updates over alpha_q.
+            // Fuse x_basic, DSE weight, and infeas tracker updates over alpha_q.
             if need_tau {
                 self.apply_primal_dse_update(
                     p,
@@ -1195,6 +1194,7 @@ impl DualSimplexSolver {
             }
             self.factor
                 .ftran_flip_ordered_sparse(&self.flip_sparse_rhs, &mut self.flip_out);
+            self.infeas.prepare_batch_update(self.flip_out.len());
             for idx_pos in 0..self.flip_out.indices.len() {
                 let i = self.flip_out.indices[idx_pos];
                 let d = self.flip_out.values[idx_pos];
@@ -1213,6 +1213,7 @@ impl DualSimplexSolver {
                 }
             }
             self.factor.ftran_dense(&mut self.flip_rhs);
+            self.infeas.mark_all_dirty();
             let mut out_nnz = 0usize;
             for i in 0..m {
                 let d = self.flip_rhs[i];

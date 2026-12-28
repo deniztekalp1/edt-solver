@@ -1,13 +1,12 @@
 //! Dual Simplex leaving-row pricing and adaptive dense/sparse pivot-row (`alpha_p`) evaluation.
 
 use crate::lp::DualSimplexSolver;
+use crate::lp::leaving_row::BasicPricingView;
 use crate::lp::ratio_test::status_move_dir;
 
 impl DualSimplexSolver {
     pub(super) fn rebuild_infeas_rows(&mut self) {
         let p_tol = self.config.primal_tol;
-        self.infeas_rows.clear();
-        self.in_infeas.fill(false);
         for p in 0..self.model.num_rows() {
             debug_assert_eq!(
                 self.basic_lb[p].to_bits(),
@@ -17,66 +16,33 @@ impl DualSimplexSolver {
                 self.basic_ub[p].to_bits(),
                 self.ub[self.basic_vars[p]].to_bits()
             );
-            let x = self.x_basic[p];
-            if x < self.basic_lb[p] - p_tol || x > self.basic_ub[p] + p_tol {
-                self.in_infeas[p] = true;
-                self.infeas_rows.push(p);
-            }
         }
+        self.infeas
+            .rebuild(&self.x_basic, &self.basic_lb, &self.basic_ub, p_tol);
     }
 
     #[inline]
     pub(super) fn track_infeas_row(&mut self, p: usize) {
-        if self.in_infeas[p] {
-            return;
-        }
         let p_tol = self.config.primal_tol;
-        let x = self.x_basic[p];
-        if x < self.basic_lb[p] - p_tol || x > self.basic_ub[p] + p_tol {
-            self.in_infeas[p] = true;
-            self.infeas_rows.push(p);
-        }
+        self.infeas.on_row_updated(
+            p,
+            self.x_basic[p],
+            self.basic_lb[p],
+            self.basic_ub[p],
+            p_tol,
+        );
     }
 
     pub(super) fn select_leaving_row(&mut self, bland: bool) -> Option<(usize, f64, f64)> {
-        let p_tol = self.config.primal_tol;
-        let mut best_p: Option<usize> = None;
-        let mut best_sign = 0.0_f64;
-        let mut best_viol = 0.0_f64;
-        let mut best_score = 0.0_f64;
-
-        let mut idx = 0usize;
-        while idx < self.infeas_rows.len() {
-            let row_p = self.infeas_rows[idx];
-            let x_val = self.x_basic[row_p];
-            let lb_v = self.basic_lb[row_p];
-            let ub_v = self.basic_ub[row_p];
-            let (viol, sign) = if x_val < lb_v - p_tol {
-                (lb_v - x_val, -1.0)
-            } else if x_val > ub_v + p_tol {
-                (x_val - ub_v, 1.0)
-            } else {
-                self.in_infeas[row_p] = false;
-                self.infeas_rows.swap_remove(idx);
-                continue;
-            };
-            let score = (viol * viol) / self.dse_weights[row_p].max(1e-4);
-            let better = if bland {
-                best_p.is_none_or(|bp| self.basic_vars[row_p] < self.basic_vars[bp])
-            } else {
-                score > best_score
-                    || (score.total_cmp(&best_score).is_eq() && best_p.is_none_or(|bp| row_p < bp))
-            };
-            if better {
-                best_score = score;
-                best_p = Some(row_p);
-                best_sign = sign;
-                best_viol = viol;
-            }
-            idx += 1;
-        }
-
-        best_p.map(|p| (p, best_sign, best_viol))
+        let view = BasicPricingView {
+            x_basic: &self.x_basic,
+            basic_lb: &self.basic_lb,
+            basic_ub: &self.basic_ub,
+            dse_weights: &self.dse_weights,
+            basic_vars: &self.basic_vars,
+            p_tol: self.config.primal_tol,
+        };
+        self.infeas.select(bland, &view)
     }
 
     pub(super) fn compute_pivot_row(&mut self) {
@@ -250,6 +216,7 @@ impl DualSimplexSolver {
         tau_aligned: bool,
     ) {
         let p_tol = self.config.primal_tol;
+        self.infeas.prepare_batch_update(self.alpha_q.len());
         if tau_aligned {
             for ((&idx, &a_i), &t_i) in self
                 .alpha_q
@@ -264,13 +231,13 @@ impl DualSimplexSolver {
                     let r = a_i * inv_piv;
                     self.dse_weights[idx] =
                         (self.dse_weights[idx] - 2.0 * r * t_i + r * r * rho_norm_sq).max(1e-4);
-                    if !self.in_infeas[idx]
-                        && (x_new < self.basic_lb[idx] - p_tol
-                            || x_new > self.basic_ub[idx] + p_tol)
-                    {
-                        self.in_infeas[idx] = true;
-                        self.infeas_rows.push(idx);
-                    }
+                    self.infeas.on_row_updated(
+                        idx,
+                        x_new,
+                        self.basic_lb[idx],
+                        self.basic_ub[idx],
+                        p_tol,
+                    );
                 }
             }
         } else {
@@ -285,13 +252,13 @@ impl DualSimplexSolver {
                     self.dse_weights[idx] = (self.dse_weights[idx] - 2.0 * r * self.tau_dense[idx]
                         + r * r * rho_norm_sq)
                         .max(1e-4);
-                    if !self.in_infeas[idx]
-                        && (x_new < self.basic_lb[idx] - p_tol
-                            || x_new > self.basic_ub[idx] + p_tol)
-                    {
-                        self.in_infeas[idx] = true;
-                        self.infeas_rows.push(idx);
-                    }
+                    self.infeas.on_row_updated(
+                        idx,
+                        x_new,
+                        self.basic_lb[idx],
+                        self.basic_ub[idx],
+                        p_tol,
+                    );
                 }
             }
             for &i in &self.tau.indices {
