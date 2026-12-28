@@ -337,6 +337,7 @@ fn run_budgeted_feas_jump(
     };
     let best_min_snap = st.inc.min_obj();
     let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
+    let _work_guard = crate::work::WorkStopGuard::new(work_budget);
     run_recorded_heuristic(
         Component::FeasJump,
         env.config.toggles.is_enabled(Component::FeasJump),
@@ -352,7 +353,7 @@ fn run_budgeted_feas_jump(
                 Some(&mut iter.lean_solver),
                 FeasJumpConfig {
                     max_work_ops: work_budget,
-                    budget: env.budget.sub_budget(cap_s),
+                    budget: env.budget.sub_budget_with_work(cap_s, work_budget),
                     seed: env.config.seed.wrapping_add(733),
                     best_min_obj: best_min_snap,
                 },

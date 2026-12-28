@@ -48,6 +48,11 @@ impl IncumbentTracker {
     }
 
     #[inline]
+    pub(in crate::search) fn verified_min_obj(&self) -> Option<f64> {
+        self.verified.as_ref().map(|v| v.min_obj)
+    }
+
+    #[inline]
     pub(in crate::search) fn orig_obj(&self) -> Option<f64> {
         self.verified.as_ref().map(|v| v.orig_obj)
     }
@@ -438,12 +443,40 @@ mod tests {
     fn cutoff_only_state_never_reports_verified_solution_or_optimal_status() {
         let mut tr = IncumbentTracker::with_cutoff(ObjSense::Maximize, Some(10.0));
         assert_eq!(tr.min_obj(), Some(-10.0));
+        assert_eq!(tr.verified_min_obj(), None);
         assert_eq!(tr.orig_obj(), None);
         assert_eq!(tr.orig_sol(), None);
         assert_eq!(tr.clone_orig_sol(), None);
         assert!(!tr.has_verified_solution());
         assert_eq!(tr.fathomed_status(), SolveStatus::Infeasible);
         assert_eq!(tr.take_verified(), (None, None));
+        assert_eq!(tr.min_obj(), Some(-10.0));
+        assert_eq!(tr.verified_min_obj(), None);
+    }
+
+    #[test]
+    fn verified_min_obj_ignores_unverified_cutoff() {
+        let prob = single_binary_problem(ObjSense::Maximize, 15.0);
+        let mut tr = IncumbentTracker::with_cutoff(ObjSense::Maximize, Some(10.0));
+        let mut trace = TraceLog::default();
+        let budget = Budget::unbounded();
+
+        assert_eq!(tr.min_obj(), Some(-10.0));
+        assert_eq!(tr.verified_min_obj(), None);
+
+        assert!(tr.try_accept(
+            &prob,
+            vec![1.0],
+            NodeId(0),
+            "test:verified",
+            budget,
+            &mut trace,
+        ));
+        assert_eq!(tr.verified_min_obj(), Some(-15.0));
+        assert_eq!(tr.min_obj(), Some(-15.0));
+
+        let _ = tr.take_verified();
+        assert_eq!(tr.verified_min_obj(), None);
         assert_eq!(tr.min_obj(), Some(-10.0));
     }
 

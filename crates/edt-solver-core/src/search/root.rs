@@ -283,14 +283,6 @@ pub(super) fn solve_root_with_restarts(
     }
 }
 
-fn verified_objective(st: &RootState<'_, '_>) -> Option<f64> {
-    if st.inc.has_verified_solution() {
-        st.inc.min_obj()
-    } else {
-        None
-    }
-}
-
 fn solve_root_lp_phase(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -395,7 +387,7 @@ fn solve_root_lp_phase(
         has_continuous,
         symmetry,
         root_lp_work,
-        initial_incumbent: verified_objective(st),
+        initial_incumbent: st.inc.verified_min_obj(),
         pre_cut_primal,
         rins: super::rins_two_round::RootRins::new(t.rins_two_round_config().round_work_cap),
     })

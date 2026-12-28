@@ -61,8 +61,8 @@ pub(super) fn dispatch(
             |ctx, solver, iters| try_rounding_heuristic(ctx, solver, cont, iters),
         );
     }
-    if stalled(iter.initial_incumbent, st.inc.min_obj()) && st.inc.has_verified_solution() {
-        run_root_rins_two_round(env, st, iter, restart);
+    if stalled(iter.initial_incumbent, st.inc.verified_min_obj()) {
+        run_root_rins_two_round(env, st, iter, restart, deadline);
     }
     if st
         .inc

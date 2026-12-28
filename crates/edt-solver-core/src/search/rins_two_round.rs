@@ -230,14 +230,22 @@ fn select_bounds_with_guard(
     (sub_lb, sub_ub, fixed_cnt)
 }
 
+struct CompactRinsBuild {
+    compact: crate::search::submip::CompactSubMip,
+    max_vars: usize,
+    max_rows: usize,
+    sub_lb: Vec<f64>,
+    sub_ub: Vec<f64>,
+}
+
 fn build_rins_two_round_compact(
     req: &SubMipReq<'_>,
     red_inc: &[f64],
     cfg: RinsTwoRoundConfig,
     large_parent: bool,
     diag: &mut RinsRoundDiag,
-    history: &mut NeighborhoodHistory,
-) -> Result<(crate::search::submip::CompactSubMip, usize, usize), HeurOutcome> {
+    history: &NeighborhoodHistory,
+) -> Result<CompactRinsBuild, HeurOutcome> {
     let cands = collect_int_cands(req, red_inc, cfg.disagreement_tol);
     let total_ints = cands.len();
     diag.total_ints = total_ints;
@@ -295,8 +303,13 @@ fn build_rins_two_round_compact(
         diag.skip_reason = Some("compact_nnz_cap".to_string());
         return Err(HeurOutcome::CompactCapExceeded);
     }
-    history.bounds = Some((sub_lb, sub_ub));
-    Ok((compact, max_vars, max_rows))
+    Ok(CompactRinsBuild {
+        compact,
+        max_vars,
+        max_rows,
+        sub_lb,
+        sub_ub,
+    })
 }
 
 fn try_rins_two_round_step(
@@ -343,16 +356,16 @@ fn try_rins_two_round_step(
         None
     };
 
-    let (compact, max_vars, max_rows) =
-        match build_rins_two_round_compact(req, &red_inc, cfg, large_parent, diag, history) {
-            Ok(built) => built,
-            Err(outcome) => {
-                return SubMipOutcome::skipped(
-                    outcome,
-                    fixing_rate_pct(diag.fixed_ints, diag.total_ints),
-                );
-            }
-        };
+    let built = match build_rins_two_round_compact(req, &red_inc, cfg, large_parent, diag, history)
+    {
+        Ok(built) => built,
+        Err(outcome) => {
+            return SubMipOutcome::skipped(
+                outcome,
+                fixing_rate_pct(diag.fixed_ints, diag.total_ints),
+            );
+        }
+    };
     let fix_pct = fixing_rate_pct(diag.fixed_ints, diag.total_ints);
 
     let large_sub = diag.compact_vars > 4_000;
@@ -367,14 +380,19 @@ fn try_rins_two_round_step(
         Some(if large_sub { 3_500 } else { 5_000 })
     };
     let caps = SubMipCaps {
-        max_vars,
-        max_rows,
+        max_vars: built.max_vars,
+        max_rows: built.max_rows,
         local_lp_iter_cap,
         skip_presolve: large_sub,
     };
 
-    let result = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
-    history.exhausted = result.termination == Some(crate::stats::SolveStatus::Optimal);
+    let result = solve_compact_submip(&sub_req, &built.compact, caps, fix_pct, lp_iters, lp_tel);
+    if matches!(
+        result.termination,
+        Some(crate::stats::SolveStatus::Optimal | crate::stats::SolveStatus::Infeasible)
+    ) {
+        history.record_exhausted(built.sub_lb, built.sub_ub);
+    }
     result
 }
 
@@ -489,6 +507,7 @@ pub(super) fn run_root_rins_two_round(
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
+    dispatch_deadline: u64,
 ) {
     if restart_idx != 0
         || iter.rins.strict_tried
@@ -522,7 +541,8 @@ pub(super) fn run_root_rins_two_round(
 
     let mut history = NeighborhoodHistory::default();
     for round in 0..2u8 {
-        cfg.round_work_cap = iter.rins.remaining;
+        let rem_dispatch = dispatch_deadline.saturating_sub(crate::work::current());
+        cfg.round_work_cap = iter.rins.remaining.min(rem_dispatch);
         if cfg.round_work_cap == 0 || env.budget.is_stopped() {
             break;
         }
@@ -559,20 +579,22 @@ pub(super) fn run_root_rins_two_round(
 // Only skips heuristic work. Never infer a bound or prune the parent from this.
 #[derive(Default)]
 struct NeighborhoodHistory {
-    bounds: Option<(Vec<f64>, Vec<f64>)>,
-    exhausted: bool,
+    exhausted_bounds: Option<(Vec<f64>, Vec<f64>)>,
 }
 
 impl NeighborhoodHistory {
     fn contains(&self, lower: &[f64], upper: &[f64]) -> bool {
-        self.exhausted
-            && self.bounds.as_ref().is_some_and(|(lo, hi)| {
-                lo.len() == lower.len()
-                    && hi.len() == upper.len()
-                    && lower.len() == upper.len()
-                    && lo.iter().zip(lower).all(|(old, new)| new >= old)
-                    && hi.iter().zip(upper).all(|(old, new)| new <= old)
-            })
+        self.exhausted_bounds.as_ref().is_some_and(|(lo, hi)| {
+            lo.len() == lower.len()
+                && hi.len() == upper.len()
+                && lower.len() == upper.len()
+                && lo.iter().zip(lower).all(|(old, new)| new >= old)
+                && hi.iter().zip(upper).all(|(old, new)| new <= old)
+        })
+    }
+
+    fn record_exhausted(&mut self, lower: Vec<f64>, upper: Vec<f64>) {
+        self.exhausted_bounds = Some((lower, upper));
     }
 }
 
@@ -595,31 +617,166 @@ impl RootRins {
 }
 
 #[cfg(test)]
-mod history_tests {
-    use super::*;
-    #[test]
-    fn strict_and_relaxed_calls_cannot_refill_the_allowance() {
-        let mut bank = RootRins::new(100);
-        bank.charge(40);
-        bank.charge(25);
-        assert_eq!(bank.remaining, 35);
-        bank.charge(40);
-        assert_eq!(bank.remaining, 0);
-    }
-    #[test]
-    fn containment_requires_same_domain_and_proven_completion() {
-        let mut h = NeighborhoodHistory {
-            bounds: Some((vec![0., 1.], vec![1., 1.])),
-            exhausted: false,
-        };
-        assert!(!h.contains(&[0., 1.], &[0., 1.]));
-        h.exhausted = true;
-        assert!(h.contains(&[0., 1.], &[0., 1.]));
-        assert!(h.contains(&[0., 1.], &[1., 1.]));
-        assert!(!h.contains(&[1., 0.], &[1., 1.]));
-        assert!(!h.contains(&[0., 1.], &[2., 1.]));
-        assert!(!h.contains(&[0.], &[1.]));
-        assert!(!h.contains(&[f64::NAN, 1.], &[1., 1.]));
-        assert!(!NeighborhoodHistory::default().contains(&[0., 1.], &[0., 1.]));
+mod tests {
+    mod history_tests {
+        use super::super::*;
+        use crate::budget::Budget;
+        use crate::index::ColIdx;
+        use crate::presolve::PresolveMap;
+        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, Variable};
+        use crate::stats::SolveStatus;
+        use crate::toggles::SolverToggles;
+
+        fn binary_problem(n: u32, rows: Vec<ConstraintRow>) -> MipProblem {
+            let vars = (0..n)
+                .map(|j| Variable {
+                    name: format!("x{j}"),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -(f64::from(j) + 1.0),
+                })
+                .collect();
+            MipProblem::new(
+                "rins_history_test".into(),
+                "obj".into(),
+                ObjSense::Minimize,
+                0.0,
+                vars,
+                rows,
+            )
+        }
+
+        fn id_map(n: usize) -> PresolveMap {
+            PresolveMap {
+                orig_num_vars: n,
+                reduced_to_orig: (0..n).collect(),
+                fixed_values: vec![None; n],
+                postsolve_ops: Vec::new(),
+            }
+        }
+
+        fn run_step_for_test(
+            prob: &MipProblem,
+            lp_primal: &[f64],
+            history: &mut NeighborhoodHistory,
+        ) -> (SubMipOutcome, RinsRoundDiag) {
+            let n = prob.num_vars();
+            let map = id_map(n);
+            let toggles = SolverToggles::default();
+            let cfg = RinsTwoRoundConfig::default();
+            let (lb, ub) = (vec![0.0; n], vec![1.0; n]);
+            let inc_sol = vec![0.0; n];
+            let req = SubMipReq {
+                orig_problem: prob,
+                reduced: prob,
+                map: &map,
+                cur_lb: &lb,
+                cur_ub: &ub,
+                lp_primal,
+                lp_reduced_costs: None,
+                max_nodes: 20,
+                budget: Budget::deterministic(Some(20), Some(1_000)),
+                seed: 7,
+                toggles: &toggles,
+            };
+            let mut diag = RinsRoundDiag::new(0, "post_cut", 0, -2.0, Some(0.0));
+            let (mut iters, mut lp_tel) = (0u64, LpTelemetry::default());
+            let res = try_rins_two_round_step(
+                &req,
+                &inc_sol,
+                cfg,
+                (&mut diag, history),
+                &mut iters,
+                &mut lp_tel,
+            );
+            (res, diag)
+        }
+
+        #[test]
+        fn strict_and_relaxed_calls_cannot_refill_the_allowance() {
+            let mut bank = RootRins::new(100);
+            bank.charge(40);
+            bank.charge(25);
+            assert_eq!(bank.remaining, 35);
+            bank.charge(40);
+            assert_eq!(bank.remaining, 0);
+        }
+
+        #[test]
+        fn containment_requires_same_domain_and_proven_completion() {
+            let mut h = NeighborhoodHistory::default();
+            assert!(!h.contains(&[0., 1.], &[0., 1.]));
+            h.record_exhausted(vec![0., 1.], vec![1., 1.]);
+            assert!(h.contains(&[0., 1.], &[0., 1.]));
+            assert!(h.contains(&[0., 1.], &[1., 1.]));
+            assert!(!h.contains(&[1., 0.], &[1., 1.]));
+            assert!(!h.contains(&[0., 1.], &[2., 1.]));
+            assert!(!h.contains(&[0.], &[1.]));
+            assert!(!h.contains(&[f64::NAN, 1.], &[1., 1.]));
+            assert!(!h.contains(&[0., 1.], &[1., f64::NAN]));
+        }
+
+        #[test]
+        fn optimal_step_records_exhausted_and_failed_compaction_preserves_prior() {
+            let prob_opt = binary_problem(
+                4,
+                vec![ConstraintRow {
+                    name: "cap".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                }],
+            );
+            let lp_primal = [0.5, 0.5, 0.0, 0.0];
+            let mut history = NeighborhoodHistory::default();
+
+            let (res_opt, _) = run_step_for_test(&prob_opt, &lp_primal, &mut history);
+            assert_eq!(res_opt.termination, Some(SolveStatus::Optimal));
+            assert!(history.contains(&[0.0, 0.0, 0.0, 0.0], &[1.0, 1.0, 0.0, 0.0]));
+
+            let (res_skip, diag_skip) = run_step_for_test(&prob_opt, &lp_primal, &mut history);
+            assert_eq!(res_skip.outcome, HeurOutcome::AlreadyExhausted);
+            assert_eq!(diag_skip.skip_reason.as_deref(), Some("already_exhausted"));
+
+            let prob_compact_fail = binary_problem(
+                4,
+                vec![ConstraintRow {
+                    name: "bad_fixed".into(),
+                    sense: RowSense::Ge,
+                    lhs: 2.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(2), ColIdx(3)],
+                    vals: vec![1.0, 1.0],
+                }],
+            );
+            let (res_fail, diag_fail) =
+                run_step_for_test(&prob_compact_fail, &[0.5, 0.5, 0.5, 0.0], &mut history);
+            assert_eq!(res_fail.termination, None);
+            assert_eq!(diag_fail.skip_reason.as_deref(), Some("compact_failed"));
+            assert!(history.contains(&[0.0, 0.0, 0.0, 0.0], &[1.0, 1.0, 0.0, 0.0]));
+        }
+
+        #[test]
+        fn infeasible_step_records_exhausted_bounds() {
+            let prob_infeas = binary_problem(
+                5,
+                vec![ConstraintRow {
+                    name: "odd_parity".into(),
+                    sense: RowSense::Eq,
+                    lhs: 3.0,
+                    rhs: 3.0,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                    vals: vec![2.0, 2.0, 2.0],
+                }],
+            );
+            let mut history = NeighborhoodHistory::default();
+            let (res_infeas, _) =
+                run_step_for_test(&prob_infeas, &[0.5, 0.5, 0.5, 0.0, 0.0], &mut history);
+            assert_eq!(res_infeas.termination, Some(SolveStatus::Infeasible));
+            assert!(history.contains(&[0.0, 0.0, 0.0, 0.0, 0.0], &[1.0, 1.0, 1.0, 0.0, 0.0]));
+        }
     }
 }

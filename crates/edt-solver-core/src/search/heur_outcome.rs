@@ -223,6 +223,10 @@ pub(in crate::search) fn solve_submip_raw(
                 outcome: HeurOutcome::Infeasible,
             },
             PresolveStatus::Solved => {
+                let termination = sub_pre
+                    .fixed_solution
+                    .is_some()
+                    .then_some(SolveStatus::Optimal);
                 let outcome = if sub_pre.fixed_solution.is_some() {
                     HeurOutcome::SubMipOptimalNoImprove
                 } else {
@@ -230,7 +234,7 @@ pub(in crate::search) fn solve_submip_raw(
                 };
                 RawSubMipResult {
                     solution: sub_pre.fixed_solution,
-                    termination: Some(SolveStatus::Optimal),
+                    termination,
                     outcome,
                 }
             }
