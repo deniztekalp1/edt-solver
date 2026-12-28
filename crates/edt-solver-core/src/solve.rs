@@ -137,7 +137,7 @@ pub fn solve_mip(problem: &MipProblem, config: &SolveConfig) -> SolveOutput {
 pub fn solve_mip_with_trace_sink(
     problem: &MipProblem,
     config: &SolveConfig,
-    sink: Option<TraceSink<'_>>,
+    mut sink: Option<TraceSink<'_>>,
     heartbeat_interval_s: Option<f64>,
 ) -> SolveOutput {
     let time_limit_s = sanitize_time_limit_s(config.time_limit_s);
@@ -151,7 +151,58 @@ pub fn solve_mip_with_trace_sink(
     .with_work_limit(config.work_limit)
     .with_clock_scale(config.clock_scale);
     let solve_timer = budget.start_timer();
-    let mut trace = TraceLog::new(sink, heartbeat_interval_s);
+
+    let run_ctx = AttemptEnv {
+        time_limit_s,
+        budget,
+        solve_timer,
+        work_session: &work_session,
+        heartbeat_interval_s,
+    };
+    let has_sink = sink.is_some();
+    let mut forward = |ev: &TraceEvent| {
+        if let Some(s) = sink.as_deref_mut() {
+            s(ev);
+        }
+    };
+    let (out, row_agg_reduced) = run_solve_attempt(
+        problem,
+        config,
+        &run_ctx,
+        has_sink.then_some(&mut forward as TraceSink<'_>),
+    );
+    if out.stats.status == SolveStatus::Unknown && row_agg_reduced && !budget.is_stopped() {
+        let mut fallback_config = config.clone();
+        fallback_config.toggles.disable(Component::RowAggregation);
+        fallback_config
+            .toggles
+            .disable(Component::RowAggregationOptional);
+        return run_solve_attempt(
+            problem,
+            &fallback_config,
+            &run_ctx,
+            has_sink.then_some(&mut forward as TraceSink<'_>),
+        )
+        .0;
+    }
+    out
+}
+
+struct AttemptEnv<'a> {
+    time_limit_s: f64,
+    budget: Budget,
+    solve_timer: Timer,
+    work_session: &'a WorkSession,
+    heartbeat_interval_s: Option<f64>,
+}
+
+fn run_solve_attempt(
+    problem: &MipProblem,
+    config: &SolveConfig,
+    env: &AttemptEnv<'_>,
+    sink: Option<TraceSink<'_>>,
+) -> (SolveOutput, bool) {
+    let mut trace = TraceLog::new(sink, env.heartbeat_interval_s);
     trace.push(TraceEvent::Start {
         instance: problem.name.clone(),
         num_vars: problem.num_vars(),
@@ -160,27 +211,38 @@ pub fn solve_mip_with_trace_sink(
     });
 
     let presolve_mark = ProfileMark::start_scaled(config.clock_scale);
-    let presolve_cap = (time_limit_s * 0.45).clamp(0.2, 15.0);
+    let presolve_cap = (env.time_limit_s * 0.45).clamp(0.2, 15.0);
     let pre = presolve_mip_with_options(
         problem,
         config.debug_solution.as_ref(),
-        budget.sub_budget(presolve_cap),
+        env.budget.sub_budget(presolve_cap),
         &config.toggles,
     );
+    let row_agg_reduced = (config.toggles.is_enabled(Component::RowAggregation)
+        || config.toggles.is_enabled(Component::RowAggregationOptional))
+        && pre
+            .stats
+            .passes
+            .get("row_aggregation")
+            .is_some_and(|p| p.vars_substituted > 0);
     let (pre_telemetry, presolve_s) = build_pre_telemetry(problem, &pre, presolve_mark);
 
-    if let Some(outcome) = resolve_presolve_outcome(problem, &pre, budget, solve_timer, &mut trace)
+    if let Some(outcome) =
+        resolve_presolve_outcome(problem, &pre, env.budget, env.solve_timer, &mut trace)
     {
         let replay = build_replay_header(problem, config).map(|h| ReplayRecorder::new(h).finish());
         let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry, replay);
-        return finish_output(
-            problem,
-            config,
-            outcome,
-            zero_metrics,
-            work_session.elapsed(),
-            solve_timer,
-            trace,
+        return (
+            finish_output(
+                problem,
+                config,
+                outcome,
+                zero_metrics,
+                env.work_session.elapsed(),
+                env.solve_timer,
+                trace,
+            ),
+            row_agg_reduced,
         );
     }
 
@@ -188,17 +250,17 @@ pub fn solve_mip_with_trace_sink(
         problem,
         config,
         pre: &pre,
-        budget,
-        solve_timer,
-        work_session: &work_session,
+        budget: env.budget,
+        solve_timer: env.solve_timer,
+        work_session: env.work_session,
         presolve_s,
         pre_telemetry: &pre_telemetry,
     };
     if config.presolve_only {
-        return finish_presolve_only(&ctx, trace);
+        return (finish_presolve_only(&ctx, trace), row_agg_reduced);
     }
 
-    run_search_stage(&ctx, trace)
+    (run_search_stage(&ctx, trace), row_agg_reduced)
 }
 
 fn finish_gpu_early_optimal(

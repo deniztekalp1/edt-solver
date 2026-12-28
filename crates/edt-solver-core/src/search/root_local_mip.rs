@@ -5,6 +5,7 @@ use crate::search::local_mip::{
     LocalMipConfig, LocalMipInput, post_lp_local_mip_efforts, pre_lp_local_mip_efforts,
     try_local_mip,
 };
+use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::relative_gap;
 use crate::search::telemetry::run_timed_heuristic;
@@ -45,6 +46,38 @@ fn dispatch_local_mip(
             };
             st.inc
                 .try_accept(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
+        },
+    );
+}
+
+pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, '_>) {
+    let enabled = env.config.toggles.is_enabled(Component::PackingHeur);
+    if !enabled
+        || !env.config.enable_heuristics
+        || !env.config.allow_submip
+        || st.inc.min_obj.is_some()
+        || env.budget.is_time_exceeded()
+    {
+        return;
+    }
+    let cfg = PackingConfig::default();
+    let sub_budget = env
+        .budget
+        .sub_budget_with_work(env.budget.remaining_secs(), cfg.max_work_units);
+    run_timed_heuristic(
+        Component::PackingHeur,
+        enabled,
+        &mut st.metrics,
+        |_iters| try_packing_incumbent(env.orig_problem, &st.reduced, &st.map, sub_budget, cfg),
+        |sol| {
+            st.inc.try_accept(
+                env.orig_problem,
+                sol,
+                NodeId(0),
+                "root_pre_lp:packing",
+                env.budget,
+                st.trace,
+            )
         },
     );
 }

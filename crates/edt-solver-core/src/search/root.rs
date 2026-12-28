@@ -14,7 +14,8 @@ use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::{
-    run_pre_lp_cdsearch, run_pre_lp_local_mip, try_finish_pre_lp_trivial_optimal,
+    run_pre_lp_cdsearch, run_pre_lp_local_mip, run_pre_lp_packing_heur,
+    try_finish_pre_lp_trivial_optimal,
 };
 use crate::search::root_lp::{
     finish_root_dual_cutoff, finish_root_infeasible, finish_root_lp_stopped,
@@ -128,6 +129,8 @@ pub(super) struct RootIterData {
     pub(super) has_continuous: bool,
     pub(super) symmetry: SymmetryData,
     pub(super) root_lp_work: u64,
+    pub(super) pre_cut_primal: Option<Vec<f64>>,
+    pub(super) rins_two_round_ran: bool,
 }
 
 fn paranoia_check_root_state(
@@ -137,16 +140,15 @@ fn paranoia_check_root_state(
     check_dual: bool,
     context: &str,
 ) {
-    if let Some(dbg) = st.debug_sol.as_ref() {
-        let dbg_better = st
+    if let Some(dbg) = st.debug_sol.as_ref()
+        && st
             .inc
             .min_obj
-            .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5);
-        if dbg_better {
-            dbg.check_lp_feasible(&st.map.reduced_to_orig, lp, context);
-            if check_dual {
-                dbg.check_min_dual(env.orig_problem, st.root_min_dual, "root_min_dual");
-            }
+            .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5)
+    {
+        dbg.check_lp_feasible(&st.map.reduced_to_orig, lp, context);
+        if check_dual {
+            dbg.check_min_dual(env.orig_problem, st.root_min_dual, "root_min_dual");
         }
     }
 }
@@ -184,9 +186,7 @@ pub(super) fn solve_root_with_restarts(
     let mut st = init_root_state(env, prob, trace);
 
     let finish_root = |shadow: Option<ShadowCutPool>, mut out: Box<SearchOutput>| {
-        if let Some(s) = shadow {
-            out.telemetry.shadow_cuts = Some(s.into_report());
-        }
+        out.telemetry.shadow_cuts = shadow.map(ShadowCutPool::into_report);
         RootOutcome::Finished(out)
     };
 
@@ -327,6 +327,7 @@ fn solve_root_lp_phase(
         .record(ProfileComponent::RootSetup, setup2_mark);
 
     if restart_idx == 0 {
+        run_pre_lp_packing_heur(env, st);
         run_pre_lp_feas_jump(env, st, &lean_lp, &int_vars);
         run_pre_lp_local_mip(env, st, &lean_lp, &int_vars);
         run_pre_lp_cdsearch(env, st, &lean_lp, &int_vars);
@@ -366,6 +367,10 @@ fn solve_root_lp_phase(
     }
 
     let lp_solver = lean_solver.clone();
+    let t = &env.config.toggles;
+    let pre_cut_primal = (t.is_enabled(Component::RinsTwoRound)
+        && t.rins_two_round_config().use_pre_cut_lp)
+        .then(|| root_sol.primal.clone());
     Ok(RootIterData {
         lp,
         lean_lp,
@@ -378,6 +383,8 @@ fn solve_root_lp_phase(
         has_continuous,
         symmetry,
         root_lp_work,
+        pre_cut_primal,
+        rins_two_round_ran: false,
     })
 }
 
@@ -405,13 +412,10 @@ const fn should_run_pre_lp_feas_jump(
 /// finish well inside the pre-LP wall cap even on 50k–100k row models. If no verified incumbent
 /// is found and time remains, Start 1 runs a deeper trajectory with an independent seed.
 fn pre_lp_feas_jump_schedule(nnz: usize) -> [(u64, u64); 2] {
-    let nnz_u64 = nnz as u64;
+    let n = nnz as u64;
     [
-        (701, nnz_u64.saturating_mul(100).clamp(750_000, 10_000_000)),
-        (
-            1409,
-            nnz_u64.saturating_mul(250).clamp(1_500_000, 28_000_000),
-        ),
+        (701, n.saturating_mul(100).clamp(750_000, 10_000_000)),
+        (1409, n.saturating_mul(250).clamp(1_500_000, 28_000_000)),
     ]
 }
 
@@ -510,13 +514,13 @@ fn apply_root_cuts_phase(
         return None;
     }
 
-    let (cut_solver, after_cuts) = if let Some(reused) = final_lp {
-        let solver = reused
-            .solver
-            .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true));
-        (solver, reused.solution)
-    } else {
-        fallback_post_cut_lp_solve(env, st, iter)
+    let (cut_solver, after_cuts) = match final_lp {
+        Some(r) => (
+            r.solver
+                .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true)),
+            r.solution,
+        ),
+        None => fallback_post_cut_lp_solve(env, st, iter),
     };
 
     match after_cuts.status {
@@ -584,11 +588,9 @@ fn invoke_root_cuts_with_inter_heur(
         })
     });
     let mut round_heur_cb = |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| {
-        if let Some(view) = inter_heur.as_mut() {
-            view.run_round(req)
-        } else {
-            crate::cuts::RoundHeurFeedback::default()
-        }
+        inter_heur
+            .as_mut()
+            .map_or_else(Default::default, |v| v.run_round(req))
     };
     let round_heur: Option<crate::cuts::RoundHeurHook<'_>> =
         use_inter_heur.then_some(&mut round_heur_cb);

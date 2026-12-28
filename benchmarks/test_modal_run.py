@@ -34,6 +34,22 @@ class TestModalRunHelpers(unittest.TestCase):
         with self.assertRaises(ValueError):
             modal_run.parse_solver_list("edt-solver,cbc")
 
+    def test_parse_arms_enable_valid_and_invalid(self) -> None:
+        self.assertEqual(
+            modal_run.parse_arms_enable(
+                "base=-row_aggregation+-packing_heur,agg=row_aggregation+row_aggregation_optional,pack=packing_heur"
+            ),
+            [
+                {"label": "base", "enable": "", "disable": "row_aggregation,packing_heur"},
+                {"label": "agg", "enable": "row_aggregation,row_aggregation_optional", "disable": ""},
+                {"label": "pack", "enable": "packing_heur", "disable": ""},
+            ],
+        )
+        with self.assertRaises(ValueError):
+            modal_run.parse_arms_enable("missing_eq")
+        with self.assertRaises(ValueError):
+            modal_run.parse_arms_enable("a=,a=packing_heur")
+
     def test_resolve_instance_filenames_custom_and_capped(self) -> None:
         names = modal_run.resolve_instance_filenames(
             tier=2,

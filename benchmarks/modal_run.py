@@ -262,6 +262,42 @@ def parse_solver_list(raw: str) -> list[str]:
     return solvers
 
 
+def parse_arms_enable(raw: str) -> list[dict[str, str]]:
+    arms: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for token in raw.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise ValueError(f"Invalid --arms-enable entry '{tok}'; expected label=comp1+comp2")
+        label, spec = tok.split("=", 1)
+        label = label.strip()
+        if not label or label in seen:
+            raise ValueError(f"Invalid or duplicate arm label '{label}'")
+        seen.add(label)
+        enable_parts: list[str] = []
+        disable_parts: list[str] = []
+        for raw_part in spec.split("+"):
+            part = raw_part.strip()
+            if not part:
+                continue
+            if part.startswith("-"):
+                disable_parts.append(part[1:].strip())
+            else:
+                enable_parts.append(part)
+        arms.append(
+            {
+                "label": label,
+                "enable": ",".join(enable_parts),
+                "disable": ",".join(disable_parts),
+            }
+        )
+    if not arms:
+        raise ValueError("--arms-enable must define at least one arm")
+    return arms
+
+
 def make_run_id(tier: int, time_limit: float, mode: str) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     tl_tag = f"{int(time_limit)}s" if float(time_limit).is_integer() else f"{time_limit:g}s"
@@ -711,14 +747,16 @@ if modal is not None:
         if not mps_path.exists():
             raise FileNotFoundError(f"Missing cached instance in volume: {mps_path}")
 
-        arm_specs: list[tuple[str, str, Path | None]] = []
+        arm_specs: list[tuple[str, str, Path | None, str | None, str | None]] = []
         if arms:
             for arm in arms:
                 arm_label = str(arm["label"])
                 arm_bin = Path(REMOTE_CARGO_MOUNT) / "builds" / str(arm["build_key"]) / "edt-solver"
                 if not arm_bin.exists():
                     raise FileNotFoundError(f"Missing compiled edt-solver binary for arm '{arm_label}': {arm_bin}")
-                arm_specs.append((arm_label, "edt-solver", arm_bin))
+                arm_enable = str(arm.get("enable") or "").strip() or None
+                arm_disable = str(arm.get("disable") or "").strip() or None
+                arm_specs.append((arm_label, "edt-solver", arm_bin, arm_enable, arm_disable))
         else:
             solver_bin = Path(REMOTE_CARGO_MOUNT) / "builds" / build_key / "edt-solver"
             if "edt-solver" in solvers and not solver_bin.exists():
@@ -729,6 +767,8 @@ if modal is not None:
                         solver,
                         solver,
                         solver_bin if remote_bench.is_rust_solver_name(solver) else None,
+                        None,
+                        None,
                     )
                 )
 
@@ -747,7 +787,7 @@ if modal is not None:
         plain_mps_path: Path | None = None
 
         try:
-            for label, solver, cur_bin in arm_specs:
+            for label, solver, cur_bin, arm_enable, arm_disable in arm_specs:
                 ckpt_path = per_inst_dir / f"{label}.result.json"
                 if ckpt_path.exists() and not force:
                     existing = json.loads(ckpt_path.read_text(encoding="utf-8"))
@@ -788,6 +828,8 @@ if modal is not None:
                     solver_bin=cur_bin,
                     artifacts_dir=arm_art_dir,
                     artifact_name=inst,
+                    disable=arm_disable,
+                    enable=arm_enable,
                 )
                 res.solver = label
                 if res.raw_trace_path:
@@ -962,10 +1004,12 @@ if modal is not None:
         max_instances: int = 0,
         rival_gap: float = -1.0,
         base_build_key: str = "",
+        arms_enable: str = "",
         force: bool = False,
         download_dir: str = "benchmarks/results/latest",
     ) -> None:
-        solver_list = parse_solver_list(solvers)
+        parsed_enable_arms = parse_arms_enable(arms_enable) if arms_enable.strip() else []
+        solver_list = [a["label"] for a in parsed_enable_arms] if parsed_enable_arms else parse_solver_list(solvers)
         if mode == "smoke" and not instances and not panel:
             panel = "smoke"
         eff_rival_gap = rival_gap if rival_gap >= 0.0 else None
@@ -1019,13 +1063,16 @@ if modal is not None:
             _print_summary_table(bundle, solver_list)
             return
 
-        if mode not in ("sweep", "smoke", "ab"):
+        if mode not in ("sweep", "smoke", "ab", "arms"):
             raise SystemExit(f"Unsupported --mode '{mode}'")
 
         if mode == "ab":
             if not base_build_key.strip():
                 raise SystemExit("--base-build-key is required for --mode ab")
             solver_list = ["base", "cand"]
+        elif mode == "arms":
+            if not parsed_enable_arms:
+                raise SystemExit("--arms-enable is required for --mode arms")
 
         effective_run_id = run_id or make_run_id(tier, time_limit, mode)
         inst_files = resolve_instance_filenames(
@@ -1041,7 +1088,7 @@ if modal is not None:
 
         build_key = compute_build_key()
         build_info: dict[str, Any] = {}
-        if mode == "ab" or "edt-solver" in solver_list:
+        if mode in ("ab", "arms") or "edt-solver" in solver_list:
             tar_bytes = pack_rust_source_tarball()
             print(
                 f"Ensuring Linux edt-solver binary ({build_key}, src_tar={len(tar_bytes) / 1024:.1f} KiB) ..."
@@ -1049,27 +1096,41 @@ if modal is not None:
             build_info = build_rust_solver_remote.remote(build_key, tar_bytes, force=force)
             print(f"Build ready: {build_info}")
 
-        arms_payload = (
-            [
+        base_arms_payload: list[dict[str, str]] | None
+        if mode == "ab":
+            base_arms_payload = [
                 {"label": "base", "build_key": base_build_key.strip()},
                 {"label": "cand", "build_key": build_key},
             ]
-            if mode == "ab"
-            else None
-        )
+        elif mode == "arms":
+            base_arms_payload = [
+                {
+                    "label": a["label"],
+                    "build_key": build_key,
+                    "enable": a["enable"],
+                    "disable": a["disable"],
+                }
+                for a in parsed_enable_arms
+            ]
+        else:
+            base_arms_payload = None
         requests = [
             {
                 "run_id": effective_run_id,
                 "instance_file": fname,
                 "solvers": solver_list,
-                "arms": arms_payload,
+                "arms": (
+                    (list(reversed(base_arms_payload)) if idx % 2 == 1 else list(base_arms_payload))
+                    if base_arms_payload is not None
+                    else None
+                ),
                 "time_limit": time_limit,
                 "seed": seed,
                 "build_key": build_key,
                 "rival_gap": eff_rival_gap,
                 "force": force,
             }
-            for fname in inst_files
+            for idx, fname in enumerate(inst_files)
         ]
 
         t0 = time.perf_counter()
