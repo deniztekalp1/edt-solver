@@ -56,12 +56,12 @@ pub struct BasisFactor {
     /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
     pub(super) u_rows: SparseLists,
 
-    pub(super) l_active_cols: Vec<usize>,
-    pub(super) l_active_rows: Vec<usize>,
-    pub(super) u_active_cols: Vec<usize>,
-    pub(super) u_div_only_cols: Vec<usize>,
-    pub(super) u_active_rows: Vec<usize>,
-    pub(super) u_div_only_rows: Vec<usize>,
+    pub(super) l_active_cols: Vec<u32>,
+    pub(super) l_active_rows: Vec<u32>,
+    pub(super) u_active_cols: Vec<u32>,
+    pub(super) u_div_only_cols: Vec<u32>,
+    pub(super) u_active_rows: Vec<u32>,
+    pub(super) u_div_only_rows: Vec<u32>,
 
     pub(super) lu_nnz: usize,
     pub(super) initial_u_nnz: usize,
@@ -688,10 +688,6 @@ impl BasisFactor {
 
     /// Solves `B x = b` for dense right-hand side `b` (overwriting `rhs` in place with `x`).
     pub fn ftran_dense(&mut self, rhs: &mut [f64]) {
-        self.ftran_dense_inner(rhs, false);
-    }
-
-    fn ftran_dense_inner(&mut self, rhs: &mut [f64], save_spike: bool) {
         let m = self.dim;
         if m == 0 {
             return;
@@ -711,10 +707,6 @@ impl BasisFactor {
                 dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
             }
             self.work[self.ft_eta_rows[s]] -= dot;
-        }
-
-        if save_spike {
-            self.extract_last_spike_from_work();
         }
 
         // 4. Backward solve U z = y walking reverse topological order sequentially.
@@ -796,7 +788,8 @@ impl BasisFactor {
             }
         }
 
-        for &k in self.l_active_rows.iter().rev() {
+        for &k_u32 in self.l_active_rows.iter().rev() {
+            let k = k_u32 as usize;
             let wk = self.work[k];
             if wk == 0.0 {
                 continue;

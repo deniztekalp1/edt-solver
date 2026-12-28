@@ -406,8 +406,11 @@ impl BasisFactor {
             }
         }
         if !l_sparse_ok {
-            let end_idx = self.l_active_rows.partition_point(|&k| k <= max_k);
-            for &k in self.l_active_rows[..end_idx].iter().rev() {
+            let end_idx = self
+                .l_active_rows
+                .partition_point(|&k| (k as usize) <= max_k);
+            for &k_u32 in self.l_active_rows[..end_idx].iter().rev() {
+                let k = k_u32 as usize;
                 let wk = self.work[k];
                 if wk == 0.0 {
                     continue;

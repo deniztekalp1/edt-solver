@@ -247,7 +247,10 @@ impl InfeasRowTracker {
                     };
                     if viol > 0.0 {
                         let score = (viol * viol) / view.dse_weights[row_p].max(1e-4);
-                        if score > mx || (score.total_cmp(&mx).is_eq() && (row_p as u32) < arg) {
+                        if arg == u32::MAX
+                            || score > mx
+                            || (score.total_cmp(&mx).is_eq() && (row_p as u32) < arg)
+                        {
                             mx = score;
                             arg = row_p as u32;
                         }
@@ -257,10 +260,14 @@ impl InfeasRowTracker {
                 self.block_arg[b] = arg;
                 self.block_dirty[b] = 0;
             }
-            let bm = self.block_max[b];
-            if bm > 0.0 {
-                let bp = self.block_arg[b] as usize;
-                if bm > best_score || (bm.total_cmp(&best_score).is_eq() && bp < best_p) {
+            let arg = self.block_arg[b];
+            if arg != u32::MAX {
+                let bm = self.block_max[b];
+                let bp = arg as usize;
+                if best_p == usize::MAX
+                    || bm > best_score
+                    || (bm.total_cmp(&best_score).is_eq() && bp < best_p)
+                {
                     best_score = bm;
                     best_p = bp;
                 }
@@ -361,7 +368,7 @@ mod tests {
         let mut tracker = InfeasRowTracker::new(m);
         tracker.rebuild(&x_basic, &basic_lb, &basic_ub, p_tol);
 
-        for step in 0..80 {
+        for step in 0..100 {
             let view = BasicPricingView {
                 x_basic: &x_basic,
                 basic_lb: &basic_lb,
@@ -378,6 +385,25 @@ mod tests {
                 assert!((g.violation - wv).abs() < 1e-12);
             }
 
+            if step == 40 {
+                tracker.prepare_batch_update(350);
+                for p in 50..m {
+                    x_basic[p] = 5.0;
+                    tracker.on_row_updated(p, x_basic[p], basic_lb[p], basic_ub[p], p_tol);
+                }
+                assert!(tracker.rows.len() <= FLAT_THRESHOLD);
+                continue;
+            }
+            if step == 60 {
+                tracker.prepare_batch_update(220);
+                for p in 80..300 {
+                    x_basic[p] = -0.25;
+                    tracker.on_row_updated(p, x_basic[p], basic_lb[p], basic_ub[p], p_tol);
+                }
+                assert!(tracker.rows.len() > FLAT_THRESHOLD);
+                continue;
+            }
+
             let batch = if step % 15 == 0 { 160 } else { 7 };
             tracker.prepare_batch_update(batch);
             for _ in 0..batch {
@@ -391,6 +417,34 @@ mod tests {
                 dse_weights[p] = 0.1 + ((next_u64() % 20) as f64) * 0.2;
                 tracker.on_row_updated(p, x_basic[p], basic_lb[p], basic_ub[p], p_tol);
             }
+        }
+    }
+
+    #[test]
+    fn blocked_tracker_selects_zero_score_infeasible_row() {
+        let m = FLAT_THRESHOLD + 32;
+        let p_tol = 1e-7;
+        let x_basic = vec![-1e-6; m];
+        let basic_lb = vec![0.0; m];
+        let basic_ub = vec![1.0; m];
+        let dse_weights = vec![f64::INFINITY; m];
+        let basic_vars: Vec<usize> = (0..m).collect();
+
+        let mut tracker = InfeasRowTracker::new(m);
+        tracker.rebuild(&x_basic, &basic_lb, &basic_ub, p_tol);
+        let view = BasicPricingView {
+            x_basic: &x_basic,
+            basic_lb: &basic_lb,
+            basic_ub: &basic_ub,
+            dse_weights: &dse_weights,
+            basic_vars: &basic_vars,
+            p_tol,
+        };
+        let got = tracker.select(false, &view);
+        assert!(got.is_some());
+        if let Some(choice) = got {
+            assert_eq!(choice.row_p, 0);
+            assert_eq!(choice.leaving_sign.to_bits(), (-1.0_f64).to_bits());
         }
     }
 }

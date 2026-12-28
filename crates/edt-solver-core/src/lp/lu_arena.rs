@@ -282,42 +282,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_lists_push_relocate_remove_and_replace() {
+    fn sparse_lists_build_slice_push_relocate_remove_replace_and_clone_from() {
         let mut lists = SparseLists::new(4);
-        lists.reset_with_counts(&[1, 0, 2, 1]);
+        assert!(lists.is_list_empty(0));
+        assert_eq!(lists.slices(2), (&[][..], &[][..]));
 
-        lists.push(0, (10, 1.0));
-        lists.push(0, (20, 2.0));
-        lists.push(0, (30, 3.0));
-        assert_eq!(
-            lists.slices(0),
-            (&[10u32, 20, 30][..], &[1.0, 2.0, 3.0][..])
-        );
+        lists.reset_with_counts(&[0, 2, 0, 1]);
+        lists.push(1, (10, 1.5));
+        lists.push(1, (20, -2.5));
+        lists.push(3, (30, 3.0));
+        assert_eq!(lists.slices(0), (&[][..], &[][..]));
+        assert_eq!(lists.slices(1), (&[10u32, 20][..], &[1.5, -2.5][..]));
+        assert_eq!(lists.slices(2), (&[][..], &[][..]));
+        assert_eq!(lists.slices(3), (&[30u32][..], &[3.0][..]));
 
-        assert!(lists.remove_first(0, 20));
-        assert!(!lists.remove_first(0, 20));
-        assert_eq!(lists.slices(0), (&[10u32, 30][..], &[1.0, 3.0][..]));
-
-        lists.push(2, (5, -1.0));
-        lists.push(2, (6, -2.0));
-        lists.replace_list(2, &[(7, 4.0)]);
-        assert_eq!(lists.slices(2), (&[7u32][..], &[4.0][..]));
-
-        lists.replace_list(1, &[(1, 1.0), (2, 2.0), (3, 3.0), (4, 4.0), (5, 5.0)]);
+        lists.push(1, (40, 4.0));
+        lists.push(1, (50, 5.0));
+        lists.push(1, (60, 6.0));
+        lists.push(0, (7, -0.5));
+        assert_eq!(lists.slices(0), (&[7u32][..], &[-0.5][..]));
         assert_eq!(
             lists.slices(1),
-            (&[1u32, 2, 3, 4, 5][..], &[1.0, 2.0, 3.0, 4.0, 5.0][..])
+            (
+                &[10u32, 20, 40, 50, 60][..],
+                &[1.5, -2.5, 4.0, 5.0, 6.0][..]
+            )
+        );
+        assert_eq!(lists.slices(3), (&[30u32][..], &[3.0][..]));
+
+        assert!(!lists.remove_first(1, 999));
+        assert!(lists.remove_first(1, 20));
+        assert!(!lists.remove_first(1, 20));
+        assert_eq!(
+            lists.slices(1),
+            (&[10u32, 60, 40, 50][..], &[1.5, 6.0, 4.0, 5.0][..])
+        );
+        assert!(lists.remove_first(1, 50));
+        assert_eq!(
+            lists.slices(1),
+            (&[10u32, 60, 40][..], &[1.5, 6.0, 4.0][..])
         );
 
+        lists.replace_list(1, &[(1, 1.0), (2, 2.0)]);
+        assert_eq!(lists.slices(1), (&[1u32, 2][..], &[1.0, 2.0][..]));
+        lists.replace_list(2, &[(11, 0.1), (12, 0.2), (13, 0.3), (14, 0.4), (15, 0.5)]);
+        assert_eq!(
+            lists.slices(2),
+            (&[11u32, 12, 13, 14, 15][..], &[0.1, 0.2, 0.3, 0.4, 0.5][..])
+        );
+
+        let snapshot = lists.clone();
         lists.clear_list(1);
+        lists.push(3, (99, -9.0));
         assert!(lists.is_list_empty(1));
         assert_eq!(lists.slices(1), (&[][..], &[][..]));
+        assert_eq!(lists.slices(3), (&[30u32, 99][..], &[3.0, -9.0][..]));
+
+        lists.clone_from(&snapshot);
+        for k in 0..4 {
+            assert_eq!(lists.slices(k), snapshot.slices(k));
+        }
+
+        lists.clear_and_resize(2);
+        assert!(lists.is_list_empty(0));
+        assert!(lists.is_list_empty(1));
     }
 
     #[test]
-    fn build_u_pair_matches_permuted_rows_and_columns() {
-        let u_raw_rows = vec![vec![(2, 1.0), (0, -2.0)], vec![(2, 3.5)], vec![]];
-        let col_inv = vec![2, 0, 1];
+    fn build_u_pair_packs_rows_and_cols_in_exact_order() {
+        let u_raw_rows = vec![vec![(2, 1.0), (1, -2.0)], vec![(2, 3.5)], vec![]];
+        let col_inv = vec![0, 2, 1];
         let mut u_rows = SparseLists::new(0);
         let mut u_cols = SparseLists::new(0);
         let nnz = build_u_pair(&mut u_rows, &mut u_cols, &u_raw_rows, &col_inv);

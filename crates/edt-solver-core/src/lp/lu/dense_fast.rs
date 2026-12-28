@@ -49,22 +49,23 @@ impl BasisFactor {
         self.u_div_only_rows.clear();
 
         for k in 0..m {
+            let k_u32 = k as u32;
             if self.l_col_starts[k] < self.l_col_starts[k + 1] {
-                self.l_active_cols.push(k);
+                self.l_active_cols.push(k_u32);
             }
             if self.l_row_starts[k] < self.l_row_starts[k + 1] {
-                self.l_active_rows.push(k);
+                self.l_active_rows.push(k_u32);
             }
             let unit_diag = self.u_diag[k].to_bits() == 1.0_f64.to_bits();
             if !self.u_cols.is_list_empty(k) {
-                self.u_active_cols.push(k);
+                self.u_active_cols.push(k_u32);
             } else if !unit_diag {
-                self.u_div_only_cols.push(k);
+                self.u_div_only_cols.push(k_u32);
             }
             if !self.u_rows.is_list_empty(k) {
-                self.u_active_rows.push(k);
+                self.u_active_rows.push(k_u32);
             } else if !unit_diag {
-                self.u_div_only_rows.push(k);
+                self.u_div_only_rows.push(k_u32);
             }
         }
     }
@@ -78,8 +79,11 @@ impl BasisFactor {
 
     #[inline]
     pub(super) fn solve_l_dense_active(&mut self, min_k: usize, mut active_sig: u128) -> u128 {
-        let start_idx = self.l_active_cols.partition_point(|&k| k < min_k);
-        for &k in &self.l_active_cols[start_idx..] {
+        let start_idx = self
+            .l_active_cols
+            .partition_point(|&k| (k as usize) < min_k);
+        for &k_u32 in &self.l_active_cols[start_idx..] {
+            let k = k_u32 as usize;
             let wk = self.work[k];
             if wk == 0.0 {
                 continue;
@@ -141,7 +145,8 @@ impl BasisFactor {
         }
         let moved_stamp = self.adaptive.u_moved_stamp;
         let moved_mark = &self.adaptive.u_moved_mark;
-        for &cur in self.u_active_cols.iter().rev() {
+        for &cur_u32 in self.u_active_cols.iter().rev() {
+            let cur = cur_u32 as usize;
             let wk = self.work[cur];
             if wk != 0.0 && moved_mark[cur] != moved_stamp {
                 let zk = wk / self.u_diag[cur];
@@ -152,7 +157,8 @@ impl BasisFactor {
                 }
             }
         }
-        for &cur in &self.u_div_only_cols {
+        for &cur_u32 in &self.u_div_only_cols {
+            let cur = cur_u32 as usize;
             let wk = self.work[cur];
             if wk != 0.0 && moved_mark[cur] != moved_stamp {
                 self.work[cur] = wk / self.u_diag[cur];
@@ -191,7 +197,8 @@ impl BasisFactor {
             }
             return;
         }
-        for &cur in &self.u_active_rows {
+        for &cur_u32 in &self.u_active_rows {
+            let cur = cur_u32 as usize;
             let wk = self.work[cur];
             if wk != 0.0 {
                 let zk = wk / self.u_diag[cur];
@@ -202,7 +209,8 @@ impl BasisFactor {
                 }
             }
         }
-        for &cur in &self.u_div_only_rows {
+        for &cur_u32 in &self.u_div_only_rows {
+            let cur = cur_u32 as usize;
             let wk = self.work[cur];
             if wk != 0.0 {
                 self.work[cur] = wk / self.u_diag[cur];
@@ -283,8 +291,11 @@ impl BasisFactor {
     }
 
     fn solve_l_and_ft_joint(&mut self, min_k: usize, mut sig_any: u128) {
-        let l_start = self.l_active_cols.partition_point(|&k| k < min_k);
-        for &k in &self.l_active_cols[l_start..] {
+        let l_start = self
+            .l_active_cols
+            .partition_point(|&k| (k as usize) < min_k);
+        for &k_u32 in &self.l_active_cols[l_start..] {
+            let k = k_u32 as usize;
             let w1 = self.work[k];
             let w2 = self.work2[k];
             if w1 == 0.0 && w2 == 0.0 {
@@ -379,13 +390,14 @@ impl BasisFactor {
         }
         let moved_stamp = self.adaptive.u_moved_stamp;
         for idx in (0..self.u_active_cols.len()).rev() {
-            let cur = self.u_active_cols[idx];
+            let cur = self.u_active_cols[idx] as usize;
             if self.adaptive.u_moved_mark[cur] != moved_stamp {
                 self.apply_u_col_joint(cur);
             }
         }
         let moved_mark = &self.adaptive.u_moved_mark;
-        for &cur in &self.u_div_only_cols {
+        for &cur_u32 in &self.u_div_only_cols {
+            let cur = cur_u32 as usize;
             if moved_mark[cur] != moved_stamp {
                 let w1 = self.work[cur];
                 let w2 = self.work2[cur];

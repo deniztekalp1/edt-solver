@@ -8,7 +8,7 @@ use std::mem::size_of_val;
 /// Persistent LU factorization state captured across strong-branching probes.
 ///
 /// Excludes reusable solve/update scratch (`last_spike`, `work`, `mark`, `stamp`,
-/// `dfs_stack`, `order`, `seeds_buf`, `ft_r_buf`, and adaptive bitsets).
+/// `dfs_stack`, `order`, `seeds_buf`, `ft_row_eta`, and adaptive bitsets).
 #[derive(Debug, Clone)]
 pub(in crate::lp) struct FactorSnapshot {
     dim: usize,
@@ -25,12 +25,12 @@ pub(in crate::lp) struct FactorSnapshot {
     u_diag: Vec<f64>,
     u_cols: SparseLists,
     u_rows: SparseLists,
-    l_active_cols: Vec<usize>,
-    l_active_rows: Vec<usize>,
-    u_active_cols: Vec<usize>,
-    u_div_only_cols: Vec<usize>,
-    u_active_rows: Vec<usize>,
-    u_div_only_rows: Vec<usize>,
+    l_active_cols: Vec<u32>,
+    l_active_rows: Vec<u32>,
+    u_active_cols: Vec<u32>,
+    u_div_only_cols: Vec<u32>,
+    u_active_rows: Vec<u32>,
+    u_div_only_rows: Vec<u32>,
     lu_nnz: usize,
     initial_u_nnz: usize,
     u_nnz: usize,
