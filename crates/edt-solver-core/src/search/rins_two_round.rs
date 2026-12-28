@@ -1,6 +1,6 @@
-//! Bounded, opt-in two-round RINS incumbent improvement heuristic.
+//! Strict neighborhood strategy within the root RINS portfolio.
 //!
-//! Runs at root (behind `Component::RinsTwoRound`, default OFF) with exact forward
+//! Runs at root with exact forward
 //! incumbent projection through `PresolveMap::project_to_reduced`, deterministic
 //! per-round work caps, no recursive sub-MIPs, and strict original-space verification.
 
@@ -8,14 +8,14 @@ use crate::index::NodeId;
 use crate::problem::VarType;
 use crate::search::BOUND_TOL;
 use crate::search::heur_outcome::{SubMipOutcome, budget_skip_outcome, fixing_rate_pct};
-use crate::search::heuristics::verify_original_solution;
+
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{
     LARGE_PARENT_MAX_NODES, MAX_COMPACT_NNZ, SubMipCaps, SubMipReq, can_scan_neighborhood,
     compact_submip_for_parent, is_large_parent, large_parent_lp_cap, large_parent_passes_screen,
-    rins_caps, solve_submip_raw,
+    rins_caps, solve_compact_submip,
 };
-use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic};
+use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic_outcome};
 use crate::search::types::gap_closed;
 use crate::stats::{HeurOutcome, HeurPhase, LpTelemetry};
 use crate::toggles::Component;
@@ -373,21 +373,9 @@ fn try_rins_two_round_step(
         skip_presolve: large_sub,
     };
 
-    let raw = solve_submip_raw(&sub_req, &compact.mip, caps, lp_iters, lp_tel);
-    history.exhausted = raw.termination == Some(crate::stats::SolveStatus::Optimal);
-    let sol = raw.solution.and_then(|sub_sol| {
-        let expanded = compact.expand(&sub_sol);
-        let orig_sol = req.map.try_unmap_solution(&expanded).ok()?;
-        verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
-    });
-    SubMipOutcome::from_compact(
-        sol,
-        raw.outcome,
-        raw.termination,
-        fix_pct,
-        diag.compact_vars,
-        diag.compact_nnz,
-    )
+    let result = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
+    history.exhausted = result.termination == Some(crate::stats::SolveStatus::Optimal);
+    result
 }
 
 fn should_continue_round2(cfg: RinsTwoRoundConfig, improved: bool, diag: &RinsRoundDiag) -> bool {
@@ -445,10 +433,10 @@ fn exec_rins_two_round_iter(
         st.inc.orig_obj(),
         parent_dual.is_finite().then_some(parent_dual),
     );
-    let improved = {
+    let result = {
         let _work_guard = crate::work::WorkStopGuard::new(cfg.round_work_cap);
-        run_recorded_submip_heuristic(
-            Component::RinsTwoRound,
+        run_recorded_submip_heuristic_outcome(
+            Component::RinsSubmip,
             true,
             hctx,
             &mut st.metrics,
@@ -481,6 +469,15 @@ fn exec_rins_two_round_iter(
             },
         )
     };
+    if env
+        .config
+        .toggles
+        .is_enabled(Component::HeurAdaptiveFixRate)
+    {
+        st.rins_fix_adapter
+            .record_outcome(result.outcome, result.fixing_rate_pct);
+    }
+    let improved = result.improved;
     st.metrics.telemetry.lp.merge(&sub_lp);
     diag.work_used = crate::work::current().saturating_sub(work_before);
     diag.accepted_obj = improved.then(|| st.inc.orig_obj()).flatten();
@@ -494,9 +491,9 @@ pub(super) fn run_root_rins_two_round(
     restart_idx: u32,
 ) {
     if restart_idx != 0
-        || iter.rins_two_round_ran
+        || iter.rins.strict_tried
         || !env.config.allow_submip
-        || !env.config.toggles.is_enabled(Component::RinsTwoRound)
+        || !env.config.toggles.is_enabled(Component::RinsSubmip)
     {
         return;
     }
@@ -508,9 +505,9 @@ pub(super) fn run_root_rins_two_round(
     {
         return;
     }
-    iter.rins_two_round_ran = true;
+    iter.rins.strict_tried = true;
 
-    let cfg = env.config.toggles.rins_two_round_config();
+    let mut cfg = env.config.toggles.rins_two_round_config();
     let (lp_primal, lp_source) = match (cfg.use_pre_cut_lp, iter.pre_cut_primal.as_deref()) {
         (true, Some(pre)) if pre.len() == st.reduced.num_vars() => (pre, "pre_cut"),
         _ => (iter.root_sol.primal.as_slice(), "post_cut"),
@@ -525,6 +522,10 @@ pub(super) fn run_root_rins_two_round(
 
     let mut history = NeighborhoodHistory::default();
     for round in 0..2u8 {
+        cfg.round_work_cap = iter.rins.remaining;
+        if cfg.round_work_cap == 0 || env.budget.is_stopped() {
+            break;
+        }
         let Some(best_min) = st.inc.min_obj() else {
             break;
         };
@@ -545,6 +546,7 @@ pub(super) fn run_root_rins_two_round(
             cfg,
             &mut history,
         );
+        iter.rins.charge(diag.work_used);
         let keep_going = round == 0 && should_continue_round2(cfg, improved, &diag);
         st.metrics.telemetry.rins_two_round.push(diag);
         if !keep_going {
@@ -574,9 +576,36 @@ impl NeighborhoodHistory {
     }
 }
 
+/// Strict disagreement and relaxed RINS spend a single root allowance.
+/// Only charge work inside RINS, even when polishing runs between calls.
+pub(super) struct RootRins {
+    strict_tried: bool,
+    pub(super) remaining: u64,
+}
+impl RootRins {
+    pub(super) const fn new(remaining: u64) -> Self {
+        Self {
+            strict_tried: false,
+            remaining,
+        }
+    }
+    pub(super) fn charge(&mut self, work: u64) {
+        self.remaining = self.remaining.saturating_sub(work);
+    }
+}
+
 #[cfg(test)]
 mod history_tests {
     use super::*;
+    #[test]
+    fn strict_and_relaxed_calls_cannot_refill_the_allowance() {
+        let mut bank = RootRins::new(100);
+        bank.charge(40);
+        bank.charge(25);
+        assert_eq!(bank.remaining, 35);
+        bank.charge(40);
+        assert_eq!(bank.remaining, 0);
+    }
     #[test]
     fn containment_requires_same_domain_and_proven_completion() {
         let mut h = NeighborhoodHistory {

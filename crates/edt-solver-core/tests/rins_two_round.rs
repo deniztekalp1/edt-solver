@@ -1,4 +1,4 @@
-//! Unit, determinism, postsolve-projection, and paranoia tests for `Component::RinsTwoRound`.
+//! Unit, determinism, postsolve-projection, and paranoia tests for `Component::RinsSubmip`.
 
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::paranoia::DebugSolution;
@@ -111,37 +111,36 @@ fn make_symmetric_assign_mip() -> MipProblem {
 }
 
 #[test]
-fn rins_two_round_is_off_by_default_and_toggle_independent() {
+fn strict_rins_obeys_the_shared_rins_ablation() {
     let def = SolverToggles::default();
-    assert!(!def.is_enabled(Component::RinsTwoRound));
+    assert!(Component::parse("rins_two_round").is_none());
     assert!(def.is_enabled(Component::RinsSubmip));
 
     let isolated =
-        SolverToggles::from_cli_csvs(Some("packing_heur,row_aggregation"), Some("rins_two_round"));
+        SolverToggles::from_cli_csvs(Some("packing_heur,row_aggregation"), Some("rins_submip"));
     assert!(isolated.is_ok());
     if let Ok(t) = isolated {
-        assert!(t.is_enabled(Component::RinsTwoRound));
         assert!(t.is_enabled(Component::RinsSubmip));
         assert!(!t.is_enabled(Component::PackingHeur));
         assert!(!t.is_enabled(Component::RowAggregation));
     }
 
-    let disable_wins = SolverToggles::from_cli_csvs(Some("rins_two_round"), Some("rins_two_round"));
+    let disable_wins = SolverToggles::from_cli_csvs(Some("rins_submip"), Some("rins_submip"));
     assert!(disable_wins.is_ok());
-    if let Ok(t) = disable_wins {
-        assert!(!t.is_enabled(Component::RinsTwoRound));
+    if let Ok(t) = &disable_wins {
+        assert!(!t.is_enabled(Component::RinsSubmip));
     }
 
     let prob = make_coupled_binary_mip("disabled_invariance", ObjSense::Minimize, 36, 8);
     let mut expl_off = SolverToggles::default();
-    expl_off.disable(Component::RinsTwoRound);
+    expl_off.disable(Component::RinsSubmip);
     let out_off1 = solve_mip(
         &prob,
         &SolveConfig {
             deterministic: true,
             work_limit: Some(5_000_000),
             seed: 42,
-            toggles: SolverToggles::default(),
+            toggles: disable_wins.unwrap_or_default(),
             ..SolveConfig::default()
         },
     );
@@ -161,7 +160,7 @@ fn rins_two_round_is_off_by_default_and_toggle_independent() {
             .stats
             .telemetry
             .heuristics
-            .contains_key("rins_two_round")
+            .contains_key("rins_submip")
     );
     assert_eq!(out_off1.stats.status, out_off2.stats.status);
     assert_eq!(out_off1.stats.primal_bound, out_off2.stats.primal_bound);
@@ -181,7 +180,7 @@ fn rins_two_round_is_deterministic_and_verified_across_policies() {
     ];
     for policy in policies {
         let mut toggles = SolverToggles::default();
-        toggles.enable(Component::RinsTwoRound);
+        toggles.enable(Component::RinsSubmip);
         toggles.set_rins_two_round_config(RinsTwoRoundConfig {
             policy,
             round_work_cap: 2_000_000,
@@ -221,7 +220,7 @@ fn rins_two_round_composes_cleanly_with_row_aggregation_and_preserves_optimum() 
     // Known optimum: 2*1 + 2*2 + 1*4 + 1*7 = 17.0.
     let mut toggles = SolverToggles::default();
     toggles.enable(Component::RowAggregation);
-    toggles.enable(Component::RinsTwoRound);
+    toggles.enable(Component::RinsSubmip);
     toggles.set_rins_two_round_config(RinsTwoRoundConfig {
         policy: RinsTwoRoundPolicy::DisagreementSupportSample { sample_pct: 5 },
         ..RinsTwoRoundConfig::default()
@@ -277,7 +276,7 @@ fn rins_two_round_respects_paranoia_debug_solution_and_never_corrupts_bounds() {
             ),
         ] {
             let mut toggles = SolverToggles::default();
-            toggles.enable(Component::RinsTwoRound);
+            toggles.enable(Component::RinsSubmip);
             toggles.set_rins_two_round_config(RinsTwoRoundConfig {
                 policy,
                 use_pre_cut_lp,

@@ -10,7 +10,7 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
 pub(super) use crate::search::heur_outcome::{
-    SubMipOutcome, budget_skip_outcome, fixing_rate_pct, solve_compact_submip, solve_submip_raw,
+    SubMipOutcome, budget_skip_outcome, fixing_rate_pct, solve_compact_submip,
 };
 use crate::search::leaf::{
     debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,

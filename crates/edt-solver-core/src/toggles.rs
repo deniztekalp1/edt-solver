@@ -57,7 +57,6 @@ pub enum Component {
     Rens,
     RinsDive,
     RinsSubmip,
-    RinsTwoRound,
     Polish1Opt,
     Polish2Opt,
     PackingHeur,
@@ -112,7 +111,6 @@ impl Component {
             Self::Rens => "rens",
             Self::RinsDive => "rins_dive",
             Self::RinsSubmip => "rins_submip",
-            Self::RinsTwoRound => "rins_two_round",
             Self::Polish1Opt => "polish_1opt",
             Self::Polish2Opt => "polish_2opt",
             Self::PackingHeur => "packing_heur",
@@ -167,7 +165,6 @@ impl Component {
             "rens" => Some(Self::Rens),
             "rins_dive" => Some(Self::RinsDive),
             "rins_submip" => Some(Self::RinsSubmip),
-            "rins_two_round" => Some(Self::RinsTwoRound),
             "polish_1opt" => Some(Self::Polish1Opt),
             "polish_2opt" => Some(Self::Polish2Opt),
             "packing_heur" => Some(Self::PackingHeur),
@@ -180,10 +177,7 @@ impl Component {
     /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
     #[must_use]
     pub const fn default_enabled(self) -> bool {
-        !matches!(
-            self,
-            Self::RinsTwoRound | Self::HeurRootBudget | Self::HeurAdaptiveFixRate
-        )
+        !matches!(self, Self::HeurRootBudget | Self::HeurAdaptiveFixRate)
     }
 
     /// All toggleable component names (for error messages and tooling).
@@ -230,7 +224,6 @@ impl Component {
         Self::Rens,
         Self::RinsDive,
         Self::RinsSubmip,
-        Self::RinsTwoRound,
         Self::Polish1Opt,
         Self::Polish2Opt,
         Self::PackingHeur,
@@ -328,13 +321,13 @@ impl SolverToggles {
         self.disabled.insert(component);
     }
 
-    /// Returns the active configuration for [`Component::RinsTwoRound`].
+    /// Returns the active configuration for strict root RINS.
     #[must_use]
     pub const fn rins_two_round_config(&self) -> RinsTwoRoundConfig {
         self.rins_two_round_cfg
     }
 
-    /// Overrides the configuration for [`Component::RinsTwoRound`].
+    /// Overrides the configuration for strict root RINS.
     pub const fn set_rins_two_round_config(&mut self, cfg: RinsTwoRoundConfig) {
         self.rins_two_round_cfg = cfg;
     }
@@ -392,13 +385,11 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 48);
+        assert_eq!(Component::ALL.len(), 47);
         for &comp in Component::ALL {
             let expected = !matches!(
                 comp,
-                Component::RinsTwoRound
-                    | Component::HeurRootBudget
-                    | Component::HeurAdaptiveFixRate
+                Component::HeurRootBudget | Component::HeurAdaptiveFixRate
             );
             assert_eq!(
                 comp.default_enabled(),
@@ -460,7 +451,7 @@ mod tests {
         assert!(enabled.is_ok());
         if let Ok(t) = enabled {
             assert!(t.is_enabled(Component::HeurRootBudget));
-            assert!(!t.is_enabled(Component::RinsTwoRound));
+            assert!(t.is_enabled(Component::RinsSubmip));
         }
 
         let disable_wins =

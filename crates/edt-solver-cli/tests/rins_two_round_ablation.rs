@@ -1,4 +1,4 @@
-//! Controlled experimental ablation for Round 2 Follow-up 2 (`Component::RinsTwoRound`).
+//! Controlled experimental ablation for Round 2 Follow-up 2 (`Component::RinsSubmip`).
 //!
 //! Run with:
 //! `cargo test --profile dev-opt -p edt-solver-cli --test rins_two_round_ablation -- --ignored --nocapture`
@@ -157,8 +157,10 @@ fn run_one_variant(
 ) {
     let mut toggles = SolverToggles::default();
     if var.enabled {
-        toggles.enable(Component::RinsTwoRound);
+        toggles.enable(Component::RinsSubmip);
         toggles.set_rins_two_round_config(var.cfg);
+    } else {
+        toggles.disable(Component::RinsSubmip);
     }
     let cfg = SolveConfig {
         time_limit_s: 600.0,

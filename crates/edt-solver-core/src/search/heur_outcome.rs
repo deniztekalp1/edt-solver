@@ -266,7 +266,7 @@ pub(in crate::search) fn solve_compact_submip(
 ) -> SubMipOutcome {
     let raw = solve_submip_raw(req, &compact.mip, caps, lp_iters, lp_tel);
     let sol = raw.solution.and_then(|sub_sol| {
-        let orig_sol = req.map.unmap_solution(&compact.expand(&sub_sol));
+        let orig_sol = req.map.try_unmap_solution(&compact.expand(&sub_sol)).ok()?;
         verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
     });
     SubMipOutcome::from_compact(
