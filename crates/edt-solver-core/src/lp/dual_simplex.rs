@@ -1133,8 +1133,22 @@ impl DualSimplexSolver {
             }
 
             let refactorizations = self.solve_telemetry.refactorizations;
-            if guard.record(&self.var_status, refactorizations) == Progress::Exhausted {
-                return PhaseResult::NumericalError;
+            match guard.record(
+                &self.var_status,
+                refactorizations,
+                allow_perturb && !perturbed,
+            ) {
+                Progress::Continue => {}
+                Progress::TriggerPerturb => {
+                    saved_cost.get_or_insert_with(|| self.cost.clone());
+                    guard.on_perturbation();
+                    pert_base_mag = self.apply_cost_perturbation();
+                    perturbed = true;
+                    stall_iters = 0;
+                    cur_obj = self.current_min_obj();
+                    let _ = guard.record(&self.var_status, refactorizations, false);
+                }
+                Progress::Exhausted => return PhaseResult::NumericalError,
             }
 
             // Apply Forrest-Tomlin update or refactorize.
@@ -1738,127 +1752,6 @@ impl DualSimplexSolver {
             }
         }
         obj
-    }
-
-    #[inline]
-    fn is_fixed_var(&self, v: usize) -> bool {
-        self.lb[v].is_finite() && self.ub[v].is_finite() && (self.ub[v] - self.lb[v]).abs() <= 1e-12
-    }
-
-    /// Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
-    /// on cold starts by replacing fixed equality-row logicals with sparse structural columns.
-    ///
-    /// Preserves dual feasibility on models with one-sided variables by restricting crash pivots
-    /// to zero-cost or free structural columns whenever unbounded structural bounds exist.
-    fn apply_triangular_crash_basis(&mut self) {
-        let (n, m) = (self.model.num_cols(), self.model.num_rows());
-        let (col_starts, col_rows, col_vals) = (
-            self.model.col_starts(),
-            self.model.col_rows(),
-            self.model.col_vals(),
-        );
-
-        // Check if any structural variable lacks a finite bound (one-sided or free).
-        let has_unbounded_struct =
-            (0..n).any(|j| !self.lb[j].is_finite() || !self.ub[j].is_finite());
-
-        // Identify fixed equality rows whose logical variable must leave the basis anyway.
-        let mut is_eq_row = vec![false; m];
-        let mut eq_count = 0usize;
-        for (r, slot) in is_eq_row.iter_mut().enumerate() {
-            if self.is_fixed_var(n + r) {
-                *slot = true;
-                eq_count += 1;
-            }
-        }
-        if eq_count == 0 {
-            return;
-        }
-
-        // Collect eligible sparse structural columns deterministically:
-        // (priority_class, col_len, |cost|, col_idx).
-        let mut cands: Vec<(u8, usize, f64, usize)> = Vec::new();
-        for j in 0..n {
-            if self.is_fixed_var(j) {
-                continue;
-            }
-            let col_len = col_starts[j + 1] - col_starts[j];
-            if col_len == 0 || col_len > 16 {
-                continue;
-            }
-            let is_free = !self.lb[j].is_finite() && !self.ub[j].is_finite();
-            let abs_c = self.cost[j].abs();
-            if has_unbounded_struct && !is_free && abs_c > 1e-12 {
-                continue;
-            }
-            let class = if is_free {
-                0
-            } else if abs_c <= 1e-12 {
-                1
-            } else {
-                2
-            };
-            cands.push((class, col_len, abs_c, j));
-        }
-        if cands.is_empty() {
-            return;
-        }
-        cands.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
-        });
-
-        let mut row_marked = vec![false; m];
-        for (class, _, _, j) in cands {
-            let start = col_starts[j];
-            let end = col_starts[j + 1];
-            let mut max_abs = 0.0_f64;
-            let mut touches_marked = false;
-            for pos in start..end {
-                let r = col_rows[pos];
-                let a = col_vals[pos].abs();
-                if a <= 1e-12 {
-                    continue;
-                }
-                if row_marked[r] {
-                    touches_marked = true;
-                    break;
-                }
-                if a > max_abs {
-                    max_abs = a;
-                }
-            }
-            if touches_marked || max_abs <= 1e-9 {
-                continue;
-            }
-
-            // Pick best unmarked equality row (or any unmarked row for free vars) with strong pivot.
-            let piv_thresh = 0.1 * max_abs;
-            let mut best_row: Option<(usize, f64)> = None;
-            for pos in start..end {
-                let r = col_rows[pos];
-                if !is_eq_row[r] && class != 0 {
-                    continue;
-                }
-                let a = col_vals[pos].abs();
-                if a >= piv_thresh && best_row.is_none_or(|(_, ba)| a > ba) {
-                    best_row = Some((r, a));
-                }
-            }
-
-            if let Some((r, _)) = best_row {
-                row_marked[r] = true;
-                let logical = n + r;
-                self.basic_vars[r] = j;
-                self.var_status[j] = VarStatus::basic(r);
-                self.move_dir[j] = MoveDir::Blocked;
-                let log_st = default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
-                self.var_status[logical] = log_st;
-                self.move_dir[logical] = MoveDir::from_status(log_st);
-            }
-        }
     }
 
     fn apply_cost_perturbation(&mut self) -> f64 {

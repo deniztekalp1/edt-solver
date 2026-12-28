@@ -8,10 +8,14 @@
 //! basis can cycle even in exact arithmetic. Shifts are removed before any `Optimal` is returned.
 //!
 //! **Termination.** There are finitely many (basis, nonbasic bound) states, so an endless run must
-//! repeat one, and a repeat proves that the pivots in between gained nothing. [`ProgressGuard`]
-//! then switches the solve to Bland's rule with an exact ratio test, no bound flips and no new
-//! perturbation, which cannot cycle in exact arithmetic. A repeat in that mode can only come from
-//! rounding and is reported as a numerical error.
+//! repeat one, and a repeat proves that the pivots in between gained nothing. On the first repeat
+//! before cost perturbation has been tried (when perturbation is allowed), [`ProgressGuard`]
+//! returns [`Progress::TriggerPerturb`] so the solver can break degeneracy with Koberstein cost
+//! perturbation while keeping DSE pricing, Harris ratio testing, and BFRT active. If a state
+//! repeats after perturbation was already tried (or when perturbation is disallowed),
+//! [`ProgressGuard`] switches the solve to Bland's rule with an exact ratio test, no bound flips
+//! and no new perturbation, which cannot cycle in exact arithmetic. A repeat in that mode can only
+//! come from rounding and is reported as a numerical error.
 
 use std::collections::BTreeSet;
 
@@ -23,6 +27,8 @@ use crate::lp::{VarStatus, VarStatusKind, default_nonbasic_status};
 pub(super) enum Progress {
     /// State not seen before, or its repeat was answered by switching to Bland's rule.
     Continue,
+    /// First repeated state before perturbation has been tried; caller should perturb costs.
+    TriggerPerturb,
     /// State repeated under Bland's rule: rounding errors dominate.
     Exhausted,
 }
@@ -97,7 +103,12 @@ impl ProgressGuard {
     }
 
     /// Records the state reached by the last pivot.
-    pub(super) fn record(&mut self, statuses: &[VarStatus], refactorizations: u64) -> Progress {
+    pub(super) fn record(
+        &mut self,
+        statuses: &[VarStatus],
+        refactorizations: u64,
+        allow_perturb: bool,
+    ) -> Progress {
         if self.synced_at != Some(refactorizations) {
             self.synced_at = Some(refactorizations);
             self.hash = 0;
@@ -112,6 +123,9 @@ impl ProgressGuard {
         }
         if self.bland {
             return Progress::Exhausted;
+        }
+        if !self.perturbed_before && allow_perturb {
+            return Progress::TriggerPerturb;
         }
         self.bland = true;
         self.seen.clear();
@@ -321,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_switches_to_bland_on_a_repeat_and_gives_up_on_the_next() {
+    fn guard_switches_to_bland_on_a_repeat_when_perturb_disallowed_and_gives_up_on_the_next() {
         let start = [
             VarStatus::AT_LOWER,
             VarStatus::AT_UPPER,
@@ -334,20 +348,68 @@ mod tests {
         ];
         let mut guard = ProgressGuard::default();
         for expected_bland in [false, true] {
-            assert_eq!(guard.record(&start, 0), Progress::Continue);
+            assert_eq!(guard.record(&start, 0, false), Progress::Continue);
             guard.on_pivot((0, start[0]), (2, after[2]));
-            assert_eq!(guard.record(&after, 0), Progress::Continue);
+            assert_eq!(guard.record(&after, 0, false), Progress::Continue);
             assert_eq!(guard.bland(), expected_bland);
             guard.on_pivot((2, after[2]), (0, start[0]));
             if !expected_bland {
-                assert_eq!(guard.record(&start, 0), Progress::Continue);
+                assert_eq!(guard.record(&start, 0, false), Progress::Continue);
                 assert!(
                     guard.bland(),
-                    "a repeated state must switch to Bland's rule"
+                    "a repeated state with allow_perturb=false must switch to Bland's rule"
                 );
             }
         }
-        assert_eq!(guard.record(&start, 0), Progress::Exhausted);
+        assert_eq!(guard.record(&start, 0, false), Progress::Exhausted);
+    }
+
+    #[test]
+    fn guard_triggers_perturbation_before_bland_when_allowed() {
+        let start = [
+            VarStatus::AT_LOWER,
+            VarStatus::AT_UPPER,
+            VarStatus::basic(0),
+        ];
+        let after = [
+            VarStatus::basic(0),
+            VarStatus::AT_UPPER,
+            VarStatus::AT_LOWER,
+        ];
+        let mut guard = ProgressGuard::default();
+
+        // First cycle before perturbation: must request perturbation without locking into Bland.
+        assert_eq!(guard.record(&start, 0, true), Progress::Continue);
+        guard.on_pivot((0, start[0]), (2, after[2]));
+        assert_eq!(guard.record(&after, 0, true), Progress::Continue);
+        guard.on_pivot((2, after[2]), (0, start[0]));
+        assert_eq!(guard.record(&start, 0, true), Progress::TriggerPerturb);
+        assert!(
+            !guard.bland(),
+            "first repeat when !perturbed_before && allow_perturb must not lock into Bland's rule"
+        );
+
+        // Caller applies cost perturbation and notifies guard.
+        guard.on_perturbation();
+        assert_eq!(guard.record(&start, 0, false), Progress::Continue);
+        assert!(!guard.bland());
+
+        // Second cycle after perturbation: must now escalate to Bland's rule.
+        guard.on_pivot((0, start[0]), (2, after[2]));
+        assert_eq!(guard.record(&after, 0, true), Progress::Continue);
+        guard.on_pivot((2, after[2]), (0, start[0]));
+        assert_eq!(guard.record(&start, 0, true), Progress::Continue);
+        assert!(
+            guard.bland(),
+            "a repeated state after perturbation must switch to Bland's rule"
+        );
+
+        // Third cycle under Bland's rule: must report Exhausted.
+        assert_eq!(guard.record(&start, 0, true), Progress::Continue);
+        guard.on_pivot((0, start[0]), (2, after[2]));
+        assert_eq!(guard.record(&after, 0, true), Progress::Continue);
+        guard.on_pivot((2, after[2]), (0, start[0]));
+        assert_eq!(guard.record(&start, 0, true), Progress::Exhausted);
     }
 
     #[test]
@@ -365,11 +427,11 @@ mod tests {
             VarStatus::AT_UPPER,
         ];
         let mut tracked = ProgressGuard::default();
-        assert_eq!(tracked.record(&before, 0), Progress::Continue);
+        assert_eq!(tracked.record(&before, 0, true), Progress::Continue);
         tracked.on_flips(&[1, 3]);
         tracked.on_pivot((0, before[0]), (2, after[2]));
         let mut rebuilt = ProgressGuard::default();
-        assert_eq!(rebuilt.record(&after, 0), Progress::Continue);
+        assert_eq!(rebuilt.record(&after, 0, true), Progress::Continue);
         assert_eq!(tracked.hash, rebuilt.hash);
     }
 }
