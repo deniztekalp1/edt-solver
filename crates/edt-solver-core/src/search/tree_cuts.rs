@@ -226,6 +226,7 @@ pub(super) fn apply_lp_epoch_transition(
         .merge(&st.lp_solver.take_telemetry());
     st.lp_solver = DualSimplexSolver::from_shared_model(new_model);
     st.fbbt = FbbtWork::new(next_epoch.lp.num_rows);
+    st.invalidate_plunge_cache();
     st.sb_scratch
         .resize(next_epoch.lp.num_cols, next_epoch.lp.num_rows);
     st.cut_cache.active.orig_num_rows = orig_num_rows;

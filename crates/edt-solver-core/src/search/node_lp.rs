@@ -449,7 +449,7 @@ pub(super) fn push_serial_domain_fixed(
     child_basis: Arc<Basis>,
     (parent_chain, mut extra_delta, dbg_in_node): (&BoundChain, Vec<BoundChange>, bool),
     fix_bc: BoundChange,
-) -> LoopControl {
+) -> bool {
     let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
     if st
         .inc
@@ -460,7 +460,7 @@ pub(super) fn push_serial_domain_fixed(
         st.record_pruned_node_weight(depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;
-        return LoopControl::Continue;
+        return false;
     }
     st.record_pruned_node_weight(depth + 1);
     extra_delta.push(fix_bc);
@@ -473,7 +473,7 @@ pub(super) fn push_serial_domain_fixed(
         parent_chain.extend_with(extra_delta),
         true,
     );
-    LoopControl::Continue
+    true
 }
 
 pub(super) fn handle_serial_fbbt_infeasible(

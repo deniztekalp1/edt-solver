@@ -541,6 +541,7 @@ impl TreeState<'_, '_> {
         cutoff: ObjCutoff,
         label: &str,
     ) -> bool {
+        self.invalidate_plunge_cache();
         let inc_min = cutoff.inc_min_obj;
         let mark = ProfileMark::start();
         let old_lb = self.root_lb.clone();

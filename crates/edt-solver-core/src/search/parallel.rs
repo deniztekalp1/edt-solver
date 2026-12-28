@@ -135,6 +135,7 @@ pub(super) fn run_parallel_batch_step(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
 ) -> LoopControl {
+    st.invalidate_plunge_cache();
     if check_stop_limits(env, st) {
         return LoopControl::Break;
     }

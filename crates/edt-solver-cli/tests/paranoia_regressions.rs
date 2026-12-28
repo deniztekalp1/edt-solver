@@ -6,6 +6,7 @@ use edt_solver_core::paranoia::DebugSolution;
 use edt_solver_core::presolve::presolve_mip;
 use edt_solver_core::solve::{SolveConfig, solve_mip};
 use edt_solver_core::stats::SolveStatus;
+use edt_solver_core::toggles::{Component, SolverToggles};
 use edt_solver_mps::read_mps_file;
 
 #[test]
@@ -173,5 +174,81 @@ fn scaled_cancellation_presolve_regressions_preserve_paranoia_witnesses() {
             (got - expected_obj).abs() <= 1e-6,
             "{file}: expected {expected_obj}, got {got}"
         );
+    }
+}
+
+#[test]
+fn deep_bnb_fixtures_pass_paranoia_and_repeatability_under_incremental_plunge() {
+    let tier0_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("tier0_fixtures");
+    let cases: &[(&str, SolveStatus, Option<f64>)] = &[
+        ("bnb_multi_knapsack.mps", SolveStatus::Optimal, Some(-361.0)),
+        (
+            "bnb_general_int_branch.mps",
+            SolveStatus::Optimal,
+            Some(-224.0),
+        ),
+        ("bnb_pigeonhole_infeas.mps", SolveStatus::Infeasible, None),
+    ];
+    for &(file, expected_status, expected_obj) in cases {
+        let parsed = read_mps_file(&tier0_dir.join(file));
+        assert!(parsed.is_ok(), "failed to parse {file}: {:?}", parsed.err());
+        let Ok(prob) = parsed else {
+            continue;
+        };
+        for disable_heur in [true, false] {
+            let mut toggles = SolverToggles::default();
+            if disable_heur {
+                for c in [
+                    Component::Rounding,
+                    Component::Diving,
+                    Component::FeasJump,
+                    Component::LocalMip,
+                    Component::Rens,
+                    Component::RinsDive,
+                    Component::RinsSubmip,
+                ] {
+                    toggles.disable(c);
+                }
+            }
+            let cfg = SolveConfig {
+                seed: 42,
+                threads: 1,
+                deterministic: true,
+                toggles,
+                ..SolveConfig::default()
+            };
+            let out_a = solve_mip(&prob, &cfg);
+            let out_b = solve_mip(&prob, &cfg);
+            assert_eq!(out_a.stats.status, expected_status, "{file}");
+            assert_eq!(out_a.stats.nodes, out_b.stats.nodes, "{file}");
+            assert_eq!(out_a.stats.lp_iters, out_b.stats.lp_iters, "{file}");
+            assert_eq!(out_a.stats.primal_bound, out_b.stats.primal_bound, "{file}");
+            assert_eq!(out_a.stats.dual_bound, out_b.stats.dual_bound, "{file}");
+            if let Some(exp) = expected_obj {
+                let got = out_a.stats.primal_bound.unwrap_or(f64::NAN);
+                assert!(
+                    (got - exp).abs() <= 1e-6,
+                    "{file}: expected {exp}, got {got}"
+                );
+                assert!(out_a.solution.is_some(), "{file}: missing optimal solution");
+                if let Some(sol) = out_a.solution {
+                    let dbg = DebugSolution::new(sol.values, 1e-6);
+                    let out_p = solve_mip(
+                        &prob,
+                        &SolveConfig {
+                            debug_solution: Some(dbg),
+                            ..cfg
+                        },
+                    );
+                    assert_eq!(out_p.stats.status, SolveStatus::Optimal, "{file} paranoia");
+                    let got_p = out_p.stats.primal_bound.unwrap_or(f64::NAN);
+                    assert!((got_p - exp).abs() <= 1e-6, "{file} paranoia obj");
+                }
+            }
+        }
     }
 }

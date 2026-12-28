@@ -92,6 +92,8 @@ pub(super) struct FbbtWork {
     pub(super) touched_stamp: u32,
     pub(super) obj_dirty: bool,
     pub(super) obj_tight_buf: Vec<(usize, bool, f64, f64)>,
+    seed_side_stamp: Vec<[u32; 2]>,
+    seed_stamp: u32,
 }
 
 impl FbbtWork {
@@ -108,6 +110,8 @@ impl FbbtWork {
             touched_stamp: 0,
             obj_dirty: false,
             obj_tight_buf: Vec::new(),
+            seed_side_stamp: Vec::new(),
+            seed_stamp: 0,
         }
     }
 
@@ -120,6 +124,9 @@ impl FbbtWork {
     }
 
     pub(super) fn enqueue_col_rows(&mut self, lp: &LpProblem, col: usize, skip_row: Option<usize>) {
+        if self.queue.len() == self.in_queue.len() {
+            return;
+        }
         for &r in &lp.col_rows[lp.col_starts[col]..lp.col_starts[col + 1]] {
             if skip_row != Some(r) && !self.in_queue[r] && should_propagate_row(lp, r) {
                 self.in_queue[r] = true;
@@ -291,15 +298,42 @@ impl FbbtWork {
         self.queue.clear();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
+        let dedup = changes.len() > 1;
+        let stamp = if dedup {
+            let n = reduced.vars.len();
+            if self.seed_side_stamp.len() < n {
+                self.seed_side_stamp.resize(n, [0, 0]);
+            }
+            self.seed_stamp = self.seed_stamp.wrapping_add(1);
+            if self.seed_stamp == 0 {
+                self.seed_side_stamp.fill([0, 0]);
+                self.seed_stamp = 1;
+            }
+            self.seed_stamp
+        } else {
+            0
+        };
         for bc in changes {
             let c = bc.col as usize;
-            if reduced.vars[c].var_type == VarType::Binary && (ub[c] - lb[c]).abs() <= BOUND_TOL {
-                self.fixed_bin_queue.push_back(c);
+            let side = usize::from(bc.is_lower);
+            let mut col_seen = false;
+            if dedup {
+                if self.seed_side_stamp[c][side] == stamp {
+                    continue;
+                }
+                col_seen = self.seed_side_stamp[c][1 - side] == stamp;
+                self.seed_side_stamp[c][side] = stamp;
+            }
+            if !col_seen {
+                if reduced.vars[c].var_type == VarType::Binary && (ub[c] - lb[c]).abs() <= BOUND_TOL
+                {
+                    self.fixed_bin_queue.push_back(c);
+                }
+                self.enqueue_col_rows(lp, c, None);
             }
             if has_gen {
                 self.bound_change_queue.push_back((c, bc.is_lower));
             }
-            self.enqueue_col_rows(lp, c, None);
         }
     }
 

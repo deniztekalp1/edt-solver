@@ -39,6 +39,7 @@ pub mod packing_heur;
 mod packing_heur_solve;
 mod parallel;
 mod parallel_pool;
+mod plunge_cache;
 pub mod polish;
 mod replay;
 mod restart;
@@ -83,6 +84,7 @@ use crate::search::node_lp::check_stop_limits;
 use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
+use crate::search::plunge_cache::PlungeCacheState;
 use crate::search::replay::init_replay_state;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
@@ -169,6 +171,7 @@ struct TreeState<'a, 'b> {
     slot_watches: Vec<WatchState>,
     active_plunge: Option<SearchNode>,
     plunge_steps: u32,
+    plunge_cache: Option<PlungeCacheState>,
     incomplete: bool,
     worker_failed: bool,
     lost_node_min_dual: Option<f64>,
@@ -231,8 +234,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
         let root_basis = Arc::new(ready.root_sol.basis);
-        let root_primal = ready.root_sol.primal;
-        let root_obj = ready.root_sol.obj_value;
+        let (root_primal, root_obj) = (ready.root_sol.primal, ready.root_sol.obj_value);
         let heur = InTreeHeurState::new(
             ready.metrics.lp_iters,
             ready.inc.min_obj(),
@@ -307,6 +309,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             slot_watches: (0..num_slots).map(|_| WatchState::new(n)).collect(),
             active_plunge: None,
             plunge_steps: 0,
+            plunge_cache: None,
             incomplete: false,
             worker_failed: false,
             lost_node_min_dual: None,

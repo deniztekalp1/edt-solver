@@ -280,6 +280,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     if !can_safely_restart(st) {
         return RestartExec::NoRestart;
     }
+    st.invalidate_plunge_cache();
     let cur_dual = st.current_dual_bound(None);
     if let Some(best_min) = st.inc.min_obj()
         && gap_closed(best_min, cur_dual)
