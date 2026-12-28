@@ -149,6 +149,16 @@ impl FbbtTrail {
     }
 
     #[inline]
+    pub(super) fn is_levels_ready(&self) -> bool {
+        self.levels_ready
+    }
+
+    #[inline]
+    pub(super) fn num_cols(&self) -> usize {
+        self.num_cols
+    }
+
+    #[inline]
     pub(super) fn push(&mut self, entry: TrailEntry) {
         self.entries.push(entry);
     }
@@ -159,11 +169,12 @@ impl FbbtTrail {
         if self.levels_ready {
             return;
         }
-        if self.lb_level.len() != self.num_cols {
-            self.lb_level.resize(self.num_cols, 0);
-            self.ub_level.resize(self.num_cols, 0);
-            self.lb_cutoff.resize(self.num_cols, false);
-            self.ub_cutoff.resize(self.num_cols, false);
+        let cols = self.num_cols.max(lp.num_cols);
+        if self.lb_level.len() != cols {
+            self.lb_level.resize(cols, 0);
+            self.ub_level.resize(cols, 0);
+            self.lb_cutoff.resize(cols, false);
+            self.ub_cutoff.resize(cols, false);
             self.lb_level.fill(0);
             self.ub_level.fill(0);
             self.lb_cutoff.fill(false);
@@ -314,9 +325,24 @@ pub(super) fn apply_node_bounds_trailed(
     node_lb.copy_from_slice(root_lb);
     node_ub.copy_from_slice(root_ub);
     trail.clear(root_lb.len());
-    for (idx, bc) in changes.iter().enumerate() {
+    apply_suffix_bounds_trailed(changes, 0, node_lb, node_ub, trail)
+}
+
+/// Applies incremental `suffix` bound changes onto an already-propagated parent state
+/// `(node_lb, node_ub, trail)` starting at decision level `base_level + 1`.
+/// Returns `false` if a direct domain contradiction occurs.
+pub(super) fn apply_suffix_bounds_trailed(
+    suffix: &[BoundChange],
+    base_level: u32,
+    node_lb: &mut [f64],
+    node_ub: &mut [f64],
+    trail: &mut FbbtTrail,
+) -> bool {
+    debug_assert!(!trail.levels_ready);
+    trail.conflict = None;
+    for (idx, bc) in suffix.iter().enumerate() {
         let c = bc.col as usize;
-        let level = (idx + 1) as u32;
+        let level = base_level.saturating_add((idx + 1) as u32);
         let reason = if bc.from_rc_fix {
             TrailReason::LocalCutoff
         } else {

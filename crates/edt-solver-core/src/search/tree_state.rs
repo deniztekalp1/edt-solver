@@ -8,128 +8,14 @@ use crate::search::conflict::{
     ConflictModel, FarkasLearnResult, learn_conflict_from_node, learn_farkas_conflict,
 };
 use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
-use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
-use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::types::{BoundChange, BranchDir, SearchNode, apply_node_bounds, gap_closed};
 use crate::search::{BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
 
-pub(super) enum DomainProp {
-    Feasible { cutoff_tightened: bool },
-    FbbtInfeasible,
-    SymmetryPruned,
-    CutoffPruned,
-}
-
 impl TreeState<'_, '_> {
-    pub(super) fn propagate_serial_node_domains(
-        &mut self,
-        env: &TreeEnv<'_>,
-        depth: u32,
-        dbg_in_node: bool,
-    ) -> DomainProp {
-        let obj_cutoff = self.current_obj_cutoff(env);
-        let track_obj = obj_cutoff.is_some();
-        if track_obj {
-            self.fbbt.reset_obj_touch(self.obj_prop.model.num_terms());
-            self.fbbt
-                .record_obj_changes(&self.obj_prop.model, &self.node_changes_buf);
-        }
-        let prop_mark = ProfileMark::start();
-        let fbbt_ok = self.fbbt.propagate_trailed_tracked(
-            (&self.reduced, &self.lp_epoch.lp),
-            (&mut self.node_lb, &mut self.node_ub),
-            &self.node_changes_buf,
-            &mut self.conflicts,
-            track_obj.then_some(self.obj_prop.model.as_ref()),
-        );
-        self.metrics
-            .profiler
-            .record(ProfileComponent::Propagation, prop_mark);
-        if !fbbt_ok {
-            return DomainProp::FbbtInfeasible;
-        }
-        let ran_symmetry = self.symmetry.has_node_lex_symmetry();
-        if ran_symmetry {
-            let sym_mark = ProfileMark::start();
-            let sym_ok = self.symmetry.propagate_node(
-                &self.reduced,
-                &self.lp_epoch.lp,
-                &mut self.fbbt,
-                &mut self.conflicts,
-                (&mut self.node_lb, &mut self.node_ub),
-                (dbg_in_node, env.debug_sol, &self.map.reduced_to_orig),
-            );
-            self.metrics
-                .profiler
-                .record(ProfileComponent::SymmetryProp, sym_mark);
-            if !sym_ok {
-                return DomainProp::SymmetryPruned;
-            }
-        }
-        let Some(cutoff) = obj_cutoff else {
-            return DomainProp::Feasible {
-                cutoff_tightened: false,
-            };
-        };
-        let obj_mark = ProfileMark::start();
-        let (store, watches) = self.conflicts.split_mut();
-        let out = self.fbbt.propagate_objective_phase(
-            (&self.reduced, &self.lp_epoch.lp),
-            &self.obj_prop.model,
-            cutoff,
-            (&mut self.node_lb, &mut self.node_ub),
-            (store, watches),
-            ObjPhaseOpts::full_node(self.lp_epoch.lp.num_rows, !ran_symmetry, true),
-        );
-        self.metrics.telemetry.search.obj_prop_calls += out.calls;
-        self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
-        let mut cutoff_tightened = match out.status {
-            ObjPropStatus::CutoffPruned => {
-                self.metrics
-                    .profiler
-                    .record(ProfileComponent::Propagation, obj_mark);
-                self.metrics.telemetry.search.obj_prop_pruned += 1;
-                return DomainProp::CutoffPruned;
-            }
-            ObjPropStatus::Feasible { cutoff_tightened } => cutoff_tightened,
-        };
-        if depth <= NODE_CLIQUE_MAX_DEPTH
-            && let Some(graph) = self.obj_prop.conflict_graph.as_deref()
-            && !graph.is_empty()
-        {
-            let clq_out = propagate_clique_obj_at_node(
-                (&self.reduced, &self.lp_epoch.lp),
-                (&self.obj_prop.model, graph, cutoff),
-                (&mut self.node_lb, &mut self.node_ub),
-                &mut self.fbbt,
-                (store, watches),
-                true,
-            );
-            self.metrics.telemetry.search.obj_prop_calls += clq_out.calls;
-            self.metrics.telemetry.search.obj_prop_tightenings += clq_out.tightenings;
-            match clq_out.status {
-                ObjPropStatus::CutoffPruned => {
-                    self.metrics
-                        .profiler
-                        .record(ProfileComponent::Propagation, obj_mark);
-                    self.metrics.telemetry.search.obj_prop_pruned += 1;
-                    return DomainProp::CutoffPruned;
-                }
-                ObjPropStatus::Feasible {
-                    cutoff_tightened: clq_t,
-                } => cutoff_tightened |= clq_t,
-            }
-        }
-        self.metrics
-            .profiler
-            .record(ProfileComponent::Propagation, obj_mark);
-        DomainProp::Feasible { cutoff_tightened }
-    }
-
     pub(super) fn apply_sb_common_deductions(
         &mut self,
         env: &TreeEnv<'_>,
@@ -191,6 +77,30 @@ impl TreeState<'_, '_> {
         true
     }
 
+    pub(super) fn apply_sb_deductions_or_prune(
+        &mut self,
+        env: &TreeEnv<'_>,
+        depth: u32,
+        extra_delta: &mut Vec<BoundChange>,
+        extra_deductions: &[BoundChange],
+        dbg_in_node: bool,
+    ) -> Option<bool> {
+        let before = extra_delta.len();
+        if !self.apply_sb_common_deductions(
+            env,
+            Some(extra_delta),
+            extra_deductions,
+            false,
+            dbg_in_node,
+        ) {
+            self.record_pruned_node_weight(depth);
+            self.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            self.plunge_steps = 0;
+            return None;
+        }
+        Some(extra_delta.len() > before)
+    }
+
     pub(super) fn observe_shadow_node(
         &mut self,
         depth: u32,
@@ -211,6 +121,7 @@ impl TreeState<'_, '_> {
 
     pub(super) fn maybe_propagate_global_units(&mut self) -> bool {
         if self.global_unit_fixings >= self.last_global_prop_fixings + 4 {
+            self.invalidate_plunge_cache();
             self.last_global_prop_fixings = self.global_unit_fixings;
             let mark = ProfileMark::start();
             let ok = self.fbbt.propagate_all_with_conflicts(
