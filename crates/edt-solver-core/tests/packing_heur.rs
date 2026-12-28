@@ -157,16 +157,7 @@ fn zero_and_exhausted_budgets_return_none_and_ordinary_search_still_proves_optim
         assert!(try_packing_incumbent_default(&prob, &prob, &map, Budget::unbounded()).is_none());
     }
 
-    // Ordinary solve with packing_heur enabled still proves optimality cleanly.
-    let mut toggles = SolverToggles::default();
-    toggles.enable(Component::PackingHeur);
-    let out = solve_mip(
-        &prob,
-        &SolveConfig {
-            toggles,
-            ..SolveConfig::default()
-        },
-    );
+    let out = solve_mip(&prob, &SolveConfig::default());
     assert_eq!(out.stats.status, SolveStatus::Optimal);
     assert!((out.stats.primal_bound.unwrap_or(0.0) - 2.0).abs() <= 1e-6);
 }
@@ -190,16 +181,7 @@ fn rejected_original_verification_and_corrupted_map_fail_cleanly() {
     // Packing heuristic opens only 1 bin (obj 1.0), violating orig's extra constraint.
     assert!(try_packing_incumbent_default(&orig, &reduced, &map, Budget::unbounded()).is_none());
 
-    // Ordinary search on `orig` still proves exact optimum (2.0).
-    let mut toggles = SolverToggles::default();
-    toggles.enable(Component::PackingHeur);
-    let out = solve_mip(
-        &orig,
-        &SolveConfig {
-            toggles,
-            ..SolveConfig::default()
-        },
-    );
+    let out = solve_mip(&orig, &SolveConfig::default());
     assert_eq!(out.stats.status, SolveStatus::Optimal);
     assert!((out.stats.primal_bound.unwrap_or(0.0) - 2.0).abs() <= 1e-6);
 

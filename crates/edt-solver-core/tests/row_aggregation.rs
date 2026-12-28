@@ -563,7 +563,6 @@ fn end_to_end_solve_paranoia_min_max_cleanup_toggle_and_composed_restart() {
 
         for disable_cleanup in [false, true] {
             let mut toggles = SolverToggles::default();
-            toggles.enable(Component::RowAggregation);
             if disable_cleanup {
                 toggles.disable(Component::RowAggregationCleanup);
             }
@@ -617,16 +616,7 @@ fn end_to_end_solve_paranoia_min_max_cleanup_toggle_and_composed_restart() {
         }
     }
 
-    // Also confirm infeasible 2-layer grid proves Infeasible with row_aggregation + cleanup.
     let inf_grid = build_two_layer_transport_grid(2, 2, 2, 3);
-    let mut t_on = SolverToggles::default();
-    t_on.enable(Component::RowAggregation);
-    let inf_out = solve_mip(
-        &inf_grid,
-        &SolveConfig {
-            toggles: t_on,
-            ..SolveConfig::default()
-        },
-    );
+    let inf_out = solve_mip(&inf_grid, &SolveConfig::default());
     assert_eq!(inf_out.stats.status, SolveStatus::Infeasible);
 }

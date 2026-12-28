@@ -233,15 +233,6 @@ pub(super) fn run_pre_lp_local_mip(
     dispatch_local_mip(env, st, lean_lp, None, None, cfg);
 }
 
-pub(super) fn run_root_local_mip(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    scale: f64,
-) {
-    run_root_local_mip_capped(env, st, iter, scale, 0.05, None);
-}
-
 pub(super) fn run_root_local_mip_capped(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -503,15 +494,6 @@ pub(super) fn run_root_rins_submip_loop(
             break;
         }
     }
-}
-
-pub(super) fn run_root_rins_submip_polish(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    restart_idx: u32,
-) {
-    run_root_rins_submip_loop(env, st, iter, restart_idx, 0.02, None);
 }
 
 pub(super) fn run_root_1opt_polish(

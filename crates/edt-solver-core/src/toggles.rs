@@ -1,4 +1,4 @@
-//! Component enable/disable toggles for controlled A/B ablations.
+//! Component disable toggles for controlled A/B ablations.
 //!
 //! Uses a deterministic `BTreeSet<Component>` so any presolve pass, cut family, or
 //! primal heuristic can be disabled via `--disable <comma-list>` without editing code.
@@ -60,7 +60,6 @@ pub enum Component {
     Polish1Opt,
     Polish2Opt,
     PackingHeur,
-    HeurRootBudget,
     HeurAdaptiveFixRate,
 }
 
@@ -114,7 +113,6 @@ impl Component {
             Self::Polish1Opt => "polish_1opt",
             Self::Polish2Opt => "polish_2opt",
             Self::PackingHeur => "packing_heur",
-            Self::HeurRootBudget => "heur_root_budget",
             Self::HeurAdaptiveFixRate => "heur_adaptive_fix_rate",
         }
     }
@@ -168,16 +166,9 @@ impl Component {
             "polish_1opt" => Some(Self::Polish1Opt),
             "polish_2opt" => Some(Self::Polish2Opt),
             "packing_heur" => Some(Self::PackingHeur),
-            "heur_root_budget" => Some(Self::HeurRootBudget),
             "heur_adaptive_fix_rate" => Some(Self::HeurAdaptiveFixRate),
             _ => None,
         }
-    }
-
-    /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
-    #[must_use]
-    pub const fn default_enabled(self) -> bool {
-        !matches!(self, Self::HeurRootBudget | Self::HeurAdaptiveFixRate)
     }
 
     /// All toggleable component names (for error messages and tooling).
@@ -227,7 +218,6 @@ impl Component {
         Self::Polish1Opt,
         Self::Polish2Opt,
         Self::PackingHeur,
-        Self::HeurRootBudget,
         Self::HeurAdaptiveFixRate,
     ];
 }
@@ -238,15 +228,14 @@ impl fmt::Display for Component {
     }
 }
 
-/// Set of disabled and explicitly enabled algorithmic components.
+/// Set of disabled algorithmic components (all components are enabled by default).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SolverToggles {
     disabled: BTreeSet<Component>,
-    enabled: BTreeSet<Component>,
     rins_two_round_cfg: RinsTwoRoundConfig,
 }
 
-fn parse_component_csv(csv: &str, flag: &str) -> Result<BTreeSet<Component>, String> {
+fn parse_component_csv(csv: &str) -> Result<BTreeSet<Component>, String> {
     let mut set = BTreeSet::new();
     for raw in csv.split(',') {
         let token = raw.trim();
@@ -256,7 +245,7 @@ fn parse_component_csv(csv: &str, flag: &str) -> Result<BTreeSet<Component>, Str
         let Some(comp) = Component::parse(token) else {
             let valid: Vec<&str> = Component::ALL.iter().map(|c| c.as_str()).collect();
             return Err(format!(
-                "unknown {flag} component '{token}' (valid: {})",
+                "unknown --disable component '{token}' (valid: {})",
                 valid.join(", ")
             ));
         };
@@ -272,48 +261,15 @@ impl SolverToggles {
     /// Returns an error listing valid component names if any token is unknown.
     pub fn from_disable_csv(csv: &str) -> Result<Self, String> {
         Ok(Self {
-            disabled: parse_component_csv(csv, "--disable")?,
-            enabled: BTreeSet::new(),
+            disabled: parse_component_csv(csv)?,
             rins_two_round_cfg: RinsTwoRoundConfig::default(),
         })
     }
 
-    /// Parses optional `--disable` and `--enable` CLI CSV lists (`--disable` wins over `--enable`).
-    ///
-    /// # Errors
-    /// Returns an error listing valid component names if any token is unknown.
-    pub fn from_cli_csvs(disable: Option<&str>, enable: Option<&str>) -> Result<Self, String> {
-        let mut toggles = match disable {
-            Some(csv) => Self::from_disable_csv(csv)?,
-            None => Self::default(),
-        };
-        if let Some(csv) = enable {
-            toggles.apply_enable_csv(csv)?;
-        }
-        Ok(toggles)
-    }
-
-    /// Applies a comma-separated list of component names to enable.
-    ///
-    /// # Errors
-    /// Returns an error listing valid component names if any token is unknown.
-    pub fn apply_enable_csv(&mut self, csv: &str) -> Result<(), String> {
-        for comp in parse_component_csv(csv, "--enable")? {
-            self.enabled.insert(comp);
-        }
-        Ok(())
-    }
-
-    /// Returns `true` iff `component` is currently enabled (`--disable` overrides `--enable`).
+    /// Returns `true` iff `component` is currently enabled.
     #[must_use]
     pub fn is_enabled(&self, component: Component) -> bool {
         !self.disabled.contains(&component)
-            && (component.default_enabled() || self.enabled.contains(&component))
-    }
-
-    /// Enables a single opt-in component programmatically.
-    pub fn enable(&mut self, component: Component) {
-        self.enabled.insert(component);
     }
 
     /// Disables a single component programmatically.
@@ -385,177 +341,59 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 47);
+        assert_eq!(Component::ALL.len(), 46);
+        let def = SolverToggles::default();
         for &comp in Component::ALL {
-            let expected = !matches!(
-                comp,
-                Component::HeurRootBudget | Component::HeurAdaptiveFixRate
-            );
-            assert_eq!(
-                comp.default_enabled(),
-                expected,
-                "{comp} default_enabled mismatch"
-            );
+            assert!(def.is_enabled(comp), "{comp} should be enabled by default");
         }
+        assert_eq!(Component::parse("heur_root_budget"), None);
+        assert_eq!(Component::parse("rins_two_round"), None);
     }
 
     #[test]
-    fn heur_adaptive_fix_rate_is_off_by_default_and_disable_overrides_enable() {
+    fn default_on_components_disable_independently_via_csv() {
         let def = SolverToggles::default();
-        assert!(!def.is_enabled(Component::HeurAdaptiveFixRate));
+        for comp in [
+            Component::HeurAdaptiveFixRate,
+            Component::RinsSubmip,
+            Component::PackingHeur,
+            Component::RowAggregation,
+            Component::RowAggregationOptional,
+            Component::RowAggregationCleanup,
+        ] {
+            assert!(def.is_enabled(comp), "{comp} should be enabled by default");
+        }
         assert_eq!(
             Component::HeurAdaptiveFixRate.as_str(),
             "heur_adaptive_fix_rate"
-        );
-        assert_eq!(
-            Component::parse("heur_adaptive_fix_rate"),
-            Some(Component::HeurAdaptiveFixRate)
         );
         assert_eq!(
             Component::parse("HEUR_ADAPTIVE_FIX_RATE"),
             Some(Component::HeurAdaptiveFixRate)
         );
 
-        let enabled = SolverToggles::from_cli_csvs(None, Some("heur_adaptive_fix_rate"));
-        assert!(enabled.is_ok());
-        if let Ok(t) = enabled {
-            assert!(t.is_enabled(Component::HeurAdaptiveFixRate));
-            assert!(!t.is_enabled(Component::HeurRootBudget));
-        }
-
-        let disable_wins = SolverToggles::from_cli_csvs(
-            Some("heur_adaptive_fix_rate"),
-            Some("heur_adaptive_fix_rate"),
+        let disabled = SolverToggles::from_disable_csv(
+            "heur_adaptive_fix_rate, rins_submip, packing_heur, row_aggregation",
         );
-        assert!(disable_wins.is_ok());
-        if let Ok(t) = disable_wins {
+        assert!(disabled.is_ok());
+        if let Ok(t) = disabled {
             assert!(!t.is_enabled(Component::HeurAdaptiveFixRate));
-        }
-    }
-
-    #[test]
-    fn heur_root_budget_is_off_by_default_and_disable_overrides_enable() {
-        let def = SolverToggles::default();
-        assert!(!def.is_enabled(Component::HeurRootBudget));
-        assert_eq!(Component::HeurRootBudget.as_str(), "heur_root_budget");
-        assert_eq!(
-            Component::parse("heur_root_budget"),
-            Some(Component::HeurRootBudget)
-        );
-        assert_eq!(
-            Component::parse("HEUR_ROOT_BUDGET"),
-            Some(Component::HeurRootBudget)
-        );
-
-        let enabled = SolverToggles::from_cli_csvs(None, Some("heur_root_budget"));
-        assert!(enabled.is_ok());
-        if let Ok(t) = enabled {
-            assert!(t.is_enabled(Component::HeurRootBudget));
-            assert!(t.is_enabled(Component::RinsSubmip));
-        }
-
-        let disable_wins =
-            SolverToggles::from_cli_csvs(Some("heur_root_budget"), Some("heur_root_budget"));
-        assert!(disable_wins.is_ok());
-        if let Ok(t) = disable_wins {
-            assert!(!t.is_enabled(Component::HeurRootBudget));
-        }
-    }
-
-    #[test]
-    fn packing_heur_is_on_by_default_and_independent_of_row_aggregation() {
-        let def = SolverToggles::default();
-        assert!(def.is_enabled(Component::PackingHeur));
-        assert!(def.is_enabled(Component::RowAggregation));
-
-        let pack_only = SolverToggles::from_cli_csvs(Some("row_aggregation"), Some("packing_heur"));
-        assert!(pack_only.is_ok());
-        if let Ok(t) = pack_only {
-            assert!(t.is_enabled(Component::PackingHeur));
+            assert!(!t.is_enabled(Component::RinsSubmip));
+            assert!(!t.is_enabled(Component::PackingHeur));
             assert!(!t.is_enabled(Component::RowAggregation));
-        }
-
-        let row_agg_only =
-            SolverToggles::from_cli_csvs(Some("packing_heur"), Some("row_aggregation"));
-        assert!(row_agg_only.is_ok());
-        if let Ok(t) = row_agg_only {
-            assert!(!t.is_enabled(Component::PackingHeur));
-            assert!(t.is_enabled(Component::RowAggregation));
-        }
-
-        let disable_wins = SolverToggles::from_cli_csvs(Some("packing_heur"), Some("packing_heur"));
-        assert!(disable_wins.is_ok());
-        if let Ok(t) = disable_wins {
-            assert!(!t.is_enabled(Component::PackingHeur));
-        }
-    }
-
-    #[test]
-    fn row_aggregation_optional_is_on_by_default_and_independent() {
-        let def = SolverToggles::default();
-        assert!(def.is_enabled(Component::RowAggregationOptional));
-        assert!(def.is_enabled(Component::RowAggregation));
-        assert!(def.is_enabled(Component::PackingHeur));
-
-        let opt_only = SolverToggles::from_cli_csvs(
-            Some("row_aggregation,packing_heur"),
-            Some("row_aggregation_optional"),
-        );
-        assert!(opt_only.is_ok());
-        if let Ok(t) = opt_only {
             assert!(t.is_enabled(Component::RowAggregationOptional));
-            assert!(!t.is_enabled(Component::RowAggregation));
-            assert!(!t.is_enabled(Component::PackingHeur));
             assert!(t.is_enabled(Component::RowAggregationCleanup));
         }
 
-        let exact_only = SolverToggles::from_cli_csvs(
-            Some("row_aggregation_optional,packing_heur"),
-            Some("row_aggregation"),
-        );
-        assert!(exact_only.is_ok());
-        if let Ok(t) = exact_only {
-            assert!(t.is_enabled(Component::RowAggregation));
-            assert!(!t.is_enabled(Component::RowAggregationOptional));
-            assert!(!t.is_enabled(Component::PackingHeur));
-        }
-
-        let disable_wins = SolverToggles::from_cli_csvs(
-            Some("row_aggregation_optional"),
-            Some("row_aggregation,row_aggregation_optional"),
-        );
-        assert!(disable_wins.is_ok());
-        if let Ok(t) = disable_wins {
-            assert!(t.is_enabled(Component::RowAggregation));
-            assert!(!t.is_enabled(Component::RowAggregationOptional));
-        }
-    }
-
-    #[test]
-    fn enable_and_disable_csvs_follow_default_on_and_disable_wins() {
-        let def = SolverToggles::default();
-        assert!(def.is_enabled(Component::RowAggregation));
-        assert!(def.is_enabled(Component::RowAggregationCleanup));
-
-        let both = SolverToggles::from_cli_csvs(
-            Some("row_aggregation,row_aggregation_cleanup"),
-            Some("row_aggregation"),
-        );
-        assert!(both.is_ok());
-        if let Ok(t) = both {
-            assert!(!t.is_enabled(Component::RowAggregation));
-            assert!(!t.is_enabled(Component::RowAggregationCleanup));
-        }
-
-        let no_cleanup =
-            SolverToggles::from_cli_csvs(Some("row_aggregation_cleanup"), Some("row_aggregation"));
+        let no_cleanup = SolverToggles::from_disable_csv("row_aggregation_cleanup");
         assert!(no_cleanup.is_ok());
         if let Ok(t) = no_cleanup {
             assert!(t.is_enabled(Component::RowAggregation));
             assert!(!t.is_enabled(Component::RowAggregationCleanup));
         }
 
-        assert!(SolverToggles::from_cli_csvs(None, Some("unknown_comp")).is_err());
+        assert!(SolverToggles::from_disable_csv("heur_root_budget").is_err());
+        assert!(SolverToggles::from_disable_csv("rins_two_round").is_err());
     }
 
     #[test]

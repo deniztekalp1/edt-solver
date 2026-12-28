@@ -116,8 +116,7 @@ fn strict_rins_obeys_the_shared_rins_ablation() {
     assert!(Component::parse("rins_two_round").is_none());
     assert!(def.is_enabled(Component::RinsSubmip));
 
-    let isolated =
-        SolverToggles::from_cli_csvs(Some("packing_heur,row_aggregation"), Some("rins_submip"));
+    let isolated = SolverToggles::from_disable_csv("packing_heur,row_aggregation");
     assert!(isolated.is_ok());
     if let Ok(t) = isolated {
         assert!(t.is_enabled(Component::RinsSubmip));
@@ -125,9 +124,9 @@ fn strict_rins_obeys_the_shared_rins_ablation() {
         assert!(!t.is_enabled(Component::RowAggregation));
     }
 
-    let disable_wins = SolverToggles::from_cli_csvs(Some("rins_submip"), Some("rins_submip"));
-    assert!(disable_wins.is_ok());
-    if let Ok(t) = &disable_wins {
+    let disable_csv = SolverToggles::from_disable_csv("rins_submip");
+    assert!(disable_csv.is_ok());
+    if let Ok(t) = &disable_csv {
         assert!(!t.is_enabled(Component::RinsSubmip));
     }
 
@@ -140,7 +139,7 @@ fn strict_rins_obeys_the_shared_rins_ablation() {
             deterministic: true,
             work_limit: Some(5_000_000),
             seed: 42,
-            toggles: disable_wins.unwrap_or_default(),
+            toggles: disable_csv.unwrap_or_default(),
             ..SolveConfig::default()
         },
     );
@@ -180,7 +179,6 @@ fn rins_two_round_is_deterministic_and_verified_across_policies() {
     ];
     for policy in policies {
         let mut toggles = SolverToggles::default();
-        toggles.enable(Component::RinsSubmip);
         toggles.set_rins_two_round_config(RinsTwoRoundConfig {
             policy,
             round_work_cap: 2_000_000,
@@ -219,8 +217,6 @@ fn rins_two_round_composes_cleanly_with_row_aggregation_and_preserves_optimum() 
     let prob = make_symmetric_assign_mip();
     // Known optimum: 2*1 + 2*2 + 1*4 + 1*7 = 17.0.
     let mut toggles = SolverToggles::default();
-    toggles.enable(Component::RowAggregation);
-    toggles.enable(Component::RinsSubmip);
     toggles.set_rins_two_round_config(RinsTwoRoundConfig {
         policy: RinsTwoRoundPolicy::DisagreementSupportSample { sample_pct: 5 },
         ..RinsTwoRoundConfig::default()
@@ -276,7 +272,6 @@ fn rins_two_round_respects_paranoia_debug_solution_and_never_corrupts_bounds() {
             ),
         ] {
             let mut toggles = SolverToggles::default();
-            toggles.enable(Component::RinsSubmip);
             toggles.set_rins_two_round_config(RinsTwoRoundConfig {
                 policy,
                 use_pre_cut_lp,

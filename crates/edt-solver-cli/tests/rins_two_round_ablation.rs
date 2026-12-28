@@ -157,7 +157,6 @@ fn run_one_variant(
 ) {
     let mut toggles = SolverToggles::default();
     if var.enabled {
-        toggles.enable(Component::RinsSubmip);
         toggles.set_rins_two_round_config(var.cfg);
     } else {
         toggles.disable(Component::RinsSubmip);
