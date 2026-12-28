@@ -146,6 +146,7 @@ impl<'a> TraceLog<'a> {
                 node,
                 dual_bound: orig_dual,
                 elapsed_s,
+                work_units: crate::work::current(),
             });
         }
         improved
@@ -200,29 +201,35 @@ impl<'a> TraceLog<'a> {
             TraceEvent::RootBound {
                 dual_bound,
                 elapsed_s,
+                work_units,
             } => TraceEvent::RootBound {
                 dual_bound: self.unscale_val(*dual_bound),
                 elapsed_s: *elapsed_s,
+                work_units: *work_units,
             },
             TraceEvent::Incumbent {
                 node,
                 primal_bound,
                 elapsed_s,
+                work_units,
                 source,
             } => TraceEvent::Incumbent {
                 node: *node,
                 primal_bound: self.unscale_val(*primal_bound),
                 elapsed_s: *elapsed_s,
+                work_units: *work_units,
                 source: source.clone(),
             },
             TraceEvent::DualBound {
                 node,
                 dual_bound,
                 elapsed_s,
+                work_units,
             } => TraceEvent::DualBound {
                 node: *node,
                 dual_bound: self.unscale_val(*dual_bound),
                 elapsed_s: *elapsed_s,
+                work_units: *work_units,
             },
             TraceEvent::Heartbeat {
                 elapsed_s,
@@ -258,6 +265,7 @@ mod tests {
         log.push(TraceEvent::RootBound {
             dual_bound: 2.0,
             elapsed_s: 0.2,
+            work_units: 10,
         });
         log.seed_dual_bound(2.0);
         assert!(!log.record_dual_bound(1, 2.0, 2.0, 0.3));
@@ -269,6 +277,7 @@ mod tests {
             node: NodeId(4),
             primal_bound: 4.0,
             elapsed_s: 1.2,
+            work_units: 70,
             source: Some("root:diving".to_string()),
         });
 

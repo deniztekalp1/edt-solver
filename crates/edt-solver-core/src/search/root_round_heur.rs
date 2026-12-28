@@ -9,6 +9,7 @@ use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::root::RootEnv;
 use crate::search::types::{IncumbentTracker, gap_closed};
+use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase};
 use crate::toggles::Component;
 
 const INTER_ROUND_WORK_FLOOR: u64 = 60_000;
@@ -84,18 +85,18 @@ impl<'a> InterRoundHeurView<'a> {
                 .is_enabled(Component::InterRoundHeur)
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj,
+                inc_min_obj: self.params.inc.min_obj(),
                 gap_closed: false,
             };
         }
         if self
             .params
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, req.cur_min_dual))
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj,
+                inc_min_obj: self.params.inc.min_obj(),
                 gap_closed: true,
             };
         }
@@ -104,7 +105,7 @@ impl<'a> InterRoundHeurView<'a> {
             || !should_run_inter_round(req.round, self.heur_work_spent, req.cut_work_so_far)
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj,
+                inc_min_obj: self.params.inc.min_obj(),
                 gap_closed: false,
             };
         }
@@ -135,7 +136,7 @@ impl<'a> InterRoundHeurView<'a> {
         let gap_now = self
             .params
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, req.cur_min_dual));
         if !gap_now
             && spent_now < round_cap
@@ -152,10 +153,10 @@ impl<'a> InterRoundHeurView<'a> {
         let closed = self
             .params
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, req.cur_min_dual));
         RoundHeurFeedback {
-            inc_min_obj: self.params.inc.min_obj,
+            inc_min_obj: self.params.inc.min_obj(),
             gap_closed: closed,
         }
     }
@@ -166,7 +167,7 @@ impl<'a> InterRoundHeurView<'a> {
         seed_base: u64,
         dive_work: u64,
     ) {
-        if let Some(orig_inc) = self.params.inc.orig_sol.clone() {
+        if let Some(orig_inc) = self.params.inc.clone_orig_sol() {
             if req.round == 1 || (req.round >= 7 && (req.round - 7).is_multiple_of(8)) {
                 self.run_one(
                     req,
@@ -211,8 +212,15 @@ impl<'a> InterRoundHeurView<'a> {
             return;
         }
         let t0 = Timer::start();
+        let work_before = crate::work::current();
+        let lp_before = *req.lp_iters;
         let mark = ProfileMark::start();
-        let best_min_snap = self.params.inc.min_obj;
+        let primal_before = self.params.inc.orig_obj();
+        let best_min_snap = self.params.inc.min_obj();
+        let dual_bound = req
+            .cur_min_dual
+            .is_finite()
+            .then(|| self.params.lean_lp.to_orig_obj(req.cur_min_dual));
         let rem_lp_iters = self
             .params
             .env
@@ -241,6 +249,8 @@ impl<'a> InterRoundHeurView<'a> {
         };
         let res = f(&ctx, self.params.lean_solver, req.lp_iters);
         let dt = t0.elapsed_s();
+        let work_used = crate::work::current().saturating_sub(work_before);
+        let lp_iters_used = (*req.lp_iters).saturating_sub(lp_before);
         *self.params.heuristics_s += dt;
         req.telemetry
             .lp
@@ -259,8 +269,33 @@ impl<'a> InterRoundHeurView<'a> {
         } else {
             false
         };
-        req.telemetry
-            .record_heuristic(run.comp.as_str(), found, improved, dt);
+        let outcome = if improved {
+            HeurOutcome::Improved
+        } else if found {
+            HeurOutcome::FeasibleNoImprove
+        } else {
+            HeurOutcome::NoSolution
+        };
+        let rec = HeurCallRecord {
+            phase: HeurPhase::RootInterRound,
+            component: run.comp.as_str().to_string(),
+            work_before,
+            work_used,
+            lp_iters_used,
+            fixing_rate_pct: None,
+            compact_vars: 0,
+            compact_nnz: 0,
+            outcome,
+            primal_before,
+            primal_after: if improved {
+                self.params.inc.orig_obj()
+            } else {
+                primal_before
+            },
+            dual_bound,
+            pruned_tree_weight: 0.0,
+        };
+        req.telemetry.record_heur_call(rec, found, dt);
     }
 }
 

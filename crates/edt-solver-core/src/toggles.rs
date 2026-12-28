@@ -61,6 +61,8 @@ pub enum Component {
     Polish1Opt,
     Polish2Opt,
     PackingHeur,
+    HeurRootBudget,
+    HeurAdaptiveFixRate,
 }
 
 impl Component {
@@ -114,6 +116,8 @@ impl Component {
             Self::Polish1Opt => "polish_1opt",
             Self::Polish2Opt => "polish_2opt",
             Self::PackingHeur => "packing_heur",
+            Self::HeurRootBudget => "heur_root_budget",
+            Self::HeurAdaptiveFixRate => "heur_adaptive_fix_rate",
         }
     }
 
@@ -167,6 +171,8 @@ impl Component {
             "polish_1opt" => Some(Self::Polish1Opt),
             "polish_2opt" => Some(Self::Polish2Opt),
             "packing_heur" => Some(Self::PackingHeur),
+            "heur_root_budget" => Some(Self::HeurRootBudget),
+            "heur_adaptive_fix_rate" => Some(Self::HeurAdaptiveFixRate),
             _ => None,
         }
     }
@@ -174,7 +180,10 @@ impl Component {
     /// Returns `true` iff this component is enabled in [`SolverToggles::default()`].
     #[must_use]
     pub const fn default_enabled(self) -> bool {
-        !matches!(self, Self::RinsTwoRound)
+        !matches!(
+            self,
+            Self::RinsTwoRound | Self::HeurRootBudget | Self::HeurAdaptiveFixRate
+        )
     }
 
     /// All toggleable component names (for error messages and tooling).
@@ -225,6 +234,8 @@ impl Component {
         Self::Polish1Opt,
         Self::Polish2Opt,
         Self::PackingHeur,
+        Self::HeurRootBudget,
+        Self::HeurAdaptiveFixRate,
     ];
 }
 
@@ -381,14 +392,82 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 46);
+        assert_eq!(Component::ALL.len(), 48);
         for &comp in Component::ALL {
-            let expected = !matches!(comp, Component::RinsTwoRound);
+            let expected = !matches!(
+                comp,
+                Component::RinsTwoRound
+                    | Component::HeurRootBudget
+                    | Component::HeurAdaptiveFixRate
+            );
             assert_eq!(
                 comp.default_enabled(),
                 expected,
                 "{comp} default_enabled mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn heur_adaptive_fix_rate_is_off_by_default_and_disable_overrides_enable() {
+        let def = SolverToggles::default();
+        assert!(!def.is_enabled(Component::HeurAdaptiveFixRate));
+        assert_eq!(
+            Component::HeurAdaptiveFixRate.as_str(),
+            "heur_adaptive_fix_rate"
+        );
+        assert_eq!(
+            Component::parse("heur_adaptive_fix_rate"),
+            Some(Component::HeurAdaptiveFixRate)
+        );
+        assert_eq!(
+            Component::parse("HEUR_ADAPTIVE_FIX_RATE"),
+            Some(Component::HeurAdaptiveFixRate)
+        );
+
+        let enabled = SolverToggles::from_cli_csvs(None, Some("heur_adaptive_fix_rate"));
+        assert!(enabled.is_ok());
+        if let Ok(t) = enabled {
+            assert!(t.is_enabled(Component::HeurAdaptiveFixRate));
+            assert!(!t.is_enabled(Component::HeurRootBudget));
+        }
+
+        let disable_wins = SolverToggles::from_cli_csvs(
+            Some("heur_adaptive_fix_rate"),
+            Some("heur_adaptive_fix_rate"),
+        );
+        assert!(disable_wins.is_ok());
+        if let Ok(t) = disable_wins {
+            assert!(!t.is_enabled(Component::HeurAdaptiveFixRate));
+        }
+    }
+
+    #[test]
+    fn heur_root_budget_is_off_by_default_and_disable_overrides_enable() {
+        let def = SolverToggles::default();
+        assert!(!def.is_enabled(Component::HeurRootBudget));
+        assert_eq!(Component::HeurRootBudget.as_str(), "heur_root_budget");
+        assert_eq!(
+            Component::parse("heur_root_budget"),
+            Some(Component::HeurRootBudget)
+        );
+        assert_eq!(
+            Component::parse("HEUR_ROOT_BUDGET"),
+            Some(Component::HeurRootBudget)
+        );
+
+        let enabled = SolverToggles::from_cli_csvs(None, Some("heur_root_budget"));
+        assert!(enabled.is_ok());
+        if let Ok(t) = enabled {
+            assert!(t.is_enabled(Component::HeurRootBudget));
+            assert!(!t.is_enabled(Component::RinsTwoRound));
+        }
+
+        let disable_wins =
+            SolverToggles::from_cli_csvs(Some("heur_root_budget"), Some("heur_root_budget"));
+        assert!(disable_wins.is_ok());
+        if let Ok(t) = disable_wins {
+            assert!(!t.is_enabled(Component::HeurRootBudget));
         }
     }
 

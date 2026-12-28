@@ -59,6 +59,8 @@ pub struct SolveConfig {
     pub replay_trace: Option<ReplayTraceConfig>,
     /// Optional opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
     pub shadow_cut_pool: bool,
+    /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
+    pub initial_primal_cutoff: Option<f64>,
 }
 
 impl Default for SolveConfig {
@@ -80,6 +82,7 @@ impl Default for SolveConfig {
             lp_method: LpMethod::Auto,
             replay_trace: None,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         }
     }
 }
@@ -227,9 +230,14 @@ fn run_solve_attempt(
             .is_some_and(|p| p.vars_substituted > 0);
     let (pre_telemetry, presolve_s) = build_pre_telemetry(problem, &pre, presolve_mark);
 
-    if let Some(outcome) =
-        resolve_presolve_outcome(problem, &pre, env.budget, env.solve_timer, &mut trace)
-    {
+    if let Some(outcome) = resolve_presolve_outcome(
+        problem,
+        &pre,
+        config.initial_primal_cutoff,
+        env.budget,
+        env.solve_timer,
+        &mut trace,
+    ) {
         let replay = build_replay_header(problem, config).map(|h| ReplayRecorder::new(h).finish());
         let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry, replay);
         return (
@@ -364,13 +372,16 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
         return finish_gpu_early_optimal(ctx, outcome, heuristics_s, heuristics_work, trace);
     }
 
-    let (search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
+    let (mut search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
     let mut hook = |args: &mut CutHookArgs<'_, '_>| invoke_root_cut_hook(&cut_cfg, args);
 
     let enable_lattice = ctx.config.toggles.is_enabled(Component::Lattice);
     let scaled = enable_lattice
         .then(|| ScaledSearchModels::try_build(ctx.problem, &ctx.pre.reduced))
         .flatten();
+    if let (Some(sc), Some(cutoff)) = (scaled.as_ref(), search_cfg.initial_primal_cutoff) {
+        search_cfg.initial_primal_cutoff = Some((cutoff - sc.orig_offset) / sc.step);
+    }
     let (sp_orig, sp_reduced) = scaled
         .as_ref()
         .map_or((ctx.problem, &ctx.pre.reduced), |sc| {
@@ -491,6 +502,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         toggles: config.toggles.clone(),
         lp_method: config.lp_method,
         shadow_cut_pool: config.shadow_cut_pool,
+        initial_primal_cutoff: config.initial_primal_cutoff,
     };
     let cut_cfg = CutConfig {
         max_rounds: 100,
@@ -508,6 +520,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
 fn resolve_presolve_outcome(
     problem: &MipProblem,
     pre: &crate::presolve::PresolveOutput,
+    initial_primal_cutoff: Option<f64>,
     budget: Budget,
     solve_timer: Timer,
     trace: &mut TraceLog<'_>,
@@ -522,10 +535,24 @@ fn resolve_presolve_outcome(
         )),
         PresolveStatus::Solved => pre.fixed_solution.as_ref().map(|vals| {
             let obj = problem.eval_obj(vals);
+            if let Some(cutoff) = initial_primal_cutoff.filter(|v| v.is_finite()) {
+                let min_obj = crate::reformulate::lattice::to_min_val(problem.obj_sense, obj);
+                let min_cut = crate::reformulate::lattice::to_min_val(problem.obj_sense, cutoff);
+                if min_obj >= min_cut - 1e-9 {
+                    return VerifiedOutcome::new(
+                        problem.obj_sense,
+                        SolveStatus::Infeasible,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
             trace.push(TraceEvent::Incumbent {
                 node: NodeId(0),
                 primal_bound: obj,
                 elapsed_s: solve_timer.elapsed_s(),
+                work_units: crate::work::current(),
                 source: Some("presolve:fixed".into()),
             });
             let sol = Some(Solution {
@@ -863,5 +890,62 @@ mod tests {
             r_10s, r_scaled,
             "1x vs 25x clock-scaled solve_mip root cuts diverged"
         );
+    }
+
+    #[test]
+    fn initial_primal_cutoff_prunes_suboptimal_branches_and_never_emits_fake_solution() {
+        for (sense, obj_scale, obj_offset) in [
+            (ObjSense::Minimize, 1.0, 0.0),
+            (ObjSense::Minimize, 200.0, 17.5),
+            (ObjSense::Maximize, 50.0, 37.25),
+        ] {
+            let prob = coupled_knapsack_problem("cutoff_test", sense, obj_scale, obj_offset);
+            let base = solve_mip(&prob, &SolveConfig::default());
+            assert_eq!(base.stats.status, SolveStatus::Optimal);
+            let opt = base.stats.primal_bound.unwrap_or(f64::NAN);
+            assert!(opt.is_finite());
+
+            let strict_cutoff = match sense {
+                ObjSense::Minimize => opt - 10.0 * obj_scale,
+                ObjSense::Maximize => opt + 10.0 * obj_scale,
+            };
+            let out_strict = solve_mip(
+                &prob,
+                &SolveConfig {
+                    initial_primal_cutoff: Some(strict_cutoff),
+                    ..SolveConfig::default()
+                },
+            );
+            assert_eq!(
+                out_strict.stats.status,
+                SolveStatus::Infeasible,
+                "sense={sense:?}: strict cutoff better than opt should fathom to Infeasible"
+            );
+            assert!(
+                out_strict.solution.is_none(),
+                "cutoff-only solve must never emit a fake solution"
+            );
+            assert!(
+                out_strict.stats.primal_bound.is_none(),
+                "cutoff-only solve must not report an unverified primal_bound"
+            );
+
+            let loose_cutoff = match sense {
+                ObjSense::Minimize => opt + 2.0 * obj_scale,
+                ObjSense::Maximize => opt - 2.0 * obj_scale,
+            };
+            let out_loose = solve_mip(
+                &prob,
+                &SolveConfig {
+                    initial_primal_cutoff: Some(loose_cutoff),
+                    ..SolveConfig::default()
+                },
+            );
+            assert_eq!(out_loose.stats.status, SolveStatus::Optimal);
+            assert!(out_loose.solution.is_some());
+            assert!(
+                (out_loose.stats.primal_bound.unwrap_or(f64::NAN) - opt).abs() < 1e-4 * obj_scale
+            );
+        }
     }
 }

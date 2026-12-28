@@ -6,6 +6,7 @@
 //! caps so LP search is never starved.
 
 use crate::search::diving::DIVE_MODE_COEFF_LOCK;
+use crate::search::submip_fix_adapt::FixRateAdapter;
 
 /// Maximum aggregate in-tree heuristic LP-iteration share (`18%`).
 pub(super) const MAX_GLOBAL_HEUR_WORK_PCT: u64 = 18;
@@ -76,10 +77,15 @@ pub(super) struct InTreeHeurState {
     pub(super) feas_rounds: u32,
     pub(super) feas_last_lp_iters: u64,
     pub(super) feas_next_lp_iters: u64,
+    pub(super) rins_fix_adapter: FixRateAdapter,
 }
 
 impl InTreeHeurState {
-    pub(super) fn new(init_lp_iters: u64, root_inc_min_obj: Option<f64>) -> Self {
+    pub(super) fn new(
+        init_lp_iters: u64,
+        root_inc_min_obj: Option<f64>,
+        rins_fix_adapter: FixRateAdapter,
+    ) -> Self {
         Self {
             init_lp_iters,
             round: HeurSlot::with_next(init_lp_iters.saturating_add(1_500)),
@@ -96,6 +102,7 @@ impl InTreeHeurState {
             feas_rounds: 0,
             feas_last_lp_iters: init_lp_iters,
             feas_next_lp_iters: init_lp_iters.saturating_add(2_500),
+            rins_fix_adapter,
         }
     }
 
@@ -223,6 +230,7 @@ impl InTreeHeurState {
             self.rins_submip.zero_yield = 0;
             let soon = total_lp_iters.saturating_add(LNS_BASE_LP_DELTA);
             self.rins_submip.next_lp_iters = self.rins_submip.next_lp_iters.min(soon);
+            self.rins_fix_adapter.on_new_incumbent();
         }
     }
 
@@ -310,7 +318,7 @@ mod tests {
 
     #[test]
     fn lp_iter_work_triggers_fire_on_slow_nodes_and_enforce_work_ratio_caps() {
-        let mut st = InTreeHeurState::new(1_000, Some(100.0));
+        let mut st = InTreeHeurState::new(1_000, Some(100.0), FixRateAdapter::default());
         assert!(!st.lns_ready(4_499, false, &st.rins_submip, 0.10));
         assert!(st.lns_ready(4_500, false, &st.rins_submip, 0.10));
 
@@ -334,7 +342,7 @@ mod tests {
 
     #[test]
     fn missing_feasible_scheduler_continues_past_20_calls_under_18pct_work_cap() {
-        let mut st = InTreeHeurState::new(1_000, None);
+        let mut st = InTreeHeurState::new(1_000, None, FixRateAdapter::default());
         let mut total_lp = 1_000u64;
         let mut fired = 0u32;
         let mut saw_kinds = [false; 4];
@@ -397,7 +405,7 @@ mod tests {
 
     #[test]
     fn productive_lns_resets_cooldown_while_zero_yield_backs_off_smoothly() {
-        let mut st = InTreeHeurState::new(10_000, Some(100.0));
+        let mut st = InTreeHeurState::new(10_000, Some(100.0), FixRateAdapter::default());
         // Consecutive zero-yield calls back off smoothly on slow nodes: 7k -> 14k -> 28k -> 56k -> 96k.
         InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 15_000, 400, false, false, true);
         assert_eq!(st.rins_submip.zero_yield, 1);

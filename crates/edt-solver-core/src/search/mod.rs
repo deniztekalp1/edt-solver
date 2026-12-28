@@ -22,6 +22,7 @@ mod fbbt_obj;
 mod fbbt_watch;
 pub mod feas_jump;
 mod feas_pump;
+mod heur_outcome;
 mod heur_schedule;
 pub mod heuristics;
 mod in_tree_heur;
@@ -43,12 +44,14 @@ mod replay;
 mod restart;
 pub mod rins_two_round;
 mod root;
+mod root_heur_budget;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
 mod root_rc;
 mod root_round_heur;
 mod submip;
+mod submip_fix_adapt;
 mod symmetry;
 mod symmetry_detect;
 mod symmetry_model;
@@ -75,6 +78,7 @@ use crate::search::fbbt::FbbtWork;
 use crate::search::fbbt_obj::TreeObjPropState;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
+use crate::search::node_lp::check_stop_limits;
 use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
@@ -86,7 +90,6 @@ use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_resta
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
-use crate::search::tree_state::check_stop_limits;
 use crate::search::types::{
     BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
     is_objective_integral, to_min_obj,
@@ -154,6 +157,7 @@ struct TreeState<'a, 'b> {
     unresolved_nodes: Vec<SearchNode>,
     next_node_id: u64,
     nodes_processed: u64,
+    pruned_tree_weight: f64,
     root_min_dual: f64,
     inc: IncumbentTracker,
     metrics: SearchMetrics,
@@ -220,8 +224,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         replay_header: Option<ReplayHeader>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
-        let root_lb = ready.lp.col_lb.clone();
-        let root_ub = ready.lp.col_ub.clone();
+        let (root_lb, root_ub) = (ready.lp.col_lb.clone(), ready.lp.col_ub.clone());
         let (replay, replay_base_lb, replay_base_ub) =
             init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
@@ -229,9 +232,11 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let root_basis = Arc::new(ready.root_sol.basis);
         let root_primal = ready.root_sol.primal;
         let root_obj = ready.root_sol.obj_value;
-        let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
-
-        let init_heur = InTreeHeurState::new(ready.metrics.lp_iters, ready.inc.min_obj);
+        let heur = InTreeHeurState::new(
+            ready.metrics.lp_iters,
+            ready.inc.min_obj(),
+            ready.rins_fix_adapter,
+        );
         let restart = RestartState::new(
             &ready.int_vars,
             &root_lb,
@@ -243,7 +248,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let lp_bounds_scope = Self::compute_lp_bounds_scope(
             ready.root_rc_fixed_any,
             ready.cut_cache.pool.model_generation(),
-            ready.inc.min_obj,
+            ready.inc.min_obj(),
         );
         let obj_prop = TreeObjPropState::new(
             Arc::new(ObjPropModel::build(&ready.lp, &root_lb, &root_ub)),
@@ -273,12 +278,12 @@ impl<'a, 'b> TreeState<'a, 'b> {
             node_changes_buf: Vec::new(),
             basis_unpack_buf: None,
             sb_scratch,
+            conflict_ws: ConflictWorkspace::new(&root_lb, &root_ub),
             root_lb,
             root_ub,
             fbbt: ready.fbbt,
             symmetry: ready.symmetry,
             conflicts,
-            conflict_ws,
             pseudocosts: Pseudocosts::new(n),
             pc_var: PseudocostVariance::new(n),
             restart,
@@ -290,6 +295,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             unresolved_nodes: Vec::new(),
             next_node_id: 1,
             nodes_processed: 1,
+            pruned_tree_weight: 0.0,
             root_min_dual: ready.root_min_dual,
             inc: ready.inc,
             metrics: ready.metrics,
@@ -306,7 +312,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             stop_reason: SolveStatus::TimeLimit,
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
-            heur: init_heur,
+            heur,
             replay,
             replay_base_lb,
             replay_base_ub,
@@ -323,6 +329,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         self.par_pool = None;
         self.fathom_unresolved_nodes();
         self.fathom_carried_plunge();
+        self.metrics.telemetry.search.pruned_tree_weight = self.pruned_tree_weight;
         self.metrics.telemetry.search.unresolved_nodes_remaining = self.unresolved_nodes.len();
         self.metrics
             .telemetry
@@ -341,28 +348,19 @@ impl<'a, 'b> TreeState<'a, 'b> {
             && self.open_nodes.is_empty()
             && self.unresolved_nodes.is_empty()
         {
-            if let Some(p) = self.inc.orig_obj {
-                self.metrics.finish(
-                    SolveStatus::Optimal,
-                    Some(p),
-                    Some(p),
-                    self.inc.orig_sol,
-                    self.nodes_processed,
-                    self.trace.events(),
-                )
-            } else {
-                self.metrics.finish(
-                    SolveStatus::Infeasible,
-                    None,
-                    None,
-                    None,
-                    self.nodes_processed,
-                    self.trace.events(),
-                )
-            }
+            let status = self.inc.fathomed_status();
+            let (pb, sol) = self.inc.take_verified();
+            self.metrics.finish(
+                status,
+                pb,
+                pb,
+                sol,
+                self.nodes_processed,
+                self.trace.events(),
+            )
         } else {
             let mut min_db = self.current_dual_bound(None);
-            if let Some(best_min) = self.inc.min_obj {
+            if let Some(best_min) = self.inc.min_obj() {
                 min_db = min_db.min(best_min);
             }
             let status =
@@ -372,11 +370,12 @@ impl<'a, 'b> TreeState<'a, 'b> {
                     self.stop_reason
                 };
             let orig_db = self.lp().to_orig_obj(min_db);
+            let (pb, sol) = self.inc.take_verified();
             self.metrics.finish(
                 status,
-                self.inc.orig_obj,
+                pb,
                 Some(orig_db),
-                self.inc.orig_sol,
+                sol,
                 self.nodes_processed,
                 self.trace.events(),
             )
@@ -596,6 +595,7 @@ mod tests {
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
                 shadow_cut_pool: false,
+                initial_primal_cutoff: None,
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -694,6 +694,7 @@ mod tests {
                     toggles: SolverToggles::default(),
                     lp_method: crate::lp::LpMethod::Auto,
                     shadow_cut_pool: false,
+                    initial_primal_cutoff: None,
                 };
                 let sp = SearchProblem {
                     orig: &prob,
@@ -740,6 +741,7 @@ mod tests {
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
                 shadow_cut_pool: false,
+                initial_primal_cutoff: None,
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -834,6 +836,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -946,7 +949,7 @@ mod tests {
             return;
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
-        assert!(st.inc.orig_obj.is_none());
+        assert!(st.inc.orig_obj().is_none());
         assert!(st.open_nodes.is_empty());
 
         let out = st.finish();
@@ -1023,5 +1026,136 @@ mod tests {
                 .is_some_and(|db| (db - (-2.5)).abs() < 1e-6)
         );
         assert_eq!(out_unk.telemetry.search.unresolved_nodes_remaining, 1);
+    }
+
+    fn make_small_branching_mip() -> MipProblem {
+        let weights = [7.0, 6.0, 5.0, 5.0, 4.0, 4.0, 3.0, 3.0, 2.0, 2.0];
+        let profits = [-11.0, -9.0, -8.0, -7.0, -6.0, -5.0, -4.0, -4.0, -3.0, -2.0];
+        let vars: Vec<Variable> = profits
+            .iter()
+            .enumerate()
+            .map(|(i, &profit)| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: profit,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "cap1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 15.0,
+                cols: (0..weights.len()).map(|i| ColIdx(i as u32)).collect(),
+                vals: weights.to_vec(),
+            },
+            ConstraintRow {
+                name: "cap2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0; 4],
+            },
+            ConstraintRow {
+                name: "cap3".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: vec![ColIdx(4), ColIdx(5), ColIdx(6), ColIdx(7)],
+                vals: vec![1.0; 4],
+            },
+        ];
+        MipProblem::new(
+            "pruned_weight_full".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn pruned_tree_weight_reaches_one_on_fathomed_tree_and_stays_bounded_on_partial_tree() {
+        let prob = make_50v10_style_mip();
+        let pre =
+            presolve_mip_with_options(&prob, None, Budget::unbounded(), &SolverToggles::default());
+        assert_eq!(pre.status, PresolveStatus::Reduced);
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &pre.reduced,
+            map: &pre.map,
+            initial_conflicts: &pre.binary_conflicts,
+        };
+        let cfg_partial = SearchConfig {
+            time_limit_s: 10.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: true,
+            enable_heuristics: true,
+            max_nodes: Some(15),
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
+            initial_primal_cutoff: None,
+        };
+        let out_partial = run_branch_and_bound(
+            &sp,
+            &cfg_partial,
+            None,
+            Budget::deterministic(Some(15), None),
+            Vec::new(),
+            None,
+        );
+        let w_partial = out_partial.telemetry.search.pruned_tree_weight;
+        assert!(
+            (0.0..=1.0).contains(&w_partial),
+            "partial pruned_tree_weight out of [0, 1]: {w_partial}"
+        );
+        if out_partial.status == SolveStatus::NodeLimit {
+            assert!(
+                w_partial < 1.0,
+                "incomplete tree should have pruned_tree_weight < 1.0, got {w_partial}"
+            );
+        }
+
+        let small = make_small_branching_mip();
+        let pre_s =
+            presolve_mip_with_options(&small, None, Budget::unbounded(), &SolverToggles::default());
+        assert_eq!(pre_s.status, PresolveStatus::Reduced);
+        let sp_s = SearchProblem {
+            orig: &small,
+            reduced: &pre_s.reduced,
+            map: &pre_s.map,
+            initial_conflicts: &pre_s.binary_conflicts,
+        };
+        for threads in [1usize, 4usize] {
+            let cfg_full = SearchConfig {
+                threads,
+                enable_heuristics: false,
+                max_nodes: None,
+                ..cfg_partial.clone()
+            };
+            let out_full = run_branch_and_bound(
+                &sp_s,
+                &cfg_full,
+                None,
+                Budget::wall_clock(10.0),
+                Vec::new(),
+                None,
+            );
+            assert_eq!(out_full.status, SolveStatus::Optimal);
+            assert!(out_full.nodes > 1, "expected multi-node tree");
+            assert!(
+                (out_full.telemetry.search.pruned_tree_weight - 1.0).abs() < 1e-12,
+                "threads={threads}: expected pruned_tree_weight == 1.0, got {}",
+                out_full.telemetry.search.pruned_tree_weight
+            );
+        }
     }
 }

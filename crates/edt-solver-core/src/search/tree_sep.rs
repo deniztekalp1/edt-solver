@@ -207,7 +207,7 @@ fn run_tree_pool_select(
         map: &st.map,
         lp: &st.lp_epoch.lp,
         primal,
-        cur_inc_min_obj: st.inc.min_obj,
+        cur_inc_min_obj: st.inc.min_obj(),
         debug_sol: env.debug_sol,
         max_add,
     };
@@ -255,7 +255,7 @@ fn run_tree_fresh_sep(
         gmi,
         preselected,
         lp_bounds_scope: st.lp_bounds_scope,
-        cur_inc_min_obj: st.inc.min_obj,
+        cur_inc_min_obj: st.inc.min_obj(),
         toggles: &env.config.toggles,
         debug_sol: env.debug_sol,
         max_add,
@@ -299,7 +299,7 @@ fn resolve_after_tree_cuts(
         env.budget,
         st.metrics.lp_iters,
         env.config.seed.wrapping_add(st.nodes_processed),
-        st.inc.min_obj,
+        st.inc.min_obj(),
         env.obj_is_integral,
     );
     let lp_mark = ProfileMark::start();
@@ -363,7 +363,7 @@ fn resolve_after_tree_cuts(
             *node_safe_min_dual = new_safe;
             let act = if st
                 .inc
-                .min_obj
+                .min_obj()
                 .is_some_and(|bm| gap_closed(bm, *node_safe_min_dual))
             {
                 TreeSepAction::PrunedByBound
@@ -700,6 +700,7 @@ mod tests {
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -816,6 +817,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -849,7 +851,10 @@ mod tests {
         };
         let (mut st, root_primal, root_basis, root_obj) =
             TreeState::from_root(*ready, 1, true, &mut trace, None);
-        st.inc.min_obj = Some(root_obj + 5.0);
+        st.inc = crate::search::telemetry::IncumbentTracker::with_cutoff(
+            ObjSense::Minimize,
+            Some(root_obj + 5.0),
+        );
 
         let mut lp_sol = LpSolution {
             status: LpStatus::Optimal,

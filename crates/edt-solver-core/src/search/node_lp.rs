@@ -16,7 +16,7 @@ use crate::search::types::{
     select_plunge_branch_var,
 };
 use crate::search::worker::{BatchNodeOutcome, OptimalNodeResult, WorkerNodeResult};
-use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
+use crate::search::{LoopControl, TreeEnv, TreeState};
 use crate::stats::{LpTelemetry, SolveStatus};
 use std::sync::Arc;
 
@@ -226,7 +226,7 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let Some(node) = pop_adaptive_serial_node(st) else {
         return SerialPop::Break;
     };
-    if let Some(best_min) = st.inc.min_obj
+    if let Some(best_min) = st.inc.min_obj()
         && gap_closed(best_min, node.dual_bound)
     {
         if st.plunge_steps == 0
@@ -236,9 +236,13 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
                 .is_none_or(|n2| gap_closed(best_min, n2.dual_bound))
         {
             st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
-            st.open_nodes.clear();
+            st.record_pruned_node_weight(node.depth);
+            while let Some(n2) = st.open_nodes.pop() {
+                st.record_pruned_node_weight(n2.depth);
+            }
             return SerialPop::Break;
         }
+        st.record_pruned_node_weight(node.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;
         return SerialPop::Continue;
@@ -259,7 +263,7 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
             st.open_nodes.len(),
             st.lp()
                 .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
-            st.inc.orig_obj,
+            st.inc.orig_obj(),
             st.metrics.lp_iters,
             env.budget.elapsed_secs()
         );
@@ -447,12 +451,18 @@ pub(super) fn push_serial_domain_fixed(
     fix_bc: BoundChange,
 ) -> LoopControl {
     let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
-    if st.inc.min_obj.is_some_and(|bm| gap_closed(bm, child_dual)) {
+    if st
+        .inc
+        .min_obj()
+        .is_some_and(|bm| gap_closed(bm, child_dual))
+    {
         paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
+        st.record_pruned_node_weight(depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;
         return LoopControl::Continue;
     }
+    st.record_pruned_node_weight(depth + 1);
     extra_delta.push(fix_bc);
     push_domain_fixed_child(
         st,
@@ -464,6 +474,79 @@ pub(super) fn push_serial_domain_fixed(
         true,
     );
     LoopControl::Continue
+}
+
+pub(super) fn handle_serial_fbbt_infeasible(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: &SearchNode,
+    dbg_in_node: bool,
+    learn_conflict: bool,
+) -> LoopControl {
+    paranoia_assert_node_not_pruned(dbg_in_node, "node_fbbt_infeasible");
+    st.record_pruned_node_weight(node.depth);
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    if learn_conflict && st.handle_fbbt_infeasible(env, node) {
+        st.pruned_tree_weight = 1.0;
+        st.open_nodes.clear();
+        st.active_plunge = None;
+        return LoopControl::Break;
+    }
+    st.plunge_steps = 0;
+    LoopControl::Continue
+}
+
+pub(super) fn handle_serial_lp_infeasible(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    node: &SearchNode,
+    farkas_ray: Option<&[(usize, f64)]>,
+    dbg_in_node: bool,
+) -> LoopControl {
+    paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible");
+    st.record_pruned_node_weight(node.depth);
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    let (w_lb, w_ub) = (st.node_lb.clone(), st.node_ub.clone());
+    if st.handle_lp_infeasible(env, node, farkas_ray, (&w_lb, &w_ub), true) {
+        st.pruned_tree_weight = 1.0;
+        st.open_nodes.clear();
+        st.active_plunge = None;
+        return LoopControl::Break;
+    }
+    st.plunge_steps = 0;
+    LoopControl::Continue
+}
+
+pub(super) fn check_stop_limits(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> bool {
+    if is_interrupted() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::Interrupted;
+        return true;
+    }
+    if env.budget.is_work_exceeded() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::WorkLimit;
+        return true;
+    }
+    if env.budget.is_time_exceeded() {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::TimeLimit;
+        return true;
+    }
+    if env
+        .effective_node_limit
+        .is_some_and(|cap| st.nodes_processed >= cap)
+    {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::NodeLimit;
+        return true;
+    }
+    if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        st.incomplete = true;
+        st.stop_reason = SolveStatus::IterationLimit;
+        return true;
+    }
+    false
 }
 
 pub(super) fn serial_lp_stop_reason(

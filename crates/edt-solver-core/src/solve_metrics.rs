@@ -9,7 +9,7 @@ use crate::search::SearchOutput;
 use crate::solve::{SolveConfig, SolveOutput};
 use crate::stats::{
     MatrixDimensions, PhaseTimings, SolveStats, SubsystemTelemetry, TraceEvent,
-    compute_primal_dual_integral,
+    compute_primal_dual_integral, compute_primal_dual_work_integral,
 };
 use crate::trace_log::TraceLog;
 use crate::types::VerifiedOutcome;
@@ -139,9 +139,11 @@ pub(super) fn finish_output(
         primal_bound,
         dual_bound,
         elapsed_s: elapsed,
+        work_units,
     });
     let trace_events = trace.into_events();
     let primal_dual_integral = compute_primal_dual_integral(&trace_events);
+    let primal_dual_work_integral = compute_primal_dual_work_integral(&trace_events);
 
     SolveOutput {
         stats: SolveStats {
@@ -154,6 +156,7 @@ pub(super) fn finish_output(
             dual_bound,
             gap_pct,
             primal_dual_integral,
+            primal_dual_work_integral,
             nodes: metrics.nodes,
             lp_iters: metrics.lp_iters,
             work_units,

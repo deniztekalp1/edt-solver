@@ -271,7 +271,7 @@ pub(super) fn resolve_integral_leaf(
 }
 
 fn tighten_root_dual(st: &mut RootState<'_, '_>, restart_idx: u32, dual: f64) {
-    let valid_dual = match (restart_idx > 0, st.inc.min_obj) {
+    let valid_dual = match (restart_idx > 0, st.inc.min_obj()) {
         (true, Some(bm)) => dual.min(bm),
         _ => dual,
     };
@@ -284,22 +284,19 @@ fn finish_root_pruned(
     extra_cuts_s: f64,
     by_bound: bool,
 ) -> Option<Box<SearchOutput>> {
-    if by_bound && st.inc.orig_obj.is_none() {
+    if by_bound && st.inc.min_obj().is_none() {
         return None;
     }
     st.metrics.cuts_s += extra_cuts_s;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     if by_bound {
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
     } else {
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     }
-    let (status, pb, db, s) = if (by_bound || restart_idx > 0) && st.inc.orig_obj.is_some() {
-        (
-            SolveStatus::Optimal,
-            st.inc.orig_obj,
-            st.inc.orig_obj,
-            st.inc.orig_sol.take(),
-        )
+    let (status, pb, db, s) = if (by_bound || restart_idx > 0) && st.inc.has_verified_solution() {
+        let (pb, s) = st.inc.take_verified();
+        (SolveStatus::Optimal, pb, pb, s)
     } else {
         (SolveStatus::Infeasible, None, None, None)
     };
@@ -355,7 +352,7 @@ pub(super) fn try_finish_integral_root(
         lb: &lp.col_lb,
         ub: &lp.col_ub,
         safe_min_dual: root_min_dual,
-        inc_min_obj: st.inc.min_obj,
+        inc_min_obj: st.inc.min_obj(),
     };
     let orig_vals = match resolve_integral_leaf(
         &leaf_ctx,
@@ -401,16 +398,22 @@ pub(super) fn try_finish_integral_root(
         }
     };
     let accepted = accept_root_leaf(env, st, orig_vals, "root:lp_integral");
-    if !(accepted || (restart_idx > 0 && st.inc.orig_obj.is_some())) {
+    if !(accepted || (restart_idx > 0 && st.inc.has_verified_solution())) {
+        if st.inc.min_obj().is_some() && !st.inc.has_verified_solution() {
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
+        }
         return None;
     }
-    let obj = st.inc.orig_obj.unwrap_or(sol.obj_value);
+    let (pb, sol_vec) = st.inc.take_verified();
+    let obj = pb.unwrap_or(sol.obj_value);
     st.metrics.cuts_s += extra_cuts_s;
     st.metrics.telemetry.search.nodes_integral += 1;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     if restart_idx == 0 {
         st.trace.push(TraceEvent::RootBound {
             dual_bound: obj,
             elapsed_s: env.budget.elapsed_secs(),
+            work_units: crate::work::current(),
         });
         st.trace
             .seed_dual_bound(to_min_obj(env.orig_problem.obj_sense, obj));
@@ -419,7 +422,7 @@ pub(super) fn try_finish_integral_root(
         SolveStatus::Optimal,
         Some(obj),
         Some(obj),
-        st.inc.orig_sol.take(),
+        sol_vec,
         1,
         st.trace.events(),
     )))
@@ -513,6 +516,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         }
     }
 
@@ -580,6 +584,7 @@ mod tests {
             model_generation: 0,
             cut_cache: crate::cuts::RootCutCache::default(),
             conflict_graph: None,
+            rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
         };
 
         let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));

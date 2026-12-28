@@ -225,7 +225,9 @@ impl LpTelemetry {
 }
 
 pub use crate::stats_telemetry::{
-    HeuristicStats, MatrixDimensions, PresolvePassStats, RootCutStopReason, SearchTelemetry,
+    HeurCallRecord, HeurOutcome, HeurPhase, HeuristicStats, MAX_HEUR_CALL_RECORDS,
+    MatrixDimensions, PresolvePassStats, RootCutStopReason, SearchTelemetry,
+    compute_primal_dual_integral, compute_primal_dual_work_integral,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -383,6 +385,8 @@ pub struct SubsystemTelemetry {
     pub lp_epochs: LpEpochTelemetry,
     #[serde(default)]
     pub heuristics: BTreeMap<String, HeuristicStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heur_calls: Vec<HeurCallRecord>,
     #[serde(default)]
     pub lp: LpTelemetry,
     #[serde(default)]
@@ -435,6 +439,27 @@ impl SubsystemTelemetry {
         }
         entry.time_s += time_s;
     }
+
+    /// Records a structured primal heuristic invocation, updating per-component totals
+    /// (work, LP iterations, outcome counts) and appending up to `MAX_HEUR_CALL_RECORDS`
+    /// call records to `heur_calls`.
+    pub fn record_heur_call(&mut self, rec: HeurCallRecord, found_feasible: bool, time_s: f64) {
+        let entry = self.heuristics.entry(rec.component.clone()).or_default();
+        entry.calls += 1;
+        if found_feasible {
+            entry.feasible += 1;
+        }
+        if rec.outcome == HeurOutcome::Improved {
+            entry.improved += 1;
+        }
+        entry.time_s += time_s;
+        entry.work_units = entry.work_units.saturating_add(rec.work_used);
+        entry.lp_iters = entry.lp_iters.saturating_add(rec.lp_iters_used);
+        *entry.outcomes.entry(rec.outcome).or_insert(0) += 1;
+        if self.heur_calls.len() < MAX_HEUR_CALL_RECORDS {
+            self.heur_calls.push(rec);
+        }
+    }
 }
 
 /// Machine-readable summary written to `--json-out` after every solve.
@@ -451,6 +476,8 @@ pub struct SolveStats {
     pub gap_pct: Option<f64>,
     #[serde(default)]
     pub primal_dual_integral: f64,
+    #[serde(default)]
+    pub primal_dual_work_integral: f64,
     pub nodes: u64,
     pub lp_iters: u64,
     #[serde(default)]
@@ -477,11 +504,15 @@ pub enum TraceEvent {
     RootBound {
         dual_bound: f64,
         elapsed_s: f64,
+        #[serde(default)]
+        work_units: u64,
     },
     Incumbent {
         node: NodeId,
         primal_bound: f64,
         elapsed_s: f64,
+        #[serde(default)]
+        work_units: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
@@ -489,6 +520,8 @@ pub enum TraceEvent {
         node: u64,
         dual_bound: f64,
         elapsed_s: f64,
+        #[serde(default)]
+        work_units: u64,
     },
     Heartbeat {
         elapsed_s: f64,
@@ -503,108 +536,9 @@ pub enum TraceEvent {
         primal_bound: Option<f64>,
         dual_bound: Option<f64>,
         elapsed_s: f64,
+        #[serde(default)]
+        work_units: u64,
     },
-}
-
-/// Computes the Berthold primal-dual gap integral `integral_0^T gamma(t) dt` from trace events.
-///
-/// The normalized gap `gamma(t)` in `[0, 1]` is `1.0` until both a finite primal and finite dual
-/// bound are available, and `|p - d| / max(|p|, |d|, 1e-10)` clamped to `[0, 1]` thereafter.
-/// Lower is better (`0.0` means closed immediately at `t = 0`).
-#[must_use]
-pub fn compute_primal_dual_integral(trace: &[TraceEvent]) -> f64 {
-    let mut cur_t = 0.0_f64;
-    let mut cur_p: Option<f64> = None;
-    let mut cur_d: Option<f64> = None;
-    let mut integral = 0.0_f64;
-
-    let normalized_gap = |p: Option<f64>, d: Option<f64>| -> f64 {
-        match (p, d) {
-            (Some(pv), Some(dv)) if pv.is_finite() && dv.is_finite() => {
-                let denom = pv.abs().max(dv.abs());
-                if denom <= 1e-10 {
-                    if (pv - dv).abs() <= 1e-10 { 0.0 } else { 1.0 }
-                } else {
-                    ((pv - dv).abs() / denom).clamp(0.0, 1.0)
-                }
-            }
-            _ => 1.0,
-        }
-    };
-
-    for ev in trace {
-        match *ev {
-            TraceEvent::Start { .. } => {}
-            TraceEvent::RootBound {
-                dual_bound,
-                elapsed_s,
-            }
-            | TraceEvent::DualBound {
-                dual_bound,
-                elapsed_s,
-                ..
-            } => {
-                let dt = (elapsed_s - cur_t).max(0.0);
-                integral += normalized_gap(cur_p, cur_d) * dt;
-                cur_t = cur_t.max(elapsed_s);
-                if dual_bound.is_finite() {
-                    cur_d = Some(dual_bound);
-                }
-            }
-            TraceEvent::Incumbent {
-                primal_bound,
-                elapsed_s,
-                ..
-            } => {
-                let dt = (elapsed_s - cur_t).max(0.0);
-                integral += normalized_gap(cur_p, cur_d) * dt;
-                cur_t = cur_t.max(elapsed_s);
-                if primal_bound.is_finite() {
-                    cur_p = Some(primal_bound);
-                }
-            }
-            TraceEvent::Heartbeat {
-                elapsed_s,
-                primal_bound,
-                dual_bound,
-                ..
-            } => {
-                let dt = (elapsed_s - cur_t).max(0.0);
-                integral += normalized_gap(cur_p, cur_d) * dt;
-                cur_t = cur_t.max(elapsed_s);
-                if let Some(p) = primal_bound.filter(|v| v.is_finite()) {
-                    cur_p = Some(p);
-                }
-                if let Some(d) = dual_bound.filter(|v| v.is_finite()) {
-                    cur_d = Some(d);
-                }
-            }
-            TraceEvent::Finish {
-                status,
-                primal_bound,
-                dual_bound,
-                elapsed_s,
-            } => {
-                let dt = (elapsed_s - cur_t).max(0.0);
-                let gap = if status == SolveStatus::Infeasible && cur_p.is_none() && cur_d.is_none()
-                {
-                    0.0
-                } else {
-                    normalized_gap(cur_p, cur_d)
-                };
-                integral += gap * dt;
-                cur_t = cur_t.max(elapsed_s);
-                if let Some(p) = primal_bound.filter(|v| v.is_finite()) {
-                    cur_p = Some(p);
-                }
-                if let Some(d) = dual_bound.filter(|v| v.is_finite()) {
-                    cur_d = Some(d);
-                }
-            }
-        }
-    }
-
-    integral
 }
 
 #[cfg(test)]
@@ -624,12 +558,14 @@ mod tests {
             TraceEvent::RootBound {
                 dual_bound: 50.0,
                 elapsed_s: 1.0,
+                work_units: 100,
             },
             // [1.0, 2.0): still no primal -> gap = 1.0 -> area 1.0
             TraceEvent::Incumbent {
                 node: NodeId(0),
                 primal_bound: 100.0,
                 elapsed_s: 2.0,
+                work_units: 300,
                 source: Some("root:rounding".into()),
             },
             // [2.0, 4.0): gap = |100 - 50| / 100 = 0.5 -> area 1.0
@@ -637,6 +573,7 @@ mod tests {
                 node: NodeId(5),
                 primal_bound: 50.0,
                 elapsed_s: 4.0,
+                work_units: 700,
                 source: Some("tree:lp_integral".into()),
             },
             // [4.0, 5.0): gap = 0.0 -> area 0.0
@@ -645,10 +582,69 @@ mod tests {
                 primal_bound: Some(50.0),
                 dual_bound: Some(50.0),
                 elapsed_s: 5.0,
+                work_units: 1_000,
             },
         ];
         let pdi = compute_primal_dual_integral(&trace);
         assert!((pdi - 3.0).abs() < 1e-12, "expected 3.0, got {pdi}");
+        let pdwi = compute_primal_dual_work_integral(&trace);
+        assert!((pdwi - 500.0).abs() < 1e-9, "expected 500.0, got {pdwi}");
+    }
+
+    #[test]
+    fn primal_dual_work_integral_matches_step_function_with_dual_updates_and_infeasible() {
+        let trace = vec![
+            TraceEvent::Start {
+                instance: "w".into(),
+                num_vars: 4,
+                num_rows: 2,
+                seed: 7,
+            },
+            TraceEvent::RootBound {
+                dual_bound: 20.0,
+                elapsed_s: 0.01,
+                work_units: 50,
+            },
+            TraceEvent::Incumbent {
+                node: NodeId(0),
+                primal_bound: 100.0,
+                elapsed_s: 0.02,
+                work_units: 150,
+                source: Some("root:diving".into()),
+            },
+            TraceEvent::DualBound {
+                node: 10,
+                dual_bound: 60.0,
+                elapsed_s: 0.05,
+                work_units: 350,
+            },
+            TraceEvent::Finish {
+                status: SolveStatus::TimeLimit,
+                primal_bound: Some(100.0),
+                dual_bound: Some(60.0),
+                elapsed_s: 0.1,
+                work_units: 600,
+            },
+        ];
+        let pdwi = compute_primal_dual_work_integral(&trace);
+        assert!((pdwi - 410.0).abs() < 1e-9, "expected 410.0, got {pdwi}");
+
+        let infeas_trace = vec![
+            TraceEvent::Start {
+                instance: "inf".into(),
+                num_vars: 2,
+                num_rows: 2,
+                seed: 1,
+            },
+            TraceEvent::Finish {
+                status: SolveStatus::Infeasible,
+                primal_bound: None,
+                dual_bound: None,
+                elapsed_s: 0.05,
+                work_units: 250,
+            },
+        ];
+        assert_eq!(compute_primal_dual_work_integral(&infeas_trace), 0.0);
     }
 
     #[test]
@@ -895,6 +891,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             shadow_cut_pool: false,
+            initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
             orig: &prob,

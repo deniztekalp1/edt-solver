@@ -4,6 +4,7 @@ use crate::index::ColIdx;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, VarType, Variable};
 use crate::search::BOUND_TOL;
 use crate::search::submip::SubMipReq;
+use crate::stats::HeurOutcome;
 
 const RINS_MAX_UNFIXED_BINS: usize = 350;
 const PROP_MAX_PASSES: usize = 6;
@@ -113,14 +114,13 @@ fn compute_rins_row_scores(
     row_score
 }
 
-/// Unfixes prioritized agreeing binaries when `> 85%` of free binaries are fixed,
-/// restoring a tractable `25%..65%` free-binary window.
-pub(super) fn relax_overfixed_rins_binaries(
+pub(super) fn relax_rins_binaries_to_free_pct(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
     int_vars: &[(usize, f64, f64)],
     bounds: (&mut [f64], &mut [f64]),
     fixed_cnt: &mut usize,
+    target_free_pct: Option<f64>,
 ) -> usize {
     let (lb, ub) = bounds;
     let n = req.reduced.num_vars();
@@ -137,19 +137,25 @@ pub(super) fn relax_overfixed_rins_binaries(
             }
         }
     }
-    if bin_cnt < 6 || fixed_bins.len() * 100 <= bin_cnt * 85 {
-        return 0;
-    }
-
-    let min_free = (bin_cnt * 25).div_ceil(100).max(4);
-    let max_free = ((bin_cnt * 65) / 100).max(min_free);
+    let raw_target_free = if let Some(pct) = target_free_pct {
+        if bin_cnt < 4 || fixed_bins.is_empty() {
+            return 0;
+        }
+        (((bin_cnt as f64) * pct / 100.0).round() as usize).max(2)
+    } else {
+        if bin_cnt < 6 || fixed_bins.len() * 100 <= bin_cnt * 85 {
+            return 0;
+        }
+        let min_free = (bin_cnt * 25).div_ceil(100).max(4);
+        let max_free = ((bin_cnt * 65) / 100).max(min_free);
+        ((bin_cnt * 35) / 100).clamp(min_free, max_free)
+    };
     let max_unfix = if n > 10_000 {
         450
     } else {
         RINS_MAX_UNFIXED_BINS
     };
-    let target_free = ((bin_cnt * 35) / 100)
-        .clamp(min_free, max_free)
+    let target_free = raw_target_free
         .min(max_unfix)
         .min(bin_cnt.saturating_sub(2));
     let need_unfix = target_free.saturating_sub(bin_cnt.saturating_sub(fixed_bins.len()));
@@ -158,11 +164,9 @@ pub(super) fn relax_overfixed_rins_binaries(
     }
 
     let row_score = compute_rins_row_scores(req, inc_orig_sol, &is_dis, &is_fb);
-
-    let sign = if req.orig_problem.obj_sense == ObjSense::Minimize {
-        1.0
-    } else {
-        -1.0
+    let sign = match req.orig_problem.obj_sense {
+        ObjSense::Minimize => 1.0,
+        ObjSense::Maximize => -1.0,
     };
     let max_obj = fixed_bins.iter().fold(1.0_f64, |acc, &(j, _, _)| {
         acc.max(req.reduced.vars[j].obj.abs())
@@ -201,8 +205,7 @@ pub(super) fn relax_overfixed_rens_binaries(
     let (lb, ub) = bounds;
     let n = req.reduced.num_vars();
     let (mut is_frac, mut is_rens_fixed) = (vec![false; n], vec![false; n]);
-    let mut rens_fixed_bins = Vec::new();
-    let mut bin_cnt = 0usize;
+    let (mut rens_fixed_bins, mut bin_cnt) = (Vec::new(), 0usize);
 
     for j in 0..n {
         if !matches!(
@@ -478,15 +481,13 @@ fn build_compact_rows(
     prop_lb: &[f64],
     prop_ub: &[f64],
     max_active_rows: usize,
-) -> Option<Vec<ConstraintRow>> {
+) -> Result<Vec<ConstraintRow>, HeurOutcome> {
     let mut rows = Vec::new();
     let mut remaining = super::MAX_COMPACT_NNZ;
     for row in &reduced.rows {
-        let mut fixed_act = 0.0_f64;
-        let (mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64);
+        let (mut fixed_act, mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64, 0.0_f64);
         let (mut rem_min_inf, mut rem_max_inf) = (false, false);
-        let mut cols = Vec::new();
-        let mut vals = Vec::new();
+        let (mut cols, mut vals) = (Vec::new(), Vec::new());
         for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
             let c = col.as_usize();
             let sub_c = red_to_sub[c];
@@ -525,7 +526,7 @@ fn build_compact_rows(
         if cols.is_empty() {
             if (lhs.is_finite() && lhs > PROP_FEAS_TOL) || (rhs.is_finite() && rhs < -PROP_FEAS_TOL)
             {
-                return None;
+                return Err(HeurOutcome::Infeasible);
             }
             continue;
         }
@@ -535,9 +536,11 @@ fn build_compact_rows(
             continue;
         }
         if rows.len() >= max_active_rows {
-            return None;
+            return Err(HeurOutcome::CompactCapExceeded);
         }
-        remaining = remaining.checked_sub(cols.len())?;
+        remaining = remaining
+            .checked_sub(cols.len())
+            .ok_or(HeurOutcome::CompactCapExceeded)?;
         rows.push(ConstraintRow {
             name: row.name.clone(),
             sense: row.sense,
@@ -547,7 +550,7 @@ fn build_compact_rows(
             vals,
         });
     }
-    Some(rows)
+    Ok(rows)
 }
 
 /// Propagates fixed bounds, substitutes all fixed columns (`ub - lb <= BOUND_TOL`)
@@ -559,7 +562,7 @@ pub(in crate::search) fn build_compact_rins_submip(
     ub: &[f64],
     max_free_vars: usize,
     max_active_rows: usize,
-) -> Option<CompactSubMip> {
+) -> Result<CompactSubMip, HeurOutcome> {
     build_compact_rins_submip_budgeted(
         reduced,
         lb,
@@ -577,11 +580,10 @@ pub(super) fn build_compact_rins_submip_budgeted(
     max_free_vars: usize,
     max_active_rows: usize,
     budget: CompactPropBudget,
-) -> Option<CompactSubMip> {
-    let mut prop_lb = lb.to_vec();
-    let mut prop_ub = ub.to_vec();
+) -> Result<CompactSubMip, HeurOutcome> {
+    let (mut prop_lb, mut prop_ub) = (lb.to_vec(), ub.to_vec());
     if !propagate_submip_bounds(reduced, &mut prop_lb, &mut prop_ub, budget) {
-        return None;
+        return Err(HeurOutcome::Infeasible);
     }
 
     let n = reduced.num_vars();
@@ -600,7 +602,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
         } else {
             let sub_j = sub_to_red.len();
             if sub_j >= max_free_vars {
-                return None;
+                return Err(HeurOutcome::CompactCapExceeded);
             }
             red_to_sub[j] = sub_j;
             sub_to_red.push(j);
@@ -615,7 +617,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
         }
     }
     if sub_to_red.is_empty() || !obj_offset.is_finite() {
-        return None;
+        return Err(HeurOutcome::SkippedNoDisagreement);
     }
 
     let rows = build_compact_rows(
@@ -634,7 +636,7 @@ pub(super) fn build_compact_rins_submip_budgeted(
         vars,
         rows,
     );
-    Some(CompactSubMip {
+    Ok(CompactSubMip {
         mip,
         sub_to_red,
         fixed_vals,
@@ -723,12 +725,13 @@ mod tests {
         sub_ub[0] = 1.0; // x0 free (disagrees); x1..x9 fixed at 0
         let mut fixed_cnt = 9usize;
 
-        let unfixed = relax_overfixed_rins_binaries(
+        let unfixed = relax_rins_binaries_to_free_pct(
             &req,
             &inc,
             &int_vars,
             (&mut sub_lb, &mut sub_ub),
             &mut fixed_cnt,
+            None,
         );
         assert_eq!(unfixed, 3, "must restore 4 free binaries (3 newly unfixed)");
         assert!(
@@ -858,8 +861,8 @@ mod tests {
 
         let partial = build_compact_rins_submip_budgeted(&prob, &lb, &ub, 30, 30, tight);
         let full = build_compact_rins_submip(&prob, &lb, &ub, 30, 30);
-        assert!(partial.is_some() && full.is_some());
-        if let (Some(partial), Some(full)) = (partial, full) {
+        assert!(partial.is_ok() && full.is_ok());
+        if let (Ok(partial), Ok(full)) = (partial, full) {
             assert_eq!(full.mip.num_vars(), 1);
             assert_eq!(partial.mip.num_vars(), 17);
         }

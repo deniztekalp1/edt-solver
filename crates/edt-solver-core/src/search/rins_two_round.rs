@@ -7,6 +7,7 @@
 use crate::index::NodeId;
 use crate::problem::VarType;
 use crate::search::BOUND_TOL;
+use crate::search::heur_outcome::{SubMipOutcome, budget_skip_outcome, fixing_rate_pct};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{
@@ -14,9 +15,9 @@ use crate::search::submip::{
     compact_submip_for_parent, is_large_parent, large_parent_lp_cap, large_parent_passes_screen,
     rins_caps, solve_submip_raw,
 };
-use crate::search::telemetry::run_timed_heuristic;
+use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic};
 use crate::search::types::gap_closed;
-use crate::stats::LpTelemetry;
+use crate::stats::{HeurOutcome, HeurPhase, LpTelemetry};
 use crate::toggles::Component;
 use serde::{Deserialize, Serialize};
 
@@ -235,13 +236,13 @@ fn build_rins_two_round_compact(
     cfg: RinsTwoRoundConfig,
     large_parent: bool,
     diag: &mut RinsRoundDiag,
-) -> Option<(crate::search::submip::CompactSubMip, usize, usize)> {
+) -> Result<(crate::search::submip::CompactSubMip, usize, usize), HeurOutcome> {
     let cands = collect_int_cands(req, red_inc, cfg.disagreement_tol);
     let total_ints = cands.len();
     diag.total_ints = total_ints;
     if total_ints < 4 {
         diag.skip_reason = Some("too_few_ints".to_string());
-        return None;
+        return Err(HeurOutcome::SkippedNoDisagreement);
     }
 
     let (sub_lb, sub_ub, fixed_ints) =
@@ -252,31 +253,34 @@ fn build_rins_two_round_compact(
 
     if free_ints < 2 {
         diag.skip_reason = Some("too_few_free".to_string());
-        return None;
+        return Err(HeurOutcome::SkippedNoDisagreement);
     }
     let max_free_pct = usize::from(cfg.max_free_frac_pct.min(100));
     if fixed_ints == 0 || free_ints.saturating_mul(100) > total_ints.saturating_mul(max_free_pct) {
         diag.skip_reason = Some("too_many_free".to_string());
-        return None;
+        return Err(HeurOutcome::SkippedNoDisagreement);
     }
 
     let (max_vars, max_rows) = rins_caps(total_ints, fixed_ints);
     if large_parent && !large_parent_passes_screen(total_ints, fixed_ints, max_vars) {
         diag.skip_reason = Some("large_parent_screen".to_string());
-        return None;
+        return Err(HeurOutcome::CompactCapExceeded);
     }
 
     crate::work::add(req.reduced.num_nnz().max(1) as u64);
-    let Some(compact) = compact_submip_for_parent(
+    let compact = match compact_submip_for_parent(
         req.reduced,
         &sub_lb,
         &sub_ub,
         max_vars,
         max_rows,
         large_parent,
-    ) else {
-        diag.skip_reason = Some("compact_failed".to_string());
-        return None;
+    ) {
+        Ok(c) => c,
+        Err(outcome) => {
+            diag.skip_reason = Some("compact_failed".to_string());
+            return Err(outcome);
+        }
     };
 
     diag.compact_vars = compact.mip.num_vars();
@@ -284,9 +288,9 @@ fn build_rins_two_round_compact(
     diag.compact_nnz = compact.mip.num_nnz();
     if diag.compact_nnz > MAX_COMPACT_NNZ {
         diag.skip_reason = Some("compact_nnz_cap".to_string());
-        return None;
+        return Err(HeurOutcome::CompactCapExceeded);
     }
-    Some((compact, max_vars, max_rows))
+    Ok((compact, max_vars, max_rows))
 }
 
 pub(super) fn try_rins_two_round_step(
@@ -296,36 +300,36 @@ pub(super) fn try_rins_two_round_step(
     diag: &mut RinsRoundDiag,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
-) -> Option<(f64, Vec<f64>)> {
+) -> SubMipOutcome {
     if req.budget.is_time_exceeded()
         || req.budget.remaining_secs() <= 0.02
         || req.budget.lp_iters_exceeded(*lp_iters)
     {
         diag.skip_reason = Some("budget".to_string());
-        return None;
+        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
     }
     let n = req.reduced.num_vars();
     let reduced_nnz = req.reduced.num_nnz();
     if !can_scan_neighborhood(n, reduced_nnz) {
         diag.skip_reason = Some("scan_too_large".to_string());
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
     }
     crate::work::add(n.saturating_add(reduced_nnz).max(1) as u64);
 
     let Some(red_inc) = req.map.project_to_reduced(inc_orig_sol) else {
         diag.skip_reason = Some("project_failed".to_string());
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::NoSolution, None);
     };
     if red_inc.len() != n {
         diag.skip_reason = Some("project_len_mismatch".to_string());
-        return None;
+        return SubMipOutcome::skipped(HeurOutcome::NoSolution, None);
     }
 
     let large_parent = is_large_parent(n, reduced_nnz);
     let lp_cap_override = if large_parent {
         let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
             diag.skip_reason = Some("large_parent_lp_cap".to_string());
-            return None;
+            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
         };
         Some(cap)
     } else {
@@ -333,7 +337,16 @@ pub(super) fn try_rins_two_round_step(
     };
 
     let (compact, max_vars, max_rows) =
-        build_rins_two_round_compact(req, &red_inc, cfg, large_parent, diag)?;
+        match build_rins_two_round_compact(req, &red_inc, cfg, large_parent, diag) {
+            Ok(built) => built,
+            Err(outcome) => {
+                return SubMipOutcome::skipped(
+                    outcome,
+                    fixing_rate_pct(diag.fixed_ints, diag.total_ints),
+                );
+            }
+        };
+    let fix_pct = fixing_rate_pct(diag.fixed_ints, diag.total_ints);
 
     let large_sub = diag.compact_vars > 4_000;
     let mut sub_req = *req;
@@ -353,10 +366,19 @@ pub(super) fn try_rins_two_round_step(
         skip_presolve: large_sub,
     };
 
-    let sub_sol = solve_submip_raw(&sub_req, &compact.mip, caps, lp_iters, lp_tel)?;
-    let expanded = compact.expand(&sub_sol);
-    let orig_sol = req.map.try_unmap_solution(&expanded).ok()?;
-    verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
+    let raw = solve_submip_raw(&sub_req, &compact.mip, caps, lp_iters, lp_tel);
+    let sol = raw.solution.and_then(|sub_sol| {
+        let expanded = compact.expand(&sub_sol);
+        let orig_sol = req.map.try_unmap_solution(&expanded).ok()?;
+        verify_original_solution(req.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
+    });
+    SubMipOutcome::from_compact(
+        sol,
+        raw.outcome,
+        fix_pct,
+        diag.compact_vars,
+        diag.compact_nnz,
+    )
 }
 
 fn should_continue_round2(cfg: RinsTwoRoundConfig, improved: bool, diag: &RinsRoundDiag) -> bool {
@@ -376,6 +398,78 @@ fn should_continue_round2(cfg: RinsTwoRoundConfig, improved: bool, diag: &RinsRo
     }
 }
 
+fn exec_rins_two_round_iter(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+    lp_primal: &[f64],
+    meta: (u8, &str, f64, f64),
+    cfg: RinsTwoRoundConfig,
+) -> (bool, RinsRoundDiag) {
+    let (round, lp_source, parent_dual, scale) = meta;
+    let inc_sol = st.inc.clone_orig_sol().unwrap_or_default();
+    let rem_total = env.budget.remaining_secs();
+    let work_before = crate::work::current();
+    let mut diag = RinsRoundDiag::new(
+        round,
+        lp_source,
+        work_before,
+        parent_dual,
+        st.inc.orig_obj(),
+    );
+    let round_seed = env
+        .config
+        .seed
+        .wrapping_add(1_709)
+        .wrapping_add(u64::from(round).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let slice_s = (rem_total * 0.12).min(0.40 * scale);
+    let round_budget = env.budget.sub_budget_with_work(slice_s, cfg.round_work_cap);
+    let src = if round == 0 {
+        "root:rins_two_round:r1"
+    } else {
+        "root:rins_two_round:r2"
+    };
+    let mut sub_lp = LpTelemetry::default();
+    let hctx = HeurRecordCtx::root(
+        HeurPhase::RootPostCut,
+        st.inc.orig_obj(),
+        parent_dual.is_finite().then_some(parent_dual),
+    );
+    let improved = {
+        let _work_guard = crate::work::WorkStopGuard::new(cfg.round_work_cap);
+        run_recorded_submip_heuristic(
+            Component::RinsTwoRound,
+            true,
+            hctx,
+            &mut st.metrics,
+            |iters| {
+                let req = SubMipReq {
+                    orig_problem: env.orig_problem,
+                    reduced: &st.reduced,
+                    map: &st.map,
+                    cur_lb: &iter.lp.col_lb,
+                    cur_ub: &iter.lp.col_ub,
+                    lp_primal,
+                    lp_reduced_costs: None,
+                    max_nodes: cfg.max_nodes,
+                    budget: round_budget,
+                    seed: round_seed,
+                    toggles: &env.config.toggles,
+                };
+                try_rins_two_round_step(&req, &inc_sol, cfg, &mut diag, iters, &mut sub_lp)
+            },
+            |sol| {
+                st.inc
+                    .try_accept_obj(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
+            },
+        )
+    };
+    st.metrics.telemetry.lp.merge(&sub_lp);
+    diag.work_used = crate::work::current().saturating_sub(work_before);
+    diag.accepted_obj = improved.then(|| st.inc.orig_obj()).flatten();
+    (improved, diag)
+}
+
 pub(super) fn run_root_rins_two_round(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -389,10 +483,10 @@ pub(super) fn run_root_rins_two_round(
     {
         return;
     }
-    if st.inc.orig_sol.is_none()
+    if !st.inc.has_verified_solution()
         || st
             .inc
-            .min_obj
+            .min_obj()
             .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
     {
         return;
@@ -413,64 +507,25 @@ pub(super) fn run_root_rins_two_round(
     let parent_dual = iter.lp.to_orig_obj(st.root_min_dual);
 
     for round in 0..2u8 {
-        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj, st.inc.orig_sol.clone()) else {
+        let Some(best_min) = st.inc.min_obj() else {
             break;
         };
-        let rem_total = env.budget.remaining_secs();
-        if gap_closed(best_min, st.root_min_dual)
+        if !st.inc.has_verified_solution()
+            || gap_closed(best_min, st.root_min_dual)
             || env.budget.is_time_exceeded()
-            || rem_total <= 0.05
+            || env.budget.remaining_secs() <= 0.05
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         {
             break;
         }
-        let work_before = crate::work::current();
-        let mut diag =
-            RinsRoundDiag::new(round, lp_source, work_before, parent_dual, st.inc.orig_obj);
-        let round_seed = env
-            .config
-            .seed
-            .wrapping_add(1_709)
-            .wrapping_add(u64::from(round).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let slice_s = (rem_total * 0.12).min(0.40 * scale);
-        let round_budget = env.budget.sub_budget_with_work(slice_s, cfg.round_work_cap);
-        let src = if round == 0 {
-            "root:rins_two_round:r1"
-        } else {
-            "root:rins_two_round:r2"
-        };
-        let mut sub_lp = LpTelemetry::default();
-        let improved = {
-            let _work_guard = crate::work::WorkStopGuard::new(cfg.round_work_cap);
-            run_timed_heuristic(
-                Component::RinsTwoRound,
-                true,
-                &mut st.metrics,
-                |iters| {
-                    let req = SubMipReq {
-                        orig_problem: env.orig_problem,
-                        reduced: &st.reduced,
-                        map: &st.map,
-                        cur_lb: &iter.lp.col_lb,
-                        cur_ub: &iter.lp.col_ub,
-                        lp_primal,
-                        lp_reduced_costs: None,
-                        max_nodes: cfg.max_nodes,
-                        budget: round_budget,
-                        seed: round_seed,
-                        toggles: &env.config.toggles,
-                    };
-                    try_rins_two_round_step(&req, &inc_sol, cfg, &mut diag, iters, &mut sub_lp)
-                },
-                |sol| {
-                    st.inc
-                        .try_accept(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
-                },
-            )
-        };
-        st.metrics.telemetry.lp.merge(&sub_lp);
-        diag.work_used = crate::work::current().saturating_sub(work_before);
-        diag.accepted_obj = improved.then_some(st.inc.orig_obj).flatten();
+        let (improved, diag) = exec_rins_two_round_iter(
+            env,
+            st,
+            iter,
+            lp_primal,
+            (round, lp_source, parent_dual, scale),
+            cfg,
+        );
         let keep_going = round == 0 && should_continue_round2(cfg, improved, &diag);
         st.metrics.telemetry.rins_two_round.push(diag);
         if !keep_going {
