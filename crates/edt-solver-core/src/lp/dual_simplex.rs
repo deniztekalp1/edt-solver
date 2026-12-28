@@ -15,10 +15,10 @@ use std::sync::atomic::Ordering;
 
 use crate::budget::{Budget, Timer};
 use crate::lp::dual_feas::{Progress, ProgressGuard, carried_nonbasic_status};
-use crate::lp::leaving_row::InfeasRowTracker;
+use crate::lp::leaving_row::{InfeasRowTracker, LeavingRowChoice};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
-use crate::lp::ratio_test::{RatioCandidate, status_move_dir};
+use crate::lp::ratio_test::{MoveDir, RatioCandidate, RatioTestChoice};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
     VarStatusKind, clamp_row_dual, compute_safe_dual_bound,
@@ -57,8 +57,7 @@ pub struct DualSimplexSolver {
     pub(super) basic_lb: Vec<f64>,
     pub(super) basic_ub: Vec<f64>,
     pub(super) var_status: Vec<VarStatus>,
-    /// Compact 1-byte signed movement code (`0` basic/fixed, `1` `AtLower`, `-1` `AtUpper`, `2` `Zero`).
-    pub(super) move_dir: Vec<i8>,
+    pub(super) move_dir: Vec<MoveDir>,
     pub(super) x_basic: Vec<f64>,
     pub(super) dual_y: Vec<f64>,
     pub(super) reduced_costs: Vec<f64>,
@@ -86,7 +85,6 @@ pub struct DualSimplexSolver {
     pub(super) cand_heap: Vec<RatioCandidate>,
     pub(super) flips_buf: Vec<usize>,
 
-    // Dirty-tracked 64-row block-max list of primal-infeasible basic rows for dual pricing.
     pub(super) infeas: InfeasRowTracker,
 
     // Per-solve anti-cycling / telemetry state.
@@ -286,7 +284,11 @@ impl DualSimplexSolver {
         let basic_lb: Vec<f64> = b.basic_vars.iter().map(|&v| lb[v]).collect();
         let basic_ub: Vec<f64> = b.basic_vars.iter().map(|&v| ub[v]).collect();
 
-        let move_dir: Vec<i8> = b.var_status.iter().map(|&st| status_move_dir(st)).collect();
+        let move_dir: Vec<MoveDir> = b
+            .var_status
+            .iter()
+            .map(|&st| MoveDir::from_status(st))
+            .collect();
 
         Self {
             model,
@@ -776,7 +778,12 @@ impl DualSimplexSolver {
 
             // 1. Dual pricing: pick leaving basic row `p` with largest scaled violation^2 / dse[p].
             let leaving = self.select_leaving_row(guard.bland());
-            let Some((p, leaving_sign, violation)) = leaving else {
+            let Some(LeavingRowChoice {
+                row_p: p,
+                leaving_sign,
+                violation,
+            }) = leaving
+            else {
                 // Candidate primal optimality: verify with fresh factorization and unperturbed costs.
                 if !perturbed && let Some(orig_c) = saved_cost.take() {
                     self.cost = orig_c;
@@ -869,7 +876,12 @@ impl DualSimplexSolver {
             if let Some(t) = t_price {
                 self.solve_telemetry.pricing_time_s += t.elapsed_s() * 64.0;
             }
-            let Some((q, alpha_pq, has_flips)) = ratio_res else {
+            let Some(RatioTestChoice {
+                entering_var: q,
+                alpha_pq,
+                has_flips,
+            }) = ratio_res
+            else {
                 // Candidate primal infeasibility: verify with fresh factorization before concluding.
                 if self.factor.num_etas() > 0 {
                     self.refactorize_and_recompute(false, RefactorCause::Certificate);
@@ -906,7 +918,6 @@ impl DualSimplexSolver {
                 return PhaseResult::Infeasible;
             };
 
-            // 5. FTRAN: compute alpha_q = B^{-1} a_q (and jointly tau = B^{-1} rho when both dense).
             let t_ftran = sample.then(Timer::start);
             let joint_tau_nnz = self.ftran_var_col_maybe_joint_tau(q);
             if let Some(t) = t_ftran {
@@ -947,7 +958,6 @@ impl DualSimplexSolver {
                 return PhaseResult::NumericalError;
             }
 
-            // 6. Compute tau = B^{-1} rho for exact DSE weight update (if not already computed jointly).
             let mut rho_norm_sq = 0.0_f64;
             for &v in &self.rho.values {
                 rho_norm_sq += v * v;
@@ -994,7 +1004,6 @@ impl DualSimplexSolver {
             let xq_old = self.nonbasic_val(q);
             let inv_piv = 1.0 / pivot_ftran;
 
-            // Fuse x_basic, DSE weight, and infeas tracker updates over alpha_q.
             if need_tau {
                 self.apply_primal_dse_update(
                     p,
@@ -1124,12 +1133,12 @@ impl DualSimplexSolver {
     #[inline]
     pub(super) fn set_var_status(&mut self, v: usize, st: VarStatus) {
         self.var_status[v] = st;
-        self.move_dir[v] = status_move_dir(st);
+        self.move_dir[v] = MoveDir::from_status(st);
     }
 
     pub(super) fn sync_move_dir(&mut self) {
         for (dst, &st) in self.move_dir.iter_mut().zip(self.var_status.iter()) {
-            *dst = status_move_dir(st);
+            *dst = MoveDir::from_status(st);
         }
     }
 
@@ -1154,12 +1163,12 @@ impl DualSimplexSolver {
             let delta = match self.var_status[j] {
                 VarStatus::AT_LOWER => {
                     self.var_status[j] = VarStatus::AT_UPPER;
-                    self.move_dir[j] = status_move_dir(VarStatus::AT_UPPER);
+                    self.move_dir[j] = MoveDir::Decrease;
                     self.ub[j] - self.lb[j]
                 }
                 VarStatus::AT_UPPER => {
                     self.var_status[j] = VarStatus::AT_LOWER;
-                    self.move_dir[j] = status_move_dir(VarStatus::AT_LOWER);
+                    self.move_dir[j] = MoveDir::Increase;
                     self.lb[j] - self.ub[j]
                 }
                 _ => continue,
@@ -1423,7 +1432,7 @@ impl DualSimplexSolver {
         let dual_tol = self.dual_tol();
         for v in 0..self.model.num_total() {
             if self.var_status[v].is_basic() {
-                self.move_dir[v] = 0;
+                self.move_dir[v] = MoveDir::Blocked;
                 continue;
             }
             let st = carried_nonbasic_status(
@@ -1821,10 +1830,10 @@ impl DualSimplexSolver {
                 let logical = n + r;
                 self.basic_vars[r] = j;
                 self.var_status[j] = VarStatus::basic(r);
-                self.move_dir[j] = 0;
+                self.move_dir[j] = MoveDir::Blocked;
                 let log_st = default_nonbasic_status(self.lb[logical], self.ub[logical], 0.0);
                 self.var_status[logical] = log_st;
-                self.move_dir[logical] = status_move_dir(log_st);
+                self.move_dir[logical] = MoveDir::from_status(log_st);
             }
         }
     }

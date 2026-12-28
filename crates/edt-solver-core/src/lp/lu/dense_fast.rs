@@ -1,9 +1,44 @@
-//! Active-step dense triangular solves and joint 2-vector FTRAN (`alpha_q` + `tau`) for [`BasisFactor`].
-
 use super::{BasisFactor, DROP_TOL, SparseVec};
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct CachedFtRowEta {
+    ut_k: Option<usize>,
+    ut_update_count: usize,
+    pub(super) entries: Vec<(usize, f64)>,
+}
+
+impl CachedFtRowEta {
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.ut_k = None;
+    }
+
+    #[inline]
+    pub(super) fn begin_btran_ut(&mut self, k0: usize, update_count: usize) {
+        self.entries.clear();
+        self.ut_k = Some(k0);
+        self.ut_update_count = update_count;
+    }
+
+    #[inline]
+    pub(super) fn record_entry(&mut self, cur: usize, k0: usize, d_k0: f64, zk: f64) {
+        if cur != k0 {
+            let r_val = -d_k0 * zk;
+            if r_val.abs() > DROP_TOL {
+                self.entries.push((cur, r_val));
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn consume_if_matching(&mut self, k: usize, update_count: usize) -> bool {
+        let matched = self.ut_k == Some(k) && self.ut_update_count == update_count;
+        self.ut_k = None;
+        matched
+    }
+}
+
 impl BasisFactor {
-    /// Rebuilds cached active step lists after `factorize_inner`.
     pub(super) fn rebuild_active_lists(&mut self) {
         let m = self.dim;
         self.l_active_cols.clear();
@@ -34,7 +69,6 @@ impl BasisFactor {
         }
     }
 
-    /// Returns `true` if both `ftran_col` and `ftran_tau` should run as a single joint dense pass.
     #[inline]
     #[must_use]
     pub(crate) fn prefer_joint_dense_ftran(&self, col_len: usize, rho_len: usize) -> bool {
@@ -42,7 +76,6 @@ impl BasisFactor {
             && !self.should_use_sparse_ftran(rho_len, false)
     }
 
-    /// Forward `L y = work` over non-empty `L` columns starting at `k >= min_k`.
     #[inline]
     pub(super) fn solve_l_dense_active(&mut self, min_k: usize, mut active_sig: u128) -> u128 {
         let start_idx = self.l_active_cols.partition_point(|&k| k < min_k);
@@ -61,7 +94,6 @@ impl BasisFactor {
         active_sig
     }
 
-    /// Saves `self.last_spike` from `self.work[0..m]` using 8-element block skipping.
     #[inline]
     pub(super) fn extract_last_spike_from_work(&mut self) {
         let m = self.dim;
@@ -93,7 +125,6 @@ impl BasisFactor {
         }
     }
 
-    /// Backward `U z = work` skipping empty unmoved sink columns (and unit-diagonal sinks).
     #[inline]
     pub(super) fn solve_u_dense_backward_active(&mut self) {
         for idx in (0..self.adaptive.u_moved_order.len()).rev() {
@@ -129,7 +160,6 @@ impl BasisFactor {
         }
     }
 
-    /// Forward `U^T z = work` skipping empty unmoved sink rows when `U` has no FT updates.
     #[inline]
     pub(super) fn solve_ut_dense_forward_active(&mut self) {
         if self.update_count > 0 {
@@ -180,9 +210,7 @@ impl BasisFactor {
         }
     }
 
-    /// Joint 2-vector dense FTRAN solving `B alpha = col_entries` (saving spike) and
-    /// `B tau = rho` in a single pass over `L`, FT row-etas, and `U`.
-    pub(crate) fn ftran_col_and_tau_dense(
+    pub(crate) fn ftran_col_and_tau_dense_save_spike(
         &mut self,
         col_entries: &[(usize, f64)],
         rho_indices: &[usize],
@@ -374,7 +402,6 @@ impl BasisFactor {
         }
     }
 
-    /// Completes a dense FTRAN assuming `self.work` already holds the scattered RHS (`min_k`).
     pub(in crate::lp) fn finish_ftran_dense_from_work(
         &mut self,
         min_k: usize,

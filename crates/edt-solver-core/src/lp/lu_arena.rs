@@ -1,12 +1,5 @@
-//! Contiguous `SoA` flat-arena storage for dynamic sparse adjacency lists (`U` columns and rows).
-//!
-//! Splits indices (`Vec<u32>`, 4 bytes/entry) from values (`Vec<f64>`, 8 bytes/entry) so
-//! symbolic Gilbert-Peierls DFS touches only 4-byte index arrays (4x less cache traffic than
-//! `AoS` `(usize, f64)` pairs) while keeping snapshot rollbacks compact and cache-resident.
-
 use std::mem::size_of_val;
 
-/// Flat contiguous `SoA` arena storing `dim` dynamic sparse `(u32 index, f64 value)` lists.
 #[derive(Debug)]
 pub(crate) struct SparseLists {
     offsets: Vec<usize>,
@@ -96,7 +89,6 @@ impl SparseLists {
         self.values.resize(total, 0.0);
     }
 
-    /// Returns the contiguous `u32` index slice for list `k`.
     #[inline]
     #[must_use]
     pub(crate) fn indices_slice(&self, k: usize) -> &[u32] {
@@ -104,7 +96,6 @@ impl SparseLists {
         &self.indices[start..start + self.lens[k]]
     }
 
-    /// Returns contiguous `(indices, values)` slices of equal length for list `k`.
     #[inline]
     #[must_use]
     pub(crate) fn slices(&self, k: usize) -> (&[u32], &[f64]) {
@@ -113,7 +104,6 @@ impl SparseLists {
         (&self.indices[start..end], &self.values[start..end])
     }
 
-    /// Returns the length of list `k`.
     #[inline]
     #[must_use]
     pub(crate) fn list_len(&self, k: usize) -> usize {
@@ -151,7 +141,6 @@ impl SparseLists {
         }
     }
 
-    /// Appends `(idx, val)` to list `k`, relocating list `k` to the tail of the arena if full.
     #[inline]
     pub(crate) fn push(&mut self, k: usize, item: (usize, f64)) {
         let len = self.lens[k];

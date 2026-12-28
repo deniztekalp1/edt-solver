@@ -1,23 +1,53 @@
-//! Fast Harris two-pass dual ratio test with `O(k)` non-flipping fast path and
-//! lazy min-heap Harris-group bound-flipping ratio test (BFRT).
-
 use crate::lp::dual_simplex::PIVOT_TOL;
 use crate::lp::{DualSimplexSolver, VarStatus};
 
-/// Compact signed movement direction for hot pricing and ratio-test loops:
-/// `0` = basic or fixed, `1` = `AtLower`, `-1` = `AtUpper`, `2` = `Zero` (free).
-#[inline]
-#[must_use]
-pub(super) const fn status_move_dir(st: VarStatus) -> i8 {
-    match st {
-        VarStatus::AT_LOWER => 1,
-        VarStatus::AT_UPPER => -1,
-        VarStatus::ZERO => 2,
-        _ => 0,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i8)]
+pub(super) enum MoveDir {
+    Blocked = 0,
+    Increase = 1,
+    Decrease = -1,
+    Free = 2,
+}
+
+impl MoveDir {
+    #[inline]
+    #[must_use]
+    pub(super) const fn from_status(st: VarStatus) -> Self {
+        match st {
+            VarStatus::AT_LOWER => Self::Increase,
+            VarStatus::AT_UPPER => Self::Decrease,
+            VarStatus::ZERO => Self::Free,
+            _ => Self::Blocked,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_active(self) -> bool {
+        !matches!(self, Self::Blocked)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_free(self) -> bool {
+        matches!(self, Self::Free)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn code(self) -> i8 {
+        self as i8
     }
 }
 
-/// Compact 24-byte dual ratio-test candidate (indices, `|alpha_eff|`, and exact ratio).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RatioTestChoice {
+    pub(super) entering_var: usize,
+    pub(super) alpha_pq: f64,
+    pub(super) has_flips: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RatioCandidate {
     pub(super) var: usize,
@@ -98,8 +128,6 @@ fn heap_pop(heap: &mut Vec<RatioCandidate>) -> Option<RatioCandidate> {
 }
 
 impl DualSimplexSolver {
-    /// Pass 1 (branch-free candidate filter, 0 divisions) and Pass 2 (1 division per candidate,
-    /// skipping the relaxed Harris division whenever `ratio >= theta0`).
     fn collect_ratio_candidates(&mut self, leaving_sign: f64, d_tol: f64) -> (usize, f64, bool) {
         let cnt = self.row_alpha_idx.len();
         if self.candidates.len() < cnt {
@@ -116,15 +144,15 @@ impl DualSimplexSolver {
             let mv = move_dir[j];
             let a = row_vals[j];
             let dj = rc[j];
-            let is_free = mv == 2;
-            let mv_f = f64::from(mv);
+            let is_free = mv.is_free();
+            let mv_f = f64::from(mv.code());
             let aa = if is_free {
                 a.abs()
             } else {
                 (leaving_sign * mv_f) * a
             };
             let dj_eff = if is_free { 0.0 } else { mv_f * dj };
-            let keep = u8::from(mv != 0) & u8::from(aa > PIVOT_TOL);
+            let keep = u8::from(mv.is_active()) & u8::from(aa > PIVOT_TOL);
             cands[nc] = RatioCandidate {
                 var: j,
                 abs_alpha: aa,
@@ -151,16 +179,13 @@ impl DualSimplexSolver {
         (nc, theta0, has_free)
     }
 
-    /// Harris two-pass dual ratio test with `O(k)` non-flipping fast path and Harris-group BFRT.
-    ///
-    /// Returns `Some((entering_var, alpha_pq, has_flips))` with any flips stored in `self.flips_buf`.
     pub(super) fn dual_ratio_test(
         &mut self,
         leaving_sign: f64,
         violation: f64,
         perturbed: bool,
         bland: bool,
-    ) -> Option<(usize, f64, bool)> {
+    ) -> Option<RatioTestChoice> {
         let d_tol = if perturbed {
             self.dual_tol() * 0.005
         } else {
@@ -173,11 +198,10 @@ impl DualSimplexSolver {
             return None;
         }
 
-        // Any eligible free variable enters immediately (largest |alpha|, smallest index on tie).
         if has_free {
             let mut best_free: Option<(usize, f64)> = None;
             for cand in &self.candidates[..nc] {
-                if self.move_dir[cand.var] == 2 {
+                if self.move_dir[cand.var].is_free() {
                     let j = cand.var;
                     let aa = cand.abs_alpha;
                     if best_free
@@ -188,11 +212,14 @@ impl DualSimplexSolver {
                 }
             }
             if let Some((q, _)) = best_free {
-                return Some((q, self.row_alpha_vals[q], false));
+                return Some(RatioTestChoice {
+                    entering_var: q,
+                    alpha_pq: self.row_alpha_vals[q],
+                    has_flips: false,
+                });
             }
         }
 
-        // Bland's rule: exact minimum ratio, ties to smallest index, no bound flips.
         if bland {
             let mut best = self.candidates[0];
             for &cand in &self.candidates[1..nc] {
@@ -205,10 +232,13 @@ impl DualSimplexSolver {
                     best = cand;
                 }
             }
-            return Some((best.var, self.row_alpha_vals[best.var], false));
+            return Some(RatioTestChoice {
+                entering_var: best.var,
+                alpha_pq: self.row_alpha_vals[best.var],
+                has_flips: false,
+            });
         }
 
-        // O(nc) zero-movement Group-0 scan: find best Harris pivot and total Group-0 slope.
         let p_tol = self.config.primal_tol;
         let theta_lim = theta0 + 1e-15;
         let mut best0: Option<RatioCandidate> = None;
@@ -225,9 +255,12 @@ impl DualSimplexSolver {
         }
         let best0 = best0?;
 
-        // Non-flipping fast path (most iterations): no partition, no heap, no flips.
         if !(violation - group0_slope > p_tol && group0_slope.is_finite() && group0_count < nc) {
-            return Some((best0.var, self.row_alpha_vals[best0.var], false));
+            return Some(RatioTestChoice {
+                entering_var: best0.var,
+                alpha_pq: self.row_alpha_vals[best0.var],
+                has_flips: false,
+            });
         }
 
         Some(self.run_bfrt_groups(nc, theta_lim, d_tol, violation - group0_slope, best0))
@@ -240,10 +273,9 @@ impl DualSimplexSolver {
         d_tol: f64,
         mut rem_viol: f64,
         fallback_best: RatioCandidate,
-    ) -> (usize, f64, bool) {
+    ) -> RatioTestChoice {
         let p_tol = self.config.primal_tol;
 
-        // Partition Group 0 (ratio <= theta_lim) into `candidates[..flip_end]`.
         let mut flip_end = 0usize;
         for i in 0..nc {
             if self.candidates[i].ratio <= theta_lim {
@@ -252,15 +284,14 @@ impl DualSimplexSolver {
             }
         }
 
-        // Build a min-heap over the remaining candidates `[flip_end..nc]`.
         self.cand_heap.clear();
         for &cand in &self.candidates[flip_end..nc] {
             if cand.ratio.is_nan() {
-                return (
-                    fallback_best.var,
-                    self.row_alpha_vals[fallback_best.var],
-                    false,
-                );
+                return RatioTestChoice {
+                    entering_var: fallback_best.var,
+                    alpha_pq: self.row_alpha_vals[fallback_best.var],
+                    has_flips: false,
+                };
             }
             self.cand_heap.push(cand);
         }
@@ -312,7 +343,11 @@ impl DualSimplexSolver {
             self.flips_buf.push(cand.var);
         }
         let q = best_cand.var;
-        (q, self.row_alpha_vals[q], !self.flips_buf.is_empty())
+        RatioTestChoice {
+            entering_var: q,
+            alpha_pq: self.row_alpha_vals[q],
+            has_flips: !self.flips_buf.is_empty(),
+        }
     }
 }
 
@@ -354,21 +389,20 @@ mod tests {
             solver.ub[j] = 10.0;
         }
         solver.row_alpha_idx = vec![0, 1, 2, 3];
-        // leaving_sign = -1 => eligible AT_LOWER need alpha < 0.
         solver.row_alpha_vals[0] = -0.1;
         solver.row_alpha_vals[1] = -2.0;
         solver.row_alpha_vals[2] = -0.5;
-        solver.row_alpha_vals[3] = 1.0; // wrong sign, ignored
-        solver.reduced_costs[0] = 0.1; // ratio = 1.0
-        solver.reduced_costs[1] = 2.0 + 1e-8; // ratio = 1.0 + 5e-9 <= theta0 (1.0 + 1e-6/0.1)
-        solver.reduced_costs[2] = 5.0; // ratio = 10.0
+        solver.row_alpha_vals[3] = 1.0;
+        solver.reduced_costs[0] = 0.1;
+        solver.reduced_costs[1] = 2.0 + 1e-8;
+        solver.reduced_costs[2] = 5.0;
 
         let res = solver.dual_ratio_test(-1.0, 0.5, false, false);
         assert!(res.is_some());
-        if let Some((q, alpha, has_flips)) = res {
-            assert_eq!(q, 1);
-            assert!((alpha - (-2.0)).abs() < 1e-15);
-            assert!(!has_flips);
+        if let Some(choice) = res {
+            assert_eq!(choice.entering_var, 1);
+            assert!((choice.alpha_pq - (-2.0)).abs() < 1e-15);
+            assert!(!choice.has_flips);
         }
         assert_eq!(solver.flips_buf, [] as [usize; 0]);
     }
@@ -387,19 +421,17 @@ mod tests {
         solver.row_alpha_vals[1] = -1.0;
         solver.row_alpha_vals[2] = -2.0;
         solver.row_alpha_vals[3] = -1.0;
-        // Ratios: j=0 -> 1.0 (G0, slope 1), j=1 -> 2.0 (G1, slope 1), j=2 -> 3.0 (G2, slope 2), j=3 -> 4.0
         solver.reduced_costs[0] = 1.0;
         solver.reduced_costs[1] = 2.0;
         solver.reduced_costs[2] = 6.0;
         solver.reduced_costs[3] = 4.0;
 
-        // Violation = 3.5: G0 flips (rem 2.5), G1 flips (rem 1.5), G2 has slope 2.0 >= 1.5 => stop at j=2!
         let res = solver.dual_ratio_test(-1.0, 3.5, false, false);
         assert!(res.is_some());
-        if let Some((q, alpha, has_flips)) = res {
-            assert_eq!(q, 2);
-            assert!((alpha - (-2.0)).abs() < 1e-15);
-            assert!(has_flips);
+        if let Some(choice) = res {
+            assert_eq!(choice.entering_var, 2);
+            assert!((choice.alpha_pq - (-2.0)).abs() < 1e-15);
+            assert!(choice.has_flips);
         }
         let mut flips = solver.flips_buf.clone();
         flips.sort_unstable();
@@ -422,9 +454,9 @@ mod tests {
 
         let res = solver.dual_ratio_test(-1.0, 100.0, false, false);
         assert!(res.is_some());
-        if let Some((q, _, has_flips)) = res {
-            assert_eq!(q, 1);
-            assert!(has_flips);
+        if let Some(choice) = res {
+            assert_eq!(choice.entering_var, 1);
+            assert!(choice.has_flips);
         }
         assert_eq!(solver.flips_buf, vec![0]);
     }
@@ -445,18 +477,17 @@ mod tests {
 
         let res = solver.dual_ratio_test(-1.0, 50.0, false, false);
         assert!(res.is_some());
-        if let Some((q, _, has_flips)) = res {
-            assert_eq!(q, 2);
-            assert!(!has_flips);
+        if let Some(choice) = res {
+            assert_eq!(choice.entering_var, 2);
+            assert!(!choice.has_flips);
         }
 
         solver.set_var_status(2, VarStatus::FIXED);
-        // Bland: j=0 and j=1 both have ratio 1.0 => picks smaller index 0 with no flips.
         let res_bland = solver.dual_ratio_test(-1.0, 50.0, false, true);
         assert!(res_bland.is_some());
-        if let Some((q_bland, _, flips_bland)) = res_bland {
-            assert_eq!(q_bland, 0);
-            assert!(!flips_bland);
+        if let Some(choice_bland) = res_bland {
+            assert_eq!(choice_bland.entering_var, 0);
+            assert!(!choice_bland.has_flips);
         }
     }
 }

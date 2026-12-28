@@ -56,7 +56,6 @@ pub struct BasisFactor {
     /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
     pub(super) u_rows: SparseLists,
 
-    /// Cached ascending indices of non-empty `L`/`U` steps for skipping singletons in dense solves.
     pub(super) l_active_cols: Vec<usize>,
     pub(super) l_active_rows: Vec<usize>,
     pub(super) u_active_cols: Vec<usize>,
@@ -89,9 +88,7 @@ pub struct BasisFactor {
     order: Vec<usize>,
     sinks_buf: Vec<usize>,
     seeds_buf: Vec<(usize, f64)>,
-    pub(super) ft_r_buf: Vec<(usize, f64)>,
-    pub(super) last_ut_k: Option<usize>,
-    pub(super) last_ut_update_count: usize,
+    ft_row_eta: dense_fast::CachedFtRowEta,
     fac_ws: workspace::FactorWorkspace,
     pub(super) adaptive: AdaptiveState,
 }
@@ -176,9 +173,7 @@ impl BasisFactor {
             order: Vec::new(),
             sinks_buf: Vec::new(),
             seeds_buf: Vec::new(),
-            ft_r_buf: Vec::new(),
-            last_ut_k: None,
-            last_ut_update_count: 0,
+            ft_row_eta: dense_fast::CachedFtRowEta::default(),
             fac_ws: workspace::FactorWorkspace::default(),
             adaptive: AdaptiveState::new(dim),
         }
@@ -253,7 +248,7 @@ impl BasisFactor {
         self.ft_eta_vals.clear();
         self.ft_eta_sigs.clear();
         self.last_spike.clear();
-        self.last_ut_k = None;
+        self.ft_row_eta.invalidate();
         self.adaptive.reset_for_dim(dim);
 
         if self.work.len() != dim {
@@ -562,12 +557,8 @@ impl BasisFactor {
         }
         let k = self.col_inv[pivot_pos];
 
-        // 1. Reuse row-eta `r = -u_diag[k] * z_{after k}` already computed by `btran_unit(pivot_pos)`,
-        //    or solve `U^T r = u_rows[k]` directly when no matching BTRAN preceded this update.
-        let cached = self.last_ut_k == Some(k) && self.last_ut_update_count == self.update_count;
-        self.last_ut_k = None;
-        if !cached {
-            self.ft_r_buf.clear();
+        if !self.ft_row_eta.consume_if_matching(k, self.update_count) {
+            self.ft_row_eta.entries.clear();
             if !self.u_rows.is_list_empty(k) {
                 self.seeds_buf.clear();
                 let (rc, rv) = self.u_rows.slices(k);
@@ -583,7 +574,7 @@ impl BasisFactor {
                         self.work[j] += v;
                     } else {
                         self.work[j] = v;
-                        dfs_reach_pairs(
+                        dfs_reach_lists(
                             j,
                             &self.u_rows,
                             &mut self.mark,
@@ -613,7 +604,7 @@ impl BasisFactor {
                     let val = self.work[j];
                     self.work[j] = 0.0;
                     if val.abs() > DROP_TOL {
-                        self.ft_r_buf.push((j, val));
+                        self.ft_row_eta.entries.push((j, val));
                     }
                 }
             }
@@ -631,7 +622,7 @@ impl BasisFactor {
         } else {
             0.0
         };
-        for &(j, rj) in &self.ft_r_buf {
+        for &(j, rj) in &self.ft_row_eta.entries {
             if self.mark[j] == stamp_v {
                 new_diag -= rj * self.work[j];
             }
@@ -680,10 +671,10 @@ impl BasisFactor {
 
         // 6. Append non-empty row-eta to flat arena.
         self.update_count += 1;
-        if !self.ft_r_buf.is_empty() {
+        if !self.ft_row_eta.entries.is_empty() {
             self.ft_eta_rows.push(k);
             let mut sig = 0u128;
-            for &(j, val) in &self.ft_r_buf {
+            for &(j, val) in &self.ft_row_eta.entries {
                 sig |= 1u128 << (j & 127);
                 self.ft_eta_cols.push(j);
                 self.ft_eta_vals.push(val);
@@ -711,7 +702,6 @@ impl BasisFactor {
             self.work[k] = rhs[self.row_perm[k]];
         }
 
-        // 2. Forward solve L y = work (non-empty L columns only)
         let _ = self.solve_l_dense_active(0, 0);
 
         // 3. Apply Forrest-Tomlin row-etas R_1^{-1}, ..., R_t^{-1} in forward order.
@@ -806,7 +796,6 @@ impl BasisFactor {
             }
         }
 
-        // 4. Backward solve L^T v = z (non-empty L rows only)
         for &k in self.l_active_rows.iter().rev() {
             let wk = self.work[k];
             if wk == 0.0 {
@@ -856,20 +845,13 @@ impl BasisFactor {
 
     #[inline]
     pub(super) fn begin_btran_ut_cache(&mut self, k0: usize) -> f64 {
-        self.ft_r_buf.clear();
-        self.last_ut_k = Some(k0);
-        self.last_ut_update_count = self.update_count;
+        self.ft_row_eta.begin_btran_ut(k0, self.update_count);
         self.u_diag[k0]
     }
 
     #[inline]
     pub(super) fn record_ft_eta_entry(&mut self, cur: usize, k0: usize, d_k0: f64, zk: f64) {
-        if cur != k0 {
-            let r_val = -d_k0 * zk;
-            if r_val.abs() > DROP_TOL {
-                self.ft_r_buf.push((cur, r_val));
-            }
-        }
+        self.ft_row_eta.record_entry(cur, k0, d_k0, zk);
     }
 
     pub(super) fn next_stamp(&mut self) -> u32 {
@@ -882,8 +864,7 @@ impl BasisFactor {
     }
 }
 
-/// Iterative Gilbert-Peierls DFS on per-node `SoA` adjacency lists (used by Forrest-Tomlin update).
-fn dfs_reach_pairs(
+fn dfs_reach_lists(
     start_node: usize,
     adj: &SparseLists,
     mark: &mut [u32],
@@ -2059,7 +2040,7 @@ mod tests {
 
             let mut alpha_joint = SparseVec::default();
             let mut tau_at_alpha = Vec::new();
-            lu.ftran_col_and_tau_dense(
+            lu.ftran_col_and_tau_dense_save_spike(
                 &enter,
                 &rho.indices,
                 &rho.values,
@@ -2188,7 +2169,7 @@ mod tests {
             let mut rho2 = SparseVec::default();
             lu_cached.btran_unit(p, &mut rho1);
             lu_direct.btran_unit(p, &mut rho2);
-            lu_direct.last_ut_k = None;
+            lu_direct.ft_row_eta.invalidate();
 
             let mut a1 = SparseVec::default();
             let mut a2 = SparseVec::default();

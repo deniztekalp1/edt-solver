@@ -1,8 +1,8 @@
 //! Dual Simplex leaving-row pricing and adaptive dense/sparse pivot-row (`alpha_p`) evaluation.
 
 use crate::lp::DualSimplexSolver;
-use crate::lp::leaving_row::BasicPricingView;
-use crate::lp::ratio_test::status_move_dir;
+use crate::lp::leaving_row::{BasicPricingView, LeavingRowChoice};
+use crate::lp::ratio_test::MoveDir;
 
 impl DualSimplexSolver {
     pub(super) fn rebuild_infeas_rows(&mut self) {
@@ -33,7 +33,7 @@ impl DualSimplexSolver {
         );
     }
 
-    pub(super) fn select_leaving_row(&mut self, bland: bool) -> Option<(usize, f64, f64)> {
+    pub(super) fn select_leaving_row(&mut self, bland: bool) -> Option<LeavingRowChoice> {
         let view = BasicPricingView {
             x_basic: &self.x_basic,
             basic_lb: &self.basic_lb,
@@ -79,8 +79,8 @@ impl DualSimplexSolver {
             let end = row_starts[r + 1];
             for (&c_u32, &val) in row_cols[start..end].iter().zip(&row_vals[start..end]) {
                 let c = c_u32 as usize;
-                debug_assert_eq!(self.move_dir[c], status_move_dir(self.var_status[c]));
-                if self.move_dir[c] == 0 {
+                debug_assert_eq!(self.move_dir[c], MoveDir::from_status(self.var_status[c]));
+                if !self.move_dir[c].is_active() {
                     continue;
                 }
                 let contrib = rho_r * val;
@@ -96,9 +96,9 @@ impl DualSimplexSolver {
             let logical = n + r;
             debug_assert_eq!(
                 self.move_dir[logical],
-                status_move_dir(self.var_status[logical])
+                MoveDir::from_status(self.var_status[logical])
             );
-            if self.move_dir[logical] != 0 {
+            if self.move_dir[logical].is_active() {
                 self.row_alpha_mark[logical] = stamp;
                 self.row_alpha_vals[logical] = -rho_r;
                 self.row_alpha_idx.push(logical);
@@ -136,8 +136,8 @@ impl DualSimplexSolver {
                 let mv = &move_dir[c..c + 8];
                 for off in 0..8 {
                     let col = c + off;
-                    debug_assert_eq!(mv[off], status_move_dir(self.var_status[col]));
-                    if mv[off] != 0 && block[off] != 0.0 {
+                    debug_assert_eq!(mv[off], MoveDir::from_status(self.var_status[col]));
+                    if mv[off].is_active() && block[off] != 0.0 {
                         self.row_alpha_idx.push(col);
                     }
                 }
@@ -145,8 +145,8 @@ impl DualSimplexSolver {
             c += 8;
         }
         for col in c..n {
-            debug_assert_eq!(move_dir[col], status_move_dir(self.var_status[col]));
-            if move_dir[col] != 0 && alpha_vals[col] != 0.0 {
+            debug_assert_eq!(move_dir[col], MoveDir::from_status(self.var_status[col]));
+            if move_dir[col].is_active() && alpha_vals[col] != 0.0 {
                 self.row_alpha_idx.push(col);
             }
         }
@@ -154,9 +154,9 @@ impl DualSimplexSolver {
             let logical = n + r;
             debug_assert_eq!(
                 self.move_dir[logical],
-                status_move_dir(self.var_status[logical])
+                MoveDir::from_status(self.var_status[logical])
             );
-            if self.move_dir[logical] != 0 {
+            if self.move_dir[logical].is_active() {
                 self.row_alpha_vals[logical] = -rho_r;
                 self.row_alpha_idx.push(logical);
             }
@@ -183,7 +183,7 @@ impl DualSimplexSolver {
                 for pos in col_starts[var]..col_starts[var + 1] {
                     self.col_entries.push((col_rows[pos], col_vals[pos]));
                 }
-                let tnnz = self.factor.ftran_col_and_tau_dense(
+                let tnnz = self.factor.ftran_col_and_tau_dense_save_spike(
                     &self.col_entries,
                     &self.rho.indices,
                     &self.rho.values,
@@ -194,7 +194,7 @@ impl DualSimplexSolver {
             }
             let r = var - n;
             let col_entries = [(r, -1.0)];
-            let tnnz = self.factor.ftran_col_and_tau_dense(
+            let tnnz = self.factor.ftran_col_and_tau_dense_save_spike(
                 &col_entries,
                 &self.rho.indices,
                 &self.rho.values,

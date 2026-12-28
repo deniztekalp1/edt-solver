@@ -1,16 +1,14 @@
-//! Dirty-tracked 64-row block-max Dual Steepest-Edge (DSE) leaving-row selector.
-//!
-//! Maintains a dense list of primal-infeasible basic rows alongside a per-64-row block
-//! cache of `(max_score, best_row_p)`. Small lists (`<= 128` rows) stay on a flat scan so
-//! warm-started node LPs pay zero block-table overhead. Larger lists recompute only dirty
-//! blocks, matching the exact tie-breaking of a full linear scan while cutting scanned
-//! entries by an order of magnitude on wide LPs.
-
 const BLOCK_SHIFT: usize = 6;
 const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
 const FLAT_THRESHOLD: usize = 128;
 
-/// Read-only view of basic row values, bounds, and DSE weights for leaving-row selection.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LeavingRowChoice {
+    pub(super) row_p: usize,
+    pub(super) leaving_sign: f64,
+    pub(super) violation: f64,
+}
+
 pub(super) struct BasicPricingView<'a> {
     pub(super) x_basic: &'a [f64],
     pub(super) basic_lb: &'a [f64],
@@ -43,7 +41,6 @@ impl InfeasRowTracker {
         }
     }
 
-    /// Marks all blocks dirty ahead of a dense batch update so per-row updates skip dirty writes.
     #[inline]
     pub(super) fn prepare_batch_update(&mut self, batch_len: usize) {
         if self.rows.len() <= FLAT_THRESHOLD || batch_len.saturating_mul(4) >= self.rows.len() {
@@ -56,7 +53,6 @@ impl InfeasRowTracker {
         self.all_dirty = true;
     }
 
-    /// Rebuilds the infeasible row list from scratch after primal recomputation.
     pub(super) fn rebuild(
         &mut self,
         x_basic: &[f64],
@@ -78,8 +74,6 @@ impl InfeasRowTracker {
         self.all_dirty = true;
     }
 
-    /// Updates membership and block dirty state for basic row `p` after `x_basic[p]`,
-    /// `dse_weights[p]`, or `basic_lb[p]/basic_ub[p]` changed.
     #[inline]
     pub(super) fn on_row_updated(
         &mut self,
@@ -157,13 +151,11 @@ impl InfeasRowTracker {
         self.block_dirty.resize(nb, 1);
     }
 
-    /// Selects the leaving basic row `(row_p, leaving_sign, violation)` matching the exact
-    /// steepest-edge score and tie-break (`row_p < best_p`, or `basic_vars[row_p]` under Bland).
     pub(super) fn select(
         &mut self,
         bland: bool,
         view: &BasicPricingView<'_>,
-    ) -> Option<(usize, f64, f64)> {
+    ) -> Option<LeavingRowChoice> {
         if self.rows.is_empty() {
             return None;
         }
@@ -178,7 +170,7 @@ impl InfeasRowTracker {
         &mut self,
         bland: bool,
         view: &BasicPricingView<'_>,
-    ) -> Option<(usize, f64, f64)> {
+    ) -> Option<LeavingRowChoice> {
         let mut best_p: Option<usize> = None;
         let mut best_sign = 0.0_f64;
         let mut best_viol = 0.0_f64;
@@ -214,10 +206,14 @@ impl InfeasRowTracker {
             }
             idx += 1;
         }
-        best_p.map(|p| (p, best_sign, best_viol))
+        best_p.map(|row_p| LeavingRowChoice {
+            row_p,
+            leaving_sign: best_sign,
+            violation: best_viol,
+        })
     }
 
-    fn select_blocked(&mut self, view: &BasicPricingView<'_>) -> Option<(usize, f64, f64)> {
+    fn select_blocked(&mut self, view: &BasicPricingView<'_>) -> Option<LeavingRowChoice> {
         let len = self.rows.len();
         let nb = len.div_ceil(BLOCK_SIZE);
         if self.block_max.len() != nb {
@@ -284,9 +280,17 @@ impl InfeasRowTracker {
         let lb_v = view.basic_lb[best_p];
         let ub_v = view.basic_ub[best_p];
         if x_val < lb_v - p_tol {
-            Some((best_p, -1.0, lb_v - x_val))
+            Some(LeavingRowChoice {
+                row_p: best_p,
+                leaving_sign: -1.0,
+                violation: lb_v - x_val,
+            })
         } else if x_val > ub_v + p_tol {
-            Some((best_p, 1.0, x_val - ub_v))
+            Some(LeavingRowChoice {
+                row_p: best_p,
+                leaving_sign: 1.0,
+                violation: x_val - ub_v,
+            })
         } else {
             None
         }
@@ -368,13 +372,12 @@ mod tests {
             };
             let got = tracker.select(false, &view);
             let want = brute_select(&x_basic, &basic_lb, &basic_ub, &dse_weights, p_tol);
-            assert_eq!(got.map(|t| t.0), want.map(|t| t.0), "step {step} row");
-            if let (Some((_, gs, gv)), Some((_, ws, wv))) = (got, want) {
-                assert_eq!(gs.to_bits(), ws.to_bits());
-                assert!((gv - wv).abs() < 1e-12);
+            assert_eq!(got.map(|c| c.row_p), want.map(|t| t.0), "step {step} row");
+            if let (Some(g), Some((_, ws, wv))) = (got, want) {
+                assert_eq!(g.leaving_sign.to_bits(), ws.to_bits());
+                assert!((g.violation - wv).abs() < 1e-12);
             }
 
-            // Mutate either a sparse handful or a dense batch of rows.
             let batch = if step % 15 == 0 { 160 } else { 7 };
             tracker.prepare_batch_update(batch);
             for _ in 0..batch {

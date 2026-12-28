@@ -1,17 +1,17 @@
-//! Bounded-reach sink-skipping sparse DFS for FTRAN and unit BTRAN on [`BasisFactor`].
-
 use super::{BasisFactor, DROP_TOL, SparseVec};
 use crate::lp::lu_arena::SparseLists;
 
-/// Reachability abort limit for sparse DFS (`m / 5`, floored at 64).
-///
-/// Sparse DFS visits each reachable edge twice (symbolic + numeric) with random index loads,
-/// whereas active-step dense solves visit active entries once sequentially; past ~20% reach
-/// the dense active pass wins strictly.
+const DENSE_FALLBACK_REACH_DIVISOR: usize = 5;
+const MIN_SPARSE_REACH_LIMIT: usize = 64;
+
 #[inline]
-const fn reach_limit(dim: usize) -> usize {
-    let lim = dim / 5;
-    if lim < 64 { 64 } else { lim }
+const fn dense_fallback_reach_limit(dim: usize) -> usize {
+    let lim = dim / DENSE_FALLBACK_REACH_DIVISOR;
+    if lim < MIN_SPARSE_REACH_LIMIT {
+        MIN_SPARSE_REACH_LIMIT
+    } else {
+        lim
+    }
 }
 
 struct BoundedDfs<'a> {
@@ -98,14 +98,13 @@ impl BoundedDfs<'_> {
 }
 
 impl BasisFactor {
-    /// Bounded-reach sink-skipping sparse FTRAN with zero-copy fallback to active-list dense.
     pub(super) fn ftran_sparse_fast(
         &mut self,
         rhs_entries: &[(usize, f64)],
         out: &mut SparseVec,
         save_spike: bool,
     ) {
-        let limit = reach_limit(self.dim);
+        let limit = dense_fallback_reach_limit(self.dim);
         if !self.ftran_sparse_l_and_ft(rhs_entries, limit, out, save_spike) {
             self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, false);
             return;
@@ -287,13 +286,12 @@ impl BasisFactor {
         true
     }
 
-    /// Bounded-reach sink-skipping sparse `btran_unit` with zero-copy dense fallback.
     pub(super) fn btran_unit_sparse_fast<const EXACT: bool>(
         &mut self,
         basis_pos: usize,
         out: &mut SparseVec,
     ) {
-        let limit = reach_limit(self.dim);
+        let limit = dense_fallback_reach_limit(self.dim);
         let k0 = self.col_inv[basis_pos];
         let stamp_u = self.next_stamp();
         self.order.clear();
