@@ -8,7 +8,7 @@ use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins_dive};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::root::RootEnv;
-use crate::search::types::{IncumbentTracker, gap_closed};
+use crate::search::types::IncumbentTracker;
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase};
 use crate::toggles::Component;
 
@@ -85,18 +85,13 @@ impl<'a> InterRoundHeurView<'a> {
                 .is_enabled(Component::InterRoundHeur)
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj(),
+                primal_bound: self.params.inc.primal_bound(),
                 gap_closed: false,
             };
         }
-        if self
-            .params
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, req.cur_min_dual))
-        {
+        if self.params.inc.bound_fathoms(req.cur_min_dual) {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj(),
+                primal_bound: self.params.inc.primal_bound(),
                 gap_closed: true,
             };
         }
@@ -105,7 +100,7 @@ impl<'a> InterRoundHeurView<'a> {
             || !should_run_inter_round(req.round, self.heur_work_spent, req.cut_work_so_far)
         {
             return RoundHeurFeedback {
-                inc_min_obj: self.params.inc.min_obj(),
+                primal_bound: self.params.inc.primal_bound(),
                 gap_closed: false,
             };
         }
@@ -133,11 +128,7 @@ impl<'a> InterRoundHeurView<'a> {
         );
 
         let spent_now = crate::work::current().saturating_sub(w0);
-        let gap_now = self
-            .params
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, req.cur_min_dual));
+        let gap_now = self.params.inc.bound_fathoms(req.cur_min_dual);
         if !gap_now
             && spent_now < round_cap
             && !self.params.env.budget.is_time_exceeded()
@@ -150,13 +141,9 @@ impl<'a> InterRoundHeurView<'a> {
             .heur_work_spent
             .saturating_add(crate::work::current().saturating_sub(w0));
 
-        let closed = self
-            .params
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, req.cur_min_dual));
+        let closed = self.params.inc.bound_fathoms(req.cur_min_dual);
         RoundHeurFeedback {
-            inc_min_obj: self.params.inc.min_obj(),
+            primal_bound: self.params.inc.primal_bound(),
             gap_closed: closed,
         }
     }

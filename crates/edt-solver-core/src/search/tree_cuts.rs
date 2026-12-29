@@ -442,9 +442,9 @@ pub(super) fn maybe_capture_sep_candidate(
         && !opt.leaf_unresolved
         && opt.int_orig_sol.is_none()
         && !opt.primal.is_empty()
-        && !snap
-            .inc_min_snap
-            .is_some_and(|bm| crate::search::types::gap_closed(bm, opt.node_safe_min_dual))
+        && !snap.primal_bound.is_some_and(|pb| {
+            pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
+        })
         && best.as_ref().is_none_or(|prev| {
             opt.node_safe_min_dual
                 .total_cmp(&prev.min_obj)

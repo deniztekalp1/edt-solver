@@ -220,7 +220,7 @@ pub(super) fn try_serial_local_rc_fix(
             env.debug_sol,
             env.orig_problem,
             &st.map.reduced_to_orig,
-            st.inc.min_obj(),
+            st.inc.primal_bound(),
             (&st.root_lb, &st.root_ub),
         );
         paranoia_assert_node_not_pruned(dbg_in_node && still_better, "node_local_rc_infeas");
@@ -238,7 +238,7 @@ pub(super) fn try_serial_local_rc_fix(
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj(),
+        st.inc.primal_bound(),
         (&st.node_lb, &st.node_ub),
         "node_local_rc_fix",
     );

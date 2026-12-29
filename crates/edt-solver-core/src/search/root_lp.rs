@@ -385,20 +385,76 @@ pub(super) fn finish_root_infeasible(
     )
 }
 
+pub(super) fn finish_root_bound_closed_impl(
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    budget: Budget,
+    proved_exact: bool,
+) -> Box<SearchOutput> {
+    let cert_opt = st.is_certified_root_optimal();
+    if cert_opt
+        && let (Some(inc_min), Some(cert_dual)) =
+            (st.inc.verified_min_obj(), st.certified_root_min_dual)
+    {
+        let rec_dual = cert_dual.min(inc_min);
+        if rec_dual > st.root_min_dual {
+            st.trace.record_dual_bound(
+                0,
+                rec_dual,
+                lp.to_orig_obj(rec_dual),
+                budget.elapsed_secs(),
+            );
+        }
+    }
+    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+    let status = st.inc.fathomed_status();
+    let proven_min = st.inc.verified_min_obj().map(|inc_min| {
+        st.root_min_dual
+            .max(st.certified_root_min_dual.unwrap_or(f64::NEG_INFINITY))
+            .min(inc_min)
+    });
+    let (pb, sol) = st.inc.take_verified();
+    let db = if proved_exact || cert_opt {
+        pb
+    } else {
+        proven_min
+            .filter(|v| v.is_finite())
+            .map_or(pb, |v| Some(lp.to_orig_obj(v)))
+    };
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, sol, 1, st.trace.events()),
+    )
+}
+
 pub(super) fn finish_root_dual_cutoff(
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
     sol: &LpSolution,
 ) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_bound += 1;
-    if st.inc.min_obj().is_some() {
+    if st.inc.primal_bound().is_some() {
         st.metrics.telemetry.search.pruned_tree_weight = 1.0;
         let status = st.inc.fathomed_status();
-        let (pb, sol) = st.inc.take_verified();
+        let sol_min_db = sol
+            .safe_dual_bound
+            .map_or(f64::NEG_INFINITY, |d| d.to_min(lp.orig_sense).value());
+        let proven_min = st.inc.verified_min_obj().map(|inc_min| {
+            st.root_min_dual
+                .max(st.certified_root_min_dual.unwrap_or(f64::NEG_INFINITY))
+                .max(sol_min_db)
+                .min(inc_min)
+        });
+        let (pb, sol_vec) = st.inc.take_verified();
+        let db = proven_min
+            .filter(|v| v.is_finite())
+            .map_or(pb, |v| Some(lp.to_orig_obj(v)));
         return Box::new(
             st.metrics
                 .clone()
-                .finish(status, pb, pb, sol, 1, st.trace.events()),
+                .finish(status, pb, db, sol_vec, 1, st.trace.events()),
         );
     }
     let db = if st.root_min_dual.is_finite() {

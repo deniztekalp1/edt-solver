@@ -5,7 +5,7 @@ use crate::problem::MipProblem;
 use crate::search::heuristics::verify_original_solution;
 use crate::search::submip::{CompactSubMip, SubMipCaps, SubMipReq, try_rins_submip};
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic};
-use crate::search::types::{SearchConfig, SearchProblem, gap_closed};
+use crate::search::types::{SearchConfig, SearchProblem};
 use crate::search::{TreeEnv, TreeState, run_branch_and_bound};
 use crate::stats::{HeurOutcome, LpTelemetry, SolveStatus};
 use crate::toggles::Component;
@@ -304,11 +304,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
     let Some(top) = st.open_nodes.peek().cloned() else {
         return;
     };
-    if st
-        .inc
-        .min_obj()
-        .is_none_or(|best_min| gap_closed(best_min, top.dual_bound))
-    {
+    if !st.inc.has_verified_solution() || st.inc.bound_fathoms(top.dual_bound) {
         return;
     }
     let top_id = top.id;

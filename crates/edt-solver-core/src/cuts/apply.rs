@@ -44,7 +44,11 @@ pub(super) fn prepare_root_cut_precomp(
     pool_enabled: bool,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> Option<RootCutPrecomp> {
-    let scope = active_cut_scope(pctx.use_cutoff_scope, pctx.cur_inc_min_obj);
+    let scope = active_cut_scope(
+        pctx.use_cutoff_scope,
+        pctx.cur_primal_bound
+            .map(crate::types::PrimalBound::min_obj),
+    );
     target
         .cache
         .ensure_generation(pctx.model_generation, orig_num_rows);
@@ -253,7 +257,11 @@ pub(super) fn separate_and_apply_round(
         row_families: Vec::new(),
     };
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
-    let scope = active_cut_scope(pctx.use_cutoff_scope, pctx.cur_inc_min_obj);
+    let scope = active_cut_scope(
+        pctx.use_cutoff_scope,
+        pctx.cur_primal_bound
+            .map(crate::types::PrimalBound::min_obj),
+    );
 
     let mut candidates = separate_cut_pool_dispatch(
         env,
@@ -266,11 +274,12 @@ pub(super) fn separate_and_apply_round(
     );
     let mut cand_pool_id: Vec<Option<CutId>> = vec![None; candidates.len()];
     if pool_enabled {
-        let pooled =
-            target
-                .cache
-                .pool
-                .separate(cur_primal, pctx.cur_inc_min_obj, limits.max_per_round * 2);
+        let pooled = target.cache.pool.separate(
+            cur_primal,
+            pctx.cur_primal_bound
+                .map(crate::types::PrimalBound::min_obj),
+            limits.max_per_round * 2,
+        );
         for (id, cut) in pooled {
             candidates.push(cut);
             cand_pool_id.push(Some(id));

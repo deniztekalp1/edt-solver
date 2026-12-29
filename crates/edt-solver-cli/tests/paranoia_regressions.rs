@@ -307,3 +307,32 @@ fn bigm_false_infeasible_does_not_become_a_false_optimum() {
         );
     }
 }
+
+#[test]
+fn large_offset_lattice_false_opt_mps_finds_true_optimum() {
+    let mps_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/regressions/large_offset_lattice_false_opt.mps");
+    let parsed = read_mps_file(&mps_path);
+    assert!(parsed.is_ok(), "failed to parse: {:?}", parsed.err());
+    let Ok(prob) = parsed else {
+        return;
+    };
+    let out = solve_mip(
+        &prob,
+        &SolveConfig {
+            seed: 42,
+            ..SolveConfig::default()
+        },
+    );
+    assert_eq!(out.stats.status, SolveStatus::Optimal);
+    let primal = out.stats.primal_bound.unwrap_or(f64::NAN);
+    let dual = out.stats.dual_bound.unwrap_or(f64::NAN);
+    assert!(
+        (primal - 1_000_021.0).abs() <= 1e-6,
+        "expected primal 1000021.0, got {primal} (dual={dual})"
+    );
+    assert!(
+        dual <= 1_000_021.0 + 1e-6,
+        "expected dual <= 1000021.0, got {dual}"
+    );
+}

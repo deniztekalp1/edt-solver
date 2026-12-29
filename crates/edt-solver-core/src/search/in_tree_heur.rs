@@ -18,7 +18,7 @@ use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
-use crate::search::types::{IncumbentTracker, gap_closed};
+use crate::search::types::IncumbentTracker;
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::LpTelemetry;
 use crate::toggles::Component;
@@ -30,8 +30,7 @@ const ROUND_DEAD_REPAIR_MISS_LIMIT: u8 = 16;
 
 #[inline]
 pub(super) fn node_pruned(inc: &IncumbentTracker, node_safe_min_dual: f64) -> bool {
-    inc.min_obj()
-        .is_some_and(|best_min| gap_closed(best_min, node_safe_min_dual))
+    inc.bound_fathoms(node_safe_min_dual)
 }
 
 #[inline]

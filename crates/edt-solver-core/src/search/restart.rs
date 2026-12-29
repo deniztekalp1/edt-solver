@@ -21,7 +21,7 @@ pub(super) use crate::search::node_select::{
     NodeSelectionMode, max_plunge_depth_for_mode, pop_adaptive_serial_node,
     push_adaptive_single_child, select_node_mode, within_best_bound_frontier,
 };
-use crate::search::types::{BoundChange, BranchParentMeta, gap_closed, make_branch_children};
+use crate::search::types::{BoundChange, BranchParentMeta, make_branch_children};
 use crate::search::{BOUND_TOL, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
@@ -171,9 +171,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     }
     st.invalidate_plunge_cache();
     let cur_dual = st.current_dual_bound(None);
-    if let Some(best_min) = st.inc.min_obj()
-        && gap_closed(best_min, cur_dual)
-    {
+    if st.inc.bound_fathoms(cur_dual) {
         st.metrics.telemetry.search.nodes_pruned_bound += st.total_open_nodes() as u64;
         st.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
@@ -193,8 +191,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     if !prop_ok {
         let dbg_better = env.debug_sol.is_some_and(|dbg| {
             st.inc
-                .min_obj()
-                .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5)
+                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         });
         paranoia_assert_node_not_pruned(dbg_better, "search_restart_root_fbbt_infeasible");
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
@@ -218,8 +215,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     if let Some(dbg) = env.debug_sol {
         let dbg_better = st
             .inc
-            .min_obj()
-            .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5);
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem));
         if dbg_better {
             dbg.check_reduced_bounds(
                 &st.map.reduced_to_orig,
@@ -293,7 +289,8 @@ pub(super) fn select_tree_branch_decision(
                 int_vars: &st.int_vars,
                 conflicts: &st.conflicts,
                 parent_min_obj,
-                inc_min_obj: st.inc.min_obj(),
+                primal_bound: st.inc.primal_bound(),
+                min_obj_offset: st.inc.min_obj_offset(),
                 enable_strong_branching: use_sb,
                 depth,
                 seed: env.config.seed,
@@ -377,7 +374,7 @@ pub(super) fn seed_root_children(
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj(),
+        st.inc.primal_bound(),
         (&st.root_lb, &st.root_ub),
     );
     match select_tree_branch_decision(
@@ -424,11 +421,7 @@ pub(super) fn seed_root_children(
                 return false;
             }
             let child_dual = st.root_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
-            if st
-                .inc
-                .min_obj()
-                .is_some_and(|bm| gap_closed(bm, child_dual))
-            {
+            if st.inc.bound_fathoms(child_dual) {
                 paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_domain_fixed_cutoff");
                 st.record_pruned_node_weight(0);
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;

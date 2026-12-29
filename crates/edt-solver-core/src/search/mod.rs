@@ -108,7 +108,6 @@ const INT_TOL: f64 = 1e-6;
 const SUB_INT_TOL: f64 = 1e-12;
 const BOUND_TOL: f64 = 1e-9;
 const FEAS_TOL: f64 = 1e-6;
-const ABS_GAP_TOL: f64 = 1e-6;
 const MAX_PLUNGE_DEPTH: u32 = 10;
 const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;

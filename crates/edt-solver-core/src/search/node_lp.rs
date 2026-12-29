@@ -2,7 +2,6 @@ use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::ABS_GAP_TOL;
 use crate::search::bound_chain::BoundChain;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::parallel_pool::{
@@ -12,8 +11,7 @@ use crate::search::restart::{pop_adaptive_serial_node, push_domain_fixed_child};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::types::{
-    BoundChange, BranchParentMeta, SearchNode, gap_closed, make_branch_children,
-    select_plunge_branch_var,
+    BoundChange, BranchParentMeta, SearchNode, make_branch_children, select_plunge_branch_var,
 };
 use crate::search::worker::{BatchNodeOutcome, OptimalNodeResult, WorkerNodeResult};
 use crate::search::{LoopControl, TreeEnv, TreeState};
@@ -32,20 +30,13 @@ pub(super) fn build_node_lp_config(
     budget: Budget,
     lp_iters: u64,
     seed: u64,
-    inc_min_obj: Option<f64>,
-    obj_is_integral: bool,
+    dual_obj_cutoff: Option<f64>,
 ) -> LpConfig {
     LpConfig {
         max_iters: budget.global_remaining_lp_iters(lp_iters),
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
-        dual_obj_cutoff: inc_min_obj.map(|b| {
-            if obj_is_integral {
-                b - 0.999
-            } else {
-                b - ABS_GAP_TOL * 0.5
-            }
-        }),
+        dual_obj_cutoff,
         recover_safe_dual_before_refactor: true,
         ..LpConfig::default()
     }
@@ -226,14 +217,12 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let Some(node) = pop_adaptive_serial_node(st) else {
         return SerialPop::Break;
     };
-    if let Some(best_min) = st.inc.min_obj()
-        && gap_closed(best_min, node.dual_bound)
-    {
+    if st.inc.bound_fathoms(node.dual_bound) {
         if st.plunge_steps == 0
             && st
                 .open_nodes
                 .peek()
-                .is_none_or(|n2| gap_closed(best_min, n2.dual_bound))
+                .is_none_or(|n2| st.inc.bound_fathoms(n2.dual_bound))
         {
             st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
             st.record_pruned_node_weight(node.depth);
@@ -381,9 +370,9 @@ fn classify_optimal_step(
         );
     }
     if opt.rc_infeasible
-        || snap
-            .inc_min_snap
-            .is_some_and(|bm| gap_closed(bm, opt.node_safe_min_dual))
+        || snap.primal_bound.is_some_and(|pb| {
+            pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
+        })
     {
         return (
             (iters, lp_obj, extra_inc, OptimalStepOutcome::PrunedByBound),
@@ -455,11 +444,7 @@ pub(super) fn push_serial_domain_fixed(
     fix_bc: BoundChange,
 ) -> bool {
     let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
-    if st
-        .inc
-        .min_obj()
-        .is_some_and(|bm| gap_closed(bm, child_dual))
-    {
+    if st.inc.bound_fathoms(child_dual) {
         paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
         st.record_pruned_node_weight(depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;

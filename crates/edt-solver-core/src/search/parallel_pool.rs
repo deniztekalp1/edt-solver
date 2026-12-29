@@ -18,6 +18,7 @@ use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::{LpEpochTelemetry, LpTelemetry};
+use crate::types::PrimalBound;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -44,7 +45,8 @@ pub(super) struct RoundSnapshot {
     pub(super) max_activity: f64,
     pub(super) activity: Arc<Vec<f64>>,
     pub(super) pseudocosts: Arc<Pseudocosts>,
-    pub(super) inc_min_snap: Option<f64>,
+    pub(super) primal_bound: Option<PrimalBound>,
+    pub(super) min_obj_offset: f64,
     pub(super) obj_prop: Arc<ObjPropModel>,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) obj_cutoff: Option<ObjCutoff>,
@@ -474,7 +476,8 @@ pub(super) fn dispatch_tree_round(
     let root_basis = st.root_basis.clone();
     let (max_activity, activity) = st.conflicts.activity_snapshot();
     let pseudocosts = Arc::new(st.pseudocosts.clone());
-    let inc_min_snap = st.inc.min_obj();
+    let primal_bound = st.inc.primal_bound();
+    let min_obj_offset = st.inc.min_obj_offset();
     let obj_prop = Arc::clone(&st.obj_prop.model);
     let conflict_graph = st.obj_prop.conflict_graph.clone();
     let obj_cutoff = st.current_obj_cutoff(env);
@@ -523,7 +526,8 @@ pub(super) fn dispatch_tree_round(
         max_activity,
         activity: Arc::new(activity),
         pseudocosts,
-        inc_min_snap,
+        primal_bound,
+        min_obj_offset,
         obj_prop,
         conflict_graph,
         obj_cutoff,

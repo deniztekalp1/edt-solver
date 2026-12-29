@@ -49,6 +49,29 @@ impl ObjCutoff {
             cutoff_rhs: fallback_rhs,
         })
     }
+
+    #[must_use]
+    pub(super) fn from_primal_bound(
+        bound: crate::types::PrimalBound,
+        lattice: Option<ObjLattice>,
+        obj_is_integral: bool,
+    ) -> Option<Self> {
+        match bound {
+            crate::types::PrimalBound::Verified(inc_min) => {
+                Self::from_incumbent(inc_min, lattice, obj_is_integral)
+            }
+            crate::types::PrimalBound::CutoffOnly(cutoff_min) => {
+                if !cutoff_min.is_finite() {
+                    return None;
+                }
+                let cutoff_rhs = cutoff_min + 1e-6 * (1.0 + cutoff_min.abs());
+                cutoff_rhs.is_finite().then_some(Self {
+                    inc_min_obj: cutoff_min,
+                    cutoff_rhs,
+                })
+            }
+        }
+    }
 }
 
 #[inline]

@@ -14,6 +14,7 @@ use crate::stats::{
 };
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
+use crate::types::PrimalBound;
 
 const MAX_INCUMBENT_POOL: usize = 4;
 
@@ -27,6 +28,7 @@ pub(in crate::search) struct VerifiedIncumbent {
 #[derive(Default)]
 pub(in crate::search) struct IncumbentTracker {
     cutoff_min_obj: Option<f64>,
+    min_obj_offset: f64,
     verified: Option<VerifiedIncumbent>,
     pool: Vec<VerifiedIncumbent>,
 }
@@ -53,9 +55,47 @@ impl IncumbentTracker {
             .map(|v| to_min_obj(sense, v));
         Self {
             cutoff_min_obj,
+            min_obj_offset: 0.0,
             verified: None,
             pool: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub(in crate::search) fn set_min_obj_offset(&mut self, offset: f64) {
+        self.min_obj_offset = if offset.is_finite() { offset } else { 0.0 };
+    }
+
+    #[inline]
+    pub(in crate::search) const fn min_obj_offset(&self) -> f64 {
+        self.min_obj_offset
+    }
+
+    #[inline]
+    pub(in crate::search) fn primal_bound(&self) -> Option<PrimalBound> {
+        if let Some(ref v) = self.verified {
+            Some(PrimalBound::Verified(v.min_obj))
+        } else {
+            self.cutoff_min_obj.map(PrimalBound::CutoffOnly)
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) fn bound_fathoms(&self, dual_min: f64) -> bool {
+        self.primal_bound()
+            .is_some_and(|pb| pb.fathoms_min_dual_with_offset(dual_min, self.min_obj_offset))
+    }
+
+    #[inline]
+    pub(in crate::search) fn lp_dual_cutoff(&self, obj_is_integral: bool) -> Option<f64> {
+        self.primal_bound()
+            .map(|pb| pb.lp_dual_cutoff(obj_is_integral))
+    }
+
+    #[inline]
+    pub(in crate::search) fn debug_sol_is_strictly_better(&self, dbg_min_obj: f64) -> bool {
+        self.primal_bound()
+            .is_none_or(|pb| pb.debug_sol_is_strictly_better(dbg_min_obj))
     }
 
     #[inline]

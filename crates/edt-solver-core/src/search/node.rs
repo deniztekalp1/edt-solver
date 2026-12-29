@@ -21,8 +21,7 @@ use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::{TreeSepAction, maybe_separate_tree_cuts_serial};
 use crate::search::types::{
-    BoundChange, BranchParentMeta, SearchNode, gap_closed, is_integer_feasible, node_safe_dual,
-    to_min_obj,
+    BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
 };
 use crate::search::{LoopControl, TreeEnv, TreeState};
 use crate::toggles::Component;
@@ -60,7 +59,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj(),
+        st.inc.primal_bound(),
         (&st.node_lb, &st.node_ub),
     );
 
@@ -89,7 +88,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.debug_sol,
         env.orig_problem,
         &st.map.reduced_to_orig,
-        st.inc.min_obj(),
+        st.inc.primal_bound(),
         (&st.node_lb, &st.node_ub),
         "node_fbbt_propagate",
     );
@@ -98,8 +97,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         env.budget,
         st.metrics.lp_iters,
         env.config.seed,
-        st.inc.min_obj(),
-        env.obj_is_integral,
+        st.inc.lp_dual_cutoff(env.obj_is_integral),
     );
     let lp_out = solve_serial_node_lp(env, st, &node, &lp_cfg);
     st.record_serial_replay(
@@ -208,7 +206,8 @@ fn handle_serial_integral_leaf(
         lb: &st.node_lb,
         ub: &st.node_ub,
         safe_min_dual: *node_safe_min_dual,
-        inc_min_obj: st.inc.min_obj(),
+        primal_bound: st.inc.primal_bound(),
+        min_obj_offset: st.inc.min_obj_offset(),
     };
     match resolve_integral_leaf(
         &leaf_ctx,
@@ -260,11 +259,7 @@ fn handle_serial_integral_leaf(
                 env.orig_problem.obj_sense,
                 env.obj_is_integral,
             );
-            if st
-                .inc
-                .min_obj()
-                .is_some_and(|bm| gap_closed(bm, *node_safe_min_dual))
-            {
+            if st.inc.bound_fathoms(*node_safe_min_dual) {
                 st.record_pruned_node_weight(depth);
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
                 st.plunge_steps = 0;
@@ -401,12 +396,7 @@ fn process_optimal_serial_node(
     }
 
     record_serial_node_lp_obs(env, st, node, &lp_sol, node_lp_min_obj);
-    if lp_sol.status == LpStatus::DualCutoff
-        || st
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, node_safe_min_dual))
-    {
+    if lp_sol.status == LpStatus::DualCutoff || st.inc.bound_fathoms(node_safe_min_dual) {
         st.record_pruned_node_weight(node.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.plunge_steps = 0;

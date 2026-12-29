@@ -498,8 +498,7 @@ impl TreeState<'_, '_> {
             return Some(dbg);
         }
         self.inc
-            .min_obj()
-            .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5)
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
             .then_some(dbg)
     }
 
@@ -507,8 +506,8 @@ impl TreeState<'_, '_> {
         if !env.config.toggles.is_enabled(Component::ObjProp) || self.obj_prop.model.is_empty() {
             return None;
         }
-        let inc_min = self.inc.min_obj()?;
-        ObjCutoff::from_incumbent(inc_min, env.obj_lattice, env.obj_is_integral)
+        let pb = self.inc.primal_bound()?;
+        ObjCutoff::from_primal_bound(pb, env.obj_lattice, env.obj_is_integral)
     }
 
     pub(super) fn maybe_propagate_root_objective(&mut self, env: &TreeEnv<'_>) -> bool {
@@ -542,7 +541,6 @@ impl TreeState<'_, '_> {
         label: &str,
     ) -> bool {
         self.invalidate_plunge_cache();
-        let inc_min = cutoff.inc_min_obj;
         let mark = ProfileMark::start();
         let old_lb = self.root_lb.clone();
         let old_ub = self.root_ub.clone();
@@ -561,9 +559,10 @@ impl TreeState<'_, '_> {
         self.metrics.telemetry.search.obj_prop_calls += out.calls;
         self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
 
-        let dbg_better = env
-            .debug_sol
-            .filter(|dbg| dbg.min_obj(env.orig_problem) < inc_min - 1e-5);
+        let dbg_better = env.debug_sol.filter(|dbg| {
+            self.inc
+                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+        });
         match out.status {
             ObjPropStatus::CutoffPruned => {
                 paranoia_assert_node_not_pruned(dbg_better.is_some(), label);
@@ -971,8 +970,14 @@ mod tests {
         else {
             return;
         };
-        st.inc =
-            crate::search::telemetry::IncumbentTracker::with_cutoff(ObjSense::Minimize, Some(10.0));
+        assert!(st.inc.try_accept(
+            &prob,
+            vec![1.0, 1.0, 1.0, 1.0, 0.0],
+            NodeId(0),
+            "test:inc",
+            env.budget,
+            st.trace,
+        ));
         st.push_open_node(SearchNode {
             id: NodeId(2),
             parent_id: None,
