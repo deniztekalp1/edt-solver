@@ -20,10 +20,13 @@ use crate::lp::leaving_row::{InfeasRowTracker, LeavingRowChoice};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::ratio_test::{MoveDir, RatioCandidate, RatioTestChoice};
+use crate::lp::safe_dual::{
+    RecoverBasis, SafeDualInput, SafeDualScratch, eval_unscaled_rc_and_safe_dual_into,
+    try_recover_safe_dual_into,
+};
 use crate::lp::{
-    Basis, LpConfig, LpProblem, LpSolution, LpStatus, SafeDualInput, SolverTelemetryAcc, VarStatus,
-    VarStatusKind, clamp_row_dual, compute_safe_dual_bound,
-    compute_unscaled_rc_and_safe_dual_stats, default_nonbasic_status, try_recover_safe_dual,
+    Basis, LpConfig, LpProblem, LpSolution, LpStatus, SolverTelemetryAcc, VarStatus, VarStatusKind,
+    clamp_row_dual, compute_safe_dual_bound, default_nonbasic_status,
 };
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
@@ -68,6 +71,7 @@ pub struct DualSimplexSolver {
     // Basis factorization and reusable scratch buffers.
     pub(super) factor: BasisFactor,
     farkas_scratch: FarkasScratch,
+    safe_dual_scratch: SafeDualScratch,
     in_phase_i: bool,
     pub(super) rho: SparseVec,
     rho_pairs: Vec<(usize, f64)>,
@@ -314,6 +318,7 @@ impl DualSimplexSolver {
             factor_valid: false,
             factor: BasisFactor::new(m),
             farkas_scratch: FarkasScratch::default(),
+            safe_dual_scratch: SafeDualScratch::default(),
             in_phase_i: false,
             rho: SparseVec::default(),
             rho_pairs: Vec::new(),
@@ -1785,34 +1790,43 @@ impl DualSimplexSolver {
         (x >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
     }
 
-    fn eval_unscaled_safe_dual(
+    fn eval_unscaled_safe_dual_into(
         &mut self,
         obj_override: Option<&[f64]>,
         want_safe_bound: bool,
-    ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
+        need_rc: bool,
+    ) -> Option<f64> {
+        let m = self.model.num_rows();
         let row_scale = self.model.row_scale();
         let (lhs, rhs) = (self.model.orig_row_lhs(), self.model.orig_row_rhs());
-        let row_duals: Vec<f64> = (0..self.model.num_rows())
-            .map(|i| clamp_row_dual(self.dual_y[i] * row_scale[i], lhs[i], rhs[i]))
-            .collect();
+        let mut row_duals = std::mem::take(&mut self.safe_dual_scratch.row_duals);
+        row_duals.resize(m, 0.0);
+        for i in 0..m {
+            row_duals[i] = clamp_row_dual(self.dual_y[i] * row_scale[i], lhs[i], rhs[i]);
+        }
         let safe_in = SafeDualInput::from_model(
             &self.model,
             &self.cur_col_lb,
             &self.cur_col_ub,
             obj_override,
         );
-        let (rc, safe, col_stats) =
-            compute_unscaled_rc_and_safe_dual_stats(&safe_in, &row_duals, want_safe_bound);
+        let (safe, col_stats) = eval_unscaled_rc_and_safe_dual_into(
+            &safe_in,
+            &row_duals,
+            want_safe_bound,
+            need_rc,
+            &mut self.safe_dual_scratch,
+        );
+        self.safe_dual_scratch.row_duals = row_duals;
         self.solve_telemetry.safe_dual_fast_cols += col_stats.fast_cols;
         self.solve_telemetry.safe_dual_exact_cols += col_stats.exact_cols;
-        (row_duals, rc, safe)
+        safe
     }
 
-    fn try_recover_cert(
+    fn try_recover_cert_into(
         &mut self,
         obj_override: Option<&[f64]>,
-        row_duals: &mut Vec<f64>,
-        rc: &mut Vec<f64>,
+        need_rc: bool,
         safe: &mut Option<f64>,
     ) {
         let safe_in = SafeDualInput::from_model(
@@ -1821,45 +1835,69 @@ impl DualSimplexSolver {
             &self.cur_col_ub,
             obj_override,
         );
-        let scales = (self.model.col_scale(), self.model.row_scale());
+        let base_duals = std::mem::take(&mut self.safe_dual_scratch.row_duals);
+        let base_rc_vec = if need_rc {
+            Some(std::mem::take(&mut self.safe_dual_scratch.rc))
+        } else {
+            None
+        };
+        let basis = RecoverBasis {
+            base_duals: &base_duals,
+            base_rc: base_rc_vec.as_deref(),
+            basic_vars: &self.basic_vars,
+            col_scale: self.model.col_scale(),
+            row_scale: self.model.row_scale(),
+        };
         let factor = &mut self.factor;
-        if let Some(cert) =
-            try_recover_safe_dual(&safe_in, row_duals, rc, &self.basic_vars, scales, |dy| {
+        let recovered = try_recover_safe_dual_into(
+            &safe_in,
+            &basis,
+            need_rc,
+            &mut self.safe_dual_scratch,
+            |dy| {
                 factor.btran_dense(dy);
-            })
-        {
-            *row_duals = cert.row_duals;
-            *rc = cert.reduced_costs;
-            *safe = Some(cert.bound);
+            },
+        );
+        if let Some(bound) = recovered {
+            *safe = Some(bound);
+        } else {
+            self.safe_dual_scratch.row_duals = base_duals;
+            if let Some(rc) = base_rc_vec {
+                self.safe_dual_scratch.rc = rc;
+            }
         }
     }
 
-    fn unscaled_duals_and_safe_bound(
+    fn unscaled_duals_and_safe_bound_into(
         &mut self,
         obj_override: Option<&[f64]>,
         mode: SafeDualMode,
-    ) -> (Vec<f64>, Vec<f64>, Option<f64>) {
+        need_rc: bool,
+    ) -> Option<f64> {
         let want_safe_bound = !matches!(mode, SafeDualMode::Skip);
         let sd_mark = want_safe_bound.then(crate::profiler::ProfileMark::start);
-        let (mut row_duals, mut rc, mut safe) =
-            self.eval_unscaled_safe_dual(obj_override, want_safe_bound);
+        let mut safe = self.eval_unscaled_safe_dual_into(obj_override, want_safe_bound, need_rc);
+        let mut tried_recover = false;
         if matches!(mode, SafeDualMode::RecoverBeforeRefactor) && safe.is_none() {
+            tried_recover = true;
             self.solve_telemetry.safe_dual_recover_calls += 1;
-            self.try_recover_cert(obj_override, &mut row_duals, &mut rc, &mut safe);
+            self.try_recover_cert_into(obj_override, need_rc, &mut safe);
         }
+        let mut refactored = false;
         if matches!(
             mode,
             SafeDualMode::AllowRefactor | SafeDualMode::RecoverBeforeRefactor
         ) && safe.is_none()
             && self.factor.num_etas() > 0
         {
+            refactored = true;
             self.solve_telemetry.safe_dual_refactor_calls += 1;
             self.refactorize_and_recompute(false, RefactorCause::Certificate);
-            (row_duals, rc, safe) = self.eval_unscaled_safe_dual(obj_override, true);
+            safe = self.eval_unscaled_safe_dual_into(obj_override, true, need_rc);
         }
-        if want_safe_bound && safe.is_none() {
+        if want_safe_bound && safe.is_none() && (!tried_recover || refactored) {
             self.solve_telemetry.safe_dual_recover_calls += 1;
-            self.try_recover_cert(obj_override, &mut row_duals, &mut rc, &mut safe);
+            self.try_recover_cert_into(obj_override, need_rc, &mut safe);
         }
         if let Some(mark) = sd_mark {
             let (dt, dw) = mark.elapsed();
@@ -1868,23 +1906,25 @@ impl DualSimplexSolver {
             self.solve_telemetry.safe_dual_work =
                 self.solve_telemetry.safe_dual_work.saturating_add(dw);
         }
-        (row_duals, rc, safe)
+        safe
     }
 
     fn compute_current_safe_min_dual_no_refactor(
         &mut self,
         obj_override: Option<&[f64]>,
     ) -> Option<f64> {
-        self.unscaled_duals_and_safe_bound(obj_override, SafeDualMode::CurrentBasis)
-            .2
+        self.unscaled_duals_and_safe_bound_into(obj_override, SafeDualMode::CurrentBasis, false)
     }
 
     pub(super) fn compute_current_safe_min_dual(
         &mut self,
         obj_override: Option<&[f64]>,
     ) -> Option<f64> {
-        self.unscaled_duals_and_safe_bound(obj_override, SafeDualMode::RecoverBeforeRefactor)
-            .2
+        self.unscaled_duals_and_safe_bound_into(
+            obj_override,
+            SafeDualMode::RecoverBeforeRefactor,
+            false,
+        )
     }
 
     fn build_solution(&mut self, status: LpStatus, obj_override: Option<&[f64]>) -> LpSolution {
@@ -1917,8 +1957,9 @@ impl DualSimplexSolver {
         } else {
             SafeDualMode::AllowRefactor
         };
-        let (row_duals, reduced_costs, min_safe_dual) =
-            self.unscaled_duals_and_safe_bound(obj_override, safe_mode);
+        let min_safe_dual = self.unscaled_duals_and_safe_bound_into(obj_override, safe_mode, true);
+        let row_duals = self.safe_dual_scratch.row_duals.clone();
+        let reduced_costs = self.safe_dual_scratch.rc.clone();
         let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
         let min_primal_obj = match status {
             LpStatus::Optimal => {
@@ -2424,8 +2465,13 @@ mod tests {
             row_starts: &[],
             row_cols: &[],
             row_vals: &[],
+            all_vals_finite_nz: true,
+            nonzero_obj_cols: None,
         };
-        let (rc, db, _) = compute_unscaled_rc_and_safe_dual_stats(&safe_in, &clamped_y, true);
+        let mut scratch = SafeDualScratch::default();
+        let (db, _) =
+            eval_unscaled_rc_and_safe_dual_into(&safe_in, &clamped_y, true, true, &mut scratch);
+        let rc = &scratch.rc;
         assert!((rc[0] - 2.0).abs() < 1e-15);
         assert!(
             db.is_some_and(|v| (v - 2.0).abs() < 1e-12),

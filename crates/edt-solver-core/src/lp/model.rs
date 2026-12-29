@@ -49,6 +49,10 @@ pub struct ScaledLpModel {
     base_max_abs_cost: f64,
     base_lb: Vec<f64>,
     base_ub: Vec<f64>,
+
+    // Immutable metadata for zero-branch safe dual evaluation.
+    all_orig_vals_finite_nz: bool,
+    nonzero_obj_cols: Vec<u32>,
 }
 
 impl LpProblem {
@@ -143,7 +147,7 @@ impl ScaledLpModel {
         std::mem::size_of::<Self>()
             + vec_f64 * f64_sz
             + vec_usize * usize_sz
-            + self.row_cols.len() * std::mem::size_of::<u32>()
+            + (self.row_cols.len() + self.nonzero_obj_cols.len()) * std::mem::size_of::<u32>()
     }
 
     /// Constructs a shared immutable [`ScaledLpModel`] with optional power-of-two Ruiz scaling.
@@ -163,6 +167,14 @@ impl ScaledLpModel {
         let row_vals = build_scaled_csr_vals(lp, &row_scale, &col_scale);
         let (base_lb, base_ub, base_cost, base_max_abs_cost) =
             build_base_bounds_and_costs(lp, &row_scale, &col_scale);
+        let all_orig_vals_finite_nz = lp.col_vals.iter().all(|v| v.is_finite() && *v != 0.0)
+            && lp.row_vals.iter().all(|v| v.is_finite() && *v != 0.0);
+        let nonzero_obj_cols: Vec<u32> = lp
+            .obj
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &c)| (c != 0.0 || !c.is_finite()).then_some(j as u32))
+            .collect();
 
         Arc::new(Self {
             orig_sense: lp.orig_sense,
@@ -191,6 +203,8 @@ impl ScaledLpModel {
             base_max_abs_cost,
             base_lb,
             base_ub,
+            all_orig_vals_finite_nz,
+            nonzero_obj_cols,
         })
     }
 
@@ -388,6 +402,20 @@ impl ScaledLpModel {
     #[must_use]
     pub fn base_ub(&self) -> &[f64] {
         &self.base_ub
+    }
+
+    /// Whether every unscaled matrix entry in CSC/CSR is finite and nonzero.
+    #[inline]
+    #[must_use]
+    pub const fn all_orig_vals_finite_nz(&self) -> bool {
+        self.all_orig_vals_finite_nz
+    }
+
+    /// Structural column indices whose unscaled objective coefficient is nonzero or non-finite.
+    #[inline]
+    #[must_use]
+    pub fn nonzero_obj_cols(&self) -> &[u32] {
+        &self.nonzero_obj_cols
     }
 
     /// Initial scaled structural lower bounds (`len == num_cols`).
