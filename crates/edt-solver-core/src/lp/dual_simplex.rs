@@ -843,7 +843,11 @@ impl DualSimplexSolver {
                         cleanup_attempts += 1;
                         let p1 = self.run_dual_phase_i(true);
                         if p1 != PhaseResult::Optimal {
-                            return p1;
+                            return if p1 == PhaseResult::Infeasible {
+                                PhaseResult::NumericalError
+                            } else {
+                                p1
+                            };
                         }
                     }
                     self.recompute_primal();
@@ -930,17 +934,17 @@ impl DualSimplexSolver {
                     cur_obj = self.current_min_obj();
                     continue;
                 }
-                // Extract unscaled Farkas dual ray `y_r = (-leaving_sign) * rho[r] * row_scale[r]`.
-                let ray_sign = -leaving_sign;
-                let mut ray: Vec<(usize, f64)> = Vec::with_capacity(self.rho.indices.len());
-                let row_scale = self.model.row_scale();
-                for (&r, &val) in self.rho.indices.iter().zip(self.rho.values.iter()) {
-                    let yr = ray_sign * val * row_scale[r];
-                    if yr.abs() > 1e-12 && yr.is_finite() {
-                        ray.push((r, yr));
-                    }
-                }
-                if !ray.is_empty() {
+                if !self.in_phase_i {
+                    let Some(ray) = try_certify_farkas_infeasible(
+                        &self.model,
+                        &self.cur_col_lb,
+                        &self.cur_col_ub,
+                        &self.rho,
+                        leaving_sign,
+                        &mut self.farkas_scratch,
+                    ) else {
+                        return PhaseResult::NumericalError;
+                    };
                     self.last_farkas_ray = Some(ray);
                 }
                 return PhaseResult::Infeasible;
