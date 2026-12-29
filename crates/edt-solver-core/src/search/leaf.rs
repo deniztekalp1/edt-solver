@@ -577,6 +577,8 @@ mod tests {
             metrics: SearchMetrics::start(),
             trace: &mut trace_log,
             root_min_dual: f64::NEG_INFINITY,
+            reduced_obj_lattice: None,
+            certified_root_min_dual: None,
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,

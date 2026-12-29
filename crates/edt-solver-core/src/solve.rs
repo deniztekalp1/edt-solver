@@ -948,4 +948,379 @@ mod tests {
             );
         }
     }
+
+    fn cyclic_triple_problem(
+        name: &str,
+        sense: ObjSense,
+        step: f64,
+        offset: f64,
+        with_cont_obj_var: bool,
+    ) -> MipProblem {
+        let n = match sense {
+            ObjSense::Minimize => 10usize,
+            ObjSense::Maximize => 8usize,
+        };
+        let mut vars: Vec<Variable> = (0..n)
+            .map(|i| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: if with_cont_obj_var { 0.0 } else { step },
+            })
+            .collect();
+        let mut rows: Vec<ConstraintRow> = (0..n)
+            .map(|i| {
+                let cols = vec![
+                    ColIdx(i as u32),
+                    ColIdx(((i + 1) % n) as u32),
+                    ColIdx(((i + 2) % n) as u32),
+                ];
+                match sense {
+                    ObjSense::Minimize => ConstraintRow {
+                        name: format!("t{i}"),
+                        sense: RowSense::Ge,
+                        lhs: 1.0,
+                        rhs: f64::INFINITY,
+                        cols,
+                        vals: vec![1.0, 1.0, 1.0],
+                    },
+                    ObjSense::Maximize => ConstraintRow {
+                        name: format!("t{i}"),
+                        sense: RowSense::Le,
+                        lhs: f64::NEG_INFINITY,
+                        rhs: 1.0,
+                        cols,
+                        vals: vec![1.0, 1.0, 1.0],
+                    },
+                }
+            })
+            .collect();
+        let prob_offset = if with_cont_obj_var {
+            vars.push(Variable {
+                name: "z".to_string(),
+                var_type: VarType::Continuous,
+                lb: f64::NEG_INFINITY,
+                ub: f64::INFINITY,
+                obj: 1.0,
+            });
+            let mut cols: Vec<ColIdx> = (0..n).map(|i| ColIdx(i as u32)).collect();
+            let mut vals: Vec<f64> = vec![-step; n];
+            cols.push(ColIdx(n as u32));
+            vals.push(1.0);
+            rows.push(ConstraintRow {
+                name: "obj_def".to_string(),
+                sense: RowSense::Eq,
+                lhs: offset,
+                rhs: offset,
+                cols,
+                vals,
+            });
+            0.0
+        } else {
+            offset
+        };
+        MipProblem::new(
+            name.to_string(),
+            "obj".to_string(),
+            sense,
+            prob_offset,
+            vars,
+            rows,
+        )
+    }
+
+    fn toggles_without_cuts() -> SolverToggles {
+        let mut t = SolverToggles::default();
+        for c in [
+            Component::Cmir,
+            Component::FlowCover,
+            Component::KnapsackCover,
+            Component::CliqueCuts,
+            Component::ImpliedBoundCuts,
+            Component::ZeroHalf,
+            Component::McfCuts,
+            Component::Gmi,
+        ] {
+            t.disable(c);
+        }
+        t
+    }
+
+    fn assert_cyclic_triple_root_lattice(
+        sense: ObjSense,
+        step: f64,
+        offset: f64,
+        with_cont_z: bool,
+    ) {
+        let expected_int_sum = match sense {
+            ObjSense::Minimize => 4.0,
+            ObjSense::Maximize => 2.0,
+        };
+        let expected_opt = expected_int_sum * step + offset;
+        let prob = cyclic_triple_problem("triple_lat", sense, step, offset, with_cont_z);
+        let mut dbg_vals = match sense {
+            ObjSense::Minimize => vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+            ObjSense::Maximize => vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        };
+        if with_cont_z {
+            dbg_vals.push(expected_opt);
+        }
+        let dbg = DebugSolution::new(dbg_vals, 1e-6);
+
+        let out_default = solve_mip(
+            &prob,
+            &SolveConfig {
+                debug_solution: Some(dbg.clone()),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out_default.stats.status, SolveStatus::Optimal);
+        assert_eq!(
+            out_default.stats.nodes, 1,
+            "sense={sense:?} step={step} offset={offset} cont_z={with_cont_z}: expected root optimality in 1 node"
+        );
+        let pb = out_default.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!(
+            (pb - expected_opt).abs() < 1e-6,
+            "expected opt {expected_opt}, got {pb}"
+        );
+
+        let no_cuts = toggles_without_cuts();
+        let out_no_cuts = solve_mip(
+            &prob,
+            &SolveConfig {
+                toggles: no_cuts.clone(),
+                debug_solution: Some(dbg.clone()),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out_no_cuts.stats.status, SolveStatus::Optimal);
+        assert_eq!(
+            out_no_cuts.stats.nodes, 1,
+            "sense={sense:?} step={step} offset={offset} cont_z={with_cont_z}: lattice must close root without cuts"
+        );
+        let rlp = out_no_cuts
+            .stats
+            .telemetry
+            .root_lp_bound
+            .unwrap_or(f64::NAN);
+        let before_cuts = out_no_cuts
+            .stats
+            .telemetry
+            .search
+            .root_bound_before_cuts
+            .unwrap_or(f64::NAN);
+        let after_cuts = out_no_cuts
+            .stats
+            .telemetry
+            .search
+            .root_bound_after_cuts
+            .unwrap_or(f64::NAN);
+        assert!((before_cuts - rlp).abs() < 1e-6);
+        assert!((after_cuts - rlp).abs() < 1e-6);
+        match sense {
+            ObjSense::Minimize => assert!(
+                rlp > expected_opt - step + 1e-5 * step && rlp < expected_opt - 1e-4 * step,
+                "raw root_lp_bound must stay strictly fractional below {expected_opt}, got {rlp}"
+            ),
+            ObjSense::Maximize => assert!(
+                rlp > expected_opt + 1e-4 * step && rlp < expected_opt + step - 1e-5 * step,
+                "raw root_lp_bound must stay strictly fractional above {expected_opt}, got {rlp}"
+            ),
+        }
+
+        if with_cont_z {
+            let mut no_cuts_no_lat = no_cuts;
+            no_cuts_no_lat.disable(Component::Lattice);
+            let out_no_lat = solve_mip(
+                &prob,
+                &SolveConfig {
+                    toggles: no_cuts_no_lat,
+                    debug_solution: Some(dbg),
+                    ..SolveConfig::default()
+                },
+            );
+            assert_eq!(out_no_lat.stats.status, SolveStatus::Optimal);
+            assert!(
+                out_no_lat.stats.nodes > 1,
+                "sense={sense:?} step={step} offset={offset}: disabling Lattice should require branching"
+            );
+        }
+    }
+
+    #[test]
+    fn root_lattice_closes_direct_and_continuous_obj_var_formulations_in_one_node() {
+        for (sense, step, offset) in [
+            (ObjSense::Minimize, 1.0, 0.0),
+            (ObjSense::Maximize, 1.0, 0.0),
+            (ObjSense::Minimize, 5.0, 0.25),
+            (ObjSense::Maximize, 5.0, 17.5),
+            (ObjSense::Minimize, 3.0, 17.5),
+            (ObjSense::Maximize, 3.0, 0.25),
+        ] {
+            for with_cont_z in [false, true] {
+                assert_cyclic_triple_root_lattice(sense, step, offset, with_cont_z);
+            }
+        }
+    }
+
+    #[test]
+    fn surviving_continuous_objective_term_is_not_falsely_lattice_rounded() {
+        let mut vars: Vec<Variable> = (0..5)
+            .map(|i| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            })
+            .collect();
+        vars.push(Variable {
+            name: "y".to_string(),
+            var_type: VarType::Continuous,
+            lb: 0.0,
+            ub: 1.0,
+            obj: 0.5,
+        });
+        let mut rows: Vec<ConstraintRow> = (0..5)
+            .map(|i| ConstraintRow {
+                name: format!("e{i}"),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(i as u32), ColIdx(((i + 1) % 5) as u32)],
+                vals: vec![1.0, 1.0],
+            })
+            .collect();
+        rows.push(ConstraintRow {
+            name: "link_y".to_string(),
+            sense: RowSense::Ge,
+            lhs: 2.2,
+            rhs: f64::INFINITY,
+            cols: vec![
+                ColIdx(0),
+                ColIdx(1),
+                ColIdx(2),
+                ColIdx(3),
+                ColIdx(4),
+                ColIdx(5),
+            ],
+            vals: vec![0.6, 0.6, 0.6, 0.6, 0.6, 1.0],
+        });
+        let prob = MipProblem::new(
+            "cont_term_fractional_opt".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let dbg = DebugSolution::new(vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.4], 1e-6);
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                debug_solution: Some(dbg),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::Optimal);
+        let pb = out.stats.primal_bound.unwrap_or(f64::NAN);
+        let db = out.stats.dual_bound.unwrap_or(f64::NAN);
+        assert!((pb - 3.2).abs() < 1e-5, "expected opt 3.2, got {pb}");
+        assert!(db <= 3.2 + 1e-5, "dual bound must not exceed 3.2, got {db}");
+    }
+
+    #[test]
+    fn near_integral_coefficient_on_large_domain_does_not_round_falsely() {
+        let prob = MipProblem::new(
+            "near_int_large_domain".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 1e9,
+                    obj: 1.000_000_000_5,
+                },
+                Variable {
+                    name: "y".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 2.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 2_000_000_001.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![2.0, 1.0],
+            }],
+        );
+        let expected = 1_000_000_002.5_f64;
+        let dbg = DebugSolution::new(vec![1_000_000_000.0, 1.0], 1e-6);
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                debug_solution: Some(dbg),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::Optimal);
+        let pb = out.stats.primal_bound.unwrap_or(f64::NAN);
+        let db = out.stats.dual_bound.unwrap_or(f64::NAN);
+        assert!(
+            (pb - expected).abs() < 1e-3,
+            "expected {expected}, got {pb}"
+        );
+        assert!(
+            db <= expected + 1e-3,
+            "dual bound must not round past half-integer {expected}, got {db}"
+        );
+    }
+
+    #[test]
+    fn external_primal_cutoff_within_rel_gap_tol_does_not_falsely_return_infeasible() {
+        let prob = cyclic_triple_problem(
+            "cutoff_rel_gap_min",
+            ObjSense::Minimize,
+            1.0,
+            999_996.0,
+            false,
+        );
+        let opt = 1_000_000.0_f64;
+        let cutoff = opt + 5e-7 * opt.abs();
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                initial_primal_cutoff: Some(cutoff),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(
+            out.stats.status,
+            SolveStatus::Optimal,
+            "cutoff {cutoff} strictly above feasible opt {opt} must not falsely fathom as Infeasible"
+        );
+        assert!(out.solution.is_some());
+        let pb = out.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!((pb - opt).abs() < 1e-6, "expected {opt}, got {pb}");
+
+        let tight_cutoff = opt - 0.5;
+        let out_infeas = solve_mip(
+            &prob,
+            &SolveConfig {
+                initial_primal_cutoff: Some(tight_cutoff),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out_infeas.stats.status, SolveStatus::Infeasible);
+        assert!(out_infeas.solution.is_none());
+    }
 }

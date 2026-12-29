@@ -4,7 +4,6 @@ use super::heuristics::try_rounding_heuristic;
 use super::rins_two_round::run_root_rins_two_round;
 use super::root::{RootEnv, RootIterData, RootState};
 use super::root_heuristics::{heur_time_scale, run_root_lp_heur};
-use super::types::gap_closed;
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
 use crate::work::{WorkStopGuard, current};
@@ -64,11 +63,7 @@ pub(super) fn dispatch(
     if stalled(iter.initial_incumbent, st.inc.verified_min_obj()) {
         run_root_rins_two_round(env, st, iter, restart, deadline);
     }
-    if st
-        .inc
-        .min_obj()
-        .is_some_and(|p| gap_closed(p, st.root_min_dual))
-    {
+    if st.root_bound_fathoms() {
         return 0;
     }
     deadline.saturating_sub(current()).min(dive)
