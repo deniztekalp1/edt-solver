@@ -14,7 +14,7 @@ use crate::search::restart::{
 };
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::maybe_separate_tree_cuts_parallel;
-use crate::search::types::{SearchNode, gap_closed};
+use crate::search::types::SearchNode;
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::SolveStatus;
 
@@ -76,20 +76,14 @@ fn handle_worker_failure(
 fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
     if let Some(p_node) = st.active_plunge.take() {
         st.plunge_steps = 0;
-        if st
-            .inc
-            .min_obj()
-            .is_none_or(|best_min| !gap_closed(best_min, p_node.dual_bound))
-        {
+        if !st.inc.bound_fathoms(p_node.dual_bound) {
             return Some(p_node);
         }
         st.record_pruned_node_weight(p_node.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
     }
     let top = st.open_nodes.pop()?;
-    if let Some(best_min) = st.inc.min_obj()
-        && gap_closed(best_min, top.dual_bound)
-    {
+    if st.inc.bound_fathoms(top.dual_bound) {
         st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
         st.record_pruned_node_weight(top.depth);
         while let Some(n2) = st.open_nodes.pop() {
@@ -111,11 +105,7 @@ fn fill_virtual_slots(
             break;
         }
         if let Some(node) = st.carried_plunge[v].take() {
-            if st
-                .inc
-                .min_obj()
-                .is_none_or(|best_min| !gap_closed(best_min, node.dual_bound))
-            {
+            if !st.inc.bound_fathoms(node.dual_bound) {
                 occupied.push((v, node));
                 continue;
             }
@@ -189,8 +179,7 @@ pub(super) fn run_parallel_batch_step(
         env.budget,
         st.metrics.lp_iters,
         env.config.seed,
-        st.inc.min_obj(),
-        env.obj_is_integral,
+        st.inc.lp_dual_cutoff(env.obj_is_integral),
     );
     let rem_global_work = env
         .budget
@@ -429,11 +418,7 @@ fn merge_optimal_step(
             false
         }
         OptimalStepOutcome::Branched(mut sibling) => {
-            if st
-                .inc
-                .min_obj()
-                .is_some_and(|bm| gap_closed(bm, sibling.dual_bound))
-            {
+            if st.inc.bound_fathoms(sibling.dual_bound) {
                 st.record_pruned_node_weight(sibling.depth);
                 st.metrics.telemetry.search.nodes_pruned_bound += 1;
             } else {
@@ -453,11 +438,7 @@ fn store_carried_plunge(
     steps_plunged: u32,
 ) {
     assign_node_id(st, &mut carry);
-    if st
-        .inc
-        .min_obj()
-        .is_some_and(|bm| gap_closed(bm, carry.dual_bound))
-    {
+    if st.inc.bound_fathoms(carry.dual_bound) {
         st.record_pruned_node_weight(carry.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
         st.carry_steps[slot_idx] = 0;
@@ -753,7 +734,8 @@ mod tests {
             max_activity,
             activity: Arc::new(activity),
             pseudocosts,
-            inc_min_snap: None,
+            primal_bound: None,
+            min_obj_offset: 0.0,
             obj_prop: Arc::clone(&st.obj_prop.model),
             conflict_graph: None,
             obj_cutoff: None,
@@ -819,7 +801,8 @@ mod tests {
                 max_activity,
                 activity: Arc::new(activity),
                 pseudocosts: Arc::new(st.pseudocosts.clone()),
-                inc_min_snap: None,
+                primal_bound: None,
+                min_obj_offset: 0.0,
                 obj_prop: Arc::clone(&st.obj_prop.model),
                 conflict_graph: None,
                 obj_cutoff: None,

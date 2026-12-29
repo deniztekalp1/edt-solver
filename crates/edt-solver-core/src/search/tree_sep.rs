@@ -14,7 +14,7 @@ use crate::search::tree_cuts::{
     BasisResolveKind, ParallelSepCandidate, apply_lp_epoch_transition, compact_due_aged_cuts,
     record_basis_migration_tel,
 };
-use crate::search::types::{SearchNode, gap_closed, node_safe_dual, to_min_obj};
+use crate::search::types::{SearchNode, node_safe_dual, to_min_obj};
 use crate::search::{TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
@@ -299,8 +299,7 @@ fn resolve_after_tree_cuts(
         env.budget,
         st.metrics.lp_iters,
         env.config.seed.wrapping_add(st.nodes_processed),
-        st.inc.min_obj(),
-        env.obj_is_integral,
+        st.inc.lp_dual_cutoff(env.obj_is_integral),
     );
     let lp_mark = ProfileMark::start();
     let lp_out = solve_node_lp_with_retry(
@@ -361,11 +360,7 @@ fn resolve_after_tree_cuts(
             *lp_sol = lp_out.sol;
             *node_lp_min_obj = new_obj;
             *node_safe_min_dual = new_safe;
-            let act = if st
-                .inc
-                .min_obj()
-                .is_some_and(|bm| gap_closed(bm, *node_safe_min_dual))
-            {
+            let act = if st.inc.bound_fathoms(*node_safe_min_dual) {
                 TreeSepAction::PrunedByBound
             } else {
                 TreeSepAction::Tightened

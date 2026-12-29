@@ -21,7 +21,7 @@ use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
 use crate::search::types::{
-    CutHook, CutHookArgs, SearchOutput, is_integer_feasible, round_min_dual,
+    CutHook, CutHookArgs, SearchOutput, is_integer_feasible, round_min_dual, to_min_obj,
 };
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
@@ -54,10 +54,10 @@ pub(super) fn run_root_rc_fix_loop(
             break;
         }
         let rc_mark = ProfileMark::start();
-        let dbg_better = st
-            .debug_sol
-            .as_ref()
-            .filter(|dbg| dbg.min_obj(env.orig_problem) < best_min - 1e-5);
+        let dbg_better = st.debug_sol.as_ref().filter(|dbg| {
+            st.inc
+                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+        });
         let rc_fixed = if let Some(exact_dual) = iter.root_sol.safe_dual_bound {
             let rc_in = RcFixInput {
                 reduced: &st.reduced,
@@ -79,17 +79,11 @@ pub(super) fn run_root_rc_fix_loop(
             st.metrics
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
-            return Err(st.finish_root_bound_closed(&iter.lp, env.budget));
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget, true));
         }
 
-        let obj_fixed = run_root_obj_prop_step(
-            env,
-            st,
-            iter,
-            fbbt,
-            (&mut prop_lb, &mut prop_ub),
-            (best_min, rc_mark),
-        )?;
+        let obj_fixed =
+            run_root_obj_prop_step(env, st, iter, fbbt, (&mut prop_lb, &mut prop_ub), rc_mark)?;
 
         let fixed = rc_fixed + obj_fixed;
         if fixed == 0 {
@@ -108,7 +102,7 @@ pub(super) fn run_root_rc_fix_loop(
             break;
         }
         if st.root_bound_fathoms() {
-            return Err(st.finish_root_bound_closed(&iter.lp, env.budget));
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget, false));
         }
 
         if restart_idx < MAX_ROOT_RESTARTS
@@ -124,7 +118,7 @@ pub(super) fn run_root_rc_fix_loop(
             return Err(early);
         }
         if st.root_bound_fathoms() {
-            return Err(st.finish_root_bound_closed(&iter.lp, env.budget));
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget, false));
         }
     }
     ensure_root_conflict_graph(env, st, iter);
@@ -147,13 +141,15 @@ fn run_root_obj_prop_step(
     iter: &RootIterData,
     fbbt: &mut FbbtWork,
     prop_bounds: (&mut [f64], &mut [f64]),
-    pass_ctx: (f64, ProfileMark),
+    rc_mark: ProfileMark,
 ) -> Result<usize, Box<SearchOutput>> {
-    let (best_min, rc_mark) = pass_ctx;
     if !env.config.toggles.is_enabled(Component::ObjProp) {
         return Ok(0);
     }
-    let Some(cutoff) = ObjCutoff::from_incumbent(best_min, env.obj_lattice, env.obj_is_integral)
+    let Some(pb) = st.inc.primal_bound() else {
+        return Ok(0);
+    };
+    let Some(cutoff) = ObjCutoff::from_primal_bound(pb, env.obj_lattice, env.obj_is_integral)
     else {
         return Ok(0);
     };
@@ -176,10 +172,10 @@ fn run_root_obj_prop_step(
     );
     st.metrics.telemetry.search.obj_prop_calls += out.calls;
     st.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
-    let dbg_better = st
-        .debug_sol
-        .as_ref()
-        .filter(|dbg| dbg.min_obj(env.orig_problem) < best_min - 1e-5);
+    let dbg_better = st.debug_sol.as_ref().filter(|dbg| {
+        st.inc
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    });
     match out.status {
         ObjPropStatus::CutoffPruned => {
             paranoia_assert_node_not_pruned(dbg_better.is_some(), "root_obj_prop_cutoff_pruned");
@@ -187,7 +183,7 @@ fn run_root_obj_prop_step(
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
             st.metrics.telemetry.search.obj_prop_pruned += 1;
-            Err(st.finish_root_bound_closed(&iter.lp, env.budget))
+            Err(st.finish_root_bound_closed(&iter.lp, env.budget, true))
         }
         ObjPropStatus::Feasible { cutoff_tightened } if cutoff_tightened => {
             if let Some(dbg) = dbg_better {
@@ -240,7 +236,7 @@ fn resolve_rc_lp_step(
         .lp
         .merge(&iter.lp_solver.take_telemetry());
     match next_sol.status {
-        LpStatus::Infeasible => Err(st.finish_root_bound_closed(&iter.lp, env.budget)),
+        LpStatus::Infeasible => Err(st.finish_root_bound_closed(&iter.lp, env.budget, true)),
         LpStatus::Optimal => {
             iter.root_sol = next_sol;
             if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
@@ -290,7 +286,7 @@ fn run_rc_recut_and_rins(
         return Some(early);
     }
     if st.root_bound_fathoms() {
-        return Some(st.finish_root_bound_closed(&iter.lp, env.budget));
+        return Some(st.finish_root_bound_closed(&iter.lp, env.budget, false));
     }
     run_rc_rins_dive(env, st, iter, rc_pass);
     None
@@ -326,7 +322,8 @@ fn run_rc_recut(
         final_lp: &mut final_lp,
         cut_cache: &mut st.cut_cache,
         model_generation: st.model_generation,
-        cur_inc_min_obj: st.inc.min_obj(),
+        cur_primal_bound: st.inc.primal_bound(),
+        min_obj_offset: st.inc.min_obj_offset(),
         use_cutoff_scope: true,
         root_lp_work: iter.root_lp_work,
         round_heur: None,
@@ -371,8 +368,34 @@ fn run_rc_recut(
         st.metrics.drain_lp(&mut iter.lp_solver);
         sol
     };
-    if matches!(after_c.status, LpStatus::Infeasible | LpStatus::DualCutoff) {
-        return Some(st.finish_root_bound_closed(&iter.lp, env.budget));
+    handle_rc_recut_lp_result(env, st, iter, after_c, best_min)
+}
+
+fn handle_rc_recut_lp_result(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    after_c: crate::lp::LpSolution,
+    best_min: f64,
+) -> Option<Box<SearchOutput>> {
+    if after_c.status == LpStatus::Infeasible {
+        return Some(st.finish_root_bound_closed(&iter.lp, env.budget, true));
+    }
+    if after_c.status == LpStatus::DualCutoff {
+        if let Some(db) = after_c.safe_dual_bound {
+            let db_min = db.to_min(env.orig_problem.obj_sense).value();
+            if st
+                .inc
+                .primal_bound()
+                .is_some_and(|pb| pb.fathoms_min_dual_with_offset(db_min, st.inc.min_obj_offset()))
+            {
+                let clamped = round_min_dual(db_min, env.obj_is_integral).min(best_min);
+                st.root_min_dual = st.root_min_dual.max(clamped);
+                st.record_certified_root_dual(env, Some(db), true);
+                return Some(st.finish_root_bound_closed(&iter.lp, env.budget, false));
+            }
+        }
+        return None;
     }
     if after_c.status == LpStatus::Optimal {
         iter.root_sol = after_c;
@@ -471,11 +494,11 @@ pub(super) fn try_root_restart(
     {
         return RestartAction::Proceed;
     }
-    let Some(best_min) = st.inc.min_obj() else {
+    if st.inc.primal_bound().is_none() {
         return RestartAction::Proceed;
-    };
+    }
     if st.root_bound_fathoms() {
-        return RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget));
+        return RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget, false));
     }
 
     let rp_mark = ProfileMark::start();
@@ -487,7 +510,10 @@ pub(super) fn try_root_restart(
     let sub_dbg = st
         .debug_sol
         .as_ref()
-        .filter(|d| d.min_obj(env.orig_problem) < best_min - 1e-5)
+        .filter(|d| {
+            st.inc
+                .debug_sol_is_strictly_better(d.min_obj(env.orig_problem))
+        })
         .map(|d| d.project(&st.map.reduced_to_orig));
     let re_pre = presolve_mip_with_options(
         &tightened,
@@ -500,7 +526,7 @@ pub(super) fn try_root_restart(
         .record(ProfileComponent::RootRestartPresolve, rp_mark);
     match re_pre.status {
         PresolveStatus::Infeasible => {
-            RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget))
+            RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget, true))
         }
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
@@ -514,7 +540,7 @@ pub(super) fn try_root_restart(
                     st.trace,
                 );
             }
-            RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget))
+            RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget, true))
         }
         PresolveStatus::Reduced => {
             if re_pre.reduced.num_vars() < st.reduced.num_vars() {
@@ -552,6 +578,10 @@ fn apply_root_restart_model(
     }
     st.map = new_map;
     st.reduced = re_pre.reduced;
+    st.inc.set_min_obj_offset(to_min_obj(
+        env.orig_problem.obj_sense,
+        st.reduced.obj_offset,
+    ));
     st.refresh_reduced_obj_lattice(env);
     st.init_conflicts = re_pre.binary_conflicts;
     st.conflict_graph = None;

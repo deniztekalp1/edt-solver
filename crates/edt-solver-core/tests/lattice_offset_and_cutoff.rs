@@ -1,11 +1,3 @@
-//! Behavioral regression tests for objective-offset invariance and cutoff-only pruning.
-//!
-//! Covers:
-//! 1. Exact optimality under large objective offsets (both within and above `1e9` scaling caps),
-//!    unit/non-unit lattices, `Minimize`/`Maximize`, and continuous-objective-variable formulations.
-//! 2. Cutoff-only (`initial_primal_cutoff`) soundness across root, multi-node B&B, integral leaves,
-//!    `ObjProp`, strong branching, and parallel B&B (`threads: 2`).
-
 use edt_solver_core::budget::Budget;
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::lp::LpMethod;
@@ -102,8 +94,6 @@ const COVERING_REPRO_ROWS: &[(f64, &[u32], &[f64])] = &[
     (9.0,  &[2, 4, 5, 6, 13, 14, 17, 21],                  &[1., 1., 3., 5., 2., 4., 3., 2.]),
 ];
 
-/// Exact matrix from `tests/regressions/large_offset_lattice_false_opt.mps`.
-/// Base optimum (Minimize, step=1, offset=0) is `21.0`.
 fn build_covering_repro_mip(sense: ObjSense, step: f64, offset: f64) -> MipProblem {
     let base_obj: [f64; 25] = [
         1.0, 3.0, 3.0, 1.0, 2.0, 3.0, 2.0, 3.0, 3.0, 1.0, 3.0, 1.0, 2.0, 2.0, 3.0, 1.0, 1.0, 3.0,
@@ -147,8 +137,6 @@ fn build_covering_repro_mip(sense: ObjSense, step: f64, offset: f64) -> MipProbl
     )
 }
 
-/// Converts `orig` into an equivalent MIP where the objective is carried by a continuous variable
-/// `z = offset + sum c_i x_i` (preventing lattice detection and offset shifting).
 fn to_continuous_obj_var_formulation(orig: &MipProblem) -> MipProblem {
     let n = orig.num_vars();
     let mut vars = orig.vars.clone();

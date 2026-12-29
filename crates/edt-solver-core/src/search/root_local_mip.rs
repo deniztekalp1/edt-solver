@@ -17,7 +17,7 @@ use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
-use crate::search::types::{SearchOutput, gap_closed};
+use crate::search::types::{SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice};
 use crate::stats::{HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
 use crate::toggles::Component;
 
@@ -172,10 +172,16 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
 ) -> Option<Box<SearchOutput>> {
-    let inc_min = st.inc.min_obj()?;
+    let inc_min = st.inc.verified_min_obj()?;
     let inc_orig = st.inc.orig_obj()?;
     let triv_min = trivial_min_dual_bound(lp)?;
-    if !gap_closed(inc_min, triv_min) {
+    let closed = if st.reduced_obj_lattice.is_some() {
+        let rounded = round_min_dual_to_lattice(triv_min, st.reduced_obj_lattice);
+        certified_lattice_optimal(inc_min, rounded, st.reduced_obj_lattice)
+    } else {
+        st.inc.bound_fathoms(triv_min)
+    };
+    if !closed {
         return None;
     }
     let dual_min = triv_min.min(inc_min);

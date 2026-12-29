@@ -27,7 +27,8 @@ pub(crate) struct CutLoopProfileCtx<'a, 'b, 'c> {
     pub(crate) shadow: Option<&'a mut ShadowCutPool>,
     pub(crate) final_lp: Option<&'a mut Option<ReusableLp>>,
     pub(crate) model_generation: u64,
-    pub(crate) cur_inc_min_obj: Option<f64>,
+    pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
+    pub(crate) min_obj_offset: f64,
     pub(crate) use_cutoff_scope: bool,
     pub(crate) round_heur: Option<RoundHeurHook<'c>>,
 }
@@ -142,8 +143,8 @@ pub(super) fn finish_optimal_round(
 
     if ctx.cutoff_enabled
         && pctx
-            .cur_inc_min_obj
-            .is_some_and(|inc| cut_gap_closed(inc, safe_dual, ctx.obj_sense))
+            .cur_primal_bound
+            .is_some_and(|pb| cut_gap_closed(pb, safe_dual, ctx.obj_sense, pctx.min_obj_offset))
     {
         return Some(RootCutStopReason::GapClosed);
     }
@@ -197,8 +198,11 @@ fn run_inter_round_heur(
         trace: pctx.trace.as_deref_mut(),
     };
     let fb = cb(&mut req);
-    pctx.cur_inc_min_obj = fb.inc_min_obj;
-    if let Some(inc_min) = fb.inc_min_obj {
+    pctx.cur_primal_bound = fb.primal_bound;
+    if let Some(inc_min) = fb
+        .primal_bound
+        .and_then(crate::types::PrimalBound::verified_min_obj)
+    {
         pctx.primal_orig = Some(lp.to_orig_obj(inc_min));
     }
     fb.gap_closed && ctx.cutoff_enabled
@@ -237,7 +241,7 @@ fn solve_cut_round_lp(
         .toggles
         .is_enabled(Component::CutIncumbentCutoff)
     {
-        cut_dual_cutoff(pctx.cur_inc_min_obj)
+        cut_dual_cutoff(pctx.cur_primal_bound)
     } else {
         None
     };
@@ -298,9 +302,14 @@ fn handle_cut_round_outcome(
             CutRoundFlow::ReturnEarly(RootCutStopReason::Infeasible)
         }
         LpStatus::DualCutoff => {
-            let certified = pctx
-                .cur_inc_min_obj
-                .is_some_and(|inc| cut_gap_closed(inc, sol.safe_dual_bound, opt_ctx.obj_sense));
+            let certified = pctx.cur_primal_bound.is_some_and(|pb| {
+                cut_gap_closed(
+                    pb,
+                    sol.safe_dual_bound,
+                    opt_ctx.obj_sense,
+                    pctx.min_obj_offset,
+                )
+            });
             state.total_applied += applied.added;
             state.cut_families.extend_from_slice(&applied.row_families);
             record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, 0.0);
@@ -794,7 +803,8 @@ mod tests {
             shadow: None,
             final_lp: None,
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: None,
         };
@@ -866,7 +876,8 @@ mod tests {
             shadow: None,
             final_lp: None,
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: None,
         };
@@ -926,7 +937,8 @@ mod tests {
                 shadow: None,
                 final_lp: None,
                 model_generation: 0,
-                cur_inc_min_obj: None,
+                cur_primal_bound: None,
+                min_obj_offset: 0.0,
                 use_cutoff_scope: false,
                 round_heur: None,
             };
@@ -1027,7 +1039,8 @@ mod tests {
             shadow: None,
             final_lp: None,
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: None,
         };

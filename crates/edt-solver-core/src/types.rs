@@ -86,15 +86,108 @@ pub struct OrigObj(pub f64);
 pub(crate) const ABS_GAP_TOL: f64 = 1e-6;
 pub(crate) const REL_GAP_TOL: f64 = 1e-6;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PrimalBound {
+    Verified(f64),
+    CutoffOnly(f64),
+}
+
+impl PrimalBound {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn min_obj(self) -> f64 {
+        match self {
+            Self::Verified(v) | Self::CutoffOnly(v) => v,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn verified_min_obj(self) -> Option<f64> {
+        match self {
+            Self::Verified(v) => Some(v),
+            Self::CutoffOnly(_) => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn fathoms_min_dual_with_offset(self, dual_min_bound: f64, min_offset: f64) -> bool {
+        match self {
+            Self::Verified(inc_min) => {
+                min_obj_gap_closed_with_offset(inc_min, dual_min_bound, min_offset)
+            }
+            Self::CutoffOnly(c) => {
+                c.is_finite() && dual_min_bound.is_finite() && dual_min_bound >= c - 1e-9
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn cutoff_rejects_candidate(self, cand_min_obj: f64) -> bool {
+        matches!(self, Self::CutoffOnly(c) if c.is_finite() && cand_min_obj >= c - 1e-9)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn lp_dual_cutoff(self, obj_is_integral: bool) -> f64 {
+        match self {
+            Self::Verified(b) => {
+                if obj_is_integral {
+                    b - 0.999
+                } else {
+                    b - ABS_GAP_TOL * 0.5
+                }
+            }
+            Self::CutoffOnly(c) => c,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn cut_dual_cutoff(self) -> f64 {
+        match self {
+            Self::Verified(b) => b - 5e-7,
+            Self::CutoffOnly(c) => c,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn debug_sol_is_strictly_better(self, dbg_min_obj: f64) -> bool {
+        match self {
+            Self::Verified(b) => dbg_min_obj < b - 1e-5,
+            Self::CutoffOnly(c) => dbg_min_obj < c - 1e-9,
+        }
+    }
+}
+
 #[inline]
 #[must_use]
-pub(crate) fn min_obj_gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
+pub(crate) fn min_obj_gap_closed_with_offset(
+    inc_min_obj: f64,
+    dual_min_bound: f64,
+    min_offset: f64,
+) -> bool {
     if !inc_min_obj.is_finite() || !dual_min_bound.is_finite() {
         return false;
     }
+    let off = if min_offset.is_finite() {
+        min_offset
+    } else {
+        0.0
+    };
     let diff = inc_min_obj - dual_min_bound;
-    let tol = ABS_GAP_TOL.max(REL_GAP_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
+    let scale = (inc_min_obj - off).abs().max((dual_min_bound - off).abs());
+    let tol = ABS_GAP_TOL.max(REL_GAP_TOL * scale);
     diff <= tol
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn min_obj_gap_closed(inc_min_obj: f64, dual_min_bound: f64) -> bool {
+    min_obj_gap_closed_with_offset(inc_min_obj, dual_min_bound, 0.0)
 }
 
 impl OrigObj {
@@ -295,5 +388,29 @@ mod tests {
             Some(8.0),
             Some(sol),
         );
+    }
+
+    #[test]
+    fn primal_bound_separates_verified_and_cutoff_only_fathoming_and_offsets() {
+        let verified = PrimalBound::Verified(1_000_022.0);
+        assert_eq!(verified.verified_min_obj(), Some(1_000_022.0));
+        assert!(verified.fathoms_min_dual_with_offset(1_000_021.0, 0.0));
+        assert!(!verified.fathoms_min_dual_with_offset(1_000_021.0, 1_000_000.0));
+        assert!(verified.fathoms_min_dual_with_offset(1_000_022.0, 1_000_000.0));
+        assert!(!verified.cutoff_rejects_candidate(1_000_022.0));
+        assert!((verified.lp_dual_cutoff(true) - 1_000_021.001).abs() < 1e-9);
+        assert!((verified.cut_dual_cutoff() - (1_000_022.0 - 5e-7)).abs() < 1e-9);
+
+        let cutoff = PrimalBound::CutoffOnly(138.00013);
+        assert_eq!(cutoff.verified_min_obj(), None);
+        assert!(!cutoff.fathoms_min_dual_with_offset(138.0, 0.0));
+        assert!(cutoff.fathoms_min_dual_with_offset(138.00013, 0.0));
+        assert!(!cutoff.cutoff_rejects_candidate(138.0));
+        assert!(cutoff.cutoff_rejects_candidate(138.00013));
+        assert_eq!(cutoff.lp_dual_cutoff(true), 138.00013);
+        assert_eq!(cutoff.lp_dual_cutoff(false), 138.00013);
+        assert_eq!(cutoff.cut_dual_cutoff(), 138.00013);
+        assert!(cutoff.debug_sol_is_strictly_better(138.0));
+        assert!(!cutoff.debug_sol_is_strictly_better(138.00013));
     }
 }

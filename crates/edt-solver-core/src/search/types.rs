@@ -7,8 +7,9 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::profiler::ComponentProfiler;
-#[allow(unused_imports)]
-pub use crate::reformulate::{ObjLattice, detect_exact_obj_lattice, round_min_dual_to_lattice};
+pub use crate::reformulate::{
+    ObjLattice, certified_lattice_optimal, detect_exact_obj_lattice, round_min_dual_to_lattice,
+};
 use crate::replay_trace::ReplayTrace;
 use crate::search::bound_chain::BoundChain;
 pub(super) use crate::search::telemetry::IncumbentTracker;
@@ -91,7 +92,8 @@ pub struct CutHookArgs<'a, 'b> {
     pub final_lp: &'a mut Option<ReusableLp>,
     pub cut_cache: &'a mut RootCutCache,
     pub model_generation: u64,
-    pub cur_inc_min_obj: Option<f64>,
+    pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
+    pub(crate) min_obj_offset: f64,
     pub use_cutoff_scope: bool,
     pub root_lp_work: u64,
     pub round_heur: Option<RoundHeurHook<'a>>,

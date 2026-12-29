@@ -158,7 +158,7 @@ impl std::fmt::Debug for RoundHeurRequest<'_, '_> {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RoundHeurFeedback {
-    pub inc_min_obj: Option<f64>,
+    pub(crate) primal_bound: Option<crate::types::PrimalBound>,
     pub gap_closed: bool,
 }
 
@@ -495,20 +495,27 @@ pub fn run_root_cut_loop(
         shadow: None,
         final_lp: None,
         model_generation: 0,
-        cur_inc_min_obj: None,
+        cur_primal_bound: None,
+        min_obj_offset: 0.0,
         use_cutoff_scope: false,
         round_heur: None,
     };
     run_root_cut_loop_profiled(env, lp, basis, &mut cache, initial_primal, &mut ctx)
 }
 
-fn cut_dual_cutoff(inc_min_obj: Option<f64>) -> Option<f64> {
-    inc_min_obj.map(|b| b - 5e-7)
+fn cut_dual_cutoff(primal_bound: Option<crate::types::PrimalBound>) -> Option<f64> {
+    primal_bound.map(crate::types::PrimalBound::cut_dual_cutoff)
 }
 
-fn cut_gap_closed(inc_min_obj: f64, safe_dual: Option<ExactLpDual>, sense: ObjSense) -> bool {
-    safe_dual
-        .is_some_and(|db| crate::types::min_obj_gap_closed(inc_min_obj, db.to_min(sense).value()))
+fn cut_gap_closed(
+    primal_bound: crate::types::PrimalBound,
+    safe_dual: Option<ExactLpDual>,
+    sense: ObjSense,
+    min_obj_offset: f64,
+) -> bool {
+    safe_dual.is_some_and(|db| {
+        primal_bound.fathoms_min_dual_with_offset(db.to_min(sense).value(), min_obj_offset)
+    })
 }
 
 #[cfg(test)]
@@ -2292,7 +2299,8 @@ mod tests {
             shadow: None,
             final_lp: None,
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: None,
         };
@@ -2455,7 +2463,8 @@ mod tests {
             shadow: None,
             final_lp: Some(&mut final_lp),
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: None,
         };
@@ -2606,7 +2615,8 @@ mod tests {
             shadow: None,
             final_lp: None,
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: None,
         };
@@ -2693,7 +2703,7 @@ mod tests {
         let mut cb = |_req: &mut RoundHeurRequest<'_, '_>| {
             cb_calls += 1;
             RoundHeurFeedback {
-                inc_min_obj: Some(-3.0),
+                primal_bound: Some(crate::types::PrimalBound::Verified(-3.0)),
                 gap_closed: true,
             }
         };
@@ -2707,7 +2717,8 @@ mod tests {
             shadow: None,
             final_lp: None,
             model_generation: 0,
-            cur_inc_min_obj: None,
+            cur_primal_bound: None,
+            min_obj_offset: 0.0,
             use_cutoff_scope: false,
             round_heur: Some(&mut cb),
         };

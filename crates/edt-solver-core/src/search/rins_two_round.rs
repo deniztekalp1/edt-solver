@@ -16,7 +16,6 @@ use crate::search::submip::{
     rins_caps, solve_compact_submip,
 };
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic_outcome};
-use crate::search::types::gap_closed;
 use crate::stats::{HeurOutcome, HeurPhase, LpTelemetry};
 use crate::toggles::Component;
 use serde::{Deserialize, Serialize};
@@ -517,12 +516,7 @@ pub(super) fn run_root_rins_two_round(
     {
         return;
     }
-    if !st.inc.has_verified_solution()
-        || st
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
-    {
+    if !st.inc.has_verified_solution() || st.inc.bound_fathoms(st.root_min_dual) {
         return;
     }
     iter.rins.strict_tried = true;
@@ -547,11 +541,8 @@ pub(super) fn run_root_rins_two_round(
         if cfg.round_work_cap == 0 || env.budget.is_stopped() {
             break;
         }
-        let Some(best_min) = st.inc.min_obj() else {
-            break;
-        };
         if !st.inc.has_verified_solution()
-            || gap_closed(best_min, st.root_min_dual)
+            || st.inc.bound_fathoms(st.root_min_dual)
             || env.budget.is_time_exceeded()
             || env.budget.remaining_secs() <= 0.05
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)

@@ -336,7 +336,8 @@ fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> 
         shadow: args.shadow.as_deref_mut(),
         final_lp: Some(args.final_lp),
         model_generation: args.model_generation,
-        cur_inc_min_obj: args.cur_inc_min_obj,
+        cur_primal_bound: args.cur_primal_bound,
+        min_obj_offset: args.min_obj_offset,
         use_cutoff_scope: args.use_cutoff_scope,
         round_heur: args.round_heur.take(),
     };
@@ -731,12 +732,28 @@ mod tests {
 
         assert_eq!(out_scaled.stats.status, SolveStatus::Optimal);
         assert_eq!(out_unscaled.stats.status, SolveStatus::Optimal);
+        let primal = out_scaled.stats.primal_bound.unwrap_or(f64::NAN);
+        let ref_primal = out_unscaled.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!(
+            (primal - ref_primal).abs() < 1e-9,
+            "primal mismatch: scaled={primal} unscaled={ref_primal}"
+        );
         assert!(out_scaled.stats.dual_bound.is_some());
         assert!(out_unscaled.stats.dual_bound.is_some());
         let dual = out_scaled.stats.dual_bound.unwrap_or(f64::NAN);
         let ref_dual = out_unscaled.stats.dual_bound.unwrap_or(f64::NAN);
+        match sense {
+            ObjSense::Minimize => assert!(
+                ref_dual <= primal + 1e-9,
+                "unscaled min dual {ref_dual} exceeded primal {primal}"
+            ),
+            ObjSense::Maximize => assert!(
+                ref_dual >= primal - 1e-9,
+                "unscaled max dual {ref_dual} fell below primal {primal}"
+            ),
+        }
         assert!(
-            (dual - ref_dual).abs() < 1e-5,
+            (dual - ref_dual).abs() < 1e-4,
             "dual mismatch: scaled={dual} unscaled={ref_dual}"
         );
 

@@ -7,7 +7,7 @@ use crate::lp::{LpProblem, ScaledLpModel};
 use crate::presolve::{PresolveMap, PresolveOutput};
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::{ComponentProfile, ProfileComponent, ProfileMark, merge_profile_maps};
-use crate::reformulate::lattice::{gap_closed_min, to_min_val};
+use crate::reformulate::lattice::{detect_exact_obj_lattice, obj_gap_closed_for_model, to_min_val};
 use crate::solve::Solution;
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::trace_log::TraceLog;
@@ -92,9 +92,11 @@ pub(crate) fn run_gpu_pre_search(
 
     if let Some(ref sol) = res.best_solution
         && let Some(d) = fallback_dual
-        && gap_closed_min(
+        && obj_gap_closed_for_model(
             to_min_val(problem.obj_sense, sol.obj_value),
             to_min_val(problem.obj_sense, d),
+            detect_exact_obj_lattice(&pre.reduced),
+            to_min_val(problem.obj_sense, pre.reduced.obj_offset),
         )
     {
         trace.push(TraceEvent::Incumbent {
@@ -216,9 +218,11 @@ pub fn merge_gpu_incumbent(
             | SolveStatus::Interrupted
             | SolveStatus::Unknown
     ) && dual.is_some_and(|d| {
-        gap_closed_min(
+        obj_gap_closed_for_model(
             to_min_val(problem.obj_sense, new_primal),
             to_min_val(problem.obj_sense, d),
+            detect_exact_obj_lattice(problem),
+            to_min_val(problem.obj_sense, problem.obj_offset),
         )
     }) {
         status = SolveStatus::Optimal;

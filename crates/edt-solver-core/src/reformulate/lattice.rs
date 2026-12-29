@@ -12,8 +12,6 @@ use crate::solve::Solution;
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::types::VerifiedOutcome;
 
-const GAP_ABS_TOL: f64 = 1e-6;
-const GAP_REL_TOL: f64 = 1e-6;
 const MIN_LATTICE_STEP: f64 = 1e-6;
 const MAX_LATTICE_STEP: f64 = 1e9;
 const MAX_SCALED_COEFF: u128 = 1_000_000_000_000;
@@ -122,6 +120,46 @@ pub fn round_min_dual_to_lattice(min_dual: f64, lattice: Option<ObjLattice>) -> 
     }
 }
 
+/// Checks whether a verified incumbent and certified dual bound match at the exact lattice point
+/// (without letting relative gap tolerances span a lattice step under large objective offsets).
+#[must_use]
+pub fn certified_lattice_optimal(
+    inc_min_obj: f64,
+    cert_min_dual: f64,
+    lattice: Option<ObjLattice>,
+) -> bool {
+    if !inc_min_obj.is_finite() || !cert_min_dual.is_finite() {
+        return false;
+    }
+    let scale = 1.0_f64.max(inc_min_obj.abs()).max(cert_min_dual.abs());
+    match lattice {
+        Some(lat) if lat.step.is_finite() && lat.step > 0.0 => {
+            if 1024.0 * f64::EPSILON * scale >= 0.25 * lat.step {
+                return false;
+            }
+            let tol = 1e-9_f64.max(1e-11 * scale).min(0.1 * lat.step);
+            inc_min_obj - cert_min_dual <= tol
+        }
+        _ => {
+            let tol = 1e-9_f64.max(1e-12 * scale);
+            inc_min_obj - cert_min_dual <= tol
+        }
+    }
+}
+
+pub(crate) fn obj_gap_closed_for_model(
+    inc_min_obj: f64,
+    dual_min_bound: f64,
+    lattice: Option<ObjLattice>,
+    min_offset: f64,
+) -> bool {
+    if lattice.is_some() {
+        certified_lattice_optimal(inc_min_obj, dual_min_bound, lattice)
+    } else {
+        crate::types::min_obj_gap_closed_with_offset(inc_min_obj, dual_min_bound, min_offset)
+    }
+}
+
 /// Objective-rescaled copies of `(orig, reduced)` so non-unit lattices gain exact unit integrality
 /// throughout B&B (root cuts, strong branching, dual cutoff, and node pruning).
 #[derive(Debug, Clone)]
@@ -139,7 +177,9 @@ impl ScaledSearchModels {
         let lat = detect_exact_obj_lattice(reduced)?;
         let step = lat.step;
         let offset_non_int = (reduced.obj_offset - reduced.obj_offset.round()).abs() > 1e-9;
-        if (step - 1.0).abs() == 0.0 && !offset_non_int {
+        let offset_distorts_gap =
+            reduced.obj_offset.abs() * crate::types::REL_GAP_TOL >= 0.01 * step;
+        if (step - 1.0).abs() == 0.0 && !offset_non_int && !offset_distorts_gap {
             return None;
         }
         let off_red = reduced.obj_offset;
@@ -313,6 +353,7 @@ pub(crate) fn finalize_search_outcome(
     if status == SolveStatus::Optimal && solution.is_none() {
         status = SolveStatus::Unknown;
     }
+    let min_offset = to_min_val(problem.obj_sense, reduced.obj_offset);
     if matches!(
         status,
         SolveStatus::TimeLimit
@@ -321,9 +362,11 @@ pub(crate) fn finalize_search_outcome(
             | SolveStatus::WorkLimit
             | SolveStatus::Interrupted
     ) && let (Some(p), Some(d)) = (primal_bound, dual_bound)
-        && gap_closed_min(
+        && obj_gap_closed_for_model(
             to_min_val(problem.obj_sense, p),
             to_min_val(problem.obj_sense, d),
+            lattice,
+            min_offset,
         )
     {
         status = SolveStatus::Optimal;
@@ -350,12 +393,6 @@ pub(crate) const fn from_min_val(sense: ObjSense, min_val: f64) -> f64 {
         ObjSense::Minimize => min_val,
         ObjSense::Maximize => -min_val,
     }
-}
-
-pub(crate) fn gap_closed_min(inc_min_obj: f64, dual_min_bound: f64) -> bool {
-    let diff = inc_min_obj - dual_min_bound;
-    let tol = GAP_ABS_TOL.max(GAP_REL_TOL * inc_min_obj.abs().max(dual_min_bound.abs()));
-    diff <= tol
 }
 
 /// Computes a finite variable-box dual bound for `problem` using explicit bounds `(lb, ub)`.

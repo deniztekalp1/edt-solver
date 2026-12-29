@@ -10,10 +10,10 @@ use crate::problem::MipProblem;
 use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
 use crate::search::root::{RootEnv, RootState};
 use crate::search::types::{
-    SearchOutput, gap_closed, has_sub_int_fractional, is_integer_feasible, node_safe_dual,
-    to_min_obj,
+    SearchOutput, has_sub_int_fractional, is_integer_feasible, node_safe_dual, to_min_obj,
 };
 use crate::stats::{LpTelemetry, SolveStatus, TraceEvent};
+use crate::types::{PrimalBound, min_obj_gap_closed_with_offset};
 
 pub(super) enum IntegralLeafOutcome {
     Verified(Vec<f64>),
@@ -46,7 +46,8 @@ pub(super) struct LeafBounds<'a> {
     pub(super) lb: &'a [f64],
     pub(super) ub: &'a [f64],
     pub(super) safe_min_dual: f64,
-    pub(super) inc_min_obj: Option<f64>,
+    pub(super) primal_bound: Option<PrimalBound>,
+    pub(super) min_obj_offset: f64,
 }
 
 fn try_polish_and_verify(
@@ -224,8 +225,8 @@ pub(super) fn resolve_integral_leaf(
     }
 
     if bounds
-        .inc_min_obj
-        .is_some_and(|bm| gap_closed(bm, eff_safe_min_dual))
+        .primal_bound
+        .is_some_and(|pb| pb.fathoms_min_dual_with_offset(eff_safe_min_dual, bounds.min_obj_offset))
     {
         return IntegralLeafOutcome::PrunedByBound(eff_safe_min_dual);
     }
@@ -245,7 +246,17 @@ pub(super) fn resolve_integral_leaf(
     );
     if let Some((orig_vals, orig_obj)) = fixed_verified {
         let min_obj = to_min_obj(sense, orig_obj);
-        if all_ints_already_fixed || gap_closed(min_obj, eff_safe_min_dual) {
+        let cutoff_only_blocks = bounds
+            .primal_bound
+            .is_some_and(|pb| pb.cutoff_rejects_candidate(min_obj));
+        if all_ints_already_fixed
+            || (!cutoff_only_blocks
+                && min_obj_gap_closed_with_offset(
+                    min_obj,
+                    eff_safe_min_dual,
+                    bounds.min_obj_offset,
+                ))
+        {
             return IntegralLeafOutcome::Verified(orig_vals);
         }
         keep_better_incumbent(&mut best_inc, sense, orig_vals, orig_obj);
@@ -352,7 +363,8 @@ pub(super) fn try_finish_integral_root(
         lb: &lp.col_lb,
         ub: &lp.col_ub,
         safe_min_dual: root_min_dual,
-        inc_min_obj: st.inc.min_obj(),
+        primal_bound: st.inc.primal_bound(),
+        min_obj_offset: st.inc.min_obj_offset(),
     };
     let orig_vals = match resolve_integral_leaf(
         &leaf_ctx,
@@ -434,11 +446,12 @@ pub(super) fn debug_sol_in_node(
     debug_sol: Option<&DebugSolution>,
     orig_problem: &MipProblem,
     reduced_to_orig: &[usize],
-    inc_min_obj: Option<f64>,
+    primal_bound: Option<PrimalBound>,
     bounds: (&[f64], &[f64]),
 ) -> bool {
     debug_sol.is_some_and(|dbg| {
-        let better = inc_min_obj.is_none_or(|bm| dbg.min_obj(orig_problem) < bm - 1e-5);
+        let better = primal_bound
+            .is_none_or(|pb| pb.debug_sol_is_strictly_better(dbg.min_obj(orig_problem)));
         better && dbg.in_reduced_box(reduced_to_orig, bounds.0, bounds.1)
     })
 }
@@ -461,13 +474,14 @@ pub(super) fn paranoia_check_node_bounds(
     debug_sol: Option<&DebugSolution>,
     orig_problem: &MipProblem,
     reduced_to_orig: &[usize],
-    inc_min_obj: Option<f64>,
+    primal_bound: Option<PrimalBound>,
     bounds: (&[f64], &[f64]),
     context: &str,
 ) {
     #[cfg(feature = "paranoia")]
     if dbg_in_node && let Some(dbg) = debug_sol {
-        let better = inc_min_obj.is_none_or(|bm| dbg.min_obj(orig_problem) < bm - 1e-5);
+        let better = primal_bound
+            .is_none_or(|pb| pb.debug_sol_is_strictly_better(dbg.min_obj(orig_problem)));
         if better {
             dbg.check_reduced_bounds(reduced_to_orig, bounds.0, bounds.1, context);
         }
@@ -478,7 +492,7 @@ pub(super) fn paranoia_check_node_bounds(
         debug_sol,
         orig_problem,
         reduced_to_orig,
-        inc_min_obj,
+        primal_bound,
         bounds,
         context,
     );
@@ -655,7 +669,8 @@ mod tests {
             lb: &lp.col_lb,
             ub: &lp.col_ub,
             safe_min_dual: 0.0,
-            inc_min_obj: Some(10.0),
+            primal_bound: Some(PrimalBound::Verified(10.0)),
+            min_obj_offset: 0.0,
         };
         let mut lp_iters = 0u64;
         let mut lp_tel = LpTelemetry::default();
@@ -728,7 +743,8 @@ mod tests {
             lb: &lp.col_lb,
             ub: &lp.col_ub,
             safe_min_dual: 0.0,
-            inc_min_obj: None,
+            primal_bound: None,
+            min_obj_offset: 0.0,
         };
         let mut lp_iters = 0u64;
         let mut lp_tel = LpTelemetry::default();

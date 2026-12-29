@@ -10,7 +10,7 @@ use crate::search::conflict::{
 use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
-use crate::search::types::{BoundChange, BranchDir, SearchNode, apply_node_bounds, gap_closed};
+use crate::search::types::{BoundChange, BranchDir, SearchNode, apply_node_bounds};
 use crate::search::{BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
@@ -70,7 +70,7 @@ impl TreeState<'_, '_> {
             env.debug_sol,
             env.orig_problem,
             &self.map.reduced_to_orig,
-            self.inc.min_obj(),
+            self.inc.primal_bound(),
             bounds,
             "sb_common_deductions",
         );
@@ -389,12 +389,13 @@ impl TreeState<'_, '_> {
     }
 
     pub(super) fn fathom_carried_plunge(&mut self) {
-        let Some(best_min) = self.inc.min_obj() else {
+        let Some(pb) = self.inc.primal_bound() else {
             return;
         };
+        let min_offset = self.inc.min_obj_offset();
         for (v, slot) in self.carried_plunge.iter_mut().enumerate() {
             if let Some(n) = slot.as_ref()
-                && gap_closed(best_min, n.dual_bound)
+                && pb.fathoms_min_dual_with_offset(n.dual_bound, min_offset)
             {
                 add_pruned_weight(&mut self.pruned_tree_weight, n.depth);
                 *slot = None;
@@ -415,11 +416,7 @@ impl TreeState<'_, '_> {
 
     pub(super) fn record_unresolved_node(&mut self, node: SearchNode) -> bool {
         self.metrics.telemetry.search.numerical_errors += 1;
-        if self
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, node.dual_bound))
-        {
+        if self.inc.bound_fathoms(node.dual_bound) {
             self.record_pruned_node_weight(node.depth);
             self.metrics.telemetry.search.nodes_pruned_bound += 1;
             self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
@@ -438,13 +435,14 @@ impl TreeState<'_, '_> {
         if self.unresolved_nodes.is_empty() {
             return;
         }
-        let Some(best_min) = self.inc.min_obj() else {
+        let Some(pb) = self.inc.primal_bound() else {
             return;
         };
+        let min_offset = self.inc.min_obj_offset();
         let before = self.unresolved_nodes.len();
         let weight = &mut self.pruned_tree_weight;
         self.unresolved_nodes.retain(|n| {
-            let pruned = gap_closed(best_min, n.dual_bound);
+            let pruned = pb.fathoms_min_dual_with_offset(n.dual_bound, min_offset);
             if pruned {
                 add_pruned_weight(weight, n.depth);
             }

@@ -13,11 +13,11 @@ use crate::search::fbbt_obj::ProbePropResult;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 pub(super) use crate::search::types::PseudocostVariance;
 use crate::search::types::{
-    BoundChange, BranchDir, Pseudocosts, collect_fractional_vars, gap_closed, round_min_dual,
-    to_min_obj,
+    BoundChange, BranchDir, Pseudocosts, collect_fractional_vars, round_min_dual, to_min_obj,
 };
-use crate::search::{ABS_GAP_TOL, BOUND_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS};
+use crate::search::{BOUND_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS};
 use crate::stats::{LpTelemetry, SubsystemTelemetry};
+use crate::types::PrimalBound;
 
 pub(super) enum BranchDecision {
     Branch {
@@ -147,7 +147,8 @@ pub(super) struct BranchCtx<'a> {
     pub(super) int_vars: &'a [usize],
     pub(super) conflicts: &'a ConflictPool,
     pub(super) parent_min_obj: f64,
-    pub(super) inc_min_obj: Option<f64>,
+    pub(super) primal_bound: Option<PrimalBound>,
+    pub(super) min_obj_offset: f64,
     pub(super) enable_strong_branching: bool,
     pub(super) depth: u32,
     pub(super) seed: u64,
@@ -265,14 +266,15 @@ pub(super) fn certified_child_min_dual(
 #[inline]
 pub(super) fn is_probe_pruned(
     sol: &LpProbeOutcome,
-    inc_min_obj: Option<f64>,
+    primal_bound: Option<PrimalBound>,
+    min_obj_offset: f64,
     sense: ObjSense,
     obj_is_integral: bool,
 ) -> bool {
     sol.status == LpStatus::Infeasible
-        || inc_min_obj.is_some_and(|inc| {
+        || primal_bound.is_some_and(|pb| {
             certified_child_min_dual(sol, sense, obj_is_integral)
-                .is_some_and(|db| gap_closed(inc, db))
+                .is_some_and(|db| pb.fathoms_min_dual_with_offset(db, min_obj_offset))
         })
 }
 
@@ -291,7 +293,11 @@ fn score_sb_pair(
     extra: &mut Vec<BoundChange>,
 ) -> SbEval {
     let sense = ctx.base.reduced.obj_sense;
-    let (int_obj, inc) = (ctx.obj_is_integral, ctx.base.inc_min_obj);
+    let (int_obj, pb, min_offset) = (
+        ctx.obj_is_integral,
+        ctx.base.primal_bound,
+        ctx.base.min_obj_offset,
+    );
     let ((j, f_down), (d_prop, sol_d), (u_prop, sol_u)) = (cand, down, up);
     let d_tainted = ctx.parent_cutoff_tightened || d_prop.cutoff_tightened();
     let u_tainted = ctx.parent_cutoff_tightened || u_prop.cutoff_tightened();
@@ -302,14 +308,14 @@ fn score_sb_pair(
     let d_pruned = d_infeas
         || d_prop.is_cutoff_pruned()
         || d_lp_infeas
-        || sol_d.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
+        || sol_d.is_some_and(|s| is_probe_pruned(s, pb, min_offset, sense, int_obj));
     let u_pruned = u_infeas
         || u_prop.is_cutoff_pruned()
         || u_lp_infeas
-        || sol_u.is_some_and(|s| is_probe_pruned(s, inc, sense, int_obj));
+        || sol_u.is_some_and(|s| is_probe_pruned(s, pb, min_offset, sense, int_obj));
     let clamp = |db: Option<f64>, tainted: bool| {
         if tainted {
-            db.map(|v| inc.map_or(v, |bm| v.min(bm)))
+            db.map(|v| pb.map_or(v, |b| v.min(b.min_obj())))
         } else {
             db
         }
@@ -378,16 +384,14 @@ struct ProbePairOut {
 }
 
 fn probe_lp_cfg(ctx: &SoundBranchCtx<'_>, max_iters: u64) -> LpConfig {
-    let eps = if ctx.obj_is_integral {
-        0.999
-    } else {
-        ABS_GAP_TOL * 0.5
-    };
     LpConfig {
         max_iters,
         time_limit_s: ctx.base.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.base.seed,
-        dual_obj_cutoff: ctx.base.inc_min_obj.map(|b| b - eps),
+        dual_obj_cutoff: ctx
+            .base
+            .primal_bound
+            .map(|pb| pb.lp_dual_cutoff(ctx.obj_is_integral)),
         ..LpConfig::default()
     }
 }
@@ -739,7 +743,8 @@ mod tests {
                 int_vars: &[0, 1],
                 conflicts: &conflicts,
                 parent_min_obj: -12.0,
-                inc_min_obj: None,
+                primal_bound: None,
+                min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth: 0,
                 seed: 42,
@@ -835,7 +840,8 @@ mod tests {
                 int_vars: &[0, 1],
                 conflicts: &conflicts,
                 parent_min_obj: -12.0,
-                inc_min_obj: Some(-10.0),
+                primal_bound: Some(PrimalBound::Verified(-10.0)),
+                min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth: 1,
                 seed: 42,
@@ -855,37 +861,22 @@ mod tests {
         let opt_below = fake_lp_sol(LpStatus::Optimal, -11.0, Some(-11.0));
         let opt_cutoff = fake_lp_sol(LpStatus::Optimal, -9.0, Some(-9.0));
 
-        assert!(!is_probe_pruned(
-            &iter_lim,
-            Some(-10.0),
-            ObjSense::Minimize,
-            true
-        ));
-        assert!(!is_probe_pruned(
-            &time_lim,
-            Some(-10.0),
-            ObjSense::Minimize,
-            true
-        ));
-        assert!(!is_probe_pruned(
-            &num_err,
-            Some(-10.0),
-            ObjSense::Minimize,
-            true
-        ));
-        assert!(certified_child_min_dual(&iter_lim, ObjSense::Minimize, true).is_none());
-        assert!(certified_child_min_dual(&time_lim, ObjSense::Minimize, true).is_none());
-        assert!(certified_child_min_dual(&num_err, ObjSense::Minimize, true).is_none());
-
+        let pb = Some(PrimalBound::Verified(-10.0));
+        for stopped in [&iter_lim, &time_lim, &num_err] {
+            assert!(!is_probe_pruned(stopped, pb, 0.0, ObjSense::Minimize, true));
+            assert!(certified_child_min_dual(stopped, ObjSense::Minimize, true).is_none());
+        }
         assert!(is_probe_pruned(
             &opt_cutoff,
-            Some(-10.0),
+            pb,
+            0.0,
             ObjSense::Minimize,
             true
         ));
         assert!(!is_probe_pruned(
             &opt_below,
-            Some(-10.0),
+            pb,
+            0.0,
             ObjSense::Minimize,
             true
         ));
@@ -1006,7 +997,8 @@ mod tests {
                 int_vars: &[0, 1],
                 conflicts: &conflicts,
                 parent_min_obj: -12.0,
-                inc_min_obj: None,
+                primal_bound: None,
+                min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth: 0,
                 seed: 42,
