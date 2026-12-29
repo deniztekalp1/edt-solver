@@ -29,8 +29,7 @@ pub use dual_simplex::DualSimplexSolver;
 pub use model::ScaledLpModel;
 pub use probe::{LpProbeOutcome, ProbeParentSnapshot};
 pub(crate) use safe_dual::{
-    SafeDualInput, add_directed, clamp_row_dual, compute_safe_dual_bound,
-    compute_unscaled_rc_and_safe_dual_stats, term_bound_down, try_recover_safe_dual,
+    add_directed, clamp_row_dual, compute_safe_dual_bound, term_bound_down,
 };
 
 use std::sync::Arc;
