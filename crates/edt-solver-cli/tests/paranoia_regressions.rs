@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use edt_solver_core::paranoia::DebugSolution;
 use edt_solver_core::presolve::presolve_mip;
+use edt_solver_core::search::heuristics::verify_original_solution;
 use edt_solver_core::solve::{SolveConfig, solve_mip};
 use edt_solver_core::stats::SolveStatus;
 use edt_solver_core::toggles::{Component, SolverToggles};
@@ -250,5 +251,59 @@ fn deep_bnb_fixtures_pass_paranoia_and_repeatability_under_incremental_plunge() 
                 }
             }
         }
+    }
+}
+
+#[test]
+fn bigm_pivot_leaf_is_not_reported_infeasible() {
+    let mps_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/regressions/bigm_pivot_leaf_infeasible.mps");
+    let parsed = read_mps_file(&mps_path);
+    assert!(parsed.is_ok(), "failed to parse: {:?}", parsed.err());
+    let Ok(prob) = parsed else {
+        return;
+    };
+    let vals: Vec<f64> = prob
+        .vars
+        .iter()
+        .map(|v| if v.name == "x5" { 6493.0 } else { 0.0 })
+        .collect();
+    assert!(verify_original_solution(&prob, &vals).is_some());
+    for seed in 1..=3 {
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                seed,
+                ..SolveConfig::default()
+            },
+        );
+        assert_ne!(out.stats.status, SolveStatus::Infeasible, "seed {seed}");
+        assert!(out.stats.primal_bound.is_some(), "seed {seed}: no solution");
+    }
+}
+
+#[test]
+fn bigm_false_infeasible_does_not_become_a_false_optimum() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/regressions");
+    for (file, optimum) in [
+        ("bigm_restart_false_optimum.mps", 768_655.4),
+        ("bigm_tree_false_optimum.mps", 866_154.0),
+    ] {
+        let parsed = read_mps_file(&dir.join(file));
+        assert!(parsed.is_ok(), "failed to parse {file}: {:?}", parsed.err());
+        let Ok(prob) = parsed else {
+            continue;
+        };
+        let config = SolveConfig {
+            seed: 1,
+            ..SolveConfig::default()
+        };
+        let out = solve_mip(&prob, &config);
+        assert_eq!(out.stats.status, SolveStatus::Optimal, "{file}");
+        let got = out.stats.primal_bound.unwrap_or(f64::NAN);
+        assert!(
+            (got - optimum).abs() <= 1e-6 * optimum,
+            "{file}: expected {optimum}, got {got}"
+        );
     }
 }
