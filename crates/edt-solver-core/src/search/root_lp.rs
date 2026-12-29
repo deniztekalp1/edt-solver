@@ -10,7 +10,7 @@ use crate::lp::{
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::heuristics::verify_original_solution;
 use crate::search::node_lp::{solve_root_lp_with_recovery, solve_unscaled_fallback};
-use crate::search::root::{RootEnv, RootState};
+use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::run_branch_and_bound;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{SearchConfig, SearchOutput, SearchProblem};
@@ -416,6 +416,33 @@ pub(super) fn finish_root_dual_cutoff(
             .clone()
             .finish(status, None, db, None, 1, st.trace.events()),
     )
+}
+
+pub(super) fn fallback_post_cut_lp_solve(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+) -> (DualSimplexSolver, LpSolution) {
+    let lp_mark = ProfileMark::start();
+    let mut solver = DualSimplexSolver::new(&iter.lp, true);
+    let cfg = LpConfig {
+        max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
+        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
+        seed: env.config.seed,
+        ..LpConfig::default()
+    };
+    let sol = solver.solve_with_bounds(
+        &iter.lp.col_lb,
+        &iter.lp.col_ub,
+        Some(&iter.root_sol.basis),
+        &cfg,
+    );
+    st.metrics
+        .profiler
+        .record_lp_split(ProfileComponent::CutLpResolve, lp_mark, &sol.telemetry);
+    st.metrics.lp_iters += sol.iters;
+    st.metrics.telemetry.lp.merge(&solver.take_telemetry());
+    (solver, sol)
 }
 
 #[cfg(test)]

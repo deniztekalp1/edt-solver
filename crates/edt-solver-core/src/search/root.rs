@@ -3,7 +3,7 @@
 use crate::budget::{Budget, Timer};
 use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::{RootCutCache, ShadowCutPool};
-use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
+use crate::lp::{DualSimplexSolver, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, VarType};
@@ -16,8 +16,8 @@ use crate::search::root_local_mip::{
     try_finish_pre_lp_trivial_optimal,
 };
 use crate::search::root_lp::{
-    finish_root_dual_cutoff, finish_root_infeasible, finish_root_lp_stopped,
-    resolve_unbounded_root_lp, solve_root_lp_dispatch,
+    fallback_post_cut_lp_solve, finish_root_dual_cutoff, finish_root_infeasible,
+    finish_root_lp_stopped, resolve_unbounded_root_lp, solve_root_lp_dispatch,
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
@@ -26,7 +26,8 @@ use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     CutHook, CutHookArgs, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
-    compute_var_locks, gap_closed, round_min_dual, to_min_obj,
+    compute_var_locks, detect_exact_obj_lattice, gap_closed, round_min_dual,
+    round_min_dual_to_lattice, to_min_obj,
 };
 use crate::stats::TraceEvent;
 use crate::toggles::Component;
@@ -111,6 +112,8 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) metrics: SearchMetrics,
     pub(super) trace: &'a mut TraceLog<'b>,
     pub(super) root_min_dual: f64,
+    pub(super) reduced_obj_lattice: Option<ObjLattice>,
+    pub(super) certified_root_min_dual: Option<f64>,
     pub(super) best_root_cut_obj: f64,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
@@ -119,6 +122,97 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) cut_cache: RootCutCache,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
+}
+
+impl RootState<'_, '_> {
+    pub(super) fn refresh_reduced_obj_lattice(&mut self, env: &RootEnv<'_>) {
+        self.reduced_obj_lattice = env
+            .config
+            .toggles
+            .is_enabled(Component::Lattice)
+            .then(|| detect_exact_obj_lattice(&self.reduced))
+            .flatten();
+    }
+
+    pub(super) fn record_certified_root_dual(
+        &mut self,
+        env: &RootEnv<'_>,
+        safe_dual: Option<crate::types::ExactLpDual>,
+        cutoff_dependent: bool,
+    ) {
+        let Some(orig_db) = safe_dual else {
+            return;
+        };
+        let raw_min = orig_db.to_min(env.orig_problem.obj_sense).value();
+        let rounded = round_min_dual_to_lattice(raw_min, self.reduced_obj_lattice);
+        let valid = if cutoff_dependent {
+            self.inc.min_obj().map_or(rounded, |bm| rounded.min(bm))
+        } else {
+            rounded
+        };
+        if !valid.is_finite() {
+            return;
+        }
+        self.certified_root_min_dual = Some(
+            self.certified_root_min_dual
+                .map_or(valid, |prev| prev.max(valid)),
+        );
+        if let Some(dbg) = self.debug_sol.as_ref()
+            && self
+                .inc
+                .min_obj()
+                .is_none_or(|bm| dbg.min_obj(env.orig_problem) < bm - 1e-5)
+        {
+            dbg.check_min_dual(env.orig_problem, valid, "root_certified_lattice_dual");
+        }
+    }
+
+    pub(super) fn is_certified_root_optimal(&self) -> bool {
+        matches!(
+            (self.inc.verified_min_obj(), self.certified_root_min_dual),
+            (Some(inc_min), Some(cert_dual)) if gap_closed(inc_min, cert_dual)
+        )
+    }
+
+    pub(super) fn root_bound_fathoms(&self) -> bool {
+        if let Some(inc_min) = self.inc.verified_min_obj() {
+            self.is_certified_root_optimal() || gap_closed(inc_min, self.root_min_dual)
+        } else if let Some(cutoff_min) = self.inc.min_obj() {
+            self.root_min_dual.is_finite() && self.root_min_dual >= cutoff_min - 1e-9
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn finish_root_bound_closed(
+        &mut self,
+        lp: &LpProblem,
+        budget: Budget,
+    ) -> Box<SearchOutput> {
+        if self.is_certified_root_optimal()
+            && let (Some(inc_min), Some(cert_dual)) =
+                (self.inc.verified_min_obj(), self.certified_root_min_dual)
+        {
+            let rec_dual = cert_dual.min(inc_min);
+            if rec_dual > self.root_min_dual {
+                self.trace.record_dual_bound(
+                    0,
+                    rec_dual,
+                    lp.to_orig_obj(rec_dual),
+                    budget.elapsed_secs(),
+                );
+            }
+        }
+        self.metrics.telemetry.search.nodes_pruned_bound += 1;
+        self.metrics.telemetry.search.pruned_tree_weight = 1.0;
+        let status = self.inc.fathomed_status();
+        let (pb, sol) = self.inc.take_verified();
+        Box::new(
+            self.metrics
+                .clone()
+                .finish(status, pb, pb, sol, 1, self.trace.events()),
+        )
+    }
 }
 
 pub(super) struct RootIterData {
@@ -164,6 +258,12 @@ fn init_root_state<'a, 'b>(
     prob: SearchProblem<'_>,
     trace: &'a mut TraceLog<'b>,
 ) -> RootState<'a, 'b> {
+    let reduced_obj_lattice = env
+        .config
+        .toggles
+        .is_enabled(Component::Lattice)
+        .then(|| detect_exact_obj_lattice(prob.reduced))
+        .flatten();
     RootState {
         reduced: prob.reduced.clone(),
         map: prob.map.clone(),
@@ -175,6 +275,8 @@ fn init_root_state<'a, 'b>(
         metrics: SearchMetrics::start(),
         trace,
         root_min_dual: f64::NEG_INFINITY,
+        reduced_obj_lattice,
+        certified_root_min_dual: None,
         best_root_cut_obj: f64::NEG_INFINITY,
         debug_sol: env.debug_sol.cloned(),
         root_rc_fixed_any: false,
@@ -242,21 +344,19 @@ pub(super) fn solve_root_with_restarts(
                 .record_dual_bound(0, st.root_min_dual, orig_dual, env.budget.elapsed_secs());
         }
 
+        st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, restart_idx > 0);
+        if st.is_certified_root_optimal() {
+            let out = st.finish_root_bound_closed(&iter.lp, env.budget);
+            return finish_root(st.shadow, out);
+        }
+
         if env.config.enable_heuristics {
             run_root_heuristics_phase(env, &mut st, &mut iter, restart_idx);
         }
 
-        if let Some(best_min) = st.inc.min_obj()
-            && gap_closed(best_min, st.root_min_dual)
-        {
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-            let status = st.inc.fathomed_status();
-            let (pb, sol) = st.inc.take_verified();
-            return finish_root(
-                st.shadow,
-                Box::new(st.metrics.finish(status, pb, pb, sol, 1, st.trace.events())),
-            );
+        if st.root_bound_fathoms() {
+            let out = st.finish_root_bound_closed(&iter.lp, env.budget);
+            return finish_root(st.shadow, out);
         }
 
         let mut fbbt = FbbtWork::new(iter.lp.num_rows);
@@ -546,29 +646,312 @@ fn invoke_root_cuts_with_inter_heur(
     })
 }
 
-fn fallback_post_cut_lp_solve(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &RootIterData,
-) -> (DualSimplexSolver, LpSolution) {
-    let lp_mark = ProfileMark::start();
-    let mut solver = DualSimplexSolver::new(&iter.lp, true);
-    let cfg = LpConfig {
-        max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
-        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
-        seed: env.config.seed,
-        ..LpConfig::default()
-    };
-    let sol = solver.solve_with_bounds(
-        &iter.lp.col_lb,
-        &iter.lp.col_ub,
-        Some(&iter.root_sol.basis),
-        &cfg,
-    );
-    st.metrics
-        .profiler
-        .record_lp_split(ProfileComponent::CutLpResolve, lp_mark, &sol.telemetry);
-    st.metrics.lp_iters += sol.iters;
-    st.metrics.telemetry.lp.merge(&solver.take_telemetry());
-    (solver, sol)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::NodeId;
+    use crate::lp::LpMethod;
+    use crate::problem::{ObjSense, Variable};
+    use crate::toggles::SolverToggles;
+    use crate::types::ExactLpDual;
+
+    fn identity_map(n: usize) -> PresolveMap {
+        PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: vec![None; n],
+            postsolve_ops: Vec::new(),
+        }
+    }
+
+    fn base_config(toggles: SolverToggles, cutoff: Option<f64>) -> SearchConfig {
+        SearchConfig {
+            time_limit_s: 5.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles,
+            lp_method: LpMethod::DualSimplex,
+            shadow_cut_pool: false,
+            initial_primal_cutoff: cutoff,
+        }
+    }
+
+    fn lattice_problem(sense: ObjSense, step: f64, offset: f64) -> MipProblem {
+        MipProblem::new(
+            "root_lattice_unit".to_string(),
+            "obj".to_string(),
+            sense,
+            offset,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: step,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 2.0 * step,
+                },
+            ],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn missing_safe_dual_never_certifies_root_optimality() {
+        let prob = lattice_problem(ObjSense::Minimize, 5.0, 0.25);
+        let cfg = base_config(SolverToggles::default(), None);
+        let env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: false,
+            obj_lattice: None,
+        };
+        let map = identity_map(2);
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &prob,
+            map: &map,
+            initial_conflicts: &[],
+        };
+        let mut trace = TraceLog::default();
+        let mut st = init_root_state(&env, sp, &mut trace);
+        assert_eq!(
+            st.reduced_obj_lattice,
+            Some(ObjLattice {
+                step: 5.0,
+                offset: 0.25,
+            })
+        );
+        assert!(st.inc.try_accept(
+            &prob,
+            vec![1.0, 0.0],
+            NodeId(0),
+            "test:inc",
+            env.budget,
+            st.trace,
+        ));
+
+        st.record_certified_root_dual(&env, None, false);
+        assert_eq!(st.certified_root_min_dual, None);
+        assert!(!st.is_certified_root_optimal());
+        assert!(!st.root_bound_fathoms());
+
+        st.record_certified_root_dual(&env, Some(ExactLpDual(1.1)), false);
+        assert_eq!(st.certified_root_min_dual, Some(5.25));
+        assert!(st.is_certified_root_optimal());
+        assert!(st.root_bound_fathoms());
+    }
+
+    #[test]
+    fn lattice_toggle_disabled_leaves_reduced_lattice_none_and_skips_rounding() {
+        let prob = lattice_problem(ObjSense::Minimize, 5.0, 0.25);
+        let mut toggles = SolverToggles::default();
+        toggles.disable(Component::Lattice);
+        let cfg = base_config(toggles, None);
+        let env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: false,
+            obj_lattice: None,
+        };
+        let map = identity_map(2);
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &prob,
+            map: &map,
+            initial_conflicts: &[],
+        };
+        let mut trace = TraceLog::default();
+        let mut st = init_root_state(&env, sp, &mut trace);
+        assert_eq!(st.reduced_obj_lattice, None);
+        assert!(st.inc.try_accept(
+            &prob,
+            vec![1.0, 0.0],
+            NodeId(0),
+            "test:inc",
+            env.budget,
+            st.trace,
+        ));
+
+        st.record_certified_root_dual(&env, Some(ExactLpDual(1.1)), false);
+        assert_eq!(st.certified_root_min_dual, Some(1.1));
+        assert!(!st.is_certified_root_optimal());
+        assert!(!st.root_bound_fathoms());
+
+        st.refresh_reduced_obj_lattice(&env);
+        assert_eq!(st.reduced_obj_lattice, None);
+
+        let cfg_on = base_config(SolverToggles::default(), None);
+        let env_on = RootEnv {
+            config: &cfg_on,
+            ..env
+        };
+        st.refresh_reduced_obj_lattice(&env_on);
+        assert_eq!(
+            st.reduced_obj_lattice,
+            Some(ObjLattice {
+                step: 5.0,
+                offset: 0.25,
+            })
+        );
+    }
+
+    #[test]
+    fn cutoff_only_state_never_certifies_optimal_and_does_not_apply_rel_gap_tol() {
+        for (sense, opt, cutoff, raw_dual, rounded_min) in [
+            (
+                ObjSense::Minimize,
+                1_000_000.0_f64,
+                1_000_000.5_f64,
+                999_999.4_f64,
+                1_000_000.0_f64,
+            ),
+            (
+                ObjSense::Maximize,
+                1_000_000.0_f64,
+                999_999.5_f64,
+                1_000_000.6_f64,
+                -1_000_000.0_f64,
+            ),
+        ] {
+            let prob = lattice_problem(sense, 1.0, opt);
+            let cfg = base_config(SolverToggles::default(), Some(cutoff));
+            let env = RootEnv {
+                orig_problem: &prob,
+                config: &cfg,
+                debug_sol: None,
+                budget: Budget::unbounded(),
+                obj_is_integral: true,
+                obj_lattice: detect_exact_obj_lattice(&prob),
+            };
+            let map = identity_map(2);
+            let sp = SearchProblem {
+                orig: &prob,
+                reduced: &prob,
+                map: &map,
+                initial_conflicts: &[],
+            };
+            let mut trace = TraceLog::default();
+            let mut st = init_root_state(&env, sp, &mut trace);
+            st.root_min_dual = rounded_min;
+            st.record_certified_root_dual(&env, Some(ExactLpDual(raw_dual)), false);
+
+            assert!(gap_closed(to_min_obj(sense, cutoff), rounded_min));
+            assert_eq!(st.inc.verified_min_obj(), None);
+            assert!(!st.is_certified_root_optimal());
+            assert!(
+                !st.root_bound_fathoms(),
+                "sense={sense:?}: cutoff slightly better/worse within rel tol must not falsely fathom"
+            );
+
+            st.root_min_dual = to_min_obj(sense, cutoff);
+            assert!(st.root_bound_fathoms());
+            assert!(!st.is_certified_root_optimal());
+            assert_eq!(
+                st.inc.fathomed_status(),
+                crate::stats::SolveStatus::Infeasible
+            );
+        }
+    }
+
+    #[test]
+    fn continuous_or_near_integral_reduced_obj_never_rounds_and_cutoff_clamping_holds() {
+        let cont_prob = MipProblem::new(
+            "cont_obj".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "y0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.5,
+                },
+            ],
+            Vec::new(),
+        );
+        let near_int_prob = MipProblem::new(
+            "near_int_large".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 1e9,
+                    obj: 1.000_000_000_5,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+            ],
+            Vec::new(),
+        );
+        let cfg = base_config(SolverToggles::default(), None);
+        let map = identity_map(2);
+        for prob in [&cont_prob, &near_int_prob] {
+            let env = RootEnv {
+                orig_problem: prob,
+                config: &cfg,
+                debug_sol: None,
+                budget: Budget::unbounded(),
+                obj_is_integral: false,
+                obj_lattice: None,
+            };
+            let sp = SearchProblem {
+                orig: prob,
+                reduced: prob,
+                map: &map,
+                initial_conflicts: &[],
+            };
+            let mut trace = TraceLog::default();
+            let mut st = init_root_state(&env, sp, &mut trace);
+            assert_eq!(st.reduced_obj_lattice, None);
+            assert!(st.inc.try_accept(
+                prob,
+                vec![1.0, 1.0],
+                NodeId(0),
+                "test:inc",
+                env.budget,
+                st.trace,
+            ));
+            st.record_certified_root_dual(&env, Some(ExactLpDual(1.2)), false);
+            assert_eq!(st.certified_root_min_dual, Some(1.2));
+            assert!(!st.is_certified_root_optimal());
+
+            let inc_min = st.inc.min_obj().unwrap_or(0.0);
+            st.record_certified_root_dual(&env, Some(ExactLpDual(inc_min + 5.0)), true);
+            assert_eq!(st.certified_root_min_dual, Some(inc_min));
+        }
+    }
 }

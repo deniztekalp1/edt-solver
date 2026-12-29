@@ -13,7 +13,7 @@ use crate::search::root_local_mip::{
 };
 use crate::search::submip::{relative_gap, try_rens_submip};
 use crate::search::telemetry::run_recorded_heuristic;
-use crate::search::types::{gap_closed, to_min_obj};
+use crate::search::types::to_min_obj;
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
 
@@ -66,13 +66,6 @@ impl RootHeurWorkBudget {
     pub(super) fn remaining(deadline: u64) -> u64 {
         deadline.saturating_sub(crate::work::current())
     }
-}
-
-#[inline]
-fn root_gap_closed(st: &RootState<'_, '_>) -> bool {
-    st.inc
-        .min_obj()
-        .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
 }
 
 const fn budgeted_dive_modes(restart_idx: u32, started_with_inc: bool) -> &'static [u8] {
@@ -203,11 +196,11 @@ pub(super) fn run_budgeted_root_heuristics_phase(
     let mut caps =
         RootHeurWorkBudget::new(iter.root_lp_work, restart_idx, st.inc.min_obj().is_some());
     caps.post_cut_dive_cap = caps.post_cut_dive_cap.min(available);
-    if caps.post_cut_dive_cap > 0 && !root_gap_closed(st) {
+    if caps.post_cut_dive_cap > 0 && !st.root_bound_fathoms() {
         run_budgeted_root_diving_phase(env, st, iter, restart_idx, caps);
     }
 
-    if env.config.allow_submip && !root_gap_closed(st) {
+    if env.config.allow_submip && !st.root_bound_fathoms() {
         run_budgeted_heavy_heuristics(env, st, iter, restart_idx, inc_before_phase, caps);
     }
 
@@ -250,7 +243,7 @@ fn run_budgeted_root_diving_phase(
             || rem_work == 0
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
             || zero_yield_dives >= 2
-            || root_gap_closed(st)
+            || st.root_bound_fathoms()
         {
             break;
         }
@@ -322,10 +315,11 @@ fn run_budgeted_feas_jump(
     iter: &mut RootIterData,
     scale: f64,
 ) {
-    let need_fj = st.inc.min_obj().is_none_or(|best_min| {
-        !gap_closed(best_min, st.root_min_dual)
-            && (best_min - st.root_min_dual) > 0.05 * (1.0 + best_min.abs())
-    });
+    let need_fj = !st.root_bound_fathoms()
+        && st
+            .inc
+            .min_obj()
+            .is_none_or(|best_min| (best_min - st.root_min_dual) > 0.05 * (1.0 + best_min.abs()));
     let rem_fj = env.budget.remaining_secs();
     if !need_fj || rem_fj <= 0.25 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
@@ -372,10 +366,7 @@ fn run_budgeted_rens(
     call_cap: u64,
 ) {
     let rem_rens = env.budget.remaining_secs();
-    let need_rens = st
-        .inc
-        .min_obj()
-        .is_none_or(|best_min| !gap_closed(best_min, st.root_min_dual));
+    let need_rens = !st.root_bound_fathoms();
     if !need_rens
         || call_cap == 0
         || rem_rens <= 0.25
@@ -423,7 +414,7 @@ fn run_budgeted_incumbent_polish(
         inc_changed,
         Some(caps.polish_cap),
     );
-    if (restart_idx == 0 || inc_changed) && st.inc.min_obj().is_some() && !root_gap_closed(st) {
+    if (restart_idx == 0 || inc_changed) && st.inc.min_obj().is_some() && !st.root_bound_fathoms() {
         run_root_2opt_swap_polish(
             env,
             st,

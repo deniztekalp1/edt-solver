@@ -21,7 +21,7 @@ use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
 use crate::search::types::{
-    CutHook, CutHookArgs, SearchOutput, gap_closed, is_integer_feasible, round_min_dual,
+    CutHook, CutHookArgs, SearchOutput, is_integer_feasible, round_min_dual,
 };
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
@@ -46,7 +46,7 @@ pub(super) fn run_root_rc_fix_loop(
             break;
         };
         let rem_total = env.budget.remaining_secs();
-        if gap_closed(best_min, st.root_min_dual)
+        if st.root_bound_fathoms()
             || rem_total <= 0.25
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
             || iter.root_sol.status != LpStatus::Optimal
@@ -79,7 +79,7 @@ pub(super) fn run_root_rc_fix_loop(
             st.metrics
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
-            return Err(finish_root_rc_optimal(st));
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget));
         }
 
         let obj_fixed = run_root_obj_prop_step(
@@ -107,6 +107,9 @@ pub(super) fn run_root_rc_fix_loop(
         if !rc_ok {
             break;
         }
+        if st.root_bound_fathoms() {
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget));
+        }
 
         if restart_idx < MAX_ROOT_RESTARTS
             && total_rc_fixed >= 16
@@ -120,28 +123,12 @@ pub(super) fn run_root_rc_fix_loop(
         {
             return Err(early);
         }
-        if st
-            .inc
-            .min_obj()
-            .is_some_and(|bm| gap_closed(bm, st.root_min_dual))
-        {
-            return Err(finish_root_rc_optimal(st));
+        if st.root_bound_fathoms() {
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget));
         }
     }
     ensure_root_conflict_graph(env, st, iter);
     Ok(total_rc_fixed)
-}
-
-fn finish_root_rc_optimal(st: &mut RootState<'_, '_>) -> Box<SearchOutput> {
-    st.metrics.telemetry.search.nodes_pruned_bound += 1;
-    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-    let status = st.inc.fathomed_status();
-    let (pb, sol) = st.inc.take_verified();
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, pb, pb, sol, 1, st.trace.events()),
-    )
 }
 
 fn ensure_root_conflict_graph(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, iter: &RootIterData) {
@@ -200,7 +187,7 @@ fn run_root_obj_prop_step(
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
             st.metrics.telemetry.search.obj_prop_pruned += 1;
-            Err(finish_root_rc_optimal(st))
+            Err(st.finish_root_bound_closed(&iter.lp, env.budget))
         }
         ObjPropStatus::Feasible { cutoff_tightened } if cutoff_tightened => {
             if let Some(dbg) = dbg_better {
@@ -253,7 +240,7 @@ fn resolve_rc_lp_step(
         .lp
         .merge(&iter.lp_solver.take_telemetry());
     match next_sol.status {
-        LpStatus::Infeasible => Err(finish_root_rc_optimal(st)),
+        LpStatus::Infeasible => Err(st.finish_root_bound_closed(&iter.lp, env.budget)),
         LpStatus::Optimal => {
             iter.root_sol = next_sol;
             if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
@@ -283,6 +270,7 @@ fn resolve_rc_lp_step(
                     env.budget.elapsed_secs(),
                 );
             }
+            st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, true);
             Ok(true)
         }
         _ => Ok(false),
@@ -300,6 +288,9 @@ fn run_rc_recut_and_rins(
     let (rc_pass, best_min) = pass_info;
     if let Some(early) = run_rc_recut(env, st, iter, fbbt, (rc_pass, best_min), cut_hook) {
         return Some(early);
+    }
+    if st.root_bound_fathoms() {
+        return Some(st.finish_root_bound_closed(&iter.lp, env.budget));
     }
     run_rc_rins_dive(env, st, iter, rc_pass);
     None
@@ -381,7 +372,7 @@ fn run_rc_recut(
         sol
     };
     if matches!(after_c.status, LpStatus::Infeasible | LpStatus::DualCutoff) {
-        return Some(finish_root_rc_optimal(st));
+        return Some(st.finish_root_bound_closed(&iter.lp, env.budget));
     }
     if after_c.status == LpStatus::Optimal {
         iter.root_sol = after_c;
@@ -399,6 +390,7 @@ fn run_rc_recut(
                 env.budget.elapsed_secs(),
             );
         }
+        st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, true);
     }
     None
 }
@@ -482,8 +474,8 @@ pub(super) fn try_root_restart(
     let Some(best_min) = st.inc.min_obj() else {
         return RestartAction::Proceed;
     };
-    if gap_closed(best_min, st.root_min_dual) {
-        return RestartAction::Proceed;
+    if st.root_bound_fathoms() {
+        return RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget));
     }
 
     let rp_mark = ProfileMark::start();
@@ -507,7 +499,9 @@ pub(super) fn try_root_restart(
         .profiler
         .record(ProfileComponent::RootRestartPresolve, rp_mark);
     match re_pre.status {
-        PresolveStatus::Infeasible => RestartAction::Finished(finish_root_rc_optimal(st)),
+        PresolveStatus::Infeasible => {
+            RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget))
+        }
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
                 let orig_vals = st.map.unmap_solution(&sub_sol);
@@ -520,11 +514,11 @@ pub(super) fn try_root_restart(
                     st.trace,
                 );
             }
-            RestartAction::Finished(finish_root_rc_optimal(st))
+            RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget))
         }
         PresolveStatus::Reduced => {
             if re_pre.reduced.num_vars() < st.reduced.num_vars() {
-                apply_root_restart_model(st, re_pre);
+                apply_root_restart_model(env, st, re_pre);
                 RestartAction::Restart
             } else {
                 RestartAction::Proceed
@@ -533,7 +527,11 @@ pub(super) fn try_root_restart(
     }
 }
 
-fn apply_root_restart_model(st: &mut RootState<'_, '_>, re_pre: crate::presolve::PresolveOutput) {
+fn apply_root_restart_model(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    re_pre: crate::presolve::PresolveOutput,
+) {
     let old_map = &st.map;
     let new_map = old_map.compose(&re_pre.map);
     if let (Some(cur_dbg), Some(re_dbg)) = (st.debug_sol.as_mut(), re_pre.debug_sol.as_ref()) {
@@ -554,6 +552,7 @@ fn apply_root_restart_model(st: &mut RootState<'_, '_>, re_pre: crate::presolve:
     }
     st.map = new_map;
     st.reduced = re_pre.reduced;
+    st.refresh_reduced_obj_lattice(env);
     st.init_conflicts = re_pre.binary_conflicts;
     st.conflict_graph = None;
     st.model_generation = st.model_generation.wrapping_add(1);

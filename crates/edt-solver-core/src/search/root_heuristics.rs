@@ -10,7 +10,7 @@ use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::run_root_2opt_swap_polish;
 use crate::search::submip::relative_gap;
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
-use crate::search::types::{IncumbentTracker, gap_closed, to_min_obj};
+use crate::search::types::{IncumbentTracker, to_min_obj};
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
@@ -288,11 +288,7 @@ fn run_root_diving_phase(
         if cur_tight_inc && zero_yield_post_inc_dives >= 2 {
             break;
         }
-        if st
-            .inc
-            .min_obj()
-            .is_some_and(|best_min| gap_closed(best_min, st.root_min_dual))
-        {
+        if st.root_bound_fathoms() {
             break;
         }
         let slice_s = (max_dive_budget / (modes.len() as f64)).min(rem_total * 0.5);
@@ -371,10 +367,7 @@ pub(super) fn run_root_rins_dive(
     let rem_total = env.budget.remaining_secs();
     if rem_total <= 0.1
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || st
-            .inc
-            .min_obj()
-            .is_none_or(|best_min| gap_closed(best_min, st.root_min_dual))
+        || st.root_bound_fathoms()
     {
         return;
     }

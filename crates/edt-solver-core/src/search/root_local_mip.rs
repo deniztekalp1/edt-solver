@@ -244,10 +244,11 @@ pub(super) fn run_root_local_mip_capped(
     if work_cap == Some(0) {
         return;
     }
-    let need = st.inc.min_obj().is_none_or(|best_min| {
-        !gap_closed(best_min, st.root_min_dual)
-            && relative_gap(best_min, st.root_min_dual) > min_gap
-    });
+    let need = !st.root_bound_fathoms()
+        && st
+            .inc
+            .min_obj()
+            .is_none_or(|best_min| relative_gap(best_min, st.root_min_dual) > min_gap);
     let (nnz, rem) = (iter.lean_lp.row_vals.len(), env.budget.remaining_secs());
     if !need
         || iter.int_vars.is_empty()
@@ -453,7 +454,7 @@ pub(super) fn run_root_rins_submip_loop(
         let rem_total = env.budget.remaining_secs();
         if rem_total <= 0.2
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-            || gap_closed(best_min, st.root_min_dual)
+            || st.root_bound_fathoms()
             || (had_improvement && relative_gap(best_min, st.root_min_dual) <= second_pass_min_gap)
         {
             return;
@@ -521,10 +522,7 @@ pub(super) fn run_root_1opt_polish(
     if !(restart_idx == 0 || polish_calls == 0 || inc_changed)
         || rem_total <= 0.15
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || st
-            .inc
-            .min_obj()
-            .is_none_or(|best_min| gap_closed(best_min, st.root_min_dual))
+        || st.root_bound_fathoms()
     {
         return;
     }
