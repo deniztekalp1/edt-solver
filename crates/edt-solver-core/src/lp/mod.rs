@@ -9,6 +9,7 @@ mod cholesky_sym;
 pub mod crossover;
 mod dual_feas;
 pub mod dual_simplex;
+mod farkas_cert;
 mod leaving_row;
 pub mod lu;
 pub(crate) mod lu_adaptive;
