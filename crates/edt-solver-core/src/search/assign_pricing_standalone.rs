@@ -75,13 +75,14 @@ fn run_standalone_step6(
     let Some(ub_q) = rat_upper_for_incumbent(im) else {
         return AssignPricingStage::HandedOffToSearch;
     };
-    let gap =
-        ub_q.checked_sub(lb_q).map_or(
-            Rat128::ZERO,
-            |g| {
-                if g.is_negative() { Rat128::ZERO } else { g }
-            },
-        );
+    let Some(raw_gap) = ub_q.checked_sub(lb_q) else {
+        return AssignPricingStage::HandedOffToSearch;
+    };
+    let gap = if raw_gap.is_negative() {
+        Rat128::ZERO
+    } else {
+        raw_gap
+    };
     let (comp, pools, cnt) = enumerate_all_residual_types(model, pi, rc_stars, gap, cfg);
     if !comp {
         return AssignPricingStage::ResidualIncomplete {
@@ -112,9 +113,11 @@ fn run_standalone_step6(
     {
         let pd = round_min_dual_to_lattice(rd.min(im).min(vi), lattice).min(vi);
         *best_cert_min = Some(best_cert_min.map_or(pd, |p| p.max(pd)));
-        return AssignPricingStage::ClosedAtStep6 {
-            residual_patterns: cnt,
-        };
+        if crate::reformulate::certified_lattice_optimal(vi, pd, lattice) {
+            return AssignPricingStage::ClosedAtStep6 {
+                residual_patterns: cnt,
+            };
+        }
     }
     AssignPricingStage::HandedOffToSearch
 }

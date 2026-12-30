@@ -311,23 +311,25 @@ fn step_fast_1d_layer(
     item: usize,
     prev: &[FastEntry],
     next: &mut [FastEntry],
-) {
+) -> Option<()> {
     let stride = spec.card.num_buckets;
     let w = spec
         .rem_res
-        .map_or(0usize, |r| spec.mt.resources[r].weights[item] as usize);
+        .map_or(0u64, |r| spec.mt.resources[r].weights[item]);
+    let cap_u128 = u128::from(spec.cap as u64);
     let d = spec.item_costs[item];
     for load in 0..=spec.cap {
-        let take_ok = !spec.rem_hard || load.saturating_add(w) <= spec.cap;
+        let sum_u128 = u128::from(load as u64) + u128::from(w);
+        let take_ok = !spec.rem_hard || sum_u128 <= cap_u128;
         let (nload, ov_cost) = if spec.rem_res.is_none() {
             (0usize, 0i128)
+        } else if sum_u128 <= cap_u128 {
+            (sum_u128 as usize, 0i128)
         } else {
-            let sum = load.saturating_add(w);
-            if sum <= spec.cap {
-                (sum, 0i128)
-            } else {
-                (spec.cap, ((sum - spec.cap) as i128) * spec.rem_pen)
-            }
+            let ov = i128::try_from(sum_u128 - cap_u128)
+                .ok()?
+                .checked_mul(spec.rem_pen)?;
+            (spec.cap, ov)
         };
         for c in 0..stride {
             let st = load * stride + c;
@@ -352,10 +354,11 @@ fn step_fast_1d_layer(
                 );
                 if let Some(nc) = next_c {
                     let dst = (nload * stride + nc) * spec.k;
+                    let cand_cost = e.cost.checked_add(d)?.checked_add(ov_cost)?;
                     insert_fast_topk(
                         &mut next[dst..dst + spec.k],
                         FastEntry {
-                            cost: e.cost + d + ov_cost,
+                            cost: cand_cost,
                             prev_state: st as u32,
                             prev_rank: r as u8,
                             took: true,
@@ -365,6 +368,7 @@ fn step_fast_1d_layer(
             }
         }
     }
+    Some(())
 }
 
 fn run_fast_1d_dp(spec: &FastDpSpec<'_>, limits: PricingLimits) -> Option<Vec<Vec<usize>>> {
@@ -393,7 +397,7 @@ fn run_fast_1d_dp(spec: &FastDpSpec<'_>, limits: PricingLimits) -> Option<Vec<Ve
             return None;
         }
         let (left, right) = layers.split_at_mut(item + 1);
-        step_fast_1d_layer(spec, item, &left[item], &mut right[0]);
+        step_fast_1d_layer(spec, item, &left[item], &mut right[0])?;
     }
 
     let mut term_best: Vec<(i128, usize, usize)> = Vec::new();

@@ -128,14 +128,21 @@ impl FastEnumEnv<'_> {
             let (nload, ov_cost, ok) = match self.rem_res {
                 None => (0usize, 0i128, true),
                 Some(r_idx) => {
-                    let w = self.mt.resources[r_idx].weights[item] as usize;
-                    let sum = load.saturating_add(w);
+                    let sum_u128 = u128::from(load as u64)
+                        + u128::from(self.mt.resources[r_idx].weights[item]);
+                    let cap_u128 = u128::from(self.cap as u64);
                     if self.rem_hard {
-                        (sum, 0i128, sum <= self.cap)
-                    } else if sum <= self.cap {
-                        (sum, 0i128, true)
+                        (sum_u128 as usize, 0i128, sum_u128 <= cap_u128)
+                    } else if sum_u128 <= cap_u128 {
+                        (sum_u128 as usize, 0i128, true)
                     } else {
-                        (self.cap, ((sum - self.cap) as i128) * self.rem_pen, true)
+                        let Some(ov) = i128::try_from(sum_u128 - cap_u128)
+                            .ok()
+                            .and_then(|o| o.checked_mul(self.rem_pen))
+                        else {
+                            return false;
+                        };
+                        (self.cap, ov, true)
                     }
                 }
             };
@@ -190,21 +197,23 @@ fn build_fast_suffix_table(spec: &FastSufBuild<'_>) -> Option<Vec<Vec<i128>>> {
         }
         let w = spec
             .rem_res
-            .map_or(0usize, |r| spec.mt.resources[r].weights[i] as usize);
+            .map_or(0u64, |r| spec.mt.resources[r].weights[i]);
+        let cap_u128 = u128::from(spec.cap as u64);
         let d = spec.item_costs[i];
         let (left, right) = suf.split_at_mut(i + 1);
         let (cur_row, nxt_row) = (&mut left[i], &right[0]);
         for load in 0..=spec.cap {
-            let take_ok = !spec.rem_hard || load.saturating_add(w) <= spec.cap;
+            let sum_u128 = u128::from(load as u64) + u128::from(w);
+            let take_ok = !spec.rem_hard || sum_u128 <= cap_u128;
             let (nload, ov_cost) = if spec.rem_res.is_none() {
                 (0usize, 0i128)
+            } else if sum_u128 <= cap_u128 {
+                (sum_u128 as usize, 0i128)
             } else {
-                let sum = load.saturating_add(w);
-                if sum <= spec.cap {
-                    (sum, 0i128)
-                } else {
-                    (spec.cap, ((sum - spec.cap) as i128) * spec.rem_pen)
-                }
+                let ov = i128::try_from(sum_u128 - cap_u128)
+                    .ok()
+                    .and_then(|o| o.checked_mul(spec.rem_pen))?;
+                (spec.cap, ov)
             };
             for c in 0..stride {
                 let mut best = nxt_row[load * stride + c];

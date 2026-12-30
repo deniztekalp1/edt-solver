@@ -344,9 +344,14 @@ fn run_step6_residual_master(
     let Some(ub_q) = rat_upper_for_incumbent(inc_min) else {
         return (false, false);
     };
-    let gap = ub_q.checked_sub(best_lb_q).map_or(Rat128::ZERO, |g| {
-        if g.is_negative() { Rat128::ZERO } else { g }
-    });
+    let Some(raw_gap) = ub_q.checked_sub(best_lb_q) else {
+        return (false, false);
+    };
+    let gap = if raw_gap.is_negative() {
+        Rat128::ZERO
+    } else {
+        raw_gap
+    };
     let (complete, res_pools, _) =
         enumerate_all_residual_types(model, best_pi, best_rc_stars, gap, cfg);
     if !complete {
