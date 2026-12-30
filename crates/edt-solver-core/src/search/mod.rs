@@ -56,6 +56,7 @@ mod root_round_heur;
 pub mod separator_blocks;
 pub mod separator_cert;
 pub mod separator_color;
+pub mod separator_decomp;
 pub mod separator_detect;
 mod separator_detect_fixed;
 mod submip;
