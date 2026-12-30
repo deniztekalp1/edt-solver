@@ -685,6 +685,45 @@ mod tests {
     }
 
     #[test]
+    fn cli_rejects_enable_flag_and_supports_disabling_block_projection() {
+        use super::{Cli, Command};
+        use clap::Parser;
+        use edt_solver_core::toggles::{Component, SolverToggles};
+
+        assert!(
+            Cli::try_parse_from(["edt-solver", "solve", "dummy.mps", "--block-projection"])
+                .is_err(),
+            "block projection runs automatically by default with no opt-in CLI flag"
+        );
+        let parsed = Cli::try_parse_from([
+            "edt-solver",
+            "solve",
+            "dummy.mps",
+            "--disable",
+            "block_projection",
+        ]);
+        assert!(parsed.is_ok());
+        if let Ok(cli) = parsed {
+            match cli.command {
+                Command::Solve(args) => {
+                    let toggles = args
+                        .disable
+                        .as_deref()
+                        .map(SolverToggles::from_disable_csv)
+                        .transpose()
+                        .ok()
+                        .flatten();
+                    assert!(toggles.is_some());
+                    if let Some(t) = toggles {
+                        assert!(!t.is_enabled(Component::BlockProjection));
+                    }
+                }
+                other => assert!(matches!(other, Command::Solve(_))),
+            }
+        }
+    }
+
+    #[test]
     fn cli_parses_lp_method_barrier_flag() {
         use super::{Cli, Command, LpMethodArg};
         use clap::Parser;
