@@ -51,6 +51,7 @@ pub enum Component {
     Lattice,
     Barrier,
     ObjProp,
+    SeparatorDecomp,
     // Primal heuristics
     Rounding,
     Diving,
@@ -106,6 +107,7 @@ impl Component {
             Self::Lattice => "lattice",
             Self::Barrier => "barrier",
             Self::ObjProp => "obj_prop",
+            Self::SeparatorDecomp => "separator_decomp",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
@@ -160,6 +162,7 @@ impl Component {
             "lattice" => Some(Self::Lattice),
             "barrier" => Some(Self::Barrier),
             "obj_prop" => Some(Self::ObjProp),
+            "separator_decomp" => Some(Self::SeparatorDecomp),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
@@ -213,6 +216,7 @@ impl Component {
         Self::Lattice,
         Self::Barrier,
         Self::ObjProp,
+        Self::SeparatorDecomp,
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
@@ -311,6 +315,7 @@ impl SolverToggles {
         copy.disable(Component::TreePoolCuts);
         copy.disable(Component::TreeFreshCuts);
         copy.disable(Component::BlockProjection);
+        copy.disable(Component::SeparatorDecomp);
         copy
     }
 }
@@ -358,7 +363,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 47);
+        assert_eq!(Component::ALL.len(), 48);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
@@ -378,6 +383,7 @@ mod tests {
             Component::RowAggregationOptional,
             Component::RowAggregationCleanup,
             Component::BlockProjection,
+            Component::SeparatorDecomp,
         ] {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
         }

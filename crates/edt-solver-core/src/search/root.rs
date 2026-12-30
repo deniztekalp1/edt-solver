@@ -21,6 +21,7 @@ use crate::search::root_lp::{
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
+use crate::search::separator_decomp::run_pre_lp_separator_decomp;
 use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::SearchMetrics;
@@ -369,10 +370,16 @@ fn run_pre_lp_phase(
     lean_lp: &LpProblem,
     int_vars: &[usize],
 ) -> Option<Box<SearchOutput>> {
+    if let Some(early) = run_pre_lp_separator_decomp(env, st, lean_lp) {
+        return Some(early);
+    }
     run_pre_lp_packing_heur(env, st);
     run_pre_lp_feas_jump(env, st, lean_lp, int_vars);
     run_pre_lp_local_mip(env, st, lean_lp, int_vars);
     run_pre_lp_cdsearch(env, st, lean_lp, int_vars);
+    if st.is_certified_root_optimal() {
+        return Some(st.finish_root_bound_closed(lean_lp, env.budget, true));
+    }
     try_finish_pre_lp_trivial_optimal(env, st, lean_lp)
 }
 
