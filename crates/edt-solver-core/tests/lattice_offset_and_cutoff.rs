@@ -517,6 +517,7 @@ fn cutoff_only_no_heuristics_exercises_bnb_objprop_strong_branch_and_parallel() 
                 reduced: p,
                 map: &map,
                 initial_conflicts: &[],
+                block_proj_cert: None,
             };
             for threads in [1usize, 2usize] {
                 let loose_cfg = SearchConfig {

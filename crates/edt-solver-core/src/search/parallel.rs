@@ -649,6 +649,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let root_env = RootEnv {
             orig_problem: &prob,

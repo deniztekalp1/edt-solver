@@ -449,6 +449,7 @@ mod tests {
             reduced: prob,
             map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let obj_is_integral = is_objective_integral(prob);
         let obj_lattice = detect_exact_obj_lattice(prob);

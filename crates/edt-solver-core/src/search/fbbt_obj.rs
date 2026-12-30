@@ -692,6 +692,7 @@ mod tests {
             reduced: prob,
             map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let obj_is_integral = is_objective_integral(prob);
         let obj_lattice = detect_exact_obj_lattice(prob);
@@ -852,6 +853,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
 
         let dbg_opt = DebugSolution::new(vec![1.0, 1.0, 0.0, 0.0], 1e-6);
@@ -1060,6 +1062,7 @@ mod tests {
             reduced: &pre.reduced,
             map: &pre.map,
             initial_conflicts: &pre.binary_conflicts,
+            block_proj_cert: None,
         };
         let run = |threads: usize, disable_csv: &str| {
             let toggles = SolverToggles::from_disable_csv(disable_csv)

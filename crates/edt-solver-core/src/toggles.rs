@@ -3,6 +3,7 @@
 //! Uses a deterministic `BTreeSet<Component>` so any presolve pass, cut family, or
 //! primal heuristic can be disabled via `--disable <comma-list>` without editing code.
 
+use crate::presolve::BlockProjectionConfig;
 use crate::search::rins_two_round::RinsTwoRoundConfig;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,6 +28,7 @@ pub enum Component {
     RowAggregation,
     RowAggregationOptional,
     RowAggregationCleanup,
+    BlockProjection,
     // Cut families
     Cmir,
     FlowCover,
@@ -84,6 +86,7 @@ impl Component {
             Self::RowAggregation => "row_aggregation",
             Self::RowAggregationOptional => "row_aggregation_optional",
             Self::RowAggregationCleanup => "row_aggregation_cleanup",
+            Self::BlockProjection => "block_projection",
             Self::Cmir => "cmir",
             Self::FlowCover => "flow_cover",
             Self::KnapsackCover => "knapsack_cover",
@@ -137,6 +140,7 @@ impl Component {
             "row_aggregation" => Some(Self::RowAggregation),
             "row_aggregation_optional" => Some(Self::RowAggregationOptional),
             "row_aggregation_cleanup" => Some(Self::RowAggregationCleanup),
+            "block_projection" => Some(Self::BlockProjection),
             "cmir" => Some(Self::Cmir),
             "flow_cover" => Some(Self::FlowCover),
             "knapsack_cover" => Some(Self::KnapsackCover),
@@ -189,6 +193,7 @@ impl Component {
         Self::RowAggregation,
         Self::RowAggregationOptional,
         Self::RowAggregationCleanup,
+        Self::BlockProjection,
         Self::Cmir,
         Self::FlowCover,
         Self::KnapsackCover,
@@ -233,6 +238,7 @@ impl fmt::Display for Component {
 pub struct SolverToggles {
     disabled: BTreeSet<Component>,
     rins_two_round_cfg: RinsTwoRoundConfig,
+    block_projection_cfg: BlockProjectionConfig,
 }
 
 fn parse_component_csv(csv: &str) -> Result<BTreeSet<Component>, String> {
@@ -263,6 +269,7 @@ impl SolverToggles {
         Ok(Self {
             disabled: parse_component_csv(csv)?,
             rins_two_round_cfg: RinsTwoRoundConfig::default(),
+            block_projection_cfg: BlockProjectionConfig::default(),
         })
     }
 
@@ -288,12 +295,24 @@ impl SolverToggles {
         self.rins_two_round_cfg = cfg;
     }
 
+    /// Returns the opt-in configuration for complete small-block projection.
+    #[must_use]
+    pub const fn block_projection_config(&self) -> BlockProjectionConfig {
+        self.block_projection_cfg
+    }
+
+    /// Overrides the configuration for complete small-block projection.
+    pub const fn set_block_projection_config(&mut self, cfg: BlockProjectionConfig) {
+        self.block_projection_cfg = cfg;
+    }
+
     /// Returns a clone with below-root tree cut separation disabled (for primal-only sub-MIPs).
     #[must_use]
     pub fn without_tree_cuts(&self) -> Self {
         let mut copy = self.clone();
         copy.disable(Component::TreePoolCuts);
         copy.disable(Component::TreeFreshCuts);
+        copy.disable(Component::BlockProjection);
         copy
     }
 }
@@ -341,7 +360,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 46);
+        assert_eq!(Component::ALL.len(), 47);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
@@ -360,6 +379,7 @@ mod tests {
             Component::RowAggregation,
             Component::RowAggregationOptional,
             Component::RowAggregationCleanup,
+            Component::BlockProjection,
         ] {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
         }
