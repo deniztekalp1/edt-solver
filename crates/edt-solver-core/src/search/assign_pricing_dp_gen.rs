@@ -1,5 +1,3 @@
-//! General multi-resource capped-load exact DP pricing (`R >= 1` resources).
-
 use crate::reformulate::Rat128;
 use crate::search::assign_pricing_detect::{MachineType, ResourceKind};
 use crate::search::assign_pricing_dp::{

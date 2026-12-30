@@ -1,5 +1,3 @@
-//! Row parsing and exact rational-to-integer resource scaling for assignment detection.
-
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use crate::reformulate::Rat128;
 use crate::search::assign_pricing_detect::{JobSense, ResourceKind, ScaledResource};

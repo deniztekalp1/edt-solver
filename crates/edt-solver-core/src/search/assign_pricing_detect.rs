@@ -1,5 +1,3 @@
-//! Structural detection and fast O(m) rejection screen for assignment-with-resources MIPs.
-
 #[path = "assign_pricing_parse.rs"]
 mod parse;
 
@@ -32,14 +30,12 @@ pub enum JobSense {
     Ge,
 }
 
-/// Resource capacity type on a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ResourceKind {
     Overflow,
     Hard,
 }
 
-/// A single job row in the detected assignment model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssignmentJob {
     pub job_idx: usize,
@@ -54,7 +50,6 @@ pub struct AllowedJob {
     pub direct_cost: Rat128,
 }
 
-/// Integer-scaled resource specification on a [`MachineType`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ScaledResource {
     pub kind: ResourceKind,
@@ -63,7 +58,6 @@ pub struct ScaledResource {
     pub weights: Vec<u64>,
 }
 
-/// Physical resource metadata retained for exact solution reconstruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalResource {
     pub row_idx: usize,
@@ -74,7 +68,6 @@ pub struct PhysicalResource {
     pub orig_weights: Vec<Rat128>,
 }
 
-/// One physical machine belonging to a [`MachineType`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalMachine {
     pub machine_idx: usize,
@@ -82,7 +75,6 @@ pub struct PhysicalMachine {
     pub resources: Vec<PhysicalResource>,
 }
 
-/// Group of identical physical machines sharing the same pricing subproblem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineType {
     pub type_id: usize,
@@ -94,7 +86,6 @@ pub struct MachineType {
     pub physical_machines: Vec<PhysicalMachine>,
 }
 
-/// Complete or partial assignment-with-resources structure extracted from a `MipProblem`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssignmentModel {
     pub coverage: ModelCoverage,
@@ -487,7 +478,6 @@ fn populate_machine_drafts(
     Some(drafts)
 }
 
-/// Detects an assignment-with-resources structure on `prob`, returning `None` if absent.
 #[must_use]
 pub fn detect_assignment_structure(prob: &MipProblem) -> Option<AssignmentModel> {
     if !passes_cheap_screen(prob) {

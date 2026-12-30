@@ -1,5 +1,3 @@
-//! Dual-path exact rational pricing oracle for assignment-with-resources machine types.
-
 #[path = "assign_pricing_dp_gen.rs"]
 mod gen_dp;
 #[path = "assign_pricing_enum.rs"]
@@ -15,7 +13,6 @@ pub(super) const INF_I128: i128 = i128::MAX / 4;
 pub(super) const MAX_FAST_CAP: u64 = 50_000;
 pub(super) const MAX_TOP_K: usize = 16;
 
-/// A single feasible machine configuration with exact cost and reduced cost.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PricedPattern {
     pub jobs: Vec<usize>,
@@ -23,7 +20,6 @@ pub struct PricedPattern {
     pub reduced_cost: Rat128,
 }
 
-/// Output of exact pricing for one [`MachineType`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PricingOutcome {
     pub best_reduced_cost: Rat128,
@@ -31,7 +27,6 @@ pub struct PricingOutcome {
     pub used_fast_path: bool,
 }
 
-/// Deterministic state and work limits for exact pricing and residual enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PricingLimits {
     pub max_states: usize,

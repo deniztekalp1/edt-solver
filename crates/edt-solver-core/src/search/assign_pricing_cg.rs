@@ -1,5 +1,3 @@
-//! Budgeted Dantzig-Wolfe column generation LP loop and exact Lagrangian bound certification.
-
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
@@ -17,7 +15,6 @@ const DUAL_LCM_CAP: u128 = 1_000_000_000;
 const DUAL_FIXED_DEN: i128 = 1_000_000;
 const CG_NEG_RC_TOL: f64 = 1e-7;
 
-/// Configuration for budgeted column generation on an [`AssignmentModel`].
 #[derive(Debug, Clone, Copy)]
 pub struct CgConfig {
     pub max_iters: usize,
@@ -28,7 +25,6 @@ pub struct CgConfig {
     pub pricing_limits: PricingLimits,
 }
 
-/// Output of column generation: column pool, best exact dual certificate, and counters.
 #[derive(Debug, Clone)]
 pub struct CgResult {
     pub pool: ColumnPool,

@@ -1,5 +1,3 @@
-//! Incumbent-aware 7-step assignment pricing orchestration at the root node.
-
 #[path = "assign_pricing_standalone.rs"]
 mod standalone;
 
@@ -31,7 +29,6 @@ const DEFAULT_CG_WORK_CAP: u64 = 15_000_000;
 const DEFAULT_RMP_WORK_CAP: u64 = 12_000_000;
 const DEFAULT_RESIDUAL_WORK_CAP: u64 = 30_000_000;
 
-/// Deterministic budget and pattern-cap configuration for assignment pricing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignPricingConfig {
     pub max_cg_iters: usize,
@@ -399,9 +396,6 @@ fn run_step6_residual_master(
     (improved, false)
 }
 
-/// Runs the 7-step incumbent-aware assignment pricing phase at root restart 0.
-///
-/// Returns `Some(SearchOutput)` only when optimality is mathematically certified and verified.
 pub(super) fn run_root_assignment_pricing(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,

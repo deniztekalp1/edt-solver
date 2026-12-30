@@ -1,5 +1,3 @@
-//! Standalone deterministic 7-step assignment pricing runner for integration tests.
-
 use crate::budget::Budget;
 use crate::problem::MipProblem;
 use crate::reformulate::Rat128;
@@ -19,7 +17,6 @@ use crate::search::types::{ObjLattice, certified_lattice_optimal, round_min_dual
 use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::SolverToggles;
 
-/// Terminal orchestration stage reached by [`run_assignment_pricing_standalone`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignPricingStage {
     ClosedAtStep4,
@@ -29,7 +26,6 @@ pub enum AssignPricingStage {
     HandedOffToSearch,
 }
 
-/// Diagnostic report returned by [`run_assignment_pricing_standalone`].
 #[derive(Debug, Clone)]
 pub struct AssignPricingReport {
     pub detected_coverage: ModelCoverage,
@@ -123,7 +119,6 @@ fn run_standalone_step6(
     AssignPricingStage::HandedOffToSearch
 }
 
-/// Standalone 7-step assignment pricing runner for deterministic unit and integration testing.
 #[must_use]
 pub fn run_assignment_pricing_standalone(
     prob: &MipProblem,

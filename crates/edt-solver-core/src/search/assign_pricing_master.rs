@@ -1,5 +1,3 @@
-//! Column pool, initial seeding, integer restricted master, and solution reconstruction.
-
 #[path = "assign_pricing_cg.rs"]
 mod cg;
 
@@ -55,7 +53,6 @@ impl ColumnPool {
     }
 }
 
-/// Configuration for solving a compact integer restricted or residual master MIP.
 #[derive(Debug, Clone)]
 pub struct MasterSolveCfg {
     pub time_limit_s: f64,
@@ -84,7 +81,6 @@ pub fn rat_to_f64_up(r: Rat128) -> f64 {
         .map_or_else(|| rat_to_f64_approx(r).next_up(), |nr| -nr.to_f64_down())
 }
 
-/// Seeds initial patterns from an optional incumbent solution, singletons, and greedy assignment.
 #[must_use]
 pub fn seed_initial_columns(model: &AssignmentModel, inc_reduced: Option<&[f64]>) -> ColumnPool {
     let zero_pi = vec![Rat128::ZERO; model.jobs.len()];
@@ -175,7 +171,6 @@ pub fn seed_initial_columns(model: &AssignmentModel, inc_reduced: Option<&[f64]>
     pool
 }
 
-/// Builds the compact integer master `MipProblem` over the supplied per-type pattern pools.
 #[must_use]
 pub fn build_master_mip(
     model: &AssignmentModel,
@@ -201,7 +196,7 @@ pub fn build_master_mip(
                 var_type: vt,
                 lb: 0.0,
                 ub: mt.multiplicity as f64,
-                obj: rat_to_f64_approx(p.exact_cost),
+                obj: p.exact_cost.to_f64_down(),
             });
             for &j in &p.jobs {
                 row_cols[j].push(col);
@@ -243,7 +238,7 @@ pub fn build_master_mip(
         name.to_string(),
         "obj".into(),
         ObjSense::Minimize,
-        rat_to_f64_approx(model.base_min_offset),
+        model.base_min_offset.to_f64_down(),
         vars,
         rows,
     )
@@ -255,6 +250,7 @@ pub fn solve_master_mip(mip: &MipProblem, cfg: &MasterSolveCfg) -> SolveOutput {
     let mut toggles = cfg.toggles.clone();
     toggles.disable(Component::AssignmentPricing);
     toggles.disable(Component::BlockProjection);
+    toggles.disable(Component::SeparatorDecomp);
     let solve_cfg = SolveConfig {
         time_limit_s: cfg.time_limit_s,
         threads: 1,

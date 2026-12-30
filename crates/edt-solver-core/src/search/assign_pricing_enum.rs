@@ -1,5 +1,3 @@
-//! Gap-bounded exact residual pattern enumeration using backward DP + zero-dead-end DFS.
-
 use crate::reformulate::Rat128;
 use crate::search::assign_pricing_detect::{MachineType, ResourceKind};
 use crate::search::assign_pricing_dp::{
@@ -8,7 +6,6 @@ use crate::search::assign_pricing_dp::{
 };
 use std::collections::BTreeMap;
 
-/// Type-safe result of gap-bounded residual pattern enumeration for a [`MachineType`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResidualEnumResult {
     /// Exhaustively enumerated every feasible pattern with `rc(S) - rc* <= gap`.
