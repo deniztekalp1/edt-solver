@@ -1,5 +1,3 @@
-//! Exact `Rat128` complete block enumeration with partial activity bound pruning.
-
 use crate::budget::Budget;
 use crate::presolve::block_proj::discover::{CandidateBlock, DiscoveryContext, EligibleVar};
 use crate::presolve::block_proj::{
@@ -473,7 +471,6 @@ pub(super) fn enumerate_candidate_block(
     }
 }
 
-/// Enumerates a single explicitly given column set on `problem`.
 #[must_use]
 pub fn enumerate_block_complete(
     problem: &MipProblem,

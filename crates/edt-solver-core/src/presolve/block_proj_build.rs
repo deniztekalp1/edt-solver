@@ -1,6 +1,3 @@
-//! Rebuilds the reduced `MipProblem`, reversible `PresolveMap`, and `BlockProjectionCertData`
-//! from complete economically equivalent block families.
-
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::block_proj::{
@@ -17,7 +14,6 @@ fn rat_to_f64_checked(r: Rat128) -> Option<f64> {
     if !f.is_finite() {
         return None;
     }
-    // Verify high precision representation (rejects huge-denominator drift).
     if let Some(back) = Rat128::from_f64_exact(f) {
         if back == r {
             return Some(f);

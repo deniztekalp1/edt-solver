@@ -1,5 +1,3 @@
-//! Presolve pipeline stage applying opt-in complete small-block projection and optional cleanup.
-
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
 use crate::presolve::block_proj::{

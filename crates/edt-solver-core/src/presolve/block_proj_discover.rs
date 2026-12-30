@@ -1,12 +1,9 @@
-//! Deterministic discovery of column-disjoint candidate integer blocks.
-
 use crate::budget::Budget;
 use crate::presolve::block_proj::BlockProjectionConfig;
 use crate::problem::{MipProblem, ObjSense, RowSense, VarType};
 use crate::reformulate::Rat128;
 use std::collections::BTreeMap;
 
-/// Eligible variable bounds and canonical minimization cost in exact rational form.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EligibleVar {
     pub(super) lb: i64,
@@ -15,7 +12,6 @@ pub(super) struct EligibleVar {
     pub(super) min_obj: Rat128,
 }
 
-/// Candidate variable block with exact local and external row partitions computed directly from `problem`.
 #[derive(Debug, Clone)]
 pub(super) struct CandidateBlock {
     pub(super) block_cols: Vec<usize>,
@@ -23,7 +19,6 @@ pub(super) struct CandidateBlock {
     pub(super) ext_rows: Vec<usize>,
 }
 
-/// Precomputed incidence and eligibility tables for block discovery.
 pub(super) struct DiscoveryContext {
     pub(super) eligible: Vec<Option<EligibleVar>>,
     pub(super) row_cols: Vec<Vec<usize>>,
@@ -47,8 +42,15 @@ fn quick_var_int_eligible(var: &crate::problem::Variable, max_var_domain: usize)
     lo > hi || (hi - lo) + 1.0 <= max_var_domain as f64
 }
 
-/// Fast O(m) pre-screen rejecting models with fewer than 2 small bounded-integer rows
-/// (or a single infeasible bounded-integer row) before allocating incidence tables.
+fn is_tiny_single_row_infeasibility_candidate(
+    small_int_rows: usize,
+    num_rows: usize,
+    num_vars: usize,
+    max_block_vars: usize,
+) -> bool {
+    small_int_rows == 1 && num_rows <= 4 && num_vars <= max_block_vars
+}
+
 pub(super) fn passes_cheap_screen(
     problem: &MipProblem,
     cfg: &BlockProjectionConfig,
@@ -88,8 +90,7 @@ pub(super) fn passes_cheap_screen(
         }
     }
     crate::work::add(scanned_work);
-    // Single small integer row can still prove direct block infeasibility on tiny problems.
-    small_int_rows == 1 && m <= 4 && n <= cfg.max_block_vars
+    is_tiny_single_row_infeasibility_candidate(small_int_rows, m, n, cfg.max_block_vars)
 }
 
 fn exact_var_int_bounds(var_type: VarType, lb: f64, ub: f64) -> Option<(i64, i64)> {
@@ -463,8 +464,6 @@ fn build_candidate_block(
     })
 }
 
-/// Discovers mutually column-disjoint candidate integer blocks and computes exact local/external
-/// row partitions directly from `problem`.
 pub(super) fn discover_candidate_blocks(
     problem: &MipProblem,
     ctx: &DiscoveryContext,
@@ -530,27 +529,41 @@ pub(super) fn discover_candidate_blocks(
         }
     }
 
-    // Include eligible singleton variables whose exact incident row set matches an existing
-    // block's external row set (enables heterogeneous families mixing 1-var and multi-var blocks).
-    if !known_ext_sets.is_empty() {
-        for j in 0..n {
-            if used_col[j] || ctx.eligible[j].is_none() {
-                continue;
-            }
-            let inc = &ctx.col_rows[j];
-            if !inc.is_empty()
-                && inc.iter().all(|&r| !ctx.row_bad[r])
-                && known_ext_sets.contains(inc)
-            {
-                stamp = stamp.wrapping_add(1);
-                if let Some(cb) = build_candidate_block(ctx, vec![j], &mut col_mark, stamp) {
-                    used_col[j] = true;
-                    candidates.push(cb);
-                }
-            }
-        }
-    }
+    append_heterogeneous_singleton_blocks(
+        ctx,
+        &known_ext_sets,
+        &mut used_col,
+        &mut col_mark,
+        &mut stamp,
+        &mut candidates,
+    );
 
     candidates.sort_unstable_by(|a, b| a.block_cols.cmp(&b.block_cols));
     candidates
+}
+
+fn append_heterogeneous_singleton_blocks(
+    ctx: &DiscoveryContext,
+    known_ext_sets: &std::collections::BTreeSet<Vec<usize>>,
+    used_col: &mut [bool],
+    col_mark: &mut [u32],
+    stamp: &mut u32,
+    candidates: &mut Vec<CandidateBlock>,
+) {
+    if known_ext_sets.is_empty() {
+        return;
+    }
+    for (j, used) in used_col.iter_mut().enumerate() {
+        if *used || ctx.eligible[j].is_none() {
+            continue;
+        }
+        let inc = &ctx.col_rows[j];
+        if !inc.is_empty() && inc.iter().all(|&r| !ctx.row_bad[r]) && known_ext_sets.contains(inc) {
+            *stamp = stamp.wrapping_add(1);
+            if let Some(cb) = build_candidate_block(ctx, vec![j], col_mark, *stamp) {
+                *used = true;
+                candidates.push(cb);
+            }
+        }
+    }
 }

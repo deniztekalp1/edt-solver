@@ -1,12 +1,8 @@
-//! Reversible postsolve operations for complete small-block projections.
-
 use crate::presolve::postsolve::{POSTSOLVE_INT_TOL, PostsolveError};
 use crate::reformulate::Rat128;
 
-/// Per-block witness table for reversing a complete small-block projection.
 #[derive(Debug, Clone)]
 pub struct BlockWitnessTable {
-    /// Original-space column indices belonging to this block.
     pub orig_cols: Vec<usize>,
     /// Flattened `[config_idx * orig_cols.len() + local_col]` feasible integer witnesses.
     pub witnesses: Vec<i64>,
@@ -20,7 +16,6 @@ pub struct BlockWitnessTable {
 pub struct BlockProjectionOp {
     /// Original-space slots holding configuration counts `y_0, ..., y_{K-1}`.
     pub count_slots: Vec<usize>,
-    /// Per-block witness tables (supports heterogeneous internal block representations).
     pub blocks: Vec<BlockWitnessTable>,
     /// Canonical sparse external contribution vector for each configuration `0..K`.
     pub config_ext_contribs: Vec<Vec<(usize, Rat128)>>,
@@ -232,8 +227,6 @@ mod tests {
     use crate::presolve::postsolve::{PostsolveOp, PresolveMap};
 
     fn hetero_map() -> PresolveMap {
-        // Block 0: 2 cols (0, 1) with ext row 0 coeff [1, 2]; witnesses for cfg 0->[0,0], cfg 1->[1,0]
-        // Block 1: 1 col (2) with ext row 0 coeff [1]; witnesses for cfg 0->[0], cfg 1->[1]
         let bp = BlockProjectionOp {
             count_slots: vec![0, 1],
             blocks: vec![

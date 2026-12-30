@@ -1,9 +1,3 @@
-//! Complete small-block projection into integer configuration counts.
-//!
-//! Only blocks whose local feasible set is completely enumerated in exact `Rat128` arithmetic
-//! produce a [`CompleteBlockTable`]. Incomplete enumerations produce [`IncompleteConfigPool`]
-//! and are statically prevented from entering exact projection or rational price certification.
-
 #[path = "block_proj_build.rs"]
 mod build;
 #[path = "block_proj_discover.rs"]
@@ -22,7 +16,6 @@ use discover::{DiscoveryContext, discover_candidate_blocks};
 use enum_block::enumerate_candidate_block;
 use std::collections::BTreeMap;
 
-/// Resource and acceptance thresholds for complete small-block projection.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockProjectionConfig {
     pub max_block_vars: usize,
@@ -89,7 +82,6 @@ pub struct IncompleteConfigPool {
     pub partial_configs: Vec<ProjectedConfig>,
 }
 
-/// Outcome of enumerating a single candidate block.
 #[derive(Debug, Clone)]
 pub enum BlockEnumResult {
     Complete(CompleteBlockTable),
@@ -98,7 +90,6 @@ pub enum BlockEnumResult {
     Unsupported,
 }
 
-/// Counters reported by a block-projection pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockProjMetrics {
     pub blocks_discovered: usize,
@@ -110,7 +101,6 @@ pub struct BlockProjMetrics {
     pub nnz_delta: i64,
 }
 
-/// Pre-projection certificate snapshot carried to root LP pricing for exact rational bound checks.
 #[derive(Debug, Clone)]
 pub struct BlockProjectionCertData {
     pub pre_proj_problem: MipProblem,
@@ -131,7 +121,6 @@ impl BlockProjectionCertData {
     }
 }
 
-/// Result of a successful block-projection transformation.
 #[derive(Debug, Clone)]
 pub struct BlockProjStep {
     pub reduced: MipProblem,
@@ -140,7 +129,6 @@ pub struct BlockProjStep {
     pub cert_data: BlockProjectionCertData,
 }
 
-/// Top-level outcome of running complete small-block projection on a `MipProblem`.
 #[derive(Debug, Clone)]
 pub enum BlockProjOutcome {
     NoChange(BlockProjMetrics),
@@ -148,7 +136,6 @@ pub enum BlockProjOutcome {
     Infeasible,
 }
 
-/// Runs complete small-block projection on `problem` subject to deterministic work and nnz gates.
 #[must_use]
 pub fn project_small_blocks(
     problem: &MipProblem,

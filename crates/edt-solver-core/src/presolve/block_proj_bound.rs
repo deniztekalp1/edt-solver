@@ -1,12 +1,9 @@
-//! Independently checkable exact rational Lagrangian price bounds over complete block tables.
-
 use crate::presolve::block_proj::CompleteBlockTable;
 use crate::problem::{MipProblem, RowSense};
 use crate::reformulate::lattice::{detect_exact_obj_lattice, from_min_val, to_min_val};
 use crate::reformulate::rational::Rat128;
 use std::collections::BTreeMap;
 
-/// Independently verified exact rational dual bound derived from complete block tables and row prices.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckedPriceBound {
     pub exact_min_bound: Rat128,

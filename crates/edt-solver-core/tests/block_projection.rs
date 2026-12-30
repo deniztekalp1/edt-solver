@@ -1,6 +1,3 @@
-//! Integration, property, invariance, and paranoia tests for complete small-block projection
-//! and independently checkable exact rational price bounds.
-
 use edt_solver_core::budget::Budget;
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
@@ -277,8 +274,6 @@ fn exhaustive_small_mip_property_and_permutation_invariance() {
         let bf = brute_force_opt(&prob);
         let proj = project_small_blocks(&prob, &cfg, Budget::unbounded());
         assert!(matches!(proj, BlockProjOutcome::Projected(_)));
-        // Verify BOTH directions of the optimal-value proof on every original feasible point
-        // and lifted count point.
         if let BlockProjOutcome::Projected(step) = proj {
             let mut cur = vec![0.0; prob.num_vars()];
             let lbs: Vec<i64> = prob.vars.iter().map(|v| v.lb as i64).collect();
@@ -562,10 +557,6 @@ fn incomplete_enumeration_and_unrelated_control_do_not_project() {
 
 #[test]
 fn paranoia_debug_solution_with_non_optimal_local_witness_passes() {
-    // Each block has (z in {0,1}, a in {0,1,2}, c in {0,1,2}) with incomparable local rows:
-    //   2a + 3c - 5z <= 0  and  3a + 2c - 5z <= 0
-    // Neither `a` nor `c` dominates the other, and `c` is required for ext=2 (a=1,c=1).
-    // For ext=1, (z=1,a=0,c=1) has cost 7 while optimal witness (z=1,a=1,c=0) has cost 4.
     let m = 5usize;
     let mut vars = Vec::new();
     let mut rows = Vec::new();
@@ -592,7 +583,6 @@ fn paranoia_debug_solution_with_non_optimal_local_witness_passes() {
     rows.push(ge_row("demand", 3.0, &link_cols, &vec![1.0; m * 2]));
     let prob = mk_mip("non_opt_wit", ObjSense::Minimize, 0.0, vars, rows);
 
-    // Feasible debug witness using suboptimal local assignments (z=1,a=0,c=1) -> obj = 21, opt = 12.
     let mut dbg_vals = vec![0.0; m * 3];
     for b in 0..3 {
         dbg_vals[b * 3] = 1.0;

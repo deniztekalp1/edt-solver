@@ -295,13 +295,11 @@ impl SolverToggles {
         self.rins_two_round_cfg = cfg;
     }
 
-    /// Returns the opt-in configuration for complete small-block projection.
     #[must_use]
     pub const fn block_projection_config(&self) -> BlockProjectionConfig {
         self.block_projection_cfg
     }
 
-    /// Overrides the configuration for complete small-block projection.
     pub const fn set_block_projection_config(&mut self, cfg: BlockProjectionConfig) {
         self.block_projection_cfg = cfg;
     }

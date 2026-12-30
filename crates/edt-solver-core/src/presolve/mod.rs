@@ -138,7 +138,6 @@ pub struct PresolveOutput {
     pub binary_conflicts: Vec<(usize, bool, usize, bool)>,
     /// Transformed debug witness (when a `--debug-solution` was provided), valid on `reduced`.
     pub debug_sol: Option<DebugSolution>,
-    /// Pre-projection certificate data when opt-in complete block projection fired.
     pub block_proj_cert: Option<Arc<BlockProjectionCertData>>,
 }
 

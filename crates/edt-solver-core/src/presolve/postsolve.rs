@@ -90,7 +90,6 @@ pub enum PostsolveOp {
     },
     /// Reverses an exact interchangeable row aggregation.
     RowAggregation(RowAggregationOp),
-    /// Reverses an exact complete small-block projection into configuration count variables.
     BlockProjection(BlockProjectionOp),
 }
 

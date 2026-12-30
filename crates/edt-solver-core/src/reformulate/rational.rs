@@ -1,5 +1,3 @@
-//! Exact checked 128-bit rational arithmetic for block projection and dual-price certification.
-
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -310,7 +308,6 @@ impl Rat128 {
         offset.checked_add(step.checked_mul(Self::from_i128(k))?)
     }
 
-    /// Exact integer ceiling `ceil(self)` as `i64` if in range.
     #[must_use]
     pub fn ceil_i64(self) -> Option<i64> {
         let mut k = self.num / self.den;
@@ -320,7 +317,6 @@ impl Rat128 {
         i64::try_from(k).ok()
     }
 
-    /// Exact integer floor `floor(self)` as `i64` if in range.
     #[must_use]
     pub fn floor_i64(self) -> Option<i64> {
         let mut k = self.num / self.den;
@@ -385,8 +381,13 @@ fn signed_i128_from_mag(mag: u128, neg: bool) -> Option<i128> {
     }
 }
 
-/// Exact 256-bit unsigned product `(hi, lo)` of two `u128` values.
-const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct U256 {
+    hi: u128,
+    lo: u128,
+}
+
+const fn mul_u128_wide(a: u128, b: u128) -> U256 {
     let mask = u64::MAX as u128;
     let a_lo = a & mask;
     let a_hi = a >> 64;
@@ -401,7 +402,7 @@ const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
     let mid = (p0 >> 64) + (p1 & mask) + (p2 & mask);
     let lo = (p0 & mask) | (mid << 64);
     let hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
-    (hi, lo)
+    U256 { hi, lo }
 }
 
 fn exact_dyadic_parts(val: f64) -> Option<(u64, i32)> {
@@ -426,7 +427,6 @@ fn exact_dyadic_parts(val: f64) -> Option<(u64, i32)> {
     Some((mantissa >> tz, base_exp + tz))
 }
 
-/// Compares a finite `f64` against an exact `Rat128` without rounding.
 fn cmp_f64_to_rat(f: f64, r: Rat128) -> Ordering {
     if f == 0.0 {
         return 0_i128.cmp(&r.num);
@@ -447,43 +447,61 @@ fn cmp_f64_to_rat(f: f64, r: Rat128) -> Ordering {
             Ordering::Greater
         };
     };
-    let mag_ord = cmp_dyadic_to_ratio(odd_m, exp, r.num.unsigned_abs(), r.den as u128);
+    let (Some(m_nz), Some(num_nz), Some(den_nz)) = (
+        std::num::NonZeroU64::new(odd_m),
+        std::num::NonZeroU128::new(r.num.unsigned_abs()),
+        std::num::NonZeroU128::new(r.den as u128),
+    ) else {
+        return Ordering::Equal;
+    };
+    let mag_ord = cmp_dyadic_to_ratio(m_nz, exp, num_nz, den_nz);
     if f_neg { mag_ord.reverse() } else { mag_ord }
 }
 
-/// Exact comparison of `m * 2^exp` vs `num / den` for positive integers `m, num, den`.
-fn cmp_dyadic_to_ratio(m: u64, exp: i32, num: u128, den: u128) -> Ordering {
-    let prod = mul_u128_wide(u128::from(m), den);
+fn cmp_dyadic_to_ratio(
+    m: std::num::NonZeroU64,
+    exp: i32,
+    num: std::num::NonZeroU128,
+    den: std::num::NonZeroU128,
+) -> Ordering {
+    let prod = mul_u128_wide(u128::from(m.get()), den.get());
     let prod_bits = u256_bit_len(prod);
-    let num_bits = 128 - num.leading_zeros().cast_signed();
+    let num_val = num.get();
+    let num_bits = 128 - num_val.leading_zeros().cast_signed();
     let lhs_top = prod_bits + exp;
     if lhs_top != num_bits {
         return lhs_top.cmp(&num_bits);
     }
     if exp >= 0 {
         let shifted = shl_u256(prod, exp as u32);
-        shifted.cmp(&(0, num))
+        shifted.cmp(&U256 { hi: 0, lo: num_val })
     } else {
-        let shifted_num = shl_u256((0, num), (-exp) as u32);
+        let shifted_num = shl_u256(U256 { hi: 0, lo: num_val }, (-exp) as u32);
         prod.cmp(&shifted_num)
     }
 }
 
-const fn u256_bit_len(v: (u128, u128)) -> i32 {
-    if v.0 != 0 {
-        256 - v.0.leading_zeros().cast_signed()
+const fn u256_bit_len(v: U256) -> i32 {
+    if v.hi != 0 {
+        256 - v.hi.leading_zeros().cast_signed()
     } else {
-        128 - v.1.leading_zeros().cast_signed()
+        128 - v.lo.leading_zeros().cast_signed()
     }
 }
 
-const fn shl_u256(v: (u128, u128), shift: u32) -> (u128, u128) {
+const fn shl_u256(v: U256, shift: u32) -> U256 {
     if shift == 0 {
         v
     } else if shift < 128 {
-        ((v.0 << shift) | (v.1 >> (128 - shift)), v.1 << shift)
+        U256 {
+            hi: (v.hi << shift) | (v.lo >> (128 - shift)),
+            lo: v.lo << shift,
+        }
     } else {
-        (v.1 << (shift - 128), 0)
+        U256 {
+            hi: v.lo << (shift - 128),
+            lo: 0,
+        }
     }
 }
 
@@ -505,7 +523,6 @@ mod tests {
         assert_eq!(a.checked_div(b), Rat128::new(5, 3));
         assert_eq!(a.checked_div(Rat128::ZERO), None);
 
-        // Large values that would overflow naive i128 cross-multiplication in Ord.
         let big1 = Rat128::new(1_i128 << 100, (1_i128 << 99) + 1).unwrap_or(Rat128::ZERO);
         let big2 = Rat128::new(1_i128 << 100, (1_i128 << 99) + 3).unwrap_or(Rat128::ZERO);
         assert!(big1 > big2);

@@ -1,6 +1,4 @@
 //! Exact MILP model reformulations applied between presolve and branch-and-bound.
-//!
-//! Includes certified GCD objective-lattice detection/scaling and exact 128-bit rationals.
 
 pub mod lattice;
 pub mod rational;
