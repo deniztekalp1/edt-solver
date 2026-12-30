@@ -1,5 +1,3 @@
-//! Fixed-color (`Le 1` conflict layer) coloring extraction when presolve eliminates color activation vars.
-
 use crate::budget::Budget;
 use crate::problem::{ConstraintRow, MipProblem, RowSense};
 use crate::reformulate::lattice::to_min_val;
@@ -308,7 +306,6 @@ fn build_fixed_vertices(
     })
 }
 
-/// Extracts a fixed-`K` feasibility coloring model (no activation variables `c_k`) from `reduced`.
 #[must_use]
 pub(super) fn extract_fixed_k_coloring_model(
     reduced: &MipProblem,

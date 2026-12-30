@@ -1,5 +1,3 @@
-//! Independent certificate verification and exact rational bound replay for separator decomposition.
-
 use crate::budget::Budget;
 use crate::problem::{ConstraintRow, MipProblem, RowSense};
 use crate::reformulate::lattice::to_min_val;
@@ -7,7 +5,6 @@ use crate::reformulate::rational::Rat128;
 use crate::search::separator_detect::{is_bin_01, is_exact_neg_one, is_exact_one};
 use std::collections::BTreeSet;
 
-/// Raw MIP witness for one vertex in a non-`k`-colorable obstruction certificate.
 #[derive(Debug, Clone)]
 pub struct CertVertex {
     pub x_cols: Vec<usize>,
@@ -34,7 +31,6 @@ pub struct NonKColorableCert {
     pub sub_edges: Vec<CertEdge>,
 }
 
-/// Independently verified outcome returned by [`verify_non_k_colorable_certificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifiedColorBound {
     Infeasible,

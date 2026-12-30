@@ -1,6 +1,3 @@
-//! Iterative Tarjan biconnected-component decomposition and deterministic block-cut gluing.
-
-/// Single biconnected component (block) of an undirected graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub verts: Vec<usize>,

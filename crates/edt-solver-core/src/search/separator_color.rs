@@ -1,11 +1,8 @@
-//! Deterministic DSATUR greedy coloring, exact iterative `k`-colorability search, and obstruction shrinking.
-
 use crate::budget::Budget;
 use crate::search::separator_blocks::Block;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
-/// Outcome of an exact bounded `k`-colorability check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KColorResult {
     Colorable(Vec<usize>),
@@ -13,7 +10,6 @@ pub enum KColorResult {
     BudgetExceeded,
 }
 
-/// Compact vertex-critical non-`k`-colorable induced subgraph of a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObstructionSubgraph {
     pub orig_verts: Vec<usize>,
@@ -33,7 +29,6 @@ fn smallest_free_color(mask: u64, overflow: Option<&BTreeSet<usize>>) -> usize {
     c
 }
 
-/// Global deterministic DSATUR greedy coloring in `O((V + E) log V)` using `BTreeSet`.
 #[must_use]
 pub fn dsatur_greedy(adj: &[Vec<usize>], budget: Budget) -> Option<(usize, Vec<usize>)> {
     let n = adj.len();
@@ -317,7 +312,6 @@ fn solve_core_k_color(
     }
 }
 
-/// Exact iterative DSATUR `k`-colorability check with `k`-core peeling and clique symmetry breaking.
 #[must_use]
 pub fn check_k_colorable(
     adj: &[Vec<usize>],
@@ -390,7 +384,6 @@ fn induced_adj(block_adj: &[Vec<usize>], active: &[bool]) -> (Vec<usize>, Vec<Ve
     (active_ids, sub_adj)
 }
 
-/// Greedily shrinks a proven non-`k`-colorable block by single-vertex deletion into a compact obstruction.
 #[must_use]
 pub fn shrink_obstruction(
     block: &Block,

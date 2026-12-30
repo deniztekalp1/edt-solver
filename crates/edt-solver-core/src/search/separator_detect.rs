@@ -1,5 +1,3 @@
-//! Cheap screening and verified graph-coloring model extraction for separator decomposition.
-
 use crate::budget::Budget;
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 use crate::reformulate::lattice::to_min_val;
@@ -14,7 +12,6 @@ pub(super) const MAX_CLIQUE_ROW_LEN: usize = 64;
 pub(super) const MAX_DETECT_VERTS: usize = 100_000;
 pub(super) const MAX_DETECT_EDGES: usize = 1_000_000;
 
-/// Verified symmetric coloring submodel extracted from a presolved `MipProblem`.
 #[derive(Debug, Clone)]
 pub struct ColoringModel {
     pub num_colors: usize,
@@ -125,7 +122,6 @@ fn is_screen_conflict_row(row: &ConstraintRow, vars: &[Variable]) -> bool {
     pos_ones >= 2 && (!is_zero || neg_ones == 1)
 }
 
-/// Fast O(m) pre-screen that rejects non-coloring models in microseconds.
 #[must_use]
 pub fn passes_cheap_screen(reduced: &MipProblem, budget: Budget) -> bool {
     let n = reduced.num_vars();
@@ -464,7 +460,6 @@ fn collect_row_cliques(
     }
 }
 
-/// Extracts a verified symmetric coloring submodel from `reduced`, or returns `None`.
 #[must_use]
 pub fn extract_coloring_model(reduced: &MipProblem, budget: Budget) -> Option<ColoringModel> {
     let num_vars = reduced.num_vars();

@@ -1,5 +1,3 @@
-//! Pre-LP small-separator coloring decomposition and root pipeline integration.
-
 use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
 use crate::lp::LpProblem;
@@ -29,7 +27,6 @@ const TOTAL_DUAL_VISITS: usize = 200_000;
 const SHRINK_DELETE_VISITS: usize = 2_000;
 const REPLAY_MAX_VISITS: usize = 100_000;
 
-/// Builds a self-contained [`NonKColorableCert`] for `obs` from `model`.
 #[must_use]
 pub fn build_certificate(
     model: &ColoringModel,
@@ -325,7 +322,6 @@ fn record_separator_telemetry(
     st.metrics.telemetry.record_heur_call(rec, improved, dt);
 }
 
-/// Runs automatic pre-LP small-separator coloring decomposition (primal + certified dual).
 pub(super) fn run_pre_lp_separator_decomp(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
