@@ -1,0 +1,503 @@
+//! Incumbent-aware 7-step assignment pricing orchestration at the root node.
+
+#[path = "assign_pricing_standalone.rs"]
+mod standalone;
+
+pub use standalone::{AssignPricingReport, AssignPricingStage, run_assignment_pricing_standalone};
+
+use crate::budget::Budget;
+use crate::index::NodeId;
+use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::reformulate::Rat128;
+use crate::search::assign_pricing_detect::{
+    AssignmentModel, ModelCoverage, detect_assignment_structure, passes_cheap_screen,
+};
+use crate::search::assign_pricing_dp::{
+    PricedPattern, PricingLimits, ResidualEnumResult, enumerate_residual_patterns,
+};
+use crate::search::assign_pricing_master::{
+    CgConfig, MasterSolveCfg, build_master_mip, reconstruct_reduced_solution,
+    run_column_generation, seed_initial_columns, solve_master_mip,
+};
+use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::types::{ObjLattice, SearchOutput, round_min_dual_to_lattice};
+use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
+use crate::toggles::{Component, SolverToggles};
+
+const DEFAULT_MAX_CG_ITERS: usize = 120;
+const DEFAULT_MAX_POOL_COLS: usize = 4_000;
+const DEFAULT_MAX_RESIDUAL_PATTERNS: usize = 50_000;
+const DEFAULT_CG_WORK_CAP: u64 = 15_000_000;
+const DEFAULT_RMP_WORK_CAP: u64 = 12_000_000;
+const DEFAULT_RESIDUAL_WORK_CAP: u64 = 30_000_000;
+
+/// Deterministic budget and pattern-cap configuration for assignment pricing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssignPricingConfig {
+    pub max_cg_iters: usize,
+    pub max_pool_cols: usize,
+    pub max_residual_patterns: usize,
+    pub cg_work_cap: u64,
+    pub rmp_work_cap: u64,
+    pub residual_work_cap: u64,
+    pub pricing_limits: PricingLimits,
+}
+
+impl Default for AssignPricingConfig {
+    fn default() -> Self {
+        Self {
+            max_cg_iters: DEFAULT_MAX_CG_ITERS,
+            max_pool_cols: DEFAULT_MAX_POOL_COLS,
+            max_residual_patterns: DEFAULT_MAX_RESIDUAL_PATTERNS,
+            cg_work_cap: DEFAULT_CG_WORK_CAP,
+            rmp_work_cap: DEFAULT_RMP_WORK_CAP,
+            residual_work_cap: DEFAULT_RESIDUAL_WORK_CAP,
+            pricing_limits: PricingLimits::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MasterBudgetSpec {
+    pub(super) desired_work: u64,
+    pub(super) time_frac: f64,
+    pub(super) max_time_s: f64,
+    pub(super) node_limit: Option<u64>,
+    pub(super) cutoff: Option<f64>,
+    pub(super) seed: u64,
+}
+
+struct TelemetrySnap {
+    mark: ProfileMark,
+    work_before: u64,
+    lp_before: u64,
+    primal_before: Option<f64>,
+}
+
+pub(super) fn lb_q_to_cert_min(lb_q: Rat128, lattice: Option<ObjLattice>) -> f64 {
+    let raw_down = lb_q.to_f64_down();
+    let Some(lat) = lattice else {
+        return raw_down;
+    };
+    if let (Some(step), Some(off)) = (
+        Rat128::from_f64_exact(lat.step),
+        Rat128::from_f64_exact(lat.offset),
+    ) && let Some(ceiled) = lb_q.ceil_to_lattice(step, off)
+    {
+        return ceiled.to_f64_down().max(raw_down);
+    }
+    round_min_dual_to_lattice(raw_down, Some(lat))
+}
+
+pub(super) fn rat_upper_for_incumbent(inc_min: f64) -> Option<Rat128> {
+    if !inc_min.is_finite() {
+        return None;
+    }
+    let hi = inc_min + 1e-6 * (1.0 + inc_min.abs());
+    let den = 1_000_000i128;
+    let scaled = hi * (den as f64);
+    if !scaled.is_finite() || scaled.abs() > (i128::MAX as f64) * 0.25 {
+        return None;
+    }
+    let r = Rat128::new(scaled.ceil() as i128, den)?;
+    (r.to_f64_down() >= inc_min).then_some(r)
+}
+
+pub(super) fn enumerate_all_residual_types(
+    model: &AssignmentModel,
+    pi: &[Rat128],
+    rc_stars: &[Rat128],
+    gap: Rat128,
+    cfg: &AssignPricingConfig,
+) -> (bool, Vec<Vec<PricedPattern>>, usize) {
+    let mut all_complete = true;
+    let mut pools = Vec::with_capacity(model.machine_types.len());
+    let mut total = 0usize;
+    for (tid, mt) in model.machine_types.iter().enumerate() {
+        let rem_cap = cfg.max_residual_patterns.saturating_sub(total);
+        if rem_cap == 0 {
+            all_complete = false;
+            pools.push(Vec::new());
+            continue;
+        }
+        match enumerate_residual_patterns(mt, pi, rc_stars[tid], gap, rem_cap, cfg.pricing_limits) {
+            ResidualEnumResult::Complete(pats) => {
+                total += pats.len();
+                pools.push(pats);
+            }
+            ResidualEnumResult::Incomplete(pats) => {
+                all_complete = false;
+                total += pats.len();
+                pools.push(pats);
+            }
+        }
+    }
+    (
+        all_complete && total <= cfg.max_residual_patterns,
+        pools,
+        total,
+    )
+}
+
+fn remaining_work_cap(budget: Budget, desired: u64) -> Option<u64> {
+    match budget.work_limit() {
+        Some(lim) => {
+            let rem = lim.saturating_sub(crate::work::current());
+            (rem > 0).then_some(desired.min(rem))
+        }
+        None => Some(desired),
+    }
+}
+
+pub(super) fn make_master_cfg(
+    budget: Budget,
+    lp_iters: u64,
+    toggles: &SolverToggles,
+    spec: MasterBudgetSpec,
+) -> Option<MasterSolveCfg> {
+    if budget.is_stopped() || budget.lp_iters_exceeded(lp_iters) {
+        return None;
+    }
+    let work_limit = remaining_work_cap(budget, spec.desired_work)?;
+    let rem_s = budget.remaining_secs();
+    if !budget.is_deterministic() && rem_s <= 0.05 {
+        return None;
+    }
+    let lp_iter_limit = budget
+        .lp_iter_limit()
+        .map(|lim| lim.saturating_sub(lp_iters));
+    if lp_iter_limit == Some(0) {
+        return None;
+    }
+    Some(MasterSolveCfg {
+        time_limit_s: if budget.is_deterministic() {
+            60.0
+        } else {
+            (rem_s * spec.time_frac).clamp(0.05, spec.max_time_s)
+        },
+        work_limit: Some(work_limit),
+        node_limit: spec.node_limit,
+        lp_iter_limit,
+        deterministic: budget.is_deterministic(),
+        seed: spec.seed,
+        toggles: toggles.clone(),
+        initial_primal_cutoff: spec.cutoff,
+    })
+}
+
+fn record_cert_bound_on_root(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    cert_min: f64,
+    context: &str,
+) {
+    if !cert_min.is_finite() {
+        return;
+    }
+    st.root_min_dual = st.root_min_dual.max(cert_min);
+    st.certified_root_min_dual = Some(
+        st.certified_root_min_dual
+            .map_or(cert_min, |prev| prev.max(cert_min)),
+    );
+    if let Some(dbg) = st.debug_sol.as_ref()
+        && st
+            .inc
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    {
+        dbg.check_min_dual(env.orig_problem, cert_min, context);
+    }
+}
+
+fn try_accept_master_solution(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    model: &AssignmentModel,
+    pools: &[Vec<PricedPattern>],
+    master_sol: &[f64],
+    source: &str,
+) -> Option<f64> {
+    let red = reconstruct_reduced_solution(model, pools, master_sol)?;
+    let orig = st.map.try_unmap_solution(&red).ok()?;
+    st.inc.try_accept_obj(
+        env.orig_problem,
+        orig,
+        NodeId(0),
+        source,
+        env.budget,
+        st.trace,
+    )
+}
+
+fn record_telemetry(
+    st: &mut RootState<'_, '_>,
+    snap: &TelemetrySnap,
+    dual_bound: Option<f64>,
+    improved: bool,
+    outcome: HeurOutcome,
+) {
+    let (dt, work_used) = snap.mark.elapsed();
+    let lp_iters_used = st.metrics.lp_iters.saturating_sub(snap.lp_before);
+    st.metrics.heuristics_s += dt;
+    st.metrics
+        .profiler
+        .record_raw(ProfileComponent::Heuristics, 1, dt, work_used);
+    let rec = HeurCallRecord {
+        phase: HeurPhase::RootPreCut,
+        component: Component::AssignmentPricing.as_str().to_string(),
+        work_before: snap.work_before,
+        work_used,
+        lp_iters_used,
+        fixing_rate_pct: None,
+        compact_vars: 0,
+        compact_nnz: 0,
+        termination: None,
+        outcome: if improved {
+            HeurOutcome::Improved
+        } else {
+            outcome
+        },
+        primal_before: snap.primal_before,
+        primal_after: st.inc.orig_obj(),
+        dual_bound,
+        pruned_tree_weight: 0.0,
+    };
+    st.metrics.telemetry.record_heur_call(rec, improved, dt);
+}
+
+fn finish_root_closed(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+    snap: &TelemetrySnap,
+    improved: bool,
+    exact: bool,
+) -> Box<SearchOutput> {
+    let dual_opt = st
+        .root_min_dual
+        .is_finite()
+        .then(|| iter.lp.to_orig_obj(st.root_min_dual));
+    if let Some(d) = dual_opt {
+        st.trace.push(TraceEvent::RootBound {
+            dual_bound: d,
+            elapsed_s: env.budget.elapsed_secs(),
+            work_units: crate::work::current(),
+        });
+        st.trace.seed_dual_bound(st.root_min_dual);
+    }
+    record_telemetry(
+        st,
+        snap,
+        dual_opt,
+        improved,
+        HeurOutcome::SubMipOptimalNoImprove,
+    );
+    st.finish_root_bound_closed(&iter.lp, env.budget, exact)
+}
+
+fn run_step5_restricted_master(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    model: &AssignmentModel,
+    pools: &[Vec<PricedPattern>],
+    cfg: &AssignPricingConfig,
+) -> bool {
+    let Some(m_cfg) = make_master_cfg(
+        env.budget,
+        st.metrics.lp_iters,
+        &env.config.toggles,
+        MasterBudgetSpec {
+            desired_work: cfg.rmp_work_cap,
+            time_frac: 0.25,
+            max_time_s: 5.0,
+            node_limit: Some(2_000),
+            cutoff: st.inc.min_obj(),
+            seed: env.config.seed.wrapping_add(0xA551),
+        },
+    ) else {
+        return false;
+    };
+    let rmp_mip = build_master_mip(model, pools, "assign_rmp_mip");
+    let out = solve_master_mip(&rmp_mip, &m_cfg);
+    st.metrics.lp_iters += out.stats.lp_iters;
+    st.metrics.telemetry.lp.merge(&out.stats.telemetry.lp);
+    out.solution.is_some_and(|sol| {
+        try_accept_master_solution(
+            env,
+            st,
+            model,
+            pools,
+            &sol.values,
+            "root:assignment_pricing_rmp",
+        )
+        .is_some()
+    })
+}
+
+fn run_step6_residual_master(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    model: &AssignmentModel,
+    cert: (Rat128, &[Rat128], &[Rat128]),
+    cfg: &AssignPricingConfig,
+) -> (bool, bool) {
+    let (best_lb_q, best_pi, best_rc_stars) = cert;
+    let Some(inc_min) = st.inc.verified_min_obj() else {
+        return (false, false);
+    };
+    let Some(ub_q) = rat_upper_for_incumbent(inc_min) else {
+        return (false, false);
+    };
+    let gap = ub_q.checked_sub(best_lb_q).map_or(Rat128::ZERO, |g| {
+        if g.is_negative() { Rat128::ZERO } else { g }
+    });
+    let (complete, res_pools, _) =
+        enumerate_all_residual_types(model, best_pi, best_rc_stars, gap, cfg);
+    if !complete {
+        return (false, false);
+    }
+    let Some(m_cfg) = make_master_cfg(
+        env.budget,
+        st.metrics.lp_iters,
+        &env.config.toggles,
+        MasterBudgetSpec {
+            desired_work: cfg.residual_work_cap,
+            time_frac: 0.45,
+            max_time_s: 15.0,
+            node_limit: Some(10_000),
+            cutoff: None,
+            seed: env.config.seed.wrapping_add(0xA552),
+        },
+    ) else {
+        return (false, false);
+    };
+    let res_mip = build_master_mip(model, &res_pools, "assign_residual_mip");
+    let out = solve_master_mip(&res_mip, &m_cfg);
+    st.metrics.lp_iters += out.stats.lp_iters;
+    st.metrics.telemetry.lp.merge(&out.stats.telemetry.lp);
+
+    let improved = out.solution.is_some_and(|sol| {
+        try_accept_master_solution(
+            env,
+            st,
+            model,
+            &res_pools,
+            &sol.values,
+            "root:assignment_pricing_residual",
+        )
+        .is_some()
+    });
+    if out.stats.status == SolveStatus::Optimal
+        && let (Some(v_inc), Some(res_dual)) = (st.inc.verified_min_obj(), out.stats.dual_bound)
+    {
+        let proven_dual = res_dual.min(inc_min).min(v_inc);
+        let rounded = round_min_dual_to_lattice(proven_dual, st.reduced_obj_lattice).min(v_inc);
+        record_cert_bound_on_root(env, st, rounded, "assignment_pricing_residual_opt");
+        if st.is_certified_root_optimal() || st.root_bound_fathoms() {
+            return (improved, true);
+        }
+    }
+    (improved, false)
+}
+
+/// Runs the 7-step incumbent-aware assignment pricing phase at root restart 0.
+///
+/// Returns `Some(SearchOutput)` only when optimality is mathematically certified and verified.
+pub(super) fn run_root_assignment_pricing(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &RootIterData,
+) -> Option<Box<SearchOutput>> {
+    if !passes_cheap_screen(&st.reduced)
+        || env.budget.is_stopped()
+        || (!env.budget.is_deterministic() && env.budget.remaining_secs() <= 0.1)
+    {
+        return None;
+    }
+    let snap = TelemetrySnap {
+        mark: ProfileMark::start(),
+        work_before: crate::work::current(),
+        lp_before: st.metrics.lp_iters,
+        primal_before: st.inc.orig_obj(),
+    };
+    let model = detect_assignment_structure(&st.reduced)?;
+    let cfg = AssignPricingConfig::default();
+
+    if st.is_certified_root_optimal() {
+        return Some(finish_root_closed(env, st, iter, &snap, false, true));
+    }
+
+    let inc_reduced: Option<Vec<f64>> = st.inc.orig_sol().map(|orig| {
+        st.map
+            .reduced_to_orig
+            .iter()
+            .map(|&orig_j| orig.get(orig_j).copied().unwrap_or(0.0))
+            .collect()
+    });
+    let init_pool = seed_initial_columns(&model, inc_reduced.as_deref());
+    let cg_work = remaining_work_cap(env.budget, cfg.cg_work_cap)?;
+    let cg_cfg = CgConfig {
+        max_iters: cfg.max_cg_iters,
+        max_pool_cols: cfg.max_pool_cols,
+        top_k_per_type: 3,
+        work_cap: cg_work,
+        seed: env.config.seed.wrapping_add(0xA550),
+        pricing_limits: cfg.pricing_limits,
+    };
+
+    let mut cg_lp_iters = st.metrics.lp_iters;
+    let mut cg_lp_tel = LpTelemetry::default();
+    let cg = run_column_generation(
+        &model,
+        init_pool,
+        cg_cfg,
+        env.budget,
+        &mut cg_lp_iters,
+        &mut cg_lp_tel,
+        |lb_q| {
+            let cert_min = lb_q_to_cert_min(lb_q, st.reduced_obj_lattice);
+            record_cert_bound_on_root(env, st, cert_min, "assignment_pricing_cg_lb");
+            st.is_certified_root_optimal()
+        },
+    );
+    st.metrics.lp_iters = cg_lp_iters;
+    st.metrics.telemetry.lp.merge(&cg_lp_tel);
+
+    if st.is_certified_root_optimal() {
+        return Some(finish_root_closed(env, st, iter, &snap, false, true));
+    }
+
+    let mut improved =
+        run_step5_restricted_master(env, st, &model, cg.pool.patterns_by_type(), &cfg);
+    if st.is_certified_root_optimal() {
+        return Some(finish_root_closed(env, st, iter, &snap, improved, true));
+    }
+
+    if model.coverage == ModelCoverage::Complete
+        && let (Some(lb_q), Some(pi), Some(rc_stars)) = (
+            cg.best_lb_q,
+            cg.best_pi.as_deref(),
+            cg.best_rc_stars.as_deref(),
+        )
+    {
+        let (imp6, proved) = run_step6_residual_master(env, st, &model, (lb_q, pi, rc_stars), &cfg);
+        improved |= imp6;
+        if proved {
+            let exact = st.is_certified_root_optimal();
+            return Some(finish_root_closed(env, st, iter, &snap, improved, exact));
+        }
+    }
+
+    let dual_opt = st
+        .root_min_dual
+        .is_finite()
+        .then(|| iter.lp.to_orig_obj(st.root_min_dual));
+    let outcome = if improved {
+        HeurOutcome::Improved
+    } else if cg.best_lb_q.is_some() {
+        HeurOutcome::FeasibleNoImprove
+    } else {
+        HeurOutcome::NoSolution
+    };
+    record_telemetry(st, &snap, dual_opt, improved, outcome);
+    None
+}

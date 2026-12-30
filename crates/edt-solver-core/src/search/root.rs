@@ -8,6 +8,7 @@ use crate::paranoia::DebugSolution;
 use crate::presolve::{BlockProjectionCertData, PresolveMap};
 use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::search::assign_pricing::run_root_assignment_pricing;
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
@@ -288,6 +289,15 @@ pub(super) fn solve_root_with_restarts(
         };
 
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
+
+        if restart_idx == 0
+            && env.config.allow_submip
+            && env.config.toggles.is_enabled(Component::AssignmentPricing)
+            && !st.root_bound_fathoms()
+            && let Some(early) = run_root_assignment_pricing(env, &mut st, &iter)
+        {
+            return finish_root(st.shadow, early);
+        }
 
         if let Some(early) =
             apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, &mut cut_hook)

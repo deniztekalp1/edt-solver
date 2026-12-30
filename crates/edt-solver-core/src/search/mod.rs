@@ -8,8 +8,10 @@
 //! - Reduced-cost fixing at root and child nodes, plus true root restarts.
 //! - Root and periodic primal heuristics (rounding, diving, Feasibility Jump, RENS, RINS, 1-opt polish).
 
+pub mod assign_pricing;
 pub mod assign_pricing_detect;
 pub mod assign_pricing_dp;
+pub mod assign_pricing_master;
 mod bound_chain;
 mod branching;
 mod cdsearch;

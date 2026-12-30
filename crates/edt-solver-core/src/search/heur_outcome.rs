@@ -214,6 +214,7 @@ pub(in crate::search) fn solve_submip_raw(
     } else {
         let mut sub_toggles = req.toggles.clone();
         sub_toggles.disable(Component::BlockProjection);
+        sub_toggles.disable(Component::AssignmentPricing);
         if sub_mip.num_vars() > 500 {
             sub_toggles.disable(Component::Probing);
         }
