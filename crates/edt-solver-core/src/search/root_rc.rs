@@ -517,6 +517,7 @@ pub(super) fn try_root_restart(
         .map(|d| d.project(&st.map.reduced_to_orig));
     let mut re_toggles = env.config.toggles.clone();
     re_toggles.disable(Component::BlockProjection);
+    re_toggles.disable(Component::AssignmentPricing);
     let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), env.budget, &re_toggles);
     st.metrics
         .profiler

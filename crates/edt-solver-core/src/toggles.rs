@@ -46,6 +46,7 @@ pub enum Component {
     TreePoolCuts,
     TreeFreshCuts,
     // Search & reformulation
+    AssignmentPricing,
     Symmetry,
     Restarts,
     Lattice,
@@ -102,6 +103,7 @@ impl Component {
             Self::TreeLpPurge => "tree_lp_purge",
             Self::TreePoolCuts => "tree_pool_cuts",
             Self::TreeFreshCuts => "tree_fresh_cuts",
+            Self::AssignmentPricing => "assignment_pricing",
             Self::Symmetry => "symmetry",
             Self::Restarts => "restarts",
             Self::Lattice => "lattice",
@@ -157,6 +159,7 @@ impl Component {
             "tree_lp_purge" => Some(Self::TreeLpPurge),
             "tree_pool_cuts" => Some(Self::TreePoolCuts),
             "tree_fresh_cuts" => Some(Self::TreeFreshCuts),
+            "assignment_pricing" => Some(Self::AssignmentPricing),
             "symmetry" => Some(Self::Symmetry),
             "restarts" => Some(Self::Restarts),
             "lattice" => Some(Self::Lattice),
@@ -211,6 +214,7 @@ impl Component {
         Self::TreeLpPurge,
         Self::TreePoolCuts,
         Self::TreeFreshCuts,
+        Self::AssignmentPricing,
         Self::Symmetry,
         Self::Restarts,
         Self::Lattice,
@@ -316,6 +320,7 @@ impl SolverToggles {
         copy.disable(Component::TreeFreshCuts);
         copy.disable(Component::BlockProjection);
         copy.disable(Component::SeparatorDecomp);
+        copy.disable(Component::AssignmentPricing);
         copy
     }
 }
@@ -363,7 +368,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 48);
+        assert_eq!(Component::ALL.len(), 49);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
@@ -384,6 +389,7 @@ mod tests {
             Component::RowAggregationCleanup,
             Component::BlockProjection,
             Component::SeparatorDecomp,
+            Component::AssignmentPricing,
         ] {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
         }
