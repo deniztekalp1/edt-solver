@@ -9,6 +9,7 @@
 //! - Root and periodic primal heuristics (rounding, diving, Feasibility Jump, RENS, RINS, 1-opt polish).
 
 pub mod assign_pricing_detect;
+pub mod assign_pricing_dp;
 mod bound_chain;
 mod branching;
 mod cdsearch;
