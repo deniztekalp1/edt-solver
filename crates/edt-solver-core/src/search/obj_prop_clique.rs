@@ -849,6 +849,7 @@ mod tests {
                 reduced: &pre.reduced,
                 map: &pre.map,
                 initial_conflicts: &pre.binary_conflicts,
+                block_proj_cert: None,
             };
             let out = run_branch_and_bound(
                 &sp,

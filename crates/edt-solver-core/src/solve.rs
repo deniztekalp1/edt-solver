@@ -168,18 +168,19 @@ pub fn solve_mip_with_trace_sink(
             s(ev);
         }
     };
-    let (out, row_agg_reduced) = run_solve_attempt(
+    let (out, reform_reduced) = run_solve_attempt(
         problem,
         config,
         &run_ctx,
         has_sink.then_some(&mut forward as TraceSink<'_>),
     );
-    if out.stats.status == SolveStatus::Unknown && row_agg_reduced && !budget.is_stopped() {
+    if out.stats.status == SolveStatus::Unknown && reform_reduced && !budget.is_stopped() {
         let mut fallback_config = config.clone();
         fallback_config.toggles.disable(Component::RowAggregation);
         fallback_config
             .toggles
             .disable(Component::RowAggregationOptional);
+        fallback_config.toggles.disable(Component::BlockProjection);
         return run_solve_attempt(
             problem,
             &fallback_config,
@@ -228,6 +229,13 @@ fn run_solve_attempt(
             .passes
             .get("row_aggregation")
             .is_some_and(|p| p.vars_substituted > 0);
+    let block_proj_reduced = config.toggles.is_enabled(Component::BlockProjection)
+        && pre
+            .stats
+            .passes
+            .get("block_projection")
+            .is_some_and(|p| p.vars_substituted > 0);
+    let reform_reduced = row_agg_reduced || block_proj_reduced;
     let (pre_telemetry, presolve_s) = build_pre_telemetry(problem, &pre, presolve_mark);
 
     if let Some(outcome) = resolve_presolve_outcome(
@@ -250,7 +258,7 @@ fn run_solve_attempt(
                 env.solve_timer,
                 trace,
             ),
-            row_agg_reduced,
+            reform_reduced,
         );
     }
 
@@ -265,10 +273,10 @@ fn run_solve_attempt(
         pre_telemetry: &pre_telemetry,
     };
     if config.presolve_only {
-        return (finish_presolve_only(&ctx, trace), row_agg_reduced);
+        return (finish_presolve_only(&ctx, trace), reform_reduced);
     }
 
-    (run_search_stage(&ctx, trace), row_agg_reduced)
+    (run_search_stage(&ctx, trace), reform_reduced)
 }
 
 fn finish_gpu_early_optimal(
@@ -388,11 +396,18 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
         .map_or((ctx.problem, &ctx.pre.reduced), |sc| {
             (&sc.scaled_orig, &sc.scaled_reduced)
         });
+    let scaled_cert = ctx.pre.block_proj_cert.as_ref().map(|cert| {
+        scaled.as_ref().map_or_else(
+            || std::sync::Arc::clone(cert),
+            |sc| std::sync::Arc::new(cert.with_obj_scale(sc.step, sc.orig_offset)),
+        )
+    });
     let sp = SearchProblem {
         orig: sp_orig,
         reduced: sp_reduced,
         map: &ctx.pre.map,
         initial_conflicts: &ctx.pre.binary_conflicts,
+        block_proj_cert: scaled_cert.as_deref(),
     };
     let search_dbg = ctx
         .pre

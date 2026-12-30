@@ -1,5 +1,14 @@
 //! Exact reverse-order postsolve map reconstructing original-space solutions from reduced space.
 
+#[path = "postsolve_block.rs"]
+mod block;
+
+pub use block::{BlockProjectionOp, BlockWitnessTable};
+
+use block::{
+    compose_block_projection, project_block_projection_forward, unmap_block_projection_fractional,
+    unmap_block_projection_integral,
+};
 use std::fmt;
 
 /// Error returned when exact postsolve reconstruction fails (fail-closed).
@@ -81,6 +90,7 @@ pub enum PostsolveOp {
     },
     /// Reverses an exact interchangeable row aggregation.
     RowAggregation(RowAggregationOp),
+    BlockProjection(BlockProjectionOp),
 }
 
 /// Exact mapping from presolved variable indices back to original `MipProblem` variable space.
@@ -95,7 +105,7 @@ pub struct PresolveMap {
     pub postsolve_ops: Vec<PostsolveOp>,
 }
 
-const POSTSOLVE_INT_TOL: f64 = 1e-6;
+pub(super) const POSTSOLVE_INT_TOL: f64 = 1e-6;
 
 fn split_parallel_value(
     z: f64,
@@ -282,6 +292,9 @@ impl PresolveMap {
                 PostsolveOp::RowAggregation(agg) => {
                     unmap_row_aggregation_integral(agg, &mut orig)?;
                 }
+                PostsolveOp::BlockProjection(bp) => {
+                    unmap_block_projection_integral(bp, &mut orig)?;
+                }
             }
         }
         Ok(orig)
@@ -326,6 +339,9 @@ impl PresolveMap {
                 }
                 PostsolveOp::RowAggregation(agg) => {
                     unmap_row_aggregation_fractional(agg, &mut orig)?;
+                }
+                PostsolveOp::BlockProjection(bp) => {
+                    unmap_block_projection_fractional(bp, &mut orig)?;
                 }
             }
         }
@@ -377,6 +393,9 @@ impl PresolveMap {
                         }
                         vals[agg.col(0, opt)] = sum;
                     }
+                }
+                PostsolveOp::BlockProjection(bp) => {
+                    project_block_projection_forward(bp, &mut vals)?;
                 }
             }
         }
@@ -442,6 +461,9 @@ impl PresolveMap {
                         .map(|&c| self.reduced_to_orig[c])
                         .collect(),
                 }),
+                PostsolveOp::BlockProjection(bp) => PostsolveOp::BlockProjection(
+                    compose_block_projection(bp, &self.reduced_to_orig),
+                ),
             };
             postsolve_ops.push(mapped);
         }

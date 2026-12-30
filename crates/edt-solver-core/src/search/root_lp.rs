@@ -7,7 +7,10 @@ use crate::lp::{
     DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus,
     solve_lp_barrier_with_crossover_profiled,
 };
+use crate::presolve::{BlockProjectionCertData, compute_checked_price_bound};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
+use crate::reformulate::lattice::{detect_exact_obj_lattice, to_min_val};
+use crate::reformulate::rational::Rat128;
 use crate::search::heuristics::verify_original_solution;
 use crate::search::node_lp::{solve_root_lp_with_recovery, solve_unscaled_fallback};
 use crate::search::root::{RootEnv, RootIterData, RootState};
@@ -298,6 +301,7 @@ pub(super) fn resolve_unbounded_root_lp(
         reduced: &feas_reduced,
         map: &st.map,
         initial_conflicts: &st.init_conflicts,
+        block_proj_cert: None,
     };
     let feas_out = run_branch_and_bound(&feas_prob, &feas_cfg, None, env.budget, Vec::new(), None);
     st.metrics.lp_iters += feas_out.lp_iters;
@@ -472,6 +476,129 @@ pub(super) fn finish_root_dual_cutoff(
             .clone()
             .finish(status, None, db, None, 1, st.trace.events()),
     )
+}
+
+const BLOCK_PROJ_PRICE_MAX_DEN: i128 = 1_000_000;
+
+fn scale_checked_bound_to_search_min(
+    cert: &BlockProjectionCertData,
+    checked: &crate::presolve::CheckedPriceBound,
+    lattice_enabled: bool,
+) -> f64 {
+    let Some((step, orig_offset)) = cert.obj_scale else {
+        return if lattice_enabled {
+            checked.lattice_min_f64
+        } else {
+            checked.safe_min_f64
+        };
+    };
+    let target_rat = if lattice_enabled {
+        detect_exact_obj_lattice(&cert.pre_proj_problem)
+            .and_then(|lat| {
+                let s = Rat128::from_f64_exact(lat.step)?;
+                let o = Rat128::from_f64_exact(lat.offset)?;
+                checked.exact_min_bound.ceil_to_lattice(s, o)
+            })
+            .unwrap_or(checked.exact_min_bound)
+    } else {
+        checked.exact_min_bound
+    };
+    let min_orig_off = to_min_val(cert.pre_proj_problem.obj_sense, orig_offset);
+    if let (Some(step_r), Some(off_r)) = (
+        Rat128::from_f64_exact(step),
+        Rat128::from_f64_exact(min_orig_off),
+    ) && let Some(scaled_r) = target_rat
+        .checked_sub(off_r)
+        .and_then(|d| d.checked_div(step_r))
+    {
+        return scaled_r.to_f64_down();
+    }
+    let unscaled = if lattice_enabled {
+        checked.lattice_min_f64
+    } else {
+        checked.safe_min_f64
+    };
+    let raw = (unscaled - min_orig_off) / step;
+    if raw.is_finite() {
+        raw.next_down()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+pub(super) fn handle_root_lp_status(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    root_sol: &LpSolution,
+    int_vars: &[usize],
+    restart_idx: u32,
+) -> Option<Box<SearchOutput>> {
+    match root_sol.status {
+        LpStatus::Infeasible => Some(finish_root_infeasible(st, restart_idx)),
+        LpStatus::Unbounded => Some(Box::new(resolve_unbounded_root_lp(env, st, lp, int_vars))),
+        LpStatus::TimeLimit | LpStatus::IterationLimit | LpStatus::NumericalError => {
+            Some(finish_root_lp_stopped(env, st, lp, root_sol))
+        }
+        LpStatus::DualCutoff => Some(finish_root_dual_cutoff(st, lp, root_sol)),
+        LpStatus::Optimal => {
+            if restart_idx == 0 {
+                st.metrics.telemetry.root_lp_bound = Some(root_sol.obj_value);
+                st.metrics.telemetry.search.root_bound_before_cuts = Some(root_sol.obj_value);
+                return apply_block_proj_checked_bound(env, st, lp, root_sol);
+            }
+            None
+        }
+    }
+}
+
+pub(super) fn apply_block_proj_checked_bound(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    root_sol: &LpSolution,
+) -> Option<Box<SearchOutput>> {
+    let cert = st.block_proj_cert.as_deref()?;
+    let scale_step = cert.obj_scale.map_or(1.0, |(s, _)| s);
+    let mut proposed = Vec::new();
+    for (lp_r, &y_scaled) in root_sol.row_duals.iter().enumerate() {
+        if y_scaled == 0.0 || !y_scaled.is_finite() {
+            continue;
+        }
+        if let Some(red_r) = lp.orig_row_map.get(lp_r).copied().flatten()
+            && let Some(pre_r) = cert.reduced_to_pre_proj_row.get(red_r).copied().flatten()
+        {
+            let y_unscaled = y_scaled * scale_step;
+            if y_unscaled.is_finite() {
+                proposed.push((pre_r, y_unscaled));
+            }
+        }
+    }
+    let checked = compute_checked_price_bound(
+        &cert.pre_proj_problem,
+        &cert.complete_blocks,
+        &proposed,
+        BLOCK_PROJ_PRICE_MAX_DEN,
+    )?;
+    let lattice_enabled = env.config.toggles.is_enabled(Component::Lattice);
+    let cert_min = scale_checked_bound_to_search_min(cert, &checked, lattice_enabled);
+    if !cert_min.is_finite() {
+        return None;
+    }
+    st.root_min_dual = st.root_min_dual.max(cert_min);
+    st.certified_root_min_dual = Some(
+        st.certified_root_min_dual
+            .map_or(cert_min, |prev| prev.max(cert_min)),
+    );
+    if let Some(dbg) = st.debug_sol.as_ref()
+        && st
+            .inc
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    {
+        dbg.check_min_dual(env.orig_problem, cert_min, "block_proj_checked_price_bound");
+    }
+    st.is_certified_root_optimal()
+        .then(|| st.finish_root_bound_closed(lp, env.budget, true))
 }
 
 pub(super) fn fallback_post_cut_lp_solve(

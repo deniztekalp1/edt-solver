@@ -515,12 +515,9 @@ pub(super) fn try_root_restart(
                 .debug_sol_is_strictly_better(d.min_obj(env.orig_problem))
         })
         .map(|d| d.project(&st.map.reduced_to_orig));
-    let re_pre = presolve_mip_with_options(
-        &tightened,
-        sub_dbg.as_ref(),
-        env.budget,
-        &env.config.toggles,
-    );
+    let mut re_toggles = env.config.toggles.clone();
+    re_toggles.disable(Component::BlockProjection);
+    let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), env.budget, &re_toggles);
     st.metrics
         .profiler
         .record(ProfileComponent::RootRestartPresolve, rp_mark);
@@ -578,6 +575,7 @@ fn apply_root_restart_model(
     }
     st.map = new_map;
     st.reduced = re_pre.reduced;
+    st.block_proj_cert = None;
     st.inc.set_min_obj_offset(to_min_obj(
         env.orig_problem.obj_sense,
         st.reduced.obj_offset,

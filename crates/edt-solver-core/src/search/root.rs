@@ -5,7 +5,7 @@ use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::{RootCutCache, ShadowCutPool};
 use crate::lp::{DualSimplexSolver, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
-use crate::presolve::PresolveMap;
+use crate::presolve::{BlockProjectionCertData, PresolveMap};
 use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::fbbt::FbbtWork;
@@ -17,8 +17,7 @@ use crate::search::root_local_mip::{
 };
 use crate::search::root_lp::{
     fallback_post_cut_lp_solve, finish_root_bound_closed_impl, finish_root_dual_cutoff,
-    finish_root_infeasible, finish_root_lp_stopped, resolve_unbounded_root_lp,
-    solve_root_lp_dispatch,
+    finish_root_infeasible, handle_root_lp_status, solve_root_lp_dispatch,
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
 use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
@@ -123,6 +122,7 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) cut_cache: RootCutCache,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
+    pub(super) block_proj_cert: Option<Arc<BlockProjectionCertData>>,
 }
 
 impl RootState<'_, '_> {
@@ -261,6 +261,7 @@ fn init_root_state<'a, 'b>(
         cut_cache: RootCutCache::default(),
         conflict_graph: None,
         rins_fix_adapter: FixRateAdapter::default(),
+        block_proj_cert: prob.block_proj_cert.cloned().map(Arc::new),
     }
 }
 
@@ -440,21 +441,8 @@ fn solve_root_lp_phase(
         .saturating_sub(root_lp_iters0)
         .max(root_sol.iters);
 
-    match root_sol.status {
-        LpStatus::Infeasible => return Err(finish_root_infeasible(st, restart_idx)),
-        LpStatus::Unbounded => {
-            return Err(Box::new(resolve_unbounded_root_lp(env, st, &lp, &int_vars)));
-        }
-        LpStatus::TimeLimit | LpStatus::IterationLimit | LpStatus::NumericalError => {
-            return Err(finish_root_lp_stopped(env, st, &lp, &root_sol));
-        }
-        LpStatus::DualCutoff => return Err(finish_root_dual_cutoff(st, &lp, &root_sol)),
-        LpStatus::Optimal => {
-            if restart_idx == 0 {
-                st.metrics.telemetry.root_lp_bound = Some(root_sol.obj_value);
-                st.metrics.telemetry.search.root_bound_before_cuts = Some(root_sol.obj_value);
-            }
-        }
+    if let Some(early) = handle_root_lp_status(env, st, &lp, &root_sol, &int_vars, restart_idx) {
+        return Err(early);
     }
 
     if let Some(early) =
@@ -719,6 +707,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let mut trace = TraceLog::default();
         let mut st = init_root_state(&env, sp, &mut trace);
@@ -769,6 +758,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let mut trace = TraceLog::default();
         let mut st = init_root_state(&env, sp, &mut trace);
@@ -839,6 +829,7 @@ mod tests {
                 reduced: &prob,
                 map: &map,
                 initial_conflicts: &[],
+                block_proj_cert: None,
             };
             let mut trace = TraceLog::default();
             let mut st = init_root_state(&env, sp, &mut trace);
@@ -930,6 +921,7 @@ mod tests {
                 reduced: prob,
                 map: &map,
                 initial_conflicts: &[],
+                block_proj_cert: None,
             };
             let mut trace = TraceLog::default();
             let mut st = init_root_state(&env, sp, &mut trace);
@@ -972,6 +964,7 @@ mod tests {
                     reduced: &prob,
                     map: &map,
                     initial_conflicts: &[],
+                    block_proj_cert: None,
                 };
                 let mut trace = TraceLog::default();
                 let mut st = init_root_state(&env, sp, &mut trace);

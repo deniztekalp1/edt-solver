@@ -806,6 +806,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let out = run_branch_and_bound(&sp, &cfg, None, Budget::unbounded(), Vec::new(), None);
         assert_eq!(out.status, SolveStatus::Optimal);
@@ -846,6 +847,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let out = run_branch_and_bound(&sp, &cfg, None, Budget::unbounded(), Vec::new(), None);
         assert_eq!(out.status, SolveStatus::Infeasible);
@@ -915,6 +917,7 @@ mod tests {
             reduced: &pre.reduced,
             map: &pre.map,
             initial_conflicts: &pre.binary_conflicts,
+            block_proj_cert: None,
         };
         let out = run_branch_and_bound(
             &sp,

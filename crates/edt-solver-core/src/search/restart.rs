@@ -791,6 +791,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
 
         let out_a = run_forced_restart_session(&prob, sp, &cfg, &dbg);

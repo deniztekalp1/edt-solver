@@ -898,6 +898,7 @@ mod tests {
             reduced: &pre.reduced,
             map: &pre.map,
             initial_conflicts: &pre.binary_conflicts,
+            block_proj_cert: None,
         };
         let out = run_branch_and_bound(&sp, &cfg, None, Budget::wall_clock(10.0), Vec::new(), None);
         assert_eq!(out.status, SolveStatus::Optimal);

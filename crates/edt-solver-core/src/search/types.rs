@@ -4,7 +4,7 @@ use crate::cuts::{CutId, RootCutCache, RoundHeurHook, ShadowCutPool};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
 use crate::paranoia::DebugSolution;
-use crate::presolve::PresolveMap;
+use crate::presolve::{BlockProjectionCertData, PresolveMap};
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::profiler::ComponentProfiler;
 pub use crate::reformulate::{
@@ -27,6 +27,7 @@ pub struct SearchProblem<'a> {
     pub reduced: &'a MipProblem,
     pub map: &'a PresolveMap,
     pub initial_conflicts: &'a [(usize, bool, usize, bool)],
+    pub block_proj_cert: Option<&'a BlockProjectionCertData>,
 }
 
 /// Configuration options for the B&B search stage.

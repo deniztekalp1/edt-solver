@@ -623,6 +623,7 @@ mod tests {
                 reduced: &pre.reduced,
                 map: &pre.map,
                 initial_conflicts: &pre.binary_conflicts,
+                block_proj_cert: None,
             };
             run_branch_and_bound(&sp, &cfg, None, Budget::wall_clock(10.0), Vec::new(), None)
         };
@@ -722,6 +723,7 @@ mod tests {
                     reduced: &pre.reduced,
                     map: &pre.map,
                     initial_conflicts: &pre.binary_conflicts,
+                    block_proj_cert: None,
                 };
                 let out = run_branch_and_bound(
                     &sp,
@@ -769,6 +771,7 @@ mod tests {
                 reduced: &pre.reduced,
                 map: &pre.map,
                 initial_conflicts: &pre.binary_conflicts,
+                block_proj_cert: None,
             };
             let out_a = run_branch_and_bound(
                 &sp,
@@ -864,6 +867,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let root_env = RootEnv {
             orig_problem: &prob,
@@ -1110,6 +1114,7 @@ mod tests {
             reduced: &pre.reduced,
             map: &pre.map,
             initial_conflicts: &pre.binary_conflicts,
+            block_proj_cert: None,
         };
         let cfg_partial = SearchConfig {
             time_limit_s: 10.0,
@@ -1154,6 +1159,7 @@ mod tests {
             reduced: &pre_s.reduced,
             map: &pre_s.map,
             initial_conflicts: &pre_s.binary_conflicts,
+            block_proj_cert: None,
         };
         for threads in [1usize, 4usize] {
             let cfg_full = SearchConfig {

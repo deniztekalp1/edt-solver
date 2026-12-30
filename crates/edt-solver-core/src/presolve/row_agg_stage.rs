@@ -4,10 +4,10 @@ use crate::presolve::postsolve::{PostsolveOp, PresolveMap};
 use crate::presolve::row_agg::{
     RowAggModes, RowAggStep, aggregate_interchangeable_rows_with_modes,
 };
-use crate::presolve::state::infeasible_output;
+use crate::presolve::state::{infeasible_output, remap_binary_conflicts};
 use crate::presolve::{
     MAX_EXPORTED_BINARY_CONFLICTS, PresolveOutput, PresolveStats, PresolveStatus,
-    presolve_mip_with_options, remap_binary_conflicts,
+    presolve_mip_with_options,
 };
 use crate::problem::MipProblem;
 use crate::search::heuristics::verify_original_solution;
@@ -112,7 +112,7 @@ fn record_row_agg_pass(stats: &mut PresolveStats, step: Option<&RowAggStep>, ela
     }
 }
 
-fn merge_presolve_stats(dst: &mut PresolveStats, src: &PresolveStats) {
+pub(super) fn merge_presolve_stats(dst: &mut PresolveStats, src: &PresolveStats) {
     dst.rounds += src.rounds;
     dst.bounds_tightened += src.bounds_tightened;
     dst.coeffs_tightened += src.coeffs_tightened;
@@ -196,7 +196,7 @@ pub(super) fn apply_row_aggregation_stage(
     run_post_aggregation_cleanup(problem, out, pre_fallback, budget, toggles)
 }
 
-fn finish_cleanup_solved(
+pub(super) fn finish_cleanup_solved(
     problem: &MipProblem,
     mut out: PresolveOutput,
     cleanup: PresolveOutput,
@@ -239,10 +239,11 @@ fn finish_cleanup_solved(
         orig_ub: out.orig_ub,
         binary_conflicts: Vec::new(),
         debug_sol,
+        block_proj_cert: None,
     }
 }
 
-fn finish_cleanup_reduced(
+pub(super) fn finish_cleanup_reduced(
     problem: &MipProblem,
     mut out: PresolveOutput,
     cleanup: PresolveOutput,
@@ -310,6 +311,7 @@ fn finish_cleanup_reduced(
         orig_ub: out.orig_ub,
         binary_conflicts: merged_conflicts,
         debug_sol: out.debug_sol,
+        block_proj_cert: None,
     }
 }
 
@@ -323,6 +325,7 @@ fn run_post_aggregation_cleanup(
     let mut cleanup_toggles = toggles.clone();
     cleanup_toggles.disable(Component::RowAggregation);
     cleanup_toggles.disable(Component::RowAggregationOptional);
+    cleanup_toggles.disable(Component::BlockProjection);
     let cleanup_work = ((out.reduced.num_rows() + out.reduced.num_vars() + out.reduced.num_nnz())
         .max(1) as u64)
         .saturating_mul(64)

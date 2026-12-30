@@ -4,8 +4,8 @@ use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
-    BOUND_TOL, FEAS_TOL, PostsolveOp, PresolveMap, PresolveOutput, PresolveStats, PresolveStatus,
-    remap_binary_conflicts,
+    BOUND_TOL, FEAS_TOL, MAX_EXPORTED_BINARY_CONFLICTS, PostsolveOp, PresolveMap, PresolveOutput,
+    PresolveStats, PresolveStatus,
 };
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 
@@ -360,6 +360,7 @@ impl<'a> PresolveState<'a> {
             orig_ub: self.ub,
             binary_conflicts,
             debug_sol,
+            block_proj_cert: None,
         }
     }
 
@@ -391,6 +392,7 @@ impl<'a> PresolveState<'a> {
                 orig_ub: self.ub,
                 binary_conflicts: Vec::new(),
                 debug_sol,
+                block_proj_cert: None,
             };
         }
         infeasible_output(self.problem, self.lb, self.ub, self.stats)
@@ -479,6 +481,54 @@ pub(super) fn tighten_var_domain(var_type: VarType, lb: f64, ub: f64) -> (f64, f
     }
 }
 
+pub(super) fn remap_binary_conflicts(
+    sources: [&[(usize, bool, usize, bool)]; 3],
+    orig_to_reduced: &[Option<usize>],
+    reduced_vars: &[Variable],
+    reduced_to_orig: &[usize],
+    debug_sol: Option<&DebugSolution>,
+) -> Vec<(usize, bool, usize, bool)> {
+    let mut out = Vec::new();
+    for src in sources {
+        for &(c0, v0, c1, v1) in src {
+            if let (Some(r0), Some(r1)) = (orig_to_reduced[c0], orig_to_reduced[c1])
+                && r0 != r1
+                && reduced_vars[r0].var_type == VarType::Binary
+                && reduced_vars[r1].var_type == VarType::Binary
+            {
+                out.push(if r0 < r1 {
+                    (r0, v0, r1, v1)
+                } else {
+                    (r1, v1, r0, v0)
+                });
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out.truncate(MAX_EXPORTED_BINARY_CONFLICTS);
+    if let Some(dbg) = debug_sol {
+        for &(r0, v0, r1, v1) in &out {
+            let (a0, a1, rhs) = match (v0, v1) {
+                (true, true) => (1.0, 1.0, 1.0),
+                (true, false) => (1.0, -1.0, 0.0),
+                (false, true) => (-1.0, 1.0, 0.0),
+                (false, false) => (-1.0, -1.0, -1.0),
+            };
+            dbg.check_le_cut(
+                &[
+                    ColIdx(reduced_to_orig[r0] as u32),
+                    ColIdx(reduced_to_orig[r1] as u32),
+                ],
+                &[a0, a1],
+                rhs,
+                "presolve_export_binary_conflict",
+            );
+        }
+    }
+    out
+}
+
 pub(super) fn infeasible_output(
     problem: &MipProblem,
     orig_lb: Vec<f64>,
@@ -508,6 +558,7 @@ pub(super) fn infeasible_output(
         orig_ub,
         binary_conflicts: Vec::new(),
         debug_sol: None,
+        block_proj_cert: None,
     }
 }
 

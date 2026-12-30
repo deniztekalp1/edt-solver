@@ -702,6 +702,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let mut trace = TraceLog::default();
         let root_env = RootEnv {
@@ -819,6 +820,7 @@ mod tests {
             reduced: &prob,
             map: &map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         let mut trace = TraceLog::default();
         let root_env = RootEnv {

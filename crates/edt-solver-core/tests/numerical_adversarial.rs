@@ -421,6 +421,7 @@ fn check_bnb_matches_opt(
         reduced: &pre.reduced,
         map: &pre.map,
         initial_conflicts: &pre.binary_conflicts,
+        block_proj_cert: None,
     };
     let out = run_branch_and_bound(
         &sp,
@@ -600,6 +601,7 @@ fn deterministic_lp_iter_budget_and_node_conservation_1_and_4_threads() {
             reduced: &pre.reduced,
             map: &pre.map,
             initial_conflicts: &pre.binary_conflicts,
+            block_proj_cert: None,
         };
         run_branch_and_bound(
             &sp,

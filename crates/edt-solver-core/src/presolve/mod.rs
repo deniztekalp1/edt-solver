@@ -9,6 +9,9 @@
 //! 6. Unbounded GF(2) parity presolve and budgeted deterministic binary probing.
 
 mod aggregator;
+mod block_proj;
+mod block_proj_bound;
+mod block_proj_stage;
 mod clique_strengthen;
 mod clique_strengthen_card;
 mod clique_vub;
@@ -40,7 +43,6 @@ mod substitutions;
 mod witness;
 
 use crate::budget::Budget;
-use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
     aggregator::{substitute_binary_forcing_eqs, substitute_implied_free_cols},
@@ -61,11 +63,12 @@ use crate::presolve::{
     state::{PassResult, PresolveState},
     substitutions::{eliminate_singleton_eq_cols, substitute_two_var_equalities},
 };
-use crate::problem::{MipProblem, VarType, Variable};
+use crate::problem::MipProblem;
 use crate::row_activity::{BOUND_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND};
 use crate::stats::PresolvePassStats;
 use crate::toggles::{Component, SolverToggles};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const FEAS_TOL: f64 = 1e-6;
 const MAX_PRESOLVE_ROUNDS: usize = 256;
@@ -100,8 +103,15 @@ pub struct PresolveStats {
     pub passes: BTreeMap<String, PresolvePassStats>,
 }
 
+pub use crate::presolve::block_proj::{
+    BlockEnumResult, BlockProjMetrics, BlockProjOutcome, BlockProjStep, BlockProjectionCertData,
+    BlockProjectionConfig, CompleteBlockTable, IncompleteConfigPool, ProjectedConfig,
+    enumerate_block_complete, project_small_blocks,
+};
+pub use crate::presolve::block_proj_bound::{CheckedPriceBound, compute_checked_price_bound};
 pub use crate::presolve::postsolve::{
-    LinearSub, PostsolveError, PostsolveOp, PresolveMap, RowAggKind, RowAggregationOp,
+    BlockProjectionOp, BlockWitnessTable, LinearSub, PostsolveError, PostsolveOp, PresolveMap,
+    RowAggKind, RowAggregationOp,
 };
 pub use crate::presolve::row_agg::{
     RowAggModes, RowAggStep, aggregate_interchangeable_rows_once,
@@ -128,6 +138,7 @@ pub struct PresolveOutput {
     pub binary_conflicts: Vec<(usize, bool, usize, bool)>,
     /// Transformed debug witness (when a `--debug-solution` was provided), valid on `reduced`.
     pub debug_sol: Option<DebugSolution>,
+    pub block_proj_cert: Option<Arc<BlockProjectionCertData>>,
 }
 
 /// Runs sound presolve reductions on `problem`.
@@ -572,61 +583,19 @@ pub fn presolve_mip_with_options(
         }
     }
 
-    let out = st.finalize();
+    let mut out = st.finalize();
     if (toggles.is_enabled(Component::RowAggregation)
         || toggles.is_enabled(Component::RowAggregationOptional))
         && out.status == PresolveStatus::Reduced
         && !budget.is_time_exceeded()
     {
-        return row_agg_stage::apply_row_aggregation_stage(problem, out, budget, toggles);
+        out = row_agg_stage::apply_row_aggregation_stage(problem, out, budget, toggles);
     }
-    out
-}
-
-pub(super) fn remap_binary_conflicts(
-    sources: [&[(usize, bool, usize, bool)]; 3],
-    orig_to_reduced: &[Option<usize>],
-    reduced_vars: &[Variable],
-    reduced_to_orig: &[usize],
-    debug_sol: Option<&DebugSolution>,
-) -> Vec<(usize, bool, usize, bool)> {
-    let mut out = Vec::new();
-    for src in sources {
-        for &(c0, v0, c1, v1) in src {
-            if let (Some(r0), Some(r1)) = (orig_to_reduced[c0], orig_to_reduced[c1])
-                && r0 != r1
-                && reduced_vars[r0].var_type == VarType::Binary
-                && reduced_vars[r1].var_type == VarType::Binary
-            {
-                out.push(if r0 < r1 {
-                    (r0, v0, r1, v1)
-                } else {
-                    (r1, v1, r0, v0)
-                });
-            }
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out.truncate(MAX_EXPORTED_BINARY_CONFLICTS);
-    if let Some(dbg) = debug_sol {
-        for &(r0, v0, r1, v1) in &out {
-            let (a0, a1, rhs) = match (v0, v1) {
-                (true, true) => (1.0, 1.0, 1.0),
-                (true, false) => (1.0, -1.0, 0.0),
-                (false, true) => (-1.0, 1.0, 0.0),
-                (false, false) => (-1.0, -1.0, -1.0),
-            };
-            dbg.check_le_cut(
-                &[
-                    ColIdx(reduced_to_orig[r0] as u32),
-                    ColIdx(reduced_to_orig[r1] as u32),
-                ],
-                &[a0, a1],
-                rhs,
-                "presolve_export_binary_conflict",
-            );
-        }
+    if toggles.is_enabled(Component::BlockProjection)
+        && out.status == PresolveStatus::Reduced
+        && !budget.is_time_exceeded()
+    {
+        out = block_proj_stage::apply_block_projection_stage(problem, out, budget, toggles);
     }
     out
 }

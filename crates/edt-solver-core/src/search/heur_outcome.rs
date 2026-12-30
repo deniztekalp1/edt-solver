@@ -208,10 +208,12 @@ pub(in crate::search) fn solve_submip_raw(
             reduced: sub_mip,
             map: &id_map,
             initial_conflicts: &[],
+            block_proj_cert: None,
         };
         run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
     } else {
         let mut sub_toggles = req.toggles.clone();
+        sub_toggles.disable(Component::BlockProjection);
         if sub_mip.num_vars() > 500 {
             sub_toggles.disable(Component::Probing);
         }
@@ -253,6 +255,7 @@ pub(in crate::search) fn solve_submip_raw(
                     reduced: &sub_pre.reduced,
                     map: &sub_pre.map,
                     initial_conflicts: &sub_pre.binary_conflicts,
+                    block_proj_cert: None,
                 };
                 run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
             }
