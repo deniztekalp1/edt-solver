@@ -1,6 +1,6 @@
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpConfig, LpSolution, NodeBasis};
+use crate::lp::{Basis, LpConfig, LpProblem, LpSolution, NodeBasis};
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::bound_chain::BoundChain;
@@ -10,8 +10,10 @@ use crate::search::conflict::{
 use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
-use crate::search::types::{BoundChange, BranchDir, SearchNode, apply_node_bounds};
-use crate::search::{BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_UNRESOLVED_NODES, TreeEnv, TreeState};
+use crate::search::types::{BoundChange, BranchDir, Pseudocosts, SearchNode, apply_node_bounds};
+use crate::search::{
+    BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_NUM_ERR_BRANCHES, MAX_UNRESOLVED_NODES, TreeEnv, TreeState,
+};
 use crate::stats::SolveStatus;
 use std::sync::Arc;
 
@@ -431,6 +433,48 @@ impl TreeState<'_, '_> {
         false
     }
 
+    pub(super) fn handle_numerical_error_node(
+        &mut self,
+        node: SearchNode,
+        fallback_branch: Option<(usize, f64)>,
+    ) -> bool {
+        if self.inc.bound_fathoms(node.dual_bound) {
+            return self.record_unresolved_node(node);
+        }
+        if let Some((bvar, split)) = fallback_branch
+            && self.num_err_branches < MAX_NUM_ERR_BRANCHES
+        {
+            self.num_err_branches += 1;
+            self.metrics.telemetry.search.numerical_recoveries += 1;
+            let make_child = |id: u64, is_lower: bool, bound: f64, dir: BranchDir| SearchNode {
+                id: NodeId(id),
+                parent_id: Some(node.id),
+                depth: node.depth + 1,
+                dual_bound: node.dual_bound,
+                bound_changes: node.bound_changes.push_one(BoundChange {
+                    col: bvar as u32,
+                    is_lower,
+                    bound,
+                    from_rc_fix: false,
+                }),
+                basis: None,
+                branched_var: None,
+                branch_dir: dir,
+                parent_lp_obj: node.dual_bound,
+                parent_frac: 0.5,
+            };
+            let left = make_child(self.next_node_id, false, split, BranchDir::Down);
+            self.next_node_id += 1;
+            let right = make_child(self.next_node_id, true, split + 1.0, BranchDir::Up);
+            self.next_node_id += 1;
+            self.push_open_node(left);
+            self.push_open_node(right);
+            self.record_open_nodes();
+            return false;
+        }
+        self.record_unresolved_node(node)
+    }
+
     pub(super) fn fathom_unresolved_nodes(&mut self) {
         if self.unresolved_nodes.is_empty() {
             return;
@@ -528,4 +572,57 @@ impl TreeState<'_, '_> {
 fn add_pruned_weight(acc: &mut f64, depth: u32) {
     let w = 2.0_f64.powi(-depth.min(60).cast_signed());
     *acc = (*acc + w).min(1.0);
+}
+
+pub(super) fn select_numerr_fallback_branch_var(
+    int_vars: &[usize],
+    lp: &LpProblem,
+    node_bounds: (&[f64], &[f64]),
+    pseudocosts: &Pseudocosts,
+) -> Option<(usize, f64)> {
+    let (node_lb, node_ub) = node_bounds;
+    let mut best: Option<(bool, f64, usize, usize, f64)> = None;
+    for &j in int_vars {
+        let (lb, ub) = (node_lb[j], node_ub[j]);
+        if !lb.is_finite() || !ub.is_finite() || lb + 0.5 >= ub {
+            continue;
+        }
+        let lb_i = (lb - BOUND_TOL).ceil();
+        let ub_i = (ub + BOUND_TOL).floor();
+        if !lb_i.is_finite() || !ub_i.is_finite() || lb_i + 0.5 >= ub_i {
+            continue;
+        }
+        let split = lb_i + ((ub_i - lb_i) * 0.5).floor();
+        let split_up = split + 1.0;
+        if !(split.is_finite()
+            && split_up.is_finite()
+            && split.fract() == 0.0
+            && (split_up - split).to_bits() == 1.0_f64.to_bits()
+            && split >= lb_i
+            && split_up <= ub_i
+            && split < ub_i
+            && split_up > lb_i)
+        {
+            continue;
+        }
+        let is_binary = (ub_i - lb_i) <= 1.5;
+        let pscore = pseudocosts.product_score(j, 0.5);
+        let degree = lp
+            .col_starts
+            .get(j + 1)
+            .zip(lp.col_starts.get(j))
+            .map_or(0, |(&end, &start)| end.saturating_sub(start));
+        let better = best.is_none_or(|(b_bin, b_ps, b_deg, b_j, _)| {
+            is_binary
+                .cmp(&b_bin)
+                .then_with(|| pscore.total_cmp(&b_ps))
+                .then_with(|| degree.cmp(&b_deg))
+                .then_with(|| b_j.cmp(&j))
+                == std::cmp::Ordering::Greater
+        });
+        if better {
+            best = Some((is_binary, pscore, degree, j, split));
+        }
+    }
+    best.map(|(_, _, _, j, split)| (j, split))
 }

@@ -320,6 +320,7 @@ pub(super) struct BranchParentMeta<'a> {
     pub(super) parent_lp_obj: f64,
     pub(super) basis: &'a Arc<Basis>,
     pub(super) active_cuts: &'a Arc<[CutId]>,
+    pub(super) record_pseudocost: bool,
 }
 
 /// Builds `(left_down, right_up)` child nodes for branching on `meta.bvar`.
@@ -351,7 +352,7 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        branched_var: Some(meta.bvar),
+        branched_var: meta.record_pseudocost.then_some(meta.bvar),
         branch_dir: BranchDir::Down,
         parent_lp_obj: meta.parent_lp_obj,
         parent_frac: frac_down,
@@ -374,7 +375,7 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        branched_var: Some(meta.bvar),
+        branched_var: meta.record_pseudocost.then_some(meta.bvar),
         branch_dir: BranchDir::Up,
         parent_lp_obj: meta.parent_lp_obj,
         parent_frac: frac_up,

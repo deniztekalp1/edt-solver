@@ -131,6 +131,7 @@ const MAX_ROOT_RESTARTS: u32 = 5;
 const MAX_CONFLICT_CLAUSES: usize = 4_096;
 const MAX_CONFLICT_DEPTH: u32 = 256;
 const MAX_UNRESOLVED_NODES: usize = 1_024;
+const MAX_NUM_ERR_BRANCHES: usize = 64;
 
 /// Immutable search environment shared throughout the B&B tree.
 struct TreeEnv<'a> {
@@ -175,6 +176,7 @@ struct TreeState<'a, 'b> {
     last_global_prop_fixings: usize,
     open_nodes: BinaryHeap<SearchNode>,
     unresolved_nodes: Vec<SearchNode>,
+    num_err_branches: usize,
     next_node_id: u64,
     nodes_processed: u64,
     pruned_tree_weight: f64,
@@ -333,6 +335,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             last_global_prop_fixings: 0,
             open_nodes: BinaryHeap::new(),
             unresolved_nodes: Vec::new(),
+            num_err_branches: 0,
             next_node_id: 1,
             nodes_processed: 1,
             pruned_tree_weight: 0.0,
@@ -1204,5 +1207,190 @@ mod tests {
                 out_full.telemetry.search.pruned_tree_weight
             );
         }
+    }
+
+    #[test]
+    fn numerr_fallback_selector_prefers_binaries_and_splits_soundly() {
+        let two_53 = (1u64 << 53) as f64;
+        let prob = MipProblem::new(
+            "numerr_select".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "g0".to_string(),
+                    var_type: VarType::Integer,
+                    lb: -3.0,
+                    ub: 0.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "b1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "b2".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "u3".to_string(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "ulp2_mid".to_string(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 1.9e16,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "ulp2_pair".to_string(),
+                    var_type: VarType::Integer,
+                    lb: two_53 + 2.0,
+                    ub: two_53 + 4.0,
+                    obj: -1.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 5.0,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, 1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 5.0,
+                    cols: vec![ColIdx(0), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let int_vars = vec![0, 1, 2, 3, 4, 5];
+        let mut pc = Pseudocosts::new(6);
+
+        let lb = vec![-3.0, 0.0, 0.0, 0.0, 0.0, two_53 + 2.0];
+        let ub = vec![0.0, 1.0, 1.0, f64::INFINITY, 1.9e16, two_53 + 4.0];
+        assert_eq!(
+            tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb, &ub), &pc),
+            Some((2, 0.0))
+        );
+
+        pc.record(1, BranchDir::Down, 10.0, 0.5);
+        pc.record(1, BranchDir::Up, 10.0, 0.5);
+        pc.record(2, BranchDir::Down, 1.0, 0.5);
+        pc.record(2, BranchDir::Up, 1.0, 0.5);
+        assert_eq!(
+            tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb, &ub), &pc),
+            Some((1, 0.0))
+        );
+
+        let lb_fix = vec![-3.0, 1.0, 0.0, 0.0, 0.0, two_53 + 2.0];
+        let ub_fix = vec![0.0, 1.0, 0.0, f64::INFINITY, 1.9e16, two_53 + 4.0];
+        assert_eq!(
+            tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb_fix, &ub_fix), &pc),
+            Some((0, -2.0))
+        );
+
+        let lb_all = vec![-1.0, 1.0, 0.0, 0.0, 0.0, two_53 + 2.0];
+        let ub_all = vec![-1.0, 1.0, 0.0, f64::INFINITY, 1.9e16, two_53 + 4.0];
+        assert_eq!(
+            tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb_all, &ub_all), &pc),
+            None
+        );
+    }
+
+    #[test]
+    fn numerr_fallback_branches_preserve_debug_sol_and_respect_cap() {
+        let mut trace = TraceLog::default();
+        let Some((prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
+            return;
+        };
+        let parent = dummy_unresolved_node(1, -2.5);
+        let dbg_sol = crate::paranoia::DebugSolution::new(vec![1.0, 1.0, 0.0], 1e-6);
+        assert!(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &st.root_lb, &st.root_ub));
+
+        assert!(!st.handle_numerical_error_node(parent, Some((0, 0.0))));
+        assert_eq!(st.num_err_branches, 1);
+        assert_eq!(st.unresolved_nodes.len(), 0);
+        assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
+        assert_eq!(st.metrics.telemetry.search.numerical_recoveries, 1);
+        assert_eq!(st.open_nodes.len(), 2);
+
+        let mut children = Vec::new();
+        while let Some(c) = st.open_nodes.pop() {
+            assert_eq!(c.depth, 2);
+            assert_eq!(c.dual_bound, -2.5);
+            assert!(c.basis.is_none());
+            assert!(c.branched_var.is_none());
+            children.push(c);
+        }
+        let mut contains_dbg = 0usize;
+        for c in &children {
+            let mut changes = Vec::new();
+            c.bound_changes.materialize_into(&mut changes);
+            let mut clb = vec![0.0; 3];
+            let mut cub = vec![0.0; 3];
+            assert!(types::apply_node_bounds(
+                &st.root_lb,
+                &st.root_ub,
+                &changes,
+                &mut clb,
+                &mut cub
+            ));
+            if dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub) {
+                contains_dbg += 1;
+            }
+        }
+        assert_eq!(
+            contains_dbg, 1,
+            "exact integer split must partition feasible space with debug_sol in exactly one child"
+        );
+
+        for i in 2..=MAX_NUM_ERR_BRANCHES {
+            assert!(!st.handle_numerical_error_node(
+                dummy_unresolved_node(i as u64, -2.5),
+                Some((0, 0.0))
+            ));
+        }
+        assert_eq!(st.num_err_branches, MAX_NUM_ERR_BRANCHES);
+        assert_eq!(st.unresolved_nodes.len(), 0);
+        assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
+
+        assert!(!st.handle_numerical_error_node(dummy_unresolved_node(999, -2.5), Some((0, 0.0))));
+        assert_eq!(st.unresolved_nodes.len(), 1);
+        assert_eq!(st.metrics.telemetry.search.numerical_errors, 1);
+
+        assert!(st.try_accept_incumbent(
+            &prob,
+            vec![1.0, 1.0, 0.0],
+            NodeId(1000),
+            "test",
+            Budget::unbounded()
+        ));
+        assert!(!st.handle_numerical_error_node(dummy_unresolved_node(1001, -2.0), None));
+        assert_eq!(st.unresolved_nodes.len(), 1);
+        assert_eq!(st.metrics.telemetry.search.numerical_errors, 2);
+        assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 1);
+
+        st.clear_all_open_nodes();
+        let out = st.finish();
+        assert_eq!(out.status, SolveStatus::Unknown);
+        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 1);
     }
 }

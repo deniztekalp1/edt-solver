@@ -255,6 +255,13 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     RestartExec::Restarted
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TreeBranchOpts {
+    pub(super) is_root: bool,
+    pub(super) parent_cutoff_tightened: bool,
+    pub(super) allow_strong_branching: bool,
+}
+
 /// Shared tree-level strong-branching / pseudocost selector used by both root seeding and serial nodes.
 pub(super) fn select_tree_branch_decision(
     env: &TreeEnv<'_>,
@@ -263,10 +270,11 @@ pub(super) fn select_tree_branch_decision(
     parent_min_obj: f64,
     primal: &[f64],
     basis: &Basis,
-    flags: (bool, bool),
+    opts: TreeBranchOpts,
 ) -> BranchDecision {
-    let (is_root, parent_cutoff_tightened) = flags;
-    let use_sb = if is_root {
+    let use_sb = if !opts.allow_strong_branching {
+        false
+    } else if opts.is_root {
         env.config.enable_strong_branching
     } else {
         env.config.enable_strong_branching
@@ -274,7 +282,7 @@ pub(super) fn select_tree_branch_decision(
             && st.sb_lp_iters <= (st.metrics.lp_iters / 4) + 6_000
     };
     let obj_cutoff = st.current_obj_cutoff(env);
-    let (node_lb, node_ub) = if is_root {
+    let (node_lb, node_ub) = if opts.is_root {
         (&st.root_lb[..], &st.root_ub[..])
     } else {
         (&st.node_lb[..], &st.node_ub[..])
@@ -302,7 +310,8 @@ pub(super) fn select_tree_branch_decision(
             obj_is_integral: env.obj_is_integral,
             obj_prop: &st.obj_prop.model,
             obj_cutoff,
-            parent_cutoff_tightened: parent_cutoff_tightened || st.obj_prop.root_cutoff_tightened,
+            parent_cutoff_tightened: opts.parent_cutoff_tightened
+                || st.obj_prop.root_cutoff_tightened,
         },
         &mut SoundBranchMut {
             lp_solver: &mut st.lp_solver,
@@ -336,6 +345,7 @@ fn push_root_branch_pair(
         parent_lp_obj: root_min_obj,
         basis: root_basis,
         active_cuts: &active_cuts,
+        record_pseudocost: true,
     };
     let (mut left, mut right) = make_branch_children(
         &meta,
@@ -385,7 +395,11 @@ pub(super) fn seed_root_children(
         root_min_obj,
         root_primal,
         root_basis,
-        (true, false),
+        TreeBranchOpts {
+            is_root: true,
+            parent_cutoff_tightened: false,
+            allow_strong_branching: true,
+        },
     ) {
         BranchDecision::Branch {
             var: bvar,

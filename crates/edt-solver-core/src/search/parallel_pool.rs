@@ -190,7 +190,10 @@ pub(super) enum SlotStepKind {
         node: SearchNode,
         budget_throttled: bool,
     },
-    UnresolvedNumerical(SearchNode),
+    UnresolvedNumerical {
+        node: SearchNode,
+        fallback_branch: Option<(usize, f64)>,
+    },
     Optimal {
         meta: StepNodeMeta,
         node_lp_min_obj: f64,

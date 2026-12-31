@@ -52,7 +52,7 @@ fn handle_worker_failure(
                     st.push_open_node(sibling);
                 }
                 SlotStepKind::Incomplete { mut node, .. }
-                | SlotStepKind::UnresolvedNumerical(mut node) => {
+                | SlotStepKind::UnresolvedNumerical { mut node, .. } => {
                     assign_node_id(st, &mut node);
                     st.push_open_node(node);
                 }
@@ -341,9 +341,12 @@ fn merge_single_step(
             }
             false
         }
-        SlotStepKind::UnresolvedNumerical(mut node) => {
+        SlotStepKind::UnresolvedNumerical {
+            mut node,
+            fallback_branch,
+        } => {
             assign_node_id(st, &mut node);
-            st.record_unresolved_node(node);
+            st.handle_numerical_error_node(node, fallback_branch);
             false
         }
         SlotStepKind::Optimal {
