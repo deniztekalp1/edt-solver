@@ -57,7 +57,7 @@ pub(super) fn dispatch(
                 before,
                 Some(cap),
             ),
-            |ctx, solver, iters| try_rounding_heuristic(ctx, solver, cont, iters),
+            |ctx, solver, iters| try_rounding_heuristic(ctx, solver, cont, true, iters),
         );
     }
     if stalled(iter.initial_incumbent, st.inc.verified_min_obj()) {

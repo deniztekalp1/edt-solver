@@ -30,8 +30,12 @@ pub(super) fn sanitize_heur_time_limit_s(raw: f64) -> f64 {
     if raw.is_nan() { 10.0 } else { raw.max(0.0) }
 }
 
+pub(super) fn heur_time_scale_bounded(time_limit_s: f64, max_scale: f64) -> f64 {
+    (sanitize_heur_time_limit_s(time_limit_s) / 10.0).clamp(1.0, max_scale)
+}
+
 pub(super) fn heur_time_scale(env: &RootEnv<'_>) -> f64 {
-    (sanitize_heur_time_limit_s(env.config.time_limit_s) / 10.0).clamp(1.0, 4.0)
+    heur_time_scale_bounded(env.config.time_limit_s, 4.0)
 }
 
 pub(super) fn accept_root(
@@ -108,7 +112,7 @@ where
                 budget,
                 seed,
                 best_min_obj,
-                max_repair_iters: 800,
+                max_repair_iters: (iter.root_lp_iters / 2).clamp(800, 4_000),
             };
             f(&ctx, solver, iters)
         },
@@ -153,7 +157,7 @@ pub(super) fn run_pre_cut_heuristics(
             best_min_snap,
             None,
         ),
-        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
+        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, true, iters),
     );
     let cur_min_dual = iter.root_sol.safe_dual_bound.map_or_else(
         || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,

@@ -494,7 +494,13 @@ fn solve_root_lp_phase(
         root_lp_iters,
         initial_incumbent: st.inc.verified_min_obj(),
         pre_cut_primal,
-        rins: super::rins_two_round::RootRins::new(t.rins_two_round_config().round_work_cap),
+        rins: super::rins_two_round::RootRins::new(
+            t.rins_two_round_config().round_work_cap.max(
+                root_lp_work
+                    .saturating_mul(6)
+                    .clamp(20_000_000, 120_000_000),
+            ),
+        ),
     })
 }
 

@@ -124,7 +124,7 @@ impl<'a> InterRoundHeurView<'a> {
                 seed: seed_base,
                 work_cap: round_work,
             },
-            |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
+            |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, false, iters),
         );
 
         let spent_now = crate::work::current().saturating_sub(w0);

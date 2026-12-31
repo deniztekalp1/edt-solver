@@ -310,7 +310,6 @@ impl InTreeHeurState {
         }
     }
 
-    /// Updates an LNS slot after an invocation, rewarding improvements and smoothly backing off misses.
     pub(super) fn record_lns_outcome(
         slot: &mut HeurSlot,
         total_lp_iters: u64,
@@ -318,6 +317,7 @@ impl InTreeHeurState {
         improved: bool,
         skipped_trivial: bool,
         slow_node: bool,
+        dual_stagnant_nodes: u64,
     ) {
         slot.calls = slot.calls.saturating_add(1);
         slot.lp_iters = slot.lp_iters.saturating_add(delta_lp);
@@ -329,7 +329,11 @@ impl InTreeHeurState {
         } else {
             slot.zero_yield = slot.zero_yield.saturating_add(1).min(6);
         }
-        let delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node);
+        let stagnant_dual = dual_stagnant_nodes >= STAGNANT_LNS_MIN_NODES;
+        let mut delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node || stagnant_dual);
+        if stagnant_dual && !improved {
+            delta = delta.min(20_000);
+        }
         slot.next_lp_iters = total_lp_iters.saturating_add(delta);
     }
 
@@ -458,20 +462,44 @@ mod tests {
     fn productive_lns_resets_cooldown_while_zero_yield_backs_off_smoothly() {
         let mut st = InTreeHeurState::new(10_000, 10_000, Some(100.0), FixRateAdapter::default());
         // Consecutive zero-yield calls back off smoothly on slow nodes: 7k -> 14k -> 28k -> 56k -> 96k.
-        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 15_000, 400, false, false, true);
+        InTreeHeurState::record_lns_outcome(
+            &mut st.rins_submip,
+            15_000,
+            400,
+            false,
+            false,
+            true,
+            0,
+        );
         assert_eq!(st.rins_submip.zero_yield, 1);
         assert_eq!(st.rins_submip.next_lp_iters, 22_000);
 
-        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 22_000, 400, false, false, true);
+        InTreeHeurState::record_lns_outcome(
+            &mut st.rins_submip,
+            22_000,
+            400,
+            false,
+            false,
+            true,
+            0,
+        );
         assert_eq!(st.rins_submip.zero_yield, 2);
         assert_eq!(st.rins_submip.next_lp_iters, 36_000);
 
-        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 36_000, 400, false, false, true);
+        InTreeHeurState::record_lns_outcome(
+            &mut st.rins_submip,
+            36_000,
+            400,
+            false,
+            false,
+            true,
+            0,
+        );
         assert_eq!(st.rins_submip.zero_yield, 3);
         assert_eq!(st.rins_submip.next_lp_iters, 64_000);
 
         // Strict improvement resets zero_yield and shortens cooldown to 2_000 LP iters!
-        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 64_000, 500, true, false, true);
+        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 64_000, 500, true, false, true, 0);
         assert_eq!(st.rins_submip.zero_yield, 0);
         assert!(st.rins_submip.is_productive());
         assert_eq!(st.rins_submip.next_lp_iters, 66_000);
@@ -511,5 +539,26 @@ mod tests {
         st.dive.lp_iters = 1_200;
         assert_eq!(st.remaining_global_heur_lp_iters(10_000), 121);
         assert_eq!(st.remaining_lns_lp_iters(10_000), 121);
+    }
+
+    #[test]
+    fn stagnant_dual_caps_lns_cooldown_while_non_stagnant_backs_off() {
+        let mut moving = HeurSlot::default();
+        let mut stag = HeurSlot::default();
+        for step in 0..5u64 {
+            let cur_lp = (step + 1) * 100_000;
+            InTreeHeurState::record_lns_outcome(&mut moving, cur_lp, 500, false, false, false, 0);
+            InTreeHeurState::record_lns_outcome(
+                &mut stag,
+                cur_lp,
+                500,
+                false,
+                false,
+                false,
+                STAGNANT_LNS_MIN_NODES,
+            );
+        }
+        assert_eq!(moving.next_lp_iters - 500_000, LNS_MAX_BACKOFF_DELTA);
+        assert_eq!(stag.next_lp_iters - 500_000, 20_000);
     }
 }

@@ -7,6 +7,7 @@ use crate::search::submip::SubMipReq;
 use crate::stats::HeurOutcome;
 
 const RINS_MAX_UNFIXED_BINS: usize = 350;
+const RINS_ADAPTIVE_MAX_UNFIXED_BINS: usize = 1_500;
 const PROP_MAX_PASSES: usize = 6;
 const PROP_ACT_LIMIT: f64 = 1e12;
 const PROP_FEAS_TOL: f64 = 1e-5;
@@ -150,7 +151,9 @@ pub(super) fn relax_rins_binaries_to_free_pct(
         let max_free = ((bin_cnt * 65) / 100).max(min_free);
         ((bin_cnt * 35) / 100).clamp(min_free, max_free)
     };
-    let max_unfix = if n > 10_000 {
+    let max_unfix = if target_free_pct.is_some() {
+        RINS_ADAPTIVE_MAX_UNFIXED_BINS
+    } else if n > 10_000 {
         450
     } else {
         RINS_MAX_UNFIXED_BINS
@@ -714,6 +717,7 @@ mod tests {
             lp_reduced_costs: Some(&rcs),
             max_nodes: 30,
             max_lp_iters: None,
+            budget_mode: crate::search::submip::SubMipBudgetMode::Standard,
             budget: Budget::unbounded(),
             seed: 42,
             toggles: &toggles,

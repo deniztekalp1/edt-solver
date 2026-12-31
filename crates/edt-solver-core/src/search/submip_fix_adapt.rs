@@ -21,6 +21,11 @@ impl FixRateAdapter {
     }
 
     #[inline]
+    pub(in crate::search) const fn can_unfix_below_natural(&self) -> bool {
+        self.min_tight_pct.is_some()
+    }
+
+    #[inline]
     pub(in crate::search) fn on_new_incumbent(&mut self) {
         self.min_tight_pct = None;
         self.max_loose_pct = None;
@@ -186,6 +191,11 @@ mod tests {
 
         a.record_outcome(HeurOutcome::NodeLimit, Some(74.0));
         assert_target_near(&a, 86.0);
+        assert!(!a.can_unfix_below_natural());
+        a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(88.0));
+        assert!(a.can_unfix_below_natural());
+        a.record_outcome(HeurOutcome::Improved, Some(80.0));
+        assert!(!a.can_unfix_below_natural());
     }
 
     #[test]

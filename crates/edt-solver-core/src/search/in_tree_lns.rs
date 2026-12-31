@@ -5,8 +5,12 @@ use super::{
 use crate::search::TreeEnv;
 use crate::search::TreeState;
 use crate::search::diving::try_rins_dive;
-use crate::search::heur_schedule::InTreeHeurState;
-use crate::search::submip::{relative_gap, try_crossover_submip, try_rins_submip_with_target};
+use crate::search::heur_schedule::{InTreeHeurState, STAGNANT_LNS_MIN_GAP, STAGNANT_LNS_MIN_NODES};
+use crate::search::root_heuristics::heur_time_scale_bounded;
+use crate::search::submip::{
+    SubMipBudgetMode, relative_gap, try_crossover_submip, try_rins_submip_with_target,
+};
+use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::stats::HeurOutcome;
 use crate::toggles::Component;
 
@@ -98,8 +102,9 @@ fn run_lns_candidate_submip(
     let target = adaptive
         .then(|| st.heur.rins_fix_adapter.target())
         .flatten();
+    let allow_wider = adaptive && st.heur.rins_fix_adapter.can_unfix_below_natural();
     let res = run_node_submip(env, st, Component::RinsSubmip, n, opts, |req, it, tel| {
-        try_rins_submip_with_target(req, inc_sol, target, it, tel)
+        try_rins_submip_with_target(req, inc_sol, target, allow_wider, it, tel)
     });
     (res, false)
 }
@@ -119,13 +124,32 @@ fn build_lns_pass_opts(
     st: &TreeState<'_, '_>,
     compact_retries: u8,
     rem_lns_lp: u64,
+    stagnant: bool,
 ) -> NodeSubMipOpts {
-    let (max_nodes, cap_lim) = if st.heur.rins_submip.is_productive() {
-        (110, 0.28)
-    } else {
-        (80, 0.22)
+    let time_scale = heur_time_scale_bounded(env.config.time_limit_s, 6.0);
+    let extra = (time_scale - 1.0).max(0.0);
+    let productive = st.heur.rins_submip.is_productive();
+    let (max_nodes, cap_lim, rem_frac, budget_mode) = match (productive, stagnant) {
+        (true, true) => (260, 0.80 * time_scale, 0.14, SubMipBudgetMode::Expanded),
+        (false, true) => (200, 0.65 * time_scale, 0.12, SubMipBudgetMode::Expanded),
+        (true, false) => (
+            110 + (extra.min(2.0) * 20.0).round() as u64,
+            0.28 + 0.45 * extra,
+            0.08 + 0.01 * extra.min(2.0),
+            if time_scale > 1.5 {
+                SubMipBudgetMode::Expanded
+            } else {
+                SubMipBudgetMode::Standard
+            },
+        ),
+        (false, false) => (
+            80 + (extra.min(2.0) * 5.0).round() as u64,
+            0.22 + 0.28 * extra,
+            0.08,
+            SubMipBudgetMode::Standard,
+        ),
     };
-    let cap_s = (env.budget.remaining_secs() * 0.08).min(cap_lim);
+    let cap_s = (env.budget.remaining_secs() * rem_frac).min(cap_lim);
     let seed = InTreeHeurState::mix_seed(
         env.config.seed,
         0,
@@ -140,6 +164,7 @@ fn build_lns_pass_opts(
         use_node_bounds: false,
         max_nodes,
         max_lp_iters: Some(rem_lns_lp),
+        budget_mode,
         cap_s,
         seed,
     }
@@ -155,11 +180,13 @@ fn run_periodic_rins_or_crossover(
     if !env.config.toggles.is_enabled(Component::RinsSubmip) {
         return false;
     }
-    let submip_ms = matches!(
-        st.nodes_processed,
-        256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
-    );
     let dual_stagnant = st.dual_stagnation.stagnant_nodes(st.nodes_processed);
+    let stagnant = dual_stagnant >= STAGNANT_LNS_MIN_NODES && open_gap > STAGNANT_LNS_MIN_GAP;
+    let submip_ms =
+        matches!(
+            st.nodes_processed,
+            256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
+        ) || (stagnant && st.nodes_processed > 16384 && st.nodes_processed.is_multiple_of(16384));
     if !budget_allows(env, st, 0.20)
         || !st.heur.lns_ready(
             st.metrics.lp_iters,
@@ -179,7 +206,7 @@ fn run_periodic_rins_or_crossover(
     let slow = st
         .heur
         .is_slow_node(st.metrics.lp_iters, st.nodes_processed);
-    let max_passes = if slow { 3usize } else { 1 };
+    let max_passes = if slow || stagnant { 3usize } else { 1 };
     let (mut pass, mut compact_retries) = (0usize, 0u8);
     while pass < max_passes {
         let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
@@ -189,29 +216,30 @@ fn run_periodic_rins_or_crossover(
         if rem_lns_lp == 0 {
             break;
         }
+        let pass_min_gap = if stagnant { STAGNANT_LNS_MIN_GAP } else { 0.02 };
         if pass > 0
-            && (relative_gap(cur_best, global_dual) <= 0.02 || !budget_allows(env, st, 0.25))
+            && (relative_gap(cur_best, global_dual) <= pass_min_gap
+                || !budget_allows(env, st, 0.25))
         {
             break;
         }
         let before = st.metrics.lp_iters;
         let try_crossover = should_try_crossover(st, pass, compact_retries);
-        let opts = build_lns_pass_opts(env, st, compact_retries, rem_lns_lp);
+        let opts = build_lns_pass_opts(env, st, compact_retries, rem_lns_lp, stagnant);
         let (res, ran_crossover) =
             run_lns_candidate_submip(env, st, n, opts, &inc_sol, (adaptive, try_crossover));
+        let delta_lp = st.metrics.lp_iters.saturating_sub(before);
         if !ran_crossover && adaptive {
             st.heur
                 .rins_fix_adapter
                 .record_outcome(res.outcome, res.fixing_rate_pct);
-            if !res.improved
-                && res.outcome == HeurOutcome::CompactCapExceeded
-                && compact_retries < 1
-            {
+            let cheap_retry = res.outcome == HeurOutcome::CompactCapExceeded
+                || (delta_lp <= 500 && FixRateAdapter::should_immediate_retry(res.outcome));
+            if !res.improved && cheap_retry && compact_retries < 1 {
                 compact_retries += 1;
                 continue;
             }
         }
-        let delta_lp = st.metrics.lp_iters.saturating_sub(before);
         InTreeHeurState::record_lns_outcome(
             &mut st.heur.rins_submip,
             st.metrics.lp_iters,
@@ -219,6 +247,7 @@ fn run_periodic_rins_or_crossover(
             res.improved,
             delta_lp == 0 && !res.improved,
             slow,
+            if stagnant { dual_stagnant } else { 0 },
         );
         if !res.improved {
             break;

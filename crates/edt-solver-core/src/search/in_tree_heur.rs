@@ -13,7 +13,10 @@ pub(super) use crate::search::feas_pump::try_feasibility_pump;
 use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
-use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rens_submip};
+use crate::search::root_heuristics::heur_time_scale_bounded;
+use crate::search::submip::{
+    SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rens_submip,
+};
 use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
@@ -137,6 +140,7 @@ pub(super) struct NodeSubMipOpts {
     pub(super) use_node_bounds: bool,
     pub(super) max_nodes: u64,
     pub(super) max_lp_iters: Option<u64>,
+    pub(super) budget_mode: SubMipBudgetMode,
     pub(super) cap_s: f64,
     pub(super) seed: u64,
 }
@@ -176,6 +180,7 @@ where
                 lp_reduced_costs: Some(&n.lp_sol.reduced_costs),
                 max_nodes: opts.max_nodes,
                 max_lp_iters: opts.max_lp_iters,
+                budget_mode: opts.budget_mode,
                 budget: env.budget.sub_budget(opts.cap_s),
                 seed: opts.seed,
                 toggles: &env.config.toggles,
@@ -240,7 +245,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         (Component::Rounding, "tree:rounding"),
         n,
         opts,
-        |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, iters),
+        |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, false, iters),
     );
     let delta_lp = st.metrics.lp_iters.saturating_sub(before);
     st.heur.round.lp_iters += delta_lp;
@@ -398,11 +403,13 @@ fn exec_missing_feas_strategy(
             st.heur.rens.calls = idx.saturating_add(1);
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 503, st.nodes_processed, idx, (13, 71));
+            let time_scale = heur_time_scale_bounded(env.config.time_limit_s, 5.0);
             let opts = NodeSubMipOpts {
                 use_node_bounds: true,
-                max_nodes: 55,
+                max_nodes: 80,
                 max_lp_iters: Some(rem_global),
-                cap_s: (rem * 0.08).min(0.28),
+                budget_mode: SubMipBudgetMode::Standard,
+                cap_s: (rem * 0.10).min(0.45 * time_scale),
                 seed,
             };
             let res = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip);
