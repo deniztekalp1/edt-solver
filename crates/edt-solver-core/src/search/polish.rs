@@ -237,7 +237,7 @@ pub fn polish_binary_2opt(
     mut lp_repair: Option<&mut SwapLpRepair<'_>>,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    if ctx.budget.remaining_secs() <= 0.005 || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
+    if ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
     let mut w = SwapWork::init(ctx)?;
@@ -597,7 +597,7 @@ fn try_swap_lp_repair(
     let max_iters = ctx
         .budget
         .remaining_lp_iters(*lp_iters_used, rep.repair_iter_cap) as u64;
-    if max_iters == 0 || ctx.budget.remaining_secs() <= 0.01 {
+    if max_iters == 0 || ctx.budget.is_stopped() {
         return false;
     }
     w.lp_repairs_done += 1;
@@ -617,7 +617,7 @@ fn try_swap_lp_repair(
     }
     let cfg = LpConfig {
         max_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(0.08),
+        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed.wrapping_add(u64::from(w.lp_repairs_done)),
         dual_obj_cutoff: Some(w.best_min_obj - 1e-6),
         skip_safe_dual: true,

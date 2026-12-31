@@ -371,7 +371,7 @@ pub(super) fn try_rens_submip(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters, 0.03) {
+    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters) {
         Ok(v) => v,
         Err(skip) => return skip,
     };
@@ -544,7 +544,7 @@ pub(super) fn try_rins_submip_with_target(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    let (_n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters, 0.02) {
+    let (_n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters) {
         Ok(v) => v,
         Err(skip) => return skip,
     };

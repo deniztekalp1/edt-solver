@@ -3,7 +3,7 @@
 use super::heuristics::try_rounding_heuristic;
 use super::rins_two_round::run_root_rins_two_round;
 use super::root::{RootEnv, RootIterData, RootState};
-use super::root_heuristics::{heur_time_scale, run_root_lp_heur};
+use super::root_heuristics::run_root_lp_heur;
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
 use crate::work::{WorkStopGuard, current};
@@ -52,10 +52,9 @@ pub(super) fn dispatch(
             (Component::Rounding, HeurPhase::RootPostCut, "root:rounding"),
             (
                 false,
-                0.4 * heur_time_scale(env),
                 env.config.seed.wrapping_add(u64::from(restart) * 13),
                 before,
-                Some(cap),
+                cap,
             ),
             |ctx, solver, iters| try_rounding_heuristic(ctx, solver, cont, true, iters),
         );

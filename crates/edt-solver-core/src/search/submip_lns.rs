@@ -14,19 +14,44 @@ use crate::search::BOUND_TOL;
 use crate::stats::{HeurOutcome, LpTelemetry};
 
 const RENS_INFEAS_RETRY_UNFIX_PCT: usize = 30;
-const RENS_INFEAS_RETRY_MAX_UNFIX: usize = 1_200;
+const RENS_INFEAS_RETRY_STAGE1_UNFIX: usize = 320;
+const RENS_INFEAS_RETRY_STAGE2_EXTRA: usize = 880;
+const RENS_STAGE2_WIDE_PARENT_VARS: usize = 20_000;
+const RENS_STAGE2_WIDE_COMPACT_VARS: usize = 900;
+const RENS_STAGE2_STANDARD_LP_CAP: u64 = 1_500;
 const LPFACE_MAX_FREE_INTS: usize = 2_500;
 const LPFACE_RC_TOL: f64 = 1e-6;
+
+#[inline]
+const fn should_skip_rens_stage2(
+    stage_idx: usize,
+    budget_mode: SubMipBudgetMode,
+    reduced_vars: usize,
+    compact_vars: usize,
+) -> bool {
+    stage_idx == 1
+        && matches!(budget_mode, SubMipBudgetMode::Standard)
+        && reduced_vars > RENS_STAGE2_WIDE_PARENT_VARS
+        && compact_vars > RENS_STAGE2_WIDE_COMPACT_VARS
+}
+
+#[inline]
+fn rens_stage_lp_cap(stage_idx: usize, budget_mode: SubMipBudgetMode, rem_after: u64) -> u64 {
+    if stage_idx == 1 && matches!(budget_mode, SubMipBudgetMode::Standard) {
+        rem_after.min(RENS_STAGE2_STANDARD_LP_CAP)
+    } else {
+        rem_after
+    }
+}
 
 pub(super) fn precheck_submip(
     req: &SubMipReq<'_>,
     lp_iters: u64,
-    min_secs: f64,
 ) -> Result<(usize, bool, Option<u64>), SubMipOutcome> {
     if req.max_lp_iters == Some(0) {
         return Err(SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None));
     }
-    if req.budget.remaining_secs() <= min_secs || req.budget.lp_iters_exceeded(lp_iters) {
+    if req.budget.is_stopped() || req.budget.lp_iters_exceeded(lp_iters) {
         return Err(SubMipOutcome::skipped(
             budget_skip_outcome(req.budget, lp_iters),
             None,
@@ -278,10 +303,7 @@ pub(super) fn retry_infeasible_rens(
     lp_tel: &mut LpTelemetry,
 ) -> Option<SubMipOutcome> {
     let (int_cnt, orig_fixed_cnt) = counts;
-    if rem_local_lp_cap < 200
-        || req.budget.remaining_secs() <= 0.03
-        || req.budget.is_work_exceeded()
-        || req.budget.lp_iters_exceeded(*lp_iters)
+    if rem_local_lp_cap < 200 || req.budget.is_stopped() || req.budget.lp_iters_exceeded(*lp_iters)
     {
         return None;
     }
@@ -302,40 +324,65 @@ pub(super) fn retry_infeasible_rens(
             return Some(face_res);
         }
     }
-    let rem_after = rem_local_lp_cap.saturating_sub(lp_iters.saturating_sub(before_lp));
-    if rem_after < 200
-        || req.budget.remaining_secs() <= 0.03
-        || req.budget.is_work_exceeded()
-        || req.budget.lp_iters_exceeded(*lp_iters)
-    {
-        return None;
-    }
     let (sub_lb, sub_ub) = bounds;
-    let unfixed = relax_rens_infeasible_binaries(
-        req,
-        (sub_lb, sub_ub),
-        fixed_cnt,
-        RENS_INFEAS_RETRY_UNFIX_PCT,
-        RENS_INFEAS_RETRY_MAX_UNFIX,
-    );
-    if unfixed == 0 {
-        return None;
+    let mut last_res: Option<SubMipOutcome> = None;
+    for (stage_idx, stage_cap) in [
+        RENS_INFEAS_RETRY_STAGE1_UNFIX,
+        RENS_INFEAS_RETRY_STAGE2_EXTRA,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rem_after = rem_local_lp_cap.saturating_sub(lp_iters.saturating_sub(before_lp));
+        if rem_after < 200 || req.budget.is_stopped() || req.budget.lp_iters_exceeded(*lp_iters) {
+            break;
+        }
+        let unfixed = relax_rens_infeasible_binaries(
+            req,
+            (sub_lb, sub_ub),
+            fixed_cnt,
+            RENS_INFEAS_RETRY_UNFIX_PCT,
+            stage_cap,
+        );
+        if unfixed == 0 {
+            break;
+        }
+        let (max_vars, max_rows) = rens_caps(int_cnt, *fixed_cnt);
+        let Ok(compact) =
+            compact_submip_for_parent(req.reduced, sub_lb, sub_ub, max_vars, max_rows, false)
+        else {
+            continue;
+        };
+        if should_skip_rens_stage2(
+            stage_idx,
+            req.budget_mode,
+            req.reduced.num_vars(),
+            compact.mip.num_vars(),
+        ) {
+            break;
+        }
+        let fix_pct = fixing_rate_pct(*fixed_cnt, int_cnt);
+        let mut sub_req = *req;
+        sub_req.seed = req
+            .seed
+            .wrapping_add(0x9E37_79B9)
+            .wrapping_add((stage_idx as u64) * 0x517C_C1B7);
+        sub_req.max_nodes = sub_req.max_nodes.min(50);
+        let stage_lp_cap = rens_stage_lp_cap(stage_idx, req.budget_mode, rem_after);
+        let caps = SubMipCaps {
+            max_vars,
+            max_rows,
+            local_lp_iter_cap: Some(stage_lp_cap),
+        };
+        let stage_before = *lp_iters;
+        let res = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
+        let stage_used = lp_iters.saturating_sub(stage_before);
+        if res.outcome != HeurOutcome::Infeasible || stage_used > stage_lp_cap / 2 {
+            return Some(res);
+        }
+        last_res = Some(res);
     }
-    let (max_vars, max_rows) = rens_caps(int_cnt, *fixed_cnt);
-    let compact =
-        compact_submip_for_parent(req.reduced, sub_lb, sub_ub, max_vars, max_rows, false).ok()?;
-    let fix_pct = fixing_rate_pct(*fixed_cnt, int_cnt);
-    let mut sub_req = *req;
-    sub_req.seed = req.seed.wrapping_add(0x9E37_79B9);
-    sub_req.max_nodes = sub_req.max_nodes.min(50);
-    let caps = SubMipCaps {
-        max_vars,
-        max_rows,
-        local_lp_iter_cap: Some(rem_after),
-    };
-    Some(solve_compact_submip(
-        &sub_req, &compact, caps, fix_pct, lp_iters, lp_tel,
-    ))
+    last_res
 }
 
 /// Crossover LNS sub-MIP: fixes integer variables where two distinct verified incumbents
@@ -347,7 +394,7 @@ pub(in crate::search) fn try_crossover_submip(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters, 0.02) {
+    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters) {
         Ok(v) => v,
         Err(skip) => return skip,
     };
@@ -810,6 +857,197 @@ mod tests {
                 "expected optimal obj 2.0, got {obj}"
             );
             assert!(sol[6..12].iter().all(|&v| v.abs() <= 1e-6));
+        }
+    }
+
+    #[test]
+    fn rens_stage2_wide_parent_guard_and_lp_cap_match_mode_thresholds() {
+        assert!(!should_skip_rens_stage2(
+            0,
+            SubMipBudgetMode::Standard,
+            72_732,
+            1_300
+        ));
+        assert!(should_skip_rens_stage2(
+            1,
+            SubMipBudgetMode::Standard,
+            20_001,
+            901
+        ));
+        assert!(!should_skip_rens_stage2(
+            1,
+            SubMipBudgetMode::Standard,
+            20_000,
+            901
+        ));
+        assert!(!should_skip_rens_stage2(
+            1,
+            SubMipBudgetMode::Standard,
+            20_001,
+            900
+        ));
+        assert!(!should_skip_rens_stage2(
+            1,
+            SubMipBudgetMode::Expanded,
+            72_732,
+            1_300
+        ));
+
+        assert_eq!(
+            rens_stage_lp_cap(0, SubMipBudgetMode::Standard, 5_000),
+            5_000
+        );
+        assert_eq!(
+            rens_stage_lp_cap(1, SubMipBudgetMode::Standard, 5_000),
+            1_500
+        );
+        assert_eq!(rens_stage_lp_cap(1, SubMipBudgetMode::Standard, 800), 800);
+        assert_eq!(
+            rens_stage_lp_cap(1, SubMipBudgetMode::Expanded, 5_000),
+            5_000
+        );
+    }
+
+    fn make_staged_rens_mip(n: usize, key_col: usize, couple_key_to_frac: bool) -> MipProblem {
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: if j == key_col { 5.0 } else { 1.0 },
+            })
+            .collect();
+        let mut rows = vec![ConstraintRow {
+            name: "trap_eq".into(),
+            sense: RowSense::Eq,
+            lhs: 2.0,
+            rhs: 2.0,
+            cols: vec![
+                ColIdx(key_col as u32),
+                ColIdx(0),
+                ColIdx(1),
+                ColIdx(2),
+                ColIdx(3),
+            ],
+            vals: vec![2.0, 1.0, 1.0, 1.0, 1.0],
+        }];
+        for (idx, tri) in [[0, 1, 2], [1, 2, 3], [0, 2, 3], [0, 1, 3]]
+            .into_iter()
+            .enumerate()
+        {
+            rows.push(ConstraintRow {
+                name: format!("c{idx}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols: tri.into_iter().map(ColIdx).collect(),
+                vals: vec![1.0; 3],
+            });
+        }
+        if !couple_key_to_frac {
+            for d in 0..400usize {
+                let col = 4 + d;
+                rows.push(ConstraintRow {
+                    name: format!("decoy{d}"),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 2.0,
+                    cols: vec![ColIdx(0), ColIdx(col as u32)],
+                    vals: vec![1.0, 1.0],
+                });
+            }
+        }
+        let start = if couple_key_to_frac { 5 } else { 404 };
+        for base in (start..n.saturating_sub(4)).step_by(5) {
+            if (base..base + 5).contains(&key_col) {
+                continue;
+            }
+            rows.push(ConstraintRow {
+                name: format!("g{base}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 3.0,
+                cols: (base..base + 5).map(|c| ColIdx(c as u32)).collect(),
+                vals: vec![1.0; 5],
+            });
+        }
+        MipProblem::new(
+            "rens_staged_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn rens_staged_retry_keeps_stage1_compact_and_escalates_to_stage2_when_needed() {
+        let n = 1_600usize;
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: vec![None; n],
+            postsolve_ops: Vec::new(),
+        };
+        let (lb, ub) = (vec![0.0; n], vec![1.0; n]);
+        let mut lp_primal = vec![0.0; n];
+        lp_primal[0..4].fill(0.5);
+        let toggles = SolverToggles::default();
+
+        let prob_s1 = make_staged_rens_mip(n, 4, true);
+        let req_s1 = SubMipReq {
+            orig_problem: &prob_s1,
+            reduced: &prob_s1,
+            map: &map,
+            cur_lb: &lb,
+            cur_ub: &ub,
+            lp_primal: &lp_primal,
+            lp_reduced_costs: None,
+            max_nodes: 40,
+            max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
+            budget: Budget::deterministic(Some(40), Some(2_000)),
+            seed: 42,
+            toggles: &toggles,
+            root_lp_iters: 100,
+        };
+        let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
+        let res_s1 = try_rens_submip(&req_s1, &mut it1, &mut tel1);
+        assert!(
+            res_s1.solution.is_some(),
+            "Stage 1 (+320) must recover feasibility, got {:?}",
+            res_s1.outcome
+        );
+        assert!(
+            res_s1.compact_vars <= 700,
+            "Stage 1 must stay compact (<= 700 vars), got {}",
+            res_s1.compact_vars
+        );
+
+        let key_col = n - 1;
+        let prob_s2 = make_staged_rens_mip(n, key_col, false);
+        let mut rcs = vec![0.0; n];
+        rcs[key_col] = 1_000.0;
+        let req_s2 = SubMipReq {
+            orig_problem: &prob_s2,
+            reduced: &prob_s2,
+            lp_reduced_costs: Some(&rcs),
+            budget_mode: SubMipBudgetMode::Expanded,
+            budget: Budget::deterministic(Some(40), Some(4_000)),
+            ..req_s1
+        };
+        let (mut it2, mut tel2) = (0u64, LpTelemetry::default());
+        let res_s2 = try_rens_submip(&req_s2, &mut it2, &mut tel2);
+        assert!(
+            res_s2.solution.is_some(),
+            "Stage 2 (+880) must escalate and recover feasibility, got {:?}",
+            res_s2.outcome
+        );
+        if let Some((obj, sol)) = res_s2.solution {
+            assert_eq!(verify_original_solution(&prob_s2, &sol), Some(obj));
+            assert!((sol[key_col] - 1.0).abs() < 1e-6);
         }
     }
 }

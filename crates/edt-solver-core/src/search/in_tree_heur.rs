@@ -5,6 +5,7 @@
 #[path = "in_tree_lns.rs"]
 mod lns;
 
+use crate::budget::Budget;
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpSolution};
 use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic};
@@ -13,7 +14,6 @@ pub(super) use crate::search::feas_pump::try_feasibility_pump;
 use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
-use crate::search::root_heuristics::heur_time_scale_bounded;
 use crate::search::submip::{
     SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rens_submip,
 };
@@ -27,7 +27,10 @@ use crate::stats::LpTelemetry;
 use crate::toggles::Component;
 
 const IN_TREE_FJ_WORK_OPS: u64 = 450_000;
-const IN_TREE_FJ_CAP_S: f64 = 0.10;
+const IN_TREE_DIVE_WORK_CAP: u64 = 4_000_000;
+const IN_TREE_DIVE_LP_CAP: u64 = 3_000;
+const IN_TREE_FP_WORK_CAP: u64 = 4_000_000;
+const IN_TREE_FP_LP_CAP: u64 = 4_000;
 const POLISH_OPEN_GAP_THRESHOLD: f64 = 0.005;
 const ROUND_DEAD_REPAIR_MISS_LIMIT: u8 = 16;
 
@@ -45,8 +48,8 @@ fn current_global_min_dual(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> f
 }
 
 #[inline]
-pub(super) fn budget_allows(env: &TreeEnv<'_>, st: &TreeState<'_, '_>, min_rem_s: f64) -> bool {
-    env.budget.remaining_secs() > min_rem_s && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+pub(super) fn budget_allows(env: &TreeEnv<'_>, st: &TreeState<'_, '_>) -> bool {
+    !env.budget.is_stopped() && !env.budget.lp_iters_exceeded(st.metrics.lp_iters)
 }
 
 pub(super) struct NodeHeurInput<'a> {
@@ -95,14 +98,14 @@ pub(super) fn run_node_heur_with_ctx<F>(
     st: &mut TreeState<'_, '_>,
     comp_src: (Component, &str),
     n: &NodeHeurInput<'_>,
-    opts: (f64, u64, Option<f64>, u64),
+    opts: (Budget, u64, Option<f64>, u64),
     f: F,
 ) -> bool
 where
     F: FnOnce(&HeurCtx<'_>, &mut DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
     let (comp, src) = comp_src;
-    let (cap_s, seed, best_min_obj, max_repair_iters) = opts;
+    let (budget, seed, best_min_obj, max_repair_iters) = opts;
     let hctx = tree_heur_ctx(st, n.safe_min_dual);
     run_recorded_heuristic(
         comp,
@@ -121,7 +124,7 @@ where
                 basis: &n.lp_sol.basis,
                 down_locks: &st.down_locks,
                 up_locks: &st.up_locks,
-                budget: env.budget.sub_budget(cap_s),
+                budget,
                 seed,
                 best_min_obj,
                 max_repair_iters,
@@ -141,7 +144,6 @@ pub(super) struct NodeSubMipOpts {
     pub(super) max_nodes: u64,
     pub(super) max_lp_iters: Option<u64>,
     pub(super) budget_mode: SubMipBudgetMode,
-    pub(super) cap_s: f64,
     pub(super) seed: u64,
 }
 
@@ -181,7 +183,7 @@ where
                 max_nodes: opts.max_nodes,
                 max_lp_iters: opts.max_lp_iters,
                 budget_mode: opts.budget_mode,
-                budget: env.budget.sub_budget(opts.cap_s),
+                budget: env.budget.sub_budget(f64::INFINITY),
                 seed: opts.seed,
                 toggles: &env.config.toggles,
                 root_lp_iters: st.heur.root_lp_iters,
@@ -233,7 +235,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         250
     };
     let opts = (
-        0.05,
+        env.budget.sub_budget(f64::INFINITY),
         env.config.seed.wrapping_add(st.nodes_processed),
         st.inc.min_obj(),
         max_repair_iters,
@@ -279,12 +281,12 @@ fn run_missing_feas_rotation(
     if !st
         .heur
         .missing_feas_ready(st.metrics.lp_iters, st.nodes_processed)
-        || !budget_allows(env, st, 0.20)
+        || !budget_allows(env, st)
     {
         return false;
     }
     for offset in 0..4u32 {
-        if !budget_allows(env, st, 0.20) {
+        if !budget_allows(env, st) {
             break;
         }
         let kind = st.heur.missing_feas_kind(offset);
@@ -313,10 +315,13 @@ fn exec_missing_feas_dive_or_fp(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
-    rem: f64,
     is_dive: bool,
 ) -> Option<bool> {
     if !env.config.toggles.is_enabled(Component::Diving) {
+        return None;
+    }
+    let rem_global = st.heur.remaining_global_heur_lp_iters(st.metrics.lp_iters);
+    if rem_global == 0 {
         return None;
     }
     let slot = if is_dive {
@@ -337,7 +342,16 @@ fn exec_missing_feas_dive_or_fp(
             140
         };
         let seed = InTreeHeurState::mix_seed(env.config.seed, 0, st.nodes_processed, idx, (17, 97));
-        let opts = ((rem * 0.05).min(0.18), seed, None, 800);
+        let budget = env
+            .budget
+            .sub_budget_with_lp_limit(
+                f64::INFINITY,
+                st.metrics.lp_iters,
+                rem_global.min(IN_TREE_DIVE_LP_CAP),
+            )
+            .sub_budget_with_work(f64::INFINITY, IN_TREE_DIVE_WORK_CAP);
+        let _work_guard = crate::work::WorkStopGuard::new(IN_TREE_DIVE_WORK_CAP);
+        let opts = (budget, seed, None, 800);
         run_node_heur_with_ctx(
             env,
             st,
@@ -349,7 +363,16 @@ fn exec_missing_feas_dive_or_fp(
     } else {
         let seed =
             InTreeHeurState::mix_seed(env.config.seed, 919, st.nodes_processed, idx, (19, 53));
-        let opts = ((rem * 0.06).min(0.24), seed, None, 800);
+        let budget = env
+            .budget
+            .sub_budget_with_lp_limit(
+                f64::INFINITY,
+                st.metrics.lp_iters,
+                rem_global.min(IN_TREE_FP_LP_CAP),
+            )
+            .sub_budget_with_work(f64::INFINITY, IN_TREE_FP_WORK_CAP);
+        let _work_guard = crate::work::WorkStopGuard::new(IN_TREE_FP_WORK_CAP);
+        let opts = (budget, seed, None, 800);
         run_node_heur_with_ctx(
             env,
             st,
@@ -375,16 +398,15 @@ fn exec_missing_feas_strategy(
     kind: MissingFeasKind,
 ) -> (bool, bool) {
     let before = st.metrics.lp_iters;
-    let rem = env.budget.remaining_secs();
     let (imp, lp_slot, always_work) = match kind {
         MissingFeasKind::Dive => {
-            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, rem, true) else {
+            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, true) else {
                 return (false, false);
             };
             (imp, &mut st.heur.dive.lp_iters, false)
         }
         MissingFeasKind::FeasPump => {
-            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, rem, false) else {
+            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, false) else {
                 return (false, false);
             };
             (imp, &mut st.heur.fp.lp_iters, false)
@@ -403,13 +425,11 @@ fn exec_missing_feas_strategy(
             st.heur.rens.calls = idx.saturating_add(1);
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 503, st.nodes_processed, idx, (13, 71));
-            let time_scale = heur_time_scale_bounded(env.config.time_limit_s, 5.0);
             let opts = NodeSubMipOpts {
                 use_node_bounds: true,
                 max_nodes: 80,
                 max_lp_iters: Some(rem_global),
                 budget_mode: SubMipBudgetMode::Standard,
-                cap_s: (rem * 0.10).min(0.45 * time_scale),
                 seed,
             };
             let res = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip);
@@ -428,7 +448,10 @@ fn exec_missing_feas_strategy(
             st.heur.fj.calls = idx.saturating_add(1);
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 733, st.nodes_processed, idx, (31, 67));
-            let opts = ((rem * 0.04).min(IN_TREE_FJ_CAP_S), seed, None, 0);
+            let budget = env
+                .budget
+                .sub_budget_with_work(f64::INFINITY, IN_TREE_FJ_WORK_OPS);
+            let opts = (budget, seed, None, 0);
             let imp = run_node_heur_with_ctx(
                 env,
                 st,
@@ -473,7 +496,7 @@ fn run_post_incumbent_swap_polish(
     let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return false;
     };
-    if !budget_allows(env, st, 0.08) {
+    if !budget_allows(env, st) {
         return false;
     }
     let has_cont = st.has_continuous;
@@ -483,9 +506,9 @@ fn run_post_incumbent_swap_polish(
             return false;
         }
         env.budget
-            .sub_budget_with_lp_limit(0.08, st.metrics.lp_iters, rem_lns)
+            .sub_budget_with_lp_limit(f64::INFINITY, st.metrics.lp_iters, rem_lns)
     } else {
-        env.budget.sub_budget(0.08)
+        env.budget.sub_budget(f64::INFINITY)
     };
     let before = st.metrics.lp_iters;
     let seed = env.config.seed.wrapping_add(613 + st.nodes_processed * 17);

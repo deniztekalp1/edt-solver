@@ -6,7 +6,6 @@ use crate::search::TreeEnv;
 use crate::search::TreeState;
 use crate::search::diving::try_rins_dive;
 use crate::search::heur_schedule::{InTreeHeurState, STAGNANT_LNS_MIN_GAP, STAGNANT_LNS_MIN_NODES};
-use crate::search::root_heuristics::heur_time_scale_bounded;
 use crate::search::submip::{
     SubMipBudgetMode, relative_gap, try_crossover_submip, try_rins_submip_with_target,
 };
@@ -41,17 +40,17 @@ pub(super) fn run_periodic_lns_and_rins(
             true,
         )
         && let Some(inc_sol2) = st.inc.clone_orig_sol()
-        && budget_allows(env, st, 0.20)
+        && budget_allows(env, st)
     {
+        let dive_budget =
+            env.budget
+                .sub_budget_with_lp_limit(f64::INFINITY, st.metrics.lp_iters, rem_global);
         let opts = (
-            0.12,
+            dive_budget,
             env.config.seed.wrapping_add(st.nodes_processed),
             st.inc.min_obj(),
             250,
         );
-        let dive_budget =
-            env.budget
-                .sub_budget_with_lp_limit(0.12, st.metrics.lp_iters, rem_global);
         let before = st.metrics.lp_iters;
         let imp = run_node_heur_with_ctx(
             env,
@@ -59,11 +58,7 @@ pub(super) fn run_periodic_lns_and_rins(
             (Component::RinsDive, "tree:rins_dive"),
             n,
             opts,
-            |ctx, s, iters| {
-                let mut capped = *ctx;
-                capped.budget = dive_budget;
-                try_rins_dive(&capped, s, &inc_sol2, iters)
-            },
+            |ctx, s, iters| try_rins_dive(ctx, s, &inc_sol2, iters),
         );
         st.heur.rins_dive.lp_iters += st.metrics.lp_iters.saturating_sub(before);
         st.heur.rins_dive.next_lp_iters = st.metrics.lp_iters.saturating_add(5_000);
@@ -126,30 +121,13 @@ fn build_lns_pass_opts(
     rem_lns_lp: u64,
     stagnant: bool,
 ) -> NodeSubMipOpts {
-    let time_scale = heur_time_scale_bounded(env.config.time_limit_s, 6.0);
-    let extra = (time_scale - 1.0).max(0.0);
     let productive = st.heur.rins_submip.is_productive();
-    let (max_nodes, cap_lim, rem_frac, budget_mode) = match (productive, stagnant) {
-        (true, true) => (260, 0.80 * time_scale, 0.14, SubMipBudgetMode::Expanded),
-        (false, true) => (200, 0.65 * time_scale, 0.12, SubMipBudgetMode::Expanded),
-        (true, false) => (
-            110 + (extra.min(2.0) * 20.0).round() as u64,
-            0.28 + 0.45 * extra,
-            0.08 + 0.01 * extra.min(2.0),
-            if time_scale > 1.5 {
-                SubMipBudgetMode::Expanded
-            } else {
-                SubMipBudgetMode::Standard
-            },
-        ),
-        (false, false) => (
-            80 + (extra.min(2.0) * 5.0).round() as u64,
-            0.22 + 0.28 * extra,
-            0.08,
-            SubMipBudgetMode::Standard,
-        ),
+    let (max_nodes, budget_mode) = match (productive, stagnant) {
+        (true, true) => (260, SubMipBudgetMode::Expanded),
+        (false, true) => (200, SubMipBudgetMode::Expanded),
+        (true, false) => (150, SubMipBudgetMode::Expanded),
+        (false, false) => (90, SubMipBudgetMode::Standard),
     };
-    let cap_s = (env.budget.remaining_secs() * rem_frac).min(cap_lim);
     let seed = InTreeHeurState::mix_seed(
         env.config.seed,
         0,
@@ -165,7 +143,6 @@ fn build_lns_pass_opts(
         max_nodes,
         max_lp_iters: Some(rem_lns_lp),
         budget_mode,
-        cap_s,
         seed,
     }
 }
@@ -187,7 +164,7 @@ fn run_periodic_rins_or_crossover(
             st.nodes_processed,
             256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
         ) || (stagnant && st.nodes_processed > 16384 && st.nodes_processed.is_multiple_of(16384));
-    if !budget_allows(env, st, 0.20)
+    if !budget_allows(env, st)
         || !st.heur.lns_ready(
             st.metrics.lp_iters,
             submip_ms,
@@ -218,8 +195,7 @@ fn run_periodic_rins_or_crossover(
         }
         let pass_min_gap = if stagnant { STAGNANT_LNS_MIN_GAP } else { 0.02 };
         if pass > 0
-            && (relative_gap(cur_best, global_dual) <= pass_min_gap
-                || !budget_allows(env, st, 0.25))
+            && (relative_gap(cur_best, global_dual) <= pass_min_gap || !budget_allows(env, st))
         {
             break;
         }

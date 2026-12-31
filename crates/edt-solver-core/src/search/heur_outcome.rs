@@ -193,7 +193,7 @@ fn presolve_submip(
         sub_toggles.disable(Component::Probing);
     }
     let pre_budget = if light_pre {
-        sub_budget.sub_budget_with_work((sub_budget.remaining_secs() * 0.20).min(0.35), 6_000_000)
+        sub_budget.sub_budget_with_work(f64::INFINITY, 6_000_000)
     } else {
         sub_budget
     };
@@ -312,8 +312,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
         return;
     };
     st.next_par_rins_nodes = st.next_par_rins_nodes.saturating_mul(2);
-    let rem_r = env.budget.remaining_secs();
-    if rem_r <= 0.35
+    if env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
     {
@@ -330,23 +329,16 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
         return;
     };
     if r_sol.status == LpStatus::Optimal && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        let rins_time = (rem_r * 0.08).min(0.25);
         let rins_budget = match env.budget.lp_iter_limit() {
             Some(lim) => {
                 let rem_iters = lim.saturating_sub(st.metrics.lp_iters);
                 if rem_iters == 0 {
                     return;
                 }
-                Budget::from_config(
-                    env.budget.is_deterministic(),
-                    rins_time,
-                    Some(60),
-                    Some(rem_iters),
-                )
-                .with_work_limit(env.budget.work_limit())
-                .with_clock_scale(env.budget.clock_scale())
+                env.budget
+                    .sub_budget_with_lp_limit(f64::INFINITY, st.metrics.lp_iters, rem_iters)
             }
-            None => env.budget.sub_budget(rins_time),
+            None => env.budget.sub_budget(f64::INFINITY),
         };
         let mut sub_lp = LpTelemetry::default();
         let min_d = st.current_dual_bound(None);

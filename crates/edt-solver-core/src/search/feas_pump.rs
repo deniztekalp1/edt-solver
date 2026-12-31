@@ -158,7 +158,7 @@ fn solve_pump_lp(
     }
     let lp_cfg = LpConfig {
         max_iters: step_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(0.08),
+        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed.wrapping_add(pump_iter as u64 + 1),
         skip_safe_dual: true,
         ..LpConfig::default()
@@ -215,7 +215,7 @@ fn try_fixed_int_lp_repair(
     }
     let lp_cfg = LpConfig {
         max_iters: step_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(0.06),
+        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed.wrapping_add(7_919),
         skip_safe_dual: true,
         ..LpConfig::default()
@@ -235,8 +235,7 @@ pub(super) fn try_feasibility_pump(
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     let n = ctx.lp.num_cols;
-    if n == 0 || ctx.budget.remaining_secs() <= 0.02 || ctx.budget.lp_iters_exceeded(*lp_iters_used)
-    {
+    if n == 0 || ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
     let int_cols: Vec<usize> = (0..n)
