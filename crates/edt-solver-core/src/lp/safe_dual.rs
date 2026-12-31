@@ -140,7 +140,7 @@ pub(crate) fn clamp_row_dual(y: f64, lhs: f64, rhs: f64) -> f64 {
 /// returning `(point_estimate, d_lo, d_hi)` where `d_lo <= exact_rc <= d_hi`.
 #[cold]
 #[inline(never)]
-pub(super) fn compute_reduced_cost_interval(
+pub(crate) fn compute_reduced_cost_interval(
     obj_j: f64,
     col_rows: &[usize],
     col_vals: &[f64],
@@ -195,7 +195,7 @@ pub(super) fn compute_reduced_cost_interval(
 /// Callers fall back to [`compute_reduced_cost_interval`] whenever cancellation, giant variable
 /// bounds, or an unbounded sign ambiguity makes the fast enclosure wider than `1e-10`.
 #[inline]
-pub(super) fn compute_reduced_cost_interval_fast(
+pub(crate) fn compute_reduced_cost_interval_fast(
     obj_j: f64,
     col_rows: &[usize],
     col_vals: &[f64],

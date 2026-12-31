@@ -277,6 +277,26 @@ fn step_node_id(st: &mut TreeState<'_, '_>, start_node_id: NodeId, step_idx: usi
     }
 }
 
+fn merge_cutoff_pruned_step(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    depth: u32,
+    farkas: Option<crate::search::conflict_dual_tree::WorkerCutoffFarkas>,
+    global_infeas: &mut bool,
+) -> bool {
+    st.record_pruned_node_weight(depth);
+    st.metrics
+        .telemetry
+        .search
+        .record_bound_prune(BoundPruneSite::Other, 1);
+    if let Some(cf) = farkas
+        && st.handle_lp_infeasible_after_cutoff(env, &cf.ray, (&cf.node_lb, &cf.node_ub))
+    {
+        *global_infeas = true;
+    }
+    false
+}
+
 fn merge_single_step(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -314,13 +334,8 @@ fn merge_single_step(
             learn_fbbt_conflict(env, st, &node);
             false
         }
-        SlotStepKind::CutoffPruned => {
-            st.record_pruned_node_weight(step.depth);
-            st.metrics
-                .telemetry
-                .search
-                .record_bound_prune(BoundPruneSite::Other, 1);
-            false
+        SlotStepKind::CutoffPruned(farkas) => {
+            merge_cutoff_pruned_step(env, st, step.depth, farkas, global_infeas)
         }
         SlotStepKind::LpInfeasible {
             node,
@@ -380,6 +395,7 @@ fn merge_single_step(
                 (start_node_id, step_idx, step.depth),
                 extra_incumbent,
                 outcome,
+                global_infeas,
             )
         }
     }
@@ -391,6 +407,7 @@ fn merge_optimal_step(
     pos: (NodeId, usize, u32),
     extra_incumbent: Option<Vec<f64>>,
     outcome: OptimalStepOutcome,
+    global_infeas: &mut bool,
 ) -> bool {
     let (start_node_id, step_idx, depth) = pos;
     let mut nid_cache = None;
@@ -427,9 +444,19 @@ fn merge_optimal_step(
             st.metrics.telemetry.search.nodes_integral += 1;
             false
         }
-        OptimalStepOutcome::PrunedByBound(site) => {
+        OptimalStepOutcome::PrunedByBound(site, dual_proof) => {
             st.record_pruned_node_weight(depth);
             st.metrics.telemetry.search.record_bound_prune(site, 1);
+            if let Some(dp) = dual_proof {
+                let mark = ProfileMark::start();
+                let fathomed = st.commit_extracted_dual_proof(env, dp);
+                st.metrics
+                    .profiler
+                    .record(ProfileComponent::ConflictAnalysis, mark);
+                if fathomed {
+                    *global_infeas = true;
+                }
+            }
             false
         }
         OptimalStepOutcome::Branched(mut sibling) => {
@@ -537,8 +564,7 @@ fn merge_virtual_slot_outcomes(
     }
 
     if global_infeas_triggered {
-        st.pruned_tree_weight = 1.0;
-        st.clear_all_open_nodes();
+        st.finish_global_fathom();
         return (true, sep_candidates);
     }
     if is_interrupted() {
@@ -592,6 +618,7 @@ mod tests {
             int_vars: st.int_vars.clone(),
             orig_sense: env.orig_problem.obj_sense,
             obj_is_integral: env.obj_is_integral,
+            obj_lattice: env.obj_lattice,
             seed: env.config.seed,
         };
         ParallelTreePool::new(
@@ -772,6 +799,7 @@ mod tests {
             track_cut_activity: false,
             degenerate_slack_tol: 1e-6,
             sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
+            dual_proof_max_len: None,
         };
         let (outcomes, worker_failed) = pool.execute_round_with_injected_panic(snap, inputs, 0);
         drop(pool);
@@ -839,6 +867,7 @@ mod tests {
                 track_cut_activity: false,
                 degenerate_slack_tol: 1e-6,
                 sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
+                dual_proof_max_len: None,
             };
             let (outcomes, failed) = pool.execute_round(snap, Vec::new());
             assert!(!failed);

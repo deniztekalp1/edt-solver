@@ -164,6 +164,20 @@ pub struct SearchTelemetry {
     pub root_rc_multi_dual_fixings: u64,
     #[serde(default)]
     pub pruned_tree_weight: f64,
+    #[serde(default)]
+    pub dual_proof_attempts: u64,
+    #[serde(default)]
+    pub dual_proof_clauses: u64,
+    #[serde(default)]
+    pub dual_proof_units: u64,
+    #[serde(default)]
+    pub dual_proof_global_fathoms: u64,
+    #[serde(default)]
+    pub dual_proof_cert_failed: u64,
+    #[serde(default)]
+    pub dual_proof_uip_shrunk: u64,
+    #[serde(default)]
+    pub dual_proof_total_len: u64,
 }
 
 impl SearchTelemetry {

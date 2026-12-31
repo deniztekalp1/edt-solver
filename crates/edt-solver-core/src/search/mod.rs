@@ -20,6 +20,8 @@ mod cdsearch;
 mod cdsearch_prop;
 mod central_round;
 mod conflict;
+mod conflict_dual;
+mod conflict_dual_tree;
 mod conflict_farkas;
 mod conflict_trail;
 mod conflict_uip;

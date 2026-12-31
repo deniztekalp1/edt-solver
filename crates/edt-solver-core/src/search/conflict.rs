@@ -243,15 +243,21 @@ impl ConflictPool {
     pub(super) fn len(&self) -> usize {
         self.store.clauses.len()
     }
-
     pub(super) fn gen_len(&self) -> usize {
         self.store.gen_clauses.len()
     }
-
+    pub(super) fn max_clauses(&self) -> usize {
+        self.max_clauses
+    }
+    pub(super) fn max_gen_clauses(&self) -> usize {
+        self.max_gen_clauses
+    }
     pub(super) fn epoch(&self) -> u64 {
         self.store.epoch
     }
-
+    pub(super) fn activity_view(&self) -> (f64, &[f64]) {
+        (self.max_activity, &self.activity)
+    }
     pub(super) fn activity_snapshot(&self) -> (f64, Vec<f64>) {
         (self.max_activity, self.activity.clone())
     }

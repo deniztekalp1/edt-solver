@@ -312,7 +312,9 @@ pub(super) fn convert_node_outcome(
     let replay = outcome.replay;
     let (iters, kind, dive) = match outcome.result {
         WorkerNodeResult::FbbtInfeasible => (0, SlotStepKind::FbbtInfeasible(outcome.node), None),
-        WorkerNodeResult::CutoffPruned { iters } => (iters, SlotStepKind::CutoffPruned, None),
+        WorkerNodeResult::CutoffPruned { iters, farkas } => {
+            (iters, SlotStepKind::CutoffPruned(farkas), None)
+        }
         WorkerNodeResult::LpInfeasible {
             iters,
             farkas_ray,
@@ -422,7 +424,7 @@ fn classify_optimal_step(
             .then_some(BoundPruneSite::LpOpt)
     });
     if let Some(site) = prune_site {
-        let out = OptimalStepOutcome::PrunedByBound(site);
+        let out = OptimalStepOutcome::PrunedByBound(site, opt.dual_proof);
         return ((iters, lp_obj, extra_inc, out), None);
     }
     let Some(bvar) = select_plunge_branch_var(
