@@ -61,10 +61,10 @@ fn attempt_dive_step(
     fracs: &[(usize, f64, f64)],
     opts: (usize, usize),
     dm: &mut DiveMut<'_>,
-    scratch: (&mut Option<LastDiveBranch>, &mut Vec<usize>),
+    scratch: (&mut Vec<LastDiveBranch>, &mut Vec<usize>),
 ) -> StepStatus {
     let (batch_size, max_pops) = opts;
-    let (last_branch, fixed_cols) = scratch;
+    let (branch_stack, fixed_cols) = scratch;
     let single_alt = if batch_size == 1 && ctx.best_min_obj.is_none() {
         let (j, target, _) = fracs[0];
         opposite_rounding(dm.cur_primal[j], target, dm.dive_lb[j], dm.dive_ub[j])
@@ -109,7 +109,10 @@ fn attempt_dive_step(
             if let Some((col, alt_val)) = single_alt {
                 let prev_primal = std::mem::replace(dm.cur_primal, sol.primal);
                 let prev_basis = std::mem::replace(dm.cur_basis, sol.basis);
-                *last_branch = Some(LastDiveBranch {
+                if branch_stack.len() >= 3 {
+                    branch_stack.remove(0);
+                }
+                branch_stack.push(LastDiveBranch {
                     col,
                     alt_val,
                     saved_bounds: dm.saved_bounds.clone(),
@@ -117,7 +120,7 @@ fn attempt_dive_step(
                     prev_basis,
                 });
             } else {
-                *last_branch = None;
+                branch_stack.clear();
                 *dm.cur_primal = sol.primal;
                 *dm.cur_basis = sol.basis;
             }
@@ -162,14 +165,14 @@ pub fn try_diving_heuristic_with_incumbent(
     let mut cur_primal = ctx.lp_primal.to_vec();
     let mut cur_basis = ctx.basis.clone();
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
-    let mut single_var_mode = mode == 4;
+    let mut single_var_cooldown: u8 = if mode == 4 { u8::MAX } else { 0 };
     let mut backtracks_left = if ctx.best_min_obj.is_none() {
         16u32
     } else {
         8u32
     };
     let mut backtrack_lp_iters = 0u64;
-    let mut last_branch: Option<LastDiveBranch> = None;
+    let mut branch_stack: Vec<LastDiveBranch> = Vec::with_capacity(3);
     let mut prop = DivePropWork::new(ctx.lp.num_rows);
     let mut saved_bounds: Vec<(usize, f64, f64)> = Vec::new();
     let mut fixed_cols: Vec<usize> = Vec::new();
@@ -194,6 +197,7 @@ pub fn try_diving_heuristic_with_incumbent(
                 .map(|obj| (obj, orig_sol));
         }
 
+        let single_var_mode = single_var_cooldown > 0;
         let batch_size = choose_dive_batch_size(mode, single_var_mode, &fracs);
         let mut dm = DiveMut {
             dive_lb: &mut dive_lb,
@@ -210,11 +214,11 @@ pub fn try_diving_heuristic_with_incumbent(
             &fracs,
             (batch_size, max_pops),
             &mut dm,
-            (&mut last_branch, &mut fixed_cols),
+            (&mut branch_stack, &mut fixed_cols),
         ) {
             StepStatus::Advanced => {
                 if mode != 4 && mode != DIVE_MODE_COEFF_LOCK {
-                    single_var_mode = false;
+                    single_var_cooldown = single_var_cooldown.saturating_sub(1);
                 }
                 continue;
             }
@@ -224,7 +228,7 @@ pub fn try_diving_heuristic_with_incumbent(
 
         undo_bounds(dm.saved_bounds, dm.dive_lb, dm.dive_ub);
         if batch_size > 1 {
-            single_var_mode = true;
+            single_var_cooldown = 4;
             continue;
         }
         if !recover_infeasible_dive_step(
@@ -236,8 +240,8 @@ pub fn try_diving_heuristic_with_incumbent(
             (
                 &mut backtracks_left,
                 &mut backtrack_lp_iters,
-                &mut last_branch,
-                &mut single_var_mode,
+                &mut branch_stack,
+                &mut single_var_cooldown,
             ),
             &mut dm,
         ) {
@@ -253,21 +257,25 @@ fn recover_infeasible_dive_step(
     prop: &mut DivePropWork,
     best_target: f64,
     max_pops: usize,
-    bt: (&mut u32, &mut u64, &mut Option<LastDiveBranch>, &mut bool),
+    bt: (&mut u32, &mut u64, &mut Vec<LastDiveBranch>, &mut u8),
     dm: &mut DiveMut<'_>,
 ) -> bool {
-    let (backtracks_left, backtrack_lp_iters, last_branch, single_var_mode) = bt;
+    let (backtracks_left, backtrack_lp_iters, branch_stack, single_var_cooldown) = bt;
     if *backtracks_left > 0 {
         *backtracks_left -= 1;
         if try_dive_backtrack(ctx, lp_solver, prop, best_target, max_pops, dm) {
-            *last_branch = None;
+            if let Some(top) = branch_stack.last_mut() {
+                top.saved_bounds.extend_from_slice(dm.saved_bounds);
+            }
             return true;
         }
     }
-    if ctx.best_min_obj.is_none()
+    while ctx.best_min_obj.is_none()
         && *backtracks_left > 0
-        && let Some(parent) = last_branch.take()
-        && try_parent_backtrack(
+        && let Some(parent) = branch_stack.pop()
+    {
+        *backtracks_left -= 1;
+        if try_parent_backtrack(
             ctx,
             lp_solver,
             prop,
@@ -275,11 +283,13 @@ fn recover_infeasible_dive_step(
             max_pops,
             backtrack_lp_iters,
             dm,
-        )
-    {
-        *backtracks_left -= 1;
-        *single_var_mode = true;
-        return true;
+        ) {
+            if let Some(top) = branch_stack.last_mut() {
+                top.saved_bounds.extend_from_slice(dm.saved_bounds);
+            }
+            *single_var_cooldown = (*single_var_cooldown).max(4);
+            return true;
+        }
     }
     false
 }
@@ -342,8 +352,6 @@ fn try_dive_backtrack(
     }
 }
 
-/// 1-level chronological backtrack when `inc.is_none()`: undoes the previous branched variable
-/// and tries its opposite rounding before aborting the dive, bounded by `max_repair_iters`.
 fn try_parent_backtrack(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
@@ -831,6 +839,109 @@ mod tests {
         if let Some((obj, sol)) = g1 {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!(obj < 12.0 - 1e-6, "must beat incumbent 12.0, got {obj}");
+        }
+    }
+
+    #[test]
+    fn diving_multi_level_backtrack_unwinds_past_depth_one_trap() {
+        let costs = [10.0, 10.0, 1.0, 1.0, 5.0, 5.0];
+        let vars: Vec<Variable> = costs
+            .iter()
+            .enumerate()
+            .map(|(j, &obj)| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "sum_eq".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(2), ColIdx(3), ColIdx(0)],
+                vals: vec![1.0, 1.0, -1.0],
+            },
+            ConstraintRow {
+                name: "diff_pos".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.0,
+                cols: vec![ColIdx(2), ColIdx(3), ColIdx(0)],
+                vals: vec![1.0, -1.0, -1.0],
+            },
+            ConstraintRow {
+                name: "diff_neg".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.0,
+                cols: vec![ColIdx(3), ColIdx(2), ColIdx(0)],
+                vals: vec![1.0, -1.0, -1.0],
+            },
+            ConstraintRow {
+                name: "lift0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(4)],
+                vals: vec![5.0, 1.0],
+            },
+            ConstraintRow {
+                name: "lift1".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(1), ColIdx(5)],
+                vals: vec![4.0, 1.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "dive_multilevel_bt".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let (down_locks, up_locks) = compute_var_locks(&lp);
+        let map = PresolveMap {
+            orig_num_vars: prob.num_vars(),
+            reduced_to_orig: (0..prob.num_vars()).collect(),
+            fixed_values: vec![None; prob.num_vars()],
+            postsolve_ops: Vec::new(),
+        };
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(root_sol.status, LpStatus::Optimal);
+        let ctx = HeurCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            cur_lb: &lp.col_lb,
+            cur_ub: &lp.col_ub,
+            lp_primal: &root_sol.primal,
+            basis: &root_sol.basis,
+            down_locks: &down_locks,
+            up_locks: &up_locks,
+            budget: Budget::deterministic(None, Some(800)),
+            seed: 42,
+            best_min_obj: None,
+            max_repair_iters: 400,
+        };
+        let mut iters = 0u64;
+        let res = try_diving_heuristic(&ctx, &mut solver, 4, 40, &mut iters);
+        assert!(
+            res.is_some(),
+            "3-level branch_stack must unwind past x1 to flip x0 -> 1"
+        );
+        if let Some((obj, sol)) = res {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert!((sol[0] - 1.0).abs() <= 1e-6);
         }
     }
 }

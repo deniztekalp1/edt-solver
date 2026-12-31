@@ -444,6 +444,7 @@ fn exec_rins_two_round_iter(
         st.inc.orig_obj(),
         parent_dual.is_finite().then_some(parent_dual),
     );
+    let primal_cutoff = st.inc.orig_obj();
     let result = {
         let _work_guard = crate::work::WorkStopGuard::new(cfg.round_work_cap);
         run_recorded_submip_heuristic_outcome(
@@ -467,6 +468,7 @@ fn exec_rins_two_round_iter(
                     seed: round_seed,
                     toggles: &env.config.toggles,
                     root_lp_iters: iter.root_lp_iters,
+                    primal_cutoff,
                 };
                 try_rins_two_round_step(
                     &req,
@@ -663,6 +665,7 @@ mod tests {
                 seed: 7,
                 toggles: &toggles,
                 root_lp_iters: 0,
+                primal_cutoff: None,
             };
             let mut diag = RinsRoundDiag::new(0, "post_cut", 0, -2.0, Some(0.0));
             let (mut iters, mut lp_tel) = (0u64, LpTelemetry::default());

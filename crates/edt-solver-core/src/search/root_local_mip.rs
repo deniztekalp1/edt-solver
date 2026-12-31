@@ -393,6 +393,9 @@ where
     let src = format!("root:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
+    let primal_cutoff = (comp != Component::Rens)
+        .then(|| st.inc.orig_obj())
+        .flatten();
     let recorded = run_recorded_submip_heuristic_outcome(
         comp,
         env.config.toggles.is_enabled(comp),
@@ -416,6 +419,7 @@ where
                 seed,
                 toggles: &env.config.toggles,
                 root_lp_iters: iter.root_lp_iters,
+                primal_cutoff,
             };
             f(&req, iters, &mut sub_lp)
         },
@@ -469,6 +473,11 @@ pub(super) fn run_root_rins_submip_loop(
             .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
         let target = adaptive.then(|| st.rins_fix_adapter.target()).flatten();
         let allow_wider = adaptive && st.rins_fix_adapter.can_unfix_below_natural();
+        let diversify_streak = if adaptive {
+            st.rins_fix_adapter.tight_stall_streak()
+        } else {
+            0
+        };
         let allowance = iter.rins.remaining.min(work_cap);
         if allowance == 0 || env.budget.is_stopped() {
             return;
@@ -483,7 +492,15 @@ pub(super) fn run_root_rins_submip_loop(
             (max_nodes, seed, budget_mode),
             allowance,
             |req, iters, sub_lp| {
-                try_rins_submip_with_target(req, &inc_sol, target, allow_wider, iters, sub_lp)
+                try_rins_submip_with_target(
+                    req,
+                    &inc_sol,
+                    target,
+                    allow_wider,
+                    diversify_streak,
+                    iters,
+                    sub_lp,
+                )
             },
         );
         iter.rins

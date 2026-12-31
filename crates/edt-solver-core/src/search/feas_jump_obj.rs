@@ -563,7 +563,7 @@ pub(super) fn run_obj_improvement_phase(
             continue;
         }
 
-        ctx.state.collect_candidates(lp, ctx.work_ops);
+        ctx.state.collect_candidates(lp, false, ctx.work_ops);
         if ctx.state.cur_min_obj > p.obj_cutoff {
             sample_improving_obj_vars(lp, ctx.state, OBJ_MIX_SAMPLE, false);
         }

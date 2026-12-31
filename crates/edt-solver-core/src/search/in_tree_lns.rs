@@ -98,8 +98,13 @@ fn run_lns_candidate_submip(
         .then(|| st.heur.rins_fix_adapter.target())
         .flatten();
     let allow_wider = adaptive && st.heur.rins_fix_adapter.can_unfix_below_natural();
+    let diversify_streak = if adaptive {
+        st.heur.rins_fix_adapter.tight_stall_streak()
+    } else {
+        0
+    };
     let res = run_node_submip(env, st, Component::RinsSubmip, n, opts, |req, it, tel| {
-        try_rins_submip_with_target(req, inc_sol, target, allow_wider, it, tel)
+        try_rins_submip_with_target(req, inc_sol, target, allow_wider, diversify_streak, it, tel)
     });
     (res, false)
 }

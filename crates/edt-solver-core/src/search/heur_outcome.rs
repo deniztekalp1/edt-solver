@@ -149,7 +149,7 @@ fn run_submip_bnb(
         toggles: req.toggles.without_tree_cuts(),
         lp_method: crate::lp::LpMethod::DualSimplex,
         shadow_cut_pool: false,
-        initial_primal_cutoff: None,
+        initial_primal_cutoff: req.primal_cutoff,
     };
     let sub_out = run_branch_and_bound(sub_prob, &sub_cfg, None, sub_budget, Vec::new(), None);
     *lp_iters += sub_out.lp_iters;
@@ -347,6 +347,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
             min_d.is_finite().then(|| st.lp().to_orig_obj(min_d)),
             st.pruned_tree_weight,
         );
+        let primal_cutoff = st.inc.orig_obj();
         run_recorded_submip_heuristic(
             Component::RinsSubmip,
             true,
@@ -368,6 +369,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
                     toggles: &env.config.toggles,
                     root_lp_iters: st.heur.root_lp_iters,
+                    primal_cutoff,
                 };
                 try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
             },
@@ -516,6 +518,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 0,
+            primal_cutoff: None,
         };
         let (mut iters, mut tel) = (0u64, LpTelemetry::default());
         let caps_ok = SubMipCaps {
@@ -538,6 +541,88 @@ mod tests {
         let res_opt = solve_submip_raw(&req, &prob, caps_ok, &mut iters, &mut tel);
         assert_eq!(res_opt.outcome, HeurOutcome::SubMipOptimalNoImprove);
         assert!(res_opt.solution.is_some());
+    }
+
+    #[test]
+    fn submip_primal_cutoff_fathoms_non_improving_and_keeps_improving() {
+        use crate::index::ColIdx;
+        use crate::presolve::PresolveMap;
+        use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
+        use crate::toggles::SolverToggles;
+
+        let vars: Vec<Variable> = (0..4u32)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -(f64::from(j) + 1.0),
+            })
+            .collect();
+        let prob = MipProblem::new(
+            "submip_cutoff_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            vec![ConstraintRow {
+                name: "cap".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 2.0,
+                cols: (0..4).map(|j| ColIdx(j as u32)).collect(),
+                vals: vec![1.0; 4],
+            }],
+        );
+        let map = PresolveMap {
+            orig_num_vars: 4,
+            reduced_to_orig: vec![0, 1, 2, 3],
+            fixed_values: vec![None; 4],
+            postsolve_ops: Vec::new(),
+        };
+        let (lb, ub, lp_primal) = (vec![0.0; 4], vec![1.0; 4], vec![0.5; 4]);
+        let toggles = SolverToggles::default();
+        let base_req = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &lb,
+            cur_ub: &ub,
+            lp_primal: &lp_primal,
+            lp_reduced_costs: None,
+            max_nodes: 20,
+            max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
+            budget: Budget::deterministic(Some(20), Some(1_000)),
+            seed: 42,
+            toggles: &toggles,
+            root_lp_iters: 0,
+            primal_cutoff: None,
+        };
+        let caps_ok = SubMipCaps {
+            max_vars: 100,
+            max_rows: 100,
+            local_lp_iter_cap: Some(500),
+        };
+        let (mut iters, mut tel) = (0u64, LpTelemetry::default());
+
+        let req_tight_cut = SubMipReq {
+            primal_cutoff: Some(-7.0),
+            ..base_req
+        };
+        let res_cut = solve_submip_raw(&req_tight_cut, &prob, caps_ok, &mut iters, &mut tel);
+        assert_eq!(res_cut.outcome, HeurOutcome::Infeasible);
+        assert!(res_cut.solution.is_none());
+
+        let req_loose_cut = SubMipReq {
+            primal_cutoff: Some(-6.0),
+            ..base_req
+        };
+        let res_imp = solve_submip_raw(&req_loose_cut, &prob, caps_ok, &mut iters, &mut tel);
+        assert!(res_imp.solution.is_some());
+        if let Some(sol) = res_imp.solution {
+            assert!((prob.eval_obj(&sol) - (-7.0)).abs() <= 1e-6);
+        }
     }
 
     #[test]
