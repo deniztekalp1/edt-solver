@@ -713,6 +713,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: Some(&rcs),
             max_nodes: 30,
+            max_lp_iters: None,
             budget: Budget::unbounded(),
             seed: 42,
             toggles: &toggles,
