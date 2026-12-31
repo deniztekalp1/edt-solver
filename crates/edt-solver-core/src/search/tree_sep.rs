@@ -31,6 +31,42 @@ fn max_tree_active_cuts(orig_num_rows: usize) -> usize {
     (orig_num_rows / 4).clamp(64, 400)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TreeCutSlots {
+    pub(super) pool: usize,
+    pub(super) fresh: usize,
+}
+
+const TREE_POOL_INHERITED_EXTRA: usize = 16;
+
+fn tree_cut_slots(
+    orig_num_rows: usize,
+    initial_root_cuts: usize,
+    active_cuts: usize,
+) -> TreeCutSlots {
+    let base_cap = max_tree_active_cuts(orig_num_rows);
+    let pool_cap = base_cap.max(initial_root_cuts.saturating_add(TREE_POOL_INHERITED_EXTRA));
+    TreeCutSlots {
+        pool: pool_cap.saturating_sub(active_cuts),
+        fresh: base_cap.saturating_sub(active_cuts),
+    }
+}
+
+pub(super) fn effective_tree_cut_slots(env: &TreeEnv<'_>, st: &TreeState<'_, '_>) -> TreeCutSlots {
+    let raw = tree_cut_slots(
+        st.lp_epoch.orig_num_rows,
+        st.tree_cuts.initial_root_cuts,
+        st.lp_epoch.active_cuts.len(),
+    );
+    let pool_on = env.config.toggles.is_enabled(Component::TreePoolCuts)
+        && env.config.toggles.is_enabled(Component::CutPool);
+    let fresh_on = env.config.toggles.is_enabled(Component::TreeFreshCuts);
+    TreeCutSlots {
+        pool: if pool_on { raw.pool } else { 0 },
+        fresh: if fresh_on { raw.fresh } else { 0 },
+    }
+}
+
 fn insert_unselected_into_pool(
     st: &mut TreeState<'_, '_>,
     fresh_unselected: Vec<GlobalCut>,
@@ -384,13 +420,8 @@ pub(super) fn maybe_separate_tree_cuts_serial(
     bounds_pair: (&mut f64, &mut f64),
     dbg_in_node: bool,
 ) -> TreeSepAction {
-    let pool_enabled = env.config.toggles.is_enabled(Component::TreePoolCuts)
-        && env.config.toggles.is_enabled(Component::CutPool);
-    let fresh_enabled = env.config.toggles.is_enabled(Component::TreeFreshCuts);
-    let rem_slots = max_tree_active_cuts(st.lp_epoch.orig_num_rows)
-        .saturating_sub(st.lp_epoch.active_cuts.len());
-    if (!pool_enabled && !fresh_enabled)
-        || rem_slots == 0
+    let slots = effective_tree_cut_slots(env, st);
+    if (slots.pool == 0 && slots.fresh == 0)
         || env.budget.is_time_exceeded()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
@@ -399,7 +430,7 @@ pub(super) fn maybe_separate_tree_cuts_serial(
 
     let policy = st.cut_cache.pool.policy();
     let pool_w0 = crate::work::current();
-    let ran_pool = pool_enabled
+    let ran_pool = slots.pool > 0
         && st.tree_cuts.sep.should_scan(
             node.depth,
             st.nodes_processed,
@@ -407,7 +438,7 @@ pub(super) fn maybe_separate_tree_cuts_serial(
             st.cut_cache.pool.has_pooled(),
         );
     let pool_chosen = if ran_pool {
-        let cap = policy.tree_pool_max_reactivate.min(rem_slots);
+        let cap = policy.tree_pool_max_reactivate.min(slots.pool);
         run_tree_pool_select(env, st, &lp_sol.primal, cap)
     } else {
         Vec::new()
@@ -418,9 +449,9 @@ pub(super) fn maybe_separate_tree_cuts_serial(
         0
     };
 
-    let rem_after_pool = rem_slots.saturating_sub(pool_chosen.len());
+    let rem_after_pool = slots.fresh.saturating_sub(pool_chosen.len());
     let fresh_w0 = crate::work::current();
-    let ran_fresh = fresh_enabled
+    let ran_fresh = slots.fresh > 0
         && pool_chosen.len() < policy.tree_fresh_pool_yield_threshold
         && rem_after_pool > 0
         && st.tree_cuts.fresh.should_separate(
@@ -497,14 +528,9 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
     st: &mut TreeState<'_, '_>,
     candidates: &[ParallelSepCandidate],
 ) -> usize {
-    let pool_enabled = env.config.toggles.is_enabled(Component::TreePoolCuts)
-        && env.config.toggles.is_enabled(Component::CutPool);
-    let fresh_enabled = env.config.toggles.is_enabled(Component::TreeFreshCuts);
-    let rem_slots = max_tree_active_cuts(st.lp_epoch.orig_num_rows)
-        .saturating_sub(st.lp_epoch.active_cuts.len());
+    let slots = effective_tree_cut_slots(env, st);
     if candidates.is_empty()
-        || (!pool_enabled && !fresh_enabled)
-        || rem_slots == 0
+        || (slots.pool == 0 && slots.fresh == 0)
         || env.budget.is_time_exceeded()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
@@ -514,7 +540,7 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
     let policy = st.cut_cache.pool.policy();
     let t0 = Timer::start();
     let w0 = crate::work::current();
-    let pool_best = (pool_enabled && st.cut_cache.pool.has_pooled())
+    let pool_best = (slots.pool > 0 && st.cut_cache.pool.has_pooled())
         .then(|| {
             pick_best_candidate(candidates, |c| {
                 st.tree_cuts
@@ -528,15 +554,15 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
             env,
             st,
             &cand.primal,
-            policy.tree_pool_max_reactivate.min(rem_slots),
+            policy.tree_pool_max_reactivate.min(slots.pool),
         )
     });
     let pool_scan_work = pool_best.map_or(0, |_| crate::work::current().saturating_sub(w0));
 
-    let rem_after_pool = rem_slots.saturating_sub(pool_chosen.len());
+    let rem_after_pool = slots.fresh.saturating_sub(pool_chosen.len());
     let fresh_w0 = crate::work::current();
     let gmi_enabled = env.config.toggles.is_enabled(Component::Gmi);
-    let fresh_best = (fresh_enabled
+    let fresh_best = (slots.fresh > 0
         && pool_chosen.len() < policy.tree_fresh_pool_yield_threshold
         && rem_after_pool > 0)
         .then(|| {
@@ -901,5 +927,287 @@ mod tests {
             p_a.telemetry.lp_epochs.tree_cuts_fresh,
             p_b.telemetry.lp_epochs.tree_cuts_fresh
         );
+    }
+
+    fn make_triple_cover_mip(num_triples: usize) -> MipProblem {
+        let mut vars = Vec::with_capacity(num_triples * 3);
+        let mut rows = Vec::with_capacity(num_triples);
+        for k in 0..num_triples {
+            let base = 3 * k;
+            for (off, obj) in [-10.0, -9.0, -8.0].into_iter().enumerate() {
+                vars.push(Variable {
+                    name: format!("x{}", base + off),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj,
+                });
+            }
+            rows.push(ConstraintRow {
+                name: format!("triple_{k}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 5.0,
+                cols: vec![
+                    ColIdx(base as u32),
+                    ColIdx((base + 1) as u32),
+                    ColIdx((base + 2) as u32),
+                ],
+                vals: vec![2.0, 2.0, 2.0],
+            });
+        }
+        MipProblem::new(
+            "saturated_tree_pool_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    fn install_saturated_inherited_cuts(
+        st: &mut TreeState<'_, '_>,
+        inherited_root_cuts: usize,
+        pool_enabled: bool,
+    ) {
+        let n = st.lp_epoch.lp.num_cols;
+        let mut sat_lp = st.lp_epoch.lp.clone();
+        let mut batch = Vec::with_capacity(inherited_root_cuts);
+        for k in 0..inherited_root_cuts {
+            let c0 = k % n;
+            let c1 = (c0 + 1 + (k / n)) % n;
+            let w1 = 1.0 + ((k / n) as f64) * 0.37;
+            let (cols, vals) = if c0 < c1 {
+                (vec![c0, c1], vec![1.0, w1])
+            } else {
+                (vec![c1, c0], vec![w1, 1.0])
+            };
+            batch.push((cols, vals, f64::NEG_INFINITY, 10.0 + (k as f64)));
+        }
+        let first_new_row = sat_lp.num_rows;
+        let added = sat_lp.add_rows_batch(&batch);
+        assert_eq!(added, inherited_root_cuts);
+        let mut active_ids = st.lp_epoch.active_cuts.to_vec();
+        for (k, (cols, vals, _, rhs)) in batch.into_iter().enumerate() {
+            let norm = vals.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let cut = Cut {
+                cols,
+                vals,
+                rhs,
+                efficacy: 0.01,
+                norm,
+                family: "root_prior",
+            };
+            let id = st.cut_cache.pool.insert_in_lp(
+                GlobalCut::global(cut),
+                first_new_row + k,
+                pool_enabled,
+            );
+            active_ids.push(id);
+        }
+        let _ = apply_lp_epoch_transition(st, sat_lp, active_ids);
+        st.tree_cuts.initial_root_cuts = st.lp_epoch.active_cuts.len();
+        assert!(
+            st.tree_cuts.initial_root_cuts >= max_tree_active_cuts(st.lp_epoch.orig_num_rows),
+            "test precondition: inherited root cuts must saturate max_tree_active_cuts"
+        );
+    }
+
+    fn run_saturated_root_case(
+        num_triples: usize,
+        inherited_root_cuts: usize,
+        threads: usize,
+        toggles: SolverToggles,
+        max_nodes: Option<u64>,
+    ) -> Option<(SearchOutput, usize)> {
+        let prob = make_triple_cover_mip(num_triples);
+        let n = prob.num_vars();
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let cfg = SearchConfig {
+            time_limit_s: 10.0,
+            seed: 42,
+            threads,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes,
+            allow_submip: false,
+            toggles,
+            lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
+            initial_primal_cutoff: None,
+        };
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &prob,
+            map: &map,
+            initial_conflicts: &[],
+            block_proj_cert: None,
+        };
+        let mut trace = TraceLog::default();
+        let root_env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            obj_lattice: None,
+        };
+        let RootOutcome::Ready(ready) = solve_root_with_restarts(&root_env, sp, &mut trace, None)
+        else {
+            return None;
+        };
+        let env = TreeEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            obj_lattice: None,
+            effective_node_limit: max_nodes,
+            num_workers: threads,
+        };
+        let pool_enabled = cfg.toggles.is_enabled(Component::CutPool);
+        let (mut st, root_primal, root_basis, root_obj) =
+            TreeState::from_root(*ready, threads, pool_enabled, &mut trace, None);
+
+        install_saturated_inherited_cuts(&mut st, inherited_root_cuts, pool_enabled);
+
+        let seeded_basis = st.root_basis.clone().unwrap_or(root_basis);
+        assert!(seed_root_children(
+            &env,
+            &mut st,
+            &root_primal,
+            &seeded_basis,
+            root_obj
+        ));
+
+        for k in 0..num_triples {
+            let base = 3 * k;
+            let cut = Cut {
+                cols: vec![base, base + 1, base + 2],
+                vals: vec![1.0, 1.0, 1.0],
+                rhs: 2.0,
+                efficacy: 0.28,
+                norm: 3.0_f64.sqrt(),
+                family: "cmir",
+            };
+            let _ = st.cut_cache.pool.insert(GlobalCut::global(cut));
+        }
+
+        while st.total_open_nodes() > 0 {
+            if env.num_workers > 1 && st.total_open_nodes() >= 2 {
+                match run_parallel_batch_step(&env, &mut st) {
+                    LoopControl::Continue => continue,
+                    LoopControl::Break => break,
+                    LoopControl::FallthroughToSerial => {}
+                }
+            }
+            st.drain_carried_into_open();
+            if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {
+                break;
+            }
+        }
+        let final_active = st.lp_epoch.active_cuts.len();
+        Some((st.finish(), final_active))
+    }
+
+    #[test]
+    fn saturated_root_cuts_still_reactivate_bounded_pool_cuts_without_unbounded_growth() {
+        let inherited = 70usize;
+        let num_triples = 24usize;
+        let toggles_on = SolverToggles::default();
+
+        let res_1t =
+            run_saturated_root_case(num_triples, inherited, 1, toggles_on.clone(), Some(40));
+        assert!(res_1t.is_some());
+        let Some((out_1t, active_1t)) = res_1t else {
+            return;
+        };
+        assert!(
+            out_1t.telemetry.lp_epochs.tree_cuts_from_pool >= 1,
+            "expected pool reactivation despite saturated inherited root cuts"
+        );
+        assert!(
+            out_1t.telemetry.lp_epochs.tree_cuts_from_pool <= TREE_POOL_INHERITED_EXTRA as u64,
+            "reactivated cuts ({}) must stay within hard extra allowance ({})",
+            out_1t.telemetry.lp_epochs.tree_cuts_from_pool,
+            TREE_POOL_INHERITED_EXTRA
+        );
+        assert!(
+            active_1t <= inherited + TREE_POOL_INHERITED_EXTRA,
+            "active cut rows ({active_1t}) grew beyond hard ceiling ({})",
+            inherited + TREE_POOL_INHERITED_EXTRA
+        );
+        assert_eq!(
+            out_1t.telemetry.lp_epochs.tree_fresh_scans, 0,
+            "fresh tree separation must remain gated by max_tree_active_cuts when saturated"
+        );
+
+        let res_4t_a =
+            run_saturated_root_case(num_triples, inherited, 4, toggles_on.clone(), Some(40));
+        let res_4t_b = run_saturated_root_case(num_triples, inherited, 4, toggles_on, Some(40));
+        assert!(res_4t_a.is_some() && res_4t_b.is_some());
+        let (Some((out_4t_a, active_4t_a)), Some((out_4t_b, active_4t_b))) = (res_4t_a, res_4t_b)
+        else {
+            return;
+        };
+        assert!(out_4t_a.telemetry.lp_epochs.tree_cuts_from_pool >= 1);
+        assert!(active_4t_a <= inherited + TREE_POOL_INHERITED_EXTRA);
+        assert_eq!(active_4t_a, active_4t_b);
+        assert_eq!(out_4t_a.nodes, out_4t_b.nodes);
+        assert_eq!(
+            out_4t_a.telemetry.lp_epochs.tree_cuts_from_pool,
+            out_4t_b.telemetry.lp_epochs.tree_cuts_from_pool
+        );
+    }
+
+    #[test]
+    fn saturated_tree_pool_reactivation_preserves_optimum_and_respects_toggles() {
+        let inherited = 70usize;
+        let num_triples = 5usize;
+
+        let t_on = SolverToggles::default();
+        let on_res = run_saturated_root_case(num_triples, inherited, 1, t_on, None);
+
+        let mut t_no_tree_pool = SolverToggles::default();
+        t_no_tree_pool.disable(Component::TreePoolCuts);
+        let no_tp_res = run_saturated_root_case(num_triples, inherited, 1, t_no_tree_pool, None);
+
+        let mut t_no_cut_pool = SolverToggles::default();
+        t_no_cut_pool.disable(Component::CutPool);
+        let no_cp_res = run_saturated_root_case(num_triples, inherited, 1, t_no_cut_pool, None);
+
+        assert!(on_res.is_some() && no_tp_res.is_some() && no_cp_res.is_some());
+        let (
+            Some((on_out, on_active)),
+            Some((no_tp_out, no_tp_active)),
+            Some((no_cp_out, no_cp_active)),
+        ) = (on_res, no_tp_res, no_cp_res)
+        else {
+            return;
+        };
+
+        assert_eq!(on_out.status, SolveStatus::Optimal);
+        assert_eq!(no_tp_out.status, SolveStatus::Optimal);
+        assert_eq!(no_cp_out.status, SolveStatus::Optimal);
+        assert_eq!(on_out.primal_bound, Some(-95.0));
+        assert_eq!(no_tp_out.primal_bound, Some(-95.0));
+        assert_eq!(no_cp_out.primal_bound, Some(-95.0));
+
+        assert!(on_out.telemetry.lp_epochs.tree_cuts_from_pool >= 1);
+        assert!(on_active <= inherited + TREE_POOL_INHERITED_EXTRA);
+        assert_eq!(no_tp_out.telemetry.lp_epochs.tree_pool_scans, 0);
+        assert_eq!(no_tp_out.telemetry.lp_epochs.tree_cuts_from_pool, 0);
+        assert_eq!(no_tp_active, inherited);
+        assert_eq!(no_cp_out.telemetry.lp_epochs.tree_pool_scans, 0);
+        assert_eq!(no_cp_out.telemetry.lp_epochs.tree_cuts_from_pool, 0);
+        assert_eq!(no_cp_active, inherited);
     }
 }
