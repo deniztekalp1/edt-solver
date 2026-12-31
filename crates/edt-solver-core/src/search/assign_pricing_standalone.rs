@@ -17,6 +17,10 @@ use crate::search::assign_pricing_master::{
 use crate::search::assign_pricing_zero_loss::{
     CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
 };
+use crate::search::assign_pricing_zero_loss_search::{
+    DEFAULT_ZERO_LOSS_MAX_VISITS, ZeroLossSearchCfg, ZeroLossSearchResult,
+    search_zero_loss_compressed,
+};
 use crate::search::types::{ObjLattice, certified_lattice_optimal, round_min_dual_to_lattice};
 use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::SolverToggles;
@@ -69,6 +73,25 @@ struct StandaloneStep5Ctx<'a> {
     seed: u64,
 }
 
+fn try_update_incumbent_values_refs(
+    prob: &MipProblem,
+    model: &AssignmentModel,
+    pools: &[Vec<&PricedPattern>],
+    master_sol: &[f64],
+    best_inc_min: &mut Option<f64>,
+    best_inc_sol: &mut Option<Vec<f64>>,
+) {
+    if let Some(red) = reconstruct_reduced_solution_refs(model, pools, master_sol)
+        && let Some(orig_obj) = crate::search::heuristics::verify_original_solution(prob, &red)
+    {
+        let cand_min = crate::reformulate::lattice::to_min_val(prob.obj_sense, orig_obj);
+        if best_inc_min.is_none_or(|prev| cand_min < prev - 1e-9) {
+            *best_inc_min = Some(cand_min);
+            *best_inc_sol = Some(red);
+        }
+    }
+}
+
 fn try_update_incumbent_refs(
     prob: &MipProblem,
     model: &AssignmentModel,
@@ -77,15 +100,15 @@ fn try_update_incumbent_refs(
     best_inc_min: &mut Option<f64>,
     best_inc_sol: &mut Option<Vec<f64>>,
 ) {
-    if let Some(sol) = &out.solution
-        && let Some(red) = reconstruct_reduced_solution_refs(model, pools, &sol.values)
-        && let Some(orig_obj) = crate::search::heuristics::verify_original_solution(prob, &red)
-    {
-        let cand_min = crate::reformulate::lattice::to_min_val(prob.obj_sense, orig_obj);
-        if best_inc_min.is_none_or(|prev| cand_min < prev - 1e-9) {
-            *best_inc_min = Some(cand_min);
-            *best_inc_sol = Some(red);
-        }
+    if let Some(sol) = &out.solution {
+        try_update_incumbent_values_refs(
+            prob,
+            model,
+            pools,
+            &sol.values,
+            best_inc_min,
+            best_inc_sol,
+        );
     }
 }
 
@@ -234,23 +257,52 @@ fn run_standalone_step5(
         && let Some(narrow_rem) = step5_remaining_work(ctx.budget, step5_deadline)
     {
         let narrow_work = narrow_rem.min((ctx.cfg.rmp_work_cap / 2).max(1));
-        run_standalone_step5_attempt(
-            ctx,
-            &narrow_pools,
-            step5_deadline,
-            MasterBudgetSpec {
-                desired_work: narrow_work,
-                time_frac: 0.15,
-                max_time_s: 2.5,
-                node_limit: Some(1_000),
-                cutoff: state.best_inc_min,
-                seed: ctx.seed.wrapping_add(0xA553),
-            },
-            "standalone_zero_loss",
-            state,
-        );
-        if state.is_closed(ctx.lattice) {
-            return;
+        let narrow_deadline = crate::work::current().saturating_add(narrow_work);
+        let search_cfg = ZeroLossSearchCfg {
+            work_cap: narrow_work,
+            max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
+        };
+        match search_zero_loss_compressed(ctx.model, &narrow_pools, snap.pi, search_cfg, ctx.budget)
+        {
+            ZeroLossSearchResult::Found(master_sol) => {
+                try_update_incumbent_values_refs(
+                    ctx.prob,
+                    ctx.model,
+                    &narrow_pools,
+                    &master_sol,
+                    &mut state.best_inc_min,
+                    &mut state.best_inc_sol,
+                );
+                if state.is_closed(ctx.lattice) {
+                    return;
+                }
+            }
+            ZeroLossSearchResult::ProvenInfeasible => {}
+            ZeroLossSearchResult::Inconclusive => {
+                let narrow_left = narrow_deadline.saturating_sub(crate::work::current());
+                if narrow_left > 0
+                    && let Some(mip_rem) = step5_remaining_work(ctx.budget, step5_deadline)
+                {
+                    run_standalone_step5_attempt(
+                        ctx,
+                        &narrow_pools,
+                        step5_deadline,
+                        MasterBudgetSpec {
+                            desired_work: mip_rem.min(narrow_left),
+                            time_frac: 0.15,
+                            max_time_s: 2.5,
+                            node_limit: Some(1_000),
+                            cutoff: state.best_inc_min,
+                            seed: ctx.seed.wrapping_add(0xA553),
+                        },
+                        "standalone_zero_loss",
+                        state,
+                    );
+                    if state.is_closed(ctx.lattice) {
+                        return;
+                    }
+                }
+            }
         }
     }
 

@@ -21,6 +21,10 @@ use crate::search::assign_pricing_master::{
 use crate::search::assign_pricing_zero_loss::{
     CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
 };
+use crate::search::assign_pricing_zero_loss_search::{
+    DEFAULT_ZERO_LOSS_MAX_VISITS, ZeroLossSearchCfg, ZeroLossSearchResult,
+    search_zero_loss_compressed,
+};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::types::{ObjLattice, SearchOutput, round_min_dual_to_lattice};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
@@ -305,24 +309,53 @@ fn run_step5_restricted_master(
         && let Some(narrow_rem) = step5_remaining_work(env.budget, step5_deadline)
     {
         let narrow_work = narrow_rem.min((cfg.rmp_work_cap / 2).max(1));
-        improved |= run_step5_attempt(
-            env,
-            st,
-            model,
-            &narrow_pools,
-            step5_deadline,
-            MasterBudgetSpec {
-                desired_work: narrow_work,
-                time_frac: 0.15,
-                max_time_s: 2.5,
-                node_limit: Some(1_000),
-                cutoff: st.inc.min_obj(),
-                seed: env.config.seed.wrapping_add(0xA553),
-            },
-            ("assign_zero_loss_mip", "root:assignment_pricing_zero_loss"),
-        );
-        if st.is_certified_root_optimal() {
-            return improved;
+        let narrow_deadline = crate::work::current().saturating_add(narrow_work);
+        let search_cfg = ZeroLossSearchCfg {
+            work_cap: narrow_work,
+            max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
+        };
+        match search_zero_loss_compressed(model, &narrow_pools, snap.pi, search_cfg, env.budget) {
+            ZeroLossSearchResult::Found(master_sol) => {
+                improved |= try_accept_master_solution_refs(
+                    env,
+                    st,
+                    model,
+                    &narrow_pools,
+                    &master_sol,
+                    "root:assignment_pricing_zero_loss_search",
+                )
+                .is_some();
+                if st.is_certified_root_optimal() {
+                    return improved;
+                }
+            }
+            ZeroLossSearchResult::ProvenInfeasible => {}
+            ZeroLossSearchResult::Inconclusive => {
+                let narrow_left = narrow_deadline.saturating_sub(crate::work::current());
+                if narrow_left > 0
+                    && let Some(mip_rem) = step5_remaining_work(env.budget, step5_deadline)
+                {
+                    improved |= run_step5_attempt(
+                        env,
+                        st,
+                        model,
+                        &narrow_pools,
+                        step5_deadline,
+                        MasterBudgetSpec {
+                            desired_work: mip_rem.min(narrow_left),
+                            time_frac: 0.15,
+                            max_time_s: 2.5,
+                            node_limit: Some(1_000),
+                            cutoff: st.inc.min_obj(),
+                            seed: env.config.seed.wrapping_add(0xA553),
+                        },
+                        ("assign_zero_loss_mip", "root:assignment_pricing_zero_loss"),
+                    );
+                    if st.is_certified_root_optimal() {
+                        return improved;
+                    }
+                }
+            }
         }
     }
 
