@@ -8,10 +8,15 @@ use crate::problem::{MipProblem, VarType};
 use crate::search::BOUND_TOL;
 use crate::search::conflict::ConflictPool;
 use crate::search::fbbt::FbbtWork;
+use crate::search::symmetry_cascade::run_root_orbitope_cascade;
 use crate::search::symmetry_detect::detect_structural_symmetries;
 use crate::search::symmetry_model::{
     BlockFamily, VerifiedInvolution, build_symmetry_model, propagate_lex_pair,
 };
+use crate::search::symmetry_orbitope::{
+    apply_root_orbitope_fixings, orbitopal_fixing_pass, orbitope_cuts_debug_sol,
+};
+use crate::search::symmetry_remap::RemappedOrbitope;
 use crate::search::symmetry_verify::{
     detect_interchangeable_orbits, verify_debug_sol_under_symmetries,
 };
@@ -25,7 +30,8 @@ const MAX_SYM_INIT_CLAUSES: usize = 256;
 pub(super) struct SymmetryData {
     interchangeable_orbits: Vec<Vec<u32>>,
     /// Disjoint `S_m` block families enforced by static lex-leader `B_p >=_lex B_q` (`p < q`).
-    lex_block_families: Vec<BlockFamily>,
+    pub(super) lex_block_families: Vec<BlockFamily>,
+    pub(super) remapped_orbitopes: Vec<RemappedOrbitope>,
     /// Remaining disjoint block families enforced by dynamic stabilizer orbital branching.
     block_families: Vec<BlockFamily>,
     /// General verified involutions enforced by dynamic stabilizer orbital branching.
@@ -36,7 +42,9 @@ pub(super) struct SymmetryData {
 impl SymmetryData {
     #[must_use]
     pub(super) fn has_node_lex_symmetry(&self) -> bool {
-        !self.interchangeable_orbits.is_empty() || !self.lex_block_families.is_empty()
+        !self.interchangeable_orbits.is_empty()
+            || !self.lex_block_families.is_empty()
+            || !self.remapped_orbitopes.is_empty()
     }
 
     /// Propagates static interchangeable-orbit & block-family lexicographic constraints
@@ -65,8 +73,10 @@ impl SymmetryData {
         };
 
         let mut newly_fixed: Vec<BoundChange> = Vec::new();
-        let pass_work =
-            (self.interchangeable_orbits.len() + self.lex_block_families.len()).max(1) as u64;
+        let pass_work = (self.interchangeable_orbits.len()
+            + self.lex_block_families.len()
+            + self.remapped_orbitopes.len())
+        .max(1) as u64;
         for _ in 0..8 {
             crate::work::add(pass_work);
             newly_fixed.clear();
@@ -98,7 +108,11 @@ impl SymmetryData {
         node_ub: &mut [f64],
         newly_fixed: &mut Vec<BoundChange>,
     ) -> bool {
+        let mut dummy = false;
         for fam in &self.lex_block_families {
+            if !orbitopal_fixing_pass(fam, node_lb, node_ub, Some(newly_fixed), &mut dummy) {
+                return false;
+            }
             let m = fam.blocks.len();
             for p in 0..m {
                 for q in (p + 1)..m {
@@ -112,6 +126,11 @@ impl SymmetryData {
                         return false;
                     }
                 }
+            }
+        }
+        for orb in &self.remapped_orbitopes {
+            if !orb.propagate(node_lb, node_ub, newly_fixed) {
+                return false;
             }
         }
         true
@@ -247,7 +266,7 @@ impl SymmetryData {
         queue.push(start);
         let mut head = 0usize;
 
-        while head < queue.len() && orbit.len() < 128 {
+        while head < queue.len() && orbit.len() < 2_048 {
             let cur = queue[head];
             head += 1;
             for &inv_idx in active_invs {
@@ -330,16 +349,17 @@ fn restore_if_paranoia(
 /// invariance checks on `debug_sol`, applies root upper-triangle orbitope fixings, and seeds
 /// interchangeable-orbit binary clauses.
 ///
-/// Returns `Err(())` only if sound root symmetry fixing + FBBT proves the problem infeasible.
+/// Returns `Ok((symmetry_data, newly_fixed_cols))` or `Err(())` if sound root symmetry fixing +
+/// FBBT proves the problem infeasible.
 pub(super) fn detect_and_apply_root_symmetry(
     reduced: &MipProblem,
     lp: &mut LpProblem,
     map: &PresolveMap,
     debug_sol: Option<&DebugSolution>,
     init_conflicts: &mut Vec<(usize, bool, usize, bool)>,
-) -> Result<SymmetryData, ()> {
+) -> Result<(SymmetryData, usize), ()> {
     let Some(model) = build_symmetry_model(reduced, &lp.col_lb, &lp.col_ub) else {
-        return Ok(SymmetryData::default());
+        return Ok((SymmetryData::default(), 0));
     };
     crate::work::add((model.num_cols + model.num_rows).max(1) as u64);
 
@@ -368,31 +388,44 @@ pub(super) fn detect_and_apply_root_symmetry(
         );
     }
 
+    let fixed_before = (0..lp.num_cols)
+        .filter(|&j| lp.col_ub[j] - lp.col_lb[j] <= BOUND_TOL)
+        .count();
     let (fixed_any, lex_fam_indices) =
-        apply_root_orbitope_fixings(&structural.block_families, lp, map, debug_sol);
-    if fixed_any {
-        let mut fbbt = FbbtWork::new(lp.num_rows);
-        let mut prop_lb = lp.col_lb.clone();
-        let mut prop_ub = lp.col_ub.clone();
-        if !fbbt.propagate_all(reduced, lp, &mut prop_lb, &mut prop_ub) {
-            return Err(());
-        }
-        lp.col_lb = prop_lb;
-        lp.col_ub = prop_ub;
-    }
+        apply_root_orbitope_fixings(&structural.block_families, lp, map, debug_sol)?;
+    let newly_fixed = if fixed_any {
+        let active_lex: Vec<&BlockFamily> = lex_fam_indices
+            .iter()
+            .filter_map(|&idx| {
+                let fam = &structural.block_families[idx];
+                let ok_dbg = debug_sol.is_none_or(|dbg| !orbitope_cuts_debug_sol(fam, map, dbg));
+                (fam.num_packing_rows > 0 && ok_dbg).then_some(fam)
+            })
+            .collect();
+        run_root_orbitope_cascade(reduced, lp, &active_lex)?;
+        (0..lp.num_cols)
+            .filter(|&j| lp.col_ub[j] - lp.col_lb[j] <= BOUND_TOL)
+            .count()
+            .saturating_sub(fixed_before)
+    } else {
+        0
+    };
 
-    Ok(finalize_symmetry_data(
-        model.num_cols,
-        raw_orbits,
-        structural.block_families,
-        &lex_fam_indices,
-        structural.involutions,
-        RootSymCtx {
-            lp,
-            map,
-            debug_sol,
-            init_conflicts,
-        },
+    Ok((
+        finalize_symmetry_data(
+            model.num_cols,
+            raw_orbits,
+            structural.block_families,
+            &lex_fam_indices,
+            structural.involutions,
+            RootSymCtx {
+                lp,
+                map,
+                debug_sol,
+                init_conflicts,
+            },
+        ),
+        newly_fixed,
     ))
 }
 
@@ -493,78 +526,11 @@ fn finalize_symmetry_data(
     SymmetryData {
         interchangeable_orbits,
         lex_block_families,
+        remapped_orbitopes: Vec::new(),
         block_families: active_block_families,
         orbital_involutions,
         active_orbital_col,
     }
-}
-
-fn apply_root_orbitope_fixings(
-    families: &[BlockFamily],
-    lp: &mut LpProblem,
-    map: &PresolveMap,
-    debug_sol: Option<&DebugSolution>,
-) -> (bool, BTreeSet<usize>) {
-    let mut used_cols = vec![false; lp.num_cols];
-    let mut fixed_any = false;
-    let mut lex_fam_indices = BTreeSet::new();
-
-    let mut order: Vec<usize> = (0..families.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
-        let fa = &families[a];
-        let fb = &families[b];
-        let pa = fa.num_packing_rows.min(fa.blocks.len().saturating_sub(1));
-        let pb = fb.num_packing_rows.min(fb.blocks.len().saturating_sub(1));
-        pb.cmp(&pa)
-            .then_with(|| fb.blocks.len().cmp(&fa.blocks.len()))
-            .then_with(|| fb.all_block_cols.len().cmp(&fa.all_block_cols.len()))
-            .then_with(|| a.cmp(&b))
-    });
-
-    for fam_idx in order {
-        let fam = &families[fam_idx];
-        let m = fam.blocks.len();
-        let p = fam.num_packing_rows.min(m.saturating_sub(1));
-        if p == 0 || fam.all_block_cols.iter().any(|&c| used_cols[c as usize]) {
-            continue;
-        }
-        for &c in &fam.all_block_cols {
-            used_cols[c as usize] = true;
-        }
-        lex_fam_indices.insert(fam_idx);
-        if let Some(dbg) = debug_sol
-            && orbitope_cuts_debug_sol(fam, p, map, dbg)
-        {
-            continue;
-        }
-        for t in 0..p {
-            for blk in fam.blocks.iter().skip(t + 1) {
-                let c = blk[t] as usize;
-                if lp.col_ub[c] > 0.5 && lp.col_lb[c] < 0.5 {
-                    lp.col_ub[c] = 0.0;
-                    fixed_any = true;
-                }
-            }
-        }
-    }
-    (fixed_any, lex_fam_indices)
-}
-
-fn orbitope_cuts_debug_sol(
-    fam: &BlockFamily,
-    p: usize,
-    map: &PresolveMap,
-    dbg: &DebugSolution,
-) -> bool {
-    for t in 0..p {
-        for blk in fam.blocks.iter().skip(t + 1) {
-            let orig_c = map.reduced_to_orig[blk[t] as usize];
-            if dbg.values.get(orig_c).copied().unwrap_or(0.0) > dbg.tol {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn seed_interchangeable_clauses(
@@ -979,5 +945,199 @@ mod tests {
             tol: dbg.tol,
         };
         verify_single_generator_on_debug_sol(&ctx, &[(0, 1)], "fake_bad_generator");
+    }
+
+    #[test]
+    fn orbitopal_fixing_shifts_diagonal_and_propagates_all_zero_blocks() {
+        let fam = BlockFamily {
+            blocks: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]],
+            full_blocks: vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]],
+            all_block_cols: (0..12).collect(),
+            num_packing_rows: 4,
+            #[cfg(feature = "paranoia")]
+            star_involutions: Vec::new(),
+        };
+        let mut lb = vec![0.0; 12];
+        let mut ub = vec![1.0; 12];
+        ub[0] = 0.0;
+        let mut fixed = Vec::new();
+        let mut fixed_any = false;
+        assert!(orbitopal_fixing_pass(
+            &fam,
+            &mut lb,
+            &mut ub,
+            Some(&mut fixed),
+            &mut fixed_any
+        ));
+        assert!(fixed_any);
+        assert_eq!(ub[4], 0.0);
+        assert_eq!(ub[5], 0.0);
+        assert_eq!(ub[6], 1.0);
+        assert_eq!(ub[8], 0.0);
+        assert_eq!(ub[9], 0.0);
+        assert_eq!(ub[10], 0.0);
+        assert_eq!(ub[11], 1.0);
+
+        ub[6] = 0.0;
+        ub[7] = 0.0;
+        assert!(orbitopal_fixing_pass(
+            &fam,
+            &mut lb,
+            &mut ub,
+            None,
+            &mut fixed_any
+        ));
+        assert_eq!(ub[11], 0.0);
+
+        lb[11] = 1.0;
+        assert!(!orbitopal_fixing_pass(
+            &fam,
+            &mut lb,
+            &mut ub,
+            None,
+            &mut fixed_any
+        ));
+    }
+
+    fn push_xor_cut_rows(rows: &mut Vec<ConstraintRow>, c: usize, edges: &[(usize, usize)]) {
+        let u_col = |v: usize| ColIdx((c * 8 + v) as u32);
+        let y_col = |e: usize| ColIdx((c * 8 + 4 + e) as u32);
+        let mut bcols = vec![ColIdx((c * 8) as u32)];
+        let mut bvals = vec![1.0];
+        for e in 0..4 {
+            bcols.push(y_col(e));
+            bvals.push(-1.0);
+        }
+        rows.push(ConstraintRow {
+            name: format!("used_{c}"),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 0.0,
+            cols: bcols,
+            vals: bvals,
+        });
+        for (e, &(a, b)) in edges.iter().enumerate() {
+            if a == 0 || b == 0 {
+                let other = if a == 0 { b } else { a };
+                rows.push(ConstraintRow {
+                    name: format!("eq_{c}_{e}"),
+                    sense: RowSense::Eq,
+                    lhs: 0.0,
+                    rhs: 0.0,
+                    cols: vec![y_col(e), u_col(other)],
+                    vals: vec![1.0, -1.0],
+                });
+            } else {
+                for (tag, sense, lhs, rhs, vals) in [
+                    ("x1", RowSense::Ge, 0.0, f64::INFINITY, [1.0, 1.0, -1.0]),
+                    ("x2", RowSense::Ge, 0.0, f64::INFINITY, [1.0, -1.0, 1.0]),
+                    (
+                        "x3",
+                        RowSense::Le,
+                        f64::NEG_INFINITY,
+                        0.0,
+                        [1.0, -1.0, -1.0],
+                    ),
+                    ("x4", RowSense::Le, f64::NEG_INFINITY, 2.0, [1.0, 1.0, 1.0]),
+                ] {
+                    rows.push(ConstraintRow {
+                        name: format!("{tag}_{c}_{e}"),
+                        sense,
+                        lhs,
+                        rhs,
+                        cols: vec![y_col(e), u_col(a), u_col(b)],
+                        vals: vals.to_vec(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn make_xor_cut_4cycle() -> (MipProblem, DebugSolution) {
+        let edges = [(0usize, 1usize), (1, 2), (2, 3), (3, 0)];
+        let m = 4usize;
+        let bin = |name: String, obj: f64| Variable {
+            name,
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+        let mut vars = Vec::new();
+        for c in 0..m {
+            vars.push(bin(format!("x_{c}"), -1.0));
+            for v in 1..4 {
+                vars.push(bin(format!("u_{c}_{v}"), 0.0));
+            }
+            for e in 0..4 {
+                vars.push(bin(format!("y_{c}_{e}"), 0.0));
+            }
+        }
+        let mut rows = Vec::new();
+        for e in 0..4 {
+            let cols = (0..m).map(|c| ColIdx((c * 8 + 4 + e) as u32)).collect();
+            rows.push(ConstraintRow {
+                name: format!("part_{e}"),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols,
+                vals: vec![1.0; m],
+            });
+        }
+        for c in 0..m {
+            push_xor_cut_rows(&mut rows, c, &edges);
+        }
+        let prob = MipProblem::new(
+            "xor_cut_4cycle".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let mut sol = vec![0.0; 32];
+        for idx in [16, 17, 18, 19, 20, 23, 24, 26, 29, 30] {
+            sol[idx] = 1.0;
+        }
+        (prob, DebugSolution::new(sol, 1e-6))
+    }
+
+    #[test]
+    fn root_orbitope_cascade_solves_xor_cut_partition_and_remaps_soundly() {
+        let (prob, dbg) = make_xor_cut_4cycle();
+        let pre = presolve_mip_with_options(
+            &prob,
+            Some(&dbg),
+            Budget::unbounded(),
+            &SolverToggles::default(),
+        );
+        let cfg = SearchConfig {
+            time_limit_s: 10.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: true,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
+            initial_primal_cutoff: None,
+        };
+        for maybe_dbg in [None, pre.debug_sol.as_ref().or(Some(&dbg))] {
+            let sp = SearchProblem {
+                orig: &prob,
+                reduced: &pre.reduced,
+                map: &pre.map,
+                initial_conflicts: &pre.binary_conflicts,
+                block_proj_cert: None,
+            };
+            let out =
+                run_branch_and_bound(&sp, &cfg, maybe_dbg, Budget::unbounded(), Vec::new(), None);
+            assert_eq!(out.status, SolveStatus::Optimal);
+            assert!((out.primal_bound.unwrap_or(0.0) - (-2.0)).abs() < 1e-6);
+        }
     }
 }

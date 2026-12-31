@@ -26,6 +26,7 @@ use crate::search::root_round_heur::invoke_root_cuts_with_inter_heur;
 use crate::search::separator_decomp::run_pre_lp_separator_decomp;
 use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
+use crate::search::symmetry_orbitope::try_root_symmetry_represolve;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     CutHook, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
@@ -420,13 +421,18 @@ fn solve_root_lp_phase(
         st.metrics
             .profiler
             .record(ProfileComponent::SymmetryProp, sym_mark);
-        let Ok(sym) = sym_res else {
+        let Ok((sym, sym_fixed)) = sym_res else {
             return Err(finish_root_infeasible(st, restart_idx));
         };
-        sym
+        if restart_idx == 0 && sym_fixed >= 16 && (sym_fixed * 10 >= n || sym_fixed >= 64) {
+            try_root_symmetry_represolve(env, st, &mut lp, sym)?
+        } else {
+            sym
+        }
     } else {
         SymmetryData::default()
     };
+    let n = st.reduced.num_vars();
     let setup2_mark = ProfileMark::start();
     let lean_lp = lp.clone();
     let int_vars: Vec<usize> = (0..n)

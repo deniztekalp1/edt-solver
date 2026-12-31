@@ -126,8 +126,23 @@ pub(super) fn simplify_bound_disj(
     true
 }
 
-fn lit_falsify_info(lit: BoundDisjLit, trail: &FbbtTrail) -> Option<(usize, u32, bool)> {
-    for (idx, e) in trail.entries.iter().enumerate() {
+fn lit_falsify_info(
+    reduced: &MipProblem,
+    lit: BoundDisjLit,
+    trail: &FbbtTrail,
+) -> Option<(u32, bool)> {
+    let c = lit.col as usize;
+    if trail.is_levels_ready() && c < trail.lb_level.len() && lit.to_bin_nogood(reduced).is_some() {
+        let (lvl, cut) = if lit.is_lower {
+            (trail.ub_level[c], trail.ub_cutoff[c])
+        } else {
+            (trail.lb_level[c], trail.lb_cutoff[c])
+        };
+        if lvl > 0 {
+            return Some((lvl, cut));
+        }
+    }
+    for e in &trail.entries {
         if e.col != lit.col {
             continue;
         }
@@ -137,18 +152,22 @@ fn lit_falsify_info(lit: BoundDisjLit, trail: &FbbtTrail) -> Option<(usize, u32,
             e.is_lower && e.bound > lit.bound + FEAS_TOL
         };
         if falsifies {
-            return Some((idx, e.decision_level, e.from_cutoff));
+            return Some((e.decision_level, e.from_cutoff));
         }
     }
     None
 }
 
-fn clause_level_summary(clause: &[BoundDisjLit], trail: &FbbtTrail) -> Option<(u32, usize, u16)> {
+fn clause_level_summary(
+    reduced: &MipProblem,
+    clause: &[BoundDisjLit],
+    trail: &FbbtTrail,
+) -> Option<(u32, usize, u16)> {
     let mut max_lvl = 0u32;
     let mut max_cnt = 0usize;
     let mut levels: Vec<u32> = Vec::with_capacity(clause.len());
     for &lit in clause {
-        let (_, lvl, cutoff) = lit_falsify_info(lit, trail)?;
+        let (lvl, cutoff) = lit_falsify_info(reduced, lit, trail)?;
         if cutoff {
             return None;
         }
@@ -258,7 +277,7 @@ fn resolve_to_1uip(
     if clause.is_empty() {
         return Some((clause, 0, Vec::new()));
     }
-    let (mut max_lvl, mut max_cnt, mut lbd) = clause_level_summary(&clause, trail)?;
+    let (mut max_lvl, mut max_cnt, mut lbd) = clause_level_summary(model.reduced, &clause, trail)?;
 
     let mut bumped: Vec<u32> = clause.iter().map(|l| l.col).collect();
     if max_cnt <= 1 || trail.entries.is_empty() {
@@ -326,7 +345,7 @@ fn resolve_to_1uip(
         if next_clause.is_empty() {
             return Some((next_clause, 0, bumped));
         }
-        let (nl, nc, n_lbd) = clause_level_summary(&next_clause, trail)?;
+        let (nl, nc, n_lbd) = clause_level_summary(model.reduced, &next_clause, trail)?;
         clause = next_clause;
         max_lvl = nl;
         max_cnt = nc;

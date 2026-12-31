@@ -179,11 +179,12 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     }
 
     let prop_mark = ProfileMark::start();
-    let prop_ok = st.fbbt.propagate_all(
+    let prop_ok = st.fbbt.propagate_all_with_conflicts(
         &st.reduced,
         &st.lp_epoch.lp,
         &mut st.root_lb,
         &mut st.root_ub,
+        &mut st.conflicts,
     );
     st.metrics
         .profiler

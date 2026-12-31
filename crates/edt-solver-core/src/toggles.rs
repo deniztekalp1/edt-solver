@@ -259,6 +259,7 @@ pub struct SolverToggles {
     disabled: BTreeSet<Component>,
     rins_two_round_cfg: RinsTwoRoundConfig,
     block_projection_cfg: BlockProjectionConfig,
+    primal_only_presolve: bool,
 }
 
 fn parse_component_csv(csv: &str) -> Result<BTreeSet<Component>, String> {
@@ -290,6 +291,7 @@ impl SolverToggles {
             disabled: parse_component_csv(csv)?,
             rins_two_round_cfg: RinsTwoRoundConfig::default(),
             block_projection_cfg: BlockProjectionConfig::default(),
+            primal_only_presolve: false,
         })
     }
 
@@ -322,6 +324,32 @@ impl SolverToggles {
 
     pub const fn set_block_projection_config(&mut self, cfg: BlockProjectionConfig) {
         self.block_projection_cfg = cfg;
+    }
+
+    /// Returns `true` iff presolve must skip all dual (objective-dependent) reductions.
+    #[must_use]
+    pub const fn is_primal_only_presolve(&self) -> bool {
+        self.primal_only_presolve
+    }
+
+    /// Returns a clone restricting presolve to primal-exact reductions (preserving feasible set).
+    #[must_use]
+    pub fn primal_exact_presolve(&self) -> Self {
+        let mut copy = self.clone();
+        copy.primal_only_presolve = true;
+        for c in [
+            Component::DomCols,
+            Component::ParallelCols,
+            Component::SingletonCol,
+            Component::ImpliedFree,
+            Component::RowAggregation,
+            Component::RowAggregationOptional,
+            Component::BlockProjection,
+            Component::AssignmentPricing,
+        ] {
+            copy.disable(c);
+        }
+        copy
     }
 
     /// Returns a clone with below-root tree cut separation disabled (for primal-only sub-MIPs).
