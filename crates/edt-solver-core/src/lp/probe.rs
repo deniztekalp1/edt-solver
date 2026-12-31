@@ -6,7 +6,8 @@
 
 use crate::budget::Timer;
 use crate::lp::dual_simplex::{
-    MAX_REFACTOR_FREQ, PhaseResult, RefactorCause, has_infeasible_bounds_slices, to_orig_obj_sense,
+    PhaseResult, RefactorCause, factor_reuse_eta_cap, has_infeasible_bounds_slices,
+    to_orig_obj_sense,
 };
 use crate::lp::lu::{FactorSnapshot, SparseVec};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpStatus, VarStatus, compute_safe_dual_bound};
@@ -103,7 +104,7 @@ impl DualSimplexSolver {
             self.factor_valid = false;
         }
 
-        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let refactor_freq = self.refactor_freq();
         let eta_cap = (refactor_freq / 4).max(1);
         let already_factored = self.factor_valid
             && self.factor.num_etas() < eta_cap
@@ -302,8 +303,6 @@ impl DualSimplexSolver {
         self.build_probe_outcome(status)
     }
 
-    /// Loads parent basis from `snapshot` (zero refactor) or warm-starts from `parent_basis`.
-    /// Returns `false` if time limit expired during fallback refactorization.
     fn load_probe_basis(
         &mut self,
         snapshot: Option<&ProbeParentSnapshot>,
@@ -330,10 +329,10 @@ impl DualSimplexSolver {
             return true;
         }
 
-        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let refactor_freq = self.refactor_freq();
         let basis_ok = parent_basis.basic_vars.len() == m && parent_basis.var_status.len() == total;
         let can_reuse = self.factor_valid
-            && self.factor.num_etas() < refactor_freq / 2
+            && self.factor.num_etas() < factor_reuse_eta_cap(refactor_freq)
             && basis_ok
             && parent_basis.basic_vars == self.basic_vars;
 
