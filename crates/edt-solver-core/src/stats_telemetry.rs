@@ -109,6 +109,12 @@ pub struct SearchTelemetry {
     #[serde(default)]
     pub root_restarts: u32,
     #[serde(default)]
+    pub root_restart_cols_removed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_final_cols: Option<usize>,
+    #[serde(default)]
+    pub root_probe_fixings: u64,
+    #[serde(default)]
     pub tree_restarts: u32,
     #[serde(default)]
     pub time_to_first_feasible_s: Option<f64>,

@@ -59,7 +59,9 @@ mod root_heur_budget;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
+mod root_probe;
 mod root_rc;
+mod root_reduction;
 mod root_round_heur;
 pub mod separator_blocks;
 pub mod separator_cert;
@@ -84,6 +86,7 @@ pub mod target_reform_primal;
 pub mod target_reform_search;
 mod telemetry;
 mod tree_cuts;
+mod tree_root_reduce;
 mod tree_sep;
 mod tree_state;
 mod types;
@@ -114,10 +117,16 @@ use crate::search::replay::init_replay_state;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
 };
-use crate::search::root::{RootEnv, RootOutcome, RootReady, solve_root_with_restarts};
+use crate::search::root::{
+    RootEnv, RootOutcome, RootReady, solve_root_from_resume, solve_root_with_restarts_ref,
+};
 use crate::search::symmetry::SymmetryData;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
+use crate::search::tree_root_reduce::{
+    ArchivedRcOutcome, EarlyTreeReduction, RootResumeState, TreeRootReductionState,
+    apply_tree_archived_rc_fixing, try_early_tree_root_reduction,
+};
 use crate::search::types::{
     BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
     is_objective_integral, to_min_obj,
@@ -135,7 +144,7 @@ const MAX_PLUNGE_DEPTH: u32 = 10;
 const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
 const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
-const MAX_ROOT_RESTARTS: u32 = 5;
+const MAX_ROOT_RESTARTS: u32 = 4;
 const MAX_CONFLICT_CLAUSES: usize = 4_096;
 const MAX_CONFLICT_DEPTH: u32 = 256;
 const MAX_UNRESOLVED_NODES: usize = 1_024;
@@ -214,6 +223,7 @@ struct TreeState<'a, 'b> {
     tree_cuts: TreeCutManageState,
     lp_bounds_scope: CutScope,
     obj_prop: TreeObjPropState,
+    root_red: TreeRootReductionState,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
@@ -297,6 +307,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
         let (heur, restart, lp_bounds_scope, obj_prop) =
             Self::init_root_components(&mut ready, n, &root_lb, &root_ub, conflicts.len());
+        let root_red = TreeRootReductionState::from_ready(&mut ready, &root_lb, &root_ub);
         let root_basis = Arc::new(ready.root_sol.basis);
         let (root_primal, root_obj) = (ready.root_sol.primal, ready.root_sol.obj_value);
         let sb_scratch = SbScratch::new(n, ready.lp.num_rows);
@@ -373,6 +384,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             tree_cuts,
             lp_bounds_scope,
             obj_prop,
+            root_red,
         };
         (state, root_primal, root_basis, root_obj)
     }
@@ -483,8 +495,8 @@ pub fn run_branch_and_bound_with_trace(
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
     trace: &mut TraceLog<'_>,
-    cut_hook: Option<CutHook<'_>>,
-    replay_header: Option<ReplayHeader>,
+    mut cut_hook: Option<CutHook<'_>>,
+    mut replay_header: Option<ReplayHeader>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
     let obj_lattice = detect_exact_obj_lattice(prob.orig);
@@ -496,75 +508,102 @@ pub fn run_branch_and_bound_with_trace(
         obj_is_integral,
         obj_lattice,
     };
-    let mut ready = match solve_root_with_restarts(&root_env, *prob, trace, cut_hook) {
-        RootOutcome::Finished(mut out) => {
-            out.replay_trace = replay_header.map(|h| ReplayRecorder::new(h).finish());
-            return *out;
-        }
-        RootOutcome::Ready(r) => *r,
-    };
-    let ready_dbg = ready.debug_sol.take();
-
-    let env = TreeEnv {
-        orig_problem: prob.orig,
-        config,
-        debug_sol: ready_dbg.as_ref().or(debug_sol),
-        budget,
-        obj_is_integral,
-        obj_lattice,
-        effective_node_limit: match (budget.node_limit(), config.max_nodes) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        },
-        num_workers: config.threads.max(1),
-    };
-    let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(
-        ready,
-        env.num_workers,
-        config
-            .toggles
-            .is_enabled(crate::toggles::Component::CutPool),
-        trace,
-        replay_header,
-    );
-
-    let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
-    if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
-        return st.finish();
-    }
+    let mut resume: Option<RootResumeState> = None;
+    let mut carried_nodes = 0u64;
 
     loop {
-        if !st.maybe_propagate_root_objective(&env) {
-            break;
+        let root_out = match resume.take() {
+            None => solve_root_with_restarts_ref(&root_env, *prob, trace, &mut cut_hook),
+            Some(r) => solve_root_from_resume(&root_env, r, trace, &mut cut_hook),
+        };
+        let mut ready = match root_out {
+            RootOutcome::Finished(mut out) => {
+                out.nodes = out.nodes.saturating_add(carried_nodes);
+                out.replay_trace = replay_header
+                    .take()
+                    .map(|h| ReplayRecorder::new(h).finish());
+                return *out;
+            }
+            RootOutcome::Ready(r) => *r,
+        };
+        let ready_dbg = ready.debug_sol.take();
+
+        let env = TreeEnv {
+            orig_problem: prob.orig,
+            config,
+            debug_sol: ready_dbg.as_ref(),
+            budget,
+            obj_is_integral,
+            obj_lattice,
+            effective_node_limit: match (budget.node_limit(), config.max_nodes) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            num_workers: config.threads.max(1),
+        };
+        let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(
+            ready,
+            env.num_workers,
+            config
+                .toggles
+                .is_enabled(crate::toggles::Component::CutPool),
+            trace,
+            replay_header.take(),
+        );
+        st.nodes_processed = st.nodes_processed.saturating_add(carried_nodes);
+
+        let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
+        if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
+            return st.finish();
         }
-        match maybe_run_search_restart(&env, &mut st) {
-            RestartExec::TreeFinished => break,
+
+        if let Some(next) = run_tree_loop(&env, &mut st) {
+            carried_nodes = next.carried_nodes;
+            resume = Some(*next);
+            continue;
+        }
+        return st.finish();
+    }
+}
+
+fn run_tree_loop(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> Option<Box<RootResumeState>> {
+    loop {
+        if apply_tree_archived_rc_fixing(env, st) == ArchivedRcOutcome::Fathomed
+            || !st.maybe_propagate_root_objective(env)
+        {
+            return None;
+        }
+        match try_early_tree_root_reduction(env, st) {
+            EarlyTreeReduction::TreeFathomed => return None,
+            EarlyTreeReduction::Restart(next) => return Some(next),
+            EarlyTreeReduction::Proceed => {}
+        }
+        match maybe_run_search_restart(env, st) {
+            RestartExec::TreeFinished => return None,
             RestartExec::Restarted => {
                 st.metrics.telemetry.search.tree_restarts =
                     st.metrics.telemetry.search.tree_restarts.saturating_add(1);
-                st.emit_dual_bound_and_heartbeat(&env);
+                st.emit_dual_bound_and_heartbeat(env);
                 continue;
             }
             RestartExec::NoRestart => {}
         }
         if env.num_workers > 1 && st.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
-            match run_parallel_batch_step(&env, &mut st) {
-                LoopControl::Break => break,
+            match run_parallel_batch_step(env, st) {
+                LoopControl::Break => return None,
                 LoopControl::Continue => {
-                    st.emit_dual_bound_and_heartbeat(&env);
+                    st.emit_dual_bound_and_heartbeat(env);
                     continue;
                 }
                 LoopControl::FallthroughToSerial => {}
             }
         }
         st.drain_carried_into_open();
-        if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {
-            break;
+        if matches!(run_serial_node_step(env, st), LoopControl::Break) {
+            return None;
         }
-        st.emit_dual_bound_and_heartbeat(&env);
+        st.emit_dual_bound_and_heartbeat(env);
     }
-
-    st.finish()
 }
 
 enum LoopControl {
@@ -579,6 +618,7 @@ mod tests {
     use crate::index::{ColIdx, NodeId};
     use crate::presolve::{PresolveStatus, presolve_mip_with_options};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
+    use crate::search::root::solve_root_with_restarts;
     use crate::search::types::BranchDir;
     use crate::toggles::SolverToggles;
 

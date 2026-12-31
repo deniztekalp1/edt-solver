@@ -90,6 +90,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub trace: &'a mut TraceLog<'b>,
     pub primal_orig: Option<f64>,
     pub is_secondary_pass: bool,
+    pub cut_budget_frac: Option<f64>,
     pub shadow: Option<&'a mut ShadowCutPool>,
     pub final_lp: &'a mut Option<ReusableLp>,
     pub cut_cache: &'a mut RootCutCache,

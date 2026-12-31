@@ -606,6 +606,8 @@ mod tests {
             conflict_graph: None,
             rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
             block_proj_cert: None,
+            root_reduction_work_used: 0,
+            root_reduction_work_cap: None,
         };
 
         let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));
