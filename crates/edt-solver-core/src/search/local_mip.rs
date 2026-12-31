@@ -316,7 +316,7 @@ fn try_lp_continuous_polish(
     }
     let lp_cfg = LpConfig {
         max_iters,
-        time_limit_s: budget.lp_time_limit_s(0.15),
+        time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         skip_safe_dual: true,
         ..LpConfig::default()

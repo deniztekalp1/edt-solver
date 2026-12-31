@@ -449,7 +449,7 @@ pub fn try_rins_dive(
     inc_orig_sol: &[f64],
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    if ctx.budget.remaining_secs() <= 0.01 || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
+    if ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
     let mut sub_lb = ctx.cur_lb.to_vec();
@@ -486,9 +486,7 @@ pub fn try_rins_dive(
     }
     let cfg = LpConfig {
         max_iters,
-        time_limit_s: ctx
-            .budget
-            .lp_time_limit_s(ctx.budget.remaining_secs() * 0.4),
+        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
         dual_obj_cutoff: ctx.best_min_obj.map(|b| b - 1e-7),
         skip_safe_dual: true,

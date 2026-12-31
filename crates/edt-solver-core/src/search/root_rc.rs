@@ -105,9 +105,8 @@ pub(super) fn run_root_rc_fix_loop(
         let Some(best_min) = st.inc.min_obj() else {
             break;
         };
-        let rem_total = env.budget.remaining_secs();
         if st.root_bound_fathoms()
-            || rem_total <= 0.25
+            || env.budget.is_stopped()
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
             || iter.root_sol.status != LpStatus::Optimal
         {
@@ -147,7 +146,7 @@ pub(super) fn run_root_rc_fix_loop(
         iter.lp.col_lb = prop_lb;
         iter.lp.col_ub = prop_ub;
 
-        let rc_ok = resolve_rc_lp_step(env, st, iter, rc_pass, best_min, rem_total, rc_mark)?;
+        let rc_ok = resolve_rc_lp_step(env, st, iter, rc_pass, best_min, rc_mark)?;
         if !rc_ok {
             break;
         }
@@ -257,12 +256,11 @@ fn resolve_rc_lp_step(
     iter: &mut RootIterData,
     rc_pass: u32,
     best_min: f64,
-    rem_total: f64,
     rc_mark: ProfileMark,
 ) -> Result<bool, Box<SearchOutput>> {
     let lp_cfg = LpConfig {
         max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
-        time_limit_s: env.budget.lp_time_limit_s((rem_total * 0.2).min(0.4)),
+        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
         seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 10),
         ..LpConfig::default()
     };
@@ -394,10 +392,9 @@ fn run_rc_recut(
     } else {
         let lp_mark = ProfileMark::start();
         iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
-        let rem2 = env.budget.remaining_secs();
         let cfg2 = LpConfig {
             max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
-            time_limit_s: env.budget.lp_time_limit_s((rem2 * 0.2).min(0.4)),
+            time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
             seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 50),
             ..LpConfig::default()
         };
@@ -480,16 +477,17 @@ fn run_rc_rins_dive(
     let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
-    let rem3 = env.budget.remaining_secs();
-    if rem3 <= 0.15 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+    if env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
     }
+    let work_cap = crate::search::root_heuristics::root_heur_work_cap(iter.root_lp_work, 2);
     let best_min_snap = st.inc.min_obj();
     let dual = st
         .root_min_dual
         .is_finite()
         .then(|| iter.lp.to_orig_obj(st.root_min_dual));
     let hctx = HeurRecordCtx::root(HeurPhase::RootPostCut, st.inc.orig_obj(), dual);
+    let _work_guard = crate::work::WorkStopGuard::new(work_cap);
     run_recorded_heuristic(
         Component::RinsDive,
         env.config.toggles.is_enabled(Component::RinsDive),
@@ -507,7 +505,7 @@ fn run_rc_rins_dive(
                 basis: &iter.root_sol.basis,
                 down_locks: &iter.down_locks,
                 up_locks: &iter.up_locks,
-                budget: env.budget.sub_budget((rem3 * 0.08).min(0.2)),
+                budget: env.budget.sub_budget_with_work(f64::INFINITY, work_cap),
                 seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 200),
                 best_min_obj: best_min_snap,
                 max_repair_iters: 800,
@@ -543,7 +541,7 @@ pub(super) fn try_root_restart(
     if !env.config.allow_submip
         || restart_idx >= MAX_ROOT_RESTARTS
         || !should_trigger_root_restart(counts, st.reduced.num_vars())
-        || env.budget.remaining_secs() <= 0.25
+        || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || st.inc.primal_bound().is_none()
     {

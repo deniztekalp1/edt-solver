@@ -320,10 +320,7 @@ fn try_rins_two_round_step(
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
     let (diag, history) = progress;
-    if req.budget.is_time_exceeded()
-        || req.budget.remaining_secs() <= 0.02
-        || req.budget.lp_iters_exceeded(*lp_iters)
-    {
+    if req.budget.is_stopped() || req.budget.lp_iters_exceeded(*lp_iters) {
         diag.skip_reason = Some("budget".to_string());
         return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
     }
@@ -414,13 +411,12 @@ fn exec_rins_two_round_iter(
     st: &mut RootState<'_, '_>,
     iter: &RootIterData,
     lp_primal: &[f64],
-    meta: (u8, &str, f64, f64),
+    meta: (u8, &str, f64),
     cfg: RinsTwoRoundConfig,
     history: &mut NeighborhoodHistory,
 ) -> (bool, RinsRoundDiag) {
-    let (round, lp_source, parent_dual, scale) = meta;
+    let (round, lp_source, parent_dual) = meta;
     let inc_sol = st.inc.clone_orig_sol().unwrap_or_default();
-    let rem_total = env.budget.remaining_secs();
     let work_before = crate::work::current();
     let mut diag = RinsRoundDiag::new(
         round,
@@ -434,8 +430,9 @@ fn exec_rins_two_round_iter(
         .seed
         .wrapping_add(1_709)
         .wrapping_add(u64::from(round).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let slice_s = (rem_total * 0.12).min(0.40 * scale);
-    let round_budget = env.budget.sub_budget_with_work(slice_s, cfg.round_work_cap);
+    let round_budget = env
+        .budget
+        .sub_budget_with_work(f64::INFINITY, cfg.round_work_cap);
     let src = if round == 0 {
         "root:rins_two_round:r1"
     } else {
@@ -525,12 +522,6 @@ pub(super) fn run_root_rins_two_round(
         (true, Some(pre)) if pre.len() == st.reduced.num_vars() => (pre, "pre_cut"),
         _ => (iter.root_sol.primal.as_slice(), "post_cut"),
     };
-    let time_limit_s = if env.config.time_limit_s.is_nan() {
-        10.0
-    } else {
-        env.config.time_limit_s.max(0.0)
-    };
-    let scale = (time_limit_s / 10.0).clamp(1.0, 4.0);
     let parent_dual = iter.lp.to_orig_obj(st.root_min_dual);
 
     let mut history = NeighborhoodHistory::default();
@@ -542,8 +533,7 @@ pub(super) fn run_root_rins_two_round(
         }
         if !st.inc.has_verified_solution()
             || st.inc.bound_fathoms(st.root_min_dual)
-            || env.budget.is_time_exceeded()
-            || env.budget.remaining_secs() <= 0.05
+            || env.budget.is_stopped()
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         {
             break;
@@ -553,7 +543,7 @@ pub(super) fn run_root_rins_two_round(
             st,
             iter,
             lp_primal,
-            (round, lp_source, parent_dual, scale),
+            (round, lp_source, parent_dual),
             cfg,
             &mut history,
         );

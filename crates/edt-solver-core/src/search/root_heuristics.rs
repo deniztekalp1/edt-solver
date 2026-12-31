@@ -19,23 +19,11 @@ pub(super) const ROOT_POLISH_MIN_GAP: f64 = 0.005;
 const ROOT_DIVE_WORK_MULT: u64 = 5;
 const ROOT_DIVE_WORK_FLOOR: u64 = 5_000_000;
 
-fn root_heur_work_cap(root_lp_work: u64, mult: u64) -> u64 {
+pub(super) fn root_heur_work_cap(root_lp_work: u64, mult: u64) -> u64 {
     let floor = ROOT_DIVE_WORK_FLOOR
         .saturating_mul(mult)
         .div_ceil(ROOT_DIVE_WORK_MULT);
     root_lp_work.saturating_mul(mult).max(floor)
-}
-
-pub(super) fn sanitize_heur_time_limit_s(raw: f64) -> f64 {
-    if raw.is_nan() { 10.0 } else { raw.max(0.0) }
-}
-
-pub(super) fn heur_time_scale_bounded(time_limit_s: f64, max_scale: f64) -> f64 {
-    (sanitize_heur_time_limit_s(time_limit_s) / 10.0).clamp(1.0, max_scale)
-}
-
-pub(super) fn heur_time_scale(env: &RootEnv<'_>) -> f64 {
-    heur_time_scale_bounded(env.config.time_limit_s, 4.0)
 }
 
 pub(super) fn accept_root(
@@ -74,14 +62,18 @@ pub(super) fn run_root_lp_heur<F>(
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     comp_src: (Component, HeurPhase, &str),
-    opts: (bool, f64, u64, Option<f64>, Option<u64>),
+    opts: (bool, u64, Option<f64>, u64),
     f: F,
 ) -> bool
 where
     F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
     let (comp, phase, src) = comp_src;
-    let (use_lean, cap_s, seed, best_min_obj, work_cap) = opts;
+    let (use_lean, seed, best_min_obj, work_cap) = opts;
+    if work_cap == 0 || env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+    {
+        return false;
+    }
     let hctx = root_heur_ctx(phase, st, iter);
     run_recorded_heuristic(
         comp,
@@ -94,10 +86,7 @@ where
             } else {
                 (&iter.lp, &mut iter.lp_solver)
             };
-            let budget = match work_cap {
-                Some(w) => env.budget.sub_budget_with_work(cap_s, w),
-                None => env.budget.sub_budget(cap_s),
-            };
+            let budget = env.budget.sub_budget_with_work(f64::INFINITY, work_cap);
             let ctx = HeurCtx {
                 orig_problem: env.orig_problem,
                 reduced: &st.reduced,
@@ -126,7 +115,7 @@ pub(super) fn run_pre_cut_heuristics(
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
-    if !env.config.enable_heuristics || env.budget.remaining_secs() <= 0.2 {
+    if !env.config.enable_heuristics || env.budget.is_stopped() {
         return;
     }
     if env.config.allow_submip {
@@ -138,7 +127,7 @@ pub(super) fn run_pre_cut_heuristics(
         );
         return;
     }
-    let scale = heur_time_scale(env);
+    let pre_cut_work = root_heur_work_cap(iter.root_lp_work, 1);
     let best_min_snap = st.inc.min_obj();
     let has_cont = iter.has_continuous;
     run_root_lp_heur(
@@ -152,10 +141,9 @@ pub(super) fn run_pre_cut_heuristics(
         ),
         (
             true,
-            0.12 * scale,
             env.config.seed.wrapping_add(u64::from(restart_idx) * 31),
             best_min_snap,
-            None,
+            pre_cut_work,
         ),
         |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, true, iters),
     );
@@ -163,10 +151,7 @@ pub(super) fn run_pre_cut_heuristics(
         || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
         |orig_db| orig_db.to_min(env.orig_problem.obj_sense).value(),
     );
-    for (mode, steps, cap_s, seed_off) in [
-        (0u8, 200usize, 0.12 * scale, 0u64),
-        (DIVE_MODE_COEFF_LOCK, 260, 0.14 * scale, 11),
-    ] {
+    for (mode, steps, seed_off) in [(0u8, 200usize, 0u64), (DIVE_MODE_COEFF_LOCK, 260, 11)] {
         if let Some(best_min) = st.inc.min_obj() {
             if relative_gap(best_min, cur_min_dual) <= 0.05 {
                 break;
@@ -175,7 +160,6 @@ pub(super) fn run_pre_cut_heuristics(
                 continue;
             }
         }
-        let pre_cut_work = root_heur_work_cap(iter.root_lp_work, 1);
         run_root_lp_heur(
             env,
             st,
@@ -187,10 +171,9 @@ pub(super) fn run_pre_cut_heuristics(
             ),
             (
                 true,
-                cap_s,
                 env.config.seed.wrapping_add(seed_off),
                 None,
-                Some(pre_cut_work),
+                pre_cut_work,
             ),
             |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, steps, iters),
         );
@@ -203,9 +186,8 @@ pub(super) fn run_pre_cut_heuristics(
             st,
             iter,
             (restart_idx, HeurPhase::RootPreCut),
-            0.10 * scale,
             20,
-            None,
+            pre_cut_work,
         );
     }
     st.metrics
@@ -260,13 +242,6 @@ fn run_root_diving_phase(
     restart_idx: u32,
     available: u64,
 ) {
-    let scale = heur_time_scale(env);
-    let time_limit_s = sanitize_heur_time_limit_s(env.config.time_limit_s);
-    let max_dive_budget = if restart_idx == 0 {
-        (time_limit_s * 0.16).clamp(0.05, 0.8 * scale)
-    } else {
-        (time_limit_s * 0.06).clamp(0.03, 0.25 * scale)
-    };
     let has_tight_inc = st
         .inc
         .min_obj()
@@ -280,9 +255,11 @@ fn run_root_diving_phase(
     let phase_work_deadline = crate::work::current().saturating_add(available);
     let mut zero_yield_post_inc_dives = 0u8;
     for &mode in modes {
-        let rem_total = env.budget.remaining_secs();
         let rem_work = phase_work_deadline.saturating_sub(crate::work::current());
-        if rem_total <= 0.05 || rem_work == 0 || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        if rem_work == 0
+            || env.budget.is_stopped()
+            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        {
             break;
         }
         let cur_tight_inc = st
@@ -295,7 +272,6 @@ fn run_root_diving_phase(
         if st.root_bound_fathoms() {
             break;
         }
-        let slice_s = (max_dive_budget / (modes.len() as f64)).min(rem_total * 0.5);
         let dive_steps = if mode == DIVE_MODE_COEFF_LOCK && !cur_tight_inc {
             320
         } else {
@@ -310,7 +286,7 @@ fn run_root_diving_phase(
             st,
             iter,
             (Component::Diving, HeurPhase::RootPostCut, "root:diving"),
-            (false, slice_s, seed, None, Some(rem_work)),
+            (false, seed, None, rem_work),
             |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, dive_steps, iters),
         );
         if improved {
@@ -325,32 +301,22 @@ pub(super) fn run_root_feas_pump(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
-    scale: f64,
-    work_cap_override: Option<u64>,
+    work_cap: u64,
 ) {
-    let rem_fp = env.budget.remaining_secs();
     if st.inc.min_obj().is_some()
-        || work_cap_override == Some(0)
-        || rem_fp <= 0.25
+        || work_cap == 0
+        || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
         return;
     }
-    let fp_cap = (rem_fp * 0.12).min(0.35 * scale);
-    let work_cap = work_cap_override.unwrap_or_else(|| root_heur_work_cap(iter.root_lp_work, 3));
-    let _work_guard = work_cap_override.map(crate::work::WorkStopGuard::new);
+    let _work_guard = crate::work::WorkStopGuard::new(work_cap);
     run_root_lp_heur(
         env,
         st,
         iter,
         (Component::Diving, HeurPhase::RootPostCut, "root:feas_pump"),
-        (
-            false,
-            fp_cap,
-            env.config.seed.wrapping_add(919),
-            None,
-            Some(work_cap),
-        ),
+        (false, env.config.seed.wrapping_add(919), None, work_cap),
         |ctx, solver, iters| try_feasibility_pump(ctx, solver, 40, iters),
     );
 }
@@ -360,29 +326,26 @@ pub(super) fn run_root_rins_dive(
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
-    work_cap_override: Option<u64>,
+    work_cap: u64,
 ) {
-    if work_cap_override == Some(0) {
+    if work_cap == 0 {
         return;
     }
     let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
-    let rem_total = env.budget.remaining_secs();
-    if rem_total <= 0.1
+    if env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || st.root_bound_fathoms()
     {
         return;
     }
-    let scale = heur_time_scale(env);
     let best_min_snap = st.inc.min_obj();
     let seed = env
         .config
         .seed
         .wrapping_add(99 + u64::from(restart_idx) * 29);
-    let rins_work = work_cap_override.unwrap_or_else(|| root_heur_work_cap(iter.root_lp_work, 3));
-    let _work_guard = work_cap_override.map(crate::work::WorkStopGuard::new);
+    let _work_guard = crate::work::WorkStopGuard::new(work_cap);
     run_root_lp_heur(
         env,
         st,
@@ -392,13 +355,7 @@ pub(super) fn run_root_rins_dive(
             HeurPhase::RootPostCut,
             "root:rins_dive",
         ),
-        (
-            false,
-            (rem_total * 0.1).min(0.25 * scale),
-            seed,
-            best_min_snap,
-            Some(rins_work),
-        ),
+        (false, seed, best_min_snap, work_cap),
         |ctx, solver, iters| try_rins_dive(ctx, solver, &inc_sol, iters),
     );
 }

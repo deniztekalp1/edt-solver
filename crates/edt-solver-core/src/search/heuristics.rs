@@ -260,7 +260,7 @@ fn repair_rounded_candidate(
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if ctx.max_repair_iters == 0
-        || ctx.budget.remaining_secs() <= 0.02
+        || ctx.budget.is_stopped()
         || ctx.budget.lp_iters_exceeded(*lp_iters_used)
     {
         return None;
@@ -286,10 +286,9 @@ fn repair_rounded_candidate(
     if max_iters == 0 {
         return None;
     }
-    let per_strat_s = (ctx.budget.remaining_secs() * 0.5).max(0.25);
     let cfg = LpConfig {
         max_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(per_strat_s),
+        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
         dual_obj_cutoff: cutoff,
         skip_safe_dual: true,
@@ -318,7 +317,7 @@ pub fn try_rounding_heuristic(
     enable_shifted_rounding: bool,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    if ctx.budget.remaining_secs() <= 0.005 || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
+    if ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
 
@@ -430,7 +429,7 @@ pub fn polish_binary_incumbent(
     lean_solver: &mut DualSimplexSolver,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
-    if ctx.budget.remaining_secs() <= 0.01 || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
+    if ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
         return None;
     }
 
@@ -459,9 +458,7 @@ pub fn polish_binary_incumbent(
     }
     let base_cfg = LpConfig {
         max_iters: base_max_iters,
-        time_limit_s: ctx
-            .budget
-            .lp_time_limit_s((ctx.budget.remaining_secs() * 0.25).max(0.01)),
+        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
         skip_safe_dual: true,
         ..LpConfig::default()

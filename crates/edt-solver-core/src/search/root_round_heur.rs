@@ -217,7 +217,7 @@ impl<'a> InterRoundHeurView<'a> {
             .params
             .env
             .budget
-            .sub_budget_with_work(0.08, run.work_cap);
+            .sub_budget_with_work(f64::INFINITY, run.work_cap);
         let ctx = HeurCtx {
             orig_problem: self.params.env.orig_problem,
             reduced: self.params.reduced,

@@ -916,7 +916,7 @@ pub(super) fn try_lp_continuous_repair(
 ) -> Option<(f64, f64, Vec<f64>, Vec<f64>)> {
     let (budget, lp) = (input.cfg.budget, input.lp);
     let max_iters = budget.remaining_lp_iters(*lp_iters, 10_000) as u64;
-    if max_iters == 0 || budget.remaining_secs() <= 0.02 || budget.lp_iters_exceeded(*lp_iters) {
+    if max_iters == 0 || budget.is_stopped() || budget.lp_iters_exceeded(*lp_iters) {
         return None;
     }
     let (mut fix_lb, mut fix_ub) = (input.cur_lb.to_vec(), input.cur_ub.to_vec());
@@ -928,7 +928,7 @@ pub(super) fn try_lp_continuous_repair(
     }
     let lp_cfg = LpConfig {
         max_iters,
-        time_limit_s: budget.lp_time_limit_s(0.25),
+        time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         skip_safe_dual: true,
         ..LpConfig::default()
