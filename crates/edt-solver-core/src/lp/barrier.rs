@@ -8,7 +8,9 @@ use crate::lp::barrier_step::{
     BarrierIterates, BarrierStep, max_step_lengths, max_step_lengths_sum, mehrotra_starting_point,
     project_comp_delta, trial_mu,
 };
-use crate::lp::cholesky::{CholeskyError, DEFAULT_MAX_FACTOR_NNZ, NormalEqView, SparseCholesky};
+use crate::lp::cholesky::{
+    CholeskyError, DEFAULT_MAX_FACTOR_NNZ, NormalEqView, SparseCholesky, SymbolicCost,
+};
 use crate::lp::model::ScaledLpModel;
 
 const STEP_FRAC: f64 = 0.9995;
@@ -16,6 +18,25 @@ const MIN_VAR_FLOOR: f64 = 1e-16;
 const THETA_MIN: f64 = 1e-13;
 const THETA_MAX: f64 = 1e12;
 const DIVERGE_LIMIT: f64 = 1e15;
+
+/// Estimates symbolic normal-equation Cholesky fill, flop count, and dense-tail size
+/// deterministically before allocating numeric factor buffers.
+#[must_use]
+pub fn estimate_normal_eq_cost(
+    lp: &LpProblem,
+    use_scaling: bool,
+    max_factor_nnz: usize,
+) -> Option<SymbolicCost> {
+    let model = ScaledLpModel::from_lp_with_scaling(lp, use_scaling);
+    let std_lp = StdFormLp::from_scaled(&model)?;
+    SparseCholesky::estimate_normal_eq_cost(
+        std_lp.m,
+        &std_lp.col_starts,
+        &std_lp.col_rows,
+        max_factor_nnz,
+    )
+    .ok()
+}
 
 #[derive(Debug, Clone)]
 pub struct BarrierConfig {

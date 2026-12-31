@@ -7,12 +7,42 @@ pub(crate) const MAX_DENSE_COLS: usize = 64;
 pub(crate) const MIN_DIAG_FLOOR: f64 = 1e-12;
 pub(crate) const NONE: usize = usize::MAX;
 
+pub(crate) fn mmd_work_cap(max_factor_nnz: usize) -> u64 {
+    (max_factor_nnz as u64)
+        .saturating_mul(25)
+        .clamp(20_000_000, 120_000_000)
+}
+
 /// Computes a deterministic fill-reducing Minimum-Degree permutation via quotient-graph absorption.
 #[must_use]
 pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    order_mmd_bounded(m, adj, u64::MAX).unwrap_or_else(|_| (0..m).collect())
+}
+
+/// Computes a deterministic Minimum-Degree permutation bounded by `work_cap` work units.
+///
+/// Charges `crate::work::add` as elimination progresses and returns
+/// [`CholeskyError::FactorTooLarge`] if symbolic work exceeds `work_cap` or the
+/// global work stop is reached.
+///
+/// # Errors
+/// Returns [`CholeskyError::FactorTooLarge`] when ordering work exceeds `work_cap`
+/// or the active work stop.
+pub fn order_mmd_bounded(
+    m: usize,
+    adj: &[Vec<usize>],
+    work_cap: u64,
+) -> Result<Vec<usize>, CholeskyError> {
     if m == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let init_edges: u64 = adj.iter().map(|v| v.len() as u64).sum();
+    let mut work = (m as u64).saturating_add(init_edges);
+    crate::work::add(work);
+    if work > work_cap || crate::work::stop_reached() {
+        return Err(CholeskyError::FactorTooLarge);
+    }
+
     let mut eliminated = vec![false; m];
     let mut var_adj: Vec<Vec<usize>> = adj.to_vec();
     let mut var_elems: Vec<Vec<usize>> = vec![Vec::new(); m];
@@ -26,6 +56,7 @@ pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     let mut mark = vec![0u32; m];
     let mut stamp = 0u32;
     let mut perm = Vec::with_capacity(m);
+    let mut pending_work = 0u64;
 
     while perm.len() < m {
         let Some(Reverse((d, u))) = heap.pop() else {
@@ -51,12 +82,14 @@ pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
                 reach.push(w);
             }
         }
+        pending_work = pending_work.saturating_add(var_adj[u].len() as u64 + 1);
         var_adj[u].clear();
         for &e in &var_elems[u] {
             if elem_absorbed[e] {
                 continue;
             }
             elem_absorbed[e] = true;
+            pending_work = pending_work.saturating_add(elem_vars[e].len() as u64 + 1);
             for &w in &elem_vars[e] {
                 if !eliminated[w] && mark[w] != stamp {
                     mark[w] = stamp;
@@ -66,6 +99,9 @@ pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
             elem_vars[e].clear();
         }
         var_elems[u].clear();
+        if flush_mmd_work(&mut work, &mut pending_work, work_cap, false).is_err() {
+            return Err(CholeskyError::FactorTooLarge);
+        }
 
         if reach.is_empty() {
             continue;
@@ -78,6 +114,8 @@ pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
 
         for idx in 0..r_len {
             let w = elem_vars[e_new][idx];
+            let op_cost = (var_adj[w].len() + var_elems[w].len() + 2) as u64;
+            pending_work = pending_work.saturating_add(op_cost);
             var_adj[w].retain(|&x| !eliminated[x] && mark[x] != stamp);
             var_elems[w].retain(|&e| !elem_absorbed[e]);
             var_elems[w].push(e_new);
@@ -88,14 +126,43 @@ pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
                     d_w += elem_vars[e].len().saturating_sub(1);
                 }
             }
+            pending_work = pending_work.saturating_add(var_elems[w].len() as u64);
             d_w = d_w.min(rem_nodes);
             if d_w != deg[w] {
                 deg[w] = d_w;
                 heap.push(Reverse((d_w, w)));
             }
+            if flush_mmd_work(&mut work, &mut pending_work, work_cap, false).is_err() {
+                return Err(CholeskyError::FactorTooLarge);
+            }
         }
     }
-    perm
+    let _ = flush_mmd_work(&mut work, &mut pending_work, work_cap, true);
+    Ok(perm)
+}
+
+#[inline]
+fn flush_mmd_work(
+    work: &mut u64,
+    pending: &mut u64,
+    work_cap: u64,
+    force: bool,
+) -> Result<(), CholeskyError> {
+    if work.saturating_add(*pending) > work_cap {
+        crate::work::add(*pending);
+        *work = work.saturating_add(*pending);
+        *pending = 0;
+        return Err(CholeskyError::FactorTooLarge);
+    }
+    if force || *pending >= 4096 {
+        crate::work::add(*pending);
+        *work = work.saturating_add(*pending);
+        *pending = 0;
+        if crate::work::stop_reached() {
+            return Err(CholeskyError::FactorTooLarge);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn split_dense_columns(
@@ -154,39 +221,84 @@ pub(crate) fn build_normal_adj(
     let mut mark = vec![NONE; m];
     let mut total_edges = 0usize;
     let edge_cap = max_factor_nnz.saturating_mul(2);
+    let mut work = 0u64;
+    let work_cap = (max_factor_nnz as u64).saturating_mul(40).max(40_000_000);
 
     for r in 0..m {
         mark[r] = r;
         for &s_idx in &row_cols[r] {
             let orig_c = sparse_cols[s_idx];
-            for &r2 in &col_rows[col_starts[orig_c]..col_starts[orig_c + 1]] {
+            let slice = &col_rows[col_starts[orig_c]..col_starts[orig_c + 1]];
+            work = work.saturating_add(slice.len() as u64);
+            for &r2 in slice {
                 if mark[r2] != r {
                     mark[r2] = r;
                     adj[r].push(r2);
                 }
             }
+            if work > work_cap {
+                crate::work::add(work);
+                return Err(CholeskyError::FactorTooLarge);
+            }
         }
         total_edges = total_edges.saturating_add(adj[r].len());
         if total_edges > edge_cap {
+            crate::work::add(work);
             return Err(CholeskyError::FactorTooLarge);
         }
     }
+    crate::work::add(work);
     Ok(adj)
+}
+
+pub(crate) struct SymbolicCounts {
+    pub(crate) parent: Vec<usize>,
+    pub(crate) col_counts: Vec<usize>,
+    pub(crate) upper: Vec<Vec<usize>>,
+    pub(crate) total_l_nnz: usize,
+    pub(crate) est_flops: u64,
+    pub(crate) dense_tail: usize,
 }
 
 pub(crate) struct SymbolicPattern {
     pub(crate) parent: Vec<usize>,
     pub(crate) l_col_starts: Vec<usize>,
     pub(crate) l_col_rows: Vec<usize>,
+    pub(crate) l_contig_from: Vec<usize>,
+    pub(crate) total_l_nnz: usize,
+    pub(crate) est_flops: u64,
+    pub(crate) dense_tail: usize,
+    pub(crate) tail_dim: usize,
 }
 
-pub(crate) fn symbolic_etree_and_l(
+pub(crate) fn compute_est_flops(col_counts: &[usize]) -> u64 {
+    let mut flops = 0u64;
+    for &len in col_counts {
+        let l = len as u64;
+        flops = flops.saturating_add(l.saturating_mul(l + 1) / 2);
+    }
+    flops
+}
+
+pub(crate) fn compute_dense_tail(m: usize, col_counts: &[usize]) -> usize {
+    let mut dense_tail = 0usize;
+    for j in (0..m).rev() {
+        if col_counts[j] == m - 1 - j {
+            dense_tail += 1;
+        } else {
+            break;
+        }
+    }
+    dense_tail
+}
+
+pub(crate) fn symbolic_etree_and_counts(
     m: usize,
     perm: &[usize],
     inv_perm: &[usize],
     adj: &[Vec<usize>],
     max_factor_nnz: usize,
-) -> Result<SymbolicPattern, CholeskyError> {
+) -> Result<SymbolicCounts, CholeskyError> {
     let mut upper: Vec<Vec<usize>> = vec![Vec::new(); m];
     for k in 0..m {
         let orig = perm[k];
@@ -226,6 +338,7 @@ pub(crate) fn symbolic_etree_and_l(
                 col_counts[j] += 1;
                 total_l_nnz += 1;
                 if total_l_nnz > max_factor_nnz {
+                    crate::work::add((m + total_l_nnz) as u64);
                     return Err(CholeskyError::FactorTooLarge);
                 }
                 j = parent[j];
@@ -233,30 +346,83 @@ pub(crate) fn symbolic_etree_and_l(
         }
     }
 
+    let est_flops = compute_est_flops(&col_counts);
+    let dense_tail = compute_dense_tail(m, &col_counts);
+    crate::work::add((m + total_l_nnz) as u64);
+    Ok(SymbolicCounts {
+        parent,
+        col_counts,
+        upper,
+        total_l_nnz,
+        est_flops,
+        dense_tail,
+    })
+}
+
+pub(crate) fn symbolic_etree_and_l(
+    m: usize,
+    perm: &[usize],
+    inv_perm: &[usize],
+    adj: &[Vec<usize>],
+    max_factor_nnz: usize,
+    dense_tail_min: usize,
+) -> Result<SymbolicPattern, CholeskyError> {
+    let counts = symbolic_etree_and_counts(m, perm, inv_perm, adj, max_factor_nnz)?;
+    let tail_dim = if counts.dense_tail >= dense_tail_min {
+        counts.dense_tail
+    } else {
+        0
+    };
+    let tail_start = m - tail_dim;
+
     let mut l_col_starts = vec![0usize; m + 1];
-    for j in 0..m {
-        l_col_starts[j + 1] = l_col_starts[j] + col_counts[j];
+    for j in 0..tail_start {
+        l_col_starts[j + 1] = l_col_starts[j] + counts.col_counts[j];
     }
-    let mut l_col_rows = vec![0usize; total_l_nnz];
-    let mut cursor = l_col_starts[..m].to_vec();
-    flag.fill(NONE);
-    for (k, cols) in upper.iter().enumerate() {
+    let sparse_l_nnz = l_col_starts[tail_start];
+    for j in tail_start..m {
+        l_col_starts[j + 1] = sparse_l_nnz;
+    }
+
+    let mut l_col_rows = vec![0usize; sparse_l_nnz];
+    let mut cursor = l_col_starts[..tail_start].to_vec();
+    let mut flag = vec![NONE; m];
+    for (k, cols) in counts.upper.iter().enumerate() {
         flag[k] = k;
         for &i in cols {
             let mut j = i;
-            while j != NONE && flag[j] != k {
+            while j < tail_start && flag[j] != k {
                 flag[j] = k;
                 l_col_rows[cursor[j]] = k;
                 cursor[j] += 1;
-                j = parent[j];
+                j = counts.parent[j];
             }
         }
     }
 
+    let mut l_contig_from = vec![0usize; tail_start];
+    for j in 0..tail_start {
+        let start = l_col_starts[j];
+        let end = l_col_starts[j + 1];
+        let mut c = end;
+        if start < end {
+            c = end - 1;
+            while c > start && l_col_rows[c - 1] + 1 == l_col_rows[c] {
+                c -= 1;
+            }
+        }
+        l_contig_from[j] = c;
+    }
+
     Ok(SymbolicPattern {
-        parent,
+        parent: counts.parent,
         l_col_starts,
         l_col_rows,
+        l_contig_from,
+        total_l_nnz: counts.total_l_nnz,
+        est_flops: counts.est_flops,
+        dense_tail: counts.dense_tail,
+        tail_dim,
     })
 }
 
@@ -335,6 +501,54 @@ pub(crate) fn extract_dense_csc(
         starts.push(rows.len());
     }
     (starts, rows, vals)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PermutedNormal {
+    pub(crate) sparse_cols: Vec<usize>,
+    pub(crate) pa_col_starts: Vec<usize>,
+    pub(crate) pa_col_rows: Vec<usize>,
+    pub(crate) pa_col_vals: Vec<f64>,
+    pub(crate) pa_row_starts: Vec<usize>,
+    pub(crate) pa_row_cols: Vec<usize>,
+    pub(crate) pa_row_vals: Vec<f64>,
+}
+
+impl PermutedNormal {
+    pub(crate) fn empty(m: usize) -> Self {
+        Self {
+            sparse_cols: Vec::new(),
+            pa_col_starts: vec![0],
+            pa_col_rows: Vec::new(),
+            pa_col_vals: Vec::new(),
+            pa_row_starts: vec![0; m + 1],
+            pa_row_cols: Vec::new(),
+            pa_row_vals: Vec::new(),
+        }
+    }
+
+    pub(crate) fn build(
+        m: usize,
+        sparse_cols: Vec<usize>,
+        inv_perm: &[usize],
+        col_starts: &[usize],
+        col_rows: &[usize],
+        col_vals: &[f64],
+    ) -> Self {
+        let (pa_col_starts, pa_col_rows, pa_col_vals) =
+            build_permuted_csc(&sparse_cols, inv_perm, col_starts, col_rows, col_vals);
+        let (pa_row_starts, pa_row_cols, pa_row_vals) =
+            csc_to_csr(m, &pa_col_starts, &pa_col_rows, &pa_col_vals);
+        Self {
+            sparse_cols,
+            pa_col_starts,
+            pa_col_rows,
+            pa_col_vals,
+            pa_row_starts,
+            pa_row_cols,
+            pa_row_vals,
+        }
+    }
 }
 
 pub(crate) fn dense_ldl_factor(

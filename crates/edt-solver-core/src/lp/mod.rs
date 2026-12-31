@@ -5,6 +5,7 @@ mod barrier_std;
 mod barrier_step;
 pub mod basis_compact;
 pub mod cholesky;
+mod cholesky_dense;
 mod cholesky_sym;
 mod crash;
 pub mod crossover;
