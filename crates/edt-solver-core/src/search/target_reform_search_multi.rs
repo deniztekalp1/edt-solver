@@ -6,7 +6,7 @@ use crate::search::target_reform_search::{
 struct MultiSearchCtx<'a> {
     master: &'a ProjectedMaster,
     rem: Vec<usize>,
-    cov: Vec<i64>,
+    cov: Vec<i128>,
     chosen: Vec<Vec<usize>>,
     visits: usize,
     work_acc: u64,
@@ -15,20 +15,20 @@ struct MultiSearchCtx<'a> {
 }
 
 struct BoundsSummary {
-    min_oc: Vec<Vec<i64>>,
-    max_oc: Vec<Vec<i64>>,
-    min_rem: Vec<i64>,
-    max_rem: Vec<i64>,
+    min_oc: Vec<Vec<i128>>,
+    max_oc: Vec<Vec<i128>>,
+    min_rem: Vec<i128>,
+    max_rem: Vec<i128>,
 }
 
 impl MultiSearchCtx<'_> {
     fn propagate_bounds(&self, elig: &mut [BitSet]) -> Option<BoundsSummary> {
         let num_o = self.master.orbits.len();
         let num_c = self.master.cross_bounds.len();
-        let mut min_oc = vec![vec![0_i64; num_c]; num_o];
-        let mut max_oc = vec![vec![0_i64; num_c]; num_o];
-        let mut min_rem = vec![0_i64; num_c];
-        let mut max_rem = vec![0_i64; num_c];
+        let mut min_oc = vec![vec![0_i128; num_c]; num_o];
+        let mut max_oc = vec![vec![0_i128; num_c]; num_o];
+        let mut min_rem = vec![0_i128; num_c];
+        let mut max_rem = vec![0_i128; num_c];
 
         for _pass in 0..2 {
             let mut changed = false;
@@ -39,8 +39,8 @@ impl MultiSearchCtx<'_> {
                 if elig[o].is_empty() {
                     return None;
                 }
-                min_oc[o].fill(i64::MAX);
-                max_oc[o].fill(i64::MIN);
+                min_oc[o].fill(i128::MAX);
+                max_oc[o].fill(i128::MIN);
                 elig[o].for_each_one(|p| {
                     let sig = &self.master.contrib[o][p];
                     for c in 0..num_c {
@@ -51,10 +51,10 @@ impl MultiSearchCtx<'_> {
             }
 
             for c in 0..num_c {
-                let (mut mn, mut mx) = (0_i64, 0_i64);
+                let (mut mn, mut mx) = (0_i128, 0_i128);
                 for o in 0..num_o {
                     if self.rem[o] > 0 {
-                        let r_i = i64::try_from(self.rem[o]).unwrap_or(i64::MAX);
+                        let r_i = i128::try_from(self.rem[o]).unwrap_or(i128::MAX);
                         mn = mn.saturating_add(r_i.saturating_mul(min_oc[o][c]));
                         mx = mx.saturating_add(r_i.saturating_mul(max_oc[o][c]));
                     }
@@ -118,7 +118,7 @@ impl MultiSearchCtx<'_> {
         if self.master.nonneg_lb_rows.is_empty() {
             return true;
         }
-        let mut need_sum = 0_i64;
+        let mut need_sum = 0_i128;
         for &c in &self.master.nonneg_lb_rows {
             if let Some(lb) = self.master.cross_bounds[c].lhs
                 && self.cov[c] < lb
@@ -126,10 +126,10 @@ impl MultiSearchCtx<'_> {
                 need_sum = need_sum.saturating_add(lb - self.cov[c]);
             }
         }
-        let mut cap_sum = 0_i64;
+        let mut cap_sum = 0_i128;
         for (o, &r) in self.rem.iter().enumerate() {
             if r > 0 {
-                let r_i = i64::try_from(r).unwrap_or(i64::MAX);
+                let r_i = i128::try_from(r).unwrap_or(i128::MAX);
                 cap_sum =
                     cap_sum.saturating_add(r_i.saturating_mul(self.master.max_nonneg_lb_sum[o]));
             }
@@ -328,7 +328,7 @@ pub(super) fn solve_single_orbit_unit(
     let np = master.orbits[0].num_patterns;
     let mut ctx = UnitSearchCtx {
         master,
-        cov: vec![0_i64; master.cross_bounds.len()],
+        cov: vec![0_i128; master.cross_bounds.len()],
         chosen: Vec::with_capacity(mult),
         visits: 0,
         work_acc: 0,
@@ -350,7 +350,7 @@ pub(super) fn solve_single_orbit_unit(
 
 struct UnitSearchCtx<'a> {
     master: &'a ProjectedMaster,
-    cov: Vec<i64>,
+    cov: Vec<i128>,
     chosen: Vec<usize>,
     visits: usize,
     work_acc: u64,
@@ -399,16 +399,16 @@ impl UnitSearchCtx<'_> {
             return SearchStep::Infeasible;
         }
 
-        let rem_i64 = i64::try_from(rem).unwrap_or(i64::MAX);
+        let rem_i128 = i128::try_from(rem).unwrap_or(i128::MAX);
         let mut best_c = None;
         let mut best_cnt = usize::MAX;
-        let mut need_sum = 0_i64;
+        let mut need_sum = 0_i128;
         for (c, cb) in self.master.cross_bounds.iter().enumerate() {
             if let Some(lb) = cb.lhs
                 && self.cov[c] < lb
             {
                 let need = lb - self.cov[c];
-                if need > rem_i64 {
+                if need > rem_i128 {
                     return SearchStep::Infeasible;
                 }
                 need_sum = need_sum.saturating_add(need);
@@ -422,7 +422,7 @@ impl UnitSearchCtx<'_> {
                 }
             }
         }
-        if need_sum > rem_i64.saturating_mul(self.master.max_nonneg_lb_sum[0]) {
+        if need_sum > rem_i128.saturating_mul(self.master.max_nonneg_lb_sum[0]) {
             return SearchStep::Infeasible;
         }
 
@@ -480,7 +480,7 @@ pub(super) fn solve_multi_orbit_general(
     let mut ctx = MultiSearchCtx {
         master,
         rem,
-        cov: vec![0_i64; master.cross_bounds.len()],
+        cov: vec![0_i128; master.cross_bounds.len()],
         chosen,
         visits: 0,
         work_acc: 0,

@@ -135,8 +135,8 @@ pub enum ProjectedSearchResult {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MergedCross {
-    pub(crate) lhs: Option<i64>,
-    pub(crate) rhs: Option<i64>,
+    pub(crate) lhs: Option<i128>,
+    pub(crate) rhs: Option<i128>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,11 +145,11 @@ pub struct ProjectedMaster {
     trivially_infeasible: bool,
     pub(super) orbits: Vec<Orbit>,
     pub(super) cross_bounds: Vec<MergedCross>,
-    pub(super) contrib: Vec<Vec<Vec<i64>>>,
+    pub(super) contrib: Vec<Vec<Vec<i128>>>,
     pub(super) pos_mask: Vec<Vec<BitSet>>,
     all_unit_01: bool,
     pub(super) nonneg_lb_rows: Vec<usize>,
-    pub(super) max_nonneg_lb_sum: Vec<i64>,
+    pub(super) max_nonneg_lb_sum: Vec<i128>,
     pub(super) intra_compat: Vec<Option<Vec<BitSet>>>,
     pub(super) inter_compat: Vec<Vec<Option<Vec<BitSet>>>>,
 }
@@ -162,7 +162,7 @@ pub(super) enum SearchStep {
 }
 
 pub(crate) type CrossTermsKey = Vec<(usize, u8, i64)>;
-type CrossBoundPair = (Option<i64>, Option<i64>);
+type CrossBoundPair = (Option<i128>, Option<i128>);
 type CompatMatrix = Option<Vec<BitSet>>;
 type CompatTable = Vec<Vec<CompatMatrix>>;
 type OrbitPartition = (Vec<Vec<usize>>, Vec<CompatMatrix>);
@@ -208,10 +208,10 @@ pub(crate) fn merge_cross_rows(
     let mut merged_map: BTreeMap<CrossTermsKey, CrossBoundPair> = BTreeMap::new();
     for cr in cross_rows {
         let entry = merged_map.entry(cr.terms.clone()).or_insert((None, None));
-        if let Some(lb) = cr.lhs {
+        if let Some(lb) = cr.lhs.map(i128::from) {
             entry.0 = Some(entry.0.map_or(lb, |prev| prev.max(lb)));
         }
-        if let Some(ub) = cr.rhs {
+        if let Some(ub) = cr.rhs.map(i128::from) {
             entry.1 = Some(entry.1.map_or(ub, |prev| prev.min(ub)));
         }
     }
@@ -232,7 +232,7 @@ pub(crate) fn merge_cross_rows(
 struct CanonicalBlocks {
     pats: Vec<Vec<BlockPattern>>,
     orig_idx: Vec<Vec<usize>>,
-    sigs: Vec<Vec<Vec<i64>>>,
+    sigs: Vec<Vec<Vec<i128>>>,
 }
 
 fn canonicalize_block_patterns(
@@ -256,14 +256,14 @@ fn canonicalize_block_patterns(
     let mut sigs = Vec::with_capacity(num_blocks);
 
     for (b_id, raw_pats) in block_patterns.iter().enumerate() {
-        let mut items: Vec<(Vec<i64>, u64, usize)> = Vec::with_capacity(raw_pats.len());
+        let mut items: Vec<(Vec<i128>, u64, usize)> = Vec::with_capacity(raw_pats.len());
         for (orig_i, &pat) in raw_pats.iter().enumerate() {
-            let mut sig = vec![0_i64; num_cross];
+            let mut sig = vec![0_i128; num_cross];
             for (c_idx, terms) in block_cross_terms[b_id].iter().enumerate() {
-                let mut acc = 0_i64;
+                let mut acc = 0_i128;
                 for &(loc, coeff) in terms {
                     if ((pat.mask >> u32::from(loc)) & 1) != 0 {
-                        acc = acc.saturating_add(coeff);
+                        acc += i128::from(coeff);
                     }
                 }
                 sig[c_idx] = acc;
@@ -330,7 +330,7 @@ fn build_raw_compat(
     raw_compat
 }
 
-fn partition_orbits(canon_sigs: &[Vec<Vec<i64>>], raw_compat: &CompatTable) -> OrbitPartition {
+fn partition_orbits(canon_sigs: &[Vec<Vec<i128>>], raw_compat: &CompatTable) -> OrbitPartition {
     let num_blocks = canon_sigs.len();
     let mut orbit_blocks: Vec<Vec<usize>> = Vec::new();
     let mut orbit_intra: Vec<CompatMatrix> = Vec::new();
@@ -460,14 +460,14 @@ impl ProjectedMaster {
                 .then_some(c_idx)
             })
             .collect();
-        let max_nonneg_lb_sum: Vec<i64> = contrib
+        let max_nonneg_lb_sum: Vec<i128> = contrib
             .iter()
             .map(|o_c| {
                 o_c.iter()
                     .map(|sig| {
                         nonneg_lb_rows
                             .iter()
-                            .fold(0_i64, |acc, &c| acc.saturating_add(sig[c]))
+                            .fold(0_i128, |acc, &c| acc.saturating_add(sig[c]))
                     })
                     .max()
                     .unwrap_or(0)
@@ -526,5 +526,43 @@ impl ProjectedMaster {
             }
         }
         assignment
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_master_handles_large_i64_cross_row_cancellation() {
+        let big = 5_000_000_000_000_000_000_i64;
+        let pats = vec![
+            vec![BlockPattern { mask: 0b11 }],
+            vec![BlockPattern { mask: 0b1 }],
+        ];
+        let cross_ok = vec![CrossLinearRow {
+            orig_row: 0,
+            terms: vec![(0, 0, big), (0, 1, big), (1, 0, -big)],
+            lhs: Some(big),
+            rhs: Some(big),
+        }];
+        let budget = Budget::deterministic(None, None).with_work_limit(Some(100_000));
+        let master_ok = ProjectedMaster::build(&pats, &cross_ok, &[]);
+        assert!(matches!(
+            master_ok.solve(1_000, budget),
+            ProjectedSearchResult::Feasible(_)
+        ));
+
+        let cross_infeas = vec![CrossLinearRow {
+            orig_row: 0,
+            terms: vec![(0, 0, big), (0, 1, big), (1, 0, big)],
+            lhs: None,
+            rhs: Some(big),
+        }];
+        let master_infeas = ProjectedMaster::build(&pats, &cross_infeas, &[]);
+        assert!(matches!(
+            master_infeas.solve(1_000, budget),
+            ProjectedSearchResult::Infeasible { .. }
+        ));
     }
 }

@@ -7,9 +7,18 @@ use edt_solver_mps::read_mps_file;
 use std::path::PathBuf;
 
 fn locate_wachplan_mps() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("EDT_BENCH_INSTANCES") {
+        let p = PathBuf::from(dir).join("wachplan.mps.gz");
+        if p.exists() {
+            return Some(p);
+        }
+    }
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let local = manifest.join("../../benchmarks/cache/instances/wachplan.mps.gz");
-    local.exists().then_some(local)
+    let candidates = [
+        PathBuf::from("benchmarks/cache/instances/wachplan.mps.gz"),
+        manifest.join("../../benchmarks/cache/instances/wachplan.mps.gz"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
 }
 
 fn permute_and_rename(prob: &MipProblem, mut state: u64) -> MipProblem {

@@ -187,16 +187,13 @@ fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Optio
 
 fn pattern_satisfies_local_le(mask: u64, rows: &[LocalLeRow]) -> bool {
     for row in rows {
-        let mut lhs = 0_i64;
+        let mut lhs = 0_i128;
         for &(loc, coeff) in &row.terms {
             if ((mask >> u32::from(loc)) & 1) != 0 {
-                let Some(next) = lhs.checked_add(coeff) else {
-                    return false;
-                };
-                lhs = next;
+                lhs += i128::from(coeff);
             }
         }
-        if lhs > row.rhs {
+        if lhs > i128::from(row.rhs) {
             return false;
         }
     }
@@ -604,4 +601,25 @@ pub(crate) fn enumerate_all_blocks_patterns(
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_satisfies_local_le_handles_large_i64_cancellation_without_overflow() {
+        let big = 5_000_000_000_000_000_000_i64;
+        let row = LocalLeRow {
+            orig_row: 0,
+            sign: 1,
+            terms: vec![(0, big), (1, big), (2, -big)],
+            rhs: big,
+        };
+        assert!(pattern_satisfies_local_le(
+            0b111,
+            std::slice::from_ref(&row)
+        ));
+        assert!(!pattern_satisfies_local_le(0b011, &[row]));
+    }
 }

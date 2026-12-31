@@ -67,27 +67,27 @@ impl FastPairImp {
 }
 
 #[inline]
-fn cross_row_viol(row: &MergedCross, val: i64) -> i64 {
-    let mut v = 0_i64;
+fn cross_row_viol(row: &MergedCross, val: i128) -> i128 {
+    let mut v = 0_i128;
     if let Some(lb) = row.lhs
         && val < lb
     {
-        v += lb - val;
+        v = v.saturating_add(lb.saturating_sub(val));
     }
     if let Some(ub) = row.rhs
         && val > ub
     {
-        v += val - ub;
+        v = v.saturating_add(val.saturating_sub(ub));
     }
     v
 }
 
 #[inline]
-fn eval_block_cross_contrib(terms: &[(u8, i64)], mask: u64) -> i64 {
-    let mut acc = 0_i64;
+fn eval_block_cross_contrib(terms: &[(u8, i64)], mask: u64) -> i128 {
+    let mut acc = 0_i128;
     for &(loc, coeff) in terms {
         if ((mask >> u32::from(loc)) & 1) != 0 {
-            acc += coeff;
+            acc += i128::from(coeff);
         }
     }
     acc
@@ -148,19 +148,19 @@ impl RepairData {
         })
     }
 
-    fn compute_violations(&self, cov: &[i64], chosen: &[BlockPattern]) -> (i64, Vec<u32>) {
-        let mut cross_viol = 0_i64;
+    fn compute_violations(&self, cov: &[i128], chosen: &[BlockPattern]) -> (i128, Vec<u32>) {
+        let mut cross_viol = 0_i128;
         let mut viol_blocks = vec![0_u32; chosen.len()];
         for (c_idx, row) in self.cross_rows.iter().enumerate() {
             let v = cross_row_viol(row, cov[c_idx]);
             if v > 0 {
-                cross_viol += v;
+                cross_viol = cross_viol.saturating_add(v);
                 for &b in &self.row_blocks[c_idx] {
                     viol_blocks[b] += 1;
                 }
             }
         }
-        let mut pair_viol = 0_i64;
+        let mut pair_viol = 0_i128;
         for fp in &self.fast_pairs {
             if !fp.is_satisfied(chosen[fp.block_u].mask, chosen[fp.block_v].mask) {
                 pair_viol += 1;
@@ -168,7 +168,7 @@ impl RepairData {
                 viol_blocks[fp.block_v] += 2;
             }
         }
-        (cross_viol + 2 * pair_viol, viol_blocks)
+        (cross_viol.saturating_add(2 * pair_viol), viol_blocks)
     }
 }
 
@@ -177,7 +177,7 @@ struct MoveEvalCtx<'a> {
     pools: &'a [Vec<BlockPattern>],
     chosen_idx: Vec<usize>,
     chosen: Vec<BlockPattern>,
-    cov: Vec<i64>,
+    cov: Vec<i128>,
     tabu_until: Vec<Vec<usize>>,
 }
 
@@ -205,7 +205,7 @@ impl MoveEvalCtx<'_> {
         &self,
         w: usize,
         old_idx: usize,
-        base_other_viol: i64,
+        base_other_viol: i128,
         step: usize,
         rng: &mut SplitMix64,
     ) -> (usize, usize) {
@@ -223,7 +223,7 @@ impl MoveEvalCtx<'_> {
             1
         };
 
-        let mut best_score = i64::MAX;
+        let mut best_score = i128::MAX;
         let mut best_cand = old_idx;
         let mut tie_count = 0usize;
 
@@ -233,12 +233,12 @@ impl MoveEvalCtx<'_> {
                 continue;
             }
             let cand_mask = pool[cand_i].mask;
-            let mut cv = 0_i64;
+            let mut cv = 0_i128;
             for (c_idx, terms) in &self.data.block_cross[w] {
                 let nv = self.cov[*c_idx] + eval_block_cross_contrib(terms, cand_mask);
-                cv += cross_row_viol(&self.data.cross_rows[*c_idx], nv);
+                cv = cv.saturating_add(cross_row_viol(&self.data.cross_rows[*c_idx], nv));
             }
-            let mut pv = 0_i64;
+            let mut pv = 0_i128;
             for &p_idx in &self.data.block_pairs[w] {
                 let fp = &self.data.fast_pairs[p_idx];
                 let sat = if fp.block_u == w {
@@ -250,9 +250,9 @@ impl MoveEvalCtx<'_> {
                     pv += 1;
                 }
             }
-            let cand_total = base_other_viol + cv + 2 * pv;
-            let tabu_pen = i64::from(cand_total > 0 && self.tabu_until[w][cand_i] > step);
-            let score = cand_total + tabu_pen;
+            let cand_total = base_other_viol.saturating_add(cv).saturating_add(2 * pv);
+            let tabu_pen = i128::from(cand_total > 0 && self.tabu_until[w][cand_i] > step);
+            let score = cand_total.saturating_add(tabu_pen);
             if score < best_score {
                 best_score = score;
                 best_cand = cand_i;
@@ -270,23 +270,27 @@ impl MoveEvalCtx<'_> {
         (best_cand, eval_count)
     }
 
-    fn apply_step(&mut self, w: usize, total_viol: i64, step: usize, rng: &mut SplitMix64) -> u64 {
+    fn apply_step(&mut self, w: usize, total_viol: i128, step: usize, rng: &mut SplitMix64) -> u64 {
         let old_idx = self.chosen_idx[w];
         let old_mask = self.chosen[w].mask;
 
-        let mut old_local_cross = 0_i64;
+        let mut old_local_cross = 0_i128;
         for (c_idx, terms) in &self.data.block_cross[w] {
-            old_local_cross += cross_row_viol(&self.data.cross_rows[*c_idx], self.cov[*c_idx]);
+            old_local_cross = old_local_cross.saturating_add(cross_row_viol(
+                &self.data.cross_rows[*c_idx],
+                self.cov[*c_idx],
+            ));
             self.cov[*c_idx] -= eval_block_cross_contrib(terms, old_mask);
         }
-        let mut old_local_pair = 0_i64;
+        let mut old_local_pair = 0_i128;
         for &p_idx in &self.data.block_pairs[w] {
             let fp = &self.data.fast_pairs[p_idx];
             if !fp.is_satisfied(self.chosen[fp.block_u].mask, self.chosen[fp.block_v].mask) {
                 old_local_pair += 1;
             }
         }
-        let base_other_viol = total_viol - (old_local_cross + 2 * old_local_pair);
+        let base_other_viol =
+            total_viol.saturating_sub(old_local_cross.saturating_add(2 * old_local_pair));
         let (best_cand, eval_count) = self.pick_best_move(w, old_idx, base_other_viol, step, rng);
         self.tabu_until[w][old_idx] = step + 5;
         self.chosen_idx[w] = best_cand;
@@ -320,7 +324,7 @@ fn repair_block_patterns(
             .map(|w| rng.gen_usize(pools[w].len()))
             .collect();
         let chosen: Vec<BlockPattern> = (0..num_blocks).map(|w| pools[w][chosen_idx[w]]).collect();
-        let mut cov = vec![0_i64; data.cross_rows.len()];
+        let mut cov = vec![0_i128; data.cross_rows.len()];
         for (w, pat) in chosen.iter().enumerate() {
             for (c_idx, terms) in &data.block_cross[w] {
                 cov[*c_idx] += eval_block_cross_contrib(terms, pat.mask);
@@ -335,7 +339,7 @@ fn repair_block_patterns(
             tabu_until: pools.iter().map(|p| vec![0; p.len()]).collect(),
         };
 
-        let mut best_viol = i64::MAX;
+        let mut best_viol = i128::MAX;
         let mut stale_steps = 0usize;
         for step in 1..=REPAIR_MAX_STEPS {
             if step.is_multiple_of(8) && budget.is_stopped() {
