@@ -18,7 +18,9 @@ use crate::search::obj_prop_clique::{
     run_root_obj_and_clique_rounds,
 };
 use crate::search::root::{RootEnv, RootIterData, RootState};
-use crate::search::submip::{RcFixInput, apply_root_reduced_cost_fixing};
+use crate::search::root_dual_archive::{
+    MultiDualRcFixInput, MultiDualRcOutcome, apply_multi_dual_root_rc_fixing,
+};
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
 use crate::search::types::{
     CutHook, CutHookArgs, SearchOutput, is_integer_feasible, round_min_dual, to_min_obj,
@@ -58,18 +60,37 @@ pub(super) fn run_root_rc_fix_loop(
             st.inc
                 .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         });
-        let rc_fixed = if let Some(exact_dual) = iter.root_sol.safe_dual_bound {
-            let rc_in = RcFixInput {
-                reduced: &st.reduced,
-                reduced_costs: &iter.root_sol.reduced_costs,
-                basis: &iter.root_sol.basis,
-                exact_dual,
-                orig_sense: env.orig_problem.obj_sense,
-                inc_min_obj: best_min,
-            };
-            apply_root_reduced_cost_fixing(&rc_in, &st.map, &mut iter.lp, dbg_better)
-        } else {
-            0
+        let rc_in = MultiDualRcFixInput {
+            model_generation: st.model_generation,
+            reduced: &st.reduced,
+            map: &st.map,
+            orig_sense: env.orig_problem.obj_sense,
+            min_obj_offset: st.inc.min_obj_offset(),
+            inc_min_obj: best_min,
+            current_sol: &iter.root_sol,
+        };
+        let rc_fixed = match apply_multi_dual_root_rc_fixing(
+            &mut st.dual_archive,
+            &rc_in,
+            &mut iter.lp,
+            dbg_better,
+        ) {
+            MultiDualRcOutcome::Fathomed => {
+                st.metrics
+                    .profiler
+                    .record(ProfileComponent::RootRcFix, rc_mark);
+                return Err(st.finish_root_bound_closed(&iter.lp, env.budget, true));
+            }
+            MultiDualRcOutcome::Fixed {
+                current_fixed,
+                extra_archived_fixed,
+            } => {
+                let total = current_fixed + extra_archived_fixed;
+                st.metrics.telemetry.search.root_rc_fixings += total as u64;
+                st.metrics.telemetry.search.root_rc_multi_dual_fixings +=
+                    extra_archived_fixed as u64;
+                total
+            }
         };
 
         let mut prop_lb = iter.lp.col_lb.clone();
@@ -239,6 +260,8 @@ fn resolve_rc_lp_step(
         LpStatus::Infeasible => Err(st.finish_root_bound_closed(&iter.lp, env.budget, true)),
         LpStatus::Optimal => {
             iter.root_sol = next_sol;
+            st.dual_archive
+                .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);
             if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
                 let mut polished = iter.root_sol.primal.clone();
                 polish_reduced_solution(&st.reduced, &mut polished);
@@ -321,6 +344,7 @@ fn run_rc_recut(
         shadow: st.shadow.as_mut(),
         final_lp: &mut final_lp,
         cut_cache: &mut st.cut_cache,
+        dual_archive: &mut st.dual_archive,
         model_generation: st.model_generation,
         cur_primal_bound: st.inc.primal_bound(),
         min_obj_offset: st.inc.min_obj_offset(),
@@ -399,6 +423,8 @@ fn handle_rc_recut_lp_result(
     }
     if after_c.status == LpStatus::Optimal {
         iter.root_sol = after_c;
+        st.dual_archive
+            .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);
         if let Some(db) = iter.root_sol.safe_dual_bound {
             let clamped = round_min_dual(
                 db.to_min(env.orig_problem.obj_sense).value(),
@@ -586,7 +612,139 @@ fn apply_root_restart_model(
     st.conflict_graph = None;
     st.model_generation = st.model_generation.wrapping_add(1);
     st.cut_cache.ensure_generation(st.model_generation, 0);
+    st.dual_archive
+        .ensure_generation(st.model_generation, st.reduced.num_vars());
     if let Some(shadow) = st.shadow.as_mut() {
         shadow.reset_for_new_model();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Budget;
+    use crate::cuts::RootCutCache;
+    use crate::lp::LpMethod;
+    use crate::presolve::{PresolveMap, PresolveOutput, PresolveStats};
+    use crate::problem::{MipProblem, ObjSense, VarType, Variable};
+    use crate::search::root_dual_archive::RootDualArchive;
+    use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
+    use crate::search::types::SearchConfig;
+    use crate::toggles::SolverToggles;
+    use crate::trace_log::TraceLog;
+
+    fn dummy_restart_output(kept: Variable) -> PresolveOutput {
+        PresolveOutput {
+            status: PresolveStatus::Reduced,
+            reduced: MipProblem::new(
+                "restart_after".to_string(),
+                "obj".to_string(),
+                ObjSense::Minimize,
+                0.0,
+                vec![kept],
+                Vec::new(),
+            ),
+            map: PresolveMap {
+                orig_num_vars: 2,
+                reduced_to_orig: vec![1],
+                fixed_values: vec![Some(0.0), None],
+                postsolve_ops: Vec::new(),
+            },
+            fixed_solution: None,
+            orig_lb: vec![0.0, 0.0],
+            orig_ub: vec![0.0, 1.0],
+            stats: PresolveStats::default(),
+            debug_sol: None,
+            binary_conflicts: Vec::new(),
+            block_proj_cert: None,
+        }
+    }
+
+    #[test]
+    fn root_restart_bumps_model_generation_and_clears_dual_archive() {
+        let bin = |name: &str, obj: f64| Variable {
+            name: name.to_string(),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+        let orig = MipProblem::new(
+            "restart_invalidation".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin("x0", 5.0), bin("x1", 3.0)],
+            Vec::new(),
+        );
+        let cfg = SearchConfig {
+            time_limit_s: 5.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+            lp_method: LpMethod::DualSimplex,
+            shadow_cut_pool: false,
+            initial_primal_cutoff: None,
+        };
+        let env = RootEnv {
+            orig_problem: &orig,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            obj_lattice: None,
+        };
+        let lp = LpProblem::from_mip(&orig, None, None);
+        let sol = DualSimplexSolver::new(&lp, true).solve_with_bounds(
+            &lp.col_lb,
+            &lp.col_ub,
+            None,
+            &LpConfig::default(),
+        );
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(sol.safe_dual_bound.is_some());
+
+        let mut trace = TraceLog::default();
+        let mut st = RootState {
+            reduced: orig.clone(),
+            map: PresolveMap {
+                orig_num_vars: 2,
+                reduced_to_orig: vec![0, 1],
+                fixed_values: vec![None; 2],
+                postsolve_ops: Vec::new(),
+            },
+            init_conflicts: Vec::new(),
+            inc: IncumbentTracker::default(),
+            metrics: SearchMetrics::start(),
+            trace: &mut trace,
+            root_min_dual: f64::NEG_INFINITY,
+            reduced_obj_lattice: None,
+            certified_root_min_dual: None,
+            best_root_cut_obj: f64::NEG_INFINITY,
+            debug_sol: None,
+            root_rc_fixed_any: false,
+            shadow: None,
+            model_generation: 0,
+            cut_cache: RootCutCache::default(),
+            dual_archive: RootDualArchive::new(true),
+            conflict_graph: None,
+            rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
+            block_proj_cert: None,
+        };
+        assert!(
+            st.dual_archive
+                .try_record(st.model_generation, &st.reduced, &lp, &sol)
+                .is_some()
+        );
+        assert_eq!(st.dual_archive.len(), 1);
+
+        apply_root_restart_model(&env, &mut st, dummy_restart_output(orig.vars[1].clone()));
+        assert_eq!(st.model_generation, 1);
+        assert!(st.dual_archive.is_empty());
     }
 }

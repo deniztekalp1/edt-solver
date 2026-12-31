@@ -52,6 +52,7 @@ mod restart;
 pub mod rins_two_round;
 mod root;
 mod root_dispatch;
+pub(crate) mod root_dual_archive;
 mod root_heur_budget;
 mod root_heuristics;
 mod root_local_mip;

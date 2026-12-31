@@ -13,6 +13,7 @@ use crate::cuts::{
 };
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, ReusableLp};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
+use crate::search::root_dual_archive::RootDualArchive;
 use crate::stats::{RootCutStopReason, SubsystemTelemetry};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
@@ -26,6 +27,7 @@ pub(crate) struct CutLoopProfileCtx<'a, 'b, 'c> {
     pub(crate) primal_orig: Option<f64>,
     pub(crate) shadow: Option<&'a mut ShadowCutPool>,
     pub(crate) final_lp: Option<&'a mut Option<ReusableLp>>,
+    pub(crate) dual_archive: Option<&'a mut RootDualArchive>,
     pub(crate) model_generation: u64,
     pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
     pub(crate) min_obj_offset: f64,
@@ -278,6 +280,9 @@ fn handle_cut_round_outcome(
     let (solver, sol, applied) = round_res;
     match sol.status {
         LpStatus::Optimal => {
+            if let Some(archive) = pctx.dual_archive.as_deref_mut() {
+                archive.try_record(pctx.model_generation, env.reduced, target.lp, &sol);
+            }
             let stop_reason = finish_optimal_round(
                 opt_ctx,
                 (target.lp, target.basis),
@@ -802,6 +807,7 @@ mod tests {
             primal_orig: None,
             shadow: None,
             final_lp: None,
+            dual_archive: None,
             model_generation: 0,
             cur_primal_bound: None,
             min_obj_offset: 0.0,
@@ -875,6 +881,7 @@ mod tests {
             primal_orig: None,
             shadow: None,
             final_lp: None,
+            dual_archive: None,
             model_generation: 0,
             cur_primal_bound: None,
             min_obj_offset: 0.0,
@@ -936,6 +943,7 @@ mod tests {
                 primal_orig: None,
                 shadow: None,
                 final_lp: None,
+                dual_archive: None,
                 model_generation: 0,
                 cur_primal_bound: None,
                 min_obj_offset: 0.0,
@@ -1038,6 +1046,7 @@ mod tests {
             primal_orig: None,
             shadow: None,
             final_lp: None,
+            dual_archive: None,
             model_generation: 0,
             cur_primal_bound: None,
             min_obj_offset: 0.0,

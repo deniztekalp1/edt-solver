@@ -52,6 +52,7 @@ pub enum Component {
     Lattice,
     Barrier,
     ObjProp,
+    MultiDualRc,
     SeparatorDecomp,
     // Primal heuristics
     Rounding,
@@ -109,6 +110,7 @@ impl Component {
             Self::Lattice => "lattice",
             Self::Barrier => "barrier",
             Self::ObjProp => "obj_prop",
+            Self::MultiDualRc => "multi_dual_rc",
             Self::SeparatorDecomp => "separator_decomp",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
@@ -165,6 +167,7 @@ impl Component {
             "lattice" => Some(Self::Lattice),
             "barrier" => Some(Self::Barrier),
             "obj_prop" => Some(Self::ObjProp),
+            "multi_dual_rc" => Some(Self::MultiDualRc),
             "separator_decomp" => Some(Self::SeparatorDecomp),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
@@ -220,6 +223,7 @@ impl Component {
         Self::Lattice,
         Self::Barrier,
         Self::ObjProp,
+        Self::MultiDualRc,
         Self::SeparatorDecomp,
         Self::Rounding,
         Self::Diving,
@@ -368,7 +372,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 49);
+        assert_eq!(Component::ALL.len(), 50);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");

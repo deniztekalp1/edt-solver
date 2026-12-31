@@ -6,9 +6,7 @@ mod lns;
 mod rins_relax;
 
 use crate::budget::Budget;
-use crate::index::ColIdx;
-use crate::lp::{Basis, LpProblem, LpSolution, VarStatus};
-use crate::paranoia::DebugSolution;
+use crate::lp::{Basis, LpSolution, VarStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
 pub(super) use crate::search::heur_outcome::{
@@ -83,57 +81,6 @@ pub(super) struct RcFixInput<'a> {
     pub(super) exact_dual: ExactLpDual,
     pub(super) orig_sense: ObjSense,
     pub(super) inc_min_obj: f64,
-}
-
-/// Applies sound global reduced-cost fixing at the root node.
-pub(super) fn apply_root_reduced_cost_fixing(
-    input: &RcFixInput<'_>,
-    map: &PresolveMap,
-    lp: &mut LpProblem,
-    debug_sol: Option<&DebugSolution>,
-) -> usize {
-    let root_min_dual = input.exact_dual.to_min(input.orig_sense).value();
-    let gap = (input.inc_min_obj - root_min_dual) + 1e-4 * (1.0 + input.inc_min_obj.abs());
-    if gap < 0.0 {
-        return 0;
-    }
-
-    let mut fixed = 0usize;
-    for j in 0..lp.num_cols {
-        if !matches!(
-            input.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
-            continue;
-        }
-        let d = input.reduced_costs[j];
-        match input.basis.var_status[j] {
-            VarStatus::AT_LOWER if d > 1e-6 && lp.col_lb[j].is_finite() => {
-                let new_ub = (lp.col_lb[j] + gap / d + 1e-6).floor();
-                if new_ub < lp.col_ub[j] - 0.5 && new_ub >= lp.col_lb[j] - BOUND_TOL {
-                    let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
-                    if let Some(dbg) = debug_sol {
-                        dbg.check_var_bound(orig_c, lp.col_lb[j], new_ub, "root_rc_fix_ub");
-                    }
-                    lp.col_ub[j] = new_ub;
-                    fixed += 1;
-                }
-            }
-            VarStatus::AT_UPPER if d < -1e-6 && lp.col_ub[j].is_finite() => {
-                let new_lb = (lp.col_ub[j] - gap / (-d) - 1e-6).ceil();
-                if new_lb > lp.col_lb[j] + 0.5 && new_lb <= lp.col_ub[j] + BOUND_TOL {
-                    let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
-                    if let Some(dbg) = debug_sol {
-                        dbg.check_var_bound(orig_c, new_lb, lp.col_ub[j], "root_rc_fix_lb");
-                    }
-                    lp.col_lb[j] = new_lb;
-                    fixed += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    fixed
 }
 
 /// Applies local reduced-cost fixing on a B&B node's bounds using the exact unrounded LP dual bound.
@@ -626,6 +573,7 @@ pub(super) fn try_rins_submip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::ColIdx;
     use crate::problem::{ConstraintRow, RowSense, Variable};
     use crate::search::heuristics::verify_original_solution;
 
