@@ -2,15 +2,20 @@
 
 use std::collections::BTreeSet;
 
+use crate::cuts::Cut;
 pub(super) use crate::cuts::cmir_agg::{AggPrecomp, find_next_aggregation_row};
 use crate::cuts::cmir_agg::{
     agg_seed_work_cap, agg_work_budget, apply_row_aggregation, find_scored_agg_candidates,
     is_eq_row,
 };
+use crate::cuts::cmir_eval::{CmirEvalScratch, eval_vub_modes_cmir};
 use crate::cuts::pool::{CutContext, DenseAcc};
-use crate::cuts::{CMIR_FRAC_MAX, CMIR_FRAC_MIN, Cut};
 
 const MAX_CMIR_SINGLE_ENTRIES: usize = 250_000;
+const MAX_CMIR_RANK2_ENTRIES: usize = 25_000;
+const MAX_CMIR_RANK2_ROW_LEN: usize = 32;
+const MAX_CMIR_RANK2_CUTS: usize = 40;
+const MIN_CMIR_RANK2_EFFICACY: f64 = 1e-2;
 
 #[derive(Clone, Copy)]
 struct CmirRowSide {
@@ -20,24 +25,6 @@ struct CmirRowSide {
     row_sign: f64,
     init_rhs: f64,
     rel_slack: f64,
-}
-
-/// Nonnegative VUB slack substitution `s_vub = coeff * x[bin_col] + const_ub - x[cont_col] >= 0`
-/// carrying negative coefficient `s_coeff < 0` in the aggregated inequality before c-MIR rounding.
-#[derive(Debug, Clone, Copy)]
-struct VubSlackTerm {
-    cont_col: usize,
-    bin_col: usize,
-    coeff: f64,
-    const_ub: f64,
-    s_coeff: f64,
-}
-
-struct CmirEvalScratch {
-    agg: DenseAcc,
-    cut: DenseAcc,
-    vub_slacks: Vec<VubSlackTerm>,
-    shifted: Vec<(usize, f64, bool, f64)>,
 }
 
 struct CmirWorkspace {
@@ -54,12 +41,7 @@ impl CmirWorkspace {
         Self {
             base: DenseAcc::new(num_cols),
             branch: DenseAcc::new(num_cols),
-            eval: CmirEvalScratch {
-                agg: DenseAcc::new(num_cols),
-                cut: DenseAcc::new(num_cols),
-                vub_slacks: Vec::new(),
-                shifted: Vec::new(),
-            },
+            eval: CmirEvalScratch::new(num_cols),
             used_rows: vec![0; orig_num_rows],
             used_stamp: 1,
             seen_pairs: BTreeSet::new(),
@@ -172,6 +154,74 @@ fn collect_cmir_candidates(
 /// Separates VUB-substituted c-MIR cuts from original constraint rows and
 /// Marchand-Wolsey multi-row continuous-elimination aggregations.
 pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
+    separate_cmir_cuts_impl(ctx, false, out);
+}
+
+/// Root-node c-MIR separation: also applies single-row c-MIR to sparse tight active cut rows
+/// (rank-2+ c-MIR) with strict sparsity, efficacy, and work caps.
+pub(super) fn separate_cmir_cuts_root(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
+    separate_cmir_cuts_impl(ctx, true, out);
+}
+
+fn separate_rank2_cmir_cuts(
+    ctx: &CutContext<'_>,
+    ws: &mut CmirWorkspace,
+    scan_work: &mut u64,
+    out: &mut Vec<Cut>,
+) {
+    let lp = ctx.lp;
+    let mut entries = 0usize;
+    let mut rank2_cuts: Vec<Cut> = Vec::new();
+    for r in ctx.orig_num_rows..lp.num_rows {
+        if entries >= MAX_CMIR_RANK2_ENTRIES {
+            break;
+        }
+        let start = lp.row_starts[r];
+        let end = lp.row_starts[r + 1];
+        let row_len = end - start;
+        let rhs = lp.row_rhs[r];
+        if !(2..=MAX_CMIR_RANK2_ROW_LEN).contains(&row_len) || !rhs.is_finite() {
+            continue;
+        }
+        let mut act = 0.0_f64;
+        let mut has_frac_int = false;
+        for pos in start..end {
+            let c = lp.row_cols[pos];
+            let a = lp.row_vals[pos];
+            let x = ctx.primal[c];
+            act += a * x;
+            if ctx.is_int[c] && a.abs() > 1e-9 {
+                let d = (x - x.floor()).min(x.ceil() - x);
+                if d > 1e-5 {
+                    has_frac_int = true;
+                }
+            }
+        }
+        if !has_frac_int || rhs - act > 1e-2 * (1.0 + rhs.abs()) {
+            continue;
+        }
+        entries = entries.saturating_add(row_len);
+        *scan_work = scan_work.saturating_add(row_len as u64);
+        load_row_side(lp, r, 1.0, &mut ws.base);
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.base, rhs, true, &mut ws.eval)
+            && cut.efficacy >= MIN_CMIR_RANK2_EFFICACY
+        {
+            rank2_cuts.push(cut);
+        }
+    }
+    if rank2_cuts.len() > MAX_CMIR_RANK2_CUTS {
+        rank2_cuts.sort_by(|a, b| {
+            b.efficacy
+                .total_cmp(&a.efficacy)
+                .then_with(|| a.cols.len().cmp(&b.cols.len()))
+                .then_with(|| a.rhs.total_cmp(&b.rhs))
+        });
+        rank2_cuts.truncate(MAX_CMIR_RANK2_CUTS);
+    }
+    out.extend(rank2_cuts);
+}
+
+fn separate_cmir_cuts_impl(ctx: &CutContext<'_>, include_cut_rows: bool, out: &mut Vec<Cut>) {
     let lp = ctx.lp;
     let pre = AggPrecomp::build(ctx);
     let orig_nnz = lp.row_starts[ctx.orig_num_rows];
@@ -191,9 +241,12 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
         single_entries = single_entries.saturating_add(row_len);
         scan_work = scan_work.saturating_add(row_len as u64);
         load_row_side(lp, cand.row, cand.row_sign, &mut ws.base);
-        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.base, cand.init_rhs, &mut ws.eval) {
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.base, cand.init_rhs, true, &mut ws.eval) {
             out.push(cut);
         }
+    }
+    if include_cut_rows && lp.num_rows > ctx.orig_num_rows {
+        separate_rank2_cmir_cuts(ctx, &mut ws, &mut scan_work, out);
     }
 
     for cand in agg_cands {
@@ -281,7 +334,7 @@ fn run_greedy_agg_chain(
         if !apply_row_aggregation(lp, &mut ws.branch, &mut cur_rhs, r2, mult, row2_rhs) {
             break;
         }
-        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, true, &mut ws.eval) {
             out.push(cut);
         }
     }
@@ -319,7 +372,7 @@ fn run_scored_multirow_agg(
             continue;
         }
 
-        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
+        if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, true, &mut ws.eval) {
             out.push(cut);
         }
 
@@ -352,300 +405,20 @@ fn run_scored_multirow_agg(
             ) {
                 break;
             }
-            if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, &mut ws.eval) {
+            if let Some(cut) = eval_vub_modes_cmir(ctx, &ws.branch, cur_rhs, false, &mut ws.eval) {
                 out.push(cut);
             }
         }
     }
 }
 
-fn eval_vub_modes_cmir(
-    ctx: &CutContext<'_>,
-    row: &DenseAcc,
-    cur_rhs: f64,
-    eval: &mut CmirEvalScratch,
-) -> Option<Cut> {
-    let (agg_rhs, any_vub_diff, any_pos_vub) =
-        apply_vub_mode(ctx, row, cur_rhs, 0, &mut eval.agg, &mut eval.vub_slacks);
-    let mut best_step_cut = generate_cmir_from_row(ctx, agg_rhs, eval);
-
-    if any_vub_diff {
-        let (agg_rhs, _, _) =
-            apply_vub_mode(ctx, row, cur_rhs, 1, &mut eval.agg, &mut eval.vub_slacks);
-        if let Some(cut) = generate_cmir_from_row(ctx, agg_rhs, eval)
-            && best_step_cut
-                .as_ref()
-                .is_none_or(|prev| cut.efficacy > prev.efficacy)
-        {
-            best_step_cut = Some(cut);
-        }
-    }
-
-    if any_pos_vub && best_step_cut.is_none() {
-        let (agg_rhs, _, _) =
-            apply_vub_mode(ctx, row, cur_rhs, 2, &mut eval.agg, &mut eval.vub_slacks);
-        best_step_cut = generate_cmir_from_row(ctx, agg_rhs, eval);
-    }
-
-    best_step_cut
-}
-
-fn apply_vub_mode(
-    ctx: &CutContext<'_>,
-    row: &DenseAcc,
-    cur_rhs: f64,
-    vub_mode: u8,
-    agg: &mut DenseAcc,
-    vub_slacks: &mut Vec<VubSlackTerm>,
-) -> (f64, bool, bool) {
-    let lp = ctx.lp;
-    agg.clear();
-    vub_slacks.clear();
-    let mut agg_rhs = cur_rhs;
-    let mut any_vub_diff = false;
-    let mut any_pos_vub = false;
-
-    for &c in &row.idx {
-        let a = row.vals[c];
-        if a == 0.0 {
-            continue;
-        }
-        if !ctx.is_int[c]
-            && let Some(vub) = ctx.vubs[c]
-        {
-            let vub_slack = vub.coeff * ctx.primal[vub.bin_col] + vub.const_ub - ctx.primal[c];
-            let lb_slack = if lp.col_lb[c].is_finite() {
-                ctx.primal[c] - lp.col_lb[c]
-            } else {
-                f64::INFINITY
-            };
-            if a > 1e-9 && vub_slack + 1e-6 < lb_slack {
-                any_pos_vub = true;
-            }
-            let should_sub = if a < -1e-9 {
-                if vub_mode == 0 {
-                    let sub = vub_slack <= lb_slack + 1e-6;
-                    if !sub {
-                        any_vub_diff = true;
-                    }
-                    sub
-                } else {
-                    true
-                }
-            } else if a > 1e-9 && vub_mode == 2 {
-                vub_slack + 1e-6 < lb_slack
-            } else {
-                false
-            };
-            if should_sub {
-                agg_rhs -= a * vub.const_ub;
-                agg.add(vub.bin_col, a * vub.coeff);
-                if a > 1e-9 {
-                    vub_slacks.push(VubSlackTerm {
-                        cont_col: c,
-                        bin_col: vub.bin_col,
-                        coeff: vub.coeff,
-                        const_ub: vub.const_ub,
-                        s_coeff: -a,
-                    });
-                }
-                continue;
-            }
-        }
-        agg.add(c, a);
-    }
-
-    (agg_rhs, any_vub_diff, any_pos_vub)
-}
-
-fn collect_cmir_divisors(ctx: &CutContext<'_>, agg: &DenseAcc) -> Vec<f64> {
-    let mut deltas = Vec::with_capacity(14);
-    deltas.push(1.0);
-
-    let mut frac_cands: Vec<(f64, f64)> = Vec::new();
-    let mut other_int_a: Vec<f64> = Vec::new();
-
-    for &c in &agg.idx {
-        if !ctx.is_int[c] {
-            continue;
-        }
-        let a = agg.vals[c].abs();
-        if a > 1e-6 && a < 1e7 {
-            let x = ctx.primal[c];
-            let dist = (x - x.floor()).min(x.ceil() - x);
-            if dist > 1e-5 {
-                frac_cands.push((a, a * dist));
-            } else {
-                other_int_a.push(a);
-            }
-        }
-    }
-
-    frac_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.total_cmp(&a.0)));
-    for (a, _) in frac_cands {
-        if deltas.len() >= 11 {
-            break;
-        }
-        if !deltas.iter().any(|&d| (d - a).abs() <= 1e-6 * a) {
-            deltas.push(a);
-        }
-    }
-
-    other_int_a.sort_by(|a, b| b.total_cmp(a));
-    for a in other_int_a {
-        if deltas.len() >= 13 {
-            break;
-        }
-        if !deltas.iter().any(|&d| (d - a).abs() <= 1e-6 * a) {
-            deltas.push(a);
-        }
-    }
-    deltas
-}
-
-/// Applies the exact c-MIR procedure across candidate divisors on a single aggregated row.
-fn generate_cmir_from_row(
-    ctx: &CutContext<'_>,
-    agg_rhs: f64,
-    eval: &mut CmirEvalScratch,
-) -> Option<Cut> {
-    let deltas = collect_cmir_divisors(ctx, &eval.agg);
-    eval.shifted.clear();
-    eval.shifted.reserve(eval.agg.idx.len());
-    let mut best_row_cut: Option<Cut> = None;
-
-    for &delta in &deltas {
-        if delta <= 1e-9 {
-            continue;
-        }
-        if let Some(cut) = eval_cmir_divisor(ctx, agg_rhs, delta, eval)
-            && best_row_cut
-                .as_ref()
-                .is_none_or(|prev| cut.efficacy > prev.efficacy)
-        {
-            best_row_cut = Some(cut);
-        }
-    }
-    best_row_cut
-}
-
-fn eval_cmir_divisor(
-    ctx: &CutContext<'_>,
-    agg_rhs: f64,
-    delta: f64,
-    eval: &mut CmirEvalScratch,
-) -> Option<Cut> {
-    let lp = ctx.lp;
-    let inv_d = 1.0 / delta;
-    let mut b_hat = agg_rhs * inv_d;
-    let agg = &eval.agg;
-    let shifted = &mut eval.shifted;
-    shifted.clear();
-
-    for &c in &agg.idx {
-        let a_tilde = agg.vals[c] * inv_d;
-        if a_tilde == 0.0 {
-            continue;
-        }
-        let l = lp.col_lb[c];
-        let u = lp.col_ub[c];
-        if a_tilde.abs() <= 1e-12 {
-            if a_tilde > 0.0 && l.is_finite() {
-                b_hat -= a_tilde * l;
-                continue;
-            }
-            if a_tilde < 0.0 && u.is_finite() {
-                b_hat -= a_tilde * u;
-                continue;
-            }
-            return None;
-        }
-        let x = ctx.primal[c];
-        let use_ub = if l.is_finite() && u.is_finite() {
-            (u - x) < (x - l)
-        } else {
-            u.is_finite() && !l.is_finite()
-        };
-
-        if ctx.is_int[c] {
-            if use_ub {
-                if !u.is_finite() || (u - u.round()).abs() > 1e-9 {
-                    return None;
-                }
-                b_hat -= a_tilde * u;
-                shifted.push((c, -a_tilde, false, u));
-            } else {
-                if !l.is_finite() || (l - l.round()).abs() > 1e-9 {
-                    return None;
-                }
-                b_hat -= a_tilde * l;
-                shifted.push((c, a_tilde, true, l));
-            }
-        } else if use_ub {
-            b_hat -= a_tilde * u;
-            shifted.push((c, -a_tilde, false, u));
-        } else if l.is_finite() {
-            b_hat -= a_tilde * l;
-            shifted.push((c, a_tilde, true, l));
-        } else {
-            return None;
-        }
-    }
-
-    if !b_hat.is_finite() {
-        return None;
-    }
-    let f = b_hat - b_hat.floor();
-    if !(CMIR_FRAC_MIN..=CMIR_FRAC_MAX).contains(&f) {
-        return None;
-    }
-    let inv_1mf = 1.0 / (1.0 - f);
-
-    let cut_acc = &mut eval.cut;
-    cut_acc.clear();
-    let mut rhs_x = b_hat.floor();
-    for &(c, a_hat, is_lower, bound_val) in shifted.iter() {
-        let mir_coeff = if ctx.is_int[c] {
-            let fj = a_hat - a_hat.floor();
-            if fj > f + 1e-12 {
-                a_hat.floor() + (fj - f) * inv_1mf
-            } else {
-                a_hat.floor()
-            }
-        } else if a_hat < 0.0 {
-            a_hat * inv_1mf
-        } else {
-            0.0
-        };
-        if mir_coeff == 0.0 {
-            continue;
-        }
-        if is_lower {
-            rhs_x += mir_coeff * bound_val;
-            cut_acc.add(c, mir_coeff);
-        } else {
-            rhs_x -= mir_coeff * bound_val;
-            cut_acc.add(c, -mir_coeff);
-        }
-    }
-
-    for term in &eval.vub_slacks {
-        let mir_s = (term.s_coeff * inv_d) * inv_1mf;
-        if mir_s == 0.0 {
-            continue;
-        }
-        cut_acc.add(term.cont_col, -mir_s);
-        cut_acc.add(term.bin_col, mir_s * term.coeff);
-        rhs_x -= mir_s * term.const_ub;
-    }
-
-    ctx.finalize_cut(cut_acc, rhs_x)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cuts::VubInfo;
+    use crate::cuts::cmir_eval::{
+        apply_vub_mode, collect_cmir_divisors, eval_cmir_divisor, generate_cmir_from_row,
+    };
     use crate::index::ColIdx;
     use crate::lp::LpProblem;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
@@ -689,7 +462,7 @@ mod tests {
         for vub_mode in 0..3u8 {
             let (agg_rhs, any_vub_diff, any_pos_vub) =
                 apply_vub_mode(ctx, row, cur_rhs, vub_mode, &mut agg, &mut vub_slacks);
-            let deltas = collect_cmir_divisors(ctx, &agg);
+            let deltas = collect_cmir_divisors(ctx, &agg, true);
             let mut mode_best: Option<Cut> = None;
             for &delta in &deltas {
                 if delta <= 1e-9 {
@@ -889,7 +662,7 @@ mod tests {
                 for &(c, v) in terms {
                     row.add(c, v);
                 }
-                let got = eval_vub_modes_cmir(&ctx, &row, rhs, &mut eval);
+                let got = eval_vub_modes_cmir(&ctx, &row, rhs, true, &mut eval);
                 let (expected, m0_diff, m0_pos, m0_hit) =
                     eval_vub_modes_cmir_reference(&ctx, &row, rhs);
                 assert_cuts_bitwise_eq(
@@ -905,7 +678,7 @@ mod tests {
                 if m0_diff && !m0_pos && got.is_some() {
                     let (m0_rhs, _, _) =
                         apply_vub_mode(&ctx, &row, rhs, 0, &mut eval.agg, &mut eval.vub_slacks);
-                    let m0_cut = generate_cmir_from_row(&ctx, m0_rhs, &mut eval);
+                    let m0_cut = generate_cmir_from_row(&ctx, m0_rhs, true, &mut eval);
                     if m0_cut.is_none()
                         || got
                             .as_ref()
@@ -1180,6 +953,107 @@ mod tests {
                 "aggregated cut cuts off feasible MIP point: lhs={lhs_mip} rhs={}",
                 cut.rhs
             );
+        }
+    }
+
+    #[test]
+    fn half_divisor_and_rank2_cmir_tighten_without_cutting_feasible_points() {
+        // Original row: 4 x0 + 4 x1 <= 6 (x0, x1 in {0, 1, 2}); active cut row: 2 x0 + 2 x1 <= 3.
+        // At primal (0.75, 0.75), dividing by a/2 = 2 on original row yields x0 + x1 <= 1 (rhs=1.5 -> floor 1).
+        // Rank-2 cut row 8 x0 + 8 x1 + 3 x2 - 16 y <= 0 (y in {0,1}, x0,x1 in [0,2], x2 in [0,3])
+        // separates valid rank-2 cut via separate_cmir_cuts_root without cutting any feasible integer point.
+        let vars = vec![
+            Variable {
+                name: "x0".into(),
+                obj: -1.0,
+                lb: 0.0,
+                ub: 2.0,
+                var_type: VarType::Integer,
+            },
+            Variable {
+                name: "x1".into(),
+                obj: -1.0,
+                lb: 0.0,
+                ub: 2.0,
+                var_type: VarType::Integer,
+            },
+            Variable {
+                name: "x2".into(),
+                obj: -1.0,
+                lb: 0.0,
+                ub: 3.0,
+                var_type: VarType::Integer,
+            },
+            Variable {
+                name: "y".into(),
+                obj: 1.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            },
+        ];
+        let rows = vec![ConstraintRow {
+            name: "orig".into(),
+            cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
+            vals: vec![45.0, 36.0, 31.0, -100.0],
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 0.0,
+        }];
+        let prob = MipProblem::new(
+            "cmir_rank2_half".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let mut lp = LpProblem::from_mip(&prob, None, None);
+        // Append valid rank-1 cut row: 8 x0 + 8 x1 + 3 x2 - 16 y <= 0
+        lp.add_row(
+            &[0, 1, 2, 3],
+            &[8.0, 8.0, 3.0, -16.0],
+            f64::NEG_INFINITY,
+            0.0,
+        );
+
+        let primal = [0.0, 1.0, 2.0, 0.875];
+        let is_int = [true, true, true, true];
+        let is_bin = [false, false, false, true];
+        let row_is_int_slack = [true];
+        let vubs = [None; 4];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_bin,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            orig_num_rows: 1,
+            max_cut_nnz: 10,
+        };
+        let mut cuts = Vec::new();
+        separate_cmir_cuts_root(&ctx, &mut cuts);
+        assert!(!cuts.is_empty(), "expected rank-1/rank-2 c-MIR cuts");
+
+        for x0 in 0..=2 {
+            for x1 in 0..=2 {
+                for x2 in 0..=3 {
+                    for y in 0..=1 {
+                        if 45 * x0 + 36 * x1 + 31 * x2 <= 100 * y {
+                            let dbg = crate::paranoia::DebugSolution::new(
+                                vec![f64::from(x0), f64::from(x1), f64::from(x2), f64::from(y)],
+                                1e-6,
+                            );
+                            for cut in &cuts {
+                                let cols: Vec<ColIdx> =
+                                    cut.cols.iter().map(|&c| ColIdx(c as u32)).collect();
+                                dbg.check_le_cut(&cols, &cut.vals, cut.rhs, "cmir_rank2_unit");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

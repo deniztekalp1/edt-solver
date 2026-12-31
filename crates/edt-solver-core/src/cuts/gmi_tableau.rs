@@ -5,6 +5,33 @@ use crate::cuts::{GMI_FRAC_MAX, GMI_FRAC_MIN};
 use crate::lp::lu::SparseVec;
 use crate::lp::{Basis, LpProblem, VarStatus};
 
+pub(super) fn gmi_gamma(a_bar: f64, f0: f64, y_is_int: bool) -> f64 {
+    if y_is_int {
+        let dist_to_int = a_bar - a_bar.round();
+        if dist_to_int == 0.0 {
+            0.0
+        } else if dist_to_int > 0.0 {
+            if dist_to_int <= f0 {
+                dist_to_int / f0
+            } else {
+                (1.0 - dist_to_int) / (1.0 - f0)
+            }
+        } else {
+            let one_minus_fj = -dist_to_int;
+            let fj = 1.0 - one_minus_fj;
+            if fj <= f0 {
+                fj / f0
+            } else {
+                one_minus_fj / (1.0 - f0)
+            }
+        }
+    } else if a_bar >= 0.0 {
+        a_bar / f0
+    } else {
+        -a_bar / (1.0 - f0)
+    }
+}
+
 pub(super) struct TableauScratch {
     pub(super) alpha: DenseAcc,
     abs_nb: DenseAcc,

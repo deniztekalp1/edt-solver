@@ -10,6 +10,7 @@ mod apply;
 mod clique;
 mod cmir;
 mod cmir_agg;
+mod cmir_eval;
 mod cover;
 mod flow_cover;
 mod gmi;
@@ -24,6 +25,7 @@ mod root_loop;
 pub mod shadow;
 pub mod store;
 mod store_match;
+mod strong_cg;
 pub(crate) mod tree_sep;
 mod zero_half;
 

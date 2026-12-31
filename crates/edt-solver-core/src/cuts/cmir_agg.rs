@@ -23,7 +23,7 @@ pub(super) fn agg_work_budget(orig_nnz: usize) -> usize {
 }
 
 pub(super) fn agg_seed_work_cap(total_budget: usize) -> usize {
-    (total_budget / 40).clamp(MIN_AGG_SEED_WORK_CAP, MAX_AGG_SEED_WORK_CAP)
+    (total_budget / 100).clamp(MIN_AGG_SEED_WORK_CAP, MAX_AGG_SEED_WORK_CAP)
 }
 
 /// Precomputed LP row activities, integrality flags, and per-column aggregation priorities.

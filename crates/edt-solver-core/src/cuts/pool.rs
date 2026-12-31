@@ -81,7 +81,7 @@ impl RootCutPrecomp {
     }
 }
 
-const CUT_FAMILIES: [&str; 8] = [
+const CUT_FAMILIES: [&str; 9] = [
     Component::Cmir.as_str(),
     Component::FlowCover.as_str(),
     Component::KnapsackCover.as_str(),
@@ -90,6 +90,7 @@ const CUT_FAMILIES: [&str; 8] = [
     Component::ZeroHalf.as_str(),
     Component::McfCuts.as_str(),
     Component::Gmi.as_str(),
+    Component::StrongCg.as_str(),
 ];
 
 /// Reusable O(1)-clear sparse-over-dense `f64` accumulator for cut separators.

@@ -1,11 +1,12 @@
 //! Gomory Mixed-Integer (GMI) tableau cutting-plane separator.
 
 use crate::cuts::gmi_tableau::{
-    TableauExtractSpec, TableauRowCert, TableauScratch, extract_tableau_row,
+    TableauExtractSpec, TableauRowCert, TableauScratch, extract_tableau_row, gmi_gamma,
 };
 use crate::cuts::pool::{
     CutContext, DenseAcc, finalize_and_filter_cut_with_bounds, var_lb, var_ub,
 };
+use crate::cuts::strong_cg::{build_global_strong_cg_cut_from_row, build_strong_cg_cut_from_row};
 use crate::cuts::{Cut, CutScope, GMI_FRAC_MAX, GMI_FRAC_MIN, GlobalCut};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{Basis, LpProblem, VarStatus};
@@ -74,33 +75,6 @@ struct GmiTerm {
     bound_val: f64,
     is_lower: bool,
     unbdd_err: f64,
-}
-
-fn gmi_gamma(a_bar: f64, f0: f64, y_is_int: bool) -> f64 {
-    if y_is_int {
-        let dist_to_int = a_bar - a_bar.round();
-        if dist_to_int == 0.0 {
-            0.0
-        } else if dist_to_int > 0.0 {
-            if dist_to_int <= f0 {
-                dist_to_int / f0
-            } else {
-                (1.0 - dist_to_int) / (1.0 - f0)
-            }
-        } else {
-            let one_minus_fj = -dist_to_int;
-            let fj = 1.0 - one_minus_fj;
-            if fj <= f0 {
-                fj / f0
-            } else {
-                one_minus_fj / (1.0 - f0)
-            }
-        }
-    } else if a_bar >= 0.0 {
-        a_bar / f0
-    } else {
-        -a_bar / (1.0 - f0)
-    }
 }
 
 struct GmiAccum<'a> {
@@ -204,7 +178,17 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
     acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
 }
 
+#[cfg(test)]
 pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut Vec<Cut>) {
+    separate_gmi_and_strong_cg_cuts(ctx, basis, false, out);
+}
+
+pub(super) fn separate_gmi_and_strong_cg_cuts(
+    ctx: &CutContext<'_>,
+    basis: &Basis,
+    enable_strong_cg: bool,
+    out: &mut Vec<Cut>,
+) {
     let n = ctx.lp.num_cols;
     let m = ctx.lp.num_rows;
     if basis.basic_vars.len() != m || basis.var_status.len() != n + m {
@@ -241,7 +225,16 @@ pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut V
             continue;
         };
         work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
-        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, cert, &scratch, &mut cut_acc) {
+        if let Some(mut cut) = build_gmi_cut_from_row(ctx, basis, cert, &scratch, &mut cut_acc) {
+            cut.family = Component::Gmi.as_str();
+            work = work.saturating_add(cut.cols.len() as u64 + 1);
+            out.push(cut);
+        }
+        if enable_strong_cg
+            && let Some(mut cut) =
+                build_strong_cg_cut_from_row(ctx, basis, cert, &scratch, &mut cut_acc)
+        {
+            cut.family = Component::StrongCg.as_str();
             work = work.saturating_add(cut.cols.len() as u64 + 1);
             out.push(cut);
         }
@@ -304,10 +297,21 @@ fn build_gmi_cut_from_row(
     ctx.finalize_cut(acc.cut_acc, cut_rhs)
 }
 
+#[cfg(test)]
 pub(super) fn separate_gmi_cuts_global_certified(
     ctx: &CutContext<'_>,
     basis: &Basis,
     guard: &GlobalGmiGuard<'_>,
+    out: &mut Vec<GlobalCut>,
+) {
+    separate_gmi_and_strong_cg_global_certified(ctx, basis, guard, false, out);
+}
+
+pub(super) fn separate_gmi_and_strong_cg_global_certified(
+    ctx: &CutContext<'_>,
+    basis: &Basis,
+    guard: &GlobalGmiGuard<'_>,
+    enable_strong_cg: bool,
     out: &mut Vec<GlobalCut>,
 ) {
     let n = ctx.lp.num_cols;
@@ -368,6 +372,16 @@ pub(super) fn separate_gmi_cuts_global_certified(
                 out.push(gc);
             }
         }
+        if enable_strong_cg
+            && let Some(mut cut) =
+                build_global_strong_cg_cut_from_row(ctx, basis, guard, cert, &scratch, &mut cut_acc)
+        {
+            cut.family = Component::StrongCg.as_str();
+            work = work.saturating_add(cut.cols.len() as u64 + 1);
+            if let Some(gc) = GlobalCut::try_certify(cut, row_scope) {
+                out.push(gc);
+            }
+        }
     }
     crate::work::add(work);
 }
@@ -406,7 +420,7 @@ fn certify_tableau_row_scopes(
     Some(scope)
 }
 
-enum GlobalNonbasicShift {
+pub(super) enum GlobalNonbasicShift {
     Reject,
     SkipGlobalFixed(f64),
     Shift {
@@ -426,7 +440,7 @@ fn bound_match_ok(alpha: f64, node_b: f64, global_b: f64, x: f64) -> bool {
         && alpha.abs() * x_diff <= 1e-6
 }
 
-fn resolve_global_nonbasic_shift(
+pub(super) fn resolve_global_nonbasic_shift(
     ctx: &CutContext<'_>,
     basis: &Basis,
     guard: &GlobalGmiGuard<'_>,

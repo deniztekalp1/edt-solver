@@ -6,7 +6,7 @@ use crate::cuts::clique::separate_clique_cuts;
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
-use crate::cuts::gmi::{GlobalGmiGuard, separate_gmi_cuts_global_certified};
+use crate::cuts::gmi::{GlobalGmiGuard, separate_gmi_and_strong_cg_global_certified};
 use crate::cuts::implied_bound::separate_implied_bound_cuts;
 use crate::cuts::manage::clique_cap_reached;
 use crate::cuts::mcf::separate_mcf_cuts;
@@ -434,17 +434,33 @@ fn collect_tree_fresh_gmi(
         max_frac_rows: TREE_FRESH_GMI_MAX_ROWS,
     };
     let mut gmi_out = Vec::new();
-    separate_gmi_cuts_global_certified(cut_ctx, gmi_in.basis, &guard, &mut gmi_out);
+    let enable_scg = ctx.toggles.is_enabled(Component::StrongCg);
+    separate_gmi_and_strong_cg_global_certified(
+        cut_ctx,
+        gmi_in.basis,
+        &guard,
+        enable_scg,
+        &mut gmi_out,
+    );
     let elapsed_s = t.elapsed_s();
-    let mut kept = 0u64;
+    let scg_name = Component::StrongCg.as_str();
+    let mut kept_gmi = 0u64;
+    let mut kept_scg = 0u64;
     for gc in gmi_out {
         if gc.cut().efficacy >= min_eff {
+            if gc.cut().family == scg_name {
+                kept_scg += 1;
+            } else {
+                kept_gmi += 1;
+            }
             out.push(gc);
-            kept += 1;
         }
     }
-    if kept > 0 || elapsed_s > 0.0 {
-        telemetry.record_cut_generated(Component::Gmi.as_str(), kept, elapsed_s);
+    if kept_gmi > 0 || elapsed_s > 0.0 {
+        telemetry.record_cut_generated(Component::Gmi.as_str(), kept_gmi, elapsed_s);
+    }
+    if kept_scg > 0 {
+        telemetry.record_cut_generated(scg_name, kept_scg, 0.0);
     }
 }
 
@@ -633,6 +649,7 @@ pub(crate) fn separate_tree_fresh_cuts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cuts::gmi::separate_gmi_cuts_global_certified;
     use crate::cuts::{CutPolicy, GlobalCut};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
 

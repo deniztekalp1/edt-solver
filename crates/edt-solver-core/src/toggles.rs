@@ -40,6 +40,7 @@ pub enum Component {
     ZeroHalf,
     McfCuts,
     Gmi,
+    StrongCg,
     // Cut management
     CutPool,
     InterRoundHeur,
@@ -102,6 +103,7 @@ impl Component {
             Self::ZeroHalf => "zero_half",
             Self::McfCuts => "mcf_cuts",
             Self::Gmi => "gmi",
+            Self::StrongCg => "strong_cg",
             Self::CutPool => "cut_pool",
             Self::InterRoundHeur => "inter_round_heur",
             Self::CutIncumbentCutoff => "cut_incumbent_cutoff",
@@ -161,6 +163,7 @@ impl Component {
             "zero_half" => Some(Self::ZeroHalf),
             "mcf_cuts" => Some(Self::McfCuts),
             "gmi" => Some(Self::Gmi),
+            "strong_cg" => Some(Self::StrongCg),
             "cut_pool" => Some(Self::CutPool),
             "inter_round_heur" => Some(Self::InterRoundHeur),
             "cut_incumbent_cutoff" => Some(Self::CutIncumbentCutoff),
@@ -219,6 +222,7 @@ impl Component {
         Self::ZeroHalf,
         Self::McfCuts,
         Self::Gmi,
+        Self::StrongCg,
         Self::CutPool,
         Self::InterRoundHeur,
         Self::CutIncumbentCutoff,
@@ -380,7 +384,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 52);
+        assert_eq!(Component::ALL.len(), 53);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");

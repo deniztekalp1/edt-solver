@@ -1,9 +1,9 @@
 use crate::budget::Timer;
 use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
-use crate::cuts::cmir::separate_cmir_cuts;
+use crate::cuts::cmir::separate_cmir_cuts_root;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
-use crate::cuts::gmi::separate_gmi_cuts;
+use crate::cuts::gmi::separate_gmi_and_strong_cg_cuts;
 use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
 use crate::cuts::manage::clique_cap_reached;
 use crate::cuts::mcf::separate_mcf_cuts;
@@ -79,6 +79,7 @@ struct SepInputs<'a> {
     implied_bounds: &'a ImpliedBoundTable,
     mcf_graph: &'a McfGraph,
     basis: &'a Basis,
+    enable_strong_cg: bool,
 }
 
 fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
@@ -88,7 +89,7 @@ fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
     {
         let _collect = crate::work::WorkCollect::new(&mut work);
         match fam {
-            SepFamily::Cmir => separate_cmir_cuts(inputs.ctx, &mut cuts),
+            SepFamily::Cmir => separate_cmir_cuts_root(inputs.ctx, &mut cuts),
             SepFamily::FlowCover => separate_flow_cover_cuts(inputs.ctx, &mut cuts),
             SepFamily::KnapsackCover => separate_knapsack_cover_cuts(inputs.ctx, &mut cuts),
             SepFamily::Clique => separate_clique_cuts(inputs.ctx, inputs.clique_graph, &mut cuts),
@@ -97,12 +98,19 @@ fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
             }
             SepFamily::ZeroHalf => separate_zero_half_cuts(inputs.ctx, &mut cuts),
             SepFamily::Mcf => separate_mcf_cuts(inputs.ctx, inputs.mcf_graph, &mut cuts),
-            SepFamily::Gmi => separate_gmi_cuts(inputs.ctx, inputs.basis, &mut cuts),
+            SepFamily::Gmi => separate_gmi_and_strong_cg_cuts(
+                inputs.ctx,
+                inputs.basis,
+                inputs.enable_strong_cg,
+                &mut cuts,
+            ),
         }
     }
     let name = fam.name();
     for cut in &mut cuts {
-        cut.family = name;
+        if cut.family.is_empty() {
+            cut.family = name;
+        }
     }
     SepOutcome {
         family: name,
@@ -120,9 +128,22 @@ fn merge_family_outcome(
     telemetry: &mut SubsystemTelemetry,
 ) {
     verify_cuts_paranoia(env, &outcome.cuts, outcome.label);
-    let generated = outcome.cuts.len();
     crate::work::add(outcome.work.max(1));
-    telemetry.record_cut_generated(outcome.family, generated as u64, outcome.elapsed_s);
+    if outcome.family == Component::Gmi.as_str() {
+        let scg_name = Component::StrongCg.as_str();
+        let scg_cnt = outcome.cuts.iter().filter(|c| c.family == scg_name).count() as u64;
+        let gmi_cnt = (outcome.cuts.len() as u64).saturating_sub(scg_cnt);
+        telemetry.record_cut_generated(outcome.family, gmi_cnt, outcome.elapsed_s);
+        if scg_cnt > 0 {
+            telemetry.record_cut_generated(scg_name, scg_cnt, 0.0);
+        }
+    } else {
+        telemetry.record_cut_generated(
+            outcome.family,
+            outcome.cuts.len() as u64,
+            outcome.elapsed_s,
+        );
+    }
     pool.extend(outcome.cuts);
 }
 
@@ -242,6 +263,7 @@ pub(super) fn separate_cut_pool_dispatch(
         implied_bounds: &pre.implied_bounds,
         mcf_graph: &pre.mcf_graph,
         basis,
+        enable_strong_cg: env.cut_cfg.toggles.is_enabled(Component::StrongCg),
     };
     let threads = env.cut_cfg.threads.max(1);
     if threads <= 1 {
