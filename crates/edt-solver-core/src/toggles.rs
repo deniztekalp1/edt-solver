@@ -23,8 +23,10 @@ pub enum Component {
     CliqueStrengthen,
     IntegerDiv,
     Implications,
+    DisjSimplify,
     Gf2,
     Probing,
+    PairedProbe,
     RowAggregation,
     RowAggregationOptional,
     RowAggregationCleanup,
@@ -84,8 +86,10 @@ impl Component {
             Self::CliqueStrengthen => "clique_strengthen",
             Self::IntegerDiv => "integer_div",
             Self::Implications => "implications",
+            Self::DisjSimplify => "disj_simplify",
             Self::Gf2 => "gf2",
             Self::Probing => "probing",
+            Self::PairedProbe => "paired_probe",
             Self::RowAggregation => "row_aggregation",
             Self::RowAggregationOptional => "row_aggregation_optional",
             Self::RowAggregationCleanup => "row_aggregation_cleanup",
@@ -141,8 +145,10 @@ impl Component {
             "clique_strengthen" => Some(Self::CliqueStrengthen),
             "integer_div" => Some(Self::IntegerDiv),
             "implications" => Some(Self::Implications),
+            "disj_simplify" => Some(Self::DisjSimplify),
             "gf2" => Some(Self::Gf2),
             "probing" => Some(Self::Probing),
+            "paired_probe" => Some(Self::PairedProbe),
             "row_aggregation" => Some(Self::RowAggregation),
             "row_aggregation_optional" => Some(Self::RowAggregationOptional),
             "row_aggregation_cleanup" => Some(Self::RowAggregationCleanup),
@@ -197,8 +203,10 @@ impl Component {
         Self::CliqueStrengthen,
         Self::IntegerDiv,
         Self::Implications,
+        Self::DisjSimplify,
         Self::Gf2,
         Self::Probing,
+        Self::PairedProbe,
         Self::RowAggregation,
         Self::RowAggregationOptional,
         Self::RowAggregationCleanup,
@@ -372,7 +380,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 50);
+        assert_eq!(Component::ALL.len(), 52);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");

@@ -17,6 +17,8 @@ mod clique_strengthen_card;
 mod clique_vub;
 mod cliques;
 mod coeff_tighten;
+mod disj_simplify;
+mod disj_simplify_cert;
 mod dom_cols;
 mod dom_rows;
 mod dual_agg;
@@ -28,6 +30,8 @@ mod implications_probe;
 mod integer_div;
 mod integer_div_rref;
 mod locks;
+mod paired_probe;
+mod paired_probe_engine;
 mod parallel_cols;
 mod postsolve;
 mod probing;
@@ -51,12 +55,14 @@ use crate::presolve::{
     fbbt::{merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed},
     gf2::run_gf2_parity_presolve,
     locks::{apply_dual_locking, tighten_single_lock_rows_to_eq},
+    paired_probe::run_paired_binary_probing,
     parallel_cols::eliminate_parallel_cols,
     row_enum::run_small_row_enumeration,
     schedule::{
         RoundTrack, col_struct_sig, dom_sig, gated_bool, gated_pass, progress_sig,
-        run_impl_and_clique_passes, run_integer_div_deep_pass, run_probing_deep_pass,
-        run_timed_pass, should_rerun_heavy3, state_sig, timed_bool, timed_pass,
+        run_disj_simplify_deep_pass, run_impl_and_clique_passes, run_integer_div_deep_pass,
+        run_probing_deep_pass, run_timed_pass, should_rerun_heavy3, state_sig, timed_bool,
+        timed_pass,
     },
     singleton_ineq::{eliminate_doubleton_ineq_cols, eliminate_singleton_ineq_cols},
     sparsify::{run_implied_int_and_gcd, run_sparsify},
@@ -460,6 +466,12 @@ fn run_presolve_deep_passes(
         track.last_slow_sig = None;
         return PassResult::Changed;
     }
+    if toggles.is_enabled(Component::DisjSimplify) && !budget.is_time_exceeded() {
+        let r = run_disj_simplify_deep_pass(st, budget, track);
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
     if toggles.is_enabled(Component::DomCols)
         && should_rerun_heavy3(
             track.last_dom_sig,
@@ -532,6 +544,20 @@ fn run_late_deep_passes(
     if toggles.is_enabled(Component::Gf2) && !track.gf2_done && !budget.is_time_exceeded() {
         track.gf2_done = true;
         let r = timed_pass(st, "gf2", &mut track.nnz, run_gf2_parity_presolve);
+        if r != PassResult::Unchanged {
+            return r;
+        }
+    }
+    if toggles.is_enabled(Component::PairedProbe)
+        && track.paired_probe_runs < 2
+        && track.last_paired_probe_sig != Some(state_sig(st))
+        && !budget.is_time_exceeded()
+    {
+        track.paired_probe_runs += 1;
+        let r = timed_pass(st, "paired_probe", &mut track.nnz, |s| {
+            run_paired_binary_probing(s, budget)
+        });
+        track.last_paired_probe_sig = Some(state_sig(st));
         if r != PassResult::Unchanged {
             return r;
         }
