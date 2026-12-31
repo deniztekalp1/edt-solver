@@ -1,10 +1,3 @@
-//! Bounded archive of certified safe root LP duals for multi-dual reduced-cost domain fixing.
-//!
-//! Each retained snapshot stores only active integer/binary variable terms extracted from an
-//! `LpStatus::Optimal` root LP solve whose `safe_dual_bound` was independently certified by
-//! Neumaier-Shcherbina outward rounding. All snapshots are scoped to a single `model_generation`
-//! and invalidated whenever a root restart re-presolves the reduced model.
-
 use crate::index::ColIdx;
 use crate::lp::{LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
@@ -13,7 +6,6 @@ use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::BOUND_TOL;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 
-/// Maximum number of distinct certified root LP dual snapshots retained per model generation.
 pub(crate) const MAX_ARCHIVED_DUALS: usize = 6;
 
 const MIN_ACTIVE_RC: f64 = 1e-6;
@@ -21,16 +13,16 @@ const RC_REL_DIFF_TOL: f64 = 0.15;
 const DUAL_DUP_REL_TOL: f64 = 1e-6;
 const RC_INTERVAL_SAFETY: f64 = 1e-10;
 
-/// One active integer-variable reduced-cost term from a certified safe dual.
-///
-/// For any feasible solution `x` satisfying the snapshot's global bounds and cuts:
-/// - `rc > 0`: `obj(x) >= min_dual + rc * (x[col] - bound)` with `bound == snap_lb[col]`.
-/// - `rc < 0`: `obj(x) >= min_dual + (-rc) * (bound - x[col])` with `bound == snap_ub[col]`.
+#[derive(Debug, Clone, Copy)]
+enum RcBound {
+    AtLb { lb: f64, pos_rc: f64 },
+    AtUb { ub: f64, neg_rc: f64 },
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ActiveRcTerm {
     col: u32,
-    rc: f64,
-    bound: f64,
+    bound: RcBound,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +32,14 @@ struct CertifiedDualSnapshot {
     terms: Vec<ActiveRcTerm>,
 }
 
-/// Bounded per-generation archive of distinct certified root LP dual snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordOutcome {
+    Stored(u64),
+    DominatedByExisting,
+    DuplicateOf(u64),
+    Skipped,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RootDualArchive {
     enabled: bool,
@@ -87,25 +86,21 @@ impl RootDualArchive {
         self.snapshots.is_empty()
     }
 
-    /// Records a certified safe dual snapshot from an optimal root LP solve if distinct.
-    ///
-    /// Returns the sequence identifier of the stored (or matching/dominating) snapshot, or `None`
-    /// if the archive is disabled, the solve is not `Optimal` with a finite certified
-    /// `safe_dual_bound`, no unfixed integer variable has an active reduced cost, or the snapshot
-    /// was dropped in favor of strictly stronger archived duals.
     pub(crate) fn try_record(
         &mut self,
         model_generation: u64,
         reduced: &MipProblem,
         lp: &LpProblem,
         sol: &LpSolution,
-    ) -> Option<u64> {
+    ) -> RecordOutcome {
         let n = reduced.num_vars();
         self.ensure_generation(model_generation, n);
         if !self.enabled || sol.status != LpStatus::Optimal {
-            return None;
+            return RecordOutcome::Skipped;
         }
-        let exact_dual = sol.safe_dual_bound?;
+        let Some(exact_dual) = sol.safe_dual_bound else {
+            return RecordOutcome::Skipped;
+        };
         let min_dual = exact_dual.to_min(lp.orig_sense).value();
         if !min_dual.is_finite()
             || lp.num_cols != n
@@ -113,12 +108,12 @@ impl RootDualArchive {
             || lp.col_ub.len() != n
             || sol.reduced_costs.len() != n
         {
-            return None;
+            return RecordOutcome::Skipped;
         }
 
         let terms = extract_active_rc_terms(reduced, lp, &sol.reduced_costs);
         if terms.is_empty() {
-            return None;
+            return RecordOutcome::Skipped;
         }
         self.insert_snapshot(min_dual, terms)
     }
@@ -129,12 +124,12 @@ impl RootDualArchive {
         seq
     }
 
-    fn insert_snapshot(&mut self, min_dual: f64, terms: Vec<ActiveRcTerm>) -> Option<u64> {
+    fn insert_snapshot(&mut self, min_dual: f64, terms: Vec<ActiveRcTerm>) -> RecordOutcome {
         let mut dominated_indices = Vec::new();
         for (idx, existing) in self.snapshots.iter().enumerate() {
             let rel = compare_snapshots(existing, min_dual, &terms);
             if rel.existing_dominates_cand {
-                return Some(existing.seq);
+                return RecordOutcome::DominatedByExisting;
             }
             if rel.cand_dominates_existing {
                 dominated_indices.push(idx);
@@ -149,9 +144,9 @@ impl RootDualArchive {
                         min_dual,
                         terms,
                     };
-                    return Some(seq);
+                    return RecordOutcome::Stored(seq);
                 }
-                return Some(existing.seq);
+                return RecordOutcome::DuplicateOf(existing.seq);
             }
         }
 
@@ -165,7 +160,7 @@ impl RootDualArchive {
             for &extra_idx in dominated_indices.iter().skip(1).rev() {
                 self.snapshots.swap_remove(extra_idx);
             }
-            return Some(seq);
+            return RecordOutcome::Stored(seq);
         }
 
         if self.snapshots.len() < MAX_ARCHIVED_DUALS {
@@ -175,10 +170,10 @@ impl RootDualArchive {
                 min_dual,
                 terms,
             });
-            return Some(seq);
+            return RecordOutcome::Stored(seq);
         }
 
-        let worst_idx = self
+        let Some(worst_idx) = self
             .snapshots
             .iter()
             .enumerate()
@@ -187,7 +182,10 @@ impl RootDualArchive {
                     .total_cmp(&b.min_dual)
                     .then_with(|| a.seq.cmp(&b.seq))
             })
-            .map(|(i, _)| i)?;
+            .map(|(i, _)| i)
+        else {
+            return RecordOutcome::Skipped;
+        };
         let worst_dual = self.snapshots[worst_idx].min_dual;
         let tol = DUAL_DUP_REL_TOL * (1.0 + worst_dual.abs());
         if min_dual >= worst_dual - tol {
@@ -197,9 +195,9 @@ impl RootDualArchive {
                 min_dual,
                 terms,
             };
-            Some(seq)
+            RecordOutcome::Stored(seq)
         } else {
-            None
+            RecordOutcome::Skipped
         }
     }
 }
@@ -236,37 +234,58 @@ fn compare_snapshots(
                 j += 1;
             }
             std::cmp::Ordering::Equal => {
-                let ta = a[i];
-                let tb = b[j];
-                if ta.rc.signum() == tb.rc.signum() {
-                    let abs_a = ta.rc.abs();
-                    let abs_b = tb.rc.abs();
-                    let a_bound_stricter = if ta.rc > 0.0 {
-                        ta.bound < tb.bound - BOUND_TOL
-                    } else {
-                        ta.bound > tb.bound + BOUND_TOL
-                    };
-                    let b_bound_stricter = if ta.rc > 0.0 {
-                        tb.bound < ta.bound - BOUND_TOL
-                    } else {
-                        tb.bound > ta.bound + BOUND_TOL
-                    };
-                    if a_bound_stricter || abs_a > abs_b * (1.0 + 1e-6) {
+                match (a[i].bound, b[j].bound) {
+                    (
+                        RcBound::AtLb {
+                            lb: lb_a,
+                            pos_rc: abs_a,
+                        },
+                        RcBound::AtLb {
+                            lb: lb_b,
+                            pos_rc: abs_b,
+                        },
+                    ) => {
+                        if lb_a < lb_b - BOUND_TOL || abs_a > abs_b * (1.0 + 1e-6) {
+                            a_has_novel = true;
+                        }
+                        if lb_b < lb_a - BOUND_TOL || abs_b > abs_a * (1.0 + 1e-6) {
+                            b_has_novel = true;
+                        }
+                        let max_abs = abs_a.max(abs_b);
+                        if (lb_a - lb_b).abs() > BOUND_TOL
+                            || (abs_a - abs_b).abs() > RC_REL_DIFF_TOL * max_abs
+                        {
+                            near_dup = false;
+                        }
+                    }
+                    (
+                        RcBound::AtUb {
+                            ub: ub_a,
+                            neg_rc: abs_a,
+                        },
+                        RcBound::AtUb {
+                            ub: ub_b,
+                            neg_rc: abs_b,
+                        },
+                    ) => {
+                        if ub_a > ub_b + BOUND_TOL || abs_a > abs_b * (1.0 + 1e-6) {
+                            a_has_novel = true;
+                        }
+                        if ub_b > ub_a + BOUND_TOL || abs_b > abs_a * (1.0 + 1e-6) {
+                            b_has_novel = true;
+                        }
+                        let max_abs = abs_a.max(abs_b);
+                        if (ub_a - ub_b).abs() > BOUND_TOL
+                            || (abs_a - abs_b).abs() > RC_REL_DIFF_TOL * max_abs
+                        {
+                            near_dup = false;
+                        }
+                    }
+                    _ => {
                         a_has_novel = true;
-                    }
-                    if b_bound_stricter || abs_b > abs_a * (1.0 + 1e-6) {
                         b_has_novel = true;
-                    }
-                    let max_abs = abs_a.max(abs_b);
-                    if (ta.bound - tb.bound).abs() > BOUND_TOL
-                        || (abs_a - abs_b).abs() > RC_REL_DIFF_TOL * max_abs
-                    {
                         near_dup = false;
                     }
-                } else {
-                    a_has_novel = true;
-                    b_has_novel = true;
-                    near_dup = false;
                 }
                 i += 1;
                 j += 1;
@@ -312,21 +331,19 @@ fn extract_active_rc_terms(
         if rc > MIN_ACTIVE_RC && lb.is_finite() {
             terms.push(ActiveRcTerm {
                 col: j as u32,
-                rc,
-                bound: lb,
+                bound: RcBound::AtLb { lb, pos_rc: rc },
             });
         } else if rc < -MIN_ACTIVE_RC && ub.is_finite() {
             terms.push(ActiveRcTerm {
                 col: j as u32,
-                rc,
-                bound: ub,
+                bound: RcBound::AtUb { ub, neg_rc: -rc },
             });
         }
     }
     terms
 }
 
-/// Parameters for applying root reduced-cost fixing across the current LP dual and archived duals.
+#[derive(Clone, Copy)]
 pub(crate) struct MultiDualRcFixInput<'a> {
     pub(crate) model_generation: u64,
     pub(crate) reduced: &'a MipProblem,
@@ -337,7 +354,6 @@ pub(crate) struct MultiDualRcFixInput<'a> {
     pub(crate) current_sol: &'a LpSolution,
 }
 
-/// Outcome of multi-dual root reduced-cost fixing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MultiDualRcOutcome {
     Fixed {
@@ -382,87 +398,89 @@ fn apply_rc_term(
     tag: (&str, &str),
 ) -> Result<bool, ()> {
     let j = term.col as usize;
-    if term.rc > MIN_ACTIVE_RC {
-        if lp.col_lb[j] < term.bound - BOUND_TOL {
-            #[cfg(feature = "paranoia")]
-            panic!(
-                "PARANOIA root multi-dual RC: global lb loosened on col {j} ({} < {})",
-                lp.col_lb[j], term.bound
-            );
-            #[cfg(not(feature = "paranoia"))]
-            return Ok(false);
-        }
-        let d_safe = term.rc - RC_INTERVAL_SAFETY * (1.0 + term.rc);
-        let new_ub = (term.bound + gap / d_safe + 1e-6).floor();
-        if !new_ub.is_finite() {
-            return Ok(false);
-        }
-        if new_ub < lp.col_lb[j] - BOUND_TOL {
-            paranoia_assert_node_not_pruned(debug_sol.is_some(), tag.0);
-            return Err(());
-        }
-        if new_ub < lp.col_ub[j] - 0.5 {
-            let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
-            if let Some(dbg) = debug_sol {
-                dbg.check_var_bound(orig_c, lp.col_lb[j], new_ub, tag.0);
+    match term.bound {
+        RcBound::AtLb { lb, pos_rc } => {
+            if lp.col_lb[j] < lb - BOUND_TOL {
+                #[cfg(feature = "paranoia")]
+                panic!(
+                    "PARANOIA root multi-dual RC: global lb loosened on col {j} ({} < {})",
+                    lp.col_lb[j], lb
+                );
+                #[cfg(not(feature = "paranoia"))]
+                return Ok(false);
             }
-            lp.col_ub[j] = new_ub;
-            return Ok(true);
-        }
-    } else if term.rc < -MIN_ACTIVE_RC {
-        if lp.col_ub[j] > term.bound + BOUND_TOL {
-            #[cfg(feature = "paranoia")]
-            panic!(
-                "PARANOIA root multi-dual RC: global ub loosened on col {j} ({} > {})",
-                lp.col_ub[j], term.bound
-            );
-            #[cfg(not(feature = "paranoia"))]
-            return Ok(false);
-        }
-        let abs_d = -term.rc;
-        let abs_d_safe = abs_d - RC_INTERVAL_SAFETY * (1.0 + abs_d);
-        let new_lb = (term.bound - gap / abs_d_safe - 1e-6).ceil();
-        if !new_lb.is_finite() {
-            return Ok(false);
-        }
-        if new_lb > lp.col_ub[j] + BOUND_TOL {
-            paranoia_assert_node_not_pruned(debug_sol.is_some(), tag.1);
-            return Err(());
-        }
-        if new_lb > lp.col_lb[j] + 0.5 {
-            let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
-            if let Some(dbg) = debug_sol {
-                dbg.check_var_bound(orig_c, new_lb, lp.col_ub[j], tag.1);
+            let d_safe = pos_rc - RC_INTERVAL_SAFETY * (1.0 + pos_rc);
+            let new_ub = (lb + gap / d_safe + 1e-6).floor();
+            if !new_ub.is_finite() {
+                return Ok(false);
             }
-            lp.col_lb[j] = new_lb;
-            return Ok(true);
+            if new_ub < lp.col_lb[j] - BOUND_TOL {
+                paranoia_assert_node_not_pruned(debug_sol.is_some(), tag.0);
+                return Err(());
+            }
+            if new_ub < lp.col_ub[j] - 0.5 {
+                let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
+                if let Some(dbg) = debug_sol {
+                    dbg.check_var_bound(orig_c, lp.col_lb[j], new_ub, tag.0);
+                }
+                lp.col_ub[j] = new_ub;
+                return Ok(true);
+            }
+        }
+        RcBound::AtUb { ub, neg_rc } => {
+            if lp.col_ub[j] > ub + BOUND_TOL {
+                #[cfg(feature = "paranoia")]
+                panic!(
+                    "PARANOIA root multi-dual RC: global ub loosened on col {j} ({} > {})",
+                    lp.col_ub[j], ub
+                );
+                #[cfg(not(feature = "paranoia"))]
+                return Ok(false);
+            }
+            let abs_d_safe = neg_rc - RC_INTERVAL_SAFETY * (1.0 + neg_rc);
+            let new_lb = (ub - gap / abs_d_safe - 1e-6).ceil();
+            if !new_lb.is_finite() {
+                return Ok(false);
+            }
+            if new_lb > lp.col_ub[j] + BOUND_TOL {
+                paranoia_assert_node_not_pruned(debug_sol.is_some(), tag.1);
+                return Err(());
+            }
+            if new_lb > lp.col_lb[j] + 0.5 {
+                let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
+                if let Some(dbg) = debug_sol {
+                    dbg.check_var_bound(orig_c, new_lb, lp.col_ub[j], tag.1);
+                }
+                lp.col_lb[j] = new_lb;
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
 
-fn apply_current_sol_rc(
+struct CapturedCurrentDual {
+    min_dual: f64,
+    terms: Vec<ActiveRcTerm>,
+}
+
+fn capture_current_sol_rc(
     input: &MultiDualRcFixInput<'_>,
-    lp: &mut LpProblem,
-    debug_sol: Option<&DebugSolution>,
-) -> Result<usize, ()> {
+    lp: &LpProblem,
+) -> Option<CapturedCurrentDual> {
     if input.current_sol.status != LpStatus::Optimal {
-        return Ok(0);
+        return None;
     }
-    let Some(exact_dual) = input.current_sol.safe_dual_bound else {
-        return Ok(0);
-    };
-    let root_min_dual = exact_dual.to_min(input.orig_sense).value();
-    let gap =
-        (input.inc_min_obj - root_min_dual) + rc_gap_tol(input.inc_min_obj, input.min_obj_offset);
-    if !gap.is_finite() || gap < 0.0 {
-        return Ok(0);
+    let exact_dual = input.current_sol.safe_dual_bound?;
+    let min_dual = exact_dual.to_min(input.orig_sense).value();
+    if !min_dual.is_finite() {
+        return None;
     }
     let n = lp.num_cols.min(input.reduced.num_vars());
     if input.current_sol.reduced_costs.len() < n {
-        return Ok(0);
+        return None;
     }
-    let mut fixed = 0usize;
+    let mut terms = Vec::new();
     for j in 0..n {
         if !matches!(
             input.reduced.vars[j].var_type,
@@ -474,37 +492,48 @@ fn apply_current_sol_rc(
         if !d.is_finite() {
             continue;
         }
-        let term = if d > MIN_ACTIVE_RC && lp.col_lb[j].is_finite() {
-            ActiveRcTerm {
+        if d > MIN_ACTIVE_RC && lp.col_lb[j].is_finite() {
+            terms.push(ActiveRcTerm {
                 col: j as u32,
-                rc: d,
-                bound: lp.col_lb[j],
-            }
+                bound: RcBound::AtLb {
+                    lb: lp.col_lb[j],
+                    pos_rc: d,
+                },
+            });
         } else if d < -MIN_ACTIVE_RC && lp.col_ub[j].is_finite() {
-            ActiveRcTerm {
+            terms.push(ActiveRcTerm {
                 col: j as u32,
-                rc: d,
-                bound: lp.col_ub[j],
-            }
-        } else {
-            continue;
-        };
-        if apply_rc_term(
-            term,
-            gap,
-            input.map,
-            lp,
-            debug_sol,
-            ("root_rc_fix_ub", "root_rc_fix_lb"),
-        )? {
+                bound: RcBound::AtUb {
+                    ub: lp.col_ub[j],
+                    neg_rc: -d,
+                },
+            });
+        }
+    }
+    Some(CapturedCurrentDual { min_dual, terms })
+}
+
+fn apply_captured_terms(
+    terms: &[ActiveRcTerm],
+    min_dual: f64,
+    input: &MultiDualRcFixInput<'_>,
+    lp: &mut LpProblem,
+    debug_sol: Option<&DebugSolution>,
+    tag: (&str, &str),
+) -> Result<usize, ()> {
+    let gap = (input.inc_min_obj - min_dual) + rc_gap_tol(input.inc_min_obj, input.min_obj_offset);
+    if !gap.is_finite() || gap < 0.0 {
+        return Ok(0);
+    }
+    let mut fixed = 0usize;
+    for &term in terms {
+        if apply_rc_term(term, gap, input.map, lp, debug_sol, tag)? {
             fixed += 1;
         }
     }
     Ok(fixed)
 }
 
-/// Applies sound global reduced-cost fixing at the root using the current LP dual first,
-/// followed by all other distinct certified safe dual snapshots in `archive`.
 pub(crate) fn apply_multi_dual_root_rc_fixing(
     archive: &mut RootDualArchive,
     input: &MultiDualRcFixInput<'_>,
@@ -512,13 +541,29 @@ pub(crate) fn apply_multi_dual_root_rc_fixing(
     debug_sol: Option<&DebugSolution>,
 ) -> MultiDualRcOutcome {
     archive.ensure_generation(input.model_generation, input.reduced.num_vars());
-    // Record the current LP dual BEFORE mutating `lp.col_lb`/`lp.col_ub` so its stored bounds
-    // match the exact bounds under which `current_sol.safe_dual_bound` was certified.
-    let current_seq =
-        archive.try_record(input.model_generation, input.reduced, lp, input.current_sol);
+    let captured = capture_current_sol_rc(input, lp);
+    let recorded = archive.try_record(input.model_generation, input.reduced, lp, input.current_sol);
+    let skip_seq = match recorded {
+        RecordOutcome::Stored(seq) => Some(seq),
+        RecordOutcome::DominatedByExisting
+        | RecordOutcome::DuplicateOf(_)
+        | RecordOutcome::Skipped => None,
+    };
 
-    let Ok(current_fixed) = apply_current_sol_rc(input, lp, debug_sol) else {
-        return MultiDualRcOutcome::Fathomed;
+    let current_fixed = if let Some(cur) = captured {
+        let Ok(n_fixed) = apply_captured_terms(
+            &cur.terms,
+            cur.min_dual,
+            input,
+            lp,
+            debug_sol,
+            ("root_rc_fix_ub", "root_rc_fix_lb"),
+        ) else {
+            return MultiDualRcOutcome::Fathomed;
+        };
+        n_fixed
+    } else {
+        0
     };
     if !archive.enabled || archive.snapshots.is_empty() {
         return MultiDualRcOutcome::Fixed {
@@ -528,7 +573,7 @@ pub(crate) fn apply_multi_dual_root_rc_fixing(
     }
 
     let mut order: Vec<usize> = (0..archive.snapshots.len())
-        .filter(|&i| Some(archive.snapshots[i].seq) != current_seq)
+        .filter(|&i| Some(archive.snapshots[i].seq) != skip_seq)
         .collect();
     order.sort_by(|&a, &b| {
         archive.snapshots[b]
@@ -538,27 +583,19 @@ pub(crate) fn apply_multi_dual_root_rc_fixing(
     });
 
     let mut extra_archived_fixed = 0usize;
-    let pad = rc_gap_tol(input.inc_min_obj, input.min_obj_offset);
     for idx in order {
         let snap = &archive.snapshots[idx];
-        let gap = (input.inc_min_obj - snap.min_dual) + pad;
-        if !gap.is_finite() || gap < 0.0 {
-            continue;
-        }
-        for &term in &snap.terms {
-            match apply_rc_term(
-                term,
-                gap,
-                input.map,
-                lp,
-                debug_sol,
-                ("root_rc_multi_dual_ub", "root_rc_multi_dual_lb"),
-            ) {
-                Ok(true) => extra_archived_fixed += 1,
-                Ok(false) => {}
-                Err(()) => return MultiDualRcOutcome::Fathomed,
-            }
-        }
+        let Ok(n_fixed) = apply_captured_terms(
+            &snap.terms,
+            snap.min_dual,
+            input,
+            lp,
+            debug_sol,
+            ("root_rc_multi_dual_ub", "root_rc_multi_dual_lb"),
+        ) else {
+            return MultiDualRcOutcome::Fathomed;
+        };
+        extra_archived_fixed += n_fixed;
     }
 
     MultiDualRcOutcome::Fixed {
@@ -586,13 +623,6 @@ mod tests {
         }
     }
 
-    /// Builds a MIP with two complementary valid constraints `x1 + x3 >= 1` and `x0 + x3 >= 1`,
-    /// binary `x0, x1, x3`, and general integer `x2 in [0, 4]`, parameterized by sense & offset.
-    ///
-    /// Optimal integer solution is `(x0=0, x1=0, x2=0, x3=1)` with canonical min obj `5 + min_off`.
-    /// - Dual A (relaxation with `x1 + x3 >= 1`): `min_dual = 5 + min_off`, `rc = [5, 0, 2, 0]`.
-    /// - Dual B (relaxation with `x0 + x3 >= 1`): `min_dual = 5 + min_off`, `rc = [0, 5, 2, 0]`.
-    /// - Dual C (relaxation with `x0 + x1 + x3 >= 1` and `x0, x1` basic): `rc = [0, 0, 2, 0]`.
     fn complementary_dual_mip(sense: ObjSense, obj_offset: f64) -> MipProblem {
         let sign = match sense {
             ObjSense::Minimize => 1.0,
@@ -665,6 +695,16 @@ mod tests {
         (lp, sol)
     }
 
+    fn run_rc_case(
+        arch: &mut RootDualArchive,
+        input: &MultiDualRcFixInput<'_>,
+        dbg: &DebugSolution,
+    ) -> (LpProblem, MultiDualRcOutcome) {
+        let mut lp = LpProblem::from_mip(input.reduced, None, None);
+        let out = apply_multi_dual_root_rc_fixing(arch, input, &mut lp, Some(dbg));
+        (lp, out)
+    }
+
     #[test]
     fn multi_dual_fixes_strictly_more_than_either_dual_alone_across_senses_and_offsets() {
         for (sense, offset) in [
@@ -677,36 +717,29 @@ mod tests {
             let prob = complementary_dual_mip(sense, offset);
             let map = identity_map(prob.num_vars());
             let min_off = to_min_obj(sense, offset);
-            // Incumbent `(x0=0, x1=0, x2=1, x3=1)` has min_obj = min_off + 7.0 (gap = 2.0 vs dual 5.0).
-            // Strictly better debug solution `(0, 0, 0, 1)` has min_obj = min_off + 5.0.
             let inc_min = min_off + 7.0;
             let dbg = DebugSolution::new(vec![0.0, 0.0, 0.0, 1.0], 1e-6);
 
-            // Dual A (from row r1: x1 + x3 >= 1) has rc = [5, 0, 2, 0]: fixes x0=0 and x2<=1, NOT x1.
             let (lp_a, sol_a) = solve_subset_lp(&prob, 1);
             assert!(sol_a.reduced_costs[0] > 4.9 && sol_a.reduced_costs[1].abs() < 1e-6);
-
-            // Dual B (from row r0: x0 + x3 >= 1) has rc = [0, 5, 2, 0]: fixes x1=0 and x2<=1, NOT x0.
             let (_lp_b, sol_b) = solve_subset_lp(&prob, 0);
             assert!(sol_b.reduced_costs[1] > 4.9 && sol_b.reduced_costs[0].abs() < 1e-6);
 
-            // Dual A alone:
-            let mut lp_only_a = LpProblem::from_mip(&prob, None, None);
-            let mut arch_a = RootDualArchive::new(false);
-            let out_a = apply_multi_dual_root_rc_fixing(
-                &mut arch_a,
-                &MultiDualRcFixInput {
-                    model_generation: 0,
-                    reduced: &prob,
-                    map: &map,
-                    orig_sense: sense,
-                    min_obj_offset: min_off,
-                    inc_min_obj: inc_min,
-                    current_sol: &sol_a,
-                },
-                &mut lp_only_a,
-                Some(&dbg),
-            );
+            let inp_a = MultiDualRcFixInput {
+                model_generation: 0,
+                reduced: &prob,
+                map: &map,
+                orig_sense: sense,
+                min_obj_offset: min_off,
+                inc_min_obj: inc_min,
+                current_sol: &sol_a,
+            };
+            let inp_b = MultiDualRcFixInput {
+                current_sol: &sol_b,
+                ..inp_a
+            };
+
+            let (lp_only_a, out_a) = run_rc_case(&mut RootDualArchive::new(false), &inp_a, &dbg);
             assert_eq!(
                 out_a,
                 MultiDualRcOutcome::Fixed {
@@ -714,27 +747,16 @@ mod tests {
                     extra_archived_fixed: 0,
                 }
             );
-            assert_eq!(lp_only_a.col_ub[0], 0.0);
-            assert_eq!(lp_only_a.col_ub[1], 1.0);
-            assert_eq!(lp_only_a.col_ub[2], 1.0);
-
-            // Dual B alone:
-            let mut lp_only_b = LpProblem::from_mip(&prob, None, None);
-            let mut arch_b = RootDualArchive::new(false);
-            let out_b = apply_multi_dual_root_rc_fixing(
-                &mut arch_b,
-                &MultiDualRcFixInput {
-                    model_generation: 0,
-                    reduced: &prob,
-                    map: &map,
-                    orig_sense: sense,
-                    min_obj_offset: min_off,
-                    inc_min_obj: inc_min,
-                    current_sol: &sol_b,
-                },
-                &mut lp_only_b,
-                Some(&dbg),
+            assert_eq!(
+                (
+                    lp_only_a.col_ub[0],
+                    lp_only_a.col_ub[1],
+                    lp_only_a.col_ub[2]
+                ),
+                (0.0, 1.0, 1.0)
             );
+
+            let (lp_only_b, out_b) = run_rc_case(&mut RootDualArchive::new(false), &inp_b, &dbg);
             assert_eq!(
                 out_b,
                 MultiDualRcOutcome::Fixed {
@@ -742,28 +764,21 @@ mod tests {
                     extra_archived_fixed: 0,
                 }
             );
-            assert_eq!(lp_only_b.col_ub[0], 1.0);
-            assert_eq!(lp_only_b.col_ub[1], 0.0);
-            assert_eq!(lp_only_b.col_ub[2], 1.0);
-
-            // Retaining Dual A + applying Dual B fixes strictly more (both x0=0, x1=0, and x2<=1)!
-            let mut lp_both = LpProblem::from_mip(&prob, None, None);
-            let mut arch_both = RootDualArchive::new(true);
-            assert!(arch_both.try_record(0, &prob, &lp_a, &sol_a).is_some());
-            let out_both = apply_multi_dual_root_rc_fixing(
-                &mut arch_both,
-                &MultiDualRcFixInput {
-                    model_generation: 0,
-                    reduced: &prob,
-                    map: &map,
-                    orig_sense: sense,
-                    min_obj_offset: min_off,
-                    inc_min_obj: inc_min,
-                    current_sol: &sol_b,
-                },
-                &mut lp_both,
-                Some(&dbg),
+            assert_eq!(
+                (
+                    lp_only_b.col_ub[0],
+                    lp_only_b.col_ub[1],
+                    lp_only_b.col_ub[2]
+                ),
+                (1.0, 0.0, 1.0)
             );
+
+            let mut arch_both = RootDualArchive::new(true);
+            assert!(matches!(
+                arch_both.try_record(0, &prob, &lp_a, &sol_a),
+                RecordOutcome::Stored(_)
+            ));
+            let (lp_both, out_both) = run_rc_case(&mut arch_both, &inp_b, &dbg);
             assert_eq!(
                 out_both,
                 MultiDualRcOutcome::Fixed {
@@ -771,20 +786,20 @@ mod tests {
                     extra_archived_fixed: 1,
                 }
             );
-            assert_eq!(lp_both.col_ub[0], 0.0);
-            assert_eq!(lp_both.col_ub[1], 0.0);
-            assert_eq!(lp_both.col_ub[2], 1.0);
-            assert!(out_both.total_fixed() > out_a.total_fixed());
-            assert!(out_both.total_fixed() > out_b.total_fixed());
+            assert_eq!(
+                (lp_both.col_ub[0], lp_both.col_ub[1], lp_both.col_ub[2]),
+                (0.0, 0.0, 1.0)
+            );
+            assert!(
+                out_both.total_fixed() > out_a.total_fixed()
+                    && out_both.total_fixed() > out_b.total_fixed()
+            );
             assert_eq!(arch_both.len(), 2);
         }
     }
 
     #[test]
     fn archived_dual_fixes_variable_even_when_current_dual_fixes_zero() {
-        // Current LP has a degenerate dual where x0 has rc=0 (fixing 0 vars),
-        // while an earlier certified dual has rc(x0)=-5 at ub=1 (fixing x0 >= 1, lower bound!)
-        // and general integer x1 in [0, 4] has rc(x1)=-2 at ub=4 (tightening x1 >= 3!).
         let prob = MipProblem::new(
             "lb_tighten_archived_only".to_string(),
             "obj".to_string(),
@@ -829,21 +844,19 @@ mod tests {
             solver_a.solve_with_bounds(&lp_a.col_lb, &lp_a.col_ub, None, &LpConfig::default());
         assert_eq!(sol_a.status, LpStatus::Optimal);
         assert!(sol_a.safe_dual_bound.is_some());
-        // Dual A has min_dual = 250 - 5 - 8 = 237, rc = [-5, -2, 0].
         assert!(sol_a.reduced_costs[0] < -4.9);
         assert!(sol_a.reduced_costs[1] < -1.9);
 
-        // Build a second certified LP with an uncertified safe_dual_bound=None (e.g. numerical
-        // recovery failure on final cut round) so current_sol fixes 0 vars on its own.
         let mut sol_b = sol_a.clone();
         sol_b.safe_dual_bound = None;
 
         let mut lp = lp_a.clone();
         let mut arch = RootDualArchive::new(true);
-        assert!(arch.try_record(0, &prob, &lp_a, &sol_a).is_some());
+        assert!(matches!(
+            arch.try_record(0, &prob, &lp_a, &sol_a),
+            RecordOutcome::Stored(_)
+        ));
 
-        // Optimal solution is (1, 4, 0) with obj = 237; incumbent is 239 (gap = 2.0).
-        // Dual A fixes x0 >= ceil(1 - 2/5) = 1 and tightens x1 >= ceil(4 - 2/2) = 3!
         let dbg = DebugSolution::new(vec![1.0, 4.0, 0.0], 1e-6);
         let out = apply_multi_dual_root_rc_fixing(
             &mut arch,
@@ -893,11 +906,6 @@ mod tests {
 
     #[test]
     fn contradictory_certified_duals_fathom_root_cleanly() {
-        // min 5*x1 + 5*x2 s.t. x1 - x0 >= 0 (r0), x2 + x0 >= 1 (r1), x0,x1,x2 in {0,1}.
-        // True MIP opt = 5.0. Under cutoff 2.0:
-        // - y_A = (5, 0) certifies L_A = 0, rc_A(x0) = +5 => x0 <= 0 (does not fathom alone).
-        // - y_B = (0, 5) certifies L_B = 0, rc_B(x0) = -5 => x0 >= 1 (does not fathom alone).
-        // Retaining both immediately proves x0 <= 0 AND x0 >= 1 => Fathomed.
         let bin = |name: &str, obj: f64| Variable {
             name: name.to_string(),
             var_type: VarType::Binary,
@@ -969,7 +977,10 @@ mod tests {
 
         let mut lp_both = lp.clone();
         let mut arch_both = RootDualArchive::new(true);
-        assert!(arch_both.try_record(0, &prob, &lp, &sol_a).is_some());
+        assert!(matches!(
+            arch_both.try_record(0, &prob, &lp, &sol_a),
+            RecordOutcome::Stored(_)
+        ));
         let out_both = apply_multi_dual_root_rc_fixing(
             &mut arch_both,
             &MultiDualRcFixInput {
@@ -993,34 +1004,40 @@ mod tests {
         let (lp_a, mut sol_a) = solve_subset_lp(&prob, 1);
         let mut arch = RootDualArchive::new(true);
 
-        // Uncertified dual (`safe_dual_bound: None`) must never be recorded.
         let mut uncertified = sol_a.clone();
         uncertified.safe_dual_bound = None;
-        assert!(arch.try_record(0, &prob, &lp_a, &uncertified).is_none());
+        assert_eq!(
+            arch.try_record(0, &prob, &lp_a, &uncertified),
+            RecordOutcome::Skipped
+        );
         assert!(arch.is_empty());
 
-        // Non-optimal status must never be recorded even if safe_dual_bound is Some.
         sol_a.status = LpStatus::DualCutoff;
-        assert!(arch.try_record(0, &prob, &lp_a, &sol_a).is_none());
+        assert_eq!(
+            arch.try_record(0, &prob, &lp_a, &sol_a),
+            RecordOutcome::Skipped
+        );
         assert!(arch.is_empty());
 
-        // Certified optimal dual records cleanly at generation 0.
         sol_a.status = LpStatus::Optimal;
-        let seq0 = arch.try_record(0, &prob, &lp_a, &sol_a);
-        assert!(seq0.is_some());
+        let rec0 = arch.try_record(0, &prob, &lp_a, &sol_a);
+        assert_eq!(rec0, RecordOutcome::Stored(0));
         assert_eq!(arch.len(), 1);
 
-        // Duplicate recording does not grow the archive.
-        let seq_dup = arch.try_record(0, &prob, &lp_a, &sol_a);
-        assert_eq!(seq_dup, seq0);
+        let dup_res = arch.try_record(0, &prob, &lp_a, &sol_a);
+        assert!(
+            dup_res == RecordOutcome::DominatedByExisting
+                || dup_res == RecordOutcome::DuplicateOf(0)
+        );
         assert_eq!(arch.len(), 1);
 
-        // Bumping `model_generation` (root restart / re-presolve) clears all prior snapshots.
         arch.ensure_generation(1, prob.num_vars());
         assert!(arch.is_empty());
 
-        // Applying fixing at generation 1 with a new generation never reuses generation 0 snapshots.
-        assert!(arch.try_record(0, &prob, &lp_a, &sol_a).is_some());
+        assert!(matches!(
+            arch.try_record(0, &prob, &lp_a, &sol_a),
+            RecordOutcome::Stored(_)
+        ));
         assert_eq!(arch.len(), 1);
         let mut lp = LpProblem::from_mip(&prob, None, None);
         let map = identity_map(prob.num_vars());
@@ -1085,7 +1102,10 @@ mod tests {
             sol.reduced_costs = vec![0.0; n];
             sol.reduced_costs[k] = 5.0;
             sol.safe_dual_bound = Some(crate::types::ExactLpDual(k as f64));
-            assert!(arch.try_record(0, &prob, &lp, &sol).is_some());
+            assert!(matches!(
+                arch.try_record(0, &prob, &lp, &sol),
+                RecordOutcome::Stored(_)
+            ));
             assert!(arch.len() <= MAX_ARCHIVED_DUALS);
         }
         assert_eq!(arch.len(), MAX_ARCHIVED_DUALS);

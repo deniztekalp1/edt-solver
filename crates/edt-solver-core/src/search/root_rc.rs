@@ -736,11 +736,11 @@ mod tests {
             rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
             block_proj_cert: None,
         };
-        assert!(
+        assert!(matches!(
             st.dual_archive
-                .try_record(st.model_generation, &st.reduced, &lp, &sol)
-                .is_some()
-        );
+                .try_record(st.model_generation, &st.reduced, &lp, &sol),
+            crate::search::root_dual_archive::RecordOutcome::Stored(_)
+        ));
         assert_eq!(st.dual_archive.len(), 1);
 
         apply_root_restart_model(&env, &mut st, dummy_restart_output(orig.vars[1].clone()));
