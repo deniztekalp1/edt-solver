@@ -7,8 +7,8 @@ use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic, try_rins_dive};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
-use crate::search::root::RootEnv;
-use crate::search::types::IncumbentTracker;
+use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::types::{CutHook, CutHookArgs, IncumbentTracker};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase};
 use crate::toggles::Component;
 
@@ -285,6 +285,69 @@ impl<'a> InterRoundHeurView<'a> {
         };
         req.telemetry.record_heur_call(rec, found, dt);
     }
+}
+
+pub(super) fn invoke_root_cuts_with_inter_heur(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    restart_idx: u32,
+    hook: &mut CutHook<'_>,
+    final_lp: &mut Option<crate::lp::ReusableLp>,
+) -> usize {
+    let cur_primal_bound = st.inc.primal_bound();
+    let min_obj_offset = st.inc.min_obj_offset();
+    let primal_orig = st.inc.orig_obj();
+    let use_inter_heur =
+        env.config.enable_heuristics && env.config.toggles.is_enabled(Component::InterRoundHeur);
+    let mut inter_heur = use_inter_heur.then(|| {
+        InterRoundHeurView::new(InterRoundHeurParams {
+            env,
+            reduced: &st.reduced,
+            map: &st.map,
+            lean_lp: &iter.lean_lp,
+            lean_solver: &mut iter.lean_solver,
+            lean_basis: iter.root_sol.basis.clone(),
+            down_locks: &iter.down_locks,
+            up_locks: &iter.up_locks,
+            has_continuous: iter.has_continuous,
+            inc: &mut st.inc,
+            heuristics_s: &mut st.metrics.heuristics_s,
+            restart_idx,
+        })
+    });
+    let mut round_heur_cb = |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| {
+        inter_heur
+            .as_mut()
+            .map_or_else(Default::default, |v| v.run_round(req))
+    };
+    let round_heur: Option<crate::cuts::RoundHeurHook<'_>> =
+        use_inter_heur.then_some(&mut round_heur_cb);
+    hook(&mut CutHookArgs {
+        reduced: &st.reduced,
+        map: &st.map,
+        lp: &mut iter.lp,
+        basis: &mut iter.root_sol.basis,
+        primal: &iter.root_sol.primal,
+        debug_sol: st.debug_sol.as_ref(),
+        lp_iters: &mut st.metrics.lp_iters,
+        telemetry: &mut st.metrics.telemetry,
+        profiler: &mut st.metrics.profiler,
+        best_root_cut_obj: &mut st.best_root_cut_obj,
+        trace: st.trace,
+        primal_orig,
+        is_secondary_pass: restart_idx > 0,
+        shadow: st.shadow.as_mut(),
+        final_lp,
+        cut_cache: &mut st.cut_cache,
+        dual_archive: &mut st.dual_archive,
+        model_generation: st.model_generation,
+        cur_primal_bound,
+        min_obj_offset,
+        use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
+        root_lp_work: iter.root_lp_work,
+        round_heur,
+    })
 }
 
 #[cfg(test)]

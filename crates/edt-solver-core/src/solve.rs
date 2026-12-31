@@ -343,6 +343,7 @@ fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> 
         primal_orig: args.primal_orig,
         shadow: args.shadow.as_deref_mut(),
         final_lp: Some(args.final_lp),
+        dual_archive: Some(args.dual_archive),
         model_generation: args.model_generation,
         cur_primal_bound: args.cur_primal_bound,
         min_obj_offset: args.min_obj_offset,

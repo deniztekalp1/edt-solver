@@ -134,6 +134,10 @@ pub struct SearchTelemetry {
     #[serde(default)]
     pub obj_prop_pruned: u64,
     #[serde(default)]
+    pub root_rc_fixings: u64,
+    #[serde(default)]
+    pub root_rc_multi_dual_fixings: u64,
+    #[serde(default)]
     pub pruned_tree_weight: f64,
 }
 

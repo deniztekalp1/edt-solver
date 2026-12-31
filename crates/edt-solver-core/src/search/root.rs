@@ -11,6 +11,7 @@ use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::assign_pricing::run_root_assignment_pricing;
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::try_finish_integral_root;
+use crate::search::root_dual_archive::RootDualArchive;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::{
     run_pre_lp_cdsearch, run_pre_lp_feas_jump, run_pre_lp_local_mip, run_pre_lp_packing_heur,
@@ -21,13 +22,13 @@ use crate::search::root_lp::{
     finish_root_infeasible, handle_root_lp_status, solve_root_lp_dispatch,
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
-use crate::search::root_round_heur::{InterRoundHeurParams, InterRoundHeurView};
+use crate::search::root_round_heur::invoke_root_cuts_with_inter_heur;
 use crate::search::separator_decomp::run_pre_lp_separator_decomp;
 use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
-    CutHook, CutHookArgs, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
+    CutHook, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
     certified_lattice_optimal, compute_var_locks, detect_exact_obj_lattice, round_min_dual,
     round_min_dual_to_lattice, to_min_obj,
 };
@@ -122,6 +123,7 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) shadow: Option<ShadowCutPool>,
     pub(super) model_generation: u64,
     pub(super) cut_cache: RootCutCache,
+    pub(super) dual_archive: RootDualArchive,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
     pub(super) block_proj_cert: Option<Arc<BlockProjectionCertData>>,
@@ -261,6 +263,7 @@ fn init_root_state<'a, 'b>(
         shadow: env.config.shadow_cut_pool.then(ShadowCutPool::new),
         model_generation: 0,
         cut_cache: RootCutCache::default(),
+        dual_archive: RootDualArchive::new(env.config.toggles.is_enabled(Component::MultiDualRc)),
         conflict_graph: None,
         rins_fix_adapter: FixRateAdapter::default(),
         block_proj_cert: prob.block_proj_cert.cloned().map(Arc::new),
@@ -468,6 +471,9 @@ fn solve_root_lp_phase(
         return Err(early);
     }
 
+    st.dual_archive
+        .try_record(st.model_generation, &st.reduced, &lp, &root_sol);
+
     let lp_solver = lean_solver.clone();
     let t = &env.config.toggles;
     let pre_cut_primal = (t.is_enabled(Component::RinsSubmip)
@@ -555,6 +561,12 @@ fn apply_root_cuts_phase(
                     st.metrics.telemetry.search.root_bound_after_cuts = Some(fb_sol.obj_value);
                 }
                 iter.root_sol = fb_sol;
+                st.dual_archive.try_record(
+                    st.model_generation,
+                    &st.reduced,
+                    &iter.lp,
+                    &iter.root_sol,
+                );
             }
             st.metrics.cuts_s += cuts_t0.elapsed_s();
             return None;
@@ -564,6 +576,8 @@ fn apply_root_cuts_phase(
                 st.metrics.telemetry.search.root_bound_after_cuts = Some(after_cuts.obj_value);
             }
             iter.root_sol = after_cuts;
+            st.dual_archive
+                .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);
             if let Some(early) = try_finish_integral_root(
                 env,
                 st,
@@ -581,68 +595,6 @@ fn apply_root_cuts_phase(
     iter.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
-}
-
-fn invoke_root_cuts_with_inter_heur(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    restart_idx: u32,
-    hook: &mut CutHook<'_>,
-    final_lp: &mut Option<crate::lp::ReusableLp>,
-) -> usize {
-    let cur_primal_bound = st.inc.primal_bound();
-    let min_obj_offset = st.inc.min_obj_offset();
-    let primal_orig = st.inc.orig_obj();
-    let use_inter_heur =
-        env.config.enable_heuristics && env.config.toggles.is_enabled(Component::InterRoundHeur);
-    let mut inter_heur = use_inter_heur.then(|| {
-        InterRoundHeurView::new(InterRoundHeurParams {
-            env,
-            reduced: &st.reduced,
-            map: &st.map,
-            lean_lp: &iter.lean_lp,
-            lean_solver: &mut iter.lean_solver,
-            lean_basis: iter.root_sol.basis.clone(),
-            down_locks: &iter.down_locks,
-            up_locks: &iter.up_locks,
-            has_continuous: iter.has_continuous,
-            inc: &mut st.inc,
-            heuristics_s: &mut st.metrics.heuristics_s,
-            restart_idx,
-        })
-    });
-    let mut round_heur_cb = |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| {
-        inter_heur
-            .as_mut()
-            .map_or_else(Default::default, |v| v.run_round(req))
-    };
-    let round_heur: Option<crate::cuts::RoundHeurHook<'_>> =
-        use_inter_heur.then_some(&mut round_heur_cb);
-    hook(&mut CutHookArgs {
-        reduced: &st.reduced,
-        map: &st.map,
-        lp: &mut iter.lp,
-        basis: &mut iter.root_sol.basis,
-        primal: &iter.root_sol.primal,
-        debug_sol: st.debug_sol.as_ref(),
-        lp_iters: &mut st.metrics.lp_iters,
-        telemetry: &mut st.metrics.telemetry,
-        profiler: &mut st.metrics.profiler,
-        best_root_cut_obj: &mut st.best_root_cut_obj,
-        trace: st.trace,
-        primal_orig,
-        is_secondary_pass: restart_idx > 0,
-        shadow: st.shadow.as_mut(),
-        final_lp,
-        cut_cache: &mut st.cut_cache,
-        model_generation: st.model_generation,
-        cur_primal_bound,
-        min_obj_offset,
-        use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
-        root_lp_work: iter.root_lp_work,
-        round_heur,
-    })
 }
 
 #[cfg(test)]

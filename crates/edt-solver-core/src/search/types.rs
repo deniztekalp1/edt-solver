@@ -12,6 +12,7 @@ pub use crate::reformulate::{
 };
 use crate::replay_trace::ReplayTrace;
 use crate::search::bound_chain::BoundChain;
+use crate::search::root_dual_archive::RootDualArchive;
 pub(super) use crate::search::telemetry::IncumbentTracker;
 use crate::search::{BOUND_TOL, INT_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
@@ -92,6 +93,7 @@ pub struct CutHookArgs<'a, 'b> {
     pub shadow: Option<&'a mut ShadowCutPool>,
     pub final_lp: &'a mut Option<ReusableLp>,
     pub cut_cache: &'a mut RootCutCache,
+    pub(crate) dual_archive: &'a mut RootDualArchive,
     pub model_generation: u64,
     pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
     pub(crate) min_obj_offset: f64,

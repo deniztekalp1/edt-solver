@@ -599,6 +599,7 @@ mod tests {
             shadow: None,
             model_generation: 0,
             cut_cache: crate::cuts::RootCutCache::default(),
+            dual_archive: crate::search::root_dual_archive::RootDualArchive::default(),
             conflict_graph: None,
             rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
             block_proj_cert: None,
