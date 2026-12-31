@@ -56,6 +56,7 @@ pub enum Component {
     ObjProp,
     MultiDualRc,
     SeparatorDecomp,
+    TargetReform,
     // Primal heuristics
     Rounding,
     Diving,
@@ -116,6 +117,7 @@ impl Component {
             Self::ObjProp => "obj_prop",
             Self::MultiDualRc => "multi_dual_rc",
             Self::SeparatorDecomp => "separator_decomp",
+            Self::TargetReform => "target_reform",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
@@ -175,6 +177,7 @@ impl Component {
             "obj_prop" => Some(Self::ObjProp),
             "multi_dual_rc" => Some(Self::MultiDualRc),
             "separator_decomp" => Some(Self::SeparatorDecomp),
+            "target_reform" => Some(Self::TargetReform),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
@@ -233,6 +236,7 @@ impl Component {
         Self::ObjProp,
         Self::MultiDualRc,
         Self::SeparatorDecomp,
+        Self::TargetReform,
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
@@ -346,6 +350,7 @@ impl SolverToggles {
             Component::RowAggregationOptional,
             Component::BlockProjection,
             Component::AssignmentPricing,
+            Component::TargetReform,
         ] {
             copy.disable(c);
         }
@@ -361,6 +366,7 @@ impl SolverToggles {
         copy.disable(Component::BlockProjection);
         copy.disable(Component::SeparatorDecomp);
         copy.disable(Component::AssignmentPricing);
+        copy.disable(Component::TargetReform);
         copy
     }
 }
@@ -408,7 +414,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 52);
+        assert_eq!(Component::ALL.len(), 53);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
@@ -429,6 +435,7 @@ mod tests {
             Component::RowAggregationCleanup,
             Component::BlockProjection,
             Component::SeparatorDecomp,
+            Component::TargetReform,
             Component::AssignmentPricing,
         ] {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
