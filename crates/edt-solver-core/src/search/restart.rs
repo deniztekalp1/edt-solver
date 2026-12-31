@@ -172,7 +172,10 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     st.invalidate_plunge_cache();
     let cur_dual = st.current_dual_bound(None);
     if st.inc.bound_fathoms(cur_dual) {
-        st.metrics.telemetry.search.nodes_pruned_bound += st.total_open_nodes() as u64;
+        st.metrics.telemetry.search.record_bound_prune(
+            crate::stats::BoundPruneSite::Queue,
+            st.total_open_nodes() as u64,
+        );
         st.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
@@ -439,7 +442,10 @@ pub(super) fn seed_root_children(
             if st.inc.bound_fathoms(child_dual) {
                 paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_domain_fixed_cutoff");
                 st.record_pruned_node_weight(0);
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                st.metrics
+                    .telemetry
+                    .search
+                    .record_bound_prune(crate::stats::BoundPruneSite::StrongBranch, 1);
                 return false;
             }
             st.record_pruned_node_weight(1);
@@ -463,7 +469,10 @@ pub(super) fn seed_root_children(
             paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_both_pruned");
             st.record_pruned_node_weight(0);
             if from_cutoff {
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                st.metrics
+                    .telemetry
+                    .search
+                    .record_bound_prune(crate::stats::BoundPruneSite::StrongBranch, 1);
             } else {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             }

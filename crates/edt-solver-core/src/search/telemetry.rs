@@ -400,6 +400,20 @@ impl SearchMetrics {
     where
         F: FnOnce(Vec<f64>) -> Option<f64>,
     {
+        self.record_heur_outcome_named(comp.as_str(), ctx, cost, sub, accept)
+    }
+
+    pub(crate) fn record_heur_outcome_named<F>(
+        &mut self,
+        component_name: &str,
+        ctx: HeurRecordCtx,
+        cost: (u64, u64, u64, f64),
+        sub: SubMipOutcome,
+        accept: F,
+    ) -> RecordedHeurOutcome
+    where
+        F: FnOnce(Vec<f64>) -> Option<f64>,
+    {
         let (work_before, work_used, lp_iters_used, dt) = cost;
         self.heuristics_s += dt;
         let found_feasible = sub.solution.is_some();
@@ -418,7 +432,7 @@ impl SearchMetrics {
         let rec = HeurCallRecord {
             termination: sub.termination,
             phase: ctx.phase,
-            component: comp.as_str().to_string(),
+            component: component_name.to_string(),
             work_before,
             work_used,
             lp_iters_used,
@@ -440,8 +454,8 @@ impl SearchMetrics {
     }
 }
 
-pub(crate) fn run_recorded_heuristic<R, A>(
-    comp: Component,
+pub(crate) fn run_recorded_named_heuristic<R, A>(
+    name: &str,
     enabled: bool,
     ctx: HeurRecordCtx,
     metrics: &mut SearchMetrics,
@@ -469,14 +483,29 @@ where
         None => SubMipOutcome::skipped(HeurOutcome::NoSolution, None),
     };
     metrics
-        .record_heur_outcome(
-            comp,
+        .record_heur_outcome_named(
+            name,
             ctx,
             (work_before, work_used, lp_iters_used, dt),
             sub,
             accept,
         )
         .improved
+}
+
+pub(crate) fn run_recorded_heuristic<R, A>(
+    comp: Component,
+    enabled: bool,
+    ctx: HeurRecordCtx,
+    metrics: &mut SearchMetrics,
+    run: R,
+    accept: A,
+) -> bool
+where
+    R: FnOnce(&mut u64) -> Option<(f64, Vec<f64>)>,
+    A: FnOnce(Vec<f64>) -> Option<f64>,
+{
+    run_recorded_named_heuristic(comp.as_str(), enabled, ctx, metrics, run, accept)
 }
 
 pub(crate) fn run_recorded_submip_heuristic_outcome<R, A>(
@@ -727,5 +756,25 @@ mod tests {
             assert_ne!(a0, b0);
             assert_ne!(b0, b1);
         }
+    }
+
+    #[test]
+    fn feas_pump_telemetry_records_separately_from_diving() {
+        let mut metrics = SearchMetrics::start();
+        let ctx = HeurRecordCtx::root(HeurPhase::RootPostCut, None, Some(10.0));
+        let ok =
+            run_recorded_named_heuristic("feas_pump", true, ctx, &mut metrics, |_| None, |_| None);
+        assert!(!ok);
+        assert_eq!(
+            metrics
+                .telemetry
+                .heuristics
+                .get("feas_pump")
+                .map(|h| h.calls),
+            Some(1)
+        );
+        assert!(!metrics.telemetry.heuristics.contains_key("diving"));
+        assert_eq!(metrics.telemetry.heur_calls.len(), 1);
+        assert_eq!(metrics.telemetry.heur_calls[0].component, "feas_pump");
     }
 }

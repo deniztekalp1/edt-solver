@@ -402,7 +402,10 @@ impl TreeState<'_, '_> {
                 add_pruned_weight(&mut self.pruned_tree_weight, n.depth);
                 *slot = None;
                 self.carry_steps[v] = 0;
-                self.metrics.telemetry.search.nodes_pruned_bound += 1;
+                self.metrics
+                    .telemetry
+                    .search
+                    .record_bound_prune(crate::stats::BoundPruneSite::Queue, 1);
             }
         }
     }
@@ -420,7 +423,10 @@ impl TreeState<'_, '_> {
         self.metrics.telemetry.search.numerical_errors += 1;
         if self.inc.bound_fathoms(node.dual_bound) {
             self.record_pruned_node_weight(node.depth);
-            self.metrics.telemetry.search.nodes_pruned_bound += 1;
+            self.metrics
+                .telemetry
+                .search
+                .record_bound_prune(crate::stats::BoundPruneSite::Other, 1);
             self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
             return false;
         }
@@ -494,7 +500,10 @@ impl TreeState<'_, '_> {
         });
         let fathomed = (before - self.unresolved_nodes.len()) as u64;
         if fathomed > 0 {
-            self.metrics.telemetry.search.nodes_pruned_bound += fathomed;
+            self.metrics
+                .telemetry
+                .search
+                .record_bound_prune(crate::stats::BoundPruneSite::Other, fathomed);
             self.metrics.telemetry.search.unresolved_nodes_fathomed += fathomed;
         }
     }

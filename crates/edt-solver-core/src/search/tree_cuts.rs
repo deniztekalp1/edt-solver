@@ -442,7 +442,7 @@ pub(super) fn maybe_capture_sep_candidate(
     best: &mut Option<ParallelSepCandidate>,
 ) {
     if snap.sep_capture != SepCaptureMode::Off
-        && !opt.rc_infeasible
+        && opt.bound_prune_site.is_none()
         && !opt.leaf_unresolved
         && !opt.cut_free_fallback
         && opt.int_orig_sol.is_none()

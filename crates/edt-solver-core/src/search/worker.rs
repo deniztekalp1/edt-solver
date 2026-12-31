@@ -21,7 +21,7 @@ use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, SearchNode, apply_node_bounds, is_integer_feasible, node_safe_dual, to_min_obj,
 };
-use crate::stats::{LpEpochTelemetry, LpTelemetry};
+use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry};
 use std::sync::Arc;
 
 pub(super) struct ParallelWorker {
@@ -53,7 +53,7 @@ pub(super) struct OptimalNodeResult {
     pub(super) iters: u64,
     pub(super) node_lp_min_obj: f64,
     pub(super) node_safe_min_dual: f64,
-    pub(super) rc_infeasible: bool,
+    pub(super) bound_prune_site: Option<BoundPruneSite>,
     pub(super) primal: Vec<f64>,
     pub(super) basis: Basis,
     pub(super) parent_chain: BoundChain,
@@ -221,14 +221,15 @@ fn finish_worker_lp(
             env.st.obj_is_integral,
         ),
     );
-    let mut is_cutoff = lp_sol.status == LpStatus::DualCutoff;
+    let mut bound_prune_site =
+        (lp_sol.status == LpStatus::DualCutoff).then_some(BoundPruneSite::LpCutoff);
     let cut_obs = if cut_free_fallback {
         None
     } else {
         crate::search::parallel_pool::collect_worker_cut_obs(
             &env.snap.lp_epoch,
             &lp_sol,
-            is_cutoff,
+            bound_prune_site.is_some(),
             env.snap.track_cut_activity,
             env.snap.degenerate_slack_tol,
         )
@@ -236,7 +237,7 @@ fn finish_worker_lp(
     let mut int_orig_sol = None;
     let mut extra_incumbent = None;
     let mut leaf_unresolved = false;
-    if !is_cutoff && is_integer_feasible(&lp_sol.primal, &env.st.int_vars) {
+    if bound_prune_site.is_none() && is_integer_feasible(&lp_sol.primal, &env.st.int_vars) {
         match eval_worker_integral_leaf(
             env,
             worker,
@@ -246,7 +247,9 @@ fn finish_worker_lp(
             cutoff_tightened,
         ) {
             Ok(leaf) => {
-                is_cutoff |= leaf.is_cutoff;
+                if leaf.is_cutoff {
+                    bound_prune_site = Some(BoundPruneSite::LpOpt);
+                }
                 int_orig_sol = leaf.int_orig_sol;
                 extra_incumbent = leaf.extra_incumbent;
                 leaf_unresolved = leaf.leaf_unresolved;
@@ -254,13 +257,13 @@ fn finish_worker_lp(
             Err(early) => return early,
         }
     }
+    let is_cutoff = bound_prune_site.is_some();
     let mut extra_changes = Vec::new();
     let parent_chain = if is_cutoff {
         BoundChain::empty()
     } else {
         node.bound_changes.clone()
     };
-    let mut rc_infeasible = is_cutoff;
     if !is_cutoff
         && !leaf_unresolved
         && int_orig_sol.is_none()
@@ -276,12 +279,14 @@ fn finish_worker_lp(
             orig_sense: env.st.orig_sense,
             inc_min_obj: pb.min_obj(),
         };
-        rc_infeasible = !apply_local_reduced_cost_fixing(
+        if !apply_local_reduced_cost_fixing(
             &rc_in,
             &mut worker.node_lb,
             &mut worker.node_ub,
             &mut extra_changes,
-        );
+        ) {
+            bound_prune_site = Some(BoundPruneSite::Other);
+        }
     }
     WorkerNodeResult::Optimal(Box::new(OptimalNodeResult {
         iters,
@@ -291,7 +296,7 @@ fn finish_worker_lp(
         basis: lp_sol.basis,
         parent_chain,
         extra_changes,
-        rc_infeasible,
+        bound_prune_site,
         int_orig_sol,
         extra_incumbent,
         cut_obs,

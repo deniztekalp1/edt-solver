@@ -17,7 +17,7 @@ use crate::search::types::{
 };
 use crate::search::worker::{BatchNodeOutcome, OptimalNodeResult, WorkerNodeResult};
 use crate::search::{LoopControl, TreeEnv, TreeState};
-use crate::stats::{LpTelemetry, SolveStatus};
+use crate::stats::{BoundPruneSite, LpTelemetry, SolveStatus};
 use std::sync::Arc;
 
 pub(super) struct NodeLpOut {
@@ -252,7 +252,10 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
                 .peek()
                 .is_none_or(|n2| st.inc.bound_fathoms(n2.dual_bound))
         {
-            st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
+            st.metrics
+                .telemetry
+                .search
+                .record_bound_prune(BoundPruneSite::Queue, 1 + st.open_nodes.len() as u64);
             st.record_pruned_node_weight(node.depth);
             while let Some(n2) = st.open_nodes.pop() {
                 st.record_pruned_node_weight(n2.depth);
@@ -260,7 +263,10 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
             return SerialPop::Break;
         }
         st.record_pruned_node_weight(node.depth);
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(BoundPruneSite::Queue, 1);
         st.plunge_steps = 0;
         return SerialPop::Continue;
     }
@@ -408,15 +414,16 @@ fn classify_optimal_step(
             None,
         );
     }
-    if opt.rc_infeasible
-        || snap.primal_bound.is_some_and(|pb| {
-            pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
-        })
-    {
-        return (
-            (iters, lp_obj, extra_inc, OptimalStepOutcome::PrunedByBound),
-            None,
-        );
+    let prune_site = opt.bound_prune_site.or_else(|| {
+        snap.primal_bound
+            .is_some_and(|pb| {
+                pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
+            })
+            .then_some(BoundPruneSite::LpOpt)
+    });
+    if let Some(site) = prune_site {
+        let out = OptimalStepOutcome::PrunedByBound(site);
+        return ((iters, lp_obj, extra_inc, out), None);
     }
     let Some(bvar) = select_plunge_branch_var(
         &static_data.int_vars,
@@ -487,7 +494,10 @@ pub(super) fn push_serial_domain_fixed(
     if st.inc.bound_fathoms(child_dual) {
         paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
         st.record_pruned_node_weight(depth);
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(BoundPruneSite::StrongBranch, 1);
         st.plunge_steps = 0;
         return false;
     }
@@ -503,6 +513,33 @@ pub(super) fn push_serial_domain_fixed(
         true,
     );
     true
+}
+
+#[inline]
+pub(super) fn record_serial_bound_prune(
+    st: &mut TreeState<'_, '_>,
+    depth: u32,
+    site: BoundPruneSite,
+) {
+    st.record_pruned_node_weight(depth);
+    st.metrics.telemetry.search.record_bound_prune(site, 1);
+    st.plunge_steps = 0;
+}
+
+#[inline]
+pub(super) fn record_serial_infeas_prune(st: &mut TreeState<'_, '_>, depth: u32) {
+    st.record_pruned_node_weight(depth);
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    st.plunge_steps = 0;
+}
+
+#[inline]
+pub(super) fn lp_bound_prune_site(status: LpStatus) -> BoundPruneSite {
+    if status == LpStatus::DualCutoff {
+        BoundPruneSite::LpCutoff
+    } else {
+        BoundPruneSite::LpOpt
+    }
 }
 
 pub(super) fn handle_serial_fbbt_infeasible(

@@ -9,7 +9,7 @@ use crate::search::in_tree_heur::try_feasibility_pump;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::run_root_2opt_swap_polish;
 use crate::search::submip::relative_gap;
-use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
+use crate::search::telemetry::{HeurRecordCtx, run_recorded_named_heuristic};
 use crate::search::types::{IncumbentTracker, to_min_obj};
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
@@ -69,14 +69,29 @@ where
     F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
     let (comp, phase, src) = comp_src;
+    run_root_lp_heur_named(env, st, iter, (comp, comp.as_str(), phase, src), opts, f)
+}
+
+fn run_root_lp_heur_named<F>(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    comp_src: (Component, &str, HeurPhase, &str),
+    opts: (bool, u64, Option<f64>, u64),
+    f: F,
+) -> bool
+where
+    F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
+{
+    let (comp, tel_name, phase, src) = comp_src;
     let (use_lean, seed, best_min_obj, work_cap) = opts;
     if work_cap == 0 || env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
         return false;
     }
     let hctx = root_heur_ctx(phase, st, iter);
-    run_recorded_heuristic(
-        comp,
+    run_recorded_named_heuristic(
+        tel_name,
         env.config.toggles.is_enabled(comp),
         hctx,
         &mut st.metrics,
@@ -311,11 +326,16 @@ pub(super) fn run_root_feas_pump(
         return;
     }
     let _work_guard = crate::work::WorkStopGuard::new(work_cap);
-    run_root_lp_heur(
+    run_root_lp_heur_named(
         env,
         st,
         iter,
-        (Component::Diving, HeurPhase::RootPostCut, "root:feas_pump"),
+        (
+            Component::Diving,
+            "feas_pump",
+            HeurPhase::RootPostCut,
+            "root:feas_pump",
+        ),
         (false, env.config.seed.wrapping_add(919), None, work_cap),
         |ctx, solver, iters| try_feasibility_pump(ctx, solver, 40, iters),
     );

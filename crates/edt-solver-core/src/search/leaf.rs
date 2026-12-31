@@ -301,7 +301,10 @@ fn finish_root_pruned(
     st.metrics.cuts_s += extra_cuts_s;
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     if by_bound {
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(crate::stats::BoundPruneSite::LpOpt, 1);
     } else {
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     }

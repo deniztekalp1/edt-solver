@@ -55,6 +55,14 @@ impl Timer {
     pub fn elapsed_s(&self) -> f64 {
         self.start.elapsed().as_secs_f64() * self.clock_scale
     }
+
+    #[inline]
+    pub fn lap_s(&mut self) -> f64 {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.start).as_secs_f64() * self.clock_scale;
+        self.start = now;
+        dt
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

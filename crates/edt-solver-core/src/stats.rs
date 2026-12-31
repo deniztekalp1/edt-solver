@@ -51,10 +51,12 @@ pub struct CutFamilyStats {
 /// Low-overhead LP engine counters and coarse timing breakdown.
 ///
 /// `solves`, `warm_starts`, `refactorizations`, `refactor_*`, `singular_rebuilds`,
-/// `degenerate_pivots`, `bound_flips`, `factor_time_s`, and `solve_time_s` are exact;
+/// `degenerate_pivots`, `bound_flips`, `factor_time_s`, `recompute_time_s`,
+/// `setup_teardown_time_s`, `safe_dual_time_s`, and `solve_time_s` are exact;
 /// `ftran_time_s` (all FTRANs, including bound-flip FTRANs), `flip_ftran_time_s` (the
-/// bound-flip FTRAN subset), `btran_time_s`, and `pricing_time_s` are 1-in-64 pivot
-/// sampled estimates tracked across solves.
+/// bound-flip FTRAN subset), `btran_time_s`, `pricing_time_s`, `ratio_test_time_s`,
+/// `leaving_row_time_s`, and `pivot_update_time_s` are 1-in-64 pivot sampled estimates
+/// tracked across solves.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct LpTelemetry {
     #[serde(default)]
@@ -85,6 +87,16 @@ pub struct LpTelemetry {
     pub btran_time_s: f64,
     #[serde(default)]
     pub pricing_time_s: f64,
+    #[serde(default)]
+    pub ratio_test_time_s: f64,
+    #[serde(default)]
+    pub leaving_row_time_s: f64,
+    #[serde(default)]
+    pub pivot_update_time_s: f64,
+    #[serde(default)]
+    pub setup_teardown_time_s: f64,
+    #[serde(default)]
+    pub recompute_time_s: f64,
     #[serde(default)]
     pub factor_time_s: f64,
     #[serde(default)]
@@ -136,6 +148,11 @@ impl LpTelemetry {
             flip_ftran_time_s: 0.0,
             btran_time_s: 0.0,
             pricing_time_s: 0.0,
+            ratio_test_time_s: 0.0,
+            leaving_row_time_s: 0.0,
+            pivot_update_time_s: 0.0,
+            setup_teardown_time_s: 0.0,
+            recompute_time_s: 0.0,
             factor_time_s: 0.0,
             factor_basis_change_s: 0.0,
             factor_update_limit_s: 0.0,
@@ -194,6 +211,11 @@ impl LpTelemetry {
         self.flip_ftran_time_s += other.flip_ftran_time_s;
         self.btran_time_s += other.btran_time_s;
         self.pricing_time_s += other.pricing_time_s;
+        self.ratio_test_time_s += other.ratio_test_time_s;
+        self.leaving_row_time_s += other.leaving_row_time_s;
+        self.pivot_update_time_s += other.pivot_update_time_s;
+        self.setup_teardown_time_s += other.setup_teardown_time_s;
+        self.recompute_time_s += other.recompute_time_s;
         self.factor_time_s += other.factor_time_s;
         self.factor_basis_change_s += other.factor_basis_change_s;
         self.factor_update_limit_s += other.factor_update_limit_s;
@@ -225,7 +247,7 @@ impl LpTelemetry {
 }
 
 pub use crate::stats_telemetry::{
-    HeurCallRecord, HeurOutcome, HeurPhase, HeuristicStats, MAX_HEUR_CALL_RECORDS,
+    BoundPruneSite, HeurCallRecord, HeurOutcome, HeurPhase, HeuristicStats, MAX_HEUR_CALL_RECORDS,
     MatrixDimensions, PresolvePassStats, RootCutStopReason, SearchTelemetry,
     compute_primal_dual_integral, compute_primal_dual_work_integral,
 };
@@ -911,15 +933,15 @@ mod tests {
         assert!(s.strong_branch_time_s >= 0.0 && s.strong_branch_time_s.is_finite());
         assert!(s.peak_open_nodes >= 1 && s.max_depth >= 1 && s.nodes_integral >= 1);
         assert!(s.nodes_pruned_bound + s.nodes_pruned_infeasible >= 1);
-        assert!(lp.solves >= 2 && lp.warm_starts >= 1);
+        assert_eq!(s.nodes_pruned_bound, s.nodes_pruned_bound_sites_sum());
+        assert!(lp.solves >= 2 && lp.warm_starts >= 1 && lp.setup_teardown_time_s > 0.0);
     }
 
     #[test]
-    fn lp_telemetry_legacy_serde_deserializes_and_merges_bound_flips() {
+    fn lp_telemetry_legacy_serde_deserializes_and_merges_split_timers() {
         use serde::Deserialize;
         use serde::de::value::{Error as DeError, MapDeserializer};
 
-        // Legacy map omitting `bound_flips` and `flip_ftran_time_s` must deserialize with defaults.
         let legacy_fields: Vec<(&str, u64)> =
             vec![("solves", 3), ("warm_starts", 2), ("refactorizations", 4)];
         let de: MapDeserializer<'_, _, DeError> = MapDeserializer::new(legacy_fields.into_iter());
@@ -934,22 +956,101 @@ mod tests {
             assert_eq!(parsed.refactorizations, 4);
             assert_eq!(parsed.bound_flips, 0);
             assert!((parsed.flip_ftran_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.ratio_test_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.leaving_row_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.pivot_update_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.setup_teardown_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.recompute_time_s - 0.0).abs() < 1e-15);
         }
 
         let mut acc = LpTelemetry::for_solve();
         acc.bound_flips = 17;
         acc.flip_ftran_time_s = 0.015;
         acc.ftran_time_s = 0.040;
+        acc.pricing_time_s = 0.020;
+        acc.ratio_test_time_s = 0.012;
+        acc.leaving_row_time_s = 0.003;
+        acc.pivot_update_time_s = 0.008;
+        acc.setup_teardown_time_s = 0.005;
+        acc.recompute_time_s = 0.004;
 
         let mut other = LpTelemetry::for_solve();
         other.bound_flips = 25;
         other.flip_ftran_time_s = 0.025;
         other.ftran_time_s = 0.060;
+        other.pricing_time_s = 0.030;
+        other.ratio_test_time_s = 0.018;
+        other.leaving_row_time_s = 0.007;
+        other.pivot_update_time_s = 0.012;
+        other.setup_teardown_time_s = 0.009;
+        other.recompute_time_s = 0.006;
 
         acc.merge(&other);
         assert_eq!(acc.solves, 2);
         assert_eq!(acc.bound_flips, 42);
         assert!((acc.flip_ftran_time_s - 0.040).abs() < 1e-12);
         assert!((acc.ftran_time_s - 0.100).abs() < 1e-12);
+        assert!((acc.pricing_time_s - 0.050).abs() < 1e-12);
+        assert!((acc.ratio_test_time_s - 0.030).abs() < 1e-12);
+        assert!((acc.leaving_row_time_s - 0.010).abs() < 1e-12);
+        assert!((acc.pivot_update_time_s - 0.020).abs() < 1e-12);
+        assert!((acc.setup_teardown_time_s - 0.014).abs() < 1e-12);
+        assert!((acc.recompute_time_s - 0.010).abs() < 1e-12);
+    }
+
+    #[test]
+    fn search_telemetry_bound_prune_sites_deserialize_and_partition_total() {
+        use serde::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
+
+        let legacy_fields: Vec<(&str, u64)> = vec![("nodes_pruned_bound", 7)];
+        let de: MapDeserializer<'_, _, DeError> = MapDeserializer::new(legacy_fields.into_iter());
+        let parsed_res = SearchTelemetry::deserialize(de);
+        assert!(parsed_res.is_ok(), "legacy SearchTelemetry should parse");
+        if let Ok(parsed) = parsed_res {
+            assert_eq!(parsed.nodes_pruned_bound, 7);
+            assert_eq!(parsed.nodes_pruned_bound_queue, 0);
+            assert_eq!(parsed.nodes_pruned_bound_lp_cutoff, 0);
+            assert_eq!(parsed.nodes_pruned_bound_lp_opt, 0);
+            assert_eq!(parsed.nodes_pruned_bound_sb, 0);
+            assert_eq!(parsed.nodes_pruned_bound_other, 0);
+        }
+
+        let full_fields: Vec<(&str, u64)> = vec![
+            ("nodes_pruned_bound", 25),
+            ("nodes_pruned_bound_queue", 5),
+            ("nodes_pruned_bound_lp_cutoff", 11),
+            ("nodes_pruned_bound_lp_opt", 3),
+            ("nodes_pruned_bound_sb", 2),
+            ("nodes_pruned_bound_other", 4),
+        ];
+        let full_de: MapDeserializer<'_, _, DeError> =
+            MapDeserializer::new(full_fields.into_iter());
+        let full_res = SearchTelemetry::deserialize(full_de);
+        assert!(full_res.is_ok(), "full SearchTelemetry should parse");
+        if let Ok(rt) = full_res {
+            assert_eq!(rt.nodes_pruned_bound, 25);
+            assert_eq!(rt.nodes_pruned_bound_queue, 5);
+            assert_eq!(rt.nodes_pruned_bound_lp_cutoff, 11);
+            assert_eq!(rt.nodes_pruned_bound_lp_opt, 3);
+            assert_eq!(rt.nodes_pruned_bound_sb, 2);
+            assert_eq!(rt.nodes_pruned_bound_other, 4);
+        }
+
+        let mut st = SearchTelemetry::default();
+        st.record_bound_prune(BoundPruneSite::Queue, 5);
+        st.record_bound_prune(BoundPruneSite::LpCutoff, 11);
+        st.record_bound_prune(BoundPruneSite::LpOpt, 3);
+        st.record_bound_prune(BoundPruneSite::StrongBranch, 2);
+        st.record_bound_prune(BoundPruneSite::Other, 4);
+        assert_eq!(st.nodes_pruned_bound, 25);
+        assert_eq!(
+            st.nodes_pruned_bound_queue
+                + st.nodes_pruned_bound_lp_cutoff
+                + st.nodes_pruned_bound_lp_opt
+                + st.nodes_pruned_bound_sb
+                + st.nodes_pruned_bound_other,
+            st.nodes_pruned_bound
+        );
     }
 }
