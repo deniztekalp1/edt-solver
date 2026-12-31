@@ -501,6 +501,115 @@ pub(super) fn paranoia_check_node_bounds(
     );
 }
 
+pub(super) struct WorkerLeafOut {
+    pub(super) is_cutoff: bool,
+    pub(super) int_orig_sol: Option<Vec<f64>>,
+    pub(super) extra_incumbent: Option<Vec<f64>>,
+    pub(super) leaf_unresolved: bool,
+}
+
+#[inline]
+pub(super) fn clamp_worker_dual(
+    snap: &crate::search::parallel_pool::RoundSnapshot,
+    cutoff_tightened: bool,
+    db: f64,
+) -> f64 {
+    if cutoff_tightened || snap.root_cutoff_tightened {
+        snap.primal_bound.map_or(db, |pb| db.min(pb.min_obj()))
+    } else {
+        db
+    }
+}
+
+pub(super) fn eval_worker_integral_leaf(
+    st: &crate::search::parallel_pool::StaticTreeData,
+    snap: &crate::search::parallel_pool::RoundSnapshot,
+    node_bounds: (&[f64], &[f64]),
+    lp_sol: &mut LpSolution,
+    objs: (&mut f64, &mut f64),
+    iters: &mut u64,
+    cutoff_tightened: bool,
+) -> Result<WorkerLeafOut, crate::search::worker::WorkerNodeResult> {
+    let (node_lp_min_obj, node_safe_min_dual) = objs;
+    let leaf_ctx = LeafVerifyCtx {
+        orig_problem: &st.orig_problem,
+        reduced: &st.reduced,
+        map: &st.map,
+        lp: &snap.lp_epoch.lp,
+        int_vars: &st.int_vars,
+        obj_is_integral: st.obj_is_integral,
+        budget: snap.budget,
+        seed: st.seed,
+    };
+    let bounds = LeafBounds {
+        lb: node_bounds.0,
+        ub: node_bounds.1,
+        safe_min_dual: *node_safe_min_dual,
+        primal_bound: snap.primal_bound,
+        min_obj_offset: snap.min_obj_offset,
+    };
+    let mut dummy_tel = LpTelemetry::default();
+    let mut out = WorkerLeafOut {
+        is_cutoff: false,
+        int_orig_sol: None,
+        extra_incumbent: None,
+        leaf_unresolved: false,
+    };
+    match resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel) {
+        IntegralLeafOutcome::Verified(vals) => out.int_orig_sol = Some(vals),
+        IntegralLeafOutcome::Infeasible if cutoff_tightened => {
+            return Err(crate::search::worker::WorkerNodeResult::CutoffPruned {
+                iters: *iters,
+                farkas: None,
+            });
+        }
+        IntegralLeafOutcome::Infeasible => {
+            return Err(crate::search::worker::WorkerNodeResult::LpInfeasible {
+                iters: *iters,
+                farkas_ray: None,
+                node_lb: node_bounds.0.to_vec(),
+                node_ub: node_bounds.1.to_vec(),
+            });
+        }
+        IntegralLeafOutcome::PrunedByBound(db) => {
+            *node_safe_min_dual =
+                clamp_worker_dual(snap, cutoff_tightened, node_safe_min_dual.max(db));
+            out.is_cutoff = true;
+        }
+        IntegralLeafOutcome::Fractional {
+            lp_sol: tight_sol,
+            incumbent,
+        } => {
+            out.extra_incumbent = incumbent;
+            *lp_sol = *tight_sol;
+            *node_lp_min_obj = crate::search::types::to_min_obj(st.orig_sense, lp_sol.obj_value);
+            *node_safe_min_dual = clamp_worker_dual(
+                snap,
+                cutoff_tightened,
+                crate::search::types::node_safe_dual(
+                    lp_sol,
+                    *node_safe_min_dual,
+                    st.orig_sense,
+                    st.obj_is_integral,
+                ),
+            );
+        }
+        IntegralLeafOutcome::Unresolved {
+            incumbent,
+            safe_min_dual,
+        } => {
+            out.extra_incumbent = incumbent;
+            *node_safe_min_dual = clamp_worker_dual(
+                snap,
+                cutoff_tightened,
+                node_safe_min_dual.max(safe_min_dual),
+            );
+            out.leaf_unresolved = true;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

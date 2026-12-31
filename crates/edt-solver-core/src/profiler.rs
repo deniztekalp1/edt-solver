@@ -155,6 +155,12 @@ impl Default for ComponentProfiler {
 
 impl ComponentProfiler {
     #[inline]
+    #[must_use]
+    pub fn work_units(&self, comp: ProfileComponent) -> u64 {
+        self.slots[comp as usize].work_units
+    }
+
+    #[inline]
     pub fn record(&mut self, comp: ProfileComponent, mark: ProfileMark) {
         let (dt, dw) = mark.elapsed();
         self.record_raw(comp, 1, dt, dw);

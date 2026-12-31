@@ -146,7 +146,19 @@ fn dispatch_serial_lp_result(
     match lp_sol.status {
         LpStatus::Infeasible if cutoff_tightened => {
             paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible_after_obj_prop");
+            let global_fathomed = if !ctx.cut_free_fallback
+                && let Some(ray) = lp_sol.farkas_ray.as_deref()
+            {
+                let (w_lb, w_ub) = (st.node_lb.clone(), st.node_ub.clone());
+                st.handle_lp_infeasible_after_cutoff(env, ray, (&w_lb, &w_ub))
+            } else {
+                false
+            };
             record_serial_bound_prune(st, node.depth, BoundPruneSite::Other);
+            if global_fathomed {
+                st.finish_global_fathom();
+                return LoopControl::Break;
+            }
             LoopControl::Continue
         }
         LpStatus::Infeasible => {
@@ -419,7 +431,13 @@ fn process_optimal_serial_node(
 
     record_serial_node_lp_obs(env, st, node, &lp_sol, node_lp_min_obj, cut_free_fallback);
     if lp_sol.status == LpStatus::DualCutoff || st.inc.bound_fathoms(node_safe_min_dual) {
+        let global_fathomed =
+            !cut_free_fallback && st.handle_lp_bound_fathomed(env, &lp_sol, cutoff_tightened);
         record_serial_bound_prune(st, node.depth, lp_bound_prune_site(lp_sol.status));
+        if global_fathomed {
+            st.finish_global_fathom();
+            return LoopControl::Break;
+        }
         return LoopControl::Continue;
     }
 

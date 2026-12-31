@@ -6,7 +6,10 @@ use crate::lp::{Basis, DualSimplexSolver, LpConfig};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::ComponentProfiler;
+use crate::reformulate::ObjLattice;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
+use crate::search::conflict_dual::ExtractedCutoffDualProof;
+use crate::search::conflict_dual_tree::WorkerCutoffFarkas;
 use crate::search::fbbt::FbbtWork;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::replay::WorkerReplaySnap;
@@ -33,6 +36,7 @@ pub(super) struct StaticTreeData {
     pub(super) int_vars: Vec<usize>,
     pub(super) orig_sense: ObjSense,
     pub(super) obj_is_integral: bool,
+    pub(super) obj_lattice: Option<ObjLattice>,
     pub(super) seed: u64,
 }
 
@@ -61,9 +65,15 @@ pub(super) struct RoundSnapshot {
     pub(super) track_cut_activity: bool,
     pub(super) degenerate_slack_tol: f64,
     pub(super) sep_capture: SepCaptureMode,
+    pub(super) dual_proof_max_len: Option<usize>,
 }
 
 impl RoundSnapshot {
+    #[inline]
+    pub(super) fn dual_proof_work_allowed(&self) -> bool {
+        self.dual_proof_max_len.is_some()
+    }
+
     pub(super) fn make_slot_lp_cfg(&self, slot_used_iters: u64) -> Option<(LpConfig, Option<u64>)> {
         let mut cfg = self.lp_cfg.clone();
         let mut throttled_cap = None;
@@ -165,7 +175,7 @@ impl StepNodeMeta {
 pub(super) enum OptimalStepOutcome {
     LeafUnresolved(f64),
     IntegralLeaf(Vec<f64>),
-    PrunedByBound(BoundPruneSite),
+    PrunedByBound(BoundPruneSite, Option<ExtractedCutoffDualProof>),
     AllIntegralUnresolved(f64),
     Branched(SearchNode),
 }
@@ -179,7 +189,7 @@ pub(super) struct ObjPropStats {
 
 pub(super) enum SlotStepKind {
     FbbtInfeasible(SearchNode),
-    CutoffPruned,
+    CutoffPruned(Option<WorkerCutoffFarkas>),
     LpInfeasible {
         node: SearchNode,
         farkas_ray: Option<Vec<(usize, f64)>>,
@@ -484,12 +494,9 @@ pub(super) fn dispatch_tree_round(
         && !lp_epoch.active_cuts.is_empty();
     let degenerate_slack_tol = st.cut_cache.pool.policy().degenerate_slack_tol;
     let sep_capture = compute_sep_capture(env, st);
-    let reduced = &st.reduced;
-    let map = &st.map;
-    let int_vars = &st.int_vars;
-    let root_lb = &st.root_lb;
-    let root_ub = &st.root_ub;
-    let conflicts = &st.conflicts;
+    let dual_proof_max_len = st.worker_dual_proof_max_len();
+    let (reduced, map, int_vars) = (&st.reduced, &st.map, &st.int_vars);
+    let (root_lb, root_ub, conflicts) = (&st.root_lb, &st.root_ub, &st.conflicts);
     let pool = st.par_pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
@@ -498,6 +505,7 @@ pub(super) fn dispatch_tree_round(
             int_vars: int_vars.clone(),
             orig_sense: env.orig_problem.obj_sense,
             obj_is_integral: env.obj_is_integral,
+            obj_lattice: env.obj_lattice,
             seed: env.config.seed,
         };
         ParallelTreePool::new(
@@ -536,6 +544,7 @@ pub(super) fn dispatch_tree_round(
         track_cut_activity,
         degenerate_slack_tol,
         sep_capture,
+        dual_proof_max_len,
     };
     pool.execute_round(snap, inputs)
 }

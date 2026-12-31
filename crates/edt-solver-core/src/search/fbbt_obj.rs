@@ -206,6 +206,20 @@ impl FbbtWork {
         pool: (&ConflictStore, &mut WatchState),
         obj_prop: Option<&ObjPropModel>,
     ) -> bool {
+        self.propagate_from_changes_readonly_with_trail(
+            model, bounds, changes, pool, obj_prop, false,
+        )
+    }
+
+    pub(super) fn propagate_from_changes_readonly_with_trail(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        bounds: (&mut [f64], &mut [f64]),
+        changes: &[BoundChange],
+        pool: (&ConflictStore, &mut WatchState),
+        obj_prop: Option<&ObjPropModel>,
+        record_trail: bool,
+    ) -> bool {
         let mut budget = PropBudget::full(model.1.num_rows);
         self.propagate_dirty(
             model,
@@ -213,7 +227,7 @@ impl FbbtWork {
             changes,
             pool,
             &mut budget,
-            QueueOpts::with_obj(false, obj_prop),
+            QueueOpts::with_obj(record_trail, obj_prop),
         )
         .is_feasible()
     }

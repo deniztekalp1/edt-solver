@@ -263,7 +263,7 @@ fn find_relevant_clause_lit(clause: &[BoundDisjLit], e: TrailEntry) -> Option<us
 }
 
 /// Runs Achterberg 1-UIP backward resolution over `trail` starting from `clause`.
-fn resolve_to_1uip(
+pub(super) fn resolve_to_1uip(
     model: &ConflictModel<'_>,
     store: &ConflictStore,
     root_bounds: (&[f64], &[f64]),
@@ -356,7 +356,7 @@ fn resolve_to_1uip(
     Some((clause, lbd, bumped))
 }
 
-fn commit_learned_disjunction(
+pub(super) fn commit_learned_disjunction(
     model: &ConflictModel<'_>,
     root_bounds: (&mut [f64], &mut [f64]),
     clause: Vec<BoundDisjLit>,
