@@ -3,6 +3,7 @@ use crate::index::ColIdx;
 use crate::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use crate::reformulate::Rat128;
+use crate::search::assign_pricing::remaining_work_cap;
 use crate::search::assign_pricing_detect::{
     AssignmentJob, AssignmentModel, JobSense, ModelCoverage,
 };
@@ -253,13 +254,27 @@ fn price_all_types_step(
     pi: &[Rat128],
     sigmas: &[f64],
     cfg: &CgConfig,
+    limits_ctx: (Budget, u64),
     pool: &mut ColumnPool,
     counts: &mut (usize, usize),
 ) -> Option<(Vec<Rat128>, usize)> {
+    let (budget, work_deadline) = limits_ctx;
     let mut rc_stars = Vec::with_capacity(model.machine_types.len());
     let mut added = 0usize;
     for (tid, mt) in model.machine_types.iter().enumerate() {
-        let out = price_machine_type(mt, pi, cfg.top_k_per_type, cfg.pricing_limits)?;
+        if budget.is_stopped() {
+            return None;
+        }
+        let rem_deadline = work_deadline.saturating_sub(crate::work::current());
+        if rem_deadline == 0 {
+            return None;
+        }
+        let budget_rem = remaining_work_cap(budget, cfg.pricing_limits.work_cap)?;
+        let type_limits = PricingLimits {
+            work_cap: budget_rem.min(rem_deadline),
+            ..cfg.pricing_limits
+        };
+        let out = price_machine_type(mt, pi, cfg.top_k_per_type, type_limits)?;
         if out.used_fast_path {
             counts.0 += 1;
         } else {
@@ -287,6 +302,8 @@ struct CgAcc {
     best_rc_stars: Option<Vec<Rat128>>,
     pi_center: Option<Vec<f64>>,
     path_counts: (usize, usize),
+    budget: Budget,
+    work_deadline: u64,
 }
 
 impl CgAcc {
@@ -301,12 +318,16 @@ impl CgAcc {
     where
         F: FnMut(Rat128) -> bool,
     {
+        if self.budget.is_stopped() || crate::work::current() >= self.work_deadline {
+            return None;
+        }
         let pi_q = rationalize_job_duals(&model.jobs, duals)?;
         let (rc_stars, added) = price_all_types_step(
             model,
             &pi_q,
             sigmas,
             cfg,
+            (self.budget, self.work_deadline),
             &mut self.pool,
             &mut self.path_counts,
         )?;
@@ -349,6 +370,8 @@ where
         best_rc_stars: None,
         pi_center: None,
         path_counts: (0, 0),
+        budget,
+        work_deadline,
     };
     let mut smooth_alpha = 0.5_f64;
     let mut lp_optimal = false;

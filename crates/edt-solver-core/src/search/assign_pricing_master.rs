@@ -263,7 +263,9 @@ pub fn solve_master_mip(mip: &MipProblem, cfg: &MasterSolveCfg) -> SolveOutput {
         initial_primal_cutoff: cfg.initial_primal_cutoff,
         ..SolveConfig::default()
     };
-    solve_mip(mip, &solve_cfg)
+    let out = solve_mip(mip, &solve_cfg);
+    crate::work::add(out.stats.work_units);
+    out
 }
 
 /// Reconstructs a full reduced-space solution vector from an integer master solution,
