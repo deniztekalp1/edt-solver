@@ -377,6 +377,7 @@ pub fn solve_master_mip(mip: &MipProblem, cfg: &MasterSolveCfg) -> SolveOutput {
     toggles.disable(Component::AssignmentPricing);
     toggles.disable(Component::BlockProjection);
     toggles.disable(Component::SeparatorDecomp);
+    toggles.disable(Component::TargetReform);
     let solve_cfg = SolveConfig {
         time_limit_s: cfg.time_limit_s,
         threads: 1,

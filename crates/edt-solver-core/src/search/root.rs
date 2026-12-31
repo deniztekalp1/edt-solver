@@ -27,6 +27,7 @@ use crate::search::separator_decomp::run_pre_lp_separator_decomp;
 use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::symmetry_orbitope::try_root_symmetry_represolve;
+use crate::search::target_reform::run_pre_lp_target_reform;
 use crate::search::telemetry::SearchMetrics;
 use crate::search::types::{
     CutHook, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
@@ -385,6 +386,9 @@ fn run_pre_lp_phase(
     int_vars: &[usize],
 ) -> Option<Box<SearchOutput>> {
     if let Some(early) = run_pre_lp_separator_decomp(env, st, lean_lp) {
+        return Some(early);
+    }
+    if let Some(early) = run_pre_lp_target_reform(env, st, lean_lp) {
         return Some(early);
     }
     run_pre_lp_packing_heur(env, st);
