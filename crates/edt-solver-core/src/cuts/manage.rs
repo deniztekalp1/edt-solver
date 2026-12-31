@@ -146,11 +146,16 @@ pub(super) fn compute_loop_cut_limits(
     init_obj: f64,
 ) -> (usize, usize, usize) {
     let (eff_max_active, raw_max_per_round) = effective_cut_limits(cut_cfg, orig_num_rows);
-    let eff_max_per_round = if obj_norm <= 1e-12 || init_obj.abs() <= 1e-6 {
+    let mut eff_max_per_round = if obj_norm <= 1e-12 || init_obj.abs() <= 1e-6 {
         raw_max_per_round.min(60)
     } else {
         raw_max_per_round
     };
+    if orig_num_rows >= 8_000 {
+        eff_max_per_round = eff_max_per_round.min(60);
+    } else if orig_num_rows >= 3_000 {
+        eff_max_per_round = eff_max_per_round.min(100);
+    }
     let max_stall_cuts = eff_max_per_round
         .saturating_mul(6)
         .max(MAX_STALL_CUTS_APPLIED);

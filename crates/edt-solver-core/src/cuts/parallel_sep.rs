@@ -233,6 +233,7 @@ pub(super) fn separate_cut_pool_dispatch(
         is_bin: &pre.is_bin,
         row_is_int_slack: &pre.row_is_int_slack,
         vubs: &pre.vubs,
+        vlbs: &pre.vlbs,
         orig_num_rows: pre.orig_num_rows,
         max_cut_nnz: pre.max_cut_nnz,
     };

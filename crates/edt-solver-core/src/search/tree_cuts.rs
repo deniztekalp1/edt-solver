@@ -358,7 +358,6 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
     }
 
     let orig_num_rows = st.lp_epoch.orig_num_rows;
-    let m = st.lp_epoch.lp.num_rows;
     let mut aged_count = 0usize;
     let mut aged_nnz = 0usize;
     for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
@@ -376,42 +375,9 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
         return 0;
     }
 
-    let mut keep_row = vec![true; m];
-    for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
-        let r = orig_num_rows + idx;
-        if is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit) {
-            keep_row[r] = false;
-        }
-    }
-
-    let mut new_lp = st.lp_epoch.lp.clone();
-    new_lp.retain_rows(&keep_row);
-    let mut new_active_cuts = Vec::with_capacity(active_len - aged_count);
-    let mut retired_ids = Vec::with_capacity(aged_count);
-    for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
-        let r = orig_num_rows + idx;
-        if keep_row.get(r).copied().unwrap_or(true) {
-            new_active_cuts.push(id);
-        } else {
-            retired_ids.push(id);
-        }
-    }
-    let pool_enabled = env.config.toggles.is_enabled(Component::CutPool);
-    for id in retired_ids {
-        st.cut_cache.pool.retire_from_lp(id, pool_enabled);
-    }
-    let rebuild_work = apply_lp_epoch_transition(st, new_lp, new_active_cuts);
-    st.metrics.telemetry.lp_epochs.tree_lp_cuts_purged = st
-        .metrics
-        .telemetry
-        .lp_epochs
-        .tree_lp_cuts_purged
-        .saturating_add(aged_count as u64);
-    st.tree_cuts.last_purge_nodes = st.nodes_processed;
-    st.tree_cuts.last_epoch_rebuild_work = rebuild_work;
-    st.tree_cuts.window_remap_ok_base = st.metrics.telemetry.lp_epochs.basis_remap_success;
-    st.tree_cuts.window_remap_fb_base = st.metrics.telemetry.lp_epochs.basis_remap_fallback;
-    aged_count
+    let (new_lp, new_active_cuts, retired_ids) =
+        retain_unaged_cuts_lp(st, policy.tree_lp_age_limit, aged_count, 0);
+    apply_purged_epoch(env, st, new_lp, new_active_cuts, retired_ids)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -476,14 +442,36 @@ pub(super) fn maybe_capture_sep_candidate(
     }
 }
 
+fn retain_unaged_cuts_lp(
+    st: &TreeState<'_, '_>,
+    min_age: u16,
+    aged_count: usize,
+    extra_cap: usize,
+) -> (LpProblem, Vec<CutId>, Vec<CutId>) {
+    let orig_num_rows = st.lp_epoch.orig_num_rows;
+    let active_len = st.lp_epoch.active_cuts.len();
+    let mut keep_row = vec![true; st.lp_epoch.lp.num_rows];
+    let mut new_active = Vec::with_capacity(active_len.saturating_sub(aged_count) + extra_cap);
+    let mut retired = Vec::with_capacity(aged_count);
+    for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
+        if is_cut_safe_to_retire(st, idx, id, min_age) {
+            keep_row[orig_num_rows + idx] = false;
+            retired.push(id);
+        } else {
+            new_active.push(id);
+        }
+    }
+    let mut new_lp = st.lp_epoch.lp.clone();
+    new_lp.retain_rows(&keep_row);
+    (new_lp, new_active, retired)
+}
+
 pub(super) fn compact_due_aged_cuts(
     env: &TreeEnv<'_>,
     st: &TreeState<'_, '_>,
     extra_cap: usize,
 ) -> (LpProblem, Vec<CutId>, Vec<CutId>) {
     let policy = st.cut_cache.pool.policy();
-    let orig_num_rows = st.lp_epoch.orig_num_rows;
-    let m = st.lp_epoch.lp.num_rows;
     let active_len = st.lp_epoch.active_cuts.len();
     let purge_enabled =
         env.config.toggles.is_enabled(Component::TreeLpPurge) && !remap_fallback_brake_active(st);
@@ -497,26 +485,59 @@ pub(super) fn compact_due_aged_cuts(
     } else {
         0
     };
-
-    let mut new_lp = st.lp_epoch.lp.clone();
-    let mut new_active_cuts = Vec::with_capacity(active_len + extra_cap);
     if !purge_enabled || aged_count < (policy.tree_purge_min_aged / 2).max(8) {
+        let mut new_active_cuts = Vec::with_capacity(active_len + extra_cap);
         new_active_cuts.extend_from_slice(&st.lp_epoch.active_cuts);
-        return (new_lp, new_active_cuts, Vec::new());
+        return (st.lp_epoch.lp.clone(), new_active_cuts, Vec::new());
     }
-    let mut keep_row = vec![true; m];
-    let mut retired = Vec::with_capacity(aged_count);
-    for (idx, &id) in st.lp_epoch.active_cuts.iter().enumerate() {
-        let r = orig_num_rows + idx;
-        if is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit) {
-            keep_row[r] = false;
-            retired.push(id);
-        } else {
-            new_active_cuts.push(id);
-        }
+    retain_unaged_cuts_lp(st, policy.tree_lp_age_limit, aged_count, extra_cap)
+}
+
+fn apply_purged_epoch(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    new_lp: LpProblem,
+    new_active_cuts: Vec<CutId>,
+    retired: Vec<CutId>,
+) -> usize {
+    let pool_on = env.config.toggles.is_enabled(Component::CutPool);
+    let purged = retired.len();
+    for id in retired {
+        st.cut_cache.pool.retire_from_lp(id, pool_on);
     }
-    new_lp.retain_rows(&keep_row);
-    (new_lp, new_active_cuts, retired)
+    let rebuild_work = apply_lp_epoch_transition(st, new_lp, new_active_cuts);
+    record_purged_tree_cuts(st, purged, rebuild_work);
+    purged
+}
+
+pub(super) fn try_compact_saturated_tree_cuts(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+) -> usize {
+    let due = st.tree_cuts.last_purge_nodes + st.tree_cuts.effective_spacing_nodes;
+    if st.nodes_processed < due {
+        return 0;
+    }
+    let (new_lp, new_active_cuts, retired) = compact_due_aged_cuts(env, st, 0);
+    if retired.is_empty() {
+        return 0;
+    }
+    apply_purged_epoch(env, st, new_lp, new_active_cuts, retired)
+}
+
+pub(super) fn record_purged_tree_cuts(
+    st: &mut TreeState<'_, '_>,
+    purged: usize,
+    rebuild_work: u64,
+) {
+    st.tree_cuts.last_epoch_rebuild_work = rebuild_work;
+    if purged > 0 {
+        let lp_ep = &mut st.metrics.telemetry.lp_epochs;
+        lp_ep.tree_lp_cuts_purged = lp_ep.tree_lp_cuts_purged.saturating_add(purged as u64);
+        st.tree_cuts.last_purge_nodes = st.nodes_processed;
+        st.tree_cuts.window_remap_ok_base = lp_ep.basis_remap_success;
+        st.tree_cuts.window_remap_fb_base = lp_ep.basis_remap_fallback;
+    }
 }
 
 fn collect_historical_cut_slice_bytes(st: &TreeState<'_, '_>, cur_cuts: &Arc<[CutId]>) -> usize {

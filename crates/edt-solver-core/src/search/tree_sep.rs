@@ -12,7 +12,7 @@ use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::node_lp::{build_node_lp_config, solve_node_lp_with_retry};
 use crate::search::tree_cuts::{
     BasisResolveKind, ParallelSepCandidate, apply_lp_epoch_transition, compact_due_aged_cuts,
-    record_basis_migration_tel,
+    record_basis_migration_tel, record_purged_tree_cuts, try_compact_saturated_tree_cuts,
 };
 use crate::search::types::{SearchNode, node_safe_dual, to_min_obj};
 use crate::search::{TreeEnv, TreeState};
@@ -148,18 +148,7 @@ fn install_tree_cuts_batched(
     }
     insert_unselected_into_pool(st, fresh_unselected, pool_enabled);
     let rebuild_work = apply_lp_epoch_transition(st, new_lp, new_active_cuts);
-    st.tree_cuts.last_epoch_rebuild_work = rebuild_work;
-    if purged_count > 0 {
-        st.metrics.telemetry.lp_epochs.tree_lp_cuts_purged = st
-            .metrics
-            .telemetry
-            .lp_epochs
-            .tree_lp_cuts_purged
-            .saturating_add(purged_count as u64);
-        st.tree_cuts.last_purge_nodes = st.nodes_processed;
-        st.tree_cuts.window_remap_ok_base = st.metrics.telemetry.lp_epochs.basis_remap_success;
-        st.tree_cuts.window_remap_fb_base = st.metrics.telemetry.lp_epochs.basis_remap_fallback;
-    }
+    record_purged_tree_cuts(st, purged_count, rebuild_work);
     st.metrics.cuts_applied = st.metrics.cuts_applied.saturating_add(added as u64);
     st.metrics.telemetry.lp_epochs.tree_cuts_from_pool = st
         .metrics
@@ -413,6 +402,15 @@ fn resolve_after_tree_cuts(
     action
 }
 
+fn is_capacity_saturated(st: &TreeState<'_, '_>) -> bool {
+    let raw = tree_cut_slots(
+        st.lp_epoch.orig_num_rows,
+        st.tree_cuts.initial_root_cuts,
+        st.lp_epoch.active_cuts.len(),
+    );
+    raw.pool == 0 && raw.fresh == 0
+}
+
 pub(super) fn maybe_separate_tree_cuts_serial(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -421,11 +419,24 @@ pub(super) fn maybe_separate_tree_cuts_serial(
     bounds_pair: (&mut f64, &mut f64),
     dbg_in_node: bool,
 ) -> TreeSepAction {
+    if env.budget.is_time_exceeded() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        return TreeSepAction::None;
+    }
     let slots = effective_tree_cut_slots(env, st);
-    if (slots.pool == 0 && slots.fresh == 0)
-        || env.budget.is_time_exceeded()
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
+    if slots.pool == 0 && slots.fresh == 0 {
+        if is_capacity_saturated(st) {
+            let old_cuts = Arc::clone(&st.lp_epoch.active_cuts);
+            if try_compact_saturated_tree_cuts(env, st) > 0 {
+                let warm = remap_basis_to_epoch(
+                    &lp_sol.basis,
+                    &old_cuts,
+                    &st.lp_epoch.active_cuts,
+                    st.lp_epoch.orig_num_rows,
+                    st.lp_epoch.lp.num_cols,
+                );
+                sync_non_optimal_basis(st, warm, lp_sol);
+            }
+        }
         return TreeSepAction::None;
     }
 
@@ -529,12 +540,17 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
     st: &mut TreeState<'_, '_>,
     candidates: &[ParallelSepCandidate],
 ) -> usize {
-    let slots = effective_tree_cut_slots(env, st);
     if candidates.is_empty()
-        || (slots.pool == 0 && slots.fresh == 0)
         || env.budget.is_time_exceeded()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
+        return 0;
+    }
+    let slots = effective_tree_cut_slots(env, st);
+    if slots.pool == 0 && slots.fresh == 0 {
+        if is_capacity_saturated(st) {
+            let _ = try_compact_saturated_tree_cuts(env, st);
+        }
         return 0;
     }
 
@@ -1210,5 +1226,128 @@ mod tests {
         assert_eq!(no_cp_out.telemetry.lp_epochs.tree_pool_scans, 0);
         assert_eq!(no_cp_out.telemetry.lp_epochs.tree_cuts_from_pool, 0);
         assert_eq!(no_cp_active, inherited);
+    }
+
+    fn build_serial_test_cfg() -> SearchConfig {
+        SearchConfig {
+            time_limit_s: 10.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            allow_submip: false,
+            toggles: SolverToggles::default(),
+            lp_method: crate::lp::LpMethod::Auto,
+            shadow_cut_pool: false,
+            initial_primal_cutoff: None,
+        }
+    }
+
+    #[test]
+    fn saturated_tree_cuts_compact_aged_cuts_instead_of_deadlocking() {
+        use crate::cuts::CutRowObs;
+        use crate::types::ExactLpDual;
+
+        let prob = make_triple_cover_mip(8);
+        let n = prob.num_vars();
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let cfg = build_serial_test_cfg();
+        let sp = SearchProblem {
+            orig: &prob,
+            reduced: &prob,
+            map: &map,
+            initial_conflicts: &[],
+            block_proj_cert: None,
+        };
+        let mut trace = TraceLog::default();
+        let root_env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            obj_lattice: None,
+        };
+        let root_out = solve_root_with_restarts(&root_env, sp, &mut trace, None);
+        assert!(matches!(root_out, RootOutcome::Ready(_)));
+        let RootOutcome::Ready(ready) = root_out else {
+            return;
+        };
+        let env = TreeEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            obj_lattice: None,
+            effective_node_limit: None,
+            num_workers: 1,
+        };
+        let (mut st, root_primal, root_basis, root_obj) =
+            TreeState::from_root(*ready, 1, true, &mut trace, None);
+
+        let inherited = 70usize;
+        install_saturated_inherited_cuts(&mut st, inherited + TREE_POOL_INHERITED_EXTRA, true);
+        st.tree_cuts.initial_root_cuts = inherited;
+        assert_eq!(
+            effective_tree_cut_slots(&env, &st),
+            TreeCutSlots { pool: 0, fresh: 0 }
+        );
+
+        let active_before = st.lp_epoch.active_cuts.len();
+        let obs: Vec<CutRowObs> = (0..active_before)
+            .map(|k| CutRowObs {
+                is_tight: k >= 24,
+                slack: if k < 24 { 1.0 } else { 0.0 },
+                dual_abs: 0.0,
+            })
+            .collect();
+        for _ in 0..10 {
+            st.cut_cache
+                .pool
+                .apply_lp_activity_obs(&obs, &st.cut_cache.active);
+        }
+        st.nodes_processed = st.tree_cuts.effective_spacing_nodes + 1;
+
+        let node_basis = st
+            .root_basis
+            .as_deref()
+            .cloned()
+            .unwrap_or((*root_basis).clone());
+        let mut lp_sol = LpSolution {
+            status: LpStatus::Optimal,
+            obj_value: root_obj,
+            primal: root_primal,
+            reduced_costs: vec![0.0; n],
+            row_duals: vec![0.0; st.lp_epoch.lp.num_rows],
+            basis: node_basis,
+            iters: 1,
+            farkas_ray: None,
+            safe_dual_bound: Some(ExactLpDual(root_obj)),
+            telemetry: crate::stats::LpTelemetry::default(),
+        };
+        let node = SearchNode::unresolved_dual(crate::index::NodeId(1), 1, root_obj);
+        let (mut node_lp_obj, mut node_safe) = (root_obj, root_obj);
+
+        let action = maybe_separate_tree_cuts_serial(
+            &env,
+            &mut st,
+            &node,
+            &mut lp_sol,
+            (&mut node_lp_obj, &mut node_safe),
+            false,
+        );
+        assert_eq!(action, TreeSepAction::None);
+        assert!(st.metrics.telemetry.lp_epochs.tree_lp_cuts_purged >= 16);
+        assert!(st.lp_epoch.active_cuts.len() < active_before);
+        assert_eq!(lp_sol.basis.basic_vars.len(), st.lp_epoch.lp.num_rows);
+        assert!(effective_tree_cut_slots(&env, &st).pool > 0);
     }
 }

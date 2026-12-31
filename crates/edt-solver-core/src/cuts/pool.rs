@@ -3,8 +3,10 @@
 use crate::cuts::clique::CliqueGraph;
 use crate::cuts::implied_bound::ImpliedBoundTable;
 use crate::cuts::mcf_graph::McfGraph;
+pub(super) use crate::cuts::vub::detect_vubs_and_vlbs_in_prefix;
 use crate::cuts::{
-    Cut, DROP_COEFF_TOL, MAX_COSINE_SIM, MAX_DYN_RANGE, MIN_EFFICACY, RHS_SAFETY_EPS, VubInfo,
+    Cut, DROP_COEFF_TOL, MAX_COSINE_SIM, MAX_DYN_RANGE, MIN_EFFICACY, RHS_SAFETY_EPS, VlbInfo,
+    VubInfo,
 };
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, VarType};
@@ -18,6 +20,7 @@ pub(super) struct RootCutPrecomp {
     pub(super) is_bin: Vec<bool>,
     pub(super) row_is_int_slack: Vec<bool>,
     pub(super) vubs: Vec<Option<VubInfo>>,
+    pub(super) vlbs: Vec<Option<VlbInfo>>,
     pub(super) clique_graph: CliqueGraph,
     pub(super) implied_bounds: ImpliedBoundTable,
     pub(super) mcf_graph: McfGraph,
@@ -58,7 +61,7 @@ impl RootCutPrecomp {
         } else {
             ImpliedBoundTable::default()
         };
-        let vubs = detect_vubs_in_prefix(reduced, lp, orig_num_rows);
+        let (vubs, vlbs) = detect_vubs_and_vlbs_in_prefix(reduced, lp, orig_num_rows);
         let mcf_graph = if toggles.is_enabled(Component::McfCuts) {
             McfGraph::build(lp, &is_int, &vubs, orig_num_rows)
         } else {
@@ -71,6 +74,7 @@ impl RootCutPrecomp {
             obj_norm,
             row_is_int_slack: detect_integer_slack_rows_in_prefix(lp, &is_int, orig_num_rows),
             vubs,
+            vlbs,
             clique_graph,
             implied_bounds,
             mcf_graph,
@@ -169,6 +173,7 @@ pub(super) struct CutContext<'a> {
     pub(super) is_bin: &'a [bool],
     pub(super) row_is_int_slack: &'a [bool],
     pub(super) vubs: &'a [Option<VubInfo>],
+    pub(super) vlbs: &'a [Option<VlbInfo>],
     pub(super) orig_num_rows: usize,
     pub(super) max_cut_nnz: usize,
 }
@@ -467,67 +472,9 @@ pub(super) fn detect_integer_slack_rows_in_prefix(
     res
 }
 
-/// Detects simple Variable Upper Bounds `y <= coeff * z + const_ub` (`coeff > 0`, `z` binary)
-/// from 2-variable `<=` or `>=` rows in `lp`.
 #[cfg(test)]
 pub(super) fn detect_vubs(reduced: &MipProblem, lp: &LpProblem) -> Vec<Option<VubInfo>> {
-    detect_vubs_in_prefix(reduced, lp, lp.num_rows)
-}
-
-pub(super) fn detect_vubs_in_prefix(
-    reduced: &MipProblem,
-    lp: &LpProblem,
-    orig_num_rows: usize,
-) -> Vec<Option<VubInfo>> {
-    let mut vubs: Vec<Option<VubInfo>> = vec![None; lp.num_cols];
-
-    for r in 0..orig_num_rows.min(lp.num_rows) {
-        let start = lp.row_starts[r];
-        let end = lp.row_starts[r + 1];
-        if end - start != 2 {
-            continue;
-        }
-        let c0 = lp.row_cols[start];
-        let a0 = lp.row_vals[start];
-        let c1 = lp.row_cols[start + 1];
-        let a1 = lp.row_vals[start + 1];
-
-        let mut try_pair = |cont: usize, a_cont: f64, bin: usize, a_bin: f64, rhs: f64| {
-            let bin_is_01 = matches!(
-                reduced.vars[bin].var_type,
-                VarType::Binary | VarType::Integer
-            ) && lp.col_lb[bin] >= -1e-9
-                && lp.col_ub[bin] <= 1.0 + 1e-9;
-            if reduced.vars[cont].var_type != VarType::Continuous || !bin_is_01 {
-                return;
-            }
-            if a_cont > 1e-9 && a_bin < -1e-9 {
-                let coeff = -a_bin / a_cont;
-                let const_ub = rhs / a_cont;
-                if coeff.is_finite() && coeff > 1e-9 && const_ub.abs() <= 1e9 {
-                    let replace = vubs[cont].is_none_or(|prev| coeff < prev.coeff);
-                    if replace {
-                        vubs[cont] = Some(VubInfo {
-                            bin_col: bin,
-                            coeff,
-                            const_ub,
-                        });
-                    }
-                }
-            }
-        };
-
-        if lp.row_rhs[r].is_finite() {
-            try_pair(c0, a0, c1, a1, lp.row_rhs[r]);
-            try_pair(c1, a1, c0, a0, lp.row_rhs[r]);
-        }
-        if lp.row_lhs[r].is_finite() {
-            try_pair(c0, -a0, c1, -a1, -lp.row_lhs[r]);
-            try_pair(c1, -a1, c0, -a0, -lp.row_lhs[r]);
-        }
-    }
-
-    vubs
+    detect_vubs_and_vlbs_in_prefix(reduced, lp, lp.num_rows).0
 }
 
 pub(super) fn var_lb(lp: &LpProblem, v: usize) -> f64 {
@@ -724,5 +671,119 @@ mod tests {
         let lp = LpProblem::from_mip(&prob, None, None);
         let flags = detect_integer_slack_rows(&lp, &[true, true, true]);
         assert_eq!(flags, vec![false, false, true, true]);
+    }
+
+    fn build_vlb_vub_detect_mip() -> MipProblem {
+        let mk_var = |name: &str, var_type, lb, ub| Variable {
+            name: name.into(),
+            var_type,
+            lb,
+            ub,
+            obj: 0.0,
+        };
+        let mk_row = |name: &str, sense, lhs, rhs, cols: &[u32], vals: &[f64]| ConstraintRow {
+            name: name.into(),
+            sense,
+            lhs,
+            rhs,
+            cols: cols.iter().copied().map(ColIdx).collect(),
+            vals: vals.to_vec(),
+        };
+        MipProblem::new(
+            "vlb_vub_detect".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_var("z0", VarType::Binary, 0.0, 1.0),
+                mk_var("phi", VarType::Continuous, -4.0, 4.0),
+                mk_var("x_pos_vlb", VarType::Continuous, 0.0, 10.0),
+                mk_var("x_third", VarType::Continuous, 0.0, 10.0),
+                mk_var("x_s1", VarType::Continuous, 1.0, 10.0),
+                mk_var("x_s2", VarType::Continuous, 2.0, 10.0),
+            ],
+            vec![
+                mk_row(
+                    "phi_ub",
+                    RowSense::Le,
+                    f64::NEG_INFINITY,
+                    0.0,
+                    &[1, 0],
+                    &[1.0, -4.0],
+                ),
+                mk_row(
+                    "phi_lb",
+                    RowSense::Ge,
+                    0.0,
+                    f64::INFINITY,
+                    &[1, 0],
+                    &[1.0, 4.0],
+                ),
+                mk_row(
+                    "pos_vlb",
+                    RowSense::Ge,
+                    1.0,
+                    f64::INFINITY,
+                    &[2, 0],
+                    &[1.0, -3.0],
+                ),
+                mk_row(
+                    "third_vlb",
+                    RowSense::Le,
+                    f64::NEG_INFINITY,
+                    0.0,
+                    &[3, 0],
+                    &[-3.0, 1.0],
+                ),
+                mk_row(
+                    "shared_cap",
+                    RowSense::Le,
+                    f64::NEG_INFINITY,
+                    3.0,
+                    &[4, 5, 0],
+                    &[1.0, 1.0, -5.0],
+                ),
+                mk_row(
+                    "tight_s1",
+                    RowSense::Le,
+                    f64::NEG_INFINITY,
+                    1.0,
+                    &[4, 0],
+                    &[1.0, -3.0],
+                ),
+            ],
+        )
+    }
+
+    #[test]
+    fn vlb_and_multivar_vub_detection_is_sound_with_outward_rounding() {
+        let prob = build_vlb_vub_detect_mip();
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let (vubs, vlbs) = detect_vubs_and_vlbs_in_prefix(&prob, &lp, lp.num_rows);
+
+        assert!(matches!(
+            vubs[1],
+            Some(v) if v.bin_col == 0 && (v.coeff - 4.0).abs() <= 1e-12 && v.const_ub.abs() <= 1e-12
+        ));
+        assert!(matches!(
+            vlbs[1],
+            Some(v) if v.bin_col == 0 && (v.coeff + 4.0).abs() <= 1e-12 && v.const_lb.abs() <= 1e-12
+        ));
+        assert!(matches!(
+            vlbs[2],
+            Some(v) if v.bin_col == 0 && (v.coeff - 3.0).abs() <= 1e-12 && (v.const_lb - 1.0).abs() <= 1e-12
+        ));
+        assert!(matches!(vlbs[3], Some(v) if 3.0 * v.coeff <= 1.0));
+        assert!(matches!(
+            vubs[4],
+            Some(v) if (v.coeff - 3.0).abs() <= 1e-12 && (v.const_ub - 1.0).abs() <= 1e-12
+        ));
+        assert!(matches!(
+            vubs[5],
+            Some(v) if v.bin_col == 0
+                && (v.coeff - 5.0).abs() <= 1e-12
+                && v.const_ub >= 2.0
+                && (v.const_ub - 2.0).abs() <= 1e-12
+        ));
     }
 }

@@ -4,35 +4,38 @@
 use std::collections::BTreeSet;
 
 use crate::cuts::Cut;
+use crate::cuts::flow_cover_ls::{
+    emit_lifted_flow_cover, emit_reverse_flow_cuts, separate_forward_chain_ls_cuts,
+};
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::lp::LpProblem;
 
-const MAX_FLOW_SINGLE_ENTRIES: usize = 250_000;
-const MAX_EQ_ROW_LEN: usize = 120;
-const MAX_AGG_ROWS: usize = 4;
-const MAX_AGG_ROW_NNZ: usize = 80;
-const MAX_AGG_CANDIDATES: usize = 400;
+const MAX_FLOW_SINGLE_ENTRIES: usize = 350_000;
+const MAX_EQ_ROW_LEN: usize = 200;
+const MAX_AGG_ROWS: usize = 12;
+const MAX_AGG_ROW_NNZ: usize = 220;
+const MAX_AGG_CANDIDATES: usize = 800;
 const MAX_AGG_CUTS_PER_ROUND: usize = 40;
-const MAX_NEIGHBORS_PER_ROW: usize = 4;
-const MIN_MULT_ABS: f64 = 1e-3;
-const MAX_MULT_ABS: f64 = 1e3;
+const MAX_NEIGHBORS_PER_ROW: usize = 6;
+pub(super) const MIN_MULT_ABS: f64 = 1e-3;
+pub(super) const MAX_MULT_ABS: f64 = 1e3;
 
 #[derive(Clone, Copy)]
-struct FlowArc {
-    cont_col: usize,
-    bin_col: usize,
-    scale: f64,
-    cap: f64,
-    y_lp: f64,
-    z_lp: f64,
-    lb_cont: f64,
+pub(super) struct FlowArc {
+    pub(super) cont_col: usize,
+    pub(super) bin_col: usize,
+    pub(super) scale: f64,
+    pub(super) cap: f64,
+    pub(super) y_lp: f64,
+    pub(super) z_lp: f64,
+    pub(super) lb_cont: f64,
 }
 
-struct FlowRow {
-    d: f64,
-    n_plus: Vec<FlowArc>,
-    n_minus: Vec<FlowArc>,
-    other_neg: Vec<(usize, f64, f64)>,
+pub(super) struct FlowRow {
+    pub(super) d: f64,
+    pub(super) n_plus: Vec<FlowArc>,
+    pub(super) n_minus: Vec<FlowArc>,
+    pub(super) other_neg: Vec<(usize, f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -92,7 +95,7 @@ fn collect_flow_single_candidates(ctx: &CutContext<'_>) -> Vec<FlowRowSide> {
                 }
             }
         }
-        if vub_count < 2 {
+        if vub_count < 1 {
             continue;
         }
         for (dir, sign, bound) in [(0u8, 1.0, lp.row_rhs[r]), (1u8, -1.0, lp.row_lhs[r])] {
@@ -160,10 +163,11 @@ pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>)
 
     crate::work::add(work.max(1));
     separate_aggregated_eq_flow_covers(ctx, &mut cut_acc, out);
+    separate_forward_chain_ls_cuts(ctx, &mut cut_acc, out);
 }
 
 #[inline]
-fn is_eq_row(lp: &LpProblem, r: usize) -> bool {
+pub(super) fn is_eq_row(lp: &LpProblem, r: usize) -> bool {
     lp.row_lhs[r].is_finite()
         && lp.row_rhs[r].is_finite()
         && (lp.row_rhs[r] - lp.row_lhs[r]).abs() <= 1e-9
@@ -248,7 +252,16 @@ fn build_eq_link_graph(ctx: &CutContext<'_>) -> Vec<Vec<EqEdge>> {
                 .then_with(|| a.neighbor.cmp(&b.neighbor))
                 .then_with(|| a.link_col.cmp(&b.link_col))
         });
-        edges.truncate(MAX_NEIGHBORS_PER_ROW);
+        let mut deduped: Vec<EqEdge> = Vec::with_capacity(edges.len().min(MAX_NEIGHBORS_PER_ROW));
+        for e in edges.iter().copied() {
+            if !deduped.iter().any(|d| d.neighbor == e.neighbor) {
+                deduped.push(e);
+                if deduped.len() >= MAX_NEIGHBORS_PER_ROW {
+                    break;
+                }
+            }
+        }
+        *edges = deduped;
     }
     crate::work::add((m + lp.num_cols).max(1) as u64);
     adj
@@ -282,6 +295,22 @@ fn pick_next_chain_edge(
     None
 }
 
+fn sorted_eq_agg_seeds(ctx: &CutContext<'_>, adj: &[Vec<EqEdge>]) -> Vec<usize> {
+    let lp = ctx.lp;
+    let mut seed_rows: Vec<usize> = (0..ctx.orig_num_rows)
+        .filter(|&r| !adj[r].is_empty())
+        .collect();
+    seed_rows.sort_by(|&a, &b| {
+        let ra = lp.row_rhs[a].abs();
+        let rb = lp.row_rhs[b].abs();
+        (rb > 1e-6)
+            .cmp(&(ra > 1e-6))
+            .then_with(|| rb.total_cmp(&ra))
+            .then_with(|| a.cmp(&b))
+    });
+    seed_rows
+}
+
 fn separate_aggregated_eq_flow_covers(
     ctx: &CutContext<'_>,
     cut_acc: &mut DenseAcc,
@@ -295,12 +324,9 @@ fn separate_aggregated_eq_flow_covers(
     let mut seed_cuts: Vec<Cut> = Vec::new();
     let mut agg_cuts: Vec<Cut> = Vec::new();
 
-    for r0 in 0..ctx.orig_num_rows {
+    for r0 in sorted_eq_agg_seeds(ctx, &adj) {
         if candidates_tried >= MAX_AGG_CANDIDATES {
             break;
-        }
-        if adj[r0].is_empty() {
-            continue;
         }
         seed_cuts.clear();
 
@@ -378,6 +404,7 @@ fn separate_aggregated_eq_flow_covers(
                 a.efficacy
                     .total_cmp(&b.efficacy)
                     .then_with(|| b.cols.len().cmp(&a.cols.len()))
+                    .then_with(|| b.rhs.total_cmp(&a.rhs))
             })
         {
             agg_cuts.push(best);
@@ -407,11 +434,15 @@ fn separate_row_dir<I>(
     let Some(flow) = extract_flow_row_from_terms(ctx, terms, row_sign, raw_rhs) else {
         return;
     };
-    let Some(cover) = build_minimal_flow_cover(&flow) else {
-        return;
-    };
-    if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, cut_acc) {
-        out.push(cut);
+    if flow.d > 1e-6 {
+        let Some(cover) = build_minimal_flow_cover(&flow) else {
+            return;
+        };
+        if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, cut_acc) {
+            out.push(cut);
+        }
+    } else if flow.d < -1e-6 && !flow.n_minus.is_empty() {
+        emit_reverse_flow_cuts(ctx, &flow, cut_acc, out);
     }
 }
 
@@ -509,26 +540,40 @@ where
         }
     }
 
-    if n_plus.len() < 2 || d <= 1e-6 || !d.is_finite() {
+    if !d.is_finite() {
         return None;
     }
-    let sum_plus_cap: f64 = n_plus.iter().map(|a| a.cap).sum();
-    if sum_plus_cap <= d + 1e-6 * (1.0 + d.abs()) {
-        return None;
+    if d > 1e-6 {
+        if n_plus.is_empty() || (n_plus.len() == 1 && n_minus.is_empty() && other_neg.is_empty()) {
+            return None;
+        }
+        let sum_plus_cap: f64 = n_plus.iter().map(|a| a.cap).sum();
+        if sum_plus_cap <= d + 1e-6 * (1.0 + d.abs()) {
+            return None;
+        }
+        return Some(FlowRow {
+            d,
+            n_plus,
+            n_minus,
+            other_neg,
+        });
     }
-    Some(FlowRow {
-        d,
-        n_plus,
-        n_minus,
-        other_neg,
-    })
+    if d < -1e-6 && !n_minus.is_empty() {
+        return Some(FlowRow {
+            d,
+            n_plus,
+            n_minus,
+            other_neg,
+        });
+    }
+    None
 }
 
-struct FlowCover {
-    minimal_c: Vec<usize>,
-    in_c_plus: Vec<bool>,
-    lambda: f64,
-    w_bar: f64,
+pub(super) struct FlowCover {
+    pub(super) minimal_c: Vec<usize>,
+    pub(super) in_c_plus: Vec<bool>,
+    pub(super) lambda: f64,
+    pub(super) w_bar: f64,
 }
 
 fn build_minimal_flow_cover(flow: &FlowRow) -> Option<FlowCover> {
@@ -593,57 +638,6 @@ fn build_minimal_flow_cover(flow: &FlowRow) -> Option<FlowCover> {
         lambda,
         w_bar,
     })
-}
-
-fn emit_lifted_flow_cover(
-    ctx: &CutContext<'_>,
-    flow: &FlowRow,
-    cover: &FlowCover,
-    cut_acc: &mut DenseAcc,
-) -> Option<Cut> {
-    cut_acc.clear();
-    let mut rhs_x = flow.d;
-
-    for &idx in &cover.minimal_c {
-        let arc = flow.n_plus[idx];
-        cut_acc.add(arc.cont_col, arc.scale);
-        rhs_x += arc.scale * arc.lb_cont;
-        let excess = (arc.cap - cover.lambda).max(0.0);
-        if excess > 1e-9 {
-            cut_acc.add(arc.bin_col, -excess);
-            rhs_x -= excess;
-        }
-    }
-
-    for (idx, &arc) in flow.n_plus.iter().enumerate() {
-        if cover.in_c_plus[idx] {
-            continue;
-        }
-        let lift_c = cover.w_bar.max(arc.cap) - cover.lambda;
-        if arc.y_lp - lift_c * arc.z_lp > 1e-6 {
-            cut_acc.add(arc.cont_col, arc.scale);
-            rhs_x += arc.scale * arc.lb_cont;
-            cut_acc.add(arc.bin_col, -lift_c);
-        }
-    }
-
-    for &arc in &flow.n_minus {
-        let l_coeff = arc.cap.max(cover.lambda);
-        if l_coeff * arc.z_lp < arc.y_lp - 1e-6 {
-            cut_acc.add(arc.bin_col, -l_coeff);
-        } else {
-            cut_acc.add(arc.cont_col, -arc.scale);
-            rhs_x -= arc.scale * arc.lb_cont;
-        }
-    }
-
-    for &(col, neg_a, lb_c) in &flow.other_neg {
-        cut_acc.add(col, neg_a);
-        rhs_x += neg_a * lb_c;
-    }
-
-    ctx.finalize_cut(cut_acc, rhs_x)
-        .filter(|cut| cut.efficacy > 0.05)
 }
 
 #[cfg(test)]
@@ -715,6 +709,7 @@ mod tests {
             is_bin: &is_int,
             row_is_int_slack: &row_is_int_slack,
             vubs: &vubs,
+            vlbs: &[],
             orig_num_rows: 1,
             max_cut_nnz: num_cols,
         };
@@ -726,13 +721,6 @@ mod tests {
             "expected flow-cover cut from 260-column flow row"
         );
 
-        let eval = |cut: &Cut, pt: &[f64]| -> f64 {
-            cut.cols
-                .iter()
-                .zip(cut.vals.iter())
-                .map(|(&c, &v)| v * pt[c])
-                .sum()
-        };
         let mut feas1 = vec![0.0; num_cols];
         feas1[0] = 4.0;
         feas1[1] = 1.0;
@@ -747,16 +735,257 @@ mod tests {
 
         for cut in &cuts {
             assert!(
-                eval(cut, &primal) > cut.rhs + 1e-4,
+                eval_cut(cut, &primal) > cut.rhs + 1e-4,
                 "flow-cover cut not violated at LP primal"
             );
             for (idx, pt) in [&feas1, &feas2, &feas3].iter().enumerate() {
                 assert!(
-                    eval(cut, pt) <= cut.rhs + 1e-7,
+                    eval_cut(cut, pt) <= cut.rhs + 1e-7,
                     "flow-cover cut cuts off feasible point {idx}: lhs={} rhs={}",
-                    eval(cut, pt),
+                    eval_cut(cut, pt),
                     cut.rhs
                 );
+            }
+        }
+    }
+
+    fn eval_cut(cut: &Cut, pt: &[f64]) -> f64 {
+        cut.cols
+            .iter()
+            .zip(cut.vals.iter())
+            .map(|(&c, &v)| v * pt[c])
+            .sum()
+    }
+
+    fn build_ls_chain_mip(demands: &[f64], cap: f64) -> MipProblem {
+        let mut vars = Vec::new();
+        let mut rows = Vec::new();
+        for (t, &d) in demands.iter().enumerate() {
+            vars.push(Variable {
+                name: format!("y{t}"),
+                obj: 1.0,
+                lb: 0.0,
+                ub: cap,
+                var_type: VarType::Continuous,
+            });
+            vars.push(Variable {
+                name: format!("z{t}"),
+                obj: 100.0,
+                lb: 0.0,
+                ub: 1.0,
+                var_type: VarType::Binary,
+            });
+            vars.push(Variable {
+                name: format!("s{t}"),
+                obj: 0.5,
+                lb: 0.0,
+                ub: 100.0,
+                var_type: VarType::Continuous,
+            });
+            let mut cols = vec![ColIdx((3 * t) as u32), ColIdx((3 * t + 2) as u32)];
+            let mut vals = vec![1.0, -1.0];
+            if t > 0 {
+                cols.push(ColIdx((3 * (t - 1) + 2) as u32));
+                vals.push(1.0);
+            }
+            rows.push(ConstraintRow {
+                name: format!("bal{t}"),
+                cols,
+                vals,
+                sense: RowSense::Eq,
+                lhs: d,
+                rhs: d,
+            });
+        }
+        MipProblem::new(
+            "ls_chain".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn forward_chain_ls_cuts_separate_and_preserve_all_integer_vertices() {
+        let demands = [3.0, 4.0, 2.0, 5.0];
+        let cap = 20.0;
+        let prob = build_ls_chain_mip(&demands, cap);
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let num_cols = lp.num_cols;
+        let mut primal = vec![0.0; num_cols];
+        let mut is_int = vec![false; num_cols];
+        let mut vubs = vec![None; num_cols];
+        for (t, &d) in demands.iter().enumerate() {
+            primal[3 * t] = d;
+            primal[3 * t + 1] = d / cap;
+            is_int[3 * t + 1] = true;
+            vubs[3 * t] = Some(VubInfo {
+                bin_col: 3 * t + 1,
+                coeff: cap,
+                const_ub: 0.0,
+            });
+        }
+        let row_is_int_slack = vec![false; lp.num_rows];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_int,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            vlbs: &[],
+            orig_num_rows: lp.num_rows,
+            max_cut_nnz: num_cols,
+        };
+
+        let mut cuts = Vec::new();
+        let mut acc = DenseAcc::new(num_cols);
+        separate_forward_chain_ls_cuts(&ctx, &mut acc, &mut cuts);
+        assert!(
+            !cuts.is_empty(),
+            "expected violated (l, S) forward-chain cuts"
+        );
+
+        for mask in 1u32..16 {
+            if (mask & 1) == 0 {
+                continue;
+            }
+            let z: [f64; 4] = std::array::from_fn(|t| f64::from((mask >> t) & 1));
+            let mut y = [0.0; 4];
+            let mut last_open = 0usize;
+            for t in 0..4 {
+                if z[t] > 0.5 {
+                    last_open = t;
+                }
+                y[last_open] += demands[t];
+            }
+            let mut pt = vec![0.0; num_cols];
+            let mut inv = 0.0;
+            let mut feas = true;
+            for t in 0..4 {
+                inv = inv + y[t] - demands[t];
+                if y[t] > cap * z[t] + 1e-9 || inv < -1e-9 {
+                    feas = false;
+                    break;
+                }
+                pt[3 * t] = y[t];
+                pt[3 * t + 1] = z[t];
+                pt[3 * t + 2] = inv;
+            }
+            if !feas {
+                continue;
+            }
+            for cut in &cuts {
+                assert!(eval_cut(cut, &primal) > cut.rhs + 1e-4);
+                assert!(
+                    eval_cut(cut, &pt) <= cut.rhs + 1e-7,
+                    "(l, S) cut cuts off feasible schedule mask={mask:04b}: lhs={} rhs={}",
+                    eval_cut(cut, &pt),
+                    cut.rhs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_flow_cover_cuts_separate_and_preserve_all_integer_vertices() {
+        let cap = 3.0;
+        let demand = 5.5;
+        let vars: Vec<Variable> = (0..3)
+            .flat_map(|j| {
+                [
+                    Variable {
+                        name: format!("y{j}"),
+                        obj: 0.0,
+                        lb: 0.0,
+                        ub: cap,
+                        var_type: VarType::Continuous,
+                    },
+                    Variable {
+                        name: format!("z{j}"),
+                        obj: 1.0,
+                        lb: 0.0,
+                        ub: 1.0,
+                        var_type: VarType::Binary,
+                    },
+                ]
+            })
+            .collect();
+        let rows = vec![ConstraintRow {
+            name: "demand_ge".into(),
+            cols: vec![ColIdx(0), ColIdx(2), ColIdx(4)],
+            vals: vec![1.0, 1.0, 1.0],
+            sense: RowSense::Ge,
+            lhs: demand,
+            rhs: f64::INFINITY,
+        }];
+        let prob = MipProblem::new(
+            "rev_flow".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let primal = [3.0, 1.0, 2.5, 2.5 / 3.0, 0.0, 0.0];
+        let is_int = [false, true, false, true, false, true];
+        let vubs: Vec<Option<VubInfo>> = (0..6)
+            .map(|c| {
+                (c % 2 == 0).then_some(VubInfo {
+                    bin_col: c + 1,
+                    coeff: cap,
+                    const_ub: 0.0,
+                })
+            })
+            .collect();
+        let row_is_int_slack = [false];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_int,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            vlbs: &[],
+            orig_num_rows: 1,
+            max_cut_nnz: 6,
+        };
+
+        let mut cuts = Vec::new();
+        separate_flow_cover_cuts(&ctx, &mut cuts);
+        assert!(!cuts.is_empty(), "expected violated reverse flow-cover cut");
+
+        for mask in 0u32..8 {
+            if f64::from(mask.count_ones()) * cap < demand - 1e-9 {
+                continue;
+            }
+            let z: [f64; 3] = std::array::from_fn(|j| f64::from((mask >> j) & 1));
+            let mut rem = demand;
+            let mut y_min = [0.0; 3];
+            for j in 0..3 {
+                if z[j] > 0.5 {
+                    let take = rem.min(cap);
+                    y_min[j] = take;
+                    rem -= take;
+                }
+            }
+            let pts = [
+                [y_min[0], z[0], y_min[1], z[1], y_min[2], z[2]],
+                [cap * z[0], z[0], cap * z[1], z[1], cap * z[2], z[2]],
+            ];
+            for cut in &cuts {
+                assert!(eval_cut(cut, &primal) > cut.rhs + 1e-4);
+                for pt in &pts {
+                    assert!(
+                        eval_cut(cut, pt) <= cut.rhs + 1e-7,
+                        "reverse flow cut violated at {pt:?}: lhs={} rhs={}",
+                        eval_cut(cut, pt),
+                        cut.rhs
+                    );
+                }
             }
         }
     }
