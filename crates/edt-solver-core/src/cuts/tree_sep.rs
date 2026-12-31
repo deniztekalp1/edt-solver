@@ -2202,7 +2202,11 @@ mod tests {
                     (RowSense::Eq, 1.0, 1.0, vec![(2, 1.0), (5, -1.0), (6, 1.0)]),
                 ],
             );
-            check_root_and_certified_gmi_valid(tag, &prob, &[false, false, true], None);
+            // Exact integer witness with x3=x4=0 and x2 = d / eps (< 2^53) that any
+            // uncompensated GMI cut (-x3 - x4 <= -1) would falsely cut off.
+            let x2 = d / eps;
+            let witness = [0.0, x2 + 1.0, x2, 0.0, 0.0, x2 - 1.0, 0.0];
+            check_root_and_certified_gmi_valid(tag, &prob, &[false, false, true], Some(&witness));
         }
     }
 

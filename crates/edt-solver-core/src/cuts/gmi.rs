@@ -1,7 +1,8 @@
 //! Gomory Mixed-Integer (GMI) tableau cutting-plane separator.
 
 use crate::cuts::gmi_tableau::{
-    TableauExtractSpec, TableauRowCert, TableauScratch, extract_tableau_row,
+    TableauExtractSpec, TableauRowCert, TableauScratch, apply_unbdd_basic_terms,
+    extract_tableau_row,
 };
 use crate::cuts::pool::{
     CutContext, DenseAcc, finalize_and_filter_cut_with_bounds, var_lb, var_ub,
@@ -281,7 +282,13 @@ fn build_gmi_cut_from_row(
             VarStatus::AT_UPPER => (-alpha, var_ub(ctx.lp, j), false),
             _ => return None,
         };
-        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, &ctx.lp.col_lb, &ctx.lp.col_ub, j);
+        let unbdd_err = scratch.unbounded_nb_err(
+            ctx.lp,
+            &ctx.lp.col_lb,
+            &ctx.lp.col_ub,
+            j,
+            cert.target_scale_rel,
+        );
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -297,6 +304,15 @@ fn build_gmi_cut_from_row(
         }
     }
 
+    if !apply_unbdd_basic_terms(
+        scratch,
+        acc.f0,
+        ctx.max_cut_nnz,
+        acc.cut_acc,
+        &mut acc.cut_rhs,
+    ) {
+        return None;
+    }
     let cut_rhs = acc.cut_rhs;
     if acc.cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
         return None;
@@ -556,7 +572,13 @@ fn build_global_gmi_cut_from_row(
                     is_lower,
                 } => (a_bar, bound_val, is_lower),
             };
-        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, guard.global_lb, guard.global_ub, j);
+        let unbdd_err = scratch.unbounded_nb_err(
+            ctx.lp,
+            guard.global_lb,
+            guard.global_ub,
+            j,
+            cert.target_scale_rel,
+        );
         if !accumulate_gmi_term(
             ctx,
             GmiTerm {
@@ -572,6 +594,15 @@ fn build_global_gmi_cut_from_row(
         }
     }
 
+    if !apply_unbdd_basic_terms(
+        scratch,
+        acc.f0,
+        ctx.max_cut_nnz,
+        acc.cut_acc,
+        &mut acc.cut_rhs,
+    ) {
+        return None;
+    }
     let cut_rhs = acc.cut_rhs;
     if acc.cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
         return None;

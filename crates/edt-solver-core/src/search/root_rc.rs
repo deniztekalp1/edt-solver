@@ -34,6 +34,52 @@ pub(super) enum RestartAction {
     Finished(Box<SearchOutput>),
 }
 
+fn count_fixed_int_vars(int_vars: &[usize], lb: &[f64], ub: &[f64]) -> usize {
+    int_vars
+        .iter()
+        .filter(|&&j| lb[j].is_finite() && ub[j].is_finite() && (ub[j] - lb[j]).abs() <= BOUND_TOL)
+        .count()
+}
+
+fn run_rc_multi_dual_step(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    best_min: f64,
+    rc_mark: ProfileMark,
+) -> Result<usize, Box<SearchOutput>> {
+    let dbg_better = st.debug_sol.as_ref().filter(|dbg| {
+        st.inc
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    });
+    let rc_in = MultiDualRcFixInput {
+        model_generation: st.model_generation,
+        reduced: &st.reduced,
+        map: &st.map,
+        orig_sense: env.orig_problem.obj_sense,
+        min_obj_offset: st.inc.min_obj_offset(),
+        inc_min_obj: best_min,
+        current_sol: &iter.root_sol,
+    };
+    match apply_multi_dual_root_rc_fixing(&mut st.dual_archive, &rc_in, &mut iter.lp, dbg_better) {
+        MultiDualRcOutcome::Fathomed => {
+            st.metrics
+                .profiler
+                .record(ProfileComponent::RootRcFix, rc_mark);
+            Err(st.finish_root_bound_closed(&iter.lp, env.budget, true))
+        }
+        MultiDualRcOutcome::Fixed {
+            current_fixed,
+            extra_archived_fixed,
+        } => {
+            let total = current_fixed + extra_archived_fixed;
+            st.metrics.telemetry.search.root_rc_fixings += total as u64;
+            st.metrics.telemetry.search.root_rc_multi_dual_fixings += extra_archived_fixed as u64;
+            Ok(total)
+        }
+    }
+}
+
 pub(super) fn run_root_rc_fix_loop(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -41,8 +87,9 @@ pub(super) fn run_root_rc_fix_loop(
     fbbt: &mut FbbtWork,
     restart_idx: u32,
     cut_hook: &mut Option<CutHook<'_>>,
-) -> Result<usize, Box<SearchOutput>> {
+) -> Result<(usize, usize), Box<SearchOutput>> {
     let mut total_rc_fixed = 0usize;
+    let mut total_int_fixed = 0usize;
     for rc_pass in 0..5u32 {
         let Some(best_min) = st.inc.min_obj() else {
             break;
@@ -56,47 +103,18 @@ pub(super) fn run_root_rc_fix_loop(
             break;
         }
         let rc_mark = ProfileMark::start();
-        let dbg_better = st.debug_sol.as_ref().filter(|dbg| {
-            st.inc
-                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-        });
-        let rc_in = MultiDualRcFixInput {
-            model_generation: st.model_generation,
-            reduced: &st.reduced,
-            map: &st.map,
-            orig_sense: env.orig_problem.obj_sense,
-            min_obj_offset: st.inc.min_obj_offset(),
-            inc_min_obj: best_min,
-            current_sol: &iter.root_sol,
-        };
-        let rc_fixed = match apply_multi_dual_root_rc_fixing(
-            &mut st.dual_archive,
-            &rc_in,
-            &mut iter.lp,
-            dbg_better,
-        ) {
-            MultiDualRcOutcome::Fathomed => {
-                st.metrics
-                    .profiler
-                    .record(ProfileComponent::RootRcFix, rc_mark);
-                return Err(st.finish_root_bound_closed(&iter.lp, env.budget, true));
-            }
-            MultiDualRcOutcome::Fixed {
-                current_fixed,
-                extra_archived_fixed,
-            } => {
-                let total = current_fixed + extra_archived_fixed;
-                st.metrics.telemetry.search.root_rc_fixings += total as u64;
-                st.metrics.telemetry.search.root_rc_multi_dual_fixings +=
-                    extra_archived_fixed as u64;
-                total
-            }
-        };
+        let int_fixed_before =
+            count_fixed_int_vars(&iter.int_vars, &iter.lp.col_lb, &iter.lp.col_ub);
+        let rc_fixed = run_rc_multi_dual_step(env, st, iter, best_min, rc_mark)?;
 
         let mut prop_lb = iter.lp.col_lb.clone();
         let mut prop_ub = iter.lp.col_ub.clone();
         if rc_fixed > 0 && !fbbt.propagate_all(&st.reduced, &iter.lp, &mut prop_lb, &mut prop_ub) {
-            paranoia_assert_node_not_pruned(dbg_better.is_some(), "root_rc_fbbt_pruned");
+            let dbg_better = st.debug_sol.as_ref().is_some_and(|dbg| {
+                st.inc
+                    .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+            });
+            paranoia_assert_node_not_pruned(dbg_better, "root_rc_fbbt_pruned");
             st.metrics
                 .profiler
                 .record(ProfileComponent::RootRcFix, rc_mark);
@@ -113,7 +131,9 @@ pub(super) fn run_root_rc_fix_loop(
                 .record(ProfileComponent::RootRcFix, rc_mark);
             break;
         }
+        let int_fixed_after = count_fixed_int_vars(&iter.int_vars, &prop_lb, &prop_ub);
         total_rc_fixed += fixed;
+        total_int_fixed += int_fixed_after.saturating_sub(int_fixed_before);
         st.root_rc_fixed_any = true;
         iter.lp.col_lb = prop_lb;
         iter.lp.col_ub = prop_ub;
@@ -127,8 +147,12 @@ pub(super) fn run_root_rc_fix_loop(
         }
 
         if restart_idx < MAX_ROOT_RESTARTS
-            && total_rc_fixed >= 16
-            && total_rc_fixed * 10 >= st.reduced.num_vars()
+            && should_trigger_root_restart(
+                total_rc_fixed,
+                total_int_fixed,
+                st.reduced.num_vars(),
+                iter.int_vars.len(),
+            )
         {
             break;
         }
@@ -142,11 +166,6 @@ pub(super) fn run_root_rc_fix_loop(
             return Err(st.finish_root_bound_closed(&iter.lp, env.budget, false));
         }
     }
-    ensure_root_conflict_graph(env, st, iter);
-    Ok(total_rc_fixed)
-}
-
-fn ensure_root_conflict_graph(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, iter: &RootIterData) {
     if st.conflict_graph.is_none() && env.config.toggles.is_enabled(Component::ObjProp) {
         st.conflict_graph = Some(build_global_conflict_graph(
             &st.reduced,
@@ -154,6 +173,7 @@ fn ensure_root_conflict_graph(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, ite
             &st.init_conflicts,
         ));
     }
+    Ok((total_rc_fixed, total_int_fixed))
 }
 
 fn run_root_obj_prop_step(
@@ -504,23 +524,31 @@ fn run_rc_rins_dive(
     st.metrics.drain_lp(&mut iter.lp_solver);
 }
 
+pub(super) const fn should_trigger_root_restart(
+    total_rc_fixed: usize,
+    total_int_fixed: usize,
+    num_vars: usize,
+    num_int: usize,
+) -> bool {
+    (total_rc_fixed >= 16 && total_rc_fixed * 10 >= num_vars)
+        || (total_int_fixed >= 64 && num_int > 0 && total_int_fixed * 5 >= num_int)
+}
+
 pub(super) fn try_root_restart(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
-    total_rc_fixed: usize,
+    rc_counts: (usize, usize, usize),
     restart_idx: u32,
 ) -> RestartAction {
+    let (rc_fixed, int_fixed, num_int) = rc_counts;
     if !env.config.allow_submip
         || restart_idx >= MAX_ROOT_RESTARTS
-        || total_rc_fixed < 16
-        || total_rc_fixed * 10 < st.reduced.num_vars()
+        || !should_trigger_root_restart(rc_fixed, int_fixed, st.reduced.num_vars(), num_int)
         || env.budget.remaining_secs() <= 0.25
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || st.inc.primal_bound().is_none()
     {
-        return RestartAction::Proceed;
-    }
-    if st.inc.primal_bound().is_none() {
         return RestartAction::Proceed;
     }
     if st.root_bound_fathoms() {
@@ -746,5 +774,19 @@ mod tests {
         apply_root_restart_model(&env, &mut st, dummy_restart_output(orig.vars[1].clone()));
         assert_eq!(st.model_generation, 1);
         assert!(st.dual_archive.is_empty());
+    }
+
+    #[test]
+    fn root_restart_trigger_handles_mixed_integer_and_pure_integer_thresholds() {
+        // Legacy 10% all-variable trigger (>= 16 fixed).
+        assert!(!should_trigger_root_restart(15, 15, 100, 100));
+        assert!(should_trigger_root_restart(16, 16, 160, 160));
+        // Mixed-integer model (2000 total, 300 int): 60 int fixed is 20% but < 64 => no restart.
+        assert!(!should_trigger_root_restart(60, 60, 2_000, 300));
+        // Mixed-integer model (12_414 total, 6_173 int): 1_235 int fixed (>= 20% int, >= 64) triggers
+        // even though 1_235 < 10% of total vars (1_242).
+        assert!(should_trigger_root_restart(1_235, 1_235, 12_414, 6_173));
+        // Below 20% of integers and below 10% of total vars => no restart.
+        assert!(!should_trigger_root_restart(88, 88, 2_500, 1_250));
     }
 }

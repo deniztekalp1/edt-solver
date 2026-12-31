@@ -5,6 +5,16 @@ use crate::cuts::{GMI_FRAC_MAX, GMI_FRAC_MIN};
 use crate::lp::lu::SparseVec;
 use crate::lp::{Basis, LpProblem, VarStatus};
 
+const MAX_UNBDD_BASIC_DELTA: f64 = 1e-12;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UnbddBasicTerm {
+    pub(super) col: usize,
+    pub(super) is_lower: bool,
+    pub(super) bound: f64,
+    pub(super) delta: f64,
+}
+
 pub(super) struct TableauScratch {
     pub(super) alpha: DenseAcc,
     abs_nb: DenseAcc,
@@ -12,6 +22,7 @@ pub(super) struct TableauScratch {
     basic: DenseAcc,
     abs_basic: DenseAcc,
     basic_err: DenseAcc,
+    pub(super) unbdd_basic: Vec<UnbddBasicTerm>,
 }
 
 impl TableauScratch {
@@ -23,6 +34,7 @@ impl TableauScratch {
             basic: DenseAcc::new(m),
             abs_basic: DenseAcc::new(m),
             basic_err: DenseAcc::new(m),
+            unbdd_basic: Vec::new(),
         }
     }
 
@@ -33,6 +45,7 @@ impl TableauScratch {
         self.basic.clear();
         self.abs_basic.clear();
         self.basic_err.clear();
+        self.unbdd_basic.clear();
     }
 
     #[inline]
@@ -42,12 +55,14 @@ impl TableauScratch {
         col_lb: &[f64],
         col_ub: &[f64],
         j: usize,
+        target_scale_rel: f64,
     ) -> f64 {
         let (lo, hi) = var_bounds(lp, col_lb, col_ub, j);
         if lo.is_finite() && hi.is_finite() {
             0.0
         } else {
-            2.0 * self.nb_err.get(j)
+            let base = 2.0 * self.nb_err.get(j) + self.alpha.vals[j].abs() * target_scale_rel;
+            base * (1.0 + 2.0 * target_scale_rel)
         }
     }
 }
@@ -68,6 +83,7 @@ pub(super) struct TableauExtractSpec<'a> {
 pub(super) struct TableauRowCert {
     pub(super) f0: f64,
     pub(super) row_err: f64,
+    pub(super) target_scale_rel: f64,
 }
 
 #[derive(Default)]
@@ -333,26 +349,56 @@ pub(super) fn extract_tableau_row(
     let basis = spec.basis;
     let p = spec.target_pos;
     let err_p = (scratch.basic.get(p) - 1.0).abs();
+    let basic_err_p = scratch.basic_err.get(p);
     let abs_p = scratch.abs_basic.get(p).max(1.0);
-    row_err += bounded_basic_var_err(
-        spec,
-        basis.basic_vars[p],
-        err_p,
-        scratch.basic_err.get(p),
-        abs_p,
-    )?;
+    let target_scale_rel = if let Some(e_p) =
+        bounded_basic_var_err(spec, basis.basic_vars[p], err_p, basic_err_p, abs_p)
+    {
+        row_err += e_p;
+        0.0
+    } else {
+        let delta_p = err_p + 2.0 * basic_err_p;
+        if !delta_p.is_finite() || delta_p > MAX_UNBDD_BASIC_DELTA || abs_p > 1e4 {
+            return None;
+        }
+        delta_p / (1.0 - delta_p)
+    };
+    let scale_mult = 1.0 + 2.0 * target_scale_rel;
+
     for &q in &scratch.basic.idx {
         if q == p {
             continue;
         }
-        let err_q = scratch.basic.vals[q].abs();
-        row_err += bounded_basic_var_err(
-            spec,
-            basis.basic_vars[q],
-            err_q,
-            scratch.basic_err.get(q),
-            scratch.abs_basic.vals[q],
-        )?;
+        let v_q = basis.basic_vars[q];
+        let err_q = scratch.basic.vals[q].abs() * scale_mult;
+        let basic_err_q = scratch.basic_err.get(q) * scale_mult;
+        let abs_q = scratch.abs_basic.vals[q];
+        if let Some(e_q) = bounded_basic_var_err(spec, v_q, err_q, basic_err_q, abs_q) {
+            row_err += e_q;
+            continue;
+        }
+        let delta_q = err_q + 2.0 * basic_err_q;
+        let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, v_q);
+        if v_q >= spec.lp.num_cols
+            || (!lo.is_finite() && !hi.is_finite())
+            || !delta_q.is_finite()
+            || delta_q > MAX_UNBDD_BASIC_DELTA
+            || abs_q > 1e4
+        {
+            return None;
+        }
+        let (is_lower, bound) = if lo.is_finite() {
+            (true, lo)
+        } else {
+            (false, hi)
+        };
+        row_err += delta_q * bound.abs();
+        scratch.unbdd_basic.push(UnbddBasicTerm {
+            col: v_q,
+            is_lower,
+            bound,
+            delta: delta_q,
+        });
     }
 
     for &j in &scratch.alpha.idx {
@@ -361,7 +407,7 @@ pub(super) fn extract_tableau_row(
             return None;
         }
         let abs_j = scratch.abs_nb.vals[j];
-        let nb_err_j = 2.0 * scratch.nb_err.get(j);
+        let nb_err_j = (2.0 * scratch.nb_err.get(j) + a.abs() * target_scale_rel) * scale_mult;
         let b_j = nonbasic_active_bound(spec, j)?;
         let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, j);
         if lo.is_finite() && hi.is_finite() {
@@ -386,10 +432,74 @@ pub(super) fn extract_tableau_row(
     if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
         return None;
     }
-    row_err = (row_err + 2.0 * b_bar.err) * (1.0 + 1e-6);
-    row_err
-        .is_finite()
-        .then_some(TableauRowCert { f0, row_err })
+    row_err =
+        (row_err * scale_mult + 2.0 * b_bar.err + (b_bar.val.abs() + b_bar.err) * target_scale_rel)
+            * (1.0 + 1e-6);
+    row_err.is_finite().then_some(TableauRowCert {
+        f0,
+        row_err,
+        target_scale_rel,
+    })
+}
+
+pub(super) fn apply_unbdd_basic_terms(
+    scratch: &TableauScratch,
+    f0: f64,
+    max_cut_nnz: usize,
+    cut_acc: &mut DenseAcc,
+    cut_rhs: &mut f64,
+) -> bool {
+    if scratch.unbdd_basic.is_empty() {
+        return true;
+    }
+    let max_abs = cut_acc
+        .idx
+        .iter()
+        .map(|&c| cut_acc.vals[c].abs())
+        .fold(0.0_f64, f64::max);
+    if max_abs <= 1e-12 || !max_abs.is_finite() {
+        return false;
+    }
+    let safe_floor =
+        (4.0 * max_abs / crate::cuts::MAX_DYN_RANGE).max(2.0 * crate::cuts::DROP_COEFF_TOL);
+    let inv_f = 1.0 / f0.min(1.0 - f0);
+    for &term in &scratch.unbdd_basic {
+        let min_gamma = (term.delta * inv_f) * (1.0 + 1e-6);
+        if !min_gamma.is_finite() || min_gamma >= 1e-4 {
+            return false;
+        }
+        let cur = cut_acc.get(term.col);
+        let (delta_coeff, rhs_delta) = if term.is_lower {
+            let mut target = (cur - min_gamma).next_down();
+            if target.abs() < safe_floor {
+                target = -safe_floor;
+            }
+            let gamma = cur - target;
+            if !gamma.is_finite() || gamma < min_gamma {
+                return false;
+            }
+            (-gamma, -gamma * term.bound)
+        } else {
+            let mut target = (cur + min_gamma).next_up();
+            if target.abs() < safe_floor {
+                target = safe_floor;
+            }
+            let gamma = target - cur;
+            if !gamma.is_finite() || gamma < min_gamma {
+                return false;
+            }
+            (gamma, gamma * term.bound)
+        };
+        if !rhs_delta.is_finite() {
+            return false;
+        }
+        cut_acc.add(term.col, delta_coeff);
+        *cut_rhs += rhs_delta + 4.0 * f64::EPSILON * (cut_rhs.abs() + rhs_delta.abs());
+        if cut_acc.idx.len() > max_cut_nnz * 2 {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -608,5 +718,109 @@ mod tests {
             extract_tableau_row(&spec_unbdd, &rho, &mut scratch).is_none(),
             "unbounded nonbasic catastrophic cancellation must be rejected"
         );
+    }
+
+    fn half_bdd_gmi_lp() -> LpProblem {
+        let mk_var = |name: &str, obj: f64, ub: f64, vt: VarType| Variable {
+            name: name.into(),
+            obj,
+            lb: 0.0,
+            ub,
+            var_type: vt,
+        };
+        let prob = MipProblem::new(
+            "half_bdd_gmi".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_var("x0", 1.0, f64::INFINITY, VarType::Integer),
+                mk_var("x1", 0.0, f64::INFINITY, VarType::Integer),
+                mk_var("y", 10.0, 1.0, VarType::Binary),
+                mk_var("z", 0.1, f64::INFINITY, VarType::Continuous),
+            ],
+            vec![
+                // 3*x0 - 3*x1 + y - z = 1; with z = 6*(x1 - 1) => 3*x0 - 9*x1 + y = -5,
+                // which has feasible integer solutions at arbitrarily large x0, x1, z.
+                ConstraintRow {
+                    name: "r0".into(),
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
+                    vals: vec![3.0, -3.0, 1.0, -1.0],
+                    sense: RowSense::Eq,
+                    lhs: 1.0,
+                    rhs: 1.0,
+                },
+                ConstraintRow {
+                    name: "r1".into(),
+                    cols: vec![ColIdx(1), ColIdx(3)],
+                    vals: vec![6.0, -1.0],
+                    sense: RowSense::Eq,
+                    lhs: 6.0,
+                    rhs: 6.0,
+                },
+            ],
+        );
+        LpProblem::from_mip(&prob, None, None)
+    }
+
+    #[test]
+    fn half_bounded_basic_rounding_emits_sound_gmi_cut_valid_at_large_values() {
+        use crate::cuts::gmi::separate_gmi_cuts;
+        use crate::cuts::pool::CutContext;
+        use crate::lp::{LpConfig, LpStatus, solve_lp};
+
+        let lp = half_bdd_gmi_lp();
+        let sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!((sol.primal[0] - 4.0 / 3.0).abs() < 1e-9);
+        assert!((sol.primal[1] - 1.0).abs() < 1e-9);
+
+        let is_int = [true, true, true, false];
+        let is_bin = [false, false, true, false];
+        let row_int = [false, false];
+        let vubs = [None; 4];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &sol.primal,
+            is_int: &is_int,
+            is_bin: &is_bin,
+            row_is_int_slack: &row_int,
+            vubs: &vubs,
+            orig_num_rows: lp.num_rows,
+            max_cut_nnz: 60,
+        };
+        let mut cuts = Vec::new();
+        separate_gmi_cuts(&ctx, &sol.basis, &mut cuts);
+        assert!(
+            !cuts.is_empty(),
+            "expected valid GMI cut from half-bounded basic integer x0 with 1/3, 1/6 multipliers"
+        );
+
+        let eval = |cut: &crate::cuts::Cut, pt: &[f64]| -> f64 {
+            cut.cols
+                .iter()
+                .zip(cut.vals.iter())
+                .map(|(&c, &v)| v * pt[c])
+                .sum()
+        };
+        let feas_pts = [
+            [1.0_f64, 1.0, 1.0, 0.0],
+            [4.0, 2.0, 1.0, 6.0],
+            [2_999_999_998.0, 1_000_000_000.0, 1.0, 5_999_999_994.0],
+        ];
+        for cut in &cuts {
+            assert!(
+                eval(cut, &sol.primal) > cut.rhs + 1e-4,
+                "GMI cut not violated at LP opt"
+            );
+            for pt in &feas_pts {
+                assert!(
+                    eval(cut, pt) <= cut.rhs + 1e-6 * (1.0 + cut.rhs.abs()),
+                    "GMI cut cut off feasible point {pt:?}: lhs={} rhs={}",
+                    eval(cut, pt),
+                    cut.rhs
+                );
+            }
+        }
     }
 }
