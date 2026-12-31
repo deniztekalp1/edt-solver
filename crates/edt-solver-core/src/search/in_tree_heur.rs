@@ -398,11 +398,17 @@ fn exec_missing_feas_strategy(
             st.heur.rens.calls = idx.saturating_add(1);
             let seed =
                 InTreeHeurState::mix_seed(env.config.seed, 503, st.nodes_processed, idx, (13, 71));
+            let tl = if env.config.time_limit_s.is_nan() {
+                10.0
+            } else {
+                env.config.time_limit_s.max(0.0)
+            };
+            let time_scale = (tl / 10.0).clamp(1.0, 5.0);
             let opts = NodeSubMipOpts {
                 use_node_bounds: true,
-                max_nodes: 55,
+                max_nodes: 80,
                 max_lp_iters: Some(rem_global),
-                cap_s: (rem * 0.08).min(0.28),
+                cap_s: (rem * 0.10).min(0.45 * time_scale),
                 seed,
             };
             let res = run_node_submip(env, st, Component::Rens, n, opts, try_rens_submip);

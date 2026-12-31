@@ -11,9 +11,9 @@ use crate::search::heur_outcome::{SubMipOutcome, budget_skip_outcome, fixing_rat
 
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{
-    LARGE_PARENT_MAX_NODES, MAX_COMPACT_NNZ, SubMipCaps, SubMipReq, can_scan_neighborhood,
-    compact_submip_for_parent, is_large_parent, large_parent_lp_cap, large_parent_passes_screen,
-    rins_caps, solve_compact_submip,
+    MAX_COMPACT_NNZ, SubMipCaps, SubMipReq, can_scan_neighborhood, compact_submip_for_parent,
+    is_large_parent, large_parent_lp_cap, large_parent_passes_screen, rins_caps,
+    solve_compact_submip,
 };
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic_outcome};
 use crate::stats::{HeurOutcome, HeurPhase, LpTelemetry};
@@ -367,22 +367,20 @@ fn try_rins_two_round_step(
     };
     let fix_pct = fixing_rate_pct(diag.fixed_ints, diag.total_ints);
 
-    let large_sub = diag.compact_vars > 4_000;
     let mut sub_req = *req;
-    let local_lp_iter_cap = if let Some(lp_cap) = lp_cap_override {
-        sub_req.max_nodes = sub_req.max_nodes.min(LARGE_PARENT_MAX_NODES);
-        Some(lp_cap)
-    } else {
-        if large_sub {
-            sub_req.max_nodes = sub_req.max_nodes.min(30);
-        }
-        Some(if large_sub { 3_500 } else { 5_000 })
-    };
+    let (eff_nodes, local_lp_cap) = crate::search::submip::effective_submip_limits(
+        req,
+        diag.compact_vars,
+        diag.compact_nnz,
+        lp_cap_override,
+        false,
+    );
+    sub_req.max_nodes = eff_nodes;
     let caps = SubMipCaps {
         max_vars: built.max_vars,
         max_rows: built.max_rows,
-        local_lp_iter_cap,
-        skip_presolve: large_sub,
+        local_lp_iter_cap: Some(local_lp_cap),
+        skip_presolve: false,
     };
 
     let result = solve_compact_submip(&sub_req, &built.compact, caps, fix_pct, lp_iters, lp_tel);

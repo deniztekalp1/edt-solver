@@ -4,6 +4,9 @@
 //! Every candidate solution is verified directly against the original unmodified `MipProblem`
 //! before being returned, guaranteeing zero infeasible incumbents.
 
+#[path = "round_shift.rs"]
+mod round_shift;
+
 use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
@@ -283,9 +286,10 @@ fn repair_rounded_candidate(
     if max_iters == 0 {
         return None;
     }
+    let per_strat_s = (ctx.budget.remaining_secs() * 0.5).max(0.25);
     let cfg = LpConfig {
         max_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(0.25),
+        time_limit_s: ctx.budget.lp_time_limit_s(per_strat_s),
         seed: ctx.seed,
         dual_obj_cutoff: cutoff,
         skip_safe_dual: true,
@@ -342,20 +346,29 @@ pub fn try_rounding_heuristic(
 
     let mut best: Option<(f64, Vec<f64>)> = None;
     let mut cand = base_cand.clone();
-    let mut tried: Vec<Vec<f64>> = Vec::with_capacity(4);
+    let mut tried: Vec<Vec<f64>> = Vec::with_capacity(5);
     let mut repair_lb = Vec::new();
     let mut repair_ub = Vec::new();
-    let max_repairs: u8 = 4;
+    let use_shifted =
+        ctx.max_repair_iters >= 800 && frac_ints.len() <= 2_000 && ctx.lp.row_vals.len() <= 500_000;
+    let max_repairs: u8 = if use_shifted { 5 } else { 4 };
     let mut repairs_done = 0u8;
     let mut touched_rows: Option<Vec<usize>> = None;
+    let num_strategies: u8 = if use_shifted { 5 } else { 4 };
 
-    for strategy in 0..4u8 {
-        let mut frac_vals = Vec::with_capacity(frac_ints.len());
-        for &j in &frac_ints {
-            let v = round_var_for_strategy(ctx, j, base_cand[j], strategy);
-            frac_vals.push(v);
-            cand[j] = v;
-        }
+    for strategy in 0..num_strategies {
+        let frac_vals = if strategy == 4 {
+            cand.copy_from_slice(&base_cand);
+            round_shift::round_activity_shifted(ctx, &base_cand, &frac_ints, &mut cand)
+        } else {
+            let mut vals = Vec::with_capacity(frac_ints.len());
+            for &j in &frac_ints {
+                let v = round_var_for_strategy(ctx, j, base_cand[j], strategy);
+                vals.push(v);
+                cand[j] = v;
+            }
+            vals
+        };
         if tried.iter().any(|prev| prev == &frac_vals) {
             continue;
         }
@@ -766,5 +779,86 @@ mod tests {
             verify_original_solution(&cancel_prob, &[1.0, 1.0, 1.0]).is_none(),
             "exact activity 1e16 + 1 - 1e16 = 1.0 violates rhs 0.5"
         );
+    }
+
+    #[test]
+    fn activity_shifted_rounding_resolves_coupled_equality_row_deterministically() {
+        // x0 + x1 + x2 = 1 with lp_primal = [0.4, 0.35, 0.25]:
+        // Strategies 0 (round -> 0,0,0), 1 (locks -> 0,0,0), 2 (floor -> 0,0,0),
+        // and 3 (ceil -> 1,1,1) all violate the equality; strategy 4 (activity-shifted)
+        // tracks the row activity and sets one binary to 1, finding the exact optimum.
+        let prob = MipProblem::new(
+            "shift_round".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 3.0,
+                },
+                Variable {
+                    name: "x1".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 2.0,
+                },
+                Variable {
+                    name: "x2".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "part".into(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, 1.0, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let map = PresolveMap {
+            orig_num_vars: 3,
+            reduced_to_orig: vec![0, 1, 2],
+            fixed_values: Vec::new(),
+            postsolve_ops: Vec::new(),
+        };
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        let locks = [1u32, 1, 1];
+        let frac_primal = [0.4, 0.35, 0.25];
+        let ctx = HeurCtx {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            cur_lb: &lp.col_lb,
+            cur_ub: &lp.col_ub,
+            lp_primal: &frac_primal,
+            basis: &root_sol.basis,
+            down_locks: &locks,
+            up_locks: &locks,
+            budget: Budget::unbounded(),
+            seed: 42,
+            best_min_obj: None,
+            max_repair_iters: 800,
+        };
+        let (mut it1, mut it2) = (0u64, 0u64);
+        let res1 = try_rounding_heuristic(&ctx, &mut solver, false, &mut it1);
+        let res2 = try_rounding_heuristic(&ctx, &mut solver, false, &mut it2);
+        assert_eq!(res1, res2);
+        assert!(res1.is_some(), "shifted rounding must resolve x0+x1+x2=1");
+        if let Some((obj, sol)) = res1 {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert!((sol[0] + sol[1] + sol[2] - 1.0).abs() <= 1e-6);
+        }
     }
 }

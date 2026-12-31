@@ -35,18 +35,26 @@ pub(super) struct RootHeurWorkBudget {
 impl RootHeurWorkBudget {
     #[must_use]
     pub(super) fn new(root_lp_work: u64, restart_idx: u32, has_incumbent: bool) -> Self {
-        let pre_cut_round_cap = root_lp_work.clamp(1_000_000, 4_000_000);
+        let pre_cut_round_cap = if root_lp_work > 8_000_000 {
+            (root_lp_work / 2).clamp(4_000_000, 12_000_000)
+        } else {
+            root_lp_work.clamp(1_000_000, 4_000_000)
+        };
         let pre_cut_dive_cap = root_lp_work.clamp(1_000_000, 4_000_000);
-        let post_cut_round_cap = root_lp_work.clamp(1_000_000, 4_000_000);
+        let post_cut_round_cap = if root_lp_work > 8_000_000 {
+            (root_lp_work / 2).clamp(4_000_000, 16_000_000)
+        } else {
+            root_lp_work.clamp(1_000_000, 4_000_000)
+        };
         let post_cut_dive_cap = match (restart_idx == 0, has_incumbent) {
             (true, true) => root_lp_work.saturating_mul(2).clamp(2_000_000, 8_000_000),
             (true, false) => root_lp_work.saturating_mul(3).clamp(4_000_000, 12_000_000),
             (false, _) => root_lp_work.clamp(1_500_000, 4_000_000),
         };
         let submip_call_cap = if restart_idx == 0 {
-            root_lp_work.saturating_mul(4).clamp(12_000_000, 20_000_000)
+            root_lp_work.saturating_mul(4).clamp(12_000_000, 80_000_000)
         } else {
-            root_lp_work.saturating_mul(2).clamp(6_000_000, 12_000_000)
+            root_lp_work.saturating_mul(2).clamp(6_000_000, 40_000_000)
         };
         let feas_pump_cap = root_lp_work.saturating_mul(3).clamp(5_000_000, 12_000_000);
         let polish_cap = root_lp_work.saturating_mul(2).clamp(3_000_000, 8_000_000);
@@ -123,7 +131,7 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
         ),
         (
             true,
-            0.12 * scale,
+            0.25 * scale,
             env.config.seed.wrapping_add(u64::from(restart_idx) * 31),
             best_min_snap,
             caps.pre_cut_round_cap,
@@ -374,17 +382,28 @@ fn run_budgeted_rens(
     {
         return;
     }
-    let rens_cap = if st.inc.min_obj().is_none() {
-        (rem_rens * 0.14).min(0.45 * scale)
+    let rens_cap = if scale <= 1.0 {
+        if st.inc.min_obj().is_none() {
+            (rem_rens * 0.14).min(0.45)
+        } else {
+            (rem_rens * 0.08).min(0.25)
+        }
+    } else if st.inc.min_obj().is_none() {
+        (rem_rens * 0.14).min(0.60 * scale)
     } else {
-        (rem_rens * 0.08).min(0.25 * scale)
+        (rem_rens * 0.10).min(0.45 * scale)
+    };
+    let max_nodes = if scale <= 1.0 {
+        100
+    } else {
+        (100.0 + 25.0 * (scale - 1.0)).round() as u64
     };
     run_root_submip(
         env,
         st,
         iter,
         Component::Rens,
-        (100, rens_cap, env.config.seed.wrapping_add(503)),
+        (max_nodes, rens_cap, env.config.seed.wrapping_add(503)),
         Some(call_cap),
         try_rens_submip,
     );
@@ -475,17 +494,17 @@ mod tests {
         assert_eq!(mid_with_inc.polish_cap, 8_000_000);
 
         let huge_no_inc = RootHeurWorkBudget::new(u64::MAX, 0, false);
-        assert_eq!(huge_no_inc.pre_cut_round_cap, 4_000_000);
+        assert_eq!(huge_no_inc.pre_cut_round_cap, 12_000_000);
         assert_eq!(huge_no_inc.pre_cut_dive_cap, 4_000_000);
-        assert_eq!(huge_no_inc.post_cut_round_cap, 4_000_000);
+        assert_eq!(huge_no_inc.post_cut_round_cap, 16_000_000);
         assert_eq!(huge_no_inc.post_cut_dive_cap, 12_000_000);
-        assert_eq!(huge_no_inc.submip_call_cap, 20_000_000);
+        assert_eq!(huge_no_inc.submip_call_cap, 80_000_000);
         assert_eq!(huge_no_inc.feas_pump_cap, 12_000_000);
         assert_eq!(huge_no_inc.polish_cap, 8_000_000);
 
         let huge_with_inc = RootHeurWorkBudget::new(u64::MAX, 0, true);
         assert_eq!(huge_with_inc.post_cut_dive_cap, 8_000_000);
-        assert_eq!(huge_with_inc.submip_call_cap, 20_000_000);
+        assert_eq!(huge_with_inc.submip_call_cap, 80_000_000);
 
         let restart_tiny = RootHeurWorkBudget::new(0, 1, true);
         assert_eq!(restart_tiny.post_cut_dive_cap, 1_500_000);
@@ -499,7 +518,7 @@ mod tests {
 
         let restart_huge = RootHeurWorkBudget::new(u64::MAX, 2, false);
         assert_eq!(restart_huge.post_cut_dive_cap, 4_000_000);
-        assert_eq!(restart_huge.submip_call_cap, 12_000_000);
+        assert_eq!(restart_huge.submip_call_cap, 40_000_000);
     }
 
     #[test]

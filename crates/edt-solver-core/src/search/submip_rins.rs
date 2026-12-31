@@ -150,7 +150,9 @@ pub(super) fn relax_rins_binaries_to_free_pct(
         let max_free = ((bin_cnt * 65) / 100).max(min_free);
         ((bin_cnt * 35) / 100).clamp(min_free, max_free)
     };
-    let max_unfix = if n > 10_000 {
+    let max_unfix = if target_free_pct.is_some() {
+        1_500
+    } else if n > 10_000 {
         450
     } else {
         RINS_MAX_UNFIXED_BINS

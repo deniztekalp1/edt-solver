@@ -160,6 +160,44 @@ fn run_submip_bnb(
     }
 }
 
+fn presolve_submip(
+    req: &SubMipReq<'_>,
+    sub_mip: &MipProblem,
+    sub_budget: Budget,
+) -> crate::presolve::PresolveOutput {
+    let mut sub_toggles = req.toggles.clone();
+    sub_toggles.disable(Component::BlockProjection);
+    sub_toggles.disable(Component::AssignmentPricing);
+    let light_pre = sub_mip.num_vars() > 4_000;
+    if light_pre {
+        for c in [
+            Component::Probing,
+            Component::PairedProbe,
+            Component::Sparsify,
+            Component::DomCols,
+            Component::RowEnum,
+            Component::DisjSimplify,
+            Component::IntegerDiv,
+            Component::Gf2,
+            Component::ParallelCols,
+            Component::Cliques,
+            Component::CliqueStrengthen,
+            Component::Implications,
+            Component::RowAggregation,
+        ] {
+            sub_toggles.disable(c);
+        }
+    } else if sub_mip.num_vars() > 500 {
+        sub_toggles.disable(Component::Probing);
+    }
+    let pre_budget = if light_pre {
+        sub_budget.sub_budget_with_work((sub_budget.remaining_secs() * 0.20).min(0.35), 6_000_000)
+    } else {
+        sub_budget
+    };
+    presolve_mip_with_options(sub_mip, None, pre_budget, &sub_toggles)
+}
+
 pub(in crate::search) fn solve_submip_raw(
     req: &SubMipReq<'_>,
     sub_mip: &MipProblem,
@@ -216,13 +254,7 @@ pub(in crate::search) fn solve_submip_raw(
         };
         run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
     } else {
-        let mut sub_toggles = req.toggles.clone();
-        sub_toggles.disable(Component::BlockProjection);
-        sub_toggles.disable(Component::AssignmentPricing);
-        if sub_mip.num_vars() > 500 {
-            sub_toggles.disable(Component::Probing);
-        }
-        let sub_pre = presolve_mip_with_options(sub_mip, None, sub_budget, &sub_toggles);
+        let sub_pre = presolve_submip(req, sub_mip, sub_budget);
         match sub_pre.status {
             PresolveStatus::Infeasible => RawSubMipResult {
                 solution: None,

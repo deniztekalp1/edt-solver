@@ -454,7 +454,8 @@ pub(super) fn run_root_rins_submip_loop(
     let scale = heur_time_scale(env);
     let mut retries_used = 0u8;
     let mut had_improvement = false;
-    for pass in 0..3u64 {
+    let max_passes = if scale > 1.0 { 5u64 } else { 3u64 };
+    for pass in 0..max_passes {
         let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
             return;
         };
@@ -471,19 +472,28 @@ pub(super) fn run_root_rins_submip_loop(
             .seed
             .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
         let target = adaptive.then(|| st.rins_fix_adapter.target()).flatten();
+        let allow_wider = adaptive && st.rins_fix_adapter.can_unfix_below_natural();
         let allowance = iter.rins.remaining.min(work_cap.unwrap_or(u64::MAX));
         if allowance == 0 || env.budget.is_stopped() {
             return;
         }
         let before = crate::work::current();
+        let (max_nodes, cap_s) = if scale <= 1.0 {
+            (80, (rem_total * 0.10).min(0.30))
+        } else {
+            let mn = if had_improvement { 160 } else { 110 };
+            (mn, (rem_total * 0.12).min(0.60 * scale))
+        };
         let res = run_root_submip(
             env,
             st,
             iter,
             Component::RinsSubmip,
-            (80, (rem_total * 0.10).min(0.30 * scale), seed),
+            (max_nodes, cap_s, seed),
             Some(allowance),
-            |req, iters, sub_lp| try_rins_submip_with_target(req, &inc_sol, target, iters, sub_lp),
+            |req, iters, sub_lp| {
+                try_rins_submip_with_target(req, &inc_sol, target, allow_wider, iters, sub_lp)
+            },
         );
         iter.rins
             .charge(crate::work::current().saturating_sub(before));

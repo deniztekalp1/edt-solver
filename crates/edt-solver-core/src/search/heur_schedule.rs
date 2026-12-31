@@ -311,6 +311,7 @@ impl InTreeHeurState {
     }
 
     /// Updates an LNS slot after an invocation, rewarding improvements and smoothly backing off misses.
+    #[cfg(test)]
     pub(super) fn record_lns_outcome(
         slot: &mut HeurSlot,
         total_lp_iters: u64,
@@ -318,6 +319,26 @@ impl InTreeHeurState {
         improved: bool,
         skipped_trivial: bool,
         slow_node: bool,
+    ) {
+        Self::record_lns_outcome_with_stagnant(
+            slot,
+            total_lp_iters,
+            delta_lp,
+            improved,
+            skipped_trivial,
+            slow_node,
+            0,
+        );
+    }
+
+    pub(super) fn record_lns_outcome_with_stagnant(
+        slot: &mut HeurSlot,
+        total_lp_iters: u64,
+        delta_lp: u64,
+        improved: bool,
+        skipped_trivial: bool,
+        slow_node: bool,
+        dual_stagnant_nodes: u64,
     ) {
         slot.calls = slot.calls.saturating_add(1);
         slot.lp_iters = slot.lp_iters.saturating_add(delta_lp);
@@ -329,7 +350,11 @@ impl InTreeHeurState {
         } else {
             slot.zero_yield = slot.zero_yield.saturating_add(1).min(6);
         }
-        let delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node);
+        let stagnant_dual = dual_stagnant_nodes >= STAGNANT_LNS_MIN_NODES;
+        let mut delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node || stagnant_dual);
+        if stagnant_dual && !improved {
+            delta = delta.min(20_000);
+        }
         slot.next_lp_iters = total_lp_iters.saturating_add(delta);
     }
 
@@ -511,5 +536,34 @@ mod tests {
         st.dive.lp_iters = 1_200;
         assert_eq!(st.remaining_global_heur_lp_iters(10_000), 121);
         assert_eq!(st.remaining_lns_lp_iters(10_000), 121);
+    }
+
+    #[test]
+    fn stagnant_dual_caps_lns_cooldown_while_non_stagnant_backs_off() {
+        let mut moving = HeurSlot::default();
+        let mut stag = HeurSlot::default();
+        for step in 0..5u64 {
+            let cur_lp = (step + 1) * 100_000;
+            InTreeHeurState::record_lns_outcome_with_stagnant(
+                &mut moving,
+                cur_lp,
+                500,
+                false,
+                false,
+                false,
+                0,
+            );
+            InTreeHeurState::record_lns_outcome_with_stagnant(
+                &mut stag,
+                cur_lp,
+                500,
+                false,
+                false,
+                false,
+                STAGNANT_LNS_MIN_NODES,
+            );
+        }
+        assert_eq!(moving.next_lp_iters - 500_000, LNS_MAX_BACKOFF_DELTA);
+        assert_eq!(stag.next_lp_iters - 500_000, 20_000);
     }
 }

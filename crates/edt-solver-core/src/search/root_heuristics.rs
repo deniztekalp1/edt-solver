@@ -108,7 +108,7 @@ where
                 budget,
                 seed,
                 best_min_obj,
-                max_repair_iters: 800,
+                max_repair_iters: (iter.root_lp_iters / 2).clamp(800, 4_000),
             };
             f(&ctx, solver, iters)
         },
