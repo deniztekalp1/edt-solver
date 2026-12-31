@@ -2170,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn gmi_rejects_unbounded_basic_residual_inexact_product() {
+    fn gmi_unbounded_basic_residual_inexact_product_valid_at_witness() {
         for (tag, d, eps) in [
             ("unbdd_basic_zero_float_resid", 3.0, 2.0_f64.powi(-51)),
             ("unbdd_basic_nonzero_float_resid", 49.0, 2.0_f64.powi(-47)),
@@ -2202,8 +2202,6 @@ mod tests {
                     (RowSense::Eq, 1.0, 1.0, vec![(2, 1.0), (5, -1.0), (6, 1.0)]),
                 ],
             );
-            // Exact integer witness with x3=x4=0 and x2 = d / eps (< 2^53) that any
-            // uncompensated GMI cut (-x3 - x4 <= -1) would falsely cut off.
             let x2 = d / eps;
             let witness = [0.0, x2 + 1.0, x2, 0.0, 0.0, x2 - 1.0, 0.0];
             check_root_and_certified_gmi_valid(tag, &prob, &[false, false, true], Some(&witness));

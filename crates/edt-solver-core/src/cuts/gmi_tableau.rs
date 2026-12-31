@@ -364,6 +364,7 @@ pub(super) fn extract_tableau_row(
         delta_p / (1.0 - delta_p)
     };
     let scale_mult = 1.0 + 2.0 * target_scale_rel;
+    row_err *= scale_mult;
 
     for &q in &scratch.basic.idx {
         if q == p {
@@ -411,7 +412,8 @@ pub(super) fn extract_tableau_row(
         let b_j = nonbasic_active_bound(spec, j)?;
         let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, j);
         if lo.is_finite() && hi.is_finite() {
-            let scale = lo.abs().max(hi.abs()).max(b_j.abs());
+            let max_span = (hi - b_j).abs().max((b_j - lo).abs());
+            let scale = lo.abs().max(hi.abs()).max(b_j.abs()).max(max_span);
             row_err += nb_err_j * scale;
         } else {
             if (a == 0.0 && abs_j > 0.0) || abs_j > 1e4 * a.abs().max(1e-9) {
@@ -432,9 +434,8 @@ pub(super) fn extract_tableau_row(
     if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
         return None;
     }
-    row_err =
-        (row_err * scale_mult + 2.0 * b_bar.err + (b_bar.val.abs() + b_bar.err) * target_scale_rel)
-            * (1.0 + 1e-6);
+    row_err = (row_err + 2.0 * b_bar.err + (b_bar.val.abs() + b_bar.err) * target_scale_rel)
+        * (1.0 + 1e-6);
     row_err.is_finite().then_some(TableauRowCert {
         f0,
         row_err,
@@ -469,23 +470,24 @@ pub(super) fn apply_unbdd_basic_terms(
             return false;
         }
         let cur = cut_acc.get(term.col);
+        let padded_gamma = min_gamma + 16.0 * f64::EPSILON * cur.abs();
         let (delta_coeff, rhs_delta) = if term.is_lower {
-            let mut target = (cur - min_gamma).next_down();
+            let mut target = (cur - padded_gamma).next_down();
             if target.abs() < safe_floor {
                 target = -safe_floor;
             }
             let gamma = cur - target;
-            if !gamma.is_finite() || gamma < min_gamma {
+            if !gamma.is_finite() || gamma < padded_gamma {
                 return false;
             }
             (-gamma, -gamma * term.bound)
         } else {
-            let mut target = (cur + min_gamma).next_up();
+            let mut target = (cur + padded_gamma).next_up();
             if target.abs() < safe_floor {
                 target = safe_floor;
             }
             let gamma = target - cur;
-            if !gamma.is_finite() || gamma < min_gamma {
+            if !gamma.is_finite() || gamma < padded_gamma {
                 return false;
             }
             (gamma, gamma * term.bound)
@@ -740,8 +742,6 @@ mod tests {
                 mk_var("z", 0.1, f64::INFINITY, VarType::Continuous),
             ],
             vec![
-                // 3*x0 - 3*x1 + y - z = 1; with z = 6*(x1 - 1) => 3*x0 - 9*x1 + y = -5,
-                // which has feasible integer solutions at arbitrarily large x0, x1, z.
                 ConstraintRow {
                     name: "r0".into(),
                     cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
@@ -821,6 +821,73 @@ mod tests {
                     cut.rhs
                 );
             }
+        }
+    }
+
+    #[test]
+    fn opposite_sign_bounded_nonbasic_uses_full_span_under_target_scale_rel() {
+        let bound = 1_000_000.0_f64;
+        let prob = MipProblem::new(
+            "opp_sign_nb".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    obj: 1.0,
+                    lb: 0.0,
+                    ub: f64::INFINITY,
+                    var_type: VarType::Integer,
+                },
+                Variable {
+                    name: "y".into(),
+                    obj: 0.0,
+                    lb: -bound,
+                    ub: bound,
+                    var_type: VarType::Continuous,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".into(),
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![3.0, 3.0],
+                sense: RowSense::Eq,
+                lhs: 1.5 - 3.0 * bound,
+                rhs: 1.5 - 3.0 * bound,
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let basis = Basis {
+            basic_vars: vec![0],
+            var_status: vec![VarStatus::basic(0), VarStatus::AT_LOWER, VarStatus::FIXED],
+            dse_weights: None,
+        };
+        let mut rho = SparseVec::default();
+        rho.push(0, 1.0 / 3.0);
+        let mut scratch = TableauScratch::new(lp.num_cols, lp.num_rows);
+        let spec = TableauExtractSpec {
+            lp: &lp,
+            basis: &basis,
+            col_lb: &lp.col_lb,
+            col_ub: &lp.col_ub,
+            node_lb: &lp.col_lb,
+            node_ub: &lp.col_ub,
+            target_pos: 0,
+            target_primal: 0.5,
+            include_fixed_structural: true,
+        };
+        let cert_opt = extract_tableau_row(&spec, &rho, &mut scratch);
+        assert!(cert_opt.is_some(), "expected certified tableau row");
+        if let Some(cert) = cert_opt {
+            assert!(cert.target_scale_rel > 0.0);
+            let span_err = cert.target_scale_rel * (2.0 * bound);
+            assert!(
+                cert.row_err >= span_err,
+                "row_err ({:.3e}) must cover full 2*bound span ({:.3e})",
+                cert.row_err,
+                span_err
+            );
         }
     }
 }
