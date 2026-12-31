@@ -380,12 +380,13 @@ pub(super) fn finish_root_infeasible(
 ) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-    let (status, pb, db, sol) = if restart_idx > 0 && st.inc.has_verified_solution() {
-        let (pb, sol) = st.inc.take_verified();
-        (SolveStatus::Optimal, pb, pb, sol)
-    } else {
-        (SolveStatus::Infeasible, None, None, None)
-    };
+    let (status, pb, db, sol) =
+        if (restart_idx > 0 || st.root_rc_fixed_any) && st.inc.has_verified_solution() {
+            let (pb, sol) = st.inc.take_verified();
+            (SolveStatus::Optimal, pb, pb, sol)
+        } else {
+            (SolveStatus::Infeasible, None, None, None)
+        };
     Box::new(
         st.metrics
             .clone()

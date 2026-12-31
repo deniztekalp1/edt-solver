@@ -21,20 +21,23 @@ use crate::search::root_lp::{
     fallback_post_cut_lp_solve, finish_root_bound_closed_impl, finish_root_dual_cutoff,
     finish_root_infeasible, handle_root_lp_status, solve_root_lp_dispatch,
 };
-use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop, try_root_restart};
+use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop};
+use crate::search::root_reduction::{
+    record_post_cut_root_bound, record_root_bound_after_cuts, root_reduction_total_work_cap,
+    run_root_symmetry_phase, try_root_restart,
+};
 use crate::search::root_round_heur::invoke_root_cuts_with_inter_heur;
 use crate::search::separator_decomp::run_pre_lp_separator_decomp;
 use crate::search::submip_fix_adapt::FixRateAdapter;
-use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
-use crate::search::symmetry_orbitope::try_root_symmetry_represolve;
+use crate::search::symmetry::SymmetryData;
 use crate::search::target_reform::run_pre_lp_target_reform;
 use crate::search::telemetry::SearchMetrics;
+use crate::search::tree_root_reduce::RootResumeState;
 use crate::search::types::{
     CutHook, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
-    certified_lattice_optimal, compute_var_locks, detect_exact_obj_lattice, round_min_dual,
+    certified_lattice_optimal, compute_var_locks, detect_exact_obj_lattice,
     round_min_dual_to_lattice, to_min_obj,
 };
-use crate::stats::TraceEvent;
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 use std::sync::Arc;
@@ -63,10 +66,21 @@ pub(super) struct RootReady {
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
     pub(super) root_lp_iters: u64,
+    pub(super) root_lp_work: u64,
+    pub(super) dual_archive: RootDualArchive,
+    pub(super) model_generation: u64,
+    pub(super) root_restarts_done: u32,
+    pub(super) root_reduction_work_used: u64,
+    pub(super) root_reduction_work_cap: Option<u64>,
 }
 
 impl RootReady {
-    fn from_state(st: RootState<'_, '_>, iter: RootIterData, fbbt: FbbtWork) -> Self {
+    fn from_state(
+        st: RootState<'_, '_>,
+        iter: RootIterData,
+        fbbt: FbbtWork,
+        restart_idx: u32,
+    ) -> Self {
         Self {
             reduced: st.reduced,
             map: st.map,
@@ -90,6 +104,12 @@ impl RootReady {
             conflict_graph: st.conflict_graph,
             rins_fix_adapter: st.rins_fix_adapter,
             root_lp_iters: iter.root_lp_iters,
+            root_lp_work: iter.root_lp_work,
+            dual_archive: st.dual_archive,
+            model_generation: st.model_generation,
+            root_restarts_done: restart_idx,
+            root_reduction_work_used: st.root_reduction_work_used,
+            root_reduction_work_cap: st.root_reduction_work_cap,
         }
     }
 }
@@ -129,6 +149,8 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
     pub(super) block_proj_cert: Option<Arc<BlockProjectionCertData>>,
+    pub(super) root_reduction_work_used: u64,
+    pub(super) root_reduction_work_cap: Option<u64>,
 }
 
 impl RootState<'_, '_> {
@@ -214,7 +236,7 @@ pub(super) struct RootIterData {
     pub(super) rins: super::rins_two_round::RootRins,
 }
 
-fn paranoia_check_root_state(
+pub(super) fn paranoia_check_root_state(
     env: &RootEnv<'_>,
     st: &RootState<'_, '_>,
     lp: &LpProblem,
@@ -270,29 +292,68 @@ fn init_root_state<'a, 'b>(
         conflict_graph: None,
         rins_fix_adapter: FixRateAdapter::default(),
         block_proj_cert: prob.block_proj_cert.cloned().map(Arc::new),
+        root_reduction_work_used: 0,
+        root_reduction_work_cap: None,
     }
 }
 
-/// Runs the root-node loop (including up to `MAX_ROOT_RESTARTS` re-presolve restarts).
+#[cfg(test)]
 pub(super) fn solve_root_with_restarts(
     env: &RootEnv<'_>,
     prob: SearchProblem<'_>,
     trace: &mut TraceLog<'_>,
     mut cut_hook: Option<CutHook<'_>>,
 ) -> RootOutcome {
-    let mut st = init_root_state(env, prob, trace);
+    let st = init_root_state(env, prob, trace);
+    run_root_restart_loop(env, st, 0, &mut cut_hook)
+}
 
-    let finish_root = |shadow: Option<ShadowCutPool>, mut out: Box<SearchOutput>| {
-        out.telemetry.shadow_cuts = shadow.map(ShadowCutPool::into_report);
-        RootOutcome::Finished(out)
-    };
+pub(super) fn solve_root_with_restarts_ref(
+    env: &RootEnv<'_>,
+    prob: SearchProblem<'_>,
+    trace: &mut TraceLog<'_>,
+    cut_hook: &mut Option<CutHook<'_>>,
+) -> RootOutcome {
+    let st = init_root_state(env, prob, trace);
+    run_root_restart_loop(env, st, 0, cut_hook)
+}
 
-    let mut restart_idx = 0u32;
+pub(super) fn solve_root_from_resume(
+    env: &RootEnv<'_>,
+    resume: RootResumeState,
+    trace: &mut TraceLog<'_>,
+    cut_hook: &mut Option<CutHook<'_>>,
+) -> RootOutcome {
+    let restart_idx = resume.restart_idx;
+    let st = resume.into_root_state(env, trace);
+    run_root_restart_loop(env, st, restart_idx, cut_hook)
+}
+
+fn run_root_restart_loop(
+    env: &RootEnv<'_>,
+    mut st: RootState<'_, '_>,
+    mut restart_idx: u32,
+    cut_hook: &mut Option<CutHook<'_>>,
+) -> RootOutcome {
+    let finish_root =
+        |shadow: Option<ShadowCutPool>, final_cols: usize, mut out: Box<SearchOutput>| {
+            out.telemetry.shadow_cuts = shadow.map(ShadowCutPool::into_report);
+            out.telemetry.search.root_final_cols = Some(final_cols);
+            RootOutcome::Finished(out)
+        };
+
     loop {
+        let iter_work0 = crate::work::current();
         let mut iter = match solve_root_lp_phase(env, &mut st, restart_idx) {
             Ok(d) => d,
-            Err(out) => return finish_root(st.shadow, out),
+            Err(out) => return finish_root(st.shadow, st.reduced.num_vars(), out),
         };
+        if restart_idx == 0 {
+            st.root_reduction_work_cap = Some(root_reduction_total_work_cap(
+                iter.root_lp_work,
+                iter.lean_lp.row_vals.len(),
+            ));
+        }
 
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
 
@@ -302,46 +363,17 @@ pub(super) fn solve_root_with_restarts(
             && !st.root_bound_fathoms()
             && let Some(early) = run_root_assignment_pricing(env, &mut st, &iter)
         {
-            return finish_root(st.shadow, early);
+            return finish_root(st.shadow, st.reduced.num_vars(), early);
         }
 
-        if let Some(early) =
-            apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, &mut cut_hook)
-        {
-            return finish_root(st.shadow, early);
+        if let Some(early) = apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, cut_hook) {
+            return finish_root(st.shadow, st.reduced.num_vars(), early);
         }
 
-        let this_min_dual = round_min_dual(
-            iter.root_sol.safe_dual_bound.map_or_else(
-                || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
-                |orig_db| orig_db.to_min(env.orig_problem.obj_sense).value(),
-            ),
-            env.obj_is_integral,
-        );
-        let valid_min_dual = match (restart_idx > 0, st.inc.min_obj()) {
-            (true, Some(bm)) => this_min_dual.min(bm),
-            _ => this_min_dual,
-        };
-        st.root_min_dual = st.root_min_dual.max(valid_min_dual);
-        paranoia_check_root_state(env, &st, &iter.lp, true, "root_after_cuts");
-
-        let orig_dual = iter.lp.to_orig_obj(st.root_min_dual);
-        if restart_idx == 0 {
-            st.trace.push(TraceEvent::RootBound {
-                dual_bound: orig_dual,
-                elapsed_s: env.budget.elapsed_secs(),
-                work_units: crate::work::current(),
-            });
-            st.trace.seed_dual_bound(st.root_min_dual);
-        } else {
-            st.trace
-                .record_dual_bound(0, st.root_min_dual, orig_dual, env.budget.elapsed_secs());
-        }
-
-        st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, restart_idx > 0);
+        record_post_cut_root_bound(env, &mut st, &iter, restart_idx);
         if st.is_certified_root_optimal() {
             let out = st.finish_root_bound_closed(&iter.lp, env.budget, true);
-            return finish_root(st.shadow, out);
+            return finish_root(st.shadow, st.reduced.num_vars(), out);
         }
 
         if env.config.enable_heuristics {
@@ -350,31 +382,44 @@ pub(super) fn solve_root_with_restarts(
 
         if st.root_bound_fathoms() {
             let out = st.finish_root_bound_closed(&iter.lp, env.budget, false);
-            return finish_root(st.shadow, out);
+            return finish_root(st.shadow, st.reduced.num_vars(), out);
         }
 
         let mut fbbt = FbbtWork::new(iter.lp.num_rows);
-        let rc_counts = match run_root_rc_fix_loop(
+        let rc_counts =
+            match run_root_rc_fix_loop(env, &mut st, &mut iter, &mut fbbt, restart_idx, cut_hook) {
+                Ok(counts) => counts,
+                Err(out) => return finish_root(st.shadow, st.reduced.num_vars(), out),
+            };
+        st.root_rc_fixed_any |= rc_counts.all_fixed > 0 || rc_counts.bounds_tightened > 0;
+        if restart_idx > 0 {
+            st.root_reduction_work_used = st
+                .root_reduction_work_used
+                .saturating_add(crate::work::current().saturating_sub(iter_work0));
+        }
+        match try_root_restart(
             env,
             &mut st,
-            &mut iter,
-            &mut fbbt,
-            restart_idx,
-            &mut cut_hook,
+            &iter.lp,
+            rc_counts,
+            (restart_idx, iter.root_lp_work),
         ) {
-            Ok(counts) => counts,
-            Err(out) => return finish_root(st.shadow, out),
-        };
-        st.root_rc_fixed_any |= rc_counts.total_fixed > 0;
-        match try_root_restart(env, &mut st, &iter.lp, rc_counts, restart_idx) {
             RestartAction::Restart => {
                 restart_idx += 1;
                 st.metrics.telemetry.search.root_restarts += 1;
             }
-            RestartAction::Finished(out) => return finish_root(st.shadow, out),
+            RestartAction::Finished(out) => {
+                return finish_root(st.shadow, st.reduced.num_vars(), out);
+            }
             RestartAction::Proceed => {
+                st.metrics.telemetry.search.root_final_cols = Some(st.reduced.num_vars());
                 paranoia_check_root_state(env, &st, &iter.lp, false, "root_handoff_to_bnb");
-                return RootOutcome::Ready(Box::new(RootReady::from_state(st, iter, fbbt)));
+                return RootOutcome::Ready(Box::new(RootReady::from_state(
+                    st,
+                    iter,
+                    fbbt,
+                    restart_idx,
+                )));
             }
         }
     }
@@ -402,37 +447,6 @@ fn run_pre_lp_phase(
     try_finish_pre_lp_trivial_optimal(env, st, lean_lp)
 }
 
-fn setup_root_symmetry(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    lp: &mut LpProblem,
-    restart_idx: u32,
-) -> Result<SymmetryData, Box<SearchOutput>> {
-    if !env.config.toggles.is_enabled(Component::Symmetry) {
-        return Ok(SymmetryData::default());
-    }
-    let sym_mark = ProfileMark::start();
-    let sym_res = detect_and_apply_root_symmetry(
-        &st.reduced,
-        lp,
-        &st.map,
-        st.debug_sol.as_ref(),
-        &mut st.init_conflicts,
-    );
-    st.metrics
-        .profiler
-        .record(ProfileComponent::SymmetryProp, sym_mark);
-    let Ok((sym, sym_fixed)) = sym_res else {
-        return Err(finish_root_infeasible(st, restart_idx));
-    };
-    let n = st.reduced.num_vars();
-    if restart_idx == 0 && sym_fixed >= 16 && (sym_fixed * 10 >= n || sym_fixed >= 64) {
-        try_root_symmetry_represolve(env, st, lp, sym)
-    } else {
-        Ok(sym)
-    }
-}
-
 fn solve_root_lp_phase(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -444,7 +458,7 @@ fn solve_root_lp_phase(
     st.metrics
         .profiler
         .record(ProfileComponent::RootSetup, setup_mark);
-    let symmetry = setup_root_symmetry(env, st, &mut lp, restart_idx)?;
+    let symmetry = run_root_symmetry_phase(env, st, &mut lp, restart_idx)?;
     let n = st.reduced.num_vars();
     let setup2_mark = ProfileMark::start();
     let lean_lp = lp.clone();
@@ -533,9 +547,7 @@ fn apply_root_cuts_phase(
 ) -> Option<Box<SearchOutput>> {
     let cuts_t0 = Timer::start();
     let Some(hook) = cut_hook.as_mut() else {
-        if restart_idx == 0 {
-            st.metrics.telemetry.search.root_bound_after_cuts = Some(iter.root_sol.obj_value);
-        }
+        record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, iter.root_sol.obj_value);
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
     };
@@ -544,9 +556,7 @@ fn apply_root_cuts_phase(
     let added = invoke_root_cuts_with_inter_heur(env, st, iter, restart_idx, hook, &mut final_lp);
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
-        if restart_idx == 0 {
-            st.metrics.telemetry.search.root_bound_after_cuts = Some(iter.root_sol.obj_value);
-        }
+        record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, iter.root_sol.obj_value);
         if iter.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
             iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         }
@@ -583,9 +593,7 @@ fn apply_root_cuts_phase(
             let (fb_solver, fb_sol) = fallback_post_cut_lp_solve(env, st, iter);
             iter.lp_solver = fb_solver;
             if fb_sol.status == LpStatus::Optimal {
-                if restart_idx == 0 {
-                    st.metrics.telemetry.search.root_bound_after_cuts = Some(fb_sol.obj_value);
-                }
+                record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, fb_sol.obj_value);
                 iter.root_sol = fb_sol;
                 st.dual_archive.try_record(
                     st.model_generation,
@@ -598,9 +606,7 @@ fn apply_root_cuts_phase(
             return None;
         }
         LpStatus::Optimal => {
-            if restart_idx == 0 {
-                st.metrics.telemetry.search.root_bound_after_cuts = Some(after_cuts.obj_value);
-            }
+            record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, after_cuts.obj_value);
             iter.root_sol = after_cuts;
             st.dual_archive
                 .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);

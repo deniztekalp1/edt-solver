@@ -155,7 +155,7 @@ pub(super) fn maybe_run_search_restart(
     execute_search_restart(env, st)
 }
 
-fn can_safely_restart(st: &TreeState<'_, '_>) -> bool {
+pub(super) fn can_safely_restart(st: &TreeState<'_, '_>) -> bool {
     !st.incomplete
         && !st.worker_failed
         && st.unresolved_nodes.is_empty()

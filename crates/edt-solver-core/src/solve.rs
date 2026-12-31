@@ -320,13 +320,12 @@ fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> 
     let base_work = call_cfg
         .work_budget
         .unwrap_or_else(|| root_cut_work_budget(args.root_lp_work, orig_nnz));
-    let work_budget = if args.is_secondary_pass {
-        ((base_work as f64) * call_cfg.restart_budget_frac)
-            .round()
-            .max(1.0) as u64
+    let frac = args.cut_budget_frac.unwrap_or(if args.is_secondary_pass {
+        call_cfg.restart_budget_frac
     } else {
-        base_work
-    };
+        1.0
+    });
+    let work_budget = ((base_work as f64) * frac).round().max(1.0) as u64;
     call_cfg.work_budget = Some(work_budget);
     let env = CutEnv {
         reduced: args.reduced,

@@ -389,22 +389,23 @@ fn rc_gap_tol(inc_min_obj: f64, min_obj_offset: f64) -> f64 {
     1e-4 * (1.0 + unshifted) + 1e-9 * inc_min_obj.abs()
 }
 
-fn apply_rc_term(
+fn apply_rc_term_slices(
     term: ActiveRcTerm,
     gap: f64,
     map: &PresolveMap,
-    lp: &mut LpProblem,
+    bounds: (&mut [f64], &mut [f64]),
     debug_sol: Option<&DebugSolution>,
     tag: (&str, &str),
 ) -> Result<bool, ()> {
+    let (col_lb, col_ub) = bounds;
     let j = term.col as usize;
     match term.bound {
         RcBound::AtLb { lb, pos_rc } => {
-            if lp.col_lb[j] < lb - BOUND_TOL {
+            if col_lb[j] < lb - BOUND_TOL {
                 #[cfg(feature = "paranoia")]
                 panic!(
                     "PARANOIA root multi-dual RC: global lb loosened on col {j} ({} < {})",
-                    lp.col_lb[j], lb
+                    col_lb[j], lb
                 );
                 #[cfg(not(feature = "paranoia"))]
                 return Ok(false);
@@ -414,25 +415,25 @@ fn apply_rc_term(
             if !new_ub.is_finite() {
                 return Ok(false);
             }
-            if new_ub < lp.col_lb[j] - BOUND_TOL {
+            if new_ub < col_lb[j] - BOUND_TOL {
                 paranoia_assert_node_not_pruned(debug_sol.is_some(), tag.0);
                 return Err(());
             }
-            if new_ub < lp.col_ub[j] - 0.5 {
+            if new_ub < col_ub[j] - 0.5 {
                 let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
                 if let Some(dbg) = debug_sol {
-                    dbg.check_var_bound(orig_c, lp.col_lb[j], new_ub, tag.0);
+                    dbg.check_var_bound(orig_c, col_lb[j], new_ub, tag.0);
                 }
-                lp.col_ub[j] = new_ub;
+                col_ub[j] = new_ub;
                 return Ok(true);
             }
         }
         RcBound::AtUb { ub, neg_rc } => {
-            if lp.col_ub[j] > ub + BOUND_TOL {
+            if col_ub[j] > ub + BOUND_TOL {
                 #[cfg(feature = "paranoia")]
                 panic!(
                     "PARANOIA root multi-dual RC: global ub loosened on col {j} ({} > {})",
-                    lp.col_ub[j], ub
+                    col_ub[j], ub
                 );
                 #[cfg(not(feature = "paranoia"))]
                 return Ok(false);
@@ -442,16 +443,16 @@ fn apply_rc_term(
             if !new_lb.is_finite() {
                 return Ok(false);
             }
-            if new_lb > lp.col_ub[j] + BOUND_TOL {
+            if new_lb > col_ub[j] + BOUND_TOL {
                 paranoia_assert_node_not_pruned(debug_sol.is_some(), tag.1);
                 return Err(());
             }
-            if new_lb > lp.col_lb[j] + 0.5 {
+            if new_lb > col_lb[j] + 0.5 {
                 let orig_c = ColIdx(map.reduced_to_orig[j] as u32);
                 if let Some(dbg) = debug_sol {
-                    dbg.check_var_bound(orig_c, new_lb, lp.col_ub[j], tag.1);
+                    dbg.check_var_bound(orig_c, new_lb, col_ub[j], tag.1);
                 }
-                lp.col_lb[j] = new_lb;
+                col_lb[j] = new_lb;
                 return Ok(true);
             }
         }
@@ -527,7 +528,14 @@ fn apply_captured_terms(
     }
     let mut fixed = 0usize;
     for &term in terms {
-        if apply_rc_term(term, gap, input.map, lp, debug_sol, tag)? {
+        if apply_rc_term_slices(
+            term,
+            gap,
+            input.map,
+            (&mut lp.col_lb, &mut lp.col_ub),
+            debug_sol,
+            tag,
+        )? {
             fixed += 1;
         }
     }
@@ -602,6 +610,39 @@ pub(crate) fn apply_multi_dual_root_rc_fixing(
         current_fixed,
         extra_archived_fixed,
     }
+}
+
+pub(crate) fn apply_archived_root_rc_to_bounds(
+    archive: &RootDualArchive,
+    model: (u64, &PresolveMap),
+    inc_meta: (f64, f64),
+    col_lb: &mut [f64],
+    col_ub: &mut [f64],
+    debug_sol: Option<&DebugSolution>,
+) -> Result<usize, ()> {
+    let ((model_gen, map), (inc_min, min_off)) = (model, inc_meta);
+    if !archive.enabled
+        || archive.snapshots.is_empty()
+        || archive.model_generation != model_gen
+        || archive.num_cols != col_lb.len()
+        || !inc_min.is_finite()
+    {
+        return Ok(0);
+    }
+    let tol = rc_gap_tol(inc_min, min_off);
+    let tag = ("tree_archived_rc_ub", "tree_archived_rc_lb");
+    let mut fixed = 0usize;
+    for snap in &archive.snapshots {
+        let gap = (inc_min - snap.min_dual) + tol;
+        if gap.is_finite() && gap >= 0.0 {
+            for &term in &snap.terms {
+                if apply_rc_term_slices(term, gap, map, (col_lb, col_ub), debug_sol, tag)? {
+                    fixed += 1;
+                }
+            }
+        }
+    }
+    Ok(fixed)
 }
 
 #[cfg(test)]

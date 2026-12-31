@@ -298,6 +298,13 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
     let cur_primal_bound = st.inc.primal_bound();
     let min_obj_offset = st.inc.min_obj_offset();
     let primal_orig = st.inc.orig_obj();
+    let use_cutoff_scope = restart_idx > 0 || st.root_rc_fixed_any;
+    let cut_debug_sol = st.debug_sol.as_ref().filter(|dbg| {
+        !use_cutoff_scope
+            || st
+                .inc
+                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    });
     let use_inter_heur =
         env.config.enable_heuristics && env.config.toggles.is_enabled(Component::InterRoundHeur);
     let mut inter_heur = use_inter_heur.then(|| {
@@ -329,7 +336,7 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
         lp: &mut iter.lp,
         basis: &mut iter.root_sol.basis,
         primal: &iter.root_sol.primal,
-        debug_sol: st.debug_sol.as_ref(),
+        debug_sol: cut_debug_sol,
         lp_iters: &mut st.metrics.lp_iters,
         telemetry: &mut st.metrics.telemetry,
         profiler: &mut st.metrics.profiler,
@@ -337,6 +344,11 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
         trace: st.trace,
         primal_orig,
         is_secondary_pass: restart_idx > 0,
+        cut_budget_frac: match restart_idx {
+            0 => None,
+            1 => Some(0.75),
+            _ => Some(0.50),
+        },
         shadow: st.shadow.as_mut(),
         final_lp,
         cut_cache: &mut st.cut_cache,
@@ -344,7 +356,7 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
         model_generation: st.model_generation,
         cur_primal_bound,
         min_obj_offset,
-        use_cutoff_scope: restart_idx > 0 || st.root_rc_fixed_any,
+        use_cutoff_scope,
         root_lp_work: iter.root_lp_work,
         round_heur,
     })
