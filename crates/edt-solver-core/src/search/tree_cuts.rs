@@ -1,15 +1,16 @@
 //! Immutable LP epoch snapshots and lazy `O(n + m)` basis migration for B&B tree search.
 
-use crate::budget::Timer;
+use crate::budget::{Budget, Timer};
 use crate::cuts::tree_sep::{TreeFreshSepState, TreePoolSepState};
 use crate::cuts::{CutId, CutPolicy, CutScope, RootCutCache};
 use crate::lp::{
-    Basis, DualSimplexSolver, LpProblem, NodeBasis, ScaledLpModel, remap_basis_to_epoch,
+    Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, NodeBasis, ScaledLpModel,
+    remap_basis_to_epoch,
 };
 use crate::replay_trace::EpochReason;
 use crate::search::fbbt::FbbtWork;
 use crate::search::{TreeEnv, TreeState};
-use crate::stats::LpEpochTelemetry;
+use crate::stats::{LpEpochTelemetry, LpTelemetry};
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -447,6 +448,7 @@ pub(super) fn maybe_capture_sep_candidate(
     if snap.sep_capture != SepCaptureMode::Off
         && !opt.rc_infeasible
         && !opt.leaf_unresolved
+        && !opt.cut_free_fallback
         && opt.int_orig_sol.is_none()
         && !opt.primal.is_empty()
         && !snap.primal_bound.is_some_and(|pb| {
@@ -545,6 +547,88 @@ fn collect_historical_cut_slice_bytes(st: &TreeState<'_, '_>, cur_cuts: &Arc<[Cu
         visit(node.basis.as_ref());
     }
     total
+}
+
+fn cut_free_row_count(lp: &LpProblem) -> usize {
+    lp.orig_row_map
+        .iter()
+        .position(Option::is_none)
+        .unwrap_or(lp.num_rows)
+        .min(lp.num_rows)
+}
+
+pub(super) fn pad_cut_free_solution(
+    sol: &mut LpSolution,
+    orig_m: usize,
+    full_n: usize,
+    full_m: usize,
+) {
+    let extra_rows = full_m.saturating_sub(orig_m);
+    if extra_rows == 0 {
+        return;
+    }
+    if sol.basis.basic_vars.len() == orig_m && sol.basis.var_status.len() == full_n + orig_m {
+        sol.basis.extend_for_new_rows(full_n, extra_rows);
+    }
+    sol.basis.dse_weights = None;
+    if sol.row_duals.len() == orig_m {
+        sol.row_duals.resize(full_m, 0.0);
+    }
+}
+
+/// Solves the exact cut-free relaxation (`0..orig_m` rows only) when a cut-augmented node LP
+/// fails with `NumericalError`, padding `basis` and `row_duals` back to `lp.num_rows`.
+pub(super) fn try_cut_free_fallback(
+    lp: &LpProblem,
+    bounds: (&[f64], &[f64]),
+    base_cfg: &LpConfig,
+    rem_iters: u64,
+    budget: Budget,
+) -> (Option<LpSolution>, u64, LpTelemetry, LpTelemetry) {
+    let orig_m = cut_free_row_count(lp);
+    if orig_m >= lp.num_rows || rem_iters == 0 || budget.is_time_exceeded() {
+        return (None, 0, LpTelemetry::default(), LpTelemetry::default());
+    }
+    let mut cf_lp = lp.clone();
+    let mut keep = vec![true; lp.num_rows];
+    keep[orig_m..lp.num_rows].fill(false);
+    cf_lp.retain_rows(&keep);
+
+    let mut total_iters = 0u64;
+    let mut acc_tel = LpTelemetry::default();
+    let mut safe_tel = LpTelemetry::default();
+    let mut stop_sol = None;
+    for (use_scaling, salt) in [(true, 0x517c_c1b7u64), (false, 0x2545_f491u64)] {
+        let rem = rem_iters.saturating_sub(total_iters);
+        if rem == 0 || budget.is_time_exceeded() {
+            break;
+        }
+        let mut solver = DualSimplexSolver::new(&cf_lp, use_scaling);
+        let cfg = LpConfig {
+            max_iters: rem,
+            time_limit_s: budget.lp_time_limit_s(base_cfg.time_limit_s),
+            seed: base_cfg.seed.wrapping_add(salt),
+            use_scaling,
+            ..base_cfg.clone()
+        };
+        let mut sol = solver.solve_with_bounds(bounds.0, bounds.1, None, &cfg);
+        total_iters = total_iters.saturating_add(sol.iters);
+        safe_tel.merge(&sol.telemetry);
+        acc_tel.merge(&solver.take_telemetry());
+        match sol.status {
+            LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible => {
+                pad_cut_free_solution(&mut sol, orig_m, lp.num_cols, lp.num_rows);
+                return (Some(sol), total_iters, acc_tel, safe_tel);
+            }
+            LpStatus::TimeLimit | LpStatus::IterationLimit => {
+                pad_cut_free_solution(&mut sol, orig_m, lp.num_cols, lp.num_rows);
+                stop_sol = Some(sol);
+                break;
+            }
+            LpStatus::NumericalError | LpStatus::Unbounded => {}
+        }
+    }
+    (stop_sol, total_iters, acc_tel, safe_tel)
 }
 
 #[cfg(test)]
@@ -1071,5 +1155,127 @@ mod tests {
                 || s.telemetry.lp_epochs.tree_lp_cuts_purged > 0,
             "expected live in-tree purge to retire inactive synthetic cuts"
         );
+    }
+
+    #[test]
+    fn cut_free_fallback_pads_basis_duals_and_farkas_safely_for_all_consumers() {
+        let prob = make_epoch_test_mip();
+        let n = prob.num_vars();
+        let base_lp = LpProblem::from_mip(&prob, None, None);
+        let orig_m = base_lp.num_rows;
+        let mut lp_with_cuts = base_lp.clone();
+        let added = lp_with_cuts.add_rows_batch(&[
+            ((0..n).collect(), vec![1.0; n], f64::NEG_INFINITY, 4.0),
+            (vec![0, 1, 2], vec![1.0, 1.0, 1.0], f64::NEG_INFINITY, 2.0),
+        ]);
+        assert_eq!(added, 2);
+        assert_eq!(lp_with_cuts.num_rows, orig_m + 2);
+        assert_eq!(cut_free_row_count(&lp_with_cuts), orig_m);
+
+        let cfg = LpConfig::default();
+        let (cf_sol_opt, cf_iters, cf_tel, _safe_tel) = try_cut_free_fallback(
+            &lp_with_cuts,
+            (&lp_with_cuts.col_lb, &lp_with_cuts.col_ub),
+            &cfg,
+            5_000,
+            Budget::unbounded(),
+        );
+        assert!(cf_tel.solves >= 1);
+        assert!(cf_iters <= 5_000);
+        assert!(
+            cf_sol_opt.is_some(),
+            "expected cut-free fallback to solve relaxation cleanly"
+        );
+        let Some(cf_sol) = cf_sol_opt else {
+            return;
+        };
+        assert_eq!(cf_sol.status, LpStatus::Optimal);
+        assert_eq!(cf_sol.basis.basic_vars.len(), lp_with_cuts.num_rows);
+        assert_eq!(cf_sol.basis.var_status.len(), n + lp_with_cuts.num_rows);
+        assert!(cf_sol.basis.dse_weights.is_none());
+        assert_eq!(cf_sol.row_duals.len(), lp_with_cuts.num_rows);
+        assert_eq!(cf_sol.row_duals[orig_m], 0.0);
+        assert_eq!(cf_sol.row_duals[orig_m + 1], 0.0);
+        assert!(cf_sol.safe_dual_bound.is_some());
+
+        // Downstream cut-activity observer must not panic on padded dimensions.
+        let obs = crate::cuts::observe_lp_cut_activity(
+            &lp_with_cuts,
+            orig_m,
+            2,
+            &cf_sol.basis,
+            &cf_sol.primal,
+            &cf_sol.row_duals,
+            1e-6,
+        );
+        assert_eq!(obs.len(), 2);
+
+        // Downstream local reduced-cost fixing must accept the padded basis + safe dual.
+        let mut lb = lp_with_cuts.col_lb.clone();
+        let mut ub = lp_with_cuts.col_ub.clone();
+        let mut rc_changes = Vec::new();
+        let Some(exact_dual) = cf_sol.safe_dual_bound else {
+            return;
+        };
+        let rc_in = crate::search::submip::RcFixInput {
+            reduced: &prob,
+            reduced_costs: &cf_sol.reduced_costs,
+            basis: &cf_sol.basis,
+            exact_dual,
+            orig_sense: prob.obj_sense,
+            inc_min_obj: 0.0,
+        };
+        assert!(crate::search::submip::apply_local_reduced_cost_fixing(
+            &rc_in,
+            &mut lb,
+            &mut ub,
+            &mut rc_changes,
+        ));
+
+        // Extended cut-free basis must be a valid nonsingular warm-start basis for the full LP.
+        let mut full_solver = DualSimplexSolver::new(&lp_with_cuts, true);
+        let warm_sol = full_solver.solve_with_bounds(
+            &lp_with_cuts.col_lb,
+            &lp_with_cuts.col_ub,
+            Some(&cf_sol.basis),
+            &cfg,
+        );
+        assert_eq!(warm_sol.status, LpStatus::Optimal);
+    }
+
+    #[test]
+    fn cut_free_fallback_infeasible_farkas_ray_stays_in_original_rows() {
+        let prob = make_epoch_test_mip();
+        let n = prob.num_vars();
+        let mut lp_with_cuts = LpProblem::from_mip(&prob, None, None);
+        let orig_m = lp_with_cuts.num_rows;
+        assert_eq!(
+            lp_with_cuts.add_rows_batch(&[(
+                (0..n).collect(),
+                vec![1.0; n],
+                f64::NEG_INFINITY,
+                4.0
+            )]),
+            1
+        );
+        let inf_lb = vec![1.0; n];
+        let inf_ub = vec![1.0; n];
+        let (inf_sol_opt, _, _, _) = try_cut_free_fallback(
+            &lp_with_cuts,
+            (&inf_lb, &inf_ub),
+            &LpConfig::default(),
+            5_000,
+            Budget::unbounded(),
+        );
+        assert!(inf_sol_opt.is_some());
+        let Some(inf_sol) = inf_sol_opt else {
+            return;
+        };
+        assert_eq!(inf_sol.status, LpStatus::Infeasible);
+        assert_eq!(inf_sol.basis.basic_vars.len(), lp_with_cuts.num_rows);
+        assert_eq!(inf_sol.basis.var_status.len(), n + lp_with_cuts.num_rows);
+        if let Some(ray) = inf_sol.farkas_ray.as_deref() {
+            assert!(ray.iter().all(|&(r, _)| r < orig_m));
+        }
     }
 }

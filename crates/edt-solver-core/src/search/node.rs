@@ -20,6 +20,7 @@ use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::{TreeSepAction, maybe_separate_tree_cuts_serial};
+use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
 };
@@ -108,9 +109,20 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     );
     let lp_sol = lp_out.sol;
     let was_optimal = lp_sol.status == LpStatus::Optimal;
+    let cut_free_fallback = lp_out.cut_free_fallback;
     let epoch_before = st.lp_epoch.id;
-    let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, (dbg_in_node, prop_snap));
-    if was_optimal && st.lp_epoch.id == epoch_before && matches!(ctrl, LoopControl::Continue) {
+    let ctrl = dispatch_serial_lp_result(
+        env,
+        st,
+        node,
+        lp_sol,
+        (dbg_in_node, prop_snap, cut_free_fallback),
+    );
+    if was_optimal
+        && !cut_free_fallback
+        && st.lp_epoch.id == epoch_before
+        && matches!(ctrl, LoopControl::Continue)
+    {
         let _ = maybe_purge_tree_lp_cuts(env, st);
     }
     ctrl
@@ -121,9 +133,9 @@ fn dispatch_serial_lp_result(
     st: &mut TreeState<'_, '_>,
     node: SearchNode,
     lp_sol: LpSolution,
-    flags: (bool, PropStateSnap),
+    flags: (bool, PropStateSnap, bool),
 ) -> LoopControl {
-    let (dbg_in_node, prop_snap) = flags;
+    let (dbg_in_node, prop_snap, _) = flags;
     let cutoff_tightened = prop_snap.cutoff_tightened;
     match lp_sol.status {
         LpStatus::Infeasible if cutoff_tightened => {
@@ -158,7 +170,21 @@ fn dispatch_serial_lp_result(
                 }
             }
         }
-        LpStatus::NumericalError | LpStatus::Unbounded => {
+        LpStatus::NumericalError => {
+            st.plunge_steps = 0;
+            let fallback_branch = select_numerr_fallback_branch_var(
+                &st.int_vars,
+                &st.lp_epoch.lp,
+                (&st.node_lb, &st.node_ub),
+                &st.pseudocosts,
+            );
+            if st.handle_numerical_error_node(node, fallback_branch) {
+                LoopControl::Break
+            } else {
+                LoopControl::Continue
+            }
+        }
+        LpStatus::Unbounded => {
             st.plunge_steps = 0;
             if st.record_unresolved_node(node) {
                 LoopControl::Break
@@ -337,6 +363,7 @@ fn record_serial_node_lp_obs(
     node: &SearchNode,
     lp_sol: &LpSolution,
     node_lp_min_obj: f64,
+    cut_free_fallback: bool,
 ) {
     if let Some(bvar) = node.branched_var {
         let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
@@ -345,7 +372,7 @@ fn record_serial_node_lp_obs(
         st.pc_var
             .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
-    if lp_sol.status == LpStatus::Optimal {
+    if lp_sol.status == LpStatus::Optimal && !cut_free_fallback {
         st.observe_shadow_node(node.depth, lp_sol, node_lp_min_obj);
         if env.config.toggles.is_enabled(Component::TreeLpPurge)
             && !st.lp_epoch.active_cuts.is_empty()
@@ -367,9 +394,9 @@ fn process_optimal_serial_node(
     st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     mut lp_sol: LpSolution,
-    flags: (bool, PropStateSnap),
+    flags: (bool, PropStateSnap, bool),
 ) -> LoopControl {
-    let (dbg_in_node, prop_snap) = flags;
+    let (dbg_in_node, prop_snap, cut_free_fallback) = flags;
     let cutoff_tightened = prop_snap.cutoff_tightened;
     let clamp_dual = |st: &TreeState<'_, '_>, db: f64| -> f64 {
         if cutoff_tightened || st.obj_prop.root_cutoff_tightened {
@@ -395,7 +422,7 @@ fn process_optimal_serial_node(
         dbg.check_min_dual(env.orig_problem, node_safe_min_dual, "node_safe_min_dual");
     }
 
-    record_serial_node_lp_obs(env, st, node, &lp_sol, node_lp_min_obj);
+    record_serial_node_lp_obs(env, st, node, &lp_sol, node_lp_min_obj, cut_free_fallback);
     if lp_sol.status == LpStatus::DualCutoff || st.inc.bound_fathoms(node_safe_min_dual) {
         st.record_pruned_node_weight(node.depth);
         st.metrics.telemetry.search.nodes_pruned_bound += 1;
@@ -416,14 +443,16 @@ fn process_optimal_serial_node(
         return ctrl;
     }
 
-    if let Some(ctrl) = apply_serial_tree_cuts(
-        env,
-        st,
-        node,
-        &mut lp_sol,
-        (&mut node_lp_min_obj, &mut node_safe_min_dual),
-        dbg_in_node,
-    ) {
+    if !cut_free_fallback
+        && let Some(ctrl) = apply_serial_tree_cuts(
+            env,
+            st,
+            node,
+            &mut lp_sol,
+            (&mut node_lp_min_obj, &mut node_safe_min_dual),
+            dbg_in_node,
+        )
+    {
         return ctrl;
     }
     node_safe_min_dual = clamp_dual(st, node_safe_min_dual);

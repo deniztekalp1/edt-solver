@@ -345,6 +345,7 @@ fn resolve_after_tree_cuts(
         warm.as_ref().or(st.root_basis.as_deref()),
         &lp_cfg,
         env.budget,
+        false,
     );
     let kind = if warm.is_some() {
         BasisResolveKind::Remapped

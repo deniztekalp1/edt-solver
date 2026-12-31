@@ -17,6 +17,7 @@ use crate::search::parallel_pool::{
 use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, SearchNode, apply_node_bounds, is_integer_feasible, node_safe_dual, to_min_obj,
 };
@@ -61,6 +62,7 @@ pub(super) struct OptimalNodeResult {
     pub(super) extra_incumbent: Option<Vec<f64>>,
     pub(super) cut_obs: Option<Vec<CutRowObs>>,
     pub(super) leaf_unresolved: bool,
+    pub(super) cut_free_fallback: bool,
 }
 
 pub(super) enum WorkerNodeResult {
@@ -79,6 +81,7 @@ pub(super) enum WorkerNodeResult {
     },
     UnresolvedNumerical {
         iters: u64,
+        fallback_branch: Option<(usize, f64)>,
     },
     Optimal(Box<OptimalNodeResult>),
 }
@@ -197,8 +200,9 @@ fn finish_worker_lp(
     node: &SearchNode,
     worker: &mut ParallelWorker,
     env: &WorkerEvalEnv<'_>,
-    cutoff_tightened: bool,
+    flags: (bool, bool),
 ) -> WorkerNodeResult {
+    let (cutoff_tightened, cut_free_fallback) = flags;
     let mut node_lp_min_obj = to_min_obj(env.st.orig_sense, lp_sol.obj_value);
     let mut node_safe_min_dual = clamp_worker_dual(
         env,
@@ -211,13 +215,17 @@ fn finish_worker_lp(
         ),
     );
     let mut is_cutoff = lp_sol.status == LpStatus::DualCutoff;
-    let cut_obs = crate::search::parallel_pool::collect_worker_cut_obs(
-        &env.snap.lp_epoch,
-        &lp_sol,
-        is_cutoff,
-        env.snap.track_cut_activity,
-        env.snap.degenerate_slack_tol,
-    );
+    let cut_obs = if cut_free_fallback {
+        None
+    } else {
+        crate::search::parallel_pool::collect_worker_cut_obs(
+            &env.snap.lp_epoch,
+            &lp_sol,
+            is_cutoff,
+            env.snap.track_cut_activity,
+            env.snap.degenerate_slack_tol,
+        )
+    };
     let mut int_orig_sol = None;
     let mut extra_incumbent = None;
     let mut leaf_unresolved = false;
@@ -281,6 +289,7 @@ fn finish_worker_lp(
         extra_incumbent,
         cut_obs,
         leaf_unresolved,
+        cut_free_fallback,
     }))
 }
 
@@ -378,6 +387,61 @@ fn propagate_worker_node_domains(
     WorkerPropRes::Feasible { cutoff_tightened }
 }
 
+fn classify_worker_lp_result(
+    lp_sol: LpSolution,
+    iters: u64,
+    node: &SearchNode,
+    worker: &mut ParallelWorker,
+    env: &WorkerEvalEnv<'_>,
+    flags: (bool, bool),
+) -> WorkerNodeResult {
+    let (cutoff_tightened, cut_free_fallback) = flags;
+    match lp_sol.status {
+        LpStatus::Infeasible if cutoff_tightened => WorkerNodeResult::CutoffPruned { iters },
+        LpStatus::Infeasible => WorkerNodeResult::LpInfeasible {
+            iters,
+            farkas_ray: lp_sol.farkas_ray,
+            node_lb: worker.node_lb.clone(),
+            node_ub: worker.node_ub.clone(),
+        },
+        LpStatus::TimeLimit => WorkerNodeResult::Incomplete { iters },
+        LpStatus::IterationLimit => {
+            if env.snap.budget.lp_iter_limit().is_some()
+                || env.snap.budget.is_stopped()
+                || env.lp_cfg.max_iters < u64::MAX
+            {
+                WorkerNodeResult::Incomplete { iters }
+            } else {
+                WorkerNodeResult::UnresolvedNumerical {
+                    iters,
+                    fallback_branch: None,
+                }
+            }
+        }
+        LpStatus::NumericalError => WorkerNodeResult::UnresolvedNumerical {
+            iters,
+            fallback_branch: select_numerr_fallback_branch_var(
+                &env.st.int_vars,
+                &env.snap.lp_epoch.lp,
+                (&worker.node_lb, &worker.node_ub),
+                &env.snap.pseudocosts,
+            ),
+        },
+        LpStatus::Unbounded => WorkerNodeResult::UnresolvedNumerical {
+            iters,
+            fallback_branch: None,
+        },
+        LpStatus::DualCutoff | LpStatus::Optimal => finish_worker_lp(
+            iters,
+            lp_sol,
+            node,
+            worker,
+            env,
+            (cutoff_tightened, cut_free_fallback),
+        ),
+    }
+}
+
 fn eval_node_on_worker(
     node: SearchNode,
     worker: &mut ParallelWorker,
@@ -431,6 +495,7 @@ fn eval_node_on_worker(
         warm_basis,
         env.lp_cfg,
         env.snap.budget,
+        true,
     );
     record_basis_migration_tel(
         epoch_tel,
@@ -452,32 +517,14 @@ fn eval_node_on_worker(
         ))
     });
 
-    let result = match lp_sol.status {
-        LpStatus::Infeasible if cutoff_tightened => WorkerNodeResult::CutoffPruned { iters },
-        LpStatus::Infeasible => WorkerNodeResult::LpInfeasible {
-            iters,
-            farkas_ray: lp_sol.farkas_ray,
-            node_lb: worker.node_lb.clone(),
-            node_ub: worker.node_ub.clone(),
-        },
-        LpStatus::TimeLimit => WorkerNodeResult::Incomplete { iters },
-        LpStatus::IterationLimit => {
-            if env.snap.budget.lp_iter_limit().is_some()
-                || env.snap.budget.is_stopped()
-                || env.lp_cfg.max_iters < u64::MAX
-            {
-                WorkerNodeResult::Incomplete { iters }
-            } else {
-                WorkerNodeResult::UnresolvedNumerical { iters }
-            }
-        }
-        LpStatus::NumericalError | LpStatus::Unbounded => {
-            WorkerNodeResult::UnresolvedNumerical { iters }
-        }
-        LpStatus::DualCutoff | LpStatus::Optimal => {
-            finish_worker_lp(iters, lp_sol, &node, worker, env, cutoff_tightened)
-        }
-    };
+    let result = classify_worker_lp_result(
+        lp_sol,
+        iters,
+        &node,
+        worker,
+        env,
+        (cutoff_tightened, lp_out.cut_free_fallback),
+    );
 
     BatchNodeOutcome {
         node,

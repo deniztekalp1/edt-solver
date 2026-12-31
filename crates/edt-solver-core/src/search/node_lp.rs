@@ -9,7 +9,9 @@ use crate::search::parallel_pool::{
 };
 use crate::search::restart::{pop_adaptive_serial_node, push_domain_fixed_child};
 use crate::search::telemetry::SearchMetrics;
-use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::tree_cuts::{
+    record_basis_migration_tel, resolve_node_basis_for_epoch, try_cut_free_fallback,
+};
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, make_branch_children, select_plunge_branch_var,
 };
@@ -22,6 +24,7 @@ pub(super) struct NodeLpOut {
     pub(super) sol: LpSolution,
     pub(super) iters: u64,
     pub(super) recovered: bool,
+    pub(super) cut_free_fallback: bool,
     pub(super) extra_tel: Option<LpTelemetry>,
     pub(super) safe_dual_tel: LpTelemetry,
 }
@@ -69,16 +72,19 @@ pub(super) fn solve_node_lp_with_retry(
     basis: Option<&Basis>,
     lp_cfg: &LpConfig,
     budget: Budget,
+    allow_cut_free: bool,
 ) -> NodeLpOut {
     let mut lp_sol = lp_solver.solve_with_bounds(bounds.0, bounds.1, basis, lp_cfg);
     let mut iters = lp_sol.iters;
     let mut safe_dual_tel = lp_sol.telemetry;
-    let mut extra_tel = None;
+    let mut extra_tel: Option<LpTelemetry> = None;
+    let mut cut_free_fallback = false;
     if lp_sol.status != LpStatus::NumericalError {
         return NodeLpOut {
             sol: lp_sol,
             iters,
             recovered: false,
+            cut_free_fallback,
             extra_tel,
             safe_dual_tel,
         };
@@ -107,6 +113,26 @@ pub(super) fn solve_node_lp_with_retry(
             lp_sol = sol;
         }
     }
+    if allow_cut_free && lp_sol.status == LpStatus::NumericalError && !budget.is_time_exceeded() {
+        let rem = lp_cfg.max_iters.saturating_sub(iters);
+        let (cf_sol, cf_iters, cf_tel, cf_safe_tel) =
+            try_cut_free_fallback(lp, bounds, lp_cfg, rem, budget);
+        iters += cf_iters;
+        safe_dual_tel.merge(&cf_safe_tel);
+        if cf_tel.solves > 0 {
+            match extra_tel {
+                Some(ref mut prev) => prev.merge(&cf_tel),
+                None => extra_tel = Some(cf_tel),
+            }
+        }
+        if let Some(sol) = cf_sol {
+            cut_free_fallback = matches!(
+                sol.status,
+                LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible
+            );
+            lp_sol = sol;
+        }
+    }
     let recovered = matches!(
         lp_sol.status,
         LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible
@@ -115,6 +141,7 @@ pub(super) fn solve_node_lp_with_retry(
         sol: lp_sol,
         iters,
         recovered,
+        cut_free_fallback,
         extra_tel,
         safe_dual_tel,
     }
@@ -187,6 +214,7 @@ pub(super) fn solve_serial_node_lp(
         warm_basis,
         lp_cfg,
         env.budget,
+        true,
     );
     record_basis_migration_tel(
         &mut st.metrics.telemetry.lp_epochs,
@@ -302,9 +330,17 @@ pub(super) fn convert_node_outcome(
             },
             None,
         ),
-        WorkerNodeResult::UnresolvedNumerical { iters } => {
-            (iters, SlotStepKind::UnresolvedNumerical(outcome.node), None)
-        }
+        WorkerNodeResult::UnresolvedNumerical {
+            iters,
+            fallback_branch,
+        } => (
+            iters,
+            SlotStepKind::UnresolvedNumerical {
+                node: outcome.node,
+                fallback_branch,
+            },
+            None,
+        ),
         WorkerNodeResult::Optimal(mut opt) => {
             let meta = StepNodeMeta::from_node(&outcome.node);
             let cut_obs = opt.cut_obs.take();
