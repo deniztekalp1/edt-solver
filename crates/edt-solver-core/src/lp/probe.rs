@@ -254,7 +254,7 @@ impl DualSimplexSolver {
             let setup_dt = t_setup.elapsed_s();
             let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
                 + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.warm_start_time_s += (setup_dt - inner_dt).max(0.0);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
             self.factor_valid = false;
             return self.build_probe_outcome(LpStatus::TimeLimit);
         }
@@ -265,7 +265,7 @@ impl DualSimplexSolver {
             let setup_dt = t_setup.elapsed_s();
             let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
                 + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.warm_start_time_s += (setup_dt - inner_dt).max(0.0);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
 
             match self.run_dual_phase_i(true) {
                 PhaseResult::Optimal => {}
@@ -289,7 +289,7 @@ impl DualSimplexSolver {
             }
             let t_primal = Timer::start();
             self.recompute_primal();
-            self.solve_telemetry.warm_start_time_s += t_primal.elapsed_s();
+            self.solve_telemetry.setup_teardown_time_s += t_primal.elapsed_s();
         } else {
             if let Some(snap) = snapshot
                 && snap.x_basic.len() == m
@@ -302,7 +302,7 @@ impl DualSimplexSolver {
             let setup_dt = t_setup.elapsed_s();
             let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
                 + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.warm_start_time_s += (setup_dt - inner_dt).max(0.0);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
         }
         let cutoff = self.config.dual_obj_cutoff;
         let phase2_res = self.run_dual_phase_ii(true, cutoff, None, true);
@@ -499,7 +499,7 @@ impl DualSimplexSolver {
         };
         let orig_sense = self.model.orig_sense();
         let sd_delta = self.solve_telemetry.safe_dual_time_s - sd_before;
-        self.solve_telemetry.warm_start_time_s += (t_build.elapsed_s() - sd_delta).max(0.0);
+        self.solve_telemetry.setup_teardown_time_s += (t_build.elapsed_s() - sd_delta).max(0.0);
         LpProbeOutcome {
             status,
             obj_value: to_orig_obj_sense(orig_sense, min_primal_obj),

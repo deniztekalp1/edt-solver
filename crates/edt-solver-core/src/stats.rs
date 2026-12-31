@@ -52,11 +52,11 @@ pub struct CutFamilyStats {
 ///
 /// `solves`, `warm_starts`, `refactorizations`, `refactor_*`, `singular_rebuilds`,
 /// `degenerate_pivots`, `bound_flips`, `factor_time_s`, `recompute_time_s`,
-/// `warm_start_time_s`, `safe_dual_time_s`, and `solve_time_s` are exact;
+/// `setup_teardown_time_s`, `safe_dual_time_s`, and `solve_time_s` are exact;
 /// `ftran_time_s` (all FTRANs, including bound-flip FTRANs), `flip_ftran_time_s` (the
-/// bound-flip FTRAN subset), `btran_time_s`, `pricing_time_s` (`compute_pivot_row`),
-/// `ratio_test_time_s` (`dual_ratio_test`), `leaving_row_time_s`, and `dse_update_time_s`
-/// are 1-in-64 pivot sampled estimates tracked across solves.
+/// bound-flip FTRAN subset), `btran_time_s`, `pricing_time_s`, `ratio_test_time_s`,
+/// `leaving_row_time_s`, and `pivot_update_time_s` are 1-in-64 pivot sampled estimates
+/// tracked across solves.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct LpTelemetry {
     #[serde(default)]
@@ -92,9 +92,9 @@ pub struct LpTelemetry {
     #[serde(default)]
     pub leaving_row_time_s: f64,
     #[serde(default)]
-    pub dse_update_time_s: f64,
+    pub pivot_update_time_s: f64,
     #[serde(default)]
-    pub warm_start_time_s: f64,
+    pub setup_teardown_time_s: f64,
     #[serde(default)]
     pub recompute_time_s: f64,
     #[serde(default)]
@@ -150,8 +150,8 @@ impl LpTelemetry {
             pricing_time_s: 0.0,
             ratio_test_time_s: 0.0,
             leaving_row_time_s: 0.0,
-            dse_update_time_s: 0.0,
-            warm_start_time_s: 0.0,
+            pivot_update_time_s: 0.0,
+            setup_teardown_time_s: 0.0,
             recompute_time_s: 0.0,
             factor_time_s: 0.0,
             factor_basis_change_s: 0.0,
@@ -213,8 +213,8 @@ impl LpTelemetry {
         self.pricing_time_s += other.pricing_time_s;
         self.ratio_test_time_s += other.ratio_test_time_s;
         self.leaving_row_time_s += other.leaving_row_time_s;
-        self.dse_update_time_s += other.dse_update_time_s;
-        self.warm_start_time_s += other.warm_start_time_s;
+        self.pivot_update_time_s += other.pivot_update_time_s;
+        self.setup_teardown_time_s += other.setup_teardown_time_s;
         self.recompute_time_s += other.recompute_time_s;
         self.factor_time_s += other.factor_time_s;
         self.factor_basis_change_s += other.factor_basis_change_s;
@@ -934,7 +934,7 @@ mod tests {
         assert!(s.peak_open_nodes >= 1 && s.max_depth >= 1 && s.nodes_integral >= 1);
         assert!(s.nodes_pruned_bound + s.nodes_pruned_infeasible >= 1);
         assert_eq!(s.nodes_pruned_bound, s.nodes_pruned_bound_sites_sum());
-        assert!(lp.solves >= 2 && lp.warm_starts >= 1 && lp.warm_start_time_s > 0.0);
+        assert!(lp.solves >= 2 && lp.warm_starts >= 1 && lp.setup_teardown_time_s > 0.0);
     }
 
     #[test]
@@ -958,8 +958,8 @@ mod tests {
             assert!((parsed.flip_ftran_time_s - 0.0).abs() < 1e-15);
             assert!((parsed.ratio_test_time_s - 0.0).abs() < 1e-15);
             assert!((parsed.leaving_row_time_s - 0.0).abs() < 1e-15);
-            assert!((parsed.dse_update_time_s - 0.0).abs() < 1e-15);
-            assert!((parsed.warm_start_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.pivot_update_time_s - 0.0).abs() < 1e-15);
+            assert!((parsed.setup_teardown_time_s - 0.0).abs() < 1e-15);
             assert!((parsed.recompute_time_s - 0.0).abs() < 1e-15);
         }
 
@@ -970,8 +970,8 @@ mod tests {
         acc.pricing_time_s = 0.020;
         acc.ratio_test_time_s = 0.012;
         acc.leaving_row_time_s = 0.003;
-        acc.dse_update_time_s = 0.008;
-        acc.warm_start_time_s = 0.005;
+        acc.pivot_update_time_s = 0.008;
+        acc.setup_teardown_time_s = 0.005;
         acc.recompute_time_s = 0.004;
 
         let mut other = LpTelemetry::for_solve();
@@ -981,8 +981,8 @@ mod tests {
         other.pricing_time_s = 0.030;
         other.ratio_test_time_s = 0.018;
         other.leaving_row_time_s = 0.007;
-        other.dse_update_time_s = 0.012;
-        other.warm_start_time_s = 0.009;
+        other.pivot_update_time_s = 0.012;
+        other.setup_teardown_time_s = 0.009;
         other.recompute_time_s = 0.006;
 
         acc.merge(&other);
@@ -993,8 +993,8 @@ mod tests {
         assert!((acc.pricing_time_s - 0.050).abs() < 1e-12);
         assert!((acc.ratio_test_time_s - 0.030).abs() < 1e-12);
         assert!((acc.leaving_row_time_s - 0.010).abs() < 1e-12);
-        assert!((acc.dse_update_time_s - 0.020).abs() < 1e-12);
-        assert!((acc.warm_start_time_s - 0.014).abs() < 1e-12);
+        assert!((acc.pivot_update_time_s - 0.020).abs() < 1e-12);
+        assert!((acc.setup_teardown_time_s - 0.014).abs() < 1e-12);
         assert!((acc.recompute_time_s - 0.010).abs() < 1e-12);
     }
 

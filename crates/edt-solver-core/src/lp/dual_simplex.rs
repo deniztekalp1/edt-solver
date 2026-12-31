@@ -576,7 +576,7 @@ impl DualSimplexSolver {
                 let setup_dt = t_setup.elapsed_s();
                 let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
                     + (self.solve_telemetry.recompute_time_s - rec_before);
-                self.solve_telemetry.warm_start_time_s += (setup_dt - inner_dt).max(0.0);
+                self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
                 self.factor_valid = false;
                 return self.build_solution(LpStatus::TimeLimit, obj_override);
             }
@@ -588,7 +588,7 @@ impl DualSimplexSolver {
             let setup_dt = t_setup.elapsed_s();
             let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
                 + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.warm_start_time_s += (setup_dt - inner_dt).max(0.0);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
 
             let phase1_status = self.run_dual_phase_i(keep_nonbasic_positions);
             match phase1_status {
@@ -612,13 +612,13 @@ impl DualSimplexSolver {
             }
             let t_primal = Timer::start();
             self.recompute_primal();
-            self.solve_telemetry.warm_start_time_s += t_primal.elapsed_s();
+            self.solve_telemetry.setup_teardown_time_s += t_primal.elapsed_s();
         } else {
             self.recompute_primal();
             let setup_dt = t_setup.elapsed_s();
             let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
                 + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.warm_start_time_s += (setup_dt - inner_dt).max(0.0);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
         }
         let cutoff = self.config.dual_obj_cutoff;
         let phase2_res = self.run_dual_phase_ii(true, cutoff, obj_override, false);
@@ -670,7 +670,7 @@ impl DualSimplexSolver {
         self.sync_basic_bounds();
         self.align_nonbasic_statuses();
         self.recompute_primal();
-        self.solve_telemetry.warm_start_time_s += t_p1_setup.elapsed_s();
+        self.solve_telemetry.setup_teardown_time_s += t_p1_setup.elapsed_s();
 
         self.in_phase_i = true;
         let res = self.run_dual_phase_ii(true, None, None, false);
@@ -689,7 +689,7 @@ impl DualSimplexSolver {
 
         match res {
             PhaseResult::IterationLimit | PhaseResult::TimeLimit | PhaseResult::NumericalError => {
-                self.solve_telemetry.warm_start_time_s += t_p1_end.elapsed_s();
+                self.solve_telemetry.setup_teardown_time_s += t_p1_end.elapsed_s();
                 return res;
             }
             _ => {}
@@ -708,7 +708,7 @@ impl DualSimplexSolver {
         let end_dt = t_p1_end.elapsed_s();
         let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
             + (self.solve_telemetry.recompute_time_s - rec_before);
-        self.solve_telemetry.warm_start_time_s += (end_dt - inner_dt).max(0.0);
+        self.solve_telemetry.setup_teardown_time_s += (end_dt - inner_dt).max(0.0);
         if max_d_inf <= self.dual_tol() * 100.0 {
             PhaseResult::Optimal
         } else if p1_primal_feas && p1_linear_obj < -self.dual_tol() {
@@ -773,7 +773,7 @@ impl DualSimplexSolver {
         let mut cleanup_attempts = 0u32;
         let mut last_cutoff_refactor_iter: Option<u64> = None;
         self.rebuild_infeas_rows();
-        self.solve_telemetry.warm_start_time_s += t_init.elapsed_s();
+        self.solve_telemetry.setup_teardown_time_s += t_init.elapsed_s();
 
         loop {
             if self.iters >= self.config.max_iters {
@@ -1032,7 +1032,6 @@ impl DualSimplexSolver {
                 self.solve_telemetry.ftran_time_s += t.lap_s() * 64.0;
             }
 
-            // Check pivot consistency between FTRAN and BTRAN.
             let mut pivot_ftran = 0.0_f64;
             for (&idx, &val) in self.alpha_q.indices.iter().zip(self.alpha_q.values.iter()) {
                 if idx == p {
@@ -1079,7 +1078,7 @@ impl DualSimplexSolver {
                     self.rho_pairs.push((r, v));
                 }
                 if let Some(ref mut t) = t_pivot {
-                    self.solve_telemetry.dse_update_time_s += t.lap_s() * 64.0;
+                    self.solve_telemetry.pivot_update_time_s += t.lap_s() * 64.0;
                 }
                 self.factor.ftran_sparse(&self.rho_pairs, &mut self.tau);
                 if let Some(ref mut t) = t_pivot {
@@ -1090,10 +1089,9 @@ impl DualSimplexSolver {
                 0
             };
 
-            // 7. Apply BFRT bound flips (update var_status and shift x_basic).
             if has_flips {
                 if let Some(ref mut t) = t_pivot {
-                    self.solve_telemetry.dse_update_time_s += t.lap_s() * 64.0;
+                    self.solve_telemetry.pivot_update_time_s += t.lap_s() * 64.0;
                 }
                 guard.on_flips(&self.flips_buf);
                 self.apply_bound_flips();
@@ -1242,7 +1240,7 @@ impl DualSimplexSolver {
 
             let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
             if let Some(ref mut t) = t_pivot {
-                self.solve_telemetry.dse_update_time_s += t.lap_s() * 64.0;
+                self.solve_telemetry.pivot_update_time_s += t.lap_s() * 64.0;
             }
             if !ft_ok || self.factor.needs_refactor(refactor_freq) {
                 self.refactorize_and_recompute(
@@ -1650,7 +1648,6 @@ impl DualSimplexSolver {
                 self.solve_telemetry.ftran_time_s += t.lap_s() * 64.0;
             }
 
-            // 3. Harris two-pass primal ratio test (including simple bound-to-bound flip of q).
             let max_theta = if self.lb[q].is_finite() && self.ub[q].is_finite() {
                 (self.ub[q] - self.lb[q]).max(0.0)
             } else {
@@ -1729,7 +1726,7 @@ impl DualSimplexSolver {
                     },
                 );
                 if let Some(ref mut t) = t_ppiv {
-                    self.solve_telemetry.dse_update_time_s += t.lap_s() * 64.0;
+                    self.solve_telemetry.pivot_update_time_s += t.lap_s() * 64.0;
                 }
                 self.iters += 1;
                 primal_iters += 1;
@@ -1810,7 +1807,7 @@ impl DualSimplexSolver {
 
             let ft_ok = self.factor.update_forrest_tomlin(p, pivot_ftran);
             if let Some(ref mut t) = t_ppiv {
-                self.solve_telemetry.dse_update_time_s += t.lap_s() * 64.0;
+                self.solve_telemetry.pivot_update_time_s += t.lap_s() * 64.0;
             }
             if !ft_ok || self.factor.needs_refactor(refactor_freq) {
                 self.refactorize_and_recompute(
@@ -2095,7 +2092,7 @@ impl DualSimplexSolver {
             .then(|| self.last_farkas_ray.clone())
             .flatten();
         let sd_delta = self.solve_telemetry.safe_dual_time_s - sd_before;
-        self.solve_telemetry.warm_start_time_s += (t_build.elapsed_s() - sd_delta).max(0.0);
+        self.solve_telemetry.setup_teardown_time_s += (t_build.elapsed_s() - sd_delta).max(0.0);
         LpSolution {
             status,
             obj_value: to_orig_obj_sense(orig_sense, min_primal_obj),
@@ -2734,8 +2731,8 @@ mod tests {
             ("pricing", tel.pricing_time_s),
             ("ratio_test", tel.ratio_test_time_s),
             ("leaving_row", tel.leaving_row_time_s),
-            ("dse_update", tel.dse_update_time_s),
-            ("warm_start", tel.warm_start_time_s),
+            ("pivot_update", tel.pivot_update_time_s),
+            ("setup_teardown", tel.setup_teardown_time_s),
             ("ftran", tel.ftran_time_s),
         ] {
             assert!(

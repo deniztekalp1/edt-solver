@@ -86,7 +86,6 @@ pub enum RootCutStopReason {
     LpRollback,
 }
 
-/// Site where a B&B node was pruned by objective bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundPruneSite {
     Queue,
