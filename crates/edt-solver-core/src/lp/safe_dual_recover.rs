@@ -248,6 +248,87 @@ fn build_btran_shift_rhs(
     (any_rhs, all_pure_scale)
 }
 
+fn col_compensated_rc(input: &SafeDualInput<'_>, duals: &[f64], col: usize) -> f64 {
+    let (start, end) = (input.col_starts[col], input.col_starts[col + 1]);
+    let mut sum = input.obj[col];
+    let mut comp = 0.0_f64;
+    for pos in start..end {
+        let neg_a = -input.col_vals[pos];
+        let y_row = duals[input.col_rows[pos]];
+        if y_row == 0.0 {
+            continue;
+        }
+        let prod = neg_a * y_row;
+        let prod_err = neg_a.mul_add(y_row, -prod);
+        let next = sum + prod;
+        let delta = next - sum;
+        let sum_err = (sum - (next - delta)) + (prod - delta);
+        sum = next;
+        comp += prod_err + sum_err;
+    }
+    sum + comp
+}
+
+fn try_free_var_refinement_into(
+    input: &SafeDualInput<'_>,
+    basis: &RecoverBasis<'_>,
+    unbounded_cols: &[usize],
+    bufs: (&mut Vec<f64>, &mut Vec<f64>),
+    need_rc: bool,
+    scratch: &mut SafeDualScratch,
+    btran_dense: &mut impl FnMut(&mut [f64]),
+) -> Option<f64> {
+    let (dy, shifted_duals) = bufs;
+    let m = basis.base_duals.len();
+    let n = input.obj.len();
+    let has_basic_free = basis
+        .basic_vars
+        .iter()
+        .any(|&v| v < n && !input.col_lb[v].is_finite() && !input.col_ub[v].is_finite());
+    if !has_basic_free {
+        return None;
+    }
+    dy.resize(m, 0.0);
+    let mut any_rhs = false;
+    for (p, &v) in basis.basic_vars.iter().enumerate() {
+        let r_p = if v < n {
+            col_compensated_rc(input, basis.base_duals, v) * basis.col_scale[v]
+        } else {
+            let row = v - n;
+            basis.base_duals[row] / basis.row_scale[row]
+        };
+        if r_p != 0.0 && r_p.is_finite() {
+            dy[p] = r_p;
+            any_rhs = true;
+        } else {
+            dy[p] = 0.0;
+        }
+    }
+    if !any_rhs {
+        return None;
+    }
+    btran_dense(dy);
+    shifted_duals.resize(m, 0.0);
+    for i in 0..m {
+        shifted_duals[i] = clamp_row_dual(
+            basis.base_duals[i] + dy[i] * basis.row_scale[i],
+            input.row_lhs[i],
+            input.row_rhs[i],
+        );
+    }
+    if !precheck_unbounded_candidate(input, shifted_duals, unbounded_cols) {
+        return None;
+    }
+    let (bound, _) =
+        eval_unscaled_rc_and_safe_dual_into(input, shifted_duals, true, need_rc, scratch);
+    if let Some(b) = bound {
+        scratch.row_duals.resize(m, 0.0);
+        scratch.row_duals.copy_from_slice(shifted_duals);
+        return Some(b);
+    }
+    None
+}
+
 /// Zero-allocation dual-certificate recovery writing recovered duals/RCs into `scratch`
 /// on success and returning the certified safe dual lower bound.
 pub(crate) fn try_recover_safe_dual_into(
@@ -276,6 +357,19 @@ pub(crate) fn try_recover_safe_dual_into(
     }
 
     let result = (|| {
+        if !unbounded_cols.is_empty()
+            && let Some(b) = try_free_var_refinement_into(
+                input,
+                basis,
+                &unbounded_cols,
+                (&mut dy, &mut shifted_duals),
+                need_rc,
+                scratch,
+                &mut btran_dense,
+            )
+        {
+            return Some(b);
+        }
         if !unbounded_cols.is_empty()
             && basis
                 .basic_vars

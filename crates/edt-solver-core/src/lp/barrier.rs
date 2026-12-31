@@ -595,9 +595,7 @@ fn run_barrier_loop(
 }
 
 fn is_stopped(budget: Budget, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
-    budget.is_time_exceeded()
-        || crate::work::stop_reached()
-        || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    budget.is_stopped() || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn fail_output(status: BarrierStatus, iters: u32) -> BarrierOutput {
