@@ -172,9 +172,11 @@ fn run_presolve_fast_loop(
     st: &mut PresolveState<'_>,
     round: usize,
     budget: Budget,
+    toggles: &SolverToggles,
     track: &mut RoundTrack,
     force_flush: bool,
 ) -> Option<bool> {
+    let primal_only = toggles.is_primal_only_presolve();
     let max_sweeps = if round == 0 {
         1
     } else {
@@ -224,8 +226,8 @@ fn run_presolve_fast_loop(
         }
 
         let cur_p2 = progress_sig(st);
-        let run_dual =
-            track
+        let run_dual = !primal_only
+            && track
                 .gate_dual_lock
                 .should_run(cur_p2, track.nnz.cur_nnz, track.scale, force_flush);
         let dual_changed = if run_dual {
@@ -275,7 +277,9 @@ fn run_presolve_round(
     track: &mut RoundTrack,
     force_flush: bool,
 ) -> PassResult {
-    let Some(fast_converged) = run_presolve_fast_loop(st, round, budget, track, force_flush) else {
+    let Some(fast_converged) =
+        run_presolve_fast_loop(st, round, budget, toggles, track, force_flush)
+    else {
         return PassResult::Infeasible;
     };
     if budget.is_time_exceeded() {
@@ -453,7 +457,8 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    if !budget.is_time_exceeded()
+    let allow_dual = !toggles.is_primal_only_presolve() && !budget.is_time_exceeded();
+    if allow_dual
         && gated_bool(
             st,
             "vub_dual_agg",
@@ -490,7 +495,8 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    if !budget.is_time_exceeded()
+    if allow_dual
+        && !budget.is_time_exceeded()
         && gated_bool(
             st,
             "single_lock_eq",
@@ -519,6 +525,16 @@ fn run_presolve_deep_passes(
     if r != PassResult::Unchanged {
         return r;
     }
+    run_late_deep_passes(st, budget, toggles, track, sf)
+}
+
+fn run_late_deep_passes(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    toggles: &SolverToggles,
+    track: &mut RoundTrack,
+    sf: (usize, bool),
+) -> PassResult {
     if toggles.is_enabled(Component::RowEnum) && !budget.is_time_exceeded() {
         let r = gated_pass(
             st,
@@ -532,15 +548,6 @@ fn run_presolve_deep_passes(
             return r;
         }
     }
-    run_late_deep_passes(st, budget, toggles, track)
-}
-
-fn run_late_deep_passes(
-    st: &mut PresolveState<'_>,
-    budget: Budget,
-    toggles: &SolverToggles,
-    track: &mut RoundTrack,
-) -> PassResult {
     if toggles.is_enabled(Component::Gf2) && !track.gf2_done && !budget.is_time_exceeded() {
         track.gf2_done = true;
         let r = timed_pass(st, "gf2", &mut track.nnz, run_gf2_parity_presolve);

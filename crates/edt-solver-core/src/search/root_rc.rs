@@ -603,7 +603,7 @@ pub(super) fn try_root_restart(
     }
 }
 
-fn apply_root_restart_model(
+pub(super) fn apply_root_restart_model(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     re_pre: crate::presolve::PresolveOutput,

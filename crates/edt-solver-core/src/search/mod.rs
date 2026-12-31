@@ -68,8 +68,11 @@ mod separator_detect_fixed;
 mod submip;
 mod submip_fix_adapt;
 mod symmetry;
+mod symmetry_cascade;
 mod symmetry_detect;
 mod symmetry_model;
+mod symmetry_orbitope;
+mod symmetry_remap;
 mod symmetry_verify;
 mod telemetry;
 mod tree_cuts;
@@ -225,7 +228,8 @@ impl<'a, 'b> TreeState<'a, 'b> {
     }
 
     fn init_root_conflicts(n: usize, init: &[(usize, bool, usize, bool)]) -> ConflictPool {
-        let mut conflicts = ConflictPool::new(n);
+        let cap = MAX_CONFLICT_CLAUSES.saturating_add(init.len().min(MAX_CONFLICT_CLAUSES));
+        let mut conflicts = ConflictPool::with_max_clauses(n, cap);
         for &(c0, v0, c1, v1) in init {
             if c0 < n && c1 < n && c0 != c1 {
                 conflicts.add_clause(vec![(c0 as u32, v0), (c1 as u32, v1)]);

@@ -4,9 +4,8 @@
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
-use crate::search::symmetry_model::{
-    BlockFamily, SymmetryModel, VerifiedInvolution, canon_f64_bits,
-};
+use crate::search::symmetry_model::{BlockFamily, SymmetryModel, VerifiedInvolution};
+use crate::search::symmetry_orbitope::order_block_binary_rows;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Detects all exact interchangeable free `[0, 1]` binary column orbits.
@@ -379,137 +378,6 @@ fn build_single_block_family(
         #[cfg(feature = "paranoia")]
         star_involutions: invs.to_vec(),
     })
-}
-
-fn order_block_binary_rows(
-    model: &SymmetryModel,
-    full_blocks: &[Vec<u32>],
-    bin_positions: &[usize],
-) -> (Vec<usize>, usize) {
-    let m = full_blocks.len();
-    let mut packing: Vec<(usize, bool, usize)> = Vec::new();
-    let mut non_packing: Vec<usize> = Vec::new();
-
-    for &t in bin_positions {
-        let cols_t: Vec<u32> = full_blocks.iter().map(|b| b[t]).collect();
-        if let Some(is_eq) = check_packing_row(model, &cols_t) {
-            let c0 = cols_t[0] as usize;
-            packing.push((t, is_eq, model.col_starts[c0 + 1] - model.col_starts[c0]));
-        } else {
-            non_packing.push(t);
-        }
-    }
-
-    let num_packing = packing.len();
-    if num_packing >= 2 && m >= 2 {
-        let mut chosen = pick_clique_packing_prefix(model, full_blocks, &packing, m);
-        let in_chosen: BTreeSet<usize> = chosen.iter().copied().collect();
-        packing.sort_unstable_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        for (t, _, _) in packing {
-            if !in_chosen.contains(&t) {
-                chosen.push(t);
-            }
-        }
-        chosen.extend(non_packing);
-        (chosen, num_packing)
-    } else {
-        let mut out: Vec<usize> = packing.into_iter().map(|(t, _, _)| t).collect();
-        out.extend(non_packing);
-        (out, num_packing)
-    }
-}
-
-fn check_packing_row(model: &SymmetryModel, cols_t: &[u32]) -> Option<bool> {
-    if cols_t.len() < 2 {
-        return None;
-    }
-    let c0 = cols_t[0] as usize;
-    for pos in model.col_starts[c0]..model.col_starts[c0 + 1] {
-        let r = model.col_rows[pos] as usize;
-        let slice = &model.row_cols[model.row_starts[r]..model.row_starts[r + 1]];
-        let off = slice.binary_search(&(c0 as u32)).ok()?;
-        let a0 = model.row_vals[model.row_starts[r] + off];
-        if a0.abs() <= 1e-12 {
-            continue;
-        }
-        let a0_bits = canon_f64_bits(a0);
-        if !cols_t[1..]
-            .iter()
-            .all(|&ck| model.row_has_col_val(r, ck as usize, a0_bits))
-        {
-            continue;
-        }
-        let violates_two = if a0 > 0.0 && model.row_rhs[r].is_finite() {
-            other_row_activity_bound(model, r, cols_t, true)
-                .is_some_and(|min_o| 2.0 * a0 + min_o > model.row_rhs[r] + 1e-6)
-        } else if a0 < 0.0 && model.row_lhs[r].is_finite() {
-            other_row_activity_bound(model, r, cols_t, false)
-                .is_some_and(|max_o| 2.0 * a0 + max_o < model.row_lhs[r] - 1e-6)
-        } else {
-            false
-        };
-        if violates_two {
-            return Some((model.row_lhs[r] - model.row_rhs[r]).abs() <= 1e-9);
-        }
-    }
-    None
-}
-
-fn other_row_activity_bound(
-    model: &SymmetryModel,
-    r: usize,
-    exclude: &[u32],
-    want_min: bool,
-) -> Option<f64> {
-    let mut sum = 0.0_f64;
-    for pos in model.row_starts[r]..model.row_starts[r + 1] {
-        let cj = model.row_cols[pos];
-        if exclude.contains(&cj) {
-            continue;
-        }
-        let aj = model.row_vals[pos];
-        let bnd = if (aj > 0.0) == want_min {
-            f64::from_bits(model.col_lb_bits[cj as usize])
-        } else {
-            f64::from_bits(model.col_ub_bits[cj as usize])
-        };
-        let term = aj * bnd;
-        if !term.is_finite() {
-            return None;
-        }
-        sum += term;
-    }
-    Some(sum)
-}
-
-fn pick_clique_packing_prefix(
-    model: &SymmetryModel,
-    full_blocks: &[Vec<u32>],
-    packing: &[(usize, bool, usize)],
-    m: usize,
-) -> Vec<usize> {
-    let mut row_hits: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &(t, _, _) in packing {
-        let c0 = full_blocks[0][t] as usize;
-        for pos in model.col_starts[c0]..model.col_starts[c0 + 1] {
-            let r = model.col_rows[pos] as usize;
-            if model.row_starts[r + 1] - model.row_starts[r] <= 64 {
-                let entry = row_hits.entry(r).or_default();
-                if entry.len() < m {
-                    entry.push(t);
-                }
-            }
-        }
-    }
-    row_hits
-        .into_iter()
-        .max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.0.cmp(&a.0)))
-        .filter(|(_, hits)| hits.len() >= 2)
-        .map_or_default(|(_, hits)| hits)
 }
 
 #[cfg(feature = "paranoia")]
