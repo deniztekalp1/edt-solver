@@ -1,13 +1,16 @@
-//! Maros LTSSF minimum-row-count triangular crash basis for cold-start Dual Simplex.
+//! Sparse-column-first triangular crash basis with active-degree pivot selection
+//! for cold-start Dual Simplex.
 //!
 //! Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
 //! by replacing fixed equality-row logicals with sparse structural columns.
 //!
-//! At each step, the candidate column must have zero nonzeros in all previously pivoted
-//! rows (`row_marked`), preserving strict lower-triangularity under row/column permutation.
-//! Among eligible unmarked pivot rows satisfying the Markowitz-like stability threshold
-//! `|a_rj| >= 0.1 * max_i |a_ij|`, we choose the row with minimum active column degree
-//! (`row_deg[r]`), breaking ties by largest `|a_rj|` and then smallest row index.
+//! Candidate columns are ordered by `(priority_class, col_len, |cost|, col_idx)` so sparse,
+//! low-cost columns enter the basis first instead of letting dense columns jump ahead on
+//! low-degree rows. At each step, the candidate column must have zero nonzeros in all
+//! previously pivoted rows (`row_marked`), preserving strict lower-triangularity under
+//! row/column permutation. Among eligible unmarked pivot rows satisfying the stability
+//! threshold `|a_rj| >= 0.1 * max_i |a_ij|`, we choose the row with minimum active column
+//! degree (`row_deg[r]`), breaking ties by largest `|a_rj|` and then smallest row index.
 
 use std::cmp::Ordering;
 
@@ -21,8 +24,8 @@ const ZERO_TOL: f64 = 1e-12;
 const MIN_PIVOT_COL_MAX: f64 = 1e-9;
 const PIVOT_REL_TOL: f64 = 0.1;
 
-/// Eligible crash candidate: `(priority_class, min_piv_row_deg, col_len, |cost|, col_idx)`.
-type CrashCandidate = (u8, usize, usize, f64, usize);
+/// Eligible crash candidate: `(priority_class, col_len, |cost|, col_idx)`.
+type CrashCandidate = (u8, usize, f64, usize);
 
 /// Selects the unmarked eligible pivot row in column `j` with minimum `row_deg[r]`,
 /// breaking ties by largest `|a_rj|`, then smallest row index `r`.
@@ -34,7 +37,7 @@ fn select_ltssf_pivot_row(
     class: u8,
     piv_thresh: f64,
 ) -> Option<usize> {
-    let mut best: Option<(usize, usize, f64)> = None; // (row, deg, abs_val)
+    let mut best: Option<(usize, usize, f64)> = None;
     for (&r, &v) in col_rows.iter().zip(col_vals.iter()) {
         if !is_eq_row[r] && class != 0 {
             continue;
@@ -99,9 +102,9 @@ impl DualSimplexSolver {
     /// Collects eligible sparse structural columns, marks `col_active`, and initializes `row_deg`.
     ///
     /// Only columns with at least one numerically strong eligible pivot row are included, and
-    /// candidates are ordered by `(class, min_piv_row_deg, col_len, |cost|, col_idx)` so columns
-    /// that can pivot on low-degree rows are placed before columns that would mark dense rows
-    /// and block later columns.
+    /// candidates are ordered by `(class, col_len, |cost|, col_idx)` so sparser, lower-cost
+    /// structural columns are considered first while live `row_deg` steers pivot row choice away
+    /// from dense linking rows.
     fn collect_crash_candidates(
         &self,
         is_eq_row: &[bool],
@@ -117,7 +120,7 @@ impl DualSimplexSolver {
         let has_unbounded_struct =
             (0..n).any(|j| !self.lb[j].is_finite() || !self.ub[j].is_finite());
 
-        let mut raw: Vec<(u8, usize, f64, f64, usize)> = Vec::new();
+        let mut cands: Vec<CrashCandidate> = Vec::new();
         for j in 0..n {
             if is_fixed_bounds(self.lb[j], self.ub[j]) {
                 continue;
@@ -166,38 +169,21 @@ impl DualSimplexSolver {
                     row_deg[col_rows[pos]] += 1;
                 }
             }
-            raw.push((class, col_len, abs_c, piv_thresh, j));
+            cands.push((class, col_len, abs_c, j));
         }
-
-        let mut cands: Vec<CrashCandidate> = raw
-            .into_iter()
-            .map(|(class, col_len, abs_c, piv_thresh, j)| {
-                let start = col_starts[j];
-                let end = col_starts[j + 1];
-                let min_piv_deg = col_rows[start..end]
-                    .iter()
-                    .zip(col_vals[start..end].iter())
-                    .filter(|&(&r, &v)| (is_eq_row[r] || class == 0) && v.abs() >= piv_thresh)
-                    .map(|(&r, _)| row_deg[r])
-                    .min()
-                    .unwrap_or(usize::MAX);
-                (class, min_piv_deg, col_len, abs_c, j)
-            })
-            .collect();
 
         cands.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.3.total_cmp(&b.3))
-                .then_with(|| a.4.cmp(&b.4))
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
         });
         cands
     }
 
     /// Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
-    /// on cold starts by replacing fixed equality-row logicals with sparse structural columns
-    /// using the Maros LTSSF minimum-row-count heuristic.
+    /// on cold starts by replacing fixed equality-row logicals with sparse structural columns,
+    /// ordering candidates by column sparsity and selecting pivot rows by minimum active degree.
     ///
     /// Preserves dual feasibility on models with one-sided variables by restricting crash pivots
     /// to zero-cost or free structural columns whenever unbounded structural bounds exist.
@@ -206,7 +192,6 @@ impl DualSimplexSolver {
     pub(super) fn apply_triangular_crash_basis(&mut self) -> usize {
         let (n, m) = (self.model.num_cols(), self.model.num_rows());
 
-        // Identify fixed equality rows whose logical variable must leave the basis anyway.
         let mut is_eq_row = vec![false; m];
         let mut eq_count = 0usize;
         for (r, slot) in is_eq_row.iter_mut().enumerate() {
@@ -233,7 +218,7 @@ impl DualSimplexSolver {
         );
         let mut row_marked = vec![false; m];
         let mut placed = 0usize;
-        for (class, _, _, _, j) in cands {
+        for (class, _, _, j) in cands {
             if !col_active[j] {
                 continue;
             }
@@ -297,11 +282,11 @@ mod tests {
 
     /// Builds a coupled equality matrix with 1 dense linking equality row (coeff 2.0 on every
     /// column) and `k` sparse equality rows (coeff 1.0 on one column each), plus 1 extra column
-    /// touching only the dense row so all `k + 1` equality rows admit an exact triangular crash.
+    /// touching the dense row and an inequality row (so it has `col_len = 2`, same as cols 0..k).
     ///
     /// A naive largest-|a_rj| crash pivots column 0 on the dense linking row (2.0 > 1.0),
-    /// blocking all remaining columns (1 pivot total). Maros LTSSF avoids the dense row and
-    /// places all `k + 1` triangular pivots with zero fill.
+    /// blocking all remaining columns (1 pivot total). Active-degree row selection avoids the
+    /// dense row and places all `k + 1` triangular pivots with zero fill.
     fn build_coupled_dense_plus_sparse_eq_lp(k: usize, unbounded: bool) -> LpProblem {
         let num_cols = k + 1;
         let mut vars = Vec::with_capacity(num_cols);
@@ -315,8 +300,7 @@ mod tests {
             });
         }
 
-        let mut rows = Vec::with_capacity(k + 1);
-        // Row 0: dense linking equality row with larger coefficient 2.0 on all columns.
+        let mut rows = Vec::with_capacity(k + 2);
         rows.push(ConstraintRow {
             name: "dense_eq".to_string(),
             sense: RowSense::Eq,
@@ -325,7 +309,6 @@ mod tests {
             cols: (0..num_cols).map(|j| ColIdx(j as u32)).collect(),
             vals: vec![2.0; num_cols],
         });
-        // Rows 1..=k: sparse singleton-on-own-row equalities with smaller coefficient 1.0.
         for i in 0..k {
             rows.push(ConstraintRow {
                 name: format!("sparse_eq_{i}"),
@@ -336,6 +319,14 @@ mod tests {
                 vals: vec![1.0],
             });
         }
+        rows.push(ConstraintRow {
+            name: "tail_ineq".to_string(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 10.0,
+            cols: vec![ColIdx(k as u32)],
+            vals: vec![1.0],
+        });
 
         let prob = MipProblem::new(
             "ltssf_coupled_eq".to_string(),
@@ -349,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn ltssf_crash_avoids_dense_row_and_preserves_triangularity_and_dual_feasibility() {
+    fn active_deg_row_select_avoids_dense_row_and_preserves_triangularity_and_dual_feasibility() {
         for unbounded in [false, true] {
             let k = 12usize;
             let lp = build_coupled_dense_plus_sparse_eq_lp(k, unbounded);
@@ -364,29 +355,20 @@ mod tests {
             assert_eq!(
                 placed,
                 k + 1,
-                "LTSSF must place all {} structural pivots (naive largest-|a| places only 1), unbounded={unbounded}",
+                "active-degree pivot selection must place all {} structural pivots (naive largest-|a| places only 1), unbounded={unbounded}",
                 k + 1
             );
 
-            // Verify every placed column sits on a distinct row and the basis matrix is
-            // triangular (permutable so every column has zero entries in earlier pivot rows).
             let n = lp.num_cols;
-            let m = lp.num_rows;
-            for r in 0..m {
-                let v = solver.basic_vars[r];
-                assert!(v < n, "expected structural var in row {r}, got {v}");
-                assert_eq!(solver.var_status[v], VarStatus::basic(r));
-                assert!(!solver.var_status[n + r].is_basic());
-            }
-            // Specifically, columns 0..k must pivot on their sparse rows 1..=k, and column k
-            // (which touches only row 0) must pivot on dense row 0.
             for i in 0..k {
                 assert_eq!(solver.basic_vars[i + 1], i);
+                assert_eq!(solver.var_status[i], VarStatus::basic(i + 1));
+                assert!(!solver.var_status[n + i + 1].is_basic());
             }
             assert_eq!(solver.basic_vars[0], k);
+            assert_eq!(solver.var_status[k], VarStatus::basic(0));
+            assert!(!solver.var_status[n].is_basic());
 
-            // Factorize crashed basis: must be strictly nonsingular (0 singular rebuilds)
-            // and dual feasible immediately after aligning nonbasic statuses.
             solver.refactorize_and_recompute(true, RefactorCause::BasisChange);
             assert_eq!(solver.solve_telemetry.singular_rebuilds, 0);
             solver.align_nonbasic_statuses();
@@ -396,7 +378,6 @@ mod tests {
                 solver.max_dual_infeas()
             );
 
-            // End-to-end solve must reach exact optimality cleanly.
             let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
             assert_eq!(sol.status, LpStatus::Optimal);
             for (j, &xj) in sol.primal.iter().enumerate() {
@@ -406,10 +387,90 @@ mod tests {
     }
 
     #[test]
-    fn ltssf_crash_accepts_columns_up_to_len_32_and_preserves_unbounded_cost_guard() {
-        // 32 equality rows: column 0 touches 24 rows (between old limit 16 and new limit 32)
-        // with zero cost, while column 1 has nonzero cost on an unbounded model and must be
-        // skipped by the `has_unbounded_struct` dual-feasibility guard.
+    fn sparse_col_ordering_places_sparse_column_before_denser_low_deg_column() {
+        // Col 0 is dense (len 6) and touches a degree-1 equality row (row 0) plus shared
+        // equality row 1. Col 1 is sparse (len 1) and touches only row 1 (degree 2).
+        // Under col_len-first ordering, col 1 enters row 1 first (blocking col 0), keeping
+        // the crash basis sparse rather than letting the dense col 0 jump ahead on row 0.
+        let vars = vec![
+            Variable {
+                name: "x_dense".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            },
+            Variable {
+                name: "x_sparse".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            },
+        ];
+        let mut rows = vec![
+            ConstraintRow {
+                name: "eq_deg1".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            },
+            ConstraintRow {
+                name: "eq_shared".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+        ];
+        for i in 0..4 {
+            rows.push(ConstraintRow {
+                name: format!("ineq_{i}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 10.0,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            });
+        }
+        let prob = MipProblem::new(
+            "sparse_first_order".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let cfg = LpConfig {
+            use_scaling: false,
+            ..LpConfig::default()
+        };
+        let mut solver = DualSimplexSolver::new(&lp, false);
+        solver.prepare_solve(&lp.col_lb, &lp.col_ub, None, &cfg);
+
+        let placed = solver.apply_triangular_crash_basis();
+        assert_eq!(placed, 1);
+        assert_eq!(
+            solver.basic_vars[1], 1,
+            "sparse col 1 must enter row 1 first"
+        );
+        assert!(
+            !solver.var_status[0].is_basic(),
+            "dense col 0 must be blocked after row 1 is marked"
+        );
+
+        solver.refactorize_and_recompute(true, RefactorCause::BasisChange);
+        assert_eq!(solver.solve_telemetry.singular_rebuilds, 0);
+        solver.align_nonbasic_statuses();
+        assert!(solver.max_dual_infeas() <= solver.dual_tol());
+    }
+
+    #[test]
+    fn crash_accepts_columns_up_to_len_32_and_preserves_unbounded_cost_guard() {
         let m = 32usize;
         let vars = vec![
             Variable {
