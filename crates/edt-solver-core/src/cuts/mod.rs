@@ -10,8 +10,10 @@ mod apply;
 mod clique;
 mod cmir;
 mod cmir_agg;
+mod cmir_vub;
 mod cover;
 mod flow_cover;
+mod flow_cover_ls;
 mod gmi;
 mod gmi_tableau;
 mod implied_bound;
@@ -25,6 +27,7 @@ pub mod shadow;
 pub mod store;
 mod store_match;
 pub(crate) mod tree_sep;
+mod vub;
 mod zero_half;
 
 pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
@@ -170,6 +173,13 @@ pub(super) struct VubInfo {
     pub(super) bin_col: usize,
     pub(super) coeff: f64,
     pub(super) const_ub: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct VlbInfo {
+    pub(super) bin_col: usize,
+    pub(super) coeff: f64,
+    pub(super) const_lb: f64,
 }
 
 /// Stable identifier of a cut stored in [`GlobalCutPool`].
@@ -592,6 +602,7 @@ mod tests {
             is_bin,
             row_is_int_slack,
             vubs,
+            vlbs: &[],
             orig_num_rows: lp.num_rows,
             max_cut_nnz: 50,
         }
@@ -1971,6 +1982,7 @@ mod tests {
             is_bin: &is_bin,
             row_is_int_slack: &row_int,
             vubs: &vubs,
+            vlbs: &[],
             orig_num_rows: orig_rows,
             max_cut_nnz: 50,
         };
@@ -1994,6 +2006,7 @@ mod tests {
             is_bin: &is_bin,
             row_is_int_slack: &row_int,
             vubs: &vubs,
+            vlbs: &[],
             orig_num_rows: orig_rows,
             max_cut_nnz: 50,
         };

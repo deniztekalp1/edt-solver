@@ -586,13 +586,14 @@ pub(crate) fn run_root_cut_loop_profiled(
     let round_budget = env.cut_cfg.work_budget.map_or(env.cut_cfg.budget, |w| {
         env.cut_cfg.budget.sub_budget_with_work(f64::INFINITY, w)
     });
-    let limits = RoundCutLimits {
+    let mut limits = RoundCutLimits {
         max_active: eff_max_active,
         max_per_round: eff_max_per_round,
     };
     let mut stop_reason = RootCutStopReason::MaxRounds;
     let mut returned_early = false;
     for round in 0..ext_max_rounds {
+        let lp_iters_before = *pctx.lp_iters;
         let meta = RoundMeta {
             round,
             base_max_rounds,
@@ -608,6 +609,10 @@ pub(crate) fn run_root_cut_loop_profiled(
             &round_budget,
             pctx,
         );
+        let round_lp_iters = pctx.lp_iters.saturating_sub(lp_iters_before);
+        if round_lp_iters > 2_500 && limits.max_per_round > 24 {
+            limits.max_per_round = (limits.max_per_round / 2).max(24);
+        }
         match flow {
             CutRoundFlow::Continue => {}
             CutRoundFlow::Break(r) => {

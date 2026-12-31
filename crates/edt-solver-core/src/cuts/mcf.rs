@@ -582,6 +582,7 @@ mod tests {
             is_bin: &is_bin,
             row_is_int_slack: &row_is_int,
             vubs: &vubs,
+            vlbs: &[],
             orig_num_rows: lp.num_rows,
             max_cut_nnz: 60,
         };
@@ -682,6 +683,7 @@ mod tests {
             is_bin: &is_bin,
             row_is_int_slack: &row_is_int,
             vubs: &vubs,
+            vlbs: &[],
             orig_num_rows: lp.num_rows,
             max_cut_nnz: 60,
         };
