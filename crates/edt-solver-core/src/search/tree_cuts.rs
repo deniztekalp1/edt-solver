@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(super) struct TreeCutManageState {
+    pub(super) initial_root_cuts: usize,
     pub(super) last_purge_nodes: u64,
     pub(super) effective_spacing_nodes: u64,
     pub(super) last_epoch_rebuild_work: u64,
@@ -26,8 +27,14 @@ pub(super) struct TreeCutManageState {
 
 impl TreeCutManageState {
     #[must_use]
-    pub(super) fn new(policy: CutPolicy, num_cols: usize, tree_start_work: u64) -> Self {
+    pub(super) fn new(
+        policy: CutPolicy,
+        num_cols: usize,
+        initial_root_cuts: usize,
+        tree_start_work: u64,
+    ) -> Self {
         Self {
+            initial_root_cuts,
             last_purge_nodes: 0,
             effective_spacing_nodes: policy.tree_purge_min_spacing_nodes,
             last_epoch_rebuild_work: 0,

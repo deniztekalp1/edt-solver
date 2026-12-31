@@ -429,23 +429,14 @@ impl Drop for ParallelTreePool {
 fn compute_sep_capture(env: &TreeEnv<'_>, st: &TreeState<'_, '_>) -> SepCaptureMode {
     let policy = st.cut_cache.pool.policy();
     let cur_work = crate::work::current();
-    let pool_due = env
-        .config
-        .toggles
-        .is_enabled(crate::toggles::Component::TreePoolCuts)
-        && env
-            .config
-            .toggles
-            .is_enabled(crate::toggles::Component::CutPool)
+    let slots = crate::search::tree_sep::effective_tree_cut_slots(env, st);
+    let pool_due = slots.pool > 0
         && st.cut_cache.pool.has_pooled()
         && st
             .tree_cuts
             .sep
             .has_round_budget(st.nodes_processed, cur_work);
-    let fresh_due = env
-        .config
-        .toggles
-        .is_enabled(crate::toggles::Component::TreeFreshCuts)
+    let fresh_due = slots.fresh > 0
         && st
             .tree_cuts
             .fresh

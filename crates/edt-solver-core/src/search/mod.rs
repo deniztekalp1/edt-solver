@@ -292,8 +292,12 @@ impl<'a, 'b> TreeState<'a, 'b> {
             lp_bounds_scope,
             pool_enabled,
         );
-        let tree_cuts =
-            TreeCutManageState::new(ready.cut_cache.pool.policy(), n, crate::work::current());
+        let tree_cuts = TreeCutManageState::new(
+            ready.cut_cache.pool.policy(),
+            n,
+            lp_epoch.active_cuts.len(),
+            crate::work::current(),
+        );
         let state = Self {
             reduced: ready.reduced,
             map: ready.map,
