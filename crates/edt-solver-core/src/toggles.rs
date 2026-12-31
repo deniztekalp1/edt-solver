@@ -58,6 +58,7 @@ pub enum Component {
     SeparatorDecomp,
     TargetReform,
     // Primal heuristics
+    CentralRound,
     Rounding,
     Diving,
     FeasJump,
@@ -118,6 +119,7 @@ impl Component {
             Self::MultiDualRc => "multi_dual_rc",
             Self::SeparatorDecomp => "separator_decomp",
             Self::TargetReform => "target_reform",
+            Self::CentralRound => "central_round",
             Self::Rounding => "rounding",
             Self::Diving => "diving",
             Self::FeasJump => "feas_jump",
@@ -178,6 +180,7 @@ impl Component {
             "multi_dual_rc" => Some(Self::MultiDualRc),
             "separator_decomp" => Some(Self::SeparatorDecomp),
             "target_reform" => Some(Self::TargetReform),
+            "central_round" => Some(Self::CentralRound),
             "rounding" => Some(Self::Rounding),
             "diving" => Some(Self::Diving),
             "feas_jump" => Some(Self::FeasJump),
@@ -237,6 +240,7 @@ impl Component {
         Self::MultiDualRc,
         Self::SeparatorDecomp,
         Self::TargetReform,
+        Self::CentralRound,
         Self::Rounding,
         Self::Diving,
         Self::FeasJump,
@@ -367,6 +371,7 @@ impl SolverToggles {
         copy.disable(Component::SeparatorDecomp);
         copy.disable(Component::AssignmentPricing);
         copy.disable(Component::TargetReform);
+        copy.disable(Component::CentralRound);
         copy
     }
 }
@@ -414,7 +419,7 @@ mod tests {
                 "case-insensitive parse failed for '{name}'"
             );
         }
-        assert_eq!(Component::ALL.len(), 53);
+        assert_eq!(Component::ALL.len(), 54);
         let def = SolverToggles::default();
         for &comp in Component::ALL {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
@@ -437,6 +442,7 @@ mod tests {
             Component::SeparatorDecomp,
             Component::TargetReform,
             Component::AssignmentPricing,
+            Component::CentralRound,
         ] {
             assert!(def.is_enabled(comp), "{comp} should be enabled by default");
         }
@@ -450,7 +456,7 @@ mod tests {
         );
 
         let disabled = SolverToggles::from_disable_csv(
-            "heur_adaptive_fix_rate, rins_submip, packing_heur, row_aggregation",
+            "heur_adaptive_fix_rate, rins_submip, packing_heur, row_aggregation, central_round",
         );
         assert!(disabled.is_ok());
         if let Ok(t) = disabled {
@@ -458,6 +464,7 @@ mod tests {
             assert!(!t.is_enabled(Component::RinsSubmip));
             assert!(!t.is_enabled(Component::PackingHeur));
             assert!(!t.is_enabled(Component::RowAggregation));
+            assert!(!t.is_enabled(Component::CentralRound));
             assert!(t.is_enabled(Component::RowAggregationOptional));
             assert!(t.is_enabled(Component::RowAggregationCleanup));
         }

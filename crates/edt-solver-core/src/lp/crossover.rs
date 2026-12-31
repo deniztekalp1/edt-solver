@@ -176,13 +176,23 @@ pub(crate) fn solve_lp_barrier_with_crossover_profiled(
     config: &LpConfig,
     profiler: &mut crate::profiler::ComponentProfiler,
 ) -> (DualSimplexSolver, LpSolution) {
+    let (solver, sol, _pt) = solve_lp_barrier_with_crossover_and_point(lp, config, profiler);
+    (solver, sol)
+}
+
+#[must_use]
+pub(crate) fn solve_lp_barrier_with_crossover_and_point(
+    lp: &LpProblem,
+    config: &LpConfig,
+    profiler: &mut crate::profiler::ComponentProfiler,
+) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
     use crate::profiler::{ProfileComponent, ProfileMark};
     if lp.num_rows == 0 || lp.trivially_infeasible {
         let mark = ProfileMark::start();
         let mut solver = DualSimplexSolver::new(lp, config.use_scaling);
         let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, config);
         profiler.record_lp_split(ProfileComponent::RootLpSimplex, mark, &sol.telemetry);
-        return (solver, sol);
+        return (solver, sol, None);
     }
 
     let budget = if config.time_limit_s.is_finite() {
@@ -206,13 +216,17 @@ pub(crate) fn solve_lp_barrier_with_crossover_profiled(
     {
         let solver = DualSimplexSolver::new(lp, config.use_scaling);
         let sol = time_limit_solution(lp);
-        return (solver, sol);
+        return (solver, sol, bar.point.map(|p| p.primal));
     }
 
     let max_err = bar
         .primal_rel_err
         .max(bar.dual_rel_err)
         .max(bar.gap_rel_err);
+    let captured_primal = bar
+        .point
+        .as_ref()
+        .and_then(|p| (bar.primal_rel_err.max(bar.dual_rel_err) < 0.05).then(|| p.primal.clone()));
     if let Some(ref point) = bar.point
         && max_err < BARRIER_USABLE_ERR
         && !is_cancelled(config)
@@ -232,14 +246,14 @@ pub(crate) fn solve_lp_barrier_with_crossover_profiled(
             &sol.telemetry,
         );
         if is_conclusive_or_stopped(sol.status, &budget, config) {
-            return (solver, sol);
+            return (solver, sol, captured_primal);
         }
     }
 
     let fb_mark = ProfileMark::start();
     let (solver, sol) = fallback_dual_simplex(lp, config, budget);
     profiler.record_lp_split(ProfileComponent::RootLpSimplex, fb_mark, &sol.telemetry);
-    (solver, sol)
+    (solver, sol, captured_primal)
 }
 
 fn fallback_dual_simplex(
