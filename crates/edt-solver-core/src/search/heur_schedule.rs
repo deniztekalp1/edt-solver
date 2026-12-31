@@ -63,9 +63,6 @@ impl HeurSlot {
     }
 }
 
-/// Returns the largest extra LP-iteration budget `delta` such that
-/// `(used + delta) / (total + delta) <= num / den` (with `0 < num < den`),
-/// or `0` when the share cap is already met or exceeded.
 #[inline]
 pub(super) fn remaining_share_lp_iters(total: u64, used: u64, num: u64, den: u64) -> u64 {
     debug_assert!(num > 0 && num < den);
@@ -164,7 +161,6 @@ impl InTreeHeurState {
             <= total_lp_iters.saturating_mul(MAX_GLOBAL_HEUR_WORK_PCT)
     }
 
-    /// Remaining admissible extra LP iterations under the global heuristic cap (`18%`).
     #[inline]
     pub(super) fn remaining_global_heur_lp_iters(&self, total_lp_iters: u64) -> u64 {
         remaining_share_lp_iters(
@@ -175,8 +171,6 @@ impl InTreeHeurState {
         )
     }
 
-    /// Remaining admissible extra LP iterations under both the LNS cap (`15%`) and the global
-    /// aggregate heuristic cap (`18%`).
     #[inline]
     pub(super) fn remaining_lns_lp_iters(&self, total_lp_iters: u64) -> u64 {
         remaining_share_lp_iters(total_lp_iters, self.lns_lp_iters(), MAX_LNS_WORK_PCT, 100)
@@ -512,12 +506,9 @@ mod tests {
             );
         }
 
-        // Combined LNS allowance must take the minimum of the 15% LNS cap and 18% global cap.
         let mut st = InTreeHeurState::new(0, 0, Some(10.0), FixRateAdapter::default());
         st.rins_submip.lp_iters = 500;
         st.dive.lp_iters = 1_200;
-        // At total = 10_000: LNS used = 500 -> rem_lns = (150_000 - 50_000)/85 = 1176;
-        // global used = 1_700 -> rem_global = (180_000 - 170_000)/82 = 121.
         assert_eq!(st.remaining_global_heur_lp_iters(10_000), 121);
         assert_eq!(st.remaining_lns_lp_iters(10_000), 121);
     }

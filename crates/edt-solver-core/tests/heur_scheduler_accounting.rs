@@ -1,18 +1,9 @@
-//! Behavioral regression tests for `#138`:
-//! - Bug A: disabled heuristic components must never mutate scheduler state or trigger
-//!   downstream heuristics via synthetic zero-yield failures.
-//! - Bug B: in-tree LNS (`rins_submip` / crossover + `polish_2opt`) must strictly respect
-//!   the remaining admissible LP-iteration share (`<= 15%` LNS, `<= 18%` global).
-
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use edt_solver_core::solve::{SolveConfig, solve_mip};
 use edt_solver_core::stats::HeurPhase;
 use edt_solver_core::toggles::SolverToggles;
 
-/// Builds a market-split MIP (`min sum(s_i^+ + s_i^-)` s.t. `A x - s^+ + s^- = b`) whose LP
-/// relaxation has dual bound 0 and whose integer solutions have strictly positive slack (100%
-/// open gap), reliably exercising in-tree LNS and post-incumbent heuristics.
 fn make_market_split_mip(name: &str, n_bin: usize, m: usize, seed: u64) -> MipProblem {
     let mut s = seed;
     let mut next = || {

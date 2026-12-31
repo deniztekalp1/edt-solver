@@ -1,5 +1,3 @@
-//! Small-gap/stagnant RINS, Crossover LNS, and RINS-dive orchestration.
-
 use super::{
     NodeHeurInput, NodeSubMipOpts, budget_allows, node_pruned, run_node_heur_with_ctx,
     run_node_submip,
