@@ -14,13 +14,17 @@ use crate::search::assign_pricing_dp::{
     PricedPattern, PricingLimits, ResidualEnumResult, enumerate_residual_patterns,
 };
 use crate::search::assign_pricing_master::{
-    CgConfig, MasterSolveCfg, build_master_mip, reconstruct_reduced_solution,
-    run_column_generation, seed_initial_columns, solve_master_mip,
+    CgConfig, MasterBudgetSpec, Step5ChildEnv, build_master_mip, make_master_cfg,
+    reconstruct_reduced_solution_refs, remaining_work_cap, run_column_generation,
+    run_step5_master_child, seed_initial_columns, solve_master_mip, step5_remaining_work,
+};
+use crate::search::assign_pricing_zero_loss::{
+    CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
 };
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::types::{ObjLattice, SearchOutput, round_min_dual_to_lattice};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
-use crate::toggles::{Component, SolverToggles};
+use crate::toggles::Component;
 
 const DEFAULT_MAX_CG_ITERS: usize = 120;
 const DEFAULT_MAX_POOL_COLS: usize = 4_000;
@@ -52,16 +56,6 @@ impl Default for AssignPricingConfig {
             pricing_limits: PricingLimits::default(),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct MasterBudgetSpec {
-    pub(super) desired_work: u64,
-    pub(super) time_frac: f64,
-    pub(super) max_time_s: f64,
-    pub(super) node_limit: Option<u64>,
-    pub(super) cutoff: Option<f64>,
-    pub(super) seed: u64,
 }
 
 struct TelemetrySnap {
@@ -146,57 +140,6 @@ pub(super) fn enumerate_all_residual_types(
     )
 }
 
-pub(crate) fn remaining_work_cap(budget: Budget, desired: u64) -> Option<u64> {
-    let stop = crate::work::stop_at();
-    let ceiling = match (budget.work_limit(), (stop < u64::MAX).then_some(stop)) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    match ceiling {
-        Some(lim) => {
-            let rem = lim.saturating_sub(crate::work::current());
-            (rem > 0).then_some(desired.min(rem))
-        }
-        None => Some(desired),
-    }
-}
-
-pub(super) fn make_master_cfg(
-    budget: Budget,
-    lp_iters: u64,
-    toggles: &SolverToggles,
-    spec: MasterBudgetSpec,
-) -> Option<MasterSolveCfg> {
-    if budget.is_stopped() || budget.lp_iters_exceeded(lp_iters) {
-        return None;
-    }
-    let work_limit = remaining_work_cap(budget, spec.desired_work)?;
-    let rem_s = budget.remaining_secs();
-    if !budget.is_deterministic() && rem_s <= 0.05 {
-        return None;
-    }
-    let lp_iter_limit = budget
-        .lp_iter_limit()
-        .map(|lim| lim.saturating_sub(lp_iters));
-    if lp_iter_limit == Some(0) {
-        return None;
-    }
-    Some(MasterSolveCfg {
-        time_limit_s: if budget.is_deterministic() {
-            60.0
-        } else {
-            (rem_s * spec.time_frac).clamp(0.05, spec.max_time_s)
-        },
-        work_limit: Some(work_limit),
-        node_limit: spec.node_limit,
-        lp_iter_limit,
-        deterministic: budget.is_deterministic(),
-        seed: spec.seed,
-        toggles: toggles.clone(),
-        initial_primal_cutoff: spec.cutoff,
-    })
-}
-
 fn record_cert_bound_on_root(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -220,15 +163,15 @@ fn record_cert_bound_on_root(
     }
 }
 
-fn try_accept_master_solution(
+fn try_accept_master_solution_refs(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     model: &AssignmentModel,
-    pools: &[Vec<PricedPattern>],
+    pools: &[Vec<&PricedPattern>],
     master_sol: &[f64],
     source: &str,
 ) -> Option<f64> {
-    let red = reconstruct_reduced_solution(model, pools, master_sol)?;
+    let red = reconstruct_reduced_solution_refs(model, pools, master_sol)?;
     let orig = st.map.try_unmap_solution(&red).ok()?;
     st.inc.try_accept_obj(
         env.orig_problem,
@@ -306,43 +249,105 @@ fn finish_root_closed(
     st.finish_root_bound_closed(&iter.lp, env.budget, exact)
 }
 
+fn run_step5_attempt(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    model: &AssignmentModel,
+    pools: &[Vec<&PricedPattern>],
+    step5_deadline: u64,
+    spec: MasterBudgetSpec,
+    labels: (&str, &str),
+) -> bool {
+    let Some(out) = run_step5_master_child(
+        Step5ChildEnv {
+            budget: env.budget,
+            lp_iters: st.metrics.lp_iters,
+            toggles: &env.config.toggles,
+            step5_deadline,
+        },
+        model,
+        pools,
+        labels.0,
+        spec,
+    ) else {
+        return false;
+    };
+    st.metrics.lp_iters += out.stats.lp_iters;
+    st.metrics.telemetry.lp.merge(&out.stats.telemetry.lp);
+    out.solution.is_some_and(|sol| {
+        try_accept_master_solution_refs(env, st, model, pools, &sol.values, labels.1).is_some()
+    })
+}
+
 fn run_step5_restricted_master(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     model: &AssignmentModel,
     pools: &[Vec<PricedPattern>],
+    cert: Option<CertifiedSnapshot<'_>>,
     cfg: &AssignPricingConfig,
 ) -> bool {
-    let Some(m_cfg) = make_master_cfg(
-        env.budget,
-        st.metrics.lp_iters,
-        &env.config.toggles,
+    if env.budget.is_stopped() {
+        return false;
+    }
+    let Some(step5_cap) = remaining_work_cap(env.budget, cfg.rmp_work_cap) else {
+        return false;
+    };
+    let step5_deadline = crate::work::current().saturating_add(step5_cap);
+    let mut improved = false;
+
+    if model.coverage == ModelCoverage::Complete
+        && let Some(snap) = cert
+        && let ZeroLossSelection::Ready {
+            pools: narrow_pools,
+            ..
+        } = select_zero_loss_patterns(model, pools, snap)
+        && let Some(narrow_rem) = step5_remaining_work(env.budget, step5_deadline)
+    {
+        let narrow_work = narrow_rem.min((cfg.rmp_work_cap / 2).max(1));
+        improved |= run_step5_attempt(
+            env,
+            st,
+            model,
+            &narrow_pools,
+            step5_deadline,
+            MasterBudgetSpec {
+                desired_work: narrow_work,
+                time_frac: 0.15,
+                max_time_s: 2.5,
+                node_limit: Some(1_000),
+                cutoff: st.inc.min_obj(),
+                seed: env.config.seed.wrapping_add(0xA553),
+            },
+            ("assign_zero_loss_mip", "root:assignment_pricing_zero_loss"),
+        );
+        if st.is_certified_root_optimal() {
+            return improved;
+        }
+    }
+
+    let Some(full_rem) = step5_remaining_work(env.budget, step5_deadline) else {
+        return improved;
+    };
+    let full_refs: Vec<Vec<&PricedPattern>> =
+        pools.iter().map(|pats| pats.iter().collect()).collect();
+    improved |= run_step5_attempt(
+        env,
+        st,
+        model,
+        &full_refs,
+        step5_deadline,
         MasterBudgetSpec {
-            desired_work: cfg.rmp_work_cap,
+            desired_work: full_rem,
             time_frac: 0.25,
             max_time_s: 5.0,
             node_limit: Some(2_000),
             cutoff: st.inc.min_obj(),
             seed: env.config.seed.wrapping_add(0xA551),
         },
-    ) else {
-        return false;
-    };
-    let rmp_mip = build_master_mip(model, pools, "assign_rmp_mip");
-    let out = solve_master_mip(&rmp_mip, &m_cfg);
-    st.metrics.lp_iters += out.stats.lp_iters;
-    st.metrics.telemetry.lp.merge(&out.stats.telemetry.lp);
-    out.solution.is_some_and(|sol| {
-        try_accept_master_solution(
-            env,
-            st,
-            model,
-            pools,
-            &sol.values,
-            "root:assignment_pricing_rmp",
-        )
-        .is_some()
-    })
+        ("assign_rmp_mip", "root:assignment_pricing_rmp"),
+    );
+    improved
 }
 
 fn run_step6_residual_master(
@@ -396,11 +401,13 @@ fn run_step6_residual_master(
     st.metrics.telemetry.lp.merge(&out.stats.telemetry.lp);
 
     let improved = out.solution.is_some_and(|sol| {
-        try_accept_master_solution(
+        let refs: Vec<Vec<&PricedPattern>> =
+            res_pools.iter().map(|pats| pats.iter().collect()).collect();
+        try_accept_master_solution_refs(
             env,
             st,
             model,
-            &res_pools,
+            &refs,
             &sol.values,
             "root:assignment_pricing_residual",
         )
@@ -483,21 +490,27 @@ pub(super) fn run_root_assignment_pricing(
         return Some(finish_root_closed(env, st, iter, &snap, false, true));
     }
 
+    let cert_snap = match (
+        cg.best_lb_q,
+        cg.best_pi.as_deref(),
+        cg.best_rc_stars.as_deref(),
+    ) {
+        (Some(lb_q), Some(pi), Some(rc_stars)) if model.coverage == ModelCoverage::Complete => {
+            Some(CertifiedSnapshot { lb_q, pi, rc_stars })
+        }
+        _ => None,
+    };
     let mut improved =
-        run_step5_restricted_master(env, st, &model, cg.pool.patterns_by_type(), &cfg);
+        run_step5_restricted_master(env, st, &model, cg.pool.patterns_by_type(), cert_snap, &cfg);
     if st.is_certified_root_optimal() {
         return Some(finish_root_closed(env, st, iter, &snap, improved, true));
     }
 
     if !env.budget.is_stopped()
-        && model.coverage == ModelCoverage::Complete
-        && let (Some(lb_q), Some(pi), Some(rc_stars)) = (
-            cg.best_lb_q,
-            cg.best_pi.as_deref(),
-            cg.best_rc_stars.as_deref(),
-        )
+        && let Some(cert) = cert_snap
     {
-        let (imp6, proved) = run_step6_residual_master(env, st, &model, (lb_q, pi, rc_stars), &cfg);
+        let (imp6, proved) =
+            run_step6_residual_master(env, st, &model, (cert.lb_q, cert.pi, cert.rc_stars), &cfg);
         improved |= imp6;
         if proved {
             let exact = st.is_certified_root_optimal();

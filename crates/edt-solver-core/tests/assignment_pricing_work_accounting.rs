@@ -10,8 +10,11 @@ use edt_solver_core::search::assign_pricing_detect::{
 };
 use edt_solver_core::search::assign_pricing_dp::enumerate_residual_patterns;
 use edt_solver_core::search::assign_pricing_master::{
-    CgConfig, CgResult, MasterSolveCfg, build_master_mip, run_column_generation,
-    seed_initial_columns, solve_master_mip,
+    CgConfig, CgResult, MasterSolveCfg, build_master_mip, build_master_mip_refs,
+    reconstruct_reduced_solution, run_column_generation, seed_initial_columns, solve_master_mip,
+};
+use edt_solver_core::search::assign_pricing_zero_loss::{
+    CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
 };
 use edt_solver_core::search::heuristics::verify_original_solution;
 use edt_solver_core::solve::{SolveConfig, solve_mip};
@@ -36,25 +39,35 @@ impl Drop for InterruptGuard {
     }
 }
 
-fn default_master_cfg() -> MasterSolveCfg {
+fn master_cfg(
+    work_limit: Option<u64>,
+    node_limit: Option<u64>,
+    seed: u64,
+    cutoff: Option<f64>,
+) -> MasterSolveCfg {
     MasterSolveCfg {
         time_limit_s: 30.0,
-        work_limit: None,
-        node_limit: None,
+        work_limit,
+        node_limit,
         lp_iter_limit: None,
         deterministic: true,
-        seed: 42,
+        seed,
         toggles: SolverToggles::default(),
-        initial_primal_cutoff: None,
+        initial_primal_cutoff: cutoff,
     }
 }
 
+fn default_master_cfg() -> MasterSolveCfg {
+    master_cfg(None, None, 42, None)
+}
+
 fn bin_var(name: String, obj: f64) -> Variable {
+    let (var_type, lb, ub) = (VarType::Binary, 0.0, 1.0);
     Variable {
         name,
-        var_type: VarType::Binary,
-        lb: 0.0,
-        ub: 1.0,
+        var_type,
+        lb,
+        ub,
         obj,
     }
 }
@@ -109,23 +122,12 @@ fn build_fractional_gap_assignment_mip() -> MipProblem {
     }
     let mut rows = Vec::new();
     for j in 0..n_jobs {
-        let cols = (0..n_mach)
-            .map(|m| ColIdx((m * n_jobs + j) as u32))
-            .collect();
-        rows.push(mk_row(
-            format!("job_{j}"),
-            RowSense::Eq,
-            1.0,
-            1.0,
-            cols,
-            vec![1.0; n_mach],
-        ));
+        let cols: Vec<u32> = (0..n_mach).map(|m| (m * n_jobs + j) as u32).collect();
+        rows.push(unit_row(&format!("job_{j}"), RowSense::Eq, 1.0, 1.0, &cols));
     }
     for (m, w_row) in weights.iter().enumerate() {
-        let mut cols: Vec<ColIdx> = (0..n_jobs)
-            .map(|j| ColIdx((m * n_jobs + j) as u32))
-            .collect();
-        let card_cols = cols.clone();
+        let card: Vec<u32> = (0..n_jobs).map(|j| (m * n_jobs + j) as u32).collect();
+        let mut cols: Vec<ColIdx> = card.iter().copied().map(ColIdx).collect();
         let mut vals = w_row.to_vec();
         cols.push(ColIdx((n_mach * n_jobs + m) as u32));
         vals.push(-1.0);
@@ -137,13 +139,12 @@ fn build_fractional_gap_assignment_mip() -> MipProblem {
             cols,
             vals,
         ));
-        rows.push(mk_row(
-            format!("card_{m}"),
+        rows.push(unit_row(
+            &format!("card_{m}"),
             RowSense::Ge,
             1.0,
             f64::INFINITY,
-            card_cols,
-            vec![1.0; n_jobs],
+            &card,
         ));
     }
     MipProblem::new(
@@ -246,35 +247,19 @@ fn build_nontrivial_knapsack_master() -> MipProblem {
     )
 }
 
+fn unit_row(name: &str, sense: RowSense, lhs: f64, rhs: f64, cols: &[u32]) -> ConstraintRow {
+    let cs = cols.iter().copied().map(ColIdx).collect();
+    mk_row(name.into(), sense, lhs, rhs, cs, vec![1.0; cols.len()])
+}
+
 fn build_infeasible_master_mip() -> MipProblem {
     let vars = (0..4i32)
         .map(|i| bin_var(format!("z_{i}"), f64::from(i + 1)))
         .collect();
     let rows = vec![
-        mk_row(
-            "r1".into(),
-            RowSense::Eq,
-            1.0,
-            1.0,
-            vec![ColIdx(0), ColIdx(1), ColIdx(2)],
-            vec![1.0; 3],
-        ),
-        mk_row(
-            "r2".into(),
-            RowSense::Eq,
-            1.0,
-            1.0,
-            vec![ColIdx(1), ColIdx(2), ColIdx(3)],
-            vec![1.0; 3],
-        ),
-        mk_row(
-            "r3".into(),
-            RowSense::Ge,
-            3.0,
-            f64::INFINITY,
-            vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(3)],
-            vec![1.0; 4],
-        ),
+        unit_row("r1", RowSense::Eq, 1.0, 1.0, &[0, 1, 2]),
+        unit_row("r2", RowSense::Eq, 1.0, 1.0, &[1, 2, 3]),
+        unit_row("r3", RowSense::Ge, 3.0, f64::INFINITY, &[0, 1, 2, 3]),
     ];
     MipProblem::new(
         "infeasible_master".into(),
@@ -309,22 +294,6 @@ fn measure_case_a_stage_work(
     assert_eq!(model.coverage, ModelCoverage::Complete);
 
     let (cg, cg_res) = run_case_a_cg(&model, subopt, cfg);
-    let rmp_mip = build_master_mip(&model, cg_res.pool.patterns_by_type(), "standalone_rmp");
-    let (_, rmp_out) = measure_work(|| {
-        solve_master_mip(
-            &rmp_mip,
-            &MasterSolveCfg {
-                work_limit: Some(cfg.rmp_work_cap),
-                node_limit: Some(2_000),
-                seed: 43,
-                initial_primal_cutoff: Some(subopt_obj),
-                ..default_master_cfg()
-            },
-        )
-    });
-    let rmp = rmp_out.stats.work_units;
-    assert!(rmp > 0);
-
     let cert = (
         cg_res.best_lb_q,
         cg_res.best_pi.as_deref(),
@@ -334,6 +303,34 @@ fn measure_case_a_stage_work(
     let (Some(lb_q), Some(pi), Some(rc_stars)) = cert else {
         return CaseAStageWork::default();
     };
+    let (rmp, rmp_out) = measure_work(|| {
+        let sel = select_zero_loss_patterns(
+            &model,
+            cg_res.pool.patterns_by_type(),
+            CertifiedSnapshot { lb_q, pi, rc_stars },
+        );
+        if let ZeroLossSelection::Ready { pools, .. } = sel {
+            let zmip = build_master_mip_refs(&model, &pools, "standalone_zero_loss");
+            let zcfg = master_cfg(
+                Some(cfg.rmp_work_cap / 2),
+                Some(1_000),
+                42u64.wrapping_add(0xA553),
+                Some(subopt_obj),
+            );
+            let _ = solve_master_mip(&zmip, &zcfg);
+        }
+        let rmp_mip = build_master_mip(&model, cg_res.pool.patterns_by_type(), "standalone_rmp");
+        let out = solve_master_mip(
+            &rmp_mip,
+            &master_cfg(Some(cfg.rmp_work_cap), Some(2_000), 43, Some(subopt_obj)),
+        );
+        if let Some(sol) = &out.solution {
+            let _ =
+                reconstruct_reduced_solution(&model, cg_res.pool.patterns_by_type(), &sol.values);
+        }
+        out
+    });
+    assert!(rmp_out.stats.work_units > 0);
     let rmp_inc = rmp_out.stats.primal_bound.unwrap_or(subopt_obj);
     let ub_num = ((rmp_inc + 1e-6 * (1.0 + rmp_inc.abs())) * 1e6).ceil() as i128;
     let gap = Rat128::new(ub_num, 1_000_000)
@@ -354,20 +351,18 @@ fn measure_case_a_stage_work(
         }
         pools
     });
-    let res_mip = build_master_mip(&model, &res_pools, "standalone_res");
-    let (_, res_out) = measure_work(|| {
-        solve_master_mip(
+    let (resid_master, res_out) = measure_work(|| {
+        let res_mip = build_master_mip(&model, &res_pools, "standalone_res");
+        let out = solve_master_mip(
             &res_mip,
-            &MasterSolveCfg {
-                work_limit: Some(cfg.residual_work_cap),
-                node_limit: Some(10_000),
-                seed: 44,
-                ..default_master_cfg()
-            },
-        )
+            &master_cfg(Some(cfg.residual_work_cap), Some(10_000), 44, None),
+        );
+        if let Some(sol) = &out.solution {
+            let _ = reconstruct_reduced_solution(&model, &res_pools, &sol.values);
+        }
+        out
     });
-    let resid_master = res_out.stats.work_units;
-    assert!(resid_master > 0);
+    assert!(res_out.stats.work_units > 0);
     CaseAStageWork {
         detect,
         cg,

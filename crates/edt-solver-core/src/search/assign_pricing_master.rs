@@ -5,6 +5,7 @@ pub use cg::{
     CgConfig, CgResult, compute_certified_lb, rationalize_job_duals, run_column_generation,
 };
 
+use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use crate::reformulate::Rat128;
@@ -51,6 +52,118 @@ impl ColumnPool {
     pub fn patterns_by_type(&self) -> &[Vec<PricedPattern>] {
         &self.by_type
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MasterBudgetSpec {
+    pub(crate) desired_work: u64,
+    pub(crate) time_frac: f64,
+    pub(crate) max_time_s: f64,
+    pub(crate) node_limit: Option<u64>,
+    pub(crate) cutoff: Option<f64>,
+    pub(crate) seed: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Step5ChildEnv<'a> {
+    pub(crate) budget: Budget,
+    pub(crate) lp_iters: u64,
+    pub(crate) toggles: &'a SolverToggles,
+    pub(crate) step5_deadline: u64,
+}
+
+pub(crate) fn remaining_work_cap(budget: Budget, desired: u64) -> Option<u64> {
+    let stop = crate::work::stop_at();
+    let ceiling = match (budget.work_limit(), (stop < u64::MAX).then_some(stop)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match ceiling {
+        Some(lim) => {
+            let rem = lim.saturating_sub(crate::work::current());
+            (rem > 0).then_some(desired.min(rem))
+        }
+        None => Some(desired),
+    }
+}
+
+pub(crate) fn step5_remaining_work(budget: Budget, step5_deadline: u64) -> Option<u64> {
+    if budget.is_stopped() {
+        return None;
+    }
+    let env_rem = step5_deadline.saturating_sub(crate::work::current());
+    (env_rem > 0)
+        .then(|| remaining_work_cap(budget, env_rem))
+        .flatten()
+}
+
+pub(crate) fn make_master_cfg(
+    budget: Budget,
+    lp_iters: u64,
+    toggles: &SolverToggles,
+    spec: MasterBudgetSpec,
+) -> Option<MasterSolveCfg> {
+    if budget.is_stopped() || budget.lp_iters_exceeded(lp_iters) {
+        return None;
+    }
+    let work_limit = remaining_work_cap(budget, spec.desired_work)?;
+    let rem_s = budget.remaining_secs();
+    if !budget.is_deterministic() && rem_s <= 0.05 {
+        return None;
+    }
+    let lp_iter_limit = budget
+        .lp_iter_limit()
+        .map(|lim| lim.saturating_sub(lp_iters));
+    if lp_iter_limit == Some(0) {
+        return None;
+    }
+    Some(MasterSolveCfg {
+        time_limit_s: if budget.is_deterministic() {
+            60.0
+        } else {
+            (rem_s * spec.time_frac).clamp(0.05, spec.max_time_s)
+        },
+        work_limit: Some(work_limit),
+        node_limit: spec.node_limit,
+        lp_iter_limit,
+        deterministic: budget.is_deterministic(),
+        seed: spec.seed,
+        toggles: toggles.clone(),
+        initial_primal_cutoff: spec.cutoff,
+    })
+}
+
+pub(crate) fn run_step5_master_child(
+    child_env: Step5ChildEnv<'_>,
+    model: &AssignmentModel,
+    pools: &[Vec<&PricedPattern>],
+    name: &str,
+    spec: MasterBudgetSpec,
+) -> Option<SolveOutput> {
+    let pre_rem = step5_remaining_work(child_env.budget, child_env.step5_deadline)?;
+    let pre_spec = MasterBudgetSpec {
+        desired_work: spec.desired_work.min(pre_rem),
+        ..spec
+    };
+    make_master_cfg(
+        child_env.budget,
+        child_env.lp_iters,
+        child_env.toggles,
+        pre_spec,
+    )?;
+    let mip = build_master_mip_refs(model, pools, name);
+    let post_rem = step5_remaining_work(child_env.budget, child_env.step5_deadline)?;
+    let post_spec = MasterBudgetSpec {
+        desired_work: spec.desired_work.min(post_rem),
+        ..spec
+    };
+    let m_cfg = make_master_cfg(
+        child_env.budget,
+        child_env.lp_iters,
+        child_env.toggles,
+        post_spec,
+    )?;
+    Some(solve_master_mip(&mip, &m_cfg))
 }
 
 #[derive(Debug, Clone)]
@@ -172,9 +285,9 @@ pub fn seed_initial_columns(model: &AssignmentModel, inc_reduced: Option<&[f64]>
 }
 
 #[must_use]
-pub fn build_master_mip(
+pub fn build_master_mip_refs(
     model: &AssignmentModel,
-    pools: &[Vec<PricedPattern>],
+    pools: &[Vec<&PricedPattern>],
     name: &str,
 ) -> MipProblem {
     let n_jobs = model.jobs.len();
@@ -182,6 +295,7 @@ pub fn build_master_mip(
     let mut vars = Vec::new();
     let mut row_cols: Vec<Vec<ColIdx>> = vec![Vec::new(); n_jobs + n_types];
     let mut row_vals: Vec<Vec<f64>> = vec![Vec::new(); n_jobs + n_types];
+    let mut work = (n_jobs + n_types) as u64;
 
     for (tid, mt) in model.machine_types.iter().enumerate() {
         let vt = if mt.multiplicity == 1 {
@@ -189,7 +303,8 @@ pub fn build_master_mip(
         } else {
             VarType::Integer
         };
-        for p in &pools[tid] {
+        for &p in &pools[tid] {
+            work += 1 + p.jobs.len() as u64;
             let col = ColIdx(vars.len() as u32);
             vars.push(Variable {
                 name: format!("y_{tid}_{}", vars.len()),
@@ -206,6 +321,7 @@ pub fn build_master_mip(
             row_vals[n_jobs + tid].push(1.0);
         }
     }
+    crate::work::add(work.max(1));
 
     let mut rows = Vec::with_capacity(n_jobs + n_types);
     for (j, job) in model.jobs.iter().enumerate() {
@@ -244,6 +360,16 @@ pub fn build_master_mip(
     )
 }
 
+#[must_use]
+pub fn build_master_mip(
+    model: &AssignmentModel,
+    pools: &[Vec<PricedPattern>],
+    name: &str,
+) -> MipProblem {
+    let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|pats| pats.iter().collect()).collect();
+    build_master_mip_refs(model, &refs, name)
+}
+
 /// Solves a compact master `MipProblem` with `AssignmentPricing` and `BlockProjection` disabled.
 #[must_use]
 pub fn solve_master_mip(mip: &MipProblem, cfg: &MasterSolveCfg) -> SolveOutput {
@@ -268,16 +394,15 @@ pub fn solve_master_mip(mip: &MipProblem, cfg: &MasterSolveCfg) -> SolveOutput {
     out
 }
 
-/// Reconstructs a full reduced-space solution vector from an integer master solution,
-/// setting exact optimal overflow slacks rounded safely upward.
-#[must_use]
-pub fn reconstruct_reduced_solution(
+fn reconstruct_reduced_solution_inner(
     model: &AssignmentModel,
-    pools: &[Vec<PricedPattern>],
+    pools: &[Vec<&PricedPattern>],
     master_sol: &[f64],
+    work: &mut u64,
 ) -> Option<Vec<f64>> {
     let mut red = vec![0.0_f64; model.num_vars];
     for &(col, fv) in &model.fixed_vars {
+        *work += 1;
         red[col] = rat_to_f64_approx(fv);
     }
 
@@ -285,7 +410,8 @@ pub fn reconstruct_reduced_solution(
     for (tid, mt) in model.machine_types.iter().enumerate() {
         let pats = &pools[tid];
         let mut chosen: Vec<&PricedPattern> = Vec::with_capacity(mt.multiplicity);
-        for pat in pats {
+        for &pat in pats {
+            *work += 1;
             let v = *master_sol.get(col_cursor)?;
             col_cursor += 1;
             let cnt_f = v.round();
@@ -302,6 +428,7 @@ pub fn reconstruct_reduced_solution(
         for (pm, pat) in mt.physical_machines.iter().zip(chosen) {
             let mut local_positions = Vec::with_capacity(pat.jobs.len());
             for &j in &pat.jobs {
+                *work += 1;
                 let col = pm.job_cols[j]?;
                 red[col] = 1.0;
                 let pos = mt
@@ -311,9 +438,11 @@ pub fn reconstruct_reduced_solution(
                 local_positions.push(pos);
             }
             for pres in &pm.resources {
+                *work += 1;
                 if pres.kind != ResourceKind::Overflow {
                     continue;
                 }
+                *work += local_positions.len() as u64;
                 let slack_col = pres.slack_col?;
                 let mut load = Rat128::ZERO;
                 for &pos in &local_positions {
@@ -329,4 +458,30 @@ pub fn reconstruct_reduced_solution(
         }
     }
     Some(red)
+}
+
+/// Reconstructs a full reduced-space solution vector from borrowed pattern references,
+/// setting exact optimal overflow slacks rounded safely upward.
+#[must_use]
+pub fn reconstruct_reduced_solution_refs(
+    model: &AssignmentModel,
+    pools: &[Vec<&PricedPattern>],
+    master_sol: &[f64],
+) -> Option<Vec<f64>> {
+    let mut work = 0u64;
+    let res = reconstruct_reduced_solution_inner(model, pools, master_sol, &mut work);
+    crate::work::add(work.max(1));
+    res
+}
+
+/// Reconstructs a full reduced-space solution vector from an integer master solution,
+/// setting exact optimal overflow slacks rounded safely upward.
+#[must_use]
+pub fn reconstruct_reduced_solution(
+    model: &AssignmentModel,
+    pools: &[Vec<PricedPattern>],
+    master_sol: &[f64],
+) -> Option<Vec<f64>> {
+    let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|pats| pats.iter().collect()).collect();
+    reconstruct_reduced_solution_refs(model, &refs, master_sol)
 }

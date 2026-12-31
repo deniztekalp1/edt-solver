@@ -3,12 +3,11 @@ use crate::index::ColIdx;
 use crate::lp::{LpConfig, LpProblem, LpStatus, solve_lp};
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use crate::reformulate::Rat128;
-use crate::search::assign_pricing::remaining_work_cap;
 use crate::search::assign_pricing_detect::{
     AssignmentJob, AssignmentModel, JobSense, ModelCoverage,
 };
 use crate::search::assign_pricing_dp::{PricingLimits, price_machine_type};
-use crate::search::assign_pricing_master::{ColumnPool, rat_to_f64_approx};
+use crate::search::assign_pricing_master::{ColumnPool, rat_to_f64_approx, remaining_work_cap};
 use crate::stats::LpTelemetry;
 
 const DUAL_CF_MAX_DEN: i128 = 10_000;
