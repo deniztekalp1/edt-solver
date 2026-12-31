@@ -3,7 +3,7 @@ use crate::problem::MipProblem;
 use crate::reformulate::Rat128;
 use crate::search::assign_pricing::{
     AssignPricingConfig, MasterBudgetSpec, enumerate_all_residual_types, lb_q_to_cert_min,
-    make_master_cfg, rat_upper_for_incumbent,
+    make_master_cfg, rat_upper_for_incumbent, remaining_work_cap,
 };
 use crate::search::assign_pricing_detect::{
     AssignmentModel, ModelCoverage, detect_assignment_structure,
@@ -69,6 +69,9 @@ fn run_standalone_step6(
     let (lb_q, pi, rc_stars) = cert;
     let (budget, lp_iters, seed) = budget_seed;
     let (best_inc_min, best_inc_sol, best_cert_min) = state;
+    if budget.is_stopped() {
+        return AssignPricingStage::HandedOffToSearch;
+    }
     let Some(im) = *best_inc_min else {
         return AssignPricingStage::HandedOffToSearch;
     };
@@ -83,7 +86,7 @@ fn run_standalone_step6(
     } else {
         raw_gap
     };
-    let (comp, pools, cnt) = enumerate_all_residual_types(model, pi, rc_stars, gap, cfg);
+    let (comp, pools, cnt) = enumerate_all_residual_types(model, pi, rc_stars, gap, cfg, budget);
     if !comp {
         return AssignPricingStage::ResidualIncomplete {
             residual_patterns: cnt,
@@ -122,6 +125,38 @@ fn run_standalone_step6(
     AssignPricingStage::HandedOffToSearch
 }
 
+fn run_standalone_step5(
+    prob: &MipProblem,
+    model: &AssignmentModel,
+    pools: &[Vec<PricedPattern>],
+    cfg: &AssignPricingConfig,
+    budget_seed: (Budget, &mut u64, u64),
+    inc: (&mut Option<f64>, &mut Option<Vec<f64>>),
+) {
+    let (budget, lp_iters, seed) = budget_seed;
+    let (best_inc_min, best_inc_sol) = inc;
+    let toggles = SolverToggles::default();
+    let Some(m_cfg) = make_master_cfg(
+        budget,
+        *lp_iters,
+        &toggles,
+        MasterBudgetSpec {
+            desired_work: cfg.rmp_work_cap,
+            time_frac: 0.3,
+            max_time_s: 5.0,
+            node_limit: Some(2_000),
+            cutoff: *best_inc_min,
+            seed: seed.wrapping_add(1),
+        },
+    ) else {
+        return;
+    };
+    let rmp_mip = build_master_mip(model, pools, "standalone_rmp");
+    let out = solve_master_mip(&rmp_mip, &m_cfg);
+    *lp_iters += out.stats.lp_iters;
+    try_update_incumbent(prob, model, pools, &out, best_inc_min, best_inc_sol);
+}
+
 #[must_use]
 pub fn run_assignment_pricing_standalone(
     prob: &MipProblem,
@@ -137,6 +172,21 @@ pub fn run_assignment_pricing_standalone(
     let mut best_cert_min: Option<f64> = None;
     let is_closed = |im: Option<f64>, cd: Option<f64>| matches!((im, cd), (Some(a), Some(b)) if certified_lattice_optimal(a, b, lattice));
 
+    let Some(cg_work) = (!budget.is_stopped())
+        .then(|| remaining_work_cap(budget, cfg.cg_work_cap))
+        .flatten()
+    else {
+        return Some(AssignPricingReport {
+            detected_coverage: model.coverage,
+            cg_iters: 0,
+            best_cert_lb_q: None,
+            best_cert_min_dual: None,
+            stage: AssignPricingStage::HandedOffToSearch,
+            incumbent_min_obj: best_inc_min,
+            incumbent_sol: best_inc_sol,
+        });
+    };
+
     let init_pool = seed_initial_columns(&model, best_inc_sol.as_deref());
     let (mut lp_iters, mut lp_tel) = (0u64, LpTelemetry::default());
     let cg = run_column_generation(
@@ -146,7 +196,7 @@ pub fn run_assignment_pricing_standalone(
             max_iters: cfg.max_cg_iters,
             max_pool_cols: cfg.max_pool_cols,
             top_k_per_type: 3,
-            work_cap: cfg.cg_work_cap,
+            work_cap: cg_work,
             seed,
             pricing_limits: cfg.pricing_limits,
         },
@@ -163,34 +213,18 @@ pub fn run_assignment_pricing_standalone(
     let stage = if is_closed(best_inc_min, best_cert_min) {
         AssignPricingStage::ClosedAtStep4
     } else {
-        let toggles = SolverToggles::default();
-        if let Some(m_cfg) = make_master_cfg(
-            budget,
-            lp_iters,
-            &toggles,
-            MasterBudgetSpec {
-                desired_work: cfg.rmp_work_cap,
-                time_frac: 0.3,
-                max_time_s: 5.0,
-                node_limit: Some(2_000),
-                cutoff: best_inc_min,
-                seed: seed.wrapping_add(1),
-            },
-        ) {
-            let rmp_mip = build_master_mip(&model, cg.pool.patterns_by_type(), "standalone_rmp");
-            let out = solve_master_mip(&rmp_mip, &m_cfg);
-            try_update_incumbent(
-                prob,
-                &model,
-                cg.pool.patterns_by_type(),
-                &out,
-                &mut best_inc_min,
-                &mut best_inc_sol,
-            );
-        }
+        run_standalone_step5(
+            prob,
+            &model,
+            cg.pool.patterns_by_type(),
+            cfg,
+            (budget, &mut lp_iters, seed),
+            (&mut best_inc_min, &mut best_inc_sol),
+        );
         if is_closed(best_inc_min, best_cert_min) {
             AssignPricingStage::ClosedAtStep5
-        } else if model.coverage == ModelCoverage::Complete
+        } else if !budget.is_stopped()
+            && model.coverage == ModelCoverage::Complete
             && let (Some(lb_q), Some(pi), Some(rc_stars)) = (
                 cg.best_lb_q,
                 cg.best_pi.as_deref(),

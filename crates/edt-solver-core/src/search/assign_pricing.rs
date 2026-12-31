@@ -106,18 +106,28 @@ pub(super) fn enumerate_all_residual_types(
     rc_stars: &[Rat128],
     gap: Rat128,
     cfg: &AssignPricingConfig,
+    budget: Budget,
 ) -> (bool, Vec<Vec<PricedPattern>>, usize) {
     let mut all_complete = true;
     let mut pools = Vec::with_capacity(model.machine_types.len());
     let mut total = 0usize;
     for (tid, mt) in model.machine_types.iter().enumerate() {
         let rem_cap = cfg.max_residual_patterns.saturating_sub(total);
-        if rem_cap == 0 {
+        if rem_cap == 0 || budget.is_stopped() {
             all_complete = false;
             pools.push(Vec::new());
             continue;
         }
-        match enumerate_residual_patterns(mt, pi, rc_stars[tid], gap, rem_cap, cfg.pricing_limits) {
+        let Some(type_work) = remaining_work_cap(budget, cfg.pricing_limits.work_cap) else {
+            all_complete = false;
+            pools.push(Vec::new());
+            continue;
+        };
+        let limits = PricingLimits {
+            work_cap: type_work,
+            ..cfg.pricing_limits
+        };
+        match enumerate_residual_patterns(mt, pi, rc_stars[tid], gap, rem_cap, limits) {
             ResidualEnumResult::Complete(pats) => {
                 total += pats.len();
                 pools.push(pats);
@@ -136,8 +146,13 @@ pub(super) fn enumerate_all_residual_types(
     )
 }
 
-fn remaining_work_cap(budget: Budget, desired: u64) -> Option<u64> {
-    match budget.work_limit() {
+pub(crate) fn remaining_work_cap(budget: Budget, desired: u64) -> Option<u64> {
+    let stop = crate::work::stop_at();
+    let ceiling = match (budget.work_limit(), (stop < u64::MAX).then_some(stop)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match ceiling {
         Some(lim) => {
             let rem = lim.saturating_sub(crate::work::current());
             (rem > 0).then_some(desired.min(rem))
@@ -337,6 +352,9 @@ fn run_step6_residual_master(
     cert: (Rat128, &[Rat128], &[Rat128]),
     cfg: &AssignPricingConfig,
 ) -> (bool, bool) {
+    if env.budget.is_stopped() {
+        return (false, false);
+    }
     let (best_lb_q, best_pi, best_rc_stars) = cert;
     let Some(inc_min) = st.inc.verified_min_obj() else {
         return (false, false);
@@ -353,7 +371,7 @@ fn run_step6_residual_master(
         raw_gap
     };
     let (complete, res_pools, _) =
-        enumerate_all_residual_types(model, best_pi, best_rc_stars, gap, cfg);
+        enumerate_all_residual_types(model, best_pi, best_rc_stars, gap, cfg, env.budget);
     if !complete {
         return (false, false);
     }
@@ -471,7 +489,8 @@ pub(super) fn run_root_assignment_pricing(
         return Some(finish_root_closed(env, st, iter, &snap, improved, true));
     }
 
-    if model.coverage == ModelCoverage::Complete
+    if !env.budget.is_stopped()
+        && model.coverage == ModelCoverage::Complete
         && let (Some(lb_q), Some(pi), Some(rc_stars)) = (
             cg.best_lb_q,
             cg.best_pi.as_deref(),
