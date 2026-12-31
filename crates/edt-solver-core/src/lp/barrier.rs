@@ -61,6 +61,33 @@ impl Default for BarrierConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CentralBarrierConfig {
+    pub max_iters: u32,
+    pub tol: f64,
+    pub max_factor_nnz: usize,
+    pub max_factor_flops: u64,
+    pub max_dense_cols: usize,
+    pub max_gondzio: usize,
+    pub use_scaling: bool,
+    pub budget: Budget,
+}
+
+impl Default for CentralBarrierConfig {
+    fn default() -> Self {
+        Self {
+            max_iters: 20,
+            tol: 1e-3,
+            max_factor_nnz: 2_500_000,
+            max_factor_flops: 250_000_000,
+            max_dense_cols: 64,
+            max_gondzio: 1,
+            use_scaling: true,
+            budget: Budget::unbounded(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarrierStatus {
     Optimal,
@@ -290,7 +317,7 @@ impl<'a> BarrierEngine<'a> {
         }
     }
 
-    fn compute_mehrotra_step(&mut self) -> (f64, f64) {
+    fn compute_mehrotra_step(&mut self, max_gondzio: usize) -> (f64, f64) {
         for j in 0..self.std_lp.n {
             self.r_xz[j] = -self.st.x[j] * self.st.z[j];
             self.r_sw[j] = if self.std_lp.has_upper[j] {
@@ -322,11 +349,12 @@ impl<'a> BarrierEngine<'a> {
         self.solve_kkt(false, KktTarget::Combined);
 
         let (mut ap_max, mut ad_max) = max_step_lengths(self.std_lp, &self.st, &self.dir);
-        let max_corr = if self.chol.factor_nnz() >= 50_000 {
+        let max_corr = (if self.chol.factor_nnz() >= 50_000 {
             2
         } else {
             1
-        };
+        })
+        .min(max_gondzio);
         for _ in 0..max_corr {
             if ap_max.min(ad_max) >= 0.92 {
                 break;
@@ -407,7 +435,87 @@ pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
     let Some(std_lp) = StdFormLp::from_scaled(&model) else {
         return fail_output(BarrierStatus::NumericalError, 0);
     };
-    let mut eng = match BarrierEngine::init(&std_lp, config.max_factor_nnz) {
+    run_barrier_loop(
+        lp,
+        &model,
+        &std_lp,
+        BarrierLoopParams {
+            max_iters: config.max_iters,
+            tol: config.tol,
+            max_factor_nnz: config.max_factor_nnz,
+            max_gondzio: 2,
+            budget: config.budget,
+            cancel_flag: config.cancel_flag.as_ref(),
+        },
+    )
+}
+
+/// Runs a deterministic, crossover-free, loose-tolerance, early-stopped Barrier pass gated
+/// up-front by symbolic normal-equation fill, flop count, and `max_dense_cols` before allocating
+/// any numeric Cholesky buffers.
+#[must_use]
+pub fn solve_barrier_central_point(lp: &LpProblem, config: &CentralBarrierConfig) -> BarrierOutput {
+    if lp.num_rows == 0 || lp.num_cols == 0 || lp.trivially_infeasible {
+        return fail_output(BarrierStatus::NumericalError, 0);
+    }
+    if config.budget.is_stopped() {
+        return fail_output(BarrierStatus::TimeLimit, 0);
+    }
+    let model = ScaledLpModel::from_lp_with_scaling(lp, config.use_scaling);
+    let Some(std_lp) = StdFormLp::from_scaled(&model) else {
+        return fail_output(BarrierStatus::NumericalError, 0);
+    };
+    let cost = match SparseCholesky::estimate_normal_eq_cost(
+        std_lp.m,
+        &std_lp.col_starts,
+        &std_lp.col_rows,
+        config.max_factor_nnz,
+    ) {
+        Ok(c) => c,
+        Err(CholeskyError::FactorTooLarge) => return fail_output(BarrierStatus::FactorTooLarge, 0),
+        Err(_) => return fail_output(BarrierStatus::NumericalError, 0),
+    };
+    if cost.l_nnz > config.max_factor_nnz
+        || cost.est_flops > config.max_factor_flops
+        || cost.dense_cols > config.max_dense_cols
+    {
+        return fail_output(BarrierStatus::FactorTooLarge, 0);
+    }
+    if config.budget.is_stopped() {
+        return fail_output(BarrierStatus::TimeLimit, 0);
+    }
+    run_barrier_loop(
+        lp,
+        &model,
+        &std_lp,
+        BarrierLoopParams {
+            max_iters: config.max_iters,
+            tol: config.tol,
+            max_factor_nnz: config.max_factor_nnz,
+            max_gondzio: config.max_gondzio,
+            budget: config.budget,
+            cancel_flag: None,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct BarrierLoopParams<'a> {
+    max_iters: u32,
+    tol: f64,
+    max_factor_nnz: usize,
+    max_gondzio: usize,
+    budget: Budget,
+    cancel_flag: Option<&'a Arc<AtomicBool>>,
+}
+
+fn run_barrier_loop(
+    lp: &LpProblem,
+    model: &ScaledLpModel,
+    std_lp: &StdFormLp,
+    params: BarrierLoopParams<'_>,
+) -> BarrierOutput {
+    let mut eng = match BarrierEngine::init(std_lp, params.max_factor_nnz) {
         Ok(e) => e,
         Err(status) => return fail_output(status, 0),
     };
@@ -416,17 +524,17 @@ pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
     let mut best_xy: Option<(Vec<f64>, Vec<f64>, [f64; 3])> = None;
     let mut stall_iters = 0u32;
 
-    for iter in 0..config.max_iters {
-        if is_stopped(config) {
-            return finish_from_best(lp, &model, &std_lp, BarrierStatus::TimeLimit, iter, best_xy);
+    for iter in 0..params.max_iters {
+        if is_stopped(params.budget, params.cancel_flag) {
+            return finish_from_best(lp, model, std_lp, BarrierStatus::TimeLimit, iter, best_xy);
         }
         eng.compute_residuals();
         let max_err = eng.res.p_rel.max(eng.res.d_rel).max(eng.res.gap_rel);
         if !max_err.is_finite() || !eng.res.mu.is_finite() || eng.res.mu > DIVERGE_LIMIT {
             return finish_from_best(
                 lp,
-                &model,
-                &std_lp,
+                model,
+                std_lp,
                 BarrierStatus::NumericalError,
                 iter,
                 best_xy,
@@ -444,8 +552,8 @@ pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
             stall_iters += 1;
         }
 
-        if max_err < config.tol || (iter >= 20 && max_err < config.tol * 10.0 && stall_iters >= 4) {
-            let point = std_lp.recover_point(lp, &model, &eng.st.x, &eng.st.y);
+        if max_err < params.tol || (iter >= 20 && max_err < params.tol * 10.0 && stall_iters >= 4) {
+            let point = std_lp.recover_point(lp, model, &eng.st.x, &eng.st.y);
             return BarrierOutput {
                 status: BarrierStatus::Optimal,
                 point: Some(point),
@@ -458,15 +566,15 @@ pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
         if (stall_iters >= 12 && max_err > 1e-4) || !eng.factor_system() {
             return finish_from_best(
                 lp,
-                &model,
-                &std_lp,
+                model,
+                std_lp,
                 BarrierStatus::NumericalError,
                 iter,
                 best_xy,
             );
         }
 
-        let (alpha_p, alpha_d) = eng.compute_mehrotra_step();
+        let (alpha_p, alpha_d) = eng.compute_mehrotra_step(params.max_gondzio);
         if !alpha_p.is_finite() || !alpha_d.is_finite() || (alpha_p <= 1e-12 && alpha_d <= 1e-12) {
             stall_iters += 2;
             eng.reg_d = (eng.reg_d * 10.0).min(1e-6);
@@ -478,21 +586,18 @@ pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
 
     finish_from_best(
         lp,
-        &model,
-        &std_lp,
+        model,
+        std_lp,
         BarrierStatus::IterationLimit,
-        config.max_iters,
+        params.max_iters,
         best_xy,
     )
 }
 
-fn is_stopped(config: &BarrierConfig) -> bool {
-    config.budget.is_time_exceeded()
+fn is_stopped(budget: Budget, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
+    budget.is_time_exceeded()
         || crate::work::stop_reached()
-        || config
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn fail_output(status: BarrierStatus, iters: u32) -> BarrierOutput {
@@ -636,5 +741,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn central_barrier_respects_cost_gate_and_converges() {
+        let lp = make_mixed_lp(ObjSense::Minimize);
+        let cost = estimate_normal_eq_cost(&lp, true, 100_000);
+        assert!(cost.is_some());
+        let Some(cost) = cost else {
+            return;
+        };
+
+        let blocked = solve_barrier_central_point(
+            &lp,
+            &CentralBarrierConfig {
+                max_factor_flops: cost.est_flops.saturating_sub(1),
+                ..CentralBarrierConfig::default()
+            },
+        );
+        assert_eq!(blocked.status, BarrierStatus::FactorTooLarge);
+        assert_eq!(blocked.iters, 0);
+        assert!(blocked.point.is_none());
+
+        let ok = solve_barrier_central_point(&lp, &CentralBarrierConfig::default());
+        assert_eq!(ok.status, BarrierStatus::Optimal);
+        assert!(ok.point.is_some());
+        assert!(ok.primal_rel_err < 1e-3);
     }
 }

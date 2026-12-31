@@ -210,6 +210,7 @@ pub(super) struct RootIterData {
     pub(super) root_lp_iters: u64,
     pub(super) initial_incumbent: Option<f64>,
     pub(super) pre_cut_primal: Option<Vec<f64>>,
+    pub(super) central_primal: Option<Vec<f64>>,
     pub(super) rins: super::rins_two_round::RootRins,
 }
 
@@ -401,41 +402,49 @@ fn run_pre_lp_phase(
     try_finish_pre_lp_trivial_optimal(env, st, lean_lp)
 }
 
+fn setup_root_symmetry(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &mut LpProblem,
+    restart_idx: u32,
+) -> Result<SymmetryData, Box<SearchOutput>> {
+    if !env.config.toggles.is_enabled(Component::Symmetry) {
+        return Ok(SymmetryData::default());
+    }
+    let sym_mark = ProfileMark::start();
+    let sym_res = detect_and_apply_root_symmetry(
+        &st.reduced,
+        lp,
+        &st.map,
+        st.debug_sol.as_ref(),
+        &mut st.init_conflicts,
+    );
+    st.metrics
+        .profiler
+        .record(ProfileComponent::SymmetryProp, sym_mark);
+    let Ok((sym, sym_fixed)) = sym_res else {
+        return Err(finish_root_infeasible(st, restart_idx));
+    };
+    let n = st.reduced.num_vars();
+    if restart_idx == 0 && sym_fixed >= 16 && (sym_fixed * 10 >= n || sym_fixed >= 64) {
+        try_root_symmetry_represolve(env, st, lp, sym)
+    } else {
+        Ok(sym)
+    }
+}
+
 fn solve_root_lp_phase(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     restart_idx: u32,
 ) -> Result<RootIterData, Box<SearchOutput>> {
     let setup_mark = ProfileMark::start();
-    let n = st.reduced.num_vars();
     let mut lp = LpProblem::from_mip(&st.reduced, None, None);
     crate::work::add((lp.num_rows + lp.num_cols + lp.row_vals.len()).max(1) as u64);
     st.metrics
         .profiler
         .record(ProfileComponent::RootSetup, setup_mark);
-    let symmetry = if env.config.toggles.is_enabled(Component::Symmetry) {
-        let sym_mark = ProfileMark::start();
-        let sym_res = detect_and_apply_root_symmetry(
-            &st.reduced,
-            &mut lp,
-            &st.map,
-            st.debug_sol.as_ref(),
-            &mut st.init_conflicts,
-        );
-        st.metrics
-            .profiler
-            .record(ProfileComponent::SymmetryProp, sym_mark);
-        let Ok((sym, sym_fixed)) = sym_res else {
-            return Err(finish_root_infeasible(st, restart_idx));
-        };
-        if restart_idx == 0 && sym_fixed >= 16 && (sym_fixed * 10 >= n || sym_fixed >= 64) {
-            try_root_symmetry_represolve(env, st, &mut lp, sym)?
-        } else {
-            sym
-        }
-    } else {
-        SymmetryData::default()
-    };
+    let symmetry = setup_root_symmetry(env, st, &mut lp, restart_idx)?;
     let n = st.reduced.num_vars();
     let setup2_mark = ProfileMark::start();
     let lean_lp = lp.clone();
@@ -462,7 +471,8 @@ fn solve_root_lp_phase(
     let (root_work0, root_lp_iters0, root_t0) =
         (crate::work::current(), st.metrics.lp_iters, Timer::start());
     let seed = env.config.seed.wrapping_add(u64::from(restart_idx) * 1009);
-    let (lean_solver, mut root_sol) = solve_root_lp_dispatch(env, st, &lean_lp, seed);
+    let (lean_solver, mut root_sol, central_primal) =
+        solve_root_lp_dispatch(env, st, &lean_lp, seed);
     st.metrics.root_lp_s += root_t0.elapsed_s();
     let root_lp_work = crate::work::current().saturating_sub(root_work0);
     let root_lp_iters = st
@@ -486,9 +496,14 @@ fn solve_root_lp_phase(
 
     let lp_solver = lean_solver.clone();
     let t = &env.config.toggles;
-    let pre_cut_primal = (t.is_enabled(Component::RinsSubmip)
-        && t.rins_two_round_config().use_pre_cut_lp)
+    let rinc = t.rins_two_round_config();
+    let pre_cut_primal = (t.is_enabled(Component::RinsSubmip) && rinc.use_pre_cut_lp)
         .then(|| root_sol.primal.clone());
+    let rins_cap = rinc.round_work_cap.max(
+        root_lp_work
+            .saturating_mul(6)
+            .clamp(20_000_000, 120_000_000),
+    );
     Ok(RootIterData {
         lp,
         lean_lp,
@@ -504,13 +519,8 @@ fn solve_root_lp_phase(
         root_lp_iters,
         initial_incumbent: st.inc.verified_min_obj(),
         pre_cut_primal,
-        rins: super::rins_two_round::RootRins::new(
-            t.rins_two_round_config().round_work_cap.max(
-                root_lp_work
-                    .saturating_mul(6)
-                    .clamp(20_000_000, 120_000_000),
-            ),
-        ),
+        central_primal,
+        rins: super::rins_two_round::RootRins::new(rins_cap),
     })
 }
 

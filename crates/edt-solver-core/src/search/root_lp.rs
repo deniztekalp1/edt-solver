@@ -3,6 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::budget::{Budget, is_interrupted};
+use crate::lp::crossover::solve_lp_barrier_with_crossover_and_point;
 use crate::lp::{
     DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus,
     solve_lp_barrier_with_crossover_profiled,
@@ -43,15 +44,15 @@ pub(super) fn solve_root_lp_dispatch(
     st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
     seed: u64,
-) -> (DualSimplexSolver, LpSolution) {
+) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
     let barrier_enabled = env.config.toggles.is_enabled(Component::Barrier);
     if env.config.lp_method == LpMethod::Barrier && barrier_enabled {
         let cfg = root_lp_config(env.budget, st.metrics.lp_iters, seed, None);
-        let (mut solver, sol) =
-            solve_lp_barrier_with_crossover_profiled(lean_lp, &cfg, &mut st.metrics.profiler);
+        let (mut solver, sol, central_pt) =
+            solve_lp_barrier_with_crossover_and_point(lean_lp, &cfg, &mut st.metrics.profiler);
         st.metrics.lp_iters += sol.iters;
         st.metrics.telemetry.lp.merge(&solver.take_telemetry());
-        return (solver, sol);
+        return (solver, sol, central_pt);
     }
 
     if should_run_concurrent_root_race(
@@ -61,10 +62,13 @@ pub(super) fn solve_root_lp_dispatch(
         barrier_enabled,
         lean_lp.row_vals.len(),
     ) {
-        return solve_root_lp_concurrent_race(lean_lp, env.budget, seed, &mut st.metrics);
+        let (solver, sol) =
+            solve_root_lp_concurrent_race(lean_lp, env.budget, seed, &mut st.metrics);
+        return (solver, sol, None);
     }
 
-    solve_root_lp_with_recovery(lean_lp, env.budget, seed, &mut st.metrics)
+    let (solver, sol) = solve_root_lp_with_recovery(lean_lp, env.budget, seed, &mut st.metrics);
+    (solver, sol, None)
 }
 
 fn root_lp_config(
