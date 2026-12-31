@@ -3,6 +3,7 @@
 use crate::budget::{Budget, Timer};
 use crate::presolve::clique_strengthen::run_clique_strengthen_presolve;
 use crate::presolve::cliques::run_clique_presolve;
+use crate::presolve::disj_simplify::run_disj_simplify_presolve;
 use crate::presolve::implications::run_implication_presolve;
 use crate::presolve::integer_div::run_integer_div_presolve;
 use crate::presolve::probing::run_binary_probing;
@@ -104,6 +105,10 @@ pub(super) struct RoundTrack {
     pub(super) nnz: NnzTrack,
     pub(super) scale: usize,
     pub(super) gf2_done: bool,
+    pub(super) disj_simplify_runs: u8,
+    pub(super) last_disj_sig: Option<StateSig>,
+    pub(super) paired_probe_runs: u8,
+    pub(super) last_paired_probe_sig: Option<StateSig>,
     pub(super) int_div_subsys_runs: u8,
     pub(super) last_int_div_subsys_sig: Option<(usize, usize, usize)>,
     pub(super) sparsify_runs: u8,
@@ -141,6 +146,10 @@ impl RoundTrack {
             nnz: NnzTrack::new(st),
             scale,
             gf2_done: false,
+            disj_simplify_runs: 0,
+            last_disj_sig: None,
+            paired_probe_runs: 0,
+            last_paired_probe_sig: None,
             int_div_subsys_runs: 0,
             last_int_div_subsys_sig: None,
             sparsify_runs: 0,
@@ -331,10 +340,12 @@ where
                 | "gf2"
                 | "integer_div"
                 | "implications"
+                | "disj_simplify"
                 | "row_enum"
                 | "cliques"
                 | "clique_strengthen"
                 | "probing"
+                | "paired_probe"
         );
         if defer {
             if struct_changed || bounds_changed {
@@ -457,6 +468,22 @@ pub(super) fn run_integer_div_deep_pass(
         track.int_div_subsys_runs += 1;
         track.last_int_div_subsys_sig = Some(dom_sig(st));
     }
+    r
+}
+
+pub(super) fn run_disj_simplify_deep_pass(
+    st: &mut PresolveState<'_>,
+    budget: Budget,
+    track: &mut RoundTrack,
+) -> PassResult {
+    if track.disj_simplify_runs >= 2 || track.last_disj_sig == Some(state_sig(st)) {
+        return PassResult::Unchanged;
+    }
+    track.disj_simplify_runs += 1;
+    let r = timed_pass(st, "disj_simplify", &mut track.nnz, |s| {
+        run_disj_simplify_presolve(s, budget)
+    });
+    track.last_disj_sig = Some(state_sig(st));
     r
 }
 
