@@ -18,7 +18,7 @@ use crate::search::submip::{
     SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rens_submip,
 };
 use crate::search::telemetry::{
-    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
+    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic, run_recorded_named_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
 use crate::search::types::IncumbentTracker;
@@ -105,10 +105,25 @@ where
     F: FnOnce(&HeurCtx<'_>, &mut DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
     let (comp, src) = comp_src;
+    run_node_heur_with_ctx_named(env, st, (comp, comp.as_str(), src), n, opts, f)
+}
+
+fn run_node_heur_with_ctx_named<F>(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    comp_src: (Component, &str, &str),
+    n: &NodeHeurInput<'_>,
+    opts: (Budget, u64, Option<f64>, u64),
+    f: F,
+) -> bool
+where
+    F: FnOnce(&HeurCtx<'_>, &mut DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
+{
+    let (comp, tel_name, src) = comp_src;
     let (budget, seed, best_min_obj, max_repair_iters) = opts;
     let hctx = tree_heur_ctx(st, n.safe_min_dual);
-    run_recorded_heuristic(
-        comp,
+    run_recorded_named_heuristic(
+        tel_name,
         env.config.toggles.is_enabled(comp),
         hctx,
         &mut st.metrics,
@@ -373,10 +388,10 @@ fn exec_missing_feas_dive_or_fp(
             .sub_budget_with_work(f64::INFINITY, IN_TREE_FP_WORK_CAP);
         let _work_guard = crate::work::WorkStopGuard::new(IN_TREE_FP_WORK_CAP);
         let opts = (budget, seed, None, 800);
-        run_node_heur_with_ctx(
+        run_node_heur_with_ctx_named(
             env,
             st,
-            (Component::Diving, "tree:feas_pump"),
+            (Component::Diving, "feas_pump", "tree:feas_pump"),
             n,
             opts,
             |ctx, s, it| try_feasibility_pump(ctx, s, 30, it),

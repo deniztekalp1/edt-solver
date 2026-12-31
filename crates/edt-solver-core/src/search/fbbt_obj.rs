@@ -568,7 +568,10 @@ impl TreeState<'_, '_> {
                 paranoia_assert_node_not_pruned(dbg_better.is_some(), label);
                 self.metrics.telemetry.search.obj_prop_pruned += 1;
                 let rem = self.total_open_nodes() as u64 + self.unresolved_nodes.len() as u64;
-                self.metrics.telemetry.search.nodes_pruned_bound += rem.max(1);
+                self.metrics
+                    .telemetry
+                    .search
+                    .record_bound_prune(crate::stats::BoundPruneSite::Other, rem.max(1));
                 self.metrics.telemetry.search.unresolved_nodes_fathomed +=
                     self.unresolved_nodes.len() as u64;
                 self.clear_all_open_nodes();

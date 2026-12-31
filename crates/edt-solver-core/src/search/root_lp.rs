@@ -410,7 +410,10 @@ pub(super) fn finish_root_bound_closed_impl(
             );
         }
     }
-    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    st.metrics
+        .telemetry
+        .search
+        .record_bound_prune(crate::stats::BoundPruneSite::LpOpt, 1);
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     let status = st.inc.fathomed_status();
     let proven_min = st.inc.verified_min_obj().map(|inc_min| {
@@ -438,7 +441,10 @@ pub(super) fn finish_root_dual_cutoff(
     lp: &LpProblem,
     sol: &LpSolution,
 ) -> Box<SearchOutput> {
-    st.metrics.telemetry.search.nodes_pruned_bound += 1;
+    st.metrics
+        .telemetry
+        .search
+        .record_bound_prune(crate::stats::BoundPruneSite::LpCutoff, 1);
     if st.inc.primal_bound().is_some() {
         st.metrics.telemetry.search.pruned_tree_weight = 1.0;
         let status = st.inc.fathomed_status();

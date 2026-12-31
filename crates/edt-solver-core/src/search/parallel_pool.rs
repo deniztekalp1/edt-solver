@@ -17,7 +17,7 @@ pub(super) use crate::search::tree_cuts::{
 use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
-use crate::stats::{LpEpochTelemetry, LpTelemetry};
+use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry};
 use crate::types::PrimalBound;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -165,7 +165,7 @@ impl StepNodeMeta {
 pub(super) enum OptimalStepOutcome {
     LeafUnresolved(f64),
     IntegralLeaf(Vec<f64>),
-    PrunedByBound,
+    PrunedByBound(BoundPruneSite),
     AllIntegralUnresolved(f64),
     Branched(SearchNode),
 }

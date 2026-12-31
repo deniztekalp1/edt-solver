@@ -86,6 +86,16 @@ pub enum RootCutStopReason {
     LpRollback,
 }
 
+/// Site where a B&B node was pruned by objective bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundPruneSite {
+    Queue,
+    LpCutoff,
+    LpOpt,
+    StrongBranch,
+    Other,
+}
+
 /// Branch-and-Bound tree search telemetry counters and root-bound progression.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct SearchTelemetry {
@@ -111,6 +121,16 @@ pub struct SearchTelemetry {
     pub strong_branch_time_s: f64,
     #[serde(default)]
     pub nodes_pruned_bound: u64,
+    #[serde(default)]
+    pub nodes_pruned_bound_queue: u64,
+    #[serde(default)]
+    pub nodes_pruned_bound_lp_cutoff: u64,
+    #[serde(default)]
+    pub nodes_pruned_bound_lp_opt: u64,
+    #[serde(default)]
+    pub nodes_pruned_bound_sb: u64,
+    #[serde(default)]
+    pub nodes_pruned_bound_other: u64,
     #[serde(default)]
     pub nodes_pruned_infeasible: u64,
     #[serde(default)]
@@ -139,6 +159,42 @@ pub struct SearchTelemetry {
     pub root_rc_multi_dual_fixings: u64,
     #[serde(default)]
     pub pruned_tree_weight: f64,
+}
+
+impl SearchTelemetry {
+    #[inline]
+    pub fn record_bound_prune(&mut self, site: BoundPruneSite, count: u64) {
+        self.nodes_pruned_bound = self.nodes_pruned_bound.saturating_add(count);
+        match site {
+            BoundPruneSite::Queue => {
+                self.nodes_pruned_bound_queue = self.nodes_pruned_bound_queue.saturating_add(count);
+            }
+            BoundPruneSite::LpCutoff => {
+                self.nodes_pruned_bound_lp_cutoff =
+                    self.nodes_pruned_bound_lp_cutoff.saturating_add(count);
+            }
+            BoundPruneSite::LpOpt => {
+                self.nodes_pruned_bound_lp_opt =
+                    self.nodes_pruned_bound_lp_opt.saturating_add(count);
+            }
+            BoundPruneSite::StrongBranch => {
+                self.nodes_pruned_bound_sb = self.nodes_pruned_bound_sb.saturating_add(count);
+            }
+            BoundPruneSite::Other => {
+                self.nodes_pruned_bound_other = self.nodes_pruned_bound_other.saturating_add(count);
+            }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn nodes_pruned_bound_sites_sum(&self) -> u64 {
+        self.nodes_pruned_bound_queue
+            + self.nodes_pruned_bound_lp_cutoff
+            + self.nodes_pruned_bound_lp_opt
+            + self.nodes_pruned_bound_sb
+            + self.nodes_pruned_bound_other
+    }
 }
 
 /// Per-heuristic effectiveness counters.

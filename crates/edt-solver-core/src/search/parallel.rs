@@ -16,7 +16,7 @@ use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::maybe_separate_tree_cuts_parallel;
 use crate::search::types::SearchNode;
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
-use crate::stats::SolveStatus;
+use crate::stats::{BoundPruneSite, SolveStatus};
 
 fn assign_node_id(st: &mut TreeState<'_, '_>, node: &mut SearchNode) {
     if node.id == NodeId(0) {
@@ -80,11 +80,17 @@ fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
             return Some(p_node);
         }
         st.record_pruned_node_weight(p_node.depth);
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(BoundPruneSite::Queue, 1);
     }
     let top = st.open_nodes.pop()?;
     if st.inc.bound_fathoms(top.dual_bound) {
-        st.metrics.telemetry.search.nodes_pruned_bound += 1 + st.open_nodes.len() as u64;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(BoundPruneSite::Queue, 1 + st.open_nodes.len() as u64);
         st.record_pruned_node_weight(top.depth);
         while let Some(n2) = st.open_nodes.pop() {
             st.record_pruned_node_weight(n2.depth);
@@ -110,7 +116,10 @@ fn fill_virtual_slots(
                 continue;
             }
             st.record_pruned_node_weight(node.depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.metrics
+                .telemetry
+                .search
+                .record_bound_prune(BoundPruneSite::Queue, 1);
             st.carry_steps[v] = 0;
         }
         if let Some(node) = pop_next_open_node(st) {
@@ -307,7 +316,10 @@ fn merge_single_step(
         }
         SlotStepKind::CutoffPruned => {
             st.record_pruned_node_weight(step.depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.metrics
+                .telemetry
+                .search
+                .record_bound_prune(BoundPruneSite::Other, 1);
             false
         }
         SlotStepKind::LpInfeasible {
@@ -415,15 +427,18 @@ fn merge_optimal_step(
             st.metrics.telemetry.search.nodes_integral += 1;
             false
         }
-        OptimalStepOutcome::PrunedByBound => {
+        OptimalStepOutcome::PrunedByBound(site) => {
             st.record_pruned_node_weight(depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
+            st.metrics.telemetry.search.record_bound_prune(site, 1);
             false
         }
         OptimalStepOutcome::Branched(mut sibling) => {
             if st.inc.bound_fathoms(sibling.dual_bound) {
                 st.record_pruned_node_weight(sibling.depth);
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                st.metrics
+                    .telemetry
+                    .search
+                    .record_bound_prune(BoundPruneSite::Queue, 1);
             } else {
                 assign_node_id(st, &mut sibling);
                 st.push_open_node(sibling);
@@ -443,7 +458,10 @@ fn store_carried_plunge(
     assign_node_id(st, &mut carry);
     if st.inc.bound_fathoms(carry.dual_bound) {
         st.record_pruned_node_weight(carry.depth);
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(BoundPruneSite::Queue, 1);
         st.carry_steps[slot_idx] = 0;
         return;
     }

@@ -12,7 +12,8 @@ use crate::search::leaf::{
 };
 use crate::search::node_lp::{
     SerialPop, build_node_lp_config, handle_serial_fbbt_infeasible, handle_serial_lp_infeasible,
-    pop_next_serial_node, push_serial_domain_fixed, serial_lp_stop_reason, solve_serial_node_lp,
+    lp_bound_prune_site, pop_next_serial_node, push_serial_domain_fixed, record_serial_bound_prune,
+    record_serial_infeas_prune, serial_lp_stop_reason, solve_serial_node_lp,
 };
 use crate::search::plunge_cache::{DomainProp, NodeBoundsInit, PropStateSnap};
 use crate::search::restart::{
@@ -27,6 +28,7 @@ use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
 };
 use crate::search::{LoopControl, TreeEnv, TreeState};
+use crate::stats::BoundPruneSite;
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -54,13 +56,11 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         NodeBoundsInit::Full => None,
         NodeBoundsInit::Incremental(ctx) => Some(ctx),
         NodeBoundsInit::DirectInfeasible { from_cutoff } => {
-            st.record_pruned_node_weight(node.depth);
             if from_cutoff {
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
+                record_serial_bound_prune(st, node.depth, BoundPruneSite::Other);
             } else {
-                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+                record_serial_infeas_prune(st, node.depth);
             }
-            st.plunge_steps = 0;
             return LoopControl::Continue;
         }
     };
@@ -87,9 +87,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
             }
             DomainProp::CutoffPruned => {
                 paranoia_assert_node_not_pruned(dbg_in_node, "node_obj_cutoff_pruned");
-                st.record_pruned_node_weight(node.depth);
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
-                st.plunge_steps = 0;
+                record_serial_bound_prune(st, node.depth, BoundPruneSite::Other);
                 return LoopControl::Continue;
             }
         };
@@ -148,9 +146,7 @@ fn dispatch_serial_lp_result(
     match lp_sol.status {
         LpStatus::Infeasible if cutoff_tightened => {
             paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible_after_obj_prop");
-            st.record_pruned_node_weight(node.depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            st.plunge_steps = 0;
+            record_serial_bound_prune(st, node.depth, BoundPruneSite::Other);
             LoopControl::Continue
         }
         LpStatus::Infeasible => {
@@ -265,17 +261,13 @@ fn handle_serial_integral_leaf(
         }
         IntegralLeafOutcome::Infeasible => {
             paranoia_assert_node_not_pruned(dbg_in_node, "integral_leaf_unscaled_infeasible");
-            st.record_pruned_node_weight(depth);
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            st.plunge_steps = 0;
+            record_serial_infeas_prune(st, depth);
             Some(LoopControl::Continue)
         }
         IntegralLeafOutcome::PrunedByBound(db) => {
             *node_safe_min_dual = (*node_safe_min_dual).max(db);
             paranoia_assert_node_not_pruned(dbg_in_node, "integral_leaf_safe_dual_cutoff");
-            st.record_pruned_node_weight(depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            st.plunge_steps = 0;
+            record_serial_bound_prune(st, depth, BoundPruneSite::LpOpt);
             Some(LoopControl::Continue)
         }
         IntegralLeafOutcome::Fractional {
@@ -294,9 +286,7 @@ fn handle_serial_integral_leaf(
                 env.obj_is_integral,
             );
             if st.inc.bound_fathoms(*node_safe_min_dual) {
-                st.record_pruned_node_weight(depth);
-                st.metrics.telemetry.search.nodes_pruned_bound += 1;
-                st.plunge_steps = 0;
+                record_serial_bound_prune(st, depth, BoundPruneSite::LpOpt);
                 return Some(LoopControl::Continue);
             }
             None
@@ -337,15 +327,11 @@ fn apply_serial_tree_cuts(
     ) {
         TreeSepAction::None => None,
         TreeSepAction::PrunedInfeasible => {
-            st.record_pruned_node_weight(node.depth);
-            st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            st.plunge_steps = 0;
+            record_serial_infeas_prune(st, node.depth);
             Some(LoopControl::Continue)
         }
         TreeSepAction::PrunedByBound => {
-            st.record_pruned_node_weight(node.depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            st.plunge_steps = 0;
+            record_serial_bound_prune(st, node.depth, lp_bound_prune_site(lp_sol.status));
             Some(LoopControl::Continue)
         }
         TreeSepAction::Tightened => {
@@ -433,9 +419,7 @@ fn process_optimal_serial_node(
 
     record_serial_node_lp_obs(env, st, node, &lp_sol, node_lp_min_obj, cut_free_fallback);
     if lp_sol.status == LpStatus::DualCutoff || st.inc.bound_fathoms(node_safe_min_dual) {
-        st.record_pruned_node_weight(node.depth);
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
-        st.plunge_steps = 0;
+        record_serial_bound_prune(st, node.depth, lp_bound_prune_site(lp_sol.status));
         return LoopControl::Continue;
     }
 
@@ -470,9 +454,7 @@ fn process_optimal_serial_node(
         let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol);
         st.fathom_unresolved_nodes();
         if pruned {
-            st.record_pruned_node_weight(node.depth);
-            st.metrics.telemetry.search.nodes_pruned_bound += 1;
-            st.plunge_steps = 0;
+            record_serial_bound_prune(st, node.depth, BoundPruneSite::LpOpt);
             return LoopControl::Continue;
         }
     }
@@ -553,14 +535,11 @@ fn apply_serial_branch_decision(
     match decision {
         BranchDecision::Infeasible { from_cutoff } => {
             paranoia_assert_node_not_pruned(dbg_in_node, "sb_both_pruned");
-            st.record_pruned_node_weight(depth);
-            let cnt = if from_cutoff {
-                &mut st.metrics.telemetry.search.nodes_pruned_bound
+            if from_cutoff {
+                record_serial_bound_prune(st, depth, BoundPruneSite::StrongBranch);
             } else {
-                &mut st.metrics.telemetry.search.nodes_pruned_infeasible
-            };
-            *cnt += 1;
-            st.plunge_steps = 0;
+                record_serial_infeas_prune(st, depth);
+            }
             LoopControl::Continue
         }
         BranchDecision::AllIntegral => {

@@ -177,7 +177,10 @@ pub(super) fn try_serial_local_rc_fix(
             (&st.root_lb, &st.root_ub),
         );
         paranoia_assert_node_not_pruned(dbg_in_node && still_better, "node_local_rc_infeas");
-        st.metrics.telemetry.search.nodes_pruned_bound += 1;
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(crate::stats::BoundPruneSite::Other, 1);
         if !st.maybe_propagate_global_units() {
             st.open_nodes.clear();
             st.active_plunge = None;
