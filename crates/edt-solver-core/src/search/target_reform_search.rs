@@ -1,5 +1,3 @@
-//! Complete projected feasibility search with canonical orbit merging and bitset pruning.
-
 #[path = "target_reform_search_multi.rs"]
 mod multi;
 
@@ -8,16 +6,15 @@ use crate::search::target_reform_detect::{CrossLinearRow, PairImplication};
 use crate::search::target_reform_enum::BlockPattern;
 use std::collections::BTreeMap;
 
-/// Compact deterministic bitset backed by `Vec<u64>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BitSet {
+pub(crate) struct BitSet {
     words: Vec<u64>,
     len: usize,
 }
 
 impl BitSet {
     #[must_use]
-    pub fn new_empty(len: usize) -> Self {
+    pub(crate) fn new_empty(len: usize) -> Self {
         Self {
             words: vec![0; len.div_ceil(64)],
             len,
@@ -25,7 +22,7 @@ impl BitSet {
     }
 
     #[must_use]
-    pub fn new_all(len: usize) -> Self {
+    pub(crate) fn new_all(len: usize) -> Self {
         let mut words = vec![u64::MAX; len.div_ceil(64)];
         let rem = len % 64;
         if rem != 0
@@ -37,42 +34,42 @@ impl BitSet {
     }
 
     #[inline]
-    pub fn set(&mut self, idx: usize) {
+    pub(crate) fn set(&mut self, idx: usize) {
         self.words[idx / 64] |= 1_u64 << (idx % 64);
     }
 
     #[inline]
-    pub fn clear(&mut self, idx: usize) {
+    pub(crate) fn clear(&mut self, idx: usize) {
         self.words[idx / 64] &= !(1_u64 << (idx % 64));
     }
 
     #[inline]
     #[must_use]
-    pub fn test(&self, idx: usize) -> bool {
+    pub(crate) fn test(&self, idx: usize) -> bool {
         ((self.words[idx / 64] >> (idx % 64)) & 1) != 0
     }
 
     #[inline]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|&w| w == 0)
     }
 
     #[inline]
     #[must_use]
-    pub fn count_ones(&self) -> usize {
+    pub(crate) fn count_ones(&self) -> usize {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     #[inline]
-    pub fn and_assign(&mut self, other: &Self) {
+    pub(crate) fn and_assign(&mut self, other: &Self) {
         for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
             *a &= b;
         }
     }
 
     #[inline]
-    pub fn and_not_assign(&mut self, other: &Self) {
+    pub(crate) fn and_not_assign(&mut self, other: &Self) {
         for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
             *a &= !b;
         }
@@ -80,7 +77,7 @@ impl BitSet {
 
     #[inline]
     #[must_use]
-    pub fn and_count(&self, other: &Self) -> usize {
+    pub(crate) fn and_count(&self, other: &Self) -> usize {
         self.words
             .iter()
             .zip(other.words.iter())
@@ -89,7 +86,7 @@ impl BitSet {
     }
 
     #[must_use]
-    pub fn and_clone(&self, other: &Self) -> Self {
+    pub(crate) fn and_clone(&self, other: &Self) -> Self {
         let words = self
             .words
             .iter()
@@ -102,7 +99,7 @@ impl BitSet {
         }
     }
 
-    pub fn for_each_one(&self, mut f: impl FnMut(usize)) {
+    pub(crate) fn for_each_one(&self, mut f: impl FnMut(usize)) {
         for (wi, &word) in self.words.iter().enumerate() {
             let mut w = word;
             let base = wi * 64;
@@ -115,40 +112,33 @@ impl BitSet {
     }
 
     #[must_use]
-    pub fn collect_ones(&self) -> Vec<usize> {
+    pub(crate) fn collect_ones(&self) -> Vec<usize> {
         let mut out = Vec::with_capacity(self.count_ones());
         self.for_each_one(|idx| out.push(idx));
         out
     }
 }
 
-/// Symmetry orbit of indistinguishable blocks in the projected master problem.
 #[derive(Debug, Clone)]
-pub struct Orbit {
-    pub multiplicity: usize,
-    pub block_ids: Vec<usize>,
-    pub num_patterns: usize,
-    pub orig_pat_indices: Vec<Vec<usize>>,
+pub(super) struct Orbit {
+    pub(super) block_ids: Vec<usize>,
+    pub(super) num_patterns: usize,
+    pub(super) orig_pat_indices: Vec<Vec<usize>>,
 }
 
-/// Result of exact projected feasibility search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectedSearchResult {
-    /// Feasible assignment: `out[block_id]` is the index into `block_patterns[block_id]`.
     Feasible(Vec<usize>),
-    /// Exhaustively proven infeasible.
     Infeasible { visits: usize },
-    /// Stopped before exhausting the search tree (budget or visit cap reached).
     LimitReached { visits: usize },
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct MergedCross {
-    pub(super) lhs: Option<i64>,
-    pub(super) rhs: Option<i64>,
+pub(crate) struct MergedCross {
+    pub(crate) lhs: Option<i64>,
+    pub(crate) rhs: Option<i64>,
 }
 
-/// Compiled orbit-merged projected master feasibility problem.
 #[derive(Debug, Clone)]
 pub struct ProjectedMaster {
     num_blocks: usize,
@@ -171,7 +161,7 @@ pub(super) enum SearchStep {
     LimitReached,
 }
 
-type CrossTermsKey = Vec<(usize, u8, i64)>;
+pub(crate) type CrossTermsKey = Vec<(usize, u8, i64)>;
 type CrossBoundPair = (Option<i64>, Option<i64>);
 type CompatMatrix = Option<Vec<BitSet>>;
 type CompatTable = Vec<Vec<CompatMatrix>>;
@@ -212,7 +202,7 @@ fn is_symmetric_compat(mat: Option<&Vec<BitSet>>) -> bool {
     true
 }
 
-fn merge_cross_rows(
+pub(crate) fn merge_cross_rows(
     cross_rows: &[CrossLinearRow],
 ) -> Option<(Vec<CrossTermsKey>, Vec<MergedCross>)> {
     let mut merged_map: BTreeMap<CrossTermsKey, CrossBoundPair> = BTreeMap::new();
@@ -399,7 +389,6 @@ fn partition_orbits(canon_sigs: &[Vec<Vec<i64>>], raw_compat: &CompatTable) -> O
 }
 
 impl ProjectedMaster {
-    /// Builds a canonical orbit-merged projected master from exact block patterns, cross rows, and pair implications.
     #[must_use]
     pub fn build(
         block_patterns: &[Vec<BlockPattern>],
@@ -430,7 +419,6 @@ impl ProjectedMaster {
             let orig_pat_indices: Vec<Vec<usize>> =
                 b_ids.iter().map(|&b| canon.orig_idx[b].clone()).collect();
             orbits.push(Orbit {
-                multiplicity: b_ids.len(),
                 block_ids: b_ids.clone(),
                 num_patterns: np,
                 orig_pat_indices,
@@ -517,17 +505,6 @@ impl ProjectedMaster {
         }
     }
 
-    #[must_use]
-    pub fn num_orbits(&self) -> usize {
-        self.orbits.len()
-    }
-
-    #[must_use]
-    pub fn orbits(&self) -> &[Orbit] {
-        &self.orbits
-    }
-
-    /// Runs exact complete projected feasibility search.
     #[must_use]
     pub fn solve(&self, max_visits: usize, budget: Budget) -> ProjectedSearchResult {
         if self.trivially_infeasible {

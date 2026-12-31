@@ -1,16 +1,15 @@
-//! Independent replayable proof certificate and verifier for common-target reformulation.
-
 use crate::budget::Budget;
-use crate::problem::{MipProblem, RowSense};
+use crate::problem::{ConstraintRow, MipProblem, RowSense};
 use crate::reformulate::lattice::to_min_val;
 use crate::reformulate::rational::Rat128;
 use crate::search::target_reform_detect::{
     AggregateCert, AggregateCertRow, AuxPairWitness, CommonTargetModel, CrossLinearRow,
-    FixedLocalVar, LocalLeRow, MAX_BLOCK_VARS, PairImplication, TargetDir,
-    compute_exact_other_box_min, exact_int_lb, exact_int_ub, is_binary_domain_01, is_exact_one,
-    is_integer_col, match_aux_parent_row, match_forced_sum_row, match_target_row,
-    normalize_row_side_to_int_le, normalize_row_to_int_ranged, row_has_no_dup_cols,
-    singleton_row_fixes_binary, singleton_row_forces_strictly_positive,
+    FixedLocalVar, LocalLeRow, MAX_BLOCK_VARS, PairImplication, TargetDir, build_cert_from_rows,
+    compute_exact_other_box_min, compute_initial_target_bound, fixed_binary_val,
+    is_binary_domain_01, is_integer_col, match_aux_parent_row, match_forced_sum_row,
+    match_target_row, normalize_row_side_to_int_le, normalize_row_to_int_ranged,
+    row_has_no_dup_cols, singleton_row_fixes_binary, singleton_row_forces_strictly_positive,
+    target_violates_opposite_bound,
 };
 use crate::search::target_reform_enum::{
     BlockEnumInput, EnumLimits, PatternEnumResult, enumerate_block_patterns,
@@ -18,7 +17,6 @@ use crate::search::target_reform_enum::{
 use crate::search::target_reform_search::{ProjectedMaster, ProjectedSearchResult};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One block's raw MIP witnesses carried inside a [`TargetExclusionCert`].
 #[derive(Debug, Clone)]
 pub struct CertBlock {
     pub cols: Vec<usize>,
@@ -28,14 +26,12 @@ pub struct CertBlock {
     pub fixed_local: Vec<FixedLocalVar>,
 }
 
-/// One excluded target value `T` and whether `fixed_local` constraints were dropped during exclusion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExcludedTargetStep {
     pub target: i64,
     pub relax_fixed_local: bool,
 }
 
-/// Self-contained certificate proving a bound on `target_col` directly from `MipProblem` rows/cols.
 #[derive(Debug, Clone)]
 pub struct TargetExclusionCert {
     pub target_col: usize,
@@ -47,7 +43,6 @@ pub struct TargetExclusionCert {
     pub certified_target_bound: i64,
 }
 
-/// Verified outcome returned ONLY after full independent certificate replay succeeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifiedTargetBound {
     Infeasible,
@@ -57,7 +52,6 @@ pub enum VerifiedTargetBound {
     },
 }
 
-/// Builds a [`TargetExclusionCert`] from a detected [`CommonTargetModel`] and excluded steps.
 #[must_use]
 pub fn build_target_exclusion_cert(
     model: &CommonTargetModel,
@@ -96,10 +90,13 @@ pub fn build_target_exclusion_cert(
     }
 }
 
-fn row_side_bound(row: &crate::problem::ConstraintRow, sign: i8) -> Option<f64> {
-    match (row.sense, sign) {
-        (RowSense::Le | RowSense::Eq | RowSense::Ge, 1) if row.rhs.is_finite() => Some(row.rhs),
-        (RowSense::Ge | RowSense::Eq | RowSense::Le, -1) if row.lhs.is_finite() => Some(row.lhs),
+fn row_side_bound(row: &ConstraintRow, sign: i8) -> Option<f64> {
+    if row.sense == RowSense::Free {
+        return None;
+    }
+    match sign {
+        1 if row.rhs.is_finite() => Some(row.rhs),
+        -1 if row.lhs.is_finite() => Some(row.lhs),
         _ => None,
     }
 }
@@ -134,17 +131,8 @@ fn verify_block_aggregate_cert(
     agg_rows: &[(usize, i8, i64)],
     col_to_local: &BTreeMap<usize, u8>,
 ) -> Option<AggregateCert> {
-    if agg_rows.is_empty() || n_w == 0 {
-        return None;
-    }
     let mut cert_rows = Vec::with_capacity(agg_rows.len());
-    let mut col_sum = vec![0_i64; n_w];
-    let mut rhs_sum = 0_i64;
-
     for &(orig_row, le_sign, lambda) in agg_rows {
-        if lambda <= 0 {
-            return None;
-        }
         let local_le = verify_local_le_row(prob, orig_row, le_sign, col_to_local)?;
         let (pos_terms, pos_rhs) = match dir {
             TargetDir::MaxTarget => {
@@ -165,11 +153,6 @@ fn verify_block_aggregate_cert(
                 (pt?, local_le.rhs.checked_neg()?)
             }
         };
-        rhs_sum = rhs_sum.checked_add(lambda.checked_mul(pos_rhs)?)?;
-        for &(loc, coeff) in &pos_terms {
-            let slot = &mut col_sum[usize::from(loc)];
-            *slot = slot.checked_add(lambda.checked_mul(coeff)?)?;
-        }
         cert_rows.push(AggregateCertRow {
             orig_row,
             le_sign,
@@ -178,49 +161,7 @@ fn verify_block_aggregate_cert(
             rhs: pos_rhs,
         });
     }
-
-    match dir {
-        TargetDir::MaxTarget => {
-            let alpha = *col_sum.iter().min()?;
-            if alpha <= 0 {
-                return None;
-            }
-            let exact_col_sum = col_sum.iter().all(|&s| s == alpha);
-            let (n, d) = (i128::from(rhs_sum), i128::from(alpha));
-            let q = if n >= 0 { n / d } else { (n - d + 1) / d };
-            let bound = i64::try_from(q).ok()?;
-            let slack = rhs_sum.checked_sub(alpha.checked_mul(bound)?)?;
-            Some(AggregateCert {
-                dir,
-                rows: cert_rows,
-                alpha,
-                rhs_sum,
-                exact_col_sum,
-                bound,
-                slack_at_bound: slack,
-            })
-        }
-        TargetDir::MinTarget => {
-            let alpha = *col_sum.iter().max()?;
-            if alpha <= 0 || col_sum.iter().any(|&s| s < 0) {
-                return None;
-            }
-            let exact_col_sum = col_sum.iter().all(|&s| s == alpha);
-            let (n, d) = (i128::from(rhs_sum), i128::from(alpha));
-            let q = if n >= 0 { (n + d - 1) / d } else { n / d };
-            let bound = i64::try_from(q).ok()?;
-            let slack = alpha.checked_mul(bound)?.checked_sub(rhs_sum)?;
-            Some(AggregateCert {
-                dir,
-                rows: cert_rows,
-                alpha,
-                rhs_sum,
-                exact_col_sum,
-                bound,
-                slack_at_bound: slack,
-            })
-        }
-    }
+    build_cert_from_rows(n_w, dir, cert_rows)
 }
 
 fn verify_fixed_locals(prob: &MipProblem, cols: &[usize], fixed: &[FixedLocalVar]) -> bool {
@@ -234,16 +175,7 @@ fn verify_fixed_locals(prob: &MipProblem, cols: &[usize], fixed: &[FixedLocalVar
         };
         match fv.witness_row {
             None => {
-                let var = &prob.vars[col];
-                if (var.lb - var.ub).abs() != 0.0 {
-                    return false;
-                }
-                let expected = if fv.val == 1 {
-                    is_exact_one(var.lb)
-                } else {
-                    var.lb == 0.0
-                };
-                if !expected {
+                if fixed_binary_val(&prob.vars[col]) != Some(fv.val) {
                     return false;
                 }
             }
@@ -507,7 +439,7 @@ fn replay_excluded_steps(
     Some(proven_bound)
 }
 
-/// Independently verifies a [`TargetExclusionCert`] directly against `prob` and replays all proofs.
+/// Independently verifies `cert` directly against `prob` and replays all exclusion proofs.
 #[must_use]
 pub fn verify_target_exclusion_certificate(
     prob: &MipProblem,
@@ -532,25 +464,15 @@ pub fn verify_target_exclusion_certificate(
     let other_box_min = compute_exact_other_box_min(prob, cert.target_col)?;
 
     let (col_block, verified_blocks) = verify_cert_blocks(prob, cert)?;
-    let target_lb_int = exact_int_lb(target_var.lb);
-    let target_ub_int = exact_int_ub(target_var.ub);
+    let target_lb_int = Rat128::from_f64_exact(target_var.lb).and_then(Rat128::ceil_i64);
+    let target_ub_int = Rat128::from_f64_exact(target_var.ub).and_then(Rat128::floor_i64);
 
-    let init_bound = match cert.dir {
-        TargetDir::MaxTarget => {
-            let mut b = verified_blocks.iter().map(|vb| vb.agg_cert.bound).min()?;
-            if let Some(ub) = target_ub_int {
-                b = b.min(ub);
-            }
-            b
-        }
-        TargetDir::MinTarget => {
-            let mut b = verified_blocks.iter().map(|vb| vb.agg_cert.bound).max()?;
-            if let Some(lb) = target_lb_int {
-                b = b.max(lb);
-            }
-            b
-        }
-    };
+    let init_bound = compute_initial_target_bound(
+        cert.dir,
+        verified_blocks.iter().map(|vb| vb.agg_cert.bound),
+        target_lb_int,
+        target_ub_int,
+    )?;
 
     let proven_bound = if cert.excluded_steps.is_empty() {
         init_bound
@@ -569,11 +491,7 @@ pub fn verify_target_exclusion_certificate(
         return None;
     }
 
-    let contradicts = match cert.dir {
-        TargetDir::MaxTarget => target_lb_int.is_some_and(|lb| proven_bound < lb),
-        TargetDir::MinTarget => target_ub_int.is_some_and(|ub| proven_bound > ub),
-    };
-    if contradicts {
+    if target_violates_opposite_bound(cert.dir, proven_bound, target_lb_int, target_ub_int) {
         return Some(VerifiedTargetBound::Infeasible);
     }
 

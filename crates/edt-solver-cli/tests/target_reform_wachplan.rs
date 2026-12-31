@@ -1,5 +1,3 @@
-//! Real `wachplan.mps.gz` integration and permutation-invariance tests (skipped cleanly if uncached).
-
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::problem::{ConstraintRow, MipProblem, Variable};
 use edt_solver_core::search::heuristics::verify_original_solution;
@@ -11,10 +9,7 @@ use std::path::PathBuf;
 fn locate_wachplan_mps() -> Option<PathBuf> {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let local = manifest.join("../../benchmarks/cache/instances/wachplan.mps.gz");
-    if local.exists() {
-        return Some(local);
-    }
-    None
+    local.exists().then_some(local)
 }
 
 fn permute_and_rename(prob: &MipProblem, mut state: u64) -> MipProblem {
@@ -91,8 +86,12 @@ fn wachplan_real_mps_solves_deterministically_and_under_permutation() {
     let Some(path) = locate_wachplan_mps() else {
         return;
     };
-    let Ok(prob) = read_mps_file(&path) else {
-        assert!(!path.exists(), "failed to parse cached wachplan.mps.gz");
+    let parsed = read_mps_file(&path);
+    assert!(
+        parsed.is_ok(),
+        "failed to parse cached wachplan.mps.gz: {parsed:?}"
+    );
+    let Ok(prob) = parsed else {
         return;
     };
 

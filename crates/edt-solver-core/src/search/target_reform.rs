@@ -1,10 +1,7 @@
-//! Certificate-guided exact common-target block reformulation orchestrator.
-
 use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
 use crate::lp::LpProblem;
 use crate::problem::MipProblem;
-use crate::reformulate::lattice::detect_exact_obj_lattice;
 use crate::reformulate::rational::Rat128;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::root::{RootEnv, RootState};
@@ -14,7 +11,8 @@ use crate::search::target_reform_cert::{
     verify_target_exclusion_certificate,
 };
 use crate::search::target_reform_detect::{
-    CommonTargetModel, TargetDir, detect_common_target_model, passes_cheap_screen,
+    CommonTargetModel, TargetDir, detect_common_target_model_screened, passes_cheap_screen,
+    target_violates_opposite_bound,
 };
 use crate::search::target_reform_enum::{BlockPattern, EnumLimits, enumerate_all_blocks_patterns};
 use crate::search::target_reform_primal::{
@@ -31,13 +29,11 @@ const SEARCH_MAX_VISITS: usize = 250_000;
 const REPLAY_MAX_VISITS: usize = 250_000;
 const MAX_EXCLUSION_STEPS: usize = 8;
 
-/// Standalone result of running common-target reformulation on a `MipProblem`.
 #[derive(Debug, Clone)]
 pub struct TargetReformOutcome {
     pub detected: bool,
     pub verified_bound: Option<VerifiedTargetBound>,
     pub primal_solution: Option<Vec<f64>>,
-    pub excluded_targets: Vec<i64>,
 }
 
 enum ExclusionTrial {
@@ -72,13 +68,10 @@ fn try_exclude_target(
         }
         let master =
             ProjectedMaster::build(&relaxed_pats, &model.cross_rows, &model.pair_implications);
-        match master.solve(SEARCH_MAX_VISITS, budget) {
-            ProjectedSearchResult::Infeasible { .. } => {
-                return ExclusionTrial::Infeasible {
-                    relax_fixed_local: true,
-                };
-            }
-            ProjectedSearchResult::LimitReached { .. } | ProjectedSearchResult::Feasible(_) => {}
+        if let ProjectedSearchResult::Infeasible { .. } = master.solve(SEARCH_MAX_VISITS, budget) {
+            return ExclusionTrial::Infeasible {
+                relax_fixed_local: true,
+            };
         }
     }
 
@@ -109,13 +102,6 @@ fn try_exclude_target(
     }
 }
 
-fn target_violates_opposite_bound(model: &CommonTargetModel, bound_t: i64) -> bool {
-    match model.dir {
-        TargetDir::MaxTarget => model.target_lb_int.is_some_and(|lb| bound_t < lb),
-        TargetDir::MinTarget => model.target_ub_int.is_some_and(|ub| bound_t > ub),
-    }
-}
-
 fn step_target(dir: TargetDir, t: i64) -> Option<i64> {
     match dir {
         TargetDir::MaxTarget => t.checked_sub(1),
@@ -123,29 +109,18 @@ fn step_target(dir: TargetDir, t: i64) -> Option<i64> {
     }
 }
 
-/// Runs standalone common-target detection, certified dual exclusion, and primal construction.
-#[must_use]
-pub fn run_target_reform_standalone(
+fn run_target_reform_screened(
     prob: &MipProblem,
     toggles: &SolverToggles,
     enable_primal: bool,
     seed: u64,
     budget: Budget,
 ) -> TargetReformOutcome {
-    if budget.is_stopped() || !passes_cheap_screen(prob) {
+    let Some(model) = detect_common_target_model_screened(prob) else {
         return TargetReformOutcome {
             detected: false,
             verified_bound: None,
             primal_solution: None,
-            excluded_targets: Vec::new(),
-        };
-    }
-    let Some(model) = detect_common_target_model(prob) else {
-        return TargetReformOutcome {
-            detected: false,
-            verified_bound: None,
-            primal_solution: None,
-            excluded_targets: Vec::new(),
         };
     };
 
@@ -155,7 +130,14 @@ pub fn run_target_reform_standalone(
     let mut feasible_hint: Option<(i64, Vec<BlockPattern>)> = None;
 
     for _ in 0..MAX_EXCLUSION_STEPS {
-        if budget.is_stopped() || target_violates_opposite_bound(&model, cur_bound) {
+        if budget.is_stopped()
+            || target_violates_opposite_bound(
+                model.dir,
+                cur_bound,
+                model.target_lb_int,
+                model.target_ub_int,
+            )
+        {
             break;
         }
         match try_exclude_target(&model, cur_bound, limits, budget) {
@@ -194,7 +176,6 @@ pub fn run_target_reform_standalone(
         active_bound = last.target;
     }
 
-    let excluded_targets: Vec<i64> = active_steps.iter().map(|s| s.target).collect();
     let primal_solution = if !enable_primal
         || matches!(verified_bound, Some(VerifiedTargetBound::Infeasible))
         || budget.is_stopped()
@@ -209,7 +190,14 @@ pub fn run_target_reform_standalone(
                 prob, &model, hint_t, masks, toggles, seed, budget,
             );
         }
-        if sol.is_none() && !target_violates_opposite_bound(&model, active_bound) {
+        if sol.is_none()
+            && !target_violates_opposite_bound(
+                model.dir,
+                active_bound,
+                model.target_lb_int,
+                model.target_ub_int,
+            )
+        {
             sol = construct_primal_for_target(prob, &model, active_bound, toggles, seed, budget);
         }
         sol
@@ -219,18 +207,35 @@ pub fn run_target_reform_standalone(
         detected: true,
         verified_bound,
         primal_solution,
-        excluded_targets,
     }
+}
+
+/// Runs standalone common-target detection, certified dual exclusion, and primal construction.
+#[must_use]
+pub fn run_target_reform_standalone(
+    prob: &MipProblem,
+    toggles: &SolverToggles,
+    enable_primal: bool,
+    seed: u64,
+    budget: Budget,
+) -> TargetReformOutcome {
+    if budget.is_stopped() || !passes_cheap_screen(prob) {
+        return TargetReformOutcome {
+            detected: false,
+            verified_bound: None,
+            primal_solution: None,
+        };
+    }
+    run_target_reform_screened(prob, toggles, enable_primal, seed, budget)
 }
 
 fn exact_bound_to_min_f64(
     exact_min: Rat128,
-    reduced: &MipProblem,
     reduced_lattice: Option<ObjLattice>,
     lattice_enabled: bool,
 ) -> f64 {
     let lifted = if lattice_enabled {
-        detect_exact_obj_lattice(reduced)
+        reduced_lattice
             .and_then(|lat| {
                 let step = Rat128::from_f64_exact(lat.step)?;
                 let off = Rat128::from_f64_exact(lat.offset)?;
@@ -268,12 +273,8 @@ fn apply_verified_bound(
             exact_min_bound, ..
         }) => {
             let lattice_enabled = env.config.toggles.is_enabled(Component::Lattice);
-            let cert_min = exact_bound_to_min_f64(
-                exact_min_bound,
-                &st.reduced,
-                st.reduced_obj_lattice,
-                lattice_enabled,
-            );
+            let cert_min =
+                exact_bound_to_min_f64(exact_min_bound, st.reduced_obj_lattice, lattice_enabled);
             if cert_min.is_finite() {
                 st.root_min_dual = st.root_min_dual.max(cert_min);
                 st.certified_root_min_dual = Some(
@@ -353,7 +354,6 @@ fn finish_certified_root_optimal(
     st.finish_root_bound_closed(lean_lp, env.budget, true)
 }
 
-/// Root pre-LP hook running certificate-guided common-target reformulation on `env.orig_problem`.
 pub(super) fn run_pre_lp_target_reform(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -376,7 +376,7 @@ pub(super) fn run_pre_lp_target_reform(
     }
 
     let primal_before = st.inc.orig_obj();
-    let outcome = run_target_reform_standalone(
+    let outcome = run_target_reform_screened(
         env.orig_problem,
         &env.config.toggles,
         env.config.enable_heuristics,

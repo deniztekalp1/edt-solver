@@ -1,5 +1,3 @@
-//! Exact rational normalization, target-row matching, and aggregate certificate selection.
-
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 use crate::reformulate::lattice::to_min_val;
 use crate::reformulate::rational::Rat128;
@@ -9,32 +7,40 @@ use crate::search::target_reform_detect::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_NORM_DEN: i128 = 1_000_000;
+const ONE_BITS: u64 = 1.0_f64.to_bits();
 
-pub type NormalizedRangedRow = (Vec<(usize, i64)>, Option<i64>, Option<i64>);
-
-#[inline]
-#[must_use]
-pub fn is_exact_one(v: f64) -> bool {
-    v.is_finite() && (v - 1.0).abs() == 0.0
-}
+pub(crate) type NormalizedRangedRow = (Vec<(usize, i64)>, Option<i64>, Option<i64>);
+type ScaledIntRow = (Vec<(usize, i64)>, [Option<i64>; 2]);
 
 #[inline]
 #[must_use]
-pub fn is_binary_domain_01(var: &Variable) -> bool {
+pub(crate) fn is_binary_domain_01(var: &Variable) -> bool {
     matches!(var.var_type, VarType::Binary | VarType::Integer)
-        && (var.lb == 0.0 || is_exact_one(var.lb))
-        && (var.ub == 0.0 || is_exact_one(var.ub))
+        && (var.lb == 0.0 || var.lb.to_bits() == ONE_BITS)
+        && (var.ub == 0.0 || var.ub.to_bits() == ONE_BITS)
         && var.lb <= var.ub
 }
 
 #[inline]
 #[must_use]
-pub fn is_integer_col(var: &Variable) -> bool {
+pub(crate) fn fixed_binary_val(var: &Variable) -> Option<u8> {
+    if var.lb == 0.0 && var.ub == 0.0 {
+        Some(0)
+    } else if var.lb.to_bits() == ONE_BITS && var.ub.to_bits() == ONE_BITS {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn is_integer_col(var: &Variable) -> bool {
     matches!(var.var_type, VarType::Binary | VarType::Integer)
 }
 
 #[must_use]
-pub fn row_has_no_dup_cols(row: &ConstraintRow, num_vars: usize) -> bool {
+pub(crate) fn row_has_no_dup_cols(row: &ConstraintRow, num_vars: usize) -> bool {
     if row.cols.len() != row.vals.len() || row.cols.is_empty() {
         return false;
     }
@@ -61,11 +67,11 @@ fn lcm_u128(a: u128, b: u128) -> Option<u128> {
     if a == 0 || b == 0 {
         return Some(0);
     }
-    let g = gcd_u128(a, b);
-    (a / g).checked_mul(b)
+    (a / gcd_u128(a, b)).checked_mul(b)
 }
 
-fn checked_binom(n: u128, k: u128) -> Option<u128> {
+#[must_use]
+pub(crate) fn checked_binom_u128(n: u128, k: u128) -> Option<u128> {
     if k > n {
         return Some(0);
     }
@@ -75,24 +81,6 @@ fn checked_binom(n: u128, k: u128) -> Option<u128> {
         res = res.checked_mul(n - k + i)? / i;
     }
     Some(res)
-}
-
-fn div_floor_i64(num: i64, den: i64) -> Option<i64> {
-    if den <= 0 {
-        return None;
-    }
-    let (n, d) = (i128::from(num), i128::from(den));
-    let q = if n >= 0 { n / d } else { (n - d + 1) / d };
-    i64::try_from(q).ok()
-}
-
-fn div_ceil_i64(num: i64, den: i64) -> Option<i64> {
-    if den <= 0 {
-        return None;
-    }
-    let (n, d) = (i128::from(num), i128::from(den));
-    let q = if n >= 0 { (n + d - 1) / d } else { n / d };
-    i64::try_from(q).ok()
 }
 
 fn update_lcm(lcm_den: &mut u128, r: Rat128) -> Option<()> {
@@ -105,9 +93,49 @@ fn update_lcm(lcm_den: &mut u128, r: Rat128) -> Option<()> {
     Some(())
 }
 
-/// Normalizes `sign * (sum_j vals[j] * x_{cols[j]}) <= sign * bound` to exact integer `i64` form.
+fn scale_rats_to_int(
+    rats: Vec<(usize, Rat128)>,
+    bounds: [Option<Rat128>; 2],
+    mut lcm_den: u128,
+) -> Option<ScaledIntRow> {
+    for b in bounds.into_iter().flatten() {
+        update_lcm(&mut lcm_den, b)?;
+    }
+    let lcm_i = i128::try_from(lcm_den).ok()?;
+    let mut scaled_terms = Vec::with_capacity(rats.len());
+    let mut g = 0_u128;
+    for (col, r) in rats {
+        let v = r.num().checked_mul(lcm_i / r.den())?;
+        g = gcd_u128(g, v.unsigned_abs());
+        scaled_terms.push((col, v));
+    }
+    let mut scaled_bounds = [None, None];
+    for (slot, opt) in scaled_bounds.iter_mut().zip(bounds) {
+        if let Some(r) = opt {
+            let v = r.num().checked_mul(lcm_i / r.den())?;
+            g = gcd_u128(g, v.unsigned_abs());
+            *slot = Some(v);
+        }
+    }
+    let g_i = i128::try_from(g.max(1)).ok()?;
+    let mut out = Vec::with_capacity(scaled_terms.len());
+    for (col, v) in scaled_terms {
+        out.push((col, i64::try_from(v / g_i).ok()?));
+    }
+    out.sort_unstable_by_key(|&(col, _)| col);
+    let out_b0 = scaled_bounds[0]
+        .map(|v| i64::try_from(v / g_i))
+        .transpose()
+        .ok()?;
+    let out_b1 = scaled_bounds[1]
+        .map(|v| i64::try_from(v / g_i))
+        .transpose()
+        .ok()?;
+    Some((out, [out_b0, out_b1]))
+}
+
 #[must_use]
-pub fn normalize_row_side_to_int_le(
+pub(crate) fn normalize_row_side_to_int_le(
     row: &ConstraintRow,
     num_vars: usize,
     bound: f64,
@@ -117,9 +145,8 @@ pub fn normalize_row_side_to_int_le(
         return None;
     }
     let sign_r = Rat128::from_i64(i64::from(sign));
-    let mut rats: Vec<(usize, Rat128)> = Vec::with_capacity(row.cols.len());
+    let mut rats = Vec::with_capacity(row.cols.len());
     let mut lcm_den = 1_u128;
-
     for (&col, &val) in row.cols.iter().zip(row.vals.iter()) {
         if val == 0.0 {
             continue;
@@ -132,31 +159,12 @@ pub fn normalize_row_side_to_int_le(
         return None;
     }
     let rhs_r = Rat128::from_f64_exact(bound)?.checked_mul(sign_r)?;
-    update_lcm(&mut lcm_den, rhs_r)?;
-    let lcm_i = i128::try_from(lcm_den).ok()?;
-
-    let mut scaled_terms: Vec<(usize, i128)> = Vec::with_capacity(rats.len());
-    let mut g = 0_u128;
-    for (col, r) in rats {
-        let v = r.num().checked_mul(lcm_i / r.den())?;
-        g = gcd_u128(g, v.unsigned_abs());
-        scaled_terms.push((col, v));
-    }
-    let scaled_rhs = rhs_r.num().checked_mul(lcm_i / rhs_r.den())?;
-    g = gcd_u128(g, scaled_rhs.unsigned_abs());
-    let g_i = i128::try_from(g.max(1)).ok()?;
-
-    let mut out = Vec::with_capacity(scaled_terms.len());
-    for (col, v) in scaled_terms {
-        out.push((col, i64::try_from(v / g_i).ok()?));
-    }
-    out.sort_unstable_by_key(|&(col, _)| col);
-    Some((out, i64::try_from(scaled_rhs / g_i).ok()?))
+    let (terms, [rhs, _]) = scale_rats_to_int(rats, [Some(rhs_r), None], lcm_den)?;
+    Some((terms, rhs?))
 }
 
-/// Normalizes a `ConstraintRow` to exact integer `lhs <= sum a_j x_j <= rhs`.
 #[must_use]
-pub fn normalize_row_to_int_ranged(
+pub(crate) fn normalize_row_to_int_ranged(
     row: &ConstraintRow,
     num_vars: usize,
 ) -> Option<NormalizedRangedRow> {
@@ -170,7 +178,7 @@ pub fn normalize_row_to_int_ranged(
     if !has_lhs && !has_rhs {
         return None;
     }
-    let mut rats: Vec<(usize, Rat128)> = Vec::with_capacity(row.cols.len());
+    let mut rats = Vec::with_capacity(row.cols.len());
     let mut lcm_den = 1_u128;
     for (&col, &val) in row.cols.iter().zip(row.vals.iter()) {
         if val == 0.0 {
@@ -184,53 +192,21 @@ pub fn normalize_row_to_int_ranged(
         return None;
     }
     let lhs_r = if has_lhs {
-        let r = Rat128::from_f64_exact(row.lhs)?;
-        update_lcm(&mut lcm_den, r)?;
-        Some(r)
+        Some(Rat128::from_f64_exact(row.lhs)?)
     } else {
         None
     };
     let rhs_r = if has_rhs {
-        let r = Rat128::from_f64_exact(row.rhs)?;
-        update_lcm(&mut lcm_den, r)?;
-        Some(r)
+        Some(Rat128::from_f64_exact(row.rhs)?)
     } else {
         None
     };
-    let lcm_i = i128::try_from(lcm_den).ok()?;
-    let mut scaled: Vec<(usize, i128)> = Vec::with_capacity(rats.len());
-    let mut g = 0_u128;
-    for (col, r) in rats {
-        let v = r.num().checked_mul(lcm_i / r.den())?;
-        g = gcd_u128(g, v.unsigned_abs());
-        scaled.push((col, v));
-    }
-    let scale_opt = |opt: Option<Rat128>, g_ref: &mut u128| -> Option<Option<i128>> {
-        match opt {
-            Some(r) => {
-                let v = r.num().checked_mul(lcm_i / r.den())?;
-                *g_ref = gcd_u128(*g_ref, v.unsigned_abs());
-                Some(Some(v))
-            }
-            None => Some(None),
-        }
-    };
-    let s_lhs = scale_opt(lhs_r, &mut g)?;
-    let s_rhs = scale_opt(rhs_r, &mut g)?;
-    let g_i = i128::try_from(g.max(1)).ok()?;
-    let mut out = Vec::with_capacity(scaled.len());
-    for (col, v) in scaled {
-        out.push((col, i64::try_from(v / g_i).ok()?));
-    }
-    out.sort_unstable_by_key(|&(col, _)| col);
-    let out_lhs = s_lhs.map(|v| i64::try_from(v / g_i)).transpose().ok()?;
-    let out_rhs = s_rhs.map(|v| i64::try_from(v / g_i)).transpose().ok()?;
-    Some((out, out_lhs, out_rhs))
+    let (terms, [lhs, rhs]) = scale_rats_to_int(rats, [lhs_r, rhs_r], lcm_den)?;
+    Some((terms, lhs, rhs))
 }
 
-/// Checks if `row` proves a common-target link between `target_col` and a binary block.
 #[must_use]
-pub fn match_target_row(
+pub(crate) fn match_target_row(
     prob: &MipProblem,
     row: &ConstraintRow,
     target_col: usize,
@@ -286,9 +262,8 @@ pub fn match_target_row(
     Some((block_cols, is_eq))
 }
 
-/// Computes exact canonical minimization lower bound over all columns other than `target_col`.
 #[must_use]
-pub fn compute_exact_other_box_min(prob: &MipProblem, target_col: usize) -> Option<Rat128> {
+pub(crate) fn compute_exact_other_box_min(prob: &MipProblem, target_col: usize) -> Option<Rat128> {
     let mut sum = Rat128::ZERO;
     for (col_idx, var) in prob.vars.iter().enumerate() {
         if col_idx == target_col {
@@ -310,31 +285,42 @@ pub fn compute_exact_other_box_min(prob: &MipProblem, target_col: usize) -> Opti
 }
 
 #[must_use]
-pub fn exact_int_lb(lb: f64) -> Option<i64> {
-    if !lb.is_finite() {
-        return None;
+pub(crate) fn compute_initial_target_bound(
+    dir: TargetDir,
+    block_bounds: impl Iterator<Item = i64>,
+    target_lb: Option<i64>,
+    target_ub: Option<i64>,
+) -> Option<i64> {
+    match dir {
+        TargetDir::MaxTarget => {
+            let mut b = block_bounds.min()?;
+            if let Some(ub) = target_ub {
+                b = b.min(ub);
+            }
+            Some(b)
+        }
+        TargetDir::MinTarget => {
+            let mut b = block_bounds.max()?;
+            if let Some(lb) = target_lb {
+                b = b.max(lb);
+            }
+            Some(b)
+        }
     }
-    let r = Rat128::from_f64_exact(lb)?;
-    let q = if r.num() >= 0 {
-        r.num().checked_add(r.den() - 1)? / r.den()
-    } else {
-        r.num() / r.den()
-    };
-    i64::try_from(q).ok()
 }
 
+#[inline]
 #[must_use]
-pub fn exact_int_ub(ub: f64) -> Option<i64> {
-    if !ub.is_finite() {
-        return None;
+pub(crate) fn target_violates_opposite_bound(
+    dir: TargetDir,
+    bound_t: i64,
+    target_lb: Option<i64>,
+    target_ub: Option<i64>,
+) -> bool {
+    match dir {
+        TargetDir::MaxTarget => target_lb.is_some_and(|lb| bound_t < lb),
+        TargetDir::MinTarget => target_ub.is_some_and(|ub| bound_t > ub),
     }
-    let r = Rat128::from_f64_exact(ub)?;
-    let q = if r.num() >= 0 {
-        r.num() / r.den()
-    } else {
-        r.num().checked_sub(r.den() - 1)? / r.den()
-    };
-    i64::try_from(q).ok()
 }
 
 pub(super) fn row_le_sides(row: &ConstraintRow) -> Vec<(f64, i8)> {
@@ -361,9 +347,12 @@ pub(super) fn row_le_sides(row: &ConstraintRow) -> Vec<(f64, i8)> {
     sides
 }
 
-/// Evaluates whether a singleton constraint row forces binary variable `col` to `0` or `1`.
 #[must_use]
-pub fn singleton_row_fixes_binary(row: &ConstraintRow, col: usize, num_vars: usize) -> Option<u8> {
+pub(crate) fn singleton_row_fixes_binary(
+    row: &ConstraintRow,
+    col: usize,
+    num_vars: usize,
+) -> Option<u8> {
     if row.sense == RowSense::Free
         || row.cols.len() != 1
         || row.cols[0].as_usize() != col
@@ -396,7 +385,8 @@ pub fn singleton_row_fixes_binary(row: &ConstraintRow, col: usize, num_vars: usi
     }
 }
 
-fn build_cert_from_rows(
+#[must_use]
+pub(crate) fn build_cert_from_rows(
     n_w: usize,
     dir: TargetDir,
     rows: Vec<AggregateCertRow>,
@@ -426,7 +416,7 @@ fn build_cert_from_rows(
                 return None;
             }
             let exact_col_sum = col_sum.iter().all(|&s| s == alpha);
-            let bound = div_floor_i64(rhs_sum, alpha)?;
+            let bound = Rat128::new(i128::from(rhs_sum), i128::from(alpha))?.floor_i64()?;
             let slack = rhs_sum.checked_sub(alpha.checked_mul(bound)?)?;
             Some(AggregateCert {
                 dir,
@@ -444,7 +434,7 @@ fn build_cert_from_rows(
                 return None;
             }
             let exact_col_sum = col_sum.iter().all(|&s| s == alpha);
-            let bound = div_ceil_i64(rhs_sum, alpha)?;
+            let bound = Rat128::new(i128::from(rhs_sum), i128::from(alpha))?.ceil_i64()?;
             let slack = alpha.checked_mul(bound)?.checked_sub(rhs_sum)?;
             Some(AggregateCert {
                 dir,
@@ -467,9 +457,9 @@ fn cert_rank_key(cert: &AggregateCert) -> (i64, i64, u8, u128, usize) {
     let m = cert.rows.len() as u128;
     let s = u128::try_from(cert.slack_at_bound.max(0)).unwrap_or(u128::MAX);
     let slack_space = if cert.exact_col_sum {
-        checked_binom(s.saturating_add(m.saturating_sub(1)), s).unwrap_or(u128::MAX)
+        checked_binom_u128(s.saturating_add(m.saturating_sub(1)), s).unwrap_or(u128::MAX)
     } else {
-        checked_binom(s.saturating_add(m), s).unwrap_or(u128::MAX)
+        checked_binom_u128(s.saturating_add(m), s).unwrap_or(u128::MAX)
     };
     (
         bound_key,

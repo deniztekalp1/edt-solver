@@ -1,5 +1,3 @@
-//! Shared generators, brute-force oracle, and permutation/anonymization helpers for `target_reform` tests.
-
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use std::collections::BTreeMap;
@@ -39,7 +37,6 @@ impl Rng {
 pub type CrossBoundSpec = (Vec<(usize, usize)>, Option<i64>, Option<i64>);
 pub type PairMeetSpec = (usize, usize, Vec<(usize, usize)>);
 
-/// Specification for a small structured common-target MIP solvable by brute force.
 #[derive(Debug, Clone)]
 pub struct SmallSpec {
     pub num_blocks: usize,
@@ -154,7 +151,6 @@ fn append_small_cross_rows(
     }
 }
 
-/// Builds a `MipProblem` from [`SmallSpec`] with optional auxiliary variables for `pair_meets`.
 #[must_use]
 pub fn build_small_common_target_mip(name: &str, spec: &SmallSpec) -> MipProblem {
     let mut vars = Vec::new();
@@ -250,7 +246,6 @@ pub fn build_small_common_target_mip(name: &str, spec: &SmallSpec) -> MipProblem
     )
 }
 
-/// Brute-force exact oracle for [`SmallSpec`] returning optimal canonical objective (`None` if infeasible).
 #[must_use]
 pub fn brute_force_optimal_obj(spec: &SmallSpec) -> Option<f64> {
     let min_t = spec.target_lb.ceil() as i64;
@@ -261,7 +256,6 @@ pub fn brute_force_optimal_obj(spec: &SmallSpec) -> Option<f64> {
 
     let mut best_min: Option<f64> = None;
     for t in lo_t..=hi_t {
-        // Valid masks per block at cardinality `t`.
         let mut block_masks: Vec<Vec<u32>> = Vec::with_capacity(spec.num_blocks);
         for b in 0..spec.num_blocks {
             let n = spec.block_sizes[b];
@@ -343,7 +337,6 @@ fn brute_dfs(b: usize, block_masks: &[Vec<u32>], spec: &SmallSpec, chosen: &mut 
     false
 }
 
-/// Randomly permutes all columns and rows and replaces every name with anonymous `v_i` / `r_j`.
 #[must_use]
 pub fn permute_and_anonymize_mip(prob: &MipProblem, seed: u64) -> MipProblem {
     let mut rng = Rng::new(seed);
@@ -470,7 +463,6 @@ fn append_cyclic_pair_aux(
     }
 }
 
-/// Builds a synthetic full-scale `wachplan`-isomorphic cyclic 8x28 instance (optimal `-8`).
 #[must_use]
 pub fn build_cyclic_8x28_wachplan_like() -> MipProblem {
     let w = 8usize;

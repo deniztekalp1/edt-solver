@@ -1,5 +1,3 @@
-//! General multi-orbit exact projected feasibility search (helper submodule of `target_reform_search`).
-
 use crate::budget::Budget;
 use crate::search::target_reform_search::{
     BitSet, ProjectedMaster, ProjectedSearchResult, SearchStep,
@@ -326,7 +324,7 @@ pub(super) fn solve_single_orbit_unit(
     max_visits: usize,
     budget: Budget,
 ) -> ProjectedSearchResult {
-    let mult = master.orbits[0].multiplicity;
+    let mult = master.orbits[0].block_ids.len();
     let np = master.orbits[0].num_patterns;
     let mut ctx = UnitSearchCtx {
         master,
@@ -467,7 +465,7 @@ pub(super) fn solve_multi_orbit_general(
     max_visits: usize,
     budget: Budget,
 ) -> ProjectedSearchResult {
-    let rem: Vec<usize> = master.orbits.iter().map(|o| o.multiplicity).collect();
+    let rem: Vec<usize> = master.orbits.iter().map(|o| o.block_ids.len()).collect();
     let total_rem: usize = rem.iter().sum();
     let elig: Vec<BitSet> = master
         .orbits
@@ -477,7 +475,7 @@ pub(super) fn solve_multi_orbit_general(
     let chosen: Vec<Vec<usize>> = master
         .orbits
         .iter()
-        .map(|o| Vec::with_capacity(o.multiplicity))
+        .map(|o| Vec::with_capacity(o.block_ids.len()))
         .collect();
     let mut ctx = MultiSearchCtx {
         master,

@@ -1,8 +1,8 @@
-//! Bounded valid local pattern pool generation for primal common-target construction.
-
 use crate::budget::Budget;
 use crate::search::target_reform_detect::{LocalLeRow, TargetBlock};
-use crate::search::target_reform_enum::BlockPattern;
+use crate::search::target_reform_enum::{
+    BlockPattern, LocalSigKey, block_fixed_masks, block_local_sig,
+};
 use std::collections::BTreeMap;
 
 const MAX_PRIMAL_POOL_PER_SIG: usize = 16_384;
@@ -159,41 +159,8 @@ fn generate_pool_for_spec(
     (bt.pool, bt.capped)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct LocalSigKey {
-    n_w: usize,
-    rows: Vec<(i64, Vec<(u8, i64)>)>,
-}
-
-fn block_local_sig(block: &TargetBlock) -> LocalSigKey {
-    let mut rows: Vec<(i64, Vec<(u8, i64)>)> = block
-        .local_le_rows
-        .iter()
-        .map(|r| (r.rhs, r.terms.clone()))
-        .collect();
-    rows.sort_unstable();
-    LocalSigKey {
-        n_w: block.cols.len(),
-        rows,
-    }
-}
-
-fn block_fixed_masks(block: &TargetBlock) -> (u64, u64) {
-    let (mut z, mut o) = (0_u64, 0_u64);
-    for fv in &block.fixed_local {
-        let bit = 1_u64 << u32::from(fv.local_idx);
-        if fv.val == 0 {
-            z |= bit;
-        } else {
-            o |= bit;
-        }
-    }
-    (z, o)
-}
-
-/// Generates bounded valid local pattern pools for all blocks at `target`, respecting `fixed_local`.
 #[must_use]
-pub fn generate_primal_pattern_pools(
+pub(super) fn generate_primal_pattern_pools(
     blocks: &[TargetBlock],
     target: i64,
     budget: Budget,
@@ -206,7 +173,7 @@ pub fn generate_primal_pattern_pools(
         if budget.is_stopped() {
             return None;
         }
-        let (fz, fo) = block_fixed_masks(blk);
+        let (fz, fo) = block_fixed_masks(blk.cols.len(), &blk.fixed_local)?;
         if (fz & fo) != 0 {
             return None;
         }

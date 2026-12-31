@@ -1,5 +1,3 @@
-//! Name-free sparse-matrix extraction of pairwise block implications via auxiliary variables.
-
 use crate::problem::{ConstraintRow, MipProblem, RowSense};
 use crate::reformulate::rational::Rat128;
 use crate::search::target_reform_detect::{AuxPairWitness, PairImplication, row_has_no_dup_cols};
@@ -8,10 +6,8 @@ use std::collections::BTreeMap;
 type PairImpDedupKey = (usize, usize, Vec<(u8, u8)>);
 type AuxParentMap = BTreeMap<usize, (u8, usize)>;
 
-/// Checks if `row` proves `a_x * x - sum_i alpha_i * y_i >= rhs >= 0` for a single block variable `x`
-/// and nonnegative non-block variables `y_i`.
 #[must_use]
-pub fn match_aux_parent_row(
+pub(crate) fn match_aux_parent_row(
     prob: &MipProblem,
     row: &ConstraintRow,
     col_block: &[Option<(usize, u8)>],
@@ -78,9 +74,8 @@ pub fn match_aux_parent_row(
     None
 }
 
-/// Checks if a singleton row proves `z_col > 0`.
 #[must_use]
-pub fn singleton_row_forces_strictly_positive(
+pub(crate) fn singleton_row_forces_strictly_positive(
     row: &ConstraintRow,
     z_col: usize,
     num_vars: usize,
@@ -109,10 +104,8 @@ pub fn singleton_row_forces_strictly_positive(
     ge_ok || le_ok
 }
 
-/// Checks if `row` proves `a_z * z_col + sum a_w * w - sum_{y in S} a_y * y <= rhs <= 0`
-/// with `a_z > 0`, `a_w > 0, lb[w] >= 0`, `a_y > 0, lb[y] >= 0`, returning `S`.
 #[must_use]
-pub fn match_forced_sum_row(
+pub(crate) fn match_forced_sum_row(
     prob: &MipProblem,
     row: &ConstraintRow,
     z_col: usize,
@@ -213,7 +206,6 @@ fn find_forced_positive_aux(
 fn record_pair_implications_from_row(
     ys: &[usize],
     aux_parents: &[AuxParentMap],
-    num_blocks: usize,
     meta: (usize, Option<usize>, usize),
     dedup: &mut BTreeMap<PairImpDedupKey, PairImplication>,
 ) {
@@ -228,9 +220,6 @@ fn record_pair_implications_from_row(
     for i in 0..common.len() {
         for j in (i + 1)..common.len() {
             let (u, v) = (common[i], common[j]);
-            if u >= num_blocks || v >= num_blocks {
-                continue;
-            }
             let mut pairs = Vec::with_capacity(ys.len());
             let mut witnesses = Vec::with_capacity(ys.len());
             for &y in ys {
@@ -247,9 +236,6 @@ fn record_pair_implications_from_row(
                     local_v: lv,
                     parent_row_v: rv,
                 });
-            }
-            if witnesses.len() != ys.len() {
-                continue;
             }
             pairs.sort_unstable();
             pairs.dedup();
@@ -271,7 +257,6 @@ fn record_pair_implications_from_row(
 pub(super) fn extract_pair_implications(
     prob: &MipProblem,
     target_col: usize,
-    num_blocks: usize,
     col_block: &[Option<(usize, u8)>],
 ) -> Vec<PairImplication> {
     let mut aux_parents: Vec<AuxParentMap> = vec![BTreeMap::new(); prob.num_vars()];
@@ -311,7 +296,6 @@ pub(super) fn extract_pair_implications(
                 record_pair_implications_from_row(
                     &ys,
                     &aux_parents,
-                    num_blocks,
                     (z_col, force_row, r_idx),
                     &mut dedup,
                 );

@@ -1,16 +1,16 @@
-//! Name-free sparse-matrix structural detection for common-target block MIPs.
-
 #[path = "target_reform_detect_aux.rs"]
 mod aux;
 #[path = "target_reform_detect_norm.rs"]
 mod norm;
 
-pub use aux::{match_aux_parent_row, match_forced_sum_row, singleton_row_forces_strictly_positive};
-pub use norm::{
-    NormalizedRangedRow, compute_exact_other_box_min, exact_int_lb, exact_int_ub,
-    is_binary_domain_01, is_exact_one, is_integer_col, match_target_row,
-    normalize_row_side_to_int_le, normalize_row_to_int_ranged, row_has_no_dup_cols,
-    singleton_row_fixes_binary,
+pub(crate) use aux::{
+    match_aux_parent_row, match_forced_sum_row, singleton_row_forces_strictly_positive,
+};
+pub(crate) use norm::{
+    build_cert_from_rows, checked_binom_u128, compute_exact_other_box_min,
+    compute_initial_target_bound, fixed_binary_val, is_binary_domain_01, is_integer_col,
+    match_target_row, normalize_row_side_to_int_le, normalize_row_to_int_ranged,
+    row_has_no_dup_cols, singleton_row_fixes_binary, target_violates_opposite_bound,
 };
 
 use crate::problem::{MipProblem, RowSense};
@@ -21,26 +21,20 @@ use std::collections::BTreeSet;
 pub const MAX_BLOCK_VARS: usize = 64;
 const MAX_TARGET_CANDIDATES: usize = 8;
 
-/// Optimization direction of the integer target column in canonical minimization space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TargetDir {
-    /// Target has negative objective coefficient in minimization form (maximize `t`, prove `t <= B`).
     MaxTarget,
-    /// Target has positive objective coefficient in minimization form (minimize `t`, prove `t >= B`).
     MinTarget,
 }
 
-/// Exact integer local inequality `sum a_k * x_k <= rhs` supported strictly on one block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalLeRow {
     pub orig_row: usize,
-    /// `+1` for `orig_row`'s `<= rhs` side, `-1` for `orig_row`'s `>= lhs` side negated.
     pub sign: i8,
     pub terms: Vec<(u8, i64)>,
     pub rhs: i64,
 }
 
-/// Local binary variable fixed to `0` or `1` by column bounds or a singleton row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FixedLocalVar {
     pub local_idx: u8,
@@ -48,7 +42,6 @@ pub struct FixedLocalVar {
     pub witness_row: Option<usize>,
 }
 
-/// Single row participating in a block's aggregate certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggregateCertRow {
     pub orig_row: usize,
@@ -58,7 +51,6 @@ pub struct AggregateCertRow {
     pub rhs: i64,
 }
 
-/// Nonnegative linear combination of local block rows certifying a bound on `sum_{k in B_w} x_k`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AggregateCert {
     pub dir: TargetDir,
@@ -70,10 +62,8 @@ pub struct AggregateCert {
     pub slack_at_bound: i64,
 }
 
-/// Detected disjoint binary variable block linked to the common target column.
 #[derive(Debug, Clone)]
 pub struct TargetBlock {
-    pub block_id: usize,
     pub cols: Vec<usize>,
     pub target_row: usize,
     pub target_row_is_eq: bool,
@@ -82,7 +72,6 @@ pub struct TargetBlock {
     pub agg_cert: AggregateCert,
 }
 
-/// Exact integer linear constraint supported exclusively on `union_w B_w` touching `>= 2` blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrossLinearRow {
     pub orig_row: usize,
@@ -91,7 +80,6 @@ pub struct CrossLinearRow {
     pub rhs: Option<i64>,
 }
 
-/// Witness linking one nonnegative auxiliary variable `y_col` to parents in blocks `u` and `v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuxPairWitness {
     pub y_col: usize,
@@ -101,7 +89,6 @@ pub struct AuxPairWitness {
     pub parent_row_v: usize,
 }
 
-/// Sparse-matrix-derived pairwise compatibility requirement between two distinct blocks `(u, v)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairImplication {
     pub block_u: usize,
@@ -113,14 +100,10 @@ pub struct PairImplication {
     pub witnesses: Vec<AuxPairWitness>,
 }
 
-/// Complete name-free common-target block structure extracted from a `MipProblem`.
 #[derive(Debug, Clone)]
 pub struct CommonTargetModel {
     pub target_col: usize,
     pub dir: TargetDir,
-    pub target_obj_min: Rat128,
-    pub obj_offset_min: Rat128,
-    pub other_box_min: Rat128,
     pub target_lb_int: Option<i64>,
     pub target_ub_int: Option<i64>,
     pub blocks: Vec<TargetBlock>,
@@ -129,7 +112,7 @@ pub struct CommonTargetModel {
     pub initial_target_bound: i64,
 }
 
-fn find_target_candidates(prob: &MipProblem) -> Vec<(usize, TargetDir, Rat128)> {
+fn find_target_candidates(prob: &MipProblem) -> Vec<(usize, TargetDir)> {
     let mut out = Vec::new();
     let mut unbounded_other_count = 0usize;
     let mut unbounded_col = None;
@@ -165,7 +148,7 @@ fn find_target_candidates(prob: &MipProblem) -> Vec<(usize, TargetDir, Rat128)> 
         } else {
             TargetDir::MinTarget
         };
-        out.push((idx, dir, c_r));
+        out.push((idx, dir));
         if out.len() >= MAX_TARGET_CANDIDATES {
             break;
         }
@@ -173,13 +156,12 @@ fn find_target_candidates(prob: &MipProblem) -> Vec<(usize, TargetDir, Rat128)> 
     out
 }
 
-/// Fast `O(nnz)` screen checking whether `prob` has a common-target block structure.
 #[must_use]
 pub fn passes_cheap_screen(prob: &MipProblem) -> bool {
     if prob.num_vars() < 5 || prob.num_rows() < 3 {
         return false;
     }
-    for (t_col, dir, _) in find_target_candidates(prob) {
+    for (t_col, dir) in find_target_candidates(prob) {
         let mut used = vec![false; prob.num_vars()];
         let mut block_count = 0usize;
         let mut block_of_col = vec![usize::MAX; prob.num_vars()];
@@ -231,11 +213,10 @@ fn classify_block_and_cross_rows(
 
     for (b_id, (_, bcols, _)) in raw_blocks.iter().enumerate() {
         for (loc, &c) in bcols.iter().enumerate() {
-            let var = &prob.vars[c];
-            if (var.lb - var.ub).abs() == 0.0 {
+            if let Some(val) = fixed_binary_val(&prob.vars[c]) {
                 fixed_local[b_id].push(FixedLocalVar {
                     local_idx: u8::try_from(loc).ok()?,
-                    val: u8::from(is_exact_one(var.lb)),
+                    val,
                     witness_row: None,
                 });
             }
@@ -324,10 +305,9 @@ fn try_extract_for_target(
     prob: &MipProblem,
     target_col: usize,
     dir: TargetDir,
-    target_obj_min: Rat128,
 ) -> Option<CommonTargetModel> {
-    let obj_offset_min = Rat128::from_f64_exact(to_min_val(prob.obj_sense, prob.obj_offset))?;
-    let other_box_min = compute_exact_other_box_min(prob, target_col)?;
+    Rat128::from_f64_exact(to_min_val(prob.obj_sense, prob.obj_offset))?;
+    compute_exact_other_box_min(prob, target_col)?;
 
     let mut raw_blocks: Vec<(usize, Vec<usize>, bool)> = Vec::new();
     let mut col_block: Vec<Option<(usize, u8)>> = vec![None; prob.num_vars()];
@@ -353,7 +333,6 @@ fn try_extract_for_target(
     for (b_id, (t_row, bcols, is_eq)) in raw_blocks.into_iter().enumerate() {
         let agg_cert = norm::select_aggregate_cert(bcols.len(), dir, &classified.local_le[b_id])?;
         blocks.push(TargetBlock {
-            block_id: b_id,
             cols: bcols,
             target_row: t_row,
             target_row_is_eq: is_eq,
@@ -364,34 +343,20 @@ fn try_extract_for_target(
     }
 
     let target_var = &prob.vars[target_col];
-    let target_lb_int = exact_int_lb(target_var.lb);
-    let target_ub_int = exact_int_ub(target_var.ub);
-    let initial_target_bound = match dir {
-        TargetDir::MaxTarget => {
-            let mut b = blocks.iter().map(|blk| blk.agg_cert.bound).min()?;
-            if let Some(ub) = target_ub_int {
-                b = b.min(ub);
-            }
-            b
-        }
-        TargetDir::MinTarget => {
-            let mut b = blocks.iter().map(|blk| blk.agg_cert.bound).max()?;
-            if let Some(lb) = target_lb_int {
-                b = b.max(lb);
-            }
-            b
-        }
-    };
+    let target_lb_int = Rat128::from_f64_exact(target_var.lb).and_then(Rat128::ceil_i64);
+    let target_ub_int = Rat128::from_f64_exact(target_var.ub).and_then(Rat128::floor_i64);
+    let initial_target_bound = compute_initial_target_bound(
+        dir,
+        blocks.iter().map(|blk| blk.agg_cert.bound),
+        target_lb_int,
+        target_ub_int,
+    )?;
 
-    let pair_implications =
-        aux::extract_pair_implications(prob, target_col, num_blocks, &col_block);
+    let pair_implications = aux::extract_pair_implications(prob, target_col, &col_block);
 
     Some(CommonTargetModel {
         target_col,
         dir,
-        target_obj_min,
-        obj_offset_min,
-        other_box_min,
         target_lb_int,
         target_ub_int,
         blocks,
@@ -401,16 +366,20 @@ fn try_extract_for_target(
     })
 }
 
-/// Detects a complete name-free common-target block model from `prob`, if one exists.
+pub(crate) fn detect_common_target_model_screened(prob: &MipProblem) -> Option<CommonTargetModel> {
+    for (t_col, dir) in find_target_candidates(prob) {
+        if let Some(model) = try_extract_for_target(prob, t_col, dir) {
+            return Some(model);
+        }
+    }
+    None
+}
+
+/// Detects a name-free common-target block model from `prob`, if one exists.
 #[must_use]
 pub fn detect_common_target_model(prob: &MipProblem) -> Option<CommonTargetModel> {
     if !passes_cheap_screen(prob) {
         return None;
     }
-    for (t_col, dir, c_r) in find_target_candidates(prob) {
-        if let Some(model) = try_extract_for_target(prob, t_col, dir, c_r) {
-            return Some(model);
-        }
-    }
-    None
+    detect_common_target_model_screened(prob)
 }

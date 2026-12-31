@@ -1,19 +1,16 @@
-//! Exact rational RREF and low-slack local pattern enumeration for common-target blocks.
-
 use crate::budget::Budget;
 use crate::reformulate::rational::Rat128;
 use crate::search::target_reform_detect::{
     AggregateCert, FixedLocalVar, LocalLeRow, MAX_BLOCK_VARS, TargetBlock, TargetDir,
+    checked_binom_u128,
 };
 use std::collections::BTreeMap;
 
-/// Bitmask representation of one valid `{0, 1}^{n_w}` local block assignment (`n_w <= 64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BlockPattern {
     pub mask: u64,
 }
 
-/// Configurable bounds controlling exact RREF + low-slack enumeration cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnumLimits {
     pub max_recon_space: u128,
@@ -33,7 +30,6 @@ impl Default for EnumLimits {
     }
 }
 
-/// Borrowed block specification passed to [`enumerate_block_patterns`].
 #[derive(Debug, Clone, Copy)]
 pub struct BlockEnumInput<'a> {
     pub n_w: usize,
@@ -42,13 +38,45 @@ pub struct BlockEnumInput<'a> {
     pub fixed_local: &'a [FixedLocalVar],
 }
 
-/// Outcome of exact local pattern enumeration for one block at a given target cardinality.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternEnumResult {
-    /// Complete, exact set of all valid binary patterns (sorted & deduplicated).
     Complete(Vec<BlockPattern>),
-    /// Declined or stopped early (budget exceeded, overflow, or reconstruction space too large).
     Incomplete,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LocalSigKey {
+    pub(crate) n_w: usize,
+    pub(crate) rows: Vec<(i64, Vec<(u8, i64)>)>,
+}
+
+pub(crate) fn block_local_sig(block: &TargetBlock) -> LocalSigKey {
+    let mut rows: Vec<(i64, Vec<(u8, i64)>)> = block
+        .local_le_rows
+        .iter()
+        .map(|r| (r.rhs, r.terms.clone()))
+        .collect();
+    rows.sort_unstable();
+    LocalSigKey {
+        n_w: block.cols.len(),
+        rows,
+    }
+}
+
+pub(crate) fn block_fixed_masks(n_w: usize, fixed_local: &[FixedLocalVar]) -> Option<(u64, u64)> {
+    let (mut z, mut o) = (0_u64, 0_u64);
+    for fv in fixed_local {
+        if usize::from(fv.local_idx) >= n_w {
+            return None;
+        }
+        let bit = 1_u64 << u32::from(fv.local_idx);
+        if fv.val == 0 {
+            z |= bit;
+        } else {
+            o |= bit;
+        }
+    }
+    Some((z, o))
 }
 
 struct ExactRref {
@@ -58,18 +86,6 @@ struct ExactRref {
     free_mat: Vec<Vec<Rat128>>,
     u_mat: Vec<Vec<Rat128>>,
     z_mat: Vec<Vec<Rat128>>,
-}
-
-fn checked_binom_u128(n: u128, k: u128) -> Option<u128> {
-    if k > n {
-        return Some(0);
-    }
-    let k = k.min(n - k);
-    let mut res = 1_u128;
-    for i in 1..=k {
-        res = res.checked_mul(n - k + i)? / i;
-    }
-    Some(res)
 }
 
 fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Option<ExactRref> {
@@ -415,7 +431,7 @@ fn compute_max_row_slacks(cert: &AggregateCert) -> Vec<i64> {
         .collect()
 }
 
-/// Enumerates ALL valid `{0, 1}^{n_w}` patterns of a block with cardinality `== target`.
+/// Enumerates all valid `{0, 1}^{n_w}` patterns of a block with cardinality `== target`.
 #[must_use]
 pub fn enumerate_block_patterns(
     input: BlockEnumInput<'_>,
@@ -437,23 +453,17 @@ pub fn enumerate_block_patterns(
         return PatternEnumResult::Complete(Vec::new());
     }
 
-    let (mut fixed_zero_mask, mut fixed_one_mask) = (0_u64, 0_u64);
-    if apply_fixed_local {
-        for fv in input.fixed_local {
-            if usize::from(fv.local_idx) >= input.n_w {
-                return PatternEnumResult::Incomplete;
-            }
-            let bit = 1_u64 << u32::from(fv.local_idx);
-            if fv.val == 0 {
-                fixed_zero_mask |= bit;
-            } else {
-                fixed_one_mask |= bit;
-            }
-        }
-        if (fixed_zero_mask & fixed_one_mask) != 0 {
+    let (fixed_zero_mask, fixed_one_mask) = if apply_fixed_local {
+        let Some((fz, fo)) = block_fixed_masks(input.n_w, input.fixed_local) else {
+            return PatternEnumResult::Incomplete;
+        };
+        if (fz & fo) != 0 {
             return PatternEnumResult::Complete(Vec::new());
         }
-    }
+        (fz, fo)
+    } else {
+        (0, 0)
+    };
 
     let m = input.cert.rows.len();
     if m == 0 || m > limits.max_rows {
@@ -522,13 +532,12 @@ type CertRowKey = (i64, i64, Vec<(u8, i64)>);
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct BlockEnumKey {
-    n_w: usize,
+    local_sig: LocalSigKey,
     dir: TargetDir,
     alpha: i64,
     rhs_sum: i64,
     exact_col_sum: bool,
     cert_rows: Vec<CertRowKey>,
-    local_rows: Vec<(i64, Vec<(u8, i64)>)>,
     fixed: Vec<(u8, u8)>,
     target: i64,
 }
@@ -541,12 +550,6 @@ fn make_block_enum_key(block: &TargetBlock, target: i64, apply_fixed_local: bool
         .map(|r| (r.lambda, r.rhs, r.terms.clone()))
         .collect();
     cert_rows.sort_unstable();
-    let mut local_rows: Vec<(i64, Vec<(u8, i64)>)> = block
-        .local_le_rows
-        .iter()
-        .map(|r| (r.rhs, r.terms.clone()))
-        .collect();
-    local_rows.sort_unstable();
     let mut fixed = if apply_fixed_local {
         block
             .fixed_local
@@ -559,21 +562,19 @@ fn make_block_enum_key(block: &TargetBlock, target: i64, apply_fixed_local: bool
     fixed.sort_unstable();
     fixed.dedup();
     BlockEnumKey {
-        n_w: block.cols.len(),
+        local_sig: block_local_sig(block),
         dir: block.agg_cert.dir,
         alpha: block.agg_cert.alpha,
         rhs_sum: block.agg_cert.rhs_sum,
         exact_col_sum: block.agg_cert.exact_col_sum,
         cert_rows,
-        local_rows,
         fixed,
         target,
     }
 }
 
-/// Enumerates exact local patterns for all blocks at `target`, caching by canonical block signature.
 #[must_use]
-pub fn enumerate_all_blocks_patterns(
+pub(crate) fn enumerate_all_blocks_patterns(
     blocks: &[TargetBlock],
     target: i64,
     apply_fixed_local: bool,

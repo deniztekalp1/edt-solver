@@ -1,5 +1,3 @@
-//! Primal pattern construction, deterministic single-position repair, and name-free lifting.
-//!
 //! Strictly primal-only: NEVER emits dual bounds. Every returned full-space solution is verified
 //! independently via [`crate::search::heuristics::verify_original_solution`].
 
@@ -8,13 +6,13 @@ mod lift;
 #[path = "target_reform_pool.rs"]
 mod pool;
 
-pub use lift::lift_block_assignment_to_original;
-pub use pool::generate_primal_pattern_pools;
+pub(crate) use lift::lift_block_assignment_to_original;
 
 use crate::budget::Budget;
 use crate::problem::MipProblem;
 use crate::search::target_reform_detect::CommonTargetModel;
 use crate::search::target_reform_enum::BlockPattern;
+use crate::search::target_reform_search::{MergedCross, merge_cross_rows};
 use crate::toggles::SolverToggles;
 use std::collections::BTreeMap;
 
@@ -48,12 +46,6 @@ impl SplitMix64 {
 }
 
 #[derive(Debug, Clone)]
-struct RepairCrossRow {
-    lhs: Option<i64>,
-    rhs: Option<i64>,
-}
-
-#[derive(Debug, Clone)]
 struct FastPairImp {
     block_u: usize,
     block_v: usize,
@@ -75,7 +67,7 @@ impl FastPairImp {
 }
 
 #[inline]
-fn cross_row_viol(row: &RepairCrossRow, val: i64) -> i64 {
+fn cross_row_viol(row: &MergedCross, val: i64) -> i64 {
     let mut v = 0_i64;
     if let Some(lb) = row.lhs
         && val < lb
@@ -101,12 +93,10 @@ fn eval_block_cross_contrib(terms: &[(u8, i64)], mask: u64) -> i64 {
     acc
 }
 
-type CrossExprKey = Vec<(usize, u8, i64)>;
-type CrossBoundsPair = (Option<i64>, Option<i64>);
 type BlockCrossList = Vec<(usize, Vec<(u8, i64)>)>;
 
 struct RepairData {
-    cross_rows: Vec<RepairCrossRow>,
+    cross_rows: Vec<MergedCross>,
     block_cross: Vec<BlockCrossList>,
     row_blocks: Vec<Vec<usize>>,
     fast_pairs: Vec<FastPairImp>,
@@ -114,24 +104,12 @@ struct RepairData {
 }
 
 impl RepairData {
-    fn build(model: &CommonTargetModel) -> Self {
+    fn build(model: &CommonTargetModel) -> Option<Self> {
         let num_blocks = model.blocks.len();
-        let mut merged: BTreeMap<CrossExprKey, CrossBoundsPair> = BTreeMap::new();
-        for cr in &model.cross_rows {
-            let e = merged.entry(cr.terms.clone()).or_insert((None, None));
-            if let Some(lb) = cr.lhs {
-                e.0 = Some(e.0.map_or(lb, |p| p.max(lb)));
-            }
-            if let Some(ub) = cr.rhs {
-                e.1 = Some(e.1.map_or(ub, |p| p.min(ub)));
-            }
-        }
-        let mut cross_rows = Vec::with_capacity(merged.len());
+        let (merged_terms, cross_rows) = merge_cross_rows(&model.cross_rows)?;
         let mut block_cross: Vec<BlockCrossList> = vec![Vec::new(); num_blocks];
-        let mut row_blocks: Vec<Vec<usize>> = Vec::with_capacity(merged.len());
-        for (terms, (lhs, rhs)) in merged {
-            let c_idx = cross_rows.len();
-            cross_rows.push(RepairCrossRow { lhs, rhs });
+        let mut row_blocks: Vec<Vec<usize>> = Vec::with_capacity(merged_terms.len());
+        for (c_idx, terms) in merged_terms.into_iter().enumerate() {
             let mut by_b: BTreeMap<usize, Vec<(u8, i64)>> = BTreeMap::new();
             for (b_id, loc, coeff) in terms {
                 by_b.entry(b_id).or_default().push((loc, coeff));
@@ -161,13 +139,13 @@ impl RepairData {
             block_pairs[imp.block_v].push(p_idx);
         }
 
-        Self {
+        Some(Self {
             cross_rows,
             block_cross,
             row_blocks,
             fast_pairs,
             block_pairs,
-        }
+        })
     }
 
     fn compute_violations(&self, cov: &[i64], chosen: &[BlockPattern]) -> (i64, Vec<u32>) {
@@ -320,9 +298,7 @@ impl MoveEvalCtx<'_> {
     }
 }
 
-/// Runs deterministic single-position pattern repair to satisfy all cross rows and pair implications.
-#[must_use]
-pub fn repair_block_patterns(
+fn repair_block_patterns(
     model: &CommonTargetModel,
     pools: &[Vec<BlockPattern>],
     seed: u64,
@@ -332,7 +308,7 @@ pub fn repair_block_patterns(
     if pools.len() != num_blocks || pools.iter().any(Vec::is_empty) {
         return None;
     }
-    let data = RepairData::build(model);
+    let data = RepairData::build(model)?;
     let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678);
     let mut work_acc = 0_u64;
 
@@ -407,9 +383,8 @@ pub fn repair_block_patterns(
     None
 }
 
-/// Attempts full primal construction + lifting at `target_primal`.
 #[must_use]
-pub fn construct_primal_for_target(
+pub(crate) fn construct_primal_for_target(
     prob: &MipProblem,
     model: &CommonTargetModel,
     target_primal: i64,
@@ -417,7 +392,7 @@ pub fn construct_primal_for_target(
     seed: u64,
     budget: Budget,
 ) -> Option<Vec<f64>> {
-    let pools = generate_primal_pattern_pools(&model.blocks, target_primal, budget)?;
+    let pools = pool::generate_primal_pattern_pools(&model.blocks, target_primal, budget)?;
     let chosen_masks = repair_block_patterns(model, &pools, seed, budget)?;
     lift_block_assignment_to_original(
         prob,
