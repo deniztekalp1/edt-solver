@@ -351,7 +351,7 @@ pub(super) fn solve_root_with_restarts(
         }
 
         let mut fbbt = FbbtWork::new(iter.lp.num_rows);
-        let total_rc_fixed = match run_root_rc_fix_loop(
+        let rc_counts = match run_root_rc_fix_loop(
             env,
             &mut st,
             &mut iter,
@@ -359,11 +359,11 @@ pub(super) fn solve_root_with_restarts(
             restart_idx,
             &mut cut_hook,
         ) {
-            Ok(fixed) => fixed,
+            Ok(counts) => counts,
             Err(out) => return finish_root(st.shadow, out),
         };
-        st.root_rc_fixed_any |= total_rc_fixed > 0;
-        match try_root_restart(env, &mut st, &iter.lp, total_rc_fixed, restart_idx) {
+        st.root_rc_fixed_any |= rc_counts.total_fixed > 0;
+        match try_root_restart(env, &mut st, &iter.lp, rc_counts, restart_idx) {
             RestartAction::Restart => {
                 restart_idx += 1;
                 st.metrics.telemetry.search.root_restarts += 1;
