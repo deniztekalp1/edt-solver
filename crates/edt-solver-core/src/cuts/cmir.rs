@@ -157,8 +157,6 @@ pub(super) fn separate_cmir_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     separate_cmir_cuts_impl(ctx, false, out);
 }
 
-/// Root-node c-MIR separation: also applies single-row c-MIR to sparse tight active cut rows
-/// (rank-2+ c-MIR) with strict sparsity, efficacy, and work caps.
 pub(super) fn separate_cmir_cuts_root(ctx: &CutContext<'_>, out: &mut Vec<Cut>) {
     separate_cmir_cuts_impl(ctx, true, out);
 }
@@ -958,10 +956,6 @@ mod tests {
 
     #[test]
     fn half_divisor_and_rank2_cmir_tighten_without_cutting_feasible_points() {
-        // Original row: 4 x0 + 4 x1 <= 6 (x0, x1 in {0, 1, 2}); active cut row: 2 x0 + 2 x1 <= 3.
-        // At primal (0.75, 0.75), dividing by a/2 = 2 on original row yields x0 + x1 <= 1 (rhs=1.5 -> floor 1).
-        // Rank-2 cut row 8 x0 + 8 x1 + 3 x2 - 16 y <= 0 (y in {0,1}, x0,x1 in [0,2], x2 in [0,3])
-        // separates valid rank-2 cut via separate_cmir_cuts_root without cutting any feasible integer point.
         let vars = vec![
             Variable {
                 name: "x0".into(),
@@ -1009,7 +1003,6 @@ mod tests {
             rows,
         );
         let mut lp = LpProblem::from_mip(&prob, None, None);
-        // Append valid rank-1 cut row: 8 x0 + 8 x1 + 3 x2 - 16 y <= 0
         lp.add_row(
             &[0, 1, 2, 3],
             &[8.0, 8.0, 3.0, -16.0],

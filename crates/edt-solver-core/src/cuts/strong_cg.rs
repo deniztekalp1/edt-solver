@@ -1,9 +1,3 @@
-//! Letchford-Lodi (2002) Strong Chvátal-Gomory (`strong_cg`) cuts on certified tableau rows.
-//!
-//! Runs directly on the already-extracted simplex tableau rows from `gmi_tableau`, costing zero
-//! extra LU factorizations or BTRAN solves. Applies strict outward rounding on both `f0` and
-//! breakpoint indices so every generated inequality is valid for all feasible integer points.
-
 use crate::cuts::gmi::{GlobalGmiGuard, GlobalNonbasicShift, resolve_global_nonbasic_shift};
 use crate::cuts::gmi_tableau::{TableauRowCert, TableauScratch, gmi_gamma};
 use crate::cuts::pool::{
@@ -61,10 +55,6 @@ fn select_strong_cg_params(cert: TableauRowCert) -> Option<StrongCgParams> {
     })
 }
 
-/// Computes the exact outward-rounded Strong CG coefficient `gamma >= 0` for a shifted
-/// nonbasic term `a_bar * y_j` (`y_j >= 0`) in direction `params.dir`.
-/// Returns `None` if a continuous variable has negative coefficient (breaking Strong CG validity)
-/// or an unbounded integer variable sits within `unbdd_err` of an integer wrap boundary.
 fn strong_cg_gamma(
     a_bar: f64,
     params: StrongCgParams,
@@ -447,11 +437,6 @@ mod tests {
 
     #[test]
     fn strong_cg_on_general_bounds_mip_separates_valid_cuts_without_cutting_feasible_solutions() {
-        // General-bound pure-integer MIP with fractional LP optimum and negative coefficients:
-        // min -x0 + 2 x1 + 2 x2 + 2 x3
-        // s.t. 5 x0 + 2 x1 + 4 x2 - 3 x3 = 12,  x0 in [0, 5], x1 in [1, 4], x2 in [0, 3], x3 in [-1, 2]
-        // At LP opt: x1=1, x2=0, x3=-1 => 5 x0 = 12 - 2 - 3 = 7 => x0 = 1.4 (f0 = 0.4, k = 2).
-        // Nonbasic shifts: y1 = x1 - 1 (a=0.4), y2 = x2 (a=0.8), y3 = x3 + 1 (a=-0.6, f=0.4) -> also test a=0.41/0.71.
         let prob = MipProblem::new(
             "scg_gen_bounds".into(),
             "obj".into(),
@@ -521,7 +506,6 @@ mod tests {
             .collect();
         assert!(!scg_cuts.is_empty(), "expected at least one strong_cg cut");
 
-        // Enumerate EVERY feasible integer solution in the box and verify via DebugSolution!
         let mut checked = 0usize;
         for x0 in 0..=5 {
             for x1 in 1..=4 {

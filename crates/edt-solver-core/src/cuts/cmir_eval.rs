@@ -1,17 +1,42 @@
-//! Single-row VUB-substituted c-MIR divisor selection and MIR rounding evaluation.
-
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::cuts::{CMIR_FRAC_MAX, CMIR_FRAC_MIN, Cut};
 
-/// Nonnegative VUB slack substitution `s_vub = coeff * x[bin_col] + const_ub - x[cont_col] >= 0`
-/// carrying negative coefficient `s_coeff < 0` in the aggregated inequality before c-MIR rounding.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct VubSlackTerm {
-    pub(super) cont_col: usize,
-    pub(super) bin_col: usize,
-    pub(super) coeff: f64,
-    pub(super) const_ub: f64,
-    pub(super) s_coeff: f64,
+    cont_col: usize,
+    bin_col: usize,
+    coeff: f64,
+    const_ub: f64,
+    pos_a: f64,
+}
+
+impl VubSlackTerm {
+    fn from_pos_coeff(
+        cont_col: usize,
+        bin_col: usize,
+        coeff: f64,
+        const_ub: f64,
+        pos_a: f64,
+    ) -> Self {
+        debug_assert!(pos_a > 0.0);
+        Self {
+            cont_col,
+            bin_col,
+            coeff,
+            const_ub,
+            pos_a,
+        }
+    }
+
+    fn apply_mir(self, inv_d: f64, inv_1mf: f64, cut_acc: &mut DenseAcc, rhs_x: &mut f64) {
+        let mir_s = (-self.pos_a * inv_d) * inv_1mf;
+        if mir_s == 0.0 {
+            return;
+        }
+        cut_acc.add(self.cont_col, -mir_s);
+        cut_acc.add(self.bin_col, mir_s * self.coeff);
+        *rhs_x -= mir_s * self.const_ub;
+    }
 }
 
 pub(super) struct CmirEvalScratch {
@@ -115,13 +140,13 @@ pub(super) fn apply_vub_mode(
                 agg_rhs -= a * vub.const_ub;
                 agg.add(vub.bin_col, a * vub.coeff);
                 if a > 1e-9 {
-                    vub_slacks.push(VubSlackTerm {
-                        cont_col: c,
-                        bin_col: vub.bin_col,
-                        coeff: vub.coeff,
-                        const_ub: vub.const_ub,
-                        s_coeff: -a,
-                    });
+                    vub_slacks.push(VubSlackTerm::from_pos_coeff(
+                        c,
+                        vub.bin_col,
+                        vub.coeff,
+                        vub.const_ub,
+                        a,
+                    ));
                 }
                 continue;
             }
@@ -186,7 +211,6 @@ pub(super) fn collect_cmir_divisors(
     deltas
 }
 
-/// Applies the exact c-MIR procedure across candidate divisors on a single aggregated row.
 pub(super) fn generate_cmir_from_row(
     ctx: &CutContext<'_>,
     agg_rhs: f64,
@@ -313,14 +337,8 @@ pub(super) fn eval_cmir_divisor(
         }
     }
 
-    for term in &eval.vub_slacks {
-        let mir_s = (term.s_coeff * inv_d) * inv_1mf;
-        if mir_s == 0.0 {
-            continue;
-        }
-        cut_acc.add(term.cont_col, -mir_s);
-        cut_acc.add(term.bin_col, mir_s * term.coeff);
-        rhs_x -= mir_s * term.const_ub;
+    for &term in &eval.vub_slacks {
+        term.apply_mir(inv_d, inv_1mf, cut_acc, &mut rhs_x);
     }
 
     ctx.finalize_cut(cut_acc, rhs_x)
