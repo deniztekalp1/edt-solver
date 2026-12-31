@@ -36,6 +36,11 @@ pub(super) const PIVOT_TOL: f64 = 1e-9;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
 pub(super) const MAX_REFACTOR_FREQ: usize = 240;
 
+#[inline]
+pub(super) const fn factor_reuse_eta_cap(refactor_freq: usize) -> usize {
+    (refactor_freq * 3) / 4
+}
+
 /// Persistent stateful Revised Dual Simplex LP solver.
 ///
 /// Shares immutable Ruiz-scaled CSC/CSR problem data via `Arc<ScaledLpModel>` and
@@ -518,7 +523,7 @@ impl DualSimplexSolver {
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let can_reuse_factor = obj_override.is_none()
             && self.factor_valid
-            && self.factor.num_etas() < refactor_freq / 2
+            && self.factor.num_etas() < factor_reuse_eta_cap(refactor_freq)
             && initial_basis.is_some_and(|b| b.matches_basic_set(&self.basic_vars, total));
 
         // A cold start only guesses positions from cost signs; it has none worth keeping.
@@ -809,7 +814,14 @@ impl DualSimplexSolver {
                     perturbed = false;
                     pert_base_mag = 0.0;
                     stall_iters = 0;
-                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                    let can_reuse_clean_lu = !self.factor.needs_refactor(refactor_freq)
+                        && self.factor.num_etas() < refactor_freq / 2
+                        && self.max_primal_row_residual() <= 1e-7;
+                    if can_reuse_clean_lu {
+                        self.recompute_duals();
+                    } else {
+                        self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                    }
                     // Only flip strictly dual-infeasible bounded vars; NEVER flip degenerate `d == 0` vars!
                     let dual_tol = self.dual_tol();
                     let primal_feas = self.select_leaving_row(false).is_none();
@@ -856,7 +868,7 @@ impl DualSimplexSolver {
                 }
 
                 if self.factor.num_etas() > 0 {
-                    let fast_ok = self.factor.num_etas() < refactor_freq / 2
+                    let fast_ok = !self.factor.needs_refactor(refactor_freq)
                         && self.max_dual_infeas() <= self.dual_tol() * 10.0
                         && (is_probe || self.max_primal_row_residual() <= 1e-7);
                     if !fast_ok {
@@ -1540,11 +1552,14 @@ impl DualSimplexSolver {
             }
 
             let Some((q, enter_dir, _)) = best_q else {
-                // Verify optimality on a fresh factorization.
                 if self.factor.num_etas() > 0 {
-                    self.refactorize_and_recompute(false, RefactorCause::Certificate);
-                    if self.max_dual_infeas() > d_tol * 10.0 {
-                        continue;
+                    let clean_ok = !self.factor.needs_refactor(refactor_freq)
+                        && self.max_primal_row_residual() <= 1e-7;
+                    if !clean_ok {
+                        self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                        if self.max_dual_infeas() > d_tol * 10.0 {
+                            continue;
+                        }
                     }
                 }
                 self.rebuild_infeas_rows();
@@ -3208,5 +3223,179 @@ mod tests {
         let tel2 = solver.take_telemetry();
         assert_eq!(tel2.warm_starts, 1);
         assert_eq!(tel2.refactor_basis_change, 0);
+    }
+
+    fn make_independent_ge_lp(m: usize) -> LpProblem {
+        let mut vars = Vec::with_capacity(m + 1);
+        for i in 0..m {
+            vars.push(Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 2.0,
+            });
+        }
+        vars.push(Variable {
+            name: "alt0".to_string(),
+            var_type: VarType::Continuous,
+            lb: 0.0,
+            ub: 10.0,
+            obj: 2.0,
+        });
+        let mut rows = Vec::with_capacity(m);
+        rows.push(ConstraintRow {
+            name: "r0".to_string(),
+            sense: RowSense::Ge,
+            lhs: 1.0,
+            rhs: f64::INFINITY,
+            cols: vec![ColIdx(0), ColIdx(m as u32)],
+            vals: vec![1.0, 1.0],
+        });
+        for i in 1..m {
+            rows.push(ConstraintRow {
+                name: format!("r{i}"),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(i as u32)],
+                vals: vec![1.0],
+            });
+        }
+        let prob = MipProblem::new(
+            format!("indep_ge_{m}"),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        LpProblem::from_mip(&prob, None, None)
+    }
+
+    #[test]
+    fn cert_opt_fast_and_basis_reuse_skip_refactor_between_half_and_three_quarters_freq() {
+        let m = 20;
+        let lp = make_independent_ge_lp(m);
+        let cfg = LpConfig {
+            use_scaling: false,
+            ..LpConfig::default()
+        };
+        let mut solver = DualSimplexSolver::new(&lp, false);
+
+        let sol1 = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(sol1.status, LpStatus::Optimal);
+        assert!((sol1.obj_value - 40.0).abs() <= 1e-8);
+        assert!(
+            sol1.safe_dual_bound
+                .is_some_and(|db| (db.value() - 40.0).abs() <= 1e-7)
+        );
+        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        assert_eq!(solver.factor.num_etas(), m);
+        assert!(m >= refactor_freq / 2 && m < factor_reuse_eta_cap(refactor_freq));
+        let tel1 = solver.take_telemetry();
+        assert_eq!(tel1.refactor_certificate, 0);
+
+        let mut ub2 = lp.col_ub.clone();
+        ub2[0] = 5.0;
+        let sol2 = solver.solve_with_bounds(&lp.col_lb, &ub2, Some(&sol1.basis), &cfg);
+        assert_eq!(sol2.status, LpStatus::Optimal);
+        assert!((sol2.obj_value - 40.0).abs() <= 1e-8);
+        assert!(
+            sol2.safe_dual_bound
+                .is_some_and(|db| (db.value() - 40.0).abs() <= 1e-7)
+        );
+        let tel2 = solver.take_telemetry();
+        assert_eq!(tel2.warm_starts, 1);
+        assert_eq!(tel2.refactor_basis_change, 0);
+        assert_eq!(tel2.refactor_certificate, 0);
+
+        let probe = solver.probe_with_snapshot(&lp.col_lb, &ub2, None, &sol1.basis, &cfg);
+        assert_eq!(probe.status, LpStatus::Optimal);
+        assert!((probe.obj_value - 40.0).abs() <= 1e-8);
+        let tel3 = solver.take_telemetry();
+        assert_eq!(tel3.refactor_basis_change, 0);
+        assert_eq!(tel3.refactor_certificate, 0);
+    }
+
+    #[test]
+    fn cert_opt_fast_falls_back_to_refactor_when_primal_residual_exceeds_tol() {
+        let lp = make_independent_ge_lp(20);
+        let cfg = LpConfig {
+            use_scaling: false,
+            ..LpConfig::default()
+        };
+        let mut solver = DualSimplexSolver::new(&lp, false);
+        let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert_eq!(solver.factor.num_etas(), 20);
+        let _ = solver.take_telemetry();
+
+        solver.x_basic[0] += 1e-5;
+        solver.rebuild_infeas_rows();
+        assert!(solver.max_primal_row_residual() > 1e-7);
+
+        solver.solve_telemetry = LpTelemetry::for_solve();
+        let res = solver.run_dual_phase_ii(false, None, None, false);
+        assert_eq!(res, PhaseResult::Optimal);
+        assert_eq!(solver.solve_telemetry.refactor_certificate, 1);
+        assert_eq!(solver.factor.num_etas(), 0);
+        assert!(solver.max_primal_row_residual() <= 1e-12);
+    }
+
+    #[test]
+    fn unperturbation_reuses_clean_lu_and_falls_back_on_residual_or_eta_limit() {
+        let cfg = LpConfig {
+            use_scaling: false,
+            ..LpConfig::default()
+        };
+
+        let lp_clean = make_independent_ge_lp(10);
+        let mut solver_clean = DualSimplexSolver::new(&lp_clean, false);
+        let sol_clean =
+            solver_clean.solve_with_bounds(&lp_clean.col_lb, &lp_clean.col_ub, None, &cfg);
+        assert_eq!(sol_clean.status, LpStatus::Optimal);
+        assert_eq!(solver_clean.factor.num_etas(), 10);
+        let dual_tol = solver_clean.dual_tol();
+
+        let mut true_cost = solver_clean.cost.clone();
+        true_cost[10] = 2.0 - 5.0 * dual_tol;
+        solver_clean.solve_telemetry = LpTelemetry::for_solve();
+        let mut saved_cost = Some(true_cost);
+        let res_clean = solver_clean.dual_phase_ii_loop(false, None, None, false, &mut saved_cost);
+        assert_eq!(res_clean, PhaseResult::Optimal);
+        assert_eq!(solver_clean.solve_telemetry.refactor_certificate, 0);
+        assert_eq!(solver_clean.factor.num_etas(), 10);
+        assert!(solver_clean.compute_current_safe_min_dual(None).is_some());
+
+        let mut solver_dirty = DualSimplexSolver::new(&lp_clean, false);
+        let _ = solver_dirty.solve_with_bounds(&lp_clean.col_lb, &lp_clean.col_ub, None, &cfg);
+        solver_dirty.x_basic[0] += 1e-5;
+        solver_dirty.rebuild_infeas_rows();
+        let mut true_cost_dirty = solver_dirty.cost.clone();
+        true_cost_dirty[10] = 2.0 - 5.0 * dual_tol;
+        solver_dirty.solve_telemetry = LpTelemetry::for_solve();
+        let mut saved_cost_dirty = Some(true_cost_dirty);
+        let res_dirty =
+            solver_dirty.dual_phase_ii_loop(false, None, None, false, &mut saved_cost_dirty);
+        assert_eq!(res_dirty, PhaseResult::Optimal);
+        assert_eq!(solver_dirty.solve_telemetry.refactor_certificate, 1);
+        assert_eq!(solver_dirty.factor.num_etas(), 0);
+        assert!(solver_dirty.max_primal_row_residual() <= 1e-12);
+
+        let lp_high_eta = make_independent_ge_lp(20);
+        let mut solver_high_eta = DualSimplexSolver::new(&lp_high_eta, false);
+        let _ =
+            solver_high_eta.solve_with_bounds(&lp_high_eta.col_lb, &lp_high_eta.col_ub, None, &cfg);
+        assert_eq!(solver_high_eta.factor.num_etas(), 20);
+        let mut true_cost_high = solver_high_eta.cost.clone();
+        true_cost_high[20] = 2.0 - 5.0 * solver_high_eta.dual_tol();
+        solver_high_eta.solve_telemetry = LpTelemetry::for_solve();
+        let mut saved_cost_high = Some(true_cost_high);
+        let res_high =
+            solver_high_eta.dual_phase_ii_loop(false, None, None, false, &mut saved_cost_high);
+        assert_eq!(res_high, PhaseResult::Optimal);
+        assert_eq!(solver_high_eta.solve_telemetry.refactor_certificate, 1);
+        assert_eq!(solver_high_eta.factor.num_etas(), 0);
     }
 }

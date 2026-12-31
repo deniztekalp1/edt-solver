@@ -6,7 +6,8 @@
 
 use crate::budget::Timer;
 use crate::lp::dual_simplex::{
-    MAX_REFACTOR_FREQ, PhaseResult, RefactorCause, has_infeasible_bounds_slices, to_orig_obj_sense,
+    MAX_REFACTOR_FREQ, PhaseResult, RefactorCause, factor_reuse_eta_cap,
+    has_infeasible_bounds_slices, to_orig_obj_sense,
 };
 use crate::lp::lu::{FactorSnapshot, SparseVec};
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpStatus, VarStatus, compute_safe_dual_bound};
@@ -333,7 +334,7 @@ impl DualSimplexSolver {
         let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
         let basis_ok = parent_basis.basic_vars.len() == m && parent_basis.var_status.len() == total;
         let can_reuse = self.factor_valid
-            && self.factor.num_etas() < refactor_freq / 2
+            && self.factor.num_etas() < factor_reuse_eta_cap(refactor_freq)
             && basis_ok
             && parent_basis.basic_vars == self.basic_vars;
 
