@@ -2,7 +2,8 @@ use crate::budget::Budget;
 use crate::problem::MipProblem;
 use crate::reformulate::Rat128;
 use crate::search::assign_pricing::{
-    AssignPricingConfig, enumerate_all_residual_types, lb_q_to_cert_min, rat_upper_for_incumbent,
+    AssignPricingConfig, Step5NarrowAction, Step5NarrowCtx, enumerate_all_residual_types,
+    lb_q_to_cert_min, rat_upper_for_incumbent, run_step5_narrow_zero_loss,
 };
 use crate::search::assign_pricing_detect::{
     AssignmentModel, ModelCoverage, detect_assignment_structure,
@@ -10,17 +11,10 @@ use crate::search::assign_pricing_detect::{
 use crate::search::assign_pricing_dp::PricedPattern;
 use crate::search::assign_pricing_master::{
     CgConfig, MasterBudgetSpec, Step5ChildEnv, build_master_mip, make_master_cfg,
-    reconstruct_reduced_solution, reconstruct_reduced_solution_refs, remaining_work_cap,
-    run_column_generation, run_step5_master_child, seed_initial_columns, solve_master_mip,
-    step5_remaining_work,
+    reconstruct_reduced_solution_refs, remaining_work_cap, run_column_generation,
+    run_step5_master_child, seed_initial_columns, solve_master_mip, step5_remaining_work,
 };
-use crate::search::assign_pricing_zero_loss::{
-    CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
-};
-use crate::search::assign_pricing_zero_loss_search::{
-    DEFAULT_ZERO_LOSS_MAX_VISITS, ZeroLossSearchCfg, ZeroLossSearchResult,
-    search_zero_loss_compressed,
-};
+use crate::search::assign_pricing_zero_loss::CertifiedSnapshot;
 use crate::search::types::{ObjLattice, certified_lattice_optimal, round_min_dual_to_lattice};
 use crate::stats::{LpTelemetry, SolveStatus};
 use crate::toggles::SolverToggles;
@@ -92,26 +86,6 @@ fn try_update_incumbent_values_refs(
     }
 }
 
-fn try_update_incumbent_refs(
-    prob: &MipProblem,
-    model: &AssignmentModel,
-    pools: &[Vec<&PricedPattern>],
-    out: &crate::solve::SolveOutput,
-    best_inc_min: &mut Option<f64>,
-    best_inc_sol: &mut Option<Vec<f64>>,
-) {
-    if let Some(sol) = &out.solution {
-        try_update_incumbent_values_refs(
-            prob,
-            model,
-            pools,
-            &sol.values,
-            best_inc_min,
-            best_inc_sol,
-        );
-    }
-}
-
 fn try_update_incumbent(
     prob: &MipProblem,
     model: &AssignmentModel,
@@ -120,15 +94,16 @@ fn try_update_incumbent(
     best_inc_min: &mut Option<f64>,
     best_inc_sol: &mut Option<Vec<f64>>,
 ) {
-    if let Some(sol) = &out.solution
-        && let Some(red) = reconstruct_reduced_solution(model, pools, &sol.values)
-        && let Some(orig_obj) = crate::search::heuristics::verify_original_solution(prob, &red)
-    {
-        let cand_min = crate::reformulate::lattice::to_min_val(prob.obj_sense, orig_obj);
-        if best_inc_min.is_none_or(|prev| cand_min < prev - 1e-9) {
-            *best_inc_min = Some(cand_min);
-            *best_inc_sol = Some(red);
-        }
+    if let Some(sol) = &out.solution {
+        let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|p| p.iter().collect()).collect();
+        try_update_incumbent_values_refs(
+            prob,
+            model,
+            &refs,
+            &sol.values,
+            best_inc_min,
+            best_inc_sol,
+        );
     }
 }
 
@@ -225,14 +200,16 @@ fn run_standalone_step5_attempt(
     };
     state.lp_iters += out.stats.lp_iters;
     state.lp_tel.merge(&out.stats.telemetry.lp);
-    try_update_incumbent_refs(
-        ctx.prob,
-        ctx.model,
-        pools,
-        &out,
-        &mut state.best_inc_min,
-        &mut state.best_inc_sol,
-    );
+    if let Some(sol) = &out.solution {
+        try_update_incumbent_values_refs(
+            ctx.prob,
+            ctx.model,
+            pools,
+            &sol.values,
+            &mut state.best_inc_min,
+            &mut state.best_inc_sol,
+        );
+    }
 }
 
 fn run_standalone_step5(
@@ -248,62 +225,47 @@ fn run_standalone_step5(
     };
     let step5_deadline = crate::work::current().saturating_add(step5_cap);
 
-    if ctx.model.coverage == ModelCoverage::Complete
-        && let Some(snap) = ctx.cert
-        && let ZeroLossSelection::Ready {
+    match run_step5_narrow_zero_loss(Step5NarrowCtx {
+        model: ctx.model,
+        pools,
+        cert: ctx.cert,
+        cfg: ctx.cfg,
+        budget: ctx.budget,
+        step5_deadline,
+        cutoff: state.best_inc_min,
+        seed: ctx.seed,
+    }) {
+        Step5NarrowAction::Found {
             pools: narrow_pools,
-            ..
-        } = select_zero_loss_patterns(ctx.model, pools, snap)
-        && let Some(narrow_rem) = step5_remaining_work(ctx.budget, step5_deadline)
-    {
-        let narrow_work = narrow_rem.min((ctx.cfg.rmp_work_cap / 2).max(1));
-        let narrow_deadline = crate::work::current().saturating_add(narrow_work);
-        let search_cfg = ZeroLossSearchCfg {
-            work_cap: narrow_work,
-            max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
-        };
-        match search_zero_loss_compressed(ctx.model, &narrow_pools, snap.pi, search_cfg, ctx.budget)
-        {
-            ZeroLossSearchResult::Found(master_sol) => {
-                try_update_incumbent_values_refs(
-                    ctx.prob,
-                    ctx.model,
-                    &narrow_pools,
-                    &master_sol,
-                    &mut state.best_inc_min,
-                    &mut state.best_inc_sol,
-                );
-                if state.is_closed(ctx.lattice) {
-                    return;
-                }
-            }
-            ZeroLossSearchResult::ProvenInfeasible => {}
-            ZeroLossSearchResult::Inconclusive => {
-                let narrow_left = narrow_deadline.saturating_sub(crate::work::current());
-                if narrow_left > 0
-                    && let Some(mip_rem) = step5_remaining_work(ctx.budget, step5_deadline)
-                {
-                    run_standalone_step5_attempt(
-                        ctx,
-                        &narrow_pools,
-                        step5_deadline,
-                        MasterBudgetSpec {
-                            desired_work: mip_rem.min(narrow_left),
-                            time_frac: 0.15,
-                            max_time_s: 2.5,
-                            node_limit: Some(1_000),
-                            cutoff: state.best_inc_min,
-                            seed: ctx.seed.wrapping_add(0xA553),
-                        },
-                        "standalone_zero_loss",
-                        state,
-                    );
-                    if state.is_closed(ctx.lattice) {
-                        return;
-                    }
-                }
-            }
+            sol,
+        } => {
+            try_update_incumbent_values_refs(
+                ctx.prob,
+                ctx.model,
+                &narrow_pools,
+                &sol,
+                &mut state.best_inc_min,
+                &mut state.best_inc_sol,
+            );
         }
+        Step5NarrowAction::FallbackMip {
+            pools: narrow_pools,
+            narrow_deadline,
+            spec,
+        } => {
+            run_standalone_step5_attempt(
+                ctx,
+                &narrow_pools,
+                narrow_deadline,
+                spec,
+                "standalone_zero_loss",
+                state,
+            );
+        }
+        Step5NarrowAction::None => {}
+    }
+    if state.is_closed(ctx.lattice) {
+        return;
     }
 
     let Some(full_rem) = step5_remaining_work(ctx.budget, step5_deadline) else {

@@ -38,6 +38,12 @@ impl Drop for IntReset {
     }
 }
 
+fn int_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    INT_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Rng(u64);
 impl Rng {
     fn next_u64(&mut self) -> u64 {
@@ -246,9 +252,7 @@ fn build_random_case(rng: &mut Rng, case_idx: usize) -> RandCase {
 
 #[test]
 fn differential_140_random_models_match_master_mip() {
-    let _g = INT_LOCK
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = int_read();
     let mut rng = Rng(0x5EED_C0DE_1234_5678);
     let (mut n_found, mut n_infeas, mut n_inconc_ge, mut n_subopt_mip) = (0, 0, 0, 0);
     let cfg = ZeroLossSearchCfg {
@@ -295,7 +299,12 @@ fn differential_140_random_models_match_master_mip() {
         }
     }
 
-    // Targeted Ge(pi > 0) case where only a suboptimal overlapping cover exists.
+    assert!(n_found >= 20 && n_infeas >= 20 && n_inconc_ge >= 5 && n_subopt_mip >= 1);
+}
+
+#[test]
+fn positive_pi_ge_suboptimal_overlap_returns_inconclusive_for_mip_fallback() {
+    let _g = int_read();
     let pi_pos = vec![rat(2, 1), rat(1, 1)];
     let m_pos = synthetic_model(&[JobSense::Ge, JobSense::Eq], &[2], Rat128::ZERO);
     let lb_pos = compute_certified_lb(&m_pos, &pi_pos, &[Rat128::ZERO]).unwrap_or(Rat128::ZERO);
@@ -305,21 +314,22 @@ fn differential_140_random_models_match_master_mip() {
     ]];
     let refs_pos: Vec<Vec<&PricedPattern>> = p_pos.iter().map(|v| v.iter().collect()).collect();
     let _sess = WorkSession::new(None);
-    let r_pos = search_zero_loss_compressed(
-        &m_pos,
-        &refs_pos,
-        &pi_pos,
-        ZeroLossSearchCfg::default(),
-        Budget::unbounded(),
+    assert_eq!(
+        search_zero_loss_compressed(
+            &m_pos,
+            &refs_pos,
+            &pi_pos,
+            ZeroLossSearchCfg::default(),
+            Budget::unbounded()
+        ),
+        ZeroLossSearchResult::Inconclusive
     );
-    assert_eq!(r_pos, ZeroLossSearchResult::Inconclusive);
     let out_pos = solve_master_mip(
         &build_master_mip_refs(&m_pos, &refs_pos, "pos"),
         &master_cfg(999),
     );
     assert_eq!(out_pos.stats.status, SolveStatus::Optimal);
     assert!(out_pos.stats.primal_bound.unwrap_or(0.0) > lb_pos.to_f64_down() + 1.5);
-    assert!(n_found >= 20 && n_infeas >= 20 && n_inconc_ge >= 5 && n_subopt_mip >= 1);
 }
 
 fn mk_var(name: String, var_type: VarType, ub: f64, obj: f64) -> Variable {
@@ -358,8 +368,7 @@ fn run_cg_default(
 }
 
 fn build_assign_mip(rng: &mut Rng, idx: usize) -> MipProblem {
-    let n_jobs = 5 + rng.range(4);
-    let n_types = 1 + rng.range(2);
+    let (n_jobs, n_types) = (5 + rng.range(4), 1 + rng.range(2));
     let mults: Vec<usize> = (0..n_types)
         .map(|_| {
             if n_types == 1 {
@@ -439,11 +448,10 @@ fn build_assign_mip(rng: &mut Rng, idx: usize) -> MipProblem {
 
 #[test]
 fn differential_full_mip_lifting_and_paranoia_verification() {
-    let _g = INT_LOCK
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = int_read();
     let mut rng = Rng(0xA11_7E57_9876_5432);
     let cfg = AssignPricingConfig::default();
+    let mut found_count = 0usize;
 
     for idx in 0..16usize {
         let prob = build_assign_mip(&mut rng, idx);
@@ -468,6 +476,7 @@ fn differential_full_mip_lifting_and_paranoia_verification() {
                 ZeroLossSearchCfg::default(),
                 Budget::unbounded(),
             ) {
+                found_count += 1;
                 let red = reconstruct_reduced_solution_refs(&model, &pools, &sol);
                 assert!(red.is_some());
                 if let Some(rv) = red {
@@ -500,6 +509,7 @@ fn differential_full_mip_lifting_and_paranoia_verification() {
         );
         assert!((pr - pa).abs() < 1e-6, "case {idx}: ref={pr} ap={pa}");
     }
+    assert!(found_count >= 1, "expected >=1 lifted zero-loss cover");
 }
 
 fn build_hard_search_case() -> (AssignmentModel, Vec<Vec<PricedPattern>>, Vec<Rat128>) {
@@ -544,8 +554,8 @@ fn strict_zero_overshoot_under_tight_work_caps_visits_size_and_interrupt() {
     let _reset = IntReset;
     let (model, pools, pi) = build_hard_search_case();
     let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|p| p.iter().collect()).collect();
-
-    let run_lim = |work_cap: u64, max_visits: usize, b: Budget| {
+    let inconc = ZeroLossSearchResult::Inconclusive;
+    let run = |work_cap: u64, max_visits: usize, b: Budget| {
         let cfg = ZeroLossSearchCfg {
             work_cap,
             max_visits,
@@ -555,10 +565,7 @@ fn strict_zero_overshoot_under_tight_work_caps_visits_size_and_interrupt() {
     for cap in [1u64, 2, 7, 17, 31, 32, 33, 64, 150, 500, 1_500] {
         let _sess = WorkSession::new(None);
         let before = work::current();
-        assert_eq!(
-            run_lim(cap, 50_000, Budget::unbounded()),
-            ZeroLossSearchResult::Inconclusive
-        );
+        assert_eq!(run(cap, 50_000, Budget::unbounded()), inconc);
         let used = work::current() - before;
         assert!(used > 0 && used <= cap, "overshoot: cap={cap}, used={used}");
     }
@@ -566,28 +573,19 @@ fn strict_zero_overshoot_under_tight_work_caps_visits_size_and_interrupt() {
         let (start, lim) = (1_234u64, 1_234 + delta);
         let _sess = WorkSession::new(Some(lim));
         work::add(start);
-        let budget = Budget::deterministic(None, None).with_work_limit(Some(lim));
-        assert_eq!(
-            run_lim(100_000, 50_000, budget),
-            ZeroLossSearchResult::Inconclusive
-        );
+        let b = Budget::deterministic(None, None).with_work_limit(Some(lim));
+        assert_eq!(run(100_000, 50_000, b), inconc);
         assert!(work::current() <= lim && work::current() > start);
     }
     {
         let _sess = WorkSession::new(None);
-        assert_eq!(
-            run_lim(1_000_000, 1, Budget::unbounded()),
-            ZeroLossSearchResult::Inconclusive
-        );
+        assert_eq!(run(1_000_000, 1, Budget::unbounded()), inconc);
         assert!(work::current() > 0 && work::current() < 5_000);
     }
     {
-        let big = synthetic_model(
-            &vec![JobSense::Eq; MAX_COMPRESSED_JOBS + 1],
-            &[1],
-            Rat128::ZERO,
-        );
-        let big_pi = vec![Rat128::ZERO; MAX_COMPRESSED_JOBS + 1];
+        let big_n = MAX_COMPRESSED_JOBS + 1;
+        let big = synthetic_model(&vec![JobSense::Eq; big_n], &[1], Rat128::ZERO);
+        let big_pi = vec![Rat128::ZERO; big_n];
         let _sess = WorkSession::new(None);
         let r = search_zero_loss_compressed(
             &big,
@@ -596,51 +594,55 @@ fn strict_zero_overshoot_under_tight_work_caps_visits_size_and_interrupt() {
             ZeroLossSearchCfg::default(),
             Budget::unbounded(),
         );
-        assert_eq!(
-            (r, work::current()),
-            (ZeroLossSearchResult::Inconclusive, 0)
-        );
+        assert_eq!((r, work::current()), (inconc.clone(), 0));
     }
     {
         let _sess = WorkSession::new(None);
         request_interrupt();
-        let r = run_lim(6_000_000, 50_000, Budget::unbounded());
+        let r = run(6_000_000, 50_000, Budget::unbounded());
         clear_interrupt();
-        assert_eq!(
-            (r, work::current()),
-            (ZeroLossSearchResult::Inconclusive, 0)
-        );
+        assert_eq!((r, work::current()), (inconc, 0));
     }
 }
 
 #[test]
 fn step5_tight_budget_stops_inside_compressed_search_without_overshoot_or_step6() {
-    let _g = INT_LOCK
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _g = int_read();
     let mut rng = Rng(0x2026_1231_0000_0007);
-    let (prob, cfg) = (
-        build_assign_mip(&mut rng, 1),
-        AssignPricingConfig::default(),
-    );
-    let cg_work = {
+    let cfg = AssignPricingConfig::default();
+    let mut selected: Option<(MipProblem, u64)> = None;
+    for idx in 0..20usize {
+        let prob = build_assign_mip(&mut rng, idx);
         let _sess = WorkSession::new(None);
         if let Some(m) = detect_assignment_structure(&prob) {
-            let _ = run_cg_default(&m, &cfg, 42);
+            let cg = run_cg_default(&m, &cfg, 42);
+            if let (Some(lb_q), Some(pi), Some(rc_stars)) = (
+                cg.best_lb_q,
+                cg.best_pi.as_deref(),
+                cg.best_rc_stars.as_deref(),
+            ) && matches!(
+                select_zero_loss_patterns(
+                    &m,
+                    cg.pool.patterns_by_type(),
+                    CertifiedSnapshot { lb_q, pi, rc_stars }
+                ),
+                ZeroLossSelection::Ready { .. }
+            ) {
+                selected = Some((prob, work::current()));
+                break;
+            }
         }
-        work::current()
+    }
+    assert!(selected.is_some(), "expected a Ready zero-loss instance");
+    let Some((prob, pre_search_work)) = selected else {
+        return;
     };
-    assert!(cg_work > 0);
-    let lim = cg_work + 120;
+    let lim = pre_search_work + 10;
     let _sess = WorkSession::new(Some(lim));
     let budget = Budget::deterministic(None, None).with_work_limit(Some(lim));
     let rep = run_assignment_pricing_standalone(&prob, None, &cfg, budget, 42);
     assert!(rep.is_some() && budget.is_stopped());
-    assert!(
-        work::current() <= lim + 500,
-        "lim={lim}, work={}",
-        work::current()
-    );
+    assert!(work::current() > pre_search_work && work::current() <= lim);
     assert_eq!(
         rep.map(|r| r.stage),
         Some(AssignPricingStage::HandedOffToSearch)

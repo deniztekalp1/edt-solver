@@ -115,6 +115,7 @@ fn neos_911970_compressed_zero_loss_closes_deterministically_below_baseline() {
         "expected work_units < 5_487_626 baseline, got {}",
         run1.stats.work_units
     );
+    assert!(run1.solution.is_some());
     if let Some(sol) = &run1.solution {
         let obj = verify_original_solution(&prob, &sol.values);
         assert!(obj.is_some_and(|v| (v - 54.76).abs() < 1e-6));

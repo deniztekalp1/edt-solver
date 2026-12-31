@@ -283,6 +283,80 @@ fn run_step5_attempt(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Step5NarrowCtx<'a> {
+    pub(super) model: &'a AssignmentModel,
+    pub(super) pools: &'a [Vec<PricedPattern>],
+    pub(super) cert: Option<CertifiedSnapshot<'a>>,
+    pub(super) cfg: &'a AssignPricingConfig,
+    pub(super) budget: Budget,
+    pub(super) step5_deadline: u64,
+    pub(super) cutoff: Option<f64>,
+    pub(super) seed: u64,
+}
+
+pub(super) enum Step5NarrowAction<'a> {
+    None,
+    Found {
+        pools: Vec<Vec<&'a PricedPattern>>,
+        sol: Vec<f64>,
+    },
+    FallbackMip {
+        pools: Vec<Vec<&'a PricedPattern>>,
+        narrow_deadline: u64,
+        spec: MasterBudgetSpec,
+    },
+}
+
+pub(super) fn run_step5_narrow_zero_loss(ctx: Step5NarrowCtx<'_>) -> Step5NarrowAction<'_> {
+    if ctx.model.coverage != ModelCoverage::Complete {
+        return Step5NarrowAction::None;
+    }
+    let Some(snap) = ctx.cert else {
+        return Step5NarrowAction::None;
+    };
+    let ZeroLossSelection::Ready {
+        pools: narrow_pools,
+        ..
+    } = select_zero_loss_patterns(ctx.model, ctx.pools, snap)
+    else {
+        return Step5NarrowAction::None;
+    };
+    let Some(narrow_rem) = step5_remaining_work(ctx.budget, ctx.step5_deadline) else {
+        return Step5NarrowAction::None;
+    };
+    let narrow_work = narrow_rem.min((ctx.cfg.rmp_work_cap / 2).max(1));
+    let narrow_deadline = crate::work::current().saturating_add(narrow_work);
+    let search_cfg = ZeroLossSearchCfg {
+        work_cap: narrow_work,
+        max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
+    };
+    match search_zero_loss_compressed(ctx.model, &narrow_pools, snap.pi, search_cfg, ctx.budget) {
+        ZeroLossSearchResult::Found(sol) => Step5NarrowAction::Found {
+            pools: narrow_pools,
+            sol,
+        },
+        ZeroLossSearchResult::ProvenInfeasible => Step5NarrowAction::None,
+        ZeroLossSearchResult::Inconclusive => {
+            let Some(mip_rem) = step5_remaining_work(ctx.budget, narrow_deadline) else {
+                return Step5NarrowAction::None;
+            };
+            Step5NarrowAction::FallbackMip {
+                pools: narrow_pools,
+                narrow_deadline,
+                spec: MasterBudgetSpec {
+                    desired_work: mip_rem,
+                    time_frac: 0.15,
+                    max_time_s: 2.5,
+                    node_limit: Some(1_000),
+                    cutoff: ctx.cutoff,
+                    seed: ctx.seed.wrapping_add(0xA553),
+                },
+            }
+        }
+    }
+}
+
 fn run_step5_restricted_master(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -300,63 +374,49 @@ fn run_step5_restricted_master(
     let step5_deadline = crate::work::current().saturating_add(step5_cap);
     let mut improved = false;
 
-    if model.coverage == ModelCoverage::Complete
-        && let Some(snap) = cert
-        && let ZeroLossSelection::Ready {
+    match run_step5_narrow_zero_loss(Step5NarrowCtx {
+        model,
+        pools,
+        cert,
+        cfg,
+        budget: env.budget,
+        step5_deadline,
+        cutoff: st.inc.min_obj(),
+        seed: env.config.seed,
+    }) {
+        Step5NarrowAction::Found {
             pools: narrow_pools,
-            ..
-        } = select_zero_loss_patterns(model, pools, snap)
-        && let Some(narrow_rem) = step5_remaining_work(env.budget, step5_deadline)
-    {
-        let narrow_work = narrow_rem.min((cfg.rmp_work_cap / 2).max(1));
-        let narrow_deadline = crate::work::current().saturating_add(narrow_work);
-        let search_cfg = ZeroLossSearchCfg {
-            work_cap: narrow_work,
-            max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
-        };
-        match search_zero_loss_compressed(model, &narrow_pools, snap.pi, search_cfg, env.budget) {
-            ZeroLossSearchResult::Found(master_sol) => {
-                improved |= try_accept_master_solution_refs(
-                    env,
-                    st,
-                    model,
-                    &narrow_pools,
-                    &master_sol,
-                    "root:assignment_pricing_zero_loss_search",
-                )
-                .is_some();
-                if st.is_certified_root_optimal() {
-                    return improved;
-                }
-            }
-            ZeroLossSearchResult::ProvenInfeasible => {}
-            ZeroLossSearchResult::Inconclusive => {
-                let narrow_left = narrow_deadline.saturating_sub(crate::work::current());
-                if narrow_left > 0
-                    && let Some(mip_rem) = step5_remaining_work(env.budget, step5_deadline)
-                {
-                    improved |= run_step5_attempt(
-                        env,
-                        st,
-                        model,
-                        &narrow_pools,
-                        step5_deadline,
-                        MasterBudgetSpec {
-                            desired_work: mip_rem.min(narrow_left),
-                            time_frac: 0.15,
-                            max_time_s: 2.5,
-                            node_limit: Some(1_000),
-                            cutoff: st.inc.min_obj(),
-                            seed: env.config.seed.wrapping_add(0xA553),
-                        },
-                        ("assign_zero_loss_mip", "root:assignment_pricing_zero_loss"),
-                    );
-                    if st.is_certified_root_optimal() {
-                        return improved;
-                    }
-                }
-            }
+            sol,
+        } => {
+            improved |= try_accept_master_solution_refs(
+                env,
+                st,
+                model,
+                &narrow_pools,
+                &sol,
+                "root:assignment_pricing_zero_loss_search",
+            )
+            .is_some();
         }
+        Step5NarrowAction::FallbackMip {
+            pools: narrow_pools,
+            narrow_deadline,
+            spec,
+        } => {
+            improved |= run_step5_attempt(
+                env,
+                st,
+                model,
+                &narrow_pools,
+                narrow_deadline,
+                spec,
+                ("assign_zero_loss_mip", "root:assignment_pricing_zero_loss"),
+            );
+        }
+        Step5NarrowAction::None => {}
+    }
+    if st.is_certified_root_optimal() {
+        return improved;
     }
 
     let Some(full_rem) = step5_remaining_work(env.budget, step5_deadline) else {

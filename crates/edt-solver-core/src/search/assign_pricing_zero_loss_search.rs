@@ -5,7 +5,7 @@ use crate::search::assign_pricing_dp::PricedPattern;
 use crate::search::assign_pricing_master::remaining_work_cap;
 use std::ops::Range;
 
-/// Maximum number of jobs supported by the stack-allocated [`BitSet256`] search.
+/// Maximum number of jobs supported by the stack-allocated 256-bit cover search.
 pub const MAX_COMPRESSED_JOBS: usize = 256;
 
 /// Default recursive node visit cap for compressed zero-loss search.
@@ -13,16 +13,14 @@ pub const DEFAULT_ZERO_LOSS_MAX_VISITS: usize = 50_000;
 
 const WORK_FLUSH_BATCH: u64 = 32;
 
-/// Fixed-width 256-bit stack-allocated bitset for zero-allocation cover search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BitSet256(pub [u64; 4]);
+struct BitSet256([u64; 4]);
 
 impl BitSet256 {
-    pub const EMPTY: Self = Self([0; 4]);
+    const EMPTY: Self = Self([0; 4]);
 
     #[inline]
-    #[must_use]
-    pub fn all_below(n: usize) -> Self {
+    fn all_below(n: usize) -> Self {
         Self(std::array::from_fn(|i| {
             let bits = n.saturating_sub(i * 64);
             if bits >= 64 {
@@ -34,57 +32,39 @@ impl BitSet256 {
     }
 
     #[inline]
-    pub const fn set(&mut self, idx: usize) {
+    const fn set(&mut self, idx: usize) {
         self.0[idx >> 6] |= 1u64 << (idx & 63);
     }
 
     #[inline]
-    #[must_use]
-    pub const fn test(self, idx: usize) -> bool {
+    const fn test(self, idx: usize) -> bool {
         (self.0[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
 
     #[inline]
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
+    const fn is_empty(self) -> bool {
         (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
     }
 
     #[inline]
-    #[must_use]
-    pub fn intersects(self, other: Self) -> bool {
-        !self.intersection(other).is_empty()
-    }
-
-    #[inline]
-    pub fn union_with(&mut self, other: Self) {
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            *a |= b;
-        }
-    }
-
-    #[inline]
-    pub fn difference_with(&mut self, other: Self) {
+    fn difference_with(&mut self, other: Self) {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a &= !b;
         }
     }
 
     #[inline]
-    #[must_use]
-    pub fn intersection(self, other: Self) -> Self {
+    fn intersection(self, other: Self) -> Self {
         Self(std::array::from_fn(|i| self.0[i] & other.0[i]))
     }
 
     #[inline]
-    #[must_use]
-    pub fn count_ones(self) -> usize {
+    fn count_ones(self) -> usize {
         self.0.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     #[inline]
-    #[must_use]
-    pub const fn iter_ones(self) -> BitSet256Iter {
+    const fn iter_ones(self) -> BitSet256Iter {
         BitSet256Iter {
             words: self.0,
             word_idx: 0,
@@ -92,9 +72,8 @@ impl BitSet256 {
     }
 }
 
-/// Ascending iterator over set bit indices in a [`BitSet256`].
 #[derive(Debug, Clone)]
-pub struct BitSet256Iter {
+struct BitSet256Iter {
     words: [u64; 4],
     word_idx: usize,
 }
@@ -230,6 +209,7 @@ struct SearchState {
     chosen: Vec<usize>,
     trail: Vec<usize>,
     cand_buf: Vec<usize>,
+    fill_buf: Vec<(usize, usize)>,
     all_jobs_disjoint: bool,
     max_visits: usize,
     visits: usize,
@@ -322,6 +302,7 @@ impl SearchState {
             chosen: vec![0usize; total_cols],
             trail: Vec::with_capacity(total_cols),
             cand_buf: Vec::with_capacity(total_cols.min(4_096)),
+            fill_buf: Vec::with_capacity(n_types),
             all_jobs_disjoint,
             max_visits,
             visits: 0,
@@ -370,35 +351,34 @@ impl SearchState {
     }
 
     fn try_fill_remaining(&mut self) -> DfsOutcome {
+        self.fill_buf.clear();
         for tid in 0..self.rem_mult.len() {
-            if self.rem_mult[tid] == 0 {
+            let mult = self.rem_mult[tid];
+            if mult == 0 {
                 continue;
             }
-            let mut ok = false;
+            let mut picked = None;
             for k in 0..self.zero_disjoint_pats[tid].len() {
                 if !self.meter.charge(1) {
                     return DfsOutcome::Inconclusive;
                 }
-                if self.active[self.zero_disjoint_pats[tid][k]] {
-                    ok = true;
+                let p = self.zero_disjoint_pats[tid][k];
+                if self.active[p] {
+                    picked = Some(p);
                     break;
                 }
             }
-            if !ok {
+            let Some(p) = picked else {
                 return DfsOutcome::NotFound;
-            }
+            };
+            self.fill_buf.push((p, mult));
         }
         let mut sol = vec![0.0; self.pats.len()];
         for (p, &cnt) in self.chosen.iter().enumerate().filter(|&(_, &c)| c > 0) {
             sol[self.pats[p].global_col] += cnt as f64;
         }
-        for (tid, &mult) in self.rem_mult.iter().enumerate().filter(|&(_, &m)| m > 0) {
-            if let Some(&p) = self.zero_disjoint_pats[tid]
-                .iter()
-                .find(|&&p| self.active[p])
-            {
-                sol[self.pats[p].global_col] += mult as f64;
-            }
+        for &(p, mult) in &self.fill_buf {
+            sol[self.pats[p].global_col] += mult as f64;
         }
         DfsOutcome::Found(sol)
     }
@@ -550,9 +530,6 @@ impl SearchState {
         let branch_mark = self.trail.len();
         for idx in cand_range.clone() {
             let p = self.cand_buf[idx];
-            if !self.active[p] {
-                continue;
-            }
             if self.meter.exhausted() {
                 return DfsOutcome::Inconclusive;
             }
@@ -665,20 +642,21 @@ mod tests {
         }
         let edge = [0, 63, 64, 127, 128, 191, 192, 255];
         let (mut a, mut b) = (BitSet256::EMPTY, BitSet256::EMPTY);
+        let mut all = BitSet256::EMPTY;
         for (k, &bit) in edge.iter().enumerate() {
+            all.set(bit);
             if k % 2 == 0 {
                 a.set(bit);
             } else {
                 b.set(bit);
             }
         }
-        assert!(!a.intersects(b));
-        let mut u = a;
-        u.union_with(b);
-        assert_eq!(u.iter_ones().collect::<Vec<_>>(), edge);
-        assert!(u.intersects(a) && u.intersects(b));
-        u.difference_with(a);
-        assert_eq!(u, b);
+        assert!(a.intersection(b).is_empty());
+        assert_eq!(all.intersection(a), a);
+        assert_eq!(all.iter_ones().collect::<Vec<_>>(), edge);
+        let mut diff = all;
+        diff.difference_with(a);
+        assert_eq!(diff, b);
         for &bit in &edge {
             assert_eq!(b.test(bit), !a.test(bit));
         }
