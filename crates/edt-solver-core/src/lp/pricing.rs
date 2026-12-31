@@ -47,6 +47,10 @@ impl DualSimplexSolver {
 
     pub(super) fn compute_pivot_row(&mut self) {
         self.row_alpha_idx.clear();
+        if self.sift.active {
+            self.compute_pivot_row_sifted();
+            return;
+        }
 
         let n = self.model.num_cols();
         let row_starts = self.model.row_starts();

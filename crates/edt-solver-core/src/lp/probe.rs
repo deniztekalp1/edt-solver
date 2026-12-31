@@ -250,6 +250,7 @@ impl DualSimplexSolver {
         let rec_before = self.solve_telemetry.recompute_time_s;
 
         self.prepare_solve(col_lb, col_ub, None, config);
+        self.sift.clear_active();
         if !self.load_probe_basis(snapshot, parent_basis) {
             let setup_dt = t_setup.elapsed_s();
             let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
@@ -257,6 +258,14 @@ impl DualSimplexSolver {
             self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
             self.factor_valid = false;
             return self.build_probe_outcome(LpStatus::TimeLimit);
+        }
+
+        if self.should_use_sifting(None) {
+            let setup_dt = t_setup.elapsed_s();
+            let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
+                + (self.solve_telemetry.recompute_time_s - rec_before);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
+            return self.probe_sifted_outcome();
         }
 
         let dual_tol_scaled = self.dual_tol();
@@ -314,6 +323,31 @@ impl DualSimplexSolver {
             PhaseResult::Optimal => LpStatus::Optimal,
             PhaseResult::DualCutoff => LpStatus::DualCutoff,
             PhaseResult::Infeasible => LpStatus::Infeasible,
+            PhaseResult::IterationLimit => LpStatus::IterationLimit,
+            PhaseResult::TimeLimit => LpStatus::TimeLimit,
+            PhaseResult::NumericalError => LpStatus::NumericalError,
+        };
+        self.build_probe_outcome(status)
+    }
+
+    fn probe_sifted_outcome(&mut self) -> LpProbeOutcome {
+        let cutoff = self.config.dual_obj_cutoff;
+        let sifted_res = self.solve_sifted_phases(true, true, cutoff, None);
+        self.sift.clear_active();
+        self.factor_valid = matches!(
+            sifted_res,
+            PhaseResult::Optimal | PhaseResult::DualCutoff | PhaseResult::Infeasible
+        );
+        let status = match sifted_res {
+            PhaseResult::Optimal => LpStatus::Optimal,
+            PhaseResult::DualCutoff => LpStatus::DualCutoff,
+            PhaseResult::Infeasible => {
+                if self.last_farkas_ray.is_none() && self.max_dual_infeas() > self.dual_tol() {
+                    self.resolve_dual_infeasible_status()
+                } else {
+                    LpStatus::Infeasible
+                }
+            }
             PhaseResult::IterationLimit => LpStatus::IterationLimit,
             PhaseResult::TimeLimit => LpStatus::TimeLimit,
             PhaseResult::NumericalError => LpStatus::NumericalError,

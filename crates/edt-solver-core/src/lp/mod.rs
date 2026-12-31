@@ -22,6 +22,7 @@ pub mod probe;
 mod ratio_test;
 pub(crate) mod safe_dual;
 mod safe_dual_csr;
+mod sift;
 
 pub use basis_compact::{NodeBasis, PackedBasis, remap_basis_to_epoch};
 pub use crossover::solve_lp_barrier_with_crossover;
@@ -32,6 +33,7 @@ pub use probe::{LpProbeOutcome, ProbeParentSnapshot};
 pub(crate) use safe_dual::{
     add_directed, clamp_row_dual, compute_safe_dual_bound, term_bound_down,
 };
+pub use sift::SiftingPolicy;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -283,6 +285,7 @@ pub struct LpConfig {
     pub recover_safe_dual_before_refactor: bool,
     /// Skip Neumaier-Shcherbina safe dual certification (ONLY for non-certifying primal heuristics).
     pub skip_safe_dual: bool,
+    pub sifting: SiftingPolicy,
 }
 
 impl Default for LpConfig {
@@ -298,6 +301,7 @@ impl Default for LpConfig {
             cancel_flag: None,
             recover_safe_dual_before_refactor: false,
             skip_safe_dual: false,
+            sifting: SiftingPolicy::Auto,
         }
     }
 }
@@ -550,16 +554,13 @@ impl LpProblem {
         self.num_rows += 1;
 
         // Rebuild CSC cleanly (fast and infrequent: only once per cut round).
-        let (col_starts, col_rows, col_vals) = csr_to_csc(
+        (self.col_starts, self.col_rows, self.col_vals) = csr_to_csc(
             self.num_rows,
             self.num_cols,
             &self.row_starts,
             &self.row_cols,
             &self.row_vals,
         );
-        self.col_starts = col_starts;
-        self.col_rows = col_rows;
-        self.col_vals = col_vals;
     }
 
     /// Appends a batch of linear constraints and rebuilds CSC once.
@@ -587,16 +588,13 @@ impl LpProblem {
             added += 1;
         }
         if added > 0 {
-            let (col_starts, col_rows, col_vals) = csr_to_csc(
+            (self.col_starts, self.col_rows, self.col_vals) = csr_to_csc(
                 self.num_rows,
                 self.num_cols,
                 &self.row_starts,
                 &self.row_cols,
                 &self.row_vals,
             );
-            self.col_starts = col_starts;
-            self.col_rows = col_rows;
-            self.col_vals = col_vals;
         }
         added
     }

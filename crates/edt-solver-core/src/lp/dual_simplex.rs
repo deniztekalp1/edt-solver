@@ -24,6 +24,7 @@ use crate::lp::safe_dual::{
     RecoverBasis, SafeDualInput, SafeDualScratch, eval_unscaled_rc_and_safe_dual_into,
     try_recover_safe_dual_into,
 };
+use crate::lp::sift::{ColdStartBasisPolicy, PrimalDevexOutcome, SiftState};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SolverTelemetryAcc, VarStatus, VarStatusKind,
     clamp_row_dual, compute_safe_dual_bound, default_nonbasic_status,
@@ -35,7 +36,7 @@ use crate::types::ExactLpDual;
 pub(super) const PIVOT_TOL: f64 = 1e-9;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
 const MAX_REFACTOR_FREQ: usize = 240;
-const MAX_CLEAN_PRIMAL_RESIDUAL: f64 = 1e-7;
+pub(super) const MAX_CLEAN_PRIMAL_RESIDUAL: f64 = 1e-7;
 
 #[inline]
 pub(super) const fn factor_reuse_eta_cap(refactor_freq: usize) -> usize {
@@ -99,10 +100,11 @@ pub struct DualSimplexSolver {
     pub(super) flips_buf: Vec<usize>,
 
     pub(super) infeas: InfeasRowTracker,
+    pub(super) sift: SiftState,
 
     // Per-solve anti-cycling / telemetry state.
     pub(super) iters: u64,
-    sample_counter: u64,
+    pub(super) sample_counter: u64,
     pub(super) rng_state: u64,
     pub(super) budget: Budget,
     pub(super) config: LpConfig,
@@ -345,6 +347,7 @@ impl DualSimplexSolver {
             cand_heap: Vec::new(),
             flips_buf: Vec::new(),
             infeas: InfeasRowTracker::new(m),
+            sift: SiftState::default(),
             iters: 0,
             sample_counter: 0,
             rng_state: 1,
@@ -389,6 +392,7 @@ impl DualSimplexSolver {
     pub fn reset_slot_state(&mut self) {
         self.factor_valid = false;
         self.sample_counter = 0;
+        self.sift.invalidate_all();
     }
 
     /// Solves the LP under updated structural variable bounds `[col_lb, col_ub]`,
@@ -524,6 +528,7 @@ impl DualSimplexSolver {
         let rec_before = self.solve_telemetry.recompute_time_s;
 
         self.prepare_solve(col_lb, col_ub, obj_override, config);
+        self.sift.clear_active();
 
         let refactor_freq = self.refactor_freq();
         let can_reuse_factor = obj_override.is_none()
@@ -561,7 +566,11 @@ impl DualSimplexSolver {
                 self.basic_vars = b.basic_vars;
                 self.var_status = b.var_status;
                 self.dse_weights.fill(1.0);
-                if m >= 32 && obj_override.is_none() {
+                if m >= 32
+                    && obj_override.is_none()
+                    && self.cold_start_basis_policy(obj_override)
+                        == ColdStartBasisPolicy::TriangularCrash
+                {
                     self.apply_triangular_crash_basis();
                 }
             }
@@ -580,6 +589,40 @@ impl DualSimplexSolver {
                 self.factor_valid = false;
                 return self.build_solution(LpStatus::TimeLimit, obj_override);
             }
+        }
+
+        if self.should_use_sifting(obj_override) {
+            let setup_dt = t_setup.elapsed_s();
+            let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
+                + (self.solve_telemetry.recompute_time_s - rec_before);
+            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
+            let cutoff = self.config.dual_obj_cutoff;
+            let sifted_res =
+                self.solve_sifted_phases(keep_nonbasic_positions, false, cutoff, obj_override);
+            self.sift.clear_active();
+            self.factor_valid = obj_override.is_none()
+                && matches!(
+                    sifted_res,
+                    PhaseResult::Optimal | PhaseResult::DualCutoff | PhaseResult::Infeasible
+                );
+            return match sifted_res {
+                PhaseResult::Optimal => self.build_solution(LpStatus::Optimal, obj_override),
+                PhaseResult::DualCutoff => self.build_solution(LpStatus::DualCutoff, obj_override),
+                PhaseResult::Infeasible => {
+                    if self.last_farkas_ray.is_none() && self.max_dual_infeas() > self.dual_tol() {
+                        self.resolve_dual_infeasible(obj_override)
+                    } else {
+                        self.build_solution(LpStatus::Infeasible, obj_override)
+                    }
+                }
+                PhaseResult::IterationLimit => {
+                    self.build_solution(LpStatus::IterationLimit, obj_override)
+                }
+                PhaseResult::TimeLimit => self.build_solution(LpStatus::TimeLimit, obj_override),
+                PhaseResult::NumericalError => {
+                    self.build_solution(LpStatus::NumericalError, obj_override)
+                }
+            };
         }
 
         let dual_tol_scaled = self.dual_tol();
@@ -653,6 +696,15 @@ impl DualSimplexSolver {
         let orig_lb = self.lb.clone();
         let orig_ub = self.ub.clone();
         let orig_status = keep_positions.then(|| self.var_status.clone());
+        let saved_sift_ex = if self.sift.active {
+            let prev_rhs = self.sift.excluded_rhs.clone();
+            let prev_obj = self.sift.excluded_obj;
+            self.sift.excluded_rhs.fill(0.0);
+            self.sift.excluded_obj = 0.0;
+            Some((prev_rhs, prev_obj))
+        } else {
+            None
+        };
 
         for v in 0..self.model.num_total() {
             let l_fin = orig_lb[v].is_finite();
@@ -685,6 +737,10 @@ impl DualSimplexSolver {
 
         self.lb = orig_lb;
         self.ub = orig_ub;
+        if let Some((prev_rhs, prev_obj)) = saved_sift_ex {
+            self.sift.excluded_rhs = prev_rhs;
+            self.sift.excluded_obj = prev_obj;
+        }
         self.sync_basic_bounds();
 
         match res {
@@ -787,9 +843,10 @@ impl DualSimplexSolver {
             }
 
             // Early dual cutoff pruning (only when unperturbed and certified by safe dual bound).
+            let cutoff_stride = if self.sift.active { 256 } else { 16 };
             if !perturbed
                 && let Some(cut) = dual_cutoff
-                && self.iters.is_multiple_of(16)
+                && self.iters.is_multiple_of(cutoff_stride)
                 && cur_obj > cut + 1e-6 * (1.0 + cut.abs())
             {
                 if self
@@ -799,7 +856,8 @@ impl DualSimplexSolver {
                     return PhaseResult::DualCutoff;
                 }
                 // Only refactorize for cutoff certification if etas accumulated and cooldown elapsed.
-                if self.factor.num_etas() > 0
+                if !self.sift.active
+                    && self.factor.num_etas() > 0
                     && last_cutoff_refactor_iter
                         .is_none_or(|prev| self.iters.saturating_sub(prev) >= 64)
                 {
@@ -877,11 +935,28 @@ impl DualSimplexSolver {
                         && max_dinf > dual_tol
                         && (self.has_unbounded_dual_infeas(dual_tol) || cleanup_attempts >= 1)
                     {
-                        let p_res = self.run_primal_phase_ii_cleanup();
-                        match p_res {
-                            PhaseResult::Optimal => return PhaseResult::Optimal,
-                            PhaseResult::TimeLimit | PhaseResult::IterationLimit => return p_res,
-                            _ => {}
+                        if self.sift.active {
+                            match self.run_primal_devex_phase_ii(512, false) {
+                                PrimalDevexOutcome::Optimal => return PhaseResult::Optimal,
+                                PrimalDevexOutcome::TimeLimit => return PhaseResult::TimeLimit,
+                                PrimalDevexOutcome::IterationLimit => {
+                                    return PhaseResult::IterationLimit;
+                                }
+                                PrimalDevexOutcome::NeedDualCleanup => {
+                                    cur_obj = self.current_min_obj();
+                                    continue;
+                                }
+                                PrimalDevexOutcome::Fallback => {}
+                            }
+                        } else {
+                            let p_res = self.run_primal_phase_ii_cleanup();
+                            match p_res {
+                                PhaseResult::Optimal => return PhaseResult::Optimal,
+                                PhaseResult::TimeLimit | PhaseResult::IterationLimit => {
+                                    return p_res;
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     let t_rep = Timer::start();
@@ -980,6 +1055,22 @@ impl DualSimplexSolver {
                 {
                     self.solve_telemetry.recompute_time_s += t_farkas.elapsed_s();
                     self.last_farkas_ray = Some(ray);
+                    return PhaseResult::Infeasible;
+                }
+                if self.sift.active && !self.in_phase_i {
+                    if let Some(ray) = try_certify_farkas_infeasible(
+                        &self.model,
+                        &self.cur_col_lb,
+                        &self.cur_col_ub,
+                        &self.rho,
+                        leaving_sign,
+                        &mut self.farkas_scratch,
+                    ) {
+                        self.last_farkas_ray = Some(ray);
+                    } else {
+                        self.sift.last_infeas_sign = leaving_sign;
+                    }
+                    self.solve_telemetry.recompute_time_s += t_farkas.elapsed_s();
                     return PhaseResult::Infeasible;
                 }
                 if self.factor.num_etas() > 0 {
@@ -1386,22 +1477,40 @@ impl DualSimplexSolver {
     }
 
     /// Computes exact maximum unscaled primal row residual `||A x - s||_inf`.
-    fn max_primal_row_residual(&mut self) -> f64 {
-        self.flip_rhs.fill(0.0);
+    pub(super) fn max_primal_row_residual(&mut self) -> f64 {
         let n = self.model.num_cols();
         let m = self.model.num_rows();
         let col_starts = self.model.col_starts();
         let col_rows = self.model.col_rows();
         let col_vals = self.model.col_vals();
-        for j in 0..n {
-            let x = self.var_status[j]
-                .basic_pos()
-                .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
-            if x == 0.0 {
-                continue;
+        if self.sift.active {
+            for r in 0..m {
+                self.flip_rhs[r] = -self.sift.excluded_rhs[r];
             }
-            for pos in col_starts[j]..col_starts[j + 1] {
-                self.flip_rhs[col_rows[pos]] += col_vals[pos] * x;
+            for i in 0..self.sift.work_cols.len() {
+                let j = self.sift.work_cols[i];
+                let x = self.var_status[j]
+                    .basic_pos()
+                    .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
+                if x == 0.0 {
+                    continue;
+                }
+                for pos in col_starts[j]..col_starts[j + 1] {
+                    self.flip_rhs[col_rows[pos]] += col_vals[pos] * x;
+                }
+            }
+        } else {
+            self.flip_rhs.fill(0.0);
+            for j in 0..n {
+                let x = self.var_status[j]
+                    .basic_pos()
+                    .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
+                if x == 0.0 {
+                    continue;
+                }
+                for pos in col_starts[j]..col_starts[j + 1] {
+                    self.flip_rhs[col_rows[pos]] += col_vals[pos] * x;
+                }
             }
         }
         let row_scale = self.model.row_scale();
@@ -1485,7 +1594,7 @@ impl DualSimplexSolver {
         self.solve_telemetry.recompute_time_s += t_recomp.elapsed_s();
     }
 
-    fn recompute_duals(&mut self) {
+    pub(super) fn recompute_duals(&mut self) {
         let m = self.model.num_rows();
         let n = self.model.num_cols();
         let col_starts = self.model.col_starts();
@@ -1497,16 +1606,29 @@ impl DualSimplexSolver {
         }
         self.factor.btran_dense(&mut self.dual_y);
 
-        // Compute reduced costs for all structural and logical variables.
-        for j in 0..n {
-            if self.var_status[j].is_basic() {
-                self.reduced_costs[j] = 0.0;
-            } else {
-                let mut dot = 0.0_f64;
-                for pos in col_starts[j]..col_starts[j + 1] {
-                    dot += col_vals[pos] * self.dual_y[col_rows[pos]];
+        if self.sift.active {
+            for &j in &self.sift.work_cols {
+                if self.var_status[j].is_basic() {
+                    self.reduced_costs[j] = 0.0;
+                } else {
+                    let mut dot = 0.0_f64;
+                    for pos in col_starts[j]..col_starts[j + 1] {
+                        dot += col_vals[pos] * self.dual_y[col_rows[pos]];
+                    }
+                    self.reduced_costs[j] = self.cost[j] - dot;
                 }
-                self.reduced_costs[j] = self.cost[j] - dot;
+            }
+        } else {
+            for j in 0..n {
+                if self.var_status[j].is_basic() {
+                    self.reduced_costs[j] = 0.0;
+                } else {
+                    let mut dot = 0.0_f64;
+                    for pos in col_starts[j]..col_starts[j + 1] {
+                        dot += col_vals[pos] * self.dual_y[col_rows[pos]];
+                    }
+                    self.reduced_costs[j] = self.cost[j] - dot;
+                }
             }
         }
         for r in 0..m {
@@ -1525,18 +1647,34 @@ impl DualSimplexSolver {
         let col_starts = self.model.col_starts();
         let col_rows = self.model.col_rows();
         let col_vals = self.model.col_vals();
-        self.x_basic.fill(0.0);
-
-        for j in 0..n {
-            if self.var_status[j].is_basic() {
-                continue;
+        if self.sift.active {
+            self.x_basic.copy_from_slice(&self.sift.excluded_rhs);
+            for i in 0..self.sift.work_cols.len() {
+                let j = self.sift.work_cols[i];
+                if self.var_status[j].is_basic() {
+                    continue;
+                }
+                let xj = self.nonbasic_val(j);
+                if xj == 0.0 {
+                    continue;
+                }
+                for pos in col_starts[j]..col_starts[j + 1] {
+                    self.x_basic[col_rows[pos]] -= col_vals[pos] * xj;
+                }
             }
-            let xj = self.nonbasic_val(j);
-            if xj == 0.0 {
-                continue;
-            }
-            for pos in col_starts[j]..col_starts[j + 1] {
-                self.x_basic[col_rows[pos]] -= col_vals[pos] * xj;
+        } else {
+            self.x_basic.fill(0.0);
+            for j in 0..n {
+                if self.var_status[j].is_basic() {
+                    continue;
+                }
+                let xj = self.nonbasic_val(j);
+                if xj == 0.0 {
+                    continue;
+                }
+                for pos in col_starts[j]..col_starts[j + 1] {
+                    self.x_basic[col_rows[pos]] -= col_vals[pos] * xj;
+                }
             }
         }
         for r in 0..m {
@@ -1557,6 +1695,10 @@ impl DualSimplexSolver {
     /// Makes nonbasic statuses consistent with the current bounds and reduced costs, moving a
     /// variable off its stored position only where [`carried_nonbasic_status`] requires it.
     pub(super) fn align_nonbasic_statuses(&mut self) {
+        if self.sift.active {
+            self.sift_align_nonbasic_statuses();
+            return;
+        }
         let dual_tol = self.dual_tol();
         for v in 0..self.model.num_total() {
             if self.var_status[v].is_basic() {
@@ -1824,15 +1966,27 @@ impl DualSimplexSolver {
 
     pub(super) fn max_dual_infeas(&self) -> f64 {
         let mut max_inf = 0.0_f64;
-        for v in 0..self.model.num_total() {
+        let var_inf = |v: usize| -> f64 {
             let d = self.reduced_costs[v];
-            let inf = match self.var_status[v].kind() {
+            match self.var_status[v].kind() {
                 VarStatusKind::AtLower => (-d).max(0.0),
                 VarStatusKind::AtUpper => d.max(0.0),
                 VarStatusKind::Zero => d.abs(),
                 VarStatusKind::Basic(_) | VarStatusKind::Fixed => 0.0,
-            };
-            max_inf = max_inf.max(inf);
+            }
+        };
+        if self.sift.active {
+            let n = self.model.num_cols();
+            for &v in &self.sift.work_cols {
+                max_inf = max_inf.max(var_inf(v));
+            }
+            for v in n..self.model.num_total() {
+                max_inf = max_inf.max(var_inf(v));
+            }
+            return max_inf;
+        }
+        for v in 0..self.model.num_total() {
+            max_inf = max_inf.max(var_inf(v));
         }
         max_inf
     }
@@ -1862,6 +2016,21 @@ impl DualSimplexSolver {
                 obj += self.cost[v] * self.x_basic[p];
             }
         }
+        if self.sift.active {
+            obj += self.sift.excluded_obj;
+            let n = self.model.num_cols();
+            for &v in &self.sift.work_cols {
+                if !self.var_status[v].is_basic() && self.cost[v] != 0.0 {
+                    obj += self.cost[v] * self.nonbasic_val(v);
+                }
+            }
+            for v in n..self.model.num_total() {
+                if !self.var_status[v].is_basic() && self.cost[v] != 0.0 {
+                    obj += self.cost[v] * self.nonbasic_val(v);
+                }
+            }
+            return obj;
+        }
         for v in 0..self.model.num_total() {
             if !self.var_status[v].is_basic() && self.cost[v] != 0.0 {
                 obj += self.cost[v] * self.nonbasic_val(v);
@@ -1872,6 +2041,10 @@ impl DualSimplexSolver {
 
     fn apply_cost_perturbation(&mut self) -> f64 {
         let base_mag = (1e-6 * self.max_abs_cost).clamp(1e-6, 1e-4);
+        if self.sift.active {
+            self.sift_apply_cost_perturbation(base_mag);
+            return base_mag;
+        }
         for v in 0..self.model.num_total() {
             let shift = match self.var_status[v].kind() {
                 VarStatusKind::AtLower => {
@@ -1892,7 +2065,7 @@ impl DualSimplexSolver {
         base_mag
     }
 
-    fn next_rand_unit(&mut self) -> f64 {
+    pub(super) fn next_rand_unit(&mut self) -> f64 {
         let mut x = self.rng_state;
         x ^= x << 13;
         x ^= x >> 7;

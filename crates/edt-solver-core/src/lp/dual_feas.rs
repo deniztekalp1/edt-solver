@@ -248,6 +248,22 @@ impl DualSimplexSolver {
     /// a ratio-test overshoot but a basis that is not dual feasible, which must stay visible.
     pub(super) fn shift_all_signs(&mut self, saved_cost: &mut Option<Vec<f64>>) {
         let accepted = self.dual_tol() * 10.0;
+        if self.sift.active {
+            let n = self.model.num_cols();
+            let total = self.model.num_total();
+            for i in 0..self.sift.work_cols.len() {
+                let v = self.sift.work_cols[i];
+                if self.reduced_costs[v].abs() <= accepted {
+                    self.shift_wrong_sign(v, saved_cost);
+                }
+            }
+            for v in n..total {
+                if self.reduced_costs[v].abs() <= accepted {
+                    self.shift_wrong_sign(v, saved_cost);
+                }
+            }
+            return;
+        }
         for v in 0..self.model.num_total() {
             if self.reduced_costs[v].abs() <= accepted {
                 self.shift_wrong_sign(v, saved_cost);
@@ -260,37 +276,70 @@ impl DualSimplexSolver {
     /// primal feasibility of an unperturbed basis is preserved.
     pub(super) fn repair_dual_infeas_nonbasic(&mut self) {
         let d_tol = self.dual_tol();
-        for v in 0..self.model.num_total() {
-            match self.var_status[v] {
-                VarStatus::AT_LOWER
-                    if self.ub[v].is_finite()
-                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
-                        && self.reduced_costs[v] < -d_tol =>
-                {
-                    self.set_var_status(v, VarStatus::AT_UPPER);
-                }
-                VarStatus::AT_UPPER
-                    if self.lb[v].is_finite()
-                        && (self.ub[v] - self.lb[v]).abs() > 1e-12
-                        && self.reduced_costs[v] > d_tol =>
-                {
-                    self.set_var_status(v, VarStatus::AT_LOWER);
-                }
-                _ => {}
+        if self.sift.active {
+            let n = self.model.num_cols();
+            let total = self.model.num_total();
+            for i in 0..self.sift.work_cols.len() {
+                let v = self.sift.work_cols[i];
+                self.repair_single_nonbasic(v, d_tol);
             }
+            for v in n..total {
+                self.repair_single_nonbasic(v, d_tol);
+            }
+            return;
+        }
+        for v in 0..self.model.num_total() {
+            self.repair_single_nonbasic(v, d_tol);
+        }
+    }
+
+    #[inline]
+    fn repair_single_nonbasic(&mut self, v: usize, d_tol: f64) {
+        match self.var_status[v] {
+            VarStatus::AT_LOWER
+                if self.ub[v].is_finite()
+                    && (self.ub[v] - self.lb[v]).abs() > 1e-12
+                    && self.reduced_costs[v] < -d_tol =>
+            {
+                self.set_var_status(v, VarStatus::AT_UPPER);
+            }
+            VarStatus::AT_UPPER
+                if self.lb[v].is_finite()
+                    && (self.ub[v] - self.lb[v]).abs() > 1e-12
+                    && self.reduced_costs[v] > d_tol =>
+            {
+                self.set_var_status(v, VarStatus::AT_LOWER);
+            }
+            _ => {}
         }
     }
 
     pub(super) fn has_unbounded_dual_infeas(&self, d_tol: f64) -> bool {
-        for v in 0..self.model.num_total() {
+        let check_var = |v: usize| -> bool {
             let d = self.reduced_costs[v];
-            let infeas = match self.var_status[v].kind() {
+            match self.var_status[v].kind() {
                 VarStatusKind::AtLower => d < -d_tol && !self.ub[v].is_finite(),
                 VarStatusKind::AtUpper => d > d_tol && !self.lb[v].is_finite(),
                 VarStatusKind::Zero => d.abs() > d_tol,
                 VarStatusKind::Basic(_) | VarStatusKind::Fixed => false,
-            };
-            if infeas {
+            }
+        };
+        if self.sift.active {
+            let n = self.model.num_cols();
+            for &v in &self.sift.work_cols {
+                if check_var(v) {
+                    return true;
+                }
+            }
+            for v in n..self.model.num_total() {
+                if check_var(v) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for v in 0..self.model.num_total() {
+            if check_var(v) {
                 return true;
             }
         }
