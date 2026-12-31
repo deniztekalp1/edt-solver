@@ -6,7 +6,10 @@ use crate::search::TreeEnv;
 use crate::search::TreeState;
 use crate::search::diving::try_rins_dive;
 use crate::search::heur_schedule::{InTreeHeurState, STAGNANT_LNS_MIN_GAP, STAGNANT_LNS_MIN_NODES};
-use crate::search::submip::{relative_gap, try_crossover_submip, try_rins_submip_with_target};
+use crate::search::root_heuristics::heur_time_scale_bounded;
+use crate::search::submip::{
+    SubMipBudgetMode, relative_gap, try_crossover_submip, try_rins_submip_with_target,
+};
 use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::stats::HeurOutcome;
 use crate::toggles::Component;
@@ -123,20 +126,28 @@ fn build_lns_pass_opts(
     rem_lns_lp: u64,
     stagnant: bool,
 ) -> NodeSubMipOpts {
-    let tl = if env.config.time_limit_s.is_nan() {
-        10.0
-    } else {
-        env.config.time_limit_s.max(0.0)
-    };
-    let time_scale = (tl / 10.0).clamp(1.0, 6.0);
+    let time_scale = heur_time_scale_bounded(env.config.time_limit_s, 6.0);
+    let extra = (time_scale - 1.0).max(0.0);
     let productive = st.heur.rins_submip.is_productive();
-    let (max_nodes, cap_lim, rem_frac) = match (productive, stagnant, time_scale > 1.0) {
-        (true, true, _) => (260, 0.80 * time_scale, 0.14),
-        (false, true, _) => (200, 0.65 * time_scale, 0.12),
-        (true, false, true) => (150, 0.45 * time_scale, 0.10),
-        (true, false, false) => (110, 0.28, 0.08),
-        (false, false, true) => (90, 0.28 * time_scale, 0.08),
-        (false, false, false) => (80, 0.22, 0.08),
+    let (max_nodes, cap_lim, rem_frac, budget_mode) = match (productive, stagnant) {
+        (true, true) => (260, 0.80 * time_scale, 0.14, SubMipBudgetMode::Expanded),
+        (false, true) => (200, 0.65 * time_scale, 0.12, SubMipBudgetMode::Expanded),
+        (true, false) => (
+            110 + (extra.min(2.0) * 20.0).round() as u64,
+            0.28 + 0.45 * extra,
+            0.08 + 0.01 * extra.min(2.0),
+            if time_scale > 1.5 {
+                SubMipBudgetMode::Expanded
+            } else {
+                SubMipBudgetMode::Standard
+            },
+        ),
+        (false, false) => (
+            80 + (extra.min(2.0) * 5.0).round() as u64,
+            0.22 + 0.28 * extra,
+            0.08,
+            SubMipBudgetMode::Standard,
+        ),
     };
     let cap_s = (env.budget.remaining_secs() * rem_frac).min(cap_lim);
     let seed = InTreeHeurState::mix_seed(
@@ -153,6 +164,7 @@ fn build_lns_pass_opts(
         use_node_bounds: false,
         max_nodes,
         max_lp_iters: Some(rem_lns_lp),
+        budget_mode,
         cap_s,
         seed,
     }
@@ -228,7 +240,7 @@ fn run_periodic_rins_or_crossover(
                 continue;
             }
         }
-        InTreeHeurState::record_lns_outcome_with_stagnant(
+        InTreeHeurState::record_lns_outcome(
             &mut st.heur.rins_submip,
             st.metrics.lp_iters,
             delta_lp,

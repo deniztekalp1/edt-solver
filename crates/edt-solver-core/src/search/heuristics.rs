@@ -315,6 +315,7 @@ pub fn try_rounding_heuristic(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
     has_continuous: bool,
+    enable_shifted_rounding: bool,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if ctx.budget.remaining_secs() <= 0.005 || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
@@ -346,19 +347,16 @@ pub fn try_rounding_heuristic(
 
     let mut best: Option<(f64, Vec<f64>)> = None;
     let mut cand = base_cand.clone();
-    let mut tried: Vec<Vec<f64>> = Vec::with_capacity(5);
+    let use_shifted =
+        enable_shifted_rounding && frac_ints.len() <= 2_000 && ctx.lp.row_vals.len() <= 500_000;
+    let num_strategies: u8 = if use_shifted { 5 } else { 4 };
+    let mut tried: Vec<Vec<f64>> = Vec::with_capacity(usize::from(num_strategies));
     let mut repair_lb = Vec::new();
     let mut repair_ub = Vec::new();
-    let use_shifted =
-        ctx.max_repair_iters >= 800 && frac_ints.len() <= 2_000 && ctx.lp.row_vals.len() <= 500_000;
-    let max_repairs: u8 = if use_shifted { 5 } else { 4 };
-    let mut repairs_done = 0u8;
     let mut touched_rows: Option<Vec<usize>> = None;
-    let num_strategies: u8 = if use_shifted { 5 } else { 4 };
 
     for strategy in 0..num_strategies {
         let frac_vals = if strategy == 4 {
-            cand.copy_from_slice(&base_cand);
             round_shift::round_activity_shifted(ctx, &base_cand, &frac_ints, &mut cand)
         } else {
             let mut vals = Vec::with_capacity(frac_ints.len());
@@ -390,8 +388,7 @@ pub fn try_rounding_heuristic(
             continue;
         }
 
-        if has_continuous && repairs_done < max_repairs {
-            repairs_done += 1;
+        if has_continuous {
             let rows = touched_rows.get_or_insert_with(|| {
                 collect_integer_touched_rows(ctx.reduced, ctx.lp, ctx.cur_lb, ctx.cur_ub)
             });
@@ -686,7 +683,7 @@ mod tests {
             best_min_obj: None,
             max_repair_iters: 250,
         };
-        let res = try_rounding_heuristic(&ctx_no_cut, &mut solver, true, &mut iters_no_cut);
+        let res = try_rounding_heuristic(&ctx_no_cut, &mut solver, true, false, &mut iters_no_cut);
         assert!(res.is_some(), "must find feasible rounded solution");
         if let Some((obj, _)) = res {
             assert!((obj - 1.0).abs() <= 1e-6);
@@ -698,7 +695,9 @@ mod tests {
             best_min_obj: Some(1.0),
             ..ctx_no_cut
         };
-        assert!(try_rounding_heuristic(&ctx_cut, &mut solver, true, &mut iters_cut).is_none());
+        assert!(
+            try_rounding_heuristic(&ctx_cut, &mut solver, true, false, &mut iters_cut).is_none()
+        );
     }
 
     #[test]
@@ -783,10 +782,6 @@ mod tests {
 
     #[test]
     fn activity_shifted_rounding_resolves_coupled_equality_row_deterministically() {
-        // x0 + x1 + x2 = 1 with lp_primal = [0.4, 0.35, 0.25]:
-        // Strategies 0 (round -> 0,0,0), 1 (locks -> 0,0,0), 2 (floor -> 0,0,0),
-        // and 3 (ceil -> 1,1,1) all violate the equality; strategy 4 (activity-shifted)
-        // tracks the row activity and sets one binary to 1, finding the exact optimum.
         let prob = MipProblem::new(
             "shift_round".to_string(),
             "obj".to_string(),
@@ -852,8 +847,8 @@ mod tests {
             max_repair_iters: 800,
         };
         let (mut it1, mut it2) = (0u64, 0u64);
-        let res1 = try_rounding_heuristic(&ctx, &mut solver, false, &mut it1);
-        let res2 = try_rounding_heuristic(&ctx, &mut solver, false, &mut it2);
+        let res1 = try_rounding_heuristic(&ctx, &mut solver, false, true, &mut it1);
+        let res2 = try_rounding_heuristic(&ctx, &mut solver, false, true, &mut it2);
         assert_eq!(res1, res2);
         assert!(res1.is_some(), "shifted rounding must resolve x0+x1+x2=1");
         if let Some((obj, sol)) = res1 {

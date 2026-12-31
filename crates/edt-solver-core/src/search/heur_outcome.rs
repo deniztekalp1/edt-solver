@@ -1,9 +1,11 @@
 use crate::budget::Budget;
 use crate::lp::LpStatus;
-use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
+use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::MipProblem;
 use crate::search::heuristics::verify_original_solution;
-use crate::search::submip::{CompactSubMip, SubMipCaps, SubMipReq, try_rins_submip};
+use crate::search::submip::{
+    CompactSubMip, SubMipBudgetMode, SubMipCaps, SubMipReq, try_rins_submip,
+};
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic};
 use crate::search::types::{SearchConfig, SearchProblem};
 use crate::search::{TreeEnv, TreeState, run_branch_and_bound};
@@ -231,71 +233,47 @@ pub(in crate::search) fn solve_submip_raw(
     .with_work_limit(req.budget.work_limit())
     .with_clock_scale(req.budget.clock_scale());
 
-    if caps.skip_presolve {
-        if sub_mip.num_vars() > caps.max_vars || sub_mip.num_rows() > caps.max_rows {
-            return RawSubMipResult {
-                solution: None,
-                termination: None,
-                outcome: HeurOutcome::CompactCapExceeded,
+    let sub_pre = presolve_submip(req, sub_mip, sub_budget);
+    match sub_pre.status {
+        PresolveStatus::Infeasible => RawSubMipResult {
+            solution: None,
+            termination: Some(SolveStatus::Infeasible),
+            outcome: HeurOutcome::Infeasible,
+        },
+        PresolveStatus::Solved => {
+            let termination = sub_pre
+                .fixed_solution
+                .is_some()
+                .then_some(SolveStatus::Optimal);
+            let outcome = if sub_pre.fixed_solution.is_some() {
+                HeurOutcome::SubMipOptimalNoImprove
+            } else {
+                HeurOutcome::NoSolution
             };
+            RawSubMipResult {
+                solution: sub_pre.fixed_solution,
+                termination,
+                outcome,
+            }
         }
-        let id_map = PresolveMap {
-            orig_num_vars: sub_mip.num_vars(),
-            reduced_to_orig: (0..sub_mip.num_vars()).collect(),
-            fixed_values: vec![None; sub_mip.num_vars()],
-            postsolve_ops: Vec::new(),
-        };
-        let sub_prob = SearchProblem {
-            orig: sub_mip,
-            reduced: sub_mip,
-            map: &id_map,
-            initial_conflicts: &[],
-            block_proj_cert: None,
-        };
-        run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
-    } else {
-        let sub_pre = presolve_submip(req, sub_mip, sub_budget);
-        match sub_pre.status {
-            PresolveStatus::Infeasible => RawSubMipResult {
-                solution: None,
-                termination: Some(SolveStatus::Infeasible),
-                outcome: HeurOutcome::Infeasible,
-            },
-            PresolveStatus::Solved => {
-                let termination = sub_pre
-                    .fixed_solution
-                    .is_some()
-                    .then_some(SolveStatus::Optimal);
-                let outcome = if sub_pre.fixed_solution.is_some() {
-                    HeurOutcome::SubMipOptimalNoImprove
-                } else {
-                    HeurOutcome::NoSolution
+        PresolveStatus::Reduced => {
+            if sub_pre.reduced.num_vars() > caps.max_vars
+                || sub_pre.reduced.num_rows() > caps.max_rows
+            {
+                return RawSubMipResult {
+                    solution: None,
+                    termination: None,
+                    outcome: HeurOutcome::CompactCapExceeded,
                 };
-                RawSubMipResult {
-                    solution: sub_pre.fixed_solution,
-                    termination,
-                    outcome,
-                }
             }
-            PresolveStatus::Reduced => {
-                if sub_pre.reduced.num_vars() > caps.max_vars
-                    || sub_pre.reduced.num_rows() > caps.max_rows
-                {
-                    return RawSubMipResult {
-                        solution: None,
-                        termination: None,
-                        outcome: HeurOutcome::CompactCapExceeded,
-                    };
-                }
-                let sub_prob = SearchProblem {
-                    orig: sub_mip,
-                    reduced: &sub_pre.reduced,
-                    map: &sub_pre.map,
-                    initial_conflicts: &sub_pre.binary_conflicts,
-                    block_proj_cert: None,
-                };
-                run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
-            }
+            let sub_prob = SearchProblem {
+                orig: sub_mip,
+                reduced: &sub_pre.reduced,
+                map: &sub_pre.map,
+                initial_conflicts: &sub_pre.binary_conflicts,
+                block_proj_cert: None,
+            };
+            run_submip_bnb(req, &sub_prob, sub_budget, lp_iters, lp_tel)
         }
     }
 }
@@ -393,6 +371,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
                     lp_reduced_costs: Some(&r_sol.reduced_costs),
                     max_nodes: 60,
                     max_lp_iters: None,
+                    budget_mode: SubMipBudgetMode::Standard,
                     budget: rins_budget,
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
                     toggles: &env.config.toggles,
@@ -467,6 +446,7 @@ mod tests {
     #[test]
     fn submip_raw_distinguishes_infeasible_cap_and_optimal() {
         use crate::index::ColIdx;
+        use crate::presolve::PresolveMap;
         use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
         use crate::toggles::SolverToggles;
 
@@ -539,6 +519,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 20,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(20), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -549,7 +530,6 @@ mod tests {
             max_vars: 100,
             max_rows: 100,
             local_lp_iter_cap: Some(500),
-            skip_presolve: false,
         };
         let res_infeas = solve_submip_raw(&req, &infeas_prob, caps_ok, &mut iters, &mut tel);
         assert_eq!(res_infeas.outcome, HeurOutcome::Infeasible);
@@ -559,7 +539,6 @@ mod tests {
             max_vars: 1,
             max_rows: 1,
             local_lp_iter_cap: Some(500),
-            skip_presolve: true,
         };
         let res_cap = solve_submip_raw(&req, &prob, caps_tiny, &mut iters, &mut tel);
         assert_eq!(res_cap.outcome, HeurOutcome::CompactCapExceeded);

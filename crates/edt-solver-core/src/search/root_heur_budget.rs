@@ -11,7 +11,7 @@ use crate::search::root_local_mip::{
     run_root_1opt_polish, run_root_2opt_swap_polish, run_root_local_mip_capped,
     run_root_rins_submip_loop, run_root_submip,
 };
-use crate::search::submip::{relative_gap, try_rens_submip};
+use crate::search::submip::{SubMipBudgetMode, relative_gap, try_rens_submip};
 use crate::search::telemetry::run_recorded_heuristic;
 use crate::search::types::to_min_obj;
 use crate::stats::HeurPhase;
@@ -136,7 +136,7 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
             best_min_snap,
             caps.pre_cut_round_cap,
         ),
-        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, iters),
+        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, true, iters),
     );
 
     if st.inc.min_obj().is_none() {
@@ -382,28 +382,24 @@ fn run_budgeted_rens(
     {
         return;
     }
-    let rens_cap = if scale <= 1.0 {
-        if st.inc.min_obj().is_none() {
-            (rem_rens * 0.14).min(0.45)
-        } else {
-            (rem_rens * 0.08).min(0.25)
-        }
-    } else if st.inc.min_obj().is_none() {
-        (rem_rens * 0.14).min(0.60 * scale)
+    let extra = (scale - 1.0).max(0.0);
+    let rens_cap = if st.inc.min_obj().is_none() {
+        (rem_rens * 0.14).min(0.45 + 0.65 * extra)
     } else {
-        (rem_rens * 0.10).min(0.45 * scale)
+        (rem_rens * (0.08 + 0.01 * extra.min(2.0))).min(0.25 + 0.50 * extra)
     };
-    let max_nodes = if scale <= 1.0 {
-        100
+    let max_nodes = 100 + (extra * 25.0).round() as u64;
+    let mode = if scale > 1.5 {
+        SubMipBudgetMode::Expanded
     } else {
-        (100.0 + 25.0 * (scale - 1.0)).round() as u64
+        SubMipBudgetMode::Standard
     };
     run_root_submip(
         env,
         st,
         iter,
         Component::Rens,
-        (max_nodes, rens_cap, env.config.seed.wrapping_add(503)),
+        (max_nodes, rens_cap, env.config.seed.wrapping_add(503), mode),
         Some(call_cap),
         try_rens_submip,
     );

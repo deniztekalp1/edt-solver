@@ -34,7 +34,7 @@ const SMALL_FREE_INT_CAP: usize = 250;
 const TINY_FREE_INT_CAP: usize = 150;
 const LARGE_PARENT_PROP_PASSES: usize = 2;
 const LARGE_PARENT_PROP_ENTRY_BUDGET: usize = 2_000_000;
-const LARGE_PARENT_MAX_LP_ITERS: u64 = 4_000;
+const LARGE_PARENT_MAX_LP_ITERS: u64 = 8_000;
 pub(super) const LARGE_PARENT_MAX_NODES: u64 = 25;
 
 const LARGE_PARENT_PROP_BUDGET: CompactPropBudget = CompactPropBudget {
@@ -198,6 +198,12 @@ pub(super) fn try_serial_local_rc_fix(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubMipBudgetMode {
+    Standard,
+    Expanded,
+}
+
 /// Shared parameters for node-capped Sub-MIP primal heuristics (RENS / RINS).
 #[derive(Clone, Copy)]
 pub(super) struct SubMipReq<'a> {
@@ -210,6 +216,7 @@ pub(super) struct SubMipReq<'a> {
     pub(super) lp_reduced_costs: Option<&'a [f64]>,
     pub(super) max_nodes: u64,
     pub(super) max_lp_iters: Option<u64>,
+    pub(super) budget_mode: SubMipBudgetMode,
     pub(super) budget: Budget,
     pub(super) seed: u64,
     pub(super) toggles: &'a SolverToggles,
@@ -221,7 +228,6 @@ pub(super) struct SubMipCaps {
     pub(super) max_vars: usize,
     pub(super) max_rows: usize,
     pub(super) local_lp_iter_cap: Option<u64>,
-    pub(super) skip_presolve: bool,
 }
 
 pub(super) fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
@@ -360,8 +366,6 @@ fn collect_rens_bounds(req: &SubMipReq<'_>, n: usize) -> (Vec<f64>, Vec<f64>, us
     (sub_lb, sub_ub, fixed_cnt, int_cnt)
 }
 
-/// Relaxation Enforced Neighborhood Search (RENS) Sub-MIP heuristic with bound-propagating
-/// compaction and relaxed size caps when integer fixings collapse the neighborhood.
 pub(super) fn try_rens_submip(
     req: &SubMipReq<'_>,
     lp_iters: &mut u64,
@@ -387,6 +391,8 @@ pub(super) fn try_rens_submip(
             fixing_rate_pct(fixed_cnt, int_cnt),
         );
     }
+    let orig_fixed_cnt = fixed_cnt;
+    let orig_bounds = (!large_parent).then(|| (sub_lb.clone(), sub_ub.clone()));
     let (compact, max_vars, max_rows) = match build_rens_compact_budgeted(
         req,
         (&mut sub_lb, &mut sub_ub),
@@ -396,22 +402,25 @@ pub(super) fn try_rens_submip(
     ) {
         Ok(built) => built,
         Err(HeurOutcome::Infeasible) if !large_parent => {
-            let fallback_lp = lns::scaled_rens_lp_cap(req.root_lp_iters, false, false)
-                .min(req.max_lp_iters.unwrap_or(u64::MAX));
-            if let Some(retried) = lns::retry_infeasible_rens(
-                req,
-                (&mut sub_lb, &mut sub_ub),
-                int_cnt,
-                &mut fixed_cnt,
-                fallback_lp,
-                lp_iters,
-                lp_tel,
-            ) {
-                return retried;
+            if let Some((mut retry_lb, mut retry_ub)) = orig_bounds {
+                let mut retry_fixed = orig_fixed_cnt;
+                let (_, fallback_lp) =
+                    lns::effective_submip_limits(req, 0, 0, lp_cap_override, true);
+                if let Some(retried) = lns::retry_infeasible_rens(
+                    req,
+                    (&mut retry_lb, &mut retry_ub),
+                    (int_cnt, orig_fixed_cnt),
+                    &mut retry_fixed,
+                    fallback_lp,
+                    lp_iters,
+                    lp_tel,
+                ) {
+                    return retried;
+                }
             }
             return SubMipOutcome::skipped(
                 HeurOutcome::Infeasible,
-                fixing_rate_pct(fixed_cnt, int_cnt),
+                fixing_rate_pct(orig_fixed_cnt, int_cnt),
             );
         }
         Err(outcome) => {
@@ -432,7 +441,6 @@ pub(super) fn try_rens_submip(
         max_vars,
         max_rows,
         local_lp_iter_cap: Some(local_lp_cap),
-        skip_presolve: false,
     };
     let before_iters = *lp_iters;
     let first = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
@@ -443,7 +451,7 @@ pub(super) fn try_rens_submip(
         && let Some(retried) = lns::retry_infeasible_rens(
             req,
             (&mut sub_lb, &mut sub_ub),
-            int_cnt,
+            (int_cnt, orig_fixed_cnt),
             &mut fixed_cnt,
             local_lp_cap.saturating_sub(first_iters),
             lp_iters,
@@ -498,15 +506,6 @@ fn apply_rins_fixing(
                 (sub_lb, sub_ub),
                 &mut fixed_cnt,
                 Some(target_free_pct),
-            );
-        } else if !large_parent && !allow_unfix_wider {
-            rins_relax::relax_rins_binaries_to_free_pct(
-                req,
-                inc_orig_sol,
-                int_vars,
-                (sub_lb, sub_ub),
-                &mut fixed_cnt,
-                None,
             );
         }
     } else {
@@ -598,7 +597,6 @@ pub(super) fn try_rins_submip_with_target(
         max_vars,
         max_rows,
         local_lp_iter_cap: Some(local_lp_cap),
-        skip_presolve: false,
     };
     solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
 }
@@ -702,6 +700,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 50,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -843,6 +842,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 30,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(30), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -939,6 +939,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 50,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -1048,6 +1049,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 40,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -1107,7 +1109,6 @@ mod tests {
         assert_eq!(rens_caps(117, 53), (150_000, 100_000));
         assert_eq!(rins_caps(117, 53), (150_000, 100_000));
 
-        // 16 binaries + 4_500 continuous variables (> 4_000 so lightweight presolve runs).
         let n_bin = 16usize;
         let n_cont = 4_500usize;
         let mut vars = Vec::with_capacity(n_bin + n_cont);
@@ -1183,6 +1184,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 30,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(30), Some(2_000)),
             seed: 42,
             toggles: &toggles,

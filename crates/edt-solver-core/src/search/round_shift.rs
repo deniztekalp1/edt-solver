@@ -1,9 +1,5 @@
-//! Sequential activity-guided shifted rounding for LP primal candidates.
-
 use super::HeurCtx;
 
-/// Rounds fractional integer variables sequentially, tracking row activities so
-/// each rounding decision minimizes constraint violation (with objective tie-break).
 pub(super) fn round_activity_shifted(
     ctx: &HeurCtx<'_>,
     base_cand: &[f64],

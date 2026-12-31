@@ -11,7 +11,9 @@ use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{accept_root, heur_time_scale, root_heur_ctx};
-use crate::search::submip::{SubMipOutcome, SubMipReq, relative_gap, try_rins_submip_with_target};
+use crate::search::submip::{
+    SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rins_submip_with_target,
+};
 use crate::search::submip_fix_adapt::FixRateAdapter;
 use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
@@ -389,14 +391,14 @@ pub(super) fn run_root_submip<F>(
     st: &mut RootState<'_, '_>,
     iter: &RootIterData,
     comp: Component,
-    opts: (u64, f64, u64),
+    opts: (u64, f64, u64, SubMipBudgetMode),
     work_cap: Option<u64>,
     f: F,
 ) -> RecordedHeurOutcome
 where
     F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> SubMipOutcome,
 {
-    let (max_nodes, cap_s, seed) = opts;
+    let (max_nodes, cap_s, seed, budget_mode) = opts;
     let src = format!("root:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
@@ -421,6 +423,7 @@ where
                 lp_reduced_costs: Some(&iter.root_sol.reduced_costs),
                 max_nodes,
                 max_lp_iters: None,
+                budget_mode,
                 budget,
                 seed,
                 toggles: &env.config.toggles,
@@ -450,11 +453,15 @@ pub(super) fn run_root_rins_submip_loop(
             .config
             .toggles
             .is_enabled(Component::HeurAdaptiveFixRate);
-    let rins_enabled = env.config.toggles.is_enabled(Component::RinsSubmip);
     let scale = heur_time_scale(env);
-    let mut retries_used = 0u8;
-    let mut had_improvement = false;
-    let max_passes = if scale > 1.0 { 5u64 } else { 3u64 };
+    let extra = (scale - 1.0).max(0.0);
+    let (mut retries_used, mut had_improvement) = (0u8, false);
+    let max_passes = 3 + (extra.floor() as u64).min(2);
+    let budget_mode = if scale > 1.5 {
+        SubMipBudgetMode::Expanded
+    } else {
+        SubMipBudgetMode::Standard
+    };
     for pass in 0..max_passes {
         let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
             return;
@@ -478,18 +485,19 @@ pub(super) fn run_root_rins_submip_loop(
             return;
         }
         let before = crate::work::current();
-        let (max_nodes, cap_s) = if scale <= 1.0 {
-            (80, (rem_total * 0.10).min(0.30))
+        let imp_bonus = if had_improvement {
+            (extra.min(1.0) * 50.0).round() as u64
         } else {
-            let mn = if had_improvement { 160 } else { 110 };
-            (mn, (rem_total * 0.12).min(0.60 * scale))
+            0
         };
+        let max_nodes = 80 + (extra * 15.0).round() as u64 + imp_bonus;
+        let cap_s = (rem_total * (0.10 + 0.01 * extra.min(2.0))).min(0.30 + 0.65 * extra);
         let res = run_root_submip(
             env,
             st,
             iter,
             Component::RinsSubmip,
-            (max_nodes, cap_s, seed),
+            (max_nodes, cap_s, seed, budget_mode),
             Some(allowance),
             |req, iters, sub_lp| {
                 try_rins_submip_with_target(req, &inc_sol, target, allow_wider, iters, sub_lp)
@@ -497,14 +505,13 @@ pub(super) fn run_root_rins_submip_loop(
         );
         iter.rins
             .charge(crate::work::current().saturating_sub(before));
-        if adaptive && rins_enabled {
+        if adaptive {
             st.rins_fix_adapter
                 .record_outcome(res.outcome, res.fixing_rate_pct);
         }
         if res.improved {
             had_improvement = true;
         } else if adaptive
-            && rins_enabled
             && retries_used < 1
             && FixRateAdapter::should_immediate_retry(res.outcome)
         {

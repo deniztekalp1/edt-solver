@@ -4,9 +4,10 @@ use super::rins_relax::{
     det_tie_hash, max_finite_rc, rc_release_term, relax_rins_binaries_to_free_pct, unfix_top_scored,
 };
 use super::{
-    LARGE_PARENT_MAX_NODES, SubMipCaps, SubMipOutcome, SubMipReq, budget_skip_outcome,
-    can_scan_neighborhood, compact_submip_for_parent, fixing_rate_pct, is_large_parent,
-    large_parent_lp_cap, large_parent_passes_screen, rens_caps, rins_caps, solve_compact_submip,
+    LARGE_PARENT_MAX_NODES, SubMipBudgetMode, SubMipCaps, SubMipOutcome, SubMipReq,
+    budget_skip_outcome, can_scan_neighborhood, compact_submip_for_parent, fixing_rate_pct,
+    is_large_parent, large_parent_lp_cap, large_parent_passes_screen, rens_caps, rins_caps,
+    solve_compact_submip,
 };
 use crate::problem::VarType;
 use crate::search::BOUND_TOL;
@@ -50,32 +51,6 @@ pub(super) fn precheck_submip(
     Ok((n, large_parent, lp_cap_override))
 }
 
-/// Scales RINS/Crossover local LP-iteration cap smoothly with observed root LP cost
-/// while strictly bounded inside `[5_000, 12_000]` (or `[3_500, 9_000]` for large sub-MIPs)
-/// so medium models never shrink below the 5,000-iter baseline cap.
-#[inline]
-pub(in crate::search) fn scaled_rins_lp_cap(root_lp_iters: u64, large_sub: bool) -> u64 {
-    if large_sub {
-        (root_lp_iters / 3).clamp(3_500, 9_000)
-    } else {
-        (root_lp_iters / 2).clamp(5_000, 12_000)
-    }
-}
-
-#[inline]
-pub(super) fn scaled_rens_lp_cap(root_lp_iters: u64, large_sub: bool, huge_sub: bool) -> u64 {
-    if huge_sub {
-        (root_lp_iters / 2).clamp(4_000, 12_000)
-    } else if large_sub {
-        (root_lp_iters.saturating_mul(2) / 3).clamp(5_000, 16_000)
-    } else {
-        root_lp_iters.clamp(8_000, 22_000)
-    }
-}
-
-/// Computes effective `(max_nodes, local_lp_iter_cap)` from compacted sub-MIP size rather
-/// than parent size, so large parents that collapse cleanly get full sub-MIP budgets while
-/// continuous-heavy compacted sub-MIPs stay tightly bounded.
 pub(in crate::search) fn effective_submip_limits(
     req: &SubMipReq<'_>,
     compact_vars: usize,
@@ -85,7 +60,6 @@ pub(in crate::search) fn effective_submip_limits(
 ) -> (u64, u64) {
     let huge_sub = compact_vars > 25_000 || compact_nnz > 200_000;
     let large_sub = compact_vars > 4_000 || compact_nnz > 60_000;
-    let expanded = req.max_nodes > 100;
     let mut max_nodes = if huge_sub {
         req.max_nodes.min(20)
     } else if large_sub {
@@ -93,28 +67,23 @@ pub(in crate::search) fn effective_submip_limits(
     } else {
         req.max_nodes
     };
-    let mut lp_cap = if is_rens {
-        if expanded || huge_sub {
-            scaled_rens_lp_cap(req.root_lp_iters, large_sub, huge_sub)
-        } else if large_sub {
-            4_500
-        } else {
-            6_000
-        }
-    } else if huge_sub {
-        (req.root_lp_iters / 2).clamp(4_000, 12_000)
-    } else if expanded {
-        if large_sub {
-            (req.root_lp_iters / 2).clamp(5_000, 15_000)
-        } else {
-            req.root_lp_iters.clamp(10_000, 24_000)
-        }
-    } else {
-        scaled_rins_lp_cap(req.root_lp_iters, large_sub)
+    let (lo, hi, num, den) = match (is_rens, req.budget_mode, large_sub, huge_sub) {
+        (_, SubMipBudgetMode::Expanded, _, true) => (4_000, 12_000, 1, 2),
+        (true, SubMipBudgetMode::Expanded, true, false) => (5_000, 16_000, 2, 3),
+        (true, SubMipBudgetMode::Expanded, false, false) => (8_000, 22_000, 1, 1),
+        (true, SubMipBudgetMode::Standard, _, true) => (3_500, 4_500, 1, 2),
+        (true, SubMipBudgetMode::Standard, true, false) => (4_500, 4_500, 1, 1),
+        (true, SubMipBudgetMode::Standard, false, false) => (6_000, 6_000, 1, 1),
+        (false, SubMipBudgetMode::Expanded, true, false) => (5_000, 15_000, 1, 2),
+        (false, SubMipBudgetMode::Expanded, false, false) => (10_000, 24_000, 1, 1),
+        (false, SubMipBudgetMode::Standard, _, true) => (3_500, 8_000, 1, 3),
+        (false, SubMipBudgetMode::Standard, true, false) => (3_500, 9_000, 1, 3),
+        (false, SubMipBudgetMode::Standard, false, false) => (5_000, 12_000, 1, 2),
     };
+    let mut lp_cap = (req.root_lp_iters.saturating_mul(num) / den).clamp(lo, hi);
     if large_sub && let Some(cap) = lp_cap_override {
         max_nodes = max_nodes.min(LARGE_PARENT_MAX_NODES);
-        lp_cap = lp_cap.min(cap.max(if huge_sub { 8_000 } else { 4_000 }));
+        lp_cap = lp_cap.min(cap);
     }
     lp_cap = lp_cap.min(req.max_lp_iters.unwrap_or(u64::MAX));
     (max_nodes, lp_cap)
@@ -204,10 +173,6 @@ fn relax_rens_infeasible_binaries(
     unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
 }
 
-/// Builds an LP-Face sub-MIP neighborhood: fixes only LP-integral integer variables
-/// sitting strictly off the optimal LP face (`rc > eps` at lb or `rc < -eps` at ub),
-/// leaving the optimal LP face free (capped to `LPFACE_MAX_FREE_INTS` by fixing largest
-/// `|rc|` / `|obj|` on-face integral variables if needed).
 fn build_lpface_bounds(req: &SubMipReq<'_>, int_cnt: usize) -> Option<(Vec<f64>, Vec<f64>, usize)> {
     let rcs = req.lp_reduced_costs?;
     let n = req.reduced.num_vars();
@@ -297,25 +262,22 @@ fn try_lpface_rens_fallback(
         max_vars,
         max_rows,
         local_lp_iter_cap: Some(rem_local_lp_cap),
-        skip_presolve: false,
     };
     Some(solve_compact_submip(
         &sub_req, &compact, caps, fix_pct, lp_iters, lp_tel,
     ))
 }
 
-/// Performs a work-bounded retry when RENS proves `Infeasible` in tiny work:
-/// first tries LP-Face (keeping all zero-reduced-cost integral variables free),
-/// then falls back to scored relaxation of ~30% of fixed binaries.
 pub(super) fn retry_infeasible_rens(
     req: &SubMipReq<'_>,
     bounds: (&mut [f64], &mut [f64]),
-    int_cnt: usize,
+    counts: (usize, usize),
     fixed_cnt: &mut usize,
     rem_local_lp_cap: u64,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> Option<SubMipOutcome> {
+    let (int_cnt, orig_fixed_cnt) = counts;
     if rem_local_lp_cap < 200
         || req.budget.remaining_secs() <= 0.03
         || req.budget.is_work_exceeded()
@@ -324,9 +286,14 @@ pub(super) fn retry_infeasible_rens(
         return None;
     }
     let before_lp = *lp_iters;
-    if let Some(face_res) =
-        try_lpface_rens_fallback(req, int_cnt, *fixed_cnt, rem_local_lp_cap, lp_iters, lp_tel)
-    {
+    if let Some(face_res) = try_lpface_rens_fallback(
+        req,
+        int_cnt,
+        orig_fixed_cnt,
+        rem_local_lp_cap,
+        lp_iters,
+        lp_tel,
+    ) {
         let used = lp_iters.saturating_sub(before_lp);
         if face_res.outcome != HeurOutcome::Infeasible
             || used > rem_local_lp_cap / 2
@@ -365,7 +332,6 @@ pub(super) fn retry_infeasible_rens(
         max_vars,
         max_rows,
         local_lp_iter_cap: Some(rem_after),
-        skip_presolve: false,
     };
     Some(solve_compact_submip(
         &sub_req, &compact, caps, fix_pct, lp_iters, lp_tel,
@@ -462,7 +428,6 @@ pub(in crate::search) fn try_crossover_submip(
         max_vars,
         max_rows,
         local_lp_iter_cap: Some(local_lp_cap),
-        skip_presolve: false,
     };
     solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
 }
@@ -570,6 +535,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 40,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -659,6 +625,7 @@ mod tests {
             lp_reduced_costs: None,
             max_nodes: 40,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -684,9 +651,67 @@ mod tests {
                 "common binaries stay fixed"
             );
         }
-        assert_eq!(scaled_rins_lp_cap(0, false), 5_000);
-        assert_eq!(scaled_rins_lp_cap(16_000, false), 8_000);
-        assert_eq!(scaled_rins_lp_cap(40_000, false), 12_000);
+    }
+
+    #[test]
+    fn effective_submip_limits_respects_budget_mode_and_share_cap() {
+        let prob = make_lpface_test_mip();
+        let map = PresolveMap {
+            orig_num_vars: 12,
+            reduced_to_orig: (0..12).collect(),
+            fixed_values: vec![None; 12],
+            postsolve_ops: Vec::new(),
+        };
+        let (lb, ub, lp_primal) = (vec![0.0; 12], vec![1.0; 12], vec![0.5; 12]);
+        let toggles = SolverToggles::default();
+        let req = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &lb,
+            cur_ub: &ub,
+            lp_primal: &lp_primal,
+            lp_reduced_costs: None,
+            max_nodes: 40,
+            max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
+            budget: Budget::deterministic(Some(40), Some(1_000)),
+            seed: 42,
+            toggles: &toggles,
+            root_lp_iters: 16_000,
+        };
+        assert_eq!(
+            effective_submip_limits(&req, 500, 1_000, None, false).1,
+            8_000
+        );
+        let req0 = SubMipReq {
+            root_lp_iters: 0,
+            ..req
+        };
+        assert_eq!(
+            effective_submip_limits(&req0, 500, 1_000, None, false).1,
+            5_000
+        );
+        let req_big = SubMipReq {
+            root_lp_iters: 40_000,
+            ..req
+        };
+        assert_eq!(
+            effective_submip_limits(&req_big, 500, 1_000, None, false).1,
+            12_000
+        );
+        assert_eq!(
+            effective_submip_limits(&req_big, 30_000, 250_000, Some(600), true).1,
+            600
+        );
+        let req_exp = SubMipReq {
+            budget_mode: SubMipBudgetMode::Expanded,
+            ..req_big
+        };
+        let (_, norm_lp) = effective_submip_limits(&req_exp, 500, 1_000, None, true);
+        let (_, large_lp) = effective_submip_limits(&req_exp, 6_000, 80_000, None, true);
+        let (_, huge_lp) = effective_submip_limits(&req_exp, 30_000, 250_000, None, true);
+        assert!(norm_lp >= large_lp && large_lp >= huge_lp);
     }
 
     fn make_lpface_test_mip() -> MipProblem {
@@ -761,6 +786,7 @@ mod tests {
             lp_reduced_costs: Some(&lp_rcs),
             max_nodes: 40,
             max_lp_iters: None,
+            budget_mode: SubMipBudgetMode::Standard,
             budget: Budget::deterministic(Some(40), Some(2_000)),
             seed: 42,
             toggles: &toggles,

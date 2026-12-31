@@ -11,9 +11,9 @@ use crate::search::heur_outcome::{SubMipOutcome, budget_skip_outcome, fixing_rat
 
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{
-    MAX_COMPACT_NNZ, SubMipCaps, SubMipReq, can_scan_neighborhood, compact_submip_for_parent,
-    is_large_parent, large_parent_lp_cap, large_parent_passes_screen, rins_caps,
-    solve_compact_submip,
+    MAX_COMPACT_NNZ, SubMipBudgetMode, SubMipCaps, SubMipReq, can_scan_neighborhood,
+    compact_submip_for_parent, is_large_parent, large_parent_lp_cap, large_parent_passes_screen,
+    rins_caps, solve_compact_submip,
 };
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic_outcome};
 use crate::stats::{HeurOutcome, HeurPhase, LpTelemetry};
@@ -380,7 +380,6 @@ fn try_rins_two_round_step(
         max_vars: built.max_vars,
         max_rows: built.max_rows,
         local_lp_iter_cap: Some(local_lp_cap),
-        skip_presolve: false,
     };
 
     let result = solve_compact_submip(&sub_req, &built.compact, caps, fix_pct, lp_iters, lp_tel);
@@ -466,6 +465,7 @@ fn exec_rins_two_round_iter(
                     lp_reduced_costs: None,
                     max_nodes: cfg.max_nodes,
                     max_lp_iters: None,
+                    budget_mode: SubMipBudgetMode::Standard,
                     budget: round_budget,
                     seed: round_seed,
                     toggles: &env.config.toggles,
@@ -668,6 +668,7 @@ mod tests {
                 lp_reduced_costs: None,
                 max_nodes: 20,
                 max_lp_iters: None,
+                budget_mode: SubMipBudgetMode::Standard,
                 budget: Budget::deterministic(Some(20), Some(1_000)),
                 seed: 7,
                 toggles: &toggles,
