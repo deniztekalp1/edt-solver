@@ -342,7 +342,10 @@ pub(super) fn convert_node_outcome(
             None,
         ),
         WorkerNodeResult::Optimal(mut opt) => {
-            let meta = StepNodeMeta::from_node(&outcome.node);
+            let mut meta = StepNodeMeta::from_node(&outcome.node);
+            if opt.cut_free_fallback {
+                meta.branched_var = None;
+            }
             let cut_obs = opt.cut_obs.take();
             let (opt_out, dive) =
                 classify_optimal_step(node_id, depth, *opt, node_bounds, static_data, snap);
@@ -443,6 +446,7 @@ fn classify_optimal_step(
         parent_lp_obj: lp_obj,
         basis: &arc_basis,
         active_cuts: &snap.lp_epoch.active_cuts,
+        record_pseudocost: !opt.cut_free_fallback,
     };
     let mut tmp_id = 0u64;
     let (mut left, mut right) = make_branch_children(

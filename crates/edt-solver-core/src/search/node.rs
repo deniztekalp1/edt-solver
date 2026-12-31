@@ -15,7 +15,9 @@ use crate::search::node_lp::{
     pop_next_serial_node, push_serial_domain_fixed, serial_lp_stop_reason, solve_serial_node_lp,
 };
 use crate::search::plunge_cache::{DomainProp, NodeBoundsInit, PropStateSnap};
-use crate::search::restart::{push_serial_branch_children, select_tree_branch_decision};
+use crate::search::restart::{
+    TreeBranchOpts, push_serial_branch_children, select_tree_branch_decision,
+};
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
@@ -27,6 +29,13 @@ use crate::search::types::{
 use crate::search::{LoopControl, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct SerialNodeCtx {
+    dbg_in_node: bool,
+    prop_snap: PropStateSnap,
+    cut_free_fallback: bool,
+}
 
 pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> LoopControl {
     let work_before = st.replay.is_some().then(crate::work::current).unwrap_or(0);
@@ -111,13 +120,12 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let was_optimal = lp_sol.status == LpStatus::Optimal;
     let cut_free_fallback = lp_out.cut_free_fallback;
     let epoch_before = st.lp_epoch.id;
-    let ctrl = dispatch_serial_lp_result(
-        env,
-        st,
-        node,
-        lp_sol,
-        (dbg_in_node, prop_snap, cut_free_fallback),
-    );
+    let ctx = SerialNodeCtx {
+        dbg_in_node,
+        prop_snap,
+        cut_free_fallback,
+    };
+    let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, ctx);
     if was_optimal
         && !cut_free_fallback
         && st.lp_epoch.id == epoch_before
@@ -133,10 +141,10 @@ fn dispatch_serial_lp_result(
     st: &mut TreeState<'_, '_>,
     node: SearchNode,
     lp_sol: LpSolution,
-    flags: (bool, PropStateSnap, bool),
+    ctx: SerialNodeCtx,
 ) -> LoopControl {
-    let (dbg_in_node, prop_snap, _) = flags;
-    let cutoff_tightened = prop_snap.cutoff_tightened;
+    let dbg_in_node = ctx.dbg_in_node;
+    let cutoff_tightened = ctx.prop_snap.cutoff_tightened;
     match lp_sol.status {
         LpStatus::Infeasible if cutoff_tightened => {
             paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible_after_obj_prop");
@@ -193,7 +201,7 @@ fn dispatch_serial_lp_result(
             }
         }
         LpStatus::DualCutoff | LpStatus::Optimal => {
-            process_optimal_serial_node(env, st, &node, lp_sol, flags)
+            process_optimal_serial_node(env, st, &node, lp_sol, ctx)
         }
     }
 }
@@ -365,7 +373,7 @@ fn record_serial_node_lp_obs(
     node_lp_min_obj: f64,
     cut_free_fallback: bool,
 ) {
-    if let Some(bvar) = node.branched_var {
+    if !cut_free_fallback && let Some(bvar) = node.branched_var {
         let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
         st.pseudocosts
             .record(bvar, node.branch_dir, gain, node.parent_frac);
@@ -394,10 +402,11 @@ fn process_optimal_serial_node(
     st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     mut lp_sol: LpSolution,
-    flags: (bool, PropStateSnap, bool),
+    ctx: SerialNodeCtx,
 ) -> LoopControl {
-    let (dbg_in_node, prop_snap, cut_free_fallback) = flags;
-    let cutoff_tightened = prop_snap.cutoff_tightened;
+    let dbg_in_node = ctx.dbg_in_node;
+    let cut_free_fallback = ctx.cut_free_fallback;
+    let cutoff_tightened = ctx.prop_snap.cutoff_tightened;
     let clamp_dual = |st: &TreeState<'_, '_>, db: f64| -> f64 {
         if cutoff_tightened || st.obj_prop.root_cutoff_tightened {
             st.inc.min_obj().map_or(db, |bm| db.min(bm))
@@ -485,7 +494,7 @@ fn process_optimal_serial_node(
         (node_lp_min_obj, node_safe_min_dual),
         &lp_sol.primal,
         Arc::new(lp_sol.basis),
-        (&node.bound_changes, extra_delta, (dbg_in_node, prop_snap)),
+        (&node.bound_changes, extra_delta, ctx),
     )
 }
 
@@ -496,11 +505,11 @@ fn branch_serial_node(
     node_bounds: (f64, f64),
     primal: &[f64],
     child_basis: Arc<Basis>,
-    changes_and_flags: (&BoundChain, Vec<BoundChange>, (bool, PropStateSnap)),
+    changes_and_ctx: (&BoundChain, Vec<BoundChange>, SerialNodeCtx),
 ) -> LoopControl {
     let (node_id, depth) = node_meta;
     let (node_lp_min_obj, node_safe_min_dual) = node_bounds;
-    let (parent_chain, extra_delta, flags) = changes_and_flags;
+    let (parent_chain, extra_delta, ctx) = changes_and_ctx;
     let decision = select_tree_branch_decision(
         env,
         st,
@@ -508,7 +517,11 @@ fn branch_serial_node(
         node_lp_min_obj,
         primal,
         &child_basis,
-        (false, flags.1.cutoff_tightened),
+        TreeBranchOpts {
+            is_root: false,
+            parent_cutoff_tightened: ctx.prop_snap.cutoff_tightened,
+            allow_strong_branching: !ctx.cut_free_fallback,
+        },
     );
     let bq_mark = ProfileMark::start();
     let ctrl = apply_serial_branch_decision(
@@ -518,7 +531,7 @@ fn branch_serial_node(
         (node_id, depth),
         (node_lp_min_obj, node_safe_min_dual),
         (primal, child_basis),
-        (parent_chain, extra_delta, flags),
+        (parent_chain, extra_delta, ctx),
     );
     st.metrics
         .profiler
@@ -533,9 +546,9 @@ fn apply_serial_branch_decision(
     (node_id, depth): (NodeId, u32),
     (node_lp_min_obj, node_safe_min_dual): (f64, f64),
     (primal, child_basis): (&[f64], Arc<Basis>),
-    (parent_chain, mut extra_delta, flags): (&BoundChain, Vec<BoundChange>, (bool, PropStateSnap)),
+    (parent_chain, mut extra_delta, ctx): (&BoundChain, Vec<BoundChange>, SerialNodeCtx),
 ) -> LoopControl {
-    let (dbg_in_node, prop_snap) = flags;
+    let (dbg_in_node, prop_snap) = (ctx.dbg_in_node, ctx.prop_snap);
     let had_rc_fix = !extra_delta.is_empty();
     match decision {
         BranchDecision::Infeasible { from_cutoff } => {
@@ -618,6 +631,7 @@ fn apply_serial_branch_decision(
                 parent_lp_obj: node_lp_min_obj,
                 basis: &child_basis,
                 active_cuts: &active_cuts,
+                record_pseudocost: !ctx.cut_free_fallback,
             };
             push_serial_branch_children(
                 env,

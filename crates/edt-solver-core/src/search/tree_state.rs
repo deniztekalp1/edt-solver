@@ -433,20 +433,13 @@ impl TreeState<'_, '_> {
         false
     }
 
-    /// Attempts a sound exact integer split `x_j <= split` / `x_j >= split + 1` when a node LP
-    /// still ends in `NumericalError` after all LP retries. Falls back to
-    /// [`Self::record_unresolved_node`] when no bounded integer variable is unfixed or the
-    /// branch cap [`MAX_NUM_ERR_BRANCHES`] is reached.
     pub(super) fn handle_numerical_error_node(
         &mut self,
         node: SearchNode,
         fallback_branch: Option<(usize, f64)>,
     ) -> bool {
         if self.inc.bound_fathoms(node.dual_bound) {
-            self.record_pruned_node_weight(node.depth);
-            self.metrics.telemetry.search.nodes_pruned_bound += 1;
-            self.metrics.telemetry.search.numerical_recoveries += 1;
-            return false;
+            return self.record_unresolved_node(node);
         }
         if let Some((bvar, split)) = fallback_branch
             && self.num_err_branches < MAX_NUM_ERR_BRANCHES
@@ -581,8 +574,6 @@ fn add_pruned_weight(acc: &mut f64, depth: u32) {
     *acc = (*acc + w).min(1.0);
 }
 
-/// Selects a finite-bounded unfixed integer variable `(col, split)` for a sound exact integer
-/// partition `x_col <= split` / `x_col >= split + 1` after a node LP fails with `NumericalError`.
 pub(super) fn select_numerr_fallback_branch_var(
     int_vars: &[usize],
     lp: &LpProblem,
@@ -605,11 +596,12 @@ pub(super) fn select_numerr_fallback_branch_var(
         let split_up = split + 1.0;
         if !(split.is_finite()
             && split_up.is_finite()
+            && split.fract() == 0.0
+            && (split_up - split).to_bits() == 1.0_f64.to_bits()
             && split >= lb_i
             && split_up <= ub_i
-            && split + 0.5 < split_up
-            && split < ub - 0.5
-            && split_up > lb + 0.5)
+            && split < ub_i
+            && split_up > lb_i)
         {
             continue;
         }

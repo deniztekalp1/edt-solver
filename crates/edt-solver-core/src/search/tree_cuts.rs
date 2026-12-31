@@ -146,11 +146,7 @@ pub(super) fn build_initial_lp_epoch(
     lp_bounds_scope: CutScope,
     pool_enabled: bool,
 ) -> Arc<LpEpochData> {
-    let orig_num_rows = lp
-        .orig_row_map
-        .iter()
-        .position(Option::is_none)
-        .unwrap_or(lp.num_rows);
+    let orig_num_rows = cut_free_row_count(&lp);
     let num_cuts = lp.num_rows.saturating_sub(orig_num_rows);
     if cut_cache.active.orig_num_rows != orig_num_rows {
         for id in cut_cache.active.row_cuts.drain(..) {
@@ -557,12 +553,7 @@ fn cut_free_row_count(lp: &LpProblem) -> usize {
         .min(lp.num_rows)
 }
 
-pub(super) fn pad_cut_free_solution(
-    sol: &mut LpSolution,
-    orig_m: usize,
-    full_n: usize,
-    full_m: usize,
-) {
+fn pad_cut_free_solution(sol: &mut LpSolution, orig_m: usize, full_n: usize, full_m: usize) {
     let extra_rows = full_m.saturating_sub(orig_m);
     if extra_rows == 0 {
         return;
@@ -576,8 +567,6 @@ pub(super) fn pad_cut_free_solution(
     }
 }
 
-/// Solves the exact cut-free relaxation (`0..orig_m` rows only) when a cut-augmented node LP
-/// fails with `NumericalError`, padding `basis` and `row_duals` back to `lp.num_rows`.
 pub(super) fn try_cut_free_fallback(
     lp: &LpProblem,
     bounds: (&[f64], &[f64]),
@@ -621,7 +610,6 @@ pub(super) fn try_cut_free_fallback(
                 return (Some(sol), total_iters, acc_tel, safe_tel);
             }
             LpStatus::TimeLimit | LpStatus::IterationLimit => {
-                pad_cut_free_solution(&mut sol, orig_m, lp.num_cols, lp.num_rows);
                 stop_sol = Some(sol);
                 break;
             }
@@ -1198,7 +1186,6 @@ mod tests {
         assert_eq!(cf_sol.row_duals[orig_m + 1], 0.0);
         assert!(cf_sol.safe_dual_bound.is_some());
 
-        // Downstream cut-activity observer must not panic on padded dimensions.
         let obs = crate::cuts::observe_lp_cut_activity(
             &lp_with_cuts,
             orig_m,
@@ -1210,7 +1197,6 @@ mod tests {
         );
         assert_eq!(obs.len(), 2);
 
-        // Downstream local reduced-cost fixing must accept the padded basis + safe dual.
         let mut lb = lp_with_cuts.col_lb.clone();
         let mut ub = lp_with_cuts.col_ub.clone();
         let mut rc_changes = Vec::new();
@@ -1232,7 +1218,6 @@ mod tests {
             &mut rc_changes,
         ));
 
-        // Extended cut-free basis must be a valid nonsingular warm-start basis for the full LP.
         let mut full_solver = DualSimplexSolver::new(&lp_with_cuts, true);
         let warm_sol = full_solver.solve_with_bounds(
             &lp_with_cuts.col_lb,

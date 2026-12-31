@@ -1211,6 +1211,7 @@ mod tests {
 
     #[test]
     fn numerr_fallback_selector_prefers_binaries_and_splits_soundly() {
+        let two_53 = (1u64 << 53) as f64;
         let prob = MipProblem::new(
             "numerr_select".to_string(),
             "obj".to_string(),
@@ -1246,10 +1247,17 @@ mod tests {
                     obj: -1.0,
                 },
                 Variable {
-                    name: "big4".to_string(),
+                    name: "ulp2_mid".to_string(),
                     var_type: VarType::Integer,
                     lb: 0.0,
-                    ub: 1e18,
+                    ub: 1.9e16,
+                    obj: -1.0,
+                },
+                Variable {
+                    name: "ulp2_pair".to_string(),
+                    var_type: VarType::Integer,
+                    lb: two_53 + 2.0,
+                    ub: two_53 + 4.0,
                     obj: -1.0,
                 },
             ],
@@ -1273,18 +1281,16 @@ mod tests {
             ],
         );
         let lp = LpProblem::from_mip(&prob, None, None);
-        let int_vars = vec![0, 1, 2, 3, 4];
-        let mut pc = Pseudocosts::new(5);
+        let int_vars = vec![0, 1, 2, 3, 4, 5];
+        let mut pc = Pseudocosts::new(6);
 
-        // With equal pseudocosts, binary b2 (degree 2) beats b1 (degree 1) and general g0 (degree 2).
-        let lb = vec![-3.0, 0.0, 0.0, 0.0, 0.0];
-        let ub = vec![0.0, 1.0, 1.0, f64::INFINITY, 1e18];
+        let lb = vec![-3.0, 0.0, 0.0, 0.0, 0.0, two_53 + 2.0];
+        let ub = vec![0.0, 1.0, 1.0, f64::INFINITY, 1.9e16, two_53 + 4.0];
         assert_eq!(
             tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb, &ub), &pc),
             Some((2, 0.0))
         );
 
-        // Higher pseudocost on binary b1 beats higher degree on b2.
         pc.record(1, BranchDir::Down, 10.0, 0.5);
         pc.record(1, BranchDir::Up, 10.0, 0.5);
         pc.record(2, BranchDir::Down, 1.0, 0.5);
@@ -1294,17 +1300,15 @@ mod tests {
             Some((1, 0.0))
         );
 
-        // Once both binaries are fixed, general integer g0 in [-3, 0] splits at (-2, -1).
-        let lb_fix = vec![-3.0, 1.0, 0.0, 0.0, 0.0];
-        let ub_fix = vec![0.0, 1.0, 0.0, f64::INFINITY, 1e18];
+        let lb_fix = vec![-3.0, 1.0, 0.0, 0.0, 0.0, two_53 + 2.0];
+        let ub_fix = vec![0.0, 1.0, 0.0, f64::INFINITY, 1.9e16, two_53 + 4.0];
         assert_eq!(
             tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb_fix, &ub_fix), &pc),
             Some((0, -2.0))
         );
 
-        // Once g0 is also fixed, unbounded u3 and precision-unsafe big4 are skipped -> None.
-        let lb_all = vec![-1.0, 1.0, 0.0, 0.0, 0.0];
-        let ub_all = vec![-1.0, 1.0, 0.0, f64::INFINITY, 1e18];
+        let lb_all = vec![-1.0, 1.0, 0.0, 0.0, 0.0, two_53 + 2.0];
+        let ub_all = vec![-1.0, 1.0, 0.0, f64::INFINITY, 1.9e16, two_53 + 4.0];
         assert_eq!(
             tree_state::select_numerr_fallback_branch_var(&int_vars, &lp, (&lb_all, &ub_all), &pc),
             None
@@ -1321,7 +1325,6 @@ mod tests {
         let dbg_sol = crate::paranoia::DebugSolution::new(vec![1.0, 1.0, 0.0], 1e-6);
         assert!(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &st.root_lb, &st.root_ub));
 
-        // Branch on x0 in [0, 1] -> split at x0 <= 0 / x0 >= 1.
         assert!(!st.handle_numerical_error_node(parent, Some((0, 0.0))));
         assert_eq!(st.num_err_branches, 1);
         assert_eq!(st.unresolved_nodes.len(), 0);
@@ -1359,7 +1362,6 @@ mod tests {
             "exact integer split must partition feasible space with debug_sol in exactly one child"
         );
 
-        // Exhaust remaining MAX_NUM_ERR_BRANCHES - 1 slots.
         for i in 2..=MAX_NUM_ERR_BRANCHES {
             assert!(!st.handle_numerical_error_node(
                 dummy_unresolved_node(i as u64, -2.5),
@@ -1370,12 +1372,10 @@ mod tests {
         assert_eq!(st.unresolved_nodes.len(), 0);
         assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
 
-        // Next NumericalError hits the cap and falls back strictly to unresolved_nodes.
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(999, -2.5), Some((0, 0.0))));
         assert_eq!(st.unresolved_nodes.len(), 1);
         assert_eq!(st.metrics.telemetry.search.numerical_errors, 1);
 
-        // Dominated node is fathomed cleanly without consuming unresolved_nodes.
         assert!(st.try_accept_incumbent(
             &prob,
             vec![1.0, 1.0, 0.0],
@@ -1385,7 +1385,8 @@ mod tests {
         ));
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(1001, -2.0), None));
         assert_eq!(st.unresolved_nodes.len(), 1);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 1);
+        assert_eq!(st.metrics.telemetry.search.numerical_errors, 2);
+        assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 1);
 
         st.clear_all_open_nodes();
         let out = st.finish();
