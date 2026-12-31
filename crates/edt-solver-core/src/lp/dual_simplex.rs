@@ -34,7 +34,8 @@ use crate::types::ExactLpDual;
 
 pub(super) const PIVOT_TOL: f64 = 1e-9;
 const STALL_PERTURB_THRESHOLD: u64 = 40;
-pub(super) const MAX_REFACTOR_FREQ: usize = 240;
+const MAX_REFACTOR_FREQ: usize = 240;
+const MAX_CLEAN_PRIMAL_RESIDUAL: f64 = 1e-7;
 
 #[inline]
 pub(super) const fn factor_reuse_eta_cap(refactor_freq: usize) -> usize {
@@ -520,14 +521,13 @@ impl DualSimplexSolver {
 
         self.prepare_solve(col_lb, col_ub, obj_override, config);
 
-        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let refactor_freq = self.refactor_freq();
         let can_reuse_factor = obj_override.is_none()
             && self.factor_valid
             && self.factor.num_etas() < factor_reuse_eta_cap(refactor_freq)
             && initial_basis.is_some_and(|b| b.matches_basic_set(&self.basic_vars, total));
 
-        // A cold start only guesses positions from cost signs; it has none worth keeping.
-        let mut has_positions = true;
+        let mut keep_nonbasic_positions = true;
         if can_reuse_factor && let Some(b) = initial_basis {
             self.solve_telemetry.warm_starts = 1;
             self.sync_basic_bounds();
@@ -552,7 +552,7 @@ impl DualSimplexSolver {
                     self.dse_weights.fill(1.0);
                 }
             } else {
-                has_positions = false;
+                keep_nonbasic_positions = false;
                 let b = Basis::all_logical(n, m, &self.lb[..n], &self.ub[..n], &self.cost[..n]);
                 self.basic_vars = b.basic_vars;
                 self.var_status = b.var_status;
@@ -562,7 +562,7 @@ impl DualSimplexSolver {
                 }
             }
             self.refactorize_and_recompute(true, RefactorCause::BasisChange);
-            if !has_positions {
+            if !keep_nonbasic_positions {
                 for st in self.var_status.iter_mut().filter(|st| !st.is_basic()) {
                     *st = VarStatus::ZERO;
                 }
@@ -577,7 +577,7 @@ impl DualSimplexSolver {
         // Check if Dual Phase I is required.
         let dual_tol_scaled = self.dual_tol();
         if self.max_dual_infeas() > dual_tol_scaled {
-            let phase1_status = self.run_dual_phase_i(has_positions);
+            let phase1_status = self.run_dual_phase_i(keep_nonbasic_positions);
             match phase1_status {
                 PhaseResult::Optimal => {}
                 PhaseResult::IterationLimit => {
@@ -734,7 +734,7 @@ impl DualSimplexSolver {
         saved_cost: &mut Option<Vec<f64>>,
     ) -> PhaseResult {
         let m = self.model.num_rows();
-        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let refactor_freq = self.refactor_freq();
         let mut stall_iters = 0u64;
         let mut perturbed = false;
         let mut pert_base_mag = 0.0_f64;
@@ -801,10 +801,11 @@ impl DualSimplexSolver {
                 violation,
             }) = leaving
             else {
-                // Candidate primal optimality: verify with fresh factorization and unperturbed costs.
+                let mut duals_recomputed = false;
                 if !perturbed && let Some(orig_c) = saved_cost.take() {
                     self.cost = orig_c;
                     self.recompute_duals();
+                    duals_recomputed = true;
                     perturbed = self.max_dual_infeas() > self.dual_tol();
                 }
                 if perturbed {
@@ -814,15 +815,17 @@ impl DualSimplexSolver {
                     perturbed = false;
                     pert_base_mag = 0.0;
                     stall_iters = 0;
-                    let can_reuse_clean_lu = !self.factor.needs_refactor(refactor_freq)
-                        && self.factor.num_etas() < refactor_freq / 2
-                        && self.max_primal_row_residual() <= 1e-7;
+                    let can_reuse_clean_lu = self.factor.num_etas() == 0
+                        || (!self.factor.needs_refactor(refactor_freq)
+                            && self.factor.num_etas() < refactor_freq / 2
+                            && self.max_primal_row_residual() <= MAX_CLEAN_PRIMAL_RESIDUAL);
                     if can_reuse_clean_lu {
-                        self.recompute_duals();
+                        if !duals_recomputed {
+                            self.recompute_duals();
+                        }
                     } else {
                         self.refactorize_and_recompute(false, RefactorCause::Certificate);
                     }
-                    // Only flip strictly dual-infeasible bounded vars; NEVER flip degenerate `d == 0` vars!
                     let dual_tol = self.dual_tol();
                     let primal_feas = self.select_leaving_row(false).is_none();
                     let max_dinf = self.max_dual_infeas();
@@ -833,8 +836,6 @@ impl DualSimplexSolver {
                         && max_dinf > dual_tol
                         && (self.has_unbounded_dual_infeas(dual_tol) || cleanup_attempts >= 1)
                     {
-                        // Basis is ALREADY primal feasible and has unbounded/persistent dual infeasibility:
-                        // run bounded Revised Primal Simplex Phase II on the true unperturbed objective.
                         let p_res = self.run_primal_phase_ii_cleanup();
                         match p_res {
                             PhaseResult::Optimal => return PhaseResult::Optimal,
@@ -870,11 +871,11 @@ impl DualSimplexSolver {
                 if self.factor.num_etas() > 0 {
                     let fast_ok = !self.factor.needs_refactor(refactor_freq)
                         && self.max_dual_infeas() <= self.dual_tol() * 10.0
-                        && (is_probe || self.max_primal_row_residual() <= 1e-7);
+                        && (is_probe
+                            || self.max_primal_row_residual() <= MAX_CLEAN_PRIMAL_RESIDUAL);
                     if !fast_ok {
                         self.refactorize_and_recompute(false, RefactorCause::Certificate);
                         cur_obj = self.current_min_obj();
-                        // Re-check primal feasibility after clean recomputation.
                         if self.select_leaving_row(false).is_some() {
                             continue;
                         }
@@ -1511,7 +1512,7 @@ impl DualSimplexSolver {
     fn run_primal_phase_ii_cleanup(&mut self) -> PhaseResult {
         let m = self.model.num_rows();
         let total = self.model.num_total();
-        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let refactor_freq = self.refactor_freq();
         let p_tol = self.config.primal_tol;
         let mut primal_iters = 0u64;
         let mut primal_stall = 0u64;
@@ -1554,7 +1555,7 @@ impl DualSimplexSolver {
             let Some((q, enter_dir, _)) = best_q else {
                 if self.factor.num_etas() > 0 {
                     let clean_ok = !self.factor.needs_refactor(refactor_freq)
-                        && self.max_primal_row_residual() <= 1e-7;
+                        && self.max_primal_row_residual() <= MAX_CLEAN_PRIMAL_RESIDUAL;
                     if !clean_ok {
                         self.refactorize_and_recompute(false, RefactorCause::Certificate);
                         if self.max_dual_infeas() > d_tol * 10.0 {
@@ -1748,6 +1749,11 @@ impl DualSimplexSolver {
             max_inf = max_inf.max(inf);
         }
         max_inf
+    }
+
+    #[inline]
+    pub(super) fn refactor_freq(&self) -> usize {
+        (self.model.num_rows() / 3).clamp(32, MAX_REFACTOR_FREQ)
     }
 
     pub(super) fn dual_tol(&self) -> f64 {
@@ -3290,7 +3296,7 @@ mod tests {
             sol1.safe_dual_bound
                 .is_some_and(|db| (db.value() - 40.0).abs() <= 1e-7)
         );
-        let refactor_freq = (m / 3).clamp(32, MAX_REFACTOR_FREQ);
+        let refactor_freq = solver.refactor_freq();
         assert_eq!(solver.factor.num_etas(), m);
         assert!(m >= refactor_freq / 2 && m < factor_reuse_eta_cap(refactor_freq));
         let tel1 = solver.take_telemetry();
