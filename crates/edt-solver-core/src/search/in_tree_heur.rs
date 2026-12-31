@@ -176,6 +176,9 @@ where
     let src = format!("tree:{}", comp.as_str());
     let mut sub_lp = LpTelemetry::default();
     let hctx = tree_heur_ctx(st, n.safe_min_dual);
+    let primal_cutoff = (comp != Component::Rens)
+        .then(|| st.inc.orig_obj())
+        .flatten();
     let recorded = run_recorded_submip_heuristic_outcome(
         comp,
         env.config.toggles.is_enabled(comp),
@@ -202,6 +205,7 @@ where
                 seed: opts.seed,
                 toggles: &env.config.toggles,
                 root_lp_iters: st.heur.root_lp_iters,
+                primal_cutoff,
             };
             f(&req, iters, &mut sub_lp)
         },

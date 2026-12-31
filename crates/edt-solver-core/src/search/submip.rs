@@ -224,6 +224,7 @@ pub(super) struct SubMipReq<'a> {
     pub(super) seed: u64,
     pub(super) toggles: &'a SolverToggles,
     pub(super) root_lp_iters: u64,
+    pub(super) primal_cutoff: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,12 +255,12 @@ pub(super) fn rins_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
         (150_000, 100_000)
     } else if free_ints <= SMALL_FREE_INT_CAP && fixed_cnt * 5 >= int_cnt {
         (60_000, 90_000)
-    } else if free_ints <= 600 && fixed_cnt * 2 >= int_cnt {
-        (8_000, 8_000)
+    } else if free_ints <= 800 && fixed_cnt * 2 >= int_cnt {
+        (35_000, 50_000)
     } else if fixed_cnt * 100 >= int_cnt * 60 {
-        (6_000, 8_000)
+        (20_000, 30_000)
     } else {
-        (2_000, 3_000)
+        (4_000, 6_000)
     }
 }
 
@@ -432,6 +433,7 @@ pub(super) fn try_rens_submip(
     };
     let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     let mut sub_req = *req;
+    sub_req.primal_cutoff = None;
     let (eff_nodes, local_lp_cap) = lns::effective_submip_limits(
         req,
         compact.mip.num_vars(),
@@ -466,14 +468,20 @@ pub(super) fn try_rens_submip(
     first
 }
 
+#[derive(Clone, Copy)]
+struct RinsFixPolicy {
+    large_parent: bool,
+    target_fix_pct: Option<f64>,
+    allow_unfix_wider: bool,
+    diversify_streak: u8,
+}
+
 fn apply_rins_fixing(
     req: &SubMipReq<'_>,
     inc_orig_sol: &[f64],
     int_vars: &mut [(usize, f64, f64)],
     bounds: (&mut [f64], &mut [f64]),
-    large_parent: bool,
-    target_fix_pct: Option<f64>,
-    allow_unfix_wider: bool,
+    policy: RinsFixPolicy,
 ) -> usize {
     let (sub_lb, sub_ub) = bounds;
     let int_cnt = int_vars.len();
@@ -484,7 +492,7 @@ fn apply_rins_fixing(
             fixed_cnt += 1;
         }
     }
-    if let Some(target) = target_fix_pct {
+    if let Some(target) = policy.target_fix_pct {
         let cur_pct = (fixed_cnt as f64) * 100.0 / (int_cnt as f64);
         if cur_pct < target - 3.0 {
             int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
@@ -500,7 +508,7 @@ fn apply_rins_fixing(
                     fixed_cnt += 1;
                 }
             }
-        } else if cur_pct > target + 3.0 && !large_parent && allow_unfix_wider {
+        } else if cur_pct > target + 3.0 && !policy.large_parent && policy.allow_unfix_wider {
             let target_free_pct = (100.0 - target).clamp(8.0, 70.0);
             rins_relax::relax_rins_binaries_to_free_pct(
                 req,
@@ -509,10 +517,11 @@ fn apply_rins_fixing(
                 (sub_lb, sub_ub),
                 &mut fixed_cnt,
                 Some(target_free_pct),
+                policy.diversify_streak,
             );
         }
     } else {
-        if !large_parent && fixed_cnt * 10 < int_cnt * 3 {
+        if !policy.large_parent && fixed_cnt * 10 < int_cnt * 3 {
             int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
             let target_fix = (int_cnt / 2).min(int_cnt.saturating_sub(2));
             for &(j, inc_val, diff) in int_vars.iter() {
@@ -525,7 +534,7 @@ fn apply_rins_fixing(
                 }
             }
         }
-        if !large_parent {
+        if !policy.large_parent {
             rins_relax::relax_rins_binaries_to_free_pct(
                 req,
                 inc_orig_sol,
@@ -533,6 +542,7 @@ fn apply_rins_fixing(
                 (sub_lb, sub_ub),
                 &mut fixed_cnt,
                 None,
+                policy.diversify_streak,
             );
         }
     }
@@ -544,6 +554,7 @@ pub(super) fn try_rins_submip_with_target(
     inc_orig_sol: &[f64],
     target_fix_pct: Option<f64>,
     allow_unfix_wider: bool,
+    diversify_streak: u8,
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
@@ -562,9 +573,12 @@ pub(super) fn try_rins_submip_with_target(
         inc_orig_sol,
         &mut int_vars,
         (&mut sub_lb, &mut sub_ub),
-        large_parent,
-        target_fix_pct,
-        allow_unfix_wider,
+        RinsFixPolicy {
+            large_parent,
+            target_fix_pct,
+            allow_unfix_wider,
+            diversify_streak,
+        },
     );
     let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     if large_parent
@@ -588,6 +602,7 @@ pub(super) fn try_rins_submip_with_target(
         Err(outcome) => return SubMipOutcome::skipped(outcome, fix_pct),
     };
     let mut sub_req = *req;
+    sub_req.primal_cutoff = None;
     let (eff_nodes, local_lp_cap) = lns::effective_submip_limits(
         req,
         compact.mip.num_vars(),
@@ -611,7 +626,7 @@ pub(super) fn try_rins_submip(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    try_rins_submip_with_target(req, inc_orig_sol, None, false, lp_iters, lp_tel)
+    try_rins_submip_with_target(req, inc_orig_sol, None, false, 0, lp_iters, lp_tel)
 }
 
 #[cfg(test)]
@@ -708,6 +723,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 0,
+            primal_cutoff: None,
         };
         let mut iters_a = 0u64;
         let mut tel_a = LpTelemetry::default();
@@ -850,6 +866,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 0,
+            primal_cutoff: None,
         };
         let mut iters = 0u64;
         let mut tel = LpTelemetry::default();
@@ -947,6 +964,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 0,
+            primal_cutoff: None,
         };
 
         let mut rens_iters = 0u64;
@@ -1057,16 +1075,31 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 0,
+            primal_cutoff: None,
         };
         let (mut it0, mut tel0) = (0u64, LpTelemetry::default());
         let base_loose =
-            try_rins_submip_with_target(&req_loose, &inc, None, false, &mut it0, &mut tel0);
+            try_rins_submip_with_target(&req_loose, &inc, None, false, 0, &mut it0, &mut tel0);
         let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
-        let tight_a =
-            try_rins_submip_with_target(&req_loose, &inc, Some(75.0), false, &mut it1, &mut tel1);
+        let tight_a = try_rins_submip_with_target(
+            &req_loose,
+            &inc,
+            Some(75.0),
+            false,
+            0,
+            &mut it1,
+            &mut tel1,
+        );
         let (mut it2, mut tel2) = (0u64, LpTelemetry::default());
-        let tight_b =
-            try_rins_submip_with_target(&req_loose, &inc, Some(75.0), false, &mut it2, &mut tel2);
+        let tight_b = try_rins_submip_with_target(
+            &req_loose,
+            &inc,
+            Some(75.0),
+            false,
+            0,
+            &mut it2,
+            &mut tel2,
+        );
 
         assert_eq!(tight_a, tight_b, "tight target RINS must be deterministic");
         assert_eq!(it1, it2);
@@ -1087,13 +1120,13 @@ mod tests {
         };
         let (mut it3, mut tel3) = (0u64, LpTelemetry::default());
         let base_tight =
-            try_rins_submip_with_target(&req_tight, &inc, None, false, &mut it3, &mut tel3);
+            try_rins_submip_with_target(&req_tight, &inc, None, false, 0, &mut it3, &mut tel3);
         let (mut it4, mut tel4) = (0u64, LpTelemetry::default());
         let relax_a =
-            try_rins_submip_with_target(&req_tight, &inc, Some(50.0), true, &mut it4, &mut tel4);
+            try_rins_submip_with_target(&req_tight, &inc, Some(50.0), true, 0, &mut it4, &mut tel4);
         let (mut it5, mut tel5) = (0u64, LpTelemetry::default());
         let relax_b =
-            try_rins_submip_with_target(&req_tight, &inc, Some(50.0), true, &mut it5, &mut tel5);
+            try_rins_submip_with_target(&req_tight, &inc, Some(50.0), true, 0, &mut it5, &mut tel5);
 
         assert_eq!(relax_a, relax_b, "looser target RINS must be deterministic");
         assert_eq!(it4, it5);
@@ -1192,6 +1225,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 100,
+            primal_cutoff: None,
         };
         let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
         let res1 = try_rens_submip(&req, &mut it1, &mut tel1);
@@ -1207,5 +1241,28 @@ mod tests {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!((obj - 1.0).abs() <= 1e-6);
         }
+    }
+
+    #[test]
+    fn rins_caps_is_monotone_in_fixed_count_and_smooth_across_medium_free_ints() {
+        for int_cnt in [100usize, 500, 1_000, 2_000, 5_000] {
+            let mut prev = rins_caps(int_cnt, 0);
+            for fixed_cnt in 1..=int_cnt {
+                let cur = rins_caps(int_cnt, fixed_cnt);
+                assert!(
+                    cur.0 >= prev.0 && cur.1 >= prev.1,
+                    "rins_caps must be monotonically non-decreasing in fixed_cnt: int_cnt={int_cnt}, fixed={fixed_cnt}, prev={prev:?}, cur={cur:?}"
+                );
+                prev = cur;
+            }
+        }
+        let at_250 = rins_caps(1_000, 750);
+        let at_251 = rins_caps(1_000, 749);
+        assert_eq!(at_250, (60_000, 90_000));
+        assert_eq!(at_251, (35_000, 50_000));
+        assert!(at_250.0 / at_251.0 <= 2);
+        assert_eq!(rins_caps(2_000, 1_200), (35_000, 50_000));
+        assert_eq!(rins_caps(2_000, 1_199), (4_000, 6_000));
+        assert_eq!(rins_caps(3_000, 1_800), (20_000, 30_000));
     }
 }

@@ -6,12 +6,12 @@ const RELAX_STEP_PCT: f64 = 12.0;
 const TIGHTEN_STEP_PCT: f64 = 12.0;
 const BRACKET_MIN_SPAN_PCT: f64 = 3.0;
 
-#[allow(clippy::struct_field_names)]
 #[derive(Debug, Clone, Copy, Default)]
 pub(in crate::search) struct FixRateAdapter {
     target_fix_pct: Option<f64>,
     min_tight_pct: Option<f64>,
     max_loose_pct: Option<f64>,
+    tight_stall_streak: u8,
 }
 
 impl FixRateAdapter {
@@ -26,9 +26,15 @@ impl FixRateAdapter {
     }
 
     #[inline]
+    pub(in crate::search) const fn tight_stall_streak(&self) -> u8 {
+        self.tight_stall_streak
+    }
+
+    #[inline]
     pub(in crate::search) fn on_new_incumbent(&mut self) {
         self.min_tight_pct = None;
         self.max_loose_pct = None;
+        self.tight_stall_streak = 0;
     }
 
     pub(in crate::search) fn record_outcome(
@@ -44,8 +50,10 @@ impl FixRateAdapter {
                 }
                 self.min_tight_pct = None;
                 self.max_loose_pct = None;
+                self.tight_stall_streak = 0;
             }
             HeurOutcome::Infeasible | HeurOutcome::SubMipOptimalNoImprove => {
+                self.tight_stall_streak = self.tight_stall_streak.saturating_add(1).min(8);
                 let base = actual.or(self.target_fix_pct).unwrap_or(85.0);
                 let min_tight = self.min_tight_pct.map_or(base, |prev| prev.min(base));
                 self.min_tight_pct = Some(min_tight);
@@ -61,6 +69,7 @@ impl FixRateAdapter {
             | HeurOutcome::LpIterLimit
             | HeurOutcome::WorkLimit
             | HeurOutcome::CompactCapExceeded => {
+                self.tight_stall_streak = 0;
                 let base = actual.or(self.target_fix_pct).unwrap_or(65.0);
                 let max_loose = self.max_loose_pct.map_or(base, |prev| prev.max(base));
                 self.max_loose_pct = Some(max_loose);
@@ -73,6 +82,7 @@ impl FixRateAdapter {
                 self.target_fix_pct = Some(next.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
             }
             HeurOutcome::SkippedNoDisagreement => {
+                self.tight_stall_streak = self.tight_stall_streak.saturating_add(1).min(8);
                 let base = actual.or(self.target_fix_pct).unwrap_or(95.0);
                 self.target_fix_pct = Some((base - 15.0).clamp(MIN_FIX_PCT, 80.0));
             }

@@ -439,6 +439,7 @@ pub(in crate::search) fn try_crossover_submip(
             (&mut sub_lb, &mut sub_ub),
             &mut fixed_cnt,
             None,
+            0,
         );
     }
     let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
@@ -587,6 +588,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 0,
+            primal_cutoff: None,
         };
         let (mut iters1, mut tel1) = (0u64, LpTelemetry::default());
         let res1 = try_rens_submip(&req, &mut iters1, &mut tel1);
@@ -677,6 +679,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 16_000,
+            primal_cutoff: None,
         };
         let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
         let res1 = try_crossover_submip(&req, &inc_a, &inc_b, &mut it1, &mut tel1);
@@ -726,6 +729,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 16_000,
+            primal_cutoff: None,
         };
         assert_eq!(
             effective_submip_limits(&req, 500, 1_000, None, false).1,
@@ -838,6 +842,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 100,
+            primal_cutoff: None,
         };
         let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
         let res1 = try_rens_submip(&req, &mut it1, &mut tel1);
@@ -1012,6 +1017,7 @@ mod tests {
             seed: 42,
             toggles: &toggles,
             root_lp_iters: 100,
+            primal_cutoff: None,
         };
         let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
         let res_s1 = try_rens_submip(&req_s1, &mut it1, &mut tel1);

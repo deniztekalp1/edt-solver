@@ -246,10 +246,10 @@ impl InTreeHeurState {
             slot.zero_yield = 0;
             slot.next_lp_iters = total_lp_iters;
         } else {
-            slot.zero_yield = slot.zero_yield.saturating_add(1).min(5);
+            slot.zero_yield = slot.zero_yield.saturating_add(1).min(7);
             let backoff = MISSING_FEAS_BASE_LP_DELTA
-                .saturating_mul(1u64 << u32::from(slot.zero_yield.saturating_sub(1).min(4)))
-                .min(64_000);
+                .saturating_mul(1u64 << u32::from(slot.zero_yield.saturating_sub(1).min(6)))
+                .min(256_000);
             slot.next_lp_iters = total_lp_iters.saturating_add(backoff);
         }
     }
@@ -560,5 +560,35 @@ mod tests {
         }
         assert_eq!(moving.next_lp_iters - 500_000, LNS_MAX_BACKOFF_DELTA);
         assert_eq!(stag.next_lp_iters - 500_000, 20_000);
+    }
+
+    #[test]
+    fn missing_feas_slot_backoff_scales_to_256k_and_resets_on_improvement() {
+        let mut slot = HeurSlot::default();
+        let expected_deltas = [
+            4_000u64, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 256_000,
+        ];
+        let mut cur_lp = 10_000u64;
+        for (i, &exp) in expected_deltas.iter().enumerate() {
+            InTreeHeurState::record_missing_feas_slot_outcome(&mut slot, cur_lp, false);
+            assert_eq!(slot.zero_yield, ((i + 1).min(7)) as u8);
+            assert_eq!(slot.next_lp_iters - cur_lp, exp);
+            if slot.zero_yield >= 2 {
+                assert!(!InTreeHeurState::missing_feas_slot_ready(
+                    &slot,
+                    slot.next_lp_iters - 1
+                ));
+                assert!(InTreeHeurState::missing_feas_slot_ready(
+                    &slot,
+                    slot.next_lp_iters
+                ));
+            }
+            cur_lp = slot.next_lp_iters;
+        }
+        InTreeHeurState::record_missing_feas_slot_outcome(&mut slot, cur_lp, true);
+        assert_eq!(slot.zero_yield, 0);
+        assert_eq!(slot.improved_calls, 1);
+        assert_eq!(slot.next_lp_iters, cur_lp);
+        assert!(InTreeHeurState::missing_feas_slot_ready(&slot, cur_lp));
     }
 }
