@@ -1,6 +1,3 @@
-//! Integration and live `--features paranoia` tests for Pass A (`disj_simplify`):
-//! dependency-ordered disjunction simplification and exact capacity-cover contradiction checks.
-
 use edt_solver_core::budget::Budget;
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::paranoia::DebugSolution;

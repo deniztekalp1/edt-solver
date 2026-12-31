@@ -1,14 +1,3 @@
-//! Capacity-deficit ordered paired binary probing and exact conflict-sum certification.
-//!
-//! Screens for pairs of binary demand rows `sum_{a in A} x_a >= d_A` and `sum_{b in B} x_b >= d_B`
-//! with positive capacity deficit `d_A + d_B + |M| - |A| - |B| >= 1` over a disjoint coupled
-//! matching `M = {(a_k, b_k)}` (`a_k != b_k`). Prioritizes smallest positive deficit first so
-//! hopeless high-deficit pairs do not starve tight contradictions and ordering is permutation-invariant.
-//!
-//! Verified conflicts `x_a + x_b <= 1` are exported to `PresolveState::orig_conflicts` even on
-//! feasible models; when verified disjoint conflicts prove `d_A + d_B > |A| + |B| - |C|`,
-//! certifies `PresolveStatus::Infeasible` using exact integer arithmetic.
-
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::lp::safe_dual::{add_directed, term_bound_down};
@@ -39,7 +28,9 @@ struct DemandRow {
 struct CandRowPair {
     r1: usize,
     r2: usize,
-    pot_deficit: u64,
+    non_conflict_budget: u64,
+    demand_sum: u64,
+    len_sum: usize,
     min_shared_len: usize,
     shared_hits: usize,
 }
@@ -49,7 +40,6 @@ struct ConflictExport<'a> {
     newly_found: &'a mut Vec<(usize, usize)>,
 }
 
-/// Runs capacity-deficit ordered paired binary probing and exact conflict-sum certification.
 pub(super) fn run_paired_binary_probing(st: &mut PresolveState<'_>, budget: Budget) -> PassResult {
     let n = st.num_vars();
     let m = st.active_rows.len();
@@ -282,7 +272,6 @@ fn extract_demand_rows(st: &PresolveState<'_>, budget: Budget) -> Option<Vec<Dem
     Some(out)
 }
 
-/// Extracts `sum_{j in A} x_j >= d` (`2 <= d < |A|`) from row `i` using exact/conservative bounds.
 fn extract_demand_side(
     st: &PresolveState<'_>,
     row: usize,
@@ -458,17 +447,21 @@ fn build_coupled_demand_pairs(
             CandRowPair {
                 r1: r1 as usize,
                 r2: r2 as usize,
-                pot_deficit: d1.demand + d2.demand - max_len,
+                non_conflict_budget: d1.demand + d2.demand - max_len,
+                demand_sum: d1.demand + d2.demand,
+                len_sum: d1.cols.len() + d2.cols.len(),
                 min_shared_len,
                 shared_hits,
             }
         })
         .collect();
     cands.sort_unstable_by(|a, b| {
-        a.pot_deficit
-            .cmp(&b.pot_deficit)
+        a.non_conflict_budget
+            .cmp(&b.non_conflict_budget)
             .then_with(|| a.min_shared_len.cmp(&b.min_shared_len))
             .then_with(|| b.shared_hits.cmp(&a.shared_hits))
+            .then_with(|| b.demand_sum.cmp(&a.demand_sum))
+            .then_with(|| a.len_sum.cmp(&b.len_sum))
             .then_with(|| a.r1.cmp(&b.r1))
             .then_with(|| a.r2.cmp(&b.r2))
     });
@@ -543,7 +536,6 @@ fn build_pair_matching(
     matching
 }
 
-/// Independent exact integer verifier for `d_A + d_B > |A| + |B| - |C|`.
 fn verify_conflict_sum_certificate(
     st: &PresolveState<'_>,
     da: &DemandRow,

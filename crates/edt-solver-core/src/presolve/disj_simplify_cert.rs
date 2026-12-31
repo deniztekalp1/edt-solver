@@ -1,6 +1,3 @@
-//! Capacity-density disjoint-cover packing and independent exact integer certificate verification
-//! for `disj_simplify`.
-
 use crate::budget::Budget;
 use crate::presolve::disj_simplify::{
     CapRow, DisjRow, EXACT_TOL, ExtractedDisjData, exact_fixed_int, exact_int_i64, is_exact_bin01,
@@ -57,8 +54,6 @@ fn is_sorted_subset(sub: &[usize], sup: &[usize]) -> bool {
     true
 }
 
-/// Searches for a pairwise-disjoint subset of simplified binary covers whose count exceeds the
-/// exact integer sum of capacities covering all their variables.
 pub(super) fn check_capacity_contradiction(
     st: &PresolveState<'_>,
     data: &ExtractedDisjData,
@@ -235,7 +230,6 @@ fn try_certify_group(
     verify_disj_cap_certificate(st, &chosen, &active_sig, data)
 }
 
-/// Independent exact integer verifier of the infeasibility certificate directly against `st`.
 fn verify_disj_cap_certificate(
     st: &PresolveState<'_>,
     chosen_disj: &[usize],

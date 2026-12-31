@@ -1,6 +1,3 @@
-//! Integration and live `--features paranoia` tests for Pass B (`paired_probe`):
-//! capacity-deficit ordered paired binary probing, conflict export, and exact sum certification.
-
 use edt_solver_core::budget::Budget;
 use edt_solver_core::index::ColIdx;
 use edt_solver_core::paranoia::DebugSolution;

@@ -1,15 +1,3 @@
-//! Dependency-ordered binary disjunction simplification and exact capacity-cover contradiction check.
-//!
-//! Two primal-exact reductions:
-//! 1. **Disjunction simplification**: Given binary implication-cover rules `x_u <= sum_{v in S} x_v`
-//!    and binary covering rows `sum_{j in D} x_j >= 1`, whenever `u in D` and `S subseteq D \ {u}`,
-//!    `x_u` is redundant in the cover and the row safely tightens to `sum_{j in D \ {u}} x_j >= 1`.
-//!    Variables are processed in Kahn topological level order of the dependency DAG (`u -> v` for
-//!    `v in S`) so the simplification is strictly permutation-invariant.
-//! 2. **Exact cardinality contradiction** (delegated to `disj_simplify_cert`): Groups simplified
-//!    binary covers by their tightest capacity-density covering rows and certifies exact integer
-//!    contradictions directly against `PresolveState`.
-
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::BOUND_TOL;
@@ -130,8 +118,6 @@ impl ExtractedDisjData {
     }
 }
 
-/// Runs dependency-ordered binary disjunction simplification and exact capacity-cover
-/// contradiction certification.
 pub(super) fn run_disj_simplify_presolve(st: &mut PresolveState<'_>, budget: Budget) -> PassResult {
     let n = st.num_vars();
     let m = st.active_rows.len();
@@ -253,8 +239,6 @@ fn first_nz_unit_bin_compatible(st: &PresolveState<'_>, row: usize) -> bool {
     true
 }
 
-/// Phase 1 fast screen: extracts binary covering rows `sum x_j >= 1` (or `-sum x_j <= -1`).
-/// On models with no covering rows, exits in O(m) bound checks without touching rule or capacity rows.
 fn extract_disj_rows_only(
     st: &PresolveState<'_>,
     col_mark: &mut Vec<u32>,
@@ -349,8 +333,6 @@ fn row_can_be_rule_or_cap_no_fixed(lhs: f64, rhs: f64, len: usize) -> bool {
     le_cap || ge_cap || le_rule || ge_rule
 }
 
-/// Zero-allocation O(m) bound-only screen: when no variable is fixed to a nonzero value,
-/// both a candidate disjunction row and a candidate rule/capacity row must exist.
 fn has_candidate_disj_and_aux(st: &PresolveState<'_>) -> bool {
     let mut saw_disj = false;
     let mut saw_aux = false;
@@ -464,9 +446,7 @@ fn extract_disj_data(st: &PresolveState<'_>, budget: Budget) -> Option<Extracted
     Some(data)
 }
 
-/// Computes permutation-invariant Kahn topological levels on the dependency graph
-/// `u -> v` (for every rule `u <= S` and `v in S`). Nodes in cycles keep `u32::MAX`.
-fn compute_rule_topo_levels(n: usize, rules: &[Vec<Vec<usize>>]) -> Vec<u32> {
+fn compute_rule_topo_levels(n: usize, rules: &[Vec<Vec<usize>>]) -> Vec<Option<u32>> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut indeg = vec![0u32; n];
     for (u, u_rules) in rules.iter().enumerate() {
@@ -477,21 +457,21 @@ fn compute_rule_topo_levels(n: usize, rules: &[Vec<Vec<usize>>]) -> Vec<u32> {
             }
         }
     }
-    let mut level = vec![u32::MAX; n];
+    let mut level: Vec<Option<u32>> = vec![None; n];
     let mut q = VecDeque::new();
     for u in 0..n {
         if indeg[u] == 0 && !rules[u].is_empty() {
-            level[u] = 0;
+            level[u] = Some(0);
             q.push_back(u);
         }
     }
     while let Some(u) = q.pop_front() {
-        let next_lvl = level[u].saturating_add(1);
+        let next_lvl = level[u].map_or(0, |l| l.saturating_add(1));
         for &v in &adj[u] {
             if indeg[v] > 0 {
                 indeg[v] -= 1;
                 if indeg[v] == 0 {
-                    level[v] = next_lvl;
+                    level[v] = Some(next_lvl);
                     q.push_back(v);
                 }
             }
@@ -504,7 +484,7 @@ fn simplify_disjunctions(
     st: &mut PresolveState<'_>,
     disj_rows: &mut [DisjRow],
     rules: &[Vec<Vec<usize>>],
-    topo_level: &[u32],
+    topo_level: &[Option<u32>],
     budget: Budget,
 ) -> PassResult {
     let n = st.num_vars();
@@ -527,8 +507,10 @@ fn simplify_disjunctions(
         cands.clear();
         for &u in &drow.cols {
             in_row[u] = stamp;
-            if topo_level[u] < u32::MAX && !rules[u].is_empty() {
-                cands.push((topo_level[u], u));
+            if let Some(lvl) = topo_level[u]
+                && !rules[u].is_empty()
+            {
+                cands.push((lvl, u));
             }
         }
         if cands.is_empty() {

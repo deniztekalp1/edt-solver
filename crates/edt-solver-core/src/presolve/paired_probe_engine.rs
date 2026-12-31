@@ -1,5 +1,3 @@
-//! Bounded conservative FBBT and binary-implication propagation engine for `paired_probe`.
-
 use crate::budget::Budget;
 use crate::presolve::BOUND_TOL;
 use crate::presolve::state::{PresolveState, compute_row_activity, implied_var_bounds};
@@ -227,8 +225,6 @@ fn drain_pair_impls(
     true
 }
 
-/// Temporarily assumes `x_a = 1 && x_b = 1`, runs conservative FBBT + implications, restores
-/// bounds unconditionally, and returns `true` iff a verified contradiction was found.
 pub(super) fn probe_pair_both_one(
     st: &mut PresolveState<'_>,
     work: &mut PairedProbeWork,
