@@ -1,17 +1,3 @@
-//! Sparse-column-first triangular crash basis with active-degree pivot selection
-//! for cold-start Dual Simplex.
-//!
-//! Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
-//! by replacing fixed equality-row logicals with sparse structural columns.
-//!
-//! Candidate columns are ordered by `(priority_class, col_len, |cost|, col_idx)` so sparse,
-//! low-cost columns enter the basis first instead of letting dense columns jump ahead on
-//! low-degree rows. At each step, the candidate column must have zero nonzeros in all
-//! previously pivoted rows (`row_marked`), preserving strict lower-triangularity under
-//! row/column permutation. Among eligible unmarked pivot rows satisfying the stability
-//! threshold `|a_rj| >= 0.1 * max_i |a_ij|`, we choose the row with minimum active column
-//! degree (`row_deg[r]`), breaking ties by largest `|a_rj|` and then smallest row index.
-
 use std::cmp::Ordering;
 
 use crate::lp::dual_simplex::DualSimplexSolver;
@@ -24,8 +10,20 @@ const ZERO_TOL: f64 = 1e-12;
 const MIN_PIVOT_COL_MAX: f64 = 1e-9;
 const PIVOT_REL_TOL: f64 = 0.1;
 
-/// Eligible crash candidate: `(priority_class, col_len, |cost|, col_idx)`.
-type CrashCandidate = (u8, usize, f64, usize);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CrashPriority {
+    Free,
+    ZeroCost,
+    BoundedCost,
+}
+
+#[derive(Clone, Copy)]
+struct CrashCandidate {
+    priority: CrashPriority,
+    col_len: usize,
+    abs_cost: f64,
+    col: usize,
+}
 
 /// Selects the unmarked eligible pivot row in column `j` with minimum `row_deg[r]`,
 /// breaking ties by largest `|a_rj|`, then smallest row index `r`.
@@ -34,12 +32,12 @@ fn select_ltssf_pivot_row(
     col_vals: &[f64],
     is_eq_row: &[bool],
     row_deg: &[usize],
-    class: u8,
+    priority: CrashPriority,
     piv_thresh: f64,
 ) -> Option<usize> {
     let mut best: Option<(usize, usize, f64)> = None;
     for (&r, &v) in col_rows.iter().zip(col_vals.iter()) {
-        if !is_eq_row[r] && class != 0 {
+        if !is_eq_row[r] && priority != CrashPriority::Free {
             continue;
         }
         let a = v.abs();
@@ -99,12 +97,6 @@ fn is_fixed_bounds(l: f64, u: f64) -> bool {
 }
 
 impl DualSimplexSolver {
-    /// Collects eligible sparse structural columns, marks `col_active`, and initializes `row_deg`.
-    ///
-    /// Only columns with at least one numerically strong eligible pivot row are included, and
-    /// candidates are ordered by `(class, col_len, |cost|, col_idx)` so sparser, lower-cost
-    /// structural columns are considered first while live `row_deg` steers pivot row choice away
-    /// from dense linking rows.
     fn collect_crash_candidates(
         &self,
         is_eq_row: &[bool],
@@ -132,16 +124,16 @@ impl DualSimplexSolver {
                 continue;
             }
             let is_free = !self.lb[j].is_finite() && !self.ub[j].is_finite();
-            let abs_c = self.cost[j].abs();
-            if has_unbounded_struct && !is_free && abs_c > ZERO_TOL {
+            let abs_cost = self.cost[j].abs();
+            if has_unbounded_struct && !is_free && abs_cost > ZERO_TOL {
                 continue;
             }
-            let class = if is_free {
-                0
-            } else if abs_c <= ZERO_TOL {
-                1
+            let priority = if is_free {
+                CrashPriority::Free
+            } else if abs_cost <= ZERO_TOL {
+                CrashPriority::ZeroCost
             } else {
-                2
+                CrashPriority::BoundedCost
             };
 
             let mut max_abs = 0.0_f64;
@@ -158,7 +150,9 @@ impl DualSimplexSolver {
             let has_eligible_pivot = col_rows[start..end]
                 .iter()
                 .zip(col_vals[start..end].iter())
-                .any(|(&r, &v)| (is_eq_row[r] || class == 0) && v.abs() >= piv_thresh);
+                .any(|(&r, &v)| {
+                    (is_eq_row[r] || priority == CrashPriority::Free) && v.abs() >= piv_thresh
+                });
             if !has_eligible_pivot {
                 continue;
             }
@@ -169,26 +163,24 @@ impl DualSimplexSolver {
                     row_deg[col_rows[pos]] += 1;
                 }
             }
-            cands.push((class, col_len, abs_c, j));
+            cands.push(CrashCandidate {
+                priority,
+                col_len,
+                abs_cost,
+                col: j,
+            });
         }
 
         cands.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.col_len.cmp(&b.col_len))
+                .then_with(|| a.abs_cost.total_cmp(&b.abs_cost))
+                .then_with(|| a.col.cmp(&b.col))
         });
         cands
     }
 
-    /// Builds an exact block lower-triangular (guaranteed nonsingular, zero-fill) crash basis
-    /// on cold starts by replacing fixed equality-row logicals with sparse structural columns,
-    /// ordering candidates by column sparsity and selecting pivot rows by minimum active degree.
-    ///
-    /// Preserves dual feasibility on models with one-sided variables by restricting crash pivots
-    /// to zero-cost or free structural columns whenever unbounded structural bounds exist.
-    ///
-    /// Returns the number of structural columns placed into the crash basis.
     pub(super) fn apply_triangular_crash_basis(&mut self) -> usize {
         let (n, m) = (self.model.num_cols(), self.model.num_rows());
 
@@ -218,7 +210,10 @@ impl DualSimplexSolver {
         );
         let mut row_marked = vec![false; m];
         let mut placed = 0usize;
-        for (class, _, _, j) in cands {
+        for CrashCandidate {
+            priority, col: j, ..
+        } in cands
+        {
             if !col_active[j] {
                 continue;
             }
@@ -251,7 +246,7 @@ impl DualSimplexSolver {
                 &col_vals[start..end],
                 &is_eq_row,
                 &row_deg,
-                class,
+                priority,
                 PIVOT_REL_TOL * max_abs,
             ) else {
                 continue;
@@ -280,13 +275,6 @@ mod tests {
     use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus, VarStatus};
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 
-    /// Builds a coupled equality matrix with 1 dense linking equality row (coeff 2.0 on every
-    /// column) and `k` sparse equality rows (coeff 1.0 on one column each), plus 1 extra column
-    /// touching the dense row and an inequality row (so it has `col_len = 2`, same as cols 0..k).
-    ///
-    /// A naive largest-|a_rj| crash pivots column 0 on the dense linking row (2.0 > 1.0),
-    /// blocking all remaining columns (1 pivot total). Active-degree row selection avoids the
-    /// dense row and places all `k + 1` triangular pivots with zero fill.
     fn build_coupled_dense_plus_sparse_eq_lp(k: usize, unbounded: bool) -> LpProblem {
         let num_cols = k + 1;
         let mut vars = Vec::with_capacity(num_cols);
@@ -320,7 +308,7 @@ mod tests {
             });
         }
         rows.push(ConstraintRow {
-            name: "tail_ineq".to_string(),
+            name: "equal_col_len_ineq".to_string(),
             sense: RowSense::Le,
             lhs: f64::NEG_INFINITY,
             rhs: 10.0,
@@ -336,7 +324,11 @@ mod tests {
             vars,
             rows,
         );
-        LpProblem::from_mip(&prob, None, None)
+        let lp = LpProblem::from_mip(&prob, None, None);
+        for j in 0..num_cols {
+            assert_eq!(lp.col_starts[j + 1] - lp.col_starts[j], 2);
+        }
+        lp
     }
 
     #[test]
@@ -388,10 +380,6 @@ mod tests {
 
     #[test]
     fn sparse_col_ordering_places_sparse_column_before_denser_low_deg_column() {
-        // Col 0 is dense (len 6) and touches a degree-1 equality row (row 0) plus shared
-        // equality row 1. Col 1 is sparse (len 1) and touches only row 1 (degree 2).
-        // Under col_len-first ordering, col 1 enters row 1 first (blocking col 0), keeping
-        // the crash basis sparse rather than letting the dense col 0 jump ahead on row 0.
         let vars = vec![
             Variable {
                 name: "x_dense".to_string(),
