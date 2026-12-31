@@ -5,6 +5,9 @@ use edt_solver_core::search::assign_pricing_detect::{
 use edt_solver_core::search::assign_pricing_dp::{
     PricingLimits, price_fast_path, price_general_capped_dp,
 };
+use edt_solver_core::search::heuristics::verify_original_solution;
+use edt_solver_core::solve::{SolveConfig, solve_mip};
+use edt_solver_core::stats::SolveStatus;
 use edt_solver_core::toggles::{Component, SolverToggles};
 use edt_solver_mps::read_mps_file;
 use std::path::PathBuf;
@@ -78,5 +81,42 @@ fn neos_911970_detection_and_fast_vs_general_pricing_parity() {
         assert!(f.used_fast_path);
         assert!(!g.used_fast_path);
         assert_eq!(f.best_reduced_cost, g.best_reduced_cost);
+    }
+}
+
+#[test]
+fn neos_911970_compressed_zero_loss_closes_deterministically_below_baseline() {
+    let Some(path) = find_neos_911970() else {
+        return;
+    };
+    let prob = read_mps_file(&path);
+    assert!(prob.is_ok(), "failed to read neos-911970: {prob:?}");
+    let Ok(prob) = prob else {
+        return;
+    };
+    let cfg = SolveConfig {
+        deterministic: true,
+        seed: 42,
+        work_limit: Some(10_000_000),
+        ..SolveConfig::default()
+    };
+    let run1 = solve_mip(&prob, &cfg);
+    let run2 = solve_mip(&prob, &cfg);
+
+    assert_eq!(run1.stats.status, SolveStatus::Optimal);
+    assert_eq!(run2.stats.status, SolveStatus::Optimal);
+    assert!((run1.stats.primal_bound.unwrap_or(0.0) - 54.76).abs() < 1e-6);
+    assert!((run1.stats.dual_bound.unwrap_or(0.0) - 54.76).abs() < 1e-6);
+    assert_eq!(run1.stats.work_units, run2.stats.work_units);
+    assert_eq!(run1.stats.lp_iters, run2.stats.lp_iters);
+    assert_eq!(run1.stats.nodes, run2.stats.nodes);
+    assert!(
+        run1.stats.work_units < 5_487_626,
+        "expected work_units < 5_487_626 baseline, got {}",
+        run1.stats.work_units
+    );
+    if let Some(sol) = &run1.solution {
+        let obj = verify_original_solution(&prob, &sol.values);
+        assert!(obj.is_some_and(|v| (v - 54.76).abs() < 1e-6));
     }
 }

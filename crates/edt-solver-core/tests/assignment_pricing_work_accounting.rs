@@ -10,11 +10,15 @@ use edt_solver_core::search::assign_pricing_detect::{
 };
 use edt_solver_core::search::assign_pricing_dp::enumerate_residual_patterns;
 use edt_solver_core::search::assign_pricing_master::{
-    CgConfig, CgResult, MasterSolveCfg, build_master_mip, build_master_mip_refs,
-    reconstruct_reduced_solution, run_column_generation, seed_initial_columns, solve_master_mip,
+    CgConfig, CgResult, MasterSolveCfg, build_master_mip, reconstruct_reduced_solution,
+    run_column_generation, seed_initial_columns, solve_master_mip,
 };
 use edt_solver_core::search::assign_pricing_zero_loss::{
     CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
+};
+use edt_solver_core::search::assign_pricing_zero_loss_search::{
+    DEFAULT_ZERO_LOSS_MAX_VISITS, ZeroLossSearchCfg, ZeroLossSearchResult,
+    search_zero_loss_compressed,
 };
 use edt_solver_core::search::heuristics::verify_original_solution;
 use edt_solver_core::solve::{SolveConfig, solve_mip};
@@ -310,14 +314,12 @@ fn measure_case_a_stage_work(
             CertifiedSnapshot { lb_q, pi, rc_stars },
         );
         if let ZeroLossSelection::Ready { pools, .. } = sel {
-            let zmip = build_master_mip_refs(&model, &pools, "standalone_zero_loss");
-            let zcfg = master_cfg(
-                Some(cfg.rmp_work_cap / 2),
-                Some(1_000),
-                42u64.wrapping_add(0xA553),
-                Some(subopt_obj),
-            );
-            let _ = solve_master_mip(&zmip, &zcfg);
+            let zcfg = ZeroLossSearchCfg {
+                work_cap: cfg.rmp_work_cap / 2,
+                max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
+            };
+            let zres = search_zero_loss_compressed(&model, &pools, pi, zcfg, Budget::unbounded());
+            assert_eq!(zres, ZeroLossSearchResult::ProvenInfeasible);
         }
         let rmp_mip = build_master_mip(&model, cg_res.pool.patterns_by_type(), "standalone_rmp");
         let out = solve_master_mip(
