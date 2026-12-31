@@ -15,6 +15,39 @@ use crate::stats::{HeurOutcome, LpTelemetry};
 const RENS_INFEAS_RETRY_UNFIX_PCT: usize = 30;
 const RENS_INFEAS_RETRY_MAX_UNFIX: usize = 320;
 
+pub(super) fn precheck_submip(
+    req: &SubMipReq<'_>,
+    lp_iters: u64,
+    min_secs: f64,
+) -> Result<(usize, bool, Option<u64>), SubMipOutcome> {
+    if req.max_lp_iters == Some(0) {
+        return Err(SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None));
+    }
+    if req.budget.remaining_secs() <= min_secs || req.budget.lp_iters_exceeded(lp_iters) {
+        return Err(SubMipOutcome::skipped(
+            budget_skip_outcome(req.budget, lp_iters),
+            None,
+        ));
+    }
+    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
+    if !can_scan_neighborhood(n, reduced_nnz) {
+        return Err(SubMipOutcome::skipped(
+            HeurOutcome::CompactCapExceeded,
+            None,
+        ));
+    }
+    let large_parent = is_large_parent(n, reduced_nnz);
+    let lp_cap_override = if large_parent {
+        let Some(cap) = large_parent_lp_cap(req.budget, lp_iters) else {
+            return Err(SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None));
+        };
+        Some(cap)
+    } else {
+        None
+    };
+    Ok((n, large_parent, lp_cap_override))
+}
+
 /// Scales RINS/Crossover local LP-iteration cap smoothly with observed root LP cost
 /// while strictly bounded inside `[5_000, 12_000]` (or `[3_500, 9_000]` for large sub-MIPs)
 /// so medium models never shrink below the 5,000-iter baseline cap.
@@ -167,21 +200,9 @@ pub(in crate::search) fn try_crossover_submip(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    if req.budget.remaining_secs() <= 0.02 || req.budget.lp_iters_exceeded(*lp_iters) {
-        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
-    }
-    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
-    if !can_scan_neighborhood(n, reduced_nnz) {
-        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
-    }
-    let large_parent = is_large_parent(n, reduced_nnz);
-    let lp_cap_override = if large_parent {
-        let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
-            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
-        };
-        Some(cap)
-    } else {
-        None
+    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters, 0.02) {
+        Ok(v) => v,
+        Err(skip) => return skip,
     };
 
     let (mut sub_lb, mut sub_ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
@@ -369,6 +390,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: None,
             max_nodes: 40,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -457,6 +479,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: None,
             max_nodes: 40,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,

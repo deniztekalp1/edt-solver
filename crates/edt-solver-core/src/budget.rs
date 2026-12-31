@@ -275,6 +275,24 @@ impl Budget {
         sub
     }
 
+    /// Returns a child budget bounded by `max_secs` and at most `max_extra_lp` additional LP
+    /// iterations beyond `cur_lp_iters`, never loosening an existing global LP-iteration limit.
+    #[must_use]
+    pub fn sub_budget_with_lp_limit(
+        &self,
+        max_secs: f64,
+        cur_lp_iters: u64,
+        max_extra_lp: u64,
+    ) -> Self {
+        let mut sub = self.sub_budget(max_secs);
+        let cap = cur_lp_iters.saturating_add(max_extra_lp);
+        sub.lp_iter_limit = Some(match sub.lp_iter_limit {
+            Some(existing) => existing.min(cap),
+            None => cap,
+        });
+        sub
+    }
+
     #[must_use]
     pub fn lp_time_limit_s(&self, cap_s: f64) -> f64 {
         if self.deterministic {
@@ -454,5 +472,18 @@ mod tests {
         crate::work::add(1);
         assert!(sub_tight.is_time_exceeded());
         assert!(!sub_loose.is_time_exceeded());
+    }
+
+    #[test]
+    fn sub_budget_with_lp_limit_enforces_tighter_of_parent_and_child_caps() {
+        let parent = Budget::deterministic(None, Some(1_000));
+        let tight = parent.sub_budget_with_lp_limit(1.0, 400, 200);
+        let loose = parent.sub_budget_with_lp_limit(1.0, 400, 2_000);
+        assert_eq!(tight.lp_iter_limit(), Some(600));
+        assert_eq!(loose.lp_iter_limit(), Some(1_000));
+
+        let unbounded = Budget::deterministic(None, None);
+        let capped = unbounded.sub_budget_with_lp_limit(1.0, 400, 250);
+        assert_eq!(capped.lp_iter_limit(), Some(650));
     }
 }

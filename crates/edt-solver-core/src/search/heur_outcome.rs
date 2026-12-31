@@ -167,7 +167,11 @@ pub(in crate::search) fn solve_submip_raw(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> RawSubMipResult {
-    let eff_lp_cap = match (req.budget.lp_iter_limit(), caps.local_lp_iter_cap) {
+    let local_cap = match (caps.local_lp_iter_cap, req.max_lp_iters) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let eff_lp_cap = match (req.budget.lp_iter_limit(), local_cap) {
         (Some(glob), Some(loc)) => Some(glob.saturating_sub(*lp_iters).min(loc)),
         (Some(glob), None) => Some(glob.saturating_sub(*lp_iters)),
         (None, Some(loc)) => Some(loc),
@@ -356,6 +360,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
                     lp_primal: &r_sol.primal,
                     lp_reduced_costs: Some(&r_sol.reduced_costs),
                     max_nodes: 60,
+                    max_lp_iters: None,
                     budget: rins_budget,
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
                     toggles: &env.config.toggles,
@@ -501,6 +506,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: None,
             max_nodes: 20,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(20), Some(1_000)),
             seed: 42,
             toggles: &toggles,

@@ -23,6 +23,7 @@ use crate::stats::{HeurOutcome, LpTelemetry};
 use crate::toggles::SolverToggles;
 use crate::types::ExactLpDual;
 
+use lns::precheck_submip;
 pub(super) use lns::{scaled_rins_lp_cap, try_crossover_submip};
 use rins_relax::CompactPropBudget;
 pub(super) use rins_relax::CompactSubMip;
@@ -256,6 +257,7 @@ pub(super) struct SubMipReq<'a> {
     pub(super) lp_primal: &'a [f64],
     pub(super) lp_reduced_costs: Option<&'a [f64]>,
     pub(super) max_nodes: u64,
+    pub(super) max_lp_iters: Option<u64>,
     pub(super) budget: Budget,
     pub(super) seed: u64,
     pub(super) toggles: &'a SolverToggles,
@@ -381,21 +383,9 @@ pub(super) fn try_rens_submip(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    if req.budget.remaining_secs() <= 0.03 || req.budget.lp_iters_exceeded(*lp_iters) {
-        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
-    }
-    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
-    if !can_scan_neighborhood(n, reduced_nnz) {
-        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
-    }
-    let large_parent = is_large_parent(n, reduced_nnz);
-    let lp_cap_override = if large_parent {
-        let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
-            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
-        };
-        Some(cap)
-    } else {
-        None
+    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters, 0.03) {
+        Ok(v) => v,
+        Err(skip) => return skip,
     };
     let (mut sub_lb, mut sub_ub, mut fixed_cnt, mut int_cnt) =
         (req.cur_lb.to_vec(), req.cur_ub.to_vec(), 0usize, 0usize);
@@ -456,7 +446,8 @@ pub(super) fn try_rens_submip(
             sub_req.max_nodes = sub_req.max_nodes.min(40);
         }
         if large_sub { 4_500 } else { 6_000 }
-    };
+    }
+    .min(req.max_lp_iters.unwrap_or(u64::MAX));
     let caps = SubMipCaps {
         max_vars,
         max_rows,
@@ -563,21 +554,9 @@ pub(super) fn try_rins_submip_with_target(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    if req.budget.remaining_secs() <= 0.02 || req.budget.lp_iters_exceeded(*lp_iters) {
-        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
-    }
-    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
-    if !can_scan_neighborhood(n, reduced_nnz) {
-        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
-    }
-    let large_parent = is_large_parent(n, reduced_nnz);
-    let lp_cap_override = if large_parent {
-        let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
-            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
-        };
-        Some(cap)
-    } else {
-        None
+    let (_n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters, 0.02) {
+        Ok(v) => v,
+        Err(skip) => return skip,
     };
     let (mut sub_lb, mut sub_ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
     let mut int_vars = collect_rins_int_vars(req, inc_orig_sol);
@@ -731,6 +710,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: None,
             max_nodes: 50,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -871,6 +851,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: None,
             max_nodes: 30,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(30), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -966,6 +947,7 @@ mod tests {
             lp_primal: &lp_primal,
             lp_reduced_costs: None,
             max_nodes: 50,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(50), Some(1_000)),
             seed: 42,
             toggles: &toggles,
@@ -1074,6 +1056,7 @@ mod tests {
             lp_primal: &lp_loose,
             lp_reduced_costs: None,
             max_nodes: 40,
+            max_lp_iters: None,
             budget: Budget::deterministic(Some(40), Some(1_000)),
             seed: 42,
             toggles: &toggles,

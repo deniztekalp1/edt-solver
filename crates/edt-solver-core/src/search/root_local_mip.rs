@@ -420,6 +420,7 @@ where
                 lp_primal: &iter.root_sol.primal,
                 lp_reduced_costs: Some(&iter.root_sol.reduced_costs),
                 max_nodes,
+                max_lp_iters: None,
                 budget,
                 seed,
                 toggles: &env.config.toggles,

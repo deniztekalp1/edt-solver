@@ -1,96 +1,16 @@
-//! Post-incumbent in-tree diving, small-gap/stagnant RINS, and Crossover LNS orchestration.
+//! Small-gap/stagnant RINS, Crossover LNS, and RINS-dive orchestration.
 
-use super::{NodeHeurInput, budget_allows, node_pruned, run_node_heur_with_ctx, run_node_submip};
-use crate::budget::Budget;
+use super::{
+    NodeHeurInput, NodeSubMipOpts, budget_allows, node_pruned, run_node_heur_with_ctx,
+    run_node_submip,
+};
 use crate::search::TreeEnv;
 use crate::search::TreeState;
-use crate::search::diving::{try_diving_heuristic_with_incumbent, try_rins_dive};
+use crate::search::diving::try_rins_dive;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::submip::{relative_gap, try_crossover_submip, try_rins_submip_with_target};
 use crate::stats::HeurOutcome;
 use crate::toggles::Component;
-
-const POST_INC_DIVE_LOCAL_LP_CAP: u64 = 600;
-
-fn post_inc_dive_budget(env: &TreeEnv<'_>, cur_lp_iters: u64, cap_s: f64) -> Option<Budget> {
-    let local_cap = match env.budget.lp_iter_limit() {
-        Some(glob) => {
-            let rem = glob.saturating_sub(cur_lp_iters);
-            if rem == 0 {
-                return None;
-            }
-            rem.min(POST_INC_DIVE_LOCAL_LP_CAP)
-        }
-        None => POST_INC_DIVE_LOCAL_LP_CAP,
-    };
-    let eff_cap = cur_lp_iters.saturating_add(local_cap);
-    let sub = env.budget.sub_budget(cap_s);
-    Some(
-        Budget::from_config(
-            sub.is_deterministic(),
-            sub.remaining_secs(),
-            sub.node_limit(),
-            Some(eff_cap),
-        )
-        .with_work_limit(sub.work_limit())
-        .with_clock_scale(sub.clock_scale()),
-    )
-}
-
-/// Periodic budgeted post-incumbent in-tree diving (rotating Guided + Vectorlength + Obj-direction)
-/// gated by open gap > 5%, stalled RINS, strict 2% per-slot LP cap, and aggressive miss backoff.
-pub(super) fn run_post_incumbent_diving(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    n: &NodeHeurInput<'_>,
-    open_gap: f64,
-) -> bool {
-    if !budget_allows(env, st, 0.12)
-        || !st
-            .heur
-            .post_inc_dive_ready(st.metrics.lp_iters, st.nodes_processed, open_gap)
-    {
-        return false;
-    }
-    let Some(inc_sol) = st.inc.clone_orig_sol() else {
-        return false;
-    };
-    let rem = env.budget.remaining_secs();
-    let cap_s = (rem * 0.04).min(0.12);
-    let Some(dive_budget) = post_inc_dive_budget(env, st.metrics.lp_iters, cap_s) else {
-        return false;
-    };
-    let idx = st.heur.post_inc_dive.calls;
-    let mode = InTreeHeurState::post_inc_dive_mode(idx);
-    let seed = InTreeHeurState::mix_seed(env.config.seed, 271, st.nodes_processed, idx, (23, 83));
-    let before = st.metrics.lp_iters;
-    let opts = (cap_s, seed, st.inc.min_obj(), 400);
-    let imp = run_node_heur_with_ctx(
-        env,
-        st,
-        (Component::Diving, "tree:post_inc_diving"),
-        n,
-        opts,
-        |ctx, s, iters| {
-            let mut capped = *ctx;
-            capped.budget = dive_budget;
-            try_diving_heuristic_with_incumbent(&capped, s, mode, 120, Some(&inc_sol), iters)
-        },
-    );
-    let delta_lp = st.metrics.lp_iters.saturating_sub(before);
-    InTreeHeurState::record_post_inc_dive_outcome(
-        &mut st.heur.post_inc_dive,
-        st.metrics.lp_iters,
-        delta_lp,
-        imp,
-    );
-    if imp {
-        st.heur
-            .sync_new_incumbent(st.inc.min_obj(), st.metrics.lp_iters);
-        return node_pruned(&st.inc, n.safe_min_dual);
-    }
-    false
-}
 
 /// Runs periodic RINS / Crossover sub-MIP LNS (unblocked on small-gap stagnant dual bounds)
 /// and RINS dive. Returns `true` if the current node is pruned by a new incumbent.
@@ -104,8 +24,13 @@ pub(super) fn run_periodic_lns_and_rins(
     if run_periodic_rins_or_crossover(env, st, n, global_dual, open_gap) {
         return true;
     }
+    if !env.config.toggles.is_enabled(Component::RinsDive) {
+        return false;
+    }
     let dive_ms = st.nodes_processed.is_multiple_of(256);
-    if st.heur.rins_dive.zero_yield < 2
+    let rem_global = st.heur.remaining_global_heur_lp_iters(st.metrics.lp_iters);
+    if rem_global > 0
+        && st.heur.rins_dive.zero_yield < 2
         && st.heur.work_ok(
             st.metrics.lp_iters,
             dive_ms,
@@ -122,6 +47,9 @@ pub(super) fn run_periodic_lns_and_rins(
             st.inc.min_obj(),
             250,
         );
+        let dive_budget =
+            env.budget
+                .sub_budget_with_lp_limit(0.12, st.metrics.lp_iters, rem_global);
         let before = st.metrics.lp_iters;
         let imp = run_node_heur_with_ctx(
             env,
@@ -129,7 +57,11 @@ pub(super) fn run_periodic_lns_and_rins(
             (Component::RinsDive, "tree:rins_dive"),
             n,
             opts,
-            |ctx, s, iters| try_rins_dive(ctx, s, &inc_sol2, iters),
+            |ctx, s, iters| {
+                let mut capped = *ctx;
+                capped.budget = dive_budget;
+                try_rins_dive(&capped, s, &inc_sol2, iters)
+            },
         );
         st.heur.rins_dive.lp_iters += st.metrics.lp_iters.saturating_sub(before);
         st.heur.rins_dive.next_lp_iters = st.metrics.lp_iters.saturating_add(5_000);
@@ -147,7 +79,7 @@ fn run_lns_candidate_submip(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
-    opts: (bool, u64, f64, u64),
+    opts: NodeSubMipOpts,
     inc_sol: &[f64],
     flags: (bool, bool),
 ) -> (crate::search::telemetry::RecordedHeurOutcome, bool) {
@@ -184,6 +116,37 @@ fn should_try_crossover(st: &TreeState<'_, '_>, pass: usize, compact_retries: u8
         && st.heur.rins_submip.calls % 4 == 3
 }
 
+fn build_lns_pass_opts(
+    env: &TreeEnv<'_>,
+    st: &TreeState<'_, '_>,
+    compact_retries: u8,
+    rem_lns_lp: u64,
+) -> NodeSubMipOpts {
+    let (max_nodes, cap_lim) = if st.heur.rins_submip.is_productive() {
+        (110, 0.28)
+    } else {
+        (80, 0.22)
+    };
+    let cap_s = (env.budget.remaining_secs() * 0.08).min(cap_lim);
+    let seed = InTreeHeurState::mix_seed(
+        env.config.seed,
+        0,
+        st.nodes_processed,
+        st.heur
+            .rins_submip
+            .calls
+            .wrapping_add(u32::from(compact_retries)),
+        (31, 101),
+    );
+    NodeSubMipOpts {
+        use_node_bounds: false,
+        max_nodes,
+        max_lp_iters: Some(rem_lns_lp),
+        cap_s,
+        seed,
+    }
+}
+
 fn run_periodic_rins_or_crossover(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -191,6 +154,9 @@ fn run_periodic_rins_or_crossover(
     global_dual: f64,
     open_gap: f64,
 ) -> bool {
+    if !env.config.toggles.is_enabled(Component::RinsSubmip) {
+        return false;
+    }
     let submip_ms = matches!(
         st.nodes_processed,
         256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
@@ -212,7 +178,6 @@ fn run_periodic_rins_or_crossover(
             .config
             .toggles
             .is_enabled(Component::HeurAdaptiveFixRate);
-    let rins_enabled = env.config.toggles.is_enabled(Component::RinsSubmip);
     let slow = st
         .heur
         .is_slow_node(st.metrics.lp_iters, st.nodes_processed);
@@ -222,41 +187,21 @@ fn run_periodic_rins_or_crossover(
         let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
             return false;
         };
+        let rem_lns_lp = st.heur.remaining_lns_lp_iters(st.metrics.lp_iters);
+        if rem_lns_lp == 0 {
+            break;
+        }
         if pass > 0
-            && (relative_gap(cur_best, global_dual) <= 0.02
-                || !budget_allows(env, st, 0.25)
-                || !st.heur.within_global_work_cap(st.metrics.lp_iters, true)
-                || !st.heur.within_lns_work_cap(st.metrics.lp_iters))
+            && (relative_gap(cur_best, global_dual) <= 0.02 || !budget_allows(env, st, 0.25))
         {
             break;
         }
-        let (max_nodes, cap_lim) = if st.heur.rins_submip.is_productive() {
-            (110, 0.28)
-        } else {
-            (80, 0.22)
-        };
-        let cap_s = (env.budget.remaining_secs() * 0.08).min(cap_lim);
-        let seed = InTreeHeurState::mix_seed(
-            env.config.seed,
-            0,
-            st.nodes_processed,
-            st.heur
-                .rins_submip
-                .calls
-                .wrapping_add(u32::from(compact_retries)),
-            (31, 101),
-        );
         let before = st.metrics.lp_iters;
         let try_crossover = should_try_crossover(st, pass, compact_retries);
-        let (res, ran_crossover) = run_lns_candidate_submip(
-            env,
-            st,
-            n,
-            (false, max_nodes, cap_s, seed),
-            &inc_sol,
-            (adaptive, try_crossover),
-        );
-        if !ran_crossover && adaptive && rins_enabled {
+        let opts = build_lns_pass_opts(env, st, compact_retries, rem_lns_lp);
+        let (res, ran_crossover) =
+            run_lns_candidate_submip(env, st, n, opts, &inc_sol, (adaptive, try_crossover));
+        if !ran_crossover && adaptive {
             st.heur
                 .rins_fix_adapter
                 .record_outcome(res.outcome, res.fixing_rate_pct);
