@@ -1,6 +1,9 @@
 use crate::budget::{Budget, is_interrupted};
 use crate::index::NodeId;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus};
+use crate::lp::{
+    Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, should_dualize,
+    solve_lp_dualized,
+};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::bound_chain::BoundChain;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
@@ -154,14 +157,19 @@ pub(super) fn solve_root_lp_with_recovery(
     metrics: &mut SearchMetrics,
 ) -> (DualSimplexSolver, LpSolution) {
     let mark = ProfileMark::start();
-    let mut solver = DualSimplexSolver::new(lp, true);
     let base_cfg = LpConfig {
         max_iters: budget.global_remaining_lp_iters(metrics.lp_iters),
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         ..LpConfig::default()
     };
-    let mut sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &base_cfg);
+    let (mut solver, mut sol) = if should_dualize(lp, &base_cfg) {
+        solve_lp_dualized(lp, &base_cfg)
+    } else {
+        let mut s = DualSimplexSolver::new(lp, true);
+        let s_sol = s.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &base_cfg);
+        (s, s_sol)
+    };
     metrics
         .profiler
         .record_lp_split(ProfileComponent::RootLpSimplex, mark, &sol.telemetry);
