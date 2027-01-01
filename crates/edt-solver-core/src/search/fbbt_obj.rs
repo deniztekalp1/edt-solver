@@ -491,24 +491,25 @@ impl FbbtWork {
 
 impl TreeState<'_, '_> {
     pub(super) fn refresh_obj_prop_baseline(&mut self) {
-        Arc::make_mut(&mut self.obj_prop.model).refresh_root_baseline(&self.root_lb, &self.root_ub);
+        Arc::make_mut(&mut self.prop.obj_prop.model)
+            .refresh_root_baseline(&self.root_lb, &self.root_ub);
     }
 
     pub(super) fn mark_root_cutoff_tightened(&mut self) {
-        self.obj_prop.root_cutoff_tightened = true;
+        self.prop.obj_prop.root_cutoff_tightened = true;
         if let Some(inc_min) = self.inc.min_obj() {
             let next = CutScope::CutoffDependent {
                 cutoff_min_obj: inc_min,
             };
-            if let Some(merged) = self.lp_bounds_scope.intersect(next) {
-                self.lp_bounds_scope = merged;
+            if let Some(merged) = self.cuts.lp_bounds_scope.intersect(next) {
+                self.cuts.lp_bounds_scope = merged;
             }
         }
     }
 
     pub(super) fn conflict_debug_sol<'c>(&self, env: &TreeEnv<'c>) -> Option<&'c DebugSolution> {
         let dbg = env.debug_sol?;
-        if !self.obj_prop.root_cutoff_tightened {
+        if !self.prop.obj_prop.root_cutoff_tightened {
             return Some(dbg);
         }
         self.inc
@@ -517,7 +518,8 @@ impl TreeState<'_, '_> {
     }
 
     pub(super) fn current_obj_cutoff(&self, env: &TreeEnv<'_>) -> Option<ObjCutoff> {
-        if !env.config.toggles.is_enabled(Component::ObjProp) || self.obj_prop.model.is_empty() {
+        if !env.config.toggles.is_enabled(Component::ObjProp) || self.prop.obj_prop.model.is_empty()
+        {
             return None;
         }
         let pb = self.inc.primal_bound()?;
@@ -530,13 +532,14 @@ impl TreeState<'_, '_> {
         };
         let inc_min = cutoff.inc_min_obj;
         if self
+            .prop
             .obj_prop
             .last_global_inc
             .is_some_and(|prev| inc_min >= prev - 1e-9)
         {
             return true;
         }
-        self.obj_prop.last_global_inc = Some(inc_min);
+        self.prop.obj_prop.last_global_inc = Some(inc_min);
         self.run_root_obj_prop_inner(env, cutoff, "global_root_obj_prop")
     }
 
@@ -544,7 +547,7 @@ impl TreeState<'_, '_> {
         let Some(cutoff) = self.current_obj_cutoff(env) else {
             return true;
         };
-        self.obj_prop.last_global_inc = Some(cutoff.inc_min_obj);
+        self.prop.obj_prop.last_global_inc = Some(cutoff.inc_min_obj);
         self.run_root_obj_prop_inner(env, cutoff, "search_restart_obj_prop")
     }
 
@@ -559,12 +562,12 @@ impl TreeState<'_, '_> {
         let old_lb = self.root_lb.clone();
         let old_ub = self.root_ub.clone();
         let out = run_root_obj_and_clique_rounds(
-            (&self.reduced, &self.lp_epoch.lp),
-            &self.obj_prop.model,
-            self.obj_prop.conflict_graph.as_deref(),
+            (&self.reduced, &self.cuts.lp_epoch.lp),
+            &self.prop.obj_prop.model,
+            self.prop.obj_prop.conflict_graph.as_deref(),
             cutoff,
             (&mut self.root_lb, &mut self.root_ub),
-            (&mut self.fbbt, Some(&mut self.conflicts)),
+            (&mut self.prop.fbbt, Some(&mut self.prop.conflicts)),
             (TREE_ROOT_CLIQUE_MAX_PROBES, TREE_ROOT_CLIQUE_WORK_BUDGET),
         );
         self.metrics
@@ -581,17 +584,7 @@ impl TreeState<'_, '_> {
             ObjPropStatus::CutoffPruned => {
                 paranoia_assert_node_not_pruned(dbg_better.is_some(), label);
                 self.metrics.telemetry.search.obj_prop_pruned += 1;
-                let rem = self.total_open_nodes() as u64 + self.unresolved_nodes.len() as u64;
-                self.metrics
-                    .telemetry
-                    .search
-                    .record_bound_prune(crate::stats::BoundPruneSite::Other, rem.max(1));
-                self.metrics.telemetry.search.unresolved_nodes_fathomed +=
-                    self.unresolved_nodes.len() as u64;
-                self.clear_all_open_nodes();
-                self.unresolved_nodes.clear();
-                self.pruned_tree_weight = 1.0;
-                self.obj_prop.root_proven_optimal = true;
+                self.fathom_tree_at_root();
                 false
             }
             ObjPropStatus::Feasible { cutoff_tightened } => {
@@ -610,7 +603,8 @@ impl TreeState<'_, '_> {
                         if (self.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
                             || (self.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
                         {
-                            self.conflicts
+                            self.prop
+                                .conflicts
                                 .notify_root_fix(j, &self.root_lb, &self.root_ub);
                             let was_fixed = old_ub[j] - old_lb[j] <= BOUND_TOL;
                             let now_fixed = self.root_ub[j] - self.root_lb[j] <= BOUND_TOL;
@@ -621,7 +615,7 @@ impl TreeState<'_, '_> {
                                     VarType::Binary | VarType::Integer
                                 )
                             {
-                                self.global_unit_fixings += 1;
+                                self.prop.global_unit_fixings += 1;
                             }
                         }
                     }
@@ -731,7 +725,7 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral,
             obj_lattice,
-            effective_node_limit: None,
+            effective_node_limit: crate::search::NodeLimit::Unlimited,
             num_workers: 1,
         };
         let (st, rp, rb, ro) = TreeState::from_root(*ready, 1, true, trace);
@@ -816,8 +810,8 @@ mod tests {
         assert_eq!(st.metrics.lp_iters, lp_iters_before);
         assert!(st.metrics.telemetry.search.obj_prop_pruned >= 1);
         assert!(st.metrics.telemetry.search.nodes_pruned_bound >= 1);
-        assert_eq!(st.conflicts.len(), 0);
-        assert_eq!(st.conflicts.gen_len(), 0);
+        assert_eq!(st.prop.conflicts.len(), 0);
+        assert_eq!(st.prop.conflicts.gen_len(), 0);
     }
 
     fn make_multi_optima_mip() -> MipProblem {
@@ -921,8 +915,8 @@ mod tests {
             LoopControl::Continue
         ));
         assert!(st.metrics.telemetry.search.obj_prop_pruned >= 1);
-        assert_eq!(st.conflicts.len(), 0);
-        assert_eq!(st.conflicts.gen_len(), 0);
+        assert_eq!(st.prop.conflicts.len(), 0);
+        assert_eq!(st.prop.conflicts.gen_len(), 0);
         let _ = st.maybe_propagate_root_objective(&env);
     }
 
@@ -1011,8 +1005,8 @@ mod tests {
         assert_eq!(st.metrics.telemetry.search.obj_prop_pruned, 0);
         assert_eq!(st.metrics.telemetry.search.nodes_pruned_infeasible, 0);
         assert!(st.metrics.telemetry.search.nodes_pruned_bound >= 1);
-        assert_eq!(st.conflicts.len(), 0);
-        assert_eq!(st.conflicts.gen_len(), 0);
+        assert_eq!(st.prop.conflicts.len(), 0);
+        assert_eq!(st.prop.conflicts.gen_len(), 0);
     }
 
     #[test]
@@ -1151,9 +1145,9 @@ mod tests {
         assert!((st.root_ub[0] - 0.0).abs() < 1e-9);
         assert!((st.root_lb[1] - 1.0).abs() < 1e-9);
         assert!((st.root_lb[2] - 1.0).abs() < 1e-9);
-        assert!(st.obj_prop.root_cutoff_tightened);
+        assert!(st.prop.obj_prop.root_cutoff_tightened);
         assert!(matches!(
-            st.lp_bounds_scope,
+            st.cuts.lp_bounds_scope,
             CutScope::CutoffDependent { .. }
         ));
         assert_eq!(
@@ -1169,7 +1163,7 @@ mod tests {
             Budget::unbounded(),
         ));
         assert!(!st.maybe_propagate_root_objective(&env));
-        assert!(st.obj_prop.root_proven_optimal);
+        assert!(st.prop.obj_prop.root_proven_optimal);
         let final_out = st.finish();
         assert_eq!(final_out.status, SolveStatus::Optimal);
         assert!((final_out.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);

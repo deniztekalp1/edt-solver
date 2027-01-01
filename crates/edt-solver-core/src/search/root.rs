@@ -42,11 +42,43 @@ use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 use std::sync::Arc;
 
-/// Prepared root state handed off to the main B&B tree when root processing doesn't terminate early.
-pub(super) struct RootReady {
+/// Discriminated work budget for root reduction and restart presolve.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum RootReductionBudget {
+    #[default]
+    Unlimited,
+    Capped {
+        used: u64,
+        cap: u64,
+    },
+}
+
+impl RootReductionBudget {
+    #[inline]
+    pub(super) fn set_cap(&mut self, cap: u64) {
+        *self = Self::Capped { used: 0, cap };
+    }
+
+    #[inline]
+    pub(super) fn add_used(&mut self, delta: u64) {
+        if let Self::Capped { used, .. } = self {
+            *used = used.saturating_add(delta);
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_exhausted(self) -> bool {
+        matches!(self, Self::Capped { used, cap } if used >= cap)
+    }
+}
+
+pub(super) struct RootModel {
     pub(super) reduced: MipProblem,
     pub(super) map: PresolveMap,
     pub(super) init_conflicts: Vec<(usize, bool, usize, bool)>,
+}
+
+pub(super) struct RootLpBundle {
     pub(super) lp: LpProblem,
     pub(super) lp_solver: DualSimplexSolver,
     pub(super) root_sol: LpSolution,
@@ -54,23 +86,53 @@ pub(super) struct RootReady {
     pub(super) down_locks: Vec<u32>,
     pub(super) up_locks: Vec<u32>,
     pub(super) has_continuous: bool,
+    pub(super) root_lp_iters: u64,
+    pub(super) root_lp_work: u64,
+}
+
+pub(super) struct RootCutDualState {
+    pub(super) root_rc_fixed_any: bool,
+    pub(super) model_generation: u64,
+    pub(super) best_root_cut_obj: f64,
+    pub(super) cut_cache: RootCutCache,
+    pub(super) dual_archive: RootDualArchive,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
+    pub(super) block_proj_cert: Option<Arc<BlockProjectionCertData>>,
+    pub(super) rins_fix_adapter: FixRateAdapter,
+    pub(super) red_budget: RootReductionBudget,
+}
+
+impl RootCutDualState {
+    pub(super) fn new(
+        multi_dual_rc: bool,
+        block_proj_cert: Option<Arc<BlockProjectionCertData>>,
+    ) -> Self {
+        Self {
+            root_rc_fixed_any: false,
+            model_generation: 0,
+            best_root_cut_obj: f64::NEG_INFINITY,
+            cut_cache: RootCutCache::default(),
+            dual_archive: RootDualArchive::new(multi_dual_rc),
+            conflict_graph: None,
+            block_proj_cert,
+            rins_fix_adapter: FixRateAdapter::default(),
+            red_budget: RootReductionBudget::Unlimited,
+        }
+    }
+}
+
+/// Prepared root state handed off to the main B&B tree when root processing doesn't terminate early.
+pub(super) struct RootReady {
+    pub(super) model: RootModel,
+    pub(super) lp: RootLpBundle,
+    pub(super) cut: RootCutDualState,
     pub(super) fbbt: FbbtWork,
     pub(super) symmetry: SymmetryData,
     pub(super) root_min_dual: f64,
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
     pub(super) debug_sol: Option<DebugSolution>,
-    pub(super) root_rc_fixed_any: bool,
-    pub(super) cut_cache: RootCutCache,
-    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
-    pub(super) rins_fix_adapter: FixRateAdapter,
-    pub(super) root_lp_iters: u64,
-    pub(super) root_lp_work: u64,
-    pub(super) dual_archive: RootDualArchive,
-    pub(super) model_generation: u64,
     pub(super) root_restarts_done: u32,
-    pub(super) root_reduction_work_used: u64,
-    pub(super) root_reduction_work_cap: Option<u64>,
 }
 
 impl RootReady {
@@ -81,33 +143,30 @@ impl RootReady {
         restart_idx: u32,
     ) -> Self {
         Self {
-            reduced: st.reduced,
-            map: st.map,
-            init_conflicts: st.init_conflicts,
-            lp: iter.lp,
-            lp_solver: iter.lp_solver,
-            root_sol: iter.root_sol,
-            int_vars: iter.int_vars,
-            down_locks: iter.down_locks,
-            up_locks: iter.up_locks,
-            has_continuous: iter.has_continuous,
+            model: RootModel {
+                reduced: st.reduced,
+                map: st.map,
+                init_conflicts: st.init_conflicts,
+            },
+            lp: RootLpBundle {
+                lp: iter.lp,
+                lp_solver: iter.aux.lp_solver,
+                root_sol: iter.root_sol,
+                int_vars: iter.aux.int_vars,
+                down_locks: iter.down_locks,
+                up_locks: iter.up_locks,
+                has_continuous: iter.has_continuous,
+                root_lp_iters: iter.root_lp_iters,
+                root_lp_work: iter.root_lp_work,
+            },
+            cut: st.cut,
             fbbt,
-            symmetry: iter.symmetry,
+            symmetry: iter.aux.symmetry,
             root_min_dual: st.root_min_dual,
             inc: st.inc,
             metrics: st.metrics,
             debug_sol: st.debug_sol,
-            root_rc_fixed_any: st.root_rc_fixed_any,
-            cut_cache: st.cut_cache,
-            conflict_graph: st.conflict_graph,
-            rins_fix_adapter: st.rins_fix_adapter,
-            root_lp_iters: iter.root_lp_iters,
-            root_lp_work: iter.root_lp_work,
-            dual_archive: st.dual_archive,
-            model_generation: st.model_generation,
             root_restarts_done: restart_idx,
-            root_reduction_work_used: st.root_reduction_work_used,
-            root_reduction_work_cap: st.root_reduction_work_cap,
         }
     }
 }
@@ -137,17 +196,8 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) root_min_dual: f64,
     pub(super) reduced_obj_lattice: Option<ObjLattice>,
     pub(super) certified_root_min_dual: Option<f64>,
-    pub(super) best_root_cut_obj: f64,
     pub(super) debug_sol: Option<DebugSolution>,
-    pub(super) root_rc_fixed_any: bool,
-    pub(super) model_generation: u64,
-    pub(super) cut_cache: RootCutCache,
-    pub(super) dual_archive: RootDualArchive,
-    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
-    pub(super) rins_fix_adapter: FixRateAdapter,
-    pub(super) block_proj_cert: Option<Arc<BlockProjectionCertData>>,
-    pub(super) root_reduction_work_used: u64,
-    pub(super) root_reduction_work_cap: Option<u64>,
+    pub(super) cut: RootCutDualState,
 }
 
 impl RootState<'_, '_> {
@@ -158,6 +208,25 @@ impl RootState<'_, '_> {
             .is_enabled(Component::Lattice)
             .then(|| detect_exact_obj_lattice(&self.reduced))
             .flatten();
+    }
+
+    pub(super) fn record_certified_min_dual(
+        &mut self,
+        env: &RootEnv<'_>,
+        cert_min: f64,
+        label: &str,
+    ) {
+        self.certified_root_min_dual = Some(
+            self.certified_root_min_dual
+                .map_or(cert_min, |prev| prev.max(cert_min)),
+        );
+        if let Some(dbg) = self.debug_sol.as_ref()
+            && self
+                .inc
+                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+        {
+            dbg.check_min_dual(env.orig_problem, cert_min, label);
+        }
     }
 
     pub(super) fn record_certified_root_dual(
@@ -176,19 +245,8 @@ impl RootState<'_, '_> {
         } else {
             rounded
         };
-        if !valid.is_finite() {
-            return;
-        }
-        self.certified_root_min_dual = Some(
-            self.certified_root_min_dual
-                .map_or(valid, |prev| prev.max(valid)),
-        );
-        if let Some(dbg) = self.debug_sol.as_ref()
-            && self
-                .inc
-                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-        {
-            dbg.check_min_dual(env.orig_problem, valid, "root_certified_lattice_dual");
+        if valid.is_finite() {
+            self.record_certified_min_dual(env, valid, "root_certified_lattice_dual");
         }
     }
 
@@ -214,23 +272,27 @@ impl RootState<'_, '_> {
     }
 }
 
+pub(super) struct RootIterAux {
+    pub(super) lp_solver: DualSimplexSolver,
+    pub(super) int_vars: Vec<usize>,
+    pub(super) symmetry: SymmetryData,
+    pub(super) initial_incumbent: Option<f64>,
+    pub(super) pre_cut_primal: Option<Vec<f64>>,
+    pub(super) rins: super::rins_two_round::RootRins,
+}
+
 pub(super) struct RootIterData {
     pub(super) lp: LpProblem,
     pub(super) lean_lp: LpProblem,
     pub(super) lean_solver: DualSimplexSolver,
-    pub(super) lp_solver: DualSimplexSolver,
     pub(super) root_sol: LpSolution,
-    pub(super) int_vars: Vec<usize>,
     pub(super) down_locks: Vec<u32>,
     pub(super) up_locks: Vec<u32>,
     pub(super) has_continuous: bool,
-    pub(super) symmetry: SymmetryData,
     pub(super) root_lp_work: u64,
     pub(super) root_lp_iters: u64,
-    pub(super) initial_incumbent: Option<f64>,
-    pub(super) pre_cut_primal: Option<Vec<f64>>,
     pub(super) central_primal: Option<Vec<f64>>,
-    pub(super) rins: super::rins_two_round::RootRins,
+    pub(super) aux: RootIterAux,
 }
 
 pub(super) fn paranoia_check_root_state(
@@ -279,30 +341,16 @@ fn init_root_state<'a, 'b>(
         root_min_dual: f64::NEG_INFINITY,
         reduced_obj_lattice,
         certified_root_min_dual: None,
-        best_root_cut_obj: f64::NEG_INFINITY,
         debug_sol: env.debug_sol.cloned(),
-        root_rc_fixed_any: false,
-        model_generation: 0,
-        cut_cache: RootCutCache::default(),
-        dual_archive: RootDualArchive::new(env.config.toggles.is_enabled(Component::MultiDualRc)),
-        conflict_graph: None,
-        rins_fix_adapter: FixRateAdapter::default(),
-        block_proj_cert: prob.block_proj_cert.cloned().map(Arc::new),
-        root_reduction_work_used: 0,
-        root_reduction_work_cap: None,
+        cut: RootCutDualState::new(
+            env.config.toggles.is_enabled(Component::MultiDualRc),
+            prob.block_proj_cert.cloned().map(Arc::new),
+        ),
     }
 }
 
 #[cfg(test)]
-pub(super) fn solve_root_with_restarts(
-    env: &RootEnv<'_>,
-    prob: SearchProblem<'_>,
-    trace: &mut TraceLog<'_>,
-    cut_cfg: Option<&CutConfig>,
-) -> RootOutcome {
-    let st = init_root_state(env, prob, trace);
-    run_root_restart_loop(env, st, 0, cut_cfg)
-}
+pub(super) use solve_root_with_restarts_ref as solve_root_with_restarts;
 
 pub(super) fn solve_root_with_restarts_ref(
     env: &RootEnv<'_>,
@@ -343,7 +391,7 @@ fn run_root_restart_loop(
             Err(out) => return finish_root(st.reduced.num_vars(), out),
         };
         if restart_idx == 0 {
-            st.root_reduction_work_cap = Some(root_reduction_total_work_cap(
+            st.cut.red_budget.set_cap(root_reduction_total_work_cap(
                 iter.root_lp_work,
                 iter.lean_lp.row_vals.len(),
             ));
@@ -366,10 +414,7 @@ fn run_root_restart_loop(
             &mut iter,
             restart_idx,
         );
-        st.metrics
-            .telemetry
-            .lp
-            .merge(&iter.lean_solver.take_telemetry());
+        st.metrics.drain_lp(&mut iter.lean_solver);
 
         if let Some(early) = apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, cut_cfg) {
             return finish_root(st.reduced.num_vars(), early);
@@ -396,11 +441,11 @@ fn run_root_restart_loop(
                 Ok(counts) => counts,
                 Err(out) => return finish_root(st.reduced.num_vars(), out),
             };
-        st.root_rc_fixed_any |= rc_counts.all_fixed > 0 || rc_counts.bounds_tightened > 0;
+        st.cut.root_rc_fixed_any |= rc_counts.all_fixed > 0 || rc_counts.bounds_tightened > 0;
         if restart_idx > 0 {
-            st.root_reduction_work_used = st
-                .root_reduction_work_used
-                .saturating_add(crate::work::current().saturating_sub(iter_work0));
+            st.cut
+                .red_budget
+                .add_used(crate::work::current().saturating_sub(iter_work0));
         }
         match try_root_restart(
             env,
@@ -510,8 +555,9 @@ fn solve_root_lp_phase(
         return Err(early);
     }
 
-    st.dual_archive
-        .try_record(st.model_generation, &st.reduced, &lp, &root_sol);
+    st.cut
+        .dual_archive
+        .try_record(st.cut.model_generation, &st.reduced, &lp, &root_sol);
 
     let lp_solver = lean_solver.clone();
     let t = &env.config.toggles;
@@ -527,19 +573,21 @@ fn solve_root_lp_phase(
         lp,
         lean_lp,
         lean_solver,
-        lp_solver,
         root_sol,
-        int_vars,
         down_locks,
         up_locks,
         has_continuous,
-        symmetry,
         root_lp_work,
         root_lp_iters,
-        initial_incumbent: st.inc.verified_min_obj(),
-        pre_cut_primal,
         central_primal,
-        rins: super::rins_two_round::RootRins::new(rins_cap),
+        aux: RootIterAux {
+            lp_solver,
+            int_vars,
+            symmetry,
+            initial_incumbent: st.inc.verified_min_obj(),
+            pre_cut_primal,
+            rins: super::rins_two_round::RootRins::new(rins_cap),
+        },
     })
 }
 
@@ -563,8 +611,8 @@ fn apply_root_cuts_phase(
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
         record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, iter.root_sol.obj_value);
-        if iter.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
-            iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+        if iter.aux.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
+            iter.aux.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         }
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
@@ -597,12 +645,12 @@ fn apply_root_cuts_phase(
                 return Some(finish_root_dual_cutoff(st, &iter.lp, &after_cuts));
             }
             let (fb_solver, fb_sol) = fallback_post_cut_lp_solve(env, st, iter);
-            iter.lp_solver = fb_solver;
+            iter.aux.lp_solver = fb_solver;
             if fb_sol.status == LpStatus::Optimal {
                 record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, fb_sol.obj_value);
                 iter.root_sol = fb_sol;
-                st.dual_archive.try_record(
-                    st.model_generation,
+                st.cut.dual_archive.try_record(
+                    st.cut.model_generation,
                     &st.reduced,
                     &iter.lp,
                     &iter.root_sol,
@@ -614,14 +662,18 @@ fn apply_root_cuts_phase(
         LpStatus::Optimal => {
             record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, after_cuts.obj_value);
             iter.root_sol = after_cuts;
-            st.dual_archive
-                .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);
+            st.cut.dual_archive.try_record(
+                st.cut.model_generation,
+                &st.reduced,
+                &iter.lp,
+                &iter.root_sol,
+            );
             if let Some(early) = try_finish_integral_root(
                 env,
                 st,
                 &iter.lp,
                 &mut iter.root_sol,
-                &iter.int_vars,
+                &iter.aux.int_vars,
                 (restart_idx, cuts_t0.elapsed_s()),
             ) {
                 return Some(early);
@@ -633,7 +685,7 @@ fn apply_root_cuts_phase(
         | LpStatus::NumericalError => {}
     }
 
-    iter.lp_solver = cut_solver;
+    iter.aux.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
 }

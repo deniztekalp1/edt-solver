@@ -43,7 +43,7 @@ fn current_global_min_dual(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> f
     let tree_min = st.open_nodes.peek().map_or(node_safe_min_dual, |top| {
         top.dual_bound.min(node_safe_min_dual)
     });
-    tree_min.max(st.root_min_dual)
+    tree_min.max(st.br.root_min_dual)
 }
 
 #[inline]
@@ -116,19 +116,19 @@ where
                 orig_problem: env.orig_problem,
                 reduced: &st.reduced,
                 map: &st.map,
-                lp: &st.lp_epoch.lp,
+                lp: &st.cuts.lp_epoch.lp,
                 cur_lb: &st.node_lb,
                 cur_ub: &st.node_ub,
                 lp_primal: &n.lp_sol.primal,
                 basis: &n.lp_sol.basis,
-                down_locks: &st.down_locks,
-                up_locks: &st.up_locks,
+                down_locks: &st.meta.down_locks,
+                up_locks: &st.meta.up_locks,
                 budget,
                 seed,
                 best_min_obj,
                 max_repair_iters,
             };
-            f(&ctx, &mut st.lp_solver, iters)
+            f(&ctx, &mut st.cuts.lp_solver, iters)
         },
         |sol| {
             st.inc
@@ -207,7 +207,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         return false;
     }
     let no_inc = st.inc.min_obj().is_none();
-    let dead_repairs = st.has_continuous
+    let dead_repairs = st.meta.has_continuous
         && st.heur.round.improved_calls == 0
         && st.heur.round.zero_yield >= ROUND_DEAD_REPAIR_MISS_LIMIT;
     let ms = st.nodes_processed.is_multiple_of(if dead_repairs {
@@ -243,7 +243,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         st.inc.min_obj(),
         max_repair_iters,
     );
-    let (has_cont, before) = (st.has_continuous, st.metrics.lp_iters);
+    let (has_cont, before) = (st.meta.has_continuous, st.metrics.lp_iters);
     let imp = run_node_heur_with_ctx(
         env,
         st,
@@ -253,16 +253,16 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, false, iters),
     );
     let delta_lp = st.metrics.lp_iters.saturating_sub(before);
-    st.heur.round.lp_iters += delta_lp;
+    let r = &mut st.heur.round;
+    r.lp_iters += delta_lp;
     if imp {
-        st.heur.round.improved_calls = st.heur.round.improved_calls.saturating_add(1);
-        st.heur.round.zero_yield = 0;
+        r.improved_calls = r.improved_calls.saturating_add(1);
+        r.zero_yield = 0;
     } else if has_cont && max_repair_iters > 0 && delta_lp > 0 {
-        st.heur.round.zero_yield = st.heur.round.zero_yield.saturating_add(1);
+        r.zero_yield = r.zero_yield.saturating_add(1);
     }
-    let now_dead = has_cont
-        && st.heur.round.improved_calls == 0
-        && st.heur.round.zero_yield >= ROUND_DEAD_REPAIR_MISS_LIMIT;
+    let now_dead =
+        has_cont && r.improved_calls == 0 && r.zero_yield >= ROUND_DEAD_REPAIR_MISS_LIMIT;
     let delta = if now_dead {
         16_000
     } else if st.inc.min_obj().is_none() {
@@ -270,7 +270,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
     } else {
         4_000
     };
-    st.heur.round.next_lp_iters = st.metrics.lp_iters.saturating_add(delta);
+    r.next_lp_iters = st.metrics.lp_iters.saturating_add(delta);
     imp && node_pruned(&st.inc, n.safe_min_dual)
 }
 /// Continuously rotates across Diving, Objective/Pure Feasibility Pump, Compact RENS,
@@ -299,15 +299,10 @@ fn run_missing_feas_rotation(
             continue;
         }
         let (imp, did_work) = exec_missing_feas_strategy(env, st, n, kind);
-        if imp {
+        if imp || did_work {
             st.heur
                 .record_missing_feas_round(st.metrics.lp_iters, offset + 1);
-            return node_pruned(&st.inc, n.safe_min_dual);
-        }
-        if did_work {
-            st.heur
-                .record_missing_feas_round(st.metrics.lp_iters, offset + 1);
-            return false;
+            return imp && node_pruned(&st.inc, n.safe_min_dual);
         }
     }
     st.heur.record_missing_feas_round(st.metrics.lp_iters, 1);
@@ -460,7 +455,7 @@ fn run_post_incumbent_swap_polish(
     if !budget_allows(env, st) {
         return false;
     }
-    let has_cont = st.has_continuous;
+    let has_cont = st.meta.has_continuous;
     let polish_budget = if has_cont {
         let rem_lns = st.heur.remaining_lns_lp_iters(st.metrics.lp_iters);
         if rem_lns == 0 {
@@ -484,25 +479,21 @@ fn run_post_incumbent_swap_polish(
                 orig_problem: env.orig_problem,
                 reduced: &st.reduced,
                 map: &st.map,
-                lp: &st.lp_epoch.lp,
+                lp: &st.cuts.lp_epoch.lp,
                 cur_lb: &st.root_lb,
                 cur_ub: &st.root_ub,
                 inc_orig_sol: &inc_sol,
                 budget: polish_budget,
                 seed,
             };
-            if has_cont {
-                let mut rep = SwapLpRepair {
-                    solver: &mut st.lp_solver,
-                    basis: None,
-                    reduced_costs: None,
-                    max_repair_calls: 20,
-                    repair_iter_cap: 150,
-                };
-                polish_binary_2opt(&sctx, Some(&mut rep), iters)
-            } else {
-                polish_binary_2opt(&sctx, None, iters)
-            }
+            let mut rep = has_cont.then_some(SwapLpRepair {
+                solver: &mut st.cuts.lp_solver,
+                basis: None,
+                reduced_costs: None,
+                max_repair_calls: 20,
+                repair_iter_cap: 150,
+            });
+            polish_binary_2opt(&sctx, rep.as_mut(), iters)
         },
         |sol| {
             st.inc.try_accept_obj(
@@ -715,7 +706,7 @@ fn run_periodic_rins_or_crossover(
     if !env.config.toggles.is_enabled(Component::RinsSubmip) {
         return false;
     }
-    let dual_stagnant = st.dual_stagnation.stagnant_nodes(st.nodes_processed);
+    let dual_stagnant = st.br.dual_stagnation.stagnant_nodes(st.nodes_processed);
     let stagnant = dual_stagnant >= STAGNANT_LNS_MIN_NODES && open_gap > STAGNANT_LNS_MIN_GAP;
     let submip_ms =
         matches!(
