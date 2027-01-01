@@ -50,10 +50,8 @@ struct RawRow {
 struct RawVar {
     name: String,
     is_int: bool,
-    lb: f64,
-    ub: f64,
-    has_lb: bool,
-    has_ub: bool,
+    lb: Option<f64>,
+    ub: Option<f64>,
     obj: f64,
 }
 
@@ -258,10 +256,8 @@ impl MpsParserState {
             self.vars.push(RawVar {
                 name: vname.to_string(),
                 is_int: self.in_int_block,
-                lb: 0.0,
-                ub: f64::INFINITY,
-                has_lb: false,
-                has_ub: false,
+                lb: None,
+                ub: None,
                 obj: 0.0,
             });
             idx
@@ -389,13 +385,14 @@ impl MpsParserState {
         let final_vars: Vec<Variable> = self
             .vars
             .into_iter()
-            .map(|mut v| {
-                if v.is_int && !v.has_lb && !v.has_ub {
-                    v.ub = 1.0;
-                }
+            .map(|v| {
+                let (lb, ub) = match (v.is_int, v.lb, v.ub) {
+                    (true, None, None) => (0.0, 1.0),
+                    (_, lb, ub) => (lb.unwrap_or(0.0), ub.unwrap_or(f64::INFINITY)),
+                };
                 let var_type = if !v.is_int {
                     VarType::Continuous
-                } else if v.lb.abs() <= 1e-12 && (v.ub - 1.0).abs() <= 1e-12 {
+                } else if lb.abs() <= 1e-12 && (ub - 1.0).abs() <= 1e-12 {
                     VarType::Binary
                 } else {
                     VarType::Integer
@@ -403,8 +400,8 @@ impl MpsParserState {
                 Variable {
                     name: v.name,
                     var_type,
-                    lb: v.lb,
-                    ub: v.ub,
+                    lb,
+                    ub,
                     obj: v.obj,
                 }
             })
@@ -629,17 +626,14 @@ fn apply_bound(
     match btype {
         "LO" | "LI" => {
             var.is_int |= btype == "LI";
-            var.lb = normalize_bound_inf(parse_val(true)?);
-            var.has_lb = true;
-            if btype == "LI" && !var.has_ub {
-                var.ub = f64::INFINITY;
-                var.has_ub = true;
+            var.lb = Some(normalize_bound_inf(parse_val(true)?));
+            if btype == "LI" && var.ub.is_none() {
+                var.ub = Some(f64::INFINITY);
             }
         }
         "UP" | "UI" => {
             var.is_int |= btype == "UI";
-            var.ub = normalize_bound_inf(parse_val(true)?);
-            var.has_ub = true;
+            var.ub = Some(normalize_bound_inf(parse_val(true)?));
         }
         "FX" => {
             let val = parse_val(false)?;
@@ -649,16 +643,15 @@ fn apply_bound(
                     message: format!("invalid FX bound value '{val}'"),
                 });
             }
-            (var.lb, var.ub, var.has_lb, var.has_ub) = (val, val, true, true);
+            (var.lb, var.ub) = (Some(val), Some(val));
         }
         "FR" => {
-            (var.lb, var.ub, var.has_lb, var.has_ub) =
-                (f64::NEG_INFINITY, f64::INFINITY, true, true);
+            (var.lb, var.ub) = (Some(f64::NEG_INFINITY), Some(f64::INFINITY));
         }
-        "MI" => (var.lb, var.has_lb) = (f64::NEG_INFINITY, true),
-        "PL" => (var.ub, var.has_ub) = (f64::INFINITY, true),
+        "MI" => var.lb = Some(f64::NEG_INFINITY),
+        "PL" => var.ub = Some(f64::INFINITY),
         "BV" => {
-            (var.is_int, var.lb, var.ub, var.has_lb, var.has_ub) = (true, 0.0, 1.0, true, true);
+            (var.is_int, var.lb, var.ub) = (true, Some(0.0), Some(1.0));
         }
         other => {
             return Err(MpsError::Parse {

@@ -443,25 +443,30 @@ impl ProbeEngine {
         };
         for (c0, v0, c1, v1) in all_conflicts(st) {
             if c0 < n && c1 < n && c0 != c1 {
-                eng.add_implication(c0, v0, c1, !v1);
+                eng.add_lit_implication(BinLit::from_val(c0, v0), BinLit::from_val(c1, !v1));
             }
         }
         Some(eng)
     }
 
-    pub(super) fn add_implication(&mut self, c0: usize, v0: bool, c1: usize, v1: bool) {
+    pub(super) fn add_lit_implication(&mut self, from: BinLit, to: BinLit) {
+        let (c0, v0, c1, v1) = (from.col(), from.val(), to.col(), to.val());
         if c0 == c1 {
             return;
         }
-        for (from, to) in [
+        for (src, dst) in [
             (bin_lit(c0, v0), bin_lit(c1, v1)),
             (bin_lit(c1, !v1), bin_lit(c0, !v0)),
         ] {
-            let list = &mut self.impl_adj[from as usize];
-            if list.len() < MAX_IMPL_DEGREE && !list.contains(&to) {
-                list.push(to);
+            let list = &mut self.impl_adj[src as usize];
+            if list.len() < MAX_IMPL_DEGREE && !list.contains(&dst) {
+                list.push(dst);
             }
         }
+    }
+
+    pub(super) fn add_implication(&mut self, c0: usize, v0: bool, c1: usize, v1: bool) {
+        self.add_lit_implication(BinLit::from_val(c0, v0), BinLit::from_val(c1, v1));
     }
 
     #[inline]

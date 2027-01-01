@@ -94,6 +94,12 @@ struct RoundMeta {
     cut_work_start: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutLoopExit {
+    Completed,
+    ReturnedEarly,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CutRoundFlow {
     Continue,
@@ -523,10 +529,10 @@ fn finalize_root_cut_loop(
     state: &mut CutLoopState,
     orig_num_rows: usize,
     pool_enabled: bool,
-    returned_early: bool,
+    exit: CutLoopExit,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> usize {
-    if !returned_early {
+    if exit == CutLoopExit::Completed {
         *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
         finish_root_cut_cleanup(target, state, orig_num_rows, pool_enabled);
     }
@@ -593,7 +599,7 @@ pub(crate) fn run_root_cut_loop_profiled(
         max_per_round: eff_max_per_round,
     };
     let mut stop_reason = RootCutStopReason::MaxRounds;
-    let mut returned_early = false;
+    let mut exit = CutLoopExit::Completed;
     for round in 0..ext_max_rounds {
         let meta = RoundMeta {
             round,
@@ -618,7 +624,7 @@ pub(crate) fn run_root_cut_loop_profiled(
             }
             CutRoundFlow::ReturnEarly(r) => {
                 stop_reason = r;
-                returned_early = true;
+                exit = CutLoopExit::ReturnedEarly;
                 break;
             }
         }
@@ -630,7 +636,7 @@ pub(crate) fn run_root_cut_loop_profiled(
         &mut state,
         orig_num_rows,
         pool_enabled,
-        returned_early,
+        exit,
         pctx,
     )
 }

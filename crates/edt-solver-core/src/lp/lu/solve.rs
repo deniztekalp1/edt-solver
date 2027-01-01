@@ -8,6 +8,13 @@ pub(crate) use sparse_lists::SparseLists;
 pub(super) use sparse_lists::build_u_pair_flat;
 
 use super::{BasisFactor, DROP_TOL, SparseVec};
+use crate::lp::lu_adaptive::FtranChannel;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeedFilter {
+    DropBelowTol,
+    ExactNonZero,
+}
 
 const DENSE_FALLBACK_REACH_DIVISOR: usize = 5;
 const MIN_SPARSE_REACH_LIMIT: usize = 64;
@@ -257,8 +264,8 @@ impl BasisFactor {
         }
         if min_k == m {
             self.scratch.last_spike.clear();
-            self.record_ftran_density(col_entries.len(), 0, true, false);
-            self.record_ftran_density(rho_indices.len(), 0, false, false);
+            self.record_ftran_density(col_entries.len(), 0, FtranChannel::Col, false);
+            self.record_ftran_density(rho_indices.len(), 0, FtranChannel::Tau, false);
             return 0;
         }
 
@@ -284,8 +291,8 @@ impl BasisFactor {
             }
         }
 
-        self.record_ftran_density(col_entries.len(), alpha_out.len(), true, false);
-        self.record_ftran_density(rho_indices.len(), tau_nnz, false, false);
+        self.record_ftran_density(col_entries.len(), alpha_out.len(), FtranChannel::Col, false);
+        self.record_ftran_density(rho_indices.len(), tau_nnz, FtranChannel::Tau, false);
         tau_nnz
     }
 
@@ -439,12 +446,13 @@ impl BasisFactor {
         save_spike: bool,
     ) {
         let limit = dense_fallback_reach_limit(self.core.dim);
+        let channel = FtranChannel::from_save_spike(save_spike);
         if !self.ftran_sparse_l_and_ft(rhs_entries, limit, out, save_spike) {
-            self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, false);
+            self.record_ftran_density(rhs_entries.len(), out.len(), channel, false);
             return;
         }
         let u_sparse = self.ftran_sparse_u_stage(limit, out);
-        self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, u_sparse);
+        self.record_ftran_density(rhs_entries.len(), out.len(), channel, u_sparse);
     }
 
     fn ftran_sparse_l_and_ft(
@@ -496,7 +504,7 @@ impl BasisFactor {
             }
         }
         self.apply_ft_etas_sparse_ftran(stamp_l, active_sig);
-        self.collect_seeds_from_order_and_sinks(false, save_spike);
+        self.collect_seeds_from_order_and_sinks(SeedFilter::DropBelowTol, save_spike);
         true
     }
 
@@ -526,8 +534,9 @@ impl BasisFactor {
         }
     }
 
-    fn collect_seeds_from_order_and_sinks(&mut self, exact: bool, save_spike: bool) {
+    fn collect_seeds_from_order_and_sinks(&mut self, filter: SeedFilter, save_spike: bool) {
         self.scratch.seeds_buf.clear();
+        let exact = filter == SeedFilter::ExactNonZero;
         for &k in self
             .scratch
             .order
@@ -652,7 +661,12 @@ impl BasisFactor {
             }
         }
         self.apply_ft_etas_sparse_btran(stamp_u);
-        self.collect_seeds_from_order_and_sinks(EXACT, false);
+        let filter = if EXACT {
+            SeedFilter::ExactNonZero
+        } else {
+            SeedFilter::DropBelowTol
+        };
+        self.collect_seeds_from_order_and_sinks(filter, false);
         let l_sparse = self.btran_sparse_l_stage::<EXACT>(limit, out);
         self.record_btran_density(out.len(), l_sparse);
     }
@@ -895,7 +909,12 @@ impl BasisFactor {
         }
         if !self.should_use_sparse_ftran(rhs_entries.len(), save_spike) {
             self.ftran_sparse_via_dense(rhs_entries, out, save_spike);
-            self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, false);
+            self.record_ftran_density(
+                rhs_entries.len(),
+                out.len(),
+                FtranChannel::from_save_spike(save_spike),
+                false,
+            );
             return;
         }
         self.ftran_sparse_fast(rhs_entries, out, save_spike);

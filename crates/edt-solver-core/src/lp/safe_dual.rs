@@ -618,15 +618,53 @@ fn eval_dense_fast_inner<const ALL_FINITE_NZ: bool>(
     state.col_stats.fast_cols += fast_cols;
 }
 
+/// Requested outputs for unscaled reduced-cost and Neumaier-Shcherbina safe dual evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SafeDualEvalRequest {
+    /// Skip both safe dual bound and reduced costs.
+    None,
+    /// Compute plain unscaled reduced costs into `scratch.rc` without safe dual bounding.
+    ReducedCostsOnly,
+    /// Compute safe dual bound only (leaves `scratch.rc` untouched).
+    SafeBoundOnly,
+    /// Compute both safe dual bound and unscaled reduced costs into `scratch.rc`.
+    SafeBoundAndReducedCosts,
+}
+
+impl SafeDualEvalRequest {
+    #[inline]
+    pub(crate) const fn safe_bound(need_rc: bool) -> Self {
+        if need_rc {
+            Self::SafeBoundAndReducedCosts
+        } else {
+            Self::SafeBoundOnly
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn want_safe_bound(self) -> bool {
+        matches!(self, Self::SafeBoundOnly | Self::SafeBoundAndReducedCosts)
+    }
+
+    #[inline]
+    pub(crate) const fn need_rc(self) -> bool {
+        matches!(
+            self,
+            Self::ReducedCostsOnly | Self::SafeBoundAndReducedCosts
+        )
+    }
+}
+
 /// Zero-allocation Neumaier-Shcherbina safe dual evaluation writing reduced costs into
-/// `scratch.rc` (only when `need_rc == true`).
-pub(crate) fn eval_unscaled_rc_and_safe_dual_into(
+/// `scratch.rc` when requested by `req`.
+pub(crate) fn eval_unscaled_safe_dual_into(
     input: &SafeDualInput<'_>,
     row_duals: &[f64],
-    want_safe_bound: bool,
-    need_rc: bool,
+    req: SafeDualEvalRequest,
     scratch: &mut SafeDualScratch,
 ) -> (Option<f64>, SafeDualColStats) {
+    let want_safe_bound = req.want_safe_bound();
+    let need_rc = req.need_rc();
     let (num_rows, num_cols, nnz) = (input.row_lhs.len(), input.obj.len(), input.csc.vals.len());
     let has_csr = input.csr.starts.len() == num_rows + 1
         && input.csr.starts.first() == Some(&0)
@@ -730,6 +768,23 @@ pub(crate) fn eval_unscaled_rc_and_safe_dual_into(
 
     crate::work::add(work.max(1));
     (bound.filter(|v| v.is_finite()), col_stats)
+}
+
+/// Compatibility shim for cross-crate callers not yet migrated to [`eval_unscaled_safe_dual_into`].
+pub(crate) fn eval_unscaled_rc_and_safe_dual_into(
+    input: &SafeDualInput<'_>,
+    row_duals: &[f64],
+    want_safe_bound: bool,
+    need_rc: bool,
+    scratch: &mut SafeDualScratch,
+) -> (Option<f64>, SafeDualColStats) {
+    let req = match (want_safe_bound, need_rc) {
+        (false, false) => SafeDualEvalRequest::None,
+        (false, true) => SafeDualEvalRequest::ReducedCostsOnly,
+        (true, false) => SafeDualEvalRequest::SafeBoundOnly,
+        (true, true) => SafeDualEvalRequest::SafeBoundAndReducedCosts,
+    };
+    eval_unscaled_safe_dual_into(input, row_duals, req, scratch)
 }
 
 /// Computes an exact Neumaier-Shcherbina safe dual lower bound (in minimization canonical form).
@@ -860,13 +915,12 @@ mod tests {
         want_safe_bound: bool,
     ) -> (Vec<f64>, Option<f64>) {
         let mut scratch = SafeDualScratch::default();
-        let (bound, _) = eval_unscaled_rc_and_safe_dual_into(
-            input,
-            row_duals,
-            want_safe_bound,
-            true,
-            &mut scratch,
-        );
+        let req = if want_safe_bound {
+            SafeDualEvalRequest::SafeBoundAndReducedCosts
+        } else {
+            SafeDualEvalRequest::ReducedCostsOnly
+        };
+        let (bound, _) = eval_unscaled_safe_dual_into(input, row_duals, req, &mut scratch);
         (scratch.rc, bound)
     }
 
@@ -1234,27 +1288,24 @@ mod tests {
                 &mut exact_work,
             );
 
-            let (b_dense, _) = eval_unscaled_rc_and_safe_dual_into(
+            let (b_dense, _) = eval_unscaled_safe_dual_into(
                 &dense_in,
                 &row_duals,
-                true,
-                true,
+                SafeDualEvalRequest::SafeBoundAndReducedCosts,
                 &mut scratch,
             );
             let rc_dense = scratch.rc.clone();
-            let (b_sparse, _) = eval_unscaled_rc_and_safe_dual_into(
+            let (b_sparse, _) = eval_unscaled_safe_dual_into(
                 &sparse_in,
                 &row_duals,
-                true,
-                true,
+                SafeDualEvalRequest::SafeBoundAndReducedCosts,
                 &mut scratch,
             );
             let rc_sparse = scratch.rc.clone();
-            let (b_scalar, _) = eval_unscaled_rc_and_safe_dual_into(
+            let (b_scalar, _) = eval_unscaled_safe_dual_into(
                 &sparse_in,
                 &row_duals,
-                true,
-                false,
+                SafeDualEvalRequest::SafeBoundOnly,
                 &mut scratch,
             );
 
@@ -1302,11 +1353,10 @@ mod tests {
             all_vals_finite_nz: true,
             nonzero_obj_cols: Some(&[0u32, 2, 4]),
         };
-        let (b1, _) = eval_unscaled_rc_and_safe_dual_into(
+        let (b1, _) = eval_unscaled_safe_dual_into(
             &in_big,
             &[0.5, 0.0, 0.0],
-            true,
-            true,
+            SafeDualEvalRequest::SafeBoundAndReducedCosts,
             &mut scratch,
         );
         assert!(b1.is_some());
@@ -1332,8 +1382,12 @@ mod tests {
             all_vals_finite_nz: true,
             nonzero_obj_cols: None,
         };
-        let (b2, _) =
-            eval_unscaled_rc_and_safe_dual_into(&in_small, &[0.5], true, true, &mut scratch);
+        let (b2, _) = eval_unscaled_safe_dual_into(
+            &in_small,
+            &[0.5],
+            SafeDualEvalRequest::SafeBoundAndReducedCosts,
+            &mut scratch,
+        );
         assert_eq!(scratch.rc.len(), 2);
         assert!(b2.is_some_and(|v| v <= -2.0 && (v - (-2.0)).abs() <= 1e-12));
 
@@ -1353,7 +1407,12 @@ mod tests {
             all_vals_finite_nz: true,
             nonzero_obj_cols: None,
         };
-        let (b3, _) = eval_unscaled_rc_and_safe_dual_into(&in_8, &[0.5], true, true, &mut scratch);
+        let (b3, _) = eval_unscaled_safe_dual_into(
+            &in_8,
+            &[0.5],
+            SafeDualEvalRequest::SafeBoundAndReducedCosts,
+            &mut scratch,
+        );
         assert_eq!(scratch.rc.len(), 8);
         assert!(b3.is_some_and(|v| v <= 1.5 && (v - 1.5).abs() <= 1e-12));
     }
@@ -1382,8 +1441,12 @@ mod tests {
         };
         let base_duals = [1e-16_f64];
         let mut scratch = SafeDualScratch::default();
-        let (direct, _) =
-            eval_unscaled_rc_and_safe_dual_into(&input, &base_duals, true, false, &mut scratch);
+        let (direct, _) = eval_unscaled_safe_dual_into(
+            &input,
+            &base_duals,
+            SafeDualEvalRequest::SafeBoundOnly,
+            &mut scratch,
+        );
         assert!(direct.is_none());
 
         let mut btran_calls = 0usize;
@@ -1421,7 +1484,12 @@ mod tests {
             nonzero_obj_cols: None,
         };
         let mut scratch = SafeDualScratch::default();
-        let (bound, _) = eval_unscaled_rc_and_safe_dual_into(&input, &[], true, true, &mut scratch);
+        let (bound, _) = eval_unscaled_safe_dual_into(
+            &input,
+            &[],
+            SafeDualEvalRequest::SafeBoundAndReducedCosts,
+            &mut scratch,
+        );
         assert!(
             bound.is_some(),
             "exact fallback must certify cancelling bound"
