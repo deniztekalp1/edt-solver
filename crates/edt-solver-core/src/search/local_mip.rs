@@ -1,5 +1,5 @@
 use crate::budget::Budget;
-use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
+use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus, csr_to_csc};
 use crate::presolve::PresolveMap;
 use crate::problem::VarType;
 use crate::problem::{MipProblem, ObjSense};
@@ -31,24 +31,34 @@ pub struct LocalMipInput<'a> {
 }
 
 #[derive(Debug)]
-pub(super) struct LocalMipState {
-    pub(super) x: Vec<f64>,
-    pub(super) gap: Vec<f64>,
-    pub(super) cur_obj: f64,
-    pub(super) w: Vec<f64>,
-    pub(super) max_w: f64,
-    pub(super) w_obj: f64,
-    pub(super) unsat: Vec<usize>,
-    pub(super) unsat_pos: Vec<usize>,
-    pub(super) allow_inc: Vec<u64>,
-    pub(super) allow_dec: Vec<u64>,
-    pub(super) move_idx: u64,
-    pub(super) effort: u64,
-    pub(super) pending_work: u64,
-    pub(super) last_progress_effort: u64,
-    pub(super) min_unsat: usize,
-    pub(super) obj_bound: Option<f64>,
-    pub(super) rng: SplitMix64,
+struct EffortTrack {
+    move_idx: u64,
+    effort: u64,
+    pending_work: u64,
+    last_progress_effort: u64,
+    min_unsat: usize,
+}
+
+#[derive(Debug)]
+struct TabuBounds {
+    inc: Vec<u64>,
+    dec: Vec<u64>,
+}
+
+#[derive(Debug)]
+struct LocalMipState {
+    x: Vec<f64>,
+    gap: Vec<f64>,
+    cur_obj: f64,
+    w: Vec<f64>,
+    max_w: f64,
+    w_obj: f64,
+    unsat: Vec<usize>,
+    unsat_pos: Vec<usize>,
+    tabu: TabuBounds,
+    track: EffortTrack,
+    obj_bound: Option<f64>,
+    rng: SplitMix64,
 }
 
 impl LocalMipState {
@@ -56,35 +66,39 @@ impl LocalMipState {
         Self {
             x: vec![0.0; model.num_cols],
             gap: vec![0.0; model.num_rows],
-            cur_obj: model.obj_offset,
+            cur_obj: model.obj.offset,
             w: vec![1.0; model.num_rows],
             max_w: 1.0,
             w_obj: 1.0,
             unsat: Vec::with_capacity(model.num_rows.min(1024)),
             unsat_pos: vec![usize::MAX; model.num_rows],
-            allow_inc: vec![0; model.num_cols],
-            allow_dec: vec![0; model.num_cols],
-            move_idx: 0,
-            effort: 0,
-            pending_work: 0,
-            last_progress_effort: 0,
-            min_unsat: usize::MAX,
+            tabu: TabuBounds {
+                inc: vec![0; model.num_cols],
+                dec: vec![0; model.num_cols],
+            },
+            track: EffortTrack {
+                move_idx: 0,
+                effort: 0,
+                pending_work: 0,
+                last_progress_effort: 0,
+                min_unsat: usize::MAX,
+            },
             obj_bound: cutoff_min_obj.map(strict_obj_target),
             rng: SplitMix64::new(seed),
         }
     }
 
     #[inline]
-    pub(super) fn charge(&mut self, units: u64) {
-        self.effort = self.effort.saturating_add(units);
-        self.pending_work = self.pending_work.saturating_add(units);
+    fn charge(&mut self, units: u64) {
+        self.track.effort = self.track.effort.saturating_add(units);
+        self.track.pending_work = self.track.pending_work.saturating_add(units);
     }
 
     #[inline]
     fn flush_work(&mut self) {
-        if self.pending_work > 0 {
-            crate::work::add((self.pending_work >> 3).max(1));
-            self.pending_work = 0;
+        if self.track.pending_work > 0 {
+            crate::work::add((self.track.pending_work >> 3).max(1));
+            self.track.pending_work = 0;
         }
     }
 
@@ -116,8 +130,8 @@ impl LocalMipState {
         self.unsat_pos.fill(usize::MAX);
         for i in 0..model.num_rows {
             let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
-            for pos in model.row_starts[i]..model.row_starts[i + 1] {
-                let term = model.row_vals[pos] * self.x[model.row_cols[pos]];
+            for pos in model.csr.starts[i]..model.csr.starts[i + 1] {
+                let term = model.csr.vals[pos] * self.x[model.csr.cols[pos]];
                 let t = sum + term;
                 if sum.abs() >= term.abs() {
                     comp += (sum - t) + term;
@@ -126,15 +140,15 @@ impl LocalMipState {
                 }
                 sum = t;
             }
-            let g = (sum + comp) - model.rhs[i];
+            let g = (sum + comp) - model.csr.rhs[i];
             self.gap[i] = g;
             if g > HALF_ROW_TOL {
                 self.add_unsat(i);
             }
         }
-        let (mut obj_sum, mut obj_comp) = (model.obj_offset, 0.0_f64);
+        let (mut obj_sum, mut obj_comp) = (model.obj.offset, 0.0_f64);
         for j in 0..model.num_cols {
-            let term = model.cost[j] * self.x[j];
+            let term = model.obj.cost[j] * self.x[j];
             let t = obj_sum + term;
             if obj_sum.abs() >= term.abs() {
                 obj_comp += (obj_sum - t) + term;
@@ -144,20 +158,20 @@ impl LocalMipState {
             obj_sum = t;
         }
         self.cur_obj = obj_sum + obj_comp;
-        self.charge((model.row_vals.len() + model.num_cols).max(1) as u64);
+        self.charge((model.csr.vals.len() + model.num_cols).max(1) as u64);
     }
 
-    pub(super) fn apply_move(&mut self, model: &HalfRowModel, j: usize, new_val: f64) {
+    fn apply_move(&mut self, model: &HalfRowModel, j: usize, new_val: f64) {
         let delta = new_val - self.x[j];
         if delta.abs() <= COEFF_EPS {
             return;
         }
         self.x[j] = new_val;
-        self.cur_obj += model.cost[j] * delta;
-        let (s, e) = (model.col_starts[j], model.col_starts[j + 1]);
+        self.cur_obj += model.obj.cost[j] * delta;
+        let (s, e) = (model.csc.starts[j], model.csc.starts[j + 1]);
         for pos in s..e {
-            let row = model.col_rows[pos];
-            let new_g = self.gap[row] + model.col_vals[pos] * delta;
+            let row = model.csc.rows[pos];
+            let new_g = self.gap[row] + model.csc.vals[pos] * delta;
             self.gap[row] = new_g;
             if new_g > HALF_ROW_TOL {
                 self.add_unsat(row);
@@ -165,17 +179,17 @@ impl LocalMipState {
                 self.remove_unsat(row);
             }
         }
-        self.move_idx += 1;
+        self.track.move_idx += 1;
         let tenure = 4 + (self.rng.next_u64() % 7);
         if delta > 0.0 {
-            self.allow_dec[j] = self.move_idx + tenure;
+            self.tabu.dec[j] = self.track.move_idx + tenure;
         } else {
-            self.allow_inc[j] = self.move_idx + tenure;
+            self.tabu.inc[j] = self.track.move_idx + tenure;
         }
         self.charge((e - s).max(1) as u64);
     }
 
-    pub(super) fn bump_weights(&mut self) {
+    fn bump_weights(&mut self) {
         let mut max_w = self.max_w;
         for &row in &self.unsat {
             self.w[row] += 1.0;
@@ -208,19 +222,19 @@ impl LocalMipState {
             let base = if restart_idx == 0 {
                 init_x.and_then(|s| s.get(j).copied()).unwrap_or(0.0)
             } else if restart_idx % 2 == 1 {
-                restart_cost_seed(l, u, model.cost[j], &mut self.rng)
+                restart_cost_seed(l, u, model.obj.cost[j], &mut self.rng)
             } else {
                 restart_random_seed(l, u, init_x.and_then(|s| s.get(j).copied()), &mut self.rng)
             };
             self.x[j] = snap_to_domain(base, l, u, model.is_int[j]);
         }
-        self.allow_inc.fill(0);
-        self.allow_dec.fill(0);
+        self.tabu.inc.fill(0);
+        self.tabu.dec.fill(0);
         if restart_idx > 0 {
             self.decay_weights();
         }
-        self.min_unsat = usize::MAX;
-        self.last_progress_effort = self.effort;
+        self.track.min_unsat = usize::MAX;
+        self.track.last_progress_effort = self.track.effort;
         self.refresh_exact(model);
     }
 }
@@ -336,7 +350,7 @@ fn handle_feasible_visit(
     lp_polish_state: (&mut Option<&mut DualSimplexSolver>, &mut u32, &mut u64),
 ) -> bool {
     let (lp_solver, lp_polish_calls, lp_iters) = lp_polish_state;
-    if st.move_idx > 0 {
+    if st.track.move_idx > 0 {
         st.refresh_exact(model);
         if !st.unsat.is_empty() {
             return false;
@@ -344,7 +358,7 @@ fn handle_feasible_visit(
     }
     let mut lifted = false;
     for _ in 0..MAX_LIFTS_PER_VISIT {
-        if st.effort >= input.cfg.max_effort || input.cfg.budget.is_time_exceeded() {
+        if st.track.effort >= input.cfg.max_effort || input.cfg.budget.is_time_exceeded() {
             break;
         }
         if !lift_move(model, st) {
@@ -362,7 +376,7 @@ fn handle_feasible_visit(
     if let Some(inc) = verify_candidate(input, &st.x, *best_min_obj) {
         *best_min_obj = Some(inc.min_obj);
         st.obj_bound = Some(strict_obj_target(inc.min_obj));
-        st.last_progress_effort = st.effort;
+        st.track.last_progress_effort = st.track.effort;
         *best = Some(inc);
         verified_any = true;
     }
@@ -386,7 +400,7 @@ fn handle_feasible_visit(
         ) {
             *best_min_obj = Some(inc.min_obj);
             st.obj_bound = Some(strict_obj_target(inc.min_obj));
-            st.last_progress_effort = st.effort;
+            st.track.last_progress_effort = st.track.effort;
             *best = Some(inc);
             st.x = polished_x;
             st.refresh_exact(model);
@@ -417,14 +431,14 @@ pub fn try_local_mip(
 
     st.init_assignment(&model, input.init_x, restart_idx);
 
-    while st.effort < cfg.max_effort {
-        if (st.move_idx & WORK_FLUSH_MASK) == 0 {
+    while st.track.effort < cfg.max_effort {
+        if (st.track.move_idx & WORK_FLUSH_MASK) == 0 {
             st.flush_work();
             if cfg.budget.is_time_exceeded() {
                 break;
             }
         }
-        if st.move_idx > 0 && st.move_idx.is_multiple_of(REFRESH_INTERVAL) {
+        if st.track.move_idx > 0 && st.track.move_idx.is_multiple_of(REFRESH_INTERVAL) {
             st.refresh_exact(&model);
         }
 
@@ -440,7 +454,7 @@ pub fn try_local_mip(
             if !st.unsat.is_empty() {
                 continue;
             }
-            if model.obj_vars.is_empty() && best.is_some() {
+            if model.obj.vars.is_empty() && best.is_some() {
                 break;
             }
             false_feas_strikes = if verified { 0 } else { false_feas_strikes + 1 };
@@ -456,12 +470,17 @@ pub fn try_local_mip(
             continue;
         }
 
-        if st.unsat.len() < st.min_unsat {
-            st.min_unsat = st.unsat.len();
-            st.last_progress_effort = st.effort;
+        if st.unsat.len() < st.track.min_unsat {
+            st.track.min_unsat = st.unsat.len();
+            st.track.last_progress_effort = st.track.effort;
         }
         let max_restarts = if best.is_some() { 3 } else { 8 };
-        if st.effort.saturating_sub(st.last_progress_effort) >= stall_limit {
+        if st
+            .track
+            .effort
+            .saturating_sub(st.track.last_progress_effort)
+            >= stall_limit
+        {
             restart_idx += 1;
             if restart_idx >= max_restarts {
                 break;
@@ -501,9 +520,9 @@ struct MoveEval {
 #[inline]
 fn is_tabu(st: &LocalMipState, j: usize, delta: f64) -> bool {
     if delta > 0.0 {
-        st.move_idx < st.allow_inc[j]
+        st.track.move_idx < st.tabu.inc[j]
     } else {
-        st.move_idx < st.allow_dec[j]
+        st.track.move_idx < st.tabu.dec[j]
     }
 }
 
@@ -541,16 +560,16 @@ fn eval_move_score(
     new_val: f64,
 ) -> MoveEval {
     let delta = new_val - st.x[j];
-    let s = model.col_starts[j];
-    let e = model.col_starts[j + 1];
+    let s = model.csc.starts[j];
+    let e = model.csc.starts[j + 1];
     let mut hard = 0.0_f64;
     let mut made = 0usize;
     let mut broke = 0usize;
 
     for pos in s..e {
-        let row = model.col_rows[pos];
+        let row = model.csc.rows[pos];
         let old_g = st.gap[row];
-        let new_g = old_g + model.col_vals[pos] * delta;
+        let new_g = old_g + model.csc.vals[pos] * delta;
         let was_sat = old_g <= HALF_ROW_TOL;
         let now_sat = new_g <= HALF_ROW_TOL;
         if !was_sat && now_sat {
@@ -570,7 +589,7 @@ fn eval_move_score(
         }
     }
 
-    let delta_obj = model.cost[j] * delta;
+    let delta_obj = model.obj.cost[j] * delta;
     if let Some(bound) = st.obj_bound {
         let old_ok = st.cur_obj <= bound;
         let new_ok = st.cur_obj + delta_obj <= bound;
@@ -587,7 +606,7 @@ fn eval_move_score(
     st.charge((e - s).max(1) as u64);
     MoveEval {
         hard_score: hard,
-        obj_tie: -delta_obj / model.max_abs_cost,
+        obj_tie: -delta_obj / model.obj.max_abs,
         achieves_feas: broke == 0 && made >= st.unsat.len(),
     }
 }
@@ -613,8 +632,8 @@ fn is_better_candidate(cand: (usize, MoveEval), cur: Option<(usize, f64, MoveEva
     false
 }
 
-pub(super) fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
-    let n_obj = model.obj_vars.len();
+fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
+    let n_obj = model.obj.vars.len();
     if n_obj == 0 {
         return false;
     }
@@ -623,11 +642,11 @@ pub(super) fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
 
     for idx in 0..samples {
         let col = if n_obj <= BMS_OBJ_WINDOW {
-            model.obj_vars[idx]
+            model.obj.vars[idx]
         } else {
-            model.obj_vars[st.rng.gen_range(n_obj)]
+            model.obj.vars[st.rng.gen_range(n_obj)]
         };
-        let cost = model.cost[col];
+        let cost = model.obj.cost[col];
         let xj = st.x[col];
         let inc = cost < 0.0;
         let mut limit = if inc {
@@ -638,11 +657,11 @@ pub(super) fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
         if !limit.is_finite() || limit <= 1e-9 {
             continue;
         }
-        let col_start = model.col_starts[col];
-        let col_end = model.col_starts[col + 1];
+        let col_start = model.csc.starts[col];
+        let col_end = model.csc.starts[col + 1];
         for pos in col_start..col_end {
-            let coeff = model.col_vals[pos];
-            let slack = (-st.gap[model.col_rows[pos]]).max(0.0);
+            let coeff = model.csc.vals[pos];
+            let slack = (-st.gap[model.csc.rows[pos]]).max(0.0);
             if inc && coeff > COEFF_EPS {
                 limit = limit.min(slack / coeff);
             } else if !inc && coeff < -COEFF_EPS {
@@ -688,7 +707,7 @@ fn propose_breakthrough_val(
     cur_obj: f64,
     target_obj: f64,
 ) -> Option<f64> {
-    let c = model.cost[j];
+    let c = model.obj.cost[j];
     let inc = c < 0.0;
     let raw_step = if cur_obj > target_obj {
         (target_obj - cur_obj) / c
@@ -732,8 +751,8 @@ fn propose_breakthrough_val(
     Some(candidate)
 }
 
-pub(super) fn breakthrough_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
-    let n_obj = model.obj_vars.len();
+fn breakthrough_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
+    let n_obj = model.obj.vars.len();
     if n_obj == 0 {
         return false;
     }
@@ -749,27 +768,27 @@ pub(super) fn breakthrough_move(model: &HalfRowModel, st: &mut LocalMipState) ->
 
     for idx in 0..samples {
         let j = if n_obj <= BMS_OBJ_WINDOW {
-            model.obj_vars[idx]
+            model.obj.vars[idx]
         } else {
-            model.obj_vars[st.rng.gen_range(n_obj)]
+            model.obj.vars[st.rng.gen_range(n_obj)]
         };
         let xj = st.x[j];
         let Some(new_val) = propose_breakthrough_val(model, j, xj, st.cur_obj, target_obj) else {
             continue;
         };
         let delta = new_val - xj;
-        let s = model.col_starts[j];
-        let e = model.col_starts[j + 1];
+        let s = model.csc.starts[j];
+        let e = model.csc.starts[j + 1];
         let mut break_pen = 0.0_f64;
         for pos in s..e {
-            let row = model.col_rows[pos];
-            let new_g = st.gap[row] + model.col_vals[pos] * delta;
+            let row = model.csc.rows[pos];
+            let new_g = st.gap[row] + model.csc.vals[pos] * delta;
             if new_g > HALF_ROW_TOL {
                 break_pen += st.w[row];
             }
         }
         st.charge((e - s).max(1) as u64);
-        let gain = (-model.cost[j] * delta) / model.max_abs_cost;
+        let gain = (-model.obj.cost[j] * delta) / model.obj.max_abs;
         let score = gain / (1.0 + break_pen);
         let upd = |slot: &mut Option<(usize, f64, f64)>| {
             if slot.is_none_or(|(bj, _, bs)| {
@@ -800,8 +819,8 @@ fn scan_row_tight_moves(
     allow_tabu: bool,
     best: &mut Option<(usize, f64, MoveEval)>,
 ) {
-    let s = model.row_starts[row];
-    let e = model.row_starts[row + 1];
+    let s = model.csr.starts[row];
+    let e = model.csr.starts[row + 1];
     let rlen = e - s;
     if rlen == 0 || *op_budget == 0 {
         return;
@@ -814,8 +833,8 @@ fn scan_row_tight_moves(
         } else {
             s + st.rng.gen_range(rlen)
         };
-        let j = model.row_cols[pos];
-        let a = model.row_vals[pos];
+        let j = model.csr.cols[pos];
+        let a = model.csr.vals[pos];
         let Some(new_val) = propose_tight_val(model, st.x[j], gap_i, a, j) else {
             continue;
         };
@@ -907,8 +926,8 @@ fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Optio
             break;
         }
         let row = st.unsat[st.rng.gen_range(n_unsat)];
-        let s = model.row_starts[row];
-        let e = model.row_starts[row + 1];
+        let s = model.csr.starts[row];
+        let e = model.csr.starts[row + 1];
         let rlen = e - s;
         let probes = rlen.min(64).min(ops);
         let gap_i = st.gap[row];
@@ -918,8 +937,8 @@ fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Optio
             } else {
                 s + st.rng.gen_range(rlen)
             };
-            let j = model.row_cols[pos];
-            let a = model.row_vals[pos];
+            let j = model.csr.cols[pos];
+            let a = model.csr.vals[pos];
             let Some(new_val) = propose_tight_val(model, st.x[j], gap_i, a, j) else {
                 continue;
             };
@@ -940,7 +959,7 @@ fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Optio
     best_nt.or(best_any).map(|(j, val, _)| (j, val))
 }
 
-pub(super) fn tight_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
+fn tight_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
     if let Some((j, val)) = try_unsat_tight_moves(model, st) {
         st.apply_move(model, j, val);
         return true;
@@ -964,29 +983,44 @@ const MAX_WEIGHT: f64 = 1e8;
 const BOUND_EPS: f64 = 1e-12;
 
 #[derive(Debug)]
-pub(super) struct HalfRowModel {
-    pub(super) num_cols: usize,
-    pub(super) num_rows: usize,
-    pub(super) lb: Vec<f64>,
-    pub(super) ub: Vec<f64>,
-    pub(super) is_int: Vec<bool>,
-    pub(super) is_fixed: Vec<bool>,
-    pub(super) has_continuous: bool,
-    pub(super) cost: Vec<f64>,
-    pub(super) obj_offset: f64,
-    pub(super) max_abs_cost: f64,
-    pub(super) obj_vars: Vec<usize>,
-    pub(super) rhs: Vec<f64>,
-    pub(super) row_starts: Vec<usize>,
-    pub(super) row_cols: Vec<usize>,
-    pub(super) row_vals: Vec<f64>,
-    pub(super) col_starts: Vec<usize>,
-    pub(super) col_rows: Vec<usize>,
-    pub(super) col_vals: Vec<f64>,
+struct HalfRowObj {
+    cost: Vec<f64>,
+    offset: f64,
+    max_abs: f64,
+    vars: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct HalfRowCsr {
+    rhs: Vec<f64>,
+    starts: Vec<usize>,
+    cols: Vec<usize>,
+    vals: Vec<f64>,
+}
+
+#[derive(Debug)]
+struct HalfRowCsc {
+    starts: Vec<usize>,
+    rows: Vec<usize>,
+    vals: Vec<f64>,
+}
+
+#[derive(Debug)]
+struct HalfRowModel {
+    num_cols: usize,
+    num_rows: usize,
+    lb: Vec<f64>,
+    ub: Vec<f64>,
+    is_int: Vec<bool>,
+    is_fixed: Vec<bool>,
+    has_continuous: bool,
+    obj: HalfRowObj,
+    csr: HalfRowCsr,
+    csc: HalfRowCsc,
 }
 
 impl HalfRowModel {
-    pub(super) fn from_lp(reduced: &MipProblem, lp: &LpProblem) -> Option<Self> {
+    fn from_lp(reduced: &MipProblem, lp: &LpProblem) -> Option<Self> {
         let num_cols = lp.num_cols;
         if num_cols == 0 || lp.num_rows == 0 || reduced.num_vars() != num_cols {
             return None;
@@ -1014,7 +1048,7 @@ impl HalfRowModel {
             is_fixed.push(fixed_j);
         }
 
-        let mut csr = HalfRowCsrBuilder::with_capacity(num_cols, lp.num_rows, lp.row_vals.len());
+        let mut csr = HalfRowCsr::with_capacity(lp.num_rows, lp.row_vals.len());
         for r in 0..lp.num_rows {
             let (s, e) = (lp.row_starts[r], lp.row_starts[r + 1]);
             if s == e {
@@ -1032,7 +1066,8 @@ impl HalfRowModel {
         if num_rows == 0 {
             return None;
         }
-        let (col_starts, col_rows, col_vals) = csr.build_csc(num_cols, num_rows);
+        let (col_starts, col_rows, col_vals) =
+            csr_to_csc(num_rows, num_cols, &csr.starts, &csr.cols, &csr.vals);
 
         Some(Self {
             num_cols,
@@ -1042,79 +1077,47 @@ impl HalfRowModel {
             is_int,
             is_fixed,
             has_continuous,
-            cost: lp.obj.clone(),
-            obj_offset: lp.min_obj_offset,
-            max_abs_cost,
-            obj_vars,
-            rhs: csr.rhs,
-            row_starts: csr.row_starts,
-            row_cols: csr.row_cols,
-            row_vals: csr.row_vals,
-            col_starts,
-            col_rows,
-            col_vals,
+            obj: HalfRowObj {
+                cost: lp.obj.clone(),
+                offset: lp.min_obj_offset,
+                max_abs: max_abs_cost,
+                vars: obj_vars,
+            },
+            csr,
+            csc: HalfRowCsc {
+                starts: col_starts,
+                rows: col_rows,
+                vals: col_vals,
+            },
         })
     }
 }
 
-struct HalfRowCsrBuilder {
-    rhs: Vec<f64>,
-    row_starts: Vec<usize>,
-    row_cols: Vec<usize>,
-    row_vals: Vec<f64>,
-    col_counts: Vec<usize>,
-}
-
-impl HalfRowCsrBuilder {
-    fn with_capacity(num_cols: usize, orig_rows: usize, orig_nnz: usize) -> Self {
-        let mut row_starts = Vec::with_capacity(orig_rows * 2 + 1);
-        row_starts.push(0);
+impl HalfRowCsr {
+    fn with_capacity(orig_rows: usize, orig_nnz: usize) -> Self {
+        let mut starts = Vec::with_capacity(orig_rows * 2 + 1);
+        starts.push(0);
         Self {
             rhs: Vec::with_capacity(orig_rows * 2),
-            row_starts,
-            row_cols: Vec::with_capacity(orig_nnz * 2),
-            row_vals: Vec::with_capacity(orig_nnz * 2),
-            col_counts: vec![0usize; num_cols],
+            starts,
+            cols: Vec::with_capacity(orig_nnz * 2),
+            vals: Vec::with_capacity(orig_nnz * 2),
         }
     }
 
     fn push_row(&mut self, cols: &[usize], vals: &[f64], sign: f64, bound: f64) {
-        let before = self.row_cols.len();
+        let before = self.cols.len();
         for (&c, &v) in cols.iter().zip(vals.iter()) {
             let coeff = sign * v;
             if coeff.abs() > COEFF_EPS {
-                self.row_cols.push(c);
-                self.row_vals.push(coeff);
-                self.col_counts[c] += 1;
+                self.cols.push(c);
+                self.vals.push(coeff);
             }
         }
-        if self.row_cols.len() > before {
+        if self.cols.len() > before {
             self.rhs.push(bound);
-            self.row_starts.push(self.row_cols.len());
+            self.starts.push(self.cols.len());
         }
-    }
-
-    fn build_csc(&self, num_cols: usize, num_rows: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
-        let mut col_starts = Vec::with_capacity(num_cols + 1);
-        let mut acc = 0usize;
-        col_starts.push(0);
-        for &cnt in &self.col_counts {
-            acc += cnt;
-            col_starts.push(acc);
-        }
-        let mut col_rows = vec![0usize; acc];
-        let mut col_vals = vec![0.0_f64; acc];
-        let mut cursor = col_starts[..num_cols].to_vec();
-        for r in 0..num_rows {
-            for pos in self.row_starts[r]..self.row_starts[r + 1] {
-                let c = self.row_cols[pos];
-                let dst = cursor[c];
-                col_rows[dst] = r;
-                col_vals[dst] = self.row_vals[pos];
-                cursor[c] = dst + 1;
-            }
-        }
-        (col_starts, col_rows, col_vals)
     }
 }
 
@@ -1156,7 +1159,7 @@ fn snap_to_domain(raw: f64, lb: f64, ub: f64, is_int: bool) -> f64 {
     }
 }
 
-pub(super) fn restart_cost_seed(lb: f64, ub: f64, cost: f64, rng: &mut SplitMix64) -> f64 {
+fn restart_cost_seed(lb: f64, ub: f64, cost: f64, rng: &mut SplitMix64) -> f64 {
     if rng.gen_range(4) == 0 && lb.is_finite() && ub.is_finite() && (ub - lb) <= 1e6 {
         let frac = (rng.next_u64() & 0xFFFF) as f64 / 65535.0;
         return lb + frac * (ub - lb);
@@ -1170,12 +1173,7 @@ pub(super) fn restart_cost_seed(lb: f64, ub: f64, cost: f64, rng: &mut SplitMix6
     }
 }
 
-pub(super) fn restart_random_seed(
-    lb: f64,
-    ub: f64,
-    init_v: Option<f64>,
-    rng: &mut SplitMix64,
-) -> f64 {
+fn restart_random_seed(lb: f64, ub: f64, init_v: Option<f64>, rng: &mut SplitMix64) -> f64 {
     if lb.is_finite() && ub.is_finite() && (ub - lb) <= 1e6 {
         let frac = (rng.next_u64() & 0xFFFF) as f64 / 65535.0;
         lb + frac * (ub - lb)
