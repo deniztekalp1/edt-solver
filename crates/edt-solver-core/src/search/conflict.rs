@@ -63,10 +63,7 @@ impl WatchState {
         let n = store.num_cols();
         if self.epoch != store.epoch || self.watches.len() != n {
             if self.watches.len() == n {
-                for slot in &mut self.watches {
-                    slot[0].clear();
-                    slot[1].clear();
-                }
+                clear_lit_slots(&mut self.watches);
             } else {
                 self.watches = vec![[Vec::new(), Vec::new()]; n];
             }
@@ -216,6 +213,7 @@ pub(super) struct ConflictPool {
     gen_act_inc: f64,
     max_clauses: usize,
     max_gen_clauses: usize,
+    total_learned: usize,
 }
 
 impl ConflictPool {
@@ -237,6 +235,7 @@ impl ConflictPool {
             gen_act_inc: 1.0,
             max_clauses,
             max_gen_clauses: MAX_GEN_CLAUSES,
+            total_learned: 0,
         }
     }
 
@@ -245,6 +244,9 @@ impl ConflictPool {
     }
     pub(super) fn gen_len(&self) -> usize {
         self.store.gen_clauses.len()
+    }
+    pub(super) fn total_learned(&self) -> usize {
+        self.total_learned
     }
     pub(super) fn max_clauses(&self) -> usize {
         self.max_clauses
@@ -452,22 +454,13 @@ impl ConflictPool {
     fn clear_binary_indices(&mut self) {
         self.store.clauses.clear();
         self.store.clause_activity.clear();
-        for s in &mut self.store.by_first_lit {
-            s[0].clear();
-            s[1].clear();
-        }
-        for s in &mut self.store.bin_watches {
-            s[0].clear();
-            s[1].clear();
-        }
+        clear_lit_slots(&mut self.store.by_first_lit);
+        clear_lit_slots(&mut self.store.bin_watches);
         self.store.epoch = self.store.epoch.wrapping_add(1);
         self.watches.epoch = self.store.epoch;
         self.watches.synced_len = 0;
         self.watches.watch_pos.clear();
-        for s in &mut self.watches.watches {
-            s[0].clear();
-            s[1].clear();
-        }
+        clear_lit_slots(&mut self.watches.watches);
     }
 
     pub(super) fn add_clause(&mut self, mut lits: Vec<(u32, bool)>) -> bool {
@@ -499,6 +492,7 @@ impl ConflictPool {
         let act = self.clause_act_inc;
         self.clause_act_inc *= 1.05;
         self.push_indexed_clause(lits, act);
+        self.total_learned = self.total_learned.saturating_add(1);
         true
     }
 
@@ -517,15 +511,11 @@ impl ConflictPool {
         {
             return false;
         }
-        let mut bin_lits = Vec::with_capacity(lits.len());
-        if lits.iter().all(|l| {
-            if let Some(bl) = l.to_bin_nogood(reduced) {
-                bin_lits.push(bl);
-                true
-            } else {
-                false
-            }
-        }) {
+        if let Some(bin_lits) = lits
+            .iter()
+            .map(|l| l.to_bin_nogood(reduced))
+            .collect::<Option<Vec<_>>>()
+        {
             return self.add_clause(bin_lits);
         }
         if let Some(dup_gid) = self.find_duplicate_gen_clause(&lits) {
@@ -549,6 +539,7 @@ impl ConflictPool {
             activity: act,
             lbd: lbd.max(1),
         });
+        self.total_learned = self.total_learned.saturating_add(1);
         true
     }
 
@@ -609,10 +600,7 @@ impl ConflictPool {
         kept.sort_by_key(|a| a.lits.len());
 
         self.store.gen_clauses.clear();
-        for s in &mut self.store.gen_col_clauses {
-            s[0].clear();
-            s[1].clear();
-        }
+        clear_lit_slots(&mut self.store.gen_col_clauses);
         for cl in kept {
             let gid = self.store.gen_clauses.len();
             for lit in &cl.lits {
@@ -620,6 +608,13 @@ impl ConflictPool {
             }
             self.store.gen_clauses.push(cl);
         }
+    }
+}
+
+fn clear_lit_slots<T>(slots: &mut [[Vec<T>; 2]]) {
+    for s in slots {
+        s[0].clear();
+        s[1].clear();
     }
 }
 
@@ -824,5 +819,109 @@ mod tests {
             &mut pool
         ));
         assert_eq!(ub[1], 0.0, "c_bin must force x1 = 0 when x0 = 1");
+    }
+
+    #[test]
+    fn total_learned_is_monotonic_across_compaction_and_counts_binary_and_gen_clauses() {
+        let mut pool = ConflictPool::with_max_clauses(20, 4);
+        assert_eq!(pool.total_learned(), 0);
+
+        let bin_clauses = [
+            vec![(0, true), (1, true), (2, true), (3, true)],
+            vec![(0, false), (1, true), (4, true), (5, true)],
+            vec![(2, false), (3, true), (6, true), (7, true)],
+            vec![(4, false), (5, true), (8, true), (9, true)],
+            vec![(6, false), (7, true), (10, true), (11, true)],
+            vec![(8, false), (9, true), (12, true), (13, true)],
+            vec![(10, false), (11, true), (14, true), (15, true)],
+        ];
+        for (i, cl) in bin_clauses.iter().enumerate() {
+            assert!(pool.add_clause(cl.clone()));
+            assert_eq!(pool.total_learned(), i + 1);
+            assert!(pool.len() <= 4);
+        }
+        assert!(
+            pool.len() < pool.total_learned(),
+            "binary pool compaction must evict clauses without reducing total_learned"
+        );
+        let count_after_bin = pool.total_learned();
+        assert!(!pool.add_clause(vec![(10, false), (11, true), (14, true), (15, true)]));
+        assert_eq!(pool.total_learned(), count_after_bin);
+
+        let vars: Vec<Variable> = (0..20)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: if j < 2 {
+                    VarType::Binary
+                } else {
+                    VarType::Integer
+                },
+                lb: 0.0,
+                ub: if j < 2 { 1.0 } else { 1000.0 },
+                obj: 0.0,
+            })
+            .collect();
+        let mip = MipProblem::new(
+            "gen_total_learned_test".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            Vec::new(),
+        );
+
+        let bin_via_gen = vec![
+            BoundDisjLit {
+                col: 0,
+                is_lower: false,
+                bound: 0.0,
+            },
+            BoundDisjLit {
+                col: 1,
+                is_lower: true,
+                bound: 1.0,
+            },
+        ];
+        assert!(pool.add_gen_clause(&mip, bin_via_gen, 2));
+        assert_eq!(pool.total_learned(), count_after_bin + 1);
+        assert_eq!(pool.gen_len(), 0);
+
+        let start_total = pool.total_learned();
+        let n_gen = MAX_GEN_CLAUSES + 5;
+        for k in 1..=n_gen {
+            let lits = vec![
+                BoundDisjLit {
+                    col: 2,
+                    is_lower: true,
+                    bound: k as f64,
+                },
+                BoundDisjLit {
+                    col: 3,
+                    is_lower: false,
+                    bound: (1000 - k) as f64,
+                },
+            ];
+            assert!(pool.add_gen_clause(&mip, lits, 2));
+            assert_eq!(pool.total_learned(), start_total + k);
+        }
+        assert!(
+            pool.gen_len() < n_gen,
+            "general pool compaction must evict clauses while total_learned stays monotonic"
+        );
+        let final_total = pool.total_learned();
+        let dup_gen = vec![
+            BoundDisjLit {
+                col: 2,
+                is_lower: true,
+                bound: n_gen as f64,
+            },
+            BoundDisjLit {
+                col: 3,
+                is_lower: false,
+                bound: (1000 - n_gen) as f64,
+            },
+        ];
+        assert!(!pool.add_gen_clause(&mip, dup_gen, 2));
+        assert_eq!(pool.total_learned(), final_total);
     }
 }
