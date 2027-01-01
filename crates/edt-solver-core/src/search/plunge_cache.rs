@@ -98,7 +98,7 @@ impl TreeState<'_, '_> {
             && self.inc.min_obj().map(f64::to_bits) == snap.inc_min_obj_bits
             && !self.prop.symmetry.has_node_lex_symmetry()
             && !self.prop.fbbt.trail.is_levels_ready()
-            && self.prop.fbbt.trail.num_cols() == self.root_lb.len()
+            && self.prop.fbbt.trail.num_cols() == self.model.root_lb.len()
     }
 
     pub(super) fn arm_plunge_cache(
@@ -131,8 +131,8 @@ impl TreeState<'_, '_> {
             if !apply_suffix_bounds_trailed(
                 &self.buf.node_changes_buf,
                 cache.parent_chain.len() as u32,
-                &mut self.node_lb,
-                &mut self.node_ub,
+                &mut self.buf.node_lb,
+                &mut self.buf.node_ub,
                 &mut self.prop.fbbt.trail,
             ) {
                 return NodeBoundsInit::DirectInfeasible {
@@ -148,11 +148,11 @@ impl TreeState<'_, '_> {
         node.bound_changes
             .materialize_into(&mut self.buf.node_changes_buf);
         if !apply_node_bounds_trailed(
-            &self.root_lb,
-            &self.root_ub,
+            &self.model.root_lb,
+            &self.model.root_ub,
             &self.buf.node_changes_buf,
-            &mut self.node_lb,
-            &mut self.node_ub,
+            &mut self.buf.node_lb,
+            &mut self.buf.node_ub,
             &mut self.prop.fbbt.trail,
         ) {
             return NodeBoundsInit::DirectInfeasible { from_cutoff: false };
@@ -184,8 +184,8 @@ impl TreeState<'_, '_> {
         }
         let prop_mark = ProfileMark::start();
         let fbbt_ok = self.prop.fbbt.propagate_trailed_tracked(
-            (&self.reduced, &self.cuts.lp_epoch.lp),
-            (&mut self.node_lb, &mut self.node_ub),
+            (&self.model.reduced, &self.cuts.lp_epoch.lp),
+            (&mut self.buf.node_lb, &mut self.buf.node_ub),
             &self.buf.node_changes_buf,
             &mut self.prop.conflicts,
             track_obj.then_some(self.prop.obj_prop.model.as_ref()),
@@ -205,12 +205,12 @@ impl TreeState<'_, '_> {
         if ran_symmetry {
             let sym_mark = ProfileMark::start();
             let sym_ok = self.prop.symmetry.propagate_node(
-                &self.reduced,
+                &self.model.reduced,
                 &self.cuts.lp_epoch.lp,
                 &mut self.prop.fbbt,
                 &mut self.prop.conflicts,
-                (&mut self.node_lb, &mut self.node_ub),
-                (dbg_in_node, env.debug_sol, &self.map.reduced_to_orig),
+                (&mut self.buf.node_lb, &mut self.buf.node_ub),
+                (dbg_in_node, env.debug_sol, &self.model.map.reduced_to_orig),
             );
             self.metrics
                 .profiler
@@ -246,10 +246,10 @@ impl TreeState<'_, '_> {
         let mut cutoff_tightened = parent_cutoff_tightened;
         if !skip_linear_obj {
             let out = self.prop.fbbt.propagate_objective_phase(
-                (&self.reduced, &self.cuts.lp_epoch.lp),
+                (&self.model.reduced, &self.cuts.lp_epoch.lp),
                 &self.prop.obj_prop.model,
                 cutoff,
-                (&mut self.node_lb, &mut self.node_ub),
+                (&mut self.buf.node_lb, &mut self.buf.node_ub),
                 (store, watches),
                 ObjPhaseOpts::full_node(self.cuts.lp_epoch.lp.num_rows, !ran_symmetry, true),
             );
@@ -274,9 +274,9 @@ impl TreeState<'_, '_> {
             && !graph.is_empty()
         {
             let clq_out = propagate_clique_obj_at_node(
-                (&self.reduced, &self.cuts.lp_epoch.lp),
+                (&self.model.reduced, &self.cuts.lp_epoch.lp),
                 (&self.prop.obj_prop.model, graph, cutoff),
-                (&mut self.node_lb, &mut self.node_ub),
+                (&mut self.buf.node_lb, &mut self.buf.node_ub),
                 &mut self.prop.fbbt,
                 (store, watches),
                 true,
@@ -554,18 +554,18 @@ mod tests {
             let snap_i = step_prop(&env_inc, &mut st_inc, node, idx > 0);
             let snap_f = step_prop(&env_full, &mut st_full, node, false);
             assert_eq!(snap_i.cutoff_tightened, snap_f.cutoff_tightened);
-            assert_eq!(st_inc.node_lb, st_full.node_lb);
-            assert_eq!(st_inc.node_ub, st_full.node_ub);
+            assert_eq!(st_inc.buf.node_lb, st_full.buf.node_lb);
+            assert_eq!(st_inc.buf.node_ub, st_full.buf.node_ub);
             st_inc.arm_plunge_cache(node.id, &node.bound_changes, snap_i);
         }
-        assert!((st_inc.node_lb[1] - 1.0).abs() < 1e-9);
-        assert!(st_inc.node_ub[2].abs() < 1e-9);
-        assert!(st_inc.node_ub[4].abs() < 1e-9);
-        assert!(st_inc.node_ub[5].abs() < 1e-9);
-        assert!((st_inc.node_lb[6] - 1.0).abs() < 1e-9);
-        assert!((st_inc.node_ub[6] - 1.0).abs() < 1e-9);
-        assert!((st_inc.node_lb[7] - 2.0).abs() < 1e-9);
-        assert!((st_inc.node_ub[7] - 4.0).abs() < 1e-9);
+        assert!((st_inc.buf.node_lb[1] - 1.0).abs() < 1e-9);
+        assert!(st_inc.buf.node_ub[2].abs() < 1e-9);
+        assert!(st_inc.buf.node_ub[4].abs() < 1e-9);
+        assert!(st_inc.buf.node_ub[5].abs() < 1e-9);
+        assert!((st_inc.buf.node_lb[6] - 1.0).abs() < 1e-9);
+        assert!((st_inc.buf.node_ub[6] - 1.0).abs() < 1e-9);
+        assert!((st_inc.buf.node_lb[7] - 2.0).abs() < 1e-9);
+        assert!((st_inc.buf.node_ub[7] - 4.0).abs() < 1e-9);
     }
 
     #[test]
@@ -592,7 +592,7 @@ mod tests {
         let snap1 = step_prop(&env_inc, &mut st_inc, &n1, false);
         st_inc.arm_plunge_cache(n1.id, &n1.bound_changes, snap1);
         let snap2 = step_prop(&env_inc, &mut st_inc, &n2, true);
-        assert!((st_inc.node_lb[4] - 1.0).abs() < 1e-9);
+        assert!((st_inc.buf.node_lb[4] - 1.0).abs() < 1e-9);
         st_inc.arm_plunge_cache(n2.id, &n2.bound_changes, snap2);
 
         let init3 = st_inc.init_serial_node_bounds(&n3);
@@ -606,10 +606,10 @@ mod tests {
         ));
 
         let mut pool = ConflictPool::new(prob.num_vars());
-        let (mut rlb, mut rub) = (st_inc.root_lb.clone(), st_inc.root_ub.clone());
+        let (mut rlb, mut rub) = (st_inc.model.root_lb.clone(), st_inc.model.root_ub.clone());
         let model = ConflictModel {
-            reduced: &st_inc.reduced,
-            map: &st_inc.map,
+            reduced: &st_inc.model.reduced,
+            map: &st_inc.model.map,
             lp: &st_inc.cuts.lp_epoch.lp,
             debug_sol: Some(&dbg),
         };
@@ -617,7 +617,7 @@ mod tests {
             &model,
             &mut rlb,
             &mut rub,
-            (&st_inc.node_lb, &st_inc.node_ub),
+            (&st_inc.buf.node_lb, &st_inc.buf.node_ub),
             &mut st_inc.prop.fbbt.trail,
             &mut pool,
         );
@@ -633,8 +633,8 @@ mod tests {
         let osnap1 = step_prop(&env_inc, &mut st_inc, &n1, false);
         let osnap1_f = step_prop(&env_full, &mut st_full, &n1, false);
         assert_eq!(osnap1.cutoff_tightened, osnap1_f.cutoff_tightened);
-        assert_eq!(st_inc.node_lb, st_full.node_lb);
-        assert_eq!(st_inc.node_ub, st_full.node_ub);
+        assert_eq!(st_inc.buf.node_lb, st_full.buf.node_lb);
+        assert_eq!(st_inc.buf.node_ub, st_full.buf.node_ub);
         st_inc.arm_plunge_cache(n1.id, &n1.bound_changes, osnap1);
 
         let n2_obj = mk_node(30, Some(10), 2, c1.push_one(mk_bc(3, true, 1.0, false)));
@@ -760,7 +760,7 @@ mod tests {
         assert_eq!(extra.len(), 1);
         assert_eq!(extra[0].col, 3);
         assert!(extra[0].from_rc_fix);
-        assert!(st.node_ub[3].abs() < 1e-9);
+        assert!(st.buf.node_ub[3].abs() < 1e-9);
         // Because `extra` is non-empty, `apply_serial_branch_decision` leaves `plunge_cache`
         // unarmed (`None`), so the child cleanly runs full root-to-node propagation.
         let c_rc_chain = p_chain
@@ -771,7 +771,7 @@ mod tests {
             st.init_serial_node_bounds(&c_rc_node),
             NodeBoundsInit::Full
         ));
-        assert!(st.node_ub[3].abs() < 1e-9);
-        assert!((st.node_lb[4] - 1.0).abs() < 1e-9);
+        assert!(st.buf.node_ub[3].abs() < 1e-9);
+        assert!((st.buf.node_lb[4] - 1.0).abs() < 1e-9);
     }
 }

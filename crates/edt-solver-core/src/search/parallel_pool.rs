@@ -157,12 +157,12 @@ pub(super) fn collect_worker_cut_obs(
 }
 
 pub(super) fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
-    if env.config.verbose && st.nodes_processed >= st.ctrl.last_log_nodes + 500 {
-        st.ctrl.last_log_nodes = (st.nodes_processed / 500) * 500;
+    if env.config.verbose && st.ctrl.nodes_processed >= st.ctrl.last_log_nodes + 500 {
+        st.ctrl.last_log_nodes = (st.ctrl.nodes_processed / 500) * 500;
         let cur_dual = st.current_dual_bound(None);
         println!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
-            st.nodes_processed,
+            st.ctrl.nodes_processed,
             st.total_open_nodes(),
             st.lp().to_orig_obj(cur_dual),
             st.inc.orig_obj(),
@@ -455,13 +455,13 @@ fn compute_sep_capture(env: &TreeEnv<'_>, st: &TreeState<'_, '_>) -> SepCaptureM
             .cuts
             .tree_cuts
             .sep
-            .has_round_budget(st.nodes_processed, cur_work);
+            .has_round_budget(st.ctrl.nodes_processed, cur_work);
     let fresh_due = slots.fresh > 0
         && st
             .cuts
             .tree_cuts
             .fresh
-            .has_round_budget(st.nodes_processed, cur_work);
+            .has_round_budget(st.ctrl.nodes_processed, cur_work);
     if fresh_due
         && env
             .config
@@ -491,8 +491,8 @@ pub(super) fn dispatch_tree_round(
         st.worker_dual_proof_max_len(),
     );
     let lp_epoch = Arc::clone(&st.cuts.lp_epoch);
-    let (reduced, map, int_vars) = (&st.reduced, &st.map, &st.meta.int_vars);
-    let (root_lb, root_ub, conflicts) = (&st.root_lb, &st.root_ub, &st.prop.conflicts);
+    let (reduced, map, int_vars) = (&st.model.reduced, &st.model.map, &st.model.int_vars);
+    let (root_lb, root_ub, conflicts) = (&st.model.root_lb, &st.model.root_ub, &st.prop.conflicts);
     let Some(par) = st.exec.parallel_mut() else {
         return ((0..inputs.len()).map(|_| None).collect(), true);
     };

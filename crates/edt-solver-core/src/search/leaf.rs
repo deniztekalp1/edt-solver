@@ -284,7 +284,7 @@ fn tighten_root_dual(st: &mut RootState<'_, '_>, restart_idx: u32, dual: f64) {
         (true, Some(bm)) => dual.min(bm),
         _ => dual,
     };
-    st.root_min_dual = st.root_min_dual.max(valid_dual);
+    st.dual.min_dual = st.dual.min_dual.max(valid_dual);
 }
 
 fn finish_root_pruned(
@@ -701,9 +701,11 @@ mod tests {
             inc: IncumbentTracker::default(),
             metrics: SearchMetrics::start(),
             trace: &mut trace_log,
-            root_min_dual: f64::NEG_INFINITY,
-            reduced_obj_lattice: None,
-            certified_root_min_dual: None,
+            dual: crate::search::root::RootDualState {
+                min_dual: f64::NEG_INFINITY,
+                obj_lattice: None,
+                certified_min_dual: None,
+            },
             debug_sol: None,
             cut: crate::search::root::RootCutDualState::new(false, None),
         };

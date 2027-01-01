@@ -45,8 +45,8 @@ pub(super) fn root_heur_ctx(
     st: &RootState<'_, '_>,
     iter: &RootIterData,
 ) -> HeurRecordCtx {
-    let dual = if st.root_min_dual.is_finite() {
-        Some(iter.lp.to_orig_obj(st.root_min_dual))
+    let dual = if st.dual.min_dual.is_finite() {
+        Some(iter.lp.to_orig_obj(st.dual.min_dual))
     } else {
         iter.root_sol
             .safe_dual_bound
@@ -271,7 +271,7 @@ fn run_root_dive_loop(
         let cur_tight_inc = st
             .inc
             .min_obj()
-            .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
+            .is_some_and(|bm| relative_gap(bm, st.dual.min_dual) <= 0.05);
         match policy {
             DiveStopPolicy::StopOnFirstIncAndTwoMisses => {
                 if zero_yield >= 2 || (stop_on_first_inc && st.inc.min_obj().is_some()) {
@@ -321,7 +321,7 @@ fn run_root_diving_phase(
     let has_tight_inc = st
         .inc
         .min_obj()
-        .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
+        .is_some_and(|bm| relative_gap(bm, st.dual.min_dual) <= 0.05);
     let modes: &[DiveMode] = match (restart_idx == 0, has_tight_inc) {
         (true, true) => &[
             DiveMode::Fractional,
@@ -604,7 +604,7 @@ fn run_budgeted_feas_jump(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, iter: &
         && st
             .inc
             .min_obj()
-            .is_none_or(|best_min| (best_min - st.root_min_dual) > 0.05 * (1.0 + best_min.abs()));
+            .is_none_or(|best_min| (best_min - st.dual.min_dual) > 0.05 * (1.0 + best_min.abs()));
     if !need_fj || env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
     }

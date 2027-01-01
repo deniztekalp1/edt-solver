@@ -213,13 +213,13 @@ fn record_tree_sep_outcomes(
         st.cuts
             .tree_cuts
             .sep
-            .record_outcome(depth, st.nodes_processed, work, productive);
+            .record_outcome(depth, st.ctrl.nodes_processed, work, productive);
     }
     if let Some((work, productive)) = ran_fresh {
         st.cuts
             .tree_cuts
             .fresh
-            .record_outcome(depth, st.nodes_processed, work, productive);
+            .record_outcome(depth, st.ctrl.nodes_processed, work, productive);
     }
 }
 
@@ -237,7 +237,7 @@ fn run_tree_pool_select(
         .saturating_add(1);
     let select_ctx = TreePoolSelectCtx {
         orig_problem: env.orig_problem,
-        map: &st.map,
+        map: &st.model.map,
         lp: &st.cuts.lp_epoch.lp,
         primal,
         cur_inc_min_obj: st.inc.min_obj(),
@@ -276,15 +276,15 @@ fn run_tree_fresh_sep(
         FreshGmiSource::None => None,
         FreshGmiSource::StateNode(basis) => Some(TreeFreshGmiInput {
             basis,
-            node_lb: &st.node_lb,
-            node_ub: &st.node_ub,
+            node_lb: &st.buf.node_lb,
+            node_ub: &st.buf.node_ub,
         }),
         FreshGmiSource::External(input) => Some(input),
     };
     let fresh_ctx = TreeFreshSepCtx {
         orig_problem: env.orig_problem,
-        reduced: &st.reduced,
-        map: &st.map,
+        reduced: &st.model.reduced,
+        map: &st.model.map,
         lp: &st.cuts.lp_epoch.lp,
         orig_num_rows: st.cuts.lp_epoch.orig_num_rows,
         active_cuts: &st.cuts.lp_epoch.active_cuts,
@@ -339,14 +339,14 @@ fn resolve_after_tree_cuts(
     let lp_cfg = build_node_lp_config(
         env.budget,
         st.metrics.lp_iters,
-        env.config.seed.wrapping_add(st.nodes_processed),
+        env.config.seed.wrapping_add(st.ctrl.nodes_processed),
         st.inc.lp_dual_cutoff(env.obj_is_integral),
     );
     let lp_mark = ProfileMark::start();
     let lp_out = solve_node_lp_with_retry(
         &mut st.cuts.lp_solver,
         &st.cuts.lp_epoch.lp,
-        (&st.node_lb, &st.node_ub),
+        (&st.buf.node_lb, &st.buf.node_ub),
         warm.as_ref().or(st.cuts.root_basis.as_deref()),
         &lp_cfg,
         env.budget,
@@ -464,7 +464,7 @@ pub(super) fn maybe_separate_tree_cuts_serial(
     let ran_pool = slots.pool > 0
         && st.cuts.tree_cuts.sep.should_scan(
             node.depth,
-            st.nodes_processed,
+            st.ctrl.nodes_processed,
             pool_w0,
             st.cuts.cut_cache.pool.has_pooled(),
         );
@@ -488,7 +488,7 @@ pub(super) fn maybe_separate_tree_cuts_serial(
         && st.cuts.tree_cuts.fresh.should_separate(
             node.depth,
             policy.tree_fresh_max_depth,
-            st.nodes_processed,
+            st.ctrl.nodes_processed,
             fresh_w0,
         );
     let fresh_res = if ran_fresh {
@@ -582,7 +582,7 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
                 st.cuts
                     .tree_cuts
                     .sep
-                    .should_scan(c.depth, st.nodes_processed, w0, true)
+                    .should_scan(c.depth, st.ctrl.nodes_processed, w0, true)
             })
         })
         .flatten();
@@ -608,7 +608,7 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
                     && st.cuts.tree_cuts.fresh.should_separate(
                         c.depth,
                         policy.tree_fresh_max_depth,
-                        st.nodes_processed,
+                        st.ctrl.nodes_processed,
                         fresh_w0,
                     )
             })
@@ -651,12 +651,12 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
     if let Some(c) = pool_best {
         let w = pool_scan_work.saturating_add(if pool_added > 0 { install_work } else { 0 });
         tc.sep
-            .record_outcome(c.depth, st.nodes_processed, w, pool_added > 0);
+            .record_outcome(c.depth, st.ctrl.nodes_processed, w, pool_added > 0);
     }
     if let Some(c) = fresh_best {
         let w = fresh_scan_work.saturating_add(if fresh_added > 0 { install_work } else { 0 });
         tc.fresh
-            .record_outcome(c.depth, st.nodes_processed, w, fresh_added > 0);
+            .record_outcome(c.depth, st.ctrl.nodes_processed, w, fresh_added > 0);
     }
     let ep_tel = &mut st.metrics.telemetry.lp_epochs;
     ep_tel.tree_sep_merge_s += dt;
@@ -1331,7 +1331,7 @@ mod tests {
                 .pool
                 .apply_lp_activity_obs(&obs, &st.cuts.cut_cache.active);
         }
-        st.nodes_processed = st.cuts.tree_cuts.effective_spacing_nodes + 1;
+        st.ctrl.nodes_processed = st.cuts.tree_cuts.effective_spacing_nodes + 1;
 
         let node_basis = st
             .cuts

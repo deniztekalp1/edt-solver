@@ -492,7 +492,7 @@ impl FbbtWork {
 impl TreeState<'_, '_> {
     pub(super) fn refresh_obj_prop_baseline(&mut self) {
         Arc::make_mut(&mut self.prop.obj_prop.model)
-            .refresh_root_baseline(&self.root_lb, &self.root_ub);
+            .refresh_root_baseline(&self.model.root_lb, &self.model.root_ub);
     }
 
     pub(super) fn mark_root_cutoff_tightened(&mut self) {
@@ -559,14 +559,14 @@ impl TreeState<'_, '_> {
     ) -> bool {
         self.invalidate_plunge_cache();
         let mark = ProfileMark::start();
-        let old_lb = self.root_lb.clone();
-        let old_ub = self.root_ub.clone();
+        let old_lb = self.model.root_lb.clone();
+        let old_ub = self.model.root_ub.clone();
         let out = run_root_obj_and_clique_rounds(
-            (&self.reduced, &self.cuts.lp_epoch.lp),
+            (&self.model.reduced, &self.cuts.lp_epoch.lp),
             &self.prop.obj_prop.model,
             self.prop.obj_prop.conflict_graph.as_deref(),
             cutoff,
-            (&mut self.root_lb, &mut self.root_ub),
+            (&mut self.model.root_lb, &mut self.model.root_ub),
             (&mut self.prop.fbbt, Some(&mut self.prop.conflicts)),
             (TREE_ROOT_CLIQUE_MAX_PROBES, TREE_ROOT_CLIQUE_WORK_BUDGET),
         );
@@ -591,27 +591,30 @@ impl TreeState<'_, '_> {
                 if cutoff_tightened {
                     if let Some(dbg) = dbg_better {
                         dbg.check_reduced_bounds(
-                            &self.map.reduced_to_orig,
-                            &self.root_lb,
-                            &self.root_ub,
+                            &self.model.map.reduced_to_orig,
+                            &self.model.root_lb,
+                            &self.model.root_ub,
                             label,
                         );
                     }
                     self.mark_root_cutoff_tightened();
                     self.refresh_obj_prop_baseline();
-                    for j in 0..self.root_lb.len() {
-                        if (self.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
-                            || (self.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
+                    for j in 0..self.model.root_lb.len() {
+                        if (self.model.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
+                            || (self.model.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
                         {
-                            self.prop
-                                .conflicts
-                                .notify_root_fix(j, &self.root_lb, &self.root_ub);
+                            self.prop.conflicts.notify_root_fix(
+                                j,
+                                &self.model.root_lb,
+                                &self.model.root_ub,
+                            );
                             let was_fixed = old_ub[j] - old_lb[j] <= BOUND_TOL;
-                            let now_fixed = self.root_ub[j] - self.root_lb[j] <= BOUND_TOL;
+                            let now_fixed =
+                                self.model.root_ub[j] - self.model.root_lb[j] <= BOUND_TOL;
                             if !was_fixed
                                 && now_fixed
                                 && matches!(
-                                    self.reduced.vars[j].var_type,
+                                    self.model.reduced.vars[j].var_type,
                                     VarType::Binary | VarType::Integer
                                 )
                             {
@@ -1142,9 +1145,9 @@ mod tests {
             Budget::unbounded(),
         ));
         assert!(st.maybe_propagate_root_objective(&env));
-        assert!((st.root_ub[0] - 0.0).abs() < 1e-9);
-        assert!((st.root_lb[1] - 1.0).abs() < 1e-9);
-        assert!((st.root_lb[2] - 1.0).abs() < 1e-9);
+        assert!((st.model.root_ub[0] - 0.0).abs() < 1e-9);
+        assert!((st.model.root_lb[1] - 1.0).abs() < 1e-9);
+        assert!((st.model.root_lb[2] - 1.0).abs() < 1e-9);
         assert!(st.prop.obj_prop.root_cutoff_tightened);
         assert!(matches!(
             st.cuts.lp_bounds_scope,
@@ -1154,7 +1157,7 @@ mod tests {
             execute_search_restart(&env, &mut st),
             RestartExec::Restarted
         );
-        assert!((st.root_ub[0] - 0.0).abs() < 1e-9);
+        assert!((st.model.root_ub[0] - 0.0).abs() < 1e-9);
         assert!(st.try_accept_incumbent(
             &prob,
             vec![0.0, 1.0, 1.0, 0.0],

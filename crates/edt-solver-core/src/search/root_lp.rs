@@ -367,8 +367,8 @@ pub(super) fn finish_root_lp_stopped(
     lp: &LpProblem,
     root_sol: &LpSolution,
 ) -> Box<SearchOutput> {
-    let db = if st.root_min_dual.is_finite() {
-        Some(lp.to_orig_obj(st.root_min_dual))
+    let db = if st.dual.min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.dual.min_dual))
     } else {
         root_sol
             .safe_dual_bound
@@ -417,10 +417,10 @@ pub(super) fn finish_root_bound_closed_impl(
     let cert_opt = st.is_certified_root_optimal();
     if cert_opt
         && let (Some(inc_min), Some(cert_dual)) =
-            (st.inc.verified_min_obj(), st.certified_root_min_dual)
+            (st.inc.verified_min_obj(), st.dual.certified_min_dual)
     {
         let rec_dual = cert_dual.min(inc_min);
-        if rec_dual > st.root_min_dual {
+        if rec_dual > st.dual.min_dual {
             st.trace.record_dual_bound(
                 0,
                 rec_dual,
@@ -434,8 +434,9 @@ pub(super) fn finish_root_bound_closed_impl(
     s.pruned_tree_weight = 1.0;
     let status = st.inc.fathomed_status();
     let proven_min = st.inc.verified_min_obj().map(|inc_min| {
-        st.root_min_dual
-            .max(st.certified_root_min_dual.unwrap_or(f64::NEG_INFINITY))
+        st.dual
+            .min_dual
+            .max(st.dual.certified_min_dual.unwrap_or(f64::NEG_INFINITY))
             .min(inc_min)
     });
     let (pb, sol) = st.inc.take_verified();
@@ -463,8 +464,9 @@ pub(super) fn finish_root_dual_cutoff(
             .safe_dual_bound
             .map_or(f64::NEG_INFINITY, |d| d.to_min(lp.orig_sense).value());
         let proven_min = st.inc.verified_min_obj().map(|inc_min| {
-            st.root_min_dual
-                .max(st.certified_root_min_dual.unwrap_or(f64::NEG_INFINITY))
+            st.dual
+                .min_dual
+                .max(st.dual.certified_min_dual.unwrap_or(f64::NEG_INFINITY))
                 .max(sol_min_db)
                 .min(inc_min)
         });
@@ -474,8 +476,8 @@ pub(super) fn finish_root_dual_cutoff(
             .map_or(pb, |v| Some(lp.to_orig_obj(v)));
         return finish_root_out(st, status, pb, db, sol_vec);
     }
-    let db = if st.root_min_dual.is_finite() {
-        Some(lp.to_orig_obj(st.root_min_dual))
+    let db = if st.dual.min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.dual.min_dual))
     } else {
         sol.safe_dual_bound.map(crate::types::ExactLpDual::value)
     };
@@ -594,7 +596,7 @@ pub(super) fn apply_block_proj_checked_bound(
     if !cert_min.is_finite() {
         return None;
     }
-    st.root_min_dual = st.root_min_dual.max(cert_min);
+    st.dual.min_dual = st.dual.min_dual.max(cert_min);
     st.record_certified_min_dual(env, cert_min, "block_proj_checked_price_bound");
     st.is_certified_root_optimal()
         .then(|| st.finish_root_bound_closed(lp, env.budget, true))

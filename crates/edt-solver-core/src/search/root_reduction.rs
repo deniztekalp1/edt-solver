@@ -218,20 +218,20 @@ pub(super) fn record_post_cut_root_bound(
         (true, Some(bm)) => this_min_dual.min(bm),
         _ => this_min_dual,
     };
-    st.root_min_dual = st.root_min_dual.max(valid_min_dual);
+    st.dual.min_dual = st.dual.min_dual.max(valid_min_dual);
     paranoia_check_root_state(env, st, &iter.lp, true, "root_after_cuts");
 
-    let orig_dual = iter.lp.to_orig_obj(st.root_min_dual);
+    let orig_dual = iter.lp.to_orig_obj(st.dual.min_dual);
     if restart_idx == 0 {
         st.trace.push(TraceEvent::RootBound {
             dual_bound: orig_dual,
             elapsed_s: env.budget.elapsed_secs(),
             work_units: crate::work::current(),
         });
-        st.trace.seed_dual_bound(st.root_min_dual);
+        st.trace.seed_dual_bound(st.dual.min_dual);
     } else {
         st.trace
-            .record_dual_bound(0, st.root_min_dual, orig_dual, env.budget.elapsed_secs());
+            .record_dual_bound(0, st.dual.min_dual, orig_dual, env.budget.elapsed_secs());
     }
     st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, restart_idx > 0);
 }
@@ -433,9 +433,11 @@ impl RootResumeState {
             inc,
             metrics: self.metrics,
             trace,
-            root_min_dual: self.root_min_dual,
-            reduced_obj_lattice,
-            certified_root_min_dual: None,
+            dual: crate::search::root::RootDualState {
+                min_dual: self.root_min_dual,
+                obj_lattice: reduced_obj_lattice,
+                certified_min_dual: None,
+            },
             debug_sol: self.debug_sol,
             cut: RootCutDualState {
                 root_rc_fixed_any: true,
@@ -477,14 +479,14 @@ pub(super) fn apply_tree_archived_rc_fixing(
         st.inc
             .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
     });
-    let old_lb = st.root_lb.clone();
-    let old_ub = st.root_ub.clone();
+    let old_lb = st.model.root_lb.clone();
+    let old_ub = st.model.root_ub.clone();
     let Ok(fixed) = apply_archived_root_rc_to_bounds(
         &st.root_red.dual_archive,
-        (st.root_red.model_generation, &st.map),
+        (st.root_red.model_generation, &st.model.map),
         (inc_min, st.inc.min_obj_offset()),
-        &mut st.root_lb,
-        &mut st.root_ub,
+        &mut st.model.root_lb,
+        &mut st.model.root_ub,
         dbg_better,
     ) else {
         fathom_tree_from_root_rc(st);
@@ -497,10 +499,10 @@ pub(super) fn apply_tree_archived_rc_fixing(
     st.metrics.telemetry.search.root_rc_multi_dual_fixings += fixed as u64;
     st.invalidate_plunge_cache();
     let prop_ok = st.prop.fbbt.propagate_all_with_conflicts(
-        &st.reduced,
+        &st.model.reduced,
         &st.cuts.lp_epoch.lp,
-        &mut st.root_lb,
-        &mut st.root_ub,
+        &mut st.model.root_lb,
+        &mut st.model.root_ub,
         &mut st.prop.conflicts,
     );
     if !prop_ok {
@@ -515,17 +517,17 @@ pub(super) fn apply_tree_archived_rc_fixing(
 }
 
 fn notify_root_rc_fixes(st: &mut TreeState<'_, '_>, old_lb: &[f64], old_ub: &[f64]) {
-    for j in 0..st.root_lb.len() {
-        if (st.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
-            || (st.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
+    for j in 0..st.model.root_lb.len() {
+        if (st.model.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
+            || (st.model.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
         {
             st.prop
                 .conflicts
-                .notify_root_fix(j, &st.root_lb, &st.root_ub);
+                .notify_root_fix(j, &st.model.root_lb, &st.model.root_ub);
             if !is_var_fixed(old_lb[j], old_ub[j])
-                && is_var_fixed(st.root_lb[j], st.root_ub[j])
+                && is_var_fixed(st.model.root_lb[j], st.model.root_ub[j])
                 && matches!(
-                    st.reduced.vars[j].var_type,
+                    st.model.reduced.vars[j].var_type,
                     VarType::Binary | VarType::Integer
                 )
             {
@@ -552,11 +554,11 @@ fn early_tree_counts(st: &TreeState<'_, '_>) -> RootFixCounts {
         initial_unfixed_ints: r.initial_unfixed_ints,
         all_fixed: r
             .initial_unfixed_vars
-            .saturating_sub(count_unfixed_all(&st.root_lb, &st.root_ub)),
+            .saturating_sub(count_unfixed_all(&st.model.root_lb, &st.model.root_ub)),
         int_fixed: r.initial_unfixed_ints.saturating_sub(count_unfixed_int(
-            &st.meta.int_vars,
-            &st.root_lb,
-            &st.root_ub,
+            &st.model.int_vars,
+            &st.model.root_lb,
+            &st.model.root_ub,
         )),
         bounds_tightened: 0,
     }
@@ -568,7 +570,7 @@ pub(super) fn try_early_tree_root_reduction(
 ) -> EarlyTreeReduction {
     let over_cap = st.root_red.red_budget.is_exhausted();
     if !env.config.allows_submip()
-        || st.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
+        || st.ctrl.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
         || st.root_red.restarts_done >= MAX_ROOT_RESTARTS
         || over_cap
         || !can_safely_restart(st)
@@ -588,10 +590,10 @@ pub(super) fn try_early_tree_root_reduction(
 
     let rp_mark = ProfileMark::start();
     let work_before = crate::work::current();
-    let mut tightened = st.reduced.clone();
+    let mut tightened = st.model.reduced.clone();
     for j in 0..tightened.num_vars() {
-        tightened.vars[j].lb = st.root_lb[j];
-        tightened.vars[j].ub = st.root_ub[j];
+        tightened.vars[j].lb = st.model.root_lb[j];
+        tightened.vars[j].ub = st.model.root_ub[j];
     }
     let sub_dbg = env
         .debug_sol
@@ -599,7 +601,7 @@ pub(super) fn try_early_tree_root_reduction(
             st.inc
                 .debug_sol_is_strictly_better(d.min_obj(env.orig_problem))
         })
-        .map(|d| d.project(&st.map.reduced_to_orig));
+        .map(|d| d.project(&st.model.map.reduced_to_orig));
     let mut re_toggles = env.config.toggles.clone();
     re_toggles.disable(Component::BlockProjection);
     re_toggles.disable(Component::AssignmentPricing);
@@ -630,7 +632,7 @@ fn build_early_tree_outcome(
         }
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
-                let orig_vals = st.map.unmap_solution(&sub_sol);
+                let orig_vals = st.model.map.unmap_solution(&sub_sol);
                 st.inc.try_accept(
                     env.orig_problem,
                     orig_vals,
@@ -644,16 +646,18 @@ fn build_early_tree_outcome(
             EarlyTreeReduction::TreeFathomed
         }
         PresolveStatus::Reduced => {
-            let (old_v, new_v) = (st.reduced.num_vars(), re_pre.reduced.num_vars());
-            let (old_r, new_r) = (st.reduced.num_rows(), re_pre.reduced.num_rows());
+            let (old_v, new_v) = (st.model.reduced.num_vars(), re_pre.reduced.num_vars());
+            let (old_r, new_r) = (st.model.reduced.num_rows(), re_pre.reduced.num_rows());
             if !should_accept_represolve(old_v, new_v, old_r, new_r, false) {
-                st.root_red.initial_unfixed_vars = count_unfixed_all(&st.root_lb, &st.root_ub);
+                st.root_red.initial_unfixed_vars =
+                    count_unfixed_all(&st.model.root_lb, &st.model.root_ub);
                 st.root_red.initial_unfixed_ints =
-                    count_unfixed_int(&st.meta.int_vars, &st.root_lb, &st.root_ub);
+                    count_unfixed_int(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
                 return EarlyTreeReduction::Proceed;
             }
-            let new_map = st.map.compose(&re_pre.map);
-            let next_dbg = remap_early_tree_debug_sol(env.debug_sol, &st.map, &new_map, &re_pre);
+            let new_map = st.model.map.compose(&re_pre.map);
+            let next_dbg =
+                remap_early_tree_debug_sol(env.debug_sol, &st.model.map, &new_map, &re_pre);
             let cur_dual = st.current_dual_bound(None);
             let valid_dual = st.inc.min_obj().map_or(cur_dual, |bm| cur_dual.min(bm));
             let next_dual = if valid_dual.is_finite() {
@@ -678,7 +682,7 @@ fn build_early_tree_outcome(
                 rins_fix_adapter: st.heur.rins_fix_adapter,
                 restart_idx: st.root_red.restarts_done + 1,
                 red_budget: st.root_red.red_budget,
-                carried_nodes: st.nodes_processed,
+                carried_nodes: st.ctrl.nodes_processed,
             }))
         }
     }
@@ -1187,9 +1191,11 @@ mod tests {
             inc,
             metrics: SearchMetrics::start(),
             trace: &mut trace,
-            root_min_dual: 10.0,
-            reduced_obj_lattice: None,
-            certified_root_min_dual: None,
+            dual: crate::search::root::RootDualState {
+                min_dual: 10.0,
+                obj_lattice: None,
+                certified_min_dual: None,
+            },
             debug_sol: Some(dbg.clone()),
             cut,
         };

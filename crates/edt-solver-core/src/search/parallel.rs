@@ -92,19 +92,19 @@ fn handle_worker_failure(
 }
 
 fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
-    if let Some(p_node) = st.active_plunge.take() {
-        st.plunge_steps = 0;
+    if let Some(p_node) = st.exec.plunge_mut().active_node.take() {
+        st.exec.plunge_mut().steps = 0;
         if !st.inc.bound_fathoms(p_node.dual_bound) {
             return Some(p_node);
         }
         st.record_pruned_node_weight(p_node.depth);
         st.record_bound_prune(BoundPruneSite::Queue, 1);
     }
-    let top = st.open_nodes.pop()?;
+    let top = st.ctrl.open_nodes.pop()?;
     if st.inc.bound_fathoms(top.dual_bound) {
-        st.record_bound_prune(BoundPruneSite::Queue, 1 + st.open_nodes.len() as u64);
+        st.record_bound_prune(BoundPruneSite::Queue, 1 + st.ctrl.open_nodes.len() as u64);
         st.record_pruned_node_weight(top.depth);
-        while let Some(n2) = st.open_nodes.pop() {
+        while let Some(n2) = st.ctrl.open_nodes.pop() {
             st.record_pruned_node_weight(n2.depth);
         }
         return None;
@@ -160,7 +160,7 @@ pub(super) fn run_parallel_batch_step(
         return LoopControl::FallthroughToSerial;
     }
     let max_rem_nodes = env.effective_node_limit.cap().map_or(usize::MAX, |c| {
-        c.saturating_sub(st.nodes_processed) as usize
+        c.saturating_sub(st.ctrl.nodes_processed) as usize
     });
     if max_rem_nodes < 2 {
         st.drain_carried_into_open();
@@ -173,7 +173,7 @@ pub(super) fn run_parallel_batch_step(
     }
     if occupied.len() == 1 {
         if let Some((_, node)) = occupied.pop() {
-            st.active_plunge = Some(node);
+            st.exec.plunge_mut().active_node = Some(node);
         }
         st.drain_carried_into_open();
         return LoopControl::FallthroughToSerial;
@@ -252,8 +252,8 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
     if node.depth <= MAX_CONFLICT_DEPTH {
         let mark = ProfileMark::start();
         let model = ConflictModel {
-            reduced: &st.reduced,
-            map: &st.map,
+            reduced: &st.model.reduced,
+            map: &st.model.map,
             lp: &st.cuts.lp_epoch.lp,
             debug_sol: st.conflict_debug_sol(env),
         };
@@ -261,8 +261,8 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
             .materialize_into(&mut st.buf.node_changes_buf);
         learn_conflict_from_node(
             &model,
-            &mut st.root_lb,
-            &mut st.root_ub,
+            &mut st.model.root_lb,
+            &mut st.model.root_ub,
             &st.buf.node_changes_buf,
             true,
             &mut st.prop.conflict_ws,
@@ -334,7 +334,7 @@ fn merge_single_step(
         }
     );
     if !throttled {
-        st.nodes_processed += 1;
+        st.ctrl.nodes_processed += 1;
         let d = step.depth as usize;
         if d > st.metrics.telemetry.search.max_depth {
             st.metrics.telemetry.search.max_depth = d;
@@ -518,7 +518,7 @@ fn store_carried_plunge(
     let frontier_ok = mode != NodeSelectionMode::PureBestBound
         || within_best_bound_frontier(
             carry.dual_bound,
-            st.open_nodes.peek().map(|n| n.dual_bound),
+            st.ctrl.open_nodes.peek().map(|n| n.dual_bound),
             st.inc.min_obj(),
         );
     if new_steps < cap && frontier_ok {
@@ -623,9 +623,9 @@ mod tests {
     fn test_pool_from_state(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> ParallelTreePool {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
-            reduced: st.reduced.clone(),
-            map: st.map.clone(),
-            int_vars: st.meta.int_vars.clone(),
+            reduced: st.model.reduced.clone(),
+            map: st.model.map.clone(),
+            int_vars: st.model.int_vars.clone(),
             orig_sense: env.orig_problem.obj_sense,
             obj_is_integral: env.obj_is_integral,
             obj_lattice: env.obj_lattice,
@@ -635,8 +635,8 @@ mod tests {
             env.num_workers,
             static_data,
             &st.cuts.lp_epoch,
-            &st.root_lb,
-            &st.root_ub,
+            &st.model.root_lb,
+            &st.model.root_ub,
             &st.prop.conflicts,
         )
     }
@@ -776,7 +776,7 @@ mod tests {
 
         let mut pool = test_pool_from_state(&env, &mut st);
         let (cached_lb, cached_ub, cached_conflicts) =
-            pool.refresh_cached_refs(&st.root_lb, &st.root_ub, &st.prop.conflicts);
+            pool.refresh_cached_refs(&st.model.root_lb, &st.model.root_ub, &st.prop.conflicts);
         let snap = RoundSnapshot {
             model: RoundModelSnapshot {
                 lp_epoch: Arc::clone(&st.cuts.lp_epoch),
@@ -849,7 +849,7 @@ mod tests {
         for _ in 0..3 {
             let (max_activity, activity) = st.prop.conflicts.activity_snapshot();
             let (cached_lb, cached_ub, cached_conflicts) =
-                pool.refresh_cached_refs(&st.root_lb, &st.root_ub, &st.prop.conflicts);
+                pool.refresh_cached_refs(&st.model.root_lb, &st.model.root_ub, &st.prop.conflicts);
             let snap = RoundSnapshot {
                 model: RoundModelSnapshot {
                     lp_epoch: Arc::clone(&st.cuts.lp_epoch),

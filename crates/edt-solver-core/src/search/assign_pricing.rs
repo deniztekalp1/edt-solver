@@ -596,7 +596,7 @@ impl Host<'_, '_, '_> {
             Self::Root { env, st } => (
                 true,
                 &env.config.toggles,
-                st.reduced_obj_lattice,
+                st.dual.obj_lattice,
                 st.metrics.lp_iters,
             ),
             Self::Standalone {
@@ -1045,9 +1045,10 @@ pub(super) fn run_root_assignment_pricing(
         }
     };
     let dual_bound = st
-        .root_min_dual
+        .dual
+        .min_dual
         .is_finite()
-        .then(|| iter.lp.to_orig_obj(st.root_min_dual));
+        .then(|| iter.lp.to_orig_obj(st.dual.min_dual));
     if close_exact.is_some()
         && let Some(d) = dual_bound
     {
@@ -1056,7 +1057,7 @@ pub(super) fn run_root_assignment_pricing(
             elapsed_s: env.budget.elapsed_secs(),
             work_units: crate::work::current(),
         });
-        st.trace.seed_dual_bound(st.root_min_dual);
+        st.trace.seed_dual_bound(st.dual.min_dual);
     }
     let (dt, work_used) = mark.elapsed();
     st.metrics.heuristics_s += dt;

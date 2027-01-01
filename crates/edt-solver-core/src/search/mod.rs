@@ -162,7 +162,11 @@ struct TreeEnv<'a> {
     num_workers: usize,
 }
 
-struct TreeModelMeta {
+struct TreeModel {
+    reduced: MipProblem,
+    map: PresolveMap,
+    root_lb: Vec<f64>,
+    root_ub: Vec<f64>,
     int_vars: Vec<usize>,
     down_locks: Vec<u32>,
     up_locks: Vec<u32>,
@@ -170,6 +174,8 @@ struct TreeModelMeta {
 }
 
 struct NodeScratch {
+    node_lb: Vec<f64>,
+    node_ub: Vec<f64>,
     node_changes_buf: Vec<BoundChange>,
     basis_unpack_buf: Option<Basis>,
     sb_scratch: SbScratch,
@@ -238,6 +244,9 @@ impl CutRuntime {
 }
 
 struct TreeControlState {
+    open_nodes: BinaryHeap<SearchNode>,
+    nodes_processed: u64,
+    pruned_tree_weight: f64,
     unresolved_nodes: Vec<SearchNode>,
     num_err_branches: usize,
     next_node_id: u64,
@@ -248,8 +257,11 @@ struct TreeControlState {
     last_log_nodes: u64,
 }
 
-struct SerialPlungeState {
-    plunge_cache: Option<PlungeCacheState>,
+#[derive(Default)]
+struct PlungeCursor {
+    active_node: Option<SearchNode>,
+    steps: u32,
+    cache: Option<PlungeCacheState>,
 }
 
 struct ParallelExecState {
@@ -257,11 +269,12 @@ struct ParallelExecState {
     carried_plunge: Vec<Option<SearchNode>>,
     carry_steps: Vec<u32>,
     slot_watches: Vec<WatchState>,
-    plunge_cache: Option<PlungeCacheState>,
+    next_rins_nodes: u64,
+    plunge: PlungeCursor,
 }
 
 enum SearchExecution {
-    Serial(SerialPlungeState),
+    Serial(PlungeCursor),
     Parallel(ParallelExecState),
 }
 
@@ -274,19 +287,33 @@ impl SearchExecution {
                 carried_plunge: vec![None; slots],
                 carry_steps: vec![0u32; slots],
                 slot_watches: (0..slots).map(|_| WatchState::new(n)).collect(),
-                plunge_cache: None,
+                next_rins_nodes: 256,
+                plunge: PlungeCursor::default(),
             })
         } else {
-            Self::Serial(SerialPlungeState { plunge_cache: None })
+            Self::Serial(PlungeCursor::default())
+        }
+    }
+
+    #[inline]
+    fn plunge(&self) -> &PlungeCursor {
+        match self {
+            Self::Serial(p) => p,
+            Self::Parallel(p) => &p.plunge,
+        }
+    }
+
+    #[inline]
+    fn plunge_mut(&mut self) -> &mut PlungeCursor {
+        match self {
+            Self::Serial(p) => p,
+            Self::Parallel(p) => &mut p.plunge,
         }
     }
 
     #[inline]
     fn plunge_cache_mut(&mut self) -> &mut Option<PlungeCacheState> {
-        match self {
-            Self::Serial(s) => &mut s.plunge_cache,
-            Self::Parallel(p) => &mut p.plunge_cache,
-        }
+        &mut self.plunge_mut().cache
     }
 
     #[inline]
@@ -320,23 +347,11 @@ impl SearchExecution {
 
 /// Mutable state owned by the B&B tree loop.
 struct TreeState<'a, 'b> {
-    reduced: MipProblem,
-    map: PresolveMap,
-    root_lb: Vec<f64>,
-    root_ub: Vec<f64>,
-    node_lb: Vec<f64>,
-    node_ub: Vec<f64>,
-    open_nodes: BinaryHeap<SearchNode>,
-    nodes_processed: u64,
-    pruned_tree_weight: f64,
+    model: TreeModel,
     inc: IncumbentTracker,
     metrics: SearchMetrics,
     trace: &'a mut TraceLog<'b>,
     heur: InTreeHeurState,
-    active_plunge: Option<SearchNode>,
-    plunge_steps: u32,
-    next_par_rins_nodes: u64,
-    meta: TreeModelMeta,
     buf: NodeScratch,
     prop: PropEngine,
     br: BranchingEngine,
@@ -354,8 +369,9 @@ impl<'a, 'b> TreeState<'a, 'b> {
 
     #[inline]
     fn clear_serial_plunge(&mut self) {
-        self.active_plunge = None;
-        self.plunge_steps = 0;
+        let p = self.exec.plunge_mut();
+        p.active_node = None;
+        p.steps = 0;
     }
 
     #[inline]
@@ -373,7 +389,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         self.metrics.telemetry.search.unresolved_nodes_fathomed += unres;
         self.clear_all_open_nodes();
         self.ctrl.unresolved_nodes.clear();
-        self.pruned_tree_weight = 1.0;
+        self.ctrl.pruned_tree_weight = 1.0;
         self.prop.obj_prop.root_proven_optimal = true;
     }
 
@@ -447,30 +463,26 @@ impl<'a, 'b> TreeState<'a, 'b> {
             pool_enabled,
         );
         let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
+        let node_lb = root_lb.clone();
+        let node_ub = root_ub.clone();
         let state = Self {
-            reduced: ready.model.reduced,
-            map: ready.model.map,
-            node_lb: root_lb.clone(),
-            node_ub: root_ub.clone(),
-            root_lb,
-            root_ub,
-            open_nodes: BinaryHeap::new(),
-            nodes_processed: 1,
-            pruned_tree_weight: 0.0,
-            inc: ready.inc,
-            metrics: ready.metrics,
-            trace,
-            heur,
-            active_plunge: None,
-            plunge_steps: 0,
-            next_par_rins_nodes: 256,
-            meta: TreeModelMeta {
+            model: TreeModel {
+                reduced: ready.model.reduced,
+                map: ready.model.map,
+                root_lb,
+                root_ub,
                 int_vars: ready.lp.int_vars,
                 down_locks: ready.lp.down_locks,
                 up_locks: ready.lp.up_locks,
                 has_continuous: ready.lp.has_continuous,
             },
+            inc: ready.inc,
+            metrics: ready.metrics,
+            trace,
+            heur,
             buf: NodeScratch {
+                node_lb,
+                node_ub,
                 node_changes_buf: Vec::new(),
                 basis_unpack_buf: None,
                 sb_scratch: SbScratch::new(n, cuts.lp_epoch.lp.num_rows),
@@ -494,6 +506,9 @@ impl<'a, 'b> TreeState<'a, 'b> {
             },
             cuts,
             ctrl: TreeControlState {
+                open_nodes: BinaryHeap::new(),
+                nodes_processed: 1,
+                pruned_tree_weight: 0.0,
                 unresolved_nodes: Vec::new(),
                 num_err_branches: 0,
                 next_node_id: 1,
@@ -513,16 +528,16 @@ impl<'a, 'b> TreeState<'a, 'b> {
         self.exec.with_parallel_mut(|p| p.pool = None);
         self.fathom_unresolved_nodes();
         self.fathom_carried_plunge();
-        self.metrics.telemetry.search.pruned_tree_weight = self.pruned_tree_weight;
+        self.metrics.telemetry.search.pruned_tree_weight = self.ctrl.pruned_tree_weight;
         self.metrics.telemetry.search.unresolved_nodes_remaining = self.ctrl.unresolved_nodes.len();
         self.metrics.drain_lp(&mut self.cuts.lp_solver);
         self.metrics.telemetry.cut_pool = self.cuts.cut_cache.pool.stats();
 
         let (status, db) = if !self.ctrl.incomplete
             && !self.ctrl.worker_failed
-            && self.active_plunge.is_none()
+            && self.exec.plunge().active_node.is_none()
             && self.carried_plunge_count() == 0
-            && self.open_nodes.is_empty()
+            && self.ctrl.open_nodes.is_empty()
             && self.ctrl.unresolved_nodes.is_empty()
         {
             (self.inc.fathomed_status(), None)
@@ -546,7 +561,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             pb,
             db.or(pb),
             sol,
-            self.nodes_processed,
+            self.ctrl.nodes_processed,
             self.trace.events(),
         )
     }
@@ -624,7 +639,7 @@ pub fn run_branch_and_bound_with_trace(
                 .is_enabled(crate::toggles::Component::CutPool),
             trace,
         );
-        st.nodes_processed = st.nodes_processed.saturating_add(carried_nodes);
+        st.ctrl.nodes_processed = st.ctrl.nodes_processed.saturating_add(carried_nodes);
 
         let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
         if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
@@ -662,7 +677,7 @@ fn run_tree_loop(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> Option<Box<Ro
             }
             RestartExec::NoRestart => {}
         }
-        if env.num_workers > 1 && st.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
+        if env.num_workers > 1 && st.ctrl.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
             match run_parallel_batch_step(env, st) {
                 LoopControl::Break => return None,
                 LoopControl::Continue => {
@@ -1113,7 +1128,7 @@ mod tests {
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
         assert!(st.inc.orig_obj().is_none());
-        assert!(st.open_nodes.is_empty());
+        assert!(st.ctrl.open_nodes.is_empty());
 
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Unknown);
@@ -1434,21 +1449,21 @@ mod tests {
         dbg_sol: &crate::paranoia::DebugSolution,
     ) -> usize {
         let mut contains_dbg = 0usize;
-        while let Some(c) = st.open_nodes.pop() {
+        while let Some(c) = st.ctrl.open_nodes.pop() {
             assert_eq!((c.depth, c.dual_bound), (2, -2.5));
             assert!(c.basis.is_none() && c.origin.is_none());
             let mut changes = Vec::new();
             c.bound_changes.materialize_into(&mut changes);
             let (mut clb, mut cub) = (vec![0.0; 3], vec![0.0; 3]);
             assert!(types::apply_node_bounds(
-                &st.root_lb,
-                &st.root_ub,
+                &st.model.root_lb,
+                &st.model.root_ub,
                 &changes,
                 &mut clb,
                 &mut cub
             ));
             contains_dbg +=
-                usize::from(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub));
+                usize::from(dbg_sol.in_reduced_box(&st.model.map.reduced_to_orig, &clb, &cub));
         }
         contains_dbg
     }
@@ -1461,7 +1476,11 @@ mod tests {
         };
         let parent = dummy_unresolved_node(1, -2.5);
         let dbg_sol = crate::paranoia::DebugSolution::new(vec![1.0, 1.0, 0.0], 1e-6);
-        assert!(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &st.root_lb, &st.root_ub));
+        assert!(dbg_sol.in_reduced_box(
+            &st.model.map.reduced_to_orig,
+            &st.model.root_lb,
+            &st.model.root_ub
+        ));
 
         assert!(!st.handle_numerical_error_node(parent, Some((0, 0.0))));
         assert_eq!(
@@ -1470,7 +1489,7 @@ mod tests {
                 st.ctrl.unresolved_nodes.len(),
                 st.metrics.telemetry.search.numerical_errors,
                 st.metrics.telemetry.search.numerical_recoveries,
-                st.open_nodes.len(),
+                st.ctrl.open_nodes.len(),
             ),
             (1, 0, 0, 1, 2)
         );

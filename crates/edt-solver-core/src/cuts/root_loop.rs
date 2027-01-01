@@ -31,20 +31,35 @@ use crate::trace_log::TraceLog;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CutLoopScope {
+    pub(crate) model_generation: u64,
+    pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
+    pub(crate) min_obj_offset: f64,
+    pub(crate) use_cutoff_scope: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct CutLoopOutputs<'a, 'b> {
+    pub(crate) trace: Option<&'a mut TraceLog<'b>>,
+    pub(crate) final_lp: Option<&'a mut Option<ReusableLp>>,
+}
+
+#[derive(Default)]
+pub(crate) struct CutLoopHooks<'a, 'c> {
+    pub(crate) dual_archive: Option<&'a mut RootDualArchive>,
+    pub(crate) round_heur: Option<RoundHeurHook<'c>>,
+}
+
 pub(crate) struct CutLoopProfileCtx<'a, 'b, 'c> {
     pub(crate) lp_iters: &'a mut u64,
     pub(crate) telemetry: &'a mut SubsystemTelemetry,
     pub(crate) profiler: &'a mut ComponentProfiler,
     pub(crate) best_root_cut_obj: &'a mut f64,
-    pub(crate) trace: Option<&'a mut TraceLog<'b>>,
     pub(crate) primal_orig: Option<f64>,
-    pub(crate) final_lp: Option<&'a mut Option<ReusableLp>>,
-    pub(crate) dual_archive: Option<&'a mut RootDualArchive>,
-    pub(crate) model_generation: u64,
-    pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
-    pub(crate) min_obj_offset: f64,
-    pub(crate) use_cutoff_scope: bool,
-    pub(crate) round_heur: Option<RoundHeurHook<'c>>,
+    pub(crate) scope: CutLoopScope,
+    pub(crate) outputs: CutLoopOutputs<'a, 'b>,
+    pub(crate) hooks: CutLoopHooks<'a, 'c>,
 }
 
 pub(super) struct OptimalRoundCtx<'a> {
@@ -148,9 +163,9 @@ pub(super) fn finish_optimal_round(
     };
 
     if ctx.cutoff_enabled
-        && pctx
-            .cur_primal_bound
-            .is_some_and(|pb| cut_gap_closed(pb, safe_dual, ctx.obj_sense, pctx.min_obj_offset))
+        && pctx.scope.cur_primal_bound.is_some_and(|pb| {
+            cut_gap_closed(pb, safe_dual, ctx.obj_sense, pctx.scope.min_obj_offset)
+        })
     {
         return Some(RootCutStopReason::GapClosed);
     }
@@ -190,7 +205,7 @@ fn run_inter_round_heur(
     best_obj: f64,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> bool {
-    let Some(cb) = pctx.round_heur.as_deref_mut() else {
+    let Some(cb) = pctx.hooks.round_heur.as_deref_mut() else {
         return false;
     };
     let mut req = RoundHeurRequest {
@@ -201,10 +216,10 @@ fn run_inter_round_heur(
         lp_iters: pctx.lp_iters,
         telemetry: pctx.telemetry,
         profiler: pctx.profiler,
-        trace: pctx.trace.as_deref_mut(),
+        trace: pctx.outputs.trace.as_deref_mut(),
     };
     let fb = cb(&mut req);
-    pctx.cur_primal_bound = fb.primal_bound;
+    pctx.scope.cur_primal_bound = fb.primal_bound;
     if let Some(inc_min) = fb
         .primal_bound
         .and_then(crate::types::PrimalBound::verified_min_obj)
@@ -220,7 +235,7 @@ fn emit_cut_round_heartbeat(
     best_obj: f64,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) {
-    if let Some(trace) = pctx.trace.as_deref_mut() {
+    if let Some(trace) = pctx.outputs.trace.as_deref_mut() {
         let dual_orig = best_obj.is_finite().then(|| lp.to_orig_obj(best_obj));
         trace.maybe_heartbeat(
             env.cut_cfg.budget.elapsed_secs(),
@@ -247,7 +262,7 @@ fn solve_cut_round_lp(
         .toggles
         .is_enabled(Component::CutIncumbentCutoff)
     {
-        cut_dual_cutoff(pctx.cur_primal_bound)
+        cut_dual_cutoff(pctx.scope.cur_primal_bound)
     } else {
         None
     };
@@ -284,8 +299,8 @@ fn handle_cut_round_outcome(
     let (solver, sol, applied) = round_res;
     match sol.status {
         LpStatus::Optimal => {
-            if let Some(archive) = pctx.dual_archive.as_deref_mut() {
-                archive.try_record(pctx.model_generation, env.reduced, target.lp, &sol);
+            if let Some(archive) = pctx.hooks.dual_archive.as_deref_mut() {
+                archive.try_record(pctx.scope.model_generation, env.reduced, target.lp, &sol);
             }
             let stop_reason = finish_optimal_round(
                 opt_ctx,
@@ -311,12 +326,12 @@ fn handle_cut_round_outcome(
             CutRoundFlow::ReturnEarly(RootCutStopReason::Infeasible)
         }
         LpStatus::DualCutoff => {
-            let certified = pctx.cur_primal_bound.is_some_and(|pb| {
+            let certified = pctx.scope.cur_primal_bound.is_some_and(|pb| {
                 cut_gap_closed(
                     pb,
                     sol.safe_dual_bound,
                     opt_ctx.obj_sense,
-                    pctx.min_obj_offset,
+                    pctx.scope.min_obj_offset,
                 )
             });
             state.total_applied += applied.added;
@@ -515,12 +530,12 @@ fn finalize_root_cut_loop(
         *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
         finish_root_cut_cleanup(target, state, orig_num_rows, pool_enabled);
     }
-    target.cache.store_precomp(pctx.model_generation, pre);
+    target.cache.store_precomp(pctx.scope.model_generation, pre);
     pctx.telemetry.cut_pool = target.cache.pool.stats();
     publish_reusable_lp(
         target.lp,
         state.last_solved.take(),
-        pctx.final_lp.as_deref_mut(),
+        pctx.outputs.final_lp.as_deref_mut(),
     );
     state.total_applied
 }
@@ -1060,15 +1075,10 @@ mod tests {
             telemetry: &mut telemetry,
             profiler: &mut profiler,
             best_root_cut_obj: &mut best_root_cut_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: None,
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: None,
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs::default(),
+            hooks: CutLoopHooks::default(),
         };
         let mut target = RoundTarget {
             lp: &mut lp,
@@ -1133,15 +1143,10 @@ mod tests {
             telemetry: &mut telemetry,
             profiler: &mut profiler,
             best_root_cut_obj: &mut best_root_cut_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: None,
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: None,
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs::default(),
+            hooks: CutLoopHooks::default(),
         };
         let added = run_root_cut_loop_profiled(
             &env,
@@ -1194,15 +1199,10 @@ mod tests {
                 telemetry: &mut telemetry,
                 profiler: &mut profiler,
                 best_root_cut_obj: &mut best_root_cut_obj,
-                trace: None,
                 primal_orig: None,
-                final_lp: None,
-                dual_archive: None,
-                model_generation: 0,
-                cur_primal_bound: None,
-                min_obj_offset: 0.0,
-                use_cutoff_scope: false,
-                round_heur: None,
+                scope: CutLoopScope::default(),
+                outputs: CutLoopOutputs::default(),
+                hooks: CutLoopHooks::default(),
             };
             let applied = run_root_cut_loop_profiled(
                 &env,
@@ -1296,15 +1296,10 @@ mod tests {
             telemetry: &mut telemetry,
             profiler: &mut profiler,
             best_root_cut_obj: &mut best_root_cut_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: None,
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: None,
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs::default(),
+            hooks: CutLoopHooks::default(),
         };
         let opt_ctx = OptimalRoundCtx {
             orig_num_rows: lp.num_rows,

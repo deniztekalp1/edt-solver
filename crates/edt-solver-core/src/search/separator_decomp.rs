@@ -725,7 +725,7 @@ fn prove_blocks_non_k_colorable(
                             lat_on
                                 .then(|| detect_exact_obj_lattice(&st.reduced))
                                 .flatten(),
-                            st.reduced_obj_lattice,
+                            st.dual.obj_lattice,
                             lat_on,
                         );
                         if record_certified_root_dual(
@@ -781,7 +781,7 @@ fn run_dual_coloring_loop(
             DualStepOutcome::ProvenInfeasible => return true,
             DualStepOutcome::CertifiedLowerBound => trial_k += 1,
             DualStepOutcome::NoProof
-                if !fixed_feas && trial_k > 1 && st.certified_root_min_dual.is_none() =>
+                if !fixed_feas && trial_k > 1 && st.dual.certified_min_dual.is_none() =>
             {
                 trial_k = 1;
             }

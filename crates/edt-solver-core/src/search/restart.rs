@@ -150,14 +150,14 @@ pub(super) fn maybe_run_search_restart(
     if !env.config.toggles.is_enabled(Component::Restarts) || !can_safely_restart(st) {
         return RestartExec::NoRestart;
     }
-    let cur_unfixed = count_unfixed_ints(&st.meta.int_vars, &st.root_lb, &st.root_ub);
+    let cur_unfixed = count_unfixed_ints(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
     let cur_dual = st.current_dual_bound(None);
     if !st.br.restart.should_restart(
-        st.nodes_processed,
+        st.ctrl.nodes_processed,
         cur_unfixed,
         st.prop.conflicts.total_learned(),
         cur_dual,
-        st.pruned_tree_weight,
+        st.ctrl.pruned_tree_weight,
     ) {
         return RestartExec::NoRestart;
     }
@@ -183,17 +183,17 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     if st.inc.bound_fathoms(cur_dual) {
         let open = st.total_open_nodes() as u64;
         st.record_bound_prune(crate::stats::BoundPruneSite::Queue, open);
-        st.pruned_tree_weight = 1.0;
+        st.ctrl.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
 
     let prop_mark = ProfileMark::start();
     let prop_ok = st.prop.fbbt.propagate_all_with_conflicts(
-        &st.reduced,
+        &st.model.reduced,
         &st.cuts.lp_epoch.lp,
-        &mut st.root_lb,
-        &mut st.root_ub,
+        &mut st.model.root_lb,
+        &mut st.model.root_ub,
         &mut st.prop.conflicts,
     );
     st.metrics
@@ -206,7 +206,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         });
         paranoia_assert_node_not_pruned(dbg_better, "search_restart_root_fbbt_infeasible");
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-        st.pruned_tree_weight = 1.0;
+        st.ctrl.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
@@ -226,9 +226,9 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
             .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem));
         if dbg_better {
             dbg.check_reduced_bounds(
-                &st.map.reduced_to_orig,
-                &st.root_lb,
-                &st.root_ub,
+                &st.model.map.reduced_to_orig,
+                &st.model.root_lb,
+                &st.model.root_ub,
                 "search_restart_root_bounds",
             );
             if st.br.root_min_dual.is_finite() {
@@ -238,7 +238,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     }
 
     st.clear_all_open_nodes();
-    st.pruned_tree_weight = 0.0;
+    st.ctrl.pruned_tree_weight = 0.0;
     push_domain_fixed_child(
         st,
         None,
@@ -249,15 +249,15 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         false,
     );
 
-    let new_unfixed = count_unfixed_ints(&st.meta.int_vars, &st.root_lb, &st.root_ub);
+    let new_unfixed = count_unfixed_ints(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
     st.br.restart.record_restart(
-        st.nodes_processed,
+        st.ctrl.nodes_processed,
         new_unfixed,
         st.prop.conflicts.total_learned(),
         st.br.root_min_dual,
     );
-    st.cuts.tree_cuts.sep.on_restart(st.nodes_processed);
-    st.cuts.tree_cuts.fresh.on_restart(st.nodes_processed);
+    st.cuts.tree_cuts.sep.on_restart(st.ctrl.nodes_processed);
+    st.cuts.tree_cuts.fresh.on_restart(st.ctrl.nodes_processed);
     RestartExec::Restarted
 }
 
@@ -289,19 +289,19 @@ pub(super) fn select_tree_branch_decision(
     };
     let obj_cutoff = st.current_obj_cutoff(env);
     let (node_lb, node_ub) = if opts.is_root {
-        (&st.root_lb[..], &st.root_ub[..])
+        (&st.model.root_lb[..], &st.model.root_ub[..])
     } else {
-        (&st.node_lb[..], &st.node_ub[..])
+        (&st.buf.node_lb[..], &st.buf.node_ub[..])
     };
     select_branching_decision(
         &SoundBranchCtx {
             base: BranchCtx {
-                reduced: &st.reduced,
+                reduced: &st.model.reduced,
                 node_lb,
                 node_ub,
                 primal,
                 basis,
-                int_vars: &st.meta.int_vars,
+                int_vars: &st.model.int_vars,
                 conflicts: &st.prop.conflicts,
                 parent_min_obj,
                 primal_bound: st.inc.primal_bound(),
@@ -368,11 +368,11 @@ fn push_root_branch_pair(
     left.bound_changes =
         left.bound_changes
             .extend_with(st.prop.symmetry.orbital_fixings_for_zero_branch(
-                &st.reduced,
+                &st.model.reduced,
                 bvar,
-                &st.root_lb,
-                &st.root_ub,
-                (env.debug_sol, &st.map.reduced_to_orig),
+                &st.model.root_lb,
+                &st.model.root_ub,
+                (env.debug_sol, &st.model.map.reduced_to_orig),
             ));
     st.push_open_node(left);
     st.push_open_node(right);
@@ -390,9 +390,9 @@ pub(super) fn seed_root_children(
     let dbg_in_root = debug_sol_in_node(
         env.debug_sol,
         env.orig_problem,
-        &st.map.reduced_to_orig,
+        &st.model.map.reduced_to_orig,
         st.inc.primal_bound(),
-        (&st.root_lb, &st.root_ub),
+        (&st.model.root_lb, &st.model.root_ub),
     );
     match select_tree_branch_decision(
         env,
@@ -505,11 +505,11 @@ pub(super) fn push_serial_branch_children(
     left.bound_changes =
         left.bound_changes
             .extend_with(st.prop.symmetry.orbital_fixings_for_zero_branch(
-                &st.reduced,
+                &st.model.reduced,
                 meta.bvar,
-                &st.node_lb,
-                &st.node_ub,
-                (env.debug_sol, &st.map.reduced_to_orig),
+                &st.buf.node_lb,
+                &st.buf.node_ub,
+                (env.debug_sol, &st.model.map.reduced_to_orig),
             ));
     let frac_down = (meta.x_val - meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
     let down_better = match cert_duals {
@@ -783,8 +783,9 @@ mod tests {
             if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {
                 break;
             }
-            if st.nodes_processed >= 3
-                && st.open_nodes.len() + usize::from(st.active_plunge.is_some()) >= 2
+            if st.ctrl.nodes_processed >= 3
+                && st.ctrl.open_nodes.len() + usize::from(st.exec.plunge().active_node.is_some())
+                    >= 2
             {
                 break;
             }
@@ -793,7 +794,7 @@ mod tests {
         let exec = execute_search_restart(&env, &mut st);
         assert_eq!(exec, RestartExec::Restarted);
         assert_eq!(st.br.restart.restarts_done, 1);
-        assert_eq!(st.open_nodes.len(), 1);
+        assert_eq!(st.ctrl.open_nodes.len(), 1);
         assert_eq!(st.prop.conflicts.len(), conflicts_before);
         assert_eq!(st.br.pseudocosts.avg_down(0), pc_before);
 

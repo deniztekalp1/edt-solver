@@ -515,7 +515,7 @@ pub(super) fn run_root_rins_two_round(
     {
         return;
     }
-    if !st.inc.has_verified_solution() || st.inc.bound_fathoms(st.root_min_dual) {
+    if !st.inc.has_verified_solution() || st.inc.bound_fathoms(st.dual.min_dual) {
         return;
     }
     iter.aux.rins.strict_tried = true;
@@ -525,7 +525,7 @@ pub(super) fn run_root_rins_two_round(
         (true, Some(pre)) if pre.len() == st.reduced.num_vars() => (pre, "pre_cut"),
         _ => (iter.root_sol.primal.as_slice(), "post_cut"),
     };
-    let parent_dual = iter.lp.to_orig_obj(st.root_min_dual);
+    let parent_dual = iter.lp.to_orig_obj(st.dual.min_dual);
 
     let mut history = NeighborhoodHistory::default();
     for round in 0..2u8 {
@@ -535,7 +535,7 @@ pub(super) fn run_root_rins_two_round(
             break;
         }
         if !st.inc.has_verified_solution()
-            || st.inc.bound_fathoms(st.root_min_dual)
+            || st.inc.bound_fathoms(st.dual.min_dual)
             || env.budget.is_stopped()
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         {

@@ -31,9 +31,9 @@ impl TreeState<'_, '_> {
             return true;
         }
         let (lb, ub) = if is_root {
-            (&mut self.root_lb, &mut self.root_ub)
+            (&mut self.model.root_lb, &mut self.model.root_ub)
         } else {
-            (&mut self.node_lb, &mut self.node_ub)
+            (&mut self.buf.node_lb, &mut self.buf.node_ub)
         };
         let mut changes = extra_changes;
         let mut any_improved = false;
@@ -64,15 +64,15 @@ impl TreeState<'_, '_> {
             self.refresh_obj_prop_baseline();
         }
         let bounds = if is_root {
-            (&self.root_lb[..], &self.root_ub[..])
+            (&self.model.root_lb[..], &self.model.root_ub[..])
         } else {
-            (&self.node_lb[..], &self.node_ub[..])
+            (&self.buf.node_lb[..], &self.buf.node_ub[..])
         };
         paranoia_check_node_bounds(
             dbg_in_node,
             env.debug_sol,
             env.orig_problem,
-            &self.map.reduced_to_orig,
+            &self.model.map.reduced_to_orig,
             self.inc.primal_bound(),
             bounds,
             "sb_common_deductions",
@@ -98,7 +98,7 @@ impl TreeState<'_, '_> {
         ) {
             self.record_pruned_node_weight(depth);
             self.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-            self.plunge_steps = 0;
+            self.exec.plunge_mut().steps = 0;
             return None;
         }
         Some(extra_delta.len() > before)
@@ -110,10 +110,10 @@ impl TreeState<'_, '_> {
             self.prop.last_global_prop_fixings = self.prop.global_unit_fixings;
             let mark = ProfileMark::start();
             let ok = self.prop.fbbt.propagate_all_with_conflicts(
-                &self.reduced,
+                &self.model.reduced,
                 &self.cuts.lp_epoch.lp,
-                &mut self.root_lb,
-                &mut self.root_ub,
+                &mut self.model.root_lb,
+                &mut self.model.root_ub,
                 &mut self.prop.conflicts,
             );
             self.metrics
@@ -125,7 +125,7 @@ impl TreeState<'_, '_> {
             self.refresh_obj_prop_baseline();
             self.prop
                 .conflicts
-                .notify_root_fix(0, &self.root_lb, &self.root_ub);
+                .notify_root_fix(0, &self.model.root_lb, &self.model.root_ub);
         }
         true
     }
@@ -136,8 +136,8 @@ impl TreeState<'_, '_> {
         }
         let mark = ProfileMark::start();
         let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
+            reduced: &self.model.reduced,
+            map: &self.model.map,
             lp: &self.cuts.lp_epoch.lp,
             debug_sol: self.conflict_debug_sol(env),
         };
@@ -145,9 +145,9 @@ impl TreeState<'_, '_> {
         let mut need_prop = false;
         match analyze_fbbt_uip_conflict(
             &model,
-            &mut self.root_lb,
-            &mut self.root_ub,
-            (&self.node_lb, &self.node_ub),
+            &mut self.model.root_lb,
+            &mut self.model.root_ub,
+            (&self.buf.node_lb, &self.buf.node_ub),
             &mut self.prop.fbbt.trail,
             &mut self.prop.conflicts,
         ) {
@@ -162,8 +162,8 @@ impl TreeState<'_, '_> {
                     .materialize_into(&mut self.buf.node_changes_buf);
                 learn_conflict_from_node(
                     &model,
-                    &mut self.root_lb,
-                    &mut self.root_ub,
+                    &mut self.model.root_lb,
+                    &mut self.model.root_ub,
                     &self.buf.node_changes_buf,
                     true,
                     &mut self.prop.conflict_ws,
@@ -190,8 +190,8 @@ impl TreeState<'_, '_> {
     ) -> bool {
         let mark = ProfileMark::start();
         let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
+            reduced: &self.model.reduced,
+            map: &self.model.map,
             lp: &self.cuts.lp_epoch.lp,
             debug_sol: self.conflict_debug_sol(env),
         };
@@ -202,7 +202,7 @@ impl TreeState<'_, '_> {
             match learn_farkas_conflict(
                 &model,
                 ray,
-                (&mut self.root_lb, &mut self.root_ub),
+                (&mut self.model.root_lb, &mut self.model.root_ub),
                 w_bounds,
                 trail,
                 &mut self.prop.conflict_ws,
@@ -228,8 +228,8 @@ impl TreeState<'_, '_> {
                 .materialize_into(&mut self.buf.node_changes_buf);
             learn_conflict_from_node(
                 &model,
-                &mut self.root_lb,
-                &mut self.root_ub,
+                &mut self.model.root_lb,
+                &mut self.model.root_ub,
                 &self.buf.node_changes_buf,
                 false,
                 &mut self.prop.conflict_ws,
@@ -256,8 +256,8 @@ impl TreeState<'_, '_> {
 
     #[inline]
     pub(super) fn total_open_nodes(&self) -> usize {
-        self.open_nodes.len()
-            + usize::from(self.active_plunge.is_some())
+        self.ctrl.open_nodes.len()
+            + usize::from(self.exec.plunge().active_node.is_some())
             + self.carried_plunge_count()
     }
 
@@ -272,7 +272,7 @@ impl TreeState<'_, '_> {
     pub(super) fn push_open_node(&mut self, mut node: SearchNode) {
         const MAX_OPEN_BASIS_BYTES: usize = 256 * 1024 * 1024;
         if let Some(basis) = node.basis.take() {
-            let open_cnt = self.open_nodes.len().saturating_add(1);
+            let open_cnt = self.ctrl.open_nodes.len().saturating_add(1);
             let (no_dse_b, with_dse_b) = basis.compact_byte_estimates();
             if open_cnt.saturating_mul(with_dse_b) <= MAX_OPEN_BASIS_BYTES {
                 node.basis = Some(basis.into_compact(true));
@@ -280,7 +280,7 @@ impl TreeState<'_, '_> {
                 node.basis = Some(basis.into_compact(false));
             }
         }
-        self.open_nodes.push(node);
+        self.ctrl.open_nodes.push(node);
     }
 
     pub(super) fn make_domain_fixed_child(
@@ -310,13 +310,13 @@ impl TreeState<'_, '_> {
         env: &TreeEnv<'_>,
         top: &SearchNode,
     ) -> Option<(LpSolution, Vec<f64>, Vec<f64>)> {
-        let mut r_lb = vec![0.0; self.root_lb.len()];
-        let mut r_ub = vec![0.0; self.root_ub.len()];
+        let mut r_lb = vec![0.0; self.model.root_lb.len()];
+        let mut r_ub = vec![0.0; self.model.root_ub.len()];
         top.bound_changes
             .materialize_into(&mut self.buf.node_changes_buf);
         if !apply_node_bounds(
-            &self.root_lb,
-            &self.root_ub,
+            &self.model.root_lb,
+            &self.model.root_ub,
             &self.buf.node_changes_buf,
             &mut r_lb,
             &mut r_ub,
@@ -330,7 +330,7 @@ impl TreeState<'_, '_> {
         let r_cfg = LpConfig {
             max_iters: r_max_iters,
             time_limit_s: env.budget.lp_time_limit_s(0.15),
-            seed: env.config.seed.wrapping_add(self.nodes_processed),
+            seed: env.config.seed.wrapping_add(self.ctrl.nodes_processed),
             ..LpConfig::default()
         };
         let (r_basis, resolve_kind) = resolve_node_basis_for_epoch(
@@ -370,7 +370,7 @@ impl TreeState<'_, '_> {
     }
 
     pub(super) fn clear_all_open_nodes(&mut self) {
-        self.open_nodes.clear();
+        self.ctrl.open_nodes.clear();
         self.clear_serial_plunge();
         self.exec.with_parallel_mut(|p| {
             p.carried_plunge.fill(None);
@@ -380,7 +380,7 @@ impl TreeState<'_, '_> {
 
     #[inline]
     pub(super) fn record_pruned_node_weight(&mut self, depth: u32) {
-        add_pruned_weight(&mut self.pruned_tree_weight, depth);
+        add_pruned_weight(&mut self.ctrl.pruned_tree_weight, depth);
     }
 
     pub(super) fn fathom_carried_plunge(&mut self) {
@@ -392,7 +392,7 @@ impl TreeState<'_, '_> {
             if let Some(n) = slot.as_ref()
                 && pb.fathoms_min_dual_with_offset(n.dual_bound, min_offset)
             {
-                add_pruned_weight(&mut self.pruned_tree_weight, n.depth);
+                add_pruned_weight(&mut self.ctrl.pruned_tree_weight, n.depth);
                 *slot = None;
                 par.carry_steps[v] = 0;
                 self.metrics
@@ -477,7 +477,7 @@ impl TreeState<'_, '_> {
         };
         let min_offset = self.inc.min_obj_offset();
         let before = self.ctrl.unresolved_nodes.len();
-        let weight = &mut self.pruned_tree_weight;
+        let weight = &mut self.ctrl.pruned_tree_weight;
         self.ctrl.unresolved_nodes.retain(|n| {
             let pruned = pb.fathoms_min_dual_with_offset(n.dual_bound, min_offset);
             if pruned {
@@ -513,7 +513,7 @@ impl TreeState<'_, '_> {
         let min_db = self.current_dual_bound(None);
         self.br
             .dual_stagnation
-            .observe(min_db.max(self.br.root_min_dual), self.nodes_processed);
+            .observe(min_db.max(self.br.root_min_dual), self.ctrl.nodes_processed);
         let clamped = self.inc.min_obj().map_or(min_db, |bm| min_db.min(bm));
         let want_dual = self.trace.would_improve_dual(clamped);
         let want_hb = self.trace.has_heartbeat_sink();
@@ -524,12 +524,12 @@ impl TreeState<'_, '_> {
         let orig_dual = clamped.is_finite().then(|| self.lp().to_orig_obj(clamped));
         if want_dual && let Some(d) = orig_dual {
             self.trace
-                .record_dual_bound(self.nodes_processed, clamped, d, elapsed);
+                .record_dual_bound(self.ctrl.nodes_processed, clamped, d, elapsed);
         }
         if want_hb {
             self.trace.maybe_heartbeat(
                 elapsed,
-                self.nodes_processed,
+                self.ctrl.nodes_processed,
                 self.metrics.lp_iters,
                 crate::work::current(),
                 self.inc.orig_obj(),
@@ -540,13 +540,13 @@ impl TreeState<'_, '_> {
 
     pub(super) fn current_dual_bound(&self, extra_node_dual: Option<f64>) -> f64 {
         let mut min_db = extra_node_dual.unwrap_or(f64::INFINITY);
-        if let Some(ref p_node) = self.active_plunge {
+        if let Some(ref p_node) = self.exec.plunge().active_node {
             min_db = min_db.min(p_node.dual_bound);
         }
         for c_node in self.exec.carried_plunge().iter().flatten() {
             min_db = min_db.min(c_node.dual_bound);
         }
-        if let Some(top) = self.open_nodes.peek() {
+        if let Some(top) = self.ctrl.open_nodes.peek() {
             min_db = min_db.min(top.dual_bound);
         }
         for u in &self.ctrl.unresolved_nodes {
@@ -790,26 +790,29 @@ pub(super) fn should_force_best_bound_adaptive(
 pub(super) fn pop_adaptive_serial_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
     let cur_dual = st.current_dual_bound(None).max(st.br.root_min_dual);
     let mode = select_node_mode(st.inc.min_obj(), cur_dual);
-    let stagnant = st.br.dual_stagnation.stagnant_nodes(st.nodes_processed);
+    let stagnant = st
+        .br
+        .dual_stagnation
+        .stagnant_nodes(st.ctrl.nodes_processed);
     if should_force_best_bound_adaptive(
         mode,
         st.inc.min_obj(),
         cur_dual,
         stagnant,
-        st.nodes_processed,
-    ) && !st.open_nodes.is_empty()
+        st.ctrl.nodes_processed,
+    ) && !st.ctrl.open_nodes.is_empty()
     {
-        if let Some(p_node) = st.active_plunge.take() {
+        if let Some(p_node) = st.exec.plunge_mut().active_node.take() {
             st.push_open_node(p_node);
         }
-        st.plunge_steps = 0;
-        return st.open_nodes.pop();
+        st.exec.plunge_mut().steps = 0;
+        return st.ctrl.open_nodes.pop();
     }
-    if let Some(p_node) = st.active_plunge.take() {
+    if let Some(p_node) = st.exec.plunge_mut().active_node.take() {
         return Some(p_node);
     }
-    st.plunge_steps = 0;
-    st.open_nodes.pop()
+    st.exec.plunge_mut().steps = 0;
+    st.ctrl.open_nodes.pop()
 }
 
 /// Returns `true` if `child_dual` stays close enough to the global best open bound
@@ -834,28 +837,32 @@ pub(super) fn push_adaptive_single_child(st: &mut TreeState<'_, '_>, child: Sear
         .current_dual_bound(Some(child.dual_bound))
         .max(st.br.root_min_dual);
     let mode = select_node_mode(st.inc.min_obj(), cur_dual);
-    let stagnant = st.br.dual_stagnation.stagnant_nodes(st.nodes_processed);
+    let stagnant = st
+        .br
+        .dual_stagnation
+        .stagnant_nodes(st.ctrl.nodes_processed);
     let cap = effective_plunge_depth(
         mode,
         st.inc.min_obj(),
         cur_dual,
         stagnant,
-        st.nodes_processed,
+        st.ctrl.nodes_processed,
     );
     let flat_plunge = cap > max_plunge_depth_for_mode(mode);
     let frontier_ok = flat_plunge
         || mode != NodeSelectionMode::PureBestBound
         || within_best_bound_frontier(
             child.dual_bound,
-            st.open_nodes.peek().map(|n| n.dual_bound),
+            st.ctrl.open_nodes.peek().map(|n| n.dual_bound),
             st.inc.min_obj(),
         );
-    if st.plunge_steps < cap && frontier_ok {
-        st.active_plunge = Some(child);
-        st.plunge_steps += 1;
+    if st.exec.plunge().steps < cap && frontier_ok {
+        let p = st.exec.plunge_mut();
+        p.active_node = Some(child);
+        p.steps += 1;
     } else {
         st.push_open_node(child);
-        st.plunge_steps = 0;
+        st.exec.plunge_mut().steps = 0;
     }
     st.record_open_nodes();
 }

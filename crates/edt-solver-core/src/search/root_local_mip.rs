@@ -1,6 +1,7 @@
 use crate::budget::Timer;
 use crate::cuts::{
-    CutConfig, CutEnv, CutLoopProfileCtx, root_cut_work_budget, run_root_cut_loop_profiled,
+    CutConfig, CutEnv, CutLoopHooks, CutLoopOutputs, CutLoopProfileCtx, CutLoopScope,
+    root_cut_work_budget, run_root_cut_loop_profiled,
 };
 use crate::cuts::{RoundHeurFeedback, RoundHeurRequest};
 use crate::index::NodeId;
@@ -55,9 +56,10 @@ fn dispatch_local_mip(
         HeurPhase::RootPostCut
     };
     let dual = st
-        .root_min_dual
+        .dual
+        .min_dual
         .is_finite()
-        .then(|| lp.to_orig_obj(st.root_min_dual));
+        .then(|| lp.to_orig_obj(st.dual.min_dual));
     let ctx = HeurRecordCtx::root(phase, st.inc.orig_obj(), dual);
     run_recorded_heuristic(
         Component::LocalMip,
@@ -175,9 +177,9 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     let inc_min = st.inc.verified_min_obj()?;
     let inc_orig = st.inc.orig_obj()?;
     let triv_min = trivial_min_dual_bound(lp)?;
-    let closed = if st.reduced_obj_lattice.is_some() {
-        let rounded = round_min_dual_to_lattice(triv_min, st.reduced_obj_lattice);
-        certified_lattice_optimal(inc_min, rounded, st.reduced_obj_lattice)
+    let closed = if st.dual.obj_lattice.is_some() {
+        let rounded = round_min_dual_to_lattice(triv_min, st.dual.obj_lattice);
+        certified_lattice_optimal(inc_min, rounded, st.dual.obj_lattice)
     } else {
         st.inc.bound_fathoms(triv_min)
     };
@@ -186,7 +188,7 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     }
     let dual_min = triv_min.min(inc_min);
     let dual_orig = lp.to_orig_obj(dual_min);
-    st.root_min_dual = st.root_min_dual.max(dual_min);
+    st.dual.min_dual = st.dual.min_dual.max(dual_min);
     st.metrics.telemetry.root_lp_bound = Some(dual_orig);
     st.metrics.telemetry.search.root_bound_before_cuts = Some(dual_orig);
     st.metrics.telemetry.search.root_bound_after_cuts = Some(dual_orig);
@@ -249,7 +251,7 @@ pub(super) fn run_root_local_mip_capped(
         && st
             .inc
             .min_obj()
-            .is_none_or(|best_min| relative_gap(best_min, st.root_min_dual) > min_gap);
+            .is_none_or(|best_min| relative_gap(best_min, st.dual.min_dual) > min_gap);
     if !need
         || iter.aux.int_vars.is_empty()
         || iter.lean_lp.num_rows == 0
@@ -441,7 +443,7 @@ pub(super) fn run_root_rins_submip_loop(
         if env.budget.is_stopped()
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
             || st.root_bound_fathoms()
-            || (had_improvement && relative_gap(best_min, st.root_min_dual) <= second_pass_min_gap)
+            || (had_improvement && relative_gap(best_min, st.dual.min_dual) <= second_pass_min_gap)
         {
             return;
         }
@@ -916,15 +918,21 @@ pub(super) fn run_root_cuts_direct(
         telemetry: &mut st.metrics.telemetry,
         profiler: &mut st.metrics.profiler,
         best_root_cut_obj: &mut st.cut.best_root_cut_obj,
-        trace: Some(&mut *st.trace),
         primal_orig: st.inc.orig_obj(),
-        final_lp: Some(final_lp),
-        dual_archive: Some(&mut st.cut.dual_archive),
-        model_generation: st.cut.model_generation,
-        cur_primal_bound: st.inc.primal_bound(),
-        min_obj_offset: st.inc.min_obj_offset(),
-        use_cutoff_scope: opts.2,
-        round_heur,
+        scope: CutLoopScope {
+            model_generation: st.cut.model_generation,
+            cur_primal_bound: st.inc.primal_bound(),
+            min_obj_offset: st.inc.min_obj_offset(),
+            use_cutoff_scope: opts.2,
+        },
+        outputs: CutLoopOutputs {
+            trace: Some(&mut *st.trace),
+            final_lp: Some(final_lp),
+        },
+        hooks: CutLoopHooks {
+            dual_archive: Some(&mut st.cut.dual_archive),
+            round_heur,
+        },
     };
     run_root_cut_loop_profiled(
         &cut_env,
@@ -1006,15 +1014,21 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
         telemetry: &mut st.metrics.telemetry,
         profiler: &mut st.metrics.profiler,
         best_root_cut_obj: &mut st.cut.best_root_cut_obj,
-        trace: Some(&mut *st.trace),
         primal_orig,
-        final_lp: Some(final_lp),
-        dual_archive: Some(&mut st.cut.dual_archive),
-        model_generation: st.cut.model_generation,
-        cur_primal_bound,
-        min_obj_offset,
-        use_cutoff_scope,
-        round_heur: use_inter_heur.then_some(&mut round_heur_cb),
+        scope: CutLoopScope {
+            model_generation: st.cut.model_generation,
+            cur_primal_bound,
+            min_obj_offset,
+            use_cutoff_scope,
+        },
+        outputs: CutLoopOutputs {
+            trace: Some(&mut *st.trace),
+            final_lp: Some(final_lp),
+        },
+        hooks: CutLoopHooks {
+            dual_archive: Some(&mut st.cut.dual_archive),
+            round_heur: use_inter_heur.then_some(&mut round_heur_cb),
+        },
     };
     run_root_cut_loop_profiled(
         &cut_env,

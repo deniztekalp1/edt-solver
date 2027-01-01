@@ -805,7 +805,7 @@ pub(super) fn eval_worker_bound_prune_and_dual_proof(
 
 impl TreeState<'_, '_> {
     pub(super) fn finish_global_fathom(&mut self) {
-        self.pruned_tree_weight = 1.0;
+        self.ctrl.pruned_tree_weight = 1.0;
         self.clear_all_open_nodes();
         self.ctrl.unresolved_nodes.clear();
     }
@@ -842,15 +842,15 @@ impl TreeState<'_, '_> {
                 .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         });
         let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
+            reduced: &self.model.reduced,
+            map: &self.model.map,
             lp: &self.cuts.lp_epoch.lp,
             debug_sol: dual_proof_dbg,
         };
         let res = learn_farkas_conflict(
             &model,
             ray,
-            (&mut self.root_lb, &mut self.root_ub),
+            (&mut self.model.root_lb, &mut self.model.root_ub),
             node_bounds,
             None,
             &mut self.prop.conflict_ws,
@@ -922,7 +922,7 @@ impl TreeState<'_, '_> {
         let (max_activity, activity) = self.prop.conflicts.activity_view();
         let max_clause_len = dual_proof_max_clause_len(&self.prop.conflicts);
         let ctx = DualProofExtractCtx {
-            reduced: &self.reduced,
+            reduced: &self.model.reduced,
             lp: &self.cuts.lp_epoch.lp,
             scaled_model: &self.cuts.lp_epoch.model,
             store: self.prop.conflicts.store(),
@@ -942,8 +942,8 @@ impl TreeState<'_, '_> {
         let extracted = extract_dual_proof_clause(
             &ctx,
             &lp_data,
-            (&self.root_lb, &self.root_ub),
-            (&self.node_lb, &self.node_ub),
+            (&self.model.root_lb, &self.model.root_ub),
+            (&self.buf.node_lb, &self.buf.node_ub),
             Some(&mut self.prop.fbbt.trail),
         );
         let global_fathomed = self.commit_extracted_dual_proof(env, extracted);
@@ -968,14 +968,19 @@ impl TreeState<'_, '_> {
         let Some(mut clause) = extracted.clause else {
             return false;
         };
-        if !simplify_bound_disj(&self.reduced, &self.root_lb, &self.root_ub, &mut clause) {
+        if !simplify_bound_disj(
+            &self.model.reduced,
+            &self.model.root_lb,
+            &self.model.root_ub,
+            &mut clause,
+        ) {
             return false;
         }
         let final_len = clause.len();
         if final_len >= 2 {
             let all_bin = clause
                 .iter()
-                .all(|l| l.to_bin_nogood(&self.reduced).is_some());
+                .all(|l| l.to_bin_nogood(&self.model.reduced).is_some());
             let cap = if all_bin {
                 dual_proof_max_clause_len(&self.prop.conflicts)
             } else {
@@ -990,14 +995,14 @@ impl TreeState<'_, '_> {
                 .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         });
         let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
+            reduced: &self.model.reduced,
+            map: &self.model.map,
             lp: &self.cuts.lp_epoch.lp,
             debug_sol: dual_proof_dbg,
         };
         let uip_res = commit_learned_disjunction(
             &model,
-            (&mut self.root_lb, &mut self.root_ub),
+            (&mut self.model.root_lb, &mut self.model.root_ub),
             clause,
             extracted.lbd,
             &extracted.bumped,

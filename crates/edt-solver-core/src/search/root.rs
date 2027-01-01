@@ -162,7 +162,7 @@ impl RootReady {
             cut: st.cut,
             fbbt,
             symmetry: iter.aux.symmetry,
-            root_min_dual: st.root_min_dual,
+            root_min_dual: st.dual.min_dual,
             inc: st.inc,
             metrics: st.metrics,
             debug_sol: st.debug_sol,
@@ -186,6 +186,12 @@ pub(super) struct RootEnv<'a> {
     pub(super) obj_lattice: Option<ObjLattice>,
 }
 
+pub(super) struct RootDualState {
+    pub(super) min_dual: f64,
+    pub(super) obj_lattice: Option<ObjLattice>,
+    pub(super) certified_min_dual: Option<f64>,
+}
+
 pub(super) struct RootState<'a, 'b> {
     pub(super) reduced: MipProblem,
     pub(super) map: PresolveMap,
@@ -193,16 +199,14 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
     pub(super) trace: &'a mut TraceLog<'b>,
-    pub(super) root_min_dual: f64,
-    pub(super) reduced_obj_lattice: Option<ObjLattice>,
-    pub(super) certified_root_min_dual: Option<f64>,
+    pub(super) dual: RootDualState,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) cut: RootCutDualState,
 }
 
 impl RootState<'_, '_> {
     pub(super) fn refresh_reduced_obj_lattice(&mut self, env: &RootEnv<'_>) {
-        self.reduced_obj_lattice = env
+        self.dual.obj_lattice = env
             .config
             .toggles
             .is_enabled(Component::Lattice)
@@ -216,8 +220,9 @@ impl RootState<'_, '_> {
         cert_min: f64,
         label: &str,
     ) {
-        self.certified_root_min_dual = Some(
-            self.certified_root_min_dual
+        self.dual.certified_min_dual = Some(
+            self.dual
+                .certified_min_dual
                 .map_or(cert_min, |prev| prev.max(cert_min)),
         );
         if let Some(dbg) = self.debug_sol.as_ref()
@@ -239,7 +244,7 @@ impl RootState<'_, '_> {
             return;
         };
         let raw_min = orig_db.to_min(env.orig_problem.obj_sense).value();
-        let rounded = round_min_dual_to_lattice(raw_min, self.reduced_obj_lattice);
+        let rounded = round_min_dual_to_lattice(raw_min, self.dual.obj_lattice);
         let valid = if cutoff_dependent {
             self.inc.min_obj().map_or(rounded, |bm| rounded.min(bm))
         } else {
@@ -252,14 +257,14 @@ impl RootState<'_, '_> {
 
     pub(super) fn is_certified_root_optimal(&self) -> bool {
         matches!(
-            (self.inc.verified_min_obj(), self.certified_root_min_dual),
+            (self.inc.verified_min_obj(), self.dual.certified_min_dual),
             (Some(inc_min), Some(cert_dual))
-                if certified_lattice_optimal(inc_min, cert_dual, self.reduced_obj_lattice)
+                if certified_lattice_optimal(inc_min, cert_dual, self.dual.obj_lattice)
         )
     }
 
     pub(super) fn root_bound_fathoms(&self) -> bool {
-        self.is_certified_root_optimal() || self.inc.bound_fathoms(self.root_min_dual)
+        self.is_certified_root_optimal() || self.inc.bound_fathoms(self.dual.min_dual)
     }
 
     pub(super) fn finish_root_bound_closed(
@@ -309,7 +314,7 @@ pub(super) fn paranoia_check_root_state(
     {
         dbg.check_lp_feasible(&st.map.reduced_to_orig, lp, context);
         if check_dual {
-            dbg.check_min_dual(env.orig_problem, st.root_min_dual, "root_min_dual");
+            dbg.check_min_dual(env.orig_problem, st.dual.min_dual, "root_min_dual");
         }
     }
 }
@@ -338,9 +343,11 @@ fn init_root_state<'a, 'b>(
         inc,
         metrics: SearchMetrics::start(),
         trace,
-        root_min_dual: f64::NEG_INFINITY,
-        reduced_obj_lattice,
-        certified_root_min_dual: None,
+        dual: RootDualState {
+            min_dual: f64::NEG_INFINITY,
+            obj_lattice: reduced_obj_lattice,
+            certified_min_dual: None,
+        },
         debug_sol: env.debug_sol.cloned(),
         cut: RootCutDualState::new(
             env.config.toggles.is_enabled(Component::MultiDualRc),
@@ -773,7 +780,7 @@ mod tests {
         let mut trace = TraceLog::default();
         let mut st = init_root_state(&env, sp, &mut trace);
         assert_eq!(
-            st.reduced_obj_lattice,
+            st.dual.obj_lattice,
             Some(ObjLattice {
                 step: 5.0,
                 offset: 0.25,
@@ -789,12 +796,12 @@ mod tests {
         ));
 
         st.record_certified_root_dual(&env, None, false);
-        assert_eq!(st.certified_root_min_dual, None);
+        assert_eq!(st.dual.certified_min_dual, None);
         assert!(!st.is_certified_root_optimal());
         assert!(!st.root_bound_fathoms());
 
         st.record_certified_root_dual(&env, Some(ExactLpDual(1.1)), false);
-        assert_eq!(st.certified_root_min_dual, Some(5.25));
+        assert_eq!(st.dual.certified_min_dual, Some(5.25));
         assert!(st.is_certified_root_optimal());
         assert!(st.root_bound_fathoms());
     }
@@ -823,7 +830,7 @@ mod tests {
         };
         let mut trace = TraceLog::default();
         let mut st = init_root_state(&env, sp, &mut trace);
-        assert_eq!(st.reduced_obj_lattice, None);
+        assert_eq!(st.dual.obj_lattice, None);
         assert!(st.inc.try_accept(
             &prob,
             vec![1.0, 0.0],
@@ -834,12 +841,12 @@ mod tests {
         ));
 
         st.record_certified_root_dual(&env, Some(ExactLpDual(1.1)), false);
-        assert_eq!(st.certified_root_min_dual, Some(1.1));
+        assert_eq!(st.dual.certified_min_dual, Some(1.1));
         assert!(!st.is_certified_root_optimal());
         assert!(!st.root_bound_fathoms());
 
         st.refresh_reduced_obj_lattice(&env);
-        assert_eq!(st.reduced_obj_lattice, None);
+        assert_eq!(st.dual.obj_lattice, None);
 
         let cfg_on = base_config(SolverToggles::default(), None);
         let env_on = RootEnv {
@@ -848,7 +855,7 @@ mod tests {
         };
         st.refresh_reduced_obj_lattice(&env_on);
         assert_eq!(
-            st.reduced_obj_lattice,
+            st.dual.obj_lattice,
             Some(ObjLattice {
                 step: 5.0,
                 offset: 0.25,
@@ -894,7 +901,7 @@ mod tests {
             };
             let mut trace = TraceLog::default();
             let mut st = init_root_state(&env, sp, &mut trace);
-            st.root_min_dual = rounded_min;
+            st.dual.min_dual = rounded_min;
             st.record_certified_root_dual(&env, Some(ExactLpDual(raw_dual)), false);
 
             assert!(crate::search::types::gap_closed(
@@ -908,7 +915,7 @@ mod tests {
                 "sense={sense:?}: cutoff slightly better/worse within rel tol must not falsely fathom"
             );
 
-            st.root_min_dual = to_min_obj(sense, cutoff);
+            st.dual.min_dual = to_min_obj(sense, cutoff);
             assert!(st.root_bound_fathoms());
             assert!(!st.is_certified_root_optimal());
             assert_eq!(
@@ -986,7 +993,7 @@ mod tests {
             };
             let mut trace = TraceLog::default();
             let mut st = init_root_state(&env, sp, &mut trace);
-            assert_eq!(st.reduced_obj_lattice, None);
+            assert_eq!(st.dual.obj_lattice, None);
             assert!(st.inc.try_accept(
                 prob,
                 vec![1.0, 1.0],
@@ -996,12 +1003,12 @@ mod tests {
                 st.trace,
             ));
             st.record_certified_root_dual(&env, Some(ExactLpDual(1.2)), false);
-            assert_eq!(st.certified_root_min_dual, Some(1.2));
+            assert_eq!(st.dual.certified_min_dual, Some(1.2));
             assert!(!st.is_certified_root_optimal());
 
             let inc_min = st.inc.min_obj().unwrap_or(0.0);
             st.record_certified_root_dual(&env, Some(ExactLpDual(inc_min + 5.0)), true);
-            assert_eq!(st.certified_root_min_dual, Some(inc_min));
+            assert_eq!(st.dual.certified_min_dual, Some(inc_min));
         }
     }
 
@@ -1042,7 +1049,7 @@ mod tests {
                     st.trace,
                 ));
                 st.record_certified_root_dual(&env, Some(ExactLpDual(opt_orig_dual)), false);
-                st.root_min_dual = to_min_obj(sense, opt_orig_dual);
+                st.dual.min_dual = to_min_obj(sense, opt_orig_dual);
                 assert!(
                     !st.is_certified_root_optimal(),
                     "sense={sense:?} step={step}: 1-step gap under large offset must NOT certify optimal"

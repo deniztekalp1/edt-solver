@@ -356,11 +356,11 @@ fn resolve_rc_lp_step(
                     env.obj_is_integral,
                 )
                 .min(best_min);
-                st.root_min_dual = st.root_min_dual.max(clamped);
+                st.dual.min_dual = st.dual.min_dual.max(clamped);
                 st.trace.record_dual_bound(
                     0,
-                    st.root_min_dual,
-                    iter.lp.to_orig_obj(st.root_min_dual),
+                    st.dual.min_dual,
+                    iter.lp.to_orig_obj(st.dual.min_dual),
                     env.budget.elapsed_secs(),
                 );
             }
@@ -484,7 +484,7 @@ fn handle_rc_recut_lp_result(
                 .is_some_and(|pb| pb.fathoms_min_dual_with_offset(db_min, st.inc.min_obj_offset()))
             {
                 let clamped = round_min_dual(db_min, env.obj_is_integral).min(best_min);
-                st.root_min_dual = st.root_min_dual.max(clamped);
+                st.dual.min_dual = st.dual.min_dual.max(clamped);
                 st.record_certified_root_dual(env, Some(db), true);
                 return Some(st.finish_root_bound_closed(&iter.lp, env.budget, false));
             }
@@ -505,11 +505,11 @@ fn handle_rc_recut_lp_result(
                 env.obj_is_integral,
             )
             .min(best_min);
-            st.root_min_dual = st.root_min_dual.max(clamped);
+            st.dual.min_dual = st.dual.min_dual.max(clamped);
             st.trace.record_dual_bound(
                 0,
-                st.root_min_dual,
-                iter.lp.to_orig_obj(st.root_min_dual),
+                st.dual.min_dual,
+                iter.lp.to_orig_obj(st.dual.min_dual),
                 env.budget.elapsed_secs(),
             );
         }
@@ -536,9 +536,10 @@ fn run_rc_rins_dive(
     let work_cap = crate::search::root_heuristics::root_heur_work_cap(iter.root_lp_work, 2);
     let best_min_snap = st.inc.min_obj();
     let dual = st
-        .root_min_dual
+        .dual
+        .min_dual
         .is_finite()
-        .then(|| iter.lp.to_orig_obj(st.root_min_dual));
+        .then(|| iter.lp.to_orig_obj(st.dual.min_dual));
     let hctx = HeurRecordCtx::root(HeurPhase::RootPostCut, st.inc.orig_obj(), dual);
     let _work_guard = crate::work::WorkStopGuard::new(work_cap);
     run_recorded_heuristic(
@@ -721,9 +722,11 @@ mod tests {
             inc: IncumbentTracker::default(),
             metrics: SearchMetrics::start(),
             trace: &mut trace,
-            root_min_dual: f64::NEG_INFINITY,
-            reduced_obj_lattice: None,
-            certified_root_min_dual: None,
+            dual: crate::search::root::RootDualState {
+                min_dual: f64::NEG_INFINITY,
+                obj_lattice: None,
+                certified_min_dual: None,
+            },
             debug_sol: None,
             cut: crate::search::root::RootCutDualState::new(true, None),
         };

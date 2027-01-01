@@ -808,9 +808,10 @@ pub(super) fn record_certified_root_dual(
     if !cert_min.is_finite() {
         return false;
     }
-    st.root_min_dual = st.root_min_dual.max(cert_min);
-    st.certified_root_min_dual = Some(
-        st.certified_root_min_dual
+    st.dual.min_dual = st.dual.min_dual.max(cert_min);
+    st.dual.certified_min_dual = Some(
+        st.dual
+            .certified_min_dual
             .map_or(cert_min, |p| p.max(cert_min)),
     );
     if let Some(dbg) = st.debug_sol.as_ref()
@@ -870,7 +871,7 @@ pub(super) fn finish_pre_lp_reform_call(
     }
     if st.is_certified_root_optimal() {
         if let (Some(inc_min), Some(cert_dual)) =
-            (st.inc.verified_min_obj(), st.certified_root_min_dual)
+            (st.inc.verified_min_obj(), st.dual.certified_min_dual)
         {
             let dual_min = cert_dual.min(inc_min);
             let dual_orig = lean_lp.to_orig_obj(dual_min);
@@ -914,8 +915,8 @@ fn apply_verified_target_bound(
         }) => {
             let cert_min = lift_exact_bound_to_min_f64(
                 exact_min_bound,
-                st.reduced_obj_lattice,
-                st.reduced_obj_lattice,
+                st.dual.obj_lattice,
+                st.dual.obj_lattice,
                 env.config.toggles.is_enabled(Component::Lattice),
             );
             record_certified_root_dual(env, st, cert_min, "target_reform_certified_dual");
