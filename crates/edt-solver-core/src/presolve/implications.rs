@@ -3,6 +3,10 @@
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
+use crate::presolve::bound_side::{
+    BoundSide, collect_unfixed_row_terms, commit_var_bounds, lit_for_val, order_pair, term_min,
+    tighten_var_bounds,
+};
 use crate::presolve::cliques::{is_unfixed_bin01, lit_is_neg, lit_var};
 use crate::presolve::state::{PassResult, PresolveState, lit_neg, lit_pos, next_stamp};
 use crate::presolve::{
@@ -24,7 +28,7 @@ const MAX_BFS_VISITS: usize = 1_024;
 #[derive(Debug, Clone, Copy)]
 struct ImpliedBound {
     col: usize,
-    is_ub: bool,
+    side: BoundSide,
     bound: f64,
 }
 
@@ -52,11 +56,14 @@ impl ImplGraph {
 
     #[inline]
     fn add_impl(&mut self, u: usize, v: usize) {
-        if self.edge_budget == 0 || u == v {
+        if u == v {
             return;
         }
         if (u ^ 1) == v {
             self.direct_fixings.push(u ^ 1);
+            return;
+        }
+        if self.edge_budget == 0 {
             return;
         }
         for (a, b) in [(u, v), (v ^ 1, u ^ 1)] {
@@ -69,16 +76,12 @@ impl ImplGraph {
 
     #[inline]
     fn add_conflict(&mut self, l1: usize, l2: usize) {
-        if l1 == l2 {
-            self.direct_fixings.push(l1 ^ 1);
-        } else if (l1 ^ 1) != l2 {
-            self.add_impl(l1, l2 ^ 1);
-        }
+        self.add_impl(l1, l2 ^ 1);
     }
 
-    fn add_imp_bound(&mut self, lit: usize, col: usize, is_ub: bool, bound: f64) {
+    fn add_imp_bound(&mut self, lit: usize, col: usize, side: BoundSide, bound: f64) {
         if self.imp_bounds[lit].len() < MAX_IMPL_BOUNDS_PER_LIT {
-            self.imp_bounds[lit].push(ImpliedBound { col, is_ub, bound });
+            self.imp_bounds[lit].push(ImpliedBound { col, side, bound });
         }
     }
 }
@@ -149,10 +152,7 @@ fn build_impl_graph(st: &PresolveState<'_>, budget: Budget) -> Result<Option<Imp
     let mut g = ImplGraph::new(st.num_vars());
     for &(c0, v0, c1, v1) in &st.orig_conflicts {
         if is_unfixed_bin01(st, c0) && is_unfixed_bin01(st, c1) {
-            g.add_conflict(
-                if v0 { lit_pos(c0) } else { lit_neg(c0) },
-                if v1 { lit_pos(c1) } else { lit_neg(c1) },
-            );
+            g.add_conflict(lit_for_val(c0, v0), lit_for_val(c1, v1));
         }
     }
 
@@ -164,38 +164,18 @@ fn build_impl_graph(st: &PresolveState<'_>, budget: Budget) -> Result<Option<Imp
         if !st.active_rows[i] {
             continue;
         }
-        unfixed.clear();
-        let (mut shift, mut too_long) = (0.0_f64, false);
-        for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-            if a.abs() <= 1e-13 || st.substituted[j] {
-                continue;
-            }
-            if st.is_fixed(j) {
-                shift += a * st.fixed_val(j);
-            } else if unfixed.len() >= MAX_ROW_LEN_IMPL {
-                too_long = true;
-                break;
-            } else {
-                unfixed.push((j, a));
-            }
-        }
-        if too_long || unfixed.len() < 2 {
+        let Some(shift) = collect_unfixed_row_terms(st, i, MAX_ROW_LEN_IMPL, &mut unfixed) else {
+            continue;
+        };
+        if unfixed.len() < 2 {
             continue;
         }
         dedup_row_terms(&mut unfixed);
         if unfixed.len() < 2 {
             continue;
         }
-        let lhs = if st.row_lhs[i].is_finite() {
-            st.row_lhs[i] - shift
-        } else {
-            f64::NEG_INFINITY
-        };
-        let rhs = if st.row_rhs[i].is_finite() {
-            st.row_rhs[i] - shift
-        } else {
-            f64::INFINITY
-        };
+        let shift_b = |b: f64| if b.is_finite() { b - shift } else { b };
+        let (lhs, rhs) = (shift_b(st.row_lhs[i]), shift_b(st.row_rhs[i]));
 
         if unfixed.len() == 2 {
             let ((c0, a0), (c1, a1)) = (unfixed[0], unfixed[1]);
@@ -203,11 +183,7 @@ fn build_impl_graph(st: &PresolveState<'_>, budget: Budget) -> Result<Option<Imp
             if b0 && b1 {
                 extract_two_bin_row(&mut g, (c0, a0), (c1, a1), (lhs, rhs))?;
             } else if b0 != b1 {
-                let (bin_t, z_t) = if b0 {
-                    ((c0, a0), (c1, a1))
-                } else {
-                    ((c1, a1), (c0, a0))
-                };
+                let (bin_t, z_t) = order_pair(b0, (c0, a0), (c1, a1));
                 extract_bin_vub_bounds(st, &mut g, bin_t, z_t, (lhs, rhs));
             }
         } else {
@@ -226,13 +202,17 @@ fn build_impl_graph(st: &PresolveState<'_>, budget: Budget) -> Result<Option<Imp
     {
         return Ok(None);
     }
-    for list in &mut g.adj {
+    sort_dedup_lists(&mut g.adj);
+    Ok(Some(g))
+}
+
+fn sort_dedup_lists(lists: &mut [Vec<usize>]) {
+    for list in lists {
         if list.len() > 1 {
             list.sort_unstable();
             list.dedup();
         }
     }
-    Ok(Some(g))
 }
 
 fn dedup_row_terms(unfixed: &mut Vec<(usize, f64)>) {
@@ -261,11 +241,8 @@ fn extract_two_bin_row(
 ) -> Result<(), ()> {
     let ((c0, a0), (c1, a1)) = (t0, t1);
     let (lhs, rhs) = bounds;
-    let scale = 1.0
-        + a0.abs()
-        + a1.abs()
-        + if lhs.is_finite() { lhs.abs() } else { 0.0 }
-        + if rhs.is_finite() { rhs.abs() } else { 0.0 };
+    let fin_abs = |v: f64| if v.is_finite() { v.abs() } else { 0.0 };
+    let scale = 1.0 + a0.abs() + a1.abs() + fin_abs(lhs) + fin_abs(rhs);
     let tol = 1e-6 * scale;
     let mut feas = [true; 4];
     let mut feas_cnt = 0usize;
@@ -274,38 +251,37 @@ fn extract_two_bin_row(
         .enumerate()
     {
         let act = a0 * v0 + a1 * v1;
-        if (rhs.is_finite() && act > rhs + tol) || (lhs.is_finite() && act < lhs - tol) {
-            feas[idx] = false;
-        } else {
-            feas_cnt += 1;
-        }
+        feas[idx] = !(rhs.is_finite() && act > rhs + tol || lhs.is_finite() && act < lhs - tol);
+        feas_cnt += usize::from(feas[idx]);
     }
-    let lit = |c: usize, pos: bool| if pos { lit_pos(c) } else { lit_neg(c) };
     match feas_cnt {
         0 => return Err(()),
         1 => {
             let idx = feas.iter().position(|&f| f).unwrap_or(0);
-            g.direct_fixings.push(lit(c0, (idx & 2) != 0));
-            g.direct_fixings.push(lit(c1, (idx & 1) != 0));
+            g.direct_fixings.push(lit_for_val(c0, (idx & 2) != 0));
+            g.direct_fixings.push(lit_for_val(c1, (idx & 1) != 0));
         }
         2 => {
             let (c0_0, c0_1) = (feas[0] || feas[1], feas[2] || feas[3]);
             let (c1_0, c1_1) = (feas[0] || feas[2], feas[1] || feas[3]);
             if !c0_0 || !c0_1 {
-                g.direct_fixings.push(lit(c0, c0_1));
+                g.direct_fixings.push(lit_for_val(c0, c0_1));
             }
             if !c1_0 || !c1_1 {
-                g.direct_fixings.push(lit(c1, c1_1));
+                g.direct_fixings.push(lit_for_val(c1, c1_1));
             }
             if c0_0 && c0_1 && c1_0 && c1_1 {
-                let target = lit(c1, feas[0] && feas[3]);
+                let target = lit_for_val(c1, feas[0] && feas[3]);
                 g.add_impl(lit_pos(c0), target);
                 g.add_impl(target, lit_pos(c0));
             }
         }
         3 => {
             let forb = feas.iter().position(|&f| !f).unwrap_or(0);
-            g.add_conflict(lit(c0, (forb & 2) != 0), lit(c1, (forb & 1) != 0));
+            g.add_conflict(
+                lit_for_val(c0, (forb & 2) != 0),
+                lit_for_val(c1, (forb & 1) != 0),
+            );
         }
         _ => {}
     }
@@ -329,33 +305,20 @@ fn extract_bin_vub_bounds(
             continue;
         }
         let (ab, az) = (sign * a_b, sign * a_z);
-        let is_ub = az > 0.0;
+        let side = BoundSide::from_is_ub(az > 0.0);
+        let (cur, opp) = (side.var_bound(st, z_col), side.flip().var_bound(st, z_col));
         for (val_b, lit) in [(0.0_f64, lit_neg(b_col)), (1.0_f64, lit_pos(b_col))] {
             let mut bnd = (side_rhs - ab * val_b) / az;
             if !bnd.is_finite() || bnd.abs() > MAX_FINITE_BOUND {
                 continue;
             }
             if z_is_int {
-                bnd = if is_ub {
-                    (bnd + INT_ROUND_TOL).floor()
-                } else {
-                    (bnd - INT_ROUND_TOL).ceil()
-                };
+                bnd = side.round_int(bnd, INT_ROUND_TOL);
             }
-            if is_ub {
-                if bnd < st.lb[z_col] - FEAS_TOL * (1.0 + st.lb[z_col].abs()) {
-                    g.direct_fixings.push(lit ^ 1);
-                } else if !st.ub[z_col].is_finite()
-                    || bnd < st.ub[z_col] - 1e-7 * (1.0 + st.ub[z_col].abs())
-                {
-                    g.add_imp_bound(lit, z_col, true, bnd);
-                }
-            } else if bnd > st.ub[z_col] + FEAS_TOL * (1.0 + st.ub[z_col].abs()) {
+            if side.is_tighter(bnd, opp, FEAS_TOL * (1.0 + opp.abs())) {
                 g.direct_fixings.push(lit ^ 1);
-            } else if !st.lb[z_col].is_finite()
-                || bnd > st.lb[z_col] + 1e-7 * (1.0 + st.lb[z_col].abs())
-            {
-                g.add_imp_bound(lit, z_col, false, bnd);
+            } else if !cur.is_finite() || side.is_tighter(bnd, cur, 1e-7 * (1.0 + cur.abs())) {
+                g.add_imp_bound(lit, z_col, side, bnd);
             }
         }
     }
@@ -374,15 +337,14 @@ fn extract_multi_bin_side(
         let a = sign * a_raw;
         max_abs = max_abs.max(a.abs());
         if is_unfixed_bin01(st, j) {
-            if a > 0.0 {
-                bin_terms.push((a, lit_pos(j)));
-            } else {
+            let pos = a > 0.0;
+            if !pos {
                 fin_min += a;
-                bin_terms.push((-a, lit_neg(j)));
             }
+            bin_terms.push((a.abs(), lit_for_val(j, pos)));
         } else {
             all_bin = false;
-            let tmin = if a > 0.0 { a * st.lb[j] } else { a * st.ub[j] };
+            let tmin = term_min(a, st.lb[j], st.ub[j]);
             if !tmin.is_finite() {
                 return;
             }
@@ -503,8 +465,7 @@ struct BranchScratch {
     clique_stamp: u32,
     z_mark: Vec<u32>,
     z_stamp: u32,
-    z_lb: Vec<f64>,
-    z_ub: Vec<f64>,
+    z_bounds: Vec<[f64; 2]>,
     queue: VecDeque<usize>,
     work: usize,
 }
@@ -512,7 +473,7 @@ struct BranchScratch {
 struct BranchOutcome {
     feasible: bool,
     reached_lits: Vec<usize>,
-    bounds: Vec<(usize, f64, f64)>,
+    bounds: Vec<(usize, [f64; 2])>,
 }
 
 fn expand_implication_branch(
@@ -529,10 +490,9 @@ fn expand_implication_branch(
     sc.queue.push_back(root_lit);
 
     let (mut reached_lits, mut touched_z, mut feasible) = (Vec::new(), Vec::new(), true);
-    while let Some(u) = sc.queue.pop_front() {
+    'bfs: while let Some(u) = sc.queue.pop_front() {
         let col = lit_var(u);
-        if st.is_fixed(col)
-            && (st.fixed_val(col) - if lit_is_neg(u) { 0.0 } else { 1.0 }).abs() > 0.5
+        if st.is_fixed(col) && (st.fixed_val(col) - f64::from(u8::from(!lit_is_neg(u)))).abs() > 0.5
         {
             feasible = false;
             break;
@@ -543,41 +503,31 @@ fn expand_implication_branch(
             sc.work += 1;
             if sc.clique_mark[cid] == c_stamp {
                 feasible = false;
-                break;
+                break 'bfs;
             }
             sc.clique_mark[cid] = c_stamp;
-        }
-        if !feasible {
-            break;
         }
         for &ib in &g.imp_bounds[u] {
             sc.work += 1;
             let z = ib.col;
             if sc.z_mark[z] != z_stamp {
                 sc.z_mark[z] = z_stamp;
-                sc.z_lb[z] = st.lb[z];
-                sc.z_ub[z] = st.ub[z];
+                sc.z_bounds[z] = [st.lb[z], st.ub[z]];
                 touched_z.push(z);
             }
-            if ib.is_ub {
-                sc.z_ub[z] = sc.z_ub[z].min(ib.bound);
-            } else {
-                sc.z_lb[z] = sc.z_lb[z].max(ib.bound);
-            }
-            if sc.z_lb[z] > sc.z_ub[z] + BOUND_TOL {
+            let slot = &mut sc.z_bounds[z][ib.side.idx()];
+            *slot = ib.side.tighten(*slot, ib.bound);
+            if sc.z_bounds[z][0] > sc.z_bounds[z][1] + BOUND_TOL {
                 feasible = false;
-                break;
+                break 'bfs;
             }
-        }
-        if !feasible {
-            break;
         }
         if reached_lits.len() < MAX_BFS_VISITS {
             for &v in &g.adj[u] {
                 sc.work += 1;
                 if sc.lit_mark[v ^ 1] == l_stamp {
                     feasible = false;
-                    break;
+                    break 'bfs;
                 }
                 if sc.lit_mark[v] != l_stamp {
                     sc.lit_mark[v] = l_stamp;
@@ -585,14 +535,11 @@ fn expand_implication_branch(
                 }
             }
         }
-        if !feasible || sc.work >= MAX_PROBE_WORK {
+        if sc.work >= MAX_PROBE_WORK {
             break;
         }
     }
-    let bounds = touched_z
-        .into_iter()
-        .map(|z| (z, sc.z_lb[z], sc.z_ub[z]))
-        .collect();
+    let bounds = touched_z.into_iter().map(|z| (z, sc.z_bounds[z])).collect();
     (
         BranchOutcome {
             feasible,
@@ -630,8 +577,7 @@ fn probe_implication_roots(
         clique_stamp: 0,
         z_mark: vec![0; n],
         z_stamp: 0,
-        z_lb: vec![0.0; n],
-        z_ub: vec![0.0; n],
+        z_bounds: vec![[0.0; 2]; n],
         queue: VecDeque::new(),
         work: 0,
     };
@@ -668,8 +614,8 @@ fn apply_branch_outcome(
     if !apply_direct_lit_fixings(st, &branch.reached_lits, label).fold(&mut changed) {
         return PassResult::Infeasible;
     }
-    for &(z, nl, nu) in &branch.bounds {
-        if !apply_var_bound_tightening(st, z, nl, nu, label).fold(&mut changed) {
+    for &(z, bounds) in &branch.bounds {
+        if !tighten_var_bounds(st, z, bounds, Some(1e-7), label).fold(&mut changed) {
             return PassResult::Infeasible;
         }
     }
@@ -694,13 +640,13 @@ fn apply_common_branch_deductions(
     {
         return PassResult::Infeasible;
     }
-    for &(z, l0, u0) in &b0.bounds {
+    for &(z, [l0, u0]) in &b0.bounds {
         if sc.z_mark[z] == sc.z_stamp
-            && !apply_var_bound_tightening(
+            && !tighten_var_bounds(
                 st,
                 z,
-                l0.min(sc.z_lb[z]),
-                u0.max(sc.z_ub[z]),
+                [l0.min(sc.z_bounds[z][0]), u0.max(sc.z_bounds[z][1])],
+                Some(1e-7),
                 "presolve_impl_trans_bound",
             )
             .fold(&mut changed)
@@ -722,66 +668,21 @@ fn apply_direct_lit_fixings(
         if st.substituted[col] {
             continue;
         }
-        let (nl, nu) = if lit_is_neg(lit) {
-            (st.lb[col], st.ub[col].min(0.0))
-        } else {
-            (st.lb[col].max(1.0), st.ub[col])
-        };
-        if nl > nu + BOUND_TOL {
+        let neg = lit_is_neg(lit);
+        let side = BoundSide::from_is_ub(neg);
+        let mut bnds = [st.lb[col], st.ub[col]];
+        let cur = bnds[side.idx()];
+        let next = side.tighten(cur, f64::from(u8::from(!neg)));
+        bnds[side.idx()] = next;
+        if bnds[0] > bnds[1] + BOUND_TOL {
             return PassResult::Infeasible;
         }
-        if nl > st.lb[col] + 1e-7 || nu < st.ub[col] - 1e-7 {
-            if let Some(dbg) = st.debug_sol.as_ref() {
-                dbg.check_var_bound(ColIdx(col as u32), nl, nu, label);
-            }
-            st.lb[col] = nl;
-            st.ub[col] = nu;
-            st.stats.bounds_tightened += 1;
+        if side.is_tighter(next, cur, 1e-7) {
+            commit_var_bounds(st, col, bnds, label);
             changed = true;
         }
     }
     PassResult::from_bool(changed)
-}
-
-fn apply_var_bound_tightening(
-    st: &mut PresolveState<'_>,
-    col: usize,
-    mut nl: f64,
-    mut nu: f64,
-    label: &str,
-) -> PassResult {
-    if st.substituted[col] {
-        return PassResult::Unchanged;
-    }
-    if matches!(st.var_types[col], VarType::Binary | VarType::Integer) {
-        if nl.is_finite() && (!st.lb[col].is_finite() || nl > st.lb[col] + BOUND_TOL) {
-            nl = (nl - INT_ROUND_TOL).ceil();
-        }
-        if nu.is_finite() && (!st.ub[col].is_finite() || nu < st.ub[col] - BOUND_TOL) {
-            nu = (nu + INT_ROUND_TOL).floor();
-        }
-    }
-    let imp_l = nl.is_finite()
-        && (!st.lb[col].is_finite() || nl > st.lb[col] + 1e-7 * (1.0 + st.lb[col].abs()));
-    let imp_u = nu.is_finite()
-        && (!st.ub[col].is_finite() || nu < st.ub[col] - 1e-7 * (1.0 + st.ub[col].abs()));
-    if !imp_l && !imp_u {
-        return PassResult::Unchanged;
-    }
-    let (eff_l, eff_u) = (
-        if imp_l { nl } else { st.lb[col] },
-        if imp_u { nu } else { st.ub[col] },
-    );
-    if eff_l > eff_u + BOUND_TOL {
-        return PassResult::Infeasible;
-    }
-    if let Some(dbg) = st.debug_sol.as_ref() {
-        dbg.check_var_bound(ColIdx(col as u32), eff_l, eff_u, label);
-    }
-    st.lb[col] = eff_l;
-    st.ub[col] = eff_u;
-    st.stats.bounds_tightened += 1;
-    PassResult::Changed
 }
 
 fn fix_dag_self_contradictions(
@@ -800,12 +701,7 @@ fn fix_dag_self_contradictions(
             }
         }
     }
-    for list in &mut dag_adj {
-        if list.len() > 1 {
-            list.sort_unstable();
-            list.dedup();
-        }
-    }
+    sort_dedup_lists(&mut dag_adj);
 
     let (mut visited, mut stamp, mut queue, mut work) =
         (vec![0u32; num_sccs], 0u32, VecDeque::new(), 0usize);
@@ -818,11 +714,8 @@ fn fix_dag_self_contradictions(
             continue;
         }
         let (cp, cn) = (comp[lit_pos(j)], comp[lit_neg(j)]);
-        let (src, target, forced_true_lit) = if cp > cn {
-            (cp, cn, lit_neg(j))
-        } else {
-            (cn, cp, lit_pos(j))
-        };
+        let (src, target) = order_pair(cp > cn, cp, cn);
+        let forced_true_lit = lit_for_val(j, cp <= cn);
         if dag_adj[src].is_empty() {
             continue;
         }

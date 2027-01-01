@@ -1,7 +1,9 @@
 //! Equality aggregation, binary-forcing equality substitution, and parallel-column reduction.
 
 use crate::budget::Budget;
-use crate::presolve::fbbt::{quantize_ratio_bits, splitmix64};
+use crate::presolve::bound_side::{
+    BoundSide, col_entries_hash, order_pair, push_unique_entry, term_min_max,
+};
 use crate::presolve::state::{PresolveState, RowActivity, count_unfixed_nz, get_row_act};
 use crate::presolve::substitutions::is_exact_int_row_pivot;
 use crate::presolve::{BOUND_TOL, PostsolveOp};
@@ -84,11 +86,7 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
         if !st.lb[j].is_finite() || !st.ub[j].is_finite() || a.abs() < 1e-5 {
             return None;
         }
-        let (tmin, tmax) = if a > 0.0 {
-            (a * st.lb[j], a * st.ub[j])
-        } else {
-            (a * st.ub[j], a * st.lb[j])
-        };
+        let (tmin, tmax) = term_min_max(a, st.lb[j], st.ub[j]);
         min_all += tmin;
         max_all += tmax;
         active.push((j, a));
@@ -116,11 +114,7 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
             continue;
         }
         let (lb_b, ub_b) = (st.lb[b].round(), st.ub[b].round());
-        let (min_b, max_b) = if a_b > 0.0 {
-            (a_b * lb_b, a_b * ub_b)
-        } else {
-            (a_b * ub_b, a_b * lb_b)
-        };
+        let (min_b, max_b) = term_min_max(a_b, lb_b, ub_b);
         let (min_rest, max_rest) = (min_all - min_b, max_all - max_b);
         let (r0, r1) = (rhs_eff - a_b * lb_b, rhs_eff - a_b * ub_b);
         let tol = 1e-10_f64.min(1e-7 * if idx == min1_idx { min2_a } else { min1_a });
@@ -135,12 +129,7 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
             if p == idx {
                 continue;
             }
-            let (lo_v, hi_v) = if a_k > 0.0 {
-                (st.lb[k], st.ub[k])
-            } else {
-                (st.ub[k], st.lb[k])
-            };
-            let (v0, v1) = if direct { (lo_v, hi_v) } else { (hi_v, lo_v) };
+            let (v0, v1) = order_pair((a_k > 0.0) == direct, st.lb[k], st.ub[k]);
             let (slope, offset) = (v1 - v0, v0 - (v1 - v0) * lb_b);
             if !slope.is_finite() || !offset.is_finite() || slope.abs() > 1e6 || offset.abs() > 1e6
             {
@@ -350,7 +339,7 @@ fn eval_implied_free_cand(
     };
 
     let mut bounds_ok = implied_bounds_from_eq(st, j, a_j, rhs_b, act);
-    if !bounds_ok.0 || !bounds_ok.1 {
+    if !bounds_ok[0] || !bounds_ok[1] {
         let max_other = if col_deg == 2 {
             MAX_DEG2_OTHER_IMPLIED_LEN
         } else {
@@ -364,8 +353,8 @@ fn eval_implied_free_cand(
             &mut bounds_ok,
         );
     }
-    if !bounds_ok.0
-        || !bounds_ok.1
+    if !bounds_ok[0]
+        || !bounds_ok[1]
         || (st.var_types[j] != VarType::Continuous
             && !is_exact_int_row_pivot(st, i, pos, a_j, rhs_b))
     {
@@ -425,24 +414,20 @@ fn implied_bounds_from_eq(
     a_j: f64,
     rhs_b: f64,
     act: RowActivity,
-) -> (bool, bool) {
-    let min_wo = act.min_without(a_j, st.lb[j], st.ub[j]);
-    let max_wo = act.max_without(a_j, st.lb[j], st.ub[j]);
-    let (imp_lb, imp_ub) = if a_j > 0.0 {
-        (
-            max_wo.map_or(f64::NEG_INFINITY, |mx| (rhs_b - mx) / a_j),
-            min_wo.map_or(f64::INFINITY, |mn| (rhs_b - mn) / a_j),
-        )
-    } else {
-        (
-            min_wo.map_or(f64::NEG_INFINITY, |mn| (rhs_b - mn) / a_j),
-            max_wo.map_or(f64::INFINITY, |mx| (rhs_b - mx) / a_j),
-        )
+) -> [bool; 2] {
+    let check = |side: BoundSide| {
+        let cur = side.var_bound(st, j);
+        !cur.is_finite()
+            || side
+                .flip()
+                .flip_if(a_j < 0.0)
+                .activity_without(act, a_j, st.lb[j], st.ub[j])
+                .is_some_and(|mwo| {
+                    let imp = (rhs_b - mwo) / a_j;
+                    imp.is_finite() && side.is_implied_by(imp, cur, 1e-9)
+                })
     };
-    (
-        !st.lb[j].is_finite() || (imp_lb.is_finite() && imp_lb >= st.lb[j] - 1e-9),
-        !st.ub[j].is_finite() || (imp_ub.is_finite() && imp_ub <= st.ub[j] + 1e-9),
-    )
+    [check(BoundSide::Lower), check(BoundSide::Upper)]
 }
 
 fn check_other_rows_implied(
@@ -450,26 +435,24 @@ fn check_other_rows_implied(
     (piv_row, j, max_other_len): (usize, usize, usize),
     inc_rows: &[usize],
     row_acts: &mut [Option<RowActivity>],
-    (lb_ok, ub_ok): &mut (bool, bool),
+    bounds_ok: &mut [bool; 2],
 ) {
     for &r in inc_rows {
-        if *lb_ok && *ub_ok {
+        if bounds_ok[0] && bounds_ok[1] {
             break;
         }
-        let (rhs, lhs) = (st.row_rhs[r], st.row_lhs[r]);
         if r == piv_row
             || !st.active_rows[r]
             || st.row_cols[r].len() > max_other_len
-            || (!rhs.is_finite() && !lhs.is_finite())
+            || (!st.row_rhs[r].is_finite() && !st.row_lhs[r].is_finite())
         {
             continue;
         }
         let act = get_row_act(st, r, row_acts);
-        let (can_rhs, can_lhs) = (
-            rhs.is_finite() && act.inf_min <= 1,
-            lhs.is_finite() && act.inf_max <= 1,
-        );
-        let Some(p) = (can_rhs || can_lhs)
+        let can_any = BoundSide::BOTH
+            .into_iter()
+            .any(|rs| rs.row_bound(st, r).is_finite() && rs.flip().activity_side(act).1 <= 1);
+        let Some(p) = can_any
             .then(|| st.row_cols[r].iter().position(|&c| c == j))
             .flatten()
         else {
@@ -479,20 +462,15 @@ fn check_other_rows_implied(
         if c_j.abs() < 1e-9 {
             continue;
         }
-        let mut mark = |b: f64, is_ub: bool| {
-            if b.is_finite() {
-                if is_ub && b <= st.ub[j] + 1e-9 {
-                    *ub_ok = true;
-                } else if !is_ub && b >= st.lb[j] - 1e-9 {
-                    *lb_ok = true;
+        for row_side in [BoundSide::Upper, BoundSide::Lower] {
+            if let Some(imp) = row_side.implied_var_bound(st, r, act, j, c_j)
+                && imp.is_finite()
+            {
+                let target = row_side.flip_if(c_j < 0.0);
+                if target.is_implied_by(imp, target.var_bound(st, j), 1e-9) {
+                    bounds_ok[target.idx()] = true;
                 }
             }
-        };
-        if can_rhs && let Some(mwo) = act.min_without(c_j, st.lb[j], st.ub[j]) {
-            mark((rhs - mwo) / c_j, c_j > 0.0);
-        }
-        if can_lhs && let Some(mwo) = act.max_without(c_j, st.lb[j], st.ub[j]) {
-            mark((lhs - mwo) / c_j, c_j < 0.0);
         }
     }
 }
@@ -551,11 +529,7 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
             if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
                 continue;
             }
-            if col_entries[j].last().is_some_and(|&(r, _)| r == i) {
-                col_dup[j] = true;
-            } else {
-                col_entries[j].push((i, a));
-            }
+            push_unique_entry(&mut col_entries[j], i, a, &mut col_dup[j]);
         }
     }
 
@@ -570,14 +544,11 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
             if first_a.abs() <= 1e-12 {
                 continue;
             }
-            let mut h = 0u64;
-            for &(r, a) in &col_entries[j] {
-                let q = quantize_ratio_bits(a / first_a);
-                h = h.wrapping_add(splitmix64(
-                    (r as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ splitmix64(q),
-                ));
-            }
-            buckets.push((col_entries[j].len(), h, j));
+            buckets.push((
+                col_entries[j].len(),
+                col_entries_hash(&col_entries[j], first_a),
+                j,
+            ));
         }
         if buckets.len() >= 2 {
             buckets.sort_unstable();
@@ -588,10 +559,11 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
                     break;
                 }
                 let (len, h, _) = buckets[start];
-                let mut end = start + 1;
-                while end < buckets.len() && buckets[end].0 == len && buckets[end].1 == h {
-                    end += 1;
-                }
+                let end = start
+                    + buckets[start..]
+                        .iter()
+                        .take_while(|&&(l, bh, _)| l == len && bh == h)
+                        .count();
                 if end - start >= 2 {
                     processed += end - start;
                     changed |= reduce_parallel_col_bucket(
@@ -623,16 +595,13 @@ fn fix_empty_cols(
             continue;
         }
         let c_min = obj_sign * st.work_obj[j];
-        let target = if c_min > 1e-9 {
-            st.lb[j].is_finite().then_some(st.lb[j])
-        } else if c_min < -1e-9 {
-            st.ub[j].is_finite().then_some(st.ub[j])
-        } else if st.lb[j].is_finite() {
-            Some(st.lb[j])
-        } else if st.ub[j].is_finite() {
-            Some(st.ub[j])
+        let target = if c_min.abs() > 1e-9 {
+            let b = BoundSide::from_is_ub(c_min < 0.0).var_bound(st, j);
+            b.is_finite().then_some(b)
         } else {
-            Some(0.0)
+            [st.lb[j], st.ub[j], 0.0]
+                .into_iter()
+                .find(|v| v.is_finite())
         };
         if let Some(v) = target {
             st.witness_fix_var(j, v, "presolve_empty_col");
@@ -706,17 +675,19 @@ fn reduce_continuous_group(
             .then_with(|| j1.cmp(&j2))
     });
     let mut changed = false;
-    for (fix_to_lb, dom_opt) in [
+    for (fix_side, dom_opt, lbl) in [
         (
-            true,
+            BoundSide::Lower,
             cols.iter().find(|&&(j, _)| !st.ub[j].is_finite()).copied(),
+            "presolve_par_cont_p2a",
         ),
         (
-            false,
+            BoundSide::Upper,
             cols.iter()
                 .rev()
                 .find(|&&(j, _)| !st.lb[j].is_finite())
                 .copied(),
+            "presolve_par_cont_p2b",
         ),
     ] {
         let Some((dom, s_dom)) = dom_opt else {
@@ -728,26 +699,10 @@ fn reduce_continuous_group(
                 continue;
             }
             let c_other = obj_sign * st.work_obj[other] / s_other;
-            let (bnd, ok, lbl) = if fix_to_lb {
-                (
-                    st.lb[other],
-                    c_dom <= c_other + 1e-11,
-                    "presolve_par_cont_p2a",
-                )
-            } else {
-                (
-                    st.ub[other],
-                    c_dom >= c_other - 1e-11,
-                    "presolve_par_cont_p2b",
-                )
-            };
-            if ok && bnd.is_finite() {
+            let bnd = fix_side.var_bound(st, other);
+            if bnd.is_finite() && fix_side.flip().is_implied_by(c_dom, c_other, 1e-11) {
                 st.witness_transfer_to_dom(dom, other, bnd, s_other / s_dom, lbl);
-                if fix_to_lb {
-                    st.ub[other] = bnd;
-                } else {
-                    st.lb[other] = bnd;
-                }
+                *fix_side.flip().var_bound_mut(st, other) = bnd;
                 st.stats.bounds_tightened += 1;
                 changed = true;
             }
@@ -872,15 +827,10 @@ fn has_binary_clique_witness(
     row_acts: &mut [Option<RowActivity>],
 ) -> bool {
     entries.iter().any(|&(r, a)| {
-        let act = get_row_act(st, r, row_acts);
-        (a > 0.0
-            && st.row_rhs[r].is_finite()
-            && act.inf_min == 0
-            && act.fin_min + 2.0 * a > st.row_rhs[r] + 1e-7)
-            || (a < 0.0
-                && st.row_lhs[r].is_finite()
-                && act.inf_max == 0
-                && act.fin_max + 2.0 * a < st.row_lhs[r] - 1e-7)
+        let side = BoundSide::from_is_ub(a > 0.0);
+        let (fin, inf) = side.flip().activity_side(get_row_act(st, r, row_acts));
+        let bound = side.row_bound(st, r);
+        bound.is_finite() && inf == 0 && side.flip().is_tighter(fin + 2.0 * a, bound, 1e-7)
     })
 }
 
@@ -891,18 +841,13 @@ fn all_rows_unit_covering(
 ) -> bool {
     !entries.is_empty()
         && entries.iter().all(|&(r, a)| {
-            let act = get_row_act(st, r, row_acts);
-            if a > 0.0 {
-                !st.row_rhs[r].is_finite()
-                    && st.row_lhs[r].is_finite()
-                    && act.inf_min == 0
-                    && act.fin_min + a >= st.row_lhs[r] - 1e-7
-            } else {
-                !st.row_lhs[r].is_finite()
-                    && st.row_rhs[r].is_finite()
-                    && act.inf_max == 0
-                    && act.fin_max + a <= st.row_rhs[r] + 1e-7
-            }
+            let side = BoundSide::from_is_ub(a < 0.0);
+            let (fin, inf) = side.activity_side(get_row_act(st, r, row_acts));
+            let (bound, opp) = (side.row_bound(st, r), side.flip().row_bound(st, r));
+            !opp.is_finite()
+                && bound.is_finite()
+                && inf == 0
+                && side.is_implied_by(fin + a, bound, 1e-7)
         })
 }
 

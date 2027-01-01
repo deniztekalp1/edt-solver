@@ -4,7 +4,10 @@
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::BOUND_TOL;
-use crate::presolve::fbbt::{quantize_ratio_bits, splitmix64};
+use crate::presolve::bound_side::{
+    BoundSide, col_entries_hash, collect_unfixed_row_terms, one_sided_lock_side, push_unique_entry,
+    term_min,
+};
 use crate::presolve::state::{
     PassResult, PresolveState, RowActivity, get_row_act, is_sorted_subset,
 };
@@ -159,14 +162,9 @@ fn parse_unit_bound_row(st: &PresolveState<'_>, i: usize) -> Option<(bool, f64, 
             return None;
         }
         if sign == 0.0 {
-            if (a - 1.0).abs() <= 1e-11 {
-                sign = 1.0;
-            } else if (a + 1.0).abs() <= 1e-11 {
-                sign = -1.0;
-            } else {
-                return None;
-            }
-        } else if (a - sign).abs() > 1e-11 {
+            sign = a.signum();
+        }
+        if (a - sign).abs() > 1e-11 {
             return None;
         }
         cols.push(j);
@@ -198,17 +196,12 @@ fn collect_unit_bound_rows(st: &PresolveState<'_>, budget: Budget) -> Option<Uni
         let Some((negated, shift, sig, cols)) = parse_unit_bound_row(st, i) else {
             continue;
         };
-        let lb_val = match (negated, has_lhs, has_rhs) {
-            (false, true, _) => Some(st.row_lhs[i] - shift),
-            (true, _, true) => Some(-(st.row_rhs[i] - shift)),
-            _ => None,
+        let sign = BoundSide::from_is_ub(!negated).sign();
+        let side_val = |side: BoundSide| {
+            let b = side.flip_if(negated).row_bound(st, i);
+            b.is_finite().then_some(sign * (b - shift))
         };
-        let ub_val = match (negated, has_lhs, has_rhs) {
-            (false, _, true) => Some(st.row_rhs[i] - shift),
-            (true, true, _) => Some(-(st.row_lhs[i] - shift)),
-            _ => None,
-        };
-        if let Some(lb_b) = lb_val
+        if let Some(lb_b) = side_val(BoundSide::Lower)
             && cols.len() <= MAX_PART_SUB_LEN
         {
             lb_rows.push(UnitBoundRow {
@@ -219,7 +212,7 @@ fn collect_unit_bound_rows(st: &PresolveState<'_>, budget: Budget) -> Option<Uni
                 cols: cols.clone(),
             });
         }
-        if let Some(bound) = ub_val
+        if let Some(bound) = side_val(BoundSide::Upper)
             && cols.len() >= 2
         {
             let ub_idx = ub_rows.len();
@@ -313,13 +306,11 @@ fn apply_subset_partition_pair(
             st.stats.bounds_tightened += 1;
         }
     }
-    if !r1.negated && (!st.row_rhs[r1.row].is_finite() || st.row_rhs[r1.row] > st.row_lhs[r1.row]) {
-        st.row_rhs[r1.row] = st.row_lhs[r1.row];
-        st.check_row_paranoia(r1.row, "presolve_subset_part_le", "presolve_subset_part_ge");
-    } else if r1.negated
-        && (!st.row_lhs[r1.row].is_finite() || st.row_lhs[r1.row] < st.row_rhs[r1.row])
-    {
-        st.row_lhs[r1.row] = st.row_rhs[r1.row];
+    let tight_side = BoundSide::from_is_ub(!r1.negated);
+    let src_val = tight_side.flip().row_bound(st, r1.row);
+    let dst_val = tight_side.row_bound(st, r1.row);
+    if !dst_val.is_finite() || tight_side.is_tighter(src_val, dst_val, 0.0) {
+        *tight_side.row_bound_mut(st, r1.row) = src_val;
         st.check_row_paranoia(r1.row, "presolve_subset_part_le", "presolve_subset_part_ge");
     }
     st.active_rows[r2.row] = false;
@@ -377,21 +368,12 @@ fn collect_general_row_sides(
         if !st.active_rows[i] || (!one_sided && !st.is_eq_row(i, 1e-11)) {
             continue;
         }
-        let (mut terms, mut shift, mut too_wide) = (Vec::new(), 0.0_f64, false);
-        for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-            if a.abs() <= 1e-13 || st.substituted[j] {
-                continue;
-            }
-            if st.is_fixed(j) {
-                shift += a * st.fixed_val(j);
-            } else if terms.len() >= MAX_GEN_DOM_SUPER_LEN {
-                too_wide = true;
-                break;
-            } else {
-                terms.push((j, a));
-            }
-        }
-        if too_wide || terms.len() < 2 {
+        let mut terms = Vec::new();
+        let Some(shift) = collect_unfixed_row_terms(st, i, MAX_GEN_DOM_SUPER_LEN, &mut terms)
+        else {
+            continue;
+        };
+        if terms.len() < 2 {
             continue;
         }
         terms.sort_unstable_by_key(|&(c, _)| c);
@@ -399,24 +381,18 @@ fn collect_general_row_sides(
             continue;
         }
         let sig = bloom_sig(terms.iter().map(|&(c, _)| c));
-        let neg_terms = has_lhs.then(|| terms.iter().map(|&(c, a)| (c, -a)).collect());
-        if has_rhs {
-            push_side(GenRowSide {
-                row: i,
-                is_one_sided: one_sided,
-                sig,
-                rhs: st.row_rhs[i] - shift,
-                terms,
-            });
-        }
-        if let Some(nt) = neg_terms {
-            push_side(GenRowSide {
-                row: i,
-                is_one_sided: !has_rhs,
-                sig,
-                rhs: -(st.row_lhs[i] - shift),
-                terms: nt,
-            });
+        for side in [BoundSide::Upper, BoundSide::Lower] {
+            let b = side.row_bound(st, i);
+            if b.is_finite() {
+                let s = side.sign();
+                push_side(GenRowSide {
+                    row: i,
+                    is_one_sided: one_sided,
+                    sig,
+                    rhs: s * (b - shift),
+                    terms: terms.iter().map(|&(c, a)| (c, s * a)).collect(),
+                });
+            }
         }
     }
     Some((sides, col_sides))
@@ -489,11 +465,7 @@ fn general_row_implies(st: &PresolveState<'_>, s1: &GenRowSide, s2: &GenRowSide)
             }
             p2 += 1;
         } else {
-            let term = if a1 > 0.0 {
-                a1 * st.lb[c1]
-            } else {
-                a1 * st.ub[c1]
-            };
+            let term = term_min(a1, st.lb[c1], st.ub[c1]);
             if !term.is_finite() {
                 return false;
             }
@@ -510,18 +482,16 @@ fn general_row_implies(st: &PresolveState<'_>, s1: &GenRowSide, s2: &GenRowSide)
 // ---------- Dual-valid column dominance ----------
 
 struct CoverColTables {
-    down_entries: Vec<Vec<(usize, f64)>>,
-    up_entries: Vec<Vec<(usize, f64)>>,
+    entries: [Vec<Vec<(usize, f64)>>; 2],
     down_row_cols: Vec<Vec<usize>>,
-    down_sig: Vec<u64>,
-    up_sig: Vec<u64>,
+    sigs: [Vec<u64>; 2],
     is_cover_bin: Vec<bool>,
     cover_bins: Vec<usize>,
 }
 
 fn build_cover_col_tables(st: &PresolveState<'_>, budget: Budget) -> Option<CoverColTables> {
     let (n, m) = (st.num_vars(), st.active_rows.len());
-    let (mut down_entries, mut up_entries) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    let mut entries = [vec![Vec::new(); n], vec![Vec::new(); n]];
     let (mut col_invalid, mut down_row_cols) = (vec![false; n], vec![Vec::new(); m]);
     for i in 0..m {
         if i.is_multiple_of(8192) && budget.is_time_exceeded() {
@@ -539,45 +509,35 @@ fn build_cover_col_tables(st: &PresolveState<'_>, budget: Budget) -> Option<Cove
                 col_invalid[j] = true;
                 continue;
             }
-            let is_down = (has_lhs && a > 0.0) || (has_rhs && a < 0.0);
-            let target = if is_down {
-                &mut down_entries[j]
-            } else {
-                &mut up_entries[j]
-            };
-            if target.last().is_some_and(|&(r, _)| r == i) {
-                col_invalid[j] = true;
-            } else {
-                target.push((i, a.abs()));
-                if is_down {
-                    down_row_cols[i].push(j);
-                }
+            let side = one_sided_lock_side(has_rhs, a);
+            let before = entries[side.idx()][j].len();
+            push_unique_entry(&mut entries[side.idx()][j], i, a.abs(), &mut col_invalid[j]);
+            if side == BoundSide::Lower && entries[0][j].len() > before {
+                down_row_cols[i].push(j);
             }
         }
     }
-    let (mut down_sig, mut up_sig, mut is_cover_bin, mut cover_bins) =
-        (vec![0u64; n], vec![0u64; n], vec![false; n], Vec::new());
+    let (mut sigs, mut is_cover_bin, mut cover_bins) =
+        ([vec![0u64; n], vec![0u64; n]], vec![false; n], Vec::new());
     for j in 0..n {
         if !st.substituted[j]
             && !st.is_fixed(j)
             && !col_invalid[j]
-            && !down_entries[j].is_empty()
+            && !entries[0][j].is_empty()
             && st.var_types[j] == VarType::Binary
             && st.lb[j].abs() <= 1e-9
             && (st.ub[j] - 1.0).abs() <= 1e-9
         {
-            down_sig[j] = bloom_sig(down_entries[j].iter().map(|&(r, _)| r));
-            up_sig[j] = bloom_sig(up_entries[j].iter().map(|&(r, _)| r));
+            sigs[0][j] = bloom_sig(entries[0][j].iter().map(|&(r, _)| r));
+            sigs[1][j] = bloom_sig(entries[1][j].iter().map(|&(r, _)| r));
             is_cover_bin[j] = true;
             cover_bins.push(j);
         }
     }
     Some(CoverColTables {
-        down_entries,
-        up_entries,
+        entries,
         down_row_cols,
-        down_sig,
-        up_sig,
+        sigs,
         is_cover_bin,
         cover_bins,
     })
@@ -595,11 +555,13 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
     if t.cover_bins.len() < 2 {
         return false;
     }
+    let (down_entries, up_entries) = (&t.entries[0], &t.entries[1]);
+    let (down_sig, up_sig) = (&t.sigs[0], &t.sigs[1]);
     t.cover_bins.sort_by(|&a, &b| {
-        t.down_entries[a]
+        down_entries[a]
             .len()
-            .cmp(&t.down_entries[b].len())
-            .then_with(|| t.up_entries[b].len().cmp(&t.up_entries[a].len()))
+            .cmp(&down_entries[b].len())
+            .then_with(|| up_entries[b].len().cmp(&up_entries[a].len()))
             .then_with(|| (obj_sign * st.work_obj[b]).total_cmp(&(obj_sign * st.work_obj[a])))
             .then_with(|| a.cmp(&b))
     });
@@ -613,7 +575,7 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
         if st.is_fixed(j2) || c2 < -1e-11 {
             continue;
         }
-        let (d2, u2) = (&t.down_entries[j2], &t.up_entries[j2]);
+        let (d2, u2) = (&down_entries[j2], &up_entries[j2]);
         let Some(&(pivot_r, _)) = d2.iter().min_by_key(|&&(r, _)| t.down_row_cols[r].len()) else {
             continue;
         };
@@ -623,7 +585,7 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
                 continue;
             }
             let ((d1, u1), c1) = (
-                (&t.down_entries[j1], &t.up_entries[j1]),
+                (&down_entries[j1], &up_entries[j1]),
                 obj_sign * st.work_obj[j1],
             );
             if d1.len() < d2.len()
@@ -640,11 +602,22 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
             if work >= MAX_DOM_WORK {
                 break;
             }
-            if (t.down_sig[j1] & t.down_sig[j2]) == t.down_sig[j2]
-                && (t.up_sig[j2] & t.up_sig[j1]) == t.up_sig[j1]
+            if (down_sig[j1] & down_sig[j2]) == down_sig[j2]
+                && (up_sig[j2] & up_sig[j1]) == up_sig[j1]
             {
                 work += d2.len() + u1.len();
-                if is_up_dominated(u1, u2) && is_down_dominated(st, d1, d2, &mut row_acts) {
+                if is_weighted_subset(u1, u2, |_, _| true)
+                    && is_weighted_subset(d2, d1, |r, a1| {
+                        let side = BoundSide::from_is_ub(!st.row_lhs[r].is_finite());
+                        let (fin, inf) = side.activity_side(get_row_act(st, r, &mut row_acts));
+                        inf == 0
+                            && side.is_implied_by(
+                                fin - side.sign() * a1,
+                                side.row_bound(st, r),
+                                1e-7,
+                            )
+                    })
+                {
                     dom_col = Some(j1);
                     break;
                 }
@@ -663,52 +636,27 @@ fn eliminate_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bool 
     changed
 }
 
-fn is_up_dominated(u1: &[(usize, f64)], u2: &[(usize, f64)]) -> bool {
-    let mut p2 = 0usize;
-    for &(r1, b1) in u1 {
-        while p2 < u2.len() && u2[p2].0 < r1 {
-            p2 += 1;
-        }
-        if p2 >= u2.len() || u2[p2].0 != r1 || u2[p2].1 < b1 - 1e-9 {
-            return false;
-        }
-        p2 += 1;
-    }
-    true
-}
-
-fn is_down_dominated(
-    st: &PresolveState<'_>,
-    d1: &[(usize, f64)],
-    d2: &[(usize, f64)],
-    row_acts: &mut [Option<RowActivity>],
+fn is_weighted_subset(
+    sub: &[(usize, f64)],
+    sup: &[(usize, f64)],
+    mut extra: impl FnMut(usize, f64) -> bool,
 ) -> bool {
-    let mut p1 = 0usize;
-    for &(r2, a2) in d2 {
-        while p1 < d1.len() && d1[p1].0 < r2 {
-            p1 += 1;
+    let mut p = 0usize;
+    for &(r, w_sub) in sub {
+        while p < sup.len() && sup[p].0 < r {
+            p += 1;
         }
-        if p1 >= d1.len() || d1[p1].0 != r2 || d1[p1].1 < a2 - 1e-9 {
+        if p >= sup.len() || sup[p].0 != r || sup[p].1 < w_sub - 1e-9 || !extra(r, sup[p].1) {
             return false;
         }
-        let a1 = d1[p1].1;
-        let act = get_row_act(st, r2, row_acts);
-        let sat = if st.row_lhs[r2].is_finite() {
-            act.inf_min == 0 && act.fin_min + a1 >= st.row_lhs[r2] - 1e-7
-        } else {
-            act.inf_max == 0 && act.fin_max - a1 <= st.row_rhs[r2] + 1e-7
-        };
-        if !sat {
-            return false;
-        }
-        p1 += 1;
+        p += 1;
     }
     true
 }
 
 struct EqColTables {
     eq_entries: Vec<Vec<(usize, f64)>>,
-    ineq_entries: Vec<Vec<(usize, f64, bool)>>,
+    ineq_entries: Vec<Vec<(usize, (f64, BoundSide))>>,
     buckets: Vec<(usize, u64, usize)>,
 }
 
@@ -730,30 +678,25 @@ fn build_eq_col_tables(st: &PresolveState<'_>, budget: Budget) -> Option<EqColTa
                 continue;
             }
             if two_sided {
-                if eq_entries[j].last().is_some_and(|&(r, _)| r == i) {
-                    col_dup[j] = true;
-                } else {
-                    eq_entries[j].push((i, a));
-                }
+                push_unique_entry(&mut eq_entries[j], i, a, &mut col_dup[j]);
             } else if has_lhs || has_rhs {
-                if ineq_entries[j].last().is_some_and(|&(r, _, _)| r == i) {
-                    col_dup[j] = true;
-                } else {
-                    ineq_entries[j].push((i, a, has_rhs));
-                }
+                push_unique_entry(
+                    &mut ineq_entries[j],
+                    i,
+                    (a, BoundSide::from_is_ub(has_rhs)),
+                    &mut col_dup[j],
+                );
             }
         }
     }
     let mut buckets = Vec::new();
     for j in 0..n {
         if !st.substituted[j] && !st.is_fixed(j) && !col_dup[j] && !eq_entries[j].is_empty() {
-            let h = eq_entries[j].iter().fold(0u64, |acc, &(r, a)| {
-                acc.wrapping_add(splitmix64(
-                    (r as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                        ^ splitmix64(quantize_ratio_bits(a)),
-                ))
-            });
-            buckets.push((eq_entries[j].len(), h, j));
+            buckets.push((
+                eq_entries[j].len(),
+                col_entries_hash(&eq_entries[j], 1.0),
+                j,
+            ));
         }
     }
     buckets.sort_unstable();
@@ -781,13 +724,11 @@ fn eliminate_eq_dominated_cols(st: &mut PresolveState<'_>, budget: Budget) -> bo
 
     while start < tables.buckets.len() && work < MAX_DOM_WORK && !budget.is_time_exceeded() {
         let (len, h, _) = tables.buckets[start];
-        let mut end = start + 1;
-        while end < tables.buckets.len()
-            && tables.buckets[end].0 == len
-            && tables.buckets[end].1 == h
-        {
-            end += 1;
-        }
+        let end = start
+            + tables.buckets[start..]
+                .iter()
+                .take_while(|&&(l, bh, _)| l == len && bh == h)
+                .count();
         if (2..=MAX_EQ_DOM_BUCKET).contains(&(end - start)) {
             let mut cols: Vec<usize> = tables.buckets[start..end]
                 .iter()
@@ -860,26 +801,35 @@ fn eq_entries_match(e1: &[(usize, f64)], e2: &[(usize, f64)]) -> bool {
         })
 }
 
-fn ineq_entries_dominate(e1: &[(usize, f64, bool)], e2: &[(usize, f64, bool)]) -> (bool, bool) {
+fn ineq_entries_dominate(
+    e1: &[(usize, (f64, BoundSide))],
+    e2: &[(usize, (f64, BoundSide))],
+) -> (bool, bool) {
     let (mut p1, mut p2, mut all_equal) = (0usize, 0usize, true);
     while p1 < e1.len() || p2 < e2.len() {
-        let (a1, a2, is_le) = if p1 < e1.len() && (p2 == e2.len() || e1[p1].0 < e2[p2].0) {
-            let (_, a, le) = e1[p1];
-            p1 += 1;
-            (a, 0.0, le)
-        } else if p2 < e2.len() && (p1 == e1.len() || e2[p2].0 < e1[p1].0) {
-            let (_, a, le) = e2[p2];
-            p2 += 1;
-            (0.0, a, le)
-        } else {
-            let ((_, a1, le), (_, a2, _)) = (e1[p1], e2[p2]);
-            p1 += 1;
-            p2 += 1;
-            (a1, a2, le)
+        let r1 = e1.get(p1).map_or(usize::MAX, |&(r, _)| r);
+        let r2 = e2.get(p2).map_or(usize::MAX, |&(r, _)| r);
+        let (a1, a2, side) = match r1.cmp(&r2) {
+            Ordering::Less => {
+                let (_, (a, s)) = e1[p1];
+                p1 += 1;
+                (a, 0.0, s)
+            }
+            Ordering::Greater => {
+                let (_, (a, s)) = e2[p2];
+                p2 += 1;
+                (0.0, a, s)
+            }
+            Ordering::Equal => {
+                let ((_, (a1, s)), (_, (a2, _))) = (e1[p1], e2[p2]);
+                p1 += 1;
+                p2 += 1;
+                (a1, a2, s)
+            }
         };
         let tol = 1e-10 * (1.0 + a1.abs().max(a2.abs()));
         all_equal &= (a1 - a2).abs() <= tol;
-        if (is_le && a1 > a2 + tol) || (!is_le && a1 < a2 - tol) {
+        if side.is_tighter(a2, a1, tol) {
             return (false, false);
         }
     }
@@ -909,7 +859,8 @@ fn pair_sum_fits_ub(
             Ordering::Less => p1 += 1,
             Ordering::Greater => p2 += 1,
             Ordering::Equal => {
-                if row_certifies_sum_ub(st, e1[p1].0, (j1, e1[p1].1), (j2, e2[p2].1), row_acts) {
+                if row_certifies_sum_ub(st, e1[p1].0, (j1, e1[p1].1.0), (j2, e2[p2].1.0), row_acts)
+                {
                     return true;
                 }
                 p1 += 1;
@@ -928,32 +879,28 @@ fn row_certifies_sum_ub(
     row_acts: &mut [Option<RowActivity>],
 ) -> bool {
     let ((j1, a1), (j2, a2)) = (t1, t2);
-    let check_rhs = st.row_rhs[r].is_finite() && a1 > 1e-9 && a2 >= a1 - 1e-9;
-    let check_lhs = st.row_lhs[r].is_finite() && a1 < -1e-9 && a2 <= a1 + 1e-9;
-    if !check_rhs && !check_lhs {
+    if a1.abs() <= 1e-9 {
         return false;
     }
-    let act = get_row_act(st, r, row_acts);
-    let target = st.ub[j1] + st.lb[j2] + 1e-9;
-    let check_side = |fin0: f64, inf0: u32, side_val: f64, sign: f64| {
-        let (mut fin, mut inf) = (fin0, inf0);
-        for (j, a) in [(j1, a1), (j2, a2)] {
-            let term = a * st.lb[j];
-            if term.is_finite() {
-                fin -= term;
-            } else {
-                inf = inf.saturating_sub(1);
-            }
-        }
-        if inf == 0 {
-            let ub_sum = (sign * (side_val - fin) - sign * (a2 - a1) * st.lb[j2]) / (sign * a1);
-            ub_sum.is_finite() && ub_sum <= target
+    let side = BoundSide::from_is_ub(a1 > 0.0);
+    let (sign, side_val) = (side.sign(), side.row_bound(st, r));
+    if !side_val.is_finite() || sign * a2 < sign * a1 - 1e-9 {
+        return false;
+    }
+    let (mut fin, mut inf) = side.flip().activity_side(get_row_act(st, r, row_acts));
+    for (j, a) in [(j1, a1), (j2, a2)] {
+        let term = a * st.lb[j];
+        if term.is_finite() {
+            fin -= term;
         } else {
-            false
+            inf = inf.saturating_sub(1);
         }
-    };
-    (check_rhs && check_side(act.fin_min, act.inf_min, st.row_rhs[r], 1.0))
-        || (check_lhs && check_side(act.fin_max, act.inf_max, st.row_lhs[r], -1.0))
+    }
+    if inf != 0 {
+        return false;
+    }
+    let ub_sum = (sign * (side_val - fin) - sign * (a2 - a1) * st.lb[j2]) / (sign * a1);
+    ub_sum.is_finite() && ub_sum <= st.ub[j1] + st.lb[j2] + 1e-9
 }
 
 #[cfg(test)]
