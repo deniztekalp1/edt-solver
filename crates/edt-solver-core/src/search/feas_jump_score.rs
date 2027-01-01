@@ -1,8 +1,7 @@
 use crate::lp::LpProblem;
 use crate::search::feas_jump::{FEAS_TOL, FjState};
 use crate::search::local_model::{
-    BOUND_TOL, COEFF_EPS, better_scored, clamp_bounds, is_binary_domain, row_violation, sample_idx,
-    viol_progress_score,
+    BOUND_TOL, COEFF_EPS, clamp_bounds, is_binary_domain, row_violation, viol_progress_score,
 };
 
 const GOOD_VARS_MAX_NEIGHBORS: usize = 256;
@@ -104,7 +103,7 @@ impl FjState<'_> {
             score += viol_progress_score(
                 row_violation(old_a, lhs, rhs),
                 row_violation(old_a + lp.col_vals[pos] * delta, lhs, rhs),
-                self.meta.w[r],
+                self.weights.step_w[r],
                 0.5,
             );
         }
@@ -173,8 +172,12 @@ impl FjState<'_> {
         if n_cands == 0 {
             return (cur_x, 0.0, 0.0);
         }
+        if n_cands >= 2 {
+            let (sweep_v, _, _) = self.best_jump_for_var(lp, j, var_is_int, None, 0.0, work_ops);
+            push_unique_cand(&mut cands, &mut n_cands, sweep_v, lb, ub, cur_x);
+        }
 
-        let (mut best_v, mut best_sc, mut best_oi) = (cur_x, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let (mut best_v, mut best_sc, mut best_oi) = (cur_x, 0.0_f64, f64::NEG_INFINITY);
         for &cv in &cands[..n_cands] {
             *work_ops += col_len as u64;
             let (sc, oi) = self.eval_scale_free_jump_score(lp, j, cv, goal);
@@ -199,11 +202,19 @@ impl FjState<'_> {
     ) -> u64 {
         let (start, end) = (lp.row_starts[r], lp.row_starts[r + 1]);
         let rlen = end - start;
+        if rlen == 0 {
+            return 0;
+        }
         let is_viol = self.assign.viol.contains(r);
         let need_inc = is_viol && row_viol_dir_and_gap(lp, r, self.assign.act[r]).0;
         let limit = rlen.min(row_cap);
         for k in 0..limit {
-            let pos = start + sample_idx(rlen, row_cap, k, &mut self.meta.rng);
+            let off = if rlen <= row_cap {
+                k
+            } else {
+                (self.next_u64() as usize) % rlen
+            };
+            let pos = start + off;
             let c = lp.row_cols[pos];
             if !self.cands.list.is_marked(c)
                 && !self.assign.is_fixed(c)
@@ -249,7 +260,12 @@ impl FjState<'_> {
         self.cands.list.reset();
         let num_viol = self.assign.viol.items.len();
         for s in 0..num_viol.min(1_024) {
-            let r = self.assign.viol.items[sample_idx(num_viol, 1_024, s, &mut self.meta.rng)];
+            let idx = if num_viol <= 1_024 {
+                s
+            } else {
+                (self.next_u64() as usize) % num_viol
+            };
+            let r = self.assign.viol.items[idx];
             self.scan_row_into_cands(lp, r, GOOD_VARS_ROW_FULL_CAP, GOOD_VARS_INIT_CAP, false);
             if self.cands.list.items.len() >= GOOD_VARS_INIT_CAP {
                 break;
@@ -274,7 +290,12 @@ impl FjState<'_> {
             }
             let mut best: Option<(u8, f64, f64, usize, f64)> = None;
             for k in 0..len.min(48) {
-                let j = self.cands.good.items[sample_idx(len, 48, k, &mut self.meta.rng)];
+                let idx = if len <= 48 {
+                    k
+                } else {
+                    (self.next_u64() as usize) % len
+                };
+                let j = self.cands.good.items[idx];
                 let (sc, v, oi) = (
                     self.cands.var_jump_score[j],
                     self.cands.var_jump_val[j],
@@ -287,7 +308,9 @@ impl FjState<'_> {
                 let better = best.is_none_or(|(bt, bs, bo, bj, _)| {
                     tabu < bt
                         || (tabu == bt
-                            && better_scored(sc, oi, j, (bs, bo, bj), 1e-9 * bs.max(1.0)))
+                            && (sc > bs * (1.0 + 1e-9)
+                                || ((sc - bs).abs() <= 1e-9 * bs.max(1.0)
+                                    && (oi > bo + 1e-9 || ((oi - bo).abs() <= 1e-9 && j < bj)))))
                 });
                 if better {
                     best = Some((tabu, sc, oi, j, v));
@@ -333,19 +356,40 @@ impl FjState<'_> {
         self.refresh_good_from_list(lp, is_int, goal, work_ops, u64::MAX);
     }
 
-    pub(super) fn collect_candidates(&mut self, lp: &LpProblem, work_ops: &mut u64) {
+    pub(super) fn collect_candidates(
+        &mut self,
+        lp: &LpProblem,
+        use_step_w: bool,
+        work_ops: &mut u64,
+    ) {
         self.cands.list.reset();
         let (num_viol, max_cands) = (self.assign.viol.items.len(), self.cands.max_vars);
+        let row_prio = |w: &super::FjWeights, r: usize| {
+            if use_step_w {
+                w.step_w[r]
+            } else {
+                w.row_w[r] * w.row_scale[r]
+            }
+        };
         for s in 0..num_viol.min(MAX_SCAN_ROWS_BASE) {
             let r = if num_viol <= MAX_SCAN_ROWS_BASE {
                 self.assign.viol.items[s]
             } else if s < 8 {
-                (0..4)
-                    .map(|_| self.assign.viol.items[self.meta.rng.gen_range(num_viol)])
-                    .max_by(|&a, &b| self.meta.w[a].total_cmp(&self.meta.w[b]))
-                    .unwrap_or(self.assign.viol.items[0])
+                let idx0 = (self.next_u64() as usize) % num_viol;
+                let mut best_r = self.assign.viol.items[idx0];
+                let mut best_w = row_prio(&self.weights, best_r);
+                for _ in 0..3 {
+                    let idx_c = (self.next_u64() as usize) % num_viol;
+                    let cand_r = self.assign.viol.items[idx_c];
+                    let cand_w = row_prio(&self.weights, cand_r);
+                    if cand_w > best_w {
+                        (best_w, best_r) = (cand_w, cand_r);
+                    }
+                }
+                best_r
             } else {
-                self.assign.viol.items[self.meta.rng.gen_range(num_viol)]
+                let idx = (self.next_u64() as usize) % num_viol;
+                self.assign.viol.items[idx]
             };
             *work_ops += self.scan_row_into_cands(lp, r, MAX_ROW_SAMPLE, max_cands, false);
             if self.cands.list.items.len() >= max_cands {
@@ -361,7 +405,7 @@ impl FjState<'_> {
         goal: ObjStepGoal,
         work_ops: &mut u64,
     ) {
-        self.collect_candidates(lp, work_ops);
+        self.collect_candidates(lp, true, work_ops);
         self.refresh_good_from_list(lp, is_int, goal, work_ops, u64::MAX);
     }
 
@@ -383,7 +427,7 @@ impl FjState<'_> {
         let checks = rlen.min(scan_cap);
         *work_ops += checks as u64;
         let offset = if tabu_ctx.is_none() {
-            self.meta.rng.gen_range(rlen)
+            (self.next_u64() as usize) % rlen
         } else {
             0
         };
@@ -391,8 +435,10 @@ impl FjState<'_> {
         for k in 0..checks {
             let off = if tabu_ctx.is_none() {
                 (offset + k) % rlen
+            } else if rlen <= scan_cap {
+                k
             } else {
-                sample_idx(rlen, scan_cap, k, &mut self.meta.rng)
+                (self.next_u64() as usize) % rlen
             };
             let (j, a) = (lp.row_cols[start + off], lp.row_vals[start + off]);
             if !self.can_help_row(j, a, need_inc) {
@@ -430,7 +476,8 @@ impl FjState<'_> {
         if num_viol == 0 {
             return None;
         }
-        let r = self.assign.viol.items[self.meta.rng.gen_range(num_viol)];
+        let idx = (self.next_u64() as usize) % num_viol;
+        let r = self.assign.viol.items[idx];
         self.scan_row_help_move(lp, is_int, r, 512, None, work_ops)
     }
 
@@ -446,7 +493,7 @@ impl FjState<'_> {
         if num_viol == 0 {
             return None;
         }
-        let start = self.meta.rng.gen_range(num_viol);
+        let start = (self.next_u64() as usize) % num_viol;
         (0..num_viol.min(32)).find_map(|attempt| {
             let r = self.assign.viol.items[(start + attempt) % num_viol];
             self.scan_row_help_move(lp, is_int, r, 64, Some((step, last_moved)), work_ops)

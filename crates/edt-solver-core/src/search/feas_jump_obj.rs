@@ -2,9 +2,11 @@
 
 use crate::budget::Budget;
 use crate::lp::{DualSimplexSolver, LpProblem};
-use crate::search::feas_jump::{FeasJumpInput, FjState, try_lp_continuous_repair};
+use crate::search::feas_jump::{
+    FeasJumpInput, FjState, MAX_WEIGHT_BEFORE_DECAY, try_lp_continuous_repair,
+};
 use crate::search::local_model::{
-    BOUND_TOL, COEFF_EPS, VerifiedInc, better_scored, clamp_bounds, imp_limit,
+    BOUND_TOL, COEFF_EPS, VerifiedInc, better_scored, clamp_bounds, imp_limit, row_violation,
 };
 
 const MAX_OBJ_IMPROVEMENTS: u32 = 4_096;
@@ -55,7 +57,7 @@ fn sample_improving_obj_vars(lp: &LpProblem, state: &mut FjState<'_>, limit: usi
     if m == 0 {
         return;
     }
-    let (mut added, start) = (0usize, state.meta.rng.gen_range(m));
+    let (mut added, start) = (0usize, (state.next_u64() as usize) % m);
     for (quota, range, shifted) in [
         ((limit / 2).min(m), m.min(512), false),
         (limit, m.min(limit * 4), true),
@@ -195,61 +197,126 @@ pub(super) fn greedy_objective_polish(
     }
 }
 
-fn pick_best_obj_phase_move(
+struct ObjPhaseParams {
+    step_frac: f64,
+    delta: f64,
+    obj_cutoff: f64,
+    obj_weight: f64,
+    obj_weight_step: f64,
+}
+
+impl ObjPhaseParams {
+    fn new(best_min_obj: f64, step_frac: f64, max_abs_obj: f64) -> Self {
+        let scale = 1.0 + best_min_obj.abs();
+        let delta = (step_frac * scale).max(1e-3 * scale);
+        let eff_scale = delta.max(1.0).max(max_abs_obj * 0.02);
+        let base_step = (0.5 / eff_scale).clamp(1e-8, 50.0);
+        Self {
+            step_frac,
+            delta,
+            obj_cutoff: best_min_obj - delta,
+            obj_weight: base_step,
+            obj_weight_step: base_step,
+        }
+    }
+
+    fn bump_weight(&mut self, mult: f64) {
+        let max_w = (MAX_WEIGHT_BEFORE_DECAY / self.delta.max(1.0)).max(1.0);
+        self.obj_weight = (self.obj_weight + self.obj_weight_step * mult).min(max_w);
+    }
+}
+
+fn select_least_disruptive_obj_kick(
     ctx: &mut ObjImproveCtx<'_, '_>,
-    goal: (f64, f64),
     step: u64,
     last_moved: &[u64],
-    allow_kick: bool,
-) -> Option<(usize, f64, bool)> {
+) -> Option<(usize, f64)> {
+    let lp = ctx.input.lp;
+    sample_improving_obj_vars(lp, ctx.state, OBJ_SAMPLE_SIZE, true);
+    let mut best: Option<(u8, f64, usize, f64)> = None;
+    for idx in 0..ctx.state.cands.list.items.len() {
+        let j = ctx.state.cands.list.items[idx];
+        let (c, cur_x, lb, ub) = (
+            lp.obj[j],
+            ctx.state.assign.x[j],
+            ctx.state.assign.col_lb[j],
+            ctx.state.assign.col_ub[j],
+        );
+        let (dir, lim) = if c > 0.0 { (-1.0, lb) } else { (1.0, ub) };
+        let target = if ctx.is_int[j] {
+            clamp_bounds(cur_x + dir, lb, ub)
+        } else if lim.is_finite() {
+            lim
+        } else {
+            cur_x + dir
+        };
+        let delta = target - cur_x;
+        let obj_gain = (-c * delta) / ctx.state.meta.max_abs_obj;
+        if delta.abs() <= COEFF_EPS || obj_gain <= COEFF_EPS {
+            continue;
+        }
+        let (start, end) = (lp.col_starts[j], lp.col_starts[j + 1]);
+        *ctx.work_ops += (end - start) as u64;
+        let mut viol_cost = 0.0_f64;
+        for pos in start..end {
+            let r = lp.col_rows[pos];
+            let new_a = ctx.state.assign.act[r] + lp.col_vals[pos] * delta;
+            viol_cost +=
+                ctx.state.weights.row_w[r] * row_violation(new_a, lp.row_lhs[r], lp.row_rhs[r]);
+        }
+        let ratio = obj_gain / (1.0 + viol_cost);
+        let tabu = u8::from(step.saturating_sub(last_moved[j]) <= 3);
+        if best.is_none_or(|(bt, br, bj, _)| {
+            tabu < bt || (tabu == bt && better_scored(ratio, 0.0, j, (br, 0.0, bj), COEFF_EPS))
+        }) {
+            best = Some((tabu, ratio, j, target));
+        }
+    }
+    best.map(|(_, _, j, target)| (j, target))
+}
+
+fn pick_best_obj_phase_move(
+    ctx: &mut ObjImproveCtx<'_, '_>,
+    p: &ObjPhaseParams,
+    step: u64,
+    last_moved: &[u64],
+) -> Option<(usize, f64)> {
     let (lp, best_min_obj) = (ctx.input.lp, ctx.best.min_obj);
-    let mut best_pos: Option<(usize, f64, f64, f64)> = None;
-    let mut best_kick: Option<(u8, f64, usize, f64)> = None;
+    let mut best_move: Option<(usize, f64, f64, f64)> = None;
     for idx in 0..ctx.state.cands.list.items.len() {
         let j = ctx.state.cands.list.items[idx];
         if ctx.state.assign.is_fixed(j) {
             continue;
         }
-        let (cand_val, score, obj_imp) =
-            ctx.state
-                .best_feas_jump_for_var(lp, j, ctx.is_int[j], Some(goal), ctx.work_ops);
-        if (cand_val - ctx.state.assign.x[j]).abs() <= COEFF_EPS {
+        let (cand_val, score, obj_imp) = ctx.state.best_jump_for_var(
+            lp,
+            j,
+            ctx.is_int[j],
+            Some(p.obj_cutoff),
+            p.obj_weight,
+            ctx.work_ops,
+        );
+        if score <= 1e-9 || (cand_val - ctx.state.assign.x[j]).abs() <= COEFF_EPS {
             continue;
         }
-        let blocked = step.saturating_sub(last_moved[j]) <= 2
-            && ctx.state.assign.cur_min_obj - obj_imp
-                >= best_min_obj - 1e-7 * (1.0 + best_min_obj.abs());
-        if score > 1e-9 && !blocked {
-            if best_pos.is_none_or(|(bj, _, bs, bo)| {
-                better_scored(score, obj_imp, j, (bs, bo, bj), 1e-9 * bs.max(1.0))
-            }) {
-                best_pos = Some((j, cand_val, score, obj_imp));
-            }
-        } else if allow_kick && obj_imp > COEFF_EPS {
-            let ratio = (obj_imp / ctx.state.meta.max_abs_obj) / (1.0 + (goal.1 - score).max(0.0));
-            let tabu = u8::from(step.saturating_sub(last_moved[j]) <= 3);
-            if best_kick.is_none_or(|(bt, br, bj, _)| {
-                tabu < bt || (tabu == bt && better_scored(ratio, 0.0, j, (br, 0.0, bj), COEFF_EPS))
-            }) {
-                best_kick = Some((tabu, ratio, j, cand_val));
-            }
+        let new_obj = ctx.state.assign.cur_min_obj - obj_imp;
+        if step.saturating_sub(last_moved[j]) <= 2
+            && new_obj >= best_min_obj - 1e-7 * (1.0 + best_min_obj.abs())
+        {
+            continue;
+        }
+        if best_move.is_none_or(|(bj, _, bs, bo)| {
+            better_scored(score, obj_imp, j, (bs, bo, bj), 1e-9 * bs.max(1.0))
+        }) {
+            best_move = Some((j, cand_val, score, obj_imp));
         }
     }
-    best_pos
-        .map(|(j, v, _, _)| (j, v, false))
-        .or_else(|| best_kick.map(|(_, _, j, v)| (j, v, true)))
-}
-
-#[inline]
-fn next_obj_cutoff(min_obj: f64, step_frac: f64) -> f64 {
-    let scale = 1.0 + min_obj.abs();
-    min_obj - (step_frac * scale).max(1e-3 * scale)
+    best_move.map(|(j, v, _, _)| (j, v))
 }
 
 fn handle_feasible_obj_step(
     ctx: &mut ObjImproveCtx<'_, '_>,
-    step_frac: &mut f64,
-    goal: &mut (f64, f64),
+    p: &mut ObjPhaseParams,
     pending: &mut (f64, Vec<f64>, bool, u32),
     step: u64,
     last_moved: &mut [u64],
@@ -287,18 +354,24 @@ fn handle_feasible_obj_step(
             *ctx.work_ops += (lp.num_cols as u64 / 32).max(1);
         }
         ctx.state.reset_weights();
-        *step_frac = (*step_frac * 1.5).min(0.50);
-        *goal = (next_obj_cutoff(pending.0, *step_frac), 1.5);
+        *p = ObjPhaseParams::new(
+            pending.0,
+            (p.step_frac * 1.5).min(0.50),
+            ctx.state.meta.max_abs_obj,
+        );
         return Some(true);
     }
     if cfg.budget.is_time_exceeded() {
         return None;
     }
     sample_improving_obj_vars(lp, ctx.state, OBJ_SAMPLE_SIZE, true);
-    let (j, v, was_kick) = pick_best_obj_phase_move(ctx, *goal, step, last_moved, true)?;
-    if was_kick {
-        goal.1 = (goal.1 + 1.0).min(16.0);
+    if let Some((j, v)) = pick_best_obj_phase_move(ctx, p, step, last_moved) {
+        ctx.state.apply_jump(lp, j, v, ctx.work_ops);
+        last_moved[j] = step;
+        return Some(false);
     }
+    p.bump_weight(2.0);
+    let (j, v) = select_least_disruptive_obj_kick(ctx, step, last_moved)?;
     ctx.state.apply_jump(lp, j, v, ctx.work_ops);
     last_moved[j] = step;
     Some(false)
@@ -306,24 +379,24 @@ fn handle_feasible_obj_step(
 
 fn try_infeas_obj_step(
     ctx: &mut ObjImproveCtx<'_, '_>,
-    goal: &mut (f64, f64),
+    p: &mut ObjPhaseParams,
     step: u64,
     last_moved: &mut [u64],
 ) -> bool {
     let lp = ctx.input.lp;
-    ctx.state.collect_candidates(lp, ctx.work_ops);
-    if ctx.state.assign.cur_min_obj > goal.0 {
+    ctx.state.collect_candidates(lp, false, ctx.work_ops);
+    if ctx.state.assign.cur_min_obj > p.obj_cutoff {
         sample_improving_obj_vars(lp, ctx.state, OBJ_MIX_SAMPLE, false);
     }
-    if let Some((j, v, _)) = pick_best_obj_phase_move(ctx, *goal, step, last_moved, false) {
+    if let Some((j, v)) = pick_best_obj_phase_move(ctx, p, step, last_moved) {
         ctx.state.apply_jump(lp, j, v, ctx.work_ops);
         last_moved[j] = step;
         return true;
     }
     *ctx.work_ops += (ctx.state.assign.viol.items.len() as u64).max(1);
-    ctx.state.bump_weights();
-    if ctx.state.assign.cur_min_obj > goal.0 {
-        goal.1 = (goal.1 + 0.5).min(16.0);
+    ctx.state.bump_violated_weights();
+    if ctx.state.assign.cur_min_obj > p.obj_cutoff {
+        p.bump_weight(1.0);
     }
     if let Some((j, v)) =
         ctx.state
@@ -351,9 +424,8 @@ pub(super) fn run_obj_improvement_phase(
     ctx.state.reset_weights();
     ctx.state.meta.dirty.reset();
     let mut pending = (ctx.best.min_obj, ctx.best.reduced_x.clone(), false, 0u32);
-    let (mut step_frac, mut last_moved, mut best_near_imp) =
-        (0.10_f64, vec![0u64; lp.num_cols], None);
-    let mut goal = (next_obj_cutoff(pending.0, step_frac), 1.5_f64);
+    let (mut last_moved, mut best_near_imp) = (vec![0u64; lp.num_cols], None);
+    let mut p = ObjPhaseParams::new(pending.0, 0.10, ctx.state.meta.max_abs_obj);
     let (mut step, mut stalled, mut resets, mut improvements) = (0u64, 0u32, 0u32, 0u32);
 
     while *ctx.work_ops < ctx.max_obj_work_ops
@@ -365,14 +437,7 @@ pub(super) fn run_obj_improvement_phase(
         }
         step += 1;
         if ctx.state.assign.viol.items.is_empty() {
-            match handle_feasible_obj_step(
-                ctx,
-                &mut step_frac,
-                &mut goal,
-                &mut pending,
-                step,
-                &mut last_moved,
-            ) {
+            match handle_feasible_obj_step(ctx, &mut p, &mut pending, step, &mut last_moved) {
                 Some(true) => {
                     improvements += 1;
                     (stalled, resets) = (0, 0);
@@ -403,13 +468,16 @@ pub(super) fn run_obj_improvement_phase(
             *ctx.work_ops += ctx.state.assign.restore_x(lp, &pending.1);
             ctx.state.reset_weights();
             ctx.state.meta.dirty.reset();
-            step_frac = (step_frac * 0.5).max(1e-3);
-            goal = (next_obj_cutoff(pending.0, step_frac), 1.5);
+            p = ObjPhaseParams::new(
+                pending.0,
+                (p.step_frac * 0.5).max(1e-3),
+                ctx.state.meta.max_abs_obj,
+            );
             last_moved.fill(0);
             stalled = 0;
             continue;
         }
-        if !try_infeas_obj_step(ctx, &mut goal, step, &mut last_moved) {
+        if !try_infeas_obj_step(ctx, &mut p, step, &mut last_moved) {
             stalled = STALL_RESET_STEPS;
         }
     }

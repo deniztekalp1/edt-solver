@@ -63,8 +63,8 @@ pub(super) fn separate_flow_cover_cuts(ctx: &CutContext<'_>, out: &mut Vec<Cut>)
                     && let Some(vub) = ctx.vubs[c]
                 {
                     vub_count += 1;
-                    has_frac |=
-                        (1e-4..(1.0 - 1e-4)).contains(&ctx.primal[vub.bin_col].clamp(0.0, 1.0));
+                    let z = ctx.primal[vub.bin_col].clamp(0.0, 1.0);
+                    has_frac |= z > 1e-4 && z < 1.0 - 1e-4;
                 }
             }
             (vub_count >= 2).then_some((row_act, has_frac))
@@ -262,9 +262,16 @@ fn separate_aggregated_eq_flow_covers(
             }
         }
 
-        seed_cuts.retain(|c| c.efficacy > 0.10);
-        sort_cuts_best_first(&mut seed_cuts);
-        if let Some(best) = seed_cuts.drain(..).next() {
+        if let Some(best) = seed_cuts
+            .drain(..)
+            .filter(|c| c.efficacy > 0.10)
+            .max_by(|a, b| {
+                a.efficacy
+                    .total_cmp(&b.efficacy)
+                    .then_with(|| b.cols.len().cmp(&a.cols.len()))
+                    .then_with(|| b.rhs.total_cmp(&a.rhs))
+            })
+        {
             agg_cuts.push(best);
         }
     }
@@ -589,7 +596,11 @@ fn separate_ls_cuts_on_chain(
             }
         }
     }
-    sort_cuts_best_first(&mut chain_best);
+    chain_best.sort_by(|a, b| {
+        b.efficacy
+            .total_cmp(&a.efficacy)
+            .then_with(|| a.cols.len().cmp(&b.cols.len()))
+    });
     ls_cuts.extend(chain_best.into_iter().take(12));
     work
 }

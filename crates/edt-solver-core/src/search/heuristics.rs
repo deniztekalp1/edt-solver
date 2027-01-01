@@ -322,12 +322,11 @@ pub fn try_rounding_heuristic(
         {
             continue;
         }
-        if let Some(inc) = ctx.view().verify_orig(
-            ctx.map.unmap_solution(&cand),
-            imp_limit(cur_best_min, false),
-        ) {
-            cur_best_min = Some(inc.min_obj);
-            best = Some((inc.orig_obj, inc.orig_sol));
+        if let Some(inc) = ctx.view().verify_orig(ctx.map.unmap_solution(&cand), None) {
+            if cur_best_min.is_none_or(|b| inc.min_obj < b - 1e-7) {
+                cur_best_min = Some(inc.min_obj);
+                best = Some((inc.orig_obj, inc.orig_sol));
+            }
             continue;
         }
         if has_continuous {

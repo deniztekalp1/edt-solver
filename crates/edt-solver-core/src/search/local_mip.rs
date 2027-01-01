@@ -715,6 +715,9 @@ fn tight_move(model: &HalfRowModel<'_>, st: &mut LocalMipState) -> bool {
     let n_unsat = st.unsat.items.len();
     let (mut ops, mut best) = (BMS_UNSAT_OPS, None);
     for idx in 0..n_unsat.min(BMS_UNSAT_ROWS) {
+        if ops == 0 {
+            break;
+        }
         let row = st.unsat.items[sample_idx(n_unsat, BMS_UNSAT_ROWS, idx, &mut st.rng)];
         scan_row_moves(model, st, row, MAX_ROW_PROBES, &mut ops, &mut best, None);
     }
@@ -749,6 +752,9 @@ fn tight_move(model: &HalfRowModel<'_>, st: &mut LocalMipState) -> bool {
         st.bump_weights();
         let (mut r_ops, mut best_nt, mut best_any) = (BMS_RANDOM_OPS, None, None);
         for _ in 0..n_unsat.min(6) {
+            if r_ops == 0 {
+                break;
+            }
             let row = st.unsat.items[st.rng.gen_range(n_unsat)];
             scan_row_moves(
                 model,
