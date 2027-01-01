@@ -32,31 +32,7 @@ mod substitutions;
 
 use crate::budget::{Budget, Timer};
 use crate::paranoia::DebugSolution;
-use crate::presolve::{
-    aggregator::{
-        eliminate_parallel_cols, substitute_binary_forcing_eqs, substitute_implied_free_cols,
-    },
-    clique_strengthen::run_clique_strengthen_presolve,
-    cliques::run_clique_presolve,
-    disj_simplify::run_disj_simplify_presolve,
-    dom_cols::run_dominated_rows_and_cols,
-    fbbt::{
-        merge_parallel_rows, run_fbbt_and_coeff_tightening, run_fbbt_dirty_seed,
-        run_implied_int_and_gcd, run_sparsify,
-    },
-    implications::run_implication_presolve,
-    integer_div::run_integer_div_presolve,
-    locks::{apply_dual_locking, apply_vub_dual_aggregation, tighten_single_lock_rows_to_eq},
-    paired_probe::run_paired_binary_probing,
-    probing::run_binary_probing,
-    probing_sp::run_set_partitioning_probing,
-    row_enum::{run_gf2_parity_presolve, run_small_row_enumeration},
-    state::{PassResult, PresolveState},
-    substitutions::{
-        eliminate_doubleton_ineq_cols, eliminate_singleton_eq_cols, eliminate_singleton_ineq_cols,
-        substitute_two_var_equalities,
-    },
-};
+use crate::presolve::state::{PassResult, PresolveState};
 use crate::problem::MipProblem;
 use crate::row_activity::{BOUND_TOL, INT_ROUND_TOL, MAX_FINITE_BOUND};
 use crate::stats::PresolvePassStats;
@@ -124,6 +100,8 @@ pub enum PresolveOutcome<'a> {
     Reduced,
 }
 
+pub(super) type BinaryConflict = (usize, bool, usize, bool);
+
 /// Output of `presolve_mip`.
 #[derive(Debug, Clone)]
 pub struct PresolveOutput {
@@ -139,13 +117,35 @@ pub struct PresolveOutput {
     pub orig_ub: Vec<f64>,
     /// Globally valid 2-literal binary conflicts `(c0, v0, c1, v1)` (in reduced variable indices)
     /// meaning `!(x[c0] == v0 && x[c1] == v1)`, exported from probing, implications, and cliques.
-    pub binary_conflicts: Vec<(usize, bool, usize, bool)>,
+    pub binary_conflicts: Vec<BinaryConflict>,
     /// Transformed debug witness (when a `--debug-solution` was provided), valid on `reduced`.
     pub debug_sol: Option<DebugSolution>,
     pub block_proj_cert: Option<Arc<BlockProjectionCertData>>,
 }
 
 impl PresolveOutput {
+    pub(super) fn build(
+        status: PresolveStatus,
+        model: (MipProblem, PresolveMap),
+        stats: PresolveStats,
+        orig_bounds: (Vec<f64>, Vec<f64>),
+        payload: (Option<Vec<f64>>, Vec<BinaryConflict>),
+        debug_sol: Option<DebugSolution>,
+    ) -> Self {
+        Self {
+            status,
+            reduced: model.0,
+            map: model.1,
+            stats,
+            fixed_solution: payload.0,
+            orig_lb: orig_bounds.0,
+            orig_ub: orig_bounds.1,
+            binary_conflicts: payload.1,
+            debug_sol,
+            block_proj_cert: None,
+        }
+    }
+
     /// Returns the discriminated presolve outcome, pairing `PresolveStatus::Solved`
     /// with its verified original-space solution slice.
     #[must_use]
@@ -181,67 +181,93 @@ pub fn presolve_mip_with_budget(
     presolve_mip_with_options(problem, debug_sol, budget, &SolverToggles::default())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 enum PassId {
     Fbbt = 0,
-    DualLock = 1,
-    ParRows = 2,
-    BinForce = 3,
-    TwoVar = 4,
-    SingCol = 5,
-    SingIneq = 6,
-    DblIneq = 7,
-    ImpFree = 8,
-    ImplGcd = 9,
-    IntDiv = 10,
-    DualAgg = 11,
-    SingleLock = 12,
-    RowEnum = 13,
+    DualLock,
+    ParRows,
+    BinForce,
+    TwoVar,
+    SingCol,
+    SingIneq,
+    DblIneq,
+    ImpFree,
+    ImplGcd,
+    IntDiv,
+    DualAgg,
+    SingleLock,
+    RowEnum,
 }
 
-impl PassId {
-    const COUNT: usize = 14;
-    const NAMES: [&'static str; Self::COUNT] = [
-        "fbbt_coeff",
-        "dual_locking",
-        "parallel_rows",
-        "bin_force_eq",
-        "two_var_sub",
-        "singleton_col",
-        "singleton_ineq",
-        "doubleton_ineq",
-        "implied_free",
-        "impl_int_gcd",
-        "integer_div",
-        "vub_dual_agg",
-        "single_lock_eq",
-        "row_enum",
-    ];
-    #[inline]
-    const fn name(self) -> &'static str {
-        Self::NAMES[self as usize]
-    }
-}
+const PASS_NAMES: [&str; 14] = [
+    "fbbt_coeff",
+    "dual_locking",
+    "parallel_rows",
+    "bin_force_eq",
+    "two_var_sub",
+    "singleton_col",
+    "singleton_ineq",
+    "doubleton_ineq",
+    "implied_free",
+    "impl_int_gcd",
+    "integer_div",
+    "vub_dual_agg",
+    "single_lock_eq",
+    "row_enum",
+];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
 enum SigPass {
     Slow = 0,
-    ParCols = 1,
-    Dom = 2,
-    Impl = 3,
-    Clique = 4,
-    CliqueStrengthen = 5,
-    DisjSimplify = 6,
-    PairedProbe = 7,
-    IntDivSubsys = 8,
-    Sparsify = 9,
-    SpProbe = 10,
+    ParCols,
+    Dom,
+    Impl,
+    Clique,
+    CliqueStrengthen,
+    DisjSimplify,
+    PairedProbe,
+    IntDivSubsys,
+    Sparsify,
+    SpProbe,
 }
 
-impl SigPass {
-    const COUNT: usize = 11;
+#[derive(Clone, Copy)]
+enum SigKind {
+    State,
+    ColStruct,
+    Dom,
+    Sparsify,
+    Clique,
+}
+
+fn state_sig_of(st: &PresolveState<'_>, kind: SigKind) -> [usize; 4] {
+    let s = &st.stats;
+    match kind {
+        SigKind::State => [
+            s.bounds_tightened,
+            s.vars_substituted,
+            s.rows_removed,
+            st.row_cols.len(),
+        ],
+        SigKind::ColStruct => [s.rows_removed, s.vars_substituted, s.coeffs_tightened, 0],
+        SigKind::Dom => [s.bounds_tightened, s.rows_removed, s.vars_substituted, 0],
+        SigKind::Sparsify => [s.rows_removed, s.vars_substituted, 0, 0],
+        SigKind::Clique => [
+            s.bounds_tightened,
+            s.vars_substituted,
+            s.rows_removed,
+            st.orig_conflicts.len(),
+        ],
+    }
+}
+
+#[inline]
+fn nnz_delta(before: usize, after: usize) -> i64 {
+    i64::try_from(after)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(before).unwrap_or(i64::MAX))
 }
 
 struct NnzTrack {
@@ -251,26 +277,13 @@ struct NnzTrack {
 }
 
 impl NnzTrack {
-    fn new(st: &PresolveState<'_>) -> Self {
-        Self {
-            cur_nnz: st.active_nnz(),
-            fixed_cnt: count_fixed_unsub(st),
-            dirty: false,
-        }
-    }
-
     fn flush_if_dirty(&mut self, st: &mut PresolveState<'_>, attr_pass: &str) {
         if !self.dirty {
             return;
         }
-        let nnz0 = self.cur_nnz;
-        let nnz1 = st.active_nnz();
-        self.cur_nnz = nnz1;
-        self.fixed_cnt = count_fixed_unsub(st);
-        self.dirty = false;
-        let delta = i64::try_from(nnz1)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(nnz0).unwrap_or(i64::MAX));
+        let (nnz0, nnz1) = (self.cur_nnz, st.active_nnz());
+        (self.cur_nnz, self.fixed_cnt, self.dirty) = (nnz1, count_fixed_unsub(st), false);
+        let delta = nnz_delta(nnz0, nnz1);
         if delta != 0 {
             st.stats
                 .passes
@@ -294,20 +307,18 @@ struct PassGate {
 }
 
 impl PassGate {
-    fn should_run(&self, cur_prog: usize, cur_nnz: usize, scale: usize, force_flush: bool) -> bool {
+    fn should_run(&self, cur_prog: usize, cur_nnz: usize, scale: usize, force: bool) -> bool {
         let Some(prev) = self.last_sig else {
             return true;
         };
-        if cur_prog == prev {
-            return false;
-        }
-        force_flush
-            || cur_nnz <= 50_000
-            || self.empty_streak == 0
-            || cur_prog.saturating_sub(prev)
-                >= (scale / 250)
-                    .clamp(16, 256)
-                    .saturating_mul(usize::from(self.empty_streak.min(4)))
+        cur_prog != prev
+            && (force
+                || cur_nnz <= 50_000
+                || self.empty_streak == 0
+                || cur_prog.saturating_sub(prev)
+                    >= (scale / 250)
+                        .clamp(16, 256)
+                        .saturating_mul(usize::from(self.empty_streak.min(4))))
     }
 
     fn record(&mut self, new_prog: usize, changed: bool) {
@@ -318,10 +329,6 @@ impl PassGate {
             self.empty_streak.saturating_add(1)
         };
     }
-
-    fn is_pending(&self, cur_prog: usize) -> bool {
-        self.last_sig.is_some_and(|prev| prev != cur_prog)
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -331,37 +338,29 @@ struct SigSlot {
 }
 
 impl SigSlot {
-    fn matches(&self, cur: [usize; 4]) -> bool {
-        self.last == Some(cur)
-    }
-    fn is_pending(&self, cur: [usize; 4]) -> bool {
-        self.last.is_some_and(|prev| prev != cur)
-    }
     fn should_rerun_heavy(
         &self,
         cur: [usize; 4],
         cur_nnz: usize,
         scale: usize,
-        force_flush: bool,
+        force: bool,
     ) -> bool {
         let Some(prev) = self.last else { return true };
-        if cur == prev {
-            return false;
-        }
-        force_flush
-            || cur_nnz <= 80_000
-            || (0..4)
-                .map(|k| cur[k].saturating_sub(prev[k]))
-                .sum::<usize>()
-                >= (scale / 100).max(64)
+        cur != prev
+            && (force
+                || cur_nnz <= 80_000
+                || (0..4)
+                    .map(|k| cur[k].saturating_sub(prev[k]))
+                    .sum::<usize>()
+                    >= (scale / 100).max(64))
     }
 }
 
 struct RoundTrack {
     nnz: NnzTrack,
     scale: usize,
-    gates: [PassGate; PassId::COUNT],
-    sigs: [SigSlot; SigPass::COUNT],
+    gates: [PassGate; 14],
+    sigs: [SigSlot; 11],
     gf2_done: bool,
     probe_cursor: usize,
     probing_rounds: u8,
@@ -371,10 +370,14 @@ struct RoundTrack {
 impl RoundTrack {
     fn new(st: &PresolveState<'_>, scale: usize) -> Self {
         Self {
-            nnz: NnzTrack::new(st),
+            nnz: NnzTrack {
+                cur_nnz: st.active_nnz(),
+                fixed_cnt: count_fixed_unsub(st),
+                dirty: false,
+            },
             scale,
-            gates: [PassGate::default(); PassId::COUNT],
-            sigs: [SigSlot::default(); SigPass::COUNT],
+            gates: [PassGate::default(); 14],
+            sigs: [SigSlot::default(); 11],
             gf2_done: false,
             probe_cursor: 0,
             probing_rounds: 0,
@@ -382,43 +385,45 @@ impl RoundTrack {
         }
     }
 
-    fn should_rerun_heavy(&self, id: SigPass, cur: [usize; 4], force_flush: bool) -> bool {
-        self.sigs[id as usize].should_rerun_heavy(cur, self.nnz.cur_nnz, self.scale, force_flush)
+    fn has_pending_gated(&self, st: &PresolveState<'_>) -> bool {
+        let (p, cs) = (progress_sig(st), state_sig_of(st, SigKind::Clique));
+        let pend =
+            |id: SigPass, cur: [usize; 4]| self.sigs[id as usize].last.is_some_and(|v| v != cur);
+        self.gates
+            .iter()
+            .any(|g| g.last_sig.is_some_and(|prev| prev != p))
+            || pend(SigPass::ParCols, state_sig_of(st, SigKind::ColStruct))
+            || pend(SigPass::Dom, state_sig_of(st, SigKind::Dom))
+            || pend(SigPass::Impl, cs)
+            || pend(SigPass::Clique, cs)
+            || (self.sigs[SigPass::CliqueStrengthen as usize].runs < 3
+                && pend(SigPass::CliqueStrengthen, cs))
     }
 
-    fn has_pending_gated(&self, st: &PresolveState<'_>) -> bool {
-        let (p, cs) = (progress_sig(st), clique_sig(st));
-        self.gates.iter().any(|g| g.is_pending(p))
-            || self.sigs[SigPass::ParCols as usize].is_pending(col_struct_sig(st))
-            || self.sigs[SigPass::Dom as usize].is_pending(dom_sig(st))
-            || self.sigs[SigPass::Impl as usize].is_pending(cs)
-            || self.sigs[SigPass::Clique as usize].is_pending(cs)
-            || (self.sigs[SigPass::CliqueStrengthen as usize].runs < 3
-                && self.sigs[SigPass::CliqueStrengthen as usize].is_pending(cs))
+    fn should_run(&self, id: PassId, st: &PresolveState<'_>, force: bool) -> bool {
+        self.gates[id as usize].should_run(progress_sig(st), self.nnz.cur_nnz, self.scale, force)
+    }
+
+    fn run_res(
+        &mut self,
+        st: &mut PresolveState<'_>,
+        name: &str,
+        f: impl FnOnce(&mut PresolveState<'_>) -> PassResult,
+    ) -> PassResult {
+        run_timed_pass(st, name, &mut self.nnz, |r| *r == PassResult::Changed, f)
     }
 
     fn gated_pass(
         &mut self,
         st: &mut PresolveState<'_>,
         id: PassId,
-        force_flush: bool,
+        force: bool,
         f: impl FnOnce(&mut PresolveState<'_>) -> PassResult,
     ) -> PassResult {
-        if !self.gates[id as usize].should_run(
-            progress_sig(st),
-            self.nnz.cur_nnz,
-            self.scale,
-            force_flush,
-        ) {
+        if !self.should_run(id, st, force) {
             return PassResult::Unchanged;
         }
-        let r = run_timed_pass(
-            st,
-            id.name(),
-            &mut self.nnz,
-            |r| *r == PassResult::Changed,
-            f,
-        );
+        let r = self.run_res(st, PASS_NAMES[id as usize], f);
         self.gates[id as usize].record(progress_sig(st), r == PassResult::Changed);
         r
     }
@@ -427,66 +432,21 @@ impl RoundTrack {
         &mut self,
         st: &mut PresolveState<'_>,
         id: PassId,
-        force_flush: bool,
+        force: bool,
         f: impl FnOnce(&mut PresolveState<'_>) -> bool,
     ) -> bool {
-        if !self.gates[id as usize].should_run(
-            progress_sig(st),
-            self.nnz.cur_nnz,
-            self.scale,
-            force_flush,
-        ) {
-            return false;
-        }
-        let c = run_timed_pass(st, id.name(), &mut self.nnz, |b| *b, f);
-        self.gates[id as usize].record(progress_sig(st), c);
-        c
+        self.gated_pass(st, id, force, |s| PassResult::from_bool(f(s))) == PassResult::Changed
     }
 }
 
 #[inline]
 fn progress_sig(st: &PresolveState<'_>) -> usize {
-    st.stats.bounds_tightened
-        + st.stats.coeffs_tightened
-        + st.stats.vars_substituted
-        + st.stats.rows_removed
+    let s = &st.stats;
+    s.bounds_tightened
+        + s.coeffs_tightened
+        + s.vars_substituted
+        + s.rows_removed
         + st.orig_conflicts.len()
-}
-
-fn state_sig(st: &PresolveState<'_>) -> [usize; 4] {
-    [
-        st.stats.bounds_tightened,
-        st.stats.vars_substituted,
-        st.stats.rows_removed,
-        st.row_cols.len(),
-    ]
-}
-fn col_struct_sig(st: &PresolveState<'_>) -> [usize; 4] {
-    [
-        st.stats.rows_removed,
-        st.stats.vars_substituted,
-        st.stats.coeffs_tightened,
-        0,
-    ]
-}
-fn dom_sig(st: &PresolveState<'_>) -> [usize; 4] {
-    [
-        st.stats.bounds_tightened,
-        st.stats.rows_removed,
-        st.stats.vars_substituted,
-        0,
-    ]
-}
-fn sparsify_sig(st: &PresolveState<'_>) -> [usize; 4] {
-    [st.stats.rows_removed, st.stats.vars_substituted, 0, 0]
-}
-fn clique_sig(st: &PresolveState<'_>) -> [usize; 4] {
-    [
-        st.stats.bounds_tightened,
-        st.stats.vars_substituted,
-        st.stats.rows_removed,
-        st.orig_conflicts.len(),
-    ]
 }
 
 fn run_timed_pass<T>(
@@ -508,14 +468,9 @@ fn run_timed_pass<T>(
     let res = f(st);
     let dt = t0.elapsed_s();
     let nnz1 = if did_change(&res) {
-        let change = if st.stats.rows_removed != r0 || st.stats.vars_substituted != s0 {
-            PassChangeKind::Structural
-        } else if st.stats.bounds_tightened != b0 {
-            PassChangeKind::BoundsOnly
-        } else {
-            PassChangeKind::None
-        };
-        update_nnz_after_pass(st, name, nnz, change)
+        let structural = st.stats.rows_removed != r0 || st.stats.vars_substituted != s0;
+        let bounds_only = !structural && st.stats.bounds_tightened != b0;
+        update_nnz_after_pass(st, name, nnz, (structural, bounds_only))
     } else {
         nnz0
     };
@@ -525,28 +480,20 @@ fn run_timed_pass<T>(
     entry.coeffs_tightened += st.stats.coeffs_tightened.saturating_sub(c0) as u64;
     entry.vars_substituted += st.stats.vars_substituted.saturating_sub(s0) as u64;
     entry.rows_removed += st.stats.rows_removed.saturating_sub(r0) as u64;
-    entry.nnz_delta += i64::try_from(nnz1)
-        .unwrap_or(i64::MAX)
-        .saturating_sub(i64::try_from(nnz0).unwrap_or(i64::MAX));
+    entry.nnz_delta += nnz_delta(nnz0, nnz1);
     entry.time_s += dt;
     res
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PassChangeKind {
-    None,
-    BoundsOnly,
-    Structural,
 }
 
 fn update_nnz_after_pass(
     st: &PresolveState<'_>,
     name: &str,
     nnz: &mut NnzTrack,
-    change: PassChangeKind,
+    change: (bool, bool),
 ) -> usize {
+    let (structural, bounds_only) = change;
     if nnz.cur_nnz > 50_000 && matches!(name, "fbbt_coeff" | "dual_locking") {
-        nnz.dirty |= change != PassChangeKind::None;
+        nnz.dirty |= structural || bounds_only;
         return nnz.cur_nnz;
     }
     let row_edit = matches!(
@@ -562,139 +509,120 @@ fn update_nnz_after_pass(
             | "probing"
             | "paired_probe"
     );
-    let need_scan = if change == PassChangeKind::Structural || row_edit {
-        if change != PassChangeKind::None {
-            nnz.fixed_cnt = count_fixed_unsub(st);
-        }
+    let need_scan = if structural {
+        nnz.fixed_cnt = count_fixed_unsub(st);
         true
-    } else if change == PassChangeKind::BoundsOnly {
+    } else if bounds_only {
         let new_fixed = count_fixed_unsub(st);
         let changed = new_fixed != nnz.fixed_cnt;
         nnz.fixed_cnt = new_fixed;
-        changed
+        changed || row_edit
     } else {
-        false
+        row_edit
     };
     if need_scan {
-        nnz.cur_nnz = st.active_nnz();
-        nnz.dirty = false;
+        (nnz.cur_nnz, nnz.dirty) = (st.active_nnz(), false);
     }
     nnz.cur_nnz
 }
 
-struct HeavyPassSpec {
-    comp: Component,
-    sig_id: SigPass,
-    name: &'static str,
-    sig_fn: fn(&PresolveState<'_>) -> [usize; 4],
-    max_runs: u8,
-    heavy: bool,
-    func: fn(&mut PresolveState<'_>, Budget) -> PassResult,
-}
-
-const MID_DEEP_PASSES: [HeavyPassSpec; 2] = [
-    HeavyPassSpec {
-        comp: Component::DisjSimplify,
-        sig_id: SigPass::DisjSimplify,
-        name: "disj_simplify",
-        sig_fn: state_sig,
-        max_runs: 2,
-        heavy: false,
-        func: run_disj_simplify_presolve,
-    },
-    HeavyPassSpec {
-        comp: Component::DomCols,
-        sig_id: SigPass::Dom,
-        name: "dom_cols",
-        sig_fn: dom_sig,
-        max_runs: u8::MAX,
-        heavy: true,
-        func: run_dominated_rows_and_cols,
-    },
-];
-
-const CLQ_DEEP_PASSES: [HeavyPassSpec; 4] = [
-    HeavyPassSpec {
-        comp: Component::Sparsify,
-        sig_id: SigPass::Sparsify,
-        name: "sparsify",
-        sig_fn: sparsify_sig,
-        max_runs: 3,
-        heavy: false,
-        func: run_sparsify,
-    },
-    HeavyPassSpec {
-        comp: Component::Implications,
-        sig_id: SigPass::Impl,
-        name: "implications",
-        sig_fn: clique_sig,
-        max_runs: u8::MAX,
-        heavy: true,
-        func: run_implication_presolve,
-    },
-    HeavyPassSpec {
-        comp: Component::Cliques,
-        sig_id: SigPass::Clique,
-        name: "cliques",
-        sig_fn: clique_sig,
-        max_runs: u8::MAX,
-        heavy: true,
-        func: run_clique_presolve,
-    },
-    HeavyPassSpec {
-        comp: Component::CliqueStrengthen,
-        sig_id: SigPass::CliqueStrengthen,
-        name: "clique_strengthen",
-        sig_fn: clique_sig,
-        max_runs: 3,
-        heavy: true,
-        func: run_clique_strengthen_presolve,
-    },
-];
-
-const PAIRED_PROBE_SPEC: HeavyPassSpec = HeavyPassSpec {
-    comp: Component::PairedProbe,
-    sig_id: SigPass::PairedProbe,
-    name: "paired_probe",
-    sig_fn: state_sig,
-    max_runs: 2,
-    heavy: false,
-    func: run_paired_binary_probing,
-};
-
-fn run_heavy_pass_spec(
+fn run_heavy_pass(
     st: &mut PresolveState<'_>,
-    spec: &HeavyPassSpec,
+    sig_id: SigPass,
     budget: Budget,
     toggles: &SolverToggles,
     track: &mut RoundTrack,
-    force_flush: bool,
+    force: bool,
 ) -> PassResult {
-    if !toggles.is_enabled(spec.comp) || budget.is_time_exceeded() {
+    use Component as C;
+    use SigKind as K;
+    use SigPass as S;
+    type PassFn = fn(&mut PresolveState<'_>, Budget) -> PassResult;
+    let (comp, name, kind, max_runs, heavy, func): (C, &str, K, u8, bool, PassFn) = match sig_id {
+        S::ParCols => (
+            C::ParallelCols,
+            "parallel_cols",
+            K::ColStruct,
+            u8::MAX,
+            true,
+            |s, b| PassResult::from_bool(aggregator::eliminate_parallel_cols(s, b)),
+        ),
+        S::DisjSimplify => (
+            C::DisjSimplify,
+            "disj_simplify",
+            K::State,
+            2,
+            false,
+            disj_simplify::run_disj_simplify_presolve,
+        ),
+        S::Dom => (
+            C::DomCols,
+            "dom_cols",
+            K::Dom,
+            u8::MAX,
+            true,
+            dom_cols::run_dominated_rows_and_cols,
+        ),
+        S::Sparsify => (
+            C::Sparsify,
+            "sparsify",
+            K::Sparsify,
+            3,
+            false,
+            fbbt::run_sparsify,
+        ),
+        S::Impl => (
+            C::Implications,
+            "implications",
+            K::Clique,
+            u8::MAX,
+            true,
+            implications::run_implication_presolve,
+        ),
+        S::Clique => (
+            C::Cliques,
+            "cliques",
+            K::Clique,
+            u8::MAX,
+            true,
+            cliques::run_clique_presolve,
+        ),
+        S::CliqueStrengthen => (
+            C::CliqueStrengthen,
+            "clique_strengthen",
+            K::Clique,
+            3,
+            true,
+            clique_strengthen::run_clique_strengthen_presolve,
+        ),
+        S::PairedProbe => (
+            C::PairedProbe,
+            "paired_probe",
+            K::State,
+            2,
+            false,
+            paired_probe::run_paired_binary_probing,
+        ),
+        S::Slow | S::IntDivSubsys | S::SpProbe => return PassResult::Unchanged,
+    };
+    if !toggles.is_enabled(comp) || budget.is_time_exceeded() {
         return PassResult::Unchanged;
     }
-    let cur = (spec.sig_fn)(st);
-    let slot = track.sigs[spec.sig_id as usize];
-    let allowed = slot.runs < spec.max_runs
-        && if spec.heavy {
-            track.should_rerun_heavy(spec.sig_id, cur, force_flush)
+    let (cur, slot) = (state_sig_of(st, kind), track.sigs[sig_id as usize]);
+    let allowed = slot.runs < max_runs
+        && if heavy {
+            slot.should_rerun_heavy(cur, track.nnz.cur_nnz, track.scale, force)
         } else {
-            !slot.matches(cur)
+            slot.last != Some(cur)
         };
     if !allowed {
         return PassResult::Unchanged;
     }
-    if spec.max_runs < u8::MAX {
-        track.sigs[spec.sig_id as usize].runs += 1;
+    if max_runs < u8::MAX {
+        track.sigs[sig_id as usize].runs += 1;
     }
-    let r = run_timed_pass(
-        st,
-        spec.name,
-        &mut track.nnz,
-        |r| *r == PassResult::Changed,
-        |s| (spec.func)(s, budget),
-    );
-    track.sigs[spec.sig_id as usize].last = Some((spec.sig_fn)(st));
+    let r = track.run_res(st, name, |s| func(s, budget));
+    track.sigs[sig_id as usize].last = Some(state_sig_of(st, kind));
     r
 }
 
@@ -704,7 +632,7 @@ fn run_presolve_fast_loop(
     budget: Budget,
     toggles: &SolverToggles,
     track: &mut RoundTrack,
-    force_flush: bool,
+    force: bool,
 ) -> Option<bool> {
     let primal_only = toggles.is_primal_only_presolve();
     let max_sweeps = if round == 0 {
@@ -716,26 +644,18 @@ fn run_presolve_fast_loop(
         (false, None, None::<Vec<usize>>, Vec::new());
 
     for sweep in 0..max_sweeps {
-        let run_fbbt = dirty_seed.is_some()
+        let (fbbt_res, fbbt_conv) = if dirty_seed.is_some()
             || sweep > 0
-            || track.gates[PassId::Fbbt as usize].should_run(
-                progress_sig(st),
-                track.nnz.cur_nnz,
-                track.scale,
-                force_flush,
-            );
-        let (fbbt_res, fbbt_converged) = if run_fbbt {
+            || track.should_run(PassId::Fbbt, st, force)
+        {
             let res = run_timed_pass(
                 st,
-                PassId::Fbbt.name(),
+                PASS_NAMES[PassId::Fbbt as usize],
                 &mut track.nnz,
                 |(r, _)| *r == PassResult::Changed,
-                |s| {
-                    if let Some(seed) = dirty_seed.take() {
-                        run_fbbt_dirty_seed(s, budget, &seed, &mut col_rows_cache)
-                    } else {
-                        run_fbbt_and_coeff_tightening(s, budget, &mut col_rows_cache)
-                    }
+                |s| match dirty_seed.take() {
+                    Some(seed) => fbbt::run_fbbt_dirty_seed(s, budget, &seed, &mut col_rows_cache),
+                    None => fbbt::run_fbbt_and_coeff_tightening(s, budget, &mut col_rows_cache),
                 },
             );
             track.gates[PassId::Fbbt as usize]
@@ -749,33 +669,21 @@ fn run_presolve_fast_loop(
             return None;
         }
         if budget.is_time_exceeded() {
-            track.nnz.flush_if_dirty(st, PassId::Fbbt.name());
-            return Some(false);
+            break;
         }
 
-        let run_dual = !primal_only
-            && track.gates[PassId::DualLock as usize].should_run(
-                progress_sig(st),
-                track.nnz.cur_nnz,
-                track.scale,
-                force_flush,
-            );
-        let dual_changed = if run_dual {
-            if fbbt_converged && sweep + 1 < max_sweeps {
+        let dual_changed = if !primal_only && track.should_run(PassId::DualLock, st, force) {
+            let track_seed = fbbt_conv && sweep + 1 < max_sweeps;
+            if track_seed {
                 was_fixed.resize(st.num_vars(), false);
                 for (j, slot) in was_fixed.iter_mut().enumerate() {
                     *slot = st.is_fixed(j);
                 }
             }
-            let dc = run_timed_pass(
-                st,
-                PassId::DualLock.name(),
-                &mut track.nnz,
-                |b| *b,
-                |s| apply_dual_locking(s, budget),
-            );
-            track.gates[PassId::DualLock as usize].record(progress_sig(st), dc);
-            if dc && fbbt_converged && sweep + 1 < max_sweeps {
+            let dc = track.gated_bool(st, PassId::DualLock, true, |s| {
+                locks::apply_dual_locking(s, budget)
+            });
+            if dc && track_seed {
                 dirty_seed = Some(
                     (0..was_fixed.len())
                         .filter(|&j| !was_fixed[j] && st.is_fixed(j))
@@ -788,15 +696,16 @@ fn run_presolve_fast_loop(
         };
         sweep_changed |= dual_changed;
         if budget.is_time_exceeded() {
-            track.nnz.flush_if_dirty(st, PassId::Fbbt.name());
-            return Some(false);
+            break;
         }
-        if !sweep_changed || (fbbt_converged && !dual_changed) {
+        if !sweep_changed || (fbbt_conv && !dual_changed) {
             fast_converged = true;
             break;
         }
     }
-    track.nnz.flush_if_dirty(st, PassId::Fbbt.name());
+    track
+        .nnz
+        .flush_if_dirty(st, PASS_NAMES[PassId::Fbbt as usize]);
     Some(fast_converged)
 }
 
@@ -806,10 +715,9 @@ fn run_presolve_round(
     budget: Budget,
     toggles: &SolverToggles,
     track: &mut RoundTrack,
-    force_flush: bool,
+    force: bool,
 ) -> PassResult {
-    let Some(fast_converged) =
-        run_presolve_fast_loop(st, round, budget, toggles, track, force_flush)
+    let Some(fast_converged) = run_presolve_fast_loop(st, round, budget, toggles, track, force)
     else {
         return PassResult::Infeasible;
     };
@@ -818,21 +726,20 @@ fn run_presolve_round(
     }
     let mut slow_changed = false;
     if (round == 0 || fast_converged)
-        && (force_flush || !track.sigs[SigPass::Slow as usize].matches(state_sig(st)))
+        && (force
+            || track.sigs[SigPass::Slow as usize].last != Some(state_sig_of(st, SigKind::State)))
     {
-        if !run_presolve_slow_passes(st, budget, toggles, track, force_flush)
-            .fold(&mut slow_changed)
-        {
+        if !run_presolve_slow_passes(st, budget, toggles, track, force).fold(&mut slow_changed) {
             return PassResult::Infeasible;
         }
-        if !slow_changed && !force_flush {
-            track.sigs[SigPass::Slow as usize].last = Some(state_sig(st));
+        if !slow_changed && !force {
+            track.sigs[SigPass::Slow as usize].last = Some(state_sig_of(st, SigKind::State));
         }
     }
     if slow_changed || !fast_converged {
         return PassResult::Changed;
     }
-    run_presolve_deep_passes(st, budget, toggles, track, force_flush)
+    run_presolve_deep_passes(st, budget, toggles, track, force)
 }
 
 fn run_presolve_slow_passes(
@@ -840,25 +747,25 @@ fn run_presolve_slow_passes(
     budget: Budget,
     toggles: &SolverToggles,
     track: &mut RoundTrack,
-    force_flush: bool,
+    force: bool,
 ) -> PassResult {
     let mut changed = false;
     if !track
-        .gated_pass(st, PassId::ParRows, force_flush, |s| {
-            merge_parallel_rows(s, budget)
+        .gated_pass(st, PassId::ParRows, force, |s| {
+            fbbt::merge_parallel_rows(s, budget)
         })
         .fold(&mut changed)
     {
         return PassResult::Infeasible;
     }
     if toggles.is_enabled(Component::TwoVarSub) && !budget.is_time_exceeded() {
-        changed |= track.gated_bool(st, PassId::BinForce, force_flush, |s| {
-            substitute_binary_forcing_eqs(s, budget)
+        changed |= track.gated_bool(st, PassId::BinForce, force, |s| {
+            aggregator::substitute_binary_forcing_eqs(s, budget)
         });
         if !budget.is_time_exceeded()
             && !track
-                .gated_pass(st, PassId::TwoVar, force_flush, |s| {
-                    substitute_two_var_equalities(s, budget)
+                .gated_pass(st, PassId::TwoVar, force, |s| {
+                    substitutions::substitute_two_var_equalities(s, budget)
                 })
                 .fold(&mut changed)
         {
@@ -869,34 +776,30 @@ fn run_presolve_slow_passes(
         for (id, f) in [
             (
                 PassId::SingCol,
-                eliminate_singleton_eq_cols as fn(&mut PresolveState<'_>, Budget) -> bool,
+                substitutions::eliminate_singleton_eq_cols
+                    as fn(&mut PresolveState<'_>, Budget) -> bool,
             ),
-            (PassId::SingIneq, eliminate_singleton_ineq_cols),
-            (PassId::DblIneq, eliminate_doubleton_ineq_cols),
+            (
+                PassId::SingIneq,
+                substitutions::eliminate_singleton_ineq_cols,
+            ),
+            (
+                PassId::DblIneq,
+                substitutions::eliminate_doubleton_ineq_cols,
+            ),
         ] {
             if !budget.is_time_exceeded() {
-                changed |= track.gated_bool(st, id, force_flush, |s| f(s, budget));
+                changed |= track.gated_bool(st, id, force, |s| f(s, budget));
             }
         }
     }
     if toggles.is_enabled(Component::ImpliedFree) && !budget.is_time_exceeded() {
-        changed |= track.gated_bool(st, PassId::ImpFree, force_flush, |s| {
-            substitute_implied_free_cols(s, budget)
+        changed |= track.gated_bool(st, PassId::ImpFree, force, |s| {
+            aggregator::substitute_implied_free_cols(s, budget)
         });
     }
-    if toggles.is_enabled(Component::ParallelCols)
-        && track.should_rerun_heavy(SigPass::ParCols, col_struct_sig(st), force_flush)
-        && !budget.is_time_exceeded()
-    {
-        changed |= run_timed_pass(
-            st,
-            "parallel_cols",
-            &mut track.nnz,
-            |b| *b,
-            |s| eliminate_parallel_cols(s, budget),
-        );
-        track.sigs[SigPass::ParCols as usize].last = Some(col_struct_sig(st));
-    }
+    changed |=
+        run_heavy_pass(st, SigPass::ParCols, budget, toggles, track, force) == PassResult::Changed;
     PassResult::from_bool(changed)
 }
 
@@ -905,11 +808,11 @@ fn run_presolve_deep_passes(
     budget: Budget,
     toggles: &SolverToggles,
     track: &mut RoundTrack,
-    force_flush: bool,
+    force: bool,
 ) -> PassResult {
     if !budget.is_time_exceeded() {
-        let r = track.gated_pass(st, PassId::ImplGcd, force_flush, |s| {
-            run_implied_int_and_gcd(s, budget)
+        let r = track.gated_pass(st, PassId::ImplGcd, force, |s| {
+            fbbt::run_implied_int_and_gcd(s, budget)
         });
         if r != PassResult::Unchanged {
             return r;
@@ -917,52 +820,54 @@ fn run_presolve_deep_passes(
     }
     if toggles.is_enabled(Component::IntegerDiv) && !budget.is_time_exceeded() {
         let slot = track.sigs[SigPass::IntDivSubsys as usize];
-        let run_subsys = slot.runs < 6 && !slot.matches(dom_sig(st));
+        let run_subsys = slot.runs < 6 && slot.last != Some(state_sig_of(st, SigKind::Dom));
         let mut did_run = false;
-        let r = track.gated_pass(st, PassId::IntDiv, force_flush, |s| {
+        let r = track.gated_pass(st, PassId::IntDiv, force, |s| {
             did_run = run_subsys;
-            run_integer_div_presolve(s, budget, run_subsys)
+            integer_div::run_integer_div_presolve(s, budget, run_subsys)
         });
         if did_run {
             let s = &mut track.sigs[SigPass::IntDivSubsys as usize];
             s.runs += 1;
-            s.last = Some(dom_sig(st));
+            s.last = Some(state_sig_of(st, SigKind::Dom));
         }
         if r != PassResult::Unchanged {
             return r;
         }
     }
-    let allow_dual = !toggles.is_primal_only_presolve() && !budget.is_time_exceeded();
-    if allow_dual
-        && track.gated_bool(st, PassId::DualAgg, force_flush, |s| {
-            apply_vub_dual_aggregation(s, budget)
-        })
-    {
-        track.sigs[SigPass::Slow as usize].last = None;
-        return PassResult::Changed;
-    }
-    for spec in &MID_DEEP_PASSES {
-        let r = run_heavy_pass_spec(st, spec, budget, toggles, track, force_flush);
-        if r != PassResult::Unchanged {
-            return r;
+    let allow_dual = !toggles.is_primal_only_presolve();
+    for (dual_id, dual_fn, specs) in [
+        (
+            PassId::DualAgg,
+            locks::apply_vub_dual_aggregation as fn(&mut PresolveState<'_>, Budget) -> bool,
+            &[SigPass::DisjSimplify, SigPass::Dom][..],
+        ),
+        (
+            PassId::SingleLock,
+            locks::tighten_single_lock_rows_to_eq,
+            &[
+                SigPass::Sparsify,
+                SigPass::Impl,
+                SigPass::Clique,
+                SigPass::CliqueStrengthen,
+            ][..],
+        ),
+    ] {
+        if allow_dual
+            && !budget.is_time_exceeded()
+            && track.gated_bool(st, dual_id, force, |s| dual_fn(s, budget))
+        {
+            track.sigs[SigPass::Slow as usize].last = None;
+            return PassResult::Changed;
+        }
+        for &sig_id in specs {
+            let r = run_heavy_pass(st, sig_id, budget, toggles, track, force);
+            if r != PassResult::Unchanged {
+                return r;
+            }
         }
     }
-    if allow_dual
-        && !budget.is_time_exceeded()
-        && track.gated_bool(st, PassId::SingleLock, force_flush, |s| {
-            tighten_single_lock_rows_to_eq(s, budget)
-        })
-    {
-        track.sigs[SigPass::Slow as usize].last = None;
-        return PassResult::Changed;
-    }
-    for spec in &CLQ_DEEP_PASSES {
-        let r = run_heavy_pass_spec(st, spec, budget, toggles, track, force_flush);
-        if r != PassResult::Unchanged {
-            return r;
-        }
-    }
-    run_late_deep_passes(st, budget, toggles, track, force_flush)
+    run_late_deep_passes(st, budget, toggles, track, force)
 }
 
 fn run_late_deep_passes(
@@ -970,11 +875,11 @@ fn run_late_deep_passes(
     budget: Budget,
     toggles: &SolverToggles,
     track: &mut RoundTrack,
-    force_flush: bool,
+    force: bool,
 ) -> PassResult {
     if toggles.is_enabled(Component::RowEnum) && !budget.is_time_exceeded() {
-        let r = track.gated_pass(st, PassId::RowEnum, force_flush, |s| {
-            run_small_row_enumeration(s, budget)
+        let r = track.gated_pass(st, PassId::RowEnum, force, |s| {
+            row_enum::run_small_row_enumeration(s, budget)
         });
         if r != PassResult::Unchanged {
             return r;
@@ -982,68 +887,55 @@ fn run_late_deep_passes(
     }
     if toggles.is_enabled(Component::Gf2) && !track.gf2_done && !budget.is_time_exceeded() {
         track.gf2_done = true;
-        let r = run_timed_pass(
-            st,
-            "gf2",
-            &mut track.nnz,
-            |r| *r == PassResult::Changed,
-            run_gf2_parity_presolve,
-        );
+        let r = track.run_res(st, "gf2", row_enum::run_gf2_parity_presolve);
         if r != PassResult::Unchanged {
             return r;
         }
     }
-    let r = run_heavy_pass_spec(st, &PAIRED_PROBE_SPEC, budget, toggles, track, force_flush);
+    let r = run_heavy_pass(st, SigPass::PairedProbe, budget, toggles, track, force);
     if r != PassResult::Unchanged {
         return r;
     }
-    if toggles.is_enabled(Component::Probing)
-        && track.probing_empty_rounds < 3
-        && track.probing_rounds < MAX_PROBING_ROUNDS
-        && !budget.is_time_exceeded()
+    if !toggles.is_enabled(Component::Probing)
+        || track.probing_empty_rounds >= 3
+        || track.probing_rounds >= MAX_PROBING_ROUNDS
+        || budget.is_time_exceeded()
     {
-        track.probing_rounds += 1;
-        let (b0, s0, cs) = (
-            st.stats.bounds_tightened,
-            st.stats.vars_substituted,
-            clique_sig(st),
-        );
-        let sp_empty = track.sigs[SigPass::SpProbe as usize].runs;
-        let run_sp = (sp_empty == 0 && !track.sigs[SigPass::SpProbe as usize].matches(cs))
-            || (sp_empty == 1 && track.should_rerun_heavy(SigPass::SpProbe, cs, false));
-        if run_sp {
-            let sp_res = run_timed_pass(
-                st,
-                "sp_probing",
-                &mut track.nnz,
-                |r| *r == PassResult::Changed,
-                |s| run_set_partitioning_probing(s, budget),
-            );
-            track.sigs[SigPass::SpProbe as usize].last = Some(clique_sig(st));
-            if sp_res != PassResult::Unchanged {
-                track.sigs[SigPass::SpProbe as usize].runs = 0;
-                track.probing_empty_rounds = 0;
-                return sp_res;
-            }
-            let runs = &mut track.sigs[SigPass::SpProbe as usize].runs;
-            *runs = runs.saturating_add(1);
-        }
-        let r = run_timed_pass(
-            st,
-            "probing",
-            &mut track.nnz,
-            |r| *r == PassResult::Changed,
-            |s| run_binary_probing(s, budget, &mut track.probe_cursor),
-        );
-        let made_progress = st.stats.bounds_tightened > b0 || st.stats.vars_substituted > s0;
-        track.probing_empty_rounds = if r == PassResult::Unchanged || !made_progress {
-            track.probing_empty_rounds.saturating_add(1)
-        } else {
-            0
-        };
-        return r;
+        return PassResult::Unchanged;
     }
-    PassResult::Unchanged
+    track.probing_rounds += 1;
+    let (b0, s0, cs) = (
+        st.stats.bounds_tightened,
+        st.stats.vars_substituted,
+        state_sig_of(st, SigKind::Clique),
+    );
+    let sp = track.sigs[SigPass::SpProbe as usize];
+    if (sp.runs == 0 && sp.last != Some(cs))
+        || (sp.runs == 1 && sp.should_rerun_heavy(cs, track.nnz.cur_nnz, track.scale, false))
+    {
+        let sp_res = track.run_res(st, "sp_probing", |s| {
+            probing_sp::run_set_partitioning_probing(s, budget)
+        });
+        track.sigs[SigPass::SpProbe as usize].last = Some(state_sig_of(st, SigKind::Clique));
+        if sp_res != PassResult::Unchanged {
+            track.sigs[SigPass::SpProbe as usize].runs = 0;
+            track.probing_empty_rounds = 0;
+            return sp_res;
+        }
+        track.sigs[SigPass::SpProbe as usize].runs = sp.runs.saturating_add(1);
+    }
+    let mut cursor = track.probe_cursor;
+    let r = track.run_res(st, "probing", |s| {
+        probing::run_binary_probing(s, budget, &mut cursor)
+    });
+    track.probe_cursor = cursor;
+    let prog = st.stats.bounds_tightened > b0 || st.stats.vars_substituted > s0;
+    track.probing_empty_rounds = if r == PassResult::Unchanged || !prog {
+        track.probing_empty_rounds.saturating_add(1)
+    } else {
+        0
+    };
+    r
 }
 
 /// Runs sound presolve reductions on `problem` respecting `budget` and component `toggles`.
@@ -1066,36 +958,32 @@ pub fn presolve_mip_with_options(
             break;
         }
         st.stats.rounds = round + 1;
-        match run_presolve_round(&mut st, round, budget, toggles, &mut track, false) {
+        let mut r = run_presolve_round(&mut st, round, budget, toggles, &mut track, false);
+        if r == PassResult::Unchanged && track.has_pending_gated(&st) && !budget.is_time_exceeded()
+        {
+            track.sigs[SigPass::Slow as usize].last = None;
+            r = run_presolve_round(&mut st, round, budget, toggles, &mut track, true);
+        }
+        match r {
             PassResult::Infeasible => return st.into_infeasible(),
             PassResult::Changed => {}
-            PassResult::Unchanged => {
-                if track.has_pending_gated(&st) && !budget.is_time_exceeded() {
-                    track.sigs[SigPass::Slow as usize].last = None;
-                    match run_presolve_round(&mut st, round, budget, toggles, &mut track, true) {
-                        PassResult::Infeasible => return st.into_infeasible(),
-                        PassResult::Changed => continue,
-                        PassResult::Unchanged => break,
-                    }
-                }
-                break;
-            }
+            PassResult::Unchanged => break,
         }
     }
 
     let mut out = st.finalize();
-    if (toggles.is_enabled(Component::RowAggregation)
-        || toggles.is_enabled(Component::RowAggregationOptional))
-        && out.status == PresolveStatus::Reduced
-        && !budget.is_time_exceeded()
-    {
-        out = row_agg::apply_row_aggregation_stage(problem, out, budget, toggles);
-    }
-    if toggles.is_enabled(Component::BlockProjection)
-        && out.status == PresolveStatus::Reduced
-        && !budget.is_time_exceeded()
-    {
-        out = block_proj::apply_block_projection_stage(problem, out, budget, toggles);
+    if out.status == PresolveStatus::Reduced && !budget.is_time_exceeded() {
+        if toggles.is_enabled(Component::RowAggregation)
+            || toggles.is_enabled(Component::RowAggregationOptional)
+        {
+            out = row_agg::apply_row_aggregation_stage(problem, out, budget, toggles);
+        }
+        if out.status == PresolveStatus::Reduced
+            && toggles.is_enabled(Component::BlockProjection)
+            && !budget.is_time_exceeded()
+        {
+            out = block_proj::apply_block_projection_stage(problem, out, budget, toggles);
+        }
     }
     out
 }

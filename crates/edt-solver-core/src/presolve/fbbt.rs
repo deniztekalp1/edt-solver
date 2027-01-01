@@ -151,14 +151,17 @@ fn propagate_fbbt_dirty_queue(
         return (PassResult::Unchanged, false);
     };
     let mut queue = RowDirtyQueue::new(cur_m);
+    let push_cols = |q: &mut RowDirtyQueue, cols: &[usize], active: &[bool]| {
+        for &j in cols {
+            for &r in &col_rows[j] {
+                q.push_if(r, active[r]);
+            }
+        }
+    };
     for &r in seed_rows {
         queue.push_if(r, st.active_rows[r]);
     }
-    for &j in seed_cols {
-        for &r in &col_rows[j] {
-            queue.push_if(r, st.active_rows[r]);
-        }
-    }
+    push_cols(&mut queue, seed_cols, &st.active_rows);
 
     let max_pops = (cur_m * 4).clamp(4_096, 500_000);
     let (mut pops, mut changed, mut converged) = (0usize, false, true);
@@ -178,14 +181,8 @@ fn propagate_fbbt_dirty_queue(
             RowFbbtStep::Infeasible => return (PassResult::Infeasible, false),
             RowFbbtStep::Changed { recheck_self } => {
                 changed = true;
-                for &j in &row_touched {
-                    for &r in &col_rows[j] {
-                        queue.push_if(r, st.active_rows[r]);
-                    }
-                }
-                if recheck_self {
-                    queue.push_if(i, st.active_rows[i]);
-                }
+                push_cols(&mut queue, &row_touched, &st.active_rows);
+                queue.push_if(i, recheck_self && st.active_rows[i]);
             }
             RowFbbtStep::Unchanged => {}
         }
@@ -200,15 +197,13 @@ fn process_fbbt_row(
     touched_cols: &mut Vec<usize>,
     mut col_touched: Option<&mut [bool]>,
 ) -> RowFbbtStep {
+    let (mut lhs, mut rhs) = (st.row_lhs[i], st.row_rhs[i]);
     let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
-    if act
-        .violated_side(st.row_lhs[i], st.row_rhs[i], FEAS_TOL)
-        .is_some()
-    {
+    if act.violated_side(lhs, rhs, FEAS_TOL).is_some() {
         return RowFbbtStep::Infeasible;
     }
 
-    let (lb_red, ub_red) = act.side_redundancy(st.row_lhs[i], st.row_rhs[i], 1e-7);
+    let (lb_red, ub_red) = act.side_redundancy(lhs, rhs, 1e-7);
     if lb_red && ub_red {
         st.active_rows[i] = false;
         st.stats.rows_removed += 1;
@@ -218,20 +213,18 @@ fn process_fbbt_row(
     }
 
     let mut changed = false;
-    if st.row_lhs[i].is_finite()
-        && st.row_rhs[i].is_finite()
-        && st.row_rhs[i] - st.row_lhs[i] > 1e-9
-    {
+    if lhs.is_finite() && rhs.is_finite() && rhs - lhs > 1e-9 {
         if lb_red {
-            st.row_lhs[i] = f64::NEG_INFINITY;
+            lhs = f64::NEG_INFINITY;
+            st.row_lhs[i] = lhs;
             changed = true;
         } else if ub_red {
-            st.row_rhs[i] = f64::INFINITY;
+            rhs = f64::INFINITY;
+            st.row_rhs[i] = rhs;
             changed = true;
         }
     }
 
-    let (lhs, rhs) = (st.row_lhs[i], st.row_rhs[i]);
     let mut row_bounds_changed = false;
     for idx in 0..st.row_cols[i].len() {
         let j = st.row_cols[i][idx];
@@ -266,9 +259,7 @@ fn process_fbbt_row(
         }
     }
 
-    let coeffs_changed = if lhs.is_finite() == rhs.is_finite() {
-        false
-    } else {
+    let coeffs_changed = lhs.is_finite() != rhs.is_finite() && {
         let coeff_act = if row_bounds_changed {
             compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub)
         } else {
@@ -312,10 +303,8 @@ fn tighten_one_sided_row_coeffs(
             "presolve_coeff_tightening_le",
             "presolve_coeff_tightening_ge",
         );
-        true
-    } else {
-        false
     }
+    n > 0
 }
 
 struct ParallelRowSig {
@@ -507,25 +496,28 @@ fn check_parallel_err(
     (rep_err.is_finite() && rep_err <= 1e-9).then_some(err_bound)
 }
 
-fn map_row_bounds(sides: (f64, f64), shifts: (f64, f64), scale: f64, err_bound: f64) -> (f64, f64) {
-    let (lhs, rhs) = sides;
-    let (shift, rep_shift) = shifts;
-    let map = |v: f64, err: f64, inf_val: f64| {
+fn map_row_bounds(
+    (lhs, rhs): (f64, f64),
+    (shift, rep_shift): (f64, f64),
+    scale: f64,
+    err: f64,
+) -> (f64, f64) {
+    let map = |v: f64, e: f64, inf: f64| {
         if v.is_finite() {
-            (v - shift + err) / scale + rep_shift
+            (v - shift + e) / scale + rep_shift
         } else {
-            inf_val
+            inf
         }
     };
     if scale > 0.0 {
         (
-            map(lhs, -err_bound, f64::NEG_INFINITY),
-            map(rhs, err_bound, f64::INFINITY),
+            map(lhs, -err, f64::NEG_INFINITY),
+            map(rhs, err, f64::INFINITY),
         )
     } else {
         (
-            map(rhs, err_bound, f64::NEG_INFINITY),
-            map(lhs, -err_bound, f64::INFINITY),
+            map(rhs, err, f64::NEG_INFINITY),
+            map(lhs, -err, f64::INFINITY),
         )
     }
 }

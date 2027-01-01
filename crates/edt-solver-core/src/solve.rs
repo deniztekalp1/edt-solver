@@ -180,20 +180,16 @@ fn run_solve_attempt(
         env.budget.sub_budget(presolve_cap),
         &config.toggles,
     );
-    let row_agg_reduced = (config.toggles.is_enabled(Component::RowAggregation)
-        || config.toggles.is_enabled(Component::RowAggregationOptional))
-        && pre
-            .stats
+    let pass_sub = |name: &str| {
+        pre.stats
             .passes
-            .get("row_aggregation")
-            .is_some_and(|p| p.vars_substituted > 0);
-    let block_proj_reduced = config.toggles.is_enabled(Component::BlockProjection)
-        && pre
-            .stats
-            .passes
-            .get("block_projection")
-            .is_some_and(|p| p.vars_substituted > 0);
-    let reform_reduced = row_agg_reduced || block_proj_reduced;
+            .get(name)
+            .is_some_and(|p| p.vars_substituted > 0)
+    };
+    let row_agg_on = config.toggles.is_enabled(Component::RowAggregation)
+        || config.toggles.is_enabled(Component::RowAggregationOptional);
+    let reform_reduced = (row_agg_on && pass_sub("row_aggregation"))
+        || (config.toggles.is_enabled(Component::BlockProjection) && pass_sub("block_projection"));
     let (pre_telemetry, presolve_s) = build_pre_telemetry(problem, &pre, presolve_mark);
 
     if let Some(outcome) = resolve_presolve_outcome(
@@ -321,16 +317,20 @@ impl SolveCtx<'_> {
     }
 }
 
-fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: TraceLog<'_>) -> SolveOutput {
-    let status = if is_interrupted() {
+fn budget_stop_status(budget: Budget, fallback: SolveStatus) -> SolveStatus {
+    if is_interrupted() {
         SolveStatus::Interrupted
-    } else if ctx.budget.is_work_exceeded() {
+    } else if budget.is_work_exceeded() {
         SolveStatus::WorkLimit
-    } else if ctx.budget.is_time_exceeded() {
+    } else if budget.is_time_exceeded() {
         SolveStatus::TimeLimit
     } else {
-        SolveStatus::NodeLimit
-    };
+        fallback
+    }
+}
+
+fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: TraceLog<'_>) -> SolveOutput {
+    let status = budget_stop_status(ctx.budget, SolveStatus::NodeLimit);
     let dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let outcome = VerifiedOutcome::new(ctx.problem.obj_sense, status, None, dual, None);
     ctx.finish(
@@ -428,13 +428,7 @@ fn resolve_presolve_outcome(
         }
         PresolveOutcome::Reduced => budget.is_time_exceeded().then(|| {
             let dual = compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub);
-            let status = if is_interrupted() {
-                SolveStatus::Interrupted
-            } else if budget.is_work_exceeded() {
-                SolveStatus::WorkLimit
-            } else {
-                SolveStatus::TimeLimit
-            };
+            let status = budget_stop_status(budget, SolveStatus::TimeLimit);
             VerifiedOutcome::new(problem.obj_sense, status, None, dual, None)
         }),
     }

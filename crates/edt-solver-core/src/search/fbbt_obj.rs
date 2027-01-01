@@ -4,7 +4,7 @@ use crate::lp::LpProblem;
 use crate::paranoia::DebugSolution;
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::row_activity::{is_binary_fixed, is_integral_var};
+use crate::row_activity::{bump_stamp, is_integral_var};
 use crate::search::BOUND_TOL;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_trail::{FbbtConflict, TrailReason};
@@ -163,11 +163,7 @@ impl FbbtWork {
             self.touched_obj_stamp.resize(num_obj_terms, 0);
             self.touched_stamp = u32::MAX;
         }
-        self.touched_stamp = self.touched_stamp.wrapping_add(1);
-        if self.touched_stamp == 0 {
-            self.touched_obj_stamp.fill(0);
-            self.touched_stamp = 1;
-        }
+        bump_stamp(&mut self.touched_stamp, &mut self.touched_obj_stamp, 0);
     }
 
     #[inline]
@@ -177,44 +173,25 @@ impl FbbtWork {
         col: usize,
         is_lower: bool,
     ) {
-        let Some(op) = obj_prop else {
+        let Some(t_idx) = obj_prop.and_then(|op| op.term_index(col)) else {
             return;
         };
-        let Some(t_idx) = op.term_index(col) else {
-            return;
-        };
+        let Some(op) = obj_prop else { return };
         if self.touched_obj_stamp.len() <= t_idx {
             self.touched_obj_stamp.resize(op.num_terms(), 0);
-            if self.touched_stamp == 0 {
-                self.touched_stamp = 1;
-            }
+            self.touched_stamp = self.touched_stamp.max(1);
         }
         if self.touched_obj_stamp[t_idx] != self.touched_stamp {
             self.touched_obj_stamp[t_idx] = self.touched_stamp;
             self.touched_obj_terms.push(t_idx);
         }
-        if op.bound_change_tightens_min(t_idx, is_lower) {
-            self.obj_dirty = true;
-        }
+        self.obj_dirty |= op.bound_change_tightens_min(t_idx, is_lower);
     }
 
     pub(super) fn record_obj_changes(&mut self, obj_prop: &ObjPropModel, changes: &[BoundChange]) {
         for bc in changes {
             self.record_obj_col_touch(Some(obj_prop), bc.col as usize, bc.is_lower);
         }
-    }
-
-    pub(super) fn propagate_from_changes_readonly_tracked(
-        &mut self,
-        model: (&MipProblem, &LpProblem),
-        bounds: (&mut [f64], &mut [f64]),
-        changes: &[BoundChange],
-        pool: (&ConflictStore, &mut WatchState),
-        obj_prop: Option<&ObjPropModel>,
-    ) -> bool {
-        self.propagate_from_changes_readonly_with_trail(
-            model, bounds, changes, pool, obj_prop, false,
-        )
     }
 
     pub(super) fn propagate_from_changes_readonly_with_trail(
@@ -264,24 +241,18 @@ impl FbbtWork {
         bounds: (&[f64], &[f64]),
         flags: (bool, bool),
     ) {
-        let (reduced, lp) = model;
-        let (lb, ub) = bounds;
         let (has_gen, record_trail) = flags;
         let opts = QueueOpts::with_obj(record_trail, Some(obj_prop));
         for idx in 0..self.obj_tight_buf.len() {
-            let (col, is_lower, new_b, prev_b) = self.obj_tight_buf[idx];
-            self.record_bound_change(
-                col,
-                is_lower,
-                (new_b, prev_b),
-                super::fbbt::BoundOrigin::Cutoff,
+            let (col, is_lower, nb, pb) = self.obj_tight_buf[idx];
+            self.commit_tightened_bound(
+                model,
+                bounds,
+                (col, is_lower),
+                (nb, pb),
                 TrailReason::ObjectiveCutoff,
                 (has_gen, opts),
             );
-            if is_binary_fixed(reduced.vars[col].var_type, lb[col], ub[col]) {
-                self.fixed_bin_queue.push_back(col);
-            }
-            self.enqueue_col_rows(lp, col, None);
         }
     }
 
@@ -427,45 +398,44 @@ impl FbbtWork {
             QueueOpts::plain(false),
         ) {
             ProbePropOutcome::Infeasible => ProbePropResult::Infeasible,
-            ProbePropOutcome::Feasible {
-                tightened: tightened_p1,
-            } => {
+            ProbePropOutcome::Feasible { tightened: t1 } => {
                 let (obj_prop, obj_cutoff) = obj;
-                if let Some(cutoff) =
-                    obj_cutoff.filter(|_| !obj_prop.is_empty() && budget.max_terms > 0)
-                {
-                    let p2 = self.propagate_objective_phase(
-                        model,
-                        obj_prop,
-                        cutoff,
-                        bounds,
-                        (store, &mut watches),
-                        ObjPhaseOpts {
-                            baseline: ObjBaseline::Full,
-                            can_use_root_span_break: true,
-                            trail: TrailMode::Ignore,
-                            budget,
-                        },
-                    );
-                    match p2.status {
-                        ObjPropStatus::CutoffPruned => ProbePropResult::CutoffPruned {
-                            calls: p2.calls,
-                            tightenings: p2.tightenings,
-                        },
-                        ObjPropStatus::Feasible { cutoff_tightened } => ProbePropResult::Feasible {
-                            tightened: tightened_p1 || cutoff_tightened,
-                            cutoff_tightened,
-                            calls: p2.calls,
-                            tightenings: p2.tightenings,
-                        },
+                match obj_cutoff.filter(|_| !obj_prop.is_empty() && budget.max_terms > 0) {
+                    Some(cutoff) => {
+                        let p2 = self.propagate_objective_phase(
+                            model,
+                            obj_prop,
+                            cutoff,
+                            bounds,
+                            (store, &mut watches),
+                            ObjPhaseOpts {
+                                baseline: ObjBaseline::Full,
+                                can_use_root_span_break: true,
+                                trail: TrailMode::Ignore,
+                                budget,
+                            },
+                        );
+                        match p2.status {
+                            ObjPropStatus::CutoffPruned => ProbePropResult::CutoffPruned {
+                                calls: p2.calls,
+                                tightenings: p2.tightenings,
+                            },
+                            ObjPropStatus::Feasible { cutoff_tightened } => {
+                                ProbePropResult::Feasible {
+                                    tightened: t1 || cutoff_tightened,
+                                    cutoff_tightened,
+                                    calls: p2.calls,
+                                    tightenings: p2.tightenings,
+                                }
+                            }
+                        }
                     }
-                } else {
-                    ProbePropResult::Feasible {
-                        tightened: tightened_p1,
+                    None => ProbePropResult::Feasible {
+                        tightened: t1,
                         cutoff_tightened: false,
                         calls: 0,
                         tightenings: 0,
-                    }
+                    },
                 }
             }
         };
@@ -512,40 +482,30 @@ impl TreeState<'_, '_> {
     }
 
     pub(super) fn maybe_propagate_root_objective(&mut self, env: &TreeEnv<'_>) -> bool {
-        let Some(cutoff) = self.current_obj_cutoff(env) else {
-            return true;
-        };
-        let inc_min = cutoff.inc_min_obj;
-        if self
-            .prop
-            .obj_prop
-            .last_global_inc
-            .is_some_and(|prev| inc_min >= prev - 1e-9)
-        {
-            return true;
-        }
-        self.prop.obj_prop.last_global_inc = Some(inc_min);
-        self.run_root_obj_prop_inner(env, cutoff, "global_root_obj_prop")
+        self.run_root_obj_prop_if_ready(env, false, "global_root_obj_prop")
     }
 
     pub(super) fn run_restart_root_obj_prop(&mut self, env: &TreeEnv<'_>) -> bool {
+        self.run_root_obj_prop_if_ready(env, true, "search_restart_obj_prop")
+    }
+
+    fn run_root_obj_prop_if_ready(&mut self, env: &TreeEnv<'_>, force: bool, label: &str) -> bool {
         let Some(cutoff) = self.current_obj_cutoff(env) else {
             return true;
         };
+        if !force
+            && self
+                .prop
+                .obj_prop
+                .last_global_inc
+                .is_some_and(|prev| cutoff.inc_min_obj >= prev - 1e-9)
+        {
+            return true;
+        }
         self.prop.obj_prop.last_global_inc = Some(cutoff.inc_min_obj);
-        self.run_root_obj_prop_inner(env, cutoff, "search_restart_obj_prop")
-    }
-
-    fn run_root_obj_prop_inner(
-        &mut self,
-        env: &TreeEnv<'_>,
-        cutoff: ObjCutoff,
-        label: &str,
-    ) -> bool {
         self.invalidate_plunge_cache();
         let mark = ProfileMark::start();
-        let old_lb = self.model.root_lb.clone();
-        let old_ub = self.model.root_ub.clone();
+        let (old_lb, old_ub) = (self.model.root_lb.clone(), self.model.root_ub.clone());
         let out = run_root_obj_and_clique_rounds(
             (&self.model.reduced, &self.cuts.lp_epoch.lp),
             &self.prop.obj_prop.model,
@@ -593,11 +553,8 @@ impl TreeState<'_, '_> {
                                 &self.model.root_lb,
                                 &self.model.root_ub,
                             );
-                            let was_fixed = old_ub[j] - old_lb[j] <= BOUND_TOL;
-                            let now_fixed =
-                                self.model.root_ub[j] - self.model.root_lb[j] <= BOUND_TOL;
-                            if !was_fixed
-                                && now_fixed
+                            if old_ub[j] - old_lb[j] > BOUND_TOL
+                                && self.model.root_ub[j] - self.model.root_lb[j] <= BOUND_TOL
                                 && is_integral_var(self.model.reduced.vars[j].var_type)
                             {
                                 self.prop.global_unit_fixings += 1;
