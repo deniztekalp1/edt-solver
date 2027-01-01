@@ -254,7 +254,11 @@ pub(super) fn try_early_tree_root_reduction(
     {
         return EarlyTreeReduction::Proceed;
     }
-    if !should_trigger_root_restart(early_tree_counts(st), st.root_red.restarts_done) {
+    if !should_trigger_root_restart(
+        early_tree_counts(st),
+        st.root_red.restarts_done,
+        st.root_red.root_lp_work,
+    ) {
         return EarlyTreeReduction::Proceed;
     }
 
@@ -321,7 +325,7 @@ fn build_early_tree_outcome(
         PresolveStatus::Reduced => {
             let (old_v, new_v) = (st.reduced.num_vars(), re_pre.reduced.num_vars());
             let (old_r, new_r) = (st.reduced.num_rows(), re_pre.reduced.num_rows());
-            if !should_accept_represolve(old_v, new_v, old_r, new_r) {
+            if !should_accept_represolve(old_v, new_v, old_r, new_r, false) {
                 st.root_red.initial_unfixed_vars = count_unfixed_all(&st.root_lb, &st.root_ub);
                 st.root_red.initial_unfixed_ints =
                     count_unfixed_int(&st.int_vars, &st.root_lb, &st.root_ub);

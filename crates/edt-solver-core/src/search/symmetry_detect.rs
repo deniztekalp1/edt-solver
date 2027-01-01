@@ -37,10 +37,18 @@ pub(super) fn detect_structural_symmetries(
         attempts: 0,
         out: StructuralSymmetries::default(),
     };
-    for class_cols in seed_classes.into_iter().take(MAX_SEED_CLASSES) {
-        if ctx.ops >= MAX_SYM_OPS || ctx.attempts >= MAX_INV_ATTEMPTS {
+    let mut explored_classes = 0usize;
+    for class_cols in seed_classes {
+        if explored_classes >= MAX_SEED_CLASSES
+            || ctx.ops >= MAX_SYM_OPS
+            || ctx.attempts >= MAX_INV_ATTEMPTS
+        {
             break;
         }
+        if class_cols.iter().all(|&c| ctx.col_covered[c]) {
+            continue;
+        }
+        explored_classes += 1;
         explore_seed_class(model, (&col_color, &row_color), &class_cols, &mut ctx);
     }
 

@@ -10,13 +10,13 @@ use crate::cuts::flow_cover_ls::{
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::lp::LpProblem;
 
-const MAX_FLOW_SINGLE_ENTRIES: usize = 350_000;
-const MAX_EQ_ROW_LEN: usize = 200;
-const MAX_AGG_ROWS: usize = 12;
-const MAX_AGG_ROW_NNZ: usize = 220;
-const MAX_AGG_CANDIDATES: usize = 800;
+const MAX_FLOW_SINGLE_ENTRIES: usize = 250_000;
+const MAX_EQ_ROW_LEN: usize = 120;
+const MAX_AGG_ROWS: usize = 4;
+const MAX_AGG_ROW_NNZ: usize = 80;
+const MAX_AGG_CANDIDATES: usize = 400;
 const MAX_AGG_CUTS_PER_ROUND: usize = 40;
-const MAX_NEIGHBORS_PER_ROW: usize = 6;
+const MAX_NEIGHBORS_PER_ROW: usize = 4;
 pub(super) const MIN_MULT_ABS: f64 = 1e-3;
 pub(super) const MAX_MULT_ABS: f64 = 1e3;
 
@@ -95,7 +95,7 @@ fn collect_flow_single_candidates(ctx: &CutContext<'_>) -> Vec<FlowRowSide> {
                 }
             }
         }
-        if vub_count < 1 {
+        if vub_count < 2 {
             continue;
         }
         for (dir, sign, bound) in [(0u8, 1.0, lp.row_rhs[r]), (1u8, -1.0, lp.row_lhs[r])] {
@@ -252,16 +252,7 @@ fn build_eq_link_graph(ctx: &CutContext<'_>) -> Vec<Vec<EqEdge>> {
                 .then_with(|| a.neighbor.cmp(&b.neighbor))
                 .then_with(|| a.link_col.cmp(&b.link_col))
         });
-        let mut deduped: Vec<EqEdge> = Vec::with_capacity(edges.len().min(MAX_NEIGHBORS_PER_ROW));
-        for e in edges.iter().copied() {
-            if !deduped.iter().any(|d| d.neighbor == e.neighbor) {
-                deduped.push(e);
-                if deduped.len() >= MAX_NEIGHBORS_PER_ROW {
-                    break;
-                }
-            }
-        }
-        *edges = deduped;
+        edges.truncate(MAX_NEIGHBORS_PER_ROW);
     }
     crate::work::add((m + lp.num_cols).max(1) as u64);
     adj
@@ -295,22 +286,6 @@ fn pick_next_chain_edge(
     None
 }
 
-fn sorted_eq_agg_seeds(ctx: &CutContext<'_>, adj: &[Vec<EqEdge>]) -> Vec<usize> {
-    let lp = ctx.lp;
-    let mut seed_rows: Vec<usize> = (0..ctx.orig_num_rows)
-        .filter(|&r| !adj[r].is_empty())
-        .collect();
-    seed_rows.sort_by(|&a, &b| {
-        let ra = lp.row_rhs[a].abs();
-        let rb = lp.row_rhs[b].abs();
-        (rb > 1e-6)
-            .cmp(&(ra > 1e-6))
-            .then_with(|| rb.total_cmp(&ra))
-            .then_with(|| a.cmp(&b))
-    });
-    seed_rows
-}
-
 fn separate_aggregated_eq_flow_covers(
     ctx: &CutContext<'_>,
     cut_acc: &mut DenseAcc,
@@ -324,9 +299,12 @@ fn separate_aggregated_eq_flow_covers(
     let mut seed_cuts: Vec<Cut> = Vec::new();
     let mut agg_cuts: Vec<Cut> = Vec::new();
 
-    for r0 in sorted_eq_agg_seeds(ctx, &adj) {
+    for r0 in 0..ctx.orig_num_rows {
         if candidates_tried >= MAX_AGG_CANDIDATES {
             break;
+        }
+        if adj[r0].is_empty() {
+            continue;
         }
         seed_cuts.clear();
 
@@ -441,7 +419,7 @@ fn separate_row_dir<I>(
         if let Some(cut) = emit_lifted_flow_cover(ctx, &flow, &cover, cut_acc) {
             out.push(cut);
         }
-    } else if flow.d < -1e-6 && !flow.n_minus.is_empty() {
+    } else if flow.d < -1e-6 && !flow.n_minus.is_empty() && flow.n_plus.is_empty() {
         emit_reverse_flow_cuts(ctx, &flow, cut_acc, out);
     }
 }
@@ -544,7 +522,7 @@ where
         return None;
     }
     if d > 1e-6 {
-        if n_plus.is_empty() || (n_plus.len() == 1 && n_minus.is_empty() && other_neg.is_empty()) {
+        if n_plus.len() < 2 {
             return None;
         }
         let sum_plus_cap: f64 = n_plus.iter().map(|a| a.cap).sum();
