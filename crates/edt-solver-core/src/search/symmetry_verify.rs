@@ -4,6 +4,7 @@
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
+use crate::search::symmetry_ir::VerifiedPerm;
 use crate::search::symmetry_model::{BlockFamily, SymmetryModel, VerifiedInvolution};
 use crate::search::symmetry_orbitope::order_block_binary_rows;
 use std::collections::{BTreeMap, BTreeSet};
@@ -127,6 +128,73 @@ pub(super) fn verify_involution(
         }
     }
 
+    verify_row_mapping(model, &col_map, &row_map, affected_rows)
+}
+
+#[must_use]
+pub(super) fn verify_permutation(
+    model: &SymmetryModel,
+    col_moves: &[(u32, u32)],
+    row_moves: &[(u32, u32)],
+) -> bool {
+    if col_moves.is_empty() {
+        return false;
+    }
+    let mut col_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut col_imgs: BTreeSet<u32> = BTreeSet::new();
+    for &(u, v) in col_moves {
+        let (iu, iv) = (u as usize, v as usize);
+        if u == v
+            || iu >= model.num_cols
+            || iv >= model.num_cols
+            || col_map.insert(u, v).is_some()
+            || !col_imgs.insert(v)
+            || model.col_type[iu] != model.col_type[iv]
+            || model.col_obj_bits[iu] != model.col_obj_bits[iv]
+            || model.col_lb_bits[iu] != model.col_lb_bits[iv]
+            || model.col_ub_bits[iu] != model.col_ub_bits[iv]
+        {
+            return false;
+        }
+    }
+    if !col_imgs.iter().all(|v| col_map.contains_key(v)) {
+        return false;
+    }
+
+    let mut row_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut row_imgs: BTreeSet<u32> = BTreeSet::new();
+    let mut affected_rows: BTreeSet<u32> = BTreeSet::new();
+    for &(r1, r2) in row_moves {
+        let (i1, i2) = (r1 as usize, r2 as usize);
+        if r1 == r2
+            || i1 >= model.num_rows
+            || i2 >= model.num_rows
+            || row_map.insert(r1, r2).is_some()
+            || !row_imgs.insert(r2)
+        {
+            return false;
+        }
+        affected_rows.insert(r1);
+        affected_rows.insert(r2);
+    }
+    if !row_imgs.iter().all(|r| row_map.contains_key(r)) {
+        return false;
+    }
+    for &c in col_map.keys() {
+        let ci = c as usize;
+        for &r in &model.col_rows[model.col_starts[ci]..model.col_starts[ci + 1]] {
+            affected_rows.insert(r);
+        }
+    }
+    verify_row_mapping(model, &col_map, &row_map, affected_rows)
+}
+
+fn verify_row_mapping(
+    model: &SymmetryModel,
+    col_map: &BTreeMap<u32, u32>,
+    row_map: &BTreeMap<u32, u32>,
+    affected_rows: BTreeSet<u32>,
+) -> bool {
     let mut permuted: Vec<(u32, u64)> = Vec::new();
     for r_u32 in affected_rows {
         let r = r_u32 as usize;
@@ -390,6 +458,14 @@ pub(super) struct ParanoiaSymCtx<'a> {
     pub(super) tol: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DetectedSymmetries<'a> {
+    pub(super) orbits: &'a [Vec<u32>],
+    pub(super) families: &'a [BlockFamily],
+    pub(super) invs: &'a [VerifiedInvolution],
+    pub(super) ir_perms: &'a [VerifiedPerm],
+}
+
 /// Verifies under `--features paranoia` that every detected generator maps `debug_sol`
 /// to a feasible equal-objective solution.
 pub(super) fn verify_debug_sol_under_symmetries(
@@ -398,11 +474,16 @@ pub(super) fn verify_debug_sol_under_symmetries(
     root_ub: &[f64],
     map: &PresolveMap,
     dbg: &DebugSolution,
-    detected: (&[Vec<u32>], &[BlockFamily], &[VerifiedInvolution]),
+    detected: DetectedSymmetries<'_>,
 ) {
     #[cfg(feature = "paranoia")]
     {
-        let (orbits, families, invs) = detected;
+        let DetectedSymmetries {
+            orbits,
+            families,
+            invs,
+            ir_perms,
+        } = detected;
         let x_red = dbg.project(&map.reduced_to_orig).values;
         let ctx = ParanoiaSymCtx {
             reduced,
@@ -434,10 +515,21 @@ pub(super) fn verify_debug_sol_under_symmetries(
         for inv in invs {
             verify_single_generator_on_debug_sol(&ctx, &inv.col_pairs, "general_involution");
         }
+        for perm in ir_perms {
+            verify_perm_on_debug_sol(&ctx, perm.col_moves(), "ir_automorphism");
+        }
     }
     #[cfg(not(feature = "paranoia"))]
     {
-        let _ = (reduced, root_lb, root_ub, map, dbg, detected);
+        let DetectedSymmetries {
+            orbits,
+            families,
+            invs,
+            ir_perms,
+        } = detected;
+        let _ = (
+            reduced, root_lb, root_ub, map, dbg, orbits, families, invs, ir_perms,
+        );
     }
 }
 
@@ -451,6 +543,20 @@ pub(super) fn verify_single_generator_on_debug_sol(
     for &(u, v) in col_pairs {
         x_perm.swap(u as usize, v as usize);
     }
+    check_permuted_debug_sol(ctx, &x_perm, label);
+}
+
+#[cfg(feature = "paranoia")]
+fn verify_perm_on_debug_sol(ctx: &ParanoiaSymCtx<'_>, col_moves: &[(u32, u32)], label: &str) {
+    let mut x_perm = ctx.x_red.to_vec();
+    for &(u, v) in col_moves {
+        x_perm[v as usize] = ctx.x_red[u as usize];
+    }
+    check_permuted_debug_sol(ctx, &x_perm, label);
+}
+
+#[cfg(feature = "paranoia")]
+fn check_permuted_debug_sol(ctx: &ParanoiaSymCtx<'_>, x_perm: &[f64], label: &str) {
     let perm_obj = ctx.reduced.eval_obj(&x_perm);
     let obj_tol = (ctx.tol * 10.0).max(1e-5) * (1.0 + ctx.orig_obj.abs());
     assert!(

@@ -1,7 +1,76 @@
 use crate::presolve::{PostsolveOp, PresolveMap};
 use crate::problem::{MipProblem, VarType};
-use crate::search::symmetry_model::BlockFamily;
+use crate::search::symmetry_model::{BlockFamily, propagate_lex_pair};
 use crate::search::types::BoundChange;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LexPairConstraint {
+    pub(super) leader: Vec<u32>,
+    pub(super) follower: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RemappedLexPair {
+    pub(super) leader: Vec<SymEntry>,
+    pub(super) follower: Vec<SymEntry>,
+}
+
+impl RemappedLexPair {
+    pub(super) fn propagate(
+        &self,
+        lb: &mut [f64],
+        ub: &mut [f64],
+        newly_fixed: &mut Vec<BoundChange>,
+    ) -> bool {
+        propagate_lex_entries(&self.leader, &self.follower, lb, ub, newly_fixed)
+    }
+}
+
+pub(super) fn propagate_lex_constraints(
+    pairs: &[LexPairConstraint],
+    lb: &mut [f64],
+    ub: &mut [f64],
+    newly_fixed: &mut Vec<BoundChange>,
+) -> bool {
+    pairs
+        .iter()
+        .all(|p| propagate_lex_pair(&p.leader, &p.follower, lb, ub, newly_fixed))
+}
+
+pub(super) fn remap_lex_pairs(
+    pairs: &[LexPairConstraint],
+    re_map: &PresolveMap,
+    re_reduced: &MipProblem,
+) -> Vec<RemappedLexPair> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let col_map = build_entry_map(re_map, re_reduced);
+    let mut out = Vec::new();
+    for p in pairs {
+        let len = p.leader.len().min(p.follower.len());
+        let (mut leader, mut follower, mut has_var) = (Vec::new(), Vec::new(), false);
+        for k in 0..len {
+            let (Some(el), Some(er)) = (
+                col_map.get(p.leader[k] as usize).copied().flatten(),
+                col_map.get(p.follower[k] as usize).copied().flatten(),
+            ) else {
+                break;
+            };
+            if el == er {
+                continue;
+            }
+            has_var |= matches!(el, SymEntry::Var(_) | SymEntry::NegVar(_))
+                || matches!(er, SymEntry::Var(_) | SymEntry::NegVar(_));
+            leader.push(el);
+            follower.push(er);
+        }
+        if has_var && !leader.is_empty() {
+            out.push(RemappedLexPair { leader, follower });
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SymEntry {
@@ -136,7 +205,7 @@ impl RemappedOrbitope {
     }
 }
 
-fn propagate_lex_entries(
+pub(super) fn propagate_lex_entries(
     vec_p: &[SymEntry],
     vec_q: &[SymEntry],
     lb: &mut [f64],
@@ -275,7 +344,10 @@ pub(super) fn remap_lex_block_families(
     out
 }
 
-fn build_entry_map(re_map: &PresolveMap, re_reduced: &MipProblem) -> Vec<Option<SymEntry>> {
+pub(super) fn build_entry_map(
+    re_map: &PresolveMap,
+    re_reduced: &MipProblem,
+) -> Vec<Option<SymEntry>> {
     let mut mapped = vec![None; re_map.orig_num_vars];
     for (new_j, &old_c) in re_map.reduced_to_orig.iter().enumerate() {
         if old_c < mapped.len()
