@@ -1,29 +1,20 @@
 //! Sparse Revised Dual Simplex LP engine with Ruiz equilibration and basis warm-starting.
 
 pub mod barrier;
-mod barrier_std;
-mod barrier_step;
 pub mod basis_compact;
 pub mod cholesky;
 mod cholesky_dense;
-mod cholesky_sym;
-mod crash;
 pub mod crossover;
-mod dual_feas;
 pub mod dual_simplex;
 pub mod dualize;
-mod farkas_cert;
-mod leaving_row;
 pub mod lu;
 pub(crate) mod lu_adaptive;
-pub(crate) mod lu_arena;
 pub mod model;
-mod pricing;
 pub mod probe;
-mod ratio_test;
 pub(crate) mod safe_dual;
-mod safe_dual_csr;
 mod sift;
+mod simplex_phase;
+mod simplex_pricing;
 
 pub use basis_compact::{NodeBasis, PackedBasis, remap_basis_to_epoch};
 pub use crossover::solve_lp_barrier_with_crossover;
@@ -309,6 +300,17 @@ impl Default for LpConfig {
     }
 }
 
+impl LpConfig {
+    #[inline]
+    pub(super) fn is_cancelled(&self) -> bool {
+        crate::budget::is_interrupted()
+            || self
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// Solution returned by the LP engine.
 #[derive(Debug, Clone)]
 pub struct LpSolution {
@@ -532,31 +534,29 @@ impl LpProblem {
         }
     }
 
-    /// Appends a new linear constraint `lhs <= sum_j vals[j] * x[cols[j]] <= rhs` (e.g., a cut).
-    pub fn add_row(&mut self, cols: &[usize], vals: &[f64], lhs: f64, rhs: f64) {
-        let mut nz_cols = Vec::new();
-        let mut nz_vals = Vec::new();
+    fn push_row_no_csc(&mut self, cols: &[usize], vals: &[f64], lhs: f64, rhs: f64) -> bool {
+        let start_len = self.row_cols.len();
         for (&c, &v) in cols.iter().zip(vals.iter()) {
             if v.abs() > 1e-15 {
-                nz_cols.push(c);
-                nz_vals.push(v);
+                self.row_cols.push(c);
+                self.row_vals.push(v);
             }
         }
-        if nz_cols.is_empty() {
+        if self.row_cols.len() == start_len {
             if 0.0 < lhs - 1e-7 || 0.0 > rhs + 1e-7 {
                 self.trivially_infeasible = true;
             }
-            return;
+            return false;
         }
         self.row_lhs.push(lhs);
         self.row_rhs.push(rhs);
         self.orig_row_map.push(None);
-        self.row_cols.extend_from_slice(&nz_cols);
-        self.row_vals.extend_from_slice(&nz_vals);
         self.row_starts.push(self.row_cols.len());
         self.num_rows += 1;
+        true
+    }
 
-        // Rebuild CSC cleanly (fast and infrequent: only once per cut round).
+    fn rebuild_csc(&mut self) {
         (self.col_starts, self.col_rows, self.col_vals) = csr_to_csc(
             self.num_rows,
             self.num_cols,
@@ -566,38 +566,23 @@ impl LpProblem {
         );
     }
 
+    /// Appends a new linear constraint `lhs <= sum_j vals[j] * x[cols[j]] <= rhs` (e.g., a cut).
+    pub fn add_row(&mut self, cols: &[usize], vals: &[f64], lhs: f64, rhs: f64) {
+        if self.push_row_no_csc(cols, vals, lhs, rhs) {
+            self.rebuild_csc();
+        }
+    }
+
     /// Appends a batch of linear constraints and rebuilds CSC once.
     pub fn add_rows_batch(&mut self, rows: &[(Vec<usize>, Vec<f64>, f64, f64)]) -> usize {
         let mut added = 0usize;
         for (cols, vals, lhs, rhs) in rows {
-            let start_len = self.row_cols.len();
-            for (&c, &v) in cols.iter().zip(vals.iter()) {
-                if v.abs() > 1e-15 {
-                    self.row_cols.push(c);
-                    self.row_vals.push(v);
-                }
+            if self.push_row_no_csc(cols, vals, *lhs, *rhs) {
+                added += 1;
             }
-            if self.row_cols.len() == start_len {
-                if 0.0 < *lhs - 1e-7 || 0.0 > *rhs + 1e-7 {
-                    self.trivially_infeasible = true;
-                }
-                continue;
-            }
-            self.row_lhs.push(*lhs);
-            self.row_rhs.push(*rhs);
-            self.orig_row_map.push(None);
-            self.row_starts.push(self.row_cols.len());
-            self.num_rows += 1;
-            added += 1;
         }
         if added > 0 {
-            (self.col_starts, self.col_rows, self.col_vals) = csr_to_csc(
-                self.num_rows,
-                self.num_cols,
-                &self.row_starts,
-                &self.row_cols,
-                &self.row_vals,
-            );
+            self.rebuild_csc();
         }
         added
     }

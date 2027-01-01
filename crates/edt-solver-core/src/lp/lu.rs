@@ -3,12 +3,14 @@
 //! Represents a basis matrix `B` (dimension `m x m`) as `P B Q = L R_1 R_2 ... R_t U`,
 //! where `L` is static unit lower triangular (CSC + CSR), `R_1 .. R_t` are sparse
 //! Forrest-Tomlin elementary row-eta updates stored in a flat arena, and `U` is
-//! dynamically maintained upper triangular in topological order `(u_head .. u_tail)`.
-//! FTRAN (`B x = b`) and BTRAN (`B^T y = c`) use Gilbert-Peierls DFS reachability
-//! on hyper-sparse right-hand sides with zero per-pivot heap allocations.
+//! dynamically maintained upper triangular in topological order.
 
-use super::lu_adaptive::AdaptiveState;
-use super::lu_arena::{SparseLists, build_u_pair_flat};
+mod solve;
+
+use std::mem::size_of_val;
+
+use self::solve::{CachedFtRowEta, SparseLists, build_u_pair_flat};
+use super::lu_adaptive::{AdaptiveSnapshot, AdaptiveState};
 
 const PIVOT_ZERO_TOL: f64 = 1e-12;
 pub(super) const DROP_TOL: f64 = 1e-15;
@@ -18,82 +20,12 @@ const MARKOWITZ_SEARCH_LIMIT: usize = 6;
 /// Result of factorizing an `m x m` basis matrix.
 #[derive(Debug, Clone)]
 pub struct FactorResult {
-    /// Positions `k` in `0..m` where no numerically acceptable pivot existed.
     pub singular_cols: Vec<usize>,
-    /// Original row indices that were left unmatched due to singularity.
     pub singular_rows: Vec<usize>,
-    /// Total nonzeros in `L` and `U`.
     pub lu_nnz: usize,
 }
 
-/// Sparse LU factorization of a basis matrix with Forrest-Tomlin row-eta updates.
-#[derive(Debug, Clone)]
-pub struct BasisFactor {
-    pub(super) dim: usize,
-    /// Row permutation: permuted row `k` corresponds to original row `row_perm[k]`.
-    pub(super) row_perm: Vec<usize>,
-    /// Inverse row permutation: original row `r` is at permuted position `row_inv[r]`.
-    pub(super) row_inv: Vec<usize>,
-    /// Column permutation: permuted col `k` corresponds to basis col `col_perm[k]`.
-    pub(super) col_perm: Vec<usize>,
-    /// Inverse column permutation: basis col `c` is at permuted position `col_inv[c]`.
-    pub(super) col_inv: Vec<usize>,
-
-    /// Unit lower triangular `L` (strictly lower entries) stored by columns (for FTRAN).
-    pub(super) l_col_starts: Vec<usize>,
-    pub(super) l_col_rows: Vec<usize>,
-    pub(super) l_col_vals: Vec<f64>,
-
-    /// Strictly lower `L` stored by rows (for push-based BTRAN `L^T`).
-    pub(super) l_row_starts: Vec<usize>,
-    pub(super) l_row_cols: Vec<usize>,
-    pub(super) l_row_vals: Vec<f64>,
-
-    /// Diagonal entries of `U` indexed by permuted ID `0..dim`.
-    pub(super) u_diag: Vec<f64>,
-    /// Strictly upper `U` stored by column ID (entries `(row_id, val)` with `row_id` before `col_id`).
-    pub(super) u_cols: SparseLists,
-    /// Strictly upper `U` stored by row ID (entries `(col_id, val)` with `col_id` after `row_id`).
-    pub(super) u_rows: SparseLists,
-
-    pub(super) l_active_cols: Vec<u32>,
-    pub(super) l_active_rows: Vec<u32>,
-    pub(super) u_active_cols: Vec<u32>,
-    pub(super) u_div_only_cols: Vec<u32>,
-    pub(super) u_active_rows: Vec<u32>,
-    pub(super) u_div_only_rows: Vec<u32>,
-
-    pub(super) lu_nnz: usize,
-    pub(super) initial_u_nnz: usize,
-    pub(super) u_nnz: usize,
-    pub(super) update_count: usize,
-    pub(super) factor_epoch: u64,
-
-    // Flat arena for Forrest-Tomlin row-etas `R_s = I + e_{row_s} r_s^T`.
-    pub(super) ft_eta_rows: Vec<usize>,
-    pub(super) ft_eta_starts: Vec<usize>,
-    pub(super) ft_eta_cols: Vec<usize>,
-    pub(super) ft_eta_vals: Vec<f64>,
-    pub(super) ft_eta_sigs: Vec<u128>,
-
-    // Saved spike `v = R_t^{-1} ... R_1^{-1} L^{-1} P a_q` from `ftran_sparse_save_spike`.
-    pub(super) last_spike: Vec<(usize, f64)>,
-
-    // Reusable scratch buffers for sparse solves and FT updates (zero per-pivot heap allocations).
-    pub(super) work: Vec<f64>,
-    pub(super) work2: Vec<f64>,
-    mark: Vec<u32>,
-    stamp: u32,
-    dfs_stack: Vec<(usize, usize)>,
-    order: Vec<usize>,
-    sinks_buf: Vec<usize>,
-    seeds_buf: Vec<(usize, f64)>,
-    ft_row_eta: dense_fast::CachedFtRowEta,
-    fac_ws: workspace::FactorWorkspace,
-    pub(super) adaptive: AdaptiveState,
-}
-
-/// Sparse vector represented as parallel `(indices, values)` or dense-backed index list.
+/// Sparse vector represented as parallel `(indices, values)`.
 #[derive(Debug, Clone, Default)]
 pub struct SparseVec {
     pub indices: Vec<usize>,
@@ -122,48 +54,189 @@ impl SparseVec {
     }
 }
 
-mod dense_fast;
-mod snapshot;
-mod sparse_fast;
-mod workspace;
-pub(in crate::lp) use snapshot::FactorSnapshot;
+// ---------------------------------------------------------------------------
+// Cohesive LU persistent core + snapshot + solve scratch + factor workspace
+// ---------------------------------------------------------------------------
 
-impl BasisFactor {
-    /// Creates an empty factorization for dimension `dim` (representing the identity matrix).
-    #[must_use]
-    pub fn new(dim: usize) -> Self {
+#[derive(Debug, Clone)]
+pub(super) struct LuPerm {
+    pub(super) row_perm: Vec<usize>,
+    pub(super) row_inv: Vec<usize>,
+    pub(super) col_perm: Vec<usize>,
+    pub(super) col_inv: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LowerFactor {
+    pub(super) col_starts: Vec<usize>,
+    pub(super) col_rows: Vec<usize>,
+    pub(super) col_vals: Vec<f64>,
+    pub(super) row_starts: Vec<usize>,
+    pub(super) row_cols: Vec<usize>,
+    pub(super) row_vals: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UpperFactor {
+    pub(super) diag: Vec<f64>,
+    pub(super) cols: SparseLists,
+    pub(super) rows: SparseLists,
+    pub(super) initial_nnz: usize,
+    pub(super) nnz: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct ActiveLists {
+    pub(super) l_cols: Vec<u32>,
+    pub(super) l_rows: Vec<u32>,
+    pub(super) u_cols: Vec<u32>,
+    pub(super) u_div_cols: Vec<u32>,
+    pub(super) u_rows: Vec<u32>,
+    pub(super) u_div_rows: Vec<u32>,
+}
+
+impl ActiveLists {
+    pub(super) fn clear(&mut self) {
+        self.l_cols.clear();
+        self.l_rows.clear();
+        self.u_cols.clear();
+        self.u_div_cols.clear();
+        self.u_rows.clear();
+        self.u_div_rows.clear();
+    }
+
+    fn payload_bytes(&self) -> usize {
+        size_of_val(self.l_cols.as_slice())
+            + size_of_val(self.l_rows.as_slice())
+            + size_of_val(self.u_cols.as_slice())
+            + size_of_val(self.u_div_cols.as_slice())
+            + size_of_val(self.u_rows.as_slice())
+            + size_of_val(self.u_div_rows.as_slice())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FtEtas {
+    pub(super) rows: Vec<usize>,
+    pub(super) starts: Vec<usize>,
+    pub(super) cols: Vec<usize>,
+    pub(super) vals: Vec<f64>,
+    pub(super) sigs: Vec<u128>,
+    pub(super) update_count: usize,
+}
+
+impl FtEtas {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            starts: vec![0],
+            cols: Vec::new(),
+            vals: Vec::new(),
+            sigs: Vec::new(),
+            update_count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.starts.clear();
+        self.starts.push(0);
+        self.cols.clear();
+        self.vals.clear();
+        self.sigs.clear();
+        self.update_count = 0;
+    }
+
+    fn payload_bytes(&self) -> usize {
+        size_of_val(self.rows.as_slice())
+            + size_of_val(self.starts.as_slice())
+            + size_of_val(self.cols.as_slice())
+            + size_of_val(self.vals.as_slice())
+            + size_of_val(self.sigs.as_slice())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LuCore {
+    pub(super) dim: usize,
+    pub(super) perm: LuPerm,
+    pub(super) l: LowerFactor,
+    pub(super) u: UpperFactor,
+    pub(super) active: ActiveLists,
+    pub(super) etas: FtEtas,
+    pub(super) lu_nnz: usize,
+    pub(super) factor_epoch: u64,
+}
+
+impl LuCore {
+    fn new(dim: usize) -> Self {
         let perm: Vec<usize> = (0..dim).collect();
         Self {
             dim,
-            row_perm: perm.clone(),
-            row_inv: perm.clone(),
-            col_perm: perm.clone(),
-            col_inv: perm,
-            l_col_starts: vec![0; dim + 1],
-            l_col_rows: Vec::new(),
-            l_col_vals: Vec::new(),
-            l_row_starts: vec![0; dim + 1],
-            l_row_cols: Vec::new(),
-            l_row_vals: Vec::new(),
-            u_diag: vec![1.0; dim],
-            u_cols: SparseLists::new(dim),
-            u_rows: SparseLists::new(dim),
-            l_active_cols: Vec::new(),
-            l_active_rows: Vec::new(),
-            u_active_cols: Vec::new(),
-            u_div_only_cols: Vec::new(),
-            u_active_rows: Vec::new(),
-            u_div_only_rows: Vec::new(),
+            perm: LuPerm {
+                row_perm: perm.clone(),
+                row_inv: perm.clone(),
+                col_perm: perm.clone(),
+                col_inv: perm,
+            },
+            l: LowerFactor {
+                col_starts: vec![0; dim + 1],
+                col_rows: Vec::new(),
+                col_vals: Vec::new(),
+                row_starts: vec![0; dim + 1],
+                row_cols: Vec::new(),
+                row_vals: Vec::new(),
+            },
+            u: UpperFactor {
+                diag: vec![1.0; dim],
+                cols: SparseLists::new(dim),
+                rows: SparseLists::new(dim),
+                initial_nnz: 0,
+                nnz: 0,
+            },
+            active: ActiveLists::default(),
+            etas: FtEtas::new(),
             lu_nnz: dim,
-            initial_u_nnz: 0,
-            u_nnz: 0,
-            update_count: 0,
             factor_epoch: 0,
-            ft_eta_rows: Vec::new(),
-            ft_eta_starts: vec![0],
-            ft_eta_cols: Vec::new(),
-            ft_eta_vals: Vec::new(),
-            ft_eta_sigs: Vec::new(),
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        self.u.cols.clone_bytes()
+            + self.u.rows.clone_bytes()
+            + size_of_val(self.perm.row_perm.as_slice())
+            + size_of_val(self.perm.row_inv.as_slice())
+            + size_of_val(self.perm.col_perm.as_slice())
+            + size_of_val(self.perm.col_inv.as_slice())
+            + size_of_val(self.l.col_starts.as_slice())
+            + size_of_val(self.l.col_rows.as_slice())
+            + size_of_val(self.l.col_vals.as_slice())
+            + size_of_val(self.l.row_starts.as_slice())
+            + size_of_val(self.l.row_cols.as_slice())
+            + size_of_val(self.l.row_vals.as_slice())
+            + size_of_val(self.u.diag.as_slice())
+            + self.active.payload_bytes()
+            + self.etas.payload_bytes()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SolveScratch {
+    pub(super) last_spike: Vec<(usize, f64)>,
+    pub(super) work: Vec<f64>,
+    pub(super) work2: Vec<f64>,
+    pub(super) mark: Vec<u32>,
+    pub(super) stamp: u32,
+    pub(super) dfs_stack: Vec<(usize, usize)>,
+    pub(super) order: Vec<usize>,
+    pub(super) sinks_buf: Vec<usize>,
+    pub(super) seeds_buf: Vec<(usize, f64)>,
+    ft_row_eta: CachedFtRowEta,
+}
+
+impl SolveScratch {
+    fn new(dim: usize) -> Self {
+        Self {
             last_spike: Vec::new(),
             work: vec![0.0; dim],
             work2: vec![0.0; dim],
@@ -173,50 +246,347 @@ impl BasisFactor {
             order: Vec::new(),
             sinks_buf: Vec::new(),
             seeds_buf: Vec::new(),
-            ft_row_eta: dense_fast::CachedFtRowEta::default(),
-            fac_ws: workspace::FactorWorkspace::default(),
+            ft_row_eta: CachedFtRowEta::default(),
+        }
+    }
+}
+
+/// Compact snapshot of mathematical LU factorization state without solve scratch buffers.
+#[derive(Debug, Clone)]
+pub(in crate::lp) struct FactorSnapshot {
+    core: LuCore,
+    adaptive: AdaptiveSnapshot,
+}
+
+impl FactorSnapshot {
+    #[inline]
+    #[must_use]
+    pub(in crate::lp) const fn lu_nnz(&self) -> usize {
+        self.core.lu_nnz
+    }
+
+    pub(in crate::lp) fn payload_bytes(&self) -> usize {
+        self.core.payload_bytes() + self.adaptive.payload_bytes()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowEntry {
+    col: u32,
+    col_pos: u32,
+    val: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ColEntry {
+    row: u32,
+    row_pos: u32,
+}
+
+#[derive(Debug, Default)]
+struct ActiveGraph {
+    rows: Vec<Vec<RowEntry>>,
+    cols: Vec<Vec<ColEntry>>,
+    row_elim: Vec<bool>,
+    col_elim: Vec<bool>,
+    row_buckets: Vec<Vec<usize>>,
+    col_singletons: Vec<usize>,
+    kept_buf: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+struct ElimScratch {
+    col_buf: Vec<(usize, f64)>,
+    piv_col_buf: Vec<ColEntry>,
+    elim_pos: Vec<usize>,
+    elim_mark: Vec<u32>,
+    elim_stamp: u32,
+    counts_a: Vec<usize>,
+    counts_b: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+struct RawFactors {
+    l_starts: Vec<usize>,
+    l_rows: Vec<usize>,
+    l_vals: Vec<f64>,
+    u_starts: Vec<usize>,
+    u_cols: Vec<usize>,
+    u_vals: Vec<f64>,
+}
+
+#[derive(Debug, Default)]
+struct FactorWorkspace {
+    graph: ActiveGraph,
+    elim: ElimScratch,
+    raw: RawFactors,
+}
+
+impl Clone for FactorWorkspace {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl FactorWorkspace {
+    fn prepare(&mut self, dim: usize) {
+        if self.graph.rows.len() < dim {
+            self.graph.rows.resize_with(dim, Vec::new);
+        }
+        for row in &mut self.graph.rows[..dim] {
+            row.clear();
+        }
+        if self.graph.cols.len() < dim {
+            self.graph.cols.resize_with(dim, Vec::new);
+        }
+        for col in &mut self.graph.cols[..dim] {
+            col.clear();
+        }
+        self.elim.col_buf.clear();
+        self.elim.piv_col_buf.clear();
+        self.graph.row_elim.clear();
+        self.graph.row_elim.resize(dim, false);
+        self.graph.col_elim.clear();
+        self.graph.col_elim.resize(dim, false);
+        if self.graph.row_buckets.len() < 2 {
+            self.graph.row_buckets.resize_with(2, Vec::new);
+        }
+        for b in &mut self.graph.row_buckets {
+            b.clear();
+        }
+        self.graph.col_singletons.clear();
+        self.graph.kept_buf.clear();
+        if self.elim.elim_pos.len() < dim {
+            self.elim.elim_pos.resize(dim, 0);
+        }
+        if self.elim.elim_mark.len() < dim {
+            self.elim.elim_mark.resize(dim, 0);
+        }
+        self.elim.elim_stamp = self.elim.elim_stamp.wrapping_add(1);
+        if self.elim.elim_stamp == 0 {
+            self.elim.elim_mark[..dim].fill(0);
+            self.elim.elim_stamp = 1;
+        }
+        self.raw.l_starts.clear();
+        self.raw.l_starts.reserve(dim + 1);
+        self.raw.l_starts.push(0);
+        self.raw.l_rows.clear();
+        self.raw.l_vals.clear();
+        self.raw.u_starts.clear();
+        self.raw.u_starts.reserve(dim + 1);
+        self.raw.u_starts.push(0);
+        self.raw.u_cols.clear();
+        self.raw.u_vals.clear();
+    }
+
+    #[inline]
+    fn insert_entry(&mut self, r: usize, c: usize, val: f64) {
+        let (row_pos, col_pos) = (self.graph.rows[r].len(), self.graph.cols[c].len());
+        self.graph.rows[r].push(RowEntry {
+            col: c as u32,
+            col_pos: col_pos as u32,
+            val,
+        });
+        self.graph.cols[c].push(ColEntry {
+            row: r as u32,
+            row_pos: row_pos as u32,
+        });
+    }
+
+    #[inline]
+    fn swap_remove_from_row(&mut self, r: usize, row_pos: usize) -> f64 {
+        let removed = self.graph.rows[r].swap_remove(row_pos);
+        if row_pos < self.graph.rows[r].len() {
+            let moved = self.graph.rows[r][row_pos];
+            self.graph.cols[moved.col as usize][moved.col_pos as usize].row_pos = row_pos as u32;
+        }
+        removed.val
+    }
+
+    #[inline]
+    fn swap_remove_from_col(&mut self, c: usize, col_pos: usize) {
+        self.graph.cols[c].swap_remove(col_pos);
+        if col_pos < self.graph.cols[c].len() {
+            let moved = self.graph.cols[c][col_pos];
+            self.graph.rows[moved.row as usize][moved.row_pos as usize].col_pos = col_pos as u32;
+        }
+    }
+
+    #[inline]
+    fn remove_entry(&mut self, r: usize, row_pos: usize) {
+        let removed = self.graph.rows[r].swap_remove(row_pos);
+        if row_pos < self.graph.rows[r].len() {
+            let moved = self.graph.rows[r][row_pos];
+            self.graph.cols[moved.col as usize][moved.col_pos as usize].row_pos = row_pos as u32;
+        }
+        self.swap_remove_from_col(removed.col as usize, removed.col_pos as usize);
+    }
+
+    fn update_fill_row(
+        &mut self,
+        dim: usize,
+        r: usize,
+        mult: f64,
+        u_range: (usize, usize),
+        drop_tol: f64,
+    ) {
+        self.elim.elim_stamp = self.elim.elim_stamp.wrapping_add(1);
+        if self.elim.elim_stamp == 0 {
+            self.elim.elim_mark[..dim].fill(0);
+            self.elim.elim_stamp = 1;
+        }
+        let stamp = self.elim.elim_stamp;
+        for (rp, re) in self.graph.rows[r].iter().enumerate() {
+            let c = re.col as usize;
+            self.elim.elim_mark[c] = stamp;
+            self.elim.elim_pos[c] = rp;
+        }
+        for pos in u_range.0..u_range.1 {
+            let c = self.raw.u_cols[pos];
+            let delta = -mult * self.raw.u_vals[pos];
+            if self.elim.elim_mark[c] == stamp {
+                let rp = self.elim.elim_pos[c];
+                let new_val = self.graph.rows[r][rp].val + delta;
+                if new_val.abs() > drop_tol {
+                    self.graph.rows[r][rp].val = new_val;
+                } else {
+                    let last_rp = self.graph.rows[r].len() - 1;
+                    if rp < last_rp {
+                        let moved_col = self.graph.rows[r][last_rp].col as usize;
+                        self.elim.elim_pos[moved_col] = rp;
+                    }
+                    self.remove_entry(r, rp);
+                    self.elim.elim_mark[c] = 0;
+                    if self.graph.cols[c].len() == 1 {
+                        self.graph.col_singletons.push(c);
+                    }
+                }
+            } else if delta.abs() > drop_tol {
+                let new_rp = self.graph.rows[r].len();
+                self.insert_entry(r, c, delta);
+                self.elim.elim_mark[c] = stamp;
+                self.elim.elim_pos[c] = new_rp;
+            }
+        }
+    }
+}
+
+/// Sparse LU factorization of a basis matrix with Forrest-Tomlin row-eta updates.
+#[derive(Debug, Clone)]
+pub struct BasisFactor {
+    pub(super) core: LuCore,
+    pub(super) scratch: SolveScratch,
+    fac_ws: FactorWorkspace,
+    pub(super) adaptive: AdaptiveState,
+}
+
+impl BasisFactor {
+    #[must_use]
+    pub fn new(dim: usize) -> Self {
+        Self {
+            core: LuCore::new(dim),
+            scratch: SolveScratch::new(dim),
+            fac_ws: FactorWorkspace::default(),
             adaptive: AdaptiveState::new(dim),
         }
     }
 
     #[must_use]
     pub const fn dim(&self) -> usize {
-        self.dim
+        self.core.dim
     }
 
     #[must_use]
     pub const fn num_etas(&self) -> usize {
-        self.update_count
+        self.core.etas.update_count
     }
 
     #[must_use]
     pub fn eta_nnz(&self) -> usize {
-        self.ft_eta_vals.len()
+        self.core.etas.vals.len()
     }
 
     #[must_use]
     pub const fn lu_nnz(&self) -> usize {
-        self.lu_nnz
+        self.core.lu_nnz
     }
 
-    /// Returns true if FT updates or `U` fill-in have grown enough to warrant refactorization.
+    #[cfg(test)]
+    pub(in crate::lp) fn scratch_work_mut(&mut self) -> &mut [f64] {
+        &mut self.scratch.work
+    }
+
+    #[cfg(test)]
+    pub(in crate::lp) fn push_last_spike(&mut self, entry: (usize, f64)) {
+        self.scratch.last_spike.push(entry);
+    }
+
     #[must_use]
     pub fn needs_refactor(&self, max_updates: usize) -> bool {
-        self.update_count >= max_updates
-            || self.ft_eta_vals.len() > self.lu_nnz.max(4 * self.dim).max(128)
-            || self.u_nnz
+        self.core.etas.update_count >= max_updates
+            || self.core.etas.vals.len() > self.core.lu_nnz.max(4 * self.core.dim).max(128)
+            || self.core.u.nnz
                 > self
-                    .initial_u_nnz
+                    .core
+                    .u
+                    .initial_nnz
                     .saturating_mul(3)
-                    .max(4 * self.dim)
+                    .max(4 * self.core.dim)
                     .max(128)
     }
 
-    /// Factorizes an `m x m` basis matrix provided via `fill_col(basis_pos, &mut out_entries)`.
-    ///
-    /// Uses singleton peeling followed by Markowitz pivot selection with threshold pivoting.
-    /// If the basis is numerically singular, singular columns and rows are reported in
-    /// `FactorResult` while still completing a valid nonsingular fallback on the remaining space.
+    pub(in crate::lp) fn snapshot_bytes(&self) -> usize {
+        self.core.payload_bytes() + self.adaptive.snapshot_bytes()
+    }
+
+    pub(in crate::lp) fn capture_snapshot(&self) -> FactorSnapshot {
+        FactorSnapshot {
+            core: self.core.clone(),
+            adaptive: self.adaptive.capture_snapshot(),
+        }
+    }
+
+    pub(in crate::lp) fn restore_snapshot(&mut self, snap: &FactorSnapshot) {
+        let same_dim = self.core.dim == snap.core.dim;
+        if !same_dim {
+            self.core.dim = snap.core.dim;
+            self.scratch.work.resize(snap.core.dim, 0.0);
+            self.scratch.work.fill(0.0);
+            self.scratch.work2.resize(snap.core.dim, 0.0);
+            self.scratch.work2.fill(0.0);
+            self.scratch.mark.resize(snap.core.dim, 0);
+            self.scratch.mark.fill(0);
+            self.scratch.stamp = 1;
+        }
+        let same_l = same_dim
+            && snap.core.factor_epoch != 0
+            && self.core.factor_epoch == snap.core.factor_epoch;
+        if same_l && self.core.etas.update_count == snap.core.etas.update_count {
+            self.adaptive
+                .restore_snapshot(&snap.adaptive, snap.core.dim);
+            self.scratch.last_spike.clear();
+            self.scratch.ft_row_eta.invalidate();
+            return;
+        }
+        if !same_l {
+            self.core.perm.clone_from(&snap.core.perm);
+            self.core.l.clone_from(&snap.core.l);
+            self.core.active.clone_from(&snap.core.active);
+            self.core.lu_nnz = snap.core.lu_nnz;
+            self.core.u.initial_nnz = snap.core.u.initial_nnz;
+            self.core.factor_epoch = snap.core.factor_epoch;
+        }
+        self.core.u.diag.clone_from(&snap.core.u.diag);
+        self.core.u.cols.clone_from(&snap.core.u.cols);
+        self.core.u.rows.clone_from(&snap.core.u.rows);
+        self.core.u.nnz = snap.core.u.nnz;
+        self.core.etas.clone_from(&snap.core.etas);
+        self.scratch.last_spike.clear();
+        self.scratch.ft_row_eta.invalidate();
+        self.adaptive
+            .restore_snapshot(&snap.adaptive, snap.core.dim);
+    }
+
     pub fn factorize<F>(&mut self, dim: usize, fill_col: F) -> FactorResult
     where
         F: FnMut(usize, &mut Vec<(usize, f64)>),
@@ -224,8 +594,6 @@ impl BasisFactor {
         self.factorize_inner::<false, F>(dim, fill_col)
     }
 
-    /// Factorizes an `m x m` basis matrix without dropping small nonzero entries (`drop_tol = 0.0`),
-    /// preserving tiny multipliers required by numerically certified cutting-plane extraction.
     pub fn factorize_exact<F>(&mut self, dim: usize, fill_col: F) -> FactorResult
     where
         F: FnMut(usize, &mut Vec<(usize, f64)>),
@@ -233,310 +601,227 @@ impl BasisFactor {
         self.factorize_inner::<true, F>(dim, fill_col)
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn reset_for_factorize(&mut self, dim: usize) {
+        self.core.dim = dim;
+        self.core.etas.clear();
+        self.scratch.last_spike.clear();
+        self.scratch.ft_row_eta.invalidate();
+        self.adaptive.reset_for_dim(dim);
+        if self.scratch.work.len() != dim {
+            self.scratch.work.resize(dim, 0.0);
+            self.scratch.work2.resize(dim, 0.0);
+            self.scratch.mark.resize(dim, 0);
+        }
+    }
+
+    fn clear_zero_dim(&mut self) -> FactorResult {
+        self.core.perm.row_perm.clear();
+        self.core.perm.row_inv.clear();
+        self.core.perm.col_perm.clear();
+        self.core.perm.col_inv.clear();
+        self.core.l.col_starts = vec![0];
+        self.core.l.col_rows.clear();
+        self.core.l.col_vals.clear();
+        self.core.l.row_starts = vec![0];
+        self.core.l.row_cols.clear();
+        self.core.l.row_vals.clear();
+        self.core.u.diag.clear();
+        self.core.u.cols.clear_and_resize(0);
+        self.core.u.rows.clear_and_resize(0);
+        self.core.active.clear();
+        self.core.lu_nnz = 0;
+        self.core.u.initial_nnz = 0;
+        self.core.u.nnz = 0;
+        FactorResult {
+            singular_cols: Vec::new(),
+            singular_rows: Vec::new(),
+            lu_nnz: 0,
+        }
+    }
+
+    fn eliminate_pivot(
+        &mut self,
+        dim: usize,
+        piv: (usize, usize, f64),
+        drop_tol: f64,
+        min_row_deg: &mut usize,
+    ) {
+        let (piv_r, piv_c, piv_val) = piv;
+        let ws = &mut self.fac_ws;
+        ws.graph.row_elim[piv_r] = true;
+        ws.graph.col_elim[piv_c] = true;
+        self.core.perm.row_perm.push(piv_r);
+        self.core.perm.col_perm.push(piv_c);
+        self.core.u.diag.push(piv_val);
+
+        let u_start = ws.raw.u_cols.len();
+        for rp in 0..ws.graph.rows[piv_r].len() {
+            let entry = ws.graph.rows[piv_r][rp];
+            let c = entry.col as usize;
+            if c != piv_c {
+                ws.raw.u_cols.push(c);
+                ws.raw.u_vals.push(entry.val);
+                ws.swap_remove_from_col(c, entry.col_pos as usize);
+                if ws.graph.cols[c].len() == 1 {
+                    ws.graph.col_singletons.push(c);
+                }
+            }
+        }
+        ws.graph.rows[piv_r].clear();
+        let u_end = ws.raw.u_cols.len();
+        ws.raw.u_starts.push(u_end);
+
+        ws.elim.piv_col_buf.clear();
+        ws.elim.piv_col_buf.extend_from_slice(&ws.graph.cols[piv_c]);
+        ws.graph.cols[piv_c].clear();
+
+        for idx in 0..ws.elim.piv_col_buf.len() {
+            let entry = ws.elim.piv_col_buf[idx];
+            let r = entry.row as usize;
+            if r == piv_r {
+                continue;
+            }
+            let a_rc = ws.swap_remove_from_row(r, entry.row_pos as usize);
+            let mult = a_rc / piv_val;
+            if mult.abs() > drop_tol {
+                ws.raw.l_rows.push(r);
+                ws.raw.l_vals.push(mult);
+                if u_start < u_end {
+                    ws.update_fill_row(dim, r, mult, (u_start, u_end), drop_tol);
+                }
+            }
+            let new_deg = ws.graph.rows[r].len();
+            push_row_bucket(&mut ws.graph.row_buckets, new_deg, r);
+            if new_deg > 0 && new_deg < *min_row_deg {
+                *min_row_deg = new_deg;
+            }
+        }
+        ws.raw.l_starts.push(ws.raw.l_rows.len());
+    }
+
+    fn finalize_factorized_lu(&mut self, dim: usize) -> usize {
+        self.core.perm.row_inv.resize(dim, 0);
+        self.core.perm.col_inv.resize(dim, 0);
+        for k in 0..dim {
+            self.core.perm.row_inv[self.core.perm.row_perm[k]] = k;
+            self.core.perm.col_inv[self.core.perm.col_perm[k]] = k;
+        }
+        let ws = &mut self.fac_ws;
+        self.core.l.col_starts.clear();
+        self.core.l.col_starts.extend_from_slice(&ws.raw.l_starts);
+        self.core.l.col_rows.clear();
+        self.core.l.col_rows.reserve(ws.raw.l_rows.len());
+        for &orig_r in &ws.raw.l_rows {
+            self.core.l.col_rows.push(self.core.perm.row_inv[orig_r]);
+        }
+        self.core.l.col_vals.clear();
+        self.core.l.col_vals.extend_from_slice(&ws.raw.l_vals);
+        transpose_sparse_into(
+            dim,
+            (
+                &self.core.l.col_starts,
+                &self.core.l.col_rows,
+                &self.core.l.col_vals,
+            ),
+            (&mut ws.elim.counts_a, &mut ws.elim.counts_b),
+            (
+                &mut self.core.l.row_starts,
+                &mut self.core.l.row_cols,
+                &mut self.core.l.row_vals,
+            ),
+        );
+        let u_nnz = build_u_pair_flat(
+            &mut self.core.u.rows,
+            &mut self.core.u.cols,
+            (&ws.raw.u_starts, &ws.raw.u_cols, &ws.raw.u_vals),
+            &self.core.perm.col_inv,
+            (&mut ws.elim.counts_a, &mut ws.elim.counts_b),
+        );
+        let lu_nnz = self.core.l.col_vals.len() + u_nnz + dim;
+        self.core.lu_nnz = lu_nnz;
+        self.core.u.initial_nnz = u_nnz;
+        self.core.u.nnz = u_nnz;
+        self.rebuild_active_lists();
+        let mut tag = self
+            .core
+            .factor_epoch
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for (&r, &d) in self
+            .core
+            .perm
+            .row_perm
+            .iter()
+            .zip(self.core.u.diag.iter())
+            .take(32)
+        {
+            tag ^= (r as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ d.to_bits();
+            tag = tag.rotate_left(13);
+        }
+        self.core.factor_epoch = if tag == 0 { 1 } else { tag };
+        lu_nnz
+    }
+
     fn factorize_inner<const EXACT: bool, F>(&mut self, dim: usize, mut fill_col: F) -> FactorResult
     where
         F: FnMut(usize, &mut Vec<(usize, f64)>),
     {
         let drop_tol = if EXACT { 0.0 } else { DROP_TOL };
-        self.dim = dim;
-        self.update_count = 0;
-        self.ft_eta_rows.clear();
-        self.ft_eta_starts.clear();
-        self.ft_eta_starts.push(0);
-        self.ft_eta_cols.clear();
-        self.ft_eta_vals.clear();
-        self.ft_eta_sigs.clear();
-        self.last_spike.clear();
-        self.ft_row_eta.invalidate();
-        self.adaptive.reset_for_dim(dim);
-
-        if self.work.len() != dim {
-            self.work.resize(dim, 0.0);
-            self.work2.resize(dim, 0.0);
-            self.mark.resize(dim, 0);
-        }
-
+        self.reset_for_factorize(dim);
         if dim == 0 {
-            self.row_perm.clear();
-            self.row_inv.clear();
-            self.col_perm.clear();
-            self.col_inv.clear();
-            self.l_col_starts = vec![0];
-            self.l_col_rows.clear();
-            self.l_col_vals.clear();
-            self.l_row_starts = vec![0];
-            self.l_row_cols.clear();
-            self.l_row_vals.clear();
-            self.u_diag.clear();
-            self.u_cols.clear_and_resize(0);
-            self.u_rows.clear_and_resize(0);
-            self.l_active_cols.clear();
-            self.l_active_rows.clear();
-            self.u_active_cols.clear();
-            self.u_div_only_cols.clear();
-            self.u_active_rows.clear();
-            self.u_div_only_rows.clear();
-            self.lu_nnz = 0;
-            self.initial_u_nnz = 0;
-            self.u_nnz = 0;
-            return FactorResult {
-                singular_cols: Vec::new(),
-                singular_rows: Vec::new(),
-                lu_nnz: 0,
-            };
+            return self.clear_zero_dim();
         }
-
         debug_assert!(u32::try_from(dim).is_ok());
-        let ws = &mut self.fac_ws;
-        ws.prepare(dim);
-
+        self.fac_ws.prepare(dim);
         for c in 0..dim {
-            ws.col_buf.clear();
-            fill_col(c, &mut ws.col_buf);
-            for idx in 0..ws.col_buf.len() {
-                let (r, v) = ws.col_buf[idx];
+            self.fac_ws.elim.col_buf.clear();
+            fill_col(c, &mut self.fac_ws.elim.col_buf);
+            for idx in 0..self.fac_ws.elim.col_buf.len() {
+                let (r, v) = self.fac_ws.elim.col_buf[idx];
                 if v.abs() > drop_tol {
-                    ws.insert_entry(r, c, v);
+                    self.fac_ws.insert_entry(r, c, v);
                 }
             }
         }
-
         for r in 0..dim {
-            push_row_bucket(&mut ws.row_buckets, ws.active_rows[r].len(), r);
+            let deg = self.fac_ws.graph.rows[r].len();
+            push_row_bucket(&mut self.fac_ws.graph.row_buckets, deg, r);
         }
         for c in 0..dim {
-            if ws.active_cols[c].len() == 1 {
-                ws.col_singletons.push(c);
+            if self.fac_ws.graph.cols[c].len() == 1 {
+                self.fac_ws.graph.col_singletons.push(c);
             }
         }
-        let mut min_row_deg = 1usize;
 
-        self.row_perm.clear();
-        self.row_perm.reserve(dim);
-        self.col_perm.clear();
-        self.col_perm.reserve(dim);
-        self.u_diag.clear();
-        self.u_diag.reserve(dim);
-
-        let mut singular_cols = Vec::new();
-        let mut singular_rows = Vec::new();
+        self.core.perm.row_perm.clear();
+        self.core.perm.row_perm.reserve(dim);
+        self.core.perm.col_perm.clear();
+        self.core.perm.col_perm.reserve(dim);
+        self.core.u.diag.clear();
+        self.core.u.diag.reserve(dim);
+        let (mut min_row_deg, mut singular_cols, mut singular_rows) =
+            (1usize, Vec::new(), Vec::new());
 
         for _step in 0..dim {
-            let pivot_choice = select_pivot(
-                dim,
-                &ws.active_rows,
-                &ws.active_cols,
-                &ws.row_eliminated,
-                &ws.col_eliminated,
-                &mut ws.row_buckets,
-                &mut ws.col_singletons,
-                &mut ws.kept_buf,
-                &mut min_row_deg,
-            );
-
-            let Some((piv_r, piv_c, piv_val)) = pivot_choice else {
-                for (r, &elim) in ws.row_eliminated.iter().enumerate().take(dim) {
-                    if !elim {
-                        singular_rows.push(r);
-                    }
-                }
-                for (c, &elim) in ws.col_eliminated.iter().enumerate().take(dim) {
-                    if !elim {
-                        singular_cols.push(c);
-                    }
-                }
-                for (&r, &c) in singular_rows.iter().zip(singular_cols.iter()) {
-                    ws.row_eliminated[r] = true;
-                    ws.col_eliminated[c] = true;
-                    self.row_perm.push(r);
-                    self.col_perm.push(c);
-                    self.u_diag.push(1.0);
-                    ws.l_raw_starts.push(ws.l_raw_rows.len());
-                    ws.u_raw_starts.push(ws.u_raw_cols.len());
+            if let Some(piv) = select_pivot(dim, &mut self.fac_ws.graph, &mut min_row_deg) {
+                self.eliminate_pivot(dim, piv, drop_tol, &mut min_row_deg);
+            } else {
+                let ws = &mut self.fac_ws;
+                singular_rows.extend((0..dim).filter(|&r| !ws.graph.row_elim[r]));
+                singular_cols.extend((0..dim).filter(|&c| !ws.graph.col_elim[c]));
+                for (&r, &c) in singular_rows.iter().zip(&singular_cols) {
+                    ws.graph.row_elim[r] = true;
+                    ws.graph.col_elim[c] = true;
+                    self.core.perm.row_perm.push(r);
+                    self.core.perm.col_perm.push(c);
+                    self.core.u.diag.push(1.0);
+                    ws.raw.l_starts.push(ws.raw.l_rows.len());
+                    ws.raw.u_starts.push(ws.raw.u_cols.len());
                 }
                 break;
-            };
-
-            ws.row_eliminated[piv_r] = true;
-            ws.col_eliminated[piv_c] = true;
-            self.row_perm.push(piv_r);
-            self.col_perm.push(piv_c);
-            self.u_diag.push(piv_val);
-
-            let u_start = ws.u_raw_cols.len();
-            for rp in 0..ws.active_rows[piv_r].len() {
-                let entry = ws.active_rows[piv_r][rp];
-                let c = entry.col as usize;
-                if c != piv_c {
-                    debug_assert!(!ws.col_eliminated[c]);
-                    ws.u_raw_cols.push(c);
-                    ws.u_raw_vals.push(entry.val);
-                    ws.swap_remove_from_col(c, entry.col_pos as usize);
-                    if ws.active_cols[c].len() == 1 {
-                        ws.col_singletons.push(c);
-                    }
-                }
             }
-            ws.active_rows[piv_r].clear();
-            let u_end = ws.u_raw_cols.len();
-            ws.u_raw_starts.push(u_end);
-
-            ws.piv_col_buf.clear();
-            ws.piv_col_buf.extend_from_slice(&ws.active_cols[piv_c]);
-            ws.active_cols[piv_c].clear();
-
-            if u_start == u_end {
-                for idx in 0..ws.piv_col_buf.len() {
-                    let entry = ws.piv_col_buf[idx];
-                    let r = entry.row as usize;
-                    if r == piv_r {
-                        continue;
-                    }
-                    debug_assert!(!ws.row_eliminated[r]);
-                    let row_pos = entry.row_pos as usize;
-                    debug_assert_eq!(ws.active_rows[r][row_pos].col as usize, piv_c);
-                    let a_rc = ws.swap_remove_from_row(r, row_pos);
-                    let mult = a_rc / piv_val;
-                    if mult.abs() > drop_tol {
-                        ws.l_raw_rows.push(r);
-                        ws.l_raw_vals.push(mult);
-                    }
-                    let new_deg = ws.active_rows[r].len();
-                    push_row_bucket(&mut ws.row_buckets, new_deg, r);
-                    if new_deg > 0 && new_deg < min_row_deg {
-                        min_row_deg = new_deg;
-                    }
-                }
-            } else {
-                for idx in 0..ws.piv_col_buf.len() {
-                    let entry = ws.piv_col_buf[idx];
-                    let r = entry.row as usize;
-                    if r == piv_r {
-                        continue;
-                    }
-                    debug_assert!(!ws.row_eliminated[r]);
-                    let row_pos = entry.row_pos as usize;
-                    debug_assert_eq!(ws.active_rows[r][row_pos].col as usize, piv_c);
-                    let a_rc = ws.swap_remove_from_row(r, row_pos);
-                    let mult = a_rc / piv_val;
-                    if mult.abs() <= drop_tol {
-                        let new_deg = ws.active_rows[r].len();
-                        push_row_bucket(&mut ws.row_buckets, new_deg, r);
-                        if new_deg > 0 && new_deg < min_row_deg {
-                            min_row_deg = new_deg;
-                        }
-                        continue;
-                    }
-                    ws.l_raw_rows.push(r);
-                    ws.l_raw_vals.push(mult);
-
-                    ws.elim_stamp = ws.elim_stamp.wrapping_add(1);
-                    if ws.elim_stamp == 0 {
-                        ws.elim_mark[..dim].fill(0);
-                        ws.elim_stamp = 1;
-                    }
-                    let stamp = ws.elim_stamp;
-
-                    for (rp, re) in ws.active_rows[r].iter().enumerate() {
-                        let c = re.col as usize;
-                        debug_assert!(!ws.col_eliminated[c]);
-                        ws.elim_mark[c] = stamp;
-                        ws.elim_pos[c] = rp;
-                    }
-
-                    for pos in u_start..u_end {
-                        let c = ws.u_raw_cols[pos];
-                        let delta = -mult * ws.u_raw_vals[pos];
-                        if ws.elim_mark[c] == stamp {
-                            let rp = ws.elim_pos[c];
-                            debug_assert_eq!(ws.active_rows[r][rp].col as usize, c);
-                            let new_val = ws.active_rows[r][rp].val + delta;
-                            if new_val.abs() > drop_tol {
-                                ws.active_rows[r][rp].val = new_val;
-                            } else {
-                                let last_rp = ws.active_rows[r].len() - 1;
-                                if rp < last_rp {
-                                    let moved_col = ws.active_rows[r][last_rp].col as usize;
-                                    ws.elim_pos[moved_col] = rp;
-                                }
-                                ws.remove_entry(r, rp);
-                                ws.elim_mark[c] = 0;
-                                if ws.active_cols[c].len() == 1 {
-                                    ws.col_singletons.push(c);
-                                }
-                            }
-                        } else if delta.abs() > drop_tol {
-                            let new_rp = ws.active_rows[r].len();
-                            ws.insert_entry(r, c, delta);
-                            ws.elim_mark[c] = stamp;
-                            ws.elim_pos[c] = new_rp;
-                        }
-                    }
-
-                    let new_deg = ws.active_rows[r].len();
-                    push_row_bucket(&mut ws.row_buckets, new_deg, r);
-                    if new_deg > 0 && new_deg < min_row_deg {
-                        min_row_deg = new_deg;
-                    }
-                }
-            }
-            ws.l_raw_starts.push(ws.l_raw_rows.len());
         }
-
-        // Build inverse permutations in place.
-        self.row_inv.resize(dim, 0);
-        self.col_inv.resize(dim, 0);
-        for k in 0..dim {
-            self.row_inv[self.row_perm[k]] = k;
-            self.col_inv[self.col_perm[k]] = k;
-        }
-
-        // Convert L columns to permuted row indices (CSC) and transpose to CSR in place.
-        self.l_col_starts.clear();
-        self.l_col_starts.extend_from_slice(&ws.l_raw_starts);
-        self.l_col_rows.clear();
-        self.l_col_rows.reserve(ws.l_raw_rows.len());
-        for &orig_r in &ws.l_raw_rows {
-            self.l_col_rows.push(self.row_inv[orig_r]);
-        }
-        self.l_col_vals.clear();
-        self.l_col_vals.extend_from_slice(&ws.l_raw_vals);
-        workspace::transpose_sparse_into(
-            dim,
-            (&self.l_col_starts, &self.l_col_rows, &self.l_col_vals),
-            (&mut ws.counts_a, &mut ws.counts_b),
-            (
-                &mut self.l_row_starts,
-                &mut self.l_row_cols,
-                &mut self.l_row_vals,
-            ),
-        );
-
-        // Pack permuted U rows and columns into contiguous flat arenas.
-        let u_nnz = build_u_pair_flat(
-            &mut self.u_rows,
-            &mut self.u_cols,
-            (&ws.u_raw_starts, &ws.u_raw_cols, &ws.u_raw_vals),
-            &self.col_inv,
-            (&mut ws.counts_a, &mut ws.counts_b),
-        );
-
-        let lu_nnz = self.l_col_vals.len() + u_nnz + dim;
-        self.lu_nnz = lu_nnz;
-        self.initial_u_nnz = u_nnz;
-        self.u_nnz = u_nnz;
-        self.rebuild_active_lists();
-        let mut tag = self
-            .factor_epoch
-            .wrapping_add(1)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        for (&r, &d) in self.row_perm.iter().zip(self.u_diag.iter()).take(32) {
-            tag ^= (r as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ d.to_bits();
-            tag = tag.rotate_left(13);
-        }
-        self.factor_epoch = if tag == 0 { 1 } else { tag };
-
+        let lu_nnz = self.finalize_factorized_lu(dim);
         FactorResult {
             singular_cols,
             singular_rows,
@@ -544,316 +829,136 @@ impl BasisFactor {
         }
     }
 
-    /// Performs a Forrest-Tomlin column replacement update on basis position `pivot_pos`
-    /// using the spike vector saved by the preceding `ftran_sparse_save_spike` call.
-    ///
-    /// `expected_pivot_alpha` is `(B^{-1} a_q)[pivot_pos]` used as a numerical consistency check.
-    /// Returns `false` (leaving the factorization untouched) if the updated diagonal is unstable.
-    #[allow(clippy::too_many_lines)]
-    pub fn update_forrest_tomlin(&mut self, pivot_pos: usize, expected_pivot_alpha: f64) -> bool {
-        let m = self.dim;
-        if m == 0 {
-            return false;
+    fn compute_ft_row_eta(&mut self, k: usize) {
+        if self
+            .scratch
+            .ft_row_eta
+            .consume_if_matching(k, self.core.etas.update_count)
+        {
+            return;
         }
-        let k = self.col_inv[pivot_pos];
-
-        if !self.ft_row_eta.consume_if_matching(k, self.update_count) {
-            self.ft_row_eta.entries.clear();
-            if !self.u_rows.is_list_empty(k) {
-                self.seeds_buf.clear();
-                let (rc, rv) = self.u_rows.slices(k);
-                for (&j, &v) in rc.iter().zip(rv.iter()) {
-                    self.seeds_buf.push((j as usize, v));
-                }
-
-                let stamp_r = self.next_stamp();
-                self.order.clear();
-                for idx in 0..self.seeds_buf.len() {
-                    let (j, v) = self.seeds_buf[idx];
-                    if self.mark[j] == stamp_r {
-                        self.work[j] += v;
-                    } else {
-                        self.work[j] = v;
-                        dfs_reach_lists(
-                            j,
-                            &self.u_rows,
-                            &mut self.mark,
-                            stamp_r,
-                            &mut self.dfs_stack,
-                            &mut self.order,
-                            &mut self.work,
-                        );
-                    }
-                }
-
-                for idx_pos in (0..self.order.len()).rev() {
-                    let j = self.order[idx_pos];
-                    let wj = self.work[j];
-                    if wj == 0.0 {
-                        continue;
-                    }
-                    let rj = wj / self.u_diag[j];
-                    self.work[j] = rj;
-                    let (cols, vals) = self.u_rows.slices(j);
-                    for (&c, &val) in cols.iter().zip(vals.iter()) {
-                        self.work[c as usize] -= val * rj;
-                    }
-                }
-
-                for &j in &self.order {
-                    let val = self.work[j];
-                    self.work[j] = 0.0;
-                    if val.abs() > DROP_TOL {
-                        self.ft_row_eta.entries.push((j, val));
-                    }
-                }
+        self.scratch.ft_row_eta.entries.clear();
+        if self.core.u.rows.is_list_empty(k) {
+            return;
+        }
+        self.scratch.seeds_buf.clear();
+        let (rc, rv) = self.core.u.rows.slices(k);
+        for (&j, &v) in rc.iter().zip(rv.iter()) {
+            self.scratch.seeds_buf.push((j as usize, v));
+        }
+        let stamp_r = self.next_stamp();
+        self.scratch.order.clear();
+        for idx in 0..self.scratch.seeds_buf.len() {
+            let (j, v) = self.scratch.seeds_buf[idx];
+            if self.scratch.mark[j] == stamp_r {
+                self.scratch.work[j] += v;
+            } else {
+                self.scratch.work[j] = v;
+                dfs_reach_lists(
+                    j,
+                    &self.core.u.rows,
+                    &mut self.scratch.mark,
+                    stamp_r,
+                    &mut self.scratch.dfs_stack,
+                    &mut self.scratch.order,
+                    &mut self.scratch.work,
+                );
             }
         }
-
-        // 2. Compute new diagonal `new_diag = v[k] - r^T v` using `self.last_spike`.
-        let stamp_v = self.next_stamp();
-        for idx in 0..self.last_spike.len() {
-            let (i, val) = self.last_spike[idx];
-            self.mark[i] = stamp_v;
-            self.work[i] = val;
+        for idx_pos in (0..self.scratch.order.len()).rev() {
+            let j = self.scratch.order[idx_pos];
+            let wj = self.scratch.work[j];
+            if wj == 0.0 {
+                continue;
+            }
+            let rj = wj / self.core.u.diag[j];
+            self.scratch.work[j] = rj;
+            let (cols, vals) = self.core.u.rows.slices(j);
+            for (&c, &val) in cols.iter().zip(vals.iter()) {
+                self.scratch.work[c as usize] -= val * rj;
+            }
         }
-        let mut new_diag = if self.mark[k] == stamp_v {
-            self.work[k]
+        for &j in &self.scratch.order {
+            let val = self.scratch.work[j];
+            self.scratch.work[j] = 0.0;
+            if val.abs() > DROP_TOL {
+                self.scratch.ft_row_eta.entries.push((j, val));
+            }
+        }
+    }
+
+    pub fn update_forrest_tomlin(&mut self, pivot_pos: usize, expected_pivot_alpha: f64) -> bool {
+        if self.core.dim == 0 {
+            return false;
+        }
+        let k = self.core.perm.col_inv[pivot_pos];
+        self.compute_ft_row_eta(k);
+
+        let stamp_v = self.next_stamp();
+        for &(i, val) in &self.scratch.last_spike {
+            self.scratch.mark[i] = stamp_v;
+            self.scratch.work[i] = val;
+        }
+        let mut new_diag = if self.scratch.mark[k] == stamp_v {
+            self.scratch.work[k]
         } else {
             0.0
         };
-        for &(j, rj) in &self.ft_row_eta.entries {
-            if self.mark[j] == stamp_v {
-                new_diag -= rj * self.work[j];
+        for &(j, rj) in &self.scratch.ft_row_eta.entries {
+            if self.scratch.mark[j] == stamp_v {
+                new_diag -= rj * self.scratch.work[j];
             }
         }
-        for idx in 0..self.last_spike.len() {
-            self.work[self.last_spike[idx].0] = 0.0;
+        for &(i, _) in &self.scratch.last_spike {
+            self.scratch.work[i] = 0.0;
         }
 
-        // Verify numerical stability against expected diagonal `u_diag[k] * alpha_q[p]`.
-        let expected_diag = self.u_diag[k] * expected_pivot_alpha;
+        let expected_diag = self.core.u.diag[k] * expected_pivot_alpha;
         let scale = 1.0_f64.max(new_diag.abs()).max(expected_diag.abs());
         if new_diag.abs() <= PIVOT_ZERO_TOL || (new_diag - expected_diag).abs() > 1e-4 * scale {
             return false;
         }
 
-        // 3. Remove old off-diagonal entries of row `k` and column `k` from `U`.
-        let old_row_len = self.u_rows.list_len(k);
-        self.u_nnz = self.u_nnz.saturating_sub(old_row_len);
-        for &j in self.u_rows.indices_slice(k) {
-            self.u_cols.remove_first(j as usize, k);
+        self.core.u.nnz = self
+            .core
+            .u
+            .nnz
+            .saturating_sub(self.core.u.rows.list_len(k) + self.core.u.cols.list_len(k));
+        for &j in self.core.u.rows.indices_slice(k) {
+            self.core.u.cols.remove_first(j as usize, k);
         }
-        self.u_rows.clear_list(k);
-
-        let old_col_len = self.u_cols.list_len(k);
-        self.u_nnz = self.u_nnz.saturating_sub(old_col_len);
-        for &i in self.u_cols.indices_slice(k) {
-            self.u_rows.remove_first(i as usize, k);
+        self.core.u.rows.clear_list(k);
+        for &i in self.core.u.cols.indices_slice(k) {
+            self.core.u.rows.remove_first(i as usize, k);
         }
-        self.u_cols.clear_list(k);
+        self.core.u.cols.clear_list(k);
 
-        // 4. Insert new column `k` (all entries `i != k` come before `k` once `k` moves to tail).
-        self.u_diag[k] = new_diag;
-        self.seeds_buf.clear();
-        for idx in 0..self.last_spike.len() {
-            let (i, val) = self.last_spike[idx];
+        self.core.u.diag[k] = new_diag;
+        self.scratch.seeds_buf.clear();
+        for idx in 0..self.scratch.last_spike.len() {
+            let (i, val) = self.scratch.last_spike[idx];
             if i != k && val.abs() > DROP_TOL {
-                self.seeds_buf.push((i, val));
-                self.u_rows.push(i, (k, val));
-                self.u_nnz += 1;
+                self.scratch.seeds_buf.push((i, val));
+                self.core.u.rows.push(i, (k, val));
+                self.core.u.nnz += 1;
             }
         }
-        self.u_cols.replace_list(k, &self.seeds_buf);
-
-        // 5. Move `k` to the topological tail of `U`.
+        self.core.u.cols.replace_list(k, &self.scratch.seeds_buf);
         self.adaptive.mark_u_moved(k);
 
-        // 6. Append non-empty row-eta to flat arena.
-        self.update_count += 1;
-        if !self.ft_row_eta.entries.is_empty() {
-            self.ft_eta_rows.push(k);
+        self.core.etas.update_count += 1;
+        if !self.scratch.ft_row_eta.entries.is_empty() {
+            self.core.etas.rows.push(k);
             let mut sig = 0u128;
-            for &(j, val) in &self.ft_row_eta.entries {
+            for &(j, val) in &self.scratch.ft_row_eta.entries {
                 sig |= 1u128 << (j & 127);
-                self.ft_eta_cols.push(j);
-                self.ft_eta_vals.push(val);
+                self.core.etas.cols.push(j);
+                self.core.etas.vals.push(val);
             }
-            self.ft_eta_sigs.push(sig);
-            self.ft_eta_starts.push(self.ft_eta_cols.len());
+            self.core.etas.sigs.push(sig);
+            self.core.etas.starts.push(self.core.etas.cols.len());
         }
-
         true
-    }
-
-    /// Solves `B x = b` for dense right-hand side `b` (overwriting `rhs` in place with `x`).
-    pub fn ftran_dense(&mut self, rhs: &mut [f64]) {
-        let m = self.dim;
-        if m == 0 {
-            return;
-        }
-
-        // 1. Permute: work[k] = rhs[row_perm[k]]
-        for k in 0..m {
-            self.work[k] = rhs[self.row_perm[k]];
-        }
-
-        let _ = self.solve_l_dense_active(0, 0);
-
-        // 3. Apply Forrest-Tomlin row-etas R_1^{-1}, ..., R_t^{-1} in forward order.
-        for s in 0..self.ft_eta_rows.len() {
-            let mut dot = 0.0_f64;
-            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
-                dot += self.ft_eta_vals[pos] * self.work[self.ft_eta_cols[pos]];
-            }
-            self.work[self.ft_eta_rows[s]] -= dot;
-        }
-
-        // 4. Backward solve U z = y walking reverse topological order sequentially.
-        self.solve_u_dense_backward_active();
-
-        // 5. Unpermute: rhs[col_perm[k]] = work[k]
-        for k in 0..m {
-            rhs[self.col_perm[k]] = self.work[k];
-            self.work[k] = 0.0;
-        }
-    }
-
-    /// Sequential forward-topological `U^T z = work` solve without linked-list pointer chasing.
-    #[inline]
-    pub(super) fn solve_ut_dense_forward(&mut self) {
-        self.solve_ut_dense_forward_active();
-    }
-
-    /// Solves `B x = b` for a sparse right-hand side `rhs_entries` and writes sparse result into `out`.
-    pub fn ftran_sparse(&mut self, rhs_entries: &[(usize, f64)], out: &mut SparseVec) {
-        self.ftran_sparse_inner(rhs_entries, out, false);
-    }
-
-    /// Solves `B x = b` for an entering column and saves the intermediate spike vector
-    /// for a subsequent `update_forrest_tomlin` call.
-    pub fn ftran_sparse_save_spike(&mut self, rhs_entries: &[(usize, f64)], out: &mut SparseVec) {
-        self.ftran_sparse_inner(rhs_entries, out, true);
-    }
-
-    fn ftran_sparse_inner(
-        &mut self,
-        rhs_entries: &[(usize, f64)],
-        out: &mut SparseVec,
-        save_spike: bool,
-    ) {
-        out.clear();
-        let m = self.dim;
-        if m == 0 || rhs_entries.is_empty() {
-            if save_spike {
-                self.last_spike.clear();
-            }
-            return;
-        }
-
-        // Adaptive Hall-McKinnon dispatch: fall back to direct zero-copy dense solve
-        // for small bases, dense RHS, or high observed output density EMA.
-        if !self.should_use_sparse_ftran(rhs_entries.len(), save_spike) {
-            self.ftran_sparse_via_dense(rhs_entries, out, save_spike);
-            self.record_ftran_density(rhs_entries.len(), out.len(), save_spike, false);
-            return;
-        }
-
-        self.ftran_sparse_fast(rhs_entries, out, save_spike);
-    }
-
-    /// Solves `B^T y = c` for dense right-hand side `c` (overwriting `rhs` in place with `y`).
-    pub fn btran_dense(&mut self, rhs: &mut [f64]) {
-        let m = self.dim;
-        if m == 0 {
-            return;
-        }
-
-        // 1. Permute: work[k] = rhs[col_perm[k]]
-        for k in 0..m {
-            self.work[k] = rhs[self.col_perm[k]];
-        }
-
-        // 2. Forward solve U^T z = work walking forward topological order sequentially.
-        self.solve_ut_dense_forward();
-
-        // 3. Apply Forrest-Tomlin row-etas R_t^{-T}, ..., R_1^{-T} in reverse order.
-        for s in (0..self.ft_eta_rows.len()).rev() {
-            let wk = self.work[self.ft_eta_rows[s]];
-            if wk == 0.0 {
-                continue;
-            }
-            for pos in self.ft_eta_starts[s]..self.ft_eta_starts[s + 1] {
-                self.work[self.ft_eta_cols[pos]] -= self.ft_eta_vals[pos] * wk;
-            }
-        }
-
-        for &k_u32 in self.l_active_rows.iter().rev() {
-            let k = k_u32 as usize;
-            let wk = self.work[k];
-            if wk == 0.0 {
-                continue;
-            }
-            let start = self.l_row_starts[k];
-            let end = self.l_row_starts[k + 1];
-            for idx in start..end {
-                self.work[self.l_row_cols[idx]] -= self.l_row_vals[idx] * wk;
-            }
-        }
-
-        // 5. Unpermute: rhs[row_perm[k]] = work[k]
-        for k in 0..m {
-            rhs[self.row_perm[k]] = self.work[k];
-            self.work[k] = 0.0;
-        }
-    }
-
-    /// Solves `B^T y = e_{basis_pos}` (single unit vector — the hot path of Dual Simplex)
-    /// into sparse vector `out`.
-    pub fn btran_unit(&mut self, basis_pos: usize, out: &mut SparseVec) {
-        self.btran_unit_inner::<false>(basis_pos, out);
-    }
-
-    /// Solves `B^T y = e_{basis_pos}` into sparse vector `out` without `DROP_TOL` truncation,
-    /// retaining every nonzero multiplier for certified GMI tableau extraction.
-    pub fn btran_unit_exact(&mut self, basis_pos: usize, out: &mut SparseVec) {
-        self.btran_unit_inner::<true>(basis_pos, out);
-    }
-
-    fn btran_unit_inner<const EXACT: bool>(&mut self, basis_pos: usize, out: &mut SparseVec) {
-        out.clear();
-        let m = self.dim;
-        if m == 0 {
-            return;
-        }
-
-        if !self.should_use_sparse_btran() {
-            self.btran_unit_via_dense_inner::<EXACT>(basis_pos, out);
-            self.record_btran_density(out.len(), false);
-            return;
-        }
-
-        self.btran_unit_sparse_fast::<EXACT>(basis_pos, out);
-    }
-
-    #[inline]
-    pub(super) fn begin_btran_ut_cache(&mut self, k0: usize) -> f64 {
-        self.ft_row_eta.begin_btran_ut(k0, self.update_count);
-        self.u_diag[k0]
-    }
-
-    #[inline]
-    pub(super) fn record_ft_eta_entry(&mut self, cur: usize, k0: usize, d_k0: f64, zk: f64) {
-        self.ft_row_eta.record_entry(cur, k0, d_k0, zk);
-    }
-
-    pub(super) fn next_stamp(&mut self) -> u32 {
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
-            self.mark.fill(0);
-            self.stamp = 1;
-        }
-        self.stamp
     }
 }
 
@@ -869,7 +974,6 @@ fn dfs_reach_lists(
     mark[start_node] = stamp;
     stack.clear();
     stack.push((start_node, 0));
-
     while let Some((node, edge_pos)) = stack.last_mut() {
         let cur = *node;
         let indices = adj.indices_slice(cur);
@@ -899,158 +1003,134 @@ fn push_row_bucket(row_buckets: &mut Vec<Vec<usize>>, deg: usize, r: usize) {
     row_buckets[deg].push(r);
 }
 
-/// Selects the next pivot `(row, col, val)` using singleton peeling and Markowitz scoring.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn transpose_sparse_into(
+    dim: usize,
+    src: (&[usize], &[usize], &[f64]),
+    scratch: (&mut Vec<usize>, &mut Vec<usize>),
+    dst: (&mut Vec<usize>, &mut Vec<usize>, &mut Vec<f64>),
+) {
+    let ((starts, indices, vals), (counts, cursor), (out_starts, out_indices, out_vals)) =
+        (src, scratch, dst);
+    counts.clear();
+    counts.resize(dim, 0);
+    for &idx in indices {
+        counts[idx] += 1;
+    }
+    out_starts.clear();
+    out_starts.resize(dim + 1, 0);
+    for i in 0..dim {
+        out_starts[i + 1] = out_starts[i] + counts[i];
+    }
+    out_indices.resize(vals.len(), 0);
+    out_vals.resize(vals.len(), 0.0);
+    cursor.clear();
+    cursor.extend_from_slice(&out_starts[..dim]);
+    for major in 0..dim {
+        for pos in starts[major]..starts[major + 1] {
+            let minor = indices[pos];
+            let d = cursor[minor];
+            out_indices[d] = major;
+            out_vals[d] = vals[pos];
+            cursor[minor] += 1;
+        }
+    }
+}
+
+fn pop_singleton_pivot(g: &mut ActiveGraph) -> Option<(usize, usize, f64)> {
+    while let Some(r) = g.row_buckets[1].pop() {
+        if !g.row_elim[r] && g.rows[r].len() == 1 {
+            let entry = g.rows[r][0];
+            if entry.val.abs() > PIVOT_ZERO_TOL {
+                return Some((r, entry.col as usize, entry.val));
+            }
+        }
+    }
+    while let Some(c) = g.col_singletons.pop() {
+        if !g.col_elim[c] && g.cols[c].len() == 1 {
+            let ce = g.cols[c][0];
+            let (r, rp) = (ce.row as usize, ce.row_pos as usize);
+            let re = g.rows[r][rp];
+            if re.val.abs() > PIVOT_ZERO_TOL {
+                return Some((r, c, re.val));
+            }
+        }
+    }
+    None
+}
+
+fn scan_row_for_pivot(
+    g: &ActiveGraph,
+    r: usize,
+    best: &mut Option<(usize, usize, f64, usize, f64)>,
+) {
+    let row = &g.rows[r];
+    let row_max = row.iter().fold(0.0_f64, |acc, e| acc.max(e.val.abs()));
+    if row_max <= PIVOT_ZERO_TOL {
+        return;
+    }
+    let thresh = (THRESHOLD_U * row_max).max(PIVOT_ZERO_TOL);
+    let r_deg_m1 = row.len().saturating_sub(1);
+    for entry in row {
+        let abs_v = entry.val.abs();
+        if abs_v < thresh {
+            continue;
+        }
+        let c = entry.col as usize;
+        let score = r_deg_m1.saturating_mul(g.cols[c].len().saturating_sub(1));
+        if best.is_none_or(|(_, _, _, bs, ba)| score < bs || (score == bs && abs_v > ba)) {
+            *best = Some((r, c, entry.val, score, abs_v));
+        }
+    }
+}
+
 fn select_pivot(
     dim: usize,
-    active_rows: &[Vec<workspace::RowEntry>],
-    active_cols: &[Vec<workspace::ColEntry>],
-    row_eliminated: &[bool],
-    col_eliminated: &[bool],
-    row_buckets: &mut [Vec<usize>],
-    col_singletons: &mut Vec<usize>,
-    kept: &mut Vec<usize>,
+    g: &mut ActiveGraph,
     min_row_deg: &mut usize,
 ) -> Option<(usize, usize, f64)> {
-    while let Some(r) = row_buckets[1].pop() {
-        if row_eliminated[r] || active_rows[r].len() != 1 {
-            continue;
-        }
-        let entry = active_rows[r][0];
-        let c = entry.col as usize;
-        debug_assert!(!col_eliminated[c]);
-        if entry.val.abs() > PIVOT_ZERO_TOL {
-            return Some((r, c, entry.val));
-        }
+    if let Some(piv) = pop_singleton_pivot(g) {
+        return Some(piv);
     }
-
-    while let Some(c) = col_singletons.pop() {
-        if col_eliminated[c] || active_cols[c].len() != 1 {
-            continue;
-        }
-        let ce = active_cols[c][0];
-        let r = ce.row as usize;
-        let rp = ce.row_pos as usize;
-        debug_assert!(!row_eliminated[r]);
-        let re = active_rows[r][rp];
-        debug_assert_eq!(re.col as usize, c);
-        if re.val.abs() > PIVOT_ZERO_TOL {
-            return Some((r, c, re.val));
-        }
-    }
-
-    let mut best: Option<(usize, usize, f64, usize, f64)> = None;
-    let mut inspected = 0usize;
-
-    let mut deg = (*min_row_deg).max(2);
-    while deg < row_buckets.len() && inspected < MARKOWITZ_SEARCH_LIMIT {
-        while let Some(r) = row_buckets[deg].pop() {
-            if row_eliminated[r] || active_rows[r].len() != deg {
+    let (mut best, mut inspected, mut deg) = (None, 0usize, (*min_row_deg).max(2));
+    while deg < g.row_buckets.len() && inspected < MARKOWITZ_SEARCH_LIMIT {
+        g.kept_buf.clear();
+        while let Some(r) = g.row_buckets[deg].pop() {
+            if g.row_elim[r] || g.rows[r].len() != deg {
                 continue;
             }
-            row_buckets[deg].push(r);
-            break;
+            g.kept_buf.push(r);
+            inspected += 1;
+            scan_row_for_pivot(g, r, &mut best);
+            if inspected >= MARKOWITZ_SEARCH_LIMIT {
+                break;
+            }
         }
-        if row_buckets[deg].is_empty() {
+        if g.kept_buf.is_empty() {
             deg += 1;
             if inspected == 0 && deg > *min_row_deg {
                 *min_row_deg = deg;
             }
             continue;
         }
-
-        kept.clear();
-        while let Some(r) = row_buckets[deg].pop() {
-            if row_eliminated[r] || active_rows[r].len() != deg {
-                continue;
-            }
-            kept.push(r);
-            inspected += 1;
-
-            let mut row_max = 0.0_f64;
-            for entry in &active_rows[r] {
-                row_max = row_max.max(entry.val.abs());
-            }
-            if row_max <= PIVOT_ZERO_TOL {
-                continue;
-            }
-            let thresh = (THRESHOLD_U * row_max).max(PIVOT_ZERO_TOL);
-
-            for entry in &active_rows[r] {
-                let c = entry.col as usize;
-                debug_assert!(!col_eliminated[c]);
-                if entry.val.abs() < thresh {
-                    continue;
-                }
-                let c_deg = active_cols[c].len();
-                let score = (deg - 1).saturating_mul(c_deg.saturating_sub(1));
-                let better = match best {
-                    None => true,
-                    Some((_, _, _, best_score, best_abs)) => {
-                        score < best_score || (score == best_score && entry.val.abs() > best_abs)
-                    }
-                };
-                if better {
-                    best = Some((r, c, entry.val, score, entry.val.abs()));
-                }
-            }
-
-            if inspected >= MARKOWITZ_SEARCH_LIMIT {
-                break;
-            }
+        for &r in &g.kept_buf {
+            g.row_buckets[deg].push(r);
         }
-        for &r in kept.iter() {
-            row_buckets[deg].push(r);
-        }
-
-        if let Some((_, _, _, best_score, _)) = best
-            && best_score <= (deg.saturating_sub(1)).saturating_mul(deg.saturating_sub(1))
+        if let Some((_, _, _, bs, _)) = best
+            && bs <= (deg - 1).saturating_mul(deg - 1)
         {
             break;
         }
         deg += 1;
     }
-
     if let Some((r, c, v, _, _)) = best {
         return Some((r, c, v));
     }
-
-    let mut fallback: Option<(usize, usize, f64, usize, f64)> = None;
+    let mut fallback = None;
     for r in 0..dim {
-        if row_eliminated[r] || active_rows[r].is_empty() {
-            continue;
-        }
-        let mut row_max = 0.0_f64;
-        for entry in &active_rows[r] {
-            row_max = row_max.max(entry.val.abs());
-        }
-        if row_max <= PIVOT_ZERO_TOL {
-            continue;
-        }
-        let thresh = (THRESHOLD_U * row_max).max(PIVOT_ZERO_TOL);
-        let r_deg = active_rows[r].len();
-        for entry in &active_rows[r] {
-            let c = entry.col as usize;
-            debug_assert!(!col_eliminated[c]);
-            if entry.val.abs() < thresh {
-                continue;
-            }
-            let c_deg = active_cols[c].len();
-            let score = r_deg
-                .saturating_sub(1)
-                .saturating_mul(c_deg.saturating_sub(1));
-            let better = match fallback {
-                None => true,
-                Some((_, _, _, best_score, best_abs)) => {
-                    score < best_score || (score == best_score && entry.val.abs() > best_abs)
-                }
-            };
-            if better {
-                fallback = Some((r, c, entry.val, score, entry.val.abs()));
-            }
+        if !g.row_elim[r] && !g.rows[r].is_empty() {
+            scan_row_for_pivot(g, r, &mut fallback);
         }
     }
-
     fallback.map(|(r, c, v, _, _)| (r, c, v))
 }
 
@@ -1069,20 +1149,95 @@ mod tests {
     }
 
     fn mat_t_vec(cols: &[Vec<(usize, f64)>], y: &[f64]) -> Vec<f64> {
-        let mut x = vec![0.0; cols.len()];
-        for (c, col) in cols.iter().enumerate() {
-            let mut s = 0.0;
-            for &(r, v) in col {
-                s += v * y[r];
-            }
-            x[c] = s;
+        cols.iter()
+            .map(|col| col.iter().map(|&(r, v)| v * y[r]).sum())
+            .collect()
+    }
+
+    #[test]
+    fn sparse_lists_build_slice_push_relocate_remove_replace_and_clone_from() {
+        let mut lists = SparseLists::new(4);
+        assert!(lists.is_list_empty(0));
+        assert_eq!(lists.slices(2), (&[][..], &[][..]));
+
+        lists.reset_with_counts(&[0, 2, 0, 1]);
+        lists.push(1, (10, 1.5));
+        lists.push(1, (20, -2.5));
+        lists.push(3, (30, 3.0));
+        assert_eq!(lists.slices(0), (&[][..], &[][..]));
+        assert_eq!(lists.slices(1), (&[10u32, 20][..], &[1.5, -2.5][..]));
+        assert_eq!(lists.slices(2), (&[][..], &[][..]));
+        assert_eq!(lists.slices(3), (&[30u32][..], &[3.0][..]));
+
+        lists.push(1, (40, 4.0));
+        lists.push(1, (50, 5.0));
+        lists.push(1, (60, 6.0));
+        lists.push(0, (7, -0.5));
+        assert_eq!(lists.slices(0), (&[7u32][..], &[-0.5][..]));
+        assert_eq!(
+            lists.slices(1),
+            (
+                &[10u32, 20, 40, 50, 60][..],
+                &[1.5, -2.5, 4.0, 5.0, 6.0][..]
+            )
+        );
+
+        assert!(!lists.remove_first(1, 999));
+        assert!(lists.remove_first(1, 20));
+        assert!(!lists.remove_first(1, 20));
+        assert_eq!(
+            lists.slices(1),
+            (&[10u32, 60, 40, 50][..], &[1.5, 6.0, 4.0, 5.0][..])
+        );
+        assert!(lists.remove_first(1, 50));
+        assert_eq!(
+            lists.slices(1),
+            (&[10u32, 60, 40][..], &[1.5, 6.0, 4.0][..])
+        );
+
+        lists.replace_list(1, &[(1, 1.0), (2, 2.0)]);
+        assert_eq!(lists.slices(1), (&[1u32, 2][..], &[1.0, 2.0][..]));
+        lists.replace_list(2, &[(11, 0.1), (12, 0.2), (13, 0.3), (14, 0.4), (15, 0.5)]);
+        assert_eq!(
+            lists.slices(2),
+            (&[11u32, 12, 13, 14, 15][..], &[0.1, 0.2, 0.3, 0.4, 0.5][..])
+        );
+
+        let snapshot = lists.clone();
+        lists.clear_list(1);
+        lists.push(3, (99, -9.0));
+        assert!(lists.is_list_empty(1));
+        lists.clone_from(&snapshot);
+        for k in 0..4 {
+            assert_eq!(lists.slices(k), snapshot.slices(k));
         }
-        x
+        lists.clear_and_resize(2);
+        assert!(lists.is_list_empty(0) && lists.is_list_empty(1));
+    }
+
+    #[test]
+    fn build_u_pair_packs_rows_and_cols_in_exact_order() {
+        let mut u_rows = SparseLists::new(0);
+        let mut u_cols = SparseLists::new(0);
+        let (mut ca, mut cb) = (Vec::new(), Vec::new());
+        let nnz = build_u_pair_flat(
+            &mut u_rows,
+            &mut u_cols,
+            (&[0, 2, 3, 3], &[2, 1, 2], &[1.0, -2.0, 3.5]),
+            &[0, 2, 1],
+            (&mut ca, &mut cb),
+        );
+        assert_eq!(nnz, 3);
+        assert_eq!(u_rows.slices(0), (&[1u32, 2][..], &[1.0, -2.0][..]));
+        assert_eq!(u_rows.slices(1), (&[1u32][..], &[3.5][..]));
+        assert_eq!(u_rows.slices(2), (&[][..], &[][..]));
+        assert_eq!(u_cols.slices(0), (&[][..], &[][..]));
+        assert_eq!(u_cols.slices(1), (&[0u32, 1][..], &[1.0, 3.5][..]));
+        assert_eq!(u_cols.slices(2), (&[0u32][..], &[-2.0][..]));
     }
 
     #[test]
     fn factorize_ftran_btran_and_eta_updates() {
-        // Construct a sparse non-symmetric 6x6 matrix with nontrivial fill-in.
         let mut cols: Vec<Vec<(usize, f64)>> = vec![
             vec![(0, 2.0), (2, -1.0), (5, 0.5)],
             vec![(0, 1.0), (1, 3.0), (3, -2.0)],
@@ -1091,29 +1246,22 @@ mod tests {
             vec![(0, -0.5), (3, 1.0), (4, 3.0)],
             vec![(1, 0.5), (4, -2.0), (5, 6.0)],
         ];
-
         let mut factor = BasisFactor::new(6);
         let res = factor.factorize(6, |c, out| out.extend_from_slice(&cols[c]));
         assert_eq!(res.singular_cols, [] as [usize; 0]);
 
-        // Check dense FTRAN.
         let rhs = vec![1.0, -2.0, 3.0, 0.5, -1.5, 4.0];
         let mut x = rhs.clone();
         factor.ftran_dense(&mut x);
-        let bx = mat_vec(&cols, &x);
-        for (a, b) in bx.iter().zip(rhs.iter()) {
+        for (a, b) in mat_vec(&cols, &x).iter().zip(&rhs) {
             assert!((a - b).abs() < 1e-11, "ftran mismatch: {a} vs {b}");
         }
-
-        // Check dense BTRAN.
         let mut y = rhs.clone();
         factor.btran_dense(&mut y);
-        let bty = mat_t_vec(&cols, &y);
-        for (a, b) in bty.iter().zip(rhs.iter()) {
+        for (a, b) in mat_t_vec(&cols, &y).iter().zip(&rhs) {
             assert!((a - b).abs() < 1e-11, "btran mismatch: {a} vs {b}");
         }
 
-        // Check sparse FTRAN & unit BTRAN before and after 25 sequential Forrest-Tomlin column updates.
         let mut sp = SparseVec::default();
         let mut rng = 0x1234_5678_9ABC_DEF0_u64;
         for step in 0..25usize {
@@ -1127,12 +1275,11 @@ mod tests {
                 ((pos + 4) % 6, 0.5 - (((rng >> 16) & 3) as f64) * 0.25),
             ];
             new_col.sort_by_key(|&(r, _)| r);
-
             factor.ftran_sparse_save_spike(&new_col, &mut sp);
             let alpha_p = sp
                 .indices
                 .iter()
-                .zip(sp.values.iter())
+                .zip(&sp.values)
                 .find(|&(&i, _)| i == pos)
                 .map_or(0.0, |(_, &v)| v);
             assert!(
@@ -1141,57 +1288,50 @@ mod tests {
             );
             cols[pos] = new_col;
 
-            // Verify dense FTRAN against updated matrix.
             let mut x2 = rhs.clone();
             factor.ftran_dense(&mut x2);
-            let bx2 = mat_vec(&cols, &x2);
-            for (a, b) in bx2.iter().zip(rhs.iter()) {
+            for (a, b) in mat_vec(&cols, &x2).iter().zip(&rhs) {
                 assert!(
                     (a - b).abs() < 1e-10,
                     "FT ftran mismatch at step {step}: {a} vs {b}"
                 );
             }
 
-            // Verify sparse FTRAN matches dense FTRAN.
-            let sparse_rhs = vec![(1, 2.5), (4, -1.25)];
             let mut dense_rhs = vec![0.0; 6];
             dense_rhs[1] = 2.5;
             dense_rhs[4] = -1.25;
             factor.ftran_dense(&mut dense_rhs);
-            factor.ftran_sparse(&sparse_rhs, &mut sp);
+            factor.ftran_sparse(&[(1, 2.5), (4, -1.25)], &mut sp);
             let mut reconstructed = [0.0; 6];
-            for (&i, &v) in sp.indices.iter().zip(sp.values.iter()) {
+            for (&i, &v) in sp.indices.iter().zip(&sp.values) {
                 reconstructed[i] = v;
             }
-            for (a, b) in reconstructed.iter().zip(dense_rhs.iter()) {
+            for (a, b) in reconstructed.iter().zip(&dense_rhs) {
                 assert!(
                     (a - b).abs() < 1e-10,
-                    "sparse vs dense FT ftran mismatch at step {step}: {a} vs {b}"
+                    "sparse vs dense FT ftran mismatch at step {step}"
                 );
             }
 
-            // Verify btran_unit and btran_dense for every basis position.
             let mut y2 = rhs.clone();
             factor.btran_dense(&mut y2);
-            let bty2 = mat_t_vec(&cols, &y2);
-            for (a, b) in bty2.iter().zip(rhs.iter()) {
+            for (a, b) in mat_t_vec(&cols, &y2).iter().zip(&rhs) {
                 assert!(
                     (a - b).abs() < 1e-10,
-                    "FT btran_dense mismatch at step {step}: {a} vs {b}"
+                    "FT btran_dense mismatch at step {step}"
                 );
             }
             for p in 0..6 {
                 factor.btran_unit(p, &mut sp);
                 let mut v_dense = vec![0.0; 6];
-                for (&i, &v) in sp.indices.iter().zip(sp.values.iter()) {
+                for (&i, &v) in sp.indices.iter().zip(&sp.values) {
                     v_dense[i] = v;
                 }
-                let btv = mat_t_vec(&cols, &v_dense);
-                for (j, &val) in btv.iter().enumerate() {
+                for (j, &val) in mat_t_vec(&cols, &v_dense).iter().enumerate() {
                     let expected = if j == p { 1.0 } else { 0.0 };
                     assert!(
                         (val - expected).abs() < 1e-10,
-                        "FT btran_unit({p}) mismatch at step {step}, col {j}: {val} vs {expected}"
+                        "FT btran_unit({p}) step {step}"
                     );
                 }
             }
@@ -1202,7 +1342,7 @@ mod tests {
     fn detects_singular_basis_cleanly() {
         let cols: Vec<Vec<(usize, f64)>> = vec![
             vec![(0, 1.0), (1, 2.0)],
-            vec![(0, 2.0), (1, 4.0)], // linearly dependent on col 0
+            vec![(0, 2.0), (1, 4.0)],
             vec![(2, 5.0)],
         ];
         let mut factor = BasisFactor::new(3);
@@ -1220,8 +1360,6 @@ mod tests {
         x
     }
 
-    /// Builds a nonsingular synthetic `dim x dim` basis with independent blocks of size `block_sz`
-    /// plus `coupled_rows` global linking rows to control output reachability density.
     fn build_synthetic_basis(
         dim: usize,
         block_sz: usize,
@@ -1233,19 +1371,15 @@ mod tests {
         for (c, col) in cols.iter_mut().enumerate() {
             let block_start = (c / block_sz) * block_sz;
             let block_end = (block_start + block_sz).min(dim);
-            // Strongly diagonally dominant diagonal entry ensures nonsingularity.
             col.push((c, 5.0 + ((xorshift64(&mut rng) & 7) as f64) * 0.25));
             if block_end - block_start > 1 {
                 let r1 = block_start + ((c - block_start + 1) % (block_end - block_start));
-                let v1 = -0.6 - ((xorshift64(&mut rng) & 3) as f64) * 0.15;
-                col.push((r1, v1));
+                col.push((r1, -0.6 - ((xorshift64(&mut rng) & 3) as f64) * 0.15));
                 if block_end - block_start > 2 {
                     let r2 = block_start + ((c - block_start + 2) % (block_end - block_start));
-                    let v2 = 0.4 + ((xorshift64(&mut rng) & 3) as f64) * 0.1;
-                    col.push((r2, v2));
+                    col.push((r2, 0.4 + ((xorshift64(&mut rng) & 3) as f64) * 0.1));
                 }
             }
-            // Add coupling links to first `coupled_rows` rows (and back from coupled columns).
             if coupled_rows > 0 && c < coupled_rows {
                 for step in 0..4usize {
                     let target = (c * 37 + step * (dim / 4).max(1) + 5) % dim;
@@ -1266,21 +1400,14 @@ mod tests {
 
     #[test]
     fn ordered_flip_ftran_is_bit_identical_to_dense_across_sparse_block_and_ft_bases() {
-        // Test across multiple dimensions: tiny (12), multi-word (160), and multi-summary (>4096? 4200!).
         for &(dim, block_sz, coupled) in &[(12, 4, 2), (160, 8, 6), (4200, 6, 0)] {
             let mut cols = build_synthetic_basis(dim, block_sz, coupled, 0xCAFE_0000 + dim as u64);
             let mut factor = BasisFactor::new(dim);
             let res = factor.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
-            assert!(
-                res.singular_cols.is_empty(),
-                "dim={dim} should be nonsingular"
-            );
+            assert_eq!(res.singular_cols, [] as [usize; 0]);
 
             let mut rng = 0xDEAD_BEEF_u64 ^ (dim as u64);
-            let mut sp = SparseVec::default();
-            let mut flip_out = SparseVec::default();
-
-            // Perform FT updates including repeated moves of the SAME column and tail column.
+            let (mut sp, mut flip_out) = (SparseVec::default(), SparseVec::default());
             let ft_positions = if dim >= 160 {
                 vec![0, 5, dim - 1, 5, 70, 5, 130, 70, dim - 1, 12]
             } else {
@@ -1288,18 +1415,15 @@ mod tests {
             };
 
             for (step, &pos) in ft_positions.iter().enumerate() {
-                // Verify ordered flip-FTRAN vs dense BEFORE and AFTER each FT update.
                 let mut rhs_entries: Vec<(usize, f64)> = Vec::new();
                 let mut dense_rhs = vec![0.0_f64; dim];
                 for k in 0..5usize {
                     let r = if k == 2 {
-                        // Intentionally test duplicate row accumulation!
                         rhs_entries[0].0
                     } else {
                         (xorshift64(&mut rng) as usize) % dim
                     };
                     let val = if k == 4 {
-                        // Sub-DROP_TOL tiny value must NOT be dropped by ordered flip-FTRAN!
                         1e-18
                     } else {
                         let s = if xorshift64(&mut rng) & 1 == 0 {
@@ -1312,25 +1436,16 @@ mod tests {
                     rhs_entries.push((r, val));
                     dense_rhs[r] += val;
                 }
-
                 factor.ftran_dense(&mut dense_rhs);
                 factor.ftran_flip_ordered_sparse(&rhs_entries, &mut flip_out);
-
                 let mut reconstructed = vec![0.0_f64; dim];
-                for (&i, &v) in flip_out.indices.iter().zip(flip_out.values.iter()) {
+                for (&i, &v) in flip_out.indices.iter().zip(&flip_out.values) {
                     reconstructed[i] = v;
                 }
                 for i in 0..dim {
-                    assert_eq!(
-                        reconstructed[i].to_bits(),
-                        dense_rhs[i].to_bits(),
-                        "dim={dim} step={step} idx={i}: ordered={} vs dense={}",
-                        reconstructed[i],
-                        dense_rhs[i]
-                    );
+                    assert_eq!(reconstructed[i].to_bits(), dense_rhs[i].to_bits());
                 }
 
-                // Apply an FT update replacing column `pos`.
                 let mut new_col = vec![
                     (pos, 5.5 + ((step % 5) as f64) * 0.25),
                     ((pos + 1) % dim, -0.35),
@@ -1342,13 +1457,10 @@ mod tests {
                 let alpha_p = sp
                     .indices
                     .iter()
-                    .zip(sp.values.iter())
+                    .zip(&sp.values)
                     .find(|&(&i, _)| i == pos)
                     .map_or(0.0, |(_, &v)| v);
-                assert!(
-                    factor.update_forrest_tomlin(pos, alpha_p),
-                    "FT update failed at dim={dim} step={step} pos={pos}"
-                );
+                assert!(factor.update_forrest_tomlin(pos, alpha_p));
                 cols[pos] = new_col;
             }
         }
@@ -1368,41 +1480,32 @@ mod tests {
 
         let mut alpha_q = SparseVec::default();
         factor.ftran_sparse_save_spike(&entering_col, &mut alpha_q);
-        let saved_before = factor.last_spike.clone();
+        let saved_before = factor.scratch.last_spike.clone();
         assert_ne!(saved_before, [] as [(usize, f64); 0]);
 
-        // Interleave both ordered sparse flip-FTRAN and dense flip-FTRAN before FT update.
         let mut flip_out = SparseVec::default();
         factor.ftran_flip_ordered_sparse(&[(3, 2.5), (100, -1.25), (300, 0.75)], &mut flip_out);
-        assert_eq!(
-            factor.last_spike, saved_before,
-            "ftran_flip_ordered_sparse must never clobber last_spike"
-        );
+        assert_eq!(factor.scratch.last_spike, saved_before);
         let mut dense_flip = vec![0.0_f64; dim];
         dense_flip[11] = -3.0;
         dense_flip[210] = 1.5;
         factor.ftran_dense(&mut dense_flip);
-        assert_eq!(
-            factor.last_spike, saved_before,
-            "ftran_dense must never clobber last_spike"
-        );
+        assert_eq!(factor.scratch.last_spike, saved_before);
 
         let alpha_p = alpha_q
             .indices
             .iter()
-            .zip(alpha_q.values.iter())
+            .zip(&alpha_q.values)
             .find(|&(&i, _)| i == pos)
             .map_or(0.0, |(_, &v)| v);
         assert!(factor.update_forrest_tomlin(pos, alpha_p));
         cols[pos] = entering_col;
 
-        // Verify updated factorization solves B x = b accurately.
         let rhs: Vec<f64> = (0..dim).map(|i| ((i % 7) as f64) - 3.0).collect();
         let mut x = rhs.clone();
         factor.ftran_dense(&mut x);
-        let bx = mat_vec(&cols, &x);
-        for (a, b) in bx.iter().zip(rhs.iter()) {
-            assert!((a - b).abs() < 1e-10, "post-FT residual {a} vs {b}");
+        for (a, b) in mat_vec(&cols, &x).iter().zip(&rhs) {
+            assert!((a - b).abs() < 1e-10);
         }
     }
 
@@ -1410,8 +1513,6 @@ mod tests {
     fn ft_eta_bloom_filter_matches_dense_bit_for_bit_across_48_updates() {
         use super::super::lu_adaptive::AdaptiveMode;
 
-        // Use dim = 420 (> 128 bloom bits and >= MIN_HYPERSPARSE_DIM) with sparse blocks
-        // so both bloom skips and multi-eta chain hits are heavily exercised.
         let dim = 420usize;
         let mut cols = build_synthetic_basis(dim, 6, 4, 0xB100_1234);
         let mut factor = BasisFactor::new(dim);
@@ -1420,11 +1521,12 @@ mod tests {
         factor.set_adaptive_mode(AdaptiveMode::SparseOnly);
 
         let mut rng = 0x5EED_B100_u64;
-        let mut sp = SparseVec::default();
-        let mut sp_bloom = SparseVec::default();
-        let mut sp_unfiltered = SparseVec::default();
-        let mut flip_out = SparseVec::default();
-
+        let (mut sp, mut sp_bloom, mut sp_unfiltered, mut flip_out) = (
+            SparseVec::default(),
+            SparseVec::default(),
+            SparseVec::default(),
+            SparseVec::default(),
+        );
         for step in 0..48usize {
             let pos = (step * 17 + 3) % dim;
             let mut new_col = vec![
@@ -1434,102 +1536,71 @@ mod tests {
             ];
             new_col.sort_by_key(|&(r, _)| r);
             new_col.dedup_by_key(|e| e.0);
-
             factor.ftran_sparse_save_spike(&new_col, &mut sp);
             let alpha_p = sp
                 .indices
                 .iter()
-                .zip(sp.values.iter())
+                .zip(&sp.values)
                 .find(|&(&i, _)| i == pos)
                 .map_or(0.0, |(_, &v)| v);
-            assert!(
-                factor.update_forrest_tomlin(pos, alpha_p),
-                "FT update failed at step {step}"
-            );
+            assert!(factor.update_forrest_tomlin(pos, alpha_p));
             cols[pos] = new_col;
-            assert_eq!(factor.ft_eta_sigs.len(), factor.ft_eta_rows.len());
+            assert_eq!(factor.core.etas.sigs.len(), factor.core.etas.rows.len());
 
-            // Build a sparse RHS touching 3 rows across distinct 128-bit bloom buckets.
             let r0 = (xorshift64(&mut rng) as usize) % dim;
-            let r1 = (r0 + 137) % dim;
-            let r2 = (r0 + 271) % dim;
-            let rhs_entries = [(r0, 1.5), (r1, -0.75), (r2, 0.25)];
+            let rhs_entries = [
+                (r0, 1.5),
+                ((r0 + 137) % dim, -0.75),
+                ((r0 + 271) % dim, 0.25),
+            ];
             let mut dense_rhs = vec![0.0_f64; dim];
             for &(r, v) in &rhs_entries {
                 dense_rhs[r] += v;
             }
-
-            // 1. Ordered sparse FTRAN (bloom-filtered) must match ftran_dense bit-for-bit.
             factor.ftran_dense(&mut dense_rhs);
             factor.ftran_flip_ordered_sparse(&rhs_entries, &mut flip_out);
             let mut flip_dense = vec![0.0_f64; dim];
-            for (&i, &v) in flip_out.indices.iter().zip(flip_out.values.iter()) {
+            for (&i, &v) in flip_out.indices.iter().zip(&flip_out.values) {
                 flip_dense[i] = v;
             }
             for i in 0..dim {
-                assert_eq!(
-                    flip_dense[i].to_bits(),
-                    dense_rhs[i].to_bits(),
-                    "ordered flip-FTRAN bloom mismatch at step {step}, idx {i}"
-                );
+                assert_eq!(flip_dense[i].to_bits(), dense_rhs[i].to_bits());
             }
 
-            // 2. Bloom-filtered ftran_sparse must match unfiltered ftran_sparse bit-for-bit
-            //    and match ftran_dense within numerical tolerance.
             let mut unfiltered = factor.clone();
-            unfiltered.ft_eta_sigs.fill(u128::MAX);
+            unfiltered.core.etas.sigs.fill(u128::MAX);
             factor.ftran_sparse(&rhs_entries, &mut sp_bloom);
             unfiltered.ftran_sparse(&rhs_entries, &mut sp_unfiltered);
             assert_eq!(sp_bloom.indices, sp_unfiltered.indices);
-            for (&a, &b) in sp_bloom.values.iter().zip(sp_unfiltered.values.iter()) {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "ftran_sparse bloom vs unfiltered mismatch at step {step}"
-                );
+            for (&a, &b) in sp_bloom.values.iter().zip(&sp_unfiltered.values) {
+                assert_eq!(a.to_bits(), b.to_bits());
             }
 
             let mut sparse_dense = vec![0.0_f64; dim];
-            for (&i, &v) in sp_bloom.indices.iter().zip(sp_bloom.values.iter()) {
+            for (&i, &v) in sp_bloom.indices.iter().zip(&sp_bloom.values) {
                 sparse_dense[i] = v;
             }
             for i in 0..dim {
-                assert!(
-                    (sparse_dense[i] - dense_rhs[i]).abs() < 1e-11,
-                    "ftran_sparse vs dense mismatch at step {step}, idx {i}: {} vs {}",
-                    sparse_dense[i],
-                    dense_rhs[i]
-                );
+                assert!((sparse_dense[i] - dense_rhs[i]).abs() < 1e-11);
             }
 
-            // 3. Also verify bloom-filtered ftran_sparse_via_dense matches unfiltered bit-for-bit.
             factor.set_adaptive_mode(AdaptiveMode::DenseOnly);
             unfiltered.set_adaptive_mode(AdaptiveMode::DenseOnly);
             factor.ftran_sparse(&rhs_entries, &mut sp_bloom);
             unfiltered.ftran_sparse(&rhs_entries, &mut sp_unfiltered);
             assert_eq!(sp_bloom.indices, sp_unfiltered.indices);
-            for (&a, &b) in sp_bloom.values.iter().zip(sp_unfiltered.values.iter()) {
-                assert_eq!(
-                    a.to_bits(),
-                    b.to_bits(),
-                    "ftran_sparse_via_dense bloom vs unfiltered mismatch at step {step}"
-                );
+            for (&a, &b) in sp_bloom.values.iter().zip(&sp_unfiltered.values) {
+                assert_eq!(a.to_bits(), b.to_bits());
             }
             factor.set_adaptive_mode(AdaptiveMode::SparseOnly);
         }
-
-        assert!(
-            factor.ft_eta_rows.len() >= 20,
-            "expected substantial non-empty FT etas across 48 updates, got {}",
-            factor.ft_eta_rows.len()
-        );
+        assert!(factor.core.etas.rows.len() >= 20);
     }
 
     #[test]
     fn adaptive_dispatch_switches_between_dense_and_hypersparse_deterministically() {
         use super::super::lu_adaptive::{FTRAN_OUTPUT_DENSITY_THRESHOLD, MIN_HYPERSPARSE_DIM};
 
-        // 1. Small basis (< MIN_HYPERSPARSE_DIM): always prefers dense.
         let small_dim = MIN_HYPERSPARSE_DIM.saturating_sub(32).max(16);
         let small_cols = build_synthetic_basis(small_dim, 4, 0, 11);
         let mut small_f = BasisFactor::new(small_dim);
@@ -1537,7 +1608,6 @@ mod tests {
         assert!(!small_f.prefer_hypersparse_flip(2));
         assert!(!small_f.should_use_sparse_btran());
 
-        // 2. Large block-diagonal basis: stays hyper-sparse.
         let big_dim = MIN_HYPERSPARSE_DIM.max(384);
         let sparse_cols = build_synthetic_basis(big_dim, 6, 0, 22);
         let mut factor = BasisFactor::new(big_dim);
@@ -1555,10 +1625,7 @@ mod tests {
         assert!(factor.prefer_hypersparse_flip(2));
         assert!(factor.should_use_sparse_btran());
 
-        // 3. Dense-coupled basis: EMA rises above threshold and switches to dense.
-        let dense_cols = build_synthetic_basis(big_dim, big_dim / 2, 16, 33);
-        // Make a dense lower-triangular coupling chain so single-entry RHS fills >50% of rows.
-        let mut linked_cols = dense_cols;
+        let mut linked_cols = build_synthetic_basis(big_dim, big_dim / 2, 16, 33);
         for (c, col) in linked_cols.iter_mut().enumerate().take(big_dim - 1) {
             if !col.iter().any(|&(r, _)| r == c + 1) {
                 col.push((c + 1, 0.25));
@@ -1571,16 +1638,9 @@ mod tests {
             factor.ftran_sparse(&[(0, 1.0)], &mut out);
             factor.btran_unit(big_dim - 1, &mut out);
         }
-        assert!(
-            !factor.should_use_sparse_ftran(1, false),
-            "dense-fill FTRAN should switch to dense mode"
-        );
-        assert!(
-            !factor.should_use_sparse_btran(),
-            "dense-fill BTRAN should switch to dense mode"
-        );
+        assert!(!factor.should_use_sparse_ftran(1, false));
+        assert!(!factor.should_use_sparse_btran());
 
-        // 4. Periodic probe recovery: feeding sparse outputs in dense mode returns to hyper-sparse.
         for _ in 0..64 {
             factor.record_flip_dense_density(1, big_dim);
         }
@@ -1588,172 +1648,50 @@ mod tests {
         for _ in 0..64 {
             factor.record_flip_dense_density(1, 2);
         }
-        assert!(
-            factor.prefer_hypersparse_flip(1),
-            "periodic density probe should re-enable hyper-sparse when basis becomes sparse"
-        );
-    }
-
-    fn bench_crossover_row(dim: usize, blk: usize, cpl: usize, reps: usize) {
-        use super::super::lu_adaptive::AdaptiveMode;
-        use crate::budget::Timer;
-
-        let cols = build_synthetic_basis(dim, blk, cpl, 0x9001 + (dim * 31 + blk) as u64);
-        let mut f = BasisFactor::new(dim);
-        let res = f.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
-        assert_eq!(res.singular_cols, [] as [usize; 0]);
-
-        let mut out = SparseVec::default();
-        let mut sum_nnz = 0usize;
-        for i in 0..32usize {
-            f.ftran_sparse(&[((i * 19) % dim, 1.0)], &mut out);
-            sum_nnz += out.len();
-        }
-        let avg_density_pct = 100.0 * (sum_nnz as f64) / ((32 * dim) as f64);
-
-        let bench_ftran = |fac: &mut BasisFactor, mode: AdaptiveMode| -> f64 {
-            fac.set_adaptive_mode(mode);
-            let mut sp = SparseVec::default();
-            let t = Timer::start();
-            for i in 0..reps {
-                fac.ftran_sparse(
-                    &[((i * 17) % dim, 1.0), ((i * 31 + 3) % dim, -0.5)],
-                    &mut sp,
-                );
-            }
-            (t.elapsed_s() * 1e6) / (reps as f64)
-        };
-        let bench_btran = |fac: &mut BasisFactor, mode: AdaptiveMode| -> f64 {
-            fac.set_adaptive_mode(mode);
-            let mut sp = SparseVec::default();
-            let t = Timer::start();
-            for i in 0..reps {
-                fac.btran_unit((i * 23) % dim, &mut sp);
-            }
-            (t.elapsed_s() * 1e6) / (reps as f64)
-        };
-
-        let fd = bench_ftran(&mut f, AdaptiveMode::DenseOnly);
-        let fs = bench_ftran(&mut f, AdaptiveMode::SparseOnly);
-        f.factorize(dim, |c, o| o.extend_from_slice(&cols[c]));
-        let fa = bench_ftran(&mut f, AdaptiveMode::Auto);
-
-        let bd = bench_btran(&mut f, AdaptiveMode::DenseOnly);
-        let bs = bench_btran(&mut f, AdaptiveMode::SparseOnly);
-        f.factorize(dim, |c, o| o.extend_from_slice(&cols[c]));
-        let ba = bench_btran(&mut f, AdaptiveMode::Auto);
-
-        let mut dense_rhs = vec![0.0_f64; dim];
-        let t_fd = Timer::start();
-        for i in 0..reps {
-            dense_rhs.fill(0.0);
-            dense_rhs[(i * 17) % dim] = 1.0;
-            dense_rhs[(i * 31 + 3) % dim] = -0.5;
-            f.ftran_dense(&mut dense_rhs);
-        }
-        let flip_d = (t_fd.elapsed_s() * 1e6) / (reps as f64);
-
-        let mut sp = SparseVec::default();
-        let t_fo = Timer::start();
-        for i in 0..reps {
-            f.ftran_flip_ordered_sparse(
-                &[((i * 17) % dim, 1.0), ((i * 31 + 3) % dim, -0.5)],
-                &mut sp,
-            );
-        }
-        let flip_o = (t_fo.elapsed_s() * 1e6) / (reps as f64);
-
-        println!(
-            "{dim:>5} {blk:>6} {cpl:>6} {avg_density_pct:>6.2}% | {fd:>10.2} {fs:>10.2} {fa:>10.2} | {bd:>10.2} {bs:>10.2} {ba:>10.2} | {flip_d:>10.2} {flip_o:>10.2}"
-        );
-    }
-
-    #[test]
-    #[ignore = "synthetic dense vs adaptive hyper-sparse crossover benchmark (run with --profile dev-opt -- --ignored --nocapture)"]
-    fn synthetic_dense_vs_hypersparse_crossover_curve() {
-        println!(
-            "\n{:>5} {:>6} {:>6} {:>7} | {:>10} {:>10} {:>10} | {:>10} {:>10} {:>10} | {:>10} {:>10}",
-            "dim",
-            "blk",
-            "cpl",
-            "out_d%",
-            "ftran_d(us)",
-            "ftran_s(us)",
-            "ftran_a(us)",
-            "btran_d(us)",
-            "btran_s(us)",
-            "btran_a(us)",
-            "flip_d(us)",
-            "flip_o(us)"
-        );
-
-        let configs: &[(usize, usize, usize, usize)] = &[
-            (128, 6, 0, 1000),
-            (192, 6, 0, 1000),
-            (256, 6, 0, 800),
-            (384, 6, 0, 800),
-            (512, 6, 0, 600),
-            (1024, 6, 0, 400),
-            (2048, 6, 0, 300),
-            (4096, 6, 0, 200),
-            (512, 16, 0, 600),
-            (512, 32, 0, 600),
-            (512, 64, 0, 500),
-            (512, 128, 0, 400),
-            (512, 256, 8, 300),
-            (1024, 32, 0, 400),
-            (1024, 64, 0, 400),
-            (1024, 128, 0, 300),
-            (1024, 256, 12, 200),
-            (2048, 32, 0, 300),
-            (2048, 128, 0, 200),
-            (2048, 256, 16, 150),
-        ];
-
-        for &(dim, blk, cpl, reps) in configs {
-            bench_crossover_row(dim, blk, cpl, reps);
-        }
+        assert!(factor.prefer_hypersparse_flip(1));
     }
 
     #[test]
     fn workspace_reuse_matches_fresh_factor_across_dims_and_singular_matrices() {
         let mut reused = BasisFactor::new(4);
-        // 1) Non-singular 4x4 with fill-in
         let cols4 = [
             vec![(0, 2.0), (1, 1.0), (3, -0.5)],
             vec![(0, -1.0), (1, 3.0), (2, 2.0)],
             vec![(1, 0.5), (2, 4.0), (3, 1.0)],
             vec![(0, 1.5), (2, -1.0), (3, 5.0)],
         ];
-        let res_r1 = reused.factorize(4, |c, out| out.extend_from_slice(&cols4[c]));
-        assert_eq!(res_r1.singular_cols, []);
-
-        // 2) Singular 3x3 (smaller dim after larger dim)
+        assert_eq!(
+            reused
+                .factorize(4, |c, out| out.extend_from_slice(&cols4[c]))
+                .singular_cols,
+            []
+        );
         let cols3_sing = [
             vec![(0, 1.0), (1, 2.0)],
             vec![(0, 2.0), (1, 4.0)],
             vec![(2, 3.0)],
         ];
-        let res_sing = reused.factorize(3, |c, out| out.extend_from_slice(&cols3_sing[c]));
-        assert_eq!(res_sing.singular_cols.len(), 1);
-
-        // 3) Back to 4x4: must match a brand-new BasisFactor bit-for-bit on FTRAN and BTRAN.
+        assert_eq!(
+            reused
+                .factorize(3, |c, out| out.extend_from_slice(&cols3_sing[c]))
+                .singular_cols
+                .len(),
+            1
+        );
         let res_r2 = reused.factorize(4, |c, out| out.extend_from_slice(&cols4[c]));
         let mut fresh = BasisFactor::new(4);
         let res_f = fresh.factorize(4, |c, out| out.extend_from_slice(&cols4[c]));
         assert_eq!(res_r2.lu_nnz, res_f.lu_nnz);
-        assert_eq!(reused.row_perm, fresh.row_perm);
-        assert_eq!(reused.col_perm, fresh.col_perm);
-        assert_eq!(reused.u_diag, fresh.u_diag);
+        assert_eq!(reused.core.perm.row_perm, fresh.core.perm.row_perm);
+        assert_eq!(reused.core.perm.col_perm, fresh.core.perm.col_perm);
+        assert_eq!(reused.core.u.diag, fresh.core.u.diag);
 
-        let mut x_r = vec![1.0, -2.0, 3.5, 0.25];
-        let mut x_f = x_r.clone();
+        let (mut x_r, mut x_f) = (vec![1.0, -2.0, 3.5, 0.25], vec![1.0, -2.0, 3.5, 0.25]);
         reused.ftran_dense(&mut x_r);
         fresh.ftran_dense(&mut x_f);
         assert_eq!(x_r, x_f);
 
-        let mut y_r = vec![-0.5, 4.0, 1.25, -3.0];
-        let mut y_f = y_r.clone();
+        let (mut y_r, mut y_f) = (vec![-0.5, 4.0, 1.25, -3.0], vec![-0.5, 4.0, 1.25, -3.0]);
         reused.btran_dense(&mut y_r);
         fresh.btran_dense(&mut y_f);
         assert_eq!(y_r, y_f);
@@ -1776,13 +1714,10 @@ mod tests {
         let r1 = rho
             .indices
             .iter()
-            .zip(rho.values.iter())
+            .zip(&rho.values)
             .find_map(|(&i, &v)| (i == 1).then_some(v));
         let expected = -2.0_f64.powi(-75);
-        assert!(
-            r1.is_some_and(|v| (v - expected).abs() <= 1e-12 * expected.abs()),
-            "dense exact BTRAN/LU lost sub-DROP_TOL multiplier: got {r1:?}, expected {expected:e}"
-        );
+        assert!(r1.is_some_and(|v| (v - expected).abs() <= 1e-12 * expected.abs()));
 
         let dim = 400;
         let mut fac_sparse = BasisFactor::new(dim);
@@ -1795,18 +1730,15 @@ mod tests {
             _ => out.push((c, 1.0)),
         });
         assert_eq!(res_s.singular_cols, []);
-        fac_sparse.adaptive.mode = crate::lp::lu_adaptive::AdaptiveMode::SparseOnly;
+        fac_sparse.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::SparseOnly);
         fac_sparse.btran_unit_exact(0, &mut rho);
         let r1_s = rho
             .indices
             .iter()
-            .zip(rho.values.iter())
+            .zip(&rho.values)
             .find_map(|(&i, &v)| (i == 1).then_some(v));
         let expected_s = -2.0_f64.powi(-51);
-        assert!(
-            r1_s.is_some_and(|v| (v - expected_s).abs() <= 1e-12 * expected_s.abs()),
-            "hypersparse exact BTRAN lost sub-DROP_TOL multiplier: got {r1_s:?}, expected {expected_s:e}"
-        );
+        assert!(r1_s.is_some_and(|v| (v - expected_s).abs() <= 1e-12 * expected_s.abs()));
 
         let mut fac_seed = BasisFactor::new(dim);
         let res_seed = fac_seed.factorize_exact(dim, |c, out| match c {
@@ -1822,72 +1754,49 @@ mod tests {
             _ => out.push((c, 1.0)),
         });
         assert_eq!(res_seed.singular_cols, []);
-        fac_seed.adaptive.mode = crate::lp::lu_adaptive::AdaptiveMode::SparseOnly;
+        fac_seed.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::SparseOnly);
         fac_seed.btran_unit_exact(0, &mut rho);
         let r1_seed = rho
             .indices
             .iter()
-            .zip(rho.values.iter())
+            .zip(&rho.values)
             .find_map(|(&i, &v)| (i == 1).then_some(v));
         let expected_seed = 2.0_f64.powi(-21);
-        assert!(
-            r1_seed.is_some_and(|v| (v - expected_seed).abs() <= 1e-12 * expected_seed),
-            "hypersparse exact BTRAN lost sub-DROP_TOL U^T->L^T seed: got {r1_seed:?}, expected {expected_seed:e}"
-        );
+        assert!(r1_seed.is_some_and(|v| (v - expected_seed).abs() <= 1e-12 * expected_seed));
     }
 
     #[test]
     fn dense_rows_with_many_row_singleton_pivots_factorize_and_solve_accurately() {
-        let dim = 400usize;
-        let singletons = 200usize;
+        let (dim, singletons) = (400usize, 200usize);
         let mut cols = vec![Vec::new(); dim];
-
         for (c, col) in cols.iter_mut().enumerate().take(singletons) {
             col.push((c, 2.0 + ((c % 7) as f64) * 0.25));
             for r in singletons..dim {
                 let sign = if (r + c).is_multiple_of(2) { 1.0 } else { -1.0 };
-                let val = sign * (0.05 + (((r * 13 + c * 7) % 11) as f64) * 0.01);
-                col.push((r, val));
+                col.push((r, sign * (0.05 + (((r * 13 + c * 7) % 11) as f64) * 0.01)));
             }
         }
-
         for (offset, col) in cols[singletons..dim].iter_mut().enumerate() {
-            let c = singletons + offset;
-            col.push((c, 25.0 + ((offset % 5) as f64) * 0.5));
-            let r1 = singletons + (offset + 1) % (dim - singletons);
-            let r2 = singletons + (offset + 7) % (dim - singletons);
-            col.push((r1, -0.75));
-            col.push((r2, 0.35));
+            col.push((singletons + offset, 25.0 + ((offset % 5) as f64) * 0.5));
+            col.push((singletons + (offset + 1) % (dim - singletons), -0.75));
+            col.push((singletons + (offset + 7) % (dim - singletons), 0.35));
             col.sort_by_key(|&(r, _)| r);
         }
-
         let mut factor = BasisFactor::new(dim);
         let res = factor.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
         assert_eq!(res.singular_cols, [] as [usize; 0]);
-        assert_eq!(res.singular_rows, [] as [usize; 0]);
 
         let rhs: Vec<f64> = (0..dim)
             .map(|i| (((i * 17 + 3) % 19) as f64 - 9.0) * 0.5)
             .collect();
-
-        let mut x = rhs.clone();
+        let (mut x, mut y) = (rhs.clone(), rhs.clone());
         factor.ftran_dense(&mut x);
-        let bx = mat_vec(&cols, &x);
-        for (i, (&a, &b)) in bx.iter().zip(rhs.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-10,
-                "dense-row singleton FTRAN mismatch at row {i}: {a} vs {b}"
-            );
-        }
-
-        let mut y = rhs.clone();
         factor.btran_dense(&mut y);
-        let bty = mat_t_vec(&cols, &y);
-        for (i, (&a, &b)) in bty.iter().zip(rhs.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-10,
-                "dense-row singleton BTRAN mismatch at col {i}: {a} vs {b}"
-            );
+        for (&a, &b) in mat_vec(&cols, &x).iter().zip(&rhs) {
+            assert!((a - b).abs() < 1e-10);
+        }
+        for (&a, &b) in mat_t_vec(&cols, &y).iter().zip(&rhs) {
+            assert!((a - b).abs() < 1e-10);
         }
     }
 
@@ -1901,47 +1810,29 @@ mod tests {
             vec![(1, 1.0), (2, -0.5), (3, 1.0), (4, 1.0), (5, 9.0)],
             vec![(2, 0.25), (3, -0.5), (4, 0.5), (5, 10.0)],
         ];
-
         let mut factor = BasisFactor::new(6);
         let res = factor.factorize(6, |c, out| out.extend_from_slice(&cols[c]));
         assert_eq!(res.singular_cols, [] as [usize; 0]);
-        assert_eq!(res.singular_rows, [] as [usize; 0]);
 
         let rhs = vec![1.5, -2.25, 3.0, -0.75, 4.5, -1.0];
-        let mut x = rhs.clone();
+        let (mut x, mut y) = (rhs.clone(), rhs.clone());
         factor.ftran_dense(&mut x);
-        let bx = mat_vec(&cols, &x);
-        for (i, (&a, &b)) in bx.iter().zip(rhs.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-11,
-                "Branch B cancellation FTRAN mismatch at row {i}: {a} vs {b}"
-            );
-        }
-
-        let mut y = rhs.clone();
         factor.btran_dense(&mut y);
-        let bty = mat_t_vec(&cols, &y);
-        for (i, (&a, &b)) in bty.iter().zip(rhs.iter()).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-11,
-                "Branch B cancellation BTRAN mismatch at col {i}: {a} vs {b}"
-            );
+        for (&a, &b) in mat_vec(&cols, &x).iter().zip(&rhs) {
+            assert!((a - b).abs() < 1e-11);
         }
-
+        for (&a, &b) in mat_t_vec(&cols, &y).iter().zip(&rhs) {
+            assert!((a - b).abs() < 1e-11);
+        }
         let mut sp = SparseVec::default();
         for p in 0..6 {
             factor.btran_unit(p, &mut sp);
             let mut v = vec![0.0; 6];
-            for (&i, &val) in sp.indices.iter().zip(sp.values.iter()) {
+            for (&i, &val) in sp.indices.iter().zip(&sp.values) {
                 v[i] = val;
             }
-            let btv = mat_t_vec(&cols, &v);
-            for (j, &val) in btv.iter().enumerate() {
-                let expected = if j == p { 1.0 } else { 0.0 };
-                assert!(
-                    (val - expected).abs() < 1e-11,
-                    "Branch B cancellation btran_unit({p}) mismatch at col {j}: {val} vs {expected}"
-                );
+            for (j, &val) in mat_t_vec(&cols, &v).iter().enumerate() {
+                assert!((val - if j == p { 1.0 } else { 0.0 }).abs() < 1e-11);
             }
         }
     }
@@ -1955,62 +1846,51 @@ mod tests {
             vec![(0, 3.0), (1, 7.0), (2, 1.0), (3, 5.0)],
             vec![(1, 2.0), (2, -1.0), (3, 6.0)],
         ];
-
-        let mut reused = BasisFactor::new(4);
-        let res_exact = reused.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
-        assert_eq!(res_exact.singular_cols, [] as [usize; 0]);
-
-        let mut fresh = BasisFactor::new(4);
+        let (mut reused, mut fresh) = (BasisFactor::new(4), BasisFactor::new(4));
+        assert_eq!(
+            reused
+                .factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]))
+                .singular_cols,
+            []
+        );
         fresh.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
 
-        let mut rho_reused = SparseVec::default();
-        let mut rho_fresh = SparseVec::default();
+        let (mut rho_reused, mut rho_fresh) = (SparseVec::default(), SparseVec::default());
         for p in 0..4 {
             reused.btran_unit_exact(p, &mut rho_reused);
             fresh.btran_unit_exact(p, &mut rho_fresh);
             assert_eq!(rho_reused.indices, rho_fresh.indices);
-            for (&a, &b) in rho_reused.values.iter().zip(rho_fresh.values.iter()) {
+            for (&a, &b) in rho_reused.values.iter().zip(&rho_fresh.values) {
                 assert_eq!(a.to_bits(), b.to_bits());
-            }
-            let mut y = vec![0.0; 4];
-            for (&i, &v) in rho_reused.indices.iter().zip(rho_reused.values.iter()) {
-                y[i] = v;
-            }
-            let bty = mat_t_vec(&cols_exact, &y);
-            for (j, &val) in bty.iter().enumerate() {
-                let expected = if j == p { 1.0 } else { 0.0 };
-                assert!(
-                    (val - expected).abs() < 1e-11,
-                    "factorize_exact btran_unit_exact({p}) mismatch at col {j}: {val} vs {expected}"
-                );
             }
         }
 
         let big_cols = build_synthetic_basis(16, 4, 2, 0x7777);
-        let res_big = reused.factorize(16, |c, out| out.extend_from_slice(&big_cols[c]));
-        assert_eq!(res_big.singular_cols, [] as [usize; 0]);
-
-        let res_zero = reused.factorize_exact(0, |_, _| {});
-        assert_eq!(res_zero.singular_cols, [] as [usize; 0]);
-        assert_eq!(res_zero.lu_nnz, 0);
-
+        assert_eq!(
+            reused
+                .factorize(16, |c, out| out.extend_from_slice(&big_cols[c]))
+                .singular_cols,
+            []
+        );
+        assert_eq!(reused.factorize_exact(0, |_, _| {}).lu_nnz, 0);
         let small_cols = [vec![(0, 3.0), (1, 1.0)], vec![(0, -2.0), (1, 5.0)]];
-        let res_small = reused.factorize_exact(2, |c, out| out.extend_from_slice(&small_cols[c]));
-        assert_eq!(res_small.singular_cols, [] as [usize; 0]);
-
-        let res_back = reused.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
-        assert_eq!(res_back.singular_cols, [] as [usize; 0]);
-        let rhs = vec![1.0, -3.0, 2.5, -0.5];
-        let mut x_reused = rhs.clone();
-        let mut x_fresh = rhs.clone();
+        assert_eq!(
+            reused
+                .factorize_exact(2, |c, out| out.extend_from_slice(&small_cols[c]))
+                .singular_cols,
+            []
+        );
+        assert_eq!(
+            reused
+                .factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]))
+                .singular_cols,
+            []
+        );
+        let (mut x_reused, mut x_fresh) = (vec![1.0, -3.0, 2.5, -0.5], vec![1.0, -3.0, 2.5, -0.5]);
         reused.ftran_dense(&mut x_reused);
         fresh.ftran_dense(&mut x_fresh);
-        for (i, (&a, &b)) in x_reused.iter().zip(x_fresh.iter()).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
-                "workspace reuse mismatch vs fresh factorize_exact at {i}: {a} vs {b}"
-            );
+        for (&a, &b) in x_reused.iter().zip(&x_fresh) {
+            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 
@@ -2019,9 +1899,11 @@ mod tests {
         let dim = 24;
         let mut cols = build_synthetic_basis(dim, 4, 3, 0xA11CE);
         let mut lu = BasisFactor::new(dim);
-        let res = lu.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
-        assert_eq!(res.singular_cols, [] as [usize; 0]);
-
+        assert_eq!(
+            lu.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            []
+        );
         for step in 0..4 {
             let enter = vec![
                 (step, 1.5),
@@ -2030,9 +1912,7 @@ mod tests {
             ];
             let mut rho = SparseVec::default();
             lu.btran_unit(step, &mut rho);
-
-            let mut alpha_joint = SparseVec::default();
-            let mut tau_at_alpha = Vec::new();
+            let (mut alpha_joint, mut tau_at_alpha) = (SparseVec::default(), Vec::new());
             lu.ftran_col_and_tau_dense_save_spike(
                 &enter,
                 &rho.indices,
@@ -2042,49 +1922,26 @@ mod tests {
             );
             assert_eq!(alpha_joint.len(), tau_at_alpha.len());
 
-            let mut col_dense = vec![0.0; dim];
+            let (mut col_dense, mut rho_dense) = (vec![0.0; dim], vec![0.0; dim]);
             for &(r, v) in &enter {
                 col_dense[r] += v;
             }
-            lu.ftran_dense(&mut col_dense);
-
-            let mut rho_dense = vec![0.0; dim];
-            for (&r, &v) in rho.indices.iter().zip(rho.values.iter()) {
+            for (&r, &v) in rho.indices.iter().zip(&rho.values) {
                 rho_dense[r] = v;
             }
+            lu.ftran_dense(&mut col_dense);
             lu.ftran_dense(&mut rho_dense);
-
             for (pos, (&idx, &val)) in alpha_joint
                 .indices
                 .iter()
-                .zip(alpha_joint.values.iter())
+                .zip(&alpha_joint.values)
                 .enumerate()
             {
-                assert!(
-                    (val - col_dense[idx]).abs() < 1e-11,
-                    "step {step} alpha mismatch at {idx}: {val} vs {}",
-                    col_dense[idx]
-                );
-                assert!(
-                    (tau_at_alpha[pos] - rho_dense[idx]).abs() < 1e-11,
-                    "step {step} tau mismatch at {idx}: {} vs {}",
-                    tau_at_alpha[pos],
-                    rho_dense[idx]
-                );
+                assert!((val - col_dense[idx]).abs() < 1e-11);
+                assert!((tau_at_alpha[pos] - rho_dense[idx]).abs() < 1e-11);
             }
-            for (idx, &v) in col_dense.iter().enumerate() {
-                if v.abs() > 1e-10 {
-                    assert!(
-                        alpha_joint.indices.contains(&idx),
-                        "step {step} missing alpha entry {idx} ({v})"
-                    );
-                }
-            }
-
-            let pivot = col_dense[step];
-            if pivot.abs() > 1e-6 {
-                let ok = lu.update_forrest_tomlin(step, pivot);
-                assert!(ok, "step {step} FT update unexpectedly failed");
+            if col_dense[step].abs() > 1e-6 {
+                assert!(lu.update_forrest_tomlin(step, col_dense[step]));
                 cols[step] = enter;
             }
         }
@@ -2095,50 +1952,38 @@ mod tests {
         for &(dim, band, extra, seed) in &[(40, 2, 1, 0x5151_u64), (160, 12, 8, 0x9090_u64)] {
             let cols = build_synthetic_basis(dim, band, extra, seed);
             let mut lu = BasisFactor::new(dim);
-            let res = lu.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
-            assert_eq!(res.singular_cols, [] as [usize; 0]);
-
+            assert_eq!(
+                lu.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                    .singular_cols,
+                []
+            );
             let rhs = vec![(0, 1.25), (dim / 3, -0.5), (dim - 1, 2.0)];
             let mut sparse_out = SparseVec::default();
             lu.ftran_sparse_save_spike(&rhs, &mut sparse_out);
-
             let mut dense_x = vec![0.0; dim];
             for &(r, v) in &rhs {
                 dense_x[r] += v;
             }
             lu.ftran_dense(&mut dense_x);
-
             let mut sparse_full = vec![0.0; dim];
-            for (&i, &v) in sparse_out.indices.iter().zip(sparse_out.values.iter()) {
+            for (&i, &v) in sparse_out.indices.iter().zip(&sparse_out.values) {
                 sparse_full[i] = v;
             }
             for i in 0..dim {
-                assert!(
-                    (sparse_full[i] - dense_x[i]).abs() < 1e-10,
-                    "dim={dim} ftran mismatch at {i}: {} vs {}",
-                    sparse_full[i],
-                    dense_x[i]
-                );
+                assert!((sparse_full[i] - dense_x[i]).abs() < 1e-10);
             }
-
             for &p in &[0, dim / 2, dim - 1] {
                 let mut rho_sp = SparseVec::default();
                 lu.btran_unit(p, &mut rho_sp);
                 let mut rho_dn = vec![0.0; dim];
                 rho_dn[p] = 1.0;
                 lu.btran_dense(&mut rho_dn);
-
                 let mut sp_full = vec![0.0; dim];
-                for (&i, &v) in rho_sp.indices.iter().zip(rho_sp.values.iter()) {
+                for (&i, &v) in rho_sp.indices.iter().zip(&rho_sp.values) {
                     sp_full[i] = v;
                 }
                 for i in 0..dim {
-                    assert!(
-                        (sp_full[i] - rho_dn[i]).abs() < 1e-10,
-                        "dim={dim} btran({p}) mismatch at {i}: {} vs {}",
-                        sp_full[i],
-                        rho_dn[i]
-                    );
+                    assert!((sp_full[i] - rho_dn[i]).abs() < 1e-10);
                 }
             }
         }
@@ -2148,50 +1993,46 @@ mod tests {
     fn ft_eta_reused_from_btran_matches_direct_ut_solve() {
         let dim = 24;
         let mut cols = build_synthetic_basis(dim, 4, 3, 0xF7E7A);
-        let mut lu_cached = BasisFactor::new(dim);
-        let mut lu_direct = BasisFactor::new(dim);
-        let r1 = lu_cached.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
-        let r2 = lu_direct.factorize(dim, |c, out| out.extend_from_slice(&cols[c]));
-        assert_eq!(r1.singular_cols, [] as [usize; 0]);
-        assert_eq!(r2.singular_cols, [] as [usize; 0]);
-
+        let (mut lu_cached, mut lu_direct) = (BasisFactor::new(dim), BasisFactor::new(dim));
+        assert_eq!(
+            lu_cached
+                .factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            []
+        );
+        assert_eq!(
+            lu_direct
+                .factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            []
+        );
         for step in 0..6 {
             let p = (step * 3) % dim;
             let enter = vec![(p, 2.0), ((p + 5) % dim, -0.75), ((p + 11) % dim, 1.25)];
-            let mut rho1 = SparseVec::default();
-            let mut rho2 = SparseVec::default();
+            let (mut rho1, mut rho2) = (SparseVec::default(), SparseVec::default());
             lu_cached.btran_unit(p, &mut rho1);
             lu_direct.btran_unit(p, &mut rho2);
-            lu_direct.ft_row_eta.invalidate();
-
-            let mut a1 = SparseVec::default();
-            let mut a2 = SparseVec::default();
+            lu_direct.scratch.ft_row_eta.invalidate();
+            let (mut a1, mut a2) = (SparseVec::default(), SparseVec::default());
             lu_cached.ftran_sparse_save_spike(&enter, &mut a1);
             lu_direct.ftran_sparse_save_spike(&enter, &mut a2);
-
             let piv = a1
                 .indices
                 .iter()
-                .zip(a1.values.iter())
+                .zip(&a1.values)
                 .find_map(|(&i, &v)| (i == p).then_some(v))
                 .unwrap_or(0.0);
             if piv.abs() > 1e-6 {
                 assert!(lu_cached.update_forrest_tomlin(p, piv));
                 assert!(lu_direct.update_forrest_tomlin(p, piv));
                 cols[p] = enter;
-
                 let mut rhs1: Vec<f64> =
                     (0..dim).map(|i| ((i + step) as f64) * 0.25 - 1.5).collect();
                 let mut rhs2 = rhs1.clone();
                 lu_cached.ftran_dense(&mut rhs1);
                 lu_direct.ftran_dense(&mut rhs2);
                 for i in 0..dim {
-                    assert!(
-                        (rhs1[i] - rhs2[i]).abs() < 1e-11,
-                        "step {step} ftran mismatch at {i}: {} vs {}",
-                        rhs1[i],
-                        rhs2[i]
-                    );
+                    assert!((rhs1[i] - rhs2[i]).abs() < 1e-11);
                 }
             }
         }

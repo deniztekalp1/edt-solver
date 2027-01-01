@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use crate::budget::Budget;
 use crate::lp::dual_simplex::has_infeasible_bounds_slices;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, VarStatus};
@@ -104,7 +102,7 @@ fn solve_lp_dualized_inner(
     let basis_mapped = primal_basis.is_some();
     drop(dualized);
 
-    if budget.is_time_exceeded() || crate::work::stop_reached() || is_cancelled(config) {
+    if budget.is_time_exceeded() || crate::work::stop_reached() || config.is_cancelled() {
         let (solver, sol) =
             finish_stopped(lp, config, LpStatus::TimeLimit, dual_sol.iters, &dual_tel);
         return (solver, sol, basis_mapped, 0);
@@ -165,7 +163,7 @@ fn run_primal_cleanup(
         && primal_basis.is_some()
         && !budget.is_time_exceeded()
         && !crate::work::stop_reached()
-        && !is_cancelled(config)
+        && !config.is_cancelled()
     {
         let retry_iters = config
             .max_iters
@@ -211,14 +209,6 @@ fn finish_stopped(
         telemetry: *telemetry,
     };
     (solver, sol)
-}
-
-fn is_cancelled(config: &LpConfig) -> bool {
-    crate::budget::is_interrupted()
-        || config
-            .cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 fn classify_primal_cols(lp: &LpProblem) -> Option<(Vec<PrimalColKind>, Vec<f64>, usize, usize)> {

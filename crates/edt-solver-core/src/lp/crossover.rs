@@ -1,13 +1,12 @@
-mod basis_init;
-mod dual_push;
-mod primal_push;
+//! Barrier-to-Simplex crossover: initial basis matching, superbasic primal/dual push,
+//! and certified Dual Simplex vertex cleanup.
+
 mod push;
 
 use std::sync::atomic::Ordering;
 
 use crate::budget::Budget;
-use crate::lp::barrier::{BarrierConfig, BarrierStatus, solve_barrier};
-use crate::lp::barrier_std::BarrierPoint;
+use crate::lp::barrier::{BarrierConfig, BarrierPoint, BarrierStatus, solve_barrier};
 use crate::lp::cholesky::DEFAULT_MAX_FACTOR_NNZ;
 use crate::lp::model::ScaledLpModel;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, VarStatus};
@@ -15,6 +14,8 @@ use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpSta
 use self::push::{crossover_push_work_cap, push_crossover_basis};
 
 const BARRIER_USABLE_ERR: f64 = 1e-2;
+const FIXED_TOL: f64 = 1e-12;
+const MATCH_PIVOT_REL_TOL: f64 = 1e-3;
 
 /// Constructs a vertex-ready starting [`Basis`] from an interior-point [`BarrierPoint`]
 /// via scaled matching, LU singularity repair, and primal/dual superbasic push.
@@ -38,9 +39,6 @@ pub fn build_crossover_basis(lp: &LpProblem, point: &BarrierPoint) -> Basis {
 }
 
 /// Solves an LP using Barrier IPM + Crossover to a Dual Simplex vertex basis with certified `safe_dual_bound`.
-///
-/// Falls back cleanly to Dual Simplex from scratch if Barrier hits numerical trouble,
-/// factor memory limits, or non-convergence.
 #[must_use]
 pub fn solve_lp_barrier_with_crossover(
     lp: &LpProblem,
@@ -69,10 +67,11 @@ fn crossover_budget(config: &LpConfig) -> Budget {
 }
 
 fn barrier_work_cap(lp: &LpProblem) -> u64 {
-    let base = (lp.row_vals.len() as u64)
+    (lp.row_vals.len() as u64)
         .saturating_add((lp.num_rows + lp.num_cols) as u64)
-        .max(1_000);
-    base.saturating_mul(200_000).max(50_000_000_000)
+        .max(1_000)
+        .saturating_mul(200_000)
+        .max(50_000_000_000)
 }
 
 #[must_use]
@@ -91,13 +90,12 @@ pub(crate) fn solve_lp_barrier_with_crossover_and_point(
     }
 
     let budget = crossover_budget(config);
-    let bar_budget = budget.sub_budget_with_work(config.time_limit_s, barrier_work_cap(lp));
     let bar_cfg = BarrierConfig {
         max_iters: 80,
         tol: 1e-8,
         max_factor_nnz: DEFAULT_MAX_FACTOR_NNZ,
         use_scaling: config.use_scaling,
-        budget: bar_budget,
+        budget: budget.sub_budget_with_work(config.time_limit_s, barrier_work_cap(lp)),
         cancel_flag: config.cancel_flag.clone(),
     };
 
@@ -105,9 +103,11 @@ pub(crate) fn solve_lp_barrier_with_crossover_and_point(
     let bar = solve_barrier(lp, &bar_cfg);
     profiler.record(ProfileComponent::RootLpBarrier, bar_mark);
     if bar.status == BarrierStatus::TimeLimit && (budget.is_stopped() || is_cancelled(config)) {
-        let solver = DualSimplexSolver::new(lp, config.use_scaling);
-        let sol = time_limit_solution(lp);
-        return (solver, sol, bar.point.map(|p| p.primal));
+        return (
+            DualSimplexSolver::new(lp, config.use_scaling),
+            time_limit_solution(lp),
+            bar.point.map(|p| p.primal),
+        );
     }
 
     let max_err = bar
@@ -219,6 +219,234 @@ fn time_limit_solution(lp: &LpProblem) -> LpSolution {
         iters: 0,
         telemetry: crate::stats::LpTelemetry::for_solve(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Initial basis matching from an interior-point barrier solution
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn is_fixed_bounds(lb: f64, ub: f64) -> bool {
+    lb.is_finite() && ub.is_finite() && (ub - lb).abs() <= FIXED_TOL
+}
+
+#[inline]
+fn bound_dist(val: f64, lb: f64, ub: f64) -> f64 {
+    let d_lo = if lb.is_finite() {
+        (val - lb).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    let d_hi = if ub.is_finite() {
+        (ub - val).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    d_lo.min(d_hi)
+}
+
+fn dual_consistent_nonbasic_status(
+    val: f64,
+    lb: f64,
+    ub: f64,
+    rc: f64,
+    dual_tol: f64,
+) -> VarStatus {
+    match (lb.is_finite(), ub.is_finite()) {
+        (true, true) if (ub - lb).abs() <= FIXED_TOL => VarStatus::FIXED,
+        (true, true) if rc > dual_tol => VarStatus::AT_LOWER,
+        (true, true) if rc < -dual_tol => VarStatus::AT_UPPER,
+        (true, true) => {
+            let (d_lo, d_hi) = ((val - lb).abs(), (ub - val).abs());
+            if d_lo + 1e-8 < d_hi {
+                VarStatus::AT_LOWER
+            } else if d_hi + 1e-8 < d_lo || rc < 0.0 {
+                VarStatus::AT_UPPER
+            } else {
+                VarStatus::AT_LOWER
+            }
+        }
+        (true, false) => VarStatus::AT_LOWER,
+        (false, true) => VarStatus::AT_UPPER,
+        (false, false) => VarStatus::ZERO,
+    }
+}
+
+fn match_initial_basis_rows(model: &ScaledLpModel, x: &[f64], rc: &[f64]) -> Vec<Option<usize>> {
+    let (n, m) = (model.num_cols(), model.num_rows());
+    let (lb, ub, max_c) = (model.base_lb(), model.base_ub(), model.base_max_abs_cost());
+    let mut row_owner: Vec<Option<usize>> = vec![None; m];
+    let mut assigned = 0usize;
+
+    let rc_face_tol = 1e-5 * max_c;
+    for (r, slot) in row_owner.iter_mut().enumerate() {
+        let v = n + r;
+        if !is_fixed_bounds(lb[v], ub[v])
+            && bound_dist(x[v], lb[v], ub[v]) > 1e-6 * (1.0 + x[v].abs())
+            && rc[v].abs() <= rc_face_tol
+        {
+            *slot = Some(v);
+            assigned += 1;
+        }
+    }
+
+    if assigned < m {
+        let mut candidates = Vec::with_capacity(n + m);
+        for v in 0..(n + m) {
+            if v >= n && row_owner[v - n].is_some() {
+                continue;
+            }
+            if let Some(w) = score_scaled_var(x[v], lb[v], ub[v], rc[v], max_c) {
+                candidates.push((v, w));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        match_remaining_rows(model, &candidates, &mut row_owner, assigned);
+    }
+    row_owner
+}
+
+fn score_scaled_var(val: f64, lb: f64, ub: f64, rc: f64, max_c: f64) -> Option<f64> {
+    if is_fixed_bounds(lb, ub) {
+        return None;
+    }
+    if !lb.is_finite() && !ub.is_finite() {
+        return Some(1e18);
+    }
+    let dist = bound_dist(val, lb, ub) / (1.0 + val.abs());
+    let rc_mag = rc.abs() / max_c.max(1.0);
+    Some((dist + 1e-12) / (rc_mag + 1e-12))
+}
+
+fn match_remaining_rows(
+    model: &ScaledLpModel,
+    candidates: &[(usize, f64)],
+    row_owner: &mut [Option<usize>],
+    mut assigned: usize,
+) {
+    let (n, m) = (model.num_cols(), model.num_rows());
+    let (row_max_a, col_max_a) = compute_scaled_matrix_scales(model);
+    let (mut visited, mut stamp) = (vec![0u32; m], 0u32);
+
+    for &(v, weight) in candidates {
+        if assigned == m {
+            break;
+        }
+        if v >= n {
+            if row_owner[v - n].is_none() {
+                row_owner[v - n] = Some(v);
+                assigned += 1;
+            }
+            continue;
+        }
+        if let Some(best_r) = find_best_free_row_scaled(model, v, row_owner, &row_max_a, &col_max_a)
+        {
+            row_owner[best_r] = Some(v);
+            assigned += 1;
+        } else if weight > 10.0 {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                visited.fill(0);
+                stamp = 1;
+            }
+            let mut budget = 64usize;
+            if augment_dfs_scaled(
+                model,
+                v,
+                row_owner,
+                &col_max_a,
+                &mut visited,
+                stamp,
+                &mut budget,
+            ) {
+                assigned += 1;
+            }
+        }
+    }
+}
+
+fn compute_scaled_matrix_scales(model: &ScaledLpModel) -> (Vec<f64>, Vec<f64>) {
+    let max_abs_slices = |starts: &[usize], vals: &[f64], len: usize| -> Vec<f64> {
+        (0..len)
+            .map(|i| {
+                vals[starts[i]..starts[i + 1]]
+                    .iter()
+                    .fold(1e-12_f64, |acc, &v| acc.max(v.abs()))
+            })
+            .collect()
+    };
+    (
+        max_abs_slices(model.row_starts(), model.row_vals(), model.num_rows()),
+        max_abs_slices(model.col_starts(), model.col_vals(), model.num_cols()),
+    )
+}
+
+fn find_best_free_row_scaled(
+    model: &ScaledLpModel,
+    col: usize,
+    row_owner: &[Option<usize>],
+    row_max_a: &[f64],
+    col_max_a: &[f64],
+) -> Option<usize> {
+    let min_piv = MATCH_PIVOT_REL_TOL * col_max_a[col];
+    let (col_starts, col_rows, col_vals) = (model.col_starts(), model.col_rows(), model.col_vals());
+    let row_starts = model.row_starts();
+    let mut best: Option<(usize, f64)> = None;
+    for pos in col_starts[col]..col_starts[col + 1] {
+        let r = col_rows[pos];
+        let a = col_vals[pos].abs();
+        if row_owner[r].is_some() || a < min_piv {
+            continue;
+        }
+        let deg = (row_starts[r + 1] - row_starts[r]).max(1) as f64;
+        let score = (a / row_max_a[r]) / deg.sqrt();
+        if best.is_none_or(|(br, bs)| score > bs || (score.to_bits() == bs.to_bits() && r < br)) {
+            best = Some((r, score));
+        }
+    }
+    best.map(|(r, _)| r)
+}
+
+fn augment_dfs_scaled(
+    model: &ScaledLpModel,
+    col: usize,
+    row_owner: &mut [Option<usize>],
+    col_max_a: &[f64],
+    visited: &mut [u32],
+    stamp: u32,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    let min_piv = MATCH_PIVOT_REL_TOL * col_max_a[col];
+    let (col_starts, col_rows, col_vals) = (model.col_starts(), model.col_rows(), model.col_vals());
+    let n = model.num_cols();
+    for pos in col_starts[col]..col_starts[col + 1] {
+        let r = col_rows[pos];
+        if visited[r] == stamp || col_vals[pos].abs() < min_piv {
+            continue;
+        }
+        visited[r] = stamp;
+        *budget = budget.saturating_sub(1);
+        match row_owner[r] {
+            None => {
+                row_owner[r] = Some(col);
+                return true;
+            }
+            Some(owner) if owner < n => {
+                if augment_dfs_scaled(model, owner, row_owner, col_max_a, visited, stamp, budget) {
+                    row_owner[r] = Some(col);
+                    return true;
+                }
+            }
+            Some(_) => {}
+        }
+        if *budget == 0 {
+            return false;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -11,48 +11,57 @@ use std::sync::Arc;
 use crate::lp::LpProblem;
 use crate::problem::ObjSense;
 
-/// Immutable LP problem data and Ruiz-scaled sparse CSC/CSR matrices (`A_hat = R A C`).
 #[derive(Debug, Clone)]
-pub struct ScaledLpModel {
-    orig_sense: ObjSense,
+struct OrigModel {
+    sense: ObjSense,
     min_obj_offset: f64,
     trivially_infeasible: bool,
+    obj: Vec<f64>,
+    col_lb: Vec<f64>,
+    col_ub: Vec<f64>,
+    row_lhs: Vec<f64>,
+    row_rhs: Vec<f64>,
+    all_vals_finite_nz: bool,
+    nonzero_obj_cols: Vec<u32>,
+}
 
-    orig_obj: Vec<f64>,
-    orig_col_lb: Vec<f64>,
-    orig_col_ub: Vec<f64>,
-    orig_row_lhs: Vec<f64>,
-    orig_row_rhs: Vec<f64>,
+#[derive(Debug, Clone)]
+struct ScaledCsc {
+    starts: Vec<usize>,
+    rows: Vec<usize>,
+    orig_vals: Vec<f64>,
+    vals: Vec<f64>,
+}
 
+#[derive(Debug, Clone)]
+struct ScaledCsr {
+    starts: Vec<usize>,
+    cols: Vec<u32>,
+    orig_vals: Vec<f64>,
+    vals: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct ScaledBase {
     row_scale: Vec<f64>,
     col_scale: Vec<f64>,
     use_scaling: bool,
+    cost: Vec<f64>,
+    max_abs_cost: f64,
+    lb: Vec<f64>,
+    ub: Vec<f64>,
+}
 
+/// Immutable LP problem data and Ruiz-scaled sparse CSC/CSR matrices (`A_hat = R A C`).
+#[derive(Debug, Clone)]
+pub struct ScaledLpModel {
     num_rows: usize,
     num_cols: usize,
     num_total: usize,
-
-    // Sparse CSC structure (shared by unscaled `orig_col_vals` and scaled `col_vals`).
-    col_starts: Vec<usize>,
-    col_rows: Vec<usize>,
-    orig_col_vals: Vec<f64>,
-    col_vals: Vec<f64>,
-
-    // Sparse CSR matrix (unscaled `orig_row_vals` and Ruiz-scaled `row_vals`).
-    row_starts: Vec<usize>,
-    row_cols: Vec<u32>,
-    orig_row_vals: Vec<f64>,
-    row_vals: Vec<f64>,
-
-    // Unperturbed base scaled costs and initial scaled bounds for `num_total = n + m`.
-    base_cost: Vec<f64>,
-    base_max_abs_cost: f64,
-    base_lb: Vec<f64>,
-    base_ub: Vec<f64>,
-
-    // Immutable metadata for zero-branch safe dual evaluation.
-    all_orig_vals_finite_nz: bool,
-    nonzero_obj_cols: Vec<u32>,
+    orig: OrigModel,
+    csc: ScaledCsc,
+    csr: ScaledCsr,
+    scaled: ScaledBase,
 }
 
 impl LpProblem {
@@ -130,24 +139,24 @@ impl ScaledLpModel {
     pub fn approx_bytes(&self) -> usize {
         let f64_sz = std::mem::size_of::<f64>();
         let usize_sz = std::mem::size_of::<usize>();
-        let vec_f64 = self.orig_obj.len()
-            + self.orig_col_lb.len()
-            + self.orig_col_ub.len()
-            + self.orig_row_lhs.len()
-            + self.orig_row_rhs.len()
-            + self.row_scale.len()
-            + self.col_scale.len()
-            + self.orig_col_vals.len()
-            + self.col_vals.len()
-            + self.row_vals.len()
-            + self.base_cost.len()
-            + self.base_lb.len()
-            + self.base_ub.len();
-        let vec_usize = self.col_starts.len() + self.col_rows.len() + self.row_starts.len();
+        let vec_f64 = self.orig.obj.len()
+            + self.orig.col_lb.len()
+            + self.orig.col_ub.len()
+            + self.orig.row_lhs.len()
+            + self.orig.row_rhs.len()
+            + self.scaled.row_scale.len()
+            + self.scaled.col_scale.len()
+            + self.csc.orig_vals.len()
+            + self.csc.vals.len()
+            + self.csr.vals.len()
+            + self.scaled.cost.len()
+            + self.scaled.lb.len()
+            + self.scaled.ub.len();
+        let vec_usize = self.csc.starts.len() + self.csc.rows.len() + self.csr.starts.len();
         std::mem::size_of::<Self>()
             + vec_f64 * f64_sz
             + vec_usize * usize_sz
-            + (self.row_cols.len() + self.nonzero_obj_cols.len()) * std::mem::size_of::<u32>()
+            + (self.csr.cols.len() + self.orig.nonzero_obj_cols.len()) * std::mem::size_of::<u32>()
     }
 
     /// Constructs a shared immutable [`ScaledLpModel`] with optional power-of-two Ruiz scaling.
@@ -167,7 +176,7 @@ impl ScaledLpModel {
         let row_vals = build_scaled_csr_vals(lp, &row_scale, &col_scale);
         let (base_lb, base_ub, base_cost, base_max_abs_cost) =
             build_base_bounds_and_costs(lp, &row_scale, &col_scale);
-        let all_orig_vals_finite_nz = lp.col_vals.iter().all(|v| v.is_finite() && *v != 0.0)
+        let all_vals_finite_nz = lp.col_vals.iter().all(|v| v.is_finite() && *v != 0.0)
             && lp.row_vals.iter().all(|v| v.is_finite() && *v != 0.0);
         let nonzero_obj_cols: Vec<u32> = lp
             .obj
@@ -177,273 +186,247 @@ impl ScaledLpModel {
             .collect();
 
         Arc::new(Self {
-            orig_sense: lp.orig_sense,
-            min_obj_offset: lp.min_obj_offset,
-            trivially_infeasible: lp.trivially_infeasible,
-            orig_obj: lp.obj.clone(),
-            orig_col_lb: lp.col_lb.clone(),
-            orig_col_ub: lp.col_ub.clone(),
-            orig_row_lhs: lp.row_lhs.clone(),
-            orig_row_rhs: lp.row_rhs.clone(),
-            row_scale,
-            col_scale,
-            use_scaling,
             num_rows,
             num_cols,
             num_total,
-            col_starts: lp.col_starts.clone(),
-            col_rows: lp.col_rows.clone(),
-            orig_col_vals: lp.col_vals.clone(),
-            col_vals,
-            row_starts: lp.row_starts.clone(),
-            row_cols: lp.row_cols.iter().map(|&c| c as u32).collect(),
-            orig_row_vals: lp.row_vals.clone(),
-            row_vals,
-            base_cost,
-            base_max_abs_cost,
-            base_lb,
-            base_ub,
-            all_orig_vals_finite_nz,
-            nonzero_obj_cols,
+            orig: OrigModel {
+                sense: lp.orig_sense,
+                min_obj_offset: lp.min_obj_offset,
+                trivially_infeasible: lp.trivially_infeasible,
+                obj: lp.obj.clone(),
+                col_lb: lp.col_lb.clone(),
+                col_ub: lp.col_ub.clone(),
+                row_lhs: lp.row_lhs.clone(),
+                row_rhs: lp.row_rhs.clone(),
+                all_vals_finite_nz,
+                nonzero_obj_cols,
+            },
+            csc: ScaledCsc {
+                starts: lp.col_starts.clone(),
+                rows: lp.col_rows.clone(),
+                orig_vals: lp.col_vals.clone(),
+                vals: col_vals,
+            },
+            csr: ScaledCsr {
+                starts: lp.row_starts.clone(),
+                cols: lp.row_cols.iter().map(|&c| c as u32).collect(),
+                orig_vals: lp.row_vals.clone(),
+                vals: row_vals,
+            },
+            scaled: ScaledBase {
+                row_scale,
+                col_scale,
+                use_scaling,
+                cost: base_cost,
+                max_abs_cost: base_max_abs_cost,
+                lb: base_lb,
+                ub: base_ub,
+            },
         })
     }
 
-    /// Original problem objective sense (`Minimize` or `Maximize`).
     #[inline]
     #[must_use]
     pub const fn orig_sense(&self) -> ObjSense {
-        self.orig_sense
+        self.orig.sense
     }
 
-    /// Objective offset in minimization canonical form.
     #[inline]
     #[must_use]
     pub const fn min_obj_offset(&self) -> f64 {
-        self.min_obj_offset
+        self.orig.min_obj_offset
     }
 
-    /// Whether an empty row was already infeasible during LP construction.
     #[inline]
     #[must_use]
     pub const fn trivially_infeasible(&self) -> bool {
-        self.trivially_infeasible
+        self.orig.trivially_infeasible
     }
 
-    /// Whether Ruiz equilibration scaling was requested when building this model.
     #[inline]
     #[must_use]
     pub const fn use_scaling(&self) -> bool {
-        self.use_scaling
+        self.scaled.use_scaling
     }
 
-    /// Number of linear constraint rows `m`.
     #[inline]
     #[must_use]
     pub const fn num_rows(&self) -> usize {
         self.num_rows
     }
 
-    /// Number of structural columns `n`.
     #[inline]
     #[must_use]
     pub const fn num_cols(&self) -> usize {
         self.num_cols
     }
 
-    /// Total simplex variables `n + m` (structural columns plus logical row slacks).
     #[inline]
     #[must_use]
     pub const fn num_total(&self) -> usize {
         self.num_total
     }
 
-    /// Number of stored matrix nonzeros.
     #[inline]
     #[must_use]
     pub fn nnz(&self) -> usize {
-        self.row_vals.len()
+        self.csr.vals.len()
     }
 
-    /// Unscaled minimization-canonical objective coefficients (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn orig_obj(&self) -> &[f64] {
-        &self.orig_obj
+        &self.orig.obj
     }
 
-    /// Initial unscaled structural lower bounds (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn orig_col_lb(&self) -> &[f64] {
-        &self.orig_col_lb
+        &self.orig.col_lb
     }
 
-    /// Initial unscaled structural upper bounds (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn orig_col_ub(&self) -> &[f64] {
-        &self.orig_col_ub
+        &self.orig.col_ub
     }
 
-    /// Unscaled constraint lower bounds `row_lhs` (`len == num_rows`).
     #[inline]
     #[must_use]
     pub fn orig_row_lhs(&self) -> &[f64] {
-        &self.orig_row_lhs
+        &self.orig.row_lhs
     }
 
-    /// Unscaled constraint upper bounds `row_rhs` (`len == num_rows`).
     #[inline]
     #[must_use]
     pub fn orig_row_rhs(&self) -> &[f64] {
-        &self.orig_row_rhs
+        &self.orig.row_rhs
     }
 
-    /// Unscaled CSC nonzero values (aligned with [`Self::col_starts`] and [`Self::col_rows`]).
     #[inline]
     #[must_use]
     pub fn orig_col_vals(&self) -> &[f64] {
-        &self.orig_col_vals
+        &self.csc.orig_vals
     }
 
-    /// Unscaled CSR nonzero values (aligned with [`Self::row_starts`] and [`Self::row_cols`]).
     #[inline]
     #[must_use]
     pub fn orig_row_vals(&self) -> &[f64] {
-        &self.orig_row_vals
+        &self.csr.orig_vals
     }
 
-    /// Power-of-two Ruiz row scaling factors `R` (`len == num_rows`).
     #[inline]
     #[must_use]
     pub fn row_scale(&self) -> &[f64] {
-        &self.row_scale
+        &self.scaled.row_scale
     }
 
-    /// Power-of-two Ruiz column scaling factors `C` (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn col_scale(&self) -> &[f64] {
-        &self.col_scale
+        &self.scaled.col_scale
     }
 
-    /// CSC column pointer array (`len == num_cols + 1`).
     #[inline]
     #[must_use]
     pub fn col_starts(&self) -> &[usize] {
-        &self.col_starts
+        &self.csc.starts
     }
 
-    /// CSC row index array (`len == nnz`).
     #[inline]
     #[must_use]
     pub fn col_rows(&self) -> &[usize] {
-        &self.col_rows
+        &self.csc.rows
     }
 
-    /// Ruiz-scaled CSC nonzero values `A_hat = R A C` (`len == nnz`).
     #[inline]
     #[must_use]
     pub fn col_vals(&self) -> &[f64] {
-        &self.col_vals
+        &self.csc.vals
     }
 
-    /// CSR row pointer array (`len == num_rows + 1`).
     #[inline]
     #[must_use]
     pub fn row_starts(&self) -> &[usize] {
-        &self.row_starts
+        &self.csr.starts
     }
 
-    /// CSR column index array (`len == nnz`, 32-bit indices for half memory traffic).
     #[inline]
     #[must_use]
     pub fn row_cols(&self) -> &[u32] {
-        &self.row_cols
+        &self.csr.cols
     }
 
-    /// Ruiz-scaled CSR nonzero values `A_hat = R A C` (`len == nnz`).
     #[inline]
     #[must_use]
     pub fn row_vals(&self) -> &[f64] {
-        &self.row_vals
+        &self.csr.vals
     }
 
-    /// Unperturbed scaled simplex costs for all `num_total = n + m` variables.
     #[inline]
     #[must_use]
     pub fn base_cost(&self) -> &[f64] {
-        &self.base_cost
+        &self.scaled.cost
     }
 
-    /// Unperturbed scaled structural objective coefficients (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn scaled_obj(&self) -> &[f64] {
-        &self.base_cost[..self.num_cols]
+        &self.scaled.cost[..self.num_cols]
     }
 
-    /// `max(1.0, ||scaled_obj||_inf)` used for scaling dual tolerances and perturbations.
     #[inline]
     #[must_use]
     pub const fn base_max_abs_cost(&self) -> f64 {
-        self.base_max_abs_cost
+        self.scaled.max_abs_cost
     }
 
-    /// Initial scaled lower bounds for all `num_total = n + m` variables.
     #[inline]
     #[must_use]
     pub fn base_lb(&self) -> &[f64] {
-        &self.base_lb
+        &self.scaled.lb
     }
 
-    /// Initial scaled upper bounds for all `num_total = n + m` variables.
     #[inline]
     #[must_use]
     pub fn base_ub(&self) -> &[f64] {
-        &self.base_ub
+        &self.scaled.ub
     }
 
-    /// Whether every unscaled matrix entry in CSC/CSR is finite and nonzero.
     #[inline]
     #[must_use]
     pub const fn all_orig_vals_finite_nz(&self) -> bool {
-        self.all_orig_vals_finite_nz
+        self.orig.all_vals_finite_nz
     }
 
-    /// Structural column indices whose unscaled objective coefficient is nonzero or non-finite.
     #[inline]
     #[must_use]
     pub fn nonzero_obj_cols(&self) -> &[u32] {
-        &self.nonzero_obj_cols
+        &self.orig.nonzero_obj_cols
     }
 
-    /// Initial scaled structural lower bounds (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn scaled_col_lb(&self) -> &[f64] {
-        &self.base_lb[..self.num_cols]
+        &self.scaled.lb[..self.num_cols]
     }
 
-    /// Initial scaled structural upper bounds (`len == num_cols`).
     #[inline]
     #[must_use]
     pub fn scaled_col_ub(&self) -> &[f64] {
-        &self.base_ub[..self.num_cols]
+        &self.scaled.ub[..self.num_cols]
     }
 
-    /// Scaled constraint lower bounds `R * row_lhs` (`len == num_rows`).
     #[inline]
     #[must_use]
     pub fn scaled_row_lhs(&self) -> &[f64] {
-        &self.base_lb[self.num_cols..]
+        &self.scaled.lb[self.num_cols..]
     }
 
-    /// Scaled constraint upper bounds `R * row_rhs` (`len == num_rows`).
     #[inline]
     #[must_use]
     pub fn scaled_row_rhs(&self) -> &[f64] {
-        &self.base_ub[self.num_cols..]
+        &self.scaled.ub[self.num_cols..]
     }
 }
 
@@ -637,28 +620,12 @@ mod tests {
         LpProblem::from_mip(&prob, None, None)
     }
 
-    #[test]
-    fn from_lp_builds_consistent_power_of_two_scaled_csc_and_csr() {
-        let lp = sample_ill_conditioned_lp();
-        let model = ScaledLpModel::from_lp(&lp);
-
-        assert_eq!(model.orig_sense(), ObjSense::Minimize);
-        assert!((model.min_obj_offset() - 2.5).abs() < 1e-15);
-        assert!(!model.trivially_infeasible());
-        assert!(model.use_scaling());
-        assert_eq!(model.num_rows(), 2);
-        assert_eq!(model.num_cols(), 2);
-        assert_eq!(model.num_total(), 4);
-        assert_eq!(model.nnz(), 4);
-
-        // Every Ruiz factor must be an exact power of two.
+    fn assert_scaled_matrices_match_ruiz(lp: &LpProblem, model: &ScaledLpModel) {
         for &s in model.row_scale().iter().chain(model.col_scale().iter()) {
             assert!(s.is_finite() && s > 0.0);
             let exp = s.log2();
             assert!((exp - exp.round()).abs() < 1e-15, "non-pow2 scale {s}");
         }
-
-        // Verify CSC and CSR scaled values agree with R * A * C.
         for c in 0..model.num_cols() {
             let cs = model.col_scale()[c];
             for pos in model.col_starts()[c]..model.col_starts()[c + 1] {
@@ -679,8 +646,23 @@ mod tests {
                 assert_eq!(scaled_v.to_bits(), expected.to_bits());
             }
         }
+    }
 
-        // Verify scaled objective & bounds slices.
+    #[test]
+    fn from_lp_builds_consistent_power_of_two_scaled_csc_and_csr() {
+        let lp = sample_ill_conditioned_lp();
+        let model = ScaledLpModel::from_lp(&lp);
+
+        assert_eq!(model.orig_sense(), ObjSense::Minimize);
+        assert!((model.min_obj_offset() - 2.5).abs() < 1e-15);
+        assert!(!model.trivially_infeasible());
+        assert!(model.use_scaling());
+        assert_eq!(model.num_rows(), 2);
+        assert_eq!(model.num_cols(), 2);
+        assert_eq!(model.num_total(), 4);
+        assert_eq!(model.nnz(), 4);
+        assert_scaled_matrices_match_ruiz(&lp, &model);
+
         assert_eq!(model.scaled_obj().len(), 2);
         assert_eq!(model.scaled_col_lb().len(), 2);
         assert_eq!(model.scaled_col_ub().len(), 2);
