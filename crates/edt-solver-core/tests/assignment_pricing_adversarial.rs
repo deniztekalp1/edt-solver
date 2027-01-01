@@ -242,8 +242,7 @@ fn partial_coverage_never_certifies_global_dual_bound_and_solves_soundly() {
     assert!(rep.is_some());
     if let Some(r) = rep {
         assert_eq!(r.detected_coverage, ModelCoverage::Partial);
-        assert_eq!(r.best_cert_lb_q, None);
-        assert_eq!(r.best_cert_min_dual, None);
+        assert_eq!(r.certified_dual, None);
         assert_eq!(r.stage, AssignPricingStage::HandedOffToSearch);
     }
 

@@ -1,15 +1,10 @@
 use crate::budget::Budget;
-use crate::problem::{MipProblem, RowSense};
 use crate::reformulate::rational::Rat128;
-use crate::row_activity::{compute_row_activity, implied_var_bounds};
-use crate::search::heuristics::verify_original_solution;
 use crate::search::target_reform_detect::{
     AggregateCert, CommonTargetModel, FixedLocalVar, LocalLeRow, MAX_BLOCK_VARS, TargetBlock,
-    TargetDir, checked_binom_u128, is_integer_col,
+    TargetDir, checked_binom_u128,
 };
 use crate::search::target_reform_search::{MergedCross, merge_cross_rows};
-use crate::solve::{SolveConfig, solve_mip};
-use crate::toggles::{Component, SolverToggles};
 use crate::types::SplitMix64;
 use std::collections::BTreeMap;
 
@@ -18,9 +13,6 @@ const MAX_EVAL_CANDS_PER_STEP: usize = 4_096;
 const REPAIR_RESTARTS: usize = 12;
 const REPAIR_MAX_STEPS: usize = 500;
 const REPAIR_STAGNATION_LIMIT: usize = 20;
-const FBBT_MAX_PASSES: usize = 64;
-const LIFT_SUBMIP_WORK_CAP: u64 = 2_000_000;
-const LIFT_SUBMIP_TIME_CAP_S: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BlockPattern {
@@ -101,6 +93,55 @@ struct ExactRref {
     z_mat: Vec<Vec<Rat128>>,
 }
 
+struct WorkTick {
+    acc: u64,
+    batch: u64,
+    budget: Budget,
+}
+
+impl WorkTick {
+    const fn new(budget: Budget, batch: u64) -> Self {
+        Self {
+            acc: 0,
+            batch,
+            budget,
+        }
+    }
+    fn charge(&mut self, delta: u64) -> bool {
+        self.acc += delta;
+        if self.acc >= self.batch {
+            crate::work::add(self.acc);
+            self.acc = 0;
+            return !self.budget.is_stopped();
+        }
+        true
+    }
+    fn add_only(&mut self, delta: u64) {
+        self.acc += delta;
+        if self.acc >= self.batch {
+            crate::work::add(self.acc);
+            self.acc = 0;
+        }
+    }
+}
+
+impl Drop for WorkTick {
+    fn drop(&mut self) {
+        if self.acc > 0 {
+            crate::work::add(self.acc);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn eval_mask_terms(terms: &[(u8, i64)], mask: u64) -> i128 {
+    terms
+        .iter()
+        .filter(|&&(l, _)| ((mask >> u32::from(l)) & 1) != 0)
+        .map(|&(_, c)| i128::from(c))
+        .sum()
+}
+
 fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Option<ExactRref> {
     let (m, width) = (cert.rows.len(), n_w + cert.rows.len());
     let mut mat = vec![vec![Rat128::ZERO; width]; m];
@@ -112,11 +153,11 @@ fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Optio
         }
         mat[r_idx][n_w + r_idx] = Rat128::ONE;
     }
-    let (mut pivot_cols, mut is_pivot, mut piv_row, mut work_acc) = (
+    let (mut pivot_cols, mut is_pivot, mut piv_row, mut tick) = (
         Vec::with_capacity(n_w.min(m)),
         vec![false; n_w],
         0usize,
-        0_u64,
+        WorkTick::new(budget, 256),
     );
     for col in 0..n_w {
         let Some(p) = (piv_row < m)
@@ -132,7 +173,7 @@ fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Optio
                 *cell = cell.checked_div(lead)?;
             }
         }
-        work_acc += (width - col) as u64;
+        let mut step_work = (width - col) as u64;
         for r in 0..m {
             if r == piv_row || mat[r][col].is_zero() {
                 continue;
@@ -151,19 +192,12 @@ fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Optio
                     tgt_s[j] = tgt_s[j].checked_sub(factor.checked_mul(piv_s[j])?)?;
                 }
             }
-            work_acc += (width - col) as u64;
+            step_work += (width - col) as u64;
         }
-        if work_acc >= 256 {
-            crate::work::add(work_acc);
-            work_acc = 0;
-            (!budget.is_stopped()).then_some(())?;
-        }
+        tick.charge(step_work).then_some(())?;
         pivot_cols.push(col);
         is_pivot[col] = true;
         piv_row += 1;
-    }
-    if work_acc > 0 {
-        crate::work::add(work_acc);
     }
     let rank = pivot_cols.len();
     let free_cols: Vec<usize> = (0..n_w).filter(|&c| !is_pivot[c]).collect();
@@ -184,14 +218,8 @@ fn compute_exact_rref(n_w: usize, cert: &AggregateCert, budget: Budget) -> Optio
 }
 
 fn pattern_satisfies_local_le(mask: u64, rows: &[LocalLeRow]) -> bool {
-    rows.iter().all(|row| {
-        row.terms
-            .iter()
-            .filter(|&&(loc, _)| ((mask >> u32::from(loc)) & 1) != 0)
-            .map(|&(_, coeff)| i128::from(coeff))
-            .sum::<i128>()
-            <= i128::from(row.rhs)
-    })
+    rows.iter()
+        .all(|row| eval_mask_terms(&row.terms, mask) <= i128::from(row.rhs))
 }
 
 struct EnumCtx<'a> {
@@ -203,22 +231,16 @@ struct EnumCtx<'a> {
     s_sign: i64,
     target: i64,
     masks: [u64; 4], // [fixed_zero, fixed_one, free_zero, free_one]
-    budget: Budget,
-    work_acc: u64,
+    tick: WorkTick,
     aborted: bool,
     patterns: Vec<BlockPattern>,
 }
 
 impl EnumCtx<'_> {
     fn tick(&mut self, delta: u64) -> bool {
-        self.work_acc += delta;
-        if self.work_acc >= 256 {
-            crate::work::add(self.work_acc);
-            self.work_acc = 0;
-            if self.budget.is_stopped() {
-                self.aborted = true;
-                return false;
-            }
+        if !self.tick.charge(delta) {
+            self.aborted = true;
+            return false;
         }
         true
     }
@@ -462,15 +484,11 @@ pub fn enumerate_block_patterns(
         },
         target,
         masks: [fz, fo, free_zero, free_one],
-        budget,
-        work_acc: 0,
+        tick: WorkTick::new(budget, 256),
         aborted: false,
         patterns: Vec::new(),
     };
     ctx.dfs_slacks(0, slack_budget, &mut zb_vec, &mut Vec::new());
-    if ctx.work_acc > 0 {
-        crate::work::add(ctx.work_acc);
-    }
     if ctx.aborted {
         return PatternEnumResult::Incomplete;
     }
@@ -560,11 +578,15 @@ struct BacktrackGen<'a> {
     var_rows: &'a [Vec<(usize, i64)>],
     order: &'a [usize],
     target: usize,
-    budget: Budget,
-    work_acc: u64,
+    tick: WorkTick,
     aborted: bool,
     capped: bool,
     pool: Vec<BlockPattern>,
+}
+
+#[inline]
+fn branch_min_delta(a: i64, take_one: bool) -> i64 {
+    if take_one { a.max(0) } else { (-a).max(0) }
 }
 
 impl BacktrackGen<'_> {
@@ -578,14 +600,9 @@ impl BacktrackGen<'_> {
             self.capped = self.pool.len() >= MAX_PRIMAL_POOL_PER_SIG;
             return;
         }
-        self.work_acc += 1;
-        if self.work_acc >= 256 {
-            crate::work::add(self.work_acc);
-            self.work_acc = 0;
-            if self.budget.is_stopped() {
-                self.aborted = true;
-                return;
-            }
+        if !self.tick.charge(1) {
+            self.aborted = true;
+            return;
         }
         let loc = self.order[depth];
         let inc = &self.var_rows[loc];
@@ -593,14 +610,13 @@ impl BacktrackGen<'_> {
             if (take_one && ones == self.target)
                 || (!take_one && ones + rem == self.target)
                 || !inc.iter().all(|&(r, a)| {
-                    min_act[r].saturating_add(if take_one { a.max(0) } else { (-a).max(0) })
-                        <= self.rows[r].rhs
+                    min_act[r].saturating_add(branch_min_delta(a, take_one)) <= self.rows[r].rhs
                 })
             {
                 continue;
             }
             for &(r, a) in inc {
-                min_act[r] += if take_one { a.max(0) } else { (-a).max(0) };
+                min_act[r] += branch_min_delta(a, take_one);
             }
             self.dfs(
                 depth + 1,
@@ -609,7 +625,7 @@ impl BacktrackGen<'_> {
                 min_act,
             );
             for &(r, a) in inc {
-                min_act[r] -= if take_one { a.max(0) } else { (-a).max(0) };
+                min_act[r] -= branch_min_delta(a, take_one);
             }
             if self.aborted || self.capped {
                 return;
@@ -659,16 +675,12 @@ fn generate_pool_for_spec(
         var_rows: &var_rows,
         order: &order,
         target: target_u,
-        budget,
-        work_acc: 0,
+        tick: WorkTick::new(budget, 256),
         aborted: false,
         capped: false,
         pool: Vec::new(),
     };
     bt.dfs(0, fixed_ones, fo, &mut min_act);
-    if bt.work_acc > 0 {
-        crate::work::add(bt.work_acc);
-    }
     (bt.pool, bt.capped)
 }
 
@@ -677,15 +689,6 @@ fn cross_row_viol(row: &MergedCross, val: i128) -> i128 {
     row.lhs
         .map_or(0, |lb| lb.saturating_sub(val).max(0))
         .saturating_add(row.rhs.map_or(0, |ub| val.saturating_sub(ub).max(0)))
-}
-
-#[inline]
-fn eval_block_cross_contrib(terms: &[(u8, i64)], mask: u64) -> i128 {
-    terms
-        .iter()
-        .filter(|&&(l, _)| ((mask >> u32::from(l)) & 1) != 0)
-        .map(|&(_, c)| i128::from(c))
-        .sum()
 }
 
 fn pair_sat(u_to_v: &[u64; 64], mut mask_u: u64, mask_v: u64) -> bool {
@@ -778,7 +781,7 @@ impl RepairTables {
         let cv = self.block_cross[w].iter().fold(0_i128, |acc, (c_idx, t)| {
             acc.saturating_add(cross_row_viol(
                 &self.cross_rows[*c_idx],
-                cov_without_w[*c_idx] + eval_block_cross_contrib(t, cm),
+                cov_without_w[*c_idx] + eval_mask_terms(t, cm),
             ))
         });
         let pv = self.block_pairs[w]
@@ -845,13 +848,17 @@ struct RepairState {
 }
 
 impl RepairState {
-    fn replace_block(&mut self, tbl: &RepairTables, w: usize, ni: usize, pat: BlockPattern) {
-        let (om, nm) = (self.chosen[w].mask, pat.mask);
+    fn shift_cov(&mut self, tbl: &RepairTables, w: usize, mask: u64, sign: i128) {
         for (c_idx, t) in &tbl.block_cross[w] {
-            self.cov[*c_idx] += eval_block_cross_contrib(t, nm) - eval_block_cross_contrib(t, om);
+            self.cov[*c_idx] += sign * eval_mask_terms(t, mask);
         }
+    }
+    fn replace_block(&mut self, tbl: &RepairTables, w: usize, ni: usize, pat: BlockPattern) {
+        let old_mask = self.chosen[w].mask;
+        self.shift_cov(tbl, w, old_mask, -1);
         self.chosen_idx[w] = ni;
         self.chosen[w] = pat;
+        self.shift_cov(tbl, w, pat.mask, 1);
     }
 }
 
@@ -864,7 +871,10 @@ fn repair_block_patterns(
     let num_blocks = model.blocks.len();
     (pools.len() == num_blocks && pools.iter().all(|p| !p.is_empty())).then_some(())?;
     let tbl = RepairTables::build(model)?;
-    let (mut rng, mut work_acc) = (SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678), 0_u64);
+    let (mut rng, mut tick) = (
+        SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678),
+        WorkTick::new(budget, 4096),
+    );
     for _ in 0..REPAIR_RESTARTS {
         if budget.is_stopped() {
             break;
@@ -873,18 +883,15 @@ fn repair_block_patterns(
             .map(|w| rng.gen_range(pools[w].len()))
             .collect();
         let chosen: Vec<BlockPattern> = (0..num_blocks).map(|w| pools[w][chosen_idx[w]]).collect();
-        let mut cov = vec![0_i128; tbl.cross_rows.len()];
-        for (w, pat) in chosen.iter().enumerate() {
-            for (c_idx, terms) in &tbl.block_cross[w] {
-                cov[*c_idx] += eval_block_cross_contrib(terms, pat.mask);
-            }
-        }
         let mut st = RepairState {
             chosen_idx,
             chosen,
-            cov,
+            cov: vec![0_i128; tbl.cross_rows.len()],
             tabu: pools.iter().map(|p| vec![0; p.len()]).collect(),
         };
+        for w in 0..num_blocks {
+            st.shift_cov(&tbl, w, st.chosen[w].mask, 1);
+        }
         let (mut best_viol, mut stale) = (i128::MAX, 0usize);
 
         for step in 1..=REPAIR_MAX_STEPS {
@@ -893,14 +900,10 @@ fn repair_block_patterns(
             }
             let (total_viol, viol_blocks) = tbl.eval_violations(&st.cov, &st.chosen);
             if total_viol == 0 {
-                if work_acc > 0 {
-                    crate::work::add(work_acc);
-                }
                 return Some(st.chosen);
             }
             if total_viol < best_viol {
-                best_viol = total_viol;
-                stale = 0;
+                (best_viol, stale) = (total_viol, 0);
             } else {
                 stale += 1;
             }
@@ -927,9 +930,7 @@ fn repair_block_patterns(
                 continue;
             }
             let (old_idx, old_mask) = (st.chosen_idx[w], st.chosen[w].mask);
-            for (c_idx, t) in &tbl.block_cross[w] {
-                st.cov[*c_idx] -= eval_block_cross_contrib(t, old_mask);
-            }
+            st.shift_cov(&tbl, w, old_mask, -1);
             let base_other =
                 total_viol.saturating_sub(tbl.local_viol(w, old_mask, &st.chosen, &st.cov));
             let (best_cand, eval_work) =
@@ -937,195 +938,20 @@ fn repair_block_patterns(
             st.tabu[w][old_idx] = step + 5;
             st.chosen_idx[w] = best_cand;
             st.chosen[w] = pools[w][best_cand];
-            for (c_idx, terms) in &tbl.block_cross[w] {
-                st.cov[*c_idx] += eval_block_cross_contrib(terms, st.chosen[w].mask);
-            }
-            work_acc += eval_work;
-            if work_acc >= 4096 {
-                crate::work::add(work_acc);
-                work_acc = 0;
-            }
+            st.shift_cov(&tbl, w, st.chosen[w].mask, 1);
+            tick.add_only(eval_work);
         }
-    }
-    if work_acc > 0 {
-        crate::work::add(work_acc);
     }
     None
 }
 
-fn run_fast_fbbt_fixpoint(prob: &mut MipProblem, budget: Budget) -> bool {
-    let (mut lb, mut ub): (Vec<f64>, Vec<f64>) = prob.vars.iter().map(|v| (v.lb, v.ub)).unzip();
-    let (mut cols_buf, mut work_acc) = (Vec::new(), 0_u64);
-    for _ in 0..FBBT_MAX_PASSES {
-        if budget.is_stopped() {
-            break;
-        }
-        let mut changed = false;
-        for row in prob
-            .rows
-            .iter()
-            .filter(|r| r.sense != RowSense::Free && !r.cols.is_empty())
-        {
-            work_acc += row.cols.len() as u64;
-            let lhs = match row.sense {
-                RowSense::Ge | RowSense::Eq => row.lhs,
-                RowSense::Le if row.lhs.is_finite() => row.lhs,
-                RowSense::Le | RowSense::Free => f64::NEG_INFINITY,
-            };
-            let rhs = match row.sense {
-                RowSense::Le | RowSense::Eq => row.rhs,
-                RowSense::Ge if row.rhs.is_finite() => row.rhs,
-                RowSense::Ge | RowSense::Free => f64::INFINITY,
-            };
-            cols_buf.clear();
-            cols_buf.extend(row.cols.iter().map(|c| c.as_usize()));
-            let act = compute_row_activity(&cols_buf, &row.vals, &lb, &ub);
-            if (rhs.is_finite() && act.inf_min == 0 && act.fin_min > rhs + 1e-6)
-                || (lhs.is_finite() && act.inf_max == 0 && act.fin_max < lhs - 1e-6)
-            {
-                crate::work::add(work_acc);
-                return false;
-            }
-            if (rhs.is_finite() && act.inf_min <= 1) || (lhs.is_finite() && act.inf_max <= 1) {
-                for (&j, &a) in cols_buf.iter().zip(&row.vals) {
-                    if a != 0.0
-                        && let Some((nl, nu)) = implied_var_bounds(
-                            prob.vars[j].var_type,
-                            act,
-                            lhs,
-                            rhs,
-                            a,
-                            lb[j],
-                            ub[j],
-                        )
-                    {
-                        lb[j] = nl;
-                        ub[j] = nu;
-                        changed = true;
-                        if lb[j] > ub[j] + 1e-6 {
-                            crate::work::add(work_acc);
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        if work_acc >= 4096 {
-            crate::work::add(work_acc);
-            work_acc = 0;
-        }
-        if !changed {
-            break;
-        }
-    }
-    if work_acc > 0 {
-        crate::work::add(work_acc);
-    }
-    for (j, var) in prob.vars.iter_mut().enumerate() {
-        if lb[j] > ub[j] + 1e-6 {
-            return false;
-        }
-        let mid = f64::midpoint(lb[j], ub[j]);
-        var.lb = if lb[j] > ub[j] { mid } else { lb[j] };
-        var.ub = if lb[j] > ub[j] { mid } else { ub[j] };
-    }
-    true
-}
-
 #[must_use]
-pub(crate) fn lift_block_assignment_to_original(
-    prob: &MipProblem,
+pub(crate) fn find_primal_block_patterns(
     model: &CommonTargetModel,
     target: i64,
-    chosen_masks: &[BlockPattern],
-    toggles: &SolverToggles,
     seed: u64,
     budget: Budget,
-) -> Option<Vec<f64>> {
-    (chosen_masks.len() == model.blocks.len() && !budget.is_stopped()).then_some(())?;
-    let mut residual = prob.clone();
-    let fix = |res: &mut MipProblem, col: usize, v: f64| -> Option<()> {
-        (v >= res.vars[col].lb - 1e-9 && v <= res.vars[col].ub + 1e-9).then(|| {
-            res.vars[col].lb = v;
-            res.vars[col].ub = v;
-        })
-    };
-    fix(&mut residual, model.target_col, target as f64)?;
-    for (blk, &pat) in model.blocks.iter().zip(chosen_masks) {
-        for (loc, &col) in blk.cols.iter().enumerate() {
-            fix(&mut residual, col, f64::from(((pat.mask >> loc) & 1) as u8))?;
-        }
-    }
-    run_fast_fbbt_fixpoint(&mut residual, budget).then_some(())?;
-    let cand: Vec<f64> = residual
-        .vars
-        .iter()
-        .map(|var| {
-            let is_int = is_integer_col(var);
-            if (var.ub - var.lb).abs() <= 1e-9 {
-                if is_int { var.lb.round() } else { var.lb }
-            } else if var.lb <= 0.0 && 0.0 <= var.ub {
-                0.0
-            } else if var.lb.is_finite() {
-                if is_int { var.lb.ceil() } else { var.lb }
-            } else if var.ub.is_finite() {
-                if is_int { var.ub.floor() } else { var.ub }
-            } else {
-                0.0
-            }
-        })
-        .collect();
-    if verify_original_solution(prob, &cand).is_some() {
-        return Some(cand);
-    }
-    let rem_s = budget.remaining_secs();
-    let rem_work = budget
-        .work_limit()
-        .map_or(Some(LIFT_SUBMIP_WORK_CAP), |lim| {
-            let r = lim.saturating_sub(crate::work::current());
-            (r > 0).then_some(r.min(LIFT_SUBMIP_WORK_CAP))
-        })?;
-    (!budget.is_stopped() && (budget.is_deterministic() || rem_s > 0.05)).then_some(())?;
-    let mut child_toggles = toggles.without_tree_cuts();
-    for c in [
-        Component::TargetReform,
-        Component::AssignmentPricing,
-        Component::SeparatorDecomp,
-        Component::BlockProjection,
-    ] {
-        child_toggles.disable(c);
-    }
-    let out = solve_mip(
-        &residual,
-        &SolveConfig {
-            time_limit_s: if budget.is_deterministic() {
-                60.0
-            } else {
-                rem_s.min(LIFT_SUBMIP_TIME_CAP_S)
-            },
-            threads: 1,
-            seed: seed.wrapping_add(0x517C_C1B7),
-            deterministic: budget.is_deterministic(),
-            work_limit: Some(rem_work),
-            toggles: child_toggles,
-            ..SolveConfig::default()
-        },
-    );
-    crate::work::add(out.stats.work_units);
-    let sol = out.solution?;
-    verify_original_solution(prob, &sol.values)?;
-    Some(sol.values)
-}
-
-#[must_use]
-pub(crate) fn construct_primal_for_target(
-    prob: &MipProblem,
-    model: &CommonTargetModel,
-    target: i64,
-    toggles: &SolverToggles,
-    seed: u64,
-    budget: Budget,
-) -> Option<Vec<f64>> {
+) -> Option<Vec<BlockPattern>> {
     let (mut unfixed, mut fixed) = (
         BTreeMap::<LocalSigKey, (Vec<BlockPattern>, bool)>::new(),
         BTreeMap::<(LocalSigKey, u64, u64), Vec<BlockPattern>>::new(),
@@ -1161,8 +987,7 @@ pub(crate) fn construct_primal_for_target(
             (!pool.is_empty()).then_some(pool)
         })
         .collect::<Option<_>>()?;
-    let chosen_masks = repair_block_patterns(model, &pools, seed, budget)?;
-    lift_block_assignment_to_original(prob, model, target, &chosen_masks, toggles, seed, budget)
+    repair_block_patterns(model, &pools, seed, budget)
 }
 
 #[cfg(test)]

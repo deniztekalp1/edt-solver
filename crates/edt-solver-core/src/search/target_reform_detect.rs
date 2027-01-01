@@ -295,13 +295,16 @@ pub(crate) fn match_target_row(
 }
 
 #[must_use]
-pub(crate) fn compute_exact_other_box_min(prob: &MipProblem, target_col: usize) -> Option<Rat128> {
+pub(crate) fn compute_exact_box_min_excluding(
+    prob: &MipProblem,
+    mut exclude: impl FnMut(usize) -> bool,
+) -> Option<Rat128> {
     prob.vars
         .iter()
         .enumerate()
         .try_fold(Rat128::ZERO, |sum, (idx, var)| {
             let c_min = to_min_val(prob.obj_sense, var.obj);
-            if idx == target_col || c_min == 0.0 {
+            if exclude(idx) || c_min == 0.0 {
                 return Some(sum);
             }
             let b = if c_min > 0.0 { var.lb } else { var.ub };
@@ -313,6 +316,11 @@ pub(crate) fn compute_exact_other_box_min(prob: &MipProblem, target_col: usize) 
                 })
                 .flatten()
         })
+}
+
+#[must_use]
+pub(crate) fn compute_exact_other_box_min(prob: &MipProblem, target_col: usize) -> Option<Rat128> {
+    compute_exact_box_min_excluding(prob, |idx| idx == target_col)
 }
 
 #[must_use]

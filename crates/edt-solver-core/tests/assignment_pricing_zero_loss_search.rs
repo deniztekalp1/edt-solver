@@ -12,12 +12,12 @@ use edt_solver_core::search::assign_pricing_detect::{
 };
 use edt_solver_core::search::assign_pricing_dp::PricedPattern;
 use edt_solver_core::search::assign_pricing_master::{
-    CgConfig, MasterSolveCfg, build_master_mip_refs, compute_certified_lb,
+    CgConfig, CountCap, MasterLimits, MasterSolveCfg, build_master_mip_refs, compute_certified_lb,
     reconstruct_reduced_solution_refs, run_column_generation, seed_initial_columns,
     solve_master_mip,
 };
 use edt_solver_core::search::assign_pricing_zero_loss::{
-    CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
+    ZeroLossSelection, select_zero_loss_patterns,
 };
 use edt_solver_core::search::assign_pricing_zero_loss_search::{
     MAX_COMPRESSED_JOBS, ZeroLossSearchCfg, ZeroLossSearchResult, search_zero_loss_compressed,
@@ -155,10 +155,12 @@ fn verify_master_solution(
 
 fn master_cfg(seed: u64) -> MasterSolveCfg {
     MasterSolveCfg {
-        time_limit_s: 10.0,
-        work_limit: Some(2_000_000),
-        node_limit: Some(5_000),
-        lp_iter_limit: None,
+        limits: MasterLimits {
+            time_limit_s: 10.0,
+            work: CountCap::Max(2_000_000),
+            nodes: CountCap::Max(5_000),
+            lp_iters: CountCap::Unbounded,
+        },
         deterministic: true,
         seed,
         toggles: SolverToggles::default(),
@@ -461,27 +463,26 @@ fn differential_full_mip_lifting_and_paranoia_verification() {
             assert_eq!(model.coverage, ModelCoverage::Complete);
             let _sess = WorkSession::new(None);
             let cg = run_cg_default(&model, &cfg, 42 + idx as u64);
-            if let (Some(lb_q), Some(pi), Some(rc_stars)) = (
-                cg.best_lb_q,
-                cg.best_pi.as_deref(),
-                cg.best_rc_stars.as_deref(),
-            ) && let ZeroLossSelection::Ready { pools, .. } = select_zero_loss_patterns(
-                &model,
-                cg.pool.patterns_by_type(),
-                CertifiedSnapshot { lb_q, pi, rc_stars },
-            ) && let ZeroLossSearchResult::Found(sol) = search_zero_loss_compressed(
-                &model,
-                &pools,
-                pi,
-                ZeroLossSearchCfg::default(),
-                Budget::unbounded(),
-            ) {
+            if let Some(cert) = cg.best_cert.as_ref()
+                && let ZeroLossSelection::Ready { pools, .. } = select_zero_loss_patterns(
+                    &model,
+                    cg.pool.patterns_by_type(),
+                    cert.as_snapshot(),
+                )
+                && let ZeroLossSearchResult::Found(sol) = search_zero_loss_compressed(
+                    &model,
+                    &pools,
+                    &cert.pi,
+                    ZeroLossSearchCfg::default(),
+                    Budget::unbounded(),
+                )
+            {
                 found_count += 1;
                 let red = reconstruct_reduced_solution_refs(&model, &pools, &sol);
                 assert!(red.is_some());
                 if let Some(rv) = red {
                     let v = verify_original_solution(&prob, &rv);
-                    assert!(v.is_some_and(|x| (x - lb_q.to_f64_down()).abs() < 1e-6));
+                    assert!(v.is_some_and(|x| (x - cert.lb_q.to_f64_down()).abs() < 1e-6));
                 }
             }
         }
@@ -616,18 +617,12 @@ fn step5_tight_budget_stops_inside_compressed_search_without_overshoot_or_step6(
         let _sess = WorkSession::new(None);
         if let Some(m) = detect_assignment_structure(&prob) {
             let cg = run_cg_default(&m, &cfg, 42);
-            if let (Some(lb_q), Some(pi), Some(rc_stars)) = (
-                cg.best_lb_q,
-                cg.best_pi.as_deref(),
-                cg.best_rc_stars.as_deref(),
-            ) && matches!(
-                select_zero_loss_patterns(
-                    &m,
-                    cg.pool.patterns_by_type(),
-                    CertifiedSnapshot { lb_q, pi, rc_stars }
-                ),
-                ZeroLossSelection::Ready { .. }
-            ) {
+            if let Some(cert) = cg.best_cert.as_ref()
+                && matches!(
+                    select_zero_loss_patterns(&m, cg.pool.patterns_by_type(), cert.as_snapshot()),
+                    ZeroLossSelection::Ready { .. }
+                )
+            {
                 selected = Some((prob, work::current()));
                 break;
             }
