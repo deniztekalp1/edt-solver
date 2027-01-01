@@ -8,6 +8,18 @@ use crate::index::ColIdx;
 use crate::lp::LpProblem;
 use crate::problem::{MipProblem, ObjSense};
 
+/// Checks under `--features paranoia` that a node containing a strictly better `debug_sol`
+/// is not pruned by FBBT, LP infeasibility, dual cutoff, or an invalid dual bound.
+pub(crate) fn assert_node_not_pruned(dbg_in_node: bool, context: &str) {
+    #[cfg(feature = "paranoia")]
+    assert!(
+        !dbg_in_node,
+        "PARANOIA: {context} pruned a B&B node containing a strictly better debug_sol"
+    );
+    #[cfg(not(feature = "paranoia"))]
+    let _ = (dbg_in_node, context);
+}
+
 /// Known reference solution `x*` passed via `--debug-solution` during bug hunting.
 #[derive(Debug, Clone)]
 pub struct DebugSolution {

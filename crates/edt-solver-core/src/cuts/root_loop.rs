@@ -3,6 +3,7 @@ use crate::budget::Timer;
 use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
+use crate::cuts::dual_archive::RootDualArchive;
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
 use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
@@ -24,7 +25,6 @@ use crate::cuts::{
 };
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, ReusableLp};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
-use crate::search::root_dual_archive::RootDualArchive;
 use crate::stats::{RootCutStopReason, SubsystemTelemetry};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;

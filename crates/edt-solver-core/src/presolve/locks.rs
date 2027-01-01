@@ -1,8 +1,8 @@
 //! Dual-locking variable fixing, single-lock inequality tightening, VUB binary dual aggregation,
 //! and Shewchuk exact IEEE-754 floating-point expansion arithmetic.
 
+use crate::arith::add_directed;
 use crate::budget::Budget;
-use crate::lp::add_directed;
 use crate::presolve::state::PresolveState;
 use crate::presolve::substitutions::is_exact_int_row_pivot;
 use crate::presolve::{BOUND_TOL, FEAS_TOL};

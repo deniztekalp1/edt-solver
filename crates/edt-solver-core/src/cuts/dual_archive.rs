@@ -1,10 +1,10 @@
 use crate::index::ColIdx;
 use crate::lp::{LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
+use crate::paranoia::assert_node_not_pruned as paranoia_assert_node_not_pruned;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
-use crate::search::BOUND_TOL;
-use crate::search::leaf::paranoia_assert_node_not_pruned;
+use crate::solution::BOUND_TOL;
 
 pub(crate) const MAX_ARCHIVED_DUALS: usize = 6;
 
@@ -650,7 +650,12 @@ mod tests {
     use super::*;
     use crate::lp::{DualSimplexSolver, LpConfig};
     use crate::problem::{ConstraintRow, RowSense, Variable};
-    use crate::search::types::to_min_obj;
+    fn to_min_obj(sense: ObjSense, val: f64) -> f64 {
+        match sense {
+            ObjSense::Minimize => val,
+            ObjSense::Maximize => -val,
+        }
+    }
     use crate::solve::{SolveConfig, solve_mip};
     use crate::stats::SolveStatus;
     use crate::toggles::Component;

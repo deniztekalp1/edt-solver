@@ -12,11 +12,12 @@ use crate::search::submip::{
     FixRateAdapter, SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rens_submip,
     try_rins_submip_with_target,
 };
+use crate::search::telemetry::IncumbentTracker;
 use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
-use crate::search::types::{IncumbentTracker, to_min_obj};
+use crate::search::types::to_min_obj;
 use crate::stats::{HeurPhase, LpTelemetry};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;

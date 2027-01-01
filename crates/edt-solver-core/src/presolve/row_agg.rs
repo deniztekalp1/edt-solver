@@ -11,7 +11,7 @@ use crate::presolve::{
     presolve_mip_with_options,
 };
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType};
-use crate::search::heuristics::verify_original_solution;
+use crate::solution::verify_original_solution;
 use crate::toggles::{Component, SolverToggles};
 use std::cmp::Ordering;
 

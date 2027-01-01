@@ -42,7 +42,6 @@ pub mod polish;
 mod restart;
 pub mod rins_two_round;
 mod root;
-pub(crate) mod root_dual_archive;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
@@ -101,11 +100,11 @@ use crate::search::root_reduction::{
     apply_tree_archived_rc_fixing, try_early_tree_root_reduction,
 };
 use crate::search::symmetry::SymmetryData;
-use crate::search::telemetry::SearchMetrics;
+use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
 use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
 use crate::search::tree_state::DualStagnationTracker;
 use crate::search::types::{
-    BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
+    BoundChange, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
     is_objective_integral, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
@@ -113,14 +112,11 @@ use crate::trace_log::TraceLog;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-const INT_TOL: f64 = 1e-6;
-const SUB_INT_TOL: f64 = 1e-12;
-const BOUND_TOL: f64 = 1e-9;
+const BOUND_TOL: f64 = types::BOUND_TOL;
 const FEAS_TOL: f64 = 1e-6;
 const MAX_PLUNGE_DEPTH: u32 = 10;
 const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
-const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
 const MAX_ROOT_RESTARTS: u32 = 4;
 const MAX_CONFLICT_CLAUSES: usize = 4_096;
 const MAX_CONFLICT_DEPTH: u32 = 256;

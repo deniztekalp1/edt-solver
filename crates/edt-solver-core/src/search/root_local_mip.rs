@@ -23,9 +23,8 @@ use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{root_budget_allows, root_heur_dual, run_root_recorded};
 use crate::search::submip::relative_gap;
-use crate::search::types::{
-    IncumbentTracker, SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice,
-};
+use crate::search::telemetry::IncumbentTracker;
+use crate::search::types::{SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, SolveStatus, TraceEvent};
 use crate::toggles::Component;
 

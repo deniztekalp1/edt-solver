@@ -17,11 +17,11 @@ use crate::search::submip::{
     SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rens_submip,
 };
 use crate::search::submip::{try_crossover_submip, try_rins_submip_with_target};
+use crate::search::telemetry::IncumbentTracker;
 use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
-use crate::search::types::IncumbentTracker;
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::HeurOutcome;
 use crate::stats::LpTelemetry;

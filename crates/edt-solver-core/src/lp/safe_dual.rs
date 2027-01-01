@@ -138,48 +138,7 @@ pub(crate) struct SafeDualColStats {
     pub(crate) exact_cols: u64,
 }
 
-#[inline]
-pub(crate) fn add_directed(a: f64, b: f64, up: bool) -> f64 {
-    let sum = a + b;
-    if !sum.is_finite() {
-        return sum;
-    }
-    let diff = sum - a;
-    let err = (a - (sum - diff)) + (b - diff);
-    match (
-        up,
-        !err.is_finite() || (if up { err > 0.0 } else { err < 0.0 }),
-    ) {
-        (true, true) => sum.next_up(),
-        (false, true) => sum.next_down(),
-        (_, false) => sum,
-    }
-}
-
-#[inline]
-pub(crate) fn term_bound_down(coeff: f64, lb: f64, ub: f64) -> Option<f64> {
-    const NORM_THRESHOLD: f64 = f64::MIN_POSITIVE * ((1u64 << 53) as f64);
-    if !coeff.is_finite() {
-        return None;
-    }
-    if coeff == 0.0 {
-        return Some(0.0);
-    }
-    let b = if coeff > 0.0 { lb } else { ub };
-    if !b.is_finite() {
-        return None;
-    }
-    if b == 0.0 {
-        return Some(0.0);
-    }
-    let p = coeff * b;
-    let out = if p.is_finite() && p.abs() >= NORM_THRESHOLD && coeff.mul_add(b, -p) >= 0.0 {
-        p
-    } else {
-        p.next_down()
-    };
-    (p.is_finite() && out.is_finite()).then_some(out)
-}
+pub(crate) use crate::arith::{add_directed, term_bound_down};
 
 #[inline]
 pub(crate) fn clamp_row_dual(y: f64, lhs: f64, rhs: f64) -> f64 {

@@ -15,6 +15,10 @@ pub struct RowIdx(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
 
+/// Stable identifier of a cut stored in the global cut pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CutId(pub u32);
+
 impl ColIdx {
     #[must_use]
     pub const fn as_usize(self) -> usize {

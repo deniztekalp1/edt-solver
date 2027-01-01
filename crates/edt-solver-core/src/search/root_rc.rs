@@ -2,6 +2,9 @@
 
 use crate::budget::Timer;
 use crate::cuts::CutConfig;
+use crate::cuts::dual_archive::{
+    MultiDualRcFixInput, MultiDualRcOutcome, apply_multi_dual_root_rc_fixing,
+};
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
@@ -18,9 +21,6 @@ use crate::search::obj_prop_clique::{
     run_root_obj_and_clique_rounds,
 };
 use crate::search::root::{RootEnv, RootIterData, RootState};
-use crate::search::root_dual_archive::{
-    MultiDualRcFixInput, MultiDualRcOutcome, apply_multi_dual_root_rc_fixing,
-};
 use crate::search::root_local_mip::run_root_cuts_direct;
 use crate::search::root_reduction::run_root_lp_probing;
 use crate::search::root_reduction::{
@@ -734,7 +734,7 @@ mod tests {
             st.cut
                 .dual_archive
                 .try_record(st.cut.model_generation, &st.reduced, &lp, &sol),
-            crate::search::root_dual_archive::RecordOutcome::Stored(_)
+            crate::cuts::dual_archive::RecordOutcome::Stored(_)
         ));
         assert_eq!(st.cut.dual_archive.len(), 1);
 

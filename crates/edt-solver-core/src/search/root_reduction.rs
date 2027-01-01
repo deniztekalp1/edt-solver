@@ -1,4 +1,5 @@
 use crate::cuts::RootCutCache;
+use crate::cuts::dual_archive::{RootDualArchive, apply_archived_root_rc_to_bounds};
 use crate::index::ColIdx;
 use crate::index::NodeId;
 use crate::lp::LpProblem;
@@ -15,14 +16,14 @@ use crate::search::root::{
     RootCutDualState, RootEnv, RootIterData, RootModel, RootReductionBudget, RootState,
     paranoia_check_root_state,
 };
-use crate::search::root_dual_archive::{RootDualArchive, apply_archived_root_rc_to_bounds};
 use crate::search::root_lp::finish_root_infeasible;
 use crate::search::root_rc::{RestartAction, apply_root_restart_model};
 use crate::search::submip::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::symmetry_orbitope::try_root_symmetry_represolve;
+use crate::search::telemetry::IncumbentTracker;
 use crate::search::telemetry::SearchMetrics;
-use crate::search::types::{IncumbentTracker, detect_exact_obj_lattice};
+use crate::search::types::detect_exact_obj_lattice;
 use crate::search::types::{SearchOutput, round_min_dual, to_min_obj};
 use crate::search::{BOUND_TOL, MAX_ROOT_RESTARTS};
 use crate::search::{TreeEnv, TreeState};

@@ -1,12 +1,12 @@
 //! Conflict-graph clique strengthening, conditional cardinality propagation,
 //! and set-partitioning zero fixing.
 
+use crate::arith::{add_directed, term_bound_down};
 use crate::budget::Budget;
 use crate::conflict_graph::{
     BinLit, BinaryConflictGraph, ConflictScope, ImplicationWork, ImpliedFalseResult,
 };
 use crate::index::ColIdx;
-use crate::lp::safe_dual::{add_directed, term_bound_down};
 use crate::presolve::cliques::is_unfixed_bin01;
 use crate::presolve::state::{PassResult, PresolveState, next_stamp};
 use crate::presolve::{BOUND_TOL, MAX_EXPORTED_BINARY_CONFLICTS};

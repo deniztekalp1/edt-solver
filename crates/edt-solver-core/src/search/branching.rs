@@ -927,11 +927,11 @@ mod tests {
             pv.record(1, BranchDir::Up, hv, 0.5);
 
             let cnt = (i + 1) as u32;
-            if cnt == crate::search::STRONG_BRANCH_RELIABLE_CNT {
+            if cnt == crate::search::types::STRONG_BRANCH_RELIABLE_CNT {
                 assert!(!pv.is_unreliable(&pc, 0));
                 assert!(pv.is_unreliable(&pc, 1));
             }
-            if cnt == crate::search::STRONG_BRANCH_RELIABLE_CNT + 2 {
+            if cnt == crate::search::types::STRONG_BRANCH_RELIABLE_CNT + 2 {
                 assert!(!pv.is_unreliable(&pc, 1));
             }
         }

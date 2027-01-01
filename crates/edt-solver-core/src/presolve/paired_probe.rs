@@ -1,8 +1,8 @@
 //! Paired binary probing for coupled demand-row conflict extraction and contradiction certificates.
 
+use crate::arith::{add_directed, term_bound_down};
 use crate::budget::Budget;
 use crate::index::ColIdx;
-use crate::lp::safe_dual::{add_directed, term_bound_down};
 use crate::presolve::MAX_PROBING_CONFLICTS;
 use crate::presolve::cliques::is_unfixed_bin01;
 use crate::presolve::locks::ExactExpansion;

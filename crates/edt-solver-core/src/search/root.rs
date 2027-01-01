@@ -2,6 +2,7 @@
 
 use crate::budget::{Budget, Timer};
 use crate::conflict_graph::BinaryConflictGraph;
+use crate::cuts::dual_archive::RootDualArchive;
 use crate::cuts::{CutConfig, RootCutCache};
 use crate::lp::{DualSimplexSolver, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
@@ -10,8 +11,7 @@ use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::assign_pricing::run_root_assignment_pricing;
 use crate::search::fbbt::FbbtWork;
-use crate::search::leaf::try_finish_integral_root;
-use crate::search::root_dual_archive::RootDualArchive;
+use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::invoke_root_cuts_with_inter_heur;
 use crate::search::root_local_mip::{
@@ -32,12 +32,12 @@ use crate::search::separator_decomp::run_pre_lp_separator_decomp;
 use crate::search::submip::FixRateAdapter;
 use crate::search::symmetry::SymmetryData;
 use crate::search::target_reform::run_pre_lp_target_reform;
-use crate::search::telemetry::SearchMetrics;
+use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
 use crate::search::types::{
-    IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
-    certified_lattice_optimal, compute_var_locks, detect_exact_obj_lattice,
-    round_min_dual_to_lattice, to_min_obj,
+    ObjLattice, SearchConfig, SearchOutput, SearchProblem, certified_lattice_optimal,
+    compute_var_locks, detect_exact_obj_lattice, round_min_dual_to_lattice, to_min_obj,
 };
+use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
 use std::sync::Arc;
@@ -697,14 +697,266 @@ fn apply_root_cuts_phase(
     None
 }
 
+fn tighten_root_dual(st: &mut RootState<'_, '_>, restart_idx: u32, dual: f64) {
+    let valid_dual = match (restart_idx > 0, st.inc.min_obj()) {
+        (true, Some(bm)) => dual.min(bm),
+        _ => dual,
+    };
+    st.dual.min_dual = st.dual.min_dual.max(valid_dual);
+}
+
+fn finish_root_pruned(
+    st: &mut RootState<'_, '_>,
+    restart_idx: u32,
+    extra_cuts_s: f64,
+    by_bound: bool,
+) -> Option<Box<SearchOutput>> {
+    if by_bound && st.inc.min_obj().is_none() {
+        return None;
+    }
+    st.metrics.cuts_s += extra_cuts_s;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+    if by_bound {
+        st.metrics
+            .telemetry
+            .search
+            .record_bound_prune(crate::stats::BoundPruneSite::LpOpt, 1);
+    } else {
+        st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    }
+    let (status, pb, db, s) = if (by_bound || restart_idx > 0) && st.inc.has_verified_solution() {
+        let (pb, s) = st.inc.take_verified();
+        (SolveStatus::Optimal, pb, pb, s)
+    } else {
+        (SolveStatus::Infeasible, None, None, None)
+    };
+    Some(Box::new(st.metrics.clone().finish(
+        status,
+        pb,
+        db,
+        s,
+        1,
+        st.trace.events(),
+    )))
+}
+
+fn accept_root_leaf(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    vals: Vec<f64>,
+    src: &str,
+) -> bool {
+    st.inc.try_accept(
+        env.orig_problem,
+        vals,
+        crate::index::NodeId(0),
+        src,
+        env.budget,
+        st.trace,
+    )
+}
+
+fn try_finish_integral_root(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    sol: &mut LpSolution,
+    int_vars: &[usize],
+    restart_meta: (u32, f64),
+) -> Option<Box<SearchOutput>> {
+    let (restart_idx, extra_cuts_s) = restart_meta;
+    if !crate::search::types::is_integer_feasible(&sol.primal, int_vars) {
+        return None;
+    }
+    let root_min_dual = crate::search::types::node_safe_dual(
+        sol,
+        f64::NEG_INFINITY,
+        env.orig_problem.obj_sense,
+        env.obj_is_integral,
+    );
+    let leaf_ctx = LeafVerifyCtx {
+        orig_problem: env.orig_problem,
+        reduced: &st.reduced,
+        map: &st.map,
+        lp,
+        int_vars,
+        obj_is_integral: env.obj_is_integral,
+        budget: env.budget,
+        seed: env.config.seed,
+    };
+    let bounds = LeafBounds {
+        lb: &lp.col_lb,
+        ub: &lp.col_ub,
+        safe_min_dual: root_min_dual,
+        primal_bound: st.inc.primal_bound(),
+        min_obj_offset: st.inc.min_obj_offset(),
+    };
+    let orig_vals = match resolve_integral_leaf(
+        &leaf_ctx,
+        bounds,
+        sol,
+        &mut st.metrics.lp_iters,
+        &mut st.metrics.telemetry.lp,
+    ) {
+        IntegralLeafOutcome::Verified(vals) => vals,
+        IntegralLeafOutcome::Infeasible => {
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, false);
+        }
+        IntegralLeafOutcome::PrunedByBound(db) => {
+            tighten_root_dual(st, restart_idx, db);
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
+        }
+        IntegralLeafOutcome::Fractional {
+            lp_sol: tight_sol,
+            incumbent,
+        } => {
+            if let Some(vals) = incumbent {
+                accept_root_leaf(env, st, vals, "root:leaf_repair");
+            }
+            let tight_dual = crate::search::types::node_safe_dual(
+                &tight_sol,
+                root_min_dual,
+                env.orig_problem.obj_sense,
+                env.obj_is_integral,
+            );
+            tighten_root_dual(st, restart_idx, tight_dual);
+            *sol = *tight_sol;
+            return None;
+        }
+        IntegralLeafOutcome::Unresolved {
+            incumbent,
+            safe_min_dual,
+        } => {
+            if let Some(vals) = incumbent {
+                accept_root_leaf(env, st, vals, "root:leaf_repair");
+            }
+            tighten_root_dual(st, restart_idx, safe_min_dual);
+            return None;
+        }
+    };
+    let accepted = accept_root_leaf(env, st, orig_vals, "root:lp_integral");
+    if !(accepted || (restart_idx > 0 && st.inc.has_verified_solution())) {
+        if st.inc.min_obj().is_some() && !st.inc.has_verified_solution() {
+            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
+        }
+        return None;
+    }
+    let (pb, sol_vec) = st.inc.take_verified();
+    let obj = pb.unwrap_or(sol.obj_value);
+    st.metrics.cuts_s += extra_cuts_s;
+    st.metrics.telemetry.search.nodes_integral += 1;
+    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+    if restart_idx == 0 {
+        st.trace.push(TraceEvent::RootBound {
+            dual_bound: obj,
+            elapsed_s: env.budget.elapsed_secs(),
+            work_units: crate::work::current(),
+        });
+        st.trace
+            .seed_dual_bound(to_min_obj(env.orig_problem.obj_sense, obj));
+    }
+    Some(Box::new(st.metrics.clone().finish(
+        SolveStatus::Optimal,
+        Some(obj),
+        Some(obj),
+        sol_vec,
+        1,
+        st.trace.events(),
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::NodeId;
-    use crate::lp::LpMethod;
-    use crate::problem::{ObjSense, Variable};
+    use crate::index::{ColIdx, NodeId};
+    use crate::lp::{LpConfig, LpMethod, solve_lp};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
     use crate::toggles::SolverToggles;
     use crate::types::ExactLpDual;
+
+    #[test]
+    fn try_finish_integral_root_does_not_declare_optimal_without_safe_dual_bound() {
+        let prob = MipProblem::new(
+            "uncertified_root_leaf".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 5.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1e7, 1.0],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let mut sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(crate::search::types::is_integer_feasible(&sol.primal, &[0]));
+        sol.safe_dual_bound = None;
+        sol.obj_value = 5.0;
+
+        let cfg = SearchConfig {
+            time_limit_s: 5.0,
+            seed: 42,
+            threads: 1,
+            verbose: false,
+            enable_strong_branching: false,
+            enable_heuristics: false,
+            max_nodes: None,
+            role: crate::search::SearchRole::SubMip,
+            toggles: SolverToggles::default(),
+            lp_method: LpMethod::DualSimplex,
+            initial_primal_cutoff: None,
+        };
+        let env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: false,
+            obj_lattice: None,
+        };
+        let mut trace_log = crate::trace_log::TraceLog::default();
+        let mut st = RootState {
+            reduced: prob.clone(),
+            map: identity_map(2),
+            init_conflicts: Vec::new(),
+            inc: crate::search::telemetry::IncumbentTracker::default(),
+            metrics: SearchMetrics::start(),
+            trace: &mut trace_log,
+            dual: RootDualState {
+                min_dual: f64::NEG_INFINITY,
+                obj_lattice: None,
+                certified_min_dual: None,
+            },
+            debug_sol: None,
+            cut: RootCutDualState::new(false, None),
+        };
+
+        let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));
+        assert!(
+            out.is_none(),
+            "must not declare Optimal when sol.safe_dual_bound is None and unscaled repair leaves gap open"
+        );
+    }
 
     fn identity_map(n: usize) -> PresolveMap {
         PresolveMap {

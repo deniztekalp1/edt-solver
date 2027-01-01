@@ -11,7 +11,7 @@ use crate::search::conflict_dual::{
 use crate::search::conflict_trail::apply_node_bounds_trailed;
 use crate::search::fbbt::FbbtWork;
 use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
-use crate::search::leaf::{clamp_worker_dual, eval_worker_integral_leaf};
+use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
 use crate::search::node_lp::{convert_node_outcome, solve_node_lp_with_retry};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
 use crate::search::parallel_pool::{
@@ -578,4 +578,111 @@ pub(super) fn eval_virtual_slot(
         profiler: slot_profiler,
         obj_stats: slot_obj_stats,
     }
+}
+
+struct WorkerLeafOut {
+    is_cutoff: bool,
+    int_orig_sol: Option<Vec<f64>>,
+    extra_incumbent: Option<Vec<f64>>,
+    leaf_unresolved: bool,
+}
+
+#[inline]
+fn clamp_worker_dual(snap: &RoundSnapshot, cutoff_tightened: bool, db: f64) -> f64 {
+    if cutoff_tightened || snap.model.root_cutoff_tightened {
+        snap.search
+            .primal_bound
+            .map_or(db, |pb| db.min(pb.min_obj()))
+    } else {
+        db
+    }
+}
+
+fn eval_worker_integral_leaf(
+    st: &StaticTreeData,
+    snap: &RoundSnapshot,
+    node_bounds: (&[f64], &[f64]),
+    lp_sol: &mut LpSolution,
+    objs: (&mut f64, &mut f64),
+    iters: &mut u64,
+    cutoff_tightened: bool,
+) -> Result<WorkerLeafOut, WorkerNodeResult> {
+    let (node_lp_min_obj, node_safe_min_dual) = objs;
+    let leaf_ctx = LeafVerifyCtx {
+        orig_problem: &st.orig_problem,
+        reduced: &st.reduced,
+        map: &st.map,
+        lp: &snap.model.lp_epoch.lp,
+        int_vars: &st.int_vars,
+        obj_is_integral: st.obj_is_integral,
+        budget: snap.policy.budget,
+        seed: st.seed,
+    };
+    let bounds = LeafBounds {
+        lb: node_bounds.0,
+        ub: node_bounds.1,
+        safe_min_dual: *node_safe_min_dual,
+        primal_bound: snap.search.primal_bound,
+        min_obj_offset: snap.search.min_obj_offset,
+    };
+    let mut dummy_tel = LpTelemetry::default();
+    let mut out = WorkerLeafOut {
+        is_cutoff: false,
+        int_orig_sol: None,
+        extra_incumbent: None,
+        leaf_unresolved: false,
+    };
+    match resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel) {
+        IntegralLeafOutcome::Verified(vals) => out.int_orig_sol = Some(vals),
+        IntegralLeafOutcome::Infeasible if cutoff_tightened => {
+            return Err(WorkerNodeResult::CutoffPruned {
+                iters: *iters,
+                farkas: None,
+            });
+        }
+        IntegralLeafOutcome::Infeasible => {
+            return Err(WorkerNodeResult::LpInfeasible {
+                iters: *iters,
+                farkas_ray: None,
+                node_lb: node_bounds.0.to_vec(),
+                node_ub: node_bounds.1.to_vec(),
+            });
+        }
+        IntegralLeafOutcome::PrunedByBound(db) => {
+            *node_safe_min_dual =
+                clamp_worker_dual(snap, cutoff_tightened, node_safe_min_dual.max(db));
+            out.is_cutoff = true;
+        }
+        IntegralLeafOutcome::Fractional {
+            lp_sol: tight_sol,
+            incumbent,
+        } => {
+            out.extra_incumbent = incumbent;
+            *lp_sol = *tight_sol;
+            *node_lp_min_obj = to_min_obj(st.orig_sense, lp_sol.obj_value);
+            *node_safe_min_dual = clamp_worker_dual(
+                snap,
+                cutoff_tightened,
+                node_safe_dual(
+                    lp_sol,
+                    *node_safe_min_dual,
+                    st.orig_sense,
+                    st.obj_is_integral,
+                ),
+            );
+        }
+        IntegralLeafOutcome::Unresolved {
+            incumbent,
+            safe_min_dual,
+        } => {
+            out.extra_incumbent = incumbent;
+            *node_safe_min_dual = clamp_worker_dual(
+                snap,
+                cutoff_tightened,
+                node_safe_min_dual.max(safe_min_dual),
+            );
+            out.leaf_unresolved = true;
+        }
+    }
+    Ok(out)
 }
