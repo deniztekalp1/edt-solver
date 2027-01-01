@@ -84,6 +84,16 @@ impl SpScratch {
     }
 }
 
+#[inline]
+fn remaining_budget_work(budget: Budget) -> usize {
+    let cur = crate::work::current();
+    let mut rem = crate::work::stop_at().saturating_sub(cur);
+    if let Some(lim) = budget.work_limit() {
+        rem = rem.min(lim.saturating_sub(cur));
+    }
+    usize::try_from(rem).unwrap_or(usize::MAX)
+}
+
 struct SpProbeEngine {
     val: Vec<VarAssign>,
     card_cons: Vec<CardCons>,
@@ -95,26 +105,37 @@ struct SpProbeEngine {
     has_long_cliques: bool,
     total_entries: usize,
     sc: SpScratch,
-    /// `[build_work, probe_work]`
-    works: [usize; 2],
+    probe_work: usize,
 }
 
 impl SpProbeEngine {
+    #[inline]
+    fn charge_probe_work(&mut self, units: usize) {
+        self.probe_work = self.probe_work.saturating_add(units);
+        crate::work::add(units as u64);
+    }
+
     fn build(st: &PresolveState<'_>, budget: Budget) -> Option<Self> {
+        if budget.is_stopped() {
+            return None;
+        }
         let (n, m) = (st.num_vars(), st.active_rows.len());
+        let build_cap = MAX_BUILD_WORK.min(remaining_budget_work(budget));
         let (mut build_work, mut has_probe_target) = (0usize, false);
         let (mut row_buf, mut bin_buf, mut sp_clauses) = (Vec::new(), Vec::new(), Vec::new());
 
         for i in 0..m {
-            if i.is_multiple_of(8_192) && budget.is_time_exceeded() {
-                return None;
+            if (i.is_multiple_of(8_192) && budget.is_stopped()) || build_work >= build_cap {
+                break;
             }
             if !st.active_rows[i] {
                 continue;
             }
             let rlen = st.row_cols[i].len();
-            build_work += rlen + 1;
-            if build_work > MAX_BUILD_WORK {
+            let step = rlen + 1;
+            build_work = build_work.saturating_add(step);
+            crate::work::add(step as u64);
+            if build_work >= build_cap || budget.is_stopped() {
                 break;
             }
             if !(2..=MAX_CARD_ROW_LEN).contains(&rlen) {
@@ -132,8 +153,10 @@ impl SpProbeEngine {
                 has_probe_target = true;
             }
         }
-        if !has_probe_target {
-            crate::work::add(build_work.max(1) as u64);
+        if !has_probe_target || budget.is_stopped() {
+            if build_work == 0 {
+                crate::work::add(1);
+            }
             return None;
         }
 
@@ -155,7 +178,7 @@ impl SpProbeEngine {
                 long_hits: Vec::new(),
                 queue: VecDeque::with_capacity(256),
             },
-            works: [build_work, 0],
+            probe_work: 0,
         };
         eng.ingest_rows_and_conflicts(st, budget, &mut row_buf, &mut bin_buf)?;
         Some(eng)
@@ -168,11 +191,15 @@ impl SpProbeEngine {
         row_buf: &mut Vec<(usize, f64)>,
         bin_buf: &mut Vec<(usize, f64)>,
     ) -> Option<()> {
+        if budget.is_stopped() {
+            return None;
+        }
         let (n, m) = (st.num_vars(), st.active_rows.len());
+        let ingest_cap = MAX_BUILD_WORK.min(remaining_budget_work(budget));
         let mut ingest_work = 0usize;
         for i in 0..m {
-            if i.is_multiple_of(8_192) && budget.is_time_exceeded() {
-                return None;
+            if (i.is_multiple_of(8_192) && budget.is_stopped()) || ingest_work >= ingest_cap {
+                return (!budget.is_stopped()).then_some(());
             }
             if !st.active_rows[i] {
                 continue;
@@ -181,8 +208,9 @@ impl SpProbeEngine {
             if !(2..=MAX_IMPLICIT_CLIQUE_LEN).contains(&rlen) {
                 continue;
             }
-            ingest_work += rlen;
-            if ingest_work > MAX_BUILD_WORK || self.at_capacity() {
+            ingest_work = ingest_work.saturating_add(rlen);
+            crate::work::add(rlen as u64);
+            if ingest_work > ingest_cap || self.at_capacity() || budget.is_stopped() {
                 break;
             }
             let (is_eq, has_rhs, has_lhs) = (
@@ -200,7 +228,9 @@ impl SpProbeEngine {
                 self.add_normalized_le_side(bin_buf, -1.0, -(st.row_lhs[i] - shift), scale, !is_eq);
             }
         }
-        self.works[0] += ingest_work;
+        if budget.is_stopped() {
+            return None;
+        }
 
         for &(c0, v0, c1, v1) in st
             .orig_conflicts
@@ -208,7 +238,7 @@ impl SpProbeEngine {
             .chain(&st.impl_conflicts)
             .chain(&st.clique_conflicts)
         {
-            if self.at_capacity() {
+            if self.at_capacity() || budget.is_stopped() {
                 break;
             }
             if c0 != c1
@@ -217,10 +247,11 @@ impl SpProbeEngine {
                 && is_unfixed_bin01_int(st, c0)
                 && is_unfixed_bin01_int(st, c1)
             {
+                crate::work::add(1);
                 self.push_card(vec![BinLit::from_val(c0, v0), BinLit::from_val(c1, v1)], 1);
             }
         }
-        Some(())
+        (!budget.is_stopped()).then_some(())
     }
 
     #[inline]
@@ -384,7 +415,7 @@ impl SpProbeEngine {
                 self.sc.queue.clear();
                 return false;
             }
-            if self.works[1] >= work_cap {
+            if self.probe_work >= work_cap {
                 self.sc.queue.clear();
                 return true;
             }
@@ -394,7 +425,7 @@ impl SpProbeEngine {
 
     fn propagate_card_for_lit(&mut self, lit: BinLit, speculative: bool) -> bool {
         let card_len = self.lit_to_card[lit.index()].len();
-        self.works[1] += card_len + 1;
+        self.charge_probe_work(card_len + 1);
         let (mut done_cards, mut ok) = (0usize, true);
 
         for idx in 0..card_len {
@@ -413,7 +444,7 @@ impl SpProbeEngine {
                     continue;
                 }
                 let len = self.card_cons[cid].lits.len();
-                self.works[1] += len;
+                self.charge_probe_work(len);
                 for k in 0..len {
                     let u = self.card_cons[cid].lits[k];
                     if self.lit_state(u) == 0 && !self.assign_true(u.negated()) {
@@ -437,7 +468,7 @@ impl SpProbeEngine {
 
     fn propagate_weighted_for_lit(&mut self, lit: BinLit, speculative: bool) -> bool {
         let w_len = self.lit_to_w[lit.index()].len();
-        self.works[1] += w_len;
+        self.charge_probe_work(w_len);
         for idx in 0..w_len {
             let cid_u32 = self.lit_to_w[lit.index()][idx];
             let cid = cid_u32 as usize;
@@ -458,7 +489,7 @@ impl SpProbeEngine {
             }
             if new_sum + self.w_cons[cid].max_w > rhs {
                 let len = self.w_cons[cid].lits.len();
-                self.works[1] += len;
+                self.charge_probe_work(len);
                 for k in 0..len {
                     let (u, w) = self.w_cons[cid].lits[k];
                     if new_sum + w <= rhs {
@@ -566,8 +597,9 @@ pub(super) fn run_set_partitioning_probing(
         (Vec::with_capacity(MAX_PROBE_SP_LEN), Vec::new(), Vec::new());
 
     for _round in 0..MAX_SP_ROUNDS {
-        let sp_limit = work_limit(BASE_SP_WORK, total_fixed);
-        if eng.works[1] >= sp_limit || budget.is_time_exceeded() {
+        let global_cap = eng.probe_work.saturating_add(remaining_budget_work(budget));
+        let sp_limit = work_limit(BASE_SP_WORK, total_fixed).min(global_cap);
+        if eng.probe_work >= sp_limit || budget.is_stopped() {
             break;
         }
         collect_active_disjunctions(&eng, &mut order);
@@ -575,20 +607,21 @@ pub(super) fn run_set_partitioning_probing(
             break;
         }
         let (mut round_fixed, mut sp_empty, mut cov_empty) = (0usize, 0usize, 0usize);
-        let cover_round_limit = eng.works[1].saturating_add(BASE_COVER_WORK).min(sp_limit);
+        let cover_round_limit = eng.probe_work.saturating_add(BASE_COVER_WORK).min(sp_limit);
 
         for &(tier, _, disj_idx) in &order {
             let is_sp = tier == 0;
             if !is_sp && round_fixed > 0 {
                 break;
             }
+            let cur_global_cap = eng.probe_work.saturating_add(remaining_budget_work(budget));
             let limit = if is_sp {
-                work_limit(BASE_SP_WORK, total_fixed)
+                work_limit(BASE_SP_WORK, total_fixed).min(cur_global_cap)
             } else {
-                cover_round_limit
+                cover_round_limit.min(cur_global_cap)
             };
-            if eng.works[1] >= limit || budget.is_time_exceeded() {
-                if is_sp {
+            if eng.probe_work >= limit || budget.is_stopped() {
+                if is_sp || budget.is_stopped() {
                     break;
                 }
                 continue;
@@ -603,6 +636,7 @@ pub(super) fn run_set_partitioning_probing(
                 &mut eng,
                 disj_idx,
                 limit,
+                budget,
                 (&mut cands, &mut failed, &mut to_commit),
             ) {
                 DisjOutcome::Infeasible => return PassResult::Infeasible,
@@ -630,7 +664,6 @@ pub(super) fn run_set_partitioning_probing(
         }
     }
 
-    crate::work::add(eng.works[0].saturating_add(eng.works[1]).max(1) as u64);
     PassResult::from_bool(total_fixed > 0)
 }
 
@@ -678,6 +711,7 @@ fn probe_one_disjunction(
     eng: &mut SpProbeEngine,
     disj_idx: usize,
     cur_work_limit: usize,
+    budget: Budget,
     scratch: (&mut Vec<BinLit>, &mut Vec<BinLit>, &mut Vec<BinLit>),
 ) -> DisjOutcome {
     let (cands, failed, to_commit) = scratch;
@@ -714,10 +748,19 @@ fn probe_one_disjunction(
 
     failed.clear();
     let (mut common_lits, mut common_long, mut clique_aborted) = (None, None, false);
-    let clq_work_cap = (eng.works[1] + 16_000_000).min(cur_work_limit);
+    let clq_work_cap = eng
+        .probe_work
+        .saturating_add(16_000_000)
+        .min(cur_work_limit);
 
     for &lit in cands.iter() {
-        let branch_cap = (eng.works[1] + 4_000_000).min(clq_work_cap);
+        let rem_cap = eng.probe_work.saturating_add(remaining_budget_work(budget));
+        let eff_clq_cap = clq_work_cap.min(rem_cap);
+        let branch_cap = eng.probe_work.saturating_add(4_000_000).min(eff_clq_cap);
+        if eng.probe_work >= branch_cap || budget.is_stopped() {
+            clique_aborted = true;
+            break;
+        }
         let had_common = common_lits.is_some();
         let feas =
             eng.probe_branch_and_intersect(lit, branch_cap, &mut common_lits, &mut common_long);
@@ -727,7 +770,8 @@ fn probe_one_disjunction(
         if !feas {
             failed.push(lit.negated());
         }
-        if eng.works[1] >= clq_work_cap
+        if eng.probe_work >= eff_clq_cap
+            || budget.is_stopped()
             || (failed.is_empty()
                 && common_lits.as_ref().is_some_and(Vec::is_empty)
                 && common_long.as_ref().is_some_and(Vec::is_empty)
@@ -1318,6 +1362,22 @@ mod tests {
             PassResult::Unchanged
         );
         assert_eq!(st3.stats.probing_fixings, 0);
+
+        let Ok(mut st4) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        let ws = crate::work::WorkSession::new(Some(1));
+        let det_budget = Budget::deterministic(None, None).with_work_limit(Some(1));
+        assert_eq!(
+            run_set_partitioning_probing(&mut st4, det_budget),
+            PassResult::Unchanged
+        );
+        assert_eq!(st4.stats.probing_fixings, 0);
+        assert!(
+            ws.elapsed() <= 16,
+            "1-work-unit budget must stop immediately after minimal scan work, got {}",
+            ws.elapsed()
+        );
     }
 
     #[test]

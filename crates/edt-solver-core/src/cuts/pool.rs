@@ -692,7 +692,7 @@ fn detect_multivar_vubs_on_row(
     for pos in start..end {
         let c = lp.row_cols[pos];
         let a = sign * lp.row_vals[pos];
-        if a.abs() <= 1e-12 {
+        if a == 0.0 {
             continue;
         }
         if a < -1e-9 && is_bin01_col(reduced, lp, c) {
@@ -1019,5 +1019,52 @@ mod tests {
                 && v.const_ub >= 2.0
                 && (v.const_ub - 2.0).abs() <= 1e-12
         ));
+    }
+
+    #[test]
+    fn multivar_vub_rejects_tiny_nonzero_coeff_with_large_domain() {
+        let prob = MipProblem::new(
+            "vub_tiny_coeff_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "y0".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 6.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "z0".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "s".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 2e12,
+                    obj: 0.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "vub0".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![1.0, -4.0, -1e-12],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let (vubs, _) = detect_vubs_and_vlbs_in_prefix(&prob, &lp, 1);
+        assert!(
+            vubs[0].is_none(),
+            "tiny nonzero term -1e-12*s with s<=2e12 contributes 2.0 slack and must not yield y0 <= 4*z0"
+        );
     }
 }

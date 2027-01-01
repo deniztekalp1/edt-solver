@@ -33,5 +33,5 @@ pub use stats::{
 };
 pub use toggles::{Component, SolverToggles};
 pub use trace_log::{TraceLog, TraceSink};
-pub use types::{ExactLpDual, MinObj, MipDualBound, OrigObj, VerifiedOutcome};
+pub use types::{ExactLpDual, MinObj, MipDualBound, OrigObj, StopReason, VerifiedOutcome};
 pub use work::{WorkCollect, WorkSession, WorkStopGuard};

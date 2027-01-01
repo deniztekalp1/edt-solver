@@ -645,8 +645,11 @@ fn orient_forward_chain_row(ctx: &CutContext<'_>, r: usize) -> Option<ChainRow> 
     for pos in start..end {
         let c = lp.row_cols[pos];
         let v = lp.row_vals[pos];
-        if v.abs() <= 1e-12 {
+        if v == 0.0 {
             continue;
+        }
+        if v.abs() <= 1e-12 {
+            return None;
         }
         if !ctx.is_int[c]
             && let Some(vub) = ctx.vubs[c]
@@ -671,8 +674,11 @@ fn orient_forward_chain_row(ctx: &CutContext<'_>, r: usize) -> Option<ChainRow> 
     for pos in start..end {
         let c = lp.row_cols[pos];
         let a = sign * lp.row_vals[pos];
-        if a.abs() <= 1e-12 {
+        if a == 0.0 {
             continue;
+        }
+        if a.abs() <= 1e-12 {
+            return None;
         }
         let lb_c = lp.col_lb[c];
         if !lb_c.is_finite() {
@@ -1489,5 +1495,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn orient_forward_chain_row_rejects_tiny_nonzero_coeff() {
+        let prob = MipProblem::new(
+            "chain_tiny_coeff".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "y0".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 4.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "z0".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "s".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 2e12,
+                    obj: 0.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "bal".into(),
+                sense: RowSense::Eq,
+                lhs: 3.0,
+                rhs: 3.0,
+                cols: vec![ColIdx(0), ColIdx(2)],
+                vals: vec![1.0, 1e-12],
+            }],
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let primal = [1.0, 0.25, 2e12];
+        let is_int = [false, true, false];
+        let vubs = [
+            Some(VubInfo {
+                bin_col: 1,
+                coeff: 4.0,
+                const_ub: 0.0,
+            }),
+            None,
+            None,
+        ];
+        let row_is_int_slack = [false];
+        let ctx = CutContext {
+            lp: &lp,
+            primal: &primal,
+            is_int: &is_int,
+            is_bin: &is_int,
+            row_is_int_slack: &row_is_int_slack,
+            vubs: &vubs,
+            vlbs: &[],
+            orig_num_rows: 1,
+            max_cut_nnz: 6,
+        };
+        assert!(orient_forward_chain_row(&ctx, 0).is_none());
     }
 }

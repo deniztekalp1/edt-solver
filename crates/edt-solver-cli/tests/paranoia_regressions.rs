@@ -389,3 +389,64 @@ fn sp_probing_fixed_scale_tol_regression_finds_true_optimum() {
     );
     assert!(dual <= -10.0 + 1e-6, "expected dual <= -10.0, got {dual}");
 }
+
+#[test]
+fn vub_tiny_coeff_large_range_regression_preserves_true_optimum() {
+    let mps_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/regressions/vub_tiny_coeff_large_range.mps");
+    let parsed = read_mps_file(&mps_path);
+    assert!(parsed.is_ok(), "failed to parse: {:?}", parsed.err());
+    let Ok(prob) = parsed else {
+        return;
+    };
+
+    let vals: Vec<f64> = prob
+        .vars
+        .iter()
+        .map(|v| match v.name.as_str() {
+            "Y0" => 2.0,
+            "Y1" => 3.0,
+            "S" => 2e12,
+            "Z1" => 1.0,
+            _ => 0.0,
+        })
+        .collect();
+    let verified = verify_original_solution(&prob, &vals);
+    assert!(
+        verified.is_some_and(|obj| (obj - (-8.0)).abs() <= 1e-6),
+        "witness solution must be feasible at -8.0, got {verified:?}"
+    );
+
+    let configs: &[(&str, &[Component])] = &[
+        ("default", &[]),
+        ("flow_cover_only", &[Component::Cmir]),
+        ("cmir_only", &[Component::FlowCover]),
+        ("neither", &[Component::Cmir, Component::FlowCover]),
+    ];
+    for &(label, disabled) in configs {
+        let mut toggles = SolverToggles::default();
+        for &c in disabled {
+            toggles.disable(c);
+        }
+        let out = solve_mip(
+            &prob,
+            &SolveConfig {
+                seed: 42,
+                toggles,
+                debug_solution: Some(DebugSolution::new(vals.clone(), 1e-6)),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(out.stats.status, SolveStatus::Optimal, "{label}");
+        let primal = out.stats.primal_bound.unwrap_or(f64::NAN);
+        let dual = out.stats.dual_bound.unwrap_or(f64::NAN);
+        assert!(
+            (primal - (-8.0)).abs() <= 1e-5,
+            "{label}: expected primal -8.0, got {primal} (dual={dual})"
+        );
+        assert!(
+            dual <= -8.0 + 1e-5,
+            "{label}: invalid dual bound {dual} > -8.0"
+        );
+    }
+}
