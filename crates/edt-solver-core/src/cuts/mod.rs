@@ -10,6 +10,7 @@ mod clique;
 mod cmir;
 mod cmir_agg;
 mod cover;
+pub(crate) mod dual_archive;
 mod flow_cover;
 mod gmi;
 mod implied_bound;
@@ -176,8 +177,7 @@ pub(super) struct VlbInfo {
 }
 
 /// Stable identifier of a cut stored in [`GlobalCutPool`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CutId(pub u32);
+pub use crate::index::CutId;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CutScope {

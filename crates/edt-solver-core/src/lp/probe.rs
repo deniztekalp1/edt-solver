@@ -11,8 +11,10 @@ use crate::lp::dual_simplex::{
 };
 use crate::lp::lu::{FactorSnapshot, SparseVec};
 use crate::lp::safe_dual::{
-    RecoverBasis, SafeDualInput, eval_unscaled_rc_and_safe_dual_into, try_recover_safe_dual_into,
+    RecoverBasis, SafeDualEvalRequest, SafeDualInput, eval_unscaled_safe_dual_into,
+    try_recover_safe_dual_into,
 };
+use crate::lp::simplex_phase::{PerturbPolicy, SolveContext};
 use crate::lp::{
     Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus, VarStatus, clamp_row_dual,
     compute_safe_dual_bound,
@@ -437,7 +439,8 @@ impl DualSimplexSolver {
             self.record_setup_excl(t_setup, fac_before, rec_before);
         }
         let cutoff = self.meta.config.dual_obj_cutoff;
-        let phase2_res = self.run_dual_phase_ii(true, cutoff, None, true);
+        let phase2_res =
+            self.run_dual_phase_ii(PerturbPolicy::Allowed, cutoff, None, SolveContext::Probe);
         self.basis.factor_valid = matches!(
             phase2_res,
             PhaseResult::Optimal | PhaseResult::DualCutoff | PhaseResult::Infeasible
@@ -447,7 +450,7 @@ impl DualSimplexSolver {
 
     fn probe_sifted_outcome(&mut self) -> LpProbeOutcome {
         let cutoff = self.meta.config.dual_obj_cutoff;
-        let sifted_res = self.solve_sifted_phases(true, true, cutoff, None);
+        let sifted_res = self.solve_sifted_phases(true, SolveContext::Probe, cutoff, None);
         self.sift.clear_active();
         self.basis.factor_valid = matches!(
             sifted_res,
@@ -721,8 +724,7 @@ impl DualSimplexSolver {
     fn eval_unscaled_safe_dual_into(
         &mut self,
         obj_override: Option<&[f64]>,
-        want_safe_bound: bool,
-        need_rc: bool,
+        req: SafeDualEvalRequest,
     ) -> Option<f64> {
         let m = self.model.num_rows();
         let (row_scale, lhs, rhs) = (
@@ -741,11 +743,10 @@ impl DualSimplexSolver {
             &self.bc.cur_col_ub,
             obj_override,
         );
-        let (safe, col_stats) = eval_unscaled_rc_and_safe_dual_into(
+        let (safe, col_stats) = eval_unscaled_safe_dual_into(
             &safe_in,
             &row_duals,
-            want_safe_bound,
-            need_rc,
+            req,
             &mut self.pricing.safe_dual_scratch,
         );
         self.pricing.safe_dual_scratch.row_duals = row_duals;
@@ -800,8 +801,13 @@ impl DualSimplexSolver {
         need_rc: bool,
     ) -> Option<f64> {
         let want_safe_bound = !matches!(mode, SafeDualMode::Skip);
+        let initial_req = match (mode, need_rc) {
+            (SafeDualMode::Skip, false) => SafeDualEvalRequest::None,
+            (SafeDualMode::Skip, true) => SafeDualEvalRequest::ReducedCostsOnly,
+            (_, rc) => SafeDualEvalRequest::safe_bound(rc),
+        };
         let sd_mark = want_safe_bound.then(crate::profiler::ProfileMark::start);
-        let mut safe = self.eval_unscaled_safe_dual_into(obj_override, want_safe_bound, need_rc);
+        let mut safe = self.eval_unscaled_safe_dual_into(obj_override, initial_req);
         let mut tried_recover = false;
         if matches!(mode, SafeDualMode::RecoverBeforeRefactor) && safe.is_none() {
             tried_recover = true;
@@ -818,7 +824,10 @@ impl DualSimplexSolver {
             refactored = true;
             self.meta.solve_telemetry.safe_dual_refactor_calls += 1;
             self.refactorize_and_recompute(false, RefactorCause::Certificate);
-            safe = self.eval_unscaled_safe_dual_into(obj_override, true, need_rc);
+            safe = self.eval_unscaled_safe_dual_into(
+                obj_override,
+                SafeDualEvalRequest::safe_bound(need_rc),
+            );
         }
         if want_safe_bound && safe.is_none() && (!tried_recover || refactored) {
             self.meta.solve_telemetry.safe_dual_recover_calls += 1;
@@ -861,19 +870,22 @@ impl DualSimplexSolver {
         let sd_before = self.meta.solve_telemetry.safe_dual_time_s;
         let n = self.model.num_cols();
         let primal: Vec<f64> = (0..n).map(|j| self.unscaled_col_x(j)).collect();
-        let safe_mode = if self.meta.config.skip_safe_dual
-            || !matches!(
-                status,
-                LpStatus::Optimal
-                    | LpStatus::DualCutoff
-                    | LpStatus::IterationLimit
-                    | LpStatus::TimeLimit
-            ) {
-            SafeDualMode::Skip
-        } else if self.meta.config.recover_safe_dual_before_refactor {
-            SafeDualMode::RecoverBeforeRefactor
+        let safe_mode = if matches!(
+            status,
+            LpStatus::Optimal
+                | LpStatus::DualCutoff
+                | LpStatus::IterationLimit
+                | LpStatus::TimeLimit
+        ) {
+            match self.meta.config.safe_dual_mode {
+                crate::lp::SafeDualPolicy::Skip => SafeDualMode::Skip,
+                crate::lp::SafeDualPolicy::RecoverBeforeRefactor => {
+                    SafeDualMode::RecoverBeforeRefactor
+                }
+                crate::lp::SafeDualPolicy::AllowRefactor => SafeDualMode::AllowRefactor,
+            }
         } else {
-            SafeDualMode::AllowRefactor
+            SafeDualMode::Skip
         };
         let min_safe_dual = self.unscaled_duals_and_safe_bound_into(obj_override, safe_mode, true);
         let row_duals = self.pricing.safe_dual_scratch.row_duals.clone();

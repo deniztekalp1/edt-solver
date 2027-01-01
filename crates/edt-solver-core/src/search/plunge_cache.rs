@@ -8,7 +8,7 @@
 use crate::index::NodeId;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::conflict_trail::{apply_node_bounds_trailed, apply_suffix_bounds_trailed};
-use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
+use crate::search::fbbt_obj::{ObjBaseline, ObjPhaseOpts, ObjPropStatus, TrailMode};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
 use crate::search::tree_state::BoundChain;
 use crate::search::types::SearchNode;
@@ -64,6 +64,12 @@ pub(super) enum NodeBoundsInit {
     DirectInfeasible { from_cutoff: bool },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PropSnapFlags {
+    pub(super) cutoff_tightened: bool,
+    pub(super) obj_at_fixpoint: bool,
+}
+
 impl TreeState<'_, '_> {
     #[inline]
     pub(super) fn invalidate_plunge_cache(&mut self) {
@@ -71,14 +77,10 @@ impl TreeState<'_, '_> {
     }
 
     #[inline]
-    pub(super) fn capture_prop_snap(
-        &self,
-        cutoff_tightened: bool,
-        obj_at_fixpoint: bool,
-    ) -> PropStateSnap {
+    pub(super) fn capture_prop_snap(&self, flags: PropSnapFlags) -> PropStateSnap {
         PropStateSnap {
-            cutoff_tightened,
-            obj_at_fixpoint,
+            cutoff_tightened: flags.cutoff_tightened,
+            obj_at_fixpoint: flags.obj_at_fixpoint,
             lp_epoch_id: self.cuts.lp_epoch.id,
             conflict_len: self.prop.conflicts.len(),
             conflict_gen_len: self.prop.conflicts.gen_len(),
@@ -251,7 +253,15 @@ impl TreeState<'_, '_> {
                 cutoff,
                 (&mut self.buf.node_lb, &mut self.buf.node_ub),
                 (store, watches),
-                ObjPhaseOpts::full_node(self.cuts.lp_epoch.lp.num_rows, !ran_symmetry, true),
+                ObjPhaseOpts::full_node(
+                    self.cuts.lp_epoch.lp.num_rows,
+                    if ran_symmetry {
+                        ObjBaseline::Full
+                    } else {
+                        ObjBaseline::RootTouched
+                    },
+                    TrailMode::Record,
+                ),
             );
             self.metrics.telemetry.search.obj_prop_calls += out.calls;
             self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
@@ -352,12 +362,12 @@ mod tests {
         }
     }
 
-    fn mk_bc(col: u32, is_lower: bool, bound: f64, from_rc_fix: bool) -> BoundChange {
+    fn mk_bc(col: u32, is_lower: bool, bound: f64) -> BoundChange {
         BoundChange {
             bound,
             col,
             is_lower,
-            from_rc_fix,
+            from_rc_fix: false,
         }
     }
 
@@ -482,7 +492,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -507,7 +517,7 @@ mod tests {
                 node.id
             );
             let NodeBoundsInit::Incremental(ctx) = init else {
-                return st.capture_prop_snap(false, false);
+                return st.capture_prop_snap(PropSnapFlags::default());
             };
             Some(ctx)
         } else {
@@ -525,9 +535,12 @@ mod tests {
             obj_at_fixpoint,
         } = prop
         else {
-            return st.capture_prop_snap(false, false);
+            return st.capture_prop_snap(PropSnapFlags::default());
         };
-        st.capture_prop_snap(cutoff_tightened, obj_at_fixpoint)
+        st.capture_prop_snap(PropSnapFlags {
+            cutoff_tightened,
+            obj_at_fixpoint,
+        })
     }
 
     #[test]
@@ -543,9 +556,9 @@ mod tests {
             return;
         };
 
-        let c1 = BoundChain::empty().push_one(mk_bc(0, true, 1.0, false));
-        let c2 = c1.push_one(mk_bc(3, true, 1.0, false));
-        let c3 = c2.push_one(mk_bc(7, true, 2.0, false));
+        let c1 = BoundChain::empty().push_one(mk_bc(0, true, 1.0));
+        let c2 = c1.push_one(mk_bc(3, true, 1.0));
+        let c3 = c2.push_one(mk_bc(7, true, 2.0));
         let n1 = mk_node(10, Some(0), 1, c1);
         let n2 = mk_node(11, Some(10), 2, c2);
         let n3 = mk_node(12, Some(11), 3, c3);
@@ -582,9 +595,9 @@ mod tests {
         };
 
         // d1 (x0=1 => x1=1, x2=0) -> d2 (y7<=0 => x4=1) -> d3 (x3=1 => r4 conflict!).
-        let c1 = BoundChain::empty().push_one(mk_bc(0, true, 1.0, false));
-        let c2 = c1.push_one(mk_bc(7, false, 0.0, false));
-        let c3 = c2.push_one(mk_bc(3, true, 1.0, false));
+        let c1 = BoundChain::empty().push_one(mk_bc(0, true, 1.0));
+        let c2 = c1.push_one(mk_bc(7, false, 0.0));
+        let c3 = c2.push_one(mk_bc(3, true, 1.0));
         let n1 = mk_node(10, Some(0), 1, c1.clone());
         let n2 = mk_node(20, Some(10), 2, c2);
         let n3 = mk_node(21, Some(20), 3, c3);
@@ -637,7 +650,7 @@ mod tests {
         assert_eq!(st_inc.buf.node_ub, st_full.buf.node_ub);
         st_inc.arm_plunge_cache(n1.id, &n1.bound_changes, osnap1);
 
-        let n2_obj = mk_node(30, Some(10), 2, c1.push_one(mk_bc(3, true, 1.0, false)));
+        let n2_obj = mk_node(30, Some(10), 2, c1.push_one(mk_bc(3, true, 1.0)));
         let oinit2 = st_inc.init_serial_node_bounds(&n2_obj);
         assert!(matches!(oinit2, NodeBoundsInit::Incremental(_)));
         let NodeBoundsInit::Incremental(octx2) = oinit2 else {
@@ -668,9 +681,9 @@ mod tests {
             return;
         };
 
-        let p_chain = BoundChain::empty().push_one(mk_bc(0, true, 1.0, false));
-        let c_chain = p_chain.push_one(mk_bc(3, true, 1.0, false));
-        let p_node = mk_node(10, Some(0), 1, p_chain.clone());
+        let p_chain = BoundChain::empty().push_one(mk_bc(0, true, 1.0));
+        let c_chain = p_chain.push_one(mk_bc(3, true, 1.0));
+        let p_node = mk_node(10, Some(0), 1, p_chain);
         let c_node = mk_node(11, Some(10), 2, c_chain.clone());
         let other_node = mk_node(12, Some(99), 2, c_chain);
 
@@ -732,7 +745,7 @@ mod tests {
             return;
         };
 
-        let p_chain = BoundChain::empty().push_one(mk_bc(0, true, 1.0, false));
+        let p_chain = BoundChain::empty().push_one(mk_bc(0, true, 1.0));
         let p_node = mk_node(10, Some(0), 1, p_chain.clone());
         st.inc = IncumbentTracker::with_cutoff(ObjSense::Minimize, Some(5.0));
         let _snap = step_prop(&env, &mut st, &p_node, false);
@@ -763,9 +776,7 @@ mod tests {
         assert!(st.buf.node_ub[3].abs() < 1e-9);
         // Because `extra` is non-empty, `apply_serial_branch_decision` leaves `plunge_cache`
         // unarmed (`None`), so the child cleanly runs full root-to-node propagation.
-        let c_rc_chain = p_chain
-            .extend_with(extra)
-            .push_one(mk_bc(4, true, 1.0, false));
+        let c_rc_chain = p_chain.extend_with(extra).push_one(mk_bc(4, true, 1.0));
         let c_rc_node = mk_node(14, Some(10), 2, c_rc_chain);
         assert!(matches!(
             st.init_serial_node_bounds(&c_rc_node),

@@ -2,11 +2,12 @@ use crate::conflict_graph::BinaryConflictGraph;
 use crate::cuts::CutScope;
 use crate::lp::LpProblem;
 use crate::paranoia::DebugSolution;
-use crate::problem::{MipProblem, VarType};
+use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::row_activity::{is_binary_fixed, is_integral_var};
 use crate::search::BOUND_TOL;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
-use crate::search::conflict_trail::{FbbtConflict, TrailEntry, TrailReason};
+use crate::search::conflict_trail::{FbbtConflict, TrailReason};
 use crate::search::fbbt::{FbbtWork, ProbePropOutcome, PropBudget, QueueOpts};
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel, ObjSweepOpts, ObjSweepResult};
@@ -57,31 +58,38 @@ pub(super) struct ObjPropOutcome {
     pub(super) tightenings: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjBaseline {
+    Full,
+    RootTouched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrailMode {
+    Ignore,
+    Record,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ObjPhaseOpts {
-    pub(super) use_root_baseline: bool,
+    pub(super) baseline: ObjBaseline,
     pub(super) can_use_root_span_break: bool,
-    pub(super) record_trail: bool,
+    pub(super) trail: TrailMode,
     pub(super) budget: PropBudget,
 }
 
 impl ObjPhaseOpts {
     #[inline]
     pub(super) fn full_root(num_rows: usize) -> Self {
-        Self {
-            use_root_baseline: false,
-            can_use_root_span_break: true,
-            record_trail: false,
-            budget: PropBudget::full(num_rows),
-        }
+        Self::full_node(num_rows, ObjBaseline::Full, TrailMode::Ignore)
     }
 
     #[inline]
-    pub(super) fn full_node(num_rows: usize, use_root_baseline: bool, record_trail: bool) -> Self {
+    pub(super) fn full_node(num_rows: usize, baseline: ObjBaseline, trail: TrailMode) -> Self {
         Self {
-            use_root_baseline,
+            baseline,
             can_use_root_span_break: true,
-            record_trail,
+            trail,
             budget: PropBudget::full(num_rows),
         }
     }
@@ -151,14 +159,12 @@ impl FbbtWork {
     pub(super) fn reset_obj_touch(&mut self, num_obj_terms: usize) {
         self.touched_obj_terms.clear();
         self.obj_dirty = false;
-        if self.touched_obj_stamp.len() == num_obj_terms {
-            self.touched_stamp = self.touched_stamp.wrapping_add(1);
-            if self.touched_stamp == 0 {
-                self.touched_obj_stamp.fill(0);
-                self.touched_stamp = 1;
-            }
-        } else {
+        if self.touched_obj_stamp.len() != num_obj_terms {
             self.touched_obj_stamp.resize(num_obj_terms, 0);
+            self.touched_stamp = u32::MAX;
+        }
+        self.touched_stamp = self.touched_stamp.wrapping_add(1);
+        if self.touched_stamp == 0 {
             self.touched_obj_stamp.fill(0);
             self.touched_stamp = 1;
         }
@@ -240,25 +246,15 @@ impl FbbtWork {
         conflicts: &mut ConflictPool,
         obj_prop: Option<&ObjPropModel>,
     ) -> bool {
-        if changes.is_empty() {
-            return true;
-        }
-        let (reduced, lp) = model;
-        let (lb, ub) = bounds;
         let (store, watches) = conflicts.split_mut();
-        self.seed_queues_from_changes(reduced, lp, lb, ub, changes, store.has_gen_clauses());
-        let mut budget = PropBudget::full(lp.num_rows);
-        let ok = self
-            .run_queue(
-                (reduced, lp),
-                (lb, ub),
-                (store, watches),
-                &mut budget,
-                QueueOpts::with_obj(true, obj_prop),
-            )
-            .is_feasible();
-        self.finish_queue();
-        ok
+        self.propagate_from_changes_readonly_with_trail(
+            model,
+            bounds,
+            changes,
+            (store, watches),
+            obj_prop,
+            true,
+        )
     }
 
     pub(super) fn enqueue_obj_tightenings(
@@ -271,27 +267,19 @@ impl FbbtWork {
         let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let (has_gen, record_trail) = flags;
+        let opts = QueueOpts::with_obj(record_trail, Some(obj_prop));
         for idx in 0..self.obj_tight_buf.len() {
             let (col, is_lower, new_b, prev_b) = self.obj_tight_buf[idx];
-            if record_trail {
-                self.trail.push(TrailEntry {
-                    col: col as u32,
-                    is_lower,
-                    bound: new_b,
-                    prev_bound: prev_b,
-                    decision_level: 0,
-                    from_cutoff: true,
-                    reason: TrailReason::ObjectiveCutoff,
-                });
-            }
-            self.record_obj_col_touch(Some(obj_prop), col, is_lower);
-            if reduced.vars[col].var_type == VarType::Binary
-                && (ub[col] - lb[col]).abs() <= BOUND_TOL
-            {
+            self.record_bound_change(
+                col,
+                is_lower,
+                (new_b, prev_b),
+                super::fbbt::BoundOrigin::Cutoff,
+                TrailReason::ObjectiveCutoff,
+                (has_gen, opts),
+            );
+            if is_binary_fixed(reduced.vars[col].var_type, lb[col], ub[col]) {
                 self.fixed_bin_queue.push_back(col);
-            }
-            if has_gen {
-                self.bound_change_queue.push_back((col, is_lower));
             }
             self.enqueue_col_rows(lp, col, None);
         }
@@ -320,7 +308,8 @@ impl FbbtWork {
         let (store, watches) = pool;
         let has_gen = store.has_gen_clauses();
         let mut budget = opts.budget;
-        let (mut calls, mut total_tightenings, mut cutoff_tightened) = (0u64, 0u64, false);
+        let (mut calls, mut total_tightenings, mut cutoff_tightened, mut pruned) =
+            (0u64, 0u64, false, false);
 
         for round in 0..MAX_OBJ_PROP_ROUNDS {
             if (round > 0 && !self.obj_dirty) || budget.max_terms == 0 {
@@ -330,8 +319,7 @@ impl FbbtWork {
             calls += 1;
             self.obj_tight_buf.clear();
             let sweep_opts = ObjSweepOpts {
-                touched_from_root: opts
-                    .use_root_baseline
+                touched_from_root: (opts.baseline == ObjBaseline::RootTouched)
                     .then_some(self.touched_obj_terms.as_slice()),
                 can_use_root_span_break: opts.can_use_root_span_break,
                 max_terms: budget.max_terms,
@@ -350,15 +338,8 @@ impl FbbtWork {
 
             match sweep_out.result {
                 ObjSweepResult::CutoffPruned => {
-                    if opts.record_trail {
-                        self.trail.conflict = Some(FbbtConflict::ObjectiveCutoff);
-                    }
-                    self.finish_queue();
-                    return ObjPropOutcome {
-                        status: ObjPropStatus::CutoffPruned,
-                        calls,
-                        tightenings: total_tightenings,
-                    };
+                    pruned = true;
+                    break;
                 }
                 ObjSweepResult::NoTightening => break,
                 ObjSweepResult::Tightened(n_t) => {
@@ -367,34 +348,38 @@ impl FbbtWork {
                 }
             }
 
+            let record_trail = opts.trail == TrailMode::Record;
             self.enqueue_obj_tightenings(
                 (reduced, lp),
                 obj_prop,
                 (lb, ub),
-                (has_gen, opts.record_trail),
+                (has_gen, record_trail),
             );
             let q_out = self.run_queue(
                 (reduced, lp),
                 (lb, ub),
                 (store, watches),
                 &mut budget,
-                QueueOpts::with_obj(opts.record_trail, Some(obj_prop)),
+                QueueOpts::with_obj(record_trail, Some(obj_prop)),
             );
             self.finish_queue();
             if !q_out.is_feasible() {
-                if opts.record_trail {
-                    self.trail.conflict = Some(FbbtConflict::ObjectiveCutoff);
-                }
-                return ObjPropOutcome {
-                    status: ObjPropStatus::CutoffPruned,
-                    calls,
-                    tightenings: total_tightenings,
-                };
+                pruned = true;
+                break;
             }
         }
 
+        let status = if pruned {
+            if opts.trail == TrailMode::Record {
+                self.trail.conflict = Some(FbbtConflict::ObjectiveCutoff);
+            }
+            self.finish_queue();
+            ObjPropStatus::CutoffPruned
+        } else {
+            ObjPropStatus::Feasible { cutoff_tightened }
+        };
         ObjPropOutcome {
-            status: ObjPropStatus::Feasible { cutoff_tightened },
+            status,
             calls,
             tightenings: total_tightenings,
         }
@@ -428,64 +413,64 @@ impl FbbtWork {
         conflicts: &ConflictPool,
         obj: (&ObjPropModel, Option<ObjCutoff>),
     ) -> ProbePropResult {
-        let (lb, ub) = bounds;
         let store = conflicts.store();
         self.ext_watches
             .sync_from(store, ref_bounds.0, ref_bounds.1);
         let mut watches = std::mem::replace(&mut self.ext_watches, WatchState::new(0));
         let mut budget = PropBudget::PROBE;
-        let phase1 = self.propagate_dirty(
+        let res = match self.propagate_dirty(
             model,
-            (lb, ub),
+            (bounds.0, bounds.1),
             changes,
             (store, &mut watches),
             &mut budget,
             QueueOpts::plain(false),
-        );
-        let tightened_p1 = match phase1 {
-            ProbePropOutcome::Infeasible => {
-                self.ext_watches = watches;
-                return ProbePropResult::Infeasible;
-            }
-            ProbePropOutcome::Feasible { tightened } => tightened,
-        };
-        let (obj_prop, obj_cutoff) = obj;
-        let Some(cutoff) = obj_cutoff.filter(|_| !obj_prop.is_empty() && budget.max_terms > 0)
-        else {
-            self.ext_watches = watches;
-            return ProbePropResult::Feasible {
+        ) {
+            ProbePropOutcome::Infeasible => ProbePropResult::Infeasible,
+            ProbePropOutcome::Feasible {
                 tightened: tightened_p1,
-                cutoff_tightened: false,
-                calls: 0,
-                tightenings: 0,
-            };
+            } => {
+                let (obj_prop, obj_cutoff) = obj;
+                if let Some(cutoff) =
+                    obj_cutoff.filter(|_| !obj_prop.is_empty() && budget.max_terms > 0)
+                {
+                    let p2 = self.propagate_objective_phase(
+                        model,
+                        obj_prop,
+                        cutoff,
+                        bounds,
+                        (store, &mut watches),
+                        ObjPhaseOpts {
+                            baseline: ObjBaseline::Full,
+                            can_use_root_span_break: true,
+                            trail: TrailMode::Ignore,
+                            budget,
+                        },
+                    );
+                    match p2.status {
+                        ObjPropStatus::CutoffPruned => ProbePropResult::CutoffPruned {
+                            calls: p2.calls,
+                            tightenings: p2.tightenings,
+                        },
+                        ObjPropStatus::Feasible { cutoff_tightened } => ProbePropResult::Feasible {
+                            tightened: tightened_p1 || cutoff_tightened,
+                            cutoff_tightened,
+                            calls: p2.calls,
+                            tightenings: p2.tightenings,
+                        },
+                    }
+                } else {
+                    ProbePropResult::Feasible {
+                        tightened: tightened_p1,
+                        cutoff_tightened: false,
+                        calls: 0,
+                        tightenings: 0,
+                    }
+                }
+            }
         };
-        let p2 = self.propagate_objective_phase(
-            model,
-            obj_prop,
-            cutoff,
-            (lb, ub),
-            (store, &mut watches),
-            ObjPhaseOpts {
-                use_root_baseline: false,
-                can_use_root_span_break: true,
-                record_trail: false,
-                budget,
-            },
-        );
         self.ext_watches = watches;
-        match p2.status {
-            ObjPropStatus::CutoffPruned => ProbePropResult::CutoffPruned {
-                calls: p2.calls,
-                tightenings: p2.tightenings,
-            },
-            ObjPropStatus::Feasible { cutoff_tightened } => ProbePropResult::Feasible {
-                tightened: tightened_p1 || cutoff_tightened,
-                cutoff_tightened,
-                calls: p2.calls,
-                tightenings: p2.tightenings,
-            },
-        }
+        res
     }
 }
 
@@ -613,10 +598,7 @@ impl TreeState<'_, '_> {
                                 self.model.root_ub[j] - self.model.root_lb[j] <= BOUND_TOL;
                             if !was_fixed
                                 && now_fixed
-                                && matches!(
-                                    self.model.reduced.vars[j].var_type,
-                                    VarType::Binary | VarType::Integer
-                                )
+                                && is_integral_var(self.model.reduced.vars[j].var_type)
                             {
                                 self.prop.global_unit_fixings += 1;
                             }
@@ -636,7 +618,7 @@ mod tests {
     use crate::index::{ColIdx, NodeId};
     use crate::lp::LpMethod;
     use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
-    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
     use crate::search::node::run_serial_node_step;
     use crate::search::restart::{RestartExec, execute_search_restart, seed_root_children};
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
@@ -664,7 +646,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,
@@ -875,7 +857,7 @@ mod tests {
             None,
         );
         assert_eq!(out_a.status, SolveStatus::Optimal);
-        assert!((out_a.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((out_a.primal_bound(&prob).unwrap_or(0.0) - 2.0).abs() < 1e-6);
 
         let dbg_tied = DebugSolution::new(vec![0.0, 1.0, 1.0, 0.0], 1e-6);
         let mut trace = TraceLog::default();
@@ -1081,14 +1063,19 @@ mod tests {
         assert_eq!(out_2b.status, SolveStatus::Optimal);
         assert_eq!(out_off.status, SolveStatus::Optimal);
         assert!(
-            (out_1t.primal_bound.unwrap_or(0.0) - out_2a.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+            (out_1t.primal_bound(&prob).unwrap_or(0.0) - out_2a.primal_bound(&prob).unwrap_or(0.0))
+                .abs()
+                < 1e-6
         );
         assert!(
-            (out_1t.primal_bound.unwrap_or(0.0) - out_off.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+            (out_1t.primal_bound(&prob).unwrap_or(0.0)
+                - out_off.primal_bound(&prob).unwrap_or(0.0))
+            .abs()
+                < 1e-6
         );
         assert_eq!(out_2a.nodes, out_2b.nodes);
         assert_eq!(out_2a.lp_iters, out_2b.lp_iters);
-        assert_eq!(out_2a.primal_bound, out_2b.primal_bound);
+        assert_eq!(out_2a.primal_bound(&prob), out_2b.primal_bound(&prob));
         assert_eq!(out_2a.dual_bound, out_2b.dual_bound);
         assert_eq!(
             out_2a.telemetry.search.obj_prop_calls,
@@ -1169,6 +1156,6 @@ mod tests {
         assert!(st.prop.obj_prop.root_proven_optimal);
         let final_out = st.finish();
         assert_eq!(final_out.status, SolveStatus::Optimal);
-        assert!((final_out.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((final_out.primal_bound(&prob).unwrap_or(0.0) - 2.0).abs() < 1e-6);
     }
 }

@@ -13,11 +13,9 @@ use crate::search::assign_pricing_master::{
     rat_upper_for_incumbent, reconstruct_reduced_solution_refs, remaining_work_until,
     run_column_generation, seed_initial_columns, select_zero_loss_patterns, solve_master_mip,
 };
-use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::root::{RootEnv, RootIterData, RootReformOutcome, RootState};
 use crate::search::target_reform::record_certified_root_dual;
-use crate::search::types::{
-    ObjLattice, SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice,
-};
+use crate::search::types::{ObjLattice, certified_lattice_optimal, round_min_dual_to_lattice};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
 use std::ops::Range;
@@ -998,12 +996,12 @@ pub(super) fn run_root_assignment_pricing(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     iter: &RootIterData,
-) -> Option<Box<SearchOutput>> {
+) -> RootReformOutcome {
     if !passes_cheap_screen(&st.reduced)
         || env.budget.is_stopped()
         || (!env.budget.is_deterministic() && env.budget.remaining_secs() <= 0.1)
     {
-        return None;
+        return RootReformOutcome::Continue;
     }
     let (mark, work_before, lp_before, primal_before) = (
         ProfileMark::start(),
@@ -1011,7 +1009,9 @@ pub(super) fn run_root_assignment_pricing(
         st.metrics.lp_iters,
         st.inc.orig_obj(),
     );
-    let model = detect_assignment_structure(&st.reduced)?;
+    let Some(model) = detect_assignment_structure(&st.reduced) else {
+        return RootReformOutcome::Continue;
+    };
     let (improved, outcome, close_exact) = if st.is_certified_root_optimal() {
         (false, HeurOutcome::SubMipOptimalNoImprove, Some(true))
     } else {
@@ -1030,8 +1030,11 @@ pub(super) fn run_root_assignment_pricing(
             budget: env.budget,
             seed: env.config.seed,
         };
-        let (_, best_lb_q, _, improved, fathomed) =
-            run_pipeline(&mut host, ctx, inc_reduced.as_deref())?;
+        let Some((_, best_lb_q, _, improved, fathomed)) =
+            run_pipeline(&mut host, ctx, inc_reduced.as_deref())
+        else {
+            return RootReformOutcome::Continue;
+        };
         if st.is_certified_root_optimal() || fathomed {
             (
                 improved,
@@ -1088,7 +1091,9 @@ pub(super) fn run_root_assignment_pricing(
         improved,
         dt,
     );
-    close_exact.map(|exact| st.finish_root_bound_closed(&iter.lp, env.budget, exact))
+    close_exact.map_or(RootReformOutcome::Continue, |exact| {
+        RootReformOutcome::Finished(st.finish_root_bound_closed(&iter.lp, env.budget, exact))
+    })
 }
 
 #[cfg(test)]

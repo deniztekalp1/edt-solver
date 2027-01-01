@@ -139,11 +139,9 @@ impl RoundSnapshot {
 pub(super) fn collect_worker_cut_obs(
     lp_epoch: &LpEpochData,
     lp_sol: &crate::lp::LpSolution,
-    is_cutoff: bool,
-    track_cut_activity: bool,
     degenerate_slack_tol: f64,
 ) -> Option<Vec<CutRowObs>> {
-    (!is_cutoff && track_cut_activity && !lp_epoch.active_cuts.is_empty()).then(|| {
+    (!lp_epoch.active_cuts.is_empty()).then(|| {
         crate::cuts::observe_lp_cut_activity(
             &lp_epoch.lp,
             lp_epoch.orig_num_rows,
@@ -157,7 +155,8 @@ pub(super) fn collect_worker_cut_obs(
 }
 
 pub(super) fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
-    if env.config.verbose && st.ctrl.nodes_processed >= st.ctrl.last_log_nodes + 500 {
+    if env.config.verbosity.is_verbose() && st.ctrl.nodes_processed >= st.ctrl.last_log_nodes + 500
+    {
         st.ctrl.last_log_nodes = (st.ctrl.nodes_processed / 500) * 500;
         let cur_dual = st.current_dual_bound(None);
         println!(

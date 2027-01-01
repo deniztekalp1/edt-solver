@@ -11,6 +11,7 @@
 mod aggregator;
 mod block_proj;
 mod block_proj_enum;
+mod bound_side;
 mod clique_strengthen;
 mod cliques;
 mod disj_simplify;
@@ -112,6 +113,17 @@ pub use crate::presolve::row_agg::{
     aggregate_interchangeable_rows_with_modes_forced_collision,
 };
 
+/// Discriminated view of a [`PresolveOutput`]'s logical result.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PresolveOutcome<'a> {
+    /// Problem proven infeasible during presolve.
+    Infeasible,
+    /// All variables fixed to a verified original-space feasible solution.
+    Solved(&'a [f64]),
+    /// Problem reduced and still requires search.
+    Reduced,
+}
+
 /// Output of `presolve_mip`.
 #[derive(Debug, Clone)]
 pub struct PresolveOutput {
@@ -131,6 +143,21 @@ pub struct PresolveOutput {
     /// Transformed debug witness (when a `--debug-solution` was provided), valid on `reduced`.
     pub debug_sol: Option<DebugSolution>,
     pub block_proj_cert: Option<Arc<BlockProjectionCertData>>,
+}
+
+impl PresolveOutput {
+    /// Returns the discriminated presolve outcome, pairing `PresolveStatus::Solved`
+    /// with its verified original-space solution slice.
+    #[must_use]
+    pub fn outcome(&self) -> PresolveOutcome<'_> {
+        match (self.status, self.fixed_solution.as_deref()) {
+            (PresolveStatus::Infeasible, _) => PresolveOutcome::Infeasible,
+            (PresolveStatus::Solved, Some(vals)) => PresolveOutcome::Solved(vals),
+            (PresolveStatus::Solved, None) | (PresolveStatus::Reduced, _) => {
+                PresolveOutcome::Reduced
+            }
+        }
+    }
 }
 
 /// Runs sound presolve reductions on `problem`.
@@ -481,13 +508,14 @@ fn run_timed_pass<T>(
     let res = f(st);
     let dt = t0.elapsed_s();
     let nnz1 = if did_change(&res) {
-        update_nnz_after_pass(
-            st,
-            name,
-            nnz,
-            st.stats.rows_removed != r0 || st.stats.vars_substituted != s0,
-            st.stats.bounds_tightened != b0,
-        )
+        let change = if st.stats.rows_removed != r0 || st.stats.vars_substituted != s0 {
+            PassChangeKind::Structural
+        } else if st.stats.bounds_tightened != b0 {
+            PassChangeKind::BoundsOnly
+        } else {
+            PassChangeKind::None
+        };
+        update_nnz_after_pass(st, name, nnz, change)
     } else {
         nnz0
     };
@@ -504,15 +532,21 @@ fn run_timed_pass<T>(
     res
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassChangeKind {
+    None,
+    BoundsOnly,
+    Structural,
+}
+
 fn update_nnz_after_pass(
     st: &PresolveState<'_>,
     name: &str,
     nnz: &mut NnzTrack,
-    struct_changed: bool,
-    bounds_changed: bool,
+    change: PassChangeKind,
 ) -> usize {
     if nnz.cur_nnz > 50_000 && matches!(name, "fbbt_coeff" | "dual_locking") {
-        nnz.dirty |= struct_changed || bounds_changed;
+        nnz.dirty |= change != PassChangeKind::None;
         return nnz.cur_nnz;
     }
     let row_edit = matches!(
@@ -528,12 +562,12 @@ fn update_nnz_after_pass(
             | "probing"
             | "paired_probe"
     );
-    let need_scan = if struct_changed || row_edit {
-        if bounds_changed || struct_changed {
+    let need_scan = if change == PassChangeKind::Structural || row_edit {
+        if change != PassChangeKind::None {
             nnz.fixed_cnt = count_fixed_unsub(st);
         }
         true
-    } else if bounds_changed {
+    } else if change == PassChangeKind::BoundsOnly {
         let new_fixed = count_fixed_unsub(st);
         let changed = new_fixed != nnz.fixed_cnt;
         nnz.fixed_cnt = new_fixed;

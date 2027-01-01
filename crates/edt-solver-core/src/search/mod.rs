@@ -42,7 +42,6 @@ pub mod polish;
 mod restart;
 pub mod rins_two_round;
 mod root;
-pub(crate) mod root_dual_archive;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
@@ -69,9 +68,12 @@ mod tree_cuts;
 mod tree_sep;
 mod tree_state;
 mod types;
+mod watched;
 mod worker;
 
-pub use crate::search::types::{SearchConfig, SearchOutput, SearchProblem, SearchRole};
+pub use crate::search::types::{
+    SearchConfig, SearchOutput, SearchProblem, SearchRole, SearchVerbosity,
+};
 
 use crate::budget::Budget;
 use crate::cuts::{CutConfig, CutScope, RootCutCache};
@@ -101,11 +103,11 @@ use crate::search::root_reduction::{
     apply_tree_archived_rc_fixing, try_early_tree_root_reduction,
 };
 use crate::search::symmetry::SymmetryData;
-use crate::search::telemetry::SearchMetrics;
+use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
 use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
 use crate::search::tree_state::DualStagnationTracker;
 use crate::search::types::{
-    BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
+    BoundChange, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
     is_objective_integral, to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
@@ -113,14 +115,11 @@ use crate::trace_log::TraceLog;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-const INT_TOL: f64 = 1e-6;
-const SUB_INT_TOL: f64 = 1e-12;
-const BOUND_TOL: f64 = 1e-9;
+const BOUND_TOL: f64 = types::BOUND_TOL;
 const FEAS_TOL: f64 = 1e-6;
 const MAX_PLUNGE_DEPTH: u32 = 10;
 const STRONG_BRANCH_MAX_CANDS: usize = 6;
 const STRONG_BRANCH_ITER_LIMIT: u64 = 60;
-const STRONG_BRANCH_RELIABLE_CNT: u32 = 4;
 const MAX_ROOT_RESTARTS: u32 = 4;
 const MAX_CONFLICT_CLAUSES: usize = 4_096;
 const MAX_CONFLICT_DEPTH: u32 = 256;
@@ -559,7 +558,6 @@ impl<'a, 'b> TreeState<'a, 'b> {
         let (pb, sol) = self.inc.take_verified();
         self.metrics.finish(
             status,
-            pb,
             db.or(pb),
             sol,
             self.ctrl.nodes_processed,
@@ -769,7 +767,7 @@ mod tests {
                 time_limit_s: 10.0,
                 seed: 42,
                 threads,
-                verbose: false,
+                verbosity: crate::search::SearchVerbosity::Quiet,
                 enable_strong_branching: true,
                 enable_heuristics: false,
                 max_nodes: None,
@@ -796,11 +794,13 @@ mod tests {
         assert_eq!(out4a.status, SolveStatus::Optimal);
         assert_eq!(out4b.status, SolveStatus::Optimal);
         assert!(
-            (out1.primal_bound.unwrap_or(0.0) - out4a.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+            (out1.primal_bound(&prob).unwrap_or(0.0) - out4a.primal_bound(&prob).unwrap_or(0.0))
+                .abs()
+                < 1e-6
         );
         assert_eq!(out4a.nodes, out4b.nodes);
         assert_eq!(out4a.lp_iters, out4b.lp_iters);
-        assert_eq!(out4a.primal_bound, out4b.primal_bound);
+        assert_eq!(out4a.primal_bound(&prob), out4b.primal_bound(&prob));
         assert_eq!(out4a.dual_bound, out4b.dual_bound);
     }
 
@@ -868,7 +868,7 @@ mod tests {
                     time_limit_s: 30.0,
                     seed: 42,
                     threads,
-                    verbose: false,
+                    verbosity: crate::search::SearchVerbosity::Quiet,
                     enable_strong_branching: true,
                     enable_heuristics: false,
                     max_nodes: None,
@@ -915,7 +915,7 @@ mod tests {
                 time_limit_s: 30.0,
                 seed: 42,
                 threads: 1,
-                verbose: false,
+                verbosity: crate::search::SearchVerbosity::Quiet,
                 enable_strong_branching: true,
                 enable_heuristics: true,
                 max_nodes: None,
@@ -956,7 +956,7 @@ mod tests {
             );
             assert_eq!(out_a.lp_iters, out_b.lp_iters);
             assert_eq!(out_a.nodes, out_b.nodes);
-            assert_eq!(out_a.primal_bound, out_b.primal_bound);
+            assert_eq!(out_a.primal_bound(&prob), out_b.primal_bound(&prob));
         }
     }
 
@@ -1010,7 +1010,7 @@ mod tests {
             time_limit_s: 5.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -1078,7 +1078,7 @@ mod tests {
 
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Unknown);
-        assert_eq!(out.primal_bound, Some(-1.0));
+        assert_eq!(out.primal_bound(&prob), Some(-1.0));
         assert!(out.dual_bound.is_some_and(|db| (db - (-2.5)).abs() < 1e-6));
         assert_eq!(out.telemetry.search.numerical_errors, 1);
         assert_eq!(out.telemetry.search.unresolved_nodes_fathomed, 0);
@@ -1114,7 +1114,7 @@ mod tests {
 
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Optimal);
-        assert_eq!(out.primal_bound, Some(-2.0));
+        assert_eq!(out.primal_bound(&prob), Some(-2.0));
         assert_eq!(out.dual_bound, Some(-2.0));
         assert_eq!(out.telemetry.search.numerical_errors, 1);
         assert_eq!(out.telemetry.search.unresolved_nodes_fathomed, 1);
@@ -1133,7 +1133,7 @@ mod tests {
 
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Unknown);
-        assert!(out.primal_bound.is_none());
+        assert!(out.solution.is_none());
         assert!(out.dual_bound.is_some_and(|db| (db - (-2.5)).abs() < 1e-6));
         assert_eq!(out.telemetry.search.numerical_errors, 1);
         assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 1);
@@ -1181,7 +1181,7 @@ mod tests {
         assert_eq!(st_fathom.ctrl.unresolved_nodes.len(), 0);
         let out_opt = st_fathom.finish();
         assert_eq!(out_opt.status, SolveStatus::Optimal);
-        assert_eq!(out_opt.primal_bound, Some(-2.0));
+        assert_eq!(out_opt.primal_bound(&prob), Some(-2.0));
         assert_eq!(out_opt.dual_bound, Some(-2.0));
 
         let mut trace_unk = TraceLog::default();
@@ -1198,7 +1198,7 @@ mod tests {
         ));
         let out_unk = st_unk.finish();
         assert_eq!(out_unk.status, SolveStatus::Unknown);
-        assert_eq!(out_unk.primal_bound, Some(-1.0));
+        assert_eq!(out_unk.primal_bound(&prob), Some(-1.0));
         assert!(
             out_unk
                 .dual_bound
@@ -1274,7 +1274,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: true,
             enable_heuristics: true,
             max_nodes: Some(15),

@@ -8,7 +8,7 @@ use crate::cuts::CutConfig;
 use crate::index::NodeId;
 use crate::lp::LpMethod;
 use crate::paranoia::DebugSolution;
-use crate::presolve::{PresolveStatus, presolve_mip_with_options};
+use crate::presolve::{PresolveOutcome, presolve_mip_with_options};
 use crate::problem::MipProblem;
 use crate::profiler::ProfileMark;
 use crate::reformulate::lattice::{
@@ -37,7 +37,7 @@ pub struct SolveConfig {
     pub work_limit: Option<u64>,
     pub clock_scale: f64,
     pub debug_solution: Option<DebugSolution>,
-    pub verbose: bool,
+    pub verbosity: crate::search::SearchVerbosity,
     /// When `true`, stops immediately after Stage 1 presolve.
     pub presolve_only: bool,
     /// Optional per-component disable toggles for controlled ablations.
@@ -60,7 +60,7 @@ impl Default for SolveConfig {
             work_limit: None,
             clock_scale: 1.0,
             debug_solution: None,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             presolve_only: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::Auto,
@@ -354,7 +354,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         time_limit_s,
         seed: config.seed,
         threads: config.threads.max(1),
-        verbose: config.verbose,
+        verbosity: config.verbosity,
         enable_strong_branching: true,
         enable_heuristics: true,
         max_nodes: config.node_limit,
@@ -384,27 +384,27 @@ fn resolve_presolve_outcome(
     solve_timer: Timer,
     trace: &mut TraceLog<'_>,
 ) -> Option<VerifiedOutcome> {
-    match pre.status {
-        PresolveStatus::Infeasible => Some(VerifiedOutcome::new(
+    match pre.outcome() {
+        PresolveOutcome::Infeasible => Some(VerifiedOutcome::new(
             problem.obj_sense,
             SolveStatus::Infeasible,
             None,
             None,
             None,
         )),
-        PresolveStatus::Solved => pre.fixed_solution.as_ref().map(|vals| {
+        PresolveOutcome::Solved(vals) => {
             let obj = problem.eval_obj(vals);
             if let Some(cutoff) = initial_primal_cutoff.filter(|v| v.is_finite()) {
                 let min_obj = crate::reformulate::lattice::to_min_val(problem.obj_sense, obj);
                 let min_cut = crate::reformulate::lattice::to_min_val(problem.obj_sense, cutoff);
                 if min_obj >= min_cut - 1e-9 {
-                    return VerifiedOutcome::new(
+                    return Some(VerifiedOutcome::new(
                         problem.obj_sense,
                         SolveStatus::Infeasible,
                         None,
                         None,
                         None,
-                    );
+                    ));
                 }
             }
             trace.push(TraceEvent::Incumbent {
@@ -416,17 +416,17 @@ fn resolve_presolve_outcome(
             });
             let sol = Some(Solution {
                 obj_value: obj,
-                values: vals.clone(),
+                values: vals.to_vec(),
             });
-            VerifiedOutcome::new(
+            Some(VerifiedOutcome::new(
                 problem.obj_sense,
                 SolveStatus::Optimal,
                 Some(obj),
                 Some(obj),
                 sol,
-            )
-        }),
-        PresolveStatus::Reduced => budget.is_time_exceeded().then(|| {
+            ))
+        }
+        PresolveOutcome::Reduced => budget.is_time_exceeded().then(|| {
             let dual = compute_box_dual_bound(problem, &pre.orig_lb, &pre.orig_ub);
             let status = if is_interrupted() {
                 SolveStatus::Interrupted

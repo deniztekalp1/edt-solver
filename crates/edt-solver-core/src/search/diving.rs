@@ -462,7 +462,7 @@ fn solve_dive_lp(
         time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
         dual_obj_cutoff: ctx.best_min_obj.map(|b| b - 1e-7),
-        skip_safe_dual: true,
+        safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(lb, ub, Some(basis), &cfg);
@@ -519,7 +519,7 @@ pub fn try_rins_dive(
         time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
         dual_obj_cutoff: ctx.best_min_obj.map(|b| b - 1e-7),
-        skip_safe_dual: true,
+        safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
         ..LpConfig::default()
     };
     let sol = lp_solver.solve_with_bounds(&sub_lb, &sub_ub, Some(ctx.basis), &cfg);

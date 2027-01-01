@@ -2,11 +2,15 @@
 //! unit propagator with optional Achterberg 1-UIP reason-trail recording.
 
 use crate::lp::LpProblem;
-use crate::problem::{MipProblem, VarType};
-use crate::search::conflict::WatchEntry;
-use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
-use crate::search::conflict_trail::BoundDisjLit;
-use crate::search::conflict_trail::{FbbtConflict, FbbtTrail, TrailEntry, TrailReason};
+use crate::problem::MipProblem;
+use crate::row_activity::{
+    BoundTighten, DerivedBounds, RowDirtyQueue, TightenMode, is_binary_fixed, scan,
+    tighten_var_bound,
+};
+use crate::search::conflict::{ConflictPool, ConflictStore, WatchEntry, WatchState};
+use crate::search::conflict_trail::{
+    BoundDisjLit, FbbtConflict, FbbtTrail, TrailEntry, TrailReason,
+};
 use crate::search::obj_prop::ObjPropModel;
 use crate::search::types::BoundChange;
 use crate::search::{BOUND_TOL, FEAS_TOL};
@@ -22,6 +26,20 @@ fn should_propagate_row(lp: &LpProblem, r: usize) -> bool {
         || (lp.row_starts[r + 1] - lp.row_starts[r]) <= MAX_CUT_FBBT_ROW_LEN
 }
 
+#[inline]
+fn bin_lit_satisfied(col: usize, forbid_val: bool, lb: &[f64], ub: &[f64]) -> bool {
+    if forbid_val {
+        ub[col] < 0.5
+    } else {
+        lb[col] > 0.5
+    }
+}
+
+#[inline]
+fn bin_lit_falsified(col: usize, forbid_val: bool, lb: &[f64], ub: &[f64]) -> bool {
+    bin_lit_satisfied(col, !forbid_val, lb, ub)
+}
+
 /// Result of a bounded strong-branching FBBT probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbePropOutcome {
@@ -33,6 +51,17 @@ impl ProbePropOutcome {
     #[inline]
     pub(super) const fn is_feasible(self) -> bool {
         !matches!(self, Self::Infeasible)
+    }
+
+    #[inline]
+    pub(super) fn fold(self, tightened: &mut bool) -> bool {
+        match self {
+            Self::Infeasible => false,
+            Self::Feasible { tightened: t } => {
+                *tightened |= t;
+                true
+            }
+        }
     }
 }
 
@@ -81,50 +110,6 @@ impl<'a> QueueOpts<'a> {
     }
 }
 
-struct RowDirtyQueue {
-    queue: VecDeque<usize>,
-    in_queue: Vec<bool>,
-}
-
-impl RowDirtyQueue {
-    fn new(num_rows: usize) -> Self {
-        Self {
-            queue: VecDeque::with_capacity(num_rows.min(256)),
-            in_queue: vec![false; num_rows],
-        }
-    }
-
-    fn reset(&mut self, num_rows: usize) {
-        self.queue.clear();
-        self.in_queue.resize(num_rows, false);
-        self.in_queue.fill(false);
-    }
-
-    fn clear(&mut self) {
-        self.queue.clear();
-        self.in_queue.fill(false);
-    }
-
-    fn push(&mut self, r: usize) {
-        if !self.in_queue[r] {
-            self.in_queue[r] = true;
-            self.queue.push_back(r);
-        }
-    }
-
-    fn pop(&mut self) -> Option<usize> {
-        let r = self.queue.pop_front()?;
-        self.in_queue[r] = false;
-        Some(r)
-    }
-
-    fn drain_all(&mut self) {
-        while let Some(r) = self.queue.pop_front() {
-            self.in_queue[r] = false;
-        }
-    }
-}
-
 /// Reusable event-driven dirty-queue FBBT + conflict clause unit propagator.
 pub(super) struct FbbtWork {
     rows: RowDirtyQueue,
@@ -166,7 +151,7 @@ impl FbbtWork {
     }
 
     pub(super) fn enqueue_col_rows(&mut self, lp: &LpProblem, col: usize, skip_row: Option<usize>) {
-        if self.rows.queue.len() == self.rows.in_queue.len() {
+        if self.rows.is_full() {
             return;
         }
         for &r in &lp.col_rows[lp.col_starts[col]..lp.col_starts[col + 1]] {
@@ -176,10 +161,78 @@ impl FbbtWork {
         }
     }
 
+    pub(super) fn clear_queues(&mut self) {
+        self.rows.clear();
+        self.fixed_bin_queue.clear();
+        self.bound_change_queue.clear();
+    }
+
     pub(super) fn finish_queue(&mut self) {
         self.rows.drain_all();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundOrigin {
+    Normal,
+    Cutoff,
+}
+
+impl FbbtWork {
+    #[inline]
+    pub(super) fn push_trail_entry(
+        &mut self,
+        col: usize,
+        is_lower: bool,
+        bounds: (f64, f64),
+        origin: BoundOrigin,
+        reason: TrailReason,
+    ) {
+        self.trail.push(TrailEntry {
+            col: col as u32,
+            is_lower,
+            bound: bounds.0,
+            prev_bound: bounds.1,
+            decision_level: 0,
+            from_cutoff: matches!(origin, BoundOrigin::Cutoff),
+            reason,
+        });
+    }
+
+    #[inline]
+    pub(super) fn record_bound_change(
+        &mut self,
+        col: usize,
+        is_lower: bool,
+        bounds: (f64, f64),
+        origin: BoundOrigin,
+        reason: TrailReason,
+        flags: (bool, QueueOpts<'_>),
+    ) {
+        let (has_gen, opts) = flags;
+        if opts.record_trail {
+            self.push_trail_entry(col, is_lower, bounds, origin, reason);
+        }
+        self.record_obj_col_touch(opts.obj_prop, col, is_lower);
+        if has_gen {
+            self.bound_change_queue.push_back((col, is_lower));
+        }
+    }
+
+    fn run_full_plain(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        bounds: (&mut [f64], &mut [f64]),
+        pool: (&ConflictStore, &mut WatchState),
+    ) -> bool {
+        let mut budget = PropBudget::full(model.1.num_rows);
+        let ok = self
+            .run_queue(model, bounds, pool, &mut budget, QueueOpts::plain(false))
+            .is_feasible();
+        self.finish_queue();
+        ok
     }
 
     /// Runs event-driven FBBT seeded by all rows (used at root after reduced-cost fixing).
@@ -203,9 +256,7 @@ impl FbbtWork {
         ub: &mut [f64],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        self.rows.clear();
-        self.fixed_bin_queue.clear();
-        self.bound_change_queue.clear();
+        self.clear_queues();
         for i in 0..lp.num_rows {
             if should_propagate_row(lp, i) {
                 self.rows.push(i);
@@ -214,24 +265,12 @@ impl FbbtWork {
         let (store, watches) = conflicts.split_mut();
         if !store.is_empty() {
             for j in 0..reduced.vars.len() {
-                if reduced.vars[j].var_type == VarType::Binary && (ub[j] - lb[j]).abs() <= BOUND_TOL
-                {
+                if is_binary_fixed(reduced.vars[j].var_type, lb[j], ub[j]) {
                     self.fixed_bin_queue.push_back(j);
                 }
             }
         }
-        let mut budget = PropBudget::full(lp.num_rows);
-        let ok = self
-            .run_queue(
-                (reduced, lp),
-                (lb, ub),
-                (store, watches),
-                &mut budget,
-                QueueOpts::plain(false),
-            )
-            .is_feasible();
-        self.finish_queue();
-        ok
+        self.run_full_plain((reduced, lp), (lb, ub), (store, watches))
     }
 
     /// Runs event-driven FBBT + 2-watched conflict propagation seeded by `changes` (no trail).
@@ -246,36 +285,6 @@ impl FbbtWork {
     ) -> bool {
         let (store, watches) = conflicts.split_mut();
         self.propagate_from_changes_readonly(reduced, lp, (lb, ub), changes, (store, watches))
-    }
-
-    #[cfg(test)]
-    pub(super) fn propagate_from_changes_synced(
-        &mut self,
-        model: (&MipProblem, &LpProblem),
-        lb: &mut [f64],
-        ub: &mut [f64],
-        ref_bounds: (&[f64], &[f64]),
-        changes: &[BoundChange],
-        conflicts: &ConflictPool,
-    ) -> ProbePropOutcome {
-        if changes.is_empty() {
-            return ProbePropOutcome::Feasible { tightened: false };
-        }
-        let store = conflicts.store();
-        self.ext_watches
-            .sync_from(store, ref_bounds.0, ref_bounds.1);
-        let mut watches = std::mem::replace(&mut self.ext_watches, WatchState::new(0));
-        let mut budget = PropBudget::PROBE;
-        let out = self.propagate_dirty(
-            model,
-            (lb, ub),
-            changes,
-            (store, &mut watches),
-            &mut budget,
-            QueueOpts::plain(false),
-        );
-        self.ext_watches = watches;
-        out
     }
 
     pub(super) fn propagate_from_changes_readonly(
@@ -332,9 +341,7 @@ impl FbbtWork {
         changes: &[BoundChange],
         has_gen: bool,
     ) {
-        self.rows.clear();
-        self.fixed_bin_queue.clear();
-        self.bound_change_queue.clear();
+        self.clear_queues();
         let dedup = changes.len() > 1;
         let stamp = if dedup {
             let n = reduced.vars.len();
@@ -362,8 +369,7 @@ impl FbbtWork {
                 self.seed_side_stamp[c][side] = stamp;
             }
             if !col_seen {
-                if reduced.vars[c].var_type == VarType::Binary && (ub[c] - lb[c]).abs() <= BOUND_TOL
-                {
+                if is_binary_fixed(reduced.vars[c].var_type, lb[c], ub[c]) {
                     self.fixed_bin_queue.push_back(c);
                 }
                 self.enqueue_col_rows(lp, c, None);
@@ -384,9 +390,7 @@ impl FbbtWork {
         lits: &[(u32, bool)],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        self.rows.clear();
-        self.fixed_bin_queue.clear();
-        self.bound_change_queue.clear();
+        self.clear_queues();
         let (store, watches) = conflicts.split_mut();
         let has_gen = store.has_gen_clauses();
         for &(col_u32, val) in lits {
@@ -404,38 +408,7 @@ impl FbbtWork {
             }
             self.enqueue_col_rows(lp, c, None);
         }
-        let mut budget = PropBudget::full(lp.num_rows);
-        let ok = self
-            .run_queue(
-                (reduced, lp),
-                (lb, ub),
-                (store, watches),
-                &mut budget,
-                QueueOpts::plain(false),
-            )
-            .is_feasible();
-        self.finish_queue();
-        ok
-    }
-
-    #[inline]
-    fn record_row_tightening(
-        &mut self,
-        row_idx: usize,
-        col: usize,
-        is_lower: bool,
-        new_and_prev: (f64, f64),
-        from_rhs: bool,
-    ) {
-        self.trail.push(TrailEntry {
-            col: col as u32,
-            is_lower,
-            bound: new_and_prev.0,
-            prev_bound: new_and_prev.1,
-            decision_level: 0,
-            from_cutoff: false,
-            reason: TrailReason::Row { row_idx, from_rhs },
-        });
+        self.run_full_plain((reduced, lp), (lb, ub), (store, watches))
     }
 
     fn propagate_row(
@@ -448,43 +421,19 @@ impl FbbtWork {
     ) -> ProbePropOutcome {
         let (reduced, lp) = model;
         let (lb, ub) = bounds;
-        let start = lp.row_starts[i];
-        let end = lp.row_starts[i + 1];
-        let act = crate::row_activity::scan::<false>(
-            &lp.row_cols[start..end],
-            &lp.row_vals[start..end],
-            lb,
-            ub,
-        );
-        let crate::row_activity::RowActivity {
-            fin_min,
-            fin_max,
-            inf_min,
-            inf_max,
-        } = act;
-
-        let lhs = lp.row_lhs[i];
-        let rhs = lp.row_rhs[i];
-        if inf_min == 0 && fin_min > rhs + FEAS_TOL {
+        let (start, end) = (lp.row_starts[i], lp.row_starts[i + 1]);
+        let act = scan::<false>(&lp.row_cols[start..end], &lp.row_vals[start..end], lb, ub);
+        let (lhs, rhs) = (lp.row_lhs[i], lp.row_rhs[i]);
+        if let Some(from_rhs) = act.violated_side(lhs, rhs, FEAS_TOL) {
             if opts.record_trail {
                 self.trail.conflict = Some(FbbtConflict::RowActivity {
                     row_idx: i,
-                    from_rhs: true,
+                    from_rhs,
                 });
             }
             return ProbePropOutcome::Infeasible;
         }
-        if inf_max == 0 && fin_max < lhs - FEAS_TOL {
-            if opts.record_trail {
-                self.trail.conflict = Some(FbbtConflict::RowActivity {
-                    row_idx: i,
-                    from_rhs: false,
-                });
-            }
-            return ProbePropOutcome::Infeasible;
-        }
-        let (check_rhs, check_lhs) =
-            row_sides_can_tighten(lhs, rhs, fin_min, fin_max, inf_min, inf_max);
+        let (check_rhs, check_lhs) = act.sides_can_tighten(lhs, rhs);
         if !check_rhs && !check_lhs {
             return ProbePropOutcome::Feasible { tightened: false };
         }
@@ -499,25 +448,19 @@ impl FbbtWork {
             if a.abs() <= 1e-9 {
                 continue;
             }
-            let (nl, nu) = act.derive(
-                check_lhs.then_some(lhs),
-                check_rhs.then_some(rhs),
+            let Some(derived) = act.derive_tightened(
+                reduced.vars[j].var_type,
+                (check_lhs.then_some(lhs), check_rhs.then_some(rhs)),
                 a,
-                lb[j],
-                ub[j],
-            );
-            let nl_from_rhs = a < 0.0 && nl > lb[j];
-            let nu_from_rhs = a > 0.0 && nu < ub[j];
-            match self.apply_row_var_update(
-                (reduced, lp),
-                (i, j),
-                (lb, ub),
-                (nl, nu, nl_from_rhs, nu_from_rhs),
-                has_gen,
-                opts,
-            ) {
-                ProbePropOutcome::Infeasible => return ProbePropOutcome::Infeasible,
-                ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
+                (lb[j], ub[j]),
+            ) else {
+                continue;
+            };
+            if !self
+                .apply_row_var_update((reduced, lp), (i, j), (lb, ub), (derived, a), has_gen, opts)
+                .fold(&mut tightened)
+            {
+                return ProbePropOutcome::Infeasible;
             }
         }
         ProbePropOutcome::Feasible { tightened }
@@ -528,83 +471,69 @@ impl FbbtWork {
         model: (&MipProblem, &LpProblem),
         row_col: (usize, usize),
         bounds: (&mut [f64], &mut [f64]),
-        derived: (f64, f64, bool, bool),
+        derived_a: (DerivedBounds, f64),
         has_gen: bool,
         opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
         let (reduced, lp) = model;
         let (i, j) = row_col;
         let (lb, ub) = bounds;
-        let (mut nl, mut nu, nl_from_rhs, nu_from_rhs) = derived;
-        let record_trail = opts.record_trail;
-        if matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
-            if nl.is_finite() && nl > lb[j] + BOUND_TOL {
-                nl = (nl - 1e-7).ceil();
-            }
-            if nu.is_finite() && nu < ub[j] - BOUND_TOL {
-                nu = (nu + 1e-7).floor();
-            }
-        }
-        let imp_l =
-            nl.is_finite() && (!lb[j].is_finite() || nl > lb[j] + 1e-7 * (1.0 + lb[j].abs()));
-        let imp_u =
-            nu.is_finite() && (!ub[j].is_finite() || nu < ub[j] - 1e-7 * (1.0 + ub[j].abs()));
-        let eff_l = if imp_l { nl } else { lb[j] };
-        let eff_u = if imp_u { nu } else { ub[j] };
-        if eff_l > eff_u + BOUND_TOL {
-            if record_trail {
-                if eff_l > ub[j] + BOUND_TOL {
-                    self.trail.conflict = Some(FbbtConflict::RowActivity {
-                        row_idx: i,
-                        from_rhs: nl_from_rhs,
-                    });
-                } else if lb[j] > eff_u + BOUND_TOL {
-                    self.trail.conflict = Some(FbbtConflict::RowActivity {
-                        row_idx: i,
-                        from_rhs: nu_from_rhs,
-                    });
+        let (d, a) = derived_a;
+        let (nl_from_rhs, nu_from_rhs) = (a < 0.0, a > 0.0);
+        if d.eff_l > d.eff_u + BOUND_TOL {
+            if opts.record_trail {
+                let from_rhs = if d.eff_l > ub[j] + BOUND_TOL {
+                    nl_from_rhs
+                } else if lb[j] > d.eff_u + BOUND_TOL {
+                    nu_from_rhs
                 } else {
                     let prev = lb[j];
-                    lb[j] = eff_l;
-                    self.record_row_tightening(i, j, true, (eff_l, prev), nl_from_rhs);
-                    self.trail.conflict = Some(FbbtConflict::RowActivity {
-                        row_idx: i,
-                        from_rhs: nu_from_rhs,
-                    });
-                }
+                    lb[j] = d.eff_l;
+                    self.push_trail_entry(
+                        j,
+                        true,
+                        (d.eff_l, prev),
+                        BoundOrigin::Normal,
+                        TrailReason::Row {
+                            row_idx: i,
+                            from_rhs: nl_from_rhs,
+                        },
+                    );
+                    nu_from_rhs
+                };
+                self.trail.conflict = Some(FbbtConflict::RowActivity {
+                    row_idx: i,
+                    from_rhs,
+                });
             }
             return ProbePropOutcome::Infeasible;
         }
-        if imp_l {
-            let prev = lb[j];
-            lb[j] = nl;
-            if record_trail {
-                self.record_row_tightening(i, j, true, (nl, prev), nl_from_rhs);
-            }
-            self.record_obj_col_touch(opts.obj_prop, j, true);
-            if has_gen {
-                self.bound_change_queue.push_back((j, true));
+        for (imp, is_lower, new_b, from_rhs) in [
+            (d.imp_l, true, d.eff_l, nl_from_rhs),
+            (d.imp_u, false, d.eff_u, nu_from_rhs),
+        ] {
+            if imp {
+                let slot = if is_lower { &mut lb[j] } else { &mut ub[j] };
+                let prev = *slot;
+                *slot = new_b;
+                self.record_bound_change(
+                    j,
+                    is_lower,
+                    (new_b, prev),
+                    BoundOrigin::Normal,
+                    TrailReason::Row {
+                        row_idx: i,
+                        from_rhs,
+                    },
+                    (has_gen, opts),
+                );
             }
         }
-        if imp_u {
-            let prev = ub[j];
-            ub[j] = nu;
-            if record_trail {
-                self.record_row_tightening(i, j, false, (nu, prev), nu_from_rhs);
-            }
-            self.record_obj_col_touch(opts.obj_prop, j, false);
-            if has_gen {
-                self.bound_change_queue.push_back((j, false));
-            }
+        if is_binary_fixed(reduced.vars[j].var_type, lb[j], ub[j]) {
+            self.fixed_bin_queue.push_back(j);
         }
-        let tightened = imp_l || imp_u;
-        if tightened {
-            if reduced.vars[j].var_type == VarType::Binary && (ub[j] - lb[j]).abs() <= BOUND_TOL {
-                self.fixed_bin_queue.push_back(j);
-            }
-            self.enqueue_col_rows(lp, j, Some(i));
-        }
-        ProbePropOutcome::Feasible { tightened }
+        self.enqueue_col_rows(lp, j, Some(i));
+        ProbePropOutcome::Feasible { tightened: true }
     }
 
     pub(super) fn run_queue(
@@ -619,17 +548,15 @@ impl FbbtWork {
         let (lb, ub) = bounds;
         let (store, watches) = pool;
         let has_gen = store.has_gen_clauses();
-        let mut pops = 0usize;
-        let mut scanned_work = 0u64;
-        let mut tightened = false;
-        let mut infeasible = false;
+        let (mut pops, mut scanned_work, mut tightened, mut infeasible) =
+            (0usize, 0u64, false, false);
         loop {
-            match self.drain_conflict_units((reduced, lp), (lb, ub), (store, watches), opts) {
-                ProbePropOutcome::Infeasible => {
-                    infeasible = true;
-                    break;
-                }
-                ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
+            if !self
+                .drain_conflict_units((reduced, lp), (lb, ub), (store, watches), opts)
+                .fold(&mut tightened)
+            {
+                infeasible = true;
+                break;
             }
             let Some(i) = self.rows.pop() else {
                 break;
@@ -644,40 +571,23 @@ impl FbbtWork {
             };
             budget.max_terms = left;
             scanned_work = scanned_work.saturating_add(terms as u64 + 1);
-            match self.propagate_row((reduced, lp), i, (lb, ub), has_gen, opts) {
-                ProbePropOutcome::Infeasible => {
-                    infeasible = true;
-                    break;
-                }
-                ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
+            if !self
+                .propagate_row((reduced, lp), i, (lb, ub), has_gen, opts)
+                .fold(&mut tightened)
+            {
+                infeasible = true;
+                break;
             }
         }
         if scanned_work > 0 {
             crate::work::add(scanned_work);
         }
         if infeasible {
-            return ProbePropOutcome::Infeasible;
+            ProbePropOutcome::Infeasible
+        } else {
+            ProbePropOutcome::Feasible { tightened }
         }
-        ProbePropOutcome::Feasible { tightened }
     }
-}
-
-#[inline]
-fn row_sides_can_tighten(
-    lhs: f64,
-    rhs: f64,
-    fin_min: f64,
-    fin_max: f64,
-    inf_min: u32,
-    inf_max: u32,
-) -> (bool, bool) {
-    let check_rhs = rhs.is_finite()
-        && (inf_min == 1
-            || (inf_min == 0 && (inf_max > 0 || fin_max > rhs - 1e-7 * (1.0 + rhs.abs()))));
-    let check_lhs = lhs.is_finite()
-        && (inf_max == 1
-            || (inf_max == 0 && (inf_min > 0 || fin_min < lhs + 1e-7 * (1.0 + lhs.abs()))));
-    (check_rhs, check_lhs)
 }
 
 impl FbbtWork {
@@ -691,18 +601,15 @@ impl FbbtWork {
     ) -> bool {
         let (lb, ub) = bounds;
         let (uc, forbid_val, cid) = unit;
-        let record_trail = opts.record_trail;
-        let (prev, is_lower, new_bnd) = if forbid_val {
-            let p = ub[uc];
-            ub[uc] = 0.0;
-            (p, false, 0.0)
+        let (is_lower, new_bnd, slot) = if forbid_val {
+            (false, 0.0, &mut ub[uc])
         } else {
-            let p = lb[uc];
-            lb[uc] = 1.0;
-            (p, true, 1.0)
+            (true, 1.0, &mut lb[uc])
         };
+        let prev = *slot;
+        *slot = new_bnd;
         if lb[uc] > ub[uc] + BOUND_TOL {
-            if record_trail {
+            if opts.record_trail {
                 if is_lower {
                     lb[uc] = prev;
                 } else {
@@ -712,22 +619,15 @@ impl FbbtWork {
             }
             return false;
         }
-        if record_trail {
-            self.trail.push(TrailEntry {
-                col: uc as u32,
-                is_lower,
-                bound: new_bnd,
-                prev_bound: prev,
-                decision_level: 0,
-                from_cutoff: false,
-                reason: TrailReason::BinaryClause(cid),
-            });
-        }
-        self.record_obj_col_touch(opts.obj_prop, uc, is_lower);
+        self.record_bound_change(
+            uc,
+            is_lower,
+            (new_bnd, prev),
+            BoundOrigin::Normal,
+            TrailReason::BinaryClause(cid),
+            (store.has_gen_clauses(), opts),
+        );
         self.fixed_bin_queue.push_back(uc);
-        if store.has_gen_clauses() {
-            self.bound_change_queue.push_back((uc, is_lower));
-        }
         self.enqueue_col_rows(lp, uc, None);
         true
     }
@@ -748,15 +648,14 @@ impl FbbtWork {
             return ProbePropOutcome::Feasible { tightened: false };
         }
         let mut wlist = std::mem::take(&mut watches.watches[c][slot]);
-        let (mut i, mut j, mut conflict, mut tightened) = (0usize, 0usize, false, false);
-        let mut work = 0u64;
+        let (mut i, mut j, mut conflict, mut tightened, mut work) =
+            (0usize, 0usize, false, false, 0u64);
 
         while i < wlist.len() {
             let mut w = wlist[i];
             i += 1;
             work = work.saturating_add(1);
-            let (bc, bf) = (w.blocker.0 as usize, w.blocker.1);
-            if (bf && ub[bc] < 0.5) || (!bf && lb[bc] > 0.5) {
+            if bin_lit_satisfied(w.blocker.0 as usize, w.blocker.1, lb, ub) {
                 wlist[j] = w;
                 j += 1;
                 continue;
@@ -771,13 +670,13 @@ impl FbbtWork {
             };
             let other = clause[other_pos as usize];
             let (oc, of) = (other.0 as usize, other.1);
-            if (of && ub[oc] < 0.5) || (!of && lb[oc] > 0.5) {
+            if bin_lit_satisfied(oc, of, lb, ub) {
                 w.blocker = other;
                 wlist[j] = w;
                 j += 1;
                 continue;
             }
-            let other_falsified = (of && lb[oc] > 0.5) || (!of && ub[oc] < 0.5);
+            let other_falsified = bin_lit_falsified(oc, of, lb, ub);
             work = work.saturating_add(clause.len() as u64);
             let (sat_pos, repl_pos, unass_other) =
                 scan_clause_replacement(clause, (p0, p1), other_falsified, lb, ub);
@@ -787,34 +686,26 @@ impl FbbtWork {
                 j += 1;
                 continue;
             }
-            if !other_falsified {
-                if let Some(rk) = repl_pos {
-                    move_long_watch(watches, cid, self_is_p0, rk, other, clause[rk]);
-                    continue;
-                }
-                wlist[j] = w;
-                j += 1;
-                if !self.apply_bin_unit(lp, store, (lb, ub), (oc, of, cid), opts) {
-                    conflict = true;
-                    break;
-                }
-                tightened = true;
-            } else if let Some(rk) = repl_pos {
-                if unass_other.is_some() {
-                    move_long_watch(watches, cid, self_is_p0, rk, other, clause[rk]);
-                    continue;
-                }
-                wlist[j] = w;
-                j += 1;
-                let (rc, rf) = (clause[rk].0 as usize, clause[rk].1);
-                if !self.apply_bin_unit(lp, store, (lb, ub), (rc, rf, cid), opts) {
+            if let Some(rk) = repl_pos
+                && (!other_falsified || unass_other.is_some())
+            {
+                move_long_watch(watches, cid, self_is_p0, rk, other, clause[rk]);
+                continue;
+            }
+            wlist[j] = w;
+            j += 1;
+            let unit_lit = if other_falsified {
+                repl_pos.map(|rk| (clause[rk].0 as usize, clause[rk].1))
+            } else {
+                Some((oc, of))
+            };
+            if let Some((uc, uf)) = unit_lit {
+                if !self.apply_bin_unit(lp, store, (lb, ub), (uc, uf, cid), opts) {
                     conflict = true;
                     break;
                 }
                 tightened = true;
             } else {
-                wlist[j] = w;
-                j += 1;
                 if opts.record_trail {
                     self.trail.conflict = Some(FbbtConflict::BinaryClause { cid });
                 }
@@ -822,12 +713,8 @@ impl FbbtWork {
                 break;
             }
         }
-        while i < wlist.len() {
-            wlist[j] = wlist[i];
-            i += 1;
-            j += 1;
-        }
-        wlist.truncate(j);
+        wlist.copy_within(i.., j);
+        wlist.truncate(j + (wlist.len() - i));
         watches.watches[c][slot] = wlist;
         if work > 0 {
             crate::work::add(work);
@@ -854,16 +741,15 @@ impl FbbtWork {
             return ProbePropOutcome::Feasible { tightened: false };
         }
         let (lb, ub) = bounds;
-        let mut tightened = false;
-        let mut bin_work = 0u64;
-        loop {
+        let (mut tightened, mut infeasible, mut bin_work) = (false, false, 0u64);
+        'outer: loop {
             let mut progressed = false;
             while let Some(c) = self.fixed_bin_queue.pop_front() {
                 progressed = true;
                 bin_work = bin_work.saturating_add(1);
                 if lb[c] > ub[c] + BOUND_TOL {
-                    crate::work::add(bin_work);
-                    return ProbePropOutcome::Infeasible;
+                    infeasible = true;
+                    break 'outer;
                 }
                 let fixed_val = if lb[c] > 0.5 {
                     true
@@ -875,49 +761,41 @@ impl FbbtWork {
                 for bw in store.bin_watches_for(c, fixed_val) {
                     bin_work = bin_work.saturating_add(1);
                     let (oc, of) = (bw.other_col as usize, bw.other_forbid);
-                    if (of && ub[oc] < 0.5) || (!of && lb[oc] > 0.5) {
+                    if bin_lit_satisfied(oc, of, lb, ub) {
                         continue;
                     }
-                    if (of && lb[oc] > 0.5) || (!of && ub[oc] < 0.5) {
+                    if bin_lit_falsified(oc, of, lb, ub) {
                         if opts.record_trail {
                             self.trail.conflict = Some(FbbtConflict::BinaryClause {
                                 cid: bw.cid as usize,
                             });
                         }
-                        crate::work::add(bin_work);
-                        return ProbePropOutcome::Infeasible;
+                        infeasible = true;
+                        break 'outer;
                     }
                     if !self.apply_bin_unit(lp, store, (lb, ub), (oc, of, bw.cid as usize), opts) {
-                        crate::work::add(bin_work);
-                        return ProbePropOutcome::Infeasible;
+                        infeasible = true;
+                        break 'outer;
                     }
                     tightened = true;
                 }
-                match self.propagate_long_watches(
-                    lp,
-                    (lb, ub),
-                    (store, watches),
-                    (c, fixed_val),
-                    opts,
-                ) {
-                    ProbePropOutcome::Infeasible => {
-                        crate::work::add(bin_work);
-                        return ProbePropOutcome::Infeasible;
-                    }
-                    ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
+                if !self
+                    .propagate_long_watches(lp, (lb, ub), (store, watches), (c, fixed_val), opts)
+                    .fold(&mut tightened)
+                {
+                    infeasible = true;
+                    break 'outer;
                 }
             }
             if !store.has_gen_clauses() || self.bound_change_queue.is_empty() {
                 break;
             }
-            match self.drain_gen_clauses((reduced, lp), (lb, ub), store, opts) {
-                ProbePropOutcome::Infeasible => {
-                    if bin_work > 0 {
-                        crate::work::add(bin_work);
-                    }
-                    return ProbePropOutcome::Infeasible;
-                }
-                ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
+            if !self
+                .drain_gen_clauses((reduced, lp), (lb, ub), store, opts)
+                .fold(&mut tightened)
+            {
+                infeasible = true;
+                break;
             }
             if !progressed && self.fixed_bin_queue.is_empty() {
                 break;
@@ -926,7 +804,11 @@ impl FbbtWork {
         if bin_work > 0 {
             crate::work::add(bin_work);
         }
-        ProbePropOutcome::Feasible { tightened }
+        if infeasible {
+            ProbePropOutcome::Infeasible
+        } else {
+            ProbePropOutcome::Feasible { tightened }
+        }
     }
 
     fn drain_gen_clauses(
@@ -937,15 +819,12 @@ impl FbbtWork {
         opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
         let (lb, ub) = bounds;
-        let mut tightened = false;
-        let mut gen_work = 0u64;
-        while let Some((c, lb_increased)) = self.bound_change_queue.pop_front() {
+        let (mut tightened, mut infeasible, mut gen_work) = (false, false, 0u64);
+        'drain: while let Some((c, lb_increased)) = self.bound_change_queue.pop_front() {
             for &gid in store.gen_clauses_for(c, lb_increased) {
                 let lits = &store.gen_clause(gid).lits;
                 gen_work = gen_work.saturating_add(lits.len() as u64 + 1);
-                let mut satisfied = false;
-                let mut non_falsified = 0usize;
-                let mut unit_lit = None;
+                let (mut satisfied, mut non_falsified, mut unit_lit) = (false, 0usize, None);
                 for &lit in lits {
                     if lit.is_satisfied(lb, ub) {
                         satisfied = true;
@@ -966,25 +845,27 @@ impl FbbtWork {
                     if opts.record_trail {
                         self.trail.conflict = Some(FbbtConflict::GenClause { gid });
                     }
-                    crate::work::add(gen_work);
-                    return ProbePropOutcome::Infeasible;
+                    infeasible = true;
+                    break 'drain;
                 }
-                let Some(ul) = unit_lit else {
-                    continue;
-                };
-                match self.apply_gen_unit(model, (lb, ub), (ul, gid), opts) {
-                    ProbePropOutcome::Infeasible => {
-                        crate::work::add(gen_work);
-                        return ProbePropOutcome::Infeasible;
-                    }
-                    ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
+                if let Some(ul) = unit_lit
+                    && !self
+                        .apply_gen_unit(model, (lb, ub), (ul, gid), opts)
+                        .fold(&mut tightened)
+                {
+                    infeasible = true;
+                    break 'drain;
                 }
             }
         }
         if gen_work > 0 {
             crate::work::add(gen_work);
         }
-        ProbePropOutcome::Feasible { tightened }
+        if infeasible {
+            ProbePropOutcome::Infeasible
+        } else {
+            ProbePropOutcome::Feasible { tightened }
+        }
     }
 
     fn apply_gen_unit(
@@ -997,83 +878,41 @@ impl FbbtWork {
         let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let (ul, gid) = unit;
-        let record_trail = opts.record_trail;
         let uc = ul.col as usize;
-        let is_int = matches!(
-            reduced.vars[uc].var_type,
-            VarType::Binary | VarType::Integer
-        );
-        let tightened = if ul.is_lower {
-            let nl = if is_int {
-                (ul.bound - 1e-7).ceil()
-            } else {
-                ul.bound
-            };
-            if nl > ub[uc] + BOUND_TOL {
-                if record_trail {
+        let var_type = reduced.vars[uc].var_type;
+        match tighten_var_bound(
+            var_type,
+            ul.is_lower,
+            ul.bound,
+            (&mut lb[uc], &mut ub[uc]),
+            TightenMode::Direct,
+        ) {
+            BoundTighten::Infeasible => {
+                if opts.record_trail {
                     self.trail.conflict = Some(FbbtConflict::GenClause { gid });
                 }
-                return ProbePropOutcome::Infeasible;
+                ProbePropOutcome::Infeasible
             }
-            if !lb[uc].is_finite() || nl > lb[uc] + 1e-7 * (1.0 + lb[uc].abs()) {
-                let prev = lb[uc];
-                lb[uc] = nl;
-                if record_trail {
-                    self.trail.push(TrailEntry {
-                        col: uc as u32,
-                        is_lower: true,
-                        bound: nl,
-                        prev_bound: prev,
-                        decision_level: 0,
-                        from_cutoff: false,
-                        reason: TrailReason::GenClause(gid),
-                    });
+            BoundTighten::Unchanged => ProbePropOutcome::Feasible { tightened: false },
+            BoundTighten::Tightened {
+                new_bound,
+                prev_bound,
+            } => {
+                self.record_bound_change(
+                    uc,
+                    ul.is_lower,
+                    (new_bound, prev_bound),
+                    BoundOrigin::Normal,
+                    TrailReason::GenClause(gid),
+                    (true, opts),
+                );
+                if is_binary_fixed(var_type, lb[uc], ub[uc]) {
+                    self.fixed_bin_queue.push_back(uc);
                 }
-                true
-            } else {
-                false
+                self.enqueue_col_rows(lp, uc, None);
+                ProbePropOutcome::Feasible { tightened: true }
             }
-        } else {
-            let nu = if is_int {
-                (ul.bound + 1e-7).floor()
-            } else {
-                ul.bound
-            };
-            if lb[uc] > nu + BOUND_TOL {
-                if record_trail {
-                    self.trail.conflict = Some(FbbtConflict::GenClause { gid });
-                }
-                return ProbePropOutcome::Infeasible;
-            }
-            if !ub[uc].is_finite() || nu < ub[uc] - 1e-7 * (1.0 + ub[uc].abs()) {
-                let prev = ub[uc];
-                ub[uc] = nu;
-                if record_trail {
-                    self.trail.push(TrailEntry {
-                        col: uc as u32,
-                        is_lower: false,
-                        bound: nu,
-                        prev_bound: prev,
-                        decision_level: 0,
-                        from_cutoff: false,
-                        reason: TrailReason::GenClause(gid),
-                    });
-                }
-                true
-            } else {
-                false
-            }
-        };
-        if tightened {
-            self.record_obj_col_touch(opts.obj_prop, uc, ul.is_lower);
-            self.bound_change_queue.push_back((uc, ul.is_lower));
-            if reduced.vars[uc].var_type == VarType::Binary && (ub[uc] - lb[uc]).abs() <= BOUND_TOL
-            {
-                self.fixed_bin_queue.push_back(uc);
-            }
-            self.enqueue_col_rows(lp, uc, None);
         }
-        ProbePropOutcome::Feasible { tightened }
     }
 }
 
@@ -1104,18 +943,16 @@ fn scan_clause_replacement(
     ub: &[f64],
 ) -> (Option<usize>, Option<usize>, Option<usize>) {
     let (p0, p1) = (watched.0 as usize, watched.1 as usize);
-    let mut repl_pos = None;
-    let mut unass_other = None;
+    let (mut repl_pos, mut unass_other) = (None, None);
     for (k, &(lc_u32, lfv)) in clause.iter().enumerate() {
         if k == p0 || k == p1 {
             continue;
         }
         let lc = lc_u32 as usize;
-        if (lfv && ub[lc] < 0.5) || (!lfv && lb[lc] > 0.5) {
+        if bin_lit_satisfied(lc, lfv, lb, ub) {
             return (Some(k), repl_pos, unass_other);
         }
-        let is_falsified = (lfv && lb[lc] > 0.5) || (!lfv && ub[lc] < 0.5);
-        if !is_falsified {
+        if !bin_lit_falsified(lc, lfv, lb, ub) {
             if repl_pos.is_none() {
                 repl_pos = Some(k);
                 if !other_falsified {
@@ -1134,7 +971,36 @@ fn scan_clause_replacement(
 mod tests {
     use super::*;
     use crate::index::ColIdx;
-    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
+
+    fn propagate_from_changes_synced(
+        work: &mut FbbtWork,
+        model: (&MipProblem, &LpProblem),
+        lb: &mut [f64],
+        ub: &mut [f64],
+        ref_bounds: (&[f64], &[f64]),
+        changes: &[BoundChange],
+        conflicts: &ConflictPool,
+    ) -> ProbePropOutcome {
+        if changes.is_empty() {
+            return ProbePropOutcome::Feasible { tightened: false };
+        }
+        let store = conflicts.store();
+        work.ext_watches
+            .sync_from(store, ref_bounds.0, ref_bounds.1);
+        let mut watches = std::mem::replace(&mut work.ext_watches, WatchState::new(0));
+        let mut budget = PropBudget::PROBE;
+        let out = work.propagate_dirty(
+            model,
+            (lb, ub),
+            changes,
+            (store, &mut watches),
+            &mut budget,
+            QueueOpts::plain(false),
+        );
+        work.ext_watches = watches;
+        out
+    }
 
     #[test]
     fn probe_exceeding_term_budget_halts_safely_as_feasible() {
@@ -1182,65 +1048,42 @@ mod tests {
         let conflicts = ConflictPool::new(n);
         let mut work = FbbtWork::new(lp.num_rows);
 
-        // First row tightens x1 >= 3; second row exceeds MAX_PROBE_FBBT_TERMS and stops cleanly.
-        let mut lb = ref_lb.clone();
-        let mut ub = ref_ub.clone();
-        ub[0] = 2.0;
-        let change = BoundChange {
-            col: 0,
-            is_lower: false,
-            bound: 2.0,
-            from_rc_fix: false,
+        let mut run_probe = |col: u32, is_lower: bool, bound: f64| {
+            let (mut lb, mut ub) = (ref_lb.clone(), ref_ub.clone());
+            if is_lower {
+                lb[col as usize] = bound;
+            } else {
+                ub[col as usize] = bound;
+            }
+            let ch = BoundChange {
+                col,
+                is_lower,
+                bound,
+                from_rc_fix: false,
+            };
+            let out = propagate_from_changes_synced(
+                &mut work,
+                (&mip, &lp),
+                &mut lb,
+                &mut ub,
+                (&ref_lb, &ref_ub),
+                &[ch],
+                &conflicts,
+            );
+            (out, lb)
         };
-        let out = work.propagate_from_changes_synced(
-            (&mip, &lp),
-            &mut lb,
-            &mut ub,
-            (&ref_lb, &ref_ub),
-            &[change],
-            &conflicts,
-        );
+
+        // First row tightens x1 >= 3; second row exceeds MAX_PROBE_FBBT_TERMS and stops cleanly.
+        let (out, lb) = run_probe(0, false, 2.0);
         assert_eq!(out, ProbePropOutcome::Feasible { tightened: true });
         assert!((lb[1] - 3.0).abs() < 1e-9);
 
         // Changing a column that only touches the oversized row halts immediately with tightened=false.
-        let mut lb2 = ref_lb.clone();
-        let mut ub2 = ref_ub.clone();
-        lb2[2] = 5.0;
-        let change2 = BoundChange {
-            col: 2,
-            is_lower: true,
-            bound: 5.0,
-            from_rc_fix: false,
-        };
-        let out2 = work.propagate_from_changes_synced(
-            (&mip, &lp),
-            &mut lb2,
-            &mut ub2,
-            (&ref_lb, &ref_ub),
-            &[change2],
-            &conflicts,
-        );
+        let (out2, _) = run_probe(2, true, 5.0);
         assert_eq!(out2, ProbePropOutcome::Feasible { tightened: false });
 
         // Subsequent probe on the same FbbtWork still propagates cleanly after early exit.
-        let mut lb3 = ref_lb.clone();
-        let mut ub3 = ref_ub.clone();
-        ub3[0] = 1.0;
-        let change3 = BoundChange {
-            col: 0,
-            is_lower: false,
-            bound: 1.0,
-            from_rc_fix: false,
-        };
-        let out3 = work.propagate_from_changes_synced(
-            (&mip, &lp),
-            &mut lb3,
-            &mut ub3,
-            (&ref_lb, &ref_ub),
-            &[change3],
-            &conflicts,
-        );
+        let (out3, lb3) = run_probe(0, false, 1.0);
         assert_eq!(out3, ProbePropOutcome::Feasible { tightened: true });
         assert!((lb3[1] - 4.0).abs() < 1e-9);
     }

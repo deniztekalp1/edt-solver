@@ -260,6 +260,18 @@ pub enum LpStatus {
     NumericalError,
 }
 
+/// Safe dual certification policy for an LP solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SafeDualPolicy {
+    /// Certify safe dual bounds, allowing LU refactorization if needed.
+    #[default]
+    AllowRefactor,
+    /// Attempt cheap dual-certificate recovery before rebuilding LU for safe dual bounds.
+    RecoverBeforeRefactor,
+    /// Skip Neumaier-Shcherbina safe dual certification (ONLY for non-certifying primal heuristics).
+    Skip,
+}
+
 /// Configuration for a single LP solve.
 #[derive(Debug, Clone)]
 pub struct LpConfig {
@@ -273,10 +285,8 @@ pub struct LpConfig {
     pub dual_obj_cutoff: Option<f64>,
     /// Optional cooperative cancellation flag for concurrent root LP races.
     pub cancel_flag: Option<Arc<AtomicBool>>,
-    /// Attempt cheap dual-certificate recovery before rebuilding LU for safe dual bounds.
-    pub recover_safe_dual_before_refactor: bool,
-    /// Skip Neumaier-Shcherbina safe dual certification (ONLY for non-certifying primal heuristics).
-    pub skip_safe_dual: bool,
+    /// Safe dual certification policy for this LP solve.
+    pub safe_dual_mode: SafeDualPolicy,
     pub sifting: SiftingPolicy,
     pub dualize: DualizePolicy,
 }
@@ -292,8 +302,7 @@ impl Default for LpConfig {
             use_scaling: true,
             dual_obj_cutoff: None,
             cancel_flag: None,
-            recover_safe_dual_before_refactor: false,
-            skip_safe_dual: false,
+            safe_dual_mode: SafeDualPolicy::AllowRefactor,
             sifting: SiftingPolicy::Auto,
             dualize: DualizePolicy::Auto,
         }

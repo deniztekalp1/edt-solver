@@ -21,12 +21,31 @@ struct CmirEvalScratch {
     shifted: Vec<(usize, f64, bool, f64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RowSign {
+    Neg,
+    Pos,
+}
+
+impl RowSign {
+    #[inline]
+    const fn from_positive(positive: bool) -> Self {
+        if positive { Self::Pos } else { Self::Neg }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SignedRow {
+    row: usize,
+    sign: RowSign,
+}
+
 struct CmirWorkspace {
     base: DenseAcc,
     branch: DenseAcc,
     eval: CmirEvalScratch,
     used_rows: StampSet,
-    seen_pairs: BTreeSet<(usize, bool, usize, bool)>,
+    seen_pairs: BTreeSet<(SignedRow, SignedRow)>,
 }
 
 impl CmirWorkspace {
@@ -50,11 +69,11 @@ impl CmirWorkspace {
         self.used_rows.mark(seed_row);
     }
 
-    fn mark_pair_seen(&mut self, r1: usize, s1: bool, r2: usize, s2: bool) -> bool {
-        let key = if r1 <= r2 {
-            (r1, s1, r2, s2)
+    fn mark_pair_seen(&mut self, first: SignedRow, second: SignedRow) -> bool {
+        let key = if first.row <= second.row {
+            (first, second)
         } else {
-            (r2, s2, r1, s1)
+            (second, first)
         };
         self.seen_pairs.insert(key)
     }
@@ -239,7 +258,15 @@ fn run_scored_multirow_agg(
 
     for step1 in first_steps {
         let (r2, mult2, _) = step1;
-        if !ws.mark_pair_seen(r0, r0_pos, r2, mult2 > 0.0) {
+        let first = SignedRow {
+            row: r0,
+            sign: RowSign::from_positive(r0_pos),
+        };
+        let second = SignedRow {
+            row: r2,
+            sign: RowSign::from_positive(mult2 > 0.0),
+        };
+        if !ws.mark_pair_seen(first, second) {
             continue;
         }
         ws.branch.copy_from(&ws.base);

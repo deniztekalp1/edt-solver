@@ -1,8 +1,8 @@
 //! Paired binary probing for coupled demand-row conflict extraction and contradiction certificates.
 
+use crate::arith::{add_directed, term_bound_down};
 use crate::budget::Budget;
 use crate::index::ColIdx;
-use crate::lp::safe_dual::{add_directed, term_bound_down};
 use crate::presolve::MAX_PROBING_CONFLICTS;
 use crate::presolve::cliques::is_unfixed_bin01;
 use crate::presolve::locks::ExactExpansion;
@@ -183,7 +183,10 @@ fn evaluate_demand_pair(
                     "presolve_paired_probe_conflict",
                 );
             }
-            ctx.engine.add_implication(a, true, b, false);
+            ctx.engine.add_lit_implication(
+                crate::conflict_graph::BinLit::from_val(a, true),
+                crate::conflict_graph::BinLit::from_val(b, false),
+            );
             let canon = (a.min(b), a.max(b));
             if ctx.existing.insert((canon.0, true, canon.1, true)) {
                 ctx.newly_found.push(canon);

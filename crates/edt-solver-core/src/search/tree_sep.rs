@@ -171,17 +171,29 @@ fn install_tree_cuts_batched(
     (pool_added, fresh_added)
 }
 
+#[derive(Clone, Copy)]
+struct SepScanSummary {
+    work: u64,
+    added: usize,
+}
+
+impl SepScanSummary {
+    const fn opt(ran: bool, work: u64, added: usize) -> Option<Self> {
+        if ran {
+            Some(Self { work, added })
+        } else {
+            None
+        }
+    }
+}
+
 struct TreeResolveCtx<'a> {
     node_depth: u32,
     old_cuts: &'a Arc<[CutId]>,
     dbg_in_node: bool,
-    ran_pool: bool,
-    ran_fresh: bool,
-    pool_scan_work: u64,
-    fresh_scan_work: u64,
+    pool_scan: Option<SepScanSummary>,
+    fresh_scan: Option<SepScanSummary>,
     shared_w0: u64,
-    pool_added: usize,
-    fresh_added: usize,
 }
 
 fn sync_non_optimal_basis(st: &TreeState<'_, '_>, warm: Option<Basis>, lp_sol: &mut LpSolution) {
@@ -306,19 +318,19 @@ fn run_tree_fresh_sep(
 
 fn record_resolve_outcomes(st: &mut TreeState<'_, '_>, ctx: &TreeResolveCtx<'_>, gained: bool) {
     let shared_work = crate::work::current().saturating_sub(ctx.shared_w0);
-    let pool_work =
-        ctx.pool_scan_work
-            .saturating_add(if ctx.pool_added > 0 { shared_work } else { 0 });
-    let fresh_work =
-        ctx.fresh_scan_work
-            .saturating_add(if ctx.fresh_added > 0 { shared_work } else { 0 });
+    let fold_scan = |scan: Option<SepScanSummary>| {
+        scan.map(|s| {
+            let work = s
+                .work
+                .saturating_add(if s.added > 0 { shared_work } else { 0 });
+            (work, gained && s.added > 0)
+        })
+    };
     record_tree_sep_outcomes(
         st,
         ctx.node_depth,
-        ctx.ran_pool
-            .then_some((pool_work, gained && ctx.pool_added > 0)),
-        ctx.ran_fresh
-            .then_some((fresh_work, gained && ctx.fresh_added > 0)),
+        fold_scan(ctx.pool_scan),
+        fold_scan(ctx.fresh_scan),
     );
 }
 
@@ -532,13 +544,9 @@ pub(super) fn maybe_separate_tree_cuts_serial(
         node_depth: node.depth,
         old_cuts: &old_cuts,
         dbg_in_node,
-        ran_pool,
-        ran_fresh,
-        pool_scan_work,
-        fresh_scan_work,
+        pool_scan: SepScanSummary::opt(ran_pool, pool_scan_work, pool_added),
+        fresh_scan: SepScanSummary::opt(ran_fresh, fresh_scan_work, fresh_added),
         shared_w0,
-        pool_added,
-        fresh_added,
     };
     resolve_after_tree_cuts(env, st, &resolve_ctx, lp_sol, bounds_pair)
 }
@@ -724,10 +732,16 @@ mod tests {
         )
     }
 
+    #[derive(Clone, Copy)]
+    enum TreeSepFamily {
+        Both,
+        FreshOnly,
+        None,
+    }
+
     fn run_tree_sep_case(
         threads: usize,
-        enable_pool: bool,
-        enable_fresh: bool,
+        family: TreeSepFamily,
         seed_pooled_cut: bool,
     ) -> Option<SearchOutput> {
         let prob = make_reactivate_mip();
@@ -739,17 +753,17 @@ mod tests {
             postsolve_ops: Vec::new(),
         };
         let mut toggles = SolverToggles::default();
-        if !enable_pool {
+        if !matches!(family, TreeSepFamily::Both) {
             toggles.disable(Component::TreePoolCuts);
         }
-        if !enable_fresh {
+        if matches!(family, TreeSepFamily::None) {
             toggles.disable(Component::TreeFreshCuts);
         }
         let cfg = SearchConfig {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -826,19 +840,20 @@ mod tests {
 
     #[test]
     fn tree_pool_reactivation_fires_and_is_repeatable_on_4_threads() {
-        let s_on = run_tree_sep_case(1, true, true, true);
-        let s_off = run_tree_sep_case(1, false, true, true);
-        let p_a = run_tree_sep_case(4, true, true, true);
-        let p_b = run_tree_sep_case(4, true, true, true);
+        let s_on = run_tree_sep_case(1, TreeSepFamily::Both, true);
+        let s_off = run_tree_sep_case(1, TreeSepFamily::FreshOnly, true);
+        let p_a = run_tree_sep_case(4, TreeSepFamily::Both, true);
+        let p_b = run_tree_sep_case(4, TreeSepFamily::Both, true);
         assert!(s_on.is_some() && s_off.is_some() && p_a.is_some() && p_b.is_some());
         let (Some(s_on), Some(s_off), Some(p_a), Some(p_b)) = (s_on, s_off, p_a, p_b) else {
             return;
         };
+        let prob = make_reactivate_mip();
         assert_eq!(s_on.status, SolveStatus::Optimal);
         assert_eq!(s_off.status, SolveStatus::Optimal);
         assert_eq!(p_a.status, SolveStatus::Optimal);
-        assert_eq!(s_on.primal_bound, s_off.primal_bound);
-        assert_eq!(s_on.primal_bound, p_a.primal_bound);
+        assert_eq!(s_on.primal_bound(&prob), s_off.primal_bound(&prob));
+        assert_eq!(s_on.primal_bound(&prob), p_a.primal_bound(&prob));
         assert!(s_on.telemetry.lp_epochs.tree_cuts_from_pool >= 1);
         assert_eq!(s_off.telemetry.lp_epochs.tree_cuts_from_pool, 0);
         assert_eq!(p_a.nodes, p_b.nodes);
@@ -866,7 +881,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -938,19 +953,20 @@ mod tests {
 
     #[test]
     fn tree_fresh_cuts_fire_and_disable_cleanly_on_1_and_4_threads() {
-        let s_on = run_tree_sep_case(1, false, true, false);
-        let s_off = run_tree_sep_case(1, false, false, false);
-        let p_a = run_tree_sep_case(4, false, true, false);
-        let p_b = run_tree_sep_case(4, false, true, false);
+        let s_on = run_tree_sep_case(1, TreeSepFamily::FreshOnly, false);
+        let s_off = run_tree_sep_case(1, TreeSepFamily::None, false);
+        let p_a = run_tree_sep_case(4, TreeSepFamily::FreshOnly, false);
+        let p_b = run_tree_sep_case(4, TreeSepFamily::FreshOnly, false);
         assert!(s_on.is_some() && s_off.is_some() && p_a.is_some() && p_b.is_some());
         let (Some(s_on), Some(s_off), Some(p_a), Some(p_b)) = (s_on, s_off, p_a, p_b) else {
             return;
         };
+        let prob = make_reactivate_mip();
         assert_eq!(s_on.status, SolveStatus::Optimal);
         assert_eq!(s_off.status, SolveStatus::Optimal);
         assert_eq!(p_a.status, SolveStatus::Optimal);
-        assert_eq!(s_on.primal_bound, s_off.primal_bound);
-        assert_eq!(s_on.primal_bound, p_a.primal_bound);
+        assert_eq!(s_on.primal_bound(&prob), s_off.primal_bound(&prob));
+        assert_eq!(s_on.primal_bound(&prob), p_a.primal_bound(&prob));
         assert!(s_on.telemetry.lp_epochs.tree_fresh_scans >= 1);
         assert!(s_on.telemetry.lp_epochs.tree_cuts_fresh >= 1);
         assert_eq!(s_off.telemetry.lp_epochs.tree_fresh_scans, 0);
@@ -1068,7 +1084,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes,
@@ -1228,12 +1244,13 @@ mod tests {
             return;
         };
 
+        let prob = make_triple_cover_mip(num_triples);
         assert_eq!(on_out.status, SolveStatus::Optimal);
         assert_eq!(no_tp_out.status, SolveStatus::Optimal);
         assert_eq!(no_cp_out.status, SolveStatus::Optimal);
-        assert_eq!(on_out.primal_bound, Some(-95.0));
-        assert_eq!(no_tp_out.primal_bound, Some(-95.0));
-        assert_eq!(no_cp_out.primal_bound, Some(-95.0));
+        assert_eq!(on_out.primal_bound(&prob), Some(-95.0));
+        assert_eq!(no_tp_out.primal_bound(&prob), Some(-95.0));
+        assert_eq!(no_cp_out.primal_bound(&prob), Some(-95.0));
 
         assert!(on_out.telemetry.lp_epochs.tree_cuts_from_pool >= 1);
         assert!(on_active <= inherited + TREE_POOL_INHERITED_EXTRA);
@@ -1250,7 +1267,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,

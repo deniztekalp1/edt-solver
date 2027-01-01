@@ -1,10 +1,10 @@
 use crate::index::ColIdx;
 use crate::lp::{LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
+use crate::paranoia::assert_node_not_pruned as paranoia_assert_node_not_pruned;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
-use crate::search::BOUND_TOL;
-use crate::search::leaf::paranoia_assert_node_not_pruned;
+use crate::solution::BOUND_TOL;
 
 pub(crate) const MAX_ARCHIVED_DUALS: usize = 6;
 
@@ -127,26 +127,27 @@ impl RootDualArchive {
     fn insert_snapshot(&mut self, min_dual: f64, terms: Vec<ActiveRcTerm>) -> RecordOutcome {
         let mut dominated_indices = Vec::new();
         for (idx, existing) in self.snapshots.iter().enumerate() {
-            let rel = compare_snapshots(existing, min_dual, &terms);
-            if rel.existing_dominates_cand {
-                return RecordOutcome::DominatedByExisting;
-            }
-            if rel.cand_dominates_existing {
-                dominated_indices.push(idx);
-                continue;
-            }
-            if rel.near_duplicate {
-                let tol = DUAL_DUP_REL_TOL * (1.0 + existing.min_dual.abs());
-                if min_dual > existing.min_dual + tol {
-                    let seq = self.alloc_seq();
-                    self.snapshots[idx] = CertifiedDualSnapshot {
-                        seq,
-                        min_dual,
-                        terms,
-                    };
-                    return RecordOutcome::Stored(seq);
+            match compare_snapshots(existing, min_dual, &terms) {
+                SnapshotRelation::ExistingDominatesCand => {
+                    return RecordOutcome::DominatedByExisting;
                 }
-                return RecordOutcome::DuplicateOf(existing.seq);
+                SnapshotRelation::CandDominatesExisting => {
+                    dominated_indices.push(idx);
+                }
+                SnapshotRelation::NearDuplicate => {
+                    let tol = DUAL_DUP_REL_TOL * (1.0 + existing.min_dual.abs());
+                    if min_dual > existing.min_dual + tol {
+                        let seq = self.alloc_seq();
+                        self.snapshots[idx] = CertifiedDualSnapshot {
+                            seq,
+                            min_dual,
+                            terms,
+                        };
+                        return RecordOutcome::Stored(seq);
+                    }
+                    return RecordOutcome::DuplicateOf(existing.seq);
+                }
+                SnapshotRelation::Distinct => {}
             }
         }
 
@@ -202,10 +203,12 @@ impl RootDualArchive {
     }
 }
 
-struct SnapshotRelation {
-    existing_dominates_cand: bool,
-    cand_dominates_existing: bool,
-    near_duplicate: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotRelation {
+    ExistingDominatesCand,
+    CandDominatesExisting,
+    NearDuplicate,
+    Distinct,
 }
 
 fn compare_snapshots(
@@ -301,10 +304,14 @@ fn compare_snapshots(
         near_dup = false;
     }
 
-    SnapshotRelation {
-        existing_dominates_cand: existing.min_dual >= cand_dual - 1e-9 && !b_has_novel,
-        cand_dominates_existing: cand_dual >= existing.min_dual - 1e-9 && !a_has_novel,
-        near_duplicate: near_dup,
+    if existing.min_dual >= cand_dual - 1e-9 && !b_has_novel {
+        SnapshotRelation::ExistingDominatesCand
+    } else if cand_dual >= existing.min_dual - 1e-9 && !a_has_novel {
+        SnapshotRelation::CandDominatesExisting
+    } else if near_dup {
+        SnapshotRelation::NearDuplicate
+    } else {
+        SnapshotRelation::Distinct
     }
 }
 
@@ -650,7 +657,12 @@ mod tests {
     use super::*;
     use crate::lp::{DualSimplexSolver, LpConfig};
     use crate::problem::{ConstraintRow, RowSense, Variable};
-    use crate::search::types::to_min_obj;
+    fn to_min_obj(sense: ObjSense, val: f64) -> f64 {
+        match sense {
+            ObjSense::Minimize => val,
+            ObjSense::Maximize => -val,
+        }
+    }
     use crate::solve::{SolveConfig, solve_mip};
     use crate::stats::SolveStatus;
     use crate::toggles::Component;
@@ -1169,7 +1181,7 @@ mod tests {
             let cfg_on = SolveConfig {
                 time_limit_s: 5.0,
                 seed: 42,
-                debug_solution: Some(dbg.clone()),
+                debug_solution: Some(dbg),
                 ..SolveConfig::default()
             };
             let mut cfg_off = cfg_on.clone();

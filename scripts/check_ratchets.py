@@ -37,6 +37,29 @@ ALLOWED_DISALLOWED_TYPES_FILES: set[str] = {
     "crates/edt-solver-core/src/budget.rs",
 }
 
+# Strict cross-subsystem dependency DAG inside `crates/edt-solver-core/src/`.
+CORE_SUBSYSTEM_ALLOWED_DEPS: dict[str, set[str]] = {
+    "lp": set(),
+    "presolve": set(),
+    "cuts": {"lp", "presolve"},
+    "search": {"lp", "presolve", "cuts"},
+}
+
+SEARCH_LEAF_FORBIDDEN_IMPORTS: dict[str, tuple[str, ...]] = {
+    "crates/edt-solver-core/src/search/types.rs": ("crate::search::",),
+    "crates/edt-solver-core/src/search/leaf.rs": (
+        "crate::search::root",
+        "crate::search::worker",
+        "crate::search::parallel_pool",
+        "crate::search::tree_state",
+        "crate::search::telemetry",
+    ),
+}
+
+CRATE_REF_RE = re.compile(r"\bcrate::([a-z0-9_]+(?:::[a-z0-9_]+)?)")
+TOGGLE_BLOCK_RE = re.compile(r"define_components!\s*\{(.*?)\}", re.S)
+TOGGLE_ENTRY_RE = re.compile(r"^\s*(\w+)\s*=>\s*\(\"([^\"]+)\"", re.M)
+
 WAIVER_RE = re.compile(r"(?:too_many_(?:lines|arguments)|struct_excessive_bools|cognitive_complexity)")
 BRANCH_RE = re.compile(r"\b(?:if|else|match|while|for)\b")
 ALLOW_RE = re.compile(r"#!?\s*\[allow\(")
@@ -140,6 +163,9 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
         if rel not in existing:
             errors.append(f"stale LEGACY_CEILINGS entry '{rel}' (remove from scripts/check_ratchets.py)")
 
+    errors.extend(check_core_dag_and_leaves(root))
+    errors.extend(check_toggle_liveness(root, rs_files))
+
     if not errors:
         print(
             f"ratchets OK: allows={total_allows}/{MAX_PROD_ALLOW_ATTRS} | waivers={total_waivers} | "
@@ -147,6 +173,67 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
             f"branches={total_branches} | files>=1000={files_ge_1000} | "
             f"bloated_structs={total_bloated} | opt_bags={total_opt_bags}"
         )
+    return errors
+
+
+def check_core_dag_and_leaves(root: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    core_src = root / "crates/edt-solver-core/src"
+    if not core_src.is_dir():
+        return errors
+    for path in sorted(core_src.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        prod_text = prod_slice(rel, path.read_text(encoding="utf-8"))
+        sub_rel = path.relative_to(core_src)
+        top = sub_rel.parts[0] if len(sub_rel.parts) > 1 else ""
+        if top in CORE_SUBSYSTEM_ALLOWED_DEPS:
+            allowed = CORE_SUBSYSTEM_ALLOWED_DEPS[top]
+            for match in CRATE_REF_RE.finditer(prod_text):
+                target_top = match.group(1).split("::")[0]
+                if target_top in CORE_SUBSYSTEM_ALLOWED_DEPS and target_top != top and target_top not in allowed:
+                    errors.append(
+                        f"{rel}: forbidden cross-subsystem edge '{top} -> {target_top}' "
+                        f"(via crate::{match.group(1)}; allowed: {sorted(allowed)})"
+                    )
+        if rel in SEARCH_LEAF_FORBIDDEN_IMPORTS:
+            for forbidden in SEARCH_LEAF_FORBIDDEN_IMPORTS[rel]:
+                if forbidden in prod_text:
+                    errors.append(
+                        f"{rel}: forbidden upward search import '{forbidden}' in leaf module"
+                    )
+    return errors
+
+
+def check_toggle_liveness(root: pathlib.Path, rs_files: list[pathlib.Path]) -> list[str]:
+    errors: list[str] = []
+    toggles_path = root / "crates/edt-solver-core/src/toggles.rs"
+    if not toggles_path.is_file():
+        return errors
+    toggles_text = toggles_path.read_text(encoding="utf-8")
+    block = TOGGLE_BLOCK_RE.search(toggles_text)
+    if not block:
+        return errors
+    entries = TOGGLE_ENTRY_RE.findall(block.group(1))
+    prod_corpus: list[str] = []
+    test_corpus: list[str] = []
+    for path in rs_files:
+        rel = path.relative_to(root).as_posix()
+        txt = path.read_text(encoding="utf-8")
+        if "/tests/" in rel:
+            test_corpus.append(txt)
+        else:
+            parts = txt.split("\nmod tests {")
+            if rel != "crates/edt-solver-core/src/toggles.rs":
+                prod_corpus.append(parts[0])
+            if len(parts) > 1:
+                test_corpus.append(parts[1])
+    all_prod = "\n".join(prod_corpus)
+    all_test = "\n".join(test_corpus)
+    for variant, name in entries:
+        if f"Component::{variant}" not in all_prod:
+            errors.append(f"toggles.rs: Component::{variant} has zero production references")
+        if f"Component::{variant}" not in all_test and f'"{name}"' not in all_test:
+            errors.append(f"toggles.rs: Component::{variant} ('{name}') has zero test references")
     return errors
 
 

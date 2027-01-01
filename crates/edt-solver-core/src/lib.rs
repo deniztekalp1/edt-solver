@@ -1,5 +1,6 @@
 //! Core data structures, strongly-typed indices, telemetry types, and the solver entrypoint.
 
+pub(crate) mod arith;
 pub mod budget;
 pub(crate) mod conflict_graph;
 mod conflict_graph_ops;
@@ -13,6 +14,7 @@ pub mod profiler;
 pub mod reformulate;
 pub mod row_activity;
 pub mod search;
+pub mod solution;
 pub mod solve;
 pub mod stats;
 mod stats_telemetry;
@@ -22,7 +24,7 @@ pub mod types;
 pub mod work;
 
 pub use budget::{Budget, Timer, clear_interrupt, is_interrupted, request_interrupt};
-pub use index::{ColIdx, NodeId, RowIdx};
+pub use index::{ColIdx, CutId, NodeId, RowIdx};
 pub use paranoia::DebugSolution;
 pub use problem::{MipProblem, ObjSense, ProblemStats, RowSense, VarType};
 pub use profiler::{ComponentProfile, ComponentProfiler, ProfileComponent, ProfileMark};

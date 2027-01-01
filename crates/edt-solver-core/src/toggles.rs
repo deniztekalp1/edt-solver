@@ -531,4 +531,26 @@ mod tests {
             "disabled heuristic 'polish_2opt' should not have run"
         );
     }
+
+    #[test]
+    fn disable_csv_covers_presolve_cut_manage_and_search_components() {
+        let csv = "sparsify,row_enum,integer_div,gf2,inter_round_heur,cut_incumbent_cutoff,restarts,polish_1opt";
+        let toggles = SolverToggles::from_disable_csv(csv);
+        assert!(toggles.is_ok());
+        if let Ok(t) = toggles {
+            for comp in [
+                Component::Sparsify,
+                Component::RowEnum,
+                Component::IntegerDiv,
+                Component::Gf2,
+                Component::InterRoundHeur,
+                Component::CutIncumbentCutoff,
+                Component::Restarts,
+                Component::Polish1Opt,
+            ] {
+                assert!(!t.is_enabled(comp));
+            }
+            assert!(t.is_enabled(Component::Cmir));
+        }
+    }
 }

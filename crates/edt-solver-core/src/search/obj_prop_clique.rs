@@ -959,7 +959,7 @@ mod tests {
                 200_000,
             );
             let mut lb = lp.col_lb.clone();
-            let mut ub = lp.col_ub.clone();
+            let mut ub = lp.col_ub;
             for &fix in &out.fixed_cols {
                 if fix.val {
                     lb[fix.col] = lb[fix.col].max(1.0);
@@ -1021,7 +1021,7 @@ mod tests {
                 time_limit_s: 10.0,
                 seed: 7,
                 threads: 1,
-                verbose: false,
+                verbosity: crate::search::SearchVerbosity::Quiet,
                 enable_strong_branching: true,
                 enable_heuristics: true,
                 max_nodes: None,
@@ -1046,7 +1046,7 @@ mod tests {
                 None,
             );
             assert_eq!(out.status, SolveStatus::Optimal);
-            assert!((out.primal_bound.unwrap_or(0.0) - (-20.0)).abs() < 1e-6);
+            assert!((out.primal_bound(&mip).unwrap_or(0.0) - (-20.0)).abs() < 1e-6);
         }
 
         let lp = LpProblem::from_mip(&mip, None, None);
@@ -1066,7 +1066,7 @@ mod tests {
         );
         assert!(!out.pruned);
         let mut lb = lp.col_lb.clone();
-        let mut ub = lp.col_ub.clone();
+        let mut ub = lp.col_ub;
         for &fix in &out.fixed_cols {
             if fix.val {
                 lb[fix.col] = lb[fix.col].max(1.0);

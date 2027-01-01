@@ -7,16 +7,17 @@
 use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
-use crate::problem::{MipProblem, RowSense, VarType};
+use crate::problem::{MipProblem, VarType};
 use crate::row_activity::{obj_lower_bound_exceeds_cutoff, row_activity_contradicts};
 use crate::search::local_model::{
     LpRepairCfg, ProblemView, compute_lp_activities, fill_fixed_int_bounds, imp_limit,
-    neumaier_add, raw_row_violation,
+    raw_row_violation,
 };
 use crate::search::types::to_min_obj;
+pub use crate::solution::{polish_reduced_solution, verify_original_solution};
 
-pub(super) const INT_TOL: f64 = 1e-6;
-pub(super) const FEAS_TOL: f64 = 1e-6;
+pub(super) const INT_TOL: f64 = crate::solution::INT_TOL;
+pub(super) const FEAS_TOL: f64 = crate::solution::FEAS_TOL;
 
 /// Shared read-only context for rounding, diving, and RINS-dive heuristics.
 #[derive(Debug, Clone, Copy)]
@@ -58,91 +59,6 @@ pub struct PolishCtx<'a> {
     pub inc_orig_sol: &'a [f64],
     pub budget: Budget,
     pub seed: u64,
-}
-
-#[inline]
-fn bound_viol(lhs: f64, rhs: f64, skip: bool) -> f64 {
-    if skip {
-        0.0
-    } else {
-        let d = lhs - rhs;
-        if d.is_nan() {
-            f64::INFINITY
-        } else {
-            d.max(0.0)
-        }
-    }
-}
-
-/// Verifies a full original-space solution vector against the unmodified `MipProblem`.
-#[must_use]
-pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Option<f64> {
-    if values.len() != orig_problem.num_vars() {
-        return None;
-    }
-
-    for (var, &val) in orig_problem.vars.iter().zip(values.iter()) {
-        let lb_viol = bound_viol(var.lb, val, var.lb == f64::NEG_INFINITY);
-        let ub_viol = bound_viol(val, var.ub, var.ub == f64::INFINITY);
-        if !val.is_finite() || lb_viol.max(ub_viol) > FEAS_TOL {
-            return None;
-        }
-        if matches!(var.var_type, VarType::Binary | VarType::Integer)
-            && (val - val.round()).abs() > INT_TOL
-        {
-            return None;
-        }
-    }
-
-    for row in &orig_problem.rows {
-        if row.sense == RowSense::Free {
-            continue;
-        }
-        let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
-        for (&col, &coeff) in row.cols.iter().zip(row.vals.iter()) {
-            let x = values[col.as_usize()];
-            if !coeff.is_finite() || !x.is_finite() || !neumaier_add(&mut sum, &mut comp, coeff * x)
-            {
-                return None;
-            }
-        }
-        let act = sum + comp;
-        let low_viol = bound_viol(row.lhs, act, row.lhs == f64::NEG_INFINITY);
-        let high_viol = bound_viol(act, row.rhs, row.rhs == f64::INFINITY);
-        if !act.is_finite() || low_viol.max(high_viol) > FEAS_TOL {
-            return None;
-        }
-    }
-
-    if !orig_problem.obj_offset.is_finite() {
-        return None;
-    }
-    let (mut obj_sum, mut obj_comp) = (orig_problem.obj_offset, 0.0_f64);
-    for (var, &val) in orig_problem.vars.iter().zip(values.iter()) {
-        if !var.obj.is_finite() || !neumaier_add(&mut obj_sum, &mut obj_comp, var.obj * val) {
-            return None;
-        }
-    }
-    let obj = obj_sum + obj_comp;
-    obj.is_finite().then_some(obj)
-}
-
-/// Cleans near-integer values to exact integers and clamps tiny bound noise.
-pub fn polish_reduced_solution(reduced: &MipProblem, values: &mut [f64]) {
-    for (var, val) in reduced.vars.iter().zip(values.iter_mut()) {
-        if matches!(var.var_type, VarType::Binary | VarType::Integer) {
-            let r = val.round();
-            if (*val - r).abs() <= 1e-5 {
-                *val = r;
-            }
-        }
-        if var.lb.is_finite() && *val < var.lb && var.lb - *val <= 1e-6 {
-            *val = var.lb;
-        }
-        if var.ub.is_finite() && *val > var.ub && *val - var.ub <= 1e-6 {
-            *val = var.ub;
-        }
-    }
 }
 
 #[inline]
@@ -259,13 +175,20 @@ fn repair_rounded_candidate(
         .map(|sol| (sol.inc.orig_obj, sol.inc.min_obj, sol.inc.orig_sol))
 }
 
+/// Rounding strategy mode for [`try_rounding_heuristic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    Basic,
+    WithShifted,
+}
+
 /// Fast rounding heuristic with strategy deduplication, objective cutoff, and optional LP repair.
 #[must_use]
 pub fn try_rounding_heuristic(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
     has_continuous: bool,
-    enable_shifted_rounding: bool,
+    mode: RoundingMode,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
@@ -294,8 +217,9 @@ pub fn try_rounding_heuristic(
         return verify_original_solution(ctx.orig_problem, &orig_cand).map(|obj| (obj, orig_cand));
     }
 
-    let use_shifted =
-        enable_shifted_rounding && frac_ints.len() <= 2_000 && ctx.lp.row_vals.len() <= 500_000;
+    let use_shifted = matches!(mode, RoundingMode::WithShifted)
+        && frac_ints.len() <= 2_000
+        && ctx.lp.row_vals.len() <= 500_000;
     let num_strategies: u8 = if use_shifted { 5 } else { 4 };
     let (mut best, mut cand) = (None, base_cand.clone());
     let mut tried: Vec<Vec<f64>> = Vec::with_capacity(usize::from(num_strategies));
@@ -387,7 +311,7 @@ pub fn polish_binary_incumbent(
         max_iters: base_max_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
-        skip_safe_dual: true,
+        safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
         ..LpConfig::default()
     };
     let base_sol = lean_solver.solve_with_bounds(&polish_lb, &polish_ub, None, &base_cfg);
@@ -544,7 +468,7 @@ mod tests {
     use super::*;
     use crate::index::ColIdx;
     use crate::presolve::PresolveMap;
-    use crate::problem::{ConstraintRow, ObjSense, Variable};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
 
     #[test]
     fn rounding_respects_cutoff_and_repairs_mixed_integer() {
@@ -610,7 +534,13 @@ mod tests {
             best_min_obj: None,
             max_repair_iters: 250,
         };
-        let res = try_rounding_heuristic(&ctx_no_cut, &mut solver, true, false, &mut iters_no_cut);
+        let res = try_rounding_heuristic(
+            &ctx_no_cut,
+            &mut solver,
+            true,
+            RoundingMode::Basic,
+            &mut iters_no_cut,
+        );
         assert!(res.is_some(), "must find feasible rounded solution");
         if let Some((obj, _)) = res {
             assert!((obj - 1.0).abs() <= 1e-6);
@@ -623,7 +553,14 @@ mod tests {
             ..ctx_no_cut
         };
         assert!(
-            try_rounding_heuristic(&ctx_cut, &mut solver, true, false, &mut iters_cut).is_none()
+            try_rounding_heuristic(
+                &ctx_cut,
+                &mut solver,
+                true,
+                RoundingMode::Basic,
+                &mut iters_cut
+            )
+            .is_none()
         );
     }
 
@@ -774,8 +711,20 @@ mod tests {
             max_repair_iters: 800,
         };
         let (mut it1, mut it2) = (0u64, 0u64);
-        let res1 = try_rounding_heuristic(&ctx, &mut solver, false, true, &mut it1);
-        let res2 = try_rounding_heuristic(&ctx, &mut solver, false, true, &mut it2);
+        let res1 = try_rounding_heuristic(
+            &ctx,
+            &mut solver,
+            false,
+            RoundingMode::WithShifted,
+            &mut it1,
+        );
+        let res2 = try_rounding_heuristic(
+            &ctx,
+            &mut solver,
+            false,
+            RoundingMode::WithShifted,
+            &mut it2,
+        );
         assert_eq!(res1, res2);
         assert!(res1.is_some(), "shifted rounding must resolve x0+x1+x2=1");
         if let Some((obj, sol)) = res1 {

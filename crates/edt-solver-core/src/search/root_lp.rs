@@ -25,16 +25,22 @@ use crate::work::WorkCollect;
 const CONCURRENT_RACE_MIN_NNZ: usize = 100_000;
 const CONCURRENT_BARRIER_DELAY: Duration = Duration::from_millis(1500);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootRaceTiming {
+    WallClock,
+    Deterministic,
+}
+
 pub(super) fn should_run_concurrent_root_race(
     lp_method: LpMethod,
     threads: usize,
-    is_deterministic: bool,
+    timing: RootRaceTiming,
     barrier_enabled: bool,
     nnz: usize,
 ) -> bool {
     lp_method == LpMethod::Auto
         && threads >= 2
-        && !is_deterministic
+        && timing == RootRaceTiming::WallClock
         && barrier_enabled
         && nnz >= CONCURRENT_RACE_MIN_NNZ
 }
@@ -58,7 +64,11 @@ pub(super) fn solve_root_lp_dispatch(
     if should_run_concurrent_root_race(
         env.config.lp_method,
         env.config.threads,
-        env.budget.is_deterministic(),
+        if env.budget.is_deterministic() {
+            RootRaceTiming::Deterministic
+        } else {
+            RootRaceTiming::WallClock
+        },
         barrier_enabled,
         lean_lp.row_vals.len(),
     ) && !should_dualize(lean_lp, &LpConfig::default())
@@ -265,14 +275,10 @@ pub(super) fn resolve_unbounded_root_lp(
     int_vars: &[usize],
 ) -> SearchOutput {
     if int_vars.is_empty() || st.inc.has_verified_solution() {
-        return st.metrics.clone().finish(
-            SolveStatus::Unbounded,
-            None,
-            None,
-            None,
-            1,
-            st.trace.events(),
-        );
+        return st
+            .metrics
+            .clone()
+            .finish(SolveStatus::Unbounded, None, None, 1, st.trace.events());
     }
     let mut feas_orig = env.orig_problem.clone();
     feas_orig.obj_offset = 0.0;
@@ -290,7 +296,7 @@ pub(super) fn resolve_unbounded_root_lp(
         time_limit_s: env.budget.remaining_secs(),
         seed: env.config.seed.wrapping_add(0x5A5A),
         threads: 1,
-        verbose: false,
+        verbosity: crate::search::SearchVerbosity::Quiet,
         enable_strong_branching: env.config.enable_strong_branching,
         enable_heuristics: true,
         max_nodes: env.config.max_nodes,
@@ -337,27 +343,21 @@ pub(super) fn resolve_unbounded_root_lp(
             }
         }
     };
-    st.metrics.clone().finish(
-        resolved_status,
-        None,
-        None,
-        None,
-        total_nodes,
-        st.trace.events(),
-    )
+    st.metrics
+        .clone()
+        .finish(resolved_status, None, None, total_nodes, st.trace.events())
 }
 
 fn finish_root_out(
     st: &mut RootState<'_, '_>,
     status: SolveStatus,
-    pb: Option<f64>,
     db: Option<f64>,
     sol: Option<Vec<f64>>,
 ) -> Box<SearchOutput> {
     Box::new(
         st.metrics
             .clone()
-            .finish(status, pb, db, sol, 1, st.trace.events()),
+            .finish(status, db, sol, 1, st.trace.events()),
     )
 }
 
@@ -388,8 +388,8 @@ pub(super) fn finish_root_lp_stopped(
     } else {
         SolveStatus::TimeLimit
     };
-    let (pb, sol) = st.inc.take_verified();
-    finish_root_out(st, status, pb, db, sol)
+    let (_pb, sol) = st.inc.take_verified();
+    finish_root_out(st, status, db, sol)
 }
 
 pub(super) fn finish_root_infeasible(
@@ -398,14 +398,14 @@ pub(super) fn finish_root_infeasible(
 ) -> Box<SearchOutput> {
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-    let (status, pb, db, sol) =
+    let (status, db, sol) =
         if (restart_idx > 0 || st.cut.root_rc_fixed_any) && st.inc.has_verified_solution() {
             let (pb, sol) = st.inc.take_verified();
-            (SolveStatus::Optimal, pb, pb, sol)
+            (SolveStatus::Optimal, pb, sol)
         } else {
-            (SolveStatus::Infeasible, None, None, None)
+            (SolveStatus::Infeasible, None, None)
         };
-    finish_root_out(st, status, pb, db, sol)
+    finish_root_out(st, status, db, sol)
 }
 
 pub(super) fn finish_root_bound_closed_impl(
@@ -447,7 +447,7 @@ pub(super) fn finish_root_bound_closed_impl(
             .filter(|v| v.is_finite())
             .map_or(pb, |v| Some(lp.to_orig_obj(v)))
     };
-    finish_root_out(st, status, pb, db, sol)
+    finish_root_out(st, status, db, sol)
 }
 
 pub(super) fn finish_root_dual_cutoff(
@@ -474,7 +474,7 @@ pub(super) fn finish_root_dual_cutoff(
         let db = proven_min
             .filter(|v| v.is_finite())
             .map_or(pb, |v| Some(lp.to_orig_obj(v)));
-        return finish_root_out(st, status, pb, db, sol_vec);
+        return finish_root_out(st, status, db, sol_vec);
     }
     let db = if st.dual.min_dual.is_finite() {
         Some(lp.to_orig_obj(st.dual.min_dual))
@@ -486,7 +486,7 @@ pub(super) fn finish_root_dual_cutoff(
     } else {
         SolveStatus::TimeLimit
     };
-    finish_root_out(st, status, None, db, None)
+    finish_root_out(st, status, db, None)
 }
 
 const BLOCK_PROJ_PRICE_MAX_DEN: i128 = 1_000_000;
@@ -633,49 +633,49 @@ mod tests {
         assert!(should_run_concurrent_root_race(
             LpMethod::Auto,
             2,
-            false,
+            RootRaceTiming::WallClock,
             true,
             100_000
         ));
         assert!(!should_run_concurrent_root_race(
             LpMethod::Auto,
             1,
-            false,
+            RootRaceTiming::WallClock,
             true,
             100_000
         ));
         assert!(!should_run_concurrent_root_race(
             LpMethod::Auto,
             4,
-            true,
+            RootRaceTiming::Deterministic,
             true,
             250_000
         ));
         assert!(!should_run_concurrent_root_race(
             LpMethod::Auto,
             4,
-            false,
+            RootRaceTiming::WallClock,
             false,
             250_000
         ));
         assert!(!should_run_concurrent_root_race(
             LpMethod::Auto,
             4,
-            false,
+            RootRaceTiming::WallClock,
             true,
             99_999
         ));
         assert!(!should_run_concurrent_root_race(
             LpMethod::DualSimplex,
             4,
-            false,
+            RootRaceTiming::WallClock,
             true,
             250_000
         ));
         assert!(!should_run_concurrent_root_race(
             LpMethod::Barrier,
             4,
-            false,
+            RootRaceTiming::WallClock,
             true,
             250_000
         ));

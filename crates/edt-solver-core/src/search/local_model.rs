@@ -13,20 +13,7 @@ pub(super) const BOUND_TOL: f64 = 1e-9;
 pub(super) const COEFF_EPS: f64 = 1e-12;
 pub(super) const MAX_VAR_MAG: f64 = 1e12;
 
-#[inline]
-pub(super) fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) -> bool {
-    let t = *sum + term;
-    if !term.is_finite() || !t.is_finite() {
-        return false;
-    }
-    *comp += if sum.abs() >= term.abs() {
-        (*sum - t) + term
-    } else {
-        (term - t) + *sum
-    };
-    *sum = t;
-    comp.is_finite()
-}
+pub(super) use crate::arith::neumaier_add;
 
 pub(super) fn neumaier_dot(
     init: f64,
@@ -475,7 +462,7 @@ impl ProblemView<'_> {
             time_limit_s: cfg.budget.lp_time_limit_s(f64::INFINITY),
             seed: cfg.seed,
             dual_obj_cutoff: cfg.dual_obj_cutoff,
-            skip_safe_dual: true,
+            safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
             ..LpConfig::default()
         };
         let sol = lp_solver.solve_with_bounds(lb, ub, basis, &lp_cfg);

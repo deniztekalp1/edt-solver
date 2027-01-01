@@ -389,7 +389,7 @@ fn certificate_replay_rejects_tampered_witnesses() {
     colorable_sub.sub_edges.pop();
     assert!(verify_non_k_colorable_certificate(&mip, &colorable_sub, 50_000, budget).is_none());
 
-    let mut unbounded_mip = mip.clone();
+    let mut unbounded_mip = mip;
     unbounded_mip.vars.push(Variable {
         name: "z_unb".to_string(),
         var_type: VarType::Continuous,

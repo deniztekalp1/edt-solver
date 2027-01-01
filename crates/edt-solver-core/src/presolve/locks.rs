@@ -1,8 +1,8 @@
 //! Dual-locking variable fixing, single-lock inequality tightening, VUB binary dual aggregation,
 //! and Shewchuk exact IEEE-754 floating-point expansion arithmetic.
 
+use crate::arith::add_directed;
 use crate::budget::Budget;
-use crate::lp::add_directed;
 use crate::presolve::state::PresolveState;
 use crate::presolve::substitutions::is_exact_int_row_pivot;
 use crate::presolve::{BOUND_TOL, FEAS_TOL};
@@ -233,6 +233,19 @@ pub(super) fn apply_dual_locking(st: &mut PresolveState<'_>, budget: Budget) -> 
     changed
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockPushDir {
+    Down,
+    Up,
+}
+
+#[derive(Clone, Copy)]
+struct SingleLockCand {
+    row: usize,
+    push_dir: LockPushDir,
+    is_deg2: bool,
+}
+
 /// Pass C2 (dual-valid): Tightens single-lock inequality rows to equalities when pushing the
 /// pivot to equality preserves optimality, box bounds, and integrality.
 pub(super) fn tighten_single_lock_rows_to_eq(st: &mut PresolveState<'_>, budget: Budget) -> bool {
@@ -249,28 +262,30 @@ pub(super) fn tighten_single_lock_rows_to_eq(st: &mut PresolveState<'_>, budget:
             continue;
         }
         let c_min = obj_sign * st.work_obj[j];
-        let up_cand = (locks.up[j] == 1 && locks.down[j] >= 1 && c_min <= 0.0).then_some((
-            locks.up_row[j] as usize,
-            true,
-            locks.down[j] == 1,
-        ));
-        let down_cand = (locks.down[j] == 1 && locks.up[j] >= 1 && c_min >= 0.0).then_some((
-            locks.down_row[j] as usize,
-            false,
-            locks.up[j] == 1,
-        ));
+        let up_cand =
+            (locks.up[j] == 1 && locks.down[j] >= 1 && c_min <= 0.0).then_some(SingleLockCand {
+                row: locks.up_row[j] as usize,
+                push_dir: LockPushDir::Up,
+                is_deg2: locks.down[j] == 1,
+            });
+        let down_cand =
+            (locks.down[j] == 1 && locks.up[j] >= 1 && c_min >= 0.0).then_some(SingleLockCand {
+                row: locks.down_row[j] as usize,
+                push_dir: LockPushDir::Down,
+                is_deg2: locks.up[j] == 1,
+            });
         let cands = match (up_cand, down_cand) {
-            (Some(u), Some(d)) if st.row_cols[d.0].len() < st.row_cols[u.0].len() => {
+            (Some(u), Some(d)) if st.row_cols[d.row].len() < st.row_cols[u.row].len() => {
                 [Some(d), Some(u)]
             }
             (u, d) => [u, d],
         };
-        let Some((r, _, _)) = cands.into_iter().flatten().find(|&(r, push_up, is_deg2)| {
-            !row_tightened[r]
-                && can_tighten_single_lock_row(st, r, j, push_up, is_deg2, &col_is_pivot)
+        let Some(cand) = cands.into_iter().flatten().find(|&cand| {
+            !row_tightened[cand.row] && can_tighten_single_lock_row(st, cand, j, &col_is_pivot)
         }) else {
             continue;
         };
+        let r = cand.row;
         let bound = if st.row_rhs[r].is_finite() {
             st.row_lhs[r] = st.row_rhs[r];
             st.row_rhs[r]
@@ -299,12 +314,11 @@ pub(super) fn tighten_single_lock_rows_to_eq(st: &mut PresolveState<'_>, budget:
 
 fn can_tighten_single_lock_row(
     st: &PresolveState<'_>,
-    r: usize,
+    cand: SingleLockCand,
     j: usize,
-    push_up: bool,
-    is_deg2: bool,
     col_is_pivot: &[bool],
 ) -> bool {
+    let r = cand.row;
     let (has_lhs, has_rhs) = (st.row_lhs[r].is_finite(), st.row_rhs[r].is_finite());
     if !st.active_rows[r] || !(2..=256).contains(&st.row_cols[r].len()) || has_lhs == has_rhs {
         return false;
@@ -327,8 +341,16 @@ fn can_tighten_single_lock_row(
         }
     }
     let Some(pos) = piv_pos else { return false };
-    let is_up_lock = (has_rhs && piv_a > 0.0) || (has_lhs && piv_a < 0.0);
-    if unfixed < 2 || (!is_deg2 && unfixed > 2) || piv_a.abs() < 1e-9 || is_up_lock != push_up {
+    let lock_dir = if (has_rhs && piv_a > 0.0) || (has_lhs && piv_a < 0.0) {
+        LockPushDir::Up
+    } else {
+        LockPushDir::Down
+    };
+    if unfixed < 2
+        || (!cand.is_deg2 && unfixed > 2)
+        || piv_a.abs() < 1e-9
+        || lock_dir != cand.push_dir
+    {
         return false;
     }
     let bound = if has_rhs {
@@ -336,7 +358,10 @@ fn can_tighten_single_lock_row(
     } else {
         st.row_lhs[r]
     };
-    let fav_bound = if push_up { st.ub[j] } else { st.lb[j] };
+    let fav_bound = match cand.push_dir {
+        LockPushDir::Up => st.ub[j],
+        LockPushDir::Down => st.lb[j],
+    };
     if fav_bound.is_finite()
         && !single_lock_row_implies_favorable_bound_exact(st, r, j, has_rhs, bound, fav_bound)
     {

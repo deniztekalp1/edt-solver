@@ -8,7 +8,7 @@ use crate::row_activity::{compute_row_activity, implied_var_bounds};
 use crate::search::assign_pricing_master::disable_reformulation_components;
 use crate::search::heuristics::verify_original_solution;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
-use crate::search::root::{RootEnv, RootState};
+use crate::search::root::{RootEnv, RootReformOutcome, RootState};
 use crate::search::root_lp::finish_root_infeasible;
 use crate::search::target_reform_detect::{
     AggregateCert, AggregateCertRow, AuxPairWitness, CommonTargetModel, CrossLinearRow,
@@ -25,7 +25,7 @@ use crate::search::target_reform_enum::{
     enumerate_block_patterns, find_primal_block_patterns,
 };
 use crate::search::target_reform_search::{ProjectedMaster, ProjectedSearchResult};
-use crate::search::types::{ObjLattice, SearchOutput, round_min_dual_to_lattice};
+use crate::search::types::{ObjLattice, round_min_dual_to_lattice};
 use crate::solve::{SolveConfig, solve_mip};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
@@ -832,7 +832,7 @@ pub(super) fn finish_pre_lp_reform_call(
     component: Component,
     timing: (u64, Timer, Option<f64>),
     outcome_flags: (bool, bool),
-) -> Option<Box<SearchOutput>> {
+) -> RootReformOutcome {
     let (work_before, t0, primal_before) = timing;
     let (proven_infeas, improved) = outcome_flags;
     let (dt, work_used) = (
@@ -867,7 +867,7 @@ pub(super) fn finish_pre_lp_reform_call(
         dt,
     );
     if proven_infeas {
-        return Some(finish_root_infeasible(st, 0));
+        return RootReformOutcome::Finished(finish_root_infeasible(st, 0));
     }
     if st.is_certified_root_optimal() {
         if let (Some(inc_min), Some(cert_dual)) =
@@ -885,9 +885,9 @@ pub(super) fn finish_pre_lp_reform_call(
                 work_units: crate::work::current(),
             });
         }
-        return Some(st.finish_root_bound_closed(lean_lp, env.budget, true));
+        return RootReformOutcome::Finished(st.finish_root_bound_closed(lean_lp, env.budget, true));
     }
-    None
+    RootReformOutcome::Continue
 }
 
 pub(super) fn check_paranoia_infeasible(env: &RootEnv<'_>, st: &RootState<'_, '_>, ctx: &str) {
@@ -930,13 +930,13 @@ pub(super) fn run_pre_lp_target_reform(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
-) -> Option<Box<SearchOutput>> {
+) -> RootReformOutcome {
     if !env.config.toggles.is_enabled(Component::TargetReform)
         || !env.config.allows_submip()
         || env.budget.is_stopped()
         || !passes_cheap_screen(env.orig_problem)
     {
-        return None;
+        return RootReformOutcome::Continue;
     }
     let timing = (crate::work::current(), Timer::start(), st.inc.orig_obj());
     let sub_budget = env.budget.sub_budget_with_work(
@@ -951,7 +951,7 @@ pub(super) fn run_pre_lp_target_reform(
         sub_budget,
     );
     if !outcome.detected {
-        return None;
+        return RootReformOutcome::Continue;
     }
     let proven_infeas = apply_verified_target_bound(env, st, outcome.verified_bound);
     let improved = outcome.primal_solution.is_some_and(|s| {

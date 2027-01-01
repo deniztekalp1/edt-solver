@@ -259,8 +259,15 @@ pub(super) fn find_next_aggregation_row(
     allow_tight_ineq: bool,
 ) -> Option<(usize, f64, f64)> {
     let used = (used_rows, used_stamp);
-    let col_a = pick_agg_col_pass(ctx, pre, base, used, allow_tight_ineq, false)
-        .or_else(|| pick_agg_col_pass(ctx, pre, base, used, allow_tight_ineq, true))?;
+    let col_a = pick_agg_col_pass(
+        ctx,
+        pre,
+        base,
+        used,
+        allow_tight_ineq,
+        AggPassKind::Continuous,
+    )
+    .or_else(|| pick_agg_col_pass(ctx, pre, base, used, allow_tight_ineq, AggPassKind::WideInt))?;
     let min_priority = if allow_tight_ineq {
         pre.min_eq_len[col_a.0].min(pre.min_ineq_priority[col_a.0])
     } else {
@@ -280,11 +287,23 @@ pub(super) fn find_next_aggregation_row(
     best.map(|(s, _)| (s.row, s.mult, s.side_rhs))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AggPassKind {
+    Continuous,
+    WideInt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColEqStatus {
+    NoEq,
+    HasEq,
+}
+
 fn scan_col_agg_eligibility(
     ctx: &CutContext<'_>,
     pre: &AggPrecomp,
     col_a: (usize, f64),
-    col_has_eq: bool,
+    eq_status: ColEqStatus,
     used: (&[u32], u32),
     allow_tight_ineq: bool,
 ) -> (bool, bool) {
@@ -295,7 +314,7 @@ fn scan_col_agg_eligibility(
             true
         } else {
             has_tight_ineq = true;
-            !col_has_eq
+            eq_status == ColEqStatus::NoEq
         }
     });
     (has_eq_row, has_tight_ineq)
@@ -405,9 +424,10 @@ fn pick_agg_col_pass(
     base: &DenseAcc,
     used: (&[u32], u32),
     allow_tight_ineq: bool,
-    wide_int_pass: bool,
+    pass_kind: AggPassKind,
 ) -> Option<(usize, f64)> {
     let lp = ctx.lp;
+    let wide_int_pass = pass_kind == AggPassKind::WideInt;
     let mut best_cand: Option<(usize, f64, f64)> = None;
 
     for &c in &base.idx {
@@ -441,8 +461,13 @@ fn pick_agg_col_pass(
             }
             allow_tight_ineq && (is_free || dist_l > 1e-5)
         };
+        let eq_status = if col_has_eq {
+            ColEqStatus::HasEq
+        } else {
+            ColEqStatus::NoEq
+        };
         let (has_eq_row, has_tight_ineq) =
-            scan_col_agg_eligibility(ctx, pre, (c, a), col_has_eq, used, allow_ineq);
+            scan_col_agg_eligibility(ctx, pre, (c, a), eq_status, used, allow_ineq);
         if !has_eq_row && !has_tight_ineq {
             continue;
         }

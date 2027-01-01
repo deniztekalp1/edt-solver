@@ -1,6 +1,7 @@
 use crate::lp::safe_dual::{
-    SafeDualInput, SafeDualScratch, add_directed, clamp_row_dual, compute_reduced_cost_interval,
-    compute_reduced_cost_interval_fast, eval_unscaled_rc_and_safe_dual_into,
+    SafeDualEvalRequest, SafeDualInput, SafeDualScratch, add_directed, clamp_row_dual,
+    compute_reduced_cost_interval, compute_reduced_cost_interval_fast,
+    eval_unscaled_safe_dual_into,
 };
 use crate::lp::{LpProblem, ScaledLpModel};
 use crate::lp::{LpSolution, LpStatus};
@@ -343,8 +344,12 @@ fn lift_continuous_duals_along_trail(
     crate::work::add(work.max(1));
     let safe_in = SafeDualInput::from_model(ctx.scaled_model, node_bounds.0, node_bounds.1, None);
     let mut scratch = SafeDualScratch::default();
-    let (safe_bound, _) =
-        eval_unscaled_rc_and_safe_dual_into(&safe_in, &y, true, true, &mut scratch);
+    let (safe_bound, _) = eval_unscaled_safe_dual_into(
+        &safe_in,
+        &y,
+        SafeDualEvalRequest::SafeBoundAndReducedCosts,
+        &mut scratch,
+    );
     let z_lifted = safe_bound?;
     z_lifted.is_finite().then_some((y, scratch.rc, z_lifted))
 }
@@ -1104,7 +1109,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -1240,7 +1245,7 @@ mod tests {
         assert_eq!(st.total_open_nodes(), 0);
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Optimal);
-        assert!((out.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((out.primal_bound(&prob).unwrap_or(0.0) - 2.0).abs() < 1e-6);
     }
 
     fn make_cont_lift_mip() -> MipProblem {
@@ -1517,7 +1522,7 @@ mod tests {
             None,
         );
         assert_eq!(out.status, SolveStatus::Optimal);
-        assert!((out.primal_bound.unwrap_or(0.0) - 5.0).abs() < 1e-6);
+        assert!((out.primal_bound(&prob).unwrap_or(0.0) - 5.0).abs() < 1e-6);
         assert!(out.telemetry.search.dual_proof_attempts >= 1);
     }
 
@@ -1701,13 +1706,15 @@ mod tests {
         assert_eq!(out_2a.status, SolveStatus::Optimal);
         assert_eq!(out_2b.status, SolveStatus::Optimal);
         assert!(
-            (out_1t.primal_bound.unwrap_or(0.0) - out_2a.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+            (out_1t.primal_bound(&prob).unwrap_or(0.0) - out_2a.primal_bound(&prob).unwrap_or(0.0))
+                .abs()
+                < 1e-6
         );
         assert!(out_1t.telemetry.search.dual_proof_attempts >= 1);
         assert!(out_2a.telemetry.search.dual_proof_attempts >= 1);
         assert_eq!(out_2a.nodes, out_2b.nodes);
         assert_eq!(out_2a.lp_iters, out_2b.lp_iters);
-        assert_eq!(out_2a.primal_bound, out_2b.primal_bound);
+        assert_eq!(out_2a.primal_bound(&prob), out_2b.primal_bound(&prob));
         assert_eq!(out_2a.dual_bound, out_2b.dual_bound);
         assert_eq!(
             out_2a.telemetry.search.dual_proof_attempts,

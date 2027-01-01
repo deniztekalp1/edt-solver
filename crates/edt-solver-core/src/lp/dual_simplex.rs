@@ -18,7 +18,9 @@ use crate::lp::model::{ScaledLpModel, scale_bound};
 use crate::lp::probe::solve_zero_row_from_slices;
 use crate::lp::safe_dual::SafeDualScratch;
 use crate::lp::sift::{ColdStartBasisPolicy, SiftState};
-use crate::lp::simplex_phase::{FarkasScratch, carried_nonbasic_status};
+use crate::lp::simplex_phase::{
+    FarkasScratch, PerturbPolicy, SolveContext, carried_nonbasic_status,
+};
 use crate::lp::simplex_pricing::{InfeasRowTracker, MoveDir, RatioCandidate};
 use crate::lp::{
     Basis, LpConfig, LpProblem, LpSolution, LpStatus, SolverTelemetryAcc, VarStatus, VarStatusKind,
@@ -556,8 +558,12 @@ impl DualSimplexSolver {
         obj_override: Option<&[f64]>,
     ) -> LpSolution {
         let cutoff = self.meta.config.dual_obj_cutoff;
-        let sifted_res =
-            self.solve_sifted_phases(keep_nonbasic_positions, false, cutoff, obj_override);
+        let sifted_res = self.solve_sifted_phases(
+            keep_nonbasic_positions,
+            SolveContext::FullSolve,
+            cutoff,
+            obj_override,
+        );
         self.sift.clear_active();
         self.basis.factor_valid = obj_override.is_none()
             && matches!(
@@ -649,7 +655,12 @@ impl DualSimplexSolver {
         }
 
         let cutoff = self.meta.config.dual_obj_cutoff;
-        let phase2_res = self.run_dual_phase_ii(true, cutoff, obj_override, false);
+        let phase2_res = self.run_dual_phase_ii(
+            PerturbPolicy::Allowed,
+            cutoff,
+            obj_override,
+            SolveContext::FullSolve,
+        );
         self.basis.factor_valid = obj_override.is_none()
             && matches!(
                 phase2_res,
@@ -686,7 +697,8 @@ impl DualSimplexSolver {
         self.meta.solve_telemetry.setup_teardown_time_s += t_p1_setup.elapsed_s();
 
         self.meta.in_phase_i = true;
-        let res = self.run_dual_phase_ii(true, None, None, false);
+        let res =
+            self.run_dual_phase_ii(PerturbPolicy::Allowed, None, None, SolveContext::FullSolve);
         self.meta.in_phase_i = false;
 
         let t_p1_end = Timer::start();
@@ -742,7 +754,8 @@ impl DualSimplexSolver {
         self.align_nonbasic_statuses();
         self.recompute_primal();
 
-        let res = self.run_dual_phase_ii(false, None, None, false);
+        let res =
+            self.run_dual_phase_ii(PerturbPolicy::Disabled, None, None, SolveContext::FullSolve);
         self.bc.cost = saved_cost;
         self.bc.max_abs_cost = saved_max_c;
         self.basis.factor_valid = false;
@@ -1155,7 +1168,7 @@ fn scatter_scaled_col(
 mod tests {
     use super::*;
     use crate::ColIdx;
-    use crate::lp::safe_dual::{SafeDualInput, eval_unscaled_rc_and_safe_dual_into};
+    use crate::lp::safe_dual::{SafeDualEvalRequest, SafeDualInput, eval_unscaled_safe_dual_into};
     use crate::lp::{clamp_row_dual, compute_safe_dual_bound, solve_lp, solve_lp_with_basis};
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
     use crate::types::ExactLpDual;
@@ -1630,8 +1643,12 @@ mod tests {
             nonzero_obj_cols: None,
         };
         let mut scratch = SafeDualScratch::default();
-        let (db, _) =
-            eval_unscaled_rc_and_safe_dual_into(&safe_in, &clamped_y, true, true, &mut scratch);
+        let (db, _) = eval_unscaled_safe_dual_into(
+            &safe_in,
+            &clamped_y,
+            SafeDualEvalRequest::SafeBoundAndReducedCosts,
+            &mut scratch,
+        );
         let rc = &scratch.rc;
         assert!((rc[0] - 2.0).abs() < 1e-15);
         assert!(
@@ -2232,7 +2249,7 @@ mod tests {
         assert!(solver.max_dual_infeas() > 0.5);
 
         assert_eq!(
-            solver.run_dual_phase_ii(false, None, None, false),
+            solver.run_dual_phase_ii(PerturbPolicy::Disabled, None, None, SolveContext::FullSolve),
             PhaseResult::NumericalError
         );
 
@@ -2275,7 +2292,7 @@ mod tests {
         let lp = LpProblem::from_mip(&prob, None, None);
         let mut solver = DualSimplexSolver::new(&lp, true);
         let cfg = LpConfig {
-            recover_safe_dual_before_refactor: true,
+            safe_dual_mode: crate::lp::SafeDualPolicy::RecoverBeforeRefactor,
             ..LpConfig::default()
         };
         let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
@@ -2478,7 +2495,8 @@ mod tests {
         assert!(solver.max_primal_row_residual() > 1e-7);
 
         solver.meta.solve_telemetry = LpTelemetry::for_solve();
-        let res = solver.run_dual_phase_ii(false, None, None, false);
+        let res =
+            solver.run_dual_phase_ii(PerturbPolicy::Disabled, None, None, SolveContext::FullSolve);
         assert_eq!(res, PhaseResult::Optimal);
         assert_eq!(solver.meta.solve_telemetry.refactor_certificate, 1);
         assert_eq!(solver.factor.num_etas(), 0);
@@ -2504,7 +2522,13 @@ mod tests {
         true_cost[10] = 2.0 - 5.0 * dual_tol;
         solver_clean.meta.solve_telemetry = LpTelemetry::for_solve();
         let mut saved_cost = Some(true_cost);
-        let res_clean = solver_clean.dual_phase_ii_loop(false, None, None, false, &mut saved_cost);
+        let res_clean = solver_clean.dual_phase_ii_loop(
+            PerturbPolicy::Disabled,
+            None,
+            None,
+            SolveContext::FullSolve,
+            &mut saved_cost,
+        );
         assert_eq!(res_clean, PhaseResult::Optimal);
         assert_eq!(solver_clean.meta.solve_telemetry.refactor_certificate, 0);
         assert_eq!(solver_clean.factor.num_etas(), 10);
@@ -2518,8 +2542,13 @@ mod tests {
         true_cost_dirty[10] = 2.0 - 5.0 * dual_tol;
         solver_dirty.meta.solve_telemetry = LpTelemetry::for_solve();
         let mut saved_cost_dirty = Some(true_cost_dirty);
-        let res_dirty =
-            solver_dirty.dual_phase_ii_loop(false, None, None, false, &mut saved_cost_dirty);
+        let res_dirty = solver_dirty.dual_phase_ii_loop(
+            PerturbPolicy::Disabled,
+            None,
+            None,
+            SolveContext::FullSolve,
+            &mut saved_cost_dirty,
+        );
         assert_eq!(res_dirty, PhaseResult::Optimal);
         assert_eq!(solver_dirty.meta.solve_telemetry.refactor_certificate, 1);
         assert_eq!(solver_dirty.factor.num_etas(), 0);
@@ -2534,8 +2563,13 @@ mod tests {
         true_cost_high[20] = 2.0 - 5.0 * solver_high_eta.dual_tol();
         solver_high_eta.meta.solve_telemetry = LpTelemetry::for_solve();
         let mut saved_cost_high = Some(true_cost_high);
-        let res_high =
-            solver_high_eta.dual_phase_ii_loop(false, None, None, false, &mut saved_cost_high);
+        let res_high = solver_high_eta.dual_phase_ii_loop(
+            PerturbPolicy::Disabled,
+            None,
+            None,
+            SolveContext::FullSolve,
+            &mut saved_cost_high,
+        );
         assert_eq!(res_high, PhaseResult::Optimal);
         assert_eq!(solver_high_eta.meta.solve_telemetry.refactor_certificate, 1);
         assert_eq!(solver_high_eta.factor.num_etas(), 0);

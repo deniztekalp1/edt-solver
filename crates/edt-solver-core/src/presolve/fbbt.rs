@@ -6,14 +6,72 @@ use crate::presolve::state::{
     PassResult, PresolveState, RowActivity, compute_row_activity, count_unfixed_nz,
     implied_var_bounds, next_stamp,
 };
-use crate::presolve::{BOUND_TOL, FEAS_TOL, INT_ROUND_TOL};
+use crate::presolve::{BOUND_TOL, FEAS_TOL};
 use crate::problem::VarType;
-use std::collections::VecDeque;
+use crate::row_activity::{RowDirtyQueue, round_int_bound, tighten_one_sided_coeffs};
+
+#[inline]
+fn unfixed_row_terms<'a>(
+    st: &'a PresolveState<'_>,
+    i: usize,
+) -> impl Iterator<Item = (usize, f64)> + 'a {
+    st.row_cols[i]
+        .iter()
+        .copied()
+        .zip(st.row_vals[i].iter().copied())
+        .filter(|&(j, a)| a.abs() > 1e-13 && !st.substituted[j] && !st.is_fixed(j))
+}
+
+#[inline]
+fn visit_row_terms(
+    st: &PresolveState<'_>,
+    i: usize,
+    mut on_unfixed: impl FnMut(usize, f64) -> bool,
+) -> Option<f64> {
+    let mut shift = 0.0_f64;
+    for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
+        if a.abs() <= 1e-13 || st.substituted[j] {
+            continue;
+        }
+        if st.is_fixed(j) {
+            shift += a * f64::midpoint(st.lb[j], st.ub[j]);
+        } else if !on_unfixed(j, a) {
+            return None;
+        }
+    }
+    Some(shift)
+}
 
 enum RowFbbtStep {
     Infeasible,
     Unchanged,
     Changed { recheck_self: bool },
+}
+
+struct FbbtSweepBuf {
+    touched_cols: Vec<usize>,
+    col_touched: Vec<bool>,
+    requeue: Vec<usize>,
+    changed: bool,
+}
+
+impl FbbtSweepBuf {
+    fn step_row(&mut self, st: &mut PresolveState<'_>, i: usize) -> bool {
+        if !st.active_rows[i] {
+            return true;
+        }
+        match process_fbbt_row(st, i, &mut self.touched_cols, Some(&mut self.col_touched)) {
+            RowFbbtStep::Infeasible => false,
+            RowFbbtStep::Changed { recheck_self } => {
+                self.changed = true;
+                if recheck_self && st.active_rows[i] {
+                    self.requeue.push(i);
+                }
+                true
+            }
+            RowFbbtStep::Unchanged => true,
+        }
+    }
 }
 
 /// Runs Pass A (FBBT + redundancy) and Pass B (binary & general integer coefficient tightening)
@@ -23,66 +81,40 @@ pub(super) fn run_fbbt_and_coeff_tightening(
     budget: Budget,
     col_rows_cache: &mut Option<Vec<Vec<usize>>>,
 ) -> (PassResult, bool) {
-    let cur_m = st.active_rows.len();
-    let mut changed = false;
-    let mut completed_sweep = true;
-    let mut touched_cols: Vec<usize> = Vec::new();
-    let mut col_touched = vec![false; st.num_vars()];
-    let mut requeue_rows: Vec<usize> = Vec::new();
+    let mut buf = FbbtSweepBuf {
+        touched_cols: Vec::new(),
+        col_touched: vec![false; st.num_vars()],
+        requeue: Vec::new(),
+        changed: false,
+    };
 
-    for i in 0..cur_m {
+    for i in 0..st.active_rows.len() {
         if i.is_multiple_of(1024) && budget.is_time_exceeded() {
-            completed_sweep = false;
-            break;
+            return (PassResult::from_bool(buf.changed), false);
         }
-        if !st.active_rows[i] {
-            continue;
+        if !buf.step_row(st, i) {
+            return (PassResult::Infeasible, false);
         }
-        match process_fbbt_row(st, i, &mut touched_cols, Some(&mut col_touched)) {
-            RowFbbtStep::Infeasible => return (PassResult::Infeasible, false),
-            RowFbbtStep::Changed { recheck_self } => {
-                changed = true;
-                if recheck_self && st.active_rows[i] {
-                    requeue_rows.push(i);
-                }
-            }
-            RowFbbtStep::Unchanged => {}
-        }
-    }
-
-    if !completed_sweep {
-        return (PassResult::from_bool(changed), false);
     }
 
     // If only coefficients tightened without bound changes, recheck those rows directly first.
-    if touched_cols.is_empty() && !requeue_rows.is_empty() {
-        let mut next_requeue = Vec::new();
-        for &i in &requeue_rows {
-            if !st.active_rows[i] {
-                continue;
-            }
-            match process_fbbt_row(st, i, &mut touched_cols, Some(&mut col_touched)) {
-                RowFbbtStep::Infeasible => return (PassResult::Infeasible, false),
-                RowFbbtStep::Changed { recheck_self } => {
-                    changed = true;
-                    if recheck_self && st.active_rows[i] {
-                        next_requeue.push(i);
-                    }
-                }
-                RowFbbtStep::Unchanged => {}
+    if buf.touched_cols.is_empty() && !buf.requeue.is_empty() {
+        let prev = std::mem::take(&mut buf.requeue);
+        for i in prev {
+            if !buf.step_row(st, i) {
+                return (PassResult::Infeasible, false);
             }
         }
-        requeue_rows = next_requeue;
     }
 
-    if touched_cols.is_empty() && requeue_rows.is_empty() {
-        return (PassResult::from_bool(changed), true);
+    if buf.touched_cols.is_empty() && buf.requeue.is_empty() {
+        return (PassResult::from_bool(buf.changed), true);
     }
 
     let (prop_res, converged) =
-        propagate_fbbt_dirty_queue(st, budget, &touched_cols, &requeue_rows, col_rows_cache);
-    if prop_res.fold(&mut changed) {
-        (PassResult::from_bool(changed), converged)
+        propagate_fbbt_dirty_queue(st, budget, &buf.touched_cols, &buf.requeue, col_rows_cache);
+    if prop_res.fold(&mut buf.changed) {
+        (PassResult::from_bool(buf.changed), converged)
     } else {
         (PassResult::Infeasible, false)
     }
@@ -118,31 +150,21 @@ fn propagate_fbbt_dirty_queue(
     let Some(col_rows) = col_rows_cache.as_deref() else {
         return (PassResult::Unchanged, false);
     };
-    let mut queue: VecDeque<usize> = VecDeque::new();
-    let mut in_queue = vec![false; cur_m];
-    let mut enqueue = |r: usize, active: &[bool]| {
-        if active[r] && !in_queue[r] {
-            in_queue[r] = true;
-            queue.push_back(r);
-        }
-    };
+    let mut queue = RowDirtyQueue::new(cur_m);
     for &r in seed_rows {
-        enqueue(r, &st.active_rows);
+        queue.push_if(r, st.active_rows[r]);
     }
     for &j in seed_cols {
         for &r in &col_rows[j] {
-            enqueue(r, &st.active_rows);
+            queue.push_if(r, st.active_rows[r]);
         }
     }
 
     let max_pops = (cur_m * 4).clamp(4_096, 500_000);
-    let mut pops = 0usize;
-    let mut changed = false;
-    let mut converged = true;
+    let (mut pops, mut changed, mut converged) = (0usize, false, true);
     let mut row_touched: Vec<usize> = Vec::new();
 
-    while let Some(i) = queue.pop_front() {
-        in_queue[i] = false;
+    while let Some(i) = queue.pop() {
         if !st.active_rows[i] {
             continue;
         }
@@ -158,15 +180,11 @@ fn propagate_fbbt_dirty_queue(
                 changed = true;
                 for &j in &row_touched {
                     for &r in &col_rows[j] {
-                        if st.active_rows[r] && !in_queue[r] {
-                            in_queue[r] = true;
-                            queue.push_back(r);
-                        }
+                        queue.push_if(r, st.active_rows[r]);
                     }
                 }
-                if recheck_self && st.active_rows[i] && !in_queue[i] {
-                    in_queue[i] = true;
-                    queue.push_back(i);
+                if recheck_self {
+                    queue.push_if(i, st.active_rows[i]);
                 }
             }
             RowFbbtStep::Unchanged => {}
@@ -183,17 +201,14 @@ fn process_fbbt_row(
     mut col_touched: Option<&mut [bool]>,
 ) -> RowFbbtStep {
     let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
-
-    if (act.inf_min == 0 && act.fin_min > st.row_rhs[i] + FEAS_TOL)
-        || (act.inf_max == 0 && act.fin_max < st.row_lhs[i] - FEAS_TOL)
+    if act
+        .violated_side(st.row_lhs[i], st.row_rhs[i], FEAS_TOL)
+        .is_some()
     {
         return RowFbbtStep::Infeasible;
     }
 
-    let lb_red =
-        !st.row_lhs[i].is_finite() || (act.inf_min == 0 && act.fin_min >= st.row_lhs[i] - 1e-7);
-    let ub_red =
-        !st.row_rhs[i].is_finite() || (act.inf_max == 0 && act.fin_max <= st.row_rhs[i] + 1e-7);
+    let (lb_red, ub_red) = act.side_redundancy(st.row_lhs[i], st.row_rhs[i], 1e-7);
     if lb_red && ub_red {
         st.active_rows[i] = false;
         st.stats.rows_removed += 1;
@@ -224,73 +239,50 @@ fn process_fbbt_row(
         if a.abs() <= 1e-9 {
             continue;
         }
-        if let Some((eff_l, eff_u)) =
+        let Some((eff_l, eff_u)) =
             implied_var_bounds(st.var_types[j], act, lhs, rhs, a, st.lb[j], st.ub[j])
+        else {
+            continue;
+        };
+        if eff_l > eff_u + BOUND_TOL {
+            return RowFbbtStep::Infeasible;
+        }
+        if let Some(dbg) = st.debug_sol.as_ref() {
+            dbg.check_var_bound(ColIdx(j as u32), eff_l, eff_u, "presolve_fbbt");
+        }
+        st.lb[j] = eff_l;
+        st.ub[j] = eff_u;
+        if st.var_types[j] == VarType::Integer && eff_l >= -BOUND_TOL && eff_u <= 1.0 + BOUND_TOL {
+            st.var_types[j] = VarType::Binary;
+        }
+        st.stats.bounds_tightened += 1;
+        row_bounds_changed = true;
+        changed = true;
+        if col_touched
+            .as_deref_mut()
+            .is_none_or(|m| !std::mem::replace(&mut m[j], true))
         {
-            if eff_l > eff_u + BOUND_TOL {
-                return RowFbbtStep::Infeasible;
-            }
-            if let Some(dbg) = st.debug_sol.as_ref() {
-                dbg.check_var_bound(ColIdx(j as u32), eff_l, eff_u, "presolve_fbbt");
-            }
-            st.lb[j] = eff_l;
-            st.ub[j] = eff_u;
-            if st.var_types[j] == VarType::Integer
-                && eff_l >= -BOUND_TOL
-                && eff_u <= 1.0 + BOUND_TOL
-            {
-                st.var_types[j] = VarType::Binary;
-            }
-            st.stats.bounds_tightened += 1;
-            row_bounds_changed = true;
-            changed = true;
-            if let Some(marks) = col_touched.as_deref_mut() {
-                if !marks[j] {
-                    marks[j] = true;
-                    touched_cols.push(j);
-                }
-            } else {
-                touched_cols.push(j);
-            }
+            touched_cols.push(j);
         }
     }
 
-    let is_le = !lhs.is_finite() && rhs.is_finite();
-    let is_ge = lhs.is_finite() && !rhs.is_finite();
-    let mut coeffs_changed = false;
-    if is_le || is_ge {
+    let coeffs_changed = if lhs.is_finite() == rhs.is_finite() {
+        false
+    } else {
         let coeff_act = if row_bounds_changed {
             compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub)
         } else {
             act
         };
-        coeffs_changed = tighten_one_sided_row_coeffs(st, i, coeff_act, is_le);
-        changed |= coeffs_changed;
-    }
-
-    if changed {
+        tighten_one_sided_row_coeffs(st, i, coeff_act, rhs.is_finite())
+    };
+    if changed || coeffs_changed {
         RowFbbtStep::Changed {
             recheck_self: row_bounds_changed || coeffs_changed,
         }
     } else {
         RowFbbtStep::Unchanged
     }
-}
-
-#[inline]
-fn integer_bounds(st: &PresolveState<'_>, j: usize) -> Option<(f64, f64)> {
-    if !matches!(st.var_types[j], VarType::Binary | VarType::Integer) {
-        return None;
-    }
-    let (l, u) = (st.lb[j], st.ub[j]);
-    if !l.is_finite() || !u.is_finite() || u - l < 0.5 {
-        return None;
-    }
-    let (lr, ur) = (l.round(), u.round());
-    if (l - lr).abs() > BOUND_TOL || (u - ur).abs() > BOUND_TOL || ur - lr < 0.5 {
-        return None;
-    }
-    Some((lr, ur))
 }
 
 /// Tightens coefficients of binary and finite-bounded general integer variables in a one-sided
@@ -301,101 +293,29 @@ fn tighten_one_sided_row_coeffs(
     act: RowActivity,
     is_le: bool,
 ) -> bool {
-    if (is_le && act.inf_max != 0) || (!is_le && act.inf_min != 0) {
-        return false;
-    }
-    let row_len = st.row_cols[i].len();
-    let min_nz = st.row_vals[i]
-        .iter()
-        .map(|v| v.abs())
-        .filter(|&av| av > 0.0)
-        .fold(1.0_f64, f64::min);
-    let err_cap = 1e-9 * min_nz;
-    if !err_cap.is_finite() || err_cap <= 0.0 {
-        return false;
-    }
-
-    let mut cur_act = if is_le { act.fin_max } else { act.fin_min };
-    let mut cur_side = if is_le { st.row_rhs[i] } else { st.row_lhs[i] };
-    let mut abs_act: Option<f64> = None;
-    let mut err_accum = 0.0_f64;
-    let mut row_changed = false;
-
-    for idx in 0..row_len {
-        let j = st.row_cols[i][idx];
-        let a = st.row_vals[i][idx];
-        let abs_a = a.abs();
-        if abs_a <= 1e-7 {
-            continue;
-        }
-        let Some((lj, uj)) = integer_bounds(st, j) else {
-            continue;
-        };
-        let pos = a > 0.0;
-        let slack = if is_le {
-            cur_side - (cur_act - abs_a)
-        } else {
-            (cur_act + abs_a) - cur_side
-        };
-        if slack <= 1e-6 * (1.0 + cur_side.abs()) || slack >= abs_a - 1e-9 {
-            continue;
-        }
-        let bound = if pos == is_le { uj } else { lj };
-        let delta = if pos { -slack * bound } else { slack * bound };
-        let new_side = cur_side + delta;
-        let bound_mag = lj.abs().max(uj.abs());
-        if bound_mag > 1e6
-            || !new_side.is_finite()
-            || new_side.abs() > 1e12
-            || slack <= 1e-6 * (1.0 + new_side.abs())
-        {
-            continue;
-        }
-        let aa = *abs_act.get_or_insert_with(|| {
-            st.row_cols[i]
-                .iter()
-                .zip(st.row_vals[i].iter())
-                .filter(|&(_, &v)| v != 0.0)
-                .map(|(&c, &v)| {
-                    (v * if (v > 0.0) == is_le {
-                        st.ub[c]
-                    } else {
-                        st.lb[c]
-                    })
-                    .abs()
-                })
-                .sum()
-        });
-        let scale_mag = cur_side
-            .abs()
-            .max(cur_act.abs())
-            .max(new_side.abs())
-            .max(abs_a * bound_mag)
-            .max(aa);
-        let next_err = err_accum + (row_len as f64 + 8.0) * f64::EPSILON * scale_mag;
-        if !next_err.is_finite() || next_err > 1e-9 || next_err > err_cap {
-            continue;
-        }
-        err_accum = next_err;
-        st.row_vals[i][idx] = if pos { a - slack } else { a + slack };
-        cur_side = new_side;
-        cur_act += delta;
-        st.stats.coeffs_tightened += 1;
-        row_changed = true;
-    }
-    if row_changed {
-        if is_le {
-            st.row_rhs[i] = cur_side;
-        } else {
-            st.row_lhs[i] = cur_side;
-        }
+    let side = if is_le {
+        &mut st.row_rhs[i]
+    } else {
+        &mut st.row_lhs[i]
+    };
+    let n = tighten_one_sided_coeffs(
+        (&st.row_cols[i], &mut st.row_vals[i]),
+        (&st.var_types, &st.lb, &st.ub),
+        side,
+        act,
+        is_le,
+    );
+    if n > 0 {
+        st.stats.coeffs_tightened += n;
         st.check_row_paranoia(
             i,
             "presolve_coeff_tightening_le",
             "presolve_coeff_tightening_ge",
         );
+        true
+    } else {
+        false
     }
-    row_changed
 }
 
 struct ParallelRowSig {
@@ -462,34 +382,24 @@ pub(super) fn merge_parallel_rows(st: &mut PresolveState<'_>, budget: Budget) ->
 const MAX_PARALLEL_ROW_LEN: usize = 16_384;
 
 fn hash_row_for_parallel(st: &PresolveState<'_>, i: usize) -> Option<(usize, u64)> {
-    let mut cnt = 0usize;
-    let mut min_c = usize::MAX;
-    let mut min_a = 0.0_f64;
-    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
-            continue;
-        }
+    let (mut cnt, mut min_c, mut min_a) = (0usize, usize::MAX, 0.0_f64);
+    for (j, a) in unfixed_row_terms(st, i) {
         cnt += 1;
         if cnt > MAX_PARALLEL_ROW_LEN {
             return None;
         }
         if j < min_c {
-            min_c = j;
-            min_a = a;
+            (min_c, min_a) = (j, a);
         }
     }
     if cnt < 2 || min_a.abs() <= 1e-12 {
         return None;
     }
-    let mut h = 0u64;
-    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
-            continue;
-        }
+    let h = unfixed_row_terms(st, i).fold(0u64, |acc, (j, a)| {
         let q = quantize_ratio_bits(a / min_a);
         let term = splitmix64((j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ splitmix64(q));
-        h = h.wrapping_add(term);
-    }
+        acc.wrapping_add(term)
+    });
     Some((cnt, h))
 }
 
@@ -520,10 +430,8 @@ fn merge_parallel_row_bucket(
                 continue;
             };
             let (mapped_l, mapped_r) = map_row_bounds(
-                st.row_lhs[i],
-                st.row_rhs[i],
-                sig.shift,
-                rep_sig.shift,
+                (st.row_lhs[i], st.row_rhs[i]),
+                (sig.shift, rep_sig.shift),
                 scale,
                 err_bound,
             );
@@ -556,20 +464,10 @@ fn merge_parallel_row_bucket(
 
 fn extract_parallel_row_sig(st: &PresolveState<'_>, i: usize) -> Option<ParallelRowSig> {
     let mut pairs = Vec::new();
-    let mut shift = 0.0_f64;
-    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
-            continue;
-        }
-        if st.is_fixed(j) {
-            shift += a * f64::midpoint(st.lb[j], st.ub[j]);
-        } else {
-            pairs.push((j, a));
-            if pairs.len() > MAX_PARALLEL_ROW_LEN {
-                return None;
-            }
-        }
-    }
+    let shift = visit_row_terms(st, i, |j, a| {
+        pairs.push((j, a));
+        pairs.len() <= MAX_PARALLEL_ROW_LEN
+    })?;
     if pairs.len() < 2 {
         return None;
     }
@@ -609,35 +507,26 @@ fn check_parallel_err(
     (rep_err.is_finite() && rep_err <= 1e-9).then_some(err_bound)
 }
 
-fn map_row_bounds(
-    lhs: f64,
-    rhs: f64,
-    shift: f64,
-    rep_shift: f64,
-    scale: f64,
-    err_bound: f64,
-) -> (f64, f64) {
-    let eff_l = if lhs.is_finite() {
-        lhs - shift - err_bound
-    } else {
-        f64::NEG_INFINITY
-    };
-    let eff_r = if rhs.is_finite() {
-        rhs - shift + err_bound
-    } else {
-        f64::INFINITY
-    };
-    let map = |v: f64, inf_val: f64| {
+fn map_row_bounds(sides: (f64, f64), shifts: (f64, f64), scale: f64, err_bound: f64) -> (f64, f64) {
+    let (lhs, rhs) = sides;
+    let (shift, rep_shift) = shifts;
+    let map = |v: f64, err: f64, inf_val: f64| {
         if v.is_finite() {
-            v / scale + rep_shift
+            (v - shift + err) / scale + rep_shift
         } else {
             inf_val
         }
     };
     if scale > 0.0 {
-        (map(eff_l, f64::NEG_INFINITY), map(eff_r, f64::INFINITY))
+        (
+            map(lhs, -err_bound, f64::NEG_INFINITY),
+            map(rhs, err_bound, f64::INFINITY),
+        )
     } else {
-        (map(eff_r, f64::NEG_INFINITY), map(eff_l, f64::INFINITY))
+        (
+            map(rhs, err_bound, f64::NEG_INFINITY),
+            map(lhs, -err_bound, f64::INFINITY),
+        )
     }
 }
 
@@ -692,11 +581,11 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
         if i.is_multiple_of(8192) && budget.is_time_exceeded() {
             return PassResult::Unchanged;
         }
-        if st.is_eq_row(i, 1e-11) {
-            let len = count_unfixed_nz(st, i);
-            if (2..=MAX_SPARSIFY_EQ_LEN).contains(&len) {
-                eq_rows.push((len, i));
-            }
+        if st.is_eq_row(i, 1e-11)
+            && let len = count_unfixed_nz(st, i)
+            && (2..=MAX_SPARSIFY_EQ_LEN).contains(&len)
+        {
+            eq_rows.push((len, i));
         }
     }
     if eq_rows.is_empty() {
@@ -755,20 +644,14 @@ fn extract_eq_for_sparsify(
     r: usize,
     col_rows: &[Vec<usize>],
 ) -> Option<EqSparsifyRow> {
-    let (mut terms, mut shift) = (Vec::new(), 0.0_f64);
-    for (&j, &a) in st.row_cols[r].iter().zip(&st.row_vals[r]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
-            continue;
+    let mut terms = Vec::new();
+    let shift = visit_row_terms(st, r, |j, a| {
+        if terms.iter().any(|&(c, _)| c == j) {
+            return false;
         }
-        if st.is_fixed(j) {
-            shift += a * f64::midpoint(st.lb[j], st.ub[j]);
-        } else {
-            if terms.iter().any(|&(c, _)| c == j) {
-                return None;
-            }
-            terms.push((j, a));
-        }
-    }
+        terms.push((j, a));
+        true
+    })?;
     let rhs = f64::midpoint(st.row_lhs[r], st.row_rhs[r]) - shift;
     if !(2..=MAX_SPARSIFY_EQ_LEN).contains(&terms.len()) || !rhs.is_finite() {
         return None;
@@ -900,40 +783,31 @@ fn try_cancel_row_with_eq(
     }
 
     for &(c, ae) in &eq.terms {
-        if mark[c] == stamp {
-            let new_v = val_buf[c] - scale * ae;
-            val_buf[c] = if is_safe_cancel_zero(st, c, new_v, val_buf[c]) {
-                0.0
-            } else {
-                new_v
-            };
+        let (orig, new_v) = if mark[c] == stamp {
+            (val_buf[c], val_buf[c] - scale * ae)
         } else {
             mark[c] = stamp;
-            val_buf[c] = -scale * ae;
             st.row_cols[target_r].push(c);
-            st.row_vals[target_r].push(0.0);
+            (0.0, -scale * ae)
+        };
+        val_buf[c] = if orig != 0.0 && is_safe_cancel_zero(st, c, new_v, orig) {
+            0.0
+        } else {
+            new_v
+        };
+    }
+    let (new_cols, new_vals): (Vec<_>, Vec<_>) = st.row_cols[target_r]
+        .iter()
+        .filter_map(|&c| {
+            let v = (mark[c] == stamp).then_some(val_buf[c])?;
+            (v != 0.0 && (v.abs() > 1e-13 || !is_safe_cancel_zero(st, c, v, 0.0))).then_some((c, v))
+        })
+        .unzip();
+    (st.row_cols[target_r], st.row_vals[target_r]) = (new_cols, new_vals);
+    for side in [&mut st.row_lhs[target_r], &mut st.row_rhs[target_r]] {
+        if side.is_finite() {
+            *side -= scale * eq.rhs;
         }
-    }
-    let (mut new_cols, mut new_vals) = (
-        Vec::with_capacity(st.row_cols[target_r].len()),
-        Vec::with_capacity(st.row_cols[target_r].len()),
-    );
-    for &c in &st.row_cols[target_r] {
-        if mark[c] == stamp {
-            let v = val_buf[c];
-            if v != 0.0 && (v.abs() > 1e-13 || !is_safe_cancel_zero(st, c, v, 0.0)) {
-                new_cols.push(c);
-                new_vals.push(v);
-            }
-        }
-    }
-    st.row_cols[target_r] = new_cols;
-    st.row_vals[target_r] = new_vals;
-    if st.row_lhs[target_r].is_finite() {
-        st.row_lhs[target_r] -= scale * eq.rhs;
-    }
-    if st.row_rhs[target_r].is_finite() {
-        st.row_rhs[target_r] -= scale * eq.rhs;
     }
     st.check_row_paranoia(target_r, "presolve_sparsify_le", "presolve_sparsify_ge");
     true
@@ -949,10 +823,9 @@ pub(super) fn run_implied_int_and_gcd(st: &mut PresolveState<'_>, budget: Budget
         if !st.active_rows[i] {
             continue;
         }
-        if st.is_eq_row(i, 1e-11) && !check_implied_integer_eq(st, i).fold(&mut changed) {
-            return PassResult::Infeasible;
-        }
-        if !check_pure_integer_gcd(st, i).fold(&mut changed) {
+        if (st.is_eq_row(i, 1e-11) && !check_implied_integer_eq(st, i).fold(&mut changed))
+            || !check_pure_integer_gcd(st, i).fold(&mut changed)
+        {
             return PassResult::Infeasible;
         }
     }
@@ -960,22 +833,20 @@ pub(super) fn run_implied_int_and_gcd(st: &mut PresolveState<'_>, budget: Budget
 }
 
 fn check_implied_integer_eq(st: &mut PresolveState<'_>, i: usize) -> PassResult {
-    let (mut cont_opt, mut int_terms, mut shift) = (None, Vec::new(), 0.0_f64);
-    for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
-            continue;
-        }
-        if st.is_fixed(j) {
-            shift += a * f64::midpoint(st.lb[j], st.ub[j]);
-        } else if st.var_types[j] == VarType::Continuous {
+    let (mut cont_opt, mut int_terms) = (None, Vec::new());
+    let Some(shift) = visit_row_terms(st, i, |j, a| {
+        if st.var_types[j] == VarType::Continuous {
             if cont_opt.is_some() {
-                return PassResult::Unchanged;
+                return false;
             }
             cont_opt = Some((j, a));
         } else {
             int_terms.push(a);
         }
-    }
+        true
+    }) else {
+        return PassResult::Unchanged;
+    };
     let Some((y, a_y)) = cont_opt else {
         return PassResult::Unchanged;
     };
@@ -990,16 +861,10 @@ fn check_implied_integer_eq(st: &mut PresolveState<'_>, i: usize) -> PassResult 
     if !is_int_div(rhs_eff) || !int_terms.iter().all(|&ak| is_int_div(ak)) {
         return PassResult::Unchanged;
     }
-    let nl = if st.lb[y].is_finite() {
-        (st.lb[y] - INT_ROUND_TOL).ceil()
-    } else {
-        st.lb[y]
-    };
-    let nu = if st.ub[y].is_finite() {
-        (st.ub[y] + INT_ROUND_TOL).floor()
-    } else {
-        st.ub[y]
-    };
+    let (nl, nu) = (
+        round_int_bound(st.lb[y], true),
+        round_int_bound(st.ub[y], false),
+    );
     if nl > nu + BOUND_TOL {
         return PassResult::Infeasible;
     }
@@ -1020,15 +885,8 @@ fn check_implied_integer_eq(st: &mut PresolveState<'_>, i: usize) -> PassResult 
 }
 
 fn check_pure_integer_gcd(st: &mut PresolveState<'_>, i: usize) -> PassResult {
-    let (mut g, mut unfixed_cnt, mut shift) = (0u64, 0usize, 0.0_f64);
-    for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
-            continue;
-        }
-        if st.is_fixed(j) {
-            shift += a * f64::midpoint(st.lb[j], st.ub[j]);
-            continue;
-        }
+    let (mut g, mut unfixed_cnt) = (0u64, 0usize);
+    let Some(shift) = visit_row_terms(st, i, |j, a| {
         unfixed_cnt += 1;
         let rounded = a.round();
         if st.var_types[j] == VarType::Continuous
@@ -1036,36 +894,34 @@ fn check_pure_integer_gcd(st: &mut PresolveState<'_>, i: usize) -> PassResult {
             || (a - rounded).abs() > 1e-9
             || rounded.abs() > 1e9
         {
-            return PassResult::Unchanged;
+            return false;
         }
-        let mag = rounded.abs() as u64;
-        if mag > 0 {
-            g = if g == 0 { mag } else { gcd_u64(g, mag) };
-            if g == 1 {
-                return PassResult::Unchanged;
-            }
-        }
-    }
+        g = gcd_u64(g, rounded.abs() as u64);
+        g != 1
+    }) else {
+        return PassResult::Unchanged;
+    };
     if g <= 1 || unfixed_cnt < 2 {
         return PassResult::Unchanged;
     }
     let (gf, mut tightened) = (g as f64, false);
-    let new_lhs = if st.row_lhs[i].is_finite() {
-        let q = (st.row_lhs[i] - shift) / gf;
-        let qc = (q - INT_ROUND_TOL).ceil();
-        tightened |= qc > q + 1e-6;
-        qc * gf + shift
-    } else {
-        st.row_lhs[i]
+    let mut tighten_side = |side: f64, is_lower: bool| {
+        if !side.is_finite() {
+            return side;
+        }
+        let q = (side - shift) / gf;
+        let qr = round_int_bound(q, is_lower);
+        tightened |= if is_lower {
+            qr > q + 1e-6
+        } else {
+            qr < q - 1e-6
+        };
+        qr * gf + shift
     };
-    let new_rhs = if st.row_rhs[i].is_finite() {
-        let q = (st.row_rhs[i] - shift) / gf;
-        let qf = (q + INT_ROUND_TOL).floor();
-        tightened |= qf < q - 1e-6;
-        qf * gf + shift
-    } else {
-        st.row_rhs[i]
-    };
+    let (new_lhs, new_rhs) = (
+        tighten_side(st.row_lhs[i], true),
+        tighten_side(st.row_rhs[i], false),
+    );
     if !tightened {
         return PassResult::Unchanged;
     }

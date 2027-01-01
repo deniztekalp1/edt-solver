@@ -8,20 +8,20 @@ use crate::lp::{DualSimplexSolver, LpSolution};
 use crate::search::diving::try_rins_dive;
 use crate::search::diving::{DiveMode, try_diving_heuristic};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
-use crate::search::heur_schedule::{InTreeHeurState, MissingFeasKind};
+use crate::search::heur_schedule::{InTreeHeurState, LnsOutcome, MissingFeasKind, NodePace};
 use crate::search::heur_schedule::{STAGNANT_LNS_MIN_GAP, STAGNANT_LNS_MIN_NODES};
-use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
+use crate::search::heuristics::{HeurCtx, RoundingMode, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::submip::FixRateAdapter;
 use crate::search::submip::{
     SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rens_submip,
 };
 use crate::search::submip::{try_crossover_submip, try_rins_submip_with_target};
+use crate::search::telemetry::IncumbentTracker;
 use crate::search::telemetry::{
     HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
-use crate::search::types::IncumbentTracker;
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::HeurOutcome;
 use crate::stats::LpTelemetry;
@@ -245,12 +245,17 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
     };
     let ms = st.ctrl.nodes_processed.is_multiple_of(ms_period);
     let ratio = if no_inc { 10 } else { 25 };
+    let inc_state = if no_inc {
+        crate::search::heur_schedule::IncState::Missing
+    } else {
+        crate::search::heur_schedule::IncState::Present
+    };
     if !st.heur.work_ok(
         st.metrics.lp_iters,
         ms,
         &st.heur.round,
         (ratio, 500),
-        !no_inc,
+        inc_state,
     ) || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
         return false;
@@ -275,7 +280,7 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
         (Component::Rounding, "tree:rounding"),
         n,
         opts,
-        |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, false, iters),
+        |ctx, s, iters| try_rounding_heuristic(ctx, s, has_cont, RoundingMode::Basic, iters),
     );
     let delta_lp = st.metrics.lp_iters.saturating_sub(before);
     let r = &mut st.heur.round;
@@ -593,7 +598,7 @@ pub(super) fn run_periodic_lns_and_rins(
             dive_ms,
             &st.heur.rins_dive,
             (25, 1_000),
-            true,
+            crate::search::heur_schedule::IncState::Present,
         )
         && let Some(inc_sol2) = st.inc.clone_orig_sol()
         && budget_allows(env, st)
@@ -777,9 +782,14 @@ fn run_periodic_rins_or_crossover(
             &mut st.heur.rins_submip,
             st.metrics.lp_iters,
             delta_lp,
-            res.improved,
-            delta_lp == 0 && !res.improved,
-            slow,
+            if res.improved {
+                LnsOutcome::Improved
+            } else {
+                LnsOutcome::NoImprove {
+                    skipped_trivial: delta_lp == 0,
+                }
+            },
+            NodePace::from_slow(slow),
             if stagnant { dual_stagnant } else { 0 },
         );
         if !res.improved {

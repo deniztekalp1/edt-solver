@@ -524,7 +524,8 @@ pub(super) fn try_rens_submip(
                 lp_tel,
             );
             let used = lp_iters.saturating_sub(before_iters);
-            if first.outcome != HeurOutcome::Infeasible || large_parent || used > local_lp_cap / 2 {
+            if first.outcome() != HeurOutcome::Infeasible || large_parent || used > local_lp_cap / 2
+            {
                 return first;
             }
             (None, first, local_lp_cap.saturating_sub(used))
@@ -1089,10 +1090,10 @@ mod tests {
         assert_eq!(res_a, res_b, "relaxed-fixing RINS must be deterministic");
         assert!(iters_a <= 1_000, "LP iter budget must be strictly enforced");
         assert!(
-            res_a.solution.is_some(),
+            res_a.has_solution(),
             "relaxed-fixing RINS must find a feasible solution"
         );
-        if let Some((obj, sol)) = res_a.solution {
+        if let Some((obj, sol)) = res_a.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!(
                 obj < 20.0 - 1e-6,
@@ -1225,12 +1226,9 @@ mod tests {
         let mut iters = 0u64;
         let mut tel = LpTelemetry::default();
         let res = try_rens_submip(&req, &mut iters, &mut tel);
-        assert!(
-            res.solution.is_some(),
-            "compact RENS must solve VUB sub-MIP"
-        );
+        assert!(res.has_solution(), "compact RENS must solve VUB sub-MIP");
         assert!(iters <= 1_000);
-        if let Some((obj, sol)) = res.solution {
+        if let Some((obj, sol)) = res.into_solution() {
             assert_eq!(verify_original_solution(prob, &sol), Some(obj));
         }
     }
@@ -1328,7 +1326,7 @@ mod tests {
             rens_iters <= 250,
             "large-parent RENS must use <= 25% of remaining budget (250), used {rens_iters}"
         );
-        if let Some((obj, sol)) = rens_res.solution {
+        if let Some((obj, sol)) = rens_res.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
 
@@ -1339,22 +1337,22 @@ mod tests {
             rins_iters <= 250,
             "large-parent RINS must use <= 25% of remaining budget (250), used {rins_iters}"
         );
-        if let Some((obj, sol)) = rins_res.solution {
+        if let Some((obj, sol)) = rins_res.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
 
         let mut low_rens_iters = 204u64;
         let mut tel = LpTelemetry::default();
         let low_rens = try_rens_submip(&req, &mut low_rens_iters, &mut tel);
-        assert!(low_rens.solution.is_none());
-        assert_eq!(low_rens.outcome, HeurOutcome::LpIterLimit);
+        assert!(!low_rens.has_solution());
+        assert_eq!(low_rens.outcome(), HeurOutcome::LpIterLimit);
         assert_eq!(low_rens_iters, 204);
 
         let mut low_rins_iters = 204u64;
         let mut tel = LpTelemetry::default();
         let low_rins = try_rins_submip(&req, &inc, &mut low_rins_iters, &mut tel);
-        assert!(low_rins.solution.is_none());
-        assert_eq!(low_rins.outcome, HeurOutcome::LpIterLimit);
+        assert!(!low_rins.has_solution());
+        assert_eq!(low_rins.outcome(), HeurOutcome::LpIterLimit);
         assert_eq!(low_rins_iters, 204);
     }
 
@@ -1457,10 +1455,10 @@ mod tests {
 
         assert_eq!(tight_a, tight_b, "tight target RINS must be deterministic");
         assert_eq!(it1, it2);
-        assert_eq!(base_loose.fixing_rate_pct, Some(40.0));
-        assert_eq!(tight_a.fixing_rate_pct, Some(75.0));
-        assert!(tight_a.compact_vars < base_loose.compact_vars);
-        if let Some((obj, sol)) = tight_a.solution {
+        assert_eq!(base_loose.fixing_rate_pct(), Some(40.0));
+        assert_eq!(tight_a.fixing_rate_pct(), Some(75.0));
+        assert!(tight_a.compact_vars() < base_loose.compact_vars());
+        if let Some((obj, sol)) = tight_a.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
 
@@ -1484,10 +1482,10 @@ mod tests {
 
         assert_eq!(relax_a, relax_b, "looser target RINS must be deterministic");
         assert_eq!(it4, it5);
-        assert_eq!(base_tight.fixing_rate_pct, Some(80.0));
-        assert_eq!(relax_a.fixing_rate_pct, Some(50.0));
-        assert!(relax_a.compact_vars > base_tight.compact_vars);
-        if let Some((obj, sol)) = relax_a.solution {
+        assert_eq!(base_tight.fixing_rate_pct(), Some(80.0));
+        assert_eq!(relax_a.fixing_rate_pct(), Some(50.0));
+        assert!(relax_a.compact_vars() > base_tight.compact_vars());
+        if let Some((obj, sol)) = relax_a.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
         }
     }
@@ -1587,11 +1585,11 @@ mod tests {
         let res2 = try_rens_submip(&req, &mut it2, &mut tel2);
         assert_eq!(res1, res2);
         assert!(
-            res1.solution.is_some(),
+            res1.has_solution(),
             "RENS must solve continuous-heavy model with lightweight presolve, got {:?}",
-            res1.outcome
+            res1.outcome()
         );
-        if let Some((obj, sol)) = res1.solution {
+        if let Some((obj, sol)) = res1.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!((obj - 1.0).abs() <= 1e-6);
         }
@@ -2279,17 +2277,17 @@ mod tests {
             let (mut iters, mut tel) = (0u64, LpTelemetry::default());
             let tight = try_rins_submip(&base_req, &inc, &mut iters, &mut tel);
             assert!(
-                tight.solution.is_none(),
+                !tight.has_solution(),
                 "cutoff={expected_opt} ({sense:?}, presolve={presolve_solvable}) must reject non-improving optimum"
             );
-            assert_eq!(tight.outcome, HeurOutcome::Infeasible);
+            assert_eq!(tight.outcome(), HeurOutcome::Infeasible);
 
             let loose_req = SubMipReq {
                 primal_cutoff: Some(looser_cut),
                 ..base_req
             };
             let loose = try_rins_submip(&loose_req, &inc, &mut iters, &mut tel);
-            let got_obj = loose.solution.as_ref().map(|(o, _)| *o);
+            let got_obj = loose.solution().map(|(o, _)| *o);
             assert!(
                 got_obj.is_some_and(|o| (o - expected_opt).abs() <= 1e-6),
                 "looser cutoff={looser_cut} ({sense:?}, presolve={presolve_solvable}) expected {expected_opt}, got {got_obj:?}"

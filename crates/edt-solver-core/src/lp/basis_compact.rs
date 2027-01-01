@@ -1,6 +1,6 @@
 //! Compact 2-bit-per-variable basis storage for queued Branch-and-Bound nodes.
 
-use crate::cuts::CutId;
+use crate::index::CutId;
 use crate::lp::{Basis, VarStatus, VarStatusKind};
 use std::sync::Arc;
 

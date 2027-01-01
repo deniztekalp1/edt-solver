@@ -58,6 +58,12 @@ impl MoveDir {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RatioPricingRule {
+    HarrisBfrt,
+    Bland,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RatioTestChoice {
     pub(super) entering_var: usize,
@@ -572,7 +578,7 @@ impl DualSimplexSolver {
         leaving_sign: f64,
         violation: f64,
         perturbed: bool,
-        bland: bool,
+        rule: RatioPricingRule,
     ) -> Option<RatioTestChoice> {
         let d_tol = if perturbed {
             self.dual_tol() * 0.005
@@ -589,7 +595,7 @@ impl DualSimplexSolver {
         if has_free && let Some(choice) = self.pick_free_ratio_candidate(nc) {
             return Some(choice);
         }
-        if bland {
+        if rule == RatioPricingRule::Bland {
             return Some(self.pick_bland_ratio_candidate(nc));
         }
 
@@ -1077,7 +1083,7 @@ mod tests {
         solver.basis.reduced_costs[1] = 2.0 + 1e-8;
         solver.basis.reduced_costs[2] = 5.0;
 
-        let res = solver.dual_ratio_test(-1.0, 0.5, false, false);
+        let res = solver.dual_ratio_test(-1.0, 0.5, false, RatioPricingRule::HarrisBfrt);
         assert!(res.is_some());
         if let Some(choice) = res {
             assert_eq!(choice.entering_var, 1);
@@ -1106,7 +1112,7 @@ mod tests {
         solver.basis.reduced_costs[2] = 6.0;
         solver.basis.reduced_costs[3] = 4.0;
 
-        let res = solver.dual_ratio_test(-1.0, 3.5, false, false);
+        let res = solver.dual_ratio_test(-1.0, 3.5, false, RatioPricingRule::HarrisBfrt);
         assert!(res.is_some());
         if let Some(choice) = res {
             assert_eq!(choice.entering_var, 2);
@@ -1132,7 +1138,7 @@ mod tests {
         solver.basis.reduced_costs[0] = 1.0;
         solver.basis.reduced_costs[1] = 3.0;
 
-        let res = solver.dual_ratio_test(-1.0, 100.0, false, false);
+        let res = solver.dual_ratio_test(-1.0, 100.0, false, RatioPricingRule::HarrisBfrt);
         assert!(res.is_some());
         if let Some(choice) = res {
             assert_eq!(choice.entering_var, 1);
@@ -1155,7 +1161,7 @@ mod tests {
         solver.basis.reduced_costs[1] = 2.0;
         solver.basis.reduced_costs[2] = 0.0;
 
-        let res = solver.dual_ratio_test(-1.0, 50.0, false, false);
+        let res = solver.dual_ratio_test(-1.0, 50.0, false, RatioPricingRule::HarrisBfrt);
         assert!(res.is_some());
         if let Some(choice) = res {
             assert_eq!(choice.entering_var, 2);
@@ -1163,7 +1169,7 @@ mod tests {
         }
 
         solver.set_var_status(2, VarStatus::FIXED);
-        let res_bland = solver.dual_ratio_test(-1.0, 50.0, false, true);
+        let res_bland = solver.dual_ratio_test(-1.0, 50.0, false, RatioPricingRule::Bland);
         assert!(res_bland.is_some());
         if let Some(choice_bland) = res_bland {
             assert_eq!(choice_bland.entering_var, 0);

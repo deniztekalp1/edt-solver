@@ -127,8 +127,7 @@ fn run_dual_phase(
     let dual_cfg = LpConfig {
         time_limit_s: budget.lp_time_limit_s(config.time_limit_s),
         dual_obj_cutoff: None,
-        recover_safe_dual_before_refactor: false,
-        skip_safe_dual: true,
+        safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
         dualize: DualizePolicy::Disabled,
         ..config.clone()
     };
