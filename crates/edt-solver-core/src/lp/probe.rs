@@ -10,12 +10,103 @@ use crate::lp::dual_simplex::{
     to_orig_obj_sense,
 };
 use crate::lp::lu::{FactorSnapshot, SparseVec};
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpStatus, VarStatus, compute_safe_dual_bound};
+use crate::lp::safe_dual::{
+    RecoverBasis, SafeDualInput, eval_unscaled_rc_and_safe_dual_into, try_recover_safe_dual_into,
+};
+use crate::lp::{
+    Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus, VarStatus, clamp_row_dual,
+    compute_safe_dual_bound,
+};
 use crate::problem::ObjSense;
 use crate::stats::LpTelemetry;
 use crate::types::ExactLpDual;
+use std::mem::size_of_val;
 
-mod footprint;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SafeDualMode {
+    Skip,
+    CurrentBasis,
+    AllowRefactor,
+    RecoverBeforeRefactor,
+}
+
+fn eval_zero_row_opt(
+    orig_sense: ObjSense,
+    min_obj_offset: f64,
+    col_lb: &[f64],
+    col_ub: &[f64],
+    obj: &[f64],
+    mut out: Option<(&mut Vec<f64>, &mut Vec<VarStatus>)>,
+) -> Option<(f64, Option<ExactLpDual>)> {
+    let mut min_obj = min_obj_offset;
+    for j in 0..obj.len() {
+        let (l, u, c) = (col_lb[j], col_ub[j], obj[j]);
+        let (x, st) = if c > 0.0 {
+            if !l.is_finite() {
+                return None;
+            }
+            min_obj += c * l;
+            (l, VarStatus::AT_LOWER)
+        } else if c < 0.0 {
+            if !u.is_finite() {
+                return None;
+            }
+            min_obj += c * u;
+            (u, VarStatus::AT_UPPER)
+        } else if l.is_finite() {
+            (l, VarStatus::AT_LOWER)
+        } else if u.is_finite() {
+            (u, VarStatus::AT_UPPER)
+        } else {
+            (0.0, VarStatus::ZERO)
+        };
+        if let Some((ref mut primal, ref mut var_status)) = out {
+            primal[j] = x;
+            let fixed = l.is_finite() && u.is_finite() && (u - l).abs() <= 1e-12;
+            var_status.push(if fixed { VarStatus::FIXED } else { st });
+        }
+    }
+    let safe_dual = compute_safe_dual_bound(min_obj_offset, (col_lb, col_ub), (&[], &[]), &[], obj)
+        .map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db)));
+    Some((to_orig_obj_sense(orig_sense, min_obj), safe_dual))
+}
+
+pub(super) fn solve_zero_row_from_slices(
+    orig_sense: ObjSense,
+    min_obj_offset: f64,
+    col_lb: &[f64],
+    col_ub: &[f64],
+    obj: &[f64],
+) -> LpSolution {
+    let mut primal = vec![0.0; obj.len()];
+    let mut var_status = Vec::with_capacity(obj.len());
+    let Some((obj_value, safe_dual_bound)) = eval_zero_row_opt(
+        orig_sense,
+        min_obj_offset,
+        col_lb,
+        col_ub,
+        obj,
+        Some((&mut primal, &mut var_status)),
+    ) else {
+        return LpSolution::zero_row_unbounded(orig_sense, primal, obj);
+    };
+    LpSolution {
+        status: LpStatus::Optimal,
+        obj_value,
+        safe_dual_bound,
+        primal,
+        row_duals: Vec::new(),
+        reduced_costs: obj.to_vec(),
+        basis: Basis {
+            basic_vars: Vec::new(),
+            var_status,
+            dse_weights: Some(Vec::new()),
+        },
+        farkas_ray: None,
+        iters: 0,
+        telemetry: LpTelemetry::for_solve(),
+    }
+}
 
 /// Payload budget per parent checkpoint for a single worker.
 /// Excludes allocator metadata and the workers' own pre-existing workspace.
@@ -67,9 +158,46 @@ impl ProbeParentSnapshot {
     pub const fn lu_nnz(&self) -> usize {
         self.factor.lu_nnz()
     }
+
+    /// Total inline and heap payload bytes owned by this snapshot (excludes spare capacities).
+    #[must_use]
+    pub fn payload_bytes(&self) -> usize {
+        let Self {
+            basic_vars,
+            var_status,
+            x_basic,
+            nonbasic_vals,
+            dual_y,
+            reduced_costs,
+            dse_weights,
+            factor,
+            refactor_count_at_snap: _,
+        } = self;
+        size_of::<Self>()
+            + factor.payload_bytes()
+            + size_of_val(basic_vars.as_slice())
+            + size_of_val(var_status.as_slice())
+            + size_of_val(x_basic.as_slice())
+            + size_of_val(nonbasic_vals.as_slice())
+            + size_of_val(dual_y.as_slice())
+            + size_of_val(reduced_costs.as_slice())
+            + size_of_val(dse_weights.as_slice())
+    }
 }
 
 impl DualSimplexSolver {
+    fn snapshot_bytes(&self) -> usize {
+        size_of::<ProbeParentSnapshot>()
+            + self.factor.snapshot_bytes()
+            + size_of_val(self.basis.basic_vars.as_slice())
+            + size_of_val(self.basis.var_status.as_slice())
+            + size_of_val(self.basis.x_basic.as_slice())
+            + self.model.num_cols() * size_of::<f64>()
+            + size_of_val(self.basis.dual_y.as_slice())
+            + size_of_val(self.basis.reduced_costs.as_slice())
+            + size_of_val(self.basis.dse_weights.as_slice())
+    }
+
     /// Ensures `parent_basis` is loaded and cleanly factored on `self`, returning a reusable
     /// rollback snapshot if the cloned payload fits the single-worker checkpoint budget.
     pub fn capture_probe_snapshot(&mut self, parent_basis: &Basis) -> Option<ProbeParentSnapshot> {
@@ -97,46 +225,55 @@ impl DualSimplexSolver {
             return None;
         }
 
-        if self.cost_dirty {
-            self.cost.copy_from_slice(self.model.base_cost());
-            self.max_abs_cost = self.model.base_max_abs_cost();
-            self.cost_dirty = false;
-            self.factor_valid = false;
+        if self.bc.cost_dirty {
+            self.bc.cost.copy_from_slice(self.model.base_cost());
+            self.bc.max_abs_cost = self.model.base_max_abs_cost();
+            self.bc.cost_dirty = false;
+            self.basis.factor_valid = false;
         }
 
         let refactor_freq = self.refactor_freq();
         let eta_cap = (refactor_freq / 4).max(1);
-        let already_factored = self.factor_valid
+        let already_factored = self.basis.factor_valid
             && self.factor.num_etas() < eta_cap
-            && self.basic_vars == parent_basis.basic_vars;
+            && self.basis.basic_vars == parent_basis.basic_vars;
 
         if already_factored {
-            let status_changed = self.var_status != parent_basis.var_status;
-            self.var_status.copy_from_slice(&parent_basis.var_status);
+            let status_changed = self.basis.var_status != parent_basis.var_status;
+            self.basis
+                .var_status
+                .copy_from_slice(&parent_basis.var_status);
             self.sync_move_dir();
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
             {
-                self.dse_weights.copy_from_slice(w);
+                self.basis.dse_weights.copy_from_slice(w);
             }
             if status_changed {
                 self.recompute_primal();
             }
         } else {
-            self.basic_vars.copy_from_slice(&parent_basis.basic_vars);
-            self.var_status.copy_from_slice(&parent_basis.var_status);
+            self.basis
+                .basic_vars
+                .copy_from_slice(&parent_basis.basic_vars);
+            self.basis
+                .var_status
+                .copy_from_slice(&parent_basis.var_status);
             self.sync_move_dir();
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
             {
-                self.dse_weights.copy_from_slice(w);
+                self.basis.dse_weights.copy_from_slice(w);
             } else {
-                self.dse_weights.fill(1.0);
+                self.basis.dse_weights.fill(1.0);
             }
-            self.solve_telemetry = LpTelemetry::default();
+            self.meta.solve_telemetry = LpTelemetry::default();
             self.refactorize_and_recompute(true, RefactorCause::BasisChange);
-            self.accum_telemetry.0.merge(&self.solve_telemetry);
-            self.factor_valid = true;
+            self.meta
+                .accum_telemetry
+                .0
+                .merge(&self.meta.solve_telemetry);
+            self.basis.factor_valid = true;
         }
 
         let est_bytes = self.snapshot_bytes();
@@ -147,7 +284,7 @@ impl DualSimplexSolver {
         let n = self.model.num_cols();
         let nonbasic_vals: Vec<f64> = (0..n)
             .map(|j| {
-                if self.var_status[j].is_basic() {
+                if self.basis.var_status[j].is_basic() {
                     0.0
                 } else {
                     self.nonbasic_val(j)
@@ -156,15 +293,15 @@ impl DualSimplexSolver {
             .collect();
 
         let snap = ProbeParentSnapshot {
-            basic_vars: self.basic_vars.clone(),
-            var_status: self.var_status.clone(),
-            x_basic: self.x_basic.clone(),
+            basic_vars: self.basis.basic_vars.clone(),
+            var_status: self.basis.var_status.clone(),
+            x_basic: self.basis.x_basic.clone(),
             nonbasic_vals,
-            dual_y: self.dual_y.clone(),
-            reduced_costs: self.reduced_costs.clone(),
-            dse_weights: self.dse_weights.clone(),
+            dual_y: self.basis.dual_y.clone(),
+            reduced_costs: self.basis.reduced_costs.clone(),
+            dse_weights: self.basis.dse_weights.clone(),
             factor: self.factor.capture_snapshot(),
-            refactor_count_at_snap: self.accum_telemetry.0.refactorizations,
+            refactor_count_at_snap: self.meta.accum_telemetry.0.refactorizations,
         };
         debug_assert_eq!(snap.payload_bytes(), est_bytes);
         Some(snap)
@@ -177,21 +314,25 @@ impl DualSimplexSolver {
         if snapshot.basic_vars.len() != m || snapshot.var_status.len() != total {
             return;
         }
-        if self.cost_dirty {
-            self.cost.copy_from_slice(self.model.base_cost());
-            self.max_abs_cost = self.model.base_max_abs_cost();
-            self.cost_dirty = false;
+        if self.bc.cost_dirty {
+            self.bc.cost.copy_from_slice(self.model.base_cost());
+            self.bc.max_abs_cost = self.model.base_max_abs_cost();
+            self.bc.cost_dirty = false;
         }
-        self.basic_vars.copy_from_slice(&snapshot.basic_vars);
+        self.basis.basic_vars.copy_from_slice(&snapshot.basic_vars);
         self.sync_basic_bounds();
-        self.var_status.copy_from_slice(&snapshot.var_status);
+        self.basis.var_status.copy_from_slice(&snapshot.var_status);
         self.sync_move_dir();
-        self.x_basic.copy_from_slice(&snapshot.x_basic);
-        self.dual_y.copy_from_slice(&snapshot.dual_y);
-        self.reduced_costs.copy_from_slice(&snapshot.reduced_costs);
-        self.dse_weights.copy_from_slice(&snapshot.dse_weights);
+        self.basis.x_basic.copy_from_slice(&snapshot.x_basic);
+        self.basis.dual_y.copy_from_slice(&snapshot.dual_y);
+        self.basis
+            .reduced_costs
+            .copy_from_slice(&snapshot.reduced_costs);
+        self.basis
+            .dse_weights
+            .copy_from_slice(&snapshot.dse_weights);
         self.factor.restore_snapshot(&snapshot.factor);
-        self.factor_valid = true;
+        self.basis.factor_valid = true;
     }
 
     /// Runs a lightweight strong-branching LP probe under bounds `[col_lb, col_ub]`.
@@ -208,11 +349,14 @@ impl DualSimplexSolver {
         config: &LpConfig,
     ) -> LpProbeOutcome {
         let solve_timer = Timer::start();
-        self.solve_telemetry = LpTelemetry::for_solve();
+        self.meta.solve_telemetry = LpTelemetry::for_solve();
         let outcome =
             self.probe_with_snapshot_inner(col_lb, col_ub, snapshot, parent_basis, config);
-        self.solve_telemetry.solve_time_s = solve_timer.elapsed_s();
-        self.accum_telemetry.0.merge(&self.solve_telemetry);
+        self.meta.solve_telemetry.solve_time_s = solve_timer.elapsed_s();
+        self.meta
+            .accum_telemetry
+            .0
+            .merge(&self.meta.solve_telemetry);
         outcome
     }
 
@@ -246,59 +390,41 @@ impl DualSimplexSolver {
         }
 
         let t_setup = Timer::start();
-        let fac_before = self.solve_telemetry.factor_time_s;
-        let rec_before = self.solve_telemetry.recompute_time_s;
+        let (fac_before, rec_before) = self.factor_recomp_times();
 
         self.prepare_solve(col_lb, col_ub, None, config);
         self.sift.clear_active();
         if !self.load_probe_basis(snapshot, parent_basis) {
-            let setup_dt = t_setup.elapsed_s();
-            let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
-                + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
-            self.factor_valid = false;
+            self.record_setup_excl(t_setup, fac_before, rec_before);
+            self.basis.factor_valid = false;
             return self.build_probe_outcome(LpStatus::TimeLimit);
         }
 
         if self.should_use_sifting(None) {
-            let setup_dt = t_setup.elapsed_s();
-            let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
-                + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
+            self.record_setup_excl(t_setup, fac_before, rec_before);
             return self.probe_sifted_outcome();
         }
 
-        let dual_tol_scaled = self.dual_tol();
-        let need_phase1 = self.max_dual_infeas() > dual_tol_scaled;
-        if need_phase1 {
-            let setup_dt = t_setup.elapsed_s();
-            let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
-                + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
+        if self.max_dual_infeas() > self.dual_tol() {
+            self.record_setup_excl(t_setup, fac_before, rec_before);
 
             match self.run_dual_phase_i(true) {
                 PhaseResult::Optimal => {}
-                PhaseResult::IterationLimit => {
-                    self.factor_valid = false;
-                    return self.build_probe_outcome(LpStatus::IterationLimit);
-                }
-                PhaseResult::TimeLimit => {
-                    self.factor_valid = false;
-                    return self.build_probe_outcome(LpStatus::TimeLimit);
-                }
-                PhaseResult::NumericalError => {
-                    self.factor_valid = false;
-                    return self.build_probe_outcome(LpStatus::NumericalError);
-                }
                 PhaseResult::Infeasible | PhaseResult::DualCutoff => {
-                    self.factor_valid = false;
+                    self.basis.factor_valid = false;
                     let status = self.resolve_dual_infeasible_status();
                     return self.build_probe_outcome(status);
+                }
+                res @ (PhaseResult::IterationLimit
+                | PhaseResult::TimeLimit
+                | PhaseResult::NumericalError) => {
+                    self.basis.factor_valid = false;
+                    return self.build_probe_outcome(res.to_lp_status());
                 }
             }
             let t_primal = Timer::start();
             self.recompute_primal();
-            self.solve_telemetry.setup_teardown_time_s += t_primal.elapsed_s();
+            self.meta.solve_telemetry.setup_teardown_time_s += t_primal.elapsed_s();
         } else {
             if let Some(snap) = snapshot
                 && snap.x_basic.len() == m
@@ -308,49 +434,32 @@ impl DualSimplexSolver {
             } else {
                 self.recompute_primal();
             }
-            let setup_dt = t_setup.elapsed_s();
-            let inner_dt = (self.solve_telemetry.factor_time_s - fac_before)
-                + (self.solve_telemetry.recompute_time_s - rec_before);
-            self.solve_telemetry.setup_teardown_time_s += (setup_dt - inner_dt).max(0.0);
+            self.record_setup_excl(t_setup, fac_before, rec_before);
         }
-        let cutoff = self.config.dual_obj_cutoff;
+        let cutoff = self.meta.config.dual_obj_cutoff;
         let phase2_res = self.run_dual_phase_ii(true, cutoff, None, true);
-        self.factor_valid = matches!(
+        self.basis.factor_valid = matches!(
             phase2_res,
             PhaseResult::Optimal | PhaseResult::DualCutoff | PhaseResult::Infeasible
         );
-        let status = match phase2_res {
-            PhaseResult::Optimal => LpStatus::Optimal,
-            PhaseResult::DualCutoff => LpStatus::DualCutoff,
-            PhaseResult::Infeasible => LpStatus::Infeasible,
-            PhaseResult::IterationLimit => LpStatus::IterationLimit,
-            PhaseResult::TimeLimit => LpStatus::TimeLimit,
-            PhaseResult::NumericalError => LpStatus::NumericalError,
-        };
-        self.build_probe_outcome(status)
+        self.build_probe_outcome(phase2_res.to_lp_status())
     }
 
     fn probe_sifted_outcome(&mut self) -> LpProbeOutcome {
-        let cutoff = self.config.dual_obj_cutoff;
+        let cutoff = self.meta.config.dual_obj_cutoff;
         let sifted_res = self.solve_sifted_phases(true, true, cutoff, None);
         self.sift.clear_active();
-        self.factor_valid = matches!(
+        self.basis.factor_valid = matches!(
             sifted_res,
             PhaseResult::Optimal | PhaseResult::DualCutoff | PhaseResult::Infeasible
         );
-        let status = match sifted_res {
-            PhaseResult::Optimal => LpStatus::Optimal,
-            PhaseResult::DualCutoff => LpStatus::DualCutoff,
-            PhaseResult::Infeasible => {
-                if self.last_farkas_ray.is_none() && self.max_dual_infeas() > self.dual_tol() {
-                    self.resolve_dual_infeasible_status()
-                } else {
-                    LpStatus::Infeasible
-                }
-            }
-            PhaseResult::IterationLimit => LpStatus::IterationLimit,
-            PhaseResult::TimeLimit => LpStatus::TimeLimit,
-            PhaseResult::NumericalError => LpStatus::NumericalError,
+        let status = if sifted_res == PhaseResult::Infeasible
+            && self.meta.last_farkas_ray.is_none()
+            && self.max_dual_infeas() > self.dual_tol()
+        {
+            self.resolve_dual_infeasible_status()
+        } else {
+            sifted_res.to_lp_status()
         };
         self.build_probe_outcome(status)
     }
@@ -368,108 +477,92 @@ impl DualSimplexSolver {
             && snap.basic_vars.len() == m
             && snap.var_status.len() == total
         {
-            self.solve_telemetry.warm_starts = 1;
-            self.basic_vars.copy_from_slice(&snap.basic_vars);
+            self.meta.solve_telemetry.warm_starts = 1;
+            self.basis.basic_vars.copy_from_slice(&snap.basic_vars);
             self.sync_basic_bounds();
-            self.var_status.copy_from_slice(&snap.var_status);
-            self.dual_y.copy_from_slice(&snap.dual_y);
-            self.reduced_costs.copy_from_slice(&snap.reduced_costs);
-            self.dse_weights.copy_from_slice(&snap.dse_weights);
+            self.basis.var_status.copy_from_slice(&snap.var_status);
+            self.basis.dual_y.copy_from_slice(&snap.dual_y);
+            self.basis
+                .reduced_costs
+                .copy_from_slice(&snap.reduced_costs);
+            self.basis.dse_weights.copy_from_slice(&snap.dse_weights);
             self.factor.restore_snapshot(&snap.factor);
-            self.factor_valid = true;
+            self.basis.factor_valid = true;
             self.align_nonbasic_statuses();
             return true;
         }
 
         let refactor_freq = self.refactor_freq();
         let basis_ok = parent_basis.basic_vars.len() == m && parent_basis.var_status.len() == total;
-        let can_reuse = self.factor_valid
+        let can_reuse = self.basis.factor_valid
             && self.factor.num_etas() < factor_reuse_eta_cap(refactor_freq)
             && basis_ok
-            && parent_basis.basic_vars == self.basic_vars;
+            && parent_basis.basic_vars == self.basis.basic_vars;
 
         if can_reuse {
-            self.solve_telemetry.warm_starts = 1;
+            self.meta.solve_telemetry.warm_starts = 1;
             self.sync_basic_bounds();
-            self.var_status.copy_from_slice(&parent_basis.var_status);
+            self.basis
+                .var_status
+                .copy_from_slice(&parent_basis.var_status);
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
             {
-                self.dse_weights.copy_from_slice(w);
+                self.basis.dse_weights.copy_from_slice(w);
             }
             self.align_nonbasic_statuses();
             return true;
         }
 
         if basis_ok {
-            self.solve_telemetry.warm_starts = 1;
-            self.basic_vars.copy_from_slice(&parent_basis.basic_vars);
-            self.var_status.copy_from_slice(&parent_basis.var_status);
+            self.meta.solve_telemetry.warm_starts = 1;
+            self.basis
+                .basic_vars
+                .copy_from_slice(&parent_basis.basic_vars);
+            self.basis
+                .var_status
+                .copy_from_slice(&parent_basis.var_status);
             if let Some(ref w) = parent_basis.dse_weights
                 && w.len() == m
             {
-                self.dse_weights.copy_from_slice(w);
+                self.basis.dse_weights.copy_from_slice(w);
             } else {
-                self.dse_weights.fill(1.0);
+                self.basis.dse_weights.fill(1.0);
             }
         } else {
-            let b = Basis::all_logical(n, m, &self.lb[..n], &self.ub[..n], &self.cost[..n]);
-            self.basic_vars = b.basic_vars;
-            self.var_status = b.var_status;
-            self.dse_weights.fill(1.0);
+            let b =
+                Basis::all_logical(n, m, &self.bc.lb[..n], &self.bc.ub[..n], &self.bc.cost[..n]);
+            self.basis.basic_vars = b.basic_vars;
+            self.basis.var_status = b.var_status;
+            self.basis.dse_weights.fill(1.0);
         }
         self.refactorize_and_recompute(true, RefactorCause::BasisChange);
         self.align_nonbasic_statuses();
-        !self.budget.is_time_exceeded()
+        !self.meta.budget.is_time_exceeded()
     }
 
     fn probe_zero_row(&self, col_lb: &[f64], col_ub: &[f64]) -> LpProbeOutcome {
         let orig_sense = self.model.orig_sense();
-        let orig_obj = self.model.orig_obj();
-        let mut min_obj = self.model.min_obj_offset();
-        for j in 0..orig_obj.len() {
-            let (l, u, c) = (col_lb[j], col_ub[j], orig_obj[j]);
-            if c > 0.0 {
-                if !l.is_finite() {
-                    return LpProbeOutcome {
-                        status: LpStatus::Unbounded,
-                        obj_value: match orig_sense {
-                            ObjSense::Minimize => f64::NEG_INFINITY,
-                            ObjSense::Maximize => f64::INFINITY,
-                        },
-                        safe_dual_bound: None,
-                        iters: 0,
-                    };
-                }
-                min_obj += c * l;
-            } else if c < 0.0 {
-                if !u.is_finite() {
-                    return LpProbeOutcome {
-                        status: LpStatus::Unbounded,
-                        obj_value: match orig_sense {
-                            ObjSense::Minimize => f64::NEG_INFINITY,
-                            ObjSense::Maximize => f64::INFINITY,
-                        },
-                        safe_dual_bound: None,
-                        iters: 0,
-                    };
-                }
-                min_obj += c * u;
-            }
-        }
-        let safe_dual_bound = compute_safe_dual_bound(
+        match eval_zero_row_opt(
+            orig_sense,
             self.model.min_obj_offset(),
-            (col_lb, col_ub),
-            (&[], &[]),
-            &[],
-            orig_obj,
-        )
-        .map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db)));
-        LpProbeOutcome {
-            status: LpStatus::Optimal,
-            obj_value: to_orig_obj_sense(orig_sense, min_obj),
-            safe_dual_bound,
-            iters: 0,
+            col_lb,
+            col_ub,
+            self.model.orig_obj(),
+            None,
+        ) {
+            Some((obj_value, safe_dual_bound)) => LpProbeOutcome {
+                status: LpStatus::Optimal,
+                obj_value,
+                safe_dual_bound,
+                iters: 0,
+            },
+            None => LpProbeOutcome {
+                status: LpStatus::Unbounded,
+                obj_value: to_orig_obj_sense(orig_sense, f64::NEG_INFINITY),
+                safe_dual_bound: None,
+                iters: 0,
+            },
         }
     }
 
@@ -480,7 +573,7 @@ impl DualSimplexSolver {
         let mut n_diffs = 0usize;
 
         for j in 0..n {
-            if self.var_status[j].is_basic() {
+            if self.basis.var_status[j].is_basic() {
                 continue;
             }
             let new_x = self.nonbasic_val(j);
@@ -497,21 +590,21 @@ impl DualSimplexSolver {
             n_diffs += 1;
         }
 
-        self.x_basic.copy_from_slice(&snap.x_basic);
+        self.basis.x_basic.copy_from_slice(&snap.x_basic);
         if n_diffs > 0 {
             let col_starts = self.model.col_starts();
             let col_rows = self.model.col_rows();
             let col_vals = self.model.col_vals();
             let m = self.model.num_rows();
-            self.flip_rhs.resize(m, 0.0);
-            self.flip_rhs.fill(0.0);
+            self.ftran.flip_rhs.resize(m, 0.0);
+            self.ftran.flip_rhs.fill(0.0);
             for &(j, delta) in &diffs[..n_diffs] {
                 for pos in col_starts[j]..col_starts[j + 1] {
-                    self.flip_rhs[col_rows[pos]] -= col_vals[pos] * delta;
+                    self.ftran.flip_rhs[col_rows[pos]] -= col_vals[pos] * delta;
                 }
             }
-            self.factor.ftran_dense(&mut self.flip_rhs);
-            for (xb, &dx) in self.x_basic.iter_mut().zip(&self.flip_rhs) {
+            self.factor.ftran_dense(&mut self.ftran.flip_rhs);
+            for (xb, &dx) in self.basis.x_basic.iter_mut().zip(&self.ftran.flip_rhs) {
                 *xb += dx;
             }
         }
@@ -520,7 +613,7 @@ impl DualSimplexSolver {
 
     fn build_probe_outcome(&mut self, status: LpStatus) -> LpProbeOutcome {
         let t_build = Timer::start();
-        let sd_before = self.solve_telemetry.safe_dual_time_s;
+        let sd_before = self.meta.solve_telemetry.safe_dual_time_s;
         let want_safe = matches!(status, LpStatus::Optimal | LpStatus::DualCutoff);
         let min_safe_dual = want_safe
             .then(|| self.compute_current_safe_min_dual(None))
@@ -529,40 +622,46 @@ impl DualSimplexSolver {
             LpStatus::Optimal => self.unscaled_primal_min_obj(),
             LpStatus::Infeasible => f64::INFINITY,
             LpStatus::Unbounded => f64::NEG_INFINITY,
-            _ => self.current_min_obj(),
+            LpStatus::DualCutoff
+            | LpStatus::IterationLimit
+            | LpStatus::TimeLimit
+            | LpStatus::NumericalError => self.current_min_obj(),
         };
         let orig_sense = self.model.orig_sense();
-        let sd_delta = self.solve_telemetry.safe_dual_time_s - sd_before;
-        self.solve_telemetry.setup_teardown_time_s += (t_build.elapsed_s() - sd_delta).max(0.0);
+        let sd_delta = self.meta.solve_telemetry.safe_dual_time_s - sd_before;
+        self.meta.solve_telemetry.setup_teardown_time_s +=
+            (t_build.elapsed_s() - sd_delta).max(0.0);
         LpProbeOutcome {
             status,
             obj_value: to_orig_obj_sense(orig_sense, min_primal_obj),
             safe_dual_bound: min_safe_dual
                 .map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db))),
-            iters: self.iters,
+            iters: self.meta.iters,
+        }
+    }
+
+    #[inline]
+    fn unscaled_col_x(&self, j: usize) -> f64 {
+        let scaled_x = self.basis.var_status[j]
+            .basic_pos()
+            .map_or_else(|| self.nonbasic_val(j), |p| self.basis.x_basic[p]);
+        let x = scaled_x * self.model.col_scale()[j];
+        if x < self.bc.cur_col_lb[j] && self.bc.cur_col_lb[j] - x <= 1e-7 {
+            self.bc.cur_col_lb[j]
+        } else if x > self.bc.cur_col_ub[j] && x - self.bc.cur_col_ub[j] <= 1e-7 {
+            self.bc.cur_col_ub[j]
+        } else {
+            x
         }
     }
 
     fn unscaled_primal_min_obj(&self) -> f64 {
-        let n = self.model.num_cols();
         let orig_obj = self.model.orig_obj();
-        let col_scale = self.model.col_scale();
         let mut obj = self.model.min_obj_offset();
-        for j in 0..n {
-            let cj = orig_obj[j];
-            if cj == 0.0 {
-                continue;
+        for (j, &cj) in orig_obj.iter().enumerate() {
+            if cj != 0.0 {
+                obj += cj * self.unscaled_col_x(j);
             }
-            let scaled_x = self.var_status[j]
-                .basic_pos()
-                .map_or_else(|| self.nonbasic_val(j), |p| self.x_basic[p]);
-            let mut x = scaled_x * col_scale[j];
-            if x < self.cur_col_lb[j] && self.cur_col_lb[j] - x <= 1e-7 {
-                x = self.cur_col_lb[j];
-            } else if x > self.cur_col_ub[j] && x - self.cur_col_ub[j] <= 1e-7 {
-                x = self.cur_col_ub[j];
-            }
-            obj += cj * x;
         }
         obj
     }
@@ -579,11 +678,11 @@ impl DualSimplexSolver {
     pub fn btran_unscaled_unit(&mut self, basic_pos: usize, out: &mut SparseVec) -> bool {
         out.clear();
         let m = self.model.num_rows();
-        if !self.factor_valid || basic_pos >= m || self.basic_vars.len() != m {
+        if !self.basis.factor_valid || basic_pos >= m || self.basis.basic_vars.len() != m {
             return false;
         }
         let n = self.model.num_cols();
-        let v_p = self.basic_vars[basic_pos];
+        let v_p = self.basis.basic_vars[basic_pos];
         let row_scale = self.model.row_scale();
         let col_scale = self.model.col_scale();
         let basis_col_scale = if v_p < n {
@@ -599,8 +698,14 @@ impl DualSimplexSolver {
             return false;
         }
 
-        self.factor.btran_unit(basic_pos, &mut self.rho);
-        for (&r, &val) in self.rho.indices.iter().zip(self.rho.values.iter()) {
+        self.factor.btran_unit(basic_pos, &mut self.ftran.rho);
+        for (&r, &val) in self
+            .ftran
+            .rho
+            .indices
+            .iter()
+            .zip(self.ftran.rho.values.iter())
+        {
             let unscaled = val * row_scale[r] * basis_col_scale;
             if !unscaled.is_finite() {
                 out.clear();
@@ -611,6 +716,205 @@ impl DualSimplexSolver {
             }
         }
         true
+    }
+
+    fn eval_unscaled_safe_dual_into(
+        &mut self,
+        obj_override: Option<&[f64]>,
+        want_safe_bound: bool,
+        need_rc: bool,
+    ) -> Option<f64> {
+        let m = self.model.num_rows();
+        let (row_scale, lhs, rhs) = (
+            self.model.row_scale(),
+            self.model.orig_row_lhs(),
+            self.model.orig_row_rhs(),
+        );
+        let mut row_duals = std::mem::take(&mut self.pricing.safe_dual_scratch.row_duals);
+        row_duals.resize(m, 0.0);
+        for i in 0..m {
+            row_duals[i] = clamp_row_dual(self.basis.dual_y[i] * row_scale[i], lhs[i], rhs[i]);
+        }
+        let safe_in = SafeDualInput::from_model(
+            &self.model,
+            &self.bc.cur_col_lb,
+            &self.bc.cur_col_ub,
+            obj_override,
+        );
+        let (safe, col_stats) = eval_unscaled_rc_and_safe_dual_into(
+            &safe_in,
+            &row_duals,
+            want_safe_bound,
+            need_rc,
+            &mut self.pricing.safe_dual_scratch,
+        );
+        self.pricing.safe_dual_scratch.row_duals = row_duals;
+        self.meta.solve_telemetry.safe_dual_fast_cols += col_stats.fast_cols;
+        self.meta.solve_telemetry.safe_dual_exact_cols += col_stats.exact_cols;
+        safe
+    }
+
+    fn try_recover_cert_into(
+        &mut self,
+        obj_override: Option<&[f64]>,
+        need_rc: bool,
+        safe: &mut Option<f64>,
+    ) {
+        let safe_in = SafeDualInput::from_model(
+            &self.model,
+            &self.bc.cur_col_lb,
+            &self.bc.cur_col_ub,
+            obj_override,
+        );
+        let base_duals = std::mem::take(&mut self.pricing.safe_dual_scratch.row_duals);
+        let base_rc_vec = need_rc.then(|| std::mem::take(&mut self.pricing.safe_dual_scratch.rc));
+        let basis = RecoverBasis {
+            base_duals: &base_duals,
+            base_rc: base_rc_vec.as_deref(),
+            basic_vars: &self.basis.basic_vars,
+            col_scale: self.model.col_scale(),
+            row_scale: self.model.row_scale(),
+        };
+        let factor = &mut self.factor;
+        let recovered = try_recover_safe_dual_into(
+            &safe_in,
+            &basis,
+            need_rc,
+            &mut self.pricing.safe_dual_scratch,
+            |dy| factor.btran_dense(dy),
+        );
+        if let Some(bound) = recovered {
+            *safe = Some(bound);
+        } else {
+            self.pricing.safe_dual_scratch.row_duals = base_duals;
+            if let Some(rc) = base_rc_vec {
+                self.pricing.safe_dual_scratch.rc = rc;
+            }
+        }
+    }
+
+    fn unscaled_duals_and_safe_bound_into(
+        &mut self,
+        obj_override: Option<&[f64]>,
+        mode: SafeDualMode,
+        need_rc: bool,
+    ) -> Option<f64> {
+        let want_safe_bound = !matches!(mode, SafeDualMode::Skip);
+        let sd_mark = want_safe_bound.then(crate::profiler::ProfileMark::start);
+        let mut safe = self.eval_unscaled_safe_dual_into(obj_override, want_safe_bound, need_rc);
+        let mut tried_recover = false;
+        if matches!(mode, SafeDualMode::RecoverBeforeRefactor) && safe.is_none() {
+            tried_recover = true;
+            self.meta.solve_telemetry.safe_dual_recover_calls += 1;
+            self.try_recover_cert_into(obj_override, need_rc, &mut safe);
+        }
+        let mut refactored = false;
+        if matches!(
+            mode,
+            SafeDualMode::AllowRefactor | SafeDualMode::RecoverBeforeRefactor
+        ) && safe.is_none()
+            && self.factor.num_etas() > 0
+        {
+            refactored = true;
+            self.meta.solve_telemetry.safe_dual_refactor_calls += 1;
+            self.refactorize_and_recompute(false, RefactorCause::Certificate);
+            safe = self.eval_unscaled_safe_dual_into(obj_override, true, need_rc);
+        }
+        if want_safe_bound && safe.is_none() && (!tried_recover || refactored) {
+            self.meta.solve_telemetry.safe_dual_recover_calls += 1;
+            self.try_recover_cert_into(obj_override, need_rc, &mut safe);
+        }
+        if let Some(mark) = sd_mark {
+            let (dt, dw) = mark.elapsed();
+            self.meta.solve_telemetry.safe_dual_calls += 1;
+            self.meta.solve_telemetry.safe_dual_time_s += dt;
+            self.meta.solve_telemetry.safe_dual_work =
+                self.meta.solve_telemetry.safe_dual_work.saturating_add(dw);
+        }
+        safe
+    }
+
+    pub(super) fn compute_current_safe_min_dual_no_refactor(
+        &mut self,
+        obj_override: Option<&[f64]>,
+    ) -> Option<f64> {
+        self.unscaled_duals_and_safe_bound_into(obj_override, SafeDualMode::CurrentBasis, false)
+    }
+
+    pub(super) fn compute_current_safe_min_dual(
+        &mut self,
+        obj_override: Option<&[f64]>,
+    ) -> Option<f64> {
+        self.unscaled_duals_and_safe_bound_into(
+            obj_override,
+            SafeDualMode::RecoverBeforeRefactor,
+            false,
+        )
+    }
+
+    pub(super) fn build_solution(
+        &mut self,
+        status: LpStatus,
+        obj_override: Option<&[f64]>,
+    ) -> LpSolution {
+        let t_build = Timer::start();
+        let sd_before = self.meta.solve_telemetry.safe_dual_time_s;
+        let n = self.model.num_cols();
+        let primal: Vec<f64> = (0..n).map(|j| self.unscaled_col_x(j)).collect();
+        let safe_mode = if self.meta.config.skip_safe_dual
+            || !matches!(
+                status,
+                LpStatus::Optimal
+                    | LpStatus::DualCutoff
+                    | LpStatus::IterationLimit
+                    | LpStatus::TimeLimit
+            ) {
+            SafeDualMode::Skip
+        } else if self.meta.config.recover_safe_dual_before_refactor {
+            SafeDualMode::RecoverBeforeRefactor
+        } else {
+            SafeDualMode::AllowRefactor
+        };
+        let min_safe_dual = self.unscaled_duals_and_safe_bound_into(obj_override, safe_mode, true);
+        let row_duals = self.pricing.safe_dual_scratch.row_duals.clone();
+        let reduced_costs = self.pricing.safe_dual_scratch.rc.clone();
+        let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
+        let min_primal_obj = match status {
+            LpStatus::Optimal => {
+                self.model.min_obj_offset() + (0..n).map(|j| active_obj[j] * primal[j]).sum::<f64>()
+            }
+            LpStatus::Infeasible => f64::INFINITY,
+            LpStatus::Unbounded => f64::NEG_INFINITY,
+            LpStatus::DualCutoff
+            | LpStatus::IterationLimit
+            | LpStatus::TimeLimit
+            | LpStatus::NumericalError => self.current_min_obj(),
+        };
+        let orig_sense = self.model.orig_sense();
+        let basis = Basis {
+            basic_vars: self.basis.basic_vars.clone(),
+            var_status: self.basis.var_status.clone(),
+            dse_weights: Some(self.basis.dse_weights.clone()),
+        };
+        let farkas_ray = (status == LpStatus::Infeasible)
+            .then(|| self.meta.last_farkas_ray.clone())
+            .flatten();
+        let sd_delta = self.meta.solve_telemetry.safe_dual_time_s - sd_before;
+        self.meta.solve_telemetry.setup_teardown_time_s +=
+            (t_build.elapsed_s() - sd_delta).max(0.0);
+        LpSolution {
+            status,
+            obj_value: to_orig_obj_sense(orig_sense, min_primal_obj),
+            safe_dual_bound: min_safe_dual
+                .map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db))),
+            primal,
+            row_duals,
+            reduced_costs,
+            basis,
+            farkas_ray,
+            iters: self.meta.iters,
+            telemetry: self.meta.solve_telemetry,
+        }
     }
 }
 
@@ -780,8 +1084,8 @@ mod tests {
 
         // Growing transient solve scratch must not inflate snapshot_bytes or payload_bytes.
         let before_scratch = solver.snapshot_bytes();
-        solver.factor.last_spike.push((0, 1.0));
-        solver.factor.last_spike.push((1, -2.5));
+        solver.factor.push_last_spike((0, 1.0));
+        solver.factor.push_last_spike((1, -2.5));
         assert_eq!(solver.snapshot_bytes(), before_scratch);
         assert_eq!(
             solver
@@ -861,8 +1165,8 @@ mod tests {
 
         let mut large_dim_solver = solver.clone();
         large_dim_solver.factor = BasisFactor::new(12);
-        large_dim_solver.factor.work.fill(99.0);
-        large_dim_solver.factor.last_spike.push((7, 42.0));
+        large_dim_solver.factor.scratch_work_mut().fill(99.0);
+        large_dim_solver.factor.push_last_spike((7, 42.0));
         let out_large_dim =
             large_dim_solver.probe_with_snapshot(&lp.col_lb, &probe_ub, snap_ref, &mid.basis, &cfg);
 

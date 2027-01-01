@@ -640,13 +640,12 @@ mod tests {
     use crate::lp::LpMethod;
     use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
-    use crate::search::bound_chain::BoundChain;
     use crate::search::node::run_serial_node_step;
     use crate::search::restart::{RestartExec, execute_search_restart, seed_root_children};
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
+    use crate::search::tree_state::BoundChain;
     use crate::search::types::{
-        BranchDir, SearchConfig, SearchNode, SearchProblem, detect_exact_obj_lattice,
-        is_objective_integral,
+        SearchConfig, SearchNode, SearchProblem, detect_exact_obj_lattice, is_objective_integral,
     };
     use crate::search::{LoopControl, run_branch_and_bound};
     use crate::stats::SolveStatus;
@@ -672,10 +671,9 @@ mod tests {
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles,
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -736,7 +734,7 @@ mod tests {
             effective_node_limit: None,
             num_workers: 1,
         };
-        let (st, rp, rb, ro) = TreeState::from_root(*ready, 1, true, trace, None);
+        let (st, rp, rb, ro) = TreeState::from_root(*ready, 1, true, trace);
         Some((env, st, rp, rb, ro))
     }
 
@@ -809,10 +807,7 @@ mod tests {
             dual_bound: 0.0,
             bound_changes: BoundChain::empty(),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: 0.0,
-            parent_frac: 0.5,
+            origin: None,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),
@@ -919,10 +914,7 @@ mod tests {
                 },
             ]),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Up,
-            parent_lp_obj: 1.5,
-            parent_frac: 0.5,
+            origin: None,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),
@@ -1009,10 +1001,7 @@ mod tests {
                 from_rc_fix: false,
             }]),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: 0.0,
-            parent_frac: 0.5,
+            origin: None,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),

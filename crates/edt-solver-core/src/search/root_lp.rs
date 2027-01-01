@@ -295,10 +295,9 @@ pub(super) fn resolve_unbounded_root_lp(
         enable_strong_branching: env.config.enable_strong_branching,
         enable_heuristics: true,
         max_nodes: env.config.max_nodes,
-        allow_submip: false,
+        role: crate::search::SearchRole::SubMip,
         toggles: env.config.toggles.clone(),
         lp_method: LpMethod::DualSimplex,
-        shadow_cut_pool: false,
         initial_primal_cutoff: None,
     };
     let feas_prob = SearchProblem {
@@ -326,9 +325,18 @@ pub(super) fn resolve_unbounded_root_lp(
         SolveStatus::NodeLimit => SolveStatus::NodeLimit,
         SolveStatus::IterationLimit => SolveStatus::IterationLimit,
         SolveStatus::WorkLimit => SolveStatus::WorkLimit,
-        _ if is_interrupted() => SolveStatus::Interrupted,
-        _ if env.budget.is_work_exceeded() => SolveStatus::WorkLimit,
-        _ => SolveStatus::TimeLimit,
+        SolveStatus::Optimal
+        | SolveStatus::Unbounded
+        | SolveStatus::TimeLimit
+        | SolveStatus::Unknown => {
+            if is_interrupted() {
+                SolveStatus::Interrupted
+            } else if env.budget.is_work_exceeded() {
+                SolveStatus::WorkLimit
+            } else {
+                SolveStatus::TimeLimit
+            }
+        }
     };
     st.metrics.clone().finish(
         resolved_status,

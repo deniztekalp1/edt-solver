@@ -194,34 +194,32 @@ pub(super) fn resolve_integral_leaf(
         (lp_iters, lp_tel),
     );
 
-    let eff_safe_min_dual = match tight.status {
-        LpStatus::Optimal
-        | LpStatus::DualCutoff
-        | LpStatus::IterationLimit
-        | LpStatus::TimeLimit => {
-            node_safe_dual(&tight, bounds.safe_min_dual, sense, ctx.obj_is_integral)
-        }
-        _ => bounds.safe_min_dual,
+    let eff_safe_min_dual = if matches!(
+        tight.status,
+        LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::IterationLimit | LpStatus::TimeLimit
+    ) {
+        node_safe_dual(&tight, bounds.safe_min_dual, sense, ctx.obj_is_integral)
+    } else {
+        bounds.safe_min_dual
     };
-    match tight.status {
-        LpStatus::Infeasible => return IntegralLeafOutcome::Infeasible,
-        LpStatus::Optimal => {
-            if !is_integer_feasible(&tight.primal, ctx.int_vars) {
-                return IntegralLeafOutcome::Fractional {
-                    lp_sol: Box::new(tight),
-                    incumbent: best_inc.map(|(v, _)| v),
-                };
-            }
-            if let Some((orig_vals, orig_obj)) =
-                try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &tight.primal)
-            {
-                if leaf_obj_matches(sense, orig_obj, &tight, eff_safe_min_dual, ctx.int_vars) {
-                    return IntegralLeafOutcome::Verified(orig_vals);
-                }
-                keep_better_incumbent(&mut best_inc, sense, orig_vals, orig_obj);
-            }
+    if tight.status == LpStatus::Infeasible {
+        return IntegralLeafOutcome::Infeasible;
+    }
+    if tight.status == LpStatus::Optimal {
+        if !is_integer_feasible(&tight.primal, ctx.int_vars) {
+            return IntegralLeafOutcome::Fractional {
+                lp_sol: Box::new(tight),
+                incumbent: best_inc.map(|(v, _)| v),
+            };
         }
-        _ => {}
+        if let Some((orig_vals, orig_obj)) =
+            try_polish_and_verify(ctx.orig_problem, ctx.reduced, ctx.map, &tight.primal)
+        {
+            if leaf_obj_matches(sense, orig_obj, &tight, eff_safe_min_dual, ctx.int_vars) {
+                return IntegralLeafOutcome::Verified(orig_vals);
+            }
+            keep_better_incumbent(&mut best_inc, sense, orig_vals, orig_obj);
+        }
     }
 
     if bounds
@@ -638,10 +636,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -708,12 +705,11 @@ mod tests {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,
-            shadow: None,
             model_generation: 0,
             cut_cache: crate::cuts::RootCutCache::default(),
             dual_archive: crate::search::root_dual_archive::RootDualArchive::default(),
             conflict_graph: None,
-            rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
+            rins_fix_adapter: crate::search::submip::FixRateAdapter::default(),
             block_proj_cert: None,
             root_reduction_work_used: 0,
             root_reduction_work_cap: None,

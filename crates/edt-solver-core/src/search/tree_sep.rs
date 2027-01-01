@@ -393,7 +393,10 @@ fn resolve_after_tree_cuts(
             };
             (act, gained)
         }
-        _ => {
+        LpStatus::Unbounded
+        | LpStatus::IterationLimit
+        | LpStatus::TimeLimit
+        | LpStatus::NumericalError => {
             sync_non_optimal_basis(st, warm, lp_sol);
             (TreeSepAction::None, false)
         }
@@ -734,10 +737,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -771,7 +773,7 @@ mod tests {
             num_workers: threads,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, threads, true, &mut trace, None);
+            TreeState::from_root(*ready, threads, true, &mut trace);
         assert!(seed_root_children(
             &env,
             &mut st,
@@ -852,10 +854,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -890,7 +891,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
         st.inc = crate::search::telemetry::IncumbentTracker::with_cutoff(
             ObjSense::Minimize,
             Some(root_obj + 5.0),
@@ -1054,10 +1055,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -1092,7 +1092,7 @@ mod tests {
         };
         let pool_enabled = cfg.toggles.is_enabled(Component::CutPool);
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, threads, pool_enabled, &mut trace, None);
+            TreeState::from_root(*ready, threads, pool_enabled, &mut trace);
 
         install_saturated_inherited_cuts(&mut st, inherited_root_cuts, pool_enabled);
 
@@ -1237,10 +1237,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -1291,7 +1290,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
 
         let inherited = 70usize;
         install_saturated_inherited_cuts(&mut st, inherited + TREE_POOL_INHERITED_EXTRA, true);

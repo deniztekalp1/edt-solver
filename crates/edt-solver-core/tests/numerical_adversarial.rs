@@ -100,10 +100,9 @@ fn search_cfg(threads: usize, sb: bool, heur: bool) -> SearchConfig {
         enable_strong_branching: sb,
         enable_heuristics: heur,
         max_nodes: None,
-        allow_submip: false,
+        role: edt_solver_core::search::SearchRole::SubMip,
         toggles: SolverToggles::default(),
         lp_method: edt_solver_core::lp::LpMethod::Auto,
-        shadow_cut_pool: false,
         initial_primal_cutoff: None,
     }
 }

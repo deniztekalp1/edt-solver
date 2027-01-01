@@ -20,12 +20,30 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+# Strict AI/simplicity guardrails (prevent lazy panics, silent wildcards, and flag/branch bloat)
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+struct_excessive_bools = "deny"
+fn_params_excessive_bools = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+collapsible_if = "deny"
+collapsible_else_if = "deny"
+needless_bool = "deny"
+manual_let_else = "deny"
+redundant_else = "deny"
+bool_to_int_with_if = "deny"
+match_wildcard_for_single_variants = "deny"
+wildcard_enum_match_arm = "deny"
+cognitive_complexity = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+single_match_else = "deny"
 module_name_repetitions = "allow"
 similar_names = "allow"
 cast_precision_loss = "allow"
@@ -33,18 +51,15 @@ cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 
 [workspace.dependencies]
-bytemuck = { version = "1.25", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 flate2 = "1.1"
-pollster = "1.0"
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-wgpu = { version = "31.0", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"] }
 
 [profile.release]
 opt-level = 3

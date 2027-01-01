@@ -7,17 +7,16 @@
 use crate::index::NodeId;
 use crate::lp::Basis;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::replay_trace::EpochReason;
 #[cfg(test)]
 use crate::search::MAX_PLUNGE_DEPTH;
-use crate::search::bound_chain::BoundChain;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
 use crate::search::leaf::{debug_sol_in_node, paranoia_assert_node_not_pruned};
+use crate::search::tree_state::BoundChain;
 #[cfg(test)]
-use crate::search::node_select::should_force_best_bound;
-pub(super) use crate::search::node_select::{
+use crate::search::tree_state::should_force_best_bound;
+pub(super) use crate::search::tree_state::{
     NodeSelectionMode, max_plunge_depth_for_mode, pop_adaptive_serial_node,
     push_adaptive_single_child, select_node_mode, within_best_bound_frontier,
 };
@@ -269,7 +268,6 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     );
     st.tree_cuts.sep.on_restart(st.nodes_processed);
     st.tree_cuts.fresh.on_restart(st.nodes_processed);
-    st.start_replay_epoch(EpochReason::SearchRestart);
     RestartExec::Restarted
 }
 
@@ -526,11 +524,12 @@ pub(super) fn push_serial_branch_children(
                 &st.node_ub,
                 (env.debug_sol, &st.map.reduced_to_orig),
             ));
+    let frac_down = (meta.x_val - meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
     let down_better = match cert_duals {
         (Some(dc), Some(uc)) => dc <= uc,
         _ => {
-            st.pseudocosts.avg_down(meta.bvar) * left.parent_frac
-                <= st.pseudocosts.avg_up(meta.bvar) * right.parent_frac
+            st.pseudocosts.avg_down(meta.bvar) * frac_down
+                <= st.pseudocosts.avg_up(meta.bvar) * (1.0 - frac_down)
         }
     };
     let (preferred, other) = if down_better {
@@ -636,39 +635,39 @@ mod tests {
             baseline_conflicts: 0,
             baseline_dual: -100.0,
         };
-        assert!(!rs.should_restart(149, 40, 50, -100.0, 0.1));
-        assert!(!rs.should_restart(20_001, 40, 50, -100.0, 0.1));
-        assert!(rs.should_restart(2_500, 50, 32, -100.0, 0.28));
-        assert!(!rs.should_restart(200, 47, 20, -100.0, 0.1));
-        assert!(rs.should_restart(200, 46, 0, -90.0, 0.1));
-        assert!(rs.should_restart(200, 50, 32, -100.0, 0.1));
-        assert!(!rs.should_restart(200, 50, 32, -95.0, 0.1));
+        let initial_cases = [
+            (149, 40, 50, -100.0, 0.1, false),
+            (20_001, 40, 50, -100.0, 0.1, false),
+            (2_500, 50, 32, -100.0, 0.28, true),
+            (200, 47, 20, -100.0, 0.1, false),
+            (200, 46, 0, -90.0, 0.1, true),
+            (200, 50, 32, -100.0, 0.1, true),
+            (200, 50, 32, -95.0, 0.1, false),
+            (200, 50, 32, -100.0, 0.28, true),
+            (200, 50, 32, -100.0, 0.49, true),
+            (200, 50, 32, -100.0, 0.50, false),
+            (200, 40, 100, -100.0, 0.75, false),
+            (200, 40, 100, -100.0, f64::NAN, false),
+        ];
+        for (nodes, unfixed, conflicts, dual, avg_depth, expected) in initial_cases {
+            assert_eq!(
+                rs.should_restart(nodes, unfixed, conflicts, dual, avg_depth),
+                expected
+            );
+        }
 
-        assert!(rs.should_restart(200, 50, 32, -100.0, 0.28));
-        assert!(rs.should_restart(200, 50, 32, -100.0, 0.49));
-        assert!(!rs.should_restart(200, 50, 32, -100.0, 0.50));
-        assert!(!rs.should_restart(200, 40, 100, -100.0, 0.75));
-        assert!(!rs.should_restart(200, 40, 100, -100.0, f64::NAN));
-
-        rs.record_restart(200, 50, 32, -100.0);
-        assert!(!rs.should_restart(349, 50, 200, -100.0, 0.28));
-        assert!(!rs.should_restart(350, 50, 32 + 31, -100.0, 0.28));
-        assert!(rs.should_restart(350, 50, 32 + 32, -100.0, 0.28));
-
-        rs.record_restart(350, 50, 64, -100.0);
-        assert!(!rs.should_restart(649, 50, 500, -100.0, 0.2));
-        assert!(!rs.should_restart(650, 50, 64 + 63, -100.0, 0.2));
-        assert!(rs.should_restart(650, 50, 64 + 64, -100.0, 0.2));
-
-        rs.record_restart(650, 50, 128, -100.0);
-        assert!(!rs.should_restart(1_249, 50, 1_000, -100.0, 0.2));
-        assert!(!rs.should_restart(1_250, 50, 128 + 127, -100.0, 0.2));
-        assert!(rs.should_restart(1_250, 50, 128 + 128, -100.0, 0.2));
-
-        rs.record_restart(1_250, 50, 256, -100.0);
-        assert!(!rs.should_restart(2_449, 50, 2_000, -100.0, 0.2));
-        assert!(!rs.should_restart(2_450, 50, 256 + 255, -100.0, 0.2));
-        assert!(rs.should_restart(2_450, 50, 256 + 256, -100.0, 0.2));
+        let backoff_steps = [
+            (200, 32, 349, 350, 200, 32, 0.28),
+            (350, 64, 649, 650, 500, 64, 0.2),
+            (650, 128, 1_249, 1_250, 1_000, 128, 0.2),
+            (1_250, 256, 2_449, 2_450, 2_000, 256, 0.2),
+        ];
+        for (rec_n, rec_c, early_n, ok_n, big_c, delta_c, avg_d) in backoff_steps {
+            rs.record_restart(rec_n, 50, rec_c, -100.0);
+            assert!(!rs.should_restart(early_n, 50, big_c, -100.0, avg_d));
+            assert!(!rs.should_restart(ok_n, 50, rec_c + delta_c - 1, -100.0, avg_d));
+            assert!(rs.should_restart(ok_n, 50, rec_c + delta_c, -100.0, avg_d));
+        }
 
         rs.record_restart(2_450, 50, 512, -100.0);
         assert!(!rs.should_restart(10_000, 10, 5_000, -100.0, 0.0));
@@ -780,7 +779,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
         let root_min_obj = crate::search::types::to_min_obj(prob.obj_sense, root_obj);
         assert!(seed_root_children(
             &env,
@@ -834,10 +833,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {

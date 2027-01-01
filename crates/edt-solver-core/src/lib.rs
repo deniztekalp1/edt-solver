@@ -4,7 +4,6 @@ pub mod budget;
 pub(crate) mod conflict_graph;
 mod conflict_graph_ops;
 pub mod cuts;
-pub mod gpu;
 pub mod index;
 pub mod lp;
 pub mod paranoia;
@@ -12,7 +11,6 @@ pub mod presolve;
 pub mod problem;
 pub mod profiler;
 pub mod reformulate;
-pub mod replay_trace;
 pub mod row_activity;
 pub mod search;
 pub mod solve;
@@ -28,7 +26,6 @@ pub use index::{ColIdx, NodeId, RowIdx};
 pub use paranoia::DebugSolution;
 pub use problem::{MipProblem, ObjSense, ProblemStats, RowSense, VarType};
 pub use profiler::{ComponentProfile, ComponentProfiler, ProfileComponent, ProfileMark};
-pub use replay_trace::{ReplayTrace, ReplayTraceConfig};
 pub use solve::{Solution, SolveConfig, SolveOutput, solve_mip, solve_mip_with_trace_sink};
 pub use stats::{
     CutFamilyStats, HeuristicStats, PhaseTimings, SolveStats, SolveStatus, SubsystemTelemetry,

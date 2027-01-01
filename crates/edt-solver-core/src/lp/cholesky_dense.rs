@@ -1,5 +1,4 @@
-use crate::lp::cholesky::CholeskyError;
-use crate::lp::cholesky_sym::{MIN_DIAG_FLOOR, dense_ldl_factor, dense_ldl_solve};
+use crate::lp::cholesky::{CholeskyError, MIN_DIAG_FLOOR};
 
 pub(crate) const DENSE_TAIL_MIN: usize = 64;
 const PANEL_NB: usize = 64;
@@ -547,6 +546,49 @@ impl WoodburyData {
         dense_ldl_factor(k, &mut self.cap_l, &mut self.cap_d)?;
         self.valid = true;
         Ok(())
+    }
+}
+
+fn dense_ldl_factor(k: usize, l: &mut [f64], d: &mut [f64]) -> Result<(), CholeskyError> {
+    for j in 0..k {
+        let mut dj = l[j * k + j];
+        for p in 0..j {
+            let ljp = l[j * k + p];
+            dj -= ljp * ljp * d[p];
+        }
+        if !dj.is_finite() {
+            return Err(CholeskyError::NumericalFailure);
+        }
+        d[j] = dj.max(MIN_DIAG_FLOOR);
+        l[j * k + j] = 1.0;
+        for i in (j + 1)..k {
+            let mut sum = l[i * k + j];
+            for p in 0..j {
+                sum -= l[i * k + p] * l[j * k + p] * d[p];
+            }
+            l[i * k + j] = sum / d[j];
+        }
+    }
+    Ok(())
+}
+
+fn dense_ldl_solve(k: usize, l: &[f64], d: &[f64], rhs: &mut [f64]) {
+    for i in 0..k {
+        let mut sum = rhs[i];
+        for j in 0..i {
+            sum -= l[i * k + j] * rhs[j];
+        }
+        rhs[i] = sum;
+    }
+    for i in 0..k {
+        rhs[i] /= d[i];
+    }
+    for i in (0..k).rev() {
+        let mut sum = rhs[i];
+        for j in (i + 1)..k {
+            sum -= l[j * k + i] * rhs[j];
+        }
+        rhs[i] = sum;
     }
 }
 

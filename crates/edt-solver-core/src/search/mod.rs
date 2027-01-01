@@ -12,99 +12,72 @@ pub mod assign_pricing;
 pub mod assign_pricing_detect;
 pub mod assign_pricing_dp;
 pub mod assign_pricing_master;
-pub mod assign_pricing_zero_loss;
-pub mod assign_pricing_zero_loss_search;
-mod bound_chain;
+pub use assign_pricing as assign_pricing_zero_loss_search;
+pub use assign_pricing_master as assign_pricing_zero_loss;
 mod branching;
 mod cdsearch;
-mod cdsearch_prop;
 mod central_round;
 mod conflict;
 mod conflict_dual;
-mod conflict_dual_tree;
-mod conflict_farkas;
 mod conflict_trail;
-mod conflict_uip;
 pub mod diving;
 mod fbbt;
 mod fbbt_obj;
-mod fbbt_watch;
 pub mod feas_jump;
-mod feas_pump;
-mod heur_outcome;
 mod heur_schedule;
 pub mod heuristics;
 mod in_tree_heur;
 mod leaf;
 pub mod local_mip;
-mod local_mip_model;
-mod local_mip_moves;
 mod node;
 mod node_lp;
-mod node_select;
 mod obj_prop;
 mod obj_prop_clique;
-mod obj_prop_clique_loop;
 pub mod packing_heur;
-mod packing_heur_solve;
 mod parallel;
 mod parallel_pool;
 mod plunge_cache;
 pub mod polish;
-mod replay;
 mod restart;
 pub mod rins_two_round;
 mod root;
-mod root_dispatch;
 pub(crate) mod root_dual_archive;
-mod root_heur_budget;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
-mod root_probe;
 mod root_rc;
 mod root_reduction;
-mod root_round_heur;
-pub mod separator_blocks;
-pub mod separator_cert;
-pub mod separator_color;
 pub mod separator_decomp;
 pub mod separator_detect;
-mod separator_detect_fixed;
+pub use separator_decomp as separator_blocks;
+pub use separator_decomp as separator_color;
+pub use separator_detect as separator_cert;
 mod submip;
-mod submip_fix_adapt;
 mod symmetry;
-mod symmetry_cascade;
 mod symmetry_detect;
 mod symmetry_ir;
-mod symmetry_model;
-mod symmetry_orbit_fix;
 mod symmetry_orbitope;
-mod symmetry_remap;
-mod symmetry_verify;
 pub mod target_reform;
-pub mod target_reform_cert;
 pub mod target_reform_detect;
 pub mod target_reform_enum;
-pub mod target_reform_primal;
 pub mod target_reform_search;
+pub use target_reform as target_reform_cert;
+pub use target_reform_enum as target_reform_primal;
 mod telemetry;
 mod tree_cuts;
-mod tree_root_reduce;
 mod tree_sep;
 mod tree_state;
 mod types;
 mod worker;
 
-pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
+pub use crate::search::types::{SearchConfig, SearchOutput, SearchProblem, SearchRole};
 
 use crate::budget::Budget;
-use crate::cuts::{CutScope, RootCutCache, ShadowCutPool};
+use crate::cuts::{CutConfig, CutScope, RootCutCache};
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
-use crate::replay_trace::{ReplayHeader, ReplayRecorder};
 use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{ConflictPool, ConflictWorkspace, WatchState};
 use crate::search::fbbt::FbbtWork;
@@ -112,25 +85,24 @@ use crate::search::fbbt_obj::TreeObjPropState;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::node_lp::check_stop_limits;
-use crate::search::node_select::DualStagnationTracker;
 use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
 use crate::search::plunge_cache::PlungeCacheState;
-use crate::search::replay::init_replay_state;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
 };
 use crate::search::root::{
     RootEnv, RootOutcome, RootReady, solve_root_from_resume, solve_root_with_restarts_ref,
 };
-use crate::search::symmetry::SymmetryData;
-use crate::search::telemetry::SearchMetrics;
-use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
-use crate::search::tree_root_reduce::{
+use crate::search::root_reduction::{
     ArchivedRcOutcome, EarlyTreeReduction, RootResumeState, TreeRootReductionState,
     apply_tree_archived_rc_fixing, try_early_tree_root_reduction,
 };
+use crate::search::symmetry::SymmetryData;
+use crate::search::telemetry::SearchMetrics;
+use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
+use crate::search::tree_state::DualStagnationTracker;
 use crate::search::types::{
     BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
     is_objective_integral, to_min_obj,
@@ -219,10 +191,6 @@ struct TreeState<'a, 'b> {
     last_log_nodes: u64,
     next_par_rins_nodes: u64,
     heur: InTreeHeurState,
-    replay: Option<ReplayRecorder>,
-    replay_base_lb: Vec<f64>,
-    replay_base_ub: Vec<f64>,
-    shadow: Option<ShadowCutPool>,
     cut_cache: RootCutCache,
     tree_cuts: TreeCutManageState,
     lp_bounds_scope: CutScope,
@@ -301,12 +269,9 @@ impl<'a, 'b> TreeState<'a, 'b> {
         num_workers: usize,
         pool_enabled: bool,
         trace: &'a mut TraceLog<'b>,
-        replay_header: Option<ReplayHeader>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
         let (root_lb, root_ub) = (ready.lp.col_lb.clone(), ready.lp.col_ub.clone());
-        let (replay, replay_base_lb, replay_base_ub) =
-            init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
         let (heur, restart, lp_bounds_scope, obj_prop) = Self::init_root_components(
@@ -385,10 +350,6 @@ impl<'a, 'b> TreeState<'a, 'b> {
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
             heur,
-            replay,
-            replay_base_lb,
-            replay_base_ub,
-            shadow: ready.shadow,
             cut_cache: ready.cut_cache,
             tree_cuts,
             lp_bounds_scope,
@@ -409,12 +370,8 @@ impl<'a, 'b> TreeState<'a, 'b> {
             .lp
             .merge(&self.lp_solver.take_telemetry());
         self.metrics.telemetry.cut_pool = self.cut_cache.pool.stats();
-        if let Some(shadow) = self.shadow.take() {
-            self.metrics.telemetry.shadow_cuts = Some(shadow.into_report());
-        }
-        let replay_trace = self.replay.take().map(ReplayRecorder::finish);
 
-        let mut out = if !self.incomplete
+        if !self.incomplete
             && !self.worker_failed
             && self.active_plunge.is_none()
             && self.carried_plunge_count() == 0
@@ -452,9 +409,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
                 self.nodes_processed,
                 self.trace.events(),
             )
-        };
-        out.replay_trace = replay_trace;
-        out
+        }
     }
 }
 
@@ -466,32 +421,11 @@ pub fn run_branch_and_bound(
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
     trace: Vec<TraceEvent>,
-    cut_hook: Option<CutHook<'_>>,
-) -> SearchOutput {
-    run_branch_and_bound_with_replay(prob, config, debug_sol, budget, trace, cut_hook, None)
-}
-
-/// Runs exact Branch-and-Bound with optional opt-in counterfactual replay trace recording.
-#[must_use]
-pub fn run_branch_and_bound_with_replay(
-    prob: &SearchProblem<'_>,
-    config: &SearchConfig,
-    debug_sol: Option<&DebugSolution>,
-    budget: Budget,
-    trace: Vec<TraceEvent>,
-    cut_hook: Option<CutHook<'_>>,
-    replay_header: Option<ReplayHeader>,
+    cut_cfg: Option<&CutConfig>,
 ) -> SearchOutput {
     let mut trace_log = TraceLog::from_events(trace);
-    let mut out = run_branch_and_bound_with_trace(
-        prob,
-        config,
-        debug_sol,
-        budget,
-        &mut trace_log,
-        cut_hook,
-        replay_header,
-    );
+    let mut out =
+        run_branch_and_bound_with_trace(prob, config, debug_sol, budget, &mut trace_log, cut_cfg);
     out.trace = trace_log.into_events();
     out
 }
@@ -504,8 +438,7 @@ pub fn run_branch_and_bound_with_trace(
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
     trace: &mut TraceLog<'_>,
-    mut cut_hook: Option<CutHook<'_>>,
-    mut replay_header: Option<ReplayHeader>,
+    cut_cfg: Option<&CutConfig>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
     let obj_lattice = detect_exact_obj_lattice(prob.orig);
@@ -522,15 +455,12 @@ pub fn run_branch_and_bound_with_trace(
 
     loop {
         let root_out = match resume.take() {
-            None => solve_root_with_restarts_ref(&root_env, *prob, trace, &mut cut_hook),
-            Some(r) => solve_root_from_resume(&root_env, r, trace, &mut cut_hook),
+            None => solve_root_with_restarts_ref(&root_env, *prob, trace, cut_cfg),
+            Some(r) => solve_root_from_resume(&root_env, r, trace, cut_cfg),
         };
         let mut ready = match root_out {
             RootOutcome::Finished(mut out) => {
                 out.nodes = out.nodes.saturating_add(carried_nodes);
-                out.replay_trace = replay_header
-                    .take()
-                    .map(|h| ReplayRecorder::new(h).finish());
                 return *out;
             }
             RootOutcome::Ready(r) => *r,
@@ -557,7 +487,6 @@ pub fn run_branch_and_bound_with_trace(
                 .toggles
                 .is_enabled(crate::toggles::Component::CutPool),
             trace,
-            replay_header.take(),
         );
         st.nodes_processed = st.nodes_processed.saturating_add(carried_nodes);
 
@@ -692,10 +621,9 @@ mod tests {
                 enable_strong_branching: true,
                 enable_heuristics: false,
                 max_nodes: None,
-                allow_submip: false,
+                role: crate::search::SearchRole::SubMip,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
-                shadow_cut_pool: false,
                 initial_primal_cutoff: None,
             };
             let sp = SearchProblem {
@@ -792,10 +720,9 @@ mod tests {
                     enable_strong_branching: true,
                     enable_heuristics: false,
                     max_nodes: None,
-                    allow_submip: false,
+                    role: crate::search::SearchRole::SubMip,
                     toggles: SolverToggles::default(),
                     lp_method: crate::lp::LpMethod::Auto,
-                    shadow_cut_pool: false,
                     initial_primal_cutoff: None,
                 };
                 let sp = SearchProblem {
@@ -840,10 +767,9 @@ mod tests {
                 enable_strong_branching: true,
                 enable_heuristics: true,
                 max_nodes: None,
-                allow_submip: true,
+                role: crate::search::SearchRole::TopLevel,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
-                shadow_cut_pool: false,
                 initial_primal_cutoff: None,
             };
             let sp = SearchProblem {
@@ -936,10 +862,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -965,7 +890,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace);
         Some((prob, st))
     }
 
@@ -975,12 +900,9 @@ mod tests {
             parent_id: None,
             depth: 1,
             dual_bound,
-            bound_changes: bound_chain::BoundChain::empty(),
+            bound_changes: tree_state::BoundChain::empty(),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: dual_bound,
-            parent_frac: 0.5,
+            origin: None,
         }
     }
 
@@ -1204,10 +1126,9 @@ mod tests {
             enable_strong_branching: true,
             enable_heuristics: true,
             max_nodes: Some(15),
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let out_partial = run_branch_and_bound(
@@ -1372,6 +1293,30 @@ mod tests {
         );
     }
 
+    fn count_children_containing_debug_sol(
+        st: &mut TreeState<'_, '_>,
+        dbg_sol: &crate::paranoia::DebugSolution,
+    ) -> usize {
+        let mut contains_dbg = 0usize;
+        while let Some(c) = st.open_nodes.pop() {
+            assert_eq!((c.depth, c.dual_bound), (2, -2.5));
+            assert!(c.basis.is_none() && c.origin.is_none());
+            let mut changes = Vec::new();
+            c.bound_changes.materialize_into(&mut changes);
+            let (mut clb, mut cub) = (vec![0.0; 3], vec![0.0; 3]);
+            assert!(types::apply_node_bounds(
+                &st.root_lb,
+                &st.root_ub,
+                &changes,
+                &mut clb,
+                &mut cub
+            ));
+            contains_dbg +=
+                usize::from(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub));
+        }
+        contains_dbg
+    }
+
     #[test]
     fn numerr_fallback_branches_preserve_debug_sol_and_respect_cap() {
         let mut trace = TraceLog::default();
@@ -1383,39 +1328,19 @@ mod tests {
         assert!(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &st.root_lb, &st.root_ub));
 
         assert!(!st.handle_numerical_error_node(parent, Some((0, 0.0))));
-        assert_eq!(st.num_err_branches, 1);
-        assert_eq!(st.unresolved_nodes.len(), 0);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
-        assert_eq!(st.metrics.telemetry.search.numerical_recoveries, 1);
-        assert_eq!(st.open_nodes.len(), 2);
-
-        let mut children = Vec::new();
-        while let Some(c) = st.open_nodes.pop() {
-            assert_eq!(c.depth, 2);
-            assert_eq!(c.dual_bound, -2.5);
-            assert!(c.basis.is_none());
-            assert!(c.branched_var.is_none());
-            children.push(c);
-        }
-        let mut contains_dbg = 0usize;
-        for c in &children {
-            let mut changes = Vec::new();
-            c.bound_changes.materialize_into(&mut changes);
-            let mut clb = vec![0.0; 3];
-            let mut cub = vec![0.0; 3];
-            assert!(types::apply_node_bounds(
-                &st.root_lb,
-                &st.root_ub,
-                &changes,
-                &mut clb,
-                &mut cub
-            ));
-            if dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub) {
-                contains_dbg += 1;
-            }
-        }
         assert_eq!(
-            contains_dbg, 1,
+            (
+                st.num_err_branches,
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+                st.metrics.telemetry.search.numerical_recoveries,
+                st.open_nodes.len(),
+            ),
+            (1, 0, 0, 1, 2)
+        );
+        assert_eq!(
+            count_children_containing_debug_sol(&mut st, &dbg_sol),
+            1,
             "exact integer split must partition feasible space with debug_sol in exactly one child"
         );
 
@@ -1425,13 +1350,23 @@ mod tests {
                 Some((0, 0.0))
             ));
         }
-        assert_eq!(st.num_err_branches, MAX_NUM_ERR_BRANCHES);
-        assert_eq!(st.unresolved_nodes.len(), 0);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
+        assert_eq!(
+            (
+                st.num_err_branches,
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+            ),
+            (MAX_NUM_ERR_BRANCHES, 0, 0)
+        );
 
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(999, -2.5), Some((0, 0.0))));
-        assert_eq!(st.unresolved_nodes.len(), 1);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 1);
+        assert_eq!(
+            (
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+            ),
+            (1, 1)
+        );
 
         assert!(st.try_accept_incumbent(
             &prob,
@@ -1441,13 +1376,20 @@ mod tests {
             Budget::unbounded()
         ));
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(1001, -2.0), None));
-        assert_eq!(st.unresolved_nodes.len(), 1);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 2);
-        assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 1);
+        assert_eq!(
+            (
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+                st.metrics.telemetry.search.unresolved_nodes_fathomed,
+            ),
+            (1, 2, 1)
+        );
 
         st.clear_all_open_nodes();
         let out = st.finish();
-        assert_eq!(out.status, SolveStatus::Unknown);
-        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 1);
+        assert_eq!(
+            (out.status, out.telemetry.search.unresolved_nodes_remaining),
+            (SolveStatus::Unknown, 1)
+        );
     }
 }

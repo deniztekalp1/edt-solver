@@ -1,11 +1,12 @@
-//! Budgeted deterministic root binary probing using dirty-queue FBBT with an undo log.
+//! Budgeted deterministic root binary probing with one-of clique propagation,
+//! probe lifting, and zero-fill-in affine substitutions.
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
-use crate::presolve::probing_oneof::{
-    OneOfIndex, apply_probe_lifts, apply_probed_substitutions, collect_probe_lifts,
+use crate::presolve::state::{
+    PassResult, PresolveState, RowActivity, bin_lit, compute_row_activity, implied_var_bounds,
+    next_stamp,
 };
-use crate::presolve::state::{PassResult, PresolveState, compute_row_activity, implied_var_bounds};
 use crate::presolve::{
     BOUND_TOL, FEAS_TOL, MAX_PROBE_ROW_POPS, MAX_PROBE_VARS, MAX_PROBING_CONFLICTS,
 };
@@ -18,39 +19,216 @@ const MAX_CONSECUTIVE_MISSES: usize = 512;
 const MAX_IMPL_DEGREE: usize = 128;
 const MAX_BRANCH_POPS: usize = 800;
 const MAX_BRANCH_NZ: usize = 60_000;
+const MAX_ONEOF_ROW_LEN: usize = 256;
+const MAX_GROUPS_PER_COL: usize = 4;
+
+const SIDE_LHS: u8 = 1;
+const SIDE_RHS: u8 = 2;
+
+#[derive(Default)]
+struct StampBuf {
+    marks: Vec<u32>,
+    stamp: u32,
+}
+
+impl StampBuf {
+    fn new(len: usize) -> Self {
+        Self {
+            marks: vec![0; len],
+            stamp: 1,
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> u32 {
+        next_stamp(&mut self.stamp, &mut self.marks)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProbeLift {
+    row: usize,
+    pos: usize,
+    is_le: bool,
+    branch_one: bool,
+    slack: f64,
+}
+
+#[derive(Default)]
+struct OneOfIndex {
+    groups: Vec<Vec<usize>>,
+    col_groups: Vec<Vec<u32>>,
+    member_marks: StampBuf,
+    cand_buf: Vec<usize>,
+}
+
+impl OneOfIndex {
+    fn build(st: &PresolveState<'_>, budget: Budget) -> Option<Self> {
+        let n = st.num_vars();
+        let (mut groups, mut col_groups) = (Vec::new(), vec![Vec::new(); n]);
+        for i in 0..st.active_rows.len() {
+            if i.is_multiple_of(8_192) && budget.is_time_exceeded() {
+                return None;
+            }
+            if !st.is_eq_row(i, 1e-12) || !(2..=MAX_ONEOF_ROW_LEN).contains(&st.row_cols[i].len()) {
+                continue;
+            }
+            let (mut rhs_eff, mut members, mut sign, mut ok) =
+                (st.row_rhs[i], Vec::new(), 0.0_f64, true);
+            for (&c, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
+                if a == 0.0 {
+                    continue;
+                }
+                if st.substituted[c] {
+                    ok = false;
+                    break;
+                }
+                if st.is_fixed(c) {
+                    rhs_eff -= a * st.fixed_val(c);
+                    continue;
+                }
+                let s = if (a - 1.0).abs() <= 1e-12 {
+                    1.0
+                } else if (a + 1.0).abs() <= 1e-12 {
+                    -1.0
+                } else {
+                    ok = false;
+                    break;
+                };
+                if st.var_types[c] != VarType::Binary
+                    || st.lb[c].abs() > BOUND_TOL
+                    || (st.ub[c] - 1.0).abs() > BOUND_TOL
+                    || (sign != 0.0 && (sign - s).abs() > 1e-12)
+                {
+                    ok = false;
+                    break;
+                }
+                sign = s;
+                members.push(c);
+            }
+            if ok && members.len() >= 2 && (rhs_eff * sign - 1.0).abs() <= 1e-12 {
+                let gid = groups.len() as u32;
+                for &c in &members {
+                    if col_groups[c].len() < MAX_GROUPS_PER_COL {
+                        col_groups[c].push(gid);
+                    }
+                }
+                groups.push(members);
+            }
+        }
+        Some(Self {
+            groups,
+            col_groups,
+            member_marks: StampBuf::new(n),
+            cand_buf: Vec::new(),
+        })
+    }
+
+    fn propagate_row(
+        &mut self,
+        st: &mut PresolveState<'_>,
+        row: usize,
+        act: RowActivity,
+        fix_zero: &mut impl FnMut(&mut PresolveState<'_>, usize) -> bool,
+    ) -> bool {
+        let (rhs, lhs) = (st.row_rhs[row], st.row_lhs[row]);
+        (!rhs.is_finite()
+            || act.inf_min != 0
+            || self.propagate_one_side(st, row, act.fin_min, rhs, true, fix_zero))
+            && (!lhs.is_finite()
+                || act.inf_max != 0
+                || self.propagate_one_side(st, row, act.fin_max, lhs, false, fix_zero))
+    }
+
+    fn propagate_one_side(
+        &mut self,
+        st: &mut PresolveState<'_>,
+        row: usize,
+        base_act: f64,
+        bound: f64,
+        is_le: bool,
+        fix_zero: &mut impl FnMut(&mut PresolveState<'_>, usize) -> bool,
+    ) -> bool {
+        self.cand_buf.clear();
+        let mut relax_sum = 0.0_f64;
+        for (&c, &a) in st.row_cols[row].iter().zip(&st.row_vals[row]) {
+            let matches_side = if is_le { a < -1e-12 } else { a > 1e-12 };
+            if !matches_side
+                || st.var_types[c] != VarType::Binary
+                || st.ub[c] - st.lb[c] <= BOUND_TOL
+            {
+                continue;
+            }
+            if self.col_groups[c].is_empty() {
+                return true;
+            }
+            relax_sum += a.abs();
+            self.cand_buf.push(c);
+        }
+        if self.cand_buf.len() < 2 {
+            return true;
+        }
+        let scale = 1.0_f64.max(bound.abs()).max(relax_sum);
+        let forced = if is_le {
+            base_act + relax_sum > bound + FEAS_TOL * scale
+        } else {
+            base_act - relax_sum < bound - FEAS_TOL * scale
+        };
+        if !forced {
+            return true;
+        }
+        let Some(gid) = self.col_groups[self.cand_buf[0]]
+            .iter()
+            .copied()
+            .find(|&gid| {
+                self.cand_buf[1..]
+                    .iter()
+                    .all(|&c| self.col_groups[c].contains(&gid))
+            })
+            .map(|g| g as usize)
+        else {
+            return true;
+        };
+        if self.cand_buf.len() >= self.groups[gid].len() {
+            return true;
+        }
+        let mark = self.member_marks.next();
+        for &c in &self.cand_buf {
+            self.member_marks.marks[c] = mark;
+        }
+        for idx in 0..self.groups[gid].len() {
+            let q = self.groups[gid][idx];
+            if self.member_marks.marks[q] == mark {
+                continue;
+            }
+            if st.lb[q] > BOUND_TOL || (st.ub[q] > BOUND_TOL && !fix_zero(st, q)) {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 struct ProbeWork {
     col_rows: Vec<Vec<(u32, bool)>>,
-    row_has_lhs: Vec<bool>,
-    row_has_rhs: Vec<bool>,
+    row_sides: Vec<u8>,
     one_of: OneOfIndex,
     impl_adj: Vec<Vec<u32>>,
     lit_queue: VecDeque<u32>,
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
-    touched_mark: Vec<u32>,
-    stamp: u32,
-    row_touched_mark: Vec<u32>,
-    row_stamp: u32,
-    undo0: Vec<(usize, f64, f64)>,
-    undo1: Vec<(usize, f64, f64)>,
+    col_marks: StampBuf,
+    row_marks: StampBuf,
+    undo: [Vec<(usize, f64, f64)>; 2],
     probed_subs: Vec<(usize, usize, f64, f64)>,
-    total_pops: usize,
-    total_nz: usize,
-}
-
-#[inline]
-const fn bin_lit(col: usize, val: bool) -> u32 {
-    ((col as u32) << 1) | (val as u32)
+    /// `[total_pops, total_nz]`
+    totals: [usize; 2],
 }
 
 impl ProbeWork {
     fn new(st: &PresolveState<'_>, budget: Budget) -> Option<Self> {
-        let n = st.num_vars();
-        let m = st.active_rows.len();
-        let mut col_rows: Vec<Vec<(u32, bool)>> = vec![Vec::new(); n];
-        let mut row_has_lhs = vec![false; m];
-        let mut row_has_rhs = vec![false; m];
+        let (n, m) = (st.num_vars(), st.active_rows.len());
+        let (mut col_rows, mut row_sides) = (vec![Vec::new(); n], vec![0u8; m]);
         for i in 0..m {
             if i.is_multiple_of(8_192) && budget.is_time_exceeded() {
                 return None;
@@ -58,37 +236,39 @@ impl ProbeWork {
             if !st.active_rows[i] || st.row_cols[i].len() > MAX_PROBE_ROW_LEN {
                 continue;
             }
-            row_has_lhs[i] = st.row_lhs[i].is_finite();
-            row_has_rhs[i] = st.row_rhs[i].is_finite();
-            if !row_has_lhs[i] && !row_has_rhs[i] {
+            let sides = if st.row_lhs[i].is_finite() {
+                SIDE_LHS
+            } else {
+                0
+            } | if st.row_rhs[i].is_finite() {
+                SIDE_RHS
+            } else {
+                0
+            };
+            if sides == 0 {
                 continue;
             }
-            let r_u32 = i as u32;
-            for (&c, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+            row_sides[i] = sides;
+            for (&c, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
                 if a.abs() > 1e-12 && !st.substituted[c] {
-                    col_rows[c].push((r_u32, a > 0.0));
+                    col_rows[c].push((i as u32, a > 0.0));
                 }
             }
         }
         let one_of = OneOfIndex::build(st, budget)?;
         let mut work = Self {
             col_rows,
-            row_has_lhs,
-            row_has_rhs,
+            row_sides,
             one_of,
             impl_adj: vec![Vec::new(); n.saturating_mul(2)],
             lit_queue: VecDeque::new(),
             queue: VecDeque::new(),
             in_queue: vec![false; m],
-            touched_mark: vec![0; n],
-            stamp: 1,
-            row_touched_mark: vec![0; m],
-            row_stamp: 1,
-            undo0: Vec::new(),
-            undo1: Vec::new(),
+            col_marks: StampBuf::new(n),
+            row_marks: StampBuf::new(m),
+            undo: [Vec::new(), Vec::new()],
             probed_subs: Vec::new(),
-            total_pops: 0,
-            total_nz: 0,
+            totals: [0; 2],
         };
         for &(c0, v0, c1, v1) in st
             .orig_conflicts
@@ -107,37 +287,57 @@ impl ProbeWork {
         if c0 == c1 {
             return;
         }
-        let push_edge = |adj: &mut Vec<Vec<u32>>, from: u32, to: u32| {
-            let list = &mut adj[from as usize];
+        for (from, to) in [
+            (bin_lit(c0, v0), bin_lit(c1, v1)),
+            (bin_lit(c1, !v1), bin_lit(c0, !v0)),
+        ] {
+            let list = &mut self.impl_adj[from as usize];
             if list.len() < MAX_IMPL_DEGREE && !list.contains(&to) {
                 list.push(to);
             }
-        };
-        push_edge(&mut self.impl_adj, bin_lit(c0, v0), bin_lit(c1, v1));
-        push_edge(&mut self.impl_adj, bin_lit(c1, !v1), bin_lit(c0, !v0));
+        }
     }
 
-    fn next_stamp(&mut self) -> u32 {
-        self.stamp = self.stamp.wrapping_add(1);
-        if self.stamp == 0 {
-            self.touched_mark.fill(0);
-            self.stamp = 1;
+    #[inline]
+    fn record_undo(&mut self, branch: usize, stamp: u32, col: usize, lb: f64, ub: f64) {
+        if self.col_marks.marks[col] != stamp {
+            self.col_marks.marks[col] = stamp;
+            self.undo[branch].push((col, lb, ub));
         }
-        self.stamp
     }
 
-    fn next_row_stamp(&mut self) -> u32 {
-        self.row_stamp = self.row_stamp.wrapping_add(1);
-        if self.row_stamp == 0 {
-            self.row_touched_mark.fill(0);
-            self.row_stamp = 1;
+    fn enqueue_directional(
+        &mut self,
+        col: usize,
+        dirs: (bool, bool),
+        skip_row: usize,
+        mark_stamp: Option<u32>,
+    ) {
+        let (lb_up, ub_dn) = dirs;
+        for &(r_u32, pos) in &self.col_rows[col] {
+            let r = r_u32 as usize;
+            if let Some(st_id) = mark_stamp {
+                self.row_marks.marks[r] = st_id;
+            }
+            if r == skip_row || self.in_queue[r] {
+                continue;
+            }
+            let (has_l, has_r) = (
+                (self.row_sides[r] & SIDE_LHS) != 0,
+                (self.row_sides[r] & SIDE_RHS) != 0,
+            );
+            if (lb_up && ((pos && has_r) || (!pos && has_l)))
+                || (ub_dn && ((pos && has_l) || (!pos && has_r)))
+            {
+                self.in_queue[r] = true;
+                self.queue.push_back(r);
+            }
         }
-        self.row_stamp
     }
 }
 
 /// Pass G: Tentatively fixes high-degree binary variables to `0` and `1` to extract fixings,
-/// common bound tightenings, and 2-literal binary implications.
+/// common bound tightenings, lifts, substitutions, and 2-literal binary implications.
 pub(super) fn run_binary_probing(
     st: &mut PresolveState<'_>,
     budget: Budget,
@@ -147,7 +347,6 @@ pub(super) fn run_binary_probing(
     if n == 0 || st.active_rows.is_empty() {
         return PassResult::Unchanged;
     }
-
     let Some(mut work) = ProbeWork::new(st, budget) else {
         return PassResult::Unchanged;
     };
@@ -165,14 +364,11 @@ pub(super) fn run_binary_probing(
     }
     cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let len = cands.len();
-    let start = *cursor % len;
-    let max_try = len.min(MAX_PROBE_VARS);
-    let mut changed = false;
-    let mut consecutive_misses = 0usize;
-    for step in 0..max_try {
-        if work.total_pops >= MAX_PROBE_ROW_POPS
-            || work.total_nz >= MAX_PROBE_NONZEROS
+    let (len, start) = (cands.len(), *cursor % cands.len());
+    let (mut changed, mut consecutive_misses) = (false, 0usize);
+    for step in 0..len.min(MAX_PROBE_VARS) {
+        if work.totals[0] >= MAX_PROBE_ROW_POPS
+            || work.totals[1] >= MAX_PROBE_NONZEROS
             || consecutive_misses >= MAX_CONSECUTIVE_MISSES
             || budget.is_time_exceeded()
         {
@@ -190,9 +386,7 @@ pub(super) fn run_binary_probing(
                 changed = true;
                 consecutive_misses = 0;
             }
-            PassResult::Unchanged => {
-                consecutive_misses += 1;
-            }
+            PassResult::Unchanged => consecutive_misses += 1,
         }
     }
 
@@ -202,7 +396,6 @@ pub(super) fn run_binary_probing(
     {
         changed = true;
     }
-
     if changed {
         PassResult::Changed
     } else {
@@ -211,100 +404,91 @@ pub(super) fn run_binary_probing(
 }
 
 fn probe_single_binary(st: &mut PresolveState<'_>, work: &mut ProbeWork, j: usize) -> PassResult {
-    // Probe branch 0: fix x_j = 0.
-    work.undo0.clear();
-    let stamp0 = work.next_stamp();
-    work.touched_mark[j] = stamp0;
-    work.undo0.push((j, st.lb[j], st.ub[j]));
+    work.undo[0].clear();
+    let stamp0 = work.col_marks.next();
+    work.record_undo(0, stamp0, j, st.lb[j], st.ub[j]);
     st.ub[j] = 0.0;
-    let (feas0, row_stamp0) = probe_fbbt_step(st, work, j, stamp0, false);
+    let (feas0, row_stamp0) = probe_fbbt_step(st, work, j, stamp0, 0);
 
-    let mut b0_bounds = Vec::with_capacity(work.undo0.len());
+    let mut b0_bounds = Vec::with_capacity(work.undo[0].len());
     let mut lifts = Vec::new();
     if feas0 {
-        for &(col, _, _) in &work.undo0 {
+        for &(col, _, _) in &work.undo[0] {
             b0_bounds.push((col, st.lb[col], st.ub[col]));
         }
-        if work.undo0.len() > 1 {
+        if work.undo[0].len() > 1 {
             collect_probe_lifts(
                 st,
                 &work.col_rows[j],
-                (&work.row_touched_mark, row_stamp0),
+                (&work.row_marks.marks, row_stamp0),
                 (j, false),
                 &mut lifts,
             );
         }
     }
-    restore_undo(&work.undo0, &mut st.lb, &mut st.ub);
+    restore_undo(&work.undo[0], &mut st.lb, &mut st.ub);
 
-    // Probe branch 1: fix x_j = 1.
-    work.undo1.clear();
-    let stamp1 = work.next_stamp();
-    work.touched_mark[j] = stamp1;
-    work.undo1.push((j, st.lb[j], st.ub[j]));
+    work.undo[1].clear();
+    let stamp1 = work.col_marks.next();
+    work.record_undo(1, stamp1, j, st.lb[j], st.ub[j]);
     st.lb[j] = 1.0;
-    let (feas1, row_stamp1) = probe_fbbt_step(st, work, j, stamp1, true);
+    let (feas1, row_stamp1) = probe_fbbt_step(st, work, j, stamp1, 1);
 
-    if !feas0 && !feas1 {
-        restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
-        return PassResult::Infeasible;
-    }
-    if !feas0 && feas1 {
-        if let Some(dbg) = st.debug_sol.as_ref() {
-            for &(col, _, _) in &work.undo1 {
-                dbg.check_var_bound(
-                    ColIdx(col as u32),
-                    st.lb[col],
-                    st.ub[col],
-                    "presolve_probe_fix1",
-                );
-            }
+    match (feas0, feas1) {
+        (false, false) => {
+            restore_undo(&work.undo[1], &mut st.lb, &mut st.ub);
+            return PassResult::Infeasible;
         }
-        st.stats.probing_fixings += 1;
-        st.stats.bounds_tightened += work.undo1.len();
-        return PassResult::Changed;
-    }
-    if feas0 && !feas1 {
-        restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
-        for &(col, nl, nu) in &b0_bounds {
+        (false, true) => {
             if let Some(dbg) = st.debug_sol.as_ref() {
-                dbg.check_var_bound(ColIdx(col as u32), nl, nu, "presolve_probe_fix0");
+                for &(col, _, _) in &work.undo[1] {
+                    dbg.check_var_bound(
+                        ColIdx(col as u32),
+                        st.lb[col],
+                        st.ub[col],
+                        "presolve_probe_fix1",
+                    );
+                }
             }
-            st.lb[col] = nl;
-            st.ub[col] = nu;
+            st.stats.probing_fixings += 1;
+            st.stats.bounds_tightened += work.undo[1].len();
+            return PassResult::Changed;
         }
-        st.stats.probing_fixings += 1;
-        st.stats.bounds_tightened += b0_bounds.len();
-        return PassResult::Changed;
+        (true, false) => {
+            restore_undo(&work.undo[1], &mut st.lb, &mut st.ub);
+            for &(col, nl, nu) in &b0_bounds {
+                if let Some(dbg) = st.debug_sol.as_ref() {
+                    dbg.check_var_bound(ColIdx(col as u32), nl, nu, "presolve_probe_fix0");
+                }
+                st.lb[col] = nl;
+                st.ub[col] = nu;
+            }
+            st.stats.probing_fixings += 1;
+            st.stats.bounds_tightened += b0_bounds.len();
+            return PassResult::Changed;
+        }
+        (true, true) => {}
     }
 
-    if work.undo1.len() > 1 {
+    if work.undo[1].len() > 1 {
         collect_probe_lifts(
             st,
             &work.col_rows[j],
-            (&work.row_touched_mark, row_stamp1),
+            (&work.row_marks.marks, row_stamp1),
             (j, true),
             &mut lifts,
         );
     }
     extract_probing_implications(st, work, j, &b0_bounds);
     let common_updates = collect_common_and_probed_subs(st, work, j, stamp1, &b0_bounds);
-    restore_undo(&work.undo1, &mut st.lb, &mut st.ub);
+    restore_undo(&work.undo[1], &mut st.lb, &mut st.ub);
 
-    let mut changed = match apply_common_probe_bounds(st, &common_updates) {
-        PassResult::Infeasible => return PassResult::Infeasible,
-        PassResult::Changed => true,
-        PassResult::Unchanged => false,
-    };
-    if apply_probe_lifts(st, &lifts) {
-        changed = true;
+    let mut changed = false;
+    if !apply_common_probe_bounds(st, &common_updates).fold(&mut changed) {
+        return PassResult::Infeasible;
     }
-
-    if changed {
-        PassResult::Changed
-    } else {
-        PassResult::Unchanged
-    }
+    changed |= apply_probe_lifts(st, &lifts);
+    PassResult::from_bool(changed)
 }
 
 fn apply_common_probe_bounds(
@@ -318,8 +502,10 @@ fn apply_common_probe_bounds(
         let imp_u = cu.is_finite()
             && (!st.ub[col].is_finite() || cu < st.ub[col] - 1e-7 * (1.0 + st.ub[col].abs()));
         if imp_l || imp_u {
-            let eff_l = if imp_l { cl } else { st.lb[col] };
-            let eff_u = if imp_u { cu } else { st.ub[col] };
+            let (eff_l, eff_u) = (
+                if imp_l { cl } else { st.lb[col] },
+                if imp_u { cu } else { st.ub[col] },
+            );
             if eff_l > eff_u + BOUND_TOL {
                 return PassResult::Infeasible;
             }
@@ -348,7 +534,7 @@ fn collect_common_and_probed_subs(
 ) -> Vec<(usize, f64, f64)> {
     let mut common_updates = Vec::new();
     for &(col, l0, u0) in b0_bounds {
-        if col == j || work.touched_mark[col] != stamp1 {
+        if col == j || work.col_marks.marks[col] != stamp1 {
             continue;
         }
         let (l1, u1) = (st.lb[col], st.ub[col]);
@@ -360,8 +546,7 @@ fn collect_common_and_probed_subs(
             && (u0 - l0).abs() <= BOUND_TOL
             && (u1 - l1).abs() <= BOUND_TOL
         {
-            let v0 = f64::midpoint(l0, u0);
-            let v1 = f64::midpoint(l1, u1);
+            let (v0, v1) = (f64::midpoint(l0, u0), f64::midpoint(l1, u1));
             let slope = v1 - v0;
             if slope.abs() > BOUND_TOL && v0.abs() <= 1e6 && slope.abs() <= 1e6 {
                 work.probed_subs.push((col, j, v0, slope));
@@ -384,19 +569,16 @@ fn extract_probing_implications(
     j: usize,
     b0_bounds: &[(usize, f64, f64)],
 ) {
-    let mut new_edges: Vec<(usize, bool, usize, bool)> = Vec::new();
+    let mut new_edges = Vec::new();
     let mut record = |v_j: bool, col: usize, l_c: f64, u_c: f64| {
         if col == j || st.var_types[col] != VarType::Binary {
             return;
         }
-        let implied_val = if u_c < 0.5 && l_c < 0.5 {
-            Some(false)
+        let imp = if u_c < 0.5 && l_c < 0.5 {
+            false
         } else if l_c > 0.5 && u_c > 0.5 {
-            Some(true)
+            true
         } else {
-            None
-        };
-        let Some(imp) = implied_val else {
             return;
         };
         new_edges.push((j, v_j, col, imp));
@@ -420,42 +602,14 @@ fn extract_probing_implications(
         }
         st.orig_conflicts.push((j, v_j, col, forbidden_c));
     };
-
     for &(col, l0, u0) in b0_bounds {
         record(false, col, l0, u0);
     }
-    for &(col, _, _) in &work.undo1 {
+    for &(col, _, _) in &work.undo[1] {
         record(true, col, st.lb[col], st.ub[col]);
     }
     for (c0, v0, c1, v1) in new_edges {
         work.add_implication(c0, v0, c1, v1);
-    }
-}
-
-fn enqueue_directional_rows(
-    work: &mut ProbeWork,
-    col: usize,
-    dirs: (bool, bool),
-    skip_row: usize,
-    mark_stamp: Option<u32>,
-) {
-    let (lb_up, ub_dn) = dirs;
-    for &(r_u32, pos_coeff) in &work.col_rows[col] {
-        let r = r_u32 as usize;
-        if let Some(stamp) = mark_stamp {
-            work.row_touched_mark[r] = stamp;
-        }
-        if r == skip_row || work.in_queue[r] {
-            continue;
-        }
-        let can_tighten = (lb_up
-            && ((pos_coeff && work.row_has_rhs[r]) || (!pos_coeff && work.row_has_lhs[r])))
-            || (ub_dn
-                && ((pos_coeff && work.row_has_lhs[r]) || (!pos_coeff && work.row_has_rhs[r])));
-        if can_tighten {
-            work.in_queue[r] = true;
-            work.queue.push_back(r);
-        }
     }
 }
 
@@ -464,7 +618,7 @@ fn drain_impl_queue(
     work: &mut ProbeWork,
     stamp: u32,
     row_stamp: u32,
-    use_undo1: bool,
+    branch: usize,
     nz_scanned: &mut usize,
 ) -> bool {
     while let Some(lit) = work.lit_queue.pop_front() {
@@ -476,59 +630,21 @@ fn drain_impl_queue(
             if st.var_types[tc] != VarType::Binary || st.substituted[tc] {
                 continue;
             }
-            let tv_bool = (to_lit & 1) != 0;
-            let tv = if tv_bool { 1.0 } else { 0.0 };
+            let tv = if (to_lit & 1) != 0 { 1.0 } else { 0.0 };
             if st.lb[tc] > tv + BOUND_TOL || st.ub[tc] < tv - BOUND_TOL {
                 return false;
             }
-            let lb_up = tv > st.lb[tc] + BOUND_TOL;
-            let ub_dn = tv < st.ub[tc] - BOUND_TOL;
-            if lb_up || ub_dn {
-                if work.touched_mark[tc] != stamp {
-                    work.touched_mark[tc] = stamp;
-                    if use_undo1 {
-                        work.undo1.push((tc, st.lb[tc], st.ub[tc]));
-                    } else {
-                        work.undo0.push((tc, st.lb[tc], st.ub[tc]));
-                    }
-                }
+            let dirs = (tv > st.lb[tc] + BOUND_TOL, tv < st.ub[tc] - BOUND_TOL);
+            if dirs.0 || dirs.1 {
+                work.record_undo(branch, stamp, tc, st.lb[tc], st.ub[tc]);
                 st.lb[tc] = tv;
                 st.ub[tc] = tv;
                 work.lit_queue.push_back(to_lit);
-                enqueue_directional_rows(work, tc, (lb_up, ub_dn), usize::MAX, Some(row_stamp));
+                work.enqueue_directional(tc, dirs, usize::MAX, Some(row_stamp));
             }
         }
     }
     true
-}
-
-fn propagate_one_of_on_row(
-    st: &mut PresolveState<'_>,
-    work: &mut ProbeWork,
-    row: usize,
-    act: crate::presolve::state::RowActivity,
-    meta: (u32, u32, bool),
-) -> bool {
-    let (stamp, row_stamp, use_undo1) = meta;
-    let mut one_of = std::mem::take(&mut work.one_of);
-    let mut fix_q = |s: &mut PresolveState<'_>, q: usize| -> bool {
-        if work.touched_mark[q] != stamp {
-            work.touched_mark[q] = stamp;
-            if use_undo1 {
-                work.undo1.push((q, s.lb[q], s.ub[q]));
-            } else {
-                work.undo0.push((q, s.lb[q], s.ub[q]));
-            }
-        }
-        s.lb[q] = 0.0;
-        s.ub[q] = 0.0;
-        work.lit_queue.push_back(bin_lit(q, false));
-        enqueue_directional_rows(work, q, (false, true), row, Some(row_stamp));
-        true
-    };
-    let ok = one_of.propagate_row(st, row, act, &mut fix_q);
-    work.one_of = one_of;
-    ok
 }
 
 fn probe_fbbt_step(
@@ -536,26 +652,23 @@ fn probe_fbbt_step(
     work: &mut ProbeWork,
     seed_col: usize,
     stamp: u32,
-    use_undo1: bool,
+    branch: usize,
 ) -> (bool, u32) {
-    let row_stamp = work.next_row_stamp();
+    let row_stamp = work.row_marks.next();
     let max_pops = MAX_PROBE_ROW_POPS
-        .saturating_sub(work.total_pops)
+        .saturating_sub(work.totals[0])
         .min(MAX_BRANCH_POPS);
     let max_nz = MAX_PROBE_NONZEROS
-        .saturating_sub(work.total_nz)
+        .saturating_sub(work.totals[1])
         .min(MAX_BRANCH_NZ);
     work.queue.clear();
     work.lit_queue.clear();
-    enqueue_directional_rows(work, seed_col, (use_undo1, !use_undo1), usize::MAX, None);
-    work.lit_queue.push_back(bin_lit(seed_col, use_undo1));
+    work.enqueue_directional(seed_col, (branch == 1, branch == 0), usize::MAX, None);
+    work.lit_queue.push_back(bin_lit(seed_col, branch == 1));
 
-    let mut feasible = true;
-    let mut pops = 0usize;
-    let mut nz_scanned = 0usize;
-
+    let (mut feasible, mut pops, mut nz_scanned) = (true, 0usize, 0usize);
     loop {
-        if !drain_impl_queue(st, work, stamp, row_stamp, use_undo1, &mut nz_scanned) {
+        if !drain_impl_queue(st, work, stamp, row_stamp, branch, &mut nz_scanned) {
             feasible = false;
             break;
         }
@@ -568,7 +681,6 @@ fn probe_fbbt_step(
         if pops > max_pops || nz_scanned > max_nz {
             break;
         }
-
         let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
         if (act.inf_min == 0 && act.fin_min > st.row_rhs[i] + FEAS_TOL)
             || (act.inf_max == 0 && act.fin_max < st.row_lhs[i] - FEAS_TOL)
@@ -579,12 +691,9 @@ fn probe_fbbt_step(
         if act.inf_min > 1 && act.inf_max > 1 {
             continue;
         }
-
-        let lhs = st.row_lhs[i];
-        let rhs = st.row_rhs[i];
+        let (lhs, rhs) = (st.row_lhs[i], st.row_rhs[i]);
         for idx in 0..st.row_cols[i].len() {
-            let j = st.row_cols[i][idx];
-            let a = st.row_vals[i][idx];
+            let (j, a) = (st.row_cols[i][idx], st.row_vals[i][idx]);
             if a.abs() <= 1e-9 {
                 continue;
             }
@@ -595,26 +704,27 @@ fn probe_fbbt_step(
                     feasible = false;
                     break;
                 }
-                let lb_up = eff_l > st.lb[j] + BOUND_TOL;
-                let ub_dn = eff_u < st.ub[j] - BOUND_TOL;
-                if work.touched_mark[j] != stamp {
-                    work.touched_mark[j] = stamp;
-                    if use_undo1 {
-                        work.undo1.push((j, st.lb[j], st.ub[j]));
-                    } else {
-                        work.undo0.push((j, st.lb[j], st.ub[j]));
-                    }
-                }
+                let dirs = (eff_l > st.lb[j] + BOUND_TOL, eff_u < st.ub[j] - BOUND_TOL);
+                work.record_undo(branch, stamp, j, st.lb[j], st.ub[j]);
                 st.lb[j] = eff_l;
                 st.ub[j] = eff_u;
                 if st.var_types[j] == VarType::Binary && (eff_u - eff_l).abs() <= BOUND_TOL {
                     work.lit_queue.push_back(bin_lit(j, eff_l > 0.5));
                 }
-                enqueue_directional_rows(work, j, (lb_up, ub_dn), i, Some(row_stamp));
+                work.enqueue_directional(j, dirs, i, Some(row_stamp));
             }
         }
-        if feasible && !work.one_of.is_empty() {
-            feasible = propagate_one_of_on_row(st, work, i, act, (stamp, row_stamp, use_undo1));
+        if feasible && !work.one_of.groups.is_empty() {
+            let mut one_of = std::mem::take(&mut work.one_of);
+            feasible = one_of.propagate_row(st, i, act, &mut |s, q| {
+                work.record_undo(branch, stamp, q, s.lb[q], s.ub[q]);
+                s.lb[q] = 0.0;
+                s.ub[q] = 0.0;
+                work.lit_queue.push_back(bin_lit(q, false));
+                work.enqueue_directional(q, (false, true), i, Some(row_stamp));
+                true
+            });
+            work.one_of = one_of;
         }
         if !feasible {
             break;
@@ -625,23 +735,157 @@ fn probe_fbbt_step(
         work.in_queue[r] = false;
     }
     work.lit_queue.clear();
-    work.total_pops += pops;
-    work.total_nz += nz_scanned;
+    work.totals[0] += pops;
+    work.totals[1] += nz_scanned;
     crate::work::add((pops + nz_scanned) as u64);
     (feasible, row_stamp)
 }
 
+fn apply_probed_substitutions(
+    st: &mut PresolveState<'_>,
+    subs: &[(usize, usize, f64, f64)],
+    budget: Budget,
+) -> bool {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+        return false;
+    };
+    let mut changed = false;
+    for &(elim, target, offset, slope) in subs {
+        if budget.is_time_exceeded() {
+            break;
+        }
+        if elim == target
+            || st.substituted[elim]
+            || st.substituted[target]
+            || st.is_fixed(elim)
+            || st.is_fixed(target)
+        {
+            continue;
+        }
+        st.commit_linear_sub(
+            usize::MAX,
+            elim,
+            offset,
+            vec![(target, slope)],
+            &mut col_rows,
+            Some(("presolve_probe_sub_le", "presolve_probe_sub_ge")),
+        );
+        changed = true;
+    }
+    changed
+}
+
+fn collect_probe_lifts(
+    st: &PresolveState<'_>,
+    inc_rows: &[(u32, bool)],
+    touched: (&[u32], u32),
+    var_branch: (usize, bool),
+    out: &mut Vec<ProbeLift>,
+) {
+    let ((row_touched_mark, row_stamp), (j, branch_one)) = (touched, var_branch);
+    let mut checked = 0usize;
+    for &(r_u32, _) in inc_rows {
+        let r = r_u32 as usize;
+        if !st.active_rows[r] || row_touched_mark[r] != row_stamp {
+            continue;
+        }
+        checked += 1;
+        if checked > 256 {
+            break;
+        }
+        let (lhs, rhs) = (st.row_lhs[r], st.row_rhs[r]);
+        let is_le = !lhs.is_finite() && rhs.is_finite();
+        let is_ge = lhs.is_finite() && !rhs.is_finite();
+        if !is_le && !is_ge {
+            continue;
+        }
+        let mut pos_iter = st.row_cols[r].iter().enumerate().filter(|&(_, &c)| c == j);
+        let (Some((pos, _)), None) = (pos_iter.next(), pos_iter.next()) else {
+            continue;
+        };
+        if st.row_vals[r][pos].abs() <= 1e-12 {
+            continue;
+        }
+        let act = compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub);
+        let (side, act_inf, act_val) = if is_le {
+            (rhs, act.inf_max, act.fin_max)
+        } else {
+            (lhs, act.inf_min, act.fin_min)
+        };
+        if act_inf != 0 {
+            continue;
+        }
+        let slack = if is_le {
+            side - act_val
+        } else {
+            act_val - side
+        };
+        if !slack.is_finite()
+            || slack <= 1e-6 * (1.0 + side.abs())
+            || slack > 1e9 * (1.0 + st.row_vals[r][pos].abs())
+        {
+            continue;
+        }
+        let (mut scale_mag, mut min_nz) = (side.abs().max(slack.abs()).max(act_val.abs()), 1.0_f64);
+        for &v in &st.row_vals[r] {
+            let av = v.abs();
+            if av > 0.0 {
+                scale_mag = scale_mag.max(av);
+                min_nz = min_nz.min(av);
+            }
+        }
+        let err = (st.row_vals[r].len() as f64 + 8.0) * f64::EPSILON * scale_mag;
+        if err.is_finite() && err <= 1e-9 * min_nz {
+            out.push(ProbeLift {
+                row: r,
+                pos,
+                is_le,
+                branch_one,
+                slack,
+            });
+        }
+    }
+}
+
+fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
+    let mut touched_rows = Vec::new();
+    for &l in lifts {
+        if !st.active_rows[l.row] {
+            continue;
+        }
+        let sign = if l.is_le == l.branch_one { 1.0 } else { -1.0 };
+        st.row_vals[l.row][l.pos] += sign * l.slack;
+        if !l.branch_one {
+            if l.is_le {
+                st.row_rhs[l.row] -= l.slack;
+            } else {
+                st.row_lhs[l.row] += l.slack;
+            }
+        }
+        st.check_row_paranoia(l.row, "presolve_probe_lift_le", "presolve_probe_lift_ge");
+        st.stats.coeffs_tightened += 1;
+        touched_rows.push(l.row);
+    }
+    touched_rows.sort_unstable();
+    touched_rows.dedup();
+    for &r in &touched_rows {
+        st.prune_row_zeros(r);
+    }
+    !touched_rows.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{ProbeLift, apply_probe_lifts};
     use crate::index::ColIdx;
-    use crate::presolve::probing_oneof::{ProbeLift, apply_probe_lifts};
     use crate::presolve::state::PresolveState;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
     use crate::search::heuristics::verify_original_solution;
     use crate::solve::{SolveConfig, solve_mip};
     use crate::stats::SolveStatus;
 
-    fn build_probe_lift_lost_term_problem() -> MipProblem {
+    #[test]
+    fn probe_lift_lost_term_finds_true_optimum() {
         let costs = [3.0, 2.0, 11.0, 10.0, 4.0, 9.0, 9.0, 6.0];
         let vars: Vec<Variable> = costs
             .iter()
@@ -670,36 +914,28 @@ mod tests {
                 vals: vec![1.0; cols.len()],
             }
         };
-        let rows = vec![
-            row("r0", RowSense::Eq, &[3, 4, 7]),
-            row("r1", RowSense::Eq, &[1, 2, 6]),
-            row("r2", RowSense::Le, &[6, 7]),
-            row("r3", RowSense::Le, &[0, 3, 4, 5]),
-            row("r4", RowSense::Eq, &[1, 3, 4, 5]),
-            row("r5", RowSense::Ge, &[0, 1, 3, 6]),
-            row("r6", RowSense::Eq, &[0, 4, 5, 6]),
-        ];
-        MipProblem::new(
+        let prob = MipProblem::new(
             "probe_lift_lost_term".into(),
             "obj".into(),
             ObjSense::Minimize,
             0.0,
             vars,
-            rows,
-        )
-    }
-
-    #[test]
-    fn probe_lift_lost_term_finds_true_optimum() {
-        let prob = build_probe_lift_lost_term_problem();
+            vec![
+                row("r0", RowSense::Eq, &[3, 4, 7]),
+                row("r1", RowSense::Eq, &[1, 2, 6]),
+                row("r2", RowSense::Le, &[6, 7]),
+                row("r3", RowSense::Le, &[0, 3, 4, 5]),
+                row("r4", RowSense::Eq, &[1, 3, 4, 5]),
+                row("r5", RowSense::Ge, &[0, 1, 3, 6]),
+                row("r6", RowSense::Eq, &[0, 4, 5, 6]),
+            ],
+        );
         let res = solve_mip(&prob, &SolveConfig::default());
         assert_eq!(res.stats.status, SolveStatus::Optimal);
         assert!(
             res.stats
                 .primal_bound
-                .is_some_and(|obj| (obj - 11.0).abs() <= 1e-6),
-            "expected optimum 11.0, got {:?}",
-            res.stats.primal_bound
+                .is_some_and(|obj| (obj - 11.0).abs() <= 1e-6)
         );
         assert!(
             res.solution
@@ -748,11 +984,7 @@ mod tests {
             },
         ];
         assert!(apply_probe_lifts(&mut st, &lifts));
-        assert!(
-            st.row_vals[0].iter().all(|v| v.abs() > 1e-13),
-            "row_vals still contains zero entry: {:?}",
-            st.row_vals[0]
-        );
+        assert!(st.row_vals[0].iter().all(|v| v.abs() > 1e-13));
         assert_eq!(st.row_cols[0], vec![1]);
         assert!((st.row_vals[0][0] - 1.5).abs() <= 1e-12);
     }

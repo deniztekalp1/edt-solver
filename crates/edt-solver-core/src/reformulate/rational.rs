@@ -360,13 +360,22 @@ impl fmt::Display for Rat128 {
     }
 }
 
-const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+#[must_use]
+pub const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let r = a % b;
         a = b;
         b = r;
     }
     a
+}
+
+#[must_use]
+pub fn lcm_u128(a: u128, b: u128) -> Option<u128> {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    (a / gcd_u128(a, b)).checked_mul(b)
 }
 
 fn signed_i128_from_mag(mag: u128, neg: bool) -> Option<i128> {

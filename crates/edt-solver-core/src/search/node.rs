@@ -4,7 +4,6 @@
 use crate::index::NodeId;
 use crate::lp::{Basis, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::branching::BranchDecision;
 use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
@@ -23,6 +22,7 @@ use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::{TreeSepAction, maybe_separate_tree_cuts_serial};
+use crate::search::tree_state::BoundChain;
 use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
@@ -40,7 +40,6 @@ struct SerialNodeCtx {
 }
 
 pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> LoopControl {
-    let work_before = st.replay.is_some().then(crate::work::current).unwrap_or(0);
     let q_mark = ProfileMark::start();
     let pop_res = pop_next_serial_node(env, st);
     st.metrics
@@ -108,12 +107,6 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         st.inc.lp_dual_cutoff(env.obj_is_integral),
     );
     let lp_out = solve_serial_node_lp(env, st, &node, &lp_cfg);
-    st.record_serial_replay(
-        &node,
-        lp_cfg.dual_obj_cutoff.is_some(),
-        &lp_out,
-        work_before,
-    );
     let lp_sol = lp_out.sol;
     let was_optimal = lp_sol.status == LpStatus::Optimal;
     let cut_free_fallback = lp_out.cut_free_fallback;
@@ -371,27 +364,26 @@ fn record_serial_node_lp_obs(
     node_lp_min_obj: f64,
     cut_free_fallback: bool,
 ) {
-    if !cut_free_fallback && let Some(bvar) = node.branched_var {
-        let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
+    if !cut_free_fallback && let Some(origin) = node.origin {
+        let gain = (node_lp_min_obj - origin.parent_lp_obj).max(0.0);
         st.pseudocosts
-            .record(bvar, node.branch_dir, gain, node.parent_frac);
+            .record(origin.var, origin.dir, gain, origin.parent_frac);
         st.pc_var
-            .record(bvar, node.branch_dir, gain, node.parent_frac);
+            .record(origin.var, origin.dir, gain, origin.parent_frac);
     }
-    if lp_sol.status == LpStatus::Optimal && !cut_free_fallback {
-        st.observe_shadow_node(node.depth, lp_sol, node_lp_min_obj);
-        if env.config.toggles.is_enabled(Component::TreeLpPurge)
-            && !st.lp_epoch.active_cuts.is_empty()
-        {
-            st.cut_cache.pool.update_lp_activity(
-                &st.lp_epoch.lp,
-                &lp_sol.basis,
-                &lp_sol.primal,
-                &lp_sol.row_duals,
-                &st.cut_cache.active,
-                true,
-            );
-        }
+    if lp_sol.status == LpStatus::Optimal
+        && !cut_free_fallback
+        && env.config.toggles.is_enabled(Component::TreeLpPurge)
+        && !st.lp_epoch.active_cuts.is_empty()
+    {
+        st.cut_cache.pool.update_lp_activity(
+            &st.lp_epoch.lp,
+            &lp_sol.basis,
+            &lp_sol.primal,
+            &lp_sol.row_duals,
+            &st.cut_cache.active,
+            true,
+        );
     }
 }
 

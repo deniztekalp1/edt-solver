@@ -128,9 +128,12 @@ fn mixed_mandatory_and_optional_rows_never_merge_across_kinds() {
             .map
             .postsolve_ops
             .iter()
-            .filter_map(|op| match op {
-                PostsolveOp::RowAggregation(a) => Some(a.kind),
-                _ => None,
+            .filter_map(|op| {
+                if let PostsolveOp::RowAggregation(a) = op {
+                    Some(a.kind)
+                } else {
+                    None
+                }
             })
             .collect();
         assert!(kinds.contains(&RowAggKind::ExactlyOne));

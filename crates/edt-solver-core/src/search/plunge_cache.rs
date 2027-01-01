@@ -7,10 +7,10 @@
 
 use crate::index::NodeId;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::conflict_trail::{apply_node_bounds_trailed, apply_suffix_bounds_trailed};
 use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
+use crate::search::tree_state::BoundChain;
 use crate::search::types::SearchNode;
 use crate::search::{TreeEnv, TreeState};
 
@@ -316,14 +316,13 @@ mod tests {
     use crate::presolve::PresolveMap;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
     use crate::search::conflict::{ConflictModel, ConflictPool};
-    use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
+    use crate::search::conflict::{UipLearnResult, analyze_fbbt_uip_conflict};
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
     use crate::search::submip::try_serial_local_rc_fix;
     use crate::search::telemetry::IncumbentTracker;
     use crate::search::tree_cuts::apply_lp_epoch_transition;
     use crate::search::types::{
-        BoundChange, BranchDir, SearchConfig, SearchProblem, detect_exact_obj_lattice,
-        is_objective_integral,
+        BoundChange, SearchConfig, SearchProblem, detect_exact_obj_lattice, is_objective_integral,
     };
     use crate::toggles::SolverToggles;
     use crate::trace_log::TraceLog;
@@ -372,10 +371,7 @@ mod tests {
             dual_bound: -100.0,
             bound_changes,
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: -100.0,
-            parent_frac: 0.5,
+            origin: None,
         }
     }
 
@@ -474,7 +470,7 @@ mod tests {
             effective_node_limit: None,
             num_workers: 1,
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace);
         Some((env, st))
     }
 
@@ -487,10 +483,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }

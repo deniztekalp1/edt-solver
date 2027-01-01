@@ -1,7 +1,6 @@
 //! Selective below-root cut pool reactivation and globally certified fresh separation.
 
 use crate::budget::Timer;
-use crate::cuts::apply::compute_cut_score;
 use crate::cuts::clique::separate_clique_cuts;
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
@@ -9,6 +8,7 @@ use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::{GlobalGmiGuard, separate_gmi_cuts_global_certified};
 use crate::cuts::implied_bound::separate_implied_bound_cuts;
 use crate::cuts::manage::clique_cap_reached;
+use crate::cuts::manage::compute_cut_score;
 use crate::cuts::mcf::separate_mcf_cuts;
 use crate::cuts::pool::{CutContext, is_orthogonal, select_fair_orthogonal_indices};
 use crate::cuts::zero_half::separate_zero_half_cuts;
@@ -70,14 +70,107 @@ const TREE_POOL_WORK_FLOOR: u64 = 120_000;
 const TREE_POOL_WORK_DIVISOR: u64 = 12;
 const TREE_POOL_MAX_BACKOFF_NODES: u64 = 256;
 
+#[derive(Debug, Clone, Copy)]
+struct SepBudgetPolicy {
+    work_floor: u64,
+    work_divisor: u64,
+    base_cooldown_shallow: u64,
+    base_cooldown_deep: u64,
+    backoff_base: u64,
+    backoff_max_shift: u32,
+    max_backoff_nodes: u64,
+}
+
+const POOL_SEP_POLICY: SepBudgetPolicy = SepBudgetPolicy {
+    work_floor: TREE_POOL_WORK_FLOOR,
+    work_divisor: TREE_POOL_WORK_DIVISOR,
+    base_cooldown_shallow: 4,
+    base_cooldown_deep: 8,
+    backoff_base: 4,
+    backoff_max_shift: 6,
+    max_backoff_nodes: TREE_POOL_MAX_BACKOFF_NODES,
+};
+
+const FRESH_SEP_POLICY: SepBudgetPolicy = SepBudgetPolicy {
+    work_floor: TREE_FRESH_WORK_FLOOR,
+    work_divisor: TREE_FRESH_WORK_DIVISOR,
+    base_cooldown_shallow: 32,
+    base_cooldown_deep: 64,
+    backoff_base: 32,
+    backoff_max_shift: 4,
+    max_backoff_nodes: TREE_FRESH_MAX_BACKOFF_NODES,
+};
+
 #[derive(Debug, Clone)]
-pub(crate) struct TreePoolSepState {
+struct SepBackoffBudget {
     tree_start_work: u64,
-    pool_work_spent: u64,
+    work_spent: u64,
     total_scans: u64,
     productive_scans: u64,
     consecutive_empty: u32,
     next_allowed_node: u64,
+    policy: SepBudgetPolicy,
+}
+
+impl SepBackoffBudget {
+    const fn new(tree_start_work: u64, policy: SepBudgetPolicy) -> Self {
+        Self {
+            tree_start_work,
+            work_spent: 0,
+            total_scans: 0,
+            productive_scans: 0,
+            consecutive_empty: 0,
+            next_allowed_node: 0,
+            policy,
+        }
+    }
+
+    fn on_restart(&mut self, nodes_processed: u64) {
+        self.consecutive_empty = 0;
+        self.next_allowed_node = nodes_processed;
+    }
+
+    fn work_cap(&self, cur_work: u64) -> u64 {
+        let tree_work = cur_work.saturating_sub(self.tree_start_work);
+        (tree_work / self.policy.work_divisor).max(self.policy.work_floor)
+    }
+
+    fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
+        nodes_processed >= self.next_allowed_node && self.work_spent < self.work_cap(cur_work)
+    }
+
+    fn yield_rate(&self, default_early: f64) -> f64 {
+        if self.total_scans >= 4 {
+            (self.productive_scans as f64) / (self.total_scans as f64)
+        } else {
+            default_early
+        }
+    }
+
+    fn record_outcome(&mut self, depth: u32, nodes_processed: u64, work_delta: u64, prod: bool) {
+        self.total_scans = self.total_scans.saturating_add(1);
+        self.work_spent = self.work_spent.saturating_add(work_delta);
+        if prod {
+            self.productive_scans = self.productive_scans.saturating_add(1);
+            self.consecutive_empty = 0;
+            let cooldown = if depth <= 2 {
+                self.policy.base_cooldown_shallow
+            } else {
+                self.policy.base_cooldown_deep
+            };
+            self.next_allowed_node = nodes_processed.saturating_add(cooldown);
+        } else {
+            self.consecutive_empty = self.consecutive_empty.saturating_add(1);
+            let shift = self.consecutive_empty.min(self.policy.backoff_max_shift);
+            let skip = (self.policy.backoff_base << shift).min(self.policy.max_backoff_nodes);
+            self.next_allowed_node = nodes_processed.saturating_add(skip);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TreePoolSepState {
+    budget: SepBackoffBudget,
     cos_work: Vec<f64>,
 }
 
@@ -85,30 +178,18 @@ impl TreePoolSepState {
     #[must_use]
     pub(crate) fn new(num_cols: usize, tree_start_work: u64) -> Self {
         Self {
-            tree_start_work,
-            pool_work_spent: 0,
-            total_scans: 0,
-            productive_scans: 0,
-            consecutive_empty: 0,
-            next_allowed_node: 0,
+            budget: SepBackoffBudget::new(tree_start_work, POOL_SEP_POLICY),
             cos_work: vec![0.0; num_cols],
         }
     }
 
     pub(crate) fn on_restart(&mut self, nodes_processed: u64) {
-        self.consecutive_empty = 0;
-        self.next_allowed_node = nodes_processed;
-    }
-
-    #[must_use]
-    fn work_cap(&self, cur_work: u64) -> u64 {
-        let tree_work = cur_work.saturating_sub(self.tree_start_work);
-        (tree_work / TREE_POOL_WORK_DIVISOR).max(TREE_POOL_WORK_FLOOR)
+        self.budget.on_restart(nodes_processed);
     }
 
     #[must_use]
     pub(crate) fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
-        nodes_processed >= self.next_allowed_node && self.pool_work_spent < self.work_cap(cur_work)
+        self.budget.has_round_budget(nodes_processed, cur_work)
     }
 
     #[must_use]
@@ -119,20 +200,13 @@ impl TreePoolSepState {
         cur_work: u64,
         has_pooled: bool,
     ) -> bool {
-        if !has_pooled || nodes_processed < self.next_allowed_node {
-            return false;
-        }
-        if self.pool_work_spent >= self.work_cap(cur_work) {
+        if !has_pooled || !self.budget.has_round_budget(nodes_processed, cur_work) {
             return false;
         }
         if depth <= 4 {
             return true;
         }
-        let yield_rate = if self.total_scans >= 4 {
-            (self.productive_scans as f64) / (self.total_scans as f64)
-        } else {
-            0.5
-        };
+        let yield_rate = self.budget.yield_rate(0.5);
         if depth <= 12 {
             yield_rate >= 0.25
         } else {
@@ -147,19 +221,8 @@ impl TreePoolSepState {
         work_delta: u64,
         productive: bool,
     ) {
-        self.total_scans = self.total_scans.saturating_add(1);
-        self.pool_work_spent = self.pool_work_spent.saturating_add(work_delta);
-        if productive {
-            self.productive_scans = self.productive_scans.saturating_add(1);
-            self.consecutive_empty = 0;
-            let cooldown = if depth <= 2 { 4 } else { 8 };
-            self.next_allowed_node = nodes_processed.saturating_add(cooldown);
-        } else {
-            self.consecutive_empty = self.consecutive_empty.saturating_add(1);
-            let shift = self.consecutive_empty.min(6);
-            let skip = (4u64 << shift).min(TREE_POOL_MAX_BACKOFF_NODES);
-            self.next_allowed_node = nodes_processed.saturating_add(skip);
-        }
+        self.budget
+            .record_outcome(depth, nodes_processed, work_delta, productive);
     }
 }
 
@@ -275,41 +338,24 @@ const TREE_FRESH_HEAVY_ROW_LIMIT: usize = 2_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TreeFreshSepState {
-    tree_start_work: u64,
-    fresh_work_spent: u64,
-    total_scans: u64,
-    productive_scans: u64,
-    consecutive_empty: u32,
-    next_allowed_node: u64,
+    budget: SepBackoffBudget,
 }
 
 impl TreeFreshSepState {
     #[must_use]
     pub(crate) const fn new(tree_start_work: u64) -> Self {
         Self {
-            tree_start_work,
-            fresh_work_spent: 0,
-            total_scans: 0,
-            productive_scans: 0,
-            consecutive_empty: 0,
-            next_allowed_node: 0,
+            budget: SepBackoffBudget::new(tree_start_work, FRESH_SEP_POLICY),
         }
     }
 
     pub(crate) fn on_restart(&mut self, nodes_processed: u64) {
-        self.consecutive_empty = 0;
-        self.next_allowed_node = nodes_processed;
-    }
-
-    #[must_use]
-    fn work_cap(&self, cur_work: u64) -> u64 {
-        let tree_work = cur_work.saturating_sub(self.tree_start_work);
-        (tree_work / TREE_FRESH_WORK_DIVISOR).max(TREE_FRESH_WORK_FLOOR)
+        self.budget.on_restart(nodes_processed);
     }
 
     #[must_use]
     pub(crate) fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
-        nodes_processed >= self.next_allowed_node && self.fresh_work_spent < self.work_cap(cur_work)
+        self.budget.has_round_budget(nodes_processed, cur_work)
     }
 
     #[must_use]
@@ -320,14 +366,13 @@ impl TreeFreshSepState {
         nodes_processed: u64,
         cur_work: u64,
     ) -> bool {
-        if depth == 0 || depth > max_depth || !self.has_round_budget(nodes_processed, cur_work) {
+        if depth == 0
+            || depth > max_depth
+            || !self.budget.has_round_budget(nodes_processed, cur_work)
+        {
             return false;
         }
-        if depth <= 2 || self.total_scans < 4 {
-            return true;
-        }
-        let yield_rate = (self.productive_scans as f64) / (self.total_scans as f64);
-        yield_rate >= 0.25
+        depth <= 2 || self.budget.yield_rate(1.0) >= 0.25
     }
 
     pub(crate) fn record_outcome(
@@ -337,19 +382,8 @@ impl TreeFreshSepState {
         work_delta: u64,
         productive: bool,
     ) {
-        self.total_scans = self.total_scans.saturating_add(1);
-        self.fresh_work_spent = self.fresh_work_spent.saturating_add(work_delta);
-        if productive {
-            self.productive_scans = self.productive_scans.saturating_add(1);
-            self.consecutive_empty = 0;
-            let cooldown = if depth <= 2 { 32 } else { 64 };
-            self.next_allowed_node = nodes_processed.saturating_add(cooldown);
-        } else {
-            self.consecutive_empty = self.consecutive_empty.saturating_add(1);
-            let shift = self.consecutive_empty.min(4);
-            let skip = (32u64 << shift).min(TREE_FRESH_MAX_BACKOFF_NODES);
-            self.next_allowed_node = nodes_processed.saturating_add(skip);
-        }
+        self.budget
+            .record_outcome(depth, nodes_processed, work_delta, productive);
     }
 }
 
@@ -719,12 +753,12 @@ mod tests {
         assert!(sep.should_scan(1, 9, 1000, true));
 
         for step in 0..6u64 {
-            let n = sep.next_allowed_node + step;
+            let n = sep.budget.next_allowed_node + step;
             sep.record_outcome(1, n, 100, false);
         }
-        assert!(!sep.should_scan(8, sep.next_allowed_node + 1, 1_000_000, true));
-        assert!(!sep.should_scan(15, sep.next_allowed_node + 1, 1_000_000, true));
-        assert!(!sep.should_scan(1, sep.next_allowed_node - 1, 1_000_000, true));
+        assert!(!sep.should_scan(8, sep.budget.next_allowed_node + 1, 1_000_000, true));
+        assert!(!sep.should_scan(15, sep.budget.next_allowed_node + 1, 1_000_000, true));
+        assert!(!sep.should_scan(1, sep.budget.next_allowed_node - 1, 1_000_000, true));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Root reduced-cost fixing loop, post-fixing re-cuts, and true root restarts with re-presolve.
 
 use crate::budget::Timer;
+use crate::cuts::CutConfig;
 use crate::index::NodeId;
 use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
@@ -20,15 +21,14 @@ use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_dual_archive::{
     MultiDualRcFixInput, MultiDualRcOutcome, apply_multi_dual_root_rc_fixing,
 };
-use crate::search::root_probe::run_root_lp_probing;
+use crate::search::root_local_mip::run_root_cuts_direct;
+use crate::search::root_reduction::run_root_lp_probing;
 use crate::search::root_reduction::{
     RootFixCounts, count_tightened_bounds, count_unfixed_all, count_unfixed_int,
     should_trigger_root_restart,
 };
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
-use crate::search::types::{
-    CutHook, CutHookArgs, SearchOutput, is_integer_feasible, round_min_dual, to_min_obj,
-};
+use crate::search::types::{SearchOutput, is_integer_feasible, round_min_dual, to_min_obj};
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
 
@@ -114,7 +114,7 @@ fn run_rc_pass_propagation(
         st.metrics
             .profiler
             .record(ProfileComponent::RootRcFix, rc_mark);
-        if env.config.allow_submip && !*probed_this_restart && restart_idx < MAX_ROOT_RESTARTS {
+        if env.config.allows_submip() && !*probed_this_restart && restart_idx < MAX_ROOT_RESTARTS {
             *probed_this_restart = true;
             let probe_fixed =
                 run_root_lp_probing(env, st, iter, fbbt, (&mut prop_lb, &mut prop_ub), rc_pass)?;
@@ -133,7 +133,7 @@ pub(super) fn run_root_rc_fix_loop(
     iter: &mut RootIterData,
     fbbt: &mut FbbtWork,
     restart_idx: u32,
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> Result<RootFixCounts, Box<SearchOutput>> {
     let initial_unfixed_vars = count_unfixed_all(&iter.lp.col_lb, &iter.lp.col_ub);
     let initial_unfixed_ints = count_unfixed_int(&iter.int_vars, &iter.lp.col_lb, &iter.lp.col_ub);
@@ -203,7 +203,7 @@ pub(super) fn run_root_rc_fix_loop(
         if !recut_done
             && trigger_recut
             && let Some(early) =
-                run_rc_recut_and_rins(env, st, iter, fbbt, (rc_pass, best_min), cut_hook)
+                run_rc_recut_and_rins(env, st, iter, fbbt, (rc_pass, best_min), cut_cfg)
         {
             return Err(early);
         }
@@ -359,7 +359,11 @@ fn resolve_rc_lp_step(
             st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, true);
             Ok(true)
         }
-        _ => Ok(false),
+        LpStatus::NumericalError
+        | LpStatus::Unbounded
+        | LpStatus::TimeLimit
+        | LpStatus::IterationLimit
+        | LpStatus::DualCutoff => Ok(false),
     }
 }
 
@@ -369,10 +373,10 @@ fn run_rc_recut_and_rins(
     iter: &mut RootIterData,
     fbbt: &mut FbbtWork,
     pass_info: (u32, f64),
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> Option<Box<SearchOutput>> {
     let (rc_pass, best_min) = pass_info;
-    if let Some(early) = run_rc_recut(env, st, iter, fbbt, (rc_pass, best_min), cut_hook) {
+    if let Some(early) = run_rc_recut(env, st, iter, fbbt, (rc_pass, best_min), cut_cfg) {
         return Some(early);
     }
     if st.root_bound_fathoms() {
@@ -388,42 +392,29 @@ fn run_rc_recut(
     iter: &mut RootIterData,
     fbbt: &mut FbbtWork,
     pass_info: (u32, f64),
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> Option<Box<SearchOutput>> {
     let (rc_pass, best_min) = pass_info;
-    let hook = cut_hook.as_mut()?;
+    let cut_cfg = cut_cfg?;
     let c_t0 = Timer::start();
     let mut final_lp = None;
-    let cut_dbg = st.debug_sol.as_ref().filter(|dbg| {
-        st.inc
-            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-    });
-    let added = hook(&mut CutHookArgs {
-        reduced: &st.reduced,
-        map: &st.map,
-        lp: &mut iter.lp,
-        basis: &mut iter.root_sol.basis,
-        primal: &iter.root_sol.primal,
-        debug_sol: cut_dbg,
-        lp_iters: &mut st.metrics.lp_iters,
-        telemetry: &mut st.metrics.telemetry,
-        profiler: &mut st.metrics.profiler,
-        best_root_cut_obj: &mut st.best_root_cut_obj,
-        trace: st.trace,
-        primal_orig: st.inc.orig_obj(),
-        is_secondary_pass: true,
-        cut_budget_frac: None,
-        shadow: st.shadow.as_mut(),
-        final_lp: &mut final_lp,
-        cut_cache: &mut st.cut_cache,
-        dual_archive: &mut st.dual_archive,
-        model_generation: st.model_generation,
-        cur_primal_bound: st.inc.primal_bound(),
-        min_obj_offset: st.inc.min_obj_offset(),
-        use_cutoff_scope: true,
-        root_lp_work: iter.root_lp_work,
-        round_heur: None,
-    });
+    let cut_dbg = st
+        .debug_sol
+        .as_ref()
+        .filter(|dbg| {
+            st.inc
+                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+        })
+        .cloned();
+    let added = run_root_cuts_direct(
+        cut_cfg,
+        st,
+        iter,
+        cut_dbg.as_ref(),
+        (true, None, true),
+        &mut final_lp,
+        None,
+    );
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
@@ -615,9 +606,6 @@ pub(super) fn apply_root_restart_model(
     st.cut_cache.ensure_generation(st.model_generation, 0);
     st.dual_archive
         .ensure_generation(st.model_generation, st.reduced.num_vars());
-    if let Some(shadow) = st.shadow.as_mut() {
-        shadow.reset_for_new_model();
-    }
 }
 
 #[cfg(test)]
@@ -686,10 +674,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let env = RootEnv {
@@ -729,12 +716,11 @@ mod tests {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,
-            shadow: None,
             model_generation: 0,
             cut_cache: RootCutCache::default(),
             dual_archive: RootDualArchive::new(true),
             conflict_graph: None,
-            rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
+            rins_fix_adapter: crate::search::submip::FixRateAdapter::default(),
             block_proj_cert: None,
             root_reduction_work_used: 0,
             root_reduction_work_cap: None,

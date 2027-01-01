@@ -401,13 +401,13 @@ fn apply_rc_term_slices(
     let j = term.col as usize;
     match term.bound {
         RcBound::AtLb { lb, pos_rc } => {
+            #[cfg(feature = "paranoia")]
+            assert!(
+                col_lb[j] >= lb - BOUND_TOL,
+                "PARANOIA root multi-dual RC: global lb loosened on col {j} ({} < {lb})",
+                col_lb[j]
+            );
             if col_lb[j] < lb - BOUND_TOL {
-                #[cfg(feature = "paranoia")]
-                panic!(
-                    "PARANOIA root multi-dual RC: global lb loosened on col {j} ({} < {})",
-                    col_lb[j], lb
-                );
-                #[cfg(not(feature = "paranoia"))]
                 return Ok(false);
             }
             let d_safe = pos_rc - RC_INTERVAL_SAFETY * (1.0 + pos_rc);
@@ -429,13 +429,13 @@ fn apply_rc_term_slices(
             }
         }
         RcBound::AtUb { ub, neg_rc } => {
+            #[cfg(feature = "paranoia")]
+            assert!(
+                col_ub[j] <= ub + BOUND_TOL,
+                "PARANOIA root multi-dual RC: global ub loosened on col {j} ({} > {ub})",
+                col_ub[j]
+            );
             if col_ub[j] > ub + BOUND_TOL {
-                #[cfg(feature = "paranoia")]
-                panic!(
-                    "PARANOIA root multi-dual RC: global ub loosened on col {j} ({} > {})",
-                    col_ub[j], ub
-                );
-                #[cfg(not(feature = "paranoia"))]
                 return Ok(false);
             }
             let abs_d_safe = neg_rc - RC_INTERVAL_SAFETY * (1.0 + neg_rc);

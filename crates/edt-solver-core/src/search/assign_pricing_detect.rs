@@ -1,29 +1,18 @@
-#[path = "assign_pricing_parse.rs"]
-mod parse;
-
-use crate::problem::{ConstraintRow, MipProblem, RowSense};
-use crate::reformulate::Rat128;
-use parse::{
-    ParsedResourceRow, TOL, collect_fixed_and_degrees, is_all_fixed_row_satisfied, is_bin01_var,
-    is_fixed_var, is_overflow_slack_candidate, obj_min_sign, scale_resource, try_parse_job_row,
-    try_parse_machine_card_row, try_parse_resource_row,
-};
+use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use crate::reformulate::rational::{Rat128, gcd_u128, lcm_u128};
 use std::collections::BTreeMap;
 
+const TOL: f64 = 1e-12;
 const MAX_MACHINES: usize = 4_096;
 const MAX_JOBS: usize = 4_096;
 const MAX_RESOURCES_PER_MACHINE: usize = 16;
 
-/// Whether the detected assignment model accounts for every variable and constraint of the MIP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelCoverage {
-    /// Every variable and every non-Free row is exactly represented; global bounds are certifiable.
     Complete,
-    /// Unaccounted rows or variables exist; only verified primal incumbents may be extracted.
     Partial,
 }
 
-/// Assignment row sense for a job (`sum_m x_{j,m} == 1` or `>= 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum JobSense {
     Eq,
@@ -43,7 +32,6 @@ pub struct AssignmentJob {
     pub sense: JobSense,
 }
 
-/// An allowed job on a machine type with its canonical minimization direct cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AllowedJob {
     pub job_idx: usize,
@@ -98,36 +86,75 @@ pub struct AssignmentModel {
     pub num_physical_machines: usize,
 }
 
+#[inline]
+const fn obj_min_sign(sense: ObjSense) -> f64 {
+    match sense {
+        ObjSense::Minimize => 1.0,
+        ObjSense::Maximize => -1.0,
+    }
+}
+
+#[inline]
+fn is_fixed_var(v: &Variable) -> bool {
+    v.lb.is_finite() && v.ub.is_finite() && (v.ub - v.lb).abs() <= TOL
+}
+
+#[inline]
+fn is_bin01_var(v: &Variable) -> bool {
+    matches!(v.var_type, VarType::Binary | VarType::Integer)
+        && v.lb.abs() <= TOL
+        && (v.ub - 1.0).abs() <= TOL
+}
+
+#[inline]
+fn is_overflow_slack_candidate(v: &Variable, min_sign: f64) -> bool {
+    matches!(v.var_type, VarType::Continuous | VarType::Integer)
+        && v.lb.abs() <= TOL
+        && !v.ub.is_finite()
+        && v.ub.is_sign_positive()
+        && v.obj.is_finite()
+        && min_sign * v.obj >= -TOL
+}
+
+#[inline]
+fn row_le_flip(row: &ConstraintRow) -> Option<(f64, Rat128, f64)> {
+    match row.sense {
+        RowSense::Le if !row.lhs.is_finite() && row.rhs.is_finite() => {
+            Some((1.0, Rat128::ONE, row.rhs))
+        }
+        RowSense::Ge if row.lhs.is_finite() && !row.rhs.is_finite() => {
+            Some((-1.0, Rat128::from_i64(-1), -row.lhs))
+        }
+        RowSense::Le | RowSense::Ge | RowSense::Eq | RowSense::Free => None,
+    }
+}
+
 fn cheap_is_assign_row(prob: &MipProblem, row: &ConstraintRow, work: &mut u64) -> bool {
     let sign = match row.sense {
         RowSense::Eq if (row.lhs - 1.0).abs() <= TOL && (row.rhs - 1.0).abs() <= TOL => 1.0,
         RowSense::Eq if (row.lhs + 1.0).abs() <= TOL && (row.rhs + 1.0).abs() <= TOL => -1.0,
         RowSense::Ge if (row.lhs - 1.0).abs() <= TOL && !row.rhs.is_finite() => 1.0,
         RowSense::Le if !row.lhs.is_finite() && (row.rhs + 1.0).abs() <= TOL => -1.0,
-        _ => return false,
+        RowSense::Eq | RowSense::Ge | RowSense::Le | RowSense::Free => return false,
     };
-    if row.cols.len() < 2 {
-        return false;
-    }
-    let mut bin_cnt = 0usize;
-    for (&c, &v) in row.cols.iter().zip(row.vals.iter()) {
-        *work += 1;
-        if v == 0.0 {
-            continue;
-        }
-        let var = &prob.vars[c.as_usize()];
-        if is_fixed_var(var) {
-            if var.lb.abs() > TOL {
-                return false;
-            }
-            continue;
-        }
-        if (v * sign - 1.0).abs() > TOL || !is_bin01_var(var) {
-            return false;
-        }
-        bin_cnt += 1;
-    }
-    bin_cnt >= 2
+    row.cols.len() >= 2
+        && row
+            .cols
+            .iter()
+            .zip(&row.vals)
+            .try_fold(0usize, |bins, (&c, &v)| {
+                *work += 1;
+                if v == 0.0 {
+                    return Some(bins);
+                }
+                let var = &prob.vars[c.as_usize()];
+                if is_fixed_var(var) {
+                    (var.lb.abs() <= TOL).then_some(bins)
+                } else {
+                    ((v * sign - 1.0).abs() <= TOL && is_bin01_var(var)).then_some(bins + 1)
+                }
+            })
+            .is_some_and(|bins| bins >= 2)
 }
 
 fn cheap_is_overflow_row(
@@ -136,38 +163,29 @@ fn cheap_is_overflow_row(
     min_sign: f64,
     work: &mut u64,
 ) -> bool {
-    let flip = match row.sense {
-        RowSense::Le if !row.lhs.is_finite() && row.rhs.is_finite() => 1.0,
-        RowSense::Ge if row.lhs.is_finite() && !row.rhs.is_finite() => -1.0,
-        _ => return false,
-    };
-    if row.cols.len() < 2 {
+    let Some((flip, _, _)) = row_le_flip(row) else {
         return false;
-    }
-    let (mut slacks, mut bins) = (0usize, 0usize);
-    for (&c, &v) in row.cols.iter().zip(row.vals.iter()) {
-        *work += 1;
-        if v == 0.0 {
-            continue;
-        }
-        let var = &prob.vars[c.as_usize()];
-        if is_fixed_var(var) {
-            continue;
-        }
-        let a = v * flip;
-        if a < -TOL {
-            if slacks > 0 || !is_overflow_slack_candidate(var, min_sign) {
-                return false;
-            }
-            slacks += 1;
-        } else if a > TOL {
-            if !is_bin01_var(var) {
-                return false;
-            }
-            bins += 1;
-        }
-    }
-    slacks == 1 && bins >= 1
+    };
+    row.cols.len() >= 2
+        && row
+            .cols
+            .iter()
+            .zip(&row.vals)
+            .try_fold((0usize, 0usize), |(slacks, bins), (&c, &v)| {
+                *work += 1;
+                let var = &prob.vars[c.as_usize()];
+                let a = v * flip;
+                if v == 0.0 || is_fixed_var(var) {
+                    Some((slacks, bins))
+                } else if a < -TOL {
+                    (slacks == 0 && is_overflow_slack_candidate(var, min_sign)).then_some((1, bins))
+                } else if a > TOL {
+                    is_bin01_var(var).then_some((slacks, bins + 1))
+                } else {
+                    Some((slacks, bins))
+                }
+            })
+            .is_some_and(|(slacks, bins)| slacks == 1 && bins >= 1)
 }
 
 /// Fast zero-allocation O(m) screen rejecting models without assignment and overflow rows.
@@ -181,21 +199,241 @@ pub fn passes_cheap_screen(prob: &MipProblem) -> bool {
     let (mut work, mut assign_rows, mut overflow_rows) = (0u64, 0usize, 0usize);
     for row in &prob.rows {
         work += 1;
-        if row.sense == RowSense::Free {
-            continue;
-        }
-        if assign_rows < 2 && cheap_is_assign_row(prob, row, &mut work) {
-            assign_rows += 1;
-        } else if overflow_rows < 1 && cheap_is_overflow_row(prob, row, min_sign, &mut work) {
-            overflow_rows += 1;
-        }
-        if assign_rows >= 2 && overflow_rows >= 1 {
-            crate::work::add(work.max(1));
-            return true;
+        if row.sense != RowSense::Free {
+            if assign_rows < 2 && cheap_is_assign_row(prob, row, &mut work) {
+                assign_rows += 1;
+            } else if overflow_rows < 1 && cheap_is_overflow_row(prob, row, min_sign, &mut work) {
+                overflow_rows += 1;
+            }
+            if assign_rows >= 2 && overflow_rows >= 1 {
+                crate::work::add(work.max(1));
+                return true;
+            }
         }
     }
     crate::work::add(work.max(1));
     false
+}
+
+fn fixed_row_adjustment(row: &ConstraintRow, fixed_val: &[Option<Rat128>]) -> Option<Rat128> {
+    row.cols
+        .iter()
+        .zip(&row.vals)
+        .try_fold(Rat128::ZERO, |acc, (&c, &v)| {
+            match (v != 0.0, fixed_val[c.as_usize()]) {
+                (true, Some(fv)) => acc.checked_add(Rat128::from_f64_exact(v)?.checked_mul(fv)?),
+                _ => Some(acc),
+            }
+        })
+}
+
+struct ParsedResourceRow {
+    row_idx: usize,
+    kind: ResourceKind,
+    slack_col: Option<usize>,
+    alpha: Rat128,
+    penalty: Rat128,
+    cap: Rat128,
+    terms: Vec<(usize, Rat128)>,
+}
+
+fn try_parse_resource_row(
+    prob: &MipProblem,
+    row_idx: usize,
+    col_deg: Option<&[usize]>,
+    fixed_val: &[Option<Rat128>],
+    min_sign: f64,
+    require_slack: bool,
+) -> Option<ParsedResourceRow> {
+    let row = &prob.rows[row_idx];
+    let (flip, flip_r, raw_cap) = row_le_flip(row)?;
+    let cap = Rat128::from_f64_exact(raw_cap)?
+        .checked_sub(fixed_row_adjustment(row, fixed_val)?.checked_mul(flip_r)?)?;
+    if cap.is_negative() {
+        return None;
+    }
+    let (mut slack, mut terms) = (None, Vec::new());
+    for (&c, &v) in row.cols.iter().zip(&row.vals) {
+        let col = c.as_usize();
+        if v == 0.0 || fixed_val[col].is_some() {
+            continue;
+        }
+        let var = &prob.vars[col];
+        let a = Rat128::from_f64_exact(v * flip)?;
+        if a.is_negative() {
+            if !require_slack
+                || slack.is_some()
+                || col_deg.is_none_or(|d| d[col] != 1)
+                || !is_overflow_slack_candidate(var, min_sign)
+            {
+                return None;
+            }
+            let alpha = a.checked_neg()?;
+            let c_min = Rat128::from_f64_exact(min_sign * var.obj)?;
+            (!c_min.is_negative()).then_some(())?;
+            slack = Some((col, alpha, c_min.checked_div(alpha)?, var.var_type));
+        } else if a.is_positive() {
+            is_bin01_var(var).then_some(())?;
+            terms.push((col, a));
+        }
+    }
+    (!terms.is_empty()).then_some(())?;
+    if !require_slack {
+        return Some(ParsedResourceRow {
+            row_idx,
+            kind: ResourceKind::Hard,
+            slack_col: None,
+            alpha: Rat128::ONE,
+            penalty: Rat128::ZERO,
+            cap,
+            terms,
+        });
+    }
+    let (slack_col, alpha, penalty, vt) = slack?;
+    let int_ok = vt != VarType::Integer
+        || (cap.checked_div(alpha)?.den() == 1
+            && terms
+                .iter()
+                .all(|&(_, w)| w.checked_div(alpha).is_some_and(|q| q.den() == 1)));
+    int_ok.then_some(ParsedResourceRow {
+        row_idx,
+        kind: ResourceKind::Overflow,
+        slack_col: Some(slack_col),
+        alpha,
+        penalty,
+        cap,
+        terms,
+    })
+}
+
+fn try_parse_job_row(
+    prob: &MipProblem,
+    row_idx: usize,
+    fixed_val: &[Option<Rat128>],
+) -> Option<(JobSense, Vec<usize>)> {
+    let row = &prob.rows[row_idx];
+    let adj = fixed_row_adjustment(row, fixed_val)?;
+    let neg_one = Rat128::from_i64(-1);
+    let (sense, sign) = match row.sense {
+        RowSense::Eq if row.lhs.is_finite() && row.rhs.is_finite() => {
+            let l = Rat128::from_f64_exact(row.lhs)?.checked_sub(adj)?;
+            let r = Rat128::from_f64_exact(row.rhs)?.checked_sub(adj)?;
+            if l == Rat128::ONE && r == Rat128::ONE {
+                (JobSense::Eq, Rat128::ONE)
+            } else if l == neg_one && r == neg_one {
+                (JobSense::Eq, neg_one)
+            } else {
+                return None;
+            }
+        }
+        RowSense::Ge if row.lhs.is_finite() && !row.rhs.is_finite() => {
+            (Rat128::from_f64_exact(row.lhs)?.checked_sub(adj)? == Rat128::ONE)
+                .then_some((JobSense::Ge, Rat128::ONE))?
+        }
+        RowSense::Le if !row.lhs.is_finite() && row.rhs.is_finite() => {
+            (Rat128::from_f64_exact(row.rhs)?.checked_sub(adj)? == neg_one)
+                .then_some((JobSense::Ge, neg_one))?
+        }
+        RowSense::Eq | RowSense::Ge | RowSense::Le | RowSense::Free => return None,
+    };
+    let cols: Vec<usize> = row
+        .cols
+        .iter()
+        .zip(&row.vals)
+        .filter(|&(&c, &v)| v != 0.0 && fixed_val[c.as_usize()].is_none())
+        .map(|(&c, &v)| {
+            let col = c.as_usize();
+            (Rat128::from_f64_exact(v)? == sign && is_bin01_var(&prob.vars[col])).then_some(col)
+        })
+        .collect::<Option<_>>()?;
+    (cols.len() >= 2).then_some((sense, cols))
+}
+
+fn try_parse_machine_card_row(
+    row: &ConstraintRow,
+    fixed_val: &[Option<Rat128>],
+    machine_bin_count: usize,
+) -> Option<(Option<usize>, Option<usize>)> {
+    let adj = fixed_row_adjustment(row, fixed_val)?;
+    let (non_fixed, sign) = row
+        .cols
+        .iter()
+        .zip(&row.vals)
+        .filter(|&(&c, &v)| v != 0.0 && fixed_val[c.as_usize()].is_none())
+        .try_fold((0usize, None), |(cnt, s), (_, &v)| {
+            let a = Rat128::from_f64_exact(v)?;
+            ((a == Rat128::ONE || a == Rat128::from_i64(-1)) && s.is_none_or(|p| p == a))
+                .then_some((cnt + 1, Some(a)))
+        })?;
+    (non_fixed == machine_bin_count).then_some(())?;
+    let flip = sign? != Rat128::ONE;
+    let bound_rat = |b: f64| -> Option<Option<Rat128>> {
+        if !b.is_finite() {
+            return Some(None);
+        }
+        let d = Rat128::from_f64_exact(b)?.checked_sub(adj)?;
+        Some(Some(if flip { d.checked_neg()? } else { d }))
+    };
+    let (eff_l, eff_r) = if flip {
+        (bound_rat(row.rhs)?, bound_rat(row.lhs)?)
+    } else {
+        (bound_rat(row.lhs)?, bound_rat(row.rhs)?)
+    };
+    let min_c = match eff_l {
+        Some(v) => Some(usize::try_from(v.ceil_i64()?.max(0)).ok()?),
+        None => None,
+    };
+    let max_c = match eff_r {
+        Some(v) => Some(usize::try_from(v.floor_i64()?).ok()?),
+        None => None,
+    };
+    Some((min_c, max_c))
+}
+
+fn scale_resource(
+    kind: ResourceKind,
+    cap: Rat128,
+    penalty: Rat128,
+    weights: &[Rat128],
+) -> Option<ScaledResource> {
+    let lcm_den = weights
+        .iter()
+        .filter(|w| !w.is_zero())
+        .try_fold(u128::try_from(cap.den()).ok()?, |acc, &w| {
+            lcm_u128(acc, u128::try_from(w.den()).ok()?)
+        })?;
+    let lcm_i128 = i128::try_from(lcm_den).ok()?;
+    let lcm_rat = Rat128::from_i128(lcm_i128);
+    let to_nonneg_u128 = |r: Rat128| -> Option<u128> {
+        let s = r.checked_mul(lcm_rat)?;
+        (s.den() == 1 && s.num() >= 0)
+            .then(|| u128::try_from(s.num()).ok())
+            .flatten()
+    };
+    let raw_cap = to_nonneg_u128(cap)?;
+    let raw_w: Vec<u128> = weights
+        .iter()
+        .map(|&w| to_nonneg_u128(w))
+        .collect::<Option<_>>()?;
+    let g = raw_w
+        .iter()
+        .fold(raw_cap, |acc, &wu| gcd_u128(acc, wu))
+        .max(1);
+    let scaled_w = raw_w
+        .into_iter()
+        .map(|wu| u64::try_from(wu / g).ok())
+        .collect::<Option<_>>()?;
+    let scaled_penalty = if kind == ResourceKind::Overflow {
+        penalty.checked_mul(Rat128::new(i128::try_from(g).ok()?, lcm_i128)?)?
+    } else {
+        Rat128::ZERO
+    };
+    Some(ScaledResource {
+        kind,
+        cap: u64::try_from(raw_cap / g).ok()?,
+        scaled_penalty,
+        weights: scaled_w,
+    })
 }
 
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
@@ -213,12 +451,263 @@ struct MachineDraft {
     resources: Vec<(ScaledResource, PhysicalResource)>,
 }
 
+fn push_parsed_resource(
+    draft: &mut MachineDraft,
+    col_job: &[Option<usize>],
+    res: ParsedResourceRow,
+) -> Option<()> {
+    let allowed: Vec<usize> = draft.job_to_col.keys().copied().collect();
+    let mut weights = vec![Rat128::ZERO; allowed.len()];
+    for (col, w) in res.terms {
+        let pos = allowed.binary_search(&col_job[col]?).ok()?;
+        weights[pos] = weights[pos].checked_add(w)?;
+    }
+    let scaled = scale_resource(res.kind, res.cap, res.penalty, &weights)?;
+    draft.resources.push((
+        scaled,
+        PhysicalResource {
+            row_idx: res.row_idx,
+            kind: res.kind,
+            slack_col: res.slack_col,
+            alpha: res.alpha,
+            orig_cap: res.cap,
+            orig_weights: weights,
+        },
+    ));
+    Some(())
+}
+
 type MachineTypeKey = (usize, usize, Vec<AllowedJob>, Vec<ScaledResource>);
 
-fn build_machine_types(
-    drafts: Vec<MachineDraft>,
-    n_jobs: usize,
+struct FixedOverflowScan {
+    base_min_offset: Rat128,
+    fixed_val: Vec<Option<Rat128>>,
+    fixed_vars: Vec<(usize, Rat128)>,
+    all_fixed_exact: bool,
+    var_used: Vec<bool>,
+    row_used: Vec<bool>,
+    overflows: Vec<ParsedResourceRow>,
+    ov_machine: Vec<usize>,
+    col_machine: Vec<Option<usize>>,
+    n_machines: usize,
+}
+
+fn scan_fixed_and_overflows(prob: &MipProblem, min_sign: f64) -> Option<FixedOverflowScan> {
+    let (n_vars, n_rows) = (prob.num_vars(), prob.num_rows());
+    let mut base_min_offset = Rat128::from_f64_exact(min_sign * prob.obj_offset)?;
+    let (mut fixed_val, mut fixed_vars, mut all_fixed_exact, mut var_used) =
+        (vec![None; n_vars], Vec::new(), true, vec![false; n_vars]);
+    for (j, var) in prob.vars.iter().enumerate() {
+        if is_fixed_var(var) {
+            if let (Some(v), Some(c)) = (
+                Rat128::from_f64_exact(var.lb),
+                Rat128::from_f64_exact(min_sign * var.obj),
+            ) {
+                base_min_offset = base_min_offset.checked_add(c.checked_mul(v)?)?;
+                fixed_val[j] = Some(v);
+                fixed_vars.push((j, v));
+                var_used[j] = true;
+            } else {
+                all_fixed_exact = false;
+            }
+        }
+    }
+    let (mut col_deg, mut work) = (vec![0usize; n_vars], n_vars as u64);
+    for row in prob.rows.iter().filter(|r| r.sense != RowSense::Free) {
+        for (&c, &v) in row.cols.iter().zip(&row.vals) {
+            work += 1;
+            col_deg[c.as_usize()] += usize::from(v != 0.0 && fixed_val[c.as_usize()].is_none());
+        }
+    }
+    crate::work::add(work);
+    let (mut row_used, mut overflows) = (vec![false; n_rows], Vec::new());
+    for (r_idx, used) in row_used.iter_mut().enumerate() {
+        if prob.rows[r_idx].sense != RowSense::Free
+            && let Some(ov) =
+                try_parse_resource_row(prob, r_idx, Some(&col_deg), &fixed_val, min_sign, true)
+        {
+            *used = true;
+            if let Some(sc) = ov.slack_col {
+                var_used[sc] = true;
+            }
+            overflows.push(ov);
+        }
+    }
+    (!overflows.is_empty()).then_some(())?;
+    let (mut parent, mut first_ov): (Vec<usize>, Vec<Option<usize>>) =
+        ((0..overflows.len()).collect(), vec![None; n_vars]);
+    for (idx, ov) in overflows.iter().enumerate() {
+        for &(col, _) in &ov.terms {
+            if let Some(prev) = first_ov[col].replace(idx) {
+                let (ra, rb) = (uf_find(&mut parent, prev), uf_find(&mut parent, idx));
+                parent[ra.max(rb)] = ra.min(rb);
+            }
+        }
+    }
+    let mut root_map: BTreeMap<usize, usize> = BTreeMap::new();
+    let ov_machine: Vec<usize> = (0..overflows.len())
+        .map(|idx| {
+            let next = root_map.len();
+            *root_map.entry(uf_find(&mut parent, idx)).or_insert(next)
+        })
+        .collect();
+    let n_machines = root_map.len();
+    (1..=MAX_MACHINES).contains(&n_machines).then_some(())?;
+    let mut col_machine = vec![None; n_vars];
+    for (idx, ov) in overflows.iter().enumerate() {
+        for &(col, _) in &ov.terms {
+            col_machine[col] = Some(ov_machine[idx]);
+        }
+    }
+    Some(FixedOverflowScan {
+        base_min_offset,
+        fixed_val,
+        fixed_vars,
+        all_fixed_exact,
+        var_used,
+        row_used,
+        overflows,
+        ov_machine,
+        col_machine,
+        n_machines,
+    })
+}
+
+fn collect_jobs_and_drafts(
     prob: &MipProblem,
+    scan: &mut FixedOverflowScan,
+    min_sign: f64,
+) -> Option<(Vec<AssignmentJob>, Vec<MachineDraft>)> {
+    let (mut jobs, mut col_job, mut seen_m) = (
+        Vec::new(),
+        vec![None; prob.num_vars()],
+        vec![u32::MAX; scan.n_machines],
+    );
+    for (r_idx, used) in scan.row_used.iter_mut().enumerate() {
+        if *used || prob.rows[r_idx].sense == RowSense::Free {
+            continue;
+        }
+        let Some((sense, cols)) = try_parse_job_row(prob, r_idx, &scan.fixed_val) else {
+            continue;
+        };
+        let tag = r_idx as u32;
+        if cols.iter().all(|&col| {
+            scan.col_machine[col].is_some_and(|mid| {
+                let ok = seen_m[mid] != tag && col_job[col].is_none();
+                seen_m[mid] = tag;
+                ok
+            })
+        }) {
+            (jobs.len() < MAX_JOBS).then_some(())?;
+            let job_idx = jobs.len();
+            *used = true;
+            for &col in &cols {
+                col_job[col] = Some(job_idx);
+            }
+            jobs.push(AssignmentJob {
+                job_idx,
+                row_idx: r_idx,
+                sense,
+            });
+        }
+    }
+    (jobs.len() >= 2).then_some(())?;
+    let mut drafts: Vec<MachineDraft> = (0..scan.n_machines)
+        .map(|_| MachineDraft {
+            min_card: 0,
+            max_card: usize::MAX,
+            job_to_col: BTreeMap::new(),
+            resources: Vec::new(),
+        })
+        .collect();
+    for (col, (&m_opt, &j_opt)) in scan.col_machine.iter().zip(&col_job).enumerate() {
+        if let Some(mid) = m_opt {
+            drafts[mid]
+                .job_to_col
+                .insert(j_opt?, col)
+                .is_none()
+                .then_some(())?;
+            scan.var_used[col] = true;
+        }
+    }
+    for d in &mut drafts {
+        d.max_card = d.job_to_col.len();
+    }
+    for (ov_idx, ov) in std::mem::take(&mut scan.overflows).into_iter().enumerate() {
+        push_parsed_resource(&mut drafts[scan.ov_machine[ov_idx]], &col_job, ov)?;
+    }
+    for (r_idx, used) in scan.row_used.iter_mut().enumerate() {
+        if *used || prob.rows[r_idx].sense == RowSense::Free {
+            continue;
+        }
+        let owner = prob.rows[r_idx]
+            .cols
+            .iter()
+            .zip(&prob.rows[r_idx].vals)
+            .filter(|&(&c, &v)| v != 0.0 && scan.fixed_val[c.as_usize()].is_none())
+            .try_fold(None, |acc, (&c, _)| {
+                let col = c.as_usize();
+                let (mid, _) = (scan.col_machine[col]?, col_job[col]?);
+                acc.is_none_or(|p| p == mid).then_some(Some(mid))
+            })
+            .flatten();
+        let Some(mid) = owner else {
+            continue;
+        };
+        if let Some((mn, mx)) = try_parse_machine_card_row(
+            &prob.rows[r_idx],
+            &scan.fixed_val,
+            drafts[mid].job_to_col.len(),
+        ) {
+            drafts[mid].min_card = drafts[mid].min_card.max(mn.unwrap_or(0));
+            drafts[mid].max_card = drafts[mid].max_card.min(mx.unwrap_or(usize::MAX));
+            *used = true;
+        } else if let Some(hard) =
+            try_parse_resource_row(prob, r_idx, None, &scan.fixed_val, min_sign, false)
+        {
+            push_parsed_resource(&mut drafts[mid], &col_job, hard)?;
+            *used = true;
+        }
+    }
+    Some((jobs, drafts))
+}
+
+fn check_model_coverage(prob: &MipProblem, scan: &FixedOverflowScan) -> ModelCoverage {
+    let all_rows_covered = scan.row_used.iter().enumerate().all(|(r_idx, &u)| {
+        let row = &prob.rows[r_idx];
+        u || row.sense == RowSense::Free
+            || row
+                .cols
+                .iter()
+                .zip(&row.vals)
+                .try_fold(Rat128::ZERO, |sum, (&c, &v)| {
+                    if v == 0.0 {
+                        Some(sum)
+                    } else {
+                        sum.checked_add(
+                            Rat128::from_f64_exact(v)?
+                                .checked_mul(scan.fixed_val[c.as_usize()]?)?,
+                        )
+                    }
+                })
+                .is_some_and(|sum| {
+                    (!row.lhs.is_finite()
+                        || Rat128::from_f64_exact(row.lhs).is_some_and(|l| sum >= l))
+                        && (!row.rhs.is_finite()
+                            || Rat128::from_f64_exact(row.rhs).is_some_and(|r| sum <= r))
+                })
+    });
+    if scan.all_fixed_exact && scan.var_used.iter().all(|&u| u) && all_rows_covered {
+        ModelCoverage::Complete
+    } else {
+        ModelCoverage::Partial
+    }
+}
+
+fn build_machine_types(
+    prob: &MipProblem,
+    drafts: Vec<MachineDraft>,
+    num_jobs: usize,
     min_sign: f64,
 ) -> Option<Vec<MachineType>> {
     let mut grouped: BTreeMap<MachineTypeKey, Vec<PhysicalMachine>> = BTreeMap::new();
@@ -227,25 +716,31 @@ fn build_machine_types(
         if n_allowed == 0
             || draft.min_card > draft.max_card
             || draft.min_card > n_allowed
-            || draft.resources.is_empty()
-            || draft.resources.len() > MAX_RESOURCES_PER_MACHINE
+            || !(1..=MAX_RESOURCES_PER_MACHINE).contains(&draft.resources.len())
         {
             return None;
         }
-        let max_card = draft.max_card.min(n_allowed);
-        let mut allowed_jobs = Vec::with_capacity(n_allowed);
-        let mut job_cols = vec![None; n_jobs];
-        for (&j, &col) in &draft.job_to_col {
-            allowed_jobs.push(AllowedJob {
-                job_idx: j,
-                direct_cost: Rat128::from_f64_exact(min_sign * prob.vars[col].obj)?,
-            });
-            job_cols[j] = Some(col);
-        }
+        let mut job_cols = vec![None; num_jobs];
+        let allowed_jobs = draft
+            .job_to_col
+            .iter()
+            .map(|(&j, &col)| {
+                job_cols[j] = Some(col);
+                Some(AllowedJob {
+                    job_idx: j,
+                    direct_cost: Rat128::from_f64_exact(min_sign * prob.vars[col].obj)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
         draft.resources.sort_by(|a, b| a.0.cmp(&b.0));
         let (scaled, phys): (Vec<_>, Vec<_>) = draft.resources.into_iter().unzip();
         grouped
-            .entry((draft.min_card, max_card, allowed_jobs, scaled))
+            .entry((
+                draft.min_card,
+                draft.max_card.min(n_allowed),
+                allowed_jobs,
+                scaled,
+            ))
             .or_default()
             .push(PhysicalMachine {
                 machine_idx: m_idx,
@@ -274,285 +769,25 @@ fn build_machine_types(
     )
 }
 
-fn collect_machine_components(
-    n_vars: usize,
-    overflows: &[ParsedResourceRow],
-) -> Option<(usize, Vec<Option<usize>>, Vec<usize>)> {
-    let mut parent: Vec<usize> = (0..overflows.len()).collect();
-    let mut first_ov: Vec<Option<usize>> = vec![None; n_vars];
-    for (idx, ov) in overflows.iter().enumerate() {
-        for &(col, _) in &ov.terms {
-            if let Some(prev) = first_ov[col] {
-                let (ra, rb) = (uf_find(&mut parent, prev), uf_find(&mut parent, idx));
-                if ra != rb {
-                    parent[ra.max(rb)] = ra.min(rb);
-                }
-            } else {
-                first_ov[col] = Some(idx);
-            }
-        }
-    }
-    let mut root_map: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut ov_machine = vec![0usize; overflows.len()];
-    for (idx, slot) in ov_machine.iter_mut().enumerate() {
-        let root = uf_find(&mut parent, idx);
-        let next = root_map.len();
-        *slot = *root_map.entry(root).or_insert(next);
-    }
-    let n_machines = root_map.len();
-    if n_machines == 0 || n_machines > MAX_MACHINES {
-        return None;
-    }
-    let mut col_machine = vec![None; n_vars];
-    for (idx, ov) in overflows.iter().enumerate() {
-        for &(col, _) in &ov.terms {
-            col_machine[col] = Some(ov_machine[idx]);
-        }
-    }
-    Some((n_machines, col_machine, ov_machine))
-}
-
-fn collect_job_rows(
-    prob: &MipProblem,
-    fixed_val: &[Option<Rat128>],
-    row_used: &mut [bool],
-    col_machine: &[Option<usize>],
-    n_machines: usize,
-) -> Option<(Vec<AssignmentJob>, Vec<Option<usize>>)> {
-    let mut jobs = Vec::new();
-    let mut col_job = vec![None; prob.num_vars()];
-    let mut seen_m = vec![u32::MAX; n_machines];
-    for (r_idx, used) in row_used.iter_mut().enumerate() {
-        if *used || prob.rows[r_idx].sense == RowSense::Free {
-            continue;
-        }
-        let Some((sense, cols)) = try_parse_job_row(prob, r_idx, fixed_val) else {
-            continue;
-        };
-        let tag = r_idx as u32;
-        let valid = cols.iter().all(|&col| {
-            let Some(mid) = col_machine[col] else {
-                return false;
-            };
-            if seen_m[mid] == tag || col_job[col].is_some() {
-                return false;
-            }
-            seen_m[mid] = tag;
-            true
-        });
-        if !valid {
-            continue;
-        }
-        if jobs.len() >= MAX_JOBS {
-            return None;
-        }
-        let job_idx = jobs.len();
-        *used = true;
-        for &col in &cols {
-            col_job[col] = Some(job_idx);
-        }
-        jobs.push(AssignmentJob {
-            job_idx,
-            row_idx: r_idx,
-            sense,
-        });
-    }
-    (jobs.len() >= 2).then_some((jobs, col_job))
-}
-
-fn single_machine_owner(
-    row: &ConstraintRow,
-    fixed_val: &[Option<Rat128>],
-    col_machine: &[Option<usize>],
-    col_job: &[Option<usize>],
-) -> Option<usize> {
-    let mut owner = None;
-    for (&c, &v) in row.cols.iter().zip(row.vals.iter()) {
-        if v == 0.0 || fixed_val[c.as_usize()].is_some() {
-            continue;
-        }
-        let col = c.as_usize();
-        let mid = col_machine[col]?;
-        col_job[col]?;
-        if owner.is_some_and(|prev| prev != mid) {
-            return None;
-        }
-        owner = Some(mid);
-    }
-    owner
-}
-
-fn push_parsed_resource(
-    draft: &mut MachineDraft,
-    col_job: &[Option<usize>],
-    res: ParsedResourceRow,
-) -> Option<()> {
-    let allowed: Vec<usize> = draft.job_to_col.keys().copied().collect();
-    let mut weights = vec![Rat128::ZERO; allowed.len()];
-    for (col, w) in res.terms {
-        let pos = allowed.binary_search(&col_job[col]?).ok()?;
-        weights[pos] = weights[pos].checked_add(w)?;
-    }
-    let scaled = scale_resource(res.kind, res.cap, res.penalty, &weights)?;
-    let phys = PhysicalResource {
-        row_idx: res.row_idx,
-        kind: res.kind,
-        slack_col: res.slack_col,
-        alpha: res.alpha,
-        orig_cap: res.cap,
-        orig_weights: weights,
-    };
-    draft.resources.push((scaled, phys));
-    Some(())
-}
-
-struct DraftInputs<'a> {
-    prob: &'a MipProblem,
-    fixed_val: &'a [Option<Rat128>],
-    col_machine: &'a [Option<usize>],
-    col_job: &'a [Option<usize>],
-    ov_machine: &'a [usize],
-    n_machines: usize,
-    min_sign: f64,
-}
-
-fn populate_machine_drafts(
-    inp: &DraftInputs<'_>,
-    overflows: Vec<ParsedResourceRow>,
-    row_used: &mut [bool],
-    var_used: &mut [bool],
-) -> Option<Vec<MachineDraft>> {
-    let mut drafts: Vec<MachineDraft> = (0..inp.n_machines)
-        .map(|_| MachineDraft {
-            min_card: 0,
-            max_card: usize::MAX,
-            job_to_col: BTreeMap::new(),
-            resources: Vec::new(),
-        })
-        .collect();
-    for (col, (&m_opt, &j_opt)) in inp.col_machine.iter().zip(inp.col_job.iter()).enumerate() {
-        if let Some(mid) = m_opt {
-            if drafts[mid].job_to_col.insert(j_opt?, col).is_some() {
-                return None;
-            }
-            var_used[col] = true;
-        }
-    }
-    for d in &mut drafts {
-        d.max_card = d.job_to_col.len();
-    }
-    for (ov_idx, ov) in overflows.into_iter().enumerate() {
-        push_parsed_resource(&mut drafts[inp.ov_machine[ov_idx]], inp.col_job, ov)?;
-    }
-    for (r_idx, used) in row_used.iter_mut().enumerate() {
-        if *used || inp.prob.rows[r_idx].sense == RowSense::Free {
-            continue;
-        }
-        let Some(mid) = single_machine_owner(
-            &inp.prob.rows[r_idx],
-            inp.fixed_val,
-            inp.col_machine,
-            inp.col_job,
-        ) else {
-            continue;
-        };
-        if let Some((mn, mx)) = try_parse_machine_card_row(
-            &inp.prob.rows[r_idx],
-            inp.fixed_val,
-            drafts[mid].job_to_col.len(),
-        ) {
-            if let Some(v) = mn {
-                drafts[mid].min_card = drafts[mid].min_card.max(v);
-            }
-            if let Some(v) = mx {
-                drafts[mid].max_card = drafts[mid].max_card.min(v);
-            }
-            *used = true;
-        } else if let Some(hard) =
-            try_parse_resource_row(inp.prob, r_idx, None, inp.fixed_val, inp.min_sign, false)
-        {
-            push_parsed_resource(&mut drafts[mid], inp.col_job, hard)?;
-            *used = true;
-        }
-    }
-    Some(drafts)
-}
-
 #[must_use]
 pub fn detect_assignment_structure(prob: &MipProblem) -> Option<AssignmentModel> {
     if !passes_cheap_screen(prob) {
         return None;
     }
     let min_sign = obj_min_sign(prob.obj_sense);
-    let scan = collect_fixed_and_degrees(prob, min_sign)?;
-    let (base_min_offset, fixed_val, fixed_vars, all_fixed_exact, col_deg) = (
-        scan.base_offset,
-        scan.fixed_val,
-        scan.fixed_vars,
-        scan.all_fixed_exact,
-        scan.col_deg,
-    );
-
-    let (n_vars, n_rows) = (prob.num_vars(), prob.num_rows());
-    let mut row_used = vec![false; n_rows];
-    let mut var_used = vec![false; n_vars];
-    for &(j, _) in &fixed_vars {
-        var_used[j] = true;
-    }
-
-    let mut overflows = Vec::new();
-    for (r_idx, used) in row_used.iter_mut().enumerate() {
-        if prob.rows[r_idx].sense == RowSense::Free {
-            continue;
-        }
-        if let Some(ov) =
-            try_parse_resource_row(prob, r_idx, Some(&col_deg), &fixed_val, min_sign, true)
-        {
-            *used = true;
-            if let Some(sc) = ov.slack_col {
-                var_used[sc] = true;
-            }
-            overflows.push(ov);
-        }
-    }
-    if overflows.is_empty() {
-        return None;
-    }
-
-    let (n_machines, col_machine, ov_machine) = collect_machine_components(n_vars, &overflows)?;
-    let (jobs, col_job) =
-        collect_job_rows(prob, &fixed_val, &mut row_used, &col_machine, n_machines)?;
-    let draft_inp = DraftInputs {
-        prob,
-        fixed_val: &fixed_val,
-        col_machine: &col_machine,
-        col_job: &col_job,
-        ov_machine: &ov_machine,
-        n_machines,
-        min_sign,
-    };
-    let drafts = populate_machine_drafts(&draft_inp, overflows, &mut row_used, &mut var_used)?;
-
-    let all_rows_covered = row_used.iter().enumerate().all(|(r_idx, &u)| {
-        u || prob.rows[r_idx].sense == RowSense::Free
-            || is_all_fixed_row_satisfied(&prob.rows[r_idx], &fixed_val)
-    });
-    let coverage = if all_fixed_exact && var_used.iter().all(|&u| u) && all_rows_covered {
-        ModelCoverage::Complete
-    } else {
-        ModelCoverage::Partial
-    };
-
-    let machine_types = build_machine_types(drafts, jobs.len(), prob, min_sign)?;
+    let mut scan = scan_fixed_and_overflows(prob, min_sign)?;
+    let (jobs, drafts) = collect_jobs_and_drafts(prob, &mut scan, min_sign)?;
+    let coverage = check_model_coverage(prob, &scan);
+    let machine_types = build_machine_types(prob, drafts, jobs.len(), min_sign)?;
     Some(AssignmentModel {
         coverage,
-        num_vars: n_vars,
-        num_rows: n_rows,
-        base_min_offset,
-        fixed_vars,
+        num_vars: prob.num_vars(),
+        num_rows: prob.num_rows(),
+        base_min_offset: scan.base_min_offset,
+        fixed_vars: scan.fixed_vars,
         jobs,
         machine_types,
-        num_physical_machines: n_machines,
+        num_physical_machines: scan.n_machines,
     })
 }
 
@@ -560,13 +795,9 @@ pub fn detect_assignment_structure(prob: &MipProblem) -> Option<AssignmentModel>
 mod tests {
     use super::*;
     use crate::index::ColIdx;
-    use crate::problem::{ObjSense, VarType, Variable};
 
     fn tiny_assignment_mip(sense: ObjSense, extra_side_row: bool) -> MipProblem {
-        let sign = match sense {
-            ObjSense::Minimize => 1.0,
-            ObjSense::Maximize => -1.0,
-        };
+        let sign = obj_min_sign(sense);
         let mut vars = Vec::new();
         for m in 0..2u32 {
             for j in 0..3u32 {
@@ -654,13 +885,8 @@ mod tests {
                 assert_eq!(m.machine_types[0].resources[0].weights, vec![5, 6, 3]);
                 assert_eq!(m.machine_types[0].resources[0].scaled_penalty, Rat128::ONE);
             }
-
-            let partial = tiny_assignment_mip(sense, true);
-            let pmodel = detect_assignment_structure(&partial);
-            assert!(pmodel.is_some());
-            if let Some(m) = pmodel {
-                assert_eq!(m.coverage, ModelCoverage::Partial);
-            }
+            let pmodel = detect_assignment_structure(&tiny_assignment_mip(sense, true));
+            assert!(pmodel.is_some_and(|m| m.coverage == ModelCoverage::Partial));
         }
     }
 

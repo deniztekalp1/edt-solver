@@ -4,8 +4,6 @@
 //! which vertex the basis stands for. A warm start that picks the bound from the sign of a zero
 //! (or of its rounding error) starts from a different, usually primal infeasible, vertex.
 
-#![allow(clippy::expect_used)]
-
 use edt_solver_core::ObjSense;
 use edt_solver_core::lp::{
     Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, VarStatus,
@@ -54,7 +52,9 @@ fn solve_from(lp: &LpProblem, basis: Option<&Basis>) -> LpSolution {
 
 fn basis(basic_var: usize, statuses: [VarStatus; 2]) -> Basis {
     let mut var_status = vec![statuses[0], statuses[1], VarStatus::AT_LOWER];
-    var_status[basic_var] = VarStatus::try_basic(0).expect("one-row basis position");
+    let basic = VarStatus::try_basic(0);
+    assert!(basic.is_some(), "one-row basis position");
+    var_status[basic_var] = basic.unwrap_or(VarStatus::FIXED);
     Basis {
         basic_vars: vec![basic_var],
         var_status,

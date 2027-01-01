@@ -1,23 +1,18 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
-use crate::cuts::{CutId, RootCutCache, RoundHeurHook, ShadowCutPool};
+use crate::cuts::CutId;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
-use crate::paranoia::DebugSolution;
+use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis};
 use crate::presolve::{BlockProjectionCertData, PresolveMap};
 use crate::problem::{MipProblem, ObjSense, VarType};
-use crate::profiler::ComponentProfiler;
 pub use crate::reformulate::{
     ObjLattice, certified_lattice_optimal, detect_exact_obj_lattice, round_min_dual_to_lattice,
 };
-use crate::replay_trace::ReplayTrace;
-use crate::search::bound_chain::BoundChain;
-use crate::search::root_dual_archive::RootDualArchive;
 pub(super) use crate::search::telemetry::IncumbentTracker;
+use crate::search::tree_state::BoundChain;
 use crate::search::{BOUND_TOL, INT_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
-use crate::trace_log::TraceLog;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -31,9 +26,24 @@ pub struct SearchProblem<'a> {
     pub block_proj_cert: Option<&'a BlockProjectionCertData>,
 }
 
+/// Whether a B&B invocation is the top-level MIP solve or a nested Sub-MIP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchRole {
+    /// Top-level MIP solve (may invoke Sub-MIP heuristics and root reformulations).
+    TopLevel,
+    /// Nested Sub-MIP solve (recursion guard: no nested Sub-MIPs or heavy root stages).
+    SubMip,
+}
+
+impl SearchRole {
+    #[must_use]
+    pub const fn allows_submip(self) -> bool {
+        matches!(self, Self::TopLevel)
+    }
+}
+
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct SearchConfig {
     pub time_limit_s: f64,
     pub seed: u64,
@@ -44,16 +54,21 @@ pub struct SearchConfig {
     pub enable_heuristics: bool,
     /// Optional node cap (used by node-capped Sub-MIP heuristics such as RINS).
     pub max_nodes: Option<u64>,
-    /// Whether heavy root/periodic heuristics (Sub-MIP RINS, RENS, FJ, 1-opt polish) are enabled.
-    pub allow_submip: bool,
+    /// Whether this search is a top-level solve or a nested Sub-MIP.
+    pub role: SearchRole,
     /// Per-component ablation toggles.
     pub toggles: SolverToggles,
     /// Root LP algorithm selection policy.
     pub lp_method: LpMethod,
-    /// Opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
-    pub shadow_cut_pool: bool,
     /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
     pub initial_primal_cutoff: Option<f64>,
+}
+
+impl SearchConfig {
+    #[must_use]
+    pub const fn allows_submip(&self) -> bool {
+        self.role.allows_submip()
+    }
 }
 
 /// Output produced by the B&B engine (in original problem space).
@@ -72,49 +87,7 @@ pub struct SearchOutput {
     pub search_s: f64,
     pub trace: Vec<TraceEvent>,
     pub telemetry: SubsystemTelemetry,
-    pub replay_trace: Option<ReplayTrace>,
 }
-
-/// Arguments passed to a root cutting-plane [`CutHook`].
-pub struct CutHookArgs<'a, 'b> {
-    pub reduced: &'a MipProblem,
-    pub map: &'a PresolveMap,
-    pub lp: &'a mut LpProblem,
-    pub basis: &'a mut Basis,
-    pub primal: &'a [f64],
-    pub debug_sol: Option<&'a DebugSolution>,
-    pub lp_iters: &'a mut u64,
-    pub telemetry: &'a mut SubsystemTelemetry,
-    pub profiler: &'a mut ComponentProfiler,
-    pub best_root_cut_obj: &'a mut f64,
-    pub trace: &'a mut TraceLog<'b>,
-    pub primal_orig: Option<f64>,
-    pub is_secondary_pass: bool,
-    pub cut_budget_frac: Option<f64>,
-    pub shadow: Option<&'a mut ShadowCutPool>,
-    pub final_lp: &'a mut Option<ReusableLp>,
-    pub cut_cache: &'a mut RootCutCache,
-    pub(crate) dual_archive: &'a mut RootDualArchive,
-    pub model_generation: u64,
-    pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
-    pub(crate) min_obj_offset: f64,
-    pub use_cutoff_scope: bool,
-    pub root_lp_work: u64,
-    pub round_heur: Option<RoundHeurHook<'a>>,
-}
-
-impl std::fmt::Debug for CutHookArgs<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CutHookArgs")
-            .field("lp_iters", &self.lp_iters)
-            .field("best_root_cut_obj", &self.best_root_cut_obj)
-            .field("primal_orig", &self.primal_orig)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Optional callback hook invoked after root LP to add valid cutting planes.
-pub type CutHook<'a> = &'a mut dyn FnMut(&mut CutHookArgs<'_, '_>) -> usize;
 
 /// Single bound tightening applied on the path from root to a B&B node.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +104,15 @@ pub(super) enum BranchDir {
     Up,
 }
 
+/// Branching metadata recorded only for nodes created by a variable branch.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BranchOrigin {
+    pub(super) var: usize,
+    pub(super) dir: BranchDir,
+    pub(super) parent_lp_obj: f64,
+    pub(super) parent_frac: f64,
+}
+
 /// Open node stored in the best-first priority queue.
 #[derive(Debug, Clone)]
 pub(super) struct SearchNode {
@@ -143,11 +125,8 @@ pub(super) struct SearchNode {
     pub(super) bound_changes: BoundChain,
     /// Parent's optimal basis for warm-starting Dual Simplex (full on plunge, compact when queued).
     pub(super) basis: Option<NodeBasis>,
-    /// Branching metadata for pseudocost updates.
-    pub(super) branched_var: Option<usize>,
-    pub(super) branch_dir: BranchDir,
-    pub(super) parent_lp_obj: f64,
-    pub(super) parent_frac: f64,
+    /// Branching metadata for pseudocost updates (`None` for root, domain-fixed, or fallback nodes).
+    pub(super) origin: Option<BranchOrigin>,
 }
 
 impl SearchNode {
@@ -159,10 +138,7 @@ impl SearchNode {
             dual_bound,
             bound_changes: BoundChain::empty(),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: dual_bound,
-            parent_frac: 0.5,
+            origin: None,
         }
     }
 }
@@ -353,10 +329,12 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        branched_var: meta.record_pseudocost.then_some(meta.bvar),
-        branch_dir: BranchDir::Down,
-        parent_lp_obj: meta.parent_lp_obj,
-        parent_frac: frac_down,
+        origin: meta.record_pseudocost.then_some(BranchOrigin {
+            var: meta.bvar,
+            dir: BranchDir::Down,
+            parent_lp_obj: meta.parent_lp_obj,
+            parent_frac: frac_down,
+        }),
     };
     *next_node_id += 1;
 
@@ -376,10 +354,12 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        branched_var: meta.record_pseudocost.then_some(meta.bvar),
-        branch_dir: BranchDir::Up,
-        parent_lp_obj: meta.parent_lp_obj,
-        parent_frac: frac_up,
+        origin: meta.record_pseudocost.then_some(BranchOrigin {
+            var: meta.bvar,
+            dir: BranchDir::Up,
+            parent_lp_obj: meta.parent_lp_obj,
+            parent_frac: frac_up,
+        }),
     };
     *next_node_id += 1;
     (left, right)

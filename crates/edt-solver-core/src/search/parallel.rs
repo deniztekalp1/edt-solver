@@ -3,7 +3,7 @@ use crate::index::NodeId;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
-use crate::search::heur_outcome::maybe_run_parallel_rins;
+use crate::search::heur_schedule::maybe_run_parallel_rins;
 use crate::search::node_lp::build_node_lp_config;
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, ParallelSepCandidate, RoundParams, SlotInput, SlotStep,
@@ -56,7 +56,17 @@ fn handle_worker_failure(
                     assign_node_id(st, &mut node);
                     st.push_open_node(node);
                 }
-                _ => {}
+                SlotStepKind::Optimal {
+                    outcome:
+                        OptimalStepOutcome::LeafUnresolved(_)
+                        | OptimalStepOutcome::IntegralLeaf(_)
+                        | OptimalStepOutcome::PrunedByBound(_, _)
+                        | OptimalStepOutcome::AllIntegralUnresolved(_),
+                    ..
+                }
+                | SlotStepKind::FbbtInfeasible(_)
+                | SlotStepKind::CutoffPruned(_)
+                | SlotStepKind::LpInfeasible { .. } => {}
             }
         }
         if let Some(mut carry) = outcome.carry_next {
@@ -260,10 +270,10 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
 }
 
 fn record_step_pseudocost(st: &mut TreeState<'_, '_>, meta: StepNodeMeta, node_lp_min_obj: f64) {
-    if let Some(bvar) = meta.branched_var {
-        let gain = (node_lp_min_obj - meta.parent_lp_obj).max(0.0);
+    if let Some(origin) = meta {
+        let gain = (node_lp_min_obj - origin.parent_lp_obj).max(0.0);
         st.pseudocosts
-            .record(bvar, meta.branch_dir, gain, meta.parent_frac);
+            .record(origin.var, origin.dir, gain, origin.parent_frac);
     }
 }
 
@@ -281,7 +291,7 @@ fn merge_cutoff_pruned_step(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     depth: u32,
-    farkas: Option<crate::search::conflict_dual_tree::WorkerCutoffFarkas>,
+    farkas: Option<crate::search::conflict_dual::WorkerCutoffFarkas>,
     global_infeas: &mut bool,
 ) -> bool {
     st.record_pruned_node_weight(depth);
@@ -537,9 +547,6 @@ fn merge_virtual_slot_outcomes(
         st.metrics.telemetry.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
         st.metrics.telemetry.search.obj_prop_pruned += outcome.obj_stats.pruned;
         st.metrics.profiler.merge(&outcome.profiler);
-        if !global_infeas_triggered && st.replay.is_some() {
-            st.record_virtual_slot_replay(&mut outcome);
-        }
         st.slot_watches[slot_idx] = outcome.watches;
         let mut steps_plunged = 0u32;
         for (step_idx, step) in outcome.steps.into_iter().enumerate() {
@@ -606,7 +613,7 @@ mod tests {
         MAX_PLUNGE_ITERS, ParallelTreePool, RoundSnapshot, StaticTreeData,
     };
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
-    use crate::search::types::{BranchDir, SearchConfig, SearchProblem};
+    use crate::search::types::{SearchConfig, SearchProblem};
     use crate::toggles::SolverToggles;
     use std::sync::Arc;
 
@@ -686,10 +693,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -711,7 +717,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, threads, true, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, threads, true, trace);
         Some((prob, cfg, st))
     }
 
@@ -744,12 +750,9 @@ mod tests {
                     parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
-                    bound_changes: crate::search::bound_chain::BoundChain::empty(),
+                    bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
-                    branched_var: None,
-                    branch_dir: BranchDir::Down,
-                    parent_lp_obj: -1.5,
-                    parent_frac: 0.5,
+                    origin: None,
                 },
                 watches: WatchState::new(3),
             },
@@ -760,12 +763,9 @@ mod tests {
                     parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
-                    bound_changes: crate::search::bound_chain::BoundChain::empty(),
+                    bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
-                    branched_var: None,
-                    branch_dir: BranchDir::Up,
-                    parent_lp_obj: -1.5,
-                    parent_frac: 0.5,
+                    origin: None,
                 },
                 watches: WatchState::new(3),
             },
@@ -795,7 +795,6 @@ mod tests {
             slot_work_cap: None,
             max_plunge_nodes: MAX_PLUNGE_NODES,
             max_plunge_iters: MAX_PLUNGE_ITERS,
-            capture_replay: false,
             track_cut_activity: false,
             degenerate_slack_tol: 1e-6,
             sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
@@ -863,7 +862,6 @@ mod tests {
                 slot_work_cap: None,
                 max_plunge_nodes: MAX_PLUNGE_NODES,
                 max_plunge_iters: MAX_PLUNGE_ITERS,
-                capture_replay: false,
                 track_cut_activity: false,
                 degenerate_slack_tol: 1e-6,
                 sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,

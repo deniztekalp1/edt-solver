@@ -9,15 +9,14 @@ use crate::profiler::ComponentProfiler;
 use crate::reformulate::ObjLattice;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_dual::ExtractedCutoffDualProof;
-use crate::search::conflict_dual_tree::WorkerCutoffFarkas;
+use crate::search::conflict_dual::WorkerCutoffFarkas;
 use crate::search::fbbt::FbbtWork;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
-use crate::search::replay::WorkerReplaySnap;
 use crate::search::tree_cuts::LpEpochData;
 pub(super) use crate::search::tree_cuts::{
     ParallelSepCandidate, SepCaptureMode, maybe_capture_sep_candidate,
 };
-use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
+use crate::search::types::{Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry};
@@ -61,7 +60,6 @@ pub(super) struct RoundSnapshot {
     pub(super) slot_work_cap: Option<u64>,
     pub(super) max_plunge_nodes: usize,
     pub(super) max_plunge_iters: u64,
-    pub(super) capture_replay: bool,
     pub(super) track_cut_activity: bool,
     pub(super) degenerate_slack_tol: f64,
     pub(super) sep_capture: SepCaptureMode,
@@ -153,24 +151,7 @@ pub(super) struct RoundParams {
     pub(super) max_plunge_nodes: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct StepNodeMeta {
-    pub(super) branched_var: Option<usize>,
-    pub(super) branch_dir: BranchDir,
-    pub(super) parent_lp_obj: f64,
-    pub(super) parent_frac: f64,
-}
-
-impl StepNodeMeta {
-    pub(super) fn from_node(node: &SearchNode) -> Self {
-        Self {
-            branched_var: node.branched_var,
-            branch_dir: node.branch_dir,
-            parent_lp_obj: node.parent_lp_obj,
-            parent_frac: node.parent_frac,
-        }
-    }
-}
+pub(super) type StepNodeMeta = Option<crate::search::types::BranchOrigin>;
 
 pub(super) enum OptimalStepOutcome {
     LeafUnresolved(f64),
@@ -219,7 +200,6 @@ pub(super) struct SlotStep {
     pub(super) recovered: bool,
     pub(super) extra_lp_tel: Option<LpTelemetry>,
     pub(super) kind: SlotStepKind,
-    pub(super) replay: Option<Box<WorkerReplaySnap>>,
 }
 
 pub(super) struct VirtualSlotOutcome {
@@ -486,7 +466,6 @@ pub(super) fn dispatch_tree_round(
     let conflict_graph = st.obj_prop.conflict_graph.clone();
     let obj_cutoff = st.current_obj_cutoff(env);
     let root_cutoff_tightened = st.obj_prop.root_cutoff_tightened;
-    let capture_replay = st.replay.is_some();
     let track_cut_activity = env
         .config
         .toggles
@@ -540,7 +519,6 @@ pub(super) fn dispatch_tree_round(
         slot_work_cap: params.slot_work_cap,
         max_plunge_nodes: params.max_plunge_nodes,
         max_plunge_iters: MAX_PLUNGE_ITERS,
-        capture_replay,
         track_cut_activity,
         degenerate_slack_tol,
         sep_capture,

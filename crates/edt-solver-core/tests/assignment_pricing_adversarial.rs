@@ -56,7 +56,7 @@ fn build_configurable_assign_mip(
     for j in 0..n_jobs {
         let (lhs, rhs) = match job_sense {
             RowSense::Ge => (1.0, f64::INFINITY),
-            _ => (1.0, 1.0),
+            RowSense::Eq | RowSense::Le | RowSense::Free => (1.0, 1.0),
         };
         rows.push(ConstraintRow {
             name: format!("job_{j}"),

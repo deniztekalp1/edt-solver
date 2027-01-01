@@ -7,7 +7,6 @@ use crate::lp::{
     Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, NodeBasis, ScaledLpModel,
     remap_basis_to_epoch,
 };
-use crate::replay_trace::EpochReason;
 use crate::search::fbbt::FbbtWork;
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::{LpEpochTelemetry, LpTelemetry};
@@ -244,7 +243,6 @@ pub(super) fn apply_lp_epoch_transition(
         .saturating_add(historical_cut_bytes);
 
     st.lp_epoch = next_epoch;
-    st.start_replay_epoch(EpochReason::CutEpoch);
 
     let dt = t0.elapsed_s();
     let work_used = crate::work::current().saturating_sub(w0);
@@ -408,10 +406,11 @@ pub(super) fn maybe_capture_sep_candidate(
     best: &mut Option<ParallelSepCandidate>,
 ) {
     if snap.sep_capture != SepCaptureMode::Off
-        && opt.bound_prune_site.is_none()
-        && !opt.leaf_unresolved
+        && matches!(
+            opt.status,
+            crate::search::worker::WorkerOptStatus::Fractional
+        )
         && !opt.cut_free_fallback
-        && opt.int_orig_sol.is_none()
         && !opt.primal.is_empty()
         && !snap.primal_bound.is_some_and(|pb| {
             pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
@@ -431,7 +430,9 @@ pub(super) fn maybe_capture_sep_candidate(
                     basis: opt.basis.clone(),
                 }))
             }
-            _ => None,
+            SepCaptureMode::Off
+            | SepCaptureMode::PrimalOnly
+            | SepCaptureMode::PrimalAndGmi { .. } => None,
         };
         *best = Some(ParallelSepCandidate {
             depth,
@@ -647,7 +648,6 @@ mod tests {
     use crate::index::ColIdx;
     use crate::presolve::PresolveMap;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
-    use crate::replay_trace::{ReplayHeader, ReplayRecord, ReplayTraceConfig};
     use crate::search::node::run_serial_node_step;
     use crate::search::parallel::run_parallel_batch_step;
     use crate::search::restart::seed_root_children;
@@ -708,28 +708,7 @@ mod tests {
         )
     }
 
-    fn make_replay_header(prob: &MipProblem, seed: u64, threads: usize) -> ReplayHeader {
-        ReplayHeader {
-            schema_version: crate::replay_trace::REPLAY_TRACE_SCHEMA_VERSION,
-            instance: "epoch_test".to_string(),
-            model_fingerprint: crate::replay_trace::fingerprint_mip(prob),
-            seed,
-            threads,
-            deterministic: true,
-            node_limit: None,
-            lp_iter_limit: None,
-            work_limit: None,
-            max_bytes: ReplayTraceConfig::default().max_bytes,
-            lp_method: "auto".to_string(),
-            disabled_components: Vec::new(),
-        }
-    }
-
-    fn run_forced_epoch_solve(
-        prob: &MipProblem,
-        threads: usize,
-        with_replay: bool,
-    ) -> Option<SearchOutput> {
+    fn run_forced_epoch_solve(prob: &MipProblem, threads: usize) -> Option<SearchOutput> {
         let n = prob.num_vars();
         let map = PresolveMap {
             orig_num_vars: n,
@@ -747,10 +726,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -773,7 +751,6 @@ mod tests {
         else {
             return None;
         };
-        let replay_header = with_replay.then(|| make_replay_header(prob, cfg.seed, threads));
         let env = TreeEnv {
             orig_problem: prob,
             config: &cfg,
@@ -785,7 +762,7 @@ mod tests {
             num_workers: threads,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, threads, true, &mut trace, replay_header);
+            TreeState::from_root(*ready, threads, true, &mut trace);
         assert!(seed_root_children(
             &env,
             &mut st,
@@ -833,11 +810,11 @@ mod tests {
     }
 
     #[test]
-    fn forced_cut_epochs_emit_replay_epoch_and_are_deterministic_across_1_and_4_threads() {
+    fn forced_cut_epochs_are_deterministic_across_1_and_4_threads() {
         let prob = make_epoch_test_mip();
-        let out_1t_opt = run_forced_epoch_solve(&prob, 1, true);
-        let out_4t_a_opt = run_forced_epoch_solve(&prob, 4, true);
-        let out_4t_b_opt = run_forced_epoch_solve(&prob, 4, false);
+        let out_1t_opt = run_forced_epoch_solve(&prob, 1);
+        let out_4t_a_opt = run_forced_epoch_solve(&prob, 4);
+        let out_4t_b_opt = run_forced_epoch_solve(&prob, 4);
         assert!(out_1t_opt.is_some() && out_4t_a_opt.is_some() && out_4t_b_opt.is_some());
         let (Some(out_1t), Some(out_4t_a), Some(out_4t_b)) =
             (out_1t_opt, out_4t_a_opt, out_4t_b_opt)
@@ -879,32 +856,6 @@ mod tests {
             );
             assert!(ep.peak_live_epoch_bytes > 0);
         }
-
-        assert!(out_1t.replay_trace.is_some());
-        let Some(replay) = out_1t.replay_trace.as_ref() else {
-            return;
-        };
-        let cut_epochs: Vec<_> = replay
-            .records
-            .iter()
-            .filter_map(|ev| match ev {
-                ReplayRecord::Epoch(e) if e.reason == EpochReason::CutEpoch => Some(e),
-                _ => None,
-            })
-            .collect();
-        assert!(cut_epochs.len() >= 2);
-        assert_eq!(cut_epochs[0].num_cut_rows, 2);
-        assert_eq!(cut_epochs[1].num_cut_rows, 1);
-        assert_ne!(
-            cut_epochs[0].matrix_fingerprint,
-            cut_epochs[1].matrix_fingerprint
-        );
-        let post_epoch_nodes = replay
-            .records
-            .iter()
-            .filter(|ev| matches!(ev, ReplayRecord::NodeLp(n) if n.epoch >= cut_epochs[0].epoch))
-            .count();
-        assert!(post_epoch_nodes > 0);
     }
 
     fn install_synthetic_tree_cuts(
@@ -954,10 +905,9 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -1010,7 +960,7 @@ mod tests {
         };
         let env = test_tree_env(&prob, &cfg);
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
         assert!(seed_root_children(
             &env,
             &mut st,
@@ -1116,7 +1066,7 @@ mod tests {
                 num_workers: threads,
             };
             let (mut st, root_primal, root_basis, root_obj) =
-                TreeState::from_root(*ready, threads, true, &mut trace, None);
+                TreeState::from_root(*ready, threads, true, &mut trace);
             assert!(seed_root_children(
                 &env,
                 &mut st,

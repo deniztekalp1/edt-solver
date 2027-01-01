@@ -2,8 +2,8 @@ use crate::lp::barrier::{CentralBarrierConfig, solve_barrier_central_point};
 use crate::lp::{LpConfig, LpStatus};
 use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::diving::{DIVE_MODE_COEFF_LOCK, try_diving_heuristic};
-use crate::search::feas_jump::{FeasJumpConfig, try_feasibility_jump};
+use crate::search::diving::{DiveMode, try_diving_heuristic};
+use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{accept_root, root_heur_ctx};
@@ -188,14 +188,17 @@ fn run_central_feas_jump(
         seed: env.config.seed.wrapping_add(seed_off),
         best_min_obj: st.inc.min_obj(),
     };
-    if let Some((_obj, sol)) = try_feasibility_jump(
+    let input = FeasJumpInput::root(
         env.orig_problem,
         &st.reduced,
         &st.map,
         &iter.lean_lp,
         Some(x_cent),
-        Some(&mut iter.lean_solver),
         cfg,
+    );
+    if let Some((_obj, sol)) = try_feasibility_jump_with_bounds(
+        &input,
+        Some(&mut iter.lean_solver),
         &mut st.metrics.lp_iters,
     ) {
         tracker.accept_candidate(env, st, sol, "root:central_round");
@@ -313,7 +316,7 @@ fn try_snap_round_and_dive(
         && let Some((_obj, sol)) = try_diving_heuristic(
             &ctx,
             &mut iter.lean_solver,
-            DIVE_MODE_COEFF_LOCK,
+            DiveMode::CoeffLock,
             150,
             &mut st.metrics.lp_iters,
         )
@@ -419,7 +422,7 @@ pub(super) fn run_central_rounding_phase(
 ) {
     if restart_idx > 0
         || !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::CentralRound)
         || st.root_bound_fathoms()
         || env.budget.is_stopped()

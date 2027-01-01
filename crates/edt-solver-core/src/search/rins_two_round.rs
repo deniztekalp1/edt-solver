@@ -7,7 +7,7 @@
 use crate::index::NodeId;
 use crate::problem::VarType;
 use crate::search::BOUND_TOL;
-use crate::search::heur_outcome::{SubMipOutcome, budget_skip_outcome, fixing_rate_pct};
+use crate::search::heur_schedule::{SubMipOutcome, budget_skip_outcome, fixing_rate_pct};
 
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::submip::{
@@ -509,7 +509,7 @@ pub(super) fn run_root_rins_two_round(
 ) {
     if restart_idx != 0
         || iter.rins.strict_tried
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
     {
         return;

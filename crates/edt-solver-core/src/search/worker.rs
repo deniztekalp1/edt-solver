@@ -3,10 +3,9 @@
 use crate::cuts::CutRowObs;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::conflict::WatchState;
 use crate::search::conflict_dual::ExtractedCutoffDualProof;
-use crate::search::conflict_dual_tree::{
+use crate::search::conflict_dual::{
     WorkerCutoffFarkas, build_worker_cutoff_farkas, eval_worker_bound_prune_and_dual_proof,
 };
 use crate::search::conflict_trail::apply_node_bounds_trailed;
@@ -19,9 +18,9 @@ use crate::search::parallel_pool::{
     ObjPropStats, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
     VirtualSlotOutcome, maybe_capture_sep_candidate,
 };
-use crate::search::replay::{WorkerReplaySnap, capture_worker_replay_snap};
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::tree_state::BoundChain;
 use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
@@ -51,24 +50,30 @@ pub(super) struct BatchNodeOutcome {
     pub(super) recovered: bool,
     pub(super) extra_lp_tel: Option<LpTelemetry>,
     pub(super) result: WorkerNodeResult,
-    pub(super) replay: Option<Box<WorkerReplaySnap>>,
+}
+
+pub(super) enum WorkerOptStatus {
+    LeafUnresolved,
+    IntegralLeaf(Vec<f64>),
+    PrunedByBound {
+        site: BoundPruneSite,
+        dual_proof: Option<ExtractedCutoffDualProof>,
+    },
+    Fractional,
 }
 
 pub(super) struct OptimalNodeResult {
     pub(super) iters: u64,
     pub(super) node_lp_min_obj: f64,
     pub(super) node_safe_min_dual: f64,
-    pub(super) bound_prune_site: Option<BoundPruneSite>,
+    pub(super) status: WorkerOptStatus,
     pub(super) primal: Vec<f64>,
     pub(super) basis: Basis,
     pub(super) parent_chain: BoundChain,
     pub(super) extra_changes: Vec<BoundChange>,
-    pub(super) int_orig_sol: Option<Vec<f64>>,
     pub(super) extra_incumbent: Option<Vec<f64>>,
     pub(super) cut_obs: Option<Vec<CutRowObs>>,
-    pub(super) leaf_unresolved: bool,
     pub(super) cut_free_fallback: bool,
-    pub(super) dual_proof: Option<ExtractedCutoffDualProof>,
 }
 
 pub(super) enum WorkerNodeResult {
@@ -176,21 +181,27 @@ fn finish_worker_lp(
     {
         bound_prune_site = Some(BoundPruneSite::Other);
     }
+    let status = if let Some(site) = bound_prune_site {
+        WorkerOptStatus::PrunedByBound { site, dual_proof }
+    } else if leaf_unresolved {
+        WorkerOptStatus::LeafUnresolved
+    } else if let Some(sol) = int_orig_sol {
+        WorkerOptStatus::IntegralLeaf(sol)
+    } else {
+        WorkerOptStatus::Fractional
+    };
     WorkerNodeResult::Optimal(Box::new(OptimalNodeResult {
         iters,
         node_lp_min_obj,
         node_safe_min_dual,
+        status,
         primal: if is_cutoff { Vec::new() } else { lp_sol.primal },
         basis: lp_sol.basis,
         parent_chain,
         extra_changes,
-        bound_prune_site,
-        int_orig_sol,
         extra_incumbent,
         cut_obs,
-        leaf_unresolved,
         cut_free_fallback,
-        dual_proof,
     }))
 }
 
@@ -386,7 +397,6 @@ fn early_worker_outcome(node: SearchNode, result: WorkerNodeResult) -> BatchNode
         recovered: false,
         extra_lp_tel: None,
         result,
-        replay: None,
     }
 }
 
@@ -447,16 +457,6 @@ fn eval_node_on_worker(
     );
     profiler.record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
     let (iters, lp_sol) = (lp_out.iters, lp_out.sol);
-    let replay = env.snap.capture_replay.then(|| {
-        Box::new(capture_worker_replay_snap(
-            &node,
-            env.lp_cfg,
-            &worker.node_lb,
-            &worker.node_ub,
-            &lp_sol,
-            iters,
-        ))
-    });
     let result = classify_worker_lp_result(
         lp_sol,
         iters,
@@ -474,7 +474,6 @@ fn eval_node_on_worker(
         recovered: lp_out.recovered,
         extra_lp_tel: lp_out.extra_tel,
         result,
-        replay,
     }
 }
 
@@ -518,7 +517,6 @@ pub(super) fn eval_virtual_slot(
                     node,
                     budget_throttled: true,
                 },
-                replay: None,
             });
             break;
         };
@@ -529,7 +527,7 @@ pub(super) fn eval_virtual_slot(
         };
         let rem_work_cap = snap.slot_work_cap.map(|cap| cap.saturating_sub(slot_work));
         let mut step_work = 0u64;
-        let mut outcome = {
+        let outcome = {
             let _collect = crate::work::WorkCollect::with_limit(&mut step_work, rem_work_cap);
             eval_node_on_worker(
                 node,
@@ -540,9 +538,6 @@ pub(super) fn eval_virtual_slot(
                 (&mut slot_epoch_tel, &mut slot_obj_stats),
             )
         };
-        if let Some(ref mut r) = outcome.replay {
-            r.step_work = step_work;
-        }
         slot_work = slot_work.saturating_add(step_work);
         let bq_mark = ProfileMark::start();
         if let WorkerNodeResult::Optimal(ref opt) = outcome.result {

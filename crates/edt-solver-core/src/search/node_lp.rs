@@ -5,16 +5,16 @@ use crate::lp::{
     solve_lp_dualized,
 };
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::parallel_pool::{
-    OptimalStepOutcome, RoundSnapshot, SlotStep, SlotStepKind, StaticTreeData, StepNodeMeta,
+    OptimalStepOutcome, RoundSnapshot, SlotStep, SlotStepKind, StaticTreeData,
 };
 use crate::search::restart::{pop_adaptive_serial_node, push_domain_fixed_child};
 use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{
     record_basis_migration_tel, resolve_node_basis_for_epoch, try_cut_free_fallback,
 };
+use crate::search::tree_state::BoundChain;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, make_branch_children, select_plunge_branch_var,
 };
@@ -317,7 +317,6 @@ pub(super) fn convert_node_outcome(
     let node_id = outcome.node.id;
     let recovered = outcome.recovered;
     let extra_lp_tel = outcome.extra_lp_tel;
-    let replay = outcome.replay;
     let (iters, kind, dive) = match outcome.result {
         WorkerNodeResult::FbbtInfeasible => (0, SlotStepKind::FbbtInfeasible(outcome.node), None),
         WorkerNodeResult::CutoffPruned { iters, farkas } => {
@@ -358,10 +357,11 @@ pub(super) fn convert_node_outcome(
             None,
         ),
         WorkerNodeResult::Optimal(mut opt) => {
-            let mut meta = StepNodeMeta::from_node(&outcome.node);
-            if opt.cut_free_fallback {
-                meta.branched_var = None;
-            }
+            let meta = if opt.cut_free_fallback {
+                None
+            } else {
+                outcome.node.origin
+            };
             let cut_obs = opt.cut_obs.take();
             let (opt_out, dive) =
                 classify_optimal_step(node_id, depth, *opt, node_bounds, static_data, snap);
@@ -385,7 +385,6 @@ pub(super) fn convert_node_outcome(
             recovered,
             extra_lp_tel,
             kind,
-            replay,
         },
         dive,
     )
@@ -402,37 +401,39 @@ fn classify_optimal_step(
     snap: &RoundSnapshot,
 ) -> (ClassifiedOpt, Option<SearchNode>) {
     let (iters, lp_obj, extra_inc) = (opt.iters, opt.node_lp_min_obj, opt.extra_incumbent);
-    if opt.leaf_unresolved {
-        return (
-            (
-                iters,
-                lp_obj,
-                extra_inc,
-                OptimalStepOutcome::LeafUnresolved(opt.node_safe_min_dual),
-            ),
-            None,
-        );
+    match opt.status {
+        crate::search::worker::WorkerOptStatus::LeafUnresolved => {
+            return (
+                (
+                    iters,
+                    lp_obj,
+                    extra_inc,
+                    OptimalStepOutcome::LeafUnresolved(opt.node_safe_min_dual),
+                ),
+                None,
+            );
+        }
+        crate::search::worker::WorkerOptStatus::IntegralLeaf(orig_sol) => {
+            return (
+                (
+                    iters,
+                    lp_obj,
+                    extra_inc,
+                    OptimalStepOutcome::IntegralLeaf(orig_sol),
+                ),
+                None,
+            );
+        }
+        crate::search::worker::WorkerOptStatus::PrunedByBound { site, dual_proof } => {
+            let out = OptimalStepOutcome::PrunedByBound(site, dual_proof);
+            return ((iters, lp_obj, extra_inc, out), None);
+        }
+        crate::search::worker::WorkerOptStatus::Fractional => {}
     }
-    if let Some(orig_sol) = opt.int_orig_sol {
-        return (
-            (
-                iters,
-                lp_obj,
-                extra_inc,
-                OptimalStepOutcome::IntegralLeaf(orig_sol),
-            ),
-            None,
-        );
-    }
-    let prune_site = opt.bound_prune_site.or_else(|| {
-        snap.primal_bound
-            .is_some_and(|pb| {
-                pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
-            })
-            .then_some(BoundPruneSite::LpOpt)
-    });
-    if let Some(site) = prune_site {
-        let out = OptimalStepOutcome::PrunedByBound(site, opt.dual_proof);
+    if snap.primal_bound.is_some_and(|pb| {
+        pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
+    }) {
+        let out = OptimalStepOutcome::PrunedByBound(BoundPruneSite::LpOpt, None);
         return ((iters, lp_obj, extra_inc, out), None);
     }
     let Some(bvar) = select_plunge_branch_var(
@@ -474,8 +475,9 @@ fn classify_optimal_step(
     );
     left.id = NodeId(0);
     right.id = NodeId(0);
-    let down_better = snap.pseudocosts.avg_down(bvar) * left.parent_frac
-        <= snap.pseudocosts.avg_up(bvar) * right.parent_frac;
+    let frac_down = (branch_meta.x_val - branch_meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
+    let down_better = snap.pseudocosts.avg_down(bvar) * frac_down
+        <= snap.pseudocosts.avg_up(bvar) * (1.0 - frac_down);
     let (dive_child, sibling) = if down_better {
         (left, right)
     } else {

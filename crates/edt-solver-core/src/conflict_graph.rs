@@ -64,7 +64,7 @@ impl BinLit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConflictScope {
     Global,
-    #[allow(dead_code)]
+    #[cfg(test)]
     CutoffDependent,
 }
 
@@ -227,7 +227,7 @@ impl BinaryConflictGraph {
         true
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn add_implication(&mut self, from: BinLit, to: BinLit) -> bool {
         self.add_conflict(from, to.negated())
     }

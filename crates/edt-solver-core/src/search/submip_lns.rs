@@ -1,15 +1,18 @@
 //! RENS infeasibility retry, Crossover LNS, and root-LP-scaled sub-MIP iteration caps.
 
-use super::rins_relax::{
-    det_tie_hash, max_finite_rc, rc_release_term, relax_rins_binaries_to_free_pct, unfix_top_scored,
-};
 use super::{
     LARGE_PARENT_MAX_NODES, SubMipBudgetMode, SubMipCaps, SubMipOutcome, SubMipReq,
     budget_skip_outcome, can_scan_neighborhood, compact_submip_for_parent, fixing_rate_pct,
     is_large_parent, large_parent_lp_cap, large_parent_passes_screen, rens_caps, rins_caps,
     solve_compact_submip,
 };
+use super::{
+    det_tie_hash, max_finite_rc, rc_release_term, relax_rins_binaries_to_free_pct, unfix_top_scored,
+};
+use crate::index::ColIdx;
 use crate::problem::VarType;
+use crate::problem::{ConstraintRow, MipProblem, Variable};
+use crate::row_activity::{RowActivity, scan_col_idx};
 use crate::search::BOUND_TOL;
 use crate::stats::{HeurOutcome, LpTelemetry};
 
@@ -478,6 +481,337 @@ pub(in crate::search) fn try_crossover_submip(
         local_lp_iter_cap: Some(local_lp_cap),
     };
     solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
+}
+
+const PROP_MAX_PASSES: usize = 6;
+const PROP_ACT_LIMIT: f64 = 1e12;
+const PROP_FEAS_TOL: f64 = 1e-5;
+
+#[derive(Clone, Copy)]
+pub(super) struct CompactPropBudget {
+    pub(super) max_passes: usize,
+    pub(super) max_entry_visits: usize,
+}
+
+impl CompactPropBudget {
+    pub(super) const STANDARD: Self = Self {
+        max_passes: PROP_MAX_PASSES,
+        max_entry_visits: usize::MAX,
+    };
+}
+
+pub(in crate::search) struct CompactSubMip {
+    pub(in crate::search) mip: MipProblem,
+    pub(super) sub_to_red: Vec<usize>,
+    pub(super) fixed_vals: Vec<f64>,
+}
+
+impl CompactSubMip {
+    pub(in crate::search) fn expand(&self, sub_sol: &[f64]) -> Vec<f64> {
+        let mut out = self.fixed_vals.clone();
+        for (&red_j, &val) in self.sub_to_red.iter().zip(sub_sol.iter()) {
+            out[red_j] = val;
+        }
+        out
+    }
+}
+
+#[inline]
+fn apply_tighten_bound(
+    is_int: bool,
+    tighten_ub: bool,
+    lb: &mut f64,
+    ub: &mut f64,
+    cand: f64,
+) -> Option<bool> {
+    if tighten_ub {
+        let b = if is_int { (cand + 1e-6).floor() } else { cand };
+        if b < *lb - PROP_FEAS_TOL {
+            return None;
+        }
+        let b = b.max(*lb);
+        let signif = b - *lb <= BOUND_TOL
+            || is_int
+            || !ub.is_finite()
+            || (*ub - b) > 1e-4 * (1.0 + ub.abs());
+        if b < *ub - 1e-7 && signif {
+            *ub = b;
+            return Some(true);
+        }
+    } else {
+        let b = if is_int { (cand - 1e-6).ceil() } else { cand };
+        if b > *ub + PROP_FEAS_TOL {
+            return None;
+        }
+        let b = b.min(*ub);
+        let signif = *ub - b <= BOUND_TOL
+            || is_int
+            || !lb.is_finite()
+            || (b - *lb) > 1e-4 * (1.0 + lb.abs());
+        if b > *lb + 1e-7 && signif {
+            *lb = b;
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn tighten_from_side(
+    row: &ConstraintRow,
+    act: RowActivity,
+    is_rhs: bool,
+    is_int: &[bool],
+    lb: &mut [f64],
+    ub: &mut [f64],
+) -> Option<usize> {
+    let (bound, fin_act, inf_cnt) = if is_rhs {
+        (row.rhs, act.fin_min, act.inf_min)
+    } else {
+        (row.lhs, act.fin_max, act.inf_max)
+    };
+    if !bound.is_finite()
+        || inf_cnt > 1
+        || !fin_act.is_finite()
+        || fin_act.abs() > PROP_ACT_LIMIT
+        || bound.abs() > PROP_ACT_LIMIT
+    {
+        return Some(0);
+    }
+    let mut changed = 0usize;
+    for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
+        let c = col.as_usize();
+        if a.abs() <= 1e-9 || ub[c] - lb[c] <= BOUND_TOL {
+            continue;
+        }
+        let rest = if is_rhs {
+            act.min_without(a, lb[c], ub[c])
+        } else {
+            act.max_without(a, lb[c], ub[c])
+        };
+        let Some(rest) = rest else {
+            continue;
+        };
+        let cand = (bound - rest) / a;
+        if cand.is_finite()
+            && apply_tighten_bound(is_int[c], (a > 0.0) == is_rhs, &mut lb[c], &mut ub[c], cand)?
+        {
+            changed += 1;
+        }
+    }
+    Some(changed)
+}
+
+pub(super) fn propagate_submip_bounds(
+    reduced: &MipProblem,
+    lb: &mut [f64],
+    ub: &mut [f64],
+    budget: CompactPropBudget,
+) -> Result<(), HeurOutcome> {
+    let is_int: Vec<bool> = reduced
+        .vars
+        .iter()
+        .map(|v| matches!(v.var_type, VarType::Binary | VarType::Integer))
+        .collect();
+    let mut entry_visits = 0usize;
+
+    for _pass in 0..budget.max_passes {
+        let mut changed = 0usize;
+        for row in &reduced.rows {
+            if budget.max_entry_visits < usize::MAX {
+                let next = entry_visits.saturating_add(row.cols.len());
+                if entry_visits >= budget.max_entry_visits || next > budget.max_entry_visits {
+                    return Ok(());
+                }
+                entry_visits = next;
+            }
+            let act = scan_col_idx(&row.cols, &row.vals, lb, ub);
+            if (act.inf_max == 0 && row.lhs.is_finite() && act.fin_max < row.lhs - PROP_FEAS_TOL)
+                || (act.inf_min == 0
+                    && row.rhs.is_finite()
+                    && act.fin_min > row.rhs + PROP_FEAS_TOL)
+            {
+                return Err(HeurOutcome::Infeasible);
+            }
+            let Some(rhs_chg) = tighten_from_side(row, act, true, &is_int, lb, ub) else {
+                return Err(HeurOutcome::Infeasible);
+            };
+            changed += rhs_chg;
+            if rhs_chg == 0 {
+                let Some(lhs_chg) = tighten_from_side(row, act, false, &is_int, lb, ub) else {
+                    return Err(HeurOutcome::Infeasible);
+                };
+                changed += lhs_chg;
+            }
+        }
+        if changed == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn build_compact_rows(
+    reduced: &MipProblem,
+    red_to_sub: &[usize],
+    fixed_vals: &[f64],
+    prop_lb: &[f64],
+    prop_ub: &[f64],
+    max_active_rows: usize,
+) -> Result<Vec<ConstraintRow>, HeurOutcome> {
+    let mut rows = Vec::new();
+    let mut remaining = crate::search::submip::MAX_COMPACT_NNZ;
+    for row in &reduced.rows {
+        let (mut fixed_act, mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut rem_min_inf, mut rem_max_inf) = (false, false);
+        let (mut cols, mut vals) = (Vec::new(), Vec::new());
+        for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
+            let c = col.as_usize();
+            let sub_c = red_to_sub[c];
+            if sub_c == usize::MAX {
+                fixed_act += a * fixed_vals[c];
+            } else {
+                cols.push(ColIdx(sub_c as u32));
+                vals.push(a);
+                let (lo_x, hi_x) = if a >= 0.0 {
+                    (prop_lb[c], prop_ub[c])
+                } else {
+                    (prop_ub[c], prop_lb[c])
+                };
+                if lo_x.is_finite() {
+                    rem_min += a * lo_x;
+                } else {
+                    rem_min_inf = true;
+                }
+                if hi_x.is_finite() {
+                    rem_max += a * hi_x;
+                } else {
+                    rem_max_inf = true;
+                }
+            }
+        }
+        let lhs = if row.lhs.is_finite() {
+            row.lhs - fixed_act
+        } else {
+            f64::NEG_INFINITY
+        };
+        let rhs = if row.rhs.is_finite() {
+            row.rhs - fixed_act
+        } else {
+            f64::INFINITY
+        };
+        if cols.is_empty() {
+            if (lhs.is_finite() && lhs > PROP_FEAS_TOL) || (rhs.is_finite() && rhs < -PROP_FEAS_TOL)
+            {
+                return Err(HeurOutcome::Infeasible);
+            }
+            continue;
+        }
+        let lhs_red = !lhs.is_finite() || (!rem_min_inf && rem_min >= lhs - 1e-7);
+        let rhs_red = !rhs.is_finite() || (!rem_max_inf && rem_max <= rhs + 1e-7);
+        if lhs_red && rhs_red {
+            continue;
+        }
+        if rows.len() >= max_active_rows {
+            return Err(HeurOutcome::CompactCapExceeded);
+        }
+        remaining = remaining
+            .checked_sub(cols.len())
+            .ok_or(HeurOutcome::CompactCapExceeded)?;
+        rows.push(ConstraintRow {
+            name: row.name.clone(),
+            sense: row.sense,
+            lhs,
+            rhs,
+            cols,
+            vals,
+        });
+    }
+    Ok(rows)
+}
+
+pub(in crate::search) fn build_compact_rins_submip(
+    reduced: &MipProblem,
+    lb: &[f64],
+    ub: &[f64],
+    max_free_vars: usize,
+    max_active_rows: usize,
+) -> Result<CompactSubMip, HeurOutcome> {
+    build_compact_rins_submip_budgeted(
+        reduced,
+        lb,
+        ub,
+        max_free_vars,
+        max_active_rows,
+        CompactPropBudget::STANDARD,
+    )
+}
+
+pub(super) fn build_compact_rins_submip_budgeted(
+    reduced: &MipProblem,
+    lb: &[f64],
+    ub: &[f64],
+    max_free_vars: usize,
+    max_active_rows: usize,
+    budget: CompactPropBudget,
+) -> Result<CompactSubMip, HeurOutcome> {
+    let (mut prop_lb, mut prop_ub) = (lb.to_vec(), ub.to_vec());
+    propagate_submip_bounds(reduced, &mut prop_lb, &mut prop_ub, budget)?;
+
+    let n = reduced.num_vars();
+    let (mut red_to_sub, mut sub_to_red, mut fixed_vals) =
+        (vec![usize::MAX; n], Vec::new(), vec![0.0_f64; n]);
+    let (mut vars, mut obj_offset) = (Vec::new(), reduced.obj_offset);
+
+    for j in 0..n {
+        if prop_lb[j].is_finite()
+            && prop_ub[j].is_finite()
+            && (prop_ub[j] - prop_lb[j]) <= BOUND_TOL
+        {
+            let v = prop_lb[j];
+            fixed_vals[j] = v;
+            obj_offset += reduced.vars[j].obj * v;
+        } else {
+            let sub_j = sub_to_red.len();
+            if sub_j >= max_free_vars {
+                return Err(HeurOutcome::CompactCapExceeded);
+            }
+            red_to_sub[j] = sub_j;
+            sub_to_red.push(j);
+            let orig_v = &reduced.vars[j];
+            vars.push(Variable {
+                name: orig_v.name.clone(),
+                var_type: orig_v.var_type,
+                lb: prop_lb[j],
+                ub: prop_ub[j],
+                obj: orig_v.obj,
+            });
+        }
+    }
+    if sub_to_red.is_empty() || !obj_offset.is_finite() {
+        return Err(HeurOutcome::SkippedNoDisagreement);
+    }
+
+    let rows = build_compact_rows(
+        reduced,
+        &red_to_sub,
+        &fixed_vals,
+        &prop_lb,
+        &prop_ub,
+        max_active_rows,
+    )?;
+    let mip = MipProblem::new(
+        reduced.name.clone(),
+        reduced.obj_name.clone(),
+        reduced.obj_sense,
+        obj_offset,
+        vars,
+        rows,
+    );
+    Ok(CompactSubMip {
+        mip,
+        sub_to_red,
+        fixed_vals,
+    })
 }
 
 #[cfg(test)]

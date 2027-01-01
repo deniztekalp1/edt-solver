@@ -142,9 +142,12 @@ fn last_inc_source(trace: &[TraceEvent]) -> String {
     trace
         .iter()
         .rev()
-        .find_map(|ev| match ev {
-            TraceEvent::Incumbent { source, .. } => source.clone(),
-            _ => None,
+        .find_map(|ev| {
+            if let TraceEvent::Incumbent { source, .. } = ev {
+                source.clone()
+            } else {
+                None
+            }
         })
         .unwrap_or_else(|| "-".to_string())
 }
