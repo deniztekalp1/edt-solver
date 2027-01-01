@@ -41,7 +41,7 @@ pub(super) fn substitute_binary_forcing_eqs(st: &mut PresolveState<'_>, budget: 
     let Some((first_i, plan0)) = first_plan else {
         return false;
     };
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return false;
     };
     apply_binary_forcing_eq(st, first_i, &plan0, &mut col_rows);
@@ -76,7 +76,7 @@ fn detect_binary_forcing_eq(st: &PresolveState<'_>, i: usize) -> Option<BinaryFo
     let (mut fixed_shift, mut min_all, mut max_all) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut active: Vec<(usize, f64)> = Vec::new();
     for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
@@ -157,10 +157,10 @@ fn apply_binary_forcing_eq(
         if st.substituted[k] || st.is_fixed(k) {
             continue;
         }
-        let terms = if slope.abs() > 1e-13 {
-            vec![(plan.bin_col, slope)]
-        } else {
+        let terms = if slope == 0.0 {
             Vec::new()
+        } else {
+            vec![(plan.bin_col, slope)]
         };
         st.commit_linear_sub(
             row_idx,
@@ -192,7 +192,7 @@ pub(super) fn substitute_implied_free_cols(st: &mut PresolveState<'_>, budget: B
     let Some(first_i) = start_row else {
         return false;
     };
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return false;
     };
     let mut row_acts: Vec<Option<RowActivity>> = vec![None; m];
@@ -239,7 +239,7 @@ fn select_implied_free_pivot(
     let mut unfixed_cols = Vec::with_capacity(MAX_AGG_ROW_LEN);
     let (mut row_max_abs, mut fixed_shift) = (0.0_f64, 0.0_f64);
     for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
@@ -489,7 +489,7 @@ fn apply_implied_free_sub(
         .zip(st.row_vals[i].iter())
         .enumerate()
         .filter_map(|(p, (&k, &a_k))| {
-            (p != piv_pos && a_k.abs() > 1e-13 && !st.substituted[k] && !st.is_fixed(k))
+            (p != piv_pos && a_k != 0.0 && !st.substituted[k] && !st.is_fixed(k))
                 .then_some((k, -a_k / a_j))
         })
         .collect();
@@ -526,7 +526,7 @@ pub(super) fn eliminate_parallel_cols(st: &mut PresolveState<'_>, budget: Budget
             continue;
         }
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+            if a == 0.0 || st.substituted[j] || st.is_fixed(j) {
                 continue;
             }
             push_unique_entry(&mut col_entries[j], i, a, &mut col_dup[j]);

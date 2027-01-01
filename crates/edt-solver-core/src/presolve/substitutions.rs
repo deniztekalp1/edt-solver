@@ -29,7 +29,7 @@ pub(super) fn substitute_two_var_equalities(
     let Some(start_row) = start_row else {
         return PassResult::Unchanged;
     };
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return PassResult::Unchanged;
     };
     let mut changed = false;
@@ -61,7 +61,7 @@ fn select_two_var_sub(
 ) -> Option<(usize, usize, f64, f64)> {
     let (mut unfixed, mut unfixed_cnt, mut shift) = ([(0usize, 0.0_f64); 2], 0usize, 0.0_f64);
     for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
@@ -150,7 +150,7 @@ fn compute_col_deg_capped(st: &PresolveState<'_>, budget: Budget) -> Option<Vec<
             continue;
         }
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-            if a.abs() > 1e-13 && !st.substituted[j] {
+            if a != 0.0 && !st.substituted[j] {
                 col_deg[j] = col_deg[j].saturating_add(1).min(2);
             }
         }
@@ -219,7 +219,7 @@ fn select_singleton_pivot(
         if !st.substituted[j] {
             let abs_a = a.abs();
             row_max_abs = row_max_abs.max(abs_a);
-            if abs_a > 1e-13 {
+            if a != 0.0 {
                 row_min_abs = row_min_abs.min(abs_a);
                 row_has_non_int |= !matches!(st.var_types[j], VarType::Binary | VarType::Integer);
             }
@@ -294,7 +294,7 @@ fn is_exact_int_singleton_pivot(
         return false;
     }
     for (p2, (&k, &a_k)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if p2 == pos || a_k.abs() <= 1e-13 || st.substituted[k] {
+        if p2 == pos || a_k == 0.0 || st.substituted[k] {
             continue;
         }
         let ratio = a_k / a_j;
@@ -327,7 +327,7 @@ fn fold_singleton_row_pivot(
     }
     let mut sub_terms = Vec::with_capacity(st.row_cols[i].len());
     for (&k, &a_k) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a_k.abs() <= 1e-13 || st.substituted[k] {
+        if a_k == 0.0 || st.substituted[k] {
             continue;
         }
         if obj_scale != 0.0 {
@@ -558,7 +558,7 @@ fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<Dou
         }
         let (has_lhs, has_rhs) = (st.row_lhs[i].is_finite(), st.row_rhs[i].is_finite());
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) || cnt[0][j] == u8::MAX {
+            if a == 0.0 || st.substituted[j] || st.is_fixed(j) || cnt[0][j] == u8::MAX {
                 continue;
             }
             if st.var_types[j] != VarType::Continuous || (has_lhs && has_rhs) {
@@ -613,7 +613,7 @@ fn collect_doubleton_locks(st: &PresolveState<'_>, budget: Budget) -> Option<Dou
         }
         for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
             let ci_u32 = col_to_cand[j];
-            if ci_u32 == u32::MAX || a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+            if ci_u32 == u32::MAX || a == 0.0 || st.substituted[j] || st.is_fixed(j) {
                 continue;
             }
             let ci = ci_u32 as usize;
@@ -813,7 +813,7 @@ fn apply_doubleton_sub(
         .iter()
         .zip(st.row_vals[r_sub].iter())
         .filter_map(|(&k, &a_k)| {
-            (k != elim && a_k.abs() > 1e-13 && !st.substituted[k]).then_some((k, -a_k / a_sub))
+            (k != elim && a_k != 0.0 && !st.substituted[k]).then_some((k, -a_k / a_sub))
         })
         .collect();
     st.witness_linear_sub(elim, offset, &sub_terms, "presolve_doubleton_ineq");
@@ -846,12 +846,16 @@ fn apply_doubleton_sub(
         }
         for &(k, w_k) in &sub_terms {
             let add_k = coeff_e * w_k;
-            if add_k.abs() <= 1e-13 {
+            if add_k == 0.0 {
                 continue;
             }
             if let Some(pos_k) = st.row_cols[r_t].iter().position(|&c| c == k) {
-                let merged = st.row_vals[r_t][pos_k] + add_k;
-                if merged.abs() <= 1e-13 {
+                let old_v = st.row_vals[r_t][pos_k];
+                let merged = old_v + add_k;
+                if merged == 0.0
+                    || (old_v != 0.0
+                        && st.is_safe_merged_zero(k, merged, old_v.abs().max(add_k.abs())))
+                {
                     st.row_cols[r_t].swap_remove(pos_k);
                     st.row_vals[r_t].swap_remove(pos_k);
                 } else {
@@ -935,5 +939,126 @@ mod tests {
         assert!(pre.stats.coeffs_tightened >= 1);
         let out = solve_mip(&prob, &SolveConfig::default());
         assert!((out.stats.primal_bound.unwrap_or(f64::NAN) - (-110.0)).abs() < 1e-6);
+    }
+
+    fn assert_tiny_coeff_opt(prob: &MipProblem, witness: Vec<f64>, expected_obj: f64, label: &str) {
+        let out = solve_mip(
+            prob,
+            &SolveConfig {
+                debug_solution: Some(DebugSolution::new(witness, 1e-6)),
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(
+            out.stats.status,
+            crate::stats::SolveStatus::Optimal,
+            "{label}"
+        );
+        assert!(
+            (out.stats.primal_bound.unwrap_or(f64::NAN) - expected_obj).abs() <= 1e-5,
+            "{label}: expected {expected_obj}, got {:?}",
+            out.stats.primal_bound
+        );
+    }
+
+    #[test]
+    fn tiny_coeff_large_range_is_preserved_across_presolve_passes() {
+        let mk_cont = |name: &str, ub: f64, obj: f64| Variable {
+            name: name.into(),
+            var_type: VarType::Continuous,
+            lb: 0.0,
+            ub,
+            obj,
+        };
+        let mk_bin = |name: &str, obj: f64| Variable {
+            name: name.into(),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+
+        let clique_prob = MipProblem::new(
+            "tiny_coeff_clique".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_cont("x0", 1e13, 0.0),
+                mk_bin("z1", -2.0),
+                mk_bin("z2", -3.0),
+            ],
+            vec![ConstraintRow {
+                name: "r0".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                vals: vec![-1e-13, 1.0, 1.0],
+            }],
+        );
+        assert_tiny_coeff_opt(&clique_prob, vec![1e13, 1.0, 1.0], -5.0, "clique");
+
+        let gf2_prob = MipProblem::new(
+            "tiny_coeff_gf2".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_cont("x0", 1e13, 0.0),
+                mk_bin("z1", -1.0),
+                mk_bin("z2", 1.0),
+            ],
+            vec![
+                ConstraintRow {
+                    name: "e0".into(),
+                    sense: RowSense::Eq,
+                    lhs: 1.0,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2)],
+                    vals: vec![1e-13, 2.0, 2.0],
+                },
+                ConstraintRow {
+                    name: "e1".into(),
+                    sense: RowSense::Eq,
+                    lhs: 1.0,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1e-13, 2.0],
+                },
+            ],
+        );
+        assert_tiny_coeff_opt(&gf2_prob, vec![1e13, 0.0, 0.0], 0.0, "gf2");
+
+        let fbbt_prob = MipProblem::new(
+            "tiny_coeff_fbbt".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                mk_cont("x0", 1e10, 0.0),
+                mk_cont("x1", 20.0, -3.0),
+                mk_bin("z", 1.0),
+            ],
+            vec![
+                ConstraintRow {
+                    name: "r0".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![-1e-13, 0.001],
+                },
+                ConstraintRow {
+                    name: "r1".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 2.0,
+                    cols: vec![ColIdx(1), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        assert_tiny_coeff_opt(&fbbt_prob, vec![1e10, 1.0, 0.0], -3.0, "fbbt");
     }
 }

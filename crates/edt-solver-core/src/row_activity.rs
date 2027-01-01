@@ -361,7 +361,7 @@ pub fn scan_col_idx(
 ) -> RowActivity {
     let mut act = RowActivity::default();
     for (&col, &a) in cols.iter().zip(vals.iter()) {
-        if a.abs() > 1e-12 {
+        if a != 0.0 {
             let j = col.as_usize();
             act.add_term(a, lb[j], ub[j]);
         }

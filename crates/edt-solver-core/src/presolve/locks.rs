@@ -592,7 +592,7 @@ pub(super) fn apply_vub_dual_aggregation(st: &mut PresolveState<'_>, budget: Bud
     let Some(locks) = compute_var_locks(st, budget) else {
         return false;
     };
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 0.0, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return false;
     };
     let (n, m, obj_sign) = (st.num_vars(), st.active_rows.len(), st.obj_sign());

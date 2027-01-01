@@ -300,7 +300,7 @@ fn apply_probed_substitutions(
     subs: &[(usize, usize, f64, f64)],
     budget: Budget,
 ) -> bool {
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return false;
     };
     let mut changed = false;
@@ -396,7 +396,15 @@ fn apply_probe_lifts(st: &mut PresolveState<'_>, lifts: &[ProbeLift]) -> bool {
             continue;
         }
         let sign = if l.is_le == l.branch_one { 1.0 } else { -1.0 };
-        st.row_vals[l.row][l.pos] += sign * l.slack;
+        let col = st.row_cols[l.row][l.pos];
+        let old_v = st.row_vals[l.row][l.pos];
+        let new_v = old_v + sign * l.slack;
+        st.row_vals[l.row][l.pos] = if st.is_safe_merged_zero(col, new_v, old_v.abs().max(l.slack))
+        {
+            0.0
+        } else {
+            new_v
+        };
         if !l.branch_one {
             let bound = if l.is_le {
                 &mut st.row_rhs[l.row]

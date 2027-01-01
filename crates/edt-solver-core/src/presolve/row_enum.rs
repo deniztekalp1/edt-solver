@@ -65,7 +65,7 @@ fn extract_row_bin_slice(st: &PresolveState<'_>, i: usize) -> Option<RowBinSlice
     let (mut min_rest, mut max_rest, mut inf_min_rest, mut inf_max_rest) = (0.0, 0.0, false, false);
 
     for (pos, (&j, &a)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
@@ -405,7 +405,7 @@ fn extract_gf2_system(st: &PresolveState<'_>) -> Result<Option<Gf2System>, ()> {
 fn extract_row_parity(st: &PresolveState<'_>, i: usize, b: f64) -> Option<(Vec<usize>, bool)> {
     let (mut rhs_odd, mut odd_cols) = (((b.round() as i64) & 1) != 0, Vec::new());
     for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
-        if a.abs() <= 1e-12 {
+        if a == 0.0 {
             continue;
         }
         if st.substituted[j] || a.abs() > 1e12 || (a - a.round()).abs() > 1e-9 {

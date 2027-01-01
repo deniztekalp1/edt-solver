@@ -19,7 +19,7 @@ fn unfixed_row_terms<'a>(
         .iter()
         .copied()
         .zip(st.row_vals[i].iter().copied())
-        .filter(|&(j, a)| a.abs() > 1e-13 && !st.substituted[j] && !st.is_fixed(j))
+        .filter(|&(j, a)| a != 0.0 && !st.substituted[j] && !st.is_fixed(j))
 }
 
 #[inline]
@@ -30,7 +30,7 @@ fn visit_row_terms(
 ) -> Option<f64> {
     let mut shift = 0.0_f64;
     for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
@@ -142,7 +142,7 @@ fn propagate_fbbt_dirty_queue(
 ) -> (PassResult, bool) {
     let cur_m = st.active_rows.len();
     if col_rows_cache.is_none() {
-        let Some(built) = st.build_col_incidence_budgeted(usize::MAX, 0.0, budget) else {
+        let Some(built) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
             return (PassResult::Unchanged, false);
         };
         *col_rows_cache = Some(built);
@@ -573,7 +573,7 @@ pub(super) fn run_sparsify(st: &mut PresolveState<'_>, budget: Budget) -> PassRe
     if m < 2 || n == 0 {
         return PassResult::Unchanged;
     }
-    let Some(col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return PassResult::Unchanged;
     };
     let mut eq_rows = Vec::new();
@@ -740,7 +740,7 @@ fn try_cancel_row_with_eq(
     let (val_buf, mark) = (&mut scratch.val_buf, &mut scratch.mark);
     let mut max_orig_abs = 0.0_f64;
     for (&j, &a) in st.row_cols[target_r].iter().zip(&st.row_vals[target_r]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if mark[j] == stamp {

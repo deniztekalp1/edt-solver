@@ -222,7 +222,7 @@ fn dedup_row_terms(unfixed: &mut Vec<(usize, f64)>) {
         let (c, a) = unfixed[idx];
         if w > 0 && unfixed[w - 1].0 == c {
             unfixed[w - 1].1 += a;
-            if unfixed[w - 1].1.abs() <= 1e-13 {
+            if unfixed[w - 1].1 == 0.0 {
                 w -= 1;
             }
         } else {
@@ -780,7 +780,7 @@ fn substitute_scc_equivalences(
     if equivs.is_empty() {
         return false;
     }
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return false;
     };
     let mut changed = false;
