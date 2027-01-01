@@ -13,12 +13,15 @@ use crate::search::symmetry_detect::detect_structural_symmetries;
 use crate::search::symmetry_model::{
     BlockFamily, VerifiedInvolution, build_symmetry_model, propagate_lex_pair,
 };
+use crate::search::symmetry_orbit_fix::apply_packing_stabilizer_orbit_fixing;
 use crate::search::symmetry_orbitope::{
     apply_root_orbitope_fixings, orbitopal_fixing_pass, orbitope_cuts_debug_sol,
 };
-use crate::search::symmetry_remap::RemappedOrbitope;
+use crate::search::symmetry_remap::{
+    LexPairConstraint, RemappedLexPair, RemappedOrbitope, propagate_lex_constraints,
+};
 use crate::search::symmetry_verify::{
-    detect_interchangeable_orbits, verify_debug_sol_under_symmetries,
+    DetectedSymmetries, detect_interchangeable_orbits, verify_debug_sol_under_symmetries,
 };
 use crate::search::types::BoundChange;
 use std::collections::BTreeSet;
@@ -32,6 +35,8 @@ pub(super) struct SymmetryData {
     /// Disjoint `S_m` block families enforced by static lex-leader `B_p >=_lex B_q` (`p < q`).
     pub(super) lex_block_families: Vec<BlockFamily>,
     pub(super) remapped_orbitopes: Vec<RemappedOrbitope>,
+    pub(super) lex_pairs: Vec<LexPairConstraint>,
+    pub(super) remapped_lex_pairs: Vec<RemappedLexPair>,
     /// Remaining disjoint block families enforced by dynamic stabilizer orbital branching.
     block_families: Vec<BlockFamily>,
     /// General verified involutions enforced by dynamic stabilizer orbital branching.
@@ -45,6 +50,8 @@ impl SymmetryData {
         !self.interchangeable_orbits.is_empty()
             || !self.lex_block_families.is_empty()
             || !self.remapped_orbitopes.is_empty()
+            || !self.lex_pairs.is_empty()
+            || !self.remapped_lex_pairs.is_empty()
     }
 
     /// Propagates static interchangeable-orbit & block-family lexicographic constraints
@@ -75,7 +82,9 @@ impl SymmetryData {
         let mut newly_fixed: Vec<BoundChange> = Vec::new();
         let pass_work = (self.interchangeable_orbits.len()
             + self.lex_block_families.len()
-            + self.remapped_orbitopes.len())
+            + self.remapped_orbitopes.len()
+            + self.lex_pairs.len()
+            + self.remapped_lex_pairs.len())
         .max(1) as u64;
         for _ in 0..8 {
             crate::work::add(pass_work);
@@ -133,7 +142,11 @@ impl SymmetryData {
                 return false;
             }
         }
-        true
+        propagate_lex_constraints(&self.lex_pairs, node_lb, node_ub, newly_fixed)
+            && self
+                .remapped_lex_pairs
+                .iter()
+                .all(|rlp| rlp.propagate(node_lb, node_ub, newly_fixed))
     }
 
     fn propagate_interchangeable_pass(
@@ -380,11 +393,12 @@ pub(super) fn detect_and_apply_root_symmetry(
             &lp.col_ub,
             map,
             dbg,
-            (
-                &raw_orbits,
-                &structural.block_families,
-                &structural.involutions,
-            ),
+            DetectedSymmetries {
+                orbits: &raw_orbits,
+                families: &structural.block_families,
+                invs: &structural.involutions,
+                ir_perms: &structural.ir_perms,
+            },
         );
     }
 
@@ -393,7 +407,21 @@ pub(super) fn detect_and_apply_root_symmetry(
         .count();
     let (fixed_any, lex_fam_indices) =
         apply_root_orbitope_fixings(&structural.block_families, lp, map, debug_sol)?;
-    let newly_fixed = if fixed_any {
+    let mut used_cols = vec![false; model.num_cols];
+    for &idx in &lex_fam_indices {
+        for &c in &structural.block_families[idx].all_block_cols {
+            used_cols[c as usize] = true;
+        }
+    }
+    let orbit_out = apply_packing_stabilizer_orbit_fixing(
+        &model,
+        (&structural.ir_perms, &structural.involutions),
+        &mut used_cols,
+        lp,
+        (map, debug_sol),
+        init_conflicts,
+    )?;
+    let newly_fixed = if fixed_any || orbit_out.fixed_count > 0 {
         let active_lex: Vec<&BlockFamily> = lex_fam_indices
             .iter()
             .filter_map(|&idx| {
@@ -411,22 +439,22 @@ pub(super) fn detect_and_apply_root_symmetry(
         0
     };
 
-    Ok((
-        finalize_symmetry_data(
-            model.num_cols,
-            raw_orbits,
-            structural.block_families,
-            &lex_fam_indices,
-            structural.involutions,
-            RootSymCtx {
-                lp,
-                map,
-                debug_sol,
-                init_conflicts,
-            },
-        ),
-        newly_fixed,
-    ))
+    let mut sym_data = finalize_symmetry_data(
+        model.num_cols,
+        raw_orbits,
+        structural.block_families,
+        &lex_fam_indices,
+        structural.involutions,
+        &used_cols,
+        RootSymCtx {
+            lp,
+            map,
+            debug_sol,
+            init_conflicts,
+        },
+    );
+    sym_data.lex_pairs = orbit_out.lex_pairs;
+    Ok((sym_data, newly_fixed))
 }
 
 struct RootSymCtx<'a> {
@@ -442,6 +470,7 @@ fn finalize_symmetry_data(
     block_families: Vec<BlockFamily>,
     lex_fam_indices: &BTreeSet<usize>,
     involutions: Vec<VerifiedInvolution>,
+    pre_used_cols: &[bool],
     root_ctx: RootSymCtx<'_>,
 ) -> SymmetryData {
     let RootSymCtx {
@@ -451,7 +480,7 @@ fn finalize_symmetry_data(
         init_conflicts,
     } = root_ctx;
     let mut lex_block_families: Vec<BlockFamily> = Vec::new();
-    let mut used_by_lex = vec![false; num_cols];
+    let mut used_by_lex = pre_used_cols.to_vec();
     let mut active_block_families: Vec<BlockFamily> = Vec::new();
 
     for (idx, fam) in block_families.into_iter().enumerate() {
@@ -527,6 +556,8 @@ fn finalize_symmetry_data(
         interchangeable_orbits,
         lex_block_families,
         remapped_orbitopes: Vec::new(),
+        lex_pairs: Vec::new(),
+        remapped_lex_pairs: Vec::new(),
         block_families: active_block_families,
         orbital_involutions,
         active_orbital_col,

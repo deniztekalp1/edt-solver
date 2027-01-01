@@ -8,7 +8,7 @@ use crate::search::root_lp::finish_root_infeasible;
 use crate::search::root_rc::apply_root_restart_model;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::symmetry_model::{BlockFamily, SymmetryModel, canon_f64_bits};
-use crate::search::symmetry_remap::remap_lex_block_families;
+use crate::search::symmetry_remap::{remap_lex_block_families, remap_lex_pairs};
 use crate::search::types::{BoundChange, SearchOutput};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -317,10 +317,11 @@ pub(super) fn try_root_symmetry_represolve(
                 &re_pre.map,
                 &re_pre.reduced,
             );
+            let remapped_lex = remap_lex_pairs(&orig_sym.lex_pairs, &re_pre.map, &re_pre.reduced);
             apply_root_restart_model(env, st, re_pre);
             st.metrics.telemetry.search.root_restarts += 1;
             *lp = LpProblem::from_mip(&st.reduced, None, None);
-            let mut new_sym = if remapped.is_empty() {
+            let mut new_sym = if remapped.is_empty() && remapped_lex.is_empty() {
                 let sym_mark = ProfileMark::start();
                 let sym_res = detect_and_apply_root_symmetry(
                     &st.reduced,
@@ -339,6 +340,7 @@ pub(super) fn try_root_symmetry_represolve(
                 SymmetryData::default()
             };
             new_sym.remapped_orbitopes = remapped;
+            new_sym.remapped_lex_pairs = remapped_lex;
             Ok(new_sym)
         }
         PresolveStatus::Reduced => Ok(orig_sym),

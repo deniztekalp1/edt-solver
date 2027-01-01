@@ -1,5 +1,6 @@
 //! Exact 1-WL color refinement and work-budgeted verified involution search.
 
+use crate::search::symmetry_ir::{VerifiedPerm, detect_ir_generators};
 use crate::search::symmetry_model::{
     BlockFamily, SymmetryModel, VerifiedInvolution, diff_sorted_incidence, hash_pairs_128,
     match_buckets, run_wl_refinement, select_seed_classes,
@@ -11,14 +12,13 @@ const MAX_SEED_CLASSES: usize = 24;
 const MAX_INV_ATTEMPTS: usize = 96;
 const UNMAPPED: u32 = u32::MAX;
 
-/// Output of structural automorphism search: disjoint `S_m` block families and general involutions.
 #[derive(Debug, Default)]
 pub(super) struct StructuralSymmetries {
     pub(super) block_families: Vec<BlockFamily>,
     pub(super) involutions: Vec<VerifiedInvolution>,
+    pub(super) ir_perms: Vec<VerifiedPerm>,
 }
 
-/// Runs exact 1-WL color refinement + verified involution / block-family search.
 pub(super) fn detect_structural_symmetries(
     model: &SymmetryModel,
     interchangeable_col: &[bool],
@@ -29,10 +29,6 @@ pub(super) fn detect_structural_symmetries(
         return StructuralSymmetries::default();
     };
     let seed_classes = select_seed_classes(model, &col_color, interchangeable_col);
-    if seed_classes.is_empty() {
-        crate::work::add(ops.max(1));
-        return StructuralSymmetries::default();
-    }
 
     let mut ctx = SeedSearchCtx {
         ws: InvolutionWork::new(model.num_cols, model.num_rows),
@@ -47,8 +43,38 @@ pub(super) fn detect_structural_symmetries(
         }
         explore_seed_class(model, (&col_color, &row_color), &class_cols, &mut ctx);
     }
+
+    if has_uncovered_nontrivial_binary_class(
+        model,
+        &col_color,
+        interchangeable_col,
+        &ctx.col_covered,
+    ) {
+        ctx.out.ir_perms = detect_ir_generators(model, &col_color, &row_color, &mut ctx.ops);
+    }
+
     crate::work::add(ctx.ops.max(1));
     ctx.out
+}
+
+fn has_uncovered_nontrivial_binary_class(
+    model: &SymmetryModel,
+    col_color: &[u32],
+    interchangeable_col: &[bool],
+    col_covered: &[bool],
+) -> bool {
+    let max_c = col_color.iter().copied().max().unwrap_or(0) as usize;
+    let mut counts = vec![0u32; max_c + 1];
+    for j in 0..model.num_cols {
+        if model.is_free_binary(j) && !interchangeable_col[j] && !col_covered[j] {
+            let c = col_color[j] as usize;
+            counts[c] += 1;
+            if counts[c] >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 struct InvolutionWork {
