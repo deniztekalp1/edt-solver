@@ -311,7 +311,7 @@ pub fn polish_binary_incumbent(
         max_iters: base_max_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed,
-        skip_safe_dual: true,
+        safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
         ..LpConfig::default()
     };
     let base_sol = lean_solver.solve_with_bounds(&polish_lb, &polish_ub, None, &base_cfg);

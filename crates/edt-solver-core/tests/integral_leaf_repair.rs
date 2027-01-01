@@ -129,7 +129,7 @@ fn allint_scaled_residual_leaf_is_repaired_and_not_dropped() {
                 time_limit_s: 5.0,
                 seed: 42,
                 threads,
-                verbose: false,
+                verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
                 debug_solution: Some(dbg.clone()),
                 ..SolveConfig::default()
             },

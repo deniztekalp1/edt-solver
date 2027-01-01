@@ -870,19 +870,22 @@ impl DualSimplexSolver {
         let sd_before = self.meta.solve_telemetry.safe_dual_time_s;
         let n = self.model.num_cols();
         let primal: Vec<f64> = (0..n).map(|j| self.unscaled_col_x(j)).collect();
-        let safe_mode = if self.meta.config.skip_safe_dual
-            || !matches!(
-                status,
-                LpStatus::Optimal
-                    | LpStatus::DualCutoff
-                    | LpStatus::IterationLimit
-                    | LpStatus::TimeLimit
-            ) {
-            SafeDualMode::Skip
-        } else if self.meta.config.recover_safe_dual_before_refactor {
-            SafeDualMode::RecoverBeforeRefactor
+        let safe_mode = if matches!(
+            status,
+            LpStatus::Optimal
+                | LpStatus::DualCutoff
+                | LpStatus::IterationLimit
+                | LpStatus::TimeLimit
+        ) {
+            match self.meta.config.safe_dual_mode {
+                crate::lp::SafeDualPolicy::Skip => SafeDualMode::Skip,
+                crate::lp::SafeDualPolicy::RecoverBeforeRefactor => {
+                    SafeDualMode::RecoverBeforeRefactor
+                }
+                crate::lp::SafeDualPolicy::AllowRefactor => SafeDualMode::AllowRefactor,
+            }
         } else {
-            SafeDualMode::AllowRefactor
+            SafeDualMode::Skip
         };
         let min_safe_dual = self.unscaled_duals_and_safe_bound_into(obj_override, safe_mode, true);
         let row_duals = self.pricing.safe_dual_scratch.row_duals.clone();

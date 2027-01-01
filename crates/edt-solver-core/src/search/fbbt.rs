@@ -172,14 +172,22 @@ impl FbbtWork {
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundOrigin {
+    Normal,
+    Cutoff,
+}
+
+impl FbbtWork {
     #[inline]
     pub(super) fn push_trail_entry(
         &mut self,
         col: usize,
         is_lower: bool,
         bounds: (f64, f64),
-        from_cutoff: bool,
+        origin: BoundOrigin,
         reason: TrailReason,
     ) {
         self.trail.push(TrailEntry {
@@ -188,7 +196,7 @@ impl FbbtWork {
             bound: bounds.0,
             prev_bound: bounds.1,
             decision_level: 0,
-            from_cutoff,
+            from_cutoff: matches!(origin, BoundOrigin::Cutoff),
             reason,
         });
     }
@@ -199,13 +207,13 @@ impl FbbtWork {
         col: usize,
         is_lower: bool,
         bounds: (f64, f64),
-        from_cutoff: bool,
+        origin: BoundOrigin,
         reason: TrailReason,
         flags: (bool, QueueOpts<'_>),
     ) {
         let (has_gen, opts) = flags;
         if opts.record_trail {
-            self.push_trail_entry(col, is_lower, bounds, from_cutoff, reason);
+            self.push_trail_entry(col, is_lower, bounds, origin, reason);
         }
         self.record_obj_col_touch(opts.obj_prop, col, is_lower);
         if has_gen {
@@ -485,7 +493,7 @@ impl FbbtWork {
                         j,
                         true,
                         (d.eff_l, prev),
-                        false,
+                        BoundOrigin::Normal,
                         TrailReason::Row {
                             row_idx: i,
                             from_rhs: nl_from_rhs,
@@ -512,7 +520,7 @@ impl FbbtWork {
                     j,
                     is_lower,
                     (new_b, prev),
-                    false,
+                    BoundOrigin::Normal,
                     TrailReason::Row {
                         row_idx: i,
                         from_rhs,
@@ -615,7 +623,7 @@ impl FbbtWork {
             uc,
             is_lower,
             (new_bnd, prev),
-            false,
+            BoundOrigin::Normal,
             TrailReason::BinaryClause(cid),
             (store.has_gen_clauses(), opts),
         );
@@ -894,7 +902,7 @@ impl FbbtWork {
                     uc,
                     ul.is_lower,
                     (new_bound, prev_bound),
-                    false,
+                    BoundOrigin::Normal,
                     TrailReason::GenClause(gid),
                     (true, opts),
                 );

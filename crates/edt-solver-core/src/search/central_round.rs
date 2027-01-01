@@ -419,7 +419,7 @@ fn run_central_snapping(
                 time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
                 seed: env.config.seed.wrapping_add(1400 + idx as u64),
                 dual_obj_cutoff: st.inc.min_obj().map(|b| b - 1e-7),
-                skip_safe_dual: true,
+                safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
                 ..LpConfig::default()
             };
             iter.lean_solver

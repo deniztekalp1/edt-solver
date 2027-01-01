@@ -462,7 +462,7 @@ impl ProblemView<'_> {
             time_limit_s: cfg.budget.lp_time_limit_s(f64::INFINITY),
             seed: cfg.seed,
             dual_obj_cutoff: cfg.dual_obj_cutoff,
-            skip_safe_dual: true,
+            safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
             ..LpConfig::default()
         };
         let sol = lp_solver.solve_with_bounds(lb, ub, basis, &lp_cfg);

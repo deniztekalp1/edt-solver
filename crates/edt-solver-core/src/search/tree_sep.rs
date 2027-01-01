@@ -732,10 +732,16 @@ mod tests {
         )
     }
 
+    #[derive(Clone, Copy)]
+    enum TreeSepFamily {
+        Both,
+        FreshOnly,
+        None,
+    }
+
     fn run_tree_sep_case(
         threads: usize,
-        enable_pool: bool,
-        enable_fresh: bool,
+        family: TreeSepFamily,
         seed_pooled_cut: bool,
     ) -> Option<SearchOutput> {
         let prob = make_reactivate_mip();
@@ -747,10 +753,10 @@ mod tests {
             postsolve_ops: Vec::new(),
         };
         let mut toggles = SolverToggles::default();
-        if !enable_pool {
+        if !matches!(family, TreeSepFamily::Both) {
             toggles.disable(Component::TreePoolCuts);
         }
-        if !enable_fresh {
+        if matches!(family, TreeSepFamily::None) {
             toggles.disable(Component::TreeFreshCuts);
         }
         let cfg = SearchConfig {
@@ -834,10 +840,10 @@ mod tests {
 
     #[test]
     fn tree_pool_reactivation_fires_and_is_repeatable_on_4_threads() {
-        let s_on = run_tree_sep_case(1, true, true, true);
-        let s_off = run_tree_sep_case(1, false, true, true);
-        let p_a = run_tree_sep_case(4, true, true, true);
-        let p_b = run_tree_sep_case(4, true, true, true);
+        let s_on = run_tree_sep_case(1, TreeSepFamily::Both, true);
+        let s_off = run_tree_sep_case(1, TreeSepFamily::FreshOnly, true);
+        let p_a = run_tree_sep_case(4, TreeSepFamily::Both, true);
+        let p_b = run_tree_sep_case(4, TreeSepFamily::Both, true);
         assert!(s_on.is_some() && s_off.is_some() && p_a.is_some() && p_b.is_some());
         let (Some(s_on), Some(s_off), Some(p_a), Some(p_b)) = (s_on, s_off, p_a, p_b) else {
             return;
@@ -947,10 +953,10 @@ mod tests {
 
     #[test]
     fn tree_fresh_cuts_fire_and_disable_cleanly_on_1_and_4_threads() {
-        let s_on = run_tree_sep_case(1, false, true, false);
-        let s_off = run_tree_sep_case(1, false, false, false);
-        let p_a = run_tree_sep_case(4, false, true, false);
-        let p_b = run_tree_sep_case(4, false, true, false);
+        let s_on = run_tree_sep_case(1, TreeSepFamily::FreshOnly, false);
+        let s_off = run_tree_sep_case(1, TreeSepFamily::None, false);
+        let p_a = run_tree_sep_case(4, TreeSepFamily::FreshOnly, false);
+        let p_b = run_tree_sep_case(4, TreeSepFamily::FreshOnly, false);
         assert!(s_on.is_some() && s_off.is_some() && p_a.is_some() && p_b.is_some());
         let (Some(s_on), Some(s_off), Some(p_a), Some(p_b)) = (s_on, s_off, p_a, p_b) else {
             return;

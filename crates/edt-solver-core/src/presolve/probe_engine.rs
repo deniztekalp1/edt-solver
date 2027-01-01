@@ -465,10 +465,6 @@ impl ProbeEngine {
         }
     }
 
-    pub(super) fn add_implication(&mut self, c0: usize, v0: bool, c1: usize, v1: bool) {
-        self.add_lit_implication(BinLit::from_val(c0, v0), BinLit::from_val(c1, v1));
-    }
-
     #[inline]
     pub(super) fn already_conflicts_11(&self, a: usize, b: usize) -> bool {
         self.impl_adj[bin_lit(a, true) as usize].contains(&bin_lit(b, false))

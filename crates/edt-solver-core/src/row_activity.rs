@@ -49,12 +49,8 @@ pub fn bound_improves(new_b: f64, cur_b: f64, is_lower: bool) -> bool {
 }
 
 #[inline]
-fn step_directed(val: f64, step: bool, up: bool) -> f64 {
-    match (step, up) {
-        (true, true) => val.next_up(),
-        (true, false) => val.next_down(),
-        (false, _) => val,
-    }
+fn step_directed(val: f64, up: bool) -> f64 {
+    if up { val.next_up() } else { val.next_down() }
 }
 
 /// Multiplies `a * b` with IEEE-754 directed rounding (`up = true` toward `+inf`, `false` toward `-inf`).
@@ -73,7 +69,7 @@ pub fn mul_directed(a: f64, b: f64, up: bool) -> Option<f64> {
     }
     let e = a.mul_add(b, -p);
     let step = !(p.abs() >= NORM_THRESHOLD && e.is_finite()) || if up { e > 0.0 } else { e < 0.0 };
-    let out = step_directed(p, step, up);
+    let out = if step { step_directed(p, up) } else { p };
     out.is_finite().then_some(out)
 }
 
@@ -95,7 +91,7 @@ pub fn div_directed(num: f64, den: f64, up: bool) -> Option<f64> {
     let step = !r.is_finite()
         || (r == 0.0 && num.abs() < 2.0 * NORM_THRESHOLD)
         || if (den > 0.0) == up { r > 0.0 } else { r < 0.0 };
-    let out = step_directed(q, step, up);
+    let out = if step { step_directed(q, up) } else { q };
     out.is_finite().then_some(out)
 }
 
@@ -479,9 +475,9 @@ fn outward_sum(
         let p = if b == 0.0 {
             0.0
         } else {
-            step_directed(prod, true, is_max)
+            step_directed(prod, is_max)
         };
-        acc = step_directed(acc + p, true, is_max);
+        acc = step_directed(acc + p, is_max);
         if !acc.is_finite() {
             return None;
         }

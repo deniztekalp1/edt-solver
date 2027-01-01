@@ -43,7 +43,7 @@ pub(super) fn build_node_lp_config(
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
         dual_obj_cutoff,
-        recover_safe_dual_before_refactor: true,
+        safe_dual_mode: crate::lp::SafeDualPolicy::RecoverBeforeRefactor,
         ..LpConfig::default()
     }
 }

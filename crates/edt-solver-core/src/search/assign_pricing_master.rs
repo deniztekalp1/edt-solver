@@ -793,7 +793,7 @@ fn solve_rmp_iter(
             max_iters: budget.remaining_lp_iters(*lp_iters, 5_000) as u64,
             time_limit_s: budget.lp_time_limit_s(1.0),
             seed,
-            skip_safe_dual: true,
+            safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
             ..LpConfig::default()
         },
     );

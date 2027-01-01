@@ -288,7 +288,10 @@ fn extract_probing_implications(
         record(true, col, st.lb[col], st.ub[col]);
     }
     for (c0, v0, c1, v1) in new_edges {
-        engine.add_implication(c0, v0, c1, v1);
+        engine.add_lit_implication(
+            crate::conflict_graph::BinLit::from_val(c0, v0),
+            crate::conflict_graph::BinLit::from_val(c1, v1),
+        );
     }
 }
 

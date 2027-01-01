@@ -274,7 +274,7 @@ impl FbbtWork {
                 col,
                 is_lower,
                 (new_b, prev_b),
-                true,
+                super::fbbt::BoundOrigin::Cutoff,
                 TrailReason::ObjectiveCutoff,
                 (has_gen, opts),
             );

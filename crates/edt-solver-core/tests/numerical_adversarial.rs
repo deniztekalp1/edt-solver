@@ -91,7 +91,19 @@ fn min_mip(name: &str, vars: Vec<Variable>, rows: Vec<ConstraintRow>) -> MipProb
     )
 }
 
-fn search_cfg(threads: usize, sb: bool, heur: bool) -> SearchConfig {
+#[derive(Clone, Copy)]
+enum SearchMode {
+    Full,
+    StrongBranchOnly,
+    Plain,
+}
+
+fn search_cfg(threads: usize, mode: SearchMode) -> SearchConfig {
+    let (sb, heur) = match mode {
+        SearchMode::Full => (true, true),
+        SearchMode::StrongBranchOnly => (true, false),
+        SearchMode::Plain => (false, false),
+    };
     SearchConfig {
         time_limit_s: 20.0,
         seed: 42,
@@ -478,7 +490,7 @@ fn root_reduced_cost_fixing_preserves_exact_optimum() {
         return;
     };
     let dbg = DebugSolution::new(opt_sol, 1e-6);
-    check_bnb_matches_opt(&prob, &search_cfg(1, true, true), &dbg, opt_obj);
+    check_bnb_matches_opt(&prob, &search_cfg(1, SearchMode::Full), &dbg, opt_obj);
 
     let full = solve_mip(
         &prob,
@@ -542,8 +554,12 @@ fn parallel_bnb_finds_deep_leaf_optimum_without_dropping_nodes() {
         };
         let dbg = DebugSolution::new(opt_sol, 1e-6);
         for threads in [2usize, 4usize] {
-            let nodes =
-                check_bnb_matches_opt(&prob, &search_cfg(threads, false, false), &dbg, opt_obj);
+            let nodes = check_bnb_matches_opt(
+                &prob,
+                &search_cfg(threads, SearchMode::Plain),
+                &dbg,
+                opt_obj,
+            );
             max_par_nodes = max_par_nodes.max(nodes);
         }
         let full = solve_mip(
@@ -604,7 +620,7 @@ fn deterministic_lp_iter_budget_and_node_conservation_1_and_4_threads() {
         };
         run_branch_and_bound(
             &sp,
-            &search_cfg(threads, true, false),
+            &search_cfg(threads, SearchMode::StrongBranchOnly),
             None,
             Budget::deterministic(None, Some(cap)),
             Vec::new(),

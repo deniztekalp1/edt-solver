@@ -4,3 +4,5 @@ disallowed-types = [
     { path = "std::collections::HashSet", reason = "Use BTreeSet or fixed-seed rustc_hash::FxHashSet for deterministic iteration" },
     { path = "std::time::Instant", reason = "Use edt_solver_core::budget::{Budget, Timer} so wall-clock checks never leak into deterministic mode" },
 ]
+max-fn-params-bools = 1
+max-struct-bools = 2

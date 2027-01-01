@@ -245,12 +245,17 @@ fn run_node_rounding(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, n: &NodeHeur
     };
     let ms = st.ctrl.nodes_processed.is_multiple_of(ms_period);
     let ratio = if no_inc { 10 } else { 25 };
+    let inc_state = if no_inc {
+        crate::search::heur_schedule::IncState::Missing
+    } else {
+        crate::search::heur_schedule::IncState::Present
+    };
     if !st.heur.work_ok(
         st.metrics.lp_iters,
         ms,
         &st.heur.round,
         (ratio, 500),
-        !no_inc,
+        inc_state,
     ) || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
         return false;
@@ -593,7 +598,7 @@ pub(super) fn run_periodic_lns_and_rins(
             dive_ms,
             &st.heur.rins_dive,
             (25, 1_000),
-            true,
+            crate::search::heur_schedule::IncState::Present,
         )
         && let Some(inc_sol2) = st.inc.clone_orig_sol()
         && budget_allows(env, st)

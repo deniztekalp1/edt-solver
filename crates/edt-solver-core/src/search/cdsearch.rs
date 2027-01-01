@@ -574,7 +574,7 @@ impl CdSolver<'_> {
                 max_iters: 1_500,
                 time_limit_s: input.budget.lp_time_limit_s(0.15),
                 seed: input.seed,
-                skip_safe_dual: true,
+                safe_dual_mode: crate::lp::SafeDualPolicy::Skip,
                 ..LpConfig::default()
             };
             let sol = solver.solve_with_bounds(&flb, &fub, None, &cfg);

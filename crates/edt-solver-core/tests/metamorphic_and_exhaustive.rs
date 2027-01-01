@@ -216,7 +216,7 @@ fn exhaustive_enumeration_matches_solver_on_random_binary_mips() {
                 threads: 1,
                 seed: 42 + case as u64,
                 debug_solution: debug_sol,
-                verbose: false,
+                verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
                 ..SolveConfig::default()
             },
         );
@@ -436,7 +436,7 @@ fn assert_meta_optimal(
             threads,
             seed: 42,
             debug_solution: Some(DebugSolution::new(dbg_sol, 1e-5)),
-            verbose: false,
+            verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
             ..SolveConfig::default()
         },
     );
@@ -599,7 +599,7 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             threads: 1,
             seed: 42,
             debug_solution: None,
-            verbose: false,
+            verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
             ..SolveConfig::default()
         },
     );
@@ -671,7 +671,7 @@ fn deterministic_work_budget_ignores_wall_clock_time_limit() {
                 node_limit,
                 lp_iter_limit,
                 debug_solution: None,
-                verbose: false,
+                verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
                 ..SolveConfig::default()
             },
         )

@@ -1,6 +1,7 @@
 use crate::lp::safe_dual::{
-    SafeDualInput, SafeDualScratch, add_directed, clamp_row_dual, compute_reduced_cost_interval,
-    compute_reduced_cost_interval_fast, eval_unscaled_rc_and_safe_dual_into,
+    SafeDualEvalRequest, SafeDualInput, SafeDualScratch, add_directed, clamp_row_dual,
+    compute_reduced_cost_interval, compute_reduced_cost_interval_fast,
+    eval_unscaled_safe_dual_into,
 };
 use crate::lp::{LpProblem, ScaledLpModel};
 use crate::lp::{LpSolution, LpStatus};
@@ -343,8 +344,12 @@ fn lift_continuous_duals_along_trail(
     crate::work::add(work.max(1));
     let safe_in = SafeDualInput::from_model(ctx.scaled_model, node_bounds.0, node_bounds.1, None);
     let mut scratch = SafeDualScratch::default();
-    let (safe_bound, _) =
-        eval_unscaled_rc_and_safe_dual_into(&safe_in, &y, true, true, &mut scratch);
+    let (safe_bound, _) = eval_unscaled_safe_dual_into(
+        &safe_in,
+        &y,
+        SafeDualEvalRequest::SafeBoundAndReducedCosts,
+        &mut scratch,
+    );
     let z_lifted = safe_bound?;
     z_lifted.is_finite().then_some((y, scratch.rc, z_lifted))
 }

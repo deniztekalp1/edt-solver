@@ -2292,7 +2292,7 @@ mod tests {
         let lp = LpProblem::from_mip(&prob, None, None);
         let mut solver = DualSimplexSolver::new(&lp, true);
         let cfg = LpConfig {
-            recover_safe_dual_before_refactor: true,
+            safe_dual_mode: crate::lp::SafeDualPolicy::RecoverBeforeRefactor,
             ..LpConfig::default()
         };
         let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);

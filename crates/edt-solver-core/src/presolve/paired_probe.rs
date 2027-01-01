@@ -183,7 +183,10 @@ fn evaluate_demand_pair(
                     "presolve_paired_probe_conflict",
                 );
             }
-            ctx.engine.add_implication(a, true, b, false);
+            ctx.engine.add_lit_implication(
+                crate::conflict_graph::BinLit::from_val(a, true),
+                crate::conflict_graph::BinLit::from_val(b, false),
+            );
             let canon = (a.min(b), a.max(b));
             if ctx.existing.insert((canon.0, true, canon.1, true)) {
                 ctx.newly_found.push(canon);

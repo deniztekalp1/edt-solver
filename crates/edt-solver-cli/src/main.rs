@@ -284,7 +284,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         work_limit: args.policy.work_limit,
         clock_scale: 1.0,
         debug_solution: debug_sol,
-        verbose: !args.exec.log.quiet,
+        verbosity: edt_solver_core::search::SearchVerbosity::from_bool(!args.exec.log.quiet),
         presolve_only: args.exec.presolve_only,
         toggles,
         lp_method: args.exec.lp_method.into(),

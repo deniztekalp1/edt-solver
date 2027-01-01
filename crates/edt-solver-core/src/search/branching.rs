@@ -959,13 +959,8 @@ mod tests {
         }
     }
 
-    fn assert_untightened_probe_case(
-        sense: RowSense,
-        lhs: f64,
-        rhs: f64,
-        exp_d: bool,
-        exp_u: bool,
-    ) {
+    fn assert_untightened_probe_case(sense: RowSense, lhs: f64, rhs: f64, expected: (bool, bool)) {
+        let (exp_d, exp_u) = expected;
         let vars = vec![
             Variable {
                 name: "x".to_string(),
@@ -1068,7 +1063,7 @@ mod tests {
 
     #[test]
     fn untightened_probe_skips_common_deductions_without_losing_any() {
-        assert_untightened_probe_case(RowSense::Le, f64::NEG_INFINITY, 100.0, false, false);
-        assert_untightened_probe_case(RowSense::Ge, 6.0, f64::INFINITY, true, false);
+        assert_untightened_probe_case(RowSense::Le, f64::NEG_INFINITY, 100.0, (false, false));
+        assert_untightened_probe_case(RowSense::Ge, 6.0, f64::INFINITY, (true, false));
     }
 }

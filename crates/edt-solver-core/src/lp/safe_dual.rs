@@ -770,23 +770,6 @@ pub(crate) fn eval_unscaled_safe_dual_into(
     (bound.filter(|v| v.is_finite()), col_stats)
 }
 
-/// Compatibility shim for cross-crate callers not yet migrated to [`eval_unscaled_safe_dual_into`].
-pub(crate) fn eval_unscaled_rc_and_safe_dual_into(
-    input: &SafeDualInput<'_>,
-    row_duals: &[f64],
-    want_safe_bound: bool,
-    need_rc: bool,
-    scratch: &mut SafeDualScratch,
-) -> (Option<f64>, SafeDualColStats) {
-    let req = match (want_safe_bound, need_rc) {
-        (false, false) => SafeDualEvalRequest::None,
-        (false, true) => SafeDualEvalRequest::ReducedCostsOnly,
-        (true, false) => SafeDualEvalRequest::SafeBoundOnly,
-        (true, true) => SafeDualEvalRequest::SafeBoundAndReducedCosts,
-    };
-    eval_unscaled_safe_dual_into(input, row_duals, req, scratch)
-}
-
 /// Computes an exact Neumaier-Shcherbina safe dual lower bound (in minimization canonical form).
 pub(crate) fn compute_safe_dual_bound(
     min_obj_offset: f64,

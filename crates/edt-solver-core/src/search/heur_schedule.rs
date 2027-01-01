@@ -397,13 +397,19 @@ impl InTreeHeurState {
         node_milestone: bool,
         slot: &HeurSlot,
         cap: (u64, u64),
-        has_incumbent: bool,
+        inc: IncState,
     ) -> bool {
         let (ratio_denom, allowance) = cap;
         (node_milestone || total_lp_iters >= slot.next_lp_iters)
-            && self.within_global_work_cap(total_lp_iters, has_incumbent)
+            && self.within_global_work_cap(total_lp_iters, matches!(inc, IncState::Present))
             && slot.lp_iters.saturating_mul(ratio_denom) <= total_lp_iters.saturating_add(allowance)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IncState {
+    Missing,
+    Present,
 }
 
 #[derive(Debug, Clone)]
@@ -867,7 +873,7 @@ mod tests {
             "LNS 15% work-ratio cap must block LNS above 15%"
         );
         assert!(
-            !st.work_ok(9_000, true, &st.rins_submip, (10, 2_000), true),
+            !st.work_ok(9_000, true, &st.rins_submip, (10, 2_000), IncState::Present),
             "even node milestones must be blocked when work-ratio cap is exceeded"
         );
         assert!(st.within_global_work_cap(25_000, true));

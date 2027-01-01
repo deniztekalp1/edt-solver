@@ -965,12 +965,21 @@ mod tests {
         );
     }
 
-    fn bc(col: u32, is_lower: bool, bound: f64, from_rc_fix: bool) -> BoundChange {
+    fn bc(col: u32, is_lower: bool, bound: f64) -> BoundChange {
         BoundChange {
             bound,
             col,
             is_lower,
-            from_rc_fix,
+            from_rc_fix: false,
+        }
+    }
+
+    fn rc_bc(col: u32, is_lower: bool, bound: f64) -> BoundChange {
+        BoundChange {
+            bound,
+            col,
+            is_lower,
+            from_rc_fix: true,
         }
     }
 
@@ -978,10 +987,10 @@ mod tests {
     fn bound_chain_preserves_root_to_leaf_order_and_rc_flag() {
         let root = BoundChain::empty();
         assert!(!root.has_rc_fix());
-        let p = root.extend_with(vec![bc(1, true, 1.0, false), bc(2, false, 0.0, true)]);
+        let p = root.extend_with(vec![bc(1, true, 1.0), rc_bc(2, false, 0.0)]);
         assert!(p.has_rc_fix());
-        let left = p.push_one(bc(3, false, 4.0, false));
-        let right = p.push_one(bc(3, true, 5.0, false));
+        let left = p.push_one(bc(3, false, 4.0));
+        let right = p.push_one(bc(3, true, 5.0));
 
         let mut buf = Vec::new();
         left.materialize_into(&mut buf);
@@ -1000,7 +1009,7 @@ mod tests {
     fn bound_chain_drops_deep_chain_without_stack_overflow() {
         let mut chain = BoundChain::empty();
         for i in 0..50_000u32 {
-            chain = chain.push_one(bc(i, true, 1.0, false));
+            chain = chain.push_one(bc(i, true, 1.0));
         }
         drop(chain);
     }
@@ -1013,10 +1022,10 @@ mod tests {
     #[test]
     fn materialize_suffix_since_handles_zero_one_multi_and_mismatch() {
         let root = BoundChain::empty();
-        let p = root.extend_with(vec![bc(0, true, 1.0, false), bc(1, false, 0.0, false)]);
-        let c1 = p.push_one(bc(2, false, 3.0, false));
-        let c2 = c1.extend_with(vec![bc(3, false, 0.0, false), bc(4, false, 0.0, false)]);
-        let sibling = root.extend_with(vec![bc(0, true, 1.0, false), bc(1, false, 0.0, false)]);
+        let p = root.extend_with(vec![bc(0, true, 1.0), bc(1, false, 0.0)]);
+        let c1 = p.push_one(bc(2, false, 3.0));
+        let c2 = c1.extend_with(vec![bc(3, false, 0.0), bc(4, false, 0.0)]);
+        let sibling = root.extend_with(vec![bc(0, true, 1.0), bc(1, false, 0.0)]);
 
         let mut buf = Vec::new();
         assert_eq!(p.len(), 2);
