@@ -2,16 +2,14 @@
 
 use super::{
     LARGE_PARENT_MAX_NODES, SubMipBudgetMode, SubMipCaps, SubMipOutcome, SubMipReq,
-    budget_skip_outcome, can_scan_neighborhood, compact_submip_for_parent, fixing_rate_pct,
-    is_large_parent, large_parent_lp_cap, large_parent_passes_screen, rens_caps, rins_caps,
-    solve_compact_submip,
-};
-use super::{
-    det_tie_hash, max_finite_rc, rc_release_term, relax_rins_binaries_to_free_pct, unfix_top_scored,
+    budget_skip_outcome, can_scan_neighborhood, clamp_frac_int_bounds, collect_int_vars,
+    compact_submip_for_parent, det_tie_hash, finalize_rins_like_submip, fix_agreeing_int_vars,
+    fixing_rate_pct, is_int_var, is_large_parent, is_lp_integral, large_parent_lp_cap,
+    max_finite_rc, rc_release_term, relax_rins_binaries_to_free_pct, rens_caps,
+    solve_compact_submip, unfix_top_scored,
 };
 use crate::index::ColIdx;
-use crate::problem::VarType;
-use crate::problem::{ConstraintRow, MipProblem, Variable};
+use crate::problem::{ConstraintRow, MipProblem, VarType, Variable};
 use crate::row_activity::{RowActivity, scan_col_idx};
 use crate::search::BOUND_TOL;
 use crate::stats::{HeurOutcome, LpTelemetry};
@@ -69,10 +67,10 @@ pub(super) fn precheck_submip(
     }
     let large_parent = is_large_parent(n, reduced_nnz);
     let lp_cap_override = if large_parent {
-        let Some(cap) = large_parent_lp_cap(req.budget, lp_iters) else {
-            return Err(SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None));
-        };
-        Some(cap)
+        Some(
+            large_parent_lp_cap(req.budget, lp_iters)
+                .ok_or_else(|| SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None))?,
+        )
     } else {
         None
     };
@@ -88,12 +86,10 @@ pub(in crate::search) fn effective_submip_limits(
 ) -> (u64, u64) {
     let huge_sub = compact_vars > 25_000 || compact_nnz > 200_000;
     let large_sub = compact_vars > 4_000 || compact_nnz > 60_000;
-    let mut max_nodes = if huge_sub {
-        req.max_nodes.min(20)
-    } else if large_sub {
-        req.max_nodes.min(40)
-    } else {
-        req.max_nodes
+    let mut max_nodes = match (huge_sub, large_sub) {
+        (true, _) => req.max_nodes.min(20),
+        (false, true) => req.max_nodes.min(40),
+        (false, false) => req.max_nodes,
     };
     let (lo, hi, num, den) = match (is_rens, req.budget_mode, large_sub, huge_sub) {
         (_, SubMipBudgetMode::Expanded, _, true) => (4_000, 12_000, 1, 2),
@@ -113,89 +109,133 @@ pub(in crate::search) fn effective_submip_limits(
         max_nodes = max_nodes.min(LARGE_PARENT_MAX_NODES);
         lp_cap = lp_cap.min(cap);
     }
-    lp_cap = lp_cap.min(req.max_lp_iters.unwrap_or(u64::MAX));
-    (max_nodes, lp_cap)
+    (max_nodes, lp_cap.min(req.max_lp_iters.unwrap_or(u64::MAX)))
 }
 
-/// Unfixes `unfix_pct`% of currently-fixed RENS binaries after an infeasible compact sub-MIP,
-/// prioritizing binaries coupled to fractional variables, loosely locked in their flip direction,
-/// high-degree, and with small reduced costs.
-fn relax_rens_infeasible_binaries(
+#[derive(Clone, Copy)]
+pub(super) enum RensRelaxMode {
+    Overfixed { target_pct: usize, max_free: usize },
+    Infeasible { unfix_pct: usize, max_unfix: usize },
+}
+
+fn scan_rens_fixed_bins(
     req: &SubMipReq<'_>,
-    bounds: (&mut [f64], &mut [f64]),
-    fixed_cnt: &mut usize,
-    unfix_pct: usize,
-    max_unfix: usize,
-) -> usize {
-    let (lb, ub) = bounds;
+    lb: &[f64],
+    ub: &[f64],
+) -> (Vec<bool>, Vec<bool>, Vec<usize>, usize) {
     let n = req.reduced.num_vars();
     let (mut is_frac, mut is_fixed_bin) = (vec![false; n], vec![false; n]);
-    let mut fixed_bins = Vec::new();
+    let (mut fixed_bins, mut bin_cnt) = (Vec::new(), 0usize);
     for j in 0..n {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
+        if !is_int_var(req.reduced.vars[j].var_type) {
             continue;
         }
         let x = req.lp_primal[j];
-        if (x - x.round()).abs() > 1e-6 {
-            is_frac[j] = true;
-        }
+        is_frac[j] = (x - x.round()).abs() > 1e-6;
         if req.reduced.vars[j].var_type == VarType::Binary
             && (req.cur_ub[j] - req.cur_lb[j]) > BOUND_TOL
-            && (ub[j] - lb[j]) <= BOUND_TOL
         {
-            is_fixed_bin[j] = true;
-            fixed_bins.push(j);
+            bin_cnt += 1;
+            if (ub[j] - lb[j]) <= BOUND_TOL {
+                is_fixed_bin[j] = true;
+                fixed_bins.push(j);
+            }
         }
     }
-    if fixed_bins.len() < 2 {
+    (is_frac, is_fixed_bin, fixed_bins, bin_cnt)
+}
+
+/// Unfixes prioritized RENS-fixed binaries either when fixing all LP-integral binaries
+/// over-constrains the sub-MIP or after an infeasible compact RENS sub-MIP.
+pub(super) fn relax_rens_binaries(
+    req: &SubMipReq<'_>,
+    bounds: (&mut [f64], &mut [f64]),
+    fixed_cnt: &mut usize,
+    mode: RensRelaxMode,
+) -> usize {
+    let (lb, ub) = bounds;
+    let n = req.reduced.num_vars();
+    let (is_frac, is_fixed_bin, fixed_bins, bin_cnt) = scan_rens_fixed_bins(req, lb, ub);
+    let need_unfix = match mode {
+        RensRelaxMode::Overfixed {
+            target_pct,
+            max_free,
+        } if bin_cnt >= 6 && !fixed_bins.is_empty() => ((bin_cnt * target_pct) / 100)
+            .clamp(24, max_free)
+            .min(bin_cnt.saturating_sub(2))
+            .saturating_sub(bin_cnt.saturating_sub(fixed_bins.len())),
+        RensRelaxMode::Infeasible {
+            unfix_pct,
+            max_unfix,
+        } if fixed_bins.len() >= 2 => ((fixed_bins.len() * unfix_pct).div_ceil(100))
+            .clamp(1, max_unfix)
+            .min(fixed_bins.len().saturating_sub(1)),
+        RensRelaxMode::Overfixed { .. } | RensRelaxMode::Infeasible { .. } => return 0,
+    };
+    if need_unfix == 0 {
         return 0;
     }
-    let need_unfix = ((fixed_bins.len() * unfix_pct).div_ceil(100))
-        .clamp(1, max_unfix)
-        .min(fixed_bins.len().saturating_sub(1));
 
+    let infeas = matches!(mode, RensRelaxMode::Infeasible { .. });
     let mut frac_score = vec![0.0_f64; n];
-    let mut col_deg = vec![0u32; n];
-    let mut opp_locks = vec![0u32; n];
+    let (mut col_deg, mut opp_locks) = if infeas {
+        (vec![0u32; n], vec![0u32; n])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for row in &req.reduced.rows {
         let has_frac = row.cols.iter().any(|c| is_frac[c.as_usize()]);
-        let has_lhs = row.lhs.is_finite();
-        let has_rhs = row.rhs.is_finite();
+        if !infeas && !has_frac {
+            continue;
+        }
+        let (has_lhs, has_rhs) = (row.lhs.is_finite(), row.rhs.is_finite());
         for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
             let c = col.as_usize();
             if !is_fixed_bin[c] {
                 continue;
             }
-            col_deg[c] = col_deg[c].saturating_add(1);
             if has_frac {
                 frac_score[c] = (frac_score[c] + 4.0).min(32.0);
             }
-            // Flipping from 0 -> 1 incurs up-locks; flipping from 1 -> 0 incurs down-locks.
-            let flipping_up = lb[c] < 0.5;
-            let opposes = if flipping_up {
-                (a > 1e-12 && has_rhs) || (a < -1e-12 && has_lhs)
-            } else {
-                (a > 1e-12 && has_lhs) || (a < -1e-12 && has_rhs)
-            };
-            if opposes {
-                opp_locks[c] = opp_locks[c].saturating_add(1);
+            if infeas {
+                col_deg[c] = col_deg[c].saturating_add(1);
+                let (pos_lim, neg_lim) = if lb[c] < 0.5 {
+                    (has_rhs, has_lhs)
+                } else {
+                    (has_lhs, has_rhs)
+                };
+                if (a > 1e-12 && pos_lim) || (a < -1e-12 && neg_lim) {
+                    opp_locks[c] = opp_locks[c].saturating_add(1);
+                }
             }
         }
     }
-    let max_deg = f64::from(fixed_bins.iter().fold(1u32, |acc, &j| acc.max(col_deg[j])));
+
     let max_rc = max_finite_rc(req.lp_reduced_costs, fixed_bins.iter().copied());
+    let (max_scale, jit_w, seed) = if infeas {
+        let max_deg = f64::from(fixed_bins.iter().fold(1u32, |acc, &j| acc.max(col_deg[j])));
+        (max_deg, 0.25, req.seed.wrapping_add(0x51A7))
+    } else {
+        let max_obj = fixed_bins
+            .iter()
+            .fold(1.0_f64, |acc, &j| acc.max(req.reduced.vars[j].obj.abs()));
+        (max_obj, if max_rc > 1e-9 { 0.45 } else { 2.0 }, req.seed)
+    };
     let scored: Vec<(usize, f64, u64)> = fixed_bins
         .into_iter()
         .map(|j| {
-            let deg_b = 2.5 * (f64::from(col_deg[j]) / max_deg);
-            let lock_b = 3.0 / (1.0 + f64::from(opp_locks[j]));
+            let base = if infeas {
+                2.5 * (f64::from(col_deg[j]) / max_scale) + 3.0 / (1.0 + f64::from(opp_locks[j]))
+            } else {
+                1.5 / (1.0 + req.reduced.vars[j].obj.abs() / max_scale)
+            };
             let rc_b = rc_release_term(req.lp_reduced_costs, j, max_rc, frac_score[j] >= 4.0);
-            let h = det_tie_hash(req.seed.wrapping_add(0x51A7), j);
-            let jitter = 0.25 * ((h & 1023) as f64 / 1024.0);
-            (j, frac_score[j] + deg_b + lock_b + rc_b + jitter, h)
+            let h = det_tie_hash(seed, j);
+            (
+                j,
+                frac_score[j] + base + rc_b + jit_w * ((h & 1023) as f64 / 1024.0),
+                h,
+            )
         })
         .collect();
     unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
@@ -207,22 +247,15 @@ fn build_lpface_bounds(req: &SubMipReq<'_>, int_cnt: usize) -> Option<(Vec<f64>,
     if rcs.len() < n {
         return None;
     }
-    let (mut lb, mut ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
-    let mut fixed_cnt = 0usize;
+    let (mut lb, mut ub, mut fixed_cnt) = (req.cur_lb.to_vec(), req.cur_ub.to_vec(), 0usize);
     let mut on_face_integral: Vec<(usize, f64, f64, u64)> = Vec::new();
     for j in 0..n {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
+        if !is_int_var(req.reduced.vars[j].var_type) {
             continue;
         }
-        let x = req.lp_primal[j];
+        let (x, rc) = (req.lp_primal[j], rcs[j]);
         let r = x.round();
-        let rc = rcs[j];
-        let integral =
-            (x - r).abs() <= 1e-6 && r >= req.cur_lb[j] - 1e-9 && r <= req.cur_ub[j] + 1e-9;
-        if integral {
+        if is_lp_integral(x, r, req.cur_lb[j], req.cur_ub[j]) {
             let off_face = rc.is_finite()
                 && (((r - req.cur_lb[j]).abs() <= 1e-6 && rc > LPFACE_RC_TOL)
                     || ((req.cur_ub[j] - r).abs() <= 1e-6 && rc < -LPFACE_RC_TOL));
@@ -231,18 +264,20 @@ fn build_lpface_bounds(req: &SubMipReq<'_>, int_cnt: usize) -> Option<(Vec<f64>,
                 fixed_cnt += 1;
             } else {
                 let score = if rc.is_finite() { rc.abs() } else { 0.0 };
-                let h = det_tie_hash(req.seed.wrapping_add(0xFACE), j);
-                on_face_integral.push((j, r, score, h));
+                on_face_integral.push((
+                    j,
+                    r,
+                    score,
+                    det_tie_hash(req.seed.wrapping_add(0xFACE), j),
+                ));
             }
-        } else {
-            let (fl, cl) = (x.floor().max(req.cur_lb[j]), x.ceil().min(req.cur_ub[j]));
-            if fl <= cl + 1e-9 {
-                (lb[j], ub[j]) = (fl, cl);
-            }
+        } else if let Some((fl, cl)) = clamp_frac_int_bounds(x, req.cur_lb[j], req.cur_ub[j]) {
+            (lb[j], ub[j]) = (fl, cl);
         }
     }
-    let min_fixed = (int_cnt * 35).div_ceil(100);
-    let target_fixed = min_fixed.max(int_cnt.saturating_sub(LPFACE_MAX_FREE_INTS));
+    let target_fixed = (int_cnt * 35)
+        .div_ceil(100)
+        .max(int_cnt.saturating_sub(LPFACE_MAX_FREE_INTS));
     if fixed_cnt < target_fixed && !on_face_integral.is_empty() {
         on_face_integral.sort_by(|a, b| {
             b.2.total_cmp(&a.2)
@@ -255,15 +290,34 @@ fn build_lpface_bounds(req: &SubMipReq<'_>, int_cnt: usize) -> Option<(Vec<f64>,
                 .then_with(|| a.3.cmp(&b.3))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        for (j, r, _, _) in on_face_integral {
-            if fixed_cnt >= target_fixed {
-                break;
-            }
+        for (j, r, _, _) in on_face_integral.into_iter().take(target_fixed - fixed_cnt) {
             (lb[j], ub[j]) = (r, r);
             fixed_cnt += 1;
         }
     }
     Some((lb, ub, fixed_cnt))
+}
+
+fn solve_compact_with_override(
+    req: &SubMipReq<'_>,
+    compact: &CompactSubMip,
+    cap_dims: (usize, usize),
+    fix_pct: Option<f64>,
+    overrides: (u64, u64, u64),
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> SubMipOutcome {
+    let (seed, max_nodes, local_lp_cap) = overrides;
+    let (max_vars, max_rows) = cap_dims;
+    let mut sub_req = *req;
+    sub_req.seed = seed;
+    sub_req.max_nodes = sub_req.max_nodes.min(max_nodes);
+    let caps = SubMipCaps {
+        max_vars,
+        max_rows,
+        local_lp_iter_cap: Some(local_lp_cap),
+    };
+    solve_compact_submip(&sub_req, compact, caps, fix_pct, lp_iters, lp_tel)
 }
 
 fn try_lpface_rens_fallback(
@@ -282,17 +336,14 @@ fn try_lpface_rens_fallback(
     let (max_vars, max_rows) = rens_caps(int_cnt, fixed_cnt);
     let compact =
         compact_submip_for_parent(req.reduced, &lb, &ub, max_vars, max_rows, false).ok()?;
-    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
-    let mut sub_req = *req;
-    sub_req.seed = req.seed.wrapping_add(0x7F4A_7C15);
-    sub_req.max_nodes = sub_req.max_nodes.min(60);
-    let caps = SubMipCaps {
-        max_vars,
-        max_rows,
-        local_lp_iter_cap: Some(rem_local_lp_cap),
-    };
-    Some(solve_compact_submip(
-        &sub_req, &compact, caps, fix_pct, lp_iters, lp_tel,
+    Some(solve_compact_with_override(
+        req,
+        &compact,
+        (max_vars, max_rows),
+        fixing_rate_pct(fixed_cnt, int_cnt),
+        (req.seed.wrapping_add(0x7F4A_7C15), 60, rem_local_lp_cap),
+        lp_iters,
+        lp_tel,
     ))
 }
 
@@ -329,7 +380,7 @@ pub(super) fn retry_infeasible_rens(
     }
     let (sub_lb, sub_ub) = bounds;
     let mut last_res: Option<SubMipOutcome> = None;
-    for (stage_idx, stage_cap) in [
+    for (stage_idx, max_unfix) in [
         RENS_INFEAS_RETRY_STAGE1_UNFIX,
         RENS_INFEAS_RETRY_STAGE2_EXTRA,
     ]
@@ -340,14 +391,11 @@ pub(super) fn retry_infeasible_rens(
         if rem_after < 200 || req.budget.is_stopped() || req.budget.lp_iters_exceeded(*lp_iters) {
             break;
         }
-        let unfixed = relax_rens_infeasible_binaries(
-            req,
-            (sub_lb, sub_ub),
-            fixed_cnt,
-            RENS_INFEAS_RETRY_UNFIX_PCT,
-            stage_cap,
-        );
-        if unfixed == 0 {
+        let mode = RensRelaxMode::Infeasible {
+            unfix_pct: RENS_INFEAS_RETRY_UNFIX_PCT,
+            max_unfix,
+        };
+        if relax_rens_binaries(req, (sub_lb, sub_ub), fixed_cnt, mode) == 0 {
             break;
         }
         let (max_vars, max_rows) = rens_caps(int_cnt, *fixed_cnt);
@@ -364,23 +412,24 @@ pub(super) fn retry_infeasible_rens(
         ) {
             break;
         }
-        let fix_pct = fixing_rate_pct(*fixed_cnt, int_cnt);
-        let mut sub_req = *req;
-        sub_req.seed = req
+        let seed = req
             .seed
             .wrapping_add(0x9E37_79B9)
             .wrapping_add((stage_idx as u64) * 0x517C_C1B7);
-        sub_req.max_nodes = sub_req.max_nodes.min(50);
         let stage_lp_cap = rens_stage_lp_cap(stage_idx, req.budget_mode, rem_after);
-        let caps = SubMipCaps {
-            max_vars,
-            max_rows,
-            local_lp_iter_cap: Some(stage_lp_cap),
-        };
         let stage_before = *lp_iters;
-        let res = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
-        let stage_used = lp_iters.saturating_sub(stage_before);
-        if res.outcome != HeurOutcome::Infeasible || stage_used > stage_lp_cap / 2 {
+        let res = solve_compact_with_override(
+            req,
+            &compact,
+            (max_vars, max_rows),
+            fixing_rate_pct(*fixed_cnt, int_cnt),
+            (seed, 50, stage_lp_cap),
+            lp_iters,
+            lp_tel,
+        );
+        if res.outcome != HeurOutcome::Infeasible
+            || lp_iters.saturating_sub(stage_before) > stage_lp_cap / 2
+        {
             return Some(res);
         }
         last_res = Some(res);
@@ -397,36 +446,13 @@ pub(in crate::search) fn try_crossover_submip(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
-    let (n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters) {
+    let (_n, large_parent, lp_cap_override) = match precheck_submip(req, *lp_iters) {
         Ok(v) => v,
         Err(skip) => return skip,
     };
-
     let (mut sub_lb, mut sub_ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
-    let mut int_vars = Vec::new();
-    let mut fixed_cnt = 0usize;
-    for j in 0..n {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) || (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
-        {
-            continue;
-        }
-        let orig_j = req.map.reduced_to_orig[j];
-        let va = inc_a[orig_j].round();
-        let vb = inc_b[orig_j].round();
-        if va < req.cur_lb[j] - BOUND_TOL || va > req.cur_ub[j] + BOUND_TOL {
-            continue;
-        }
-        let diff = (va - vb).abs();
-        int_vars.push((j, va, diff));
-        if diff <= 1e-4 {
-            sub_lb[j] = va;
-            sub_ub[j] = va;
-            fixed_cnt += 1;
-        }
-    }
+    let int_vars = collect_int_vars(req, inc_a, |_j, orig_j| inc_b[orig_j].round());
+    let mut fixed_cnt = fix_agreeing_int_vars(&int_vars, (&mut sub_lb, &mut sub_ub));
     let int_cnt = int_vars.len();
     if int_cnt < 4 || fixed_cnt == 0 {
         return SubMipOutcome::skipped(
@@ -445,42 +471,14 @@ pub(in crate::search) fn try_crossover_submip(
             0,
         );
     }
-    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
-    if large_parent
-        && !large_parent_passes_screen(int_cnt, fixed_cnt, rins_caps(int_cnt, fixed_cnt).0)
-    {
-        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, fix_pct);
-    }
-    if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
-        return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, fix_pct);
-    }
-    let (max_vars, max_rows) = rins_caps(int_cnt, fixed_cnt);
-    let compact = match compact_submip_for_parent(
-        req.reduced,
-        &sub_lb,
-        &sub_ub,
-        max_vars,
-        max_rows,
-        large_parent,
-    ) {
-        Ok(c) => c,
-        Err(outcome) => return SubMipOutcome::skipped(outcome, fix_pct),
-    };
-    let mut sub_req = *req;
-    let (eff_nodes, local_lp_cap) = effective_submip_limits(
+    finalize_rins_like_submip(
         req,
-        compact.mip.num_vars(),
-        compact.mip.num_nnz(),
-        lp_cap_override,
-        false,
-    );
-    sub_req.max_nodes = eff_nodes;
-    let caps = SubMipCaps {
-        max_vars,
-        max_rows,
-        local_lp_iter_cap: Some(local_lp_cap),
-    };
-    solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
+        (&sub_lb, &sub_ub),
+        (int_cnt, fixed_cnt),
+        (large_parent, lp_cap_override),
+        lp_iters,
+        lp_tel,
+    )
 }
 
 const PROP_MAX_PASSES: usize = 6;
@@ -524,34 +522,37 @@ fn apply_tighten_bound(
     ub: &mut f64,
     cand: f64,
 ) -> Option<bool> {
-    if tighten_ub {
-        let b = if is_int { (cand + 1e-6).floor() } else { cand };
-        if b < *lb - PROP_FEAS_TOL {
-            return None;
-        }
-        let b = b.max(*lb);
-        let signif = b - *lb <= BOUND_TOL
-            || is_int
-            || !ub.is_finite()
-            || (*ub - b) > 1e-4 * (1.0 + ub.abs());
-        if b < *ub - 1e-7 && signif {
-            *ub = b;
-            return Some(true);
-        }
+    let (raw, opp, cur, sign) = if tighten_ub {
+        (
+            if is_int { (cand + 1e-6).floor() } else { cand },
+            *lb,
+            ub,
+            1.0,
+        )
     } else {
-        let b = if is_int { (cand - 1e-6).ceil() } else { cand };
-        if b > *ub + PROP_FEAS_TOL {
-            return None;
-        }
-        let b = b.min(*ub);
-        let signif = *ub - b <= BOUND_TOL
-            || is_int
-            || !lb.is_finite()
-            || (b - *lb) > 1e-4 * (1.0 + lb.abs());
-        if b > *lb + 1e-7 && signif {
-            *lb = b;
-            return Some(true);
-        }
+        (
+            if is_int { (cand - 1e-6).ceil() } else { cand },
+            *ub,
+            lb,
+            -1.0,
+        )
+    };
+    if sign * (raw - opp) < -PROP_FEAS_TOL {
+        return None;
+    }
+    let b = if tighten_ub {
+        raw.max(opp)
+    } else {
+        raw.min(opp)
+    };
+    let delta = sign * (*cur - b);
+    let signif = sign * (b - opp) <= BOUND_TOL
+        || is_int
+        || !cur.is_finite()
+        || delta > 1e-4 * (1.0 + cur.abs());
+    if delta > 1e-7 && signif {
+        *cur = b;
+        return Some(true);
     }
     Some(false)
 }
@@ -583,12 +584,11 @@ fn tighten_from_side(
         if a.abs() <= 1e-9 || ub[c] - lb[c] <= BOUND_TOL {
             continue;
         }
-        let rest = if is_rhs {
+        let Some(rest) = (if is_rhs {
             act.min_without(a, lb[c], ub[c])
         } else {
             act.max_without(a, lb[c], ub[c])
-        };
-        let Some(rest) = rest else {
+        }) else {
             continue;
         };
         let cand = (bound - rest) / a;
@@ -610,7 +610,7 @@ pub(super) fn propagate_submip_bounds(
     let is_int: Vec<bool> = reduced
         .vars
         .iter()
-        .map(|v| matches!(v.var_type, VarType::Binary | VarType::Integer))
+        .map(|v| is_int_var(v.var_type))
         .collect();
     let mut entry_visits = 0usize;
 
@@ -632,15 +632,12 @@ pub(super) fn propagate_submip_bounds(
             {
                 return Err(HeurOutcome::Infeasible);
             }
-            let Some(rhs_chg) = tighten_from_side(row, act, true, &is_int, lb, ub) else {
-                return Err(HeurOutcome::Infeasible);
-            };
+            let rhs_chg = tighten_from_side(row, act, true, &is_int, lb, ub)
+                .ok_or(HeurOutcome::Infeasible)?;
             changed += rhs_chg;
             if rhs_chg == 0 {
-                let Some(lhs_chg) = tighten_from_side(row, act, false, &is_int, lb, ub) else {
-                    return Err(HeurOutcome::Infeasible);
-                };
-                changed += lhs_chg;
+                changed += tighten_from_side(row, act, false, &is_int, lb, ub)
+                    .ok_or(HeurOutcome::Infeasible)?;
             }
         }
         if changed == 0 {
@@ -660,6 +657,13 @@ fn build_compact_rows(
 ) -> Result<Vec<ConstraintRow>, HeurOutcome> {
     let mut rows = Vec::new();
     let mut remaining = crate::search::submip::MAX_COMPACT_NNZ;
+    let add_term = |acc: &mut f64, inf: &mut bool, a: f64, x: f64| {
+        if x.is_finite() {
+            *acc += a * x;
+        } else {
+            *inf = true;
+        }
+    };
     for row in &reduced.rows {
         let (mut fixed_act, mut rem_min, mut rem_max) = (0.0_f64, 0.0_f64, 0.0_f64);
         let (mut rem_min_inf, mut rem_max_inf) = (false, false);
@@ -677,28 +681,12 @@ fn build_compact_rows(
                 } else {
                     (prop_ub[c], prop_lb[c])
                 };
-                if lo_x.is_finite() {
-                    rem_min += a * lo_x;
-                } else {
-                    rem_min_inf = true;
-                }
-                if hi_x.is_finite() {
-                    rem_max += a * hi_x;
-                } else {
-                    rem_max_inf = true;
-                }
+                add_term(&mut rem_min, &mut rem_min_inf, a, lo_x);
+                add_term(&mut rem_max, &mut rem_max_inf, a, hi_x);
             }
         }
-        let lhs = if row.lhs.is_finite() {
-            row.lhs - fixed_act
-        } else {
-            f64::NEG_INFINITY
-        };
-        let rhs = if row.rhs.is_finite() {
-            row.rhs - fixed_act
-        } else {
-            f64::INFINITY
-        };
+        let shift = |b: f64| if b.is_finite() { b - fixed_act } else { b };
+        let (lhs, rhs) = (shift(row.lhs), shift(row.rhs));
         if cols.is_empty() {
             if (lhs.is_finite() && lhs > PROP_FEAS_TOL) || (rhs.is_finite() && rhs < -PROP_FEAS_TOL)
             {

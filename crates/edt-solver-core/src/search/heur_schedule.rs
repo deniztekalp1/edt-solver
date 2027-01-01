@@ -11,9 +11,9 @@ use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::MipProblem;
 use crate::search::diving::DiveMode;
 use crate::search::heuristics::verify_original_solution;
-use crate::search::submip::FixRateAdapter;
+use crate::search::in_tree_heur::{budget_allows, tree_submip_req};
 use crate::search::submip::{
-    CompactSubMip, SubMipBudgetMode, SubMipCaps, SubMipReq, try_rins_submip,
+    CompactSubMip, FixRateAdapter, SubMipBudgetMode, SubMipCaps, SubMipReq, try_rins_submip,
 };
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic};
 use crate::search::types::{SearchConfig, SearchProblem, to_min_obj};
@@ -209,28 +209,21 @@ impl InTreeHeurState {
     }
 
     #[inline]
-    pub(super) fn missing_feas_delta(rounds: u32) -> u64 {
-        if rounds <= 8 {
-            MISSING_FEAS_BASE_LP_DELTA
-        } else if rounds <= 16 {
-            5_500
-        } else if rounds <= 32 {
-            7_500
-        } else {
-            10_000
+    pub(super) const fn missing_feas_delta(rounds: u32) -> u64 {
+        match rounds {
+            0..=8 => MISSING_FEAS_BASE_LP_DELTA,
+            9..=16 => 5_500,
+            17..=32 => 7_500,
+            _ => 10_000,
         }
     }
 
     /// Returns `true` when the continuous work-bounded missing-feasible scheduler should fire.
     pub(super) fn missing_feas_ready(&self, total_lp_iters: u64, nodes_processed: u64) -> bool {
-        if !self.within_global_work_cap(total_lp_iters, false) {
-            return false;
-        }
-        if total_lp_iters >= self.feas.next_lp_iters {
-            return true;
-        }
-        matches!(nodes_processed, 2 | 8 | 24 | 64)
-            && total_lp_iters >= self.feas.last_lp_iters.saturating_add(1_500)
+        self.within_global_work_cap(total_lp_iters, false)
+            && (total_lp_iters >= self.feas.next_lp_iters
+                || (matches!(nodes_processed, 2 | 8 | 24 | 64)
+                    && total_lp_iters >= self.feas.last_lp_iters.saturating_add(1_500)))
     }
 
     /// Selects the next missing-feasible strategy in a deterministic 3-way rotation.
@@ -354,10 +347,9 @@ impl InTreeHeurState {
         if improved {
             slot.improved_calls = slot.improved_calls.saturating_add(1);
             slot.zero_yield = 0;
-        } else if skipped_trivial {
-            slot.zero_yield = slot.zero_yield.saturating_add(2).min(6);
         } else {
-            slot.zero_yield = slot.zero_yield.saturating_add(1).min(6);
+            let bump = if skipped_trivial { 2 } else { 1 };
+            slot.zero_yield = slot.zero_yield.saturating_add(bump).min(6);
         }
         let stagnant_dual = dual_stagnant_nodes >= STAGNANT_LNS_MIN_NODES;
         let mut delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node || stagnant_dual);
@@ -382,11 +374,9 @@ impl InTreeHeurState {
         cap: (u64, u64),
         has_incumbent: bool,
     ) -> bool {
-        if !node_milestone && total_lp_iters < slot.next_lp_iters {
-            return false;
-        }
         let (ratio_denom, allowance) = cap;
-        self.within_global_work_cap(total_lp_iters, has_incumbent)
+        (node_milestone || total_lp_iters >= slot.next_lp_iters)
+            && self.within_global_work_cap(total_lp_iters, has_incumbent)
             && slot.lp_iters.saturating_mul(ratio_denom) <= total_lp_iters.saturating_add(allowance)
     }
 }
@@ -396,6 +386,17 @@ pub(in crate::search) struct RawSubMipResult {
     pub(in crate::search) solution: Option<Vec<f64>>,
     pub(in crate::search) outcome: HeurOutcome,
     pub(in crate::search) termination: Option<SolveStatus>,
+}
+
+impl RawSubMipResult {
+    #[inline]
+    const fn none(termination: Option<SolveStatus>, outcome: HeurOutcome) -> Self {
+        Self {
+            solution: None,
+            outcome,
+            termination,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -475,25 +476,16 @@ pub(in crate::search) const fn outcome_from_solve_status(
     status: SolveStatus,
     has_solution: bool,
 ) -> HeurOutcome {
-    match status {
-        SolveStatus::Optimal => {
-            if has_solution {
-                HeurOutcome::SubMipOptimalNoImprove
-            } else {
-                HeurOutcome::NoSolution
-            }
-        }
-        SolveStatus::Infeasible => HeurOutcome::Infeasible,
-        SolveStatus::WorkLimit => HeurOutcome::WorkLimit,
-        SolveStatus::NodeLimit => HeurOutcome::NodeLimit,
-        SolveStatus::IterationLimit => HeurOutcome::LpIterLimit,
-        SolveStatus::TimeLimit | SolveStatus::Interrupted => HeurOutcome::TimeLimit,
-        SolveStatus::Unbounded | SolveStatus::Unknown => {
-            if has_solution {
-                HeurOutcome::FeasibleNoImprove
-            } else {
-                HeurOutcome::NoSolution
-            }
+    match (status, has_solution) {
+        (SolveStatus::Optimal, true) => HeurOutcome::SubMipOptimalNoImprove,
+        (SolveStatus::Infeasible, _) => HeurOutcome::Infeasible,
+        (SolveStatus::WorkLimit, _) => HeurOutcome::WorkLimit,
+        (SolveStatus::NodeLimit, _) => HeurOutcome::NodeLimit,
+        (SolveStatus::IterationLimit, _) => HeurOutcome::LpIterLimit,
+        (SolveStatus::TimeLimit | SolveStatus::Interrupted, _) => HeurOutcome::TimeLimit,
+        (SolveStatus::Unbounded | SolveStatus::Unknown, true) => HeurOutcome::FeasibleNoImprove,
+        (SolveStatus::Optimal | SolveStatus::Unbounded | SolveStatus::Unknown, false) => {
+            HeurOutcome::NoSolution
         }
     }
 }
@@ -545,30 +537,34 @@ fn presolve_submip(
     sub_mip: &MipProblem,
     sub_budget: Budget,
 ) -> crate::presolve::PresolveOutput {
+    const LIGHT_DISABLE: [Component; 13] = [
+        Component::Probing,
+        Component::PairedProbe,
+        Component::Sparsify,
+        Component::DomCols,
+        Component::RowEnum,
+        Component::DisjSimplify,
+        Component::IntegerDiv,
+        Component::Gf2,
+        Component::ParallelCols,
+        Component::Cliques,
+        Component::CliqueStrengthen,
+        Component::Implications,
+        Component::RowAggregation,
+    ];
     let mut sub_toggles = req.toggles.clone();
     sub_toggles.disable(Component::BlockProjection);
     sub_toggles.disable(Component::AssignmentPricing);
     let light_pre = sub_mip.num_vars() > 4_000;
-    if light_pre {
-        for c in [
-            Component::Probing,
-            Component::PairedProbe,
-            Component::Sparsify,
-            Component::DomCols,
-            Component::RowEnum,
-            Component::DisjSimplify,
-            Component::IntegerDiv,
-            Component::Gf2,
-            Component::ParallelCols,
-            Component::Cliques,
-            Component::CliqueStrengthen,
-            Component::Implications,
-            Component::RowAggregation,
-        ] {
-            sub_toggles.disable(c);
-        }
+    let disable_list: &[Component] = if light_pre {
+        &LIGHT_DISABLE
     } else if sub_mip.num_vars() > 500 {
-        sub_toggles.disable(Component::Probing);
+        &[Component::Probing]
+    } else {
+        &[]
+    };
+    for &c in disable_list {
+        sub_toggles.disable(c);
     }
     let pre_budget = if light_pre {
         sub_budget.sub_budget_with_work(f64::INFINITY, 6_000_000)
@@ -585,22 +581,18 @@ pub(in crate::search) fn solve_submip_raw(
     lp_iters: &mut u64,
     lp_tel: &mut LpTelemetry,
 ) -> RawSubMipResult {
-    let local_cap = match (caps.local_lp_iter_cap, req.max_lp_iters) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    let eff_lp_cap = match (req.budget.lp_iter_limit(), local_cap) {
-        (Some(glob), Some(loc)) => Some(glob.saturating_sub(*lp_iters).min(loc)),
-        (Some(glob), None) => Some(glob.saturating_sub(*lp_iters)),
-        (None, Some(loc)) => Some(loc),
-        (None, None) => None,
-    };
+    let eff_lp_cap = [
+        caps.local_lp_iter_cap,
+        req.max_lp_iters,
+        req.budget
+            .lp_iter_limit()
+            .map(|glob| glob.saturating_sub(*lp_iters)),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     if eff_lp_cap == Some(0) {
-        return RawSubMipResult {
-            solution: None,
-            termination: None,
-            outcome: HeurOutcome::LpIterLimit,
-        };
+        return RawSubMipResult::none(None, HeurOutcome::LpIterLimit);
     }
     let sub_budget = Budget::from_config(
         req.budget.is_deterministic(),
@@ -613,46 +605,34 @@ pub(in crate::search) fn solve_submip_raw(
 
     let sub_pre = presolve_submip(req, sub_mip, sub_budget);
     match sub_pre.status {
-        PresolveStatus::Infeasible => RawSubMipResult {
-            solution: None,
-            termination: Some(SolveStatus::Infeasible),
-            outcome: HeurOutcome::Infeasible,
-        },
+        PresolveStatus::Infeasible => {
+            RawSubMipResult::none(Some(SolveStatus::Infeasible), HeurOutcome::Infeasible)
+        }
         PresolveStatus::Solved => {
-            if let Some(sol) = sub_pre.fixed_solution {
-                if let Some(cutoff) = req.primal_cutoff {
-                    let cut_min = to_min_obj(sub_mip.obj_sense, cutoff);
-                    let sol_min = to_min_obj(sub_mip.obj_sense, sub_mip.eval_obj(&sol));
-                    if PrimalBound::CutoffOnly(cut_min).cutoff_rejects_candidate(sol_min) {
-                        return RawSubMipResult {
-                            solution: None,
-                            termination: Some(SolveStatus::Infeasible),
-                            outcome: HeurOutcome::Infeasible,
-                        };
-                    }
+            let Some(sol) = sub_pre.fixed_solution else {
+                return RawSubMipResult::none(None, HeurOutcome::NoSolution);
+            };
+            if let Some(cutoff) = req.primal_cutoff {
+                let cut_min = to_min_obj(sub_mip.obj_sense, cutoff);
+                let sol_min = to_min_obj(sub_mip.obj_sense, sub_mip.eval_obj(&sol));
+                if PrimalBound::CutoffOnly(cut_min).cutoff_rejects_candidate(sol_min) {
+                    return RawSubMipResult::none(
+                        Some(SolveStatus::Infeasible),
+                        HeurOutcome::Infeasible,
+                    );
                 }
-                RawSubMipResult {
-                    solution: Some(sol),
-                    termination: Some(SolveStatus::Optimal),
-                    outcome: HeurOutcome::SubMipOptimalNoImprove,
-                }
-            } else {
-                RawSubMipResult {
-                    solution: None,
-                    termination: None,
-                    outcome: HeurOutcome::NoSolution,
-                }
+            }
+            RawSubMipResult {
+                solution: Some(sol),
+                termination: Some(SolveStatus::Optimal),
+                outcome: HeurOutcome::SubMipOptimalNoImprove,
             }
         }
         PresolveStatus::Reduced => {
             if sub_pre.reduced.num_vars() > caps.max_vars
                 || sub_pre.reduced.num_rows() > caps.max_rows
             {
-                return RawSubMipResult {
-                    solution: None,
-                    termination: None,
-                    outcome: HeurOutcome::CompactCapExceeded,
-                };
+                return RawSubMipResult::none(None, HeurOutcome::CompactCapExceeded);
             }
             let sub_prob = SearchProblem {
                 orig: sub_mip,
@@ -704,10 +684,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
     };
     st.exec
         .with_parallel_mut(|p| p.next_rins_nodes = p.next_rins_nodes.saturating_mul(2));
-    if env.budget.is_stopped()
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-        || !env.config.toggles.is_enabled(Component::RinsSubmip)
-    {
+    if !budget_allows(env, st) || !env.config.toggles.is_enabled(Component::RinsSubmip) {
         return;
     }
     let Some(top) = st.ctrl.open_nodes.peek().cloned() else {
@@ -716,69 +693,61 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
     if !st.inc.has_verified_solution() || st.inc.bound_fathoms(top.dual_bound) {
         return;
     }
-    let top_id = top.id;
     let Some((r_sol, r_lb, r_ub)) = st.solve_top_node_lp_for_rins(env, &top) else {
         return;
     };
-    if r_sol.status == LpStatus::Optimal && !env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        let rins_budget = match env.budget.lp_iter_limit() {
-            Some(lim) => {
-                let rem_iters = lim.saturating_sub(st.metrics.lp_iters);
-                if rem_iters == 0 {
-                    return;
-                }
-                env.budget
-                    .sub_budget_with_lp_limit(f64::INFINITY, st.metrics.lp_iters, rem_iters)
-            }
-            None => env.budget.sub_budget(f64::INFINITY),
-        };
-        let mut sub_lp = LpTelemetry::default();
-        let min_d = st.current_dual_bound(None);
-        let hctx = HeurRecordCtx::tree(
-            st.inc.orig_obj(),
-            min_d.is_finite().then(|| st.lp().to_orig_obj(min_d)),
-            st.ctrl.pruned_tree_weight,
-        );
-        let primal_cutoff = st.inc.orig_obj();
-        run_recorded_submip_heuristic(
-            Component::RinsSubmip,
-            true,
-            hctx,
-            &mut st.metrics,
-            |iters| {
-                let req = SubMipReq {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.model.reduced,
-                    map: &st.model.map,
-                    cur_lb: &r_lb,
-                    cur_ub: &r_ub,
-                    lp_primal: &r_sol.primal,
-                    lp_reduced_costs: Some(&r_sol.reduced_costs),
-                    max_nodes: 60,
-                    max_lp_iters: None,
-                    budget_mode: SubMipBudgetMode::Standard,
-                    budget: rins_budget,
-                    seed: env.config.seed.wrapping_add(st.ctrl.nodes_processed + 777),
-                    toggles: &env.config.toggles,
-                    root_lp_iters: st.heur.lp_base.root,
-                    primal_cutoff,
-                };
-                try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
-            },
-            |sol| {
-                st.inc.try_accept_obj(
-                    env.orig_problem,
-                    sol,
-                    top_id,
-                    "tree:rins_submip",
-                    env.budget,
-                    st.trace,
-                )
-            },
-        );
-        st.fathom_unresolved_nodes();
-        st.metrics.telemetry.lp.merge(&sub_lp);
+    if r_sol.status != LpStatus::Optimal || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        return;
     }
+    let rins_budget = match env.budget.lp_iter_limit() {
+        Some(lim) => {
+            let rem_iters = lim.saturating_sub(st.metrics.lp_iters);
+            if rem_iters == 0 {
+                return;
+            }
+            env.budget
+                .sub_budget_with_lp_limit(f64::INFINITY, st.metrics.lp_iters, rem_iters)
+        }
+        None => env.budget.sub_budget(f64::INFINITY),
+    };
+    let mut sub_lp = LpTelemetry::default();
+    let min_d = st.current_dual_bound(None);
+    let hctx = HeurRecordCtx::tree(
+        st.inc.orig_obj(),
+        min_d.is_finite().then(|| st.lp().to_orig_obj(min_d)),
+        st.ctrl.pruned_tree_weight,
+    );
+    let primal_cutoff = st.inc.orig_obj();
+    let seed = env.config.seed.wrapping_add(st.ctrl.nodes_processed + 777);
+    run_recorded_submip_heuristic(
+        Component::RinsSubmip,
+        true,
+        hctx,
+        &mut st.metrics,
+        |iters| {
+            let req = tree_submip_req(
+                env,
+                (&st.model.reduced, &st.model.map, st.heur.lp_base.root),
+                (&r_lb, &r_ub),
+                &r_sol,
+                (60, None, SubMipBudgetMode::Standard, rins_budget, seed),
+                primal_cutoff,
+            );
+            try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
+        },
+        |sol| {
+            st.inc.try_accept_obj(
+                env.orig_problem,
+                sol,
+                top.id,
+                "tree:rins_submip",
+                env.budget,
+                st.trace,
+            )
+        },
+    );
+    st.fathom_unresolved_nodes();
+    st.metrics.telemetry.lp.merge(&sub_lp);
 }
 
 #[cfg(test)]

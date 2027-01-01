@@ -1,20 +1,19 @@
 use crate::budget::Timer;
 use crate::cuts::{
     CutConfig, CutEnv, CutLoopHooks, CutLoopOutputs, CutLoopProfileCtx, CutLoopScope,
-    root_cut_work_budget, run_root_cut_loop_profiled,
+    RoundHeurFeedback, RoundHeurRequest, root_cut_work_budget, run_root_cut_loop_profiled,
 };
-use crate::cuts::{RoundHeurFeedback, RoundHeurRequest};
 use crate::index::NodeId;
-use crate::lp::Basis;
-use crate::lp::{DualSimplexSolver, LpProblem};
+use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::cdsearch::{CdSearchInput, try_cdsearch};
 use crate::search::diving::{DiveMode, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
-use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
-use crate::search::heuristics::{PolishCtx, polish_binary_incumbent};
+use crate::search::heuristics::{
+    HeurCtx, PolishCtx, polish_binary_incumbent, try_rounding_heuristic,
+};
 use crate::search::local_mip::{
     LocalMipConfig, LocalMipInput, post_lp_local_mip_efforts, pre_lp_local_mip_efforts,
     try_local_mip,
@@ -22,25 +21,15 @@ use crate::search::local_mip::{
 use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::root::{RootEnv, RootIterData, RootState};
-use crate::search::root_heuristics::{accept_root, root_heur_ctx};
-use crate::search::submip::FixRateAdapter;
-use crate::search::submip::{
-    SubMipBudgetMode, SubMipOutcome, SubMipReq, relative_gap, try_rins_submip_with_target,
+use crate::search::root_heuristics::{root_budget_allows, root_heur_dual, run_root_recorded};
+use crate::search::submip::relative_gap;
+use crate::search::types::{
+    IncumbentTracker, SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice,
 };
-use crate::search::telemetry::{
-    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
-    run_recorded_submip_heuristic_outcome,
-};
-use crate::search::types::IncumbentTracker;
-use crate::search::types::{SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice};
-use crate::stats::{HeurCallRecord, HeurOutcome};
-use crate::stats::{HeurPhase, LpTelemetry, SolveStatus, TraceEvent};
+use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, SolveStatus, TraceEvent};
 use crate::toggles::Component;
 
 const LOCAL_MIP_MAX_NNZ: usize = 2_000_000;
-const ROOT_RINS_MAX_PASSES: u64 = 5;
-const ROOT_RINS_BASE_MAX_NODES: u64 = 120;
-const ROOT_RINS_IMPROVE_BONUS_NODES: u64 = 50;
 
 fn dispatch_local_mip(
     env: &RootEnv<'_>,
@@ -49,42 +38,71 @@ fn dispatch_local_mip(
     init_x: Option<&[f64]>,
     lp_solver: Option<&mut DualSimplexSolver>,
     cfg: LocalMipConfig,
+    work_guard: Option<u64>,
 ) {
-    let phase = if init_x.is_none() {
-        HeurPhase::PreLp
+    let (phase, src) = if init_x.is_none() {
+        (HeurPhase::PreLp, "root_pre_lp:local_mip")
     } else {
-        HeurPhase::RootPostCut
+        (HeurPhase::RootPostCut, "root:local_mip")
     };
     let dual = st
         .dual
         .min_dual
         .is_finite()
         .then(|| lp.to_orig_obj(st.dual.min_dual));
-    let ctx = HeurRecordCtx::root(phase, st.inc.orig_obj(), dual);
-    run_recorded_heuristic(
-        Component::LocalMip,
-        env.config.toggles.is_enabled(Component::LocalMip),
-        ctx,
-        &mut st.metrics,
-        |iters| {
+    run_root_recorded(
+        env,
+        st,
+        (Component::LocalMip, phase, src),
+        dual,
+        work_guard,
+        |reduced, map, iters| {
             let input = LocalMipInput {
                 orig_problem: env.orig_problem,
-                reduced: &st.reduced,
-                map: &st.map,
+                reduced,
+                map,
                 lp,
                 init_x,
                 cfg,
             };
             try_local_mip(&input, lp_solver, iters)
         },
-        |sol| {
-            let src = if init_x.is_none() {
-                "root_pre_lp:local_mip"
-            } else {
-                "root:local_mip"
-            };
-            st.inc
-                .try_accept_obj(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
+    );
+}
+
+pub(super) fn dispatch_feas_jump(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lp: &LpProblem,
+    lp_seed: Option<&[f64]>,
+    lp_solver: Option<&mut DualSimplexSolver>,
+    meta: (HeurPhase, &str, Option<f64>),
+    cfg: (u64, u64, bool),
+) {
+    let (phase, src, dual) = meta;
+    let (max_work_ops, seed, guarded) = cfg;
+    let best_min_obj = st.inc.min_obj();
+    run_root_recorded(
+        env,
+        st,
+        (Component::FeasJump, phase, src),
+        dual,
+        guarded.then_some(max_work_ops),
+        |reduced, map, iters| {
+            let input = FeasJumpInput::root(
+                env.orig_problem,
+                reduced,
+                map,
+                lp,
+                lp_seed,
+                FeasJumpConfig {
+                    max_work_ops,
+                    budget: env.budget.sub_budget_with_work(f64::INFINITY, max_work_ops),
+                    seed,
+                    best_min_obj,
+                },
+            );
+            try_feasibility_jump_with_bounds(&input, lp_solver, iters)
         },
     );
 }
@@ -97,9 +115,7 @@ fn pre_lp_heur_ready(env: &RootEnv<'_>, st: &RootState<'_, '_>) -> bool {
 }
 
 pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, '_>) {
-    let enabled = env.config.toggles.is_enabled(Component::PackingHeur);
-    if !enabled
-        || !env.config.enable_heuristics
+    if !env.config.enable_heuristics
         || !env.config.allows_submip()
         || st.inc.min_obj().is_some()
         || env.budget.is_time_exceeded()
@@ -110,14 +126,19 @@ pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, 
     let sub_budget = env
         .budget
         .sub_budget_with_work(f64::INFINITY, cfg.max_work_units);
-    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj(), None);
-    run_recorded_heuristic(
-        Component::PackingHeur,
-        enabled,
-        ctx,
-        &mut st.metrics,
-        |_iters| try_packing_incumbent(env.orig_problem, &st.reduced, &st.map, sub_budget, cfg),
-        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root_pre_lp:packing"),
+    run_root_recorded(
+        env,
+        st,
+        (
+            Component::PackingHeur,
+            HeurPhase::PreLp,
+            "root_pre_lp:packing",
+        ),
+        None,
+        None,
+        |reduced, map, _iters| {
+            try_packing_incumbent(env.orig_problem, reduced, map, sub_budget, cfg)
+        },
     );
 }
 
@@ -135,17 +156,21 @@ pub(super) fn run_pre_lp_cdsearch(
         .clamp(20_000_000, 80_000_000);
     let sub_budget = env.budget.sub_budget_with_work(f64::INFINITY, work_cap);
     let init_conflicts = st.init_conflicts.clone();
-    let ctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj(), None);
-    run_recorded_heuristic(
-        Component::FeasJump,
-        env.config.toggles.is_enabled(Component::FeasJump),
-        ctx,
-        &mut st.metrics,
-        |iters| {
+    run_root_recorded(
+        env,
+        st,
+        (
+            Component::FeasJump,
+            HeurPhase::PreLp,
+            "root_pre_lp:cdsearch",
+        ),
+        None,
+        None,
+        |reduced, map, iters| {
             let input = CdSearchInput {
                 orig_problem: env.orig_problem,
-                reduced: &st.reduced,
-                map: &st.map,
+                reduced,
+                map,
                 lp: lean_lp,
                 init_conflicts: &init_conflicts,
                 budget: sub_budget,
@@ -153,7 +178,6 @@ pub(super) fn run_pre_lp_cdsearch(
             };
             try_cdsearch(&input, iters)
         },
-        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root_pre_lp:cdsearch"),
     );
 }
 
@@ -174,9 +198,11 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
 ) -> Option<Box<SearchOutput>> {
-    let inc_min = st.inc.verified_min_obj()?;
-    let inc_orig = st.inc.orig_obj()?;
-    let triv_min = trivial_min_dual_bound(lp)?;
+    let (inc_min, inc_orig, triv_min) = (
+        st.inc.verified_min_obj()?,
+        st.inc.orig_obj()?,
+        trivial_min_dual_bound(lp)?,
+    );
     let closed = if st.dual.obj_lattice.is_some() {
         let rounded = round_min_dual_to_lattice(triv_min, st.dual.obj_lattice);
         certified_lattice_optimal(inc_min, rounded, st.dual.obj_lattice)
@@ -235,7 +261,7 @@ pub(super) fn run_pre_lp_local_mip(
         seed: env.config.seed.wrapping_add(647),
         cutoff_min_obj: None,
     };
-    dispatch_local_mip(env, st, lean_lp, None, None, cfg);
+    dispatch_local_mip(env, st, lean_lp, None, None, cfg, None);
 }
 
 pub(super) fn run_root_local_mip_capped(
@@ -256,8 +282,7 @@ pub(super) fn run_root_local_mip_capped(
         || iter.aux.int_vars.is_empty()
         || iter.lean_lp.num_rows == 0
         || nnz > LOCAL_MIP_MAX_NNZ
-        || env.budget.is_stopped()
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || !root_budget_allows(env, st)
     {
         return;
     }
@@ -274,7 +299,6 @@ pub(super) fn run_root_local_mip_capped(
         seed: env.config.seed.wrapping_add(823),
         cutoff_min_obj: st.inc.min_obj(),
     };
-    let _work_guard = crate::work::WorkStopGuard::new(work_cap);
     dispatch_local_mip(
         env,
         st,
@@ -282,6 +306,7 @@ pub(super) fn run_root_local_mip_capped(
         Some(&iter.root_sol.primal),
         Some(&mut iter.lean_solver),
         cfg,
+        Some(work_cap),
     );
 }
 
@@ -291,12 +316,10 @@ const fn should_run_pre_lp_feas_jump(
     nnz: usize,
     num_int_vars: usize,
 ) -> bool {
-    if num_int_vars == 0 {
-        return false;
-    }
-    num_rows >= 4_000
-        || (num_rows >= 1_500 && (nnz >= 15_000 || num_cols >= 8_000))
-        || (num_rows >= 1_000 && nnz >= 40_000)
+    num_int_vars > 0
+        && (num_rows >= 4_000
+            || (num_rows >= 1_500 && (nnz >= 15_000 || num_cols >= 8_000))
+            || (num_rows >= 1_000 && nnz >= 40_000))
 }
 
 fn pre_lp_feas_jump_schedule(nnz: usize) -> [(u64, u64); 2] {
@@ -328,179 +351,19 @@ pub(super) fn run_pre_lp_feas_jump(
         if st.inc.min_obj().is_some() || env.budget.is_stopped() {
             break;
         }
-        let pre_lp_budget = env.budget.sub_budget_with_work(f64::INFINITY, max_work_ops);
-        let best_min_snap = st.inc.min_obj();
-        let hctx = HeurRecordCtx::root(HeurPhase::PreLp, st.inc.orig_obj(), None);
-        run_recorded_heuristic(
-            Component::FeasJump,
-            true,
-            hctx,
-            &mut st.metrics,
-            |iters| {
-                let input = FeasJumpInput::root(
-                    env.orig_problem,
-                    &st.reduced,
-                    &st.map,
-                    lean_lp,
-                    None,
-                    FeasJumpConfig {
-                        max_work_ops,
-                        budget: pre_lp_budget,
-                        seed: env.config.seed.wrapping_add(seed_offset),
-                        best_min_obj: best_min_snap,
-                    },
-                );
-                try_feasibility_jump_with_bounds(&input, None, iters)
-            },
-            |sol| accept_root(env, &mut st.inc, st.trace, sol, "root_pre_lp:feas_jump"),
-        );
-    }
-}
-
-pub(super) fn run_root_submip<F>(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &RootIterData,
-    comp: Component,
-    opts: (u64, u64, SubMipBudgetMode),
-    work_cap: u64,
-    f: F,
-) -> RecordedHeurOutcome
-where
-    F: FnOnce(&SubMipReq<'_>, &mut u64, &mut LpTelemetry) -> SubMipOutcome,
-{
-    let (max_nodes, seed, budget_mode) = opts;
-    let src = format!("root:{}", comp.as_str());
-    let mut sub_lp = LpTelemetry::default();
-    let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
-    let primal_cutoff = (comp != Component::Rens)
-        .then(|| st.inc.orig_obj())
-        .flatten();
-    let recorded = run_recorded_submip_heuristic_outcome(
-        comp,
-        env.config.toggles.is_enabled(comp),
-        hctx,
-        &mut st.metrics,
-        |iters| {
-            let budget = env.budget.sub_budget_with_work(f64::INFINITY, work_cap);
-            let _work_guard = crate::work::WorkStopGuard::new(work_cap);
-            let req = SubMipReq {
-                orig_problem: env.orig_problem,
-                reduced: &st.reduced,
-                map: &st.map,
-                cur_lb: &iter.lp.col_lb,
-                cur_ub: &iter.lp.col_ub,
-                lp_primal: &iter.root_sol.primal,
-                lp_reduced_costs: Some(&iter.root_sol.reduced_costs),
-                max_nodes,
-                max_lp_iters: None,
-                budget_mode,
-                budget,
-                seed,
-                toggles: &env.config.toggles,
-                root_lp_iters: iter.root_lp_iters,
-                primal_cutoff,
-            };
-            f(&req, iters, &mut sub_lp)
-        },
-        |sol| accept_root(env, &mut st.inc, st.trace, sol, &src),
-    );
-    st.metrics.telemetry.lp.merge(&sub_lp);
-    recorded
-}
-
-#[inline]
-const fn root_rins_pass_max_nodes(had_improvement: bool) -> u64 {
-    if had_improvement {
-        ROOT_RINS_BASE_MAX_NODES + ROOT_RINS_IMPROVE_BONUS_NODES
-    } else {
-        ROOT_RINS_BASE_MAX_NODES
-    }
-}
-
-pub(super) fn run_root_rins_submip_loop(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    restart_idx: u32,
-    second_pass_min_gap: f64,
-    work_cap: u64,
-) {
-    if !env.config.toggles.is_enabled(Component::RinsSubmip) || work_cap == 0 {
-        return;
-    }
-    let adaptive = env.config.allows_submip()
-        && env
-            .config
-            .toggles
-            .is_enabled(Component::HeurAdaptiveFixRate);
-    let (mut retries_used, mut had_improvement) = (0u8, false);
-    let budget_mode = SubMipBudgetMode::Expanded;
-    for pass in 0..ROOT_RINS_MAX_PASSES {
-        let (Some(best_min), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
-            return;
-        };
-        if env.budget.is_stopped()
-            || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-            || st.root_bound_fathoms()
-            || (had_improvement && relative_gap(best_min, st.dual.min_dual) <= second_pass_min_gap)
-        {
-            return;
-        }
-        let seed = env
-            .config
-            .seed
-            .wrapping_add(401 + u64::from(restart_idx) * 43 + pass * 107);
-        let adapter = &st.cut.rins_fix_adapter;
-        let target = adaptive.then(|| adapter.target()).flatten();
-        let allow_wider = adaptive && adapter.can_unfix_below_natural();
-        let diversify_streak = if adaptive {
-            adapter.tight_stall_streak()
-        } else {
-            0
-        };
-        let allowance = iter.aux.rins.remaining.min(work_cap);
-        if allowance == 0 || env.budget.is_stopped() {
-            return;
-        }
-        let before = crate::work::current();
-        let res = run_root_submip(
+        dispatch_feas_jump(
             env,
             st,
-            iter,
-            Component::RinsSubmip,
-            (root_rins_pass_max_nodes(had_improvement), seed, budget_mode),
-            allowance,
-            |req, iters, sub_lp| {
-                try_rins_submip_with_target(
-                    req,
-                    &inc_sol,
-                    target,
-                    allow_wider,
-                    diversify_streak,
-                    iters,
-                    sub_lp,
-                )
-            },
+            lean_lp,
+            None,
+            None,
+            (HeurPhase::PreLp, "root_pre_lp:feas_jump", None),
+            (
+                max_work_ops,
+                env.config.seed.wrapping_add(seed_offset),
+                false,
+            ),
         );
-        iter.aux
-            .rins
-            .charge(crate::work::current().saturating_sub(before));
-        if adaptive {
-            st.cut
-                .rins_fix_adapter
-                .record_outcome(res.outcome, res.fixing_rate_pct);
-        }
-        if res.improved {
-            had_improvement = true;
-        } else if adaptive
-            && retries_used < 1
-            && FixRateAdapter::should_immediate_retry(res.outcome)
-        {
-            retries_used += 1;
-        } else {
-            break;
-        }
     }
 }
 
@@ -523,28 +386,30 @@ pub(super) fn run_root_1opt_polish(
         .map_or(0, |h| h.calls);
     if work_cap == 0
         || !(restart_idx == 0 || polish_calls == 0 || inc_changed)
-        || env.budget.is_stopped()
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || !root_budget_allows(env, st)
         || st.root_bound_fathoms()
     {
         return;
     }
-    let hctx = root_heur_ctx(HeurPhase::RootPostCut, st, iter);
-    run_recorded_heuristic(
-        Component::Polish1Opt,
-        env.config.toggles.is_enabled(Component::Polish1Opt),
-        hctx,
-        &mut st.metrics,
-        |iters| {
-            let budget = env.budget.sub_budget_with_work(f64::INFINITY, work_cap);
-            let _work_guard = crate::work::WorkStopGuard::new(work_cap);
+    let dual = root_heur_dual(st, iter);
+    run_root_recorded(
+        env,
+        st,
+        (
+            Component::Polish1Opt,
+            HeurPhase::RootPostCut,
+            "root:polish_1opt",
+        ),
+        dual,
+        Some(work_cap),
+        |reduced, map, iters| {
             let pctx = PolishCtx {
                 orig_problem: env.orig_problem,
-                reduced: &st.reduced,
-                map: &st.map,
+                reduced,
+                map,
                 lean_lp: &iter.lean_lp,
                 inc_orig_sol: &inc_sol,
-                budget,
+                budget: env.budget.sub_budget_with_work(f64::INFINITY, work_cap),
                 seed: env
                     .config
                     .seed
@@ -552,7 +417,6 @@ pub(super) fn run_root_1opt_polish(
             };
             polish_binary_incumbent(&pctx, &mut iter.lean_solver, iters)
         },
-        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:polish_1opt"),
     );
 }
 
@@ -568,30 +432,30 @@ pub(super) fn run_root_2opt_swap_polish(
     let Some(inc_sol) = (work_cap > 0).then(|| st.inc.clone_orig_sol()).flatten() else {
         return;
     };
-    if env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+    if !root_budget_allows(env, st) {
         return;
     }
-    let seed = env
-        .config
-        .seed
-        .wrapping_add(313 + u64::from(restart_idx) * 41);
-    run_recorded_heuristic(
-        Component::Polish2Opt,
-        env.config.toggles.is_enabled(Component::Polish2Opt),
-        root_heur_ctx(phase, st, iter),
-        &mut st.metrics,
-        |iters| {
-            let _work_guard = crate::work::WorkStopGuard::new(work_cap);
+    let dual = root_heur_dual(st, iter);
+    run_root_recorded(
+        env,
+        st,
+        (Component::Polish2Opt, phase, "root:polish_2opt"),
+        dual,
+        Some(work_cap),
+        |reduced, map, iters| {
             let sctx = SwapPolishCtx {
                 orig_problem: env.orig_problem,
-                reduced: &st.reduced,
-                map: &st.map,
+                reduced,
+                map,
                 lp: &iter.lean_lp,
                 cur_lb: &iter.lean_lp.col_lb,
                 cur_ub: &iter.lean_lp.col_ub,
                 inc_orig_sol: &inc_sol,
                 budget: env.budget.sub_budget_with_work(f64::INFINITY, work_cap),
-                seed,
+                seed: env
+                    .config
+                    .seed
+                    .wrapping_add(313 + u64::from(restart_idx) * 41),
             };
             let mut rep = iter.has_continuous.then_some(SwapLpRepair {
                 solver: &mut iter.lean_solver,
@@ -602,7 +466,6 @@ pub(super) fn run_root_2opt_swap_polish(
             });
             polish_binary_2opt(&sctx, rep.as_mut(), iters)
         },
-        |sol| accept_root(env, &mut st.inc, st.trace, sol, "root:polish_2opt"),
     );
 }
 
@@ -663,118 +526,93 @@ impl<'a> InterRoundHeurView<'a> {
         }
     }
 
+    #[inline]
+    fn feedback(&self, gap_closed: bool) -> RoundHeurFeedback {
+        RoundHeurFeedback {
+            primal_bound: self.params.inc.primal_bound(),
+            gap_closed,
+        }
+    }
+
     pub(super) fn run_round(&mut self, req: &mut RoundHeurRequest<'_, '_>) -> RoundHeurFeedback {
-        if !self.params.env.config.enable_heuristics
-            || !self
-                .params
-                .env
-                .config
-                .toggles
-                .is_enabled(Component::InterRoundHeur)
-        {
-            return RoundHeurFeedback {
-                primal_bound: self.params.inc.primal_bound(),
-                gap_closed: false,
-            };
+        let cfg = &self.params.env.config;
+        if !cfg.enable_heuristics || !cfg.toggles.is_enabled(Component::InterRoundHeur) {
+            return self.feedback(false);
         }
         if self.params.inc.bound_fathoms(req.cur_min_dual) {
-            return RoundHeurFeedback {
-                primal_bound: self.params.inc.primal_bound(),
-                gap_closed: true,
-            };
+            return self.feedback(true);
         }
         if self.params.env.budget.is_time_exceeded()
             || self.params.env.budget.lp_iters_exceeded(*req.lp_iters)
             || !should_run_inter_round(req.round, self.heur_work_spent, req.cut_work_so_far)
         {
-            return RoundHeurFeedback {
-                primal_bound: self.params.inc.primal_bound(),
-                gap_closed: false,
-            };
+            return self.feedback(false);
         }
 
-        let total_cap = inter_round_work_cap(req.cut_work_so_far);
-        let rem_work = total_cap.saturating_sub(self.heur_work_spent);
+        let rem_work =
+            inter_round_work_cap(req.cut_work_so_far).saturating_sub(self.heur_work_spent);
         let round_cap = (rem_work / 2).max(20_000).min(rem_work);
         let w0 = crate::work::current();
-        let seed_base =
-            self.params.env.config.seed.wrapping_add(
-                u64::from(self.params.restart_idx) * 97 + (req.round as u64) * 31 + 503,
-            );
-
+        let seed_base = cfg
+            .seed
+            .wrapping_add(u64::from(self.params.restart_idx) * 97 + (req.round as u64) * 31 + 503);
         let has_cont = self.params.has_continuous;
-        let round_work = (round_cap / 2).max(10_000).min(round_cap);
         self.run_one(
             req,
             RoundHeurRun {
                 comp: Component::Rounding,
                 source: "root_cut_round:rounding",
                 seed: seed_base,
-                work_cap: round_work,
+                work_cap: (round_cap / 2).max(10_000).min(round_cap),
             },
             |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, false, iters),
         );
 
         let spent_now = crate::work::current().saturating_sub(w0);
-        let gap_now = self.params.inc.bound_fathoms(req.cur_min_dual);
-        if !gap_now
+        if !self.params.inc.bound_fathoms(req.cur_min_dual)
             && spent_now < round_cap
             && !self.params.env.budget.is_time_exceeded()
             && !self.params.env.budget.lp_iters_exceeded(*req.lp_iters)
         {
-            self.run_dive_or_rins(req, seed_base, round_cap.saturating_sub(spent_now));
-        }
-
-        self.heur_work_spent = self
-            .heur_work_spent
-            .saturating_add(crate::work::current().saturating_sub(w0));
-
-        let closed = self.params.inc.bound_fathoms(req.cur_min_dual);
-        RoundHeurFeedback {
-            primal_bound: self.params.inc.primal_bound(),
-            gap_closed: closed,
-        }
-    }
-
-    fn run_dive_or_rins(
-        &mut self,
-        req: &mut RoundHeurRequest<'_, '_>,
-        seed_base: u64,
-        dive_work: u64,
-    ) {
-        if let Some(orig_inc) = self.params.inc.clone_orig_sol() {
-            if req.round == 1 || (req.round >= 7 && (req.round - 7).is_multiple_of(8)) {
+            let dive_work = round_cap.saturating_sub(spent_now);
+            if let Some(orig_inc) = self.params.inc.clone_orig_sol() {
+                if req.round == 1 || (req.round >= 7 && (req.round - 7).is_multiple_of(8)) {
+                    self.run_one(
+                        req,
+                        RoundHeurRun {
+                            comp: Component::RinsDive,
+                            source: "root_cut_round:rins_dive",
+                            seed: seed_base.wrapping_add(13),
+                            work_cap: dive_work,
+                        },
+                        |ctx, solver, iters| try_rins_dive(ctx, solver, &orig_inc, iters),
+                    );
+                }
+            } else if req.round == 0 || (req.round >= 3 && (req.round - 3).is_multiple_of(4)) {
                 self.run_one(
                     req,
                     RoundHeurRun {
-                        comp: Component::RinsDive,
-                        source: "root_cut_round:rins_dive",
-                        seed: seed_base.wrapping_add(13),
+                        comp: Component::Diving,
+                        source: "root_cut_round:diving",
+                        seed: seed_base.wrapping_add(29),
                         work_cap: dive_work,
                     },
-                    |ctx, solver, iters| try_rins_dive(ctx, solver, &orig_inc, iters),
+                    |ctx, solver, iters| {
+                        try_diving_heuristic(
+                            ctx,
+                            solver,
+                            DiveMode::CoeffLock,
+                            INTER_ROUND_DIVE_STEPS,
+                            iters,
+                        )
+                    },
                 );
             }
-        } else if req.round == 0 || (req.round >= 3 && (req.round - 3).is_multiple_of(4)) {
-            self.run_one(
-                req,
-                RoundHeurRun {
-                    comp: Component::Diving,
-                    source: "root_cut_round:diving",
-                    seed: seed_base.wrapping_add(29),
-                    work_cap: dive_work,
-                },
-                |ctx, solver, iters| {
-                    try_diving_heuristic(
-                        ctx,
-                        solver,
-                        DiveMode::CoeffLock,
-                        INTER_ROUND_DIVE_STEPS,
-                        iters,
-                    )
-                },
-            );
         }
+        self.heur_work_spent = self
+            .heur_work_spent
+            .saturating_add(crate::work::current().saturating_sub(w0));
+        self.feedback(self.params.inc.bound_fathoms(req.cur_min_dual))
     }
 
     fn run_one<F>(&mut self, req: &mut RoundHeurRequest<'_, '_>, run: RoundHeurRun<'_>, f: F)
@@ -836,12 +674,10 @@ impl<'a> InterRoundHeurView<'a> {
                 req.trace.as_deref_mut(),
             )
         });
-        let outcome = if improved {
-            HeurOutcome::Improved
-        } else if found {
-            HeurOutcome::FeasibleNoImprove
-        } else {
-            HeurOutcome::NoSolution
+        let outcome = match (improved, found) {
+            (true, _) => HeurOutcome::Improved,
+            (false, true) => HeurOutcome::FeasibleNoImprove,
+            (false, false) => HeurOutcome::NoSolution,
         };
         let rec = HeurCallRecord {
             termination: None,
@@ -869,7 +705,7 @@ impl<'a> InterRoundHeurView<'a> {
 
 fn build_root_cut_cfg(
     cut_cfg: &CutConfig,
-    lp: &crate::lp::LpProblem,
+    lp: &LpProblem,
     root_lp_work: u64,
     is_secondary_pass: bool,
     cut_budget_frac: Option<f64>,
@@ -897,6 +733,41 @@ fn build_root_cut_cfg(
     call_cfg
 }
 
+macro_rules! run_root_cuts {
+    ($st:expr, $iter:expr, $call_cfg:expr, $debug_sol:expr, $scope:expr, $primal_orig:expr, $final_lp:expr, $round_heur:expr) => {{
+        let cut_env = CutEnv {
+            reduced: &$st.reduced,
+            map: &$st.map,
+            debug_sol: $debug_sol,
+            cut_cfg: &$call_cfg,
+        };
+        let mut pctx = CutLoopProfileCtx {
+            lp_iters: &mut $st.metrics.lp_iters,
+            telemetry: &mut $st.metrics.telemetry,
+            profiler: &mut $st.metrics.profiler,
+            best_root_cut_obj: &mut $st.cut.best_root_cut_obj,
+            primal_orig: $primal_orig,
+            scope: $scope,
+            outputs: CutLoopOutputs {
+                trace: Some(&mut *$st.trace),
+                final_lp: Some($final_lp),
+            },
+            hooks: CutLoopHooks {
+                dual_archive: Some(&mut $st.cut.dual_archive),
+                round_heur: $round_heur,
+            },
+        };
+        run_root_cut_loop_profiled(
+            &cut_env,
+            &mut $iter.lp,
+            &mut $iter.root_sol.basis,
+            &mut $st.cut.cut_cache,
+            &$iter.root_sol.primal,
+            &mut pctx,
+        )
+    }};
+}
+
 pub(super) fn run_root_cuts_direct(
     cut_cfg: &CutConfig,
     st: &mut RootState<'_, '_>,
@@ -907,40 +778,22 @@ pub(super) fn run_root_cuts_direct(
     round_heur: Option<crate::cuts::RoundHeurHook<'_>>,
 ) -> usize {
     let call_cfg = build_root_cut_cfg(cut_cfg, &iter.lp, iter.root_lp_work, opts.0, opts.1);
-    let cut_env = CutEnv {
-        reduced: &st.reduced,
-        map: &st.map,
-        debug_sol: cut_debug_sol,
-        cut_cfg: &call_cfg,
+    let scope = CutLoopScope {
+        model_generation: st.cut.model_generation,
+        cur_primal_bound: st.inc.primal_bound(),
+        min_obj_offset: st.inc.min_obj_offset(),
+        use_cutoff_scope: opts.2,
     };
-    let mut pctx = CutLoopProfileCtx {
-        lp_iters: &mut st.metrics.lp_iters,
-        telemetry: &mut st.metrics.telemetry,
-        profiler: &mut st.metrics.profiler,
-        best_root_cut_obj: &mut st.cut.best_root_cut_obj,
-        primal_orig: st.inc.orig_obj(),
-        scope: CutLoopScope {
-            model_generation: st.cut.model_generation,
-            cur_primal_bound: st.inc.primal_bound(),
-            min_obj_offset: st.inc.min_obj_offset(),
-            use_cutoff_scope: opts.2,
-        },
-        outputs: CutLoopOutputs {
-            trace: Some(&mut *st.trace),
-            final_lp: Some(final_lp),
-        },
-        hooks: CutLoopHooks {
-            dual_archive: Some(&mut st.cut.dual_archive),
-            round_heur,
-        },
-    };
-    run_root_cut_loop_profiled(
-        &cut_env,
-        &mut iter.lp,
-        &mut iter.root_sol.basis,
-        &mut st.cut.cut_cache,
-        &iter.root_sol.primal,
-        &mut pctx,
+    let primal_orig = st.inc.orig_obj();
+    run_root_cuts!(
+        st,
+        iter,
+        call_cfg,
+        cut_debug_sol,
+        scope,
+        primal_orig,
+        final_lp,
+        round_heur
     )
 }
 
@@ -963,11 +816,13 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
                     .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         })
         .cloned();
-    let (primal_orig, cur_primal_bound, min_obj_offset) = (
-        st.inc.orig_obj(),
-        st.inc.primal_bound(),
-        st.inc.min_obj_offset(),
-    );
+    let scope = CutLoopScope {
+        model_generation: st.cut.model_generation,
+        cur_primal_bound: st.inc.primal_bound(),
+        min_obj_offset: st.inc.min_obj_offset(),
+        use_cutoff_scope,
+    };
+    let primal_orig = st.inc.orig_obj();
     let budget_frac = match restart_idx {
         0 => None,
         1 => Some(0.75),
@@ -998,45 +853,20 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
             restart_idx,
         })
     });
-    let mut round_heur_cb = |req: &mut crate::cuts::RoundHeurRequest<'_, '_>| {
+    let mut round_heur_cb = |req: &mut RoundHeurRequest<'_, '_>| {
         inter_heur
             .as_mut()
             .map_or_else(Default::default, |v| v.run_round(req))
     };
-    let cut_env = CutEnv {
-        reduced: &st.reduced,
-        map: &st.map,
-        debug_sol: cut_debug_sol.as_ref(),
-        cut_cfg: &call_cfg,
-    };
-    let mut pctx = CutLoopProfileCtx {
-        lp_iters: &mut st.metrics.lp_iters,
-        telemetry: &mut st.metrics.telemetry,
-        profiler: &mut st.metrics.profiler,
-        best_root_cut_obj: &mut st.cut.best_root_cut_obj,
+    run_root_cuts!(
+        st,
+        iter,
+        call_cfg,
+        cut_debug_sol.as_ref(),
+        scope,
         primal_orig,
-        scope: CutLoopScope {
-            model_generation: st.cut.model_generation,
-            cur_primal_bound,
-            min_obj_offset,
-            use_cutoff_scope,
-        },
-        outputs: CutLoopOutputs {
-            trace: Some(&mut *st.trace),
-            final_lp: Some(final_lp),
-        },
-        hooks: CutLoopHooks {
-            dual_archive: Some(&mut st.cut.dual_archive),
-            round_heur: use_inter_heur.then_some(&mut round_heur_cb),
-        },
-    };
-    run_root_cut_loop_profiled(
-        &cut_env,
-        &mut iter.lp,
-        &mut iter.root_sol.basis,
-        &mut st.cut.cut_cache,
-        &iter.root_sol.primal,
-        &mut pctx,
+        final_lp,
+        use_inter_heur.then_some(&mut round_heur_cb)
     )
 }
 
