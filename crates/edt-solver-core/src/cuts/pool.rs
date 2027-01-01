@@ -82,6 +82,24 @@ impl RootCutPrecomp {
             cos_work: vec![0.0_f64; lp.num_cols],
         })
     }
+
+    pub(super) fn cut_context<'a>(
+        &'a self,
+        lp: &'a LpProblem,
+        primal: &'a [f64],
+    ) -> CutContext<'a> {
+        CutContext {
+            lp,
+            primal,
+            is_int: &self.is_int,
+            is_bin: &self.is_bin,
+            row_is_int_slack: &self.row_is_int_slack,
+            vubs: &self.vubs,
+            vlbs: &self.vlbs,
+            orig_num_rows: self.orig_num_rows,
+            max_cut_nnz: self.max_cut_nnz,
+        }
+    }
 }
 
 const CUT_FAMILIES: [&str; 8] = [
@@ -235,26 +253,15 @@ pub(super) fn finalize_and_filter_cut_with_bounds(
             return None;
         }
         if v.abs() <= DROP_COEFF_TOL {
-            if v > 0.0 {
-                if col_lb[c].is_finite() {
-                    let delta = v * col_lb[c];
-                    rhs = rhs - delta + 4.0 * f64::EPSILON * (rhs.abs() + delta.abs());
-                } else {
-                    cols.push(c);
-                    vals.push(v);
-                    max_abs = max_abs.max(v.abs());
-                }
-            } else if v < 0.0 {
-                if col_ub[c].is_finite() {
-                    let delta = v * col_ub[c];
-                    rhs = rhs - delta + 4.0 * f64::EPSILON * (rhs.abs() + delta.abs());
-                } else {
-                    cols.push(c);
-                    vals.push(v);
-                    max_abs = max_abs.max(v.abs());
-                }
+            if v == 0.0 {
+                continue;
             }
-            continue;
+            let bound = if v > 0.0 { col_lb[c] } else { col_ub[c] };
+            if bound.is_finite() {
+                let delta = v * bound;
+                rhs = rhs - delta + 4.0 * f64::EPSILON * (rhs.abs() + delta.abs());
+                continue;
+            }
         }
         cols.push(c);
         vals.push(v);
@@ -338,6 +345,43 @@ pub(super) fn select_fair_orthogonal_cuts(
     indices.into_iter().map(|i| pool[i].clone()).collect()
 }
 
+pub(crate) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
+    let nnz = cut.cols.len() as f64;
+    let density = (nnz / (max_cut_nnz.max(1) as f64)).clamp(0.0, 1.0);
+    let sparsity_mult = 1.0 - 0.15 * density;
+
+    let obj_parallel = if obj_norm > 1e-12 && cut.norm > 1e-12 {
+        let mut dot = 0.0_f64;
+        for (&c, &v) in cut.cols.iter().zip(cut.vals.iter()) {
+            dot += obj[c] * v;
+        }
+        (dot.abs() / (obj_norm * cut.norm)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    cut.efficacy * sparsity_mult * (1.0 + 0.25 * obj_parallel)
+}
+
+pub(super) fn score_and_select_fair_orthogonal(
+    pool: &[Cut],
+    obj: &[f64],
+    obj_norm: f64,
+    max_cut_nnz: usize,
+    limit: usize,
+    cos_work: &mut Vec<f64>,
+) -> (Vec<f64>, Vec<usize>, Vec<bool>) {
+    if cos_work.len() != obj.len() {
+        cos_work.resize(obj.len(), 0.0);
+    }
+    let scores: Vec<f64> = pool
+        .iter()
+        .map(|c| compute_cut_score(c, obj, obj_norm, max_cut_nnz))
+        .collect();
+    let (selected_idx, selected_mask) =
+        select_fair_orthogonal_indices(pool, &scores, limit, cos_work);
+    (scores, selected_idx, selected_mask)
+}
+
 pub(super) fn select_fair_orthogonal_indices(
     pool: &[Cut],
     scores: &[f64],
@@ -374,51 +418,48 @@ pub(super) fn select_fair_orthogonal_indices(
     let mut selected_idx: Vec<usize> = Vec::with_capacity(limit.min(pool.len()));
     let mut selected_cuts: Vec<Cut> = Vec::with_capacity(limit.min(pool.len()));
     let mut used = vec![false; pool.len()];
+    let mut picked = 0usize;
+    let mut try_pick = |cand_idx: usize| -> bool {
+        if used[cand_idx] || !is_orthogonal(&pool[cand_idx], &selected_cuts, cos_work) {
+            return false;
+        }
+        used[cand_idx] = true;
+        selected_idx.push(cand_idx);
+        selected_cuts.push(pool[cand_idx].clone());
+        true
+    };
 
     if fam_buckets.len() > 1 {
         let quota = ((limit * 3) / (4 * fam_buckets.len())).clamp(1, 20);
         let mut cursors = vec![0usize; fam_buckets.len()];
         for _ in 0..quota {
-            if selected_idx.len() >= limit {
-                break;
-            }
             let mut any_picked = false;
             for (f_idx, (_, _, bucket)) in fam_buckets.iter().enumerate() {
-                if selected_idx.len() >= limit {
+                if picked >= limit {
                     break;
                 }
                 while cursors[f_idx] < bucket.len() {
                     let cand_idx = bucket[cursors[f_idx]];
                     cursors[f_idx] += 1;
-                    if used[cand_idx] {
-                        continue;
-                    }
-                    if is_orthogonal(&pool[cand_idx], &selected_cuts, cos_work) {
-                        used[cand_idx] = true;
-                        selected_idx.push(cand_idx);
-                        selected_cuts.push(pool[cand_idx].clone());
+                    if try_pick(cand_idx) {
+                        picked += 1;
                         any_picked = true;
                         break;
                     }
                 }
             }
-            if !any_picked {
+            if !any_picked || picked >= limit {
                 break;
             }
         }
     }
 
     for &cand_idx in &order {
-        if selected_idx.len() >= limit {
+        if picked >= limit {
             break;
         }
-        if used[cand_idx] {
-            continue;
-        }
-        if is_orthogonal(&pool[cand_idx], &selected_cuts, cos_work) {
-            used[cand_idx] = true;
-            selected_idx.push(cand_idx);
-            selected_cuts.push(pool[cand_idx].clone());
+        if try_pick(cand_idx) {
+            picked += 1;
         }
     }
     (selected_idx, used)
@@ -600,6 +641,24 @@ fn is_bin01_col(reduced: &MipProblem, lp: &LpProblem, col: usize) -> bool {
         && lp.col_ub[col] <= 1.0 + 1e-9
 }
 
+fn div_round_up(num: f64, den: f64) -> f64 {
+    let q = num / den;
+    if den * q < num { q.next_up() } else { q }
+}
+
+fn div_round_down(num: f64, den: f64) -> f64 {
+    let q = num / den;
+    if den * q > num { q.next_down() } else { q }
+}
+
+fn valid_vub_params(coeff: f64, const_ub: f64) -> bool {
+    coeff.is_finite()
+        && coeff > 1e-9
+        && coeff <= 1e9
+        && const_ub.is_finite()
+        && const_ub.abs() <= 1e9
+}
+
 fn try_pair_vub_or_vlb(
     reduced: &MipProblem,
     lp: &LpProblem,
@@ -612,30 +671,17 @@ fn try_pair_vub_or_vlb(
         return;
     }
     if a_cont > 1e-9 && a_bin < -1e-9 {
-        let mut coeff = -a_bin / a_cont;
-        if a_cont * coeff < -a_bin {
-            coeff = coeff.next_up();
-        }
-        let mut const_ub = rhs / a_cont;
-        if a_cont * const_ub < rhs {
-            const_ub = const_ub.next_up();
-        }
-        if coeff.is_finite()
-            && coeff > 1e-9
-            && coeff <= 1e9
-            && const_ub.is_finite()
-            && const_ub.abs() <= 1e9
-        {
+        let coeff = div_round_up(-a_bin, a_cont);
+        let const_ub = div_round_up(rhs, a_cont);
+        if valid_vub_params(coeff, const_ub) {
             let lb = lp.col_lb[cont];
             let anchored = lb.is_finite() && (const_ub - lb).abs() <= 1e-8;
             let replace = vubs[cont].is_none_or(|prev| {
                 let prev_anchored = lb.is_finite() && (prev.const_ub - lb).abs() <= 1e-8;
-                if anchored && !prev_anchored {
-                    true
-                } else if !anchored && prev_anchored {
-                    false
-                } else {
-                    coeff < prev.coeff
+                match (anchored, prev_anchored) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => coeff < prev.coeff,
                 }
             });
             if replace {
@@ -648,14 +694,8 @@ fn try_pair_vub_or_vlb(
         }
     } else if a_cont < -1e-9 && a_bin.abs() > 1e-9 {
         let p = -a_cont;
-        let mut coeff = a_bin / p;
-        if p * coeff > a_bin {
-            coeff = coeff.next_down();
-        }
-        let mut const_lb = -rhs / p;
-        if p * const_lb > -rhs {
-            const_lb = const_lb.next_down();
-        }
+        let coeff = div_round_down(a_bin, p);
+        let const_lb = div_round_down(-rhs, p);
         if coeff.is_finite()
             && coeff.abs() > 1e-9
             && coeff.abs() <= 1e9
@@ -722,40 +762,25 @@ fn detect_multivar_vubs_on_row(
             if pos2 == pos {
                 continue;
             }
-            let c2 = lp.row_cols[pos2];
             let a2 = sign * lp.row_vals[pos2];
-            if a2 <= 1e-9 {
-                continue;
+            if a2 > 1e-9 {
+                let term = a2 * lp.col_lb[lp.row_cols[pos2]];
+                rem_rhs -= term;
+                err_acc += term.abs();
             }
-            let term = a2 * lp.col_lb[c2];
-            rem_rhs -= term;
-            err_acc += term.abs();
         }
         if err_acc > 0.0 && rem_rhs != 0.0 {
             rem_rhs += 4.0 * f64::EPSILON * err_acc;
         }
-        let mut coeff = cap_b / a;
-        if a * coeff < cap_b {
-            coeff = coeff.next_up();
-        }
-        let mut const_ub = rem_rhs / a;
-        if a * const_ub < rem_rhs {
-            const_ub = const_ub.next_up();
-        }
-        if coeff.is_finite()
-            && coeff > 1e-9
-            && coeff <= 1e9
-            && const_ub.is_finite()
-            && const_ub.abs() <= 1e9
-        {
+        let coeff = div_round_up(cap_b, a);
+        let const_ub = div_round_up(rem_rhs, a);
+        if valid_vub_params(coeff, const_ub) {
             let lb = lp.col_lb[c];
             let anchored = lb.is_finite() && (const_ub - lb).abs() <= 1e-8;
             let replace = vubs[c].is_none_or(|prev| {
                 let prev_anchored = lb.is_finite() && (prev.const_ub - lb).abs() <= 1e-8;
-                if prev_anchored && !anchored {
-                    return false;
-                }
-                const_ub <= prev.const_ub + 1e-9
+                (!prev_anchored || anchored)
+                    && const_ub <= prev.const_ub + 1e-9
                     && coeff + const_ub < prev.coeff + prev.const_ub - 1e-9
             });
             if replace {
@@ -781,46 +806,30 @@ pub(super) fn detect_vubs_and_vlbs_in_prefix(
         let start = lp.row_starts[r];
         let end = lp.row_starts[r + 1];
         let len = end - start;
+        let sides = [(1.0, lp.row_rhs[r]), (-1.0, -lp.row_lhs[r])];
         if len == 2 {
-            let c0 = lp.row_cols[start];
-            let a0 = lp.row_vals[start];
-            let c1 = lp.row_cols[start + 1];
-            let a1 = lp.row_vals[start + 1];
-            if lp.row_rhs[r].is_finite() {
-                try_pair_vub_or_vlb(
-                    reduced,
-                    lp,
-                    (c0, a0, c1, a1, lp.row_rhs[r]),
-                    &mut vubs,
-                    &mut vlbs,
-                );
-                try_pair_vub_or_vlb(
-                    reduced,
-                    lp,
-                    (c1, a1, c0, a0, lp.row_rhs[r]),
-                    &mut vubs,
-                    &mut vlbs,
-                );
-            }
-            if lp.row_lhs[r].is_finite() {
-                try_pair_vub_or_vlb(
-                    reduced,
-                    lp,
-                    (c0, -a0, c1, -a1, -lp.row_lhs[r]),
-                    &mut vubs,
-                    &mut vlbs,
-                );
-                try_pair_vub_or_vlb(
-                    reduced,
-                    lp,
-                    (c1, -a1, c0, -a0, -lp.row_lhs[r]),
-                    &mut vubs,
-                    &mut vlbs,
-                );
+            let (c0, a0) = (lp.row_cols[start], lp.row_vals[start]);
+            let (c1, a1) = (lp.row_cols[start + 1], lp.row_vals[start + 1]);
+            for (sign, rhs) in sides {
+                if rhs.is_finite() {
+                    for (ca, va, cb, vb) in [
+                        (c0, sign * a0, c1, sign * a1),
+                        (c1, sign * a1, c0, sign * a0),
+                    ] {
+                        try_pair_vub_or_vlb(
+                            reduced,
+                            lp,
+                            (ca, va, cb, vb, rhs),
+                            &mut vubs,
+                            &mut vlbs,
+                        );
+                    }
+                }
             }
         } else if (3..=32).contains(&len) {
-            detect_multivar_vubs_on_row(reduced, lp, start, end, (1.0, lp.row_rhs[r]), &mut vubs);
-            detect_multivar_vubs_on_row(reduced, lp, start, end, (-1.0, -lp.row_lhs[r]), &mut vubs);
+            for side in sides {
+                detect_multivar_vubs_on_row(reduced, lp, start, end, side, &mut vubs);
+            }
         }
     }
 

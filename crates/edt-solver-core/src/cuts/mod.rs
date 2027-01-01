@@ -30,7 +30,6 @@ pub use store::{GlobalCutPool, StoredCut};
 pub use tree_sep::{CutRowObs, observe_lp_cut_activity};
 
 use crate::budget::Budget;
-use crate::cuts::manage::verify_cuts_paranoia;
 use crate::cuts::pool::RootCutPrecomp;
 use crate::index::NodeId;
 use crate::lp::{Basis, LpProblem};
@@ -434,22 +433,45 @@ impl RootCutCache {
         }
     }
 
+    pub(crate) fn sync_lp_cuts(
+        &mut self,
+        lp: &LpProblem,
+        orig_num_rows: usize,
+        family: &'static str,
+        scope: CutScope,
+        pool_enabled: bool,
+    ) {
+        let cur_cuts = lp.num_rows.saturating_sub(orig_num_rows);
+        if self.active.orig_num_rows == orig_num_rows && self.active.row_cuts.len() == cur_cuts {
+            return;
+        }
+        if self.active.orig_num_rows != orig_num_rows {
+            for id in self.active.row_cuts.drain(..) {
+                self.pool.retire_from_lp(id, false);
+            }
+            self.active.orig_num_rows = orig_num_rows;
+        }
+        if self.active.row_cuts.len() > cur_cuts {
+            for id in self.active.truncate_to_lp_rows(lp.num_rows) {
+                self.pool.retire_from_lp(id, false);
+            }
+        }
+        for r in (orig_num_rows + self.active.row_cuts.len())..lp.num_rows {
+            if let Some(id) = self.pool.insert_lp_row(lp, r, family, scope, pool_enabled) {
+                self.active.push(id);
+            }
+        }
+    }
+
     fn take_or_build_precomp(
         &mut self,
-        model_generation: u64,
         reduced: &MipProblem,
         lp: &LpProblem,
         orig_num_rows: usize,
         toggles: &SolverToggles,
     ) -> Option<RootCutPrecomp> {
-        if let Some((cached_gen, pre)) = self.precomp.take()
-            && cached_gen == model_generation
-            && pre.orig_num_rows == orig_num_rows
-            && pre.is_int.len() == lp.num_cols
-        {
-            return Some(pre);
-        }
-        RootCutPrecomp::build(reduced, lp, orig_num_rows, toggles)
+        self.ensure_precomp(reduced, lp, orig_num_rows, toggles)?;
+        self.precomp.take().map(|(_, pre)| pre)
     }
 
     fn store_precomp(&mut self, model_generation: u64, pre: RootCutPrecomp) {
@@ -529,9 +551,9 @@ mod tests {
         extended_max_rounds, publish_reusable_lp, purge_pool_cuts_with_duals,
         record_accepted_families_dual_weighted, revert_appended_rows,
     };
-    use crate::cuts::manage::{compute_cut_score, sync_existing_lp_cuts};
     use crate::cuts::pool::{
-        CutContext, DenseAcc, detect_integer_slack_rows, detect_vubs, select_fair_orthogonal_cuts,
+        CutContext, DenseAcc, compute_cut_score, detect_integer_slack_rows, detect_vubs,
+        select_fair_orthogonal_cuts,
     };
     use crate::cuts::root_loop::{OptimalRoundCtx, finish_optimal_round};
     use crate::cuts::zero_half::separate_zero_half_cuts;
@@ -1246,7 +1268,7 @@ mod tests {
         lp.add_row(&[0], &[1.0], f64::NEG_INFINITY, 5.0);
         basis.extend_for_new_rows(lp.num_cols, 1);
         let mut cache = RootCutCache::default();
-        sync_existing_lp_cuts(&lp, &mut cache, orig_m, CutScope::Global, true);
+        cache.sync_lp_cuts(&lp, orig_m, "prior", CutScope::Global, true);
         let zero_duals = vec![0.0; lp.num_rows];
 
         let min_lp_age = cache.pool.policy().root_lp_age_limit;
@@ -2514,7 +2536,7 @@ mod tests {
         let mut sol = solve_lp(&lp, &LpConfig::default());
         assert_eq!(sol.status, LpStatus::Optimal);
         let mut cache = RootCutCache::default();
-        sync_existing_lp_cuts(&lp, &mut cache, 1, CutScope::Global, true);
+        cache.sync_lp_cuts(&lp, 1, "prior", CutScope::Global, true);
         let purge = purge_pool_cuts_with_duals(
             &mut lp,
             &mut sol.basis,

@@ -1,19 +1,12 @@
 //! Selective below-root cut pool reactivation and globally certified fresh separation.
 
 use crate::budget::Timer;
-use crate::cuts::clique::separate_clique_cuts;
-use crate::cuts::cmir::separate_cmir_cuts;
-use crate::cuts::cover::separate_knapsack_cover_cuts;
-use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::{GlobalGmiGuard, separate_gmi_cuts_global_certified};
-use crate::cuts::implied_bound::separate_implied_bound_cuts;
-use crate::cuts::manage::clique_cap_reached;
-use crate::cuts::manage::compute_cut_score;
-use crate::cuts::mcf::separate_mcf_cuts;
-use crate::cuts::pool::{CutContext, is_orthogonal, select_fair_orthogonal_indices};
-use crate::cuts::zero_half::separate_zero_half_cuts;
+use crate::cuts::manage::verify_cut_paranoia_raw;
+use crate::cuts::pool::{CutContext, is_orthogonal, score_and_select_fair_orthogonal};
+use crate::cuts::root_loop::NON_GMI_FAMILIES;
 use crate::cuts::{Cut, CutId, CutScope, GlobalCut, GlobalCutPool, RootCutCache};
-use crate::index::{ColIdx, NodeId};
+use crate::index::NodeId;
 use crate::lp::{Basis, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
@@ -66,43 +59,51 @@ pub fn observe_lp_cut_activity(
     out
 }
 
-const TREE_POOL_WORK_FLOOR: u64 = 120_000;
-const TREE_POOL_WORK_DIVISOR: u64 = 12;
-const TREE_POOL_MAX_BACKOFF_NODES: u64 = 256;
+const TREE_FRESH_GMI_MAX_ROWS: usize = 12;
+const TREE_FRESH_HEAVY_ROW_LIMIT: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]
 struct SepBudgetPolicy {
     work_floor: u64,
     work_divisor: u64,
-    base_cooldown_shallow: u64,
-    base_cooldown_deep: u64,
-    backoff_base: u64,
+    base_cooldown: u64,
     backoff_max_shift: u32,
-    max_backoff_nodes: u64,
+    min_depth: u32,
+    shallow_depth: u32,
+    mid_depth: u32,
+    early_yield: f64,
+    mid_min_yield: f64,
+    deep_min_yield: f64,
 }
 
 const POOL_SEP_POLICY: SepBudgetPolicy = SepBudgetPolicy {
-    work_floor: TREE_POOL_WORK_FLOOR,
-    work_divisor: TREE_POOL_WORK_DIVISOR,
-    base_cooldown_shallow: 4,
-    base_cooldown_deep: 8,
-    backoff_base: 4,
+    work_floor: 120_000,
+    work_divisor: 12,
+    base_cooldown: 4,
     backoff_max_shift: 6,
-    max_backoff_nodes: TREE_POOL_MAX_BACKOFF_NODES,
+    min_depth: 0,
+    shallow_depth: 4,
+    mid_depth: 12,
+    early_yield: 0.5,
+    mid_min_yield: 0.25,
+    deep_min_yield: 0.50,
 };
 
 const FRESH_SEP_POLICY: SepBudgetPolicy = SepBudgetPolicy {
-    work_floor: TREE_FRESH_WORK_FLOOR,
-    work_divisor: TREE_FRESH_WORK_DIVISOR,
-    base_cooldown_shallow: 32,
-    base_cooldown_deep: 64,
-    backoff_base: 32,
+    work_floor: 40_000,
+    work_divisor: 25,
+    base_cooldown: 32,
     backoff_max_shift: 4,
-    max_backoff_nodes: TREE_FRESH_MAX_BACKOFF_NODES,
+    min_depth: 1,
+    shallow_depth: 2,
+    mid_depth: u32::MAX,
+    early_yield: 1.0,
+    mid_min_yield: 0.25,
+    deep_min_yield: 0.25,
 };
 
 #[derive(Debug, Clone)]
-struct SepBackoffBudget {
+pub(crate) struct TreeSepGate {
     tree_start_work: u64,
     work_spent: u64,
     total_scans: u64,
@@ -110,10 +111,15 @@ struct SepBackoffBudget {
     consecutive_empty: u32,
     next_allowed_node: u64,
     policy: SepBudgetPolicy,
+    cos_work: Vec<f64>,
 }
 
-impl SepBackoffBudget {
-    const fn new(tree_start_work: u64, policy: SepBudgetPolicy) -> Self {
+impl TreeSepGate {
+    const fn with_policy(
+        tree_start_work: u64,
+        policy: SepBudgetPolicy,
+        cos_work: Vec<f64>,
+    ) -> Self {
         Self {
             tree_start_work,
             work_spent: 0,
@@ -122,96 +128,60 @@ impl SepBackoffBudget {
             consecutive_empty: 0,
             next_allowed_node: 0,
             policy,
+            cos_work,
         }
     }
 
-    fn on_restart(&mut self, nodes_processed: u64) {
+    #[must_use]
+    pub(crate) fn pool(num_cols: usize, tree_start_work: u64) -> Self {
+        Self::with_policy(tree_start_work, POOL_SEP_POLICY, vec![0.0; num_cols])
+    }
+
+    #[must_use]
+    pub(crate) const fn fresh(tree_start_work: u64) -> Self {
+        Self::with_policy(tree_start_work, FRESH_SEP_POLICY, Vec::new())
+    }
+
+    pub(crate) fn on_restart(&mut self, nodes_processed: u64) {
         self.consecutive_empty = 0;
         self.next_allowed_node = nodes_processed;
     }
 
-    fn work_cap(&self, cur_work: u64) -> u64 {
-        let tree_work = cur_work.saturating_sub(self.tree_start_work);
-        (tree_work / self.policy.work_divisor).max(self.policy.work_floor)
-    }
-
-    fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
-        nodes_processed >= self.next_allowed_node && self.work_spent < self.work_cap(cur_work)
-    }
-
-    fn yield_rate(&self, default_early: f64) -> f64 {
-        if self.total_scans >= 4 {
-            (self.productive_scans as f64) / (self.total_scans as f64)
-        } else {
-            default_early
-        }
-    }
-
-    fn record_outcome(&mut self, depth: u32, nodes_processed: u64, work_delta: u64, prod: bool) {
-        self.total_scans = self.total_scans.saturating_add(1);
-        self.work_spent = self.work_spent.saturating_add(work_delta);
-        if prod {
-            self.productive_scans = self.productive_scans.saturating_add(1);
-            self.consecutive_empty = 0;
-            let cooldown = if depth <= 2 {
-                self.policy.base_cooldown_shallow
-            } else {
-                self.policy.base_cooldown_deep
-            };
-            self.next_allowed_node = nodes_processed.saturating_add(cooldown);
-        } else {
-            self.consecutive_empty = self.consecutive_empty.saturating_add(1);
-            let shift = self.consecutive_empty.min(self.policy.backoff_max_shift);
-            let skip = (self.policy.backoff_base << shift).min(self.policy.max_backoff_nodes);
-            self.next_allowed_node = nodes_processed.saturating_add(skip);
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TreePoolSepState {
-    budget: SepBackoffBudget,
-    cos_work: Vec<f64>,
-}
-
-impl TreePoolSepState {
-    #[must_use]
-    pub(crate) fn new(num_cols: usize, tree_start_work: u64) -> Self {
-        Self {
-            budget: SepBackoffBudget::new(tree_start_work, POOL_SEP_POLICY),
-            cos_work: vec![0.0; num_cols],
-        }
-    }
-
-    pub(crate) fn on_restart(&mut self, nodes_processed: u64) {
-        self.budget.on_restart(nodes_processed);
-    }
-
     #[must_use]
     pub(crate) fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
-        self.budget.has_round_budget(nodes_processed, cur_work)
+        let tree_work = cur_work.saturating_sub(self.tree_start_work);
+        let work_cap = (tree_work / self.policy.work_divisor).max(self.policy.work_floor);
+        nodes_processed >= self.next_allowed_node && self.work_spent < work_cap
     }
 
     #[must_use]
-    pub(crate) fn should_scan(
+    pub(crate) fn should_run(
         &self,
         depth: u32,
+        max_depth: u32,
         nodes_processed: u64,
         cur_work: u64,
-        has_pooled: bool,
     ) -> bool {
-        if !has_pooled || !self.budget.has_round_budget(nodes_processed, cur_work) {
+        if depth < self.policy.min_depth
+            || depth > max_depth
+            || !self.has_round_budget(nodes_processed, cur_work)
+        {
             return false;
         }
-        if depth <= 4 {
+        if depth <= self.policy.shallow_depth {
             return true;
         }
-        let yield_rate = self.budget.yield_rate(0.5);
-        if depth <= 12 {
-            yield_rate >= 0.25
+        let yield_rate = if self.total_scans >= 4 {
+            (self.productive_scans as f64) / (self.total_scans as f64)
         } else {
-            yield_rate >= 0.50
-        }
+            self.policy.early_yield
+        };
+        let min_yield = if depth <= self.policy.mid_depth {
+            self.policy.mid_min_yield
+        } else {
+            self.policy.deep_min_yield
+        };
+        yield_rate >= min_yield
     }
 
     pub(crate) fn record_outcome(
@@ -221,8 +191,22 @@ impl TreePoolSepState {
         work_delta: u64,
         productive: bool,
     ) {
-        self.budget
-            .record_outcome(depth, nodes_processed, work_delta, productive);
+        self.total_scans = self.total_scans.saturating_add(1);
+        self.work_spent = self.work_spent.saturating_add(work_delta);
+        let skip = if productive {
+            self.productive_scans = self.productive_scans.saturating_add(1);
+            self.consecutive_empty = 0;
+            if depth <= 2 {
+                self.policy.base_cooldown
+            } else {
+                self.policy.base_cooldown.saturating_mul(2)
+            }
+        } else {
+            self.consecutive_empty = self.consecutive_empty.saturating_add(1);
+            let shift = self.consecutive_empty.min(self.policy.backoff_max_shift);
+            self.policy.base_cooldown << shift
+        };
+        self.next_allowed_node = nodes_processed.saturating_add(skip);
     }
 }
 
@@ -238,7 +222,7 @@ pub(crate) struct TreePoolSelectCtx<'a> {
 
 pub(crate) fn select_tree_pool_cuts(
     pool: &mut GlobalCutPool,
-    sep_state: &mut TreePoolSepState,
+    gate: &mut TreeSepGate,
     ctx: &TreePoolSelectCtx<'_>,
 ) -> Vec<(CutId, Cut)> {
     if ctx.max_add == 0 || !pool.has_pooled() {
@@ -259,15 +243,14 @@ pub(crate) fn select_tree_pool_cuts(
     let obj_norm = ctx.lp.obj.iter().map(|v| v * v).sum::<f64>().sqrt();
     let max_cut_nnz = (ctx.lp.num_cols / 2).clamp(20, 400);
     let (ids, cuts): (Vec<CutId>, Vec<Cut>) = raw.into_iter().unzip();
-    let scores: Vec<f64> = cuts
-        .iter()
-        .map(|c| compute_cut_score(c, &ctx.lp.obj, obj_norm, max_cut_nnz))
-        .collect();
-    if sep_state.cos_work.len() != ctx.lp.num_cols {
-        sep_state.cos_work.resize(ctx.lp.num_cols, 0.0);
-    }
-    let (selected_idx, _) =
-        select_fair_orthogonal_indices(&cuts, &scores, ctx.max_add, &mut sep_state.cos_work);
+    let (_, selected_idx, _) = score_and_select_fair_orthogonal(
+        &cuts,
+        &ctx.lp.obj,
+        obj_norm,
+        max_cut_nnz,
+        ctx.max_add,
+        &mut gate.cos_work,
+    );
 
     let mut cut_slots: Vec<Option<Cut>> = cuts.into_iter().map(Some).collect();
     let mut chosen = Vec::with_capacity(selected_idx.len());
@@ -275,7 +258,15 @@ pub(crate) fn select_tree_pool_cuts(
         let Some(cut) = cut_slots[i].take() else {
             continue;
         };
-        verify_tree_cut_paranoia(pool, ids[i], &cut, ctx);
+        let scope = pool.get(ids[i]).map_or(CutScope::Global, |e| e.scope);
+        verify_scoped_cut_paranoia(
+            ctx.orig_problem,
+            ctx.map,
+            ctx.debug_sol,
+            scope,
+            &cut,
+            "tree_pool_reactivate",
+        );
         chosen.push((ids[i], cut));
     }
     if chosen.is_empty() {
@@ -302,88 +293,8 @@ fn verify_scoped_cut_paranoia(
         }
         CutScope::Local(_) => false,
     };
-    if !should_check {
-        return;
-    }
-    let orig_cols: Vec<ColIdx> = cut
-        .cols
-        .iter()
-        .map(|&c| ColIdx(map.reduced_to_orig[c] as u32))
-        .collect();
-    dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, label);
-}
-
-fn verify_tree_cut_paranoia(
-    pool: &GlobalCutPool,
-    id: CutId,
-    cut: &Cut,
-    ctx: &TreePoolSelectCtx<'_>,
-) {
-    let scope = pool.get(id).map_or(CutScope::Global, |e| e.scope);
-    verify_scoped_cut_paranoia(
-        ctx.orig_problem,
-        ctx.map,
-        ctx.debug_sol,
-        scope,
-        cut,
-        "tree_pool_reactivate",
-    );
-}
-
-const TREE_FRESH_WORK_FLOOR: u64 = 40_000;
-const TREE_FRESH_WORK_DIVISOR: u64 = 25;
-const TREE_FRESH_MAX_BACKOFF_NODES: u64 = 512;
-const TREE_FRESH_GMI_MAX_ROWS: usize = 12;
-const TREE_FRESH_HEAVY_ROW_LIMIT: usize = 2_000;
-
-#[derive(Debug, Clone)]
-pub(crate) struct TreeFreshSepState {
-    budget: SepBackoffBudget,
-}
-
-impl TreeFreshSepState {
-    #[must_use]
-    pub(crate) const fn new(tree_start_work: u64) -> Self {
-        Self {
-            budget: SepBackoffBudget::new(tree_start_work, FRESH_SEP_POLICY),
-        }
-    }
-
-    pub(crate) fn on_restart(&mut self, nodes_processed: u64) {
-        self.budget.on_restart(nodes_processed);
-    }
-
-    #[must_use]
-    pub(crate) fn has_round_budget(&self, nodes_processed: u64, cur_work: u64) -> bool {
-        self.budget.has_round_budget(nodes_processed, cur_work)
-    }
-
-    #[must_use]
-    pub(crate) fn should_separate(
-        &self,
-        depth: u32,
-        max_depth: u32,
-        nodes_processed: u64,
-        cur_work: u64,
-    ) -> bool {
-        if depth == 0
-            || depth > max_depth
-            || !self.budget.has_round_budget(nodes_processed, cur_work)
-        {
-            return false;
-        }
-        depth <= 2 || self.budget.yield_rate(1.0) >= 0.25
-    }
-
-    pub(crate) fn record_outcome(
-        &mut self,
-        depth: u32,
-        nodes_processed: u64,
-        work_delta: u64,
-        productive: bool,
-    ) {
-        self.budget
-            .record_outcome(depth, nodes_processed, work_delta, productive);
+    if should_check {
+        verify_cut_paranoia_raw(map, dbg, cut, label);
     }
 }
 
@@ -395,54 +306,20 @@ pub(crate) struct TreeFreshGmiInput<'a> {
 }
 
 pub(crate) struct TreeFreshSepCtx<'a> {
-    pub(crate) orig_problem: &'a MipProblem,
+    pub(crate) common: TreePoolSelectCtx<'a>,
     pub(crate) reduced: &'a MipProblem,
-    pub(crate) map: &'a PresolveMap,
-    pub(crate) lp: &'a LpProblem,
     pub(crate) orig_num_rows: usize,
     pub(crate) active_cuts: &'a [CutId],
-    pub(crate) primal: &'a [f64],
     pub(crate) gmi: Option<TreeFreshGmiInput<'a>>,
     pub(crate) preselected: &'a [Cut],
     pub(crate) lp_bounds_scope: CutScope,
-    pub(crate) cur_inc_min_obj: Option<f64>,
     pub(crate) toggles: &'a SolverToggles,
-    pub(crate) debug_sol: Option<&'a DebugSolution>,
-    pub(crate) max_add: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct TreeFreshSepResult {
     pub(crate) selected: Vec<GlobalCut>,
     pub(crate) unselected: Vec<GlobalCut>,
-}
-
-fn collect_structural_family(
-    family: &'static str,
-    scope: CutScope,
-    min_efficacy: f64,
-    telemetry: &mut SubsystemTelemetry,
-    out: &mut Vec<GlobalCut>,
-    run: impl FnOnce(&mut Vec<Cut>),
-) {
-    let t = Timer::start();
-    let mut raw = Vec::new();
-    run(&mut raw);
-    let elapsed_s = t.elapsed_s();
-    let mut kept = 0u64;
-    for mut cut in raw {
-        cut.family = family;
-        if cut.efficacy < min_efficacy {
-            continue;
-        }
-        if let Some(gc) = GlobalCut::try_certify(cut, scope) {
-            out.push(gc);
-            kept += 1;
-        }
-    }
-    if kept > 0 || elapsed_s > 0.0 {
-        telemetry.record_cut_generated(family, kept, elapsed_s);
-    }
 }
 
 fn collect_tree_fresh_gmi(
@@ -458,13 +335,13 @@ fn collect_tree_fresh_gmi(
     };
     let t = Timer::start();
     let guard = GlobalGmiGuard {
-        global_lb: &ctx.lp.col_lb,
-        global_ub: &ctx.lp.col_ub,
+        global_lb: &ctx.common.lp.col_lb,
+        global_ub: &ctx.common.lp.col_ub,
         node_lb: gmi_in.node_lb,
         node_ub: gmi_in.node_ub,
         row_scopes,
         base_scope: ctx.lp_bounds_scope,
-        cur_inc_min_obj: ctx.cur_inc_min_obj,
+        cur_inc_min_obj: ctx.common.cur_inc_min_obj,
         max_frac_rows: TREE_FRESH_GMI_MAX_ROWS,
     };
     let mut gmi_out = Vec::new();
@@ -489,87 +366,32 @@ fn collect_tree_fresh_candidates(
     min_eff: f64,
     telemetry: &mut SubsystemTelemetry,
 ) -> Vec<GlobalCut> {
-    let cut_ctx = CutContext {
-        lp: ctx.lp,
-        primal: ctx.primal,
-        is_int: &pre.is_int,
-        is_bin: &pre.is_bin,
-        row_is_int_slack: &pre.row_is_int_slack,
-        vubs: &pre.vubs,
-        vlbs: &pre.vlbs,
-        orig_num_rows: ctx.orig_num_rows,
-        max_cut_nnz: pre.max_cut_nnz,
-    };
+    let cut_ctx = pre.cut_context(ctx.common.lp, ctx.common.primal);
     let mut certified: Vec<GlobalCut> = Vec::new();
-    let active_cuts = ctx.lp.num_rows.saturating_sub(ctx.orig_num_rows);
-    let scope = ctx.lp_bounds_scope;
+    let active_cuts = ctx.common.lp.num_rows.saturating_sub(ctx.orig_num_rows);
     let run_heavy = ctx.orig_num_rows <= TREE_FRESH_HEAVY_ROW_LIMIT;
-    if run_heavy && ctx.toggles.is_enabled(Component::Cmir) {
-        collect_structural_family(
-            Component::Cmir.as_str(),
-            scope,
-            min_eff,
-            telemetry,
-            &mut certified,
-            |buf| separate_cmir_cuts(&cut_ctx, buf),
-        );
-    }
-    if run_heavy && ctx.toggles.is_enabled(Component::FlowCover) {
-        collect_structural_family(
-            Component::FlowCover.as_str(),
-            scope,
-            min_eff,
-            telemetry,
-            &mut certified,
-            |buf| separate_flow_cover_cuts(&cut_ctx, buf),
-        );
-    }
-    if run_heavy && ctx.toggles.is_enabled(Component::KnapsackCover) {
-        collect_structural_family(
-            Component::KnapsackCover.as_str(),
-            scope,
-            min_eff,
-            telemetry,
-            &mut certified,
-            |buf| separate_knapsack_cover_cuts(&cut_ctx, buf),
-        );
-    }
-    if ctx.toggles.is_enabled(Component::CliqueCuts)
-        && !clique_cap_reached(ctx.orig_num_rows, active_cuts)
-    {
-        collect_structural_family("clique", scope, min_eff, telemetry, &mut certified, |buf| {
-            separate_clique_cuts(&cut_ctx, &pre.clique_graph, buf);
-        });
-    }
-    if ctx.toggles.is_enabled(Component::ImpliedBoundCuts) {
-        collect_structural_family(
-            "implied_bound",
-            scope,
-            min_eff,
-            telemetry,
-            &mut certified,
-            |buf| separate_implied_bound_cuts(&cut_ctx, &pre.implied_bounds, buf),
-        );
-    }
-    if run_heavy && ctx.toggles.is_enabled(Component::ZeroHalf) {
-        collect_structural_family(
-            Component::ZeroHalf.as_str(),
-            scope,
-            min_eff,
-            telemetry,
-            &mut certified,
-            |buf| separate_zero_half_cuts(&cut_ctx, buf),
-        );
-    }
-    if ctx.toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty() {
-        collect_structural_family(
-            Component::McfCuts.as_str(),
-            scope,
-            min_eff,
-            telemetry,
-            &mut certified,
-            |buf| separate_mcf_cuts(&cut_ctx, &pre.mcf_graph, buf),
-        );
+    for fam in NON_GMI_FAMILIES {
+        if (!run_heavy && fam.is_heavy()) || !fam.is_enabled(pre, active_cuts, ctx.toggles) {
+            continue;
+        }
+        let t = Timer::start();
+        let mut raw = Vec::new();
+        fam.separate_structural(&cut_ctx, pre, &mut raw);
+        let elapsed_s = t.elapsed_s();
+        let name = fam.name();
+        let mut kept = 0u64;
+        for mut cut in raw {
+            cut.family = name;
+            if cut.efficacy >= min_eff
+                && let Some(gc) = GlobalCut::try_certify(cut, ctx.lp_bounds_scope)
+            {
+                certified.push(gc);
+                kept += 1;
+            }
+        }
+        if kept > 0 || elapsed_s > 0.0 {
+            telemetry.record_cut_generated(name, kept, elapsed_s);
+        }
     }
     if ctx.toggles.is_enabled(Component::Gmi) {
         collect_tree_fresh_gmi(
@@ -589,15 +411,18 @@ pub(crate) fn separate_tree_fresh_cuts(
     ctx: &TreeFreshSepCtx<'_>,
     telemetry: &mut SubsystemTelemetry,
 ) -> TreeFreshSepResult {
-    if ctx.max_add == 0
+    let common = &ctx.common;
+    if common.max_add == 0
         || !ctx.lp_bounds_scope.is_global_repository_eligible()
-        || !ctx.lp_bounds_scope.is_valid_for_cutoff(ctx.cur_inc_min_obj)
+        || !ctx
+            .lp_bounds_scope
+            .is_valid_for_cutoff(common.cur_inc_min_obj)
     {
         return TreeFreshSepResult::default();
     }
 
     let min_eff = cache.pool.policy().tree_fresh_min_efficacy;
-    let row_scopes: Vec<CutScope> = (0..ctx.lp.num_rows)
+    let row_scopes: Vec<CutScope> = (0..common.lp.num_rows)
         .map(|r| {
             if r < ctx.orig_num_rows {
                 ctx.lp_bounds_scope
@@ -610,12 +435,12 @@ pub(crate) fn separate_tree_fresh_cuts(
         })
         .collect();
 
-    let Some(pre) = cache.ensure_precomp(ctx.reduced, ctx.lp, ctx.orig_num_rows, ctx.toggles)
+    let Some(pre) = cache.ensure_precomp(ctx.reduced, common.lp, ctx.orig_num_rows, ctx.toggles)
     else {
         return TreeFreshSepResult::default();
     };
-    if pre.cos_work.len() != ctx.lp.num_cols {
-        pre.cos_work.resize(ctx.lp.num_cols, 0.0);
+    if pre.cos_work.len() != common.lp.num_cols {
+        pre.cos_work.resize(common.lp.num_cols, 0.0);
     }
     let mut certified = collect_tree_fresh_candidates(pre, ctx, &row_scopes, min_eff, telemetry);
     if !ctx.preselected.is_empty() {
@@ -627,9 +452,9 @@ pub(crate) fn separate_tree_fresh_cuts(
 
     for gc in &certified {
         verify_scoped_cut_paranoia(
-            ctx.orig_problem,
-            ctx.map,
-            ctx.debug_sol,
+            common.orig_problem,
+            common.map,
+            common.debug_sol,
             gc.scope(),
             gc.cut(),
             "tree_fresh_cut",
@@ -637,12 +462,14 @@ pub(crate) fn separate_tree_fresh_cuts(
     }
 
     let raw_cuts: Vec<Cut> = certified.iter().map(|gc| gc.cut().clone()).collect();
-    let scores: Vec<f64> = raw_cuts
-        .iter()
-        .map(|c| compute_cut_score(c, &ctx.lp.obj, pre.obj_norm, pre.max_cut_nnz))
-        .collect();
-    let (selected_idx, _) =
-        select_fair_orthogonal_indices(&raw_cuts, &scores, ctx.max_add, &mut pre.cos_work);
+    let (scores, selected_idx, _) = score_and_select_fair_orthogonal(
+        &raw_cuts,
+        &common.lp.obj,
+        pre.obj_norm,
+        pre.max_cut_nnz,
+        common.max_add,
+        &mut pre.cos_work,
+    );
 
     let mut slots: Vec<Option<GlobalCut>> = certified.into_iter().map(Some).collect();
     let mut selected = Vec::with_capacity(selected_idx.len());
@@ -651,7 +478,7 @@ pub(crate) fn separate_tree_fresh_cuts(
             selected.push(gc);
         }
     }
-    let max_unselected = ctx.max_add.saturating_mul(2);
+    let max_unselected = common.max_add.saturating_mul(2);
     let mut remaining: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_some()).collect();
     remaining.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
     let unselected: Vec<GlobalCut> = remaining
@@ -669,6 +496,7 @@ pub(crate) fn separate_tree_fresh_cuts(
 mod tests {
     use super::*;
     use crate::cuts::{CutPolicy, GlobalCut};
+    use crate::index::ColIdx;
     use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
 
     fn tiny_mip() -> (MipProblem, PresolveMap, LpProblem) {
@@ -727,7 +555,7 @@ mod tests {
         let id = pool.insert_in_lp(GlobalCut::global(cut), 1, true);
         pool.retire_from_lp(id, true);
 
-        let mut sep = TreePoolSepState::new(2, 0);
+        let mut sep = TreeSepGate::pool(2, 0);
         let child_primal = [0.7, 0.8];
         let ctx = TreePoolSelectCtx {
             orig_problem: &prob,
@@ -746,19 +574,19 @@ mod tests {
 
     #[test]
     fn zero_yield_backoff_halts_scanning_deterministically() {
-        let mut sep = TreePoolSepState::new(4, 0);
-        assert!(sep.should_scan(1, 0, 0, true));
+        let mut sep = TreeSepGate::pool(4, 0);
+        assert!(sep.should_run(1, u32::MAX, 0, 0));
         sep.record_outcome(1, 1, 100, false);
-        assert!(!sep.should_scan(1, 5, 1000, true));
-        assert!(sep.should_scan(1, 9, 1000, true));
+        assert!(!sep.should_run(1, u32::MAX, 5, 1000));
+        assert!(sep.should_run(1, u32::MAX, 9, 1000));
 
         for step in 0..6u64 {
-            let n = sep.budget.next_allowed_node + step;
+            let n = sep.next_allowed_node + step;
             sep.record_outcome(1, n, 100, false);
         }
-        assert!(!sep.should_scan(8, sep.budget.next_allowed_node + 1, 1_000_000, true));
-        assert!(!sep.should_scan(15, sep.budget.next_allowed_node + 1, 1_000_000, true));
-        assert!(!sep.should_scan(1, sep.budget.next_allowed_node - 1, 1_000_000, true));
+        assert!(!sep.should_run(8, u32::MAX, sep.next_allowed_node + 1, 1_000_000));
+        assert!(!sep.should_run(15, u32::MAX, sep.next_allowed_node + 1, 1_000_000));
+        assert!(!sep.should_run(1, u32::MAX, sep.next_allowed_node - 1, 1_000_000));
     }
 
     #[test]
@@ -775,7 +603,7 @@ mod tests {
         };
         let id = pool.insert(GlobalCut::global(cut));
         let dbg = DebugSolution::new(vec![0.0, 1.0], 1e-6);
-        let mut sep = TreePoolSepState::new(2, 0);
+        let mut sep = TreeSepGate::pool(2, 0);
         let child_primal = [0.6, 0.8];
         let ctx = TreePoolSelectCtx {
             orig_problem: &prob,
@@ -1357,20 +1185,22 @@ mod tests {
                     node_ub: &ub,
                 });
                 let ctx = TreeFreshSepCtx {
-                    orig_problem: prob,
+                    common: TreePoolSelectCtx {
+                        orig_problem: prob,
+                        map: &map,
+                        lp: &cur_lp,
+                        primal: &sol.primal,
+                        cur_inc_min_obj: None,
+                        debug_sol: None,
+                        max_add: 8,
+                    },
                     reduced: prob,
-                    map: &map,
-                    lp: &cur_lp,
                     orig_num_rows,
                     active_cuts: &active_cuts,
-                    primal: &sol.primal,
                     gmi,
                     preselected: &[],
                     lp_bounds_scope: CutScope::Global,
-                    cur_inc_min_obj: None,
                     toggles,
-                    debug_sol: None,
-                    max_add: 8,
                 };
                 let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut tel);
                 let (mut batch, mut new_gcs) = (Vec::new(), Vec::new());
@@ -1622,13 +1452,18 @@ mod tests {
         let mut cache = RootCutCache::new(0, CutPolicy::default());
         cache.ensure_generation(0, 1);
         let ctx = TreeFreshSepCtx {
-            orig_problem: &prob,
+            common: TreePoolSelectCtx {
+                orig_problem: &prob,
+                map: &map,
+                lp: &lp,
+                primal: &sol.primal,
+                cur_inc_min_obj: None,
+                debug_sol: None,
+                max_add: 6,
+            },
             reduced: &prob,
-            map: &map,
-            lp: &lp,
             orig_num_rows: 1,
             active_cuts: &[],
-            primal: &sol.primal,
             gmi: Some(TreeFreshGmiInput {
                 basis: &sol.basis,
                 node_lb: &lp.col_lb,
@@ -1636,10 +1471,7 @@ mod tests {
             }),
             preselected: &[],
             lp_bounds_scope: CutScope::Global,
-            cur_inc_min_obj: None,
             toggles: &SolverToggles::default(),
-            debug_sol: None,
-            max_add: 6,
         };
         let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
         let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();
@@ -1821,13 +1653,18 @@ mod tests {
         let mut cache = RootCutCache::new(0, CutPolicy::default());
         cache.ensure_generation(0, 2);
         let ctx = TreeFreshSepCtx {
-            orig_problem: &prob,
+            common: TreePoolSelectCtx {
+                orig_problem: &prob,
+                map: &map,
+                lp: &lp,
+                primal: &sol.primal,
+                cur_inc_min_obj: None,
+                debug_sol: None,
+                max_add: 6,
+            },
             reduced: &prob,
-            map: &map,
-            lp: &lp,
             orig_num_rows: 2,
             active_cuts: &[],
-            primal: &sol.primal,
             gmi: Some(TreeFreshGmiInput {
                 basis: &sol.basis,
                 node_lb: &lp.col_lb,
@@ -1835,10 +1672,7 @@ mod tests {
             }),
             preselected: &[],
             lp_bounds_scope: CutScope::Global,
-            cur_inc_min_obj: None,
             toggles: &SolverToggles::default(),
-            debug_sol: None,
-            max_add: 6,
         };
         let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
         let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();
@@ -1952,13 +1786,18 @@ mod tests {
         let mut cache = RootCutCache::new(0, CutPolicy::default());
         cache.ensure_generation(0, 3);
         let ctx = TreeFreshSepCtx {
-            orig_problem: &prob,
+            common: TreePoolSelectCtx {
+                orig_problem: &prob,
+                map: &map,
+                lp: &lp,
+                primal: &sol.primal,
+                cur_inc_min_obj: None,
+                debug_sol: None,
+                max_add: 6,
+            },
             reduced: &prob,
-            map: &map,
-            lp: &lp,
             orig_num_rows: 3,
             active_cuts: &[],
-            primal: &sol.primal,
             gmi: Some(TreeFreshGmiInput {
                 basis: &sol.basis,
                 node_lb: &lp.col_lb,
@@ -1966,10 +1805,7 @@ mod tests {
             }),
             preselected: &[],
             lp_bounds_scope: CutScope::Global,
-            cur_inc_min_obj: None,
             toggles: &SolverToggles::default(),
-            debug_sol: None,
-            max_add: 6,
         };
         let res = separate_tree_fresh_cuts(&mut cache, &ctx, &mut SubsystemTelemetry::default());
         let tree_cuts: Vec<GlobalCut> = res.selected.into_iter().chain(res.unselected).collect();

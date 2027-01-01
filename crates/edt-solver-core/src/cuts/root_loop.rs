@@ -1,32 +1,29 @@
-use crate::budget::Budget;
-use crate::budget::Timer;
-use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
+use crate::budget::{Budget, Timer};
+use crate::cuts::clique::separate_clique_cuts;
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
 use crate::cuts::dual_archive::RootDualArchive;
 use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::separate_gmi_cuts;
-use crate::cuts::implied_bound::{ImpliedBoundTable, separate_implied_bound_cuts};
-use crate::cuts::manage::clique_cap_reached;
+use crate::cuts::implied_bound::separate_implied_bound_cuts;
 use crate::cuts::manage::{
-    AppliedRound, CutLoopState, PurgeParams, RoundDecision, RoundOutcome, compute_loop_cut_limits,
-    extended_max_rounds, max_primal_diff, prepare_round_capacity, publish_reusable_lp,
-    purge_pool_cuts_with_duals, record_accepted_families_dual_weighted, revert_appended_rows,
+    AppliedRound, CutLoopState, PurgeParams, RoundDecision, RoundOutcome, clique_cap_reached,
+    compute_loop_cut_limits, extended_max_rounds, max_primal_diff, prepare_root_cut_precomp,
+    prepare_round_capacity, publish_reusable_lp, purge_pool_cuts_with_duals,
+    record_accepted_families_dual_weighted, revert_appended_rows, separate_and_apply_round,
+    verify_cuts_paranoia,
 };
-use crate::cuts::manage::{prepare_root_cut_precomp, separate_and_apply_round};
-use crate::cuts::mcf::{McfGraph, separate_mcf_cuts};
-use crate::cuts::pool::CutContext;
-use crate::cuts::pool::{RootCutPrecomp, eval_min_obj};
+use crate::cuts::mcf::separate_mcf_cuts;
+use crate::cuts::pool::{CutContext, RootCutPrecomp, eval_min_obj};
 use crate::cuts::zero_half::separate_zero_half_cuts;
-use crate::cuts::{Cut, verify_cuts_paranoia};
 use crate::cuts::{
-    CutEnv, RootCutCache, RoundHeurHook, RoundHeurRequest, cut_dual_cutoff, cut_gap_closed,
+    Cut, CutEnv, RootCutCache, RoundHeurHook, RoundHeurRequest, cut_dual_cutoff, cut_gap_closed,
     work_fraction,
 };
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, ReusableLp};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::stats::{RootCutStopReason, SubsystemTelemetry};
-use crate::toggles::Component;
+use crate::toggles::{Component, SolverToggles};
 use crate::trace_log::TraceLog;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -94,17 +91,23 @@ struct RoundMeta {
     cut_work_start: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CutLoopExit {
-    Completed,
-    ReturnedEarly,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum CutRoundFlow {
     Continue,
     Break(RootCutStopReason),
     ReturnEarly(RootCutStopReason),
+}
+
+fn commit_applied_round(
+    state: &mut CutLoopState,
+    telemetry: &mut SubsystemTelemetry,
+    applied: &AppliedRound,
+    row_duals: &[f64],
+    gain: f64,
+) {
+    state.total_applied += applied.added;
+    state.cut_families.extend_from_slice(&applied.row_families);
+    record_accepted_families_dual_weighted(telemetry, applied, row_duals, gain);
 }
 
 pub(super) fn finish_optimal_round(
@@ -125,8 +128,6 @@ pub(super) fn finish_optimal_round(
     let round_iters = sol.iters;
     basis.clone_from(&sol.basis);
     state.cur_primal.clone_from(&sol.primal);
-    state.total_applied += applied.added;
-    state.cut_families.extend_from_slice(&applied.row_families);
     let new_obj = eval_min_obj(lp, &state.cur_primal);
     let gain = if new_obj.is_finite() {
         (new_obj - state.best_obj).max(0.0)
@@ -136,7 +137,7 @@ pub(super) fn finish_optimal_round(
     if new_obj.is_finite() && new_obj > state.best_obj {
         state.best_obj = new_obj;
     }
-    record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, gain);
+    commit_applied_round(state, pctx.telemetry, applied, &sol.row_duals, gain);
 
     cache.pool.update_lp_activity(
         lp,
@@ -235,25 +236,6 @@ fn run_inter_round_heur(
     fb.gap_closed && ctx.cutoff_enabled
 }
 
-fn emit_cut_round_heartbeat(
-    env: &CutEnv<'_>,
-    lp: &LpProblem,
-    best_obj: f64,
-    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
-) {
-    if let Some(trace) = pctx.outputs.trace.as_deref_mut() {
-        let dual_orig = best_obj.is_finite().then(|| lp.to_orig_obj(best_obj));
-        trace.maybe_heartbeat(
-            env.cut_cfg.budget.elapsed_secs(),
-            1,
-            *pctx.lp_iters,
-            crate::work::current(),
-            pctx.primal_orig,
-            dual_orig,
-        );
-    }
-}
-
 fn solve_cut_round_lp(
     env: &CutEnv<'_>,
     lp: &LpProblem,
@@ -317,36 +299,43 @@ fn handle_cut_round_outcome(
                 applied,
                 pctx,
             );
-            emit_cut_round_heartbeat(env, target.lp, state.best_obj, pctx);
-            match stop_reason {
-                None => CutRoundFlow::Continue,
-                Some(r) => CutRoundFlow::Break(r),
+            if let Some(trace) = pctx.outputs.trace.as_deref_mut() {
+                let dual_orig = state
+                    .best_obj
+                    .is_finite()
+                    .then(|| target.lp.to_orig_obj(state.best_obj));
+                trace.maybe_heartbeat(
+                    env.cut_cfg.budget.elapsed_secs(),
+                    1,
+                    *pctx.lp_iters,
+                    crate::work::current(),
+                    pctx.primal_orig,
+                    dual_orig,
+                );
             }
+            stop_reason.map_or(CutRoundFlow::Continue, CutRoundFlow::Break)
         }
-        LpStatus::Infeasible => {
-            state.total_applied += applied.added;
-            state.cut_families.extend_from_slice(&applied.row_families);
-            record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, 0.0);
-            *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
-            state.last_solved = Some(ReusableLp::new(Some(solver), sol));
-            CutRoundFlow::ReturnEarly(RootCutStopReason::Infeasible)
-        }
-        LpStatus::DualCutoff => {
-            let certified = pctx.scope.cur_primal_bound.is_some_and(|pb| {
-                cut_gap_closed(
-                    pb,
-                    sol.safe_dual_bound,
-                    opt_ctx.obj_sense,
-                    pctx.scope.min_obj_offset,
-                )
-            });
-            state.total_applied += applied.added;
-            state.cut_families.extend_from_slice(&applied.row_families);
-            record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, 0.0);
+        LpStatus::Infeasible | LpStatus::DualCutoff => {
+            let infeas = sol.status == LpStatus::Infeasible;
+            let certified = infeas
+                || pctx.scope.cur_primal_bound.is_some_and(|pb| {
+                    cut_gap_closed(
+                        pb,
+                        sol.safe_dual_bound,
+                        opt_ctx.obj_sense,
+                        pctx.scope.min_obj_offset,
+                    )
+                });
+            commit_applied_round(state, pctx.telemetry, applied, &sol.row_duals, 0.0);
             *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
             if certified {
                 state.last_solved = Some(ReusableLp::new(Some(solver), sol));
-                CutRoundFlow::ReturnEarly(RootCutStopReason::GapClosed)
+                let reason = if infeas {
+                    RootCutStopReason::Infeasible
+                } else {
+                    RootCutStopReason::GapClosed
+                };
+                CutRoundFlow::ReturnEarly(reason)
             } else {
                 state.last_solved = None;
                 CutRoundFlow::Break(RootCutStopReason::DualCutoffUncertified)
@@ -372,30 +361,6 @@ fn handle_cut_round_outcome(
     }
 }
 
-fn purge_before_extended_round(
-    target: &mut RoundTarget<'_>,
-    state: &mut CutLoopState,
-    orig_num_rows: usize,
-    pool_enabled: bool,
-) {
-    let dropped = purge_pool_cuts_with_duals(
-        target.lp,
-        target.basis,
-        target.cache,
-        PurgeParams {
-            orig_num_rows,
-            min_lp_age: 0,
-            protect_degenerate: false,
-            retain_in_pool: pool_enabled,
-        },
-        None,
-    )
-    .dropped;
-    if dropped > 0 {
-        state.last_solved = None;
-    }
-}
-
 fn run_single_cut_round(
     env: &CutEnv<'_>,
     pre: &mut RootCutPrecomp,
@@ -410,8 +375,18 @@ fn run_single_cut_round(
     if round_budget.is_time_exceeded() || round_budget.lp_iters_exceeded(*pctx.lp_iters) {
         return CutRoundFlow::Break(RootCutStopReason::Budget);
     }
-    if meta.round >= meta.base_max_rounds {
-        purge_before_extended_round(target, state, orig_num_rows, pool_enabled);
+    if meta.round >= meta.base_max_rounds
+        && purge_pool_cuts_with_duals(
+            target.lp,
+            target.basis,
+            target.cache,
+            PurgeParams::eager(orig_num_rows, pool_enabled),
+            None,
+        )
+        .dropped
+            > 0
+    {
+        state.last_solved = None;
     }
     let max_lp_iters = round_budget.remaining_lp_iters(*pctx.lp_iters, 15_000) as u64;
     let cap = prepare_round_capacity(
@@ -485,56 +460,38 @@ fn run_single_cut_round(
     )
 }
 
-fn finish_root_cut_cleanup(
-    target: &mut RoundTarget<'_>,
-    state: &mut CutLoopState,
-    orig_num_rows: usize,
-    pool_enabled: bool,
-) {
-    if target.lp.num_rows <= orig_num_rows {
-        return;
-    }
-    let duals_opt = state
-        .last_solved
-        .as_mut()
-        .filter(|r| r.solution.status == LpStatus::Optimal)
-        .map(|r| &mut r.solution.row_duals);
-    let purge = purge_pool_cuts_with_duals(
-        target.lp,
-        target.basis,
-        target.cache,
-        PurgeParams {
-            orig_num_rows,
-            min_lp_age: 0,
-            protect_degenerate: false,
-            retain_in_pool: pool_enabled,
-        },
-        duals_opt,
-    );
-    if purge.dropped > 0 {
-        if purge.duals_compacted
-            && let Some(r) = state.last_solved.as_mut()
-        {
-            r.solver = None;
-            r.solution.basis.clone_from(target.basis);
-        } else {
-            state.last_solved = None;
-        }
-    }
-}
-
 fn finalize_root_cut_loop(
     pre: RootCutPrecomp,
     target: &mut RoundTarget<'_>,
     state: &mut CutLoopState,
     orig_num_rows: usize,
-    pool_enabled: bool,
-    exit: CutLoopExit,
+    cleanup_pool_enabled: Option<bool>,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> usize {
-    if exit == CutLoopExit::Completed {
+    if let Some(pool_enabled) = cleanup_pool_enabled {
         *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
-        finish_root_cut_cleanup(target, state, orig_num_rows, pool_enabled);
+        let duals_opt = state
+            .last_solved
+            .as_mut()
+            .filter(|r| r.solution.status == LpStatus::Optimal)
+            .map(|r| &mut r.solution.row_duals);
+        let purge = purge_pool_cuts_with_duals(
+            target.lp,
+            target.basis,
+            target.cache,
+            PurgeParams::eager(orig_num_rows, pool_enabled),
+            duals_opt,
+        );
+        if purge.dropped > 0 {
+            if purge.duals_compacted
+                && let Some(r) = state.last_solved.as_mut()
+            {
+                r.solver = None;
+                r.solution.basis.clone_from(target.basis);
+            } else {
+                state.last_solved = None;
+            }
+        }
     }
     target.cache.store_precomp(pctx.scope.model_generation, pre);
     pctx.telemetry.cut_pool = target.cache.pool.stats();
@@ -599,7 +556,7 @@ pub(crate) fn run_root_cut_loop_profiled(
         max_per_round: eff_max_per_round,
     };
     let mut stop_reason = RootCutStopReason::MaxRounds;
-    let mut exit = CutLoopExit::Completed;
+    let mut run_cleanup = true;
     for round in 0..ext_max_rounds {
         let meta = RoundMeta {
             round,
@@ -624,7 +581,7 @@ pub(crate) fn run_root_cut_loop_profiled(
             }
             CutRoundFlow::ReturnEarly(r) => {
                 stop_reason = r;
-                exit = CutLoopExit::ReturnedEarly;
+                run_cleanup = false;
                 break;
             }
         }
@@ -635,8 +592,7 @@ pub(crate) fn run_root_cut_loop_profiled(
         &mut target,
         &mut state,
         orig_num_rows,
-        pool_enabled,
-        exit,
+        run_cleanup.then_some(pool_enabled),
         pctx,
     )
 }
@@ -644,8 +600,8 @@ pub(crate) fn run_root_cut_loop_profiled(
 const NUM_FAMILIES: usize = 8;
 pub(super) const MAX_GMI_WORK_FRAC: f64 = 0.85;
 
-#[derive(Clone, Copy)]
-enum SepFamily {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SepFamily {
     Cmir = 0,
     FlowCover = 1,
     KnapsackCover = 2,
@@ -656,12 +612,44 @@ enum SepFamily {
     Gmi = 7,
 }
 
+pub(super) const NON_GMI_FAMILIES: [SepFamily; 7] = [
+    SepFamily::Cmir,
+    SepFamily::FlowCover,
+    SepFamily::KnapsackCover,
+    SepFamily::Clique,
+    SepFamily::ImpliedBound,
+    SepFamily::ZeroHalf,
+    SepFamily::Mcf,
+];
+
+const SERIAL_ORDER: [SepFamily; NUM_FAMILIES] = [
+    SepFamily::Cmir,
+    SepFamily::FlowCover,
+    SepFamily::KnapsackCover,
+    SepFamily::Clique,
+    SepFamily::ImpliedBound,
+    SepFamily::ZeroHalf,
+    SepFamily::Mcf,
+    SepFamily::Gmi,
+];
+
+const PARALLEL_ORDER: [SepFamily; NUM_FAMILIES] = [
+    SepFamily::Cmir,
+    SepFamily::Gmi,
+    SepFamily::Mcf,
+    SepFamily::ZeroHalf,
+    SepFamily::FlowCover,
+    SepFamily::KnapsackCover,
+    SepFamily::Clique,
+    SepFamily::ImpliedBound,
+];
+
 impl SepFamily {
     const fn canonical_idx(self) -> usize {
         self as usize
     }
 
-    const fn name(self) -> &'static str {
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Cmir => Component::Cmir.as_str(),
             Self::FlowCover => Component::FlowCover.as_str(),
@@ -686,6 +674,52 @@ impl SepFamily {
             Self::Gmi => "root_cut_gmi",
         }
     }
+
+    pub(super) const fn is_heavy(self) -> bool {
+        matches!(
+            self,
+            Self::Cmir | Self::FlowCover | Self::KnapsackCover | Self::ZeroHalf
+        )
+    }
+
+    pub(super) fn is_enabled(
+        self,
+        pre: &RootCutPrecomp,
+        active_cuts: usize,
+        toggles: &SolverToggles,
+    ) -> bool {
+        match self {
+            Self::Cmir => toggles.is_enabled(Component::Cmir),
+            Self::FlowCover => toggles.is_enabled(Component::FlowCover),
+            Self::KnapsackCover => toggles.is_enabled(Component::KnapsackCover),
+            Self::Clique => {
+                toggles.is_enabled(Component::CliqueCuts)
+                    && !clique_cap_reached(pre.orig_num_rows, active_cuts)
+            }
+            Self::ImpliedBound => toggles.is_enabled(Component::ImpliedBoundCuts),
+            Self::ZeroHalf => toggles.is_enabled(Component::ZeroHalf),
+            Self::Mcf => toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty(),
+            Self::Gmi => toggles.is_enabled(Component::Gmi),
+        }
+    }
+
+    pub(super) fn separate_structural(
+        self,
+        ctx: &CutContext<'_>,
+        pre: &RootCutPrecomp,
+        out: &mut Vec<Cut>,
+    ) {
+        match self {
+            Self::Cmir => separate_cmir_cuts(ctx, out),
+            Self::FlowCover => separate_flow_cover_cuts(ctx, out),
+            Self::KnapsackCover => separate_knapsack_cover_cuts(ctx, out),
+            Self::Clique => separate_clique_cuts(ctx, &pre.clique_graph, out),
+            Self::ImpliedBound => separate_implied_bound_cuts(ctx, &pre.implied_bounds, out),
+            Self::ZeroHalf => separate_zero_half_cuts(ctx, out),
+            Self::Mcf => separate_mcf_cuts(ctx, &pre.mcf_graph, out),
+            Self::Gmi => {}
+        }
+    }
 }
 
 struct SepOutcome {
@@ -699,9 +733,7 @@ struct SepOutcome {
 #[derive(Clone, Copy)]
 struct SepInputs<'a> {
     ctx: &'a CutContext<'a>,
-    clique_graph: &'a CliqueGraph,
-    implied_bounds: &'a ImpliedBoundTable,
-    mcf_graph: &'a McfGraph,
+    pre: &'a RootCutPrecomp,
     basis: &'a Basis,
 }
 
@@ -711,17 +743,10 @@ fn run_single_family(fam: SepFamily, inputs: SepInputs<'_>) -> SepOutcome {
     let mut work = 0u64;
     {
         let _collect = crate::work::WorkCollect::new(&mut work);
-        match fam {
-            SepFamily::Cmir => separate_cmir_cuts(inputs.ctx, &mut cuts),
-            SepFamily::FlowCover => separate_flow_cover_cuts(inputs.ctx, &mut cuts),
-            SepFamily::KnapsackCover => separate_knapsack_cover_cuts(inputs.ctx, &mut cuts),
-            SepFamily::Clique => separate_clique_cuts(inputs.ctx, inputs.clique_graph, &mut cuts),
-            SepFamily::ImpliedBound => {
-                separate_implied_bound_cuts(inputs.ctx, inputs.implied_bounds, &mut cuts);
-            }
-            SepFamily::ZeroHalf => separate_zero_half_cuts(inputs.ctx, &mut cuts),
-            SepFamily::Mcf => separate_mcf_cuts(inputs.ctx, inputs.mcf_graph, &mut cuts),
-            SepFamily::Gmi => separate_gmi_cuts(inputs.ctx, inputs.basis, &mut cuts),
+        if fam == SepFamily::Gmi {
+            separate_gmi_cuts(inputs.ctx, inputs.basis, &mut cuts);
+        } else {
+            fam.separate_structural(inputs.ctx, inputs.pre, &mut cuts);
         }
     }
     let name = fam.name();
@@ -750,94 +775,19 @@ fn merge_family_outcome(
     pool.extend(outcome.cuts);
 }
 
-fn run_serial_cut_pool(
+fn filter_enabled_families(
+    order: [SepFamily; NUM_FAMILIES],
     env: &CutEnv<'_>,
     pre: &RootCutPrecomp,
-    inputs: SepInputs<'_>,
-    work_frac: f64,
-    telemetry: &mut SubsystemTelemetry,
-) -> Vec<Cut> {
-    let toggles = &env.cut_cfg.toggles;
-    let active_cuts = inputs.ctx.lp.num_rows.saturating_sub(pre.orig_num_rows);
-    let non_gmi = [
-        (SepFamily::Cmir, toggles.is_enabled(Component::Cmir)),
-        (
-            SepFamily::FlowCover,
-            toggles.is_enabled(Component::FlowCover),
-        ),
-        (
-            SepFamily::KnapsackCover,
-            toggles.is_enabled(Component::KnapsackCover),
-        ),
-        (
-            SepFamily::Clique,
-            toggles.is_enabled(Component::CliqueCuts)
-                && !clique_cap_reached(pre.orig_num_rows, active_cuts),
-        ),
-        (
-            SepFamily::ImpliedBound,
-            toggles.is_enabled(Component::ImpliedBoundCuts),
-        ),
-        (SepFamily::ZeroHalf, toggles.is_enabled(Component::ZeroHalf)),
-        (
-            SepFamily::Mcf,
-            toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty(),
-        ),
-    ];
-    let mut pool = Vec::new();
-    for (fam, enabled) in non_gmi {
-        if enabled {
-            let outcome = run_single_family(fam, inputs);
-            merge_family_outcome(env, outcome, &mut pool, telemetry);
-        }
-    }
-    if work_frac < MAX_GMI_WORK_FRAC && toggles.is_enabled(Component::Gmi) {
-        let outcome = run_single_family(SepFamily::Gmi, inputs);
-        merge_family_outcome(env, outcome, &mut pool, telemetry);
-    }
-    pool
-}
-
-fn build_parallel_schedule(
-    env: &CutEnv<'_>,
-    pre: &RootCutPrecomp,
-    lp: &LpProblem,
+    active_cuts: usize,
     work_frac: f64,
 ) -> Vec<SepFamily> {
-    let toggles = &env.cut_cfg.toggles;
-    let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
-    let candidates = [
-        (SepFamily::Cmir, toggles.is_enabled(Component::Cmir)),
-        (
-            SepFamily::Gmi,
-            toggles.is_enabled(Component::Gmi) && work_frac < MAX_GMI_WORK_FRAC,
-        ),
-        (
-            SepFamily::Mcf,
-            toggles.is_enabled(Component::McfCuts) && !pre.mcf_graph.is_empty(),
-        ),
-        (SepFamily::ZeroHalf, toggles.is_enabled(Component::ZeroHalf)),
-        (
-            SepFamily::FlowCover,
-            toggles.is_enabled(Component::FlowCover),
-        ),
-        (
-            SepFamily::KnapsackCover,
-            toggles.is_enabled(Component::KnapsackCover),
-        ),
-        (
-            SepFamily::Clique,
-            toggles.is_enabled(Component::CliqueCuts)
-                && !clique_cap_reached(pre.orig_num_rows, active_cuts),
-        ),
-        (
-            SepFamily::ImpliedBound,
-            toggles.is_enabled(Component::ImpliedBoundCuts),
-        ),
-    ];
-    candidates
+    order
         .into_iter()
-        .filter_map(|(fam, enabled)| enabled.then_some(fam))
+        .filter(|&fam| {
+            (fam != SepFamily::Gmi || work_frac < MAX_GMI_WORK_FRAC)
+                && fam.is_enabled(pre, active_cuts, &env.cut_cfg.toggles)
+        })
         .collect()
 }
 
@@ -850,32 +800,26 @@ pub(super) fn separate_cut_pool_dispatch(
     work_frac: f64,
     telemetry: &mut SubsystemTelemetry,
 ) -> Vec<Cut> {
-    let ctx = CutContext {
-        lp,
-        primal: cur_primal,
-        is_int: &pre.is_int,
-        is_bin: &pre.is_bin,
-        row_is_int_slack: &pre.row_is_int_slack,
-        vubs: &pre.vubs,
-        vlbs: &pre.vlbs,
-        orig_num_rows: pre.orig_num_rows,
-        max_cut_nnz: pre.max_cut_nnz,
-    };
+    let ctx = pre.cut_context(lp, cur_primal);
     let inputs = SepInputs {
         ctx: &ctx,
-        clique_graph: &pre.clique_graph,
-        implied_bounds: &pre.implied_bounds,
-        mcf_graph: &pre.mcf_graph,
+        pre,
         basis,
     };
+    let active_cuts = lp.num_rows.saturating_sub(pre.orig_num_rows);
     let threads = env.cut_cfg.threads.max(1);
-    if threads <= 1 {
-        return run_serial_cut_pool(env, pre, inputs, work_frac, telemetry);
-    }
-
-    let schedule = build_parallel_schedule(env, pre, lp, work_frac);
-    if schedule.len() <= 1 {
-        return run_serial_cut_pool(env, pre, inputs, work_frac, telemetry);
+    let schedule = if threads <= 1 {
+        filter_enabled_families(SERIAL_ORDER, env, pre, active_cuts, work_frac)
+    } else {
+        filter_enabled_families(PARALLEL_ORDER, env, pre, active_cuts, work_frac)
+    };
+    if threads <= 1 || schedule.len() <= 1 {
+        let mut pool = Vec::new();
+        for fam in schedule {
+            let outcome = run_single_family(fam, inputs);
+            merge_family_outcome(env, outcome, &mut pool, telemetry);
+        }
+        return pool;
     }
 
     let slots: Vec<Mutex<Option<SepOutcome>>> =

@@ -1,7 +1,7 @@
 //! Immutable LP epoch snapshots and lazy `O(n + m)` basis migration for B&B tree search.
 
 use crate::budget::{Budget, Timer};
-use crate::cuts::tree_sep::{TreeFreshSepState, TreePoolSepState};
+use crate::cuts::tree_sep::TreeSepGate;
 use crate::cuts::{CutId, CutPolicy, CutScope, RootCutCache};
 use crate::lp::{
     Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, NodeBasis, ScaledLpModel,
@@ -21,8 +21,8 @@ pub(super) struct TreeCutManageState {
     pub(super) last_epoch_rebuild_work: u64,
     pub(super) window_remap_ok_base: u64,
     pub(super) window_remap_fb_base: u64,
-    pub(super) sep: TreePoolSepState,
-    pub(super) fresh: TreeFreshSepState,
+    pub(super) sep: TreeSepGate,
+    pub(super) fresh: TreeSepGate,
 }
 
 impl TreeCutManageState {
@@ -40,9 +40,19 @@ impl TreeCutManageState {
             last_epoch_rebuild_work: 0,
             window_remap_ok_base: 0,
             window_remap_fb_base: 0,
-            sep: TreePoolSepState::new(num_cols, tree_start_work),
-            fresh: TreeFreshSepState::new(tree_start_work),
+            sep: TreeSepGate::pool(num_cols, tree_start_work),
+            fresh: TreeSepGate::fresh(tree_start_work),
         }
+    }
+
+    fn remap_window(&self, tel: LpEpochTelemetry) -> (u64, u64) {
+        let win_ok = tel
+            .basis_remap_success
+            .saturating_sub(self.window_remap_ok_base);
+        let win_fb = tel
+            .basis_remap_fallback
+            .saturating_sub(self.window_remap_fb_base);
+        (win_ok.saturating_add(win_fb), win_fb)
     }
 }
 
@@ -147,26 +157,13 @@ pub(super) fn build_initial_lp_epoch(
 ) -> Arc<LpEpochData> {
     let orig_num_rows = cut_free_row_count(&lp);
     let num_cuts = lp.num_rows.saturating_sub(orig_num_rows);
-    if cut_cache.active.orig_num_rows != orig_num_rows {
-        for id in cut_cache.active.row_cuts.drain(..) {
-            cut_cache.pool.retire_from_lp(id, false);
-        }
-        cut_cache.active.orig_num_rows = orig_num_rows;
-    }
-    if cut_cache.active.row_cuts.len() > num_cuts {
-        for id in cut_cache.active.truncate_to_lp_rows(lp.num_rows) {
-            cut_cache.pool.retire_from_lp(id, false);
-        }
-    }
-    for r in (orig_num_rows + cut_cache.active.row_cuts.len())..lp.num_rows {
-        if let Some(id) =
-            cut_cache
-                .pool
-                .insert_lp_row(&lp, r, "root_prior", lp_bounds_scope, pool_enabled)
-        {
-            cut_cache.active.push(id);
-        }
-    }
+    cut_cache.sync_lp_cuts(
+        &lp,
+        orig_num_rows,
+        "root_prior",
+        lp_bounds_scope,
+        pool_enabled,
+    );
     if cut_cache.active.row_cuts.len() != num_cuts {
         for id in cut_cache.active.row_cuts.drain(..) {
             cut_cache.pool.retire_from_lp(id, false);
@@ -303,19 +300,29 @@ fn is_cut_safe_to_retire(st: &TreeState<'_, '_>, idx: usize, id: CutId, min_age:
     true
 }
 
+fn count_retirable_cuts(st: &TreeState<'_, '_>, min_age: u16) -> (usize, usize) {
+    let orig_num_rows = st.cuts.lp_epoch.orig_num_rows;
+    let mut count = 0usize;
+    let mut nnz = 0usize;
+    for (idx, &id) in st.cuts.lp_epoch.active_cuts.iter().enumerate() {
+        if is_cut_safe_to_retire(st, idx, id, min_age) {
+            let r = orig_num_rows + idx;
+            count += 1;
+            nnz += st.cuts.lp_epoch.lp.row_starts[r + 1] - st.cuts.lp_epoch.lp.row_starts[r];
+        }
+    }
+    (count, nnz)
+}
+
 fn remap_fallback_brake_active(st: &TreeState<'_, '_>) -> bool {
     let policy = st.cuts.cut_cache.pool.policy();
     if st.cuts.tree_cuts.effective_spacing_nodes > policy.tree_purge_min_spacing_nodes {
         return true;
     }
-    let tel = st.metrics.telemetry.lp_epochs;
-    let win_ok = tel
-        .basis_remap_success
-        .saturating_sub(st.cuts.tree_cuts.window_remap_ok_base);
-    let win_fb = tel
-        .basis_remap_fallback
-        .saturating_sub(st.cuts.tree_cuts.window_remap_fb_base);
-    let total = win_ok.saturating_add(win_fb);
+    let (total, win_fb) = st
+        .cuts
+        .tree_cuts
+        .remap_window(st.metrics.telemetry.lp_epochs);
     total >= 16 && (win_fb as f64) / (total as f64) > policy.tree_purge_max_fallback_rate
 }
 
@@ -338,40 +345,19 @@ pub(super) fn maybe_purge_tree_lp_cuts(env: &TreeEnv<'_>, st: &mut TreeState<'_,
     }
 
     let tel = st.metrics.telemetry.lp_epochs;
-    let win_ok = tel
-        .basis_remap_success
-        .saturating_sub(st.cuts.tree_cuts.window_remap_ok_base);
-    let win_fb = tel
-        .basis_remap_fallback
-        .saturating_sub(st.cuts.tree_cuts.window_remap_fb_base);
-    let remaps_total = win_ok.saturating_add(win_fb);
-    if remaps_total >= 16 {
-        let fb_rate = (win_fb as f64) / (remaps_total as f64);
-        if fb_rate > policy.tree_purge_max_fallback_rate {
-            st.cuts.tree_cuts.effective_spacing_nodes = st
-                .cuts
-                .tree_cuts
-                .effective_spacing_nodes
-                .saturating_mul(2)
-                .min(2_048);
-            st.cuts.tree_cuts.last_purge_nodes = st.ctrl.nodes_processed;
-            st.cuts.tree_cuts.window_remap_ok_base = tel.basis_remap_success;
-            st.cuts.tree_cuts.window_remap_fb_base = tel.basis_remap_fallback;
-            return 0;
-        }
+    let (remaps_total, win_fb) = st.cuts.tree_cuts.remap_window(tel);
+    if remaps_total >= 16
+        && (win_fb as f64) / (remaps_total as f64) > policy.tree_purge_max_fallback_rate
+    {
+        let tc = &mut st.cuts.tree_cuts;
+        tc.effective_spacing_nodes = tc.effective_spacing_nodes.saturating_mul(2).min(2_048);
+        tc.last_purge_nodes = st.ctrl.nodes_processed;
+        tc.window_remap_ok_base = tel.basis_remap_success;
+        tc.window_remap_fb_base = tel.basis_remap_fallback;
+        return 0;
     }
 
-    let orig_num_rows = st.cuts.lp_epoch.orig_num_rows;
-    let mut aged_count = 0usize;
-    let mut aged_nnz = 0usize;
-    for (idx, &id) in st.cuts.lp_epoch.active_cuts.iter().enumerate() {
-        let r = orig_num_rows + idx;
-        if is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit) {
-            aged_count += 1;
-            aged_nnz += st.cuts.lp_epoch.lp.row_starts[r + 1] - st.cuts.lp_epoch.lp.row_starts[r];
-        }
-    }
-
+    let (aged_count, aged_nnz) = count_retirable_cuts(st, policy.tree_lp_age_limit);
     if aged_count < policy.tree_purge_min_aged
         || (aged_count as f64) < (active_len as f64) * policy.tree_purge_min_frac
         || !purge_cost_benefit_passes(st, aged_nnz, remaps_total, win_fb)
@@ -483,13 +469,7 @@ pub(super) fn compact_due_aged_cuts(
     let purge_enabled =
         env.config.toggles.is_enabled(Component::TreeLpPurge) && !remap_fallback_brake_active(st);
     let aged_count = if purge_enabled {
-        st.cuts
-            .lp_epoch
-            .active_cuts
-            .iter()
-            .enumerate()
-            .filter(|&(idx, &id)| is_cut_safe_to_retire(st, idx, id, policy.tree_lp_age_limit))
-            .count()
+        count_retirable_cuts(st, policy.tree_lp_age_limit).0
     } else {
         0
     };
