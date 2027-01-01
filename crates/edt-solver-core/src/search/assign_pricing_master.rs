@@ -7,8 +7,10 @@ use crate::search::assign_pricing_detect::{
     AssignmentJob, AssignmentModel, JobSense, ModelCoverage, ResourceKind,
 };
 use crate::search::assign_pricing_dp::{
-    PricedPattern, PricingLimits, eval_pattern_exact, price_machine_type,
+    PricedPattern, PricingLimits, enumerate_residual_patterns, eval_pattern_exact,
+    price_machine_type,
 };
+use crate::search::types::{ObjLattice, round_min_dual_to_lattice};
 use crate::solve::{SolveConfig, SolveOutput, solve_mip};
 use crate::stats::LpTelemetry;
 use crate::toggles::{Component, SolverToggles};
@@ -57,12 +59,44 @@ impl ColumnPool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountCap {
+    #[default]
+    Unbounded,
+    Max(u64),
+}
+
+impl CountCap {
+    #[inline]
+    #[must_use]
+    pub const fn from_option(v: Option<u64>) -> Self {
+        match v {
+            Some(n) => Self::Max(n),
+            None => Self::Unbounded,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_option(self) -> Option<u64> {
+        match self {
+            Self::Unbounded => None,
+            Self::Max(n) => Some(n),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MasterLimits {
+    pub time_limit_s: f64,
+    pub work: CountCap,
+    pub nodes: CountCap,
+    pub lp_iters: CountCap,
+}
+
 #[derive(Debug, Clone)]
 pub struct MasterSolveCfg {
-    pub time_limit_s: f64,
-    pub work_limit: Option<u64>,
-    pub node_limit: Option<u64>,
-    pub lp_iter_limit: Option<u64>,
+    pub limits: MasterLimits,
     pub deterministic: bool,
     pub seed: u64,
     pub toggles: SolverToggles,
@@ -80,15 +114,103 @@ pub struct CgConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct CertifiedDualBound {
+    pub lb_q: Rat128,
+    pub pi: Vec<Rat128>,
+    pub rc_stars: Vec<Rat128>,
+}
+
+impl CertifiedDualBound {
+    #[must_use]
+    pub fn as_snapshot(&self) -> CertifiedSnapshot<'_> {
+        CertifiedSnapshot {
+            lb_q: self.lb_q,
+            pi: &self.pi,
+            rc_stars: &self.rc_stars,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CgResult {
     pub pool: ColumnPool,
     pub iters: usize,
-    pub best_lb_q: Option<Rat128>,
-    pub best_pi: Option<Vec<Rat128>>,
-    pub best_rc_stars: Option<Vec<Rat128>>,
+    pub best_cert: Option<CertifiedDualBound>,
     pub lp_optimal: bool,
     pub used_fast_path_calls: usize,
     pub used_general_path_calls: usize,
+}
+
+pub(crate) fn lb_q_to_cert_min(lb_q: Rat128, lattice: Option<ObjLattice>) -> f64 {
+    let raw_down = lb_q.to_f64_down();
+    let Some(lat) = lattice else {
+        return raw_down;
+    };
+    if let (Some(step), Some(off)) = (
+        Rat128::from_f64_exact(lat.step),
+        Rat128::from_f64_exact(lat.offset),
+    ) && let Some(c) = lb_q.ceil_to_lattice(step, off)
+    {
+        return c.to_f64_down().max(raw_down);
+    }
+    round_min_dual_to_lattice(raw_down, Some(lat))
+}
+
+pub(crate) fn rat_upper_for_incumbent(inc_min: f64) -> Option<Rat128> {
+    let den = 1_000_000i128;
+    let scaled = (inc_min + 1e-6 * (1.0 + inc_min.abs())) * (den as f64);
+    (inc_min.is_finite() && scaled.is_finite() && scaled.abs() <= (i128::MAX as f64) * 0.25)
+        .then(|| Rat128::new(scaled.ceil() as i128, den))
+        .flatten()
+        .filter(|r| r.to_f64_down() >= inc_min)
+}
+
+pub(crate) fn enumerate_residual_pools(
+    model: &AssignmentModel,
+    cert: CertifiedSnapshot<'_>,
+    gap: Rat128,
+    max_patterns: usize,
+    pricing_limits: PricingLimits,
+    budget: Budget,
+) -> (bool, Vec<Vec<PricedPattern>>, usize) {
+    let (mut complete, mut pools, mut cnt) =
+        (true, Vec::with_capacity(model.machine_types.len()), 0);
+    for (tid, mt) in model.machine_types.iter().enumerate() {
+        let rem = max_patterns.saturating_sub(cnt);
+        let Some(wc) = (rem > 0)
+            .then(|| remaining_work_until(budget, pricing_limits.work_cap, None))
+            .flatten()
+        else {
+            complete = false;
+            pools.push(Vec::new());
+            continue;
+        };
+        let lim = PricingLimits {
+            work_cap: wc,
+            ..pricing_limits
+        };
+        let res = enumerate_residual_patterns(mt, cert.pi, cert.rc_stars[tid], gap, rem, lim);
+        complete &= res.is_complete();
+        let pats = res.into_patterns();
+        cnt += pats.len();
+        pools.push(pats);
+    }
+    (complete, pools, cnt)
+}
+
+pub(crate) fn disable_reformulation_components(toggles: &mut SolverToggles) {
+    for c in [
+        Component::AssignmentPricing,
+        Component::BlockProjection,
+        Component::SeparatorDecomp,
+        Component::TargetReform,
+    ] {
+        toggles.disable(c);
+    }
+}
+
+pub(crate) fn pool_refs(pools: &[Vec<PricedPattern>]) -> Vec<Vec<&PricedPattern>> {
+    pools.iter().map(|p| p.iter().collect()).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -165,14 +287,16 @@ pub(crate) fn make_master_cfg(
         return None;
     }
     Some(MasterSolveCfg {
-        time_limit_s: if budget.is_deterministic() {
-            60.0
-        } else {
-            (rem_s * spec.time_frac).clamp(0.05, spec.max_time_s)
+        limits: MasterLimits {
+            time_limit_s: if budget.is_deterministic() {
+                60.0
+            } else {
+                (rem_s * spec.time_frac).clamp(0.05, spec.max_time_s)
+            },
+            work: CountCap::Max(remaining_work_until(budget, spec.desired_work, deadline)?),
+            nodes: CountCap::from_option(spec.node_limit),
+            lp_iters: CountCap::from_option(lp_iter_limit),
         },
-        work_limit: Some(remaining_work_until(budget, spec.desired_work, deadline)?),
-        node_limit: spec.node_limit,
-        lp_iter_limit,
         deterministic: budget.is_deterministic(),
         seed: spec.seed,
         toggles: toggles.clone(),
@@ -401,31 +525,23 @@ pub fn build_master_mip(
     pools: &[Vec<PricedPattern>],
     name: &str,
 ) -> MipProblem {
-    let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|p| p.iter().collect()).collect();
-    build_master_core(model, &refs, name, None).0
+    build_master_core(model, &pool_refs(pools), name, None).0
 }
 
 #[must_use]
 pub fn solve_master_mip(mip: &MipProblem, cfg: &MasterSolveCfg) -> SolveOutput {
     let mut toggles = cfg.toggles.clone();
-    for c in [
-        Component::AssignmentPricing,
-        Component::BlockProjection,
-        Component::SeparatorDecomp,
-        Component::TargetReform,
-    ] {
-        toggles.disable(c);
-    }
+    disable_reformulation_components(&mut toggles);
     let out = solve_mip(
         mip,
         &SolveConfig {
-            time_limit_s: cfg.time_limit_s,
+            time_limit_s: cfg.limits.time_limit_s,
             threads: 1,
             seed: cfg.seed,
             deterministic: cfg.deterministic,
-            node_limit: cfg.node_limit,
-            lp_iter_limit: cfg.lp_iter_limit,
-            work_limit: cfg.work_limit,
+            node_limit: cfg.limits.nodes.as_option(),
+            lp_iter_limit: cfg.limits.lp_iters.as_option(),
+            work_limit: cfg.limits.work.as_option(),
             toggles,
             initial_primal_cutoff: cfg.initial_primal_cutoff,
             ..SolveConfig::default()
@@ -500,8 +616,7 @@ pub fn reconstruct_reduced_solution(
     pools: &[Vec<PricedPattern>],
     master_sol: &[f64],
 ) -> Option<Vec<f64>> {
-    let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|p| p.iter().collect()).collect();
-    reconstruct_reduced_solution_refs(model, &refs, master_sol)
+    reconstruct_reduced_solution_refs(model, &pool_refs(pools), master_sol)
 }
 
 #[must_use]
@@ -577,9 +692,7 @@ pub fn compute_certified_lb(
 }
 
 struct BestDual {
-    lb_q: Rat128,
-    pi: Vec<Rat128>,
-    rc_stars: Vec<Rat128>,
+    cert: CertifiedDualBound,
     center: Vec<f64>,
 }
 
@@ -636,12 +749,14 @@ impl CgAcc {
         }
         let mut stop_now = false;
         if let Some(lb_q) = compute_certified_lb(model, &pi_q, &rc_stars)
-            && self.best.as_ref().is_none_or(|prev| lb_q > prev.lb_q)
+            && self.best.as_ref().is_none_or(|prev| lb_q > prev.cert.lb_q)
         {
             self.best = Some(BestDual {
-                lb_q,
-                pi: pi_q,
-                rc_stars,
+                cert: CertifiedDualBound {
+                    lb_q,
+                    pi: pi_q,
+                    rc_stars,
+                },
                 center: duals.to_vec(),
             });
             stop_now = on_certified_lb(lb_q);
@@ -665,11 +780,7 @@ fn solve_rmp_iter(
         .fold(100.0_f64, |m, p| {
             m.max(rat_to_f64_approx(p.exact_cost).abs())
         });
-    let refs: Vec<Vec<&PricedPattern>> = pool
-        .patterns_by_type()
-        .iter()
-        .map(|p| p.iter().collect())
-        .collect();
+    let refs = pool_refs(pool.patterns_by_type());
     let (mip, art_start) = build_master_core(
         model,
         &refs,
@@ -770,16 +881,10 @@ pub fn run_column_generation<F: FnMut(Rat128) -> bool>(
         }
     }
 
-    let (best_lb_q, best_pi, best_rc_stars) = match acc.best {
-        Some(b) => (Some(b.lb_q), Some(b.pi), Some(b.rc_stars)),
-        None => (None, None, None),
-    };
     CgResult {
         pool: acc.pool,
         iters,
-        best_lb_q,
-        best_pi,
-        best_rc_stars,
+        best_cert: acc.best.map(|b| b.cert),
         lp_optimal,
         used_fast_path_calls: acc.path_counts.0,
         used_general_path_calls: acc.path_counts.1,

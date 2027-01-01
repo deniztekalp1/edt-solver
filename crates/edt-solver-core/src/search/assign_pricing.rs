@@ -6,13 +6,15 @@ use crate::reformulate::rational::Rat128;
 use crate::search::assign_pricing_detect::{
     AssignmentModel, JobSense, ModelCoverage, detect_assignment_structure, passes_cheap_screen,
 };
-use crate::search::assign_pricing_dp::{PricedPattern, PricingLimits, enumerate_residual_patterns};
+use crate::search::assign_pricing_dp::{PricedPattern, PricingLimits};
 use crate::search::assign_pricing_master::{
-    CertifiedSnapshot, CgConfig, MasterBudgetSpec, ZeroLossSelection, build_master_mip_refs,
-    make_master_cfg, reconstruct_reduced_solution_refs, remaining_work_until,
+    CertifiedDualBound, CertifiedSnapshot, CgConfig, MasterBudgetSpec, ZeroLossSelection,
+    build_master_mip_refs, enumerate_residual_pools, lb_q_to_cert_min, make_master_cfg, pool_refs,
+    rat_upper_for_incumbent, reconstruct_reduced_solution_refs, remaining_work_until,
     run_column_generation, seed_initial_columns, select_zero_loss_patterns, solve_master_mip,
 };
 use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::target_reform::record_certified_root_dual;
 use crate::search::types::{
     ObjLattice, SearchOutput, certified_lattice_optimal, round_min_dual_to_lattice,
 };
@@ -58,15 +60,25 @@ pub enum AssignPricingStage {
     HandedOffToSearch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CertifiedDualSummary {
+    pub lb_q: Rat128,
+    pub min_dual: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PricingIncumbent {
+    pub min_obj: f64,
+    pub sol: Vec<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AssignPricingReport {
     pub detected_coverage: ModelCoverage,
     pub cg_iters: usize,
-    pub best_cert_lb_q: Option<Rat128>,
-    pub best_cert_min_dual: Option<f64>,
     pub stage: AssignPricingStage,
-    pub incumbent_min_obj: Option<f64>,
-    pub incumbent_sol: Option<Vec<f64>>,
+    pub certified_dual: Option<CertifiedDualSummary>,
+    pub incumbent: Option<PricingIncumbent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,11 +364,10 @@ impl SearchState {
             Err(o) => return o,
         };
         let start = self.cand_buf.len();
-        for k in 0..self.graph.job_pats[best_job].len() {
+        for &p in &self.graph.job_pats[best_job] {
             if !self.meter.charge(1) {
                 return DfsOutcome::Inconclusive;
             }
-            let p = self.graph.job_pats[best_job][k];
             if self.active[p] {
                 self.cand_buf.push(p);
             }
@@ -368,11 +379,10 @@ impl SearchState {
             }
             let pats = &self.graph.pats;
             self.cand_buf[start..end].sort_unstable_by_key(|&p| {
-                let pat = &pats[p];
                 (
-                    pat.size.saturating_mul(rem_machines).abs_diff(rem_unc),
-                    pat.type_id,
-                    pat.pool_idx,
+                    pats[p].size.saturating_mul(rem_machines).abs_diff(rem_unc),
+                    pats[p].type_id,
+                    pats[p].pool_idx,
                 )
             });
         }
@@ -387,19 +397,8 @@ impl SearchState {
             self.rem_mult[tid] -= 1;
             let mut next_unc = uncovered;
             next_unc.difference_with(self.graph.pats[p].mask);
-            for j in self.graph.pats[p].disjoint_mask.iter_ones() {
-                for k in 0..self.graph.job_pats[j].len() {
-                    if !self.meter.charge(1) || !self.deactivate(self.graph.job_pats[j][k]) {
-                        return DfsOutcome::Inconclusive;
-                    }
-                }
-            }
-            if self.rem_mult[tid] == 0 {
-                for q in self.graph.type_ranges[tid].clone() {
-                    if !self.meter.charge(1) || !self.deactivate(q) {
-                        return DfsOutcome::Inconclusive;
-                    }
-                }
+            if !self.deactivate_conflicting(p, tid) {
+                return DfsOutcome::Inconclusive;
             }
             let sub = self.dfs(next_unc, rem_machines - 1);
             if !matches!(sub, DfsOutcome::NotFound) {
@@ -416,6 +415,23 @@ impl SearchState {
         }
         self.cand_buf.truncate(start);
         DfsOutcome::NotFound
+    }
+    fn deactivate_conflicting(&mut self, p: usize, tid: usize) -> bool {
+        for j in self.graph.pats[p].disjoint_mask.iter_ones() {
+            for k in 0..self.graph.job_pats[j].len() {
+                if !self.meter.charge(1) || !self.deactivate(self.graph.job_pats[j][k]) {
+                    return false;
+                }
+            }
+        }
+        if self.rem_mult[tid] == 0 {
+            for q in self.graph.type_ranges[tid].clone() {
+                if !self.meter.charge(1) || !self.deactivate(q) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -559,30 +575,6 @@ pub fn search_zero_loss_compressed(
     }
 }
 
-fn lb_q_to_cert_min(lb_q: Rat128, lattice: Option<ObjLattice>) -> f64 {
-    let raw_down = lb_q.to_f64_down();
-    let Some(lat) = lattice else {
-        return raw_down;
-    };
-    if let (Some(step), Some(off)) = (
-        Rat128::from_f64_exact(lat.step),
-        Rat128::from_f64_exact(lat.offset),
-    ) && let Some(c) = lb_q.ceil_to_lattice(step, off)
-    {
-        return c.to_f64_down().max(raw_down);
-    }
-    round_min_dual_to_lattice(raw_down, Some(lat))
-}
-
-fn rat_upper_for_incumbent(inc_min: f64) -> Option<Rat128> {
-    let den = 1_000_000i128;
-    let scaled = (inc_min + 1e-6 * (1.0 + inc_min.abs())) * (den as f64);
-    (inc_min.is_finite() && scaled.is_finite() && scaled.abs() <= (i128::MAX as f64) * 0.25)
-        .then(|| Rat128::new(scaled.ceil() as i128, den))
-        .flatten()
-        .filter(|r| r.to_f64_down() >= inc_min)
-}
-
 enum Host<'a, 'b, 'c> {
     Root {
         env: &'a RootEnv<'a>,
@@ -648,25 +640,14 @@ impl Host<'_, '_, '_> {
         }
     }
     fn record_cert(&mut self, cert_min: f64, ctx: &str) {
-        if !cert_min.is_finite() {
-            return;
-        }
         match self {
             Self::Root { env, st } => {
-                st.root_min_dual = st.root_min_dual.max(cert_min);
-                st.certified_root_min_dual = Some(
-                    st.certified_root_min_dual
-                        .map_or(cert_min, |p| p.max(cert_min)),
-                );
-                if let Some(dbg) = st.debug_sol.as_ref()
-                    && st
-                        .inc
-                        .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-                {
-                    dbg.check_min_dual(env.orig_problem, cert_min, ctx);
-                }
+                record_certified_root_dual(env, st, cert_min, ctx);
             }
-            Self::Standalone { best_cert_min, .. } => *best_cert_min = best_cert_min.max(cert_min),
+            Self::Standalone { best_cert_min, .. } if cert_min.is_finite() => {
+                *best_cert_min = best_cert_min.max(cert_min);
+            }
+            Self::Standalone { .. } => {}
         }
     }
     fn accept_sol(
@@ -703,9 +684,7 @@ impl Host<'_, '_, '_> {
                 let cand = crate::reformulate::lattice::to_min_val(prob.obj_sense, obj);
                 inc.as_ref()
                     .is_none_or(|(p, _)| cand < *p - 1e-9)
-                    .then(|| {
-                        *inc = Some((cand, red));
-                    })
+                    .then(|| *inc = Some((cand, red)))
                     .is_some()
             }
         }
@@ -750,8 +729,11 @@ fn run_step5(
     let Some(cap) = remaining_work_until(ctx.budget, ctx.cfg.rmp_work_cap, None) else {
         return false;
     };
-    let dl = crate::work::current().saturating_add(cap);
-    let (is_root, mut improved) = (host.meta().0, false);
+    let (dl, is_root, mut improved) = (
+        crate::work::current().saturating_add(cap),
+        host.meta().0,
+        false,
+    );
     if ctx.model.coverage == ModelCoverage::Complete
         && let Some(snap) = cert_snap
         && let ZeroLossSelection::Ready { pools: narrow, .. } =
@@ -759,7 +741,6 @@ fn run_step5(
         && let Some(n_rem) = remaining_work_until(ctx.budget, cap, Some(dl))
     {
         let nw = n_rem.min((ctx.cfg.rmp_work_cap / 2).max(1));
-        let ndl = crate::work::current().saturating_add(nw);
         let zcfg = ZeroLossSearchCfg {
             work_cap: nw,
             max_visits: DEFAULT_ZERO_LOSS_MAX_VISITS,
@@ -780,6 +761,7 @@ fn run_step5(
                 } else {
                     "standalone_zero_loss"
                 };
+                let ndl = Some(crate::work::current().saturating_add(nw));
                 let spec = MasterBudgetSpec {
                     desired_work: nw,
                     time_frac: 0.15,
@@ -792,7 +774,7 @@ fn run_step5(
                     .solve_master_child(
                         ctx,
                         &narrow,
-                        Some(ndl),
+                        ndl,
                         spec,
                         (nm, "root:assignment_pricing_zero_loss"),
                     )
@@ -801,7 +783,7 @@ fn run_step5(
         }
     }
     if !host.is_closed() {
-        let refs: Vec<Vec<&PricedPattern>> = pools.iter().map(|p| p.iter().collect()).collect();
+        let refs = pool_refs(pools);
         let (nm, off, tf) = if is_root {
             ("assign_rmp_mip", 0xA551, 0.25)
         } else {
@@ -828,57 +810,27 @@ fn run_step5(
     improved
 }
 
-fn enumerate_residual_pools(
-    ctx: StepCtx<'_>,
-    cert: CertifiedSnapshot<'_>,
-    gap: Rat128,
-) -> (bool, Vec<Vec<PricedPattern>>, usize) {
-    let (mut complete, mut pools, mut cnt) =
-        (true, Vec::with_capacity(ctx.model.machine_types.len()), 0);
-    for (tid, mt) in ctx.model.machine_types.iter().enumerate() {
-        let rem = ctx.cfg.max_residual_patterns.saturating_sub(cnt);
-        if let Some(wc) = (rem > 0)
-            .then(|| remaining_work_until(ctx.budget, ctx.cfg.pricing_limits.work_cap, None))
-            .flatten()
-        {
-            let lim = PricingLimits {
-                work_cap: wc,
-                ..ctx.cfg.pricing_limits
-            };
-            let res = enumerate_residual_patterns(mt, cert.pi, cert.rc_stars[tid], gap, rem, lim);
-            complete &= res.is_complete();
-            let pats = res.into_patterns();
-            cnt += pats.len();
-            pools.push(pats);
-        } else {
-            complete = false;
-            pools.push(Vec::new());
-        }
-    }
-    (complete, pools, cnt)
-}
-
 fn run_step6(
     host: &mut Host<'_, '_, '_>,
     ctx: StepCtx<'_>,
     cert: CertifiedSnapshot<'_>,
 ) -> (AssignPricingStage, bool, bool) {
-    let Some(inc_min) = (!ctx.budget.is_stopped())
+    let handoff = (AssignPricingStage::HandedOffToSearch, false, false);
+    let Some((inc_min, raw_gap)) = (!ctx.budget.is_stopped())
         .then(|| host.inc_min(true))
         .flatten()
+        .and_then(|inc| Some((inc, rat_upper_for_incumbent(inc)?.checked_sub(cert.lb_q)?)))
     else {
-        return (AssignPricingStage::HandedOffToSearch, false, false);
+        return handoff;
     };
-    let Some(raw_gap) = rat_upper_for_incumbent(inc_min).and_then(|ub| ub.checked_sub(cert.lb_q))
-    else {
-        return (AssignPricingStage::HandedOffToSearch, false, false);
-    };
-    let gap = if raw_gap.is_negative() {
-        Rat128::ZERO
-    } else {
-        raw_gap
-    };
-    let (complete, res_pools, cnt) = enumerate_residual_pools(ctx, cert, gap);
+    let (complete, res_pools, cnt) = enumerate_residual_pools(
+        ctx.model,
+        cert,
+        raw_gap.max(Rat128::ZERO),
+        ctx.cfg.max_residual_patterns,
+        ctx.cfg.pricing_limits,
+        ctx.budget,
+    );
     if !complete || cnt > ctx.cfg.max_residual_patterns {
         return (
             AssignPricingStage::ResidualIncomplete {
@@ -894,6 +846,7 @@ fn run_step6(
     } else {
         ("standalone_res", 2)
     };
+    let refs = pool_refs(&res_pools);
     let spec = MasterBudgetSpec {
         desired_work: ctx.cfg.residual_work_cap,
         time_frac: 0.45,
@@ -902,7 +855,6 @@ fn run_step6(
         cutoff: None,
         seed: ctx.seed.wrapping_add(off),
     };
-    let refs: Vec<Vec<&PricedPattern>> = res_pools.iter().map(|p| p.iter().collect()).collect();
     let Some((out, improved)) = host.solve_master_child(
         ctx,
         &refs,
@@ -910,7 +862,7 @@ fn run_step6(
         spec,
         (res_name, "root:assignment_pricing_residual"),
     ) else {
-        return (AssignPricingStage::HandedOffToSearch, false, false);
+        return handoff;
     };
     if out.stats.status == SolveStatus::Optimal
         && let (Some(v_inc), Some(res_dual)) = (host.inc_min(true), out.stats.dual_bound)
@@ -964,30 +916,26 @@ fn run_pipeline(
         },
     );
     host.add_lp(cg_lp.saturating_sub(host.meta().3), &cg_tel);
+    let best_lb_q = cg.best_cert.as_ref().map(|c| c.lb_q);
     if host.is_closed() {
         return Some((
             cg.iters,
-            cg.best_lb_q,
+            best_lb_q,
             AssignPricingStage::ClosedAtStep4,
             false,
             false,
         ));
     }
-    let cert_snap = if let (Some(lb_q), Some(pi), Some(rc_stars)) = (
-        cg.best_lb_q,
-        cg.best_pi.as_deref(),
-        cg.best_rc_stars.as_deref(),
-    ) && ctx.model.coverage == ModelCoverage::Complete
-    {
-        Some(CertifiedSnapshot { lb_q, pi, rc_stars })
-    } else {
-        None
-    };
-    let mut improved = run_step5(host, ctx, cg.pool.patterns_by_type(), cert_snap);
+    let cert_snap = cg
+        .best_cert
+        .as_ref()
+        .filter(|_| ctx.model.coverage == ModelCoverage::Complete)
+        .map(CertifiedDualBound::as_snapshot);
+    let improved = run_step5(host, ctx, cg.pool.patterns_by_type(), cert_snap);
     if host.is_closed() {
         return Some((
             cg.iters,
-            cg.best_lb_q,
+            best_lb_q,
             AssignPricingStage::ClosedAtStep5,
             improved,
             false,
@@ -997,8 +945,7 @@ fn run_pipeline(
         .map_or((AssignPricingStage::HandedOffToSearch, false, false), |c| {
             run_step6(host, ctx, c)
         });
-    improved |= imp6;
-    Some((cg.iters, cg.best_lb_q, stage, improved, fathomed))
+    Some((cg.iters, best_lb_q, stage, improved | imp6, fathomed))
 }
 
 #[must_use]
@@ -1032,27 +979,71 @@ pub fn run_assignment_pricing_standalone(
     else {
         return None;
     };
-    let (incumbent_min_obj, incumbent_sol) = inc.map_or((None, None), |(v, s)| (Some(v), Some(s)));
     Some(AssignPricingReport {
         detected_coverage: model.coverage,
         cg_iters: res.map_or(0, |r| r.0),
-        best_cert_lb_q: res.and_then(|r| r.1),
-        best_cert_min_dual: best_cert_min.is_finite().then_some(best_cert_min),
         stage: res.map_or(AssignPricingStage::HandedOffToSearch, |r| r.2),
-        incumbent_min_obj,
-        incumbent_sol,
+        certified_dual: res
+            .and_then(|r| r.1)
+            .filter(|_| best_cert_min.is_finite())
+            .map(|lb_q| CertifiedDualSummary {
+                lb_q,
+                min_dual: best_cert_min,
+            }),
+        incumbent: inc.map(|(min_obj, sol)| PricingIncumbent { min_obj, sol }),
     })
 }
 
-fn finish_root_telemetry(
+pub(super) fn run_root_assignment_pricing(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     iter: &RootIterData,
-    snap: &(ProfileMark, u64, u64, Option<f64>),
-    improved: bool,
-    outcome: HeurOutcome,
-    close_exact: Option<bool>,
 ) -> Option<Box<SearchOutput>> {
+    if !passes_cheap_screen(&st.reduced)
+        || env.budget.is_stopped()
+        || (!env.budget.is_deterministic() && env.budget.remaining_secs() <= 0.1)
+    {
+        return None;
+    }
+    let (mark, work_before, lp_before, primal_before) = (
+        ProfileMark::start(),
+        crate::work::current(),
+        st.metrics.lp_iters,
+        st.inc.orig_obj(),
+    );
+    let model = detect_assignment_structure(&st.reduced)?;
+    let (improved, outcome, close_exact) = if st.is_certified_root_optimal() {
+        (false, HeurOutcome::SubMipOptimalNoImprove, Some(true))
+    } else {
+        let inc_reduced: Option<Vec<f64>> = st.inc.orig_sol().map(|orig| {
+            st.map
+                .reduced_to_orig
+                .iter()
+                .map(|&j| orig.get(j).copied().unwrap_or(0.0))
+                .collect()
+        });
+        let cfg = AssignPricingConfig::default();
+        let mut host = Host::Root { env, st };
+        let ctx = StepCtx {
+            model: &model,
+            cfg: &cfg,
+            budget: env.budget,
+            seed: env.config.seed,
+        };
+        let (_, best_lb_q, _, improved, fathomed) =
+            run_pipeline(&mut host, ctx, inc_reduced.as_deref())?;
+        if st.is_certified_root_optimal() || fathomed {
+            (
+                improved,
+                HeurOutcome::SubMipOptimalNoImprove,
+                Some(st.is_certified_root_optimal()),
+            )
+        } else if best_lb_q.is_some() {
+            (improved, HeurOutcome::FeasibleNoImprove, None)
+        } else {
+            (improved, HeurOutcome::NoSolution, None)
+        }
+    };
     let dual_bound = st
         .root_min_dual
         .is_finite()
@@ -1067,7 +1058,7 @@ fn finish_root_telemetry(
         });
         st.trace.seed_dual_bound(st.root_min_dual);
     }
-    let (dt, work_used) = snap.0.elapsed();
+    let (dt, work_used) = mark.elapsed();
     st.metrics.heuristics_s += dt;
     st.metrics
         .profiler
@@ -1076,9 +1067,9 @@ fn finish_root_telemetry(
         HeurCallRecord {
             phase: HeurPhase::RootPreCut,
             component: Component::AssignmentPricing.as_str().to_string(),
-            work_before: snap.1,
+            work_before,
             work_used,
-            lp_iters_used: st.metrics.lp_iters.saturating_sub(snap.2),
+            lp_iters_used: st.metrics.lp_iters.saturating_sub(lp_before),
             fixing_rate_pct: None,
             compact_vars: 0,
             compact_nnz: 0,
@@ -1088,7 +1079,7 @@ fn finish_root_telemetry(
             } else {
                 outcome
             },
-            primal_before: snap.3,
+            primal_before,
             primal_after: st.inc.orig_obj(),
             dual_bound,
             pruned_tree_weight: 0.0,
@@ -1097,65 +1088,6 @@ fn finish_root_telemetry(
         dt,
     );
     close_exact.map(|exact| st.finish_root_bound_closed(&iter.lp, env.budget, exact))
-}
-
-pub(super) fn run_root_assignment_pricing(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &RootIterData,
-) -> Option<Box<SearchOutput>> {
-    if !passes_cheap_screen(&st.reduced)
-        || env.budget.is_stopped()
-        || (!env.budget.is_deterministic() && env.budget.remaining_secs() <= 0.1)
-    {
-        return None;
-    }
-    let snap = (
-        ProfileMark::start(),
-        crate::work::current(),
-        st.metrics.lp_iters,
-        st.inc.orig_obj(),
-    );
-    let model = detect_assignment_structure(&st.reduced)?;
-    if st.is_certified_root_optimal() {
-        return finish_root_telemetry(
-            env,
-            st,
-            iter,
-            &snap,
-            false,
-            HeurOutcome::SubMipOptimalNoImprove,
-            Some(true),
-        );
-    }
-    let inc_reduced: Option<Vec<f64>> = st.inc.orig_sol().map(|orig| {
-        st.map
-            .reduced_to_orig
-            .iter()
-            .map(|&j| orig.get(j).copied().unwrap_or(0.0))
-            .collect()
-    });
-    let cfg = AssignPricingConfig::default();
-    let mut host = Host::Root { env, st };
-    let ctx = StepCtx {
-        model: &model,
-        cfg: &cfg,
-        budget: env.budget,
-        seed: env.config.seed,
-    };
-    let (_, best_lb_q, _, improved, fathomed) =
-        run_pipeline(&mut host, ctx, inc_reduced.as_deref())?;
-    let (closed, outcome) = if st.is_certified_root_optimal() || fathomed {
-        (
-            Some(st.is_certified_root_optimal()),
-            HeurOutcome::SubMipOptimalNoImprove,
-        )
-    } else if best_lb_q.is_some() {
-        (None, HeurOutcome::FeasibleNoImprove)
-    } else {
-        (None, HeurOutcome::NoSolution)
-    };
-    finish_root_telemetry(env, st, iter, &snap, improved, outcome, closed)
 }
 
 #[cfg(test)]

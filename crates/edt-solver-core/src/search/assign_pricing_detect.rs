@@ -1,4 +1,5 @@
 use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use crate::reformulate::lattice::to_min_val;
 use crate::reformulate::rational::{Rat128, gcd_u128, lcm_u128};
 use std::collections::BTreeMap;
 
@@ -87,14 +88,6 @@ pub struct AssignmentModel {
 }
 
 #[inline]
-const fn obj_min_sign(sense: ObjSense) -> f64 {
-    match sense {
-        ObjSense::Minimize => 1.0,
-        ObjSense::Maximize => -1.0,
-    }
-}
-
-#[inline]
 fn is_fixed_var(v: &Variable) -> bool {
     v.lb.is_finite() && v.ub.is_finite() && (v.ub - v.lb).abs() <= TOL
 }
@@ -107,13 +100,13 @@ fn is_bin01_var(v: &Variable) -> bool {
 }
 
 #[inline]
-fn is_overflow_slack_candidate(v: &Variable, min_sign: f64) -> bool {
+fn is_overflow_slack_candidate(v: &Variable, sense: ObjSense) -> bool {
     matches!(v.var_type, VarType::Continuous | VarType::Integer)
         && v.lb.abs() <= TOL
         && !v.ub.is_finite()
         && v.ub.is_sign_positive()
         && v.obj.is_finite()
-        && min_sign * v.obj >= -TOL
+        && to_min_val(sense, v.obj) >= -TOL
 }
 
 #[inline]
@@ -157,12 +150,7 @@ fn cheap_is_assign_row(prob: &MipProblem, row: &ConstraintRow, work: &mut u64) -
             .is_some_and(|bins| bins >= 2)
 }
 
-fn cheap_is_overflow_row(
-    prob: &MipProblem,
-    row: &ConstraintRow,
-    min_sign: f64,
-    work: &mut u64,
-) -> bool {
+fn cheap_is_overflow_row(prob: &MipProblem, row: &ConstraintRow, work: &mut u64) -> bool {
     let Some((flip, _, _)) = row_le_flip(row) else {
         return false;
     };
@@ -178,7 +166,8 @@ fn cheap_is_overflow_row(
                 if v == 0.0 || is_fixed_var(var) {
                     Some((slacks, bins))
                 } else if a < -TOL {
-                    (slacks == 0 && is_overflow_slack_candidate(var, min_sign)).then_some((1, bins))
+                    (slacks == 0 && is_overflow_slack_candidate(var, prob.obj_sense))
+                        .then_some((1, bins))
                 } else if a > TOL {
                     is_bin01_var(var).then_some((slacks, bins + 1))
                 } else {
@@ -195,14 +184,13 @@ pub fn passes_cheap_screen(prob: &MipProblem) -> bool {
         crate::work::add(1);
         return false;
     }
-    let min_sign = obj_min_sign(prob.obj_sense);
     let (mut work, mut assign_rows, mut overflow_rows) = (0u64, 0usize, 0usize);
     for row in &prob.rows {
         work += 1;
         if row.sense != RowSense::Free {
             if assign_rows < 2 && cheap_is_assign_row(prob, row, &mut work) {
                 assign_rows += 1;
-            } else if overflow_rows < 1 && cheap_is_overflow_row(prob, row, min_sign, &mut work) {
+            } else if overflow_rows < 1 && cheap_is_overflow_row(prob, row, &mut work) {
                 overflow_rows += 1;
             }
             if assign_rows >= 2 && overflow_rows >= 1 {
@@ -242,7 +230,6 @@ fn try_parse_resource_row(
     row_idx: usize,
     col_deg: Option<&[usize]>,
     fixed_val: &[Option<Rat128>],
-    min_sign: f64,
     require_slack: bool,
 ) -> Option<ParsedResourceRow> {
     let row = &prob.rows[row_idx];
@@ -264,12 +251,12 @@ fn try_parse_resource_row(
             if !require_slack
                 || slack.is_some()
                 || col_deg.is_none_or(|d| d[col] != 1)
-                || !is_overflow_slack_candidate(var, min_sign)
+                || !is_overflow_slack_candidate(var, prob.obj_sense)
             {
                 return None;
             }
             let alpha = a.checked_neg()?;
-            let c_min = Rat128::from_f64_exact(min_sign * var.obj)?;
+            let c_min = Rat128::from_f64_exact(to_min_val(prob.obj_sense, var.obj))?;
             (!c_min.is_negative()).then_some(())?;
             slack = Some((col, alpha, c_min.checked_div(alpha)?, var.var_type));
         } else if a.is_positive() {
@@ -492,16 +479,16 @@ struct FixedOverflowScan {
     n_machines: usize,
 }
 
-fn scan_fixed_and_overflows(prob: &MipProblem, min_sign: f64) -> Option<FixedOverflowScan> {
+fn scan_fixed_and_overflows(prob: &MipProblem) -> Option<FixedOverflowScan> {
     let (n_vars, n_rows) = (prob.num_vars(), prob.num_rows());
-    let mut base_min_offset = Rat128::from_f64_exact(min_sign * prob.obj_offset)?;
+    let mut base_min_offset = Rat128::from_f64_exact(to_min_val(prob.obj_sense, prob.obj_offset))?;
     let (mut fixed_val, mut fixed_vars, mut all_fixed_exact, mut var_used) =
         (vec![None; n_vars], Vec::new(), true, vec![false; n_vars]);
     for (j, var) in prob.vars.iter().enumerate() {
         if is_fixed_var(var) {
             if let (Some(v), Some(c)) = (
                 Rat128::from_f64_exact(var.lb),
-                Rat128::from_f64_exact(min_sign * var.obj),
+                Rat128::from_f64_exact(to_min_val(prob.obj_sense, var.obj)),
             ) {
                 base_min_offset = base_min_offset.checked_add(c.checked_mul(v)?)?;
                 fixed_val[j] = Some(v);
@@ -523,8 +510,7 @@ fn scan_fixed_and_overflows(prob: &MipProblem, min_sign: f64) -> Option<FixedOve
     let (mut row_used, mut overflows) = (vec![false; n_rows], Vec::new());
     for (r_idx, used) in row_used.iter_mut().enumerate() {
         if prob.rows[r_idx].sense != RowSense::Free
-            && let Some(ov) =
-                try_parse_resource_row(prob, r_idx, Some(&col_deg), &fixed_val, min_sign, true)
+            && let Some(ov) = try_parse_resource_row(prob, r_idx, Some(&col_deg), &fixed_val, true)
         {
             *used = true;
             if let Some(sc) = ov.slack_col {
@@ -576,7 +562,6 @@ fn scan_fixed_and_overflows(prob: &MipProblem, min_sign: f64) -> Option<FixedOve
 fn collect_jobs_and_drafts(
     prob: &MipProblem,
     scan: &mut FixedOverflowScan,
-    min_sign: f64,
 ) -> Option<(Vec<AssignmentJob>, Vec<MachineDraft>)> {
     let (mut jobs, mut col_job, mut seen_m) = (
         Vec::new(),
@@ -662,8 +647,7 @@ fn collect_jobs_and_drafts(
             drafts[mid].min_card = drafts[mid].min_card.max(mn.unwrap_or(0));
             drafts[mid].max_card = drafts[mid].max_card.min(mx.unwrap_or(usize::MAX));
             *used = true;
-        } else if let Some(hard) =
-            try_parse_resource_row(prob, r_idx, None, &scan.fixed_val, min_sign, false)
+        } else if let Some(hard) = try_parse_resource_row(prob, r_idx, None, &scan.fixed_val, false)
         {
             push_parsed_resource(&mut drafts[mid], &col_job, hard)?;
             *used = true;
@@ -708,7 +692,6 @@ fn build_machine_types(
     prob: &MipProblem,
     drafts: Vec<MachineDraft>,
     num_jobs: usize,
-    min_sign: f64,
 ) -> Option<Vec<MachineType>> {
     let mut grouped: BTreeMap<MachineTypeKey, Vec<PhysicalMachine>> = BTreeMap::new();
     for (m_idx, mut draft) in drafts.into_iter().enumerate() {
@@ -728,7 +711,10 @@ fn build_machine_types(
                 job_cols[j] = Some(col);
                 Some(AllowedJob {
                     job_idx: j,
-                    direct_cost: Rat128::from_f64_exact(min_sign * prob.vars[col].obj)?,
+                    direct_cost: Rat128::from_f64_exact(to_min_val(
+                        prob.obj_sense,
+                        prob.vars[col].obj,
+                    ))?,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -774,11 +760,10 @@ pub fn detect_assignment_structure(prob: &MipProblem) -> Option<AssignmentModel>
     if !passes_cheap_screen(prob) {
         return None;
     }
-    let min_sign = obj_min_sign(prob.obj_sense);
-    let mut scan = scan_fixed_and_overflows(prob, min_sign)?;
-    let (jobs, drafts) = collect_jobs_and_drafts(prob, &mut scan, min_sign)?;
+    let mut scan = scan_fixed_and_overflows(prob)?;
+    let (jobs, drafts) = collect_jobs_and_drafts(prob, &mut scan)?;
     let coverage = check_model_coverage(prob, &scan);
-    let machine_types = build_machine_types(prob, drafts, jobs.len(), min_sign)?;
+    let machine_types = build_machine_types(prob, drafts, jobs.len())?;
     Some(AssignmentModel {
         coverage,
         num_vars: prob.num_vars(),
@@ -797,7 +782,7 @@ mod tests {
     use crate::index::ColIdx;
 
     fn tiny_assignment_mip(sense: ObjSense, extra_side_row: bool) -> MipProblem {
-        let sign = obj_min_sign(sense);
+        let sign = to_min_val(sense, 1.0);
         let mut vars = Vec::new();
         for m in 0..2u32 {
             for j in 0..3u32 {

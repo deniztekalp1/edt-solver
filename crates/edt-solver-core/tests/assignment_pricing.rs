@@ -405,8 +405,8 @@ fn case_a_gap_open_residual_enumeration_completes_and_proves_true_optimum() {
             "expected Case A to prove optimality via Step 6 residual master, got {:?}",
             r.stage
         );
-        assert!((r.incumbent_min_obj.unwrap_or(99.0) - 33.0).abs() < 1e-6);
-        assert!((r.best_cert_min_dual.unwrap_or(-1.0) - 33.0).abs() < 1e-6);
+        assert!((r.incumbent.as_ref().map_or(99.0, |i| i.min_obj) - 33.0).abs() < 1e-6);
+        assert!((r.certified_dual.map_or(-1.0, |d| d.min_dual) - 33.0).abs() < 1e-6);
     }
 
     let full_on = solve_mip(&prob, &SolveConfig::default());
@@ -442,8 +442,8 @@ fn case_b_native_optimal_incumbent_short_circuits_at_step4_without_residual() {
     assert!(rep.is_some());
     if let Some(r) = rep {
         assert_eq!(r.stage, AssignPricingStage::ClosedAtStep4);
-        assert!((r.incumbent_min_obj.unwrap_or(0.0) - 21.0).abs() < 1e-6);
-        assert!((r.best_cert_min_dual.unwrap_or(0.0) - 21.0).abs() < 1e-6);
+        assert!((r.incumbent.as_ref().map_or(0.0, |i| i.min_obj) - 21.0).abs() < 1e-6);
+        assert!((r.certified_dual.map_or(0.0, |d| d.min_dual) - 21.0).abs() < 1e-6);
     }
 }
 
@@ -469,12 +469,12 @@ fn incomplete_residual_enumeration_never_transfers_proof_and_bnb_finishes() {
             "expected ResidualIncomplete on tiny pattern cap, got {:?}",
             r.stage
         );
-        assert!(r.incumbent_sol.is_some());
-        if let Some(sol) = &r.incumbent_sol {
-            assert!(verify_original_solution(&prob, sol).is_some());
+        assert!(r.incumbent.is_some());
+        if let Some(inc) = &r.incumbent {
+            assert!(verify_original_solution(&prob, &inc.sol).is_some());
         }
         assert!(
-            r.best_cert_min_dual.unwrap_or(f64::NEG_INFINITY) <= 33.0 + 1e-9,
+            r.certified_dual.map_or(f64::NEG_INFINITY, |d| d.min_dual) <= 33.0 + 1e-9,
             "certified bound must never exceed true optimum 33.0"
         );
     }

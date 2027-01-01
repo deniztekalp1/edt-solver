@@ -2,6 +2,7 @@ use crate::budget::Budget;
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
 use crate::reformulate::lattice::to_min_val;
 use crate::reformulate::rational::Rat128;
+use crate::search::target_reform_detect::{compute_exact_box_min_excluding, row_has_no_dup_cols};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAX_COLORS: usize = 64;
@@ -737,16 +738,6 @@ pub fn extract_coloring_model(reduced: &MipProblem, budget: Budget) -> Option<Co
     )
 }
 
-fn row_no_dup(row: &ConstraintRow, num_vars: usize) -> bool {
-    let mut seen = BTreeSet::new();
-    row.cols.len() == row.vals.len()
-        && row
-            .cols
-            .iter()
-            .zip(&row.vals)
-            .all(|(&c, &v)| c.as_usize() < num_vars && v.is_finite() && seen.insert(c.as_usize()))
-}
-
 fn row_proves_le_pattern(
     row: &ConstraintRow,
     reduced: &MipProblem,
@@ -754,7 +745,7 @@ fn row_proves_le_pattern(
     pos_cols: &[usize],
     allow_rhs_one: bool,
 ) -> bool {
-    if !row_no_dup(row, reduced.num_vars()) {
+    if !row_has_no_dup_cols(row, reduced.num_vars()) {
         return false;
     }
     let cands = match row.sense {
@@ -854,7 +845,7 @@ fn verify_cert_graph(
                 let expected: BTreeSet<usize> = vert.x_cols.iter().copied().collect();
                 row.cols.len() == k_colors
                     && expected.len() == k_colors
-                    && row_no_dup(row, num_vars)
+                    && row_has_no_dup_cols(row, num_vars)
                     && choice_sign(row, false).is_some_and(|s| {
                         row.cols
                             .iter()
@@ -942,24 +933,7 @@ pub fn verify_non_k_colorable_certificate(
         return Some(VerifiedColorBound::Infeasible);
     }
     let off_min = Rat128::from_f64_exact(to_min_val(reduced.obj_sense, reduced.obj_offset))?;
-    let other_min = reduced
-        .vars
-        .iter()
-        .enumerate()
-        .try_fold(Rat128::ZERO, |sum, (idx, var)| {
-            let c = to_min_val(reduced.obj_sense, var.obj);
-            if color_set.contains(&idx) || c == 0.0 {
-                return Some(sum);
-            }
-            let b = if c > 0.0 { var.lb } else { var.ub };
-            b.is_finite()
-                .then(|| {
-                    sum.checked_add(
-                        Rat128::from_f64_exact(c)?.checked_mul(Rat128::from_f64_exact(b)?)?,
-                    )
-                })
-                .flatten()
-        })?;
+    let other_min = compute_exact_box_min_excluding(reduced, |idx| color_set.contains(&idx))?;
     let exact_min_bound = off_min
         .checked_add(
             cert.color_cost

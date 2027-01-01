@@ -4,6 +4,9 @@ use crate::lp::LpProblem;
 use crate::problem::{MipProblem, RowSense};
 use crate::reformulate::lattice::to_min_val;
 use crate::reformulate::rational::Rat128;
+use crate::row_activity::{compute_row_activity, implied_var_bounds};
+use crate::search::assign_pricing_master::disable_reformulation_components;
+use crate::search::heuristics::verify_original_solution;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::root::{RootEnv, RootState};
 use crate::search::root_lp::finish_root_infeasible;
@@ -18,11 +21,12 @@ use crate::search::target_reform_detect::{
     target_violates_opposite_bound,
 };
 use crate::search::target_reform_enum::{
-    BlockEnumInput, BlockPattern, EnumLimits, PatternEnumResult, construct_primal_for_target,
-    enumerate_all_blocks_patterns, enumerate_block_patterns, lift_block_assignment_to_original,
+    BlockEnumInput, BlockPattern, EnumLimits, PatternEnumResult, enumerate_all_blocks_patterns,
+    enumerate_block_patterns, find_primal_block_patterns,
 };
 use crate::search::target_reform_search::{ProjectedMaster, ProjectedSearchResult};
 use crate::search::types::{ObjLattice, SearchOutput, round_min_dual_to_lattice};
+use crate::solve::{SolveConfig, solve_mip};
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, TraceEvent};
 use crate::toggles::{Component, SolverToggles};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +36,9 @@ const TARGET_REFORM_TIME_CAP_S: f64 = 5.0;
 const SEARCH_MAX_VISITS: usize = 250_000;
 const REPLAY_MAX_VISITS: usize = 250_000;
 const MAX_EXCLUSION_STEPS: usize = 8;
+const FBBT_MAX_PASSES: usize = 64;
+const LIFT_SUBMIP_WORK_CAP: u64 = 2_000_000;
+const LIFT_SUBMIP_TIME_CAP_S: f64 = 3.0;
 
 #[derive(Debug, Clone)]
 pub struct CertBlock {
@@ -480,6 +487,166 @@ fn try_exclude_target(
     run_mode(any_fixed).unwrap_or(ExclusionTrial::Stop)
 }
 
+fn run_fast_fbbt_fixpoint(prob: &mut MipProblem, budget: Budget) -> bool {
+    let (mut lb, mut ub): (Vec<f64>, Vec<f64>) = prob.vars.iter().map(|v| (v.lb, v.ub)).unzip();
+    let (mut cols_buf, mut work_acc) = (Vec::new(), 0_u64);
+    let flush = |acc: &mut u64| {
+        if *acc > 0 {
+            crate::work::add(*acc);
+            *acc = 0;
+        }
+    };
+    for _ in 0..FBBT_MAX_PASSES {
+        if budget.is_stopped() {
+            break;
+        }
+        let mut changed = false;
+        for row in prob
+            .rows
+            .iter()
+            .filter(|r| r.sense != RowSense::Free && !r.cols.is_empty())
+        {
+            work_acc += row.cols.len() as u64;
+            let lhs = if row.sense == RowSense::Le && !row.lhs.is_finite() {
+                f64::NEG_INFINITY
+            } else {
+                row.lhs
+            };
+            let rhs = if row.sense == RowSense::Ge && !row.rhs.is_finite() {
+                f64::INFINITY
+            } else {
+                row.rhs
+            };
+            cols_buf.clear();
+            cols_buf.extend(row.cols.iter().map(|c| c.as_usize()));
+            let act = compute_row_activity(&cols_buf, &row.vals, &lb, &ub);
+            if (rhs.is_finite() && act.inf_min == 0 && act.fin_min > rhs + 1e-6)
+                || (lhs.is_finite() && act.inf_max == 0 && act.fin_max < lhs - 1e-6)
+            {
+                flush(&mut work_acc);
+                return false;
+            }
+            if (rhs.is_finite() && act.inf_min <= 1) || (lhs.is_finite() && act.inf_max <= 1) {
+                for (&j, &a) in cols_buf.iter().zip(&row.vals) {
+                    if a != 0.0
+                        && let Some((nl, nu)) = implied_var_bounds(
+                            prob.vars[j].var_type,
+                            act,
+                            lhs,
+                            rhs,
+                            a,
+                            lb[j],
+                            ub[j],
+                        )
+                    {
+                        (lb[j], ub[j], changed) = (nl, nu, true);
+                        if lb[j] > ub[j] + 1e-6 {
+                            flush(&mut work_acc);
+                            return false;
+                        }
+                    }
+                }
+            }
+            if work_acc >= 4096 {
+                flush(&mut work_acc);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    flush(&mut work_acc);
+    for (j, var) in prob.vars.iter_mut().enumerate() {
+        if lb[j] > ub[j] + 1e-6 {
+            return false;
+        }
+        let mid = f64::midpoint(lb[j], ub[j]);
+        (var.lb, var.ub) = if lb[j] > ub[j] {
+            (mid, mid)
+        } else {
+            (lb[j], ub[j])
+        };
+    }
+    true
+}
+
+fn lift_block_assignment_to_original(
+    prob: &MipProblem,
+    model: &CommonTargetModel,
+    target: i64,
+    chosen_masks: &[BlockPattern],
+    toggles: &SolverToggles,
+    seed: u64,
+    budget: Budget,
+) -> Option<Vec<f64>> {
+    (chosen_masks.len() == model.blocks.len() && !budget.is_stopped()).then_some(())?;
+    let mut residual = prob.clone();
+    let fix = |res: &mut MipProblem, col: usize, v: f64| -> Option<()> {
+        (v >= res.vars[col].lb - 1e-9 && v <= res.vars[col].ub + 1e-9).then(|| {
+            res.vars[col].lb = v;
+            res.vars[col].ub = v;
+        })
+    };
+    fix(&mut residual, model.target_col, target as f64)?;
+    for (blk, &pat) in model.blocks.iter().zip(chosen_masks) {
+        for (loc, &col) in blk.cols.iter().enumerate() {
+            fix(&mut residual, col, f64::from(((pat.mask >> loc) & 1) as u8))?;
+        }
+    }
+    run_fast_fbbt_fixpoint(&mut residual, budget).then_some(())?;
+    let cand: Vec<f64> = residual
+        .vars
+        .iter()
+        .map(|var| {
+            let is_int = is_integer_col(var);
+            if (var.ub - var.lb).abs() <= 1e-9 {
+                if is_int { var.lb.round() } else { var.lb }
+            } else if var.lb <= 0.0 && 0.0 <= var.ub {
+                0.0
+            } else if var.lb.is_finite() {
+                if is_int { var.lb.ceil() } else { var.lb }
+            } else if var.ub.is_finite() {
+                if is_int { var.ub.floor() } else { var.ub }
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    if verify_original_solution(prob, &cand).is_some() {
+        return Some(cand);
+    }
+    let rem_s = budget.remaining_secs();
+    let rem_work = budget
+        .work_limit()
+        .map_or(Some(LIFT_SUBMIP_WORK_CAP), |lim| {
+            let r = lim.saturating_sub(crate::work::current());
+            (r > 0).then_some(r.min(LIFT_SUBMIP_WORK_CAP))
+        })?;
+    (!budget.is_stopped() && (budget.is_deterministic() || rem_s > 0.05)).then_some(())?;
+    let mut child_toggles = toggles.without_tree_cuts();
+    disable_reformulation_components(&mut child_toggles);
+    let out = solve_mip(
+        &residual,
+        &SolveConfig {
+            time_limit_s: if budget.is_deterministic() {
+                60.0
+            } else {
+                rem_s.min(LIFT_SUBMIP_TIME_CAP_S)
+            },
+            threads: 1,
+            seed: seed.wrapping_add(0x517C_C1B7),
+            deterministic: budget.is_deterministic(),
+            work_limit: Some(rem_work),
+            toggles: child_toggles,
+            ..SolveConfig::default()
+        },
+    );
+    crate::work::add(out.stats.work_units);
+    let sol = out.solution?;
+    verify_original_solution(prob, &sol.values)?;
+    Some(sol.values)
+}
+
 fn run_target_reform_screened(
     prob: &MipProblem,
     toggles: &SolverToggles,
@@ -567,7 +734,16 @@ fn run_target_reform_screened(
                     model.target_ub_int,
                 ))
                 .then(|| {
-                    construct_primal_for_target(prob, &model, active_bound, toggles, seed, budget)
+                    let masks = find_primal_block_patterns(&model, active_bound, seed, budget)?;
+                    lift_block_assignment_to_original(
+                        prob,
+                        &model,
+                        active_bound,
+                        &masks,
+                        toggles,
+                        seed,
+                        budget,
+                    )
                 })
                 .flatten()
             })
@@ -598,13 +774,14 @@ pub fn run_target_reform_standalone(
     run_target_reform_screened(prob, toggles, enable_primal, seed, budget)
 }
 
-fn exact_bound_to_min_f64(
+pub(super) fn lift_exact_bound_to_min_f64(
     exact_min: Rat128,
-    reduced_lattice: Option<ObjLattice>,
+    ceil_lattice: Option<ObjLattice>,
+    round_lattice: Option<ObjLattice>,
     lattice_enabled: bool,
 ) -> f64 {
     let lifted = if lattice_enabled {
-        reduced_lattice
+        ceil_lattice
             .and_then(|lat| {
                 exact_min.ceil_to_lattice(
                     Rat128::from_f64_exact(lat.step)?,
@@ -616,97 +793,47 @@ fn exact_bound_to_min_f64(
         exact_min
     };
     if lattice_enabled {
-        round_min_dual_to_lattice(lifted.to_f64_down(), reduced_lattice)
+        round_min_dual_to_lattice(lifted.to_f64_down(), round_lattice)
     } else {
         lifted.to_f64_down()
     }
 }
 
-fn apply_verified_target_bound(
+pub(super) fn record_certified_root_dual(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
-    bound: Option<VerifiedTargetBound>,
+    cert_min: f64,
+    ctx: &str,
 ) -> bool {
-    match bound {
-        Some(VerifiedTargetBound::Infeasible) => {
-            if let Some(dbg) = st.debug_sol.as_ref()
-                && st
-                    .inc
-                    .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-            {
-                paranoia_assert_node_not_pruned(true, "target_reform_infeasible");
-            }
-            true
-        }
-        Some(VerifiedTargetBound::LowerBound {
-            exact_min_bound, ..
-        }) => {
-            let cert_min = exact_bound_to_min_f64(
-                exact_min_bound,
-                st.reduced_obj_lattice,
-                env.config.toggles.is_enabled(Component::Lattice),
-            );
-            if cert_min.is_finite() {
-                st.root_min_dual = st.root_min_dual.max(cert_min);
-                st.certified_root_min_dual = Some(
-                    st.certified_root_min_dual
-                        .map_or(cert_min, |p| p.max(cert_min)),
-                );
-                if let Some(dbg) = st.debug_sol.as_ref()
-                    && st
-                        .inc
-                        .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-                {
-                    dbg.check_min_dual(env.orig_problem, cert_min, "target_reform_certified_dual");
-                }
-            }
-            false
-        }
-        None => false,
+    if !cert_min.is_finite() {
+        return false;
     }
+    st.root_min_dual = st.root_min_dual.max(cert_min);
+    st.certified_root_min_dual = Some(
+        st.certified_root_min_dual
+            .map_or(cert_min, |p| p.max(cert_min)),
+    );
+    if let Some(dbg) = st.debug_sol.as_ref()
+        && st
+            .inc
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    {
+        dbg.check_min_dual(env.orig_problem, cert_min, ctx);
+    }
+    true
 }
 
-pub(super) fn run_pre_lp_target_reform(
+pub(super) fn finish_pre_lp_reform_call(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
+    phase: HeurPhase,
+    component: Component,
+    timing: (u64, Timer, Option<f64>),
+    outcome_flags: (bool, bool),
 ) -> Option<Box<SearchOutput>> {
-    if !env.config.toggles.is_enabled(Component::TargetReform)
-        || !env.config.allows_submip()
-        || env.budget.is_stopped()
-        || !passes_cheap_screen(env.orig_problem)
-    {
-        return None;
-    }
-    let (work_before, t0, primal_before) =
-        (crate::work::current(), Timer::start(), st.inc.orig_obj());
-    let sub_budget = env.budget.sub_budget_with_work(
-        env.budget.remaining_secs().min(TARGET_REFORM_TIME_CAP_S),
-        TARGET_REFORM_WORK_CAP,
-    );
-    let outcome = run_target_reform_screened(
-        env.orig_problem,
-        &env.config.toggles,
-        env.config.enable_heuristics,
-        env.config.seed,
-        sub_budget,
-    );
-    if !outcome.detected {
-        return None;
-    }
-    let proven_infeas = apply_verified_target_bound(env, st, outcome.verified_bound);
-    let improved = outcome.primal_solution.is_some_and(|s| {
-        st.inc
-            .try_accept_obj(
-                env.orig_problem,
-                s,
-                NodeId(0),
-                "root_pre_lp:target_reform",
-                env.budget,
-                st.trace,
-            )
-            .is_some()
-    });
+    let (work_before, t0, primal_before) = timing;
+    let (proven_infeas, improved) = outcome_flags;
     let (dt, work_used) = (
         t0.elapsed_s(),
         crate::work::current().saturating_sub(work_before),
@@ -715,8 +842,8 @@ pub(super) fn run_pre_lp_target_reform(
     st.metrics.telemetry.record_heur_call(
         HeurCallRecord {
             termination: None,
-            phase: HeurPhase::RootPreCut,
-            component: Component::TargetReform.as_str().to_string(),
+            phase,
+            component: component.as_str().to_string(),
             work_before,
             work_used,
             lp_iters_used: 0,
@@ -760,4 +887,91 @@ pub(super) fn run_pre_lp_target_reform(
         return Some(st.finish_root_bound_closed(lean_lp, env.budget, true));
     }
     None
+}
+
+pub(super) fn check_paranoia_infeasible(env: &RootEnv<'_>, st: &RootState<'_, '_>, ctx: &str) {
+    if let Some(dbg) = st.debug_sol.as_ref()
+        && st
+            .inc
+            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
+    {
+        paranoia_assert_node_not_pruned(true, ctx);
+    }
+}
+
+fn apply_verified_target_bound(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    bound: Option<VerifiedTargetBound>,
+) -> bool {
+    match bound {
+        Some(VerifiedTargetBound::Infeasible) => {
+            check_paranoia_infeasible(env, st, "target_reform_infeasible");
+            true
+        }
+        Some(VerifiedTargetBound::LowerBound {
+            exact_min_bound, ..
+        }) => {
+            let cert_min = lift_exact_bound_to_min_f64(
+                exact_min_bound,
+                st.reduced_obj_lattice,
+                st.reduced_obj_lattice,
+                env.config.toggles.is_enabled(Component::Lattice),
+            );
+            record_certified_root_dual(env, st, cert_min, "target_reform_certified_dual");
+            false
+        }
+        None => false,
+    }
+}
+
+pub(super) fn run_pre_lp_target_reform(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    lean_lp: &LpProblem,
+) -> Option<Box<SearchOutput>> {
+    if !env.config.toggles.is_enabled(Component::TargetReform)
+        || !env.config.allows_submip()
+        || env.budget.is_stopped()
+        || !passes_cheap_screen(env.orig_problem)
+    {
+        return None;
+    }
+    let timing = (crate::work::current(), Timer::start(), st.inc.orig_obj());
+    let sub_budget = env.budget.sub_budget_with_work(
+        env.budget.remaining_secs().min(TARGET_REFORM_TIME_CAP_S),
+        TARGET_REFORM_WORK_CAP,
+    );
+    let outcome = run_target_reform_screened(
+        env.orig_problem,
+        &env.config.toggles,
+        env.config.enable_heuristics,
+        env.config.seed,
+        sub_budget,
+    );
+    if !outcome.detected {
+        return None;
+    }
+    let proven_infeas = apply_verified_target_bound(env, st, outcome.verified_bound);
+    let improved = outcome.primal_solution.is_some_and(|s| {
+        st.inc
+            .try_accept_obj(
+                env.orig_problem,
+                s,
+                NodeId(0),
+                "root_pre_lp:target_reform",
+                env.budget,
+                st.trace,
+            )
+            .is_some()
+    });
+    finish_pre_lp_reform_call(
+        env,
+        st,
+        lean_lp,
+        HeurPhase::RootPreCut,
+        Component::TargetReform,
+        timing,
+        (proven_infeas, improved),
+    )
 }
