@@ -201,8 +201,12 @@ fn probe_one_disjunction(
 
     for &lit in cands.iter() {
         let branch_cap = (eng.work + 4_000_000).min(clq_work_cap);
+        let had_common = common_lits.is_some();
         let feas =
             eng.probe_branch_and_intersect(lit, branch_cap, &mut common_lits, &mut common_long);
+        if !had_common && let Some(ref mut cur) = common_lits {
+            cur.retain(|&u| !cands.iter().any(|&c| lit_col(c) == lit_col(u)));
+        }
         if !feas {
             failed.push(lit ^ 1);
         }

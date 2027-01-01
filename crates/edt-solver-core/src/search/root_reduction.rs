@@ -27,17 +27,15 @@ struct RestartThreshold {
     all_denom: usize,
     min_ints: usize,
     int_denom: usize,
-    small_min_vars: usize,
-    small_denom: usize,
 }
 
+const EXPENSIVE_ROOT_LP_WORK: u64 = 100_000_000;
+
 const INITIAL_RESTART_THRESHOLD: RestartThreshold = RestartThreshold {
-    min_vars: 20,
-    all_denom: 20,
-    min_ints: 20,
-    int_denom: 25,
-    small_min_vars: 16,
-    small_denom: 10,
+    min_vars: 16,
+    all_denom: 10,
+    min_ints: 32,
+    int_denom: 8,
 };
 
 const SUBSEQUENT_RESTART_THRESHOLD: RestartThreshold = RestartThreshold {
@@ -45,8 +43,6 @@ const SUBSEQUENT_RESTART_THRESHOLD: RestartThreshold = RestartThreshold {
     all_denom: 10,
     min_ints: 32,
     int_denom: 10,
-    small_min_vars: usize::MAX,
-    small_denom: 1,
 };
 
 #[inline]
@@ -82,9 +78,30 @@ pub(super) fn count_tightened_bounds(
 }
 
 #[must_use]
-pub(super) const fn should_trigger_root_restart(counts: RootFixCounts, restart_idx: u32) -> bool {
+const fn has_substantial_initial_tightening(
+    counts: RootFixCounts,
+    restart_idx: u32,
+    root_lp_work: u64,
+) -> bool {
+    restart_idx == 0
+        && root_lp_work < EXPENSIVE_ROOT_LP_WORK
+        && counts.bounds_tightened >= 64
+        && counts.bounds_tightened.saturating_mul(10) >= counts.initial_unfixed_vars
+}
+
+#[must_use]
+pub(super) const fn should_trigger_root_restart(
+    counts: RootFixCounts,
+    restart_idx: u32,
+    root_lp_work: u64,
+) -> bool {
     if counts.initial_unfixed_vars == 0 {
         return false;
+    }
+    if root_lp_work >= EXPENSIVE_ROOT_LP_WORK {
+        return counts.all_fixed >= 32
+            && counts.all_fixed.saturating_mul(20)
+                >= counts.initial_unfixed_vars.saturating_mul(3);
     }
     let t = if restart_idx == 0 {
         INITIAL_RESTART_THRESHOLD
@@ -96,9 +113,7 @@ pub(super) const fn should_trigger_root_restart(counts: RootFixCounts, restart_i
     let frac_int = counts.int_fixed >= t.min_ints
         && counts.initial_unfixed_ints > 0
         && counts.int_fixed.saturating_mul(t.int_denom) >= counts.initial_unfixed_ints;
-    let small_model = counts.all_fixed >= t.small_min_vars
-        && counts.all_fixed.saturating_mul(t.small_denom) >= counts.initial_unfixed_vars;
-    frac_all || frac_int || small_model
+    frac_all || frac_int || has_substantial_initial_tightening(counts, restart_idx, root_lp_work)
 }
 
 #[must_use]
@@ -107,13 +122,15 @@ pub(super) const fn should_accept_represolve(
     new_vars: usize,
     old_rows: usize,
     new_rows: usize,
+    substantial_bound_tightening: bool,
 ) -> bool {
     if new_vars >= old_vars {
         return false;
     }
     let vars_removed = old_vars - new_vars;
     let rows_removed = old_rows.saturating_sub(new_rows);
-    vars_removed >= 16
+    substantial_bound_tightening
+        || vars_removed >= 16
         || vars_removed.saturating_mul(50) >= old_vars
         || (old_rows > 0 && rows_removed.saturating_mul(20) >= old_rows)
 }
@@ -244,7 +261,7 @@ pub(super) fn try_root_restart(
     if !env.config.allow_submip
         || restart_idx >= MAX_ROOT_RESTARTS
         || over_work_cap
-        || !should_trigger_root_restart(counts, restart_idx)
+        || !should_trigger_root_restart(counts, restart_idx, root_lp_work)
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || st.inc.primal_bound().is_none()
@@ -305,7 +322,15 @@ pub(super) fn try_root_restart(
         PresolveStatus::Reduced => {
             let (old_vars, new_vars) = (st.reduced.num_vars(), re_pre.reduced.num_vars());
             let (old_rows, new_rows) = (st.reduced.num_rows(), re_pre.reduced.num_rows());
-            if should_accept_represolve(old_vars, new_vars, old_rows, new_rows) {
+            let substantial_tightening =
+                has_substantial_initial_tightening(counts, restart_idx, root_lp_work);
+            if should_accept_represolve(
+                old_vars,
+                new_vars,
+                old_rows,
+                new_rows,
+                substantial_tightening,
+            ) {
                 st.metrics.telemetry.search.root_restart_cols_removed +=
                     (old_vars - new_vars) as u64;
                 apply_root_restart_model(env, st, re_pre);
@@ -333,33 +358,83 @@ mod tests {
                     bounds_tightened,
                 }
             };
-        assert!(!should_trigger_root_restart(mk(2_000, 1_600, 0, 0, 500), 0));
+        let cheap = 1_000_000u64;
+        let expensive = 200_000_000u64;
         assert!(should_trigger_root_restart(
-            mk(2_000, 1_600, 100, 50, 100),
-            0
+            mk(2_000, 1_600, 0, 0, 200),
+            0,
+            cheap
         ));
         assert!(!should_trigger_root_restart(
-            mk(2_000, 1_600, 40, 40, 40),
-            0
+            mk(2_000, 1_600, 0, 0, 199),
+            0,
+            cheap
+        ));
+        assert!(!should_trigger_root_restart(
+            mk(2_000, 1_600, 0, 0, 500),
+            0,
+            expensive
+        ));
+        assert!(!should_trigger_root_restart(
+            mk(2_000, 1_600, 100, 50, 100),
+            0,
+            cheap
         ));
         assert!(should_trigger_root_restart(
-            mk(12_414, 6_173, 250, 250, 250),
-            0
+            mk(2_000, 1_600, 200, 50, 200),
+            0,
+            cheap
         ));
-        assert!(!should_trigger_root_restart(mk(500, 400, 19, 19, 19), 0));
-        assert!(should_trigger_root_restart(mk(160, 160, 16, 16, 16), 0));
-        assert!(!should_trigger_root_restart(mk(160, 160, 15, 15, 15), 0));
-        assert!(!should_trigger_root_restart(mk(500, 500, 35, 35, 35), 1));
-        assert!(should_trigger_root_restart(mk(500, 500, 50, 50, 50), 1));
+        assert!(!should_trigger_root_restart(
+            mk(4_150, 4_150, 268, 268, 268),
+            0,
+            expensive
+        ));
+        assert!(should_trigger_root_restart(
+            mk(4_150, 4_150, 623, 623, 623),
+            0,
+            expensive
+        ));
+        assert!(!should_trigger_root_restart(
+            mk(13_837, 69, 45, 45, 45),
+            0,
+            expensive
+        ));
+        assert!(!should_trigger_root_restart(
+            mk(500, 400, 19, 19, 19),
+            0,
+            cheap
+        ));
+        assert!(should_trigger_root_restart(
+            mk(160, 160, 16, 16, 16),
+            0,
+            cheap
+        ));
+        assert!(!should_trigger_root_restart(
+            mk(160, 160, 15, 15, 15),
+            0,
+            cheap
+        ));
+        assert!(!should_trigger_root_restart(
+            mk(500, 500, 35, 35, 35),
+            1,
+            cheap
+        ));
+        assert!(should_trigger_root_restart(
+            mk(500, 500, 50, 50, 50),
+            1,
+            cheap
+        ));
     }
 
     #[test]
     fn represolve_acceptance_requires_meaningful_column_or_row_reduction() {
-        assert!(!should_accept_represolve(1_000, 1_000, 500, 400));
-        assert!(!should_accept_represolve(1_000, 995, 500, 495));
-        assert!(should_accept_represolve(1_000, 984, 500, 500));
-        assert!(should_accept_represolve(200, 196, 100, 100));
-        assert!(should_accept_represolve(1_000, 999, 500, 470));
+        assert!(!should_accept_represolve(1_000, 1_000, 500, 400, false));
+        assert!(!should_accept_represolve(1_000, 995, 500, 495, false));
+        assert!(should_accept_represolve(1_000, 995, 500, 495, true));
+        assert!(should_accept_represolve(1_000, 984, 500, 500, false));
+        assert!(should_accept_represolve(200, 196, 100, 100, false));
+        assert!(should_accept_represolve(1_000, 999, 500, 470, false));
     }
 
     fn make_cover_problem(n: usize) -> crate::problem::MipProblem {

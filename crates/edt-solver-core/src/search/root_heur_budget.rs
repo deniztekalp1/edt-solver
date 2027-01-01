@@ -191,7 +191,6 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
             caps.pre_cut_round_cap,
         );
     }
-    crate::search::central_round::run_central_rounding_phase(env, st, iter, restart_idx);
     st.metrics
         .telemetry
         .lp

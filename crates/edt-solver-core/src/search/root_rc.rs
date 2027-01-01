@@ -194,17 +194,20 @@ pub(super) fn run_root_rc_fix_loop(
             return Err(st.finish_root_bound_closed(&iter.lp, env.budget, false));
         }
 
-        if restart_idx < MAX_ROOT_RESTARTS && should_trigger_root_restart(counts, restart_idx) {
+        if restart_idx < MAX_ROOT_RESTARTS
+            && should_trigger_root_restart(counts, restart_idx, iter.root_lp_work)
+        {
             break;
         }
+        let trigger_recut = pass_int_fixed >= 8 || pass_tightened >= 16;
         if !recut_done
-            && pass_int_fixed >= 8
+            && trigger_recut
             && let Some(early) =
                 run_rc_recut_and_rins(env, st, iter, fbbt, (rc_pass, best_min), cut_hook)
         {
             return Err(early);
         }
-        if pass_int_fixed >= 8 {
+        if trigger_recut {
             recut_done = true;
         }
         if st.root_bound_fathoms() {
@@ -757,14 +760,27 @@ mod tests {
             int_fixed,
             bounds_tightened: all_fixed,
         };
-        assert!(!should_trigger_root_restart(mk(100, 100, 15, 15), 0));
-        assert!(should_trigger_root_restart(mk(160, 160, 16, 16), 0));
-        assert!(should_trigger_root_restart(mk(2_000, 300, 60, 60), 0));
+        assert!(!should_trigger_root_restart(mk(100, 100, 15, 15), 0, 1_000));
+        assert!(should_trigger_root_restart(mk(160, 160, 16, 16), 0, 1_000));
+        assert!(should_trigger_root_restart(
+            mk(2_000, 300, 40, 40),
+            0,
+            1_000
+        ));
         assert!(should_trigger_root_restart(
             mk(12_414, 6_173, 1_235, 1_235),
-            0
+            0,
+            1_000
         ));
-        assert!(should_trigger_root_restart(mk(2_500, 1_250, 88, 88), 0));
-        assert!(!should_trigger_root_restart(mk(2_500, 1_250, 30, 30), 0));
+        assert!(!should_trigger_root_restart(
+            mk(2_500, 1_250, 88, 88),
+            0,
+            1_000
+        ));
+        assert!(should_trigger_root_restart(
+            mk(2_500, 1_250, 160, 160),
+            0,
+            1_000
+        ));
     }
 }

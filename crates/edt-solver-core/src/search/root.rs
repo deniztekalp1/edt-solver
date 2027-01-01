@@ -366,6 +366,17 @@ fn run_root_restart_loop(
             return finish_root(st.shadow, st.reduced.num_vars(), early);
         }
 
+        crate::search::central_round::run_central_rounding_phase(
+            env,
+            &mut st,
+            &mut iter,
+            restart_idx,
+        );
+        st.metrics
+            .telemetry
+            .lp
+            .merge(&iter.lean_solver.take_telemetry());
+
         if let Some(early) = apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, cut_hook) {
             return finish_root(st.shadow, st.reduced.num_vars(), early);
         }
