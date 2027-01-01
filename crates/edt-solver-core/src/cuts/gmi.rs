@@ -1,10 +1,13 @@
 use crate::cuts::pool::{
     CutContext, DenseAcc, finalize_and_filter_cut_with_bounds, var_lb, var_ub,
 };
+use crate::cuts::sep_kernel::add_scaled_row;
 use crate::cuts::{Cut, CutScope, GMI_FRAC_MAX, GMI_FRAC_MIN, GlobalCut};
 use crate::lp::lu::{BasisFactor, SparseVec};
 use crate::lp::{Basis, LpProblem, VarStatus};
 use crate::toggles::Component;
+
+const MAX_UNBDD_BASIC_DELTA: f64 = 1e-12;
 
 pub(super) struct GlobalGmiGuard<'a> {
     pub(super) global_lb: &'a [f64],
@@ -24,23 +27,25 @@ fn collect_frac_rows_and_factorize(
     basis: &Basis,
     max_frac_rows: usize,
 ) -> Option<(Vec<FracRow>, BasisFactor)> {
-    let n = ctx.lp.num_cols;
-    let m = ctx.lp.num_rows;
-    let mut frac_rows: Vec<FracRow> = Vec::new();
-    for (p, &v) in basis.basic_vars.iter().enumerate() {
-        if v < n && ctx.is_int[v] {
-            let x = ctx.primal[v];
-            let f0 = x - x.floor();
-            if (GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
-                frac_rows.push((p, v, f0.min(1.0 - f0)));
+    let (n, m) = (ctx.lp.num_cols, ctx.lp.num_rows);
+    let mut frac_rows: Vec<FracRow> = basis
+        .basic_vars
+        .iter()
+        .enumerate()
+        .filter_map(|(p, &v)| {
+            if v >= n || !ctx.is_int[v] {
+                return None;
             }
-        }
-    }
+            let f0 = ctx.primal[v] - ctx.primal[v].floor();
+            (GMI_FRAC_MIN..=GMI_FRAC_MAX)
+                .contains(&f0)
+                .then_some((p, v, f0.min(1.0 - f0)))
+        })
+        .collect();
     crate::work::add((m + frac_rows.len()).max(1) as u64);
     if frac_rows.is_empty() {
         return None;
     }
-
     frac_rows.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
     frac_rows.truncate(max_frac_rows);
 
@@ -62,39 +67,23 @@ fn collect_frac_rows_and_factorize(
     Some((frac_rows, factor))
 }
 
-#[derive(Clone, Copy)]
-struct GmiTerm {
-    j: usize,
-    a_bar: f64,
-    bound_val: f64,
-    is_lower: bool,
-    unbdd_err: f64,
-}
-
 fn gmi_gamma(a_bar: f64, f0: f64, y_is_int: bool) -> f64 {
-    if y_is_int {
-        let dist_to_int = a_bar - a_bar.round();
-        if dist_to_int == 0.0 {
-            0.0
-        } else if dist_to_int > 0.0 {
-            if dist_to_int <= f0 {
-                dist_to_int / f0
-            } else {
-                (1.0 - dist_to_int) / (1.0 - f0)
-            }
+    if !y_is_int {
+        return if a_bar >= 0.0 {
+            a_bar / f0
         } else {
-            let one_minus_fj = -dist_to_int;
-            let fj = 1.0 - one_minus_fj;
-            if fj <= f0 {
-                fj / f0
-            } else {
-                one_minus_fj / (1.0 - f0)
-            }
-        }
-    } else if a_bar >= 0.0 {
-        a_bar / f0
+            -a_bar / (1.0 - f0)
+        };
+    }
+    let d = a_bar - a_bar.round();
+    if d == 0.0 {
+        return 0.0;
+    }
+    let (fj, one_minus_fj) = if d > 0.0 { (d, 1.0 - d) } else { (1.0 + d, -d) };
+    if fj <= f0 {
+        fj / f0
     } else {
-        -a_bar / (1.0 - f0)
+        one_minus_fj / (1.0 - f0)
     }
 }
 
@@ -107,74 +96,33 @@ struct GmiAccum<'a> {
     total_relax: f64,
 }
 
-fn try_relax_tiny_gmi_term(
-    lp: &LpProblem,
+fn accumulate_gmi_term(
+    ctx: &CutContext<'_>,
     j: usize,
-    gamma: f64,
+    shift: (f64, f64, bool),
+    unbdd_err: f64,
     acc: &mut GmiAccum<'_>,
-) -> Option<bool> {
-    if gamma > crate::cuts::DROP_COEFF_TOL {
-        return None;
-    }
-    let (lo, hi) = if j < lp.num_cols {
-        (acc.col_lb[j], acc.col_ub[j])
-    } else {
-        let r = j - lp.num_cols;
-        (lp.row_lhs[r], lp.row_rhs[r])
-    };
-    if !lo.is_finite() || !hi.is_finite() {
-        return None;
-    }
-    let y_max = hi - lo;
-    if !y_max.is_finite() || y_max < -1e-9 {
-        return Some(false);
-    }
-    let relax = gamma * y_max.max(0.0);
-    if !relax.is_finite() {
-        return Some(false);
-    }
-    let cushion = 4.0 * f64::EPSILON * (acc.cut_rhs.abs() + relax);
-    acc.cut_rhs += relax + cushion;
-    acc.total_relax += relax + cushion;
-    Some(acc.total_relax < 1.0 - 1e-6)
-}
-
-fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'_>) -> bool {
-    let GmiTerm {
-        j,
-        a_bar,
-        bound_val,
-        is_lower,
-        unbdd_err,
-    } = term;
+) -> bool {
+    let (a_bar, bound_val, is_lower) = shift;
     if !bound_val.is_finite() {
         return false;
     }
-    let lp = ctx.lp;
-    let n = lp.num_cols;
-    let y_is_int = if j < n {
-        ctx.is_int[j] && (bound_val - bound_val.round()).abs() <= 1e-9
-    } else {
-        let r = j - n;
-        r < ctx.orig_num_rows
-            && ctx.row_is_int_slack[r]
-            && (bound_val - bound_val.round()).abs() <= 1e-9
-    };
+    let (lp, n) = (ctx.lp, ctx.lp.num_cols);
+    let y_is_int = (bound_val - bound_val.round()).abs() <= 1e-9
+        && if j < n {
+            ctx.is_int[j]
+        } else {
+            j - n < ctx.orig_num_rows && ctx.row_is_int_slack[j - n]
+        };
 
     let mut gamma = gmi_gamma(a_bar, acc.f0, y_is_int);
     if unbdd_err > 0.0 {
         gamma += (unbdd_err / acc.f0.min(1.0 - acc.f0)) * (1.0 + 1e-6);
     }
-    if gamma > 0.0 {
-        let (lo, hi) = if j < n {
-            (acc.col_lb[j], acc.col_ub[j])
-        } else {
-            let r = j - n;
-            (lp.row_lhs[r], lp.row_rhs[r])
-        };
-        if !lo.is_finite() || !hi.is_finite() {
-            gamma *= 1.0 + 16.0 * f64::EPSILON;
-        }
+    let (lo, hi) = var_bounds(lp, acc.col_lb, acc.col_ub, j);
+    let both_fin = lo.is_finite() && hi.is_finite();
+    if gamma > 0.0 && !both_fin {
+        gamma *= 1.0 + 16.0 * f64::EPSILON;
     }
     if !gamma.is_finite() || gamma < 0.0 {
         return false;
@@ -182,8 +130,16 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
     if gamma == 0.0 {
         return true;
     }
-    if let Some(keep_going) = try_relax_tiny_gmi_term(lp, j, gamma, acc) {
-        return keep_going;
+    if gamma <= crate::cuts::DROP_COEFF_TOL && both_fin {
+        let y_max = hi - lo;
+        let relax = gamma * y_max.max(0.0);
+        if !y_max.is_finite() || y_max < -1e-9 || !relax.is_finite() {
+            return false;
+        }
+        let delta = relax + 4.0 * f64::EPSILON * (acc.cut_rhs.abs() + relax);
+        acc.cut_rhs += delta;
+        acc.total_relax += delta;
+        return acc.total_relax < 1.0 - 1e-6;
     }
 
     let sign = if is_lower { -gamma } else { gamma };
@@ -191,127 +147,13 @@ fn accumulate_gmi_term(ctx: &CutContext<'_>, term: GmiTerm, acc: &mut GmiAccum<'
     if j < n {
         acc.cut_acc.add(j, sign);
     } else {
-        let r = j - n;
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            acc.cut_acc.add(lp.row_cols[pos], sign * lp.row_vals[pos]);
-        }
+        add_scaled_row(lp, acc.cut_acc, j - n, sign);
     }
     acc.cut_acc.idx.len() <= ctx.max_cut_nnz * 2
 }
 
 pub(super) fn separate_gmi_cuts(ctx: &CutContext<'_>, basis: &Basis, out: &mut Vec<Cut>) {
-    let n = ctx.lp.num_cols;
-    let m = ctx.lp.num_rows;
-    if basis.basic_vars.len() != m || basis.var_status.len() != n + m {
-        return;
-    }
-    let Some((frac_rows, mut factor)) = collect_frac_rows_and_factorize(ctx, basis, 60) else {
-        return;
-    };
-
-    let mut rho = SparseVec::default();
-    let mut scratch = TableauScratch::new(n, m);
-    let mut cut_acc = DenseAcc::new(n);
-    let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
-
-    for (p, v_p, _) in frac_rows {
-        let x_p = ctx.primal[v_p];
-        factor.btran_unit_exact(p, &mut rho);
-        work = work.saturating_add(rho.indices.len() as u64 + 1);
-        if rho.is_empty() {
-            continue;
-        }
-        let spec = TableauExtractSpec {
-            lp: ctx.lp,
-            basis,
-            col_lb: &ctx.lp.col_lb,
-            col_ub: &ctx.lp.col_ub,
-            node_lb: &ctx.lp.col_lb,
-            node_ub: &ctx.lp.col_ub,
-            target_pos: p,
-            target_primal: x_p,
-            include_fixed_structural: false,
-        };
-        let Some(cert) = extract_tableau_row(&spec, &rho, &mut scratch) else {
-            continue;
-        };
-        work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
-        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, cert, &scratch, &mut cut_acc) {
-            work = work.saturating_add(cut.cols.len() as u64 + 1);
-            out.push(cut);
-        }
-    }
-    crate::work::add(work);
-}
-
-fn build_gmi_cut_from_row(
-    ctx: &CutContext<'_>,
-    basis: &Basis,
-    cert: TableauRowCert,
-    scratch: &TableauScratch,
-    cut_acc: &mut DenseAcc,
-) -> Option<Cut> {
-    let f0 = cert.f0;
-    let gmi_resid = cert.row_err / f0.min(1.0 - f0);
-    if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
-        return None;
-    }
-    cut_acc.clear();
-    let mut acc = GmiAccum {
-        col_lb: &ctx.lp.col_lb,
-        col_ub: &ctx.lp.col_ub,
-        f0,
-        cut_acc,
-        cut_rhs: -1.0_f64 + gmi_resid,
-        total_relax: gmi_resid,
-    };
-
-    for &j in &scratch.alpha.idx {
-        let alpha = scratch.alpha.vals[j];
-        if alpha == 0.0 {
-            continue;
-        }
-        let (a_bar, bound_val, is_lower) = match basis.var_status[j] {
-            VarStatus::AT_LOWER => (alpha, var_lb(ctx.lp, j), true),
-            VarStatus::AT_UPPER => (-alpha, var_ub(ctx.lp, j), false),
-            _ => return None,
-        };
-        let unbdd_err = scratch.unbounded_nb_err(
-            ctx.lp,
-            &ctx.lp.col_lb,
-            &ctx.lp.col_ub,
-            j,
-            cert.target_scale_rel,
-        );
-        if !accumulate_gmi_term(
-            ctx,
-            GmiTerm {
-                j,
-                a_bar,
-                bound_val,
-                is_lower,
-                unbdd_err,
-            },
-            &mut acc,
-        ) {
-            return None;
-        }
-    }
-
-    if !apply_unbdd_basic_terms(
-        scratch,
-        acc.f0,
-        ctx.max_cut_nnz,
-        acc.cut_acc,
-        &mut acc.cut_rhs,
-    ) {
-        return None;
-    }
-    let cut_rhs = acc.cut_rhs;
-    if acc.cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
-        return None;
-    }
-    ctx.finalize_cut(acc.cut_acc, cut_rhs)
+    separate_gmi_core(ctx, basis, 60, None, |cut, _| out.push(cut));
 }
 
 pub(super) fn separate_gmi_cuts_global_certified(
@@ -320,14 +162,15 @@ pub(super) fn separate_gmi_cuts_global_certified(
     guard: &GlobalGmiGuard<'_>,
     out: &mut Vec<GlobalCut>,
 ) {
-    let n = ctx.lp.num_cols;
-    let m = ctx.lp.num_rows;
-    if basis.basic_vars.len() != m
-        || basis.var_status.len() != n + m
-        || guard.global_lb.len() != n
-        || guard.global_ub.len() != n
-        || guard.node_lb.len() != n
-        || guard.node_ub.len() != n
+    let (n, m) = (ctx.lp.num_cols, ctx.lp.num_rows);
+    if [
+        guard.global_lb.len(),
+        guard.global_ub.len(),
+        guard.node_lb.len(),
+        guard.node_ub.len(),
+    ]
+    .iter()
+    .any(|&l| l != n)
         || guard.row_scopes.len() != m
         || !guard.base_scope.is_global_repository_eligible()
         || !guard.base_scope.is_valid_for_cutoff(guard.cur_inc_min_obj)
@@ -335,48 +178,82 @@ pub(super) fn separate_gmi_cuts_global_certified(
     {
         return;
     }
+    separate_gmi_core(
+        ctx,
+        basis,
+        guard.max_frac_rows,
+        Some(guard),
+        |mut cut, scope| {
+            cut.family = Component::Gmi.as_str();
+            if let Some(gc) = GlobalCut::try_certify(cut, scope) {
+                out.push(gc);
+            }
+        },
+    );
+}
 
-    let Some((frac_rows, mut factor)) =
-        collect_frac_rows_and_factorize(ctx, basis, guard.max_frac_rows)
+fn separate_gmi_core(
+    ctx: &CutContext<'_>,
+    basis: &Basis,
+    max_frac_rows: usize,
+    guard: Option<&GlobalGmiGuard<'_>>,
+    mut on_cut: impl FnMut(Cut, CutScope),
+) {
+    let (n, m) = (ctx.lp.num_cols, ctx.lp.num_rows);
+    if basis.basic_vars.len() != m || basis.var_status.len() != n + m {
+        return;
+    }
+    let Some((frac_rows, mut factor)) = collect_frac_rows_and_factorize(ctx, basis, max_frac_rows)
     else {
         return;
     };
-
-    let mut rho = SparseVec::default();
-    let mut scratch = TableauScratch::new(n, m);
-    let mut cut_acc = DenseAcc::new(n);
+    let (col_lb, col_ub, node_lb, node_ub) = match guard {
+        Some(g) => (g.global_lb, g.global_ub, g.node_lb, g.node_ub),
+        None => (
+            ctx.lp.col_lb.as_slice(),
+            ctx.lp.col_ub.as_slice(),
+            ctx.lp.col_lb.as_slice(),
+            ctx.lp.col_ub.as_slice(),
+        ),
+    };
+    let (mut rho, mut scratch, mut cut_acc) = (
+        SparseVec::default(),
+        TableauScratch::new(n, m),
+        DenseAcc::new(n),
+    );
     let mut work = (m + ctx.lp.row_vals.len() / 2).max(1) as u64;
 
     for (p, v_p, _) in frac_rows {
-        let x_p = ctx.primal[v_p];
         factor.btran_unit_exact(p, &mut rho);
         work = work.saturating_add(rho.indices.len() as u64 + 1);
-        let Some(row_scope) = certify_tableau_row_scopes(ctx.lp, basis, &rho, guard) else {
+        let row_scope = if let Some(g) = guard {
+            let Some(s) = certify_tableau_row_scopes(ctx.lp, basis, &rho, g) else {
+                continue;
+            };
+            s
+        } else if rho.is_empty() {
             continue;
+        } else {
+            CutScope::Global
         };
         let spec = TableauExtractSpec {
             lp: ctx.lp,
             basis,
-            col_lb: guard.global_lb,
-            col_ub: guard.global_ub,
-            node_lb: guard.node_lb,
-            node_ub: guard.node_ub,
+            col_lb,
+            col_ub,
+            node_lb,
+            node_ub,
             target_pos: p,
-            target_primal: x_p,
-            include_fixed_structural: true,
+            target_primal: ctx.primal[v_p],
+            include_fixed_structural: guard.is_some(),
         };
         let Some(cert) = extract_tableau_row(&spec, &rho, &mut scratch) else {
             continue;
         };
-        work = work.saturating_add(scratch.alpha.idx.len() as u64 + 1);
-        if let Some(mut cut) =
-            build_global_gmi_cut_from_row(ctx, basis, guard, cert, &scratch, &mut cut_acc)
-        {
-            cut.family = Component::Gmi.as_str();
+        work = work.saturating_add(scratch.nb.val.idx.len() as u64 + 1);
+        if let Some(cut) = build_gmi_cut_from_row(ctx, basis, guard, cert, &scratch, &mut cut_acc) {
             work = work.saturating_add(cut.cols.len() as u64 + 1);
-            if let Some(gc) = GlobalCut::try_certify(cut, row_scope) {
-                out.push(gc);
-            }
+            on_cut(cut, row_scope);
         }
     }
     crate::work::add(work);
@@ -391,44 +268,33 @@ fn certify_tableau_row_scopes(
     if rho.is_empty() {
         return None;
     }
-    let n = lp.num_cols;
     let mut scope = guard.base_scope;
     for (&r, &rho_r) in rho.indices.iter().zip(rho.values.iter()) {
         if rho_r == 0.0 {
             continue;
         }
-        if basis.var_status[n + r] == VarStatus::FIXED {
-            let lhs = lp.row_lhs[r];
-            let rhs = lp.row_rhs[r];
-            if !lhs.is_finite()
-                || !rhs.is_finite()
-                || (rhs - lhs).abs() > 1e-9
-                || rho_r.abs() * (rhs - lhs).abs() > 1e-12
-            {
+        if basis.var_status[lp.num_cols + r] == VarStatus::FIXED {
+            let (lhs, rhs) = (lp.row_lhs[r], lp.row_rhs[r]);
+            let width = (rhs - lhs).abs();
+            if !lhs.is_finite() || !rhs.is_finite() || width > 1e-9 || rho_r.abs() * width > 1e-12 {
                 return None;
             }
         }
         scope = scope.intersect(guard.row_scopes[r])?;
     }
-    if !scope.is_valid_for_cutoff(guard.cur_inc_min_obj) {
-        return None;
-    }
-    Some(scope)
+    scope
+        .is_valid_for_cutoff(guard.cur_inc_min_obj)
+        .then_some(scope)
 }
 
-enum GlobalNonbasicShift {
+enum NonbasicShift {
     Reject,
     SkipGlobalFixed(f64),
-    Shift {
-        a_bar: f64,
-        bound_val: f64,
-        is_lower: bool,
-    },
+    Shift(f64, f64, bool),
 }
 
 fn bound_match_ok(alpha: f64, node_b: f64, global_b: f64, x: f64) -> bool {
-    let b_diff = (node_b - global_b).abs();
-    let x_diff = (x - global_b).abs();
+    let (b_diff, x_diff) = ((node_b - global_b).abs(), (x - global_b).abs());
     global_b.is_finite()
         && b_diff <= 1e-9
         && alpha.abs() * b_diff <= 1e-12
@@ -436,60 +302,45 @@ fn bound_match_ok(alpha: f64, node_b: f64, global_b: f64, x: f64) -> bool {
         && alpha.abs() * x_diff <= 1e-6
 }
 
-fn resolve_global_nonbasic_shift(
+fn resolve_nonbasic_shift(
     ctx: &CutContext<'_>,
     basis: &Basis,
-    guard: &GlobalGmiGuard<'_>,
+    guard: Option<&GlobalGmiGuard<'_>>,
     j: usize,
     alpha: f64,
-) -> GlobalNonbasicShift {
-    let n = ctx.lp.num_cols;
-    if j >= n {
+) -> NonbasicShift {
+    let lp = ctx.lp;
+    if guard.is_none() || j >= lp.num_cols {
         return match basis.var_status[j] {
-            VarStatus::AT_LOWER => GlobalNonbasicShift::Shift {
-                a_bar: alpha,
-                bound_val: var_lb(ctx.lp, j),
-                is_lower: true,
-            },
-            VarStatus::AT_UPPER => GlobalNonbasicShift::Shift {
-                a_bar: -alpha,
-                bound_val: var_ub(ctx.lp, j),
-                is_lower: false,
-            },
-            _ => GlobalNonbasicShift::Reject,
+            VarStatus::AT_LOWER => NonbasicShift::Shift(alpha, var_lb(lp, j), true),
+            VarStatus::AT_UPPER => NonbasicShift::Shift(-alpha, var_ub(lp, j), false),
+            _ => NonbasicShift::Reject,
         };
     }
-    let g_lb = guard.global_lb[j];
-    let g_ub = guard.global_ub[j];
-    let n_lb = guard.node_lb[j];
-    let n_ub = guard.node_ub[j];
-    let x = ctx.primal[j];
+    let Some(g) = guard else {
+        return NonbasicShift::Reject;
+    };
+    let (g_lb, g_ub, n_lb, n_ub, x) = (
+        g.global_lb[j],
+        g.global_ub[j],
+        g.node_lb[j],
+        g.node_ub[j],
+        ctx.primal[j],
+    );
+    let try_side = |is_lower: bool| {
+        let (nb, gb) = if is_lower { (n_lb, g_lb) } else { (n_ub, g_ub) };
+        bound_match_ok(alpha, nb, gb, x).then_some(NonbasicShift::Shift(
+            if is_lower { alpha } else { -alpha },
+            gb,
+            is_lower,
+        ))
+    };
     match basis.var_status[j] {
-        VarStatus::AT_LOWER => {
-            if bound_match_ok(alpha, n_lb, g_lb, x) {
-                GlobalNonbasicShift::Shift {
-                    a_bar: alpha,
-                    bound_val: g_lb,
-                    is_lower: true,
-                }
-            } else {
-                GlobalNonbasicShift::Reject
-            }
-        }
-        VarStatus::AT_UPPER => {
-            if bound_match_ok(alpha, n_ub, g_ub, x) {
-                GlobalNonbasicShift::Shift {
-                    a_bar: -alpha,
-                    bound_val: g_ub,
-                    is_lower: false,
-                }
-            } else {
-                GlobalNonbasicShift::Reject
-            }
-        }
+        VarStatus::AT_LOWER => try_side(true).unwrap_or(NonbasicShift::Reject),
+        VarStatus::AT_UPPER => try_side(false).unwrap_or(NonbasicShift::Reject),
         VarStatus::FIXED => {
             if (n_ub - n_lb).abs() > 1e-9 {
-                return GlobalNonbasicShift::Reject;
+                return NonbasicShift::Reject;
             }
             let fix_err = alpha.abs() * (g_ub - g_lb).abs();
             if g_lb.is_finite()
@@ -498,92 +349,64 @@ fn resolve_global_nonbasic_shift(
                 && fix_err <= 1e-12
                 && bound_match_ok(alpha, n_lb, g_lb, x)
             {
-                GlobalNonbasicShift::SkipGlobalFixed(fix_err)
-            } else if bound_match_ok(alpha, n_lb, g_lb, x) {
-                GlobalNonbasicShift::Shift {
-                    a_bar: alpha,
-                    bound_val: g_lb,
-                    is_lower: true,
-                }
-            } else if bound_match_ok(alpha, n_ub, g_ub, x) {
-                GlobalNonbasicShift::Shift {
-                    a_bar: -alpha,
-                    bound_val: g_ub,
-                    is_lower: false,
-                }
+                NonbasicShift::SkipGlobalFixed(fix_err)
             } else {
-                GlobalNonbasicShift::Reject
+                try_side(true)
+                    .or_else(|| try_side(false))
+                    .unwrap_or(NonbasicShift::Reject)
             }
         }
-        _ => GlobalNonbasicShift::Reject,
+        _ => NonbasicShift::Reject,
     }
 }
 
-fn build_global_gmi_cut_from_row(
+fn build_gmi_cut_from_row(
     ctx: &CutContext<'_>,
     basis: &Basis,
-    guard: &GlobalGmiGuard<'_>,
+    guard: Option<&GlobalGmiGuard<'_>>,
     cert: TableauRowCert,
     scratch: &TableauScratch,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
-    let f0 = cert.f0;
-    let inv_f = 1.0 / f0.min(1.0 - f0);
+    let inv_f = 1.0 / cert.f0.min(1.0 - cert.f0);
     let gmi_resid = cert.row_err * inv_f;
     if !gmi_resid.is_finite() || gmi_resid > 1e-4 {
         return None;
     }
+    let (col_lb, col_ub) = match guard {
+        Some(g) => (g.global_lb, g.global_ub),
+        None => (ctx.lp.col_lb.as_slice(), ctx.lp.col_ub.as_slice()),
+    };
     cut_acc.clear();
     let mut acc = GmiAccum {
-        col_lb: guard.global_lb,
-        col_ub: guard.global_ub,
-        f0,
+        col_lb,
+        col_ub,
+        f0: cert.f0,
         cut_acc,
         cut_rhs: -1.0_f64 + gmi_resid,
         total_relax: gmi_resid,
     };
 
-    for &j in &scratch.alpha.idx {
-        let alpha = scratch.alpha.vals[j];
+    for &j in &scratch.nb.val.idx {
+        let alpha = scratch.nb.val.vals[j];
         if alpha == 0.0 {
             continue;
         }
-        let (a_bar, bound_val, is_lower) =
-            match resolve_global_nonbasic_shift(ctx, basis, guard, j, alpha) {
-                GlobalNonbasicShift::Reject => return None,
-                GlobalNonbasicShift::SkipGlobalFixed(fix_err) => {
-                    let relax = fix_err * inv_f;
-                    acc.cut_rhs += relax;
-                    acc.total_relax += relax;
-                    if acc.total_relax >= 1.0 - 1e-6 {
-                        return None;
-                    }
-                    continue;
+        let shift = match resolve_nonbasic_shift(ctx, basis, guard, j, alpha) {
+            NonbasicShift::Reject => return None,
+            NonbasicShift::SkipGlobalFixed(fix_err) => {
+                let relax = fix_err * inv_f;
+                acc.cut_rhs += relax;
+                acc.total_relax += relax;
+                if acc.total_relax >= 1.0 - 1e-6 {
+                    return None;
                 }
-                GlobalNonbasicShift::Shift {
-                    a_bar,
-                    bound_val,
-                    is_lower,
-                } => (a_bar, bound_val, is_lower),
-            };
-        let unbdd_err = scratch.unbounded_nb_err(
-            ctx.lp,
-            guard.global_lb,
-            guard.global_ub,
-            j,
-            cert.target_scale_rel,
-        );
-        if !accumulate_gmi_term(
-            ctx,
-            GmiTerm {
-                j,
-                a_bar,
-                bound_val,
-                is_lower,
-                unbdd_err,
-            },
-            &mut acc,
-        ) {
+                continue;
+            }
+            NonbasicShift::Shift(a, b, is_l) => (a, b, is_l),
+        };
+        let unbdd_err = scratch.unbounded_nb_err(ctx.lp, col_lb, col_ub, j, cert.target_scale_rel);
+        if !accumulate_gmi_term(ctx, j, shift, unbdd_err, &mut acc) {
             return None;
         }
     }
@@ -594,69 +417,86 @@ fn build_global_gmi_cut_from_row(
         ctx.max_cut_nnz,
         acc.cut_acc,
         &mut acc.cut_rhs,
-    ) {
-        return None;
-    }
-    let cut_rhs = acc.cut_rhs;
-    if acc.cut_acc.idx.is_empty() || !cut_rhs.is_finite() {
+    ) || acc.cut_acc.idx.is_empty()
+        || !acc.cut_rhs.is_finite()
+    {
         return None;
     }
     finalize_and_filter_cut_with_bounds(
-        guard.global_lb,
-        guard.global_ub,
+        col_lb,
+        col_ub,
         ctx.primal,
         &acc.cut_acc.idx,
         &acc.cut_acc.vals,
-        cut_rhs,
+        acc.cut_rhs,
         ctx.max_cut_nnz,
     )
 }
 
-const MAX_UNBDD_BASIC_DELTA: f64 = 1e-12;
-
 #[derive(Clone, Copy, Debug)]
-pub(super) struct UnbddBasicTerm {
-    pub(super) col: usize,
-    pub(super) is_lower: bool,
-    pub(super) bound: f64,
-    pub(super) delta: f64,
+struct UnbddBasicTerm {
+    col: usize,
+    is_lower: bool,
+    bound: f64,
+    delta: f64,
 }
 
-pub(super) struct TableauScratch {
-    pub(super) alpha: DenseAcc,
-    abs_nb: DenseAcc,
-    nb_err: DenseAcc,
-    basic: DenseAcc,
-    abs_basic: DenseAcc,
-    basic_err: DenseAcc,
-    pub(super) unbdd_basic: Vec<UnbddBasicTerm>,
+struct TrackedAcc {
+    val: DenseAcc,
+    abs: DenseAcc,
+    err: DenseAcc,
+}
+
+impl TrackedAcc {
+    fn new(len: usize) -> Self {
+        Self {
+            val: DenseAcc::new(len),
+            abs: DenseAcc::new(len),
+            err: DenseAcc::new(len),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.val.clear();
+        self.abs.clear();
+        self.err.clear();
+    }
+
+    fn add_term(&mut self, j: usize, contrib: f64, prod_err: f64) -> bool {
+        let Some((_, sum_err)) = exact_sum(self.val.get(j), contrib) else {
+            return false;
+        };
+        self.val.add(j, contrib);
+        self.abs.add(j, contrib.abs());
+        if prod_err + sum_err != 0.0 {
+            self.err.add(j, prod_err + sum_err);
+        }
+        true
+    }
+}
+
+struct TableauScratch {
+    nb: TrackedAcc,
+    basic: TrackedAcc,
+    unbdd_basic: Vec<UnbddBasicTerm>,
 }
 
 impl TableauScratch {
-    pub(super) fn new(n: usize, m: usize) -> Self {
+    fn new(n: usize, m: usize) -> Self {
         Self {
-            alpha: DenseAcc::new(n + m),
-            abs_nb: DenseAcc::new(n + m),
-            nb_err: DenseAcc::new(n + m),
-            basic: DenseAcc::new(m),
-            abs_basic: DenseAcc::new(m),
-            basic_err: DenseAcc::new(m),
+            nb: TrackedAcc::new(n + m),
+            basic: TrackedAcc::new(m),
             unbdd_basic: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
-        self.alpha.clear();
-        self.abs_nb.clear();
-        self.nb_err.clear();
+        self.nb.clear();
         self.basic.clear();
-        self.abs_basic.clear();
-        self.basic_err.clear();
         self.unbdd_basic.clear();
     }
 
-    #[inline]
-    pub(super) fn unbounded_nb_err(
+    fn unbounded_nb_err(
         &self,
         lp: &LpProblem,
         col_lb: &[f64],
@@ -668,35 +508,36 @@ impl TableauScratch {
         if lo.is_finite() && hi.is_finite() {
             0.0
         } else {
-            let base = 2.0 * self.nb_err.get(j) + self.alpha.vals[j].abs() * target_scale_rel;
-            base * (1.0 + 2.0 * target_scale_rel)
+            (2.0 * self.nb.err.get(j) + self.nb.val.vals[j].abs() * target_scale_rel)
+                * (1.0 + 2.0 * target_scale_rel)
         }
     }
 }
 
-pub(super) struct TableauExtractSpec<'a> {
-    pub(super) lp: &'a LpProblem,
-    pub(super) basis: &'a Basis,
-    pub(super) col_lb: &'a [f64],
-    pub(super) col_ub: &'a [f64],
-    pub(super) node_lb: &'a [f64],
-    pub(super) node_ub: &'a [f64],
-    pub(super) target_pos: usize,
-    pub(super) target_primal: f64,
-    pub(super) include_fixed_structural: bool,
+struct TableauExtractSpec<'a> {
+    lp: &'a LpProblem,
+    basis: &'a Basis,
+    col_lb: &'a [f64],
+    col_ub: &'a [f64],
+    node_lb: &'a [f64],
+    node_ub: &'a [f64],
+    target_pos: usize,
+    target_primal: f64,
+    include_fixed_structural: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct TableauRowCert {
-    pub(super) f0: f64,
-    pub(super) row_err: f64,
-    pub(super) target_scale_rel: f64,
+struct TableauRowCert {
+    f0: f64,
+    row_err: f64,
+    target_scale_rel: f64,
 }
 
 #[derive(Default)]
 struct RhsAcc {
     val: f64,
     err: f64,
+    fixed_err: f64,
 }
 
 impl RhsAcc {
@@ -716,10 +557,7 @@ impl RhsAcc {
 #[inline]
 fn exact_prod(a: f64, b: f64) -> Option<(f64, f64)> {
     let prod = a * b;
-    if !prod.is_finite() {
-        return None;
-    }
-    if a != 0.0 && b != 0.0 && prod.abs() < 1e-290 {
+    if !prod.is_finite() || (a != 0.0 && b != 0.0 && prod.abs() < 1e-290) {
         return None;
     }
     let prod_err = a.mul_add(b, -prod).abs();
@@ -759,8 +597,7 @@ fn bounded_basic_var_err(
     }
     let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, v);
     if lo.is_finite() && hi.is_finite() {
-        let scale = lo.abs().max(hi.abs());
-        let tot = delta * scale;
+        let tot = delta * lo.abs().max(hi.abs());
         tot.is_finite().then_some(tot)
     } else if delta == 0.0 && abs_sum <= 1e4 {
         Some(0.0)
@@ -769,87 +606,27 @@ fn bounded_basic_var_err(
     }
 }
 
-fn add_acc_term(
-    acc: &mut DenseAcc,
-    abs_acc: &mut DenseAcc,
-    err_acc: &mut DenseAcc,
-    j: usize,
-    contrib: f64,
-    prod_err: f64,
-) -> bool {
-    let prev = acc.get(j);
-    let Some((_, sum_err)) = exact_sum(prev, contrib) else {
-        return false;
-    };
-    acc.add(j, contrib);
-    abs_acc.add(j, contrib.abs());
-    let tot_err = prod_err + sum_err;
-    if tot_err != 0.0 {
-        err_acc.add(j, tot_err);
-    }
-    true
-}
-
-fn accumulate_rho_row_cols(
-    spec: &TableauExtractSpec<'_>,
-    r: usize,
-    rho_r: f64,
+fn dispatch_tableau_var(
+    status: VarStatus,
+    var_term: (usize, f64, f64),
+    include_fixed: bool,
+    bounds: (f64, f64, f64),
     scratch: &mut TableauScratch,
-    fixed_err: &mut f64,
     b_bar: &mut RhsAcc,
 ) -> bool {
-    let lp = spec.lp;
-    let basis = spec.basis;
-    let tiny_rho = rho_r.abs() < 1e-8;
-    for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-        let c = lp.row_cols[pos];
-        let a_rc = lp.row_vals[pos];
-        if a_rc == 0.0 {
-            continue;
-        }
-        let Some((contrib, prod_err)) = exact_prod(rho_r, a_rc) else {
-            return false;
-        };
-        if (!spec.col_lb[c].is_finite() || !spec.col_ub[c].is_finite())
-            && (a_rc.abs() > 1e8 || tiny_rho)
-        {
+    let ((var_idx, contrib, prod_err), (lo, hi, fix_val)) = (var_term, bounds);
+    if let Some(q) = status.basic_pos() {
+        return scratch.basic.add_term(q, contrib, prod_err);
+    }
+    if include_fixed || status.is_nb_active() {
+        return scratch.nb.add_term(var_idx, contrib, prod_err);
+    }
+    if status == VarStatus::FIXED {
+        let err = contrib.abs() * (hi - lo).abs() + 2.0 * prod_err * lo.abs().max(hi.abs());
+        if !lo.is_finite() || !hi.is_finite() || err > 1e-12 || !b_bar.add_prod(-contrib, fix_val) {
             return false;
         }
-        let status = basis.var_status[c];
-        if let Some(q) = status.basic_pos() {
-            if !add_acc_term(
-                &mut scratch.basic,
-                &mut scratch.abs_basic,
-                &mut scratch.basic_err,
-                q,
-                contrib,
-                prod_err,
-            ) {
-                return false;
-            }
-        } else if spec.include_fixed_structural || status.is_nb_active() {
-            if !add_acc_term(
-                &mut scratch.alpha,
-                &mut scratch.abs_nb,
-                &mut scratch.nb_err,
-                c,
-                contrib,
-                prod_err,
-            ) {
-                return false;
-            }
-        } else if status == VarStatus::FIXED {
-            let width = (spec.col_ub[c] - spec.col_lb[c]).abs();
-            let scale = spec.col_lb[c].abs().max(spec.col_ub[c].abs());
-            let err = contrib.abs() * width + 2.0 * prod_err * scale;
-            if !spec.col_lb[c].is_finite() || !spec.col_ub[c].is_finite() || err > 1e-12 {
-                return false;
-            }
-            *fixed_err += err;
-            if !b_bar.add_prod(-contrib, spec.col_lb[c]) {
-                return false;
-            }
-        }
+        b_bar.fixed_err += err;
     }
     true
 }
@@ -858,11 +635,8 @@ fn accumulate_rho_into_tableau(
     spec: &TableauExtractSpec<'_>,
     rho: &SparseVec,
     scratch: &mut TableauScratch,
-) -> Option<(f64, RhsAcc)> {
-    let lp = spec.lp;
-    let basis = spec.basis;
-    let n = lp.num_cols;
-    let mut fixed_err = 0.0_f64;
+) -> Option<RhsAcc> {
+    let (lp, basis, n) = (spec.lp, spec.basis, spec.lp.num_cols);
     let mut b_bar = RhsAcc::default();
     for (&r, &rho_r) in rho.indices.iter().zip(rho.values.iter()) {
         if rho_r == 0.0 {
@@ -873,91 +647,73 @@ fn accumulate_rho_into_tableau(
         }
         let logical = n + r;
         let lstatus = basis.var_status[logical];
-        if let Some(q) = lstatus.basic_pos()
-            && q != spec.target_pos
-        {
+        if lstatus.basic_pos().is_some_and(|q| q != spec.target_pos) {
             if rho_r.abs() > 1e-9 {
                 return None;
             }
             continue;
         }
-        if !accumulate_rho_row_cols(spec, r, rho_r, scratch, &mut fixed_err, &mut b_bar) {
+        let tiny_rho = rho_r.abs() < 1e-8;
+        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
+            let (c, a_rc) = (lp.row_cols[pos], lp.row_vals[pos]);
+            if a_rc == 0.0 {
+                continue;
+            }
+            let (contrib, prod_err) = exact_prod(rho_r, a_rc)?;
+            let (lb, ub) = (spec.col_lb[c], spec.col_ub[c]);
+            if (!lb.is_finite() || !ub.is_finite()) && (a_rc.abs() > 1e8 || tiny_rho) {
+                return None;
+            }
+            if !dispatch_tableau_var(
+                basis.var_status[c],
+                (c, contrib, prod_err),
+                spec.include_fixed_structural,
+                (lb, ub, lb),
+                scratch,
+                &mut b_bar,
+            ) {
+                return None;
+            }
+        }
+        let (lhs, rhs) = (lp.row_lhs[r], lp.row_rhs[r]);
+        if !dispatch_tableau_var(
+            lstatus,
+            (logical, -rho_r, 0.0),
+            false,
+            (lhs, rhs, rhs),
+            scratch,
+            &mut b_bar,
+        ) {
             return None;
         }
-        if let Some(q) = lstatus.basic_pos() {
-            if !add_acc_term(
-                &mut scratch.basic,
-                &mut scratch.abs_basic,
-                &mut scratch.basic_err,
-                q,
-                -rho_r,
-                0.0,
-            ) {
-                return None;
-            }
-        } else if lstatus.is_nb_active() {
-            if !add_acc_term(
-                &mut scratch.alpha,
-                &mut scratch.abs_nb,
-                &mut scratch.nb_err,
-                logical,
-                -rho_r,
-                0.0,
-            ) {
-                return None;
-            }
-        } else if lstatus == VarStatus::FIXED {
-            let width = (lp.row_rhs[r] - lp.row_lhs[r]).abs();
-            let err = rho_r.abs() * width;
-            if !lp.row_lhs[r].is_finite() || !lp.row_rhs[r].is_finite() || err > 1e-12 {
-                return None;
-            }
-            fixed_err += err;
-            if !b_bar.add_prod(rho_r, lp.row_rhs[r]) {
-                return None;
-            }
-        }
     }
-    fixed_err.is_finite().then_some((fixed_err, b_bar))
+    b_bar.fixed_err.is_finite().then_some(b_bar)
 }
 
 fn nonbasic_active_bound(spec: &TableauExtractSpec<'_>, j: usize) -> Option<f64> {
-    let lp = spec.lp;
+    let (lo, hi) = var_bounds(spec.lp, spec.node_lb, spec.node_ub, j);
     match spec.basis.var_status[j] {
-        VarStatus::AT_LOWER | VarStatus::FIXED => {
-            let b = if j < lp.num_cols {
-                spec.node_lb[j]
-            } else {
-                lp.row_lhs[j - lp.num_cols]
-            };
-            b.is_finite().then_some(b)
-        }
-        VarStatus::AT_UPPER => {
-            let b = if j < lp.num_cols {
-                spec.node_ub[j]
-            } else {
-                lp.row_rhs[j - lp.num_cols]
-            };
-            b.is_finite().then_some(b)
-        }
+        VarStatus::AT_LOWER | VarStatus::FIXED => lo.is_finite().then_some(lo),
+        VarStatus::AT_UPPER => hi.is_finite().then_some(hi),
         VarStatus::ZERO => Some(0.0),
         _ => None,
     }
 }
 
-pub(super) fn extract_tableau_row(
+fn extract_tableau_row(
     spec: &TableauExtractSpec<'_>,
     rho: &SparseVec,
     scratch: &mut TableauScratch,
 ) -> Option<TableauRowCert> {
     scratch.clear();
-    let (mut row_err, mut b_bar) = accumulate_rho_into_tableau(spec, rho, scratch)?;
-
-    let basis = spec.basis;
-    let p = spec.target_pos;
-    let err_p = (scratch.basic.get(p) - 1.0).abs();
-    let basic_err_p = scratch.basic_err.get(p);
-    let abs_p = scratch.abs_basic.get(p).max(1.0);
+    let mut b_bar = accumulate_rho_into_tableau(spec, rho, scratch)?;
+    let (basis, p) = (spec.basis, spec.target_pos);
+    let (mut row_err, err_p, basic_err_p, abs_p) = (
+        b_bar.fixed_err,
+        (scratch.basic.val.get(p) - 1.0).abs(),
+        scratch.basic.err.get(p),
+        scratch.basic.abs.get(p).max(1.0),
+    );
     let target_scale_rel = if let Some(e_p) =
         bounded_basic_var_err(spec, basis.basic_vars[p], err_p, basic_err_p, abs_p)
     {
@@ -972,17 +728,67 @@ pub(super) fn extract_tableau_row(
     };
     let scale_mult = 1.0 + 2.0 * target_scale_rel;
     row_err *= scale_mult;
+    certify_non_target_basics(spec, scratch, scale_mult, &mut row_err)?;
 
-    for &q in &scratch.basic.idx {
-        if q == p {
+    for &j in &scratch.nb.val.idx {
+        let (a, abs_j) = (scratch.nb.val.vals[j], scratch.nb.abs.vals[j]);
+        if !a.is_finite() || a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a != 0.0) {
+            return None;
+        }
+        let nb_err_j = (2.0 * scratch.nb.err.get(j) + a.abs() * target_scale_rel) * scale_mult;
+        let b_j = nonbasic_active_bound(spec, j)?;
+        let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, j);
+        if lo.is_finite() && hi.is_finite() {
+            let max_span = (hi - b_j).abs().max((b_j - lo).abs());
+            row_err += nb_err_j * lo.abs().max(hi.abs()).max(b_j.abs()).max(max_span);
+        } else {
+            if (a == 0.0 && abs_j > 0.0) || abs_j > 1e4 * a.abs().max(1e-9) {
+                return None;
+            }
+            row_err += nb_err_j * b_j.abs();
+        }
+        if !b_bar.add_prod(-a, b_j) {
+            return None;
+        }
+    }
+
+    if !b_bar.val.is_finite()
+        || !b_bar.err.is_finite()
+        || (b_bar.val - spec.target_primal).abs() > 1e-6
+    {
+        return None;
+    }
+    let f0 = b_bar.val - b_bar.val.floor();
+    if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
+        return None;
+    }
+    row_err = (row_err + 2.0 * b_bar.err + (b_bar.val.abs() + b_bar.err) * target_scale_rel)
+        * (1.0 + 1e-6);
+    row_err.is_finite().then_some(TableauRowCert {
+        f0,
+        row_err,
+        target_scale_rel,
+    })
+}
+
+fn certify_non_target_basics(
+    spec: &TableauExtractSpec<'_>,
+    scratch: &mut TableauScratch,
+    scale_mult: f64,
+    row_err: &mut f64,
+) -> Option<()> {
+    for &q in &scratch.basic.val.idx {
+        if q == spec.target_pos {
             continue;
         }
-        let v_q = basis.basic_vars[q];
-        let err_q = scratch.basic.vals[q].abs() * scale_mult;
-        let basic_err_q = scratch.basic_err.get(q) * scale_mult;
-        let abs_q = scratch.abs_basic.vals[q];
+        let v_q = spec.basis.basic_vars[q];
+        let (err_q, basic_err_q, abs_q) = (
+            scratch.basic.val.vals[q].abs() * scale_mult,
+            scratch.basic.err.get(q) * scale_mult,
+            scratch.basic.abs.vals[q],
+        );
         if let Some(e_q) = bounded_basic_var_err(spec, v_q, err_q, basic_err_q, abs_q) {
-            row_err += e_q;
+            *row_err += e_q;
             continue;
         }
         let delta_q = err_q + 2.0 * basic_err_q;
@@ -1000,7 +806,7 @@ pub(super) fn extract_tableau_row(
         } else {
             (false, hi)
         };
-        row_err += delta_q * bound.abs();
+        *row_err += delta_q * bound.abs();
         scratch.unbdd_basic.push(UnbddBasicTerm {
             col: v_q,
             is_lower,
@@ -1008,49 +814,10 @@ pub(super) fn extract_tableau_row(
             delta: delta_q,
         });
     }
-
-    for &j in &scratch.alpha.idx {
-        let a = scratch.alpha.vals[j];
-        if !a.is_finite() || a.abs() > 1e7 || (basis.var_status[j] == VarStatus::ZERO && a != 0.0) {
-            return None;
-        }
-        let abs_j = scratch.abs_nb.vals[j];
-        let nb_err_j = (2.0 * scratch.nb_err.get(j) + a.abs() * target_scale_rel) * scale_mult;
-        let b_j = nonbasic_active_bound(spec, j)?;
-        let (lo, hi) = var_bounds(spec.lp, spec.col_lb, spec.col_ub, j);
-        if lo.is_finite() && hi.is_finite() {
-            let max_span = (hi - b_j).abs().max((b_j - lo).abs());
-            let scale = lo.abs().max(hi.abs()).max(b_j.abs()).max(max_span);
-            row_err += nb_err_j * scale;
-        } else {
-            if (a == 0.0 && abs_j > 0.0) || abs_j > 1e4 * a.abs().max(1e-9) {
-                return None;
-            }
-            row_err += nb_err_j * b_j.abs();
-        }
-        if !b_bar.add_prod(-a, b_j) {
-            return None;
-        }
-    }
-
-    let rhs_diff = (b_bar.val - spec.target_primal).abs();
-    if !b_bar.val.is_finite() || !b_bar.err.is_finite() || rhs_diff > 1e-6 {
-        return None;
-    }
-    let f0 = b_bar.val - b_bar.val.floor();
-    if !(GMI_FRAC_MIN..=GMI_FRAC_MAX).contains(&f0) {
-        return None;
-    }
-    row_err = (row_err + 2.0 * b_bar.err + (b_bar.val.abs() + b_bar.err) * target_scale_rel)
-        * (1.0 + 1e-6);
-    row_err.is_finite().then_some(TableauRowCert {
-        f0,
-        row_err,
-        target_scale_rel,
-    })
+    Some(())
 }
 
-pub(super) fn apply_unbdd_basic_terms(
+fn apply_unbdd_basic_terms(
     scratch: &TableauScratch,
     f0: f64,
     max_cut_nnz: usize,
@@ -1078,28 +845,20 @@ pub(super) fn apply_unbdd_basic_terms(
         }
         let cur = cut_acc.get(term.col);
         let padded_gamma = min_gamma + 16.0 * f64::EPSILON * cur.abs();
-        let (delta_coeff, rhs_delta) = if term.is_lower {
-            let mut target = (cur - padded_gamma).next_down();
-            if target.abs() < safe_floor {
-                target = -safe_floor;
-            }
-            let gamma = cur - target;
-            if !gamma.is_finite() || gamma < padded_gamma {
-                return false;
-            }
-            (-gamma, -gamma * term.bound)
+        let (sign, target) = if term.is_lower {
+            (-1.0, (cur - padded_gamma).next_down())
         } else {
-            let mut target = (cur + padded_gamma).next_up();
-            if target.abs() < safe_floor {
-                target = safe_floor;
-            }
-            let gamma = target - cur;
-            if !gamma.is_finite() || gamma < padded_gamma {
-                return false;
-            }
-            (gamma, gamma * term.bound)
+            (1.0, (cur + padded_gamma).next_up())
         };
-        if !rhs_delta.is_finite() {
+        let clamped = if target.abs() < safe_floor {
+            sign * safe_floor
+        } else {
+            target
+        };
+        let gamma = sign * (clamped - cur);
+        let delta_coeff = sign * gamma;
+        let rhs_delta = delta_coeff * term.bound;
+        if !gamma.is_finite() || gamma < padded_gamma || !rhs_delta.is_finite() {
             return false;
         }
         cut_acc.add(term.col, delta_coeff);
