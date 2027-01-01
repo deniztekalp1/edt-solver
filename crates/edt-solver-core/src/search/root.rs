@@ -11,7 +11,8 @@ use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::assign_pricing::run_root_assignment_pricing;
 use crate::search::fbbt::FbbtWork;
-use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
+use crate::search::leaf::{LeafBounds, LeafVerifyCtx};
+use crate::search::node_lp::{NodeLeafStep, clamp_cutoff_dual, resolve_node_integral_leaf};
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
 use crate::search::root_local_mip::invoke_root_cuts_with_inter_heur;
 use crate::search::root_local_mip::{
@@ -19,8 +20,8 @@ use crate::search::root_local_mip::{
     try_finish_pre_lp_trivial_optimal,
 };
 use crate::search::root_lp::{
-    fallback_post_cut_lp_solve, finish_root_bound_closed_impl, finish_root_dual_cutoff,
-    finish_root_infeasible, handle_root_lp_status, solve_root_lp_dispatch,
+    fallback_post_cut_lp_solve, finish_fathomed_root_lp_opt, finish_root_bound_closed_impl,
+    finish_root_dual_cutoff, finish_root_infeasible, handle_root_lp_status, solve_root_lp_dispatch,
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop};
 use crate::search::root_reduction::RootResumeState;
@@ -35,7 +36,8 @@ use crate::search::target_reform::run_pre_lp_target_reform;
 use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
 use crate::search::types::{
     ObjLattice, SearchConfig, SearchOutput, SearchProblem, certified_lattice_optimal,
-    compute_var_locks, detect_exact_obj_lattice, round_min_dual_to_lattice, to_min_obj,
+    compute_var_locks, detect_exact_obj_lattice, round_min_dual, round_min_dual_to_lattice,
+    to_min_obj,
 };
 use crate::stats::{SolveStatus, TraceEvent};
 use crate::toggles::Component;
@@ -182,46 +184,6 @@ pub(super) enum RootReformOutcome {
     Finished(Box<SearchOutput>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RootReformHook {
-    SeparatorDecomp,
-    TargetReform,
-    PackingHeur,
-    AssignmentPricing,
-}
-
-enum RootReformCtx<'a> {
-    PreLp(&'a LpProblem),
-    PostLp(&'a RootIterData),
-}
-
-fn dispatch_root_reform(
-    hook: RootReformHook,
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    ctx: RootReformCtx<'_>,
-) -> RootReformOutcome {
-    match (hook, ctx) {
-        (RootReformHook::SeparatorDecomp, RootReformCtx::PreLp(lean_lp)) => {
-            run_pre_lp_separator_decomp(env, st, lean_lp)
-        }
-        (RootReformHook::TargetReform, RootReformCtx::PreLp(lean_lp)) => {
-            run_pre_lp_target_reform(env, st, lean_lp)
-        }
-        (RootReformHook::PackingHeur, RootReformCtx::PreLp(_)) => run_pre_lp_packing_heur(env, st),
-        (RootReformHook::AssignmentPricing, RootReformCtx::PostLp(iter)) => {
-            if !env.config.allows_submip()
-                || !env.config.toggles.is_enabled(Component::AssignmentPricing)
-                || st.root_bound_fathoms()
-            {
-                return RootReformOutcome::Continue;
-            }
-            run_root_assignment_pricing(env, st, iter)
-        }
-        _ => RootReformOutcome::Continue,
-    }
-}
-
 /// Shared read-only configuration for root processing.
 pub(super) struct RootEnv<'a> {
     pub(super) orig_problem: &'a MipProblem,
@@ -250,7 +212,91 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) cut: RootCutDualState,
 }
 
-impl RootState<'_, '_> {
+#[inline]
+pub(super) fn strictly_better_debug_sol<'a>(
+    debug_sol: Option<&'a DebugSolution>,
+    inc: &IncumbentTracker,
+    orig_problem: &MipProblem,
+) -> Option<&'a DebugSolution> {
+    debug_sol.filter(|dbg| inc.debug_sol_is_strictly_better(dbg.min_obj(orig_problem)))
+}
+
+impl<'a, 'b> RootState<'a, 'b> {
+    pub(super) fn from_parts(
+        env: &RootEnv<'_>,
+        model: RootModel,
+        mut inc: IncumbentTracker,
+        metrics: SearchMetrics,
+        trace: &'a mut TraceLog<'b>,
+        state: (f64, Option<DebugSolution>, RootCutDualState),
+    ) -> Self {
+        let (min_dual, debug_sol, cut) = state;
+        let reduced_obj_lattice = env
+            .config
+            .toggles
+            .is_enabled(Component::Lattice)
+            .then(|| detect_exact_obj_lattice(&model.reduced))
+            .flatten();
+        inc.set_min_obj_offset(to_min_obj(
+            env.orig_problem.obj_sense,
+            model.reduced.obj_offset,
+        ));
+        Self {
+            reduced: model.reduced,
+            map: model.map,
+            init_conflicts: model.init_conflicts,
+            inc,
+            metrics,
+            trace,
+            dual: RootDualState {
+                min_dual,
+                obj_lattice: reduced_obj_lattice,
+                certified_min_dual: None,
+            },
+            debug_sol,
+            cut,
+        }
+    }
+
+    #[inline]
+    pub(super) fn strictly_better_debug_sol(&self, env: &RootEnv<'_>) -> Option<&DebugSolution> {
+        strictly_better_debug_sol(self.debug_sol.as_ref(), &self.inc, env.orig_problem)
+    }
+
+    pub(super) fn accept_root_lp_sol(&mut self, iter: &mut RootIterData, sol: LpSolution) {
+        iter.root_sol = sol;
+        self.cut.dual_archive.try_record(
+            self.cut.model_generation,
+            &self.reduced,
+            &iter.lp,
+            &iter.root_sol,
+        );
+    }
+
+    pub(super) fn record_cutoff_safe_dual(
+        &mut self,
+        env: &RootEnv<'_>,
+        lp: &LpProblem,
+        safe_dual: Option<crate::types::ExactLpDual>,
+        best_min: f64,
+    ) {
+        if let Some(db) = safe_dual {
+            let clamped = round_min_dual(
+                db.to_min(env.orig_problem.obj_sense).value(),
+                env.obj_is_integral,
+            )
+            .min(best_min);
+            self.dual.min_dual = self.dual.min_dual.max(clamped);
+            self.trace.record_dual_bound(
+                0,
+                self.dual.min_dual,
+                lp.to_orig_obj(self.dual.min_dual),
+                env.budget.elapsed_secs(),
+            );
+        }
+        self.record_certified_root_dual(env, safe_dual, true);
+    }
+
     pub(super) fn refresh_reduced_obj_lattice(&mut self, env: &RootEnv<'_>) {
         self.dual.obj_lattice = env
             .config
@@ -271,11 +317,7 @@ impl RootState<'_, '_> {
                 .certified_min_dual
                 .map_or(cert_min, |prev| prev.max(cert_min)),
         );
-        if let Some(dbg) = self.debug_sol.as_ref()
-            && self
-                .inc
-                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-        {
+        if let Some(dbg) = self.strictly_better_debug_sol(env) {
             dbg.check_min_dual(env.orig_problem, cert_min, label);
         }
     }
@@ -291,11 +333,7 @@ impl RootState<'_, '_> {
         };
         let raw_min = orig_db.to_min(env.orig_problem.obj_sense).value();
         let rounded = round_min_dual_to_lattice(raw_min, self.dual.obj_lattice);
-        let valid = if cutoff_dependent {
-            self.inc.min_obj().map_or(rounded, |bm| rounded.min(bm))
-        } else {
-            rounded
-        };
+        let valid = clamp_cutoff_dual(rounded, cutoff_dependent, self.inc.min_obj());
         if valid.is_finite() {
             self.record_certified_min_dual(env, valid, "root_certified_lattice_dual");
         }
@@ -307,6 +345,18 @@ impl RootState<'_, '_> {
             (Some(inc_min), Some(cert_dual))
                 if certified_lattice_optimal(inc_min, cert_dual, self.dual.obj_lattice)
         )
+    }
+
+    pub(super) fn safe_dual_fathoms(
+        &self,
+        env: &RootEnv<'_>,
+        safe_dual: Option<crate::types::ExactLpDual>,
+    ) -> Option<f64> {
+        let db_min = safe_dual?.to_min(env.orig_problem.obj_sense).value();
+        self.inc
+            .primal_bound()?
+            .fathoms_min_dual_with_offset(db_min, self.inc.min_obj_offset())
+            .then_some(db_min)
     }
 
     pub(super) fn root_bound_fathoms(&self) -> bool {
@@ -353,11 +403,7 @@ pub(super) fn paranoia_check_root_state(
     check_dual: bool,
     context: &str,
 ) {
-    if let Some(dbg) = st.debug_sol.as_ref()
-        && st
-            .inc
-            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-    {
+    if let Some(dbg) = st.strictly_better_debug_sol(env) {
         dbg.check_lp_feasible(&st.map.reduced_to_orig, lp, context);
         if check_dual {
             dbg.check_min_dual(env.orig_problem, st.dual.min_dual, "root_min_dual");
@@ -370,36 +416,25 @@ fn init_root_state<'a, 'b>(
     prob: SearchProblem<'_>,
     trace: &'a mut TraceLog<'b>,
 ) -> RootState<'a, 'b> {
-    let reduced_obj_lattice = env
-        .config
-        .toggles
-        .is_enabled(Component::Lattice)
-        .then(|| detect_exact_obj_lattice(prob.reduced))
-        .flatten();
-    let mut inc =
-        IncumbentTracker::with_cutoff(env.orig_problem.obj_sense, env.config.initial_primal_cutoff);
-    inc.set_min_obj_offset(to_min_obj(
-        env.orig_problem.obj_sense,
-        prob.reduced.obj_offset,
-    ));
-    RootState {
+    let model = RootModel {
         reduced: prob.reduced.clone(),
         map: prob.map.clone(),
         init_conflicts: prob.initial_conflicts.to_vec(),
+    };
+    let inc =
+        IncumbentTracker::with_cutoff(env.orig_problem.obj_sense, env.config.initial_primal_cutoff);
+    let cut = RootCutDualState::new(
+        env.config.toggles.is_enabled(Component::MultiDualRc),
+        prob.block_proj_cert.cloned().map(Arc::new),
+    );
+    RootState::from_parts(
+        env,
+        model,
         inc,
-        metrics: SearchMetrics::start(),
+        SearchMetrics::start(),
         trace,
-        dual: RootDualState {
-            min_dual: f64::NEG_INFINITY,
-            obj_lattice: reduced_obj_lattice,
-            certified_min_dual: None,
-        },
-        debug_sol: env.debug_sol.cloned(),
-        cut: RootCutDualState::new(
-            env.config.toggles.is_enabled(Component::MultiDualRc),
-            prob.block_proj_cert.cloned().map(Arc::new),
-        ),
-    }
+        (f64::NEG_INFINITY, env.debug_sol.cloned(), cut),
+    )
 }
 
 #[cfg(test)]
@@ -453,12 +488,11 @@ fn run_root_restart_loop(
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
 
         if restart_idx == 0
-            && let RootReformOutcome::Finished(early) = dispatch_root_reform(
-                RootReformHook::AssignmentPricing,
-                env,
-                &mut st,
-                RootReformCtx::PostLp(&iter),
-            )
+            && env.config.allows_submip()
+            && env.config.toggles.is_enabled(Component::AssignmentPricing)
+            && !st.root_bound_fathoms()
+            && let RootReformOutcome::Finished(early) =
+                run_root_assignment_pricing(env, &mut st, &iter)
         {
             return finish_root(st.reduced.num_vars(), early);
         }
@@ -536,16 +570,14 @@ fn run_pre_lp_phase(
     lean_lp: &LpProblem,
     int_vars: &[usize],
 ) -> Option<Box<SearchOutput>> {
-    for hook in [
-        RootReformHook::SeparatorDecomp,
-        RootReformHook::TargetReform,
-        RootReformHook::PackingHeur,
-    ] {
-        if let RootReformOutcome::Finished(early) =
-            dispatch_root_reform(hook, env, st, RootReformCtx::PreLp(lean_lp))
-        {
-            return Some(early);
-        }
+    if let RootReformOutcome::Finished(early) = run_pre_lp_separator_decomp(env, st, lean_lp) {
+        return Some(early);
+    }
+    if let RootReformOutcome::Finished(early) = run_pre_lp_target_reform(env, st, lean_lp) {
+        return Some(early);
+    }
+    if let RootReformOutcome::Finished(early) = run_pre_lp_packing_heur(env, st) {
+        return Some(early);
     }
     run_pre_lp_feas_jump(env, st, lean_lp, int_vars);
     run_pre_lp_local_mip(env, st, lean_lp, int_vars);
@@ -683,7 +715,7 @@ fn apply_root_cuts_phase(
                 .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true)),
             r.solution,
         ),
-        None => fallback_post_cut_lp_solve(env, st, iter),
+        None => fallback_post_cut_lp_solve(env, st, iter, env.config.seed, None),
     };
 
     match after_cuts.status {
@@ -692,41 +724,26 @@ fn apply_root_cuts_phase(
             return Some(finish_root_infeasible(st, restart_idx));
         }
         LpStatus::DualCutoff => {
-            if st.inc.primal_bound().is_some_and(|pb| {
-                after_cuts.safe_dual_bound.is_some_and(|db| {
-                    pb.fathoms_min_dual_with_offset(
-                        db.to_min(env.orig_problem.obj_sense).value(),
-                        st.inc.min_obj_offset(),
-                    )
-                })
-            }) {
+            if st
+                .safe_dual_fathoms(env, after_cuts.safe_dual_bound)
+                .is_some()
+            {
                 st.metrics.cuts_s += cuts_t0.elapsed_s();
                 return Some(finish_root_dual_cutoff(st, &iter.lp, &after_cuts));
             }
-            let (fb_solver, fb_sol) = fallback_post_cut_lp_solve(env, st, iter);
+            let (fb_solver, fb_sol) =
+                fallback_post_cut_lp_solve(env, st, iter, env.config.seed, None);
             iter.aux.lp_solver = fb_solver;
             if fb_sol.status == LpStatus::Optimal {
                 record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, fb_sol.obj_value);
-                iter.root_sol = fb_sol;
-                st.cut.dual_archive.try_record(
-                    st.cut.model_generation,
-                    &st.reduced,
-                    &iter.lp,
-                    &iter.root_sol,
-                );
+                st.accept_root_lp_sol(iter, fb_sol);
             }
             st.metrics.cuts_s += cuts_t0.elapsed_s();
             return None;
         }
         LpStatus::Optimal => {
             record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, after_cuts.obj_value);
-            iter.root_sol = after_cuts;
-            st.cut.dual_archive.try_record(
-                st.cut.model_generation,
-                &st.reduced,
-                &iter.lp,
-                &iter.root_sol,
-            );
+            st.accept_root_lp_sol(iter, after_cuts);
             if let Some(early) = try_finish_integral_root(
                 env,
                 st,
@@ -747,48 +764,6 @@ fn apply_root_cuts_phase(
     iter.aux.lp_solver = cut_solver;
     st.metrics.cuts_s += cuts_t0.elapsed_s();
     None
-}
-
-fn tighten_root_dual(st: &mut RootState<'_, '_>, restart_idx: u32, dual: f64) {
-    let valid_dual = match (restart_idx > 0, st.inc.min_obj()) {
-        (true, Some(bm)) => dual.min(bm),
-        _ => dual,
-    };
-    st.dual.min_dual = st.dual.min_dual.max(valid_dual);
-}
-
-fn finish_root_pruned(
-    st: &mut RootState<'_, '_>,
-    restart_idx: u32,
-    extra_cuts_s: f64,
-    by_bound: bool,
-) -> Option<Box<SearchOutput>> {
-    if by_bound && st.inc.min_obj().is_none() {
-        return None;
-    }
-    st.metrics.cuts_s += extra_cuts_s;
-    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
-    if by_bound {
-        st.metrics
-            .telemetry
-            .search
-            .record_bound_prune(crate::stats::BoundPruneSite::LpOpt, 1);
-    } else {
-        st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    }
-    let (status, db, s) = if (by_bound || restart_idx > 0) && st.inc.has_verified_solution() {
-        let (pb, s) = st.inc.take_verified();
-        (SolveStatus::Optimal, pb, s)
-    } else {
-        (SolveStatus::Infeasible, None, None)
-    };
-    Some(Box::new(st.metrics.clone().finish(
-        status,
-        db,
-        s,
-        1,
-        st.trace.events(),
-    )))
 }
 
 fn accept_root_leaf(
@@ -819,7 +794,8 @@ fn try_finish_integral_root(
     if !crate::search::types::is_integer_feasible(&sol.primal, int_vars) {
         return None;
     }
-    let root_min_dual = crate::search::types::node_safe_dual(
+    let mut root_min_obj = to_min_obj(env.orig_problem.obj_sense, sol.obj_value);
+    let mut root_min_dual = crate::search::types::node_safe_dual(
         sol,
         f64::NEG_INFINITY,
         env.orig_problem.obj_sense,
@@ -842,53 +818,44 @@ fn try_finish_integral_root(
         primal_bound: st.inc.primal_bound(),
         min_obj_offset: st.inc.min_obj_offset(),
     };
-    let orig_vals = match resolve_integral_leaf(
+    let orig_vals = match resolve_node_integral_leaf(
         &leaf_ctx,
         bounds,
+        None,
         sol,
+        (&mut root_min_obj, &mut root_min_dual),
         &mut st.metrics.lp_iters,
         &mut st.metrics.telemetry.lp,
     ) {
-        IntegralLeafOutcome::Verified(vals) => vals,
-        IntegralLeafOutcome::Infeasible => {
-            return finish_root_pruned(st, restart_idx, extra_cuts_s, false);
+        NodeLeafStep::Verified(vals) => vals,
+        NodeLeafStep::Infeasible => {
+            st.metrics.cuts_s += extra_cuts_s;
+            return Some(finish_root_infeasible(st, restart_idx));
         }
-        IntegralLeafOutcome::PrunedByBound(db) => {
-            tighten_root_dual(st, restart_idx, db);
-            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
-        }
-        IntegralLeafOutcome::Fractional {
-            lp_sol: tight_sol,
-            incumbent,
-        } => {
-            if let Some(vals) = incumbent {
-                accept_root_leaf(env, st, vals, "root:leaf_repair");
-            }
-            let tight_dual = crate::search::types::node_safe_dual(
-                &tight_sol,
+        NodeLeafStep::PrunedByBound => {
+            st.dual.min_dual = st.dual.min_dual.max(clamp_cutoff_dual(
                 root_min_dual,
-                env.orig_problem.obj_sense,
-                env.obj_is_integral,
-            );
-            tighten_root_dual(st, restart_idx, tight_dual);
-            *sol = *tight_sol;
-            return None;
+                restart_idx > 0,
+                st.inc.min_obj(),
+            ));
+            return finish_fathomed_root_lp_opt(st, lp, extra_cuts_s);
         }
-        IntegralLeafOutcome::Unresolved {
-            incumbent,
-            safe_min_dual,
-        } => {
+        NodeLeafStep::Fractional(incumbent) | NodeLeafStep::Unresolved(incumbent) => {
             if let Some(vals) = incumbent {
                 accept_root_leaf(env, st, vals, "root:leaf_repair");
             }
-            tighten_root_dual(st, restart_idx, safe_min_dual);
+            st.dual.min_dual = st.dual.min_dual.max(clamp_cutoff_dual(
+                root_min_dual,
+                restart_idx > 0,
+                st.inc.min_obj(),
+            ));
             return None;
         }
     };
     let accepted = accept_root_leaf(env, st, orig_vals, "root:lp_integral");
     if !(accepted || (restart_idx > 0 && st.inc.has_verified_solution())) {
         if st.inc.min_obj().is_some() && !st.inc.has_verified_solution() {
-            return finish_root_pruned(st, restart_idx, extra_cuts_s, true);
+            return finish_fathomed_root_lp_opt(st, lp, extra_cuts_s);
         }
         return None;
     }

@@ -5,14 +5,86 @@
 //! `fbbt.trail`, and `fbbt.touched_obj_terms` in place and propagates only the child's
 //! suffix `BoundChange`s instead of re-copying root bounds and re-propagating depths `0..d-1`.
 
+use crate::conflict_graph::BinaryConflictGraph;
 use crate::index::NodeId;
+use crate::lp::LpProblem;
+use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::search::conflict::{ConflictStore, WatchState};
 use crate::search::conflict_trail::{apply_node_bounds_trailed, apply_suffix_bounds_trailed};
+use crate::search::fbbt::FbbtWork;
 use crate::search::fbbt_obj::{ObjBaseline, ObjPhaseOpts, ObjPropStatus, TrailMode};
+use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
+use crate::search::parallel_pool::ObjPropStats;
 use crate::search::tree_state::BoundChain;
 use crate::search::types::SearchNode;
 use crate::search::{TreeEnv, TreeState};
+
+pub(super) fn propagate_node_obj_and_clique(
+    model: (&MipProblem, &LpProblem, &ObjPropModel),
+    clique: (Option<&BinaryConflictGraph>, ObjCutoff, u32),
+    linear_baseline: Option<ObjBaseline>,
+    bounds: (&mut [f64], &mut [f64]),
+    fbbt: &mut FbbtWork,
+    conflicts: (&ConflictStore, &mut WatchState),
+    stats: &mut ObjPropStats,
+) -> Option<(bool, bool)> {
+    let (reduced, lp, obj_prop) = model;
+    let (conflict_graph, cutoff, depth) = clique;
+    let (node_lb, node_ub) = bounds;
+    let (store, watches) = conflicts;
+    let mut cutoff_tightened = false;
+    if let Some(baseline) = linear_baseline {
+        let out = fbbt.propagate_objective_phase(
+            (reduced, lp),
+            obj_prop,
+            cutoff,
+            (node_lb, node_ub),
+            (store, watches),
+            ObjPhaseOpts::full_node(lp.num_rows, baseline, TrailMode::Record),
+        );
+        stats.calls += out.calls;
+        stats.tightenings += out.tightenings;
+        match out.status {
+            ObjPropStatus::CutoffPruned => {
+                stats.pruned += 1;
+                return None;
+            }
+            ObjPropStatus::Feasible {
+                cutoff_tightened: lin_t,
+            } => cutoff_tightened |= lin_t,
+        }
+    }
+    let mut clq_tightened = false;
+    if depth <= NODE_CLIQUE_MAX_DEPTH
+        && let Some(graph) = conflict_graph.filter(|g| !g.is_empty())
+    {
+        let clq = propagate_clique_obj_at_node(
+            (reduced, lp),
+            (obj_prop, graph, cutoff),
+            (node_lb, node_ub),
+            fbbt,
+            (store, watches),
+            true,
+        );
+        stats.calls += clq.calls;
+        stats.tightenings += clq.tightenings;
+        match clq.status {
+            ObjPropStatus::CutoffPruned => {
+                stats.pruned += 1;
+                return None;
+            }
+            ObjPropStatus::Feasible {
+                cutoff_tightened: clq_t,
+            } => {
+                cutoff_tightened |= clq_t;
+                clq_tightened = clq_t;
+            }
+        }
+    }
+    Some((cutoff_tightened, clq_tightened))
+}
 
 pub(super) enum DomainProp {
     Feasible {
@@ -229,92 +301,40 @@ impl TreeState<'_, '_> {
         };
         let skip_linear =
             incremental.is_some_and(|c| c.parent_obj_at_fixpoint) && !self.prop.fbbt.obj_dirty;
-        self.propagate_serial_obj_phase(
-            depth,
-            cutoff,
-            (parent_cutoff_tightened, skip_linear, ran_symmetry),
-        )
-    }
-
-    fn propagate_serial_obj_phase(
-        &mut self,
-        depth: u32,
-        cutoff: crate::search::obj_prop::ObjCutoff,
-        flags: (bool, bool, bool),
-    ) -> DomainProp {
-        let (parent_cutoff_tightened, skip_linear_obj, ran_symmetry) = flags;
         let obj_mark = ProfileMark::start();
+        let linear_baseline = (!skip_linear).then_some(if ran_symmetry {
+            ObjBaseline::Full
+        } else {
+            ObjBaseline::RootTouched
+        });
         let (store, watches) = self.prop.conflicts.split_mut();
-        let mut cutoff_tightened = parent_cutoff_tightened;
-        if !skip_linear_obj {
-            let out = self.prop.fbbt.propagate_objective_phase(
-                (&self.model.reduced, &self.cuts.lp_epoch.lp),
+        let mut obj_stats = ObjPropStats::default();
+        let outcome = propagate_node_obj_and_clique(
+            (
+                &self.model.reduced,
+                &self.cuts.lp_epoch.lp,
                 &self.prop.obj_prop.model,
-                cutoff,
-                (&mut self.buf.node_lb, &mut self.buf.node_ub),
-                (store, watches),
-                ObjPhaseOpts::full_node(
-                    self.cuts.lp_epoch.lp.num_rows,
-                    if ran_symmetry {
-                        ObjBaseline::Full
-                    } else {
-                        ObjBaseline::RootTouched
-                    },
-                    TrailMode::Record,
-                ),
-            );
-            self.metrics.telemetry.search.obj_prop_calls += out.calls;
-            self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
-            match out.status {
-                ObjPropStatus::CutoffPruned => {
-                    self.metrics
-                        .profiler
-                        .record(ProfileComponent::Propagation, obj_mark);
-                    self.metrics.telemetry.search.obj_prop_pruned += 1;
-                    return DomainProp::CutoffPruned;
-                }
-                ObjPropStatus::Feasible {
-                    cutoff_tightened: lin_t,
-                } => cutoff_tightened |= lin_t,
-            }
-        }
-        let mut clq_tightened = false;
-        if depth <= NODE_CLIQUE_MAX_DEPTH
-            && let Some(graph) = self.prop.obj_prop.conflict_graph.as_deref()
-            && !graph.is_empty()
-        {
-            let clq_out = propagate_clique_obj_at_node(
-                (&self.model.reduced, &self.cuts.lp_epoch.lp),
-                (&self.prop.obj_prop.model, graph, cutoff),
-                (&mut self.buf.node_lb, &mut self.buf.node_ub),
-                &mut self.prop.fbbt,
-                (store, watches),
-                true,
-            );
-            self.metrics.telemetry.search.obj_prop_calls += clq_out.calls;
-            self.metrics.telemetry.search.obj_prop_tightenings += clq_out.tightenings;
-            match clq_out.status {
-                ObjPropStatus::CutoffPruned => {
-                    self.metrics
-                        .profiler
-                        .record(ProfileComponent::Propagation, obj_mark);
-                    self.metrics.telemetry.search.obj_prop_pruned += 1;
-                    return DomainProp::CutoffPruned;
-                }
-                ObjPropStatus::Feasible {
-                    cutoff_tightened: clq_t,
-                } => {
-                    cutoff_tightened |= clq_t;
-                    clq_tightened = clq_t;
-                }
-            }
-        }
+            ),
+            (self.prop.obj_prop.conflict_graph.as_deref(), cutoff, depth),
+            linear_baseline,
+            (&mut self.buf.node_lb, &mut self.buf.node_ub),
+            &mut self.prop.fbbt,
+            (store, watches),
+            &mut obj_stats,
+        );
         self.metrics
             .profiler
             .record(ProfileComponent::Propagation, obj_mark);
-        DomainProp::Feasible {
-            cutoff_tightened,
-            obj_at_fixpoint: !self.prop.fbbt.obj_dirty && !clq_tightened,
+        let st_tel = &mut self.metrics.telemetry.search;
+        st_tel.obj_prop_calls += obj_stats.calls;
+        st_tel.obj_prop_tightenings += obj_stats.tightenings;
+        st_tel.obj_prop_pruned += obj_stats.pruned;
+        match outcome {
+            None => DomainProp::CutoffPruned,
+            Some((cutoff_tightened, clq_tightened)) => DomainProp::Feasible {
+                cutoff_tightened: parent_cutoff_tightened | cutoff_tightened,
+                obj_at_fixpoint: !self.prop.fbbt.obj_dirty && !clq_tightened,
+            },
         }
     }
 }
