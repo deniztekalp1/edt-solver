@@ -1,11 +1,12 @@
+use crate::arith::{add_directed, term_bound_down};
 use crate::lp::LpProblem;
-use crate::lp::safe_dual::{add_directed, term_bound_down};
-use crate::problem::{MipProblem, VarType};
+use crate::problem::MipProblem;
 use crate::reformulate::ObjLattice;
-use crate::row_activity::MAX_FINITE_BOUND;
+use crate::row_activity::{BoundTighten, TightenMode, div_directed, tighten_var_bound};
 use crate::search::BOUND_TOL;
 
-const NORM_THRESHOLD: f64 = f64::MIN_POSITIVE * ((1u64 << 53) as f64);
+pub(super) use crate::row_activity::mul_directed;
+
 const INCREMENTAL_MIN_TERMS: usize = 8;
 const MIN_DERIVE_COEFF: f64 = 1e-9;
 
@@ -16,6 +17,15 @@ pub(super) struct ObjCutoff {
 }
 
 impl ObjCutoff {
+    #[inline]
+    fn fallback(inc_min_obj: f64) -> Option<Self> {
+        let cutoff_rhs = inc_min_obj + 1e-6 * (1.0 + inc_min_obj.abs());
+        (inc_min_obj.is_finite() && cutoff_rhs.is_finite()).then_some(Self {
+            inc_min_obj,
+            cutoff_rhs,
+        })
+    }
+
     #[must_use]
     pub(super) fn from_incumbent(
         inc_min_obj: f64,
@@ -43,11 +53,7 @@ impl ObjCutoff {
                 });
             }
         }
-        let fallback_rhs = inc_min_obj + 1e-6 * (1.0 + inc_min_obj.abs());
-        fallback_rhs.is_finite().then_some(Self {
-            inc_min_obj,
-            cutoff_rhs: fallback_rhs,
-        })
+        Self::fallback(inc_min_obj)
     }
 
     #[must_use]
@@ -60,82 +66,14 @@ impl ObjCutoff {
             crate::types::PrimalBound::Verified(inc_min) => {
                 Self::from_incumbent(inc_min, lattice, obj_is_integral)
             }
-            crate::types::PrimalBound::CutoffOnly(cutoff_min) => {
-                if !cutoff_min.is_finite() {
-                    return None;
-                }
-                let cutoff_rhs = cutoff_min + 1e-6 * (1.0 + cutoff_min.abs());
-                cutoff_rhs.is_finite().then_some(Self {
-                    inc_min_obj: cutoff_min,
-                    cutoff_rhs,
-                })
-            }
+            crate::types::PrimalBound::CutoffOnly(cutoff_min) => Self::fallback(cutoff_min),
         }
     }
-}
-
-#[inline]
-pub(super) fn mul_directed(a: f64, b: f64, up: bool) -> Option<f64> {
-    if !a.is_finite() || !b.is_finite() {
-        return None;
-    }
-    if a == 0.0 || b == 0.0 {
-        return Some(0.0);
-    }
-    let p = a * b;
-    if !p.is_finite() {
-        return None;
-    }
-    let e = a.mul_add(b, -p);
-    let out = if p.abs() >= NORM_THRESHOLD && e.is_finite() {
-        if up {
-            if e > 0.0 { p.next_up() } else { p }
-        } else if e < 0.0 {
-            p.next_down()
-        } else {
-            p
-        }
-    } else if up {
-        p.next_up()
-    } else {
-        p.next_down()
-    };
-    out.is_finite().then_some(out)
 }
 
 #[inline]
 pub(super) fn term_bound_up(coeff: f64, b: f64) -> Option<f64> {
     mul_directed(coeff, b, true)
-}
-
-#[inline]
-pub(super) fn div_directed(num: f64, den: f64, up: bool) -> Option<f64> {
-    if !num.is_finite() || !den.is_finite() || den == 0.0 {
-        return None;
-    }
-    if num == 0.0 {
-        return Some(0.0);
-    }
-    let q = num / den;
-    if !q.is_finite() {
-        return None;
-    }
-    let r = (-q).mul_add(den, num);
-    let need_step = if !r.is_finite() || (r == 0.0 && num.abs() < 2.0 * NORM_THRESHOLD) {
-        true
-    } else if den > 0.0 {
-        if up { r > 0.0 } else { r < 0.0 }
-    } else if up {
-        r < 0.0
-    } else {
-        r > 0.0
-    };
-    let out = if need_step {
-        if up { q.next_up() } else { q.next_down() }
-    } else {
-        q
-    };
-    out.is_finite().then_some(out)
 }
 
 #[inline]
@@ -362,26 +300,22 @@ impl ObjPropModel {
                 continue;
             }
             let old_hi = self.root_term_hi[t_idx];
-            if old_hi.is_finite() {
-                let new_lo = term_bound_down(term.coeff, lb[j], ub[j])?;
-                let delta_lo = add_directed(new_lo, -old_hi, false);
-                fin_lo = add_directed(fin_lo, delta_lo, false);
-                if !fin_lo.is_finite() {
-                    return None;
-                }
+            if !old_hi.is_finite() && !new_bnd.is_finite() {
+                continue;
+            }
+            let new_lo = term_bound_down(term.coeff, lb[j], ub[j])?;
+            let delta = if old_hi.is_finite() {
+                add_directed(new_lo, -old_hi, false)
             } else {
-                if !new_bnd.is_finite() {
-                    continue;
-                }
-                let new_lo = term_bound_down(term.coeff, lb[j], ub[j])?;
-                fin_lo = add_directed(fin_lo, new_lo, false);
-                if !fin_lo.is_finite() {
-                    return None;
-                }
                 inf_cnt = inf_cnt.saturating_sub(1);
                 if uniq_inf == Some(t_idx) {
                     uniq_inf = None;
                 }
+                new_lo
+            };
+            fin_lo = add_directed(fin_lo, delta, false);
+            if !fin_lo.is_finite() {
+                return None;
             }
         }
         Some(MinActivity {
@@ -437,53 +371,31 @@ impl ObjPropModel {
         };
 
         let mut terms_used = act.terms_used;
-        if act.inf_min >= 2 {
-            crate::work::add(terms_used.max(1) as u64);
-            return ObjSweepOutcome {
-                result: ObjSweepResult::NoTightening,
-                terms_used,
-            };
-        }
-        if act.inf_min == 0 && act.fin_min_lo > cutoff.cutoff_rhs {
-            crate::work::add(terms_used.max(1) as u64);
-            return ObjSweepOutcome {
-                result: ObjSweepResult::CutoffPruned,
-                terms_used,
-            };
-        }
-
-        let slack_hi = add_directed(cutoff.cutoff_rhs, -act.fin_min_lo, true);
-        if !slack_hi.is_finite() {
-            crate::work::add(terms_used.max(1) as u64);
-            return ObjSweepOutcome {
-                result: ObjSweepResult::NoTightening,
-                terms_used,
-            };
-        }
-
-        if act.inf_min == 1 {
-            let result = self.derive_unique_inf(
-                reduced,
-                act.unique_inf,
-                slack_hi,
-                (lb, ub),
-                &mut on_tighten,
-            );
-            terms_used = terms_used.saturating_add(1);
-            crate::work::add(terms_used.max(1) as u64);
-            return ObjSweepOutcome { result, terms_used };
-        }
-
-        let slack_lo_break = add_directed(cutoff.cutoff_rhs, -act.fin_min_lo, false);
-        let scan_budget = opts.max_terms.saturating_sub(terms_used);
-        let (result, scanned) = self.derive_finite_terms(
-            reduced,
-            (slack_hi, slack_lo_break),
-            (opts.can_use_root_span_break, scan_budget),
-            (lb, ub),
-            &mut on_tighten,
-        );
-        terms_used = terms_used.saturating_add(scanned);
+        let result = if act.inf_min >= 2 {
+            ObjSweepResult::NoTightening
+        } else if act.inf_min == 0 && act.fin_min_lo > cutoff.cutoff_rhs {
+            ObjSweepResult::CutoffPruned
+        } else {
+            let slack_hi = add_directed(cutoff.cutoff_rhs, -act.fin_min_lo, true);
+            if !slack_hi.is_finite() {
+                ObjSweepResult::NoTightening
+            } else if act.inf_min == 1 {
+                terms_used = terms_used.saturating_add(1);
+                self.derive_unique_inf(reduced, act.unique_inf, slack_hi, lb, ub, &mut on_tighten)
+            } else {
+                let slack_lo_break = add_directed(cutoff.cutoff_rhs, -act.fin_min_lo, false);
+                let scan_budget = opts.max_terms.saturating_sub(terms_used);
+                let (res, scanned) = self.derive_finite_terms(
+                    reduced,
+                    (slack_hi, slack_lo_break),
+                    (opts.can_use_root_span_break, scan_budget),
+                    (lb, ub),
+                    &mut on_tighten,
+                );
+                terms_used = terms_used.saturating_add(scanned);
+                res
+            }
+        };
         crate::work::add(terms_used.max(1) as u64);
         ObjSweepOutcome { result, terms_used }
     }
@@ -493,7 +405,8 @@ impl ObjPropModel {
         reduced: &MipProblem,
         unique_inf: Option<usize>,
         slack_hi: f64,
-        bounds: (&mut [f64], &mut [f64]),
+        lb: &mut [f64],
+        ub: &mut [f64],
         on_tighten: &mut impl FnMut(usize, bool, f64, f64),
     ) -> ObjSweepResult {
         let Some(u_idx) = unique_inf else {
@@ -501,29 +414,25 @@ impl ObjPropModel {
         };
         let term = self.terms[u_idx];
         let c = term.coeff;
-        if c.abs() <= MIN_DERIVE_COEFF {
-            return ObjSweepResult::NoTightening;
-        }
         let j = term.col as usize;
-        let (lb, ub) = bounds;
-        if ub[j] - lb[j] <= BOUND_TOL {
+        if c.abs() <= MIN_DERIVE_COEFF || ub[j] - lb[j] <= BOUND_TOL {
             return ObjSweepResult::NoTightening;
         }
-        let (is_lower, raw) = if c > 0.0 {
-            let Some(nu) = div_directed(slack_hi, c, true) else {
-                return ObjSweepResult::NoTightening;
-            };
-            (false, nu)
-        } else {
-            let Some(nl) = div_directed(slack_hi, c, false) else {
-                return ObjSweepResult::NoTightening;
-            };
-            (true, nl)
+        let is_lower = c < 0.0;
+        let Some(raw) = div_directed(slack_hi, c, !is_lower) else {
+            return ObjSweepResult::NoTightening;
         };
-        match apply_derived_bound(reduced, j, is_lower, raw, (lb, ub), on_tighten) {
-            BoundUpdate::Pruned => ObjSweepResult::CutoffPruned,
-            BoundUpdate::Tightened => ObjSweepResult::Tightened(1),
-            BoundUpdate::Unchanged => ObjSweepResult::NoTightening,
+        match apply_derived_bound(
+            reduced.vars[j].var_type,
+            (j, is_lower),
+            raw,
+            &mut lb[j],
+            &mut ub[j],
+            on_tighten,
+        ) {
+            BoundTighten::Infeasible => ObjSweepResult::CutoffPruned,
+            BoundTighten::Tightened { .. } => ObjSweepResult::Tightened(1),
+            BoundTighten::Unchanged => ObjSweepResult::NoTightening,
         }
     }
 
@@ -538,48 +447,49 @@ impl ObjPropModel {
         let (slack_hi, slack_lo_break) = slacks;
         let (can_use_span_break, scan_budget) = scan_opts;
         let (lb, ub) = bounds;
-        let mut tightenings = 0u64;
-        let mut scanned = 0usize;
+        let (mut tightenings, mut scanned) = (0u64, 0usize);
 
         for term in &self.terms {
-            if scanned >= scan_budget {
-                break;
-            }
-            if can_use_span_break && slack_lo_break > 0.0 && term.root_max_span < slack_lo_break {
+            if scanned >= scan_budget
+                || (can_use_span_break
+                    && slack_lo_break > 0.0
+                    && term.root_max_span < slack_lo_break)
+            {
                 break;
             }
             scanned += 1;
             let j = term.col as usize;
             let span = ub[j] - lb[j];
-            if span <= BOUND_TOL {
-                continue;
-            }
             let c = term.coeff;
             let c_abs = c.abs();
-            if c_abs <= MIN_DERIVE_COEFF {
-                continue;
-            }
-            if span.is_finite()
-                && slack_lo_break > 0.0
-                && c_abs * span <= slack_lo_break * (1.0 - 1e-6)
+            if span <= BOUND_TOL
+                || c_abs <= MIN_DERIVE_COEFF
+                || (span.is_finite()
+                    && slack_lo_break > 0.0
+                    && c_abs * span <= slack_lo_break * (1.0 - 1e-6))
             {
                 continue;
             }
-            let (is_lower, raw) = if c > 0.0 {
-                let Some(step_hi) = div_directed(slack_hi, c, true) else {
-                    continue;
-                };
-                (false, add_directed(lb[j], step_hi, true))
-            } else {
-                let Some(step_hi) = div_directed(slack_hi, -c, true) else {
-                    continue;
-                };
-                (true, add_directed(ub[j], -step_hi, false))
+            let Some(step_hi) = div_directed(slack_hi, c_abs, true) else {
+                continue;
             };
-            match apply_derived_bound(reduced, j, is_lower, raw, (lb, ub), on_tighten) {
-                BoundUpdate::Pruned => return (ObjSweepResult::CutoffPruned, scanned),
-                BoundUpdate::Tightened => tightenings += 1,
-                BoundUpdate::Unchanged => {}
+            let is_lower = c < 0.0;
+            let raw = if is_lower {
+                add_directed(ub[j], -step_hi, false)
+            } else {
+                add_directed(lb[j], step_hi, true)
+            };
+            match apply_derived_bound(
+                reduced.vars[j].var_type,
+                (j, is_lower),
+                raw,
+                &mut lb[j],
+                &mut ub[j],
+                on_tighten,
+            ) {
+                BoundTighten::Infeasible => return (ObjSweepResult::CutoffPruned, scanned),
+                BoundTighten::Tightened { .. } => tightenings += 1,
+                BoundTighten::Unchanged => {}
             }
         }
         let res = if tightenings > 0 {
@@ -591,60 +501,31 @@ impl ObjPropModel {
     }
 }
 
-enum BoundUpdate {
-    Pruned,
-    Tightened,
-    Unchanged,
-}
-
 fn apply_derived_bound(
-    reduced: &MipProblem,
-    j: usize,
-    is_lower: bool,
-    mut b: f64,
-    bounds: (&mut [f64], &mut [f64]),
+    var_type: crate::problem::VarType,
+    col_side: (usize, bool),
+    b: f64,
+    lb_j: &mut f64,
+    ub_j: &mut f64,
     on_tighten: &mut impl FnMut(usize, bool, f64, f64),
-) -> BoundUpdate {
-    if !b.is_finite() || b.abs() > MAX_FINITE_BOUND {
-        return BoundUpdate::Unchanged;
+) -> BoundTighten {
+    let (j, is_lower) = col_side;
+    let res = tighten_var_bound(var_type, is_lower, b, (lb_j, ub_j), TightenMode::Clamped);
+    if let BoundTighten::Tightened {
+        new_bound,
+        prev_bound,
+    } = res
+    {
+        on_tighten(j, is_lower, new_bound, prev_bound);
     }
-    let (lb, ub) = bounds;
-    let is_int = matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer);
-    if is_lower {
-        if is_int && (!lb[j].is_finite() || b > lb[j] + BOUND_TOL) {
-            b = (b - 1e-7).ceil();
-        }
-        if b > ub[j] + BOUND_TOL {
-            return BoundUpdate::Pruned;
-        }
-        if !lb[j].is_finite() || b > lb[j] + 1e-7 * (1.0 + lb[j].abs()) {
-            let prev = lb[j];
-            lb[j] = b;
-            on_tighten(j, true, b, prev);
-            return BoundUpdate::Tightened;
-        }
-    } else {
-        if is_int && (!ub[j].is_finite() || b < ub[j] - BOUND_TOL) {
-            b = (b + 1e-7).floor();
-        }
-        if lb[j] > b + BOUND_TOL {
-            return BoundUpdate::Pruned;
-        }
-        if !ub[j].is_finite() || b < ub[j] - 1e-7 * (1.0 + ub[j].abs()) {
-            let prev = ub[j];
-            ub[j] = b;
-            on_tighten(j, false, b, prev);
-            return BoundUpdate::Tightened;
-        }
-    }
-    BoundUpdate::Unchanged
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::ColIdx;
-    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
     use crate::reformulate::detect_exact_obj_lattice;
     use crate::search::types::{is_objective_integral, to_min_obj};
 

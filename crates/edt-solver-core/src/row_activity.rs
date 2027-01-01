@@ -1,10 +1,158 @@
 //! Shared row activity arithmetic and sign-aware implied variable bounds.
 
 use crate::problem::VarType;
+use std::collections::VecDeque;
 
 pub(crate) const BOUND_TOL: f64 = 1e-9;
 pub(crate) const INT_ROUND_TOL: f64 = 1e-7;
 pub(crate) const MAX_FINITE_BOUND: f64 = 1e14;
+
+const NORM_THRESHOLD: f64 = f64::MIN_POSITIVE * ((1u64 << 53) as f64);
+
+#[inline]
+#[must_use]
+pub const fn is_integral_var(var_type: VarType) -> bool {
+    matches!(var_type, VarType::Binary | VarType::Integer)
+}
+
+#[inline]
+#[must_use]
+pub fn is_binary_fixed(var_type: VarType, lb: f64, ub: f64) -> bool {
+    var_type == VarType::Binary && (ub - lb).abs() <= BOUND_TOL
+}
+
+#[inline]
+#[must_use]
+pub fn round_int_bound(val: f64, is_lower: bool) -> f64 {
+    if is_lower {
+        (val - INT_ROUND_TOL).ceil()
+    } else {
+        (val + INT_ROUND_TOL).floor()
+    }
+}
+
+#[inline]
+#[must_use]
+pub fn bound_improves(new_b: f64, cur_b: f64, is_lower: bool) -> bool {
+    if !new_b.is_finite() {
+        return false;
+    }
+    if !cur_b.is_finite() {
+        return true;
+    }
+    let tol = INT_ROUND_TOL * (1.0 + cur_b.abs());
+    if is_lower {
+        new_b > cur_b + tol
+    } else {
+        new_b < cur_b - tol
+    }
+}
+
+#[inline]
+fn step_directed(val: f64, step: bool, up: bool) -> f64 {
+    match (step, up) {
+        (true, true) => val.next_up(),
+        (true, false) => val.next_down(),
+        (false, _) => val,
+    }
+}
+
+/// Multiplies `a * b` with IEEE-754 directed rounding (`up = true` toward `+inf`, `false` toward `-inf`).
+#[inline]
+#[must_use]
+pub fn mul_directed(a: f64, b: f64, up: bool) -> Option<f64> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    if a == 0.0 || b == 0.0 {
+        return Some(0.0);
+    }
+    let p = a * b;
+    if !p.is_finite() {
+        return None;
+    }
+    let e = a.mul_add(b, -p);
+    let step = !(p.abs() >= NORM_THRESHOLD && e.is_finite()) || if up { e > 0.0 } else { e < 0.0 };
+    let out = step_directed(p, step, up);
+    out.is_finite().then_some(out)
+}
+
+/// Divides `num / den` with IEEE-754 directed rounding (`up = true` toward `+inf`, `false` toward `-inf`).
+#[inline]
+#[must_use]
+pub fn div_directed(num: f64, den: f64, up: bool) -> Option<f64> {
+    if !num.is_finite() || !den.is_finite() || den == 0.0 {
+        return None;
+    }
+    if num == 0.0 {
+        return Some(0.0);
+    }
+    let q = num / den;
+    if !q.is_finite() {
+        return None;
+    }
+    let r = (-q).mul_add(den, num);
+    let step = !r.is_finite()
+        || (r == 0.0 && num.abs() < 2.0 * NORM_THRESHOLD)
+        || if (den > 0.0) == up { r > 0.0 } else { r < 0.0 };
+    let out = step_directed(q, step, up);
+    out.is_finite().then_some(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TightenMode {
+    Clamped,
+    Direct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoundTighten {
+    Infeasible,
+    Tightened { new_bound: f64, prev_bound: f64 },
+    Unchanged,
+}
+
+/// Tests and applies a single-sided candidate bound against `[lb, ub]`.
+#[inline]
+#[must_use]
+pub fn tighten_var_bound(
+    var_type: VarType,
+    is_lower: bool,
+    mut candidate: f64,
+    bounds: (&mut f64, &mut f64),
+    mode: TightenMode,
+) -> BoundTighten {
+    let clamped = matches!(mode, TightenMode::Clamped);
+    if clamped && (!candidate.is_finite() || candidate.abs() > MAX_FINITE_BOUND) {
+        return BoundTighten::Unchanged;
+    }
+    let (lb, ub) = bounds;
+    let (cur_same, cur_opp) = if is_lower { (*lb, *ub) } else { (*ub, *lb) };
+    let sign = if is_lower { 1.0 } else { -1.0 };
+    if is_integral_var(var_type)
+        && (!clamped || !cur_same.is_finite() || sign * candidate > sign * cur_same + BOUND_TOL)
+    {
+        candidate = round_int_bound(candidate, is_lower);
+    }
+    let infeasible = if is_lower {
+        candidate > cur_opp + BOUND_TOL
+    } else {
+        cur_opp > candidate + BOUND_TOL
+    };
+    if infeasible {
+        return BoundTighten::Infeasible;
+    }
+    if !bound_improves(candidate, cur_same, is_lower) {
+        return BoundTighten::Unchanged;
+    }
+    let target = if is_lower { lb } else { ub };
+    let prev_bound = *target;
+    *target = candidate;
+    BoundTighten::Tightened {
+        new_bound: candidate,
+        prev_bound,
+    }
+}
 
 #[inline]
 fn activity_without(fin_sum: f64, inf_cnt: u32, term: f64) -> Option<f64> {
@@ -13,6 +161,15 @@ fn activity_without(fin_sum: f64, inf_cnt: u32, term: f64) -> Option<f64> {
     } else {
         (inf_cnt == 1).then_some(fin_sum)
     }
+}
+
+/// Implied tightened variable bounds after optional integer rounding and relative-improvement filter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DerivedBounds {
+    pub eff_l: f64,
+    pub eff_u: f64,
+    pub imp_l: bool,
+    pub imp_u: bool,
 }
 
 /// Finite partial sums and infinite-term counts for a two-sided linear row.
@@ -26,17 +183,107 @@ pub struct RowActivity {
 
 impl RowActivity {
     #[inline]
+    pub fn add_term(&mut self, a: f64, l: f64, u: f64) {
+        let (tmin, tmax) = if a > 0.0 {
+            (a * l, a * u)
+        } else {
+            (a * u, a * l)
+        };
+        if tmin.is_finite() {
+            self.fin_min += tmin;
+        } else {
+            self.inf_min += 1;
+        }
+        if tmax.is_finite() {
+            self.fin_max += tmax;
+        } else {
+            self.inf_max += 1;
+        }
+    }
+
+    #[inline]
+    fn without_side(self, from_rhs: bool, a: f64, l: f64, u: f64) -> Option<f64> {
+        let (fin, inf) = if from_rhs {
+            (self.fin_min, self.inf_min)
+        } else {
+            (self.fin_max, self.inf_max)
+        };
+        let b = if (a > 0.0) == from_rhs { l } else { u };
+        activity_without(fin, inf, a * b)
+    }
+
+    #[inline]
     #[must_use]
     pub fn min_without(self, a: f64, l: f64, u: f64) -> Option<f64> {
-        let term = if a > 0.0 { a * l } else { a * u };
-        activity_without(self.fin_min, self.inf_min, term)
+        self.without_side(true, a, l, u)
     }
 
     #[inline]
     #[must_use]
     pub fn max_without(self, a: f64, l: f64, u: f64) -> Option<f64> {
-        let term = if a > 0.0 { a * u } else { a * l };
-        activity_without(self.fin_max, self.inf_max, term)
+        self.without_side(false, a, l, u)
+    }
+
+    /// Returns `Some(true)` if `rhs` is violated, `Some(false)` if `lhs` is violated, else `None`.
+    #[inline]
+    #[must_use]
+    pub fn violated_side(self, lhs: f64, rhs: f64, feas_tol: f64) -> Option<bool> {
+        if self.inf_min == 0 && self.fin_min > rhs + feas_tol {
+            Some(true)
+        } else if self.inf_max == 0 && self.fin_max < lhs - feas_tol {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(lhs_redundant, rhs_redundant)` under activity tolerance `tol`.
+    #[inline]
+    #[must_use]
+    pub fn side_redundancy(self, lhs: f64, rhs: f64, tol: f64) -> (bool, bool) {
+        let lb_red = !lhs.is_finite() || (self.inf_min == 0 && self.fin_min >= lhs - tol);
+        let ub_red = !rhs.is_finite() || (self.inf_max == 0 && self.fin_max <= rhs + tol);
+        (lb_red, ub_red)
+    }
+
+    /// Returns `(check_rhs, check_lhs)` indicating which row sides can tighten any variable bound.
+    #[inline]
+    #[must_use]
+    pub fn sides_can_tighten(self, lhs: f64, rhs: f64) -> (bool, bool) {
+        let check_rhs = rhs.is_finite()
+            && (self.inf_min == 1
+                || (self.inf_min == 0
+                    && (self.inf_max > 0
+                        || self.fin_max > rhs - INT_ROUND_TOL * (1.0 + rhs.abs()))));
+        let check_lhs = lhs.is_finite()
+            && (self.inf_max == 1
+                || (self.inf_max == 0
+                    && (self.inf_min > 0
+                        || self.fin_min < lhs + INT_ROUND_TOL * (1.0 + lhs.abs()))));
+        (check_rhs, check_lhs)
+    }
+
+    #[inline]
+    fn derive_side(
+        self,
+        from_rhs: bool,
+        side: Option<f64>,
+        a: f64,
+        cur: (f64, f64),
+        out: &mut (f64, f64),
+    ) {
+        let Some(rhs_or_lhs) = side else { return };
+        let Some(mwo) = self.without_side(from_rhs, a, cur.0, cur.1) else {
+            return;
+        };
+        let b = (rhs_or_lhs - mwo) / a;
+        if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
+            if (a > 0.0) == from_rhs {
+                out.1 = out.1.min(b);
+            } else {
+                out.0 = out.0.max(b);
+            }
+        }
     }
 
     #[inline]
@@ -49,32 +296,39 @@ impl RowActivity {
         cur_l: f64,
         cur_u: f64,
     ) -> (f64, f64) {
-        let (mut nl, mut nu) = (cur_l, cur_u);
-        if let Some(r) = rhs
-            && let Some(mwo) = self.min_without(a, cur_l, cur_u)
-        {
-            let b = (r - mwo) / a;
-            if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
-                if a > 0.0 {
-                    nu = nu.min(b);
-                } else {
-                    nl = nl.max(b);
-                }
+        let mut out = (cur_l, cur_u);
+        self.derive_side(true, rhs, a, (cur_l, cur_u), &mut out);
+        self.derive_side(false, lhs, a, (cur_l, cur_u), &mut out);
+        out
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn derive_tightened(
+        self,
+        var_type: VarType,
+        sides: (Option<f64>, Option<f64>),
+        a: f64,
+        cur: (f64, f64),
+    ) -> Option<DerivedBounds> {
+        let (cur_l, cur_u) = cur;
+        let (mut nl, mut nu) = self.derive(sides.0, sides.1, a, cur_l, cur_u);
+        if is_integral_var(var_type) {
+            if nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + BOUND_TOL) {
+                nl = round_int_bound(nl, true);
+            }
+            if nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - BOUND_TOL) {
+                nu = round_int_bound(nu, false);
             }
         }
-        if let Some(l) = lhs
-            && let Some(mwo) = self.max_without(a, cur_l, cur_u)
-        {
-            let b = (l - mwo) / a;
-            if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
-                if a > 0.0 {
-                    nl = nl.max(b);
-                } else {
-                    nu = nu.min(b);
-                }
-            }
-        }
-        (nl, nu)
+        let imp_l = bound_improves(nl, cur_l, true);
+        let imp_u = bound_improves(nu, cur_u, false);
+        (imp_l || imp_u).then_some(DerivedBounds {
+            eff_l: if imp_l { nl } else { cur_l },
+            eff_u: if imp_u { nu } else { cur_u },
+            imp_l,
+            imp_u,
+        })
     }
 }
 
@@ -86,38 +340,13 @@ pub fn scan<const SKIP_ZERO: bool>(
     lb: &[f64],
     ub: &[f64],
 ) -> RowActivity {
-    let mut fin_min = 0.0_f64;
-    let mut fin_max = 0.0_f64;
-    let mut inf_min = 0u32;
-    let mut inf_max = 0u32;
-
+    let mut act = RowActivity::default();
     for (&j, &a) in cols.iter().zip(vals.iter()) {
-        if SKIP_ZERO && a == 0.0 {
-            continue;
-        }
-        let (tmin, tmax) = if a > 0.0 {
-            (a * lb[j], a * ub[j])
-        } else {
-            (a * ub[j], a * lb[j])
-        };
-        if tmin.is_finite() {
-            fin_min += tmin;
-        } else {
-            inf_min += 1;
-        }
-        if tmax.is_finite() {
-            fin_max += tmax;
-        } else {
-            inf_max += 1;
+        if !SKIP_ZERO || a != 0.0 {
+            act.add_term(a, lb[j], ub[j]);
         }
     }
-
-    RowActivity {
-        fin_min,
-        fin_max,
-        inf_min,
-        inf_max,
-    }
+    act
 }
 
 #[inline]
@@ -134,34 +363,14 @@ pub fn scan_col_idx(
     lb: &[f64],
     ub: &[f64],
 ) -> RowActivity {
-    let (mut fin_min, mut fin_max, mut inf_min, mut inf_max) = (0.0_f64, 0.0_f64, 0u32, 0u32);
+    let mut act = RowActivity::default();
     for (&col, &a) in cols.iter().zip(vals.iter()) {
-        if a.abs() <= 1e-12 {
-            continue;
-        }
-        let j = col.as_usize();
-        let (tmin, tmax) = if a > 0.0 {
-            (a * lb[j], a * ub[j])
-        } else {
-            (a * ub[j], a * lb[j])
-        };
-        if tmin.is_finite() {
-            fin_min += tmin;
-        } else {
-            inf_min += 1;
-        }
-        if tmax.is_finite() {
-            fin_max += tmax;
-        } else {
-            inf_max += 1;
+        if a.abs() > 1e-12 {
+            let j = col.as_usize();
+            act.add_term(a, lb[j], ub[j]);
         }
     }
-    RowActivity {
-        fin_min,
-        fin_max,
-        inf_min,
-        inf_max,
-    }
+    act
 }
 
 /// Computes implied tightened `(new_lb, new_ub)` from a single row coefficient `a`.
@@ -176,31 +385,16 @@ pub fn implied_var_bounds(
     cur_l: f64,
     cur_u: f64,
 ) -> Option<(f64, f64)> {
-    let (mut nl, mut nu) = act.derive(
-        lhs.is_finite().then_some(lhs),
-        rhs.is_finite().then_some(rhs),
+    act.derive_tightened(
+        var_type,
+        (
+            lhs.is_finite().then_some(lhs),
+            rhs.is_finite().then_some(rhs),
+        ),
         a,
-        cur_l,
-        cur_u,
-    );
-    if matches!(var_type, VarType::Binary | VarType::Integer) {
-        if nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + BOUND_TOL) {
-            nl = (nl - INT_ROUND_TOL).ceil();
-        }
-        if nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - BOUND_TOL) {
-            nu = (nu + INT_ROUND_TOL).floor();
-        }
-    }
-    let imp_l = nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + 1e-7 * (1.0 + cur_l.abs()));
-    let imp_u = nu.is_finite() && (!cur_u.is_finite() || nu < cur_u - 1e-7 * (1.0 + cur_u.abs()));
-    if imp_l || imp_u {
-        Some((
-            if imp_l { nl } else { cur_l },
-            if imp_u { nu } else { cur_u },
-        ))
-    } else {
-        None
-    }
+        (cur_l, cur_u),
+    )
+    .map(|d| (d.eff_l, d.eff_u))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -263,13 +457,18 @@ impl MinRowActivity {
 const CONSERVATIVE_SCREEN_TOL: f64 = 1e-5;
 
 #[inline]
-fn outward_min_sum(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64]) -> Option<f64> {
-    let mut min_lo = 0.0_f64;
-    for (&j, &a) in cols.iter().zip(vals.iter()) {
+fn outward_sum(
+    mut acc: f64,
+    terms: impl Iterator<Item = (usize, f64)>,
+    lb: &[f64],
+    ub: &[f64],
+    is_max: bool,
+) -> Option<f64> {
+    for (j, a) in terms {
         if a == 0.0 {
             continue;
         }
-        let b = if a > 0.0 { lb[j] } else { ub[j] };
+        let b = if (a > 0.0) == is_max { ub[j] } else { lb[j] };
         if !b.is_finite() {
             return None;
         }
@@ -277,37 +476,178 @@ fn outward_min_sum(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64]) -> Opti
         if !prod.is_finite() {
             return None;
         }
-        let p_lo = if b == 0.0 { 0.0 } else { prod.next_down() };
-        min_lo = (min_lo + p_lo).next_down();
-        if !min_lo.is_finite() {
+        let p = if b == 0.0 {
+            0.0
+        } else {
+            step_directed(prod, true, is_max)
+        };
+        acc = step_directed(acc + p, true, is_max);
+        if !acc.is_finite() {
             return None;
         }
     }
-    Some(min_lo)
+    Some(acc)
+}
+
+/// Reusable FIFO dirty-row work queue with O(1) membership deduplication.
+#[derive(Debug, Clone)]
+pub struct RowDirtyQueue {
+    queue: VecDeque<usize>,
+    in_queue: Vec<bool>,
+}
+
+impl RowDirtyQueue {
+    #[must_use]
+    pub fn new(num_rows: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(num_rows.min(256)),
+            in_queue: vec![false; num_rows],
+        }
+    }
+
+    pub fn reset(&mut self, num_rows: usize) {
+        self.queue.clear();
+        self.in_queue.resize(num_rows, false);
+        self.in_queue.fill(false);
+    }
+
+    pub fn clear(&mut self) {
+        self.queue.clear();
+        self.in_queue.fill(false);
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.queue.len() == self.in_queue.len()
+    }
+
+    #[inline]
+    pub fn push(&mut self, r: usize) {
+        if !self.in_queue[r] {
+            self.in_queue[r] = true;
+            self.queue.push_back(r);
+        }
+    }
+
+    #[inline]
+    pub fn push_if(&mut self, r: usize, active: bool) {
+        if active {
+            self.push(r);
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<usize> {
+        let r = self.queue.pop_front()?;
+        self.in_queue[r] = false;
+        Some(r)
+    }
+
+    pub fn drain_all(&mut self) {
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
+    }
 }
 
 #[inline]
-fn outward_max_sum(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64]) -> Option<f64> {
-    let mut max_hi = 0.0_f64;
-    for (&j, &a) in cols.iter().zip(vals.iter()) {
-        if a == 0.0 {
+fn finite_integer_bounds(var_type: VarType, l: f64, u: f64) -> Option<(f64, f64)> {
+    if !is_integral_var(var_type) || !l.is_finite() || !u.is_finite() || u - l < 0.5 {
+        return None;
+    }
+    let (lr, ur) = (l.round(), u.round());
+    ((l - lr).abs() <= BOUND_TOL && (u - ur).abs() <= BOUND_TOL && ur - lr >= 0.5)
+        .then_some((lr, ur))
+}
+
+/// Tightens coefficients of binary and finite-bounded general integer variables in a one-sided
+/// `<=` (`is_le = true`) or `>=` (`is_le = false`) row. Returns the number of tightened entries.
+#[must_use]
+pub fn tighten_one_sided_coeffs(
+    row: (&[usize], &mut [f64]),
+    vars: (&[VarType], &[f64], &[f64]),
+    side: &mut f64,
+    act: RowActivity,
+    is_le: bool,
+) -> usize {
+    let (cols, vals) = row;
+    let (var_types, lb, ub) = vars;
+    let (mut cur_act, inf_cnt) = if is_le {
+        (act.fin_max, act.inf_max)
+    } else {
+        (act.fin_min, act.inf_min)
+    };
+    if inf_cnt != 0 {
+        return 0;
+    }
+    let row_len = cols.len();
+    let min_nz = vals
+        .iter()
+        .map(|v| v.abs())
+        .filter(|&av| av > 0.0)
+        .fold(1.0_f64, f64::min);
+    let err_cap = 1e-9 * min_nz;
+    if !err_cap.is_finite() || err_cap <= 0.0 {
+        return 0;
+    }
+
+    let (mut cur_side, mut abs_act, mut err_accum, mut tightened) = (*side, None, 0.0_f64, 0usize);
+    for idx in 0..row_len {
+        let j = cols[idx];
+        let a = vals[idx];
+        let abs_a = a.abs();
+        if abs_a <= 1e-7 {
             continue;
         }
-        let b = if a > 0.0 { ub[j] } else { lb[j] };
-        if !b.is_finite() {
-            return None;
+        let Some((lj, uj)) = finite_integer_bounds(var_types[j], lb[j], ub[j]) else {
+            continue;
+        };
+        let pos = a > 0.0;
+        let slack = if is_le {
+            cur_side - (cur_act - abs_a)
+        } else {
+            (cur_act + abs_a) - cur_side
+        };
+        if slack <= 1e-6 * (1.0 + cur_side.abs()) || slack >= abs_a - 1e-9 {
+            continue;
         }
-        let prod = a * b;
-        if !prod.is_finite() {
-            return None;
+        let bound = if pos == is_le { uj } else { lj };
+        let dir = if pos { -1.0 } else { 1.0 };
+        let delta = dir * slack * bound;
+        let new_side = cur_side + delta;
+        let bound_mag = lj.abs().max(uj.abs());
+        if bound_mag > 1e6
+            || !new_side.is_finite()
+            || new_side.abs() > 1e12
+            || slack <= 1e-6 * (1.0 + new_side.abs())
+        {
+            continue;
         }
-        let p_hi = if b == 0.0 { 0.0 } else { prod.next_up() };
-        max_hi = (max_hi + p_hi).next_up();
-        if !max_hi.is_finite() {
-            return None;
+        let aa = *abs_act.get_or_insert_with(|| {
+            cols.iter()
+                .zip(vals.iter())
+                .filter(|&(_, &v)| v != 0.0)
+                .map(|(&c, &v)| (v * if (v > 0.0) == is_le { ub[c] } else { lb[c] }).abs())
+                .sum()
+        });
+        let scale_mag = [cur_side, cur_act, new_side, abs_a * bound_mag, aa]
+            .into_iter()
+            .fold(0.0_f64, |m, x| m.max(x.abs()));
+        let next_err = err_accum + (row_len as f64 + 8.0) * f64::EPSILON * scale_mag;
+        if !next_err.is_finite() || next_err > 1e-9 || next_err > err_cap {
+            continue;
         }
+        err_accum = next_err;
+        vals[idx] = a + dir * slack;
+        cur_side = new_side;
+        cur_act += delta;
+        tightened += 1;
     }
-    Some(max_hi)
+    if tightened > 0 {
+        *side = cur_side;
+    }
+    tightened
 }
 
 /// Conservatively screens whether `lhs <= sum_k vals[k] * x[cols[k]] <= rhs` is impossible
@@ -327,27 +667,30 @@ pub fn row_activity_contradicts(
     rhs: f64,
 ) -> bool {
     let act = compute_row_activity(cols, vals, lb, ub);
-    let hit_u = act.inf_min == 0
-        && rhs.is_finite()
-        && act.fin_min.is_finite()
-        && act.fin_min > rhs + CONSERVATIVE_SCREEN_TOL * (1.0 + rhs.abs());
-    let hit_l = act.inf_max == 0
-        && lhs.is_finite()
-        && act.fin_max.is_finite()
-        && act.fin_max < lhs - CONSERVATIVE_SCREEN_TOL * (1.0 + lhs.abs());
-    if hit_u
-        && let Some(min_lo) = outward_min_sum(cols, vals, lb, ub)
-        && min_lo > (rhs + CONSERVATIVE_SCREEN_TOL * (1.0 + rhs.abs())).next_up()
-    {
-        return true;
-    }
-    if hit_l
-        && let Some(max_hi) = outward_max_sum(cols, vals, lb, ub)
-        && max_hi < (lhs - CONSERVATIVE_SCREEN_TOL * (1.0 + lhs.abs())).next_down()
-    {
-        return true;
-    }
-    false
+    let hit = |is_max: bool, side: f64, act_val: f64, inf_cnt: u32| {
+        if inf_cnt != 0 || !side.is_finite() || !act_val.is_finite() {
+            return false;
+        }
+        let tol = CONSERVATIVE_SCREEN_TOL * (1.0 + side.abs());
+        let lim = if is_max { side - tol } else { side + tol };
+        let flagged = if is_max { act_val < lim } else { act_val > lim };
+        flagged
+            && outward_sum(
+                0.0,
+                cols.iter().copied().zip(vals.iter().copied()),
+                lb,
+                ub,
+                is_max,
+            )
+            .is_some_and(|v| {
+                if is_max {
+                    v < lim.next_down()
+                } else {
+                    v > lim.next_up()
+                }
+            })
+    };
+    hit(false, rhs, act.fin_min, act.inf_min) || hit(true, lhs, act.fin_max, act.inf_max)
 }
 
 /// Conservatively screens whether `offset + sum_j obj[j] * x[j] > cutoff` for every `x` in
@@ -377,29 +720,10 @@ pub fn obj_lower_bound_exceeds_cutoff(
             return false;
         }
     }
-    if fast_min <= cutoff + CONSERVATIVE_SCREEN_TOL * (1.0 + cutoff.abs()) {
-        return false;
-    }
-    let mut min_lo = offset;
-    for (j, &c) in obj.iter().enumerate() {
-        if c == 0.0 {
-            continue;
-        }
-        let b = if c > 0.0 { lb[j] } else { ub[j] };
-        if !b.is_finite() {
-            return false;
-        }
-        let prod = c * b;
-        if !prod.is_finite() {
-            return false;
-        }
-        let p_lo = if b == 0.0 { 0.0 } else { prod.next_down() };
-        min_lo = (min_lo + p_lo).next_down();
-        if !min_lo.is_finite() {
-            return false;
-        }
-    }
-    min_lo > (cutoff + CONSERVATIVE_SCREEN_TOL * (1.0 + cutoff.abs())).next_up()
+    let lim = cutoff + CONSERVATIVE_SCREEN_TOL * (1.0 + cutoff.abs());
+    fast_min > lim
+        && outward_sum(offset, obj.iter().copied().enumerate(), lb, ub, false)
+            .is_some_and(|min_lo| min_lo > lim.next_up())
 }
 
 #[cfg(test)]
@@ -608,5 +932,66 @@ mod tests {
             &ub,
             9.9
         ));
+    }
+
+    #[test]
+    fn shared_tighten_var_bound_and_dirty_queue_behave_consistently() {
+        let (mut l, mut u) = (0.0, 5.0);
+        assert_eq!(
+            tighten_var_bound(
+                VarType::Integer,
+                true,
+                2.2,
+                (&mut l, &mut u),
+                TightenMode::Clamped
+            ),
+            BoundTighten::Tightened {
+                new_bound: 3.0,
+                prev_bound: 0.0
+            }
+        );
+        assert_eq!(l, 3.0);
+        assert_eq!(
+            tighten_var_bound(
+                VarType::Integer,
+                false,
+                2.4,
+                (&mut l, &mut u),
+                TightenMode::Direct
+            ),
+            BoundTighten::Infeasible
+        );
+        assert_eq!(u, 5.0);
+        assert_eq!(
+            tighten_var_bound(
+                VarType::Continuous,
+                false,
+                1e20,
+                (&mut l, &mut u),
+                TightenMode::Clamped
+            ),
+            BoundTighten::Unchanged
+        );
+
+        let act = RowActivity {
+            fin_min: 10.0,
+            fin_max: 20.0,
+            inf_min: 0,
+            inf_max: 0,
+        };
+        assert_eq!(act.violated_side(0.0, 9.0, 1e-6), Some(true));
+        assert_eq!(act.violated_side(21.0, 30.0, 1e-6), Some(false));
+        assert_eq!(act.violated_side(5.0, 25.0, 1e-6), None);
+        assert_eq!(act.side_redundancy(5.0, 25.0, 1e-7), (true, true));
+        assert_eq!(act.sides_can_tighten(12.0, 18.0), (true, true));
+
+        let mut q = RowDirtyQueue::new(4);
+        q.push(1);
+        q.push(1);
+        q.push_if(2, false);
+        q.push_if(3, true);
+        assert_eq!(q.pop(), Some(1));
+        assert_eq!(q.pop(), Some(3));
+        assert_eq!(q.pop(), None);
     }
 }
