@@ -295,7 +295,7 @@ pub(super) fn resolve_unbounded_root_lp(
         enable_strong_branching: env.config.enable_strong_branching,
         enable_heuristics: true,
         max_nodes: env.config.max_nodes,
-        allow_submip: false,
+        role: crate::search::SearchRole::SubMip,
         toggles: env.config.toggles.clone(),
         lp_method: LpMethod::DualSimplex,
         initial_primal_cutoff: None,

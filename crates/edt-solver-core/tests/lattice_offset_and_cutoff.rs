@@ -528,7 +528,7 @@ fn cutoff_only_no_heuristics_exercises_bnb_objprop_strong_branch_and_parallel() 
                     enable_strong_branching: true,
                     enable_heuristics: false,
                     max_nodes: None,
-                    allow_submip: false,
+                    role: edt_solver_core::search::SearchRole::SubMip,
                     toggles: SolverToggles::default(),
                     lp_method: LpMethod::DualSimplex,
                     initial_primal_cutoff: Some(target_opt + delta_loose),

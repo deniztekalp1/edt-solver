@@ -36,78 +36,92 @@ fn row(
     }
 }
 
+fn assert_reduced_mip_parity(a: &MipProblem, b: &MipProblem, label: &str) {
+    assert_eq!(
+        a.obj_offset.to_bits(),
+        b.obj_offset.to_bits(),
+        "{label}: obj_offset"
+    );
+    assert_eq!(a.vars.len(), b.vars.len(), "{label}: var count");
+    for (j, (va, vb)) in a.vars.iter().zip(&b.vars).enumerate() {
+        assert_eq!(
+            (
+                &va.name,
+                va.var_type,
+                va.lb.to_bits(),
+                va.ub.to_bits(),
+                va.obj.to_bits()
+            ),
+            (
+                &vb.name,
+                vb.var_type,
+                vb.lb.to_bits(),
+                vb.ub.to_bits(),
+                vb.obj.to_bits()
+            ),
+            "{label}: var {j}"
+        );
+    }
+    assert_eq!(a.rows.len(), b.rows.len(), "{label}: row count");
+    for (i, (ra, rb)) in a.rows.iter().zip(&b.rows).enumerate() {
+        let va: Vec<u64> = ra.vals.iter().map(|v| v.to_bits()).collect();
+        let vb: Vec<u64> = rb.vals.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            (
+                &ra.name,
+                ra.sense,
+                ra.lhs.to_bits(),
+                ra.rhs.to_bits(),
+                &ra.cols,
+                va
+            ),
+            (
+                &rb.name,
+                rb.sense,
+                rb.lhs.to_bits(),
+                rb.rhs.to_bits(),
+                &rb.cols,
+                vb
+            ),
+            "{label}: row {i}"
+        );
+    }
+}
+
 fn assert_presolve_exact_parity(a: &PresolveOutput, b: &PresolveOutput, label: &str) {
     assert_eq!(a.status, b.status, "{label}: status mismatch");
-    assert_eq!(
-        a.reduced.obj_offset.to_bits(),
-        b.reduced.obj_offset.to_bits(),
-        "{label}: obj_offset mismatch"
-    );
-    assert_eq!(
-        a.reduced.vars.len(),
-        b.reduced.vars.len(),
-        "{label}: var count mismatch"
-    );
-    for (j, (va, vb)) in a.reduced.vars.iter().zip(&b.reduced.vars).enumerate() {
-        assert_eq!(va.name, vb.name, "{label}: var {j} name");
-        assert_eq!(va.var_type, vb.var_type, "{label}: var {j} type");
-        assert_eq!(va.lb.to_bits(), vb.lb.to_bits(), "{label}: var {j} lb");
-        assert_eq!(va.ub.to_bits(), vb.ub.to_bits(), "{label}: var {j} ub");
-        assert_eq!(va.obj.to_bits(), vb.obj.to_bits(), "{label}: var {j} obj");
-    }
-    assert_eq!(
-        a.reduced.rows.len(),
-        b.reduced.rows.len(),
-        "{label}: row count mismatch"
-    );
-    for (i, (ra, rb)) in a.reduced.rows.iter().zip(&b.reduced.rows).enumerate() {
-        assert_eq!(ra.name, rb.name, "{label}: row {i} name");
-        assert_eq!(ra.sense, rb.sense, "{label}: row {i} sense");
-        assert_eq!(ra.lhs.to_bits(), rb.lhs.to_bits(), "{label}: row {i} lhs");
-        assert_eq!(ra.rhs.to_bits(), rb.rhs.to_bits(), "{label}: row {i} rhs");
-        assert_eq!(ra.cols, rb.cols, "{label}: row {i} cols");
-        assert_eq!(ra.vals.len(), rb.vals.len(), "{label}: row {i} vals len");
-        for (k, (&xa, &xb)) in ra.vals.iter().zip(&rb.vals).enumerate() {
-            assert_eq!(xa.to_bits(), xb.to_bits(), "{label}: row {i} val {k}");
-        }
-    }
+    assert_reduced_mip_parity(&a.reduced, &b.reduced, label);
     assert_eq!(
         a.map.reduced_to_orig, b.map.reduced_to_orig,
         "{label}: reduced_to_orig"
     );
-    assert_eq!(
-        a.map.fixed_values.len(),
-        b.map.fixed_values.len(),
-        "{label}: fixed len"
-    );
-    for (j, (fa, fb)) in a
+    let fa: Vec<Option<u64>> = a
         .map
         .fixed_values
         .iter()
-        .zip(&b.map.fixed_values)
-        .enumerate()
-    {
-        assert_eq!(
-            fa.map(f64::to_bits),
-            fb.map(f64::to_bits),
-            "{label}: fixed[{j}]"
-        );
-    }
+        .map(|x| x.map(f64::to_bits))
+        .collect();
+    let fb: Vec<Option<u64>> = b
+        .map
+        .fixed_values
+        .iter()
+        .map(|x| x.map(f64::to_bits))
+        .collect();
+    assert_eq!(fa, fb, "{label}: fixed_values");
     assert_eq!(
-        a.stats.bounds_tightened, b.stats.bounds_tightened,
-        "{label}: bounds_tightened"
-    );
-    assert_eq!(
-        a.stats.vars_fixed, b.stats.vars_fixed,
-        "{label}: vars_fixed"
-    );
-    assert_eq!(
-        a.stats.vars_substituted, b.stats.vars_substituted,
-        "{label}: vars_substituted"
-    );
-    assert_eq!(
-        a.stats.rows_removed, b.stats.rows_removed,
-        "{label}: rows_removed"
+        (
+            a.stats.bounds_tightened,
+            a.stats.vars_fixed,
+            a.stats.vars_substituted,
+            a.stats.rows_removed,
+        ),
+        (
+            b.stats.bounds_tightened,
+            b.stats.vars_fixed,
+            b.stats.vars_substituted,
+            b.stats.rows_removed,
+        ),
+        "{label}: stats"
     );
 }
 

@@ -91,7 +91,7 @@ pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, 
     let enabled = env.config.toggles.is_enabled(Component::PackingHeur);
     if !enabled
         || !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || st.inc.min_obj().is_some()
         || env.budget.is_time_exceeded()
     {
@@ -128,7 +128,7 @@ pub(super) fn run_pre_lp_cdsearch(
     int_vars: &[usize],
 ) {
     if !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || st.inc.min_obj().is_some()
         || int_vars.is_empty()
         || lean_lp.num_rows == 0
@@ -232,7 +232,7 @@ pub(super) fn run_pre_lp_local_mip(
 ) {
     let nnz = lean_lp.row_vals.len();
     if !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || st.inc.min_obj().is_some()
         || int_vars.is_empty()
         || lean_lp.num_rows == 0
@@ -332,7 +332,7 @@ pub(super) fn run_pre_lp_feas_jump(
     int_vars: &[usize],
 ) {
     if !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::FeasJump)
         || st.inc.min_obj().is_some()
         || !should_run_pre_lp_feas_jump(
@@ -461,7 +461,7 @@ pub(super) fn run_root_rins_submip_loop(
     if !env.config.toggles.is_enabled(Component::RinsSubmip) || work_cap == 0 {
         return;
     }
-    let adaptive = env.config.allow_submip
+    let adaptive = env.config.allows_submip()
         && env
             .config
             .toggles

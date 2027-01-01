@@ -352,7 +352,7 @@ fn run_root_restart_loop(
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
 
         if restart_idx == 0
-            && env.config.allow_submip
+            && env.config.allows_submip()
             && env.config.toggles.is_enabled(Component::AssignmentPricing)
             && !st.root_bound_fathoms()
             && let Some(early) = run_root_assignment_pricing(env, &mut st, &iter)
@@ -665,7 +665,7 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles,
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: cutoff,

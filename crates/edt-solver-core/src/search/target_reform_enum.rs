@@ -10,6 +10,7 @@ use crate::search::target_reform_detect::{
 use crate::search::target_reform_search::{MergedCross, merge_cross_rows};
 use crate::solve::{SolveConfig, solve_mip};
 use crate::toggles::{Component, SolverToggles};
+use crate::types::SplitMix64;
 use std::collections::BTreeMap;
 
 const MAX_PRIMAL_POOL_PER_SIG: usize = 16_384;
@@ -554,21 +555,6 @@ pub(crate) fn enumerate_all_blocks_patterns(
         .collect()
 }
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn gen_usize(&mut self, bound: usize) -> usize {
-        if bound <= 1 {
-            return 0;
-        }
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        ((z ^ (z >> 31)) as usize) % bound
-    }
-}
-
 struct BacktrackGen<'a> {
     rows: &'a [LocalLeRow],
     var_rows: &'a [Vec<(usize, i64)>],
@@ -822,7 +808,7 @@ impl RepairTables {
         let pool_len = pool.len();
         let eval_count = pool_len.min(MAX_EVAL_CANDS_PER_STEP);
         let (start_off, stride) = if eval_count < pool_len {
-            (rng.gen_usize(pool_len), (pool_len / eval_count).max(1))
+            (rng.gen_range(pool_len), (pool_len / eval_count).max(1))
         } else {
             (0, 1)
         };
@@ -842,7 +828,7 @@ impl RepairTables {
                 }
             } else if score == best_score {
                 ties += 1;
-                if rng.gen_usize(ties) == 0 {
+                if rng.gen_range(ties) == 0 {
                     best_cand = ci;
                 }
             }
@@ -878,13 +864,13 @@ fn repair_block_patterns(
     let num_blocks = model.blocks.len();
     (pools.len() == num_blocks && pools.iter().all(|p| !p.is_empty())).then_some(())?;
     let tbl = RepairTables::build(model)?;
-    let (mut rng, mut work_acc) = (SplitMix64(seed ^ 0xA5A5_5A5A_1234_5678), 0_u64);
+    let (mut rng, mut work_acc) = (SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678), 0_u64);
     for _ in 0..REPAIR_RESTARTS {
         if budget.is_stopped() {
             break;
         }
         let chosen_idx: Vec<usize> = (0..num_blocks)
-            .map(|w| rng.gen_usize(pools[w].len()))
+            .map(|w| rng.gen_range(pools[w].len()))
             .collect();
         let chosen: Vec<BlockPattern> = (0..num_blocks).map(|w| pools[w][chosen_idx[w]]).collect();
         let mut cov = vec![0_i128; tbl.cross_rows.len()];
@@ -921,9 +907,9 @@ fn repair_block_patterns(
             if stale >= REPAIR_STAGNATION_LIMIT {
                 stale = 0;
                 for _ in 0..2.min(num_blocks) {
-                    let w = rng.gen_usize(num_blocks);
+                    let w = rng.gen_range(num_blocks);
                     if pools[w].len() > 1 {
-                        let ni = rng.gen_usize(pools[w].len());
+                        let ni = rng.gen_range(pools[w].len());
                         st.replace_block(&tbl, w, ni, pools[w][ni]);
                     }
                 }
@@ -933,9 +919,9 @@ fn repair_block_patterns(
                 .filter(|&w| viol_blocks[w] > 0 && pools[w].len() > 1)
                 .collect();
             let w = if active_viol.is_empty() {
-                rng.gen_usize(num_blocks)
+                rng.gen_range(num_blocks)
             } else {
-                active_viol[rng.gen_usize(active_viol.len())]
+                active_viol[rng.gen_range(active_viol.len())]
             };
             if pools[w].len() <= 1 {
                 continue;

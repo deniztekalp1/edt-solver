@@ -4,8 +4,6 @@
 //! the overshot variable is shifted, its reduced cost keeps the wrong sign, a later bound flip
 //! lowers the dual objective, and the basis can repeat even in exact arithmetic.
 
-#![allow(clippy::expect_used)]
-
 use edt_solver_core::ObjSense;
 use edt_solver_core::lp::{
     Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus, VarStatus, solve_lp,
@@ -50,7 +48,11 @@ fn harris_cycle_lp(cost_scale: f64) -> LpProblem {
 }
 
 fn cycling_basis(dse_weights: Option<Vec<f64>>) -> Basis {
-    let basic = |p| VarStatus::try_basic(p).expect("two-row basis position");
+    let basic = |p| {
+        let status = VarStatus::try_basic(p);
+        assert!(status.is_some(), "two-row basis position {p}");
+        status.unwrap_or(VarStatus::FIXED)
+    };
     Basis {
         basic_vars: vec![4, 1],
         var_status: vec![

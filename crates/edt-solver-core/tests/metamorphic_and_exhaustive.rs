@@ -128,81 +128,83 @@ fn brute_force_binary_mip(prob: &MipProblem) -> Option<(f64, Vec<f64>)> {
     best
 }
 
+fn build_random_binary_mip(rng: &mut XorShift64, case: usize) -> MipProblem {
+    let n = 7 + (case % 3); // 7..=9 binaries -> 128..=512 states
+    let m = 5 + (case % 5);
+    let sense = if case.is_multiple_of(4) {
+        ObjSense::Maximize
+    } else {
+        ObjSense::Minimize
+    };
+    let vars: Vec<Variable> = (0..n)
+        .map(|j| Variable {
+            name: format!("x{j}"),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj: f64::from(rng.next_i32_range(-12, 12)),
+        })
+        .collect();
+
+    let mut rows = Vec::with_capacity(m);
+    for i in 0..m {
+        let mut cols = Vec::new();
+        let mut vals = Vec::new();
+        let mut row_sum_pos = 0.0_f64;
+        let mut row_sum_neg = 0.0_f64;
+        for j in 0..n {
+            let coeff = rng.next_i32_range(-5, 6);
+            if coeff != 0 {
+                cols.push(ColIdx(j as u32));
+                let a = f64::from(coeff);
+                vals.push(a);
+                if a > 0.0 {
+                    row_sum_pos += a;
+                } else {
+                    row_sum_neg += a;
+                }
+            }
+        }
+        if cols.is_empty() {
+            cols.push(ColIdx(0));
+            vals.push(1.0);
+            row_sum_pos = 1.0;
+        }
+        let mid = f64::midpoint(row_sum_neg, row_sum_pos);
+        let jitter = f64::from(rng.next_i32_range(-2, 3));
+        let rhs_val = (mid + jitter).round();
+        let (row_sense, lhs, rhs) = match i % 4 {
+            0 => (RowSense::Le, f64::NEG_INFINITY, rhs_val),
+            1 => (RowSense::Ge, rhs_val, f64::INFINITY),
+            2 => (RowSense::Le, rhs_val - 2.0, rhs_val + 2.0),
+            _ => (RowSense::Eq, rhs_val, rhs_val),
+        };
+        rows.push(ConstraintRow {
+            name: format!("r{i}"),
+            sense: row_sense,
+            lhs,
+            rhs,
+            cols,
+            vals,
+        });
+    }
+
+    MipProblem::new(
+        format!("rand_enum_{case}"),
+        "obj".to_string(),
+        sense,
+        f64::from(rng.next_i32_range(-5, 5)),
+        vars,
+        rows,
+    )
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
 fn exhaustive_enumeration_matches_solver_on_random_binary_mips() {
     let mut rng = XorShift64(0xCAFE_BABE_1234_5678);
 
     for case in 0..24usize {
-        let n = 7 + (case % 3); // 7..=9 binaries -> 128..=512 states
-        let m = 5 + (case % 5);
-        let sense = if case % 4 == 0 {
-            ObjSense::Maximize
-        } else {
-            ObjSense::Minimize
-        };
-        let vars: Vec<Variable> = (0..n)
-            .map(|j| Variable {
-                name: format!("x{j}"),
-                var_type: VarType::Binary,
-                lb: 0.0,
-                ub: 1.0,
-                obj: f64::from(rng.next_i32_range(-12, 12)),
-            })
-            .collect();
-
-        let mut rows = Vec::with_capacity(m);
-        for i in 0..m {
-            let mut cols = Vec::new();
-            let mut vals = Vec::new();
-            let mut row_sum_pos = 0.0_f64;
-            let mut row_sum_neg = 0.0_f64;
-            for j in 0..n {
-                let coeff = rng.next_i32_range(-5, 6);
-                if coeff != 0 {
-                    cols.push(ColIdx(j as u32));
-                    let a = f64::from(coeff);
-                    vals.push(a);
-                    if a > 0.0 {
-                        row_sum_pos += a;
-                    } else {
-                        row_sum_neg += a;
-                    }
-                }
-            }
-            if cols.is_empty() {
-                cols.push(ColIdx(0));
-                vals.push(1.0);
-                row_sum_pos = 1.0;
-            }
-            let mid = f64::midpoint(row_sum_neg, row_sum_pos);
-            let jitter = f64::from(rng.next_i32_range(-2, 3));
-            let rhs_val = (mid + jitter).round();
-            let (row_sense, lhs, rhs) = match i % 4 {
-                0 => (RowSense::Le, f64::NEG_INFINITY, rhs_val),
-                1 => (RowSense::Ge, rhs_val, f64::INFINITY),
-                2 => (RowSense::Le, rhs_val - 2.0, rhs_val + 2.0),
-                _ => (RowSense::Eq, rhs_val, rhs_val),
-            };
-            rows.push(ConstraintRow {
-                name: format!("r{i}"),
-                sense: row_sense,
-                lhs,
-                rhs,
-                cols,
-                vals,
-            });
-        }
-
-        let prob = MipProblem::new(
-            format!("rand_enum_{case}"),
-            "obj".to_string(),
-            sense,
-            f64::from(rng.next_i32_range(-5, 5)),
-            vars,
-            rows,
-        );
-
+        let prob = build_random_binary_mip(&mut rng, case);
         let oracle = brute_force_binary_mip(&prob);
         let debug_sol = oracle
             .as_ref()
@@ -420,39 +422,43 @@ fn build_multi_node_base_mip() -> MipProblem {
     )
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn metamorphic_invariance_on_multi_node_bnb_mip() {
-    let base = build_multi_node_base_mip();
-    let base_out = solve_mip(
-        &base,
+fn assert_meta_optimal(
+    prob: &MipProblem,
+    dbg_sol: Vec<f64>,
+    expected_obj: f64,
+    threads: usize,
+    label: &str,
+) {
+    let out = solve_mip(
+        prob,
         &SolveConfig {
             time_limit_s: 10.0,
-            threads: 1,
+            threads,
             seed: 42,
-            debug_solution: None,
+            debug_solution: Some(DebugSolution::new(dbg_sol, 1e-5)),
             verbose: false,
             ..SolveConfig::default()
         },
     );
-    assert_eq!(base_out.stats.status, SolveStatus::Optimal);
-    let base_sol = base_out.solution.as_ref();
-    assert!(base_sol.is_some());
-    let Some(base_sol) = base_sol else {
-        return;
-    };
-    let base_obj = check_solution_feasible(&base, &base_sol.values);
-    let base_vals = base_sol.values.clone();
+    assert_eq!(out.stats.status, SolveStatus::Optimal, "{label}");
+    if let Some(s) = out.solution {
+        let obj = check_solution_feasible(prob, &s.values);
+        assert!(
+            (obj - expected_obj).abs() <= 1e-4,
+            "{label}: {obj} vs {expected_obj}"
+        );
+    }
+}
 
-    // 1. Variable permutation (reverse order of all variables).
+fn build_var_permuted_mip(base: &MipProblem, base_vals: &[f64]) -> (MipProblem, Vec<f64>) {
     let n = base.num_vars();
     let perm: Vec<usize> = (0..n).rev().collect();
     let mut inv_perm = vec![0usize; n];
     for (new_j, &old_j) in perm.iter().enumerate() {
         inv_perm[old_j] = new_j;
     }
-    let perm_vars: Vec<Variable> = perm.iter().map(|&old_j| base.vars[old_j].clone()).collect();
-    let perm_rows: Vec<ConstraintRow> = base
+    let vars: Vec<Variable> = perm.iter().map(|&old_j| base.vars[old_j].clone()).collect();
+    let rows: Vec<ConstraintRow> = base
         .rows
         .iter()
         .map(|r| ConstraintRow {
@@ -468,35 +474,21 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             vals: r.vals.clone(),
         })
         .collect();
-    let perm_prob = MipProblem::new(
+    let prob = MipProblem::new(
         "meta_var_perm".to_string(),
         "obj".to_string(),
         base.obj_sense,
         base.obj_offset,
-        perm_vars,
-        perm_rows,
+        vars,
+        rows,
     );
-    let perm_dbg: Vec<f64> = perm.iter().map(|&old_j| base_vals[old_j]).collect();
-    let perm_out = solve_mip(
-        &perm_prob,
-        &SolveConfig {
-            time_limit_s: 10.0,
-            debug_solution: Some(DebugSolution::new(perm_dbg, 1e-5)),
-            ..SolveConfig::default()
-        },
-    );
-    assert_eq!(perm_out.stats.status, SolveStatus::Optimal);
-    if let Some(s) = perm_out.solution {
-        let obj = check_solution_feasible(&perm_prob, &s.values);
-        assert!(
-            (obj - base_obj).abs() <= 1e-4,
-            "var_perm: {obj} vs {base_obj}"
-        );
-    }
+    (prob, perm.iter().map(|&old_j| base_vals[old_j]).collect())
+}
 
-    // 2. Constraint permutation + positive row scaling + redundant valid row.
+fn build_scaled_redundant_mip(base: &MipProblem) -> MipProblem {
+    let n = base.num_vars();
     let scales = [3.5_f64, 0.25, 7.0, 2.0];
-    let mut scaled_rows: Vec<ConstraintRow> = base
+    let mut rows: Vec<ConstraintRow> = base
         .rows
         .iter()
         .enumerate()
@@ -513,7 +505,6 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             }
         })
         .collect();
-    // Add redundant valid constraint: cap_a + 0.5 * conflict_grp <= 106.0 (since cap_a <= 105, conflict <= 2).
     let mut red_coeffs = vec![0.0_f64; n];
     for (&c, &a) in base.rows[0].cols.iter().zip(base.rows[0].vals.iter()) {
         red_coeffs[c.as_usize()] += a;
@@ -527,7 +518,7 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
         .filter(|(_, a)| a.abs() > 1e-12)
         .map(|(j, &a)| (ColIdx(j as u32), a))
         .unzip();
-    scaled_rows.push(ConstraintRow {
+    rows.push(ConstraintRow {
         name: "redundant_comb".to_string(),
         sense: RowSense::Le,
         lhs: f64::NEG_INFINITY,
@@ -535,41 +526,26 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
         cols: red_cols,
         vals: red_vals,
     });
-    let scaled_prob = MipProblem::new(
+    MipProblem::new(
         "meta_scaled_redundant".to_string(),
         "obj".to_string(),
         base.obj_sense,
         base.obj_offset,
         base.vars.clone(),
-        scaled_rows,
-    );
-    let scaled_out = solve_mip(
-        &scaled_prob,
-        &SolveConfig {
-            time_limit_s: 10.0,
-            debug_solution: Some(DebugSolution::new(base_vals.clone(), 1e-5)),
-            ..SolveConfig::default()
-        },
-    );
-    assert_eq!(scaled_out.stats.status, SolveStatus::Optimal);
-    if let Some(s) = scaled_out.solution {
-        let obj = check_solution_feasible(&scaled_prob, &s.values);
-        assert!(
-            (obj - base_obj).abs() <= 1e-4,
-            "scaled_redundant: {obj} vs {base_obj}"
-        );
-    }
+        rows,
+    )
+}
 
-    // 3. Binary variable complementation on even-indexed binaries (`x_j = 1 - y_j`).
-    let mut comp_vars = base.vars.clone();
-    let mut comp_offset = base.obj_offset;
-    let mut comp_dbg = base_vals.clone();
+fn build_complemented_mip(base: &MipProblem, base_vals: &[f64]) -> (MipProblem, Vec<f64>) {
+    let mut vars = base.vars.clone();
+    let mut offset = base.obj_offset;
+    let mut dbg = base_vals.to_vec();
     for j in (0..14).step_by(2) {
-        comp_offset += comp_vars[j].obj;
-        comp_vars[j].obj = -comp_vars[j].obj;
-        comp_dbg[j] = 1.0 - comp_dbg[j];
+        offset += vars[j].obj;
+        vars[j].obj = -vars[j].obj;
+        dbg[j] = 1.0 - dbg[j];
     }
-    let comp_rows: Vec<ConstraintRow> = base
+    let rows: Vec<ConstraintRow> = base
         .rows
         .iter()
         .map(|r| {
@@ -602,40 +578,62 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
             }
         })
         .collect();
-    let comp_prob = MipProblem::new(
+    let prob = MipProblem::new(
         "meta_complement".to_string(),
         "obj".to_string(),
         base.obj_sense,
-        comp_offset,
-        comp_vars,
-        comp_rows,
+        offset,
+        vars,
+        rows,
     );
-    let comp_out = solve_mip(
-        &comp_prob,
+    (prob, dbg)
+}
+
+#[test]
+fn metamorphic_invariance_on_multi_node_bnb_mip() {
+    let base = build_multi_node_base_mip();
+    let base_out = solve_mip(
+        &base,
         &SolveConfig {
             time_limit_s: 10.0,
-            debug_solution: Some(DebugSolution::new(comp_dbg, 1e-5)),
+            threads: 1,
+            seed: 42,
+            debug_solution: None,
+            verbose: false,
             ..SolveConfig::default()
         },
     );
-    assert_eq!(comp_out.stats.status, SolveStatus::Optimal);
-    if let Some(s) = comp_out.solution {
-        let obj = check_solution_feasible(&comp_prob, &s.values);
-        assert!(
-            (obj - base_obj).abs() <= 1e-4,
-            "complement: {obj} vs {base_obj}"
-        );
-    }
+    assert_eq!(base_out.stats.status, SolveStatus::Optimal);
+    let base_sol = base_out.solution.as_ref();
+    assert!(base_sol.is_some());
+    let Some(base_sol) = base_sol else {
+        return;
+    };
+    let base_obj = check_solution_feasible(&base, &base_sol.values);
+    let base_vals = base_sol.values.clone();
 
-    // 4. Objective translation (+42.5) + Minimization -> Maximization flip (`max -c^T x - 42.5`).
+    let (perm_prob, perm_dbg) = build_var_permuted_mip(&base, &base_vals);
+    assert_meta_optimal(&perm_prob, perm_dbg, base_obj, 1, "var_perm");
+
+    let scaled_prob = build_scaled_redundant_mip(&base);
+    assert_meta_optimal(
+        &scaled_prob,
+        base_vals.clone(),
+        base_obj,
+        1,
+        "scaled_redundant",
+    );
+
+    let (comp_prob, comp_dbg) = build_complemented_mip(&base, &base_vals);
+    assert_meta_optimal(&comp_prob, comp_dbg, base_obj, 1, "complement");
+
     let shift = 42.5_f64;
     let max_vars: Vec<Variable> = base
         .vars
         .iter()
-        .map(|v| {
-            let mut nv = v.clone();
-            nv.obj = -nv.obj;
-            nv
+        .map(|v| Variable {
+            obj: -v.obj,
+            ..v.clone()
         })
         .collect();
     let max_prob = MipProblem::new(
@@ -646,44 +644,14 @@ fn metamorphic_invariance_on_multi_node_bnb_mip() {
         max_vars,
         base.rows.clone(),
     );
-    let max_out = solve_mip(
+    assert_meta_optimal(
         &max_prob,
-        &SolveConfig {
-            time_limit_s: 10.0,
-            debug_solution: Some(DebugSolution::new(base_vals.clone(), 1e-5)),
-            ..SolveConfig::default()
-        },
+        base_vals.clone(),
+        -(base_obj + shift),
+        1,
+        "max_shift",
     );
-    assert_eq!(max_out.stats.status, SolveStatus::Optimal);
-    let expected_max = -(base_obj + shift);
-    if let Some(s) = max_out.solution {
-        let obj = check_solution_feasible(&max_prob, &s.values);
-        assert!(
-            (obj - expected_max).abs() <= 1e-4,
-            "max_shift: {obj} vs {expected_max}"
-        );
-    }
-
-    // 5. Parallel multi-thread (`threads = 2`) matches single-thread exact optimum.
-    let par_out = solve_mip(
-        &base,
-        &SolveConfig {
-            time_limit_s: 10.0,
-            threads: 2,
-            seed: 42,
-            debug_solution: Some(DebugSolution::new(base_vals, 1e-5)),
-            verbose: false,
-            ..SolveConfig::default()
-        },
-    );
-    assert_eq!(par_out.stats.status, SolveStatus::Optimal);
-    if let Some(s) = par_out.solution {
-        let obj = check_solution_feasible(&base, &s.values);
-        assert!(
-            (obj - base_obj).abs() <= 1e-4,
-            "parallel_2t: {obj} vs {base_obj}"
-        );
-    }
+    assert_meta_optimal(&base, base_vals, base_obj, 2, "parallel_2t");
 }
 
 #[test]

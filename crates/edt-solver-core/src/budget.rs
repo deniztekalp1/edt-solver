@@ -5,7 +5,10 @@
 //! check limits through [`Budget`] so that `--deterministic` mode never branches on
 //! wall-clock time.
 
-#![allow(clippy::disallowed_types)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "Budget is the sole sanctioned wrapper around std::time::Instant"
+)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

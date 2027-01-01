@@ -26,9 +26,24 @@ pub struct SearchProblem<'a> {
     pub block_proj_cert: Option<&'a BlockProjectionCertData>,
 }
 
+/// Whether a B&B invocation is the top-level MIP solve or a nested Sub-MIP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchRole {
+    /// Top-level MIP solve (may invoke Sub-MIP heuristics and root reformulations).
+    TopLevel,
+    /// Nested Sub-MIP solve (recursion guard: no nested Sub-MIPs or heavy root stages).
+    SubMip,
+}
+
+impl SearchRole {
+    #[must_use]
+    pub const fn allows_submip(self) -> bool {
+        matches!(self, Self::TopLevel)
+    }
+}
+
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct SearchConfig {
     pub time_limit_s: f64,
     pub seed: u64,
@@ -39,14 +54,21 @@ pub struct SearchConfig {
     pub enable_heuristics: bool,
     /// Optional node cap (used by node-capped Sub-MIP heuristics such as RINS).
     pub max_nodes: Option<u64>,
-    /// Whether heavy root/periodic heuristics (Sub-MIP RINS, RENS, FJ, 1-opt polish) are enabled.
-    pub allow_submip: bool,
+    /// Whether this search is a top-level solve or a nested Sub-MIP.
+    pub role: SearchRole,
     /// Per-component ablation toggles.
     pub toggles: SolverToggles,
     /// Root LP algorithm selection policy.
     pub lp_method: LpMethod,
     /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
     pub initial_primal_cutoff: Option<f64>,
+}
+
+impl SearchConfig {
+    #[must_use]
+    pub const fn allows_submip(&self) -> bool {
+        self.role.allows_submip()
+    }
 }
 
 /// Output produced by the B&B engine (in original problem space).

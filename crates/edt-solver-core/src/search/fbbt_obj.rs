@@ -671,7 +671,7 @@ mod tests {
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles,
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,

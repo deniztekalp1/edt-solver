@@ -123,7 +123,7 @@ pub(super) fn run_pre_cut_heuristics(
     if !env.config.enable_heuristics || env.budget.is_stopped() {
         return;
     }
-    if env.config.allow_submip {
+    if env.config.allows_submip() {
         run_budgeted_pre_cut_heuristics(env, st, iter, restart_idx);
         return;
     }
@@ -205,7 +205,7 @@ pub(super) fn run_root_heuristics_phase(
     iter: &mut RootIterData,
     restart_idx: u32,
 ) {
-    if env.config.allow_submip {
+    if env.config.allows_submip() {
         run_budgeted_root_heuristics_phase(env, st, iter, restart_idx);
         return;
     }
@@ -611,7 +611,7 @@ pub(super) fn run_budgeted_root_heuristics_phase(
         run_budgeted_root_diving_phase(env, st, iter, restart_idx, caps);
     }
 
-    if env.config.allow_submip && !st.root_bound_fathoms() {
+    if env.config.allows_submip() && !st.root_bound_fathoms() {
         run_budgeted_heavy_heuristics(env, st, iter, restart_idx, inc_before_phase, caps);
     }
 
@@ -830,58 +830,77 @@ mod tests {
 
     #[test]
     fn budget_scaling_and_caps_stay_strictly_bounded_for_small_mid_and_huge_root_lp() {
-        let tiny_no_inc = RootHeurWorkBudget::new(0, 0, false);
-        assert_eq!(tiny_no_inc.pre_cut_round, 1_000_000);
-        assert_eq!(tiny_no_inc.pre_cut_dive, 1_000_000);
-        assert_eq!(tiny_no_inc.post_cut_round, 1_000_000);
-        assert_eq!(tiny_no_inc.post_cut_dive, 4_000_000);
-        assert_eq!(tiny_no_inc.feas_jump, 2_500_000);
-        assert_eq!(tiny_no_inc.submip_call, 12_000_000);
-        assert_eq!(tiny_no_inc.polish, 3_000_000);
+        let no_inc_cases = [
+            (
+                0, 1_000_000, 1_000_000, 1_000_000, 4_000_000, 2_500_000, 12_000_000, 3_000_000,
+            ),
+            (
+                3_000_000, 3_000_000, 3_000_000, 3_000_000, 9_000_000, 2_500_000, 12_000_000,
+                6_000_000,
+            ),
+            (
+                u64::MAX,
+                12_000_000,
+                4_000_000,
+                16_000_000,
+                12_000_000,
+                4_000_000,
+                80_000_000,
+                8_000_000,
+            ),
+        ];
+        for (lp_w, pre_r, pre_d, post_r, post_d, fj, submip, polish) in no_inc_cases {
+            let b = RootHeurWorkBudget::new(lp_w, 0, false);
+            assert_eq!(
+                (
+                    b.pre_cut_round,
+                    b.pre_cut_dive,
+                    b.post_cut_round,
+                    b.post_cut_dive,
+                    b.submip_call,
+                    b.polish
+                ),
+                (pre_r, pre_d, post_r, post_d, submip, polish)
+            );
+            if lp_w == 0 {
+                assert_eq!(b.feas_jump, fj);
+            }
+        }
 
-        let tiny_with_inc = RootHeurWorkBudget::new(100, 0, true);
-        assert_eq!(tiny_with_inc.post_cut_dive, 2_000_000);
-        assert_eq!(tiny_with_inc.feas_jump, 1_000_000);
-        assert_eq!(tiny_with_inc.submip_call, 12_000_000);
-        assert_eq!(tiny_with_inc.polish, 3_000_000);
-
-        let mid_no_inc = RootHeurWorkBudget::new(3_000_000, 0, false);
-        assert_eq!(mid_no_inc.pre_cut_round, 3_000_000);
-        assert_eq!(mid_no_inc.pre_cut_dive, 3_000_000);
-        assert_eq!(mid_no_inc.post_cut_round, 3_000_000);
-        assert_eq!(mid_no_inc.post_cut_dive, 9_000_000);
-        assert_eq!(mid_no_inc.submip_call, 12_000_000);
-        assert_eq!(mid_no_inc.polish, 6_000_000);
-
-        let mid_with_inc = RootHeurWorkBudget::new(4_000_000, 0, true);
-        assert_eq!(mid_with_inc.post_cut_dive, 8_000_000);
-        assert_eq!(mid_with_inc.submip_call, 16_000_000);
-        assert_eq!(mid_with_inc.polish, 8_000_000);
-
-        let huge_no_inc = RootHeurWorkBudget::new(u64::MAX, 0, false);
-        assert_eq!(huge_no_inc.pre_cut_round, 12_000_000);
-        assert_eq!(huge_no_inc.pre_cut_dive, 4_000_000);
-        assert_eq!(huge_no_inc.post_cut_round, 16_000_000);
-        assert_eq!(huge_no_inc.post_cut_dive, 12_000_000);
-        assert_eq!(huge_no_inc.submip_call, 80_000_000);
-        assert_eq!(huge_no_inc.polish, 8_000_000);
-
-        let huge_with_inc = RootHeurWorkBudget::new(u64::MAX, 0, true);
-        assert_eq!(huge_with_inc.post_cut_dive, 8_000_000);
-        assert_eq!(huge_with_inc.submip_call, 80_000_000);
-
-        let restart_tiny = RootHeurWorkBudget::new(0, 1, true);
-        assert_eq!(restart_tiny.post_cut_dive, 1_500_000);
-        assert_eq!(restart_tiny.submip_call, 6_000_000);
-        assert_eq!(restart_tiny.polish, 3_000_000);
-
-        let restart_mid = RootHeurWorkBudget::new(3_500_000, 1, false);
-        assert_eq!(restart_mid.post_cut_dive, 3_500_000);
-        assert_eq!(restart_mid.submip_call, 7_000_000);
-
-        let restart_huge = RootHeurWorkBudget::new(u64::MAX, 2, false);
-        assert_eq!(restart_huge.post_cut_dive, 4_000_000);
-        assert_eq!(restart_huge.submip_call, 40_000_000);
+        let with_inc_cases = [
+            (
+                100,
+                0,
+                true,
+                2_000_000,
+                Some(1_000_000),
+                12_000_000,
+                Some(3_000_000),
+            ),
+            (
+                4_000_000,
+                0,
+                true,
+                8_000_000,
+                None,
+                16_000_000,
+                Some(8_000_000),
+            ),
+            (u64::MAX, 0, true, 8_000_000, None, 80_000_000, None),
+            (0, 1, true, 1_500_000, None, 6_000_000, Some(3_000_000)),
+            (3_500_000, 1, false, 3_500_000, None, 7_000_000, None),
+            (u64::MAX, 2, false, 4_000_000, None, 40_000_000, None),
+        ];
+        for (lp_w, restarts, has_inc, post_d, fj, submip, polish) in with_inc_cases {
+            let b = RootHeurWorkBudget::new(lp_w, restarts, has_inc);
+            assert_eq!((b.post_cut_dive, b.submip_call), (post_d, submip));
+            if let Some(exp_fj) = fj {
+                assert_eq!(b.feas_jump, exp_fj);
+            }
+            if let Some(exp_p) = polish {
+                assert_eq!(b.polish, exp_p);
+            }
+        }
     }
 
     #[test]

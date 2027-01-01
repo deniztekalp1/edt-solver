@@ -70,7 +70,7 @@ mod tree_state;
 mod types;
 mod worker;
 
-pub use crate::search::types::{SearchConfig, SearchOutput, SearchProblem};
+pub use crate::search::types::{SearchConfig, SearchOutput, SearchProblem, SearchRole};
 
 use crate::budget::Budget;
 use crate::cuts::{CutConfig, CutScope, RootCutCache};
@@ -621,7 +621,7 @@ mod tests {
                 enable_strong_branching: true,
                 enable_heuristics: false,
                 max_nodes: None,
-                allow_submip: false,
+                role: crate::search::SearchRole::SubMip,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
                 initial_primal_cutoff: None,
@@ -720,7 +720,7 @@ mod tests {
                     enable_strong_branching: true,
                     enable_heuristics: false,
                     max_nodes: None,
-                    allow_submip: false,
+                    role: crate::search::SearchRole::SubMip,
                     toggles: SolverToggles::default(),
                     lp_method: crate::lp::LpMethod::Auto,
                     initial_primal_cutoff: None,
@@ -767,7 +767,7 @@ mod tests {
                 enable_strong_branching: true,
                 enable_heuristics: true,
                 max_nodes: None,
-                allow_submip: true,
+                role: crate::search::SearchRole::TopLevel,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
                 initial_primal_cutoff: None,
@@ -862,7 +862,7 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
@@ -1126,7 +1126,7 @@ mod tests {
             enable_strong_branching: true,
             enable_heuristics: true,
             max_nodes: Some(15),
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
@@ -1293,6 +1293,30 @@ mod tests {
         );
     }
 
+    fn count_children_containing_debug_sol(
+        st: &mut TreeState<'_, '_>,
+        dbg_sol: &crate::paranoia::DebugSolution,
+    ) -> usize {
+        let mut contains_dbg = 0usize;
+        while let Some(c) = st.open_nodes.pop() {
+            assert_eq!((c.depth, c.dual_bound), (2, -2.5));
+            assert!(c.basis.is_none() && c.origin.is_none());
+            let mut changes = Vec::new();
+            c.bound_changes.materialize_into(&mut changes);
+            let (mut clb, mut cub) = (vec![0.0; 3], vec![0.0; 3]);
+            assert!(types::apply_node_bounds(
+                &st.root_lb,
+                &st.root_ub,
+                &changes,
+                &mut clb,
+                &mut cub
+            ));
+            contains_dbg +=
+                usize::from(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub));
+        }
+        contains_dbg
+    }
+
     #[test]
     fn numerr_fallback_branches_preserve_debug_sol_and_respect_cap() {
         let mut trace = TraceLog::default();
@@ -1304,39 +1328,19 @@ mod tests {
         assert!(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &st.root_lb, &st.root_ub));
 
         assert!(!st.handle_numerical_error_node(parent, Some((0, 0.0))));
-        assert_eq!(st.num_err_branches, 1);
-        assert_eq!(st.unresolved_nodes.len(), 0);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
-        assert_eq!(st.metrics.telemetry.search.numerical_recoveries, 1);
-        assert_eq!(st.open_nodes.len(), 2);
-
-        let mut children = Vec::new();
-        while let Some(c) = st.open_nodes.pop() {
-            assert_eq!(c.depth, 2);
-            assert_eq!(c.dual_bound, -2.5);
-            assert!(c.basis.is_none());
-            assert!(c.origin.is_none());
-            children.push(c);
-        }
-        let mut contains_dbg = 0usize;
-        for c in &children {
-            let mut changes = Vec::new();
-            c.bound_changes.materialize_into(&mut changes);
-            let mut clb = vec![0.0; 3];
-            let mut cub = vec![0.0; 3];
-            assert!(types::apply_node_bounds(
-                &st.root_lb,
-                &st.root_ub,
-                &changes,
-                &mut clb,
-                &mut cub
-            ));
-            if dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub) {
-                contains_dbg += 1;
-            }
-        }
         assert_eq!(
-            contains_dbg, 1,
+            (
+                st.num_err_branches,
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+                st.metrics.telemetry.search.numerical_recoveries,
+                st.open_nodes.len(),
+            ),
+            (1, 0, 0, 1, 2)
+        );
+        assert_eq!(
+            count_children_containing_debug_sol(&mut st, &dbg_sol),
+            1,
             "exact integer split must partition feasible space with debug_sol in exactly one child"
         );
 
@@ -1346,13 +1350,23 @@ mod tests {
                 Some((0, 0.0))
             ));
         }
-        assert_eq!(st.num_err_branches, MAX_NUM_ERR_BRANCHES);
-        assert_eq!(st.unresolved_nodes.len(), 0);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 0);
+        assert_eq!(
+            (
+                st.num_err_branches,
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+            ),
+            (MAX_NUM_ERR_BRANCHES, 0, 0)
+        );
 
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(999, -2.5), Some((0, 0.0))));
-        assert_eq!(st.unresolved_nodes.len(), 1);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 1);
+        assert_eq!(
+            (
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+            ),
+            (1, 1)
+        );
 
         assert!(st.try_accept_incumbent(
             &prob,
@@ -1362,13 +1376,20 @@ mod tests {
             Budget::unbounded()
         ));
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(1001, -2.0), None));
-        assert_eq!(st.unresolved_nodes.len(), 1);
-        assert_eq!(st.metrics.telemetry.search.numerical_errors, 2);
-        assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 1);
+        assert_eq!(
+            (
+                st.unresolved_nodes.len(),
+                st.metrics.telemetry.search.numerical_errors,
+                st.metrics.telemetry.search.unresolved_nodes_fathomed,
+            ),
+            (1, 2, 1)
+        );
 
         st.clear_all_open_nodes();
         let out = st.finish();
-        assert_eq!(out.status, SolveStatus::Unknown);
-        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 1);
+        assert_eq!(
+            (out.status, out.telemetry.search.unresolved_nodes_remaining),
+            (SolveStatus::Unknown, 1)
+        );
     }
 }

@@ -22,33 +22,30 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_MAX_PROD_LINES = 1200
 
 # Global downward-only ratchets across all non-test Rust source files under `crates/`.
-# Tightened after Wave 1A (removed shadow_cut_pool, gpu, replay_trace; -4,304 prod LOC).
-MAX_PROD_FILES = 238
-MAX_TOTAL_PROD_LOC = 109_700
-MAX_TOTAL_PROD_BRANCHES = 14_591
-MAX_BLOATED_STRUCTS = 55  # structs with > MAX_STRUCT_FIELDS fields
-MAX_OPTION_BAG_STRUCTS = 31  # structs with >= MAX_STRUCT_OPTIONS Option<...> fields
-MAX_PROD_ALLOW_ATTRS = 15  # non-test #[allow(...)] attributes
+# Tightened after full refactor (baseline: 247 files, 114,004 LOC, 14,974 branches,
+# 64 bloated structs, 36 Option bags, 19 prod allows, 16 legacy waivers).
+MAX_PROD_FILES = 136
+MAX_TOTAL_PROD_LOC = 100_300
+MAX_TOTAL_PROD_BRANCHES = 12_500
+MAX_BLOATED_STRUCTS = 27  # structs with > MAX_STRUCT_FIELDS fields
+MAX_OPTION_BAG_STRUCTS = 22  # structs with >= MAX_STRUCT_OPTIONS Option<...> fields
+MAX_PROD_ALLOW_ATTRS = 0  # non-test #[allow(...)] attributes
 
 MAX_STRUCT_FIELDS = 12
 MAX_STRUCT_OPTIONS = 3
 
-# Per-file legacy ceilings: (max_prod_lines, max_waivers).
-LEGACY_CEILINGS: dict[str, tuple[int, int]] = {
-    "crates/edt-solver-core/src/lp/dual_simplex.rs": (2300, 6),
-    "crates/edt-solver-core/src/lp/lu.rs": (1400, 7),
-    "crates/edt-solver-core/src/search/types.rs": (1200, 1),
-    "crates/edt-solver-core/tests/metamorphic_and_exhaustive.rs": (750, 2),
-}
+# Per-file legacy ceilings: (max_prod_lines, max_waivers). Empty: all files satisfy default caps.
+LEGACY_CEILINGS: dict[str, tuple[int, int]] = {}
 
-# Only `budget.rs` may allow `disallowed_types` (to encapsulate `std::time::Instant`).
+# Only `budget.rs` may suppress `disallowed_types` (to encapsulate `std::time::Instant`).
 ALLOWED_DISALLOWED_TYPES_FILES: set[str] = {
     "crates/edt-solver-core/src/budget.rs",
 }
 
-WAIVER_RE = re.compile(r"(?:too_many_(?:lines|arguments)|struct_excessive_bools)")
+WAIVER_RE = re.compile(r"(?:too_many_(?:lines|arguments)|struct_excessive_bools|cognitive_complexity)")
 BRANCH_RE = re.compile(r"\b(?:if|else|match|while|for)\b")
 ALLOW_RE = re.compile(r"#!?\s*\[allow\(")
+SUPPRESS_ATTR_RE = re.compile(r"#!?\s*\[(?:allow|expect)\(([^]]*)\)\]", re.S)
 STRUCT_RE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?struct\s+(\w+)[^{;]*\{([^}]*)\}", re.S)
 OPT_FIELD_RE = re.compile(r":\s*Option<")
 
@@ -113,19 +110,12 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
             total_opt_bags += opt_bags
             total_allows += len(ALLOW_RE.findall(prod_text))
 
-        waivers = sum(
-            len(WAIVER_RE.findall(line))
-            for line in lines
-            if "allow(" in line and not line.lstrip().startswith("//")
-        )
+        suppress_bodies = [m.group(1) for m in SUPPRESS_ATTR_RE.finditer(text)]
+        waivers = sum(len(WAIVER_RE.findall(body)) for body in suppress_bodies)
         total_waivers += waivers
 
         disallowed_allows = sum(
-            1
-            for line in lines
-            if "allow(" in line
-            and "disallowed_types" in line
-            and not line.lstrip().startswith("//")
+            1 for body in suppress_bodies if "disallowed_types" in body
         )
 
         max_prod, max_waivers = LEGACY_CEILINGS.get(rel, (DEFAULT_MAX_PROD_LINES, 0))

@@ -358,7 +358,7 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         enable_strong_branching: true,
         enable_heuristics: true,
         max_nodes: config.node_limit,
-        allow_submip: true,
+        role: crate::search::SearchRole::TopLevel,
         toggles: config.toggles.clone(),
         lp_method: config.lp_method,
         initial_primal_cutoff: config.initial_primal_cutoff,

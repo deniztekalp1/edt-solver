@@ -114,7 +114,7 @@ fn run_rc_pass_propagation(
         st.metrics
             .profiler
             .record(ProfileComponent::RootRcFix, rc_mark);
-        if env.config.allow_submip && !*probed_this_restart && restart_idx < MAX_ROOT_RESTARTS {
+        if env.config.allows_submip() && !*probed_this_restart && restart_idx < MAX_ROOT_RESTARTS {
             *probed_this_restart = true;
             let probe_fixed =
                 run_root_lp_probing(env, st, iter, fbbt, (&mut prop_lb, &mut prop_ub), rc_pass)?;
@@ -674,7 +674,7 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: false,
+            role: crate::search::SearchRole::SubMip,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,

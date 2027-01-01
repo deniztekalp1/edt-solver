@@ -523,7 +523,7 @@ fn run_submip_bnb(
         enable_strong_branching: false,
         enable_heuristics: true,
         max_nodes: Some(req.max_nodes),
-        allow_submip: false,
+        role: crate::search::SearchRole::SubMip,
         toggles: req.toggles.without_tree_cuts(),
         lp_method: crate::lp::LpMethod::DualSimplex,
         initial_primal_cutoff: req.primal_cutoff,
@@ -680,7 +680,7 @@ pub(in crate::search) fn solve_compact_submip(
 
 pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
     if !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || st.nodes_processed < st.next_par_rins_nodes
     {
         return;

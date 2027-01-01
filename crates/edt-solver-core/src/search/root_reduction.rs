@@ -274,7 +274,7 @@ pub(super) fn try_root_restart(
     let over_work_cap = st
         .root_reduction_work_cap
         .is_some_and(|cap| st.root_reduction_work_used >= cap);
-    if !env.config.allow_submip
+    if !env.config.allows_submip()
         || restart_idx >= MAX_ROOT_RESTARTS
         || over_work_cap
         || !should_trigger_root_restart(counts, restart_idx, root_lp_work)
@@ -579,7 +579,7 @@ pub(super) fn try_early_tree_root_reduction(
         .root_red
         .work_cap
         .is_some_and(|cap| st.root_red.work_used >= cap);
-    if !env.config.allow_submip
+    if !env.config.allows_submip()
         || st.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
         || st.root_red.restarts_done >= MAX_ROOT_RESTARTS
         || over_cap
@@ -1166,7 +1166,7 @@ mod tests {
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
-            allow_submip: true,
+            role: crate::search::SearchRole::TopLevel,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,

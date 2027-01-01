@@ -509,7 +509,7 @@ pub(super) fn run_root_rins_two_round(
 ) {
     if restart_idx != 0
         || iter.rins.strict_tried
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
     {
         return;

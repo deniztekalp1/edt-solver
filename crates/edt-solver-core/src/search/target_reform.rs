@@ -672,7 +672,7 @@ pub(super) fn run_pre_lp_target_reform(
     lean_lp: &LpProblem,
 ) -> Option<Box<SearchOutput>> {
     if !env.config.toggles.is_enabled(Component::TargetReform)
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || env.budget.is_stopped()
         || !passes_cheap_screen(env.orig_problem)
     {

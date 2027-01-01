@@ -77,13 +77,13 @@ pub(super) fn run_serial_node_heuristics(
     if st.inc.min_obj().is_none() && run_missing_feas_rotation(env, st, &n) {
         return true;
     }
-    if env.config.allow_submip && run_post_incumbent_improvement(env, st, &n) {
+    if env.config.allows_submip() && run_post_incumbent_improvement(env, st, &n) {
         return true;
     }
     if st.inc.min_obj().is_some() && run_serial_node_lns(env, st, &n) {
         return true;
     }
-    env.config.allow_submip && run_post_incumbent_improvement(env, st, &n)
+    env.config.allows_submip() && run_post_incumbent_improvement(env, st, &n)
 }
 
 fn tree_heur_ctx(st: &TreeState<'_, '_>, node_safe_min_dual: f64) -> HeurRecordCtx {
@@ -294,7 +294,7 @@ fn run_missing_feas_rotation(
         }
         let kind = st.heur.missing_feas_kind(offset);
         if matches!(kind, MissingFeasKind::Rens | MissingFeasKind::FeasJump)
-            && !env.config.allow_submip
+            && !env.config.allows_submip()
         {
             continue;
         }
@@ -553,7 +553,7 @@ fn run_serial_node_lns(
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
 ) -> bool {
-    if !env.config.allow_submip {
+    if !env.config.allows_submip() {
         return false;
     }
     let Some(best_min) = st.inc.min_obj() else {
@@ -733,7 +733,7 @@ fn run_periodic_rins_or_crossover(
     {
         return false;
     }
-    let adaptive = env.config.allow_submip
+    let adaptive = env.config.allows_submip()
         && env
             .config
             .toggles

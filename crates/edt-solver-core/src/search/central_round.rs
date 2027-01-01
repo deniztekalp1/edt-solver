@@ -422,7 +422,7 @@ pub(super) fn run_central_rounding_phase(
 ) {
     if restart_idx > 0
         || !env.config.enable_heuristics
-        || !env.config.allow_submip
+        || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::CentralRound)
         || st.root_bound_fathoms()
         || env.budget.is_stopped()
