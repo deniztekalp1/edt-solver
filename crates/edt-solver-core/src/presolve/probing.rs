@@ -221,8 +221,13 @@ struct ProbeWork {
     row_marks: StampBuf,
     undo: [Vec<(usize, f64, f64)>; 2],
     probed_subs: Vec<(usize, usize, f64, f64)>,
-    /// `[total_pops, total_nz]`
-    totals: [usize; 2],
+    totals: ProbeTotals,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbeTotals {
+    pops: usize,
+    nz: usize,
 }
 
 impl ProbeWork {
@@ -268,7 +273,7 @@ impl ProbeWork {
             row_marks: StampBuf::new(m),
             undo: [Vec::new(), Vec::new()],
             probed_subs: Vec::new(),
-            totals: [0; 2],
+            totals: ProbeTotals::default(),
         };
         for &(c0, v0, c1, v1) in st
             .orig_conflicts
@@ -367,8 +372,8 @@ pub(super) fn run_binary_probing(
     let (len, start) = (cands.len(), *cursor % cands.len());
     let (mut changed, mut consecutive_misses) = (false, 0usize);
     for step in 0..len.min(MAX_PROBE_VARS) {
-        if work.totals[0] >= MAX_PROBE_ROW_POPS
-            || work.totals[1] >= MAX_PROBE_NONZEROS
+        if work.totals.pops >= MAX_PROBE_ROW_POPS
+            || work.totals.nz >= MAX_PROBE_NONZEROS
             || consecutive_misses >= MAX_CONSECUTIVE_MISSES
             || budget.is_time_exceeded()
         {
@@ -656,10 +661,10 @@ fn probe_fbbt_step(
 ) -> (bool, u32) {
     let row_stamp = work.row_marks.next();
     let max_pops = MAX_PROBE_ROW_POPS
-        .saturating_sub(work.totals[0])
+        .saturating_sub(work.totals.pops)
         .min(MAX_BRANCH_POPS);
     let max_nz = MAX_PROBE_NONZEROS
-        .saturating_sub(work.totals[1])
+        .saturating_sub(work.totals.nz)
         .min(MAX_BRANCH_NZ);
     work.queue.clear();
     work.lit_queue.clear();
@@ -735,8 +740,8 @@ fn probe_fbbt_step(
         work.in_queue[r] = false;
     }
     work.lit_queue.clear();
-    work.totals[0] += pops;
-    work.totals[1] += nz_scanned;
+    work.totals.pops += pops;
+    work.totals.nz += nz_scanned;
     crate::work::add((pops + nz_scanned) as u64);
     (feasible, row_stamp)
 }
