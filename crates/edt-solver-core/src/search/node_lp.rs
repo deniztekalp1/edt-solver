@@ -174,7 +174,7 @@ pub(super) fn solve_root_lp_with_recovery(
         .profiler
         .record_lp_split(ProfileComponent::RootLpSimplex, mark, &sol.telemetry);
     metrics.lp_iters += sol.iters;
-    metrics.telemetry.lp.merge(&solver.take_telemetry());
+    metrics.drain_lp(&mut solver);
     if sol.status != LpStatus::NumericalError {
         return (solver, sol);
     }
@@ -189,7 +189,7 @@ pub(super) fn solve_root_lp_with_recovery(
         .profiler
         .record_lp_split(ProfileComponent::RootLpSimplex, rmark, &retry_sol.telemetry);
     metrics.lp_iters += retry_sol.iters;
-    metrics.telemetry.lp.merge(&unscaled.take_telemetry());
+    metrics.drain_lp(&mut unscaled);
     if !matches!(
         retry_sol.status,
         LpStatus::NumericalError | LpStatus::TimeLimit | LpStatus::IterationLimit
@@ -210,15 +210,15 @@ pub(super) fn solve_serial_node_lp(
     let lp_mark = ProfileMark::start();
     let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
         node.basis.as_ref(),
-        st.root_basis.as_deref(),
+        st.cuts.root_basis.as_deref(),
         true,
-        &st.lp_epoch,
-        &mut st.basis_unpack_buf,
+        &st.cuts.lp_epoch,
+        &mut st.buf.basis_unpack_buf,
     );
     let lp_out = solve_node_lp_with_retry(
-        &mut st.lp_solver,
-        &st.lp_epoch.lp,
-        (&st.node_lb, &st.node_ub),
+        &mut st.cuts.lp_solver,
+        &st.cuts.lp_epoch.lp,
+        (&st.buf.node_lb, &st.buf.node_ub),
         warm_basis,
         lp_cfg,
         env.budget,
@@ -254,48 +254,45 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         return SerialPop::Break;
     };
     if st.inc.bound_fathoms(node.dual_bound) {
-        if st.plunge_steps == 0
+        if st.exec.plunge().steps == 0
             && st
+                .ctrl
                 .open_nodes
                 .peek()
                 .is_none_or(|n2| st.inc.bound_fathoms(n2.dual_bound))
         {
-            st.metrics
-                .telemetry
-                .search
-                .record_bound_prune(BoundPruneSite::Queue, 1 + st.open_nodes.len() as u64);
+            st.record_bound_prune(BoundPruneSite::Queue, 1 + st.ctrl.open_nodes.len() as u64);
             st.record_pruned_node_weight(node.depth);
-            while let Some(n2) = st.open_nodes.pop() {
+            while let Some(n2) = st.ctrl.open_nodes.pop() {
                 st.record_pruned_node_weight(n2.depth);
             }
             return SerialPop::Break;
         }
         st.record_pruned_node_weight(node.depth);
-        st.metrics
-            .telemetry
-            .search
-            .record_bound_prune(BoundPruneSite::Queue, 1);
-        st.plunge_steps = 0;
+        st.record_bound_prune(BoundPruneSite::Queue, 1);
+        st.exec.plunge_mut().steps = 0;
         return SerialPop::Continue;
     }
     if check_stop_limits(env, st) {
         st.push_open_node(node);
         return SerialPop::Break;
     }
-    st.nodes_processed += 1;
+    st.ctrl.nodes_processed += 1;
     let cur_dual = st
         .current_dual_bound(Some(node.dual_bound))
-        .max(st.root_min_dual);
-    st.dual_stagnation.observe(cur_dual, st.nodes_processed);
+        .max(st.br.root_min_dual);
+    st.br
+        .dual_stagnation
+        .observe(cur_dual, st.ctrl.nodes_processed);
     crate::work::add((st.lp().num_rows + st.lp().num_cols + 64) as u64);
     let max_d = &mut st.metrics.telemetry.search.max_depth;
     *max_d = (*max_d).max(node.depth as usize);
-    if env.config.verbose && st.nodes_processed - st.last_log_nodes >= 500 {
-        st.last_log_nodes = st.nodes_processed;
+    if env.config.verbose && st.ctrl.nodes_processed - st.ctrl.last_log_nodes >= 500 {
+        st.ctrl.last_log_nodes = st.ctrl.nodes_processed;
         eprintln!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
-            st.nodes_processed,
-            st.open_nodes.len(),
+            st.ctrl.nodes_processed,
+            st.ctrl.open_nodes.len(),
             st.lp()
                 .to_orig_obj(st.current_dual_bound(Some(node.dual_bound))),
             st.inc.orig_obj(),
@@ -430,8 +427,8 @@ fn classify_optimal_step(
         }
         crate::search::worker::WorkerOptStatus::Fractional => {}
     }
-    if snap.primal_bound.is_some_and(|pb| {
-        pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.min_obj_offset)
+    if snap.search.primal_bound.is_some_and(|pb| {
+        pb.fathoms_min_dual_with_offset(opt.node_safe_min_dual, snap.search.min_obj_offset)
     }) {
         let out = OptimalStepOutcome::PrunedByBound(BoundPruneSite::LpOpt, None);
         return ((iters, lp_obj, extra_inc, out), None);
@@ -440,9 +437,9 @@ fn classify_optimal_step(
         &static_data.int_vars,
         &opt.primal,
         node_bounds,
-        &snap.pseudocosts,
-        snap.max_activity,
-        &snap.activity,
+        &snap.search.pseudocosts,
+        snap.search.max_activity,
+        &snap.search.activity,
     ) else {
         return (
             (
@@ -463,7 +460,7 @@ fn classify_optimal_step(
         dual_bound: opt.node_safe_min_dual,
         parent_lp_obj: lp_obj,
         basis: &arc_basis,
-        active_cuts: &snap.lp_epoch.active_cuts,
+        active_cuts: &snap.model.lp_epoch.active_cuts,
         record_pseudocost: !opt.cut_free_fallback,
     };
     let mut tmp_id = 0u64;
@@ -476,8 +473,8 @@ fn classify_optimal_step(
     left.id = NodeId(0);
     right.id = NodeId(0);
     let frac_down = (branch_meta.x_val - branch_meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
-    let down_better = snap.pseudocosts.avg_down(bvar) * frac_down
-        <= snap.pseudocosts.avg_up(bvar) * (1.0 - frac_down);
+    let down_better = snap.search.pseudocosts.avg_down(bvar) * frac_down
+        <= snap.search.pseudocosts.avg_up(bvar) * (1.0 - frac_down);
     let (dive_child, sibling) = if down_better {
         (left, right)
     } else {
@@ -505,12 +502,7 @@ pub(super) fn push_serial_domain_fixed(
     let child_dual = node_safe_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
     if st.inc.bound_fathoms(child_dual) {
         paranoia_assert_node_not_pruned(dbg_in_node, "sb_domain_fixed_dual_cutoff");
-        st.record_pruned_node_weight(depth);
-        st.metrics
-            .telemetry
-            .search
-            .record_bound_prune(BoundPruneSite::StrongBranch, 1);
-        st.plunge_steps = 0;
+        record_serial_bound_prune(st, depth, BoundPruneSite::StrongBranch);
         return false;
     }
     st.record_pruned_node_weight(depth + 1);
@@ -535,14 +527,14 @@ pub(super) fn record_serial_bound_prune(
 ) {
     st.record_pruned_node_weight(depth);
     st.metrics.telemetry.search.record_bound_prune(site, 1);
-    st.plunge_steps = 0;
+    st.exec.plunge_mut().steps = 0;
 }
 
 #[inline]
 pub(super) fn record_serial_infeas_prune(st: &mut TreeState<'_, '_>, depth: u32) {
     st.record_pruned_node_weight(depth);
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    st.plunge_steps = 0;
+    st.exec.plunge_mut().steps = 0;
 }
 
 #[inline]
@@ -565,12 +557,12 @@ pub(super) fn handle_serial_fbbt_infeasible(
     st.record_pruned_node_weight(node.depth);
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     if learn_conflict && st.handle_fbbt_infeasible(env, node) {
-        st.pruned_tree_weight = 1.0;
-        st.open_nodes.clear();
-        st.active_plunge = None;
+        st.ctrl.pruned_tree_weight = 1.0;
+        st.ctrl.open_nodes.clear();
+        st.exec.plunge_mut().active_node = None;
         return LoopControl::Break;
     }
-    st.plunge_steps = 0;
+    st.exec.plunge_mut().steps = 0;
     LoopControl::Continue
 }
 
@@ -584,44 +576,38 @@ pub(super) fn handle_serial_lp_infeasible(
     paranoia_assert_node_not_pruned(dbg_in_node, "node_lp_infeasible");
     st.record_pruned_node_weight(node.depth);
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    let (w_lb, w_ub) = (st.node_lb.clone(), st.node_ub.clone());
+    let (w_lb, w_ub) = (st.buf.node_lb.clone(), st.buf.node_ub.clone());
     if st.handle_lp_infeasible(env, node, farkas_ray, (&w_lb, &w_ub), true) {
-        st.pruned_tree_weight = 1.0;
-        st.open_nodes.clear();
-        st.active_plunge = None;
+        st.ctrl.pruned_tree_weight = 1.0;
+        st.ctrl.open_nodes.clear();
+        st.exec.plunge_mut().active_node = None;
         return LoopControl::Break;
     }
-    st.plunge_steps = 0;
+    st.exec.plunge_mut().steps = 0;
     LoopControl::Continue
 }
 
 pub(super) fn check_stop_limits(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> bool {
-    if is_interrupted() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::Interrupted;
-        return true;
-    }
-    if env.budget.is_work_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::WorkLimit;
-        return true;
-    }
-    if env.budget.is_time_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::TimeLimit;
-        return true;
-    }
-    if env
+    let reason = if is_interrupted() {
+        Some(SolveStatus::Interrupted)
+    } else if env.budget.is_work_exceeded() {
+        Some(SolveStatus::WorkLimit)
+    } else if env.budget.is_time_exceeded() {
+        Some(SolveStatus::TimeLimit)
+    } else if env
         .effective_node_limit
-        .is_some_and(|cap| st.nodes_processed >= cap)
+        .cap()
+        .is_some_and(|cap| st.ctrl.nodes_processed >= cap)
     {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::NodeLimit;
-        return true;
-    }
-    if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::IterationLimit;
+        Some(SolveStatus::NodeLimit)
+    } else if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        Some(SolveStatus::IterationLimit)
+    } else {
+        None
+    };
+    if let Some(r) = reason {
+        st.ctrl.incomplete = true;
+        st.ctrl.stop_reason = r;
         return true;
     }
     false

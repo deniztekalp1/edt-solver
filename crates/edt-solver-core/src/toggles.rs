@@ -1,258 +1,179 @@
 //! Component disable toggles for controlled A/B ablations.
 //!
-//! Uses a deterministic `BTreeSet<Component>` so any presolve pass, cut family, or
-//! primal heuristic can be disabled via `--disable <comma-list>` without editing code.
+//! Uses a deterministic `BTreeSet<Component>` so any presolve pass, cut family,
+//! primal heuristic, or coarse subsystem group (`presolve`, `cuts`, `heuristics`,
+//! `local_search`, `submip`, `reformulations`, `search`) can be disabled via
+//! `--disable <comma-list>` without editing code.
 
 use crate::presolve::BlockProjectionConfig;
 use crate::search::rins_two_round::RinsTwoRoundConfig;
 use std::collections::BTreeSet;
 use std::fmt;
 
-/// Toggleable algorithmic component in the solver pipeline.
+/// Coarse subsystem category for hierarchical group disables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Component {
-    // Presolve passes
-    TwoVarSub,
-    SingletonCol,
-    ImpliedFree,
-    ParallelCols,
-    DomCols,
-    Sparsify,
-    RowEnum,
-    Cliques,
-    CliqueStrengthen,
-    IntegerDiv,
-    Implications,
-    DisjSimplify,
-    Gf2,
-    Probing,
-    PairedProbe,
-    RowAggregation,
-    RowAggregationOptional,
-    RowAggregationCleanup,
-    BlockProjection,
-    // Cut families
-    Cmir,
-    FlowCover,
-    KnapsackCover,
-    CliqueCuts,
-    ImpliedBoundCuts,
-    ZeroHalf,
-    McfCuts,
-    Gmi,
-    // Cut management
-    CutPool,
-    InterRoundHeur,
-    CutIncumbentCutoff,
-    TreeLpPurge,
-    TreePoolCuts,
-    TreeFreshCuts,
-    // Search & reformulation
-    AssignmentPricing,
-    Symmetry,
-    Restarts,
-    Lattice,
-    Barrier,
-    ObjProp,
-    MultiDualRc,
-    SeparatorDecomp,
-    TargetReform,
-    // Primal heuristics
-    CentralRound,
-    Rounding,
-    Diving,
-    FeasJump,
-    LocalMip,
-    Rens,
-    RinsDive,
-    RinsSubmip,
-    Polish1Opt,
-    Polish2Opt,
-    PackingHeur,
-    HeurAdaptiveFixRate,
+pub enum ComponentGroup {
+    Presolve,
+    Cuts,
+    CutManage,
+    Search,
+    Reformulations,
+    Heuristics,
+    LocalSearch,
+    Submip,
 }
 
-impl Component {
-    /// Canonical CLI name for this component.
+impl ComponentGroup {
+    /// Canonical CLI group alias accepted by `--disable`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::TwoVarSub => "two_var_sub",
-            Self::SingletonCol => "singleton_col",
-            Self::ImpliedFree => "implied_free",
-            Self::ParallelCols => "parallel_cols",
-            Self::DomCols => "dom_cols",
-            Self::Sparsify => "sparsify",
-            Self::RowEnum => "row_enum",
-            Self::Cliques => "cliques",
-            Self::CliqueStrengthen => "clique_strengthen",
-            Self::IntegerDiv => "integer_div",
-            Self::Implications => "implications",
-            Self::DisjSimplify => "disj_simplify",
-            Self::Gf2 => "gf2",
-            Self::Probing => "probing",
-            Self::PairedProbe => "paired_probe",
-            Self::RowAggregation => "row_aggregation",
-            Self::RowAggregationOptional => "row_aggregation_optional",
-            Self::RowAggregationCleanup => "row_aggregation_cleanup",
-            Self::BlockProjection => "block_projection",
-            Self::Cmir => "cmir",
-            Self::FlowCover => "flow_cover",
-            Self::KnapsackCover => "knapsack_cover",
-            Self::CliqueCuts => "clique_cuts",
-            Self::ImpliedBoundCuts => "implied_bound_cuts",
-            Self::ZeroHalf => "zero_half",
-            Self::McfCuts => "mcf_cuts",
-            Self::Gmi => "gmi",
-            Self::CutPool => "cut_pool",
-            Self::InterRoundHeur => "inter_round_heur",
-            Self::CutIncumbentCutoff => "cut_incumbent_cutoff",
-            Self::TreeLpPurge => "tree_lp_purge",
-            Self::TreePoolCuts => "tree_pool_cuts",
-            Self::TreeFreshCuts => "tree_fresh_cuts",
-            Self::AssignmentPricing => "assignment_pricing",
-            Self::Symmetry => "symmetry",
-            Self::Restarts => "restarts",
-            Self::Lattice => "lattice",
-            Self::Barrier => "barrier",
-            Self::ObjProp => "obj_prop",
-            Self::MultiDualRc => "multi_dual_rc",
-            Self::SeparatorDecomp => "separator_decomp",
-            Self::TargetReform => "target_reform",
-            Self::CentralRound => "central_round",
-            Self::Rounding => "rounding",
-            Self::Diving => "diving",
-            Self::FeasJump => "feas_jump",
-            Self::LocalMip => "local_mip",
-            Self::Rens => "rens",
-            Self::RinsDive => "rins_dive",
-            Self::RinsSubmip => "rins_submip",
-            Self::Polish1Opt => "polish_1opt",
-            Self::Polish2Opt => "polish_2opt",
-            Self::PackingHeur => "packing_heur",
-            Self::HeurAdaptiveFixRate => "heur_adaptive_fix_rate",
+            Self::Presolve => "presolve",
+            Self::Cuts => "cuts",
+            Self::CutManage => "cut_manage",
+            Self::Search => "search",
+            Self::Reformulations => "reformulations",
+            Self::Heuristics => "heuristics",
+            Self::LocalSearch => "local_search",
+            Self::Submip => "submip",
         }
     }
 
-    /// Parses a component name (case-insensitive).
+    /// Parses a coarse group alias (case-insensitive).
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "two_var_sub" => Some(Self::TwoVarSub),
-            "singleton_col" => Some(Self::SingletonCol),
-            "implied_free" => Some(Self::ImpliedFree),
-            "parallel_cols" => Some(Self::ParallelCols),
-            "dom_cols" => Some(Self::DomCols),
-            "sparsify" => Some(Self::Sparsify),
-            "row_enum" => Some(Self::RowEnum),
-            "cliques" => Some(Self::Cliques),
-            "clique_strengthen" => Some(Self::CliqueStrengthen),
-            "integer_div" => Some(Self::IntegerDiv),
-            "implications" => Some(Self::Implications),
-            "disj_simplify" => Some(Self::DisjSimplify),
-            "gf2" => Some(Self::Gf2),
-            "probing" => Some(Self::Probing),
-            "paired_probe" => Some(Self::PairedProbe),
-            "row_aggregation" => Some(Self::RowAggregation),
-            "row_aggregation_optional" => Some(Self::RowAggregationOptional),
-            "row_aggregation_cleanup" => Some(Self::RowAggregationCleanup),
-            "block_projection" => Some(Self::BlockProjection),
-            "cmir" => Some(Self::Cmir),
-            "flow_cover" => Some(Self::FlowCover),
-            "knapsack_cover" => Some(Self::KnapsackCover),
-            "clique_cuts" => Some(Self::CliqueCuts),
-            "implied_bound_cuts" => Some(Self::ImpliedBoundCuts),
-            "zero_half" => Some(Self::ZeroHalf),
-            "mcf_cuts" => Some(Self::McfCuts),
-            "gmi" => Some(Self::Gmi),
-            "cut_pool" => Some(Self::CutPool),
-            "inter_round_heur" => Some(Self::InterRoundHeur),
-            "cut_incumbent_cutoff" => Some(Self::CutIncumbentCutoff),
-            "tree_lp_purge" => Some(Self::TreeLpPurge),
-            "tree_pool_cuts" => Some(Self::TreePoolCuts),
-            "tree_fresh_cuts" => Some(Self::TreeFreshCuts),
-            "assignment_pricing" => Some(Self::AssignmentPricing),
-            "symmetry" => Some(Self::Symmetry),
-            "restarts" => Some(Self::Restarts),
-            "lattice" => Some(Self::Lattice),
-            "barrier" => Some(Self::Barrier),
-            "obj_prop" => Some(Self::ObjProp),
-            "multi_dual_rc" => Some(Self::MultiDualRc),
-            "separator_decomp" => Some(Self::SeparatorDecomp),
-            "target_reform" => Some(Self::TargetReform),
-            "central_round" => Some(Self::CentralRound),
-            "rounding" => Some(Self::Rounding),
-            "diving" => Some(Self::Diving),
-            "feas_jump" => Some(Self::FeasJump),
-            "local_mip" => Some(Self::LocalMip),
-            "rens" => Some(Self::Rens),
-            "rins_dive" => Some(Self::RinsDive),
-            "rins_submip" => Some(Self::RinsSubmip),
-            "polish_1opt" => Some(Self::Polish1Opt),
-            "polish_2opt" => Some(Self::Polish2Opt),
-            "packing_heur" => Some(Self::PackingHeur),
-            "heur_adaptive_fix_rate" => Some(Self::HeurAdaptiveFixRate),
+            "presolve" => Some(Self::Presolve),
+            "cuts" => Some(Self::Cuts),
+            "cut_manage" => Some(Self::CutManage),
+            "search" => Some(Self::Search),
+            "reformulations" => Some(Self::Reformulations),
+            "heuristics" => Some(Self::Heuristics),
+            "local_search" => Some(Self::LocalSearch),
+            "submip" => Some(Self::Submip),
             _ => None,
         }
     }
 
-    /// All toggleable component names (for error messages and tooling).
-    pub const ALL: &'static [Self] = &[
-        Self::TwoVarSub,
-        Self::SingletonCol,
-        Self::ImpliedFree,
-        Self::ParallelCols,
-        Self::DomCols,
-        Self::Sparsify,
-        Self::RowEnum,
-        Self::Cliques,
-        Self::CliqueStrengthen,
-        Self::IntegerDiv,
-        Self::Implications,
-        Self::DisjSimplify,
-        Self::Gf2,
-        Self::Probing,
-        Self::PairedProbe,
-        Self::RowAggregation,
-        Self::RowAggregationOptional,
-        Self::RowAggregationCleanup,
-        Self::BlockProjection,
-        Self::Cmir,
-        Self::FlowCover,
-        Self::KnapsackCover,
-        Self::CliqueCuts,
-        Self::ImpliedBoundCuts,
-        Self::ZeroHalf,
-        Self::McfCuts,
-        Self::Gmi,
-        Self::CutPool,
-        Self::InterRoundHeur,
-        Self::CutIncumbentCutoff,
-        Self::TreeLpPurge,
-        Self::TreePoolCuts,
-        Self::TreeFreshCuts,
-        Self::AssignmentPricing,
-        Self::Symmetry,
-        Self::Restarts,
-        Self::Lattice,
-        Self::Barrier,
-        Self::ObjProp,
-        Self::MultiDualRc,
-        Self::SeparatorDecomp,
-        Self::TargetReform,
-        Self::CentralRound,
-        Self::Rounding,
-        Self::Diving,
-        Self::FeasJump,
-        Self::LocalMip,
-        Self::Rens,
-        Self::RinsDive,
-        Self::RinsSubmip,
-        Self::Polish1Opt,
-        Self::Polish2Opt,
-        Self::PackingHeur,
-        Self::HeurAdaptiveFixRate,
-    ];
+    /// Returns `true` iff `component` belongs to this group (transitively for parent groups).
+    #[must_use]
+    pub const fn contains(self, component: Component) -> bool {
+        let g = component.group();
+        match self {
+            Self::Presolve => matches!(g, Self::Presolve),
+            Self::Cuts => matches!(g, Self::Cuts | Self::CutManage),
+            Self::CutManage => matches!(g, Self::CutManage),
+            Self::Search => matches!(g, Self::Search),
+            Self::Reformulations => matches!(g, Self::Reformulations),
+            Self::Heuristics => matches!(g, Self::Heuristics | Self::LocalSearch | Self::Submip),
+            Self::LocalSearch => matches!(g, Self::LocalSearch),
+            Self::Submip => matches!(g, Self::Submip),
+        }
+    }
+}
+
+macro_rules! define_components {
+    ($( $variant:ident => ($name:literal, $group:ident) ),+ $(,)?) => {
+        /// Toggleable algorithmic component in the solver pipeline.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum Component {
+            $( $variant, )+
+        }
+
+        impl Component {
+            /// Canonical CLI name for this component.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+
+            /// Primary subsystem group owning this component.
+            #[must_use]
+            pub const fn group(self) -> ComponentGroup {
+                match self {
+                    $( Self::$variant => ComponentGroup::$group, )+
+                }
+            }
+
+            /// Parses a component name (case-insensitive).
+            #[must_use]
+            pub fn parse(name: &str) -> Option<Self> {
+                match name.trim().to_ascii_lowercase().as_str() {
+                    $( $name => Some(Self::$variant), )+
+                    _ => None,
+                }
+            }
+
+            /// All toggleable component names (for error messages and tooling).
+            pub const ALL: &'static [Self] = &[
+                $( Self::$variant, )+
+            ];
+        }
+    };
+}
+
+define_components! {
+    // Presolve passes
+    TwoVarSub => ("two_var_sub", Presolve),
+    SingletonCol => ("singleton_col", Presolve),
+    ImpliedFree => ("implied_free", Presolve),
+    ParallelCols => ("parallel_cols", Presolve),
+    DomCols => ("dom_cols", Presolve),
+    Sparsify => ("sparsify", Presolve),
+    RowEnum => ("row_enum", Presolve),
+    Cliques => ("cliques", Presolve),
+    CliqueStrengthen => ("clique_strengthen", Presolve),
+    IntegerDiv => ("integer_div", Presolve),
+    Implications => ("implications", Presolve),
+    DisjSimplify => ("disj_simplify", Presolve),
+    Gf2 => ("gf2", Presolve),
+    Probing => ("probing", Presolve),
+    PairedProbe => ("paired_probe", Presolve),
+    RowAggregation => ("row_aggregation", Presolve),
+    RowAggregationOptional => ("row_aggregation_optional", Presolve),
+    RowAggregationCleanup => ("row_aggregation_cleanup", Presolve),
+    BlockProjection => ("block_projection", Presolve),
+    // Cut families
+    Cmir => ("cmir", Cuts),
+    FlowCover => ("flow_cover", Cuts),
+    KnapsackCover => ("knapsack_cover", Cuts),
+    CliqueCuts => ("clique_cuts", Cuts),
+    ImpliedBoundCuts => ("implied_bound_cuts", Cuts),
+    ZeroHalf => ("zero_half", Cuts),
+    McfCuts => ("mcf_cuts", Cuts),
+    Gmi => ("gmi", Cuts),
+    // Cut management
+    CutPool => ("cut_pool", CutManage),
+    InterRoundHeur => ("inter_round_heur", CutManage),
+    CutIncumbentCutoff => ("cut_incumbent_cutoff", CutManage),
+    TreeLpPurge => ("tree_lp_purge", CutManage),
+    TreePoolCuts => ("tree_pool_cuts", CutManage),
+    TreeFreshCuts => ("tree_fresh_cuts", CutManage),
+    // Search & reformulation
+    AssignmentPricing => ("assignment_pricing", Reformulations),
+    Symmetry => ("symmetry", Search),
+    Restarts => ("restarts", Search),
+    Lattice => ("lattice", Search),
+    Barrier => ("barrier", Search),
+    ObjProp => ("obj_prop", Search),
+    MultiDualRc => ("multi_dual_rc", Search),
+    SeparatorDecomp => ("separator_decomp", Reformulations),
+    TargetReform => ("target_reform", Reformulations),
+    // Primal heuristics
+    CentralRound => ("central_round", Heuristics),
+    Rounding => ("rounding", Heuristics),
+    Diving => ("diving", Heuristics),
+    FeasJump => ("feas_jump", LocalSearch),
+    LocalMip => ("local_mip", LocalSearch),
+    Rens => ("rens", Submip),
+    RinsDive => ("rins_dive", Heuristics),
+    RinsSubmip => ("rins_submip", Submip),
+    Polish1Opt => ("polish_1opt", LocalSearch),
+    Polish2Opt => ("polish_2opt", LocalSearch),
+    PackingHeur => ("packing_heur", Reformulations),
+    HeurAdaptiveFixRate => ("heur_adaptive_fix_rate", Submip),
 }
 
 impl fmt::Display for Component {
@@ -277,20 +198,27 @@ fn parse_component_csv(csv: &str) -> Result<BTreeSet<Component>, String> {
         if token.is_empty() {
             continue;
         }
-        let Some(comp) = Component::parse(token) else {
+        if let Some(comp) = Component::parse(token) {
+            set.insert(comp);
+        } else if let Some(group) = ComponentGroup::parse(token) {
+            for &comp in Component::ALL {
+                if group.contains(comp) {
+                    set.insert(comp);
+                }
+            }
+        } else {
             let valid: Vec<&str> = Component::ALL.iter().map(|c| c.as_str()).collect();
             return Err(format!(
                 "unknown --disable component '{token}' (valid: {})",
                 valid.join(", ")
             ));
-        };
-        set.insert(comp);
+        }
     }
     Ok(set)
 }
 
 impl SolverToggles {
-    /// Parses a comma-separated list of component names to disable.
+    /// Parses a comma-separated list of component or group names to disable.
     ///
     /// # Errors
     /// Returns an error listing valid component names if any token is unknown.
@@ -312,6 +240,15 @@ impl SolverToggles {
     /// Disables a single component programmatically.
     pub fn disable(&mut self, component: Component) {
         self.disabled.insert(component);
+    }
+
+    /// Disables every component belonging to `group` (transitively).
+    pub fn disable_group(&mut self, group: ComponentGroup) {
+        for &comp in Component::ALL {
+            if group.contains(comp) {
+                self.disabled.insert(comp);
+            }
+        }
     }
 
     /// Returns the active configuration for strict root RINS.
@@ -395,6 +332,25 @@ mod tests {
     }
 
     #[test]
+    fn group_disable_expands_transitively() {
+        let t = SolverToggles::from_disable_csv("heuristics, reformulations").ok();
+        assert!(t.is_some());
+        if let Some(t) = t {
+            assert!(!t.is_enabled(Component::CentralRound));
+            assert!(!t.is_enabled(Component::FeasJump));
+            assert!(!t.is_enabled(Component::LocalMip));
+            assert!(!t.is_enabled(Component::Rens));
+            assert!(!t.is_enabled(Component::RinsSubmip));
+            assert!(!t.is_enabled(Component::AssignmentPricing));
+            assert!(!t.is_enabled(Component::TargetReform));
+            assert!(!t.is_enabled(Component::SeparatorDecomp));
+            assert!(!t.is_enabled(Component::PackingHeur));
+            assert!(t.is_enabled(Component::Cmir));
+            assert!(t.is_enabled(Component::Probing));
+        }
+    }
+
+    #[test]
     fn all_components_roundtrip_as_str_and_parse_uniquely() {
         let mut seen_names = BTreeSet::new();
         let mut seen_variants = BTreeSet::new();
@@ -417,6 +373,11 @@ mod tests {
                 Component::parse(&name.to_ascii_uppercase()),
                 Some(comp),
                 "case-insensitive parse failed for '{name}'"
+            );
+            assert_eq!(
+                ComponentGroup::parse(name),
+                None,
+                "component name '{name}' collides with group alias"
             );
         }
         assert_eq!(Component::ALL.len(), 54);
@@ -507,8 +468,6 @@ mod tests {
             assert!(!toggles.is_enabled(comp), "{comp} should be disabled");
         }
 
-        // Solve a small MIP with all 8 remaining post-PR25 components disabled and confirm clean optimality
-        // with zero calls to disabled presolve passes and heuristics.
         let vars: Vec<Variable> = (0..6)
             .map(|j| Variable {
                 name: format!("x{j}"),

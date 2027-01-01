@@ -6,12 +6,15 @@ use crate::lp::{DualSimplexSolver, LpConfig, LpStatus, ProbeParentSnapshot};
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveMap, PresolveOutput};
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
-use crate::problem::{MipProblem, VarType};
+use crate::problem::VarType;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::restart::can_safely_restart;
-use crate::search::root::{RootEnv, RootIterData, RootState, paranoia_check_root_state};
+use crate::search::root::{
+    RootCutDualState, RootEnv, RootIterData, RootModel, RootReductionBudget, RootState,
+    paranoia_check_root_state,
+};
 use crate::search::root_dual_archive::{RootDualArchive, apply_archived_root_rc_to_bounds};
 use crate::search::root_lp::finish_root_infeasible;
 use crate::search::root_rc::{RestartAction, apply_root_restart_model};
@@ -176,7 +179,7 @@ pub(super) fn run_root_symmetry_phase(
     }
     let n = st.reduced.num_vars();
     let sym_mark = ProfileMark::start();
-    let cutoff_active = restart_idx > 0 || st.root_rc_fixed_any;
+    let cutoff_active = restart_idx > 0 || st.cut.root_rc_fixed_any;
     let sym_dbg = st.debug_sol.as_ref().filter(|dbg| {
         !cutoff_active
             || st
@@ -215,20 +218,20 @@ pub(super) fn record_post_cut_root_bound(
         (true, Some(bm)) => this_min_dual.min(bm),
         _ => this_min_dual,
     };
-    st.root_min_dual = st.root_min_dual.max(valid_min_dual);
+    st.dual.min_dual = st.dual.min_dual.max(valid_min_dual);
     paranoia_check_root_state(env, st, &iter.lp, true, "root_after_cuts");
 
-    let orig_dual = iter.lp.to_orig_obj(st.root_min_dual);
+    let orig_dual = iter.lp.to_orig_obj(st.dual.min_dual);
     if restart_idx == 0 {
         st.trace.push(TraceEvent::RootBound {
             dual_bound: orig_dual,
             elapsed_s: env.budget.elapsed_secs(),
             work_units: crate::work::current(),
         });
-        st.trace.seed_dual_bound(st.root_min_dual);
+        st.trace.seed_dual_bound(st.dual.min_dual);
     } else {
         st.trace
-            .record_dual_bound(0, st.root_min_dual, orig_dual, env.budget.elapsed_secs());
+            .record_dual_bound(0, st.dual.min_dual, orig_dual, env.budget.elapsed_secs());
     }
     st.record_certified_root_dual(env, iter.root_sol.safe_dual_bound, restart_idx > 0);
 }
@@ -271,9 +274,7 @@ pub(super) fn try_root_restart(
     restart_meta: (u32, u64),
 ) -> RestartAction {
     let (restart_idx, root_lp_work) = restart_meta;
-    let over_work_cap = st
-        .root_reduction_work_cap
-        .is_some_and(|cap| st.root_reduction_work_used >= cap);
+    let over_work_cap = st.cut.red_budget.is_exhausted();
     if !env.config.allows_submip()
         || restart_idx >= MAX_ROOT_RESTARTS
         || over_work_cap
@@ -311,9 +312,9 @@ pub(super) fn try_root_restart(
         .budget
         .sub_budget_with_work(f64::INFINITY, repre_work_cap);
     let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), repre_budget, &re_toggles);
-    st.root_reduction_work_used = st
-        .root_reduction_work_used
-        .saturating_add(crate::work::current().saturating_sub(work_before));
+    st.cut
+        .red_budget
+        .add_used(crate::work::current().saturating_sub(work_before));
     st.metrics
         .profiler
         .record(ProfileComponent::RootRestartPresolve, rp_mark);
@@ -364,8 +365,7 @@ pub(super) struct TreeRootReductionState {
     pub(super) dual_archive: RootDualArchive,
     pub(super) model_generation: u64,
     pub(super) restarts_done: u32,
-    pub(super) work_used: u64,
-    pub(super) work_cap: Option<u64>,
+    pub(super) red_budget: RootReductionBudget,
     pub(super) root_lp_work: u64,
     pub(super) initial_unfixed_vars: usize,
     pub(super) initial_unfixed_ints: usize,
@@ -379,23 +379,20 @@ impl TreeRootReductionState {
         root_ub: &[f64],
     ) -> Self {
         Self {
-            dual_archive: std::mem::take(&mut ready.dual_archive),
-            model_generation: ready.model_generation,
+            dual_archive: std::mem::take(&mut ready.cut.dual_archive),
+            model_generation: ready.cut.model_generation,
             restarts_done: ready.root_restarts_done,
-            work_used: ready.root_reduction_work_used,
-            work_cap: ready.root_reduction_work_cap,
-            root_lp_work: ready.root_lp_work,
+            red_budget: ready.cut.red_budget,
+            root_lp_work: ready.lp.root_lp_work,
             initial_unfixed_vars: count_unfixed_all(root_lb, root_ub),
-            initial_unfixed_ints: count_unfixed_int(&ready.int_vars, root_lb, root_ub),
+            initial_unfixed_ints: count_unfixed_int(&ready.lp.int_vars, root_lb, root_ub),
             last_rc_inc: ready.inc.min_obj(),
         }
     }
 }
 
 pub(super) struct RootResumeState {
-    pub(super) reduced: MipProblem,
-    pub(super) map: PresolveMap,
-    pub(super) init_conflicts: Vec<(usize, bool, usize, bool)>,
+    pub(super) model: RootModel,
     pub(super) inc: IncumbentTracker,
     pub(super) metrics: SearchMetrics,
     pub(super) root_min_dual: f64,
@@ -403,8 +400,7 @@ pub(super) struct RootResumeState {
     pub(super) model_generation: u64,
     pub(super) rins_fix_adapter: FixRateAdapter,
     pub(super) restart_idx: u32,
-    pub(super) work_used: u64,
-    pub(super) work_cap: Option<u64>,
+    pub(super) red_budget: RootReductionBudget,
     pub(super) carried_nodes: u64,
 }
 
@@ -418,39 +414,42 @@ impl RootResumeState {
             .config
             .toggles
             .is_enabled(Component::Lattice)
-            .then(|| detect_exact_obj_lattice(&self.reduced))
+            .then(|| detect_exact_obj_lattice(&self.model.reduced))
             .flatten();
         let mut inc = self.inc;
         inc.set_min_obj_offset(to_min_obj(
             env.orig_problem.obj_sense,
-            self.reduced.obj_offset,
+            self.model.reduced.obj_offset,
         ));
         let mut cut_cache = RootCutCache::default();
         cut_cache.ensure_generation(self.model_generation, 0);
         let mut dual_archive =
             RootDualArchive::new(env.config.toggles.is_enabled(Component::MultiDualRc));
-        dual_archive.ensure_generation(self.model_generation, self.reduced.num_vars());
+        dual_archive.ensure_generation(self.model_generation, self.model.reduced.num_vars());
         RootState {
-            reduced: self.reduced,
-            map: self.map,
-            init_conflicts: self.init_conflicts,
+            reduced: self.model.reduced,
+            map: self.model.map,
+            init_conflicts: self.model.init_conflicts,
             inc,
             metrics: self.metrics,
             trace,
-            root_min_dual: self.root_min_dual,
-            reduced_obj_lattice,
-            certified_root_min_dual: None,
-            best_root_cut_obj: f64::NEG_INFINITY,
+            dual: crate::search::root::RootDualState {
+                min_dual: self.root_min_dual,
+                obj_lattice: reduced_obj_lattice,
+                certified_min_dual: None,
+            },
             debug_sol: self.debug_sol,
-            root_rc_fixed_any: true,
-            model_generation: self.model_generation,
-            cut_cache,
-            dual_archive,
-            conflict_graph: None,
-            rins_fix_adapter: self.rins_fix_adapter,
-            block_proj_cert: None,
-            root_reduction_work_used: self.work_used,
-            root_reduction_work_cap: self.work_cap,
+            cut: RootCutDualState {
+                root_rc_fixed_any: true,
+                model_generation: self.model_generation,
+                best_root_cut_obj: f64::NEG_INFINITY,
+                cut_cache,
+                dual_archive,
+                conflict_graph: None,
+                block_proj_cert: None,
+                rins_fix_adapter: self.rins_fix_adapter,
+                red_budget: self.red_budget,
+            },
         }
     }
 }
@@ -480,14 +479,14 @@ pub(super) fn apply_tree_archived_rc_fixing(
         st.inc
             .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
     });
-    let old_lb = st.root_lb.clone();
-    let old_ub = st.root_ub.clone();
+    let old_lb = st.model.root_lb.clone();
+    let old_ub = st.model.root_ub.clone();
     let Ok(fixed) = apply_archived_root_rc_to_bounds(
         &st.root_red.dual_archive,
-        (st.root_red.model_generation, &st.map),
+        (st.root_red.model_generation, &st.model.map),
         (inc_min, st.inc.min_obj_offset()),
-        &mut st.root_lb,
-        &mut st.root_ub,
+        &mut st.model.root_lb,
+        &mut st.model.root_ub,
         dbg_better,
     ) else {
         fathom_tree_from_root_rc(st);
@@ -499,12 +498,12 @@ pub(super) fn apply_tree_archived_rc_fixing(
     st.metrics.telemetry.search.root_rc_fixings += fixed as u64;
     st.metrics.telemetry.search.root_rc_multi_dual_fixings += fixed as u64;
     st.invalidate_plunge_cache();
-    let prop_ok = st.fbbt.propagate_all_with_conflicts(
-        &st.reduced,
-        &st.lp_epoch.lp,
-        &mut st.root_lb,
-        &mut st.root_ub,
-        &mut st.conflicts,
+    let prop_ok = st.prop.fbbt.propagate_all_with_conflicts(
+        &st.model.reduced,
+        &st.cuts.lp_epoch.lp,
+        &mut st.model.root_lb,
+        &mut st.model.root_ub,
+        &mut st.prop.conflicts,
     );
     if !prop_ok {
         paranoia_assert_node_not_pruned(dbg_better.is_some(), "tree_archived_rc_fbbt_pruned");
@@ -518,35 +517,28 @@ pub(super) fn apply_tree_archived_rc_fixing(
 }
 
 fn notify_root_rc_fixes(st: &mut TreeState<'_, '_>, old_lb: &[f64], old_ub: &[f64]) {
-    for j in 0..st.root_lb.len() {
-        if (st.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
-            || (st.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
+    for j in 0..st.model.root_lb.len() {
+        if (st.model.root_lb[j] - old_lb[j]).abs() > BOUND_TOL
+            || (st.model.root_ub[j] - old_ub[j]).abs() > BOUND_TOL
         {
-            st.conflicts.notify_root_fix(j, &st.root_lb, &st.root_ub);
+            st.prop
+                .conflicts
+                .notify_root_fix(j, &st.model.root_lb, &st.model.root_ub);
             if !is_var_fixed(old_lb[j], old_ub[j])
-                && is_var_fixed(st.root_lb[j], st.root_ub[j])
+                && is_var_fixed(st.model.root_lb[j], st.model.root_ub[j])
                 && matches!(
-                    st.reduced.vars[j].var_type,
+                    st.model.reduced.vars[j].var_type,
                     VarType::Binary | VarType::Integer
                 )
             {
-                st.global_unit_fixings += 1;
+                st.prop.global_unit_fixings += 1;
             }
         }
     }
 }
 
 fn fathom_tree_from_root_rc(st: &mut TreeState<'_, '_>) {
-    let rem = st.total_open_nodes() as u64 + st.unresolved_nodes.len() as u64;
-    st.metrics
-        .telemetry
-        .search
-        .record_bound_prune(crate::stats::BoundPruneSite::Other, rem.max(1));
-    st.metrics.telemetry.search.unresolved_nodes_fathomed += st.unresolved_nodes.len() as u64;
-    st.clear_all_open_nodes();
-    st.unresolved_nodes.clear();
-    st.pruned_tree_weight = 1.0;
-    st.obj_prop.root_proven_optimal = true;
+    st.fathom_tree_at_root();
 }
 
 pub(super) enum EarlyTreeReduction {
@@ -556,17 +548,18 @@ pub(super) enum EarlyTreeReduction {
 }
 
 fn early_tree_counts(st: &TreeState<'_, '_>) -> RootFixCounts {
+    let r = &st.root_red;
     RootFixCounts {
-        initial_unfixed_vars: st.root_red.initial_unfixed_vars,
-        initial_unfixed_ints: st.root_red.initial_unfixed_ints,
-        all_fixed: st
-            .root_red
+        initial_unfixed_vars: r.initial_unfixed_vars,
+        initial_unfixed_ints: r.initial_unfixed_ints,
+        all_fixed: r
             .initial_unfixed_vars
-            .saturating_sub(count_unfixed_all(&st.root_lb, &st.root_ub)),
-        int_fixed: st
-            .root_red
-            .initial_unfixed_ints
-            .saturating_sub(count_unfixed_int(&st.int_vars, &st.root_lb, &st.root_ub)),
+            .saturating_sub(count_unfixed_all(&st.model.root_lb, &st.model.root_ub)),
+        int_fixed: r.initial_unfixed_ints.saturating_sub(count_unfixed_int(
+            &st.model.int_vars,
+            &st.model.root_lb,
+            &st.model.root_ub,
+        )),
         bounds_tightened: 0,
     }
 }
@@ -575,12 +568,9 @@ pub(super) fn try_early_tree_root_reduction(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
 ) -> EarlyTreeReduction {
-    let over_cap = st
-        .root_red
-        .work_cap
-        .is_some_and(|cap| st.root_red.work_used >= cap);
+    let over_cap = st.root_red.red_budget.is_exhausted();
     if !env.config.allows_submip()
-        || st.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
+        || st.ctrl.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
         || st.root_red.restarts_done >= MAX_ROOT_RESTARTS
         || over_cap
         || !can_safely_restart(st)
@@ -600,10 +590,10 @@ pub(super) fn try_early_tree_root_reduction(
 
     let rp_mark = ProfileMark::start();
     let work_before = crate::work::current();
-    let mut tightened = st.reduced.clone();
+    let mut tightened = st.model.reduced.clone();
     for j in 0..tightened.num_vars() {
-        tightened.vars[j].lb = st.root_lb[j];
-        tightened.vars[j].ub = st.root_ub[j];
+        tightened.vars[j].lb = st.model.root_lb[j];
+        tightened.vars[j].ub = st.model.root_ub[j];
     }
     let sub_dbg = env
         .debug_sol
@@ -611,32 +601,29 @@ pub(super) fn try_early_tree_root_reduction(
             st.inc
                 .debug_sol_is_strictly_better(d.min_obj(env.orig_problem))
         })
-        .map(|d| d.project(&st.map.reduced_to_orig));
+        .map(|d| d.project(&st.model.map.reduced_to_orig));
     let mut re_toggles = env.config.toggles.clone();
     re_toggles.disable(Component::BlockProjection);
     re_toggles.disable(Component::AssignmentPricing);
     let repre_work_cap =
-        root_represolve_work_cap(st.root_red.root_lp_work, st.lp_epoch.lp.row_vals.len());
+        root_represolve_work_cap(st.root_red.root_lp_work, st.cuts.lp_epoch.lp.row_vals.len());
     let repre_budget = env
         .budget
         .sub_budget_with_work(f64::INFINITY, repre_work_cap);
     let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), repre_budget, &re_toggles);
-    let work_used = st
-        .root_red
-        .work_used
-        .saturating_add(crate::work::current().saturating_sub(work_before));
-    st.root_red.work_used = work_used;
+    st.root_red
+        .red_budget
+        .add_used(crate::work::current().saturating_sub(work_before));
     st.metrics
         .profiler
         .record(ProfileComponent::RootRestartPresolve, rp_mark);
-    build_early_tree_outcome(env, st, re_pre, work_used)
+    build_early_tree_outcome(env, st, re_pre)
 }
 
 fn build_early_tree_outcome(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     re_pre: PresolveOutput,
-    work_used: u64,
 ) -> EarlyTreeReduction {
     match re_pre.status {
         PresolveStatus::Infeasible => {
@@ -645,7 +632,7 @@ fn build_early_tree_outcome(
         }
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
-                let orig_vals = st.map.unmap_solution(&sub_sol);
+                let orig_vals = st.model.map.unmap_solution(&sub_sol);
                 st.inc.try_accept(
                     env.orig_problem,
                     orig_vals,
@@ -659,33 +646,34 @@ fn build_early_tree_outcome(
             EarlyTreeReduction::TreeFathomed
         }
         PresolveStatus::Reduced => {
-            let (old_v, new_v) = (st.reduced.num_vars(), re_pre.reduced.num_vars());
-            let (old_r, new_r) = (st.reduced.num_rows(), re_pre.reduced.num_rows());
+            let (old_v, new_v) = (st.model.reduced.num_vars(), re_pre.reduced.num_vars());
+            let (old_r, new_r) = (st.model.reduced.num_rows(), re_pre.reduced.num_rows());
             if !should_accept_represolve(old_v, new_v, old_r, new_r, false) {
-                st.root_red.initial_unfixed_vars = count_unfixed_all(&st.root_lb, &st.root_ub);
+                st.root_red.initial_unfixed_vars =
+                    count_unfixed_all(&st.model.root_lb, &st.model.root_ub);
                 st.root_red.initial_unfixed_ints =
-                    count_unfixed_int(&st.int_vars, &st.root_lb, &st.root_ub);
+                    count_unfixed_int(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
                 return EarlyTreeReduction::Proceed;
             }
-            let new_map = st.map.compose(&re_pre.map);
-            let next_dbg = remap_early_tree_debug_sol(env.debug_sol, &st.map, &new_map, &re_pre);
+            let new_map = st.model.map.compose(&re_pre.map);
+            let next_dbg =
+                remap_early_tree_debug_sol(env.debug_sol, &st.model.map, &new_map, &re_pre);
             let cur_dual = st.current_dual_bound(None);
             let valid_dual = st.inc.min_obj().map_or(cur_dual, |bm| cur_dual.min(bm));
             let next_dual = if valid_dual.is_finite() {
-                st.root_min_dual.max(valid_dual)
+                st.br.root_min_dual.max(valid_dual)
             } else {
-                st.root_min_dual
+                st.br.root_min_dual
             };
-            st.metrics
-                .telemetry
-                .lp
-                .merge(&st.lp_solver.take_telemetry());
+            st.metrics.drain_lp(&mut st.cuts.lp_solver);
             st.metrics.telemetry.search.root_restarts += 1;
             st.metrics.telemetry.search.root_restart_cols_removed += (old_v - new_v) as u64;
             EarlyTreeReduction::Restart(Box::new(RootResumeState {
-                reduced: re_pre.reduced,
-                map: new_map,
-                init_conflicts: re_pre.binary_conflicts,
+                model: RootModel {
+                    reduced: re_pre.reduced,
+                    map: new_map,
+                    init_conflicts: re_pre.binary_conflicts,
+                },
                 inc: std::mem::take(&mut st.inc),
                 metrics: st.metrics.clone(),
                 root_min_dual: next_dual,
@@ -693,9 +681,8 @@ fn build_early_tree_outcome(
                 model_generation: st.root_red.model_generation.wrapping_add(1),
                 rins_fix_adapter: st.heur.rins_fix_adapter,
                 restart_idx: st.root_red.restarts_done + 1,
-                work_used,
-                work_cap: st.root_red.work_cap,
-                carried_nodes: st.nodes_processed,
+                red_budget: st.root_red.red_budget,
+                carried_nodes: st.ctrl.nodes_processed,
             }))
         }
     }
@@ -949,7 +936,11 @@ pub(super) fn run_root_lp_probing(
     if cands.is_empty() {
         return Ok(0);
     }
-    let Some(snap) = iter.lp_solver.capture_probe_snapshot(&iter.root_sol.basis) else {
+    let Some(snap) = iter
+        .aux
+        .lp_solver
+        .capture_probe_snapshot(&iter.root_sol.basis)
+    else {
         return Ok(0);
     };
 
@@ -978,7 +969,7 @@ pub(super) fn run_root_lp_probing(
     let (prop_lb, prop_ub) = prop_bounds;
     let (fixed, fathomed) = run_probe_loop(
         &p_env,
-        &mut iter.lp_solver,
+        &mut iter.aux.lp_solver,
         fbbt,
         (prop_lb, prop_ub),
         &mut st.metrics.lp_iters,
@@ -986,11 +977,8 @@ pub(super) fn run_root_lp_probing(
         (rc_pass, work_deadline),
     );
 
-    iter.lp_solver.restore_probe_snapshot(&snap);
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lp_solver.take_telemetry());
+    iter.aux.lp_solver.restore_probe_snapshot(&snap);
+    st.metrics.drain_lp(&mut iter.aux.lp_solver);
 
     if fathomed {
         st.metrics
@@ -1142,12 +1130,9 @@ mod tests {
     #[test]
     fn cutoff_infeasible_root_restart_returns_optimal_incumbent_under_paranoia() {
         use crate::budget::Budget;
-        use crate::cuts::RootCutCache;
         use crate::lp::LpMethod;
         use crate::paranoia::DebugSolution;
         use crate::presolve::PresolveMap;
-        use crate::search::root_dual_archive::RootDualArchive;
-        use crate::search::submip::FixRateAdapter;
         use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
         use crate::search::types::SearchConfig;
         use crate::stats::SolveStatus;
@@ -1191,6 +1176,9 @@ mod tests {
             env.budget,
             &mut trace
         ));
+        let mut cut = RootCutDualState::new(true, None);
+        cut.root_rc_fixed_any = true;
+        cut.red_budget.set_cap(100_000_000);
         let mut st = RootState {
             reduced: orig.clone(),
             map: PresolveMap {
@@ -1203,20 +1191,13 @@ mod tests {
             inc,
             metrics: SearchMetrics::start(),
             trace: &mut trace,
-            root_min_dual: 10.0,
-            reduced_obj_lattice: None,
-            certified_root_min_dual: None,
-            best_root_cut_obj: f64::NEG_INFINITY,
+            dual: crate::search::root::RootDualState {
+                min_dual: 10.0,
+                obj_lattice: None,
+                certified_min_dual: None,
+            },
             debug_sol: Some(dbg.clone()),
-            root_rc_fixed_any: true,
-            model_generation: 0,
-            cut_cache: RootCutCache::default(),
-            dual_archive: RootDualArchive::new(true),
-            conflict_graph: None,
-            rins_fix_adapter: FixRateAdapter::default(),
-            block_proj_cert: None,
-            root_reduction_work_used: 0,
-            root_reduction_work_cap: Some(100_000_000),
+            cut,
         };
         let counts = RootFixCounts {
             initial_unfixed_vars: n,

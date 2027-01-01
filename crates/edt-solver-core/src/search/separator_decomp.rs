@@ -1,18 +1,18 @@
 use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
 use crate::lp::LpProblem;
-use crate::problem::MipProblem;
 use crate::reformulate::lattice::detect_exact_obj_lattice;
-use crate::reformulate::rational::Rat128;
-use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::root::{RootEnv, RootState};
-use crate::search::root_lp::finish_root_infeasible;
 use crate::search::separator_detect::{
     CertEdge, CertVertex, ColoringModel, NonKColorableCert, VerifiedColorBound,
     extract_coloring_model, passes_cheap_screen, verify_non_k_colorable_certificate,
 };
-use crate::search::types::{ObjLattice, SearchOutput, round_min_dual_to_lattice};
-use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, TraceEvent};
+use crate::search::target_reform::{
+    check_paranoia_infeasible, finish_pre_lp_reform_call, lift_exact_bound_to_min_f64,
+    record_certified_root_dual,
+};
+use crate::search::types::SearchOutput;
+use crate::stats::HeurPhase;
 use crate::toggles::Component;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, VecDeque};
@@ -674,31 +674,6 @@ fn run_primal_coloring(
     improved
 }
 
-fn exact_bound_to_min_f64(
-    exact_min: Rat128,
-    reduced: &MipProblem,
-    reduced_lattice: Option<ObjLattice>,
-    lattice_enabled: bool,
-) -> f64 {
-    let lifted = if lattice_enabled {
-        detect_exact_obj_lattice(reduced)
-            .and_then(|lat| {
-                exact_min.ceil_to_lattice(
-                    Rat128::from_f64_exact(lat.step)?,
-                    Rat128::from_f64_exact(lat.offset)?,
-                )
-            })
-            .unwrap_or(exact_min)
-    } else {
-        exact_min
-    };
-    if lattice_enabled {
-        round_min_dual_to_lattice(lifted.to_f64_down(), reduced_lattice)
-    } else {
-        lifted.to_f64_down()
-    }
-}
-
 enum DualStepOutcome {
     ProvenInfeasible,
     CertifiedLowerBound,
@@ -738,41 +713,27 @@ fn prove_blocks_non_k_colorable(
                     sub_budget,
                 ) {
                     Some(VerifiedColorBound::Infeasible) => {
-                        if let Some(dbg) = st.debug_sol.as_ref()
-                            && st
-                                .inc
-                                .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-                        {
-                            paranoia_assert_node_not_pruned(true, "separator_decomp_infeasible");
-                        }
+                        check_paranoia_infeasible(env, st, "separator_decomp_infeasible");
                         return DualStepOutcome::ProvenInfeasible;
                     }
                     Some(VerifiedColorBound::LowerBound {
                         exact_min_bound, ..
                     }) => {
-                        let cert_min = exact_bound_to_min_f64(
+                        let lat_on = env.config.toggles.is_enabled(Component::Lattice);
+                        let cert_min = lift_exact_bound_to_min_f64(
                             exact_min_bound,
-                            &st.reduced,
-                            st.reduced_obj_lattice,
-                            env.config.toggles.is_enabled(Component::Lattice),
+                            lat_on
+                                .then(|| detect_exact_obj_lattice(&st.reduced))
+                                .flatten(),
+                            st.dual.obj_lattice,
+                            lat_on,
                         );
-                        if cert_min.is_finite() {
-                            st.root_min_dual = st.root_min_dual.max(cert_min);
-                            st.certified_root_min_dual = Some(
-                                st.certified_root_min_dual
-                                    .map_or(cert_min, |p| p.max(cert_min)),
-                            );
-                            if let Some(dbg) = st.debug_sol.as_ref()
-                                && st
-                                    .inc
-                                    .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-                            {
-                                dbg.check_min_dual(
-                                    env.orig_problem,
-                                    cert_min,
-                                    "separator_decomp_certified_dual",
-                                );
-                            }
+                        if record_certified_root_dual(
+                            env,
+                            st,
+                            cert_min,
+                            "separator_decomp_certified_dual",
+                        ) {
                             return DualStepOutcome::CertifiedLowerBound;
                         }
                     }
@@ -820,7 +781,7 @@ fn run_dual_coloring_loop(
             DualStepOutcome::ProvenInfeasible => return true,
             DualStepOutcome::CertifiedLowerBound => trial_k += 1,
             DualStepOutcome::NoProof
-                if !fixed_feas && trial_k > 1 && st.certified_root_min_dual.is_none() =>
+                if !fixed_feas && trial_k > 1 && st.dual.certified_min_dual.is_none() =>
             {
                 trial_k = 1;
             }
@@ -859,58 +820,13 @@ pub(super) fn run_pre_lp_separator_decomp(
     let improved =
         env.config.enable_heuristics && run_primal_coloring(env, st, &model, &blocks, sub_budget);
     let proven_infeas = run_dual_coloring_loop(env, st, &model, &blocks, sub_budget);
-
-    let (dt, work_used) = (
-        t0.elapsed_s(),
-        crate::work::current().saturating_sub(work_before),
-    );
-    st.metrics.heuristics_s += dt;
-    st.metrics.telemetry.record_heur_call(
-        HeurCallRecord {
-            termination: None,
-            phase: HeurPhase::PreLp,
-            component: Component::SeparatorDecomp.as_str().to_string(),
-            work_before,
-            work_used,
-            lp_iters_used: 0,
-            fixing_rate_pct: None,
-            compact_vars: 0,
-            compact_nnz: 0,
-            outcome: if proven_infeas {
-                HeurOutcome::Infeasible
-            } else if improved {
-                HeurOutcome::Improved
-            } else {
-                HeurOutcome::NoSolution
-            },
-            primal_before,
-            primal_after: st.inc.orig_obj(),
-            dual_bound: None,
-            pruned_tree_weight: 0.0,
-        },
-        improved,
-        dt,
-    );
-    if proven_infeas {
-        return Some(finish_root_infeasible(st, 0));
-    }
-    if st.is_certified_root_optimal() {
-        if let (Some(inc_min), Some(cert_dual)) =
-            (st.inc.verified_min_obj(), st.certified_root_min_dual)
-        {
-            let dual_min = cert_dual.min(inc_min);
-            let dual_orig = lean_lp.to_orig_obj(dual_min);
-            st.metrics.telemetry.root_lp_bound = Some(dual_orig);
-            st.metrics.telemetry.search.root_bound_before_cuts = Some(dual_orig);
-            st.metrics.telemetry.search.root_bound_after_cuts = Some(dual_orig);
-            st.trace.seed_dual_bound(dual_min);
-            st.trace.push(TraceEvent::RootBound {
-                dual_bound: dual_orig,
-                elapsed_s: env.budget.elapsed_secs(),
-                work_units: crate::work::current(),
-            });
-        }
-        return Some(st.finish_root_bound_closed(lean_lp, env.budget, true));
-    }
-    None
+    finish_pre_lp_reform_call(
+        env,
+        st,
+        lean_lp,
+        HeurPhase::PreLp,
+        Component::SeparatorDecomp,
+        (work_before, t0, primal_before),
+        (proven_infeas, improved),
+    )
 }

@@ -51,7 +51,7 @@ pub(super) fn solve_root_lp_dispatch(
         let (mut solver, sol, central_pt) =
             solve_lp_barrier_with_crossover_and_point(lean_lp, &cfg, &mut st.metrics.profiler);
         st.metrics.lp_iters += sol.iters;
-        st.metrics.telemetry.lp.merge(&solver.take_telemetry());
+        st.metrics.drain_lp(&mut solver);
         return (solver, sol, central_pt);
     }
 
@@ -116,7 +116,7 @@ fn run_cancellable_dual(
     let mut total_iters = 0u64;
     let mut telemetry = LpTelemetry::default();
     let mut profiler = ComponentProfiler::default();
-    let (mut solver, mut sol) = {
+    let (mut solver, sol) = {
         let _collect = WorkCollect::new(&mut work_units);
         let mark = ProfileMark::start();
         let mut s = DualSimplexSolver::new(lp, true);
@@ -163,7 +163,6 @@ fn run_cancellable_dual(
     if is_conclusive(sol.status) {
         cancel.store(true, Ordering::Release);
     }
-    let _ = &mut sol;
     RaceResult {
         solver,
         sol,
@@ -312,7 +311,11 @@ pub(super) fn resolve_unbounded_root_lp(
     st.metrics.telemetry.lp.merge(&feas_out.telemetry.lp);
     let total_nodes = 1 + feas_out.nodes;
     let resolved_status = match feas_out.status {
-        SolveStatus::Infeasible => SolveStatus::Infeasible,
+        s @ (SolveStatus::Infeasible
+        | SolveStatus::Interrupted
+        | SolveStatus::NodeLimit
+        | SolveStatus::IterationLimit
+        | SolveStatus::WorkLimit) => s,
         SolveStatus::Optimal
             if feas_out
                 .solution
@@ -321,10 +324,6 @@ pub(super) fn resolve_unbounded_root_lp(
         {
             SolveStatus::Unbounded
         }
-        SolveStatus::Interrupted => SolveStatus::Interrupted,
-        SolveStatus::NodeLimit => SolveStatus::NodeLimit,
-        SolveStatus::IterationLimit => SolveStatus::IterationLimit,
-        SolveStatus::WorkLimit => SolveStatus::WorkLimit,
         SolveStatus::Optimal
         | SolveStatus::Unbounded
         | SolveStatus::TimeLimit
@@ -348,14 +347,28 @@ pub(super) fn resolve_unbounded_root_lp(
     )
 }
 
+fn finish_root_out(
+    st: &mut RootState<'_, '_>,
+    status: SolveStatus,
+    pb: Option<f64>,
+    db: Option<f64>,
+    sol: Option<Vec<f64>>,
+) -> Box<SearchOutput> {
+    Box::new(
+        st.metrics
+            .clone()
+            .finish(status, pb, db, sol, 1, st.trace.events()),
+    )
+}
+
 pub(super) fn finish_root_lp_stopped(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
     root_sol: &LpSolution,
 ) -> Box<SearchOutput> {
-    let db = if st.root_min_dual.is_finite() {
-        Some(lp.to_orig_obj(st.root_min_dual))
+    let db = if st.dual.min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.dual.min_dual))
     } else {
         root_sol
             .safe_dual_bound
@@ -376,11 +389,7 @@ pub(super) fn finish_root_lp_stopped(
         SolveStatus::TimeLimit
     };
     let (pb, sol) = st.inc.take_verified();
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, pb, db, sol, 1, st.trace.events()),
-    )
+    finish_root_out(st, status, pb, db, sol)
 }
 
 pub(super) fn finish_root_infeasible(
@@ -390,17 +399,13 @@ pub(super) fn finish_root_infeasible(
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     let (status, pb, db, sol) =
-        if (restart_idx > 0 || st.root_rc_fixed_any) && st.inc.has_verified_solution() {
+        if (restart_idx > 0 || st.cut.root_rc_fixed_any) && st.inc.has_verified_solution() {
             let (pb, sol) = st.inc.take_verified();
             (SolveStatus::Optimal, pb, pb, sol)
         } else {
             (SolveStatus::Infeasible, None, None, None)
         };
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, pb, db, sol, 1, st.trace.events()),
-    )
+    finish_root_out(st, status, pb, db, sol)
 }
 
 pub(super) fn finish_root_bound_closed_impl(
@@ -412,10 +417,10 @@ pub(super) fn finish_root_bound_closed_impl(
     let cert_opt = st.is_certified_root_optimal();
     if cert_opt
         && let (Some(inc_min), Some(cert_dual)) =
-            (st.inc.verified_min_obj(), st.certified_root_min_dual)
+            (st.inc.verified_min_obj(), st.dual.certified_min_dual)
     {
         let rec_dual = cert_dual.min(inc_min);
-        if rec_dual > st.root_min_dual {
+        if rec_dual > st.dual.min_dual {
             st.trace.record_dual_bound(
                 0,
                 rec_dual,
@@ -424,15 +429,14 @@ pub(super) fn finish_root_bound_closed_impl(
             );
         }
     }
-    st.metrics
-        .telemetry
-        .search
-        .record_bound_prune(crate::stats::BoundPruneSite::LpOpt, 1);
-    st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+    let s = &mut st.metrics.telemetry.search;
+    s.record_bound_prune(crate::stats::BoundPruneSite::LpOpt, 1);
+    s.pruned_tree_weight = 1.0;
     let status = st.inc.fathomed_status();
     let proven_min = st.inc.verified_min_obj().map(|inc_min| {
-        st.root_min_dual
-            .max(st.certified_root_min_dual.unwrap_or(f64::NEG_INFINITY))
+        st.dual
+            .min_dual
+            .max(st.dual.certified_min_dual.unwrap_or(f64::NEG_INFINITY))
             .min(inc_min)
     });
     let (pb, sol) = st.inc.take_verified();
@@ -443,11 +447,7 @@ pub(super) fn finish_root_bound_closed_impl(
             .filter(|v| v.is_finite())
             .map_or(pb, |v| Some(lp.to_orig_obj(v)))
     };
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, pb, db, sol, 1, st.trace.events()),
-    )
+    finish_root_out(st, status, pb, db, sol)
 }
 
 pub(super) fn finish_root_dual_cutoff(
@@ -455,19 +455,18 @@ pub(super) fn finish_root_dual_cutoff(
     lp: &LpProblem,
     sol: &LpSolution,
 ) -> Box<SearchOutput> {
-    st.metrics
-        .telemetry
-        .search
-        .record_bound_prune(crate::stats::BoundPruneSite::LpCutoff, 1);
+    let s = &mut st.metrics.telemetry.search;
+    s.record_bound_prune(crate::stats::BoundPruneSite::LpCutoff, 1);
     if st.inc.primal_bound().is_some() {
-        st.metrics.telemetry.search.pruned_tree_weight = 1.0;
+        s.pruned_tree_weight = 1.0;
         let status = st.inc.fathomed_status();
         let sol_min_db = sol
             .safe_dual_bound
             .map_or(f64::NEG_INFINITY, |d| d.to_min(lp.orig_sense).value());
         let proven_min = st.inc.verified_min_obj().map(|inc_min| {
-            st.root_min_dual
-                .max(st.certified_root_min_dual.unwrap_or(f64::NEG_INFINITY))
+            st.dual
+                .min_dual
+                .max(st.dual.certified_min_dual.unwrap_or(f64::NEG_INFINITY))
                 .max(sol_min_db)
                 .min(inc_min)
         });
@@ -475,14 +474,10 @@ pub(super) fn finish_root_dual_cutoff(
         let db = proven_min
             .filter(|v| v.is_finite())
             .map_or(pb, |v| Some(lp.to_orig_obj(v)));
-        return Box::new(
-            st.metrics
-                .clone()
-                .finish(status, pb, db, sol_vec, 1, st.trace.events()),
-        );
+        return finish_root_out(st, status, pb, db, sol_vec);
     }
-    let db = if st.root_min_dual.is_finite() {
-        Some(lp.to_orig_obj(st.root_min_dual))
+    let db = if st.dual.min_dual.is_finite() {
+        Some(lp.to_orig_obj(st.dual.min_dual))
     } else {
         sol.safe_dual_bound.map(crate::types::ExactLpDual::value)
     };
@@ -491,11 +486,7 @@ pub(super) fn finish_root_dual_cutoff(
     } else {
         SolveStatus::TimeLimit
     };
-    Box::new(
-        st.metrics
-            .clone()
-            .finish(status, None, db, None, 1, st.trace.events()),
-    )
+    finish_root_out(st, status, None, db, None)
 }
 
 const BLOCK_PROJ_PRICE_MAX_DEN: i128 = 1_000_000;
@@ -578,7 +569,7 @@ pub(super) fn apply_block_proj_checked_bound(
     lp: &LpProblem,
     root_sol: &LpSolution,
 ) -> Option<Box<SearchOutput>> {
-    let cert = st.block_proj_cert.as_deref()?;
+    let cert = st.cut.block_proj_cert.as_deref()?;
     let scale_step = cert.obj_scale.map_or(1.0, |(s, _)| s);
     let mut proposed = Vec::new();
     for (lp_r, &y_scaled) in root_sol.row_duals.iter().enumerate() {
@@ -605,18 +596,8 @@ pub(super) fn apply_block_proj_checked_bound(
     if !cert_min.is_finite() {
         return None;
     }
-    st.root_min_dual = st.root_min_dual.max(cert_min);
-    st.certified_root_min_dual = Some(
-        st.certified_root_min_dual
-            .map_or(cert_min, |prev| prev.max(cert_min)),
-    );
-    if let Some(dbg) = st.debug_sol.as_ref()
-        && st
-            .inc
-            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-    {
-        dbg.check_min_dual(env.orig_problem, cert_min, "block_proj_checked_price_bound");
-    }
+    st.dual.min_dual = st.dual.min_dual.max(cert_min);
+    st.record_certified_min_dual(env, cert_min, "block_proj_checked_price_bound");
     st.is_certified_root_optimal()
         .then(|| st.finish_root_bound_closed(lp, env.budget, true))
 }
@@ -628,12 +609,7 @@ pub(super) fn fallback_post_cut_lp_solve(
 ) -> (DualSimplexSolver, LpSolution) {
     let lp_mark = ProfileMark::start();
     let mut solver = DualSimplexSolver::new(&iter.lp, true);
-    let cfg = LpConfig {
-        max_iters: env.budget.global_remaining_lp_iters(st.metrics.lp_iters),
-        time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
-        seed: env.config.seed,
-        ..LpConfig::default()
-    };
+    let cfg = root_lp_config(env.budget, st.metrics.lp_iters, env.config.seed, None);
     let sol = solver.solve_with_bounds(
         &iter.lp.col_lb,
         &iter.lp.col_ub,
@@ -644,7 +620,7 @@ pub(super) fn fallback_post_cut_lp_solve(
         .profiler
         .record_lp_split(ProfileComponent::CutLpResolve, lp_mark, &sol.telemetry);
     st.metrics.lp_iters += sol.iters;
-    st.metrics.telemetry.lp.merge(&solver.take_telemetry());
+    st.metrics.drain_lp(&mut solver);
     (solver, sol)
 }
 

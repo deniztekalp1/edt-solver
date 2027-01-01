@@ -89,20 +89,15 @@ impl RestartState {
         cur_dual: f64,
         pruned_tree_weight: f64,
     ) -> bool {
-        if self.restarts_done >= MAX_SEARCH_RESTARTS {
-            return false;
-        }
-        if !(RESTART_MIN_NODES..=RESTART_MAX_NODES).contains(&nodes_processed) {
-            return false;
-        }
-        if !pruned_tree_weight.is_finite() || pruned_tree_weight >= RESTART_MAX_PRUNED_WEIGHT {
-            return false;
-        }
-        if self.restarts_done > 0
-            && nodes_processed
-                < self
-                    .last_restart_nodes
-                    .saturating_add(self.min_spacing_for_next())
+        if self.restarts_done >= MAX_SEARCH_RESTARTS
+            || !(RESTART_MIN_NODES..=RESTART_MAX_NODES).contains(&nodes_processed)
+            || !pruned_tree_weight.is_finite()
+            || pruned_tree_weight >= RESTART_MAX_PRUNED_WEIGHT
+            || (self.restarts_done > 0
+                && nodes_processed
+                    < self
+                        .last_restart_nodes
+                        .saturating_add(self.min_spacing_for_next()))
         {
             return false;
         }
@@ -155,14 +150,14 @@ pub(super) fn maybe_run_search_restart(
     if !env.config.toggles.is_enabled(Component::Restarts) || !can_safely_restart(st) {
         return RestartExec::NoRestart;
     }
-    let cur_unfixed = count_unfixed_ints(&st.int_vars, &st.root_lb, &st.root_ub);
+    let cur_unfixed = count_unfixed_ints(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
     let cur_dual = st.current_dual_bound(None);
-    if !st.restart.should_restart(
-        st.nodes_processed,
+    if !st.br.restart.should_restart(
+        st.ctrl.nodes_processed,
         cur_unfixed,
-        st.conflicts.total_learned(),
+        st.prop.conflicts.total_learned(),
         cur_dual,
-        st.pruned_tree_weight,
+        st.ctrl.pruned_tree_weight,
     ) {
         return RestartExec::NoRestart;
     }
@@ -170,10 +165,10 @@ pub(super) fn maybe_run_search_restart(
 }
 
 pub(super) fn can_safely_restart(st: &TreeState<'_, '_>) -> bool {
-    !st.incomplete
-        && !st.worker_failed
-        && st.unresolved_nodes.is_empty()
-        && st.lost_node_min_dual.is_none()
+    !st.ctrl.incomplete
+        && !st.ctrl.worker_failed
+        && st.ctrl.unresolved_nodes.is_empty()
+        && st.ctrl.lost_node_min_dual.is_none()
         && st.total_open_nodes() >= 2
 }
 
@@ -186,22 +181,20 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     st.invalidate_plunge_cache();
     let cur_dual = st.current_dual_bound(None);
     if st.inc.bound_fathoms(cur_dual) {
-        st.metrics.telemetry.search.record_bound_prune(
-            crate::stats::BoundPruneSite::Queue,
-            st.total_open_nodes() as u64,
-        );
-        st.pruned_tree_weight = 1.0;
+        let open = st.total_open_nodes() as u64;
+        st.record_bound_prune(crate::stats::BoundPruneSite::Queue, open);
+        st.ctrl.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
 
     let prop_mark = ProfileMark::start();
-    let prop_ok = st.fbbt.propagate_all_with_conflicts(
-        &st.reduced,
-        &st.lp_epoch.lp,
-        &mut st.root_lb,
-        &mut st.root_ub,
-        &mut st.conflicts,
+    let prop_ok = st.prop.fbbt.propagate_all_with_conflicts(
+        &st.model.reduced,
+        &st.cuts.lp_epoch.lp,
+        &mut st.model.root_lb,
+        &mut st.model.root_ub,
+        &mut st.prop.conflicts,
     );
     st.metrics
         .profiler
@@ -213,7 +206,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         });
         paranoia_assert_node_not_pruned(dbg_better, "search_restart_root_fbbt_infeasible");
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-        st.pruned_tree_weight = 1.0;
+        st.ctrl.pruned_tree_weight = 1.0;
         st.clear_all_open_nodes();
         return RestartExec::TreeFinished;
     }
@@ -222,12 +215,9 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
         return RestartExec::TreeFinished;
     }
 
-    let valid_dual = match st.inc.min_obj() {
-        Some(bm) => cur_dual.min(bm),
-        None => cur_dual,
-    };
+    let valid_dual = st.inc.min_obj().map_or(cur_dual, |bm| cur_dual.min(bm));
     if valid_dual.is_finite() {
-        st.root_min_dual = st.root_min_dual.max(valid_dual);
+        st.br.root_min_dual = st.br.root_min_dual.max(valid_dual);
     }
 
     if let Some(dbg) = env.debug_sol {
@@ -236,38 +226,38 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
             .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem));
         if dbg_better {
             dbg.check_reduced_bounds(
-                &st.map.reduced_to_orig,
-                &st.root_lb,
-                &st.root_ub,
+                &st.model.map.reduced_to_orig,
+                &st.model.root_lb,
+                &st.model.root_ub,
                 "search_restart_root_bounds",
             );
-            if st.root_min_dual.is_finite() {
-                dbg.check_min_dual(env.orig_problem, st.root_min_dual, "search_restart_dual");
+            if st.br.root_min_dual.is_finite() {
+                dbg.check_min_dual(env.orig_problem, st.br.root_min_dual, "search_restart_dual");
             }
         }
     }
 
     st.clear_all_open_nodes();
-    st.pruned_tree_weight = 0.0;
+    st.ctrl.pruned_tree_weight = 0.0;
     push_domain_fixed_child(
         st,
         None,
         0,
-        (st.root_min_dual, st.root_min_dual),
-        st.root_basis.clone(),
+        (st.br.root_min_dual, st.br.root_min_dual),
+        st.cuts.root_basis.clone(),
         BoundChain::empty(),
         false,
     );
 
-    let new_unfixed = count_unfixed_ints(&st.int_vars, &st.root_lb, &st.root_ub);
-    st.restart.record_restart(
-        st.nodes_processed,
+    let new_unfixed = count_unfixed_ints(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
+    st.br.restart.record_restart(
+        st.ctrl.nodes_processed,
         new_unfixed,
-        st.conflicts.total_learned(),
-        st.root_min_dual,
+        st.prop.conflicts.total_learned(),
+        st.br.root_min_dual,
     );
-    st.tree_cuts.sep.on_restart(st.nodes_processed);
-    st.tree_cuts.fresh.on_restart(st.nodes_processed);
+    st.cuts.tree_cuts.sep.on_restart(st.ctrl.nodes_processed);
+    st.cuts.tree_cuts.fresh.on_restart(st.ctrl.nodes_processed);
     RestartExec::Restarted
 }
 
@@ -295,24 +285,24 @@ pub(super) fn select_tree_branch_decision(
     } else {
         env.config.enable_strong_branching
             && depth <= 12
-            && st.sb_lp_iters <= (st.metrics.lp_iters / 4) + 6_000
+            && st.br.sb_lp_iters <= (st.metrics.lp_iters / 4) + 6_000
     };
     let obj_cutoff = st.current_obj_cutoff(env);
     let (node_lb, node_ub) = if opts.is_root {
-        (&st.root_lb[..], &st.root_ub[..])
+        (&st.model.root_lb[..], &st.model.root_ub[..])
     } else {
-        (&st.node_lb[..], &st.node_ub[..])
+        (&st.buf.node_lb[..], &st.buf.node_ub[..])
     };
     select_branching_decision(
         &SoundBranchCtx {
             base: BranchCtx {
-                reduced: &st.reduced,
+                reduced: &st.model.reduced,
                 node_lb,
                 node_ub,
                 primal,
                 basis,
-                int_vars: &st.int_vars,
-                conflicts: &st.conflicts,
+                int_vars: &st.model.int_vars,
+                conflicts: &st.prop.conflicts,
                 parent_min_obj,
                 primal_bound: st.inc.primal_bound(),
                 min_obj_offset: st.inc.min_obj_offset(),
@@ -322,20 +312,20 @@ pub(super) fn select_tree_branch_decision(
                 threads: env.num_workers,
                 budget: env.budget,
             },
-            lp: &st.lp_epoch.lp,
+            lp: &st.cuts.lp_epoch.lp,
             obj_is_integral: env.obj_is_integral,
-            obj_prop: &st.obj_prop.model,
+            obj_prop: &st.prop.obj_prop.model,
             obj_cutoff,
             parent_cutoff_tightened: opts.parent_cutoff_tightened
-                || st.obj_prop.root_cutoff_tightened,
+                || st.prop.obj_prop.root_cutoff_tightened,
         },
         &mut SoundBranchMut {
-            lp_solver: &mut st.lp_solver,
-            sb_scratch: &mut st.sb_scratch,
-            pseudocosts: &mut st.pseudocosts,
-            pc_var: &mut st.pc_var,
+            lp_solver: &mut st.cuts.lp_solver,
+            sb_scratch: &mut st.buf.sb_scratch,
+            pseudocosts: &mut st.br.pseudocosts,
+            pc_var: &mut st.br.pc_var,
             lp_iters: &mut st.metrics.lp_iters,
-            sb_lp_iters: &mut st.sb_lp_iters,
+            sb_lp_iters: &mut st.br.sb_lp_iters,
             telemetry: &mut st.metrics.telemetry,
             profiler: &mut st.metrics.profiler,
         },
@@ -351,13 +341,13 @@ fn push_root_branch_pair(
     objs: (f64, Option<f64>, Option<f64>),
 ) {
     let (root_min_obj, down_cert_dual, up_cert_dual) = objs;
-    let active_cuts = Arc::clone(&st.lp_epoch.active_cuts);
+    let active_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
     let meta = BranchParentMeta {
         parent_id: NodeId(0),
         bvar,
         x_val: root_primal[bvar],
         depth: 0,
-        dual_bound: st.root_min_dual,
+        dual_bound: st.br.root_min_dual,
         parent_lp_obj: root_min_obj,
         basis: root_basis,
         active_cuts: &active_cuts,
@@ -367,7 +357,7 @@ fn push_root_branch_pair(
         &meta,
         &BoundChain::empty(),
         Vec::new(),
-        &mut st.next_node_id,
+        &mut st.ctrl.next_node_id,
     );
     left.dual_bound = left
         .dual_bound
@@ -377,12 +367,12 @@ fn push_root_branch_pair(
         .max(up_cert_dual.unwrap_or(f64::NEG_INFINITY));
     left.bound_changes =
         left.bound_changes
-            .extend_with(st.symmetry.orbital_fixings_for_zero_branch(
-                &st.reduced,
+            .extend_with(st.prop.symmetry.orbital_fixings_for_zero_branch(
+                &st.model.reduced,
                 bvar,
-                &st.root_lb,
-                &st.root_ub,
-                (env.debug_sol, &st.map.reduced_to_orig),
+                &st.model.root_lb,
+                &st.model.root_ub,
+                (env.debug_sol, &st.model.map.reduced_to_orig),
             ));
     st.push_open_node(left);
     st.push_open_node(right);
@@ -400,9 +390,9 @@ pub(super) fn seed_root_children(
     let dbg_in_root = debug_sol_in_node(
         env.debug_sol,
         env.orig_problem,
-        &st.map.reduced_to_orig,
+        &st.model.map.reduced_to_orig,
         st.inc.primal_bound(),
-        (&st.root_lb, &st.root_ub),
+        (&st.model.root_lb, &st.model.root_ub),
     );
     match select_tree_branch_decision(
         env,
@@ -451,14 +441,14 @@ pub(super) fn seed_root_children(
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
                 return false;
             }
-            let child_dual = st.root_min_dual.max(cert_dual.unwrap_or(f64::NEG_INFINITY));
+            let child_dual = st
+                .br
+                .root_min_dual
+                .max(cert_dual.unwrap_or(f64::NEG_INFINITY));
             if st.inc.bound_fathoms(child_dual) {
                 paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_domain_fixed_cutoff");
                 st.record_pruned_node_weight(0);
-                st.metrics
-                    .telemetry
-                    .search
-                    .record_bound_prune(crate::stats::BoundPruneSite::StrongBranch, 1);
+                st.record_bound_prune(crate::stats::BoundPruneSite::StrongBranch, 1);
                 return false;
             }
             st.record_pruned_node_weight(1);
@@ -482,17 +472,14 @@ pub(super) fn seed_root_children(
             paranoia_assert_node_not_pruned(dbg_in_root, "root_sb_both_pruned");
             st.record_pruned_node_weight(0);
             if from_cutoff {
-                st.metrics
-                    .telemetry
-                    .search
-                    .record_bound_prune(crate::stats::BoundPruneSite::StrongBranch, 1);
+                st.record_bound_prune(crate::stats::BoundPruneSite::StrongBranch, 1);
             } else {
                 st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
             }
             false
         }
         BranchDecision::AllIntegral => {
-            st.record_unresolved_dual_node(NodeId(0), 0, st.root_min_dual);
+            st.record_unresolved_dual_node(NodeId(0), 0, st.br.root_min_dual);
             false
         }
     }
@@ -508,7 +495,7 @@ pub(super) fn push_serial_branch_children(
     cert_duals: (Option<f64>, Option<f64>),
 ) {
     let (mut left, mut right) =
-        make_branch_children(meta, parent_chain, extra_delta, &mut st.next_node_id);
+        make_branch_children(meta, parent_chain, extra_delta, &mut st.ctrl.next_node_id);
     left.dual_bound = left
         .dual_bound
         .max(cert_duals.0.unwrap_or(f64::NEG_INFINITY));
@@ -517,19 +504,19 @@ pub(super) fn push_serial_branch_children(
         .max(cert_duals.1.unwrap_or(f64::NEG_INFINITY));
     left.bound_changes =
         left.bound_changes
-            .extend_with(st.symmetry.orbital_fixings_for_zero_branch(
-                &st.reduced,
+            .extend_with(st.prop.symmetry.orbital_fixings_for_zero_branch(
+                &st.model.reduced,
                 meta.bvar,
-                &st.node_lb,
-                &st.node_ub,
-                (env.debug_sol, &st.map.reduced_to_orig),
+                &st.buf.node_lb,
+                &st.buf.node_ub,
+                (env.debug_sol, &st.model.map.reduced_to_orig),
             ));
     let frac_down = (meta.x_val - meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
     let down_better = match cert_duals {
         (Some(dc), Some(uc)) => dc <= uc,
         _ => {
-            st.pseudocosts.avg_down(meta.bvar) * frac_down
-                <= st.pseudocosts.avg_up(meta.bvar) * (1.0 - frac_down)
+            st.br.pseudocosts.avg_down(meta.bvar) * frac_down
+                <= st.br.pseudocosts.avg_up(meta.bvar) * (1.0 - frac_down)
         }
     };
     let (preferred, other) = if down_better {
@@ -775,7 +762,7 @@ mod tests {
             budget: Budget::deterministic(None, None),
             obj_is_integral: true,
             obj_lattice: None,
-            effective_node_limit: None,
+            effective_node_limit: crate::search::NodeLimit::Unlimited,
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
@@ -789,26 +776,27 @@ mod tests {
             root_min_obj
         ));
         // Valid conflict clause: x0=1 & x1=1 is forbidden since 2*x0 + 2*x1 + 2*x2 <= 3!
-        assert!(st.conflicts.add_clause(vec![(0, true), (1, true)]));
-        let conflicts_before = st.conflicts.len();
+        assert!(st.prop.conflicts.add_clause(vec![(0, true), (1, true)]));
+        let conflicts_before = st.prop.conflicts.len();
 
         for _ in 0..3 {
             if matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {
                 break;
             }
-            if st.nodes_processed >= 3
-                && st.open_nodes.len() + usize::from(st.active_plunge.is_some()) >= 2
+            if st.ctrl.nodes_processed >= 3
+                && st.ctrl.open_nodes.len() + usize::from(st.exec.plunge().active_node.is_some())
+                    >= 2
             {
                 break;
             }
         }
-        let pc_before = st.pseudocosts.avg_down(0);
+        let pc_before = st.br.pseudocosts.avg_down(0);
         let exec = execute_search_restart(&env, &mut st);
         assert_eq!(exec, RestartExec::Restarted);
-        assert_eq!(st.restart.restarts_done, 1);
-        assert_eq!(st.open_nodes.len(), 1);
-        assert_eq!(st.conflicts.len(), conflicts_before);
-        assert_eq!(st.pseudocosts.avg_down(0), pc_before);
+        assert_eq!(st.br.restart.restarts_done, 1);
+        assert_eq!(st.ctrl.open_nodes.len(), 1);
+        assert_eq!(st.prop.conflicts.len(), conflicts_before);
+        assert_eq!(st.br.pseudocosts.avg_down(0), pc_before);
 
         while !matches!(run_serial_node_step(&env, &mut st), LoopControl::Break) {}
         Some(st.finish())

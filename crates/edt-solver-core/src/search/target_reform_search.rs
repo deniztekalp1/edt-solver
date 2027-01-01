@@ -1,6 +1,6 @@
 use crate::budget::Budget;
 use crate::search::target_reform_detect::{CrossLinearRow, PairImplication};
-use crate::search::target_reform_enum::BlockPattern;
+use crate::search::target_reform_enum::{BlockPattern, eval_mask_terms};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,12 +290,7 @@ fn canonicalize_block_patterns(
             .map(|(oi, &pat)| {
                 let sig = block_cross_terms[b_id]
                     .iter()
-                    .map(|t| {
-                        t.iter()
-                            .filter(|&&(l, _)| ((pat.mask >> u32::from(l)) & 1) != 0)
-                            .map(|&(_, c)| i128::from(c))
-                            .sum()
-                    })
+                    .map(|t| eval_mask_terms(t, pat.mask))
                     .collect();
                 (sig, pat.mask, oi)
             })

@@ -10,11 +10,11 @@ use edt_solver_core::search::assign_pricing_detect::{
 };
 use edt_solver_core::search::assign_pricing_dp::enumerate_residual_patterns;
 use edt_solver_core::search::assign_pricing_master::{
-    CgConfig, CgResult, MasterSolveCfg, build_master_mip, reconstruct_reduced_solution,
-    run_column_generation, seed_initial_columns, solve_master_mip,
+    CgConfig, CgResult, CountCap, MasterLimits, MasterSolveCfg, build_master_mip,
+    reconstruct_reduced_solution, run_column_generation, seed_initial_columns, solve_master_mip,
 };
 use edt_solver_core::search::assign_pricing_zero_loss::{
-    CertifiedSnapshot, ZeroLossSelection, select_zero_loss_patterns,
+    ZeroLossSelection, select_zero_loss_patterns,
 };
 use edt_solver_core::search::assign_pricing_zero_loss_search::{
     DEFAULT_ZERO_LOSS_MAX_VISITS, ZeroLossSearchCfg, ZeroLossSearchResult,
@@ -50,10 +50,12 @@ fn master_cfg(
     cutoff: Option<f64>,
 ) -> MasterSolveCfg {
     MasterSolveCfg {
-        time_limit_s: 30.0,
-        work_limit,
-        node_limit,
-        lp_iter_limit: None,
+        limits: MasterLimits {
+            time_limit_s: 30.0,
+            work: CountCap::from_option(work_limit),
+            nodes: CountCap::from_option(node_limit),
+            lp_iters: CountCap::Unbounded,
+        },
         deterministic: true,
         seed,
         toggles: SolverToggles::default(),
@@ -298,21 +300,14 @@ fn measure_case_a_stage_work(
     assert_eq!(model.coverage, ModelCoverage::Complete);
 
     let (cg, cg_res) = run_case_a_cg(&model, subopt, cfg);
-    let cert = (
-        cg_res.best_lb_q,
-        cg_res.best_pi.as_deref(),
-        cg_res.best_rc_stars.as_deref(),
-    );
-    assert!(cert.0.is_some() && cert.1.is_some() && cert.2.is_some());
-    let (Some(lb_q), Some(pi), Some(rc_stars)) = cert else {
+    assert!(cg_res.best_cert.is_some());
+    let Some(cert) = cg_res.best_cert.as_ref() else {
         return CaseAStageWork::default();
     };
+    let (lb_q, pi, rc_stars) = (cert.lb_q, cert.pi.as_slice(), cert.rc_stars.as_slice());
     let (rmp, rmp_out) = measure_work(|| {
-        let sel = select_zero_loss_patterns(
-            &model,
-            cg_res.pool.patterns_by_type(),
-            CertifiedSnapshot { lb_q, pi, rc_stars },
-        );
+        let sel =
+            select_zero_loss_patterns(&model, cg_res.pool.patterns_by_type(), cert.as_snapshot());
         if let ZeroLossSelection::Ready { pools, .. } = sel {
             let zcfg = ZeroLossSearchCfg {
                 work_cap: cfg.rmp_work_cap / 2,
@@ -452,13 +447,7 @@ fn sequential_nested_master_solves_accumulate_and_recompute_allowance() {
     let total_limit = 5_000_000u64;
 
     let _sess = WorkSession::new(Some(total_limit));
-    let out1 = solve_master_mip(
-        &mip1,
-        &MasterSolveCfg {
-            work_limit: Some(total_limit),
-            ..default_master_cfg()
-        },
-    );
+    let out1 = solve_master_mip(&mip1, &master_cfg(Some(total_limit), None, 42, None));
     let w1 = out1.stats.work_units;
     assert_eq!(out1.stats.status, SolveStatus::Optimal);
     assert!(w1 > 0);
@@ -467,13 +456,7 @@ fn sequential_nested_master_solves_accumulate_and_recompute_allowance() {
     let rem = total_limit.saturating_sub(work::current());
     assert!(rem > 0 && rem < total_limit);
 
-    let out2 = solve_master_mip(
-        &mip2,
-        &MasterSolveCfg {
-            work_limit: Some(rem),
-            ..default_master_cfg()
-        },
-    );
+    let out2 = solve_master_mip(&mip2, &master_cfg(Some(rem), None, 42, None));
     let w2 = out2.stats.work_units;
     assert!(w2 > 0);
     assert_eq!(work::current(), w1 + w2);
@@ -497,20 +480,12 @@ fn unsuccessful_master_children_still_charge_parent_counter() {
     assert_child_work_charged(&infeas_mip, &default_master_cfg(), SolveStatus::Infeasible);
     assert_child_work_charged(
         &hard_mip,
-        &MasterSolveCfg {
-            work_limit: Some(1),
-            ..default_master_cfg()
-        },
+        &master_cfg(Some(1), None, 42, None),
         SolveStatus::WorkLimit,
     );
-    assert_child_work_charged(
-        &hard_mip,
-        &MasterSolveCfg {
-            lp_iter_limit: Some(1),
-            ..default_master_cfg()
-        },
-        SolveStatus::IterationLimit,
-    );
+    let mut lp_limited = default_master_cfg();
+    lp_limited.limits.lp_iters = CountCap::Max(1);
+    assert_child_work_charged(&hard_mip, &lp_limited, SolveStatus::IterationLimit);
 }
 
 #[test]

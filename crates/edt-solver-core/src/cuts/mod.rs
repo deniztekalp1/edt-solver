@@ -21,7 +21,9 @@ pub mod store;
 pub(crate) mod tree_sep;
 mod zero_half;
 
-pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
+pub(crate) use root_loop::{
+    CutLoopHooks, CutLoopOutputs, CutLoopProfileCtx, CutLoopScope, run_root_cut_loop_profiled,
+};
 pub use store::{GlobalCutPool, StoredCut};
 pub use tree_sep::{CutRowObs, observe_lp_cut_activity};
 
@@ -490,15 +492,10 @@ pub fn run_root_cut_loop(
         telemetry,
         profiler: &mut profiler,
         best_root_cut_obj: &mut best_root_cut_obj,
-        trace: None,
         primal_orig: None,
-        final_lp: None,
-        dual_archive: None,
-        model_generation: 0,
-        cur_primal_bound: None,
-        min_obj_offset: 0.0,
-        use_cutoff_scope: false,
-        round_heur: None,
+        scope: CutLoopScope::default(),
+        outputs: CutLoopOutputs::default(),
+        hooks: CutLoopHooks::default(),
     };
     run_root_cut_loop_profiled(env, lp, basis, &mut cache, initial_primal, &mut ctx)
 }
@@ -2295,15 +2292,10 @@ mod tests {
             telemetry: &mut tel,
             profiler: &mut profiler,
             best_root_cut_obj: &mut best_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: None,
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: None,
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs::default(),
+            hooks: CutLoopHooks::default(),
         };
         for (x0, x1) in [(0.6, 0.6), (0.7, 0.7), (0.55, 0.55)] {
             let s = make_sol(x0, x1, &basis);
@@ -2459,15 +2451,13 @@ mod tests {
             telemetry: &mut tel,
             profiler: &mut prof,
             best_root_cut_obj: &mut best_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: Some(&mut final_lp),
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: None,
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs {
+                trace: None,
+                final_lp: Some(&mut final_lp),
+            },
+            hooks: CutLoopHooks::default(),
         };
         let added = run_root_cut_loop_profiled(
             &env,
@@ -2610,15 +2600,10 @@ mod tests {
             telemetry: &mut tel,
             profiler: &mut prof,
             best_root_cut_obj: &mut best_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: None,
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: None,
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs::default(),
+            hooks: CutLoopHooks::default(),
         };
         let added = run_root_cut_loop_profiled(
             &env,
@@ -2712,15 +2697,13 @@ mod tests {
             telemetry: &mut tel,
             profiler: &mut prof,
             best_root_cut_obj: &mut best_obj,
-            trace: None,
             primal_orig: None,
-            final_lp: None,
-            dual_archive: None,
-            model_generation: 0,
-            cur_primal_bound: None,
-            min_obj_offset: 0.0,
-            use_cutoff_scope: false,
-            round_heur: Some(&mut cb),
+            scope: CutLoopScope::default(),
+            outputs: CutLoopOutputs::default(),
+            hooks: CutLoopHooks {
+                dual_archive: None,
+                round_heur: Some(&mut cb),
+            },
         };
         let added = run_root_cut_loop_profiled(
             &env,

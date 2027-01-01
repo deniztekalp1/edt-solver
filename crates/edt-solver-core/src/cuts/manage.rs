@@ -675,13 +675,14 @@ pub(super) fn prepare_root_cut_precomp(
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> Option<RootCutPrecomp> {
     let scope = active_cut_scope(
-        pctx.use_cutoff_scope,
-        pctx.cur_primal_bound
+        pctx.scope.use_cutoff_scope,
+        pctx.scope
+            .cur_primal_bound
             .map(crate::types::PrimalBound::min_obj),
     );
     target
         .cache
-        .ensure_generation(pctx.model_generation, orig_num_rows);
+        .ensure_generation(pctx.scope.model_generation, orig_num_rows);
     sync_existing_lp_cuts(target.lp, target.cache, orig_num_rows, scope, pool_enabled);
     purge_prior_lp_cuts(
         target.lp,
@@ -692,7 +693,7 @@ pub(super) fn prepare_root_cut_precomp(
     );
     let pre_mark = ProfileMark::start();
     let pre_opt = target.cache.take_or_build_precomp(
-        pctx.model_generation,
+        pctx.scope.model_generation,
         env.reduced,
         target.lp,
         orig_num_rows,
@@ -887,8 +888,9 @@ pub(super) fn separate_and_apply_round(
     };
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
     let scope = active_cut_scope(
-        pctx.use_cutoff_scope,
-        pctx.cur_primal_bound
+        pctx.scope.use_cutoff_scope,
+        pctx.scope
+            .cur_primal_bound
             .map(crate::types::PrimalBound::min_obj),
     );
 
@@ -905,7 +907,8 @@ pub(super) fn separate_and_apply_round(
     if pool_enabled {
         let pooled = target.cache.pool.separate(
             cur_primal,
-            pctx.cur_primal_bound
+            pctx.scope
+                .cur_primal_bound
                 .map(crate::types::PrimalBound::min_obj),
             limits.max_per_round * 2,
         );

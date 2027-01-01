@@ -458,17 +458,10 @@ fn positive_closure_via_zero_loss_master_root_standalone_and_ge() {
             (ModelCoverage::Complete, 3)
         );
         let cg = run_cg(&model, None, &cfg);
-        assert!(cg.best_lb_q.is_some() && cg.best_pi.is_some() && cg.best_rc_stars.is_some());
-        if let (Some(lb_q), Some(pi), Some(rc_stars)) = (
-            cg.best_lb_q,
-            cg.best_pi.as_deref(),
-            cg.best_rc_stars.as_deref(),
-        ) {
-            let sel = select_zero_loss_patterns(
-                &model,
-                cg.pool.patterns_by_type(),
-                CertifiedSnapshot { lb_q, pi, rc_stars },
-            );
+        assert!(cg.best_cert.is_some());
+        if let Some(cert) = cg.best_cert.as_ref() {
+            let sel =
+                select_zero_loss_patterns(&model, cg.pool.patterns_by_type(), cert.as_snapshot());
             assert!(
                 matches!(sel, ZeroLossSelection::Ready { retained, total, .. } if retained > 0 && retained < total)
             );
@@ -491,12 +484,12 @@ fn positive_closure_via_zero_loss_master_root_standalone_and_ge() {
         Some(AssignPricingStage::ClosedAtStep5)
     );
     if let Some(rep) = rep {
-        assert!((rep.incumbent_min_obj.unwrap_or(0.0) - 21.0).abs() < 1e-6);
-        assert!((rep.best_cert_min_dual.unwrap_or(0.0) - 21.0).abs() < 1e-6);
+        assert!((rep.incumbent.as_ref().map_or(0.0, |i| i.min_obj) - 21.0).abs() < 1e-6);
+        assert!((rep.certified_dual.map_or(0.0, |d| d.min_dual) - 21.0).abs() < 1e-6);
         let ver = rep
-            .incumbent_sol
-            .as_deref()
-            .and_then(|sol| verify_original_solution(&prob, sol));
+            .incumbent
+            .as_ref()
+            .and_then(|inc| verify_original_solution(&prob, &inc.sol));
         assert!(ver.is_some_and(|obj| (obj - 21.0).abs() < 1e-6));
     }
     check_paranoia(&prob, Some(21.0));
@@ -551,8 +544,8 @@ fn infeasible_narrow_master_falls_back_and_budget_or_interrupt_blocks_second_chi
         matches!(full.as_ref().map(|x| x.stage), Some(AssignPricingStage::ClosedAtStep6 { residual_patterns }) if residual_patterns > 0)
     );
     if let Some(rep) = full {
-        assert!((rep.incumbent_min_obj.unwrap_or(0.0) - 33.0).abs() < 1e-6);
-        assert!((rep.best_cert_min_dual.unwrap_or(0.0) - 33.0).abs() < 1e-6);
+        assert!((rep.incumbent.as_ref().map_or(0.0, |i| i.min_obj) - 33.0).abs() < 1e-6);
+        assert!((rep.certified_dual.map_or(0.0, |d| d.min_dual) - 33.0).abs() < 1e-6);
     }
     check_paranoia(&prob, Some(33.0));
 

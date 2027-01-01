@@ -68,9 +68,7 @@ fn parse_primal_cutoff(raw: &str) -> Result<f64, String> {
 }
 
 #[derive(Debug, Args)]
-struct SolveArgs {
-    /// Path to the input `.mps` or `.mps.gz` problem file.
-    mps: PathBuf,
+struct ExecArgs {
     /// Wall-clock time limit in seconds (ignored when `--deterministic` is set).
     #[arg(long, default_value_t = 60.0, value_parser = parse_time_limit)]
     time_limit: f64,
@@ -83,33 +81,6 @@ struct SolveArgs {
     /// Disable wall-clock branching so execution depends strictly on deterministic work limits.
     #[arg(long)]
     deterministic: bool,
-    /// Optional deterministic B&B node limit.
-    #[arg(long)]
-    node_limit: Option<u64>,
-    /// Optional deterministic LP simplex iteration limit.
-    #[arg(long)]
-    lp_iteration_limit: Option<u64>,
-    /// Optional deterministic work-unit limit.
-    #[arg(long)]
-    work_limit: Option<u64>,
-    /// Comma-separated list of solver components to disable for A/B ablations.
-    #[arg(long)]
-    disable: Option<String>,
-    /// Write primal solution in MIPLIB `.sol` format.
-    #[arg(long)]
-    sol_out: Option<PathBuf>,
-    /// Write machine-readable JSON stats.
-    #[arg(long)]
-    json_out: Option<PathBuf>,
-    /// Write structured JSONL trace events live as they occur.
-    #[arg(long)]
-    trace_jsonl: Option<PathBuf>,
-    /// Live heartbeat interval in seconds when `--trace-jsonl` is enabled (0 disables; default 2.0).
-    #[arg(long, value_parser = parse_heartbeat_s)]
-    heartbeat_s: Option<f64>,
-    /// Known reference `.sol` file checked live under `--features paranoia`.
-    #[arg(long)]
-    debug_solution: Option<PathBuf>,
     /// Suppress stdout progress lines.
     #[arg(long)]
     quiet: bool,
@@ -119,9 +90,74 @@ struct SolveArgs {
     /// Root LP algorithm (`auto`, `dual`, or `barrier`).
     #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
     lp_method: LpMethodArg,
+}
+
+#[derive(Debug, Args)]
+struct LimitArgs {
+    /// Optional deterministic B&B node limit.
+    #[arg(long)]
+    node_limit: Option<u64>,
+    /// Optional deterministic LP simplex iteration limit.
+    #[arg(long)]
+    lp_iteration_limit: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct PolicyArgs {
+    /// Optional deterministic work-unit limit.
+    #[arg(long)]
+    work_limit: Option<u64>,
+    /// Comma-separated list of solver components or groups to disable for A/B ablations.
+    #[arg(long)]
+    disable: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct OutputArgs {
+    /// Write primal solution in MIPLIB `.sol` format.
+    #[arg(long)]
+    sol_out: Option<PathBuf>,
+    /// Write machine-readable JSON stats.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct TraceArgs {
+    /// Write structured JSONL trace events live as they occur.
+    #[arg(long)]
+    trace_jsonl: Option<PathBuf>,
+    /// Live heartbeat interval in seconds when `--trace-jsonl` is enabled (0 disables; default 2.0).
+    #[arg(long, value_parser = parse_heartbeat_s)]
+    heartbeat_s: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+struct OracleArgs {
+    /// Known reference `.sol` file checked live under `--features paranoia`.
+    #[arg(long)]
+    debug_solution: Option<PathBuf>,
     /// Opt-in oracle primal cutoff in original objective space (prunes worse branches without emitting a fake .sol).
     #[arg(long, allow_hyphen_values = true, value_parser = parse_primal_cutoff)]
     primal_cutoff: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+struct SolveArgs {
+    /// Path to the input `.mps` or `.mps.gz` problem file.
+    mps: PathBuf,
+    #[command(flatten)]
+    exec: ExecArgs,
+    #[command(flatten)]
+    limits: LimitArgs,
+    #[command(flatten)]
+    policy: PolicyArgs,
+    #[command(flatten)]
+    outputs: OutputArgs,
+    #[command(flatten)]
+    trace: TraceArgs,
+    #[command(flatten)]
+    oracle: OracleArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -218,7 +254,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
     let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
     let parse_s = parse_timer.elapsed_s();
 
-    let debug_sol = match args.debug_solution.as_deref() {
+    let debug_sol = match args.oracle.debug_solution.as_deref() {
         Some(path) => {
             let (_obj, vals) = read_sol_file(path, &problem)
                 .map_err(|e| format!("failed to read --debug-solution: {e}"))?;
@@ -227,35 +263,36 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         None => None,
     };
 
-    let toggles = args.disable.as_deref().map_or_else(
+    let toggles = args.policy.disable.as_deref().map_or_else(
         || Ok(SolverToggles::default()),
         SolverToggles::from_disable_csv,
     )?;
 
     let config = SolveConfig {
-        time_limit_s: args.time_limit,
-        threads: args.threads.max(1),
-        seed: args.seed,
-        deterministic: args.deterministic,
-        node_limit: args.node_limit,
-        lp_iter_limit: args.lp_iteration_limit,
-        work_limit: args.work_limit,
+        time_limit_s: args.exec.time_limit,
+        threads: args.exec.threads.max(1),
+        seed: args.exec.seed,
+        deterministic: args.exec.deterministic,
+        node_limit: args.limits.node_limit,
+        lp_iter_limit: args.limits.lp_iteration_limit,
+        work_limit: args.policy.work_limit,
         clock_scale: 1.0,
         debug_solution: debug_sol,
-        verbose: !args.quiet,
-        presolve_only: args.presolve_only,
+        verbose: !args.exec.quiet,
+        presolve_only: args.exec.presolve_only,
         toggles,
-        lp_method: args.lp_method.into(),
-        initial_primal_cutoff: args.primal_cutoff,
+        lp_method: args.exec.lp_method.into(),
+        initial_primal_cutoff: args.oracle.primal_cutoff,
     };
 
     let mut live_trace = args
+        .trace
         .trace_jsonl
         .as_deref()
         .map(LiveTraceWriter::create)
         .transpose()?;
     let heartbeat_interval = if live_trace.is_some() {
-        let iv = args.heartbeat_s.unwrap_or(DEFAULT_HEARTBEAT_S);
+        let iv = args.trace.heartbeat_s.unwrap_or(DEFAULT_HEARTBEAT_S);
         (iv > 0.0).then_some(iv)
     } else {
         None
@@ -274,10 +311,10 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
     output.stats.phases.parse_s = parse_s;
     output.stats.wall_time_s += parse_s;
 
-    write_diagnostic_outputs(args.json_out.as_deref(), &output)?;
-    verify_and_write_solution(args.sol_out.as_deref(), &problem, &output)?;
+    write_diagnostic_outputs(args.outputs.json_out.as_deref(), &output)?;
+    verify_and_write_solution(args.outputs.sol_out.as_deref(), &problem, &output)?;
 
-    if !args.quiet {
+    if !args.exec.quiet {
         println!(
             "instance={} status={:?} dual={:?} primal={:?} nodes={} time={:.4}s",
             output.stats.instance,
@@ -503,6 +540,7 @@ mod tests {
             match cli.command {
                 Command::Solve(args) => {
                     let toggles = args
+                        .policy
                         .disable
                         .as_deref()
                         .map(SolverToggles::from_disable_csv)
@@ -539,8 +577,8 @@ mod tests {
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => {
-                    assert_eq!(args.lp_method, LpMethodArg::Barrier);
-                    assert_eq!(args.disable.as_deref(), Some("barrier"));
+                    assert_eq!(args.exec.lp_method, LpMethodArg::Barrier);
+                    assert_eq!(args.policy.disable.as_deref(), Some("barrier"));
                 }
                 Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
@@ -567,10 +605,10 @@ mod tests {
             match cli.command {
                 Command::Solve(args) => {
                     assert_eq!(
-                        args.disable.as_deref(),
+                        args.policy.disable.as_deref(),
                         Some("row_aggregation_cleanup,heur_adaptive_fix_rate")
                     );
-                    let toggles = args.disable.as_deref().map_or_else(
+                    let toggles = args.policy.disable.as_deref().map_or_else(
                         || Ok(SolverToggles::default()),
                         SolverToggles::from_disable_csv,
                     );
@@ -614,8 +652,8 @@ mod tests {
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => {
-                    assert!(args.deterministic);
-                    assert_eq!(args.work_limit, Some(12_345));
+                    assert!(args.exec.deterministic);
+                    assert_eq!(args.policy.work_limit, Some(12_345));
                 }
                 Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
@@ -745,7 +783,7 @@ mod tests {
         assert!(parsed.is_ok(), "failed to parse --heartbeat-s: {parsed:?}");
         if let Ok(cli) = parsed {
             match cli.command {
-                Command::Solve(args) => assert_eq!(args.heartbeat_s, Some(0.25)),
+                Command::Solve(args) => assert_eq!(args.trace.heartbeat_s, Some(0.25)),
                 Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
@@ -827,7 +865,7 @@ mod tests {
         );
         if let Ok(cli) = parsed {
             match cli.command {
-                Command::Solve(args) => assert_eq!(args.primal_cutoff, Some(-42.5)),
+                Command::Solve(args) => assert_eq!(args.oracle.primal_cutoff, Some(-42.5)),
                 Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }

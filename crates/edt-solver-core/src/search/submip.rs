@@ -149,7 +149,7 @@ pub(super) fn apply_local_reduced_cost_fixing(
     true
 }
 
-/// Applies node-level local reduced-cost fixing on `[st.node_lb, st.node_ub]`.
+/// Applies node-level local reduced-cost fixing on `[st.buf.node_lb, st.buf.node_ub]`.
 pub(super) fn try_serial_local_rc_fix(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -160,20 +160,25 @@ pub(super) fn try_serial_local_rc_fix(
     let best_min = st.inc.min_obj()?;
     let exact_dual = lp_sol.safe_dual_bound?;
     let rc_in = RcFixInput {
-        reduced: &st.reduced,
+        reduced: &st.model.reduced,
         reduced_costs: &lp_sol.reduced_costs,
         basis: &lp_sol.basis,
         exact_dual,
         orig_sense: env.orig_problem.obj_sense,
         inc_min_obj: best_min,
     };
-    if !apply_local_reduced_cost_fixing(&rc_in, &mut st.node_lb, &mut st.node_ub, extra_changes) {
+    if !apply_local_reduced_cost_fixing(
+        &rc_in,
+        &mut st.buf.node_lb,
+        &mut st.buf.node_ub,
+        extra_changes,
+    ) {
         let still_better = debug_sol_in_node(
             env.debug_sol,
             env.orig_problem,
-            &st.map.reduced_to_orig,
+            &st.model.map.reduced_to_orig,
             st.inc.primal_bound(),
-            (&st.root_lb, &st.root_ub),
+            (&st.model.root_lb, &st.model.root_ub),
         );
         paranoia_assert_node_not_pruned(dbg_in_node && still_better, "node_local_rc_infeas");
         st.metrics
@@ -181,20 +186,20 @@ pub(super) fn try_serial_local_rc_fix(
             .search
             .record_bound_prune(crate::stats::BoundPruneSite::Other, 1);
         if !st.maybe_propagate_global_units() {
-            st.open_nodes.clear();
-            st.active_plunge = None;
+            st.ctrl.open_nodes.clear();
+            st.exec.plunge_mut().active_node = None;
             return Some(LoopControl::Break);
         }
-        st.plunge_steps = 0;
+        st.exec.plunge_mut().steps = 0;
         return Some(LoopControl::Continue);
     }
     paranoia_check_node_bounds(
         dbg_in_node,
         env.debug_sol,
         env.orig_problem,
-        &st.map.reduced_to_orig,
+        &st.model.map.reduced_to_orig,
         st.inc.primal_bound(),
-        (&st.node_lb, &st.node_ub),
+        (&st.buf.node_lb, &st.buf.node_ub),
         "node_local_rc_fix",
     );
     None

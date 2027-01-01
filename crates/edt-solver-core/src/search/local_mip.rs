@@ -114,13 +114,10 @@ impl LocalMipState {
     fn remove_unsat(&mut self, row: usize) {
         let pos = self.unsat_pos[row];
         if pos != usize::MAX {
-            let last_idx = self.unsat.len() - 1;
-            if pos != last_idx {
-                let moved = self.unsat[last_idx];
-                self.unsat[pos] = moved;
+            self.unsat.swap_remove(pos);
+            if let Some(&moved) = self.unsat.get(pos) {
                 self.unsat_pos[moved] = pos;
             }
-            self.unsat.pop();
             self.unsat_pos[row] = usize::MAX;
         }
     }
@@ -131,14 +128,11 @@ impl LocalMipState {
         for i in 0..model.num_rows {
             let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
             for pos in model.csr.starts[i]..model.csr.starts[i + 1] {
-                let term = model.csr.vals[pos] * self.x[model.csr.cols[pos]];
-                let t = sum + term;
-                if sum.abs() >= term.abs() {
-                    comp += (sum - t) + term;
-                } else {
-                    comp += (term - t) + sum;
-                }
-                sum = t;
+                neumaier_add(
+                    &mut sum,
+                    &mut comp,
+                    model.csr.vals[pos] * self.x[model.csr.cols[pos]],
+                );
             }
             let g = (sum + comp) - model.csr.rhs[i];
             self.gap[i] = g;
@@ -148,14 +142,7 @@ impl LocalMipState {
         }
         let (mut obj_sum, mut obj_comp) = (model.obj.offset, 0.0_f64);
         for j in 0..model.num_cols {
-            let term = model.obj.cost[j] * self.x[j];
-            let t = obj_sum + term;
-            if obj_sum.abs() >= term.abs() {
-                obj_comp += (obj_sum - t) + term;
-            } else {
-                obj_comp += (term - t) + obj_sum;
-            }
-            obj_sum = t;
+            neumaier_add(&mut obj_sum, &mut obj_comp, model.obj.cost[j] * self.x[j]);
         }
         self.cur_obj = obj_sum + obj_comp;
         self.charge((model.csr.vals.len() + model.num_cols).max(1) as u64);
@@ -239,16 +226,34 @@ impl LocalMipState {
     }
 }
 
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
+    let t = *sum + term;
+    *comp += if sum.abs() >= term.abs() {
+        (*sum - t) + term
+    } else {
+        (term - t) + *sum
+    };
+    *sum = t;
+}
+
+#[inline]
+fn effort_pair(nnz: usize, max_spec: (u64, u64, u64), stall_spec: (u64, u64, u64)) -> (u64, u64) {
+    let max_e = (nnz.max(1) as u64)
+        .saturating_mul(max_spec.0)
+        .clamp(max_spec.1, max_spec.2);
+    (
+        max_e,
+        (max_e / stall_spec.0).clamp(stall_spec.1, stall_spec.2),
+    )
+}
+
 #[must_use]
 pub(crate) fn pre_lp_local_mip_efforts(num_rows: usize, num_int: usize, nnz: usize) -> (u64, u64) {
-    let nnz_u64 = nnz.max(1) as u64;
     if num_int < 100 && num_rows < 30 {
-        let max_effort = nnz_u64.saturating_mul(100).clamp(15_000, 120_000);
-        return (max_effort, (max_effort / 3).max(5_000));
+        return effort_pair(nnz, (100, 15_000, 120_000), (3, 5_000, u64::MAX));
     }
-    let max_effort = nnz_u64.saturating_mul(600).clamp(5_000_000, 120_000_000);
-    let stall_effort = (max_effort / 5).clamp(500_000, 15_000_000);
-    (max_effort, stall_effort)
+    effort_pair(nnz, (600, 5_000_000, 120_000_000), (5, 500_000, 15_000_000))
 }
 
 #[must_use]
@@ -258,19 +263,17 @@ pub(crate) fn post_lp_local_mip_efforts(
     nnz: usize,
     has_inc: bool,
 ) -> (u64, u64) {
-    let nnz_u64 = nnz.max(1) as u64;
     if num_int < 100 && num_rows < 30 {
-        let max_effort = nnz_u64.saturating_mul(100).clamp(15_000, 120_000);
-        return (max_effort, (max_effort / 3).max(5_000));
+        return effort_pair(nnz, (100, 15_000, 120_000), (3, 5_000, u64::MAX));
     }
     if has_inc {
-        let max_effort = nnz_u64.saturating_mul(200).clamp(2_000_000, 25_000_000);
-        let stall_effort = (max_effort / 4).clamp(400_000, 5_000_000);
-        (max_effort, stall_effort)
+        effort_pair(nnz, (200, 2_000_000, 25_000_000), (4, 400_000, 5_000_000))
     } else {
-        let max_effort = nnz_u64.saturating_mul(1200).clamp(8_000_000, 180_000_000);
-        let stall_effort = (max_effort / 6).clamp(1_000_000, 20_000_000);
-        (max_effort, stall_effort)
+        effort_pair(
+            nnz,
+            (1_200, 8_000_000, 180_000_000),
+            (6, 1_000_000, 20_000_000),
+        )
     }
 }
 
@@ -341,6 +344,18 @@ fn try_lp_continuous_polish(
     Some((verified, sol.primal))
 }
 
+fn record_incumbent(
+    st: &mut LocalMipState,
+    best: &mut Option<VerifiedInc>,
+    best_min_obj: &mut Option<f64>,
+    inc: VerifiedInc,
+) {
+    *best_min_obj = Some(inc.min_obj);
+    st.obj_bound = Some(strict_obj_target(inc.min_obj));
+    st.track.last_progress_effort = st.track.effort;
+    *best = Some(inc);
+}
+
 fn handle_feasible_visit(
     input: &LocalMipInput<'_>,
     model: &HalfRowModel,
@@ -374,10 +389,7 @@ fn handle_feasible_visit(
     }
     let mut verified_any = false;
     if let Some(inc) = verify_candidate(input, &st.x, *best_min_obj) {
-        *best_min_obj = Some(inc.min_obj);
-        st.obj_bound = Some(strict_obj_target(inc.min_obj));
-        st.track.last_progress_effort = st.track.effort;
-        *best = Some(inc);
+        record_incumbent(st, best, best_min_obj, inc);
         verified_any = true;
     }
     if model.has_continuous
@@ -398,10 +410,7 @@ fn handle_feasible_visit(
             (*best_min_obj, p_seed),
             lp_iters,
         ) {
-            *best_min_obj = Some(inc.min_obj);
-            st.obj_bound = Some(strict_obj_target(inc.min_obj));
-            st.track.last_progress_effort = st.track.effort;
-            *best = Some(inc);
+            record_incumbent(st, best, best_min_obj, inc);
             st.x = polished_x;
             st.refresh_exact(model);
             verified_any = true;
@@ -424,9 +433,7 @@ pub fn try_local_mip(
     let mut st = LocalMipState::new(&model, cfg.seed, cfg.cutoff_min_obj);
     let mut best: Option<VerifiedInc> = None;
     let mut best_min_obj = cfg.cutoff_min_obj;
-    let mut lp_polish_calls = 0u32;
-    let mut restart_idx = 0u32;
-    let mut false_feas_strikes = 0u32;
+    let (mut lp_polish_calls, mut restart_idx, mut false_feas_strikes) = (0u32, 0u32, 0u32);
     let stall_limit = cfg.stall_effort.max(1);
 
     st.init_assignment(&model, input.init_x, restart_idx);
@@ -442,7 +449,7 @@ pub fn try_local_mip(
             st.refresh_exact(&model);
         }
 
-        if st.unsat.is_empty() {
+        let need_restart = if st.unsat.is_empty() {
             let verified = handle_feasible_visit(
                 input,
                 &model,
@@ -458,39 +465,26 @@ pub fn try_local_mip(
                 break;
             }
             false_feas_strikes = if verified { 0 } else { false_feas_strikes + 1 };
-            let max_restarts = if best.is_some() { 3 } else { 8 };
-            if false_feas_strikes >= 4 || !breakthrough_move(&model, &mut st) {
-                restart_idx += 1;
-                if restart_idx >= max_restarts {
-                    break;
-                }
+            let stuck = false_feas_strikes >= 4 || !breakthrough_move(&model, &mut st);
+            if stuck {
                 false_feas_strikes = 0;
-                st.init_assignment(&model, input.init_x, restart_idx);
             }
-            continue;
-        }
-
-        if st.unsat.len() < st.track.min_unsat {
-            st.track.min_unsat = st.unsat.len();
-            st.track.last_progress_effort = st.track.effort;
-        }
-        let max_restarts = if best.is_some() { 3 } else { 8 };
-        if st
-            .track
-            .effort
-            .saturating_sub(st.track.last_progress_effort)
-            >= stall_limit
-        {
-            restart_idx += 1;
-            if restart_idx >= max_restarts {
-                break;
+            stuck
+        } else {
+            if st.unsat.len() < st.track.min_unsat {
+                st.track.min_unsat = st.unsat.len();
+                st.track.last_progress_effort = st.track.effort;
             }
-            st.init_assignment(&model, input.init_x, restart_idx);
-            continue;
-        }
-        if !tight_move(&model, &mut st) {
+            let stalled = st
+                .track
+                .effort
+                .saturating_sub(st.track.last_progress_effort)
+                >= stall_limit;
+            stalled || !tight_move(&model, &mut st)
+        };
+        if need_restart {
             restart_idx += 1;
-            if restart_idx >= max_restarts {
+            if restart_idx >= if best.is_some() { 3 } else { 8 } {
                 break;
             }
             st.init_assignment(&model, input.init_x, restart_idx);
@@ -570,36 +564,37 @@ fn eval_move_score(
         let row = model.csc.rows[pos];
         let old_g = st.gap[row];
         let new_g = old_g + model.csc.vals[pos] * delta;
-        let was_sat = old_g <= HALF_ROW_TOL;
-        let now_sat = new_g <= HALF_ROW_TOL;
-        if !was_sat && now_sat {
-            hard += st.w[row];
-            made += 1;
-        } else if was_sat && !now_sat {
-            hard -= st.w[row];
-            broke += 1;
-        } else if !was_sat && !now_sat {
-            if new_g < old_g - 1e-12 {
+        match (old_g <= HALF_ROW_TOL, new_g <= HALF_ROW_TOL) {
+            (false, true) => {
+                hard += st.w[row];
+                made += 1;
+            }
+            (true, false) => {
+                hard -= st.w[row];
+                broke += 1;
+            }
+            (false, false) if new_g < old_g - 1e-12 => {
                 let frac = ((old_g - new_g) / old_g.max(1e-9)).min(1.0);
                 hard += 0.25 * st.w[row] * frac;
-            } else if new_g > old_g + 1e-12 {
+            }
+            (false, false) if new_g > old_g + 1e-12 => {
                 let frac = ((new_g - old_g) / new_g.max(1e-9)).min(1.0);
                 hard -= 0.25 * st.w[row] * frac;
             }
+            (true, true) | (false, false) => {}
         }
     }
 
     let delta_obj = model.obj.cost[j] * delta;
     if let Some(bound) = st.obj_bound {
-        let old_ok = st.cur_obj <= bound;
-        let new_ok = st.cur_obj + delta_obj <= bound;
-        if !old_ok && new_ok {
-            hard += st.w_obj;
-        } else if old_ok && !new_ok {
-            hard -= st.w_obj;
-        } else if !old_ok && !new_ok && delta_obj < -1e-12 {
-            let frac = ((-delta_obj) / (st.cur_obj - bound).max(1e-9)).min(1.0);
-            hard += 0.1 * st.w_obj * frac;
+        match (st.cur_obj <= bound, st.cur_obj + delta_obj <= bound) {
+            (false, true) => hard += st.w_obj,
+            (true, false) => hard -= st.w_obj,
+            (false, false) if delta_obj < -1e-12 => {
+                let frac = ((-delta_obj) / (st.cur_obj - bound).max(1e-9)).min(1.0);
+                hard += 0.1 * st.w_obj * frac;
+            }
+            (true, true) | (false, false) => {}
         }
     }
 
@@ -618,18 +613,10 @@ fn is_better_candidate(cand: (usize, MoveEval), cur: Option<(usize, f64, MoveEva
         return true;
     };
     let tol = 1e-9 * ev.hard_score.abs().max(bev.hard_score.abs()).max(1.0);
-    if ev.hard_score > bev.hard_score + tol {
-        return true;
-    }
-    if (ev.hard_score - bev.hard_score).abs() <= tol {
-        if ev.obj_tie > bev.obj_tie + 1e-9 {
-            return true;
-        }
-        if (ev.obj_tie - bev.obj_tie).abs() <= 1e-9 {
-            return j < bj;
-        }
-    }
-    false
+    ev.hard_score > bev.hard_score + tol
+        || ((ev.hard_score - bev.hard_score).abs() <= tol
+            && (ev.obj_tie > bev.obj_tie + 1e-9
+                || ((ev.obj_tie - bev.obj_tie).abs() <= 1e-9 && j < bj)))
 }
 
 fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
@@ -646,8 +633,7 @@ fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
         } else {
             model.obj.vars[st.rng.gen_range(n_obj)]
         };
-        let cost = model.obj.cost[col];
-        let xj = st.x[col];
+        let (cost, xj) = (model.obj.cost[col], st.x[col]);
         let inc = cost < 0.0;
         let mut limit = if inc {
             (model.ub[col] - xj).min(MAX_LIFT_STEP)
@@ -657,15 +643,16 @@ fn lift_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
         if !limit.is_finite() || limit <= 1e-9 {
             continue;
         }
-        let col_start = model.csc.starts[col];
-        let col_end = model.csc.starts[col + 1];
+        let (col_start, col_end) = (model.csc.starts[col], model.csc.starts[col + 1]);
         for pos in col_start..col_end {
-            let coeff = model.csc.vals[pos];
-            let slack = (-st.gap[model.csc.rows[pos]]).max(0.0);
-            if inc && coeff > COEFF_EPS {
-                limit = limit.min(slack / coeff);
-            } else if !inc && coeff < -COEFF_EPS {
-                limit = limit.min(slack / (-coeff));
+            let coeff_eff = if inc {
+                model.csc.vals[pos]
+            } else {
+                -model.csc.vals[pos]
+            };
+            if coeff_eff > COEFF_EPS {
+                let slack = (-st.gap[model.csc.rows[pos]]).max(0.0);
+                limit = limit.min(slack / coeff_eff);
             }
             if limit <= 1e-9 {
                 break;
@@ -709,12 +696,11 @@ fn propose_breakthrough_val(
 ) -> Option<f64> {
     let c = model.obj.cost[j];
     let inc = c < 0.0;
+    let dir = if inc { 1.0 } else { -1.0 };
     let raw_step = if cur_obj > target_obj {
         (target_obj - cur_obj) / c
-    } else if inc {
-        1.0
     } else {
-        -1.0
+        dir
     };
     let candidate = if model.is_int[j] {
         let step = if inc {
@@ -726,26 +712,21 @@ fn propose_breakthrough_val(
         if (target - xj).abs() > 1e-9 {
             target
         } else {
-            let unit = if inc { xj + 1.0 } else { xj - 1.0 };
-            clamp_bounds(unit, model.lb[j], model.ub[j])
+            clamp_bounds(xj + dir, model.lb[j], model.ub[j])
         }
     } else {
         let step = if raw_step.is_finite() && raw_step.abs() > 1e-9 {
             raw_step.clamp(-MAX_LIFT_STEP, MAX_LIFT_STEP)
-        } else if inc {
-            1.0
         } else {
-            -1.0
+            dir
         };
         clamp_bounds(xj + step, model.lb[j], model.ub[j])
     };
     if !candidate.is_finite()
         || candidate.abs() > MAX_VAR_MAG
         || (candidate - xj).abs() <= COEFF_EPS
+        || -c * (candidate - xj) <= 1e-12
     {
-        return None;
-    }
-    if -c * (candidate - xj) <= 1e-12 {
         return None;
     }
     Some(candidate)
@@ -816,11 +797,9 @@ fn scan_row_tight_moves(
     st: &mut LocalMipState,
     row: usize,
     op_budget: &mut usize,
-    allow_tabu: bool,
     best: &mut Option<(usize, f64, MoveEval)>,
 ) {
-    let s = model.csr.starts[row];
-    let e = model.csr.starts[row + 1];
+    let (s, e) = (model.csr.starts[row], model.csr.starts[row + 1]);
     let rlen = e - s;
     if rlen == 0 || *op_budget == 0 {
         return;
@@ -833,24 +812,16 @@ fn scan_row_tight_moves(
         } else {
             s + st.rng.gen_range(rlen)
         };
-        let j = model.csr.cols[pos];
-        let a = model.csr.vals[pos];
+        let (j, a) = (model.csr.cols[pos], model.csr.vals[pos]);
         let Some(new_val) = propose_tight_val(model, st.x[j], gap_i, a, j) else {
             continue;
         };
         *op_budget = op_budget.saturating_sub(1);
-        let delta = new_val - st.x[j];
-        let tabu = is_tabu(st, j, delta);
-        if tabu && !allow_tabu {
-            let ev = eval_move_score(model, st, j, new_val);
-            if ev.achieves_feas && is_better_candidate((j, ev), *best) {
-                *best = Some((j, new_val, ev));
-            }
-        } else {
-            let ev = eval_move_score(model, st, j, new_val);
-            if is_better_candidate((j, ev), *best) {
-                *best = Some((j, new_val, ev));
-            }
+        let ev = eval_move_score(model, st, j, new_val);
+        if (!is_tabu(st, j, new_val - st.x[j]) || ev.achieves_feas)
+            && is_better_candidate((j, ev), *best)
+        {
+            *best = Some((j, new_val, ev));
         }
         if *op_budget == 0 {
             break;
@@ -873,15 +844,11 @@ fn try_unsat_tight_moves(model: &HalfRowModel, st: &mut LocalMipState) -> Option
         } else {
             st.unsat[st.rng.gen_range(n_unsat)]
         };
-        scan_row_tight_moves(model, st, row, &mut ops, false, &mut best);
+        scan_row_tight_moves(model, st, row, &mut ops, &mut best);
     }
 
     let (j, val, ev) = best?;
-    if ev.hard_score > 1e-9 || (ev.achieves_feas && ev.hard_score >= -1e-9) {
-        Some((j, val))
-    } else {
-        None
-    }
+    (ev.hard_score > 1e-9 || (ev.achieves_feas && ev.hard_score >= -1e-9)).then_some((j, val))
 }
 
 fn try_sat_tight_moves(model: &HalfRowModel, st: &mut LocalMipState) -> Option<(usize, f64)> {
@@ -899,16 +866,12 @@ fn try_sat_tight_moves(model: &HalfRowModel, st: &mut LocalMipState) -> Option<(
         let row = st.rng.gen_range(model.num_rows);
         if st.gap[row] <= HALF_ROW_TOL {
             found_sat += 1;
-            scan_row_tight_moves(model, st, row, &mut ops, false, &mut best);
+            scan_row_tight_moves(model, st, row, &mut ops, &mut best);
         }
     }
 
     let (j, val, ev) = best?;
-    if ev.hard_score > 1e-9 {
-        Some((j, val))
-    } else {
-        None
-    }
+    (ev.hard_score > 1e-9).then_some((j, val))
 }
 
 fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Option<(usize, f64)> {
@@ -919,15 +882,13 @@ fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Optio
     let mut ops = BMS_RANDOM_OPS;
     let mut best_nt: Option<(usize, f64, MoveEval)> = None;
     let mut best_any: Option<(usize, f64, MoveEval)> = None;
-    let row_draws = n_unsat.min(6);
 
-    for _ in 0..row_draws {
+    for _ in 0..n_unsat.min(6) {
         if ops == 0 {
             break;
         }
         let row = st.unsat[st.rng.gen_range(n_unsat)];
-        let s = model.csr.starts[row];
-        let e = model.csr.starts[row + 1];
+        let (s, e) = (model.csr.starts[row], model.csr.starts[row + 1]);
         let rlen = e - s;
         let probes = rlen.min(64).min(ops);
         let gap_i = st.gap[row];
@@ -937,8 +898,7 @@ fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Optio
             } else {
                 s + st.rng.gen_range(rlen)
             };
-            let j = model.csr.cols[pos];
-            let a = model.csr.vals[pos];
+            let (j, a) = (model.csr.cols[pos], model.csr.vals[pos]);
             let Some(new_val) = propose_tight_val(model, st.x[j], gap_i, a, j) else {
                 continue;
             };
@@ -960,16 +920,13 @@ fn try_random_escape_move(model: &HalfRowModel, st: &mut LocalMipState) -> Optio
 }
 
 fn tight_move(model: &HalfRowModel, st: &mut LocalMipState) -> bool {
-    if let Some((j, val)) = try_unsat_tight_moves(model, st) {
-        st.apply_move(model, j, val);
-        return true;
-    }
-    if let Some((j, val)) = try_sat_tight_moves(model, st) {
-        st.apply_move(model, j, val);
-        return true;
-    }
-    st.bump_weights();
-    if let Some((j, val)) = try_random_escape_move(model, st) {
+    let mv = try_unsat_tight_moves(model, st)
+        .or_else(|| try_sat_tight_moves(model, st))
+        .or_else(|| {
+            st.bump_weights();
+            try_random_escape_move(model, st)
+        });
+    if let Some((j, val)) = mv {
         st.apply_move(model, j, val);
         return true;
     }

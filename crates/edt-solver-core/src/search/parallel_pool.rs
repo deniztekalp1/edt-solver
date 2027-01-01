@@ -39,25 +39,52 @@ pub(super) struct StaticTreeData {
     pub(super) seed: u64,
 }
 
-pub(super) struct RoundSnapshot {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SlotLimit {
+    Unlimited,
+    Capped(u64),
+}
+
+impl SlotLimit {
+    #[inline]
+    pub(super) fn from_opt(cap: Option<u64>) -> Self {
+        cap.map_or(Self::Unlimited, Self::Capped)
+    }
+
+    #[inline]
+    pub(super) fn cap(self) -> Option<u64> {
+        match self {
+            Self::Unlimited => None,
+            Self::Capped(c) => Some(c),
+        }
+    }
+}
+
+pub(super) struct RoundModelSnapshot {
     pub(super) lp_epoch: Arc<LpEpochData>,
     pub(super) root_basis: Option<Arc<Basis>>,
     pub(super) root_lb: Arc<Vec<f64>>,
     pub(super) root_ub: Arc<Vec<f64>>,
+    pub(super) obj_prop: Arc<ObjPropModel>,
+    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
+    pub(super) root_cutoff_tightened: bool,
+}
+
+pub(super) struct RoundSearchSnapshot {
     pub(super) conflicts: Arc<ConflictStore>,
     pub(super) max_activity: f64,
     pub(super) activity: Arc<Vec<f64>>,
     pub(super) pseudocosts: Arc<Pseudocosts>,
     pub(super) primal_bound: Option<PrimalBound>,
     pub(super) min_obj_offset: f64,
-    pub(super) obj_prop: Arc<ObjPropModel>,
-    pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) obj_cutoff: Option<ObjCutoff>,
-    pub(super) root_cutoff_tightened: bool,
+}
+
+pub(super) struct SlotBudgetPolicy {
     pub(super) budget: Budget,
     pub(super) lp_cfg: LpConfig,
-    pub(super) slot_iter_cap: Option<u64>,
-    pub(super) slot_work_cap: Option<u64>,
+    pub(super) slot_iter_cap: SlotLimit,
+    pub(super) slot_work_cap: SlotLimit,
     pub(super) max_plunge_nodes: usize,
     pub(super) max_plunge_iters: u64,
     pub(super) track_cut_activity: bool,
@@ -66,16 +93,22 @@ pub(super) struct RoundSnapshot {
     pub(super) dual_proof_max_len: Option<usize>,
 }
 
+pub(super) struct RoundSnapshot {
+    pub(super) model: RoundModelSnapshot,
+    pub(super) search: RoundSearchSnapshot,
+    pub(super) policy: SlotBudgetPolicy,
+}
+
 impl RoundSnapshot {
     #[inline]
     pub(super) fn dual_proof_work_allowed(&self) -> bool {
-        self.dual_proof_max_len.is_some()
+        self.policy.dual_proof_max_len.is_some()
     }
 
     pub(super) fn make_slot_lp_cfg(&self, slot_used_iters: u64) -> Option<(LpConfig, Option<u64>)> {
-        let mut cfg = self.lp_cfg.clone();
+        let mut cfg = self.policy.lp_cfg.clone();
         let mut throttled_cap = None;
-        if let Some(cap) = self.slot_iter_cap {
+        if let Some(cap) = self.policy.slot_iter_cap.cap() {
             let rem = cap.saturating_sub(slot_used_iters);
             if rem == 0 {
                 return None;
@@ -94,11 +127,12 @@ impl RoundSnapshot {
         slot_used_iters: u64,
         slot_work: u64,
     ) -> bool {
-        steps_done < self.max_plunge_nodes
-            && slot_used_iters < self.max_plunge_iters
-            && self.slot_iter_cap.is_none_or(|cap| slot_used_iters < cap)
-            && self.slot_work_cap.is_none_or(|cap| slot_work < cap)
-            && !self.budget.is_time_exceeded()
+        let p = &self.policy;
+        steps_done < p.max_plunge_nodes
+            && slot_used_iters < p.max_plunge_iters
+            && p.slot_iter_cap.cap().is_none_or(|c| slot_used_iters < c)
+            && p.slot_work_cap.cap().is_none_or(|c| slot_work < c)
+            && !p.budget.is_time_exceeded()
     }
 }
 
@@ -123,12 +157,12 @@ pub(super) fn collect_worker_cut_obs(
 }
 
 pub(super) fn log_parallel_progress(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
-    if env.config.verbose && st.nodes_processed >= st.last_log_nodes + 500 {
-        st.last_log_nodes = (st.nodes_processed / 500) * 500;
+    if env.config.verbose && st.ctrl.nodes_processed >= st.ctrl.last_log_nodes + 500 {
+        st.ctrl.last_log_nodes = (st.ctrl.nodes_processed / 500) * 500;
         let cur_dual = st.current_dual_bound(None);
         println!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
-            st.nodes_processed,
+            st.ctrl.nodes_processed,
             st.total_open_nodes(),
             st.lp().to_orig_obj(cur_dual),
             st.inc.orig_obj(),
@@ -238,6 +272,10 @@ struct PoolShared {
     state: Mutex<PoolSync>,
     work_cv: Condvar,
     done_cv: Condvar,
+}
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) struct ParallelTreePool {
@@ -363,11 +401,7 @@ impl ParallelTreePool {
             inject_panic_slot,
         });
 
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_or_recover(&self.shared.state);
         if guard.shutdown || guard.worker_panicked {
             return ((0..count).map(|_| None).collect(), true);
         }
@@ -391,11 +425,7 @@ impl ParallelTreePool {
         let outcomes = job
             .results
             .iter()
-            .map(|slot| {
-                slot.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-            })
+            .map(|slot| lock_or_recover(slot).take())
             .collect();
         (outcomes, panicked)
     }
@@ -404,11 +434,7 @@ impl ParallelTreePool {
 impl Drop for ParallelTreePool {
     fn drop(&mut self) {
         {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock_or_recover(&self.shared.state);
             guard.shutdown = true;
             guard.active_round = None;
             self.shared.work_cv.notify_all();
@@ -420,20 +446,22 @@ impl Drop for ParallelTreePool {
 }
 
 fn compute_sep_capture(env: &TreeEnv<'_>, st: &TreeState<'_, '_>) -> SepCaptureMode {
-    let policy = st.cut_cache.pool.policy();
+    let policy = st.cuts.cut_cache.pool.policy();
     let cur_work = crate::work::current();
     let slots = crate::search::tree_sep::effective_tree_cut_slots(env, st);
     let pool_due = slots.pool > 0
-        && st.cut_cache.pool.has_pooled()
+        && st.cuts.cut_cache.pool.has_pooled()
         && st
+            .cuts
             .tree_cuts
             .sep
-            .has_round_budget(st.nodes_processed, cur_work);
+            .has_round_budget(st.ctrl.nodes_processed, cur_work);
     let fresh_due = slots.fresh > 0
         && st
+            .cuts
             .tree_cuts
             .fresh
-            .has_round_budget(st.nodes_processed, cur_work);
+            .has_round_budget(st.ctrl.nodes_processed, cur_work);
     if fresh_due
         && env
             .config
@@ -456,27 +484,19 @@ pub(super) fn dispatch_tree_round(
     params: RoundParams,
     inputs: Vec<SlotInput>,
 ) -> (Vec<Option<VirtualSlotOutcome>>, bool) {
-    let lp_epoch = Arc::clone(&st.lp_epoch);
-    let root_basis = st.root_basis.clone();
-    let (max_activity, activity) = st.conflicts.activity_snapshot();
-    let pseudocosts = Arc::new(st.pseudocosts.clone());
-    let primal_bound = st.inc.primal_bound();
-    let min_obj_offset = st.inc.min_obj_offset();
-    let obj_prop = Arc::clone(&st.obj_prop.model);
-    let conflict_graph = st.obj_prop.conflict_graph.clone();
-    let obj_cutoff = st.current_obj_cutoff(env);
-    let root_cutoff_tightened = st.obj_prop.root_cutoff_tightened;
-    let track_cut_activity = env
-        .config
-        .toggles
-        .is_enabled(crate::toggles::Component::TreeLpPurge)
-        && !lp_epoch.active_cuts.is_empty();
-    let degenerate_slack_tol = st.cut_cache.pool.policy().degenerate_slack_tol;
-    let sep_capture = compute_sep_capture(env, st);
-    let dual_proof_max_len = st.worker_dual_proof_max_len();
-    let (reduced, map, int_vars) = (&st.reduced, &st.map, &st.int_vars);
-    let (root_lb, root_ub, conflicts) = (&st.root_lb, &st.root_ub, &st.conflicts);
-    let pool = st.par_pool.get_or_insert_with(|| {
+    let (max_activity, activity) = st.prop.conflicts.activity_snapshot();
+    let (obj_cutoff, sep_capture, dual_proof_max_len) = (
+        st.current_obj_cutoff(env),
+        compute_sep_capture(env, st),
+        st.worker_dual_proof_max_len(),
+    );
+    let lp_epoch = Arc::clone(&st.cuts.lp_epoch);
+    let (reduced, map, int_vars) = (&st.model.reduced, &st.model.map, &st.model.int_vars);
+    let (root_lb, root_ub, conflicts) = (&st.model.root_lb, &st.model.root_ub, &st.prop.conflicts);
+    let Some(par) = st.exec.parallel_mut() else {
+        return ((0..inputs.len()).map(|_| None).collect(), true);
+    };
+    let pool = par.pool.get_or_insert_with(|| {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
             reduced: reduced.clone(),
@@ -498,31 +518,42 @@ pub(super) fn dispatch_tree_round(
     });
     let (cached_lb, cached_ub, cached_conflicts) =
         pool.refresh_cached_refs(root_lb, root_ub, conflicts);
+    let track_cut_activity = env
+        .config
+        .toggles
+        .is_enabled(crate::toggles::Component::TreeLpPurge)
+        && !lp_epoch.active_cuts.is_empty();
     let snap = RoundSnapshot {
-        lp_epoch,
-        root_basis,
-        root_lb: cached_lb,
-        root_ub: cached_ub,
-        conflicts: cached_conflicts,
-        max_activity,
-        activity: Arc::new(activity),
-        pseudocosts,
-        primal_bound,
-        min_obj_offset,
-        obj_prop,
-        conflict_graph,
-        obj_cutoff,
-        root_cutoff_tightened,
-        budget: env.budget.with_work_limit(None),
-        lp_cfg: params.lp_cfg,
-        slot_iter_cap: params.slot_iter_cap,
-        slot_work_cap: params.slot_work_cap,
-        max_plunge_nodes: params.max_plunge_nodes,
-        max_plunge_iters: MAX_PLUNGE_ITERS,
-        track_cut_activity,
-        degenerate_slack_tol,
-        sep_capture,
-        dual_proof_max_len,
+        model: RoundModelSnapshot {
+            lp_epoch,
+            root_basis: st.cuts.root_basis.clone(),
+            root_lb: cached_lb,
+            root_ub: cached_ub,
+            obj_prop: Arc::clone(&st.prop.obj_prop.model),
+            conflict_graph: st.prop.obj_prop.conflict_graph.clone(),
+            root_cutoff_tightened: st.prop.obj_prop.root_cutoff_tightened,
+        },
+        search: RoundSearchSnapshot {
+            conflicts: cached_conflicts,
+            max_activity,
+            activity: Arc::new(activity),
+            pseudocosts: Arc::new(st.br.pseudocosts.clone()),
+            primal_bound: st.inc.primal_bound(),
+            min_obj_offset: st.inc.min_obj_offset(),
+            obj_cutoff,
+        },
+        policy: SlotBudgetPolicy {
+            budget: env.budget.with_work_limit(None),
+            lp_cfg: params.lp_cfg,
+            slot_iter_cap: SlotLimit::from_opt(params.slot_iter_cap),
+            slot_work_cap: SlotLimit::from_opt(params.slot_work_cap),
+            max_plunge_nodes: params.max_plunge_nodes,
+            max_plunge_iters: MAX_PLUNGE_ITERS,
+            track_cut_activity,
+            degenerate_slack_tol: st.cuts.cut_cache.pool.policy().degenerate_slack_tol,
+            sep_capture,
+            dual_proof_max_len,
+        },
     };
     pool.execute_round(snap, inputs)
 }
@@ -536,10 +567,7 @@ fn worker_thread_loop(
     let mut seen_gen = 0u64;
     loop {
         let job = {
-            let mut guard = shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = lock_or_recover(&shared.state);
             while !guard.shutdown && guard.generation == seen_gen {
                 guard = shared
                     .work_cv
@@ -553,7 +581,7 @@ fn worker_thread_loop(
             guard.active_round.clone()
         };
 
-        let failed = if let Some(round) = job {
+        let failed = job.is_some_and(|round| {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_worker_round(&mut worker, static_data, &round);
             }));
@@ -563,14 +591,9 @@ fn worker_thread_loop(
             } else {
                 false
             }
-        } else {
-            false
-        };
+        });
 
-        let mut guard = shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_or_recover(&shared.state);
         if failed {
             guard.worker_panicked = true;
         }
@@ -590,11 +613,7 @@ fn run_worker_round(worker: &mut ParallelWorker, static_data: &StaticTreeData, r
         if idx >= round.slots.len() {
             break;
         }
-        let input = round.slots[idx]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(slot_input) = input else {
+        let Some(slot_input) = lock_or_recover(&round.slots[idx]).take() else {
             continue;
         };
         #[cfg(test)]
@@ -602,10 +621,7 @@ fn run_worker_round(worker: &mut ParallelWorker, static_data: &StaticTreeData, r
             std::panic::resume_unwind(Box::new("simulated persistent worker crash"));
         }
         let outcome = eval_virtual_slot(slot_input, worker, static_data, &round.snap);
-        let mut res_guard = round.results[idx]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *res_guard = Some(outcome);
+        *lock_or_recover(&round.results[idx]) = Some(outcome);
     }
 }
 

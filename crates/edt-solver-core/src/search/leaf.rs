@@ -284,7 +284,7 @@ fn tighten_root_dual(st: &mut RootState<'_, '_>, restart_idx: u32, dual: f64) {
         (true, Some(bm)) => dual.min(bm),
         _ => dual,
     };
-    st.root_min_dual = st.root_min_dual.max(valid_dual);
+    st.dual.min_dual = st.dual.min_dual.max(valid_dual);
 }
 
 fn finish_root_pruned(
@@ -512,8 +512,10 @@ pub(super) fn clamp_worker_dual(
     cutoff_tightened: bool,
     db: f64,
 ) -> f64 {
-    if cutoff_tightened || snap.root_cutoff_tightened {
-        snap.primal_bound.map_or(db, |pb| db.min(pb.min_obj()))
+    if cutoff_tightened || snap.model.root_cutoff_tightened {
+        snap.search
+            .primal_bound
+            .map_or(db, |pb| db.min(pb.min_obj()))
     } else {
         db
     }
@@ -533,18 +535,18 @@ pub(super) fn eval_worker_integral_leaf(
         orig_problem: &st.orig_problem,
         reduced: &st.reduced,
         map: &st.map,
-        lp: &snap.lp_epoch.lp,
+        lp: &snap.model.lp_epoch.lp,
         int_vars: &st.int_vars,
         obj_is_integral: st.obj_is_integral,
-        budget: snap.budget,
+        budget: snap.policy.budget,
         seed: st.seed,
     };
     let bounds = LeafBounds {
         lb: node_bounds.0,
         ub: node_bounds.1,
         safe_min_dual: *node_safe_min_dual,
-        primal_bound: snap.primal_bound,
-        min_obj_offset: snap.min_obj_offset,
+        primal_bound: snap.search.primal_bound,
+        min_obj_offset: snap.search.min_obj_offset,
     };
     let mut dummy_tel = LpTelemetry::default();
     let mut out = WorkerLeafOut {
@@ -699,20 +701,13 @@ mod tests {
             inc: IncumbentTracker::default(),
             metrics: SearchMetrics::start(),
             trace: &mut trace_log,
-            root_min_dual: f64::NEG_INFINITY,
-            reduced_obj_lattice: None,
-            certified_root_min_dual: None,
-            best_root_cut_obj: f64::NEG_INFINITY,
+            dual: crate::search::root::RootDualState {
+                min_dual: f64::NEG_INFINITY,
+                obj_lattice: None,
+                certified_min_dual: None,
+            },
             debug_sol: None,
-            root_rc_fixed_any: false,
-            model_generation: 0,
-            cut_cache: crate::cuts::RootCutCache::default(),
-            dual_archive: crate::search::root_dual_archive::RootDualArchive::default(),
-            conflict_graph: None,
-            rins_fix_adapter: crate::search::submip::FixRateAdapter::default(),
-            block_proj_cert: None,
-            root_reduction_work_used: 0,
-            root_reduction_work_cap: None,
+            cut: crate::search::root::RootCutDualState::new(false, None),
         };
 
         let out = try_finish_integral_root(&env, &mut st, &lp, &mut sol, &[0], (0, 0.0));

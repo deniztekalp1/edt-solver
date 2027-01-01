@@ -20,9 +20,20 @@ use crate::stats::{BoundPruneSite, SolveStatus};
 
 fn assign_node_id(st: &mut TreeState<'_, '_>, node: &mut SearchNode) {
     if node.id == NodeId(0) {
-        node.id = NodeId(st.next_node_id);
-        st.next_node_id += 1;
+        node.id = NodeId(st.ctrl.next_node_id);
+        st.ctrl.next_node_id += 1;
     }
+}
+
+fn merge_slot_outcome_stats(st: &mut TreeState<'_, '_>, outcome: &VirtualSlotOutcome) {
+    crate::work::add(outcome.worker_work);
+    let t = &mut st.metrics.telemetry;
+    t.lp.merge(&outcome.lp_tel);
+    t.lp_epochs.merge(&outcome.epoch_tel);
+    t.search.obj_prop_calls += outcome.obj_stats.calls;
+    t.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
+    t.search.obj_prop_pruned += outcome.obj_stats.pruned;
+    st.metrics.profiler.merge(&outcome.profiler);
 }
 
 fn handle_worker_failure(
@@ -31,16 +42,12 @@ fn handle_worker_failure(
     outcomes: Vec<Option<VirtualSlotOutcome>>,
 ) {
     for outcome in outcomes.into_iter().flatten() {
-        crate::work::add(outcome.worker_work);
-        st.metrics.telemetry.lp.merge(&outcome.lp_tel);
-        st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
-        st.metrics.telemetry.search.obj_prop_calls += outcome.obj_stats.calls;
-        st.metrics.telemetry.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
-        st.metrics.telemetry.search.obj_prop_pruned += outcome.obj_stats.pruned;
-        st.metrics.profiler.merge(&outcome.profiler);
-        if outcome.slot_idx < st.slot_watches.len() {
-            st.slot_watches[outcome.slot_idx] = outcome.watches;
-        }
+        merge_slot_outcome_stats(st, &outcome);
+        st.exec.with_parallel_mut(|p| {
+            if outcome.slot_idx < p.slot_watches.len() {
+                p.slot_watches[outcome.slot_idx] = outcome.watches;
+            }
+        });
         for step in outcome.steps {
             st.metrics.lp_iters += step.iters;
             match step.kind {
@@ -74,35 +81,30 @@ fn handle_worker_failure(
             st.push_open_node(carry);
         }
     }
-    st.worker_failed = true;
-    st.incomplete = true;
-    st.stop_reason = SolveStatus::Unknown;
-    st.lost_node_min_dual = Some(
-        st.lost_node_min_dual
+    st.ctrl.worker_failed = true;
+    st.ctrl.incomplete = true;
+    st.ctrl.stop_reason = SolveStatus::Unknown;
+    st.ctrl.lost_node_min_dual = Some(
+        st.ctrl
+            .lost_node_min_dual
             .map_or(batch_min_dual, |prev| prev.min(batch_min_dual)),
     );
 }
 
 fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
-    if let Some(p_node) = st.active_plunge.take() {
-        st.plunge_steps = 0;
+    if let Some(p_node) = st.exec.plunge_mut().active_node.take() {
+        st.exec.plunge_mut().steps = 0;
         if !st.inc.bound_fathoms(p_node.dual_bound) {
             return Some(p_node);
         }
         st.record_pruned_node_weight(p_node.depth);
-        st.metrics
-            .telemetry
-            .search
-            .record_bound_prune(BoundPruneSite::Queue, 1);
+        st.record_bound_prune(BoundPruneSite::Queue, 1);
     }
-    let top = st.open_nodes.pop()?;
+    let top = st.ctrl.open_nodes.pop()?;
     if st.inc.bound_fathoms(top.dual_bound) {
-        st.metrics
-            .telemetry
-            .search
-            .record_bound_prune(BoundPruneSite::Queue, 1 + st.open_nodes.len() as u64);
+        st.record_bound_prune(BoundPruneSite::Queue, 1 + st.ctrl.open_nodes.len() as u64);
         st.record_pruned_node_weight(top.depth);
-        while let Some(n2) = st.open_nodes.pop() {
+        while let Some(n2) = st.ctrl.open_nodes.pop() {
             st.record_pruned_node_weight(n2.depth);
         }
         return None;
@@ -114,26 +116,27 @@ fn fill_virtual_slots(
     st: &mut TreeState<'_, '_>,
     max_rem_nodes: usize,
 ) -> Vec<(usize, SearchNode)> {
-    let num_slots = st.carried_plunge.len();
+    let num_slots = st.exec.carried_plunge().len();
     let mut occupied = Vec::with_capacity(num_slots.min(max_rem_nodes));
     for v in 0..num_slots {
         if occupied.len() >= max_rem_nodes {
             break;
         }
-        if let Some(node) = st.carried_plunge[v].take() {
+        if let Some(node) = st
+            .exec
+            .parallel_mut()
+            .and_then(|par| par.carried_plunge[v].take())
+        {
             if !st.inc.bound_fathoms(node.dual_bound) {
                 occupied.push((v, node));
                 continue;
             }
             st.record_pruned_node_weight(node.depth);
-            st.metrics
-                .telemetry
-                .search
-                .record_bound_prune(BoundPruneSite::Queue, 1);
-            st.carry_steps[v] = 0;
+            st.record_bound_prune(BoundPruneSite::Queue, 1);
+            st.exec.with_parallel_mut(|p| p.carry_steps[v] = 0);
         }
         if let Some(node) = pop_next_open_node(st) {
-            st.carry_steps[v] = 0;
+            st.exec.with_parallel_mut(|p| p.carry_steps[v] = 0);
             occupied.push((v, node));
         }
     }
@@ -156,8 +159,8 @@ pub(super) fn run_parallel_batch_step(
         st.drain_carried_into_open();
         return LoopControl::FallthroughToSerial;
     }
-    let max_rem_nodes = env.effective_node_limit.map_or(usize::MAX, |cap| {
-        cap.saturating_sub(st.nodes_processed) as usize
+    let max_rem_nodes = env.effective_node_limit.cap().map_or(usize::MAX, |c| {
+        c.saturating_sub(st.ctrl.nodes_processed) as usize
     });
     if max_rem_nodes < 2 {
         st.drain_carried_into_open();
@@ -170,7 +173,7 @@ pub(super) fn run_parallel_batch_step(
     }
     if occupied.len() == 1 {
         if let Some((_, node)) = occupied.pop() {
-            st.active_plunge = Some(node);
+            st.exec.plunge_mut().active_node = Some(node);
         }
         st.drain_carried_into_open();
         return LoopControl::FallthroughToSerial;
@@ -204,12 +207,15 @@ pub(super) fn run_parallel_batch_step(
         .budget
         .work_limit()
         .map(|lim| lim.saturating_sub(crate::work::current()));
+    let Some(par) = st.exec.parallel_mut() else {
+        return LoopControl::FallthroughToSerial;
+    };
     let inputs: Vec<SlotInput> = occupied
         .into_iter()
         .map(|(slot_idx, start_node)| SlotInput {
             slot_idx,
             start_node,
-            watches: std::mem::replace(&mut st.slot_watches[slot_idx], WatchState::new(0)),
+            watches: std::mem::replace(&mut par.slot_watches[slot_idx], WatchState::new(0)),
         })
         .collect();
     let params = RoundParams {
@@ -232,9 +238,9 @@ pub(super) fn run_parallel_batch_step(
     if stop {
         return LoopControl::Break;
     }
-    let epoch_before = st.lp_epoch.id;
+    let epoch_before = st.cuts.lp_epoch.id;
     let _ = maybe_separate_tree_cuts_parallel(env, st, &sep_candidates);
-    if st.lp_epoch.id == epoch_before {
+    if st.cuts.lp_epoch.id == epoch_before {
         let _ = maybe_purge_tree_lp_cuts(env, st);
     }
     maybe_run_parallel_rins(env, st);
@@ -246,21 +252,21 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
     if node.depth <= MAX_CONFLICT_DEPTH {
         let mark = ProfileMark::start();
         let model = ConflictModel {
-            reduced: &st.reduced,
-            map: &st.map,
-            lp: &st.lp_epoch.lp,
+            reduced: &st.model.reduced,
+            map: &st.model.map,
+            lp: &st.cuts.lp_epoch.lp,
             debug_sol: st.conflict_debug_sol(env),
         };
         node.bound_changes
-            .materialize_into(&mut st.node_changes_buf);
+            .materialize_into(&mut st.buf.node_changes_buf);
         learn_conflict_from_node(
             &model,
-            &mut st.root_lb,
-            &mut st.root_ub,
-            &st.node_changes_buf,
+            &mut st.model.root_lb,
+            &mut st.model.root_ub,
+            &st.buf.node_changes_buf,
             true,
-            &mut st.conflict_ws,
-            (&mut st.fbbt, &mut st.conflicts),
+            &mut st.prop.conflict_ws,
+            (&mut st.prop.fbbt, &mut st.prop.conflicts),
         );
         st.refresh_obj_prop_baseline();
         st.metrics
@@ -272,7 +278,8 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
 fn record_step_pseudocost(st: &mut TreeState<'_, '_>, meta: StepNodeMeta, node_lp_min_obj: f64) {
     if let Some(origin) = meta {
         let gain = (node_lp_min_obj - origin.parent_lp_obj).max(0.0);
-        st.pseudocosts
+        st.br
+            .pseudocosts
             .record(origin.var, origin.dir, gain, origin.parent_frac);
     }
 }
@@ -281,8 +288,8 @@ fn step_node_id(st: &mut TreeState<'_, '_>, start_node_id: NodeId, step_idx: usi
     if step_idx == 0 {
         start_node_id
     } else {
-        let id = NodeId(st.next_node_id);
-        st.next_node_id += 1;
+        let id = NodeId(st.ctrl.next_node_id);
+        st.ctrl.next_node_id += 1;
         id
     }
 }
@@ -295,10 +302,7 @@ fn merge_cutoff_pruned_step(
     global_infeas: &mut bool,
 ) -> bool {
     st.record_pruned_node_weight(depth);
-    st.metrics
-        .telemetry
-        .search
-        .record_bound_prune(BoundPruneSite::Other, 1);
+    st.record_bound_prune(BoundPruneSite::Other, 1);
     if let Some(cf) = farkas
         && st.handle_lp_infeasible_after_cutoff(env, &cf.ray, (&cf.node_lb, &cf.node_ub))
     {
@@ -330,7 +334,7 @@ fn merge_single_step(
         }
     );
     if !throttled {
-        st.nodes_processed += 1;
+        st.ctrl.nodes_processed += 1;
         let d = step.depth as usize;
         if d > st.metrics.telemetry.search.max_depth {
             st.metrics.telemetry.search.max_depth = d;
@@ -372,9 +376,9 @@ fn merge_single_step(
         } => {
             assign_node_id(st, &mut node);
             st.push_open_node(node);
-            st.incomplete = true;
+            st.ctrl.incomplete = true;
             if budget_throttled {
-                st.stop_reason = SolveStatus::IterationLimit;
+                st.ctrl.stop_reason = SolveStatus::IterationLimit;
             }
             false
         }
@@ -394,9 +398,10 @@ fn merge_single_step(
             outcome,
         } => {
             if let Some(obs) = cut_obs {
-                st.cut_cache
+                st.cuts
+                    .cut_cache
                     .pool
-                    .apply_lp_activity_obs(&obs, &st.cut_cache.active);
+                    .apply_lp_activity_obs(&obs, &st.cuts.cut_cache.active);
             }
             record_step_pseudocost(st, meta, node_lp_min_obj);
             merge_optimal_step(
@@ -472,10 +477,7 @@ fn merge_optimal_step(
         OptimalStepOutcome::Branched(mut sibling) => {
             if st.inc.bound_fathoms(sibling.dual_bound) {
                 st.record_pruned_node_weight(sibling.depth);
-                st.metrics
-                    .telemetry
-                    .search
-                    .record_bound_prune(BoundPruneSite::Queue, 1);
+                st.record_bound_prune(BoundPruneSite::Queue, 1);
             } else {
                 assign_node_id(st, &mut sibling);
                 st.push_open_node(sibling);
@@ -495,35 +497,38 @@ fn store_carried_plunge(
     assign_node_id(st, &mut carry);
     if st.inc.bound_fathoms(carry.dual_bound) {
         st.record_pruned_node_weight(carry.depth);
-        st.metrics
-            .telemetry
-            .search
-            .record_bound_prune(BoundPruneSite::Queue, 1);
-        st.carry_steps[slot_idx] = 0;
+        st.record_bound_prune(BoundPruneSite::Queue, 1);
+        st.exec.with_parallel_mut(|p| p.carry_steps[slot_idx] = 0);
         return;
     }
-    if st.incomplete {
+    if st.ctrl.incomplete {
         st.push_open_node(carry);
-        st.carry_steps[slot_idx] = 0;
+        st.exec.with_parallel_mut(|p| p.carry_steps[slot_idx] = 0);
         st.record_open_nodes();
         return;
     }
     let cur_dual = st.current_dual_bound(Some(carry.dual_bound));
     let mode = select_node_mode(st.inc.min_obj(), cur_dual);
-    let new_steps = st.carry_steps[slot_idx].saturating_add(steps_plunged);
+    let new_steps = st
+        .exec
+        .parallel()
+        .map_or(0, |p| p.carry_steps[slot_idx])
+        .saturating_add(steps_plunged);
     let cap = max_plunge_depth_for_mode(mode);
     let frontier_ok = mode != NodeSelectionMode::PureBestBound
         || within_best_bound_frontier(
             carry.dual_bound,
-            st.open_nodes.peek().map(|n| n.dual_bound),
+            st.ctrl.open_nodes.peek().map(|n| n.dual_bound),
             st.inc.min_obj(),
         );
     if new_steps < cap && frontier_ok {
-        st.carried_plunge[slot_idx] = Some(carry);
-        st.carry_steps[slot_idx] = new_steps;
+        st.exec.with_parallel_mut(|p| {
+            p.carried_plunge[slot_idx] = Some(carry);
+            p.carry_steps[slot_idx] = new_steps;
+        });
     } else {
         st.push_open_node(carry);
-        st.carry_steps[slot_idx] = 0;
+        st.exec.with_parallel_mut(|p| p.carry_steps[slot_idx] = 0);
     }
     st.record_open_nodes();
 }
@@ -540,14 +545,9 @@ fn merge_virtual_slot_outcomes(
         if let Some(cand) = outcome.sep_candidate.take() {
             sep_candidates.push(cand);
         }
-        crate::work::add(outcome.worker_work);
-        st.metrics.telemetry.lp.merge(&outcome.lp_tel);
-        st.metrics.telemetry.lp_epochs.merge(&outcome.epoch_tel);
-        st.metrics.telemetry.search.obj_prop_calls += outcome.obj_stats.calls;
-        st.metrics.telemetry.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
-        st.metrics.telemetry.search.obj_prop_pruned += outcome.obj_stats.pruned;
-        st.metrics.profiler.merge(&outcome.profiler);
-        st.slot_watches[slot_idx] = outcome.watches;
+        merge_slot_outcome_stats(st, &outcome);
+        st.exec
+            .with_parallel_mut(|p| p.slot_watches[slot_idx] = outcome.watches);
         let mut steps_plunged = 0u32;
         for (step_idx, step) in outcome.steps.into_iter().enumerate() {
             if global_infeas_triggered {
@@ -566,7 +566,7 @@ fn merge_virtual_slot_outcomes(
         if !global_infeas_triggered && let Some(carry) = outcome.carry_next {
             store_carried_plunge(st, slot_idx, carry, steps_plunged);
         } else {
-            st.carry_steps[slot_idx] = 0;
+            st.exec.with_parallel_mut(|p| p.carry_steps[slot_idx] = 0);
         }
     }
 
@@ -574,27 +574,29 @@ fn merge_virtual_slot_outcomes(
         st.finish_global_fathom();
         return (true, sep_candidates);
     }
-    if is_interrupted() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::Interrupted;
+    let limit_stop = is_interrupted()
+        .then_some(SolveStatus::Interrupted)
+        .or_else(|| {
+            env.budget
+                .is_work_exceeded()
+                .then_some(SolveStatus::WorkLimit)
+        })
+        .or_else(|| {
+            env.budget
+                .lp_iters_exceeded(st.metrics.lp_iters)
+                .then_some(SolveStatus::IterationLimit)
+        });
+    if let Some(reason) = limit_stop {
+        st.ctrl.incomplete = true;
+        st.ctrl.stop_reason = reason;
         return (true, sep_candidates);
     }
-    if env.budget.is_work_exceeded() {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::WorkLimit;
-        return (true, sep_candidates);
-    }
-    if env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        st.incomplete = true;
-        st.stop_reason = SolveStatus::IterationLimit;
-        return (true, sep_candidates);
-    }
-    if st.incomplete {
-        if st.stop_reason != SolveStatus::Unknown
+    if st.ctrl.incomplete {
+        if st.ctrl.stop_reason != SolveStatus::Unknown
             && env.budget.lp_iter_limit().is_some()
             && !env.budget.is_time_exceeded()
         {
-            st.stop_reason = SolveStatus::IterationLimit;
+            st.ctrl.stop_reason = SolveStatus::IterationLimit;
         }
         return (true, sep_candidates);
     }
@@ -610,7 +612,8 @@ mod tests {
     use crate::presolve::PresolveMap;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
     use crate::search::parallel_pool::{
-        MAX_PLUNGE_ITERS, ParallelTreePool, RoundSnapshot, StaticTreeData,
+        MAX_PLUNGE_ITERS, ParallelTreePool, RoundModelSnapshot, RoundSearchSnapshot, RoundSnapshot,
+        SlotBudgetPolicy, SlotLimit, StaticTreeData,
     };
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
     use crate::search::types::{SearchConfig, SearchProblem};
@@ -620,9 +623,9 @@ mod tests {
     fn test_pool_from_state(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> ParallelTreePool {
         let static_data = StaticTreeData {
             orig_problem: env.orig_problem.clone(),
-            reduced: st.reduced.clone(),
-            map: st.map.clone(),
-            int_vars: st.int_vars.clone(),
+            reduced: st.model.reduced.clone(),
+            map: st.model.map.clone(),
+            int_vars: st.model.int_vars.clone(),
             orig_sense: env.orig_problem.obj_sense,
             obj_is_integral: env.obj_is_integral,
             obj_lattice: env.obj_lattice,
@@ -631,10 +634,10 @@ mod tests {
         ParallelTreePool::new(
             env.num_workers,
             static_data,
-            &st.lp_epoch,
-            &st.root_lb,
-            &st.root_ub,
-            &st.conflicts,
+            &st.cuts.lp_epoch,
+            &st.model.root_lb,
+            &st.model.root_ub,
+            &st.prop.conflicts,
         )
     }
 
@@ -736,11 +739,11 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral: true,
             obj_lattice: None,
-            effective_node_limit: None,
+            effective_node_limit: crate::search::NodeLimit::Unlimited,
             num_workers: 2,
         };
-        let (max_activity, activity) = st.conflicts.activity_snapshot();
-        let pseudocosts = Arc::new(st.pseudocosts.clone());
+        let (max_activity, activity) = st.prop.conflicts.activity_snapshot();
+        let pseudocosts = Arc::new(st.br.pseudocosts.clone());
         let batch_min_dual = -1.5;
         let inputs = vec![
             SlotInput {
@@ -773,32 +776,38 @@ mod tests {
 
         let mut pool = test_pool_from_state(&env, &mut st);
         let (cached_lb, cached_ub, cached_conflicts) =
-            pool.refresh_cached_refs(&st.root_lb, &st.root_ub, &st.conflicts);
+            pool.refresh_cached_refs(&st.model.root_lb, &st.model.root_ub, &st.prop.conflicts);
         let snap = RoundSnapshot {
-            lp_epoch: Arc::clone(&st.lp_epoch),
-            root_basis: st.root_basis.clone(),
-            root_lb: cached_lb,
-            root_ub: cached_ub,
-            conflicts: cached_conflicts,
-            max_activity,
-            activity: Arc::new(activity),
-            pseudocosts,
-            primal_bound: None,
-            min_obj_offset: 0.0,
-            obj_prop: Arc::clone(&st.obj_prop.model),
-            conflict_graph: None,
-            obj_cutoff: None,
-            root_cutoff_tightened: false,
-            budget: Budget::unbounded(),
-            lp_cfg: LpConfig::default(),
-            slot_iter_cap: None,
-            slot_work_cap: None,
-            max_plunge_nodes: MAX_PLUNGE_NODES,
-            max_plunge_iters: MAX_PLUNGE_ITERS,
-            track_cut_activity: false,
-            degenerate_slack_tol: 1e-6,
-            sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
-            dual_proof_max_len: None,
+            model: RoundModelSnapshot {
+                lp_epoch: Arc::clone(&st.cuts.lp_epoch),
+                root_basis: st.cuts.root_basis.clone(),
+                root_lb: cached_lb,
+                root_ub: cached_ub,
+                obj_prop: Arc::clone(&st.prop.obj_prop.model),
+                conflict_graph: None,
+                root_cutoff_tightened: false,
+            },
+            search: RoundSearchSnapshot {
+                conflicts: cached_conflicts,
+                max_activity,
+                activity: Arc::new(activity),
+                pseudocosts,
+                primal_bound: None,
+                min_obj_offset: 0.0,
+                obj_cutoff: None,
+            },
+            policy: SlotBudgetPolicy {
+                budget: Budget::unbounded(),
+                lp_cfg: LpConfig::default(),
+                slot_iter_cap: SlotLimit::Unlimited,
+                slot_work_cap: SlotLimit::Unlimited,
+                max_plunge_nodes: MAX_PLUNGE_NODES,
+                max_plunge_iters: MAX_PLUNGE_ITERS,
+                track_cut_activity: false,
+                degenerate_slack_tol: 1e-6,
+                sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
+                dual_proof_max_len: None,
+            },
         };
         let (outcomes, worker_failed) = pool.execute_round_with_injected_panic(snap, inputs, 0);
         drop(pool);
@@ -833,39 +842,45 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral: true,
             obj_lattice: None,
-            effective_node_limit: None,
+            effective_node_limit: crate::search::NodeLimit::Unlimited,
             num_workers: 4,
         };
         let mut pool = test_pool_from_state(&env, &mut st);
         for _ in 0..3 {
-            let (max_activity, activity) = st.conflicts.activity_snapshot();
+            let (max_activity, activity) = st.prop.conflicts.activity_snapshot();
             let (cached_lb, cached_ub, cached_conflicts) =
-                pool.refresh_cached_refs(&st.root_lb, &st.root_ub, &st.conflicts);
+                pool.refresh_cached_refs(&st.model.root_lb, &st.model.root_ub, &st.prop.conflicts);
             let snap = RoundSnapshot {
-                lp_epoch: Arc::clone(&st.lp_epoch),
-                root_basis: st.root_basis.clone(),
-                root_lb: cached_lb,
-                root_ub: cached_ub,
-                conflicts: cached_conflicts,
-                max_activity,
-                activity: Arc::new(activity),
-                pseudocosts: Arc::new(st.pseudocosts.clone()),
-                primal_bound: None,
-                min_obj_offset: 0.0,
-                obj_prop: Arc::clone(&st.obj_prop.model),
-                conflict_graph: None,
-                obj_cutoff: None,
-                root_cutoff_tightened: false,
-                budget: Budget::unbounded(),
-                lp_cfg: LpConfig::default(),
-                slot_iter_cap: None,
-                slot_work_cap: None,
-                max_plunge_nodes: MAX_PLUNGE_NODES,
-                max_plunge_iters: MAX_PLUNGE_ITERS,
-                track_cut_activity: false,
-                degenerate_slack_tol: 1e-6,
-                sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
-                dual_proof_max_len: None,
+                model: RoundModelSnapshot {
+                    lp_epoch: Arc::clone(&st.cuts.lp_epoch),
+                    root_basis: st.cuts.root_basis.clone(),
+                    root_lb: cached_lb,
+                    root_ub: cached_ub,
+                    obj_prop: Arc::clone(&st.prop.obj_prop.model),
+                    conflict_graph: None,
+                    root_cutoff_tightened: false,
+                },
+                search: RoundSearchSnapshot {
+                    conflicts: cached_conflicts,
+                    max_activity,
+                    activity: Arc::new(activity),
+                    pseudocosts: Arc::new(st.br.pseudocosts.clone()),
+                    primal_bound: None,
+                    min_obj_offset: 0.0,
+                    obj_cutoff: None,
+                },
+                policy: SlotBudgetPolicy {
+                    budget: Budget::unbounded(),
+                    lp_cfg: LpConfig::default(),
+                    slot_iter_cap: SlotLimit::Unlimited,
+                    slot_work_cap: SlotLimit::Unlimited,
+                    max_plunge_nodes: MAX_PLUNGE_NODES,
+                    max_plunge_iters: MAX_PLUNGE_ITERS,
+                    track_cut_activity: false,
+                    degenerate_slack_tol: 1e-6,
+                    sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
+                    dual_proof_max_len: None,
+                },
             };
             let (outcomes, failed) = pool.execute_round(snap, Vec::new());
             assert!(!failed);

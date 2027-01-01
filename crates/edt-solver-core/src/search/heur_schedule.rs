@@ -690,23 +690,27 @@ pub(in crate::search) fn solve_compact_submip(
 }
 
 pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) {
+    let Some(next_rins_nodes) = st.exec.parallel().map(|p| p.next_rins_nodes) else {
+        return;
+    };
     if !env.config.enable_heuristics
         || !env.config.allows_submip()
-        || st.nodes_processed < st.next_par_rins_nodes
+        || st.ctrl.nodes_processed < next_rins_nodes
     {
         return;
     }
     let Some(inc_sol) = st.inc.clone_orig_sol() else {
         return;
     };
-    st.next_par_rins_nodes = st.next_par_rins_nodes.saturating_mul(2);
+    st.exec
+        .with_parallel_mut(|p| p.next_rins_nodes = p.next_rins_nodes.saturating_mul(2));
     if env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
     {
         return;
     }
-    let Some(top) = st.open_nodes.peek().cloned() else {
+    let Some(top) = st.ctrl.open_nodes.peek().cloned() else {
         return;
     };
     if !st.inc.has_verified_solution() || st.inc.bound_fathoms(top.dual_bound) {
@@ -733,7 +737,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
         let hctx = HeurRecordCtx::tree(
             st.inc.orig_obj(),
             min_d.is_finite().then(|| st.lp().to_orig_obj(min_d)),
-            st.pruned_tree_weight,
+            st.ctrl.pruned_tree_weight,
         );
         let primal_cutoff = st.inc.orig_obj();
         run_recorded_submip_heuristic(
@@ -744,8 +748,8 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
             |iters| {
                 let req = SubMipReq {
                     orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
+                    reduced: &st.model.reduced,
+                    map: &st.model.map,
                     cur_lb: &r_lb,
                     cur_ub: &r_ub,
                     lp_primal: &r_sol.primal,
@@ -754,7 +758,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
                     max_lp_iters: None,
                     budget_mode: SubMipBudgetMode::Standard,
                     budget: rins_budget,
-                    seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
+                    seed: env.config.seed.wrapping_add(st.ctrl.nodes_processed + 777),
                     toggles: &env.config.toggles,
                     root_lp_iters: st.heur.lp_base.root,
                     primal_cutoff,

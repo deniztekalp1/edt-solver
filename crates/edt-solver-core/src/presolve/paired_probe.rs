@@ -55,6 +55,13 @@ struct CandRowPair {
     shared_hits: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PairedProbeTotals {
+    pops: usize,
+    nz: usize,
+    probed: usize,
+}
+
 struct PairedProbeWork {
     col_rows: Vec<Vec<(u32, bool)>>,
     row_flags: Vec<u8>,
@@ -65,8 +72,7 @@ struct PairedProbeWork {
     touched_mark: Vec<u32>,
     stamp: u32,
     undo: Vec<(usize, f64, f64)>,
-    /// `[total_pops, total_nz, total_probed]`
-    totals: [usize; 3],
+    totals: PairedProbeTotals,
 }
 
 impl PairedProbeWork {
@@ -127,7 +133,7 @@ impl PairedProbeWork {
             touched_mark: vec![0; n],
             stamp: 1,
             undo: Vec::new(),
-            totals: [0; 3],
+            totals: PairedProbeTotals::default(),
         };
         for &(c0, v0, c1, v1) in st
             .orig_conflicts
@@ -164,9 +170,9 @@ impl PairedProbeWork {
 
     #[inline]
     fn budget_exhausted(&self) -> bool {
-        self.totals[0] >= MAX_TOTAL_PAIR_POPS
-            || self.totals[1] >= MAX_TOTAL_PAIR_NZ
-            || self.totals[2] >= MAX_TOTAL_PAIRS_PROBED
+        self.totals.pops >= MAX_TOTAL_PAIR_POPS
+            || self.totals.nz >= MAX_TOTAL_PAIR_NZ
+            || self.totals.probed >= MAX_TOTAL_PAIRS_PROBED
     }
 
     fn enqueue_directional(&mut self, col: usize, dirs: (bool, bool), skip_row: usize) {
@@ -236,10 +242,10 @@ impl PairedProbeWork {
         }
 
         let max_pops = MAX_TOTAL_PAIR_POPS
-            .saturating_sub(self.totals[0])
+            .saturating_sub(self.totals.pops)
             .min(MAX_PAIR_POPS);
         let max_nz = MAX_TOTAL_PAIR_NZ
-            .saturating_sub(self.totals[1])
+            .saturating_sub(self.totals.nz)
             .min(MAX_PAIR_NZ);
         let (mut contradiction, mut pops, mut nz_scanned) = (false, 0usize, 0usize);
 
@@ -314,8 +320,8 @@ impl PairedProbeWork {
             st.lb[col] = ol;
             st.ub[col] = ou;
         }
-        self.totals[0] += pops;
-        self.totals[1] += nz_scanned;
+        self.totals.pops += pops;
+        self.totals.nz += nz_scanned;
         crate::work::add((pops + nz_scanned).max(1) as u64);
         contradiction
     }
@@ -450,7 +456,7 @@ fn evaluate_demand_pair(
         } else if work.already_conflicts_11(a, b) {
             true
         } else {
-            work.totals[2] += 1;
+            work.totals.probed += 1;
             work.probe_pair_both_one(st, a, b)
         };
         if conflicts {

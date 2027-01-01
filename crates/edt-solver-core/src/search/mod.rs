@@ -126,6 +126,30 @@ const MAX_CONFLICT_DEPTH: u32 = 256;
 const MAX_UNRESOLVED_NODES: usize = 1_024;
 const MAX_NUM_ERR_BRANCHES: usize = 64;
 
+#[derive(Clone, Copy, Debug)]
+enum NodeLimit {
+    Unlimited,
+    Max(u64),
+}
+
+impl NodeLimit {
+    fn from_pair(a: Option<u64>, b: Option<u64>) -> Self {
+        a.zip(b)
+            .map(|(x, y)| x.min(y))
+            .or(a)
+            .or(b)
+            .map_or(Self::Unlimited, Self::Max)
+    }
+
+    #[inline]
+    fn cap(self) -> Option<u64> {
+        match self {
+            Self::Unlimited => None,
+            Self::Max(c) => Some(c),
+        }
+    }
+}
+
 /// Immutable search environment shared throughout the B&B tree.
 struct TreeEnv<'a> {
     orig_problem: &'a MipProblem,
@@ -134,74 +158,239 @@ struct TreeEnv<'a> {
     budget: Budget,
     obj_is_integral: bool,
     obj_lattice: Option<ObjLattice>,
-    effective_node_limit: Option<u64>,
+    effective_node_limit: NodeLimit,
     num_workers: usize,
 }
 
-/// Mutable state owned by the B&B tree loop.
-struct TreeState<'a, 'b> {
+struct TreeModel {
     reduced: MipProblem,
     map: PresolveMap,
-    lp_epoch: Arc<LpEpochData>,
-    lp_solver: DualSimplexSolver,
+    root_lb: Vec<f64>,
+    root_ub: Vec<f64>,
     int_vars: Vec<usize>,
     down_locks: Vec<u32>,
     up_locks: Vec<u32>,
     has_continuous: bool,
-    root_lb: Vec<f64>,
-    root_ub: Vec<f64>,
+}
+
+struct NodeScratch {
     node_lb: Vec<f64>,
     node_ub: Vec<f64>,
     node_changes_buf: Vec<BoundChange>,
     basis_unpack_buf: Option<Basis>,
     sb_scratch: SbScratch,
+}
+
+struct PropEngine {
     fbbt: FbbtWork,
     symmetry: SymmetryData,
     conflicts: ConflictPool,
     conflict_ws: ConflictWorkspace,
+    obj_prop: TreeObjPropState,
+    global_unit_fixings: usize,
+    last_global_prop_fixings: usize,
+}
+
+struct BranchingEngine {
     pseudocosts: Pseudocosts,
     pc_var: PseudocostVariance,
     restart: RestartState,
     dual_stagnation: DualStagnationTracker,
-    root_basis: Option<Arc<Basis>>,
     sb_lp_iters: u64,
-    global_unit_fixings: usize,
-    last_global_prop_fixings: usize,
+    root_min_dual: f64,
+}
+
+struct CutRuntime {
+    lp_epoch: Arc<LpEpochData>,
+    lp_solver: DualSimplexSolver,
+    root_basis: Option<Arc<Basis>>,
+    cut_cache: RootCutCache,
+    tree_cuts: TreeCutManageState,
+    lp_bounds_scope: CutScope,
+}
+
+impl CutRuntime {
+    fn from_root(
+        lp: LpProblem,
+        lp_solver: DualSimplexSolver,
+        mut cut_cache: RootCutCache,
+        root_basis: Arc<Basis>,
+        lp_bounds_scope: CutScope,
+        pool_enabled: bool,
+    ) -> Self {
+        let n = lp.num_cols;
+        let lp_epoch = build_initial_lp_epoch(
+            lp,
+            lp_solver.shared_model(),
+            &mut cut_cache,
+            lp_bounds_scope,
+            pool_enabled,
+        );
+        let tree_cuts = TreeCutManageState::new(
+            cut_cache.pool.policy(),
+            n,
+            lp_epoch.active_cuts.len(),
+            crate::work::current(),
+        );
+        Self {
+            lp_epoch,
+            lp_solver,
+            root_basis: Some(root_basis),
+            cut_cache,
+            tree_cuts,
+            lp_bounds_scope,
+        }
+    }
+}
+
+struct TreeControlState {
     open_nodes: BinaryHeap<SearchNode>,
+    nodes_processed: u64,
+    pruned_tree_weight: f64,
     unresolved_nodes: Vec<SearchNode>,
     num_err_branches: usize,
     next_node_id: u64,
-    nodes_processed: u64,
-    pruned_tree_weight: f64,
-    root_min_dual: f64,
-    inc: IncumbentTracker,
-    metrics: SearchMetrics,
-    trace: &'a mut TraceLog<'b>,
-    par_pool: Option<ParallelTreePool>,
-    carried_plunge: Vec<Option<SearchNode>>,
-    carry_steps: Vec<u32>,
-    slot_watches: Vec<WatchState>,
-    active_plunge: Option<SearchNode>,
-    plunge_steps: u32,
-    plunge_cache: Option<PlungeCacheState>,
     incomplete: bool,
     worker_failed: bool,
     lost_node_min_dual: Option<f64>,
     stop_reason: SolveStatus,
     last_log_nodes: u64,
-    next_par_rins_nodes: u64,
+}
+
+#[derive(Default)]
+struct PlungeCursor {
+    active_node: Option<SearchNode>,
+    steps: u32,
+    cache: Option<PlungeCacheState>,
+}
+
+struct ParallelExecState {
+    pool: Option<ParallelTreePool>,
+    carried_plunge: Vec<Option<SearchNode>>,
+    carry_steps: Vec<u32>,
+    slot_watches: Vec<WatchState>,
+    next_rins_nodes: u64,
+    plunge: PlungeCursor,
+}
+
+enum SearchExecution {
+    Serial(PlungeCursor),
+    Parallel(ParallelExecState),
+}
+
+impl SearchExecution {
+    fn new(num_workers: usize, n: usize) -> Self {
+        if num_workers > 1 {
+            let slots = num_workers * 2;
+            Self::Parallel(ParallelExecState {
+                pool: None,
+                carried_plunge: vec![None; slots],
+                carry_steps: vec![0u32; slots],
+                slot_watches: (0..slots).map(|_| WatchState::new(n)).collect(),
+                next_rins_nodes: 256,
+                plunge: PlungeCursor::default(),
+            })
+        } else {
+            Self::Serial(PlungeCursor::default())
+        }
+    }
+
+    #[inline]
+    fn plunge(&self) -> &PlungeCursor {
+        match self {
+            Self::Serial(p) => p,
+            Self::Parallel(p) => &p.plunge,
+        }
+    }
+
+    #[inline]
+    fn plunge_mut(&mut self) -> &mut PlungeCursor {
+        match self {
+            Self::Serial(p) => p,
+            Self::Parallel(p) => &mut p.plunge,
+        }
+    }
+
+    #[inline]
+    fn plunge_cache_mut(&mut self) -> &mut Option<PlungeCacheState> {
+        &mut self.plunge_mut().cache
+    }
+
+    #[inline]
+    fn parallel(&self) -> Option<&ParallelExecState> {
+        match self {
+            Self::Serial(_) => None,
+            Self::Parallel(p) => Some(p),
+        }
+    }
+
+    #[inline]
+    fn parallel_mut(&mut self) -> Option<&mut ParallelExecState> {
+        match self {
+            Self::Serial(_) => None,
+            Self::Parallel(p) => Some(p),
+        }
+    }
+
+    #[inline]
+    fn with_parallel_mut(&mut self, f: impl FnOnce(&mut ParallelExecState)) {
+        if let Self::Parallel(p) = self {
+            f(p);
+        }
+    }
+
+    #[inline]
+    fn carried_plunge(&self) -> &[Option<SearchNode>] {
+        self.parallel().map_or(&[], |p| &p.carried_plunge)
+    }
+}
+
+/// Mutable state owned by the B&B tree loop.
+struct TreeState<'a, 'b> {
+    model: TreeModel,
+    inc: IncumbentTracker,
+    metrics: SearchMetrics,
+    trace: &'a mut TraceLog<'b>,
     heur: InTreeHeurState,
-    cut_cache: RootCutCache,
-    tree_cuts: TreeCutManageState,
-    lp_bounds_scope: CutScope,
-    obj_prop: TreeObjPropState,
+    buf: NodeScratch,
+    prop: PropEngine,
+    br: BranchingEngine,
+    cuts: CutRuntime,
+    ctrl: TreeControlState,
+    exec: SearchExecution,
     root_red: TreeRootReductionState,
 }
 
 impl<'a, 'b> TreeState<'a, 'b> {
     #[inline]
-    pub(super) fn lp(&self) -> &LpProblem {
-        &self.lp_epoch.lp
+    fn lp(&self) -> &LpProblem {
+        &self.cuts.lp_epoch.lp
+    }
+
+    #[inline]
+    fn clear_serial_plunge(&mut self) {
+        let p = self.exec.plunge_mut();
+        p.active_node = None;
+        p.steps = 0;
+    }
+
+    #[inline]
+    fn record_bound_prune(&mut self, site: crate::stats::BoundPruneSite, count: u64) {
+        self.metrics
+            .telemetry
+            .search
+            .record_bound_prune(site, count);
+    }
+
+    fn fathom_tree_at_root(&mut self) {
+        let unres = self.ctrl.unresolved_nodes.len() as u64;
+        let rem = self.total_open_nodes() as u64 + unres;
+        self.record_bound_prune(crate::stats::BoundPruneSite::Other, rem.max(1));
+        self.metrics.telemetry.search.unresolved_nodes_fathomed += unres;
+        self.clear_all_open_nodes();
+        self.ctrl.unresolved_nodes.clear();
+        self.ctrl.pruned_tree_weight = 1.0;
+        self.prop.obj_prop.root_proven_optimal = true;
     }
 
     fn compute_lp_bounds_scope(
@@ -230,186 +419,151 @@ impl<'a, 'b> TreeState<'a, 'b> {
         conflicts
     }
 
-    fn init_root_components(
-        ready: &mut RootReady,
-        n: usize,
-        root_lb: &[f64],
-        root_ub: &[f64],
-        conflicts_learned: usize,
-    ) -> (InTreeHeurState, RestartState, CutScope, TreeObjPropState) {
-        let heur = InTreeHeurState::new(
-            ready.metrics.lp_iters,
-            ready.root_lp_iters,
-            ready.inc.min_obj(),
-            ready.rins_fix_adapter,
-        );
-        let restart = RestartState::new(
-            &ready.int_vars,
-            root_lb,
-            root_ub,
-            conflicts_learned,
-            ready.root_min_dual,
-        );
-        let lp_bounds_scope = Self::compute_lp_bounds_scope(
-            ready.root_rc_fixed_any,
-            ready.cut_cache.pool.model_generation(),
-            ready.inc.min_obj(),
-        );
-        let obj_prop = TreeObjPropState::new(
-            Arc::new(ObjPropModel::build(&ready.lp, root_lb, root_ub)),
-            ready.conflict_graph.take(),
-            ready.root_rc_fixed_any,
-        );
-        let _ = n;
-        (heur, restart, lp_bounds_scope, obj_prop)
-    }
-
     fn from_root(
         mut ready: RootReady,
         num_workers: usize,
         pool_enabled: bool,
         trace: &'a mut TraceLog<'b>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
-        let n = ready.reduced.num_vars();
-        let (root_lb, root_ub) = (ready.lp.col_lb.clone(), ready.lp.col_ub.clone());
-        let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
-        let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
-        let (heur, restart, lp_bounds_scope, obj_prop) = Self::init_root_components(
-            &mut ready,
-            n,
+        let n = ready.model.reduced.num_vars();
+        let (root_lb, root_ub) = (ready.lp.lp.col_lb.clone(), ready.lp.lp.col_ub.clone());
+        let conflicts = Self::init_root_conflicts(n, &ready.model.init_conflicts);
+        let heur = InTreeHeurState::new(
+            ready.metrics.lp_iters,
+            ready.lp.root_lp_iters,
+            ready.inc.min_obj(),
+            ready.cut.rins_fix_adapter,
+        );
+        let restart = RestartState::new(
+            &ready.lp.int_vars,
             &root_lb,
             &root_ub,
             conflicts.total_learned(),
+            ready.root_min_dual,
+        );
+        let lp_bounds_scope = Self::compute_lp_bounds_scope(
+            ready.cut.root_rc_fixed_any,
+            ready.cut.cut_cache.pool.model_generation(),
+            ready.inc.min_obj(),
+        );
+        let obj_prop = TreeObjPropState::new(
+            Arc::new(ObjPropModel::build(&ready.lp.lp, &root_lb, &root_ub)),
+            ready.cut.conflict_graph.take(),
+            ready.cut.root_rc_fixed_any,
         );
         let root_red = TreeRootReductionState::from_ready(&mut ready, &root_lb, &root_ub);
-        let root_basis = Arc::new(ready.root_sol.basis);
-        let (root_primal, root_obj) = (ready.root_sol.primal, ready.root_sol.obj_value);
-        let sb_scratch = SbScratch::new(n, ready.lp.num_rows);
-        let lp_epoch = build_initial_lp_epoch(
-            ready.lp,
-            ready.lp_solver.shared_model(),
-            &mut ready.cut_cache,
+        let root_basis = Arc::new(ready.lp.root_sol.basis);
+        let (root_primal, root_obj) = (ready.lp.root_sol.primal, ready.lp.root_sol.obj_value);
+        let cuts = CutRuntime::from_root(
+            ready.lp.lp,
+            ready.lp.lp_solver,
+            ready.cut.cut_cache,
+            Arc::clone(&root_basis),
             lp_bounds_scope,
             pool_enabled,
         );
-        let tree_cuts = TreeCutManageState::new(
-            ready.cut_cache.pool.policy(),
-            n,
-            lp_epoch.active_cuts.len(),
-            crate::work::current(),
-        );
+        let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
+        let node_lb = root_lb.clone();
+        let node_ub = root_ub.clone();
         let state = Self {
-            reduced: ready.reduced,
-            map: ready.map,
-            lp_epoch,
-            lp_solver: ready.lp_solver,
-            int_vars: ready.int_vars,
-            down_locks: ready.down_locks,
-            up_locks: ready.up_locks,
-            has_continuous: ready.has_continuous,
-            node_lb: root_lb.clone(),
-            node_ub: root_ub.clone(),
-            node_changes_buf: Vec::new(),
-            basis_unpack_buf: None,
-            sb_scratch,
-            conflict_ws: ConflictWorkspace::new(&root_lb, &root_ub),
-            root_lb,
-            root_ub,
-            fbbt: ready.fbbt,
-            symmetry: ready.symmetry,
-            conflicts,
-            pseudocosts: Pseudocosts::new(n),
-            pc_var: PseudocostVariance::new(n),
-            restart,
-            dual_stagnation: DualStagnationTracker::new(ready.root_min_dual, 1),
-            root_basis: Some(Arc::clone(&root_basis)),
-            sb_lp_iters: 0,
-            global_unit_fixings: 0,
-            last_global_prop_fixings: 0,
-            open_nodes: BinaryHeap::new(),
-            unresolved_nodes: Vec::new(),
-            num_err_branches: 0,
-            next_node_id: 1,
-            nodes_processed: 1,
-            pruned_tree_weight: 0.0,
-            root_min_dual: ready.root_min_dual,
+            model: TreeModel {
+                reduced: ready.model.reduced,
+                map: ready.model.map,
+                root_lb,
+                root_ub,
+                int_vars: ready.lp.int_vars,
+                down_locks: ready.lp.down_locks,
+                up_locks: ready.lp.up_locks,
+                has_continuous: ready.lp.has_continuous,
+            },
             inc: ready.inc,
             metrics: ready.metrics,
             trace,
-            par_pool: None,
-            carried_plunge: vec![None; num_slots],
-            carry_steps: vec![0u32; num_slots],
-            slot_watches: (0..num_slots).map(|_| WatchState::new(n)).collect(),
-            active_plunge: None,
-            plunge_steps: 0,
-            plunge_cache: None,
-            incomplete: false,
-            worker_failed: false,
-            lost_node_min_dual: None,
-            stop_reason: SolveStatus::TimeLimit,
-            last_log_nodes: 0,
-            next_par_rins_nodes: 256,
             heur,
-            cut_cache: ready.cut_cache,
-            tree_cuts,
-            lp_bounds_scope,
-            obj_prop,
+            buf: NodeScratch {
+                node_lb,
+                node_ub,
+                node_changes_buf: Vec::new(),
+                basis_unpack_buf: None,
+                sb_scratch: SbScratch::new(n, cuts.lp_epoch.lp.num_rows),
+            },
+            prop: PropEngine {
+                fbbt: ready.fbbt,
+                symmetry: ready.symmetry,
+                conflicts,
+                conflict_ws,
+                obj_prop,
+                global_unit_fixings: 0,
+                last_global_prop_fixings: 0,
+            },
+            br: BranchingEngine {
+                pseudocosts: Pseudocosts::new(n),
+                pc_var: PseudocostVariance::new(n),
+                restart,
+                dual_stagnation: DualStagnationTracker::new(ready.root_min_dual, 1),
+                sb_lp_iters: 0,
+                root_min_dual: ready.root_min_dual,
+            },
+            cuts,
+            ctrl: TreeControlState {
+                open_nodes: BinaryHeap::new(),
+                nodes_processed: 1,
+                pruned_tree_weight: 0.0,
+                unresolved_nodes: Vec::new(),
+                num_err_branches: 0,
+                next_node_id: 1,
+                incomplete: false,
+                worker_failed: false,
+                lost_node_min_dual: None,
+                stop_reason: SolveStatus::TimeLimit,
+                last_log_nodes: 0,
+            },
+            exec: SearchExecution::new(num_workers, n),
             root_red,
         };
         (state, root_primal, root_basis, root_obj)
     }
 
     fn finish(mut self) -> SearchOutput {
-        self.par_pool = None;
+        self.exec.with_parallel_mut(|p| p.pool = None);
         self.fathom_unresolved_nodes();
         self.fathom_carried_plunge();
-        self.metrics.telemetry.search.pruned_tree_weight = self.pruned_tree_weight;
-        self.metrics.telemetry.search.unresolved_nodes_remaining = self.unresolved_nodes.len();
-        self.metrics
-            .telemetry
-            .lp
-            .merge(&self.lp_solver.take_telemetry());
-        self.metrics.telemetry.cut_pool = self.cut_cache.pool.stats();
+        self.metrics.telemetry.search.pruned_tree_weight = self.ctrl.pruned_tree_weight;
+        self.metrics.telemetry.search.unresolved_nodes_remaining = self.ctrl.unresolved_nodes.len();
+        self.metrics.drain_lp(&mut self.cuts.lp_solver);
+        self.metrics.telemetry.cut_pool = self.cuts.cut_cache.pool.stats();
 
-        if !self.incomplete
-            && !self.worker_failed
-            && self.active_plunge.is_none()
+        let (status, db) = if !self.ctrl.incomplete
+            && !self.ctrl.worker_failed
+            && self.exec.plunge().active_node.is_none()
             && self.carried_plunge_count() == 0
-            && self.open_nodes.is_empty()
-            && self.unresolved_nodes.is_empty()
+            && self.ctrl.open_nodes.is_empty()
+            && self.ctrl.unresolved_nodes.is_empty()
         {
-            let status = self.inc.fathomed_status();
-            let (pb, sol) = self.inc.take_verified();
-            self.metrics.finish(
-                status,
-                pb,
-                pb,
-                sol,
-                self.nodes_processed,
-                self.trace.events(),
-            )
+            (self.inc.fathomed_status(), None)
         } else {
             let mut min_db = self.current_dual_bound(None);
             if let Some(best_min) = self.inc.min_obj() {
                 min_db = min_db.min(best_min);
             }
-            let status =
-                if self.worker_failed || (!self.incomplete && !self.unresolved_nodes.is_empty()) {
-                    SolveStatus::Unknown
-                } else {
-                    self.stop_reason
-                };
-            let orig_db = self.lp().to_orig_obj(min_db);
-            let (pb, sol) = self.inc.take_verified();
-            self.metrics.finish(
-                status,
-                pb,
-                Some(orig_db),
-                sol,
-                self.nodes_processed,
-                self.trace.events(),
-            )
-        }
+            let status = if self.ctrl.worker_failed
+                || (!self.ctrl.incomplete && !self.ctrl.unresolved_nodes.is_empty())
+            {
+                SolveStatus::Unknown
+            } else {
+                self.ctrl.stop_reason
+            };
+            (status, Some(self.lp().to_orig_obj(min_db)))
+        };
+        let (pb, sol) = self.inc.take_verified();
+        self.metrics.finish(
+            status,
+            pb,
+            db.or(pb),
+            sol,
+            self.ctrl.nodes_processed,
+            self.trace.events(),
+        )
     }
 }
 
@@ -474,10 +628,7 @@ pub fn run_branch_and_bound_with_trace(
             budget,
             obj_is_integral,
             obj_lattice,
-            effective_node_limit: match (budget.node_limit(), config.max_nodes) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            },
+            effective_node_limit: NodeLimit::from_pair(budget.node_limit(), config.max_nodes),
             num_workers: config.threads.max(1),
         };
         let (mut st, root_primal, root_basis, root_obj) = TreeState::from_root(
@@ -488,7 +639,7 @@ pub fn run_branch_and_bound_with_trace(
                 .is_enabled(crate::toggles::Component::CutPool),
             trace,
         );
-        st.nodes_processed = st.nodes_processed.saturating_add(carried_nodes);
+        st.ctrl.nodes_processed = st.ctrl.nodes_processed.saturating_add(carried_nodes);
 
         let root_min_obj = to_min_obj(prob.orig.obj_sense, root_obj);
         if !seed_root_children(&env, &mut st, &root_primal, &root_basis, root_min_obj) {
@@ -526,7 +677,7 @@ fn run_tree_loop(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> Option<Box<Ro
             }
             RestartExec::NoRestart => {}
         }
-        if env.num_workers > 1 && st.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
+        if env.num_workers > 1 && st.ctrl.nodes_processed >= 32 && st.total_open_nodes() >= 2 {
             match run_parallel_batch_step(env, st) {
                 LoopControl::Break => return None,
                 LoopControl::Continue => {
@@ -556,7 +707,7 @@ mod tests {
     use crate::index::{ColIdx, NodeId};
     use crate::presolve::{PresolveStatus, presolve_mip_with_options};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
-    use crate::search::root::solve_root_with_restarts;
+    use crate::search::root::solve_root_with_restarts_ref as solve_root_with_restarts;
     use crate::search::types::BranchDir;
     use crate::toggles::SolverToggles;
 
@@ -913,7 +1064,7 @@ mod tests {
             return;
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
-        assert!(!st.incomplete);
+        assert!(!st.ctrl.incomplete);
         assert!(st.try_accept_incumbent(
             &prob,
             vec![1.0, 0.0, 0.0],
@@ -921,7 +1072,7 @@ mod tests {
             "test",
             Budget::unbounded()
         ));
-        assert_eq!(st.unresolved_nodes.len(), 1);
+        assert_eq!(st.ctrl.unresolved_nodes.len(), 1);
         assert!((st.current_dual_bound(None) - (-2.5)).abs() < 1e-9);
 
         let out = st.finish();
@@ -947,7 +1098,7 @@ mod tests {
             "test",
             Budget::unbounded()
         ));
-        assert_eq!(st.unresolved_nodes.len(), 1);
+        assert_eq!(st.ctrl.unresolved_nodes.len(), 1);
         assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 0);
 
         assert!(st.try_accept_incumbent(
@@ -957,7 +1108,7 @@ mod tests {
             "test",
             Budget::unbounded()
         ));
-        assert_eq!(st.unresolved_nodes.len(), 0);
+        assert_eq!(st.ctrl.unresolved_nodes.len(), 0);
         assert_eq!(st.metrics.telemetry.search.unresolved_nodes_fathomed, 1);
 
         let out = st.finish();
@@ -977,7 +1128,7 @@ mod tests {
         };
         assert!(!st.record_unresolved_node(dummy_unresolved_node(1, -2.5)));
         assert!(st.inc.orig_obj().is_none());
-        assert!(st.open_nodes.is_empty());
+        assert!(st.ctrl.open_nodes.is_empty());
 
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Unknown);
@@ -999,8 +1150,8 @@ mod tests {
         assert!(
             st.record_unresolved_node(dummy_unresolved_node(MAX_UNRESOLVED_NODES as u64, -2.5))
         );
-        assert!(st.incomplete);
-        assert_eq!(st.stop_reason, SolveStatus::Unknown);
+        assert!(st.ctrl.incomplete);
+        assert_eq!(st.ctrl.stop_reason, SolveStatus::Unknown);
 
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Unknown);
@@ -1017,8 +1168,8 @@ mod tests {
             return;
         };
         assert!(!st_fathom.record_unresolved_dual_node(NodeId(7), 2, -2.0));
-        assert!(!st_fathom.incomplete);
-        assert_eq!(st_fathom.unresolved_nodes.len(), 1);
+        assert!(!st_fathom.ctrl.incomplete);
+        assert_eq!(st_fathom.ctrl.unresolved_nodes.len(), 1);
         assert!(st_fathom.try_accept_incumbent(
             &prob,
             vec![1.0, 1.0, 0.0],
@@ -1026,7 +1177,7 @@ mod tests {
             "test",
             Budget::unbounded()
         ));
-        assert_eq!(st_fathom.unresolved_nodes.len(), 0);
+        assert_eq!(st_fathom.ctrl.unresolved_nodes.len(), 0);
         let out_opt = st_fathom.finish();
         assert_eq!(out_opt.status, SolveStatus::Optimal);
         assert_eq!(out_opt.primal_bound, Some(-2.0));
@@ -1298,21 +1449,21 @@ mod tests {
         dbg_sol: &crate::paranoia::DebugSolution,
     ) -> usize {
         let mut contains_dbg = 0usize;
-        while let Some(c) = st.open_nodes.pop() {
+        while let Some(c) = st.ctrl.open_nodes.pop() {
             assert_eq!((c.depth, c.dual_bound), (2, -2.5));
             assert!(c.basis.is_none() && c.origin.is_none());
             let mut changes = Vec::new();
             c.bound_changes.materialize_into(&mut changes);
             let (mut clb, mut cub) = (vec![0.0; 3], vec![0.0; 3]);
             assert!(types::apply_node_bounds(
-                &st.root_lb,
-                &st.root_ub,
+                &st.model.root_lb,
+                &st.model.root_ub,
                 &changes,
                 &mut clb,
                 &mut cub
             ));
             contains_dbg +=
-                usize::from(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &clb, &cub));
+                usize::from(dbg_sol.in_reduced_box(&st.model.map.reduced_to_orig, &clb, &cub));
         }
         contains_dbg
     }
@@ -1325,16 +1476,20 @@ mod tests {
         };
         let parent = dummy_unresolved_node(1, -2.5);
         let dbg_sol = crate::paranoia::DebugSolution::new(vec![1.0, 1.0, 0.0], 1e-6);
-        assert!(dbg_sol.in_reduced_box(&st.map.reduced_to_orig, &st.root_lb, &st.root_ub));
+        assert!(dbg_sol.in_reduced_box(
+            &st.model.map.reduced_to_orig,
+            &st.model.root_lb,
+            &st.model.root_ub
+        ));
 
         assert!(!st.handle_numerical_error_node(parent, Some((0, 0.0))));
         assert_eq!(
             (
-                st.num_err_branches,
-                st.unresolved_nodes.len(),
+                st.ctrl.num_err_branches,
+                st.ctrl.unresolved_nodes.len(),
                 st.metrics.telemetry.search.numerical_errors,
                 st.metrics.telemetry.search.numerical_recoveries,
-                st.open_nodes.len(),
+                st.ctrl.open_nodes.len(),
             ),
             (1, 0, 0, 1, 2)
         );
@@ -1352,8 +1507,8 @@ mod tests {
         }
         assert_eq!(
             (
-                st.num_err_branches,
-                st.unresolved_nodes.len(),
+                st.ctrl.num_err_branches,
+                st.ctrl.unresolved_nodes.len(),
                 st.metrics.telemetry.search.numerical_errors,
             ),
             (MAX_NUM_ERR_BRANCHES, 0, 0)
@@ -1362,7 +1517,7 @@ mod tests {
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(999, -2.5), Some((0, 0.0))));
         assert_eq!(
             (
-                st.unresolved_nodes.len(),
+                st.ctrl.unresolved_nodes.len(),
                 st.metrics.telemetry.search.numerical_errors,
             ),
             (1, 1)
@@ -1378,7 +1533,7 @@ mod tests {
         assert!(!st.handle_numerical_error_node(dummy_unresolved_node(1001, -2.0), None));
         assert_eq!(
             (
-                st.unresolved_nodes.len(),
+                st.ctrl.unresolved_nodes.len(),
                 st.metrics.telemetry.search.numerical_errors,
                 st.metrics.telemetry.search.unresolved_nodes_fathomed,
             ),

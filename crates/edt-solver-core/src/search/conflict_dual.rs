@@ -747,10 +747,9 @@ pub(super) fn eval_worker_bound_prune_and_dual_proof(
     let (cutoff_tightened, cut_free_fallback) = flags;
     let site = if lp_sol.status == LpStatus::DualCutoff {
         Some(BoundPruneSite::LpCutoff)
-    } else if snap
-        .primal_bound
-        .is_some_and(|pb| pb.fathoms_min_dual_with_offset(node_safe_min_dual, snap.min_obj_offset))
-    {
+    } else if snap.search.primal_bound.is_some_and(|pb| {
+        pb.fathoms_min_dual_with_offset(node_safe_min_dual, snap.search.min_obj_offset)
+    }) {
         Some(BoundPruneSite::LpOpt)
     } else {
         None
@@ -758,10 +757,10 @@ pub(super) fn eval_worker_bound_prune_and_dual_proof(
     if site.is_none() || cut_free_fallback {
         return (site, None);
     }
-    let Some(max_clause_len) = snap.dual_proof_max_len else {
+    let Some(max_clause_len) = snap.policy.dual_proof_max_len else {
         return (site, None);
     };
-    let Some(pb) = snap.primal_bound else {
+    let Some(pb) = snap.search.primal_bound else {
         return (site, None);
     };
     let Some(cutoff_rhs) = dual_proof_cutoff_rhs(pb, st.obj_lattice, st.obj_is_integral) else {
@@ -777,12 +776,12 @@ pub(super) fn eval_worker_bound_prune_and_dual_proof(
     let dp_mark = ProfileMark::start();
     let ctx = DualProofExtractCtx {
         reduced: &st.reduced,
-        lp: &snap.lp_epoch.lp,
-        scaled_model: &snap.lp_epoch.model,
-        store: &snap.conflicts,
+        lp: &snap.model.lp_epoch.lp,
+        scaled_model: &snap.model.lp_epoch.model,
+        store: &snap.search.conflicts,
         activity: ActivityView {
-            max_activity: snap.max_activity,
-            activity: &snap.activity,
+            max_activity: snap.search.max_activity,
+            activity: &snap.search.activity,
         },
     };
     let lp_data = DualProofLpData {
@@ -796,7 +795,7 @@ pub(super) fn eval_worker_bound_prune_and_dual_proof(
     let dp = extract_dual_proof_clause(
         &ctx,
         &lp_data,
-        (&snap.root_lb, &snap.root_ub),
+        (&snap.model.root_lb, &snap.model.root_ub),
         node_bounds,
         Some(trail),
     );
@@ -806,9 +805,9 @@ pub(super) fn eval_worker_bound_prune_and_dual_proof(
 
 impl TreeState<'_, '_> {
     pub(super) fn finish_global_fathom(&mut self) {
-        self.pruned_tree_weight = 1.0;
+        self.ctrl.pruned_tree_weight = 1.0;
         self.clear_all_open_nodes();
-        self.unresolved_nodes.clear();
+        self.ctrl.unresolved_nodes.clear();
     }
 
     #[inline]
@@ -824,7 +823,7 @@ impl TreeState<'_, '_> {
     #[inline]
     pub(super) fn worker_dual_proof_max_len(&self) -> Option<usize> {
         self.dual_proof_work_allowed()
-            .then(|| dual_proof_max_clause_len(&self.conflicts))
+            .then(|| dual_proof_max_clause_len(&self.prop.conflicts))
     }
 
     pub(super) fn handle_lp_infeasible_after_cutoff(
@@ -843,19 +842,19 @@ impl TreeState<'_, '_> {
                 .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         });
         let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
-            lp: &self.lp_epoch.lp,
+            reduced: &self.model.reduced,
+            map: &self.model.map,
+            lp: &self.cuts.lp_epoch.lp,
             debug_sol: dual_proof_dbg,
         };
         let res = learn_farkas_conflict(
             &model,
             ray,
-            (&mut self.root_lb, &mut self.root_ub),
+            (&mut self.model.root_lb, &mut self.model.root_ub),
             node_bounds,
             None,
-            &mut self.conflict_ws,
-            &mut self.conflicts,
+            &mut self.prop.conflict_ws,
+            &mut self.prop.conflicts,
         );
         self.metrics
             .profiler
@@ -870,7 +869,7 @@ impl TreeState<'_, '_> {
             FarkasLearnResult::UnitFixed => {
                 self.mark_root_cutoff_tightened();
                 self.metrics.telemetry.search.dual_proof_units += 1;
-                self.global_unit_fixings += 1;
+                self.prop.global_unit_fixings += 1;
                 self.refresh_obj_prop_baseline();
                 if self.maybe_propagate_global_units() {
                     false
@@ -920,13 +919,13 @@ impl TreeState<'_, '_> {
         }
 
         let mark = ProfileMark::start();
-        let (max_activity, activity) = self.conflicts.activity_view();
-        let max_clause_len = dual_proof_max_clause_len(&self.conflicts);
+        let (max_activity, activity) = self.prop.conflicts.activity_view();
+        let max_clause_len = dual_proof_max_clause_len(&self.prop.conflicts);
         let ctx = DualProofExtractCtx {
-            reduced: &self.reduced,
-            lp: &self.lp_epoch.lp,
-            scaled_model: &self.lp_epoch.model,
-            store: self.conflicts.store(),
+            reduced: &self.model.reduced,
+            lp: &self.cuts.lp_epoch.lp,
+            scaled_model: &self.cuts.lp_epoch.model,
+            store: self.prop.conflicts.store(),
             activity: ActivityView {
                 max_activity,
                 activity,
@@ -943,9 +942,9 @@ impl TreeState<'_, '_> {
         let extracted = extract_dual_proof_clause(
             &ctx,
             &lp_data,
-            (&self.root_lb, &self.root_ub),
-            (&self.node_lb, &self.node_ub),
-            Some(&mut self.fbbt.trail),
+            (&self.model.root_lb, &self.model.root_ub),
+            (&self.buf.node_lb, &self.buf.node_ub),
+            Some(&mut self.prop.fbbt.trail),
         );
         let global_fathomed = self.commit_extracted_dual_proof(env, extracted);
         self.metrics
@@ -969,18 +968,23 @@ impl TreeState<'_, '_> {
         let Some(mut clause) = extracted.clause else {
             return false;
         };
-        if !simplify_bound_disj(&self.reduced, &self.root_lb, &self.root_ub, &mut clause) {
+        if !simplify_bound_disj(
+            &self.model.reduced,
+            &self.model.root_lb,
+            &self.model.root_ub,
+            &mut clause,
+        ) {
             return false;
         }
         let final_len = clause.len();
         if final_len >= 2 {
             let all_bin = clause
                 .iter()
-                .all(|l| l.to_bin_nogood(&self.reduced).is_some());
+                .all(|l| l.to_bin_nogood(&self.model.reduced).is_some());
             let cap = if all_bin {
-                dual_proof_max_clause_len(&self.conflicts)
+                dual_proof_max_clause_len(&self.prop.conflicts)
             } else {
-                dual_proof_max_gen_len(&self.conflicts)
+                dual_proof_max_gen_len(&self.prop.conflicts)
             };
             if final_len > cap {
                 return false;
@@ -991,18 +995,18 @@ impl TreeState<'_, '_> {
                 .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
         });
         let model = ConflictModel {
-            reduced: &self.reduced,
-            map: &self.map,
-            lp: &self.lp_epoch.lp,
+            reduced: &self.model.reduced,
+            map: &self.model.map,
+            lp: &self.cuts.lp_epoch.lp,
             debug_sol: dual_proof_dbg,
         };
         let uip_res = commit_learned_disjunction(
             &model,
-            (&mut self.root_lb, &mut self.root_ub),
+            (&mut self.model.root_lb, &mut self.model.root_ub),
             clause,
             extracted.lbd,
             &extracted.bumped,
-            &mut self.conflicts,
+            &mut self.prop.conflicts,
             "dual_proof_conflict",
         );
         match uip_res {
@@ -1016,7 +1020,7 @@ impl TreeState<'_, '_> {
             UipLearnResult::UnitFixed => {
                 self.mark_root_cutoff_tightened();
                 self.metrics.telemetry.search.dual_proof_units += 1;
-                self.global_unit_fixings += 1;
+                self.prop.global_unit_fixings += 1;
                 self.refresh_obj_prop_baseline();
                 if self.maybe_propagate_global_units() {
                     false
@@ -1147,7 +1151,7 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral,
             obj_lattice,
-            effective_node_limit: None,
+            effective_node_limit: crate::search::NodeLimit::Unlimited,
             num_workers: 1,
         };
         let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace);
@@ -1231,7 +1235,7 @@ mod tests {
 
         let ctrl = run_serial_node_step(&env, &mut st);
         assert!(matches!(ctrl, LoopControl::Break));
-        assert!(st.obj_prop.root_cutoff_tightened);
+        assert!(st.prop.obj_prop.root_cutoff_tightened);
         assert_eq!(st.metrics.telemetry.search.dual_proof_global_fathoms, 1);
         assert_eq!(st.total_open_nodes(), 0);
         let out = st.finish();

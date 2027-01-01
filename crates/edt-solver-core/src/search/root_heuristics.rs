@@ -2,7 +2,6 @@
 
 use super::rins_two_round::run_root_rins_two_round;
 use crate::index::NodeId;
-use crate::lp::LpSolution;
 use crate::search::diving::{DiveMode, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
@@ -46,8 +45,8 @@ pub(super) fn root_heur_ctx(
     st: &RootState<'_, '_>,
     iter: &RootIterData,
 ) -> HeurRecordCtx {
-    let dual = if st.root_min_dual.is_finite() {
-        Some(iter.lp.to_orig_obj(st.root_min_dual))
+    let dual = if st.dual.min_dual.is_finite() {
+        Some(iter.lp.to_orig_obj(st.dual.min_dual))
     } else {
         iter.root_sol
             .safe_dual_bound
@@ -89,7 +88,7 @@ where
             let (lp, solver) = if use_lean {
                 (&iter.lean_lp, &mut iter.lean_solver)
             } else {
-                (&iter.lp, &mut iter.lp_solver)
+                (&iter.lp, &mut iter.aux.lp_solver)
             };
             let budget = env.budget.sub_budget_with_work(f64::INFINITY, work_cap);
             let ctx = HeurCtx {
@@ -112,6 +111,32 @@ where
         },
         |sol| accept_root(env, &mut st.inc, st.trace, sol, src),
     )
+}
+
+fn finish_pre_cut_heuristics(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    iter: &mut RootIterData,
+    restart_idx: u32,
+    polish_cap: u64,
+) {
+    let cur_min_dual = iter.root_sol.safe_dual_bound.map_or_else(
+        || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
+        |orig_db| orig_db.to_min(env.orig_problem.obj_sense).value(),
+    );
+    if let Some(best_min) = st.inc.min_obj()
+        && relative_gap(best_min, cur_min_dual) > ROOT_POLISH_MIN_GAP
+    {
+        run_root_2opt_swap_polish(
+            env,
+            st,
+            iter,
+            (restart_idx, HeurPhase::RootPreCut),
+            20,
+            polish_cap,
+        );
+    }
+    st.metrics.drain_lp(&mut iter.lean_solver);
 }
 
 pub(super) fn run_pre_cut_heuristics(
@@ -181,22 +206,7 @@ pub(super) fn run_pre_cut_heuristics(
             |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, steps, iters),
         );
     }
-    if let Some(best_min) = st.inc.min_obj()
-        && relative_gap(best_min, cur_min_dual) > ROOT_POLISH_MIN_GAP
-    {
-        run_root_2opt_swap_polish(
-            env,
-            st,
-            iter,
-            (restart_idx, HeurPhase::RootPreCut),
-            20,
-            pre_cut_work,
-        );
-    }
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lean_solver.take_telemetry());
+    finish_pre_cut_heuristics(env, st, iter, restart_idx, pre_cut_work);
 }
 
 pub(super) fn run_root_heuristics_phase(
@@ -223,14 +233,8 @@ pub(super) fn run_root_heuristics_phase(
         let _guard = crate::work::WorkStopGuard::new(available);
         run_root_diving_phase(env, st, iter, restart_idx, available);
     }
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lean_solver.take_telemetry());
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lp_solver.take_telemetry());
+    st.metrics.drain_lp(&mut iter.lean_solver);
+    st.metrics.drain_lp(&mut iter.aux.lp_solver);
 }
 
 #[derive(Clone, Copy)]
@@ -267,7 +271,7 @@ fn run_root_dive_loop(
         let cur_tight_inc = st
             .inc
             .min_obj()
-            .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
+            .is_some_and(|bm| relative_gap(bm, st.dual.min_dual) <= 0.05);
         match policy {
             DiveStopPolicy::StopOnFirstIncAndTwoMisses => {
                 if zero_yield >= 2 || (stop_on_first_inc && st.inc.min_obj().is_some()) {
@@ -289,24 +293,16 @@ fn run_root_dive_loop(
             .config
             .seed
             .wrapping_add(mode.seed_offset() + u64::from(restart_idx) * 17);
-        let improved = match policy {
-            DiveStopPolicy::StopOnFirstIncAndTwoMisses => run_capped_lp_heur(
-                env,
-                st,
-                iter,
-                (Component::Diving, HeurPhase::RootPostCut, "root:diving"),
-                (false, seed, None, rem_work),
-                |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, dive_steps, iters),
-            ),
-            DiveStopPolicy::StopAfterTwoTightIncMisses => run_root_lp_heur(
-                env,
-                st,
-                iter,
-                (Component::Diving, HeurPhase::RootPostCut, "root:diving"),
-                (false, seed, None, rem_work),
-                |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, dive_steps, iters),
-            ),
-        };
+        let _guard = matches!(policy, DiveStopPolicy::StopOnFirstIncAndTwoMisses)
+            .then(|| WorkStopGuard::new(rem_work));
+        let improved = run_root_lp_heur(
+            env,
+            st,
+            iter,
+            (Component::Diving, HeurPhase::RootPostCut, "root:diving"),
+            (false, seed, None, rem_work),
+            |ctx, solver, iters| try_diving_heuristic(ctx, solver, mode, dive_steps, iters),
+        );
         if improved {
             zero_yield = 0;
         } else if matches!(policy, DiveStopPolicy::StopOnFirstIncAndTwoMisses) || cur_tight_inc {
@@ -325,7 +321,7 @@ fn run_root_diving_phase(
     let has_tight_inc = st
         .inc
         .min_obj()
-        .is_some_and(|bm| relative_gap(bm, st.root_min_dual) <= 0.05);
+        .is_some_and(|bm| relative_gap(bm, st.dual.min_dual) <= 0.05);
     let modes: &[DiveMode] = match (restart_idx == 0, has_tight_inc) {
         (true, true) => &[
             DiveMode::Fractional,
@@ -392,22 +388,7 @@ pub(super) fn run_root_rins_dive(
     );
 }
 
-/// Runs periodic node-level heuristics in serial B&B. Returns `true` if node is now pruned by bound.
-pub(super) fn run_serial_node_heuristics(
-    env: &crate::search::TreeEnv<'_>,
-    st: &mut crate::search::TreeState<'_, '_>,
-    node_id: NodeId,
-    node_safe_min_dual: f64,
-    lp_sol: &LpSolution,
-) -> bool {
-    crate::search::in_tree_heur::run_serial_node_heuristics(
-        env,
-        st,
-        node_id,
-        node_safe_min_dual,
-        lp_sol,
-    )
-}
+pub(super) use crate::search::in_tree_heur::run_serial_node_heuristics;
 
 const BUDGETED_LOCAL_MIP_MIN_GAP: f64 = 0.05;
 const BUDGETED_RINS_SECOND_PASS_MIN_GAP: f64 = 0.001;
@@ -427,37 +408,31 @@ pub(super) struct RootHeurWorkBudget {
 impl RootHeurWorkBudget {
     #[must_use]
     pub(super) fn new(root_lp_work: u64, restart_idx: u32, has_incumbent: bool) -> Self {
-        let pre_cut_round = if root_lp_work > 8_000_000 {
-            (root_lp_work / 2).clamp(4_000_000, 12_000_000)
-        } else {
-            root_lp_work.clamp(1_000_000, 4_000_000)
-        };
-        let pre_cut_dive = root_lp_work.clamp(1_000_000, 4_000_000);
-        let post_cut_round = if root_lp_work > 8_000_000 {
-            (root_lp_work / 2).clamp(4_000_000, 16_000_000)
-        } else {
-            root_lp_work.clamp(1_000_000, 4_000_000)
+        let round_cap = |max_hi| {
+            if root_lp_work > 8_000_000 {
+                (root_lp_work / 2).clamp(4_000_000, max_hi)
+            } else {
+                root_lp_work.clamp(1_000_000, 4_000_000)
+            }
         };
         let post_cut_dive = match (restart_idx == 0, has_incumbent) {
             (true, true) => root_lp_work.saturating_mul(2).clamp(2_000_000, 8_000_000),
             (true, false) => root_lp_work.saturating_mul(3).clamp(4_000_000, 12_000_000),
             (false, _) => root_lp_work.clamp(1_500_000, 4_000_000),
         };
-        let feas_jump = Self::feas_jump_work_cap(has_incumbent);
         let submip_call = if restart_idx == 0 {
             root_lp_work.saturating_mul(4).clamp(12_000_000, 80_000_000)
         } else {
             root_lp_work.saturating_mul(2).clamp(6_000_000, 40_000_000)
         };
-        let polish = root_lp_work.saturating_mul(2).clamp(3_000_000, 8_000_000);
         Self {
-            pre_cut_round,
-            pre_cut_dive,
-            post_cut_round,
+            pre_cut_round: round_cap(12_000_000),
+            pre_cut_dive: root_lp_work.clamp(1_000_000, 4_000_000),
+            post_cut_round: round_cap(16_000_000),
             post_cut_dive,
-            feas_jump,
+            feas_jump: Self::feas_jump_work_cap(has_incumbent),
             submip_call,
-            polish,
+            polish: root_lp_work.saturating_mul(2).clamp(3_000_000, 8_000_000),
         }
     }
 
@@ -503,20 +478,8 @@ fn run_capped_lp_heur<F>(
 where
     F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
-    let (use_lean, seed, best_min_obj, work_cap) = opts;
-    if work_cap == 0 || env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
-        return false;
-    }
-    let _work_guard = crate::work::WorkStopGuard::new(work_cap);
-    run_root_lp_heur(
-        env,
-        st,
-        iter,
-        comp_src,
-        (use_lean, seed, best_min_obj, work_cap),
-        f,
-    )
+    let _guard = (opts.3 > 0).then(|| WorkStopGuard::new(opts.3));
+    run_root_lp_heur(env, st, iter, comp_src, opts, f)
 }
 
 pub(super) fn run_budgeted_pre_cut_heuristics(
@@ -566,26 +529,7 @@ pub(super) fn run_budgeted_pre_cut_heuristics(
         );
     }
 
-    let cur_min_dual = iter.root_sol.safe_dual_bound.map_or_else(
-        || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
-        |orig_db| orig_db.to_min(env.orig_problem.obj_sense).value(),
-    );
-    if let Some(best_min) = st.inc.min_obj()
-        && relative_gap(best_min, cur_min_dual) > ROOT_POLISH_MIN_GAP
-    {
-        run_root_2opt_swap_polish(
-            env,
-            st,
-            iter,
-            (restart_idx, HeurPhase::RootPreCut),
-            20,
-            caps.pre_cut_round,
-        );
-    }
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lean_solver.take_telemetry());
+    finish_pre_cut_heuristics(env, st, iter, restart_idx, caps.pre_cut_round);
 }
 
 pub(super) fn run_budgeted_root_heuristics_phase(
@@ -615,14 +559,8 @@ pub(super) fn run_budgeted_root_heuristics_phase(
         run_budgeted_heavy_heuristics(env, st, iter, restart_idx, inc_before_phase, caps);
     }
 
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lean_solver.take_telemetry());
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lp_solver.take_telemetry());
+    st.metrics.drain_lp(&mut iter.lean_solver);
+    st.metrics.drain_lp(&mut iter.aux.lp_solver);
 }
 
 fn run_budgeted_root_diving_phase(
@@ -666,7 +604,7 @@ fn run_budgeted_feas_jump(env: &RootEnv<'_>, st: &mut RootState<'_, '_>, iter: &
         && st
             .inc
             .min_obj()
-            .is_none_or(|best_min| (best_min - st.root_min_dual) > 0.05 * (1.0 + best_min.abs()));
+            .is_none_or(|best_min| (best_min - st.dual.min_dual) > 0.05 * (1.0 + best_min.abs()));
     if !need_fj || env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
     }
@@ -705,8 +643,7 @@ fn run_budgeted_rens(
     iter: &RootIterData,
     call_cap: u64,
 ) {
-    let need_rens = !st.root_bound_fathoms();
-    if !need_rens
+    if st.root_bound_fathoms()
         || call_cap == 0
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -752,7 +689,7 @@ fn run_budgeted_incumbent_polish(
         );
     }
     if restart_idx > 0 && inc_changed {
-        st.rins_fix_adapter.on_new_incumbent();
+        st.cut.rins_fix_adapter.on_new_incumbent();
     }
     run_root_rins_submip_loop(
         env,
@@ -815,7 +752,7 @@ pub(super) fn dispatch(
             |ctx, solver, iters| try_rounding_heuristic(ctx, solver, cont, true, iters),
         );
     }
-    if stalled(iter.initial_incumbent, st.inc.verified_min_obj()) {
+    if stalled(iter.aux.initial_incumbent, st.inc.verified_min_obj()) {
         run_root_rins_two_round(env, st, iter, restart, deadline);
     }
     if st.root_bound_fathoms() {
