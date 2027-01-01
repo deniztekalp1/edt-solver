@@ -336,3 +336,56 @@ fn large_offset_lattice_false_opt_mps_finds_true_optimum() {
         "expected dual <= 1000021.0, got {dual}"
     );
 }
+
+#[test]
+fn sp_probing_fixed_scale_tol_regression_finds_true_optimum() {
+    let mps_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/regressions/sp_probing_fixed_scale_tol.mps");
+    let parsed = read_mps_file(&mps_path);
+    assert!(parsed.is_ok(), "failed to parse: {:?}", parsed.err());
+    let Ok(prob) = parsed else {
+        return;
+    };
+
+    let vals: Vec<f64> = prob
+        .vars
+        .iter()
+        .map(|v| f64::from(u8::from(matches!(v.name.as_str(), "XFIX" | "Z1" | "Y"))))
+        .collect();
+    assert!(
+        verify_original_solution(&prob, &vals).is_some(),
+        "witness solution must be feasible"
+    );
+    let dbg = DebugSolution::new(vals, 1e-6);
+
+    let out_paranoia = solve_mip(
+        &prob,
+        &SolveConfig {
+            seed: 42,
+            debug_solution: Some(dbg),
+            ..SolveConfig::default()
+        },
+    );
+    assert_eq!(out_paranoia.stats.status, SolveStatus::Optimal);
+    let got_p = out_paranoia.stats.primal_bound.unwrap_or(f64::NAN);
+    assert!(
+        (got_p - (-10.0)).abs() <= 1e-6,
+        "paranoia solve expected -10.0, got {got_p}"
+    );
+
+    let out = solve_mip(
+        &prob,
+        &SolveConfig {
+            seed: 42,
+            ..SolveConfig::default()
+        },
+    );
+    assert_eq!(out.stats.status, SolveStatus::Optimal);
+    let primal = out.stats.primal_bound.unwrap_or(f64::NAN);
+    let dual = out.stats.dual_bound.unwrap_or(f64::NAN);
+    assert!(
+        (primal - (-10.0)).abs() <= 1e-6,
+        "expected primal -10.0, got {primal} (dual={dual})"
+    );
+    assert!(dual <= -10.0 + 1e-6, "expected dual <= -10.0, got {dual}");
+}

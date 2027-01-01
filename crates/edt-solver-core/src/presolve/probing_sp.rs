@@ -329,7 +329,7 @@ pub(super) fn merge_row_terms(
     let mut prev_c = 0usize;
     let mut strictly_sorted = true;
     for (&c, &a) in st.row_cols[row].iter().zip(st.row_vals[row].iter()) {
-        if a.abs() <= 1e-13 {
+        if a == 0.0 {
             continue;
         }
         if st.substituted[c] || !a.is_finite() {
@@ -353,7 +353,7 @@ pub(super) fn merge_row_terms(
         let (c, a) = out[idx];
         if w > 0 && out[w - 1].0 == c {
             out[w - 1].1 += a;
-            if out[w - 1].1.abs() <= 1e-13 {
+            if out[w - 1].1 == 0.0 {
                 w -= 1;
             }
         } else {
@@ -375,25 +375,23 @@ pub(super) fn relax_row_to_bins(
     let mut shift = 0.0_f64;
     let mut scale = 0.0_f64;
     for &(c, a) in row_terms {
-        if st.is_fixed(c) {
-            let t = a * st.fixed_val(c);
-            if !t.is_finite() || t.abs() > MAX_ROW_COEFF_MAG {
-                return None;
-            }
-            shift += t;
-            scale += t.abs() + a.abs();
-            continue;
-        }
         if is_unfixed_bin01_int(st, c) {
             bin_out.push((c, a));
             continue;
         }
-        let bnd = if sign * a > 0.0 { st.lb[c] } else { st.ub[c] };
+        if st.lb[c].is_nan() || st.ub[c].is_nan() {
+            return None;
+        }
+        let bnd = if sign * a > 0.0 {
+            st.lb[c].min(st.ub[c])
+        } else {
+            st.lb[c].max(st.ub[c])
+        };
         if !bnd.is_finite() {
             return None;
         }
         let t = a * bnd;
-        if !t.is_finite() || t.abs() > MAX_ROW_COEFF_MAG {
+        if !t.is_finite() || t.abs() > MAX_ROW_COEFF_MAG || a.abs() > MAX_ROW_COEFF_MAG {
             return None;
         }
         shift += t;
@@ -410,7 +408,7 @@ fn is_cover_side(bin_buf: &[(usize, f64)], sign: f64, raw_rhs: f64, scale: f64) 
         return false;
     };
     let cap_f = ((rhs + tol) / min_w).floor();
-    (max_w - min_w) <= 1e-8 * (1.0 + max_w) && cap_f >= 1.0 && (cap_f as usize) == bin_buf.len() - 1
+    (max_w - min_w) <= 1e-8 * max_w && cap_f >= 1.0 && (cap_f as usize) == bin_buf.len() - 1
 }
 
 pub(super) fn has_small_cover_row(
@@ -451,14 +449,18 @@ pub(super) fn extract_sp_eq_lits(
     bin_buf.clear();
     let mut shift = 0.0_f64;
     let mut fixed_scale = 0.0_f64;
+    let mut fixed_unc = 0.0_f64;
     for &(c, a) in row_buf.iter() {
         if st.is_fixed(c) {
-            let t = a * st.fixed_val(c);
+            let fv = st.fixed_val(c);
+            let t = a * fv;
             if !t.is_finite() {
                 return None;
             }
+            let half_span = (st.ub[c] - fv).abs().max((st.lb[c] - fv).abs());
             shift += t;
             fixed_scale += t.abs() + a.abs();
+            fixed_unc += a.abs() * half_span;
             continue;
         }
         if !is_unfixed_bin01_int(st, c) {
@@ -470,27 +472,40 @@ pub(super) fn extract_sp_eq_lits(
         return None;
     }
     let eff_rhs = st.row_rhs[row] - shift;
+    let row_span = (st.row_rhs[row] - st.row_lhs[row]).abs();
     let scale = bin_buf[0].1.abs();
-    if !eff_rhs.is_finite() || scale < 1e-9 || !scale.is_finite() {
+    if !eff_rhs.is_finite()
+        || !row_span.is_finite()
+        || !fixed_unc.is_finite()
+        || scale < 1e-9
+        || !scale.is_finite()
+        || scale > MAX_ROW_COEFF_MAG
+    {
         return None;
     }
-    let tol = 1e-8 * (scale + fixed_scale + eff_rhs.abs());
+    let coeff_tol = 1e-8 * scale;
     let mut lits = Vec::with_capacity(bin_buf.len());
     let mut norm_rhs = eff_rhs;
     for &(c, a) in bin_buf.iter() {
-        if (a.abs() - scale).abs() > tol {
+        if (a.abs() - scale).abs() > coeff_tol {
             return None;
         }
         if a > 0.0 {
             lits.push(lit_pos(c));
         } else {
-            norm_rhs += scale;
+            norm_rhs += a.abs();
             lits.push(lit_neg(c));
         }
     }
-    if (norm_rhs - scale).abs() <= tol {
+    let fp_tol = 1e-8 * (scale + fixed_scale + eff_rhs.abs().max(norm_rhs.abs()));
+    let coeff_unc = (bin_buf.len() as f64) * coeff_tol;
+    let rhs_tol = fp_tol + fixed_unc + row_span + coeff_unc;
+    if !rhs_tol.is_finite() || rhs_tol >= 1e-4 * scale {
+        return None;
+    }
+    if (norm_rhs - scale).abs() <= rhs_tol {
         Some(lits)
-    } else if (norm_rhs - (lits.len() as f64 - 1.0) * scale).abs() <= tol {
+    } else if (norm_rhs - (lits.len() as f64 - 1.0) * scale).abs() <= rhs_tol {
         for l in &mut lits {
             *l ^= 1;
         }
@@ -814,5 +829,97 @@ mod tests {
         let r3 = run_set_partitioning_probing(&mut st3, expired);
         assert_eq!(r3, PassResult::Unchanged);
         assert_eq!(st3.stats.probing_fixings, 0);
+    }
+
+    #[test]
+    fn extract_sp_eq_lits_rejects_large_fixed_scale_and_interval_uncertainty() {
+        let vars = vec![
+            Variable {
+                name: "x_near_fix".into(),
+                var_type: VarType::Continuous,
+                lb: 1.0 - 4e-10,
+                ub: 1.0 + 4e-10,
+                obj: 0.0,
+            },
+            Variable {
+                name: "x_exact_fix".into(),
+                var_type: VarType::Continuous,
+                lb: 1.0,
+                ub: 1.0,
+                obj: 0.0,
+            },
+            bin_var("b0", 0.0),
+            bin_var("b1", 0.0),
+            bin_var("b2", 0.0),
+        ];
+        let rows = vec![
+            row(
+                "near_fix_big_coeff",
+                RowSense::Eq,
+                4e9,
+                4e9,
+                &[(0, 4e9), (2, 1.0), (3, 1.0), (4, 1.0)],
+            ),
+            row(
+                "exact_fix_big_coeff_mismatch_rhs",
+                RowSense::Eq,
+                4e9,
+                4e9,
+                &[(1, 4e9), (2, 1.0), (3, 1.0), (4, 1.0)],
+            ),
+            row(
+                "exact_fix_big_coeff_mismatched_bin_coeffs",
+                RowSense::Eq,
+                4e9 + 1.0,
+                4e9 + 1.0,
+                &[(1, 4e9), (2, 1.0), (3, 2.0), (4, 1.0)],
+            ),
+            row(
+                "near_fix_moderate_coeff_interval_unc",
+                RowSense::Eq,
+                2e5 + 1.0,
+                2e5 + 1.0,
+                &[(0, 2e5), (2, 1.0), (3, 1.0), (4, 1.0)],
+            ),
+            row(
+                "clean_fixed_sp",
+                RowSense::Eq,
+                2.0,
+                2.0,
+                &[(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)],
+            ),
+        ];
+        let prob = MipProblem::new(
+            "sp_tol_guard".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let Ok(st) = PresolveState::init(&prob, None) else {
+            return;
+        };
+        let mut row_buf = Vec::new();
+        let mut bin_buf = Vec::new();
+        for r in 0..4 {
+            assert!(
+                extract_sp_eq_lits(&st, r, &mut row_buf, &mut bin_buf).is_none(),
+                "row {r} must be rejected due to large fixed scale or interval uncertainty"
+            );
+        }
+        let clean = extract_sp_eq_lits(&st, 4, &mut row_buf, &mut bin_buf);
+        assert_eq!(clean, Some(vec![lit_pos(2), lit_pos(3), lit_pos(4)]));
+
+        assert!(merge_row_terms(&st, 0, &mut row_buf));
+        let relaxed_le = relax_row_to_bins(&st, &row_buf, 1.0, &mut bin_buf);
+        assert!(relaxed_le.is_some());
+        if let Some((shift, _)) = relaxed_le {
+            let expected = 4e9 * (1.0 - 4e-10);
+            assert!(
+                (shift - expected).abs() <= 1e-6,
+                "relax_row_to_bins must use lower bound {expected}, got {shift}"
+            );
+        }
     }
 }

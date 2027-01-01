@@ -295,7 +295,7 @@ impl SpProbeEngine {
         else {
             return;
         };
-        if (max_w - min_w) <= 1e-8 * (1.0 + max_w) {
+        if (max_w - min_w) <= 1e-8 * max_w {
             let cap_f = ((rhs + tol) / min_w).floor();
             if cap_f >= 1.0 && cap_f < unfixed.len() as f64 {
                 let cap = cap_f as u32;
