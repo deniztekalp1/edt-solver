@@ -16,4 +16,5 @@
 =opt= vub_dual_agg_scaled_cancellation -5
 =opt= implications_scaled_cancellation -4.5
 =opt= coeff_lift_scaled_cancellation -10
+=opt= vub_tiny_coeff_large_range -8
 
