@@ -11,6 +11,7 @@
 mod aggregator;
 mod block_proj;
 mod block_proj_enum;
+mod bound_side;
 mod clique_strengthen;
 mod cliques;
 mod disj_simplify;
