@@ -15,6 +15,9 @@ use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
 use crate::search::heuristics::{polish_reduced_solution, verify_original_solution};
+use crate::search::watched::{
+    BoundLit, VsidsHeap, WatchedClauseDb, luby, select_second_watch_by_level,
+};
 use std::collections::VecDeque;
 
 const MAX_DISCRETE_BOUND: f64 = 1e9;
@@ -35,39 +38,6 @@ pub(super) struct CdSearchInput<'a> {
     pub(super) init_conflicts: &'a [(usize, bool, usize, bool)],
     pub(super) budget: Budget,
     pub(super) seed: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BoundLit {
-    col: u32,
-    is_lower: bool,
-    bound: i64,
-}
-
-impl BoundLit {
-    #[inline]
-    const fn new(col: u32, is_lower: bool, bound: i64) -> Self {
-        Self {
-            col,
-            is_lower,
-            bound,
-        }
-    }
-
-    #[inline]
-    const fn negate(self) -> Self {
-        let bound = if self.is_lower {
-            self.bound - 1
-        } else {
-            self.bound + 1
-        };
-        Self::new(self.col, !self.is_lower, bound)
-    }
-
-    #[inline]
-    const fn watch_idx(self) -> usize {
-        ((self.col as usize) << 1) | (self.is_lower as usize)
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,13 +85,11 @@ struct CdBounds {
 impl CdBounds {
     fn new(global_lb: Vec<i64>, global_ub: Vec<i64>) -> Self {
         let n = global_lb.len();
-        let cur_lb = global_lb.clone();
-        let cur_ub = global_ub.clone();
         Self {
+            cur_lb: global_lb.clone(),
+            cur_ub: global_ub.clone(),
             global_lb,
             global_ub,
-            cur_lb,
-            cur_ub,
             lb_level: vec![0; n],
             ub_level: vec![0; n],
         }
@@ -150,23 +118,14 @@ impl CdBounds {
             self.ub_level[col]
         }
     }
-}
 
-struct CdClauseDb {
-    clauses: Vec<Vec<BoundLit>>,
-    init_count: usize,
-    watches: Vec<Vec<u32>>,
-}
-
-impl CdClauseDb {
-    fn add_clause(&mut self, lits: Vec<BoundLit>) -> usize {
-        let cid = self.clauses.len();
-        if lits.len() >= 2 {
-            self.watches[lits[0].watch_idx()].push(cid as u32);
-            self.watches[lits[1].watch_idx()].push(cid as u32);
+    #[inline]
+    fn slot_mut(&mut self, col: usize, is_lower: bool) -> (&mut i64, &mut u32) {
+        if is_lower {
+            (&mut self.cur_lb[col], &mut self.lb_level[col])
+        } else {
+            (&mut self.cur_ub[col], &mut self.ub_level[col])
         }
-        self.clauses.push(lits);
-        cid
     }
 }
 
@@ -213,121 +172,69 @@ impl CdTrail {
         }
         self.watch_queue.clear();
     }
-}
-
-struct CdVsids {
-    activity: Vec<f64>,
-    heap: Vec<usize>,
-    heap_pos: Vec<usize>,
-    var_inc: f64,
-    saved_phase: Vec<i8>,
-    pref_upper: Vec<bool>,
-}
-
-impl CdVsids {
-    fn new(activity: Vec<f64>, pref_upper: Vec<bool>) -> Self {
-        let n = activity.len();
-        Self {
-            activity,
-            heap: Vec::with_capacity(n),
-            heap_pos: vec![usize::MAX; n],
-            var_inc: 1.0,
-            saved_phase: vec![0; n],
-            pref_upper,
-        }
-    }
 
     #[inline]
-    fn heap_gt(&self, a: usize, b: usize) -> bool {
-        let ord = self.activity[a].total_cmp(&self.activity[b]);
-        ord.is_gt() || (ord.is_eq() && a < b)
-    }
-
-    fn sift_up(&mut self, mut pos: usize) {
-        let col = self.heap[pos];
-        while pos > 0 {
-            let parent = (pos - 1) >> 1;
-            let pcol = self.heap[parent];
-            if !self.heap_gt(col, pcol) {
-                break;
-            }
-            self.heap[pos] = pcol;
-            self.heap_pos[pcol] = pos;
-            pos = parent;
+    fn enqueue_row(&mut self, row: usize) {
+        if !self.in_row_queue[row] {
+            self.in_row_queue[row] = true;
+            self.row_queue.push_back(row);
         }
-        self.heap[pos] = col;
-        self.heap_pos[col] = pos;
     }
 
-    fn sift_down(&mut self, mut pos: usize) {
-        let len = self.heap.len();
-        let col = self.heap[pos];
-        loop {
-            let left = (pos << 1) + 1;
-            if left >= len {
-                break;
-            }
-            let right = left + 1;
-            let best = if right < len && self.heap_gt(self.heap[right], self.heap[left]) {
-                right
+    fn enqueue_rows_for_col(&mut self, prob: &CdProblem<'_>, col: usize, lb_up: bool) {
+        for &(row_u32, pos_coeff) in &prob.col_rows[col] {
+            let row = row_u32 as usize;
+            let active = if pos_coeff == lb_up {
+                prob.row_has_rhs[row]
             } else {
-                left
+                prob.row_has_lhs[row]
             };
-            let bcol = self.heap[best];
-            if !self.heap_gt(bcol, col) {
-                break;
+            if active {
+                self.enqueue_row(row);
             }
-            self.heap[pos] = bcol;
-            self.heap_pos[bcol] = pos;
-            pos = best;
         }
-        self.heap[pos] = col;
-        self.heap_pos[col] = pos;
     }
 
-    fn insert(&mut self, col: usize) {
-        if self.heap_pos[col] != usize::MAX {
-            return;
+    fn enqueue_bound(
+        &mut self,
+        prob: &CdProblem<'_>,
+        bounds: &mut CdBounds,
+        lit: BoundLit,
+        reason: Reason,
+    ) -> bool {
+        if bounds.lit_is_false(lit) {
+            return false;
         }
-        let pos = self.heap.len();
-        self.heap.push(col);
-        self.heap_pos[col] = pos;
-        self.sift_up(pos);
-    }
-
-    fn pop_max(&mut self) -> Option<usize> {
-        let top = *self.heap.first()?;
-        self.heap_pos[top] = usize::MAX;
-        let last = self.heap.pop()?;
-        if !self.heap.is_empty() {
-            self.heap[0] = last;
-            self.heap_pos[last] = 0;
-            self.sift_down(0);
+        if bounds.lit_is_true(lit) {
+            return true;
         }
-        Some(top)
-    }
-
-    fn bump_var(&mut self, col: usize) {
-        self.activity[col] += self.var_inc;
-        if self.activity[col] > 1e100 {
-            for val in &mut self.activity {
-                *val *= 1e-100;
-            }
-            self.var_inc *= 1e-100;
-        }
-        let pos = self.heap_pos[col];
-        if pos != usize::MAX {
-            self.sift_up(pos);
-        }
+        let (lvl, col) = (self.cur_level(), lit.col as usize);
+        let (cur, level) = bounds.slot_mut(col, lit.is_lower);
+        let old = std::mem::replace(cur, lit.bound);
+        *level = lvl;
+        self.entries.push(TrailEntry {
+            col: lit.col,
+            is_lower: lit.is_lower,
+            new_bound: lit.bound,
+            old_bound: old,
+            level: lvl,
+            reason,
+        });
+        self.watch_queue.push_back((col, !lit.is_lower));
+        self.enqueue_rows_for_col(prob, col, lit.is_lower);
+        true
     }
 }
 
 struct CdSolver<'a> {
     prob: CdProblem<'a>,
     bounds: CdBounds,
-    db: CdClauseDb,
+    db: WatchedClauseDb<BoundLit>,
+    init_clauses: usize,
     trail: CdTrail,
-    vsids: CdVsids,
+    vsids: VsidsHeap,
+    saved_phase: Vec<i8>,
+    pref_upper: Vec<bool>,
     work_used: u64,
     work_cap: u64,
     rng: u64,
@@ -341,10 +248,8 @@ fn build_problem(
 ) -> (CdProblem<'_>, Vec<u32>, Vec<u32>) {
     let (num_cols, num_rows) = (lp.num_cols, lp.num_rows);
     let mut col_rows: Vec<Vec<(u32, bool)>> = vec![Vec::new(); num_cols];
-    let mut row_has_lhs = vec![false; num_rows];
-    let mut row_has_rhs = vec![false; num_rows];
-    let mut up_locks = vec![0u32; num_cols];
-    let mut dn_locks = vec![0u32; num_cols];
+    let (mut row_has_lhs, mut row_has_rhs) = (vec![false; num_rows], vec![false; num_rows]);
+    let (mut up_locks, mut dn_locks) = (vec![0u32; num_cols], vec![0u32; num_cols]);
 
     for row in 0..num_rows {
         let (start, end) = (lp.row_starts[row], lp.row_starts[row + 1]);
@@ -352,41 +257,36 @@ fn build_problem(
         if len == 0 || len > MAX_PROP_ROW_LEN {
             continue;
         }
-        let mut min_finite = lp.row_rhs[row].is_finite();
-        let mut max_finite = lp.row_lhs[row].is_finite();
-        for pos in start..end {
-            let (col, coeff) = (lp.row_cols[pos], lp.row_vals[pos]);
-            if coeff == 0.0 || is_discrete[col] {
-                continue;
-            }
-            if coeff > 0.0 {
-                min_finite &= lp.col_lb[col].is_finite();
-                max_finite &= lp.col_ub[col].is_finite();
-            } else {
-                min_finite &= lp.col_ub[col].is_finite();
-                max_finite &= lp.col_lb[col].is_finite();
-            }
-        }
+        let (min_finite, max_finite) = (start..end)
+            .map(|pos| (lp.row_cols[pos], lp.row_vals[pos]))
+            .filter(|&(col, coeff)| coeff != 0.0 && !is_discrete[col])
+            .fold(
+                (lp.row_rhs[row].is_finite(), lp.row_lhs[row].is_finite()),
+                |(mn, mx), (col, coeff)| {
+                    let (lo, hi) = (lp.col_lb[col].is_finite(), lp.col_ub[col].is_finite());
+                    if coeff > 0.0 {
+                        (mn && lo, mx && hi)
+                    } else {
+                        (mn && hi, mx && lo)
+                    }
+                },
+            );
         if !min_finite && !max_finite {
             continue;
         }
         let (has_lhs, has_rhs) = (max_finite, min_finite);
-        row_has_lhs[row] = has_lhs;
-        row_has_rhs[row] = has_rhs;
-        for pos in start..end {
-            let (col, coeff) = (lp.row_cols[pos], lp.row_vals[pos]);
-            if coeff.abs() <= 1e-12 {
-                continue;
-            }
+        (row_has_lhs[row], row_has_rhs[row]) = (has_lhs, has_rhs);
+        for (col, coeff) in (start..end)
+            .map(|pos| (lp.row_cols[pos], lp.row_vals[pos]))
+            .filter(|&(_, coeff)| coeff.abs() > 1e-12)
+        {
             if is_discrete[col] {
                 col_rows[col].push((row as u32, coeff > 0.0));
             }
-            if (has_rhs && coeff > 0.0) || (has_lhs && coeff < 0.0) {
-                up_locks[col] = up_locks[col].saturating_add(1);
-            }
-            if (has_rhs && coeff < 0.0) || (has_lhs && coeff > 0.0) {
-                dn_locks[col] = dn_locks[col].saturating_add(1);
-            }
+            let up = (has_rhs && coeff > 0.0) || (has_lhs && coeff < 0.0);
+            let dn = (has_rhs && coeff < 0.0) || (has_lhs && coeff > 0.0);
+            up_locks[col] = up_locks[col].saturating_add(u32::from(up));
+            dn_locks[col] = dn_locks[col].saturating_add(u32::from(dn));
         }
     }
     let prob = CdProblem {
@@ -407,10 +307,8 @@ fn build_solver<'a>(input: &'a CdSearchInput<'a>) -> Option<CdSolver<'a>> {
     if num_cols == 0 || num_rows == 0 || num_cols > 60_000 || lp.row_vals.len() > 1_000_000 {
         return None;
     }
-    let mut is_discrete = vec![false; num_cols];
-    let mut discrete_cols = Vec::new();
-    let mut global_lb = vec![0i64; num_cols];
-    let mut global_ub = vec![0i64; num_cols];
+    let (mut is_discrete, mut discrete_cols) = (vec![false; num_cols], Vec::new());
+    let (mut global_lb, mut global_ub) = (vec![0i64; num_cols], vec![0i64; num_cols]);
     let mut has_continuous = false;
 
     for col in 0..num_cols {
@@ -440,22 +338,16 @@ fn build_solver<'a>(input: &'a CdSearchInput<'a>) -> Option<CdSolver<'a>> {
     }
 
     let (prob, up_locks, dn_locks) = build_problem(lp, is_discrete, discrete_cols, has_continuous);
-    let obj_sign = match input.reduced.obj_sense {
-        ObjSense::Minimize => 1.0,
-        ObjSense::Maximize => -1.0,
+    let obj_sign = if matches!(input.reduced.obj_sense, ObjSense::Minimize) {
+        1.0
+    } else {
+        -1.0
     };
-    let mut activity = vec![0.0_f64; num_cols];
-    let mut pref_upper = vec![false; num_cols];
+    let (mut activity, mut pref_upper) = (vec![0.0_f64; num_cols], vec![false; num_cols]);
     for &col in &prob.discrete_cols {
         activity[col] = 1e-4 * (prob.col_rows[col].len() as f64);
         let c_min = obj_sign * input.reduced.vars[col].obj;
-        pref_upper[col] = if c_min < -1e-12 {
-            true
-        } else if c_min > 1e-12 {
-            false
-        } else {
-            up_locks[col] < dn_locks[col]
-        };
+        pref_upper[col] = c_min < -1e-12 || (c_min <= 1e-12 && up_locks[col] < dn_locks[col]);
     }
 
     let work_cap = (lp.row_vals.len().max(1) as u64)
@@ -464,13 +356,12 @@ fn build_solver<'a>(input: &'a CdSearchInput<'a>) -> Option<CdSolver<'a>> {
     let mut solver = CdSolver {
         prob,
         bounds: CdBounds::new(global_lb, global_ub),
-        db: CdClauseDb {
-            clauses: Vec::new(),
-            init_count: 0,
-            watches: vec![Vec::new(); num_cols.saturating_mul(2)],
-        },
+        db: WatchedClauseDb::new(num_cols),
+        init_clauses: 0,
         trail: CdTrail::new(num_cols, num_rows),
-        vsids: CdVsids::new(activity, pref_upper),
+        vsids: VsidsHeap::new(activity),
+        saved_phase: vec![0; num_cols],
+        pref_upper,
         work_used: 0,
         work_cap,
         rng: input.seed.wrapping_add(0x9E37_79B9_7F4A_7C15) | 1,
@@ -511,26 +402,31 @@ impl CdSolver<'_> {
                 && self.prob.is_discrete[c0]
                 && self.prob.is_discrete[c1]
             {
-                let l0 = BoundLit::new(c0 as u32, !v0, i64::from(!v0));
-                let l1 = BoundLit::new(c1 as u32, !v1, i64::from(!v1));
-                self.db.add_clause(vec![l0, l1]);
+                self.db.add_clause(vec![
+                    BoundLit::from_bin_conflict(c0 as u32, v0),
+                    BoundLit::from_bin_conflict(c1 as u32, v1),
+                ]);
             }
         }
-        self.db.init_count = self.db.clauses.len();
+        self.init_clauses = self.db.clauses.len();
     }
 
     fn push_reason_row(&self, row: usize, is_rhs: bool, skip_col: usize, out: &mut Vec<BoundLit>) {
         let lp = self.prob.lp;
-        for pos in lp.row_starts[row]..lp.row_starts[row + 1] {
-            let (col, coeff) = (lp.row_cols[pos], lp.row_vals[pos]);
-            if col == skip_col || !self.prob.is_discrete[col] || coeff.abs() <= 1e-12 {
-                continue;
-            }
+        for (col, coeff) in (lp.row_starts[row]..lp.row_starts[row + 1])
+            .map(|pos| (lp.row_cols[pos], lp.row_vals[pos]))
+            .filter(|&(col, coeff)| {
+                col != skip_col && self.prob.is_discrete[col] && coeff.abs() > 1e-12
+            })
+        {
             let need_lb = (is_rhs && coeff > 0.0) || (!is_rhs && coeff < 0.0);
-            if need_lb && self.bounds.cur_lb[col] > self.bounds.global_lb[col] {
-                out.push(BoundLit::new(col as u32, true, self.bounds.cur_lb[col]).negate());
-            } else if !need_lb && self.bounds.cur_ub[col] < self.bounds.global_ub[col] {
-                out.push(BoundLit::new(col as u32, false, self.bounds.cur_ub[col]).negate());
+            let (cur, glob) = if need_lb {
+                (self.bounds.cur_lb[col], self.bounds.global_lb[col])
+            } else {
+                (self.bounds.cur_ub[col], self.bounds.global_ub[col])
+            };
+            if cur != glob {
+                out.push(BoundLit::new(col as u32, need_lb, cur).negate());
             }
         }
     }
@@ -602,13 +498,12 @@ impl CdSolver<'_> {
                 Reason::Row(row, is_rhs) => {
                     self.push_reason_row(row as usize, is_rhs, col, &mut raw_lits);
                 }
-                Reason::Clause(cid) => {
-                    for &lit in &self.db.clauses[cid as usize] {
-                        if lit.col != entry.col {
-                            raw_lits.push(lit);
-                        }
-                    }
-                }
+                Reason::Clause(cid) => raw_lits.extend(
+                    self.db.clauses[cid as usize]
+                        .iter()
+                        .copied()
+                        .filter(|lit| lit.col != entry.col),
+                ),
             }
             self.absorb_reason_lits(&raw_lits, cur_lvl, stamp, &mut learned, &mut counts);
         }
@@ -624,16 +519,9 @@ impl CdSolver<'_> {
                 })
         });
         if learned.len() >= 2 {
-            let mut best_pos = 1usize;
-            let mut best_lvl = 0u32;
-            for (idx, &lit) in learned.iter().enumerate().skip(1) {
-                let lvl = self.bounds.level_of(lit.col as usize, !lit.is_lower);
-                if lvl > best_lvl {
-                    (best_lvl, best_pos) = (lvl, idx);
-                }
-            }
-            learned.swap(1, best_pos);
-            bt_level = best_lvl;
+            bt_level = select_second_watch_by_level(&mut learned, |lit| {
+                self.bounds.level_of(lit.col as usize, !lit.is_lower)
+            });
         }
         self.vsids.var_inc *= 1.0 / 0.95;
         (learned, bt_level)
@@ -657,19 +545,13 @@ impl CdSolver<'_> {
 
     fn pick_branch_lit(&mut self, col: usize) -> BoundLit {
         let (lo, hi) = (self.bounds.cur_lb[col], self.bounds.cur_ub[col]);
-        let go_upper = if self.vsids.saved_phase[col] != 0 {
-            self.vsids.saved_phase[col] > 0
-        } else if self.next_rand().trailing_zeros() >= 4 {
-            !self.vsids.pref_upper[col]
+        let go_upper = if self.saved_phase[col] != 0 {
+            self.saved_phase[col] > 0
         } else {
-            self.vsids.pref_upper[col]
+            self.pref_upper[col] ^ (self.next_rand().trailing_zeros() >= 4)
         };
         let mid = lo + (hi - lo) / 2;
-        if go_upper {
-            BoundLit::new(col as u32, true, mid + 1)
-        } else {
-            BoundLit::new(col as u32, false, mid)
-        }
+        BoundLit::new(col as u32, go_upper, mid + i64::from(go_upper))
     }
 
     fn verify_complete_assignment(
@@ -679,12 +561,10 @@ impl CdSolver<'_> {
         lp_iters_used: &mut u64,
     ) -> Option<(f64, Vec<f64>)> {
         let lp = self.prob.lp;
-        let num_cols = lp.num_cols;
-        let mut reduced_x = vec![0.0_f64; num_cols];
-        if self.prob.has_continuous {
+        let mut reduced_x = if self.prob.has_continuous {
             let (mut flb, mut fub) = (lp.col_lb.clone(), lp.col_ub.clone());
-            for col in 0..num_cols {
-                if self.prob.is_discrete[col] {
+            for (col, &is_disc) in self.prob.is_discrete.iter().enumerate() {
+                if is_disc {
                     let val = self.bounds.cur_lb[col] as f64;
                     (flb[col], fub[col]) = (val, val);
                 }
@@ -702,12 +582,10 @@ impl CdSolver<'_> {
             if sol.status != LpStatus::Optimal {
                 return None;
             }
-            reduced_x.copy_from_slice(&sol.primal);
+            sol.primal
         } else {
-            for col in 0..num_cols {
-                reduced_x[col] = self.bounds.cur_lb[col] as f64;
-            }
-        }
+            self.bounds.cur_lb.iter().map(|&v| v as f64).collect()
+        };
         polish_reduced_solution(input.reduced, &mut reduced_x);
         let orig_sol = input.map.unmap_solution(&reduced_x);
         verify_original_solution(input.orig_problem, &orig_sol).map(|obj| (obj, orig_sol))
@@ -717,32 +595,26 @@ impl CdSolver<'_> {
         self.backtrack_to(bt_level);
         if learned.len() >= 2
             && learned.len() <= MAX_LEARNED_LEN
-            && self.db.clauses.len() < self.db.init_count + MAX_LEARNED_CLAUSES
+            && self.db.clauses.len() < self.init_clauses + MAX_LEARNED_CLAUSES
         {
             let cid = self.db.add_clause(learned);
-            let uip = self.db.clauses[cid][0];
-            self.enqueue_bound(uip, Reason::Clause(cid as u32))
+            self.enqueue_bound(self.db.clauses[cid][0], Reason::Clause(cid as u32))
         } else {
             self.enqueue_bound(learned[0], Reason::Decision)
         }
     }
 
     fn learn_blocking_decision_clause(&self) -> Option<(Vec<BoundLit>, u32)> {
-        if self.trail.cur_level() == 0 {
-            return None;
-        }
-        let mut lits: Vec<BoundLit> = self
+        let lvl = self.trail.cur_level();
+        let lits: Vec<BoundLit> = self
             .trail
             .level_starts
             .iter()
-            .filter_map(|&start| self.trail.entries.get(start))
+            .filter_map(|&s| self.trail.entries.get(s))
             .map(|e| BoundLit::new(e.col, e.is_lower, e.new_bound).negate())
+            .rev()
             .collect();
-        if lits.is_empty() {
-            return None;
-        }
-        lits.reverse();
-        Some((lits, self.trail.cur_level().saturating_sub(1)))
+        (!lits.is_empty()).then(|| (lits, lvl.saturating_sub(1)))
     }
 
     fn run(
@@ -752,8 +624,7 @@ impl CdSolver<'_> {
     ) -> Option<(f64, Vec<f64>)> {
         for row in 0..self.prob.lp.num_rows {
             if self.prob.row_has_lhs[row] || self.prob.row_has_rhs[row] {
-                self.trail.in_row_queue[row] = true;
-                self.trail.row_queue.push_back(row);
+                self.trail.enqueue_row(row);
             }
         }
         if self.propagate().is_some() {
@@ -791,13 +662,11 @@ impl CdSolver<'_> {
                     found = Some(sol);
                     break;
                 }
-                if lp_completions >= MAX_LP_COMPLETIONS {
-                    break;
-                }
-                let Some((block, bt)) = self.learn_blocking_decision_clause() else {
-                    break;
-                };
-                if !self.apply_learned_clause(block, bt) {
+                if lp_completions >= MAX_LP_COMPLETIONS
+                    || self
+                        .learn_blocking_decision_clause()
+                        .is_none_or(|(block, bt)| !self.apply_learned_clause(block, bt))
+                {
                     break;
                 }
             }
@@ -819,79 +688,20 @@ impl CdSolver<'_> {
         found
     }
 
+    #[inline]
     fn enqueue_bound(&mut self, lit: BoundLit, reason: Reason) -> bool {
-        let col = lit.col as usize;
-        let lvl = self.trail.cur_level();
-        let old = if lit.is_lower {
-            if lit.bound > self.bounds.cur_ub[col] {
-                return false;
-            }
-            if lit.bound <= self.bounds.cur_lb[col] {
-                return true;
-            }
-            let prev = self.bounds.cur_lb[col];
-            self.bounds.cur_lb[col] = lit.bound;
-            self.bounds.lb_level[col] = lvl;
-            prev
-        } else {
-            if lit.bound < self.bounds.cur_lb[col] {
-                return false;
-            }
-            if lit.bound >= self.bounds.cur_ub[col] {
-                return true;
-            }
-            let prev = self.bounds.cur_ub[col];
-            self.bounds.cur_ub[col] = lit.bound;
-            self.bounds.ub_level[col] = lvl;
-            prev
-        };
-        self.trail.entries.push(TrailEntry {
-            col: lit.col,
-            is_lower: lit.is_lower,
-            new_bound: lit.bound,
-            old_bound: old,
-            level: lvl,
-            reason,
-        });
-        self.trail.watch_queue.push_back((col, !lit.is_lower));
-        self.enqueue_rows_for_col(col, lit.is_lower);
-        true
-    }
-
-    fn enqueue_rows_for_col(&mut self, col: usize, lb_up: bool) {
-        for &(row_u32, pos_coeff) in &self.prob.col_rows[col] {
-            let row = row_u32 as usize;
-            if self.trail.in_row_queue[row] {
-                continue;
-            }
-            let can = if pos_coeff == lb_up {
-                self.prob.row_has_rhs[row]
-            } else {
-                self.prob.row_has_lhs[row]
-            };
-            if can {
-                self.trail.in_row_queue[row] = true;
-                self.trail.row_queue.push_back(row);
-            }
-        }
+        self.trail
+            .enqueue_bound(&self.prob, &mut self.bounds, lit, reason)
     }
 
     fn pop_trail_entry(&mut self) -> Option<TrailEntry> {
         let entry = self.trail.entries.pop()?;
         let col = entry.col as usize;
-        if entry.is_lower {
-            self.bounds.cur_lb[col] = entry.old_bound;
-            self.bounds.lb_level[col] = 0;
-        } else {
-            self.bounds.cur_ub[col] = entry.old_bound;
-            self.bounds.ub_level[col] = 0;
-        }
+        let (cur, level) = self.bounds.slot_mut(col, entry.is_lower);
+        (*cur, *level) = (entry.old_bound, 0);
         if self.bounds.cur_lb[col] == self.bounds.cur_ub[col] {
-            self.vsids.saved_phase[col] = if self.bounds.cur_lb[col] == self.bounds.global_ub[col] {
-                1
-            } else {
-                -1
-            };
+            self.saved_phase[col] =
+                i8::from(self.bounds.cur_lb[col] == self.bounds.global_ub[col]) * 2 - 1;
         } else {
             self.vsids.insert(col);
         }
@@ -901,30 +711,31 @@ impl CdSolver<'_> {
     fn backtrack_to(&mut self, target_level: u32) {
         self.trail.clear_queues();
         let target = target_level as usize;
-        if target >= self.trail.level_starts.len() {
+        let Some(&cut) = self.trail.level_starts.get(target) else {
             return;
-        }
-        let cut = self.trail.level_starts[target];
+        };
         self.trail.level_starts.truncate(target);
         while self.trail.entries.len() > cut {
             let _ = self.pop_trail_entry();
         }
         for entry in &self.trail.entries {
-            let col = entry.col as usize;
-            if entry.is_lower {
-                self.bounds.lb_level[col] = entry.level;
-            } else {
-                self.bounds.ub_level[col] = entry.level;
-            }
+            *self.bounds.slot_mut(entry.col as usize, entry.is_lower).1 = entry.level;
         }
     }
 
     fn propagate(&mut self) -> Option<Conflict> {
         loop {
             while let Some((col, falsified_is_lower)) = self.trail.watch_queue.pop_front() {
-                if let Some(conf) = self.propagate_watches(col, falsified_is_lower) {
+                let mut ctx = (&self.prob, &mut self.bounds, &mut self.trail);
+                if let Some(cid) = self.db.propagate_watches(
+                    (col, usize::from(falsified_is_lower)),
+                    &mut self.work_used,
+                    &mut ctx,
+                    |(_, b, _), lit| (b.lit_is_true(lit), b.lit_is_false(lit)),
+                    |(p, b, t), lit, cid| t.enqueue_bound(p, b, lit, Reason::Clause(cid as u32)),
+                ) {
                     self.trail.clear_queues();
-                    return Some(conf);
+                    return Some(Conflict::Clause(cid));
                 }
             }
             let row = self.trail.row_queue.pop_front()?;
@@ -936,53 +747,14 @@ impl CdSolver<'_> {
         }
     }
 
-    fn propagate_watches(&mut self, col: usize, falsified_is_lower: bool) -> Option<Conflict> {
-        let widx = (col << 1) | usize::from(falsified_is_lower);
-        let mut idx = 0usize;
-        while idx < self.db.watches[widx].len() {
-            let cid = self.db.watches[widx][idx] as usize;
-            self.work_used = self.work_used.saturating_add(2);
-            if self.db.clauses[cid].len() < 2 {
-                idx += 1;
-                continue;
-            }
-            if self.db.clauses[cid][0].watch_idx() == widx {
-                self.db.clauses[cid].swap(0, 1);
-            }
-            let other = self.db.clauses[cid][0];
-            if self.bounds.lit_is_true(other) || !self.bounds.lit_is_false(self.db.clauses[cid][1])
-            {
-                idx += 1;
-                continue;
-            }
-            if let Some(pos) = (2..self.db.clauses[cid].len())
-                .find(|&p| !self.bounds.lit_is_false(self.db.clauses[cid][p]))
-            {
-                self.db.clauses[cid].swap(1, pos);
-                let new_w = self.db.clauses[cid][1].watch_idx();
-                self.db.watches[widx].swap_remove(idx);
-                self.db.watches[new_w].push(cid as u32);
-                continue;
-            }
-            idx += 1;
-            if self.bounds.lit_is_false(other)
-                || !self.enqueue_bound(other, Reason::Clause(cid as u32))
-            {
-                return Some(Conflict::Clause(cid));
-            }
-        }
-        None
-    }
-
     fn row_activities(&self, row: usize) -> (f64, f64) {
         let lp = self.prob.lp;
         let (want_min, want_max) = (self.prob.row_has_rhs[row], self.prob.row_has_lhs[row]);
         let (mut min_act, mut max_act) = (0.0_f64, 0.0_f64);
-        for pos in lp.row_starts[row]..lp.row_starts[row + 1] {
-            let (col, coeff) = (lp.row_cols[pos], lp.row_vals[pos]);
-            if coeff == 0.0 {
-                continue;
-            }
+        for (col, coeff) in (lp.row_starts[row]..lp.row_starts[row + 1])
+            .map(|pos| (lp.row_cols[pos], lp.row_vals[pos]))
+            .filter(|&(_, coeff)| coeff != 0.0)
+        {
             let (lo, hi) = if self.prob.is_discrete[col] {
                 (
                     self.bounds.cur_lb[col] as f64,
@@ -1048,29 +820,15 @@ impl CdSolver<'_> {
         }
         for pos in start..end {
             let (col, coeff) = (lp.row_cols[pos], lp.row_vals[pos]);
-            if !self.prob.is_discrete[col] || coeff.abs() <= 1e-9 {
-                continue;
-            }
-            if let Some(conf) = self.tighten_col_from_row(row, col, coeff, (min_act, max_act)) {
+            if self.prob.is_discrete[col]
+                && coeff.abs() > 1e-9
+                && let Some(conf) = self.tighten_col_from_row(row, col, coeff, (min_act, max_act))
+            {
                 return Some(conf);
             }
         }
         None
     }
-}
-
-fn luby(mut idx: u32) -> u32 {
-    let (mut size, mut seq) = (1u32, 0u32);
-    while size < idx.saturating_add(1) {
-        seq += 1;
-        size = size.saturating_mul(2).saturating_add(1);
-    }
-    while size.saturating_sub(1) != idx {
-        size = size.saturating_sub(1) >> 1;
-        seq = seq.saturating_sub(1);
-        idx %= size;
-    }
-    1u32 << seq.min(20)
 }
 
 /// Runs lean pre-LP conflict-driven primal search (`cdsearch` v1).

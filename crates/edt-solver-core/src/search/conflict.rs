@@ -2,9 +2,7 @@
 //! bounded aging/replacement, and VSIDS activity scores.
 
 use crate::index::ColIdx;
-use crate::lp::LpProblem;
-use crate::problem::MipProblem;
-use crate::problem::VarType;
+use crate::problem::{MipProblem, VarType};
 use crate::search::BOUND_TOL;
 use crate::search::FEAS_TOL;
 use crate::search::MAX_CONFLICT_CLAUSES;
@@ -15,31 +13,21 @@ use crate::search::conflict_trail::{
 use crate::search::conflict_trail::{
     apply_unit_conflict, verify_clause_paranoia, verify_gen_clause_paranoia,
 };
+use crate::search::watched::{
+    BinaryClauseIndex, LitSlots, bump_activity, clear_lit_slots, new_lit_slots, push_lit_slot,
+    sort_evictable,
+};
 
 pub(super) use crate::search::conflict_trail::{
     ConflictModel, ConflictWorkspace, FarkasLearnResult, learn_conflict_from_node,
     learn_farkas_conflict,
 };
+pub(super) use crate::search::watched::{BinWatch, WatchEntry, WatchState};
 
 pub(super) const MAX_CONFLICT_CLAUSE_LEN: usize = 24;
 pub(super) const MAX_GEN_CLAUSES: usize = 512;
 pub(super) const MAX_GEN_CLAUSE_LEN: usize = 16;
 const PROTECTED_CLAUSE_LEN: usize = 3;
-
-/// Direct O(1) watch entry for length-2 binary conflict clauses.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct BinWatch {
-    pub(super) other_col: u32,
-    pub(super) other_forbid: bool,
-    pub(super) cid: u32,
-}
-
-/// 2-watched literal entry with blocker literal for length >= 3 binary conflict clauses.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct WatchEntry {
-    pub(super) cid: u32,
-    pub(super) blocker: (u32, bool),
-}
 
 /// General-integer bound-disjunction nogood `\/_i (x[c_i] >= b_i  or  x[c_i] <= b_i)`.
 #[derive(Debug, Clone)]
@@ -49,165 +37,70 @@ pub(super) struct GenClause {
     pub(super) lbd: u16,
 }
 
-/// Per-propagator mutable 2-watched literal lists for length >= 3 binary clauses.
-#[derive(Clone)]
-pub(super) struct WatchState {
-    epoch: u64,
-    synced_len: usize,
-    pub(super) watches: Vec<[Vec<WatchEntry>; 2]>,
-    pub(super) watch_pos: Vec<(u8, u8)>,
-}
-
 impl WatchState {
-    pub(super) fn new(num_cols: usize) -> Self {
-        Self {
-            epoch: 0,
-            synced_len: 0,
-            watches: vec![[Vec::new(), Vec::new()]; num_cols],
-            watch_pos: Vec::new(),
-        }
-    }
-
     /// Incrementally syncs watch lists from `store`, picking non-root-falsified watches.
     pub(super) fn sync_from(&mut self, store: &ConflictStore, root_lb: &[f64], root_ub: &[f64]) {
-        let n = store.num_cols();
-        if self.epoch != store.epoch || self.watches.len() != n {
-            if self.watches.len() == n {
-                clear_lit_slots(&mut self.watches);
-            } else {
-                self.watches = vec![[Vec::new(), Vec::new()]; n];
-            }
-            self.watch_pos.clear();
-            self.synced_len = 0;
-            self.epoch = store.epoch;
-        }
-        let has_root = root_lb.len() >= n && root_ub.len() >= n;
-        for (cid, cl) in store.clauses.iter().enumerate().skip(self.synced_len) {
-            if cl.len() < 3 {
-                self.watch_pos.push((0, 1));
-                continue;
-            }
-            let (p0, p1) = if has_root {
-                pick_initial_watches(cl, root_lb, root_ub)
-            } else {
-                (0, 1)
-            };
-            self.watch_pos.push((p0, p1));
-            let l0 = cl[p0 as usize];
-            let l1 = cl[p1 as usize];
-            self.watches[l0.0 as usize][usize::from(l0.1)].push(WatchEntry {
-                cid: cid as u32,
-                blocker: l1,
-            });
-            self.watches[l1.0 as usize][usize::from(l1.1)].push(WatchEntry {
-                cid: cid as u32,
-                blocker: l0,
-            });
-        }
-        self.synced_len = store.clauses.len();
-    }
-
-    fn push_clause_watch(&mut self, cid: usize, clause: &[(u32, bool)]) {
-        self.watch_pos.push((0, 1));
-        if clause.len() >= 3 {
-            let l0 = clause[0];
-            let l1 = clause[1];
-            self.watches[l0.0 as usize][usize::from(l0.1)].push(WatchEntry {
-                cid: cid as u32,
-                blocker: l1,
-            });
-            self.watches[l1.0 as usize][usize::from(l1.1)].push(WatchEntry {
-                cid: cid as u32,
-                blocker: l0,
-            });
-        }
-        self.synced_len = cid + 1;
-    }
-}
-
-fn pick_initial_watches(clause: &[(u32, bool)], root_lb: &[f64], root_ub: &[f64]) -> (u8, u8) {
-    let mut found = [0u8; 2];
-    let mut cnt = 0usize;
-    for (idx, &(c_u32, fv)) in clause.iter().enumerate() {
-        let c = c_u32 as usize;
-        let falsified = (fv && root_lb[c] > 0.5) || (!fv && root_ub[c] < 0.5);
-        if !falsified {
-            found[cnt] = idx as u8;
-            cnt += 1;
-            if cnt == 2 {
-                return (found[0], found[1]);
-            }
-        }
-    }
-    if cnt == 1 {
-        (found[0], u8::from(found[0] == 0))
-    } else {
-        (0, 1)
+        self.sync_clauses(
+            store.bin.epoch,
+            store.num_cols(),
+            &store.bin.clauses,
+            (root_lb, root_ub),
+        );
     }
 }
 
 /// Immutable-during-propagation clause store shared across serial and parallel propagators.
 #[derive(Clone)]
 pub(super) struct ConflictStore {
-    clauses: Vec<Vec<(u32, bool)>>,
-    clause_activity: Vec<f64>,
-    by_first_lit: Vec<[Vec<usize>; 2]>,
-    pub(super) bin_watches: Vec<[Vec<BinWatch>; 2]>,
-    epoch: u64,
+    bin: BinaryClauseIndex,
     gen_clauses: Vec<GenClause>,
-    pub(super) gen_col_clauses: Vec<[Vec<usize>; 2]>,
+    gen_col_clauses: LitSlots<usize>,
 }
 
 impl ConflictStore {
     fn new(num_cols: usize) -> Self {
         Self {
-            clauses: Vec::new(),
-            clause_activity: Vec::new(),
-            by_first_lit: vec![[Vec::new(), Vec::new()]; num_cols],
-            bin_watches: vec![[Vec::new(), Vec::new()]; num_cols],
-            epoch: 1,
+            bin: BinaryClauseIndex::new(num_cols),
             gen_clauses: Vec::new(),
-            gen_col_clauses: vec![[Vec::new(), Vec::new()]; num_cols],
+            gen_col_clauses: new_lit_slots(num_cols),
         }
     }
 
-    #[inline]
     pub(super) fn num_cols(&self) -> usize {
-        self.by_first_lit.len()
+        self.bin.num_cols()
     }
-
-    #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.clauses.is_empty() && self.gen_clauses.is_empty()
+        self.bin.clauses.is_empty() && self.gen_clauses.is_empty()
     }
-
-    #[inline]
     pub(super) fn has_gen_clauses(&self) -> bool {
         !self.gen_clauses.is_empty()
     }
-
     #[inline]
     pub(super) fn clause(&self, cid: usize) -> &[(u32, bool)] {
-        &self.clauses[cid]
+        &self.bin.clauses[cid]
     }
-
     #[inline]
     pub(super) fn gen_clause(&self, gid: usize) -> &GenClause {
         &self.gen_clauses[gid]
     }
-
     #[inline]
     pub(super) fn bin_watches_for(&self, col: usize, fixed_val: bool) -> &[BinWatch] {
-        self.bin_watches
-            .get(col)
-            .map_or(&[], |slots| &slots[usize::from(fixed_val)])
+        self.bin.bin_watches_for(col, fixed_val)
     }
-
     #[inline]
     pub(super) fn gen_clauses_for(&self, col: usize, lb_increased: bool) -> &[usize] {
         self.gen_col_clauses
             .get(col)
             .map_or(&[], |slots| &slots[usize::from(lb_increased)])
+    }
+}
+
+#[inline]
+fn norm_activity(activity: &[f64], max_activity: f64, col: usize) -> f64 {
+    if max_activity > 0.0 && col < activity.len() {
+        activity[col] / max_activity
+    } else {
+        0.0
     }
 }
 
@@ -234,7 +127,7 @@ impl ConflictPool {
     pub(super) fn with_max_clauses(num_cols: usize, max_clauses: usize) -> Self {
         let store = ConflictStore::new(num_cols);
         let mut watches = WatchState::new(num_cols);
-        watches.epoch = store.epoch;
+        watches.epoch = store.bin.epoch;
         Self {
             store,
             watches,
@@ -250,7 +143,7 @@ impl ConflictPool {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.store.clauses.len()
+        self.store.bin.clauses.len()
     }
     pub(super) fn gen_len(&self) -> usize {
         self.store.gen_clauses.len()
@@ -265,7 +158,7 @@ impl ConflictPool {
         self.max_gen_clauses
     }
     pub(super) fn epoch(&self) -> u64 {
-        self.store.epoch
+        self.store.bin.epoch
     }
     pub(super) fn activity_view(&self) -> (f64, &[f64]) {
         (self.max_activity, &self.activity)
@@ -276,23 +169,17 @@ impl ConflictPool {
 
     #[cfg(test)]
     pub(super) fn clause(&self, cid: usize) -> &[(u32, bool)] {
-        &self.store.clauses[cid]
+        &self.store.bin.clauses[cid]
     }
 
     pub(super) fn store(&self) -> &ConflictStore {
         &self.store
     }
-
     pub(super) fn split_mut(&mut self) -> (&ConflictStore, &mut WatchState) {
         (&self.store, &mut self.watches)
     }
-
     pub(super) fn normalized_activity(&self, col: usize) -> f64 {
-        if self.max_activity > 0.0 && col < self.activity.len() {
-            self.activity[col] / self.max_activity
-        } else {
-            0.0
-        }
+        norm_activity(&self.activity, self.max_activity, col)
     }
 
     pub(super) fn bump_literals(&mut self, lits: &[(u32, bool)]) {
@@ -303,32 +190,31 @@ impl ConflictPool {
     }
 
     pub(super) fn bump_cols(&mut self, cols: &[u32]) {
-        if cols.is_empty() {
-            return;
+        if !cols.is_empty() {
+            for &col in cols {
+                self.bump_col_raw(col as usize);
+            }
+            self.act_inc *= 1.05;
         }
-        for &col in cols {
-            self.bump_col_raw(col as usize);
-        }
-        self.act_inc *= 1.05;
     }
 
     fn bump_col_raw(&mut self, c: usize) {
         if c < self.activity.len() {
-            self.activity[c] += self.act_inc;
-            self.max_activity = self.max_activity.max(self.activity[c]);
-            if self.activity[c] > 1e100 {
-                rescale_activities(&mut self.activity, &mut self.act_inc);
+            let new_val = self.activity[c] + self.act_inc;
+            self.max_activity = self.max_activity.max(new_val);
+            if bump_activity(&mut self.activity, c, &mut self.act_inc) {
                 self.max_activity *= 1e-100;
             }
         }
     }
 
     pub(super) fn bump_clause(&mut self, cid: usize) {
-        if let Some(a) = self.store.clause_activity.get_mut(cid) {
-            *a += self.clause_act_inc;
-            if *a > 1e100 {
-                rescale_activities(&mut self.store.clause_activity, &mut self.clause_act_inc);
-            }
+        if cid < self.store.bin.clauses.len() {
+            let _ = bump_activity(
+                &mut self.store.bin.clause_activity,
+                cid,
+                &mut self.clause_act_inc,
+            );
             self.clause_act_inc *= 1.05;
         }
     }
@@ -337,9 +223,10 @@ impl ConflictPool {
         if let Some(cl) = self.store.gen_clauses.get_mut(gid) {
             cl.activity += self.gen_act_inc;
             if cl.activity > 1e100 {
-                for g in &mut self.store.gen_clauses {
-                    g.activity *= 1e-100;
-                }
+                self.store
+                    .gen_clauses
+                    .iter_mut()
+                    .for_each(|g| g.activity *= 1e-100);
                 self.gen_act_inc *= 1e-100;
             }
             self.gen_act_inc *= 1.05;
@@ -348,160 +235,45 @@ impl ConflictPool {
 
     /// Re-syncs watch positions after global root bounds tighten so the Watch Invariant holds.
     pub(super) fn notify_root_fix(&mut self, _col: usize, root_lb: &[f64], root_ub: &[f64]) {
-        if self.store.clauses.is_empty() {
+        if self.store.bin.clauses.is_empty() {
             return;
         }
-        self.store.epoch = self.store.epoch.wrapping_add(1);
+        self.store.bin.epoch = self.store.bin.epoch.wrapping_add(1);
         self.watches.sync_from(&self.store, root_lb, root_ub);
     }
 
-    fn find_subsuming_clause(&self, lits: &[(u32, bool)]) -> Option<usize> {
-        if lits.len() < 2 {
-            return None;
+    pub(super) fn add_clause(&mut self, lits: Vec<(u32, bool)>) -> bool {
+        if self.max_clauses == 0 {
+            return false;
         }
-        for &(col_u32, val) in &lits[..lits.len() - 1] {
-            for &cid in &self.store.by_first_lit[col_u32 as usize][usize::from(val)] {
-                let existing = &self.store.clauses[cid];
-                if existing.len() <= lits.len() && is_sorted_subset(existing, lits) {
-                    return Some(cid);
-                }
-            }
-        }
-        None
-    }
-
-    fn push_indexed_clause(&mut self, lits: Vec<(u32, bool)>, act: f64) {
-        let cid = self.store.clauses.len();
-        let first = lits[0];
-        self.store.by_first_lit[first.0 as usize][usize::from(first.1)].push(cid);
-        if lits.len() == 2 {
-            let ((c0, v0), (c1, v1)) = (lits[0], lits[1]);
-            self.store.bin_watches[c0 as usize][usize::from(v0)].push(BinWatch {
-                other_col: c1,
-                other_forbid: v1,
-                cid: cid as u32,
-            });
-            self.store.bin_watches[c1 as usize][usize::from(v1)].push(BinWatch {
-                other_col: c0,
-                other_forbid: v0,
-                cid: cid as u32,
-            });
-        }
-        self.watches.push_clause_watch(cid, &lits);
-        self.store.clauses.push(lits);
-        self.store.clause_activity.push(act);
-    }
-
-    fn compact_pool(&mut self, incoming_len: usize) {
-        if self.max_clauses == 0 || self.store.clauses.len() < self.max_clauses {
-            return;
-        }
-        self.store
-            .clause_activity
-            .iter_mut()
-            .for_each(|a| *a *= 0.5);
-        self.clause_act_inc *= 0.5;
-        let all_short = self
+        let Some(lits) = self
             .store
-            .clauses
-            .iter()
-            .all(|c| c.len() <= PROTECTED_CLAUSE_LEN);
-        let protect_len = if incoming_len == 2 && all_short {
-            2
-        } else {
-            PROTECTED_CLAUSE_LEN
+            .bin
+            .normalize_clause(lits, MAX_CONFLICT_CLAUSE_LEN)
+        else {
+            return false;
         };
-        let max_c_act = self
-            .store
-            .clause_activity
-            .iter()
-            .copied()
-            .fold(1e-12, f64::max);
-
-        let (mut kept, mut evictable) = (Vec::new(), Vec::new());
-        for (cid, clause) in self.store.clauses.iter().enumerate() {
-            if clause.len() <= protect_len {
-                kept.push((clause.clone(), self.store.clause_activity[cid]));
-            } else {
-                let lf = clause.len() as f64;
-                let avg: f64 = clause
-                    .iter()
-                    .map(|&(c, _)| self.normalized_activity(c as usize))
-                    .sum::<f64>()
-                    / lf;
-                let score = (self.store.clause_activity[cid] / max_c_act + 0.25 * avg) / lf;
-                evictable.push((cid, score, clause.len()));
-            }
-        }
-        if evictable.is_empty() {
-            return;
-        }
-        evictable.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| b.0.cmp(&a.0))
-        });
-        let max_slots = self
-            .max_clauses
-            .saturating_sub(1)
-            .saturating_sub(kept.len());
-        for &(cid, _, _) in evictable.iter().take((evictable.len() / 2).min(max_slots)) {
-            kept.push((
-                self.store.clauses[cid].clone(),
-                self.store.clause_activity[cid],
-            ));
-        }
-        kept.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
-
-        self.clear_binary_indices();
-        for (clause, act) in kept {
-            if self.find_subsuming_clause(&clause).is_none() {
-                self.push_indexed_clause(clause, act);
-            }
-        }
-    }
-
-    fn clear_binary_indices(&mut self) {
-        self.store.clauses.clear();
-        self.store.clause_activity.clear();
-        clear_lit_slots(&mut self.store.by_first_lit);
-        clear_lit_slots(&mut self.store.bin_watches);
-        self.store.epoch = self.store.epoch.wrapping_add(1);
-        self.watches.epoch = self.store.epoch;
-        self.watches.synced_len = 0;
-        self.watches.watch_pos.clear();
-        clear_lit_slots(&mut self.watches.watches);
-    }
-
-    pub(super) fn add_clause(&mut self, mut lits: Vec<(u32, bool)>) -> bool {
-        if self.max_clauses == 0 || lits.len() < 2 || lits.len() > MAX_CONFLICT_CLAUSE_LEN {
-            return false;
-        }
-        lits.sort_unstable();
-        lits.dedup();
-        if lits.len() < 2
-            || lits.windows(2).any(|w| w[0].0 == w[1].0)
-            || lits
-                .iter()
-                .any(|&(c, _)| (c as usize) >= self.store.num_cols())
-        {
-            return false;
-        }
-        if let Some(sub_cid) = self.find_subsuming_clause(&lits) {
+        if let Some(sub_cid) = self.store.bin.find_subsuming(&lits) {
             self.bump_literals(&lits);
             self.bump_clause(sub_cid);
             return false;
         }
-        if self.store.clauses.len() >= self.max_clauses {
-            self.compact_pool(lits.len());
-            if self.store.clauses.len() >= self.max_clauses {
+        if self.store.bin.clauses.len() >= self.max_clauses {
+            let (max_act, act) = (self.max_activity, &self.activity);
+            let limits = (lits.len(), self.max_clauses, PROTECTED_CLAUSE_LEN);
+            self.store
+                .bin
+                .compact(limits, &mut self.watches, &mut self.clause_act_inc, |c| {
+                    norm_activity(act, max_act, c)
+                });
+            if self.store.bin.clauses.len() >= self.max_clauses {
                 return false;
             }
         }
         self.bump_literals(&lits);
         let act = self.clause_act_inc;
         self.clause_act_inc *= 1.05;
-        self.push_indexed_clause(lits, act);
+        self.store.bin.push_clause(lits, act, &mut self.watches);
         self.total_learned = self.total_learned.saturating_add(1);
         true
     }
@@ -512,12 +284,12 @@ impl ConflictPool {
         lits: Vec<BoundDisjLit>,
         lbd: u16,
     ) -> bool {
-        if self.max_gen_clauses == 0 || lits.len() < 2 || lits.len() > MAX_GEN_CLAUSE_LEN {
-            return false;
-        }
-        if lits
-            .iter()
-            .any(|l| (l.col as usize) >= self.store.num_cols() || !l.bound.is_finite())
+        if self.max_gen_clauses == 0
+            || lits.len() < 2
+            || lits.len() > MAX_GEN_CLAUSE_LEN
+            || lits
+                .iter()
+                .any(|l| (l.col as usize) >= self.store.num_cols() || !l.bound.is_finite())
         {
             return false;
         }
@@ -540,114 +312,78 @@ impl ConflictPool {
         }
         let act = self.gen_act_inc;
         self.gen_act_inc *= 1.05;
-        let gid = self.store.gen_clauses.len();
-        for lit in &lits {
-            self.store.gen_col_clauses[lit.col as usize][usize::from(!lit.is_lower)].push(gid);
-        }
-        self.store.gen_clauses.push(GenClause {
+        let lbd = lbd.max(1);
+        self.push_gen_clause(GenClause {
             lits,
             activity: act,
-            lbd: lbd.max(1),
+            lbd,
         });
         self.total_learned = self.total_learned.saturating_add(1);
         true
     }
 
+    fn push_gen_clause(&mut self, cl: GenClause) {
+        let gid = self.store.gen_clauses.len();
+        for lit in &cl.lits {
+            push_lit_slot(
+                &mut self.store.gen_col_clauses,
+                (lit.col, !lit.is_lower),
+                gid,
+            );
+        }
+        self.store.gen_clauses.push(cl);
+    }
+
     fn find_duplicate_gen_clause(&self, lits: &[BoundDisjLit]) -> Option<usize> {
         let first = lits.first()?;
         let slot = usize::from(!first.is_lower);
-        for &gid in &self.store.gen_col_clauses[first.col as usize][slot] {
-            let ex = &self.store.gen_clauses[gid].lits;
-            if ex.len() == lits.len()
-                && ex.iter().zip(lits).all(|(a, b)| {
-                    a.col == b.col
-                        && a.is_lower == b.is_lower
-                        && (a.bound - b.bound).abs() <= BOUND_TOL
-                })
-            {
-                return Some(gid);
-            }
-        }
-        None
+        self.store.gen_col_clauses[first.col as usize][slot]
+            .iter()
+            .copied()
+            .find(|&gid| {
+                let ex = &self.store.gen_clauses[gid].lits;
+                ex.len() == lits.len()
+                    && ex.iter().zip(lits).all(|(a, b)| {
+                        a.col == b.col
+                            && a.is_lower == b.is_lower
+                            && (a.bound - b.bound).abs() <= BOUND_TOL
+                    })
+            })
     }
 
     fn compact_gen_pool(&mut self) {
-        if self.store.gen_clauses.len() < self.max_gen_clauses {
+        let clauses = &mut self.store.gen_clauses;
+        if clauses.len() < self.max_gen_clauses {
             return;
         }
-        for cl in &mut self.store.gen_clauses {
+        for cl in clauses.iter_mut() {
             cl.activity *= 0.5;
         }
         self.gen_act_inc *= 0.5;
-        let max_act = self
-            .store
-            .gen_clauses
-            .iter()
-            .map(|c| c.activity)
-            .fold(1e-12, f64::max);
-        let mut order: Vec<(usize, f64, usize)> = self
-            .store
-            .gen_clauses
+        let max_act = clauses.iter().map(|c| c.activity).fold(1e-12, f64::max);
+        let mut order: Vec<(usize, f64, usize)> = clauses
             .iter()
             .enumerate()
             .map(|(gid, cl)| {
-                let score =
-                    (cl.activity / max_act) / ((cl.lits.len() as f64) * f64::from(cl.lbd.max(1)));
-                (gid, score, cl.lits.len())
+                let denom = (cl.lits.len() as f64) * f64::from(cl.lbd.max(1));
+                (gid, (cl.activity / max_act) / denom, cl.lits.len())
             })
             .collect();
-        order.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| b.0.cmp(&a.0))
-        });
+        sort_evictable(&mut order);
         let keep_n = (self.max_gen_clauses / 2).max(1);
         let mut kept: Vec<GenClause> = order
             .into_iter()
             .take(keep_n)
-            .map(|(gid, _, _)| self.store.gen_clauses[gid].clone())
+            .map(|(gid, _, _)| clauses[gid].clone())
             .collect();
         kept.sort_by_key(|a| a.lits.len());
 
-        self.store.gen_clauses.clear();
+        clauses.clear();
         clear_lit_slots(&mut self.store.gen_col_clauses);
         for cl in kept {
-            let gid = self.store.gen_clauses.len();
-            for lit in &cl.lits {
-                self.store.gen_col_clauses[lit.col as usize][usize::from(!lit.is_lower)].push(gid);
-            }
-            self.store.gen_clauses.push(cl);
+            self.push_gen_clause(cl);
         }
     }
-}
-
-fn clear_lit_slots<T>(slots: &mut [[Vec<T>; 2]]) {
-    for s in slots {
-        s[0].clear();
-        s[1].clear();
-    }
-}
-
-fn rescale_activities(vals: &mut [f64], inc: &mut f64) {
-    for a in vals {
-        *a *= 1e-100;
-    }
-    *inc *= 1e-100;
-}
-
-fn is_sorted_subset(sub: &[(u32, bool)], sup: &[(u32, bool)]) -> bool {
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < sub.len() && j < sup.len() {
-        match sub[i].cmp(&sup[j]) {
-            std::cmp::Ordering::Equal => {
-                i += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Less => return false,
-        }
-    }
-    i == sub.len()
 }
 
 const MAX_UIP_RESOLUTIONS: usize = 32;
@@ -662,43 +398,35 @@ pub(super) enum UipLearnResult {
 }
 
 fn explain_row_side(
-    reduced: &MipProblem,
-    lp: &LpProblem,
+    model: &ConflictModel<'_>,
     row_idx: usize,
     from_rhs: bool,
     root_bounds: (&[f64], &[f64]),
     cur_bounds: (&[f64], &[f64]),
     forced: Option<(usize, bool, f64)>,
 ) -> Option<Vec<BoundDisjLit>> {
-    let start = lp.row_starts[row_idx];
-    let end = lp.row_starts[row_idx + 1];
+    let lp = model.lp;
     let (sign, rhs) = if from_rhs {
         (1.0, lp.row_rhs[row_idx])
     } else {
         (-1.0, -lp.row_lhs[row_idx])
     };
-    let iter = (start..end).map(|pos| (lp.row_cols[pos], sign * lp.row_vals[pos]));
-    explain_linear_infeasibility(reduced, iter, rhs, root_bounds, cur_bounds, forced)
+    let iter = (lp.row_starts[row_idx]..lp.row_starts[row_idx + 1])
+        .map(|pos| (lp.row_cols[pos], sign * lp.row_vals[pos]));
+    explain_linear_infeasibility(model.reduced, iter, rhs, root_bounds, cur_bounds, forced)
 }
 
 fn build_initial_fbbt_conflict(
-    reduced: &MipProblem,
-    lp: &LpProblem,
+    model: &ConflictModel<'_>,
     store: &ConflictStore,
     root_bounds: (&[f64], &[f64]),
     node_bounds: (&[f64], &[f64]),
     conflict: FbbtConflict,
 ) -> Option<Vec<BoundDisjLit>> {
     match conflict {
-        FbbtConflict::RowActivity { row_idx, from_rhs } => explain_row_side(
-            reduced,
-            lp,
-            row_idx,
-            from_rhs,
-            root_bounds,
-            node_bounds,
-            None,
-        ),
+        FbbtConflict::RowActivity { row_idx, from_rhs } => {
+            explain_row_side(model, row_idx, from_rhs, root_bounds, node_bounds, None)
+        }
         FbbtConflict::BinaryClause { cid } => Some(
             store
                 .clause(cid)
@@ -725,39 +453,32 @@ pub(super) fn simplify_bound_disj(
         return false;
     }
     lits.sort_by(|a, b| {
-        a.col
-            .cmp(&b.col)
-            .then_with(|| a.is_lower.cmp(&b.is_lower))
+        (a.col, a.is_lower)
+            .cmp(&(b.col, b.is_lower))
             .then_with(|| a.bound.total_cmp(&b.bound))
     });
-    let mut w = 0usize;
-    for i in 0..lits.len() {
-        let cur = lits[i];
-        if w > 0 && lits[w - 1].col == cur.col && lits[w - 1].is_lower == cur.is_lower {
-            if cur.is_lower {
-                lits[w - 1].bound = lits[w - 1].bound.min(cur.bound);
+    lits.dedup_by(|cur, prev| {
+        if prev.col == cur.col && prev.is_lower == cur.is_lower {
+            prev.bound = if cur.is_lower {
+                prev.bound.min(cur.bound)
             } else {
-                lits[w - 1].bound = lits[w - 1].bound.max(cur.bound);
-            }
+                prev.bound.max(cur.bound)
+            };
+            true
         } else {
-            lits[w] = cur;
-            w += 1;
+            false
         }
-    }
-    lits.truncate(w);
-    for pair in lits.windows(2) {
-        if pair[0].col == pair[1].col && !pair[0].is_lower && pair[1].is_lower {
-            let is_int = matches!(
-                reduced.vars[pair[0].col as usize].var_type,
-                VarType::Binary | VarType::Integer
-            );
-            let gap = if is_int { 1.0 + BOUND_TOL } else { BOUND_TOL };
-            if pair[1].bound <= pair[0].bound + gap {
-                return false;
-            }
+    });
+    !lits.windows(2).any(|pair| {
+        if pair[0].col != pair[1].col || pair[0].is_lower || !pair[1].is_lower {
+            return false;
         }
-    }
-    true
+        let is_int = matches!(
+            reduced.vars[pair[0].col as usize].var_type,
+            VarType::Binary | VarType::Integer
+        );
+        pair[1].bound <= pair[0].bound + f64::from(is_int) + BOUND_TOL
+    })
 }
 
 fn lit_falsify_info(
@@ -776,20 +497,18 @@ fn lit_falsify_info(
             return Some((lvl, cut));
         }
     }
-    for e in &trail.entries {
-        if e.col != lit.col {
-            continue;
-        }
-        let falsifies = if lit.is_lower {
-            !e.is_lower && e.bound < lit.bound - FEAS_TOL
-        } else {
-            e.is_lower && e.bound > lit.bound + FEAS_TOL
-        };
-        if falsifies {
-            return Some((e.decision_level, e.from_cutoff));
-        }
-    }
-    None
+    trail
+        .entries
+        .iter()
+        .find(|e| {
+            e.col == lit.col
+                && if lit.is_lower {
+                    !e.is_lower && e.bound < lit.bound - FEAS_TOL
+                } else {
+                    e.is_lower && e.bound > lit.bound + FEAS_TOL
+                }
+        })
+        .map(|e| (e.decision_level, e.from_cutoff))
 }
 
 fn clause_level_summary(
@@ -805,11 +524,10 @@ fn clause_level_summary(
         if cutoff {
             return None;
         }
-        if lvl > max_lvl {
-            max_lvl = lvl;
-            max_cnt = 1;
-        } else if lvl == max_lvl {
-            max_cnt += 1;
+        match lvl.cmp(&max_lvl) {
+            std::cmp::Ordering::Greater => (max_lvl, max_cnt) = (lvl, 1),
+            std::cmp::Ordering::Equal => max_cnt += 1,
+            std::cmp::Ordering::Less => {}
         }
         levels.push(lvl);
     }
@@ -818,81 +536,78 @@ fn clause_level_summary(
     Some((max_lvl, max_cnt, levels.len().min(u16::MAX as usize) as u16))
 }
 
+fn resolve_clause_reason<T: Copy>(
+    cl: &[T],
+    col: u32,
+    col_of: impl Fn(T) -> u32,
+    is_compl: impl Fn(T) -> bool,
+    to_lit: impl Fn(T) -> BoundDisjLit,
+) -> Option<Vec<BoundDisjLit>> {
+    let mut out = Vec::with_capacity(cl.len().saturating_sub(1));
+    let mut found_compl = false;
+    for &item in cl {
+        if col_of(item) == col {
+            if !is_compl(item) {
+                return None;
+            }
+            found_compl = true;
+        } else {
+            out.push(to_lit(item));
+        }
+    }
+    found_compl.then_some(out)
+}
+
 fn explain_trail_entry(
-    reduced: &MipProblem,
-    lp: &LpProblem,
+    model: &ConflictModel<'_>,
     store: &ConflictStore,
     root_bounds: (&[f64], &[f64]),
     cur_bounds: (&[f64], &[f64]),
     lit: BoundDisjLit,
     e: TrailEntry,
 ) -> Option<Vec<BoundDisjLit>> {
-    let col = e.col as usize;
     match e.reason {
         TrailReason::Decision | TrailReason::LocalCutoff | TrailReason::ObjectiveCutoff => None,
-        TrailReason::BinaryClause(cid) => {
-            let cl = store.clause(cid);
-            let mut out = Vec::with_capacity(cl.len().saturating_sub(1));
-            let mut found_compl = false;
-            for &(lc, fv) in cl {
-                if lc == e.col {
-                    let compl = (fv && lit.is_lower && lit.bound >= 1.0 - BOUND_TOL)
-                        || (!fv && !lit.is_lower && lit.bound <= BOUND_TOL);
-                    if !compl {
-                        return None;
-                    }
-                    found_compl = true;
-                } else {
-                    out.push(BoundDisjLit::from_bin_nogood(lc, fv));
-                }
-            }
-            found_compl.then_some(out)
-        }
-        TrailReason::GenClause(gid) => {
-            let cl = &store.gen_clause(gid).lits;
-            let mut out = Vec::with_capacity(cl.len().saturating_sub(1));
-            let mut found_compl = false;
-            for &gl in cl {
-                if gl.col == e.col {
-                    let compl = if lit.is_lower && !gl.is_lower {
-                        gl.bound < lit.bound - FEAS_TOL
-                    } else if !lit.is_lower && gl.is_lower {
-                        lit.bound < gl.bound - FEAS_TOL
-                    } else {
-                        false
-                    };
-                    if !compl {
-                        return None;
-                    }
-                    found_compl = true;
-                } else {
-                    out.push(gl);
-                }
-            }
-            found_compl.then_some(out)
-        }
+        TrailReason::BinaryClause(cid) => resolve_clause_reason(
+            store.clause(cid),
+            e.col,
+            |(lc, _)| lc,
+            |(_, fv)| {
+                (fv && lit.is_lower && lit.bound >= 1.0 - BOUND_TOL)
+                    || (!fv && !lit.is_lower && lit.bound <= BOUND_TOL)
+            },
+            |(lc, fv)| BoundDisjLit::from_bin_nogood(lc, fv),
+        ),
+        TrailReason::GenClause(gid) => resolve_clause_reason(
+            &store.gen_clause(gid).lits,
+            e.col,
+            |gl| gl.col,
+            |gl| {
+                (lit.is_lower && !gl.is_lower && gl.bound < lit.bound - FEAS_TOL)
+                    || (!lit.is_lower && gl.is_lower && lit.bound < gl.bound - FEAS_TOL)
+            },
+            |gl| gl,
+        ),
         TrailReason::Row { row_idx, from_rhs } => explain_row_side(
-            reduced,
-            lp,
+            model,
             row_idx,
             from_rhs,
             root_bounds,
             cur_bounds,
-            Some((col, lit.is_lower, lit.bound)),
+            Some((e.col as usize, lit.is_lower, lit.bound)),
         ),
     }
 }
 
 fn find_relevant_clause_lit(clause: &[BoundDisjLit], e: TrailEntry) -> Option<usize> {
     clause.iter().position(|&lit| {
-        if lit.col != e.col {
-            return false;
-        }
-        if e.is_lower {
-            !lit.is_lower && e.bound > lit.bound + FEAS_TOL && e.prev_bound <= lit.bound + FEAS_TOL
-        } else {
-            lit.is_lower && e.bound < lit.bound - FEAS_TOL && e.prev_bound >= lit.bound - FEAS_TOL
-        }
+        lit.col == e.col
+            && lit.is_lower != e.is_lower
+            && if e.is_lower {
+                e.bound > lit.bound + FEAS_TOL && e.prev_bound <= lit.bound + FEAS_TOL
+            } else {
+                e.bound < lit.bound - FEAS_TOL && e.prev_bound >= lit.bound - FEAS_TOL
+            }
     })
 }
 
@@ -905,7 +620,8 @@ pub(super) fn resolve_to_1uip(
     trail: &FbbtTrail,
     mut clause: Vec<BoundDisjLit>,
 ) -> Option<(Vec<BoundDisjLit>, u16, Vec<u32>)> {
-    if !simplify_bound_disj(model.reduced, root_bounds.0, root_bounds.1, &mut clause) {
+    let (rlb, rub) = root_bounds;
+    if !simplify_bound_disj(model.reduced, rlb, rub, &mut clause) {
         return None;
     }
     if clause.is_empty() {
@@ -918,17 +634,16 @@ pub(super) fn resolve_to_1uip(
         return Some((clause, lbd, bumped));
     }
 
-    let mut cur_lb = node_bounds.0.to_vec();
-    let mut cur_ub = node_bounds.1.to_vec();
+    let (mut cur_lb, mut cur_ub) = (node_bounds.0.to_vec(), node_bounds.1.to_vec());
     let mut res_steps = 0usize;
 
     for e in trail.entries.iter().rev() {
         let c = e.col as usize;
-        if e.is_lower {
-            cur_lb[c] = e.prev_bound;
+        *if e.is_lower {
+            &mut cur_lb[c]
         } else {
-            cur_ub[c] = e.prev_bound;
-        }
+            &mut cur_ub[c]
+        } = e.prev_bound;
         if max_cnt <= 1 || res_steps >= MAX_UIP_RESOLUTIONS {
             break;
         }
@@ -950,8 +665,7 @@ pub(super) fn resolve_to_1uip(
             continue;
         }
         let Some(reason_lits) = explain_trail_entry(
-            model.reduced,
-            model.lp,
+            model,
             store,
             root_bounds,
             (&cur_lb, &cur_ub),
@@ -968,22 +682,14 @@ pub(super) fn resolve_to_1uip(
         let mut next_clause = clause.clone();
         next_clause.swap_remove(pos);
         next_clause.extend(reason_lits);
-        if !simplify_bound_disj(
-            model.reduced,
-            root_bounds.0,
-            root_bounds.1,
-            &mut next_clause,
-        ) {
+        if !simplify_bound_disj(model.reduced, rlb, rub, &mut next_clause) {
             return None;
         }
         if next_clause.is_empty() {
             return Some((next_clause, 0, bumped));
         }
-        let (nl, nc, n_lbd) = clause_level_summary(model.reduced, &next_clause, trail)?;
+        (max_lvl, max_cnt, lbd) = clause_level_summary(model.reduced, &next_clause, trail)?;
         clause = next_clause;
-        max_lvl = nl;
-        max_cnt = nc;
-        lbd = n_lbd;
         res_steps += 1;
     }
 
@@ -1009,54 +715,42 @@ pub(super) fn commit_learned_disjunction(
         let c = lit.col as usize;
         if let Some(bin_lit) = lit.to_bin_nogood(model.reduced) {
             apply_unit_conflict(model, bin_lit, root_lb, root_ub, label);
-            conflicts.notify_root_fix(c, root_lb, root_ub);
-            return UipLearnResult::UnitFixed;
-        }
-        let (nl, nu) = if lit.is_lower {
-            (root_lb[c].max(lit.bound), root_ub[c])
         } else {
-            (root_lb[c], root_ub[c].min(lit.bound))
-        };
-        if let Some(dbg) = model.debug_sol {
-            let orig_c = ColIdx(model.map.reduced_to_orig[c] as u32);
-            dbg.check_var_bound(orig_c, nl, nu, label);
+            let (nl, nu) = if lit.is_lower {
+                (root_lb[c].max(lit.bound), root_ub[c])
+            } else {
+                (root_lb[c], root_ub[c].min(lit.bound))
+            };
+            if let Some(dbg) = model.debug_sol {
+                dbg.check_var_bound(ColIdx(model.map.reduced_to_orig[c] as u32), nl, nu, label);
+            }
+            if nl > nu + BOUND_TOL {
+                return UipLearnResult::GlobalInfeasible;
+            }
+            (root_lb[c], root_ub[c]) = (nl, nu);
         }
-        if nl > nu + BOUND_TOL {
-            return UipLearnResult::GlobalInfeasible;
-        }
-        root_lb[c] = nl;
-        root_ub[c] = nu;
         conflicts.notify_root_fix(c, root_lb, root_ub);
         return UipLearnResult::UnitFixed;
     }
 
-    let mut bin_lits = Vec::with_capacity(clause.len());
-    let mut all_bin = true;
-    for &lit in &clause {
-        if let Some(bl) = lit.to_bin_nogood(model.reduced) {
-            bin_lits.push(bl);
-        } else {
-            all_bin = false;
-            break;
-        }
-    }
-    if all_bin {
+    let added = if let Some(bin_lits) = clause
+        .iter()
+        .map(|l| l.to_bin_nogood(model.reduced))
+        .collect::<Option<Vec<_>>>()
+    {
         if bin_lits.len() > MAX_CONFLICT_CLAUSE_LEN {
             return UipLearnResult::NoClause;
         }
         verify_clause_paranoia(model, &bin_lits, label);
-        return if conflicts.add_clause(bin_lits) {
-            UipLearnResult::ClauseAdded
-        } else {
-            UipLearnResult::NoClause
-        };
-    }
-
-    if clause.len() > MAX_GEN_CLAUSE_LEN {
-        return UipLearnResult::NoClause;
-    }
-    verify_gen_clause_paranoia(model, &clause, label);
-    if conflicts.add_gen_clause(model.reduced, clause, lbd) {
+        conflicts.add_clause(bin_lits)
+    } else {
+        if clause.len() > MAX_GEN_CLAUSE_LEN {
+            return UipLearnResult::NoClause;
+        }
+        verify_gen_clause_paranoia(model, &clause, label);
+        conflicts.add_gen_clause(model.reduced, clause, lbd)
+    };
+    if added {
         UipLearnResult::ClauseAdded
     } else {
         UipLearnResult::NoClause
@@ -1077,14 +771,15 @@ pub(super) fn analyze_fbbt_uip_conflict(
     };
     crate::work::add(trail.entries.len().max(1) as u64);
     trail.materialize_levels(model.lp, conflicts.store());
-    if let FbbtConflict::BinaryClause { cid } = conflict {
-        conflicts.bump_clause(cid);
-    } else if let FbbtConflict::GenClause { gid } = conflict {
-        conflicts.bump_gen_clause(gid);
+    match conflict {
+        FbbtConflict::BinaryClause { cid } => conflicts.bump_clause(cid),
+        FbbtConflict::GenClause { gid } => conflicts.bump_gen_clause(gid),
+        FbbtConflict::RowActivity { .. }
+        | FbbtConflict::DirectBound
+        | FbbtConflict::ObjectiveCutoff => {}
     }
-    let Some(init_clause) = build_initial_fbbt_conflict(
-        model.reduced,
-        model.lp,
+    let Some(init) = build_initial_fbbt_conflict(
+        model,
         conflicts.store(),
         (root_lb, root_ub),
         node_bounds,
@@ -1098,7 +793,7 @@ pub(super) fn analyze_fbbt_uip_conflict(
         (root_lb, root_ub),
         node_bounds,
         trail,
-        init_clause,
+        init,
     ) else {
         return UipLearnResult::NoClause;
     };
@@ -1126,7 +821,7 @@ pub(super) fn learn_farkas_uip_conflict(
     let (root_lb, root_ub) = root_bounds;
     let iter = ws.dense_terms();
     crate::work::add(iter.clone().count().max(1) as u64);
-    let Some(mut init_clause) = explain_linear_infeasibility(
+    let Some(mut init) = explain_linear_infeasibility(
         model.reduced,
         iter,
         rhs,
@@ -1136,7 +831,7 @@ pub(super) fn learn_farkas_uip_conflict(
     ) else {
         return UipLearnResult::NoClause;
     };
-    if !simplify_bound_disj(model.reduced, root_lb, root_ub, &mut init_clause) {
+    if !simplify_bound_disj(model.reduced, root_lb, root_ub, &mut init) {
         return UipLearnResult::NoClause;
     }
     let (clause, lbd, bumped) = if let Some(tr) = trail {
@@ -1147,15 +842,15 @@ pub(super) fn learn_farkas_uip_conflict(
             (root_lb, root_ub),
             node_bounds,
             tr,
-            init_clause,
+            init,
         ) else {
             return UipLearnResult::NoClause;
         };
         res
     } else {
-        let b: Vec<u32> = init_clause.iter().map(|l| l.col).collect();
-        let lbd = init_clause.len().min(u16::MAX as usize) as u16;
-        (init_clause, lbd, b)
+        let b: Vec<u32> = init.iter().map(|l| l.col).collect();
+        let lbd = init.len().min(u16::MAX as usize) as u16;
+        (init, lbd, b)
     };
     commit_learned_disjunction(
         model,

@@ -68,6 +68,7 @@ mod tree_cuts;
 mod tree_sep;
 mod tree_state;
 mod types;
+mod watched;
 mod worker;
 
 pub use crate::search::types::{SearchConfig, SearchOutput, SearchProblem, SearchRole};
