@@ -1,7 +1,6 @@
 //! Selective below-root cut pool reactivation and globally certified fresh separation.
 
 use crate::budget::Timer;
-use crate::cuts::apply::compute_cut_score;
 use crate::cuts::clique::separate_clique_cuts;
 use crate::cuts::cmir::separate_cmir_cuts;
 use crate::cuts::cover::separate_knapsack_cover_cuts;
@@ -9,6 +8,7 @@ use crate::cuts::flow_cover::separate_flow_cover_cuts;
 use crate::cuts::gmi::{GlobalGmiGuard, separate_gmi_cuts_global_certified};
 use crate::cuts::implied_bound::separate_implied_bound_cuts;
 use crate::cuts::manage::clique_cap_reached;
+use crate::cuts::manage::compute_cut_score;
 use crate::cuts::mcf::separate_mcf_cuts;
 use crate::cuts::pool::{CutContext, is_orthogonal, select_fair_orthogonal_indices};
 use crate::cuts::zero_half::separate_zero_half_cuts;

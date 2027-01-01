@@ -1284,9 +1284,12 @@ mod tests {
             work.trail.entries.iter().find_map(|e| {
                 (e.col == col && e.is_lower == is_lower)
                     .then_some(e.reason)
-                    .and_then(|r| match r {
-                        TrailReason::Row { from_rhs, .. } => Some(from_rhs),
-                        _ => None,
+                    .and_then(|r| {
+                        if let TrailReason::Row { from_rhs, .. } = r {
+                            Some(from_rhs)
+                        } else {
+                            None
+                        }
                     })
             })
         };

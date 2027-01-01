@@ -116,9 +116,12 @@ fn cli_live_trace_streaming_writes_heartbeats_dual_bounds_and_sense_json() {
     );
     let incumbents: Vec<_> = events
         .iter()
-        .filter_map(|e| match e {
-            TraceEvent::Incumbent { source, .. } => Some(source.as_deref()),
-            _ => None,
+        .filter_map(|e| {
+            if let TraceEvent::Incumbent { source, .. } = e {
+                Some(source.as_deref())
+            } else {
+                None
+            }
         })
         .collect();
     assert!(

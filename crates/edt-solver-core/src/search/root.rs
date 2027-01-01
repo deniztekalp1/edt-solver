@@ -627,7 +627,10 @@ fn apply_root_cuts_phase(
                 return Some(early);
             }
         }
-        _ => {}
+        LpStatus::Unbounded
+        | LpStatus::IterationLimit
+        | LpStatus::TimeLimit
+        | LpStatus::NumericalError => {}
     }
 
     iter.lp_solver = cut_solver;

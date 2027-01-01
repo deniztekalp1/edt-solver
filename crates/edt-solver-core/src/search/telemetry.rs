@@ -365,11 +365,13 @@ impl SearchMetrics {
         let search_s = self.exclusive_search_s();
         self.telemetry.profiler = self.profiler.to_map();
         if self.telemetry.search.time_to_first_feasible_s.is_none() {
-            self.telemetry.search.time_to_first_feasible_s =
-                trace_events.iter().find_map(|ev| match *ev {
-                    TraceEvent::Incumbent { elapsed_s, .. } => Some(elapsed_s),
-                    _ => None,
-                });
+            self.telemetry.search.time_to_first_feasible_s = trace_events.iter().find_map(|ev| {
+                if let TraceEvent::Incumbent { elapsed_s, .. } = *ev {
+                    Some(elapsed_s)
+                } else {
+                    None
+                }
+            });
         }
         SearchOutput {
             status,

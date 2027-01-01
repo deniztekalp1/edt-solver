@@ -6,7 +6,6 @@
 //! 2. Filtered for numerical conditioning (coefficient dynamic range, sparsity, efficacy, orthogonality).
 //! 3. Verified live against `DebugSolution` under `--features paranoia` before being added.
 
-mod apply;
 mod clique;
 mod cmir;
 mod cmir_agg;
@@ -16,12 +15,10 @@ mod gmi;
 mod implied_bound;
 mod manage;
 mod mcf;
-mod parallel_sep;
 mod pool;
 mod root_loop;
 pub mod store;
 pub(crate) mod tree_sep;
-mod vub;
 mod zero_half;
 
 pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
@@ -29,7 +26,7 @@ pub use store::{GlobalCutPool, StoredCut};
 pub use tree_sep::{CutRowObs, observe_lp_cut_activity};
 
 use crate::budget::Budget;
-use crate::cuts::apply::verify_cuts_paranoia;
+use crate::cuts::manage::verify_cuts_paranoia;
 use crate::cuts::pool::RootCutPrecomp;
 use crate::index::NodeId;
 use crate::lp::{Basis, LpProblem};
@@ -524,7 +521,6 @@ fn cut_gap_closed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cuts::apply::{compute_cut_score, sync_existing_lp_cuts};
     use crate::cuts::clique::{CliqueGraph, separate_clique_cuts};
     use crate::cuts::cmir::{AggPrecomp, find_next_aggregation_row, separate_cmir_cuts};
     use crate::cuts::cover::separate_knapsack_cover_cuts;
@@ -535,6 +531,7 @@ mod tests {
         extended_max_rounds, publish_reusable_lp, purge_pool_cuts_with_duals,
         record_accepted_families_dual_weighted, revert_appended_rows,
     };
+    use crate::cuts::manage::{compute_cut_score, sync_existing_lp_cuts};
     use crate::cuts::pool::{
         CutContext, DenseAcc, detect_integer_slack_rows, detect_vubs, select_fair_orthogonal_cuts,
     };

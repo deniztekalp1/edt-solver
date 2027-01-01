@@ -322,8 +322,7 @@ mod tests {
     use crate::search::telemetry::IncumbentTracker;
     use crate::search::tree_cuts::apply_lp_epoch_transition;
     use crate::search::types::{
-        BoundChange, BranchDir, SearchConfig, SearchProblem, detect_exact_obj_lattice,
-        is_objective_integral,
+        BoundChange, SearchConfig, SearchProblem, detect_exact_obj_lattice, is_objective_integral,
     };
     use crate::toggles::SolverToggles;
     use crate::trace_log::TraceLog;
@@ -372,10 +371,7 @@ mod tests {
             dual_bound: -100.0,
             bound_changes,
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: -100.0,
-            parent_frac: 0.5,
+            origin: None,
         }
     }
 

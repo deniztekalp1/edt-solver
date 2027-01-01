@@ -325,9 +325,18 @@ pub(super) fn resolve_unbounded_root_lp(
         SolveStatus::NodeLimit => SolveStatus::NodeLimit,
         SolveStatus::IterationLimit => SolveStatus::IterationLimit,
         SolveStatus::WorkLimit => SolveStatus::WorkLimit,
-        _ if is_interrupted() => SolveStatus::Interrupted,
-        _ if env.budget.is_work_exceeded() => SolveStatus::WorkLimit,
-        _ => SolveStatus::TimeLimit,
+        SolveStatus::Optimal
+        | SolveStatus::Unbounded
+        | SolveStatus::TimeLimit
+        | SolveStatus::Unknown => {
+            if is_interrupted() {
+                SolveStatus::Interrupted
+            } else if env.budget.is_work_exceeded() {
+                SolveStatus::WorkLimit
+            } else {
+                SolveStatus::TimeLimit
+            }
+        }
     };
     st.metrics.clone().finish(
         resolved_status,

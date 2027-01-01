@@ -11,7 +11,7 @@ use crate::search::conflict::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::types::gap_closed;
-use crate::search::types::{BoundChange, BranchDir, Pseudocosts, SearchNode, apply_node_bounds};
+use crate::search::types::{BoundChange, Pseudocosts, SearchNode, apply_node_bounds};
 use crate::search::{
     BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_NUM_ERR_BRANCHES, MAX_UNRESOLVED_NODES, TreeEnv, TreeState,
 };
@@ -294,10 +294,7 @@ impl TreeState<'_, '_> {
             dual_bound: objs.1,
             bound_changes,
             basis: basis.map(|b| NodeBasis::full(b, active_cuts)),
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: objs.0,
-            parent_frac: 0.5,
+            origin: None,
         };
         self.next_node_id += 1;
         child
@@ -435,7 +432,7 @@ impl TreeState<'_, '_> {
         {
             self.num_err_branches += 1;
             self.metrics.telemetry.search.numerical_recoveries += 1;
-            let make_child = |id: u64, is_lower: bool, bound: f64, dir: BranchDir| SearchNode {
+            let make_child = |id: u64, is_lower: bool, bound: f64| SearchNode {
                 id: NodeId(id),
                 parent_id: Some(node.id),
                 depth: node.depth + 1,
@@ -447,14 +444,11 @@ impl TreeState<'_, '_> {
                     from_rc_fix: false,
                 }),
                 basis: None,
-                branched_var: None,
-                branch_dir: dir,
-                parent_lp_obj: node.dual_bound,
-                parent_frac: 0.5,
+                origin: None,
             };
-            let left = make_child(self.next_node_id, false, split, BranchDir::Down);
+            let left = make_child(self.next_node_id, false, split);
             self.next_node_id += 1;
-            let right = make_child(self.next_node_id, true, split + 1.0, BranchDir::Up);
+            let right = make_child(self.next_node_id, true, split + 1.0);
             self.next_node_id += 1;
             self.push_open_node(left);
             self.push_open_node(right);

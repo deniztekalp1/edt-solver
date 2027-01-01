@@ -24,7 +24,6 @@ pub mod diving;
 mod fbbt;
 mod fbbt_obj;
 pub mod feas_jump;
-mod feas_pump;
 mod heur_schedule;
 pub mod heuristics;
 mod in_tree_heur;
@@ -909,10 +908,7 @@ mod tests {
             dual_bound,
             bound_changes: tree_state::BoundChain::empty(),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: dual_bound,
-            parent_frac: 0.5,
+            origin: None,
         }
     }
 
@@ -1325,7 +1321,7 @@ mod tests {
             assert_eq!(c.depth, 2);
             assert_eq!(c.dual_bound, -2.5);
             assert!(c.basis.is_none());
-            assert!(c.branched_var.is_none());
+            assert!(c.origin.is_none());
             children.push(c);
         }
         let mut contains_dbg = 0usize;

@@ -6,7 +6,6 @@ use crate::lp::LpSolution;
 use crate::search::diving::{DiveMode, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
 use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
-use crate::search::in_tree_heur::try_feasibility_pump;
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::run_root_2opt_swap_polish;
 use crate::search::root_local_mip::{
@@ -14,8 +13,7 @@ use crate::search::root_local_mip::{
 };
 use crate::search::submip::relative_gap;
 use crate::search::submip::{SubMipBudgetMode, try_rens_submip};
-use crate::search::telemetry::run_recorded_heuristic;
-use crate::search::telemetry::{HeurRecordCtx, run_recorded_named_heuristic};
+use crate::search::telemetry::{HeurRecordCtx, run_recorded_heuristic};
 use crate::search::types::{IncumbentTracker, to_min_obj};
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
@@ -76,29 +74,14 @@ where
     F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
     let (comp, phase, src) = comp_src;
-    run_root_lp_heur_named(env, st, iter, (comp, comp.as_str(), phase, src), opts, f)
-}
-
-fn run_root_lp_heur_named<F>(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    comp_src: (Component, &str, HeurPhase, &str),
-    opts: (bool, u64, Option<f64>, u64),
-    f: F,
-) -> bool
-where
-    F: FnOnce(&HeurCtx<'_>, &mut crate::lp::DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
-{
-    let (comp, tel_name, phase, src) = comp_src;
     let (use_lean, seed, best_min_obj, work_cap) = opts;
     if work_cap == 0 || env.budget.is_stopped() || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
         return false;
     }
     let hctx = root_heur_ctx(phase, st, iter);
-    run_recorded_named_heuristic(
-        tel_name,
+    run_recorded_heuristic(
+        comp,
         env.config.toggles.is_enabled(comp),
         hctx,
         &mut st.metrics,
@@ -370,35 +353,6 @@ fn run_root_diving_phase(
     );
 }
 
-pub(super) fn run_root_feas_pump(
-    env: &RootEnv<'_>,
-    st: &mut RootState<'_, '_>,
-    iter: &mut RootIterData,
-    work_cap: u64,
-) {
-    if st.inc.min_obj().is_some()
-        || work_cap == 0
-        || env.budget.is_stopped()
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
-        return;
-    }
-    let _work_guard = crate::work::WorkStopGuard::new(work_cap);
-    run_root_lp_heur_named(
-        env,
-        st,
-        iter,
-        (
-            Component::Diving,
-            "feas_pump",
-            HeurPhase::RootPostCut,
-            "root:feas_pump",
-        ),
-        (false, env.config.seed.wrapping_add(919), None, work_cap),
-        |ctx, solver, iters| try_feasibility_pump(ctx, solver, 40, iters),
-    );
-}
-
 pub(super) fn run_root_rins_dive(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -467,7 +421,6 @@ pub(super) struct RootHeurWorkBudget {
     pub(super) post_cut_dive: u64,
     pub(super) feas_jump: u64,
     pub(super) submip_call: u64,
-    pub(super) feas_pump: u64,
     pub(super) polish: u64,
 }
 
@@ -496,7 +449,6 @@ impl RootHeurWorkBudget {
         } else {
             root_lp_work.saturating_mul(2).clamp(6_000_000, 40_000_000)
         };
-        let feas_pump = root_lp_work.saturating_mul(3).clamp(5_000_000, 12_000_000);
         let polish = root_lp_work.saturating_mul(2).clamp(3_000_000, 8_000_000);
         Self {
             pre_cut_round,
@@ -505,7 +457,6 @@ impl RootHeurWorkBudget {
             post_cut_dive,
             feas_jump,
             submip_call,
-            feas_pump,
             polish,
         }
     }
@@ -703,7 +654,6 @@ fn run_budgeted_heavy_heuristics(
 ) {
     if restart_idx == 0 {
         run_budgeted_feas_jump(env, st, iter);
-        run_root_feas_pump(env, st, iter, caps.feas_pump);
         run_budgeted_rens(env, st, iter, caps.submip_call);
         run_root_local_mip_capped(env, st, iter, BUDGETED_LOCAL_MIP_MIN_GAP, caps.polish);
     }
@@ -887,14 +837,12 @@ mod tests {
         assert_eq!(tiny_no_inc.post_cut_dive, 4_000_000);
         assert_eq!(tiny_no_inc.feas_jump, 2_500_000);
         assert_eq!(tiny_no_inc.submip_call, 12_000_000);
-        assert_eq!(tiny_no_inc.feas_pump, 5_000_000);
         assert_eq!(tiny_no_inc.polish, 3_000_000);
 
         let tiny_with_inc = RootHeurWorkBudget::new(100, 0, true);
         assert_eq!(tiny_with_inc.post_cut_dive, 2_000_000);
         assert_eq!(tiny_with_inc.feas_jump, 1_000_000);
         assert_eq!(tiny_with_inc.submip_call, 12_000_000);
-        assert_eq!(tiny_with_inc.feas_pump, 5_000_000);
         assert_eq!(tiny_with_inc.polish, 3_000_000);
 
         let mid_no_inc = RootHeurWorkBudget::new(3_000_000, 0, false);
@@ -903,13 +851,11 @@ mod tests {
         assert_eq!(mid_no_inc.post_cut_round, 3_000_000);
         assert_eq!(mid_no_inc.post_cut_dive, 9_000_000);
         assert_eq!(mid_no_inc.submip_call, 12_000_000);
-        assert_eq!(mid_no_inc.feas_pump, 9_000_000);
         assert_eq!(mid_no_inc.polish, 6_000_000);
 
         let mid_with_inc = RootHeurWorkBudget::new(4_000_000, 0, true);
         assert_eq!(mid_with_inc.post_cut_dive, 8_000_000);
         assert_eq!(mid_with_inc.submip_call, 16_000_000);
-        assert_eq!(mid_with_inc.feas_pump, 12_000_000);
         assert_eq!(mid_with_inc.polish, 8_000_000);
 
         let huge_no_inc = RootHeurWorkBudget::new(u64::MAX, 0, false);
@@ -918,7 +864,6 @@ mod tests {
         assert_eq!(huge_no_inc.post_cut_round, 16_000_000);
         assert_eq!(huge_no_inc.post_cut_dive, 12_000_000);
         assert_eq!(huge_no_inc.submip_call, 80_000_000);
-        assert_eq!(huge_no_inc.feas_pump, 12_000_000);
         assert_eq!(huge_no_inc.polish, 8_000_000);
 
         let huge_with_inc = RootHeurWorkBudget::new(u64::MAX, 0, true);
@@ -928,7 +873,6 @@ mod tests {
         let restart_tiny = RootHeurWorkBudget::new(0, 1, true);
         assert_eq!(restart_tiny.post_cut_dive, 1_500_000);
         assert_eq!(restart_tiny.submip_call, 6_000_000);
-        assert_eq!(restart_tiny.feas_pump, 5_000_000);
         assert_eq!(restart_tiny.polish, 3_000_000);
 
         let restart_mid = RootHeurWorkBudget::new(3_500_000, 1, false);

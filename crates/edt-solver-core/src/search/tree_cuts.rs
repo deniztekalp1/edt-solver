@@ -429,7 +429,9 @@ pub(super) fn maybe_capture_sep_candidate(
                     basis: opt.basis.clone(),
                 }))
             }
-            _ => None,
+            SepCaptureMode::Off
+            | SepCaptureMode::PrimalOnly
+            | SepCaptureMode::PrimalAndGmi { .. } => None,
         };
         *best = Some(ParallelSepCandidate {
             depth,

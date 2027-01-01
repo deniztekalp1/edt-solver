@@ -393,7 +393,10 @@ fn resolve_after_tree_cuts(
             };
             (act, gained)
         }
-        _ => {
+        LpStatus::Unbounded
+        | LpStatus::IterationLimit
+        | LpStatus::TimeLimit
+        | LpStatus::NumericalError => {
             sync_non_optimal_basis(st, warm, lp_sol);
             (TreeSepAction::None, false)
         }

@@ -1202,10 +1202,12 @@ mod tests {
                 from_rc_fix: false,
             }]),
             basis: None,
-            branched_var: Some(0),
-            branch_dir: BranchDir::Up,
-            parent_lp_obj: 1.5,
-            parent_frac: 0.5,
+            origin: Some(crate::search::types::BranchOrigin {
+                var: 0,
+                dir: BranchDir::Up,
+                parent_lp_obj: 1.5,
+                parent_frac: 0.5,
+            }),
         });
         st.push_open_node(SearchNode {
             id: NodeId(2),
@@ -1219,10 +1221,12 @@ mod tests {
                 from_rc_fix: false,
             }]),
             basis: None,
-            branched_var: Some(0),
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: 1.5,
-            parent_frac: 0.5,
+            origin: Some(crate::search::types::BranchOrigin {
+                var: 0,
+                dir: BranchDir::Down,
+                parent_lp_obj: 1.5,
+                parent_frac: 0.5,
+            }),
         });
 
         let ctrl = run_serial_node_step(&env, &mut st);

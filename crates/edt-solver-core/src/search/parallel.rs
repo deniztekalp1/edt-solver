@@ -56,7 +56,17 @@ fn handle_worker_failure(
                     assign_node_id(st, &mut node);
                     st.push_open_node(node);
                 }
-                _ => {}
+                SlotStepKind::Optimal {
+                    outcome:
+                        OptimalStepOutcome::LeafUnresolved(_)
+                        | OptimalStepOutcome::IntegralLeaf(_)
+                        | OptimalStepOutcome::PrunedByBound(_, _)
+                        | OptimalStepOutcome::AllIntegralUnresolved(_),
+                    ..
+                }
+                | SlotStepKind::FbbtInfeasible(_)
+                | SlotStepKind::CutoffPruned(_)
+                | SlotStepKind::LpInfeasible { .. } => {}
             }
         }
         if let Some(mut carry) = outcome.carry_next {
@@ -260,10 +270,10 @@ fn learn_fbbt_conflict(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, node: &Sea
 }
 
 fn record_step_pseudocost(st: &mut TreeState<'_, '_>, meta: StepNodeMeta, node_lp_min_obj: f64) {
-    if let Some(bvar) = meta.branched_var {
-        let gain = (node_lp_min_obj - meta.parent_lp_obj).max(0.0);
+    if let Some(origin) = meta {
+        let gain = (node_lp_min_obj - origin.parent_lp_obj).max(0.0);
         st.pseudocosts
-            .record(bvar, meta.branch_dir, gain, meta.parent_frac);
+            .record(origin.var, origin.dir, gain, origin.parent_frac);
     }
 }
 
@@ -603,7 +613,7 @@ mod tests {
         MAX_PLUNGE_ITERS, ParallelTreePool, RoundSnapshot, StaticTreeData,
     };
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
-    use crate::search::types::{BranchDir, SearchConfig, SearchProblem};
+    use crate::search::types::{SearchConfig, SearchProblem};
     use crate::toggles::SolverToggles;
     use std::sync::Arc;
 
@@ -742,10 +752,7 @@ mod tests {
                     dual_bound: batch_min_dual,
                     bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
-                    branched_var: None,
-                    branch_dir: BranchDir::Down,
-                    parent_lp_obj: -1.5,
-                    parent_frac: 0.5,
+                    origin: None,
                 },
                 watches: WatchState::new(3),
             },
@@ -758,10 +765,7 @@ mod tests {
                     dual_bound: batch_min_dual,
                     bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
-                    branched_var: None,
-                    branch_dir: BranchDir::Up,
-                    parent_lp_obj: -1.5,
-                    parent_frac: 0.5,
+                    origin: None,
                 },
                 watches: WatchState::new(3),
             },

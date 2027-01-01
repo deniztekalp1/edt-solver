@@ -18,7 +18,7 @@ use crate::search::submip::{
 };
 use crate::search::submip::{try_crossover_submip, try_rins_submip_with_target};
 use crate::search::telemetry::{
-    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic, run_recorded_named_heuristic,
+    HeurRecordCtx, RecordedHeurOutcome, run_recorded_heuristic,
     run_recorded_submip_heuristic_outcome,
 };
 use crate::search::types::IncumbentTracker;
@@ -27,13 +27,9 @@ use crate::stats::HeurOutcome;
 use crate::stats::LpTelemetry;
 use crate::toggles::Component;
 
-pub(super) use crate::search::feas_pump::try_feasibility_pump;
-
 const IN_TREE_FJ_WORK_OPS: u64 = 450_000;
 const IN_TREE_DIVE_WORK_CAP: u64 = 4_000_000;
 const IN_TREE_DIVE_LP_CAP: u64 = 3_000;
-const IN_TREE_FP_WORK_CAP: u64 = 4_000_000;
-const IN_TREE_FP_LP_CAP: u64 = 4_000;
 const POLISH_OPEN_GAP_THRESHOLD: f64 = 0.005;
 const ROUND_DEAD_REPAIR_MISS_LIMIT: u8 = 16;
 
@@ -108,25 +104,10 @@ where
     F: FnOnce(&HeurCtx<'_>, &mut DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
 {
     let (comp, src) = comp_src;
-    run_node_heur_with_ctx_named(env, st, (comp, comp.as_str(), src), n, opts, f)
-}
-
-fn run_node_heur_with_ctx_named<F>(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    comp_src: (Component, &str, &str),
-    n: &NodeHeurInput<'_>,
-    opts: (Budget, u64, Option<f64>, u64),
-    f: F,
-) -> bool
-where
-    F: FnOnce(&HeurCtx<'_>, &mut DualSimplexSolver, &mut u64) -> Option<(f64, Vec<f64>)>,
-{
-    let (comp, tel_name, src) = comp_src;
     let (budget, seed, best_min_obj, max_repair_iters) = opts;
     let hctx = tree_heur_ctx(st, n.safe_min_dual);
-    run_recorded_named_heuristic(
-        tel_name,
+    run_recorded_heuristic(
+        comp,
         env.config.toggles.is_enabled(comp),
         hctx,
         &mut st.metrics,
@@ -307,7 +288,7 @@ fn run_missing_feas_rotation(
     {
         return false;
     }
-    for offset in 0..4u32 {
+    for offset in 0..3u32 {
         if !budget_allows(env, st) {
             break;
         }
@@ -333,83 +314,47 @@ fn run_missing_feas_rotation(
     false
 }
 
-fn exec_missing_feas_dive_or_fp(
+fn exec_missing_feas_dive(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     n: &NodeHeurInput<'_>,
-    is_dive: bool,
 ) -> Option<bool> {
     if !env.config.toggles.is_enabled(Component::Diving) {
         return None;
     }
     let rem_global = st.heur.remaining_global_heur_lp_iters(st.metrics.lp_iters);
-    if rem_global == 0 {
+    if rem_global == 0
+        || !InTreeHeurState::missing_feas_slot_ready(&st.heur.dive, st.metrics.lp_iters)
+    {
         return None;
     }
-    let slot = if is_dive {
-        &mut st.heur.dive
+    let idx = st.heur.dive.calls;
+    st.heur.dive.calls = idx.saturating_add(1);
+    let mode = InTreeHeurState::dive_mode_for_call(idx);
+    let steps = if mode == DiveMode::CoeffLock {
+        260
     } else {
-        &mut st.heur.fp
+        140
     };
-    if !InTreeHeurState::missing_feas_slot_ready(slot, st.metrics.lp_iters) {
-        return None;
-    }
-    let idx = slot.calls;
-    slot.calls = idx.saturating_add(1);
-    let imp = if is_dive {
-        let mode = InTreeHeurState::dive_mode_for_call(idx);
-        let steps = if mode == DiveMode::CoeffLock {
-            260
-        } else {
-            140
-        };
-        let seed = InTreeHeurState::mix_seed(env.config.seed, 0, st.nodes_processed, idx, (17, 97));
-        let budget = env
-            .budget
-            .sub_budget_with_lp_limit(
-                f64::INFINITY,
-                st.metrics.lp_iters,
-                rem_global.min(IN_TREE_DIVE_LP_CAP),
-            )
-            .sub_budget_with_work(f64::INFINITY, IN_TREE_DIVE_WORK_CAP);
-        let _work_guard = crate::work::WorkStopGuard::new(IN_TREE_DIVE_WORK_CAP);
-        let opts = (budget, seed, None, 800);
-        run_node_heur_with_ctx(
-            env,
-            st,
-            (Component::Diving, "tree:diving"),
-            n,
-            opts,
-            |ctx, s, it| try_diving_heuristic(ctx, s, mode, steps, it),
+    let seed = InTreeHeurState::mix_seed(env.config.seed, 0, st.nodes_processed, idx, (17, 97));
+    let budget = env
+        .budget
+        .sub_budget_with_lp_limit(
+            f64::INFINITY,
+            st.metrics.lp_iters,
+            rem_global.min(IN_TREE_DIVE_LP_CAP),
         )
-    } else {
-        let seed =
-            InTreeHeurState::mix_seed(env.config.seed, 919, st.nodes_processed, idx, (19, 53));
-        let budget = env
-            .budget
-            .sub_budget_with_lp_limit(
-                f64::INFINITY,
-                st.metrics.lp_iters,
-                rem_global.min(IN_TREE_FP_LP_CAP),
-            )
-            .sub_budget_with_work(f64::INFINITY, IN_TREE_FP_WORK_CAP);
-        let _work_guard = crate::work::WorkStopGuard::new(IN_TREE_FP_WORK_CAP);
-        let opts = (budget, seed, None, 800);
-        run_node_heur_with_ctx_named(
-            env,
-            st,
-            (Component::Diving, "feas_pump", "tree:feas_pump"),
-            n,
-            opts,
-            |ctx, s, it| try_feasibility_pump(ctx, s, 30, it),
-        )
-    };
-    let slot_after = if is_dive {
-        &mut st.heur.dive
-    } else {
-        &mut st.heur.fp
-    };
-    InTreeHeurState::record_missing_feas_slot_outcome(slot_after, st.metrics.lp_iters, imp);
+        .sub_budget_with_work(f64::INFINITY, IN_TREE_DIVE_WORK_CAP);
+    let _work_guard = crate::work::WorkStopGuard::new(IN_TREE_DIVE_WORK_CAP);
+    let imp = run_node_heur_with_ctx(
+        env,
+        st,
+        (Component::Diving, "tree:diving"),
+        n,
+        (budget, seed, None, 800),
+        |ctx, s, it| try_diving_heuristic(ctx, s, mode, steps, it),
+    );
+    InTreeHeurState::record_missing_feas_slot_outcome(&mut st.heur.dive, st.metrics.lp_iters, imp);
     Some(imp)
 }
 
@@ -422,16 +367,10 @@ fn exec_missing_feas_strategy(
     let before = st.metrics.lp_iters;
     let (imp, lp_slot, always_work) = match kind {
         MissingFeasKind::Dive => {
-            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, true) else {
+            let Some(imp) = exec_missing_feas_dive(env, st, n) else {
                 return (false, false);
             };
             (imp, &mut st.heur.dive.lp_iters, false)
-        }
-        MissingFeasKind::FeasPump => {
-            let Some(imp) = exec_missing_feas_dive_or_fp(env, st, n, false) else {
-                return (false, false);
-            };
-            (imp, &mut st.heur.fp.lp_iters, false)
         }
         MissingFeasKind::Rens => {
             if !env.config.toggles.is_enabled(Component::Rens)

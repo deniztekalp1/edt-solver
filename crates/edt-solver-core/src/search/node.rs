@@ -364,12 +364,12 @@ fn record_serial_node_lp_obs(
     node_lp_min_obj: f64,
     cut_free_fallback: bool,
 ) {
-    if !cut_free_fallback && let Some(bvar) = node.branched_var {
-        let gain = (node_lp_min_obj - node.parent_lp_obj).max(0.0);
+    if !cut_free_fallback && let Some(origin) = node.origin {
+        let gain = (node_lp_min_obj - origin.parent_lp_obj).max(0.0);
         st.pseudocosts
-            .record(bvar, node.branch_dir, gain, node.parent_frac);
+            .record(origin.var, origin.dir, gain, origin.parent_frac);
         st.pc_var
-            .record(bvar, node.branch_dir, gain, node.parent_frac);
+            .record(origin.var, origin.dir, gain, origin.parent_frac);
     }
     if lp_sol.status == LpStatus::Optimal
         && !cut_free_fallback

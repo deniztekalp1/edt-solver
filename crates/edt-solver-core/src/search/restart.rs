@@ -524,11 +524,12 @@ pub(super) fn push_serial_branch_children(
                 &st.node_ub,
                 (env.debug_sol, &st.map.reduced_to_orig),
             ));
+    let frac_down = (meta.x_val - meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
     let down_better = match cert_duals {
         (Some(dc), Some(uc)) => dc <= uc,
         _ => {
-            st.pseudocosts.avg_down(meta.bvar) * left.parent_frac
-                <= st.pseudocosts.avg_up(meta.bvar) * right.parent_frac
+            st.pseudocosts.avg_down(meta.bvar) * frac_down
+                <= st.pseudocosts.avg_up(meta.bvar) * (1.0 - frac_down)
         }
     };
     let (preferred, other) = if down_better {

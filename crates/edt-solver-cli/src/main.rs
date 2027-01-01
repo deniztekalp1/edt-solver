@@ -514,7 +514,9 @@ mod tests {
                         assert!(!t.is_enabled(Component::BlockProjection));
                     }
                 }
-                other => assert!(matches!(other, Command::Solve(_))),
+                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
             }
         }
     }
@@ -540,7 +542,9 @@ mod tests {
                     assert_eq!(args.lp_method, LpMethodArg::Barrier);
                     assert_eq!(args.disable.as_deref(), Some("barrier"));
                 }
-                other => assert!(matches!(other, Command::Solve(_))),
+                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
             }
         }
     }
@@ -577,7 +581,9 @@ mod tests {
                         assert!(!t.is_enabled(Component::HeurAdaptiveFixRate));
                     }
                 }
-                other => assert!(matches!(other, Command::Solve(_))),
+                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
             }
         }
 
@@ -611,7 +617,9 @@ mod tests {
                     assert!(args.deterministic);
                     assert_eq!(args.work_limit, Some(12_345));
                 }
-                other => assert!(matches!(other, Command::Solve(_))),
+                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
             }
         }
     }
@@ -738,7 +746,9 @@ mod tests {
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => assert_eq!(args.heartbeat_s, Some(0.25)),
-                other => assert!(matches!(other, Command::Solve(_))),
+                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
             }
         }
     }
@@ -818,7 +828,9 @@ mod tests {
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => assert_eq!(args.primal_cutoff, Some(-42.5)),
-                other => assert!(matches!(other, Command::Solve(_))),
+                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
             }
         }
     }

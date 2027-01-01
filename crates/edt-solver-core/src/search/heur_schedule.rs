@@ -44,7 +44,6 @@ pub(super) const MISSING_FEAS_BASE_LP_DELTA: u64 = 4_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MissingFeasKind {
     Dive,
-    FeasPump,
     Rens,
     FeasJump,
 }
@@ -99,7 +98,6 @@ pub(super) struct InTreeHeurState {
     pub(super) crossover_calls: u32,
     pub(super) swap_polish_lp_iters: u64,
     pub(super) fj: HeurSlot,
-    pub(super) fp: HeurSlot,
     pub(super) rens: HeurSlot,
     pub(super) dive: HeurSlot,
     pub(super) last_rins_inc_obj: Option<f64>,
@@ -127,7 +125,6 @@ impl InTreeHeurState {
             crossover_calls: 0,
             swap_polish_lp_iters: 0,
             fj: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
-            fp: HeurSlot::with_next(init_lp_iters.saturating_add(3_000)),
             rens: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             dive: HeurSlot::with_next(init_lp_iters.saturating_add(2_500)),
             last_rins_inc_obj: root_inc_min_obj,
@@ -153,7 +150,6 @@ impl InTreeHeurState {
             self.rins_submip.lp_iters,
             self.swap_polish_lp_iters,
             self.fj.lp_iters,
-            self.fp.lp_iters,
             self.rens.lp_iters,
             self.dive.lp_iters,
         ]
@@ -215,13 +211,12 @@ impl InTreeHeurState {
             && total_lp_iters >= self.feas_last_lp_iters.saturating_add(1_500)
     }
 
-    /// Selects the next missing-feasible strategy in a deterministic 4-way rotation.
+    /// Selects the next missing-feasible strategy in a deterministic 3-way rotation.
     #[inline]
     pub(super) fn missing_feas_kind(&self, offset: u32) -> MissingFeasKind {
-        match self.feas_phase.wrapping_add(offset) % 4 {
+        match self.feas_phase.wrapping_add(offset) % 3 {
             0 => MissingFeasKind::Dive,
-            1 => MissingFeasKind::FeasPump,
-            2 => MissingFeasKind::Rens,
+            1 => MissingFeasKind::Rens,
             _ => MissingFeasKind::FeasJump,
         }
     }
@@ -789,7 +784,7 @@ mod tests {
         let mut st = InTreeHeurState::new(1_000, 1_000, None, FixRateAdapter::default());
         let mut total_lp = 1_000u64;
         let mut fired = 0u32;
-        let mut saw_kinds = [false; 4];
+        let mut saw_kinds = [false; 3];
         let mut saw_modes = [false; 7];
 
         for step in 0..450u64 {
@@ -804,19 +799,14 @@ mod tests {
                         st.dive.lp_iters += 400;
                         0
                     }
-                    MissingFeasKind::FeasPump => {
-                        st.fp.calls += 1;
-                        st.fp.lp_iters += 500;
-                        1
-                    }
                     MissingFeasKind::Rens => {
                         st.rens.calls += 1;
                         st.rens.lp_iters += 600;
-                        2
+                        1
                     }
                     MissingFeasKind::FeasJump => {
                         st.fj.calls += 1;
-                        3
+                        2
                     }
                 };
                 saw_kinds[idx] = true;
@@ -835,7 +825,7 @@ mod tests {
         );
         assert!(
             saw_kinds.iter().all(|&s| s),
-            "all 4 feasibility strategies must rotate: {saw_kinds:?}"
+            "all 3 feasibility strategies must rotate: {saw_kinds:?}"
         );
         assert!(
             saw_modes.iter().all(|&s| s),
@@ -843,7 +833,7 @@ mod tests {
         );
 
         // Once heuristic work exceeds 18%, scheduler must block until LP search catches up.
-        st.fp.lp_iters = total_lp;
+        st.rens.lp_iters = total_lp;
         assert!(!st.missing_feas_ready(total_lp + 100_000, 999));
     }
 

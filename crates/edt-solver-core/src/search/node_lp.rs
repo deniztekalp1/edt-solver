@@ -7,7 +7,7 @@ use crate::lp::{
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::parallel_pool::{
-    OptimalStepOutcome, RoundSnapshot, SlotStep, SlotStepKind, StaticTreeData, StepNodeMeta,
+    OptimalStepOutcome, RoundSnapshot, SlotStep, SlotStepKind, StaticTreeData,
 };
 use crate::search::restart::{pop_adaptive_serial_node, push_domain_fixed_child};
 use crate::search::telemetry::SearchMetrics;
@@ -357,10 +357,11 @@ pub(super) fn convert_node_outcome(
             None,
         ),
         WorkerNodeResult::Optimal(mut opt) => {
-            let mut meta = StepNodeMeta::from_node(&outcome.node);
-            if opt.cut_free_fallback {
-                meta.branched_var = None;
-            }
+            let meta = if opt.cut_free_fallback {
+                None
+            } else {
+                outcome.node.origin
+            };
             let cut_obs = opt.cut_obs.take();
             let (opt_out, dive) =
                 classify_optimal_step(node_id, depth, *opt, node_bounds, static_data, snap);
@@ -472,8 +473,9 @@ fn classify_optimal_step(
     );
     left.id = NodeId(0);
     right.id = NodeId(0);
-    let down_better = snap.pseudocosts.avg_down(bvar) * left.parent_frac
-        <= snap.pseudocosts.avg_up(bvar) * right.parent_frac;
+    let frac_down = (branch_meta.x_val - branch_meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
+    let down_better = snap.pseudocosts.avg_down(bvar) * frac_down
+        <= snap.pseudocosts.avg_up(bvar) * (1.0 - frac_down);
     let (dive_child, sibling) = if down_better {
         (left, right)
     } else {

@@ -16,7 +16,7 @@ use crate::search::tree_cuts::LpEpochData;
 pub(super) use crate::search::tree_cuts::{
     ParallelSepCandidate, SepCaptureMode, maybe_capture_sep_candidate,
 };
-use crate::search::types::{BranchDir, Pseudocosts, SearchNode};
+use crate::search::types::{Pseudocosts, SearchNode};
 use crate::search::worker::{ParallelWorker, eval_virtual_slot};
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry};
@@ -151,24 +151,7 @@ pub(super) struct RoundParams {
     pub(super) max_plunge_nodes: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct StepNodeMeta {
-    pub(super) branched_var: Option<usize>,
-    pub(super) branch_dir: BranchDir,
-    pub(super) parent_lp_obj: f64,
-    pub(super) parent_frac: f64,
-}
-
-impl StepNodeMeta {
-    pub(super) fn from_node(node: &SearchNode) -> Self {
-        Self {
-            branched_var: node.branched_var,
-            branch_dir: node.branch_dir,
-            parent_lp_obj: node.parent_lp_obj,
-            parent_frac: node.parent_frac,
-        }
-    }
-}
+pub(super) type StepNodeMeta = Option<crate::search::types::BranchOrigin>;
 
 pub(super) enum OptimalStepOutcome {
     LeafUnresolved(f64),

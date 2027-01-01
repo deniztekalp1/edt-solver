@@ -645,8 +645,7 @@ mod tests {
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
     use crate::search::tree_state::BoundChain;
     use crate::search::types::{
-        BranchDir, SearchConfig, SearchNode, SearchProblem, detect_exact_obj_lattice,
-        is_objective_integral,
+        SearchConfig, SearchNode, SearchProblem, detect_exact_obj_lattice, is_objective_integral,
     };
     use crate::search::{LoopControl, run_branch_and_bound};
     use crate::stats::SolveStatus;
@@ -808,10 +807,7 @@ mod tests {
             dual_bound: 0.0,
             bound_changes: BoundChain::empty(),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: 0.0,
-            parent_frac: 0.5,
+            origin: None,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),
@@ -918,10 +914,7 @@ mod tests {
                 },
             ]),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Up,
-            parent_lp_obj: 1.5,
-            parent_frac: 0.5,
+            origin: None,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),
@@ -1008,10 +1001,7 @@ mod tests {
                 from_rc_fix: false,
             }]),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: 0.0,
-            parent_frac: 0.5,
+            origin: None,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),

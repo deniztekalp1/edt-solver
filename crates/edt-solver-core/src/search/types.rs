@@ -82,6 +82,15 @@ pub(super) enum BranchDir {
     Up,
 }
 
+/// Branching metadata recorded only for nodes created by a variable branch.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BranchOrigin {
+    pub(super) var: usize,
+    pub(super) dir: BranchDir,
+    pub(super) parent_lp_obj: f64,
+    pub(super) parent_frac: f64,
+}
+
 /// Open node stored in the best-first priority queue.
 #[derive(Debug, Clone)]
 pub(super) struct SearchNode {
@@ -94,11 +103,8 @@ pub(super) struct SearchNode {
     pub(super) bound_changes: BoundChain,
     /// Parent's optimal basis for warm-starting Dual Simplex (full on plunge, compact when queued).
     pub(super) basis: Option<NodeBasis>,
-    /// Branching metadata for pseudocost updates.
-    pub(super) branched_var: Option<usize>,
-    pub(super) branch_dir: BranchDir,
-    pub(super) parent_lp_obj: f64,
-    pub(super) parent_frac: f64,
+    /// Branching metadata for pseudocost updates (`None` for root, domain-fixed, or fallback nodes).
+    pub(super) origin: Option<BranchOrigin>,
 }
 
 impl SearchNode {
@@ -110,10 +116,7 @@ impl SearchNode {
             dual_bound,
             bound_changes: BoundChain::empty(),
             basis: None,
-            branched_var: None,
-            branch_dir: BranchDir::Down,
-            parent_lp_obj: dual_bound,
-            parent_frac: 0.5,
+            origin: None,
         }
     }
 }
@@ -304,10 +307,12 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        branched_var: meta.record_pseudocost.then_some(meta.bvar),
-        branch_dir: BranchDir::Down,
-        parent_lp_obj: meta.parent_lp_obj,
-        parent_frac: frac_down,
+        origin: meta.record_pseudocost.then_some(BranchOrigin {
+            var: meta.bvar,
+            dir: BranchDir::Down,
+            parent_lp_obj: meta.parent_lp_obj,
+            parent_frac: frac_down,
+        }),
     };
     *next_node_id += 1;
 
@@ -327,10 +332,12 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        branched_var: meta.record_pseudocost.then_some(meta.bvar),
-        branch_dir: BranchDir::Up,
-        parent_lp_obj: meta.parent_lp_obj,
-        parent_frac: frac_up,
+        origin: meta.record_pseudocost.then_some(BranchOrigin {
+            var: meta.bvar,
+            dir: BranchDir::Up,
+            parent_lp_obj: meta.parent_lp_obj,
+            parent_frac: frac_up,
+        }),
     };
     *next_node_id += 1;
     (left, right)
