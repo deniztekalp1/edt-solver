@@ -29,6 +29,7 @@ pub mod heuristics;
 mod in_tree_heur;
 mod leaf;
 pub mod local_mip;
+mod local_model;
 mod node;
 mod node_lp;
 mod obj_prop;

@@ -10,6 +10,10 @@ use crate::cuts::pool::{
     CutContext, DenseAcc, collect_merged_row, emit_forced_zero_cuts, is_unfixed_bin01, lit_is_neg,
     lit_lp_val, lit_neg, lit_pos, lit_var,
 };
+use crate::cuts::sep_kernel::{
+    StampSet, add_lit_term, for_each_finite_row_side, max_bound_for_le, min_bound_for_le,
+    sort_dedup_vec, update_best_cut,
+};
 use crate::lp::LpProblem;
 
 const MAX_EXTRACT_ROW_LEN: usize = 128;
@@ -35,24 +39,11 @@ struct ImplBound {
     bound: f64,
 }
 
-#[derive(Clone, Copy)]
-struct ColImplRef {
-    lit: usize,
-    is_ub: bool,
-    bound: f64,
-}
-
-struct RowDir<'a> {
-    terms: &'a [(usize, f64)],
-    rhs: f64,
-    act_lp: f64,
-}
-
 /// Precomputed exact binary-to-variable implied bounds over `2 * num_cols` literals.
 #[derive(Default)]
 pub(super) struct ImpliedBoundTable {
     lit_impls: Vec<Vec<ImplBound>>,
-    col_impls: Vec<Vec<ColImplRef>>,
+    col_impls: Vec<Vec<(usize, bool)>>,
     forced_zero: Vec<usize>,
     has_impls: bool,
 }
@@ -66,25 +57,7 @@ struct TableBuilder<'a> {
     work_rem: usize,
 }
 
-impl<'a> TableBuilder<'a> {
-    fn new(lp: &'a LpProblem, is_int: &'a [bool]) -> Self {
-        Self {
-            lp,
-            is_int,
-            lit_impls: vec![Vec::new(); lp.num_cols * 2],
-            forced_zero: Vec::new(),
-            total_impls: 0,
-            work_rem: MAX_EXTRACT_WORK,
-        }
-    }
-
-    fn push_impl(&mut self, lit: usize, col: usize, is_ub: bool, bound: f64) {
-        if self.total_impls < MAX_TOTAL_IMPLS && bound.is_finite() && bound.abs() <= MAX_BOUND_ABS {
-            self.lit_impls[lit].push(ImplBound { col, is_ub, bound });
-            self.total_impls += 1;
-        }
-    }
-
+impl TableBuilder<'_> {
     fn record_target_bound(
         &mut self,
         lit: usize,
@@ -94,7 +67,6 @@ impl<'a> TableBuilder<'a> {
         err_pair: f64,
     ) {
         let (is_ub, lb_k, ub_k) = (a_k > 0.0, self.lp.col_lb[col_k], self.lp.col_ub[col_k]);
-        // Normalize both `a_k > 0` (UB on `x_k`) and `a_k < 0` (LB on `x_k` == UB on `-x_k`).
         let (sign, opp_b, cur_b) = if is_ub {
             (1.0, lb_k, ub_k)
         } else {
@@ -108,12 +80,23 @@ impl<'a> TableBuilder<'a> {
         if opp_b.is_finite() && s_bnd < opp_b - 1e-5 * (1.0 + opp_b.abs()) {
             self.forced_zero.push(lit);
         } else if !cur_b.is_finite() || s_bnd < cur_b - 1e-6 * (1.0 + cur_b.abs()) {
-            let clamped = if opp_b.is_finite() {
-                s_bnd.max(opp_b)
-            } else {
-                s_bnd
-            };
-            self.push_impl(lit, col_k, is_ub, sign * clamped);
+            let bound = sign
+                * if opp_b.is_finite() {
+                    s_bnd.max(opp_b)
+                } else {
+                    s_bnd
+                };
+            if self.total_impls < MAX_TOTAL_IMPLS
+                && bound.is_finite()
+                && bound.abs() <= MAX_BOUND_ABS
+            {
+                self.lit_impls[lit].push(ImplBound {
+                    col: col_k,
+                    is_ub,
+                    bound,
+                });
+                self.total_impls += 1;
+            }
         }
     }
 
@@ -121,20 +104,15 @@ impl<'a> TableBuilder<'a> {
         if terms.len() < 2 || !raw_rhs.is_finite() {
             return;
         }
-        let (mut inf_count, mut inf_pos) = (0usize, 0usize);
-        let (mut finite_min_sum, mut finite_abs_sum) = (0.0_f64, 0.0_f64);
-        let mut min_acts = Vec::with_capacity(terms.len());
-        let mut bin_positions = Vec::new();
+        let (mut inf_count, mut inf_pos, mut finite_min_sum, mut finite_abs_sum) =
+            (0usize, 0usize, 0.0_f64, 0.0_f64);
+        let (mut min_acts, mut bin_positions) = (Vec::with_capacity(terms.len()), Vec::new());
 
         for (pos, &(col, a)) in terms.iter().enumerate() {
             if !a.is_finite() {
                 return;
             }
-            let bnd = if a > 0.0 {
-                self.lp.col_lb[col]
-            } else {
-                self.lp.col_ub[col]
-            };
+            let bnd = min_bound_for_le(self.lp, col, a);
             let ma = if bnd.is_finite() {
                 a * bnd
             } else {
@@ -161,6 +139,11 @@ impl<'a> TableBuilder<'a> {
             return;
         }
         let err_pair = 1e-8 * (1.0 + raw_rhs.abs() + finite_abs_sum);
+        let k_range = if inf_count == 1 {
+            inf_pos..(inf_pos + 1)
+        } else {
+            0..terms.len()
+        };
 
         for &pos_j in &bin_positions {
             let (col_j, a_j) = terms[pos_j];
@@ -169,12 +152,7 @@ impl<'a> TableBuilder<'a> {
             } else {
                 (lit_neg(col_j), -a_j)
             };
-            let k_range = if inf_count == 1 {
-                inf_pos..(inf_pos + 1)
-            } else {
-                0..terms.len()
-            };
-            for pos_k in k_range {
+            for pos_k in k_range.clone() {
                 if pos_k == pos_j {
                     continue;
                 }
@@ -192,58 +170,57 @@ impl<'a> TableBuilder<'a> {
                     0.0
                 };
                 let b_pair = raw_rhs - (finite_min_sum - min_k - min_acts[pos_j]);
-                if !b_pair.is_finite() {
-                    continue;
+                if b_pair.is_finite() {
+                    let rhs_lit1 = if a_j > 0.0 { b_pair - w_j } else { b_pair };
+                    self.record_target_bound(lit, col_k, a_k, rhs_lit1, err_pair);
                 }
-                let rhs_lit1 = if a_j > 0.0 { b_pair - w_j } else { b_pair };
-                self.record_target_bound(lit, col_k, a_k, rhs_lit1, err_pair);
             }
         }
     }
 
     fn finalize(mut self) -> ImpliedBoundTable {
-        let mut col_impls: Vec<Vec<ColImplRef>> = vec![Vec::new(); self.lp.num_cols];
+        let mut col_refs: Vec<Vec<(usize, bool, f64)>> = vec![Vec::new(); self.lp.num_cols];
         for (lit, list) in self.lit_impls.iter_mut().enumerate() {
             if list.is_empty() {
                 continue;
             }
             list.sort_by(|a, b| a.col.cmp(&b.col).then_with(|| a.is_ub.cmp(&b.is_ub)));
             list.dedup_by(|later, kept| {
-                if later.col == kept.col && later.is_ub == kept.is_ub {
+                let same = later.col == kept.col && later.is_ub == kept.is_ub;
+                if same {
                     kept.bound = if kept.is_ub {
                         kept.bound.min(later.bound)
                     } else {
                         kept.bound.max(later.bound)
                     };
-                    true
-                } else {
-                    false
                 }
+                same
             });
             for &ib in list.iter() {
-                col_impls[ib.col].push(ColImplRef {
-                    lit,
-                    is_ub: ib.is_ub,
-                    bound: ib.bound,
-                });
+                col_refs[ib.col].push((lit, ib.is_ub, ib.bound));
             }
         }
 
-        for (col, refs) in col_impls.iter_mut().enumerate() {
-            if refs.len() <= MAX_IMPLS_PER_COL {
-                continue;
-            }
-            let (lb, ub) = (self.lp.col_lb[col], self.lp.col_ub[col]);
-            refs.sort_by(|a, b| {
-                bound_improvement(b.is_ub, b.bound, lb, ub)
-                    .total_cmp(&bound_improvement(a.is_ub, a.bound, lb, ub))
-                    .then_with(|| a.lit.cmp(&b.lit))
-            });
-            refs.truncate(MAX_IMPLS_PER_COL);
-        }
+        let col_impls = col_refs
+            .into_iter()
+            .enumerate()
+            .map(|(col, mut refs)| {
+                if refs.len() > MAX_IMPLS_PER_COL {
+                    let (lb, ub) = (self.lp.col_lb[col], self.lp.col_ub[col]);
+                    refs.sort_by(|a, b| {
+                        bound_improvement(b.1, b.2, lb, ub)
+                            .total_cmp(&bound_improvement(a.1, a.2, lb, ub))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    refs.truncate(MAX_IMPLS_PER_COL);
+                }
+                refs.into_iter()
+                    .map(|(lit, is_ub, _)| (lit, is_ub))
+                    .collect()
+            })
+            .collect();
 
-        self.forced_zero.sort_unstable();
-        self.forced_zero.dedup();
+        sort_dedup_vec(&mut self.forced_zero);
         let has_impls =
             !self.forced_zero.is_empty() || self.lit_impls.iter().any(|list| !list.is_empty());
         ImpliedBoundTable {
@@ -255,7 +232,6 @@ impl<'a> TableBuilder<'a> {
     }
 }
 
-#[inline]
 fn bound_improvement(is_ub: bool, bound: f64, lb: f64, ub: f64) -> f64 {
     let (cur, diff) = if is_ub {
         (ub, ub - bound)
@@ -271,7 +247,14 @@ impl ImpliedBoundTable {
         if !(0..lp.num_cols).any(|c| is_unfixed_bin01(lp, is_int, c)) {
             return Self::default();
         }
-        let mut builder = TableBuilder::new(lp, is_int);
+        let mut builder = TableBuilder {
+            lp,
+            is_int,
+            lit_impls: vec![Vec::new(); lp.num_cols * 2],
+            forced_zero: Vec::new(),
+            total_impls: 0,
+            work_rem: MAX_EXTRACT_WORK,
+        };
         let init_work_rem = builder.work_rem;
         let mut terms: Vec<(usize, f64)> = Vec::new();
 
@@ -282,20 +265,21 @@ impl ImpliedBoundTable {
             if !(2..=MAX_EXTRACT_ROW_LEN).contains(&(lp.row_starts[r + 1] - lp.row_starts[r])) {
                 continue;
             }
-            for (sign, rhs) in [(1.0, lp.row_rhs[r]), (-1.0, -lp.row_lhs[r])] {
-                if rhs.is_finite() && builder.work_rem > 0 && builder.total_impls < MAX_TOTAL_IMPLS
-                {
+            for_each_finite_row_side(lp, r, |_, sign, rhs| {
+                if builder.work_rem > 0 && builder.total_impls < MAX_TOTAL_IMPLS {
                     collect_merged_row(lp, r, sign, &mut terms);
                     builder.extract_row_dir(&terms, rhs);
                 }
-            }
+            });
         }
-        let used = init_work_rem.saturating_sub(builder.work_rem) as u64;
-        crate::work::add(used.saturating_add(orig_num_rows as u64).max(1));
+        crate::work::add(
+            (init_work_rem.saturating_sub(builder.work_rem) as u64)
+                .saturating_add(orig_num_rows as u64)
+                .max(1),
+        );
         builder.finalize()
     }
 
-    #[inline]
     fn lookup_bound(&self, lit: usize, col: usize, is_ub: bool) -> Option<f64> {
         let list = &self.lit_impls[lit];
         list.binary_search_by(|ib| ib.col.cmp(&col).then_with(|| ib.is_ub.cmp(&is_ub)))
@@ -311,7 +295,6 @@ fn eval_direct_ib_cut(
     ib: ImplBound,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
-    let (j, is_neg) = (lit_var(lit), lit_is_neg(lit));
     let (x_coeff, base_b, delta) = if ib.is_ub {
         (1.0, ctx.lp.col_ub[ib.col], ctx.lp.col_ub[ib.col] - ib.bound)
     } else {
@@ -329,13 +312,8 @@ fn eval_direct_ib_cut(
     }
     cut_acc.clear();
     cut_acc.add(ib.col, x_coeff);
-    let rhs = if is_neg {
-        cut_acc.add(j, -delta);
-        base_b - delta
-    } else {
-        cut_acc.add(j, delta);
-        base_b
-    };
+    let mut rhs = base_b;
+    add_lit_term(cut_acc, lit, delta, &mut rhs);
     ctx.finalize_cut(cut_acc, rhs)
 }
 
@@ -375,15 +353,15 @@ fn separate_direct_ib_cuts(
 fn eval_strengthen_row_with_lit(
     ctx: &CutContext<'_>,
     table: &ImpliedBoundTable,
-    row: &RowDir<'_>,
+    terms: &[(usize, f64)],
+    rhs_act: (f64, f64),
     lit: usize,
     cut_acc: &mut DenseAcc,
 ) -> Option<Cut> {
-    let (j, is_neg) = (lit_var(lit), lit_is_neg(lit));
-    let lv = lit_lp_val(ctx.primal, lit);
+    let ((rhs, act_lp), j, lv) = (rhs_act, lit_var(lit), lit_lp_val(ctx.primal, lit));
     let (mut a_j, mut m1, mut abs_sum) = (0.0_f64, 0.0_f64, 0.0_f64);
 
-    for &(col, a) in row.terms {
+    for &(col, a) in terms {
         if col == j {
             a_j = a;
             continue;
@@ -405,26 +383,21 @@ fn eval_strengthen_row_with_lit(
         abs_sum += contrib.abs();
     }
 
-    let m1_safe = m1 + 1e-8 * (1.0 + row.rhs.abs() + abs_sum);
-    let delta = (if is_neg { row.rhs } else { row.rhs - a_j }) - m1_safe;
+    let delta =
+        (if lit_is_neg(lit) { rhs } else { rhs - a_j }) - (m1 + 1e-8 * (1.0 + rhs.abs() + abs_sum));
     if !delta.is_finite()
-        || delta <= 1e-5 * (1.0 + row.rhs.abs())
-        || (row.act_lp - row.rhs) + delta * lv <= 1e-4
+        || delta <= 1e-5 * (1.0 + rhs.abs())
+        || (act_lp - rhs) + delta * lv <= 1e-4
     {
         return None;
     }
 
     cut_acc.clear();
-    for &(col, a) in row.terms {
+    for &(col, a) in terms {
         cut_acc.add(col, a);
     }
-    let new_rhs = if is_neg {
-        cut_acc.add(j, -delta);
-        row.rhs - delta
-    } else {
-        cut_acc.add(j, delta);
-        row.rhs
-    };
+    let mut new_rhs = rhs;
+    add_lit_term(cut_acc, lit, delta, &mut new_rhs);
     ctx.finalize_cut(cut_acc, new_rhs)
 }
 
@@ -432,31 +405,29 @@ fn collect_row_cand_lits(
     ctx: &CutContext<'_>,
     table: &ImpliedBoundTable,
     terms: &[(usize, f64)],
-    lit_mark: &mut [u32],
-    stamp: u32,
+    seen: &mut StampSet,
     cand_lits: &mut Vec<(usize, f64)>,
 ) {
     cand_lits.clear();
-    let push_lit = |lit: usize, lit_mark: &mut [u32], cand_lits: &mut Vec<(usize, f64)>| {
-        if lit_mark[lit] == stamp {
-            return;
-        }
-        let lv = lit_lp_val(ctx.primal, lit);
-        if lv > MIN_STRENGTHEN_LIT_LP {
-            lit_mark[lit] = stamp;
-            cand_lits.push((lit, lv));
+    let mut push_lit = |lit: usize| {
+        if !seen.contains(lit) {
+            let lv = lit_lp_val(ctx.primal, lit);
+            if lv > MIN_STRENGTHEN_LIT_LP {
+                seen.mark(lit);
+                cand_lits.push((lit, lv));
+            }
         }
     };
     for &(col, a) in terms {
         let need_ub = a > 0.0;
-        for cref in &table.col_impls[col] {
-            if cref.is_ub == need_ub {
-                push_lit(cref.lit, lit_mark, cand_lits);
+        for &(lit, is_ub) in &table.col_impls[col] {
+            if is_ub == need_ub {
+                push_lit(lit);
             }
         }
         if is_unfixed_bin01(ctx.lp, ctx.is_int, col) {
-            push_lit(lit_pos(col), lit_mark, cand_lits);
-            push_lit(lit_neg(col), lit_mark, cand_lits);
+            push_lit(lit_pos(col));
+            push_lit(lit_neg(col));
         }
     }
     cand_lits.sort_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1).then_with(|| lhs.0.cmp(&rhs.0)));
@@ -470,7 +441,7 @@ fn separate_row_strengthening(
     out: &mut Vec<Cut>,
 ) {
     let lp = ctx.lp;
-    let (mut lit_mark, mut stamp) = (vec![0u32; lp.num_cols * 2], 0u32);
+    let mut lit_seen = StampSet::new(lp.num_cols * 2);
     let (mut terms, mut cand_lits) = (Vec::new(), Vec::new());
     let (mut emitted, mut work_rem) = (0usize, MAX_SEP_WORK);
 
@@ -481,58 +452,41 @@ fn separate_row_strengthening(
         if !(2..=MAX_STRENGTHEN_ROW_LEN).contains(&(lp.row_starts[r + 1] - lp.row_starts[r])) {
             continue;
         }
-        for (sign, rhs) in [(1.0, lp.row_rhs[r]), (-1.0, -lp.row_lhs[r])] {
-            if !rhs.is_finite() || emitted >= MAX_STRENGTHEN_CUTS_PER_ROUND || work_rem == 0 {
-                continue;
+        for_each_finite_row_side(lp, r, |_, sign, rhs| {
+            if emitted >= MAX_STRENGTHEN_CUTS_PER_ROUND || work_rem == 0 {
+                return;
             }
             collect_merged_row(lp, r, sign, &mut terms);
             if terms.len() < 2 {
-                continue;
+                return;
             }
             let (mut act_lp, mut inf_max) = (0.0_f64, 0usize);
             for &(col, a) in &terms {
                 act_lp += a * ctx.primal[col];
-                inf_max += usize::from(
-                    !(if a > 0.0 {
-                        lp.col_ub[col]
-                    } else {
-                        lp.col_lb[col]
-                    })
-                    .is_finite(),
-                );
+                inf_max += usize::from(!max_bound_for_le(lp, col, a).is_finite());
             }
             if inf_max > 16 {
-                continue;
+                return;
             }
-            stamp = stamp.wrapping_add(1);
-            if stamp == 0 {
-                lit_mark.fill(0);
-                stamp = 1;
-            }
-            collect_row_cand_lits(ctx, table, &terms, &mut lit_mark, stamp, &mut cand_lits);
-            let row_dir = RowDir {
-                terms: &terms,
-                rhs,
-                act_lp,
-            };
-            let mut best_cut: Option<Cut> = None;
+            lit_seen.clear();
+            collect_row_cand_lits(ctx, table, &terms, &mut lit_seen, &mut cand_lits);
+            let mut best_cut = None;
             for &(lit, _) in &cand_lits {
                 if work_rem < terms.len() {
                     work_rem = 0;
                     break;
                 }
                 work_rem -= terms.len();
-                if let Some(cut) = eval_strengthen_row_with_lit(ctx, table, &row_dir, lit, cut_acc)
-                    && best_cut.as_ref().is_none_or(|p| cut.efficacy > p.efficacy)
-                {
-                    best_cut = Some(cut);
-                }
+                update_best_cut(
+                    &mut best_cut,
+                    eval_strengthen_row_with_lit(ctx, table, &terms, (rhs, act_lp), lit, cut_acc),
+                );
             }
             if let Some(cut) = best_cut {
                 out.push(cut);
                 emitted += 1;
             }
-        }
+        });
     }
 }
 

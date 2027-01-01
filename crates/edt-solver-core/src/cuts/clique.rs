@@ -8,8 +8,11 @@ use std::collections::BTreeSet;
 use crate::cuts::Cut;
 use crate::cuts::manage::{TINY_ROW_CLIQUE_THRESHOLD, clique_cap_reached};
 use crate::cuts::pool::{
-    CutContext, DenseAcc, collect_merged_row, emit_forced_zero_cuts, is_unfixed_bin01, lit_is_neg,
-    lit_lp_val, lit_neg, lit_pos, lit_var,
+    CutContext, DenseAcc, collect_merged_row, emit_forced_zero_cuts, is_unfixed_bin01, lit_lp_val,
+    lit_neg, lit_pos, lit_var,
+};
+use crate::cuts::sep_kernel::{
+    StampSet, add_lit_term, for_each_finite_row_side, min_bound_for_le, sort_dedup_vec,
 };
 use crate::lp::LpProblem;
 
@@ -86,8 +89,7 @@ impl<'a> GraphBuilder<'a> {
     }
 
     fn add_clique_lits(&mut self, lits: &mut Vec<usize>) {
-        lits.sort_unstable();
-        lits.dedup();
+        sort_dedup_vec(lits);
         if lits.len() < 2 {
             return;
         }
@@ -120,8 +122,7 @@ impl<'a> GraphBuilder<'a> {
         bin_buf: &mut Vec<(f64, usize)>,
         raw_rhs: f64,
     ) {
-        let mut b_eff = raw_rhs;
-        let mut err_scale = 1.0 + raw_rhs.abs();
+        let (mut b_eff, mut err_scale) = (raw_rhs, 1.0 + raw_rhs.abs());
         bin_buf.clear();
 
         for &(col, a) in terms {
@@ -129,20 +130,16 @@ impl<'a> GraphBuilder<'a> {
                 return;
             }
             if a.abs() > 1e-12 && is_unfixed_bin01(self.lp, self.is_int, col) {
-                if a > 0.0 {
-                    bin_buf.push((a, lit_pos(col)));
-                    err_scale += a;
+                let (w, lit) = if a > 0.0 {
+                    (a, lit_pos(col))
                 } else {
                     b_eff += -a;
-                    err_scale += -a;
-                    bin_buf.push((-a, lit_neg(col)));
-                }
-            } else {
-                let bound = if a > 0.0 {
-                    self.lp.col_lb[col]
-                } else {
-                    self.lp.col_ub[col]
+                    (-a, lit_neg(col))
                 };
+                err_scale += w;
+                bin_buf.push((w, lit));
+            } else {
+                let bound = min_bound_for_le(self.lp, col, a);
                 if !bound.is_finite() {
                     return;
                 }
@@ -214,13 +211,12 @@ impl<'a> GraphBuilder<'a> {
                     } else if lit_var(lhs) != lit_var(rhs)
                         && self.graph.adj[lhs].binary_search(&rhs).is_err()
                     {
-                        new_edges.push(if lhs < rhs { (lhs, rhs) } else { (rhs, lhs) });
+                        new_edges.push((lhs.min(rhs), lhs.max(rhs)));
                     }
                 }
             }
         }
-        new_edges.sort_unstable();
-        new_edges.dedup();
+        sort_dedup_vec(&mut new_edges);
         for (u, v) in new_edges {
             if !self.add_edge(u, v) {
                 break;
@@ -229,18 +225,14 @@ impl<'a> GraphBuilder<'a> {
     }
 
     fn finalize(mut self) -> CliqueGraph {
-        let sort_dedup = |lists: &mut [Vec<usize>]| {
-            for list in lists {
-                list.sort_unstable();
-                list.dedup();
-            }
-        };
-        sort_dedup(&mut self.graph.adj);
+        self.graph.adj.iter_mut().for_each(sort_dedup_vec);
         self.apply_implication_closure();
-        sort_dedup(&mut self.graph.adj);
-        sort_dedup(&mut self.graph.lit_to_cliques);
-        self.graph.forced_zero.sort_unstable();
-        self.graph.forced_zero.dedup();
+        self.graph.adj.iter_mut().for_each(sort_dedup_vec);
+        self.graph
+            .lit_to_cliques
+            .iter_mut()
+            .for_each(sort_dedup_vec);
+        sort_dedup_vec(&mut self.graph.forced_zero);
         self.graph.has_conflicts = !self.graph.forced_zero.is_empty()
             || !self.graph.cliques.is_empty()
             || self.graph.adj.iter().any(|nbrs| !nbrs.is_empty());
@@ -265,12 +257,12 @@ impl CliqueGraph {
             if !(1..=MAX_EXTRACT_ROW_LEN).contains(&(lp.row_starts[r + 1] - lp.row_starts[r])) {
                 continue;
             }
-            for (sign, rhs) in [(1.0, lp.row_rhs[r]), (-1.0, -lp.row_lhs[r])] {
-                if rhs.is_finite() && builder.work_rem > 0 {
+            for_each_finite_row_side(lp, r, |_, sign, rhs| {
+                if builder.work_rem > 0 {
                     collect_merged_row(lp, r, sign, &mut terms);
                     builder.extract_row_dir(&terms, &mut bin_buf, rhs);
                 }
-            }
+            });
         }
         let used = init_work_rem.saturating_sub(builder.work_rem) as u64;
         crate::work::add(used.saturating_add(orig_num_rows as u64).max(1));
@@ -291,49 +283,54 @@ impl CliqueGraph {
             return true;
         }
         let (lhs_c, rhs_c) = (&self.lit_to_cliques[lhs], &self.lit_to_cliques[rhs]);
-        let (mut idx_l, mut idx_r) = (0usize, 0usize);
-        while idx_l < lhs_c.len() && idx_r < rhs_c.len() {
-            match lhs_c[idx_l].cmp(&rhs_c[idx_r]) {
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < lhs_c.len() && j < rhs_c.len() {
+            match lhs_c[i].cmp(&rhs_c[j]) {
                 Ordering::Equal => return true,
-                Ordering::Less => idx_l += 1,
-                Ordering::Greater => idx_r += 1,
+                Ordering::Less => i += 1,
+                Ordering::Greater => j += 1,
             }
         }
         false
+    }
+
+    fn for_each_neighbor(&self, lit: usize, mut f: impl FnMut(usize) -> bool) {
+        for &cand in &self.adj[lit] {
+            if !f(cand) {
+                return;
+            }
+        }
+        for &cid in &self.lit_to_cliques[lit] {
+            for &cand in &self.cliques[cid] {
+                if !f(cand) {
+                    return;
+                }
+            }
+        }
     }
 
     fn collect_active_neighbors(
         &self,
         seed: usize,
         primal: &[f64],
-        mark: &mut [u32],
-        stamp: u32,
+        seen: &mut StampSet,
         out: &mut Vec<(usize, f64)>,
     ) {
         out.clear();
         let seed_var = lit_var(seed);
-        let push_slice = |slice: &[usize], mark: &mut [u32], out: &mut Vec<(usize, f64)>| {
-            for &cand in slice {
-                if out.len() >= MAX_SEED_NEIGHBORS {
-                    break;
-                }
-                if lit_var(cand) == seed_var || mark[cand] == stamp {
-                    continue;
-                }
+        self.for_each_neighbor(seed, |cand| {
+            if out.len() >= MAX_SEED_NEIGHBORS {
+                return false;
+            }
+            if lit_var(cand) != seed_var && !seen.contains(cand) {
                 let lv = lit_lp_val(primal, cand);
                 if lv > ACTIVE_LIT_MIN {
-                    mark[cand] = stamp;
+                    seen.mark(cand);
                     out.push((cand, lv));
                 }
             }
-        };
-        push_slice(&self.adj[seed], mark, out);
-        for &cid in &self.lit_to_cliques[seed] {
-            if out.len() >= MAX_SEED_NEIGHBORS {
-                break;
-            }
-            push_slice(&self.cliques[cid], mark, out);
-        }
+            true
+        });
         out.sort_by(|lhs, rhs| rhs.1.total_cmp(&lhs.1).then_with(|| lhs.0.cmp(&rhs.0)));
     }
 
@@ -347,25 +344,19 @@ impl CliqueGraph {
             .min_by_key(|&lit| (self.degree_hint(lit), lit))
             .unwrap_or(clique[0]);
         let mut scanned = 0usize;
-        let slices = std::iter::once(self.adj[anchor].as_slice()).chain(
-            self.lit_to_cliques[anchor]
-                .iter()
-                .map(|&cid| self.cliques[cid].as_slice()),
-        );
-        for slice in slices {
-            for &cand in slice {
-                if clique.len() >= max_len || scanned >= MAX_LIFT_SCAN {
-                    return;
-                }
-                scanned += 1;
-                let cv = lit_var(cand);
-                if !clique.iter().any(|&m| lit_var(m) == cv)
-                    && clique.iter().all(|&m| self.conflicts(cand, m))
-                {
-                    clique.push(cand);
-                }
+        self.for_each_neighbor(anchor, |cand| {
+            if clique.len() >= max_len || scanned >= MAX_LIFT_SCAN {
+                return false;
             }
-        }
+            scanned += 1;
+            let cv = lit_var(cand);
+            if !clique.iter().any(|&m| lit_var(m) == cv)
+                && clique.iter().all(|&m| self.conflicts(cand, m))
+            {
+                clique.push(cand);
+            }
+            true
+        });
     }
 }
 
@@ -408,8 +399,7 @@ impl ExactCliqueBnb {
         if cand == 0 || self.nodes_rem == 0 {
             return;
         }
-        let mut rem_w = 0.0_f64;
-        let mut bits = cand;
+        let (mut rem_w, mut bits) = (0.0_f64, cand);
         while bits != 0 {
             rem_w += self.weights[bits.trailing_zeros() as usize];
             bits &= bits - 1;
@@ -418,10 +408,7 @@ impl ExactCliqueBnb {
             return;
         }
         self.nodes_rem -= 1;
-        while cand != 0 {
-            if cur_w + rem_w <= self.best_w + 1e-9 || self.nodes_rem == 0 {
-                break;
-            }
+        while cand != 0 && cur_w + rem_w > self.best_w + 1e-9 && self.nodes_rem > 0 {
             let idx = cand.trailing_zeros() as usize;
             let bit = 1u32 << idx;
             cand &= !bit;
@@ -472,12 +459,7 @@ fn emit_clique_cut(ctx: &CutContext<'_>, clique: &[usize], cut_acc: &mut DenseAc
     cut_acc.clear();
     let mut rhs = 1.0_f64;
     for &lit in clique {
-        if lit_is_neg(lit) {
-            cut_acc.add(lit_var(lit), -1.0);
-            rhs -= 1.0;
-        } else {
-            cut_acc.add(lit_var(lit), 1.0);
-        }
+        add_lit_term(cut_acc, lit, 1.0, &mut rhs);
     }
     ctx.finalize_cut(cut_acc, rhs)
 }
@@ -509,7 +491,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
         .filter_map(|lit| {
             let deg = graph.degree_hint(lit);
             let val = lit_lp_val(ctx.primal, lit);
-            (deg > 0 && val > SEED_FRAC_MIN && val < SEED_FRAC_MAX).then_some((lit, val, deg))
+            (deg > 0 && (SEED_FRAC_MIN..SEED_FRAC_MAX).contains(&val)).then_some((lit, val, deg))
         })
         .collect();
     if seeds.is_empty() {
@@ -525,7 +507,7 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
     seeds.truncate(MAX_SEEDS_PER_ROUND);
 
     let max_len = ctx.max_cut_nnz.min(MAX_CLIQUE_CUT_LEN);
-    let (mut mark, mut stamp) = (vec![0u32; graph.num_lits], 0u32);
+    let mut seen_nbrs = StampSet::new(graph.num_lits);
     let (mut nbrs, mut seen) = (Vec::new(), BTreeSet::new());
     let mut work = graph.num_lits as u64;
 
@@ -533,12 +515,8 @@ pub(super) fn separate_clique_cuts(ctx: &CutContext<'_>, graph: &CliqueGraph, ou
         if emitted >= round_cap {
             break;
         }
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            mark.fill(0);
-            stamp = 1;
-        }
-        graph.collect_active_neighbors(seed, ctx.primal, &mut mark, stamp, &mut nbrs);
+        seen_nbrs.clear();
+        graph.collect_active_neighbors(seed, ctx.primal, &mut seen_nbrs, &mut nbrs);
         work = work.saturating_add(nbrs.len() as u64 + 1);
         if nbrs.is_empty()
             || seed_w + nbrs.iter().map(|&(_, w)| w).sum::<f64>() <= 1.0 + MIN_CLIQUE_VIOL

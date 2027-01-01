@@ -21,6 +21,7 @@ mod integer_div;
 mod locks;
 mod paired_probe;
 mod postsolve;
+mod probe_engine;
 mod probing;
 mod probing_sp;
 mod row_agg;

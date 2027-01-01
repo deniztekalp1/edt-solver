@@ -15,7 +15,10 @@ use crate::search::{BOUND_TOL, LoopControl, TreeEnv, TreeState};
 use crate::stats::{HeurOutcome, LpTelemetry};
 use crate::toggles::SolverToggles;
 use crate::types::ExactLpDual;
-use lns::{CompactPropBudget, build_compact_rins_submip_budgeted, precheck_submip};
+use lns::{
+    CompactPropBudget, RensRelaxMode, build_compact_rins_submip_budgeted, precheck_submip,
+    relax_rens_binaries,
+};
 
 pub(super) use crate::search::heur_schedule::{
     SubMipOutcome, budget_skip_outcome, fixing_rate_pct, solve_compact_submip,
@@ -24,6 +27,22 @@ pub(super) use crate::search::heur_schedule::{
 pub(super) use lns::{
     CompactSubMip, build_compact_rins_submip, effective_submip_limits, try_crossover_submip,
 };
+
+#[inline]
+pub(super) const fn is_int_var(vt: VarType) -> bool {
+    matches!(vt, VarType::Binary | VarType::Integer)
+}
+
+#[inline]
+pub(super) fn clamp_frac_int_bounds(x: f64, cur_lb: f64, cur_ub: f64) -> Option<(f64, f64)> {
+    let (fl, cl) = (x.floor().max(cur_lb), x.ceil().min(cur_ub));
+    (fl <= cl + 1e-9).then_some((fl, cl))
+}
+
+#[inline]
+pub(super) fn is_lp_integral(x: f64, r: f64, cur_lb: f64, cur_ub: f64) -> bool {
+    (x - r).abs() <= 1e-6 && r >= cur_lb - 1e-9 && r <= cur_ub + 1e-9
+}
 
 const STANDARD_MAX_VARS: usize = 80_000;
 pub(super) const MAX_COMPACT_NNZ: usize = 400_000;
@@ -105,46 +124,37 @@ pub(super) fn apply_local_reduced_cost_fixing(
         return true;
     }
     for j in 0..n {
-        if !matches!(
-            input.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
+        if !is_int_var(input.reduced.vars[j].var_type) {
             continue;
         }
         let d = input.reduced_costs[j];
-        match input.basis.var_status[j] {
+        let (is_lower, new_b, target, opp_ok) = match input.basis.var_status[j] {
             VarStatus::AT_LOWER if d > 1e-6 && node_lb[j].is_finite() => {
-                let new_ub = (node_lb[j] + gap / d + 1e-6).floor();
-                if new_ub < node_ub[j] - 0.5 {
-                    if new_ub < node_lb[j] - BOUND_TOL {
-                        return false;
-                    }
-                    node_ub[j] = new_ub;
-                    bound_changes.push(BoundChange {
-                        col: j as u32,
-                        is_lower: false,
-                        bound: new_ub,
-                        from_rc_fix: true,
-                    });
+                let b = (node_lb[j] + gap / d + 1e-6).floor();
+                if b >= node_ub[j] - 0.5 {
+                    continue;
                 }
+                (false, b, &mut node_ub[j], b >= node_lb[j] - BOUND_TOL)
             }
             VarStatus::AT_UPPER if d < -1e-6 && node_ub[j].is_finite() => {
-                let new_lb = (node_ub[j] - gap / (-d) - 1e-6).ceil();
-                if new_lb > node_lb[j] + 0.5 {
-                    if new_lb > node_ub[j] + BOUND_TOL {
-                        return false;
-                    }
-                    node_lb[j] = new_lb;
-                    bound_changes.push(BoundChange {
-                        col: j as u32,
-                        is_lower: true,
-                        bound: new_lb,
-                        from_rc_fix: true,
-                    });
+                let b = (node_ub[j] - gap / (-d) - 1e-6).ceil();
+                if b <= node_lb[j] + 0.5 {
+                    continue;
                 }
+                (true, b, &mut node_lb[j], b <= node_ub[j] + BOUND_TOL)
             }
-            _ => {}
+            _ => continue,
+        };
+        if !opp_ok {
+            return false;
         }
+        *target = new_b;
+        bound_changes.push(BoundChange {
+            col: j as u32,
+            is_lower,
+            bound: new_b,
+            from_rc_fix: true,
+        });
     }
     true
 }
@@ -238,34 +248,39 @@ pub(super) struct SubMipCaps {
     pub(super) local_lp_iter_cap: Option<u64>,
 }
 
-pub(super) fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
+fn pick_caps(
+    int_cnt: usize,
+    fixed_cnt: usize,
+    tiers: &[(usize, usize, usize, usize)],
+    fallback: (usize, usize),
+) -> (usize, usize) {
     let free_ints = int_cnt.saturating_sub(fixed_cnt);
-    if free_ints <= TINY_FREE_INT_CAP && fixed_cnt * 100 >= int_cnt * 35 {
-        (150_000, 100_000)
-    } else if free_ints <= SMALL_FREE_INT_CAP && fixed_cnt * 100 >= int_cnt * 35 {
-        (60_000, 90_000)
-    } else if fixed_cnt * 100 >= int_cnt * 60 {
-        (12_000, 14_000)
-    } else if fixed_cnt * 2 >= int_cnt {
-        (3_000, 4_000)
-    } else {
-        (1_200, 2_500)
-    }
+    tiers
+        .iter()
+        .find(|&&(max_free, min_pct, _, _)| {
+            free_ints <= max_free && fixed_cnt * 100 >= int_cnt * min_pct
+        })
+        .map_or(fallback, |&(_, _, mv, mr)| (mv, mr))
+}
+
+pub(super) fn rens_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
+    const TIERS: [(usize, usize, usize, usize); 4] = [
+        (TINY_FREE_INT_CAP, 35, 150_000, 100_000),
+        (SMALL_FREE_INT_CAP, 35, 60_000, 90_000),
+        (usize::MAX, 60, 12_000, 14_000),
+        (usize::MAX, 50, 3_000, 4_000),
+    ];
+    pick_caps(int_cnt, fixed_cnt, &TIERS, (1_200, 2_500))
 }
 
 pub(super) fn rins_caps(int_cnt: usize, fixed_cnt: usize) -> (usize, usize) {
-    let free_ints = int_cnt.saturating_sub(fixed_cnt);
-    if free_ints <= TINY_FREE_INT_CAP && fixed_cnt * 5 >= int_cnt {
-        (150_000, 100_000)
-    } else if free_ints <= SMALL_FREE_INT_CAP && fixed_cnt * 5 >= int_cnt {
-        (60_000, 90_000)
-    } else if free_ints <= 800 && fixed_cnt * 2 >= int_cnt {
-        (35_000, 50_000)
-    } else if fixed_cnt * 100 >= int_cnt * 60 {
-        (20_000, 30_000)
-    } else {
-        (4_000, 6_000)
-    }
+    const TIERS: [(usize, usize, usize, usize); 4] = [
+        (TINY_FREE_INT_CAP, 20, 150_000, 100_000),
+        (SMALL_FREE_INT_CAP, 20, 60_000, 90_000),
+        (800, 50, 35_000, 50_000),
+        (usize::MAX, 60, 20_000, 30_000),
+    ];
+    pick_caps(int_cnt, fixed_cnt, &TIERS, (4_000, 6_000))
 }
 
 pub(super) fn compact_submip_for_parent(
@@ -276,18 +291,85 @@ pub(super) fn compact_submip_for_parent(
     max_rows: usize,
     large_parent: bool,
 ) -> Result<CompactSubMip, HeurOutcome> {
-    if large_parent {
-        build_compact_rins_submip_budgeted(
-            reduced,
-            lb,
-            ub,
-            max_vars,
-            max_rows,
-            LARGE_PARENT_PROP_BUDGET,
-        )
+    let budget = if large_parent {
+        LARGE_PARENT_PROP_BUDGET
     } else {
-        build_compact_rins_submip(reduced, lb, ub, max_vars, max_rows)
+        CompactPropBudget::STANDARD
+    };
+    build_compact_rins_submip_budgeted(reduced, lb, ub, max_vars, max_rows, budget)
+}
+
+pub(super) fn solve_built_submip(
+    req: &SubMipReq<'_>,
+    compact: &CompactSubMip,
+    cap_dims: (usize, usize),
+    fix_pct: Option<f64>,
+    limit_cfg: (Option<u64>, bool),
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> (SubMipOutcome, u64) {
+    let (lp_cap_override, is_rens) = limit_cfg;
+    let (max_vars, max_rows) = cap_dims;
+    let mut sub_req = *req;
+    let (eff_nodes, local_lp_cap) = effective_submip_limits(
+        req,
+        compact.mip.num_vars(),
+        compact.mip.num_nnz(),
+        lp_cap_override,
+        is_rens,
+    );
+    sub_req.max_nodes = eff_nodes;
+    let caps = SubMipCaps {
+        max_vars,
+        max_rows,
+        local_lp_iter_cap: Some(local_lp_cap),
+    };
+    (
+        solve_compact_submip(&sub_req, compact, caps, fix_pct, lp_iters, lp_tel),
+        local_lp_cap,
+    )
+}
+
+pub(super) fn finalize_rins_like_submip(
+    req: &SubMipReq<'_>,
+    bounds: (&[f64], &[f64]),
+    counts: (usize, usize),
+    parent_cfg: (bool, Option<u64>),
+    lp_iters: &mut u64,
+    lp_tel: &mut LpTelemetry,
+) -> SubMipOutcome {
+    let (sub_lb, sub_ub) = bounds;
+    let (int_cnt, fixed_cnt) = counts;
+    let (large_parent, lp_cap_override) = parent_cfg;
+    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
+    let (max_vars, max_rows) = rins_caps(int_cnt, fixed_cnt);
+    if large_parent && !large_parent_passes_screen(int_cnt, fixed_cnt, max_vars) {
+        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, fix_pct);
     }
+    if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
+        return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, fix_pct);
+    }
+    let compact = match compact_submip_for_parent(
+        req.reduced,
+        sub_lb,
+        sub_ub,
+        max_vars,
+        max_rows,
+        large_parent,
+    ) {
+        Ok(c) => c,
+        Err(outcome) => return SubMipOutcome::skipped(outcome, fix_pct),
+    };
+    solve_built_submip(
+        req,
+        &compact,
+        (max_vars, max_rows),
+        fix_pct,
+        (lp_cap_override, false),
+        lp_iters,
+        lp_tel,
+    )
+    .0
 }
 
 fn build_rens_compact_budgeted(
@@ -307,8 +389,12 @@ fn build_rens_compact_budgeted(
             &[(30, 320)]
         };
         let mut last_err = compact.as_ref().err().copied();
-        for &(pct, max_free) in stages {
-            if relax_overfixed_rens_binaries(req, (sub_lb, sub_ub), fixed_cnt, pct, max_free) == 0 {
+        for &(target_pct, max_free) in stages {
+            let mode = RensRelaxMode::Overfixed {
+                target_pct,
+                max_free,
+            };
+            if relax_rens_binaries(req, (sub_lb, sub_ub), fixed_cnt, mode) == 0 {
                 continue;
             }
             let (rv, rr) = rens_caps(int_cnt, *fixed_cnt);
@@ -324,44 +410,75 @@ fn build_rens_compact_budgeted(
     compact.map(|c| (c, mv, mr))
 }
 
-fn collect_rins_int_vars(req: &SubMipReq<'_>, inc_orig_sol: &[f64]) -> Vec<(usize, f64, f64)> {
+pub(super) fn collect_int_vars(
+    req: &SubMipReq<'_>,
+    inc_orig_sol: &[f64],
+    mut ref_val: impl FnMut(usize, usize) -> f64,
+) -> Vec<(usize, f64, f64)> {
     let mut int_vars = Vec::new();
     for j in 0..req.reduced.num_vars() {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) || (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
+        if !is_int_var(req.reduced.vars[j].var_type) || (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
         {
             continue;
         }
-        let inc_val = inc_orig_sol[req.map.reduced_to_orig[j]].round();
+        let orig_j = req.map.reduced_to_orig[j];
+        let inc_val = inc_orig_sol[orig_j].round();
         if inc_val >= req.cur_lb[j] - BOUND_TOL && inc_val <= req.cur_ub[j] + BOUND_TOL {
-            int_vars.push((j, inc_val, (req.lp_primal[j] - inc_val).abs()));
+            int_vars.push((j, inc_val, (ref_val(j, orig_j) - inc_val).abs()));
         }
     }
     int_vars
+}
+
+pub(super) fn fix_agreeing_int_vars(
+    int_vars: &[(usize, f64, f64)],
+    bounds: (&mut [f64], &mut [f64]),
+) -> usize {
+    let (sub_lb, sub_ub) = bounds;
+    let mut fixed_cnt = 0usize;
+    for &(j, inc_val, diff) in int_vars {
+        if diff <= 1e-4 {
+            (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
+            fixed_cnt += 1;
+        }
+    }
+    fixed_cnt
+}
+
+fn fix_closest_int_vars(
+    int_vars: &mut [(usize, f64, f64)],
+    bounds: (&mut [f64], &mut [f64]),
+    fixed_cnt: &mut usize,
+    target_fixed: usize,
+    max_diff: f64,
+) {
+    let (sub_lb, sub_ub) = bounds;
+    int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    for &(j, inc_val, diff) in int_vars.iter() {
+        if *fixed_cnt >= target_fixed || diff > max_diff {
+            break;
+        }
+        if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
+            (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
+            *fixed_cnt += 1;
+        }
+    }
 }
 
 fn collect_rens_bounds(req: &SubMipReq<'_>, n: usize) -> (Vec<f64>, Vec<f64>, usize, usize) {
     let (mut sub_lb, mut sub_ub, mut fixed_cnt, mut int_cnt) =
         (req.cur_lb.to_vec(), req.cur_ub.to_vec(), 0usize, 0usize);
     for j in 0..n {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
+        if !is_int_var(req.reduced.vars[j].var_type) {
             continue;
         }
         int_cnt += 1;
         let (x, r) = (req.lp_primal[j], req.lp_primal[j].round());
-        if (x - r).abs() <= 1e-6 && r >= req.cur_lb[j] - 1e-9 && r <= req.cur_ub[j] + 1e-9 {
+        if is_lp_integral(x, r, req.cur_lb[j], req.cur_ub[j]) {
             (sub_lb[j], sub_ub[j]) = (r, r);
             fixed_cnt += 1;
-        } else {
-            let (fl, cl) = (x.floor().max(req.cur_lb[j]), x.ceil().min(req.cur_ub[j]));
-            if fl <= cl + 1e-9 {
-                (sub_lb[j], sub_ub[j]) = (fl, cl);
-            }
+        } else if let Some((fl, cl)) = clamp_frac_int_bounds(x, req.cur_lb[j], req.cur_ub[j]) {
+            (sub_lb[j], sub_ub[j]) = (fl, cl);
         }
     }
     (sub_lb, sub_ub, fixed_cnt, int_cnt)
@@ -377,91 +494,66 @@ pub(super) fn try_rens_submip(
         Err(skip) => return skip,
     };
     let (mut sub_lb, mut sub_ub, mut fixed_cnt, int_cnt) = collect_rens_bounds(req, n);
-
+    let orig_fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     if int_cnt < 2 || fixed_cnt >= int_cnt || fixed_cnt * 100 < int_cnt * 35 {
-        return SubMipOutcome::skipped(
-            HeurOutcome::SkippedNoDisagreement,
-            fixing_rate_pct(fixed_cnt, int_cnt),
-        );
+        return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, orig_fix_pct);
     }
     if large_parent
         && !large_parent_passes_screen(int_cnt, fixed_cnt, rens_caps(int_cnt, fixed_cnt).0)
     {
-        return SubMipOutcome::skipped(
-            HeurOutcome::CompactCapExceeded,
-            fixing_rate_pct(fixed_cnt, int_cnt),
-        );
+        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, orig_fix_pct);
     }
     let orig_fixed_cnt = fixed_cnt;
     let orig_bounds = (!large_parent).then(|| (sub_lb.clone(), sub_ub.clone()));
-    let (compact, max_vars, max_rows) = match build_rens_compact_budgeted(
+    let (reset_bounds, fallback_res, rem_lp) = match build_rens_compact_budgeted(
         req,
         (&mut sub_lb, &mut sub_ub),
         int_cnt,
         &mut fixed_cnt,
         large_parent,
     ) {
-        Ok(built) => built,
-        Err(HeurOutcome::Infeasible) if !large_parent => {
-            if let Some((mut retry_lb, mut retry_ub)) = orig_bounds {
-                let mut retry_fixed = orig_fixed_cnt;
-                let (_, fallback_lp) =
-                    lns::effective_submip_limits(req, 0, 0, lp_cap_override, true);
-                if let Some(retried) = lns::retry_infeasible_rens(
-                    req,
-                    (&mut retry_lb, &mut retry_ub),
-                    (int_cnt, orig_fixed_cnt),
-                    &mut retry_fixed,
-                    fallback_lp,
-                    lp_iters,
-                    lp_tel,
-                ) {
-                    return retried;
-                }
-            }
-            return SubMipOutcome::skipped(
-                HeurOutcome::Infeasible,
-                fixing_rate_pct(orig_fixed_cnt, int_cnt),
+        Ok((compact, max_vars, max_rows)) => {
+            let before_iters = *lp_iters;
+            let (first, local_lp_cap) = solve_built_submip(
+                req,
+                &compact,
+                (max_vars, max_rows),
+                fixing_rate_pct(fixed_cnt, int_cnt),
+                (lp_cap_override, true),
+                lp_iters,
+                lp_tel,
             );
+            let used = lp_iters.saturating_sub(before_iters);
+            if first.outcome != HeurOutcome::Infeasible || large_parent || used > local_lp_cap / 2 {
+                return first;
+            }
+            (None, first, local_lp_cap.saturating_sub(used))
+        }
+        Err(HeurOutcome::Infeasible) if !large_parent => {
+            let (_, fallback_lp) = effective_submip_limits(req, 0, 0, lp_cap_override, true);
+            (
+                orig_bounds,
+                SubMipOutcome::skipped(HeurOutcome::Infeasible, orig_fix_pct),
+                fallback_lp,
+            )
         }
         Err(outcome) => {
             return SubMipOutcome::skipped(outcome, fixing_rate_pct(fixed_cnt, int_cnt));
         }
     };
-    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
-    let mut sub_req = *req;
-    let (eff_nodes, local_lp_cap) = lns::effective_submip_limits(
-        req,
-        compact.mip.num_vars(),
-        compact.mip.num_nnz(),
-        lp_cap_override,
-        true,
-    );
-    sub_req.max_nodes = eff_nodes;
-    let caps = SubMipCaps {
-        max_vars,
-        max_rows,
-        local_lp_iter_cap: Some(local_lp_cap),
-    };
-    let before_iters = *lp_iters;
-    let first = solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel);
-    let first_iters = lp_iters.saturating_sub(before_iters);
-    if first.outcome == HeurOutcome::Infeasible
-        && !large_parent
-        && first_iters <= local_lp_cap / 2
-        && let Some(retried) = lns::retry_infeasible_rens(
-            req,
-            (&mut sub_lb, &mut sub_ub),
-            (int_cnt, orig_fixed_cnt),
-            &mut fixed_cnt,
-            local_lp_cap.saturating_sub(first_iters),
-            lp_iters,
-            lp_tel,
-        )
-    {
-        return retried;
+    if let Some((rlb, rub)) = reset_bounds {
+        (sub_lb, sub_ub, fixed_cnt) = (rlb, rub, orig_fixed_cnt);
     }
-    first
+    lns::retry_infeasible_rens(
+        req,
+        (&mut sub_lb, &mut sub_ub),
+        (int_cnt, orig_fixed_cnt),
+        &mut fixed_cnt,
+        rem_lp,
+        lp_iters,
+        lp_tel,
+    )
+    .unwrap_or(fallback_res)
 }
 
 #[derive(Clone, Copy)]
@@ -481,29 +573,20 @@ fn apply_rins_fixing(
 ) -> usize {
     let (sub_lb, sub_ub) = bounds;
     let int_cnt = int_vars.len();
-    let mut fixed_cnt = 0usize;
-    for &(j, inc_val, diff) in int_vars.iter() {
-        if diff <= 1e-4 {
-            (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
-            fixed_cnt += 1;
-        }
-    }
+    let mut fixed_cnt = fix_agreeing_int_vars(int_vars, (sub_lb, sub_ub));
     if let Some(target) = policy.target_fix_pct {
         let cur_pct = (fixed_cnt as f64) * 100.0 / (int_cnt as f64);
         if cur_pct < target - 3.0 {
-            int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
             let min_free = if int_cnt >= 6 { 4 } else { 2 };
             let target_fixed = (((int_cnt as f64) * target / 100.0).round() as usize)
                 .min(int_cnt.saturating_sub(min_free));
-            for &(j, inc_val, diff) in int_vars.iter() {
-                if fixed_cnt >= target_fixed || diff > 0.48 {
-                    break;
-                }
-                if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
-                    (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
-                    fixed_cnt += 1;
-                }
-            }
+            fix_closest_int_vars(
+                int_vars,
+                (sub_lb, sub_ub),
+                &mut fixed_cnt,
+                target_fixed,
+                0.48,
+            );
         } else if cur_pct > target + 3.0 && !policy.large_parent && policy.allow_unfix_wider {
             let target_free_pct = (100.0 - target).clamp(8.0, 70.0);
             relax_rins_binaries_to_free_pct(
@@ -516,31 +599,20 @@ fn apply_rins_fixing(
                 policy.diversify_streak,
             );
         }
-    } else {
-        if !policy.large_parent && fixed_cnt * 10 < int_cnt * 3 {
-            int_vars.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    } else if !policy.large_parent {
+        if fixed_cnt * 10 < int_cnt * 3 {
             let target_fix = (int_cnt / 2).min(int_cnt.saturating_sub(2));
-            for &(j, inc_val, diff) in int_vars.iter() {
-                if fixed_cnt >= target_fix || diff > 0.15 {
-                    break;
-                }
-                if (sub_ub[j] - sub_lb[j]) > BOUND_TOL {
-                    (sub_lb[j], sub_ub[j]) = (inc_val, inc_val);
-                    fixed_cnt += 1;
-                }
-            }
+            fix_closest_int_vars(int_vars, (sub_lb, sub_ub), &mut fixed_cnt, target_fix, 0.15);
         }
-        if !policy.large_parent {
-            relax_rins_binaries_to_free_pct(
-                req,
-                inc_orig_sol,
-                int_vars,
-                (sub_lb, sub_ub),
-                &mut fixed_cnt,
-                None,
-                policy.diversify_streak,
-            );
-        }
+        relax_rins_binaries_to_free_pct(
+            req,
+            inc_orig_sol,
+            int_vars,
+            (sub_lb, sub_ub),
+            &mut fixed_cnt,
+            None,
+            policy.diversify_streak,
+        );
     }
     fixed_cnt
 }
@@ -559,7 +631,7 @@ pub(super) fn try_rins_submip_with_target(
         Err(skip) => return skip,
     };
     let (mut sub_lb, mut sub_ub) = (req.cur_lb.to_vec(), req.cur_ub.to_vec());
-    let mut int_vars = collect_rins_int_vars(req, inc_orig_sol);
+    let mut int_vars = collect_int_vars(req, inc_orig_sol, |j, _| req.lp_primal[j]);
     let int_cnt = int_vars.len();
     if int_cnt < 4 {
         return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, None);
@@ -576,42 +648,14 @@ pub(super) fn try_rins_submip_with_target(
             diversify_streak,
         },
     );
-    let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
-    if large_parent
-        && !large_parent_passes_screen(int_cnt, fixed_cnt, rins_caps(int_cnt, fixed_cnt).0)
-    {
-        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, fix_pct);
-    }
-    if fixed_cnt * 5 < int_cnt || fixed_cnt + 2 > int_cnt {
-        return SubMipOutcome::skipped(HeurOutcome::SkippedNoDisagreement, fix_pct);
-    }
-    let (max_vars, max_rows) = rins_caps(int_cnt, fixed_cnt);
-    let compact = match compact_submip_for_parent(
-        req.reduced,
-        &sub_lb,
-        &sub_ub,
-        max_vars,
-        max_rows,
-        large_parent,
-    ) {
-        Ok(c) => c,
-        Err(outcome) => return SubMipOutcome::skipped(outcome, fix_pct),
-    };
-    let mut sub_req = *req;
-    let (eff_nodes, local_lp_cap) = lns::effective_submip_limits(
+    finalize_rins_like_submip(
         req,
-        compact.mip.num_vars(),
-        compact.mip.num_nnz(),
-        lp_cap_override,
-        false,
-    );
-    sub_req.max_nodes = eff_nodes;
-    let caps = SubMipCaps {
-        max_vars,
-        max_rows,
-        local_lp_iter_cap: Some(local_lp_cap),
-    };
-    solve_compact_submip(&sub_req, &compact, caps, fix_pct, lp_iters, lp_tel)
+        (&sub_lb, &sub_ub),
+        (int_cnt, fixed_cnt),
+        (large_parent, lp_cap_override),
+        lp_iters,
+        lp_tel,
+    )
 }
 
 /// Node-capped Sub-MIP Relaxation Induced Neighborhood Search (RINS) with relaxed unfixing.
@@ -662,28 +706,25 @@ pub(super) fn det_tie_hash(seed: u64, col: usize) -> u64 {
 
 #[inline]
 pub(super) fn rc_release_term(rc: Option<&[f64]>, col: usize, max_rc: f64, coupled: bool) -> f64 {
-    let Some(rcs) = rc else { return 0.0 };
-    if max_rc <= 1e-9 || col >= rcs.len() || !rcs[col].is_finite() {
+    let Some(&v) = rc
+        .and_then(|r| r.get(col))
+        .filter(|v| max_rc > 1e-9 && v.is_finite())
+    else {
         return 0.0;
-    }
-    let norm = (rcs[col].abs() / max_rc).clamp(0.0, 1.0);
-    let low_bonus = 4.0 / (1.0 + 4.0 * norm);
-    let high_pen = if !coupled && norm > 0.25 {
+    };
+    let norm = (v.abs() / max_rc).clamp(0.0, 1.0);
+    let pen = if !coupled && norm > 0.25 {
         3.0 * norm
     } else {
         0.0
     };
-    low_bonus - high_pen
+    4.0 / (1.0 + 4.0 * norm) - pen
 }
 
 pub(super) fn max_finite_rc(rc: Option<&[f64]>, cols: impl Iterator<Item = usize>) -> f64 {
-    let Some(rcs) = rc else { return 0.0 };
-    cols.fold(0.0_f64, |acc, j| {
-        if j < rcs.len() && rcs[j].is_finite() {
-            acc.max(rcs[j].abs())
-        } else {
-            acc
-        }
+    rc.map_or(0.0, |rcs| {
+        cols.filter_map(|j| rcs.get(j).copied().filter(|v| v.is_finite()))
+            .fold(0.0_f64, |acc, v| acc.max(v.abs()))
     })
 }
 
@@ -743,29 +784,26 @@ pub(super) fn relax_rins_binaries_to_free_pct(
             }
         }
     }
-    let raw_target_free = if let Some(pct) = target_free_pct {
-        if bin_cnt < 4 || fixed_bins.is_empty() {
-            return 0;
+    let raw_target_free = match target_free_pct {
+        Some(pct) if bin_cnt >= 4 && !fixed_bins.is_empty() => {
+            (((bin_cnt as f64) * pct / 100.0).round() as usize).max(2)
         }
-        (((bin_cnt as f64) * pct / 100.0).round() as usize).max(2)
-    } else {
-        if bin_cnt < 6 || fixed_bins.len() * 100 <= bin_cnt * 85 {
-            return 0;
+        None if bin_cnt >= 6 && fixed_bins.len() * 100 > bin_cnt * 85 => {
+            let min_free = (bin_cnt * 25).div_ceil(100).max(4);
+            let max_free = ((bin_cnt * 65) / 100).max(min_free);
+            ((bin_cnt * 35) / 100).clamp(min_free, max_free)
         }
-        let min_free = (bin_cnt * 25).div_ceil(100).max(4);
-        let max_free = ((bin_cnt * 65) / 100).max(min_free);
-        ((bin_cnt * 35) / 100).clamp(min_free, max_free)
+        _ => return 0,
     };
-    let max_unfix = if target_free_pct.is_some() {
-        if diversify_streak >= RINS_DIVERSIFY_MIN_STREAK {
-            RINS_WIDENED_MAX_UNFIXED_BINS
-        } else {
-            RINS_ADAPTIVE_MAX_UNFIXED_BINS
-        }
-    } else if n > 10_000 {
-        450
-    } else {
-        RINS_MAX_UNFIXED_BINS
+    let max_unfix = match (
+        target_free_pct.is_some(),
+        diversify_streak >= RINS_DIVERSIFY_MIN_STREAK,
+        n > 10_000,
+    ) {
+        (true, true, _) => RINS_WIDENED_MAX_UNFIXED_BINS,
+        (true, false, _) => RINS_ADAPTIVE_MAX_UNFIXED_BINS,
+        (false, _, true) => 450,
+        (false, _, false) => RINS_MAX_UNFIXED_BINS,
     };
     let target_free = raw_target_free
         .min(max_unfix)
@@ -819,90 +857,9 @@ pub(super) fn relax_rins_binaries_to_free_pct(
     unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
 }
 
-/// Unfixes a prioritized subset of RENS-fixed binaries when fixing all LP-integral
-/// binaries over-constrains the sub-MIP (common on set-partitioning / scheduling MIPs).
-pub(super) fn relax_overfixed_rens_binaries(
-    req: &SubMipReq<'_>,
-    bounds: (&mut [f64], &mut [f64]),
-    fixed_cnt: &mut usize,
-    target_pct: usize,
-    max_free: usize,
-) -> usize {
-    let (lb, ub) = bounds;
-    let n = req.reduced.num_vars();
-    let (mut is_frac, mut is_rens_fixed) = (vec![false; n], vec![false; n]);
-    let (mut rens_fixed_bins, mut bin_cnt) = (Vec::new(), 0usize);
-
-    for j in 0..n {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
-            continue;
-        }
-        let x = req.lp_primal[j];
-        if (x - x.round()).abs() > 1e-6 {
-            is_frac[j] = true;
-        }
-        if req.reduced.vars[j].var_type == VarType::Binary
-            && (req.cur_ub[j] - req.cur_lb[j]) > BOUND_TOL
-        {
-            bin_cnt += 1;
-            if (ub[j] - lb[j]) <= BOUND_TOL {
-                is_rens_fixed[j] = true;
-                rens_fixed_bins.push(j);
-            }
-        }
-    }
-    if bin_cnt < 6 || rens_fixed_bins.is_empty() {
-        return 0;
-    }
-
-    let cur_free = bin_cnt.saturating_sub(rens_fixed_bins.len());
-    let target_free = ((bin_cnt * target_pct) / 100)
-        .clamp(24, max_free)
-        .min(bin_cnt.saturating_sub(2));
-    let need_unfix = target_free.saturating_sub(cur_free);
-    if need_unfix == 0 {
-        return 0;
-    }
-
-    let mut row_score = vec![0.0_f64; n];
-    for row in &req.reduced.rows {
-        let has_frac = row.cols.iter().any(|c| is_frac[c.as_usize()]);
-        if !has_frac {
-            continue;
-        }
-        for &col in &row.cols {
-            let c = col.as_usize();
-            if is_rens_fixed[c] {
-                row_score[c] = (row_score[c] + 4.0).min(32.0);
-            }
-        }
-    }
-
-    let max_obj = rens_fixed_bins
-        .iter()
-        .fold(1.0_f64, |acc, &j| acc.max(req.reduced.vars[j].obj.abs()));
-    let max_rc = max_finite_rc(req.lp_reduced_costs, rens_fixed_bins.iter().copied());
-    let jit_w = if max_rc > 1e-9 { 0.45 } else { 2.0 };
-    let scored: Vec<(usize, f64, u64)> = rens_fixed_bins
-        .into_iter()
-        .map(|j| {
-            let obj_bonus = 1.5 / (1.0 + req.reduced.vars[j].obj.abs() / max_obj);
-            let rc_b = rc_release_term(req.lp_reduced_costs, j, max_rc, row_score[j] >= 4.0);
-            let h = det_tie_hash(req.seed, j);
-            let jitter = jit_w * ((h & 1023) as f64 / 1024.0);
-            (j, row_score[j] + obj_bonus + rc_b + jitter, h)
-        })
-        .collect();
-    unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
-}
-
 pub(in crate::search) const MIN_FIX_PCT: f64 = 30.0;
 pub(in crate::search) const MAX_FIX_PCT: f64 = 92.0;
-const RELAX_STEP_PCT: f64 = 12.0;
-const TIGHTEN_STEP_PCT: f64 = 12.0;
+const BRACKET_STEP_PCT: f64 = 12.0;
 const BRACKET_MIN_SPAN_PCT: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -919,25 +876,63 @@ pub(in crate::search) struct FixRateAdapter {
 }
 
 impl FixRateAdapter {
+    #[cfg(test)]
     #[inline]
     pub(in crate::search) const fn target(&self) -> Option<f64> {
         self.target_fix_pct
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::search) const fn can_unfix_below_natural(&self) -> bool {
         self.bracket.min_tight.is_some()
     }
 
     #[inline]
-    pub(in crate::search) const fn tight_stall_streak(&self) -> u8 {
-        self.tight_stall_streak
+    pub(in crate::search) const fn rins_params(&self, adaptive: bool) -> (Option<f64>, bool, u8) {
+        if adaptive {
+            (
+                self.target_fix_pct,
+                self.bracket.min_tight.is_some(),
+                self.tight_stall_streak,
+            )
+        } else {
+            (None, false, 0)
+        }
     }
 
     #[inline]
     pub(in crate::search) fn on_new_incumbent(&mut self) {
         self.bracket = FixBracket::default();
         self.tight_stall_streak = 0;
+    }
+
+    fn step_bracket(&mut self, actual: Option<f64>, relax: bool) {
+        let base = actual
+            .or(self.target_fix_pct)
+            .unwrap_or(if relax { 85.0 } else { 65.0 });
+        let next = if relax {
+            let hi = self.bracket.min_tight.map_or(base, |p| p.min(base));
+            self.bracket.min_tight = Some(hi);
+            self.bracket
+                .max_loose
+                .filter(|&lo| lo + BRACKET_MIN_SPAN_PCT < hi)
+                .map_or_else(
+                    || (base - BRACKET_STEP_PCT).max(MIN_FIX_PCT),
+                    |lo| f64::midpoint(lo, hi),
+                )
+        } else {
+            let lo = self.bracket.max_loose.map_or(base, |p| p.max(base));
+            self.bracket.max_loose = Some(lo);
+            self.bracket
+                .min_tight
+                .filter(|&hi| lo + BRACKET_MIN_SPAN_PCT < hi)
+                .map_or_else(
+                    || (base + BRACKET_STEP_PCT).min(MAX_FIX_PCT),
+                    |hi| f64::midpoint(lo, hi),
+                )
+        };
+        self.target_fix_pct = Some(next.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
     }
 
     pub(in crate::search) fn record_outcome(
@@ -955,32 +950,14 @@ impl FixRateAdapter {
             }
             HeurOutcome::Infeasible | HeurOutcome::SubMipOptimalNoImprove => {
                 self.tight_stall_streak = self.tight_stall_streak.saturating_add(1).min(8);
-                let base = actual.or(self.target_fix_pct).unwrap_or(85.0);
-                let min_tight = self.bracket.min_tight.map_or(base, |prev| prev.min(base));
-                self.bracket.min_tight = Some(min_tight);
-                let next = match self.bracket.max_loose {
-                    Some(lo) if lo + BRACKET_MIN_SPAN_PCT < min_tight => {
-                        f64::midpoint(lo, min_tight)
-                    }
-                    _ => (base - RELAX_STEP_PCT).max(MIN_FIX_PCT),
-                };
-                self.target_fix_pct = Some(next.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
+                self.step_bracket(actual, true);
             }
             HeurOutcome::NodeLimit
             | HeurOutcome::LpIterLimit
             | HeurOutcome::WorkLimit
             | HeurOutcome::CompactCapExceeded => {
                 self.tight_stall_streak = 0;
-                let base = actual.or(self.target_fix_pct).unwrap_or(65.0);
-                let max_loose = self.bracket.max_loose.map_or(base, |prev| prev.max(base));
-                self.bracket.max_loose = Some(max_loose);
-                let next = match self.bracket.min_tight {
-                    Some(hi) if max_loose + BRACKET_MIN_SPAN_PCT < hi => {
-                        f64::midpoint(max_loose, hi)
-                    }
-                    _ => (base + TIGHTEN_STEP_PCT).min(MAX_FIX_PCT),
-                };
-                self.target_fix_pct = Some(next.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
+                self.step_bracket(actual, false);
             }
             HeurOutcome::SkippedNoDisagreement => {
                 self.tight_stall_streak = self.tight_stall_streak.saturating_add(1).min(8);

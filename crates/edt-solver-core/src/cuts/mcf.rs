@@ -1,6 +1,8 @@
-use crate::cuts::Cut;
-use crate::cuts::VubInfo;
 use crate::cuts::pool::{CutContext, DenseAcc, collect_merged_row};
+use crate::cuts::sep_kernel::{
+    ColPairOcc, StampSet, add_scaled_row, for_each_finite_row_side, is_eq_row, sort_dedup_vec,
+};
+use crate::cuts::{Cut, VubInfo};
 use crate::lp::LpProblem;
 
 const MAX_SEEDS: usize = 96;
@@ -8,6 +10,10 @@ const MAX_CUTSET_NODES: usize = 16;
 const MAX_MCF_CUTS_PER_ROUND: usize = 48;
 const MAX_SAVED_CUTSETS: usize = 48;
 const MAX_DIVISORS: usize = 8;
+const MAX_ROW_LEN: usize = 128;
+const MAX_BUNDLES: usize = 8_000;
+const MAX_BUNDLES_PER_COL: usize = 4;
+const MAX_FLOW_NODES: usize = 4_000;
 
 #[derive(Clone, Copy)]
 enum SingleUb {
@@ -26,18 +32,53 @@ struct McfWs {
     row_acc: DenseAcc,
     int_acc: DenseAcc,
     cut_acc: DenseAcc,
-    covered: Vec<bool>,
+    covered: StampSet,
+    in_set: StampSet,
+    saved: Vec<SavedCutSet>,
+    comp_cnt: Vec<usize>,
     cuts_added: usize,
 }
 
 impl McfWs {
-    fn new(n: usize) -> Self {
+    fn new(n: usize, num_nodes: usize) -> Self {
         Self {
             row_acc: DenseAcc::new(n),
             int_acc: DenseAcc::new(n),
             cut_acc: DenseAcc::new(n),
-            covered: vec![false; n],
+            covered: StampSet::new(n),
+            in_set: StampSet::new(num_nodes),
+            saved: Vec::new(),
+            comp_cnt: vec![0; num_nodes],
             cuts_added: 0,
+        }
+    }
+
+    fn emit_ge_cut(
+        &mut self,
+        ctx: &CutContext<'_>,
+        terms: &[(usize, f64, f64)],
+        rhs_ge: f64,
+        coeff_of: impl Fn(f64) -> f64,
+        out: &mut Vec<Cut>,
+    ) {
+        if self.cuts_added >= MAX_MCF_CUTS_PER_ROUND {
+            return;
+        }
+        self.cut_acc.clear();
+        let (mut rhs_le, mut lhs_z) = (-rhs_ge, 0.0_f64);
+        for &(m, u_cap, lb_int) in terms {
+            let c = coeff_of(u_cap);
+            if c > 1e-12 {
+                self.cut_acc.add(m, -c);
+                rhs_le -= c * lb_int;
+                lhs_z += c * (ctx.primal[m] - lb_int);
+            }
+        }
+        if rhs_ge - lhs_z > 1e-5
+            && let Some(cut) = ctx.finalize_cut(&self.cut_acc, rhs_le)
+        {
+            out.push(cut);
+            self.cuts_added += 1;
         }
     }
 }
@@ -59,70 +100,53 @@ pub(super) fn separate_mcf_cuts(ctx: &CutContext<'_>, graph: &McfGraph, out: &mu
     seeds.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     seeds.truncate(MAX_SEEDS);
 
-    let mut ws = McfWs::new(ctx.lp.num_cols);
-    let mut in_set = vec![false; graph.nodes.len()];
-    let mut saved: Vec<SavedCutSet> = Vec::new();
-    let mut comp_cnt = vec![0usize; graph.nodes.len()];
-
+    let mut ws = McfWs::new(ctx.lp.num_cols, graph.nodes.len());
     for &(seed_u, _) in &seeds {
         if ws.cuts_added >= MAX_MCF_CUTS_PER_ROUND {
             break;
         }
-        explore_seed(
-            ctx,
-            graph,
-            seed_u,
-            &mut in_set,
-            &mut ws,
-            (&mut saved, &mut comp_cnt),
-            out,
-        );
+        explore_seed(ctx, graph, seed_u, &mut ws, out);
     }
-    if ws.cuts_added < MAX_MCF_CUTS_PER_ROUND && saved.len() >= 2 {
-        separate_multi_commodity(ctx, graph, &saved, &mut ws, out);
+    if ws.cuts_added < MAX_MCF_CUTS_PER_ROUND && ws.saved.len() >= 2 {
+        separate_multi_commodity(ctx, graph, &mut ws, out);
     }
-    crate::work::add((graph.nodes.len() + seeds.len() * 16 + saved.len() * 8).max(1) as u64);
+    crate::work::add((graph.nodes.len() + seeds.len() * 16 + ws.saved.len() * 8).max(1) as u64);
 }
 
 fn explore_seed(
     ctx: &CutContext<'_>,
     graph: &McfGraph,
     seed_u: usize,
-    in_set: &mut [bool],
     ws: &mut McfWs,
-    saved_state: (&mut Vec<SavedCutSet>, &mut [usize]),
     out: &mut Vec<Cut>,
 ) {
-    let (saved, comp_cnt) = saved_state;
-    let s0 = if graph.nodes[seed_u].demand > 0.0 {
-        1.0
-    } else {
-        -1.0
-    };
-    let mut members = vec![(seed_u, s0)];
-    let mut signed_rows = vec![(graph.nodes[seed_u].row, s0)];
-    let mut shared = Vec::new();
-    let mut net_demand = s0 * graph.nodes[seed_u].demand;
-    let comp = graph.nodes[seed_u].comp;
-    in_set[seed_u] = true;
+    let s0 = graph.nodes[seed_u].demand.signum();
+    let (mut members, mut signed_rows, mut shared) = (
+        vec![(seed_u, s0)],
+        vec![(graph.nodes[seed_u].row, s0)],
+        Vec::new(),
+    );
+    let (mut net_demand, comp) = (s0 * graph.nodes[seed_u].demand, graph.nodes[seed_u].comp);
+    ws.in_set.clear();
+    ws.in_set.mark(seed_u);
 
     for step in 0..MAX_CUTSET_NODES {
         if ws.cuts_added >= MAX_MCF_CUTS_PER_ROUND {
             break;
         }
         if net_demand.abs() > 1e-6 {
-            let flip = if net_demand > 0.0 { 1.0 } else { -1.0 };
+            let flip = net_demand.signum();
             let oriented: Vec<(usize, f64)> =
                 signed_rows.iter().map(|&(r, s)| (r, s * flip)).collect();
             shared.clear();
             try_emit_cutset(ctx, graph, &oriented, ws, &mut shared, out);
-            if !shared.is_empty() && saved.len() < MAX_SAVED_CUTSETS && comp_cnt[comp] < 2 {
-                saved.push(SavedCutSet {
+            if !shared.is_empty() && ws.saved.len() < MAX_SAVED_CUTSETS && ws.comp_cnt[comp] < 2 {
+                ws.saved.push(SavedCutSet {
                     comp,
                     rows: oriented,
                     shared_bundles: shared.clone(),
                 });
-                comp_cnt[comp] += 1;
+                ws.comp_cnt[comp] += 1;
             }
         }
         if step + 1 >= MAX_CUTSET_NODES {
@@ -131,7 +155,7 @@ fn explore_seed(
         let mut best_next: Option<(usize, f64, f64)> = None;
         for &(u, su) in &members {
             for &e in &graph.adj[u] {
-                if in_set[e.neighbor] {
+                if ws.in_set.contains(e.neighbor) {
                     continue;
                 }
                 let score = ctx.primal[e.flow_col].abs();
@@ -143,43 +167,40 @@ fn explore_seed(
             }
         }
         let Some((nu, ns, _)) = best_next else { break };
-        in_set[nu] = true;
+        ws.in_set.mark(nu);
         members.push((nu, ns));
         signed_rows.push((graph.nodes[nu].row, ns));
         net_demand += ns * graph.nodes[nu].demand;
-    }
-    for &(u, _) in &members {
-        in_set[u] = false;
     }
 }
 
 fn separate_multi_commodity(
     ctx: &CutContext<'_>,
     graph: &McfGraph,
-    saved: &[SavedCutSet],
     ws: &mut McfWs,
     out: &mut Vec<Cut>,
 ) {
+    let saved = std::mem::take(&mut ws.saved);
     let mut bundle_users: Vec<Vec<usize>> = vec![Vec::new(); graph.bundles.len()];
     for (sid, cs) in saved.iter().enumerate() {
         for &bid in &cs.shared_bundles {
             bundle_users[bid].push(sid);
         }
     }
-    let mut dummy = Vec::new();
-    let mut seen_rows = vec![false; ctx.orig_num_rows];
+    let (mut dummy, mut seen_rows) = (Vec::new(), StampSet::new(ctx.orig_num_rows));
     for users in &bundle_users {
         if ws.cuts_added >= MAX_MCF_CUTS_PER_ROUND || users.len() < 2 {
             continue;
         }
+        seen_rows.clear();
         let (mut combined, mut comps) = (Vec::new(), Vec::new());
         for &sid in users {
             let cs = &saved[sid];
-            if comps.contains(&cs.comp) || cs.rows.iter().any(|&(r, _)| seen_rows[r]) {
+            if comps.contains(&cs.comp) || cs.rows.iter().any(|&(r, _)| seen_rows.contains(r)) {
                 continue;
             }
             for &(r, s) in &cs.rows {
-                seen_rows[r] = true;
+                seen_rows.mark(r);
                 combined.push((r, s));
             }
             comps.push(cs.comp);
@@ -190,10 +211,8 @@ fn separate_multi_commodity(
         if comps.len() >= 2 {
             try_emit_cutset(ctx, graph, &combined, ws, &mut dummy, out);
         }
-        for &(r, _) in &combined {
-            seen_rows[r] = false;
-        }
     }
+    ws.saved = saved;
 }
 
 fn try_emit_cutset(
@@ -217,9 +236,7 @@ fn try_emit_cutset(
             return;
         }
         rhs_lb += b;
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            ws.row_acc.add(lp.row_cols[pos], sign * lp.row_vals[pos]);
-        }
+        add_scaled_row(lp, &mut ws.row_acc, r, sign);
     }
     ws.int_acc.clear();
     let mut pos_cont = Vec::new();
@@ -228,16 +245,15 @@ fn try_emit_cutset(
         if v == 0.0 {
             continue;
         }
-        if v < 0.0 {
+        if v < 0.0 || ctx.is_int[c] {
             if !lp.col_lb[c].is_finite() {
                 return;
             }
-            rhs_lb -= v * lp.col_lb[c];
-        } else if ctx.is_int[c] {
-            if !lp.col_lb[c].is_finite() {
-                return;
+            if v < 0.0 {
+                rhs_lb -= v * lp.col_lb[c];
+            } else {
+                ws.int_acc.add(c, v);
             }
-            ws.int_acc.add(c, v);
         } else {
             pos_cont.push((c, v));
         }
@@ -255,15 +271,16 @@ fn bound_positive_flows(
     rhs_lb: &mut f64,
     shared_out: &mut Vec<usize>,
 ) -> bool {
+    ws.covered.clear();
     for &(c, _) in pos_cont {
-        for &bid in &graph.col_to_bundles[c] {
-            if graph.bundles[bid].flows.len() >= 2 {
-                shared_out.push(bid);
-            }
-        }
+        shared_out.extend(
+            graph.col_to_bundles[c]
+                .iter()
+                .copied()
+                .filter(|&bid| graph.bundles[bid].flows.len() >= 2),
+        );
     }
-    shared_out.sort_unstable();
-    shared_out.dedup();
+    sort_dedup_vec(shared_out);
 
     for &bid in shared_out.iter() {
         let b = &graph.bundles[bid];
@@ -271,7 +288,7 @@ fn bound_positive_flows(
             .flows
             .iter()
             .filter_map(|&(fc, w)| {
-                (!ws.covered[fc])
+                (!ws.covered.contains(fc))
                     .then(|| pos_cont.iter().find(|&&(pc, _)| pc == fc))
                     .flatten()
                     .map(|&(_, coeff)| (fc, coeff, w))
@@ -291,7 +308,7 @@ fn bound_positive_flows(
             .sum();
         if lp_ub <= indiv_ub + 1e-9 {
             for &(fc, _, _) in &matched {
-                ws.covered[fc] = true;
+                ws.covered.mark(fc);
             }
             *rhs_lb -= const_part;
             for &(cap_col, u) in &b.caps {
@@ -300,9 +317,8 @@ fn bound_positive_flows(
         }
     }
 
-    let mut ok = true;
     for &(c, coeff) in pos_cont {
-        if ws.covered[c] {
+        if ws.covered.contains(c) {
             continue;
         }
         match find_best_single_ub(ctx, graph, c, coeff) {
@@ -317,16 +333,10 @@ fn bound_positive_flows(
                 }
             }
             Some((SingleUb::Const(cst), _)) => *rhs_lb -= cst,
-            None => {
-                ok = false;
-                break;
-            }
+            None => return false,
         }
     }
-    for &(c, _) in pos_cont {
-        ws.covered[c] = false;
-    }
-    ok && rhs_lb.is_finite()
+    rhs_lb.is_finite()
 }
 
 fn eval_bundle_ub(
@@ -372,39 +382,37 @@ fn find_best_single_ub(
 ) -> Option<(SingleUb, f64)> {
     let lp = ctx.lp;
     let mut best: Option<(SingleUb, f64)> = None;
+    let mut consider = |cand: SingleUb, ub: f64| {
+        if ub.is_finite() && best.is_none_or(|(_, cur)| ub < cur - 1e-9) {
+            best = Some((cand, ub));
+        }
+    };
     if let Some(vub) = ctx.vubs[col]
         && lp.col_lb[vub.bin_col].is_finite()
     {
-        let ub = coeff * (vub.coeff * ctx.primal[vub.bin_col] + vub.const_ub);
-        if ub.is_finite() {
-            best = Some((
-                SingleUb::Vub(vub.bin_col, coeff * vub.coeff, coeff * vub.const_ub),
-                ub,
-            ));
-        }
+        consider(
+            SingleUb::Vub(vub.bin_col, coeff * vub.coeff, coeff * vub.const_ub),
+            coeff * (vub.coeff * ctx.primal[vub.bin_col] + vub.const_ub),
+        );
     }
     for &bid in &graph.col_to_bundles[col] {
         let b = &graph.bundles[bid];
         if let Some(&(_, w)) = b.flows.iter().find(|&&(fc, _)| fc == col)
             && let Some((lambda, cst, ub)) = eval_bundle_ub(ctx, b, &[(col, coeff, w)])
-            && best.is_none_or(|(_, cur)| ub < cur - 1e-9)
         {
-            best = Some((SingleUb::Bundle(bid, lambda, cst), ub));
+            consider(SingleUb::Bundle(bid, lambda, cst), ub);
         }
     }
     if lp.col_ub[col].is_finite() {
         let ub = coeff * lp.col_ub[col];
-        if best.is_none_or(|(_, cur)| ub < cur - 1e-9) {
-            best = Some((SingleUb::Const(ub), ub));
-        }
+        consider(SingleUb::Const(ub), ub);
     }
     best
 }
 
 fn emit_rounded_cuts(ctx: &CutContext<'_>, ws: &mut McfWs, rhs_lb: f64, out: &mut Vec<Cut>) {
     let lp = ctx.lp;
-    let mut terms = Vec::with_capacity(ws.int_acc.idx.len());
-    let mut d_prime = rhs_lb;
+    let (mut terms, mut d_prime) = (Vec::with_capacity(ws.int_acc.idx.len()), rhs_lb);
     for &m in &ws.int_acc.idx {
         let u = ws.int_acc.vals[m];
         if u <= 1e-12 {
@@ -425,34 +433,17 @@ fn emit_rounded_cuts(ctx: &CutContext<'_>, ws: &mut McfWs, rhs_lb: f64, out: &mu
         return;
     }
 
-    let (mut capped, mut divisors, mut capped_lp, mut max_u) = (
-        Vec::with_capacity(terms.len()),
-        Vec::new(),
-        0.0_f64,
-        0.0_f64,
-    );
+    let (mut capped, mut divisors, mut max_u) =
+        (Vec::with_capacity(terms.len()), Vec::new(), 0.0_f64);
     for &(m, u, lb_int) in &terms {
         let u_cap = u.min(d_safe);
-        let z_lp = (ctx.primal[m] - lb_int).max(0.0);
-        capped_lp += u_cap * z_lp;
         capped.push((m, u_cap, lb_int));
         max_u = max_u.max(u_cap);
-        if z_lp > 1e-4 && u_cap > 1e-7 {
+        if (ctx.primal[m] - lb_int) > 1e-4 && u_cap > 1e-7 {
             divisors.push(u_cap);
         }
     }
-    if d_safe - capped_lp > 1e-5 && ws.cuts_added < MAX_MCF_CUTS_PER_ROUND {
-        ws.cut_acc.clear();
-        let mut rhs_le = -d_safe;
-        for &(m, u_cap, lb_int) in &capped {
-            ws.cut_acc.add(m, -u_cap);
-            rhs_le -= u_cap * lb_int;
-        }
-        if let Some(cut) = ctx.finalize_cut(&ws.cut_acc, rhs_le) {
-            out.push(cut);
-            ws.cuts_added += 1;
-        }
-    }
+    ws.emit_ge_cut(ctx, &capped, d_safe, |u_cap| u_cap, out);
 
     if max_u > 1e-7 {
         divisors.push(max_u);
@@ -462,76 +453,50 @@ fn emit_rounded_cuts(ctx: &CutContext<'_>, ws: &mut McfWs, rhs_lb: f64, out: &mu
     divisors.truncate(MAX_DIVISORS);
 
     for delta in divisors {
-        if ws.cuts_added >= MAX_MCF_CUTS_PER_ROUND {
-            break;
-        }
         let b = d_safe / delta;
-        let b_fl = b.floor();
-        let f0 = b - b_fl;
+        let f0 = b - b.floor();
         if !b.is_finite() || b > 1e8 || !(1e-3..=(1.0 - 1e-3)).contains(&f0) {
             continue;
         }
-        let b_ceil = b_fl + 1.0;
-        ws.cut_acc.clear();
-        let (mut rhs_le, mut lhs_z) = (-b_ceil, 0.0_f64);
-        for &(m, u_cap, lb_int) in &capped {
-            let a = u_cap / delta;
-            let a_safe = a + 1e-11 * (1.0 + a);
-            let a_fl = a_safe.floor();
-            let coeff = a_fl + (a_safe - a_fl).min(f0) / f0;
-            if coeff > 1e-12 {
-                ws.cut_acc.add(m, -coeff);
-                rhs_le -= coeff * lb_int;
-                lhs_z += coeff * (ctx.primal[m] - lb_int);
-            }
-        }
-        if b_ceil - lhs_z > 1e-5
-            && let Some(cut) = ctx.finalize_cut(&ws.cut_acc, rhs_le)
-        {
-            out.push(cut);
-            ws.cuts_added += 1;
-        }
+        ws.emit_ge_cut(
+            ctx,
+            &capped,
+            b.floor() + 1.0,
+            |u_cap| {
+                let a = u_cap / delta;
+                let a_safe = a + 1e-11 * (1.0 + a);
+                a_safe.floor() + (a_safe - a_safe.floor()).min(f0) / f0
+            },
+            out,
+        );
     }
 }
 
-const MAX_ROW_LEN: usize = 128;
-const MAX_BUNDLES: usize = 8_000;
-const MAX_BUNDLES_PER_COL: usize = 4;
-const MAX_FLOW_NODES: usize = 4_000;
-
-pub(super) struct CapBundle {
-    pub(super) flows: Vec<(usize, f64)>,
-    pub(super) caps: Vec<(usize, f64)>,
-    pub(super) rhs: f64,
+struct CapBundle {
+    flows: Vec<(usize, f64)>,
+    caps: Vec<(usize, f64)>,
+    rhs: f64,
 }
 
-pub(super) struct FlowNode {
-    pub(super) row: usize,
-    pub(super) demand: f64,
-    pub(super) comp: usize,
+struct FlowNode {
+    row: usize,
+    demand: f64,
+    comp: usize,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct FlowEdge {
-    pub(super) neighbor: usize,
-    pub(super) flow_col: usize,
-    pub(super) rel_sign: f64,
-}
-
-#[derive(Clone, Copy)]
-enum FlowOcc {
-    None,
-    One(usize, f64),
-    Two((usize, f64), (usize, f64)),
-    Many,
+struct FlowEdge {
+    neighbor: usize,
+    flow_col: usize,
+    rel_sign: f64,
 }
 
 #[derive(Default)]
 pub(super) struct McfGraph {
-    pub(super) nodes: Vec<FlowNode>,
-    pub(super) adj: Vec<Vec<FlowEdge>>,
-    pub(super) bundles: Vec<CapBundle>,
-    pub(super) col_to_bundles: Vec<Vec<usize>>,
+    nodes: Vec<FlowNode>,
+    adj: Vec<Vec<FlowEdge>>,
+    bundles: Vec<CapBundle>,
+    col_to_bundles: Vec<Vec<usize>>,
 }
 
 impl McfGraph {
@@ -550,18 +515,31 @@ impl McfGraph {
         }
         let mut terms = Vec::new();
         let cand_rows = collect_candidate_flow_rows(lp, is_int, orig_num_rows, &mut terms);
-        if cand_rows.is_empty() || !cand_rows.iter().any(|&(_, d)| d.abs() > 1e-6) {
+        if !cand_rows.iter().any(|&(_, d)| d.abs() > 1e-6) {
             return Self::default();
         }
         let mut g = Self {
-            nodes: Vec::new(),
-            adj: Vec::new(),
-            bundles: Vec::new(),
             col_to_bundles: vec![Vec::new(); lp.num_cols],
+            ..Self::default()
         };
         extract_cap_bundles(lp, is_int, orig_num_rows, &mut terms, &mut g);
-        filter_flow_nodes(lp, is_int, vubs, &cand_rows, &mut terms, &mut g);
-        if g.nodes.is_empty() || !g.nodes.iter().any(|n| n.demand.abs() > 1e-6) {
+        for &(r, demand) in &cand_rows {
+            if g.nodes.len() >= MAX_FLOW_NODES {
+                break;
+            }
+            collect_merged_row(lp, r, 1.0, &mut terms);
+            if terms
+                .iter()
+                .any(|&(c, _)| !is_int[c] && (!g.col_to_bundles[c].is_empty() || vubs[c].is_some()))
+            {
+                g.nodes.push(FlowNode {
+                    row: r,
+                    demand,
+                    comp: 0,
+                });
+            }
+        }
+        if !g.nodes.iter().any(|n| n.demand.abs() > 1e-6) {
             return Self::default();
         }
         build_flow_adjacency(lp, is_int, &mut terms, &mut g);
@@ -582,13 +560,12 @@ fn extract_cap_bundles(
         if g.bundles.len() >= MAX_BUNDLES {
             break;
         }
-        let len = lp.row_starts[r + 1] - lp.row_starts[r];
-        if !(2..=MAX_ROW_LEN).contains(&len) {
+        if !(2..=MAX_ROW_LEN).contains(&(lp.row_starts[r + 1] - lp.row_starts[r])) {
             continue;
         }
-        for (sign, rhs) in [(1.0, lp.row_rhs[r]), (-1.0, -lp.row_lhs[r])] {
-            if !rhs.is_finite() || rhs.abs() > 1e9 || g.bundles.len() >= MAX_BUNDLES {
-                continue;
+        for_each_finite_row_side(lp, r, |_, sign, rhs| {
+            if rhs.abs() > 1e9 || g.bundles.len() >= MAX_BUNDLES {
+                return;
             }
             collect_merged_row(lp, r, sign, terms);
             let (mut flows, mut caps, mut ok) = (Vec::new(), Vec::new(), terms.len() >= 2);
@@ -606,17 +583,16 @@ fn extract_cap_bundles(
                     break;
                 }
             }
-            if !ok || flows.is_empty() || caps.is_empty() {
-                continue;
-            }
-            let bid = g.bundles.len();
-            for &(c, _) in &flows {
-                if g.col_to_bundles[c].len() < MAX_BUNDLES_PER_COL {
-                    g.col_to_bundles[c].push(bid);
+            if ok && !flows.is_empty() && !caps.is_empty() {
+                let bid = g.bundles.len();
+                for &(c, _) in &flows {
+                    if g.col_to_bundles[c].len() < MAX_BUNDLES_PER_COL {
+                        g.col_to_bundles[c].push(bid);
+                    }
                 }
+                g.bundles.push(CapBundle { flows, caps, rhs });
             }
-            g.bundles.push(CapBundle { flows, caps, rhs });
-        }
+        });
     }
 }
 
@@ -628,11 +604,9 @@ fn collect_candidate_flow_rows(
 ) -> Vec<(usize, f64)> {
     let mut cand = Vec::new();
     for r in 0..orig_num_rows {
-        let is_eq = lp.row_lhs[r].is_finite()
-            && lp.row_rhs[r].is_finite()
-            && (lp.row_rhs[r] - lp.row_lhs[r]).abs() <= 1e-9;
-        let len = lp.row_starts[r + 1] - lp.row_starts[r];
-        if !is_eq || !(2..=MAX_ROW_LEN).contains(&len) {
+        if !is_eq_row(lp, r)
+            || !(2..=MAX_ROW_LEN).contains(&(lp.row_starts[r + 1] - lp.row_starts[r]))
+        {
             continue;
         }
         let demand = f64::midpoint(lp.row_lhs[r], lp.row_rhs[r]);
@@ -640,51 +614,19 @@ fn collect_candidate_flow_rows(
             continue;
         }
         collect_merged_row(lp, r, 1.0, terms);
-        let (mut cont_cnt, mut ok) = (0usize, terms.len() >= 2);
-        for &(c, v) in terms.iter() {
-            if !v.is_finite() || !lp.col_lb[c].is_finite() {
-                ok = false;
-                break;
-            }
-            if !is_int[c] {
-                if (v.abs() - 1.0).abs() > 1e-9 {
-                    ok = false;
-                    break;
-                }
-                cont_cnt += 1;
-            }
-        }
-        if ok && cont_cnt >= 2 {
+        let cont_cnt = terms.iter().filter(|&&(c, _)| !is_int[c]).count();
+        if terms.len() >= 2
+            && cont_cnt >= 2
+            && terms.iter().all(|&(c, v)| {
+                v.is_finite()
+                    && lp.col_lb[c].is_finite()
+                    && (is_int[c] || (v.abs() - 1.0).abs() <= 1e-9)
+            })
+        {
             cand.push((r, demand));
         }
     }
     cand
-}
-
-fn filter_flow_nodes(
-    lp: &LpProblem,
-    is_int: &[bool],
-    vubs: &[Option<VubInfo>],
-    cand_rows: &[(usize, f64)],
-    terms: &mut Vec<(usize, f64)>,
-    g: &mut McfGraph,
-) {
-    for &(r, demand) in cand_rows {
-        if g.nodes.len() >= MAX_FLOW_NODES {
-            break;
-        }
-        collect_merged_row(lp, r, 1.0, terms);
-        let has_cap = terms
-            .iter()
-            .any(|&(c, _)| !is_int[c] && (!g.col_to_bundles[c].is_empty() || vubs[c].is_some()));
-        if has_cap {
-            g.nodes.push(FlowNode {
-                row: r,
-                demand,
-                comp: 0,
-            });
-        }
-    }
 }
 
 fn build_flow_adjacency(
@@ -693,26 +635,18 @@ fn build_flow_adjacency(
     terms: &mut Vec<(usize, f64)>,
     g: &mut McfGraph,
 ) {
-    let mut occ = vec![FlowOcc::None; lp.num_cols];
+    let mut occ = vec![ColPairOcc::None; lp.num_cols];
     for (u, node) in g.nodes.iter().enumerate() {
         collect_merged_row(lp, node.row, 1.0, terms);
         for &(c, v) in terms.iter() {
-            if is_int[c] {
-                continue;
+            if !is_int[c] {
+                occ[c].record(u, v.signum());
             }
-            let s = if v > 0.0 { 1.0 } else { -1.0 };
-            occ[c] = match occ[c] {
-                FlowOcc::None => FlowOcc::One(u, s),
-                FlowOcc::One(u0, s0) => FlowOcc::Two((u0, s0), (u, s)),
-                FlowOcc::Two(..) | FlowOcc::Many => FlowOcc::Many,
-            };
         }
     }
     g.adj = vec![Vec::new(); g.nodes.len()];
-    for (c, &state) in occ.iter().enumerate() {
-        if let FlowOcc::Two((u, su), (v, sv)) = state
-            && u != v
-        {
+    for (c, state) in occ.into_iter().enumerate() {
+        if let ColPairOcc::Two((u, su), (v, sv)) = state {
             let rel_sign = -su * sv;
             g.adj[u].push(FlowEdge {
                 neighbor: v,
@@ -729,9 +663,8 @@ fn build_flow_adjacency(
 }
 
 fn assign_components(g: &mut McfGraph) {
-    let mut visited = vec![false; g.nodes.len()];
-    let mut queue = Vec::with_capacity(64);
-    let mut comp_id = 0usize;
+    let (mut visited, mut queue, mut comp_id) =
+        (vec![false; g.nodes.len()], Vec::with_capacity(64), 0usize);
     for start in 0..g.nodes.len() {
         if visited[start] {
             continue;

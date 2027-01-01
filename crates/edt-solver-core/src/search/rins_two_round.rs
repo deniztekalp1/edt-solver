@@ -4,19 +4,16 @@
 //! incumbent projection through `PresolveMap::project_to_reduced`, deterministic
 //! per-round work caps, no recursive sub-MIPs, and strict original-space verification.
 
-use crate::index::NodeId;
-use crate::problem::VarType;
 use crate::search::BOUND_TOL;
 use crate::search::heur_schedule::{SubMipOutcome, budget_skip_outcome, fixing_rate_pct};
-
 use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::root_heuristics::{RootSubMipSpec, run_root_submip_spec};
 use crate::search::submip::{
-    MAX_COMPACT_NNZ, SubMipBudgetMode, SubMipCaps, SubMipReq, can_scan_neighborhood,
-    compact_submip_for_parent, is_large_parent, large_parent_lp_cap, large_parent_passes_screen,
-    rins_caps, solve_compact_submip,
+    MAX_COMPACT_NNZ, SubMipBudgetMode, SubMipReq, can_scan_neighborhood, compact_submip_for_parent,
+    det_tie_hash, is_int_var, is_large_parent, large_parent_lp_cap, large_parent_passes_screen,
+    rins_caps, solve_built_submip,
 };
-use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic_outcome};
-use crate::stats::{HeurOutcome, HeurPhase, LpTelemetry};
+use crate::stats::{HeurOutcome, LpTelemetry};
 use crate::toggles::Component;
 use serde::{Deserialize, Serialize};
 
@@ -129,23 +126,10 @@ struct IntCand {
     is_support: bool,
 }
 
-#[inline]
-fn det_sample_hash(seed: u64, col: usize) -> u64 {
-    let mut z = seed
-        .wrapping_add((col as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .wrapping_add(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
-}
-
 fn collect_int_cands(req: &SubMipReq<'_>, red_inc: &[f64], disagreement_tol: f64) -> Vec<IntCand> {
-    let n = req.reduced.num_vars();
     let mut cands = Vec::new();
-    for j in 0..n {
-        if !matches!(
-            req.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) || (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
+    for j in 0..req.reduced.num_vars() {
+        if !is_int_var(req.reduced.vars[j].var_type) || (req.cur_ub[j] - req.cur_lb[j]) <= BOUND_TOL
         {
             continue;
         }
@@ -153,12 +137,12 @@ fn collect_int_cands(req: &SubMipReq<'_>, red_inc: &[f64], disagreement_tol: f64
         let in_bounds = inc_val.is_finite()
             && inc_val >= req.cur_lb[j] - BOUND_TOL
             && inc_val <= req.cur_ub[j] + BOUND_TOL;
-        let diff = if j < req.lp_primal.len() && req.lp_primal[j].is_finite() && inc_val.is_finite()
-        {
-            (req.lp_primal[j] - inc_val).abs()
-        } else {
-            f64::INFINITY
-        };
+        let diff = req
+            .lp_primal
+            .get(j)
+            .copied()
+            .filter(|x| x.is_finite() && inc_val.is_finite())
+            .map_or(f64::INFINITY, |x| (x - inc_val).abs());
         cands.push(IntCand {
             col: j,
             inc_val,
@@ -177,13 +161,8 @@ fn apply_policy_fixings(
     cur_lb: &[f64],
     cur_ub: &[f64],
 ) -> (Vec<f64>, Vec<f64>, usize) {
-    let mut sub_lb = cur_lb.to_vec();
-    let mut sub_ub = cur_ub.to_vec();
-    let mut fixed_cnt = 0usize;
-    for c in cands {
-        if !c.in_bounds {
-            continue;
-        }
+    let (mut sub_lb, mut sub_ub, mut fixed_cnt) = (cur_lb.to_vec(), cur_ub.to_vec(), 0usize);
+    for c in cands.iter().filter(|c| c.in_bounds) {
         let free = match policy {
             RinsTwoRoundPolicy::DisagreementOnly => c.is_disagreement,
             RinsTwoRoundPolicy::DisagreementSupport => c.is_disagreement || c.is_support,
@@ -191,12 +170,11 @@ fn apply_policy_fixings(
                 c.is_disagreement
                     || c.is_support
                     || (sample_pct > 0
-                        && (det_sample_hash(round_seed, c.col) % 100) < u64::from(sample_pct))
+                        && (det_tie_hash(round_seed, c.col) % 100) < u64::from(sample_pct))
             }
         };
         if !free {
-            sub_lb[c.col] = c.inc_val;
-            sub_ub[c.col] = c.inc_val;
+            (sub_lb[c.col], sub_ub[c.col]) = (c.inc_val, c.inc_val);
             fixed_cnt += 1;
         }
     }
@@ -210,13 +188,11 @@ fn select_bounds_with_guard(
     cur_lb: &[f64],
     cur_ub: &[f64],
 ) -> (Vec<f64>, Vec<f64>, usize) {
-    let total_ints = cands.len();
     let max_free_pct = usize::from(cfg.max_free_frac_pct.min(100));
-    let (sub_lb, sub_ub, fixed_cnt) =
-        apply_policy_fixings(cands, cfg.policy, round_seed, cur_lb, cur_ub);
-    let free_ints = total_ints.saturating_sub(fixed_cnt);
+    let res = apply_policy_fixings(cands, cfg.policy, round_seed, cur_lb, cur_ub);
+    let free_ints = cands.len().saturating_sub(res.2);
     if !matches!(cfg.policy, RinsTwoRoundPolicy::DisagreementOnly)
-        && free_ints.saturating_mul(100) > total_ints.saturating_mul(max_free_pct)
+        && free_ints.saturating_mul(100) > cands.len().saturating_mul(max_free_pct)
     {
         return apply_policy_fixings(
             cands,
@@ -226,7 +202,7 @@ fn select_bounds_with_guard(
             cur_ub,
         );
     }
-    (sub_lb, sub_ub, fixed_cnt)
+    res
 }
 
 struct CompactRinsBuild {
@@ -245,40 +221,34 @@ fn build_rins_two_round_compact(
     diag: &mut RinsRoundDiag,
     history: &NeighborhoodHistory,
 ) -> Result<CompactRinsBuild, HeurOutcome> {
+    let skip = |d: &mut RinsRoundDiag, reason: &str, out: HeurOutcome| {
+        d.skip_reason = Some(reason.to_string());
+        Err(out)
+    };
     let cands = collect_int_cands(req, red_inc, cfg.disagreement_tol);
     let total_ints = cands.len();
     diag.total_ints = total_ints;
     if total_ints < 4 {
-        diag.skip_reason = Some("too_few_ints".to_string());
-        return Err(HeurOutcome::SkippedNoDisagreement);
+        return skip(diag, "too_few_ints", HeurOutcome::SkippedNoDisagreement);
     }
-
     let (sub_lb, sub_ub, fixed_ints) =
         select_bounds_with_guard(&cands, cfg, req.seed, req.cur_lb, req.cur_ub);
     if history.contains(&sub_lb, &sub_ub) {
-        diag.skip_reason = Some("already_exhausted".to_string());
-        return Err(HeurOutcome::AlreadyExhausted);
+        return skip(diag, "already_exhausted", HeurOutcome::AlreadyExhausted);
     }
     let free_ints = total_ints.saturating_sub(fixed_ints);
-    diag.fixed_ints = fixed_ints;
-    diag.free_ints = free_ints;
-
+    (diag.fixed_ints, diag.free_ints) = (fixed_ints, free_ints);
     if free_ints < 2 {
-        diag.skip_reason = Some("too_few_free".to_string());
-        return Err(HeurOutcome::SkippedNoDisagreement);
+        return skip(diag, "too_few_free", HeurOutcome::SkippedNoDisagreement);
     }
     let max_free_pct = usize::from(cfg.max_free_frac_pct.min(100));
     if fixed_ints == 0 || free_ints.saturating_mul(100) > total_ints.saturating_mul(max_free_pct) {
-        diag.skip_reason = Some("too_many_free".to_string());
-        return Err(HeurOutcome::SkippedNoDisagreement);
+        return skip(diag, "too_many_free", HeurOutcome::SkippedNoDisagreement);
     }
-
     let (max_vars, max_rows) = rins_caps(total_ints, fixed_ints);
     if large_parent && !large_parent_passes_screen(total_ints, fixed_ints, max_vars) {
-        diag.skip_reason = Some("large_parent_screen".to_string());
-        return Err(HeurOutcome::CompactCapExceeded);
+        return skip(diag, "large_parent_screen", HeurOutcome::CompactCapExceeded);
     }
-
     crate::work::add(req.reduced.num_nnz().max(1) as u64);
     let compact = match compact_submip_for_parent(
         req.reduced,
@@ -289,18 +259,15 @@ fn build_rins_two_round_compact(
         large_parent,
     ) {
         Ok(c) => c,
-        Err(outcome) => {
-            diag.skip_reason = Some("compact_failed".to_string());
-            return Err(outcome);
-        }
+        Err(outcome) => return skip(diag, "compact_failed", outcome),
     };
-
-    diag.compact_vars = compact.mip.num_vars();
-    diag.compact_rows = compact.mip.num_rows();
-    diag.compact_nnz = compact.mip.num_nnz();
+    (diag.compact_vars, diag.compact_rows, diag.compact_nnz) = (
+        compact.mip.num_vars(),
+        compact.mip.num_rows(),
+        compact.mip.num_nnz(),
+    );
     if diag.compact_nnz > MAX_COMPACT_NNZ {
-        diag.skip_reason = Some("compact_nnz_cap".to_string());
-        return Err(HeurOutcome::CompactCapExceeded);
+        return skip(diag, "compact_nnz_cap", HeurOutcome::CompactCapExceeded);
     }
     Ok(CompactRinsBuild {
         compact,
@@ -320,32 +287,30 @@ fn try_rins_two_round_step(
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
     let (diag, history) = progress;
+    let skip = |d: &mut RinsRoundDiag, reason: &str, out: HeurOutcome| {
+        d.skip_reason = Some(reason.to_string());
+        SubMipOutcome::skipped(out, None)
+    };
     if req.budget.is_stopped() || req.budget.lp_iters_exceeded(*lp_iters) {
-        diag.skip_reason = Some("budget".to_string());
-        return SubMipOutcome::skipped(budget_skip_outcome(req.budget, *lp_iters), None);
+        return skip(diag, "budget", budget_skip_outcome(req.budget, *lp_iters));
     }
-    let n = req.reduced.num_vars();
-    let reduced_nnz = req.reduced.num_nnz();
+    let (n, reduced_nnz) = (req.reduced.num_vars(), req.reduced.num_nnz());
     if !can_scan_neighborhood(n, reduced_nnz) {
-        diag.skip_reason = Some("scan_too_large".to_string());
-        return SubMipOutcome::skipped(HeurOutcome::CompactCapExceeded, None);
+        return skip(diag, "scan_too_large", HeurOutcome::CompactCapExceeded);
     }
     crate::work::add(n.saturating_add(reduced_nnz).max(1) as u64);
 
     let Some(red_inc) = req.map.project_to_reduced(inc_orig_sol) else {
-        diag.skip_reason = Some("project_failed".to_string());
-        return SubMipOutcome::skipped(HeurOutcome::NoSolution, None);
+        return skip(diag, "project_failed", HeurOutcome::NoSolution);
     };
     if red_inc.len() != n {
-        diag.skip_reason = Some("project_len_mismatch".to_string());
-        return SubMipOutcome::skipped(HeurOutcome::NoSolution, None);
+        return skip(diag, "project_len_mismatch", HeurOutcome::NoSolution);
     }
 
     let large_parent = is_large_parent(n, reduced_nnz);
     let lp_cap_override = if large_parent {
         let Some(cap) = large_parent_lp_cap(req.budget, *lp_iters) else {
-            diag.skip_reason = Some("large_parent_lp_cap".to_string());
-            return SubMipOutcome::skipped(HeurOutcome::LpIterLimit, None);
+            return skip(diag, "large_parent_lp_cap", HeurOutcome::LpIterLimit);
         };
         Some(cap)
     } else {
@@ -363,23 +328,15 @@ fn try_rins_two_round_step(
         }
     };
     let fix_pct = fixing_rate_pct(diag.fixed_ints, diag.total_ints);
-
-    let mut sub_req = *req;
-    let (eff_nodes, local_lp_cap) = crate::search::submip::effective_submip_limits(
+    let (result, _) = solve_built_submip(
         req,
-        diag.compact_vars,
-        diag.compact_nnz,
-        lp_cap_override,
-        false,
+        &built.compact,
+        (built.max_vars, built.max_rows),
+        fix_pct,
+        (lp_cap_override, false),
+        lp_iters,
+        lp_tel,
     );
-    sub_req.max_nodes = eff_nodes;
-    let caps = SubMipCaps {
-        max_vars: built.max_vars,
-        max_rows: built.max_rows,
-        local_lp_iter_cap: Some(local_lp_cap),
-    };
-
-    let result = solve_compact_submip(&sub_req, &built.compact, caps, fix_pct, lp_iters, lp_tel);
     if matches!(
         result.termination,
         Some(crate::stats::SolveStatus::Optimal | crate::stats::SolveStatus::Infeasible)
@@ -390,20 +347,16 @@ fn try_rins_two_round_step(
 }
 
 fn should_continue_round2(cfg: RinsTwoRoundConfig, improved: bool, diag: &RinsRoundDiag) -> bool {
-    if improved {
-        return true;
-    }
-    if !cfg.retry_on_miss {
-        return false;
-    }
-    match diag.skip_reason.as_deref() {
-        None => true,
-        Some("compact_failed") => matches!(
-            cfg.policy,
-            RinsTwoRoundPolicy::DisagreementSupportSample { .. }
-        ),
-        _ => false,
-    }
+    improved
+        || (cfg.retry_on_miss
+            && match diag.skip_reason.as_deref() {
+                None => true,
+                Some("compact_failed") => matches!(
+                    cfg.policy,
+                    RinsTwoRoundPolicy::DisagreementSupportSample { .. }
+                ),
+                _ => false,
+            })
 }
 
 fn exec_rins_two_round_iter(
@@ -430,61 +383,25 @@ fn exec_rins_two_round_iter(
         .seed
         .wrapping_add(1_709)
         .wrapping_add(u64::from(round).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let round_budget = env
-        .budget
-        .sub_budget_with_work(f64::INFINITY, cfg.round_work_cap);
-    let src = if round == 0 {
-        "root:rins_two_round:r1"
-    } else {
-        "root:rins_two_round:r2"
+    let spec = RootSubMipSpec {
+        comp: Component::RinsSubmip,
+        src: if round == 0 {
+            "root:rins_two_round:r1"
+        } else {
+            "root:rins_two_round:r2"
+        },
+        dual: parent_dual.is_finite().then_some(parent_dual),
+        lp_primal,
+        lp_reduced_costs: None,
+        max_nodes: cfg.max_nodes,
+        budget_mode: SubMipBudgetMode::Standard,
+        seed: round_seed,
+        work_cap: cfg.round_work_cap,
+        use_primal_cutoff: true,
     };
-    let mut sub_lp = LpTelemetry::default();
-    let hctx = HeurRecordCtx::root(
-        HeurPhase::RootPostCut,
-        st.inc.orig_obj(),
-        parent_dual.is_finite().then_some(parent_dual),
-    );
-    let primal_cutoff = st.inc.orig_obj();
-    let result = {
-        let _work_guard = crate::work::WorkStopGuard::new(cfg.round_work_cap);
-        run_recorded_submip_heuristic_outcome(
-            Component::RinsSubmip,
-            true,
-            hctx,
-            &mut st.metrics,
-            |iters| {
-                let req = SubMipReq {
-                    orig_problem: env.orig_problem,
-                    reduced: &st.reduced,
-                    map: &st.map,
-                    cur_lb: &iter.lp.col_lb,
-                    cur_ub: &iter.lp.col_ub,
-                    lp_primal,
-                    lp_reduced_costs: None,
-                    max_nodes: cfg.max_nodes,
-                    max_lp_iters: None,
-                    budget_mode: SubMipBudgetMode::Standard,
-                    budget: round_budget,
-                    seed: round_seed,
-                    toggles: &env.config.toggles,
-                    root_lp_iters: iter.root_lp_iters,
-                    primal_cutoff,
-                };
-                try_rins_two_round_step(
-                    &req,
-                    &inc_sol,
-                    cfg,
-                    (&mut diag, history),
-                    iters,
-                    &mut sub_lp,
-                )
-            },
-            |sol| {
-                st.inc
-                    .try_accept_obj(env.orig_problem, sol, NodeId(0), src, env.budget, st.trace)
-            },
-        )
-    };
+    let result = run_root_submip_spec(env, st, iter, spec, |req, iters, sub_lp| {
+        try_rins_two_round_step(req, &inc_sol, cfg, (&mut diag, history), iters, sub_lp)
+    });
     if env
         .config
         .toggles
@@ -494,11 +411,9 @@ fn exec_rins_two_round_iter(
             .rins_fix_adapter
             .record_outcome(result.outcome, result.fixing_rate_pct);
     }
-    let improved = result.improved;
-    st.metrics.telemetry.lp.merge(&sub_lp);
     diag.work_used = crate::work::current().saturating_sub(work_before);
-    diag.accepted_obj = improved.then(|| st.inc.orig_obj()).flatten();
-    (improved, diag)
+    diag.accepted_obj = result.improved.then(|| st.inc.orig_obj()).flatten();
+    (result.improved, diag)
 }
 
 pub(super) fn run_root_rins_two_round(
@@ -512,10 +427,9 @@ pub(super) fn run_root_rins_two_round(
         || iter.aux.rins.strict_tried
         || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
+        || !st.inc.has_verified_solution()
+        || st.inc.bound_fathoms(st.dual.min_dual)
     {
-        return;
-    }
-    if !st.inc.has_verified_solution() || st.inc.bound_fathoms(st.dual.min_dual) {
         return;
     }
     iter.aux.rins.strict_tried = true;
@@ -529,12 +443,13 @@ pub(super) fn run_root_rins_two_round(
 
     let mut history = NeighborhoodHistory::default();
     for round in 0..2u8 {
-        let rem_dispatch = dispatch_deadline.saturating_sub(crate::work::current());
-        cfg.round_work_cap = iter.aux.rins.remaining.min(rem_dispatch);
-        if cfg.round_work_cap == 0 || env.budget.is_stopped() {
-            break;
-        }
-        if !st.inc.has_verified_solution()
+        cfg.round_work_cap = iter
+            .aux
+            .rins
+            .remaining
+            .min(dispatch_deadline.saturating_sub(crate::work::current()));
+        if cfg.round_work_cap == 0
+            || !st.inc.has_verified_solution()
             || st.inc.bound_fathoms(st.dual.min_dual)
             || env.budget.is_stopped()
             || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -607,7 +522,7 @@ mod tests {
         use crate::budget::Budget;
         use crate::index::ColIdx;
         use crate::presolve::PresolveMap;
-        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, Variable};
+        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
         use crate::stats::SolveStatus;
         use crate::toggles::SolverToggles;
 
