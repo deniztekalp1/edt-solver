@@ -66,46 +66,82 @@ impl Timer {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct WallDeadline {
+    limit_s: f64,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClockMode {
+    Deterministic,
+    WallClock(Option<WallDeadline>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CountCap {
+    Unlimited,
+    Max(u64),
+}
+
+impl CountCap {
+    #[inline]
+    const fn from_opt(v: Option<u64>) -> Self {
+        match v {
+            Some(lim) => Self::Max(lim),
+            None => Self::Unlimited,
+        }
+    }
+
+    #[inline]
+    const fn as_opt(self) -> Option<u64> {
+        match self {
+            Self::Unlimited => None,
+            Self::Max(lim) => Some(lim),
+        }
+    }
+
+    #[inline]
+    const fn exceeded(self, used: u64) -> bool {
+        match self {
+            Self::Unlimited => false,
+            Self::Max(lim) => used >= lim,
+        }
+    }
+
+    #[inline]
+    fn tighten(self, cap: u64) -> Self {
+        match self {
+            Self::Unlimited => Self::Max(cap),
+            Self::Max(existing) => Self::Max(existing.min(cap)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct Budget {
-    deterministic: bool,
+    clock: ClockMode,
     started_at: Instant,
-    deadline: Option<Instant>,
-    time_limit_s: Option<f64>,
-    node_limit: Option<u64>,
-    lp_iter_limit: Option<u64>,
-    work_limit: Option<u64>,
     clock_scale: f64,
+    nodes: CountCap,
+    lp_iters: CountCap,
+    work: CountCap,
 }
 
 impl Budget {
     #[must_use]
     pub fn wall_clock(time_limit_s: f64) -> Self {
-        let now = Instant::now();
-        let finite = finite_secs(time_limit_s);
-        let deadline = finite.and_then(|s| finite_deadline(now, s, 1.0));
-        Self {
-            deterministic: false,
-            started_at: now,
-            deadline,
-            time_limit_s: finite,
-            node_limit: None,
-            lp_iter_limit: None,
-            work_limit: None,
-            clock_scale: 1.0,
-        }
+        Self::from_config(false, time_limit_s, None, None)
     }
 
     #[must_use]
     pub fn deterministic(node_limit: Option<u64>, lp_iter_limit: Option<u64>) -> Self {
         Self {
-            deterministic: true,
+            clock: ClockMode::Deterministic,
             started_at: Instant::now(),
-            deadline: None,
-            time_limit_s: None,
-            node_limit,
-            lp_iter_limit,
-            work_limit: None,
             clock_scale: 1.0,
+            nodes: CountCap::from_opt(node_limit),
+            lp_iters: CountCap::from_opt(lp_iter_limit),
+            work: CountCap::Unlimited,
         }
     }
 
@@ -117,41 +153,33 @@ impl Budget {
         lp_iter_limit: Option<u64>,
     ) -> Self {
         let now = Instant::now();
-        let finite = if deterministic {
-            None
+        let clock = if deterministic {
+            ClockMode::Deterministic
         } else {
-            finite_secs(time_limit_s)
+            let wd = finite_secs(time_limit_s).and_then(|limit_s| {
+                finite_deadline(now, limit_s, 1.0)
+                    .map(|deadline| WallDeadline { limit_s, deadline })
+            });
+            ClockMode::WallClock(wd)
         };
-        let deadline = finite.and_then(|s| finite_deadline(now, s, 1.0));
         Self {
-            deterministic,
+            clock,
             started_at: now,
-            deadline,
-            time_limit_s: finite,
-            node_limit,
-            lp_iter_limit,
-            work_limit: None,
             clock_scale: 1.0,
+            nodes: CountCap::from_opt(node_limit),
+            lp_iters: CountCap::from_opt(lp_iter_limit),
+            work: CountCap::Unlimited,
         }
     }
 
     #[must_use]
     pub fn unbounded() -> Self {
-        Self {
-            deterministic: true,
-            started_at: Instant::now(),
-            deadline: None,
-            time_limit_s: None,
-            node_limit: None,
-            lp_iter_limit: None,
-            work_limit: None,
-            clock_scale: 1.0,
-        }
+        Self::deterministic(None, None)
     }
 
     #[must_use]
     pub const fn with_work_limit(mut self, work_limit: Option<u64>) -> Self {
-        self.work_limit = work_limit;
+        self.work = CountCap::from_opt(work_limit);
         self
     }
 
@@ -159,25 +187,22 @@ impl Budget {
     pub fn with_clock_scale(mut self, clock_scale: f64) -> Self {
         let scale = sanitize_clock_scale(clock_scale);
         self.clock_scale = scale;
-        if !self.deterministic {
-            self.deadline = self
-                .time_limit_s
-                .and_then(|s| finite_deadline(self.started_at, s, scale));
+        if let ClockMode::WallClock(Some(wd)) = self.clock {
+            let updated = finite_deadline(self.started_at, wd.limit_s, scale)
+                .map(|deadline| WallDeadline { deadline, ..wd });
+            self.clock = ClockMode::WallClock(updated);
         }
         self
     }
 
     #[must_use]
     pub const fn is_deterministic(&self) -> bool {
-        self.deterministic
+        matches!(self.clock, ClockMode::Deterministic)
     }
 
     #[must_use]
     pub fn is_work_exceeded(&self) -> bool {
-        crate::work::stop_reached()
-            || self
-                .work_limit
-                .is_some_and(|lim| crate::work::current() >= lim)
+        crate::work::stop_reached() || self.work.exceeded(crate::work::current())
     }
 
     #[must_use]
@@ -185,10 +210,10 @@ impl Budget {
         if is_interrupted() || self.is_work_exceeded() {
             return true;
         }
-        if self.deterministic {
-            return false;
+        match self.clock {
+            ClockMode::Deterministic | ClockMode::WallClock(None) => false,
+            ClockMode::WallClock(Some(wd)) => Instant::now() >= wd.deadline,
         }
-        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     #[must_use]
@@ -201,12 +226,14 @@ impl Budget {
         if is_interrupted() || self.is_work_exceeded() {
             return 0.0;
         }
-        if self.deterministic {
-            return f64::INFINITY;
-        }
-        match self.deadline {
-            Some(d) => d.saturating_duration_since(Instant::now()).as_secs_f64() * self.clock_scale,
-            None => f64::INFINITY,
+        match self.clock {
+            ClockMode::Deterministic | ClockMode::WallClock(None) => f64::INFINITY,
+            ClockMode::WallClock(Some(wd)) => {
+                wd.deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    * self.clock_scale
+            }
         }
     }
 
@@ -226,7 +253,7 @@ impl Budget {
 
     #[must_use]
     pub fn elapsed_fraction(&self, total_budget_s: f64) -> f64 {
-        if self.deterministic || !total_budget_s.is_finite() || total_budget_s <= 0.0 {
+        if self.is_deterministic() || !total_budget_s.is_finite() || total_budget_s <= 0.0 {
             return 0.0;
         }
         (self.elapsed_secs() / total_budget_s).clamp(0.0, 1.0)
@@ -235,39 +262,30 @@ impl Budget {
     #[must_use]
     pub fn sub_budget(&self, max_secs: f64) -> Self {
         let now = Instant::now();
-        if self.deterministic {
-            return Self {
-                deterministic: true,
-                started_at: now,
-                deadline: None,
-                time_limit_s: None,
-                node_limit: self.node_limit,
-                lp_iter_limit: self.lp_iter_limit,
-                work_limit: self.work_limit,
-                clock_scale: self.clock_scale,
-            };
-        }
-        let local_secs = finite_secs(max_secs);
-        let local = local_secs.and_then(|s| finite_deadline(now, s, self.clock_scale));
-        let deadline = match (self.deadline, local) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let eff_secs = match (self.time_limit_s, local_secs) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let clock = match self.clock {
+            ClockMode::Deterministic => ClockMode::Deterministic,
+            ClockMode::WallClock(parent) => {
+                let local = finite_secs(max_secs).and_then(|limit_s| {
+                    finite_deadline(now, limit_s, self.clock_scale)
+                        .map(|deadline| WallDeadline { limit_s, deadline })
+                });
+                let merged = match (parent, local) {
+                    (Some(a), Some(b)) => Some(WallDeadline {
+                        limit_s: a.limit_s.min(b.limit_s),
+                        deadline: a.deadline.min(b.deadline),
+                    }),
+                    (a, b) => a.or(b),
+                };
+                ClockMode::WallClock(merged)
+            }
         };
         Self {
-            deterministic: false,
+            clock,
             started_at: now,
-            deadline,
-            time_limit_s: eff_secs,
-            node_limit: self.node_limit,
-            lp_iter_limit: self.lp_iter_limit,
-            work_limit: self.work_limit,
             clock_scale: self.clock_scale,
+            nodes: self.nodes,
+            lp_iters: self.lp_iters,
+            work: self.work,
         }
     }
 
@@ -275,11 +293,9 @@ impl Budget {
     #[must_use]
     pub fn sub_budget_with_work(&self, max_secs: f64, max_extra_work: u64) -> Self {
         let mut sub = self.sub_budget(max_secs);
-        let cap = crate::work::current().saturating_add(max_extra_work);
-        sub.work_limit = Some(match sub.work_limit {
-            Some(existing) => existing.min(cap),
-            None => cap,
-        });
+        sub.work = sub
+            .work
+            .tighten(crate::work::current().saturating_add(max_extra_work));
         sub
     }
 
@@ -293,17 +309,15 @@ impl Budget {
         max_extra_lp: u64,
     ) -> Self {
         let mut sub = self.sub_budget(max_secs);
-        let cap = cur_lp_iters.saturating_add(max_extra_lp);
-        sub.lp_iter_limit = Some(match sub.lp_iter_limit {
-            Some(existing) => existing.min(cap),
-            None => cap,
-        });
+        sub.lp_iters = sub
+            .lp_iters
+            .tighten(cur_lp_iters.saturating_add(max_extra_lp));
         sub
     }
 
     #[must_use]
     pub fn lp_time_limit_s(&self, cap_s: f64) -> f64 {
-        if self.deterministic {
+        if self.is_deterministic() {
             return f64::INFINITY;
         }
         (self.remaining_secs().min(cap_s) / self.clock_scale).max(0.001)
@@ -311,52 +325,45 @@ impl Budget {
 
     #[must_use]
     pub const fn nodes_exceeded(&self, nodes: u64) -> bool {
-        match self.node_limit {
-            Some(lim) => nodes >= lim,
-            None => false,
-        }
+        self.nodes.exceeded(nodes)
     }
 
     #[must_use]
     pub const fn lp_iters_exceeded(&self, lp_iters: u64) -> bool {
-        match self.lp_iter_limit {
-            Some(lim) => lp_iters >= lim,
-            None => false,
-        }
+        self.lp_iters.exceeded(lp_iters)
     }
 
     #[must_use]
     pub fn remaining_lp_iters(&self, used_iters: u64, default_cap: usize) -> usize {
-        match self.lp_iter_limit {
-            Some(lim) => {
-                let rem = lim.saturating_sub(used_iters);
-                usize::try_from(rem).unwrap_or(usize::MAX).min(default_cap)
-            }
-            None => default_cap,
+        match self.lp_iters {
+            CountCap::Max(lim) => usize::try_from(lim.saturating_sub(used_iters))
+                .unwrap_or(usize::MAX)
+                .min(default_cap),
+            CountCap::Unlimited => default_cap,
         }
     }
 
     #[must_use]
     pub const fn global_remaining_lp_iters(&self, used_iters: u64) -> u64 {
-        match self.lp_iter_limit {
-            Some(lim) => lim.saturating_sub(used_iters),
-            None => u64::MAX,
+        match self.lp_iters {
+            CountCap::Max(lim) => lim.saturating_sub(used_iters),
+            CountCap::Unlimited => u64::MAX,
         }
     }
 
     #[must_use]
     pub const fn node_limit(&self) -> Option<u64> {
-        self.node_limit
+        self.nodes.as_opt()
     }
 
     #[must_use]
     pub const fn lp_iter_limit(&self) -> Option<u64> {
-        self.lp_iter_limit
+        self.lp_iters.as_opt()
     }
 
     #[must_use]
     pub const fn work_limit(&self) -> Option<u64> {
-        self.work_limit
+        self.work.as_opt()
     }
 
     #[must_use]

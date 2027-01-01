@@ -5,6 +5,15 @@ use crate::lp::{Basis, LpProblem};
 use crate::stats::CutPoolTelemetry;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CutUsageStats {
+    pub active_solves: u32,
+    pub reactivations: u32,
+    pub dual_contrib: f64,
+    pub last_slack: f64,
+    pub last_dual: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredCut {
     pub id: CutId,
@@ -15,20 +24,16 @@ pub struct StoredCut {
     pub norm: f64,
     pub scope: CutScope,
     pub location: CutLocation,
-    pub active_solves: u32,
-    pub reactivations: u32,
-    pub dual_contrib: f64,
-    pub last_slack: f64,
-    pub last_dual: f64,
+    pub stats: CutUsageStats,
     bucket_key: CutBucketKey,
 }
 
 impl StoredCut {
     #[inline]
     fn utility_per_nnz(&self) -> f64 {
-        let util = self.dual_contrib
-            + f64::from(self.active_solves) * 0.1
-            + f64::from(self.reactivations) * 0.25;
+        let util = self.stats.dual_contrib
+            + f64::from(self.stats.active_solves) * 0.1
+            + f64::from(self.stats.reactivations) * 0.25;
         util / (self.cols.len().max(1) as f64)
     }
 }
@@ -283,11 +288,7 @@ impl GlobalCutPool {
                 norm,
                 scope,
                 location,
-                active_solves: 0,
-                reactivations: 0,
-                dual_contrib: 0.0,
-                last_slack: 0.0,
-                last_dual: 0.0,
+                stats: CutUsageStats::default(),
                 bucket_key: key,
             },
         );
@@ -337,7 +338,7 @@ impl GlobalCutPool {
         }
         entry.location = CutLocation::InLp { lp_row, lp_age: 0 };
         if is_reentry {
-            entry.reactivations = entry.reactivations.saturating_add(1);
+            entry.stats.reactivations = entry.stats.reactivations.saturating_add(1);
             self.stats.pool_reentered += 1;
         }
         true
@@ -363,15 +364,15 @@ impl GlobalCutPool {
             if matches!(entry.location, CutLocation::Pooled { .. }) {
                 self.pooled_count = self.pooled_count.saturating_sub(1);
             }
-            entry.last_slack = o.slack;
-            entry.last_dual = o.dual_abs;
+            entry.stats.last_slack = o.slack;
+            entry.stats.last_dual = o.dual_abs;
             let prev_lp_age = match entry.location {
                 CutLocation::InLp { lp_age, .. } => lp_age,
                 CutLocation::Pooled { .. } => 0,
             };
             if o.is_tight {
-                entry.active_solves = entry.active_solves.saturating_add(1);
-                entry.dual_contrib += o.dual_abs;
+                entry.stats.active_solves = entry.stats.active_solves.saturating_add(1);
+                entry.stats.dual_contrib += o.dual_abs;
                 entry.location = CutLocation::InLp { lp_row, lp_age: 0 };
             } else {
                 entry.location = CutLocation::InLp {
@@ -436,7 +437,7 @@ impl GlobalCutPool {
         if lp_age < min_lp_age {
             return false;
         }
-        if protect_degenerate && entry.last_slack <= self.policy.degenerate_slack_tol {
+        if protect_degenerate && entry.stats.last_slack <= self.policy.degenerate_slack_tol {
             return false;
         }
         true

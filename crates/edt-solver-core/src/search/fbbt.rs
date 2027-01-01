@@ -81,10 +81,53 @@ impl<'a> QueueOpts<'a> {
     }
 }
 
-/// Reusable event-driven dirty-queue FBBT + conflict clause unit propagator.
-pub(super) struct FbbtWork {
+struct RowDirtyQueue {
     queue: VecDeque<usize>,
     in_queue: Vec<bool>,
+}
+
+impl RowDirtyQueue {
+    fn new(num_rows: usize) -> Self {
+        Self {
+            queue: VecDeque::with_capacity(num_rows.min(256)),
+            in_queue: vec![false; num_rows],
+        }
+    }
+
+    fn reset(&mut self, num_rows: usize) {
+        self.queue.clear();
+        self.in_queue.resize(num_rows, false);
+        self.in_queue.fill(false);
+    }
+
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.in_queue.fill(false);
+    }
+
+    fn push(&mut self, r: usize) {
+        if !self.in_queue[r] {
+            self.in_queue[r] = true;
+            self.queue.push_back(r);
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        let r = self.queue.pop_front()?;
+        self.in_queue[r] = false;
+        Some(r)
+    }
+
+    fn drain_all(&mut self) {
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
+    }
+}
+
+/// Reusable event-driven dirty-queue FBBT + conflict clause unit propagator.
+pub(super) struct FbbtWork {
+    rows: RowDirtyQueue,
     pub(super) fixed_bin_queue: VecDeque<usize>,
     pub(super) bound_change_queue: VecDeque<(usize, bool)>,
     pub(super) ext_watches: WatchState,
@@ -101,8 +144,7 @@ pub(super) struct FbbtWork {
 impl FbbtWork {
     pub(super) fn new(num_rows: usize) -> Self {
         Self {
-            queue: VecDeque::with_capacity(num_rows.min(256)),
-            in_queue: vec![false; num_rows],
+            rows: RowDirtyQueue::new(num_rows),
             fixed_bin_queue: VecDeque::with_capacity(64),
             bound_change_queue: VecDeque::with_capacity(64),
             ext_watches: WatchState::new(0),
@@ -118,29 +160,24 @@ impl FbbtWork {
     }
 
     pub(super) fn resize(&mut self, num_rows: usize) {
-        self.queue.clear();
+        self.rows.reset(num_rows);
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
-        self.in_queue.resize(num_rows, false);
-        self.in_queue.fill(false);
     }
 
     pub(super) fn enqueue_col_rows(&mut self, lp: &LpProblem, col: usize, skip_row: Option<usize>) {
-        if self.queue.len() == self.in_queue.len() {
+        if self.rows.queue.len() == self.rows.in_queue.len() {
             return;
         }
         for &r in &lp.col_rows[lp.col_starts[col]..lp.col_starts[col + 1]] {
-            if skip_row != Some(r) && !self.in_queue[r] && should_propagate_row(lp, r) {
-                self.in_queue[r] = true;
-                self.queue.push_back(r);
+            if skip_row != Some(r) && should_propagate_row(lp, r) {
+                self.rows.push(r);
             }
         }
     }
 
     pub(super) fn finish_queue(&mut self) {
-        while let Some(r) = self.queue.pop_front() {
-            self.in_queue[r] = false;
-        }
+        self.rows.drain_all();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
     }
@@ -166,14 +203,12 @@ impl FbbtWork {
         ub: &mut [f64],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        self.queue.clear();
+        self.rows.clear();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
-        self.in_queue.fill(false);
         for i in 0..lp.num_rows {
             if should_propagate_row(lp, i) {
-                self.queue.push_back(i);
-                self.in_queue[i] = true;
+                self.rows.push(i);
             }
         }
         let (store, watches) = conflicts.split_mut();
@@ -297,7 +332,7 @@ impl FbbtWork {
         changes: &[BoundChange],
         has_gen: bool,
     ) {
-        self.queue.clear();
+        self.rows.clear();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
         let dedup = changes.len() > 1;
@@ -349,7 +384,7 @@ impl FbbtWork {
         lits: &[(u32, bool)],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        self.queue.clear();
+        self.rows.clear();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
         let (store, watches) = conflicts.split_mut();
@@ -596,10 +631,9 @@ impl FbbtWork {
                 }
                 ProbePropOutcome::Feasible { tightened: t } => tightened |= t,
             }
-            let Some(i) = self.queue.pop_front() else {
+            let Some(i) = self.rows.pop() else {
                 break;
             };
-            self.in_queue[i] = false;
             pops += 1;
             if pops > budget.max_pops {
                 break;
