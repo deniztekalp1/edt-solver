@@ -4,7 +4,7 @@ use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
 use crate::search::heur_schedule::maybe_run_parallel_rins;
-use crate::search::node_lp::build_node_lp_config;
+use crate::search::node_lp::{build_node_lp_config, fathom_open_queue_from};
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, ParallelSepCandidate, RoundParams, SlotInput, SlotStep,
     SlotStepKind, StepNodeMeta, VirtualSlotOutcome, dispatch_tree_round, log_parallel_progress,
@@ -52,13 +52,10 @@ fn handle_worker_failure(
             st.metrics.lp_iters += step.iters;
             match step.kind {
                 SlotStepKind::Optimal {
-                    outcome: OptimalStepOutcome::Branched(mut sibling),
+                    outcome: OptimalStepOutcome::Branched(mut node),
                     ..
-                } => {
-                    assign_node_id(st, &mut sibling);
-                    st.push_open_node(sibling);
                 }
-                SlotStepKind::Incomplete { mut node, .. }
+                | SlotStepKind::Incomplete { mut node, .. }
                 | SlotStepKind::UnresolvedNumerical { mut node, .. } => {
                     assign_node_id(st, &mut node);
                     st.push_open_node(node);
@@ -102,11 +99,7 @@ fn pop_next_open_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
     }
     let top = st.ctrl.open_nodes.pop()?;
     if st.inc.bound_fathoms(top.dual_bound) {
-        st.record_bound_prune(BoundPruneSite::Queue, 1 + st.ctrl.open_nodes.len() as u64);
-        st.record_pruned_node_weight(top.depth);
-        while let Some(n2) = st.ctrl.open_nodes.pop() {
-            st.record_pruned_node_weight(n2.depth);
-        }
+        fathom_open_queue_from(st, top.depth);
         return None;
     }
     Some(top)
@@ -155,14 +148,10 @@ pub(super) fn run_parallel_batch_step(
         .budget
         .lp_iter_limit()
         .map(|lim| lim.saturating_sub(st.metrics.lp_iters));
-    if rem_global_lp.is_some_and(|rem| rem < 2) {
-        st.drain_carried_into_open();
-        return LoopControl::FallthroughToSerial;
-    }
     let max_rem_nodes = env.effective_node_limit.cap().map_or(usize::MAX, |c| {
         c.saturating_sub(st.ctrl.nodes_processed) as usize
     });
-    if max_rem_nodes < 2 {
+    if rem_global_lp.is_some_and(|rem| rem < 2) || max_rem_nodes < 2 {
         st.drain_carried_into_open();
         return LoopControl::FallthroughToSerial;
     }
@@ -294,23 +283,6 @@ fn step_node_id(st: &mut TreeState<'_, '_>, start_node_id: NodeId, step_idx: usi
     }
 }
 
-fn merge_cutoff_pruned_step(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    depth: u32,
-    farkas: Option<crate::search::conflict_dual::WorkerCutoffFarkas>,
-    global_infeas: &mut bool,
-) -> bool {
-    st.record_pruned_node_weight(depth);
-    st.record_bound_prune(BoundPruneSite::Other, 1);
-    if let Some(cf) = farkas
-        && st.handle_lp_infeasible_after_cutoff(env, &cf.ray, (&cf.node_lb, &cf.node_ub))
-    {
-        *global_infeas = true;
-    }
-    false
-}
-
 fn merge_single_step(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -326,19 +298,16 @@ fn merge_single_step(
     if step.recovered {
         st.metrics.telemetry.search.numerical_recoveries += 1;
     }
-    let throttled = matches!(
+    if !matches!(
         step.kind,
         SlotStepKind::Incomplete {
             budget_throttled: true,
             ..
         }
-    );
-    if !throttled {
+    ) {
         st.ctrl.nodes_processed += 1;
-        let d = step.depth as usize;
-        if d > st.metrics.telemetry.search.max_depth {
-            st.metrics.telemetry.search.max_depth = d;
-        }
+        let max_d = &mut st.metrics.telemetry.search.max_depth;
+        *max_d = (*max_d).max(step.depth as usize);
     }
 
     match step.kind {
@@ -349,7 +318,14 @@ fn merge_single_step(
             false
         }
         SlotStepKind::CutoffPruned(farkas) => {
-            merge_cutoff_pruned_step(env, st, step.depth, farkas, global_infeas)
+            st.record_pruned_node_weight(step.depth);
+            st.record_bound_prune(BoundPruneSite::Other, 1);
+            if let Some(cf) = farkas
+                && st.handle_lp_infeasible_after_cutoff(env, &cf.ray, (&cf.node_lb, &cf.node_ub))
+            {
+                *global_infeas = true;
+            }
+            false
         }
         SlotStepKind::LpInfeasible {
             node,
@@ -501,27 +477,25 @@ fn store_carried_plunge(
         st.exec.with_parallel_mut(|p| p.carry_steps[slot_idx] = 0);
         return;
     }
-    if st.ctrl.incomplete {
-        st.push_open_node(carry);
-        st.exec.with_parallel_mut(|p| p.carry_steps[slot_idx] = 0);
-        st.record_open_nodes();
-        return;
-    }
-    let cur_dual = st.current_dual_bound(Some(carry.dual_bound));
-    let mode = select_node_mode(st.inc.min_obj(), cur_dual);
     let new_steps = st
         .exec
         .parallel()
         .map_or(0, |p| p.carry_steps[slot_idx])
         .saturating_add(steps_plunged);
-    let cap = max_plunge_depth_for_mode(mode);
-    let frontier_ok = mode != NodeSelectionMode::PureBestBound
-        || within_best_bound_frontier(
-            carry.dual_bound,
-            st.ctrl.open_nodes.peek().map(|n| n.dual_bound),
+    let keep_carried = !st.ctrl.incomplete && {
+        let mode = select_node_mode(
             st.inc.min_obj(),
+            st.current_dual_bound(Some(carry.dual_bound)),
         );
-    if new_steps < cap && frontier_ok {
+        new_steps < max_plunge_depth_for_mode(mode)
+            && (mode != NodeSelectionMode::PureBestBound
+                || within_best_bound_frontier(
+                    carry.dual_bound,
+                    st.ctrl.open_nodes.peek().map(|n| n.dual_bound),
+                    st.inc.min_obj(),
+                ))
+    };
+    if keep_carried {
         st.exec.with_parallel_mut(|p| {
             p.carried_plunge[slot_idx] = Some(carry);
             p.carry_steps[slot_idx] = new_steps;

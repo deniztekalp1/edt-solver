@@ -4,7 +4,7 @@
 use crate::lp::LpProblem;
 use crate::problem::MipProblem;
 use crate::row_activity::{
-    BoundTighten, DerivedBounds, RowDirtyQueue, TightenMode, is_binary_fixed, scan,
+    BoundTighten, DerivedBounds, RowDirtyQueue, TightenMode, bump_stamp, is_binary_fixed, scan,
     tighten_var_bound,
 };
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchEntry, WatchState};
@@ -55,13 +55,17 @@ impl ProbePropOutcome {
 
     #[inline]
     pub(super) fn fold(self, tightened: &mut bool) -> bool {
-        match self {
-            Self::Infeasible => false,
-            Self::Feasible { tightened: t } => {
-                *tightened |= t;
-                true
-            }
-        }
+        *tightened |= matches!(self, Self::Feasible { tightened: true });
+        self.is_feasible()
+    }
+}
+
+#[inline]
+fn finish_prop(work: u64, tightened: Option<bool>) -> ProbePropOutcome {
+    crate::work::add(work);
+    match tightened {
+        Some(tightened) => ProbePropOutcome::Feasible { tightened },
+        None => ProbePropOutcome::Infeasible,
     }
 }
 
@@ -161,33 +165,18 @@ impl FbbtWork {
         }
     }
 
-    pub(super) fn clear_queues(&mut self) {
+    pub(super) fn finish_queue(&mut self) {
         self.rows.clear();
         self.fixed_bin_queue.clear();
         self.bound_change_queue.clear();
     }
 
-    pub(super) fn finish_queue(&mut self) {
-        self.rows.drain_all();
-        self.fixed_bin_queue.clear();
-        self.bound_change_queue.clear();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BoundOrigin {
-    Normal,
-    Cutoff,
-}
-
-impl FbbtWork {
     #[inline]
-    pub(super) fn push_trail_entry(
+    fn push_trail_entry(
         &mut self,
         col: usize,
         is_lower: bool,
         bounds: (f64, f64),
-        origin: BoundOrigin,
         reason: TrailReason,
     ) {
         self.trail.push(TrailEntry {
@@ -196,29 +185,46 @@ impl FbbtWork {
             bound: bounds.0,
             prev_bound: bounds.1,
             decision_level: 0,
-            from_cutoff: matches!(origin, BoundOrigin::Cutoff),
+            from_cutoff: matches!(reason, TrailReason::ObjectiveCutoff),
             reason,
         });
     }
 
     #[inline]
-    pub(super) fn record_bound_change(
+    fn record_bound_change(
         &mut self,
         col: usize,
         is_lower: bool,
         bounds: (f64, f64),
-        origin: BoundOrigin,
         reason: TrailReason,
         flags: (bool, QueueOpts<'_>),
     ) {
         let (has_gen, opts) = flags;
         if opts.record_trail {
-            self.push_trail_entry(col, is_lower, bounds, origin, reason);
+            self.push_trail_entry(col, is_lower, bounds, reason);
         }
         self.record_obj_col_touch(opts.obj_prop, col, is_lower);
         if has_gen {
             self.bound_change_queue.push_back((col, is_lower));
         }
+    }
+
+    #[inline]
+    pub(super) fn commit_tightened_bound(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        bounds: (&[f64], &[f64]),
+        col_side: (usize, bool),
+        val_bounds: (f64, f64),
+        reason: TrailReason,
+        flags: (bool, QueueOpts<'_>),
+    ) {
+        let (col, is_lower) = col_side;
+        self.record_bound_change(col, is_lower, val_bounds, reason, flags);
+        if is_binary_fixed(model.0.vars[col].var_type, bounds.0[col], bounds.1[col]) {
+            self.fixed_bin_queue.push_back(col);
+        }
+        self.enqueue_col_rows(model.1, col, None);
     }
 
     fn run_full_plain(
@@ -256,11 +262,9 @@ impl FbbtWork {
         ub: &mut [f64],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        self.clear_queues();
+        self.finish_queue();
         for i in 0..lp.num_rows {
-            if should_propagate_row(lp, i) {
-                self.rows.push(i);
-            }
+            self.rows.push_if(i, should_propagate_row(lp, i));
         }
         let (store, watches) = conflicts.split_mut();
         if !store.is_empty() {
@@ -284,18 +288,14 @@ impl FbbtWork {
         conflicts: &mut ConflictPool,
     ) -> bool {
         let (store, watches) = conflicts.split_mut();
-        self.propagate_from_changes_readonly(reduced, lp, (lb, ub), changes, (store, watches))
-    }
-
-    pub(super) fn propagate_from_changes_readonly(
-        &mut self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
-        bounds: (&mut [f64], &mut [f64]),
-        changes: &[BoundChange],
-        pool: (&ConflictStore, &mut WatchState),
-    ) -> bool {
-        self.propagate_from_changes_readonly_tracked((reduced, lp), bounds, changes, pool, None)
+        self.propagate_from_changes_readonly_with_trail(
+            (reduced, lp),
+            (lb, ub),
+            changes,
+            (store, watches),
+            None,
+            false,
+        )
     }
 
     pub(super) fn propagate_dirty(
@@ -341,19 +341,14 @@ impl FbbtWork {
         changes: &[BoundChange],
         has_gen: bool,
     ) {
-        self.clear_queues();
+        self.finish_queue();
         let dedup = changes.len() > 1;
         let stamp = if dedup {
             let n = reduced.vars.len();
             if self.seed_side_stamp.len() < n {
                 self.seed_side_stamp.resize(n, [0, 0]);
             }
-            self.seed_stamp = self.seed_stamp.wrapping_add(1);
-            if self.seed_stamp == 0 {
-                self.seed_side_stamp.fill([0, 0]);
-                self.seed_stamp = 1;
-            }
-            self.seed_stamp
+            bump_stamp(&mut self.seed_stamp, &mut self.seed_side_stamp, [0, 0])
         } else {
             0
         };
@@ -390,7 +385,7 @@ impl FbbtWork {
         lits: &[(u32, bool)],
         conflicts: &mut ConflictPool,
     ) -> bool {
-        self.clear_queues();
+        self.finish_queue();
         let (store, watches) = conflicts.split_mut();
         let has_gen = store.has_gen_clauses();
         for &(col_u32, val) in lits {
@@ -487,18 +482,12 @@ impl FbbtWork {
                 } else if lb[j] > d.eff_u + BOUND_TOL {
                     nu_from_rhs
                 } else {
-                    let prev = lb[j];
-                    lb[j] = d.eff_l;
-                    self.push_trail_entry(
-                        j,
-                        true,
-                        (d.eff_l, prev),
-                        BoundOrigin::Normal,
-                        TrailReason::Row {
-                            row_idx: i,
-                            from_rhs: nl_from_rhs,
-                        },
-                    );
+                    let prev = std::mem::replace(&mut lb[j], d.eff_l);
+                    let reason = TrailReason::Row {
+                        row_idx: i,
+                        from_rhs: nl_from_rhs,
+                    };
+                    self.push_trail_entry(j, true, (d.eff_l, prev), reason);
                     nu_from_rhs
                 };
                 self.trail.conflict = Some(FbbtConflict::RowActivity {
@@ -508,25 +497,18 @@ impl FbbtWork {
             }
             return ProbePropOutcome::Infeasible;
         }
-        for (imp, is_lower, new_b, from_rhs) in [
+        for (imp, is_lower, new_bound, from_rhs) in [
             (d.imp_l, true, d.eff_l, nl_from_rhs),
             (d.imp_u, false, d.eff_u, nu_from_rhs),
         ] {
             if imp {
                 let slot = if is_lower { &mut lb[j] } else { &mut ub[j] };
-                let prev = *slot;
-                *slot = new_b;
-                self.record_bound_change(
-                    j,
-                    is_lower,
-                    (new_b, prev),
-                    BoundOrigin::Normal,
-                    TrailReason::Row {
-                        row_idx: i,
-                        from_rhs,
-                    },
-                    (has_gen, opts),
-                );
+                let prev = std::mem::replace(slot, new_bound);
+                let reason = TrailReason::Row {
+                    row_idx: i,
+                    from_rhs,
+                };
+                self.record_bound_change(j, is_lower, (new_bound, prev), reason, (has_gen, opts));
             }
         }
         if is_binary_fixed(reduced.vars[j].var_type, lb[j], ub[j]) {
@@ -579,14 +561,7 @@ impl FbbtWork {
                 break;
             }
         }
-        if scanned_work > 0 {
-            crate::work::add(scanned_work);
-        }
-        if infeasible {
-            ProbePropOutcome::Infeasible
-        } else {
-            ProbePropOutcome::Feasible { tightened }
-        }
+        finish_prop(scanned_work, (!infeasible).then_some(tightened))
     }
 }
 
@@ -601,19 +576,18 @@ impl FbbtWork {
     ) -> bool {
         let (lb, ub) = bounds;
         let (uc, forbid_val, cid) = unit;
-        let (is_lower, new_bnd, slot) = if forbid_val {
+        let (is_lower, new_bound, slot) = if forbid_val {
             (false, 0.0, &mut ub[uc])
         } else {
             (true, 1.0, &mut lb[uc])
         };
-        let prev = *slot;
-        *slot = new_bnd;
+        let prev_bound = std::mem::replace(slot, new_bound);
         if lb[uc] > ub[uc] + BOUND_TOL {
             if opts.record_trail {
                 if is_lower {
-                    lb[uc] = prev;
+                    lb[uc] = prev_bound;
                 } else {
-                    ub[uc] = prev;
+                    ub[uc] = prev_bound;
                 }
                 self.trail.conflict = Some(FbbtConflict::BinaryClause { cid });
             }
@@ -622,8 +596,7 @@ impl FbbtWork {
         self.record_bound_change(
             uc,
             is_lower,
-            (new_bnd, prev),
-            BoundOrigin::Normal,
+            (new_bound, prev_bound),
             TrailReason::BinaryClause(cid),
             (store.has_gen_clauses(), opts),
         );
@@ -716,14 +689,7 @@ impl FbbtWork {
         wlist.copy_within(i.., j);
         wlist.truncate(j + (wlist.len() - i));
         watches.watches[c][slot] = wlist;
-        if work > 0 {
-            crate::work::add(work);
-        }
-        if conflict {
-            ProbePropOutcome::Infeasible
-        } else {
-            ProbePropOutcome::Feasible { tightened }
-        }
+        finish_prop(work, (!conflict).then_some(tightened))
     }
 
     pub(super) fn drain_conflict_units(
@@ -801,14 +767,7 @@ impl FbbtWork {
                 break;
             }
         }
-        if bin_work > 0 {
-            crate::work::add(bin_work);
-        }
-        if infeasible {
-            ProbePropOutcome::Infeasible
-        } else {
-            ProbePropOutcome::Feasible { tightened }
-        }
+        finish_prop(bin_work, (!infeasible).then_some(tightened))
     }
 
     fn drain_gen_clauses(
@@ -858,14 +817,7 @@ impl FbbtWork {
                 }
             }
         }
-        if gen_work > 0 {
-            crate::work::add(gen_work);
-        }
-        if infeasible {
-            ProbePropOutcome::Infeasible
-        } else {
-            ProbePropOutcome::Feasible { tightened }
-        }
+        finish_prop(gen_work, (!infeasible).then_some(tightened))
     }
 
     fn apply_gen_unit(
@@ -875,13 +827,11 @@ impl FbbtWork {
         unit: (BoundDisjLit, usize),
         opts: QueueOpts<'_>,
     ) -> ProbePropOutcome {
-        let (reduced, lp) = model;
         let (lb, ub) = bounds;
         let (ul, gid) = unit;
         let uc = ul.col as usize;
-        let var_type = reduced.vars[uc].var_type;
         match tighten_var_bound(
-            var_type,
+            model.0.vars[uc].var_type,
             ul.is_lower,
             ul.bound,
             (&mut lb[uc], &mut ub[uc]),
@@ -898,18 +848,14 @@ impl FbbtWork {
                 new_bound,
                 prev_bound,
             } => {
-                self.record_bound_change(
-                    uc,
-                    ul.is_lower,
+                self.commit_tightened_bound(
+                    model,
+                    (lb, ub),
+                    (uc, ul.is_lower),
                     (new_bound, prev_bound),
-                    BoundOrigin::Normal,
                     TrailReason::GenClause(gid),
                     (true, opts),
                 );
-                if is_binary_fixed(var_type, lb[uc], ub[uc]) {
-                    self.fixed_bin_queue.push_back(uc);
-                }
-                self.enqueue_col_rows(lp, uc, None);
                 ProbePropOutcome::Feasible { tightened: true }
             }
         }

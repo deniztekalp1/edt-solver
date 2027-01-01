@@ -9,6 +9,17 @@ pub(crate) const MAX_FINITE_BOUND: f64 = 1e14;
 
 const NORM_THRESHOLD: f64 = f64::MIN_POSITIVE * ((1u64 << 53) as f64);
 
+/// Advances a wrapping `u32` stamp counter, clearing `marks` to `zero` on wraparound.
+#[inline]
+pub fn bump_stamp<T: Copy>(cur: &mut u32, marks: &mut [T], zero: T) -> u32 {
+    *cur = cur.wrapping_add(1);
+    if *cur == 0 {
+        marks.fill(zero);
+        *cur = 1;
+    }
+    *cur
+}
+
 #[inline]
 #[must_use]
 pub const fn is_integral_var(var_type: VarType) -> bool {
@@ -185,15 +196,15 @@ impl RowActivity {
         } else {
             (a * u, a * l)
         };
-        if tmin.is_finite() {
-            self.fin_min += tmin;
-        } else {
-            self.inf_min += 1;
-        }
-        if tmax.is_finite() {
-            self.fin_max += tmax;
-        } else {
-            self.inf_max += 1;
+        for (t, fin, inf) in [
+            (tmin, &mut self.fin_min, &mut self.inf_min),
+            (tmax, &mut self.fin_max, &mut self.inf_max),
+        ] {
+            if t.is_finite() {
+                *fin += t;
+            } else {
+                *inf += 1;
+            }
         }
     }
 
@@ -329,6 +340,21 @@ impl RowActivity {
 }
 
 #[inline]
+fn scan_terms<const SKIP_ZERO: bool>(
+    terms: impl Iterator<Item = (usize, f64)>,
+    lb: &[f64],
+    ub: &[f64],
+) -> RowActivity {
+    let mut act = RowActivity::default();
+    for (j, a) in terms {
+        if !SKIP_ZERO || a != 0.0 {
+            act.add_term(a, lb[j], ub[j]);
+        }
+    }
+    act
+}
+
+#[inline]
 #[must_use]
 pub fn scan<const SKIP_ZERO: bool>(
     cols: &[usize],
@@ -336,13 +362,7 @@ pub fn scan<const SKIP_ZERO: bool>(
     lb: &[f64],
     ub: &[f64],
 ) -> RowActivity {
-    let mut act = RowActivity::default();
-    for (&j, &a) in cols.iter().zip(vals.iter()) {
-        if !SKIP_ZERO || a != 0.0 {
-            act.add_term(a, lb[j], ub[j]);
-        }
-    }
-    act
+    scan_terms::<SKIP_ZERO>(cols.iter().copied().zip(vals.iter().copied()), lb, ub)
 }
 
 #[inline]
@@ -359,14 +379,11 @@ pub fn scan_col_idx(
     lb: &[f64],
     ub: &[f64],
 ) -> RowActivity {
-    let mut act = RowActivity::default();
-    for (&col, &a) in cols.iter().zip(vals.iter()) {
-        if a != 0.0 {
-            let j = col.as_usize();
-            act.add_term(a, lb[j], ub[j]);
-        }
-    }
-    act
+    scan_terms::<true>(
+        cols.iter().map(|c| c.as_usize()).zip(vals.iter().copied()),
+        lb,
+        ub,
+    )
 }
 
 /// Computes implied tightened `(new_lb, new_ub)` from a single row coefficient `a`.
@@ -391,63 +408,6 @@ pub fn implied_var_bounds(
         (cur_l, cur_u),
     )
     .map(|d| (d.eff_l, d.eff_u))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ImpliedBound {
-    Lower(f64),
-    Upper(f64),
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MinRowActivity {
-    pub fin_min: f64,
-    pub inf_min: u32,
-}
-
-impl MinRowActivity {
-    #[inline]
-    pub fn add_term(&mut self, a: f64, l: f64, u: f64) {
-        if a == 0.0 {
-            return;
-        }
-        let term = if a > 0.0 { a * l } else { a * u };
-        if term.is_finite() {
-            self.fin_min += term;
-        } else {
-            self.inf_min += 1;
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn scan_u32(cols: &[u32], vals: &[f64], lb: &[f64], ub: &[f64]) -> Self {
-        let mut act = Self::default();
-        for (&j, &a) in cols.iter().zip(vals.iter()) {
-            let col = j as usize;
-            act.add_term(a, lb[col], ub[col]);
-        }
-        act
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn min_without(self, a: f64, l: f64, u: f64) -> Option<f64> {
-        let term = if a > 0.0 { a * l } else { a * u };
-        activity_without(self.fin_min, self.inf_min, term)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn implied_from_rhs(self, rhs: f64, a: f64, l: f64, u: f64) -> Option<ImpliedBound> {
-        let rest = self.min_without(a, l, u)?;
-        let raw = (rhs - rest) / a;
-        raw.is_finite().then_some(if a < 0.0 {
-            ImpliedBound::Lower(raw)
-        } else {
-            ImpliedBound::Upper(raw)
-        })
-    }
 }
 
 const CONSERVATIVE_SCREEN_TOL: f64 = 1e-5;
@@ -508,8 +468,9 @@ impl RowDirtyQueue {
     }
 
     pub fn clear(&mut self) {
-        self.queue.clear();
-        self.in_queue.fill(false);
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
     }
 
     #[inline]
@@ -538,12 +499,6 @@ impl RowDirtyQueue {
         let r = self.queue.pop_front()?;
         self.in_queue[r] = false;
         Some(r)
-    }
-
-    pub fn drain_all(&mut self) {
-        while let Some(r) = self.queue.pop_front() {
-            self.in_queue[r] = false;
-        }
     }
 }
 
@@ -776,38 +731,6 @@ mod tests {
         let lp_act = scan::<false>(&cols, &vals, &lb, &ub);
         assert_eq!(lp_act.inf_min, 1);
         assert_eq!(lp_act.inf_max, 1);
-    }
-
-    #[test]
-    fn one_sided_min_activity_matches_two_sided_rhs_derivation() {
-        let cols_u32 = [0u32, 1, 2, 3];
-        let cols_usize = [0usize, 1, 2, 3];
-        let vals = [3.0, -2.0, 5.0, 0.0];
-        let lb = [0.0, 1.0, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let ub = [4.0, 6.0, 2.0, f64::INFINITY];
-        let rhs = 7.0;
-
-        let min_act = MinRowActivity::scan_u32(&cols_u32, &vals, &lb, &ub);
-        let full_act = scan::<true>(&cols_usize, &vals, &lb, &ub);
-        assert_eq!(min_act.inf_min, full_act.inf_min);
-        assert!((min_act.fin_min - full_act.fin_min).abs() < 1e-12);
-
-        for (&j, &a) in cols_usize[..3].iter().zip(vals[..3].iter()) {
-            assert_eq!(
-                min_act.min_without(a, lb[j], ub[j]),
-                full_act.min_without(a, lb[j], ub[j])
-            );
-            let derived = full_act.derive(None, Some(rhs), a, lb[j], ub[j]);
-            match min_act.implied_from_rhs(rhs, a, lb[j], ub[j]) {
-                Some(ImpliedBound::Lower(raw)) => {
-                    assert!((derived.0 - lb[j].max(raw)).abs() < 1e-12);
-                }
-                Some(ImpliedBound::Upper(raw)) => {
-                    assert!((derived.1 - ub[j].min(raw)).abs() < 1e-12);
-                }
-                None => assert_eq!(derived, (lb[j], ub[j])),
-            }
-        }
     }
 
     #[test]

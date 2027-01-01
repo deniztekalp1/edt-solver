@@ -1,4 +1,3 @@
-use crate::cuts::RootCutCache;
 use crate::cuts::dual_archive::{RootDualArchive, apply_archived_root_rc_to_bounds};
 use crate::index::ColIdx;
 use crate::index::NodeId;
@@ -11,22 +10,20 @@ use crate::problem::VarType;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
+use crate::search::node_lp::clamp_cutoff_dual;
 use crate::search::restart::can_safely_restart;
 use crate::search::root::{
     RootCutDualState, RootEnv, RootIterData, RootModel, RootReductionBudget, RootState,
-    paranoia_check_root_state,
+    paranoia_check_root_state, strictly_better_debug_sol,
 };
 use crate::search::root_lp::finish_root_infeasible;
 use crate::search::root_rc::{RestartAction, apply_root_restart_model};
 use crate::search::submip::FixRateAdapter;
 use crate::search::symmetry::{SymmetryData, detect_and_apply_root_symmetry};
 use crate::search::symmetry_orbitope::try_root_symmetry_represolve;
-use crate::search::telemetry::IncumbentTracker;
-use crate::search::telemetry::SearchMetrics;
-use crate::search::types::detect_exact_obj_lattice;
+use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
 use crate::search::types::{SearchOutput, round_min_dual, to_min_obj};
-use crate::search::{BOUND_TOL, MAX_ROOT_RESTARTS};
-use crate::search::{TreeEnv, TreeState};
+use crate::search::{BOUND_TOL, MAX_ROOT_RESTARTS, TreeEnv, TreeState};
 use crate::stats::TraceEvent;
 use crate::toggles::Component;
 use crate::trace_log::TraceLog;
@@ -41,29 +38,7 @@ pub(super) struct RootFixCounts {
     pub(super) bounds_tightened: usize,
 }
 
-#[derive(Clone, Copy)]
-struct RestartThreshold {
-    min_vars: usize,
-    all_denom: usize,
-    min_ints: usize,
-    int_denom: usize,
-}
-
 const EXPENSIVE_ROOT_LP_WORK: u64 = 100_000_000;
-
-const INITIAL_RESTART_THRESHOLD: RestartThreshold = RestartThreshold {
-    min_vars: 16,
-    all_denom: 10,
-    min_ints: 32,
-    int_denom: 8,
-};
-
-const SUBSEQUENT_RESTART_THRESHOLD: RestartThreshold = RestartThreshold {
-    min_vars: 32,
-    all_denom: 10,
-    min_ints: 32,
-    int_denom: 10,
-};
 
 #[inline]
 pub(super) fn is_var_fixed(lb: f64, ub: f64) -> bool {
@@ -123,16 +98,12 @@ pub(super) const fn should_trigger_root_restart(
             && counts.all_fixed.saturating_mul(20)
                 >= counts.initial_unfixed_vars.saturating_mul(3);
     }
-    let t = if restart_idx == 0 {
-        INITIAL_RESTART_THRESHOLD
-    } else {
-        SUBSEQUENT_RESTART_THRESHOLD
-    };
-    let frac_all = counts.all_fixed >= t.min_vars
-        && counts.all_fixed.saturating_mul(t.all_denom) >= counts.initial_unfixed_vars;
-    let frac_int = counts.int_fixed >= t.min_ints
+    let (min_vars, int_denom) = if restart_idx == 0 { (16, 8) } else { (32, 10) };
+    let frac_all = counts.all_fixed >= min_vars
+        && counts.all_fixed.saturating_mul(10) >= counts.initial_unfixed_vars;
+    let frac_int = counts.int_fixed >= 32
         && counts.initial_unfixed_ints > 0
-        && counts.int_fixed.saturating_mul(t.int_denom) >= counts.initial_unfixed_ints;
+        && counts.int_fixed.saturating_mul(int_denom) >= counts.initial_unfixed_ints;
     frac_all || frac_int || has_substantial_initial_tightening(counts, restart_idx, root_lp_work)
 }
 
@@ -215,10 +186,7 @@ pub(super) fn record_post_cut_root_bound(
         ),
         env.obj_is_integral,
     );
-    let valid_min_dual = match (restart_idx > 0, st.inc.min_obj()) {
-        (true, Some(bm)) => this_min_dual.min(bm),
-        _ => this_min_dual,
-    };
+    let valid_min_dual = clamp_cutoff_dual(this_min_dual, restart_idx > 0, st.inc.min_obj());
     st.dual.min_dual = st.dual.min_dual.max(valid_min_dual);
     paranoia_check_root_state(env, st, &iter.lp, true, "root_after_cuts");
 
@@ -252,10 +220,7 @@ pub(super) fn record_root_bound_after_cuts(
         return;
     }
     let sense = env.orig_problem.obj_sense;
-    let cand_min = match st.inc.min_obj() {
-        Some(bm) => to_min_obj(sense, obj_value).min(bm),
-        None => to_min_obj(sense, obj_value),
-    };
+    let cand_min = clamp_cutoff_dual(to_min_obj(sense, obj_value), true, st.inc.min_obj());
     let prev_min = st
         .metrics
         .telemetry
@@ -267,6 +232,43 @@ pub(super) fn record_root_bound_after_cuts(
     }
 }
 
+fn run_represolve_with_bounds(
+    cfg_parts: (
+        &crate::problem::MipProblem,
+        &crate::toggles::SolverToggles,
+        crate::budget::Budget,
+    ),
+    model: (&crate::problem::MipProblem, &PresolveMap),
+    bounds: (&[f64], &[f64]),
+    dbg_and_inc: (Option<&DebugSolution>, &IncumbentTracker),
+    work_info: (u64, usize),
+    red_budget: &mut RootReductionBudget,
+    profiler: &mut crate::profiler::ComponentProfiler,
+) -> PresolveOutput {
+    let (orig_problem, toggles, budget) = cfg_parts;
+    let (reduced, map) = model;
+    let (debug_sol, inc) = dbg_and_inc;
+    let (root_lp_work, nnz) = work_info;
+    let rp_mark = ProfileMark::start();
+    let work_before = crate::work::current();
+    let mut tightened = reduced.clone();
+    for j in 0..tightened.num_vars() {
+        tightened.vars[j].lb = bounds.0[j];
+        tightened.vars[j].ub = bounds.1[j];
+    }
+    let sub_dbg = strictly_better_debug_sol(debug_sol, inc, orig_problem)
+        .map(|d| d.project(&map.reduced_to_orig));
+    let mut re_toggles = toggles.clone();
+    re_toggles.disable(Component::BlockProjection);
+    re_toggles.disable(Component::AssignmentPricing);
+    let repre_budget =
+        budget.sub_budget_with_work(f64::INFINITY, root_represolve_work_cap(root_lp_work, nnz));
+    let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), repre_budget, &re_toggles);
+    red_budget.add_used(crate::work::current().saturating_sub(work_before));
+    profiler.record(ProfileComponent::RootRestartPresolve, rp_mark);
+    re_pre
+}
+
 pub(super) fn try_root_restart(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
@@ -275,10 +277,9 @@ pub(super) fn try_root_restart(
     restart_meta: (u32, u64),
 ) -> RestartAction {
     let (restart_idx, root_lp_work) = restart_meta;
-    let over_work_cap = st.cut.red_budget.is_exhausted();
     if !env.config.allows_submip()
         || restart_idx >= MAX_ROOT_RESTARTS
-        || over_work_cap
+        || st.cut.red_budget.is_exhausted()
         || !should_trigger_root_restart(counts, restart_idx, root_lp_work)
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -290,45 +291,25 @@ pub(super) fn try_root_restart(
         return RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget, false));
     }
 
-    let rp_mark = ProfileMark::start();
-    let work_before = crate::work::current();
-    let mut tightened = st.reduced.clone();
-    for j in 0..tightened.num_vars() {
-        tightened.vars[j].lb = lp.col_lb[j];
-        tightened.vars[j].ub = lp.col_ub[j];
-    }
-    let sub_dbg = st
-        .debug_sol
-        .as_ref()
-        .filter(|d| {
-            st.inc
-                .debug_sol_is_strictly_better(d.min_obj(env.orig_problem))
-        })
-        .map(|d| d.project(&st.map.reduced_to_orig));
-    let mut re_toggles = env.config.toggles.clone();
-    re_toggles.disable(Component::BlockProjection);
-    re_toggles.disable(Component::AssignmentPricing);
-    let repre_work_cap = root_represolve_work_cap(root_lp_work, lp.row_vals.len());
-    let repre_budget = env
-        .budget
-        .sub_budget_with_work(f64::INFINITY, repre_work_cap);
-    let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), repre_budget, &re_toggles);
-    st.cut
-        .red_budget
-        .add_used(crate::work::current().saturating_sub(work_before));
-    st.metrics
-        .profiler
-        .record(ProfileComponent::RootRestartPresolve, rp_mark);
+    let re_pre = run_represolve_with_bounds(
+        (env.orig_problem, &env.config.toggles, env.budget),
+        (&st.reduced, &st.map),
+        (&lp.col_lb, &lp.col_ub),
+        (st.debug_sol.as_ref(), &st.inc),
+        (root_lp_work, lp.row_vals.len()),
+        &mut st.cut.red_budget,
+        &mut st.metrics.profiler,
+    );
     match re_pre.status {
         PresolveStatus::Infeasible => {
             RestartAction::Finished(st.finish_root_bound_closed(lp, env.budget, true))
         }
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
-                let orig_vals = st.map.unmap_solution(&sub_sol);
+                let vals = st.map.unmap_solution(&sub_sol);
                 st.inc.try_accept(
                     env.orig_problem,
-                    orig_vals,
+                    vals,
                     NodeId(0),
                     "root_restart:presolve_fixed",
                     env.budget,
@@ -411,47 +392,23 @@ impl RootResumeState {
         env: &RootEnv<'_>,
         trace: &'a mut TraceLog<'b>,
     ) -> RootState<'a, 'b> {
-        let reduced_obj_lattice = env
-            .config
-            .toggles
-            .is_enabled(Component::Lattice)
-            .then(|| detect_exact_obj_lattice(&self.model.reduced))
-            .flatten();
-        let mut inc = self.inc;
-        inc.set_min_obj_offset(to_min_obj(
-            env.orig_problem.obj_sense,
-            self.model.reduced.obj_offset,
-        ));
-        let mut cut_cache = RootCutCache::default();
-        cut_cache.ensure_generation(self.model_generation, 0);
-        let mut dual_archive =
-            RootDualArchive::new(env.config.toggles.is_enabled(Component::MultiDualRc));
-        dual_archive.ensure_generation(self.model_generation, self.model.reduced.num_vars());
-        RootState {
-            reduced: self.model.reduced,
-            map: self.model.map,
-            init_conflicts: self.model.init_conflicts,
-            inc,
-            metrics: self.metrics,
+        let mut cut =
+            RootCutDualState::new(env.config.toggles.is_enabled(Component::MultiDualRc), None);
+        cut.root_rc_fixed_any = true;
+        cut.model_generation = self.model_generation;
+        cut.cut_cache.ensure_generation(self.model_generation, 0);
+        cut.dual_archive
+            .ensure_generation(self.model_generation, self.model.reduced.num_vars());
+        cut.rins_fix_adapter = self.rins_fix_adapter;
+        cut.red_budget = self.red_budget;
+        RootState::from_parts(
+            env,
+            self.model,
+            self.inc,
+            self.metrics,
             trace,
-            dual: crate::search::root::RootDualState {
-                min_dual: self.root_min_dual,
-                obj_lattice: reduced_obj_lattice,
-                certified_min_dual: None,
-            },
-            debug_sol: self.debug_sol,
-            cut: RootCutDualState {
-                root_rc_fixed_any: true,
-                model_generation: self.model_generation,
-                best_root_cut_obj: f64::NEG_INFINITY,
-                cut_cache,
-                dual_archive,
-                conflict_graph: None,
-                block_proj_cert: None,
-                rins_fix_adapter: self.rins_fix_adapter,
-                red_budget: self.red_budget,
-            },
-        }
+            (self.root_min_dual, self.debug_sol, cut),
+        )
     }
 }
 
@@ -490,7 +447,7 @@ pub(super) fn apply_tree_archived_rc_fixing(
         &mut st.model.root_ub,
         dbg_better,
     ) else {
-        fathom_tree_from_root_rc(st);
+        st.fathom_tree_at_root();
         return ArchivedRcOutcome::Fathomed;
     };
     if fixed == 0 {
@@ -508,7 +465,7 @@ pub(super) fn apply_tree_archived_rc_fixing(
     );
     if !prop_ok {
         paranoia_assert_node_not_pruned(dbg_better.is_some(), "tree_archived_rc_fbbt_pruned");
-        fathom_tree_from_root_rc(st);
+        st.fathom_tree_at_root();
         return ArchivedRcOutcome::Fathomed;
     }
     st.mark_root_cutoff_tightened();
@@ -538,10 +495,6 @@ fn notify_root_rc_fixes(st: &mut TreeState<'_, '_>, old_lb: &[f64], old_ub: &[f6
     }
 }
 
-fn fathom_tree_from_root_rc(st: &mut TreeState<'_, '_>) {
-    st.fathom_tree_at_root();
-}
-
 pub(super) enum EarlyTreeReduction {
     Proceed,
     TreeFathomed,
@@ -569,55 +522,32 @@ pub(super) fn try_early_tree_root_reduction(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
 ) -> EarlyTreeReduction {
-    let over_cap = st.root_red.red_budget.is_exhausted();
     if !env.config.allows_submip()
         || st.ctrl.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
         || st.root_red.restarts_done >= MAX_ROOT_RESTARTS
-        || over_cap
+        || st.root_red.red_budget.is_exhausted()
         || !can_safely_restart(st)
         || st.inc.primal_bound().is_none()
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+        || !should_trigger_root_restart(
+            early_tree_counts(st),
+            st.root_red.restarts_done,
+            st.root_red.root_lp_work,
+        )
     {
         return EarlyTreeReduction::Proceed;
     }
-    if !should_trigger_root_restart(
-        early_tree_counts(st),
-        st.root_red.restarts_done,
-        st.root_red.root_lp_work,
-    ) {
-        return EarlyTreeReduction::Proceed;
-    }
 
-    let rp_mark = ProfileMark::start();
-    let work_before = crate::work::current();
-    let mut tightened = st.model.reduced.clone();
-    for j in 0..tightened.num_vars() {
-        tightened.vars[j].lb = st.model.root_lb[j];
-        tightened.vars[j].ub = st.model.root_ub[j];
-    }
-    let sub_dbg = env
-        .debug_sol
-        .filter(|d| {
-            st.inc
-                .debug_sol_is_strictly_better(d.min_obj(env.orig_problem))
-        })
-        .map(|d| d.project(&st.model.map.reduced_to_orig));
-    let mut re_toggles = env.config.toggles.clone();
-    re_toggles.disable(Component::BlockProjection);
-    re_toggles.disable(Component::AssignmentPricing);
-    let repre_work_cap =
-        root_represolve_work_cap(st.root_red.root_lp_work, st.cuts.lp_epoch.lp.row_vals.len());
-    let repre_budget = env
-        .budget
-        .sub_budget_with_work(f64::INFINITY, repre_work_cap);
-    let re_pre = presolve_mip_with_options(&tightened, sub_dbg.as_ref(), repre_budget, &re_toggles);
-    st.root_red
-        .red_budget
-        .add_used(crate::work::current().saturating_sub(work_before));
-    st.metrics
-        .profiler
-        .record(ProfileComponent::RootRestartPresolve, rp_mark);
+    let re_pre = run_represolve_with_bounds(
+        (env.orig_problem, &env.config.toggles, env.budget),
+        (&st.model.reduced, &st.model.map),
+        (&st.model.root_lb, &st.model.root_ub),
+        (env.debug_sol, &st.inc),
+        (st.root_red.root_lp_work, st.cuts.lp_epoch.lp.row_vals.len()),
+        &mut st.root_red.red_budget,
+        &mut st.metrics.profiler,
+    );
     build_early_tree_outcome(env, st, re_pre)
 }
 
@@ -628,22 +558,22 @@ fn build_early_tree_outcome(
 ) -> EarlyTreeReduction {
     match re_pre.status {
         PresolveStatus::Infeasible => {
-            fathom_tree_from_root_rc(st);
+            st.fathom_tree_at_root();
             EarlyTreeReduction::TreeFathomed
         }
         PresolveStatus::Solved => {
             if let Some(sub_sol) = re_pre.fixed_solution {
-                let orig_vals = st.model.map.unmap_solution(&sub_sol);
+                let vals = st.model.map.unmap_solution(&sub_sol);
                 st.inc.try_accept(
                     env.orig_problem,
-                    orig_vals,
+                    vals,
                     NodeId(0),
                     "tree_root_restart:presolve_fixed",
                     env.budget,
                     st.trace,
                 );
             }
-            fathom_tree_from_root_rc(st);
+            st.fathom_tree_at_root();
             EarlyTreeReduction::TreeFathomed
         }
         PresolveStatus::Reduced => {
@@ -657,8 +587,7 @@ fn build_early_tree_outcome(
                 return EarlyTreeReduction::Proceed;
             }
             let new_map = st.model.map.compose(&re_pre.map);
-            let next_dbg =
-                remap_early_tree_debug_sol(env.debug_sol, &st.model.map, &new_map, &re_pre);
+            let next_dbg = remap_restart_debug_sol(env.debug_sol, &st.model.map, &new_map, &re_pre);
             let cur_dual = st.current_dual_bound(None);
             let valid_dual = st.inc.min_obj().map_or(cur_dual, |bm| cur_dual.min(bm));
             let next_dual = if valid_dual.is_finite() {
@@ -689,7 +618,7 @@ fn build_early_tree_outcome(
     }
 }
 
-fn remap_early_tree_debug_sol(
+pub(super) fn remap_restart_debug_sol(
     orig_dbg: Option<&DebugSolution>,
     old_map: &PresolveMap,
     new_map: &PresolveMap,
@@ -724,10 +653,21 @@ const ROOT_PROBE_FBBT_BATCH: usize = 16;
 const ROOT_PROBE_MIN_WORK: u64 = 200_000;
 const ROOT_PROBE_MAX_WORK: u64 = 4_000_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeFixDir {
+    FixToZero,
+    FixToOne,
+}
+
 #[derive(Clone, Copy)]
 struct NearCutoffCand {
     col: usize,
-    at_one: bool,
+    dir: ProbeFixDir,
+}
+
+enum ProbeLoopOutcome {
+    Done(usize),
+    Fathomed,
 }
 
 fn select_root_probe_candidates(
@@ -743,7 +683,7 @@ fn select_root_probe_candidates(
         .min(primal.len())
         .min(reduced_costs.len());
     let min_rc = (gap * ROOT_PROBE_AT_BOUND_RC_FRAC).max(MIN_PROBE_RC);
-    let mut at_bound: Vec<(f64, usize, bool)> = Vec::new();
+    let mut at_bound: Vec<(f64, usize, ProbeFixDir)> = Vec::new();
 
     for j in 0..n {
         if !matches!(reduced.vars[j].var_type, VarType::Binary | VarType::Integer) {
@@ -758,9 +698,9 @@ fn select_root_probe_candidates(
             continue;
         }
         if x <= 1e-5 && rc >= min_rc {
-            at_bound.push((rc, j, false));
+            at_bound.push((rc, j, ProbeFixDir::FixToZero));
         } else if x >= 1.0 - 1e-5 && -rc >= min_rc {
-            at_bound.push((-rc, j, true));
+            at_bound.push((-rc, j, ProbeFixDir::FixToOne));
         }
     }
 
@@ -768,7 +708,7 @@ fn select_root_probe_candidates(
     at_bound
         .into_iter()
         .take(ROOT_PROBE_MAX_CANDS)
-        .map(|(_, col, at_one)| NearCutoffCand { col, at_one })
+        .map(|(_, col, dir)| NearCutoffCand { col, dir })
         .collect()
 }
 
@@ -803,10 +743,9 @@ fn probe_opposite_bound(
     let (lb, ub) = bounds;
     let col = cand.col;
     let (old_l, old_u) = (lb[col], ub[col]);
-    if cand.at_one {
-        ub[col] = 0.0;
-    } else {
-        lb[col] = 1.0;
+    match cand.dir {
+        ProbeFixDir::FixToOne => ub[col] = 0.0,
+        ProbeFixDir::FixToZero => lb[col] = 1.0,
     }
     let cfg = LpConfig {
         max_iters: max_it,
@@ -828,25 +767,6 @@ fn probe_opposite_bound(
         })
 }
 
-fn apply_binary_probe_fix(
-    p: &ProbeEnv<'_>,
-    bounds: (&mut [f64], &mut [f64]),
-    cand: NearCutoffCand,
-) {
-    let (lb, ub) = bounds;
-    let col = cand.col;
-    let (new_l, new_u, label) = if cand.at_one {
-        (1.0, ub[col], "root_lp_probe_lb")
-    } else {
-        (lb[col], 0.0, "root_lp_probe_ub")
-    };
-    if let Some(dbg) = p.dbg_better {
-        dbg.check_var_bound(ColIdx(p.reduced_to_orig[col] as u32), new_l, new_u, label);
-    }
-    lb[col] = new_l;
-    ub[col] = new_u;
-}
-
 fn run_probe_loop(
     p_env: &ProbeEnv<'_>,
     lp_solver: &mut DualSimplexSolver,
@@ -855,12 +775,10 @@ fn run_probe_loop(
     lp_iters: &mut u64,
     cands: Vec<NearCutoffCand>,
     meta: (u32, u64),
-) -> (usize, bool) {
+) -> ProbeLoopOutcome {
     let (rc_pass, work_deadline) = meta;
     let (prop_lb, prop_ub) = bounds;
-    let mut fixed = 0usize;
-    let mut since_fbbt = 0usize;
-    let mut consec_miss = 0usize;
+    let (mut fixed, mut since_fbbt, mut consec_miss) = (0usize, 0usize, 0usize);
 
     for (idx, cand) in cands.into_iter().enumerate() {
         if consec_miss >= ROOT_PROBE_MAX_CONSEC_MISS
@@ -879,7 +797,19 @@ fn run_probe_loop(
             .seed
             .wrapping_add(u64::from(rc_pass) * 97 + (idx as u64) * 3 + 1);
         if probe_opposite_bound(p_env, lp_solver, (prop_lb, prop_ub), lp_iters, cand, seed) {
-            apply_binary_probe_fix(p_env, (prop_lb, prop_ub), cand);
+            let (new_l, new_u, label) = match cand.dir {
+                ProbeFixDir::FixToOne => (1.0, prop_ub[cand.col], "root_lp_probe_lb"),
+                ProbeFixDir::FixToZero => (prop_lb[cand.col], 0.0, "root_lp_probe_ub"),
+            };
+            if let Some(dbg) = p_env.dbg_better {
+                dbg.check_var_bound(
+                    ColIdx(p_env.reduced_to_orig[cand.col] as u32),
+                    new_l,
+                    new_u,
+                    label,
+                );
+            }
+            (prop_lb[cand.col], prop_ub[cand.col]) = (new_l, new_u);
             fixed += 1;
             since_fbbt += 1;
             consec_miss = 0;
@@ -890,14 +820,14 @@ fn run_probe_loop(
                         p_env.dbg_better.is_some(),
                         "root_lp_probe_batch_fbbt",
                     );
-                    return (fixed, true);
+                    return ProbeLoopOutcome::Fathomed;
                 }
             }
         } else {
             consec_miss += 1;
         }
     }
-    (fixed, false)
+    ProbeLoopOutcome::Done(fixed)
 }
 
 pub(super) fn run_root_lp_probing(
@@ -950,10 +880,8 @@ pub(super) fn run_root_lp_probing(
         .root_lp_work
         .clamp(ROOT_PROBE_MIN_WORK, ROOT_PROBE_MAX_WORK);
     let work_deadline = crate::work::current().saturating_add(work_cap);
-    let dbg_better = st.debug_sol.as_ref().filter(|dbg| {
-        st.inc
-            .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
-    });
+    let dbg_better = strictly_better_debug_sol(st.debug_sol.as_ref(), &st.inc, env.orig_problem);
+    let dbg_better_some = dbg_better.is_some();
     let p_env = ProbeEnv {
         env,
         reduced: &st.reduced,
@@ -968,7 +896,7 @@ pub(super) fn run_root_lp_probing(
     };
 
     let (prop_lb, prop_ub) = prop_bounds;
-    let (fixed, fathomed) = run_probe_loop(
+    let probe_out = run_probe_loop(
         &p_env,
         &mut iter.aux.lp_solver,
         fbbt,
@@ -981,16 +909,19 @@ pub(super) fn run_root_lp_probing(
     iter.aux.lp_solver.restore_probe_snapshot(&snap);
     st.metrics.drain_lp(&mut iter.aux.lp_solver);
 
-    if fathomed {
-        st.metrics
-            .profiler
-            .record(ProfileComponent::RootRcFix, mark);
-        return Err(st.finish_root_bound_closed(&iter.lp, env.budget, true));
-    }
+    let fixed = match probe_out {
+        ProbeLoopOutcome::Fathomed => {
+            st.metrics
+                .profiler
+                .record(ProfileComponent::RootRcFix, mark);
+            return Err(st.finish_root_bound_closed(&iter.lp, env.budget, true));
+        }
+        ProbeLoopOutcome::Done(fixed) => fixed,
+    };
     if fixed > 0 {
         st.metrics.telemetry.search.root_probe_fixings += fixed as u64;
         if !fbbt.propagate_all(&st.reduced, &iter.lp, prop_lb, prop_ub) {
-            paranoia_assert_node_not_pruned(dbg_better.is_some(), "root_lp_probe_fbbt_pruned");
+            paranoia_assert_node_not_pruned(dbg_better_some, "root_lp_probe_fbbt_pruned");
             st.metrics
                 .profiler
                 .record(ProfileComponent::RootRcFix, mark);

@@ -2,14 +2,15 @@
 
 use crate::cuts::CutConfig;
 use crate::cuts::RootCutCache;
-use crate::cuts::pool::eval_min_obj;
-use crate::cuts::pool::{RootCutPrecomp, select_fair_orthogonal_indices};
+use crate::cuts::pool::{RootCutPrecomp, eval_min_obj, score_and_select_fair_orthogonal};
 use crate::cuts::root_loop::separate_cut_pool_dispatch;
 use crate::cuts::root_loop::{CutLoopProfileCtx, RoundCutLimits, RoundTarget};
 use crate::cuts::store::{CutId, GlobalCut};
 use crate::cuts::{Cut, CutEnv, CutScope};
 use crate::index::ColIdx;
 use crate::lp::{Basis, LpProblem, ReusableLp, VarStatus, csr_to_csc};
+use crate::paranoia::DebugSolution;
+use crate::presolve::PresolveMap;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::stats::{RootCutStopReason, SubsystemTelemetry};
 use crate::toggles::Component;
@@ -39,6 +40,19 @@ pub(super) struct AppliedRound {
     pub(super) row_efficacies: Vec<f64>,
     pub(super) families: Vec<(&'static str, usize)>,
     pub(super) row_families: Vec<&'static str>,
+}
+
+impl AppliedRound {
+    const fn empty(first_new_row: usize) -> Self {
+        Self {
+            added: 0,
+            first_new_row,
+            mean_efficacy: 0.0,
+            row_efficacies: Vec::new(),
+            families: Vec::new(),
+            row_families: Vec::new(),
+        }
+    }
 }
 
 pub(super) fn record_accepted_families_dual_weighted(
@@ -418,6 +432,17 @@ pub(super) struct PurgeParams {
     pub(super) retain_in_pool: bool,
 }
 
+impl PurgeParams {
+    pub(super) const fn eager(orig_num_rows: usize, retain_in_pool: bool) -> Self {
+        Self {
+            orig_num_rows,
+            min_lp_age: 0,
+            protect_degenerate: false,
+            retain_in_pool,
+        }
+    }
+}
+
 pub(super) fn prepare_round_capacity(
     lp: &mut LpProblem,
     basis: &mut Basis,
@@ -427,37 +452,21 @@ pub(super) fn prepare_round_capacity(
     limits: (usize, usize),
 ) -> RoundCapacity {
     let (eff_max_active, eff_max_per_round) = limits;
-    let rows_dropped = if lp.num_rows + eff_max_per_round > orig_num_rows + eff_max_active {
-        purge_pool_cuts_with_duals(
-            lp,
-            basis,
-            cache,
-            PurgeParams {
-                orig_num_rows,
-                min_lp_age: 0,
-                protect_degenerate: false,
-                retain_in_pool,
-            },
-            None,
-        )
-        .dropped
+    let params = if lp.num_rows + eff_max_per_round > orig_num_rows + eff_max_active {
+        Some(PurgeParams::eager(orig_num_rows, retain_in_pool))
     } else if lp.num_rows > orig_num_rows + (eff_max_active / 2).min(200) {
-        purge_pool_cuts_with_duals(
-            lp,
-            basis,
-            cache,
-            PurgeParams {
-                orig_num_rows,
-                min_lp_age: 1,
-                protect_degenerate: retain_in_pool,
-                retain_in_pool,
-            },
-            None,
-        )
-        .dropped
+        Some(PurgeParams {
+            orig_num_rows,
+            min_lp_age: 1,
+            protect_degenerate: retain_in_pool,
+            retain_in_pool,
+        })
     } else {
-        0
+        None
     };
+    let rows_dropped = params.map_or(0, |p| {
+        purge_pool_cuts_with_duals(lp, basis, cache, p, None).dropped
+    });
     RoundCapacity {
         has_capacity: lp.num_rows < orig_num_rows + eff_max_active,
         rows_dropped,
@@ -615,50 +624,6 @@ fn compact_lp_and_basis(lp: &mut LpProblem, basis: &mut Basis, keep_row: &[bool]
     basis.dse_weights = Some(new_dse);
 }
 
-pub(super) fn purge_prior_lp_cuts(
-    lp: &mut LpProblem,
-    basis: &mut Basis,
-    cache: &mut RootCutCache,
-    orig_num_rows: usize,
-    pool_enabled: bool,
-) {
-    if lp.num_rows <= orig_num_rows {
-        return;
-    }
-    purge_pool_cuts_with_duals(
-        lp,
-        basis,
-        cache,
-        PurgeParams {
-            orig_num_rows,
-            min_lp_age: 0,
-            protect_degenerate: false,
-            retain_in_pool: pool_enabled,
-        },
-        None,
-    );
-}
-
-pub(crate) fn compute_cut_score(cut: &Cut, obj: &[f64], obj_norm: f64, max_cut_nnz: usize) -> f64 {
-    let nnz = cut.cols.len() as f64;
-    let denom_nnz = max_cut_nnz.max(1) as f64;
-    let density = (nnz / denom_nnz).clamp(0.0, 1.0);
-    let sparsity_mult = 1.0 - 0.15 * density;
-
-    let obj_parallel = if obj_norm > 1e-12 && cut.norm > 1e-12 {
-        let mut dot = 0.0_f64;
-        for (&c, &v) in cut.cols.iter().zip(cut.vals.iter()) {
-            dot += obj[c] * v;
-        }
-        (dot.abs() / (obj_norm * cut.norm)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let obj_mult = 1.0 + 0.25 * obj_parallel;
-
-    cut.efficacy * sparsity_mult * obj_mult
-}
-
 pub(super) fn active_cut_scope(use_cutoff_scope: bool, cur_inc_min_obj: Option<f64>) -> CutScope {
     if use_cutoff_scope && let Some(cutoff_min_obj) = cur_inc_min_obj {
         CutScope::CutoffDependent { cutoff_min_obj }
@@ -683,17 +648,18 @@ pub(super) fn prepare_root_cut_precomp(
     target
         .cache
         .ensure_generation(pctx.scope.model_generation, orig_num_rows);
-    sync_existing_lp_cuts(target.lp, target.cache, orig_num_rows, scope, pool_enabled);
-    purge_prior_lp_cuts(
+    target
+        .cache
+        .sync_lp_cuts(target.lp, orig_num_rows, "prior", scope, pool_enabled);
+    purge_pool_cuts_with_duals(
         target.lp,
         target.basis,
         target.cache,
-        orig_num_rows,
-        pool_enabled,
+        PurgeParams::eager(orig_num_rows, pool_enabled),
+        None,
     );
     let pre_mark = ProfileMark::start();
     let pre_opt = target.cache.take_or_build_precomp(
-        pctx.scope.model_generation,
         env.reduced,
         target.lp,
         orig_num_rows,
@@ -706,56 +672,24 @@ pub(super) fn prepare_root_cut_precomp(
     pre_opt
 }
 
-pub(super) fn sync_existing_lp_cuts(
-    lp: &LpProblem,
-    cache: &mut RootCutCache,
-    orig_num_rows: usize,
-    scope: CutScope,
-    pool_enabled: bool,
+pub(super) fn verify_cut_paranoia_raw(
+    map: &PresolveMap,
+    dbg: &DebugSolution,
+    cut: &Cut,
+    label: &str,
 ) {
-    let cur_cuts = lp.num_rows.saturating_sub(orig_num_rows);
-    if cache.active.orig_num_rows == orig_num_rows && cache.active.row_cuts.len() == cur_cuts {
-        return;
-    }
-    cache.active.orig_num_rows = orig_num_rows;
-    if cache.active.row_cuts.len() > cur_cuts {
-        for id in cache.active.truncate_to_lp_rows(lp.num_rows) {
-            cache.pool.retire_from_lp(id, false);
-        }
-    }
-    for r in (orig_num_rows + cache.active.row_cuts.len())..lp.num_rows {
-        if let Some(id) = cache
-            .pool
-            .insert_lp_row(lp, r, "prior", scope, pool_enabled)
-        {
-            cache.active.push(id);
-        }
-    }
-}
-
-fn verify_cut_paranoia(env: &CutEnv<'_>, cut: &Cut, label: &str) {
-    if let Some(dbg) = env.debug_sol {
-        let orig_cols: Vec<ColIdx> = cut
-            .cols
-            .iter()
-            .map(|&c| ColIdx(env.map.reduced_to_orig[c] as u32))
-            .collect();
-        dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, label);
-    }
+    let orig_cols: Vec<ColIdx> = cut
+        .cols
+        .iter()
+        .map(|&c| ColIdx(map.reduced_to_orig[c] as u32))
+        .collect();
+    dbg.check_le_cut(&orig_cols, &cut.vals, cut.rhs, label);
 }
 
 pub(super) fn verify_cuts_paranoia(env: &CutEnv<'_>, cuts: &[Cut], label: &str) {
-    if env.debug_sol.is_some() {
+    if let Some(dbg) = env.debug_sol {
         for cut in cuts {
-            verify_cut_paranoia(env, cut, label);
-        }
-    }
-}
-
-fn verify_selected_cuts_paranoia(env: &CutEnv<'_>, selected: &[(Option<CutId>, Cut)], label: &str) {
-    if env.debug_sol.is_some() {
-        for (_, cut) in selected {
-            verify_cut_paranoia(env, cut, label);
+            verify_cut_paranoia_raw(env.map, dbg, cut, label);
         }
     }
 }
@@ -773,15 +707,11 @@ fn apply_selected_cuts(
     pool_enabled: bool,
 ) -> AppliedRound {
     let first_new_row = target.lp.num_rows;
-    let empty = AppliedRound {
-        added: 0,
-        first_new_row,
-        mean_efficacy: 0.0,
-        row_efficacies: Vec::new(),
-        families: Vec::new(),
-        row_families: Vec::new(),
-    };
-    verify_selected_cuts_paranoia(env, &selected, "root_cut_plane");
+    if let Some(dbg) = env.debug_sol {
+        for (_, cut) in &selected {
+            verify_cut_paranoia_raw(env.map, dbg, cut, "root_cut_plane");
+        }
+    }
 
     let prev_infeas = target.lp.trivially_infeasible;
     let mut row_families = Vec::with_capacity(selected.len());
@@ -815,7 +745,7 @@ fn apply_selected_cuts(
                 row_families: Vec::new(),
             };
         }
-        return empty;
+        return AppliedRound::empty(first_new_row);
     }
 
     let mut assigned_ids: Vec<Option<CutId>> = vec![None; added];
@@ -878,14 +808,7 @@ pub(super) fn separate_and_apply_round(
     work_frac: f64,
     pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) -> AppliedRound {
-    let empty = AppliedRound {
-        added: 0,
-        first_new_row: target.lp.num_rows,
-        mean_efficacy: 0.0,
-        row_efficacies: Vec::new(),
-        families: Vec::new(),
-        row_families: Vec::new(),
-    };
+    let empty = AppliedRound::empty(target.lp.num_rows);
     let pool_enabled = env.cut_cfg.toggles.is_enabled(Component::CutPool);
     let scope = active_cut_scope(
         pctx.scope.use_cutoff_scope,
@@ -921,10 +844,6 @@ pub(super) fn separate_and_apply_round(
         return empty;
     }
 
-    let scores: Vec<f64> = candidates
-        .iter()
-        .map(|cut| compute_cut_score(cut, &target.lp.obj, pre.obj_norm, pre.max_cut_nnz))
-        .collect();
     let remaining_slots =
         (pre.orig_num_rows + limits.max_active).saturating_sub(target.lp.num_rows);
     let budget = limits.max_per_round.min(remaining_slots);
@@ -933,8 +852,14 @@ pub(super) fn separate_and_apply_round(
         return empty;
     }
 
-    let (selected_idx, selected_mask) =
-        select_fair_orthogonal_indices(&candidates, &scores, budget, &mut pre.cos_work);
+    let (_, selected_idx, selected_mask) = score_and_select_fair_orthogonal(
+        &candidates,
+        &target.lp.obj,
+        pre.obj_norm,
+        pre.max_cut_nnz,
+        budget,
+        &mut pre.cos_work,
+    );
     crate::work::add((candidates.len() * 8 + selected_idx.len() * 16) as u64);
     let applied = if selected_idx.is_empty() {
         target.cache.pool.clear_selected_pins();

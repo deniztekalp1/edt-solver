@@ -172,28 +172,101 @@ fn install_tree_cuts_batched(
 }
 
 #[derive(Clone, Copy)]
-struct SepScanSummary {
+struct SepScanRecord {
+    depth: u32,
     work: u64,
     added: usize,
 }
 
-impl SepScanSummary {
-    const fn opt(ran: bool, work: u64, added: usize) -> Option<Self> {
-        if ran {
-            Some(Self { work, added })
-        } else {
-            None
+#[derive(Clone, Copy)]
+enum FreshGmiSource<'a> {
+    None,
+    StateNode(&'a Basis),
+    External(TreeFreshGmiInput<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum SepTarget<'a> {
+    Serial {
+        depth: u32,
+        primal: &'a [f64],
+        basis: &'a Basis,
+    },
+    Parallel(&'a [ParallelSepCandidate]),
+}
+
+impl<'a> SepTarget<'a> {
+    fn pick_pool(&self, st: &TreeState<'_, '_>, cur_work: u64) -> Option<(u32, &'a [f64])> {
+        let nodes = st.ctrl.nodes_processed;
+        match *self {
+            Self::Serial { depth, primal, .. } => st
+                .cuts
+                .tree_cuts
+                .sep
+                .should_run(depth, u32::MAX, nodes, cur_work)
+                .then_some((depth, primal)),
+            Self::Parallel(cands) => pick_best_candidate(cands, |c| {
+                st.cuts
+                    .tree_cuts
+                    .sep
+                    .should_run(c.depth, u32::MAX, nodes, cur_work)
+            })
+            .map(|c| (c.depth, c.primal.as_slice())),
+        }
+    }
+
+    fn pick_fresh(
+        &self,
+        st: &TreeState<'_, '_>,
+        max_depth: u32,
+        cur_work: u64,
+        gmi_enabled: bool,
+    ) -> Option<(u32, &'a [f64], FreshGmiSource<'a>)> {
+        let nodes = st.ctrl.nodes_processed;
+        match *self {
+            Self::Serial {
+                depth,
+                primal,
+                basis,
+            } => st
+                .cuts
+                .tree_cuts
+                .fresh
+                .should_run(depth, max_depth, nodes, cur_work)
+                .then_some((depth, primal, FreshGmiSource::StateNode(basis))),
+            Self::Parallel(cands) => pick_best_candidate(cands, |c| {
+                (!gmi_enabled || c.gmi_ctx.is_some())
+                    && st
+                        .cuts
+                        .tree_cuts
+                        .fresh
+                        .should_run(c.depth, max_depth, nodes, cur_work)
+            })
+            .map(|c| {
+                let gmi = c.gmi_ctx.as_deref().map_or(FreshGmiSource::None, |g| {
+                    FreshGmiSource::External(TreeFreshGmiInput {
+                        basis: &g.basis,
+                        node_lb: &g.node_lb,
+                        node_ub: &g.node_ub,
+                    })
+                });
+                (c.depth, c.primal.as_slice(), gmi)
+            }),
         }
     }
 }
 
-struct TreeResolveCtx<'a> {
-    node_depth: u32,
-    old_cuts: &'a Arc<[CutId]>,
-    dbg_in_node: bool,
-    pool_scan: Option<SepScanSummary>,
-    fresh_scan: Option<SepScanSummary>,
-    shared_w0: u64,
+enum SepRoundResult {
+    Skipped,
+    SaturatedCompacted(Arc<[CutId]>),
+    Ran {
+        old_cuts: Arc<[CutId]>,
+        pool_scan: Option<SepScanRecord>,
+        fresh_scan: Option<SepScanRecord>,
+        install_w0: u64,
+        total_w0: u64,
+        elapsed_s: f64,
+    },
 }
 
 fn sync_non_optimal_basis(st: &TreeState<'_, '_>, warm: Option<Basis>, lp_sol: &mut LpSolution) {
@@ -215,59 +288,42 @@ fn sync_non_optimal_basis(st: &TreeState<'_, '_>, warm: Option<Basis>, lp_sol: &
     }
 }
 
-fn record_tree_sep_outcomes(
+fn record_sep_round_outcomes(
     st: &mut TreeState<'_, '_>,
-    depth: u32,
-    ran_pool: Option<(u64, bool)>,
-    ran_fresh: Option<(u64, bool)>,
+    pool_scan: Option<SepScanRecord>,
+    fresh_scan: Option<SepScanRecord>,
+    shared_work: u64,
+    gained: bool,
 ) {
-    if let Some((work, productive)) = ran_pool {
-        st.cuts
-            .tree_cuts
-            .sep
-            .record_outcome(depth, st.ctrl.nodes_processed, work, productive);
-    }
-    if let Some((work, productive)) = ran_fresh {
-        st.cuts
-            .tree_cuts
-            .fresh
-            .record_outcome(depth, st.ctrl.nodes_processed, work, productive);
+    let nodes = st.ctrl.nodes_processed;
+    let tc = &mut st.cuts.tree_cuts;
+    for (scan, gate) in [(pool_scan, &mut tc.sep), (fresh_scan, &mut tc.fresh)] {
+        if let Some(s) = scan {
+            let w = s
+                .work
+                .saturating_add(if s.added > 0 { shared_work } else { 0 });
+            gate.record_outcome(s.depth, nodes, w, gained && s.added > 0);
+        }
     }
 }
 
-fn run_tree_pool_select(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    primal: &[f64],
+fn build_sep_common<'a>(
+    env: &'a TreeEnv<'_>,
+    map: &'a crate::presolve::PresolveMap,
+    lp: &'a crate::lp::LpProblem,
+    cur_inc_min_obj: Option<f64>,
+    primal: &'a [f64],
     max_add: usize,
-) -> Vec<(CutId, Cut)> {
-    st.metrics.telemetry.lp_epochs.tree_pool_scans = st
-        .metrics
-        .telemetry
-        .lp_epochs
-        .tree_pool_scans
-        .saturating_add(1);
-    let select_ctx = TreePoolSelectCtx {
+) -> TreePoolSelectCtx<'a> {
+    TreePoolSelectCtx {
         orig_problem: env.orig_problem,
-        map: &st.model.map,
-        lp: &st.cuts.lp_epoch.lp,
+        map,
+        lp,
         primal,
-        cur_inc_min_obj: st.inc.min_obj(),
+        cur_inc_min_obj,
         debug_sol: env.debug_sol,
         max_add,
-    };
-    select_tree_pool_cuts(
-        &mut st.cuts.cut_cache.pool,
-        &mut st.cuts.tree_cuts.sep,
-        &select_ctx,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum FreshGmiSource<'a> {
-    None,
-    StateNode(&'a Basis),
-    External(TreeFreshGmiInput<'a>),
+    }
 }
 
 fn run_tree_fresh_sep(
@@ -294,20 +350,21 @@ fn run_tree_fresh_sep(
         FreshGmiSource::External(input) => Some(input),
     };
     let fresh_ctx = TreeFreshSepCtx {
-        orig_problem: env.orig_problem,
+        common: build_sep_common(
+            env,
+            &st.model.map,
+            &st.cuts.lp_epoch.lp,
+            st.inc.min_obj(),
+            primal,
+            max_add,
+        ),
         reduced: &st.model.reduced,
-        map: &st.model.map,
-        lp: &st.cuts.lp_epoch.lp,
         orig_num_rows: st.cuts.lp_epoch.orig_num_rows,
         active_cuts: &st.cuts.lp_epoch.active_cuts,
-        primal,
         gmi,
         preselected,
         lp_bounds_scope: st.cuts.lp_bounds_scope,
-        cur_inc_min_obj: st.inc.min_obj(),
         toggles: &env.config.toggles,
-        debug_sol: env.debug_sol,
-        max_add,
     };
     separate_tree_fresh_cuts(
         &mut st.cuts.cut_cache,
@@ -316,34 +373,119 @@ fn run_tree_fresh_sep(
     )
 }
 
-fn record_resolve_outcomes(st: &mut TreeState<'_, '_>, ctx: &TreeResolveCtx<'_>, gained: bool) {
-    let shared_work = crate::work::current().saturating_sub(ctx.shared_w0);
-    let fold_scan = |scan: Option<SepScanSummary>| {
-        scan.map(|s| {
-            let work = s
-                .work
-                .saturating_add(if s.added > 0 { shared_work } else { 0 });
-            (work, gained && s.added > 0)
-        })
+fn run_tree_sep_round(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    target: SepTarget<'_>,
+) -> SepRoundResult {
+    if env.budget.is_time_exceeded() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
+        return SepRoundResult::Skipped;
+    }
+    let slots = effective_tree_cut_slots(env, st);
+    if slots.pool == 0 && slots.fresh == 0 {
+        let raw = tree_cut_slots(
+            st.cuts.lp_epoch.orig_num_rows,
+            st.cuts.tree_cuts.initial_root_cuts,
+            st.cuts.lp_epoch.active_cuts.len(),
+        );
+        if raw.pool == 0 && raw.fresh == 0 {
+            let old_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
+            if try_compact_saturated_tree_cuts(env, st) > 0 {
+                return SepRoundResult::SaturatedCompacted(old_cuts);
+            }
+        }
+        return SepRoundResult::Skipped;
+    }
+
+    let policy = st.cuts.cut_cache.pool.policy();
+    let t0 = Timer::start();
+    let pool_w0 = crate::work::current();
+    let pool_pick = (slots.pool > 0 && st.cuts.cut_cache.pool.has_pooled())
+        .then(|| target.pick_pool(st, pool_w0))
+        .flatten();
+    let pool_chosen = pool_pick.map_or_else(Vec::new, |(_, primal)| {
+        st.metrics.telemetry.lp_epochs.tree_pool_scans = st
+            .metrics
+            .telemetry
+            .lp_epochs
+            .tree_pool_scans
+            .saturating_add(1);
+        let select_ctx = build_sep_common(
+            env,
+            &st.model.map,
+            &st.cuts.lp_epoch.lp,
+            st.inc.min_obj(),
+            primal,
+            policy.tree_pool_max_reactivate.min(slots.pool),
+        );
+        select_tree_pool_cuts(
+            &mut st.cuts.cut_cache.pool,
+            &mut st.cuts.tree_cuts.sep,
+            &select_ctx,
+        )
+    });
+    let pool_scan_work = pool_pick.map_or(0, |_| crate::work::current().saturating_sub(pool_w0));
+
+    let rem_after_pool = slots.fresh.saturating_sub(pool_chosen.len());
+    let fresh_w0 = crate::work::current();
+    let gmi_enabled = env.config.toggles.is_enabled(Component::Gmi);
+    let fresh_pick = (slots.fresh > 0
+        && pool_chosen.len() < policy.tree_fresh_pool_yield_threshold
+        && rem_after_pool > 0)
+        .then(|| target.pick_fresh(st, policy.tree_fresh_max_depth, fresh_w0, gmi_enabled))
+        .flatten();
+    let fresh_res = fresh_pick.map_or_else(TreeFreshSepResult::default, |(_, primal, gmi_src)| {
+        let preselected: Vec<Cut> = pool_chosen.iter().map(|(_, c)| c.clone()).collect();
+        let max_add = policy.tree_fresh_max_add.min(rem_after_pool);
+        run_tree_fresh_sep(env, st, primal, gmi_src, &preselected, max_add)
+    });
+    let fresh_scan_work = fresh_pick.map_or(0, |_| crate::work::current().saturating_sub(fresh_w0));
+    if pool_pick.is_none() && fresh_pick.is_none() {
+        return SepRoundResult::Skipped;
+    }
+
+    let install_w0 = crate::work::current();
+    let old_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
+    let (pool_added, fresh_added) = if pool_chosen.is_empty() && fresh_res.selected.is_empty() {
+        (0, 0)
+    } else {
+        install_tree_cuts_batched(
+            env,
+            st,
+            pool_chosen,
+            fresh_res.selected,
+            fresh_res.unselected,
+        )
     };
-    record_tree_sep_outcomes(
-        st,
-        ctx.node_depth,
-        fold_scan(ctx.pool_scan),
-        fold_scan(ctx.fresh_scan),
-    );
+    SepRoundResult::Ran {
+        old_cuts,
+        pool_scan: pool_pick.map(|(depth, _)| SepScanRecord {
+            depth,
+            work: pool_scan_work,
+            added: pool_added,
+        }),
+        fresh_scan: fresh_pick.map(|(depth, _, _)| SepScanRecord {
+            depth,
+            work: fresh_scan_work,
+            added: fresh_added,
+        }),
+        install_w0,
+        total_w0: pool_w0,
+        elapsed_s: t0.elapsed_s(),
+    }
 }
 
 fn resolve_after_tree_cuts(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
-    ctx: &TreeResolveCtx<'_>,
+    old_cuts: &Arc<[CutId]>,
+    dbg_in_node: bool,
     lp_sol: &mut LpSolution,
     bounds_pair: (&mut f64, &mut f64),
-) -> TreeSepAction {
+) -> (TreeSepAction, bool) {
     let warm = remap_basis_to_epoch(
         &lp_sol.basis,
-        ctx.old_cuts,
+        old_cuts,
         &st.cuts.lp_epoch.active_cuts,
         st.cuts.lp_epoch.orig_num_rows,
         st.cuts.lp_epoch.lp.num_cols,
@@ -388,13 +530,13 @@ fn resolve_after_tree_cuts(
 
     let (node_lp_min_obj, node_safe_min_dual) = bounds_pair;
     let prev_obj = *node_lp_min_obj;
-    let (action, gained) = match lp_out.sol.status {
+    match lp_out.sol.status {
         LpStatus::Infeasible => {
-            paranoia_assert_node_not_pruned(ctx.dbg_in_node, "tree_cut_infeasible");
+            paranoia_assert_node_not_pruned(dbg_in_node, "tree_cut_infeasible");
             (TreeSepAction::PrunedInfeasible, true)
         }
         LpStatus::DualCutoff => {
-            paranoia_assert_node_not_pruned(ctx.dbg_in_node, "tree_cut_dual_cutoff");
+            paranoia_assert_node_not_pruned(dbg_in_node, "tree_cut_dual_cutoff");
             (TreeSepAction::PrunedByBound, true)
         }
         LpStatus::Optimal => {
@@ -405,9 +547,7 @@ fn resolve_after_tree_cuts(
                 env.orig_problem.obj_sense,
                 env.obj_is_integral,
             );
-            if ctx.dbg_in_node
-                && let Some(dbg) = env.debug_sol
-            {
+            if dbg_in_node && let Some(dbg) = env.debug_sol {
                 dbg.check_min_dual(env.orig_problem, new_safe, "tree_cut_safe_dual");
             }
             let gained = new_obj > prev_obj + 1e-6 * (1.0 + prev_obj.abs());
@@ -428,18 +568,7 @@ fn resolve_after_tree_cuts(
             sync_non_optimal_basis(st, warm, lp_sol);
             (TreeSepAction::None, false)
         }
-    };
-    record_resolve_outcomes(st, ctx, gained);
-    action
-}
-
-fn is_capacity_saturated(st: &TreeState<'_, '_>) -> bool {
-    let raw = tree_cut_slots(
-        st.cuts.lp_epoch.orig_num_rows,
-        st.cuts.tree_cuts.initial_root_cuts,
-        st.cuts.lp_epoch.active_cuts.len(),
-    );
-    raw.pool == 0 && raw.fresh == 0
+    }
 }
 
 pub(super) fn maybe_separate_tree_cuts_serial(
@@ -450,105 +579,46 @@ pub(super) fn maybe_separate_tree_cuts_serial(
     bounds_pair: (&mut f64, &mut f64),
     dbg_in_node: bool,
 ) -> TreeSepAction {
-    if env.budget.is_time_exceeded() || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
-        return TreeSepAction::None;
-    }
-    let slots = effective_tree_cut_slots(env, st);
-    if slots.pool == 0 && slots.fresh == 0 {
-        if is_capacity_saturated(st) {
-            let old_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
-            if try_compact_saturated_tree_cuts(env, st) > 0 {
-                let warm = remap_basis_to_epoch(
-                    &lp_sol.basis,
-                    &old_cuts,
-                    &st.cuts.lp_epoch.active_cuts,
-                    st.cuts.lp_epoch.orig_num_rows,
-                    st.cuts.lp_epoch.lp.num_cols,
-                );
-                sync_non_optimal_basis(st, warm, lp_sol);
-            }
+    match run_tree_sep_round(
+        env,
+        st,
+        SepTarget::Serial {
+            depth: node.depth,
+            primal: &lp_sol.primal,
+            basis: &lp_sol.basis,
+        },
+    ) {
+        SepRoundResult::Skipped => TreeSepAction::None,
+        SepRoundResult::SaturatedCompacted(old_cuts) => {
+            let warm = remap_basis_to_epoch(
+                &lp_sol.basis,
+                &old_cuts,
+                &st.cuts.lp_epoch.active_cuts,
+                st.cuts.lp_epoch.orig_num_rows,
+                st.cuts.lp_epoch.lp.num_cols,
+            );
+            sync_non_optimal_basis(st, warm, lp_sol);
+            TreeSepAction::None
         }
-        return TreeSepAction::None;
+        SepRoundResult::Ran {
+            old_cuts,
+            pool_scan,
+            fresh_scan,
+            install_w0,
+            ..
+        } => {
+            let added = pool_scan.map_or(0, |s| s.added) + fresh_scan.map_or(0, |s| s.added);
+            if added == 0 {
+                record_sep_round_outcomes(st, pool_scan, fresh_scan, 0, false);
+                return TreeSepAction::None;
+            }
+            let (action, gained) =
+                resolve_after_tree_cuts(env, st, &old_cuts, dbg_in_node, lp_sol, bounds_pair);
+            let shared_work = crate::work::current().saturating_sub(install_w0);
+            record_sep_round_outcomes(st, pool_scan, fresh_scan, shared_work, gained);
+            action
+        }
     }
-
-    let policy = st.cuts.cut_cache.pool.policy();
-    let pool_w0 = crate::work::current();
-    let ran_pool = slots.pool > 0
-        && st.cuts.tree_cuts.sep.should_scan(
-            node.depth,
-            st.ctrl.nodes_processed,
-            pool_w0,
-            st.cuts.cut_cache.pool.has_pooled(),
-        );
-    let pool_chosen = if ran_pool {
-        let cap = policy.tree_pool_max_reactivate.min(slots.pool);
-        run_tree_pool_select(env, st, &lp_sol.primal, cap)
-    } else {
-        Vec::new()
-    };
-    let pool_scan_work = if ran_pool {
-        crate::work::current().saturating_sub(pool_w0)
-    } else {
-        0
-    };
-
-    let rem_after_pool = slots.fresh.saturating_sub(pool_chosen.len());
-    let fresh_w0 = crate::work::current();
-    let ran_fresh = slots.fresh > 0
-        && pool_chosen.len() < policy.tree_fresh_pool_yield_threshold
-        && rem_after_pool > 0
-        && st.cuts.tree_cuts.fresh.should_separate(
-            node.depth,
-            policy.tree_fresh_max_depth,
-            st.ctrl.nodes_processed,
-            fresh_w0,
-        );
-    let fresh_res = if ran_fresh {
-        let preselected: Vec<Cut> = pool_chosen.iter().map(|(_, c)| c.clone()).collect();
-        let max_add = policy.tree_fresh_max_add.min(rem_after_pool);
-        let src = FreshGmiSource::StateNode(&lp_sol.basis);
-        run_tree_fresh_sep(env, st, &lp_sol.primal, src, &preselected, max_add)
-    } else {
-        TreeFreshSepResult::default()
-    };
-    let fresh_scan_work = if ran_fresh {
-        crate::work::current().saturating_sub(fresh_w0)
-    } else {
-        0
-    };
-
-    let shared_w0 = crate::work::current();
-    let old_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
-    let (pool_added, fresh_added) = if pool_chosen.is_empty() && fresh_res.selected.is_empty() {
-        (0, 0)
-    } else {
-        install_tree_cuts_batched(
-            env,
-            st,
-            pool_chosen,
-            fresh_res.selected,
-            fresh_res.unselected,
-        )
-    };
-    if pool_added + fresh_added == 0 {
-        record_tree_sep_outcomes(
-            st,
-            node.depth,
-            ran_pool.then_some((pool_scan_work, false)),
-            ran_fresh.then_some((fresh_scan_work, false)),
-        );
-        return TreeSepAction::None;
-    }
-
-    let resolve_ctx = TreeResolveCtx {
-        node_depth: node.depth,
-        old_cuts: &old_cuts,
-        dbg_in_node,
-        pool_scan: SepScanSummary::opt(ran_pool, pool_scan_work, pool_added),
-        fresh_scan: SepScanSummary::opt(ran_fresh, fresh_scan_work, fresh_added),
-        shared_w0,
-    };
-    resolve_after_tree_cuts(env, st, &resolve_ctx, lp_sol, bounds_pair)
 }
 
 fn pick_best_candidate(
@@ -567,109 +637,29 @@ pub(super) fn maybe_separate_tree_cuts_parallel(
     st: &mut TreeState<'_, '_>,
     candidates: &[ParallelSepCandidate],
 ) -> usize {
-    if candidates.is_empty()
-        || env.budget.is_time_exceeded()
-        || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
-    {
+    if candidates.is_empty() {
         return 0;
     }
-    let slots = effective_tree_cut_slots(env, st);
-    if slots.pool == 0 && slots.fresh == 0 {
-        if is_capacity_saturated(st) {
-            let _ = try_compact_saturated_tree_cuts(env, st);
-        }
+    let SepRoundResult::Ran {
+        pool_scan,
+        fresh_scan,
+        install_w0,
+        total_w0,
+        elapsed_s,
+        ..
+    } = run_tree_sep_round(env, st, SepTarget::Parallel(candidates))
+    else {
         return 0;
-    }
-
-    let policy = st.cuts.cut_cache.pool.policy();
-    let t0 = Timer::start();
-    let w0 = crate::work::current();
-    let pool_best = (slots.pool > 0 && st.cuts.cut_cache.pool.has_pooled())
-        .then(|| {
-            pick_best_candidate(candidates, |c| {
-                st.cuts
-                    .tree_cuts
-                    .sep
-                    .should_scan(c.depth, st.ctrl.nodes_processed, w0, true)
-            })
-        })
-        .flatten();
-    let pool_chosen = pool_best.map_or_else(Vec::new, |cand| {
-        run_tree_pool_select(
-            env,
-            st,
-            &cand.primal,
-            policy.tree_pool_max_reactivate.min(slots.pool),
-        )
-    });
-    let pool_scan_work = pool_best.map_or(0, |_| crate::work::current().saturating_sub(w0));
-
-    let rem_after_pool = slots.fresh.saturating_sub(pool_chosen.len());
-    let fresh_w0 = crate::work::current();
-    let gmi_enabled = env.config.toggles.is_enabled(Component::Gmi);
-    let fresh_best = (slots.fresh > 0
-        && pool_chosen.len() < policy.tree_fresh_pool_yield_threshold
-        && rem_after_pool > 0)
-        .then(|| {
-            pick_best_candidate(candidates, |c| {
-                (!gmi_enabled || c.gmi_ctx.is_some())
-                    && st.cuts.tree_cuts.fresh.should_separate(
-                        c.depth,
-                        policy.tree_fresh_max_depth,
-                        st.ctrl.nodes_processed,
-                        fresh_w0,
-                    )
-            })
-        })
-        .flatten();
-    let fresh_res = fresh_best.map_or_else(TreeFreshSepResult::default, |cand| {
-        let preselected: Vec<Cut> = pool_chosen.iter().map(|(_, c)| c.clone()).collect();
-        let gmi = cand.gmi_ctx.as_deref().map_or(FreshGmiSource::None, |g| {
-            FreshGmiSource::External(TreeFreshGmiInput {
-                basis: &g.basis,
-                node_lb: &g.node_lb,
-                node_ub: &g.node_ub,
-            })
-        });
-        let max_add = policy.tree_fresh_max_add.min(rem_after_pool);
-        run_tree_fresh_sep(env, st, &cand.primal, gmi, &preselected, max_add)
-    });
-    let fresh_scan_work = fresh_best.map_or(0, |_| crate::work::current().saturating_sub(fresh_w0));
-    if pool_best.is_none() && fresh_best.is_none() {
-        return 0;
-    }
-
-    let install_w0 = crate::work::current();
-    let (pool_added, fresh_added) = if pool_chosen.is_empty() && fresh_res.selected.is_empty() {
-        (0, 0)
-    } else {
-        install_tree_cuts_batched(
-            env,
-            st,
-            pool_chosen,
-            fresh_res.selected,
-            fresh_res.unselected,
-        )
     };
-    let dt = t0.elapsed_s();
     let now_w = crate::work::current();
     let install_work = now_w.saturating_sub(install_w0);
-    let total_work = now_w.saturating_sub(w0);
-    let tc = &mut st.cuts.tree_cuts;
-    if let Some(c) = pool_best {
-        let w = pool_scan_work.saturating_add(if pool_added > 0 { install_work } else { 0 });
-        tc.sep
-            .record_outcome(c.depth, st.ctrl.nodes_processed, w, pool_added > 0);
-    }
-    if let Some(c) = fresh_best {
-        let w = fresh_scan_work.saturating_add(if fresh_added > 0 { install_work } else { 0 });
-        tc.fresh
-            .record_outcome(c.depth, st.ctrl.nodes_processed, w, fresh_added > 0);
-    }
+    record_sep_round_outcomes(st, pool_scan, fresh_scan, install_work, true);
     let ep_tel = &mut st.metrics.telemetry.lp_epochs;
-    ep_tel.tree_sep_merge_s += dt;
-    ep_tel.tree_sep_merge_work = ep_tel.tree_sep_merge_work.saturating_add(total_work);
-    pool_added + fresh_added
+    ep_tel.tree_sep_merge_s += elapsed_s;
+    ep_tel.tree_sep_merge_work = ep_tel
+        .tree_sep_merge_work
+        .saturating_add(now_w.saturating_sub(total_w0));
+    pool_scan.map_or(0, |s| s.added) + fresh_scan.map_or(0, |s| s.added)
 }
 
 #[cfg(test)]

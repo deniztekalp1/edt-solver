@@ -72,8 +72,9 @@ impl ObjCutoff {
 }
 
 #[inline]
-pub(super) fn term_bound_up(coeff: f64, b: f64) -> Option<f64> {
-    mul_directed(coeff, b, true)
+fn note_inf(inf_cnt: &mut u32, uniq_inf: &mut Option<usize>, idx: usize) {
+    *inf_cnt = inf_cnt.saturating_add(1);
+    *uniq_inf = (*inf_cnt == 1).then_some(idx);
 }
 
 #[inline]
@@ -199,13 +200,12 @@ impl ObjPropModel {
             self.root_min_bnd[idx] = b;
             if let (Some(lo), Some(hi)) = (
                 term_bound_down(term.coeff, root_lb[j], root_ub[j]),
-                term_bound_up(term.coeff, b),
+                mul_directed(term.coeff, b, true),
             ) {
                 fin_lo = add_directed(fin_lo, lo, false);
                 self.root_term_hi[idx] = hi;
             } else {
-                inf_cnt = inf_cnt.saturating_add(1);
-                uniq_inf = if inf_cnt == 1 { Some(idx) } else { None };
+                note_inf(&mut inf_cnt, &mut uniq_inf, idx);
                 self.root_term_hi[idx] = f64::NAN;
             }
         }
@@ -258,8 +258,7 @@ impl ObjPropModel {
                     return None;
                 }
             } else {
-                inf_cnt = inf_cnt.saturating_add(1);
-                uniq_inf = if inf_cnt == 1 { Some(idx) } else { None };
+                note_inf(&mut inf_cnt, &mut uniq_inf, idx);
                 if inf_cnt >= 2 {
                     return Some(MinActivity {
                         fin_min_lo: fin_lo,
@@ -334,40 +333,34 @@ impl ObjPropModel {
         opts: ObjSweepOpts<'_>,
         mut on_tighten: impl FnMut(usize, bool, f64, f64),
     ) -> ObjSweepOutcome {
+        let none = |terms_used| ObjSweepOutcome {
+            result: ObjSweepResult::NoTightening,
+            terms_used,
+        };
         if self.terms.is_empty() || !self.min_obj_offset.is_finite() || opts.max_terms == 0 {
-            return ObjSweepOutcome {
-                result: ObjSweepResult::NoTightening,
-                terms_used: 0,
-            };
+            return none(0);
         }
         let (lb, ub) = bounds;
-        let can_incremental = opts.touched_from_root.is_some_and(|touched| {
-            self.terms.len() > INCREMENTAL_MIN_TERMS
-                && self.root_inf_min <= 1
-                && touched.len().saturating_mul(2) < self.terms.len()
-                && self.root_fin_min_lo.is_finite()
-                && touched.len() <= opts.max_terms
-        });
-
-        let act = if can_incremental
-            && let Some(touched) = opts.touched_from_root
-            && let Some(inc_act) = self.eval_min_activity_incremental(lb, ub, touched)
-        {
-            inc_act
+        let inc_act = opts
+            .touched_from_root
+            .filter(|t| {
+                self.terms.len() > INCREMENTAL_MIN_TERMS
+                    && self.root_inf_min <= 1
+                    && t.len().saturating_mul(2) < self.terms.len()
+                    && self.root_fin_min_lo.is_finite()
+                    && t.len() <= opts.max_terms
+            })
+            .and_then(|t| self.eval_min_activity_incremental(lb, ub, t));
+        let act = if let Some(a) = inc_act {
+            a
         } else {
             if self.terms.len() > opts.max_terms {
-                return ObjSweepOutcome {
-                    result: ObjSweepResult::NoTightening,
-                    terms_used: 0,
-                };
+                return none(0);
             }
-            let Some(direct_act) = self.eval_min_activity_direct(lb, ub) else {
-                return ObjSweepOutcome {
-                    result: ObjSweepResult::NoTightening,
-                    terms_used: self.terms.len(),
-                };
+            let Some(a) = self.eval_min_activity_direct(lb, ub) else {
+                return none(self.terms.len());
             };
-            direct_act
+            a
         };
 
         let mut terms_used = act.terms_used;
@@ -384,11 +377,13 @@ impl ObjPropModel {
                 self.derive_unique_inf(reduced, act.unique_inf, slack_hi, lb, ub, &mut on_tighten)
             } else {
                 let slack_lo_break = add_directed(cutoff.cutoff_rhs, -act.fin_min_lo, false);
-                let scan_budget = opts.max_terms.saturating_sub(terms_used);
                 let (res, scanned) = self.derive_finite_terms(
                     reduced,
                     (slack_hi, slack_lo_break),
-                    (opts.can_use_root_span_break, scan_budget),
+                    (
+                        opts.can_use_root_span_break,
+                        opts.max_terms.saturating_sub(terms_used),
+                    ),
                     (lb, ub),
                     &mut on_tighten,
                 );

@@ -7,7 +7,7 @@ use crate::presolve::fbbt::splitmix64;
 use crate::presolve::postsolve::{PostsolveOp, PresolveMap, RowAggKind, RowAggregationOp};
 use crate::presolve::state::{infeasible_output, next_stamp, remap_binary_conflicts};
 use crate::presolve::{
-    MAX_EXPORTED_BINARY_CONFLICTS, PresolveOutput, PresolveStats, PresolveStatus,
+    BinaryConflict, MAX_EXPORTED_BINARY_CONFLICTS, PresolveOutput, PresolveStats, PresolveStatus,
     presolve_mip_with_options,
 };
 use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType};
@@ -101,57 +101,44 @@ fn prefilter_candidate_rows(
     budget: Budget,
 ) -> Option<CandRowFilter> {
     let n = problem.num_vars();
-    let mut col_exact_ok = vec![false; n];
-    let mut col_at_most_ok = vec![false; n];
+    let (mut col_exact_ok, mut col_at_most_ok) = (vec![false; n], vec![false; n]);
     for (c, v) in problem.vars.iter().enumerate() {
         if matches!(v.var_type, VarType::Binary | VarType::Integer)
-            && v.lb.is_finite()
             && v.lb == 0.0
             && v.obj.is_finite()
         {
-            col_exact_ok[c] = (v.ub.is_finite() && v.ub >= 1.0) || v.ub == f64::INFINITY;
-            col_at_most_ok[c] = v.ub.is_finite() && v.ub.to_bits() == ONE_BITS;
+            col_exact_ok[c] = v.ub >= 1.0;
+            col_at_most_ok[c] = v.ub.to_bits() == ONE_BITS;
         }
     }
 
-    let mut cand_rows = Vec::new();
-    let mut col_in_cand = vec![false; n];
+    let (mut cand_rows, mut col_in_cand) = (Vec::new(), vec![false; n]);
     let (mut exact_cnt, mut at_most_cnt) = (0usize, 0usize);
     for (r, row) in problem.rows.iter().enumerate() {
         if r.is_multiple_of(4096) && budget.is_time_exceeded() {
             return None;
         }
         crate::work::add(1);
-        if row.cols.len() < 2 || row.cols.len() != row.vals.len() {
+        if row.cols.len() < 2
+            || row.cols.len() != row.vals.len()
+            || row.rhs.to_bits() != ONE_BITS
+            || !row.vals.iter().all(|&a| a.to_bits() == ONE_BITS)
+        {
             continue;
         }
-        let kind = if modes.exact_one
-            && row.sense == RowSense::Eq
-            && row.lhs.to_bits() == ONE_BITS
-            && row.rhs.to_bits() == ONE_BITS
+        let kind = if modes.exact_one && row.sense == RowSense::Eq && row.lhs.to_bits() == ONE_BITS
         {
             RowAggKind::ExactlyOne
-        } else if modes.at_most_one
-            && row.sense == RowSense::Le
-            && row.lhs == f64::NEG_INFINITY
-            && row.rhs.to_bits() == ONE_BITS
-        {
+        } else if modes.at_most_one && row.sense == RowSense::Le && row.lhs == f64::NEG_INFINITY {
             RowAggKind::AtMostOne
         } else {
             continue;
         };
-        if !row.vals.iter().all(|&a| a.to_bits() == ONE_BITS) {
-            continue;
-        }
-        let ok_mask = match kind {
+        let ok = match kind {
             RowAggKind::ExactlyOne => &col_exact_ok,
             RowAggKind::AtMostOne => &col_at_most_ok,
         };
-        if !row
-            .cols
-            .iter()
-            .all(|c| c.as_usize() < n && ok_mask[c.as_usize()])
-        {
+        if !row.cols.iter().all(|c| ok.get(c.as_usize()) == Some(&true)) {
             continue;
         }
         match kind {
@@ -172,10 +159,8 @@ fn build_col_incidence(
     budget: Budget,
 ) -> Option<ColIncidence> {
     let (n, m) = (problem.num_vars(), problem.num_rows());
-    let mut col_entries = vec![Vec::new(); n];
-    let mut last_row_seen = vec![usize::MAX; n];
-    let mut col_bad = vec![false; n];
-    let mut row_has_dup = vec![false; m];
+    let (mut col_entries, mut last_row_seen) = (vec![Vec::new(); n], vec![usize::MAX; n]);
+    let (mut col_bad, mut row_has_dup) = (vec![false; n], vec![false; m]);
 
     for (r, row) in problem.rows.iter().enumerate() {
         if r.is_multiple_of(4096) && budget.is_time_exceeded() {
@@ -187,9 +172,9 @@ fn build_col_incidence(
         if row.cols.len() != row.vals.len() {
             return None;
         }
-        let row_bounds_nan = row.lhs.is_nan() || row.rhs.is_nan();
+        let bad_row = row.lhs.is_nan() || row.rhs.is_nan();
         crate::work::add((row.cols.len() + 1) as u64);
-        for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
+        for (&col, &a) in row.cols.iter().zip(&row.vals) {
             let c = col.as_usize();
             if c >= n {
                 return None;
@@ -198,12 +183,11 @@ fn build_col_incidence(
                 continue;
             }
             if last_row_seen[c] == r {
-                col_bad[c] = true;
-                row_has_dup[r] = true;
+                (col_bad[c], row_has_dup[r]) = (true, true);
             } else {
                 last_row_seen[c] = r;
             }
-            if !a.is_finite() || row_bounds_nan {
+            if !a.is_finite() || bad_row {
                 col_bad[c] = true;
             } else if a != 0.0 {
                 col_entries[c].push((r, canonical_f64_bits(a)));
@@ -346,9 +330,7 @@ fn extract_exact_groups(
     budget: Budget,
 ) -> Option<Vec<CandidateGroup>> {
     let mut col_stamp = vec![0u32; problem.num_vars()];
-    let mut stamp = 0u32;
-    let mut groups = Vec::new();
-    let mut start = 0usize;
+    let (mut stamp, mut groups, mut start) = (0u32, Vec::new(), 0usize);
     while start < buckets.len() {
         if budget.is_time_exceeded() {
             return None;
@@ -365,68 +347,65 @@ fn extract_exact_groups(
         {
             end += 1;
         }
-        if end - start >= 2 {
-            let mut valid_rows: Vec<(usize, Vec<usize>)> = Vec::with_capacity(end - start);
-            for &(_, _, _, _, r) in &buckets[start..end] {
-                if budget.is_time_exceeded() {
-                    return None;
-                }
-                let mut cols: Vec<usize> =
-                    problem.rows[r].cols.iter().map(|c| c.as_usize()).collect();
-                cols.sort_unstable_by(|&c1, &c2| {
-                    cmp_option_key(problem, &inc.col_entries, r, c1, r, c2)
-                        .then_with(|| c1.cmp(&c2))
-                });
-                crate::work::add((cols.len() as u64).saturating_mul(2));
-                if !cols.windows(2).any(|w| {
-                    cmp_option_key(problem, &inc.col_entries, r, w[0], r, w[1]) == Ordering::Equal
-                }) {
-                    valid_rows.push((r, cols));
-                }
+        let slice = &buckets[start..end];
+        start = end;
+        if slice.len() < 2 {
+            continue;
+        }
+        let mut valid_rows: Vec<(usize, Vec<usize>)> = Vec::with_capacity(slice.len());
+        for &(_, _, _, _, r) in slice {
+            if budget.is_time_exceeded() {
+                return None;
             }
-            if valid_rows.len() >= 2 {
-                valid_rows.sort_unstable_by(|a, b| {
-                    cmp_sorted_rows(problem, &inc.col_entries, a, b).then_with(|| a.0.cmp(&b.0))
-                });
-                crate::work::add((valid_rows.len() as u64).saturating_mul(q as u64));
-                let mut rs = 0usize;
-                while rs < valid_rows.len() {
-                    let mut re = rs + 1;
-                    while re < valid_rows.len()
-                        && cmp_sorted_rows(
-                            problem,
-                            &inc.col_entries,
-                            &valid_rows[rs],
-                            &valid_rows[re],
-                        ) == Ordering::Equal
-                    {
-                        re += 1;
-                    }
-                    if re - rs >= 2 {
-                        let st_id = next_stamp(&mut stamp, &mut col_stamp);
-                        let (mut kept_rows, mut kept_cols) = (Vec::new(), Vec::new());
-                        for (r, cols) in &valid_rows[rs..re] {
-                            if cols.iter().all(|&c| col_stamp[c] != st_id) {
-                                for &c in cols {
-                                    col_stamp[c] = st_id;
-                                }
-                                kept_rows.push(*r);
-                                kept_cols.push(cols.clone());
-                            }
-                        }
-                        if kept_rows.len() >= 2 {
-                            groups.push(CandidateGroup {
-                                kind,
-                                rows: kept_rows,
-                                row_cols: kept_cols,
-                            });
-                        }
-                    }
-                    rs = re;
-                }
+            let mut cols: Vec<usize> = problem.rows[r].cols.iter().map(|c| c.as_usize()).collect();
+            cols.sort_unstable_by(|&c1, &c2| {
+                cmp_option_key(problem, &inc.col_entries, r, c1, r, c2).then_with(|| c1.cmp(&c2))
+            });
+            crate::work::add((cols.len() as u64).saturating_mul(2));
+            if !cols.windows(2).any(|w| {
+                cmp_option_key(problem, &inc.col_entries, r, w[0], r, w[1]) == Ordering::Equal
+            }) {
+                valid_rows.push((r, cols));
             }
         }
-        start = end;
+        if valid_rows.len() < 2 {
+            continue;
+        }
+        valid_rows.sort_unstable_by(|a, b| {
+            cmp_sorted_rows(problem, &inc.col_entries, a, b).then_with(|| a.0.cmp(&b.0))
+        });
+        crate::work::add((valid_rows.len() as u64).saturating_mul(q as u64));
+        let mut rs = 0usize;
+        while rs < valid_rows.len() {
+            let mut re = rs + 1;
+            while re < valid_rows.len()
+                && cmp_sorted_rows(problem, &inc.col_entries, &valid_rows[rs], &valid_rows[re])
+                    == Ordering::Equal
+            {
+                re += 1;
+            }
+            if re - rs >= 2 {
+                let st_id = next_stamp(&mut stamp, &mut col_stamp);
+                let (mut kept_rows, mut kept_cols) = (Vec::new(), Vec::new());
+                for (r, cols) in &valid_rows[rs..re] {
+                    if cols.iter().all(|&c| col_stamp[c] != st_id) {
+                        for &c in cols {
+                            col_stamp[c] = st_id;
+                        }
+                        kept_rows.push(*r);
+                        kept_cols.push(cols.clone());
+                    }
+                }
+                if kept_rows.len() >= 2 {
+                    groups.push(CandidateGroup {
+                        kind,
+                        rows: kept_rows,
+                        row_cols: kept_cols,
+                    });
+                }
+            }
+            rs = re;
+        }
     }
     Some(groups)
 }
@@ -613,42 +592,35 @@ fn aggregate_interchangeable_rows_impl(
 
 #[must_use]
 pub fn aggregate_interchangeable_rows_with_modes(
-    problem: &MipProblem,
-    modes: RowAggModes,
-    budget: Budget,
+    p: &MipProblem,
+    m: RowAggModes,
+    b: Budget,
 ) -> Option<RowAggStep> {
-    aggregate_interchangeable_rows_impl(problem, modes, budget, true)
+    aggregate_interchangeable_rows_impl(p, m, b, true)
 }
 
 #[doc(hidden)]
 #[must_use]
 pub fn aggregate_interchangeable_rows_with_modes_forced_collision(
-    problem: &MipProblem,
-    modes: RowAggModes,
-    budget: Budget,
+    p: &MipProblem,
+    m: RowAggModes,
+    b: Budget,
 ) -> Option<RowAggStep> {
-    aggregate_interchangeable_rows_impl(problem, modes, budget, false)
+    aggregate_interchangeable_rows_impl(p, m, b, false)
 }
 
 #[must_use]
-pub fn aggregate_interchangeable_rows_once(
-    problem: &MipProblem,
-    budget: Budget,
-) -> Option<RowAggStep> {
-    aggregate_interchangeable_rows_with_modes(problem, RowAggModes::EXACT_ONE_ONLY, budget)
+pub fn aggregate_interchangeable_rows_once(p: &MipProblem, b: Budget) -> Option<RowAggStep> {
+    aggregate_interchangeable_rows_with_modes(p, RowAggModes::EXACT_ONE_ONLY, b)
 }
 
 #[doc(hidden)]
 #[must_use]
 pub fn aggregate_interchangeable_rows_once_forced_collision(
-    problem: &MipProblem,
-    budget: Budget,
+    p: &MipProblem,
+    b: Budget,
 ) -> Option<RowAggStep> {
-    aggregate_interchangeable_rows_with_modes_forced_collision(
-        problem,
-        RowAggModes::EXACT_ONE_ONLY,
-        budget,
-    )
+    aggregate_interchangeable_rows_with_modes_forced_collision(p, RowAggModes::EXACT_ONE_ONLY, b)
 }
 
 // ---------- Stage driver & shared post-stage cleanup ----------
@@ -665,7 +637,7 @@ fn verify_and_update_stage_debug_sol(
     let x_mid: Vec<f64> = old_map
         .reduced_to_orig
         .iter()
-        .map(|&orig_j| dbg.values.get(orig_j).copied().unwrap_or(0.0))
+        .map(|&j| dbg.values.get(j).copied().unwrap_or(0.0))
         .collect();
     let x_red_opt = step_map.project_to_reduced(&x_mid);
     #[cfg(feature = "paranoia")]
@@ -684,8 +656,7 @@ fn verify_and_update_stage_debug_sol(
         }
     }
     #[cfg(feature = "paranoia")]
-    let prev_min_obj = dbg.min_obj(problem);
-
+    let prev_min = dbg.min_obj(problem);
     for (red_j, &orig_j) in new_map.reduced_to_orig.iter().enumerate() {
         if let Some(slot) = dbg.values.get_mut(orig_j) {
             *slot = x_red[red_j];
@@ -716,17 +687,14 @@ fn verify_and_update_stage_debug_sol(
                 );
                 let cur_min = crate::reformulate::lattice::to_min_val(problem.obj_sense, o_obj);
                 assert!(
-                    cur_min
-                        <= prev_min_obj
-                            + dbg.tol * 1.0_f64.max(prev_min_obj.abs()).max(cur_min.abs()),
-                    "PARANOIA: {stage_name} worsened debug witness min_obj: {cur_min} > {prev_min_obj}"
+                    cur_min <= prev_min + dbg.tol * 1.0_f64.max(prev_min.abs()).max(cur_min.abs()),
+                    "PARANOIA: {stage_name} worsened debug witness min_obj: {cur_min} > {prev_min}"
                 );
             }
         }
     }
     #[cfg(not(feature = "paranoia"))]
     let _ = (problem, stage_name);
-
     if let Ok(orig_vals) = unmapped {
         dbg.set_orig_values(orig_vals);
     }
@@ -770,6 +738,26 @@ pub(super) fn merge_presolve_stats(dst: &mut PresolveStats, src: &PresolveStats)
     }
 }
 
+fn remap_conflicts_through_step(
+    conflicts: &[BinaryConflict],
+    step_map: &PresolveMap,
+    next_vars: &[crate::problem::Variable],
+    next_reduced_to_orig: &[usize],
+    debug_sol: Option<&DebugSolution>,
+) -> Vec<BinaryConflict> {
+    let mut old_to_new = vec![None; step_map.orig_num_vars];
+    for (new_j, &old_j) in step_map.reduced_to_orig.iter().enumerate() {
+        old_to_new[old_j] = Some(new_j);
+    }
+    remap_binary_conflicts(
+        [conflicts, &[], &[]],
+        &old_to_new,
+        next_vars,
+        next_reduced_to_orig,
+        debug_sol,
+    )
+}
+
 pub(super) fn commit_stage_step(
     problem: &MipProblem,
     out: &mut PresolveOutput,
@@ -793,19 +781,42 @@ pub(super) fn commit_stage_step(
             stage_name,
         );
     }
-    let mut old_to_new = vec![None; step_map.orig_num_vars];
-    for (new_j, &old_j) in step_map.reduced_to_orig.iter().enumerate() {
-        old_to_new[old_j] = Some(new_j);
-    }
-    out.binary_conflicts = remap_binary_conflicts(
-        [out.binary_conflicts.as_slice(), &[], &[]],
-        &old_to_new,
+    out.binary_conflicts = remap_conflicts_through_step(
+        &out.binary_conflicts,
+        step_map,
         &step_reduced.vars,
         &new_map.reduced_to_orig,
         out.debug_sol.as_ref(),
     );
     out.reduced = step_reduced;
     out.map = new_map;
+}
+
+fn try_row_agg_pass(
+    problem: &MipProblem,
+    out: &mut PresolveOutput,
+    modes: RowAggModes,
+    budget: Budget,
+    fallback_slot: Option<&mut Option<PresolveOutput>>,
+) -> bool {
+    let t = Timer::start();
+    let Some(step) = aggregate_interchangeable_rows_with_modes(&out.reduced, modes, budget) else {
+        record_stage_pass(&mut out.stats, "row_aggregation", None, t.elapsed_s());
+        return false;
+    };
+    if let Some(slot) = fallback_slot {
+        *slot = Some(out.clone());
+    }
+    commit_stage_step(
+        problem,
+        out,
+        "row_aggregation",
+        &step.map,
+        step.reduced,
+        (step.cols_removed, step.rows_removed, step.nnz_delta),
+        t.elapsed_s(),
+    );
+    true
 }
 
 pub(super) fn apply_row_aggregation_stage(
@@ -818,38 +829,19 @@ pub(super) fn apply_row_aggregation_stage(
         exact_one: toggles.is_enabled(Component::RowAggregation),
         at_most_one: toggles.is_enabled(Component::RowAggregationOptional),
     };
-    let t1 = Timer::start();
-    let Some(step1) = aggregate_interchangeable_rows_with_modes(&out.reduced, modes, budget) else {
-        record_stage_pass(&mut out.stats, "row_aggregation", None, t1.elapsed_s());
-        return out;
-    };
     let cleanup_enabled = toggles.is_enabled(Component::RowAggregationCleanup);
-    let pre_fallback = cleanup_enabled.then(|| out.clone());
-    commit_stage_step(
+    let mut pre_fallback = None;
+    if !try_row_agg_pass(
         problem,
         &mut out,
-        "row_aggregation",
-        &step1.map,
-        step1.reduced,
-        (step1.cols_removed, step1.rows_removed, step1.nnz_delta),
-        t1.elapsed_s(),
-    );
-
+        modes,
+        budget,
+        cleanup_enabled.then_some(&mut pre_fallback),
+    ) {
+        return out;
+    }
     if !budget.is_time_exceeded() {
-        let t2 = Timer::start();
-        if let Some(s2) = aggregate_interchangeable_rows_with_modes(&out.reduced, modes, budget) {
-            commit_stage_step(
-                problem,
-                &mut out,
-                "row_aggregation",
-                &s2.map,
-                s2.reduced,
-                (s2.cols_removed, s2.rows_removed, s2.nnz_delta),
-                t2.elapsed_s(),
-            );
-        } else {
-            record_stage_pass(&mut out.stats, "row_aggregation", None, t2.elapsed_s());
-        }
+        try_row_agg_pass(problem, &mut out, modes, budget, None);
     }
     if !cleanup_enabled || budget.is_time_exceeded() {
         return out;
@@ -922,18 +914,14 @@ pub(super) fn finish_cleanup_solved(
         );
     }
     let debug_sol = out.debug_sol.map(|d| d.with_orig_values(orig_vals.clone()));
-    PresolveOutput {
-        status: PresolveStatus::Solved,
-        reduced: cleanup.reduced,
-        map: composed_map,
-        stats: out.stats,
-        fixed_solution: Some(orig_vals),
-        orig_lb: out.orig_lb,
-        orig_ub: out.orig_ub,
-        binary_conflicts: Vec::new(),
+    PresolveOutput::build(
+        PresolveStatus::Solved,
+        (cleanup.reduced, composed_map),
+        out.stats,
+        (out.orig_lb, out.orig_ub),
+        (Some(orig_vals), Vec::new()),
         debug_sol,
-        block_proj_cert: None,
-    }
+    )
 }
 
 pub(super) fn finish_cleanup_reduced(
@@ -978,13 +966,9 @@ pub(super) fn finish_cleanup_reduced(
         }
     }
 
-    let mut mid_to_clean = vec![None; cleanup.map.orig_num_vars];
-    for (clean_j, &mid_j) in cleanup.map.reduced_to_orig.iter().enumerate() {
-        mid_to_clean[mid_j] = Some(clean_j);
-    }
-    let mut merged_conflicts = remap_binary_conflicts(
-        [out.binary_conflicts.as_slice(), &[], &[]],
-        &mid_to_clean,
+    let mut merged_conflicts = remap_conflicts_through_step(
+        &out.binary_conflicts,
+        &cleanup.map,
         &cleanup.reduced.vars,
         &composed_map.reduced_to_orig,
         out.debug_sol.as_ref(),
@@ -994,16 +978,12 @@ pub(super) fn finish_cleanup_reduced(
     merged_conflicts.dedup();
     merged_conflicts.truncate(MAX_EXPORTED_BINARY_CONFLICTS);
 
-    PresolveOutput {
-        status: PresolveStatus::Reduced,
-        reduced: cleanup.reduced,
-        map: composed_map,
-        stats: out.stats,
-        fixed_solution: None,
-        orig_lb: out.orig_lb,
-        orig_ub: out.orig_ub,
-        binary_conflicts: merged_conflicts,
-        debug_sol: out.debug_sol,
-        block_proj_cert: None,
-    }
+    PresolveOutput::build(
+        PresolveStatus::Reduced,
+        (cleanup.reduced, composed_map),
+        out.stats,
+        (out.orig_lb, out.orig_ub),
+        (None, merged_conflicts),
+        out.debug_sol,
+    )
 }

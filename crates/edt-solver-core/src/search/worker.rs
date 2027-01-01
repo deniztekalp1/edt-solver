@@ -1,31 +1,35 @@
 //! Thread-private parallel B&B worker evaluation using the shared node core helpers.
 
 use crate::cuts::CutRowObs;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
+use crate::index::NodeId;
+use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::conflict::WatchState;
-use crate::search::conflict_dual::ExtractedCutoffDualProof;
 use crate::search::conflict_dual::{
-    WorkerCutoffFarkas, build_worker_cutoff_farkas, eval_worker_bound_prune_and_dual_proof,
+    build_worker_cutoff_farkas, eval_worker_bound_prune_and_dual_proof,
 };
 use crate::search::conflict_trail::apply_node_bounds_trailed;
 use crate::search::fbbt::FbbtWork;
-use crate::search::fbbt_obj::{ObjBaseline, ObjPhaseOpts, ObjPropStatus, TrailMode};
-use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
-use crate::search::node_lp::{convert_node_outcome, solve_node_lp_with_retry};
-use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
-use crate::search::parallel_pool::{
-    ObjPropStats, RoundSnapshot, SlotInput, SlotStep, SlotStepKind, StaticTreeData,
-    VirtualSlotOutcome, maybe_capture_sep_candidate,
+use crate::search::fbbt_obj::ObjBaseline;
+use crate::search::leaf::{LeafBounds, LeafVerifyCtx};
+use crate::search::node_lp::{
+    NodeLeafStep, NodeLpOutcome, clamp_cutoff_dual, classify_node_lp_status,
+    resolve_node_integral_leaf, solve_epoch_node_lp,
 };
+use crate::search::parallel_pool::{
+    ObjPropStats, OptimalStepOutcome, RoundSnapshot, SlotInput, SlotStep, SlotStepKind,
+    StaticTreeData, StepNodeMeta, VirtualSlotOutcome, collect_worker_cut_obs,
+    maybe_capture_sep_candidate,
+};
+use crate::search::plunge_cache::propagate_node_obj_and_clique;
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
-use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::tree_state::BoundChain;
-use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
-    BoundChange, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
+    BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, make_branch_children,
+    node_safe_dual, select_plunge_branch_var, to_min_obj,
 };
 use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry};
+use crate::types::PrimalBound;
 use std::sync::Arc;
 
 pub(super) struct ParallelWorker {
@@ -43,164 +47,258 @@ struct WorkerEvalEnv<'a> {
     st: &'a StaticTreeData,
     snap: &'a RoundSnapshot,
     lp_cfg: &'a LpConfig,
-}
-
-pub(super) struct BatchNodeOutcome {
-    pub(super) node: SearchNode,
-    pub(super) recovered: bool,
-    pub(super) extra_lp_tel: Option<LpTelemetry>,
-    pub(super) result: WorkerNodeResult,
+    throttled_cap: Option<u64>,
 }
 
 pub(super) enum WorkerOptStatus {
-    LeafUnresolved,
-    IntegralLeaf(Vec<f64>),
-    PrunedByBound {
-        site: BoundPruneSite,
-        dual_proof: Option<ExtractedCutoffDualProof>,
-    },
     Fractional,
 }
 
 pub(super) struct OptimalNodeResult {
-    pub(super) iters: u64,
-    pub(super) node_lp_min_obj: f64,
     pub(super) node_safe_min_dual: f64,
     pub(super) status: WorkerOptStatus,
     pub(super) primal: Vec<f64>,
     pub(super) basis: Basis,
-    pub(super) parent_chain: BoundChain,
-    pub(super) extra_changes: Vec<BoundChange>,
-    pub(super) extra_incumbent: Option<Vec<f64>>,
-    pub(super) cut_obs: Option<Vec<CutRowObs>>,
     pub(super) cut_free_fallback: bool,
 }
 
-pub(super) enum WorkerNodeResult {
-    FbbtInfeasible,
-    CutoffPruned {
-        iters: u64,
-        farkas: Option<WorkerCutoffFarkas>,
-    },
-    LpInfeasible {
-        iters: u64,
-        farkas_ray: Option<Vec<(usize, f64)>>,
-        node_lb: Vec<f64>,
-        node_ub: Vec<f64>,
-    },
-    Incomplete {
-        iters: u64,
-    },
-    UnresolvedNumerical {
-        iters: u64,
-        fallback_branch: Option<(usize, f64)>,
-    },
-    Optimal(Box<OptimalNodeResult>),
+#[derive(Default)]
+struct WorkerStepMeta {
+    depth: u32,
+    iters: u64,
+    recovered: bool,
+    extra_lp_tel: Option<LpTelemetry>,
 }
 
-#[derive(Clone, Copy)]
-struct WorkerLpFlags {
-    cutoff_tightened: bool,
-    cut_free_fallback: bool,
+impl WorkerStepMeta {
+    fn into_step(self, kind: SlotStepKind) -> SlotStep {
+        SlotStep {
+            depth: self.depth,
+            iters: self.iters,
+            recovered: self.recovered,
+            extra_lp_tel: self.extra_lp_tel,
+            kind,
+        }
+    }
+
+    fn into_done(self, kind: SlotStepKind) -> WorkerEvalOut {
+        WorkerEvalOut::Done(Box::new(self.into_step(kind)))
+    }
+
+    fn into_opt_done(
+        self,
+        meta: StepNodeMeta,
+        node_lp_min_obj: f64,
+        extra_incumbent: Option<Vec<f64>>,
+        cut_obs: Option<Vec<CutRowObs>>,
+        outcome: OptimalStepOutcome,
+    ) -> WorkerEvalOut {
+        self.into_done(SlotStepKind::Optimal {
+            meta,
+            node_lp_min_obj,
+            extra_incumbent,
+            cut_obs,
+            outcome,
+        })
+    }
+}
+
+struct FractionalWorkerNode {
+    step_meta: WorkerStepMeta,
+    node_id: NodeId,
+    origin: StepNodeMeta,
+    node_lp_min_obj: f64,
+    parent_chain: BoundChain,
+    extra_changes: Vec<BoundChange>,
+    extra_incumbent: Option<Vec<f64>>,
+    cut_obs: Option<Vec<CutRowObs>>,
+    opt: OptimalNodeResult,
+}
+
+enum WorkerEvalOut {
+    Done(Box<SlotStep>),
+    Fractional(Box<FractionalWorkerNode>),
+}
+
+enum WorkerLeafRes {
+    Continue(Option<Vec<f64>>),
+    Infeasible,
+    Optimal(OptimalStepOutcome, Option<Vec<f64>>),
+}
+
+fn eval_worker_integral_leaf(
+    env: &WorkerEvalEnv<'_>,
+    bounds: (&[f64], &[f64]),
+    lp_sol: &mut LpSolution,
+    objs: (&mut f64, &mut f64),
+    iters: &mut u64,
+    cutoff_dep: bool,
+) -> WorkerLeafRes {
+    let (node_lp_min_obj, node_safe_min_dual) = objs;
+    let clamp_min = cutoff_dep
+        .then(|| env.snap.search.primal_bound.map(PrimalBound::min_obj))
+        .flatten();
+    let leaf_ctx = LeafVerifyCtx {
+        orig_problem: &env.st.orig_problem,
+        reduced: &env.st.reduced,
+        map: &env.st.map,
+        lp: &env.snap.model.lp_epoch.lp,
+        int_vars: &env.st.int_vars,
+        obj_is_integral: env.st.obj_is_integral,
+        budget: env.snap.policy.budget,
+        seed: env.st.seed,
+    };
+    let leaf_bounds = LeafBounds {
+        lb: bounds.0,
+        ub: bounds.1,
+        safe_min_dual: *node_safe_min_dual,
+        primal_bound: env.snap.search.primal_bound,
+        min_obj_offset: env.snap.search.min_obj_offset,
+    };
+    let mut dummy_tel = LpTelemetry::default();
+    match resolve_node_integral_leaf(
+        &leaf_ctx,
+        leaf_bounds,
+        clamp_min,
+        lp_sol,
+        (node_lp_min_obj, node_safe_min_dual),
+        iters,
+        &mut dummy_tel,
+    ) {
+        NodeLeafStep::Verified(sol) => {
+            WorkerLeafRes::Optimal(OptimalStepOutcome::IntegralLeaf(sol), None)
+        }
+        NodeLeafStep::Infeasible => WorkerLeafRes::Infeasible,
+        NodeLeafStep::PrunedByBound => WorkerLeafRes::Optimal(
+            OptimalStepOutcome::PrunedByBound(BoundPruneSite::LpOpt, None),
+            None,
+        ),
+        NodeLeafStep::Unresolved(inc) => {
+            WorkerLeafRes::Optimal(OptimalStepOutcome::LeafUnresolved(*node_safe_min_dual), inc)
+        }
+        NodeLeafStep::Fractional(inc) => {
+            if env.snap.search.primal_bound.is_some_and(|pb| {
+                pb.fathoms_min_dual_with_offset(*node_safe_min_dual, env.snap.search.min_obj_offset)
+            }) {
+                WorkerLeafRes::Optimal(
+                    OptimalStepOutcome::PrunedByBound(BoundPruneSite::LpOpt, None),
+                    inc,
+                )
+            } else {
+                WorkerLeafRes::Continue(inc)
+            }
+        }
+    }
 }
 
 fn finish_worker_lp(
-    mut iters: u64,
+    mut meta: WorkerStepMeta,
     mut lp_sol: LpSolution,
-    node: &SearchNode,
+    node: SearchNode,
     worker: &mut ParallelWorker,
     env: &WorkerEvalEnv<'_>,
-    flags: WorkerLpFlags,
+    flags: (bool, bool),
     profiler: &mut ComponentProfiler,
-) -> WorkerNodeResult {
-    let (cutoff_tightened, cut_free_fallback) = (flags.cutoff_tightened, flags.cut_free_fallback);
+) -> WorkerEvalOut {
+    let (cutoff_tightened, cut_free_fallback) = flags;
+    let cutoff_dep = cutoff_tightened || env.snap.model.root_cutoff_tightened;
+    let inc_min = env.snap.search.primal_bound.map(PrimalBound::min_obj);
     let mut node_lp_min_obj = to_min_obj(env.st.orig_sense, lp_sol.obj_value);
-    let mut node_safe_min_dual = clamp_worker_dual(
-        env.snap,
-        cutoff_tightened,
+    let mut node_safe_min_dual = clamp_cutoff_dual(
         node_safe_dual(
             &lp_sol,
             node.dual_bound,
             env.st.orig_sense,
             env.st.obj_is_integral,
         ),
+        cutoff_dep,
+        inc_min,
     );
-    let (mut bound_prune_site, dual_proof) = eval_worker_bound_prune_and_dual_proof(
+    let origin = (!cut_free_fallback).then_some(node.origin).flatten();
+    let (bound_prune_site, dual_proof) = eval_worker_bound_prune_and_dual_proof(
         (env.st, env.snap),
         &lp_sol,
         node_safe_min_dual,
         (&worker.node_lb, &worker.node_ub),
         &mut worker.fbbt.trail,
-        (cutoff_tightened, cut_free_fallback),
+        flags,
         profiler,
     );
     let cut_obs =
         (!cut_free_fallback && bound_prune_site.is_none() && env.snap.policy.track_cut_activity)
             .then(|| {
-                crate::search::parallel_pool::collect_worker_cut_obs(
+                collect_worker_cut_obs(
                     &env.snap.model.lp_epoch,
                     &lp_sol,
                     env.snap.policy.degenerate_slack_tol,
                 )
             })
             .flatten();
-    let (mut int_orig_sol, mut extra_incumbent, mut leaf_unresolved) = (None, None, false);
-    if bound_prune_site.is_none() && is_integer_feasible(&lp_sol.primal, &env.st.int_vars) {
+    if let Some(site) = bound_prune_site {
+        return meta.into_opt_done(
+            origin,
+            node_lp_min_obj,
+            None,
+            cut_obs,
+            OptimalStepOutcome::PrunedByBound(site, dual_proof),
+        );
+    }
+
+    let mut extra_incumbent = None;
+    if is_integer_feasible(&lp_sol.primal, &env.st.int_vars) {
         match eval_worker_integral_leaf(
-            env.st,
-            env.snap,
+            env,
             (&worker.node_lb, &worker.node_ub),
             &mut lp_sol,
             (&mut node_lp_min_obj, &mut node_safe_min_dual),
-            &mut iters,
-            cutoff_tightened,
+            &mut meta.iters,
+            cutoff_dep,
         ) {
-            Ok(leaf) => {
-                if leaf.is_cutoff {
-                    bound_prune_site = Some(BoundPruneSite::LpOpt);
-                }
-                int_orig_sol = leaf.int_orig_sol;
-                extra_incumbent = leaf.extra_incumbent;
-                leaf_unresolved = leaf.leaf_unresolved;
+            WorkerLeafRes::Continue(inc) => extra_incumbent = inc,
+            WorkerLeafRes::Optimal(outcome, inc) => {
+                return meta.into_opt_done(origin, node_lp_min_obj, inc, cut_obs, outcome);
             }
-            Err(early) => return early,
+            WorkerLeafRes::Infeasible if cutoff_tightened => {
+                return meta.into_done(SlotStepKind::CutoffPruned(None));
+            }
+            WorkerLeafRes::Infeasible => {
+                return meta.into_done(SlotStepKind::LpInfeasible {
+                    node,
+                    farkas_ray: None,
+                    node_lb: worker.node_lb.clone(),
+                    node_ub: worker.node_ub.clone(),
+                });
+            }
         }
     }
-    let is_cutoff = bound_prune_site.is_some();
+
     let mut extra_changes = Vec::new();
-    let parent_chain = if is_cutoff {
-        BoundChain::empty()
-    } else {
-        node.bound_changes.clone()
-    };
-    if !is_cutoff
-        && !leaf_unresolved
-        && int_orig_sol.is_none()
-        && !try_worker_local_rc_fix(env, worker, &lp_sol, node_safe_min_dual, &mut extra_changes)
-    {
-        bound_prune_site = Some(BoundPruneSite::Other);
+    if !try_worker_local_rc_fix(env, worker, &lp_sol, &mut extra_changes) {
+        return meta.into_opt_done(
+            origin,
+            node_lp_min_obj,
+            extra_incumbent,
+            cut_obs,
+            OptimalStepOutcome::PrunedByBound(BoundPruneSite::Other, None),
+        );
     }
-    let status = if let Some(site) = bound_prune_site {
-        WorkerOptStatus::PrunedByBound { site, dual_proof }
-    } else if leaf_unresolved {
-        WorkerOptStatus::LeafUnresolved
-    } else if let Some(sol) = int_orig_sol {
-        WorkerOptStatus::IntegralLeaf(sol)
-    } else {
-        WorkerOptStatus::Fractional
-    };
-    WorkerNodeResult::Optimal(Box::new(OptimalNodeResult {
-        iters,
+
+    WorkerEvalOut::Fractional(Box::new(FractionalWorkerNode {
+        step_meta: meta,
+        node_id: node.id,
+        origin,
         node_lp_min_obj,
-        node_safe_min_dual,
-        status,
-        primal: if is_cutoff { Vec::new() } else { lp_sol.primal },
-        basis: lp_sol.basis,
-        parent_chain,
+        parent_chain: node.bound_changes,
         extra_changes,
         extra_incumbent,
         cut_obs,
-        cut_free_fallback,
+        opt: OptimalNodeResult {
+            node_safe_min_dual,
+            status: WorkerOptStatus::Fractional,
+            primal: lp_sol.primal,
+            basis: lp_sol.basis,
+            cut_free_fallback,
+        },
     }))
 }
 
@@ -208,16 +306,10 @@ fn try_worker_local_rc_fix(
     env: &WorkerEvalEnv<'_>,
     worker: &mut ParallelWorker,
     lp_sol: &LpSolution,
-    node_safe_min_dual: f64,
     extra_changes: &mut Vec<BoundChange>,
 ) -> bool {
-    let Some(pb) = env.snap.search.primal_bound else {
-        return true;
-    };
-    if pb.fathoms_min_dual_with_offset(node_safe_min_dual, env.snap.search.min_obj_offset) {
-        return true;
-    }
-    let Some(exact_dual) = lp_sol.safe_dual_bound else {
+    let (Some(pb), Some(exact_dual)) = (env.snap.search.primal_bound, lp_sol.safe_dual_bound)
+    else {
         return true;
     };
     let rc_in = RcFixInput {
@@ -233,6 +325,73 @@ fn try_worker_local_rc_fix(
         &mut worker.node_lb,
         &mut worker.node_ub,
         extra_changes,
+    )
+}
+
+fn branch_worker_node(
+    frac: FractionalWorkerNode,
+    node_bounds: (&[f64], &[f64]),
+    static_data: &StaticTreeData,
+    snap: &RoundSnapshot,
+) -> (SlotStep, Option<SearchNode>) {
+    let depth = frac.step_meta.depth;
+    let opt = frac.opt;
+    let make_step = |outcome: OptimalStepOutcome| {
+        frac.step_meta.into_step(SlotStepKind::Optimal {
+            meta: frac.origin,
+            node_lp_min_obj: frac.node_lp_min_obj,
+            extra_incumbent: frac.extra_incumbent,
+            cut_obs: frac.cut_obs,
+            outcome,
+        })
+    };
+    let Some(bvar) = select_plunge_branch_var(
+        &static_data.int_vars,
+        &opt.primal,
+        node_bounds,
+        &snap.search.pseudocosts,
+        snap.search.max_activity,
+        &snap.search.activity,
+    ) else {
+        return (
+            make_step(OptimalStepOutcome::AllIntegralUnresolved(
+                opt.node_safe_min_dual,
+            )),
+            None,
+        );
+    };
+    let arc_basis = Arc::new(opt.basis);
+    let branch_meta = BranchParentMeta {
+        parent_id: frac.node_id,
+        bvar,
+        x_val: opt.primal[bvar],
+        depth,
+        dual_bound: opt.node_safe_min_dual,
+        parent_lp_obj: frac.node_lp_min_obj,
+        basis: &arc_basis,
+        active_cuts: &snap.model.lp_epoch.active_cuts,
+        record_pseudocost: !opt.cut_free_fallback,
+    };
+    let mut tmp_id = 0u64;
+    let (mut left, mut right) = make_branch_children(
+        &branch_meta,
+        &frac.parent_chain,
+        frac.extra_changes,
+        &mut tmp_id,
+    );
+    left.id = NodeId(0);
+    right.id = NodeId(0);
+    let frac_down = (branch_meta.x_val - branch_meta.x_val.floor()).clamp(1e-4, 1.0 - 1e-4);
+    let down_better = snap.search.pseudocosts.avg_down(bvar) * frac_down
+        <= snap.search.pseudocosts.avg_up(bvar) * (1.0 - frac_down);
+    let (dive_child, sibling) = if down_better {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    (
+        make_step(OptimalStepOutcome::Branched(sibling)),
+        Some(dive_child),
     )
 }
 
@@ -286,113 +445,17 @@ fn propagate_worker_node_domains(
             cutoff_tightened: false,
         };
     };
-    let out = worker.fbbt.propagate_objective_phase(
-        (&env.st.reduced, lp),
-        &m.obj_prop,
-        cutoff,
+    match propagate_node_obj_and_clique(
+        (&env.st.reduced, lp, &m.obj_prop),
+        (m.conflict_graph.as_deref(), cutoff, node.depth),
+        Some(ObjBaseline::RootTouched),
         (&mut worker.node_lb, &mut worker.node_ub),
+        &mut worker.fbbt,
         (&s.conflicts, watches),
-        ObjPhaseOpts::full_node(lp.num_rows, ObjBaseline::RootTouched, TrailMode::Record),
-    );
-    obj_stats.calls += out.calls;
-    obj_stats.tightenings += out.tightenings;
-    let mut cutoff_tightened = match out.status {
-        ObjPropStatus::CutoffPruned => {
-            obj_stats.pruned += 1;
-            return WorkerPropRes::CutoffPruned;
-        }
-        ObjPropStatus::Feasible { cutoff_tightened } => cutoff_tightened,
-    };
-    if node.depth <= NODE_CLIQUE_MAX_DEPTH
-        && let Some(graph) = m.conflict_graph.as_deref().filter(|g| !g.is_empty())
-    {
-        let clq = propagate_clique_obj_at_node(
-            (&env.st.reduced, lp),
-            (&m.obj_prop, graph, cutoff),
-            (&mut worker.node_lb, &mut worker.node_ub),
-            &mut worker.fbbt,
-            (&s.conflicts, watches),
-            true,
-        );
-        obj_stats.calls += clq.calls;
-        obj_stats.tightenings += clq.tightenings;
-        match clq.status {
-            ObjPropStatus::CutoffPruned => {
-                obj_stats.pruned += 1;
-                return WorkerPropRes::CutoffPruned;
-            }
-            ObjPropStatus::Feasible {
-                cutoff_tightened: clq_t,
-            } => cutoff_tightened |= clq_t,
-        }
-    }
-    WorkerPropRes::Feasible { cutoff_tightened }
-}
-
-fn classify_worker_lp_result(
-    lp_sol: LpSolution,
-    iters: u64,
-    node: &SearchNode,
-    worker: &mut ParallelWorker,
-    env: &WorkerEvalEnv<'_>,
-    flags: WorkerLpFlags,
-    profiler: &mut ComponentProfiler,
-) -> WorkerNodeResult {
-    match lp_sol.status {
-        LpStatus::Infeasible if flags.cutoff_tightened => WorkerNodeResult::CutoffPruned {
-            iters,
-            farkas: build_worker_cutoff_farkas(
-                env.snap,
-                flags.cut_free_fallback,
-                lp_sol.farkas_ray,
-                (&worker.node_lb, &worker.node_ub),
-            ),
-        },
-        LpStatus::Infeasible => WorkerNodeResult::LpInfeasible {
-            iters,
-            farkas_ray: lp_sol.farkas_ray,
-            node_lb: worker.node_lb.clone(),
-            node_ub: worker.node_ub.clone(),
-        },
-        LpStatus::TimeLimit => WorkerNodeResult::Incomplete { iters },
-        LpStatus::IterationLimit => {
-            if env.snap.policy.budget.lp_iter_limit().is_some()
-                || env.snap.policy.budget.is_stopped()
-                || env.lp_cfg.max_iters < u64::MAX
-            {
-                WorkerNodeResult::Incomplete { iters }
-            } else {
-                WorkerNodeResult::UnresolvedNumerical {
-                    iters,
-                    fallback_branch: None,
-                }
-            }
-        }
-        LpStatus::NumericalError => WorkerNodeResult::UnresolvedNumerical {
-            iters,
-            fallback_branch: select_numerr_fallback_branch_var(
-                &env.st.int_vars,
-                &env.snap.model.lp_epoch.lp,
-                (&worker.node_lb, &worker.node_ub),
-                &env.snap.search.pseudocosts,
-            ),
-        },
-        LpStatus::Unbounded => WorkerNodeResult::UnresolvedNumerical {
-            iters,
-            fallback_branch: None,
-        },
-        LpStatus::DualCutoff | LpStatus::Optimal => {
-            finish_worker_lp(iters, lp_sol, node, worker, env, flags, profiler)
-        }
-    }
-}
-
-fn early_worker_outcome(node: SearchNode, result: WorkerNodeResult) -> BatchNodeOutcome {
-    BatchNodeOutcome {
-        node,
-        recovered: false,
-        extra_lp_tel: None,
-        result,
+        obj_stats,
+    ) {
+        None => WorkerPropRes::CutoffPruned,
+        Some((cutoff_tightened, _)) => WorkerPropRes::Feasible { cutoff_tightened },
     }
 }
 
@@ -403,73 +466,101 @@ fn eval_node_on_worker(
     env: &WorkerEvalEnv<'_>,
     profiler: &mut ComponentProfiler,
     tel: (&mut LpEpochTelemetry, &mut ObjPropStats),
-) -> BatchNodeOutcome {
+) -> WorkerEvalOut {
     let (epoch_tel, obj_stats) = tel;
     let lp = &env.snap.model.lp_epoch.lp;
     crate::work::add((lp.num_rows + lp.num_cols + 64) as u64);
     let prop_mark = ProfileMark::start();
+    let depth = node.depth;
     let cutoff_tightened =
         match propagate_worker_node_domains(&node, worker, watches, env, obj_stats) {
             WorkerPropRes::Feasible { cutoff_tightened } => cutoff_tightened,
             WorkerPropRes::FbbtInfeasible => {
                 profiler.record(ProfileComponent::Propagation, prop_mark);
-                return early_worker_outcome(node, WorkerNodeResult::FbbtInfeasible);
+                return WorkerStepMeta {
+                    depth,
+                    ..WorkerStepMeta::default()
+                }
+                .into_done(SlotStepKind::FbbtInfeasible(node));
             }
             WorkerPropRes::CutoffPruned => {
                 profiler.record(ProfileComponent::Propagation, prop_mark);
-                return early_worker_outcome(
-                    node,
-                    WorkerNodeResult::CutoffPruned {
-                        iters: 0,
-                        farkas: None,
-                    },
-                );
+                return WorkerStepMeta {
+                    depth,
+                    ..WorkerStepMeta::default()
+                }
+                .into_done(SlotStepKind::CutoffPruned(None));
             }
         };
     profiler.record(ProfileComponent::Propagation, prop_mark);
 
-    let lp_mark = ProfileMark::start();
-    let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
-        node.basis.as_ref(),
-        env.snap.model.root_basis.as_deref(),
-        false,
-        &env.snap.model.lp_epoch,
-        &mut worker.basis_unpack_buf,
-    );
-    let lp_out = solve_node_lp_with_retry(
+    let lp_out = solve_epoch_node_lp(
         &mut worker.lp_solver,
-        lp,
+        &env.snap.model.lp_epoch,
+        (
+            node.basis.as_ref(),
+            env.snap.model.root_basis.as_deref(),
+            false,
+        ),
+        &mut worker.basis_unpack_buf,
         (&worker.node_lb, &worker.node_ub),
-        warm_basis,
-        env.lp_cfg,
-        env.snap.policy.budget,
-        true,
+        (env.lp_cfg, env.snap.policy.budget),
+        (profiler, epoch_tel),
     );
-    record_basis_migration_tel(
-        epoch_tel,
-        resolve_kind,
-        lp_out.iters,
-        lp_out.safe_dual_tel.refactorizations,
-    );
-    profiler.record_lp_split(ProfileComponent::NodeLp, lp_mark, &lp_out.safe_dual_tel);
-    let (iters, lp_sol) = (lp_out.iters, lp_out.sol);
-    let result = classify_worker_lp_result(
-        lp_sol,
-        iters,
-        &node,
-        worker,
-        env,
-        WorkerLpFlags {
-            cutoff_tightened,
-            cut_free_fallback: lp_out.cut_free_fallback,
-        },
-        profiler,
-    );
-    BatchNodeOutcome {
-        node,
+    let meta = WorkerStepMeta {
+        depth: node.depth,
+        iters: lp_out.iters,
         recovered: lp_out.recovered,
         extra_lp_tel: lp_out.extra_tel,
-        result,
+    };
+    let iter_is_budget = env.snap.policy.budget.lp_iter_limit().is_some()
+        || env.snap.policy.budget.is_stopped()
+        || env.lp_cfg.max_iters < u64::MAX;
+    match classify_node_lp_status(
+        lp_out.sol,
+        &env.st.int_vars,
+        lp,
+        (&worker.node_lb, &worker.node_ub),
+        &env.snap.search.pseudocosts,
+        (cutoff_tightened, iter_is_budget),
+    ) {
+        NodeLpOutcome::CutoffPruned { farkas_ray } => {
+            let farkas = build_worker_cutoff_farkas(
+                env.snap,
+                lp_out.cut_free_fallback,
+                farkas_ray,
+                (&worker.node_lb, &worker.node_ub),
+            );
+            meta.into_done(SlotStepKind::CutoffPruned(farkas))
+        }
+        NodeLpOutcome::LpInfeasible { farkas_ray } => meta.into_done(SlotStepKind::LpInfeasible {
+            node,
+            farkas_ray,
+            node_lb: worker.node_lb.clone(),
+            node_ub: worker.node_ub.clone(),
+        }),
+        NodeLpOutcome::Incomplete { .. } => {
+            let budget_throttled = env.throttled_cap.is_some_and(|cap| meta.iters >= cap);
+            meta.into_done(SlotStepKind::Incomplete {
+                node,
+                budget_throttled,
+            })
+        }
+        NodeLpOutcome::UnresolvedNumerical { fallback_branch } => {
+            meta.into_done(SlotStepKind::UnresolvedNumerical {
+                node,
+                fallback_branch,
+            })
+        }
+        NodeLpOutcome::Optimal(lp_sol) => finish_worker_lp(
+            meta,
+            *lp_sol,
+            node,
+            worker,
+            env,
+            (cutoff_tightened, lp_out.cut_free_fallback),
+            profiler,
+        ),
     }
 }
 
@@ -521,6 +612,7 @@ pub(super) fn eval_virtual_slot(
             st: static_data,
             snap,
             lp_cfg: &node_cfg,
+            throttled_cap,
         };
         let rem_work_cap = snap
             .policy
@@ -528,7 +620,7 @@ pub(super) fn eval_virtual_slot(
             .cap()
             .map(|cap| cap.saturating_sub(slot_work));
         let mut step_work = 0u64;
-        let outcome = {
+        let eval_out = {
             let _collect = crate::work::WorkCollect::with_limit(&mut step_work, rem_work_cap);
             eval_node_on_worker(
                 node,
@@ -541,17 +633,20 @@ pub(super) fn eval_virtual_slot(
         };
         slot_work = slot_work.saturating_add(step_work);
         let bq_mark = ProfileMark::start();
-        if let WorkerNodeResult::Optimal(ref opt) = outcome.result {
-            let bounds = (&worker.node_lb[..], &worker.node_ub[..]);
-            maybe_capture_sep_candidate(snap, outcome.node.depth, opt, bounds, &mut sep_candidate);
-        }
-        let (step, next_dive) = convert_node_outcome(
-            outcome,
-            (&worker.node_lb, &worker.node_ub),
-            throttled_cap,
-            static_data,
-            snap,
-        );
+        let (step, next_dive) = match eval_out {
+            WorkerEvalOut::Done(step) => (*step, None),
+            WorkerEvalOut::Fractional(frac) => {
+                let bounds = (&worker.node_lb[..], &worker.node_ub[..]);
+                maybe_capture_sep_candidate(
+                    snap,
+                    frac.step_meta.depth,
+                    &frac.opt,
+                    bounds,
+                    &mut sep_candidate,
+                );
+                branch_worker_node(*frac, bounds, static_data, snap)
+            }
+        };
         slot_profiler.record(ProfileComponent::BranchAndQueue, bq_mark);
         slot_used_iters = slot_used_iters.saturating_add(step.iters);
         steps.push(step);
@@ -577,111 +672,4 @@ pub(super) fn eval_virtual_slot(
         profiler: slot_profiler,
         obj_stats: slot_obj_stats,
     }
-}
-
-struct WorkerLeafOut {
-    is_cutoff: bool,
-    int_orig_sol: Option<Vec<f64>>,
-    extra_incumbent: Option<Vec<f64>>,
-    leaf_unresolved: bool,
-}
-
-#[inline]
-fn clamp_worker_dual(snap: &RoundSnapshot, cutoff_tightened: bool, db: f64) -> f64 {
-    if cutoff_tightened || snap.model.root_cutoff_tightened {
-        snap.search
-            .primal_bound
-            .map_or(db, |pb| db.min(pb.min_obj()))
-    } else {
-        db
-    }
-}
-
-fn eval_worker_integral_leaf(
-    st: &StaticTreeData,
-    snap: &RoundSnapshot,
-    node_bounds: (&[f64], &[f64]),
-    lp_sol: &mut LpSolution,
-    objs: (&mut f64, &mut f64),
-    iters: &mut u64,
-    cutoff_tightened: bool,
-) -> Result<WorkerLeafOut, WorkerNodeResult> {
-    let (node_lp_min_obj, node_safe_min_dual) = objs;
-    let leaf_ctx = LeafVerifyCtx {
-        orig_problem: &st.orig_problem,
-        reduced: &st.reduced,
-        map: &st.map,
-        lp: &snap.model.lp_epoch.lp,
-        int_vars: &st.int_vars,
-        obj_is_integral: st.obj_is_integral,
-        budget: snap.policy.budget,
-        seed: st.seed,
-    };
-    let bounds = LeafBounds {
-        lb: node_bounds.0,
-        ub: node_bounds.1,
-        safe_min_dual: *node_safe_min_dual,
-        primal_bound: snap.search.primal_bound,
-        min_obj_offset: snap.search.min_obj_offset,
-    };
-    let mut dummy_tel = LpTelemetry::default();
-    let mut out = WorkerLeafOut {
-        is_cutoff: false,
-        int_orig_sol: None,
-        extra_incumbent: None,
-        leaf_unresolved: false,
-    };
-    match resolve_integral_leaf(&leaf_ctx, bounds, lp_sol, iters, &mut dummy_tel) {
-        IntegralLeafOutcome::Verified(vals) => out.int_orig_sol = Some(vals),
-        IntegralLeafOutcome::Infeasible if cutoff_tightened => {
-            return Err(WorkerNodeResult::CutoffPruned {
-                iters: *iters,
-                farkas: None,
-            });
-        }
-        IntegralLeafOutcome::Infeasible => {
-            return Err(WorkerNodeResult::LpInfeasible {
-                iters: *iters,
-                farkas_ray: None,
-                node_lb: node_bounds.0.to_vec(),
-                node_ub: node_bounds.1.to_vec(),
-            });
-        }
-        IntegralLeafOutcome::PrunedByBound(db) => {
-            *node_safe_min_dual =
-                clamp_worker_dual(snap, cutoff_tightened, node_safe_min_dual.max(db));
-            out.is_cutoff = true;
-        }
-        IntegralLeafOutcome::Fractional {
-            lp_sol: tight_sol,
-            incumbent,
-        } => {
-            out.extra_incumbent = incumbent;
-            *lp_sol = *tight_sol;
-            *node_lp_min_obj = to_min_obj(st.orig_sense, lp_sol.obj_value);
-            *node_safe_min_dual = clamp_worker_dual(
-                snap,
-                cutoff_tightened,
-                node_safe_dual(
-                    lp_sol,
-                    *node_safe_min_dual,
-                    st.orig_sense,
-                    st.obj_is_integral,
-                ),
-            );
-        }
-        IntegralLeafOutcome::Unresolved {
-            incumbent,
-            safe_min_dual,
-        } => {
-            out.extra_incumbent = incumbent;
-            *node_safe_min_dual = clamp_worker_dual(
-                snap,
-                cutoff_tightened,
-                node_safe_min_dual.max(safe_min_dual),
-            );
-            out.leaf_unresolved = true;
-        }
-    }
-    Ok(out)
 }
