@@ -748,7 +748,10 @@ fn probe_one_disjunction(
 
     failed.clear();
     let (mut common_lits, mut common_long, mut clique_aborted) = (None, None, false);
-    let clq_work_cap = eng.probe_work.saturating_add(16_000_000).min(cur_work_limit);
+    let clq_work_cap = eng
+        .probe_work
+        .saturating_add(16_000_000)
+        .min(cur_work_limit);
 
     for &lit in cands.iter() {
         let rem_cap = eng.probe_work.saturating_add(remaining_budget_work(budget));

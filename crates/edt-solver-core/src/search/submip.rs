@@ -2243,7 +2243,14 @@ mod tests {
                 },
             ]
         };
-        MipProblem::new("rins_cutoff".into(), "obj".into(), sense, offset, vars, rows)
+        MipProblem::new(
+            "rins_cutoff".into(),
+            "obj".into(),
+            sense,
+            offset,
+            vars,
+            rows,
+        )
     }
 
     #[test]

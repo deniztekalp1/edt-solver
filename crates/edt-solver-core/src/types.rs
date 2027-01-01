@@ -415,8 +415,7 @@ impl VerifiedOutcome {
         dual_bound: Option<f64>,
         solution: Option<Solution>,
     ) -> Self {
-        let (outcome, err) =
-            Self::build_checked(sense, status, primal_bound, dual_bound, solution);
+        let (outcome, err) = Self::build_checked(sense, status, primal_bound, dual_bound, solution);
         debug_assert!(
             err.is_none(),
             "{}: primal={primal_bound:?} dual={dual_bound:?} has_sol={}",
