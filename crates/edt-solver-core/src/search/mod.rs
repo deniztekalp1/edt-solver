@@ -14,39 +14,27 @@ pub mod assign_pricing_dp;
 pub mod assign_pricing_master;
 pub mod assign_pricing_zero_loss;
 pub mod assign_pricing_zero_loss_search;
-mod bound_chain;
 mod branching;
 mod cdsearch;
-mod cdsearch_prop;
 mod central_round;
 mod conflict;
 mod conflict_dual;
-mod conflict_dual_tree;
-mod conflict_farkas;
 mod conflict_trail;
-mod conflict_uip;
 pub mod diving;
 mod fbbt;
 mod fbbt_obj;
-mod fbbt_watch;
 pub mod feas_jump;
 mod feas_pump;
-mod heur_outcome;
 mod heur_schedule;
 pub mod heuristics;
 mod in_tree_heur;
 mod leaf;
 pub mod local_mip;
-mod local_mip_model;
-mod local_mip_moves;
 mod node;
 mod node_lp;
-mod node_select;
 mod obj_prop;
 mod obj_prop_clique;
-mod obj_prop_clique_loop;
 pub mod packing_heur;
-mod packing_heur_solve;
 mod parallel;
 mod parallel_pool;
 mod plunge_cache;
@@ -54,16 +42,12 @@ pub mod polish;
 mod restart;
 pub mod rins_two_round;
 mod root;
-mod root_dispatch;
 pub(crate) mod root_dual_archive;
-mod root_heur_budget;
 mod root_heuristics;
 mod root_local_mip;
 mod root_lp;
-mod root_probe;
 mod root_rc;
 mod root_reduction;
-mod root_round_heur;
 pub mod separator_blocks;
 pub mod separator_cert;
 pub mod separator_color;
@@ -71,7 +55,6 @@ pub mod separator_decomp;
 pub mod separator_detect;
 mod separator_detect_fixed;
 mod submip;
-mod submip_fix_adapt;
 mod symmetry;
 mod symmetry_cascade;
 mod symmetry_detect;
@@ -89,16 +72,15 @@ pub mod target_reform_primal;
 pub mod target_reform_search;
 mod telemetry;
 mod tree_cuts;
-mod tree_root_reduce;
 mod tree_sep;
 mod tree_state;
 mod types;
 mod worker;
 
-pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
+pub use crate::search::types::{SearchConfig, SearchOutput, SearchProblem};
 
 use crate::budget::Budget;
-use crate::cuts::{CutScope, RootCutCache};
+use crate::cuts::{CutConfig, CutScope, RootCutCache};
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
@@ -110,7 +92,6 @@ use crate::search::fbbt_obj::TreeObjPropState;
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::node_lp::check_stop_limits;
-use crate::search::node_select::DualStagnationTracker;
 use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
@@ -121,13 +102,14 @@ use crate::search::restart::{
 use crate::search::root::{
     RootEnv, RootOutcome, RootReady, solve_root_from_resume, solve_root_with_restarts_ref,
 };
-use crate::search::symmetry::SymmetryData;
-use crate::search::telemetry::SearchMetrics;
-use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
-use crate::search::tree_root_reduce::{
+use crate::search::root_reduction::{
     ArchivedRcOutcome, EarlyTreeReduction, RootResumeState, TreeRootReductionState,
     apply_tree_archived_rc_fixing, try_early_tree_root_reduction,
 };
+use crate::search::symmetry::SymmetryData;
+use crate::search::telemetry::SearchMetrics;
+use crate::search::tree_cuts::{LpEpochData, TreeCutManageState, build_initial_lp_epoch};
+use crate::search::tree_state::DualStagnationTracker;
 use crate::search::types::{
     BoundChange, IncumbentTracker, ObjLattice, Pseudocosts, SearchNode, detect_exact_obj_lattice,
     is_objective_integral, to_min_obj,
@@ -446,11 +428,11 @@ pub fn run_branch_and_bound(
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
     trace: Vec<TraceEvent>,
-    cut_hook: Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> SearchOutput {
     let mut trace_log = TraceLog::from_events(trace);
     let mut out =
-        run_branch_and_bound_with_trace(prob, config, debug_sol, budget, &mut trace_log, cut_hook);
+        run_branch_and_bound_with_trace(prob, config, debug_sol, budget, &mut trace_log, cut_cfg);
     out.trace = trace_log.into_events();
     out
 }
@@ -463,7 +445,7 @@ pub fn run_branch_and_bound_with_trace(
     debug_sol: Option<&DebugSolution>,
     budget: Budget,
     trace: &mut TraceLog<'_>,
-    mut cut_hook: Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
     let obj_lattice = detect_exact_obj_lattice(prob.orig);
@@ -480,8 +462,8 @@ pub fn run_branch_and_bound_with_trace(
 
     loop {
         let root_out = match resume.take() {
-            None => solve_root_with_restarts_ref(&root_env, *prob, trace, &mut cut_hook),
-            Some(r) => solve_root_from_resume(&root_env, r, trace, &mut cut_hook),
+            None => solve_root_with_restarts_ref(&root_env, *prob, trace, cut_cfg),
+            Some(r) => solve_root_from_resume(&root_env, r, trace, cut_cfg),
         };
         let mut ready = match root_out {
             RootOutcome::Finished(mut out) => {
@@ -925,7 +907,7 @@ mod tests {
             parent_id: None,
             depth: 1,
             dual_bound,
-            bound_changes: bound_chain::BoundChain::empty(),
+            bound_changes: tree_state::BoundChain::empty(),
             basis: None,
             branched_var: None,
             branch_dir: BranchDir::Down,

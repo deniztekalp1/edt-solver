@@ -2,7 +2,7 @@
 
 use crate::budget::{Budget, Timer};
 use crate::conflict_graph::BinaryConflictGraph;
-use crate::cuts::RootCutCache;
+use crate::cuts::{CutConfig, RootCutCache};
 use crate::lp::{DualSimplexSolver, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::{BlockProjectionCertData, PresolveMap};
@@ -13,6 +13,7 @@ use crate::search::fbbt::FbbtWork;
 use crate::search::leaf::try_finish_integral_root;
 use crate::search::root_dual_archive::RootDualArchive;
 use crate::search::root_heuristics::{run_pre_cut_heuristics, run_root_heuristics_phase};
+use crate::search::root_local_mip::invoke_root_cuts_with_inter_heur;
 use crate::search::root_local_mip::{
     run_pre_lp_cdsearch, run_pre_lp_feas_jump, run_pre_lp_local_mip, run_pre_lp_packing_heur,
     try_finish_pre_lp_trivial_optimal,
@@ -22,19 +23,18 @@ use crate::search::root_lp::{
     finish_root_infeasible, handle_root_lp_status, solve_root_lp_dispatch,
 };
 use crate::search::root_rc::{RestartAction, run_root_rc_fix_loop};
+use crate::search::root_reduction::RootResumeState;
 use crate::search::root_reduction::{
     record_post_cut_root_bound, record_root_bound_after_cuts, root_reduction_total_work_cap,
     run_root_symmetry_phase, try_root_restart,
 };
-use crate::search::root_round_heur::invoke_root_cuts_with_inter_heur;
 use crate::search::separator_decomp::run_pre_lp_separator_decomp;
-use crate::search::submip_fix_adapt::FixRateAdapter;
+use crate::search::submip::FixRateAdapter;
 use crate::search::symmetry::SymmetryData;
 use crate::search::target_reform::run_pre_lp_target_reform;
 use crate::search::telemetry::SearchMetrics;
-use crate::search::tree_root_reduce::RootResumeState;
 use crate::search::types::{
-    CutHook, IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
+    IncumbentTracker, ObjLattice, SearchConfig, SearchOutput, SearchProblem,
     certified_lattice_optimal, compute_var_locks, detect_exact_obj_lattice,
     round_min_dual_to_lattice, to_min_obj,
 };
@@ -298,38 +298,38 @@ pub(super) fn solve_root_with_restarts(
     env: &RootEnv<'_>,
     prob: SearchProblem<'_>,
     trace: &mut TraceLog<'_>,
-    mut cut_hook: Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> RootOutcome {
     let st = init_root_state(env, prob, trace);
-    run_root_restart_loop(env, st, 0, &mut cut_hook)
+    run_root_restart_loop(env, st, 0, cut_cfg)
 }
 
 pub(super) fn solve_root_with_restarts_ref(
     env: &RootEnv<'_>,
     prob: SearchProblem<'_>,
     trace: &mut TraceLog<'_>,
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> RootOutcome {
     let st = init_root_state(env, prob, trace);
-    run_root_restart_loop(env, st, 0, cut_hook)
+    run_root_restart_loop(env, st, 0, cut_cfg)
 }
 
 pub(super) fn solve_root_from_resume(
     env: &RootEnv<'_>,
     resume: RootResumeState,
     trace: &mut TraceLog<'_>,
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> RootOutcome {
     let restart_idx = resume.restart_idx;
     let st = resume.into_root_state(env, trace);
-    run_root_restart_loop(env, st, restart_idx, cut_hook)
+    run_root_restart_loop(env, st, restart_idx, cut_cfg)
 }
 
 fn run_root_restart_loop(
     env: &RootEnv<'_>,
     mut st: RootState<'_, '_>,
     mut restart_idx: u32,
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> RootOutcome {
     let finish_root = |final_cols: usize, mut out: Box<SearchOutput>| {
         out.telemetry.search.root_final_cols = Some(final_cols);
@@ -371,7 +371,7 @@ fn run_root_restart_loop(
             .lp
             .merge(&iter.lean_solver.take_telemetry());
 
-        if let Some(early) = apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, cut_hook) {
+        if let Some(early) = apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, cut_cfg) {
             return finish_root(st.reduced.num_vars(), early);
         }
 
@@ -392,7 +392,7 @@ fn run_root_restart_loop(
 
         let mut fbbt = FbbtWork::new(iter.lp.num_rows);
         let rc_counts =
-            match run_root_rc_fix_loop(env, &mut st, &mut iter, &mut fbbt, restart_idx, cut_hook) {
+            match run_root_rc_fix_loop(env, &mut st, &mut iter, &mut fbbt, restart_idx, cut_cfg) {
                 Ok(counts) => counts,
                 Err(out) => return finish_root(st.reduced.num_vars(), out),
             };
@@ -548,17 +548,18 @@ fn apply_root_cuts_phase(
     st: &mut RootState<'_, '_>,
     iter: &mut RootIterData,
     restart_idx: u32,
-    cut_hook: &mut Option<CutHook<'_>>,
+    cut_cfg: Option<&CutConfig>,
 ) -> Option<Box<SearchOutput>> {
     let cuts_t0 = Timer::start();
-    let Some(hook) = cut_hook.as_mut() else {
+    let Some(cut_cfg) = cut_cfg else {
         record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, iter.root_sol.obj_value);
         st.metrics.cuts_s += cuts_t0.elapsed_s();
         return None;
     };
 
     let mut final_lp = None;
-    let added = invoke_root_cuts_with_inter_heur(env, st, iter, restart_idx, hook, &mut final_lp);
+    let added =
+        invoke_root_cuts_with_inter_heur(env, st, iter, restart_idx, cut_cfg, &mut final_lp);
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
         record_root_bound_after_cuts(env, st, &iter.lp, restart_idx, iter.root_sol.obj_value);

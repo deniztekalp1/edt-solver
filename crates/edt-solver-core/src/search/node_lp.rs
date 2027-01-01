@@ -5,7 +5,6 @@ use crate::lp::{
     solve_lp_dualized,
 };
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::parallel_pool::{
     OptimalStepOutcome, RoundSnapshot, SlotStep, SlotStepKind, StaticTreeData, StepNodeMeta,
@@ -15,6 +14,7 @@ use crate::search::telemetry::SearchMetrics;
 use crate::search::tree_cuts::{
     record_basis_migration_tel, resolve_node_basis_for_epoch, try_cut_free_fallback,
 };
+use crate::search::tree_state::BoundChain;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, make_branch_children, select_plunge_branch_var,
 };

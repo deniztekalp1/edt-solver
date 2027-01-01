@@ -4,7 +4,6 @@
 use crate::index::NodeId;
 use crate::lp::{Basis, LpSolution, LpStatus};
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::branching::BranchDecision;
 use crate::search::leaf::{
     IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, debug_sol_in_node,
@@ -23,6 +22,7 @@ use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::{TreeSepAction, maybe_separate_tree_cuts_serial};
+use crate::search::tree_state::BoundChain;
 use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,

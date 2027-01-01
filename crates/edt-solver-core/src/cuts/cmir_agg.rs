@@ -1,13 +1,6 @@
-//! Marchand-Wolsey multi-row continuous-elimination aggregation for c-MIR cuts.
-
 use crate::cuts::pool::{CutContext, DenseAcc};
 use crate::lp::LpProblem;
 use std::collections::BTreeMap;
-
-mod partners;
-mod pivots;
-use partners::partner_priority;
-use pivots::{collect_scored_pivot_cols, pick_best_agg_col};
 
 const MAX_AGG_ROW_LEN: usize = 200;
 const MAX_COL_DEGREE_SCAN: usize = 250;
@@ -512,4 +505,270 @@ pub(super) fn find_scored_agg_candidates(
     best.into_iter()
         .map(|(r2, mult, rhs, _)| (r2, mult, rhs))
         .collect()
+}
+
+impl AggPrecomp {
+    // Tight sides are fixed for this separation round. Multiplier magnitude and
+    // used rows depend on the aggregation chain and must still be checked live.
+    pub(super) fn index_dense_columns(&mut self, ctx: &CutContext<'_>) {
+        let lp = ctx.lp;
+        for c in 0..lp.num_cols {
+            let range = lp.col_starts[c]..lp.col_starts[c + 1];
+            if ctx.is_int[c] || range.len() <= MAX_COL_DEGREE_SCAN {
+                continue;
+            }
+            for negative in [false, true] {
+                let mut positions = Vec::new();
+                for pos in range.clone() {
+                    let r = lp.col_rows[pos];
+                    let coeff = lp.col_vals[pos];
+                    if r >= ctx.orig_num_rows
+                        || coeff.abs() <= 1e-9
+                        || lp.row_starts[r + 1] - lp.row_starts[r] > MAX_AGG_ROW_LEN
+                    {
+                        continue;
+                    }
+                    // sign(-a / coeff) selects the permissible side.
+                    let sign = if negative == coeff.is_sign_negative() {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    if eligible_partner_rhs(lp, self, r, sign, true).is_some() {
+                        positions.push(pos);
+                    }
+                }
+                // Preserve CSC order for equal priorities.
+                positions.sort_by_key(|&pos| {
+                    let r = lp.col_rows[pos];
+                    partner_priority(lp.row_starts[r + 1] - lp.row_starts[r], is_eq_row(lp, r))
+                });
+                self.partners.insert((c, negative), positions);
+            }
+        }
+    }
+
+    pub(super) fn partner_positions(&self, lp: &LpProblem, c: usize, a: f64) -> Option<&[usize]> {
+        if lp.col_starts[c + 1] - lp.col_starts[c] <= MAX_COL_DEGREE_SCAN {
+            return None;
+        }
+        self.partners
+            .get(&(c, a.is_sign_negative()))
+            .map(Vec::as_slice)
+    }
+}
+
+pub(super) fn partner_priority(len: usize, is_eq: bool) -> usize {
+    if is_eq { len } else { len + 16 }
+}
+
+pub(super) fn pick_best_agg_col(
+    ctx: &CutContext<'_>,
+    pre: &AggPrecomp,
+    base: &DenseAcc,
+    used_rows: &[u32],
+    used_stamp: u32,
+    allow_tight_ineq: bool,
+) -> Option<(usize, f64)> {
+    let lp = ctx.lp;
+    let mut best_cand: Option<(usize, f64, f64)> = None;
+
+    for &c in &base.idx {
+        if ctx.is_int[c] {
+            continue;
+        }
+        let a = base.vals[c];
+        if a.abs() <= 1e-9 {
+            continue;
+        }
+        let x = ctx.primal[c];
+        let is_free = !lp.col_lb[c].is_finite() && !lp.col_ub[c].is_finite();
+        let dist_l = if lp.col_lb[c].is_finite() {
+            (x - lp.col_lb[c]).max(0.0)
+        } else {
+            x.abs() + 1.0
+        };
+        let col_has_eq = pre.min_eq_len[c] != usize::MAX;
+        let is_non_vub_eq_link = col_has_eq && ctx.vubs[c].is_none();
+        if !is_free && dist_l <= 1e-5 && !is_non_vub_eq_link {
+            continue;
+        }
+        if !allow_tight_ineq && !col_has_eq {
+            continue;
+        }
+        let (has_eq_row, has_tight_ineq) = scan_col_agg_eligibility(
+            ctx,
+            pre,
+            (c, a, col_has_eq),
+            used_rows,
+            used_stamp,
+            allow_tight_ineq && (is_free || dist_l > 1e-5),
+        );
+        if !has_eq_row && !has_tight_ineq {
+            continue;
+        }
+        let dist_u = if lp.col_ub[c].is_finite() {
+            (lp.col_ub[c] - x).max(0.0)
+        } else {
+            dist_l
+        };
+        let base_flow = if dist_l > 1e-5 {
+            if dist_u > 1e-5 { dist_l * 2.0 } else { dist_l }
+        } else {
+            0.25
+        };
+        let free_boost = if is_free { 100.0 } else { 1.0 };
+        let eq_boost = if has_eq_row { 4.0 } else { 1.0 };
+        let vub_factor = if ctx.vubs[c].is_none() {
+            if has_eq_row { 6.0 } else { 1.5 }
+        } else {
+            1.0
+        };
+        let score = base_flow * a.abs() * free_boost * eq_boost * vub_factor;
+        if best_cand.is_none_or(|(_, _, bs)| score > bs) {
+            best_cand = Some((c, a, score));
+        }
+    }
+
+    if best_cand.is_some() {
+        return best_cand.map(|(c, a, _)| (c, a));
+    }
+    pick_wide_int_agg_col(ctx, pre, base, used_rows, used_stamp, allow_tight_ineq)
+}
+
+fn pick_wide_int_agg_col(
+    ctx: &CutContext<'_>,
+    pre: &AggPrecomp,
+    base: &DenseAcc,
+    used_rows: &[u32],
+    used_stamp: u32,
+    allow_tight_ineq: bool,
+) -> Option<(usize, f64)> {
+    let lp = ctx.lp;
+    let mut best_cand: Option<(usize, f64, f64)> = None;
+    for &c in &base.idx {
+        if !ctx.is_int[c] || ctx.is_bin[c] {
+            continue;
+        }
+        let lb = lp.col_lb[c];
+        let ub = lp.col_ub[c];
+        if lb.is_finite() && ub.is_finite() && (ub - lb) < 50.0 {
+            continue;
+        }
+        let a = base.vals[c];
+        if a.abs() <= 1e-9 {
+            continue;
+        }
+        let x = ctx.primal[c];
+        let dist_l = if lb.is_finite() {
+            (x - lb).max(0.0)
+        } else {
+            x.abs() + 1.0
+        };
+        if dist_l <= 1e-5 {
+            continue;
+        }
+        let col_has_eq = pre.min_eq_len[c] != usize::MAX;
+        if !allow_tight_ineq && !col_has_eq {
+            continue;
+        }
+        let (has_eq_row, has_tight_ineq) = scan_col_agg_eligibility(
+            ctx,
+            pre,
+            (c, a, col_has_eq),
+            used_rows,
+            used_stamp,
+            allow_tight_ineq,
+        );
+        if !has_eq_row && !has_tight_ineq {
+            continue;
+        }
+        let score = dist_l * a.abs() * if has_eq_row { 4.0 } else { 1.0 };
+        if best_cand.is_none_or(|(_, _, bs)| score > bs) {
+            best_cand = Some((c, a, score));
+        }
+    }
+    best_cand.map(|(c, a, _)| (c, a))
+}
+
+pub(super) fn collect_scored_pivot_cols(
+    ctx: &CutContext<'_>,
+    pre: &AggPrecomp,
+    base: &DenseAcc,
+) -> Vec<(usize, f64, f64, bool)> {
+    let lp = ctx.lp;
+    let mut pivot_cols: Vec<(usize, f64, f64, bool)> = Vec::new();
+    for &c in &base.idx {
+        if ctx.is_int[c] {
+            continue;
+        }
+        let a = base.vals[c];
+        if a.abs() <= 1e-9 {
+            continue;
+        }
+        let col_deg = lp.col_starts[c + 1] - lp.col_starts[c];
+        if !(2..=MAX_COL_DEGREE_SCAN).contains(&col_deg) {
+            continue;
+        }
+        let x = ctx.primal[c];
+        let is_free = !lp.col_lb[c].is_finite() && !lp.col_ub[c].is_finite();
+        let away = is_cont_away_from_bound(lp, c, x);
+        let non_vub_link = !away && ctx.vubs[c].is_none() && pre.min_eq_len[c] != usize::MAX;
+        if !is_free && !away && !non_vub_link {
+            continue;
+        }
+        let dist = if away {
+            let dl = if lp.col_lb[c].is_finite() {
+                (x - lp.col_lb[c]).max(0.0)
+            } else {
+                x.abs() + 1.0
+            };
+            let du = if lp.col_ub[c].is_finite() {
+                (lp.col_ub[c] - x).max(0.0)
+            } else {
+                dl
+            };
+            dl.min(du).max(1e-4)
+        } else {
+            0.25
+        };
+        let vub_boost = if ctx.vubs[c].is_none() { 4.0 } else { 1.0 };
+        let col_score = if is_free {
+            1000.0 + a.abs()
+        } else if away {
+            10.0 + dist * a.abs() * vub_boost
+        } else {
+            8.0 + a.abs() * vub_boost
+        };
+        pivot_cols.push((c, a, col_score, non_vub_link));
+    }
+
+    if pivot_cols.is_empty() {
+        for &c in &base.idx {
+            if !ctx.is_int[c] || ctx.is_bin[c] {
+                continue;
+            }
+            let lb = lp.col_lb[c];
+            let ub = lp.col_ub[c];
+            if lb.is_finite() && ub.is_finite() && (ub - lb) < 50.0 {
+                continue;
+            }
+            let a = base.vals[c];
+            if a.abs() <= 1e-9 {
+                continue;
+            }
+            let col_deg = lp.col_starts[c + 1] - lp.col_starts[c];
+            if !(2..=MAX_COL_DEGREE_SCAN).contains(&col_deg) {
+                continue;
+            }
+            if !is_cont_away_from_bound(lp, c, ctx.primal[c]) {
+                continue;
+            }
+            pivot_cols.push((c, a, 2.0 + a.abs(), false));
+        }
+    }
+
+    pivot_cols.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    pivot_cols.truncate(3);
+    pivot_cols
 }

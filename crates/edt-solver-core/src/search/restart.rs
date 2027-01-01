@@ -9,14 +9,14 @@ use crate::lp::Basis;
 use crate::profiler::{ProfileComponent, ProfileMark};
 #[cfg(test)]
 use crate::search::MAX_PLUNGE_DEPTH;
-use crate::search::bound_chain::BoundChain;
 use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
 use crate::search::leaf::{debug_sol_in_node, paranoia_assert_node_not_pruned};
+use crate::search::tree_state::BoundChain;
 #[cfg(test)]
-use crate::search::node_select::should_force_best_bound;
-pub(super) use crate::search::node_select::{
+use crate::search::tree_state::should_force_best_bound;
+pub(super) use crate::search::tree_state::{
     NodeSelectionMode, max_plunge_depth_for_mode, pop_adaptive_serial_node,
     push_adaptive_single_child, select_node_mode, within_best_bound_frontier,
 };

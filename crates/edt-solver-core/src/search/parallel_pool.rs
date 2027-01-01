@@ -9,7 +9,7 @@ use crate::profiler::ComponentProfiler;
 use crate::reformulate::ObjLattice;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_dual::ExtractedCutoffDualProof;
-use crate::search::conflict_dual_tree::WorkerCutoffFarkas;
+use crate::search::conflict_dual::WorkerCutoffFarkas;
 use crate::search::fbbt::FbbtWork;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::tree_cuts::LpEpochData;

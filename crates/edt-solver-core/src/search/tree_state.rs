@@ -3,13 +3,14 @@ use crate::index::NodeId;
 use crate::lp::{Basis, LpConfig, LpProblem, LpSolution, NodeBasis};
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
+use crate::search::MAX_PLUNGE_DEPTH;
 use crate::search::conflict::{
     ConflictModel, FarkasLearnResult, learn_conflict_from_node, learn_farkas_conflict,
 };
-use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
+use crate::search::conflict::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::types::gap_closed;
 use crate::search::types::{BoundChange, BranchDir, Pseudocosts, SearchNode, apply_node_bounds};
 use crate::search::{
     BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_NUM_ERR_BRANCHES, MAX_UNRESOLVED_NODES, TreeEnv, TreeState,
@@ -616,4 +617,585 @@ pub(super) fn select_numerr_fallback_branch_var(
         }
     }
     best.map(|(_, _, _, j, split)| (j, split))
+}
+
+/// Processed nodes without strict dual improvement before flat-dual plunging unlocks.
+pub(super) const FLAT_DUAL_STAGNANT_NODES: u64 = 32;
+/// Deeper plunge depth temporarily allowed during flat-dual plunge windows.
+pub(super) const FLAT_DUAL_PLUNGE_DEPTH: u32 = 8;
+/// Cycle length (in processed nodes) for flat-dual plunging vs best-bound scanning.
+pub(super) const FLAT_DUAL_PLUNGE_CYCLE: u64 = 16;
+/// Number of nodes per cycle devoted to deeper plunging when dual bound is flat.
+pub(super) const FLAT_DUAL_PLUNGE_WINDOW: u64 = 8;
+
+/// Tracks how many processed nodes have elapsed since the certified global dual bound
+/// strictly improved (within `1e-6 * (1 + |db|)`).
+#[derive(Debug, Clone)]
+pub(super) struct DualStagnationTracker {
+    best_dual: f64,
+    last_improve_nodes: u64,
+}
+
+impl DualStagnationTracker {
+    #[inline]
+    pub(super) const fn new(initial_dual: f64, nodes_processed: u64) -> Self {
+        Self {
+            best_dual: initial_dual,
+            last_improve_nodes: nodes_processed,
+        }
+    }
+
+    #[inline]
+    pub(super) fn observe(&mut self, cur_dual: f64, nodes_processed: u64) {
+        if !cur_dual.is_finite() {
+            return;
+        }
+        if !self.best_dual.is_finite() {
+            self.best_dual = cur_dual;
+            self.last_improve_nodes = nodes_processed;
+            return;
+        }
+        let tol = 1e-6 * (1.0 + self.best_dual.abs());
+        if cur_dual > self.best_dual + tol {
+            self.best_dual = cur_dual;
+            self.last_improve_nodes = nodes_processed;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn stagnant_nodes(&self, nodes_processed: u64) -> u64 {
+        nodes_processed.saturating_sub(self.last_improve_nodes)
+    }
+}
+
+/// Deterministic adaptive node-selection regime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeSelectionMode {
+    /// No feasible solution yet: deeper best-estimate plunging with periodic best-bound every 16 nodes.
+    FeasibilitySeeking,
+    /// Incumbent exists with relative gap > 5%: balanced hybrid plunging + best-bound.
+    HybridBalanced,
+    /// Incumbent exists with 2% < relative gap <= 5%: short plunges with strong best-bound bias.
+    ProofClosing,
+    /// Incumbent exists with relative gap <= 2%: best-bound with short frontier plunging to reuse LU factors.
+    PureBestBound,
+}
+
+/// Deterministic relative gap `max(0, inc - dual) / max(|inc|, |dual|, 1)` in minimization space.
+#[inline]
+pub(super) fn relative_gap(inc_min: f64, dual_min: f64) -> f64 {
+    if !inc_min.is_finite() || !dual_min.is_finite() {
+        return f64::INFINITY;
+    }
+    let diff = (inc_min - dual_min).max(0.0);
+    let denom = inc_min.abs().max(dual_min.abs()).max(1.0);
+    diff / denom
+}
+
+/// Selects the deterministic node-selection regime from current incumbent and global dual bound.
+#[inline]
+pub(super) fn select_node_mode(inc_min_obj: Option<f64>, cur_dual: f64) -> NodeSelectionMode {
+    let Some(inc) = inc_min_obj else {
+        return NodeSelectionMode::FeasibilitySeeking;
+    };
+    let gap = relative_gap(inc, cur_dual);
+    if gap <= 0.02 {
+        NodeSelectionMode::PureBestBound
+    } else if gap <= 0.05 {
+        NodeSelectionMode::ProofClosing
+    } else {
+        NodeSelectionMode::HybridBalanced
+    }
+}
+
+/// Maximum consecutive plunge steps allowed under `mode` when dual bound is moving.
+#[inline]
+pub(super) const fn max_plunge_depth_for_mode(mode: NodeSelectionMode) -> u32 {
+    match mode {
+        NodeSelectionMode::FeasibilitySeeking => MAX_PLUNGE_DEPTH + 4,
+        NodeSelectionMode::HybridBalanced => MAX_PLUNGE_DEPTH,
+        NodeSelectionMode::ProofClosing => 3,
+        NodeSelectionMode::PureBestBound => 2,
+    }
+}
+
+/// Returns `true` when the serial loop should interrupt plunging and pop the global best-bound node.
+#[inline]
+pub(super) const fn should_force_best_bound(mode: NodeSelectionMode, nodes_processed: u64) -> bool {
+    match mode {
+        NodeSelectionMode::PureBestBound => nodes_processed.is_multiple_of(3),
+        NodeSelectionMode::ProofClosing => nodes_processed.is_multiple_of(8),
+        NodeSelectionMode::FeasibilitySeeking => nodes_processed.is_multiple_of(16),
+        NodeSelectionMode::HybridBalanced => nodes_processed.is_multiple_of(32),
+    }
+}
+
+/// Returns `true` when flat-dual plunging is temporarily unlocked because the dual bound
+/// has not strictly improved for `>= 32` processed nodes in `PureBestBound`/`ProofClosing`
+/// while an open primal-dual gap remains.
+#[inline]
+pub(super) fn is_flat_dual_plunge_window(
+    mode: NodeSelectionMode,
+    inc_min_obj: Option<f64>,
+    cur_dual: f64,
+    stagnant_nodes: u64,
+    nodes_processed: u64,
+) -> bool {
+    matches!(
+        mode,
+        NodeSelectionMode::PureBestBound | NodeSelectionMode::ProofClosing
+    ) && stagnant_nodes >= FLAT_DUAL_STAGNANT_NODES
+        && inc_min_obj
+            .is_some_and(|inc| !gap_closed(inc, cur_dual) && relative_gap(inc, cur_dual) > 0.0)
+        && (nodes_processed % FLAT_DUAL_PLUNGE_CYCLE) < FLAT_DUAL_PLUNGE_WINDOW
+}
+
+/// Effective plunge depth cap, relaxing to `FLAT_DUAL_PLUNGE_DEPTH` (8) during flat-dual
+/// plunge windows so search can reach optimal integral leaves when the dual bound is flat.
+#[inline]
+pub(super) fn effective_plunge_depth(
+    mode: NodeSelectionMode,
+    inc_min_obj: Option<f64>,
+    cur_dual: f64,
+    stagnant_nodes: u64,
+    nodes_processed: u64,
+) -> u32 {
+    if is_flat_dual_plunge_window(mode, inc_min_obj, cur_dual, stagnant_nodes, nodes_processed) {
+        FLAT_DUAL_PLUNGE_DEPTH
+    } else {
+        max_plunge_depth_for_mode(mode)
+    }
+}
+
+/// Stagnation-aware best-bound interruption policy: during a flat-dual plunge window,
+/// forces best-bound only at the start of the cycle so the 8-step dive is not cut short.
+#[inline]
+pub(super) fn should_force_best_bound_adaptive(
+    mode: NodeSelectionMode,
+    inc_min_obj: Option<f64>,
+    cur_dual: f64,
+    stagnant_nodes: u64,
+    nodes_processed: u64,
+) -> bool {
+    if is_flat_dual_plunge_window(mode, inc_min_obj, cur_dual, stagnant_nodes, nodes_processed) {
+        nodes_processed.is_multiple_of(FLAT_DUAL_PLUNGE_CYCLE)
+    } else {
+        should_force_best_bound(mode, nodes_processed)
+    }
+}
+
+/// Pops the next serial B&B node according to the active adaptive [`NodeSelectionMode`].
+pub(super) fn pop_adaptive_serial_node(st: &mut TreeState<'_, '_>) -> Option<SearchNode> {
+    let cur_dual = st.current_dual_bound(None).max(st.root_min_dual);
+    let mode = select_node_mode(st.inc.min_obj(), cur_dual);
+    let stagnant = st.dual_stagnation.stagnant_nodes(st.nodes_processed);
+    if should_force_best_bound_adaptive(
+        mode,
+        st.inc.min_obj(),
+        cur_dual,
+        stagnant,
+        st.nodes_processed,
+    ) && !st.open_nodes.is_empty()
+    {
+        if let Some(p_node) = st.active_plunge.take() {
+            st.push_open_node(p_node);
+        }
+        st.plunge_steps = 0;
+        return st.open_nodes.pop();
+    }
+    if let Some(p_node) = st.active_plunge.take() {
+        return Some(p_node);
+    }
+    st.plunge_steps = 0;
+    st.open_nodes.pop()
+}
+
+/// Returns `true` if `child_dual` stays close enough to the global best open bound
+/// to justify short plunging under `PureBestBound` without drifting from the proof frontier.
+#[inline]
+pub(super) fn within_best_bound_frontier(
+    child_dual: f64,
+    best_open_dual: Option<f64>,
+    inc_min_obj: Option<f64>,
+) -> bool {
+    let Some(best_open) = best_open_dual else {
+        return true;
+    };
+    let gap_margin = inc_min_obj.map_or(0.0, |inc| 0.05 * (inc - best_open).max(0.0));
+    let tol = gap_margin.max(1e-6 * (1.0 + best_open.abs()));
+    child_dual <= best_open + tol
+}
+
+/// Pushes a single preferred child either into `active_plunge` or `open_nodes` per [`NodeSelectionMode`].
+pub(super) fn push_adaptive_single_child(st: &mut TreeState<'_, '_>, child: SearchNode) {
+    let cur_dual = st
+        .current_dual_bound(Some(child.dual_bound))
+        .max(st.root_min_dual);
+    let mode = select_node_mode(st.inc.min_obj(), cur_dual);
+    let stagnant = st.dual_stagnation.stagnant_nodes(st.nodes_processed);
+    let cap = effective_plunge_depth(
+        mode,
+        st.inc.min_obj(),
+        cur_dual,
+        stagnant,
+        st.nodes_processed,
+    );
+    let flat_plunge = cap > max_plunge_depth_for_mode(mode);
+    let frontier_ok = flat_plunge
+        || mode != NodeSelectionMode::PureBestBound
+        || within_best_bound_frontier(
+            child.dual_bound,
+            st.open_nodes.peek().map(|n| n.dual_bound),
+            st.inc.min_obj(),
+        );
+    if st.plunge_steps < cap && frontier_ok {
+        st.active_plunge = Some(child);
+        st.plunge_steps += 1;
+    } else {
+        st.push_open_node(child);
+        st.plunge_steps = 0;
+    }
+    st.record_open_nodes();
+}
+
+#[derive(Debug)]
+struct BoundSegment {
+    parent: Option<Arc<Self>>,
+    changes: Box<[BoundChange]>,
+    total_len: u32,
+    has_rc_fix: bool,
+}
+
+impl Drop for BoundSegment {
+    fn drop(&mut self) {
+        let mut cur = self.parent.take();
+        while let Some(arc) = cur {
+            let Ok(mut seg) = Arc::try_unwrap(arc) else {
+                break;
+            };
+            cur = seg.parent.take();
+        }
+    }
+}
+
+/// Immutable O(1)-cloneable chain of [`BoundChange`] deltas from root to a B&B node.
+#[derive(Debug, Clone, Default)]
+pub(super) struct BoundChain {
+    tail: Option<Arc<BoundSegment>>,
+}
+
+impl BoundChain {
+    #[inline]
+    pub(super) const fn empty() -> Self {
+        Self { tail: None }
+    }
+
+    pub(super) fn from_vec(changes: Vec<BoundChange>) -> Self {
+        Self::empty().extend_with(changes)
+    }
+
+    pub(super) fn extend_with(&self, delta: Vec<BoundChange>) -> Self {
+        if delta.is_empty() {
+            return self.clone();
+        }
+        let has_rc_fix = self.has_rc_fix() || delta.iter().any(|bc| bc.from_rc_fix);
+        let total_len = self
+            .len()
+            .saturating_add(delta.len())
+            .min(u32::MAX as usize) as u32;
+        Self {
+            tail: Some(Arc::new(BoundSegment {
+                parent: self.tail.clone(),
+                changes: delta.into_boxed_slice(),
+                total_len,
+                has_rc_fix,
+            })),
+        }
+    }
+
+    pub(super) fn push_one(&self, bc: BoundChange) -> Self {
+        let has_rc_fix = self.has_rc_fix() || bc.from_rc_fix;
+        let total_len = self.len().saturating_add(1).min(u32::MAX as usize) as u32;
+        Self {
+            tail: Some(Arc::new(BoundSegment {
+                parent: self.tail.clone(),
+                changes: Box::new([bc]),
+                total_len,
+                has_rc_fix,
+            })),
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.tail.as_ref().map_or(0, |seg| seg.total_len as usize)
+    }
+
+    #[inline]
+    pub(super) fn has_rc_fix(&self) -> bool {
+        self.tail.as_ref().is_some_and(|seg| seg.has_rc_fix)
+    }
+
+    #[inline]
+    fn tails_ptr_eq(a: Option<&Arc<BoundSegment>>, b: Option<&Arc<BoundSegment>>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(sa), Some(sb)) => Arc::ptr_eq(sa, sb),
+            _ => false,
+        }
+    }
+
+    /// If `prefix` is a pointer-identical ancestor of `self`, writes ONLY the suffix
+    /// bound changes added after `prefix` in ancestor-to-leaf order into `out` and
+    /// returns `true`. Otherwise leaves `out` cleared and returns `false`.
+    pub(super) fn materialize_suffix_since(
+        &self,
+        prefix: &Self,
+        out: &mut Vec<BoundChange>,
+    ) -> bool {
+        out.clear();
+        if Self::tails_ptr_eq(self.tail.as_ref(), prefix.tail.as_ref()) {
+            return true;
+        }
+        let target_len = prefix.len();
+        if self.len() < target_len {
+            return false;
+        }
+        if let Some(seg) = self.tail.as_ref()
+            && Self::tails_ptr_eq(seg.parent.as_ref(), prefix.tail.as_ref())
+        {
+            out.extend_from_slice(&seg.changes);
+            return true;
+        }
+        let mut segments: Vec<&[BoundChange]> = Vec::new();
+        let mut cur = self.tail.as_ref();
+        while let Some(seg) = cur {
+            if let Some(pref_seg) = prefix.tail.as_ref()
+                && Arc::ptr_eq(seg, pref_seg)
+            {
+                for s in segments.into_iter().rev() {
+                    out.extend_from_slice(s);
+                }
+                return true;
+            }
+            if (seg.total_len as usize) <= target_len {
+                return false;
+            }
+            segments.push(&seg.changes);
+            cur = seg.parent.as_ref();
+        }
+        if prefix.tail.is_none() {
+            for s in segments.into_iter().rev() {
+                out.extend_from_slice(s);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Materializes all bound changes in exact root-to-leaf order into `out`.
+    pub(super) fn materialize_into(&self, out: &mut Vec<BoundChange>) {
+        out.clear();
+        let total = self.len();
+        if total == 0 {
+            return;
+        }
+        out.reserve(total);
+        let mut stack: [&[BoundChange]; 64] = [&[]; 64];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<&[BoundChange]> = Vec::new();
+        let mut cur = self.tail.as_deref();
+        while let Some(seg) = cur {
+            if stack_len < stack.len() {
+                stack[stack_len] = &seg.changes;
+                stack_len += 1;
+            } else {
+                overflow.push(&seg.changes);
+            }
+            cur = seg.parent.as_deref();
+        }
+        for seg in overflow.into_iter().rev() {
+            out.extend_from_slice(seg);
+        }
+        for seg in stack[..stack_len].iter().rev() {
+            out.extend_from_slice(seg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_dual_plunging_relaxes_only_when_dual_bound_is_stagnant() {
+        let mut tracker = DualStagnationTracker::new(99.0, 1);
+        // Moving dual strictly above tolerance 1e-6 * (1 + 99) = 1e-4 resets stagnation counter.
+        tracker.observe(99.0 + 1e-3, 20);
+        assert_eq!(tracker.stagnant_nodes(20), 0);
+        assert_eq!(tracker.stagnant_nodes(51), 31);
+        assert_eq!(
+            effective_plunge_depth(
+                NodeSelectionMode::PureBestBound,
+                Some(100.0),
+                99.001,
+                tracker.stagnant_nodes(51),
+                32,
+            ),
+            2,
+            "stagnant < 32 nodes must keep PureBestBound plunge depth = 2"
+        );
+
+        // Flat dual for >= 32 nodes while gap > 0 unlocks depth 8 during plunge window.
+        tracker.observe(99.001, 52);
+        assert_eq!(tracker.stagnant_nodes(52), 32);
+        assert_eq!(
+            effective_plunge_depth(
+                NodeSelectionMode::PureBestBound,
+                Some(100.0),
+                99.001,
+                tracker.stagnant_nodes(52),
+                33,
+            ),
+            FLAT_DUAL_PLUNGE_DEPTH,
+            "stagnant >= 32 nodes in plunge window must relax depth to 8"
+        );
+        assert!(
+            !should_force_best_bound_adaptive(
+                NodeSelectionMode::PureBestBound,
+                Some(100.0),
+                99.001,
+                tracker.stagnant_nodes(52),
+                33,
+            ),
+            "must not interrupt plunge every 3 nodes during flat-dual plunge window"
+        );
+        assert!(
+            should_force_best_bound_adaptive(
+                NodeSelectionMode::PureBestBound,
+                Some(100.0),
+                99.001,
+                tracker.stagnant_nodes(52),
+                32,
+            ),
+            "cycle boundary starts plunge from best-bound node"
+        );
+        // Outside the 8-node plunge window (nodes 8..16 mod 16), reverts to best-bound depth 2.
+        assert_eq!(
+            effective_plunge_depth(
+                NodeSelectionMode::PureBestBound,
+                Some(100.0),
+                99.001,
+                tracker.stagnant_nodes(52),
+                40,
+            ),
+            2
+        );
+        // ProofClosing also unlocks depth 8 when dual is stagnant.
+        assert_eq!(
+            effective_plunge_depth(NodeSelectionMode::ProofClosing, Some(100.0), 96.0, 32, 33,),
+            FLAT_DUAL_PLUNGE_DEPTH
+        );
+        // Closed gap does NOT unlock plunging.
+        assert_eq!(
+            effective_plunge_depth(NodeSelectionMode::PureBestBound, Some(100.0), 100.0, 64, 33,),
+            2
+        );
+        // Once dual improves strictly, stagnation resets immediately.
+        tracker.observe(99.1, 60);
+        assert_eq!(tracker.stagnant_nodes(60), 0);
+        assert_eq!(
+            effective_plunge_depth(
+                NodeSelectionMode::PureBestBound,
+                Some(100.0),
+                99.1,
+                tracker.stagnant_nodes(60),
+                33,
+            ),
+            2
+        );
+    }
+
+    fn bc(col: u32, is_lower: bool, bound: f64, from_rc_fix: bool) -> BoundChange {
+        BoundChange {
+            bound,
+            col,
+            is_lower,
+            from_rc_fix,
+        }
+    }
+
+    #[test]
+    fn bound_chain_preserves_root_to_leaf_order_and_rc_flag() {
+        let root = BoundChain::empty();
+        assert!(!root.has_rc_fix());
+        let p = root.extend_with(vec![bc(1, true, 1.0, false), bc(2, false, 0.0, true)]);
+        assert!(p.has_rc_fix());
+        let left = p.push_one(bc(3, false, 4.0, false));
+        let right = p.push_one(bc(3, true, 5.0, false));
+
+        let mut buf = Vec::new();
+        left.materialize_into(&mut buf);
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf[0].col, 1);
+        assert_eq!(buf[1].col, 2);
+        assert_eq!(buf[2].col, 3);
+        assert_eq!(buf[2].bound, 4.0);
+
+        right.materialize_into(&mut buf);
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf[2].bound, 5.0);
+    }
+
+    #[test]
+    fn bound_chain_drops_deep_chain_without_stack_overflow() {
+        let mut chain = BoundChain::empty();
+        for i in 0..50_000u32 {
+            chain = chain.push_one(bc(i, true, 1.0, false));
+        }
+        drop(chain);
+    }
+
+    #[test]
+    fn bound_change_is_16_bytes() {
+        assert_eq!(std::mem::size_of::<BoundChange>(), 16);
+    }
+
+    #[test]
+    fn materialize_suffix_since_handles_zero_one_multi_and_mismatch() {
+        let root = BoundChain::empty();
+        let p = root.extend_with(vec![bc(0, true, 1.0, false), bc(1, false, 0.0, false)]);
+        let c1 = p.push_one(bc(2, false, 3.0, false));
+        let c2 = c1.extend_with(vec![bc(3, false, 0.0, false), bc(4, false, 0.0, false)]);
+        let sibling = root.extend_with(vec![bc(0, true, 1.0, false), bc(1, false, 0.0, false)]);
+
+        let mut buf = Vec::new();
+        assert_eq!(p.len(), 2);
+        assert_eq!(c1.len(), 3);
+        assert_eq!(c2.len(), 5);
+
+        assert!(p.materialize_suffix_since(&p, &mut buf));
+        assert!(buf.is_empty());
+
+        assert!(c1.materialize_suffix_since(&p, &mut buf));
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf[0].col, 2);
+
+        assert!(c2.materialize_suffix_since(&p, &mut buf));
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf[0].col, 2);
+        assert_eq!(buf[1].col, 3);
+        assert_eq!(buf[2].col, 4);
+
+        assert!(c1.materialize_suffix_since(&root, &mut buf));
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf[0].col, 0);
+        assert_eq!(buf[2].col, 2);
+
+        assert!(!c1.materialize_suffix_since(&sibling, &mut buf));
+        assert!(buf.is_empty());
+        assert!(!p.materialize_suffix_since(&c1, &mut buf));
+        assert!(buf.is_empty());
+    }
 }

@@ -13,6 +13,39 @@ use crate::problem::ObjSense;
 use crate::solve::Solution;
 use crate::stats::SolveStatus;
 
+/// Deterministic `SplitMix64` PRNG (explicitly seeded, zero hidden state).
+#[derive(Debug, Clone, Copy)]
+pub struct SplitMix64(u64);
+
+impl SplitMix64 {
+    #[must_use]
+    pub const fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn gen_range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+}
+
 /// Exact unrounded dual bound from a solved LP relaxation in **original** objective space.
 ///
 /// Only this type is valid for reduced-cost variable fixing alongside LP reduced costs.
@@ -207,17 +240,26 @@ impl OrigObj {
     }
 }
 
-/// Invariant-enforced terminal outcome of a MIP solve.
+/// Invariant-enforced terminal outcome of a MIP solve (true discriminated union).
 ///
-/// Constructing this enum validates status/bound/solution self-consistency so contradictory
-/// outputs (such as `Optimal` with no primal solution or crossed dual/primal bounds) are
-/// caught before leaving `edt-solver-core`.
+/// Illegal combinations—such as `Optimal` without a solution, `Infeasible` with a primal
+/// solution, or an unpaired primal bound without a solution—are unrepresentable by construction.
 #[derive(Debug, Clone)]
-pub struct VerifiedOutcome {
-    status: SolveStatus,
-    primal_bound: Option<f64>,
-    dual_bound: Option<f64>,
-    solution: Option<Solution>,
+pub enum VerifiedOutcome {
+    Optimal {
+        primal_bound: f64,
+        dual_bound: f64,
+        solution: Solution,
+    },
+    Infeasible,
+    Unbounded {
+        incumbent: Option<(f64, Solution)>,
+    },
+    Stopped {
+        status: SolveStatus,
+        incumbent: Option<(f64, Solution)>,
+        dual_bound: Option<f64>,
+    },
 }
 
 impl VerifiedOutcome {
@@ -234,14 +276,20 @@ impl VerifiedOutcome {
         dual_bound: Option<f64>,
         solution: Option<Solution>,
     ) -> Self {
-        let (status, primal_bound, dual_bound, solution) = match status {
+        let paired_inc = match (primal_bound, solution) {
+            (Some(p), Some(s)) if p.is_finite() => Some((p, s)),
+            _ => None,
+        };
+        let finite_dual = dual_bound.filter(|v| v.is_finite());
+
+        match status {
             SolveStatus::Optimal => {
-                let valid = match (primal_bound, dual_bound, solution.as_ref()) {
-                    (Some(p), Some(d), Some(_)) if p.is_finite() && d.is_finite() => {
+                let valid = match (paired_inc.as_ref(), finite_dual) {
+                    (Some((p, _)), Some(d)) => {
                         let tol = 1e-4 * (1.0 + p.abs().max(d.abs()));
                         match sense {
-                            ObjSense::Minimize => d <= p + tol && (p - d).abs() <= tol.max(1e-4),
-                            ObjSense::Maximize => d >= p - tol && (d - p).abs() <= tol.max(1e-4),
+                            ObjSense::Minimize => d <= *p + tol && (*p - d).abs() <= tol.max(1e-4),
+                            ObjSense::Maximize => d >= *p - tol && (d - *p).abs() <= tol.max(1e-4),
                         }
                     }
                     _ => false,
@@ -249,67 +297,89 @@ impl VerifiedOutcome {
                 debug_assert!(
                     valid,
                     "inconsistent Optimal outcome: primal={primal_bound:?} dual={dual_bound:?} has_sol={}",
-                    solution.is_some()
+                    paired_inc.is_some()
                 );
-                if valid {
-                    (SolveStatus::Optimal, primal_bound, dual_bound, solution)
+                if valid && let (Some((p, s)), Some(d)) = (paired_inc, finite_dual) {
+                    Self::Optimal {
+                        primal_bound: p,
+                        dual_bound: d,
+                        solution: s,
+                    }
                 } else {
-                    (SolveStatus::Unknown, primal_bound, dual_bound, solution)
+                    Self::Stopped {
+                        status: SolveStatus::Unknown,
+                        incumbent: None,
+                        dual_bound: finite_dual,
+                    }
                 }
             }
             SolveStatus::Infeasible => {
                 debug_assert!(
-                    primal_bound.is_none() && solution.is_none(),
+                    primal_bound.is_none() && paired_inc.is_none(),
                     "Infeasible outcome must not carry a primal solution"
                 );
-                (SolveStatus::Infeasible, None, None, None)
+                Self::Infeasible
             }
-            SolveStatus::Unbounded => (SolveStatus::Unbounded, primal_bound, None, solution),
+            SolveStatus::Unbounded => Self::Unbounded {
+                incumbent: paired_inc,
+            },
             SolveStatus::TimeLimit
             | SolveStatus::NodeLimit
             | SolveStatus::IterationLimit
             | SolveStatus::WorkLimit
             | SolveStatus::Interrupted
-            | SolveStatus::Unknown => {
-                // Keep primal_bound and solution strictly paired.
-                let (p, s) = match (primal_bound, solution) {
-                    (Some(pv), Some(sv)) if pv.is_finite() => (Some(pv), Some(sv)),
-                    _ => (None, None),
-                };
-                let d = dual_bound.filter(|v| v.is_finite());
-                (status, p, d, s)
-            }
-        };
-        Self {
-            status,
-            primal_bound,
-            dual_bound,
-            solution,
+            | SolveStatus::Unknown => Self::Stopped {
+                status,
+                incumbent: paired_inc,
+                dual_bound: finite_dual,
+            },
         }
     }
 
     /// Validated termination status.
     #[must_use]
     pub const fn status(&self) -> SolveStatus {
-        self.status
+        match self {
+            Self::Optimal { .. } => SolveStatus::Optimal,
+            Self::Infeasible => SolveStatus::Infeasible,
+            Self::Unbounded { .. } => SolveStatus::Unbounded,
+            Self::Stopped { status, .. } => *status,
+        }
     }
 
     /// Validated primal bound in original objective space.
     #[must_use]
     pub const fn primal_bound(&self) -> Option<f64> {
-        self.primal_bound
+        match self {
+            Self::Optimal { primal_bound, .. } => Some(*primal_bound),
+            Self::Infeasible => None,
+            Self::Unbounded { incumbent } | Self::Stopped { incumbent, .. } => match incumbent {
+                Some((p, _)) => Some(*p),
+                None => None,
+            },
+        }
     }
 
     /// Validated dual bound in original objective space.
     #[must_use]
     pub const fn dual_bound(&self) -> Option<f64> {
-        self.dual_bound
+        match self {
+            Self::Optimal { dual_bound, .. } => Some(*dual_bound),
+            Self::Infeasible | Self::Unbounded { .. } => None,
+            Self::Stopped { dual_bound, .. } => *dual_bound,
+        }
     }
 
     /// Consumes the outcome and returns its optional primal solution.
     #[must_use]
     pub fn into_solution(self) -> Option<Solution> {
-        self.solution
+        match self {
+            Self::Optimal { solution, .. } => Some(solution),
+            Self::Infeasible => None,
+            Self::Unbounded { incumbent } | Self::Stopped { incumbent, .. } => {
+                incumbent.map(|(_, s)| s)
+            }
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 
 use crate::cuts::clique::CliqueGraph;
 use crate::cuts::implied_bound::ImpliedBoundTable;
-use crate::cuts::mcf_graph::McfGraph;
+use crate::cuts::mcf::McfGraph;
 pub(super) use crate::cuts::vub::detect_vubs_and_vlbs_in_prefix;
 use crate::cuts::{
     Cut, DROP_COEFF_TOL, MAX_COSINE_SIM, MAX_DYN_RANGE, MIN_EFFICACY, RHS_SAFETY_EPS, VlbInfo,

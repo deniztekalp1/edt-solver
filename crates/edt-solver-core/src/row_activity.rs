@@ -126,6 +126,44 @@ pub fn compute_row_activity(cols: &[usize], vals: &[f64], lb: &[f64], ub: &[f64]
     scan::<true>(cols, vals, lb, ub)
 }
 
+#[inline]
+#[must_use]
+pub fn scan_col_idx(
+    cols: &[crate::index::ColIdx],
+    vals: &[f64],
+    lb: &[f64],
+    ub: &[f64],
+) -> RowActivity {
+    let (mut fin_min, mut fin_max, mut inf_min, mut inf_max) = (0.0_f64, 0.0_f64, 0u32, 0u32);
+    for (&col, &a) in cols.iter().zip(vals.iter()) {
+        if a.abs() <= 1e-12 {
+            continue;
+        }
+        let j = col.as_usize();
+        let (tmin, tmax) = if a > 0.0 {
+            (a * lb[j], a * ub[j])
+        } else {
+            (a * ub[j], a * lb[j])
+        };
+        if tmin.is_finite() {
+            fin_min += tmin;
+        } else {
+            inf_min += 1;
+        }
+        if tmax.is_finite() {
+            fin_max += tmax;
+        } else {
+            inf_max += 1;
+        }
+    }
+    RowActivity {
+        fin_min,
+        fin_max,
+        inf_min,
+        inf_max,
+    }
+}
+
 /// Computes implied tightened `(new_lb, new_ub)` from a single row coefficient `a`.
 #[inline]
 #[must_use]

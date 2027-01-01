@@ -6,7 +6,7 @@ use crate::lp::DualSimplexSolver;
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 use crate::search::SearchOutput;
-use crate::search::heur_outcome::SubMipOutcome;
+use crate::search::heur_schedule::SubMipOutcome;
 use crate::search::heuristics::verify_original_solution;
 use crate::search::types::to_min_obj;
 use crate::stats::{

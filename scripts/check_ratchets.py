@@ -37,10 +37,8 @@ MAX_STRUCT_OPTIONS = 3
 LEGACY_CEILINGS: dict[str, tuple[int, int]] = {
     "crates/edt-solver-core/src/lp/dual_simplex.rs": (2300, 6),
     "crates/edt-solver-core/src/lp/lu.rs": (1400, 7),
-    "crates/edt-solver-core/src/search/feas_jump.rs": (990, 4),
     "crates/edt-solver-core/src/search/types.rs": (1200, 1),
     "crates/edt-solver-core/tests/metamorphic_and_exhaustive.rs": (750, 2),
-    "crates/edt-solver-mps/src/lib.rs": (650, 1),
 }
 
 # Only `budget.rs` may allow `disallowed_types` (to encapsulate `std::time::Instant`).

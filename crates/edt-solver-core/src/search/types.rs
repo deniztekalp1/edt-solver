@@ -1,22 +1,18 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
-use crate::cuts::{CutId, RootCutCache, RoundHeurHook};
+use crate::cuts::CutId;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
-use crate::paranoia::DebugSolution;
+use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis};
 use crate::presolve::{BlockProjectionCertData, PresolveMap};
 use crate::problem::{MipProblem, ObjSense, VarType};
-use crate::profiler::ComponentProfiler;
 pub use crate::reformulate::{
     ObjLattice, certified_lattice_optimal, detect_exact_obj_lattice, round_min_dual_to_lattice,
 };
-use crate::search::bound_chain::BoundChain;
-use crate::search::root_dual_archive::RootDualArchive;
 pub(super) use crate::search::telemetry::IncumbentTracker;
+use crate::search::tree_state::BoundChain;
 use crate::search::{BOUND_TOL, INT_TOL, STRONG_BRANCH_RELIABLE_CNT, SUB_INT_TOL};
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
-use crate::trace_log::TraceLog;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -70,46 +66,6 @@ pub struct SearchOutput {
     pub trace: Vec<TraceEvent>,
     pub telemetry: SubsystemTelemetry,
 }
-
-/// Arguments passed to a root cutting-plane [`CutHook`].
-pub struct CutHookArgs<'a, 'b> {
-    pub reduced: &'a MipProblem,
-    pub map: &'a PresolveMap,
-    pub lp: &'a mut LpProblem,
-    pub basis: &'a mut Basis,
-    pub primal: &'a [f64],
-    pub debug_sol: Option<&'a DebugSolution>,
-    pub lp_iters: &'a mut u64,
-    pub telemetry: &'a mut SubsystemTelemetry,
-    pub profiler: &'a mut ComponentProfiler,
-    pub best_root_cut_obj: &'a mut f64,
-    pub trace: &'a mut TraceLog<'b>,
-    pub primal_orig: Option<f64>,
-    pub is_secondary_pass: bool,
-    pub cut_budget_frac: Option<f64>,
-    pub final_lp: &'a mut Option<ReusableLp>,
-    pub cut_cache: &'a mut RootCutCache,
-    pub(crate) dual_archive: &'a mut RootDualArchive,
-    pub model_generation: u64,
-    pub(crate) cur_primal_bound: Option<crate::types::PrimalBound>,
-    pub(crate) min_obj_offset: f64,
-    pub use_cutoff_scope: bool,
-    pub root_lp_work: u64,
-    pub round_heur: Option<RoundHeurHook<'a>>,
-}
-
-impl std::fmt::Debug for CutHookArgs<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CutHookArgs")
-            .field("lp_iters", &self.lp_iters)
-            .field("best_root_cut_obj", &self.best_root_cut_obj)
-            .field("primal_orig", &self.primal_orig)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Optional callback hook invoked after root LP to add valid cutting planes.
-pub type CutHook<'a> = &'a mut dyn FnMut(&mut CutHookArgs<'_, '_>) -> usize;
 
 /// Single bound tightening applied on the path from root to a B&B node.
 #[derive(Debug, Clone, Copy)]

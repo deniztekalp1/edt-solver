@@ -3,7 +3,7 @@ use crate::index::NodeId;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::MAX_CONFLICT_DEPTH;
 use crate::search::conflict::{ConflictModel, WatchState, learn_conflict_from_node};
-use crate::search::heur_outcome::maybe_run_parallel_rins;
+use crate::search::heur_schedule::maybe_run_parallel_rins;
 use crate::search::node_lp::build_node_lp_config;
 use crate::search::parallel_pool::{
     MAX_PLUNGE_NODES, OptimalStepOutcome, ParallelSepCandidate, RoundParams, SlotInput, SlotStep,
@@ -281,7 +281,7 @@ fn merge_cutoff_pruned_step(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     depth: u32,
-    farkas: Option<crate::search::conflict_dual_tree::WorkerCutoffFarkas>,
+    farkas: Option<crate::search::conflict_dual::WorkerCutoffFarkas>,
     global_infeas: &mut bool,
 ) -> bool {
     st.record_pruned_node_weight(depth);
@@ -740,7 +740,7 @@ mod tests {
                     parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
-                    bound_changes: crate::search::bound_chain::BoundChain::empty(),
+                    bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
                     branched_var: None,
                     branch_dir: BranchDir::Down,
@@ -756,7 +756,7 @@ mod tests {
                     parent_id: None,
                     depth: 1,
                     dual_bound: batch_min_dual,
-                    bound_changes: crate::search::bound_chain::BoundChain::empty(),
+                    bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
                     branched_var: None,
                     branch_dir: BranchDir::Up,

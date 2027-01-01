@@ -2,16 +2,11 @@
 
 #[path = "submip_lns.rs"]
 mod lns;
-#[path = "submip_rins.rs"]
-mod rins_relax;
 
 use crate::budget::Budget;
 use crate::lp::{Basis, LpSolution, VarStatus};
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense, VarType};
-pub(super) use crate::search::heur_outcome::{
-    SubMipOutcome, budget_skip_outcome, fixing_rate_pct, solve_compact_submip,
-};
 use crate::search::leaf::{
     debug_sol_in_node, paranoia_assert_node_not_pruned, paranoia_check_node_bounds,
 };
@@ -20,11 +15,15 @@ use crate::search::{BOUND_TOL, LoopControl, TreeEnv, TreeState};
 use crate::stats::{HeurOutcome, LpTelemetry};
 use crate::toggles::SolverToggles;
 use crate::types::ExactLpDual;
+use lns::{CompactPropBudget, build_compact_rins_submip_budgeted, precheck_submip};
 
-use lns::precheck_submip;
-pub(super) use lns::{effective_submip_limits, try_crossover_submip};
-use rins_relax::CompactPropBudget;
-pub(super) use rins_relax::CompactSubMip;
+pub(super) use crate::search::heur_schedule::{
+    SubMipOutcome, budget_skip_outcome, fixing_rate_pct, solve_compact_submip,
+};
+
+pub(super) use lns::{
+    CompactSubMip, build_compact_rins_submip, effective_submip_limits, try_crossover_submip,
+};
 
 const STANDARD_MAX_VARS: usize = 80_000;
 pub(super) const MAX_COMPACT_NNZ: usize = 400_000;
@@ -273,7 +272,7 @@ pub(super) fn compact_submip_for_parent(
     large_parent: bool,
 ) -> Result<CompactSubMip, HeurOutcome> {
     if large_parent {
-        rins_relax::build_compact_rins_submip_budgeted(
+        build_compact_rins_submip_budgeted(
             reduced,
             lb,
             ub,
@@ -282,7 +281,7 @@ pub(super) fn compact_submip_for_parent(
             LARGE_PARENT_PROP_BUDGET,
         )
     } else {
-        rins_relax::build_compact_rins_submip(reduced, lb, ub, max_vars, max_rows)
+        build_compact_rins_submip(reduced, lb, ub, max_vars, max_rows)
     }
 }
 
@@ -304,18 +303,11 @@ fn build_rens_compact_budgeted(
         };
         let mut last_err = compact.as_ref().err().copied();
         for &(pct, max_free) in stages {
-            if rins_relax::relax_overfixed_rens_binaries(
-                req,
-                (sub_lb, sub_ub),
-                fixed_cnt,
-                pct,
-                max_free,
-            ) == 0
-            {
+            if relax_overfixed_rens_binaries(req, (sub_lb, sub_ub), fixed_cnt, pct, max_free) == 0 {
                 continue;
             }
             let (rv, rr) = rens_caps(int_cnt, *fixed_cnt);
-            match rins_relax::build_compact_rins_submip(req.reduced, sub_lb, sub_ub, rv, rr) {
+            match build_compact_rins_submip(req.reduced, sub_lb, sub_ub, rv, rr) {
                 Ok(c) => return Ok((c, rv, rr)),
                 Err(e) => last_err = Some(e),
             }
@@ -510,7 +502,7 @@ fn apply_rins_fixing(
             }
         } else if cur_pct > target + 3.0 && !policy.large_parent && policy.allow_unfix_wider {
             let target_free_pct = (100.0 - target).clamp(8.0, 70.0);
-            rins_relax::relax_rins_binaries_to_free_pct(
+            relax_rins_binaries_to_free_pct(
                 req,
                 inc_orig_sol,
                 int_vars,
@@ -535,7 +527,7 @@ fn apply_rins_fixing(
             }
         }
         if !policy.large_parent {
-            rins_relax::relax_rins_binaries_to_free_pct(
+            relax_rins_binaries_to_free_pct(
                 req,
                 inc_orig_sol,
                 int_vars,
@@ -627,6 +619,388 @@ pub(super) fn try_rins_submip(
     lp_tel: &mut LpTelemetry,
 ) -> SubMipOutcome {
     try_rins_submip_with_target(req, inc_orig_sol, None, false, 0, lp_iters, lp_tel)
+}
+
+const RINS_MAX_UNFIXED_BINS: usize = 350;
+const RINS_ADAPTIVE_MAX_UNFIXED_BINS: usize = 1_500;
+const RINS_WIDENED_MAX_UNFIXED_BINS: usize = 2_000;
+const RINS_DIVERSIFY_MIN_STREAK: u8 = 3;
+
+pub(super) fn unfix_top_scored(
+    mut scored: Vec<(usize, f64, u64)>,
+    need_unfix: usize,
+    req: &SubMipReq<'_>,
+    bounds: (&mut [f64], &mut [f64]),
+    fixed_cnt: &mut usize,
+) -> usize {
+    let (lb, ub) = bounds;
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut unfixed = 0usize;
+    for &(j, _, _) in scored.iter().take(need_unfix) {
+        (lb[j], ub[j]) = (req.cur_lb[j], req.cur_ub[j]);
+        *fixed_cnt = fixed_cnt.saturating_sub(1);
+        unfixed += 1;
+    }
+    unfixed
+}
+
+#[inline]
+pub(super) fn det_tie_hash(seed: u64, col: usize) -> u64 {
+    let mut z = seed
+        .wrapping_add((col as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
+#[inline]
+pub(super) fn rc_release_term(rc: Option<&[f64]>, col: usize, max_rc: f64, coupled: bool) -> f64 {
+    let Some(rcs) = rc else { return 0.0 };
+    if max_rc <= 1e-9 || col >= rcs.len() || !rcs[col].is_finite() {
+        return 0.0;
+    }
+    let norm = (rcs[col].abs() / max_rc).clamp(0.0, 1.0);
+    let low_bonus = 4.0 / (1.0 + 4.0 * norm);
+    let high_pen = if !coupled && norm > 0.25 {
+        3.0 * norm
+    } else {
+        0.0
+    };
+    low_bonus - high_pen
+}
+
+pub(super) fn max_finite_rc(rc: Option<&[f64]>, cols: impl Iterator<Item = usize>) -> f64 {
+    let Some(rcs) = rc else { return 0.0 };
+    cols.fold(0.0_f64, |acc, j| {
+        if j < rcs.len() && rcs[j].is_finite() {
+            acc.max(rcs[j].abs())
+        } else {
+            acc
+        }
+    })
+}
+
+fn compute_rins_row_scores(
+    req: &SubMipReq<'_>,
+    inc_orig_sol: &[f64],
+    is_dis: &[bool],
+    is_fb: &[bool],
+) -> Vec<f64> {
+    let mut row_score = vec![0.0_f64; req.reduced.num_vars()];
+    for row in &req.reduced.rows {
+        let (mut act, mut has_dis) = (0.0_f64, false);
+        for (&col, &a) in row.cols.iter().zip(row.vals.iter()) {
+            let c = col.as_usize();
+            act += a * inc_orig_sol[req.map.reduced_to_orig[c]];
+            has_dis |= is_dis[c];
+        }
+        let tight = (row.lhs.is_finite() && (act - row.lhs).abs() <= 1e-5)
+            || (row.rhs.is_finite() && (row.rhs - act).abs() <= 1e-5);
+        let w = match (tight, has_dis) {
+            (true, true) => 6.0,
+            (false, true) => 2.0,
+            (true, false) => 0.5,
+            (false, false) => continue,
+        };
+        for &col in &row.cols {
+            let c = col.as_usize();
+            if is_fb[c] {
+                row_score[c] = (row_score[c] + w).min(48.0);
+            }
+        }
+    }
+    row_score
+}
+
+pub(super) fn relax_rins_binaries_to_free_pct(
+    req: &SubMipReq<'_>,
+    inc_orig_sol: &[f64],
+    int_vars: &[(usize, f64, f64)],
+    bounds: (&mut [f64], &mut [f64]),
+    fixed_cnt: &mut usize,
+    target_free_pct: Option<f64>,
+    diversify_streak: u8,
+) -> usize {
+    let (lb, ub) = bounds;
+    let n = req.reduced.num_vars();
+    let (mut is_dis, mut is_fb, mut bin_cnt) = (vec![false; n], vec![false; n], 0usize);
+    let mut fixed_bins: Vec<(usize, f64, f64)> = Vec::new();
+    for &(j, inc_val, diff) in int_vars {
+        let fixed_now = (ub[j] - lb[j]) <= BOUND_TOL;
+        is_dis[j] = !fixed_now && diff > 1e-4;
+        if req.reduced.vars[j].var_type == VarType::Binary {
+            bin_cnt += 1;
+            if fixed_now {
+                is_fb[j] = true;
+                fixed_bins.push((j, inc_val, diff));
+            }
+        }
+    }
+    let raw_target_free = if let Some(pct) = target_free_pct {
+        if bin_cnt < 4 || fixed_bins.is_empty() {
+            return 0;
+        }
+        (((bin_cnt as f64) * pct / 100.0).round() as usize).max(2)
+    } else {
+        if bin_cnt < 6 || fixed_bins.len() * 100 <= bin_cnt * 85 {
+            return 0;
+        }
+        let min_free = (bin_cnt * 25).div_ceil(100).max(4);
+        let max_free = ((bin_cnt * 65) / 100).max(min_free);
+        ((bin_cnt * 35) / 100).clamp(min_free, max_free)
+    };
+    let max_unfix = if target_free_pct.is_some() {
+        if diversify_streak >= RINS_DIVERSIFY_MIN_STREAK {
+            RINS_WIDENED_MAX_UNFIXED_BINS
+        } else {
+            RINS_ADAPTIVE_MAX_UNFIXED_BINS
+        }
+    } else if n > 10_000 {
+        450
+    } else {
+        RINS_MAX_UNFIXED_BINS
+    };
+    let target_free = raw_target_free
+        .min(max_unfix)
+        .min(bin_cnt.saturating_sub(2));
+    let need_unfix = target_free.saturating_sub(bin_cnt.saturating_sub(fixed_bins.len()));
+    if need_unfix == 0 {
+        return 0;
+    }
+
+    let row_score = compute_rins_row_scores(req, inc_orig_sol, &is_dis, &is_fb);
+    let sign = match req.orig_problem.obj_sense {
+        ObjSense::Minimize => 1.0,
+        ObjSense::Maximize => -1.0,
+    };
+    let max_obj = fixed_bins.iter().fold(1.0_f64, |acc, &(j, _, _)| {
+        acc.max(req.reduced.vars[j].obj.abs())
+    });
+    let max_rc = max_finite_rc(req.lp_reduced_costs, fixed_bins.iter().map(|&(j, _, _)| j));
+    let base_jit_w = if max_rc > 1e-9 { 0.35 } else { 1.5 };
+    let (jit_w, row_weight, div_seed) = if diversify_streak >= RINS_DIVERSIFY_MIN_STREAK {
+        (
+            24.0_f64.max(base_jit_w),
+            0.25,
+            req.seed
+                .wrapping_add(u64::from(diversify_streak).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        )
+    } else {
+        (base_jit_w, 1.0, req.seed)
+    };
+    let scored: Vec<(usize, f64, u64)> = fixed_bins
+        .into_iter()
+        .map(|(j, inc_val, diff)| {
+            let c = sign * req.reduced.vars[j].obj;
+            let obj_b = if (c > 1e-12 && inc_val > 0.5) || (c < -1e-12 && inc_val < 0.5) {
+                2.0 + c.abs() / max_obj
+            } else if c.abs() > 1e-12 {
+                1.0 + 0.5 * (c.abs() / max_obj)
+            } else {
+                0.0
+            };
+            let rc_b = rc_release_term(req.lp_reduced_costs, j, max_rc, row_score[j] >= 4.0);
+            let h = det_tie_hash(div_seed, j);
+            let jitter = jit_w * ((h & 1023) as f64 / 1024.0);
+            (
+                j,
+                row_weight * row_score[j] + obj_b + rc_b + 0.25 * diff + jitter,
+                h,
+            )
+        })
+        .collect();
+    unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
+}
+
+/// Unfixes a prioritized subset of RENS-fixed binaries when fixing all LP-integral
+/// binaries over-constrains the sub-MIP (common on set-partitioning / scheduling MIPs).
+pub(super) fn relax_overfixed_rens_binaries(
+    req: &SubMipReq<'_>,
+    bounds: (&mut [f64], &mut [f64]),
+    fixed_cnt: &mut usize,
+    target_pct: usize,
+    max_free: usize,
+) -> usize {
+    let (lb, ub) = bounds;
+    let n = req.reduced.num_vars();
+    let (mut is_frac, mut is_rens_fixed) = (vec![false; n], vec![false; n]);
+    let (mut rens_fixed_bins, mut bin_cnt) = (Vec::new(), 0usize);
+
+    for j in 0..n {
+        if !matches!(
+            req.reduced.vars[j].var_type,
+            VarType::Binary | VarType::Integer
+        ) {
+            continue;
+        }
+        let x = req.lp_primal[j];
+        if (x - x.round()).abs() > 1e-6 {
+            is_frac[j] = true;
+        }
+        if req.reduced.vars[j].var_type == VarType::Binary
+            && (req.cur_ub[j] - req.cur_lb[j]) > BOUND_TOL
+        {
+            bin_cnt += 1;
+            if (ub[j] - lb[j]) <= BOUND_TOL {
+                is_rens_fixed[j] = true;
+                rens_fixed_bins.push(j);
+            }
+        }
+    }
+    if bin_cnt < 6 || rens_fixed_bins.is_empty() {
+        return 0;
+    }
+
+    let cur_free = bin_cnt.saturating_sub(rens_fixed_bins.len());
+    let target_free = ((bin_cnt * target_pct) / 100)
+        .clamp(24, max_free)
+        .min(bin_cnt.saturating_sub(2));
+    let need_unfix = target_free.saturating_sub(cur_free);
+    if need_unfix == 0 {
+        return 0;
+    }
+
+    let mut row_score = vec![0.0_f64; n];
+    for row in &req.reduced.rows {
+        let has_frac = row.cols.iter().any(|c| is_frac[c.as_usize()]);
+        if !has_frac {
+            continue;
+        }
+        for &col in &row.cols {
+            let c = col.as_usize();
+            if is_rens_fixed[c] {
+                row_score[c] = (row_score[c] + 4.0).min(32.0);
+            }
+        }
+    }
+
+    let max_obj = rens_fixed_bins
+        .iter()
+        .fold(1.0_f64, |acc, &j| acc.max(req.reduced.vars[j].obj.abs()));
+    let max_rc = max_finite_rc(req.lp_reduced_costs, rens_fixed_bins.iter().copied());
+    let jit_w = if max_rc > 1e-9 { 0.45 } else { 2.0 };
+    let scored: Vec<(usize, f64, u64)> = rens_fixed_bins
+        .into_iter()
+        .map(|j| {
+            let obj_bonus = 1.5 / (1.0 + req.reduced.vars[j].obj.abs() / max_obj);
+            let rc_b = rc_release_term(req.lp_reduced_costs, j, max_rc, row_score[j] >= 4.0);
+            let h = det_tie_hash(req.seed, j);
+            let jitter = jit_w * ((h & 1023) as f64 / 1024.0);
+            (j, row_score[j] + obj_bonus + rc_b + jitter, h)
+        })
+        .collect();
+    unfix_top_scored(scored, need_unfix, req, (lb, ub), fixed_cnt)
+}
+
+pub(in crate::search) const MIN_FIX_PCT: f64 = 30.0;
+pub(in crate::search) const MAX_FIX_PCT: f64 = 92.0;
+const RELAX_STEP_PCT: f64 = 12.0;
+const TIGHTEN_STEP_PCT: f64 = 12.0;
+const BRACKET_MIN_SPAN_PCT: f64 = 3.0;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FixBracket {
+    min_tight: Option<f64>,
+    max_loose: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::search) struct FixRateAdapter {
+    target_fix_pct: Option<f64>,
+    bracket: FixBracket,
+    tight_stall_streak: u8,
+}
+
+impl FixRateAdapter {
+    #[inline]
+    pub(in crate::search) const fn target(&self) -> Option<f64> {
+        self.target_fix_pct
+    }
+
+    #[inline]
+    pub(in crate::search) const fn can_unfix_below_natural(&self) -> bool {
+        self.bracket.min_tight.is_some()
+    }
+
+    #[inline]
+    pub(in crate::search) const fn tight_stall_streak(&self) -> u8 {
+        self.tight_stall_streak
+    }
+
+    #[inline]
+    pub(in crate::search) fn on_new_incumbent(&mut self) {
+        self.bracket = FixBracket::default();
+        self.tight_stall_streak = 0;
+    }
+
+    pub(in crate::search) fn record_outcome(
+        &mut self,
+        outcome: HeurOutcome,
+        actual_fix_pct: Option<f64>,
+    ) {
+        let actual = actual_fix_pct.filter(|v| v.is_finite());
+        match outcome {
+            HeurOutcome::Improved => {
+                if let Some(a) = actual {
+                    self.target_fix_pct = Some(a.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
+                }
+                self.on_new_incumbent();
+            }
+            HeurOutcome::Infeasible | HeurOutcome::SubMipOptimalNoImprove => {
+                self.tight_stall_streak = self.tight_stall_streak.saturating_add(1).min(8);
+                let base = actual.or(self.target_fix_pct).unwrap_or(85.0);
+                let min_tight = self.bracket.min_tight.map_or(base, |prev| prev.min(base));
+                self.bracket.min_tight = Some(min_tight);
+                let next = match self.bracket.max_loose {
+                    Some(lo) if lo + BRACKET_MIN_SPAN_PCT < min_tight => {
+                        f64::midpoint(lo, min_tight)
+                    }
+                    _ => (base - RELAX_STEP_PCT).max(MIN_FIX_PCT),
+                };
+                self.target_fix_pct = Some(next.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
+            }
+            HeurOutcome::NodeLimit
+            | HeurOutcome::LpIterLimit
+            | HeurOutcome::WorkLimit
+            | HeurOutcome::CompactCapExceeded => {
+                self.tight_stall_streak = 0;
+                let base = actual.or(self.target_fix_pct).unwrap_or(65.0);
+                let max_loose = self.bracket.max_loose.map_or(base, |prev| prev.max(base));
+                self.bracket.max_loose = Some(max_loose);
+                let next = match self.bracket.min_tight {
+                    Some(hi) if max_loose + BRACKET_MIN_SPAN_PCT < hi => {
+                        f64::midpoint(max_loose, hi)
+                    }
+                    _ => (base + TIGHTEN_STEP_PCT).min(MAX_FIX_PCT),
+                };
+                self.target_fix_pct = Some(next.clamp(MIN_FIX_PCT, MAX_FIX_PCT));
+            }
+            HeurOutcome::SkippedNoDisagreement => {
+                self.tight_stall_streak = self.tight_stall_streak.saturating_add(1).min(8);
+                let base = actual.or(self.target_fix_pct).unwrap_or(95.0);
+                self.target_fix_pct = Some((base - 15.0).clamp(MIN_FIX_PCT, 80.0));
+            }
+            HeurOutcome::AlreadyExhausted
+            | HeurOutcome::FeasibleNoImprove
+            | HeurOutcome::TimeLimit
+            | HeurOutcome::NoSolution => {}
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) const fn should_immediate_retry(outcome: HeurOutcome) -> bool {
+        matches!(
+            outcome,
+            HeurOutcome::CompactCapExceeded
+                | HeurOutcome::SubMipOptimalNoImprove
+                | HeurOutcome::Infeasible
+                | HeurOutcome::SkippedNoDisagreement
+        )
+    }
 }
 
 #[cfg(test)]
@@ -826,7 +1200,7 @@ mod tests {
         for u in ub.iter_mut().take(6) {
             *u = 0.0;
         }
-        let compact = rins_relax::build_compact_rins_submip(prob, &lb, &ub, 25, 25);
+        let compact = build_compact_rins_submip(prob, &lb, &ub, 25, 25);
         assert!(
             compact.is_ok(),
             "bound propagation must collapse 88 vars x 81 rows to <= 22 vars x 21 rows"
@@ -1264,5 +1638,556 @@ mod tests {
         assert_eq!(rins_caps(2_000, 1_200), (35_000, 50_000));
         assert_eq!(rins_caps(2_000, 1_199), (4_000, 6_000));
         assert_eq!(rins_caps(3_000, 1_800), (20_000, 30_000));
+    }
+
+    use super::lns::propagate_submip_bounds;
+
+    #[test]
+    fn rins_relax_prefers_low_rc_over_high_rc_while_releasing_tight_coupled_vars() {
+        // 10 zero-cost binaries: x0 disagrees with incumbent (0.5 vs 1.0); x1..x9 are fixed (90% > 85%).
+        // x9 has HIGH reduced cost (100.0) but sits on tight equality x0 + x9 = 1 coupled to x0.
+        // x1, x2 have LOW reduced cost (0.01); x3..x8 have HIGH reduced cost (100.0) and are uncoupled.
+        let vars: Vec<Variable> = (0..10)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 0.0,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "tight_couple".into(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(9)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "loose".into(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 8.0,
+                cols: (1..9).map(|j| ColIdx(j as u32)).collect(),
+                vals: vec![1.0; 8],
+            },
+        ];
+        let prob = MipProblem::new(
+            "rc_lns".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = PresolveMap {
+            orig_num_vars: 10,
+            reduced_to_orig: (0..10).collect(),
+            fixed_values: vec![None; 10],
+            postsolve_ops: Vec::new(),
+        };
+        let (cur_lb, cur_ub) = (vec![0.0; 10], vec![1.0; 10]);
+        let inc = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let lp_primal = vec![0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let rcs = vec![
+            0.0, 0.01, 0.01, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0,
+        ];
+        let toggles = SolverToggles::default();
+        let req = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &cur_lb,
+            cur_ub: &cur_ub,
+            lp_primal: &lp_primal,
+            lp_reduced_costs: Some(&rcs),
+            max_nodes: 30,
+            max_lp_iters: None,
+            budget_mode: crate::search::submip::SubMipBudgetMode::Standard,
+            budget: Budget::unbounded(),
+            seed: 42,
+            toggles: &toggles,
+            root_lp_iters: 0,
+            primal_cutoff: None,
+        };
+        let int_vars: Vec<(usize, f64, f64)> = (0..10)
+            .map(|j| (j, inc[j], (lp_primal[j] - inc[j]).abs()))
+            .collect();
+        let mut sub_lb = vec![0.0; 10];
+        let mut sub_ub = vec![0.0; 10];
+        sub_ub[0] = 1.0; // x0 free (disagrees); x1..x9 fixed at 0
+        let mut fixed_cnt = 9usize;
+
+        let unfixed = relax_rins_binaries_to_free_pct(
+            &req,
+            &inc,
+            &int_vars,
+            (&mut sub_lb, &mut sub_ub),
+            &mut fixed_cnt,
+            None,
+            0,
+        );
+        assert_eq!(unfixed, 3, "must restore 4 free binaries (3 newly unfixed)");
+        assert!(
+            sub_ub[9] > 0.5,
+            "tight-row coupled variable x9 must be unfixed despite high reduced cost"
+        );
+        assert!(
+            sub_ub[1] > 0.5 && sub_ub[2] > 0.5,
+            "low-reduced-cost variables x1, x2 must be preferred over high-RC x3..x8"
+        );
+        for (j, &u) in sub_ub.iter().enumerate().take(9).skip(3) {
+            assert!(
+                u <= 0.5,
+                "uncoupled high-RC variable x{j} must remain fixed"
+            );
+        }
+    }
+
+    fn make_vub_budget_mip() -> MipProblem {
+        let mut vars = vec![
+            Variable {
+                name: "y0".into(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+            Variable {
+                name: "y1".into(),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+        ];
+        for k in 0..21 {
+            vars.push(Variable {
+                name: format!("f{k}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 0.1,
+            });
+        }
+        let mut rows = Vec::new();
+        for k in 0..20 {
+            rows.push(ConstraintRow {
+                name: format!("vub0_{k}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.0,
+                cols: vec![ColIdx((2 + k) as u32), ColIdx(0)],
+                vals: vec![1.0, -10.0],
+            });
+        }
+        rows.push(ConstraintRow {
+            name: "vub1".into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 0.0,
+            cols: vec![ColIdx(22), ColIdx(1)],
+            vals: vec![1.0, -10.0],
+        });
+        rows.push(ConstraintRow {
+            name: "demand".into(),
+            sense: RowSense::Ge,
+            lhs: 2.0,
+            rhs: f64::INFINITY,
+            cols: vec![ColIdx(22)],
+            vals: vec![1.0],
+        });
+        MipProblem::new(
+            "prop_budget_test".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn compact_prop_budget_stops_cleanly_on_entry_exhaustion_without_false_infeasibility() {
+        let prob = make_vub_budget_mip();
+        let lb = vec![0.0; prob.num_vars()];
+        let mut ub = vec![10.0; prob.num_vars()];
+        ub[0] = 0.0;
+        ub[1] = 1.0;
+
+        let tight = CompactPropBudget {
+            max_passes: 2,
+            max_entry_visits: 10,
+        };
+        let mut prop_lb = lb.clone();
+        let mut prop_ub = ub.clone();
+        assert!(
+            propagate_submip_bounds(&prob, &mut prop_lb, &mut prop_ub, tight).is_ok(),
+            "entry-visit exhaustion must return Ok(()) (sound partial bounds), never false infeasible"
+        );
+        for k in 0..5 {
+            assert!(
+                prop_ub[2 + k] <= BOUND_TOL,
+                "first 5 VUB rows within entry budget must propagate f{k} to 0"
+            );
+        }
+        for k in 5..20 {
+            assert!(
+                (prop_ub[2 + k] - 10.0).abs() <= 1e-9,
+                "rows beyond entry budget must remain untouched (f{k} ub = {})",
+                prop_ub[2 + k]
+            );
+        }
+
+        let mut zero_lb = lb.clone();
+        let mut zero_ub = ub.clone();
+        let zero_budget = CompactPropBudget {
+            max_passes: 2,
+            max_entry_visits: 0,
+        };
+        assert!(propagate_submip_bounds(&prob, &mut zero_lb, &mut zero_ub, zero_budget).is_ok());
+        assert_eq!(zero_ub, ub);
+
+        let partial = build_compact_rins_submip_budgeted(&prob, &lb, &ub, 30, 30, tight);
+        let full = build_compact_rins_submip(&prob, &lb, &ub, 30, 30);
+        assert!(partial.is_ok() && full.is_ok());
+        if let (Ok(partial), Ok(full)) = (partial, full) {
+            assert_eq!(full.mip.num_vars(), 1);
+            assert_eq!(partial.mip.num_vars(), 17);
+        }
+    }
+
+    #[test]
+    fn diversify_streak_keeps_row_score_intact_below_three_and_rotates_at_three() {
+        let n = 20usize;
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 0.0,
+            })
+            .collect();
+        let mut rows: Vec<ConstraintRow> = (1..=3)
+            .map(|k| ConstraintRow {
+                name: format!("tight_{k}"),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(k as u32)],
+                vals: vec![1.0, 1.0],
+            })
+            .collect();
+        rows.push(ConstraintRow {
+            name: "loose".into(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 16.0,
+            cols: (4..n).map(|j| ColIdx(j as u32)).collect(),
+            vals: vec![1.0; n - 4],
+        });
+        let prob = MipProblem::new(
+            "rins_div_guard".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let map = PresolveMap {
+            orig_num_vars: n,
+            reduced_to_orig: (0..n).collect(),
+            fixed_values: vec![None; n],
+            postsolve_ops: Vec::new(),
+        };
+        let (cur_lb, cur_ub) = (vec![0.0; n], vec![1.0; n]);
+        let mut inc = vec![0.0; n];
+        inc[0] = 1.0;
+        let mut lp_primal = vec![0.0; n];
+        lp_primal[0] = 0.5;
+        let rcs = vec![0.1; n];
+        let toggles = SolverToggles::default();
+        let req = SubMipReq {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            cur_lb: &cur_lb,
+            cur_ub: &cur_ub,
+            lp_primal: &lp_primal,
+            lp_reduced_costs: Some(&rcs),
+            max_nodes: 30,
+            max_lp_iters: None,
+            budget_mode: crate::search::submip::SubMipBudgetMode::Standard,
+            budget: Budget::unbounded(),
+            seed: 42,
+            toggles: &toggles,
+            root_lp_iters: 0,
+            primal_cutoff: None,
+        };
+        let int_vars: Vec<(usize, f64, f64)> = (0..n)
+            .map(|j| (j, inc[j], (lp_primal[j] - inc[j]).abs()))
+            .collect();
+
+        let run_streak = |streak: u8| -> Vec<usize> {
+            let mut sub_lb = vec![0.0; n];
+            let mut sub_ub = vec![0.0; n];
+            sub_ub[0] = 1.0;
+            let mut fixed_cnt = n - 1;
+            let _ = relax_rins_binaries_to_free_pct(
+                &req,
+                &inc,
+                &int_vars,
+                (&mut sub_lb, &mut sub_ub),
+                &mut fixed_cnt,
+                Some(20.0),
+                streak,
+            );
+            (1..n).filter(|&j| sub_ub[j] > 0.5).collect()
+        };
+
+        let s0 = run_streak(0);
+        let s1 = run_streak(1);
+        let s2 = run_streak(2);
+        let s3 = run_streak(3);
+        let s4 = run_streak(4);
+        assert_eq!(s0, vec![1, 2, 3], "streak 0 must pick tight-coupled vars");
+        assert_eq!(s1, s0, "streak 1 must preserve exact row_score ordering");
+        assert_eq!(s2, s0, "streak 2 must preserve exact row_score ordering");
+        assert_ne!(
+            s3, s0,
+            "streak >= 3 must rotate unfixed block away from stalled set"
+        );
+        assert_ne!(s4, s3, "distinct streaks >= 3 must rotate across blocks");
+    }
+
+    fn assert_target_near(adapter: &FixRateAdapter, expected: f64) {
+        assert!(
+            adapter.target().is_some(),
+            "expected Some({expected}), got None"
+        );
+        if let Some(actual) = adapter.target() {
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "expected target {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn tight_failure_relaxes_and_clamps_to_min() {
+        let mut a = FixRateAdapter::default();
+        assert_eq!(a.target(), None);
+
+        a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(94.0));
+        assert_target_near(&a, 82.0);
+
+        a.record_outcome(HeurOutcome::Infeasible, Some(35.0));
+        assert_target_near(&a, MIN_FIX_PCT);
+
+        a.record_outcome(HeurOutcome::Infeasible, None);
+        assert_target_near(&a, MIN_FIX_PCT);
+    }
+
+    #[test]
+    fn loose_failure_tightens_and_clamps_to_max() {
+        let mut a = FixRateAdapter::default();
+        a.record_outcome(HeurOutcome::CompactCapExceeded, Some(59.4));
+        assert_target_near(&a, 71.4);
+
+        a.record_outcome(HeurOutcome::NodeLimit, Some(84.0));
+        assert_target_near(&a, MAX_FIX_PCT);
+
+        a.record_outcome(HeurOutcome::WorkLimit, None);
+        assert_target_near(&a, MAX_FIX_PCT);
+
+        let mut b = FixRateAdapter::default();
+        b.record_outcome(HeurOutcome::LpIterLimit, None);
+        assert_target_near(&b, 77.0);
+    }
+
+    #[test]
+    fn tight_and_loose_failures_bisect_bracket() {
+        let mut a = FixRateAdapter::default();
+        a.record_outcome(HeurOutcome::NodeLimit, Some(60.0));
+        assert_target_near(&a, 72.0);
+
+        a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(90.0));
+        assert_target_near(&a, 75.0);
+
+        a.record_outcome(HeurOutcome::WorkLimit, Some(75.0));
+        assert_target_near(&a, 82.5);
+
+        a.record_outcome(HeurOutcome::Infeasible, Some(82.5));
+        assert_target_near(&a, 78.75);
+    }
+
+    #[test]
+    fn improved_recenters_and_clears_brackets() {
+        let mut a = FixRateAdapter::default();
+        a.record_outcome(HeurOutcome::NodeLimit, Some(60.0));
+        a.record_outcome(HeurOutcome::Infeasible, Some(90.0));
+        assert_target_near(&a, 75.0);
+
+        a.record_outcome(HeurOutcome::Improved, Some(79.3));
+        assert_target_near(&a, 79.3);
+
+        a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(85.0));
+        assert_target_near(&a, 73.0);
+
+        a.record_outcome(HeurOutcome::Improved, Some(98.0));
+        assert_target_near(&a, MAX_FIX_PCT);
+        a.record_outcome(HeurOutcome::Improved, Some(15.0));
+        assert_target_near(&a, MIN_FIX_PCT);
+    }
+
+    #[test]
+    fn on_new_incumbent_clears_brackets_while_keeping_warm_target() {
+        let mut a = FixRateAdapter::default();
+        a.record_outcome(HeurOutcome::CompactCapExceeded, Some(60.0));
+        a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(88.0));
+        assert_target_near(&a, 74.0);
+
+        a.on_new_incumbent();
+        assert_target_near(&a, 74.0);
+
+        a.record_outcome(HeurOutcome::NodeLimit, Some(74.0));
+        assert_target_near(&a, 86.0);
+        assert!(!a.can_unfix_below_natural());
+        a.record_outcome(HeurOutcome::SubMipOptimalNoImprove, Some(88.0));
+        assert!(a.can_unfix_below_natural());
+        a.record_outcome(HeurOutcome::Improved, Some(80.0));
+        assert!(!a.can_unfix_below_natural());
+    }
+
+    #[test]
+    fn skipped_no_disagreement_relaxes_and_neutral_outcomes_leave_target_unchanged() {
+        let mut a = FixRateAdapter::default();
+        a.record_outcome(HeurOutcome::SkippedNoDisagreement, Some(98.0));
+        assert_target_near(&a, 80.0);
+
+        a.record_outcome(HeurOutcome::FeasibleNoImprove, Some(50.0));
+        assert_target_near(&a, 80.0);
+        a.record_outcome(HeurOutcome::TimeLimit, Some(50.0));
+        assert_target_near(&a, 80.0);
+        a.record_outcome(HeurOutcome::NoSolution, Some(50.0));
+        assert_target_near(&a, 80.0);
+
+        a.record_outcome(HeurOutcome::SkippedNoDisagreement, Some(40.0));
+        assert_target_near(&a, MIN_FIX_PCT);
+    }
+
+    #[test]
+    fn immediate_retry_matches_cheap_informative_failures_only() {
+        for retry in [
+            HeurOutcome::CompactCapExceeded,
+            HeurOutcome::SubMipOptimalNoImprove,
+            HeurOutcome::Infeasible,
+            HeurOutcome::SkippedNoDisagreement,
+        ] {
+            assert!(
+                FixRateAdapter::should_immediate_retry(retry),
+                "{retry:?} should trigger immediate retry"
+            );
+        }
+        for no_retry in [
+            HeurOutcome::Improved,
+            HeurOutcome::FeasibleNoImprove,
+            HeurOutcome::WorkLimit,
+            HeurOutcome::NodeLimit,
+            HeurOutcome::LpIterLimit,
+            HeurOutcome::TimeLimit,
+            HeurOutcome::NoSolution,
+        ] {
+            assert!(
+                !FixRateAdapter::should_immediate_retry(no_retry),
+                "{no_retry:?} must not trigger immediate retry"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_fix_rate_default_on_and_disable_toggle_are_optimal_and_deterministic() {
+        use crate::index::ColIdx;
+        use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+        use crate::solve::{SolveConfig, solve_mip};
+        use crate::stats::SolveStatus;
+        use crate::toggles::{Component, SolverToggles};
+
+        let n = 24usize;
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -(((j * 7 + 3) % 13 + 2) as f64),
+            })
+            .collect();
+        let rows = (0..4)
+            .map(|r| ConstraintRow {
+                name: format!("c{r}"),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 28.0,
+                cols: (0..n).map(|j| ColIdx(j as u32)).collect(),
+                vals: (0..n)
+                    .map(|j| (((j * (r + 3) + r * 5) % 9) + 1) as f64)
+                    .collect(),
+            })
+            .collect();
+        let prob = MipProblem::new(
+            "adapt_toggle_invariance".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+
+        let def_toggles = SolverToggles::default();
+        assert!(def_toggles.is_enabled(Component::HeurAdaptiveFixRate));
+        let def_a = solve_mip(&prob, &SolveConfig::default());
+        let def_b = solve_mip(&prob, &SolveConfig::default());
+        assert_eq!(def_a.stats.status, SolveStatus::Optimal);
+        assert_eq!(def_a.stats.status, def_b.stats.status);
+        assert_eq!(def_a.stats.primal_bound, def_b.stats.primal_bound);
+        assert_eq!(def_a.stats.nodes, def_b.stats.nodes);
+        assert_eq!(def_a.stats.lp_iters, def_b.stats.lp_iters);
+        assert_eq!(
+            def_a.solution.as_ref().map(|s| &s.values),
+            def_b.solution.as_ref().map(|s| &s.values)
+        );
+
+        let disabled_toggles = SolverToggles::from_disable_csv("heur_adaptive_fix_rate");
+        assert!(disabled_toggles.is_ok());
+        let Ok(disabled_toggles) = disabled_toggles else {
+            return;
+        };
+        assert!(!disabled_toggles.is_enabled(Component::HeurAdaptiveFixRate));
+        let dis_a = solve_mip(
+            &prob,
+            &SolveConfig {
+                toggles: disabled_toggles.clone(),
+                ..SolveConfig::default()
+            },
+        );
+        let dis_b = solve_mip(
+            &prob,
+            &SolveConfig {
+                toggles: disabled_toggles,
+                ..SolveConfig::default()
+            },
+        );
+        assert_eq!(dis_a.stats.status, SolveStatus::Optimal);
+        assert_eq!(dis_a.stats.primal_bound, def_a.stats.primal_bound);
+        assert_eq!(dis_a.stats.nodes, dis_b.stats.nodes);
+        assert_eq!(dis_a.stats.lp_iters, dis_b.stats.lp_iters);
+        assert_eq!(
+            dis_a.solution.as_ref().map(|s| &s.values),
+            dis_b.solution.as_ref().map(|s| &s.values)
+        );
     }
 }

@@ -4,9 +4,7 @@
 mod metrics;
 
 use crate::budget::{Budget, Timer, is_interrupted};
-use crate::cuts::{
-    CutConfig, CutEnv, CutLoopProfileCtx, root_cut_work_budget, run_root_cut_loop_profiled,
-};
+use crate::cuts::CutConfig;
 use crate::index::NodeId;
 use crate::lp::LpMethod;
 use crate::paranoia::DebugSolution;
@@ -16,7 +14,7 @@ use crate::profiler::ProfileMark;
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
 };
-use crate::search::{CutHookArgs, SearchConfig, SearchProblem, run_branch_and_bound_with_trace};
+use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound_with_trace};
 use crate::solve::metrics::{
     FinishMetrics, build_pre_telemetry, build_search_finish_metrics, finish_output,
 };
@@ -238,65 +236,9 @@ fn run_solve_attempt(
     (run_search_stage(&ctx, trace), reform_reduced)
 }
 
-fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> usize {
-    let mut call_cfg = cut_cfg.clone();
-    let orig_num_rows = args
-        .lp
-        .orig_row_map
-        .iter()
-        .position(Option::is_none)
-        .unwrap_or(args.lp.num_rows);
-    let orig_nnz = args
-        .lp
-        .row_starts
-        .get(orig_num_rows)
-        .copied()
-        .unwrap_or(args.lp.row_vals.len());
-    let base_work = call_cfg
-        .work_budget
-        .unwrap_or_else(|| root_cut_work_budget(args.root_lp_work, orig_nnz));
-    let frac = args.cut_budget_frac.unwrap_or(if args.is_secondary_pass {
-        call_cfg.restart_budget_frac
-    } else {
-        1.0
-    });
-    let work_budget = ((base_work as f64) * frac).round().max(1.0) as u64;
-    call_cfg.work_budget = Some(work_budget);
-    let env = CutEnv {
-        reduced: args.reduced,
-        map: args.map,
-        debug_sol: args.debug_sol,
-        cut_cfg: &call_cfg,
-    };
-    let mut pctx = CutLoopProfileCtx {
-        lp_iters: args.lp_iters,
-        telemetry: args.telemetry,
-        profiler: args.profiler,
-        best_root_cut_obj: args.best_root_cut_obj,
-        trace: Some(&mut *args.trace),
-        primal_orig: args.primal_orig,
-        final_lp: Some(args.final_lp),
-        dual_archive: Some(args.dual_archive),
-        model_generation: args.model_generation,
-        cur_primal_bound: args.cur_primal_bound,
-        min_obj_offset: args.min_obj_offset,
-        use_cutoff_scope: args.use_cutoff_scope,
-        round_heur: args.round_heur.take(),
-    };
-    run_root_cut_loop_profiled(
-        &env,
-        args.lp,
-        args.basis,
-        args.cut_cache,
-        args.primal,
-        &mut pctx,
-    )
-}
-
 fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput {
     let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let (mut search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
-    let mut hook = |args: &mut CutHookArgs<'_, '_>| invoke_root_cut_hook(&cut_cfg, args);
 
     let enable_lattice = ctx.config.toggles.is_enabled(Component::Lattice);
     let scaled = enable_lattice
@@ -335,7 +277,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
         search_dbg,
         ctx.budget,
         &mut trace,
-        Some(&mut hook),
+        Some(&cut_cfg),
     );
     trace.set_lattice_unscale(None);
     out.trace = trace.take_events();

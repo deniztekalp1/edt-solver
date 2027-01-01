@@ -1,26 +1,44 @@
 //! Propagation-guided LP diving and RINS diving primal heuristics.
 
-#[path = "diving_prop.rs"]
-mod prop;
-#[path = "diving_score.rs"]
-mod score;
-
-use crate::lp::{DualSimplexSolver, LpConfig, LpStatus};
+use crate::lp::{DualSimplexSolver, LpConfig, LpProblem, LpStatus};
+use crate::problem::MipProblem;
 use crate::problem::VarType;
-use crate::search::heuristics::{HeurCtx, polish_reduced_solution, verify_original_solution};
+use crate::row_activity::{RowActivity, implied_var_bounds, scan};
+use crate::search::heuristics::{
+    FEAS_TOL, HeurCtx, INT_TOL, polish_reduced_solution, verify_original_solution,
+};
 use crate::search::types::to_min_obj;
-use prop::DivePropWork;
-use score::{choose_dive_batch_size, collect_dive_fracs};
+use std::collections::VecDeque;
 
-/// Coefficient-lock diving mode: picks the fractional integer variable with minimum
-/// opposing locks, rounds in its safe lock direction, and breaks ties by lowest fractionality.
-pub const DIVE_MODE_COEFF_LOCK: u8 = 5;
-/// Vectorlength diving mode: scores fractional integer variables by minimizing
-/// `(opposing_locks + 1) / (col_nnz + 1)` scaled by fractionality.
-pub const DIVE_MODE_VECTORLENGTH: u8 = 6;
-/// Guided diving mode: rounds fractional integer variables toward an incumbent solution,
-/// preferring variables closest to their incumbent value with fallback to fractionality.
-pub const DIVE_MODE_GUIDED: u8 = 7;
+/// Strategy for selecting and rounding fractional integer variables during LP diving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DiveMode {
+    /// Nearest integer, scored by smallest fractionality.
+    Fractional = 0,
+    /// Fewer opposing locks, weighted by fractionality.
+    LockWeighted = 1,
+    /// Objective-improving direction, scored by fractionality.
+    ObjGuided = 2,
+    /// Upward-biased rounding (`frac_down >= 0.15 -> ceil`).
+    UpBias = 3,
+    /// Upward-biased single-variable stepping with deeper backtrack sensitivity.
+    UpBiasSingle = 4,
+    /// Minimum opposing locks, breaking ties by lowest fractionality.
+    CoeffLock = 5,
+    /// Minimizes `(opposing_locks + 1) / (col_nnz + 1)` scaled by fractionality.
+    VectorLength = 6,
+    /// Rounds toward an incumbent solution, falling back to fractionality.
+    Guided = 7,
+}
+
+impl DiveMode {
+    #[inline]
+    #[must_use]
+    pub const fn seed_offset(self) -> u64 {
+        self as u8 as u64
+    }
+}
 
 #[inline]
 fn opposite_rounding(x: f64, target: f64, lb: f64, ub: f64) -> Option<f64> {
@@ -143,19 +161,19 @@ fn attempt_dive_step(
 pub fn try_diving_heuristic(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
-    mode: u8,
+    mode: DiveMode,
     max_dive_steps: usize,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     try_diving_heuristic_with_incumbent(ctx, lp_solver, mode, max_dive_steps, None, lp_iters_used)
 }
 
-/// LP-guided diving heuristic with an optional incumbent solution for [`DIVE_MODE_GUIDED`].
+/// LP-guided diving heuristic with an optional incumbent solution for [`DiveMode::Guided`].
 #[must_use]
 pub fn try_diving_heuristic_with_incumbent(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
-    mode: u8,
+    mode: DiveMode,
     max_dive_steps: usize,
     inc_orig_sol: Option<&[f64]>,
     lp_iters_used: &mut u64,
@@ -165,7 +183,11 @@ pub fn try_diving_heuristic_with_incumbent(
     let mut cur_primal = ctx.lp_primal.to_vec();
     let mut cur_basis = ctx.basis.clone();
     let mut fracs: Vec<(usize, f64, f64)> = Vec::new();
-    let mut single_var_cooldown: u8 = if mode == 4 { u8::MAX } else { 0 };
+    let mut single_var_cooldown: u8 = if mode == DiveMode::UpBiasSingle {
+        u8::MAX
+    } else {
+        0
+    };
     let mut backtracks_left = if ctx.best_min_obj.is_none() {
         16u32
     } else {
@@ -217,7 +239,7 @@ pub fn try_diving_heuristic_with_incumbent(
             (&mut branch_stack, &mut fixed_cols),
         ) {
             StepStatus::Advanced => {
-                if mode != 4 && mode != DIVE_MODE_COEFF_LOCK {
+                if !matches!(mode, DiveMode::UpBiasSingle | DiveMode::CoeffLock) {
                     single_var_cooldown = single_var_cooldown.saturating_sub(1);
                 }
                 continue;
@@ -513,7 +535,257 @@ pub fn try_rins_dive(
         basis: &sol.basis,
         ..*ctx
     };
-    try_diving_heuristic(&sub_ctx, lp_solver, 2, 80, lp_iters_used)
+    try_diving_heuristic(&sub_ctx, lp_solver, DiveMode::ObjGuided, 80, lp_iters_used)
+}
+
+#[inline]
+fn score_vectorlength_var(
+    ctx: &HeurCtx<'_>,
+    j: usize,
+    fl: f64,
+    cl: f64,
+    frac_down: f64,
+    frac_up: f64,
+) -> (f64, f64) {
+    let col_nnz = ctx.lp.col_starts[j + 1].saturating_sub(ctx.lp.col_starts[j]);
+    let denom = (col_nnz + 1) as f64;
+    let score_down = ((f64::from(ctx.down_locks[j]) + 1.0) / denom) * (frac_down + 0.05);
+    let score_up = ((f64::from(ctx.up_locks[j]) + 1.0) / denom) * (frac_up + 0.05);
+    match score_down.total_cmp(&score_up) {
+        std::cmp::Ordering::Less => (fl, score_down),
+        std::cmp::Ordering::Greater => (cl, score_up),
+        std::cmp::Ordering::Equal => {
+            if ctx.lp.obj[j] >= 0.0 {
+                (fl, score_down)
+            } else {
+                (cl, score_up)
+            }
+        }
+    }
+}
+
+#[inline]
+fn score_guided_var(
+    ctx: &HeurCtx<'_>,
+    j: usize,
+    x: f64,
+    bounds: (f64, f64),
+    inc_orig_sol: Option<&[f64]>,
+) -> (f64, f64) {
+    let (fl, cl) = (x.floor(), x.ceil());
+    let (frac_down, frac_up) = (x - fl, cl - x);
+    let min_frac = frac_down.min(frac_up);
+    if let Some(inc) = inc_orig_sol {
+        let orig_j = ctx.map.reduced_to_orig[j];
+        if orig_j < inc.len() {
+            let inc_val = inc[orig_j].round();
+            if inc_val >= bounds.0 - 1e-9 && inc_val <= bounds.1 + 1e-9 {
+                let target = if inc_val <= x { fl } else { cl };
+                return (target, (x - inc_val).abs());
+            }
+        }
+        return (if frac_down <= frac_up { fl } else { cl }, min_frac + 1.0);
+    }
+    (if frac_down <= frac_up { fl } else { cl }, min_frac)
+}
+
+pub(super) fn collect_dive_fracs(
+    ctx: &HeurCtx<'_>,
+    cur_primal: &[f64],
+    dive_bounds: (&[f64], &[f64]),
+    mode: DiveMode,
+    inc_orig_sol: Option<&[f64]>,
+    fracs: &mut Vec<(usize, f64, f64)>,
+) {
+    let (dive_lb, dive_ub) = dive_bounds;
+    fracs.clear();
+    for j in 0..ctx.reduced.num_vars() {
+        if !matches!(
+            ctx.reduced.vars[j].var_type,
+            VarType::Binary | VarType::Integer
+        ) {
+            continue;
+        }
+        let x = cur_primal[j];
+        let (fl, cl) = (x.floor(), x.ceil());
+        let (frac_down, frac_up) = (x - fl, cl - x);
+        let min_frac = frac_down.min(frac_up);
+        if min_frac <= INT_TOL {
+            continue;
+        }
+        let (target, score) = match mode {
+            DiveMode::Fractional => (if frac_down <= frac_up { fl } else { cl }, min_frac),
+            DiveMode::LockWeighted => match ctx.up_locks[j].cmp(&ctx.down_locks[j]) {
+                std::cmp::Ordering::Less => {
+                    (cl, frac_up * (1.0 + 0.1 * f64::from(ctx.up_locks[j])))
+                }
+                std::cmp::Ordering::Greater => {
+                    (fl, frac_down * (1.0 + 0.1 * f64::from(ctx.down_locks[j])))
+                }
+                std::cmp::Ordering::Equal => {
+                    (if frac_down <= frac_up { fl } else { cl }, min_frac * 1.5)
+                }
+            },
+            DiveMode::ObjGuided => {
+                if ctx.lp.obj[j] > 1e-9 {
+                    (fl, frac_down)
+                } else if ctx.lp.obj[j] < -1e-9 {
+                    (cl, frac_up)
+                } else {
+                    (if frac_down <= frac_up { fl } else { cl }, min_frac + 0.25)
+                }
+            }
+            DiveMode::CoeffLock => match ctx.up_locks[j].cmp(&ctx.down_locks[j]) {
+                std::cmp::Ordering::Less => (cl, f64::from(ctx.up_locks[j]) + frac_up),
+                std::cmp::Ordering::Greater => (fl, f64::from(ctx.down_locks[j]) + frac_down),
+                std::cmp::Ordering::Equal => {
+                    if frac_down <= frac_up {
+                        (fl, f64::from(ctx.down_locks[j]) + frac_down)
+                    } else {
+                        (cl, f64::from(ctx.up_locks[j]) + frac_up)
+                    }
+                }
+            },
+            DiveMode::VectorLength => score_vectorlength_var(ctx, j, fl, cl, frac_down, frac_up),
+            DiveMode::Guided => score_guided_var(ctx, j, x, (dive_lb[j], dive_ub[j]), inc_orig_sol),
+            DiveMode::UpBias | DiveMode::UpBiasSingle => {
+                if frac_down >= 0.15 {
+                    (cl, frac_up)
+                } else {
+                    (fl, frac_down + 0.2)
+                }
+            }
+        };
+        fracs.push((j, target.clamp(dive_lb[j], dive_ub[j]), score));
+    }
+    fracs.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+}
+
+#[inline]
+pub(super) fn choose_dive_batch_size(
+    mode: DiveMode,
+    single_var_mode: bool,
+    fracs: &[(usize, f64, f64)],
+) -> usize {
+    if mode == DiveMode::CoeffLock {
+        if single_var_mode {
+            return 1;
+        }
+        let zero_locks = fracs.iter().take(8).take_while(|f| f.2 < 1.0).count();
+        return zero_locks.max(1);
+    }
+    if single_var_mode {
+        1
+    } else if mode == DiveMode::Guided {
+        (fracs.len() / 16).clamp(1, 8)
+    } else {
+        (fracs.len() / 12).clamp(1, 16)
+    }
+}
+
+pub(super) struct DivePropWork {
+    queue: VecDeque<usize>,
+    in_queue: Vec<bool>,
+}
+
+impl DivePropWork {
+    pub(super) fn new(num_rows: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            in_queue: vec![false; num_rows],
+        }
+    }
+
+    pub(super) fn propagate_with_undo(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        seed_cols: &[usize],
+        bounds: (&mut [f64], &mut [f64]),
+        undo: &mut Vec<(usize, f64, f64)>,
+        max_pops: usize,
+    ) -> bool {
+        let (lb, ub) = bounds;
+        self.queue.clear();
+        for &c in seed_cols {
+            for &r in &lp.col_rows[lp.col_starts[c]..lp.col_starts[c + 1]] {
+                if !self.in_queue[r] {
+                    self.in_queue[r] = true;
+                    self.queue.push_back(r);
+                }
+            }
+        }
+
+        let mut pops = 0usize;
+        let mut ok = true;
+        while let Some(i) = self.queue.pop_front() {
+            self.in_queue[i] = false;
+            pops += 1;
+            if pops > max_pops {
+                break;
+            }
+            if !self.propagate_row(reduced, lp, i, (lb, ub), undo) {
+                ok = false;
+                break;
+            }
+        }
+        while let Some(r) = self.queue.pop_front() {
+            self.in_queue[r] = false;
+        }
+        ok
+    }
+
+    fn propagate_row(
+        &mut self,
+        reduced: &MipProblem,
+        lp: &LpProblem,
+        i: usize,
+        bounds: (&mut [f64], &mut [f64]),
+        undo: &mut Vec<(usize, f64, f64)>,
+    ) -> bool {
+        let (lb, ub) = bounds;
+        let start = lp.row_starts[i];
+        let end = lp.row_starts[i + 1];
+        let act = scan::<false>(&lp.row_cols[start..end], &lp.row_vals[start..end], lb, ub);
+        let RowActivity {
+            fin_min,
+            fin_max,
+            inf_min,
+            inf_max,
+        } = act;
+        let (lhs, rhs) = (lp.row_lhs[i], lp.row_rhs[i]);
+        if (inf_min == 0 && fin_min > rhs + FEAS_TOL) || (inf_max == 0 && fin_max < lhs - FEAS_TOL)
+        {
+            return false;
+        }
+        if inf_min > 1 && inf_max > 1 {
+            return true;
+        }
+
+        for pos in start..end {
+            let (j, a) = (lp.row_cols[pos], lp.row_vals[pos]);
+            if a.abs() <= 1e-9 {
+                continue;
+            }
+            if let Some((eff_l, eff_u)) =
+                implied_var_bounds(reduced.vars[j].var_type, act, lhs, rhs, a, lb[j], ub[j])
+            {
+                if eff_l > eff_u + 1e-9 {
+                    return false;
+                }
+                undo.push((j, lb[j], ub[j]));
+                lb[j] = eff_l;
+                ub[j] = eff_u;
+                for &r2 in &lp.col_rows[lp.col_starts[j]..lp.col_starts[j + 1]] {
+                    if r2 != i && !self.in_queue[r2] {
+                        self.in_queue[r2] = true;
+                        self.queue.push_back(r2);
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -627,7 +899,14 @@ mod tests {
         };
         let mut iters_no_bt = 0u64;
         assert!(
-            try_diving_heuristic(&ctx_no_bt, &mut solver, 0, 30, &mut iters_no_bt).is_none(),
+            try_diving_heuristic(
+                &ctx_no_bt,
+                &mut solver,
+                DiveMode::Fractional,
+                30,
+                &mut iters_no_bt,
+            )
+            .is_none(),
             "without 1-level parent backtrack, greedy x0=0 branch must fail"
         );
 
@@ -637,7 +916,13 @@ mod tests {
             ..ctx_no_bt
         };
         let mut iters_bt = 0u64;
-        let res = try_diving_heuristic(&ctx_bt, &mut solver, 0, 30, &mut iters_bt);
+        let res = try_diving_heuristic(
+            &ctx_bt,
+            &mut solver,
+            DiveMode::Fractional,
+            30,
+            &mut iters_bt,
+        );
         assert!(iters_bt <= 500, "LP iter limit must be strictly enforced");
         assert!(
             res.is_some(),
@@ -653,7 +938,7 @@ mod tests {
         let res_lock = try_diving_heuristic(
             &ctx_bt,
             &mut solver,
-            DIVE_MODE_COEFF_LOCK,
+            DiveMode::CoeffLock,
             30,
             &mut iters_lock,
         );
@@ -774,7 +1059,7 @@ mod tests {
             &ctx,
             &unif,
             (&lp.col_lb, &lp.col_ub),
-            DIVE_MODE_VECTORLENGTH,
+            DiveMode::VectorLength,
             None,
             &mut fracs,
         );
@@ -787,7 +1072,7 @@ mod tests {
             &ctx,
             &near_inc,
             (&lp.col_lb, &lp.col_ub),
-            DIVE_MODE_GUIDED,
+            DiveMode::Guided,
             Some(&inc),
             &mut fracs,
         );
@@ -799,9 +1084,9 @@ mod tests {
 
         // End-to-end deterministic vectorlength dive.
         let (mut it_vl1, mut it_vl2) = (0u64, 0u64);
-        let vl1 = try_diving_heuristic(&ctx, &mut solver, DIVE_MODE_VECTORLENGTH, 40, &mut it_vl1);
+        let vl1 = try_diving_heuristic(&ctx, &mut solver, DiveMode::VectorLength, 40, &mut it_vl1);
         let mut solver2 = DualSimplexSolver::new(&lp, true);
-        let vl2 = try_diving_heuristic(&ctx, &mut solver2, DIVE_MODE_VECTORLENGTH, 40, &mut it_vl2);
+        let vl2 = try_diving_heuristic(&ctx, &mut solver2, DiveMode::VectorLength, 40, &mut it_vl2);
         assert_eq!(vl1, vl2, "vectorlength diving must be deterministic");
         assert!(vl1.is_some(), "vectorlength diving must find improving sol");
         if let Some((obj, sol)) = vl1 {
@@ -820,7 +1105,7 @@ mod tests {
         let g1 = try_diving_heuristic_with_incumbent(
             &ctx_g,
             &mut solver,
-            DIVE_MODE_GUIDED,
+            DiveMode::Guided,
             40,
             Some(&inc_guide),
             &mut it_g1,
@@ -829,7 +1114,7 @@ mod tests {
         let g2 = try_diving_heuristic_with_incumbent(
             &ctx_g,
             &mut solver3,
-            DIVE_MODE_GUIDED,
+            DiveMode::Guided,
             40,
             Some(&inc_guide),
             &mut it_g2,
@@ -934,7 +1219,7 @@ mod tests {
             max_repair_iters: 400,
         };
         let mut iters = 0u64;
-        let res = try_diving_heuristic(&ctx, &mut solver, 4, 40, &mut iters);
+        let res = try_diving_heuristic(&ctx, &mut solver, DiveMode::UpBiasSingle, 40, &mut iters);
         assert!(
             res.is_some(),
             "3-level branch_stack must unwind past x1 to flip x0 -> 1"

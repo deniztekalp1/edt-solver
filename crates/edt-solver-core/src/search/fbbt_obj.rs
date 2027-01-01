@@ -640,10 +640,10 @@ mod tests {
     use crate::lp::LpMethod;
     use crate::presolve::{PresolveMap, PresolveStatus, presolve_mip_with_options};
     use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
-    use crate::search::bound_chain::BoundChain;
     use crate::search::node::run_serial_node_step;
     use crate::search::restart::{RestartExec, execute_search_restart, seed_root_children};
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
+    use crate::search::tree_state::BoundChain;
     use crate::search::types::{
         BranchDir, SearchConfig, SearchNode, SearchProblem, detect_exact_obj_lattice,
         is_objective_integral,

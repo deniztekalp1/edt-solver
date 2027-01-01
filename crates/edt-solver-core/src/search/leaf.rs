@@ -711,7 +711,7 @@ mod tests {
             cut_cache: crate::cuts::RootCutCache::default(),
             dual_archive: crate::search::root_dual_archive::RootDualArchive::default(),
             conflict_graph: None,
-            rins_fix_adapter: crate::search::submip_fix_adapt::FixRateAdapter::default(),
+            rins_fix_adapter: crate::search::submip::FixRateAdapter::default(),
             block_proj_cert: None,
             root_reduction_work_used: 0,
             root_reduction_work_cap: None,

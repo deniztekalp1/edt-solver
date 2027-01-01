@@ -7,10 +7,10 @@
 
 use crate::index::NodeId;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::conflict_trail::{apply_node_bounds_trailed, apply_suffix_bounds_trailed};
 use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
+use crate::search::tree_state::BoundChain;
 use crate::search::types::SearchNode;
 use crate::search::{TreeEnv, TreeState};
 
@@ -316,7 +316,7 @@ mod tests {
     use crate::presolve::PresolveMap;
     use crate::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
     use crate::search::conflict::{ConflictModel, ConflictPool};
-    use crate::search::conflict_uip::{UipLearnResult, analyze_fbbt_uip_conflict};
+    use crate::search::conflict::{UipLearnResult, analyze_fbbt_uip_conflict};
     use crate::search::root::{RootEnv, RootOutcome, solve_root_with_restarts};
     use crate::search::submip::try_serial_local_rc_fix;
     use crate::search::telemetry::IncumbentTracker;

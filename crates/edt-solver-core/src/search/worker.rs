@@ -3,10 +3,9 @@
 use crate::cuts::CutRowObs;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpSolution, LpStatus};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
-use crate::search::bound_chain::BoundChain;
 use crate::search::conflict::WatchState;
 use crate::search::conflict_dual::ExtractedCutoffDualProof;
-use crate::search::conflict_dual_tree::{
+use crate::search::conflict_dual::{
     WorkerCutoffFarkas, build_worker_cutoff_farkas, eval_worker_bound_prune_and_dual_proof,
 };
 use crate::search::conflict_trail::apply_node_bounds_trailed;
@@ -21,6 +20,7 @@ use crate::search::parallel_pool::{
 };
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
+use crate::search::tree_state::BoundChain;
 use crate::search::tree_state::select_numerr_fallback_branch_var;
 use crate::search::types::{
     BoundChange, SearchNode, is_integer_feasible, node_safe_dual, to_min_obj,
