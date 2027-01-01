@@ -62,21 +62,63 @@ struct SwapCand {
     slack_opening: bool,
 }
 
+struct SparseDelta {
+    vals: Vec<f64>,
+    stamp: Vec<u32>,
+    cur_stamp: u32,
+    touched: Vec<usize>,
+}
+
+impl SparseDelta {
+    fn new(m: usize) -> Self {
+        Self {
+            vals: vec![0.0; m],
+            stamp: vec![0; m],
+            cur_stamp: 0,
+            touched: Vec::with_capacity(64),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.touched.iter().for_each(|&r| self.vals[r] = 0.0);
+        self.touched.clear();
+        self.cur_stamp = self.cur_stamp.wrapping_add(1);
+        if self.cur_stamp == 0 {
+            self.stamp.fill(0);
+            self.cur_stamp = 1;
+        }
+    }
+
+    fn add_col(&mut self, lp: &LpProblem, col: usize, scale: f64) -> u64 {
+        let (start, end) = (lp.col_starts[col], lp.col_starts[col + 1]);
+        for pos in start..end {
+            let r = lp.col_rows[pos];
+            if self.stamp[r] != self.cur_stamp {
+                self.stamp[r] = self.cur_stamp;
+                self.touched.push(r);
+            }
+            self.vals[r] += scale * lp.col_vals[pos];
+        }
+        (end - start) as u64
+    }
+}
+
+struct BestPolish {
+    orig_obj: f64,
+    min_obj: f64,
+    orig_sol: Option<Vec<f64>>,
+}
+
 struct SwapWork {
     x: Vec<f64>,
     act: Vec<f64>,
     is_free_bin: Vec<bool>,
     row_has_cont: Vec<bool>,
-    delta: Vec<f64>,
-    stamp: Vec<u32>,
-    cur_stamp: u32,
-    touched: Vec<usize>,
+    delta: SparseDelta,
     repair_lb: Vec<f64>,
     repair_ub: Vec<f64>,
     obj_sign: f64,
-    best_orig_obj: f64,
-    best_min_obj: f64,
-    best_orig_sol: Option<Vec<f64>>,
+    best: BestPolish,
     work_ops: u64,
     lp_repairs_done: u32,
 }
@@ -141,42 +183,26 @@ impl SwapWork {
             act,
             is_free_bin,
             row_has_cont,
-            delta: vec![0.0; m],
-            stamp: vec![0; m],
-            cur_stamp: 0,
-            touched: Vec::with_capacity(64),
+            delta: SparseDelta::new(m),
             repair_lb: ctx.cur_lb.to_vec(),
             repair_ub: ctx.cur_ub.to_vec(),
             obj_sign,
-            best_orig_obj,
-            best_min_obj: obj_sign * best_orig_obj,
-            best_orig_sol: None,
+            best: BestPolish {
+                orig_obj: best_orig_obj,
+                min_obj: obj_sign * best_orig_obj,
+                orig_sol: None,
+            },
             work_ops: 0,
             lp_repairs_done: 0,
         })
     }
 
     fn reset_delta(&mut self) {
-        self.touched.iter().for_each(|&r| self.delta[r] = 0.0);
-        self.touched.clear();
-        self.cur_stamp = self.cur_stamp.wrapping_add(1);
-        if self.cur_stamp == 0 {
-            self.stamp.fill(0);
-            self.cur_stamp = 1;
-        }
+        self.delta.reset();
     }
 
     fn add_col_delta(&mut self, lp: &LpProblem, col: usize, scale: f64) {
-        let (start, end) = (lp.col_starts[col], lp.col_starts[col + 1]);
-        self.work_ops += (end - start) as u64;
-        for pos in start..end {
-            let r = lp.col_rows[pos];
-            if self.stamp[r] != self.cur_stamp {
-                self.stamp[r] = self.cur_stamp;
-                self.touched.push(r);
-            }
-            self.delta[r] += scale * lp.col_vals[pos];
-        }
+        self.work_ops += self.delta.add_col(lp, col, scale);
     }
 
     fn try_accept_orig(&mut self, orig_problem: &MipProblem, orig_cand: Vec<f64>) -> bool {
@@ -184,10 +210,10 @@ impl SwapWork {
             return false;
         };
         let min_obj = self.obj_sign * orig_obj;
-        if min_obj >= self.best_min_obj - 1e-7 {
+        if min_obj >= self.best.min_obj - 1e-7 {
             return false;
         }
-        (self.best_min_obj, self.best_orig_obj, self.best_orig_sol) =
+        (self.best.min_obj, self.best.orig_obj, self.best.orig_sol) =
             (min_obj, orig_obj, Some(orig_cand));
         true
     }
@@ -257,7 +283,7 @@ pub fn polish_binary_2opt(
             w.act = fresh;
         }
     }
-    w.best_orig_sol.map(|sol| (w.best_orig_obj, sol))
+    w.best.orig_sol.map(|sol| (w.best.orig_obj, sol))
 }
 
 fn run_fast_binary_1opt_pass(ctx: &SwapPolishCtx<'_>, w: &mut SwapWork) -> bool {
@@ -437,8 +463,8 @@ fn evaluate_swap_candidate(
     w.add_col_delta(lp, cand.j, 1.0);
 
     let (mut viol_cnt, mut first_viol_row, mut all_viol_have_cont) = (0usize, 0usize, true);
-    for &r in &w.touched {
-        if row_viol(lp, r, w.act[r] + w.delta[r]) > FEAS_TOL {
+    for &r in &w.delta.touched {
+        if row_viol(lp, r, w.act[r] + w.delta.vals[r]) > FEAS_TOL {
             if viol_cnt == 0 {
                 first_viol_row = r;
             }
@@ -452,8 +478,8 @@ fn evaluate_swap_candidate(
         if delta_obj < -1e-7 {
             (w.x[cand.i], w.x[cand.j]) = (0.0, 1.0);
             if w.try_accept_current(ctx) {
-                for &r in &w.touched {
-                    w.act[r] += w.delta[r];
+                for &r in &w.delta.touched {
+                    w.act[r] += w.delta.vals[r];
                 }
                 return true;
             }
@@ -484,15 +510,16 @@ fn try_slack_followup_3opt(
 ) -> bool {
     let lp = ctx.lp;
     let slack_rows: Vec<(usize, bool, bool)> = w
+        .delta
         .touched
         .iter()
         .filter_map(|&r| {
             let opened_high = lp.row_rhs[r].is_finite()
                 && w.act[r] >= lp.row_rhs[r] - TIGHT_TOL
-                && w.delta[r] < -1e-7;
+                && w.delta.vals[r] < -1e-7;
             let opened_low = lp.row_lhs[r].is_finite()
                 && w.act[r] <= lp.row_lhs[r] + TIGHT_TOL
-                && w.delta[r] > 1e-7;
+                && w.delta.vals[r] > 1e-7;
             (opened_high || opened_low).then_some((r, opened_low, opened_high))
         })
         .take(4)
@@ -529,7 +556,7 @@ fn try_single_row_binary_repair(
     swap_delta_obj: f64,
 ) -> bool {
     let lp = ctx.lp;
-    let cur_new_act = w.act[viol_row] + w.delta[viol_row];
+    let cur_new_act = w.act[viol_row] + w.delta.vals[viol_row];
     let need_up = lp.row_lhs[viol_row].is_finite() && cur_new_act < lp.row_lhs[viol_row] - FEAS_TOL;
     let mut checked = 0usize;
     for pos in lp.row_starts[viol_row]..lp.row_starts[viol_row + 1] {
@@ -570,16 +597,20 @@ fn verify_and_apply_triple(
     w.add_col_delta(lp, i, -1.0);
     w.add_col_delta(lp, j, 1.0);
     w.add_col_delta(lp, k, dir_k);
-    if w.touched
+    if w.delta
+        .touched
         .iter()
-        .any(|&r| row_viol(lp, r, w.act[r] + w.delta[r]) > FEAS_TOL)
+        .any(|&r| row_viol(lp, r, w.act[r] + w.delta.vals[r]) > FEAS_TOL)
     {
         return false;
     }
     let old_k = w.x[k];
     (w.x[i], w.x[j], w.x[k]) = (0.0, 1.0, if dir_k > 0.0 { 1.0 } else { 0.0 });
     if w.try_accept_current(ctx) {
-        w.touched.iter().for_each(|&r| w.act[r] += w.delta[r]);
+        w.delta
+            .touched
+            .iter()
+            .for_each(|&r| w.act[r] += w.delta.vals[r]);
         return true;
     }
     (w.x[i], w.x[j], w.x[k]) = (1.0, 0.0, old_k);
@@ -619,7 +650,7 @@ fn try_swap_lp_repair(
         max_iters,
         time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
         seed: ctx.seed.wrapping_add(u64::from(w.lp_repairs_done)),
-        dual_obj_cutoff: Some(w.best_min_obj - 1e-6),
+        dual_obj_cutoff: Some(w.best.min_obj - 1e-6),
         skip_safe_dual: true,
         ..LpConfig::default()
     };

@@ -52,21 +52,28 @@ pub(super) struct BatchNodeOutcome {
     pub(super) result: WorkerNodeResult,
 }
 
+pub(super) enum WorkerOptStatus {
+    LeafUnresolved,
+    IntegralLeaf(Vec<f64>),
+    PrunedByBound {
+        site: BoundPruneSite,
+        dual_proof: Option<ExtractedCutoffDualProof>,
+    },
+    Fractional,
+}
+
 pub(super) struct OptimalNodeResult {
     pub(super) iters: u64,
     pub(super) node_lp_min_obj: f64,
     pub(super) node_safe_min_dual: f64,
-    pub(super) bound_prune_site: Option<BoundPruneSite>,
+    pub(super) status: WorkerOptStatus,
     pub(super) primal: Vec<f64>,
     pub(super) basis: Basis,
     pub(super) parent_chain: BoundChain,
     pub(super) extra_changes: Vec<BoundChange>,
-    pub(super) int_orig_sol: Option<Vec<f64>>,
     pub(super) extra_incumbent: Option<Vec<f64>>,
     pub(super) cut_obs: Option<Vec<CutRowObs>>,
-    pub(super) leaf_unresolved: bool,
     pub(super) cut_free_fallback: bool,
-    pub(super) dual_proof: Option<ExtractedCutoffDualProof>,
 }
 
 pub(super) enum WorkerNodeResult {
@@ -174,21 +181,27 @@ fn finish_worker_lp(
     {
         bound_prune_site = Some(BoundPruneSite::Other);
     }
+    let status = if let Some(site) = bound_prune_site {
+        WorkerOptStatus::PrunedByBound { site, dual_proof }
+    } else if leaf_unresolved {
+        WorkerOptStatus::LeafUnresolved
+    } else if let Some(sol) = int_orig_sol {
+        WorkerOptStatus::IntegralLeaf(sol)
+    } else {
+        WorkerOptStatus::Fractional
+    };
     WorkerNodeResult::Optimal(Box::new(OptimalNodeResult {
         iters,
         node_lp_min_obj,
         node_safe_min_dual,
+        status,
         primal: if is_cutoff { Vec::new() } else { lp_sol.primal },
         basis: lp_sol.basis,
         parent_chain,
         extra_changes,
-        bound_prune_site,
-        int_orig_sol,
         extra_incumbent,
         cut_obs,
-        leaf_unresolved,
         cut_free_fallback,
-        dual_proof,
     }))
 }
 

@@ -209,26 +209,45 @@ pub(super) fn fractionality_stats(primal: &[f64], is_int: &[bool]) -> (usize, f6
     (frac_count, total_frac)
 }
 
+struct CutStallState {
+    best_frac_count: usize,
+    best_total_frac: f64,
+    stall_rounds: usize,
+    frac_stall_rounds: usize,
+    stall_lp_iters: u64,
+    stall_cuts_applied: usize,
+    max_stall_cuts: usize,
+}
+
+impl CutStallState {
+    const fn reset(&mut self, frac_count: usize, total_frac: f64) {
+        self.stall_rounds = 0;
+        self.frac_stall_rounds = 0;
+        self.stall_lp_iters = 0;
+        self.stall_cuts_applied = 0;
+        self.best_frac_count = frac_count;
+        self.best_total_frac = total_frac;
+    }
+}
+
+struct CutTailoffState {
+    obj_hist: Vec<f64>,
+    window: usize,
+    min_frac: f64,
+}
+
 /// Mutable state across root cutting-plane rounds.
 pub(super) struct CutLoopState {
     pub(super) orig_num_rows: usize,
     pub(super) cur_primal: Vec<f64>,
     pub(super) prev_obj: f64,
     pub(super) best_obj: f64,
-    pub(super) best_frac_count: usize,
-    pub(super) best_total_frac: f64,
-    pub(super) stall_rounds: usize,
-    pub(super) frac_stall_rounds: usize,
-    pub(super) stall_lp_iters: u64,
-    pub(super) stall_cuts_applied: usize,
     pub(super) total_applied: usize,
     pub(super) cut_families: Vec<&'static str>,
     pub(super) init_obj: f64,
-    pub(super) obj_hist: Vec<f64>,
-    pub(super) tailoff_window: usize,
-    pub(super) tailoff_min_frac: f64,
-    pub(super) max_stall_cuts: usize,
     pub(super) last_solved: Option<ReusableLp>,
+    stall: CutStallState,
+    tailoff: CutTailoffState,
 }
 
 impl CutLoopState {
@@ -262,7 +281,7 @@ impl CutLoopState {
         prior_best_obj: f64,
         tailoff: (usize, f64, usize),
     ) -> Self {
-        let (tailoff_window, tailoff_min_frac, max_stall_cuts) = tailoff;
+        let (window, min_frac, max_stall_cuts) = tailoff;
         let (best_frac_count, best_total_frac) = fractionality_stats(initial_primal, is_int);
         let init_obj = eval_min_obj(lp, initial_primal);
         let best_obj = if init_obj.is_finite() {
@@ -275,20 +294,24 @@ impl CutLoopState {
             cur_primal: initial_primal.to_vec(),
             prev_obj: init_obj,
             best_obj,
-            best_frac_count,
-            best_total_frac,
-            stall_rounds: 0,
-            frac_stall_rounds: 0,
-            stall_lp_iters: 0,
-            stall_cuts_applied: 0,
             total_applied: 0,
             cut_families: vec!["prior"; lp.num_rows.saturating_sub(orig_num_rows)],
             init_obj,
-            obj_hist: Vec::new(),
-            tailoff_window,
-            tailoff_min_frac,
-            max_stall_cuts,
             last_solved: None,
+            stall: CutStallState {
+                best_frac_count,
+                best_total_frac,
+                stall_rounds: 0,
+                frac_stall_rounds: 0,
+                stall_lp_iters: 0,
+                stall_cuts_applied: 0,
+                max_stall_cuts,
+            },
+            tailoff: CutTailoffState {
+                obj_hist: Vec::new(),
+                window,
+                min_frac,
+            },
         }
     }
 
@@ -308,24 +331,23 @@ impl CutLoopState {
             return RoundDecision::Stop(RootCutStopReason::Integral);
         }
 
-        self.obj_hist.push(outcome.new_obj);
+        self.tailoff.obj_hist.push(outcome.new_obj);
         let total = outcome.new_obj - self.init_obj;
         let scale = 1e-9 * (1.0 + outcome.new_obj.abs());
-        if self.tailoff_window > 0 && total > scale && self.obj_hist.len() > self.tailoff_window {
-            let prev_w = self.obj_hist[self.obj_hist.len() - 1 - self.tailoff_window];
-            if outcome.new_obj - prev_w <= self.tailoff_min_frac * total {
+        if self.tailoff.window > 0
+            && total > scale
+            && self.tailoff.obj_hist.len() > self.tailoff.window
+        {
+            let prev_w =
+                self.tailoff.obj_hist[self.tailoff.obj_hist.len() - 1 - self.tailoff.window];
+            if outcome.new_obj - prev_w <= self.tailoff.min_frac * total {
                 return RoundDecision::Stop(RootCutStopReason::Tailoff);
             }
             return RoundDecision::ContinueProductive;
         }
 
         if rel_gain >= 1e-5 || gain >= 1e-5 {
-            self.stall_rounds = 0;
-            self.frac_stall_rounds = 0;
-            self.stall_lp_iters = 0;
-            self.stall_cuts_applied = 0;
-            self.best_frac_count = frac_count;
-            self.best_total_frac = total_frac;
+            self.stall.reset(frac_count, total_frac);
             return if rel_gain >= PRODUCTIVE_REL_GAIN && gain >= PRODUCTIVE_ABS_GAIN {
                 RoundDecision::ContinueProductive
             } else {
@@ -333,24 +355,28 @@ impl CutLoopState {
             };
         }
 
-        let frac_count_decreased = frac_count < self.best_frac_count;
+        let frac_count_decreased = frac_count < self.stall.best_frac_count;
         let frac_improved = frac_count_decreased
-            || (self.best_total_frac - total_frac) > 1e-3 * (1.0 + self.best_total_frac);
+            || (self.stall.best_total_frac - total_frac)
+                > 1e-3 * (1.0 + self.stall.best_total_frac);
         if frac_count_decreased {
-            self.best_frac_count = frac_count;
+            self.stall.best_frac_count = frac_count;
         }
-        if total_frac < self.best_total_frac {
-            self.best_total_frac = total_frac;
+        if total_frac < self.stall.best_total_frac {
+            self.stall.best_total_frac = total_frac;
         }
         let vertex_moved = outcome.primal_move > PRIMAL_MOVE_TOL;
 
-        self.stall_rounds += 1;
-        self.stall_lp_iters = self.stall_lp_iters.saturating_add(outcome.round_iters);
-        self.stall_cuts_applied = self.stall_cuts_applied.saturating_add(outcome.added);
+        self.stall.stall_rounds += 1;
+        self.stall.stall_lp_iters = self
+            .stall
+            .stall_lp_iters
+            .saturating_add(outcome.round_iters);
+        self.stall.stall_cuts_applied = self.stall.stall_cuts_applied.saturating_add(outcome.added);
         if frac_improved || vertex_moved {
-            self.frac_stall_rounds = 0;
+            self.stall.frac_stall_rounds = 0;
         } else {
-            self.frac_stall_rounds += 1;
+            self.stall.frac_stall_rounds += 1;
         }
 
         let stall_base = if prev_obj.abs() <= 1e-6 {
@@ -358,25 +384,25 @@ impl CutLoopState {
         } else {
             MAX_STALL_ROUNDS_BASE
         };
-        if self.stall_rounds >= MAX_STALL_ROUNDS_DEGEN {
+        if self.stall.stall_rounds >= MAX_STALL_ROUNDS_DEGEN {
             return RoundDecision::Stop(RootCutStopReason::StallRounds);
         }
-        if self.frac_stall_rounds >= stall_base {
+        if self.stall.frac_stall_rounds >= stall_base {
             return RoundDecision::Stop(RootCutStopReason::StallFracRounds);
         }
         if work_frac > MAX_STALL_WORK_FRAC {
             return RoundDecision::Stop(RootCutStopReason::StallWorkFrac);
         }
-        if self.stall_rounds >= stall_base {
+        if self.stall.stall_rounds >= stall_base {
             let degen_allowed = self.orig_num_rows <= MAX_DEGEN_STALL_ROWS
                 && (frac_count_decreased
                     || (prev_obj.abs() > 1e-6
                         && outcome.mean_efficacy >= MIN_DEGEN_MEAN_EFFICACY
-                        && self.stall_cuts_applied <= self.max_stall_cuts));
+                        && self.stall.stall_cuts_applied <= self.stall.max_stall_cuts));
             if !degen_allowed {
                 return RoundDecision::Stop(RootCutStopReason::StallDegenDisallowed);
             }
-            if self.stall_lp_iters > MAX_STALL_LP_ITERS {
+            if self.stall.stall_lp_iters > MAX_STALL_LP_ITERS {
                 return RoundDecision::Stop(RootCutStopReason::StallLpIters);
             }
         }

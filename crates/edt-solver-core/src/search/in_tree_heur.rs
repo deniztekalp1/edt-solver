@@ -188,7 +188,7 @@ where
                 budget: env.budget.sub_budget(f64::INFINITY),
                 seed: opts.seed,
                 toggles: &env.config.toggles,
-                root_lp_iters: st.heur.root_lp_iters,
+                root_lp_iters: st.heur.lp_base.root,
                 primal_cutoff,
             };
             f(&req, iters, &mut sub_lp)
@@ -517,7 +517,7 @@ fn run_post_incumbent_swap_polish(
     );
     st.heur.swap_polish_lp_iters += st.metrics.lp_iters.saturating_sub(before);
     if imp_swap {
-        st.heur.last_polish_inc_obj = st.inc.min_obj();
+        st.heur.inc.last_polish = st.inc.min_obj();
         return node_pruned(&st.inc, n.safe_min_dual);
     }
     false
@@ -536,10 +536,10 @@ fn run_post_incumbent_improvement(
     let Some(best_min) = st.inc.min_obj() else {
         return false;
     };
-    if st.heur.last_polish_inc_obj == Some(best_min) {
+    if st.heur.inc.last_polish == Some(best_min) {
         return false;
     }
-    st.heur.last_polish_inc_obj = Some(best_min);
+    st.heur.inc.last_polish = Some(best_min);
 
     let global_dual = current_global_min_dual(st, n.safe_min_dual);
     if relative_gap(best_min, global_dual) <= POLISH_OPEN_GAP_THRESHOLD {

@@ -87,11 +87,30 @@ pub(super) fn remaining_share_lp_iters(total: u64, used: u64, num: u64, den: u64
     u64::try_from(rem).unwrap_or(u64::MAX)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MissingFeasSched {
+    phase: u32,
+    rounds: u32,
+    last_lp_iters: u64,
+    next_lp_iters: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IncWatermarks {
+    pub(super) last_rins: Option<f64>,
+    pub(super) last_polish: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HeurLpBase {
+    pub(super) init: u64,
+    pub(super) root: u64,
+}
+
 /// Deterministic scheduling, call-count, and work-budget state for in-tree heuristics.
 #[derive(Debug, Clone)]
 pub(super) struct InTreeHeurState {
-    pub(super) init_lp_iters: u64,
-    pub(super) root_lp_iters: u64,
+    pub(super) lp_base: HeurLpBase,
     pub(super) round: HeurSlot,
     pub(super) rins_dive: HeurSlot,
     pub(super) rins_submip: HeurSlot,
@@ -100,12 +119,8 @@ pub(super) struct InTreeHeurState {
     pub(super) fj: HeurSlot,
     pub(super) rens: HeurSlot,
     pub(super) dive: HeurSlot,
-    pub(super) last_rins_inc_obj: Option<f64>,
-    pub(super) last_polish_inc_obj: Option<f64>,
-    pub(super) feas_phase: u32,
-    pub(super) feas_rounds: u32,
-    pub(super) feas_last_lp_iters: u64,
-    pub(super) feas_next_lp_iters: u64,
+    pub(super) inc: IncWatermarks,
+    feas: MissingFeasSched,
     pub(super) rins_fix_adapter: FixRateAdapter,
 }
 
@@ -117,8 +132,10 @@ impl InTreeHeurState {
         rins_fix_adapter: FixRateAdapter,
     ) -> Self {
         Self {
-            init_lp_iters,
-            root_lp_iters,
+            lp_base: HeurLpBase {
+                init: init_lp_iters,
+                root: root_lp_iters,
+            },
             round: HeurSlot::with_next(init_lp_iters.saturating_add(1_500)),
             rins_dive: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             rins_submip: HeurSlot::with_next(init_lp_iters.saturating_add(LNS_BASE_LP_DELTA)),
@@ -127,19 +144,23 @@ impl InTreeHeurState {
             fj: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             rens: HeurSlot::with_next(init_lp_iters.saturating_add(4_000)),
             dive: HeurSlot::with_next(init_lp_iters.saturating_add(2_500)),
-            last_rins_inc_obj: root_inc_min_obj,
-            last_polish_inc_obj: root_inc_min_obj,
-            feas_phase: 0,
-            feas_rounds: 0,
-            feas_last_lp_iters: init_lp_iters,
-            feas_next_lp_iters: init_lp_iters.saturating_add(2_500),
+            inc: IncWatermarks {
+                last_rins: root_inc_min_obj,
+                last_polish: root_inc_min_obj,
+            },
+            feas: MissingFeasSched {
+                phase: 0,
+                rounds: 0,
+                last_lp_iters: init_lp_iters,
+                next_lp_iters: init_lp_iters.saturating_add(2_500),
+            },
             rins_fix_adapter,
         }
     }
 
     #[inline]
     pub(super) fn is_slow_node(&self, total_lp_iters: u64, nodes_processed: u64) -> bool {
-        let search_lp = total_lp_iters.saturating_sub(self.init_lp_iters);
+        let search_lp = total_lp_iters.saturating_sub(self.lp_base.init);
         nodes_processed < 256 && search_lp >= nodes_processed.max(1).saturating_mul(600)
     }
 
@@ -204,17 +225,17 @@ impl InTreeHeurState {
         if !self.within_global_work_cap(total_lp_iters, false) {
             return false;
         }
-        if total_lp_iters >= self.feas_next_lp_iters {
+        if total_lp_iters >= self.feas.next_lp_iters {
             return true;
         }
         matches!(nodes_processed, 2 | 8 | 24 | 64)
-            && total_lp_iters >= self.feas_last_lp_iters.saturating_add(1_500)
+            && total_lp_iters >= self.feas.last_lp_iters.saturating_add(1_500)
     }
 
     /// Selects the next missing-feasible strategy in a deterministic 3-way rotation.
     #[inline]
     pub(super) fn missing_feas_kind(&self, offset: u32) -> MissingFeasKind {
-        match self.feas_phase.wrapping_add(offset) % 3 {
+        match self.feas.phase.wrapping_add(offset) % 3 {
             0 => MissingFeasKind::Dive,
             1 => MissingFeasKind::Rens,
             _ => MissingFeasKind::FeasJump,
@@ -264,17 +285,17 @@ impl InTreeHeurState {
 
     /// Advances the missing-feasible rotation and schedules the next deterministic LP-iter trigger.
     pub(super) fn record_missing_feas_round(&mut self, total_lp_iters: u64, phase_advance: u32) {
-        self.feas_phase = self.feas_phase.wrapping_add(phase_advance.max(1));
-        self.feas_rounds = self.feas_rounds.saturating_add(1);
-        self.feas_last_lp_iters = total_lp_iters;
-        let delta = Self::missing_feas_delta(self.feas_rounds);
-        self.feas_next_lp_iters = total_lp_iters.saturating_add(delta);
+        self.feas.phase = self.feas.phase.wrapping_add(phase_advance.max(1));
+        self.feas.rounds = self.feas.rounds.saturating_add(1);
+        self.feas.last_lp_iters = total_lp_iters;
+        let delta = Self::missing_feas_delta(self.feas.rounds);
+        self.feas.next_lp_iters = total_lp_iters.saturating_add(delta);
     }
 
     /// Resets LNS zero-yield streaks when a strictly better incumbent arrives from any source.
     pub(super) fn sync_new_incumbent(&mut self, inc_min_obj: Option<f64>, total_lp_iters: u64) {
-        if inc_min_obj.is_some() && inc_min_obj != self.last_rins_inc_obj {
-            self.last_rins_inc_obj = inc_min_obj;
+        if inc_min_obj.is_some() && inc_min_obj != self.inc.last_rins {
+            self.inc.last_rins = inc_min_obj;
             self.rins_dive.zero_yield = 0;
             self.rins_submip.zero_yield = 0;
             let soon = total_lp_iters.saturating_add(LNS_BASE_LP_DELTA);
@@ -724,7 +745,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
                     budget: rins_budget,
                     seed: env.config.seed.wrapping_add(st.nodes_processed + 777),
                     toggles: &env.config.toggles,
-                    root_lp_iters: st.heur.root_lp_iters,
+                    root_lp_iters: st.heur.lp_base.root,
                     primal_cutoff,
                 };
                 try_rins_submip(&req, &inc_sol, iters, &mut sub_lp)
