@@ -66,14 +66,20 @@ fn init_obj_weights(delta: f64, max_abs_obj: f64) -> (f64, f64) {
 #[inline]
 fn can_improve_var(lp: &LpProblem, state: &FjState<'_>, j: usize) -> bool {
     let c = lp.obj[j];
-    let x = state.x[j];
-    (c > 1e-12 && (!state.col_lb[j].is_finite() || x > state.col_lb[j] + BOUND_TOL))
-        || (c < -1e-12 && (!state.col_ub[j].is_finite() || x < state.col_ub[j] - BOUND_TOL))
+    let x = state.assign.x[j];
+    (c > 1e-12 && (!state.assign.col_lb[j].is_finite() || x > state.assign.col_lb[j] + BOUND_TOL))
+        || (c < -1e-12
+            && (!state.assign.col_ub[j].is_finite() || x < state.assign.col_ub[j] - BOUND_TOL))
 }
 
 #[inline]
 fn improving_step_target(lp: &LpProblem, state: &FjState<'_>, j: usize, is_int: bool) -> f64 {
-    let (c, cur_x, lb, ub) = (lp.obj[j], state.x[j], state.col_lb[j], state.col_ub[j]);
+    let (c, cur_x, lb, ub) = (
+        lp.obj[j],
+        state.assign.x[j],
+        state.assign.col_lb[j],
+        state.assign.col_ub[j],
+    );
     let (dir, lim) = if c > 0.0 { (-1.0, lb) } else { (1.0, ub) };
     if is_int {
         clamp_to_bounds(cur_x + dir, lb, ub)
@@ -84,7 +90,7 @@ fn improving_step_target(lp: &LpProblem, state: &FjState<'_>, j: usize, is_int: 
     }
 }
 
-/// Samples up to `limit` improving objective variables into `state.cand_vars`,
+/// Samples up to `limit` improving objective variables into `state.cands.vars`,
 /// mixing top-|c_j| prefix variables with randomized coverage across all `obj_vars`.
 fn sample_improving_obj_vars(
     lp: &LpProblem,
@@ -94,22 +100,22 @@ fn sample_improving_obj_vars(
 ) {
     if clear_existing {
         state.reset_cand_marks();
-        state.cand_vars.clear();
+        state.cands.vars.clear();
     }
-    let m = state.obj_vars.len();
+    let m = state.meta.obj_vars.len();
     if m == 0 {
         return;
     }
-    let stamp = state.cand_stamp;
+    let stamp = state.cands.stamp;
     let mut added = 0usize;
     let top_quota = (limit / 2).min(m);
     for idx in 0..m.min(512) {
-        let j = state.obj_vars[idx];
-        if state.cand_mark[j] == stamp || state.is_fixed(j) || !can_improve_var(lp, state, j) {
+        let j = state.meta.obj_vars[idx];
+        if state.cands.mark[j] == stamp || state.is_fixed(j) || !can_improve_var(lp, state, j) {
             continue;
         }
-        state.cand_mark[j] = stamp;
-        state.cand_vars.push(j);
+        state.cands.mark[j] = stamp;
+        state.cands.vars.push(j);
         added += 1;
         if added >= top_quota {
             break;
@@ -121,12 +127,12 @@ fn sample_improving_obj_vars(
         if added >= limit {
             break;
         }
-        let j = state.obj_vars[(start + k) % m];
-        if state.cand_mark[j] == stamp || state.is_fixed(j) || !can_improve_var(lp, state, j) {
+        let j = state.meta.obj_vars[(start + k) % m];
+        if state.cands.mark[j] == stamp || state.is_fixed(j) || !can_improve_var(lp, state, j) {
             continue;
         }
-        state.cand_mark[j] = stamp;
-        state.cand_vars.push(j);
+        state.cands.mark[j] = stamp;
+        state.cands.vars.push(j);
         added += 1;
     }
 }
@@ -143,8 +149,8 @@ pub(super) fn greedy_polish_col(
     if c.abs() <= 1e-12 {
         return false;
     }
-    let cur_x = state.x[j];
-    let (lb, ub) = (state.col_lb[j], state.col_ub[j]);
+    let cur_x = state.assign.x[j];
+    let (lb, ub) = (state.assign.col_lb[j], state.assign.col_ub[j]);
     let (start, end) = (lp.col_starts[j], lp.col_starts[j + 1]);
     *work_ops += (end - start) as u64;
 
@@ -152,7 +158,7 @@ pub(super) fn greedy_polish_col(
     let mut bound_v = if want_dec { lb } else { ub };
     for pos in start..end {
         let (r, a) = (lp.col_rows[pos], lp.col_vals[pos]);
-        let base = state.act[r] - a * cur_x;
+        let base = state.assign.act[r] - a * cur_x;
         let row_b = if (a > 1e-12) == want_dec {
             lp.row_lhs[r]
         } else {
@@ -197,7 +203,7 @@ pub(super) fn greedy_objective_polish(
     work_budget: u64,
     budget: Budget,
 ) {
-    let obj_len = state.obj_vars.len();
+    let obj_len = state.meta.obj_vars.len();
     let max_passes = if obj_len <= 20_000 { 2 } else { 1 };
     for _pass in 0..max_passes {
         let mut moved = false;
@@ -205,7 +211,7 @@ pub(super) fn greedy_objective_polish(
             if *work_ops >= work_budget || (idx.is_multiple_of(256) && budget.is_time_exceeded()) {
                 return;
             }
-            let j = state.obj_vars[idx];
+            let j = state.meta.obj_vars[idx];
             if greedy_polish_col(state, lp, j, is_int[j], work_ops) {
                 moved = true;
             }
@@ -220,7 +226,7 @@ pub(super) fn greedy_objective_polish(
 /// last feasible point—harvesting all newly unlocked flow/coupled variables in O(touched nnz).
 fn dirty_row_greedy_polish(ctx: &mut ObjImproveCtx<'_, '_>) {
     let (lp, cfg) = (ctx.input.lp, ctx.input.cfg);
-    if ctx.state.obj_vars.len() <= 1_024 {
+    if ctx.state.meta.obj_vars.len() <= 1_024 {
         greedy_objective_polish(
             ctx.state,
             lp,
@@ -233,44 +239,44 @@ fn dirty_row_greedy_polish(ctx: &mut ObjImproveCtx<'_, '_>) {
         return;
     }
     for _round in 0..2 {
-        if ctx.state.dirty_rows.is_empty()
+        if ctx.state.meta.dirty_rows.is_empty()
             || *ctx.work_ops >= ctx.max_obj_work_ops
             || cfg.budget.is_time_exceeded()
         {
             break;
         }
-        let rows_snap = std::mem::take(&mut ctx.state.dirty_rows);
+        let rows_snap = std::mem::take(&mut ctx.state.meta.dirty_rows);
         ctx.state.clear_dirty_rows();
         ctx.state.reset_cand_marks();
-        ctx.state.cand_vars.clear();
-        let stamp = ctx.state.cand_stamp;
+        ctx.state.cands.vars.clear();
+        let stamp = ctx.state.cands.stamp;
         for &r in rows_snap.iter().take(DIRTY_POLISH_ROW_CAP) {
             let (s, e) = (lp.row_starts[r], lp.row_starts[r + 1]);
             for &c in &lp.row_cols[s..e.min(s + 256)] {
-                if ctx.state.cand_mark[c] != stamp
+                if ctx.state.cands.mark[c] != stamp
                     && lp.obj[c].abs() > 1e-12
                     && !ctx.state.is_fixed(c)
                 {
-                    ctx.state.cand_mark[c] = stamp;
-                    ctx.state.cand_vars.push(c);
-                    if ctx.state.cand_vars.len() >= DIRTY_POLISH_VAR_CAP {
+                    ctx.state.cands.mark[c] = stamp;
+                    ctx.state.cands.vars.push(c);
+                    if ctx.state.cands.vars.len() >= DIRTY_POLISH_VAR_CAP {
                         break;
                     }
                 }
             }
-            if ctx.state.cand_vars.len() >= DIRTY_POLISH_VAR_CAP {
+            if ctx.state.cands.vars.len() >= DIRTY_POLISH_VAR_CAP {
                 break;
             }
         }
         let mut moved = false;
-        let cnt = ctx.state.cand_vars.len();
+        let cnt = ctx.state.cands.vars.len();
         for idx in 0..cnt {
             if *ctx.work_ops >= ctx.max_obj_work_ops
                 || (idx.is_multiple_of(128) && cfg.budget.is_time_exceeded())
             {
                 return;
             }
-            let j = ctx.state.cand_vars[idx];
+            let j = ctx.state.cands.vars[idx];
             if greedy_polish_col(ctx.state, lp, j, ctx.is_int[j], ctx.work_ops) {
                 moved = true;
             }
@@ -292,14 +298,14 @@ fn select_least_disruptive_obj_kick(
     let lp = ctx.input.lp;
     sample_improving_obj_vars(lp, ctx.state, OBJ_SAMPLE_SIZE, true);
     let mut best: Option<(u8, f64, usize, f64)> = None;
-    for idx in 0..ctx.state.cand_vars.len() {
-        let j = ctx.state.cand_vars[idx];
+    for idx in 0..ctx.state.cands.vars.len() {
+        let j = ctx.state.cands.vars[idx];
         let target = improving_step_target(lp, ctx.state, j, ctx.is_int[j]);
-        let delta = target - ctx.state.x[j];
+        let delta = target - ctx.state.assign.x[j];
         if delta.abs() <= 1e-12 {
             continue;
         }
-        let obj_gain = (-lp.obj[j] * delta) / ctx.state.max_abs_obj;
+        let obj_gain = (-lp.obj[j] * delta) / ctx.state.meta.max_abs_obj;
         if obj_gain <= 1e-12 {
             continue;
         }
@@ -308,8 +314,9 @@ fn select_least_disruptive_obj_kick(
         let mut viol_cost = 0.0_f64;
         for pos in start..end {
             let r = lp.col_rows[pos];
-            let new_a = ctx.state.act[r] + lp.col_vals[pos] * delta;
-            viol_cost += ctx.state.row_w[r] * row_violation(new_a, lp.row_lhs[r], lp.row_rhs[r]);
+            let new_a = ctx.state.assign.act[r] + lp.col_vals[pos] * delta;
+            viol_cost +=
+                ctx.state.weights.row_w[r] * row_violation(new_a, lp.row_lhs[r], lp.row_rhs[r]);
         }
         let ratio = obj_gain / (1.0 + viol_cost);
         let tabu = u8::from(step.saturating_sub(last_moved[j]) <= 3);
@@ -351,7 +358,7 @@ impl ObjPhaseParams {
     }
 }
 
-/// Evaluates `state.cand_vars` under the soft objective-cutoff row, respecting short anti-bounce tabu.
+/// Evaluates `state.cands.vars` under the soft objective-cutoff row, respecting short anti-bounce tabu.
 fn pick_best_obj_phase_move(
     ctx: &mut ObjImproveCtx<'_, '_>,
     p: &ObjPhaseParams,
@@ -361,8 +368,8 @@ fn pick_best_obj_phase_move(
     let lp = ctx.input.lp;
     let best_min_obj = ctx.best.min_obj;
     let mut best_move: Option<(usize, f64, f64, f64)> = None;
-    for idx in 0..ctx.state.cand_vars.len() {
-        let j = ctx.state.cand_vars[idx];
+    for idx in 0..ctx.state.cands.vars.len() {
+        let j = ctx.state.cands.vars[idx];
         if ctx.state.is_fixed(j) {
             continue;
         }
@@ -374,11 +381,11 @@ fn pick_best_obj_phase_move(
             p.obj_weight,
             ctx.work_ops,
         );
-        if score <= 1e-9 || (cand_val - ctx.state.x[j]).abs() <= 1e-12 {
+        if score <= 1e-9 || (cand_val - ctx.state.assign.x[j]).abs() <= 1e-12 {
             continue;
         }
         let is_recent_tabu = step.saturating_sub(last_moved[j]) <= 2;
-        let new_obj = ctx.state.cur_min_obj - obj_imp;
+        let new_obj = ctx.state.assign.cur_min_obj - obj_imp;
         if is_recent_tabu && new_obj >= best_min_obj - 1e-7 * (1.0 + best_min_obj.abs()) {
             continue;
         }
@@ -417,7 +424,7 @@ fn handle_feasible_obj_step(
     let (inp, lp, cfg) = (ctx.input, ctx.input.lp, ctx.input.cfg);
     dirty_row_greedy_polish(ctx);
     let tol = 1e-7 * (1.0 + pending.min_obj.abs());
-    if ctx.state.cur_min_obj < pending.min_obj - tol {
+    if ctx.state.assign.cur_min_obj < pending.min_obj - tol {
         pending.unverified += 1;
         let stride = if inp.orig_problem.num_nnz() <= 200_000 {
             1
@@ -430,20 +437,20 @@ fn handle_feasible_obj_step(
                 inp.orig_problem,
                 inp.reduced,
                 inp.map,
-                &ctx.state.x,
+                &ctx.state.assign.x,
                 Some(ctx.best.min_obj),
             ) {
-                ctx.best.set(o, m, s, ctx.state.x.clone());
+                ctx.best.set(o, m, s, ctx.state.assign.x.clone());
                 pending.min_obj = m;
-                pending.x.copy_from_slice(&ctx.state.x);
+                pending.x.copy_from_slice(&ctx.state.assign.x);
                 (pending.dirty, pending.unverified) = (false, 0);
             } else {
                 pending.unverified = 0;
                 ctx.state.restore_x(lp, &pending.x, ctx.work_ops);
             }
         } else {
-            pending.min_obj = ctx.state.cur_min_obj;
-            pending.x.copy_from_slice(&ctx.state.x);
+            pending.min_obj = ctx.state.assign.cur_min_obj;
+            pending.x.copy_from_slice(&ctx.state.assign.x);
             pending.dirty = true;
             *ctx.work_ops += (lp.num_cols as u64 / 32).max(1);
         }
@@ -451,7 +458,7 @@ fn handle_feasible_obj_step(
         *p = ObjPhaseParams::new(
             pending.min_obj,
             (p.step_frac * 1.5).min(0.50),
-            ctx.state.max_abs_obj,
+            ctx.state.meta.max_abs_obj,
         );
         return FeasStepOutcome::Improved;
     }
@@ -478,19 +485,15 @@ fn record_near_improved(
     ref_min_obj: f64,
     best_near: &mut Option<(usize, f64, Vec<f64>)>,
 ) {
+    let a = &ctx.state.assign;
     if ctx.has_continuous
-        && ctx.state.viol_rows.len() <= 32
-        && ctx.state.cur_min_obj < ref_min_obj - 1e-5 * (1.0 + ref_min_obj.abs())
+        && a.viol_rows.len() <= 32
+        && a.cur_min_obj < ref_min_obj - 1e-5 * (1.0 + ref_min_obj.abs())
         && best_near.as_ref().is_none_or(|(bv, bo, _)| {
-            ctx.state.viol_rows.len() < *bv
-                || (ctx.state.viol_rows.len() == *bv && ctx.state.cur_min_obj < *bo)
+            a.viol_rows.len() < *bv || (a.viol_rows.len() == *bv && a.cur_min_obj < *bo)
         })
     {
-        *best_near = Some((
-            ctx.state.viol_rows.len(),
-            ctx.state.cur_min_obj,
-            ctx.state.x.clone(),
-        ));
+        *best_near = Some((a.viol_rows.len(), a.cur_min_obj, a.x.clone()));
     }
 }
 
@@ -502,7 +505,7 @@ pub(super) fn run_obj_improvement_phase(
     lp_iters: &mut u64,
 ) {
     let (lp, cfg) = (ctx.input.lp, ctx.input.cfg);
-    if ctx.state.obj_vars.is_empty()
+    if ctx.state.meta.obj_vars.is_empty()
         || *ctx.work_ops >= ctx.max_obj_work_ops
         || cfg.budget.is_time_exceeded()
     {
@@ -517,7 +520,7 @@ pub(super) fn run_obj_improvement_phase(
         dirty: false,
         unverified: 0,
     };
-    let mut p = ObjPhaseParams::new(pending.min_obj, 0.10, ctx.state.max_abs_obj);
+    let mut p = ObjPhaseParams::new(pending.min_obj, 0.10, ctx.state.meta.max_abs_obj);
     let mut last_moved = vec![0u64; lp.num_cols];
     let mut best_near_imp_x: Option<(usize, f64, Vec<f64>)> = None;
     let (mut step, mut stalled, mut resets, mut improvements) = (0u64, 0u32, 0u32, 0u32);
@@ -531,7 +534,7 @@ pub(super) fn run_obj_improvement_phase(
         }
         step += 1;
 
-        if ctx.state.viol_rows.is_empty() {
+        if ctx.state.assign.viol_rows.is_empty() {
             match handle_feasible_obj_step(ctx, &mut p, &mut pending, step, &mut last_moved) {
                 FeasStepOutcome::Improved => {
                     improvements += 1;
@@ -556,7 +559,7 @@ pub(super) fn run_obj_improvement_phase(
             p = ObjPhaseParams::new(
                 pending.min_obj,
                 (p.step_frac * 0.5).max(1e-3),
-                ctx.state.max_abs_obj,
+                ctx.state.meta.max_abs_obj,
             );
             last_moved.fill(0);
             stalled = 0;
@@ -564,7 +567,7 @@ pub(super) fn run_obj_improvement_phase(
         }
 
         ctx.state.collect_candidates(lp, false, ctx.work_ops);
-        if ctx.state.cur_min_obj > p.obj_cutoff {
+        if ctx.state.assign.cur_min_obj > p.obj_cutoff {
             sample_improving_obj_vars(lp, ctx.state, OBJ_MIX_SAMPLE, false);
         }
         if let Some((j, v)) = pick_best_obj_phase_move(ctx, &p, step, &last_moved) {
@@ -573,9 +576,9 @@ pub(super) fn run_obj_improvement_phase(
             continue;
         }
 
-        *ctx.work_ops += (ctx.state.viol_rows.len() as u64).max(1);
+        *ctx.work_ops += (ctx.state.assign.viol_rows.len() as u64).max(1);
         ctx.state.bump_violated_weights();
-        if ctx.state.cur_min_obj > p.obj_cutoff {
+        if ctx.state.assign.cur_min_obj > p.obj_cutoff {
             p.bump_weight(1.0);
         }
         if let Some((j, v)) =
