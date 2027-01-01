@@ -425,7 +425,6 @@ pub(super) fn try_rens_submip(
     };
     let fix_pct = fixing_rate_pct(fixed_cnt, int_cnt);
     let mut sub_req = *req;
-    sub_req.primal_cutoff = None;
     let (eff_nodes, local_lp_cap) = lns::effective_submip_limits(
         req,
         compact.mip.num_vars(),
@@ -594,7 +593,6 @@ pub(super) fn try_rins_submip_with_target(
         Err(outcome) => return SubMipOutcome::skipped(outcome, fix_pct),
     };
     let mut sub_req = *req;
-    sub_req.primal_cutoff = None;
     let (eff_nodes, local_lp_cap) = lns::effective_submip_limits(
         req,
         compact.mip.num_vars(),
@@ -2189,5 +2187,124 @@ mod tests {
             dis_a.solution.as_ref().map(|s| &s.values),
             dis_b.solution.as_ref().map(|s| &s.values)
         );
+    }
+
+    fn make_rins_cutoff_case(
+        sense: crate::problem::ObjSense,
+        offset: f64,
+        presolve_solvable: bool,
+    ) -> MipProblem {
+        use crate::index::ColIdx;
+        use crate::problem::{ConstraintRow, ObjSense, RowSense};
+
+        let sign = if sense == ObjSense::Minimize {
+            1.0
+        } else {
+            -1.0
+        };
+        let coeffs = [10.0, 1.0, 2.0, 4.0, 3.0, 5.0];
+        let vars: Vec<Variable> = coeffs
+            .iter()
+            .enumerate()
+            .map(|(j, &c)| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: -sign * c,
+            })
+            .collect();
+        let rows = if presolve_solvable {
+            vec![ConstraintRow {
+                name: "eq_sum".into(),
+                sense: RowSense::Eq,
+                lhs: 2.0,
+                rhs: 2.0,
+                cols: vec![ColIdx(0), ColIdx(2), ColIdx(3)],
+                vals: vec![1.0, 1.0, 1.0],
+            }]
+        } else {
+            vec![
+                ConstraintRow {
+                    name: "cap1".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 2.0,
+                    cols: (2..6).map(|j| ColIdx(j as u32)).collect(),
+                    vals: vec![1.0; 4],
+                },
+                ConstraintRow {
+                    name: "cap2".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 3.0,
+                    cols: (2..6).map(|j| ColIdx(j as u32)).collect(),
+                    vals: vec![2.0, 2.0, 1.0, 2.0],
+                },
+            ]
+        };
+        MipProblem::new("rins_cutoff".into(), "obj".into(), sense, offset, vars, rows)
+    }
+
+    #[test]
+    fn try_rins_submip_enforces_cutoff_across_compaction_offsets_senses_and_presolve() {
+        use crate::presolve::PresolveMap;
+        use crate::problem::ObjSense;
+        use crate::toggles::SolverToggles;
+
+        for (sense, offset, presolve_solvable, expected_opt, looser_cut) in [
+            (ObjSense::Minimize, 100.0, false, 82.0, 83.0),
+            (ObjSense::Maximize, -50.0, false, -32.0, -33.0),
+            (ObjSense::Minimize, 25.0, true, 3.0, 4.0),
+            (ObjSense::Maximize, 25.0, true, 47.0, 46.0),
+        ] {
+            let prob = make_rins_cutoff_case(sense, offset, presolve_solvable);
+            let n = prob.num_vars();
+            let map = PresolveMap {
+                orig_num_vars: n,
+                reduced_to_orig: (0..n).collect(),
+                fixed_values: vec![None; n],
+                postsolve_ops: Vec::new(),
+            };
+            let (lb, ub) = (vec![0.0; n], vec![1.0; n]);
+            let inc = vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+            let lp_primal = vec![1.0, 0.0, 0.5, 0.5, 0.5, 0.5];
+            let toggles = SolverToggles::default();
+            let base_req = SubMipReq {
+                orig_problem: &prob,
+                reduced: &prob,
+                map: &map,
+                cur_lb: &lb,
+                cur_ub: &ub,
+                lp_primal: &lp_primal,
+                lp_reduced_costs: None,
+                max_nodes: 30,
+                max_lp_iters: None,
+                budget_mode: SubMipBudgetMode::Standard,
+                budget: Budget::deterministic(Some(30), Some(2_000)),
+                seed: 42,
+                toggles: &toggles,
+                root_lp_iters: 0,
+                primal_cutoff: Some(expected_opt),
+            };
+            let (mut iters, mut tel) = (0u64, LpTelemetry::default());
+            let tight = try_rins_submip(&base_req, &inc, &mut iters, &mut tel);
+            assert!(
+                tight.solution.is_none(),
+                "cutoff={expected_opt} ({sense:?}, presolve={presolve_solvable}) must reject non-improving optimum"
+            );
+            assert_eq!(tight.outcome, HeurOutcome::Infeasible);
+
+            let loose_req = SubMipReq {
+                primal_cutoff: Some(looser_cut),
+                ..base_req
+            };
+            let loose = try_rins_submip(&loose_req, &inc, &mut iters, &mut tel);
+            let got_obj = loose.solution.as_ref().map(|(o, _)| *o);
+            assert!(
+                got_obj.is_some_and(|o| (o - expected_opt).abs() <= 1e-6),
+                "looser cutoff={looser_cut} ({sense:?}, presolve={presolve_solvable}) expected {expected_opt}, got {got_obj:?}"
+            );
+        }
     }
 }

@@ -92,15 +92,33 @@ fn cur_root_min_dual(env: &RootEnv<'_>, iter: &RootIterData) -> f64 {
     )
 }
 
-fn obtain_central_point(env: &RootEnv<'_>, iter: &RootIterData, frac_s: usize) -> Option<Vec<f64>> {
+enum CentralPointAttempt {
+    Found(Vec<f64>),
+    Failed,
+    Skipped,
+}
+
+fn has_any_enabled_sub_heur(toggles: &crate::toggles::SolverToggles) -> bool {
+    toggles.is_enabled(Component::Rounding)
+        || toggles.is_enabled(Component::FeasJump)
+        || toggles.is_enabled(Component::Diving)
+        || toggles.is_enabled(Component::Rens)
+}
+
+fn obtain_central_point(
+    env: &RootEnv<'_>,
+    iter: &RootIterData,
+    frac_s: usize,
+) -> CentralPointAttempt {
     if let Some(ref p) = iter.central_primal {
-        return Some(p.clone());
+        return CentralPointAttempt::Found(p.clone());
     }
-    if frac_s < MIN_FRAC_INTS_FOR_DAMPED_BARRIER
+    if !env.config.toggles.is_enabled(Component::Barrier)
+        || frac_s < MIN_FRAC_INTS_FOR_DAMPED_BARRIER
         || iter.lean_lp.num_rows < MIN_ROWS_FOR_DAMPED_BARRIER
         || iter.lean_lp.row_vals.len() < MIN_NNZ_FOR_DAMPED_BARRIER
     {
-        return None;
+        return CentralPointAttempt::Skipped;
     }
     let _work_guard = crate::work::WorkStopGuard::new(BARRIER_WORK_CAP);
     let cfg = CentralBarrierConfig {
@@ -116,8 +134,12 @@ fn obtain_central_point(env: &RootEnv<'_>, iter: &RootIterData, frac_s: usize) -
             .sub_budget_with_work(f64::INFINITY, BARRIER_WORK_CAP),
     };
     let bar = solve_barrier_central_point(&iter.lean_lp, &cfg);
-    let pt = bar.point?;
-    (bar.primal_rel_err < 0.05 && bar.gap_rel_err < 0.15).then_some(pt.primal)
+    match bar.point {
+        Some(pt) if bar.primal_rel_err < 0.05 && bar.gap_rel_err < 0.15 => {
+            CentralPointAttempt::Found(pt.primal)
+        }
+        _ => CentralPointAttempt::Failed,
+    }
 }
 
 fn run_central_rounding_repair(
@@ -128,7 +150,8 @@ fn run_central_rounding_repair(
     seed_off: u64,
     tracker: &mut CentralRunTracker,
 ) {
-    if st.root_bound_fathoms()
+    if !env.config.toggles.is_enabled(Component::Rounding)
+        || st.root_bound_fathoms()
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
     {
@@ -174,7 +197,8 @@ fn run_central_feas_jump(
     seed_off: u64,
     tracker: &mut CentralRunTracker,
 ) {
-    if st.root_bound_fathoms()
+    if !env.config.toggles.is_enabled(Component::FeasJump)
+        || st.root_bound_fathoms()
         || !tracker.gap_exceeds(st, MIN_GAP_TO_RUN)
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -242,7 +266,8 @@ fn run_snapped_rens(
     snap: &SnappedLp,
     tracker: &mut CentralRunTracker,
 ) {
-    if st.root_bound_fathoms()
+    if !env.config.toggles.is_enabled(Component::Rens)
+        || st.root_bound_fathoms()
         || !tracker.gap_exceeds(st, 0.05)
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -286,6 +311,11 @@ fn try_snap_round_and_dive(
     seed_off: u64,
     tracker: &mut CentralRunTracker,
 ) {
+    let allow_round = env.config.toggles.is_enabled(Component::Rounding);
+    let allow_dive = env.config.toggles.is_enabled(Component::Diving);
+    if !allow_round && !allow_dive {
+        return;
+    }
     let dive_cap = (iter.root_lp_work / 2).clamp(SNAP_DIVE_WORK_MIN, SNAP_DIVE_WORK_MAX);
     let _guard = crate::work::WorkStopGuard::new(dive_cap);
     let ctx = HeurCtx {
@@ -304,15 +334,21 @@ fn try_snap_round_and_dive(
         best_min_obj: st.inc.min_obj(),
         max_repair_iters: 1_200,
     };
-    if let Some((_obj, sol)) = try_rounding_heuristic(
-        &ctx,
-        &mut iter.lean_solver,
-        iter.has_continuous,
-        true,
-        &mut st.metrics.lp_iters,
-    ) {
+    let round_sol = if allow_round {
+        try_rounding_heuristic(
+            &ctx,
+            &mut iter.lean_solver,
+            iter.has_continuous,
+            true,
+            &mut st.metrics.lp_iters,
+        )
+    } else {
+        None
+    };
+    if let Some((_obj, sol)) = round_sol {
         tracker.accept_candidate(env, st, sol, "root:central_round");
-    } else if tracker.gap_exceeds(st, 0.05)
+    } else if allow_dive
+        && tracker.gap_exceeds(st, 0.05)
         && let Some((_obj, sol)) = try_diving_heuristic(
             &ctx,
             &mut iter.lean_solver,
@@ -333,7 +369,11 @@ fn run_central_snapping(
     free_ints: usize,
     tracker: &mut CentralRunTracker,
 ) {
-    if st.root_bound_fathoms()
+    let any_snap_consumer = env.config.toggles.is_enabled(Component::Rounding)
+        || env.config.toggles.is_enabled(Component::Diving)
+        || env.config.toggles.is_enabled(Component::Rens);
+    if !any_snap_consumer
+        || st.root_bound_fathoms()
         || !tracker.gap_exceeds(st, 0.02)
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -424,6 +464,7 @@ pub(super) fn run_central_rounding_phase(
         || !env.config.enable_heuristics
         || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::CentralRound)
+        || !has_any_enabled_sub_heur(&env.config.toggles)
         || st.root_bound_fathoms()
         || env.budget.is_stopped()
         || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
@@ -455,27 +496,29 @@ pub(super) fn run_central_rounding_phase(
     let lp_before = st.metrics.lp_iters;
     let mark = ProfileMark::start();
 
-    let Some(x_cent) = obtain_central_point(env, iter, frac_s) else {
-        return;
-    };
-
     let mut tracker = CentralRunTracker {
         found_feasible: false,
         improved: false,
         cur_min_dual,
     };
 
-    run_central_rounding_repair(env, st, iter, &x_cent, 1301, &mut tracker);
-    run_central_feas_jump(
-        env,
-        st,
-        iter,
-        &x_cent,
-        CENTRAL_FJ_WORK_CAP,
-        1601,
-        &mut tracker,
-    );
-    run_central_snapping(env, st, iter, &x_cent, free_ints, &mut tracker);
+    match obtain_central_point(env, iter, frac_s) {
+        CentralPointAttempt::Skipped => return,
+        CentralPointAttempt::Failed => {}
+        CentralPointAttempt::Found(x_cent) => {
+            run_central_rounding_repair(env, st, iter, &x_cent, 1301, &mut tracker);
+            run_central_feas_jump(
+                env,
+                st,
+                iter,
+                &x_cent,
+                CENTRAL_FJ_WORK_CAP,
+                1601,
+                &mut tracker,
+            );
+            run_central_snapping(env, st, iter, &x_cent, free_ints, &mut tracker);
+        }
+    }
 
     let (dt, work_used) = mark.elapsed();
     let lp_iters_used = st.metrics.lp_iters.saturating_sub(lp_before);
@@ -691,6 +734,60 @@ mod tests {
         assert_eq!(
             r1.stats.dual_bound.map(f64::to_bits),
             r2.stats.dual_bound.map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn central_round_respects_transitive_barrier_and_sub_heuristic_toggles() {
+        let prob = make_central_rounding_mip();
+
+        let mut no_barrier = SolverToggles::default();
+        no_barrier.disable(Component::Barrier);
+        let out_no_bar = solve_mip(
+            &prob,
+            &SolveConfig {
+                toggles: no_barrier,
+                deterministic: true,
+                node_limit: Some(5),
+                seed: 42,
+                ..SolveConfig::default()
+            },
+        );
+        assert!(
+            !out_no_bar
+                .stats
+                .telemetry
+                .heuristics
+                .contains_key("central_round"),
+            "disabling barrier must prevent central_round from running damped barrier"
+        );
+
+        let mut no_sub_heurs = SolverToggles::default();
+        for c in [
+            Component::Rounding,
+            Component::FeasJump,
+            Component::Diving,
+            Component::Rens,
+        ] {
+            no_sub_heurs.disable(c);
+        }
+        let out_no_sub = solve_mip(
+            &prob,
+            &SolveConfig {
+                toggles: no_sub_heurs,
+                deterministic: true,
+                node_limit: Some(5),
+                seed: 42,
+                ..SolveConfig::default()
+            },
+        );
+        assert!(
+            !out_no_sub
+                .stats
+                .telemetry
+                .heuristics
+                .contains_key("central_round"),
+            "disabling rounding/feas_jump/diving/rens must prevent central_round from running"
         );
     }
 }
