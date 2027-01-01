@@ -36,6 +36,8 @@ mod parallel_cols;
 mod postsolve;
 mod probing;
 mod probing_oneof;
+mod probing_sp;
+mod probing_sp_engine;
 mod row_agg;
 mod row_agg_stage;
 mod row_enum;

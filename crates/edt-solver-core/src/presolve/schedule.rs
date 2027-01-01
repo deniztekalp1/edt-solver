@@ -7,6 +7,7 @@ use crate::presolve::disj_simplify::run_disj_simplify_presolve;
 use crate::presolve::implications::run_implication_presolve;
 use crate::presolve::integer_div::run_integer_div_presolve;
 use crate::presolve::probing::run_binary_probing;
+use crate::presolve::probing_sp::run_set_partitioning_probing;
 use crate::presolve::state::{PassResult, PresolveState};
 use crate::toggles::{Component, SolverToggles};
 
@@ -117,6 +118,8 @@ pub(super) struct RoundTrack {
     pub(super) probing_empty_rounds: u8,
     pub(super) probe_cursor: usize,
     pub(super) probing_exhausted: bool,
+    pub(super) sp_probe_empty_rounds: u8,
+    pub(super) last_sp_probe_sig: Option<(usize, usize, usize, usize)>,
     pub(super) last_slow_sig: Option<StateSig>,
     pub(super) last_pcols_sig: Option<(usize, usize, usize)>,
     pub(super) last_dom_sig: Option<(usize, usize, usize)>,
@@ -158,6 +161,8 @@ impl RoundTrack {
             probing_empty_rounds: 0,
             probe_cursor: 0,
             probing_exhausted: false,
+            sp_probe_empty_rounds: 0,
+            last_sp_probe_sig: None,
             last_slow_sig: None,
             last_pcols_sig: None,
             last_dom_sig: None,
@@ -495,6 +500,22 @@ pub(super) fn run_probing_deep_pass(
     track.probing_rounds += 1;
     let b0 = st.stats.bounds_tightened;
     let s0 = st.stats.vars_substituted;
+    let run_sp = (track.sp_probe_empty_rounds == 0
+        && track.last_sp_probe_sig != Some(clique_sig(st)))
+        || (track.sp_probe_empty_rounds == 1
+            && track.should_rerun_clique_sig(track.last_sp_probe_sig, st, false));
+    if run_sp {
+        let sp_res = timed_pass(st, "sp_probing", &mut track.nnz, |s| {
+            run_set_partitioning_probing(s, budget)
+        });
+        track.last_sp_probe_sig = Some(clique_sig(st));
+        if sp_res != PassResult::Unchanged {
+            track.sp_probe_empty_rounds = 0;
+            track.probing_empty_rounds = 0;
+            return sp_res;
+        }
+        track.sp_probe_empty_rounds = track.sp_probe_empty_rounds.saturating_add(1);
+    }
     let r = timed_pass(st, "probing", &mut track.nnz, |s| {
         run_binary_probing(s, budget, &mut track.probe_cursor)
     });
