@@ -175,13 +175,20 @@ fn repair_rounded_candidate(
         .map(|sol| (sol.inc.orig_obj, sol.inc.min_obj, sol.inc.orig_sol))
 }
 
+/// Rounding strategy mode for [`try_rounding_heuristic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    Basic,
+    WithShifted,
+}
+
 /// Fast rounding heuristic with strategy deduplication, objective cutoff, and optional LP repair.
 #[must_use]
 pub fn try_rounding_heuristic(
     ctx: &HeurCtx<'_>,
     lp_solver: &mut DualSimplexSolver,
     has_continuous: bool,
-    enable_shifted_rounding: bool,
+    mode: RoundingMode,
     lp_iters_used: &mut u64,
 ) -> Option<(f64, Vec<f64>)> {
     if ctx.budget.is_stopped() || ctx.budget.lp_iters_exceeded(*lp_iters_used) {
@@ -210,8 +217,9 @@ pub fn try_rounding_heuristic(
         return verify_original_solution(ctx.orig_problem, &orig_cand).map(|obj| (obj, orig_cand));
     }
 
-    let use_shifted =
-        enable_shifted_rounding && frac_ints.len() <= 2_000 && ctx.lp.row_vals.len() <= 500_000;
+    let use_shifted = matches!(mode, RoundingMode::WithShifted)
+        && frac_ints.len() <= 2_000
+        && ctx.lp.row_vals.len() <= 500_000;
     let num_strategies: u8 = if use_shifted { 5 } else { 4 };
     let (mut best, mut cand) = (None, base_cand.clone());
     let mut tried: Vec<Vec<f64>> = Vec::with_capacity(usize::from(num_strategies));
@@ -526,7 +534,13 @@ mod tests {
             best_min_obj: None,
             max_repair_iters: 250,
         };
-        let res = try_rounding_heuristic(&ctx_no_cut, &mut solver, true, false, &mut iters_no_cut);
+        let res = try_rounding_heuristic(
+            &ctx_no_cut,
+            &mut solver,
+            true,
+            RoundingMode::Basic,
+            &mut iters_no_cut,
+        );
         assert!(res.is_some(), "must find feasible rounded solution");
         if let Some((obj, _)) = res {
             assert!((obj - 1.0).abs() <= 1e-6);
@@ -539,7 +553,14 @@ mod tests {
             ..ctx_no_cut
         };
         assert!(
-            try_rounding_heuristic(&ctx_cut, &mut solver, true, false, &mut iters_cut).is_none()
+            try_rounding_heuristic(
+                &ctx_cut,
+                &mut solver,
+                true,
+                RoundingMode::Basic,
+                &mut iters_cut
+            )
+            .is_none()
         );
     }
 
@@ -690,8 +711,20 @@ mod tests {
             max_repair_iters: 800,
         };
         let (mut it1, mut it2) = (0u64, 0u64);
-        let res1 = try_rounding_heuristic(&ctx, &mut solver, false, true, &mut it1);
-        let res2 = try_rounding_heuristic(&ctx, &mut solver, false, true, &mut it2);
+        let res1 = try_rounding_heuristic(
+            &ctx,
+            &mut solver,
+            false,
+            RoundingMode::WithShifted,
+            &mut it1,
+        );
+        let res2 = try_rounding_heuristic(
+            &ctx,
+            &mut solver,
+            false,
+            RoundingMode::WithShifted,
+            &mut it2,
+        );
         assert_eq!(res1, res2);
         assert!(res1.is_some(), "shifted rounding must resolve x0+x1+x2=1");
         if let Some((obj, sol)) = res1 {

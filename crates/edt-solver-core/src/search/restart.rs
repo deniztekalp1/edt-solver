@@ -13,9 +13,9 @@ use crate::search::branching::{
     BranchCtx, BranchDecision, SoundBranchCtx, SoundBranchMut, select_branching_decision,
 };
 use crate::search::leaf::{debug_sol_in_node, paranoia_assert_node_not_pruned};
-use crate::search::tree_state::BoundChain;
 #[cfg(test)]
 use crate::search::tree_state::should_force_best_bound;
+use crate::search::tree_state::{BoundChain, DeductionTarget};
 pub(super) use crate::search::tree_state::{
     NodeSelectionMode, max_plunge_depth_for_mode, pop_adaptive_serial_node,
     push_adaptive_single_child, select_node_mode, within_best_bound_frontier,
@@ -261,9 +261,15 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     RestartExec::Restarted
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BranchScope {
+    Root,
+    Node,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct TreeBranchOpts {
-    pub(super) is_root: bool,
+    pub(super) scope: BranchScope,
     pub(super) parent_cutoff_tightened: bool,
     pub(super) allow_strong_branching: bool,
 }
@@ -278,9 +284,10 @@ pub(super) fn select_tree_branch_decision(
     basis: &Basis,
     opts: TreeBranchOpts,
 ) -> BranchDecision {
+    let is_root = opts.scope == BranchScope::Root;
     let use_sb = if !opts.allow_strong_branching {
         false
-    } else if opts.is_root {
+    } else if is_root {
         env.config.enable_strong_branching
     } else {
         env.config.enable_strong_branching
@@ -288,7 +295,7 @@ pub(super) fn select_tree_branch_decision(
             && st.br.sb_lp_iters <= (st.metrics.lp_iters / 4) + 6_000
     };
     let obj_cutoff = st.current_obj_cutoff(env);
-    let (node_lb, node_ub) = if opts.is_root {
+    let (node_lb, node_ub) = if is_root {
         (&st.model.root_lb[..], &st.model.root_ub[..])
     } else {
         (&st.buf.node_lb[..], &st.buf.node_ub[..])
@@ -380,6 +387,20 @@ fn push_root_branch_pair(
 }
 
 /// Seeds initial B&B children from the solved root LP with sound common deductions and certified duals.
+fn apply_root_sb_deductions(
+    env: &TreeEnv<'_>,
+    st: &mut TreeState<'_, '_>,
+    deductions: &[BoundChange],
+    dbg_in_root: bool,
+) -> bool {
+    if st.apply_sb_common_deductions(env, DeductionTarget::Root, deductions, dbg_in_root) {
+        return true;
+    }
+    st.record_pruned_node_weight(0);
+    st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+    false
+}
+
 pub(super) fn seed_root_children(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -402,7 +423,7 @@ pub(super) fn seed_root_children(
         root_primal,
         root_basis,
         TreeBranchOpts {
-            is_root: true,
+            scope: BranchScope::Root,
             parent_cutoff_tightened: false,
             allow_strong_branching: true,
         },
@@ -413,9 +434,7 @@ pub(super) fn seed_root_children(
             up_cert_dual,
             extra_deductions,
         } => {
-            if !st.apply_sb_common_deductions(env, None, &extra_deductions, true, dbg_in_root) {
-                st.record_pruned_node_weight(0);
-                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            if !apply_root_sb_deductions(env, st, &extra_deductions, dbg_in_root) {
                 return false;
             }
             push_root_branch_pair(
@@ -436,9 +455,7 @@ pub(super) fn seed_root_children(
             cert_dual,
             extra_deductions,
         } => {
-            if !st.apply_sb_common_deductions(env, None, &extra_deductions, true, dbg_in_root) {
-                st.record_pruned_node_weight(0);
-                st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
+            if !apply_root_sb_deductions(env, st, &extra_deductions, dbg_in_root) {
                 return false;
             }
             let child_dual = st
@@ -817,7 +834,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -839,11 +856,11 @@ mod tests {
         assert!(out_a.is_some() && out_b.is_some());
         if let (Some(out_a), Some(out_b)) = (out_a, out_b) {
             assert_eq!(out_a.status, SolveStatus::Optimal);
-            assert!((out_a.primal_bound.unwrap_or(0.0) - true_opt).abs() < 1e-6);
+            assert!((out_a.primal_bound(&prob).unwrap_or(0.0) - true_opt).abs() < 1e-6);
             assert!((out_a.dual_bound.unwrap_or(0.0) - true_opt).abs() < 1e-6);
             assert_eq!(out_a.nodes, out_b.nodes);
             assert_eq!(out_a.lp_iters, out_b.lp_iters);
-            assert_eq!(out_a.primal_bound, out_b.primal_bound);
+            assert_eq!(out_a.primal_bound(&prob), out_b.primal_bound(&prob));
         }
 
         let out_full = run_branch_and_bound(
@@ -855,6 +872,6 @@ mod tests {
             None,
         );
         assert_eq!(out_full.status, SolveStatus::Optimal);
-        assert!((out_full.primal_bound.unwrap_or(0.0) - true_opt).abs() < 1e-6);
+        assert!((out_full.primal_bound(&prob).unwrap_or(0.0) - true_opt).abs() < 1e-6);
     }
 }

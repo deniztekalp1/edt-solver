@@ -356,7 +356,6 @@ impl SearchMetrics {
     pub(crate) fn finish(
         mut self,
         status: SolveStatus,
-        primal_bound: Option<f64>,
         dual_bound: Option<f64>,
         solution: Option<Vec<f64>>,
         nodes: u64,
@@ -375,7 +374,6 @@ impl SearchMetrics {
         }
         SearchOutput {
             status,
-            primal_bound,
             dual_bound,
             solution,
             nodes,
@@ -417,8 +415,38 @@ impl SearchMetrics {
     {
         let (work_before, work_used, lp_iters_used, dt) = cost;
         self.heuristics_s += dt;
-        let found_feasible = sub.solution.is_some();
-        let (improved, primal_after) = match sub.solution {
+        let (solution, raw_outcome, termination, fixing_rate_pct, compact_vars, compact_nnz) =
+            match sub {
+                SubMipOutcome::Skipped {
+                    outcome,
+                    fixing_rate_pct,
+                } => (None, outcome, None, fixing_rate_pct, 0, 0),
+                SubMipOutcome::PlainFeasible { solution } => (
+                    Some(solution),
+                    HeurOutcome::FeasibleNoImprove,
+                    None,
+                    None,
+                    0,
+                    0,
+                ),
+                SubMipOutcome::Compact {
+                    solution,
+                    outcome,
+                    termination,
+                    fixing_rate_pct,
+                    compact_vars,
+                    compact_nnz,
+                } => (
+                    solution,
+                    outcome,
+                    termination,
+                    fixing_rate_pct,
+                    compact_vars,
+                    compact_nnz,
+                ),
+            };
+        let found_feasible = solution.is_some();
+        let (improved, primal_after) = match solution {
             Some((_obj, sol)) => match accept(sol) {
                 Some(new_orig) => (true, Some(new_orig)),
                 None => (false, ctx.primal_before),
@@ -428,18 +456,18 @@ impl SearchMetrics {
         let outcome = if improved {
             HeurOutcome::Improved
         } else {
-            sub.outcome
+            raw_outcome
         };
         let rec = HeurCallRecord {
-            termination: sub.termination,
+            termination,
             phase: ctx.phase,
             component: component_name.to_string(),
             work_before,
             work_used,
             lp_iters_used,
-            fixing_rate_pct: sub.fixing_rate_pct,
-            compact_vars: sub.compact_vars,
-            compact_nnz: sub.compact_nnz,
+            fixing_rate_pct,
+            compact_vars,
+            compact_nnz,
             outcome,
             primal_before: ctx.primal_before,
             primal_after,
@@ -450,7 +478,7 @@ impl SearchMetrics {
         RecordedHeurOutcome {
             improved,
             outcome,
-            fixing_rate_pct: sub.fixing_rate_pct,
+            fixing_rate_pct,
         }
     }
 }

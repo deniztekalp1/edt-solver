@@ -10,7 +10,7 @@ use crate::search::conflict_dual::{
 };
 use crate::search::conflict_trail::apply_node_bounds_trailed;
 use crate::search::fbbt::FbbtWork;
-use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
+use crate::search::fbbt_obj::{ObjBaseline, ObjPhaseOpts, ObjPropStatus, TrailMode};
 use crate::search::leaf::{IntegralLeafOutcome, LeafBounds, LeafVerifyCtx, resolve_integral_leaf};
 use crate::search::node_lp::{convert_node_outcome, solve_node_lp_with_retry};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
@@ -134,17 +134,16 @@ fn finish_worker_lp(
         (cutoff_tightened, cut_free_fallback),
         profiler,
     );
-    let cut_obs = (!cut_free_fallback)
-        .then(|| {
-            crate::search::parallel_pool::collect_worker_cut_obs(
-                &env.snap.model.lp_epoch,
-                &lp_sol,
-                bound_prune_site.is_some(),
-                env.snap.policy.track_cut_activity,
-                env.snap.policy.degenerate_slack_tol,
-            )
-        })
-        .flatten();
+    let cut_obs =
+        (!cut_free_fallback && bound_prune_site.is_none() && env.snap.policy.track_cut_activity)
+            .then(|| {
+                crate::search::parallel_pool::collect_worker_cut_obs(
+                    &env.snap.model.lp_epoch,
+                    &lp_sol,
+                    env.snap.policy.degenerate_slack_tol,
+                )
+            })
+            .flatten();
     let (mut int_orig_sol, mut extra_incumbent, mut leaf_unresolved) = (None, None, false);
     if bound_prune_site.is_none() && is_integer_feasible(&lp_sol.primal, &env.st.int_vars) {
         match eval_worker_integral_leaf(
@@ -293,7 +292,7 @@ fn propagate_worker_node_domains(
         cutoff,
         (&mut worker.node_lb, &mut worker.node_ub),
         (&s.conflicts, watches),
-        ObjPhaseOpts::full_node(lp.num_rows, true, true),
+        ObjPhaseOpts::full_node(lp.num_rows, ObjBaseline::RootTouched, TrailMode::Record),
     );
     obj_stats.calls += out.calls;
     obj_stats.tightenings += out.tightenings;

@@ -663,7 +663,7 @@ mod tests {
             cutoff_rhs: 1.0,
         });
         let mut lb = lp.col_lb.clone();
-        let mut ub = lp.col_ub.clone();
+        let mut ub = lp.col_ub;
         let out = model.sweep(
             &mip,
             cutoff,
@@ -697,7 +697,7 @@ mod tests {
             cutoff_rhs: -100.0,
         });
         let mut lb = lp.col_lb.clone();
-        let mut ub = lp.col_ub.clone();
+        let mut ub = lp.col_ub;
         let out = model.sweep(
             &mip,
             cutoff,
@@ -730,7 +730,7 @@ mod tests {
             cutoff_rhs: 4.0001,
         });
         let mut lb = lp.col_lb.clone();
-        let mut ub = lp.col_ub.clone();
+        let mut ub = lp.col_ub;
         let out = model.sweep(
             &mip,
             cutoff,
@@ -772,7 +772,7 @@ mod tests {
         );
         let model2 = ObjPropModel::build(&lp2, &lp2.col_lb, &lp2.col_ub);
         let mut lb2 = lp2.col_lb.clone();
-        let mut ub2 = lp2.col_ub.clone();
+        let mut ub2 = lp2.col_ub;
         let out_inf2 = model2.sweep(
             &mip2,
             cutoff,
@@ -871,7 +871,7 @@ mod tests {
             .collect();
         assert_incremental_matches_direct(&mip, &model, &lb, &ub, &touched_terms, 11.0);
 
-        let mut vars_inf = mip.vars.clone();
+        let mut vars_inf = mip.vars;
         vars_inf[10].lb = f64::NEG_INFINITY;
         vars_inf[10].obj = 4.0;
         let (mip_inf, lp_inf) = mk_mip(ObjSense::Minimize, 0.0, vars_inf, Vec::new());

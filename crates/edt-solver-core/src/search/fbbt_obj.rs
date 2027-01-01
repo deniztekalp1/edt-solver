@@ -58,26 +58,38 @@ pub(super) struct ObjPropOutcome {
     pub(super) tightenings: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjBaseline {
+    Full,
+    RootTouched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrailMode {
+    Ignore,
+    Record,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ObjPhaseOpts {
-    pub(super) use_root_baseline: bool,
+    pub(super) baseline: ObjBaseline,
     pub(super) can_use_root_span_break: bool,
-    pub(super) record_trail: bool,
+    pub(super) trail: TrailMode,
     pub(super) budget: PropBudget,
 }
 
 impl ObjPhaseOpts {
     #[inline]
     pub(super) fn full_root(num_rows: usize) -> Self {
-        Self::full_node(num_rows, false, false)
+        Self::full_node(num_rows, ObjBaseline::Full, TrailMode::Ignore)
     }
 
     #[inline]
-    pub(super) fn full_node(num_rows: usize, use_root_baseline: bool, record_trail: bool) -> Self {
+    pub(super) fn full_node(num_rows: usize, baseline: ObjBaseline, trail: TrailMode) -> Self {
         Self {
-            use_root_baseline,
+            baseline,
             can_use_root_span_break: true,
-            record_trail,
+            trail,
             budget: PropBudget::full(num_rows),
         }
     }
@@ -307,8 +319,7 @@ impl FbbtWork {
             calls += 1;
             self.obj_tight_buf.clear();
             let sweep_opts = ObjSweepOpts {
-                touched_from_root: opts
-                    .use_root_baseline
+                touched_from_root: (opts.baseline == ObjBaseline::RootTouched)
                     .then_some(self.touched_obj_terms.as_slice()),
                 can_use_root_span_break: opts.can_use_root_span_break,
                 max_terms: budget.max_terms,
@@ -337,18 +348,19 @@ impl FbbtWork {
                 }
             }
 
+            let record_trail = opts.trail == TrailMode::Record;
             self.enqueue_obj_tightenings(
                 (reduced, lp),
                 obj_prop,
                 (lb, ub),
-                (has_gen, opts.record_trail),
+                (has_gen, record_trail),
             );
             let q_out = self.run_queue(
                 (reduced, lp),
                 (lb, ub),
                 (store, watches),
                 &mut budget,
-                QueueOpts::with_obj(opts.record_trail, Some(obj_prop)),
+                QueueOpts::with_obj(record_trail, Some(obj_prop)),
             );
             self.finish_queue();
             if !q_out.is_feasible() {
@@ -358,7 +370,7 @@ impl FbbtWork {
         }
 
         let status = if pruned {
-            if opts.record_trail {
+            if opts.trail == TrailMode::Record {
                 self.trail.conflict = Some(FbbtConflict::ObjectiveCutoff);
             }
             self.finish_queue();
@@ -429,9 +441,9 @@ impl FbbtWork {
                         bounds,
                         (store, &mut watches),
                         ObjPhaseOpts {
-                            use_root_baseline: false,
+                            baseline: ObjBaseline::Full,
                             can_use_root_span_break: true,
-                            record_trail: false,
+                            trail: TrailMode::Ignore,
                             budget,
                         },
                     );
@@ -634,7 +646,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,
@@ -845,7 +857,7 @@ mod tests {
             None,
         );
         assert_eq!(out_a.status, SolveStatus::Optimal);
-        assert!((out_a.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((out_a.primal_bound(&prob).unwrap_or(0.0) - 2.0).abs() < 1e-6);
 
         let dbg_tied = DebugSolution::new(vec![0.0, 1.0, 1.0, 0.0], 1e-6);
         let mut trace = TraceLog::default();
@@ -1051,14 +1063,19 @@ mod tests {
         assert_eq!(out_2b.status, SolveStatus::Optimal);
         assert_eq!(out_off.status, SolveStatus::Optimal);
         assert!(
-            (out_1t.primal_bound.unwrap_or(0.0) - out_2a.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+            (out_1t.primal_bound(&prob).unwrap_or(0.0) - out_2a.primal_bound(&prob).unwrap_or(0.0))
+                .abs()
+                < 1e-6
         );
         assert!(
-            (out_1t.primal_bound.unwrap_or(0.0) - out_off.primal_bound.unwrap_or(0.0)).abs() < 1e-6
+            (out_1t.primal_bound(&prob).unwrap_or(0.0)
+                - out_off.primal_bound(&prob).unwrap_or(0.0))
+            .abs()
+                < 1e-6
         );
         assert_eq!(out_2a.nodes, out_2b.nodes);
         assert_eq!(out_2a.lp_iters, out_2b.lp_iters);
-        assert_eq!(out_2a.primal_bound, out_2b.primal_bound);
+        assert_eq!(out_2a.primal_bound(&prob), out_2b.primal_bound(&prob));
         assert_eq!(out_2a.dual_bound, out_2b.dual_bound);
         assert_eq!(
             out_2a.telemetry.search.obj_prop_calls,
@@ -1139,6 +1156,6 @@ mod tests {
         assert!(st.prop.obj_prop.root_proven_optimal);
         let final_out = st.finish();
         assert_eq!(final_out.status, SolveStatus::Optimal);
-        assert!((final_out.primal_bound.unwrap_or(0.0) - 2.0).abs() < 1e-6);
+        assert!((final_out.primal_bound(&prob).unwrap_or(0.0) - 2.0).abs() < 1e-6);
     }
 }

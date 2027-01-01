@@ -399,7 +399,7 @@ fn build_multi_node_base_mip() -> MipProblem {
             sense: RowSense::Ge,
             lhs: 4.0,
             rhs: f64::INFINITY,
-            cols: all_bin.clone(),
+            cols: all_bin,
             vals: vec![1.0; 14],
         },
         ConstraintRow {

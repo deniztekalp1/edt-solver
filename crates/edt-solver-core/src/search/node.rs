@@ -10,13 +10,14 @@ use crate::search::leaf::{
     paranoia_assert_node_not_pruned, paranoia_check_node_bounds, resolve_integral_leaf,
 };
 use crate::search::node_lp::{
-    SerialPop, build_node_lp_config, handle_serial_fbbt_infeasible, handle_serial_lp_infeasible,
-    lp_bound_prune_site, pop_next_serial_node, push_serial_domain_fixed, record_serial_bound_prune,
-    record_serial_infeas_prune, serial_lp_stop_reason, solve_serial_node_lp,
+    FbbtInfeasAction, SerialPop, build_node_lp_config, handle_serial_fbbt_infeasible,
+    handle_serial_lp_infeasible, lp_bound_prune_site, pop_next_serial_node,
+    push_serial_domain_fixed, record_serial_bound_prune, record_serial_infeas_prune,
+    serial_lp_stop_reason, solve_serial_node_lp,
 };
-use crate::search::plunge_cache::{DomainProp, NodeBoundsInit, PropStateSnap};
+use crate::search::plunge_cache::{DomainProp, NodeBoundsInit, PropSnapFlags, PropStateSnap};
 use crate::search::restart::{
-    TreeBranchOpts, push_serial_branch_children, select_tree_branch_decision,
+    BranchScope, TreeBranchOpts, push_serial_branch_children, select_tree_branch_decision,
 };
 use crate::search::root_heuristics::run_serial_node_heuristics;
 use crate::search::submip::try_serial_local_rc_fix;
@@ -77,12 +78,27 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
             DomainProp::Feasible {
                 cutoff_tightened,
                 obj_at_fixpoint,
-            } => st.capture_prop_snap(cutoff_tightened, obj_at_fixpoint),
+            } => st.capture_prop_snap(PropSnapFlags {
+                cutoff_tightened,
+                obj_at_fixpoint,
+            }),
             DomainProp::FbbtInfeasible => {
-                return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, true);
+                return handle_serial_fbbt_infeasible(
+                    env,
+                    st,
+                    &node,
+                    dbg_in_node,
+                    FbbtInfeasAction::LearnConflict,
+                );
             }
             DomainProp::SymmetryPruned => {
-                return handle_serial_fbbt_infeasible(env, st, &node, dbg_in_node, false);
+                return handle_serial_fbbt_infeasible(
+                    env,
+                    st,
+                    &node,
+                    dbg_in_node,
+                    FbbtInfeasAction::PruneOnly,
+                );
             }
             DomainProp::CutoffPruned => {
                 paranoia_assert_node_not_pruned(dbg_in_node, "node_obj_cutoff_pruned");
@@ -502,7 +518,7 @@ fn branch_serial_node(
         primal,
         &child_basis,
         TreeBranchOpts {
-            is_root: false,
+            scope: BranchScope::Node,
             parent_cutoff_tightened: ctx.prop_snap.cutoff_tightened,
             allow_strong_branching: !ctx.cut_free_fallback,
         },

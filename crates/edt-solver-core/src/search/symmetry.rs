@@ -1058,7 +1058,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -1076,7 +1076,7 @@ mod tests {
         };
         let out = run_branch_and_bound(&sp, &cfg, None, Budget::unbounded(), Vec::new(), None);
         assert_eq!(out.status, SolveStatus::Optimal);
-        assert!((out.primal_bound.unwrap_or(0.0) - brute_best).abs() < 1e-6);
+        assert!((out.primal_bound(&prob).unwrap_or(0.0) - brute_best).abs() < 1e-6);
     }
 
     #[test]
@@ -1097,7 +1097,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -1170,7 +1170,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,
@@ -1195,7 +1195,7 @@ mod tests {
             None,
         );
         assert_eq!(out.status, SolveStatus::Optimal);
-        assert!((out.primal_bound.unwrap_or(0.0) - (-13.0)).abs() < 1e-6);
+        assert!((out.primal_bound(&prob).unwrap_or(0.0) - (-13.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -1404,7 +1404,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,
@@ -1424,7 +1424,7 @@ mod tests {
             let out =
                 run_branch_and_bound(&sp, &cfg, maybe_dbg, Budget::unbounded(), Vec::new(), None);
             assert_eq!(out.status, SolveStatus::Optimal);
-            assert!((out.primal_bound.unwrap_or(0.0) - (-2.0)).abs() < 1e-6);
+            assert!((out.primal_bound(&prob).unwrap_or(0.0) - (-2.0)).abs() < 1e-6);
         }
     }
 }

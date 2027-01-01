@@ -3,7 +3,7 @@
 use super::rins_two_round::run_root_rins_two_round;
 use crate::index::NodeId;
 use crate::search::diving::{DiveMode, try_diving_heuristic, try_rins_dive};
-use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
+use crate::search::heuristics::{HeurCtx, RoundingMode, try_rounding_heuristic};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_local_mip::{
     dispatch_feas_jump, run_root_1opt_polish, run_root_2opt_swap_polish, run_root_local_mip_capped,
@@ -196,7 +196,9 @@ pub(super) fn run_pre_cut_heuristics(
             best_min_snap,
             round_cap,
         ),
-        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, true, iters),
+        |ctx, solver, iters| {
+            try_rounding_heuristic(ctx, solver, has_cont, RoundingMode::WithShifted, iters)
+        },
     );
     let cur_min_dual = iter.root_sol.safe_dual_bound.map_or_else(
         || to_min_obj(env.orig_problem.obj_sense, iter.root_sol.obj_value) - 1e-6,
@@ -619,7 +621,9 @@ pub(super) fn dispatch(
             before,
             round.min(total),
         ),
-        |ctx, solver, iters| try_rounding_heuristic(ctx, solver, cont, true, iters),
+        |ctx, solver, iters| {
+            try_rounding_heuristic(ctx, solver, cont, RoundingMode::WithShifted, iters)
+        },
     );
     if stalled(iter.aux.initial_incumbent, st.inc.verified_min_obj()) {
         run_root_rins_two_round(env, st, iter, restart, deadline);
