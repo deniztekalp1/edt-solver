@@ -51,7 +51,6 @@ mod parallel;
 mod parallel_pool;
 mod plunge_cache;
 pub mod polish;
-mod replay;
 mod restart;
 pub mod rins_two_round;
 mod root;
@@ -99,12 +98,11 @@ mod worker;
 pub use crate::search::types::{CutHook, CutHookArgs, SearchConfig, SearchOutput, SearchProblem};
 
 use crate::budget::Budget;
-use crate::cuts::{CutScope, RootCutCache, ShadowCutPool};
+use crate::cuts::{CutScope, RootCutCache};
 use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
-use crate::replay_trace::{ReplayHeader, ReplayRecorder};
 use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{ConflictPool, ConflictWorkspace, WatchState};
 use crate::search::fbbt::FbbtWork;
@@ -117,7 +115,6 @@ use crate::search::obj_prop::ObjPropModel;
 use crate::search::parallel::run_parallel_batch_step;
 use crate::search::parallel_pool::ParallelTreePool;
 use crate::search::plunge_cache::PlungeCacheState;
-use crate::search::replay::init_replay_state;
 use crate::search::restart::{
     RestartExec, RestartState, maybe_run_search_restart, seed_root_children,
 };
@@ -219,10 +216,6 @@ struct TreeState<'a, 'b> {
     last_log_nodes: u64,
     next_par_rins_nodes: u64,
     heur: InTreeHeurState,
-    replay: Option<ReplayRecorder>,
-    replay_base_lb: Vec<f64>,
-    replay_base_ub: Vec<f64>,
-    shadow: Option<ShadowCutPool>,
     cut_cache: RootCutCache,
     tree_cuts: TreeCutManageState,
     lp_bounds_scope: CutScope,
@@ -301,12 +294,9 @@ impl<'a, 'b> TreeState<'a, 'b> {
         num_workers: usize,
         pool_enabled: bool,
         trace: &'a mut TraceLog<'b>,
-        replay_header: Option<ReplayHeader>,
     ) -> (Self, Vec<f64>, Arc<Basis>, f64) {
         let n = ready.reduced.num_vars();
         let (root_lb, root_ub) = (ready.lp.col_lb.clone(), ready.lp.col_ub.clone());
-        let (replay, replay_base_lb, replay_base_ub) =
-            init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
         let (heur, restart, lp_bounds_scope, obj_prop) = Self::init_root_components(
@@ -385,10 +375,6 @@ impl<'a, 'b> TreeState<'a, 'b> {
             last_log_nodes: 0,
             next_par_rins_nodes: 256,
             heur,
-            replay,
-            replay_base_lb,
-            replay_base_ub,
-            shadow: ready.shadow,
             cut_cache: ready.cut_cache,
             tree_cuts,
             lp_bounds_scope,
@@ -409,12 +395,8 @@ impl<'a, 'b> TreeState<'a, 'b> {
             .lp
             .merge(&self.lp_solver.take_telemetry());
         self.metrics.telemetry.cut_pool = self.cut_cache.pool.stats();
-        if let Some(shadow) = self.shadow.take() {
-            self.metrics.telemetry.shadow_cuts = Some(shadow.into_report());
-        }
-        let replay_trace = self.replay.take().map(ReplayRecorder::finish);
 
-        let mut out = if !self.incomplete
+        if !self.incomplete
             && !self.worker_failed
             && self.active_plunge.is_none()
             && self.carried_plunge_count() == 0
@@ -452,9 +434,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
                 self.nodes_processed,
                 self.trace.events(),
             )
-        };
-        out.replay_trace = replay_trace;
-        out
+        }
     }
 }
 
@@ -468,30 +448,9 @@ pub fn run_branch_and_bound(
     trace: Vec<TraceEvent>,
     cut_hook: Option<CutHook<'_>>,
 ) -> SearchOutput {
-    run_branch_and_bound_with_replay(prob, config, debug_sol, budget, trace, cut_hook, None)
-}
-
-/// Runs exact Branch-and-Bound with optional opt-in counterfactual replay trace recording.
-#[must_use]
-pub fn run_branch_and_bound_with_replay(
-    prob: &SearchProblem<'_>,
-    config: &SearchConfig,
-    debug_sol: Option<&DebugSolution>,
-    budget: Budget,
-    trace: Vec<TraceEvent>,
-    cut_hook: Option<CutHook<'_>>,
-    replay_header: Option<ReplayHeader>,
-) -> SearchOutput {
     let mut trace_log = TraceLog::from_events(trace);
-    let mut out = run_branch_and_bound_with_trace(
-        prob,
-        config,
-        debug_sol,
-        budget,
-        &mut trace_log,
-        cut_hook,
-        replay_header,
-    );
+    let mut out =
+        run_branch_and_bound_with_trace(prob, config, debug_sol, budget, &mut trace_log, cut_hook);
     out.trace = trace_log.into_events();
     out
 }
@@ -505,7 +464,6 @@ pub fn run_branch_and_bound_with_trace(
     budget: Budget,
     trace: &mut TraceLog<'_>,
     mut cut_hook: Option<CutHook<'_>>,
-    mut replay_header: Option<ReplayHeader>,
 ) -> SearchOutput {
     let obj_is_integral = is_objective_integral(prob.orig);
     let obj_lattice = detect_exact_obj_lattice(prob.orig);
@@ -528,9 +486,6 @@ pub fn run_branch_and_bound_with_trace(
         let mut ready = match root_out {
             RootOutcome::Finished(mut out) => {
                 out.nodes = out.nodes.saturating_add(carried_nodes);
-                out.replay_trace = replay_header
-                    .take()
-                    .map(|h| ReplayRecorder::new(h).finish());
                 return *out;
             }
             RootOutcome::Ready(r) => *r,
@@ -557,7 +512,6 @@ pub fn run_branch_and_bound_with_trace(
                 .toggles
                 .is_enabled(crate::toggles::Component::CutPool),
             trace,
-            replay_header.take(),
         );
         st.nodes_processed = st.nodes_processed.saturating_add(carried_nodes);
 
@@ -695,7 +649,6 @@ mod tests {
                 allow_submip: false,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
-                shadow_cut_pool: false,
                 initial_primal_cutoff: None,
             };
             let sp = SearchProblem {
@@ -795,7 +748,6 @@ mod tests {
                     allow_submip: false,
                     toggles: SolverToggles::default(),
                     lp_method: crate::lp::LpMethod::Auto,
-                    shadow_cut_pool: false,
                     initial_primal_cutoff: None,
                 };
                 let sp = SearchProblem {
@@ -843,7 +795,6 @@ mod tests {
                 allow_submip: true,
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
-                shadow_cut_pool: false,
                 initial_primal_cutoff: None,
             };
             let sp = SearchProblem {
@@ -939,7 +890,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -965,7 +915,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace);
         Some((prob, st))
     }
 
@@ -1207,7 +1157,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let out_partial = run_branch_and_bound(

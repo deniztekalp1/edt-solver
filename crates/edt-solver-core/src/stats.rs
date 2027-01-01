@@ -252,56 +252,6 @@ pub use crate::stats_telemetry::{
     compute_primal_dual_integral, compute_primal_dual_work_integral,
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ShadowDepthStats {
-    pub vertices_scanned: u64,
-    pub vertices_with_viol: u64,
-    pub total_viols: u64,
-    pub mean_max_efficacy: f64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ShadowFamilyStats {
-    pub stored: u64,
-    pub reused_distinct: u64,
-    pub total_viols: u64,
-    pub mean_nnz: f64,
-    pub mean_efficacy: f64,
-}
-
-/// Read-only shadow cut pool study summary (emitted only when `--shadow-cut-pool` is enabled).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ShadowCutReport {
-    pub stored_unselected: u64,
-    pub stored_retired: u64,
-    pub dedup_dropped: u64,
-    pub cap_dropped: u64,
-    pub model_resets: u64,
-    pub peak_cuts: usize,
-    pub peak_nnz: usize,
-    pub mean_density_nnz: f64,
-    pub vertices_scanned: u64,
-    pub scan_nnz_touched: u64,
-    pub scan_time_s: f64,
-    pub reused_distinct_total: u64,
-    pub reused_distinct_retired: u64,
-    pub reused_distinct_unselected: u64,
-    pub cuts_for_80pct_viols: usize,
-    pub cuts_for_95pct_viols: usize,
-    pub reuse_dist_p50: Option<u64>,
-    pub reuse_dist_p90: Option<u64>,
-    pub reuse_dist_max: Option<u64>,
-    pub by_depth: BTreeMap<String, ShadowDepthStats>,
-    pub by_family: BTreeMap<String, ShadowFamilyStats>,
-    pub simulated_epoch_changes: BTreeMap<String, u64>,
-    pub isolated_probes: u64,
-    pub isolated_probes_with_gain: u64,
-    pub isolated_probes_infeasible: u64,
-    pub isolated_mean_bound_gain: f64,
-    pub isolated_max_bound_gain: f64,
-    pub isolated_mean_probe_iters: f64,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CutPoolTelemetry {
     #[serde(default)]
@@ -415,8 +365,6 @@ pub struct SubsystemTelemetry {
     pub search: SearchTelemetry,
     #[serde(default)]
     pub profiler: BTreeMap<String, ComponentProfile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shadow_cuts: Option<ShadowCutReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rins_two_round: Vec<crate::search::rins_two_round::RinsRoundDiag>,
 }
@@ -912,7 +860,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {

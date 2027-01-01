@@ -675,7 +675,6 @@ mod tests {
             allow_submip: false,
             toggles,
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -736,7 +735,7 @@ mod tests {
             effective_node_limit: None,
             num_workers: 1,
         };
-        let (st, rp, rb, ro) = TreeState::from_root(*ready, 1, true, trace, None);
+        let (st, rp, rb, ro) = TreeState::from_root(*ready, 1, true, trace);
         Some((env, st, rp, rb, ro))
     }
 

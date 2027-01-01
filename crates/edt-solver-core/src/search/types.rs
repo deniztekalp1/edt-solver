@@ -1,6 +1,6 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
-use crate::cuts::{CutId, RootCutCache, RoundHeurHook, ShadowCutPool};
+use crate::cuts::{CutId, RootCutCache, RoundHeurHook};
 use crate::index::NodeId;
 use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis, ReusableLp};
 use crate::paranoia::DebugSolution;
@@ -10,7 +10,6 @@ use crate::profiler::ComponentProfiler;
 pub use crate::reformulate::{
     ObjLattice, certified_lattice_optimal, detect_exact_obj_lattice, round_min_dual_to_lattice,
 };
-use crate::replay_trace::ReplayTrace;
 use crate::search::bound_chain::BoundChain;
 use crate::search::root_dual_archive::RootDualArchive;
 pub(super) use crate::search::telemetry::IncumbentTracker;
@@ -50,8 +49,6 @@ pub struct SearchConfig {
     pub toggles: SolverToggles,
     /// Root LP algorithm selection policy.
     pub lp_method: LpMethod,
-    /// Opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
-    pub shadow_cut_pool: bool,
     /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
     pub initial_primal_cutoff: Option<f64>,
 }
@@ -72,7 +69,6 @@ pub struct SearchOutput {
     pub search_s: f64,
     pub trace: Vec<TraceEvent>,
     pub telemetry: SubsystemTelemetry,
-    pub replay_trace: Option<ReplayTrace>,
 }
 
 /// Arguments passed to a root cutting-plane [`CutHook`].
@@ -91,7 +87,6 @@ pub struct CutHookArgs<'a, 'b> {
     pub primal_orig: Option<f64>,
     pub is_secondary_pass: bool,
     pub cut_budget_frac: Option<f64>,
-    pub shadow: Option<&'a mut ShadowCutPool>,
     pub final_lp: &'a mut Option<ReusableLp>,
     pub cut_cache: &'a mut RootCutCache,
     pub(crate) dual_archive: &'a mut RootDualArchive,

@@ -349,7 +349,6 @@ pub(super) fn invoke_root_cuts_with_inter_heur(
             1 => Some(0.75),
             _ => Some(0.50),
         },
-        shadow: st.shadow.as_mut(),
         final_lp,
         cut_cache: &mut st.cut_cache,
         dual_archive: &mut st.dual_archive,

@@ -99,31 +99,10 @@ pub(crate) fn write_json_atomic(target: &Path, stats: &SolveStats) -> Result<(),
 
 pub(crate) fn write_diagnostic_outputs(
     json_out: Option<&Path>,
-    replay_trace: Option<&Path>,
     output: &SolveOutput,
 ) -> Result<(), String> {
     if let Some(json_path) = json_out {
         write_json_atomic(json_path, &output.stats)?;
-    }
-
-    if let Some(replay_path) = replay_trace {
-        let trace = output
-            .replay_trace
-            .as_ref()
-            .ok_or_else(|| "missing replay trace output".to_string())?;
-        let mut writer = BufWriter::new(
-            File::create(replay_path)
-                .map_err(|e| format!("failed to create --replay-trace: {e}"))?,
-        );
-        for rec in &trace.records {
-            let line = serde_json::to_string(rec)
-                .map_err(|e| format!("failed to serialize replay record: {e}"))?;
-            writeln!(writer, "{line}")
-                .map_err(|e| format!("failed to write replay record: {e}"))?;
-        }
-        writer
-            .flush()
-            .map_err(|e| format!("failed to flush --replay-trace: {e}"))?;
     }
     Ok(())
 }

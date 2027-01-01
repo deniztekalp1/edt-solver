@@ -59,7 +59,6 @@ pub(super) fn prepare_root_cut_precomp(
         target.cache,
         orig_num_rows,
         pool_enabled,
-        pctx.shadow.as_deref_mut(),
     );
     let pre_mark = ProfileMark::start();
     let pre_opt = target.cache.take_or_build_precomp(
@@ -303,9 +302,6 @@ pub(super) fn separate_and_apply_round(
 
     let (selected_idx, selected_mask) =
         select_fair_orthogonal_indices(&candidates, &scores, budget, &mut pre.cos_work);
-    if let Some(shadow) = pctx.shadow.as_deref_mut() {
-        shadow.record_unselected(&candidates, &selected_mask);
-    }
     crate::work::add((candidates.len() * 8 + selected_idx.len() * 16) as u64);
     let applied = if selected_idx.is_empty() {
         target.cache.pool.clear_selected_pins();

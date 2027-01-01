@@ -23,7 +23,6 @@ mod mcf_graph;
 mod parallel_sep;
 mod pool;
 mod root_loop;
-pub mod shadow;
 pub mod store;
 mod store_match;
 pub(crate) mod tree_sep;
@@ -31,7 +30,6 @@ mod vub;
 mod zero_half;
 
 pub(crate) use root_loop::{CutLoopProfileCtx, run_root_cut_loop_profiled};
-pub use shadow::ShadowCutPool;
 pub use store::{GlobalCutPool, StoredCut};
 pub use tree_sep::{CutRowObs, observe_lp_cut_activity};
 
@@ -502,7 +500,6 @@ pub fn run_root_cut_loop(
         best_root_cut_obj: &mut best_root_cut_obj,
         trace: None,
         primal_orig: None,
-        shadow: None,
         final_lp: None,
         dual_archive: None,
         model_generation: 0,
@@ -1278,7 +1275,6 @@ mod tests {
                     retain_in_pool: true,
                 },
                 None,
-                None,
             )
             .dropped,
             0
@@ -1299,7 +1295,6 @@ mod tests {
                     protect_degenerate: true,
                     retain_in_pool: true,
                 },
-                None,
                 None,
             )
             .dropped,
@@ -2310,7 +2305,6 @@ mod tests {
             best_root_cut_obj: &mut best_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: None,
             dual_archive: None,
             model_generation: 0,
@@ -2475,7 +2469,6 @@ mod tests {
             best_root_cut_obj: &mut best_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: Some(&mut final_lp),
             dual_archive: None,
             model_generation: 0,
@@ -2549,7 +2542,6 @@ mod tests {
                 protect_degenerate: false,
                 retain_in_pool: true,
             },
-            None,
             Some(&mut sol.row_duals),
         );
         assert_eq!(purge.dropped, 1);
@@ -2628,7 +2620,6 @@ mod tests {
             best_root_cut_obj: &mut best_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: None,
             dual_archive: None,
             model_generation: 0,
@@ -2731,7 +2722,6 @@ mod tests {
             best_root_cut_obj: &mut best_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: None,
             dual_archive: None,
             model_generation: 0,

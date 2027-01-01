@@ -2,7 +2,7 @@
 
 use crate::budget::{Budget, Timer};
 use crate::conflict_graph::BinaryConflictGraph;
-use crate::cuts::{RootCutCache, ShadowCutPool};
+use crate::cuts::RootCutCache;
 use crate::lp::{DualSimplexSolver, LpProblem, LpSolution, LpStatus};
 use crate::paranoia::DebugSolution;
 use crate::presolve::{BlockProjectionCertData, PresolveMap};
@@ -61,7 +61,6 @@ pub(super) struct RootReady {
     pub(super) metrics: SearchMetrics,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
-    pub(super) shadow: Option<ShadowCutPool>,
     pub(super) cut_cache: RootCutCache,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) rins_fix_adapter: FixRateAdapter,
@@ -99,7 +98,6 @@ impl RootReady {
             metrics: st.metrics,
             debug_sol: st.debug_sol,
             root_rc_fixed_any: st.root_rc_fixed_any,
-            shadow: st.shadow,
             cut_cache: st.cut_cache,
             conflict_graph: st.conflict_graph,
             rins_fix_adapter: st.rins_fix_adapter,
@@ -142,7 +140,6 @@ pub(super) struct RootState<'a, 'b> {
     pub(super) best_root_cut_obj: f64,
     pub(super) debug_sol: Option<DebugSolution>,
     pub(super) root_rc_fixed_any: bool,
-    pub(super) shadow: Option<ShadowCutPool>,
     pub(super) model_generation: u64,
     pub(super) cut_cache: RootCutCache,
     pub(super) dual_archive: RootDualArchive,
@@ -285,7 +282,6 @@ fn init_root_state<'a, 'b>(
         best_root_cut_obj: f64::NEG_INFINITY,
         debug_sol: env.debug_sol.cloned(),
         root_rc_fixed_any: false,
-        shadow: env.config.shadow_cut_pool.then(ShadowCutPool::new),
         model_generation: 0,
         cut_cache: RootCutCache::default(),
         dual_archive: RootDualArchive::new(env.config.toggles.is_enabled(Component::MultiDualRc)),
@@ -335,18 +331,16 @@ fn run_root_restart_loop(
     mut restart_idx: u32,
     cut_hook: &mut Option<CutHook<'_>>,
 ) -> RootOutcome {
-    let finish_root =
-        |shadow: Option<ShadowCutPool>, final_cols: usize, mut out: Box<SearchOutput>| {
-            out.telemetry.shadow_cuts = shadow.map(ShadowCutPool::into_report);
-            out.telemetry.search.root_final_cols = Some(final_cols);
-            RootOutcome::Finished(out)
-        };
+    let finish_root = |final_cols: usize, mut out: Box<SearchOutput>| {
+        out.telemetry.search.root_final_cols = Some(final_cols);
+        RootOutcome::Finished(out)
+    };
 
     loop {
         let iter_work0 = crate::work::current();
         let mut iter = match solve_root_lp_phase(env, &mut st, restart_idx) {
             Ok(d) => d,
-            Err(out) => return finish_root(st.shadow, st.reduced.num_vars(), out),
+            Err(out) => return finish_root(st.reduced.num_vars(), out),
         };
         if restart_idx == 0 {
             st.root_reduction_work_cap = Some(root_reduction_total_work_cap(
@@ -363,7 +357,7 @@ fn run_root_restart_loop(
             && !st.root_bound_fathoms()
             && let Some(early) = run_root_assignment_pricing(env, &mut st, &iter)
         {
-            return finish_root(st.shadow, st.reduced.num_vars(), early);
+            return finish_root(st.reduced.num_vars(), early);
         }
 
         crate::search::central_round::run_central_rounding_phase(
@@ -378,13 +372,13 @@ fn run_root_restart_loop(
             .merge(&iter.lean_solver.take_telemetry());
 
         if let Some(early) = apply_root_cuts_phase(env, &mut st, &mut iter, restart_idx, cut_hook) {
-            return finish_root(st.shadow, st.reduced.num_vars(), early);
+            return finish_root(st.reduced.num_vars(), early);
         }
 
         record_post_cut_root_bound(env, &mut st, &iter, restart_idx);
         if st.is_certified_root_optimal() {
             let out = st.finish_root_bound_closed(&iter.lp, env.budget, true);
-            return finish_root(st.shadow, st.reduced.num_vars(), out);
+            return finish_root(st.reduced.num_vars(), out);
         }
 
         if env.config.enable_heuristics {
@@ -393,14 +387,14 @@ fn run_root_restart_loop(
 
         if st.root_bound_fathoms() {
             let out = st.finish_root_bound_closed(&iter.lp, env.budget, false);
-            return finish_root(st.shadow, st.reduced.num_vars(), out);
+            return finish_root(st.reduced.num_vars(), out);
         }
 
         let mut fbbt = FbbtWork::new(iter.lp.num_rows);
         let rc_counts =
             match run_root_rc_fix_loop(env, &mut st, &mut iter, &mut fbbt, restart_idx, cut_hook) {
                 Ok(counts) => counts,
-                Err(out) => return finish_root(st.shadow, st.reduced.num_vars(), out),
+                Err(out) => return finish_root(st.reduced.num_vars(), out),
             };
         st.root_rc_fixed_any |= rc_counts.all_fixed > 0 || rc_counts.bounds_tightened > 0;
         if restart_idx > 0 {
@@ -420,7 +414,7 @@ fn run_root_restart_loop(
                 st.metrics.telemetry.search.root_restarts += 1;
             }
             RestartAction::Finished(out) => {
-                return finish_root(st.shadow, st.reduced.num_vars(), out);
+                return finish_root(st.reduced.num_vars(), out);
             }
             RestartAction::Proceed => {
                 st.metrics.telemetry.search.root_final_cols = Some(st.reduced.num_vars());
@@ -670,7 +664,6 @@ mod tests {
             allow_submip: false,
             toggles,
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: cutoff,
         }
     }

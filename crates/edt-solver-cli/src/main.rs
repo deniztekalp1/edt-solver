@@ -1,7 +1,7 @@
-//! Command-line interface for the MIP solver (`solve`, `inspect`, `check`, `lp`, `gpu-bench`).
+//! Command-line interface for the MIP solver (`solve`, `inspect`, `check`, `lp`).
 //!
 //! Exit codes:
-//! - `0`: Optimal/infeasible/unbounded proven, or `inspect`/`check`/`gpu-bench` succeeded.
+//! - `0`: Optimal/infeasible/unbounded proven, or `inspect`/`check` succeeded.
 //! - `2`: Hit time, node, LP iteration, or work limit without proving optimality.
 //! - `3`: Solver terminated with `Unknown` status.
 //! - `10`: Verification failure, parse error, or I/O error.
@@ -9,20 +9,16 @@
 mod outputs;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use edt_solver_core::budget::{Budget, Timer};
-use edt_solver_core::gpu::{GpuBackend, GpuPrimalConfig, run_batched_primal_search};
+use edt_solver_core::budget::Timer;
 use edt_solver_core::lp::{
-    LpConfig, LpMethod, LpProblem, LpStatus, ScaledLpModel, solve_lp,
-    solve_lp_barrier_with_crossover,
+    LpConfig, LpMethod, LpProblem, LpStatus, solve_lp, solve_lp_barrier_with_crossover,
 };
 use edt_solver_core::paranoia::DebugSolution;
-use edt_solver_core::presolve::{PresolveStatus, presolve_mip_with_budget};
-use edt_solver_core::replay_trace::{DEFAULT_REPLAY_TRACE_MAX_BYTES, ReplayTraceConfig};
 use edt_solver_core::solve::{SolveConfig, solve_mip_with_trace_sink};
 use edt_solver_core::stats::{SolveStatus, TraceEvent};
 use edt_solver_core::toggles::SolverToggles;
 use edt_solver_mps::read_mps_file;
-use edt_solver_verify::{CheckTolerances, check_solution, read_sol_file, write_sol_file};
+use edt_solver_verify::{CheckTolerances, check_solution, read_sol_file};
 use outputs::{
     LiveTraceWriter, install_interrupt_handler, verify_and_write_solution, write_diagnostic_outputs,
 };
@@ -72,7 +68,6 @@ fn parse_primal_cutoff(raw: &str) -> Result<f64, String> {
 }
 
 #[derive(Debug, Args)]
-#[allow(clippy::struct_excessive_bools)]
 struct SolveArgs {
     /// Path to the input `.mps` or `.mps.gz` problem file.
     mps: PathBuf,
@@ -112,30 +107,18 @@ struct SolveArgs {
     /// Live heartbeat interval in seconds when `--trace-jsonl` is enabled (0 disables; default 2.0).
     #[arg(long, value_parser = parse_heartbeat_s)]
     heartbeat_s: Option<f64>,
-    /// Write opt-in versioned, byte-bounded counterfactual replay trace JSONL.
-    #[arg(long)]
-    replay_trace: Option<PathBuf>,
-    /// Explicit serialized byte budget for `--replay-trace`.
-    #[arg(long, default_value_t = DEFAULT_REPLAY_TRACE_MAX_BYTES)]
-    replay_trace_max_bytes: usize,
     /// Known reference `.sol` file checked live under `--features paranoia`.
     #[arg(long)]
     debug_solution: Option<PathBuf>,
     /// Suppress stdout progress lines.
     #[arg(long)]
     quiet: bool,
-    /// Run a deterministic pre-search batched GPU primal epoch (CPU fallback if built without `--features gpu`).
-    #[arg(long)]
-    gpu: bool,
     /// Stop after presolve without running LP or B&B search.
     #[arg(long)]
     presolve_only: bool,
     /// Root LP algorithm (`auto`, `dual`, or `barrier`).
     #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
     lp_method: LpMethodArg,
-    /// Opt-in read-only shadow cut pool study (retains unselected/retired cuts and emits telemetry).
-    #[arg(long)]
-    shadow_cut_pool: bool,
     /// Opt-in oracle primal cutoff in original objective space (prunes worse branches without emitting a fake .sol).
     #[arg(long, allow_hyphen_values = true, value_parser = parse_primal_cutoff)]
     primal_cutoff: Option<f64>,
@@ -156,47 +139,6 @@ impl From<LpMethodArg> for LpMethod {
             LpMethodArg::Barrier => Self::Barrier,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum BackendArg {
-    Auto,
-    Gpu,
-    Cpu,
-}
-
-impl From<BackendArg> for GpuBackend {
-    fn from(value: BackendArg) -> Self {
-        match value {
-            BackendArg::Auto => Self::Auto,
-            BackendArg::Gpu => Self::MetalGpu,
-            BackendArg::Cpu => Self::CpuReference,
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-struct GpuBenchArgs {
-    /// Path to the input `.mps` or `.mps.gz` problem file.
-    mps: PathBuf,
-    /// Number of parallel seeded trajectories to execute in a single batch.
-    #[arg(long, default_value_t = 256)]
-    trajectories: u32,
-    /// Number of local-search steps per trajectory.
-    #[arg(long, default_value_t = 120)]
-    steps: u32,
-    /// Fixed RNG seed for deterministic trajectory initialization and search.
-    #[arg(long, default_value_t = 42)]
-    seed: u64,
-    /// Execution backend (`auto`, `gpu`, or `cpu`).
-    #[arg(long, value_enum, default_value_t = BackendArg::Auto)]
-    backend: BackendArg,
-    /// Emit machine-readable JSON instead of a human text summary.
-    #[arg(long)]
-    json: bool,
-    /// Optional path to write the best verified primal solution in MIPLIB `.sol` format.
-    #[arg(long)]
-    sol_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -235,8 +177,6 @@ enum Command {
         #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
         lp_method: LpMethodArg,
     },
-    /// Benchmark batched primal Feasibility Jump on Apple Metal GPU vs CPU reference.
-    GpuBench(GpuBenchArgs),
 }
 
 fn main() -> ExitCode {
@@ -267,7 +207,6 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             seed,
             lp_method,
         } => run_lp(&mps, time_limit, seed, lp_method.into()),
-        Command::GpuBench(args) => run_gpu_bench(&args),
     }
 }
 
@@ -293,12 +232,6 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         SolverToggles::from_disable_csv,
     )?;
 
-    if args.gpu && !args.quiet && !cfg!(feature = "gpu") {
-        eprintln!(
-            "info: --gpu requested on build without `--features gpu`; using deterministic CPU multi-trajectory fallback"
-        );
-    }
-
     let config = SolveConfig {
         time_limit_s: args.time_limit,
         threads: args.threads.max(1),
@@ -310,14 +243,9 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         clock_scale: 1.0,
         debug_solution: debug_sol,
         verbose: !args.quiet,
-        enable_gpu: args.gpu,
         presolve_only: args.presolve_only,
         toggles,
         lp_method: args.lp_method.into(),
-        replay_trace: args.replay_trace.is_some().then_some(ReplayTraceConfig {
-            max_bytes: args.replay_trace_max_bytes,
-        }),
-        shadow_cut_pool: args.shadow_cut_pool,
         initial_primal_cutoff: args.primal_cutoff,
     };
 
@@ -346,11 +274,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
     output.stats.phases.parse_s = parse_s;
     output.stats.wall_time_s += parse_s;
 
-    write_diagnostic_outputs(
-        args.json_out.as_deref(),
-        args.replay_trace.as_deref(),
-        &output,
-    )?;
+    write_diagnostic_outputs(args.json_out.as_deref(), &output)?;
     verify_and_write_solution(args.sol_out.as_deref(), &problem, &output)?;
 
     if !args.quiet {
@@ -471,134 +395,6 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64, lp_method: LpMethod) -> Result
         LpStatus::IterationLimit | LpStatus::TimeLimit => Ok(ExitCode::from(2)),
         LpStatus::NumericalError => Ok(ExitCode::from(10)),
     }
-}
-
-fn run_gpu_bench(args: &GpuBenchArgs) -> Result<ExitCode, String> {
-    let parse_timer = Timer::start();
-    let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
-    let parse_s = parse_timer.elapsed_s();
-
-    let pre_timer = Timer::start();
-    let pre = presolve_mip_with_budget(&problem, None, Budget::wall_clock(10.0));
-    let presolve_s = pre_timer.elapsed_s();
-
-    if pre.status == PresolveStatus::Infeasible {
-        println!(
-            "instance={} presolve=Infeasible parse={parse_s:.4}s presolve={presolve_s:.4}s",
-            problem.name
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-    if pre.status == PresolveStatus::Solved {
-        let obj = pre
-            .fixed_solution
-            .as_ref()
-            .map(|vals| -> Result<f64, String> {
-                let rep = check_solution(&problem, vals, None, CheckTolerances::default());
-                if !rep.passed {
-                    return Err(format!(
-                        "presolve solution check failed: {}",
-                        rep.failures.join("; ")
-                    ));
-                }
-                Ok(rep.computed_obj)
-            })
-            .transpose()?;
-        println!(
-            "instance={} presolve=Solved verified_obj={obj:?} parse={parse_s:.4}s presolve={presolve_s:.4}s",
-            problem.name
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let lp = LpProblem::from_mip(&pre.reduced, None, None);
-    let scaled = ScaledLpModel::from_lp(&lp);
-    let config = GpuPrimalConfig {
-        trajectories: args.trajectories,
-        steps: args.steps,
-        seed: args.seed,
-        backend: args.backend.into(),
-    };
-    let out = run_batched_primal_search(&problem, &pre.reduced, &pre.map, scaled, None, config);
-
-    if let Some((obj, ref vals)) = out.best_solution {
-        let verify_rep = check_solution(&problem, vals, Some(obj), CheckTolerances::default());
-        if !verify_rep.passed {
-            return Err(format!(
-                "edt-solver-verify failed on GPU/CPU candidate: {}",
-                verify_rep.failures.join("; ")
-            ));
-        }
-        if let Some(sol_path) = args.sol_out.as_deref() {
-            let sol = edt_solver_core::solve::Solution {
-                obj_value: obj,
-                values: vals.clone(),
-            };
-            write_sol_file(sol_path, &problem, &sol)
-                .map_err(|e| format!("failed to write .sol: {e}"))?;
-        }
-    }
-
-    print_gpu_bench_output(
-        &problem.name,
-        [pre.reduced.num_vars(), lp.num_rows, lp.row_vals.len()],
-        [parse_s, presolve_s],
-        &out.report,
-        args.json,
-    )?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn print_gpu_bench_output(
-    name: &str,
-    dims: [usize; 3],
-    timings: [f64; 2],
-    r: &edt_solver_core::gpu::GpuPrimalReport,
-    json: bool,
-) -> Result<(), String> {
-    let [cols, rows, nnz] = dims;
-    let [parse_s, presolve_s] = timings;
-    if json {
-        let payload = serde_json::json!({
-            "instance": name,
-            "presolved_cols": cols,
-            "presolved_rows": rows,
-            "presolved_nnz": nnz,
-            "parse_s": parse_s,
-            "presolve_s": presolve_s,
-            "report": r,
-        });
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|e| format!("failed to serialize gpu-bench JSON: {e}"))?;
-        println!("{text}");
-    } else {
-        println!(
-            "instance={} cols={} rows={} nnz={} backend={:?} adapter=\"{}\" \
-             traj={} steps={} feasible={} verified={} distinct={} best_obj={:?} \
-             upload={:.4}s kernel={:.4}s readback={:.4}s verify={:.4}s total={:.4}s \
-             throughput={:.1} traj-steps/s",
-            name,
-            cols,
-            rows,
-            nnz,
-            r.backend_used,
-            r.adapter_name,
-            r.trajectories_run,
-            r.steps_per_trajectory,
-            r.feasible_trajectories,
-            r.verified_incumbents,
-            r.distinct_verified_solutions,
-            r.best_verified_obj,
-            r.upload_s,
-            r.kernel_s,
-            r.readback_s,
-            r.verify_s,
-            r.total_s,
-            r.traj_steps_per_sec,
-        );
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -821,35 +617,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_replay_trace_flags() {
-        use super::{Cli, Command};
-        use clap::Parser;
-
-        let parsed = Cli::try_parse_from([
-            "edt-solver",
-            "solve",
-            "dummy.mps",
-            "--replay-trace",
-            "out.jsonl",
-            "--replay-trace-max-bytes",
-            "8192",
-        ]);
-        assert!(parsed.is_ok(), "failed to parse --replay-trace: {parsed:?}");
-        if let Ok(cli) = parsed {
-            match cli.command {
-                Command::Solve(args) => {
-                    assert_eq!(
-                        args.replay_trace.as_deref(),
-                        Some(std::path::Path::new("out.jsonl"))
-                    );
-                    assert_eq!(args.replay_trace_max_bytes, 8_192);
-                }
-                other => assert!(matches!(other, Command::Solve(_))),
-            }
-        }
-    }
-
-    #[test]
     fn legacy_solve_stats_json_without_new_telemetry_deserializes() {
         let legacy = r#"{
             "solver": "solver",
@@ -1015,7 +782,7 @@ mod tests {
         let json_path = dir.join("stats.json");
         let sol_path = dir.join("bad.sol");
 
-        assert!(write_diagnostic_outputs(Some(&json_path), None, &out).is_ok());
+        assert!(write_diagnostic_outputs(Some(&json_path), &out).is_ok());
         let res = verify_and_write_solution(Some(&sol_path), &prob, &out);
         assert!(res.is_err(), "infeasible solution must fail verification");
         assert!(

@@ -148,7 +148,6 @@ fn run_submip_bnb(
         allow_submip: false,
         toggles: req.toggles.without_tree_cuts(),
         lp_method: crate::lp::LpMethod::DualSimplex,
-        shadow_cut_pool: false,
         initial_primal_cutoff: req.primal_cutoff,
     };
     let sub_out = run_branch_and_bound(sub_prob, &sub_cfg, None, sub_budget, Vec::new(), None);

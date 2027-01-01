@@ -103,24 +103,6 @@ impl TreeState<'_, '_> {
         Some(extra_delta.len() > before)
     }
 
-    pub(super) fn observe_shadow_node(
-        &mut self,
-        depth: u32,
-        lp_sol: &LpSolution,
-        node_min_obj: f64,
-    ) {
-        if let Some(ref mut shadow) = self.shadow {
-            shadow.observe_tree_node(
-                &self.lp_epoch.lp,
-                (&self.node_lb, &self.node_ub),
-                &lp_sol.basis,
-                &lp_sol.primal,
-                depth,
-                node_min_obj,
-            );
-        }
-    }
-
     pub(super) fn maybe_propagate_global_units(&mut self) -> bool {
         if self.global_unit_fixings >= self.last_global_prop_fixings + 4 {
             self.invalidate_plunge_cache();

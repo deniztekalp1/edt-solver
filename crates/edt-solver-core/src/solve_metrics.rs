@@ -4,7 +4,6 @@ use crate::budget::Timer;
 use crate::presolve::PresolveOutput;
 use crate::problem::{MipProblem, RowSense};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark, merge_profile_maps};
-use crate::replay_trace::ReplayTrace;
 use crate::search::SearchOutput;
 use crate::solve::{SolveConfig, SolveOutput};
 use crate::stats::{
@@ -20,7 +19,6 @@ pub(super) struct FinishMetrics {
     pub(super) cuts_applied: u64,
     pub(super) phases: PhaseTimings,
     pub(super) telemetry: SubsystemTelemetry,
-    pub(super) replay_trace: Option<ReplayTrace>,
 }
 
 impl FinishMetrics {
@@ -28,7 +26,6 @@ impl FinishMetrics {
         presolve_s: f64,
         heuristics_s: f64,
         telemetry: SubsystemTelemetry,
-        replay_trace: Option<ReplayTrace>,
     ) -> Self {
         Self {
             nodes: 0,
@@ -40,7 +37,6 @@ impl FinishMetrics {
                 ..PhaseTimings::default()
             },
             telemetry,
-            replay_trace,
         }
     }
 }
@@ -107,7 +103,6 @@ pub(super) fn build_search_finish_metrics(
             search_s: out.search_s,
         },
         telemetry,
-        replay_trace: out.replay_trace.clone(),
     }
 }
 
@@ -169,6 +164,5 @@ pub(super) fn finish_output(
         },
         solution,
         trace: trace_events,
-        replay_trace: metrics.replay_trace,
     }
 }

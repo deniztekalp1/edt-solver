@@ -497,7 +497,6 @@ mod tests {
             allow_submip: true,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let env = RootEnv {
@@ -538,7 +537,6 @@ mod tests {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: Some(dbg.clone()),
             root_rc_fixed_any: true,
-            shadow: None,
             model_generation: 0,
             cut_cache: RootCutCache::default(),
             dual_archive: RootDualArchive::new(true),

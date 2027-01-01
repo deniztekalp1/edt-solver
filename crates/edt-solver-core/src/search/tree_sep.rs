@@ -737,7 +737,6 @@ mod tests {
             allow_submip: false,
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -771,7 +770,7 @@ mod tests {
             num_workers: threads,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, threads, true, &mut trace, None);
+            TreeState::from_root(*ready, threads, true, &mut trace);
         assert!(seed_root_children(
             &env,
             &mut st,
@@ -855,7 +854,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -890,7 +888,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
         st.inc = crate::search::telemetry::IncumbentTracker::with_cutoff(
             ObjSense::Minimize,
             Some(root_obj + 5.0),
@@ -1057,7 +1055,6 @@ mod tests {
             allow_submip: false,
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -1092,7 +1089,7 @@ mod tests {
         };
         let pool_enabled = cfg.toggles.is_enabled(Component::CutPool);
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, threads, pool_enabled, &mut trace, None);
+            TreeState::from_root(*ready, threads, pool_enabled, &mut trace);
 
         install_saturated_inherited_cuts(&mut st, inherited_root_cuts, pool_enabled);
 
@@ -1240,7 +1237,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -1291,7 +1287,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
 
         let inherited = 70usize;
         install_saturated_inherited_cuts(&mut st, inherited + TREE_POOL_INHERITED_EXTRA, true);

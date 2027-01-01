@@ -385,7 +385,6 @@ impl SearchMetrics {
             search_s,
             trace: Vec::new(),
             telemetry: self.telemetry,
-            replay_trace: None,
         }
     }
 

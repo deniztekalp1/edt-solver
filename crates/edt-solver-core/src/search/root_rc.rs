@@ -413,7 +413,6 @@ fn run_rc_recut(
         primal_orig: st.inc.orig_obj(),
         is_secondary_pass: true,
         cut_budget_frac: None,
-        shadow: st.shadow.as_mut(),
         final_lp: &mut final_lp,
         cut_cache: &mut st.cut_cache,
         dual_archive: &mut st.dual_archive,
@@ -615,9 +614,6 @@ pub(super) fn apply_root_restart_model(
     st.cut_cache.ensure_generation(st.model_generation, 0);
     st.dual_archive
         .ensure_generation(st.model_generation, st.reduced.num_vars());
-    if let Some(shadow) = st.shadow.as_mut() {
-        shadow.reset_for_new_model();
-    }
 }
 
 #[cfg(test)]
@@ -689,7 +685,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let env = RootEnv {
@@ -729,7 +724,6 @@ mod tests {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,
-            shadow: None,
             model_generation: 0,
             cut_cache: RootCutCache::default(),
             dual_archive: RootDualArchive::new(true),

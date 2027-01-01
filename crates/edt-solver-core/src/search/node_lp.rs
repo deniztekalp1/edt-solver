@@ -317,7 +317,6 @@ pub(super) fn convert_node_outcome(
     let node_id = outcome.node.id;
     let recovered = outcome.recovered;
     let extra_lp_tel = outcome.extra_lp_tel;
-    let replay = outcome.replay;
     let (iters, kind, dive) = match outcome.result {
         WorkerNodeResult::FbbtInfeasible => (0, SlotStepKind::FbbtInfeasible(outcome.node), None),
         WorkerNodeResult::CutoffPruned { iters, farkas } => {
@@ -385,7 +384,6 @@ pub(super) fn convert_node_outcome(
             recovered,
             extra_lp_tel,
             kind,
-            replay,
         },
         dive,
     )

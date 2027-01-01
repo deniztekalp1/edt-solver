@@ -641,7 +641,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -708,7 +707,6 @@ mod tests {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
             root_rc_fixed_any: false,
-            shadow: None,
             model_generation: 0,
             cut_cache: crate::cuts::RootCutCache::default(),
             dual_archive: crate::search::root_dual_archive::RootDualArchive::default(),

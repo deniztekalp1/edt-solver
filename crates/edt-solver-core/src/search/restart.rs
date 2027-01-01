@@ -7,7 +7,6 @@
 use crate::index::NodeId;
 use crate::lp::Basis;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::replay_trace::EpochReason;
 #[cfg(test)]
 use crate::search::MAX_PLUNGE_DEPTH;
 use crate::search::bound_chain::BoundChain;
@@ -269,7 +268,6 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     );
     st.tree_cuts.sep.on_restart(st.nodes_processed);
     st.tree_cuts.fresh.on_restart(st.nodes_processed);
-    st.start_replay_epoch(EpochReason::SearchRestart);
     RestartExec::Restarted
 }
 
@@ -780,7 +778,7 @@ mod tests {
             num_workers: 1,
         };
         let (mut st, root_primal, root_basis, root_obj) =
-            TreeState::from_root(*ready, 1, true, &mut trace, None);
+            TreeState::from_root(*ready, 1, true, &mut trace);
         let root_min_obj = crate::search::types::to_min_obj(prob.obj_sense, root_obj);
         assert!(seed_root_children(
             &env,
@@ -837,7 +835,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {

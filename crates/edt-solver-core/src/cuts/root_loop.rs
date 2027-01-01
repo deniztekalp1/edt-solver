@@ -6,7 +6,6 @@ use crate::cuts::manage::{
     purge_pool_cuts_with_duals, record_accepted_families_dual_weighted, revert_appended_rows,
 };
 use crate::cuts::pool::{RootCutPrecomp, eval_min_obj};
-use crate::cuts::shadow::ShadowCutPool;
 use crate::cuts::{
     CutEnv, RootCutCache, RoundHeurHook, RoundHeurRequest, cut_dual_cutoff, cut_gap_closed,
     work_fraction,
@@ -25,7 +24,6 @@ pub(crate) struct CutLoopProfileCtx<'a, 'b, 'c> {
     pub(crate) best_root_cut_obj: &'a mut f64,
     pub(crate) trace: Option<&'a mut TraceLog<'b>>,
     pub(crate) primal_orig: Option<f64>,
-    pub(crate) shadow: Option<&'a mut ShadowCutPool>,
     pub(crate) final_lp: Option<&'a mut Option<ReusableLp>>,
     pub(crate) dual_archive: Option<&'a mut RootDualArchive>,
     pub(crate) model_generation: u64,
@@ -104,9 +102,6 @@ pub(super) fn finish_optimal_round(
         state.best_obj = new_obj;
     }
     record_accepted_families_dual_weighted(pctx.telemetry, applied, &sol.row_duals, gain);
-    if let Some(shadow) = pctx.shadow.as_deref_mut() {
-        shadow.observe_root_vertex(lp, basis, &state.cur_primal, new_obj);
-    }
 
     cache.pool.update_lp_activity(
         lp,
@@ -116,10 +111,6 @@ pub(super) fn finish_optimal_round(
         &cache.active,
         ctx.pool_enabled,
     );
-    let sf = pctx
-        .shadow
-        .as_deref_mut()
-        .map(|s| (s, &mut state.cut_families));
     let purge = purge_pool_cuts_with_duals(
         lp,
         basis,
@@ -130,7 +121,6 @@ pub(super) fn finish_optimal_round(
             protect_degenerate: ctx.pool_enabled,
             retain_in_pool: ctx.pool_enabled,
         },
-        sf,
         Some(&mut sol.row_duals),
     );
     let safe_dual = sol.safe_dual_bound;
@@ -352,12 +342,7 @@ fn purge_before_extended_round(
     state: &mut CutLoopState,
     orig_num_rows: usize,
     pool_enabled: bool,
-    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) {
-    let sf = pctx
-        .shadow
-        .as_deref_mut()
-        .map(|s| (s, &mut state.cut_families));
     let dropped = purge_pool_cuts_with_duals(
         target.lp,
         target.basis,
@@ -368,7 +353,6 @@ fn purge_before_extended_round(
             protect_degenerate: false,
             retain_in_pool: pool_enabled,
         },
-        sf,
         None,
     )
     .dropped;
@@ -392,20 +376,15 @@ fn run_single_cut_round(
         return CutRoundFlow::Break(RootCutStopReason::Budget);
     }
     if meta.round >= meta.base_max_rounds {
-        purge_before_extended_round(target, state, orig_num_rows, pool_enabled, pctx);
+        purge_before_extended_round(target, state, orig_num_rows, pool_enabled);
     }
     let max_lp_iters = round_budget.remaining_lp_iters(*pctx.lp_iters, 15_000) as u64;
-    let sf = pctx
-        .shadow
-        .as_deref_mut()
-        .map(|s| (s, &mut state.cut_families));
     let cap = prepare_round_capacity(
         target.lp,
         target.basis,
         target.cache,
         orig_num_rows,
         pool_enabled,
-        sf,
         (meta.limits.max_active, meta.limits.max_per_round),
     );
     if cap.rows_dropped > 0 {
@@ -476,15 +455,10 @@ fn finish_root_cut_cleanup(
     state: &mut CutLoopState,
     orig_num_rows: usize,
     pool_enabled: bool,
-    pctx: &mut CutLoopProfileCtx<'_, '_, '_>,
 ) {
     if target.lp.num_rows <= orig_num_rows {
         return;
     }
-    let sf = pctx
-        .shadow
-        .as_deref_mut()
-        .map(|s| (s, &mut state.cut_families));
     let duals_opt = state
         .last_solved
         .as_mut()
@@ -500,7 +474,6 @@ fn finish_root_cut_cleanup(
             protect_degenerate: false,
             retain_in_pool: pool_enabled,
         },
-        sf,
         duals_opt,
     );
     if purge.dropped > 0 {
@@ -526,7 +499,7 @@ fn finalize_root_cut_loop(
 ) -> usize {
     if !returned_early {
         *pctx.best_root_cut_obj = (*pctx.best_root_cut_obj).max(state.best_obj);
-        finish_root_cut_cleanup(target, state, orig_num_rows, pool_enabled, pctx);
+        finish_root_cut_cleanup(target, state, orig_num_rows, pool_enabled);
     }
     target.cache.store_precomp(pctx.model_generation, pre);
     pctx.telemetry.cut_pool = target.cache.pool.stats();
@@ -805,7 +778,6 @@ mod tests {
             best_root_cut_obj: &mut best_root_cut_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: None,
             dual_archive: None,
             model_generation: 0,
@@ -879,7 +851,6 @@ mod tests {
             best_root_cut_obj: &mut best_root_cut_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: None,
             dual_archive: None,
             model_generation: 0,
@@ -941,7 +912,6 @@ mod tests {
                 best_root_cut_obj: &mut best_root_cut_obj,
                 trace: None,
                 primal_orig: None,
-                shadow: None,
                 final_lp: None,
                 dual_archive: None,
                 model_generation: 0,
@@ -1044,7 +1014,6 @@ mod tests {
             best_root_cut_obj: &mut best_root_cut_obj,
             trace: None,
             primal_orig: None,
-            shadow: None,
             final_lp: None,
             dual_archive: None,
             model_generation: 0,

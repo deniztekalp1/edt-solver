@@ -7,19 +7,14 @@ use crate::budget::{Budget, Timer, is_interrupted};
 use crate::cuts::{
     CutConfig, CutEnv, CutLoopProfileCtx, root_cut_work_budget, run_root_cut_loop_profiled,
 };
-use crate::gpu::{GpuPreSearch, apply_gpu_post_search, run_gpu_pre_search};
 use crate::index::NodeId;
 use crate::lp::LpMethod;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveStatus, presolve_mip_with_options};
 use crate::problem::MipProblem;
-use crate::profiler::{ComponentProfile, ProfileComponent, ProfileMark, merge_profile_maps};
+use crate::profiler::ProfileMark;
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
-};
-use crate::replay_trace::{
-    REPLAY_TRACE_SCHEMA_VERSION, ReplayHeader, ReplayRecorder, ReplayTrace, ReplayTraceConfig,
-    disabled_component_names, fingerprint_mip,
 };
 use crate::search::{CutHookArgs, SearchConfig, SearchProblem, run_branch_and_bound_with_trace};
 use crate::solve::metrics::{
@@ -30,11 +25,9 @@ use crate::toggles::{Component, SolverToggles};
 use crate::trace_log::{TraceLog, TraceSink};
 use crate::types::VerifiedOutcome;
 use crate::work::WorkSession;
-use std::collections::BTreeMap;
 
 /// Runtime options passed from the CLI or library caller.
 #[derive(Debug, Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct SolveConfig {
     pub time_limit_s: f64,
     pub threads: usize,
@@ -47,18 +40,12 @@ pub struct SolveConfig {
     pub clock_scale: f64,
     pub debug_solution: Option<DebugSolution>,
     pub verbose: bool,
-    /// When `true`, runs a deterministic pre-search batched GPU primal epoch after presolve.
-    pub enable_gpu: bool,
     /// When `true`, stops immediately after Stage 1 presolve.
     pub presolve_only: bool,
     /// Optional per-component disable toggles for controlled ablations.
     pub toggles: SolverToggles,
     /// Root LP algorithm selection (`Auto`, `DualSimplex`, or `Barrier`).
     pub lp_method: LpMethod,
-    /// Optional opt-in counterfactual replay trace capture (disabled by default).
-    pub replay_trace: Option<ReplayTraceConfig>,
-    /// Optional opt-in read-only shadow cut pool lifecycle study (`--shadow-cut-pool`).
-    pub shadow_cut_pool: bool,
     /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
     pub initial_primal_cutoff: Option<f64>,
 }
@@ -76,12 +63,9 @@ impl Default for SolveConfig {
             clock_scale: 1.0,
             debug_solution: None,
             verbose: false,
-            enable_gpu: false,
             presolve_only: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::Auto,
-            replay_trace: None,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         }
     }
@@ -100,30 +84,6 @@ pub struct SolveOutput {
     pub stats: SolveStats,
     pub solution: Option<Solution>,
     pub trace: Vec<TraceEvent>,
-    pub replay_trace: Option<ReplayTrace>,
-}
-
-fn build_replay_header(problem: &MipProblem, config: &SolveConfig) -> Option<ReplayHeader> {
-    let rc = config.replay_trace?;
-    let lp_method = match config.lp_method {
-        LpMethod::Auto => "auto",
-        LpMethod::DualSimplex => "dual_simplex",
-        LpMethod::Barrier => "barrier",
-    };
-    Some(ReplayHeader {
-        schema_version: REPLAY_TRACE_SCHEMA_VERSION,
-        instance: problem.name.clone(),
-        model_fingerprint: fingerprint_mip(problem),
-        seed: config.seed,
-        threads: config.threads.max(1),
-        deterministic: config.deterministic,
-        node_limit: config.node_limit,
-        lp_iter_limit: config.lp_iter_limit,
-        work_limit: config.work_limit,
-        max_bytes: rc.max_bytes,
-        lp_method: lp_method.to_string(),
-        disabled_components: disabled_component_names(&config.toggles),
-    })
 }
 
 /// Runs the MIP solver on `problem` with `config`.
@@ -246,8 +206,7 @@ fn run_solve_attempt(
         env.solve_timer,
         &mut trace,
     ) {
-        let replay = build_replay_header(problem, config).map(|h| ReplayRecorder::new(h).finish());
-        let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry, replay);
+        let zero_metrics = FinishMetrics::presolve_only(presolve_s, 0.0, pre_telemetry);
         return (
             finish_output(
                 problem,
@@ -277,30 +236,6 @@ fn run_solve_attempt(
     }
 
     (run_search_stage(&ctx, trace), reform_reduced)
-}
-
-fn finish_gpu_early_optimal(
-    ctx: &SolveCtx<'_>,
-    outcome: VerifiedOutcome,
-    heuristics_s: f64,
-    heuristics_work: u64,
-    trace: TraceLog<'_>,
-) -> SolveOutput {
-    let replay =
-        build_replay_header(ctx.problem, ctx.config).map(|h| ReplayRecorder::new(h).finish());
-    let mut tel = ctx.pre_telemetry.clone();
-    let mut gpu_prof = BTreeMap::new();
-    gpu_prof.insert(
-        ProfileComponent::Heuristics.as_str().to_string(),
-        ComponentProfile {
-            calls: 1,
-            time_s: heuristics_s,
-            work_units: heuristics_work,
-        },
-    );
-    merge_profile_maps(&mut tel.profiler, &gpu_prof);
-    let metrics = FinishMetrics::presolve_only(ctx.presolve_s, heuristics_s, tel, replay);
-    ctx.finish(outcome, metrics, trace)
 }
 
 fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> usize {
@@ -340,7 +275,6 @@ fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> 
         best_root_cut_obj: args.best_root_cut_obj,
         trace: Some(&mut *args.trace),
         primal_orig: args.primal_orig,
-        shadow: args.shadow.as_deref_mut(),
         final_lp: Some(args.final_lp),
         dual_archive: Some(args.dual_archive),
         model_generation: args.model_generation,
@@ -361,26 +295,6 @@ fn invoke_root_cut_hook(cut_cfg: &CutConfig, args: &mut CutHookArgs<'_, '_>) -> 
 
 fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput {
     let fallback_dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
-    let gpu_pre = ctx.config.enable_gpu.then(|| {
-        run_gpu_pre_search(
-            ctx.problem,
-            ctx.pre,
-            ctx.config.seed,
-            ctx.budget,
-            ctx.solve_timer,
-            fallback_dual,
-            &mut trace,
-        )
-    });
-    if let Some(GpuPreSearch::EarlyOptimal {
-        outcome,
-        heuristics_s,
-        heuristics_work,
-    }) = gpu_pre
-    {
-        return finish_gpu_early_optimal(ctx, outcome, heuristics_s, heuristics_work, trace);
-    }
-
     let (mut search_cfg, cut_cfg) = build_stage_configs(ctx.config, ctx.budget);
     let mut hook = |args: &mut CutHookArgs<'_, '_>| invoke_root_cut_hook(&cut_cfg, args);
 
@@ -414,7 +328,6 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
         .debug_sol
         .as_ref()
         .or(ctx.config.debug_solution.as_ref());
-    let replay_header = build_replay_header(ctx.problem, ctx.config);
     trace.set_lattice_unscale(scaled.as_ref().map(|sc| (sc.step, sc.orig_offset)));
     let mut out = run_branch_and_bound_with_trace(
         &sp,
@@ -423,7 +336,6 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
         ctx.budget,
         &mut trace,
         Some(&mut hook),
-        replay_header,
     );
     trace.set_lattice_unscale(None);
     out.trace = trace.take_events();
@@ -437,15 +349,7 @@ fn run_search_stage(ctx: &SolveCtx<'_>, mut trace: TraceLog<'_>) -> SolveOutput 
         search_dbg,
         enable_lattice,
     );
-    let mut metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
-    let outcome = apply_gpu_post_search(
-        ctx.problem,
-        outcome,
-        gpu_pre,
-        &mut metrics.phases.heuristics_s,
-        &mut metrics.telemetry,
-        &mut out.trace,
-    );
+    let metrics = build_search_finish_metrics(&out, ctx.presolve_s, ctx.pre_telemetry);
     trace.replace_events(out.trace);
     ctx.finish(outcome, metrics, trace)
 }
@@ -487,11 +391,9 @@ fn finish_presolve_only(ctx: &SolveCtx<'_>, trace: TraceLog<'_>) -> SolveOutput 
     };
     let dual = compute_box_dual_bound(ctx.problem, &ctx.pre.orig_lb, &ctx.pre.orig_ub);
     let outcome = VerifiedOutcome::new(ctx.problem.obj_sense, status, None, dual, None);
-    let replay =
-        build_replay_header(ctx.problem, ctx.config).map(|h| ReplayRecorder::new(h).finish());
     ctx.finish(
         outcome,
-        FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone(), replay),
+        FinishMetrics::presolve_only(ctx.presolve_s, 0.0, ctx.pre_telemetry.clone()),
         trace,
     )
 }
@@ -517,7 +419,6 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         allow_submip: true,
         toggles: config.toggles.clone(),
         lp_method: config.lp_method,
-        shadow_cut_pool: config.shadow_cut_pool,
         initial_primal_cutoff: config.initial_primal_cutoff,
     };
     let cut_cfg = CutConfig {

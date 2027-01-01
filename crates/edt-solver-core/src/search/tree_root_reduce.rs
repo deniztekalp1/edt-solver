@@ -1,4 +1,4 @@
-use crate::cuts::{RootCutCache, ShadowCutPool};
+use crate::cuts::RootCutCache;
 use crate::index::NodeId;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveMap, PresolveOutput, PresolveStatus, presolve_mip_with_options};
@@ -61,7 +61,6 @@ pub(super) struct RootResumeState {
     pub(super) metrics: SearchMetrics,
     pub(super) root_min_dual: f64,
     pub(super) debug_sol: Option<DebugSolution>,
-    pub(super) shadow: Option<ShadowCutPool>,
     pub(super) model_generation: u64,
     pub(super) rins_fix_adapter: FixRateAdapter,
     pub(super) restart_idx: u32,
@@ -105,7 +104,6 @@ impl RootResumeState {
             best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: self.debug_sol,
             root_rc_fixed_any: true,
-            shadow: self.shadow,
             model_generation: self.model_generation,
             cut_cache,
             dual_archive,
@@ -243,7 +241,6 @@ pub(super) fn try_early_tree_root_reduction(
         .work_cap
         .is_some_and(|cap| st.root_red.work_used >= cap);
     if !env.config.allow_submip
-        || st.replay.is_some()
         || st.nodes_processed > EARLY_TREE_REDUCE_MAX_NODES
         || st.root_red.restarts_done >= MAX_ROOT_RESTARTS
         || over_cap
@@ -354,7 +351,6 @@ fn build_early_tree_outcome(
                 metrics: st.metrics.clone(),
                 root_min_dual: next_dual,
                 debug_sol: next_dbg,
-                shadow: st.shadow.take(),
                 model_generation: st.root_red.model_generation.wrapping_add(1),
                 rins_fix_adapter: st.heur.rins_fix_adapter,
                 restart_idx: st.root_red.restarts_done + 1,

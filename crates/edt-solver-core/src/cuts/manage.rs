@@ -3,7 +3,6 @@
 use crate::cuts::CutConfig;
 use crate::cuts::RootCutCache;
 use crate::cuts::pool::eval_min_obj;
-use crate::cuts::shadow::ShadowCutPool;
 use crate::lp::{Basis, LpProblem, ReusableLp, VarStatus, csr_to_csc};
 use crate::stats::{RootCutStopReason, SubsystemTelemetry};
 
@@ -391,7 +390,6 @@ pub(super) fn prepare_round_capacity(
     cache: &mut RootCutCache,
     orig_num_rows: usize,
     retain_in_pool: bool,
-    shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
     limits: (usize, usize),
 ) -> RoundCapacity {
     let (eff_max_active, eff_max_per_round) = limits;
@@ -406,7 +404,6 @@ pub(super) fn prepare_round_capacity(
                 protect_degenerate: false,
                 retain_in_pool,
             },
-            shadow_fams,
             None,
         )
         .dropped
@@ -421,7 +418,6 @@ pub(super) fn prepare_round_capacity(
                 protect_degenerate: retain_in_pool,
                 retain_in_pool,
             },
-            shadow_fams,
             None,
         )
         .dropped
@@ -439,7 +435,6 @@ pub(super) fn purge_pool_cuts_with_duals(
     basis: &mut Basis,
     cache: &mut RootCutCache,
     params: PurgeParams,
-    shadow_fams: Option<(&mut ShadowCutPool, &mut Vec<&'static str>)>,
     opt_row_duals: Option<&mut Vec<f64>>,
 ) -> PurgeOutcome {
     let n = lp.num_cols;
@@ -489,22 +484,6 @@ pub(super) fn purge_pool_cuts_with_duals(
     } else {
         false
     };
-
-    if let Some((shadow, fams)) = shadow_fams {
-        for (idx, &keep) in keep_row[orig_num_rows..].iter().enumerate() {
-            if !keep {
-                let fam = fams.get(idx).copied().unwrap_or("root_cut");
-                shadow.record_retired_row(lp, orig_num_rows + idx, fam);
-            }
-        }
-        let mut new_fams = Vec::with_capacity(m - orig_num_rows - dropped);
-        for (idx, &keep) in keep_row[orig_num_rows..].iter().enumerate() {
-            if keep {
-                new_fams.push(fams.get(idx).copied().unwrap_or("root_cut"));
-            }
-        }
-        *fams = new_fams;
-    }
 
     compact_lp_and_basis(lp, basis, &keep_row);
     let dropped_ids = cache.active.compact_rows(&keep_row);
@@ -608,22 +587,10 @@ pub(super) fn purge_prior_lp_cuts(
     cache: &mut RootCutCache,
     orig_num_rows: usize,
     pool_enabled: bool,
-    shadow: Option<&mut ShadowCutPool>,
 ) {
     if lp.num_rows <= orig_num_rows {
         return;
     }
-    let mut prior_fams: Vec<&'static str> = (orig_num_rows..lp.num_rows)
-        .map(|r| {
-            cache
-                .active
-                .row_cuts
-                .get(r - orig_num_rows)
-                .and_then(|&id| cache.pool.get(id))
-                .map_or("prior", |c| c.family)
-        })
-        .collect();
-    let sf = shadow.map(|s| (s, &mut prior_fams));
     purge_pool_cuts_with_duals(
         lp,
         basis,
@@ -634,7 +601,6 @@ pub(super) fn purge_prior_lp_cuts(
             protect_degenerate: false,
             retain_in_pool: pool_enabled,
         },
-        sf,
         None,
     );
 }

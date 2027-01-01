@@ -537,9 +537,6 @@ fn merge_virtual_slot_outcomes(
         st.metrics.telemetry.search.obj_prop_tightenings += outcome.obj_stats.tightenings;
         st.metrics.telemetry.search.obj_prop_pruned += outcome.obj_stats.pruned;
         st.metrics.profiler.merge(&outcome.profiler);
-        if !global_infeas_triggered && st.replay.is_some() {
-            st.record_virtual_slot_replay(&mut outcome);
-        }
         st.slot_watches[slot_idx] = outcome.watches;
         let mut steps_plunged = 0u32;
         for (step_idx, step) in outcome.steps.into_iter().enumerate() {
@@ -689,7 +686,6 @@ mod tests {
             allow_submip: false,
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
-            shadow_cut_pool: false,
             initial_primal_cutoff: None,
         };
         let sp = SearchProblem {
@@ -711,7 +707,7 @@ mod tests {
         let RootOutcome::Ready(ready) = root_out else {
             return None;
         };
-        let (st, _, _, _) = TreeState::from_root(*ready, threads, true, trace, None);
+        let (st, _, _, _) = TreeState::from_root(*ready, threads, true, trace);
         Some((prob, cfg, st))
     }
 
@@ -795,7 +791,6 @@ mod tests {
             slot_work_cap: None,
             max_plunge_nodes: MAX_PLUNGE_NODES,
             max_plunge_iters: MAX_PLUNGE_ITERS,
-            capture_replay: false,
             track_cut_activity: false,
             degenerate_slack_tol: 1e-6,
             sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,
@@ -863,7 +858,6 @@ mod tests {
                 slot_work_cap: None,
                 max_plunge_nodes: MAX_PLUNGE_NODES,
                 max_plunge_iters: MAX_PLUNGE_ITERS,
-                capture_replay: false,
                 track_cut_activity: false,
                 degenerate_slack_tol: 1e-6,
                 sep_capture: crate::search::parallel_pool::SepCaptureMode::Off,

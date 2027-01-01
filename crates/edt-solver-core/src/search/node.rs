@@ -40,7 +40,6 @@ struct SerialNodeCtx {
 }
 
 pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>) -> LoopControl {
-    let work_before = st.replay.is_some().then(crate::work::current).unwrap_or(0);
     let q_mark = ProfileMark::start();
     let pop_res = pop_next_serial_node(env, st);
     st.metrics
@@ -108,12 +107,6 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
         st.inc.lp_dual_cutoff(env.obj_is_integral),
     );
     let lp_out = solve_serial_node_lp(env, st, &node, &lp_cfg);
-    st.record_serial_replay(
-        &node,
-        lp_cfg.dual_obj_cutoff.is_some(),
-        &lp_out,
-        work_before,
-    );
     let lp_sol = lp_out.sol;
     let was_optimal = lp_sol.status == LpStatus::Optimal;
     let cut_free_fallback = lp_out.cut_free_fallback;
@@ -378,20 +371,19 @@ fn record_serial_node_lp_obs(
         st.pc_var
             .record(bvar, node.branch_dir, gain, node.parent_frac);
     }
-    if lp_sol.status == LpStatus::Optimal && !cut_free_fallback {
-        st.observe_shadow_node(node.depth, lp_sol, node_lp_min_obj);
-        if env.config.toggles.is_enabled(Component::TreeLpPurge)
-            && !st.lp_epoch.active_cuts.is_empty()
-        {
-            st.cut_cache.pool.update_lp_activity(
-                &st.lp_epoch.lp,
-                &lp_sol.basis,
-                &lp_sol.primal,
-                &lp_sol.row_duals,
-                &st.cut_cache.active,
-                true,
-            );
-        }
+    if lp_sol.status == LpStatus::Optimal
+        && !cut_free_fallback
+        && env.config.toggles.is_enabled(Component::TreeLpPurge)
+        && !st.lp_epoch.active_cuts.is_empty()
+    {
+        st.cut_cache.pool.update_lp_activity(
+            &st.lp_epoch.lp,
+            &lp_sol.basis,
+            &lp_sol.primal,
+            &lp_sol.row_duals,
+            &st.cut_cache.active,
+            true,
+        );
     }
 }
 
