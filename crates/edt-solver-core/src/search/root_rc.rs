@@ -682,7 +682,7 @@ mod tests {
             time_limit_s: 5.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,

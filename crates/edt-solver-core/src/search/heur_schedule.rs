@@ -125,6 +125,25 @@ pub(super) struct InTreeHeurState {
     pub(super) rins_fix_adapter: FixRateAdapter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LnsOutcome {
+    Improved,
+    NoImprove { skipped_trivial: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodePace {
+    Normal,
+    Slow,
+}
+
+impl NodePace {
+    #[inline]
+    pub(super) const fn from_slow(slow: bool) -> Self {
+        if slow { Self::Slow } else { Self::Normal }
+    }
+}
+
 impl InTreeHeurState {
     pub(super) fn new(
         init_lp_iters: u64,
@@ -323,11 +342,14 @@ impl InTreeHeurState {
     }
 
     #[inline]
-    pub(super) fn lns_cooldown(zero_yield: u8, improved: bool, slow_node: bool) -> u64 {
-        if improved {
+    pub(super) fn lns_cooldown(zero_yield: u8, outcome: LnsOutcome, pace: NodePace) -> u64 {
+        if matches!(outcome, LnsOutcome::Improved) {
             LNS_REWARD_LP_DELTA
         } else {
-            let base = if slow_node { LNS_BASE_LP_DELTA } else { 7_000 };
+            let base = match pace {
+                NodePace::Slow => LNS_BASE_LP_DELTA,
+                NodePace::Normal => 7_000,
+            };
             base.saturating_mul(1u64 << u32::from(zero_yield.min(5)))
                 .min(LNS_MAX_BACKOFF_DELTA)
         }
@@ -337,23 +359,26 @@ impl InTreeHeurState {
         slot: &mut HeurSlot,
         total_lp_iters: u64,
         delta_lp: u64,
-        improved: bool,
-        skipped_trivial: bool,
-        slow_node: bool,
+        outcome: LnsOutcome,
+        pace: NodePace,
         dual_stagnant_nodes: u64,
     ) {
         slot.calls = slot.calls.saturating_add(1);
         slot.lp_iters = slot.lp_iters.saturating_add(delta_lp);
-        if improved {
-            slot.improved_calls = slot.improved_calls.saturating_add(1);
-            slot.zero_yield = 0;
-        } else {
-            let bump = if skipped_trivial { 2 } else { 1 };
-            slot.zero_yield = slot.zero_yield.saturating_add(bump).min(6);
+        match outcome {
+            LnsOutcome::Improved => {
+                slot.improved_calls = slot.improved_calls.saturating_add(1);
+                slot.zero_yield = 0;
+            }
+            LnsOutcome::NoImprove { skipped_trivial } => {
+                let bump = if skipped_trivial { 2 } else { 1 };
+                slot.zero_yield = slot.zero_yield.saturating_add(bump).min(6);
+            }
         }
         let stagnant_dual = dual_stagnant_nodes >= STAGNANT_LNS_MIN_NODES;
-        let mut delta = Self::lns_cooldown(slot.zero_yield, improved, slow_node || stagnant_dual);
-        if stagnant_dual && !improved {
+        let eff_pace = if stagnant_dual { NodePace::Slow } else { pace };
+        let mut delta = Self::lns_cooldown(slot.zero_yield, outcome, eff_pace);
+        if stagnant_dual && !matches!(outcome, LnsOutcome::Improved) {
             delta = delta.min(20_000);
         }
         slot.next_lp_iters = total_lp_iters.saturating_add(delta);
@@ -400,13 +425,22 @@ impl RawSubMipResult {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(in crate::search) struct SubMipOutcome {
-    pub(in crate::search) solution: Option<(f64, Vec<f64>)>,
-    pub(in crate::search) outcome: HeurOutcome,
-    pub(in crate::search) termination: Option<SolveStatus>,
-    pub(in crate::search) fixing_rate_pct: Option<f64>,
-    pub(in crate::search) compact_vars: usize,
-    pub(in crate::search) compact_nnz: usize,
+pub(in crate::search) enum SubMipOutcome {
+    Skipped {
+        outcome: HeurOutcome,
+        fixing_rate_pct: Option<f64>,
+    },
+    PlainFeasible {
+        solution: (f64, Vec<f64>),
+    },
+    Compact {
+        solution: Option<(f64, Vec<f64>)>,
+        outcome: HeurOutcome,
+        termination: Option<SolveStatus>,
+        fixing_rate_pct: Option<f64>,
+        compact_vars: usize,
+        compact_nnz: usize,
+    },
 }
 
 impl SubMipOutcome {
@@ -415,26 +449,15 @@ impl SubMipOutcome {
         outcome: HeurOutcome,
         fixing_rate_pct: Option<f64>,
     ) -> Self {
-        Self {
-            solution: None,
-            termination: None,
+        Self::Skipped {
             outcome,
             fixing_rate_pct,
-            compact_vars: 0,
-            compact_nnz: 0,
         }
     }
 
     #[inline]
-    pub(in crate::search) const fn plain_feasible(sol: (f64, Vec<f64>)) -> Self {
-        Self {
-            solution: Some(sol),
-            termination: None,
-            outcome: HeurOutcome::FeasibleNoImprove,
-            fixing_rate_pct: None,
-            compact_vars: 0,
-            compact_nnz: 0,
-        }
+    pub(in crate::search) const fn plain_feasible(solution: (f64, Vec<f64>)) -> Self {
+        Self::PlainFeasible { solution }
     }
 
     #[inline]
@@ -455,13 +478,81 @@ impl SubMipOutcome {
         } else {
             raw_outcome
         };
-        Self {
+        Self::Compact {
             solution,
             outcome,
             termination,
             fixing_rate_pct,
             compact_vars,
             compact_nnz,
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) const fn outcome(&self) -> HeurOutcome {
+        match *self {
+            Self::Skipped { outcome, .. } | Self::Compact { outcome, .. } => outcome,
+            Self::PlainFeasible { .. } => HeurOutcome::FeasibleNoImprove,
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) const fn termination(&self) -> Option<SolveStatus> {
+        match *self {
+            Self::Compact { termination, .. } => termination,
+            Self::Skipped { .. } | Self::PlainFeasible { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::search) const fn fixing_rate_pct(&self) -> Option<f64> {
+        match *self {
+            Self::Skipped {
+                fixing_rate_pct, ..
+            }
+            | Self::Compact {
+                fixing_rate_pct, ..
+            } => fixing_rate_pct,
+            Self::PlainFeasible { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::search) const fn compact_vars(&self) -> usize {
+        match *self {
+            Self::Compact { compact_vars, .. } => compact_vars,
+            Self::Skipped { .. } | Self::PlainFeasible { .. } => 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::search) const fn has_solution(&self) -> bool {
+        match self {
+            Self::PlainFeasible { .. } => true,
+            Self::Compact { solution, .. } => solution.is_some(),
+            Self::Skipped { .. } => false,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::search) const fn solution(&self) -> Option<&(f64, Vec<f64>)> {
+        match self {
+            Self::PlainFeasible { solution } => Some(solution),
+            Self::Compact { solution, .. } => solution.as_ref(),
+            Self::Skipped { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(in crate::search) fn into_solution(self) -> Option<(f64, Vec<f64>)> {
+        match self {
+            Self::PlainFeasible { solution } => Some(solution),
+            Self::Compact { solution, .. } => solution,
+            Self::Skipped { .. } => None,
         }
     }
 }
@@ -512,7 +603,7 @@ fn run_submip_bnb(
         time_limit_s: sub_budget.remaining_secs(),
         seed: req.seed,
         threads: 1,
-        verbose: false,
+        verbosity: crate::search::SearchVerbosity::Quiet,
         enable_strong_branching: false,
         enable_heuristics: true,
         max_nodes: Some(req.max_nodes),
@@ -850,9 +941,10 @@ mod tests {
             &mut st.rins_submip,
             15_000,
             400,
-            false,
-            false,
-            true,
+            LnsOutcome::NoImprove {
+                skipped_trivial: false,
+            },
+            NodePace::Slow,
             0,
         );
         assert_eq!(st.rins_submip.zero_yield, 1);
@@ -862,9 +954,10 @@ mod tests {
             &mut st.rins_submip,
             22_000,
             400,
-            false,
-            false,
-            true,
+            LnsOutcome::NoImprove {
+                skipped_trivial: false,
+            },
+            NodePace::Slow,
             0,
         );
         assert_eq!(st.rins_submip.zero_yield, 2);
@@ -874,16 +967,24 @@ mod tests {
             &mut st.rins_submip,
             36_000,
             400,
-            false,
-            false,
-            true,
+            LnsOutcome::NoImprove {
+                skipped_trivial: false,
+            },
+            NodePace::Slow,
             0,
         );
         assert_eq!(st.rins_submip.zero_yield, 3);
         assert_eq!(st.rins_submip.next_lp_iters, 64_000);
 
         // Strict improvement resets zero_yield and shortens cooldown to 2_000 LP iters!
-        InTreeHeurState::record_lns_outcome(&mut st.rins_submip, 64_000, 500, true, false, true, 0);
+        InTreeHeurState::record_lns_outcome(
+            &mut st.rins_submip,
+            64_000,
+            500,
+            LnsOutcome::Improved,
+            NodePace::Slow,
+            0,
+        );
         assert_eq!(st.rins_submip.zero_yield, 0);
         assert!(st.rins_submip.is_productive());
         assert_eq!(st.rins_submip.next_lp_iters, 66_000);
@@ -931,14 +1032,24 @@ mod tests {
         let mut stag = HeurSlot::default();
         for step in 0..5u64 {
             let cur_lp = (step + 1) * 100_000;
-            InTreeHeurState::record_lns_outcome(&mut moving, cur_lp, 500, false, false, false, 0);
+            InTreeHeurState::record_lns_outcome(
+                &mut moving,
+                cur_lp,
+                500,
+                LnsOutcome::NoImprove {
+                    skipped_trivial: false,
+                },
+                NodePace::Normal,
+                0,
+            );
             InTreeHeurState::record_lns_outcome(
                 &mut stag,
                 cur_lp,
                 500,
-                false,
-                false,
-                false,
+                LnsOutcome::NoImprove {
+                    skipped_trivial: false,
+                },
+                NodePace::Normal,
                 STAGNANT_LNS_MIN_NODES,
             );
         }

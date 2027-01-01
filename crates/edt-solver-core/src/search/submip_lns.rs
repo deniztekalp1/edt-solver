@@ -371,7 +371,7 @@ pub(super) fn retry_infeasible_rens(
         lp_tel,
     ) {
         let used = lp_iters.saturating_sub(before_lp);
-        if face_res.outcome != HeurOutcome::Infeasible
+        if face_res.outcome() != HeurOutcome::Infeasible
             || used > rem_local_lp_cap / 2
             || rem_local_lp_cap.saturating_sub(used) < 200
         {
@@ -427,7 +427,7 @@ pub(super) fn retry_infeasible_rens(
             lp_iters,
             lp_tel,
         );
-        if res.outcome != HeurOutcome::Infeasible
+        if res.outcome() != HeurOutcome::Infeasible
             || lp_iters.saturating_sub(stage_before) > stage_lp_cap / 2
         {
             return Some(res);
@@ -514,14 +514,21 @@ impl CompactSubMip {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TightenSide {
+    Lower,
+    Upper,
+}
+
 #[inline]
 fn apply_tighten_bound(
     is_int: bool,
-    tighten_ub: bool,
+    side: TightenSide,
     lb: &mut f64,
     ub: &mut f64,
     cand: f64,
 ) -> Option<bool> {
+    let tighten_ub = side == TightenSide::Upper;
     let (raw, opp, cur, sign) = if tighten_ub {
         (
             if is_int { (cand + 1e-6).floor() } else { cand },
@@ -592,9 +599,12 @@ fn tighten_from_side(
             continue;
         };
         let cand = (bound - rest) / a;
-        if cand.is_finite()
-            && apply_tighten_bound(is_int[c], (a > 0.0) == is_rhs, &mut lb[c], &mut ub[c], cand)?
-        {
+        let side = if (a > 0.0) == is_rhs {
+            TightenSide::Upper
+        } else {
+            TightenSide::Lower
+        };
+        if cand.is_finite() && apply_tighten_bound(is_int[c], side, &mut lb[c], &mut ub[c], cand)? {
             changed += 1;
         }
     }
@@ -920,11 +930,11 @@ mod tests {
         assert_eq!(res1, res2, "RENS infeasibility retry must be deterministic");
         assert!(iters1 <= 1_000, "LP iter cap must be respected");
         assert!(
-            res1.solution.is_some(),
+            res1.has_solution(),
             "RENS infeasibility retry must unfix x0 and recover feasibility, got {:?}",
-            res1.outcome
+            res1.outcome()
         );
-        if let Some((obj, sol)) = res1.solution {
+        if let Some((obj, sol)) = res1.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!(
                 (sol[0] - 1.0).abs() < 1e-6,
@@ -1009,9 +1019,9 @@ mod tests {
         let res2 = try_crossover_submip(&req, &inc_a, &inc_b, &mut it2, &mut tel2);
 
         assert_eq!(res1, res2, "Crossover LNS must be deterministic");
-        assert_eq!(res1.fixing_rate_pct, Some(50.0));
-        assert!(res1.solution.is_some());
-        if let Some((obj, sol)) = res1.solution {
+        assert_eq!(res1.fixing_rate_pct(), Some(50.0));
+        assert!(res1.has_solution());
+        if let Some((obj, sol)) = res1.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!(
                 (obj - 13.0).abs() < 1e-6,
@@ -1173,11 +1183,11 @@ mod tests {
 
         assert_eq!(res1, res2, "LP-Face RENS fallback must be deterministic");
         assert!(
-            res1.solution.is_some(),
+            res1.has_solution(),
             "LP-Face fallback must free zero-RC x4/x5 and recover feasibility, got {:?}",
-            res1.outcome
+            res1.outcome()
         );
-        if let Some((obj, sol)) = res1.solution {
+        if let Some((obj, sol)) = res1.into_solution() {
             assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
             assert!(
                 (obj - 2.0).abs() <= 1e-6,
@@ -1344,14 +1354,14 @@ mod tests {
         let (mut it1, mut tel1) = (0u64, LpTelemetry::default());
         let res_s1 = try_rens_submip(&req_s1, &mut it1, &mut tel1);
         assert!(
-            res_s1.solution.is_some(),
+            res_s1.has_solution(),
             "Stage 1 (+320) must recover feasibility, got {:?}",
-            res_s1.outcome
+            res_s1.outcome()
         );
         assert!(
-            res_s1.compact_vars <= 700,
+            res_s1.compact_vars() <= 700,
             "Stage 1 must stay compact (<= 700 vars), got {}",
-            res_s1.compact_vars
+            res_s1.compact_vars()
         );
 
         let key_col = n - 1;
@@ -1369,11 +1379,11 @@ mod tests {
         let (mut it2, mut tel2) = (0u64, LpTelemetry::default());
         let res_s2 = try_rens_submip(&req_s2, &mut it2, &mut tel2);
         assert!(
-            res_s2.solution.is_some(),
+            res_s2.has_solution(),
             "Stage 2 (+880) must escalate and recover feasibility, got {:?}",
-            res_s2.outcome
+            res_s2.outcome()
         );
-        if let Some((obj, sol)) = res_s2.solution {
+        if let Some((obj, sol)) = res_s2.into_solution() {
             assert_eq!(verify_original_solution(&prob_s2, &sol), Some(obj));
             assert!((sol[key_col] - 1.0).abs() < 1e-6);
         }

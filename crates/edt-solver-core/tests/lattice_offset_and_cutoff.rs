@@ -524,7 +524,7 @@ fn cutoff_only_no_heuristics_exercises_bnb_objprop_strong_branch_and_parallel() 
                     time_limit_s: 15.0,
                     seed: 42,
                     threads,
-                    verbose: false,
+                    verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
                     enable_strong_branching: true,
                     enable_heuristics: false,
                     max_nodes: None,
@@ -573,7 +573,7 @@ fn cutoff_only_no_heuristics_exercises_bnb_objprop_strong_branch_and_parallel() 
                     out_tight.status
                 );
                 assert!(out_tight.solution.is_none());
-                assert!(out_tight.primal_bound.is_none());
+                assert!(out_tight.primal_bound(p).is_none());
             }
         }
     }

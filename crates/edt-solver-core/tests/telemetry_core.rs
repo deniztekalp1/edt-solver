@@ -4,7 +4,6 @@ use edt_solver_core::lp::{LpConfig, LpProblem, solve_lp};
 use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
 use edt_solver_core::solve::{SolveConfig, solve_mip, solve_mip_with_trace_sink};
 use edt_solver_core::stats::{SolveStatus, TraceEvent, compute_primal_dual_integral};
-use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 static INTERRUPT_GATE: RwLock<()> = RwLock::new(());
@@ -355,6 +354,6 @@ fn request_interrupt_stops_search_gracefully_with_interrupted_status_and_valid_d
         out.stats.dual_bound.is_some_and(f64::is_finite),
         "interrupted solve must preserve safe dual bound"
     );
-    let prof_keys: BTreeMap<_, _> = out.stats.telemetry.profiler.clone();
+    let prof_keys = out.stats.telemetry.profiler;
     assert!(prof_keys.contains_key("presolve"));
 }

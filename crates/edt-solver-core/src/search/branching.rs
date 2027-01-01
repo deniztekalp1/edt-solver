@@ -49,13 +49,25 @@ pub(super) struct SbScratch {
     fbbt: FbbtWork,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundSide {
+    Lower,
+    Upper,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundSource {
+    Branch,
+    Cutoff,
+}
+
 #[inline]
-const fn mk_bc(col: usize, is_lower: bool, bound: f64, from_rc_fix: bool) -> BoundChange {
+const fn mk_bc(col: usize, side: BoundSide, bound: f64, source: BoundSource) -> BoundChange {
     BoundChange {
         col: col as u32,
-        is_lower,
+        is_lower: matches!(side, BoundSide::Lower),
         bound,
-        from_rc_fix,
+        from_rc_fix: matches!(source, BoundSource::Cutoff),
     }
 }
 
@@ -102,11 +114,16 @@ impl SbScratch {
         if lb[var] > ub[var] + BOUND_TOL {
             return ProbePropResult::Infeasible;
         }
+        let side = if is_lower {
+            BoundSide::Lower
+        } else {
+            BoundSide::Upper
+        };
         self.fbbt.propagate_probe_with_obj(
             (ctx.base.reduced, ctx.lp),
             (lb, ub),
             (ctx.base.node_lb, ctx.base.node_ub),
-            &[mk_bc(var, is_lower, bound, false)],
+            &[mk_bc(var, side, bound, BoundSource::Branch)],
             ctx.base.conflicts,
             (ctx.obj_prop, ctx.obj_cutoff),
         )
@@ -122,17 +139,22 @@ impl SbScratch {
         from_cutoff: bool,
         out: &mut Vec<BoundChange>,
     ) {
+        let source = if from_cutoff {
+            BoundSource::Cutoff
+        } else {
+            BoundSource::Branch
+        };
         for k in 0..node_lb.len() {
             if k == branch_var {
                 continue;
             }
             let common_lb = self.down_lb[k].min(self.up_lb[k]);
             if common_lb.is_finite() && common_lb > node_lb[k] + 1e-7 * (1.0 + node_lb[k].abs()) {
-                out.push(mk_bc(k, true, common_lb, from_cutoff));
+                out.push(mk_bc(k, BoundSide::Lower, common_lb, source));
             }
             let common_ub = self.down_ub[k].max(self.up_ub[k]);
             if common_ub.is_finite() && common_ub < node_ub[k] - 1e-7 * (1.0 + node_ub[k].abs()) {
-                out.push(mk_bc(k, false, common_ub, from_cutoff));
+                out.push(mk_bc(k, BoundSide::Upper, common_ub, source));
             }
         }
     }

@@ -176,6 +176,52 @@ pub(super) enum RootOutcome {
     Ready(Box<RootReady>),
 }
 
+/// Narrow outcome returned by root-level structural reformulation hooks.
+pub(super) enum RootReformOutcome {
+    Continue,
+    Finished(Box<SearchOutput>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootReformHook {
+    SeparatorDecomp,
+    TargetReform,
+    PackingHeur,
+    AssignmentPricing,
+}
+
+enum RootReformCtx<'a> {
+    PreLp(&'a LpProblem),
+    PostLp(&'a RootIterData),
+}
+
+fn dispatch_root_reform(
+    hook: RootReformHook,
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+    ctx: RootReformCtx<'_>,
+) -> RootReformOutcome {
+    match (hook, ctx) {
+        (RootReformHook::SeparatorDecomp, RootReformCtx::PreLp(lean_lp)) => {
+            run_pre_lp_separator_decomp(env, st, lean_lp)
+        }
+        (RootReformHook::TargetReform, RootReformCtx::PreLp(lean_lp)) => {
+            run_pre_lp_target_reform(env, st, lean_lp)
+        }
+        (RootReformHook::PackingHeur, RootReformCtx::PreLp(_)) => run_pre_lp_packing_heur(env, st),
+        (RootReformHook::AssignmentPricing, RootReformCtx::PostLp(iter)) => {
+            if !env.config.allows_submip()
+                || !env.config.toggles.is_enabled(Component::AssignmentPricing)
+                || st.root_bound_fathoms()
+            {
+                return RootReformOutcome::Continue;
+            }
+            run_root_assignment_pricing(env, st, iter)
+        }
+        _ => RootReformOutcome::Continue,
+    }
+}
+
 /// Shared read-only configuration for root processing.
 pub(super) struct RootEnv<'a> {
     pub(super) orig_problem: &'a MipProblem,
@@ -407,10 +453,12 @@ fn run_root_restart_loop(
         run_pre_cut_heuristics(env, &mut st, &mut iter, restart_idx);
 
         if restart_idx == 0
-            && env.config.allows_submip()
-            && env.config.toggles.is_enabled(Component::AssignmentPricing)
-            && !st.root_bound_fathoms()
-            && let Some(early) = run_root_assignment_pricing(env, &mut st, &iter)
+            && let RootReformOutcome::Finished(early) = dispatch_root_reform(
+                RootReformHook::AssignmentPricing,
+                env,
+                &mut st,
+                RootReformCtx::PostLp(&iter),
+            )
         {
             return finish_root(st.reduced.num_vars(), early);
         }
@@ -488,13 +536,17 @@ fn run_pre_lp_phase(
     lean_lp: &LpProblem,
     int_vars: &[usize],
 ) -> Option<Box<SearchOutput>> {
-    if let Some(early) = run_pre_lp_separator_decomp(env, st, lean_lp) {
-        return Some(early);
+    for hook in [
+        RootReformHook::SeparatorDecomp,
+        RootReformHook::TargetReform,
+        RootReformHook::PackingHeur,
+    ] {
+        if let RootReformOutcome::Finished(early) =
+            dispatch_root_reform(hook, env, st, RootReformCtx::PreLp(lean_lp))
+        {
+            return Some(early);
+        }
     }
-    if let Some(early) = run_pre_lp_target_reform(env, st, lean_lp) {
-        return Some(early);
-    }
-    run_pre_lp_packing_heur(env, st);
     run_pre_lp_feas_jump(env, st, lean_lp, int_vars);
     run_pre_lp_local_mip(env, st, lean_lp, int_vars);
     run_pre_lp_cdsearch(env, st, lean_lp, int_vars);
@@ -724,15 +776,14 @@ fn finish_root_pruned(
     } else {
         st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
     }
-    let (status, pb, db, s) = if (by_bound || restart_idx > 0) && st.inc.has_verified_solution() {
+    let (status, db, s) = if (by_bound || restart_idx > 0) && st.inc.has_verified_solution() {
         let (pb, s) = st.inc.take_verified();
-        (SolveStatus::Optimal, pb, pb, s)
+        (SolveStatus::Optimal, pb, s)
     } else {
-        (SolveStatus::Infeasible, None, None, None)
+        (SolveStatus::Infeasible, None, None)
     };
     Some(Box::new(st.metrics.clone().finish(
         status,
-        pb,
         db,
         s,
         1,
@@ -858,7 +909,6 @@ fn try_finish_integral_root(
     Some(Box::new(st.metrics.clone().finish(
         SolveStatus::Optimal,
         Some(obj),
-        Some(obj),
         sol_vec,
         1,
         st.trace.events(),
@@ -917,7 +967,7 @@ mod tests {
             time_limit_s: 5.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -972,7 +1022,7 @@ mod tests {
             time_limit_s: 5.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,

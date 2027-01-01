@@ -12,7 +12,7 @@ use crate::search::cdsearch::{CdSearchInput, try_cdsearch};
 use crate::search::diving::{DiveMode, try_diving_heuristic, try_rins_dive};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
 use crate::search::heuristics::{
-    HeurCtx, PolishCtx, polish_binary_incumbent, try_rounding_heuristic,
+    HeurCtx, PolishCtx, RoundingMode, polish_binary_incumbent, try_rounding_heuristic,
 };
 use crate::search::local_mip::{
     LocalMipConfig, LocalMipInput, post_lp_local_mip_efforts, pre_lp_local_mip_efforts,
@@ -20,7 +20,7 @@ use crate::search::local_mip::{
 };
 use crate::search::packing_heur::{PackingConfig, try_packing_incumbent};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
-use crate::search::root::{RootEnv, RootIterData, RootState};
+use crate::search::root::{RootEnv, RootIterData, RootReformOutcome, RootState};
 use crate::search::root_heuristics::{root_budget_allows, root_heur_dual, run_root_recorded};
 use crate::search::submip::relative_gap;
 use crate::search::telemetry::IncumbentTracker;
@@ -113,13 +113,16 @@ fn pre_lp_heur_ready(env: &RootEnv<'_>, st: &RootState<'_, '_>) -> bool {
         && !env.budget.is_stopped()
 }
 
-pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, '_>) {
+pub(super) fn run_pre_lp_packing_heur(
+    env: &RootEnv<'_>,
+    st: &mut RootState<'_, '_>,
+) -> RootReformOutcome {
     if !env.config.enable_heuristics
         || !env.config.allows_submip()
         || st.inc.min_obj().is_some()
         || env.budget.is_time_exceeded()
     {
-        return;
+        return RootReformOutcome::Continue;
     }
     let cfg = PackingConfig::default();
     let sub_budget = env
@@ -139,6 +142,7 @@ pub(super) fn run_pre_lp_packing_heur(env: &RootEnv<'_>, st: &mut RootState<'_, 
             try_packing_incumbent(env.orig_problem, reduced, map, sub_budget, cfg)
         },
     );
+    RootReformOutcome::Continue
 }
 
 pub(super) fn run_pre_lp_cdsearch(
@@ -197,7 +201,7 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     st: &mut RootState<'_, '_>,
     lp: &LpProblem,
 ) -> Option<Box<SearchOutput>> {
-    let (inc_min, inc_orig, triv_min) = (
+    let (inc_min, _inc_orig, triv_min) = (
         st.inc.verified_min_obj()?,
         st.inc.orig_obj()?,
         trivial_min_dual_bound(lp)?,
@@ -226,7 +230,6 @@ pub(super) fn try_finish_pre_lp_trivial_optimal(
     st.metrics.telemetry.search.pruned_tree_weight = 1.0;
     Some(Box::new(st.metrics.clone().finish(
         SolveStatus::Optimal,
-        Some(inc_orig),
         Some(dual_orig),
         st.inc.clone_orig_sol(),
         1,
@@ -564,7 +567,9 @@ impl<'a> InterRoundHeurView<'a> {
                 seed: seed_base,
                 work_cap: (round_cap / 2).max(10_000).min(round_cap),
             },
-            |ctx, solver, iters| try_rounding_heuristic(ctx, solver, has_cont, false, iters),
+            |ctx, solver, iters| {
+                try_rounding_heuristic(ctx, solver, has_cont, RoundingMode::Basic, iters)
+            },
         );
 
         let spent_now = crate::work::current().saturating_sub(w0);

@@ -96,7 +96,7 @@ fn search_cfg(threads: usize, sb: bool, heur: bool) -> SearchConfig {
         time_limit_s: 20.0,
         seed: 42,
         threads,
-        verbose: false,
+        verbosity: edt_solver_core::search::SearchVerbosity::Quiet,
         enable_strong_branching: sb,
         enable_heuristics: heur,
         max_nodes: None,

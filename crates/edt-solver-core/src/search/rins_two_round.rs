@@ -117,13 +117,19 @@ impl RinsRoundDiag {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandKind {
+    OutOfBounds,
+    Disagreement,
+    SupportAgreement,
+    ZeroAgreement,
+}
+
 #[derive(Clone, Copy)]
 struct IntCand {
     col: usize,
     inc_val: f64,
-    in_bounds: bool,
-    is_disagreement: bool,
-    is_support: bool,
+    kind: CandKind,
 }
 
 fn collect_int_cands(req: &SubMipReq<'_>, red_inc: &[f64], disagreement_tol: f64) -> Vec<IntCand> {
@@ -143,12 +149,19 @@ fn collect_int_cands(req: &SubMipReq<'_>, red_inc: &[f64], disagreement_tol: f64
             .copied()
             .filter(|x| x.is_finite() && inc_val.is_finite())
             .map_or(f64::INFINITY, |x| (x - inc_val).abs());
+        let kind = if !in_bounds {
+            CandKind::OutOfBounds
+        } else if diff > disagreement_tol {
+            CandKind::Disagreement
+        } else if inc_val.abs() > 1e-6 {
+            CandKind::SupportAgreement
+        } else {
+            CandKind::ZeroAgreement
+        };
         cands.push(IntCand {
             col: j,
             inc_val,
-            in_bounds,
-            is_disagreement: !in_bounds || diff > disagreement_tol,
-            is_support: inc_val.is_finite() && inc_val.abs() > 1e-6,
+            kind,
         });
     }
     cands
@@ -162,15 +175,20 @@ fn apply_policy_fixings(
     cur_ub: &[f64],
 ) -> (Vec<f64>, Vec<f64>, usize) {
     let (mut sub_lb, mut sub_ub, mut fixed_cnt) = (cur_lb.to_vec(), cur_ub.to_vec(), 0usize);
-    for c in cands.iter().filter(|c| c.in_bounds) {
-        let free = match policy {
-            RinsTwoRoundPolicy::DisagreementOnly => c.is_disagreement,
-            RinsTwoRoundPolicy::DisagreementSupport => c.is_disagreement || c.is_support,
-            RinsTwoRoundPolicy::DisagreementSupportSample { sample_pct } => {
-                c.is_disagreement
-                    || c.is_support
-                    || (sample_pct > 0
-                        && (det_tie_hash(round_seed, c.col) % 100) < u64::from(sample_pct))
+    for c in cands.iter().filter(|c| c.kind != CandKind::OutOfBounds) {
+        let free = match (c.kind, policy) {
+            (CandKind::Disagreement, _)
+            | (
+                CandKind::SupportAgreement,
+                RinsTwoRoundPolicy::DisagreementSupport
+                | RinsTwoRoundPolicy::DisagreementSupportSample { .. },
+            ) => true,
+            (
+                CandKind::ZeroAgreement,
+                RinsTwoRoundPolicy::DisagreementSupportSample { sample_pct },
+            ) => sample_pct > 0 && (det_tie_hash(round_seed, c.col) % 100) < u64::from(sample_pct),
+            (CandKind::OutOfBounds | CandKind::SupportAgreement | CandKind::ZeroAgreement, _) => {
+                false
             }
         };
         if !free {
@@ -338,7 +356,7 @@ fn try_rins_two_round_step(
         lp_tel,
     );
     if matches!(
-        result.termination,
+        result.termination(),
         Some(crate::stats::SolveStatus::Optimal | crate::stats::SolveStatus::Infeasible)
     ) {
         history.record_exhausted(built.sub_lb, built.sub_ub);
@@ -637,11 +655,11 @@ mod tests {
             let mut history = NeighborhoodHistory::default();
 
             let (res_opt, _) = run_step_for_test(&prob_opt, &lp_primal, &mut history);
-            assert_eq!(res_opt.termination, Some(SolveStatus::Optimal));
+            assert_eq!(res_opt.termination(), Some(SolveStatus::Optimal));
             assert!(history.contains(&[0.0, 0.0, 0.0, 0.0], &[1.0, 1.0, 0.0, 0.0]));
 
             let (res_skip, diag_skip) = run_step_for_test(&prob_opt, &lp_primal, &mut history);
-            assert_eq!(res_skip.outcome, HeurOutcome::AlreadyExhausted);
+            assert_eq!(res_skip.outcome(), HeurOutcome::AlreadyExhausted);
             assert_eq!(diag_skip.skip_reason.as_deref(), Some("already_exhausted"));
 
             let prob_compact_fail = binary_problem(
@@ -657,7 +675,7 @@ mod tests {
             );
             let (res_fail, diag_fail) =
                 run_step_for_test(&prob_compact_fail, &[0.5, 0.5, 0.5, 0.0], &mut history);
-            assert_eq!(res_fail.termination, None);
+            assert_eq!(res_fail.termination(), None);
             assert_eq!(diag_fail.skip_reason.as_deref(), Some("compact_failed"));
             assert!(history.contains(&[0.0, 0.0, 0.0, 0.0], &[1.0, 1.0, 0.0, 0.0]));
         }
@@ -678,7 +696,7 @@ mod tests {
             let mut history = NeighborhoodHistory::default();
             let (res_infeas, _) =
                 run_step_for_test(&prob_infeas, &[0.5, 0.5, 0.5, 0.0, 0.0], &mut history);
-            assert_eq!(res_infeas.termination, Some(SolveStatus::Infeasible));
+            assert_eq!(res_infeas.termination(), Some(SolveStatus::Infeasible));
             assert!(history.contains(&[0.0, 0.0, 0.0, 0.0, 0.0], &[1.0, 1.0, 1.0, 0.0, 0.0]));
         }
     }

@@ -730,7 +730,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -833,8 +833,8 @@ mod tests {
         assert_eq!(out_1t.status, SolveStatus::Optimal);
         assert_eq!(out_4t_a.status, SolveStatus::Optimal);
         assert_eq!(out_4t_b.status, SolveStatus::Optimal);
-        assert_eq!(out_1t.primal_bound, out_4t_a.primal_bound);
-        assert_eq!(out_4t_a.primal_bound, out_4t_b.primal_bound);
+        assert_eq!(out_1t.primal_bound(&prob), out_4t_a.primal_bound(&prob));
+        assert_eq!(out_4t_a.primal_bound(&prob), out_4t_b.primal_bound(&prob));
 
         assert_eq!(out_4t_a.nodes, out_4t_b.nodes);
         assert_eq!(out_4t_a.lp_iters, out_4t_b.lp_iters);
@@ -910,7 +910,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -1112,7 +1112,7 @@ mod tests {
         };
         assert_eq!(a.status, SolveStatus::Optimal);
         assert_eq!(s.status, SolveStatus::Optimal);
-        assert_eq!(a.primal_bound, s.primal_bound);
+        assert_eq!(a.primal_bound(&prob), s.primal_bound(&prob));
         assert_eq!(a.nodes, b.nodes);
         assert_eq!(a.lp_iters, b.lp_iters);
         assert_eq!(
@@ -1132,7 +1132,7 @@ mod tests {
         let n = prob.num_vars();
         let base_lp = LpProblem::from_mip(&prob, None, None);
         let orig_m = base_lp.num_rows;
-        let mut lp_with_cuts = base_lp.clone();
+        let mut lp_with_cuts = base_lp;
         let added = lp_with_cuts.add_rows_batch(&[
             ((0..n).collect(), vec![1.0; n], f64::NEG_INFINITY, 4.0),
             (vec![0, 1, 2], vec![1.0, 1.0, 1.0], f64::NEG_INFINITY, 2.0),

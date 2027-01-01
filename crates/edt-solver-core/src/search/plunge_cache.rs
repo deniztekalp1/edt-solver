@@ -8,7 +8,7 @@
 use crate::index::NodeId;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::conflict_trail::{apply_node_bounds_trailed, apply_suffix_bounds_trailed};
-use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropStatus};
+use crate::search::fbbt_obj::{ObjBaseline, ObjPhaseOpts, ObjPropStatus, TrailMode};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
 use crate::search::tree_state::BoundChain;
 use crate::search::types::SearchNode;
@@ -64,6 +64,12 @@ pub(super) enum NodeBoundsInit {
     DirectInfeasible { from_cutoff: bool },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PropSnapFlags {
+    pub(super) cutoff_tightened: bool,
+    pub(super) obj_at_fixpoint: bool,
+}
+
 impl TreeState<'_, '_> {
     #[inline]
     pub(super) fn invalidate_plunge_cache(&mut self) {
@@ -71,14 +77,10 @@ impl TreeState<'_, '_> {
     }
 
     #[inline]
-    pub(super) fn capture_prop_snap(
-        &self,
-        cutoff_tightened: bool,
-        obj_at_fixpoint: bool,
-    ) -> PropStateSnap {
+    pub(super) fn capture_prop_snap(&self, flags: PropSnapFlags) -> PropStateSnap {
         PropStateSnap {
-            cutoff_tightened,
-            obj_at_fixpoint,
+            cutoff_tightened: flags.cutoff_tightened,
+            obj_at_fixpoint: flags.obj_at_fixpoint,
             lp_epoch_id: self.cuts.lp_epoch.id,
             conflict_len: self.prop.conflicts.len(),
             conflict_gen_len: self.prop.conflicts.gen_len(),
@@ -251,7 +253,15 @@ impl TreeState<'_, '_> {
                 cutoff,
                 (&mut self.buf.node_lb, &mut self.buf.node_ub),
                 (store, watches),
-                ObjPhaseOpts::full_node(self.cuts.lp_epoch.lp.num_rows, !ran_symmetry, true),
+                ObjPhaseOpts::full_node(
+                    self.cuts.lp_epoch.lp.num_rows,
+                    if ran_symmetry {
+                        ObjBaseline::Full
+                    } else {
+                        ObjBaseline::RootTouched
+                    },
+                    TrailMode::Record,
+                ),
             );
             self.metrics.telemetry.search.obj_prop_calls += out.calls;
             self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
@@ -482,7 +492,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: false,
             enable_heuristics: false,
             max_nodes: None,
@@ -507,7 +517,7 @@ mod tests {
                 node.id
             );
             let NodeBoundsInit::Incremental(ctx) = init else {
-                return st.capture_prop_snap(false, false);
+                return st.capture_prop_snap(PropSnapFlags::default());
             };
             Some(ctx)
         } else {
@@ -525,9 +535,12 @@ mod tests {
             obj_at_fixpoint,
         } = prop
         else {
-            return st.capture_prop_snap(false, false);
+            return st.capture_prop_snap(PropSnapFlags::default());
         };
-        st.capture_prop_snap(cutoff_tightened, obj_at_fixpoint)
+        st.capture_prop_snap(PropSnapFlags {
+            cutoff_tightened,
+            obj_at_fixpoint,
+        })
     }
 
     #[test]
@@ -670,7 +683,7 @@ mod tests {
 
         let p_chain = BoundChain::empty().push_one(mk_bc(0, true, 1.0, false));
         let c_chain = p_chain.push_one(mk_bc(3, true, 1.0, false));
-        let p_node = mk_node(10, Some(0), 1, p_chain.clone());
+        let p_node = mk_node(10, Some(0), 1, p_chain);
         let c_node = mk_node(11, Some(10), 2, c_chain.clone());
         let other_node = mk_node(12, Some(99), 2, c_chain);
 

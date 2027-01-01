@@ -369,6 +369,14 @@ pub struct SubsystemTelemetry {
     pub rins_two_round: Vec<crate::search::rins_two_round::RinsRoundDiag>,
 }
 
+/// Result classification of a single primal heuristic invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeuristicRunResult {
+    NoSolution,
+    FeasibleNoImprove,
+    Improved,
+}
+
 impl SubsystemTelemetry {
     /// Records one cut-family separation call's generated count and elapsed time.
     pub fn record_cut_generated(&mut self, family: &str, generated: u64, time_s: f64) {
@@ -392,19 +400,16 @@ impl SubsystemTelemetry {
     }
 
     /// Records one primal heuristic invocation and whether it found/improved a solution.
-    pub fn record_heuristic(
-        &mut self,
-        name: &str,
-        found_feasible: bool,
-        improved: bool,
-        time_s: f64,
-    ) {
+    pub fn record_heuristic(&mut self, name: &str, result: HeuristicRunResult, time_s: f64) {
         let entry = self.heuristics.entry(name.to_string()).or_default();
         entry.calls += 1;
-        if found_feasible {
+        if matches!(
+            result,
+            HeuristicRunResult::FeasibleNoImprove | HeuristicRunResult::Improved
+        ) {
             entry.feasible += 1;
         }
-        if improved {
+        if result == HeuristicRunResult::Improved {
             entry.improved += 1;
         }
         entry.time_s += time_s;
@@ -853,7 +858,7 @@ mod tests {
             time_limit_s: 10.0,
             seed: 42,
             threads: 1,
-            verbose: false,
+            verbosity: crate::search::SearchVerbosity::Quiet,
             enable_strong_branching: true,
             enable_heuristics: false,
             max_nodes: None,

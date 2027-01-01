@@ -287,7 +287,8 @@ pub(super) fn pop_next_serial_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     crate::work::add((st.lp().num_rows + st.lp().num_cols + 64) as u64);
     let max_d = &mut st.metrics.telemetry.search.max_depth;
     *max_d = (*max_d).max(node.depth as usize);
-    if env.config.verbose && st.ctrl.nodes_processed - st.ctrl.last_log_nodes >= 500 {
+    if env.config.verbosity.is_verbose() && st.ctrl.nodes_processed - st.ctrl.last_log_nodes >= 500
+    {
         st.ctrl.last_log_nodes = st.ctrl.nodes_processed;
         eprintln!(
             "nodes={} open={} dual={:.6} primal={:?} iters={} t={:.2}s",
@@ -546,17 +547,23 @@ pub(super) fn lp_bound_prune_site(status: LpStatus) -> BoundPruneSite {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FbbtInfeasAction {
+    PruneOnly,
+    LearnConflict,
+}
+
 pub(super) fn handle_serial_fbbt_infeasible(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     dbg_in_node: bool,
-    learn_conflict: bool,
+    action: FbbtInfeasAction,
 ) -> LoopControl {
     paranoia_assert_node_not_pruned(dbg_in_node, "node_fbbt_infeasible");
     st.record_pruned_node_weight(node.depth);
     st.metrics.telemetry.search.nodes_pruned_infeasible += 1;
-    if learn_conflict && st.handle_fbbt_infeasible(env, node) {
+    if action == FbbtInfeasAction::LearnConflict && st.handle_fbbt_infeasible(env, node) {
         st.ctrl.pruned_tree_weight = 1.0;
         st.ctrl.open_nodes.clear();
         st.exec.plunge_mut().active_node = None;

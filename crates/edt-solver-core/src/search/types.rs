@@ -43,6 +43,26 @@ impl SearchRole {
     }
 }
 
+/// Logging verbosity for the B&B search stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchVerbosity {
+    #[default]
+    Quiet,
+    Verbose,
+}
+
+impl SearchVerbosity {
+    #[must_use]
+    pub const fn from_bool(verbose: bool) -> Self {
+        if verbose { Self::Verbose } else { Self::Quiet }
+    }
+
+    #[must_use]
+    pub const fn is_verbose(self) -> bool {
+        matches!(self, Self::Verbose)
+    }
+}
+
 /// Configuration options for the B&B search stage.
 #[derive(Debug, Clone)]
 pub struct SearchConfig {
@@ -50,7 +70,7 @@ pub struct SearchConfig {
     pub seed: u64,
     /// Number of worker threads (`1` = sequential zero-overhead path, `>1` = deterministic batch-parallel).
     pub threads: usize,
-    pub verbose: bool,
+    pub verbosity: SearchVerbosity,
     pub enable_strong_branching: bool,
     pub enable_heuristics: bool,
     /// Optional node cap (used by node-capped Sub-MIP heuristics such as RINS).
@@ -76,7 +96,6 @@ impl SearchConfig {
 #[derive(Debug, Clone)]
 pub struct SearchOutput {
     pub status: SolveStatus,
-    pub primal_bound: Option<f64>,
     pub dual_bound: Option<f64>,
     pub solution: Option<Vec<f64>>,
     pub nodes: u64,
@@ -88,6 +107,14 @@ pub struct SearchOutput {
     pub search_s: f64,
     pub trace: Vec<TraceEvent>,
     pub telemetry: SubsystemTelemetry,
+}
+
+impl SearchOutput {
+    /// Evaluates the primal objective of `self.solution` in `problem`'s objective space.
+    #[must_use]
+    pub fn primal_bound(&self, problem: &MipProblem) -> Option<f64> {
+        self.solution.as_deref().map(|s| problem.eval_obj(s))
+    }
 }
 
 /// Single bound tightening applied on the path from root to a B&B node.

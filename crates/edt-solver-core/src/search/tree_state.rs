@@ -18,24 +18,28 @@ use crate::search::{
 use crate::stats::SolveStatus;
 use std::sync::Arc;
 
+pub(super) enum DeductionTarget<'a> {
+    Root,
+    Node(&'a mut Vec<BoundChange>),
+}
+
 impl TreeState<'_, '_> {
     pub(super) fn apply_sb_common_deductions(
         &mut self,
         env: &TreeEnv<'_>,
-        extra_changes: Option<&mut Vec<BoundChange>>,
+        mut target: DeductionTarget<'_>,
         deductions: &[BoundChange],
-        is_root: bool,
         dbg_in_node: bool,
     ) -> bool {
         if deductions.is_empty() {
             return true;
         }
+        let is_root = matches!(target, DeductionTarget::Root);
         let (lb, ub) = if is_root {
             (&mut self.model.root_lb, &mut self.model.root_ub)
         } else {
             (&mut self.buf.node_lb, &mut self.buf.node_ub)
         };
-        let mut changes = extra_changes;
         let mut any_improved = false;
         for &bc in deductions {
             let c = bc.col as usize;
@@ -53,7 +57,7 @@ impl TreeState<'_, '_> {
                 return false;
             }
             any_improved |= improved;
-            if improved && let Some(ref mut list) = changes {
+            if improved && let DeductionTarget::Node(ref mut list) = target {
                 list.push(bc);
             }
         }
@@ -91,9 +95,8 @@ impl TreeState<'_, '_> {
         let before = extra_delta.len();
         if !self.apply_sb_common_deductions(
             env,
-            Some(extra_delta),
+            DeductionTarget::Node(extra_delta),
             extra_deductions,
-            false,
             dbg_in_node,
         ) {
             self.record_pruned_node_weight(depth);

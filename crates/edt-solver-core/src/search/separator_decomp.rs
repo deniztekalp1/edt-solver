@@ -2,7 +2,7 @@ use crate::budget::{Budget, Timer};
 use crate::index::NodeId;
 use crate::lp::LpProblem;
 use crate::reformulate::lattice::detect_exact_obj_lattice;
-use crate::search::root::{RootEnv, RootState};
+use crate::search::root::{RootEnv, RootReformOutcome, RootState};
 use crate::search::separator_detect::{
     CertEdge, CertVertex, ColoringModel, NonKColorableCert, VerifiedColorBound,
     extract_coloring_model, passes_cheap_screen, verify_non_k_colorable_certificate,
@@ -11,7 +11,6 @@ use crate::search::target_reform::{
     check_paranoia_infeasible, finish_pre_lp_reform_call, lift_exact_bound_to_min_f64,
     record_certified_root_dual,
 };
-use crate::search::types::SearchOutput;
 use crate::stats::HeurPhase;
 use crate::toggles::Component;
 use std::cmp::Reverse;
@@ -795,12 +794,12 @@ pub(super) fn run_pre_lp_separator_decomp(
     env: &RootEnv<'_>,
     st: &mut RootState<'_, '_>,
     lean_lp: &LpProblem,
-) -> Option<Box<SearchOutput>> {
+) -> RootReformOutcome {
     if !env.config.toggles.is_enabled(Component::SeparatorDecomp)
         || !env.config.allows_submip()
         || env.budget.is_stopped()
     {
-        return None;
+        return RootReformOutcome::Continue;
     }
     let (work_before, t0) = (crate::work::current(), Timer::start());
     let sub_budget = env.budget.sub_budget_with_work(
@@ -808,12 +807,14 @@ pub(super) fn run_pre_lp_separator_decomp(
         SEPARATOR_WORK_CAP,
     );
     if !passes_cheap_screen(&st.reduced, sub_budget) {
-        return None;
+        return RootReformOutcome::Continue;
     }
-    let model = extract_coloring_model(&st.reduced, sub_budget)?;
+    let Some(model) = extract_coloring_model(&st.reduced, sub_budget) else {
+        return RootReformOutcome::Continue;
+    };
     let blocks = biconnected_components(&model.adj);
     if blocks.is_empty() {
-        return None;
+        return RootReformOutcome::Continue;
     }
 
     let primal_before = st.inc.orig_obj();

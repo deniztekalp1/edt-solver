@@ -4,7 +4,7 @@ use crate::problem::{MipProblem, VarType};
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::diving::{DiveMode, try_diving_heuristic};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
-use crate::search::heuristics::{HeurCtx, try_rounding_heuristic};
+use crate::search::heuristics::{HeurCtx, RoundingMode, try_rounding_heuristic};
 use crate::search::root::{RootEnv, RootIterData, RootState};
 use crate::search::root_heuristics::{accept_root, root_heur_ctx};
 use crate::search::submip::{SubMipBudgetMode, SubMipReq, relative_gap, try_rens_submip};
@@ -181,7 +181,7 @@ fn run_central_rounding_repair(
         &ctx,
         &mut iter.lean_solver,
         iter.has_continuous,
-        true,
+        RoundingMode::WithShifted,
         &mut st.metrics.lp_iters,
     ) {
         tracker.accept_candidate(env, st, sol, "root:central_round");
@@ -297,7 +297,7 @@ fn run_snapped_rens(
     };
     let sub = try_rens_submip(&req, &mut st.metrics.lp_iters, &mut sub_lp);
     st.metrics.telemetry.lp.merge(&sub_lp);
-    if let Some((_obj, sol)) = sub.solution {
+    if let Some((_obj, sol)) = sub.into_solution() {
         tracker.accept_candidate(env, st, sol, "root:central_round");
     }
 }
@@ -339,7 +339,7 @@ fn try_snap_round_and_dive(
             &ctx,
             &mut iter.lean_solver,
             iter.has_continuous,
-            true,
+            RoundingMode::WithShifted,
             &mut st.metrics.lp_iters,
         )
     } else {
