@@ -450,3 +450,55 @@ fn vub_tiny_coeff_large_range_regression_preserves_true_optimum() {
         );
     }
 }
+
+#[test]
+fn tiny_coeff_singleton_sub_mps_preserves_true_optimum() {
+    let mps_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("regressions")
+        .join("tiny_coeff_singleton_sub.mps");
+    let parsed = read_mps_file(&mps_path);
+    assert!(
+        parsed.is_ok(),
+        "failed to parse {}: {:?}",
+        mps_path.display(),
+        parsed.err()
+    );
+    let Ok(prob) = parsed else {
+        return;
+    };
+
+    let vals: Vec<f64> = prob
+        .vars
+        .iter()
+        .map(|v| match v.name.as_str() {
+            "X0" => 1e10,
+            "X1" => 1.0,
+            _ => 0.0,
+        })
+        .collect();
+    let verified = verify_original_solution(&prob, &vals);
+    assert!(
+        verified.is_some_and(|obj| (obj - (-3.0)).abs() <= 1e-6),
+        "witness must be feasible at -3.0, got {verified:?}"
+    );
+
+    let out = solve_mip(
+        &prob,
+        &SolveConfig {
+            seed: 42,
+            debug_solution: Some(DebugSolution::new(vals, 1e-6)),
+            ..SolveConfig::default()
+        },
+    );
+    assert_eq!(out.stats.status, SolveStatus::Optimal);
+    let primal = out.stats.primal_bound.unwrap_or(f64::NAN);
+    let dual = out.stats.dual_bound.unwrap_or(f64::NAN);
+    assert!(
+        (primal - (-3.0)).abs() <= 1e-5,
+        "expected primal -3.0, got {primal} (dual={dual})"
+    );
+    assert!(dual <= -3.0 + 1e-5, "invalid dual bound {dual} > -3.0");
+}

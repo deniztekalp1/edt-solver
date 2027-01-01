@@ -116,7 +116,7 @@ pub(super) fn count_unfixed_nz(st: &PresolveState<'_>, r: usize) -> usize {
     st.row_cols[r]
         .iter()
         .zip(st.row_vals[r].iter())
-        .filter(|&(&c, &a)| a.abs() > 1e-13 && !st.substituted[c] && !st.is_fixed(c))
+        .filter(|&(&c, &a)| a != 0.0 && !st.substituted[c] && !st.is_fixed(c))
         .count()
 }
 
@@ -237,7 +237,6 @@ impl<'a> PresolveState<'a> {
     pub(super) fn build_col_incidence_budgeted(
         &self,
         max_row_len: usize,
-        coeff_tol: f64,
         budget: Budget,
     ) -> Option<Vec<Vec<usize>>> {
         let mut col_rows: Vec<Vec<usize>> = vec![Vec::new(); self.num_vars()];
@@ -249,12 +248,21 @@ impl<'a> PresolveState<'a> {
                 continue;
             }
             for (&j, &a) in self.row_cols[i].iter().zip(self.row_vals[i].iter()) {
-                if a.abs() > coeff_tol && !self.substituted[j] {
+                if a != 0.0 && !self.substituted[j] {
                     col_rows[j].push(i);
                 }
             }
         }
         Some(col_rows)
+    }
+
+    #[inline]
+    pub(super) fn is_safe_merged_zero(&self, col: usize, merged: f64, scale: f64) -> bool {
+        merged == 0.0
+            || (merged.abs() <= 1e-13 * scale
+                && self.lb[col].is_finite()
+                && self.ub[col].is_finite()
+                && merged.abs() * self.lb[col].abs().max(self.ub[col].abs()) <= 1e-11)
     }
 
     #[inline]
@@ -313,7 +321,7 @@ impl<'a> PresolveState<'a> {
     pub(super) fn prune_row_zeros(&mut self, r: usize) {
         let mut w = 0usize;
         for p in 0..self.row_cols[r].len() {
-            if self.row_vals[r][p].abs() > 1e-13 {
+            if self.row_vals[r][p] != 0.0 {
                 self.row_cols[r][w] = self.row_cols[r][p];
                 self.row_vals[r][w] = self.row_vals[r][p];
                 w += 1;
@@ -376,13 +384,19 @@ impl<'a> PresolveState<'a> {
         for p in 0..self.row_cols[r].len() {
             let c = self.row_cols[r][p];
             let old_v = self.row_vals[r][p];
-            let mut v = old_v;
-            if let Ok(ti) = sorted_terms.binary_search_by_key(&c, |&(k, _)| k) {
+            let (v, drop) = if let Ok(ti) = sorted_terms.binary_search_by_key(&c, |&(k, _)| k) {
                 matched[ti] = true;
-                v += coeff_e * sorted_terms[ti].1;
-            }
-            if v.abs() > 1e-13 {
-                if old_v.abs() <= 1e-13 {
+                let add = coeff_e * sorted_terms[ti].1;
+                let merged = old_v + add;
+                let cancel = old_v != 0.0
+                    && add != 0.0
+                    && self.is_safe_merged_zero(c, merged, old_v.abs().max(add.abs()));
+                (merged, merged == 0.0 || cancel)
+            } else {
+                (old_v, old_v == 0.0)
+            };
+            if !drop {
+                if old_v == 0.0 {
                     col_rows[c].push(r);
                 }
                 self.row_cols[r][w] = c;
@@ -394,7 +408,7 @@ impl<'a> PresolveState<'a> {
         self.row_vals[r].truncate(w);
         for (ti, &(k, w_k)) in sorted_terms.iter().enumerate() {
             let add_k = coeff_e * w_k;
-            if !matched[ti] && add_k.abs() > 1e-13 {
+            if !matched[ti] && add_k != 0.0 {
                 self.row_cols[r].push(k);
                 self.row_vals[r].push(add_k);
                 col_rows[k].push(r);
@@ -411,18 +425,21 @@ impl<'a> PresolveState<'a> {
     ) {
         for &(k, w_k) in terms {
             let add_k = coeff_e * w_k;
-            if add_k.abs() <= 1e-13 {
+            if add_k == 0.0 {
                 continue;
             }
             if let Some(pos_k) = self.row_cols[r].iter().position(|&c| c == k) {
                 let old_v = self.row_vals[r][pos_k];
                 let merged = old_v + add_k;
-                if merged.abs() <= 1e-13 {
+                if merged == 0.0
+                    || (old_v != 0.0
+                        && self.is_safe_merged_zero(k, merged, old_v.abs().max(add_k.abs())))
+                {
                     self.row_cols[r].swap_remove(pos_k);
                     self.row_vals[r].swap_remove(pos_k);
                 } else {
                     self.row_vals[r][pos_k] = merged;
-                    if old_v.abs() <= 1e-13 {
+                    if old_v == 0.0 {
                         col_rows[k].push(r);
                     }
                 }
@@ -661,7 +678,7 @@ impl<'a> PresolveState<'a> {
                         continue;
                     }
                     assert!(
-                        a.abs() <= 1e-13 || !self.substituted[c],
+                        a == 0.0 || !self.substituted[c],
                         "PARANOIA: {context} active row {i} still references substituted col {c} (a={a})"
                     );
                     if let Some(&x) = dbg.values.get(c) {
@@ -1136,8 +1153,7 @@ mod tests {
             return;
         };
         st.row_vals[0][1] = 0.0;
-        let Some(mut col_rows) =
-            st.build_col_incidence_budgeted(usize::MAX, 1e-13, Budget::unbounded())
+        let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, Budget::unbounded())
         else {
             return;
         };
@@ -1169,8 +1185,7 @@ mod tests {
             return;
         };
         st.row_vals[0][1] = 0.0;
-        let Some(mut col_rows) =
-            st.build_col_incidence_budgeted(usize::MAX, 1e-13, Budget::unbounded())
+        let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, Budget::unbounded())
         else {
             return;
         };

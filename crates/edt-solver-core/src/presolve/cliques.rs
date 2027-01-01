@@ -145,7 +145,7 @@ impl CliqueBuilder {
         };
         let (mut shift, mut terms) = (0.0_f64, Vec::new());
         for (&j, &a_raw) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-            if a_raw.abs() <= 1e-13 || st.substituted[j] {
+            if a_raw == 0.0 || st.substituted[j] {
                 continue;
             }
             let a = sign * a_raw;
@@ -563,7 +563,7 @@ fn extract_vub_row(st: &PresolveState<'_>, i: usize) -> Option<VubRow> {
     };
     let (mut unfixed, mut cnt, mut shift) = ([(0usize, 0.0_f64); 2], 0usize, 0.0_f64);
     for (&j, &a_raw) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-        if a_raw.abs() <= 1e-13 || st.substituted[j] {
+        if a_raw == 0.0 || st.substituted[j] {
             continue;
         }
         let a = sign * a_raw;
@@ -760,7 +760,7 @@ fn substitute_clique_equivalences(
     if equivs.is_empty() {
         return false;
     }
-    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, 1e-13, budget) else {
+    let Some(mut col_rows) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
         return false;
     };
     let mut changed = false;

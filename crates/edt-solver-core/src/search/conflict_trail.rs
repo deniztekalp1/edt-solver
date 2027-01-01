@@ -419,7 +419,7 @@ fn collect_linear_candidates(
     let mut cands: Vec<LinearCand> = Vec::new();
 
     for (j, a) in terms {
-        if a.abs() <= 1e-12 {
+        if a == 0.0 {
             continue;
         }
         let is_forced = forced.is_some_and(|(fc, _, _)| fc == j);
@@ -546,7 +546,7 @@ fn verify_linear_candidates(
     let mut verified_act = 0.0_f64;
     let mut verified_abs = rhs.abs();
     for (j, a) in terms {
-        if a.abs() <= 1e-12 {
+        if a == 0.0 {
             continue;
         }
         let bnd = if let Some((fc, f_is_lb, fb)) = forced
@@ -698,7 +698,7 @@ fn collect_farkas_candidates(
     let mut cands: Vec<(u32, bool, f64)> = Vec::new();
     for &j in &ws.idx {
         let aj = ws.dense[j];
-        if aj.abs() <= 1e-12 {
+        if aj == 0.0 {
             continue;
         }
         let unfixed =
@@ -1019,7 +1019,7 @@ fn verify_farkas_ineq_paranoia(
         .iter()
         .filter_map(|&j| {
             let aj = ws.dense[j];
-            (aj.abs() > 1e-12).then_some((ColIdx(model.map.reduced_to_orig[j] as u32), aj))
+            (aj != 0.0).then_some((ColIdx(model.map.reduced_to_orig[j] as u32), aj))
         })
         .unzip();
     dbg.check_le_cut(&cols, &vals, rhs, label);

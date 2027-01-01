@@ -620,7 +620,7 @@ fn extract_bin_implications(
         let (mut s_min, mut s_max, mut f_scale, mut ok) = (0.0_f64, 0.0_f64, 0.0_f64, true);
         for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
             let (c, a) = (lp.row_cols[pos], lp.row_vals[pos]);
-            if a.abs() <= 1e-12 {
+            if a == 0.0 {
                 continue;
             }
             if ub[c] - lb[c] <= BOUND_TOL {

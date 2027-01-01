@@ -420,7 +420,7 @@ impl ProbeEngine {
             }
             row_sides[i] = sides;
             for (&c, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-                if a.abs() > 1e-12 && !st.substituted[c] {
+                if a != 0.0 && !st.substituted[c] {
                     col_rows[c].push((i as u32, a > 0.0));
                 }
             }

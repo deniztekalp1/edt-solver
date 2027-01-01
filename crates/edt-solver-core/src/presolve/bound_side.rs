@@ -201,7 +201,7 @@ pub(super) fn collect_unfixed_row_terms(
     out.clear();
     let mut shift = 0.0_f64;
     for (&j, &a) in st.row_cols[row].iter().zip(&st.row_vals[row]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {

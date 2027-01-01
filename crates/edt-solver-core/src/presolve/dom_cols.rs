@@ -72,7 +72,7 @@ fn eliminate_dominated_covering_rows(st: &mut PresolveState<'_>, budget: Budget)
         }
         let (mut cols, mut shift, mut ok) = (Vec::new(), 0.0_f64, true);
         for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-            if a.abs() <= 1e-13 || st.substituted[j] {
+            if a == 0.0 || st.substituted[j] {
                 continue;
             }
             if st.is_fixed(j) {
@@ -151,7 +151,7 @@ struct UnitBoundRow {
 fn parse_unit_bound_row(st: &PresolveState<'_>, i: usize) -> Option<(bool, f64, u64, Vec<usize>)> {
     let (mut sign, mut shift, mut cols) = (0.0_f64, 0.0_f64, Vec::new());
     for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-        if a.abs() <= 1e-13 || st.substituted[j] {
+        if a == 0.0 || st.substituted[j] {
             continue;
         }
         if st.is_fixed(j) {
@@ -502,7 +502,7 @@ fn build_cover_col_tables(st: &PresolveState<'_>, budget: Budget) -> Option<Cove
         }
         let (has_lhs, has_rhs) = (st.row_lhs[i].is_finite(), st.row_rhs[i].is_finite());
         for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+            if a == 0.0 || st.substituted[j] || st.is_fixed(j) {
                 continue;
             }
             if has_lhs && has_rhs {
@@ -674,7 +674,7 @@ fn build_eq_col_tables(st: &PresolveState<'_>, budget: Budget) -> Option<EqColTa
         let (has_lhs, has_rhs) = (st.row_lhs[i].is_finite(), st.row_rhs[i].is_finite());
         let two_sided = has_lhs && has_rhs;
         for (&j, &a) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
-            if a.abs() <= 1e-13 || st.substituted[j] || st.is_fixed(j) {
+            if a == 0.0 || st.substituted[j] || st.is_fixed(j) {
                 continue;
             }
             if two_sided {
