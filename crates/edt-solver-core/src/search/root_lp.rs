@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::budget::{Budget, is_interrupted};
 use crate::lp::crossover::solve_lp_barrier_with_crossover_and_point;
 use crate::lp::{
-    DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus,
+    DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus, should_dualize,
     solve_lp_barrier_with_crossover_profiled,
 };
 use crate::presolve::{BlockProjectionCertData, compute_checked_price_bound};
@@ -61,7 +61,8 @@ pub(super) fn solve_root_lp_dispatch(
         env.budget.is_deterministic(),
         barrier_enabled,
         lean_lp.row_vals.len(),
-    ) {
+    ) && !should_dualize(lean_lp, &LpConfig::default())
+    {
         let (solver, sol) =
             solve_root_lp_concurrent_race(lean_lp, env.budget, seed, &mut st.metrics);
         return (solver, sol, None);

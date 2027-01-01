@@ -11,6 +11,7 @@ mod crash;
 pub mod crossover;
 mod dual_feas;
 pub mod dual_simplex;
+pub mod dualize;
 mod farkas_cert;
 mod leaving_row;
 pub mod lu;
@@ -28,6 +29,7 @@ pub use basis_compact::{NodeBasis, PackedBasis, remap_basis_to_epoch};
 pub use crossover::solve_lp_barrier_with_crossover;
 pub(crate) use crossover::solve_lp_barrier_with_crossover_profiled;
 pub use dual_simplex::DualSimplexSolver;
+pub use dualize::{DualizePolicy, should_dualize, solve_lp_dualized};
 pub use model::ScaledLpModel;
 pub use probe::{LpProbeOutcome, ProbeParentSnapshot};
 pub(crate) use safe_dual::{
@@ -35,8 +37,7 @@ pub(crate) use safe_dual::{
 };
 pub use sift::SiftingPolicy;
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use crate::problem::{MipProblem, ObjSense, RowSense};
 use crate::stats::LpTelemetry;
@@ -286,6 +287,7 @@ pub struct LpConfig {
     /// Skip Neumaier-Shcherbina safe dual certification (ONLY for non-certifying primal heuristics).
     pub skip_safe_dual: bool,
     pub sifting: SiftingPolicy,
+    pub dualize: DualizePolicy,
 }
 
 impl Default for LpConfig {
@@ -302,6 +304,7 @@ impl Default for LpConfig {
             recover_safe_dual_before_refactor: false,
             skip_safe_dual: false,
             sifting: SiftingPolicy::Auto,
+            dualize: DualizePolicy::Auto,
         }
     }
 }
@@ -633,13 +636,11 @@ pub fn csr_to_csc(
     (col_starts, col_rows, col_vals)
 }
 
-/// Solves an `LpProblem` from scratch (all-logical initial basis).
 #[must_use]
 pub fn solve_lp(lp: &LpProblem, config: &LpConfig) -> LpSolution {
-    dual_simplex::solve_dual_simplex(lp, None, config)
+    dualize::solve_lp_entry(lp, config)
 }
 
-/// Solves an `LpProblem` warm-started from an existing `Basis`.
 #[must_use]
 pub fn solve_lp_with_basis(lp: &LpProblem, basis: &Basis, config: &LpConfig) -> LpSolution {
     dual_simplex::solve_dual_simplex(lp, Some(basis), config)

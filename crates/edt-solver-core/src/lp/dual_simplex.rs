@@ -389,6 +389,10 @@ impl DualSimplexSolver {
         std::mem::take(&mut self.accum_telemetry.0)
     }
 
+    pub(super) fn merge_accum_telemetry(&mut self, tel: &LpTelemetry) {
+        self.accum_telemetry.0.merge(tel);
+    }
+
     pub fn reset_slot_state(&mut self) {
         self.factor_valid = false;
         self.sample_counter = 0;
