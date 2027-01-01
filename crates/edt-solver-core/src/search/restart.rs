@@ -26,18 +26,13 @@ use crate::search::{BOUND_TOL, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
 
-/// Maximum number of mid-tree deterministic restarts per B&B solve.
-pub(super) const MAX_SEARCH_RESTARTS: u32 = 2;
-/// Earliest node count at which a mid-tree restart may trigger.
+pub(super) const MAX_SEARCH_RESTARTS: u32 = 5;
 pub(super) const RESTART_MIN_NODES: u64 = 150;
-/// Latest node count at which a mid-tree restart may trigger.
-pub(super) const RESTART_MAX_NODES: u64 = 2_000;
-/// Minimum nodes processed between consecutive restarts.
+pub(super) const RESTART_MAX_NODES: u64 = 20_000;
 pub(super) const RESTART_MIN_SPACING: u64 = 150;
-/// Percentage of unfixed integer variables globally fixed required to trigger a domain restart.
 pub(super) const RESTART_FIXED_INT_PCT: usize = 8;
-/// Number of new global conflict clauses learned while dual bound is stuck to trigger a restart.
 pub(super) const RESTART_NEW_CONFLICTS: usize = 32;
+pub(super) const RESTART_MAX_PRUNED_WEIGHT: f64 = 0.50;
 
 /// Counts integer variables whose root domain is not yet fixed (`ub - lb > BOUND_TOL`).
 pub(super) fn count_unfixed_ints(int_vars: &[usize], lb: &[f64], ub: &[f64]) -> usize {
@@ -62,16 +57,28 @@ impl RestartState {
         int_vars: &[usize],
         root_lb: &[f64],
         root_ub: &[f64],
-        conflicts_len: usize,
+        conflicts_learned: usize,
         root_min_dual: f64,
     ) -> Self {
         Self {
             restarts_done: 0,
             last_restart_nodes: 0,
             baseline_unfixed_ints: count_unfixed_ints(int_vars, root_lb, root_ub),
-            baseline_conflicts: conflicts_len,
+            baseline_conflicts: conflicts_learned,
             baseline_dual: root_min_dual,
         }
+    }
+
+    fn min_spacing_for_next(&self) -> u64 {
+        if self.restarts_done == 0 {
+            0
+        } else {
+            RESTART_MIN_SPACING.saturating_mul(1u64 << (self.restarts_done - 1).min(10))
+        }
+    }
+
+    fn min_conflicts_for_next(&self) -> usize {
+        RESTART_NEW_CONFLICTS.saturating_mul(1usize << self.restarts_done.saturating_sub(1).min(10))
     }
 
     /// Evaluates the pure deterministic restart trigger condition.
@@ -81,6 +88,7 @@ impl RestartState {
         cur_unfixed_ints: usize,
         cur_conflicts: usize,
         cur_dual: f64,
+        pruned_tree_weight: f64,
     ) -> bool {
         if self.restarts_done >= MAX_SEARCH_RESTARTS {
             return false;
@@ -88,8 +96,14 @@ impl RestartState {
         if !(RESTART_MIN_NODES..=RESTART_MAX_NODES).contains(&nodes_processed) {
             return false;
         }
+        if !pruned_tree_weight.is_finite() || pruned_tree_weight >= RESTART_MAX_PRUNED_WEIGHT {
+            return false;
+        }
         if self.restarts_done > 0
-            && nodes_processed < self.last_restart_nodes.saturating_add(RESTART_MIN_SPACING)
+            && nodes_processed
+                < self
+                    .last_restart_nodes
+                    .saturating_add(self.min_spacing_for_next())
         {
             return false;
         }
@@ -106,7 +120,7 @@ impl RestartState {
         let dual_stuck = !cur_dual.is_finite()
             || !self.baseline_dual.is_finite()
             || cur_dual <= self.baseline_dual + 1e-6 * (1.0 + self.baseline_dual.abs());
-        let conflict_progress = new_conflicts >= RESTART_NEW_CONFLICTS && dual_stuck;
+        let conflict_progress = new_conflicts >= self.min_conflicts_for_next() && dual_stuck;
 
         domain_progress || conflict_progress
     }
@@ -115,13 +129,13 @@ impl RestartState {
         &mut self,
         nodes_processed: u64,
         unfixed_ints: usize,
-        conflicts_len: usize,
+        conflicts_learned: usize,
         new_root_dual: f64,
     ) {
         self.restarts_done += 1;
         self.last_restart_nodes = nodes_processed;
         self.baseline_unfixed_ints = unfixed_ints;
-        self.baseline_conflicts = conflicts_len;
+        self.baseline_conflicts = conflicts_learned;
         self.baseline_dual = new_root_dual;
     }
 }
@@ -147,8 +161,9 @@ pub(super) fn maybe_run_search_restart(
     if !st.restart.should_restart(
         st.nodes_processed,
         cur_unfixed,
-        st.conflicts.len(),
+        st.conflicts.total_learned(),
         cur_dual,
+        st.pruned_tree_weight,
     ) {
         return RestartExec::NoRestart;
     }
@@ -249,7 +264,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     st.restart.record_restart(
         st.nodes_processed,
         new_unfixed,
-        st.conflicts.len(),
+        st.conflicts.total_learned(),
         st.root_min_dual,
     );
     st.tree_cuts.sep.on_restart(st.nodes_processed);
@@ -621,27 +636,42 @@ mod tests {
             baseline_conflicts: 0,
             baseline_dual: -100.0,
         };
-        // Too early (< 150 nodes)
-        assert!(!rs.should_restart(149, 40, 50, -100.0));
-        // Too late (> 2000 nodes)
-        assert!(!rs.should_restart(2_001, 40, 50, -100.0));
-        // Below 8% fixed (3/50 = 6%) and < 32 conflicts
-        assert!(!rs.should_restart(200, 47, 20, -100.0));
-        // 8% fixed (4/50 = 8%) triggers!
-        assert!(rs.should_restart(200, 46, 0, -90.0));
-        // 32 conflicts with stuck dual triggers!
-        assert!(rs.should_restart(200, 50, 32, -100.0));
-        // 32 conflicts when dual has already advanced does NOT trigger!
-        assert!(!rs.should_restart(200, 50, 32, -95.0));
+        assert!(!rs.should_restart(149, 40, 50, -100.0, 0.1));
+        assert!(!rs.should_restart(20_001, 40, 50, -100.0, 0.1));
+        assert!(rs.should_restart(2_500, 50, 32, -100.0, 0.28));
+        assert!(!rs.should_restart(200, 47, 20, -100.0, 0.1));
+        assert!(rs.should_restart(200, 46, 0, -90.0, 0.1));
+        assert!(rs.should_restart(200, 50, 32, -100.0, 0.1));
+        assert!(!rs.should_restart(200, 50, 32, -95.0, 0.1));
 
-        // After 1st restart at node 200, must wait >= 150 nodes before 2nd restart.
-        rs.record_restart(200, 46, 32, -98.0);
-        assert!(!rs.should_restart(300, 30, 100, -98.0));
-        assert!(rs.should_restart(350, 40, 32, -98.0));
+        assert!(rs.should_restart(200, 50, 32, -100.0, 0.28));
+        assert!(rs.should_restart(200, 50, 32, -100.0, 0.49));
+        assert!(!rs.should_restart(200, 50, 32, -100.0, 0.50));
+        assert!(!rs.should_restart(200, 40, 100, -100.0, 0.75));
+        assert!(!rs.should_restart(200, 40, 100, -100.0, f64::NAN));
 
-        // After 2nd restart, cap MAX_SEARCH_RESTARTS = 2 blocks further restarts.
-        rs.record_restart(350, 40, 64, -98.0);
-        assert!(!rs.should_restart(600, 10, 200, -98.0));
+        rs.record_restart(200, 50, 32, -100.0);
+        assert!(!rs.should_restart(349, 50, 200, -100.0, 0.28));
+        assert!(!rs.should_restart(350, 50, 32 + 31, -100.0, 0.28));
+        assert!(rs.should_restart(350, 50, 32 + 32, -100.0, 0.28));
+
+        rs.record_restart(350, 50, 64, -100.0);
+        assert!(!rs.should_restart(649, 50, 500, -100.0, 0.2));
+        assert!(!rs.should_restart(650, 50, 64 + 63, -100.0, 0.2));
+        assert!(rs.should_restart(650, 50, 64 + 64, -100.0, 0.2));
+
+        rs.record_restart(650, 50, 128, -100.0);
+        assert!(!rs.should_restart(1_249, 50, 1_000, -100.0, 0.2));
+        assert!(!rs.should_restart(1_250, 50, 128 + 127, -100.0, 0.2));
+        assert!(rs.should_restart(1_250, 50, 128 + 128, -100.0, 0.2));
+
+        rs.record_restart(1_250, 50, 256, -100.0);
+        assert!(!rs.should_restart(2_449, 50, 2_000, -100.0, 0.2));
+        assert!(!rs.should_restart(2_450, 50, 256 + 255, -100.0, 0.2));
+        assert!(rs.should_restart(2_450, 50, 256 + 256, -100.0, 0.2));
+
+        rs.record_restart(2_450, 50, 512, -100.0);
+        assert!(!rs.should_restart(10_000, 10, 5_000, -100.0, 0.0));
     }
 
     fn make_multi_node_binary_mip() -> (MipProblem, f64, Vec<f64>) {

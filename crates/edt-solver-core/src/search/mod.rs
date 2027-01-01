@@ -265,7 +265,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
         n: usize,
         root_lb: &[f64],
         root_ub: &[f64],
-        conflicts_len: usize,
+        conflicts_learned: usize,
     ) -> (InTreeHeurState, RestartState, CutScope, TreeObjPropState) {
         let heur = InTreeHeurState::new(
             ready.metrics.lp_iters,
@@ -277,7 +277,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             &ready.int_vars,
             root_lb,
             root_ub,
-            conflicts_len,
+            conflicts_learned,
             ready.root_min_dual,
         );
         let lp_bounds_scope = Self::compute_lp_bounds_scope(
@@ -307,8 +307,13 @@ impl<'a, 'b> TreeState<'a, 'b> {
             init_replay_state(replay_header, &ready, &root_lb, &root_ub);
         let conflicts = Self::init_root_conflicts(n, &ready.init_conflicts);
         let num_slots = if num_workers > 1 { num_workers * 2 } else { 0 };
-        let (heur, restart, lp_bounds_scope, obj_prop) =
-            Self::init_root_components(&mut ready, n, &root_lb, &root_ub, conflicts.len());
+        let (heur, restart, lp_bounds_scope, obj_prop) = Self::init_root_components(
+            &mut ready,
+            n,
+            &root_lb,
+            &root_ub,
+            conflicts.total_learned(),
+        );
         let root_red = TreeRootReductionState::from_ready(&mut ready, &root_lb, &root_ub);
         let root_basis = Arc::new(ready.root_sol.basis);
         let (root_primal, root_obj) = (ready.root_sol.primal, ready.root_sol.obj_value);
