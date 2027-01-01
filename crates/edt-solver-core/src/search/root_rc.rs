@@ -50,7 +50,7 @@ fn run_rc_multi_dual_step(
             .debug_sol_is_strictly_better(dbg.min_obj(env.orig_problem))
     });
     let rc_in = MultiDualRcFixInput {
-        model_generation: st.model_generation,
+        model_generation: st.cut.model_generation,
         reduced: &st.reduced,
         map: &st.map,
         orig_sense: env.orig_problem.obj_sense,
@@ -58,7 +58,12 @@ fn run_rc_multi_dual_step(
         inc_min_obj: best_min,
         current_sol: &iter.root_sol,
     };
-    match apply_multi_dual_root_rc_fixing(&mut st.dual_archive, &rc_in, &mut iter.lp, dbg_better) {
+    match apply_multi_dual_root_rc_fixing(
+        &mut st.cut.dual_archive,
+        &rc_in,
+        &mut iter.lp,
+        dbg_better,
+    ) {
         MultiDualRcOutcome::Fathomed => {
             st.metrics
                 .profiler
@@ -136,7 +141,8 @@ pub(super) fn run_root_rc_fix_loop(
     cut_cfg: Option<&CutConfig>,
 ) -> Result<RootFixCounts, Box<SearchOutput>> {
     let initial_unfixed_vars = count_unfixed_all(&iter.lp.col_lb, &iter.lp.col_ub);
-    let initial_unfixed_ints = count_unfixed_int(&iter.int_vars, &iter.lp.col_lb, &iter.lp.col_ub);
+    let initial_unfixed_ints =
+        count_unfixed_int(&iter.aux.int_vars, &iter.lp.col_lb, &iter.lp.col_ub);
     let mut counts = RootFixCounts {
         initial_unfixed_vars,
         initial_unfixed_ints,
@@ -173,14 +179,14 @@ pub(super) fn run_root_rc_fix_loop(
             break;
         }
 
-        st.root_rc_fixed_any = true;
+        st.cut.root_rc_fixed_any = true;
         iter.lp.col_lb = prop_lb;
         iter.lp.col_ub = prop_ub;
         counts.bounds_tightened += pass_tightened;
         counts.all_fixed = initial_unfixed_vars
             .saturating_sub(count_unfixed_all(&iter.lp.col_lb, &iter.lp.col_ub));
         counts.int_fixed = initial_unfixed_ints.saturating_sub(count_unfixed_int(
-            &iter.int_vars,
+            &iter.aux.int_vars,
             &iter.lp.col_lb,
             &iter.lp.col_ub,
         ));
@@ -214,8 +220,8 @@ pub(super) fn run_root_rc_fix_loop(
             return Err(st.finish_root_bound_closed(&iter.lp, env.budget, false));
         }
     }
-    if st.conflict_graph.is_none() && env.config.toggles.is_enabled(Component::ObjProp) {
-        st.conflict_graph = Some(build_global_conflict_graph(
+    if st.cut.conflict_graph.is_none() && env.config.toggles.is_enabled(Component::ObjProp) {
+        st.cut.conflict_graph = Some(build_global_conflict_graph(
             &st.reduced,
             &iter.lp,
             &st.init_conflicts,
@@ -244,6 +250,7 @@ fn run_root_obj_prop_step(
     };
     let (prop_lb, prop_ub) = prop_bounds;
     let graph = st
+        .cut
         .conflict_graph
         .get_or_insert_with(|| {
             build_global_conflict_graph(&st.reduced, &iter.lp, &st.init_conflicts)
@@ -309,7 +316,7 @@ fn resolve_rc_lp_step(
         seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 10),
         ..LpConfig::default()
     };
-    let next_sol = iter.lp_solver.solve_with_bounds(
+    let next_sol = iter.aux.lp_solver.solve_with_bounds(
         &iter.lp.col_lb,
         &iter.lp.col_ub,
         Some(&iter.root_sol.basis),
@@ -319,17 +326,18 @@ fn resolve_rc_lp_step(
         .profiler
         .record_lp_split(ProfileComponent::RootRcFix, rc_mark, &next_sol.telemetry);
     st.metrics.lp_iters += next_sol.iters;
-    st.metrics
-        .telemetry
-        .lp
-        .merge(&iter.lp_solver.take_telemetry());
+    st.metrics.drain_lp(&mut iter.aux.lp_solver);
     match next_sol.status {
         LpStatus::Infeasible => Err(st.finish_root_bound_closed(&iter.lp, env.budget, true)),
         LpStatus::Optimal => {
             iter.root_sol = next_sol;
-            st.dual_archive
-                .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);
-            if is_integer_feasible(&iter.root_sol.primal, &iter.int_vars) {
+            st.cut.dual_archive.try_record(
+                st.cut.model_generation,
+                &st.reduced,
+                &iter.lp,
+                &iter.root_sol,
+            );
+            if is_integer_feasible(&iter.root_sol.primal, &iter.aux.int_vars) {
                 let mut polished = iter.root_sol.primal.clone();
                 polish_reduced_solution(&st.reduced, &mut polished);
                 let orig_vals = st.map.unmap_solution(&polished);
@@ -418,28 +426,28 @@ fn run_rc_recut(
     st.metrics.cuts_s += c_t0.elapsed_s();
     st.metrics.cuts_applied += added as u64;
     if added == 0 {
-        if iter.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
+        if iter.aux.lp_solver.shared_model().num_rows() != iter.lp.num_rows {
             fbbt.resize(iter.lp.num_rows);
-            iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+            iter.aux.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         }
         return None;
     }
     fbbt.resize(iter.lp.num_rows);
     let after_c = if let Some(reused) = final_lp {
-        iter.lp_solver = reused
+        iter.aux.lp_solver = reused
             .solver
             .unwrap_or_else(|| DualSimplexSolver::new(&iter.lp, true));
         reused.solution
     } else {
         let lp_mark = ProfileMark::start();
-        iter.lp_solver = DualSimplexSolver::new(&iter.lp, true);
+        iter.aux.lp_solver = DualSimplexSolver::new(&iter.lp, true);
         let cfg2 = LpConfig {
             max_iters: env.budget.remaining_lp_iters(st.metrics.lp_iters, 20_000) as u64,
             time_limit_s: env.budget.lp_time_limit_s(f64::INFINITY),
             seed: env.config.seed.wrapping_add(u64::from(rc_pass) + 50),
             ..LpConfig::default()
         };
-        let sol = iter.lp_solver.solve_with_bounds(
+        let sol = iter.aux.lp_solver.solve_with_bounds(
             &iter.lp.col_lb,
             &iter.lp.col_ub,
             Some(&iter.root_sol.basis),
@@ -451,7 +459,7 @@ fn run_rc_recut(
             &sol.telemetry,
         );
         st.metrics.lp_iters += sol.iters;
-        st.metrics.drain_lp(&mut iter.lp_solver);
+        st.metrics.drain_lp(&mut iter.aux.lp_solver);
         sol
     };
     handle_rc_recut_lp_result(env, st, iter, after_c, best_min)
@@ -485,8 +493,12 @@ fn handle_rc_recut_lp_result(
     }
     if after_c.status == LpStatus::Optimal {
         iter.root_sol = after_c;
-        st.dual_archive
-            .try_record(st.model_generation, &st.reduced, &iter.lp, &iter.root_sol);
+        st.cut.dual_archive.try_record(
+            st.cut.model_generation,
+            &st.reduced,
+            &iter.lp,
+            &iter.root_sol,
+        );
         if let Some(db) = iter.root_sol.safe_dual_bound {
             let clamped = round_min_dual(
                 db.to_min(env.orig_problem.obj_sense).value(),
@@ -551,7 +563,7 @@ fn run_rc_rins_dive(
                 best_min_obj: best_min_snap,
                 max_repair_iters: 800,
             };
-            try_rins_dive(&rctx, &mut iter.lp_solver, &inc_sol, iters)
+            try_rins_dive(&rctx, &mut iter.aux.lp_solver, &inc_sol, iters)
         },
         |sol| {
             st.inc.try_accept_obj(
@@ -564,7 +576,7 @@ fn run_rc_rins_dive(
             )
         },
     );
-    st.metrics.drain_lp(&mut iter.lp_solver);
+    st.metrics.drain_lp(&mut iter.aux.lp_solver);
 }
 
 pub(super) fn apply_root_restart_model(
@@ -594,29 +606,28 @@ pub(super) fn apply_root_restart_model(
     }
     st.map = new_map;
     st.reduced = re_pre.reduced;
-    st.block_proj_cert = None;
+    st.cut.block_proj_cert = None;
     st.inc.set_min_obj_offset(to_min_obj(
         env.orig_problem.obj_sense,
         st.reduced.obj_offset,
     ));
     st.refresh_reduced_obj_lattice(env);
     st.init_conflicts = re_pre.binary_conflicts;
-    st.conflict_graph = None;
-    st.model_generation = st.model_generation.wrapping_add(1);
-    st.cut_cache.ensure_generation(st.model_generation, 0);
-    st.dual_archive
-        .ensure_generation(st.model_generation, st.reduced.num_vars());
+    let cut = &mut st.cut;
+    cut.conflict_graph = None;
+    cut.model_generation = cut.model_generation.wrapping_add(1);
+    cut.cut_cache.ensure_generation(cut.model_generation, 0);
+    cut.dual_archive
+        .ensure_generation(cut.model_generation, st.reduced.num_vars());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::budget::Budget;
-    use crate::cuts::RootCutCache;
     use crate::lp::{LpMethod, LpProblem};
     use crate::presolve::{PresolveMap, PresolveOutput, PresolveStats, PresolveStatus};
     use crate::problem::{MipProblem, ObjSense, VarType, Variable};
-    use crate::search::root_dual_archive::RootDualArchive;
     use crate::search::telemetry::{IncumbentTracker, SearchMetrics};
     use crate::search::types::SearchConfig;
     use crate::toggles::SolverToggles;
@@ -713,28 +724,20 @@ mod tests {
             root_min_dual: f64::NEG_INFINITY,
             reduced_obj_lattice: None,
             certified_root_min_dual: None,
-            best_root_cut_obj: f64::NEG_INFINITY,
             debug_sol: None,
-            root_rc_fixed_any: false,
-            model_generation: 0,
-            cut_cache: RootCutCache::default(),
-            dual_archive: RootDualArchive::new(true),
-            conflict_graph: None,
-            rins_fix_adapter: crate::search::submip::FixRateAdapter::default(),
-            block_proj_cert: None,
-            root_reduction_work_used: 0,
-            root_reduction_work_cap: None,
+            cut: crate::search::root::RootCutDualState::new(true, None),
         };
         assert!(matches!(
-            st.dual_archive
-                .try_record(st.model_generation, &st.reduced, &lp, &sol),
+            st.cut
+                .dual_archive
+                .try_record(st.cut.model_generation, &st.reduced, &lp, &sol),
             crate::search::root_dual_archive::RecordOutcome::Stored(_)
         ));
-        assert_eq!(st.dual_archive.len(), 1);
+        assert_eq!(st.cut.dual_archive.len(), 1);
 
         apply_root_restart_model(&env, &mut st, dummy_restart_output(orig.vars[1].clone()));
-        assert_eq!(st.model_generation, 1);
-        assert!(st.dual_archive.is_empty());
+        assert_eq!(st.cut.model_generation, 1);
+        assert!(st.cut.dual_archive.is_empty());
     }
 
     #[test]

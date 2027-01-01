@@ -67,7 +67,7 @@ pub(super) enum NodeBoundsInit {
 impl TreeState<'_, '_> {
     #[inline]
     pub(super) fn invalidate_plunge_cache(&mut self) {
-        self.plunge_cache = None;
+        *self.exec.plunge_cache_mut() = None;
     }
 
     #[inline]
@@ -79,26 +79,26 @@ impl TreeState<'_, '_> {
         PropStateSnap {
             cutoff_tightened,
             obj_at_fixpoint,
-            lp_epoch_id: self.lp_epoch.id,
-            conflict_len: self.conflicts.len(),
-            conflict_gen_len: self.conflicts.gen_len(),
-            conflict_epoch: self.conflicts.epoch(),
-            global_unit_fixings: self.global_unit_fixings,
+            lp_epoch_id: self.cuts.lp_epoch.id,
+            conflict_len: self.prop.conflicts.len(),
+            conflict_gen_len: self.prop.conflicts.gen_len(),
+            conflict_epoch: self.prop.conflicts.epoch(),
+            global_unit_fixings: self.prop.global_unit_fixings,
             inc_min_obj_bits: self.inc.min_obj().map(f64::to_bits),
         }
     }
 
     #[inline]
     fn matches_prop_snap(&self, snap: &PropStateSnap) -> bool {
-        self.lp_epoch.id == snap.lp_epoch_id
-            && self.conflicts.len() == snap.conflict_len
-            && self.conflicts.gen_len() == snap.conflict_gen_len
-            && self.conflicts.epoch() == snap.conflict_epoch
-            && self.global_unit_fixings == snap.global_unit_fixings
+        self.cuts.lp_epoch.id == snap.lp_epoch_id
+            && self.prop.conflicts.len() == snap.conflict_len
+            && self.prop.conflicts.gen_len() == snap.conflict_gen_len
+            && self.prop.conflicts.epoch() == snap.conflict_epoch
+            && self.prop.global_unit_fixings == snap.global_unit_fixings
             && self.inc.min_obj().map(f64::to_bits) == snap.inc_min_obj_bits
-            && !self.symmetry.has_node_lex_symmetry()
-            && !self.fbbt.trail.is_levels_ready()
-            && self.fbbt.trail.num_cols() == self.root_lb.len()
+            && !self.prop.symmetry.has_node_lex_symmetry()
+            && !self.prop.fbbt.trail.is_levels_ready()
+            && self.prop.fbbt.trail.num_cols() == self.root_lb.len()
     }
 
     pub(super) fn arm_plunge_cache(
@@ -108,10 +108,10 @@ impl TreeState<'_, '_> {
         snap: PropStateSnap,
     ) {
         if !self.matches_prop_snap(&snap) {
-            self.plunge_cache = None;
+            *self.exec.plunge_cache_mut() = None;
             return;
         }
-        self.plunge_cache = Some(PlungeCacheState {
+        *self.exec.plunge_cache_mut() = Some(PlungeCacheState {
             parent_id,
             parent_chain: parent_chain.clone(),
             snap,
@@ -121,19 +121,19 @@ impl TreeState<'_, '_> {
     /// Initializes `(node_lb, node_ub, fbbt.trail, node_changes_buf)` for `node`, using
     /// the incremental plunge fast path when `plunge_cache` is valid for `node`'s parent.
     pub(super) fn init_serial_node_bounds(&mut self, node: &SearchNode) -> NodeBoundsInit {
-        if let Some(cache) = self.plunge_cache.take()
+        if let Some(cache) = self.exec.plunge_cache_mut().take()
             && node.parent_id == Some(cache.parent_id)
             && self.matches_prop_snap(&cache.snap)
             && node
                 .bound_changes
-                .materialize_suffix_since(&cache.parent_chain, &mut self.node_changes_buf)
+                .materialize_suffix_since(&cache.parent_chain, &mut self.buf.node_changes_buf)
         {
             if !apply_suffix_bounds_trailed(
-                &self.node_changes_buf,
+                &self.buf.node_changes_buf,
                 cache.parent_chain.len() as u32,
                 &mut self.node_lb,
                 &mut self.node_ub,
-                &mut self.fbbt.trail,
+                &mut self.prop.fbbt.trail,
             ) {
                 return NodeBoundsInit::DirectInfeasible {
                     from_cutoff: cache.snap.cutoff_tightened,
@@ -146,14 +146,14 @@ impl TreeState<'_, '_> {
         }
 
         node.bound_changes
-            .materialize_into(&mut self.node_changes_buf);
+            .materialize_into(&mut self.buf.node_changes_buf);
         if !apply_node_bounds_trailed(
             &self.root_lb,
             &self.root_ub,
-            &self.node_changes_buf,
+            &self.buf.node_changes_buf,
             &mut self.node_lb,
             &mut self.node_ub,
-            &mut self.fbbt.trail,
+            &mut self.prop.fbbt.trail,
         ) {
             return NodeBoundsInit::DirectInfeasible { from_cutoff: false };
         }
@@ -172,20 +172,23 @@ impl TreeState<'_, '_> {
         let track_obj = obj_cutoff.is_some();
         if track_obj {
             if incremental.is_some() {
-                self.fbbt.obj_dirty = false;
+                self.prop.fbbt.obj_dirty = false;
             } else {
-                self.fbbt.reset_obj_touch(self.obj_prop.model.num_terms());
+                self.prop
+                    .fbbt
+                    .reset_obj_touch(self.prop.obj_prop.model.num_terms());
             }
-            self.fbbt
-                .record_obj_changes(&self.obj_prop.model, &self.node_changes_buf);
+            self.prop
+                .fbbt
+                .record_obj_changes(&self.prop.obj_prop.model, &self.buf.node_changes_buf);
         }
         let prop_mark = ProfileMark::start();
-        let fbbt_ok = self.fbbt.propagate_trailed_tracked(
-            (&self.reduced, &self.lp_epoch.lp),
+        let fbbt_ok = self.prop.fbbt.propagate_trailed_tracked(
+            (&self.reduced, &self.cuts.lp_epoch.lp),
             (&mut self.node_lb, &mut self.node_ub),
-            &self.node_changes_buf,
-            &mut self.conflicts,
-            track_obj.then_some(self.obj_prop.model.as_ref()),
+            &self.buf.node_changes_buf,
+            &mut self.prop.conflicts,
+            track_obj.then_some(self.prop.obj_prop.model.as_ref()),
         );
         self.metrics
             .profiler
@@ -197,15 +200,15 @@ impl TreeState<'_, '_> {
             }
             return DomainProp::FbbtInfeasible;
         }
-        let ran_symmetry = self.symmetry.has_node_lex_symmetry();
+        let ran_symmetry = self.prop.symmetry.has_node_lex_symmetry();
         debug_assert!(!(incremental.is_some() && ran_symmetry));
         if ran_symmetry {
             let sym_mark = ProfileMark::start();
-            let sym_ok = self.symmetry.propagate_node(
+            let sym_ok = self.prop.symmetry.propagate_node(
                 &self.reduced,
-                &self.lp_epoch.lp,
-                &mut self.fbbt,
-                &mut self.conflicts,
+                &self.cuts.lp_epoch.lp,
+                &mut self.prop.fbbt,
+                &mut self.prop.conflicts,
                 (&mut self.node_lb, &mut self.node_ub),
                 (dbg_in_node, env.debug_sol, &self.map.reduced_to_orig),
             );
@@ -223,7 +226,7 @@ impl TreeState<'_, '_> {
             };
         };
         let skip_linear =
-            incremental.is_some_and(|c| c.parent_obj_at_fixpoint) && !self.fbbt.obj_dirty;
+            incremental.is_some_and(|c| c.parent_obj_at_fixpoint) && !self.prop.fbbt.obj_dirty;
         self.propagate_serial_obj_phase(
             depth,
             cutoff,
@@ -239,16 +242,16 @@ impl TreeState<'_, '_> {
     ) -> DomainProp {
         let (parent_cutoff_tightened, skip_linear_obj, ran_symmetry) = flags;
         let obj_mark = ProfileMark::start();
-        let (store, watches) = self.conflicts.split_mut();
+        let (store, watches) = self.prop.conflicts.split_mut();
         let mut cutoff_tightened = parent_cutoff_tightened;
         if !skip_linear_obj {
-            let out = self.fbbt.propagate_objective_phase(
-                (&self.reduced, &self.lp_epoch.lp),
-                &self.obj_prop.model,
+            let out = self.prop.fbbt.propagate_objective_phase(
+                (&self.reduced, &self.cuts.lp_epoch.lp),
+                &self.prop.obj_prop.model,
                 cutoff,
                 (&mut self.node_lb, &mut self.node_ub),
                 (store, watches),
-                ObjPhaseOpts::full_node(self.lp_epoch.lp.num_rows, !ran_symmetry, true),
+                ObjPhaseOpts::full_node(self.cuts.lp_epoch.lp.num_rows, !ran_symmetry, true),
             );
             self.metrics.telemetry.search.obj_prop_calls += out.calls;
             self.metrics.telemetry.search.obj_prop_tightenings += out.tightenings;
@@ -267,14 +270,14 @@ impl TreeState<'_, '_> {
         }
         let mut clq_tightened = false;
         if depth <= NODE_CLIQUE_MAX_DEPTH
-            && let Some(graph) = self.obj_prop.conflict_graph.as_deref()
+            && let Some(graph) = self.prop.obj_prop.conflict_graph.as_deref()
             && !graph.is_empty()
         {
             let clq_out = propagate_clique_obj_at_node(
-                (&self.reduced, &self.lp_epoch.lp),
-                (&self.obj_prop.model, graph, cutoff),
+                (&self.reduced, &self.cuts.lp_epoch.lp),
+                (&self.prop.obj_prop.model, graph, cutoff),
                 (&mut self.node_lb, &mut self.node_ub),
-                &mut self.fbbt,
+                &mut self.prop.fbbt,
                 (store, watches),
                 true,
             );
@@ -301,7 +304,7 @@ impl TreeState<'_, '_> {
             .record(ProfileComponent::Propagation, obj_mark);
         DomainProp::Feasible {
             cutoff_tightened,
-            obj_at_fixpoint: !self.fbbt.obj_dirty && !clq_tightened,
+            obj_at_fixpoint: !self.prop.fbbt.obj_dirty && !clq_tightened,
         }
     }
 }
@@ -467,7 +470,7 @@ mod tests {
             budget: Budget::unbounded(),
             obj_is_integral,
             obj_lattice,
-            effective_node_limit: None,
+            effective_node_limit: crate::search::NodeLimit::Unlimited,
             num_workers: 1,
         };
         let (st, _, _, _) = TreeState::from_root(*ready, 1, true, trace);
@@ -607,7 +610,7 @@ mod tests {
         let model = ConflictModel {
             reduced: &st_inc.reduced,
             map: &st_inc.map,
-            lp: &st_inc.lp_epoch.lp,
+            lp: &st_inc.cuts.lp_epoch.lp,
             debug_sol: Some(&dbg),
         };
         let uip = analyze_fbbt_uip_conflict(
@@ -615,7 +618,7 @@ mod tests {
             &mut rlb,
             &mut rub,
             (&st_inc.node_lb, &st_inc.node_ub),
-            &mut st_inc.fbbt.trail,
+            &mut st_inc.prop.fbbt.trail,
             &mut pool,
         );
         assert_eq!(uip, UipLearnResult::ClauseAdded);
@@ -692,14 +695,14 @@ mod tests {
         ));
 
         arm_parent(&mut st);
-        assert!(st.conflicts.add_clause(vec![(0, true), (5, true)]));
+        assert!(st.prop.conflicts.add_clause(vec![(0, true), (5, true)]));
         assert!(matches!(
             st.init_serial_node_bounds(&c_node),
             NodeBoundsInit::Full
         ));
 
         arm_parent(&mut st);
-        st.global_unit_fixings += 1;
+        st.prop.global_unit_fixings += 1;
         assert!(matches!(
             st.init_serial_node_bounds(&c_node),
             NodeBoundsInit::Full
@@ -709,7 +712,7 @@ mod tests {
         st.invalidate_plunge_cache();
         let snap_before_epoch = step_prop(&env, &mut st, &p_node, false);
         let new_lp = st.lp().clone();
-        let active = st.lp_epoch.active_cuts.to_vec();
+        let active = st.cuts.lp_epoch.active_cuts.to_vec();
         apply_lp_epoch_transition(&mut st, new_lp, active);
         st.arm_plunge_cache(p_node.id, &p_node.bound_changes, snap_before_epoch);
         assert!(matches!(

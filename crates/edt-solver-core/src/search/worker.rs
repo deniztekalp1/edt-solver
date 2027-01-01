@@ -137,11 +137,11 @@ fn finish_worker_lp(
     let cut_obs = (!cut_free_fallback)
         .then(|| {
             crate::search::parallel_pool::collect_worker_cut_obs(
-                &env.snap.lp_epoch,
+                &env.snap.model.lp_epoch,
                 &lp_sol,
                 bound_prune_site.is_some(),
-                env.snap.track_cut_activity,
-                env.snap.degenerate_slack_tol,
+                env.snap.policy.track_cut_activity,
+                env.snap.policy.degenerate_slack_tol,
             )
         })
         .flatten();
@@ -212,10 +212,10 @@ fn try_worker_local_rc_fix(
     node_safe_min_dual: f64,
     extra_changes: &mut Vec<BoundChange>,
 ) -> bool {
-    let Some(pb) = env.snap.primal_bound else {
+    let Some(pb) = env.snap.search.primal_bound else {
         return true;
     };
-    if pb.fathoms_min_dual_with_offset(node_safe_min_dual, env.snap.min_obj_offset) {
+    if pb.fathoms_min_dual_with_offset(node_safe_min_dual, env.snap.search.min_obj_offset) {
         return true;
     }
     let Some(exact_dual) = lp_sol.safe_dual_bound else {
@@ -250,52 +250,49 @@ fn propagate_worker_node_domains(
     env: &WorkerEvalEnv<'_>,
     obj_stats: &mut ObjPropStats,
 ) -> WorkerPropRes {
-    let lp = &env.snap.lp_epoch.lp;
+    let (m, s) = (&env.snap.model, &env.snap.search);
+    let lp = &m.lp_epoch.lp;
     node.bound_changes
         .materialize_into(&mut worker.node_changes_buf);
     let bounds_ok = apply_node_bounds_trailed(
-        &env.snap.root_lb,
-        &env.snap.root_ub,
+        &m.root_lb,
+        &m.root_ub,
         &worker.node_changes_buf,
         &mut worker.node_lb,
         &mut worker.node_ub,
         &mut worker.fbbt.trail,
     );
-    watches.sync_from(&env.snap.conflicts, &env.snap.root_lb, &env.snap.root_ub);
-    let track_obj = env.snap.obj_cutoff.is_some() && !env.snap.obj_prop.is_empty();
+    watches.sync_from(&s.conflicts, &m.root_lb, &m.root_ub);
+    let track_obj = s.obj_cutoff.is_some() && !m.obj_prop.is_empty();
     if bounds_ok && track_obj {
-        worker.fbbt.reset_obj_touch(env.snap.obj_prop.num_terms());
+        worker.fbbt.reset_obj_touch(m.obj_prop.num_terms());
         worker
             .fbbt
-            .record_obj_changes(&env.snap.obj_prop, &worker.node_changes_buf);
+            .record_obj_changes(&m.obj_prop, &worker.node_changes_buf);
     }
     let prop_ok = bounds_ok
         && worker.fbbt.propagate_from_changes_readonly_with_trail(
             (&env.st.reduced, lp),
             (&mut worker.node_lb, &mut worker.node_ub),
             &worker.node_changes_buf,
-            (&env.snap.conflicts, watches),
-            track_obj.then_some(env.snap.obj_prop.as_ref()),
+            (&s.conflicts, watches),
+            track_obj.then_some(m.obj_prop.as_ref()),
             true,
         );
     if !prop_ok {
         return WorkerPropRes::FbbtInfeasible;
     }
-    let Some(cutoff) = env
-        .snap
-        .obj_cutoff
-        .filter(|_| !env.snap.obj_prop.is_empty())
-    else {
+    let Some(cutoff) = s.obj_cutoff.filter(|_| !m.obj_prop.is_empty()) else {
         return WorkerPropRes::Feasible {
             cutoff_tightened: false,
         };
     };
     let out = worker.fbbt.propagate_objective_phase(
         (&env.st.reduced, lp),
-        &env.snap.obj_prop,
+        &m.obj_prop,
         cutoff,
         (&mut worker.node_lb, &mut worker.node_ub),
-        (&env.snap.conflicts, watches),
+        (&s.conflicts, watches),
         ObjPhaseOpts::full_node(lp.num_rows, true, true),
     );
     obj_stats.calls += out.calls;
@@ -308,14 +305,14 @@ fn propagate_worker_node_domains(
         ObjPropStatus::Feasible { cutoff_tightened } => cutoff_tightened,
     };
     if node.depth <= NODE_CLIQUE_MAX_DEPTH
-        && let Some(graph) = env.snap.conflict_graph.as_deref().filter(|g| !g.is_empty())
+        && let Some(graph) = m.conflict_graph.as_deref().filter(|g| !g.is_empty())
     {
         let clq = propagate_clique_obj_at_node(
             (&env.st.reduced, lp),
-            (&env.snap.obj_prop, graph, cutoff),
+            (&m.obj_prop, graph, cutoff),
             (&mut worker.node_lb, &mut worker.node_ub),
             &mut worker.fbbt,
-            (&env.snap.conflicts, watches),
+            (&s.conflicts, watches),
             true,
         );
         obj_stats.calls += clq.calls;
@@ -360,8 +357,8 @@ fn classify_worker_lp_result(
         },
         LpStatus::TimeLimit => WorkerNodeResult::Incomplete { iters },
         LpStatus::IterationLimit => {
-            if env.snap.budget.lp_iter_limit().is_some()
-                || env.snap.budget.is_stopped()
+            if env.snap.policy.budget.lp_iter_limit().is_some()
+                || env.snap.policy.budget.is_stopped()
                 || env.lp_cfg.max_iters < u64::MAX
             {
                 WorkerNodeResult::Incomplete { iters }
@@ -376,9 +373,9 @@ fn classify_worker_lp_result(
             iters,
             fallback_branch: select_numerr_fallback_branch_var(
                 &env.st.int_vars,
-                &env.snap.lp_epoch.lp,
+                &env.snap.model.lp_epoch.lp,
                 (&worker.node_lb, &worker.node_ub),
-                &env.snap.pseudocosts,
+                &env.snap.search.pseudocosts,
             ),
         },
         LpStatus::Unbounded => WorkerNodeResult::UnresolvedNumerical {
@@ -409,7 +406,7 @@ fn eval_node_on_worker(
     tel: (&mut LpEpochTelemetry, &mut ObjPropStats),
 ) -> BatchNodeOutcome {
     let (epoch_tel, obj_stats) = tel;
-    let lp = &env.snap.lp_epoch.lp;
+    let lp = &env.snap.model.lp_epoch.lp;
     crate::work::add((lp.num_rows + lp.num_cols + 64) as u64);
     let prop_mark = ProfileMark::start();
     let cutoff_tightened =
@@ -435,9 +432,9 @@ fn eval_node_on_worker(
     let lp_mark = ProfileMark::start();
     let (warm_basis, resolve_kind) = resolve_node_basis_for_epoch(
         node.basis.as_ref(),
-        env.snap.root_basis.as_deref(),
+        env.snap.model.root_basis.as_deref(),
         false,
-        &env.snap.lp_epoch,
+        &env.snap.model.lp_epoch,
         &mut worker.basis_unpack_buf,
     );
     let lp_out = solve_node_lp_with_retry(
@@ -446,7 +443,7 @@ fn eval_node_on_worker(
         (&worker.node_lb, &worker.node_ub),
         warm_basis,
         env.lp_cfg,
-        env.snap.budget,
+        env.snap.policy.budget,
         true,
     );
     record_basis_migration_tel(
@@ -478,10 +475,11 @@ fn eval_node_on_worker(
 }
 
 fn sync_worker_epoch(worker: &mut ParallelWorker, snap: &RoundSnapshot) {
-    if worker.epoch_id != snap.lp_epoch.id {
-        worker.lp_solver = DualSimplexSolver::from_shared_model(Arc::clone(&snap.lp_epoch.model));
-        worker.fbbt = FbbtWork::new(snap.lp_epoch.lp.num_rows);
-        worker.epoch_id = snap.lp_epoch.id;
+    let ep = &snap.model.lp_epoch;
+    if worker.epoch_id != ep.id {
+        worker.lp_solver = DualSimplexSolver::from_shared_model(Arc::clone(&ep.model));
+        worker.fbbt = FbbtWork::new(ep.lp.num_rows);
+        worker.epoch_id = ep.id;
     }
     worker.lp_solver.reset_slot_state();
     let _ = worker.lp_solver.take_telemetry();
@@ -497,7 +495,7 @@ pub(super) fn eval_virtual_slot(
 
     let start_node_id = input.start_node.id;
     let mut cur_node = Some(input.start_node);
-    let mut steps = Vec::with_capacity(snap.max_plunge_nodes);
+    let mut steps = Vec::with_capacity(snap.policy.max_plunge_nodes);
     let mut slot_used_iters = 0u64;
     let mut slot_work = 0u64;
     let mut carry_next = None;
@@ -525,7 +523,11 @@ pub(super) fn eval_virtual_slot(
             snap,
             lp_cfg: &node_cfg,
         };
-        let rem_work_cap = snap.slot_work_cap.map(|cap| cap.saturating_sub(slot_work));
+        let rem_work_cap = snap
+            .policy
+            .slot_work_cap
+            .cap()
+            .map(|cap| cap.saturating_sub(slot_work));
         let mut step_work = 0u64;
         let outcome = {
             let _collect = crate::work::WorkCollect::with_limit(&mut step_work, rem_work_cap);

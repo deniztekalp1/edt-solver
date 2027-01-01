@@ -490,7 +490,8 @@ fn exec_rins_two_round_iter(
         .toggles
         .is_enabled(Component::HeurAdaptiveFixRate)
     {
-        st.rins_fix_adapter
+        st.cut
+            .rins_fix_adapter
             .record_outcome(result.outcome, result.fixing_rate_pct);
     }
     let improved = result.improved;
@@ -508,7 +509,7 @@ pub(super) fn run_root_rins_two_round(
     dispatch_deadline: u64,
 ) {
     if restart_idx != 0
-        || iter.rins.strict_tried
+        || iter.aux.rins.strict_tried
         || !env.config.allows_submip()
         || !env.config.toggles.is_enabled(Component::RinsSubmip)
     {
@@ -517,10 +518,10 @@ pub(super) fn run_root_rins_two_round(
     if !st.inc.has_verified_solution() || st.inc.bound_fathoms(st.root_min_dual) {
         return;
     }
-    iter.rins.strict_tried = true;
+    iter.aux.rins.strict_tried = true;
 
     let mut cfg = env.config.toggles.rins_two_round_config();
-    let (lp_primal, lp_source) = match (cfg.use_pre_cut_lp, iter.pre_cut_primal.as_deref()) {
+    let (lp_primal, lp_source) = match (cfg.use_pre_cut_lp, iter.aux.pre_cut_primal.as_deref()) {
         (true, Some(pre)) if pre.len() == st.reduced.num_vars() => (pre, "pre_cut"),
         _ => (iter.root_sol.primal.as_slice(), "post_cut"),
     };
@@ -529,7 +530,7 @@ pub(super) fn run_root_rins_two_round(
     let mut history = NeighborhoodHistory::default();
     for round in 0..2u8 {
         let rem_dispatch = dispatch_deadline.saturating_sub(crate::work::current());
-        cfg.round_work_cap = iter.rins.remaining.min(rem_dispatch);
+        cfg.round_work_cap = iter.aux.rins.remaining.min(rem_dispatch);
         if cfg.round_work_cap == 0 || env.budget.is_stopped() {
             break;
         }
@@ -549,7 +550,7 @@ pub(super) fn run_root_rins_two_round(
             cfg,
             &mut history,
         );
-        iter.rins.charge(diag.work_used);
+        iter.aux.rins.charge(diag.work_used);
         let keep_going = round == 0 && should_continue_round2(cfg, improved, &diag);
         st.metrics.telemetry.rins_two_round.push(diag);
         if !keep_going {

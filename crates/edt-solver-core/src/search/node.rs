@@ -110,7 +110,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let lp_sol = lp_out.sol;
     let was_optimal = lp_sol.status == LpStatus::Optimal;
     let cut_free_fallback = lp_out.cut_free_fallback;
-    let epoch_before = st.lp_epoch.id;
+    let epoch_before = st.cuts.lp_epoch.id;
     let ctx = SerialNodeCtx {
         dbg_in_node,
         prop_snap,
@@ -119,7 +119,7 @@ pub(super) fn run_serial_node_step(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>
     let ctrl = dispatch_serial_lp_result(env, st, node, lp_sol, ctx);
     if was_optimal
         && !cut_free_fallback
-        && st.lp_epoch.id == epoch_before
+        && st.cuts.lp_epoch.id == epoch_before
         && matches!(ctrl, LoopControl::Continue)
     {
         let _ = maybe_purge_tree_lp_cuts(env, st);
@@ -157,17 +157,14 @@ fn dispatch_serial_lp_result(
         LpStatus::Infeasible => {
             handle_serial_lp_infeasible(env, st, &node, lp_sol.farkas_ray.as_deref(), dbg_in_node)
         }
-        LpStatus::TimeLimit => {
-            st.push_open_node(node);
-            st.incomplete = true;
-            st.stop_reason = serial_lp_stop_reason(env.budget, st.metrics.lp_iters, lp_sol.status);
-            LoopControl::Break
-        }
-        LpStatus::IterationLimit => {
-            if env.budget.lp_iters_exceeded(st.metrics.lp_iters) || env.budget.is_stopped() {
+        LpStatus::TimeLimit | LpStatus::IterationLimit => {
+            if lp_sol.status == LpStatus::TimeLimit
+                || env.budget.lp_iters_exceeded(st.metrics.lp_iters)
+                || env.budget.is_stopped()
+            {
                 st.push_open_node(node);
-                st.incomplete = true;
-                st.stop_reason =
+                st.ctrl.incomplete = true;
+                st.ctrl.stop_reason =
                     serial_lp_stop_reason(env.budget, st.metrics.lp_iters, lp_sol.status);
                 LoopControl::Break
             } else {
@@ -182,10 +179,10 @@ fn dispatch_serial_lp_result(
         LpStatus::NumericalError => {
             st.plunge_steps = 0;
             let fallback_branch = select_numerr_fallback_branch_var(
-                &st.int_vars,
-                &st.lp_epoch.lp,
+                &st.meta.int_vars,
+                &st.cuts.lp_epoch.lp,
                 (&st.node_lb, &st.node_ub),
-                &st.pseudocosts,
+                &st.br.pseudocosts,
             );
             if st.handle_numerical_error_node(node, fallback_branch) {
                 LoopControl::Break
@@ -207,14 +204,8 @@ fn dispatch_serial_lp_result(
     }
 }
 
-fn accept_node(
-    env: &TreeEnv<'_>,
-    st: &mut TreeState<'_, '_>,
-    vals: Vec<f64>,
-    id: NodeId,
-    src: &str,
-) {
-    st.try_accept_incumbent(env.orig_problem, vals, id, src, env.budget);
+fn accept_node(env: &TreeEnv<'_>, st: &mut TreeState<'_, '_>, vals: Vec<f64>, id: NodeId, s: &str) {
+    st.try_accept_incumbent(env.orig_problem, vals, id, s, env.budget);
 }
 
 fn handle_serial_integral_leaf(
@@ -231,8 +222,8 @@ fn handle_serial_integral_leaf(
         orig_problem: env.orig_problem,
         reduced: &st.reduced,
         map: &st.map,
-        lp: &st.lp_epoch.lp,
-        int_vars: &st.int_vars,
+        lp: &st.cuts.lp_epoch.lp,
+        int_vars: &st.meta.int_vars,
         obj_is_integral: env.obj_is_integral,
         budget: env.budget,
         seed: env.config.seed,
@@ -257,8 +248,7 @@ fn handle_serial_integral_leaf(
             st.metrics.telemetry.search.nodes_integral += 1;
             if !st.maybe_propagate_global_units() {
                 st.pruned_tree_weight = 1.0;
-                st.open_nodes.clear();
-                st.active_plunge = None;
+                st.clear_all_open_nodes();
                 return Some(LoopControl::Break);
             }
             st.plunge_steps = 0;
@@ -340,7 +330,7 @@ fn apply_serial_tree_cuts(
             Some(LoopControl::Continue)
         }
         TreeSepAction::Tightened => {
-            if is_integer_feasible(&lp_sol.primal, &st.int_vars) {
+            if is_integer_feasible(&lp_sol.primal, &st.meta.int_vars) {
                 handle_serial_integral_leaf(
                     env,
                     st,
@@ -366,22 +356,24 @@ fn record_serial_node_lp_obs(
 ) {
     if !cut_free_fallback && let Some(origin) = node.origin {
         let gain = (node_lp_min_obj - origin.parent_lp_obj).max(0.0);
-        st.pseudocosts
+        st.br
+            .pseudocosts
             .record(origin.var, origin.dir, gain, origin.parent_frac);
-        st.pc_var
+        st.br
+            .pc_var
             .record(origin.var, origin.dir, gain, origin.parent_frac);
     }
     if lp_sol.status == LpStatus::Optimal
         && !cut_free_fallback
         && env.config.toggles.is_enabled(Component::TreeLpPurge)
-        && !st.lp_epoch.active_cuts.is_empty()
+        && !st.cuts.lp_epoch.active_cuts.is_empty()
     {
-        st.cut_cache.pool.update_lp_activity(
-            &st.lp_epoch.lp,
+        st.cuts.cut_cache.pool.update_lp_activity(
+            &st.cuts.lp_epoch.lp,
             &lp_sol.basis,
             &lp_sol.primal,
             &lp_sol.row_duals,
-            &st.cut_cache.active,
+            &st.cuts.cut_cache.active,
             true,
         );
     }
@@ -398,7 +390,7 @@ fn process_optimal_serial_node(
     let cut_free_fallback = ctx.cut_free_fallback;
     let cutoff_tightened = ctx.prop_snap.cutoff_tightened;
     let clamp_dual = |st: &TreeState<'_, '_>, db: f64| -> f64 {
-        if cutoff_tightened || st.obj_prop.root_cutoff_tightened {
+        if cutoff_tightened || st.prop.obj_prop.root_cutoff_tightened {
             st.inc.min_obj().map_or(db, |bm| db.min(bm))
         } else {
             db
@@ -433,7 +425,7 @@ fn process_optimal_serial_node(
         return LoopControl::Continue;
     }
 
-    if is_integer_feasible(&lp_sol.primal, &st.int_vars)
+    if is_integer_feasible(&lp_sol.primal, &st.meta.int_vars)
         && let Some(ctrl) = handle_serial_integral_leaf(
             env,
             st,
@@ -610,7 +602,7 @@ fn apply_serial_branch_decision(
             ) else {
                 return LoopControl::Continue;
             };
-            let active_cuts = Arc::clone(&st.lp_epoch.active_cuts);
+            let active_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
             let meta = BranchParentMeta {
                 parent_id: node_id,
                 bvar: var,
