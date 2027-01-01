@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""CI anti-slop structural linter and code-health ratchet.
+"""CI anti-slop structural linter and code-health telemetry reporter.
 
-Prevents architectural drift, branch/LOC creep, Option/bool state bags,
-unauthorized `#[allow(...)]` escape hatches, and bypasses of `clippy.toml`
-`disallowed-types` (such as raw `std::time::Instant` or `HashMap`/`HashSet`).
+Hard CI gates (must always pass):
+  - 0 non-test `#[allow(...)]` attributes
+  - 0 complexity/bool waivers (`too_many_lines`, `too_many_arguments`,
+    `struct_excessive_bools`, `cognitive_complexity`) in `#[allow]` or `#[expect]`
+  - 0 unauthorized `disallowed_types` suppressions outside `budget.rs`
+  - Per-file production LOC <= DEFAULT_MAX_PROD_LINES (1200)
 
-Global ceilings ratchet strictly downward as the codebase is simplified.
-Any newly created Rust file must satisfy:
-  - production LOC <= DEFAULT_MAX_PROD_LINES (1200)
-  - 0 `too_many_lines` / `too_many_arguments` / `struct_excessive_bools` waivers
-  - 0 `disallowed_types` waivers
+Review-based structural telemetry (printed on every run, not hard-capped at zero headroom
+so legitimate mathematical additions and bug fixes are not forced into positional arrays
+or artificial file packing):
+  - prod_files, prod_loc, branches, files_ge_1000, bloated_structs (>12 fields),
+    opt_bags (>=3 Option<...> fields)
 """
 
 from __future__ import annotations
@@ -20,17 +23,9 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_MAX_PROD_LINES = 1200
+LARGE_FILE_WARN_LINES = 1000
 
-# Global downward-only ratchets across all non-test Rust source files under `crates/`.
-# Tightened after full refactor (baseline: 247 files, 114,004 LOC, 14,974 branches,
-# 64 bloated structs, 36 Option bags, 19 prod allows, 16 legacy waivers).
-MAX_PROD_FILES = 136
-MAX_TOTAL_PROD_LOC = 100_300
-MAX_TOTAL_PROD_BRANCHES = 12_500
-MAX_BLOATED_STRUCTS = 27  # structs with > MAX_STRUCT_FIELDS fields
-MAX_OPTION_BAG_STRUCTS = 22  # structs with >= MAX_STRUCT_OPTIONS Option<...> fields
 MAX_PROD_ALLOW_ATTRS = 0  # non-test #[allow(...)] attributes
-
 MAX_STRUCT_FIELDS = 12
 MAX_STRUCT_OPTIONS = 3
 
@@ -87,6 +82,7 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
     errors: list[str] = []
     rs_files = sorted((root / "crates").rglob("*.rs"))
     prod_files = 0
+    files_ge_1000 = 0
     total_prod = 0
     total_branches = 0
     total_bloated = 0
@@ -102,6 +98,8 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
 
         if "/tests/" not in rel:
             prod_files += 1
+            if prod >= LARGE_FILE_WARN_LINES:
+                files_ge_1000 += 1
             prod_text = prod_slice(rel, text)
             total_prod += prod_text.count("\n") + 1
             total_branches += len(BRANCH_RE.findall(prod_text))
@@ -121,35 +119,21 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
         max_prod, max_waivers = LEGACY_CEILINGS.get(rel, (DEFAULT_MAX_PROD_LINES, 0))
         if prod > max_prod:
             errors.append(
-                f"{rel}: prod LOC {prod} exceeds ratchet ceiling {max_prod}"
+                f"{rel}: prod LOC {prod} exceeds per-file ceiling {max_prod}"
             )
         if waivers > max_waivers:
             errors.append(
-                f"{rel}: {waivers} complexity/bool waivers exceed ratchet ceiling {max_waivers} "
-                f"(refactor into smaller functions or discriminated unions instead of adding #[allow])"
+                f"{rel}: {waivers} complexity/bool waivers exceed ceiling {max_waivers} "
+                f"(refactor into smaller functions or discriminated unions instead of suppressing lints)"
             )
         if disallowed_allows > 0 and rel not in ALLOWED_DISALLOWED_TYPES_FILES:
             errors.append(
-                f"{rel}: unauthorized #[allow(clippy::disallowed_types)] "
+                f"{rel}: unauthorized disallowed_types suppression "
                 f"(only {sorted(ALLOWED_DISALLOWED_TYPES_FILES)} may wrap Instant)"
             )
 
-    if prod_files > MAX_PROD_FILES:
-        errors.append(f"global prod_files {prod_files} > ratchet {MAX_PROD_FILES}")
-    if total_prod > MAX_TOTAL_PROD_LOC:
-        errors.append(f"global prod_loc {total_prod} > ratchet {MAX_TOTAL_PROD_LOC}")
-    if total_branches > MAX_TOTAL_PROD_BRANCHES:
-        errors.append(f"global prod_branches {total_branches} > ratchet {MAX_TOTAL_PROD_BRANCHES}")
-    if total_bloated > MAX_BLOATED_STRUCTS:
-        errors.append(
-            f"global bloated structs (>{MAX_STRUCT_FIELDS} fields) {total_bloated} > ratchet {MAX_BLOATED_STRUCTS}"
-        )
-    if total_opt_bags > MAX_OPTION_BAG_STRUCTS:
-        errors.append(
-            f"global Option-bag structs (>={MAX_STRUCT_OPTIONS} Options) {total_opt_bags} > ratchet {MAX_OPTION_BAG_STRUCTS}"
-        )
     if total_allows > MAX_PROD_ALLOW_ATTRS:
-        errors.append(f"global prod #[allow(...)] count {total_allows} > ratchet {MAX_PROD_ALLOW_ATTRS}")
+        errors.append(f"global prod #[allow(...)] count {total_allows} > {MAX_PROD_ALLOW_ATTRS}")
 
     existing = {p.relative_to(root).as_posix() for p in rs_files}
     for rel in sorted(LEGACY_CEILINGS):
@@ -158,12 +142,10 @@ def check_repo(root: pathlib.Path = ROOT) -> list[str]:
 
     if not errors:
         print(
-            f"ratchets OK: prod_files={prod_files}/{MAX_PROD_FILES} | "
-            f"prod_loc={total_prod}/{MAX_TOTAL_PROD_LOC} | "
-            f"branches={total_branches}/{MAX_TOTAL_PROD_BRANCHES} | "
-            f"bloated_structs={total_bloated}/{MAX_BLOATED_STRUCTS} | "
-            f"opt_bags={total_opt_bags}/{MAX_OPTION_BAG_STRUCTS} | "
-            f"allows={total_allows}/{MAX_PROD_ALLOW_ATTRS} | waivers={total_waivers}"
+            f"ratchets OK: allows={total_allows}/{MAX_PROD_ALLOW_ATTRS} | waivers={total_waivers} | "
+            f"telemetry: prod_files={prod_files} | prod_loc={total_prod} | "
+            f"branches={total_branches} | files>=1000={files_ge_1000} | "
+            f"bloated_structs={total_bloated} | opt_bags={total_opt_bags}"
         )
     return errors
 

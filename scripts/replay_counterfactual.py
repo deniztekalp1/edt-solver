@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Independent exact rational counterfactual replay for versioned solver replay traces.
+"""Independent exact rational counterfactual replay for archived schema-v1 replay traces.
 
-Reads JSONL traces produced by `edt-solver solve --replay-trace <path>` without feeding
-anything back into solver decisions. Validates schema version, fingerprints, scopes,
+Reads archived JSONL traces (live `--replay-trace` capture was retired in PR #178) without
+feeding anything back into solver decisions. Validates schema version, fingerprints, scopes,
 bounds, and sequence continuity, resetting retained proofs at restarts, model changes,
 and trace gaps.
 """

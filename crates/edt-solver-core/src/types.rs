@@ -240,12 +240,36 @@ impl OrigObj {
     }
 }
 
-/// Invariant-enforced terminal outcome of a MIP solve (true discriminated union).
+/// Non-terminal stop reasons for an incomplete MIP solve.
 ///
-/// Illegal combinations—such as `Optimal` without a solution, `Infeasible` with a primal
-/// solution, or an unpaired primal bound without a solution—are unrepresentable by construction.
+/// Encoding only non-terminal stop reasons prevents representing `Optimal`, `Infeasible`, or
+/// `Unbounded` inside a `Stopped` outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    TimeLimit,
+    NodeLimit,
+    IterationLimit,
+    WorkLimit,
+    Interrupted,
+    Unknown,
+}
+
+impl StopReason {
+    #[must_use]
+    pub const fn into_solve_status(self) -> SolveStatus {
+        match self {
+            Self::TimeLimit => SolveStatus::TimeLimit,
+            Self::NodeLimit => SolveStatus::NodeLimit,
+            Self::IterationLimit => SolveStatus::IterationLimit,
+            Self::WorkLimit => SolveStatus::WorkLimit,
+            Self::Interrupted => SolveStatus::Interrupted,
+            Self::Unknown => SolveStatus::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-pub enum VerifiedOutcome {
+enum VerifiedOutcomeKind {
     Optimal {
         primal_bound: f64,
         dual_bound: f64,
@@ -256,26 +280,28 @@ pub enum VerifiedOutcome {
         incumbent: Option<(f64, Solution)>,
     },
     Stopped {
-        status: SolveStatus,
+        reason: StopReason,
         incumbent: Option<(f64, Solution)>,
         dual_bound: Option<f64>,
     },
 }
 
+/// Invariant-enforced terminal outcome of a MIP solve.
+///
+/// Wraps a private discriminated union so external callers cannot bypass validation or construct
+/// contradictory states such as `Optimal` without a solution, `Infeasible` with a primal
+/// solution, or `Stopped` carrying `SolveStatus::Optimal`.
+#[derive(Debug, Clone)]
+pub struct VerifiedOutcome(VerifiedOutcomeKind);
+
 impl VerifiedOutcome {
-    /// Validates and constructs a self-consistent terminal outcome.
-    ///
-    /// In debug / paranoia builds, an inconsistent terminal status panics immediately.
-    /// In release builds, an invalid `Optimal` downgrades to `SolveStatus::Unknown` so
-    /// the solver never emits a self-contradictory optimality claim.
-    #[must_use]
-    pub fn new(
+    fn build_checked(
         sense: ObjSense,
         status: SolveStatus,
         primal_bound: Option<f64>,
         dual_bound: Option<f64>,
         solution: Option<Solution>,
-    ) -> Self {
+    ) -> (Self, Option<&'static str>) {
         let paired_inc = match (primal_bound, solution) {
             (Some(p), Some(s)) if p.is_finite() => Some((p, s)),
             _ => None,
@@ -294,66 +320,141 @@ impl VerifiedOutcome {
                     }
                     _ => false,
                 };
-                debug_assert!(
-                    valid,
-                    "inconsistent Optimal outcome: primal={primal_bound:?} dual={dual_bound:?} has_sol={}",
-                    paired_inc.is_some()
-                );
-                if valid && let (Some((p, s)), Some(d)) = (paired_inc, finite_dual) {
-                    Self::Optimal {
-                        primal_bound: p,
-                        dual_bound: d,
-                        solution: s,
-                    }
-                } else {
-                    Self::Stopped {
-                        status: SolveStatus::Unknown,
-                        incumbent: None,
-                        dual_bound: finite_dual,
-                    }
+                match (valid, paired_inc, finite_dual) {
+                    (true, Some((p, s)), Some(d)) => (
+                        Self(VerifiedOutcomeKind::Optimal {
+                            primal_bound: p,
+                            dual_bound: d,
+                            solution: s,
+                        }),
+                        None,
+                    ),
+                    (_, incumbent, dual_bound) => (
+                        Self(VerifiedOutcomeKind::Stopped {
+                            reason: StopReason::Unknown,
+                            incumbent,
+                            dual_bound,
+                        }),
+                        Some("inconsistent Optimal outcome"),
+                    ),
                 }
             }
             SolveStatus::Infeasible => {
-                debug_assert!(
-                    primal_bound.is_none() && paired_inc.is_none(),
-                    "Infeasible outcome must not carry a primal solution"
-                );
-                Self::Infeasible
+                let err = (primal_bound.is_some() || paired_inc.is_some())
+                    .then_some("Infeasible outcome must not carry a primal solution");
+                (Self(VerifiedOutcomeKind::Infeasible), err)
             }
-            SolveStatus::Unbounded => Self::Unbounded {
-                incumbent: paired_inc,
-            },
-            SolveStatus::TimeLimit
-            | SolveStatus::NodeLimit
-            | SolveStatus::IterationLimit
-            | SolveStatus::WorkLimit
-            | SolveStatus::Interrupted
-            | SolveStatus::Unknown => Self::Stopped {
-                status,
-                incumbent: paired_inc,
-                dual_bound: finite_dual,
-            },
+            SolveStatus::Unbounded => (
+                Self(VerifiedOutcomeKind::Unbounded {
+                    incumbent: paired_inc,
+                }),
+                None,
+            ),
+            SolveStatus::TimeLimit => (
+                Self(VerifiedOutcomeKind::Stopped {
+                    reason: StopReason::TimeLimit,
+                    incumbent: paired_inc,
+                    dual_bound: finite_dual,
+                }),
+                None,
+            ),
+            SolveStatus::NodeLimit => (
+                Self(VerifiedOutcomeKind::Stopped {
+                    reason: StopReason::NodeLimit,
+                    incumbent: paired_inc,
+                    dual_bound: finite_dual,
+                }),
+                None,
+            ),
+            SolveStatus::IterationLimit => (
+                Self(VerifiedOutcomeKind::Stopped {
+                    reason: StopReason::IterationLimit,
+                    incumbent: paired_inc,
+                    dual_bound: finite_dual,
+                }),
+                None,
+            ),
+            SolveStatus::WorkLimit => (
+                Self(VerifiedOutcomeKind::Stopped {
+                    reason: StopReason::WorkLimit,
+                    incumbent: paired_inc,
+                    dual_bound: finite_dual,
+                }),
+                None,
+            ),
+            SolveStatus::Interrupted => (
+                Self(VerifiedOutcomeKind::Stopped {
+                    reason: StopReason::Interrupted,
+                    incumbent: paired_inc,
+                    dual_bound: finite_dual,
+                }),
+                None,
+            ),
+            SolveStatus::Unknown => (
+                Self(VerifiedOutcomeKind::Stopped {
+                    reason: StopReason::Unknown,
+                    incumbent: paired_inc,
+                    dual_bound: finite_dual,
+                }),
+                None,
+            ),
         }
+    }
+
+    /// Validates and constructs a self-consistent terminal outcome.
+    ///
+    /// In debug / paranoia builds, an inconsistent terminal status panics immediately.
+    /// In release builds, an invalid `Optimal` downgrades to `SolveStatus::Unknown` while
+    /// preserving any valid verified incumbent so the solver never emits a self-contradictory
+    /// optimality claim or discards a proven feasible solution.
+    #[must_use]
+    pub fn new(
+        sense: ObjSense,
+        status: SolveStatus,
+        primal_bound: Option<f64>,
+        dual_bound: Option<f64>,
+        solution: Option<Solution>,
+    ) -> Self {
+        let (outcome, err) = Self::build_checked(sense, status, primal_bound, dual_bound, solution);
+        debug_assert!(
+            err.is_none(),
+            "{}: primal={primal_bound:?} dual={dual_bound:?} has_sol={}",
+            err.unwrap_or(""),
+            outcome.primal_bound().is_some()
+        );
+        outcome
     }
 
     /// Validated termination status.
     #[must_use]
     pub const fn status(&self) -> SolveStatus {
-        match self {
-            Self::Optimal { .. } => SolveStatus::Optimal,
-            Self::Infeasible => SolveStatus::Infeasible,
-            Self::Unbounded { .. } => SolveStatus::Unbounded,
-            Self::Stopped { status, .. } => *status,
+        match &self.0 {
+            VerifiedOutcomeKind::Optimal { .. } => SolveStatus::Optimal,
+            VerifiedOutcomeKind::Infeasible => SolveStatus::Infeasible,
+            VerifiedOutcomeKind::Unbounded { .. } => SolveStatus::Unbounded,
+            VerifiedOutcomeKind::Stopped { reason, .. } => reason.into_solve_status(),
+        }
+    }
+
+    /// Non-terminal stop reason when the solve stopped without proving optimality/infeasibility/unboundedness.
+    #[must_use]
+    pub const fn stop_reason(&self) -> Option<StopReason> {
+        match &self.0 {
+            VerifiedOutcomeKind::Stopped { reason, .. } => Some(*reason),
+            VerifiedOutcomeKind::Optimal { .. }
+            | VerifiedOutcomeKind::Infeasible
+            | VerifiedOutcomeKind::Unbounded { .. } => None,
         }
     }
 
     /// Validated primal bound in original objective space.
     #[must_use]
     pub const fn primal_bound(&self) -> Option<f64> {
-        match self {
-            Self::Optimal { primal_bound, .. } => Some(*primal_bound),
-            Self::Infeasible => None,
-            Self::Unbounded { incumbent } | Self::Stopped { incumbent, .. } => match incumbent {
+        match &self.0 {
+            VerifiedOutcomeKind::Optimal { primal_bound, .. } => Some(*primal_bound),
+            VerifiedOutcomeKind::Infeasible => None,
+            VerifiedOutcomeKind::Unbounded { incumbent }
+            | VerifiedOutcomeKind::Stopped { incumbent, .. } => match incumbent {
                 Some((p, _)) => Some(*p),
                 None => None,
             },
@@ -363,22 +464,21 @@ impl VerifiedOutcome {
     /// Validated dual bound in original objective space.
     #[must_use]
     pub const fn dual_bound(&self) -> Option<f64> {
-        match self {
-            Self::Optimal { dual_bound, .. } => Some(*dual_bound),
-            Self::Infeasible | Self::Unbounded { .. } => None,
-            Self::Stopped { dual_bound, .. } => *dual_bound,
+        match &self.0 {
+            VerifiedOutcomeKind::Optimal { dual_bound, .. } => Some(*dual_bound),
+            VerifiedOutcomeKind::Infeasible | VerifiedOutcomeKind::Unbounded { .. } => None,
+            VerifiedOutcomeKind::Stopped { dual_bound, .. } => *dual_bound,
         }
     }
 
     /// Consumes the outcome and returns its optional primal solution.
     #[must_use]
     pub fn into_solution(self) -> Option<Solution> {
-        match self {
-            Self::Optimal { solution, .. } => Some(solution),
-            Self::Infeasible => None,
-            Self::Unbounded { incumbent } | Self::Stopped { incumbent, .. } => {
-                incumbent.map(|(_, s)| s)
-            }
+        match self.0 {
+            VerifiedOutcomeKind::Optimal { solution, .. } => Some(solution),
+            VerifiedOutcomeKind::Infeasible => None,
+            VerifiedOutcomeKind::Unbounded { incumbent }
+            | VerifiedOutcomeKind::Stopped { incumbent, .. } => incumbent.map(|(_, s)| s),
         }
     }
 }
@@ -458,6 +558,28 @@ mod tests {
             Some(8.0),
             Some(sol),
         );
+    }
+
+    #[test]
+    fn inconsistent_optimal_downgrade_preserves_verified_incumbent() {
+        let sol = Solution {
+            obj_value: 12.0,
+            values: vec![1.0],
+        };
+        let (out, err) = VerifiedOutcome::build_checked(
+            ObjSense::Minimize,
+            SolveStatus::Optimal,
+            Some(12.0),
+            Some(8.0),
+            Some(sol),
+        );
+        assert!(err.is_some());
+        assert_eq!(out.status(), SolveStatus::Unknown);
+        assert_eq!(out.stop_reason(), Some(StopReason::Unknown));
+        assert_eq!(out.primal_bound(), Some(12.0));
+        assert_eq!(out.dual_bound(), Some(8.0));
+        let preserved = out.into_solution();
+        assert!(preserved.is_some_and(|s| s.values == vec![1.0]));
     }
 
     #[test]

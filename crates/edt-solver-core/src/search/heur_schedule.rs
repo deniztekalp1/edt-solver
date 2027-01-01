@@ -16,10 +16,11 @@ use crate::search::submip::{
     CompactSubMip, SubMipBudgetMode, SubMipCaps, SubMipReq, try_rins_submip,
 };
 use crate::search::telemetry::{HeurRecordCtx, run_recorded_submip_heuristic};
-use crate::search::types::{SearchConfig, SearchProblem};
+use crate::search::types::{SearchConfig, SearchProblem, to_min_obj};
 use crate::search::{TreeEnv, TreeState, run_branch_and_bound};
 use crate::stats::{HeurOutcome, LpTelemetry, SolveStatus};
 use crate::toggles::Component;
+use crate::types::PrimalBound;
 
 /// Maximum aggregate in-tree heuristic LP-iteration share (`18%`).
 pub(super) const MAX_GLOBAL_HEUR_WORK_PCT: u64 = 18;
@@ -618,19 +619,29 @@ pub(in crate::search) fn solve_submip_raw(
             outcome: HeurOutcome::Infeasible,
         },
         PresolveStatus::Solved => {
-            let termination = sub_pre
-                .fixed_solution
-                .is_some()
-                .then_some(SolveStatus::Optimal);
-            let outcome = if sub_pre.fixed_solution.is_some() {
-                HeurOutcome::SubMipOptimalNoImprove
+            if let Some(sol) = sub_pre.fixed_solution {
+                if let Some(cutoff) = req.primal_cutoff {
+                    let cut_min = to_min_obj(sub_mip.obj_sense, cutoff);
+                    let sol_min = to_min_obj(sub_mip.obj_sense, sub_mip.eval_obj(&sol));
+                    if PrimalBound::CutoffOnly(cut_min).cutoff_rejects_candidate(sol_min) {
+                        return RawSubMipResult {
+                            solution: None,
+                            termination: Some(SolveStatus::Infeasible),
+                            outcome: HeurOutcome::Infeasible,
+                        };
+                    }
+                }
+                RawSubMipResult {
+                    solution: Some(sol),
+                    termination: Some(SolveStatus::Optimal),
+                    outcome: HeurOutcome::SubMipOptimalNoImprove,
+                }
             } else {
-                HeurOutcome::NoSolution
-            };
-            RawSubMipResult {
-                solution: sub_pre.fixed_solution,
-                termination,
-                outcome,
+                RawSubMipResult {
+                    solution: None,
+                    termination: None,
+                    outcome: HeurOutcome::NoSolution,
+                }
             }
         }
         PresolveStatus::Reduced => {
