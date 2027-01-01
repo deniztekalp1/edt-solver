@@ -7,8 +7,12 @@
 use crate::budget::Budget;
 use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
 use crate::presolve::PresolveMap;
-use crate::problem::{MipProblem, ObjSense, RowSense, VarType};
+use crate::problem::{MipProblem, RowSense, VarType};
 use crate::row_activity::{obj_lower_bound_exceeds_cutoff, row_activity_contradicts};
+use crate::search::local_model::{
+    LpRepairCfg, ProblemView, compute_lp_activities, fill_fixed_int_bounds, imp_limit,
+    neumaier_add, raw_row_violation,
+};
 use crate::search::types::to_min_obj;
 
 pub(super) const INT_TOL: f64 = 1e-6;
@@ -33,6 +37,17 @@ pub struct HeurCtx<'a> {
     pub max_repair_iters: u64,
 }
 
+impl<'a> HeurCtx<'a> {
+    #[inline]
+    fn view(&self) -> ProblemView<'a> {
+        ProblemView {
+            orig_problem: self.orig_problem,
+            reduced: self.reduced,
+            map: self.map,
+        }
+    }
+}
+
 /// Shared read-only context for [`polish_binary_incumbent`].
 #[derive(Debug, Clone, Copy)]
 pub struct PolishCtx<'a> {
@@ -46,38 +61,16 @@ pub struct PolishCtx<'a> {
 }
 
 #[inline]
-fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) -> bool {
-    if !term.is_finite() {
-        return false;
-    }
-    let t = *sum + term;
-    if !t.is_finite() {
-        return false;
-    }
-    if sum.abs() >= term.abs() {
-        *comp += (*sum - t) + term;
-    } else {
-        *comp += (term - t) + *sum;
-    }
-    *sum = t;
-    comp.is_finite()
-}
-
-#[inline]
-fn within_tol(viol: f64, tol: f64) -> bool {
-    viol.is_finite() && tol.is_finite() && viol <= tol
-}
-
-#[inline]
-fn bound_diff_nonneg(lhs: f64, rhs: f64, skip: bool) -> f64 {
+fn bound_viol(lhs: f64, rhs: f64, skip: bool) -> f64 {
     if skip {
-        return 0.0;
-    }
-    let diff = lhs - rhs;
-    if diff.is_nan() {
-        f64::INFINITY
+        0.0
     } else {
-        diff.max(0.0)
+        let d = lhs - rhs;
+        if d.is_nan() {
+            f64::INFINITY
+        } else {
+            d.max(0.0)
+        }
     }
 }
 
@@ -89,16 +82,13 @@ pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Op
     }
 
     for (var, &val) in orig_problem.vars.iter().zip(values.iter()) {
-        if !val.is_finite() {
-            return None;
-        }
-        let lb_viol = bound_diff_nonneg(var.lb, val, var.lb == f64::NEG_INFINITY);
-        let ub_viol = bound_diff_nonneg(val, var.ub, var.ub == f64::INFINITY);
-        if !within_tol(lb_viol.max(ub_viol), FEAS_TOL) {
+        let lb_viol = bound_viol(var.lb, val, var.lb == f64::NEG_INFINITY);
+        let ub_viol = bound_viol(val, var.ub, var.ub == f64::INFINITY);
+        if !val.is_finite() || lb_viol.max(ub_viol) > FEAS_TOL {
             return None;
         }
         if matches!(var.var_type, VarType::Binary | VarType::Integer)
-            && !within_tol((val - val.round()).abs(), INT_TOL)
+            && (val - val.round()).abs() > INT_TOL
         {
             return None;
         }
@@ -108,24 +98,18 @@ pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Op
         if row.sense == RowSense::Free {
             continue;
         }
-        let mut sum = 0.0_f64;
-        let mut comp = 0.0_f64;
+        let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
         for (&col, &coeff) in row.cols.iter().zip(row.vals.iter()) {
             let x = values[col.as_usize()];
-            if !coeff.is_finite() || !x.is_finite() {
-                return None;
-            }
-            if !neumaier_add(&mut sum, &mut comp, coeff * x) {
+            if !coeff.is_finite() || !x.is_finite() || !neumaier_add(&mut sum, &mut comp, coeff * x)
+            {
                 return None;
             }
         }
         let act = sum + comp;
-        if !act.is_finite() {
-            return None;
-        }
-        let low_viol = bound_diff_nonneg(row.lhs, act, row.lhs == f64::NEG_INFINITY);
-        let high_viol = bound_diff_nonneg(act, row.rhs, row.rhs == f64::INFINITY);
-        if !within_tol(low_viol.max(high_viol), FEAS_TOL) {
+        let low_viol = bound_viol(row.lhs, act, row.lhs == f64::NEG_INFINITY);
+        let high_viol = bound_viol(act, row.rhs, row.rhs == f64::INFINITY);
+        if !act.is_finite() || low_viol.max(high_viol) > FEAS_TOL {
             return None;
         }
     }
@@ -133,8 +117,7 @@ pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Op
     if !orig_problem.obj_offset.is_finite() {
         return None;
     }
-    let mut obj_sum = orig_problem.obj_offset;
-    let mut obj_comp = 0.0_f64;
+    let (mut obj_sum, mut obj_comp) = (orig_problem.obj_offset, 0.0_f64);
     for (var, &val) in orig_problem.vars.iter().zip(values.iter()) {
         if !var.obj.is_finite() || !neumaier_add(&mut obj_sum, &mut obj_comp, var.obj * val) {
             return None;
@@ -162,14 +145,12 @@ pub fn polish_reduced_solution(reduced: &MipProblem, values: &mut [f64]) {
     }
 }
 
-/// Evaluates the LP minimization objective for a reduced-space vector.
 #[inline]
 fn eval_lp_min_obj(lp: &LpProblem, x: &[f64]) -> f64 {
-    let mut sum = lp.min_obj_offset;
-    for (&c, &v) in lp.obj.iter().zip(x.iter()) {
-        sum += c * v;
-    }
-    sum
+    lp.obj
+        .iter()
+        .zip(x.iter())
+        .fold(lp.min_obj_offset, |acc, (&c, &v)| acc + c * v)
 }
 
 /// Computes a rounded integer value for variable `j` under strategy `0..4`.
@@ -177,15 +158,8 @@ fn eval_lp_min_obj(lp: &LpProblem, x: &[f64]) -> f64 {
 fn round_var_for_strategy(ctx: &HeurCtx<'_>, j: usize, x: f64, strategy: u8) -> f64 {
     let rounded = match strategy {
         0 => x.round(),
-        1 => {
-            if ctx.up_locks[j] < ctx.down_locks[j] {
-                x.ceil()
-            } else if ctx.down_locks[j] < ctx.up_locks[j] || ctx.lp.obj[j] >= 0.0 {
-                x.floor()
-            } else {
-                x.ceil()
-            }
-        }
+        1 if ctx.up_locks[j] < ctx.down_locks[j] => x.ceil(),
+        1 if ctx.down_locks[j] < ctx.up_locks[j] || ctx.lp.obj[j] >= 0.0 => x.floor(),
         2 => x.floor(),
         _ => x.ceil(),
     };
@@ -198,21 +172,17 @@ fn collect_integer_touched_rows(
     cur_lb: &[f64],
     cur_ub: &[f64],
 ) -> Vec<usize> {
-    let mut seen = vec![false; lp.num_rows];
-    let mut rows = Vec::new();
+    let mut seen = crate::search::local_model::StampList::new(lp.num_rows, 64);
     for (j, var) in reduced.vars.iter().enumerate() {
         if matches!(var.var_type, VarType::Binary | VarType::Integer)
             && (cur_ub[j] - cur_lb[j]).abs() > 1e-9
         {
             for &r in &lp.col_rows[lp.col_starts[j]..lp.col_starts[j + 1]] {
-                if !seen[r] {
-                    seen[r] = true;
-                    rows.push(r);
-                }
+                seen.insert(r);
             }
         }
     }
-    rows
+    seen.items
 }
 
 fn repair_bounds_screened_infeasible(
@@ -222,28 +192,23 @@ fn repair_bounds_screened_infeasible(
     ub: &[f64],
     cutoff: Option<f64>,
 ) -> bool {
-    for &r in touched_rows {
-        let s = lp.row_starts[r];
-        let e = lp.row_starts[r + 1];
+    let row_bad = touched_rows.iter().any(|&r| {
+        let (s, e) = (lp.row_starts[r], lp.row_starts[r + 1]);
         crate::work::add((e - s) as u64);
-        if row_activity_contradicts(
+        row_activity_contradicts(
             &lp.row_cols[s..e],
             &lp.row_vals[s..e],
             lb,
             ub,
             lp.row_lhs[r],
             lp.row_rhs[r],
-        ) {
-            return true;
-        }
-    }
-    if let Some(c) = cutoff {
-        crate::work::add(lp.num_cols as u64);
-        if obj_lower_bound_exceeds_cutoff(lp.min_obj_offset, &lp.obj, lb, ub, c) {
-            return true;
-        }
-    }
-    false
+        )
+    });
+    row_bad
+        || cutoff.is_some_and(|c| {
+            crate::work::add(lp.num_cols as u64);
+            obj_lower_bound_exceeds_cutoff(lp.min_obj_offset, &lp.obj, lb, ub, c)
+        })
 }
 
 /// Runs a single cutoff-pruned Dual Simplex LP repair for a rounded integer assignment.
@@ -255,7 +220,7 @@ fn repair_rounded_candidate(
     work: (&mut Vec<f64>, &mut Vec<f64>),
     touched_rows: &[usize],
     lp_iters_used: &mut u64,
-) -> Option<(f64, Vec<f64>)> {
+) -> Option<(f64, f64, Vec<f64>)> {
     if ctx.max_repair_iters == 0
         || ctx.budget.is_stopped()
         || ctx.budget.lp_iters_exceeded(*lp_iters_used)
@@ -263,46 +228,35 @@ fn repair_rounded_candidate(
         return None;
     }
     let (repair_lb, repair_ub) = work;
-    repair_lb.clear();
-    repair_lb.extend_from_slice(ctx.cur_lb);
-    repair_ub.clear();
-    repair_ub.extend_from_slice(ctx.cur_ub);
-    for (j, var) in ctx.reduced.vars.iter().enumerate() {
-        if matches!(var.var_type, VarType::Binary | VarType::Integer) {
-            repair_lb[j] = cand[j];
-            repair_ub[j] = cand[j];
-        }
-    }
-    let cutoff = cur_best_min.map(|b| b - 1e-7);
+    fill_fixed_int_bounds(
+        ctx.reduced,
+        ctx.cur_lb,
+        ctx.cur_ub,
+        cand,
+        repair_lb,
+        repair_ub,
+    );
+    let cutoff = imp_limit(cur_best_min, false);
     if repair_bounds_screened_infeasible(ctx.lp, touched_rows, repair_lb, repair_ub, cutoff) {
         return None;
     }
-    let max_iters =
-        ctx.budget
-            .remaining_lp_iters(*lp_iters_used, ctx.max_repair_iters as usize) as u64;
-    if max_iters == 0 {
-        return None;
-    }
-    let cfg = LpConfig {
-        max_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
+    let cfg = LpRepairCfg {
+        budget: ctx.budget,
         seed: ctx.seed,
+        max_iters_cap: ctx.max_repair_iters as usize,
         dual_obj_cutoff: cutoff,
-        skip_safe_dual: true,
-        ..LpConfig::default()
+        min_obj_limit: cutoff,
     };
-    let sol = lp_solver.solve_with_bounds(repair_lb, repair_ub, Some(ctx.basis), &cfg);
-    *lp_iters_used += sol.iters;
-    if sol.status != LpStatus::Optimal {
-        return None;
-    }
-    if cutoff.is_some_and(|c| to_min_obj(ctx.orig_problem.obj_sense, sol.obj_value) >= c + 1e-9) {
-        return None;
-    }
-    let mut repaired = sol.primal;
-    polish_reduced_solution(ctx.reduced, &mut repaired);
-    let orig_rep = ctx.map.unmap_solution(&repaired);
-    verify_original_solution(ctx.orig_problem, &orig_rep).map(|obj| (obj, orig_rep))
+    ctx.view()
+        .solve_lp_repair(
+            lp_solver,
+            (repair_lb, repair_ub),
+            None,
+            Some(ctx.basis),
+            cfg,
+            lp_iters_used,
+        )
+        .map(|sol| (sol.inc.orig_obj, sol.inc.min_obj, sol.inc.orig_sol))
 }
 
 /// Fast rounding heuristic with strategy deduplication, objective cutoff, and optional LP repair.
@@ -321,14 +275,13 @@ pub fn try_rounding_heuristic(
     let mut base_cand = ctx.lp_primal.to_vec();
     let mut frac_ints: Vec<usize> = Vec::new();
     for (j, var) in ctx.reduced.vars.iter().enumerate() {
-        if !matches!(var.var_type, VarType::Binary | VarType::Integer) {
-            continue;
-        }
-        let x = base_cand[j];
-        if (x - x.round()).abs() <= INT_TOL {
-            base_cand[j] = x.round().clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
-        } else {
-            frac_ints.push(j);
+        if matches!(var.var_type, VarType::Binary | VarType::Integer) {
+            let x = base_cand[j];
+            if (x - x.round()).abs() <= INT_TOL {
+                base_cand[j] = x.round().clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
+            } else {
+                frac_ints.push(j);
+            }
         }
     }
 
@@ -341,54 +294,47 @@ pub fn try_rounding_heuristic(
         return verify_original_solution(ctx.orig_problem, &orig_cand).map(|obj| (obj, orig_cand));
     }
 
-    let mut best: Option<(f64, Vec<f64>)> = None;
-    let mut cand = base_cand.clone();
     let use_shifted =
         enable_shifted_rounding && frac_ints.len() <= 2_000 && ctx.lp.row_vals.len() <= 500_000;
     let num_strategies: u8 = if use_shifted { 5 } else { 4 };
+    let (mut best, mut cand) = (None, base_cand.clone());
     let mut tried: Vec<Vec<f64>> = Vec::with_capacity(usize::from(num_strategies));
-    let mut repair_lb = Vec::new();
-    let mut repair_ub = Vec::new();
-    let mut touched_rows: Option<Vec<usize>> = None;
+    let (mut repair_lb, mut repair_ub, mut touched_rows) = (Vec::new(), Vec::new(), None);
 
     for strategy in 0..num_strategies {
         let frac_vals = if strategy == 4 {
             round_activity_shifted(ctx, &base_cand, &frac_ints, &mut cand)
         } else {
-            let mut vals = Vec::with_capacity(frac_ints.len());
-            for &j in &frac_ints {
-                let v = round_var_for_strategy(ctx, j, base_cand[j], strategy);
-                vals.push(v);
-                cand[j] = v;
-            }
-            vals
+            frac_ints
+                .iter()
+                .map(|&j| {
+                    cand[j] = round_var_for_strategy(ctx, j, base_cand[j], strategy);
+                    cand[j]
+                })
+                .collect()
         };
-        if tried.iter().any(|prev| prev == &frac_vals) {
+        if tried.contains(&frac_vals) {
             continue;
         }
         tried.push(frac_vals);
-
         if !has_continuous
             && cur_best_min.is_some_and(|b| eval_lp_min_obj(ctx.lp, &cand) >= b - 1e-7)
         {
             continue;
         }
-
-        let orig_cand = ctx.map.unmap_solution(&cand);
-        if let Some(obj) = verify_original_solution(ctx.orig_problem, &orig_cand) {
-            let min_obj = to_min_obj(ctx.orig_problem.obj_sense, obj);
-            if cur_best_min.is_none_or(|b| min_obj < b - 1e-7) {
-                cur_best_min = Some(min_obj);
-                update_best_orig(ctx.orig_problem.obj_sense, &mut best, obj, orig_cand);
-            }
+        if let Some(inc) = ctx.view().verify_orig(
+            ctx.map.unmap_solution(&cand),
+            imp_limit(cur_best_min, false),
+        ) {
+            cur_best_min = Some(inc.min_obj);
+            best = Some((inc.orig_obj, inc.orig_sol));
             continue;
         }
-
         if has_continuous {
             let rows = touched_rows.get_or_insert_with(|| {
                 collect_integer_touched_rows(ctx.reduced, ctx.lp, ctx.cur_lb, ctx.cur_ub)
             });
-            if let Some((obj, orig_rep)) = repair_rounded_candidate(
+            if let Some((orig_obj, min_obj, orig_rep)) = repair_rounded_candidate(
                 ctx,
                 lp_solver,
                 &cand,
@@ -397,24 +343,19 @@ pub fn try_rounding_heuristic(
                 rows,
                 lp_iters_used,
             ) {
-                let min_obj = to_min_obj(ctx.orig_problem.obj_sense, obj);
-                if cur_best_min.is_none_or(|b| min_obj < b - 1e-7) {
-                    cur_best_min = Some(min_obj);
-                    update_best_orig(ctx.orig_problem.obj_sense, &mut best, obj, orig_rep);
-                }
+                cur_best_min = Some(min_obj);
+                best = Some((orig_obj, orig_rep));
             }
         }
     }
-
     best
 }
 
 struct PolishState {
     polish_lb: Vec<f64>,
     polish_ub: Vec<f64>,
-    best_orig_obj: f64,
     best_min_obj: f64,
-    best_orig_sol: Option<Vec<f64>>,
+    best: Option<crate::search::local_model::VerifiedInc>,
     cur_basis: Basis,
     cur_rc: Vec<f64>,
 }
@@ -430,27 +371,17 @@ pub fn polish_binary_incumbent(
         return None;
     }
 
-    let mut polish_lb = ctx.lean_lp.col_lb.clone();
-    let mut polish_ub = ctx.lean_lp.col_ub.clone();
+    let (mut polish_lb, mut polish_ub) = (ctx.lean_lp.col_lb.clone(), ctx.lean_lp.col_ub.clone());
     let mut int_cols = Vec::new();
-    for j in 0..ctx.reduced.num_vars() {
-        if !matches!(
-            ctx.reduced.vars[j].var_type,
-            VarType::Binary | VarType::Integer
-        ) {
-            continue;
+    for (j, var) in ctx.reduced.vars.iter().enumerate() {
+        if matches!(var.var_type, VarType::Binary | VarType::Integer) {
+            let val = ctx.inc_orig_sol[ctx.map.reduced_to_orig[j]].round();
+            (polish_lb[j], polish_ub[j]) = (val, val);
+            int_cols.push(j);
         }
-        let val = ctx.inc_orig_sol[ctx.map.reduced_to_orig[j]].round();
-        polish_lb[j] = val;
-        polish_ub[j] = val;
-        int_cols.push(j);
     }
-    if int_cols.is_empty() {
-        return None;
-    }
-
     let base_max_iters = ctx.budget.remaining_lp_iters(*lp_iters_used, 2_000) as u64;
-    if base_max_iters == 0 {
+    if int_cols.is_empty() || base_max_iters == 0 {
         return None;
     }
     let base_cfg = LpConfig {
@@ -466,80 +397,61 @@ pub fn polish_binary_incumbent(
         return None;
     }
 
-    let obj_sign = match ctx.orig_problem.obj_sense {
-        ObjSense::Minimize => 1.0,
-        ObjSense::Maximize => -1.0,
-    };
-    let best_orig_obj = ctx.orig_problem.eval_obj(ctx.inc_orig_sol);
     let mut st = PolishState {
         polish_lb,
         polish_ub,
-        best_orig_obj,
-        best_min_obj: obj_sign * best_orig_obj,
-        best_orig_sol: None,
+        best_min_obj: to_min_obj(
+            ctx.orig_problem.obj_sense,
+            ctx.orig_problem.eval_obj(ctx.inc_orig_sol),
+        ),
+        best: None,
         cur_basis: base_sol.basis,
         cur_rc: base_sol.reduced_costs,
     };
-
-    let mut repaired = base_sol.primal;
-    polish_reduced_solution(ctx.reduced, &mut repaired);
-    let orig_rep = ctx.map.unmap_solution(&repaired);
-    if let Some(orig_obj) = verify_original_solution(ctx.orig_problem, &orig_rep) {
-        let min_obj = obj_sign * orig_obj;
-        if min_obj < st.best_min_obj - 1e-7 {
-            st.best_min_obj = min_obj;
-            st.best_orig_obj = orig_obj;
-            st.best_orig_sol = Some(orig_rep);
-        }
+    let view = ProblemView {
+        orig_problem: ctx.orig_problem,
+        reduced: ctx.reduced,
+        map: ctx.map,
+    };
+    if let Some(inc) =
+        view.verify_reduced(&base_sol.primal, imp_limit(Some(st.best_min_obj), false))
+    {
+        st.best_min_obj = inc.min_obj;
+        st.best = Some(inc);
     }
 
-    for _pass in 0..3u8 {
+    for _ in 0..3u8 {
         if ctx.budget.is_time_exceeded()
             || ctx.budget.lp_iters_exceeded(*lp_iters_used)
-            || !run_polish_1opt_pass(
-                ctx,
-                &int_cols,
-                obj_sign,
-                &mut st,
-                lean_solver,
-                lp_iters_used,
-            )
+            || !run_polish_1opt_pass(ctx, view, &int_cols, &mut st, lean_solver, lp_iters_used)
         {
             break;
         }
     }
 
-    st.best_orig_sol.map(|sol| (st.best_orig_obj, sol))
+    st.best.map(|inc| (inc.orig_obj, inc.orig_sol))
 }
 
 fn run_polish_1opt_pass(
     ctx: &PolishCtx<'_>,
+    view: ProblemView<'_>,
     int_cols: &[usize],
-    obj_sign: f64,
     st: &mut PolishState,
     lean_solver: &mut DualSimplexSolver,
     lp_iters_used: &mut u64,
 ) -> bool {
     let mut candidates: Vec<(usize, f64, f64)> = Vec::new();
     for &j in int_cols {
-        let val = st.polish_lb[j];
-        let rc = st.cur_rc[j];
-        let c = ctx.lean_lp.obj[j];
-        if val - 1.0 >= ctx.lean_lp.col_lb[j] - 1e-9 {
-            let score = rc.max(0.0) + 0.5 * c.max(0.0);
-            if score > 1e-6 {
-                candidates.push((j, val - 1.0, score));
+        let (val, rc, c) = (st.polish_lb[j], st.cur_rc[j], ctx.lean_lp.obj[j]);
+        for (alt, in_bounds, sign) in [
+            (val - 1.0, val - 1.0 >= ctx.lean_lp.col_lb[j] - 1e-9, 1.0),
+            (val + 1.0, val + 1.0 <= ctx.lean_lp.col_ub[j] + 1e-9, -1.0),
+        ] {
+            let score = (sign * rc).max(0.0) + 0.5 * (sign * c).max(0.0);
+            if in_bounds && score > 1e-6 {
+                candidates.push((j, alt, score));
             }
         }
-        if val + 1.0 <= ctx.lean_lp.col_ub[j] + 1e-9 {
-            let score = (-rc).max(0.0) + 0.5 * (-c).max(0.0);
-            if score > 1e-6 {
-                candidates.push((j, val + 1.0, score));
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return false;
     }
     candidates.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
@@ -549,61 +461,31 @@ fn run_polish_1opt_pass(
             break;
         }
         let old_val = st.polish_lb[j];
-        st.polish_lb[j] = alt_val;
-        st.polish_ub[j] = alt_val;
-
-        let max_iters = ctx.budget.remaining_lp_iters(*lp_iters_used, 250) as u64;
-        if max_iters == 0 {
-            st.polish_lb[j] = old_val;
-            st.polish_ub[j] = old_val;
-            break;
-        }
-        let cfg = LpConfig {
-            max_iters,
-            time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
+        (st.polish_lb[j], st.polish_ub[j]) = (alt_val, alt_val);
+        let cfg = LpRepairCfg {
+            budget: ctx.budget,
             seed: ctx.seed,
+            max_iters_cap: 250,
             dual_obj_cutoff: Some(st.best_min_obj - 1e-6),
-            skip_safe_dual: true,
-            ..LpConfig::default()
+            min_obj_limit: imp_limit(Some(st.best_min_obj), false),
         };
-        let sol =
-            lean_solver.solve_with_bounds(&st.polish_lb, &st.polish_ub, Some(&st.cur_basis), &cfg);
-        *lp_iters_used += sol.iters;
-
-        if sol.status == LpStatus::Optimal {
-            let mut repaired = sol.primal;
-            polish_reduced_solution(ctx.reduced, &mut repaired);
-            let orig_rep = ctx.map.unmap_solution(&repaired);
-            if let Some(orig_obj) = verify_original_solution(ctx.orig_problem, &orig_rep) {
-                let min_obj = obj_sign * orig_obj;
-                if min_obj < st.best_min_obj - 1e-7 {
-                    st.best_min_obj = min_obj;
-                    st.best_orig_obj = orig_obj;
-                    st.best_orig_sol = Some(orig_rep);
-                    st.cur_basis = sol.basis;
-                    st.cur_rc = sol.reduced_costs;
-                    improved_in_pass = true;
-                    continue;
-                }
-            }
+        if let Some(sol) = view.solve_lp_repair(
+            lean_solver,
+            (&st.polish_lb, &st.polish_ub),
+            None,
+            Some(&st.cur_basis),
+            cfg,
+            lp_iters_used,
+        ) {
+            st.best_min_obj = sol.inc.min_obj;
+            st.best = Some(sol.inc);
+            (st.cur_basis, st.cur_rc) = (sol.basis, sol.reduced_costs);
+            improved_in_pass = true;
+            continue;
         }
-        st.polish_lb[j] = old_val;
-        st.polish_ub[j] = old_val;
+        (st.polish_lb[j], st.polish_ub[j]) = (old_val, old_val);
     }
     improved_in_pass
-}
-
-fn update_best_orig(sense: ObjSense, best: &mut Option<(f64, Vec<f64>)>, obj: f64, sol: Vec<f64>) {
-    let better = match best {
-        None => true,
-        Some((b_obj, _)) => match sense {
-            ObjSense::Minimize => obj < *b_obj,
-            ObjSense::Maximize => obj > *b_obj,
-        },
-    };
-    if better {
-        *best = Some((obj, sol));
-    }
 }
 
 pub(super) fn round_activity_shifted(
@@ -612,18 +494,8 @@ pub(super) fn round_activity_shifted(
     frac_ints: &[usize],
     cand: &mut [f64],
 ) -> Vec<f64> {
-    let mut act = vec![0.0_f64; ctx.lp.num_rows];
-    for (r, slot) in act.iter_mut().enumerate() {
-        let (s, e) = (ctx.lp.row_starts[r], ctx.lp.row_starts[r + 1]);
-        let mut sum = 0.0_f64;
-        for (&c, &a) in ctx.lp.row_cols[s..e]
-            .iter()
-            .zip(ctx.lp.row_vals[s..e].iter())
-        {
-            sum += a * base_cand[c];
-        }
-        *slot = sum;
-    }
+    let mut act =
+        compute_lp_activities(ctx.lp, base_cand).unwrap_or_else(|| vec![0.0_f64; ctx.lp.num_rows]);
     let mut order: Vec<usize> = frac_ints.to_vec();
     order.sort_by(|&a, &b| {
         ctx.up_locks[a]
@@ -640,25 +512,20 @@ pub(super) fn round_activity_shifted(
         let x = base_cand[j];
         let fl = x.floor().clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
         let cl = x.ceil().clamp(ctx.cur_lb[j], ctx.cur_ub[j]);
+        let (cs, ce) = (ctx.lp.col_starts[j], ctx.lp.col_starts[j + 1]);
         let chosen = if (cl - fl).abs() <= 1e-9 {
             fl
         } else {
             let (mut v_fl, mut v_cl) = (0.0_f64, 0.0_f64);
-            let (cs, ce) = (ctx.lp.col_starts[j], ctx.lp.col_starts[j + 1]);
-            for (&r, &a) in ctx.lp.col_rows[cs..ce]
-                .iter()
-                .zip(ctx.lp.col_vals[cs..ce].iter())
-            {
-                let a_fl = act[r] + a * (fl - x);
-                let a_cl = act[r] + a * (cl - x);
-                v_fl += (ctx.lp.row_lhs[r] - a_fl).max(0.0) + (a_fl - ctx.lp.row_rhs[r]).max(0.0);
-                v_cl += (ctx.lp.row_lhs[r] - a_cl).max(0.0) + (a_cl - ctx.lp.row_rhs[r]).max(0.0);
+            for pos in cs..ce {
+                let (r, a) = (ctx.lp.col_rows[pos], ctx.lp.col_vals[pos]);
+                let (lhs, rhs) = (ctx.lp.row_lhs[r], ctx.lp.row_rhs[r]);
+                v_fl += raw_row_violation(act[r] + a * (fl - x), lhs, rhs);
+                v_cl += raw_row_violation(act[r] + a * (cl - x), lhs, rhs);
             }
-            if v_fl + 1e-7 < v_cl {
-                fl
-            } else if v_cl + 1e-7 < v_fl {
-                cl
-            } else if ctx.lp.obj[j] * (fl - cl) <= 0.0 {
+            if v_fl + 1e-7 < v_cl
+                || ((v_fl - v_cl).abs() <= 1e-7 && ctx.lp.obj[j] * (fl - cl) <= 0.0)
+            {
                 fl
             } else {
                 cl
@@ -666,12 +533,8 @@ pub(super) fn round_activity_shifted(
         };
         cand[j] = chosen;
         let delta = chosen - x;
-        let (cs, ce) = (ctx.lp.col_starts[j], ctx.lp.col_starts[j + 1]);
-        for (&r, &a) in ctx.lp.col_rows[cs..ce]
-            .iter()
-            .zip(ctx.lp.col_vals[cs..ce].iter())
-        {
-            act[r] += a * delta;
+        for pos in cs..ce {
+            act[ctx.lp.col_rows[pos]] += ctx.lp.col_vals[pos] * delta;
         }
     }
     frac_ints.iter().map(|&j| cand[j]).collect()
@@ -682,7 +545,7 @@ mod tests {
     use super::*;
     use crate::index::ColIdx;
     use crate::presolve::PresolveMap;
-    use crate::problem::{ConstraintRow, Variable};
+    use crate::problem::{ConstraintRow, ObjSense, Variable};
 
     #[test]
     fn rounding_respects_cutoff_and_repairs_mixed_integer() {

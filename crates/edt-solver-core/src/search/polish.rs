@@ -8,10 +8,15 @@
 //! continuous LP repair), verifying every accepted solution in original space.
 
 use crate::budget::Budget;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpStatus};
+use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::presolve::PresolveMap;
-use crate::problem::{MipProblem, ObjSense, VarType};
-use crate::search::heuristics::{FEAS_TOL, polish_reduced_solution, verify_original_solution};
+use crate::problem::{MipProblem, VarType};
+use crate::search::heuristics::FEAS_TOL;
+use crate::search::local_model::{
+    LpRepairCfg, ProblemView, StampList, VerifiedInc, compute_lp_activities, imp_limit,
+    raw_row_violation,
+};
+use crate::search::types::to_min_obj;
 use std::collections::BTreeSet;
 
 const TIGHT_TOL: f64 = 1e-5;
@@ -34,6 +39,17 @@ pub struct SwapPolishCtx<'a> {
     pub inc_orig_sol: &'a [f64],
     pub budget: Budget,
     pub seed: u64,
+}
+
+impl<'a> SwapPolishCtx<'a> {
+    #[inline]
+    fn view(&self) -> ProblemView<'a> {
+        ProblemView {
+            orig_problem: self.orig_problem,
+            reduced: self.reduced,
+            map: self.map,
+        }
+    }
 }
 
 /// Optional warm-started Dual Simplex repair state for mixed-integer 2-opt swaps.
@@ -64,49 +80,33 @@ struct SwapCand {
 
 struct SparseDelta {
     vals: Vec<f64>,
-    stamp: Vec<u32>,
-    cur_stamp: u32,
-    touched: Vec<usize>,
+    touched: StampList,
 }
 
 impl SparseDelta {
     fn new(m: usize) -> Self {
         Self {
             vals: vec![0.0; m],
-            stamp: vec![0; m],
-            cur_stamp: 0,
-            touched: Vec::with_capacity(64),
+            touched: StampList::new(m, 64),
         }
     }
 
     fn reset(&mut self) {
-        self.touched.iter().for_each(|&r| self.vals[r] = 0.0);
-        self.touched.clear();
-        self.cur_stamp = self.cur_stamp.wrapping_add(1);
-        if self.cur_stamp == 0 {
-            self.stamp.fill(0);
-            self.cur_stamp = 1;
+        for &r in &self.touched.items {
+            self.vals[r] = 0.0;
         }
+        self.touched.reset();
     }
 
     fn add_col(&mut self, lp: &LpProblem, col: usize, scale: f64) -> u64 {
         let (start, end) = (lp.col_starts[col], lp.col_starts[col + 1]);
         for pos in start..end {
             let r = lp.col_rows[pos];
-            if self.stamp[r] != self.cur_stamp {
-                self.stamp[r] = self.cur_stamp;
-                self.touched.push(r);
-            }
+            self.touched.insert(r);
             self.vals[r] += scale * lp.col_vals[pos];
         }
         (end - start) as u64
     }
-}
-
-struct BestPolish {
-    orig_obj: f64,
-    min_obj: f64,
-    orig_sol: Option<Vec<f64>>,
 }
 
 struct SwapWork {
@@ -115,34 +115,28 @@ struct SwapWork {
     is_free_bin: Vec<bool>,
     row_has_cont: Vec<bool>,
     delta: SparseDelta,
-    repair_lb: Vec<f64>,
-    repair_ub: Vec<f64>,
-    obj_sign: f64,
-    best: BestPolish,
+    best_min_obj: f64,
+    best: Option<VerifiedInc>,
     work_ops: u64,
     lp_repairs_done: u32,
 }
 
 impl SwapWork {
     fn init(ctx: &SwapPolishCtx<'_>) -> Option<Self> {
-        let n = ctx.reduced.num_vars();
-        let m = ctx.lp.num_rows;
+        let (n, m) = (ctx.reduced.num_vars(), ctx.lp.num_rows);
         if n < 2 || m == 0 {
             return None;
         }
-        let mut x = vec![0.0_f64; n];
-        let mut is_free_bin = vec![false; n];
-        let mut free_bins = 0usize;
-        for j in 0..n {
+        let (mut x, mut is_free_bin, mut free_bins) = (vec![0.0_f64; n], vec![false; n], 0usize);
+        for (j, var) in ctx.reduced.vars.iter().enumerate() {
             let raw = ctx.inc_orig_sol[ctx.map.reduced_to_orig[j]];
-            let vt = ctx.reduced.vars[j].var_type;
-            let val = if matches!(vt, VarType::Binary | VarType::Integer) {
+            let val = if matches!(var.var_type, VarType::Binary | VarType::Integer) {
                 raw.round()
             } else {
                 raw
             };
             x[j] = val;
-            if vt == VarType::Binary
+            if var.var_type == VarType::Binary
                 && ctx.cur_lb[j] <= 1e-9
                 && ctx.cur_ub[j] >= 1.0 - 1e-9
                 && (val.abs() <= 1e-9 || (val - 1.0).abs() <= 1e-9)
@@ -154,106 +148,75 @@ impl SwapWork {
         if free_bins < 2 {
             return None;
         }
-
-        let row_has_cont: Vec<bool> = (0..m)
+        let row_has_cont = (0..m)
             .map(|r| {
-                (ctx.lp.row_starts[r]..ctx.lp.row_starts[r + 1]).any(|pos| {
-                    let c = ctx.lp.row_cols[pos];
-                    ctx.reduced.vars[c].var_type == VarType::Continuous
-                        && (ctx.cur_ub[c] - ctx.cur_lb[c]) > 1e-9
-                })
+                ctx.lp.row_cols[ctx.lp.row_starts[r]..ctx.lp.row_starts[r + 1]]
+                    .iter()
+                    .any(|&c| {
+                        ctx.reduced.vars[c].var_type == VarType::Continuous
+                            && ctx.cur_ub[c] - ctx.cur_lb[c] > 1e-9
+                    })
             })
             .collect();
-        let act = compute_activities(ctx.lp, &x)?;
+        let act = compute_lp_activities(ctx.lp, &x)?;
         if act
             .iter()
             .enumerate()
-            .any(|(r, &a)| row_viol(ctx.lp, r, a) > 1e-4)
+            .any(|(r, &a)| raw_row_violation(a, ctx.lp.row_lhs[r], ctx.lp.row_rhs[r]) > 1e-4)
         {
             return None;
         }
-        let obj_sign = if ctx.orig_problem.obj_sense == ObjSense::Minimize {
-            1.0
-        } else {
-            -1.0
-        };
-        let best_orig_obj = ctx.orig_problem.eval_obj(ctx.inc_orig_sol);
         Some(Self {
             x,
             act,
             is_free_bin,
             row_has_cont,
             delta: SparseDelta::new(m),
-            repair_lb: ctx.cur_lb.to_vec(),
-            repair_ub: ctx.cur_ub.to_vec(),
-            obj_sign,
-            best: BestPolish {
-                orig_obj: best_orig_obj,
-                min_obj: obj_sign * best_orig_obj,
-                orig_sol: None,
-            },
+            best_min_obj: to_min_obj(
+                ctx.orig_problem.obj_sense,
+                ctx.orig_problem.eval_obj(ctx.inc_orig_sol),
+            ),
+            best: None,
             work_ops: 0,
             lp_repairs_done: 0,
         })
     }
 
-    fn reset_delta(&mut self) {
+    fn try_commit_binary_moves(&mut self, ctx: &SwapPolishCtx<'_>, moves: &[(usize, f64)]) -> bool {
+        let lp = ctx.lp;
         self.delta.reset();
-    }
-
-    fn add_col_delta(&mut self, lp: &LpProblem, col: usize, scale: f64) {
-        self.work_ops += self.delta.add_col(lp, col, scale);
-    }
-
-    fn try_accept_orig(&mut self, orig_problem: &MipProblem, orig_cand: Vec<f64>) -> bool {
-        let Some(orig_obj) = verify_original_solution(orig_problem, &orig_cand) else {
+        for &(col, dir) in moves {
+            self.work_ops += self.delta.add_col(lp, col, dir);
+        }
+        let infeasible = self.delta.touched.items.iter().any(|&r| {
+            raw_row_violation(
+                self.act[r] + self.delta.vals[r],
+                lp.row_lhs[r],
+                lp.row_rhs[r],
+            ) > FEAS_TOL
+        });
+        if infeasible {
             return false;
-        };
-        let min_obj = self.obj_sign * orig_obj;
-        if min_obj >= self.best.min_obj - 1e-7 {
-            return false;
         }
-        (self.best.min_obj, self.best.orig_obj, self.best.orig_sol) =
-            (min_obj, orig_obj, Some(orig_cand));
-        true
-    }
-
-    fn try_accept_current(&mut self, ctx: &SwapPolishCtx<'_>) -> bool {
-        self.try_accept_orig(ctx.orig_problem, ctx.map.unmap_solution(&self.x))
-    }
-}
-
-fn compute_activities(lp: &LpProblem, x: &[f64]) -> Option<Vec<f64>> {
-    let mut act = vec![0.0_f64; lp.num_rows];
-    for (r, slot) in act.iter_mut().enumerate() {
-        let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
-        for pos in lp.row_starts[r]..lp.row_starts[r + 1] {
-            let term = lp.row_vals[pos] * x[lp.row_cols[pos]];
-            let t = sum + term;
-            comp += if sum.abs() >= term.abs() {
-                (sum - t) + term
-            } else {
-                (term - t) + sum
-            };
-            sum = t;
+        for &(col, dir) in moves {
+            self.x[col] += dir;
         }
-        let val = sum + comp;
-        if !val.is_finite() {
-            return None;
+        if let Some(inc) = ctx.view().verify_orig(
+            ctx.map.unmap_solution(&self.x),
+            imp_limit(Some(self.best_min_obj), false),
+        ) {
+            self.best_min_obj = inc.min_obj;
+            self.best = Some(inc);
+            for &r in &self.delta.touched.items {
+                self.act[r] += self.delta.vals[r];
+            }
+            return true;
         }
-        *slot = val;
+        for &(col, dir) in moves {
+            self.x[col] -= dir;
+        }
+        false
     }
-    Some(act)
-}
-
-#[inline]
-fn row_viol(lp: &LpProblem, r: usize, new_act: f64) -> f64 {
-    if !new_act.is_finite() {
-        return f64::INFINITY;
-    }
-    (lp.row_lhs[r] - new_act)
-        .max(new_act - lp.row_rhs[r])
-        .max(0.0)
 }
 
 /// Deterministic assignment-preserving 2-opt swap binary polishing.
@@ -274,32 +237,55 @@ pub fn polish_binary_2opt(
         {
             break;
         }
-        let imp1 = run_fast_binary_1opt_pass(ctx, &mut w);
-        let imp2 = run_2opt_swap_pass(ctx, &mut w, lp_repair.as_deref_mut(), lp_iters_used);
-        if !imp1 && !imp2 {
+        let mut improved = run_fast_binary_1opt_pass(ctx, &mut w);
+        let allow_lp = lp_repair
+            .as_ref()
+            .is_some_and(|r| w.lp_repairs_done < r.max_repair_calls);
+        let rc_snap = lp_repair.as_ref().and_then(|r| r.reduced_costs.clone());
+        for cand in collect_tight_row_swaps(ctx, &mut w, rc_snap.as_deref(), allow_lp) {
+            if w.work_ops >= MAX_WORK_OPS
+                || ctx.budget.is_time_exceeded()
+                || ctx.budget.lp_iters_exceeded(*lp_iters_used)
+            {
+                break;
+            }
+            if w.x[cand.i] >= 0.5 && w.x[cand.j] <= 0.5 {
+                improved |= evaluate_swap_candidate(
+                    ctx,
+                    &mut w,
+                    cand,
+                    lp_repair.as_deref_mut(),
+                    lp_iters_used,
+                );
+            }
+        }
+        if !improved {
             break;
         }
-        if let Some(fresh) = compute_activities(ctx.lp, &w.x) {
+        if let Some(fresh) = compute_lp_activities(ctx.lp, &w.x) {
             w.act = fresh;
         }
     }
-    w.best.orig_sol.map(|sol| (w.best.orig_obj, sol))
+    w.best.map(|inc| (inc.orig_obj, inc.orig_sol))
 }
 
 fn run_fast_binary_1opt_pass(ctx: &SwapPolishCtx<'_>, w: &mut SwapWork) -> bool {
     let lp = ctx.lp;
-    let mut cands: Vec<(usize, f64, f64)> = Vec::new();
-    for j in 0..lp.num_cols {
-        if !w.is_free_bin[j] {
-            continue;
-        }
-        let c = lp.obj[j];
-        if w.x[j] > 0.5 && c > 1e-7 {
-            cands.push((j, -1.0, c));
-        } else if w.x[j] < 0.5 && c < -1e-7 {
-            cands.push((j, 1.0, -c));
-        }
-    }
+    let mut cands: Vec<(usize, f64, f64)> = (0..lp.num_cols)
+        .filter_map(|j| {
+            if !w.is_free_bin[j] {
+                return None;
+            }
+            let c = lp.obj[j];
+            if w.x[j] > 0.5 && c > 1e-7 {
+                Some((j, -1.0, c))
+            } else if w.x[j] < 0.5 && c < -1e-7 {
+                Some((j, 1.0, -c))
+            } else {
+                None
+            }
+        })
+        .collect();
     cands.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
     let mut improved = false;
@@ -307,30 +293,12 @@ fn run_fast_binary_1opt_pass(ctx: &SwapPolishCtx<'_>, w: &mut SwapWork) -> bool 
         if w.work_ops >= MAX_WORK_OPS || ctx.budget.is_time_exceeded() {
             break;
         }
-        let (start, end) = (lp.col_starts[j], lp.col_starts[j + 1]);
-        w.work_ops += (end - start) as u64;
-        if (start..end).any(|pos| {
-            row_viol(
-                lp,
-                lp.col_rows[pos],
-                w.act[lp.col_rows[pos]] + dir * lp.col_vals[pos],
-            ) > FEAS_TOL
-        }) {
-            continue;
-        }
-        let old_x = w.x[j];
-        w.x[j] = if dir > 0.0 { 1.0 } else { 0.0 };
-        if w.try_accept_current(ctx) {
-            for pos in start..end {
-                w.act[lp.col_rows[pos]] += dir * lp.col_vals[pos];
-            }
-            improved = true;
-        } else {
-            w.x[j] = old_x;
-        }
+        improved |= w.try_commit_binary_moves(ctx, &[(j, dir)]);
     }
     improved
 }
+
+type RowBinEntry = (usize, f64, f64);
 
 fn collect_tight_row_swaps(
     ctx: &SwapPolishCtx<'_>,
@@ -341,8 +309,7 @@ fn collect_tight_row_swaps(
     let lp = ctx.lp;
     let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut out: Vec<SwapCand> = Vec::new();
-    let mut ones: Vec<(usize, f64, f64)> = Vec::new();
-    let mut zeros: Vec<(usize, f64, f64)> = Vec::new();
+    let (mut ones, mut zeros): (Vec<RowBinEntry>, Vec<RowBinEntry>) = (Vec::new(), Vec::new());
 
     for r in 0..lp.num_rows {
         if w.work_ops >= MAX_WORK_OPS || out.len() >= MAX_PAIRS_PER_PASS * 2 {
@@ -355,12 +322,10 @@ fn collect_tight_row_swaps(
         }
         ones.clear();
         zeros.clear();
-        let start = lp.row_starts[r];
-        let end = lp.row_starts[r + 1];
+        let (start, end) = (lp.row_starts[r], lp.row_starts[r + 1]);
         w.work_ops += (end - start) as u64;
         for pos in start..end {
-            let col = lp.row_cols[pos];
-            let coeff = lp.row_vals[pos];
+            let (col, coeff) = (lp.row_cols[pos], lp.row_vals[pos]);
             if !w.is_free_bin[col] || coeff.abs() <= 1e-12 {
                 continue;
             }
@@ -385,24 +350,22 @@ fn collect_tight_row_swaps(
                 let delta_obj = lp.obj[j] - lp.obj[i];
                 let rc_gain = rc.map_or(0.0, |r_c| r_c[i] - r_c[j]);
                 let opens_slack =
-                    (tight_high && (a_j - a_i) < -1e-7) || (tight_low && (a_j - a_i) > 1e-7);
-                let cand = if delta_obj < -1e-7 {
-                    Some(((-delta_obj) + 0.1 * rc_gain.max(0.0), false))
+                    (tight_high && a_j - a_i < -1e-7) || (tight_low && a_j - a_i > 1e-7);
+                let (score, slack_opening) = if delta_obj < -1e-7 {
+                    ((-delta_obj) + 0.1 * rc_gain.max(0.0), false)
                 } else if allow_lp_repair && rc_gain > 1e-6 {
-                    Some((rc_gain, false))
+                    (rc_gain, false)
                 } else if opens_slack && delta_obj <= 1e-7 {
-                    Some((1e-6 + (a_i - a_j).abs() * 1e-7, true))
+                    (1e-6 + (a_i - a_j).abs() * 1e-7, true)
                 } else {
-                    None
+                    continue;
                 };
-                if let Some((score, slack_opening)) = cand {
-                    out.push(SwapCand {
-                        i,
-                        j,
-                        score,
-                        slack_opening,
-                    });
-                }
+                out.push(SwapCand {
+                    i,
+                    j,
+                    score,
+                    slack_opening,
+                });
             }
         }
     }
@@ -417,39 +380,6 @@ fn collect_tight_row_swaps(
     out
 }
 
-fn run_2opt_swap_pass(
-    ctx: &SwapPolishCtx<'_>,
-    w: &mut SwapWork,
-    mut lp_repair: Option<&mut SwapLpRepair<'_>>,
-    lp_iters_used: &mut u64,
-) -> bool {
-    let allow_lp = lp_repair
-        .as_ref()
-        .is_some_and(|r| w.lp_repairs_done < r.max_repair_calls);
-    let rc_snap: Option<Vec<f64>> = lp_repair.as_ref().and_then(|r| r.reduced_costs.clone());
-    let cands = collect_tight_row_swaps(ctx, w, rc_snap.as_deref(), allow_lp);
-    if cands.is_empty() {
-        return false;
-    }
-
-    let mut improved = false;
-    for cand in cands {
-        if w.work_ops >= MAX_WORK_OPS
-            || ctx.budget.is_time_exceeded()
-            || ctx.budget.lp_iters_exceeded(*lp_iters_used)
-        {
-            break;
-        }
-        if w.x[cand.i] < 0.5 || w.x[cand.j] > 0.5 {
-            continue;
-        }
-        if evaluate_swap_candidate(ctx, w, cand, lp_repair.as_deref_mut(), lp_iters_used) {
-            improved = true;
-        }
-    }
-    improved
-}
-
 fn evaluate_swap_candidate(
     ctx: &SwapPolishCtx<'_>,
     w: &mut SwapWork,
@@ -458,13 +388,12 @@ fn evaluate_swap_candidate(
     lp_iters_used: &mut u64,
 ) -> bool {
     let lp = ctx.lp;
-    w.reset_delta();
-    w.add_col_delta(lp, cand.i, -1.0);
-    w.add_col_delta(lp, cand.j, 1.0);
+    w.delta.reset();
+    w.work_ops += w.delta.add_col(lp, cand.i, -1.0) + w.delta.add_col(lp, cand.j, 1.0);
 
     let (mut viol_cnt, mut first_viol_row, mut all_viol_have_cont) = (0usize, 0usize, true);
-    for &r in &w.delta.touched {
-        if row_viol(lp, r, w.act[r] + w.delta.vals[r]) > FEAS_TOL {
+    for &r in &w.delta.touched.items {
+        if raw_row_violation(w.act[r] + w.delta.vals[r], lp.row_lhs[r], lp.row_rhs[r]) > FEAS_TOL {
             if viol_cnt == 0 {
                 first_viol_row = r;
             }
@@ -476,21 +405,23 @@ fn evaluate_swap_candidate(
     let delta_obj = lp.obj[cand.j] - lp.obj[cand.i];
     if viol_cnt == 0 {
         if delta_obj < -1e-7 {
-            (w.x[cand.i], w.x[cand.j]) = (0.0, 1.0);
-            if w.try_accept_current(ctx) {
-                for &r in &w.delta.touched {
-                    w.act[r] += w.delta.vals[r];
-                }
-                return true;
-            }
-            (w.x[cand.i], w.x[cand.j]) = (1.0, 0.0);
-            return false;
+            return w.try_commit_binary_moves(ctx, &[(cand.i, -1.0), (cand.j, 1.0)]);
         }
-        return cand.slack_opening && try_slack_followup_3opt(ctx, w, cand.i, cand.j, delta_obj);
+        return cand.slack_opening && try_slack_followup_3opt(ctx, w, (cand.i, cand.j, delta_obj));
     }
 
     if viol_cnt == 1 && delta_obj < -1e-7 && !all_viol_have_cont {
-        return try_single_row_binary_repair(ctx, w, cand.i, cand.j, first_viol_row, delta_obj);
+        let cur_new_act = w.act[first_viol_row] + w.delta.vals[first_viol_row];
+        let need_up = lp.row_lhs[first_viol_row].is_finite()
+            && cur_new_act < lp.row_lhs[first_viol_row] - FEAS_TOL;
+        return try_3opt_row_flip(
+            ctx,
+            w,
+            (cand.i, cand.j, delta_obj),
+            first_viol_row,
+            need_up,
+            Some(cur_new_act),
+        );
     }
     all_viol_have_cont
         && lp_repair.is_some_and(|rep| {
@@ -499,67 +430,18 @@ fn evaluate_swap_candidate(
         })
 }
 
-/// Checks if a feasible slack-opening swap `(i: 1->0, j: 0->1)` enables a 3rd binary `k` to flip
-/// for a strict net objective improvement.
-fn try_slack_followup_3opt(
+fn try_3opt_row_flip(
     ctx: &SwapPolishCtx<'_>,
     w: &mut SwapWork,
-    i: usize,
-    j: usize,
-    swap_delta_obj: f64,
+    swap: (usize, usize, f64),
+    row: usize,
+    want_pos_eff: bool,
+    viol_act: Option<f64>,
 ) -> bool {
-    let lp = ctx.lp;
-    let slack_rows: Vec<(usize, bool, bool)> = w
-        .delta
-        .touched
-        .iter()
-        .filter_map(|&r| {
-            let opened_high = lp.row_rhs[r].is_finite()
-                && w.act[r] >= lp.row_rhs[r] - TIGHT_TOL
-                && w.delta.vals[r] < -1e-7;
-            let opened_low = lp.row_lhs[r].is_finite()
-                && w.act[r] <= lp.row_lhs[r] + TIGHT_TOL
-                && w.delta.vals[r] > 1e-7;
-            (opened_high || opened_low).then_some((r, opened_low, opened_high))
-        })
-        .take(4)
-        .collect();
-
-    for (r, opened_low, opened_high) in slack_rows {
-        let (start, end) = (lp.row_starts[r], lp.row_starts[r + 1]);
-        for pos in start..end.min(start + MAX_REPAIR_SCAN) {
-            let k = lp.row_cols[pos];
-            if k == i || k == j || !w.is_free_bin[k] {
-                continue;
-            }
-            let dir = if w.x[k] > 0.5 { -1.0 } else { 1.0 };
-            let a_k = lp.row_vals[pos];
-            let helps = (opened_high && dir * a_k > 0.0) || (opened_low && dir * a_k < 0.0);
-            if swap_delta_obj + dir * lp.obj[k] < -1e-7
-                && helps
-                && verify_and_apply_triple(ctx, w, i, j, k, dir)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Repairs a single violated row `viol_row` after `(i: 1->0, j: 0->1)` using one binary flip `k`.
-fn try_single_row_binary_repair(
-    ctx: &SwapPolishCtx<'_>,
-    w: &mut SwapWork,
-    i: usize,
-    j: usize,
-    viol_row: usize,
-    swap_delta_obj: f64,
-) -> bool {
-    let lp = ctx.lp;
-    let cur_new_act = w.act[viol_row] + w.delta.vals[viol_row];
-    let need_up = lp.row_lhs[viol_row].is_finite() && cur_new_act < lp.row_lhs[viol_row] - FEAS_TOL;
+    let (lp, (i, j, swap_delta_obj)) = (ctx.lp, swap);
+    let (start, end) = (lp.row_starts[row], lp.row_starts[row + 1]);
     let mut checked = 0usize;
-    for pos in lp.row_starts[viol_row]..lp.row_starts[viol_row + 1] {
+    for pos in start..end {
         if checked >= MAX_REPAIR_SCAN || w.work_ops >= MAX_WORK_OPS {
             break;
         }
@@ -569,52 +451,52 @@ fn try_single_row_binary_repair(
         }
         let dir = if w.x[k] > 0.5 { -1.0 } else { 1.0 };
         let eff = dir * lp.row_vals[pos];
-        if (need_up && eff <= 1e-9)
-            || (!need_up && eff >= -1e-9)
-            || swap_delta_obj + dir * lp.obj[k] >= -1e-7
-            || row_viol(lp, viol_row, cur_new_act + eff) > FEAS_TOL
+        let dir_ok = if want_pos_eff {
+            eff > 1e-9
+        } else {
+            eff < -1e-9
+        };
+        if !dir_ok || swap_delta_obj + dir * lp.obj[k] >= -1e-7 {
+            continue;
+        }
+        if let Some(act) = viol_act
+            && raw_row_violation(act + eff, lp.row_lhs[row], lp.row_rhs[row]) > FEAS_TOL
         {
             continue;
         }
         checked += 1;
-        if verify_and_apply_triple(ctx, w, i, j, k, dir) {
+        if w.try_commit_binary_moves(ctx, &[(i, -1.0), (j, 1.0), (k, dir)]) {
             return true;
         }
     }
     false
 }
 
-fn verify_and_apply_triple(
+fn try_slack_followup_3opt(
     ctx: &SwapPolishCtx<'_>,
     w: &mut SwapWork,
-    i: usize,
-    j: usize,
-    k: usize,
-    dir_k: f64,
+    swap: (usize, usize, f64),
 ) -> bool {
     let lp = ctx.lp;
-    w.reset_delta();
-    w.add_col_delta(lp, i, -1.0);
-    w.add_col_delta(lp, j, 1.0);
-    w.add_col_delta(lp, k, dir_k);
-    if w.delta
-        .touched
+    let (mut slack_rows, mut n_slack) = ([(0usize, false); 4], 0usize);
+    for &r in &w.delta.touched.items {
+        let opened_high = lp.row_rhs[r].is_finite()
+            && w.act[r] >= lp.row_rhs[r] - TIGHT_TOL
+            && w.delta.vals[r] < -1e-7;
+        let opened_low = lp.row_lhs[r].is_finite()
+            && w.act[r] <= lp.row_lhs[r] + TIGHT_TOL
+            && w.delta.vals[r] > 1e-7;
+        if opened_high || opened_low {
+            slack_rows[n_slack] = (r, opened_high);
+            n_slack += 1;
+            if n_slack == slack_rows.len() {
+                break;
+            }
+        }
+    }
+    slack_rows[..n_slack]
         .iter()
-        .any(|&r| row_viol(lp, r, w.act[r] + w.delta.vals[r]) > FEAS_TOL)
-    {
-        return false;
-    }
-    let old_k = w.x[k];
-    (w.x[i], w.x[j], w.x[k]) = (0.0, 1.0, if dir_k > 0.0 { 1.0 } else { 0.0 });
-    if w.try_accept_current(ctx) {
-        w.delta
-            .touched
-            .iter()
-            .for_each(|&r| w.act[r] += w.delta.vals[r]);
-        return true;
-    }
-    (w.x[i], w.x[j], w.x[k]) = (1.0, 0.0, old_k);
-    false
+        .any(|&(r, want_pos)| try_3opt_row_flip(ctx, w, swap, r, want_pos, None))
 }
 
 fn try_swap_lp_repair(
@@ -625,49 +507,30 @@ fn try_swap_lp_repair(
     rep: &mut SwapLpRepair<'_>,
     lp_iters_used: &mut u64,
 ) -> bool {
-    let max_iters = ctx
-        .budget
-        .remaining_lp_iters(*lp_iters_used, rep.repair_iter_cap) as u64;
-    if max_iters == 0 || ctx.budget.is_stopped() {
-        return false;
-    }
     w.lp_repairs_done += 1;
-    w.repair_lb.copy_from_slice(ctx.cur_lb);
-    w.repair_ub.copy_from_slice(ctx.cur_ub);
-    for (col, var) in ctx.reduced.vars.iter().enumerate() {
-        if matches!(var.var_type, VarType::Binary | VarType::Integer) {
-            let v = if col == i {
-                0.0
-            } else if col == j {
-                1.0
-            } else {
-                w.x[col]
-            };
-            (w.repair_lb[col], w.repair_ub[col]) = (v, v);
-        }
-    }
-    let cfg = LpConfig {
-        max_iters,
-        time_limit_s: ctx.budget.lp_time_limit_s(f64::INFINITY),
+    (w.x[i], w.x[j]) = (0.0, 1.0);
+    let cfg = LpRepairCfg {
+        budget: ctx.budget,
         seed: ctx.seed.wrapping_add(u64::from(w.lp_repairs_done)),
-        dual_obj_cutoff: Some(w.best.min_obj - 1e-6),
-        skip_safe_dual: true,
-        ..LpConfig::default()
+        max_iters_cap: rep.repair_iter_cap,
+        dual_obj_cutoff: Some(w.best_min_obj - 1e-6),
+        min_obj_limit: imp_limit(Some(w.best_min_obj), false),
     };
-    let sol = rep
-        .solver
-        .solve_with_bounds(&w.repair_lb, &w.repair_ub, rep.basis.as_ref(), &cfg);
-    *lp_iters_used += sol.iters;
-    if sol.status != LpStatus::Optimal {
+    let Some(sol) = ctx.view().solve_lp_repair(
+        rep.solver,
+        (ctx.cur_lb, ctx.cur_ub),
+        Some(&w.x),
+        rep.basis.as_ref(),
+        cfg,
+        lp_iters_used,
+    ) else {
+        (w.x[i], w.x[j]) = (1.0, 0.0);
         return false;
-    }
-    let mut repaired = sol.primal;
-    polish_reduced_solution(ctx.reduced, &mut repaired);
-    if !w.try_accept_orig(ctx.orig_problem, ctx.map.unmap_solution(&repaired)) {
-        return false;
-    }
-    w.x = repaired;
-    if let Some(fresh) = compute_activities(ctx.lp, &w.x) {
+    };
+    w.best_min_obj = sol.inc.min_obj;
+    w.best = Some(sol.inc);
+    w.x = sol.primal;
+    if let Some(fresh) = compute_lp_activities(ctx.lp, &w.x) {
         w.act = fresh;
     }
     (rep.basis, rep.reduced_costs) = (Some(sol.basis), Some(sol.reduced_costs));
@@ -678,8 +541,8 @@ fn try_swap_lp_repair(
 mod tests {
     use super::*;
     use crate::index::ColIdx;
-    use crate::problem::{ConstraintRow, RowSense, Variable};
-    use crate::search::heuristics::{PolishCtx, polish_binary_incumbent};
+    use crate::problem::{ConstraintRow, ObjSense, RowSense, Variable};
+    use crate::search::heuristics::{PolishCtx, polish_binary_incumbent, verify_original_solution};
 
     fn make_set_partitioning_problem() -> MipProblem {
         // Two assignment / set-partitioning rows:
