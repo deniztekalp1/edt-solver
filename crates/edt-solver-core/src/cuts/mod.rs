@@ -17,6 +17,7 @@ mod manage;
 mod mcf;
 mod pool;
 mod root_loop;
+mod sep_kernel;
 pub mod store;
 pub(crate) mod tree_sep;
 mod zero_half;
