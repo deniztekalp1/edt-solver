@@ -4,6 +4,7 @@
 mod primal_devex;
 
 use crate::lp::dual_simplex::{DualSimplexSolver, PIVOT_TOL, PhaseResult, RefactorCause};
+use crate::lp::simplex_phase::{PerturbPolicy, SolveContext};
 use crate::lp::{VarStatus, VarStatusKind};
 
 pub(in crate::lp) use self::primal_devex::PrimalDevexOutcome;
@@ -228,8 +229,14 @@ impl SiftState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimalReopt {
+    Skip,
+    Ready,
+}
+
 enum PassAction {
-    Continue { primal_ready: bool },
+    Continue(PrimalReopt),
     Done(PhaseResult),
     FallbackFull,
 }
@@ -319,20 +326,25 @@ impl DualSimplexSolver {
 
     fn sift_solve_restricted_pass(
         &mut self,
-        primal_reopt_ready: bool,
+        primal_reopt: PrimalReopt,
         cur_has_pos: &mut bool,
         eff_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
-        is_probe: bool,
+        solve_ctx: SolveContext,
     ) -> PhaseResult {
-        if primal_reopt_ready {
+        if primal_reopt == PrimalReopt::Ready {
             let max_primal = (self.model.num_rows().saturating_mul(16) as u64).clamp(8_192, 65_536);
             match self.run_primal_devex_phase_ii(max_primal, true) {
                 PrimalDevexOutcome::Optimal => return PhaseResult::Optimal,
                 PrimalDevexOutcome::IterationLimit => return PhaseResult::IterationLimit,
                 PrimalDevexOutcome::TimeLimit => return PhaseResult::TimeLimit,
                 PrimalDevexOutcome::NeedDualCleanup => {
-                    return self.run_dual_phase_ii(true, eff_cutoff, obj_override, is_probe);
+                    return self.run_dual_phase_ii(
+                        PerturbPolicy::Allowed,
+                        eff_cutoff,
+                        obj_override,
+                        solve_ctx,
+                    );
                 }
                 PrimalDevexOutcome::Fallback => {
                     self.repair_dual_infeas_nonbasic();
@@ -349,7 +361,7 @@ impl DualSimplexSolver {
         }
         self.recompute_primal();
         *cur_has_pos = true;
-        self.run_dual_phase_ii(true, eff_cutoff, obj_override, is_probe)
+        self.run_dual_phase_ii(PerturbPolicy::Allowed, eff_cutoff, obj_override, solve_ctx)
     }
 
     fn sift_handle_infeasible_pass(
@@ -378,9 +390,7 @@ impl DualSimplexSolver {
             breakers.truncate(add_cap);
         }
         self.sift_add_columns(&breakers, true);
-        PassAction::Continue {
-            primal_ready: false,
-        }
+        PassAction::Continue(PrimalReopt::Skip)
     }
 
     fn sift_handle_optimal_pass(
@@ -393,7 +403,7 @@ impl DualSimplexSolver {
             elastic.restore(self);
             self.recompute_duals();
             self.sift.devex.invalidate();
-            return PassAction::Continue { primal_ready: true };
+            return PassAction::Continue(PrimalReopt::Ready);
         }
         let n = self.model.num_cols();
         let mut violators = match self.sift_price_excluded_duals() {
@@ -418,13 +428,13 @@ impl DualSimplexSolver {
             violators.truncate(add_cap);
         }
         self.sift_add_columns(&violators, false);
-        PassAction::Continue { primal_ready: true }
+        PassAction::Continue(PrimalReopt::Ready)
     }
 
     pub(in crate::lp) fn solve_sifted_phases(
         &mut self,
         has_positions: bool,
-        is_probe: bool,
+        solve_ctx: SolveContext,
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
     ) -> PhaseResult {
@@ -435,7 +445,12 @@ impl DualSimplexSolver {
         } else {
             self.sift_try_activate_elastic()
         };
-        let (mut cur_has_pos, mut primal_reopt_ready) = (has_positions, elastic.is_active());
+        let mut cur_has_pos = has_positions;
+        let mut primal_reopt = if elastic.is_active() {
+            PrimalReopt::Ready
+        } else {
+            PrimalReopt::Skip
+        };
 
         for pass in 0..MAX_SIFT_PASSES {
             let add_cap = if pass >= 4 {
@@ -445,11 +460,11 @@ impl DualSimplexSolver {
             };
             let eff_cutoff = (!elastic.is_active()).then_some(dual_cutoff).flatten();
             let p2 = self.sift_solve_restricted_pass(
-                primal_reopt_ready,
+                primal_reopt,
                 &mut cur_has_pos,
                 eff_cutoff,
                 obj_override,
-                is_probe,
+                solve_ctx,
             );
             let action = match p2 {
                 PhaseResult::DualCutoff => {
@@ -473,19 +488,19 @@ impl DualSimplexSolver {
                 PhaseResult::Optimal => self.sift_handle_optimal_pass(pass, add_cap, &mut elastic),
             };
             match action {
-                PassAction::Continue { primal_ready } => primal_reopt_ready = primal_ready,
+                PassAction::Continue(next_reopt) => primal_reopt = next_reopt,
                 PassAction::Done(res) => return res,
                 PassAction::FallbackFull => break,
             }
         }
         elastic.restore(self);
-        self.sift_fallback_full(true, is_probe, dual_cutoff, obj_override)
+        self.sift_fallback_full(true, solve_ctx, dual_cutoff, obj_override)
     }
 
     fn sift_fallback_full(
         &mut self,
         has_positions: bool,
-        is_probe: bool,
+        solve_ctx: SolveContext,
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
     ) -> PhaseResult {
@@ -503,7 +518,7 @@ impl DualSimplexSolver {
             }
         }
         self.recompute_primal();
-        self.run_dual_phase_ii(true, dual_cutoff, obj_override, is_probe)
+        self.run_dual_phase_ii(PerturbPolicy::Allowed, dual_cutoff, obj_override, solve_ctx)
     }
 
     // -----------------------------------------------------------------------

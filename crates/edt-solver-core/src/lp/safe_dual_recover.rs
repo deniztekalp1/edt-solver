@@ -2,8 +2,9 @@
 //! and radial scaling) for Neumaier-Shcherbina safe dual bounding.
 
 use super::{
-    RecoverBasis, SafeDualInput, SafeDualScratch, clamp_row_dual, compute_reduced_cost_interval,
-    compute_reduced_cost_interval_fast, eval_unscaled_rc_and_safe_dual_into, term_bound_down,
+    RecoverBasis, SafeDualEvalRequest, SafeDualInput, SafeDualScratch, clamp_row_dual,
+    compute_reduced_cost_interval, compute_reduced_cost_interval_fast,
+    eval_unscaled_safe_dual_into, term_bound_down,
 };
 
 struct RecoverCtx<'a> {
@@ -80,9 +81,13 @@ impl RecoverCtx<'_> {
         if !self.precheck(shifted) {
             return None;
         }
-        let b =
-            eval_unscaled_rc_and_safe_dual_into(self.input, shifted, true, self.need_rc, scratch)
-                .0?;
+        let b = eval_unscaled_safe_dual_into(
+            self.input,
+            shifted,
+            SafeDualEvalRequest::safe_bound(self.need_rc),
+            scratch,
+        )
+        .0?;
         scratch.row_duals.resize(shifted.len(), 0.0);
         scratch.row_duals.copy_from_slice(shifted);
         Some(b)

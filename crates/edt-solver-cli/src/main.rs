@@ -68,6 +68,13 @@ fn parse_primal_cutoff(raw: &str) -> Result<f64, String> {
 }
 
 #[derive(Debug, Args)]
+struct LogArgs {
+    /// Suppress stdout progress lines.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Debug, Args)]
 struct ExecArgs {
     /// Wall-clock time limit in seconds (ignored when `--deterministic` is set).
     #[arg(long, default_value_t = 60.0, value_parser = parse_time_limit)]
@@ -81,9 +88,8 @@ struct ExecArgs {
     /// Disable wall-clock branching so execution depends strictly on deterministic work limits.
     #[arg(long)]
     deterministic: bool,
-    /// Suppress stdout progress lines.
-    #[arg(long)]
-    quiet: bool,
+    #[command(flatten)]
+    log: LogArgs,
     /// Stop after presolve without running LP or B&B search.
     #[arg(long)]
     presolve_only: bool,
@@ -278,7 +284,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         work_limit: args.policy.work_limit,
         clock_scale: 1.0,
         debug_solution: debug_sol,
-        verbose: !args.exec.quiet,
+        verbose: !args.exec.log.quiet,
         presolve_only: args.exec.presolve_only,
         toggles,
         lp_method: args.exec.lp_method.into(),
@@ -314,7 +320,7 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
     write_diagnostic_outputs(args.outputs.json_out.as_deref(), &output)?;
     verify_and_write_solution(args.outputs.sol_out.as_deref(), &problem, &output)?;
 
-    if !args.exec.quiet {
+    if !args.exec.log.quiet {
         println!(
             "instance={} status={:?} dual={:?} primal={:?} nodes={} time={:.4}s",
             output.stats.instance,

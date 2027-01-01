@@ -9,7 +9,7 @@ use crate::lp::dual_simplex::{
 };
 use crate::lp::lu::SparseVec;
 use crate::lp::sift::PrimalDevexOutcome;
-use crate::lp::simplex_pricing::{LeavingRowChoice, RatioTestChoice};
+use crate::lp::simplex_pricing::{LeavingRowChoice, RatioPricingRule, RatioTestChoice};
 use crate::lp::{
     ScaledLpModel, VarStatus, VarStatusKind, add_directed, default_nonbasic_status, term_bound_down,
 };
@@ -24,10 +24,32 @@ const CERT_REL_MARGIN: f64 = 1e-9;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::lp) enum PerturbPolicy {
+    Disabled,
+    Allowed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::lp) enum SolveContext {
+    FullSolve,
+    Probe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Progress {
     Continue,
     TriggerPerturb,
     Exhausted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GuardPhase {
+    #[default]
+    Normal,
+    Perturbed,
+    Bland {
+        cleaned: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -35,32 +57,31 @@ pub(super) struct ProgressGuard {
     seen: BTreeSet<u64>,
     hash: u64,
     synced_at: Option<u64>,
-    bland: bool,
-    perturbed_before: bool,
-    cleaned_under_bland: bool,
+    phase: GuardPhase,
 }
 
 impl ProgressGuard {
     pub(super) fn bland(&self) -> bool {
-        self.bland
+        matches!(self.phase, GuardPhase::Bland { .. })
     }
 
     pub(super) fn on_perturbation(&mut self) {
-        if !self.perturbed_before {
-            self.perturbed_before = true;
+        if self.phase == GuardPhase::Normal {
+            self.phase = GuardPhase::Perturbed;
             self.seen.clear();
         }
     }
 
     pub(super) fn on_cleanup(&mut self) -> Progress {
-        if self.bland {
-            if self.cleaned_under_bland {
-                return Progress::Exhausted;
+        match self.phase {
+            GuardPhase::Bland { cleaned: true } => Progress::Exhausted,
+            GuardPhase::Bland { cleaned: false } => {
+                self.phase = GuardPhase::Bland { cleaned: true };
+                self.seen.clear();
+                Progress::Continue
             }
-            self.cleaned_under_bland = true;
-            self.seen.clear();
+            GuardPhase::Normal | GuardPhase::Perturbed => Progress::Continue,
         }
-        Progress::Continue
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -104,15 +125,15 @@ impl ProgressGuard {
         if self.seen.insert(self.hash) {
             return Progress::Continue;
         }
-        if self.bland {
-            return Progress::Exhausted;
+        match self.phase {
+            GuardPhase::Bland { .. } => Progress::Exhausted,
+            GuardPhase::Normal if allow_perturb => Progress::TriggerPerturb,
+            GuardPhase::Normal | GuardPhase::Perturbed => {
+                self.phase = GuardPhase::Bland { cleaned: false };
+                self.seen.clear();
+                Progress::Continue
+            }
         }
-        if !self.perturbed_before && allow_perturb {
-            return Progress::TriggerPerturb;
-        }
-        self.bland = true;
-        self.seen.clear();
-        Progress::Continue
     }
 }
 
@@ -367,17 +388,17 @@ impl DualSimplexSolver {
     /// Runs Dual Simplex Phase II on the current `lb`, `ub`, `cost`.
     pub(super) fn run_dual_phase_ii(
         &mut self,
-        allow_perturb: bool,
+        perturb: PerturbPolicy,
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
-        is_probe: bool,
+        solve_ctx: SolveContext,
     ) -> PhaseResult {
         let mut saved_cost = None;
         let res = self.dual_phase_ii_loop(
-            allow_perturb,
+            perturb,
             dual_cutoff,
             obj_override,
-            is_probe,
+            solve_ctx,
             &mut saved_cost,
         );
         if let Some(true_cost) = saved_cost {
@@ -978,10 +999,10 @@ impl DualSimplexSolver {
 
     pub(super) fn dual_phase_ii_loop(
         &mut self,
-        allow_perturb: bool,
+        perturb: PerturbPolicy,
         dual_cutoff: Option<f64>,
         obj_override: Option<&[f64]>,
-        is_probe: bool,
+        solve_ctx: SolveContext,
         saved_cost: &mut Option<Vec<f64>>,
     ) -> PhaseResult {
         let t_init = Timer::start();
@@ -1019,9 +1040,7 @@ impl DualSimplexSolver {
                 self.meta.solve_telemetry.recompute_time_s += t_signs.elapsed_s();
             }
 
-            if let Some(done) =
-                self.dual_phase_ii_step(&mut ctx, allow_perturb, is_probe, saved_cost)
-            {
+            if let Some(done) = self.dual_phase_ii_step(&mut ctx, perturb, solve_ctx, saved_cost) {
                 return done;
             }
         }
@@ -1030,10 +1049,12 @@ impl DualSimplexSolver {
     fn dual_phase_ii_step(
         &mut self,
         ctx: &mut PhaseIiCtx,
-        allow_perturb: bool,
-        is_probe: bool,
+        perturb: PerturbPolicy,
+        solve_ctx: SolveContext,
         saved_cost: &mut Option<Vec<f64>>,
     ) -> Option<PhaseResult> {
+        let allow_perturb = perturb == PerturbPolicy::Allowed;
+        let is_probe = solve_ctx == SolveContext::Probe;
         self.meta.sample_counter = self.meta.sample_counter.wrapping_add(1);
         let mut t_pivot = self
             .meta
@@ -1061,8 +1082,12 @@ impl DualSimplexSolver {
         if let Some(t) = t_pivot.as_mut() {
             self.meta.solve_telemetry.pricing_time_s += t.lap_s() * 64.0;
         }
-        let ratio_res =
-            self.dual_ratio_test(leaving_sign, violation, ctx.perturbed, ctx.guard.bland());
+        let ratio_rule = if ctx.guard.bland() {
+            RatioPricingRule::Bland
+        } else {
+            RatioPricingRule::HarrisBfrt
+        };
+        let ratio_res = self.dual_ratio_test(leaving_sign, violation, ctx.perturbed, ratio_rule);
         if let Some(t) = t_pivot.as_mut() {
             self.meta.solve_telemetry.ratio_test_time_s += t.lap_s() * 64.0;
         }

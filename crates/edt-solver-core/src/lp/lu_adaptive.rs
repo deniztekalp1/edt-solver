@@ -18,6 +18,19 @@ const EMA_DECAY: f64 = 0.875;
 const EMA_ALPHA: f64 = 0.125;
 const DENSE_PROBE_INTERVAL: u32 = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FtranChannel {
+    Col,
+    Tau,
+}
+
+impl FtranChannel {
+    #[inline]
+    pub(super) const fn from_save_spike(save_spike: bool) -> Self {
+        if save_spike { Self::Col } else { Self::Tau }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum AdaptiveMode {
     #[default]
@@ -291,13 +304,12 @@ impl BasisFactor {
         &mut self,
         rhs_len: usize,
         out_nnz: usize,
-        save_spike: bool,
+        channel: FtranChannel,
         used_sparse: bool,
     ) {
-        let ch = if save_spike {
-            &mut self.adaptive.core.ftran_col
-        } else {
-            &mut self.adaptive.core.ftran_tau
+        let ch = match channel {
+            FtranChannel::Col => &mut self.adaptive.core.ftran_col,
+            FtranChannel::Tau => &mut self.adaptive.core.ftran_tau,
         };
         ch.record_observation(self.core.dim, rhs_len, out_nnz, FTRAN_SPEC, used_sparse);
     }

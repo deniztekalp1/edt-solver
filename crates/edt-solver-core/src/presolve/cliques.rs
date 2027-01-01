@@ -112,6 +112,12 @@ fn export_clique_conflicts(st: &mut PresolveState<'_>, table: &CliqueTable) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowSide {
+    UpperLe,
+    LowerGe,
+}
+
 struct CliqueBuilder {
     cliques: Vec<CliqueRow>,
     lit_to_cliques: Vec<Vec<usize>>,
@@ -132,11 +138,10 @@ impl CliqueBuilder {
         }
     }
 
-    fn extract_side(&mut self, st: &PresolveState<'_>, i: usize, flip_ge: bool, can_modify: bool) {
-        let (raw_rhs, sign) = if flip_ge {
-            (-st.row_lhs[i], -1.0)
-        } else {
-            (st.row_rhs[i], 1.0)
+    fn extract_side(&mut self, st: &PresolveState<'_>, i: usize, side: RowSide, can_modify: bool) {
+        let (raw_rhs, sign) = match side {
+            RowSide::LowerGe => (-st.row_lhs[i], -1.0),
+            RowSide::UpperLe => (st.row_rhs[i], 1.0),
         };
         let (mut shift, mut terms) = (0.0_f64, Vec::new());
         for (&j, &a_raw) in st.row_cols[i].iter().zip(&st.row_vals[i]) {
@@ -238,10 +243,10 @@ fn build_clique_table(st: &PresolveState<'_>, budget: Budget) -> Option<CliqueTa
             st.row_lhs[i].is_finite(),
         );
         if has_rhs {
-            b.extract_side(st, i, false, !has_lhs && !is_eq);
+            b.extract_side(st, i, RowSide::UpperLe, !has_lhs && !is_eq);
         }
         if has_lhs && !is_eq {
-            b.extract_side(st, i, true, !has_rhs);
+            b.extract_side(st, i, RowSide::LowerGe, !has_rhs);
         }
     }
     for list in &mut b.adj {
