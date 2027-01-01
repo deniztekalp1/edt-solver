@@ -1,13 +1,20 @@
-//! Shared mutable working state and activity helpers for MILP presolve passes.
+//! Shared mutable working state, activity/stamp utilities, and live `--features paranoia`
+//! witness checking for MILP presolve passes.
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::paranoia::DebugSolution;
 use crate::presolve::{
-    BOUND_TOL, FEAS_TOL, MAX_EXPORTED_BINARY_CONFLICTS, PostsolveOp, PresolveMap, PresolveOutput,
-    PresolveStats, PresolveStatus,
+    BOUND_TOL, FEAS_TOL, LinearSub, MAX_EXPORTED_BINARY_CONFLICTS, PostsolveOp, PresolveMap,
+    PresolveOutput, PresolveStats, PresolveStatus,
 };
-use crate::problem::{ConstraintRow, MipProblem, RowSense, VarType, Variable};
+#[cfg(feature = "paranoia")]
+use crate::problem::RowSense;
+use crate::problem::{
+    ConstraintRow, MipProblem, ObjSense, RowSense as ProbRowSense, VarType, Variable,
+};
+
+pub(super) use crate::row_activity::{RowActivity, compute_row_activity, implied_var_bounds};
 
 /// Common outcome for presolve passes that can detect global infeasibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +22,29 @@ pub(super) enum PassResult {
     Unchanged,
     Changed,
     Infeasible,
+}
+
+impl PassResult {
+    #[inline]
+    pub(super) const fn from_bool(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
+
+    #[inline]
+    pub(super) fn fold(self, changed: &mut bool) -> bool {
+        match self {
+            Self::Infeasible => false,
+            Self::Changed => {
+                *changed = true;
+                true
+            }
+            Self::Unchanged => true,
+        }
+    }
 }
 
 /// Shared working state mutated across presolve passes.
@@ -39,6 +69,71 @@ pub(super) struct PresolveState<'a> {
     pub(super) orig_conflicts: Vec<(usize, bool, usize, bool)>,
     pub(super) impl_conflicts: Vec<(usize, bool, usize, bool)>,
     pub(super) clique_conflicts: Vec<(usize, bool, usize, bool)>,
+}
+
+/// Advances a wrapping `u32` stamp counter, clearing `marks` on wraparound.
+#[inline]
+pub(super) fn next_stamp(cur: &mut u32, marks: &mut [u32]) -> u32 {
+    *cur = cur.wrapping_add(1);
+    if *cur == 0 {
+        marks.fill(0);
+        *cur = 1;
+    }
+    *cur
+}
+
+/// Returns `true` iff sorted slice `sub` is a subset of sorted slice `sup`.
+#[inline]
+pub(super) fn is_sorted_subset(sub: &[usize], sup: &[usize]) -> bool {
+    let mut j = 0usize;
+    for &x in sub {
+        while j < sup.len() && sup[j] < x {
+            j += 1;
+        }
+        if j == sup.len() || sup[j] != x {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Lazily computes and caches [`RowActivity`] for row `r`.
+#[inline]
+pub(super) fn get_row_act(
+    st: &PresolveState<'_>,
+    r: usize,
+    cache: &mut [Option<RowActivity>],
+) -> RowActivity {
+    *cache[r].get_or_insert_with(|| {
+        compute_row_activity(&st.row_cols[r], &st.row_vals[r], &st.lb, &st.ub)
+    })
+}
+
+/// Counts active, unfixed, un-substituted nonzero entries in row `r`.
+#[inline]
+pub(super) fn count_unfixed_nz(st: &PresolveState<'_>, r: usize) -> usize {
+    st.row_cols[r]
+        .iter()
+        .zip(st.row_vals[r].iter())
+        .filter(|&(&c, &a)| a.abs() > 1e-13 && !st.substituted[c] && !st.is_fixed(c))
+        .count()
+}
+
+/// Encodes a binary literal `x[col] == val` into a compact `u32` (`2*col` for `true`, `2*col+1` for `false`).
+#[inline]
+pub(super) const fn bin_lit(col: usize, val: bool) -> u32 {
+    ((col as u32) << 1) | if val { 1 } else { 0 }
+}
+
+#[inline]
+pub(super) const fn lit_pos(col: usize) -> usize {
+    col << 1
+}
+
+#[inline]
+pub(super) const fn lit_neg(col: usize) -> usize {
+    (col << 1) | 1
 }
 
 impl<'a> PresolveState<'a> {
@@ -87,7 +182,7 @@ impl<'a> PresolveState<'a> {
             lb,
             ub,
             var_types: problem.vars.iter().map(|v| v.var_type).collect(),
-            active_rows: rows.iter().map(|r| r.sense != RowSense::Free).collect(),
+            active_rows: rows.iter().map(|r| r.sense != ProbRowSense::Free).collect(),
             row_lhs: rows.iter().map(|r| r.lhs).collect(),
             row_rhs: rows.iter().map(|r| r.rhs).collect(),
             row_cols,
@@ -133,18 +228,10 @@ impl<'a> PresolveState<'a> {
     }
 
     pub(super) fn active_nnz(&self) -> usize {
-        let mut nnz = 0usize;
-        for i in 0..self.active_rows.len() {
-            if !self.active_rows[i] {
-                continue;
-            }
-            for (&j, &a) in self.row_cols[i].iter().zip(self.row_vals[i].iter()) {
-                if a.abs() > 1e-13 && !self.substituted[j] && !self.is_fixed(j) {
-                    nnz += 1;
-                }
-            }
-        }
-        nnz
+        (0..self.active_rows.len())
+            .filter(|&i| self.active_rows[i])
+            .map(|i| count_unfixed_nz(self, i))
+            .sum()
     }
 
     pub(super) fn build_col_incidence_budgeted(
@@ -168,6 +255,59 @@ impl<'a> PresolveState<'a> {
             }
         }
         Some(col_rows)
+    }
+
+    #[inline]
+    pub(super) fn obj_sign(&self) -> f64 {
+        match self.problem.obj_sense {
+            ObjSense::Minimize => 1.0,
+            ObjSense::Maximize => -1.0,
+        }
+    }
+
+    pub(super) fn commit_linear_sub(
+        &mut self,
+        skip_row: usize,
+        elim: usize,
+        offset: f64,
+        terms: Vec<(usize, f64)>,
+        col_rows: &mut [Vec<usize>],
+        paranoia_labels: Option<(&str, &str)>,
+    ) {
+        let obj_e = self.work_obj[elim];
+        if obj_e != 0.0 {
+            self.obj_offset += obj_e * offset;
+            for &(k, w_k) in &terms {
+                self.work_obj[k] += obj_e * w_k;
+            }
+            self.work_obj[elim] = 0.0;
+        }
+        self.substituted[elim] = true;
+        self.stats.vars_substituted += 1;
+        self.substitute_col_in_rows(skip_row, elim, offset, &terms, col_rows, paranoia_labels);
+        self.postsolve_ops.push(PostsolveOp::Linear(LinearSub {
+            elim_orig: elim,
+            offset,
+            terms,
+        }));
+    }
+
+    pub(super) fn add_binary_eq_row(
+        &mut self,
+        c0: usize,
+        c1: usize,
+        complement: bool,
+        le_lbl: &str,
+        ge_lbl: &str,
+    ) {
+        let (v1, rhs) = if complement { (1.0, 1.0) } else { (-1.0, 0.0) };
+        self.active_rows.push(true);
+        self.row_lhs.push(rhs);
+        self.row_rhs.push(rhs);
+        self.row_cols.push(vec![c0, c1]);
+        self.row_vals.push(vec![1.0, v1]);
+        let row_idx = self.active_rows.len() - 1;
+        self.check_row_paranoia(row_idx, le_lbl, ge_lbl);
     }
 
     pub(super) fn prune_row_zeros(&mut self, r: usize) {
@@ -212,66 +352,84 @@ impl<'a> PresolveState<'a> {
             }
 
             if terms.len() >= 16 && self.row_cols[r].len() >= 128 {
-                let mut sorted_terms: Vec<(usize, f64)> = terms.to_vec();
-                sorted_terms.sort_unstable_by_key(|&(k, _)| k);
-                let mut matched = vec![false; sorted_terms.len()];
-                let mut w = 0usize;
-                for p in 0..self.row_cols[r].len() {
-                    let c = self.row_cols[r][p];
-                    let old_v = self.row_vals[r][p];
-                    let mut v = old_v;
-                    if let Ok(ti) = sorted_terms.binary_search_by_key(&c, |&(k, _)| k) {
-                        matched[ti] = true;
-                        v += coeff_e * sorted_terms[ti].1;
-                    }
-                    if v.abs() > 1e-13 {
-                        if old_v.abs() <= 1e-13 {
-                            col_rows[c].push(r);
-                        }
-                        self.row_cols[r][w] = c;
-                        self.row_vals[r][w] = v;
-                        w += 1;
-                    }
-                }
-                self.row_cols[r].truncate(w);
-                self.row_vals[r].truncate(w);
-                for (ti, &(k, w_k)) in sorted_terms.iter().enumerate() {
-                    if !matched[ti] {
-                        let add_k = coeff_e * w_k;
-                        if add_k.abs() > 1e-13 {
-                            self.row_cols[r].push(k);
-                            self.row_vals[r].push(add_k);
-                            col_rows[k].push(r);
-                        }
-                    }
-                }
+                self.merge_sub_terms_large(r, coeff_e, terms, col_rows);
             } else {
-                for &(k, w_k) in terms {
-                    let add_k = coeff_e * w_k;
-                    if add_k.abs() <= 1e-13 {
-                        continue;
-                    }
-                    if let Some(pos_k) = self.row_cols[r].iter().position(|&c| c == k) {
-                        let old_v = self.row_vals[r][pos_k];
-                        let merged = old_v + add_k;
-                        if merged.abs() <= 1e-13 {
-                            self.row_cols[r].swap_remove(pos_k);
-                            self.row_vals[r].swap_remove(pos_k);
-                        } else {
-                            self.row_vals[r][pos_k] = merged;
-                            if old_v.abs() <= 1e-13 {
-                                col_rows[k].push(r);
-                            }
-                        }
-                    } else {
-                        self.row_cols[r].push(k);
-                        self.row_vals[r].push(add_k);
-                        col_rows[k].push(r);
-                    }
-                }
+                self.merge_sub_terms_small(r, coeff_e, terms, col_rows);
             }
             if let Some((le_lbl, ge_lbl)) = paranoia_labels {
                 self.check_row_paranoia(r, le_lbl, ge_lbl);
+            }
+        }
+    }
+
+    fn merge_sub_terms_large(
+        &mut self,
+        r: usize,
+        coeff_e: f64,
+        terms: &[(usize, f64)],
+        col_rows: &mut [Vec<usize>],
+    ) {
+        let mut sorted_terms: Vec<(usize, f64)> = terms.to_vec();
+        sorted_terms.sort_unstable_by_key(|&(k, _)| k);
+        let mut matched = vec![false; sorted_terms.len()];
+        let mut w = 0usize;
+        for p in 0..self.row_cols[r].len() {
+            let c = self.row_cols[r][p];
+            let old_v = self.row_vals[r][p];
+            let mut v = old_v;
+            if let Ok(ti) = sorted_terms.binary_search_by_key(&c, |&(k, _)| k) {
+                matched[ti] = true;
+                v += coeff_e * sorted_terms[ti].1;
+            }
+            if v.abs() > 1e-13 {
+                if old_v.abs() <= 1e-13 {
+                    col_rows[c].push(r);
+                }
+                self.row_cols[r][w] = c;
+                self.row_vals[r][w] = v;
+                w += 1;
+            }
+        }
+        self.row_cols[r].truncate(w);
+        self.row_vals[r].truncate(w);
+        for (ti, &(k, w_k)) in sorted_terms.iter().enumerate() {
+            let add_k = coeff_e * w_k;
+            if !matched[ti] && add_k.abs() > 1e-13 {
+                self.row_cols[r].push(k);
+                self.row_vals[r].push(add_k);
+                col_rows[k].push(r);
+            }
+        }
+    }
+
+    fn merge_sub_terms_small(
+        &mut self,
+        r: usize,
+        coeff_e: f64,
+        terms: &[(usize, f64)],
+        col_rows: &mut [Vec<usize>],
+    ) {
+        for &(k, w_k) in terms {
+            let add_k = coeff_e * w_k;
+            if add_k.abs() <= 1e-13 {
+                continue;
+            }
+            if let Some(pos_k) = self.row_cols[r].iter().position(|&c| c == k) {
+                let old_v = self.row_vals[r][pos_k];
+                let merged = old_v + add_k;
+                if merged.abs() <= 1e-13 {
+                    self.row_cols[r].swap_remove(pos_k);
+                    self.row_vals[r].swap_remove(pos_k);
+                } else {
+                    self.row_vals[r][pos_k] = merged;
+                    if old_v.abs() <= 1e-13 {
+                        col_rows[k].push(r);
+                    }
+                }
+            } else {
+                self.row_cols[r].push(k);
+                self.row_vals[r].push(add_k);
+                col_rows[k].push(r);
             }
         }
     }
@@ -296,10 +454,7 @@ impl<'a> PresolveState<'a> {
                 return self.into_infeasible();
             }
             if self.is_fixed(j) {
-                let mut val = f64::midpoint(self.lb[j], self.ub[j]);
-                if matches!(self.var_types[j], VarType::Binary | VarType::Integer) {
-                    val = val.round();
-                }
+                let val = self.fixed_val(j);
                 fixed_values[j] = Some(val);
                 self.obj_offset += self.work_obj[j] * val;
                 self.stats.vars_fixed += 1;
@@ -367,7 +522,7 @@ impl<'a> PresolveState<'a> {
     fn finalize_all_fixed(self, reduced: MipProblem, map: PresolveMap) -> PresolveOutput {
         let orig_vals = map.unmap_solution(&[]);
         let feasible = self.problem.rows.iter().all(|row| {
-            row.sense == RowSense::Free || {
+            row.sense == ProbRowSense::Free || {
                 let act: f64 = row
                     .cols
                     .iter()
@@ -435,13 +590,13 @@ impl<'a> PresolveState<'a> {
 
             let orig_row = self.problem.rows.get(i);
             let sense = match (new_lhs.is_finite(), new_rhs.is_finite()) {
-                (true, true) if (new_rhs - new_lhs).abs() <= 1e-12 => RowSense::Eq,
-                (false, true) => RowSense::Le,
-                (true, false) => RowSense::Ge,
-                (true, true) => orig_row.map_or(RowSense::Le, |r| r.sense),
-                (false, false) => RowSense::Free,
+                (true, true) if (new_rhs - new_lhs).abs() <= 1e-12 => ProbRowSense::Eq,
+                (false, true) => ProbRowSense::Le,
+                (true, false) => ProbRowSense::Ge,
+                (true, true) => orig_row.map_or(ProbRowSense::Le, |r| r.sense),
+                (false, false) => ProbRowSense::Free,
             };
-            if sense == RowSense::Free {
+            if sense == ProbRowSense::Free {
                 self.stats.rows_removed += 1;
                 continue;
             }
@@ -458,9 +613,395 @@ impl<'a> PresolveState<'a> {
         }
         Some(reduced_rows)
     }
+
+    pub(super) fn check_row_paranoia(&self, i: usize, le_label: &str, ge_label: &str) {
+        if let Some(dbg) = self.debug_sol.as_ref() {
+            let c_idxs: Vec<ColIdx> = self.row_cols[i].iter().map(|&c| ColIdx(c as u32)).collect();
+            if self.row_rhs[i].is_finite() {
+                dbg.check_le_cut(&c_idxs, &self.row_vals[i], self.row_rhs[i], le_label);
+            }
+            if self.row_lhs[i].is_finite() {
+                let neg_v: Vec<f64> = self.row_vals[i].iter().map(|&v| -v).collect();
+                dbg.check_le_cut(&c_idxs, &neg_v, -self.row_lhs[i], ge_label);
+            }
+        }
+    }
+
+    /// Asserts (under `--features paranoia`) that the current transformed witness `x*'` satisfies
+    /// all active variable domains/integrality, all active rows, and does not worsen the objective.
+    pub(super) fn verify_debug_witness(&self, context: &str) {
+        #[cfg(feature = "paranoia")]
+        {
+            let Some(dbg) = self.debug_sol.as_ref() else {
+                return;
+            };
+            let n = self.num_vars();
+            for j in 0..n {
+                if !self.substituted[j]
+                    && let Some(&val) = dbg.values.get(j)
+                {
+                    assert_witness_var_domain(
+                        self.var_types[j],
+                        j,
+                        val,
+                        (self.lb[j], self.ub[j]),
+                        dbg.tol,
+                        context,
+                    );
+                }
+            }
+            for i in 0..self.active_rows.len() {
+                if !self.active_rows[i] {
+                    continue;
+                }
+                let mut act = 0.0_f64;
+                let mut max_term = 0.0_f64;
+                for (&c, &a) in self.row_cols[i].iter().zip(self.row_vals[i].iter()) {
+                    if a == 0.0 {
+                        continue;
+                    }
+                    assert!(
+                        a.abs() <= 1e-13 || !self.substituted[c],
+                        "PARANOIA: {context} active row {i} still references substituted col {c} (a={a})"
+                    );
+                    if let Some(&x) = dbg.values.get(c) {
+                        let term = a * x;
+                        act += term;
+                        max_term = max_term.max(term.abs());
+                    }
+                }
+                assert_row_bounds(
+                    act,
+                    max_term,
+                    (self.row_lhs[i], self.row_rhs[i]),
+                    dbg.tol,
+                    &format!("{context} row {i}"),
+                );
+            }
+            if let Some(orig_min) = self.orig_debug_min_obj
+                && orig_min.is_finite()
+            {
+                let obj_sign = self.obj_sign();
+                let mut obj = self.obj_offset;
+                let mut obj_scale = 1.0_f64.max(self.obj_offset.abs()).max(orig_min.abs());
+                for j in 0..n {
+                    if !self.substituted[j]
+                        && self.work_obj[j] != 0.0
+                        && let Some(&x) = dbg.values.get(j)
+                    {
+                        let term = self.work_obj[j] * x;
+                        obj += term;
+                        obj_scale = obj_scale.max(term.abs());
+                    }
+                }
+                let cur_min = obj_sign * obj;
+                assert!(
+                    cur_min <= orig_min + dbg.tol * obj_scale,
+                    "PARANOIA: {context} worsened debug witness min_obj: {cur_min} > orig {orig_min}"
+                );
+            }
+        }
+        #[cfg(not(feature = "paranoia"))]
+        let _ = (self, context);
+    }
+
+    pub(super) fn verify_solved_debug_witness(&self, orig_vals: &[f64]) {
+        #[cfg(feature = "paranoia")]
+        if let Some(dbg) = self.debug_sol.as_ref() {
+            assert_orig_solution_feasible(
+                self.problem,
+                orig_vals,
+                dbg.tol,
+                self.orig_debug_min_obj,
+                "presolve_solved",
+            );
+        }
+        #[cfg(not(feature = "paranoia"))]
+        let _ = (self, orig_vals);
+    }
+
+    pub(super) fn finalize_debug_sol(
+        &self,
+        map: &PresolveMap,
+        reduced: &MipProblem,
+    ) -> Option<DebugSolution> {
+        let dbg = self.debug_sol.as_ref()?;
+        let x_red: Vec<f64> = map
+            .reduced_to_orig
+            .iter()
+            .map(|&j| dbg.values.get(j).copied().unwrap_or(0.0))
+            .collect();
+        let orig_vals = map.unmap_solution(&x_red);
+        #[cfg(feature = "paranoia")]
+        {
+            assert_orig_solution_feasible(
+                self.problem,
+                &orig_vals,
+                dbg.tol,
+                self.orig_debug_min_obj,
+                "presolve_finalize_unmap",
+            );
+            let orig_obj = self.problem.eval_obj(&orig_vals);
+            let red_obj = reduced.eval_obj(&x_red);
+            let sc = 1.0_f64.max(orig_obj.abs()).max(red_obj.abs());
+            assert!(
+                (orig_obj - red_obj).abs() <= dbg.tol * sc,
+                "PARANOIA: presolve_finalize obj mismatch: orig={orig_obj} vs reduced={red_obj}"
+            );
+        }
+        #[cfg(not(feature = "paranoia"))]
+        let _ = reduced;
+        Some(dbg.clone().with_orig_values(orig_vals))
+    }
+
+    fn snap_witness_val(&mut self, j: usize, mut val: f64, is_int: bool, context: &str) {
+        if is_int && (val - val.round()).abs() <= 1e-6 {
+            val = val.round();
+        }
+        let Some(dbg) = self.debug_sol.as_mut() else {
+            return;
+        };
+        if let Some(slot) = dbg.values.get_mut(j) {
+            *slot = val;
+        }
+        #[cfg(feature = "paranoia")]
+        assert_witness_var_domain(
+            self.var_types[j],
+            j,
+            val,
+            (self.lb[j], self.ub[j]),
+            dbg.tol,
+            context,
+        );
+        #[cfg(not(feature = "paranoia"))]
+        let _ = context;
+    }
+
+    /// Moves `x*[j]` to `target` for a dual-valid fixing (dual locking or empty column).
+    pub(super) fn witness_fix_var(&mut self, j: usize, target: f64, context: &str) {
+        let Some(dbg) = self.debug_sol.as_mut() else {
+            return;
+        };
+        #[cfg(feature = "paranoia")]
+        if let Some(&val) = dbg.values.get(j) {
+            assert_witness_var_domain(
+                self.var_types[j],
+                j,
+                val,
+                (self.lb[j], self.ub[j]),
+                dbg.tol,
+                context,
+            );
+        }
+        #[cfg(not(feature = "paranoia"))]
+        let _ = context;
+        if let Some(slot) = dbg.values.get_mut(j) {
+            *slot = target;
+        }
+    }
+
+    /// Updates `x*[j]` so row `r` holds with equality at `bound` (single-lock tightening).
+    pub(super) fn witness_solve_row_for_col(
+        &mut self,
+        r: usize,
+        j: usize,
+        bound: f64,
+        context: &str,
+    ) {
+        let Some(dbg) = self.debug_sol.as_ref() else {
+            return;
+        };
+        let mut piv_a = 0.0_f64;
+        let mut rest = 0.0_f64;
+        for (&c, &a) in self.row_cols[r].iter().zip(self.row_vals[r].iter()) {
+            if a == 0.0 || self.substituted[c] {
+                continue;
+            }
+            if c == j {
+                piv_a += a;
+            } else if let Some(&x) = dbg.values.get(c) {
+                rest += a * x;
+            }
+        }
+        if piv_a.abs() > 1e-13 {
+            let is_int = matches!(self.var_types[j], VarType::Binary | VarType::Integer);
+            self.snap_witness_val(j, (bound - rest) / piv_a, is_int, context);
+        }
+    }
+
+    /// Updates a binary witness when binary `elim` is dominated by `dom` and fixed to `0`.
+    pub(super) fn witness_dom_binary_zero(&mut self, dom: usize, elim: usize) {
+        let Some(dbg) = self.debug_sol.as_mut() else {
+            return;
+        };
+        if elim < dbg.values.len() && dom < dbg.values.len() {
+            if dbg.values[elim] > 0.5 {
+                dbg.values[dom] = 1.0;
+            }
+            dbg.values[elim] = 0.0;
+        }
+    }
+
+    /// Transfers `(x*[elim] - target_elim) * scale_elim_over_dom` onto dominating column `dom`.
+    pub(super) fn witness_transfer_to_dom(
+        &mut self,
+        dom: usize,
+        elim: usize,
+        target_elim: f64,
+        scale_elim_over_dom: f64,
+        context: &str,
+    ) {
+        let Some(dbg) = self.debug_sol.as_mut() else {
+            return;
+        };
+        if elim >= dbg.values.len() || dom >= dbg.values.len() {
+            return;
+        }
+        let new_dom = dbg.values[dom] + scale_elim_over_dom * (dbg.values[elim] - target_elim);
+        dbg.values[elim] = target_elim;
+        let is_int = matches!(self.var_types[dom], VarType::Binary | VarType::Integer);
+        self.snap_witness_val(dom, new_dom, is_int, context);
+    }
+
+    /// Sets `x*[elim] = offset + sum (w_k * x*[k])` before marking `elim` substituted.
+    pub(super) fn witness_linear_sub(
+        &mut self,
+        elim: usize,
+        offset: f64,
+        terms: &[(usize, f64)],
+        context: &str,
+    ) {
+        let Some(dbg) = self.debug_sol.as_ref() else {
+            return;
+        };
+        let new_val = offset
+            + terms
+                .iter()
+                .filter_map(|&(k, w_k)| dbg.values.get(k).map(|&x_k| w_k * x_k))
+                .sum::<f64>();
+        let is_int = matches!(self.var_types[elim], VarType::Binary | VarType::Integer);
+        self.snap_witness_val(elim, new_val, is_int, context);
+    }
+
+    /// Merges `drop` into `keep` in the witness: `x*[keep] += scale * x*[drop]`, `x*[drop] = 0`.
+    pub(super) fn witness_merge_parallel_cols(
+        &mut self,
+        keep: usize,
+        drop: usize,
+        scale: f64,
+        is_int: bool,
+        context: &str,
+    ) {
+        let Some(dbg) = self.debug_sol.as_mut() else {
+            return;
+        };
+        if keep >= dbg.values.len() || drop >= dbg.values.len() {
+            return;
+        }
+        let merged = dbg.values[keep] + scale * dbg.values[drop];
+        dbg.values[drop] = 0.0;
+        self.snap_witness_val(keep, merged, is_int, context);
+    }
 }
 
-pub(super) use crate::row_activity::{RowActivity, compute_row_activity, implied_var_bounds};
+#[cfg(feature = "paranoia")]
+fn assert_witness_var_domain(
+    var_type: VarType,
+    j: usize,
+    val: f64,
+    bounds: (f64, f64),
+    tol: f64,
+    context: &str,
+) {
+    let (lb, ub) = bounds;
+    assert!(
+        val.is_finite(),
+        "PARANOIA: {context} non-finite debug witness on col {j}: x*={val}"
+    );
+    if lb.is_finite() {
+        assert!(
+            val + tol * 1.0_f64.max(lb.abs()) >= lb,
+            "PARANOIA: {context} cut off debug witness on col {j}: x*={val} < lb={lb}"
+        );
+    }
+    if ub.is_finite() {
+        assert!(
+            val - tol * 1.0_f64.max(ub.abs()) <= ub,
+            "PARANOIA: {context} cut off debug witness on col {j}: x*={val} > ub={ub}"
+        );
+    }
+    if matches!(var_type, VarType::Binary | VarType::Integer) {
+        assert!(
+            (val - val.round()).abs() <= tol.max(1e-5),
+            "PARANOIA: {context} broke integrality on col {j}: x*={val}"
+        );
+    }
+}
+
+#[cfg(feature = "paranoia")]
+fn assert_row_bounds(act: f64, max_term: f64, bounds: (f64, f64), tol: f64, label: &str) {
+    let (lhs, rhs) = bounds;
+    if lhs.is_finite() {
+        let sc = 1.0_f64.max(lhs.abs()).max(max_term);
+        assert!(
+            act + tol * sc >= lhs,
+            "PARANOIA: {label} violated LHS: act={act} < lhs={lhs}"
+        );
+    }
+    if rhs.is_finite() {
+        let sc = 1.0_f64.max(rhs.abs()).max(max_term);
+        assert!(
+            act - tol * sc <= rhs,
+            "PARANOIA: {label} violated RHS: act={act} > rhs={rhs}"
+        );
+    }
+}
+
+#[cfg(feature = "paranoia")]
+fn assert_orig_solution_feasible(
+    problem: &MipProblem,
+    vals: &[f64],
+    tol: f64,
+    orig_min_obj: Option<f64>,
+    context: &str,
+) {
+    for (j, var) in problem.vars.iter().enumerate() {
+        assert_witness_var_domain(var.var_type, j, vals[j], (var.lb, var.ub), tol, context);
+    }
+    for (i, row) in problem.rows.iter().enumerate() {
+        if row.sense == RowSense::Free {
+            continue;
+        }
+        let mut act = 0.0_f64;
+        let mut max_term = 0.0_f64;
+        for (&c, &a) in row.cols.iter().zip(row.vals.iter()) {
+            let term = a * vals[c.as_usize()];
+            act += term;
+            max_term = max_term.max(term.abs());
+        }
+        assert_row_bounds(
+            act,
+            max_term,
+            (row.lhs, row.rhs),
+            tol,
+            &format!("{context} unmapped witness orig row {i}"),
+        );
+    }
+    if let Some(orig_min) = orig_min_obj
+        && orig_min.is_finite()
+    {
+        let obj_val = problem.eval_obj(vals);
+        let cur_min = match problem.obj_sense {
+            ObjSense::Minimize => obj_val,
+            ObjSense::Maximize => -obj_val,
+        };
+        let sc = 1.0_f64.max(orig_min.abs()).max(cur_min.abs());
+        assert!(
+            cur_min <= orig_min + tol * sc,
+            "PARANOIA: {context} unmapped witness worsened min_obj: {cur_min} > orig {orig_min}"
+        );
+    }
+}
 
 pub(super) fn tighten_var_domain(var_type: VarType, lb: f64, ub: f64) -> (f64, f64) {
     match var_type {
@@ -641,5 +1182,86 @@ mod tests {
             col_rows[1].contains(&0),
             "col_rows[1] missing row 0 after large-branch merge into zero entry"
         );
+    }
+
+    #[cfg(feature = "paranoia")]
+    mod paranoia_witness_tests {
+        use super::*;
+        use crate::paranoia::DebugSolution;
+
+        fn tiny_bin_prob() -> MipProblem {
+            MipProblem::new(
+                "witness_unit".into(),
+                "obj".into(),
+                ObjSense::Minimize,
+                0.0,
+                vec![
+                    Variable {
+                        name: "x0".into(),
+                        var_type: VarType::Binary,
+                        lb: 0.0,
+                        ub: 1.0,
+                        obj: 2.0,
+                    },
+                    Variable {
+                        name: "x1".into(),
+                        var_type: VarType::Binary,
+                        lb: 0.0,
+                        ub: 1.0,
+                        obj: 5.0,
+                    },
+                ],
+                vec![ConstraintRow {
+                    name: "r0".into(),
+                    sense: RowSense::Ge,
+                    lhs: 1.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                }],
+            )
+        }
+
+        #[test]
+        #[should_panic(expected = "PARANOIA: bad_row row 0 violated LHS")]
+        fn verify_debug_witness_catches_violated_row() {
+            let prob = tiny_bin_prob();
+            let dbg = DebugSolution::new(vec![1.0, 0.0], 1e-6);
+            let Ok(mut st) = PresolveState::init(&prob, Some(&dbg)) else {
+                return;
+            };
+            if let Some(d) = st.debug_sol.as_mut() {
+                d.values[0] = 0.0;
+            }
+            st.verify_debug_witness("bad_row");
+        }
+
+        #[test]
+        #[should_panic(expected = "PARANOIA: bad_obj worsened debug witness min_obj")]
+        fn verify_debug_witness_catches_worsened_objective() {
+            let prob = tiny_bin_prob();
+            let dbg = DebugSolution::new(vec![1.0, 0.0], 1e-6);
+            let Ok(mut st) = PresolveState::init(&prob, Some(&dbg)) else {
+                return;
+            };
+            if let Some(d) = st.debug_sol.as_mut() {
+                d.values = vec![0.0, 1.0];
+            }
+            st.verify_debug_witness("bad_obj");
+        }
+
+        #[test]
+        #[should_panic(expected = "PARANOIA: bad_int broke integrality")]
+        fn verify_debug_witness_catches_broken_integrality() {
+            let prob = tiny_bin_prob();
+            let dbg = DebugSolution::new(vec![1.0, 0.0], 1e-6);
+            let Ok(mut st) = PresolveState::init(&prob, Some(&dbg)) else {
+                return;
+            };
+            if let Some(d) = st.debug_sol.as_mut() {
+                d.values = vec![0.5, 0.5];
+            }
+            st.verify_debug_witness("bad_int");
+        }
     }
 }

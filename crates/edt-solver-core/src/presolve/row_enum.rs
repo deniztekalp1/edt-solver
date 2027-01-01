@@ -1,13 +1,4 @@
-//! Small-row binary domain enumeration presolve.
-//!
-//! For active rows containing `2..=6` unfixed binary variables (plus optional non-binary terms
-//! with finite activity bounds), enumerates all `<= 64` binary assignments to detect:
-//! - infeasibility or row redundancy,
-//! - forced binary variable fixings,
-//! - exact binary equalities (`x_a == x_b`) and complements (`x_a + x_b == 1`),
-//! - exact single-row binary coefficient lifting on one-sided inequalities.
-//!
-//! Every reduction is 100% primal-exact and checked live by `--features paranoia`.
+//! Small-row binary domain enumeration and unbounded GF(2) XOR/Parity Gauss-Jordan RREF presolve.
 
 use crate::budget::Budget;
 use crate::index::ColIdx;
@@ -18,6 +9,9 @@ use std::collections::BTreeSet;
 
 const MAX_ENUM_BINS: usize = 6;
 const MAX_NEW_EQ_ROWS: usize = 4_096;
+const MAX_GF2_COLS: usize = 4_096;
+const MAX_GF2_ROWS: usize = 4_096;
+const MAX_GF2_NEW_EQ_ROWS: usize = 256;
 
 struct RowBinSlice {
     bins: [(usize, usize, f64); MAX_ENUM_BINS],
@@ -33,7 +27,7 @@ pub(super) fn run_small_row_enumeration(st: &mut PresolveState<'_>, budget: Budg
     let orig_m = st.active_rows.len();
     let mut changed = false;
     let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let mut new_eqs: Vec<([usize; 2], [f64; 2], f64)> = Vec::new();
+    let mut new_eqs: Vec<(usize, usize, bool)> = Vec::new();
 
     for i in 0..orig_m {
         if i.is_multiple_of(1024) && budget.is_time_exceeded() {
@@ -45,48 +39,30 @@ pub(super) fn run_small_row_enumeration(st: &mut PresolveState<'_>, budget: Budg
         let Some(slice) = extract_row_bin_slice(st, i) else {
             continue;
         };
-        match enumerate_single_row(st, i, &slice, &mut seen_pairs, &mut new_eqs) {
-            PassResult::Infeasible => return PassResult::Infeasible,
-            PassResult::Changed => changed = true,
-            PassResult::Unchanged => {}
+        if !enumerate_single_row(st, i, &slice, &mut seen_pairs, &mut new_eqs).fold(&mut changed) {
+            return PassResult::Infeasible;
         }
     }
-
-    for (cols, vals, rhs) in new_eqs {
-        st.active_rows.push(true);
-        st.row_lhs.push(rhs);
-        st.row_rhs.push(rhs);
-        st.row_cols.push(cols.to_vec());
-        st.row_vals.push(vals.to_vec());
-        let row_idx = st.active_rows.len() - 1;
-        st.check_row_paranoia(
-            row_idx,
+    for (c0, c1, complement) in new_eqs {
+        st.add_binary_eq_row(
+            c0,
+            c1,
+            complement,
             "presolve_row_enum_eq_le",
             "presolve_row_enum_eq_ge",
         );
         changed = true;
     }
-
-    if changed {
-        PassResult::Changed
-    } else {
-        PassResult::Unchanged
-    }
+    PassResult::from_bool(changed)
 }
 
 fn extract_row_bin_slice(st: &PresolveState<'_>, i: usize) -> Option<RowBinSlice> {
-    let lhs = st.row_lhs[i];
-    let rhs = st.row_rhs[i];
+    let (lhs, rhs) = (st.row_lhs[i], st.row_rhs[i]);
     if !lhs.is_finite() && !rhs.is_finite() {
         return None;
     }
-
-    let mut bins = [(0usize, 0usize, 0.0_f64); MAX_ENUM_BINS];
-    let mut k = 0usize;
-    let mut min_rest = 0.0_f64;
-    let mut max_rest = 0.0_f64;
-    let mut inf_min_rest = false;
-    let mut inf_max_rest = false;
+    let (mut bins, mut k) = ([(0usize, 0usize, 0.0_f64); MAX_ENUM_BINS], 0usize);
+    let (mut min_rest, mut max_rest, mut inf_min_rest, mut inf_max_rest) = (0.0, 0.0, false, false);
 
     for (pos, (&j, &a)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
         if a.abs() <= 1e-13 || st.substituted[j] {
@@ -125,17 +101,8 @@ fn extract_row_bin_slice(st: &PresolveState<'_>, i: usize) -> Option<RowBinSlice
             }
         }
     }
-
-    if k < 2 {
-        return None;
-    }
-    let can_check_rhs = rhs.is_finite() && !inf_min_rest;
-    let can_check_lhs = lhs.is_finite() && !inf_max_rest;
-    if !can_check_rhs && !can_check_lhs {
-        return None;
-    }
-
-    Some(RowBinSlice {
+    let can_check = (rhs.is_finite() && !inf_min_rest) || (lhs.is_finite() && !inf_max_rest);
+    (k >= 2 && can_check).then_some(RowBinSlice {
         bins,
         k,
         min_rest,
@@ -150,26 +117,20 @@ fn enumerate_single_row(
     i: usize,
     slice: &RowBinSlice,
     seen_pairs: &mut BTreeSet<(usize, usize)>,
-    new_eqs: &mut Vec<([usize; 2], [f64; 2], f64)>,
+    new_eqs: &mut Vec<(usize, usize, bool)>,
 ) -> PassResult {
-    let lhs = st.row_lhs[i];
-    let rhs = st.row_rhs[i];
-    let k = slice.k;
+    let (lhs, rhs, k) = (st.row_lhs[i], st.row_rhs[i], slice.k);
     let total_masks = 1u64 << k;
-    let mut feas_cnt = 0u64;
-    let mut all_sat = true;
-    let mut always_1: u64 = total_masks - 1;
-    let mut always_0: u64 = total_masks - 1;
-    let mut feas_masks: [u64; 64] = [0; 64];
-    let mut feas_sums: [f64; 64] = [0.0; 64];
+    let (mut feas_cnt, mut all_sat) = (0u64, true);
+    let (mut always_1, mut always_0) = (total_masks - 1, total_masks - 1);
+    let (mut feas_masks, mut feas_sums) = ([0u64; 64], [0.0_f64; 64]);
 
     for mask in 0..total_masks {
-        let mut s = 0.0_f64;
-        for (t, &(_, _, a)) in slice.bins.iter().enumerate().take(k) {
-            if (mask >> t) & 1 != 0 {
-                s += a;
-            }
-        }
+        let s: f64 = slice.bins[..k]
+            .iter()
+            .enumerate()
+            .filter_map(|(t, &(_, _, a))| (((mask >> t) & 1) != 0).then_some(a))
+            .sum();
         let ok_rhs = !rhs.is_finite() || slice.inf_min_rest || s + slice.min_rest <= rhs + FEAS_TOL;
         let ok_lhs = !lhs.is_finite() || slice.inf_max_rest || s + slice.max_rest >= lhs - FEAS_TOL;
         if !(ok_rhs && ok_lhs) {
@@ -187,7 +148,6 @@ fn enumerate_single_row(
         always_1 &= mask;
         always_0 &= !mask;
     }
-
     if feas_cnt == 0 {
         return PassResult::Infeasible;
     }
@@ -197,25 +157,22 @@ fn enumerate_single_row(
         return PassResult::Changed;
     }
 
-    let mut changed = false;
-    let mut fixed_bits = 0u64;
-    for (t, &(j, _, _)) in slice.bins.iter().enumerate().take(k) {
+    let (mut changed, mut fixed_bits) = (false, 0u64);
+    for (t, &(j, _, _)) in slice.bins[..k].iter().enumerate() {
         let bit = 1u64 << t;
-        if (always_1 & bit) != 0 {
-            if let Some(dbg) = st.debug_sol.as_ref() {
-                dbg.check_var_bound(ColIdx(j as u32), 1.0, 1.0, "presolve_row_enum_fix1");
-            }
-            st.lb[j] = 1.0;
-            st.ub[j] = 1.0;
-            st.stats.bounds_tightened += 1;
-            fixed_bits |= bit;
-            changed = true;
+        let fix_val = if (always_1 & bit) != 0 {
+            Some((1.0, "presolve_row_enum_fix1"))
         } else if (always_0 & bit) != 0 {
+            Some((0.0, "presolve_row_enum_fix0"))
+        } else {
+            None
+        };
+        if let Some((v, lbl)) = fix_val {
             if let Some(dbg) = st.debug_sol.as_ref() {
-                dbg.check_var_bound(ColIdx(j as u32), 0.0, 0.0, "presolve_row_enum_fix0");
+                dbg.check_var_bound(ColIdx(j as u32), v, v, lbl);
             }
-            st.lb[j] = 0.0;
-            st.ub[j] = 0.0;
+            st.lb[j] = v;
+            st.ub[j] = v;
             st.stats.bounds_tightened += 1;
             fixed_bits |= bit;
             changed = true;
@@ -225,15 +182,14 @@ fn enumerate_single_row(
     let masks = &feas_masks[..feas_cnt as usize];
     let sums = &feas_sums[..feas_cnt as usize];
     collect_enum_pair_eqs(slice, fixed_bits, masks, seen_pairs, new_eqs);
-    if !changed && lift_row_from_enum(st, i, slice, masks, sums) {
-        changed = true;
+    if !changed {
+        let is_le = !lhs.is_finite() && rhs.is_finite() && !slice.inf_max_rest;
+        let is_ge = lhs.is_finite() && !rhs.is_finite() && !slice.inf_min_rest;
+        if (is_le || is_ge) && lift_one_sided_from_enum(st, i, slice, masks, sums, is_le) {
+            changed = true;
+        }
     }
-
-    if changed {
-        PassResult::Changed
-    } else {
-        PassResult::Unchanged
-    }
+    PassResult::from_bool(changed)
 }
 
 fn collect_enum_pair_eqs(
@@ -241,7 +197,7 @@ fn collect_enum_pair_eqs(
     fixed_bits: u64,
     feas_masks: &[u64],
     seen_pairs: &mut BTreeSet<(usize, usize)>,
-    new_eqs: &mut Vec<([usize; 2], [f64; 2], f64)>,
+    new_eqs: &mut Vec<(usize, usize, bool)>,
 ) {
     if new_eqs.len() >= MAX_NEW_EQ_ROWS {
         return;
@@ -269,192 +225,360 @@ fn collect_enum_pair_eqs(
                 let (c1, c2) = (slice.bins[t1].0, slice.bins[t2].0);
                 let key = if c1 < c2 { (c1, c2) } else { (c2, c1) };
                 if seen_pairs.insert(key) {
-                    let (vals, rhs) = if all_eq {
-                        ([1.0, -1.0], 0.0)
-                    } else {
-                        ([1.0, 1.0], 1.0)
-                    };
-                    new_eqs.push(([key.0, key.1], vals, rhs));
+                    new_eqs.push((key.0, key.1, !all_eq));
                 }
             }
         }
     }
 }
 
-fn lift_row_from_enum(
-    st: &mut PresolveState<'_>,
-    i: usize,
-    slice: &RowBinSlice,
-    feas_masks: &[u64],
-    feas_sums: &[f64],
-) -> bool {
-    let (lhs, rhs) = (st.row_lhs[i], st.row_rhs[i]);
-    if !lhs.is_finite() && rhs.is_finite() && !slice.inf_max_rest {
-        return lift_le_from_enum(st, i, slice, feas_masks, feas_sums);
-    }
-    if lhs.is_finite() && !rhs.is_finite() && !slice.inf_min_rest {
-        return lift_ge_from_enum(st, i, slice, feas_masks, feas_sums);
-    }
-    false
-}
-
 fn lift_safety_margin(vals: &[f64], bound: f64, slack: f64, act_val: f64) -> Option<f64> {
-    let mut scale_mag = bound.abs().max(slack.abs()).max(act_val.abs());
-    for &v in vals {
-        scale_mag = scale_mag.max(v.abs());
-    }
+    let scale_mag = vals.iter().fold(
+        bound.abs().max(slack.abs()).max(act_val.abs()),
+        |acc, &v| acc.max(v.abs()),
+    );
     let margin = (vals.len() as f64 + 16.0) * f64::EPSILON * scale_mag * 8.0;
     margin.is_finite().then_some(margin)
 }
 
-fn lift_le_from_enum(
+fn lift_one_sided_from_enum(
     st: &mut PresolveState<'_>,
     i: usize,
     slice: &RowBinSlice,
     feas_masks: &[u64],
     feas_sums: &[f64],
+    is_le: bool,
 ) -> bool {
-    let mut cur_rhs = st.row_rhs[i];
+    let (mut cur_bound, rest, sign) = if is_le {
+        (st.row_rhs[i], slice.max_rest, 1.0_f64)
+    } else {
+        (st.row_lhs[i], slice.min_rest, -1.0_f64)
+    };
     let mut row_changed = false;
     let mut sums = feas_sums.to_vec();
-    for (t, &(_, pos, _)) in slice.bins.iter().enumerate().take(slice.k) {
-        let (mut m0, mut m1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (t, &(_, pos, _)) in slice.bins[..slice.k].iter().enumerate() {
+        let init = if is_le {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        let (mut m0, mut m1) = (init, init);
         for (&mask, &s) in feas_masks.iter().zip(sums.iter()) {
-            let total = s + slice.max_rest;
-            if (mask >> t) & 1 == 0 {
-                m0 = m0.max(total);
+            let total = s + rest;
+            let dst = if (mask >> t) & 1 == 0 {
+                &mut m0
             } else {
-                m1 = m1.max(total);
-            }
+                &mut m1
+            };
+            *dst = if is_le {
+                dst.max(total)
+            } else {
+                dst.min(total)
+            };
         }
-        let tol = 1e-6 * (1.0 + cur_rhs.abs());
-        if m0.is_finite() && m0 < cur_rhs - tol {
-            let raw_delta = cur_rhs - m0;
-            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_rhs, raw_delta, m0) else {
-                continue;
-            };
-            let delta = raw_delta - safety;
-            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                let old_a = st.row_vals[i][pos];
-                let new_a = (old_a - delta).next_down();
-                let new_rhs = (cur_rhs - delta).next_up();
-                if new_a.is_finite() && new_rhs.is_finite() {
-                    let applied_a = new_a - old_a;
-                    st.row_vals[i][pos] = new_a;
-                    cur_rhs = new_rhs;
-                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                        if (mask >> t) & 1 != 0 {
-                            *s += applied_a;
-                        }
-                    }
-                    st.stats.coeffs_tightened += 1;
-                    row_changed = true;
+        let tol = 1e-6 * (1.0 + cur_bound.abs());
+        let chosen = if m0.is_finite() && sign * (cur_bound - m0) > tol {
+            Some((true, m0, sign * (cur_bound - m0)))
+        } else if m1.is_finite() && sign * (cur_bound - m1) > tol {
+            Some((false, m1, sign * (cur_bound - m1)))
+        } else {
+            None
+        };
+        let Some((lift_zero, act_m, raw_delta)) = chosen else {
+            continue;
+        };
+        let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_bound, raw_delta, act_m) else {
+            continue;
+        };
+        let delta = raw_delta - safety;
+        let old_a = st.row_vals[i][pos];
+        if delta <= tol || delta > 1e9 * (1.0 + old_a.abs()) {
+            continue;
+        }
+        let delta_a = if lift_zero {
+            -sign * delta
+        } else {
+            sign * delta
+        };
+        let new_a = if is_le {
+            (old_a + delta_a).next_down()
+        } else {
+            (old_a + delta_a).next_up()
+        };
+        let new_bound = if !lift_zero {
+            cur_bound
+        } else if is_le {
+            (cur_bound - delta).next_up()
+        } else {
+            (cur_bound + delta).next_down()
+        };
+        if new_a.is_finite() && new_bound.is_finite() {
+            let applied_a = new_a - old_a;
+            st.row_vals[i][pos] = new_a;
+            cur_bound = new_bound;
+            for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
+                if (mask >> t) & 1 != 0 {
+                    *s += applied_a;
                 }
             }
-        } else if m1.is_finite() && m1 < cur_rhs - tol {
-            let raw_delta = cur_rhs - m1;
-            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_rhs, raw_delta, m1) else {
-                continue;
-            };
-            let delta = raw_delta - safety;
-            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                let old_a = st.row_vals[i][pos];
-                let new_a = (old_a + delta).next_down();
-                if new_a.is_finite() {
-                    let applied_a = new_a - old_a;
-                    st.row_vals[i][pos] = new_a;
-                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                        if (mask >> t) & 1 != 0 {
-                            *s += applied_a;
-                        }
-                    }
-                    st.stats.coeffs_tightened += 1;
-                    row_changed = true;
-                }
-            }
+            st.stats.coeffs_tightened += 1;
+            row_changed = true;
         }
     }
     if row_changed {
-        st.row_rhs[i] = cur_rhs;
+        if is_le {
+            st.row_rhs[i] = cur_bound;
+        } else {
+            st.row_lhs[i] = cur_bound;
+        }
         st.prune_row_zeros(i);
         st.check_row_paranoia(i, "presolve_enum_lift_le", "presolve_enum_lift_ge");
     }
     row_changed
 }
 
-fn lift_ge_from_enum(
+struct Gf2System {
+    parsed_rows: Vec<(Vec<usize>, bool)>,
+    col_to_gf2: Vec<Option<usize>>,
+    gf2_to_col: Vec<usize>,
+}
+
+/// Unbounded GF(2) XOR/Parity presolve over pure-integer equality rows `sum a_j x_j = b`.
+pub(super) fn run_gf2_parity_presolve(st: &mut PresolveState<'_>) -> PassResult {
+    if st.num_vars() == 0 || st.active_rows.is_empty() {
+        return PassResult::Unchanged;
+    }
+    let system = match extract_gf2_system(st) {
+        Ok(Some(sys)) => sys,
+        Ok(None) => return PassResult::Unchanged,
+        Err(()) => return PassResult::Infeasible,
+    };
+    let (mat, rhs_bits) = solve_gf2_rref(&system);
+    apply_gf2_deductions(st, &system.gf2_to_col, &mat, &rhs_bits)
+}
+
+fn extract_gf2_system(st: &PresolveState<'_>) -> Result<Option<Gf2System>, ()> {
+    let mut parsed_rows = Vec::new();
+    let mut col_to_gf2 = vec![None; st.num_vars()];
+    let mut gf2_to_col = Vec::new();
+
+    for i in 0..st.active_rows.len() {
+        if !st.is_eq_row(i, 1e-9) {
+            continue;
+        }
+        let b = st.row_rhs[i];
+        if b.abs() > 1e12 || (b - b.round()).abs() > 1e-9 {
+            continue;
+        }
+        let Some((dedup_odd, rhs_odd)) = extract_row_parity(st, i, b) else {
+            continue;
+        };
+        if dedup_odd.is_empty() {
+            if rhs_odd {
+                return Err(());
+            }
+            continue;
+        }
+        for &c in &dedup_odd {
+            if col_to_gf2[c].is_none() {
+                if gf2_to_col.len() >= MAX_GF2_COLS {
+                    return Ok(None);
+                }
+                col_to_gf2[c] = Some(gf2_to_col.len());
+                gf2_to_col.push(c);
+            }
+        }
+        parsed_rows.push((dedup_odd, rhs_odd));
+        if parsed_rows.len() >= MAX_GF2_ROWS {
+            break;
+        }
+    }
+    Ok(
+        (parsed_rows.len() >= 2 && !gf2_to_col.is_empty()).then_some(Gf2System {
+            parsed_rows,
+            col_to_gf2,
+            gf2_to_col,
+        }),
+    )
+}
+
+fn extract_row_parity(st: &PresolveState<'_>, i: usize, b: f64) -> Option<(Vec<usize>, bool)> {
+    let (mut rhs_odd, mut odd_cols) = (((b.round() as i64) & 1) != 0, Vec::new());
+    for (&j, &a) in st.row_cols[i].iter().zip(st.row_vals[i].iter()) {
+        if a.abs() <= 1e-12 {
+            continue;
+        }
+        if st.substituted[j] || a.abs() > 1e12 || (a - a.round()).abs() > 1e-9 {
+            return None;
+        }
+        let (is_fixed, is_int) = (
+            st.is_fixed(j),
+            matches!(st.var_types[j], VarType::Binary | VarType::Integer),
+        );
+        if !is_int && !is_fixed {
+            return None;
+        }
+        if ((a.round() as i64) & 1) == 0 {
+            if !is_int {
+                let fv = f64::midpoint(st.lb[j], st.ub[j]);
+                if (fv - fv.round()).abs() > 1e-9 {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if is_fixed {
+            let fv = f64::midpoint(st.lb[j], st.ub[j]);
+            if fv.abs() > 1e12 || (fv - fv.round()).abs() > 1e-9 {
+                return None;
+            }
+            rhs_odd ^= ((fv.round() as i64) & 1) != 0;
+            continue;
+        }
+        odd_cols.push(j);
+    }
+    odd_cols.sort_unstable();
+    let mut dedup_odd = Vec::with_capacity(odd_cols.len());
+    for c in odd_cols {
+        if dedup_odd.last().copied() == Some(c) {
+            dedup_odd.pop();
+        } else {
+            dedup_odd.push(c);
+        }
+    }
+    Some((dedup_odd, rhs_odd))
+}
+
+fn solve_gf2_rref(sys: &Gf2System) -> (Vec<Vec<u64>>, Vec<bool>) {
+    let (num_rows, num_cols) = (sys.parsed_rows.len(), sys.gf2_to_col.len());
+    let mut mat = vec![vec![0u64; num_cols.div_ceil(64)]; num_rows];
+    let mut rhs_bits = Vec::with_capacity(num_rows);
+    for (r, (cols, rhs_odd)) in sys.parsed_rows.iter().enumerate() {
+        for &c in cols {
+            if let Some(gc) = sys.col_to_gf2[c] {
+                mat[r][gc >> 6] ^= 1u64 << (gc & 63);
+            }
+        }
+        rhs_bits.push(*rhs_odd);
+    }
+    let mut pivot_row = 0usize;
+    for col in 0..num_cols {
+        if pivot_row >= num_rows {
+            break;
+        }
+        let (w, mask) = (col >> 6, 1u64 << (col & 63));
+        let Some(found) = (pivot_row..num_rows).find(|&r| (mat[r][w] & mask) != 0) else {
+            continue;
+        };
+        mat.swap(found, pivot_row);
+        rhs_bits.swap(found, pivot_row);
+        let (piv_rhs, piv_vec) = (rhs_bits[pivot_row], mat[pivot_row].clone());
+        for r in 0..num_rows {
+            if r != pivot_row && (mat[r][w] & mask) != 0 {
+                for (dst, &src) in mat[r].iter_mut().zip(piv_vec.iter()) {
+                    *dst ^= src;
+                }
+                rhs_bits[r] ^= piv_rhs;
+            }
+        }
+        pivot_row += 1;
+    }
+    (mat, rhs_bits)
+}
+
+fn row_first_three_bits(row: &[u64]) -> (usize, [usize; 3]) {
+    let (mut set_bits, mut cnt) = ([0usize; 3], 0usize);
+    for (w_idx, &word) in row.iter().enumerate() {
+        let mut rem = word;
+        while rem != 0 {
+            if cnt < 3 {
+                set_bits[cnt] = (w_idx << 6) + rem.trailing_zeros() as usize;
+            }
+            cnt += 1;
+            rem &= rem - 1;
+            if cnt > 2 {
+                return (cnt, set_bits);
+            }
+        }
+    }
+    (cnt, set_bits)
+}
+
+fn apply_gf2_deductions(
     st: &mut PresolveState<'_>,
-    i: usize,
-    slice: &RowBinSlice,
-    feas_masks: &[u64],
-    feas_sums: &[f64],
-) -> bool {
-    let mut cur_lhs = st.row_lhs[i];
-    let mut row_changed = false;
-    let mut sums = feas_sums.to_vec();
-    for (t, &(_, pos, _)) in slice.bins.iter().enumerate().take(slice.k) {
-        let (mut m0, mut m1) = (f64::INFINITY, f64::INFINITY);
-        for (&mask, &s) in feas_masks.iter().zip(sums.iter()) {
-            let total = s + slice.min_rest;
-            if (mask >> t) & 1 == 0 {
-                m0 = m0.min(total);
-            } else {
-                m1 = m1.min(total);
-            }
-        }
-        let tol = 1e-6 * (1.0 + cur_lhs.abs());
-        if m0.is_finite() && m0 > cur_lhs + tol {
-            let raw_delta = m0 - cur_lhs;
-            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_lhs, raw_delta, m0) else {
-                continue;
-            };
-            let delta = raw_delta - safety;
-            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                let old_a = st.row_vals[i][pos];
-                let new_a = (old_a + delta).next_up();
-                let new_lhs = (cur_lhs + delta).next_down();
-                if new_a.is_finite() && new_lhs.is_finite() {
-                    let applied_a = new_a - old_a;
-                    st.row_vals[i][pos] = new_a;
-                    cur_lhs = new_lhs;
-                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                        if (mask >> t) & 1 != 0 {
-                            *s += applied_a;
-                        }
-                    }
-                    st.stats.coeffs_tightened += 1;
-                    row_changed = true;
+    gf2_to_col: &[usize],
+    mat: &[Vec<u64>],
+    rhs_bits: &[bool],
+) -> PassResult {
+    let (mut changed, mut added_eqs) = (false, 0usize);
+    for (r, row) in mat.iter().enumerate() {
+        let (cnt, set_bits) = row_first_three_bits(row);
+        match cnt {
+            0 if rhs_bits[r] => return PassResult::Infeasible,
+            1 => {
+                if !apply_weight1_parity(st, gf2_to_col[set_bits[0]], rhs_bits[r])
+                    .fold(&mut changed)
+                {
+                    return PassResult::Infeasible;
                 }
             }
-        } else if m1.is_finite() && m1 > cur_lhs + tol {
-            let raw_delta = m1 - cur_lhs;
-            let Some(safety) = lift_safety_margin(&st.row_vals[i], cur_lhs, raw_delta, m1) else {
-                continue;
-            };
-            let delta = raw_delta - safety;
-            if delta > tol && delta <= 1e9 * (1.0 + st.row_vals[i][pos].abs()) {
-                let old_a = st.row_vals[i][pos];
-                let new_a = (old_a - delta).next_up();
-                if new_a.is_finite() {
-                    let applied_a = new_a - old_a;
-                    st.row_vals[i][pos] = new_a;
-                    for (&mask, s) in feas_masks.iter().zip(sums.iter_mut()) {
-                        if (mask >> t) & 1 != 0 {
-                            *s += applied_a;
-                        }
-                    }
-                    st.stats.coeffs_tightened += 1;
-                    row_changed = true;
+            2 if added_eqs < MAX_GF2_NEW_EQ_ROWS => {
+                let (c0, c1) = (gf2_to_col[set_bits[0]], gf2_to_col[set_bits[1]]);
+                let both_bin = [c0, c1].iter().all(|&c| {
+                    st.var_types[c] == VarType::Binary
+                        && st.lb[c] >= -1e-9
+                        && st.ub[c] <= 1.0 + 1e-9
+                        && (st.ub[c] - st.lb[c]) > 0.5
+                });
+                if both_bin {
+                    st.add_binary_eq_row(
+                        c0,
+                        c1,
+                        rhs_bits[r],
+                        "presolve_gf2_eq_le",
+                        "presolve_gf2_eq_ge",
+                    );
+                    added_eqs += 1;
+                    changed = true;
                 }
             }
+            _ => {}
         }
     }
-    if row_changed {
-        st.row_lhs[i] = cur_lhs;
-        st.prune_row_zeros(i);
-        st.check_row_paranoia(i, "presolve_enum_lift_le", "presolve_enum_lift_ge");
+    PassResult::from_bool(changed)
+}
+
+fn apply_weight1_parity(st: &mut PresolveState<'_>, c: usize, need_odd: bool) -> PassResult {
+    let is_bin = st.var_types[c] == VarType::Binary && st.lb[c] >= -1e-9 && st.ub[c] <= 1.0 + 1e-9;
+    let (nl, nu, label) = if is_bin {
+        let val = f64::from(u8::from(need_odd));
+        (st.lb[c].max(val), st.ub[c].min(val), "presolve_gf2_fix")
+    } else {
+        let nl = if st.lb[c].is_finite() && (((st.lb[c].round() as i64) & 1) != 0) != need_odd {
+            st.lb[c] + 1.0
+        } else {
+            st.lb[c]
+        };
+        let nu = if st.ub[c].is_finite() && (((st.ub[c].round() as i64) & 1) != 0) != need_odd {
+            st.ub[c] - 1.0
+        } else {
+            st.ub[c]
+        };
+        (nl, nu, "presolve_gf2_parity_bound")
+    };
+    if nl > nu + BOUND_TOL {
+        return PassResult::Infeasible;
     }
-    row_changed
+    if nl > st.lb[c] + 1e-7 || nu < st.ub[c] - 1e-7 {
+        if let Some(dbg) = st.debug_sol.as_ref() {
+            dbg.check_var_bound(ColIdx(c as u32), nl, nu, label);
+        }
+        st.lb[c] = nl;
+        st.ub[c] = nu;
+        st.stats.bounds_tightened += 1;
+        return PassResult::Changed;
+    }
+    PassResult::Unchanged
 }
 
 #[cfg(test)]
@@ -466,8 +590,6 @@ mod tests {
 
     #[test]
     fn small_row_enum_extracts_fixings_equalities_and_lifts_soundly() {
-        // 3*x0 + 3*x1 + 2*x2 == 5  (all binary) -> only feasible: (1, 0, 1) and (0, 1, 1)
-        // Therefore x2 == 1 (fixed) and x0 + x1 == 1 (complement equality -> 1 var eliminated)!
         let prob = MipProblem::new(
             "row_enum_test".into(),
             "obj".into(),
