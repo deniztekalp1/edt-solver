@@ -1,16 +1,57 @@
-//! Exact 1-WL color refinement and work-budgeted verified involution search.
+//! 1-WL color refinement, verified involution search, interchangeable orbits,
+//! block-family assembly, and paranoia symmetry checks.
 
+#[cfg(feature = "paranoia")]
+use crate::paranoia::DebugSolution;
+#[cfg(feature = "paranoia")]
+use crate::presolve::PresolveMap;
+#[cfg(feature = "paranoia")]
+use crate::problem::MipProblem;
+use crate::search::BOUND_TOL;
+use crate::search::symmetry::{SparseAdj, SymmetryModel, advance_stamp, hash_pairs_128};
 use crate::search::symmetry_ir::{VerifiedPerm, detect_ir_generators};
-use crate::search::symmetry_model::{
-    BlockFamily, SymmetryModel, VerifiedInvolution, diff_sorted_incidence, hash_pairs_128,
-    match_buckets, run_wl_refinement, select_seed_classes,
-};
-use crate::search::symmetry_verify::{assemble_block_families, verify_involution};
+use crate::search::symmetry_orbitope::order_block_binary_rows;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
+const MAX_WL_ROUNDS: usize = 12;
 const MAX_SYM_OPS: u64 = 6_000_000;
 const MAX_SEED_CLASSES: usize = 24;
 const MAX_INV_ATTEMPTS: usize = 96;
 const UNMAPPED: u32 = u32::MAX;
+
+/// Exact verified order-2 automorphism (involution) swapping disjoint column & row pairs.
+#[derive(Debug, Clone)]
+pub(super) struct VerifiedInvolution {
+    pub(super) col_pairs: Vec<(u32, u32)>,
+    pub(super) row_pairs: Vec<(u32, u32)>,
+}
+
+impl VerifiedInvolution {
+    pub(super) fn stabilizes_bounds(&self, lb: &[f64], ub: &[f64]) -> bool {
+        self.col_pairs.iter().all(|&(u, v)| {
+            let (iu, iv) = (u as usize, v as usize);
+            (lb[iu] - lb[iv]).abs() <= BOUND_TOL && (ub[iu] - ub[iv]).abs() <= BOUND_TOL
+        })
+    }
+
+    pub(super) fn image_col(&self, col: u32) -> Option<u32> {
+        self.col_pairs
+            .iter()
+            .find_map(|&(u, v)| (u == col).then_some(v).or_else(|| (v == col).then_some(u)))
+    }
+}
+
+/// Verified `S_m` family of `m >= 2` disjoint isomorphic variable blocks.
+#[derive(Debug, Clone)]
+pub(super) struct BlockFamily {
+    pub(super) blocks: Vec<Vec<u32>>,
+    pub(super) full_blocks: Vec<Vec<u32>>,
+    pub(super) all_block_cols: Vec<u32>,
+    pub(super) num_packing_rows: usize,
+    #[cfg(feature = "paranoia")]
+    pub(super) star_involutions: Vec<VerifiedInvolution>,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct StructuralSymmetries {
@@ -19,153 +60,341 @@ pub(super) struct StructuralSymmetries {
     pub(super) ir_perms: Vec<VerifiedPerm>,
 }
 
+/// Detects all exact interchangeable free `[0, 1]` binary column orbits.
+pub(super) fn detect_interchangeable_orbits(model: &SymmetryModel) -> Vec<Vec<u32>> {
+    let mut groups: BTreeMap<_, Vec<u32>> = BTreeMap::new();
+    for j in (0..model.num_cols()).filter(|&j| model.is_free_binary(j)) {
+        let (rows, vals) = model.cols.slice(j);
+        groups
+            .entry((model.col_meta[j], rows, vals))
+            .or_default()
+            .push(j as u32);
+    }
+    let mut orbits: Vec<Vec<u32>> = groups.into_values().filter(|o| o.len() >= 2).collect();
+    orbits.sort_unstable_by_key(|o| o[0]);
+    orbits
+}
+
+fn build_bijection(
+    moves: impl Iterator<Item = (u32, u32)>,
+    limit: usize,
+    valid: impl Fn(usize, usize) -> bool,
+) -> Option<BTreeMap<u32, u32>> {
+    let (mut map, mut imgs) = (BTreeMap::new(), BTreeSet::new());
+    for (u, v) in moves {
+        let (iu, iv) = (u as usize, v as usize);
+        if u == v
+            || iu >= limit
+            || iv >= limit
+            || !valid(iu, iv)
+            || map.insert(u, v).is_some()
+            || !imgs.insert(v)
+        {
+            return None;
+        }
+    }
+    imgs.iter().all(|v| map.contains_key(v)).then_some(map)
+}
+
+fn verify_maps(
+    model: &SymmetryModel,
+    cm: impl Iterator<Item = (u32, u32)>,
+    rm: impl Iterator<Item = (u32, u32)>,
+) -> bool {
+    let Some(cmap) = build_bijection(cm, model.num_cols(), |a, b| {
+        model.col_meta[a] == model.col_meta[b]
+    }) else {
+        return false;
+    };
+    let Some(rmap) = build_bijection(rm, model.num_rows(), |_, _| true) else {
+        return false;
+    };
+    if cmap.is_empty() {
+        return false;
+    }
+    let mut affected: BTreeSet<u32> = rmap.keys().copied().collect();
+    affected.extend(
+        cmap.keys()
+            .flat_map(|&c| model.cols.slice(c as usize).0.iter().copied()),
+    );
+    let mut perm = Vec::new();
+    affected.into_iter().all(|ru| {
+        let (r, r2) = (ru as usize, rmap.get(&ru).copied().unwrap_or(ru) as usize);
+        let ((c1, v1), (c2, v2)) = (model.rows.slice(r), model.rows.slice(r2));
+        if model.row_bounds[r] != model.row_bounds[r2] || c1.len() != c2.len() {
+            return false;
+        }
+        perm.clear();
+        perm.extend(
+            c1.iter()
+                .zip(v1)
+                .map(|(&c, &vb)| (cmap.get(&c).copied().unwrap_or(c), vb)),
+        );
+        perm.sort_unstable();
+        perm.iter()
+            .zip(c2.iter().zip(v2))
+            .all(|(&(pc, pv), (&k, &v))| pc == k && pv == v)
+    })
+}
+
+/// Bit-exact MIP involution verifier.
+#[must_use]
+pub(super) fn verify_involution(
+    model: &SymmetryModel,
+    cp: &[(u32, u32)],
+    rp: &[(u32, u32)],
+) -> bool {
+    verify_maps(
+        model,
+        cp.iter().flat_map(|&(u, v)| [(u, v), (v, u)]),
+        rp.iter().flat_map(|&(a, b)| [(a, b), (b, a)]),
+    )
+}
+
+/// Bit-exact MIP automorphism verifier.
+#[must_use]
+pub(super) fn verify_permutation(
+    model: &SymmetryModel,
+    cm: &[(u32, u32)],
+    rm: &[(u32, u32)],
+) -> bool {
+    verify_maps(model, cm.iter().copied(), rm.iter().copied())
+}
+
+fn assign_dense_colors<K: Ord>(mut keys: Vec<(K, usize)>, out: &mut [u32]) -> usize {
+    keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut c = 0u32;
+    for i in 0..keys.len() {
+        c += u32::from(i > 0 && keys[i].0 != keys[i - 1].0);
+        out[keys[i].1] = c;
+    }
+    usize::from(!keys.is_empty()) * (c as usize + 1)
+}
+
+fn has_nontrivial_bin_class(
+    model: &SymmetryModel,
+    cc: &[u32],
+    num_c: usize,
+    excl: Option<(&[bool], &[bool])>,
+) -> bool {
+    let mut counts = vec![0u32; num_c];
+    (0..model.num_cols()).any(|j| {
+        model.is_free_binary(j) && !excl.is_some_and(|(a, b)| a[j] || b[j]) && {
+            let s = &mut counts[cc[j] as usize];
+            *s += 1;
+            *s >= 2
+        }
+    })
+}
+
+fn wl_refine_side(
+    adj: &SparseAdj,
+    sc: &mut [u32],
+    nc: &[u32],
+    pairs: &mut Vec<(u32, u64)>,
+    ops: &mut u64,
+) -> usize {
+    let keys: Vec<_> = (0..adj.len())
+        .map(|i| {
+            let (ns, vs) = adj.slice(i);
+            pairs.clear();
+            pairs.extend(ns.iter().zip(vs).map(|(&n, &vb)| (nc[n as usize], vb)));
+            pairs.sort_unstable();
+            *ops += (pairs.len() as u64) + 1;
+            ((sc[i], hash_pairs_128(sc[i], pairs)), i)
+        })
+        .collect();
+    assign_dense_colors(keys, sc)
+}
+
+/// Runs work-budgeted exact 1-WL color refinement on the bipartite variable-constraint graph.
+pub(super) fn run_wl_refinement(
+    model: &SymmetryModel,
+    ops: &mut u64,
+    max_ops: u64,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (n, m) = (model.num_cols(), model.num_rows());
+    let (mut cc, mut rc) = (vec![0u32; n], vec![0u32; m]);
+    let mut num_cc = assign_dense_colors(
+        (0..n)
+            .map(|j| ((model.col_meta[j], model.cols.deg(j)), j))
+            .collect(),
+        &mut cc,
+    );
+    *ops += (n + m) as u64;
+    if !has_nontrivial_bin_class(model, &cc, num_cc, None) {
+        return None;
+    }
+    let mut num_rc = assign_dense_colors(
+        (0..m)
+            .map(|r| ((model.row_bounds[r], model.rows.deg(r)), r))
+            .collect(),
+        &mut rc,
+    );
+    let mut pairs = Vec::new();
+    for _ in 0..MAX_WL_ROUNDS {
+        if *ops >= max_ops {
+            break;
+        }
+        let nrc = wl_refine_side(&model.rows, &mut rc, &cc, &mut pairs, ops);
+        let ncc = wl_refine_side(&model.cols, &mut cc, &rc, &mut pairs, ops);
+        if !has_nontrivial_bin_class(model, &cc, ncc, None) {
+            return None;
+        }
+        if nrc == num_rc && ncc == num_cc {
+            break;
+        }
+        (num_rc, num_cc) = (nrc, ncc);
+    }
+    Some((cc, rc))
+}
+
+fn select_seed_classes(model: &SymmetryModel, cc: &[u32], inter: &[bool]) -> Vec<Vec<usize>> {
+    let mut classes: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (j, &c) in cc.iter().enumerate() {
+        classes.entry(c).or_default().push(j);
+    }
+    let mut ranked: Vec<_> = classes
+        .into_values()
+        .filter(|cs| {
+            (2..=256).contains(&cs.len())
+                && model.cols.deg(cs[0]) > 0
+                && !cs.iter().all(|&j| inter[j])
+        })
+        .map(|cs| {
+            (
+                !cs.iter().any(|&j| model.is_free_binary(j)),
+                cs.len(),
+                usize::MAX - model.cols.deg(cs[0]),
+                cs,
+            )
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3[0]).cmp(&(b.0, b.1, b.2, b.3[0])));
+    ranked.into_iter().map(|t| t.3).collect()
+}
+
 pub(super) fn detect_structural_symmetries(
     model: &SymmetryModel,
-    interchangeable_col: &[bool],
+    inter: &[bool],
 ) -> StructuralSymmetries {
     let mut ops = 0u64;
-    let Some((col_color, row_color)) = run_wl_refinement(model, &mut ops, MAX_SYM_OPS / 2) else {
+    let Some((cc, rc)) = run_wl_refinement(model, &mut ops, MAX_SYM_OPS / 2) else {
         crate::work::add(ops.max(1));
         return StructuralSymmetries::default();
     };
-    let seed_classes = select_seed_classes(model, &col_color, interchangeable_col);
-
     let mut ctx = SeedSearchCtx {
-        ws: InvolutionWork::new(model.num_cols, model.num_rows),
-        col_covered: vec![false; model.num_cols],
+        ws: InvolutionWork::new(model.num_cols(), model.num_rows()),
+        covered: vec![false; model.num_cols()],
         ops,
         attempts: 0,
         out: StructuralSymmetries::default(),
     };
-    let mut explored_classes = 0usize;
-    for class_cols in seed_classes {
-        if explored_classes >= MAX_SEED_CLASSES
+    let mut explored = 0usize;
+    for cls in select_seed_classes(model, &cc, inter) {
+        if explored >= MAX_SEED_CLASSES
             || ctx.ops >= MAX_SYM_OPS
             || ctx.attempts >= MAX_INV_ATTEMPTS
         {
             break;
         }
-        if class_cols.iter().all(|&c| ctx.col_covered[c]) {
-            continue;
+        if !cls.iter().all(|&c| ctx.covered[c]) {
+            explored += 1;
+            explore_seed_class(model, (&cc, &rc), &cls, &mut ctx);
         }
-        explored_classes += 1;
-        explore_seed_class(model, (&col_color, &row_color), &class_cols, &mut ctx);
     }
-
-    if has_uncovered_nontrivial_binary_class(
-        model,
-        &col_color,
-        interchangeable_col,
-        &ctx.col_covered,
-    ) {
-        ctx.out.ir_perms = detect_ir_generators(model, &col_color, &row_color, &mut ctx.ops);
+    let num_cc = cc.iter().copied().max().unwrap_or(0) as usize + 1;
+    if has_nontrivial_bin_class(model, &cc, num_cc, Some((inter, &ctx.covered))) {
+        ctx.out.ir_perms = detect_ir_generators(model, &cc, &rc, &mut ctx.ops);
     }
-
     crate::work::add(ctx.ops.max(1));
     ctx.out
 }
 
-fn has_uncovered_nontrivial_binary_class(
-    model: &SymmetryModel,
-    col_color: &[u32],
-    interchangeable_col: &[bool],
-    col_covered: &[bool],
-) -> bool {
-    let max_c = col_color.iter().copied().max().unwrap_or(0) as usize;
-    let mut counts = vec![0u32; max_c + 1];
-    for j in 0..model.num_cols {
-        if model.is_free_binary(j) && !interchangeable_col[j] && !col_covered[j] {
-            let c = col_color[j] as usize;
-            counts[c] += 1;
-            if counts[c] >= 2 {
-                return true;
-            }
-        }
-    }
-    false
+struct SideMap {
+    img: Vec<u32>,
+    touched: Vec<usize>,
+    q: Vec<usize>,
+    head: usize,
 }
 
-struct InvolutionWork {
-    col_img: Vec<u32>,
-    row_img: Vec<u32>,
-    touched_cols: Vec<usize>,
-    touched_rows: Vec<usize>,
-    col_q: Vec<usize>,
-    row_q: Vec<usize>,
-    row_mark: Vec<u32>,
-    mark_stamp: u32,
-}
-
-impl InvolutionWork {
-    fn new(num_cols: usize, num_rows: usize) -> Self {
+impl SideMap {
+    fn new(n: usize) -> Self {
         Self {
-            col_img: vec![UNMAPPED; num_cols],
-            row_img: vec![UNMAPPED; num_rows],
-            touched_cols: Vec::new(),
-            touched_rows: Vec::new(),
-            col_q: Vec::new(),
-            row_q: Vec::new(),
-            row_mark: vec![0; num_rows],
-            mark_stamp: 1,
+            img: vec![UNMAPPED; n],
+            touched: Vec::new(),
+            q: Vec::new(),
+            head: 0,
         }
     }
 
     fn reset(&mut self) {
-        for &c in &self.touched_cols {
-            self.col_img[c] = UNMAPPED;
+        for i in self.touched.drain(..) {
+            self.img[i] = UNMAPPED;
         }
-        for &r in &self.touched_rows {
-            self.row_img[r] = UNMAPPED;
+        self.q.clear();
+        self.head = 0;
+    }
+
+    fn pop(&mut self) -> Option<(usize, usize)> {
+        (self.head < self.q.len()).then(|| {
+            let a = self.q[self.head];
+            self.head += 1;
+            (a, self.img[a] as usize)
+        })
+    }
+
+    fn map(&mut self, a: usize, b: usize) -> bool {
+        let (ma, mb) = (self.img[a], self.img[b]);
+        if ma != UNMAPPED || mb != UNMAPPED {
+            return ma == b as u32 && mb == a as u32;
         }
-        self.touched_cols.clear();
-        self.touched_rows.clear();
-        self.col_q.clear();
-        self.row_q.clear();
+        self.img[a] = b as u32;
+        self.touched.push(a);
+        if a != b {
+            self.img[b] = a as u32;
+            self.touched.push(b);
+            self.q.push(a);
+        }
+        true
+    }
+
+    fn extract_pairs(&self) -> Vec<(u32, u32)> {
+        let mut p: Vec<_> = self
+            .touched
+            .iter()
+            .filter_map(|&i| (i < self.img[i] as usize).then_some((i as u32, self.img[i])))
+            .collect();
+        p.sort_unstable();
+        p
+    }
+}
+
+struct InvolutionWork {
+    cols: SideMap,
+    rows: SideMap,
+    row_mark: Vec<u32>,
+    stamp: u32,
+}
+
+impl InvolutionWork {
+    fn new(nc: usize, nr: usize) -> Self {
+        Self {
+            cols: SideMap::new(nc),
+            rows: SideMap::new(nr),
+            row_mark: vec![0; nr],
+            stamp: 1,
+        }
     }
 
     fn next_stamp(&mut self) -> u32 {
-        self.mark_stamp = self.mark_stamp.wrapping_add(1);
-        if self.mark_stamp == 0 {
-            self.row_mark.fill(0);
-            self.mark_stamp = 1;
-        }
-        self.mark_stamp
-    }
-
-    fn map_col_pair(&mut self, u: usize, v: usize) -> bool {
-        let (cu, cv) = (self.col_img[u], self.col_img[v]);
-        if cu != UNMAPPED || cv != UNMAPPED {
-            return cu == v as u32 && cv == u as u32;
-        }
-        self.col_img[u] = v as u32;
-        self.touched_cols.push(u);
-        if u != v {
-            self.col_img[v] = u as u32;
-            self.touched_cols.push(v);
-            self.col_q.push(u);
-        }
-        true
-    }
-
-    fn map_row_pair(&mut self, r1: usize, r2: usize) -> bool {
-        let (m1, m2) = (self.row_img[r1], self.row_img[r2]);
-        if m1 != UNMAPPED || m2 != UNMAPPED {
-            return m1 == r2 as u32 && m2 == r1 as u32;
-        }
-        self.row_img[r1] = r2 as u32;
-        self.touched_rows.push(r1);
-        if r1 != r2 {
-            self.row_img[r2] = r1 as u32;
-            self.touched_rows.push(r2);
-            self.row_q.push(r1);
-        }
-        true
+        advance_stamp(&mut self.stamp, &mut self.row_mark, &mut [])
     }
 }
 
 struct SeedSearchCtx {
     ws: InvolutionWork,
-    col_covered: Vec<bool>,
+    covered: Vec<bool>,
     ops: u64,
     attempts: usize,
     out: StructuralSymmetries,
@@ -174,60 +403,46 @@ struct SeedSearchCtx {
 fn explore_seed_class(
     model: &SymmetryModel,
     colors: (&[u32], &[u32]),
-    class_cols: &[usize],
+    cls: &[usize],
     ctx: &mut SeedSearchCtx,
 ) {
-    let mut consumed = vec![false; class_cols.len()];
-    let mut class_fails = 0usize;
-    let mut class_found = 0usize;
-    for i in 0..class_cols.len() {
-        if consumed[i] || ctx.col_covered[class_cols[i]] {
+    let (mut consumed, mut fails, mut found) = (vec![false; cls.len()], 0usize, 0usize);
+    for i in 0..cls.len() {
+        if consumed[i] || ctx.covered[cls[i]] {
             continue;
         }
-        if ctx.ops >= MAX_SYM_OPS
-            || ctx.attempts >= MAX_INV_ATTEMPTS
-            || (class_found == 0 && class_fails >= 12)
+        if ctx.ops >= MAX_SYM_OPS || ctx.attempts >= MAX_INV_ATTEMPTS || (found == 0 && fails >= 12)
         {
             break;
         }
-        let s0 = class_cols[i];
         consumed[i] = true;
-        let mut group_invs: Vec<VerifiedInvolution> = Vec::new();
-        let mut fail_streak = 0usize;
-
-        for k in (i + 1)..class_cols.len() {
+        let (s0, mut invs, mut streak) = (cls[i], Vec::new(), 0usize);
+        for k in (i + 1)..cls.len() {
             if consumed[k] || ctx.ops >= MAX_SYM_OPS || ctx.attempts >= MAX_INV_ATTEMPTS {
                 break;
             }
             ctx.attempts += 1;
-            if let Some(inv) =
-                find_involution(model, colors, s0, class_cols[k], &mut ctx.ws, &mut ctx.ops)
+            if let Some(inv) = find_involution(model, colors, s0, cls[k], &mut ctx.ws, &mut ctx.ops)
             {
-                consumed[k] = true;
-                fail_streak = 0;
-                class_found += 1;
-                group_invs.push(inv);
+                (consumed[k], streak, found) = (true, 0, found + 1);
+                invs.push(inv);
             } else {
-                fail_streak += 1;
-                class_fails += 1;
-                if (fail_streak >= 8 && group_invs.is_empty())
-                    || (class_found == 0 && class_fails >= 12)
-                {
+                (streak, fails) = (streak + 1, fails + 1);
+                if (streak >= 8 && invs.is_empty()) || (found == 0 && fails >= 12) {
                     break;
                 }
             }
         }
-        let (families, residuals) = assemble_block_families(model, group_invs);
-        for fam in families {
+        let (fams, res) = assemble_block_families(model, invs);
+        for fam in fams {
             for &c in &fam.all_block_cols {
-                ctx.col_covered[c as usize] = true;
+                ctx.covered[c as usize] = true;
             }
             ctx.out.block_families.push(fam);
         }
-        for inv in residuals {
+        for inv in res {
             for &(u, v) in &inv.col_pairs {
-                ctx.col_covered[u as usize] = true;
-                ctx.col_covered[v as usize] = true;
+                (ctx.covered[u as usize], ctx.covered[v as usize]) = (true, true);
             }
             ctx.out.involutions.push(inv);
         }
@@ -242,393 +457,543 @@ fn find_involution(
     ws: &mut InvolutionWork,
     ops: &mut u64,
 ) -> Option<VerifiedInvolution> {
-    let (col_color, row_color) = colors;
-    if seed_a == seed_b || col_color[seed_a] != col_color[seed_b] {
+    let (cc, rc) = colors;
+    if seed_a == seed_b || cc[seed_a] != cc[seed_b] {
         return None;
     }
-    ws.reset();
-    if !ws.map_col_pair(seed_a, seed_b) {
+    ws.cols.reset();
+    ws.rows.reset();
+    if !ws.cols.map(seed_a, seed_b) {
         return None;
     }
-
-    let attempt_cap = (*ops).saturating_add(1_500_000).min(MAX_SYM_OPS);
-    let (mut cq_head, mut rq_head) = (0usize, 0usize);
-    while cq_head < ws.col_q.len() || rq_head < ws.row_q.len() {
-        if *ops >= attempt_cap {
+    let cap = (*ops).saturating_add(1_500_000).min(MAX_SYM_OPS);
+    loop {
+        if *ops >= cap {
             return None;
         }
-        if cq_head < ws.col_q.len() {
-            let u = ws.col_q[cq_head];
-            cq_head += 1;
-            let v = ws.col_img[u] as usize;
-            if !propagate_col_pair(model, row_color, u, v, ws, ops) {
-                return None;
-            }
+        let ok = if let Some(pair) = ws.cols.pop() {
+            collect_unmapped_diff(&model.cols, pair, rc, &mut ws.rows, ops).is_some_and(
+                |(uu, vu)| {
+                    match_buckets(uu, vu, |su, sv| {
+                        if su.len() == 1 {
+                            ws.rows.map(su[0].2, sv[0].2)
+                        } else {
+                            match_tied_rows(model, su, sv, ws, ops)
+                        }
+                    })
+                },
+            )
+        } else if let Some(pair) = ws.rows.pop() {
+            collect_unmapped_diff(&model.rows, pair, cc, &mut ws.cols, ops).is_some_and(
+                |(uu, vu)| {
+                    match_buckets(uu, vu, |su, sv| {
+                        if su.len() == 1 {
+                            ws.cols.map(su[0].2, sv[0].2)
+                        } else {
+                            match_tied_cols(model, su, sv, ws, ops)
+                        }
+                    })
+                },
+            )
         } else {
-            let r1 = ws.row_q[rq_head];
-            rq_head += 1;
-            let r2 = ws.row_img[r1] as usize;
-            if !propagate_row_pair(model, col_color, r1, r2, ws, ops) {
-                return None;
-            }
+            break;
+        };
+        if !ok {
+            return None;
         }
     }
+    let (col_pairs, row_pairs) = (ws.cols.extract_pairs(), ws.rows.extract_pairs());
+    *ops += (col_pairs.len() + row_pairs.len()) as u64;
+    (!col_pairs.is_empty() && verify_involution(model, &col_pairs, &row_pairs)).then_some(
+        VerifiedInvolution {
+            col_pairs,
+            row_pairs,
+        },
+    )
+}
 
-    let mut col_pairs: Vec<(u32, u32)> = ws
-        .touched_cols
-        .iter()
-        .filter_map(|&c| {
-            let img = ws.col_img[c] as usize;
-            (c < img).then_some((c as u32, img as u32))
-        })
-        .collect();
-    if col_pairs.is_empty() {
+type BucketItem = (u32, u64, usize);
+
+fn collect_side_unmapped(
+    adj: &SparseAdj,
+    src: usize,
+    dst: usize,
+    nbr_c: &[u32],
+    side: &mut SideMap,
+    fix_shared: bool,
+) -> Option<Vec<BucketItem>> {
+    let (ids, vals) = adj.slice(src);
+    let mut unm = Vec::new();
+    for (&id_u32, &vb) in ids.iter().zip(vals) {
+        let id = id_u32 as usize;
+        if adj.has_entry(dst, id_u32, vb) {
+            if fix_shared && !side.map(id, id) {
+                return None;
+            }
+        } else if side.img[id] == UNMAPPED {
+            unm.push((nbr_c[id], vb, id));
+        } else if !adj.has_entry(dst, side.img[id], vb) {
+            return None;
+        }
+    }
+    Some(unm)
+}
+
+fn collect_unmapped_diff(
+    adj: &SparseAdj,
+    pair: (usize, usize),
+    nbr_c: &[u32],
+    side: &mut SideMap,
+    ops: &mut u64,
+) -> Option<(Vec<BucketItem>, Vec<BucketItem>)> {
+    let (a, b) = pair;
+    *ops += (adj.deg(a) as u64) + 1;
+    if adj.deg(a) != adj.deg(b) {
         return None;
     }
-    let mut row_pairs: Vec<(u32, u32)> = ws
-        .touched_rows
-        .iter()
-        .filter_map(|&r| {
-            let img = ws.row_img[r] as usize;
-            (r < img).then_some((r as u32, img as u32))
-        })
-        .collect();
-    col_pairs.sort_unstable();
-    row_pairs.sort_unstable();
-    *ops += (col_pairs.len() + row_pairs.len()) as u64;
-
-    verify_involution(model, &col_pairs, &row_pairs).then_some(VerifiedInvolution {
-        col_pairs,
-        row_pairs,
-    })
+    let ua = collect_side_unmapped(adj, a, b, nbr_c, side, true)?;
+    let ub = collect_side_unmapped(adj, b, a, nbr_c, side, false)?;
+    Some((ua, ub))
 }
 
-fn propagate_col_pair(
-    model: &SymmetryModel,
-    row_color: &[u32],
-    u: usize,
-    v: usize,
-    ws: &mut InvolutionWork,
-    ops: &mut u64,
+fn match_buckets(
+    mut left: Vec<BucketItem>,
+    mut right: Vec<BucketItem>,
+    mut match_group: impl FnMut(&[BucketItem], &[BucketItem]) -> bool,
 ) -> bool {
-    let (us, ue) = (model.col_starts[u], model.col_starts[u + 1]);
-    let (vs, ve) = (model.col_starts[v], model.col_starts[v + 1]);
-    *ops += ((ue - us) as u64) + 1;
-    let Some((u_rem, v_rem)) = diff_sorted_incidence(
-        &model.col_rows[us..ue],
-        &model.col_val_bits[us..ue],
-        &model.col_rows[vs..ve],
-        &model.col_val_bits[vs..ve],
-        row_color,
-        |r| ws.map_row_pair(r, r),
-    ) else {
+    if left.len() != right.len() {
         return false;
-    };
-
-    let (mut u_unm, mut v_unm) = (Vec::new(), Vec::new());
-    for (rc, vb, r) in u_rem {
-        if ws.row_img[r] == UNMAPPED {
-            u_unm.push((rc, vb, r));
-        } else if !model.col_has_row_val(v, ws.row_img[r] as usize, vb) {
+    }
+    left.sort_unstable();
+    right.sort_unstable();
+    let mut idx = 0usize;
+    while idx < left.len() {
+        let key = (left[idx].0, left[idx].1);
+        let end = (idx + 1..left.len())
+            .find(|&t| (left[t].0, left[t].1) != key)
+            .unwrap_or(left.len());
+        if (idx..end).any(|t| (right[t].0, right[t].1) != key)
+            || !match_group(&left[idx..end], &right[idx..end])
+        {
             return false;
         }
+        idx = end;
     }
-    for (rc, vb, r) in v_rem {
-        if ws.row_img[r] == UNMAPPED {
-            v_unm.push((rc, vb, r));
-        } else if !model.col_has_row_val(u, ws.row_img[r] as usize, vb) {
-            return false;
-        }
-    }
-    match_buckets(u_unm, v_unm, |su, sv| {
-        if su.len() == 1 {
-            ws.map_row_pair(su[0].2, sv[0].2)
-        } else {
-            match_tied_rows(model, su, sv, ws, ops)
-        }
-    })
+    true
 }
 
-fn match_tied_rows(
-    model: &SymmetryModel,
-    u_slice: &[(u32, u64, usize)],
-    v_slice: &[(u32, u64, usize)],
-    ws: &mut InvolutionWork,
-    ops: &mut u64,
-) -> bool {
-    let k = u_slice.len();
-    let use_two_hop = k <= 8_192 && *ops < MAX_SYM_OPS;
-    let shared_stamp = if use_two_hop {
-        mark_shared_two_hop_rows(model, u_slice, v_slice, ws, ops)
-    } else {
-        0
-    };
-    let mut buf: Vec<(u32, u64)> = Vec::new();
-    let mut u_keys: Vec<((u64, u64), usize)> = u_slice
-        .iter()
-        .map(|&(_, _, r)| {
-            let h1 = row_mapped_col_sig(model, r, true, &ws.col_img, &mut buf);
-            let h2 = if use_two_hop {
-                row_two_hop_sig(model, r, shared_stamp, &ws.col_img, &ws.row_mark, ops)
-            } else {
-                0
-            };
-            ((h1, h2), r)
-        })
-        .collect();
-    let mut v_keys: Vec<((u64, u64), usize)> = v_slice
-        .iter()
-        .map(|&(_, _, r)| {
-            let h1 = row_mapped_col_sig(model, r, false, &ws.col_img, &mut buf);
-            let h2 = if use_two_hop {
-                row_two_hop_sig(model, r, shared_stamp, &ws.col_img, &ws.row_mark, ops)
-            } else {
-                0
-            };
-            ((h1, h2), r)
-        })
-        .collect();
-    u_keys.sort_unstable();
-    v_keys.sort_unstable();
-    (0..k).all(|i| u_keys[i].0 == v_keys[i].0 && ws.map_row_pair(u_keys[i].1, v_keys[i].1))
-}
-
-fn mark_shared_two_hop_rows(
-    model: &SymmetryModel,
-    u_slice: &[(u32, u64, usize)],
-    v_slice: &[(u32, u64, usize)],
-    ws: &mut InvolutionWork,
-    ops: &mut u64,
-) -> u32 {
-    let s_excl = ws.next_stamp();
-    let s_u = ws.next_stamp();
-    let s_both = ws.next_stamp();
-    for &(_, _, r) in u_slice.iter().chain(v_slice.iter()) {
-        ws.row_mark[r] = s_excl;
-    }
-    for &(_, _, r) in u_slice {
-        if model.row_starts[r + 1] - model.row_starts[r] > 128 {
-            continue;
-        }
-        for pos in model.row_starts[r]..model.row_starts[r + 1] {
-            let c = model.row_cols[pos] as usize;
-            if ws.col_img[c] != UNMAPPED && ws.col_img[c] != c as u32 {
-                continue;
-            }
-            let deg = model.col_starts[c + 1] - model.col_starts[c];
-            if deg > 32 {
-                continue;
-            }
-            for &r2_u32 in &model.col_rows[model.col_starts[c]..model.col_starts[c + 1]] {
-                let r2 = r2_u32 as usize;
-                if ws.row_mark[r2] != s_excl
-                    && (ws.row_img[r2] == UNMAPPED || ws.row_img[r2] == r2 as u32)
-                {
-                    ws.row_mark[r2] = s_u;
-                }
-            }
-            *ops += deg as u64;
-        }
-    }
-    for &(_, _, r) in v_slice {
-        if model.row_starts[r + 1] - model.row_starts[r] > 128 {
-            continue;
-        }
-        for pos in model.row_starts[r]..model.row_starts[r + 1] {
-            let c = model.row_cols[pos] as usize;
-            if ws.col_img[c] != UNMAPPED && ws.col_img[c] != c as u32 {
-                continue;
-            }
-            let deg = model.col_starts[c + 1] - model.col_starts[c];
-            if deg > 32 {
-                continue;
-            }
-            for &r2_u32 in &model.col_rows[model.col_starts[c]..model.col_starts[c + 1]] {
-                let r2 = r2_u32 as usize;
-                if ws.row_mark[r2] == s_u {
-                    ws.row_mark[r2] = s_both;
-                }
-            }
-            *ops += deg as u64;
-        }
-    }
-    s_both
-}
-
-fn row_mapped_col_sig(
-    model: &SymmetryModel,
-    r: usize,
+fn mapped_sig(
+    adj: &SparseAdj,
+    node: usize,
     use_img: bool,
-    col_img: &[u32],
+    img: &[u32],
     buf: &mut Vec<(u32, u64)>,
 ) -> u64 {
+    let (ids, vals) = adj.slice(node);
     buf.clear();
-    for pos in model.row_starts[r]..model.row_starts[r + 1] {
-        let c = model.row_cols[pos] as usize;
-        let img = col_img[c];
-        if img != UNMAPPED {
-            buf.push((
-                if use_img { img } else { c as u32 },
-                model.row_val_bits[pos],
-            ));
-        }
-    }
+    buf.extend(ids.iter().zip(vals).filter_map(|(&n, &vb)| {
+        let im = img[n as usize];
+        (im != UNMAPPED).then_some((if use_img { im } else { n }, vb))
+    }));
     buf.sort_unstable();
     hash_pairs_128(0, buf).0
 }
 
-fn row_two_hop_sig(
-    model: &SymmetryModel,
-    r: usize,
-    shared_stamp: u32,
-    col_img: &[u32],
-    row_mark: &[u32],
-    ops: &mut u64,
-) -> u64 {
-    if model.row_starts[r + 1] - model.row_starts[r] > 128 {
-        return 0;
-    }
-    let mut nbrs: Vec<(u32, u64)> = Vec::new();
-    for pos in model.row_starts[r]..model.row_starts[r + 1] {
-        let c = model.row_cols[pos] as usize;
-        if col_img[c] != UNMAPPED && col_img[c] != c as u32 {
-            continue;
-        }
-        let deg = model.col_starts[c + 1] - model.col_starts[c];
-        if deg > 32 {
-            continue;
-        }
-        let vc = model.row_val_bits[pos];
-        for cpos in model.col_starts[c]..model.col_starts[c + 1] {
-            let r2 = model.col_rows[cpos] as usize;
-            if r2 != r && row_mark[r2] == shared_stamp {
-                nbrs.push((r2 as u32, vc ^ model.col_val_bits[cpos].rotate_left(11)));
-            }
-        }
-        *ops += deg as u64;
-    }
-    nbrs.sort_unstable();
-    hash_pairs_128(1, &nbrs).0
+fn pair_by_sig(
+    u_slice: &[BucketItem],
+    v_slice: &[BucketItem],
+    side: &mut SideMap,
+    mut sig_fn: impl FnMut(usize, bool) -> (u64, u64),
+) -> bool {
+    let mut uk: Vec<_> = u_slice
+        .iter()
+        .map(|&(_, _, id)| (sig_fn(id, true), id))
+        .collect();
+    let mut vk: Vec<_> = v_slice
+        .iter()
+        .map(|&(_, _, id)| (sig_fn(id, false), id))
+        .collect();
+    uk.sort_unstable();
+    vk.sort_unstable();
+    uk.iter()
+        .zip(&vk)
+        .all(|(&(ku, u), &(kv, v))| ku == kv && side.map(u, v))
 }
 
-fn propagate_row_pair(
+fn for_row_two_hop(
     model: &SymmetryModel,
-    col_color: &[u32],
-    r1: usize,
-    r2: usize,
+    r: usize,
+    ci: &[u32],
+    ops: &mut u64,
+    mut f: impl FnMut(u32, u64, u64),
+) {
+    if model.rows.deg(r) > 128 {
+        return;
+    }
+    let (rc, rv) = model.rows.slice(r);
+    for (&cu, &vc) in rc.iter().zip(rv) {
+        let (c, deg) = (cu as usize, model.cols.deg(cu as usize));
+        if (ci[c] == UNMAPPED || ci[c] == cu) && deg <= 32 {
+            let (cr, cv) = model.cols.slice(c);
+            for (&r2, &v2) in cr.iter().zip(cv) {
+                f(r2, vc, v2);
+            }
+            *ops += deg as u64;
+        }
+    }
+}
+
+fn match_tied_rows(
+    model: &SymmetryModel,
+    u_slice: &[BucketItem],
+    v_slice: &[BucketItem],
     ws: &mut InvolutionWork,
     ops: &mut u64,
 ) -> bool {
-    let (s1, e1) = (model.row_starts[r1], model.row_starts[r1 + 1]);
-    let (s2, e2) = (model.row_starts[r2], model.row_starts[r2 + 1]);
-    *ops += ((e1 - s1) as u64) + 1;
-    let Some((u_rem, v_rem)) = diff_sorted_incidence(
-        &model.row_cols[s1..e1],
-        &model.row_val_bits[s1..e1],
-        &model.row_cols[s2..e2],
-        &model.row_val_bits[s2..e2],
-        col_color,
-        |c| ws.map_col_pair(c, c),
-    ) else {
-        return false;
+    let two_hop = u_slice.len() <= 8_192 && *ops < MAX_SYM_OPS;
+    let shared = if two_hop {
+        let (s_ex, s_u, s_b) = (ws.next_stamp(), ws.next_stamp(), ws.next_stamp());
+        for &(_, _, r) in u_slice.iter().chain(v_slice) {
+            ws.row_mark[r] = s_ex;
+        }
+        let (ci, ri, rm) = (&ws.cols.img, &ws.rows.img, &mut ws.row_mark);
+        for &(_, _, r) in u_slice {
+            for_row_two_hop(model, r, ci, ops, |r2, _, _| {
+                let i = r2 as usize;
+                if rm[i] != s_ex && (ri[i] == UNMAPPED || ri[i] == r2) {
+                    rm[i] = s_u;
+                }
+            });
+        }
+        for &(_, _, r) in v_slice {
+            for_row_two_hop(model, r, ci, ops, |r2, _, _| {
+                if rm[r2 as usize] == s_u {
+                    rm[r2 as usize] = s_b;
+                }
+            });
+        }
+        s_b
+    } else {
+        0
     };
-
-    let (mut u_unm, mut v_unm) = (Vec::new(), Vec::new());
-    for (cc, vb, c) in u_rem {
-        if ws.col_img[c] == UNMAPPED {
-            u_unm.push((cc, vb, c));
-        } else if !model.row_has_col_val(r2, ws.col_img[c] as usize, vb) {
-            return false;
-        }
-    }
-    for (cc, vb, c) in v_rem {
-        if ws.col_img[c] == UNMAPPED {
-            v_unm.push((cc, vb, c));
-        } else if !model.row_has_col_val(r1, ws.col_img[c] as usize, vb) {
-            return false;
-        }
-    }
-    match_buckets(u_unm, v_unm, |su, sv| {
-        if su.len() == 1 {
-            ws.map_col_pair(su[0].2, sv[0].2)
+    let (mut buf, mut nbrs, ci, rm) = (Vec::new(), Vec::new(), &ws.cols.img, &ws.row_mark);
+    pair_by_sig(u_slice, v_slice, &mut ws.rows, |r, use_img| {
+        let h1 = mapped_sig(&model.rows, r, use_img, ci, &mut buf);
+        let h2 = if two_hop {
+            nbrs.clear();
+            for_row_two_hop(model, r, ci, ops, |r2, vc, cv| {
+                if r2 as usize != r && rm[r2 as usize] == shared {
+                    nbrs.push((r2, vc ^ cv.rotate_left(11)));
+                }
+            });
+            nbrs.sort_unstable();
+            hash_pairs_128(1, &nbrs).0
         } else {
-            match_tied_cols(model, su, sv, ws, ops)
-        }
+            0
+        };
+        (h1, h2)
     })
 }
 
 fn match_tied_cols(
     model: &SymmetryModel,
-    u_slice: &[(u32, u64, usize)],
-    v_slice: &[(u32, u64, usize)],
+    u_slice: &[BucketItem],
+    v_slice: &[BucketItem],
     ws: &mut InvolutionWork,
     ops: &mut u64,
 ) -> bool {
-    let k = u_slice.len();
-    let s_u = ws.next_stamp();
-    let s_both = ws.next_stamp();
+    let (s_u, s_b) = (ws.next_stamp(), ws.next_stamp());
     for &(_, _, c) in u_slice {
-        for &r_u32 in &model.col_rows[model.col_starts[c]..model.col_starts[c + 1]] {
-            let r = r_u32 as usize;
-            if ws.row_img[r] == UNMAPPED {
-                ws.row_mark[r] = s_u;
+        for &r in model.cols.slice(c).0 {
+            if ws.rows.img[r as usize] == UNMAPPED {
+                ws.row_mark[r as usize] = s_u;
             }
         }
-        *ops += (model.col_starts[c + 1] - model.col_starts[c]) as u64;
+        *ops += model.cols.deg(c) as u64;
     }
     for &(_, _, c) in v_slice {
-        for &r_u32 in &model.col_rows[model.col_starts[c]..model.col_starts[c + 1]] {
-            let r = r_u32 as usize;
-            if ws.row_mark[r] == s_u {
-                ws.row_mark[r] = s_both;
+        for &r in model.cols.slice(c).0 {
+            if ws.row_mark[r as usize] == s_u {
+                ws.row_mark[r as usize] = s_b;
             }
         }
-        *ops += (model.col_starts[c + 1] - model.col_starts[c]) as u64;
+        *ops += model.cols.deg(c) as u64;
     }
-
-    let mut buf: Vec<(u32, u64)> = Vec::new();
-    let mut u_keys: Vec<((u64, u64), usize)> = u_slice
-        .iter()
-        .map(|&(_, _, c)| (col_tie_sig(model, c, true, s_both, ws, &mut buf), c))
-        .collect();
-    let mut v_keys: Vec<((u64, u64), usize)> = v_slice
-        .iter()
-        .map(|&(_, _, c)| (col_tie_sig(model, c, false, s_both, ws, &mut buf), c))
-        .collect();
-    u_keys.sort_unstable();
-    v_keys.sort_unstable();
-    (0..k).all(|i| u_keys[i].0 == v_keys[i].0 && ws.map_col_pair(u_keys[i].1, v_keys[i].1))
+    let (mut buf, ri, rm) = (Vec::new(), &ws.rows.img, &ws.row_mark);
+    pair_by_sig(u_slice, v_slice, &mut ws.cols, |c, use_img| {
+        let h1 = mapped_sig(&model.cols, c, use_img, ri, &mut buf);
+        let (rows, vals) = model.cols.slice(c);
+        buf.clear();
+        buf.extend(
+            rows.iter()
+                .zip(vals)
+                .filter(|&(&r, _)| rm[r as usize] == s_b)
+                .map(|(&r, &v)| (r, v)),
+        );
+        buf.sort_unstable();
+        (h1, hash_pairs_128(1, &buf).0)
+    })
 }
 
-fn col_tie_sig(
-    model: &SymmetryModel,
-    c: usize,
-    use_img: bool,
-    shared_stamp: u32,
-    ws: &InvolutionWork,
-    buf: &mut Vec<(u32, u64)>,
-) -> (u64, u64) {
-    buf.clear();
-    for pos in model.col_starts[c]..model.col_starts[c + 1] {
-        let r = model.col_rows[pos] as usize;
-        let img = ws.row_img[r];
-        if img != UNMAPPED {
-            buf.push((
-                if use_img { img } else { r as u32 },
-                model.col_val_bits[pos],
-            ));
-        }
-    }
-    buf.sort_unstable();
-    let h_mapped = hash_pairs_128(0, buf).0;
+fn inv_pair_map(pairs: &[(u32, u32)]) -> BTreeMap<u32, u32> {
+    pairs.iter().flat_map(|&(u, v)| [(u, v), (v, u)]).collect()
+}
 
-    buf.clear();
-    for pos in model.col_starts[c]..model.col_starts[c + 1] {
-        let r = model.col_rows[pos] as usize;
-        if ws.row_mark[r] == shared_stamp {
-            buf.push((r as u32, model.col_val_bits[pos]));
+fn assemble_block_families(
+    model: &SymmetryModel,
+    invs: Vec<VerifiedInvolution>,
+) -> (Vec<BlockFamily>, Vec<VerifiedInvolution>) {
+    let mut by_len: BTreeMap<usize, Vec<VerifiedInvolution>> = BTreeMap::new();
+    for inv in invs {
+        by_len.entry(inv.col_pairs.len()).or_default().push(inv);
+    }
+    let (mut families, mut residuals) = (Vec::new(), Vec::new());
+    for (blen, grp) in by_len {
+        let (mut used, mut star) = (vec![false; grp.len()], Vec::new());
+        for i in 0..grp.len() {
+            if used[i] {
+                continue;
+            }
+            let supp_i: BTreeSet<u32> =
+                grp[i].col_pairs.iter().flat_map(|&(u, v)| [u, v]).collect();
+            let (mut cidx, mut center) = (vec![i], None::<BTreeSet<u32>>);
+            for (j, gj) in grp.iter().enumerate().skip(i + 1) {
+                if used[j] {
+                    continue;
+                }
+                let inter: BTreeSet<u32> = gj
+                    .col_pairs
+                    .iter()
+                    .flat_map(|&(u, v)| [u, v])
+                    .filter(|c| supp_i.contains(c))
+                    .collect();
+                if inter.len() == blen && center.as_ref().is_none_or(|c| *c == inter) {
+                    center.get_or_insert(inter);
+                    cidx.push(j);
+                }
+            }
+            let cluster: Vec<_> = cidx.iter().map(|&k| grp[k].clone()).collect();
+            if let Some(fam) = build_single_block_family(model, &cluster, center.as_ref())
+                && (fam.blocks.len() >= 3 || fam.num_packing_rows > 0)
+            {
+                for &k in &cidx {
+                    used[k] = true;
+                }
+                families.push(fam);
+            } else {
+                used[i] = true;
+                let has_bin = grp[i].col_pairs.iter().any(|&(u, v)| {
+                    model.is_free_binary(u as usize) && model.is_free_binary(v as usize)
+                });
+                if has_bin {
+                    star.push(grp[i].clone());
+                }
+            }
+        }
+        expand_star_conjugates(model, &star, &mut residuals);
+    }
+    families.sort_unstable_by_key(|f| {
+        Reverse((
+            f.num_packing_rows.min(f.blocks.len().saturating_sub(1)),
+            f.blocks.len(),
+            f.all_block_cols.len(),
+        ))
+    });
+    (families, residuals)
+}
+
+fn expand_star_conjugates(
+    model: &SymmetryModel,
+    star: &[VerifiedInvolution],
+    out: &mut Vec<VerifiedInvolution>,
+) {
+    let mut seen: BTreeSet<Vec<(u32, u32)>> = BTreeSet::new();
+    for inv in star {
+        if seen.insert(inv.col_pairs.clone()) {
+            out.push(inv.clone());
         }
     }
-    buf.sort_unstable();
-    (h_mapped, hash_pairs_128(1, buf).0)
+    let lim = star.len().min(12);
+    for a in 0..lim {
+        for b in (a + 1)..lim {
+            if out.len() >= 96 {
+                return;
+            }
+            let col_pairs = conjugate_pairs(&star[a].col_pairs, &star[b].col_pairs);
+            let row_pairs = conjugate_pairs(&star[a].row_pairs, &star[b].row_pairs);
+            if !col_pairs.is_empty()
+                && verify_involution(model, &col_pairs, &row_pairs)
+                && seen.insert(col_pairs.clone())
+            {
+                out.push(VerifiedInvolution {
+                    col_pairs,
+                    row_pairs,
+                });
+            }
+        }
+    }
+}
+
+fn conjugate_pairs(pa: &[(u32, u32)], pb: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let (ma, mb) = (inv_pair_map(pa), inv_pair_map(pb));
+    let get = |m: &BTreeMap<u32, u32>, x: u32| m.get(&x).copied().unwrap_or(x);
+    let dom: BTreeSet<u32> = ma.keys().chain(mb.keys()).copied().collect();
+    dom.into_iter()
+        .filter_map(|x| {
+            let y = get(&ma, get(&mb, get(&ma, x)));
+            (x < y).then_some((x, y))
+        })
+        .collect()
+}
+
+fn build_single_block_family(
+    model: &SymmetryModel,
+    invs: &[VerifiedInvolution],
+    center: Option<&BTreeSet<u32>>,
+) -> Option<BlockFamily> {
+    let block0: Vec<u32> = center.map_or_else(
+        || invs[0].col_pairs.iter().map(|&(u, _)| u).collect(),
+        |s| s.iter().copied().collect(),
+    );
+    if block0.is_empty() {
+        return None;
+    }
+    let (mut seen, mut full_blocks) = (
+        block0.iter().copied().collect::<BTreeSet<_>>(),
+        vec![block0],
+    );
+    for inv in invs {
+        let map = inv_pair_map(&inv.col_pairs);
+        let blk: Option<Vec<u32>> = full_blocks[0]
+            .iter()
+            .map(|c0| map.get(c0).copied().filter(|&ck| seen.insert(ck)))
+            .collect();
+        full_blocks.push(blk?);
+    }
+    let bin_pos: Vec<usize> = (0..full_blocks[0].len())
+        .filter(|&t| {
+            full_blocks
+                .iter()
+                .all(|b| model.is_free_binary(b[t] as usize))
+        })
+        .collect();
+    if bin_pos.is_empty() {
+        return None;
+    }
+    let (ordered, num_packing_rows) = order_block_binary_rows(model, &full_blocks, &bin_pos);
+    let blocks = full_blocks
+        .iter()
+        .map(|fb| ordered.iter().map(|&t| fb[t]).collect())
+        .collect();
+    let all_block_cols = full_blocks.iter().flatten().copied().collect();
+    Some(BlockFamily {
+        blocks,
+        full_blocks,
+        all_block_cols,
+        num_packing_rows,
+        #[cfg(feature = "paranoia")]
+        star_involutions: invs.to_vec(),
+    })
+}
+
+#[cfg(feature = "paranoia")]
+pub(super) struct ParanoiaSymCtx<'a> {
+    pub(super) reduced: &'a MipProblem,
+    pub(super) root_lb: &'a [f64],
+    pub(super) root_ub: &'a [f64],
+    pub(super) x_red: &'a [f64],
+    pub(super) orig_obj: f64,
+    pub(super) tol: f64,
+}
+
+#[cfg(feature = "paranoia")]
+pub(super) fn verify_debug_sol_under_symmetries(
+    reduced: &MipProblem,
+    bounds: (&[f64], &[f64]),
+    paranoia: (&PresolveMap, &DebugSolution),
+    orbits: &[Vec<u32>],
+    structural: &StructuralSymmetries,
+) {
+    let ((root_lb, root_ub), (map, dbg)) = (bounds, paranoia);
+    let x_red = dbg.project(&map.reduced_to_orig).values;
+    let ctx = ParanoiaSymCtx {
+        reduced,
+        root_lb,
+        root_ub,
+        x_red: &x_red,
+        orig_obj: reduced.eval_obj(&x_red),
+        tol: dbg.tol,
+    };
+    for w in orbits.iter().flat_map(|o| o.windows(2)) {
+        verify_single_generator_on_debug_sol(&ctx, &[(w[0], w[1])], "interchangeable_orbit");
+    }
+    for inv in structural
+        .block_families
+        .iter()
+        .flat_map(|f| &f.star_involutions)
+    {
+        verify_single_generator_on_debug_sol(&ctx, &inv.col_pairs, "block_family_star_involution");
+    }
+    for inv in &structural.involutions {
+        verify_single_generator_on_debug_sol(&ctx, &inv.col_pairs, "general_involution");
+    }
+    for perm in &structural.ir_perms {
+        let mut xp = ctx.x_red.to_vec();
+        for &(u, v) in perm.col_moves() {
+            xp[v as usize] = ctx.x_red[u as usize];
+        }
+        check_permuted_debug_sol(&ctx, &xp, "ir_automorphism");
+    }
+}
+
+#[cfg(feature = "paranoia")]
+pub(super) fn verify_single_generator_on_debug_sol(
+    ctx: &ParanoiaSymCtx<'_>,
+    pairs: &[(u32, u32)],
+    label: &str,
+) {
+    let mut xp = ctx.x_red.to_vec();
+    for &(u, v) in pairs {
+        xp.swap(u as usize, v as usize);
+    }
+    check_permuted_debug_sol(ctx, &xp, label);
+}
+
+#[cfg(feature = "paranoia")]
+fn check_permuted_debug_sol(ctx: &ParanoiaSymCtx<'_>, x_perm: &[f64], label: &str) {
+    let perm_obj = ctx.reduced.eval_obj(x_perm);
+    let obj_tol = (ctx.tol * 10.0).max(1e-5) * (1.0 + ctx.orig_obj.abs());
+    assert!(
+        (perm_obj - ctx.orig_obj).abs() <= obj_tol,
+        "PARANOIA: symmetry {label} changed debug_sol objective: {} -> {perm_obj}",
+        ctx.orig_obj
+    );
+    for j in 0..ctx.reduced.num_vars() {
+        let (x, lo, hi) = (x_perm[j], ctx.root_lb[j], ctx.root_ub[j]);
+        assert!(
+            x + ctx.tol >= lo && x - ctx.tol <= hi,
+            "PARANOIA: symmetry {label} violated bound on col={j}: x_perm={x} not in [{lo}, {hi}]"
+        );
+    }
+    for (r_idx, row) in ctx.reduced.rows.iter().enumerate() {
+        if row.sense == crate::problem::RowSense::Free {
+            continue;
+        }
+        let act: f64 = row
+            .cols
+            .iter()
+            .zip(&row.vals)
+            .map(|(&c, &a)| a * x_perm[c.as_usize()])
+            .sum();
+        assert!(
+            !row.lhs.is_finite() || act + ctx.tol * 1.0_f64.max(row.lhs.abs()) >= row.lhs,
+            "PARANOIA: symmetry {label} violated row {r_idx} LHS: act={act} < {}",
+            row.lhs
+        );
+        assert!(
+            !row.rhs.is_finite() || act - ctx.tol * 1.0_f64.max(row.rhs.abs()) <= row.rhs,
+            "PARANOIA: symmetry {label} violated row {r_idx} RHS: act={act} > {}",
+            row.rhs
+        );
+    }
 }
