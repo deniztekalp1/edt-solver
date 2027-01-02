@@ -475,10 +475,12 @@ pub(crate) struct WoodburyData {
     pub(crate) d_col_starts: Vec<usize>,
     pub(crate) d_col_rows: Vec<usize>,
     pub(crate) d_col_vals: Vec<f64>,
-    pub(crate) u: Vec<f64>,
-    pub(crate) w: Vec<f64>,
+    pub(crate) u_scales: Vec<f64>,
     pub(crate) cap_l: Vec<f64>,
     pub(crate) cap_d: Vec<f64>,
+    pub(crate) tmp_rhs: Vec<f64>,
+    pub(crate) tmp_w: Vec<f64>,
+    pub(crate) z_buf: Vec<f64>,
     pub(crate) valid: bool,
 }
 
@@ -491,61 +493,87 @@ impl WoodburyData {
         d_col_vals: Vec<f64>,
     ) -> Self {
         let k = dense_cols.len();
+        let buf_m = if k > 0 { m } else { 0 };
         Self {
             dense_cols,
             d_col_starts,
             d_col_rows,
             d_col_vals,
-            u: vec![0.0; k * m],
-            w: vec![0.0; k * m],
+            u_scales: vec![0.0; k],
             cap_l: vec![0.0; k * k],
             cap_d: vec![1.0; k],
+            tmp_rhs: vec![0.0; buf_m],
+            tmp_w: vec![0.0; buf_m],
+            z_buf: vec![0.0; k],
             valid: false,
         }
     }
 
-    pub(crate) fn apply(&self, m: usize, out: &mut [f64]) {
-        if !self.valid || self.dense_cols.is_empty() {
+    pub(crate) fn scatter_u_col(&self, c: usize, dst: &mut [f64]) {
+        let s = self.u_scales[c];
+        if s == 0.0 {
             return;
         }
-        let k = self.dense_cols.len();
-        let mut z = vec![0.0_f64; k];
-        for (c, zc) in z.iter_mut().enumerate() {
-            let col_u = &self.u[c * m..(c + 1) * m];
-            let mut dot = 0.0_f64;
-            for r in 0..m {
-                dot += col_u[r] * out[r];
-            }
-            *zc = dot;
-        }
-        dense_ldl_solve(k, &self.cap_l, &self.cap_d, &mut z);
-        for (c, &zc) in z.iter().enumerate() {
-            if zc != 0.0 {
-                let col_w = &self.w[c * m..(c + 1) * m];
-                for r in 0..m {
-                    out[r] -= col_w[r] * zc;
-                }
-            }
+        for pos in self.d_col_starts[c]..self.d_col_starts[c + 1] {
+            dst[self.d_col_rows[pos]] = s * self.d_col_vals[pos];
         }
     }
 
-    pub(crate) fn build_capacitance(&mut self, m: usize) -> Result<(), CholeskyError> {
-        let k = self.dense_cols.len();
-        self.cap_l.fill(0.0);
-        for i in 0..k {
-            let ui = &self.u[i * m..(i + 1) * m];
-            for j in 0..=i {
-                let wj = &self.w[j * m..(j + 1) * m];
-                let mut dot = if i == j { 1.0 } else { 0.0 };
-                for r in 0..m {
-                    dot += ui[r] * wj[r];
-                }
-                self.cap_l[i * k + j] = dot;
-            }
+    pub(crate) fn clear_u_col(&self, c: usize, dst: &mut [f64]) {
+        for pos in self.d_col_starts[c]..self.d_col_starts[c + 1] {
+            dst[self.d_col_rows[pos]] = 0.0;
         }
+    }
+
+    pub(crate) fn dot_u_col(&self, c: usize, vec: &[f64]) -> f64 {
+        let s = self.u_scales[c];
+        if s == 0.0 {
+            return 0.0;
+        }
+        let mut dot = 0.0_f64;
+        for pos in self.d_col_starts[c]..self.d_col_starts[c + 1] {
+            dot = fmadd(self.d_col_vals[pos], vec[self.d_col_rows[pos]], dot);
+        }
+        s * dot
+    }
+
+    pub(crate) fn record_cap_column(&mut self, j: usize, w_col: &[f64]) {
+        let k = self.dense_cols.len();
+        for i in j..k {
+            let dot = self.dot_u_col(i, w_col);
+            self.cap_l[i * k + j] = if i == j { 1.0 + dot } else { dot };
+        }
+    }
+
+    pub(crate) fn factor_capacitance(&mut self) -> Result<(), CholeskyError> {
+        let k = self.dense_cols.len();
         dense_ldl_factor(k, &mut self.cap_l, &mut self.cap_d)?;
         self.valid = true;
         Ok(())
+    }
+
+    pub(crate) fn compute_u_z(&mut self, x: &[f64], u_z: &mut [f64]) -> bool {
+        if !self.valid || self.dense_cols.is_empty() {
+            return false;
+        }
+        let k = self.dense_cols.len();
+        for c in 0..k {
+            self.z_buf[c] = self.dot_u_col(c, x);
+        }
+        dense_ldl_solve(k, &self.cap_l, &self.cap_d, &mut self.z_buf);
+        u_z.fill(0.0);
+        let mut any_nz = false;
+        for c in 0..k {
+            let sc = self.u_scales[c] * self.z_buf[c];
+            if sc != 0.0 {
+                any_nz = true;
+                for pos in self.d_col_starts[c]..self.d_col_starts[c + 1] {
+                    let r = self.d_col_rows[pos];
+                    u_z[r] = fmadd(sc, self.d_col_vals[pos], u_z[r]);
+                }
+            }
+        }
+        any_nz
     }
 }
 

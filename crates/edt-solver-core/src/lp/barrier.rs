@@ -112,6 +112,7 @@ pub struct BarrierOutput {
     pub status: BarrierStatus,
     pub point: Option<BarrierPoint>,
     pub iters: u32,
+    pub factor_nnz: usize,
     pub primal_rel_err: f64,
     pub dual_rel_err: f64,
     pub gap_rel_err: f64,
@@ -631,7 +632,7 @@ impl<'a> BarrierEngine<'a> {
 pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
     let model = ScaledLpModel::from_lp_with_scaling(lp, config.use_scaling);
     let Some(std_lp) = StdFormLp::from_scaled(&model) else {
-        return fail_output(BarrierStatus::NumericalError, 0);
+        return fail_output(BarrierStatus::NumericalError, 0, 0);
     };
     run_barrier_loop(
         lp,
@@ -654,14 +655,14 @@ pub fn solve_barrier(lp: &LpProblem, config: &BarrierConfig) -> BarrierOutput {
 #[must_use]
 pub fn solve_barrier_central_point(lp: &LpProblem, config: &CentralBarrierConfig) -> BarrierOutput {
     if lp.num_rows == 0 || lp.num_cols == 0 || lp.trivially_infeasible {
-        return fail_output(BarrierStatus::NumericalError, 0);
+        return fail_output(BarrierStatus::NumericalError, 0, 0);
     }
     if config.budget.is_stopped() {
-        return fail_output(BarrierStatus::TimeLimit, 0);
+        return fail_output(BarrierStatus::TimeLimit, 0, 0);
     }
     let model = ScaledLpModel::from_lp_with_scaling(lp, config.use_scaling);
     let Some(std_lp) = StdFormLp::from_scaled(&model) else {
-        return fail_output(BarrierStatus::NumericalError, 0);
+        return fail_output(BarrierStatus::NumericalError, 0, 0);
     };
     let cost = match SparseCholesky::estimate_normal_eq_cost(
         std_lp.m,
@@ -670,17 +671,19 @@ pub fn solve_barrier_central_point(lp: &LpProblem, config: &CentralBarrierConfig
         config.max_factor_nnz,
     ) {
         Ok(c) => c,
-        Err(CholeskyError::FactorTooLarge) => return fail_output(BarrierStatus::FactorTooLarge, 0),
-        Err(_) => return fail_output(BarrierStatus::NumericalError, 0),
+        Err(CholeskyError::FactorTooLarge) => {
+            return fail_output(BarrierStatus::FactorTooLarge, 0, 0);
+        }
+        Err(_) => return fail_output(BarrierStatus::NumericalError, 0, 0),
     };
     if cost.l_nnz > config.max_factor_nnz
         || cost.est_flops > config.max_factor_flops
         || cost.dense_cols > config.max_dense_cols
     {
-        return fail_output(BarrierStatus::FactorTooLarge, 0);
+        return fail_output(BarrierStatus::FactorTooLarge, 0, cost.l_nnz);
     }
     if config.budget.is_stopped() {
-        return fail_output(BarrierStatus::TimeLimit, 0);
+        return fail_output(BarrierStatus::TimeLimit, 0, cost.l_nnz);
     }
     run_barrier_loop(
         lp,
@@ -715,8 +718,9 @@ fn run_barrier_loop(
 ) -> BarrierOutput {
     let mut eng = match BarrierEngine::init(std_lp, params.max_factor_nnz) {
         Ok(e) => e,
-        Err(status) => return fail_output(status, 0),
+        Err(status) => return fail_output(status, 0, 0),
     };
+    let factor_nnz = eng.chol.factor_nnz();
 
     let mut best_err = f64::INFINITY;
     let mut best_xy: Option<(Vec<f64>, Vec<f64>, [f64; 3])> = None;
@@ -724,7 +728,15 @@ fn run_barrier_loop(
 
     for iter in 0..params.max_iters {
         if is_stopped(params.budget, params.cancel_flag) {
-            return finish_from_best(lp, model, std_lp, BarrierStatus::TimeLimit, iter, best_xy);
+            return finish_from_best(
+                lp,
+                model,
+                std_lp,
+                BarrierStatus::TimeLimit,
+                iter,
+                factor_nnz,
+                best_xy,
+            );
         }
         eng.compute_residuals();
         let max_err = eng.res.p_rel.max(eng.res.d_rel).max(eng.res.gap_rel);
@@ -735,6 +747,7 @@ fn run_barrier_loop(
                 std_lp,
                 BarrierStatus::NumericalError,
                 iter,
+                factor_nnz,
                 best_xy,
             );
         }
@@ -755,6 +768,7 @@ fn run_barrier_loop(
                 status: BarrierStatus::Optimal,
                 point: Some(std_lp.recover_point(lp, model, &eng.st.x, &eng.st.y)),
                 iters: iter,
+                factor_nnz,
                 primal_rel_err: eng.res.p_rel,
                 dual_rel_err: eng.res.d_rel,
                 gap_rel_err: eng.res.gap_rel,
@@ -767,6 +781,7 @@ fn run_barrier_loop(
                 std_lp,
                 BarrierStatus::NumericalError,
                 iter,
+                factor_nnz,
                 best_xy,
             );
         }
@@ -787,6 +802,7 @@ fn run_barrier_loop(
         std_lp,
         BarrierStatus::IterationLimit,
         params.max_iters,
+        factor_nnz,
         best_xy,
     )
 }
@@ -795,11 +811,12 @@ fn is_stopped(budget: Budget, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
     budget.is_stopped() || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
-fn fail_output(status: BarrierStatus, iters: u32) -> BarrierOutput {
+fn fail_output(status: BarrierStatus, iters: u32, factor_nnz: usize) -> BarrierOutput {
     BarrierOutput {
         status,
         point: None,
         iters,
+        factor_nnz,
         primal_rel_err: f64::INFINITY,
         dual_rel_err: f64::INFINITY,
         gap_rel_err: f64::INFINITY,
@@ -812,6 +829,7 @@ fn finish_from_best(
     std_lp: &StdFormLp,
     status: BarrierStatus,
     iters: u32,
+    factor_nnz: usize,
     best_xy: Option<(Vec<f64>, Vec<f64>, [f64; 3])>,
 ) -> BarrierOutput {
     match best_xy {
@@ -819,11 +837,12 @@ fn finish_from_best(
             status,
             point: Some(std_lp.recover_point(lp, model, &bx, &by)),
             iters,
+            factor_nnz,
             primal_rel_err: errs[0],
             dual_rel_err: errs[1],
             gap_rel_err: errs[2],
         },
-        None => fail_output(status, iters),
+        None => fail_output(status, iters, factor_nnz),
     }
 }
 

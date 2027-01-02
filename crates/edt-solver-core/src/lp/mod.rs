@@ -1,5 +1,6 @@
 //! Sparse Revised Dual Simplex LP engine with Ruiz equilibration and basis warm-starting.
 
+pub mod amd;
 pub mod barrier;
 pub mod basis_compact;
 pub mod cholesky;

@@ -1,16 +1,15 @@
-//! Sparse `L D L^T` Cholesky factorization for normal equations with MMD ordering,
-//! blocked dense-tail Schur complement, and Woodbury dense-column updates.
+//! Sparse `L D L^T` Cholesky factorization for normal equations with AMD ordering,
+//! blocked dense-tail Schur complement, and matrix-free Woodbury dense-column updates.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
+use crate::lp::amd::{order_amd, order_amd_bounded};
 use crate::lp::cholesky_dense::{
     DENSE_TAIL_MIN, DenseTail, WoodburyData, axpy_l_col, dense_block_flops, dot_l_col,
 };
 use crate::lp::csr_to_csc;
 
-pub const DEFAULT_MAX_FACTOR_NNZ: usize = 4_000_000;
-const MAX_DENSE_COLS: usize = 64;
+pub const DEFAULT_MAX_FACTOR_NNZ: usize = 20_000_000;
+const MAX_DENSE_COLS: usize = 1024;
+const MAX_FACTOR_BYTES: usize = 512 * 1024 * 1024;
 pub(crate) const MIN_DIAG_FLOOR: f64 = 1e-12;
 const NONE: usize = usize::MAX;
 
@@ -511,7 +510,20 @@ impl SparseCholesky {
     /// Solves `M x = rhs` including any Woodbury dense-column update.
     pub fn solve_woodbury(&mut self, rhs: &[f64], out: &mut [f64]) {
         self.solve_raw(rhs, out);
-        self.woodbury.apply(self.m, out);
+        if !self.woodbury.valid || self.woodbury.dense_cols.is_empty() {
+            return;
+        }
+        let mut u_z = std::mem::take(&mut self.woodbury.tmp_rhs);
+        let has_corr = self.woodbury.compute_u_z(out, &mut u_z);
+        if has_corr {
+            let mut corr = std::mem::take(&mut self.woodbury.tmp_w);
+            self.solve_raw(&u_z, &mut corr);
+            for (o, &c) in out.iter_mut().zip(&corr) {
+                *o -= c;
+            }
+            self.woodbury.tmp_w = corr;
+        }
+        self.woodbury.tmp_rhs = u_z;
     }
 
     /// Solves normal equations `M x = rhs` with conditional iterative refinement.
@@ -678,20 +690,26 @@ impl SparseCholesky {
 
     fn factor_woodbury(&mut self, theta: &[f64]) -> Result<(), CholeskyError> {
         let k = self.woodbury.dense_cols.len();
-        self.woodbury.u.fill(0.0);
-        let mut w_col = vec![0.0_f64; self.m];
         for c in 0..k {
-            let s = theta[self.woodbury.dense_cols[c]].max(0.0).sqrt();
-            let base = c * self.m;
-            for pos in self.woodbury.d_col_starts[c]..self.woodbury.d_col_starts[c + 1] {
-                self.woodbury.u[base + self.woodbury.d_col_rows[pos]] =
-                    s * self.woodbury.d_col_vals[pos];
-            }
-            let rhs = self.woodbury.u[base..base + self.m].to_vec();
-            self.solve_raw(&rhs, &mut w_col);
-            self.woodbury.w[base..base + self.m].copy_from_slice(&w_col);
+            self.woodbury.u_scales[c] = theta[self.woodbury.dense_cols[c]].max(0.0).sqrt();
         }
-        self.woodbury.build_capacitance(self.m)
+        self.woodbury.cap_l.fill(0.0);
+        let mut rhs = std::mem::take(&mut self.woodbury.tmp_rhs);
+        let mut w_col = std::mem::take(&mut self.woodbury.tmp_w);
+        rhs.fill(0.0);
+        for c in 0..k {
+            if self.woodbury.u_scales[c] == 0.0 {
+                self.woodbury.cap_l[c * k + c] = 1.0;
+                continue;
+            }
+            self.woodbury.scatter_u_col(c, &mut rhs);
+            self.solve_raw(&rhs, &mut w_col);
+            self.woodbury.clear_u_col(c, &mut rhs);
+            self.woodbury.record_cap_column(c, &w_col);
+        }
+        self.woodbury.tmp_rhs = rhs;
+        self.woodbury.tmp_w = w_col;
+        self.woodbury.factor_capacitance()
     }
 }
 
@@ -720,21 +738,21 @@ fn invert_perm(perm: &[usize]) -> Vec<usize> {
 
 fn mmd_work_cap(max_factor_nnz: usize) -> u64 {
     (max_factor_nnz as u64)
-        .saturating_mul(25)
-        .clamp(20_000_000, 120_000_000)
+        .saturating_mul(50)
+        .clamp(50_000_000, 1_000_000_000)
 }
 
 fn inf_norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()))
 }
 
-/// Computes a deterministic fill-reducing Minimum-Degree permutation via quotient-graph absorption.
+/// Computes a deterministic fill-reducing AMD permutation.
 #[must_use]
 pub fn order_mmd(m: usize, adj: &[Vec<usize>]) -> Vec<usize> {
-    order_mmd_bounded(m, adj, u64::MAX).unwrap_or_else(|_| (0..m).collect())
+    order_amd(m, adj)
 }
 
-/// Computes a deterministic Minimum-Degree permutation bounded by `work_cap` work units.
+/// Computes a deterministic AMD permutation bounded by `work_cap` work units.
 ///
 /// # Errors
 /// Returns [`CholeskyError::FactorTooLarge`] when ordering work exceeds `work_cap`
@@ -744,128 +762,7 @@ pub fn order_mmd_bounded(
     adj: &[Vec<usize>],
     work_cap: u64,
 ) -> Result<Vec<usize>, CholeskyError> {
-    if m == 0 {
-        return Ok(Vec::new());
-    }
-    let mut work = (m as u64).saturating_add(adj.iter().map(|v| v.len() as u64).sum::<u64>());
-    crate::work::add(work);
-    if work > work_cap || crate::work::stop_reached() {
-        return Err(CholeskyError::FactorTooLarge);
-    }
-
-    let mut eliminated = vec![false; m];
-    let mut var_adj: Vec<Vec<usize>> = adj.to_vec();
-    let mut var_elems: Vec<Vec<usize>> = vec![Vec::new(); m];
-    let mut elem_vars: Vec<Vec<usize>> = Vec::new();
-    let mut elem_absorbed: Vec<bool> = Vec::new();
-    let mut deg: Vec<usize> = adj.iter().map(Vec::len).collect();
-    let mut heap: BinaryHeap<Reverse<(usize, usize)>> = deg
-        .iter()
-        .enumerate()
-        .map(|(v, &d)| Reverse((d, v)))
-        .collect();
-    let (mut mark, mut stamp) = (vec![0u32; m], 0u32);
-    let (mut perm, mut pending_work) = (Vec::with_capacity(m), 0u64);
-
-    while perm.len() < m {
-        let Some(Reverse((d, u))) = heap.pop() else {
-            break;
-        };
-        if eliminated[u] || d != deg[u] {
-            continue;
-        }
-        eliminated[u] = true;
-        perm.push(u);
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            mark.fill(0);
-            stamp = 1;
-        }
-        mark[u] = stamp;
-
-        let mut reach = Vec::new();
-        for &w in &var_adj[u] {
-            if !eliminated[w] && mark[w] != stamp {
-                mark[w] = stamp;
-                reach.push(w);
-            }
-        }
-        pending_work = pending_work.saturating_add(var_adj[u].len() as u64 + 1);
-        var_adj[u].clear();
-        for &e in &var_elems[u] {
-            if elem_absorbed[e] {
-                continue;
-            }
-            elem_absorbed[e] = true;
-            pending_work = pending_work.saturating_add(elem_vars[e].len() as u64 + 1);
-            for &w in &elem_vars[e] {
-                if !eliminated[w] && mark[w] != stamp {
-                    mark[w] = stamp;
-                    reach.push(w);
-                }
-            }
-            elem_vars[e].clear();
-        }
-        var_elems[u].clear();
-        flush_mmd_work(&mut work, &mut pending_work, work_cap, false)?;
-
-        if reach.is_empty() {
-            continue;
-        }
-        let (e_new, r_len) = (elem_vars.len(), reach.len());
-        elem_vars.push(reach);
-        elem_absorbed.push(false);
-        let rem_nodes = m.saturating_sub(perm.len() + 1);
-
-        for idx in 0..r_len {
-            let w = elem_vars[e_new][idx];
-            pending_work =
-                pending_work.saturating_add((var_adj[w].len() + var_elems[w].len() + 2) as u64);
-            var_adj[w].retain(|&x| !eliminated[x] && mark[x] != stamp);
-            var_elems[w].retain(|&e| !elem_absorbed[e]);
-            var_elems[w].push(e_new);
-
-            let mut d_w = var_adj[w].len() + r_len.saturating_sub(1);
-            for &e in &var_elems[w] {
-                if e != e_new {
-                    d_w += elem_vars[e].len().saturating_sub(1);
-                }
-            }
-            pending_work = pending_work.saturating_add(var_elems[w].len() as u64);
-            d_w = d_w.min(rem_nodes);
-            if d_w != deg[w] {
-                deg[w] = d_w;
-                heap.push(Reverse((d_w, w)));
-            }
-            flush_mmd_work(&mut work, &mut pending_work, work_cap, false)?;
-        }
-    }
-    let _ = flush_mmd_work(&mut work, &mut pending_work, work_cap, true);
-    Ok(perm)
-}
-
-#[inline]
-fn flush_mmd_work(
-    work: &mut u64,
-    pending: &mut u64,
-    work_cap: u64,
-    force: bool,
-) -> Result<(), CholeskyError> {
-    if work.saturating_add(*pending) > work_cap {
-        crate::work::add(*pending);
-        *work = work.saturating_add(*pending);
-        *pending = 0;
-        return Err(CholeskyError::FactorTooLarge);
-    }
-    if force || *pending >= 4096 {
-        crate::work::add(*pending);
-        *work = work.saturating_add(*pending);
-        *pending = 0;
-        if crate::work::stop_reached() {
-            return Err(CholeskyError::FactorTooLarge);
-        }
-    }
-    Ok(())
+    order_amd_bounded(m, adj, work_cap)
 }
 
 fn split_dense_columns(m: usize, n_cols: usize, col_starts: &[usize]) -> (Vec<usize>, Vec<usize>) {
@@ -921,7 +818,7 @@ fn build_normal_adj(
     let (mut total_edges, edge_cap) = (0usize, max_factor_nnz.saturating_mul(2));
     let (mut work, work_cap) = (
         0u64,
-        (max_factor_nnz as u64).saturating_mul(40).max(40_000_000),
+        (max_factor_nnz as u64).saturating_mul(60).max(200_000_000),
     );
     for r in 0..m {
         mark[r] = r;
@@ -1028,6 +925,16 @@ fn symbolic_etree_and_counts(
         .rev()
         .take_while(|&j| col_counts[j] == m - 1 - j)
         .count();
+    let tail_nnz = dense_tail.saturating_mul(dense_tail.saturating_sub(1)) / 2;
+    let sparse_nnz = total_l_nnz.saturating_sub(tail_nnz);
+    let tail_bytes = dense_tail
+        .saturating_mul((dense_tail + 3) & !3)
+        .saturating_mul(size_of::<f64>());
+    let sparse_bytes = sparse_nnz.saturating_mul(size_of::<usize>() + size_of::<f64>());
+    if sparse_bytes.saturating_add(tail_bytes) > MAX_FACTOR_BYTES {
+        crate::work::add((m + total_l_nnz) as u64);
+        return Err(CholeskyError::FactorTooLarge);
+    }
     crate::work::add((m + total_l_nnz) as u64);
     Ok(SymbolicCounts {
         parent,
@@ -1603,6 +1510,76 @@ mod tests {
         let res_stop = order_mmd_bounded(m, &adj, u64::MAX);
         drop(session_stop);
         assert_eq!(res_stop, Err(CholeskyError::FactorTooLarge));
+    }
+
+    #[test]
+    fn sparse_ldl_matrix_free_woodbury_handles_many_dense_columns_accurately() {
+        let m = 128usize;
+        let (mut col_starts, mut col_rows, mut col_vals) = (vec![0usize], Vec::new(), Vec::new());
+        for i in 0..m {
+            col_rows.push(i);
+            col_vals.push(2.0);
+            if i + 1 < m {
+                col_rows.push(i + 1);
+                col_vals.push(-0.4);
+            }
+            col_starts.push(col_rows.len());
+        }
+        let n_dense = 96usize;
+        for d_idx in 0..n_dense {
+            for r in 0..m {
+                if (r + d_idx) % 2 == 0 {
+                    col_rows.push(r);
+                    col_vals.push(if (r + 3 * d_idx) % 5 == 0 {
+                        0.25
+                    } else {
+                        -0.15
+                    });
+                }
+            }
+            col_starts.push(col_rows.len());
+        }
+        let n = col_starts.len() - 1;
+        let theta: Vec<f64> = (0..n)
+            .map(|j| {
+                if j == m + 5 {
+                    0.0
+                } else {
+                    0.8 + 0.01 * (j % 11) as f64
+                }
+            })
+            .collect();
+        let (diag_extra, reg_d) = (vec![0.5; m], 1e-12);
+
+        let chol = SparseCholesky::symbolic_normal_eq(
+            m,
+            &col_starts,
+            &col_rows,
+            &col_vals,
+            DEFAULT_MAX_FACTOR_NNZ,
+        );
+        assert!(chol.is_ok());
+        if let Ok(mut c) = chol {
+            assert_eq!(c.dense_col_count(), n_dense);
+            let view = NormalEqView {
+                col_starts: &col_starts,
+                col_rows: &col_rows,
+                col_vals: &col_vals,
+                theta: &theta,
+                diag_extra: &diag_extra,
+                reg_d,
+            };
+            assert!(c.factor_normal_eq(&theta, &diag_extra, reg_d).is_ok());
+            let rhs: Vec<f64> = (0..m).map(|i| ((i as f64) * 0.21).cos()).collect();
+            let mut x = vec![0.0; m];
+            c.solve_normal_eq(&view, &rhs, &mut x);
+            let err = matvec_normal(m, &view, &x)
+                .iter()
+                .zip(&rhs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(err < 1e-10, "many-dense-col woodbury residual: {err:e}");
+        }
     }
 
     #[test]
