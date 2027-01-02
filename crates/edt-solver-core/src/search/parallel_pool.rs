@@ -184,7 +184,7 @@ pub(super) struct RoundParams {
     pub(super) max_plunge_nodes: usize,
 }
 
-pub(super) type StepNodeMeta = Option<crate::search::types::BranchOrigin>;
+pub(super) type StepNodeMeta = Option<crate::search::types::PseudocostOrigin>;
 
 pub(super) enum OptimalStepOutcome {
     LeafUnresolved(f64),
@@ -216,6 +216,7 @@ pub(super) enum SlotStepKind {
     },
     UnresolvedNumerical {
         node: SearchNode,
+        status: crate::lp::LpStatus,
         fallback_branch: Option<(usize, f64)>,
     },
     Optimal {
@@ -230,6 +231,8 @@ pub(super) enum SlotStepKind {
 pub(super) struct SlotStep {
     pub(super) depth: u32,
     pub(super) iters: u64,
+    pub(super) lp_work: u64,
+    pub(super) branch_origin: crate::search::types::BranchOrigin,
     pub(super) recovered: bool,
     pub(super) extra_lp_tel: Option<LpTelemetry>,
     pub(super) kind: SlotStepKind,

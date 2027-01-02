@@ -556,7 +556,7 @@ impl DualSimplexSolver {
                 .last_cutoff_refactor_iter
                 .is_none_or(|prev| self.meta.iters.saturating_sub(prev) >= 64)
         {
-            self.refactorize_and_recompute(false, RefactorCause::Certificate);
+            self.refactorize_and_recompute(false, RefactorCause::DualCutoffVerify);
             ctx.last_cutoff_refactor_iter = Some(self.meta.iters);
             ctx.cur_obj = self.current_min_obj();
             if self.max_dual_infeas() <= self.dual_tol() * 10.0
@@ -595,7 +595,7 @@ impl DualSimplexSolver {
                 self.recompute_duals();
             }
         } else {
-            self.refactorize_and_recompute(false, RefactorCause::Certificate);
+            self.refactorize_and_recompute(false, RefactorCause::Unperturb);
         }
         let dual_tol = self.dual_tol();
         let primal_feas = self.select_leaving_row(false).is_none();
@@ -693,7 +693,7 @@ impl DualSimplexSolver {
                 && self.max_dual_infeas() <= self.dual_tol() * 10.0
                 && (is_probe || self.max_primal_row_residual() <= MAX_CLEAN_PRIMAL_RESIDUAL);
             if !fast_ok {
-                self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                self.refactorize_and_recompute(false, RefactorCause::SimplexVerify);
                 ctx.cur_obj = self.current_min_obj();
                 if self.select_leaving_row(false).is_some() {
                     self.record_recompute_excl(t_opt, fac_b, rec_b);
@@ -736,13 +736,13 @@ impl DualSimplexSolver {
             return Some(PhaseResult::Infeasible);
         }
         if self.factor.num_etas() > 0 {
-            self.refactorize_and_recompute(false, RefactorCause::Certificate);
+            self.refactorize_and_recompute(false, RefactorCause::FarkasVerify);
             ctx.cur_obj = self.current_min_obj();
             self.record_recompute_excl(t_farkas, fac_b, rec_b);
             return None;
         }
         if ctx.perturbed {
-            self.unperturb_and_refactor(ctx, RefactorCause::Certificate, saved_cost);
+            self.unperturb_and_refactor(ctx, RefactorCause::Unperturb, saved_cost);
             self.record_recompute_excl(t_farkas, fac_b, rec_b);
             return None;
         }

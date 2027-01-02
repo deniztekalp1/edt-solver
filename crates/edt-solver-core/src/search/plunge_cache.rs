@@ -405,6 +405,7 @@ mod tests {
             bound_changes,
             basis: None,
             origin: None,
+            branch_origin: crate::search::types::BranchOrigin::Standard,
         }
     }
 
@@ -520,6 +521,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         }
     }
 

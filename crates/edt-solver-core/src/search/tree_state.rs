@@ -1,8 +1,12 @@
 use crate::budget::Budget;
 use crate::index::NodeId;
-use crate::lp::{Basis, LpConfig, LpProblem, LpSolution, NodeBasis};
+use crate::lp::{Basis, LpConfig, LpProblem, LpSolution, LpStatus, NodeBasis};
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
+use crate::replay::{
+    BasisStatusSnapshot, LnsProblemSnapshot, LnsStateSnapshot, LpMatrixSnapshot,
+    NumericalNodeSnapshot, REPLAY_SCHEMA_VERSION,
+};
 use crate::search::MAX_PLUNGE_DEPTH;
 use crate::search::conflict::{
     ConflictModel, FarkasLearnResult, learn_conflict_from_node, learn_farkas_conflict,
@@ -11,7 +15,7 @@ use crate::search::conflict::{UipLearnResult, analyze_fbbt_uip_conflict};
 use crate::search::leaf::{paranoia_assert_node_not_pruned, paranoia_check_node_bounds};
 use crate::search::tree_cuts::{record_basis_migration_tel, resolve_node_basis_for_epoch};
 use crate::search::types::gap_closed;
-use crate::search::types::{BoundChange, Pseudocosts, SearchNode, apply_node_bounds};
+use crate::search::types::{BoundChange, BranchOrigin, Pseudocosts, SearchNode, apply_node_bounds};
 use crate::search::{
     BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_NUM_ERR_BRANCHES, MAX_UNRESOLVED_NODES, TreeEnv, TreeState,
 };
@@ -293,6 +297,7 @@ impl TreeState<'_, '_> {
         objs: (f64, f64),
         basis: Option<Arc<Basis>>,
         bound_changes: BoundChain,
+        branch_origin: BranchOrigin,
     ) -> SearchNode {
         let active_cuts = Arc::clone(&self.cuts.lp_epoch.active_cuts);
         let child = SearchNode {
@@ -303,6 +308,7 @@ impl TreeState<'_, '_> {
             bound_changes,
             basis: basis.map(|b| NodeBasis::full(b, active_cuts)),
             origin: None,
+            branch_origin,
         };
         self.ctrl.next_node_id += 1;
         child
@@ -432,6 +438,99 @@ impl TreeState<'_, '_> {
         false
     }
 
+    pub(super) fn maybe_capture_lns_snapshot(
+        &mut self,
+        env: &TreeEnv<'_>,
+        node_id: NodeId,
+        depth: u32,
+        node_safe_min_dual: f64,
+        lp_primal: &[f64],
+    ) {
+        if self.ctrl.capture_flags.lns_written {
+            return;
+        }
+        let Some(path) = env.config.capture.lns_snapshot.as_deref() else {
+            return;
+        };
+        let (Some(inc_orig_sol), Some(inc_obj)) = (self.inc.orig_sol(), self.inc.orig_obj()) else {
+            return;
+        };
+        let incumbent_primal: Vec<f64> = self
+            .model
+            .map
+            .reduced_to_orig
+            .iter()
+            .map(|&orig_j| inc_orig_sol.get(orig_j).copied().unwrap_or(0.0))
+            .collect();
+        let snap = LnsStateSnapshot {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            problem: LnsProblemSnapshot::from_mip(
+                &self.model.reduced,
+                Some(&self.model.root_lb),
+                Some(&self.model.root_ub),
+            ),
+            incumbent_primal,
+            incumbent_obj: inc_obj,
+            lp_primal: lp_primal.to_vec(),
+            dual_bound: self.lp().to_orig_obj(node_safe_min_dual),
+            cutoff: self.inc.min_obj().map(|m| self.lp().to_orig_obj(m)),
+            node_id: node_id.0,
+            depth,
+            seed: env.config.seed,
+        };
+        let _ = snap.save_json(path);
+        self.ctrl.capture_flags.lns_written = true;
+    }
+
+    pub(super) fn maybe_capture_num_fail_snapshot(
+        &mut self,
+        env: &TreeEnv<'_>,
+        node: &SearchNode,
+        from_node_chain: bool,
+        status: LpStatus,
+    ) {
+        if status != LpStatus::NumericalError || self.ctrl.capture_flags.num_fail_written {
+            return;
+        }
+        let Some(path) = env.config.capture.num_fail_snapshot.as_deref() else {
+            return;
+        };
+        if from_node_chain {
+            node.bound_changes
+                .materialize_into(&mut self.buf.node_changes_buf);
+            let _ = apply_node_bounds(
+                &self.model.root_lb,
+                &self.model.root_ub,
+                &self.buf.node_changes_buf,
+                &mut self.buf.node_lb,
+                &mut self.buf.node_ub,
+            );
+        }
+        let (warm_ref, _) = resolve_node_basis_for_epoch(
+            node.basis.as_ref(),
+            self.cuts.root_basis.as_deref(),
+            true,
+            &self.cuts.lp_epoch,
+            &mut self.buf.basis_unpack_buf,
+        );
+        let lp = &self.cuts.lp_epoch.lp;
+        let warm_basis =
+            warm_ref.map(|b| BasisStatusSnapshot::from_basis(b, lp.num_cols, lp.num_rows));
+        let snap = NumericalNodeSnapshot {
+            schema_version: REPLAY_SCHEMA_VERSION,
+            lp: LpMatrixSnapshot::from_lp(lp),
+            node_col_lb: self.buf.node_lb.clone(),
+            node_col_ub: self.buf.node_ub.clone(),
+            warm_basis,
+            node_id: node.id.0,
+            depth: node.depth,
+            parent_dual_bound: node.dual_bound,
+            failure_status: format!("{status:?}"),
+        };
+        let _ = snap.save_json(path);
+        self.ctrl.capture_flags.num_fail_written = true;
+    }
+
     pub(super) fn handle_numerical_error_node(
         &mut self,
         node: SearchNode,
@@ -458,6 +557,7 @@ impl TreeState<'_, '_> {
                 }),
                 basis: None,
                 origin: None,
+                branch_origin: BranchOrigin::Standard,
             };
             let left = make_child(self.ctrl.next_node_id, false, split);
             self.ctrl.next_node_id += 1;

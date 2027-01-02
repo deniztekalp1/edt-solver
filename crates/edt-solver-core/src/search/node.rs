@@ -189,7 +189,11 @@ fn dispatch_serial_lp_result(
             st.ctrl.stop_reason = serial_lp_stop_reason(env.budget, st.metrics.lp_iters, status);
             LoopControl::Break
         }
-        NodeLpOutcome::UnresolvedNumerical { fallback_branch } => {
+        NodeLpOutcome::UnresolvedNumerical {
+            status,
+            fallback_branch,
+        } => {
+            st.maybe_capture_num_fail_snapshot(env, &node, false, status);
             st.exec.plunge_mut().steps = 0;
             if st.handle_numerical_error_node(node, fallback_branch) {
                 LoopControl::Break
@@ -425,6 +429,10 @@ fn process_optimal_serial_node(
     }
     node_safe_min_dual = clamp_cutoff_dual(node_safe_min_dual, cutoff_dep, st.inc.min_obj());
 
+    if lp_sol.status == LpStatus::Optimal {
+        st.maybe_capture_lns_snapshot(env, node.id, node.depth, node_safe_min_dual, &lp_sol.primal);
+    }
+
     if env.config.enable_heuristics {
         let pruned = run_serial_node_heuristics(env, st, node.id, node_safe_min_dual, &lp_sol);
         st.fathom_unresolved_nodes();
@@ -543,6 +551,7 @@ fn apply_serial_branch_decision(
             down_cert_dual,
             up_cert_dual,
             extra_deductions,
+            origin,
         } => {
             let Some(sb_mutated) = st.apply_sb_deductions_or_prune(
                 env,
@@ -564,6 +573,7 @@ fn apply_serial_branch_decision(
                 basis: &child_basis,
                 active_cuts: &active_cuts,
                 record_pseudocost: !ctx.cut_free_fallback,
+                branch_origin: origin,
             };
             push_serial_branch_children(
                 env,

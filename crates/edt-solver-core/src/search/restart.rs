@@ -20,7 +20,7 @@ pub(super) use crate::search::tree_state::{
     NodeSelectionMode, max_plunge_depth_for_mode, pop_adaptive_serial_node,
     push_adaptive_single_child, select_node_mode, within_best_bound_frontier,
 };
-use crate::search::types::{BoundChange, BranchParentMeta, make_branch_children};
+use crate::search::types::{BoundChange, BranchOrigin, BranchParentMeta, make_branch_children};
 use crate::search::{BOUND_TOL, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
@@ -241,8 +241,7 @@ pub(super) fn execute_search_restart(env: &TreeEnv<'_>, st: &mut TreeState<'_, '
     st.ctrl.pruned_tree_weight = 0.0;
     push_domain_fixed_child(
         st,
-        None,
-        0,
+        (None, 0, BranchOrigin::Standard),
         (st.br.root_min_dual, st.br.root_min_dual),
         st.cuts.root_basis.clone(),
         BoundChain::empty(),
@@ -346,6 +345,7 @@ fn push_root_branch_pair(
     root_primal: &[f64],
     root_basis: &Arc<Basis>,
     objs: (f64, Option<f64>, Option<f64>),
+    branch_origin: BranchOrigin,
 ) {
     let (root_min_obj, down_cert_dual, up_cert_dual) = objs;
     let active_cuts = Arc::clone(&st.cuts.lp_epoch.active_cuts);
@@ -359,6 +359,7 @@ fn push_root_branch_pair(
         basis: root_basis,
         active_cuts: &active_cuts,
         record_pseudocost: true,
+        branch_origin,
     };
     let (mut left, mut right) = make_branch_children(
         &meta,
@@ -433,6 +434,7 @@ pub(super) fn seed_root_children(
             down_cert_dual,
             up_cert_dual,
             extra_deductions,
+            origin,
         } => {
             if !apply_root_sb_deductions(env, st, &extra_deductions, dbg_in_root) {
                 return false;
@@ -444,6 +446,7 @@ pub(super) fn seed_root_children(
                 root_primal,
                 root_basis,
                 (root_min_obj, down_cert_dual, up_cert_dual),
+                origin,
             );
             true
         }
@@ -471,8 +474,7 @@ pub(super) fn seed_root_children(
             st.record_pruned_node_weight(1);
             push_domain_fixed_child(
                 st,
-                Some(NodeId(0)),
-                1,
+                (Some(NodeId(0)), 1, BranchOrigin::StrongBranch),
                 (root_min_obj, child_dual),
                 Some(Arc::clone(root_basis)),
                 BoundChain::from_vec(vec![BoundChange {
@@ -548,14 +550,21 @@ pub(super) fn push_serial_branch_children(
 /// Pushes a single child (or restarted root) via adaptive plunging or directly onto `open_nodes`.
 pub(super) fn push_domain_fixed_child(
     st: &mut TreeState<'_, '_>,
-    parent_id: Option<NodeId>,
-    child_depth: u32,
+    node_meta: (Option<NodeId>, u32, BranchOrigin),
     objs: (f64, f64),
     basis: Option<Arc<Basis>>,
     bound_changes: BoundChain,
     use_plunge: bool,
 ) {
-    let child = st.make_domain_fixed_child(parent_id, child_depth, objs, basis, bound_changes);
+    let (parent_id, child_depth, branch_origin) = node_meta;
+    let child = st.make_domain_fixed_child(
+        parent_id,
+        child_depth,
+        objs,
+        basis,
+        bound_changes,
+        branch_origin,
+    );
     if use_plunge {
         push_adaptive_single_child(st, child);
     } else {
@@ -842,6 +851,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,

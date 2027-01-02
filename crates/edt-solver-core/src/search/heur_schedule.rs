@@ -616,7 +616,9 @@ fn run_submip_bnb(
         role: crate::search::SearchRole::SubMip,
         toggles: req.toggles.without_tree_cuts(),
         lp_method: crate::lp::LpMethod::DualSimplex,
+        lp_dualize: crate::lp::DualizePolicy::Auto,
         initial_primal_cutoff: req.primal_cutoff,
+        capture: crate::replay::SnapshotCaptureConfig::default(),
     };
     let sub_out = run_branch_and_bound(sub_prob, &sub_cfg, None, sub_budget, Vec::new(), None);
     *lp_iters += sub_out.lp_iters;
@@ -796,6 +798,7 @@ pub(in crate::search) fn maybe_run_parallel_rins(env: &TreeEnv<'_>, st: &mut Tre
     if r_sol.status != LpStatus::Optimal || env.budget.lp_iters_exceeded(st.metrics.lp_iters) {
         return;
     }
+    st.maybe_capture_lns_snapshot(env, top.id, top.depth, top.dual_bound, &r_sol.primal);
     let rins_budget = match env.budget.lp_iter_limit() {
         Some(lim) => {
             let rem_iters = lim.saturating_sub(st.metrics.lp_iters);

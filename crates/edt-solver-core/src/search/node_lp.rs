@@ -12,7 +12,9 @@ use crate::search::tree_cuts::{
     LpEpochData, record_basis_migration_tel, resolve_node_basis_for_epoch, try_cut_free_fallback,
 };
 use crate::search::tree_state::{BoundChain, select_numerr_fallback_branch_var};
-use crate::search::types::{BoundChange, Pseudocosts, SearchNode, node_safe_dual, to_min_obj};
+use crate::search::types::{
+    BoundChange, BranchOrigin, Pseudocosts, SearchNode, node_safe_dual, to_min_obj,
+};
 use crate::search::{LoopControl, TreeEnv, TreeState};
 use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry, SolveStatus};
 use std::sync::Arc;
@@ -46,9 +48,11 @@ pub(super) fn solve_epoch_node_lp(
         epoch,
         basis_unpack_buf,
     );
-    let lp_out = solve_node_lp_with_retry(
+    let mut lp_out = solve_node_lp_with_retry(
         lp_solver, &epoch.lp, bounds, warm_basis, lp_cfg, budget, true,
     );
+    let (_, lp_work) = lp_mark.elapsed();
+    lp_out.lp_work = lp_work;
     record_basis_migration_tel(
         epoch_tel,
         resolve_kind,
@@ -70,6 +74,7 @@ pub(super) enum NodeLpOutcome {
         status: LpStatus,
     },
     UnresolvedNumerical {
+        status: LpStatus,
         fallback_branch: Option<(usize, f64)>,
     },
     Optimal(Box<LpSolution>),
@@ -97,10 +102,14 @@ pub(super) fn classify_node_lp_status(
         LpStatus::IterationLimit if iter_limit_is_budget => NodeLpOutcome::Incomplete {
             status: LpStatus::IterationLimit,
         },
-        LpStatus::IterationLimit | LpStatus::Unbounded => NodeLpOutcome::UnresolvedNumerical {
-            fallback_branch: None,
-        },
+        status @ (LpStatus::IterationLimit | LpStatus::Unbounded) => {
+            NodeLpOutcome::UnresolvedNumerical {
+                status,
+                fallback_branch: None,
+            }
+        }
         LpStatus::NumericalError => NodeLpOutcome::UnresolvedNumerical {
+            status: LpStatus::NumericalError,
             fallback_branch: select_numerr_fallback_branch_var(int_vars, lp, bounds, pseudocosts),
         },
         LpStatus::DualCutoff | LpStatus::Optimal => NodeLpOutcome::Optimal(Box::new(lp_sol)),
@@ -160,6 +169,7 @@ pub(super) fn resolve_node_integral_leaf(
 pub(super) struct NodeLpOut {
     pub(super) sol: LpSolution,
     pub(super) iters: u64,
+    pub(super) lp_work: u64,
     pub(super) recovered: bool,
     pub(super) cut_free_fallback: bool,
     pub(super) extra_tel: Option<LpTelemetry>,
@@ -220,6 +230,7 @@ pub(super) fn solve_node_lp_with_retry(
         return NodeLpOut {
             sol: lp_sol,
             iters,
+            lp_work: 0,
             recovered: false,
             cut_free_fallback,
             extra_tel,
@@ -277,6 +288,7 @@ pub(super) fn solve_node_lp_with_retry(
     NodeLpOut {
         sol: lp_sol,
         iters,
+        lp_work: 0,
         recovered,
         cut_free_fallback,
         extra_tel,
@@ -303,6 +315,11 @@ pub(super) fn solve_serial_node_lp(
         ),
     );
     st.metrics.lp_iters += lp_out.iters;
+    if node.branch_origin == BranchOrigin::StrongBranch {
+        let sb = &mut st.metrics.telemetry.search.sb_economics;
+        sb.child_lp_work = sb.child_lp_work.saturating_add(lp_out.lp_work);
+        sb.child_lp_iters = sb.child_lp_iters.saturating_add(lp_out.iters);
+    }
     if let Some(tel) = lp_out.extra_tel {
         st.metrics.telemetry.lp.merge(&tel);
     }
@@ -393,8 +410,7 @@ pub(super) fn push_serial_domain_fixed(
     extra_delta.push(fix_bc);
     push_domain_fixed_child(
         st,
-        Some(node_id),
-        depth + 1,
+        (Some(node_id), depth + 1, BranchOrigin::StrongBranch),
         (node_lp_min_obj, child_dual),
         Some(child_basis),
         parent_chain.extend_with(extra_delta),

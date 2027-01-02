@@ -6,7 +6,7 @@ mod metrics;
 use crate::budget::{Budget, Timer, is_interrupted};
 use crate::cuts::CutConfig;
 use crate::index::NodeId;
-use crate::lp::LpMethod;
+use crate::lp::{DualizePolicy, LpMethod};
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveOutcome, presolve_mip_with_options};
 use crate::problem::MipProblem;
@@ -14,6 +14,7 @@ use crate::profiler::ProfileMark;
 use crate::reformulate::lattice::{
     ScaledSearchModels, compute_box_dual_bound, finalize_search_outcome,
 };
+use crate::replay::SnapshotCaptureConfig;
 use crate::search::{SearchConfig, SearchProblem, run_branch_and_bound_with_trace};
 use crate::solve::metrics::{
     FinishMetrics, build_pre_telemetry, build_search_finish_metrics, finish_output,
@@ -44,8 +45,12 @@ pub struct SolveConfig {
     pub toggles: SolverToggles,
     /// Root LP algorithm selection (`Auto`, `DualSimplex`, or `Barrier`).
     pub lp_method: LpMethod,
+    /// Dualization policy for root LP solves (`Auto`, `Forced`, or `Disabled`).
+    pub lp_dualize: DualizePolicy,
     /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
     pub initial_primal_cutoff: Option<f64>,
+    /// Optional counterfactual replay snapshot capture targets.
+    pub capture: SnapshotCaptureConfig,
 }
 
 impl Default for SolveConfig {
@@ -64,7 +69,9 @@ impl Default for SolveConfig {
             presolve_only: false,
             toggles: SolverToggles::default(),
             lp_method: LpMethod::Auto,
+            lp_dualize: DualizePolicy::Auto,
             initial_primal_cutoff: None,
+            capture: SnapshotCaptureConfig::default(),
         }
     }
 }
@@ -361,7 +368,9 @@ fn build_stage_configs(config: &SolveConfig, budget: Budget) -> (SearchConfig, C
         role: crate::search::SearchRole::TopLevel,
         toggles: config.toggles.clone(),
         lp_method: config.lp_method,
+        lp_dualize: config.lp_dualize,
         initial_primal_cutoff: config.initial_primal_cutoff,
+        capture: config.capture.clone(),
     };
     let cut_cfg = CutConfig {
         max_rounds: 100,

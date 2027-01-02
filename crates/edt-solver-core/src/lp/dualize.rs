@@ -12,6 +12,7 @@ const FIXED_TOL: f64 = 1e-12;
 pub enum DualizePolicy {
     #[default]
     Auto,
+    Forced,
     Disabled,
 }
 
@@ -43,12 +44,21 @@ struct DualizedLp {
 
 #[must_use]
 pub fn should_dualize(lp: &LpProblem, config: &LpConfig) -> bool {
-    config.dualize == DualizePolicy::Auto
-        && config.dual_obj_cutoff.is_none()
-        && !lp.trivially_infeasible
-        && lp.num_cols >= 1
-        && lp.num_rows >= DUALIZE_MIN_ROWS
-        && lp.num_rows >= lp.num_cols.saturating_mul(DUALIZE_MIN_ASPECT)
+    if config.dual_obj_cutoff.is_some()
+        || lp.trivially_infeasible
+        || lp.num_cols < 1
+        || lp.num_rows < 1
+    {
+        return false;
+    }
+    match config.dualize {
+        DualizePolicy::Forced => true,
+        DualizePolicy::Auto => {
+            lp.num_rows >= DUALIZE_MIN_ROWS
+                && lp.num_rows >= lp.num_cols.saturating_mul(DUALIZE_MIN_ASPECT)
+        }
+        DualizePolicy::Disabled => false,
+    }
 }
 
 #[must_use]
@@ -999,5 +1009,56 @@ mod tests {
         for (&a, &b) in sol_a.primal.iter().zip(sol_b.primal.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn dualize_policy_forced_triggers_on_small_lp_and_matches_disabled() {
+        let lp = build_lp(
+            "small_forced",
+            ObjSense::Minimize,
+            3.0,
+            vec![
+                cont_var("x0", 0.0, 5.0, -4.0),
+                cont_var("x1", 0.0, 4.0, -3.0),
+            ],
+            vec![
+                row(
+                    "r0",
+                    RowSense::Le,
+                    f64::NEG_INFINITY,
+                    8.0,
+                    &[(0, 2.0), (1, 1.0)],
+                ),
+                row(
+                    "r1",
+                    RowSense::Le,
+                    f64::NEG_INFINITY,
+                    7.0,
+                    &[(0, 1.0), (1, 2.0)],
+                ),
+            ],
+        );
+        assert!(!should_dualize(&lp, &LpConfig::default()));
+        let forced_cfg = LpConfig {
+            dualize: DualizePolicy::Forced,
+            ..LpConfig::default()
+        };
+        assert!(should_dualize(&lp, &forced_cfg));
+        assert!(!should_dualize(
+            &lp,
+            &LpConfig {
+                dual_obj_cutoff: Some(0.0),
+                ..forced_cfg.clone()
+            }
+        ));
+        let disabled_cfg = LpConfig {
+            dualize: DualizePolicy::Disabled,
+            ..LpConfig::default()
+        };
+        let sol_forced = solve_lp_entry(&lp, &forced_cfg);
+        let sol_disabled = solve_lp_entry(&lp, &disabled_cfg);
+        assert_eq!(sol_forced.status, LpStatus::Optimal);
+        assert_eq!(sol_disabled.status, LpStatus::Optimal);
+        assert!((sol_forced.obj_value - sol_disabled.obj_value).abs() < 1e-8);
     }
 }

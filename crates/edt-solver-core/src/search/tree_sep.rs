@@ -761,6 +761,7 @@ mod tests {
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -879,6 +880,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -1082,6 +1084,7 @@ mod tests {
             toggles,
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -1265,6 +1268,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         }
     }
 

@@ -132,7 +132,13 @@ pub(super) enum RefactorCause {
     BasisChange = 0,
     UpdateLimit = 1,
     Numerical = 2,
-    Certificate = 3,
+    SimplexVerify = 3,
+    Unperturb = 4,
+    DualCutoffVerify = 5,
+    FarkasVerify = 6,
+    PhaseICleanup = 7,
+    SafeDualRecover = 8,
+    SiftVerify = 9,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -723,7 +729,7 @@ impl DualSimplexSolver {
             PhaseResult::Optimal | PhaseResult::Infeasible | PhaseResult::DualCutoff => {}
         }
 
-        self.refactorize_and_recompute(false, RefactorCause::Certificate);
+        self.refactorize_and_recompute(false, RefactorCause::PhaseICleanup);
         if let Some(orig_status) = orig_status {
             for (st, orig) in self.basis.var_status.iter_mut().zip(orig_status) {
                 if *st == VarStatus::FIXED && !orig.is_basic() {

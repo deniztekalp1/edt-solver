@@ -13,10 +13,11 @@ use crate::search::fbbt_obj::ProbePropResult;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 pub(super) use crate::search::types::PseudocostVariance;
 use crate::search::types::{
-    BoundChange, BranchDir, Pseudocosts, collect_fractional_vars, round_min_dual, to_min_obj,
+    BoundChange, BranchDir, BranchOrigin, Pseudocosts, collect_fractional_vars, round_min_dual,
+    to_min_obj,
 };
 use crate::search::{BOUND_TOL, STRONG_BRANCH_ITER_LIMIT, STRONG_BRANCH_MAX_CANDS};
-use crate::stats::{LpTelemetry, SubsystemTelemetry};
+use crate::stats::{LpTelemetry, StrongBranchEconomics, SubsystemTelemetry};
 use crate::types::PrimalBound;
 
 pub(super) enum BranchDecision {
@@ -25,6 +26,7 @@ pub(super) enum BranchDecision {
         down_cert_dual: Option<f64>,
         up_cert_dual: Option<f64>,
         extra_deductions: Vec<BoundChange>,
+        origin: BranchOrigin,
     },
     DomainFixed {
         var: usize,
@@ -254,19 +256,31 @@ pub(super) fn select_branching_decision(
             } else {
                 run_serial_strong_branching(ctx, state, &sb_cands)
             };
+            let (_, sb_work) = sb_mark.elapsed();
             state
                 .profiler
                 .record(ProfileComponent::StrongBranching, sb_mark);
             state.telemetry.search.strong_branch_time_s += sb_t0.elapsed_s();
             state.telemetry.search.strong_branch_lp_iters +=
                 state.sb_lp_iters.saturating_sub(sb_before);
+            let sb_econ = &mut state.telemetry.search.sb_economics;
+            sb_econ.work_units = sb_econ.work_units.saturating_add(sb_work);
+            if let Some(BranchDecision::Branch { var, .. }) = &res
+                && *var != sb_cands[0].0
+            {
+                sb_econ.selection_flips = sb_econ.selection_flips.saturating_add(1);
+            }
             if let Some(decision) = res {
                 return decision;
             }
         }
     }
-    best_sb_to_decision(Some((fracs[0].0, 0.0, None, None)), Vec::new())
-        .unwrap_or(BranchDecision::AllIntegral)
+    best_sb_to_decision(
+        Some((fracs[0].0, 0.0, None, None)),
+        Vec::new(),
+        BranchOrigin::Standard,
+    )
+    .unwrap_or(BranchDecision::AllIntegral)
 }
 
 /// Returns a certified child dual bound ONLY when `sol` terminated at `Optimal` or `DualCutoff`
@@ -305,6 +319,62 @@ enum SbEval {
     Scored(f64, Option<f64>, Option<f64>),
 }
 
+#[derive(Default)]
+struct SbPairObs {
+    certified_prunes: u64,
+    bound_tightenings: u64,
+    pseudocost_updates: u64,
+    inconclusive_probes: u64,
+}
+
+impl SbPairObs {
+    fn add_to(&self, econ: &mut StrongBranchEconomics) {
+        econ.certified_prunes = econ.certified_prunes.saturating_add(self.certified_prunes);
+        econ.bound_tightenings = econ
+            .bound_tightenings
+            .saturating_add(self.bound_tightenings);
+        econ.pseudocost_updates = econ
+            .pseudocost_updates
+            .saturating_add(self.pseudocost_updates);
+        econ.inconclusive_probes = econ
+            .inconclusive_probes
+            .saturating_add(self.inconclusive_probes);
+    }
+}
+
+#[inline]
+fn is_inconclusive_probe(sol: Option<&LpProbeOutcome>, gain: f64) -> bool {
+    match sol {
+        None => true,
+        Some(s) => match s.status {
+            LpStatus::Optimal | LpStatus::Infeasible | LpStatus::DualCutoff => false,
+            LpStatus::IterationLimit => gain <= 1e-9,
+            LpStatus::TimeLimit | LpStatus::NumericalError | LpStatus::Unbounded => true,
+        },
+    }
+}
+
+fn count_exhausted_inconclusive(ctx: &SoundBranchCtx<'_>, p: &ProbePairOut) -> u64 {
+    let sense = ctx.base.reduced.obj_sense;
+    let gain_of = |sol: Option<&LpProbeOutcome>| match sol {
+        Some(s) if matches!(s.status, LpStatus::Optimal | LpStatus::IterationLimit) => {
+            (to_min_obj(sense, s.obj_value) - ctx.base.parent_min_obj).max(0.0)
+        }
+        _ => 0.0,
+    };
+    let mut cnt = 0u64;
+    if p.down_prop.is_feasible()
+        && is_inconclusive_probe(p.sol_d.as_ref(), gain_of(p.sol_d.as_ref()))
+    {
+        cnt += 1;
+    }
+    if p.up_prop.is_feasible() && is_inconclusive_probe(p.sol_u.as_ref(), gain_of(p.sol_u.as_ref()))
+    {
+        cnt += 1;
+    }
+    cnt
+}
+
 fn score_sb_pair(
     ctx: &SoundBranchCtx<'_>,
     pc: &mut Pseudocosts,
@@ -313,7 +383,7 @@ fn score_sb_pair(
     down: (ProbePropResult, Option<&LpProbeOutcome>),
     up: (ProbePropResult, Option<&LpProbeOutcome>),
     extra: &mut Vec<BoundChange>,
-) -> SbEval {
+) -> (SbEval, SbPairObs) {
     let sense = ctx.base.reduced.obj_sense;
     let (int_obj, pb, min_offset) = (
         ctx.obj_is_integral,
@@ -335,6 +405,10 @@ fn score_sb_pair(
         || u_prop.is_cutoff_pruned()
         || u_lp_infeas
         || sol_u.is_some_and(|s| is_probe_pruned(s, pb, min_offset, sense, int_obj));
+    let mut obs = SbPairObs {
+        certified_prunes: u64::from(d_pruned) + u64::from(u_pruned),
+        ..SbPairObs::default()
+    };
     let clamp = |db: Option<f64>, tainted: bool| {
         if tainted {
             db.map(|v| pb.map_or(v, |b| v.min(b.min_obj())))
@@ -351,25 +425,32 @@ fn score_sb_pair(
         u_tainted,
     );
     if d_pruned && u_pruned {
-        return SbEval::Immediate(BranchDecision::Infeasible {
-            from_cutoff: !d_infeas || !u_infeas,
-        });
+        return (
+            SbEval::Immediate(BranchDecision::Infeasible {
+                from_cutoff: !d_infeas || !u_infeas,
+            }),
+            obs,
+        );
     }
     if d_pruned || u_pruned {
+        obs.bound_tightenings = 1;
         let x = ctx.base.primal[j];
         let from_cutoff = if d_pruned {
             !d_infeas || u_tainted
         } else {
             !u_infeas || d_tainted
         };
-        return SbEval::Immediate(BranchDecision::DomainFixed {
-            var: j,
-            is_lower: d_pruned,
-            bound: if d_pruned { x.ceil() } else { x.floor() },
-            from_cutoff,
-            cert_dual: if d_pruned { u_cert } else { d_cert },
-            extra_deductions: std::mem::take(extra),
-        });
+        return (
+            SbEval::Immediate(BranchDecision::DomainFixed {
+                var: j,
+                is_lower: d_pruned,
+                bound: if d_pruned { x.ceil() } else { x.floor() },
+                from_cutoff,
+                cert_dual: if d_pruned { u_cert } else { d_cert },
+                extra_deductions: std::mem::take(extra),
+            }),
+            obs,
+        );
     }
     let gain = |opt: Option<&LpProbeOutcome>| match opt {
         Some(s) if matches!(s.status, LpStatus::Optimal | LpStatus::IterationLimit) => {
@@ -385,6 +466,9 @@ fn score_sb_pair(
         if sol.is_some_and(|s| s.status == LpStatus::Optimal) {
             pc.record(j, dir, g, f);
             pc_var.record(j, dir, g, f);
+            obs.pseudocost_updates += 1;
+        } else if is_inconclusive_probe(sol, g) {
+            obs.inconclusive_probes += 1;
         }
     }
     let base = gd.max(1e-6) * gu.max(1e-6);
@@ -393,7 +477,7 @@ fn score_sb_pair(
     } else {
         0.0
     };
-    SbEval::Scored(base + vsids, d_cert, u_cert)
+    (SbEval::Scored(base + vsids, d_cert, u_cert), obs)
 }
 
 struct ProbePairOut {
@@ -485,7 +569,9 @@ fn apply_sb_eval(
     st.telemetry.search.obj_prop_pruned += dp + up_p;
     let down = (p.down_prop, p.sol_d.as_ref());
     let up = (p.up_prop, p.sol_u.as_ref());
-    match score_sb_pair(ctx, st.pseudocosts, st.pc_var, cand, down, up, extra) {
+    let (eval, obs) = score_sb_pair(ctx, st.pseudocosts, st.pc_var, cand, down, up, extra);
+    obs.add_to(&mut st.telemetry.search.sb_economics);
+    match eval {
         SbEval::Immediate(dec) => Err(dec),
         SbEval::Scored(sc, dc, uc) if best.is_none_or(|(_, bs, _, _)| sc > bs) => {
             *best = Some((cand.0, sc, dc, uc));
@@ -495,13 +581,18 @@ fn apply_sb_eval(
     }
 }
 
-fn best_sb_to_decision(best: BestSb, extra_deductions: Vec<BoundChange>) -> Option<BranchDecision> {
+fn best_sb_to_decision(
+    best: BestSb,
+    extra_deductions: Vec<BoundChange>,
+    origin: BranchOrigin,
+) -> Option<BranchDecision> {
     let (var, _, down_cert_dual, up_cert_dual) = best?;
     Some(BranchDecision::Branch {
         var,
         down_cert_dual,
         up_cert_dual,
         extra_deductions,
+        origin,
     })
 }
 
@@ -597,14 +688,20 @@ fn run_parallel_strong_branching(
     }
     let (mut extra, mut best) = (Vec::new(), None);
     for (_, col, fd, pair, common) in par_results {
-        if !pair.exhausted {
+        let econ = &mut state.telemetry.search.sb_economics;
+        econ.candidates_probed = econ.candidates_probed.saturating_add(1);
+        econ.bound_tightenings = econ.bound_tightenings.saturating_add(common.len() as u64);
+        if pair.exhausted {
+            let inc = count_exhausted_inconclusive(ctx, &pair);
+            econ.inconclusive_probes = econ.inconclusive_probes.saturating_add(inc);
+        } else {
             extra.extend(common);
             if let Err(dec) = apply_sb_eval(ctx, state, (col, fd), &pair, &mut extra, &mut best) {
                 return Some(dec);
             }
         }
     }
-    best_sb_to_decision(best, extra)
+    best_sb_to_decision(best, extra, BranchOrigin::StrongBranch)
 }
 
 fn run_serial_strong_branching(
@@ -622,6 +719,7 @@ fn run_serial_strong_branching(
         }
         let base_iters = *state.lp_iters;
         let lim = STRONG_BRANCH_ITER_LIMIT as usize;
+        let extra_before = extra.len();
         let pair = probe_candidate_pair(
             state.lp_solver,
             state.sb_scratch,
@@ -630,10 +728,16 @@ fn run_serial_strong_branching(
             |spent| ctx.base.budget.remaining_lp_iters(base_iters + spent, lim) as u64,
             &mut extra,
         );
+        let new_common = (extra.len() - extra_before) as u64;
         *state.lp_iters += pair.iters;
         *state.sb_lp_iters += pair.iters;
         node_iters += pair.iters;
+        let econ = &mut state.telemetry.search.sb_economics;
+        econ.candidates_probed = econ.candidates_probed.saturating_add(1);
+        econ.bound_tightenings = econ.bound_tightenings.saturating_add(new_common);
         if pair.exhausted {
+            let inc = count_exhausted_inconclusive(ctx, &pair);
+            econ.inconclusive_probes = econ.inconclusive_probes.saturating_add(inc);
             break;
         }
         match apply_sb_eval(ctx, state, (j, fd), &pair, &mut extra, &mut best) {
@@ -648,7 +752,7 @@ fn run_serial_strong_branching(
     if let Some(ref s) = snap {
         state.lp_solver.restore_probe_snapshot(s);
     }
-    early.or_else(|| best_sb_to_decision(best, extra))
+    early.or_else(|| best_sb_to_decision(best, extra, BranchOrigin::StrongBranch))
 }
 
 #[cfg(test)]
@@ -916,7 +1020,7 @@ mod tests {
             calls: 0,
             tightenings: 0,
         };
-        let eval = score_sb_pair(
+        let (eval, obs) = score_sb_pair(
             &ctx,
             &mut pc,
             &mut pc_var,
@@ -929,6 +1033,7 @@ mod tests {
             matches!(eval, SbEval::Scored(_, None, Some(d)) if (d - (-11.0)).abs() < 1e-9),
             "IterationLimit probe must never prune or certify dual; Optimal child must certify -11.0"
         );
+        assert_eq!(obs.pseudocost_updates, 1);
     }
 
     #[test]
@@ -1065,5 +1170,98 @@ mod tests {
     fn untightened_probe_skips_common_deductions_without_losing_any() {
         assert_untightened_probe_case(RowSense::Le, f64::NEG_INFINITY, 100.0, (false, false));
         assert_untightened_probe_case(RowSense::Ge, 6.0, f64::INFINITY, (true, false));
+    }
+
+    #[test]
+    fn strong_branch_economics_populates_deterministically_on_mip_solve() {
+        use crate::solve::{SolveConfig, solve_mip};
+        use crate::stats::SolveStatus;
+
+        let profits = [
+            -13.0, -11.0, -9.0, -8.0, -7.0, -6.0, -12.0, -10.0, -8.0, -7.0, -5.0, -4.0,
+        ];
+        let vars: Vec<Variable> = profits
+            .iter()
+            .enumerate()
+            .map(|(i, &profit)| Variable {
+                name: format!("x{i}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: profit,
+            })
+            .collect();
+        let rows = vec![
+            ConstraintRow {
+                name: "k1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![0, 1, 2, 3, 4, 5].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 4.0, 3.0],
+            },
+            ConstraintRow {
+                name: "k2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 11.0,
+                cols: vec![6, 7, 8, 9, 10, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![7.0, 6.0, 5.0, 4.0, 3.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link1".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![0, 2, 4, 6, 8, 10].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+            ConstraintRow {
+                name: "link2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 9.0,
+                cols: vec![1, 3, 5, 7, 9, 11].into_iter().map(ColIdx).collect(),
+                vals: vec![5.0, 4.0, 3.0, 5.0, 4.0, 2.0],
+            },
+        ];
+        let prob = MipProblem::new(
+            "sb_econ_mip".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let toggles = crate::toggles::SolverToggles::from_disable_csv("cuts").unwrap_or_default();
+        let cfg = SolveConfig {
+            time_limit_s: 10.0,
+            threads: 1,
+            seed: 42,
+            toggles,
+            ..SolveConfig::default()
+        };
+        let out_a = solve_mip(&prob, &cfg);
+        let out_b = solve_mip(&prob, &cfg);
+        assert_eq!(out_a.stats.status, SolveStatus::Optimal);
+        assert_eq!(out_b.stats.status, SolveStatus::Optimal);
+
+        let econ_a = out_a.stats.telemetry.search.sb_economics;
+        let econ_b = out_b.stats.telemetry.search.sb_economics;
+        assert_eq!(econ_a, econ_b, "SB economics must be deterministic");
+        assert!(out_a.stats.telemetry.search.strong_branch_calls >= 1);
+        assert!(econ_a.work_units > 0, "expected positive SB work_units");
+        assert!(
+            econ_a.candidates_probed >= 1,
+            "expected >= 1 SB candidate probed"
+        );
+        assert!(
+            econ_a.pseudocost_updates + econ_a.certified_prunes >= 1,
+            "expected SB observations or prunes"
+        );
+        assert!(
+            econ_a.child_lp_work > 0,
+            "expected SB child LP work to be tracked"
+        );
     }
 }

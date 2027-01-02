@@ -1,8 +1,9 @@
 use edt_solver_core::budget::request_interrupt;
 use edt_solver_core::problem::MipProblem;
 use edt_solver_core::solve::SolveOutput;
-use edt_solver_core::stats::{SolveStats, TraceEvent};
+use edt_solver_core::stats::TraceEvent;
 use edt_solver_verify::{CheckTolerances, check_solution, write_sol_file};
+use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ fn atomic_temp_path(target: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn write_json_atomic(target: &Path, stats: &SolveStats) -> Result<(), String> {
+pub(crate) fn write_json_atomic<T: Serialize>(target: &Path, stats: &T) -> Result<(), String> {
     let tmp_path = atomic_temp_path(target);
     let write_res = (|| -> Result<(), String> {
         let file = File::create(&tmp_path)

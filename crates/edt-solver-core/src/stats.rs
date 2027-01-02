@@ -48,6 +48,101 @@ pub struct CutFamilyStats {
     pub bound_gain: f64,
 }
 
+/// Count and accumulated wall-clock time for one refactorization purpose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CauseMetric {
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub time_s: f64,
+}
+
+impl CauseMetric {
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            count: 0,
+            time_s: 0.0,
+        }
+    }
+
+    pub fn record(&mut self, elapsed_s: f64) {
+        self.count = self.count.saturating_add(1);
+        self.time_s += elapsed_s;
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.count = self.count.saturating_add(other.count);
+        self.time_s += other.time_s;
+    }
+}
+
+/// Purpose-specific breakdown of certificate/verification LU refactorizations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CertRefactorTelemetry {
+    #[serde(default)]
+    pub simplex_verify: CauseMetric,
+    #[serde(default)]
+    pub unperturb: CauseMetric,
+    #[serde(default)]
+    pub dual_cutoff_verify: CauseMetric,
+    #[serde(default)]
+    pub farkas_verify: CauseMetric,
+    #[serde(default)]
+    pub phase_i_cleanup: CauseMetric,
+    #[serde(default)]
+    pub safe_dual_recover: CauseMetric,
+    #[serde(default)]
+    pub sift_verify: CauseMetric,
+}
+
+impl CertRefactorTelemetry {
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            simplex_verify: CauseMetric::zero(),
+            unperturb: CauseMetric::zero(),
+            dual_cutoff_verify: CauseMetric::zero(),
+            farkas_verify: CauseMetric::zero(),
+            phase_i_cleanup: CauseMetric::zero(),
+            safe_dual_recover: CauseMetric::zero(),
+            sift_verify: CauseMetric::zero(),
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.simplex_verify.merge(&other.simplex_verify);
+        self.unperturb.merge(&other.unperturb);
+        self.dual_cutoff_verify.merge(&other.dual_cutoff_verify);
+        self.farkas_verify.merge(&other.farkas_verify);
+        self.phase_i_cleanup.merge(&other.phase_i_cleanup);
+        self.safe_dual_recover.merge(&other.safe_dual_recover);
+        self.sift_verify.merge(&other.sift_verify);
+    }
+
+    #[must_use]
+    pub const fn total_count(&self) -> u64 {
+        self.simplex_verify.count
+            + self.unperturb.count
+            + self.dual_cutoff_verify.count
+            + self.farkas_verify.count
+            + self.phase_i_cleanup.count
+            + self.safe_dual_recover.count
+            + self.sift_verify.count
+    }
+
+    #[must_use]
+    pub fn total_time_s(&self) -> f64 {
+        self.simplex_verify.time_s
+            + self.unperturb.time_s
+            + self.dual_cutoff_verify.time_s
+            + self.farkas_verify.time_s
+            + self.phase_i_cleanup.time_s
+            + self.safe_dual_recover.time_s
+            + self.sift_verify.time_s
+    }
+}
+
 /// Low-overhead LP engine counters and coarse timing breakdown.
 ///
 /// `solves`, `warm_starts`, `refactorizations`, `refactor_*`, `singular_rebuilds`,
@@ -108,6 +203,8 @@ pub struct LpTelemetry {
     #[serde(default)]
     pub factor_certificate_s: f64,
     #[serde(default)]
+    pub cert_refactors: CertRefactorTelemetry,
+    #[serde(default)]
     pub solve_time_s: f64,
     #[serde(default)]
     pub safe_dual_calls: u64,
@@ -158,6 +255,7 @@ impl LpTelemetry {
             factor_update_limit_s: 0.0,
             factor_numerical_s: 0.0,
             factor_certificate_s: 0.0,
+            cert_refactors: CertRefactorTelemetry::zero(),
             solve_time_s: 0.0,
             safe_dual_calls: 0,
             safe_dual_time_s: 0.0,
@@ -172,7 +270,10 @@ impl LpTelemetry {
     }
 
     /// Records one LU refactorization event and its elapsed seconds by cause tag
-    /// (`0 = basis_change`, `1 = update_limit`, `2 = numerical`, `3 = certificate`).
+    /// (`0 = basis_change`, `1 = update_limit`, `2 = numerical`,
+    /// `3 = simplex_verify`, `4 = unperturb`, `5 = dual_cutoff_verify`,
+    /// `6 = farkas_verify`, `7 = phase_i_cleanup`, `8 = safe_dual_recover`,
+    /// `9 = sift_verify`).
     pub fn record_refactor(&mut self, cause_tag: u8, elapsed_s: f64) {
         self.factor_time_s += elapsed_s;
         match cause_tag {
@@ -188,9 +289,18 @@ impl LpTelemetry {
                 self.refactor_numerical += 1;
                 self.factor_numerical_s += elapsed_s;
             }
-            _ => {
+            tag => {
                 self.refactor_certificate += 1;
                 self.factor_certificate_s += elapsed_s;
+                match tag {
+                    4 => self.cert_refactors.unperturb.record(elapsed_s),
+                    5 => self.cert_refactors.dual_cutoff_verify.record(elapsed_s),
+                    6 => self.cert_refactors.farkas_verify.record(elapsed_s),
+                    7 => self.cert_refactors.phase_i_cleanup.record(elapsed_s),
+                    8 => self.cert_refactors.safe_dual_recover.record(elapsed_s),
+                    9 => self.cert_refactors.sift_verify.record(elapsed_s),
+                    _ => self.cert_refactors.simplex_verify.record(elapsed_s),
+                }
             }
         }
     }
@@ -221,6 +331,7 @@ impl LpTelemetry {
         self.factor_update_limit_s += other.factor_update_limit_s;
         self.factor_numerical_s += other.factor_numerical_s;
         self.factor_certificate_s += other.factor_certificate_s;
+        self.cert_refactors.merge(&other.cert_refactors);
         self.solve_time_s += other.solve_time_s;
         self.safe_dual_calls = self.safe_dual_calls.saturating_add(other.safe_dual_calls);
         self.safe_dual_time_s += other.safe_dual_time_s;
@@ -248,7 +359,7 @@ impl LpTelemetry {
 
 pub use crate::stats_telemetry::{
     BoundPruneSite, HeurCallRecord, HeurOutcome, HeurPhase, HeuristicStats, MAX_HEUR_CALL_RECORDS,
-    MatrixDimensions, PresolvePassStats, RootCutStopReason, SearchTelemetry,
+    MatrixDimensions, PresolvePassStats, RootCutStopReason, SearchTelemetry, StrongBranchEconomics,
     compute_primal_dual_integral, compute_primal_dual_work_integral,
 };
 
@@ -866,6 +977,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -1004,5 +1116,47 @@ mod tests {
                 + st.nodes_pruned_bound_other,
             st.nodes_pruned_bound
         );
+    }
+
+    #[test]
+    fn cert_refactor_telemetry_splits_causes_merges_and_matches_aggregate() {
+        let mut a = LpTelemetry::for_solve();
+        a.record_refactor(0, 0.001);
+        a.record_refactor(1, 0.002);
+        a.record_refactor(2, 0.003);
+        a.record_refactor(3, 0.010);
+        a.record_refactor(4, 0.020);
+        a.record_refactor(5, 0.030);
+        a.record_refactor(6, 0.040);
+
+        let mut b = LpTelemetry::for_solve();
+        b.record_refactor(7, 0.050);
+        b.record_refactor(8, 0.060);
+        b.record_refactor(9, 0.070);
+        b.record_refactor(3, 0.015);
+
+        a.merge(&b);
+        assert_eq!(a.refactor_basis_change, 1);
+        assert_eq!(a.refactor_update_limit, 1);
+        assert_eq!(a.refactor_numerical, 1);
+        assert_eq!(a.refactor_certificate, 8);
+        assert_eq!(a.cert_refactors.simplex_verify.count, 2);
+        assert!((a.cert_refactors.simplex_verify.time_s - 0.025).abs() < 1e-12);
+        assert_eq!(a.cert_refactors.unperturb.count, 1);
+        assert!((a.cert_refactors.unperturb.time_s - 0.020).abs() < 1e-12);
+        assert_eq!(a.cert_refactors.dual_cutoff_verify.count, 1);
+        assert!((a.cert_refactors.dual_cutoff_verify.time_s - 0.030).abs() < 1e-12);
+        assert_eq!(a.cert_refactors.farkas_verify.count, 1);
+        assert!((a.cert_refactors.farkas_verify.time_s - 0.040).abs() < 1e-12);
+        assert_eq!(a.cert_refactors.phase_i_cleanup.count, 1);
+        assert!((a.cert_refactors.phase_i_cleanup.time_s - 0.050).abs() < 1e-12);
+        assert_eq!(a.cert_refactors.safe_dual_recover.count, 1);
+        assert!((a.cert_refactors.safe_dual_recover.time_s - 0.060).abs() < 1e-12);
+        assert_eq!(a.cert_refactors.sift_verify.count, 1);
+        assert!((a.cert_refactors.sift_verify.time_s - 0.070).abs() < 1e-12);
+
+        assert_eq!(a.cert_refactors.total_count(), a.refactor_certificate);
+        assert!((a.cert_refactors.total_time_s() - a.factor_certificate_s).abs() < 1e-12);
+        assert!((a.factor_time_s - 0.301).abs() < 1e-12);
     }
 }

@@ -353,7 +353,7 @@ impl DualSimplexSolver {
             let clean_ok = !self.factor.needs_refactor(refactor_freq)
                 && self.max_primal_row_residual() <= MAX_CLEAN_PRIMAL_RESIDUAL;
             if !clean_ok {
-                self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                self.refactorize_and_recompute(false, RefactorCause::SiftVerify);
                 if self.max_dual_infeas() > d_tol * 10.0 {
                     return None;
                 }
@@ -646,7 +646,7 @@ impl DualSimplexSolver {
             let clean_ok = !self.factor.needs_refactor(refactor_freq)
                 && self.max_primal_row_residual() <= MAX_CLEAN_PRIMAL_RESIDUAL;
             if !clean_ok {
-                self.refactorize_and_recompute(false, RefactorCause::Certificate);
+                self.refactorize_and_recompute(false, RefactorCause::SiftVerify);
                 if self.max_dual_infeas() > d_tol * 10.0 {
                     return None;
                 }

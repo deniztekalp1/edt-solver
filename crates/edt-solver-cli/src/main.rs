@@ -9,19 +9,24 @@
 mod outputs;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use edt_solver_core::budget::Timer;
+use edt_solver_core::budget::{Budget, Timer};
+use edt_solver_core::lp::barrier::{BarrierConfig, BarrierPoint, BarrierStatus, solve_barrier};
 use edt_solver_core::lp::{
-    LpConfig, LpMethod, LpProblem, LpStatus, solve_lp, solve_lp_barrier_with_crossover,
+    DualizePolicy, LpConfig, LpMethod, LpProblem, LpStatus, solve_lp,
+    solve_lp_barrier_with_crossover,
 };
 use edt_solver_core::paranoia::DebugSolution;
+use edt_solver_core::replay::SnapshotCaptureConfig;
 use edt_solver_core::solve::{SolveConfig, solve_mip_with_trace_sink};
-use edt_solver_core::stats::{SolveStatus, TraceEvent};
+use edt_solver_core::stats::{LpTelemetry, SolveStatus, TraceEvent};
 use edt_solver_core::toggles::SolverToggles;
 use edt_solver_mps::read_mps_file;
 use edt_solver_verify::{CheckTolerances, check_solution, read_sol_file};
 use outputs::{
-    LiveTraceWriter, install_interrupt_handler, verify_and_write_solution, write_diagnostic_outputs,
+    LiveTraceWriter, install_interrupt_handler, verify_and_write_solution,
+    write_diagnostic_outputs, write_json_atomic,
 };
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
@@ -96,6 +101,9 @@ struct ExecArgs {
     /// Root LP algorithm (`auto`, `dual`, or `barrier`).
     #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
     lp_method: LpMethodArg,
+    /// Root LP dualization policy (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, default_value_t = DualizePolicyArg::Auto)]
+    lp_dualize: DualizePolicyArg,
 }
 
 #[derive(Debug, Args)]
@@ -149,6 +157,16 @@ struct OracleArgs {
 }
 
 #[derive(Debug, Args)]
+struct CaptureArgs {
+    /// Capture counterfactual LNS state snapshot JSON at the first qualifying in-tree node.
+    #[arg(long)]
+    capture_lns_snapshot: Option<PathBuf>,
+    /// Capture counterfactual numerical node failure snapshot JSON on the first node LP `NumericalError`.
+    #[arg(long)]
+    capture_num_fail_snapshot: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct SolveArgs {
     /// Path to the input `.mps` or `.mps.gz` problem file.
     mps: PathBuf,
@@ -164,6 +182,32 @@ struct SolveArgs {
     trace: TraceArgs,
     #[command(flatten)]
     oracle: OracleArgs,
+    #[command(flatten)]
+    capture: CaptureArgs,
+}
+
+#[derive(Debug, Args)]
+struct LpArgs {
+    /// Path to the input `.mps` or `.mps.gz` problem file.
+    mps: PathBuf,
+    /// Wall-clock time limit in seconds.
+    #[arg(long, default_value_t = 30.0, value_parser = parse_time_limit)]
+    time_limit: f64,
+    /// Fixed random seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// LP algorithm (`auto`, `dual`, or `barrier`).
+    #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
+    lp_method: LpMethodArg,
+    /// LP dualization policy (`auto`, `on`, or `off`).
+    #[arg(long, value_enum, default_value_t = DualizePolicyArg::Auto)]
+    lp_dualize: DualizePolicyArg,
+    /// Diagnostic only: run barrier without simplex crossover (requires `--lp-method barrier`).
+    #[arg(long)]
+    no_crossover: bool,
+    /// Write machine-readable JSON report.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -173,12 +217,49 @@ enum LpMethodArg {
     Barrier,
 }
 
+impl LpMethodArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dual => "dual",
+            Self::Barrier => "barrier",
+        }
+    }
+}
+
 impl From<LpMethodArg> for LpMethod {
     fn from(value: LpMethodArg) -> Self {
         match value {
             LpMethodArg::Auto => Self::Auto,
             LpMethodArg::Dual => Self::DualSimplex,
             LpMethodArg::Barrier => Self::Barrier,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DualizePolicyArg {
+    Auto,
+    On,
+    Off,
+}
+
+impl DualizePolicyArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl From<DualizePolicyArg> for DualizePolicy {
+    fn from(value: DualizePolicyArg) -> Self {
+        match value {
+            DualizePolicyArg::Auto => Self::Auto,
+            DualizePolicyArg::On => Self::Forced,
+            DualizePolicyArg::Off => Self::Disabled,
         }
     }
 }
@@ -206,19 +287,7 @@ enum Command {
         json: bool,
     },
     /// Solve only the continuous LP relaxation of an `.mps` or `.mps.gz` file.
-    Lp {
-        /// Path to the input `.mps` or `.mps.gz` file.
-        mps: PathBuf,
-        /// Wall-clock time limit in seconds.
-        #[arg(long, default_value_t = 30.0, value_parser = parse_time_limit)]
-        time_limit: f64,
-        /// Fixed random seed.
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        /// LP algorithm (`auto`, `dual`, or `barrier`).
-        #[arg(long, value_enum, default_value_t = LpMethodArg::Auto)]
-        lp_method: LpMethodArg,
-    },
+    Lp(Box<LpArgs>),
 }
 
 fn main() -> ExitCode {
@@ -243,12 +312,7 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Solve(args) => run_solve(&args),
         Command::Inspect { mps, json } => run_inspect(&mps, json),
         Command::Check { mps, sol, json } => run_check(&mps, &sol, json),
-        Command::Lp {
-            mps,
-            time_limit,
-            seed,
-            lp_method,
-        } => run_lp(&mps, time_limit, seed, lp_method.into()),
+        Command::Lp(args) => run_lp(&args),
     }
 }
 
@@ -288,7 +352,12 @@ fn run_solve(args: &SolveArgs) -> Result<ExitCode, String> {
         presolve_only: args.exec.presolve_only,
         toggles,
         lp_method: args.exec.lp_method.into(),
+        lp_dualize: args.exec.lp_dualize.into(),
         initial_primal_cutoff: args.oracle.primal_cutoff,
+        capture: SnapshotCaptureConfig {
+            lns_snapshot: args.capture.capture_lns_snapshot.clone(),
+            num_fail_snapshot: args.capture.capture_num_fail_snapshot.clone(),
+        },
     };
 
     let mut live_trace = args
@@ -408,13 +477,142 @@ fn run_check(mps: &Path, sol: &Path, json: bool) -> Result<ExitCode, String> {
     }
 }
 
-fn run_lp(mps: &Path, time_limit: f64, seed: u64, lp_method: LpMethod) -> Result<ExitCode, String> {
+#[derive(Debug, Serialize)]
+struct BarrierOnlyReport {
+    instance: String,
+    lp_method: &'static str,
+    no_crossover: bool,
+    status: String,
+    iters: u32,
+    primal_rel_err: f64,
+    dual_rel_err: f64,
+    gap_rel_err: f64,
+    primal_obj: Option<f64>,
+    dual_obj: Option<f64>,
+    wall_time_s: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct LpSolveReport {
+    instance: String,
+    lp_method: &'static str,
+    lp_dualize: &'static str,
+    no_crossover: bool,
+    status: String,
+    obj_value: Option<f64>,
+    safe_dual_bound: Option<f64>,
+    iters: u64,
+    wall_time_s: f64,
+    telemetry: LpTelemetry,
+}
+
+fn compute_barrier_objectives(lp: &LpProblem, pt: &BarrierPoint) -> (Option<f64>, Option<f64>) {
+    let mut primal_min = lp.min_obj_offset;
+    for j in 0..lp.num_cols {
+        primal_min += lp.obj[j] * pt.primal[j];
+    }
+    let primal_obj = primal_min.is_finite().then(|| lp.to_orig_obj(primal_min));
+
+    let mut dual_min = lp.min_obj_offset;
+    let mut dual_valid = dual_min.is_finite();
+    for r in 0..lp.num_rows {
+        let y = pt.row_duals[r];
+        if y.abs() <= 1e-12 {
+            continue;
+        }
+        let b = if y > 0.0 {
+            lp.row_lhs[r]
+        } else {
+            lp.row_rhs[r]
+        };
+        if b.is_finite() {
+            dual_min += y * b;
+        } else if y.abs() > 1e-9 {
+            dual_valid = false;
+        }
+    }
+    for j in 0..lp.num_cols {
+        let rc = pt.reduced_costs[j];
+        if rc.abs() <= 1e-12 {
+            continue;
+        }
+        let b = if rc > 0.0 { lp.col_lb[j] } else { lp.col_ub[j] };
+        if b.is_finite() {
+            dual_min += rc * b;
+        } else if rc.abs() > 1e-9 {
+            dual_valid = false;
+        }
+    }
+    let dual_obj = (dual_valid && dual_min.is_finite()).then(|| lp.to_orig_obj(dual_min));
+    (primal_obj, dual_obj)
+}
+
+fn run_lp_barrier_only(
+    instance: &str,
+    lp: &LpProblem,
+    args: &LpArgs,
+    t0: Timer,
+) -> Result<ExitCode, String> {
+    let cfg = BarrierConfig {
+        budget: Budget::wall_clock(args.time_limit),
+        ..BarrierConfig::default()
+    };
+    let bar = solve_barrier(lp, &cfg);
+    let elapsed = t0.elapsed_s();
+    let (primal_obj, dual_obj) = bar
+        .point
+        .as_ref()
+        .map_or((None, None), |pt| compute_barrier_objectives(lp, pt));
+    println!(
+        "instance={} status={:?} iters={} primal_rel_err={:.3e} dual_rel_err={:.3e} gap_rel_err={:.3e} primal_obj={:?} dual_obj={:?} time={:.4}s",
+        instance,
+        bar.status,
+        bar.iters,
+        bar.primal_rel_err,
+        bar.dual_rel_err,
+        bar.gap_rel_err,
+        primal_obj,
+        dual_obj,
+        elapsed
+    );
+    if let Some(json_path) = args.json_out.as_deref() {
+        let report = BarrierOnlyReport {
+            instance: instance.to_string(),
+            lp_method: args.lp_method.as_str(),
+            no_crossover: true,
+            status: format!("{:?}", bar.status),
+            iters: bar.iters,
+            primal_rel_err: bar.primal_rel_err,
+            dual_rel_err: bar.dual_rel_err,
+            gap_rel_err: bar.gap_rel_err,
+            primal_obj,
+            dual_obj,
+            wall_time_s: elapsed,
+        };
+        write_json_atomic(json_path, &report)?;
+    }
+    match bar.status {
+        BarrierStatus::Optimal => Ok(ExitCode::SUCCESS),
+        BarrierStatus::IterationLimit | BarrierStatus::TimeLimit => Ok(ExitCode::from(2)),
+        BarrierStatus::FactorTooLarge | BarrierStatus::NumericalError => Ok(ExitCode::from(10)),
+    }
+}
+
+fn run_lp(args: &LpArgs) -> Result<ExitCode, String> {
+    let lp_method: LpMethod = args.lp_method.into();
+    if args.no_crossover && lp_method != LpMethod::Barrier {
+        return Err("--no-crossover is only supported with --lp-method barrier".to_string());
+    }
     let t0 = Timer::start();
-    let problem = read_mps_file(mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
+    let problem = read_mps_file(&args.mps).map_err(|e| format!("failed to parse MPS: {e}"))?;
     let lp = LpProblem::from_mip(&problem, None, None);
+    if args.no_crossover {
+        return run_lp_barrier_only(&problem.name, &lp, args, t0);
+    }
     let config = LpConfig {
-        time_limit_s: time_limit,
-        seed,
+        time_limit_s: args.time_limit,
+        seed: args.seed,
+        dualize: args.lp_dualize.into(),
         ..LpConfig::default()
     };
     let sol = match lp_method {
@@ -422,15 +620,26 @@ fn run_lp(mps: &Path, time_limit: f64, seed: u64, lp_method: LpMethod) -> Result
         LpMethod::Auto | LpMethod::DualSimplex => solve_lp(&lp, &config),
     };
     let elapsed = t0.elapsed_s();
+    let safe_dual = sol.safe_dual_bound.map(edt_solver_core::ExactLpDual::value);
     println!(
         "instance={} status={:?} obj={:.12e} safe_dual={:?} iters={} time={:.4}s",
-        problem.name,
-        sol.status,
-        sol.obj_value,
-        sol.safe_dual_bound.map(edt_solver_core::ExactLpDual::value),
-        sol.iters,
-        elapsed
+        problem.name, sol.status, sol.obj_value, safe_dual, sol.iters, elapsed
     );
+    if let Some(json_path) = args.json_out.as_deref() {
+        let report = LpSolveReport {
+            instance: problem.name,
+            lp_method: args.lp_method.as_str(),
+            lp_dualize: args.lp_dualize.as_str(),
+            no_crossover: false,
+            status: format!("{:?}", sol.status),
+            obj_value: sol.obj_value.is_finite().then_some(sol.obj_value),
+            safe_dual_bound: safe_dual.filter(|v| v.is_finite()),
+            iters: sol.iters,
+            wall_time_s: elapsed,
+            telemetry: sol.telemetry,
+        };
+        write_json_atomic(json_path, &report)?;
+    }
     match sol.status {
         LpStatus::Optimal | LpStatus::DualCutoff | LpStatus::Infeasible | LpStatus::Unbounded => {
             Ok(ExitCode::SUCCESS)
@@ -558,7 +767,7 @@ mod tests {
                         assert!(!t.is_enabled(Component::BlockProjection));
                     }
                 }
-                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
             }
@@ -586,7 +795,7 @@ mod tests {
                     assert_eq!(args.exec.lp_method, LpMethodArg::Barrier);
                     assert_eq!(args.policy.disable.as_deref(), Some("barrier"));
                 }
-                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
             }
@@ -625,7 +834,7 @@ mod tests {
                         assert!(!t.is_enabled(Component::HeurAdaptiveFixRate));
                     }
                 }
-                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
             }
@@ -661,7 +870,7 @@ mod tests {
                     assert!(args.exec.deterministic);
                     assert_eq!(args.policy.work_limit, Some(12_345));
                 }
-                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
             }
@@ -790,7 +999,7 @@ mod tests {
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => assert_eq!(args.trace.heartbeat_s, Some(0.25)),
-                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
             }
@@ -872,10 +1081,148 @@ mod tests {
         if let Ok(cli) = parsed {
             match cli.command {
                 Command::Solve(args) => assert_eq!(args.oracle.primal_cutoff, Some(-42.5)),
-                Command::Lp { .. } | Command::Check { .. } | Command::Inspect { .. } => {
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
                     assert!(matches!(cli.command, Command::Solve(_)));
                 }
             }
         }
+    }
+
+    #[test]
+    fn cli_parses_lp_dualize_and_capture_flags() {
+        use super::{Cli, Command, DualizePolicyArg};
+        use clap::Parser;
+        use edt_solver_core::lp::DualizePolicy;
+        use std::path::PathBuf;
+
+        let solve_parsed = Cli::try_parse_from([
+            "edt-solver",
+            "solve",
+            "dummy.mps",
+            "--lp-dualize",
+            "on",
+            "--capture-lns-snapshot",
+            "lns.json",
+            "--capture-num-fail-snapshot",
+            "num.json",
+        ]);
+        assert!(solve_parsed.is_ok(), "solve parse failed: {solve_parsed:?}");
+        if let Ok(cli) = solve_parsed {
+            match cli.command {
+                Command::Solve(args) => {
+                    assert_eq!(args.exec.lp_dualize, DualizePolicyArg::On);
+                    assert_eq!(
+                        DualizePolicy::from(args.exec.lp_dualize),
+                        DualizePolicy::Forced
+                    );
+                    assert_eq!(
+                        args.capture.capture_lns_snapshot,
+                        Some(PathBuf::from("lns.json"))
+                    );
+                    assert_eq!(
+                        args.capture.capture_num_fail_snapshot,
+                        Some(PathBuf::from("num.json"))
+                    );
+                }
+                Command::Lp(_) | Command::Check { .. } | Command::Inspect { .. } => {
+                    assert!(matches!(cli.command, Command::Solve(_)));
+                }
+            }
+        }
+
+        assert!(
+            Cli::try_parse_from(["edt-solver", "solve", "dummy.mps", "--no-crossover"]).is_err(),
+            "--no-crossover must only be accepted on the lp subcommand"
+        );
+    }
+
+    #[test]
+    fn cli_lp_barrier_no_crossover_and_dualize_json_reports() {
+        use super::{Cli, Command, DualizePolicyArg, LpMethodArg, run_lp};
+        use clap::Parser;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "edt_solver_cli_lp_diag_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        let mps_path = dir.join("small.mps");
+        let bar_json = dir.join("barrier_only.json");
+        let dual_json = dir.join("dual_lp.json");
+        let mps = "NAME          SMALL_LP\nROWS\n N  OBJ\n L  R1\n L  R2\nCOLUMNS\n    X1        OBJ       -3.0\n    X1        R1         2.0\n    X1        R2         1.0\n    X2        OBJ       -2.0\n    X2        R1         1.0\n    X2        R2         2.0\nRHS\n    RHS1      R1         8.0\n    RHS1      R2         7.0\nBOUNDS\n UP BND1      X1         5.0\n UP BND1      X2         5.0\nENDATA\n";
+        assert!(fs::write(&mps_path, mps).is_ok());
+        let mps_s = mps_path.to_str().unwrap_or("small.mps");
+
+        let lp_parsed = Cli::try_parse_from([
+            "edt-solver",
+            "lp",
+            mps_s,
+            "--lp-method",
+            "barrier",
+            "--lp-dualize",
+            "off",
+            "--no-crossover",
+            "--json-out",
+            bar_json.to_str().unwrap_or("barrier_only.json"),
+        ]);
+        assert!(lp_parsed.is_ok(), "lp parse failed: {lp_parsed:?}");
+        if let Ok(cli) = lp_parsed
+            && let Command::Lp(args) = cli.command
+        {
+            assert_eq!(args.lp_method, LpMethodArg::Barrier);
+            assert_eq!(args.lp_dualize, DualizePolicyArg::Off);
+            assert!(args.no_crossover);
+            assert!(run_lp(&args).is_ok());
+            let v: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&bar_json).unwrap_or_default())
+                    .unwrap_or(serde_json::Value::Null);
+            assert_eq!(v["no_crossover"], true);
+            assert_eq!(v["status"], "Optimal");
+            assert!((v["primal_obj"].as_f64().unwrap_or(f64::NAN) - (-13.0)).abs() < 1e-4);
+            assert!((v["dual_obj"].as_f64().unwrap_or(f64::NAN) - (-13.0)).abs() < 1e-4);
+        }
+
+        let dual_parsed = Cli::try_parse_from([
+            "edt-solver",
+            "lp",
+            mps_s,
+            "--lp-method",
+            "dual",
+            "--lp-dualize",
+            "on",
+            "--json-out",
+            dual_json.to_str().unwrap_or("dual_lp.json"),
+        ]);
+        assert!(dual_parsed.is_ok());
+        if let Ok(cli) = dual_parsed
+            && let Command::Lp(args) = cli.command
+        {
+            assert!(run_lp(&args).is_ok());
+            let v: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&dual_json).unwrap_or_default())
+                    .unwrap_or(serde_json::Value::Null);
+            assert_eq!(v["lp_dualize"], "on");
+            assert_eq!(v["no_crossover"], false);
+            assert_eq!(v["status"], "Optimal");
+            assert!((v["obj_value"].as_f64().unwrap_or(f64::NAN) - (-13.0)).abs() < 1e-6);
+        }
+
+        let bad_nc = Cli::try_parse_from([
+            "edt-solver",
+            "lp",
+            mps_s,
+            "--lp-method",
+            "dual",
+            "--no-crossover",
+        ]);
+        assert!(bad_nc.is_ok());
+        if let Ok(cli) = bad_nc
+            && let Command::Lp(args) = cli.command
+        {
+            assert!(run_lp(&args).is_err());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

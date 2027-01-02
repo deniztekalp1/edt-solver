@@ -25,8 +25,8 @@ use crate::search::plunge_cache::propagate_node_obj_and_clique;
 use crate::search::submip::{RcFixInput, apply_local_reduced_cost_fixing};
 use crate::search::tree_state::BoundChain;
 use crate::search::types::{
-    BoundChange, BranchParentMeta, SearchNode, is_integer_feasible, make_branch_children,
-    node_safe_dual, select_plunge_branch_var, to_min_obj,
+    BoundChange, BranchOrigin, BranchParentMeta, SearchNode, is_integer_feasible,
+    make_branch_children, node_safe_dual, select_plunge_branch_var, to_min_obj,
 };
 use crate::stats::{BoundPruneSite, LpEpochTelemetry, LpTelemetry};
 use crate::types::PrimalBound;
@@ -66,6 +66,8 @@ pub(super) struct OptimalNodeResult {
 struct WorkerStepMeta {
     depth: u32,
     iters: u64,
+    lp_work: u64,
+    branch_origin: BranchOrigin,
     recovered: bool,
     extra_lp_tel: Option<LpTelemetry>,
 }
@@ -75,6 +77,8 @@ impl WorkerStepMeta {
         SlotStep {
             depth: self.depth,
             iters: self.iters,
+            lp_work: self.lp_work,
+            branch_origin: self.branch_origin,
             recovered: self.recovered,
             extra_lp_tel: self.extra_lp_tel,
             kind,
@@ -371,6 +375,7 @@ fn branch_worker_node(
         basis: &arc_basis,
         active_cuts: &snap.model.lp_epoch.active_cuts,
         record_pseudocost: !opt.cut_free_fallback,
+        branch_origin: BranchOrigin::Standard,
     };
     let mut tmp_id = 0u64;
     let (mut left, mut right) = make_branch_children(
@@ -510,6 +515,8 @@ fn eval_node_on_worker(
     let meta = WorkerStepMeta {
         depth: node.depth,
         iters: lp_out.iters,
+        lp_work: lp_out.lp_work,
+        branch_origin: node.branch_origin,
         recovered: lp_out.recovered,
         extra_lp_tel: lp_out.extra_tel,
     };
@@ -546,12 +553,14 @@ fn eval_node_on_worker(
                 budget_throttled,
             })
         }
-        NodeLpOutcome::UnresolvedNumerical { fallback_branch } => {
-            meta.into_done(SlotStepKind::UnresolvedNumerical {
-                node,
-                fallback_branch,
-            })
-        }
+        NodeLpOutcome::UnresolvedNumerical {
+            status,
+            fallback_branch,
+        } => meta.into_done(SlotStepKind::UnresolvedNumerical {
+            node,
+            status,
+            fallback_branch,
+        }),
         NodeLpOutcome::Optimal(lp_sol) => finish_worker_lp(
             meta,
             *lp_sol,
@@ -599,6 +608,8 @@ pub(super) fn eval_virtual_slot(
             steps.push(SlotStep {
                 depth: node.depth,
                 iters: 0,
+                lp_work: 0,
+                branch_origin: BranchOrigin::Standard,
                 recovered: false,
                 extra_lp_tel: None,
                 kind: SlotStepKind::Incomplete {

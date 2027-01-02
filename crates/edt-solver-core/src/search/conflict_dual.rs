@@ -1117,6 +1117,7 @@ mod tests {
             toggles,
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         }
     }
 
@@ -1211,12 +1212,13 @@ mod tests {
                 from_rc_fix: false,
             }]),
             basis: None,
-            origin: Some(crate::search::types::BranchOrigin {
+            origin: Some(crate::search::types::PseudocostOrigin {
                 var: 0,
                 dir: BranchDir::Up,
                 parent_lp_obj: 1.5,
                 parent_frac: 0.5,
             }),
+            branch_origin: crate::search::types::BranchOrigin::Standard,
         });
         st.push_open_node(SearchNode {
             id: NodeId(2),
@@ -1230,12 +1232,13 @@ mod tests {
                 from_rc_fix: false,
             }]),
             basis: None,
-            origin: Some(crate::search::types::BranchOrigin {
+            origin: Some(crate::search::types::PseudocostOrigin {
                 var: 0,
                 dir: BranchDir::Down,
                 parent_lp_obj: 1.5,
                 parent_frac: 0.5,
             }),
+            branch_origin: crate::search::types::BranchOrigin::Standard,
         });
 
         let ctrl = run_serial_node_step(&env, &mut st);

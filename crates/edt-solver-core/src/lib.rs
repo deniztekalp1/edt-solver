@@ -12,6 +12,7 @@ pub mod presolve;
 pub mod problem;
 pub mod profiler;
 pub mod reformulate;
+pub mod replay;
 pub mod row_activity;
 pub mod search;
 pub mod solution;
