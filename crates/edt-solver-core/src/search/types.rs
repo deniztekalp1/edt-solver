@@ -401,6 +401,7 @@ pub(super) struct Pseudocosts {
     global_down_cnt: u64,
     global_up_sum: f64,
     global_up_cnt: u64,
+    last_refresh_nodes: u64,
 }
 
 impl Pseudocosts {
@@ -414,6 +415,44 @@ impl Pseudocosts {
             global_down_cnt: 0,
             global_up_sum: 0.0,
             global_up_cnt: 0,
+            last_refresh_nodes: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn last_refresh_nodes(&self) -> u64 {
+        self.last_refresh_nodes
+    }
+
+    /// Exact-mean-preserving pseudocost aging in deep trees: halves sample counts above
+    /// `STRONG_BRANCH_RELIABLE_CNT` so recent subtree observations adapt faster without
+    /// re-marking already-reliable variables as unreliable for strong branching.
+    pub(super) fn age_weights(&mut self, nodes_processed: u64) {
+        self.last_refresh_nodes = nodes_processed;
+        for (sum, cnt) in self.down_sum.iter_mut().zip(&mut self.down_cnt) {
+            if *cnt > STRONG_BRANCH_RELIABLE_CNT {
+                let avg = *sum / f64::from(*cnt);
+                *cnt = (*cnt / 2).max(STRONG_BRANCH_RELIABLE_CNT);
+                *sum = avg * f64::from(*cnt);
+            }
+        }
+        for (sum, cnt) in self.up_sum.iter_mut().zip(&mut self.up_cnt) {
+            if *cnt > STRONG_BRANCH_RELIABLE_CNT {
+                let avg = *sum / f64::from(*cnt);
+                *cnt = (*cnt / 2).max(STRONG_BRANCH_RELIABLE_CNT);
+                *sum = avg * f64::from(*cnt);
+            }
+        }
+        let min_global = u64::from(STRONG_BRANCH_RELIABLE_CNT);
+        if self.global_down_cnt > min_global {
+            let avg = self.global_down_sum / (self.global_down_cnt as f64);
+            self.global_down_cnt = (self.global_down_cnt / 2).max(min_global);
+            self.global_down_sum = avg * (self.global_down_cnt as f64);
+        }
+        if self.global_up_cnt > min_global {
+            let avg = self.global_up_sum / (self.global_up_cnt as f64);
+            self.global_up_cnt = (self.global_up_cnt / 2).max(min_global);
+            self.global_up_sum = avg * (self.global_up_cnt as f64);
         }
     }
 
@@ -1014,5 +1053,39 @@ mod tests {
                 offset: 0.0
             })
         );
+    }
+
+    #[test]
+    fn pseudocost_aging_preserves_exact_means_and_reliability_floor() {
+        let mut pc = Pseudocosts::new(3);
+        for _ in 0..10 {
+            pc.record(0, BranchDir::Down, 5.0, 0.5);
+            pc.record(0, BranchDir::Up, 2.0, 0.5);
+        }
+        for _ in 0..3 {
+            pc.record(1, BranchDir::Down, 3.0, 0.5);
+            pc.record(1, BranchDir::Up, 3.0, 0.5);
+        }
+        for _ in 0..5 {
+            pc.record(2, BranchDir::Down, 4.0, 0.5);
+            pc.record(2, BranchDir::Up, 6.0, 0.5);
+        }
+
+        let mut unaged = pc.clone();
+        pc.age_weights(2_000);
+        assert_eq!(pc.last_refresh_nodes(), 2_000);
+
+        assert!((pc.avg_down(0) - 10.0).abs() < 1e-12);
+        assert!((pc.avg_up(0) - 4.0).abs() < 1e-12);
+        assert!((pc.avg_down(2) - 8.0).abs() < 1e-12);
+        assert!((pc.avg_up(2) - 12.0).abs() < 1e-12);
+
+        assert!(!pc.is_unreliable(0));
+        assert!(pc.is_unreliable(1));
+        assert!(!pc.is_unreliable(2));
+
+        pc.record(0, BranchDir::Down, 50.0, 0.5);
+        unaged.record(0, BranchDir::Down, 50.0, 0.5);
+        assert!(pc.avg_down(0) > unaged.avg_down(0) + 5.0);
     }
 }
