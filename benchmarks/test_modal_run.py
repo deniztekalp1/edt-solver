@@ -549,6 +549,58 @@ class TestModalRunHelpers(unittest.TestCase):
             self.assertIn("popso (s)", md)
             self.assertIn("Cut pool & LP epochs", md)
 
+    def test_solver_version_check_cmd_handles_large_output_and_propagates_failures(self) -> None:
+        import os
+        import stat
+        import subprocess
+
+        self.assertNotIn("|| true", modal_run.SOLVER_VERSION_CHECK_CMD)
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td)
+            solchecker = bin_dir / "solchecker"
+            solchecker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            solchecker.chmod(solchecker.stat().st_mode | stat.S_IXUSR)
+
+            for name, body in {
+                "highs": "#!/bin/sh\necho 'HiGHS 1.16.1'\n",
+                "popso": "#!/bin/sh\necho 'popso 0.30.0'\n",
+                "scip": (
+                    "#!/bin/sh\n"
+                    "echo 'SCIP version 10.1.0'\n"
+                    "python3 -c 'print(\"x\" * 200000)'\n"
+                ),
+            }.items():
+                p = bin_dir / name
+                p.write_text(body, encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            env["SOLCHECKER_BIN"] = str(solchecker)
+
+            ok = subprocess.run(
+                ["/bin/sh", "-c", modal_run.SOLVER_VERSION_CHECK_CMD],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+            self.assertIn("SCIP version 10.1.0", ok.stdout)
+
+            failing_scip = bin_dir / "scip"
+            failing_scip.write_text("#!/bin/sh\necho 'missing lib' >&2\nexit 127\n", encoding="utf-8")
+            failing_scip.chmod(failing_scip.stat().st_mode | stat.S_IXUSR)
+
+            fail = subprocess.run(
+                ["/bin/sh", "-c", modal_run.SOLVER_VERSION_CHECK_CMD],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(fail.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

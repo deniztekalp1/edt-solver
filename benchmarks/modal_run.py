@@ -54,6 +54,15 @@ except ImportError:  # pragma: no cover
     modal = None  # type: ignore[assignment]
 
 SOLCHECKER_ZIP_URL = "https://miplib.zib.de/downloads/miplib2017-testscript-v1.0.4.zip"
+SOLVER_VERSION_CHECK_CMD = (
+    "set -eu; "
+    "for bin in highs scip popso; do "
+    "which \"$bin\"; "
+    "ver=$(\"$bin\" --version); "
+    "printf '%s\\n' \"$ver\" | sed -n '1p'; "
+    "done; "
+    "test -x \"${SOLCHECKER_BIN:-/usr/local/bin/solchecker}\""
+)
 
 APP_NAME = "edt-solver-bench"
 CACHE_VOL_NAME = "edt-solver-miplib-cache"
@@ -606,11 +615,11 @@ if modal is not None:
             "ca-certificates",
             "unzip",
         )
-        .micromamba_install("highs", "scip", channels=["conda-forge"])
-        .pip_install("popso==0.17.7")
+        .micromamba_install("highs=1.16.1", "scip", channels=["conda-forge"])
+        .pip_install("popso==0.30.0")
         .run_commands(
             SOLCHECKER_BUILD_CMD,
-            "which highs && highs --version | head -n 1 && which scip && scip --version | head -n 1 && which popso && popso --version | head -n 1 && test -x /usr/local/bin/solchecker",
+            SOLVER_VERSION_CHECK_CMD,
         )
         .env(
             {
