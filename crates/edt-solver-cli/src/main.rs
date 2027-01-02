@@ -484,6 +484,7 @@ struct BarrierOnlyReport {
     no_crossover: bool,
     status: String,
     iters: u32,
+    l_nnz: usize,
     primal_rel_err: f64,
     dual_rel_err: f64,
     gap_rel_err: f64,
@@ -564,10 +565,11 @@ fn run_lp_barrier_only(
         .as_ref()
         .map_or((None, None), |pt| compute_barrier_objectives(lp, pt));
     println!(
-        "instance={} status={:?} iters={} primal_rel_err={:.3e} dual_rel_err={:.3e} gap_rel_err={:.3e} primal_obj={:?} dual_obj={:?} time={:.4}s",
+        "instance={} status={:?} iters={} l_nnz={} primal_rel_err={:.3e} dual_rel_err={:.3e} gap_rel_err={:.3e} primal_obj={:?} dual_obj={:?} time={:.4}s",
         instance,
         bar.status,
         bar.iters,
+        bar.factor_nnz,
         bar.primal_rel_err,
         bar.dual_rel_err,
         bar.gap_rel_err,
@@ -582,6 +584,7 @@ fn run_lp_barrier_only(
             no_crossover: true,
             status: format!("{:?}", bar.status),
             iters: bar.iters,
+            l_nnz: bar.factor_nnz,
             primal_rel_err: bar.primal_rel_err,
             dual_rel_err: bar.dual_rel_err,
             gap_rel_err: bar.gap_rel_err,
