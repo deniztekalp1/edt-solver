@@ -13,6 +13,7 @@ const REFRESH_INTERVAL: u64 = 100_000;
 const WORK_FLUSH_MASK: u64 = 63;
 const MAX_LIFTS_PER_VISIT: usize = 256;
 const MAX_LP_POLISH_CALLS: u32 = 4;
+const ADAPTIVE_EFFORT_MAX_MULT: u64 = 4;
 const BMS_OBJ_WINDOW: usize = 1_000;
 const BMS_UNSAT_ROWS: usize = 10;
 const BMS_UNSAT_OPS: usize = 2_250;
@@ -47,6 +48,7 @@ pub struct LocalMipInput<'a> {
 struct EffortTrack {
     move_idx: u64,
     effort: u64,
+    effective_max_effort: u64,
     pending_work: u64,
     last_progress_effort: u64,
     min_unsat: usize,
@@ -74,7 +76,7 @@ struct LocalMipState {
 }
 
 impl LocalMipState {
-    fn new(model: &HalfRowModel<'_>, seed: u64, cutoff_min_obj: Option<f64>) -> Self {
+    fn new(model: &HalfRowModel<'_>, cfg: LocalMipConfig) -> Self {
         Self {
             x: vec![0.0; model.num_cols],
             gap: vec![0.0; model.num_rows],
@@ -90,12 +92,13 @@ impl LocalMipState {
             track: EffortTrack {
                 move_idx: 0,
                 effort: 0,
+                effective_max_effort: cfg.max_effort,
                 pending_work: 0,
                 last_progress_effort: 0,
                 min_unsat: usize::MAX,
             },
-            obj_bound: cutoff_min_obj.map(strict_obj_target),
-            rng: SplitMix64::new(seed),
+            obj_bound: cfg.cutoff_min_obj.map(strict_obj_target),
+            rng: SplitMix64::new(cfg.seed),
         }
     }
 
@@ -260,6 +263,13 @@ pub(crate) fn post_lp_local_mip_efforts(
     effort_pair(num_rows, num_int, nnz, ms, ss)
 }
 
+#[inline]
+fn extend_effort_cap(effective_max_effort: u64, base_max_effort: u64) -> u64 {
+    let cap = base_max_effort.saturating_mul(ADAPTIVE_EFFORT_MAX_MULT);
+    let step = (base_max_effort / 2).max(1);
+    effective_max_effort.saturating_add(step).min(cap)
+}
+
 fn record_incumbent(
     st: &mut LocalMipState,
     best: &mut Option<VerifiedInc>,
@@ -289,7 +299,7 @@ fn handle_feasible_visit(
     }
     let mut lifted = false;
     for _ in 0..MAX_LIFTS_PER_VISIT {
-        if st.track.effort >= input.cfg.max_effort
+        if st.track.effort >= st.track.effective_max_effort
             || input.cfg.budget.is_time_exceeded()
             || !lift_move(model, st)
         {
@@ -357,14 +367,14 @@ pub fn try_local_mip(
         return None;
     }
     let model = HalfRowModel::from_lp(input.reduced, input.lp)?;
-    let mut st = LocalMipState::new(&model, cfg.seed, cfg.cutoff_min_obj);
+    let mut st = LocalMipState::new(&model, cfg);
     let (mut best, mut best_min_obj) = (None, cfg.cutoff_min_obj);
     let (mut lp_polish_calls, mut restart_idx, mut false_feas_strikes) = (0u32, 0u32, 0u32);
     let stall_limit = cfg.stall_effort.max(1);
 
     st.init_assignment(&model, input.init_x, restart_idx);
 
-    while st.track.effort < cfg.max_effort {
+    while st.track.effort < st.track.effective_max_effort {
         if (st.track.move_idx & WORK_FLUSH_MASK) == 0 {
             st.flush_work();
             if cfg.budget.is_time_exceeded() {
@@ -390,7 +400,13 @@ pub fn try_local_mip(
             if model.obj_vars.is_empty() && best.is_some() {
                 break;
             }
-            false_feas_strikes = if verified { 0 } else { false_feas_strikes + 1 };
+            if verified {
+                st.track.effective_max_effort =
+                    extend_effort_cap(st.track.effective_max_effort, cfg.max_effort);
+                false_feas_strikes = 0;
+            } else {
+                false_feas_strikes += 1;
+            }
             let stuck = false_feas_strikes >= 4 || !breakthrough_move(&model, &mut st);
             if stuck {
                 false_feas_strikes = 0;
@@ -1268,6 +1284,165 @@ mod tests {
                 .heuristics
                 .contains_key(Component::LocalMip.as_str()),
             "disabled local_mip should not appear in heuristic telemetry"
+        );
+    }
+
+    fn make_multi_pair_descent(num_pairs: usize) -> MipProblem {
+        let mut vars = Vec::with_capacity(num_pairs * 2);
+        let mut rows = Vec::with_capacity(num_pairs);
+        for k in 0..num_pairs {
+            vars.push(Variable {
+                name: format!("a{k}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 10.0,
+            });
+            vars.push(Variable {
+                name: format!("b{k}"),
+                var_type: VarType::Binary,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            });
+            rows.push(ConstraintRow {
+                name: format!("cov{k}"),
+                sense: RowSense::Ge,
+                lhs: 1.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx((2 * k) as u32), ColIdx((2 * k + 1) as u32)],
+                vals: vec![1.0, 1.0],
+            });
+        }
+        MipProblem::new(
+            "lmip_pair_descent".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        )
+    }
+
+    #[test]
+    fn adaptive_effort_extension_descends_beyond_base_cap() {
+        let num_pairs = 12;
+        let prob = make_multi_pair_descent(num_pairs);
+        let map = identity_map(prob.num_vars());
+        let lp = LpProblem::from_mip(&prob, None, None);
+
+        let mut subopt = vec![0.0; num_pairs * 2];
+        for k in 0..num_pairs {
+            subopt[2 * k] = 1.0;
+        }
+        assert_eq!(verify_original_solution(&prob, &subopt), Some(120.0));
+
+        let base_effort = 350u64;
+        let descend_input = LocalMipInput {
+            orig_problem: &prob,
+            reduced: &prob,
+            map: &map,
+            lp: &lp,
+            init_x: Some(&subopt),
+            cfg: LocalMipConfig {
+                max_effort: base_effort,
+                stall_effort: 200,
+                budget: Budget::unbounded(),
+                seed: 314,
+                cutoff_min_obj: Some(120.0),
+            },
+        };
+        let mut iters = 0u64;
+        let (res, descent_work) = {
+            let _session = crate::work::WorkSession::new(None);
+            let w0 = crate::work::current();
+            let out = try_local_mip(&descend_input, None, &mut iters);
+            (out, crate::work::current().saturating_sub(w0))
+        };
+        assert!(res.is_some());
+        assert!(
+            descent_work > base_effort / 8,
+            "actively descending run should extend past base max_effort (work={descent_work}, base_work={})",
+            base_effort / 8
+        );
+        if let Some((obj, sol)) = res {
+            assert_eq!(verify_original_solution(&prob, &sol), Some(obj));
+            assert!(
+                obj < 100.0,
+                "expected multi-step descent < 100.0, got {obj}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_effort_extension_stops_promptly_on_infeasible_stall() {
+        let unsat_prob = MipProblem::new(
+            "lmip_unsat_stall".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 1.0,
+                },
+            ],
+            vec![
+                ConstraintRow {
+                    name: "ge".to_string(),
+                    sense: RowSense::Ge,
+                    lhs: 2.0,
+                    rhs: f64::INFINITY,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "le".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        let unsat_map = identity_map(2);
+        let unsat_lp = LpProblem::from_mip(&unsat_prob, None, None);
+        let stall_input = LocalMipInput {
+            orig_problem: &unsat_prob,
+            reduced: &unsat_prob,
+            map: &unsat_map,
+            lp: &unsat_lp,
+            init_x: None,
+            cfg: LocalMipConfig {
+                max_effort: 50_000,
+                stall_effort: 150,
+                budget: Budget::unbounded(),
+                seed: 314,
+                cutoff_min_obj: None,
+            },
+        };
+        let mut iters = 0u64;
+        let (stall_res, stall_work) = {
+            let _session = crate::work::WorkSession::new(None);
+            let w0 = crate::work::current();
+            let out = try_local_mip(&stall_input, None, &mut iters);
+            (out, crate::work::current().saturating_sub(w0))
+        };
+        assert!(stall_res.is_none());
+        assert!(
+            stall_work < 1_000,
+            "stalling run should stop promptly without burning max_effort (work={stall_work})"
         );
     }
 }
