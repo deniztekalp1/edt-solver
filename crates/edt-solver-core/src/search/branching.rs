@@ -222,6 +222,99 @@ fn rank_fractional_vars(ctx: &BranchCtx<'_>, pc: &Pseudocosts) -> Vec<(usize, f6
     fracs
 }
 
+/// Deterministic slow-LP strong-branching cost guard thresholds.
+const SB_SLOW_WORK_GRACE: u64 = 12_000_000;
+const SB_SLOW_WORK_SHARE_DIV: u64 = 5;
+const SB_ROOT_NODE_WORK_CAP: u64 = 12_000_000;
+const SB_TREE_NODE_WORK_CAP: u64 = 5_000_000;
+const SB_EXPENSIVE_CAND_WORK: u64 = 1_000_000;
+const SB_THROTTLED_PROBE_LIMIT: u64 = STRONG_BRANCH_ITER_LIMIT / 2;
+
+#[derive(Default, Clone, Copy)]
+struct SbNodeProgress {
+    iters: u64,
+    work: u64,
+    probed_cands: u64,
+    resolved_cands: u64,
+    streak: u32,
+    best_low_gain: bool,
+}
+
+#[inline]
+const fn sb_slow_lp_budget_exceeded(
+    depth: u32,
+    cands_probed: u64,
+    yield_events: u64,
+    sb_work: u64,
+    node_lp_work: u64,
+) -> bool {
+    if depth == 0 || sb_work < SB_SLOW_WORK_GRACE || cands_probed == 0 {
+        return false;
+    }
+    if sb_work / cands_probed < SB_EXPENSIVE_CAND_WORK || yield_events >= cands_probed {
+        return false;
+    }
+    let tree_lp_work = sb_work.saturating_add(node_lp_work);
+    sb_work.saturating_mul(SB_SLOW_WORK_SHARE_DIV) > tree_lp_work
+}
+
+#[inline]
+const fn sb_node_work_cap(depth: u32) -> u64 {
+    if depth == 0 {
+        SB_ROOT_NODE_WORK_CAP
+    } else {
+        SB_TREE_NODE_WORK_CAP
+    }
+}
+
+#[inline]
+const fn sb_is_expensive_node(depth: u32, probed_cands: u64, node_work: u64) -> bool {
+    depth > 0 && probed_cands > 0 && node_work / probed_cands >= SB_EXPENSIVE_CAND_WORK
+}
+
+#[inline]
+const fn sb_probe_iter_limit(depth: u32, probed_cands: u64, node_work: u64) -> u64 {
+    if sb_is_expensive_node(depth, probed_cands, node_work) {
+        SB_THROTTLED_PROBE_LIMIT
+    } else {
+        STRONG_BRANCH_ITER_LIMIT
+    }
+}
+
+#[inline]
+const fn sb_should_stop_node(depth: u32, prog: SbNodeProgress) -> bool {
+    let iter_cap = if depth == 0 { 800u64 } else { 360u64 };
+    if prog.iters >= iter_cap || prog.streak >= 4 {
+        return true;
+    }
+    let min_cands = if depth == 0 { 2 } else { 1 };
+    if prog.probed_cands >= min_cands && prog.work >= sb_node_work_cap(depth) {
+        return true;
+    }
+    if sb_is_expensive_node(depth, prog.probed_cands, prog.work) {
+        if prog.streak >= 2 {
+            return true;
+        }
+        if prog.probed_cands >= 2 && (prog.resolved_cands == 0 || prog.best_low_gain) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn pair_had_resolved_probe(p: &ProbePairOut) -> bool {
+    let resolved = |s: Option<&LpProbeOutcome>| {
+        s.is_some_and(|o| {
+            matches!(
+                o.status,
+                LpStatus::Optimal | LpStatus::Infeasible | LpStatus::DualCutoff
+            )
+        })
+    };
+    resolved(p.sol_d.as_ref()) || resolved(p.sol_u.as_ref())
+}
+
 /// Selects the next branching decision with pre-probe FBBT, weaker-bound common deductions,
 /// certified child dual reuse, and variance-aware pseudocost reliability.
 pub(super) fn select_branching_decision(
@@ -232,7 +325,19 @@ pub(super) fn select_branching_decision(
     if fracs.is_empty() {
         return BranchDecision::AllIntegral;
     }
+    let sb_econ = state.telemetry.search.sb_economics;
+    let yield_events = sb_econ
+        .certified_prunes
+        .saturating_add(sb_econ.bound_tightenings);
+    let node_lp_work = state.profiler.work_units(ProfileComponent::NodeLp);
     let can_sb = ctx.base.enable_strong_branching
+        && !sb_slow_lp_budget_exceeded(
+            ctx.base.depth,
+            sb_econ.candidates_probed,
+            yield_events,
+            sb_econ.work_units,
+            node_lp_work,
+        )
         && ctx.base.budget.remaining_secs() > 0.05
         && !ctx.base.budget.lp_iters_exceeded(*state.lp_iters)
         && fracs.len() > 1;
@@ -605,6 +710,7 @@ fn eval_sb_worker_bucket(
     snap: Option<&ProbeParentSnapshot>,
     ctx: &SoundBranchCtx<'_>,
     worker_cap: Option<u64>,
+    worker_work_cap: u64,
 ) -> WorkerSbChunk {
     let mut work = 0u64;
     let collect = crate::work::WorkCollect::new(&mut work);
@@ -613,10 +719,14 @@ fn eval_sb_worker_bucket(
         |_| base_solver_ref.clone_fresh_workspace(),
     );
     let mut sc = SbScratch::new(ctx.lp.num_cols, ctx.lp.num_rows);
-    let (mut used, mut out) = (0u64, Vec::with_capacity(bucket.len()));
+    let (mut used, mut probed, mut out) = (0u64, 0u64, Vec::with_capacity(bucket.len()));
     for (c_idx, col, fd) in bucket {
+        let cur_work = crate::work::current();
+        if probed >= 1 && cur_work >= worker_work_cap {
+            break;
+        }
         let mut common = Vec::new();
-        let lim = STRONG_BRANCH_ITER_LIMIT;
+        let lim = sb_probe_iter_limit(ctx.base.depth, probed, cur_work);
         let pair = probe_candidate_pair(
             &mut w_solver,
             &mut sc,
@@ -626,6 +736,7 @@ fn eval_sb_worker_bucket(
             &mut common,
         );
         used = used.saturating_add(pair.iters);
+        probed = probed.saturating_add(1);
         let done = pair.exhausted;
         out.push((c_idx, col, fd, pair, common));
         if done {
@@ -655,6 +766,7 @@ fn run_parallel_strong_branching(
         }
         None => None,
     };
+    let worker_work_cap = (sb_node_work_cap(ctx.base.depth) / (n_par as u64).max(1)).max(1);
     let mut buckets: Vec<Vec<(usize, usize, f64)>> = vec![Vec::new(); n_par];
     for (i, &(j, fd)) in sb_cands.iter().enumerate() {
         buckets[i % n_par].push((i, j, fd));
@@ -666,7 +778,11 @@ fn run_parallel_strong_branching(
     std::thread::scope(|s| {
         let handles: Vec<_> = buckets
             .into_iter()
-            .map(|b| s.spawn(move || eval_sb_worker_bucket(b, base_ref, snap_ref, ctx, worker_cap)))
+            .map(|b| {
+                s.spawn(move || {
+                    eval_sb_worker_bucket(b, base_ref, snap_ref, ctx, worker_cap, worker_work_cap)
+                })
+            })
             .collect();
         for h in handles {
             if let Ok((mut chunk, tel, work)) = h.join() {
@@ -709,16 +825,33 @@ fn run_serial_strong_branching(
     state: &mut SoundBranchMut<'_>,
     sb_cands: &[(usize, f64)],
 ) -> Option<BranchDecision> {
-    let node_cap = if ctx.base.depth == 0 { 800u64 } else { 360u64 };
     let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
-    let (mut node_iters, mut streak) = (0u64, 0u32);
+    let work_start = crate::work::current();
+    let sb_work_before = state.telemetry.search.sb_economics.work_units;
+    let node_lp_work = state.profiler.work_units(ProfileComponent::NodeLp);
+    let mut prog = SbNodeProgress::default();
     let (mut extra, mut best, mut early) = (Vec::new(), None, None);
     for &(j, fd) in sb_cands {
-        if node_iters >= node_cap || streak >= 4 {
+        prog.work = crate::work::current().saturating_sub(work_start);
+        prog.best_low_gain = best.is_none_or(|(_, bs, _, _)| bs <= 1e-11);
+        if sb_should_stop_node(ctx.base.depth, prog) {
             break;
         }
+        if prog.probed_cands >= 1 {
+            let econ = state.telemetry.search.sb_economics;
+            let yield_events = econ.certified_prunes.saturating_add(econ.bound_tightenings);
+            if sb_slow_lp_budget_exceeded(
+                ctx.base.depth,
+                econ.candidates_probed,
+                yield_events,
+                sb_work_before.saturating_add(prog.work),
+                node_lp_work,
+            ) {
+                break;
+            }
+        }
         let base_iters = *state.lp_iters;
-        let lim = STRONG_BRANCH_ITER_LIMIT as usize;
+        let lim = sb_probe_iter_limit(ctx.base.depth, prog.probed_cands, prog.work) as usize;
         let extra_before = extra.len();
         let pair = probe_candidate_pair(
             state.lp_solver,
@@ -731,7 +864,11 @@ fn run_serial_strong_branching(
         let new_common = (extra.len() - extra_before) as u64;
         *state.lp_iters += pair.iters;
         *state.sb_lp_iters += pair.iters;
-        node_iters += pair.iters;
+        prog.iters = prog.iters.saturating_add(pair.iters);
+        prog.probed_cands = prog.probed_cands.saturating_add(1);
+        prog.resolved_cands = prog
+            .resolved_cands
+            .saturating_add(u64::from(pair_had_resolved_probe(&pair)));
         let econ = &mut state.telemetry.search.sb_economics;
         econ.candidates_probed = econ.candidates_probed.saturating_add(1);
         econ.bound_tightenings = econ.bound_tightenings.saturating_add(new_common);
@@ -745,8 +882,8 @@ fn run_serial_strong_branching(
                 early = Some(dec);
                 break;
             }
-            Ok(true) => streak = 0,
-            Ok(false) => streak += 1,
+            Ok(true) => prog.streak = 0,
+            Ok(false) => prog.streak += 1,
         }
     }
     if let Some(ref s) = snap {
@@ -1263,5 +1400,146 @@ mod tests {
             econ_a.child_lp_work > 0,
             "expected SB child LP work to be tracked"
         );
+        // Parallel SB must also remain deterministic across repeated runs.
+        let par_cfg = SolveConfig { threads: 2, ..cfg };
+        let par_a = solve_mip(&prob, &par_cfg);
+        let par_b = solve_mip(&prob, &par_cfg);
+        assert_eq!(par_a.stats.status, SolveStatus::Optimal);
+        assert_eq!(par_a.stats.status, par_b.stats.status);
+        assert_eq!(par_a.stats.nodes, par_b.stats.nodes);
+        assert_eq!(par_a.stats.lp_iters, par_b.stats.lp_iters);
+        assert_eq!(
+            par_a.stats.telemetry.search.sb_economics,
+            par_b.stats.telemetry.search.sb_economics
+        );
+    }
+
+    #[test]
+    fn slow_lp_sb_guard_bounds_slow_nodes_preserves_cheap_and_self_regulates() {
+        let (mip, lp) = make_common_deduction_mip();
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(root_sol.status, LpStatus::Optimal);
+        let primal = vec![2.5, 4.5];
+        let conflicts = ConflictPool::new(2);
+        let obj_prop = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
+
+        let make_ctx = |depth: u32| SoundBranchCtx {
+            base: BranchCtx {
+                reduced: &mip,
+                node_lb: &lp.col_lb,
+                node_ub: &lp.col_ub,
+                primal: &primal,
+                basis: &root_sol.basis,
+                int_vars: &[0, 1],
+                conflicts: &conflicts,
+                parent_min_obj: root_sol.obj_value,
+                primal_bound: None,
+                min_obj_offset: 0.0,
+                enable_strong_branching: true,
+                depth,
+                seed: 42,
+                threads: 1,
+                budget: Budget::deterministic(None, None),
+            },
+            lp: &lp,
+            obj_is_integral: true,
+            obj_prop: &obj_prop,
+            obj_cutoff: None,
+            parent_cutoff_tightened: false,
+        };
+
+        let run_case = |solver: &mut DualSimplexSolver,
+                        depth: u32,
+                        cands_probed: u64,
+                        yield_events: u64,
+                        sb_work: u64,
+                        node_lp_work: u64|
+         -> u64 {
+            let mut sb_scratch = SbScratch::new(2, lp.num_rows);
+            let mut pc = Pseudocosts::new(2);
+            let mut pc_var = PseudocostVariance::new(2);
+            let (mut lp_iters, mut sb_lp_iters) = (10_000u64, 2_000u64);
+            let mut telemetry = SubsystemTelemetry::default();
+            telemetry.search.sb_economics.candidates_probed = cands_probed;
+            telemetry.search.sb_economics.bound_tightenings = yield_events;
+            telemetry.search.sb_economics.work_units = sb_work;
+            let mut profiler = ComponentProfiler::default();
+            profiler.record_raw(ProfileComponent::NodeLp, 1, 0.0, node_lp_work);
+            let _ = select_branching_decision(
+                &make_ctx(depth),
+                &mut SoundBranchMut {
+                    lp_solver: solver,
+                    sb_scratch: &mut sb_scratch,
+                    pseudocosts: &mut pc,
+                    pc_var: &mut pc_var,
+                    lp_iters: &mut lp_iters,
+                    sb_lp_iters: &mut sb_lp_iters,
+                    telemetry: &mut telemetry,
+                    profiler: &mut profiler,
+                },
+            );
+            telemetry.search.strong_branch_calls
+        };
+
+        // 1) Below work grace: depth > 0 SB still executes even with slow probes.
+        assert_eq!(run_case(&mut solver, 1, 5, 0, SB_SLOW_WORK_GRACE - 1, 0), 1);
+        // 2) Cheap/medium-LP tree (avg work/cand < 1M): depth > 0 SB is untouched even at high share.
+        assert_eq!(run_case(&mut solver, 1, 25, 0, 20_000_000, 1_000_000), 1);
+        // 3) Slow-LP tree (>= 1M work/cand) with poor yield past grace and >20% share:
+        //    depth > 0 skips SB, while root (depth == 0) preserves SB.
+        assert_eq!(run_case(&mut solver, 1, 15, 0, 20_000_000, 10_000_000), 0);
+        assert_eq!(run_case(&mut solver, 0, 15, 0, 20_000_000, 10_000_000), 1);
+        // 4) High-yield slow-LP tree (>= 1 prune/tightening per candidate): SB is preserved.
+        assert_eq!(run_case(&mut solver, 1, 15, 15, 20_000_000, 10_000_000), 1);
+        // 5) Self-regulation: once node LP work catches up (<= 20% SB share), depth > 0 SB resumes.
+        assert_eq!(run_case(&mut solver, 1, 15, 0, 20_000_000, 80_000_000), 1);
+    }
+
+    #[test]
+    fn slow_lp_per_node_guard_throttles_and_stops_expensive_poor_probes() {
+        assert_eq!(
+            sb_probe_iter_limit(0, 2, 4_000_000),
+            STRONG_BRANCH_ITER_LIMIT
+        );
+        assert_eq!(
+            sb_probe_iter_limit(2, 2, 1_600_000),
+            STRONG_BRANCH_ITER_LIMIT
+        );
+        assert_eq!(
+            sb_probe_iter_limit(2, 2, 2_400_000),
+            SB_THROTTLED_PROBE_LIMIT
+        );
+
+        let cheap_prog = SbNodeProgress {
+            iters: 120,
+            work: 1_600_000,
+            probed_cands: 2,
+            resolved_cands: 0,
+            streak: 2,
+            best_low_gain: true,
+        };
+        assert!(!sb_should_stop_node(2, cheap_prog));
+
+        let slow_poor_prog = SbNodeProgress {
+            iters: 120,
+            work: 2_400_000,
+            probed_cands: 2,
+            resolved_cands: 0,
+            streak: 1,
+            best_low_gain: false,
+        };
+        assert!(sb_should_stop_node(2, slow_poor_prog));
+
+        let slow_cap_prog = SbNodeProgress {
+            iters: 60,
+            work: SB_TREE_NODE_WORK_CAP,
+            probed_cands: 1,
+            resolved_cands: 1,
+            streak: 0,
+            best_low_gain: false,
+        };
+        assert!(sb_should_stop_node(2, slow_cap_prog));
+        assert!(!sb_should_stop_node(0, slow_cap_prog));
     }
 }
