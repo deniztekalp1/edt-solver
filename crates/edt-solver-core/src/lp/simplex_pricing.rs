@@ -383,7 +383,30 @@ impl DualSimplexSolver {
             }
         }
         let move_dir = &self.basis.move_dir[..n];
+        let mut tmp = [0usize; 64];
         let mut c = 0usize;
+        while c + 64 <= n {
+            let mut k = 0usize;
+            for chunk in 0..8 {
+                let base = c + chunk * 8;
+                let block = &alpha_vals[base..base + 8];
+                if block.iter().any(|&v| v != 0.0) {
+                    let mv = &move_dir[base..base + 8];
+                    for off in 0..8 {
+                        let col = base + off;
+                        debug_assert_eq!(mv[off], MoveDir::from_status(self.basis.var_status[col]));
+                        let keep =
+                            usize::from(mv[off].is_active()) & usize::from(block[off] != 0.0);
+                        tmp[k & 63] = col;
+                        k += keep;
+                    }
+                }
+            }
+            if k > 0 {
+                self.pricing.row_alpha_idx.extend_from_slice(&tmp[..k]);
+            }
+            c += 64;
+        }
         while c + 8 <= n {
             let block = &alpha_vals[c..c + 8];
             if block.iter().any(|&v| v != 0.0) {
@@ -1391,5 +1414,74 @@ mod tests {
         assert_eq!(solver.meta.solve_telemetry.singular_rebuilds, 0);
         solver.align_nonbasic_statuses();
         assert!(solver.max_dual_infeas() <= solver.dual_tol());
+    }
+
+    #[test]
+    fn dense_pivot_row_64wide_gather_matches_scalar_reference_including_full_block() {
+        let n = 141usize;
+        let vars: Vec<Variable> = (0..n)
+            .map(|j| Variable {
+                name: format!("x{j}"),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 10.0,
+                obj: 1.0,
+            })
+            .collect();
+        // Row 0 touches all 64 cols in block 0 (testing k == 64), mixed entries in block 1
+        // (leaving chunk 80..88 all zero), plus 8-wide and scalar tail entries.
+        let mut row_cols = Vec::new();
+        let mut row_vals = Vec::new();
+        for j in 0..n {
+            let keep_nz = j < 64 || (!(80..88).contains(&j) && j % 3 != 0);
+            if keep_nz {
+                row_cols.push(ColIdx(j as u32));
+                row_vals.push(if j % 2 == 0 { 1.5 } else { -0.75 });
+            }
+        }
+        let rows = vec![ConstraintRow {
+            name: "r0".to_string(),
+            sense: RowSense::Le,
+            lhs: f64::NEG_INFINITY,
+            rhs: 100.0,
+            cols: row_cols,
+            vals: row_vals,
+        }];
+        let prob = MipProblem::new(
+            "dense_64wide".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let cfg = LpConfig {
+            use_scaling: false,
+            ..LpConfig::default()
+        };
+        let mut solver = DualSimplexSolver::new(&lp, false);
+        solver.prepare_solve(&lp.col_lb, &lp.col_ub, None, &cfg);
+        // Mark a few cols in block 1 and tail as FIXED (blocked) while keeping all 64 in block 0 active.
+        for j in [65, 72, 91, 130, 139] {
+            solver.set_var_status(j, VarStatus::FIXED);
+        }
+        solver.ftran.rho.indices.clear();
+        solver.ftran.rho.values.clear();
+        solver.ftran.rho.push(0, 2.0);
+        solver.pricing.row_alpha_idx.clear();
+        solver.compute_pivot_row_dense();
+
+        let expected: Vec<usize> = (0..n)
+            .filter(|&j| {
+                let nz = j < 64 || (!(80..88).contains(&j) && j % 3 != 0);
+                nz && solver.basis.move_dir[j].is_active()
+            })
+            .collect();
+        assert_eq!(solver.pricing.row_alpha_idx, expected);
+        for &j in &expected {
+            let coeff = if j % 2 == 0 { 1.5 } else { -0.75 };
+            assert!((solver.pricing.row_alpha_vals[j] - 2.0 * coeff).abs() < 1e-12);
+        }
     }
 }

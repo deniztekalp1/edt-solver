@@ -3,7 +3,7 @@
 
 use std::mem::size_of_val;
 
-use super::lu::{BasisFactor, DROP_TOL, SparseVec};
+use super::lu::{BasisFactor, SparseVec};
 
 /// Minimum basis dimension `m` before enabling hyper-sparse traversal.
 pub(crate) const MIN_HYPERSPARSE_DIM: usize = 384;
@@ -370,11 +370,13 @@ impl BasisFactor {
         let zk = wk / self.core.u.diag[cur];
         self.scratch.work[cur] = zk;
         self.record_ft_eta_entry(cur, k0, d_k0, zk);
-        let (cols, vals) = self.core.u.rows.slices(cur);
-        for (&c, &val) in cols.iter().zip(vals.iter()) {
-            let cu = c as usize;
-            self.scratch.work[cu] -= val * zk;
-            *max_k = (*max_k).max(cu);
+        if !self.core.u.rows.is_list_empty(cur) {
+            let (cols, vals) = self.core.u.rows.slices(cur);
+            for (&c, &val) in cols.iter().zip(vals.iter()) {
+                let cu = c as usize;
+                self.scratch.work[cu] -= val * zk;
+                *max_k = (*max_k).max(cu);
+            }
         }
     }
 
@@ -401,9 +403,23 @@ impl BasisFactor {
                 .position(|&x| x == k0)
                 .unwrap_or(0)
         } else {
-            for cur in k0..m {
-                if self.adaptive.core.u_moved_mark[cur] != moved_stamp {
-                    self.apply_ut_row_btran(cur, k0, d_k0, &mut max_k);
+            let mut cur = k0;
+            while cur + 8 <= m {
+                if self.scratch.work[cur..cur + 8].iter().any(|&v| v != 0.0) {
+                    for c in cur..cur + 8 {
+                        if self.scratch.work[c] != 0.0
+                            && self.adaptive.core.u_moved_mark[c] != moved_stamp
+                        {
+                            self.apply_ut_row_btran(c, k0, d_k0, &mut max_k);
+                        }
+                    }
+                }
+                cur += 8;
+            }
+            for c in cur..m {
+                if self.scratch.work[c] != 0.0 && self.adaptive.core.u_moved_mark[c] != moved_stamp
+                {
+                    self.apply_ut_row_btran(c, k0, d_k0, &mut max_k);
                 }
             }
             0
@@ -417,7 +433,7 @@ impl BasisFactor {
             let wk = self.scratch.work[self.core.etas.rows[s]];
             if wk != 0.0 {
                 for pos in self.core.etas.starts[s]..self.core.etas.starts[s + 1] {
-                    let j = self.core.etas.cols[pos];
+                    let j = self.core.etas.cols[pos] as usize;
                     self.scratch.work[j] -= self.core.etas.vals[pos] * wk;
                     max_k = max_k.max(j);
                 }
@@ -434,20 +450,13 @@ impl BasisFactor {
             let wk = self.scratch.work[k];
             if wk != 0.0 {
                 for idx in self.core.l.row_starts[k]..self.core.l.row_starts[k + 1] {
-                    self.scratch.work[self.core.l.row_cols[idx]] -= self.core.l.row_vals[idx] * wk;
+                    self.scratch.work[self.core.l.row_cols[idx] as usize] -=
+                        self.core.l.row_vals[idx] * wk;
                 }
             }
         }
 
-        for k in 0..=max_k {
-            let v = self.scratch.work[k];
-            if v != 0.0 {
-                self.scratch.work[k] = 0.0;
-                if EXACT || v.abs() > DROP_TOL {
-                    out.push(self.core.perm.row_perm[k], v);
-                }
-            }
-        }
+        self.gather_clear_row_perm_dense::<EXACT>(max_k + 1, out);
     }
 
     /// Exact bitset-ordered hyper-sparse FTRAN for bound-flip RHS vectors (bit-identical to `ftran_dense`).
@@ -505,7 +514,7 @@ impl BasisFactor {
                     if wk != 0.0 {
                         active_sig |= 1u128 << (k & 127);
                         for idx in self.core.l.col_starts[k]..self.core.l.col_starts[k + 1] {
-                            let r = self.core.l.col_rows[idx];
+                            let r = self.core.l.col_rows[idx] as usize;
                             self.scratch.work[r] -= self.core.l.col_vals[idx] * wk;
                             self.adaptive.set_active(r);
                         }
@@ -524,7 +533,9 @@ impl BasisFactor {
                 continue;
             }
             let dot: f64 = (self.core.etas.starts[s]..self.core.etas.starts[s + 1])
-                .map(|p| self.core.etas.vals[p] * self.scratch.work[self.core.etas.cols[p]])
+                .map(|p| {
+                    self.core.etas.vals[p] * self.scratch.work[self.core.etas.cols[p] as usize]
+                })
                 .sum();
             if dot != 0.0 {
                 let row_s = self.core.etas.rows[s];

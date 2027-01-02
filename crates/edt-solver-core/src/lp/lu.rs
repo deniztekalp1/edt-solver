@@ -69,10 +69,10 @@ pub(super) struct LuPerm {
 #[derive(Debug, Clone)]
 pub(super) struct LowerFactor {
     pub(super) col_starts: Vec<usize>,
-    pub(super) col_rows: Vec<usize>,
+    pub(super) col_rows: Vec<u32>,
     pub(super) col_vals: Vec<f64>,
     pub(super) row_starts: Vec<usize>,
-    pub(super) row_cols: Vec<usize>,
+    pub(super) row_cols: Vec<u32>,
     pub(super) row_vals: Vec<f64>,
 }
 
@@ -119,7 +119,7 @@ impl ActiveLists {
 pub(super) struct FtEtas {
     pub(super) rows: Vec<usize>,
     pub(super) starts: Vec<usize>,
-    pub(super) cols: Vec<usize>,
+    pub(super) cols: Vec<u32>,
     pub(super) vals: Vec<f64>,
     pub(super) sigs: Vec<u128>,
     pub(super) update_count: usize,
@@ -227,7 +227,7 @@ pub(super) struct SolveScratch {
     pub(super) work2: Vec<f64>,
     pub(super) mark: Vec<u32>,
     pub(super) stamp: u32,
-    pub(super) dfs_stack: Vec<(usize, usize)>,
+    pub(super) dfs_stack: Vec<(usize, usize, usize)>,
     pub(super) order: Vec<usize>,
     pub(super) sinks_buf: Vec<usize>,
     pub(super) seeds_buf: Vec<(usize, f64)>,
@@ -712,7 +712,10 @@ impl BasisFactor {
         self.core.l.col_rows.clear();
         self.core.l.col_rows.reserve(ws.raw.l_rows.len());
         for &orig_r in &ws.raw.l_rows {
-            self.core.l.col_rows.push(self.core.perm.row_inv[orig_r]);
+            self.core
+                .l
+                .col_rows
+                .push(self.core.perm.row_inv[orig_r] as u32);
         }
         self.core.l.col_vals.clear();
         self.core.l.col_vals.extend_from_slice(&ws.raw.l_vals);
@@ -952,7 +955,7 @@ impl BasisFactor {
             let mut sig = 0u128;
             for &(j, val) in &self.scratch.ft_row_eta.entries {
                 sig |= 1u128 << (j & 127);
-                self.core.etas.cols.push(j);
+                self.core.etas.cols.push(j as u32);
                 self.core.etas.vals.push(val);
             }
             self.core.etas.sigs.push(sig);
@@ -967,27 +970,45 @@ fn dfs_reach_lists(
     adj: &SparseLists,
     mark: &mut [u32],
     stamp: u32,
-    stack: &mut Vec<(usize, usize)>,
+    stack: &mut Vec<(usize, usize, usize)>,
     order: &mut Vec<usize>,
     work: &mut [f64],
 ) {
     mark[start_node] = stamp;
+    let indices = adj.raw_indices();
+    let (mut pos, mut end) = adj.list_range(start_node);
+    let mut cur = start_node;
     stack.clear();
-    stack.push((start_node, 0));
-    while let Some((node, edge_pos)) = stack.last_mut() {
-        let cur = *node;
-        let indices = adj.indices_slice(cur);
-        if *edge_pos < indices.len() {
-            let next = indices[*edge_pos] as usize;
-            *edge_pos += 1;
+    loop {
+        let mut descended = false;
+        while pos < end {
+            let next = indices[pos] as usize;
+            pos += 1;
             if mark[next] != stamp {
                 mark[next] = stamp;
                 work[next] = 0.0;
-                stack.push((next, 0));
+                let (ns, ne) = adj.list_range(next);
+                if ns == ne {
+                    order.push(next);
+                } else {
+                    stack.push((cur, pos, end));
+                    cur = next;
+                    pos = ns;
+                    end = ne;
+                    descended = true;
+                    break;
+                }
             }
-        } else {
+        }
+        if !descended {
             order.push(cur);
-            stack.pop();
+            if let Some((p_cur, p_pos, p_end)) = stack.pop() {
+                cur = p_cur;
+                pos = p_pos;
+                end = p_end;
+            } else {
+                break;
+            }
         }
     }
 }
@@ -1005,16 +1026,16 @@ fn push_row_bucket(row_buckets: &mut Vec<Vec<usize>>, deg: usize, r: usize) {
 
 fn transpose_sparse_into(
     dim: usize,
-    src: (&[usize], &[usize], &[f64]),
+    src: (&[usize], &[u32], &[f64]),
     scratch: (&mut Vec<usize>, &mut Vec<usize>),
-    dst: (&mut Vec<usize>, &mut Vec<usize>, &mut Vec<f64>),
+    dst: (&mut Vec<usize>, &mut Vec<u32>, &mut Vec<f64>),
 ) {
     let ((starts, indices, vals), (counts, cursor), (out_starts, out_indices, out_vals)) =
         (src, scratch, dst);
     counts.clear();
     counts.resize(dim, 0);
     for &idx in indices {
-        counts[idx] += 1;
+        counts[idx as usize] += 1;
     }
     out_starts.clear();
     out_starts.resize(dim + 1, 0);
@@ -1026,10 +1047,11 @@ fn transpose_sparse_into(
     cursor.clear();
     cursor.extend_from_slice(&out_starts[..dim]);
     for major in 0..dim {
+        let major_u32 = major as u32;
         for pos in starts[major]..starts[major + 1] {
-            let minor = indices[pos];
+            let minor = indices[pos] as usize;
             let d = cursor[minor];
-            out_indices[d] = major;
+            out_indices[d] = major_u32;
             out_vals[d] = vals[pos];
             cursor[minor] += 1;
         }
@@ -2036,5 +2058,232 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_simd_ftran_btran_and_u32_factors_match_exact_and_repeat() {
+        let dim = 403;
+        let mut cols = build_synthetic_basis(dim, 4, 3, 0x51A0_2B42);
+        let (mut lu_a, mut lu_b) = (BasisFactor::new(dim), BasisFactor::new(dim));
+        lu_a.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::DenseOnly);
+        lu_b.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::DenseOnly);
+        assert_eq!(
+            lu_a.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            [] as [usize; 0]
+        );
+        assert_eq!(
+            lu_b.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            [] as [usize; 0]
+        );
+
+        for step in 0..8 {
+            let p = (step * 47 + 13) % dim;
+            let enter = vec![
+                (p, 2.5),
+                ((p + 19) % dim, -0.625),
+                ((p + 101) % dim, 0.375),
+                ((p + 211) % dim, -0.25),
+            ];
+            let (mut rho_a, mut rho_b) = (SparseVec::default(), SparseVec::default());
+            lu_a.btran_unit(p, &mut rho_a);
+            lu_b.btran_unit(p, &mut rho_b);
+            assert_eq!(rho_a.indices, rho_b.indices);
+            assert_eq!(
+                rho_a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rho_b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            let (mut alpha_a, mut alpha_b) = (SparseVec::default(), SparseVec::default());
+            let (mut tau_a, mut tau_b) = (Vec::new(), Vec::new());
+            let nnz_a = lu_a.ftran_col_and_tau_dense_save_spike(
+                &enter,
+                &rho_a.indices,
+                &rho_a.values,
+                &mut alpha_a,
+                &mut tau_a,
+            );
+            let nnz_b = lu_b.ftran_col_and_tau_dense_save_spike(
+                &enter,
+                &rho_b.indices,
+                &rho_b.values,
+                &mut alpha_b,
+                &mut tau_b,
+            );
+            assert_eq!(nnz_a, nnz_b);
+            assert_eq!(alpha_a.indices, alpha_b.indices);
+            assert_eq!(
+                alpha_a
+                    .values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                alpha_b
+                    .values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+
+            let mut x_dense = vec![0.0; dim];
+            for (&i, &v) in alpha_a.indices.iter().zip(&alpha_a.values) {
+                x_dense[i] = v;
+            }
+            let bx = mat_vec(&cols, &x_dense);
+            let mut rhs = vec![0.0; dim];
+            for &(r, v) in &enter {
+                rhs[r] += v;
+            }
+            let max_err = bx
+                .iter()
+                .zip(&rhs)
+                .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+            assert!(
+                max_err < 1e-10,
+                "step {step} joint FTRAN residual {max_err}"
+            );
+
+            let piv = x_dense[p];
+            if piv.abs() > 1e-6 {
+                assert!(lu_a.update_forrest_tomlin(p, piv));
+                assert!(lu_b.update_forrest_tomlin(p, piv));
+                cols[p] = enter;
+            }
+        }
+    }
+
+    #[test]
+    fn dfs_reach_lists_post_order_and_zero_init() {
+        let mut adj = SparseLists::new(6);
+        adj.reset_with_counts(&[2, 2, 1, 1, 0, 0]);
+        adj.push(0, (1, 1.0));
+        adj.push(0, (2, 1.0));
+        adj.push(1, (3, 1.0));
+        adj.push(1, (4, 1.0));
+        adj.push(2, (3, 1.0));
+        adj.push(3, (5, 1.0));
+
+        let mut mark = vec![0u32; 6];
+        let mut stack = Vec::new();
+        let mut order = Vec::new();
+        let mut work = vec![99.0_f64; 6];
+        dfs_reach_lists(0, &adj, &mut mark, 1, &mut stack, &mut order, &mut work);
+        assert_eq!(order.len(), 6);
+        assert_eq!(work[0], 99.0);
+        for &w in &work[1..] {
+            assert_eq!(w, 0.0);
+        }
+        let mut pos = [usize::MAX; 6];
+        for (idx, &node) in order.iter().enumerate() {
+            pos[node] = idx;
+        }
+        for &(u, v) in &[(0, 1), (0, 2), (1, 3), (1, 4), (2, 3), (3, 5)] {
+            assert!(
+                pos[v] < pos[u],
+                "expected child {v} before parent {u} in {order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hypersparse_ftran_btran_and_dense_fallback_repeat() {
+        let dim = 1024;
+        let mut cols: Vec<Vec<(usize, f64)>> = (0..dim)
+            .map(|c| {
+                let mut col = vec![(c, 5.0)];
+                if c + 1 < dim {
+                    col.push((c + 1, -0.4));
+                }
+                if c + 17 < dim && c % 8 == 0 {
+                    col.push((c + 17, 0.25));
+                }
+                if c >= 5 && c % 11 == 0 {
+                    col.push((c - 5, 0.3));
+                }
+                col
+            })
+            .collect();
+
+        let (mut lu_a, mut lu_b) = (BasisFactor::new(dim), BasisFactor::new(dim));
+        assert_eq!(
+            lu_a.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            [] as [usize; 0]
+        );
+        assert_eq!(
+            lu_b.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            [] as [usize; 0]
+        );
+
+        for step in 0..6 {
+            let p = (step * 137 + 19) % dim;
+            let enter = vec![(p, 3.0), ((p + 3) % dim, -0.5)];
+            let (mut rho_a, mut rho_b) = (SparseVec::default(), SparseVec::default());
+            lu_a.btran_unit(p, &mut rho_a);
+            lu_b.btran_unit(p, &mut rho_b);
+            assert_eq!(rho_a.indices, rho_b.indices);
+            assert_eq!(
+                rho_a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rho_b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            let mut y_dense = vec![0.0; dim];
+            for (&i, &v) in rho_a.indices.iter().zip(&rho_a.values) {
+                y_dense[i] = v;
+            }
+            let max_bt_err = mat_t_vec(&cols, &y_dense)
+                .iter()
+                .enumerate()
+                .fold(0.0_f64, |acc, (i, &v)| {
+                    acc.max((v - if i == p { 1.0 } else { 0.0 }).abs())
+                });
+            assert!(max_bt_err < 1e-10, "step {step} BTRAN err {max_bt_err}");
+
+            let (mut x_a, mut x_b) = (SparseVec::default(), SparseVec::default());
+            lu_a.ftran_sparse_save_spike(&enter, &mut x_a);
+            lu_b.ftran_sparse_save_spike(&enter, &mut x_b);
+            assert_eq!(x_a.indices, x_b.indices);
+            assert_eq!(
+                x_a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                x_b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            let mut x_dense = vec![0.0; dim];
+            for (&i, &v) in x_a.indices.iter().zip(&x_a.values) {
+                x_dense[i] = v;
+            }
+            let mut rhs = vec![0.0; dim];
+            for &(r, v) in &enter {
+                rhs[r] += v;
+            }
+            let max_f_err = mat_vec(&cols, &x_dense)
+                .iter()
+                .zip(&rhs)
+                .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+            assert!(max_f_err < 1e-10, "step {step} FTRAN err {max_f_err}");
+
+            assert!(lu_a.update_forrest_tomlin(p, x_dense[p]));
+            assert!(lu_b.update_forrest_tomlin(p, x_dense[p]));
+            cols[p] = enter;
+        }
+
+        let broad_rhs: Vec<(usize, f64)> = (0..dim).step_by(3).map(|r| (r, 0.5)).collect();
+        let mut x_broad = SparseVec::default();
+        lu_a.ftran_sparse(&broad_rhs, &mut x_broad);
+        let mut x_dense = vec![0.0; dim];
+        for (&i, &v) in x_broad.indices.iter().zip(&x_broad.values) {
+            x_dense[i] = v;
+        }
+        let mut rhs_dense = vec![0.0; dim];
+        for &(r, v) in &broad_rhs {
+            rhs_dense[r] += v;
+        }
+        let broad_err = mat_vec(&cols, &x_dense)
+            .iter()
+            .zip(&rhs_dense)
+            .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+        assert!(broad_err < 1e-10, "broad FTRAN fallback err {broad_err}");
     }
 }

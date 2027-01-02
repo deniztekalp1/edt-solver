@@ -87,6 +87,19 @@ impl SparseLists {
 
     #[inline]
     #[must_use]
+    pub(in crate::lp::lu) fn raw_indices(&self) -> &[u32] {
+        &self.indices
+    }
+
+    #[inline]
+    #[must_use]
+    pub(in crate::lp::lu) fn list_range(&self, k: usize) -> (usize, usize) {
+        let start = self.offsets[k];
+        (start, start + self.lens[k])
+    }
+
+    #[inline]
+    #[must_use]
     pub(in crate::lp) fn slices(&self, k: usize) -> (&[u32], &[f64]) {
         let start = self.offsets[k];
         let end = start + self.lens[k];
@@ -101,7 +114,7 @@ impl SparseLists {
 
     #[inline]
     #[must_use]
-    pub(in crate::lp::lu) fn is_list_empty(&self, k: usize) -> bool {
+    pub(in crate::lp) fn is_list_empty(&self, k: usize) -> bool {
         self.lens[k] == 0
     }
 
