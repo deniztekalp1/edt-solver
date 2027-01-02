@@ -17,8 +17,7 @@ use std_form::StdFormLp;
 
 const STEP_FRAC: f64 = 0.9995;
 const MIN_VAR_FLOOR: f64 = 1e-16;
-const THETA_MIN: f64 = 1e-13;
-const THETA_MAX: f64 = 1e12;
+const MIN_DENOM_FLOOR: f64 = 1e-300;
 const DIVERGE_LIMIT: f64 = 1e15;
 const FIXED_TOL: f64 = 1e-12;
 
@@ -340,7 +339,10 @@ struct BarrierEngine<'a> {
     aff: BarrierVecs,
     dir: BarrierVecs,
     corr: BarrierVecs,
+    reg_p: f64,
+    reg_p_floor: f64,
     reg_d: f64,
+    last_kkt_res: f64,
 }
 
 impl<'a> BarrierEngine<'a> {
@@ -386,7 +388,10 @@ impl<'a> BarrierEngine<'a> {
             aff: BarrierVecs::zeros(m, n),
             dir: BarrierVecs::zeros(m, n),
             corr: BarrierVecs::zeros(m, n),
+            reg_p: 1e-11,
+            reg_p_floor: 1e-11,
             reg_d: 1e-12,
+            last_kkt_res: 0.0,
         })
     }
 
@@ -435,15 +440,27 @@ impl<'a> BarrierEngine<'a> {
         self.res.mu = comp / n_comp;
     }
 
-    fn factor_system(&mut self) -> bool {
-        let reg_p = (self.res.mu * 1e-5).clamp(1e-13, 1e-10);
+    fn fill_theta(&mut self) {
+        let reg_p = self.reg_p;
         for j in 0..self.std_lp.n {
-            let mut inv_th = self.st.z[j] / self.st.x[j].max(MIN_VAR_FLOOR) + reg_p;
-            if self.std_lp.is_boxed(j) {
-                inv_th += self.st.w[j] / self.st.s[j].max(MIN_VAR_FLOOR);
-            }
-            self.work.theta[j] = (1.0 / inv_th).clamp(THETA_MIN, THETA_MAX);
+            let xj = self.st.x[j].max(MIN_VAR_FLOOR);
+            let zj = self.st.z[j];
+            self.work.theta[j] = if self.std_lp.is_boxed(j) {
+                let sj = self.st.s[j].max(MIN_VAR_FLOOR);
+                let wj = self.st.w[j];
+                let xs = xj * sj;
+                let denom = (zj * sj + wj * xj + reg_p * xs).max(MIN_DENOM_FLOOR);
+                xs / denom
+            } else {
+                let denom = (zj + reg_p * xj).max(MIN_DENOM_FLOOR);
+                xj / denom
+            };
         }
+    }
+
+    fn factor_system(&mut self) -> bool {
+        self.reg_p = (self.res.mu * 1e-5).clamp(self.reg_p_floor, 1e-8_f64.max(self.reg_p_floor));
+        self.fill_theta();
 
         if self
             .chol
@@ -452,15 +469,32 @@ impl<'a> BarrierEngine<'a> {
         {
             if self.chol.regularized_pivots() > self.std_lp.m / 10 {
                 self.reg_d = (self.reg_d * 4.0).min(1e-8);
-            } else if self.chol.regularized_pivots() == 0 && self.reg_d > 1e-12 {
+            } else if self.chol.regularized_pivots() == 0
+                && self.last_kkt_res < 1e-8
+                && self.reg_d > 1e-12
+            {
                 self.reg_d = (self.reg_d * 0.5).max(1e-12);
             }
             return true;
         }
-        self.reg_d = (self.reg_d * 100.0).clamp(1e-9, 1e-6);
-        self.chol
-            .factor_normal_eq(&self.work.theta, &self.work.zero_m, self.reg_d)
-            .is_ok()
+        self.refactor_with_escalation()
+    }
+
+    fn refactor_with_escalation(&mut self) -> bool {
+        for _ in 0..3 {
+            self.reg_d = (self.reg_d * 100.0).clamp(1e-9, 1e-5);
+            self.reg_p = (self.reg_p * 100.0).clamp(1e-10, 1e-7);
+            self.reg_p_floor = self.reg_p_floor.max(self.reg_p).min(1e-8);
+            self.fill_theta();
+            if self
+                .chol
+                .factor_normal_eq(&self.work.theta, &self.work.zero_m, self.reg_d)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn solve_kkt(&mut self, zero_pd: bool, target: KktTarget) {
@@ -470,12 +504,22 @@ impl<'a> BarrierEngine<'a> {
             (&self.res.r_p, &self.res.r_u, &self.res.r_d)
         };
 
+        let reg_p = self.reg_p;
         for j in 0..self.std_lp.n {
-            let mut qj = -rd[j] + self.work.r_xz[j] / self.st.x[j].max(MIN_VAR_FLOOR);
-            if self.std_lp.is_boxed(j) {
-                qj -= (self.work.r_sw[j] - self.st.w[j] * ru[j]) / self.st.s[j].max(MIN_VAR_FLOOR);
-            }
-            self.work.q_buf[j] = self.work.theta[j] * qj;
+            let xj = self.st.x[j].max(MIN_VAR_FLOOR);
+            let zj = self.st.z[j];
+            self.work.q_buf[j] = if self.std_lp.is_boxed(j) {
+                let sj = self.st.s[j].max(MIN_VAR_FLOOR);
+                let wj = self.st.w[j];
+                let xs = xj * sj;
+                let denom = (zj * sj + wj * xj + reg_p * xs).max(MIN_DENOM_FLOOR);
+                let num =
+                    -xs * rd[j] + sj * self.work.r_xz[j] - xj * (self.work.r_sw[j] - wj * ru[j]);
+                num / denom
+            } else {
+                let denom = (zj + reg_p * xj).max(MIN_DENOM_FLOOR);
+                (-xj * rd[j] + self.work.r_xz[j]) / denom
+            };
         }
         self.std_lp.matvec_a(&self.work.q_buf, &mut self.work.rhs_m);
         for i in 0..self.std_lp.m {
@@ -495,20 +539,32 @@ impl<'a> BarrierEngine<'a> {
             KktTarget::Combined => &mut self.dir,
             KktTarget::Gondzio => &mut self.corr,
         };
-        self.chol
+        let kkt_res = self
+            .chol
             .solve_normal_eq(&view, &self.work.rhs_m, &mut out.y);
+        self.last_kkt_res = self.last_kkt_res.max(kkt_res);
         self.std_lp.matvec_at(&out.y, &mut self.work.at_dy);
 
         for j in 0..self.std_lp.n {
             let dxj = self.work.theta[j] * self.work.at_dy[j] + self.work.q_buf[j];
+            let dual_diff = rd[j] - self.work.at_dy[j] + reg_p * dxj;
             out.x[j] = dxj;
-            out.z[j] = (self.work.r_xz[j] - self.st.z[j] * dxj) / self.st.x[j].max(MIN_VAR_FLOOR);
             if self.std_lp.is_boxed(j) {
                 let dsj = ru[j] - dxj;
                 out.s[j] = dsj;
-                out.w[j] =
-                    (self.work.r_sw[j] - self.st.w[j] * dsj) / self.st.s[j].max(MIN_VAR_FLOOR);
+                let xj = self.st.x[j].max(MIN_VAR_FLOOR);
+                let sj = self.st.s[j].max(MIN_VAR_FLOOR);
+                if xj >= sj {
+                    let dzj = (self.work.r_xz[j] - self.st.z[j] * dxj) / xj;
+                    out.z[j] = dzj;
+                    out.w[j] = dzj - dual_diff;
+                } else {
+                    let dwj = (self.work.r_sw[j] - self.st.w[j] * dsj) / sj;
+                    out.w[j] = dwj;
+                    out.z[j] = dwj + dual_diff;
+                }
             } else {
+                out.z[j] = dual_diff;
                 out.s[j] = 0.0;
                 out.w[j] = 0.0;
             }
@@ -516,6 +572,7 @@ impl<'a> BarrierEngine<'a> {
     }
 
     fn compute_mehrotra_step(&mut self, max_gondzio: usize) -> (f64, f64) {
+        self.last_kkt_res = 0.0;
         for j in 0..self.std_lp.n {
             self.work.r_xz[j] = -self.st.x[j] * self.st.z[j];
             self.work.r_sw[j] = if self.std_lp.is_boxed(j) {
@@ -721,7 +778,6 @@ fn run_barrier_loop(
         Err(status) => return fail_output(status, 0, 0),
     };
     let factor_nnz = eng.chol.factor_nnz();
-
     let mut best_err = f64::INFINITY;
     let mut best_xy: Option<(Vec<f64>, Vec<f64>, [f64; 3])> = None;
     let mut stall_iters = 0u32;
@@ -751,30 +807,26 @@ fn run_barrier_loop(
                 best_xy,
             );
         }
-        if max_err < best_err {
-            best_err = max_err;
-            best_xy = Some((
-                eng.st.x.clone(),
-                eng.st.y.clone(),
-                [eng.res.p_rel, eng.res.d_rel, eng.res.gap_rel],
-            ));
-            stall_iters = 0;
-        } else {
-            stall_iters += 1;
-        }
+        update_best_iterate(&eng, max_err, &mut best_err, &mut best_xy, &mut stall_iters);
 
-        if max_err < params.tol || (iter >= 20 && max_err < params.tol * 10.0 && stall_iters >= 4) {
-            return BarrierOutput {
-                status: BarrierStatus::Optimal,
-                point: Some(std_lp.recover_point(lp, model, &eng.st.x, &eng.st.y)),
-                iters: iter,
-                factor_nnz,
-                primal_rel_err: eng.res.p_rel,
-                dual_rel_err: eng.res.d_rel,
-                gap_rel_err: eng.res.gap_rel,
-            };
+        if max_err < params.tol {
+            return current_optimal_output(lp, model, std_lp, &eng, iter, factor_nnz);
         }
-        if (stall_iters >= 12 && max_err > 1e-4) || !eng.factor_system() {
+        if iter >= 20 && best_err < params.tol * 10.0 && stall_iters >= 2 {
+            return finish_from_best(
+                lp,
+                model,
+                std_lp,
+                BarrierStatus::Optimal,
+                iter,
+                factor_nnz,
+                best_xy,
+            );
+        }
+        let diverged_from_near_opt =
+            best_err < 1e-4 && stall_iters >= 3 && max_err > best_err * 20.0;
+        let stalled_abort = diverged_from_near_opt || (stall_iters >= 12 && max_err > 1e-4);
+        if stalled_abort || !eng.factor_system() {
             return finish_from_best(
                 lp,
                 model,
@@ -787,6 +839,10 @@ fn run_barrier_loop(
         }
 
         let (alpha_p, alpha_d) = eng.compute_mehrotra_step(params.max_gondzio);
+        if eng.last_kkt_res > 1e-5 {
+            eng.reg_d = (eng.reg_d * 100.0).clamp(1e-10, 1e-5);
+            eng.reg_p_floor = (eng.reg_p_floor * 10.0).clamp(1e-10, 1e-8);
+        }
         if !alpha_p.is_finite() || !alpha_d.is_finite() || (alpha_p <= 1e-12 && alpha_d <= 1e-12) {
             stall_iters += 2;
             eng.reg_d = (eng.reg_d * 10.0).min(1e-6);
@@ -805,6 +861,45 @@ fn run_barrier_loop(
         factor_nnz,
         best_xy,
     )
+}
+
+fn update_best_iterate(
+    eng: &BarrierEngine<'_>,
+    max_err: f64,
+    best_err: &mut f64,
+    best_xy: &mut Option<(Vec<f64>, Vec<f64>, [f64; 3])>,
+    stall_iters: &mut u32,
+) {
+    if max_err < *best_err {
+        *best_err = max_err;
+        *best_xy = Some((
+            eng.st.x.clone(),
+            eng.st.y.clone(),
+            [eng.res.p_rel, eng.res.d_rel, eng.res.gap_rel],
+        ));
+        *stall_iters = 0;
+    } else {
+        *stall_iters += 1;
+    }
+}
+
+fn current_optimal_output(
+    lp: &LpProblem,
+    model: &ScaledLpModel,
+    std_lp: &StdFormLp,
+    eng: &BarrierEngine<'_>,
+    iters: u32,
+    factor_nnz: usize,
+) -> BarrierOutput {
+    BarrierOutput {
+        status: BarrierStatus::Optimal,
+        point: Some(std_lp.recover_point(lp, model, &eng.st.x, &eng.st.y)),
+        iters,
+        factor_nnz,
+        primal_rel_err: eng.res.p_rel,
+        dual_rel_err: eng.res.d_rel,
+        gap_rel_err: eng.res.gap_rel,
+    }
 }
 
 fn is_stopped(budget: Budget, cancel_flag: Option<&Arc<AtomicBool>>) -> bool {
@@ -981,5 +1076,105 @@ mod tests {
         assert_eq!(ok.status, BarrierStatus::Optimal);
         assert!(ok.point.is_some());
         assert!(ok.primal_rel_err < 1e-3);
+    }
+
+    #[test]
+    fn barrier_endgame_converges_cleanly_on_ill_conditioned_boxed_lp() {
+        let vars = vec![
+            Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1e-3,
+                obj: -1e5,
+            },
+            Variable {
+                name: "x1".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1e4,
+                obj: 1e4,
+            },
+            Variable {
+                name: "x2".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1e3,
+                obj: -1e-2,
+            },
+            Variable {
+                name: "x3".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: f64::INFINITY,
+                obj: 1e5,
+            },
+            Variable {
+                name: "x4".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 5.0,
+                obj: -3.0,
+            },
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 10.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(4)],
+                vals: vec![1e3, 1.0, 1e-2, 2.0],
+            },
+            ConstraintRow {
+                name: "r1".to_string(),
+                sense: RowSense::Ge,
+                lhs: 2.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(2), ColIdx(3), ColIdx(4)],
+                vals: vec![1e-1, 1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r2".to_string(),
+                sense: RowSense::Eq,
+                lhs: 1.0,
+                rhs: 1.0,
+                cols: vec![ColIdx(0), ColIdx(1), ColIdx(4)],
+                vals: vec![500.0, 1e-2, 0.2],
+            },
+        ];
+        let prob = MipProblem::new(
+            "barrier_ill_cond".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vars,
+            rows,
+        );
+        let lp = LpProblem::from_mip(&prob, None, None);
+        let ref_sol = solve_lp(&lp, &LpConfig::default());
+        assert_eq!(ref_sol.status, LpStatus::Optimal);
+
+        let out = solve_barrier(&lp, &BarrierConfig::default());
+        assert_eq!(out.status, BarrierStatus::Optimal);
+        assert!(out.primal_rel_err < 1e-7, "p={}", out.primal_rel_err);
+        assert!(out.dual_rel_err < 1e-7, "d={}", out.dual_rel_err);
+        assert!(out.gap_rel_err < 1e-7, "g={}", out.gap_rel_err);
+        assert!(out.point.is_some());
+        if let Some(p) = out.point.as_ref() {
+            let min_obj: f64 = lp.min_obj_offset
+                + lp.obj
+                    .iter()
+                    .zip(&p.primal)
+                    .map(|(c, x)| c * x)
+                    .sum::<f64>();
+            let tol = 1e-6 * (1.0 + ref_sol.obj_value.abs());
+            assert!(
+                (lp.to_orig_obj(min_obj) - ref_sol.obj_value).abs() <= tol,
+                "barrier={} vs simplex={}",
+                lp.to_orig_obj(min_obj),
+                ref_sol.obj_value
+            );
+        }
     }
 }
