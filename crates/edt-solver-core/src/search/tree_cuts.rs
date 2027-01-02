@@ -8,6 +8,7 @@ use crate::lp::{
     remap_basis_to_epoch,
 };
 use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt_obj::build_row_act_baseline;
 use crate::search::{TreeEnv, TreeState};
 use crate::stats::{LpEpochTelemetry, LpTelemetry};
 use crate::toggles::Component;
@@ -224,6 +225,11 @@ pub(super) fn apply_lp_epoch_transition(
     st.metrics.drain_lp(&mut st.cuts.lp_solver);
     st.cuts.lp_solver = DualSimplexSolver::from_shared_model(new_model);
     st.prop.fbbt = FbbtWork::new(next_epoch.lp.num_rows);
+    st.prop.row_act_base = Arc::new(build_row_act_baseline(
+        &next_epoch.lp,
+        &st.model.root_lb,
+        &st.model.root_ub,
+    ));
     st.invalidate_plunge_cache();
     st.buf
         .sb_scratch

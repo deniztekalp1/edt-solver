@@ -920,41 +920,41 @@ pub(super) fn learn_conflict_from_node(
     fbbt_failed: bool,
     ws: &mut ConflictWorkspace,
     fbbt_and_pool: (&mut FbbtWork, &mut ConflictPool),
-) {
+) -> bool {
     let (fbbt, conflicts) = fbbt_and_pool;
     if changes.is_empty() || changes.len() > MAX_CONFLICT_CLAUSE_LEN {
-        return;
+        return false;
     }
     crate::work::add(changes.len() as u64);
     let mut lits: Vec<(u32, bool)> = Vec::with_capacity(changes.len());
     for bc in changes {
         let c = bc.col as usize;
         if bc.from_rc_fix || model.reduced.vars[c].var_type != VarType::Binary {
-            return;
+            return false;
         }
         let val = if bc.is_lower && bc.bound >= 0.5 {
             true
         } else if !bc.is_lower && bc.bound <= 0.5 {
             false
         } else {
-            return;
+            return false;
         };
         if (val && root_ub[c] < 0.5) || (!val && root_lb[c] > 0.5) {
-            return;
+            return false;
         }
         if (val && root_lb[c] > 0.5) || (!val && root_ub[c] < 0.5) {
             continue;
         }
         if let Some(&(_, prev_v)) = lits.iter().find(|&&(col, _)| col == bc.col) {
             if prev_v != val {
-                return;
+                return false;
             }
             continue;
         }
         lits.push((bc.col, val));
     }
     if lits.is_empty() {
-        return;
+        return false;
     }
     if fbbt_failed {
         let mut idx = 0usize;
@@ -980,10 +980,13 @@ pub(super) fn learn_conflict_from_node(
         apply_unit_conflict(model, lits[0], root_lb, root_ub, "conflict_unit");
         conflicts.notify_root_fix(lits[0].0 as usize, root_lb, root_ub);
         conflicts.bump_literals(&lits);
-    } else if lits.len() <= MAX_CONFLICT_CLAUSE_LEN {
+        return true;
+    }
+    if lits.len() <= MAX_CONFLICT_CLAUSE_LEN {
         verify_clause_paranoia(model, &lits, "conflict_clause");
         conflicts.add_clause(lits);
     }
+    false
 }
 
 pub(super) fn apply_unit_conflict(

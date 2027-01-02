@@ -3,12 +3,15 @@
 use crate::budget::Budget;
 use crate::index::ColIdx;
 use crate::presolve::state::{
-    PassResult, PresolveState, RowActivity, compute_row_activity, count_unfixed_nz,
-    implied_var_bounds, next_stamp,
+    PassResult, PresolveState, RowActivity, count_unfixed_nz, next_stamp,
 };
 use crate::presolve::{BOUND_TOL, FEAS_TOL};
 use crate::problem::VarType;
-use crate::row_activity::{RowDirtyQueue, round_int_bound, tighten_one_sided_coeffs};
+use crate::row_activity::{
+    ColBoundDelta, IncRowAct, RowActSlot, RowDirtyQueue, round_int_bound, tighten_one_sided_coeffs,
+};
+
+pub(super) type ColRowEntries = Vec<Vec<(usize, u32)>>;
 
 #[inline]
 fn unfixed_row_terms<'a>(
@@ -45,12 +48,78 @@ fn visit_row_terms(
 enum RowFbbtStep {
     Infeasible,
     Unchanged,
-    Changed { recheck_self: bool },
+    Changed {
+        recheck_self: bool,
+        coeffs_changed: bool,
+    },
+}
+
+struct FbbtDelta {
+    col: usize,
+    is_lower: bool,
+    prev: f64,
+    new_b: f64,
+}
+
+fn build_col_entries_budgeted(st: &PresolveState<'_>, budget: Budget) -> Option<ColRowEntries> {
+    let mut col_entries: ColRowEntries = vec![Vec::new(); st.num_vars()];
+    for i in 0..st.active_rows.len() {
+        if i.is_multiple_of(8192) && budget.is_time_exceeded() {
+            return None;
+        }
+        if !st.active_rows[i] {
+            continue;
+        }
+        for (pos, (&j, &a)) in st.row_cols[i].iter().zip(st.row_vals[i].iter()).enumerate() {
+            if a != 0.0 && !st.substituted[j] {
+                col_entries[j].push((i, pos as u32));
+            }
+        }
+    }
+    Some(col_entries)
+}
+
+#[inline]
+fn presolve_row_should_enqueue(
+    act: IncRowAct,
+    affects_min: bool,
+    lhs: f64,
+    rhs: f64,
+    max_span: f64,
+) -> bool {
+    if act.side_can_trigger(affects_min, lhs, rhs, max_span, FEAS_TOL) {
+        return true;
+    }
+    if affects_min {
+        if lhs.is_finite() && act.inf_min == 0 {
+            if act.fin_min >= lhs - 1e-6 {
+                return true;
+            }
+            if !rhs.is_finite()
+                && (!max_span.is_finite()
+                    || (lhs - act.fin_min) <= max_span + 1e-6 * (1.0 + lhs.abs() + max_span))
+            {
+                return true;
+            }
+        }
+    } else if rhs.is_finite() && act.inf_max == 0 {
+        if act.fin_max <= rhs + 1e-6 {
+            return true;
+        }
+        if !lhs.is_finite()
+            && (!max_span.is_finite()
+                || (act.fin_max - rhs) <= max_span + 1e-6 * (1.0 + rhs.abs() + max_span))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 struct FbbtSweepBuf {
     touched_cols: Vec<usize>,
     col_touched: Vec<bool>,
+    deltas: Vec<FbbtDelta>,
     requeue: Vec<usize>,
     changed: bool,
 }
@@ -60,10 +129,18 @@ impl FbbtSweepBuf {
         if !st.active_rows[i] {
             return true;
         }
-        match process_fbbt_row(st, i, &mut self.touched_cols, Some(&mut self.col_touched)) {
+        let (inc, span) =
+            IncRowAct::scan_outward::<true>(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
+        self.deltas.clear();
+        match process_fbbt_row(st, i, (inc, span), &mut self.deltas) {
             RowFbbtStep::Infeasible => false,
-            RowFbbtStep::Changed { recheck_self } => {
+            RowFbbtStep::Changed { recheck_self, .. } => {
                 self.changed = true;
+                for d in &self.deltas {
+                    if !std::mem::replace(&mut self.col_touched[d.col], true) {
+                        self.touched_cols.push(d.col);
+                    }
+                }
                 if recheck_self && st.active_rows[i] {
                     self.requeue.push(i);
                 }
@@ -79,11 +156,12 @@ impl FbbtSweepBuf {
 pub(super) fn run_fbbt_and_coeff_tightening(
     st: &mut PresolveState<'_>,
     budget: Budget,
-    col_rows_cache: &mut Option<Vec<Vec<usize>>>,
+    col_entries_cache: &mut Option<ColRowEntries>,
 ) -> (PassResult, bool) {
     let mut buf = FbbtSweepBuf {
         touched_cols: Vec::new(),
         col_touched: vec![false; st.num_vars()],
+        deltas: Vec::new(),
         requeue: Vec::new(),
         changed: false,
     };
@@ -111,8 +189,13 @@ pub(super) fn run_fbbt_and_coeff_tightening(
         return (PassResult::from_bool(buf.changed), true);
     }
 
-    let (prop_res, converged) =
-        propagate_fbbt_dirty_queue(st, budget, &buf.touched_cols, &buf.requeue, col_rows_cache);
+    let (prop_res, converged) = propagate_fbbt_dirty_queue(
+        st,
+        budget,
+        &buf.touched_cols,
+        &buf.requeue,
+        col_entries_cache,
+    );
     if prop_res.fold(&mut buf.changed) {
         (PassResult::from_bool(buf.changed), converged)
     } else {
@@ -125,12 +208,12 @@ pub(super) fn run_fbbt_dirty_seed(
     st: &mut PresolveState<'_>,
     budget: Budget,
     seed_cols: &[usize],
-    col_rows_cache: &mut Option<Vec<Vec<usize>>>,
+    col_entries_cache: &mut Option<ColRowEntries>,
 ) -> (PassResult, bool) {
     if seed_cols.is_empty() {
         return (PassResult::Unchanged, true);
     }
-    propagate_fbbt_dirty_queue(st, budget, seed_cols, &[], col_rows_cache)
+    propagate_fbbt_dirty_queue(st, budget, seed_cols, &[], col_entries_cache)
 }
 
 fn propagate_fbbt_dirty_queue(
@@ -138,34 +221,35 @@ fn propagate_fbbt_dirty_queue(
     budget: Budget,
     seed_cols: &[usize],
     seed_rows: &[usize],
-    col_rows_cache: &mut Option<Vec<Vec<usize>>>,
+    col_entries_cache: &mut Option<ColRowEntries>,
 ) -> (PassResult, bool) {
     let cur_m = st.active_rows.len();
-    if col_rows_cache.is_none() {
-        let Some(built) = st.build_col_incidence_budgeted(usize::MAX, budget) else {
+    if col_entries_cache.is_none() {
+        let Some(built) = build_col_entries_budgeted(st, budget) else {
             return (PassResult::Unchanged, false);
         };
-        *col_rows_cache = Some(built);
+        *col_entries_cache = Some(built);
     }
-    let Some(col_rows) = col_rows_cache.as_deref() else {
+    let Some(col_entries) = col_entries_cache.as_deref() else {
         return (PassResult::Unchanged, false);
     };
     let mut queue = RowDirtyQueue::new(cur_m);
-    let push_cols = |q: &mut RowDirtyQueue, cols: &[usize], active: &[bool]| {
-        for &j in cols {
-            for &r in &col_rows[j] {
-                q.push_if(r, active[r]);
-            }
-        }
-    };
     for &r in seed_rows {
         queue.push_if(r, st.active_rows[r]);
     }
-    push_cols(&mut queue, seed_cols, &st.active_rows);
+    for &j in seed_cols {
+        for &(r, _) in &col_entries[j] {
+            queue.push_if(r, st.active_rows[r]);
+        }
+    }
+
+    let mut slots = vec![RowActSlot::default(); cur_m];
+    let mut spans = vec![f64::INFINITY; cur_m];
+    let mut valid = vec![false; cur_m];
 
     let max_pops = (cur_m * 4).clamp(4_096, 500_000);
     let (mut pops, mut changed, mut converged) = (0usize, false, true);
-    let mut row_touched: Vec<usize> = Vec::new();
+    let mut row_deltas: Vec<FbbtDelta> = Vec::new();
 
     while let Some(i) = queue.pop() {
         if !st.active_rows[i] {
@@ -176,12 +260,63 @@ fn propagate_fbbt_dirty_queue(
             break;
         }
         pops += 1;
-        row_touched.clear();
-        match process_fbbt_row(st, i, &mut row_touched, None) {
+        let mut inc = slots[i].to_act();
+        if !valid[i]
+            || inc.needs_exact_refresh()
+            || inc.near_boundary_drift(st.row_lhs[i], st.row_rhs[i], FEAS_TOL)
+        {
+            let (a, sp) =
+                IncRowAct::scan_outward::<true>(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
+            slots[i] = RowActSlot::from_act(a, 1, true);
+            spans[i] = sp;
+            valid[i] = true;
+            inc = a;
+        }
+        #[cfg(feature = "paranoia")]
+        inc.assert_sound_against::<true>(
+            &st.row_cols[i],
+            &st.row_vals[i],
+            &st.lb,
+            &st.ub,
+            "presolve_fbbt",
+        );
+
+        row_deltas.clear();
+        match process_fbbt_row(st, i, (inc, spans[i]), &mut row_deltas) {
             RowFbbtStep::Infeasible => return (PassResult::Infeasible, false),
-            RowFbbtStep::Changed { recheck_self } => {
+            RowFbbtStep::Changed {
+                recheck_self,
+                coeffs_changed,
+            } => {
                 changed = true;
-                push_cols(&mut queue, &row_touched, &st.active_rows);
+                for d in &row_deltas {
+                    let cd = ColBoundDelta::new(d.prev, d.new_b);
+                    for &(r, pos) in &col_entries[d.col] {
+                        if !st.active_rows[r] {
+                            continue;
+                        }
+                        if valid[r] {
+                            let a = st.row_vals[r][pos as usize];
+                            let affects_min = slots[r].apply_col_delta(a, d.is_lower, cd);
+                            if !queue.is_queued(r)
+                                && presolve_row_should_enqueue(
+                                    slots[r].to_act(),
+                                    affects_min,
+                                    st.row_lhs[r],
+                                    st.row_rhs[r],
+                                    spans[r],
+                                )
+                            {
+                                queue.push(r);
+                            }
+                        } else {
+                            queue.push(r);
+                        }
+                    }
+                }
+                if coeffs_changed && st.active_rows[i] {
+                    valid[i] = false;
+                }
                 queue.push_if(i, recheck_self && st.active_rows[i]);
             }
             RowFbbtStep::Unchanged => {}
@@ -194,11 +329,12 @@ fn propagate_fbbt_dirty_queue(
 fn process_fbbt_row(
     st: &mut PresolveState<'_>,
     i: usize,
-    touched_cols: &mut Vec<usize>,
-    mut col_touched: Option<&mut [bool]>,
+    inc_span: (IncRowAct, f64),
+    deltas: &mut Vec<FbbtDelta>,
 ) -> RowFbbtStep {
+    let (inc, max_span) = inc_span;
+    let act = inc.as_row_activity();
     let (mut lhs, mut rhs) = (st.row_lhs[i], st.row_rhs[i]);
-    let act = compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub);
     if act.violated_side(lhs, rhs, FEAS_TOL).is_some() {
         return RowFbbtStep::Infeasible;
     }
@@ -209,6 +345,7 @@ fn process_fbbt_row(
         st.stats.rows_removed += 1;
         return RowFbbtStep::Changed {
             recheck_self: false,
+            coeffs_changed: false,
         };
     }
 
@@ -225,51 +362,74 @@ fn process_fbbt_row(
         }
     }
 
+    let (check_rhs, check_lhs) = inc.sides_can_tighten_with_span(lhs, rhs, max_span);
     let mut row_bounds_changed = false;
-    for idx in 0..st.row_cols[i].len() {
-        let j = st.row_cols[i][idx];
-        let a = st.row_vals[i][idx];
-        if a.abs() <= 1e-9 {
-            continue;
-        }
-        let Some((eff_l, eff_u)) =
-            implied_var_bounds(st.var_types[j], act, lhs, rhs, a, st.lb[j], st.ub[j])
-        else {
-            continue;
-        };
-        if eff_l > eff_u + BOUND_TOL {
-            return RowFbbtStep::Infeasible;
-        }
-        if let Some(dbg) = st.debug_sol.as_ref() {
-            dbg.check_var_bound(ColIdx(j as u32), eff_l, eff_u, "presolve_fbbt");
-        }
-        st.lb[j] = eff_l;
-        st.ub[j] = eff_u;
-        if st.var_types[j] == VarType::Integer && eff_l >= -BOUND_TOL && eff_u <= 1.0 + BOUND_TOL {
-            st.var_types[j] = VarType::Binary;
-        }
-        st.stats.bounds_tightened += 1;
-        row_bounds_changed = true;
-        changed = true;
-        if col_touched
-            .as_deref_mut()
-            .is_none_or(|m| !std::mem::replace(&mut m[j], true))
-        {
-            touched_cols.push(j);
+    let mut coeff_inc = inc;
+    if check_rhs || check_lhs {
+        let sides = (check_lhs.then_some(lhs), check_rhs.then_some(rhs));
+        for idx in 0..st.row_cols[i].len() {
+            let j = st.row_cols[i][idx];
+            let a = st.row_vals[i][idx];
+            if a.abs() <= 1e-9 {
+                continue;
+            }
+            let (old_l, old_u) = (st.lb[j], st.ub[j]);
+            let Some(d) = act.derive_tightened_directed(st.var_types[j], sides, a, (old_l, old_u))
+            else {
+                continue;
+            };
+            if d.eff_l > d.eff_u + BOUND_TOL {
+                return RowFbbtStep::Infeasible;
+            }
+            if let Some(dbg) = st.debug_sol.as_ref() {
+                dbg.check_var_bound(ColIdx(j as u32), d.eff_l, d.eff_u, "presolve_fbbt");
+            }
+            if d.imp_l {
+                st.lb[j] = d.eff_l;
+                let _ = coeff_inc.apply_bound_delta(a, true, old_l, d.eff_l);
+                deltas.push(FbbtDelta {
+                    col: j,
+                    is_lower: true,
+                    prev: old_l,
+                    new_b: d.eff_l,
+                });
+            }
+            if d.imp_u {
+                st.ub[j] = d.eff_u;
+                let _ = coeff_inc.apply_bound_delta(a, false, old_u, d.eff_u);
+                deltas.push(FbbtDelta {
+                    col: j,
+                    is_lower: false,
+                    prev: old_u,
+                    new_b: d.eff_u,
+                });
+            }
+            if st.var_types[j] == VarType::Integer
+                && d.eff_l >= -BOUND_TOL
+                && d.eff_u <= 1.0 + BOUND_TOL
+            {
+                st.var_types[j] = VarType::Binary;
+            }
+            st.stats.bounds_tightened += 1;
+            row_bounds_changed = true;
+            changed = true;
         }
     }
 
     let coeffs_changed = lhs.is_finite() != rhs.is_finite() && {
-        let coeff_act = if row_bounds_changed {
-            compute_row_activity(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub)
+        let coeff_act = if row_bounds_changed && coeff_inc.needs_exact_refresh() {
+            IncRowAct::scan_outward::<true>(&st.row_cols[i], &st.row_vals[i], &st.lb, &st.ub)
+                .0
+                .as_row_activity()
         } else {
-            act
+            coeff_inc.as_row_activity()
         };
         tighten_one_sided_row_coeffs(st, i, coeff_act, rhs.is_finite())
     };
     if changed || coeffs_changed {
         RowFbbtStep::Changed {
             recheck_self: row_bounds_changed || coeffs_changed,
+            coeffs_changed,
         }
     } else {
         RowFbbtStep::Unchanged
@@ -1352,5 +1512,109 @@ mod tests {
         let pre = presolve_mip(&prob, Some(&dbg));
         assert_ne!(pre.status, PresolveStatus::Infeasible);
         assert_eq!(pre.stats.coeffs_tightened, 0);
+    }
+
+    #[test]
+    fn presolve_incremental_fbbt_and_coeff_tightening_preserve_boundary_witness() {
+        // Boundary witness: x = (1, 1, 1, 2, 0.5) satisfies every row at or near equality.
+        let prob = MipProblem::new(
+            "presolve_inc_fbbt_witness".into(),
+            "obj".into(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".into(),
+                    var_type: VarType::Binary,
+                    lb: 1.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x1".into(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x2".into(),
+                    var_type: VarType::Integer,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "x3".into(),
+                    var_type: VarType::Integer,
+                    lb: f64::NEG_INFINITY,
+                    ub: f64::INFINITY,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "x4".into(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![
+                // Cancellation row: 1e14*x0 - 1e14*x1 + 0.3*x2 + 0.2*x4 <= 0.4
+                ConstraintRow {
+                    name: "cancel".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 0.4,
+                    cols: vec![ColIdx(0), ColIdx(1), ColIdx(2), ColIdx(4)],
+                    vals: vec![1e14, -1e14, 0.3, 0.2],
+                },
+                // Infinite -> finite cascade: x3 - 2*x2 == 0
+                ConstraintRow {
+                    name: "link".into(),
+                    sense: RowSense::Eq,
+                    lhs: 0.0,
+                    rhs: 0.0,
+                    cols: vec![ColIdx(3), ColIdx(2)],
+                    vals: vec![1.0, -2.0],
+                },
+                // Coeff-tightenable one-sided row: 5*x2 + 2*x3 <= 9  (at witness: 5 + 4 = 9)
+                ConstraintRow {
+                    name: "tighten".into(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 9.0,
+                    cols: vec![ColIdx(2), ColIdx(3)],
+                    vals: vec![5.0, 2.0],
+                },
+            ],
+        );
+        let witness = vec![1.0, 1.0, 1.0, 2.0, 0.5];
+        let dbg = DebugSolution::new(witness.clone(), 1e-6);
+        let Ok(mut st) = PresolveState::init(&prob, Some(&dbg)) else {
+            return;
+        };
+        let mut cache = None;
+        let (res, converged) =
+            super::run_fbbt_and_coeff_tightening(&mut st, Budget::unbounded(), &mut cache);
+        assert_eq!(res, PassResult::Changed);
+        assert!(converged);
+        // Dirty-seed follow-up must also keep the witness intact.
+        let (res2, conv2) =
+            super::run_fbbt_dirty_seed(&mut st, Budget::unbounded(), &[2, 3], &mut cache);
+        assert_ne!(res2, PassResult::Infeasible);
+        assert!(conv2);
+        for (j, &w) in witness.iter().enumerate() {
+            assert!(
+                st.lb[j] <= w + 1e-9 && w <= st.ub[j] + 1e-9,
+                "presolve FBBT cut off witness[{j}]={w}: [{}, {}]",
+                st.lb[j],
+                st.ub[j]
+            );
+        }
+        // x1 must be fixed to 1.0, x2 ub tightened to <= 1.0, x3 ub tightened to <= 2.0.
+        assert!((st.lb[1] - 1.0).abs() < 1e-9);
+        assert!(st.ub[2] <= 1.0 + 1e-9);
+        assert!(st.ub[3] <= 2.0 + 1e-9);
     }
 }

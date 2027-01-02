@@ -7,6 +7,7 @@ use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, ObjSense};
 use crate::profiler::ComponentProfiler;
 use crate::reformulate::ObjLattice;
+use crate::row_activity::RowActBaseline;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_dual::ExtractedCutoffDualProof;
 use crate::search::conflict_dual::WorkerCutoffFarkas;
@@ -66,6 +67,7 @@ pub(super) struct RoundModelSnapshot {
     pub(super) root_lb: Arc<Vec<f64>>,
     pub(super) root_ub: Arc<Vec<f64>>,
     pub(super) obj_prop: Arc<ObjPropModel>,
+    pub(super) row_act_base: Arc<RowActBaseline>,
     pub(super) conflict_graph: Option<Arc<BinaryConflictGraph>>,
     pub(super) root_cutoff_tightened: bool,
 }
@@ -532,6 +534,7 @@ pub(super) fn dispatch_tree_round(
             root_lb: cached_lb,
             root_ub: cached_ub,
             obj_prop: Arc::clone(&st.prop.obj_prop.model),
+            row_act_base: Arc::clone(&st.prop.row_act_base),
             conflict_graph: st.prop.obj_prop.conflict_graph.clone(),
             root_cutoff_tightened: st.prop.obj_prop.root_cutoff_tightened,
         },

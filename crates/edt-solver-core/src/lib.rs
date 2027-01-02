@@ -14,6 +14,7 @@ pub mod profiler;
 pub mod reformulate;
 pub mod replay;
 pub mod row_activity;
+mod row_activity_inc;
 pub mod search;
 pub mod solution;
 pub mod solve;
