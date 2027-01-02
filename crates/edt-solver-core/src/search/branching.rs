@@ -49,6 +49,7 @@ pub(super) struct SbScratch {
     up_lb: Vec<f64>,
     up_ub: Vec<f64>,
     fbbt: FbbtWork,
+    in_node_batch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,7 @@ impl SbScratch {
             up_lb: vec![0.0; num_cols],
             up_ub: vec![0.0; num_cols],
             fbbt: FbbtWork::new(num_rows),
+            in_node_batch: false,
         }
     }
 
@@ -92,6 +94,18 @@ impl SbScratch {
             self.up_ub.resize(num_cols, 0.0);
         }
         self.fbbt = FbbtWork::new(num_rows);
+        self.in_node_batch = false;
+    }
+
+    #[inline]
+    pub(super) fn begin_node_probes(&mut self, num_rows: usize) {
+        self.fbbt.reset_act_node_base(num_rows);
+        self.in_node_batch = true;
+    }
+
+    #[inline]
+    pub(super) fn end_node_probes(&mut self) {
+        self.in_node_batch = false;
     }
 
     fn run_probe_fbbt(
@@ -100,6 +114,9 @@ impl SbScratch {
         branch: (usize, bool, f64),
         down: bool,
     ) -> ProbePropResult {
+        if !self.in_node_batch {
+            self.fbbt.reset_act_node_base(ctx.lp.num_rows);
+        }
         let (var, is_lower, bound) = branch;
         let (lb, ub) = if down {
             (&mut self.down_lb, &mut self.down_ub)
@@ -826,6 +843,7 @@ fn run_serial_strong_branching(
     sb_cands: &[(usize, f64)],
 ) -> Option<BranchDecision> {
     let snap = state.lp_solver.capture_probe_snapshot(ctx.base.basis);
+    state.sb_scratch.begin_node_probes(ctx.lp.num_rows);
     let work_start = crate::work::current();
     let sb_work_before = state.telemetry.search.sb_economics.work_units;
     let node_lp_work = state.profiler.work_units(ProfileComponent::NodeLp);
@@ -886,6 +904,7 @@ fn run_serial_strong_branching(
             Ok(false) => prog.streak += 1,
         }
     }
+    state.sb_scratch.end_node_probes();
     if let Some(ref s) = snap {
         state.lp_solver.restore_probe_snapshot(s);
     }

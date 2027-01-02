@@ -4,18 +4,22 @@ use crate::lp::LpProblem;
 use crate::paranoia::DebugSolution;
 use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
-use crate::row_activity::{bump_stamp, is_integral_var};
-use crate::search::BOUND_TOL;
+use crate::row_activity::{
+    ColBoundDelta, IncRowAct, RowActBaseline, bump_stamp, is_binary_fixed, is_integral_var,
+};
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_trail::{FbbtConflict, TrailReason};
-use crate::search::fbbt::{FbbtWork, ProbePropOutcome, PropBudget, QueueOpts};
+use crate::search::fbbt::{
+    ActBase, FbbtWork, MAX_PROBE_LAZY_SCAN_LEN, ProbePropOutcome, PropBudget, QueueOpts, TrailSeed,
+    should_propagate_row,
+};
 use crate::search::leaf::paranoia_assert_node_not_pruned;
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel, ObjSweepOpts, ObjSweepResult};
 use crate::search::obj_prop_clique::{
     TREE_ROOT_CLIQUE_MAX_PROBES, TREE_ROOT_CLIQUE_WORK_BUDGET, run_root_obj_and_clique_rounds,
 };
 use crate::search::types::BoundChange;
-use crate::search::{TreeEnv, TreeState};
+use crate::search::{BOUND_TOL, FEAS_TOL, TreeEnv, TreeState};
 use crate::toggles::Component;
 use std::sync::Arc;
 
@@ -70,27 +74,39 @@ pub(super) enum TrailMode {
     Record,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ObjPhaseOpts {
+#[derive(Clone, Copy)]
+pub(super) struct ObjPhaseOpts<'a> {
     pub(super) baseline: ObjBaseline,
     pub(super) can_use_root_span_break: bool,
     pub(super) trail: TrailMode,
     pub(super) budget: PropBudget,
+    pub(super) act_base: ActBase<'a>,
 }
 
-impl ObjPhaseOpts {
+impl<'a> ObjPhaseOpts<'a> {
     #[inline]
     pub(super) fn full_root(num_rows: usize) -> Self {
-        Self::full_node(num_rows, ObjBaseline::Full, TrailMode::Ignore)
+        Self::full_node(
+            num_rows,
+            ObjBaseline::Full,
+            TrailMode::Ignore,
+            ActBase::LazyCurrent,
+        )
     }
 
     #[inline]
-    pub(super) fn full_node(num_rows: usize, baseline: ObjBaseline, trail: TrailMode) -> Self {
+    pub(super) fn full_node(
+        num_rows: usize,
+        baseline: ObjBaseline,
+        trail: TrailMode,
+        act_base: ActBase<'a>,
+    ) -> Self {
         Self {
             baseline,
             can_use_root_span_break: true,
             trail,
             budget: PropBudget::full(num_rows),
+            act_base,
         }
     }
 }
@@ -155,7 +171,129 @@ impl ProbePropResult {
     }
 }
 
+/// Builds an immutable root-level incremental row activity baseline for `(lp, lb, ub)`.
+#[must_use]
+pub(super) fn build_row_act_baseline(lp: &LpProblem, lb: &[f64], ub: &[f64]) -> RowActBaseline {
+    RowActBaseline::build(
+        (&lp.row_lhs, &lp.row_rhs),
+        (&lp.row_starts, &lp.row_cols, &lp.row_vals),
+        (lb, ub),
+        |r| should_propagate_row(lp, r),
+    )
+}
+
+/// Incrementally updates `base` to match `(lb, ub)` (or rebuilds on structural/large change).
+pub(super) fn sync_row_act_baseline(
+    base: &mut RowActBaseline,
+    lp: &LpProblem,
+    lb: &[f64],
+    ub: &[f64],
+) -> bool {
+    base.sync_bounds(
+        (&lp.row_lhs, &lp.row_rhs),
+        (&lp.col_starts, &lp.col_rows, &lp.col_vals),
+        (&lp.row_starts, &lp.row_cols, &lp.row_vals),
+        (lb, ub),
+        |r| should_propagate_row(lp, r),
+    )
+}
+
 impl FbbtWork {
+    pub(super) fn apply_col_delta_lazy_node(
+        &mut self,
+        lp: &LpProblem,
+        col_range: (usize, usize),
+        side_delta: (bool, ColBoundDelta),
+        skip_enqueue: Option<usize>,
+        ref_cfg: (&[f64], &[f64], usize),
+    ) -> u64 {
+        let (cs, ce) = col_range;
+        let (is_lower, cd) = side_delta;
+        let (ref_lb, ref_ub, max_scan_len) = ref_cfg;
+        let cur_stamp = self.act.stamp;
+        let mut scan_work = 0u64;
+        for pos in cs..ce {
+            let r = lp.col_rows[pos];
+            if !should_propagate_row(lp, r) {
+                continue;
+            }
+            if !self.act.has_cur(r) {
+                if !self.act.has_node_base(r) {
+                    let (rs, re) = (lp.row_starts[r], lp.row_starts[r + 1]);
+                    let len = re - rs;
+                    if len > max_scan_len {
+                        self.rows.push_if(r, skip_enqueue != Some(r));
+                        continue;
+                    }
+                    scan_work = scan_work.saturating_add(len as u64);
+                    let (b_act, b_span) = IncRowAct::scan_outward::<false>(
+                        &lp.row_cols[rs..re],
+                        &lp.row_vals[rs..re],
+                        ref_lb,
+                        ref_ub,
+                    );
+                    self.act
+                        .set_node_base(r, b_act, b_span, lp.row_lhs[r], lp.row_rhs[r]);
+                }
+                let mut s = self.act.base[r];
+                s.stamp = cur_stamp;
+                self.act.cur[r] = s;
+            }
+            let slot = &mut self.act.cur[r];
+            let a = lp.col_vals[pos];
+            let affects_min = slot.apply_col_delta(a, is_lower, cd);
+            if skip_enqueue != Some(r) && !self.rows.is_queued(r) {
+                let m = self.act.base_meta[r];
+                if slot
+                    .to_act()
+                    .side_can_trigger(affects_min, m.lhs, m.rhs, m.max_span, FEAS_TOL)
+                {
+                    self.rows.push(r);
+                }
+            }
+        }
+        scan_work
+    }
+
+    /// Continues incremental FBBT in place on live `ActBase::Root` row activities after binary
+    /// symmetry fixings (`fixed` contains binary 0/1 transitions from `1.0 - bc.bound` to `bc.bound`).
+    pub(super) fn propagate_binary_changes_with_base(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        bounds: (&mut [f64], &mut [f64]),
+        changes: &[BoundChange],
+        conflicts: &mut ConflictPool,
+        row_act_base: &RowActBaseline,
+    ) -> bool {
+        let (reduced, lp) = model;
+        let (lb, ub) = bounds;
+        let (store, watches) = conflicts.split_mut();
+        let has_gen = store.has_gen_clauses();
+        self.finish_queue();
+        let act_base = ActBase::Root(row_act_base);
+        for bc in changes {
+            let c = bc.col as usize;
+            let prev_b = if bc.is_lower { 0.0 } else { 1.0 };
+            if is_binary_fixed(reduced.vars[c].var_type, lb[c], ub[c]) {
+                self.fixed_bin_queue.push_back(c);
+            }
+            if has_gen {
+                self.bound_change_queue.push_back((c, bc.is_lower));
+            }
+            self.apply_col_bound_delta(lp, (c, bc.is_lower), (bc.bound, prev_b), None, act_base);
+        }
+        let mut budget = PropBudget::full(lp.num_rows);
+        let out = self.run_queue(
+            (reduced, lp),
+            (lb, ub),
+            (store, watches),
+            &mut budget,
+            QueueOpts::with_obj_base(false, None, act_base),
+        );
+        self.finish_queue();
+        out.is_feasible()
+    }
+
     pub(super) fn reset_obj_touch(&mut self, num_obj_terms: usize) {
         self.touched_obj_terms.clear();
         self.obj_dirty = false;
@@ -194,6 +332,7 @@ impl FbbtWork {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn propagate_from_changes_readonly_with_trail(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -215,6 +354,7 @@ impl FbbtWork {
         .is_feasible()
     }
 
+    #[cfg(test)]
     pub(super) fn propagate_trailed_tracked(
         &mut self,
         model: (&MipProblem, &LpProblem),
@@ -234,15 +374,174 @@ impl FbbtWork {
         )
     }
 
+    /// Runs incremental event-driven FBBT seeded from `self.trail.entries` against `row_act_base`.
+    pub(super) fn propagate_from_trail_with_base(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        bounds: (&mut [f64], &mut [f64]),
+        seed: TrailSeed,
+        pool: (&ConflictStore, &mut WatchState),
+        obj_prop: Option<&ObjPropModel>,
+        row_act_base: &RowActBaseline,
+    ) -> bool {
+        let (reduced, lp) = model;
+        let (lb, ub) = bounds;
+        let (store, watches) = pool;
+        let has_gen = store.has_gen_clauses();
+        self.finish_queue();
+        let trail_start = match seed {
+            TrailSeed::Full => {
+                self.reset_act_cur(lp.num_rows);
+                0
+            }
+            TrailSeed::Incremental { trail_start } => trail_start,
+        };
+        let act_base = ActBase::Root(row_act_base);
+        let init_len = self.trail.entries.len();
+        if matches!(seed, TrailSeed::Full) && init_len > 1 {
+            let n = reduced.vars.len();
+            if self.seed_dedup.side_stamp.len() < n {
+                self.seed_dedup.side_stamp.resize(n, [0, 0]);
+            }
+            let stamp = bump_stamp(
+                &mut self.seed_dedup.stamp,
+                &mut self.seed_dedup.side_stamp,
+                [0, 0],
+            );
+            for idx in 0..init_len {
+                let e = self.trail.entries[idx];
+                let c = e.col as usize;
+                let side = usize::from(e.is_lower);
+                if self.seed_dedup.side_stamp[c][side] == stamp {
+                    continue;
+                }
+                let col_seen = self.seed_dedup.side_stamp[c][1 - side] == stamp;
+                self.seed_dedup.side_stamp[c][side] = stamp;
+                if !col_seen && is_binary_fixed(reduced.vars[c].var_type, lb[c], ub[c]) {
+                    self.fixed_bin_queue.push_back(c);
+                }
+                if has_gen {
+                    self.bound_change_queue.push_back((c, e.is_lower));
+                }
+                let cur_b = if e.is_lower { lb[c] } else { ub[c] };
+                let root_b = row_act_base.root_bound(c, e.is_lower);
+                self.apply_col_bound_delta(lp, (c, e.is_lower), (cur_b, root_b), None, act_base);
+            }
+        } else {
+            for idx in trail_start..init_len {
+                let e = self.trail.entries[idx];
+                let c = e.col as usize;
+                if is_binary_fixed(reduced.vars[c].var_type, lb[c], ub[c]) {
+                    self.fixed_bin_queue.push_back(c);
+                }
+                if has_gen {
+                    self.bound_change_queue.push_back((c, e.is_lower));
+                }
+                self.apply_col_bound_delta(
+                    lp,
+                    (c, e.is_lower),
+                    (e.bound, e.prev_bound),
+                    None,
+                    act_base,
+                );
+            }
+        }
+        let mut budget = PropBudget::full(lp.num_rows);
+        let out = self.run_queue(
+            (reduced, lp),
+            (lb, ub),
+            (store, watches),
+            &mut budget,
+            QueueOpts::with_obj_base(true, obj_prop, act_base),
+        );
+        self.finish_queue();
+        out.is_feasible()
+    }
+
+    /// Runs probe FBBT seeded by `changes` relative to `ref_bounds` using lazy node-baseline
+    /// row activity caching shared across all probes of the same node.
+    pub(super) fn propagate_dirty_lazy_node(
+        &mut self,
+        model: (&MipProblem, &LpProblem),
+        bounds: (&mut [f64], &mut [f64]),
+        ref_bounds: (&[f64], &[f64]),
+        changes: &[BoundChange],
+        pool: (&ConflictStore, &mut WatchState),
+        budget: &mut PropBudget,
+    ) -> ProbePropOutcome {
+        if changes.is_empty() {
+            return ProbePropOutcome::Feasible { tightened: false };
+        }
+        let (reduced, lp) = model;
+        let (lb, ub) = bounds;
+        let (store, watches) = pool;
+        let has_gen = store.has_gen_clauses();
+        self.finish_queue();
+        self.reset_act_cur(lp.num_rows);
+        let act_base = ActBase::LazyNode {
+            ref_lb: ref_bounds.0,
+            ref_ub: ref_bounds.1,
+            max_scan_len: budget.max_terms.min(MAX_PROBE_LAZY_SCAN_LEN),
+        };
+        let dedup = changes.len() > 1;
+        let stamp = if dedup {
+            let n = reduced.vars.len();
+            if self.seed_dedup.side_stamp.len() < n {
+                self.seed_dedup.side_stamp.resize(n, [0, 0]);
+            }
+            bump_stamp(
+                &mut self.seed_dedup.stamp,
+                &mut self.seed_dedup.side_stamp,
+                [0, 0],
+            )
+        } else {
+            0
+        };
+        for bc in changes {
+            let c = bc.col as usize;
+            let side = usize::from(bc.is_lower);
+            let mut col_seen = false;
+            if dedup {
+                if self.seed_dedup.side_stamp[c][side] == stamp {
+                    continue;
+                }
+                col_seen = self.seed_dedup.side_stamp[c][1 - side] == stamp;
+                self.seed_dedup.side_stamp[c][side] = stamp;
+            }
+            if !col_seen && is_binary_fixed(reduced.vars[c].var_type, lb[c], ub[c]) {
+                self.fixed_bin_queue.push_back(c);
+            }
+            if has_gen {
+                self.bound_change_queue.push_back((c, bc.is_lower));
+            }
+            let (new_b, prev_b) = if bc.is_lower {
+                (lb[c], ref_bounds.0[c])
+            } else {
+                (ub[c], ref_bounds.1[c])
+            };
+            self.apply_col_bound_delta(lp, (c, bc.is_lower), (new_b, prev_b), None, act_base);
+        }
+        let out = self.run_queue(
+            (reduced, lp),
+            (lb, ub),
+            (store, watches),
+            budget,
+            QueueOpts::with_obj_base(false, None, act_base),
+        );
+        self.finish_queue();
+        out
+    }
+
     pub(super) fn enqueue_obj_tightenings(
         &mut self,
         model: (&MipProblem, &LpProblem),
         obj_prop: &ObjPropModel,
         bounds: (&[f64], &[f64]),
         flags: (bool, bool),
+        act_base: ActBase<'_>,
     ) {
         let (has_gen, record_trail) = flags;
-        let opts = QueueOpts::with_obj(record_trail, Some(obj_prop));
+        let opts = QueueOpts::with_obj_base(record_trail, Some(obj_prop), act_base);
         for idx in 0..self.obj_tight_buf.len() {
             let (col, is_lower, nb, pb) = self.obj_tight_buf[idx];
             self.commit_tightened_bound(
@@ -263,7 +562,7 @@ impl FbbtWork {
         cutoff: ObjCutoff,
         bounds: (&mut [f64], &mut [f64]),
         pool: (&ConflictStore, &mut WatchState),
-        opts: ObjPhaseOpts,
+        opts: ObjPhaseOpts<'_>,
     ) -> ObjPropOutcome {
         if obj_prop.is_empty() {
             return ObjPropOutcome {
@@ -279,6 +578,9 @@ impl FbbtWork {
         let (store, watches) = pool;
         let has_gen = store.has_gen_clauses();
         let mut budget = opts.budget;
+        if matches!(opts.act_base, ActBase::LazyCurrent) {
+            self.reset_act_cur(lp.num_rows);
+        }
         let (mut calls, mut total_tightenings, mut cutoff_tightened, mut pruned) =
             (0u64, 0u64, false, false);
 
@@ -325,13 +627,14 @@ impl FbbtWork {
                 obj_prop,
                 (lb, ub),
                 (has_gen, record_trail),
+                opts.act_base,
             );
             let q_out = self.run_queue(
                 (reduced, lp),
                 (lb, ub),
                 (store, watches),
                 &mut budget,
-                QueueOpts::with_obj(record_trail, Some(obj_prop)),
+                QueueOpts::with_obj_base(record_trail, Some(obj_prop), opts.act_base),
             );
             self.finish_queue();
             if !q_out.is_feasible() {
@@ -389,13 +692,13 @@ impl FbbtWork {
             .sync_from(store, ref_bounds.0, ref_bounds.1);
         let mut watches = std::mem::replace(&mut self.ext_watches, WatchState::new(0));
         let mut budget = PropBudget::PROBE;
-        let res = match self.propagate_dirty(
+        let res = match self.propagate_dirty_lazy_node(
             model,
             (bounds.0, bounds.1),
+            ref_bounds,
             changes,
             (store, &mut watches),
             &mut budget,
-            QueueOpts::plain(false),
         ) {
             ProbePropOutcome::Infeasible => ProbePropResult::Infeasible,
             ProbePropOutcome::Feasible { tightened: t1 } => {
@@ -413,6 +716,11 @@ impl FbbtWork {
                                 can_use_root_span_break: true,
                                 trail: TrailMode::Ignore,
                                 budget,
+                                act_base: ActBase::LazyNode {
+                                    ref_lb: ref_bounds.0,
+                                    ref_ub: ref_bounds.1,
+                                    max_scan_len: budget.max_terms.min(MAX_PROBE_LAZY_SCAN_LEN),
+                                },
                             },
                         );
                         match p2.status {
@@ -448,6 +756,12 @@ impl TreeState<'_, '_> {
     pub(super) fn refresh_obj_prop_baseline(&mut self) {
         Arc::make_mut(&mut self.prop.obj_prop.model)
             .refresh_root_baseline(&self.model.root_lb, &self.model.root_ub);
+        let _ = sync_row_act_baseline(
+            Arc::make_mut(&mut self.prop.row_act_base),
+            &self.cuts.lp_epoch.lp,
+            &self.model.root_lb,
+            &self.model.root_ub,
+        );
     }
 
     pub(super) fn mark_root_cutoff_tightened(&mut self) {

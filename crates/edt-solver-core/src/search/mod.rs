@@ -81,10 +81,11 @@ use crate::lp::{Basis, DualSimplexSolver, LpProblem};
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::MipProblem;
+use crate::row_activity::RowActBaseline;
 use crate::search::branching::{PseudocostVariance, SbScratch};
 use crate::search::conflict::{ConflictPool, ConflictWorkspace, WatchState};
 use crate::search::fbbt::FbbtWork;
-use crate::search::fbbt_obj::TreeObjPropState;
+use crate::search::fbbt_obj::{TreeObjPropState, build_row_act_baseline};
 use crate::search::heur_schedule::InTreeHeurState;
 use crate::search::node::run_serial_node_step;
 use crate::search::node_lp::check_stop_limits;
@@ -183,6 +184,7 @@ struct NodeScratch {
 
 struct PropEngine {
     fbbt: FbbtWork,
+    row_act_base: Arc<RowActBaseline>,
     symmetry: SymmetryData,
     conflicts: ConflictPool,
     conflict_ws: ConflictWorkspace,
@@ -480,6 +482,11 @@ impl<'a, 'b> TreeState<'a, 'b> {
             pool_enabled,
         );
         let conflict_ws = ConflictWorkspace::new(&root_lb, &root_ub);
+        let row_act_base = Arc::new(build_row_act_baseline(
+            &cuts.lp_epoch.lp,
+            &root_lb,
+            &root_ub,
+        ));
         let node_lb = root_lb.clone();
         let node_ub = root_ub.clone();
         let state = Self {
@@ -506,6 +513,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             },
             prop: PropEngine {
                 fbbt: ready.fbbt,
+                row_act_base,
                 symmetry: ready.symmetry,
                 conflicts,
                 conflict_ws,
@@ -522,25 +530,29 @@ impl<'a, 'b> TreeState<'a, 'b> {
                 root_min_dual: ready.root_min_dual,
             },
             cuts,
-            ctrl: TreeControlState {
-                open_nodes: BinaryHeap::new(),
-                nodes_processed: 1,
-                pruned_tree_weight: 0.0,
-                unresolved_nodes: Vec::new(),
-                overflow_unresolved_nodes: 0,
-                num_err_branches: 0,
-                next_node_id: 1,
-                incomplete: false,
-                worker_failed: false,
-                lost_node_min_dual: None,
-                stop_reason: SolveStatus::TimeLimit,
-                last_log_nodes: 0,
-                capture_flags: SnapshotCaptureFlags::default(),
-            },
+            ctrl: Self::init_control_state(),
             exec: SearchExecution::new(num_workers, n),
             root_red,
         };
         (state, root_primal, root_basis, root_obj)
+    }
+
+    fn init_control_state() -> TreeControlState {
+        TreeControlState {
+            open_nodes: BinaryHeap::new(),
+            nodes_processed: 1,
+            pruned_tree_weight: 0.0,
+            unresolved_nodes: Vec::new(),
+            overflow_unresolved_nodes: 0,
+            num_err_branches: 0,
+            next_node_id: 1,
+            incomplete: false,
+            worker_failed: false,
+            lost_node_min_dual: None,
+            stop_reason: SolveStatus::TimeLimit,
+            last_log_nodes: 0,
+            capture_flags: SnapshotCaptureFlags::default(),
+        }
     }
 
     fn finish(mut self) -> SearchOutput {

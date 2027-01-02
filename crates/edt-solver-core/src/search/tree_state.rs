@@ -166,7 +166,7 @@ impl TreeState<'_, '_> {
             UipLearnResult::NoClause => {
                 node.bound_changes
                     .materialize_into(&mut self.buf.node_changes_buf);
-                learn_conflict_from_node(
+                if learn_conflict_from_node(
                     &model,
                     &mut self.model.root_lb,
                     &mut self.model.root_ub,
@@ -174,7 +174,10 @@ impl TreeState<'_, '_> {
                     true,
                     &mut self.prop.conflict_ws,
                     (&mut self.prop.fbbt, &mut self.prop.conflicts),
-                );
+                ) {
+                    self.prop.global_unit_fixings += 1;
+                    need_prop = true;
+                }
             }
         }
         self.metrics
@@ -232,7 +235,7 @@ impl TreeState<'_, '_> {
         if !learned_via_farkas && node.depth <= MAX_CONFLICT_DEPTH {
             node.bound_changes
                 .materialize_into(&mut self.buf.node_changes_buf);
-            learn_conflict_from_node(
+            if learn_conflict_from_node(
                 &model,
                 &mut self.model.root_lb,
                 &mut self.model.root_ub,
@@ -240,7 +243,10 @@ impl TreeState<'_, '_> {
                 false,
                 &mut self.prop.conflict_ws,
                 (&mut self.prop.fbbt, &mut self.prop.conflicts),
-            );
+            ) {
+                self.prop.global_unit_fixings += 1;
+                unit_fixed = true;
+            }
         }
         self.metrics
             .profiler

@@ -7,7 +7,7 @@ use crate::problem::{MipProblem, VarType};
 use crate::search::BOUND_TOL;
 use crate::search::conflict::{ConflictPool, ConflictStore, WatchState};
 use crate::search::conflict_trail::FbbtConflict;
-use crate::search::fbbt::{FbbtWork, PropBudget, QueueOpts};
+use crate::search::fbbt::{ActBase, FbbtWork, PropBudget, QueueOpts};
 use crate::search::fbbt_obj::{ObjPhaseOpts, ObjPropOutcome, ObjPropStatus};
 use crate::search::obj_prop::ObjCutoff;
 use crate::search::obj_prop::ObjPropModel;
@@ -602,12 +602,12 @@ pub(super) fn propagate_clique_obj_at_node(
     model: (&MipProblem, &LpProblem),
     obj: (&ObjPropModel, &BinaryConflictGraph, ObjCutoff),
     bounds: (&mut [f64], &mut [f64]),
-    fbbt: &mut FbbtWork,
+    fbbt_and_base: (&mut FbbtWork, ActBase<'_>),
     pool: (&ConflictStore, &mut WatchState),
     record_trail: bool,
 ) -> ObjPropOutcome {
-    let ((reduced, lp), (obj_prop, graph, cutoff), (lb, ub), (store, watches)) =
-        (model, obj, bounds, pool);
+    let ((reduced, lp), (obj_prop, graph, cutoff), (lb, ub), (fbbt, act_base), (store, watches)) =
+        (model, obj, bounds, fbbt_and_base, pool);
     let clq = propagate_clique_objective(
         reduced,
         lp,
@@ -637,14 +637,23 @@ pub(super) fn propagate_clique_obj_at_node(
     }
 
     let has_gen = store.has_gen_clauses();
-    fbbt.enqueue_obj_tightenings((reduced, lp), obj_prop, (lb, ub), (has_gen, record_trail));
+    if matches!(act_base, ActBase::LazyCurrent) {
+        fbbt.reset_act_cur(lp.num_rows);
+    }
+    fbbt.enqueue_obj_tightenings(
+        (reduced, lp),
+        obj_prop,
+        (lb, ub),
+        (has_gen, record_trail),
+        act_base,
+    );
     let mut budget = PropBudget::full(lp.num_rows);
     let q_out = fbbt.run_queue(
         (reduced, lp),
         (lb, ub),
         (store, watches),
         &mut budget,
-        QueueOpts::with_obj(record_trail, Some(obj_prop)),
+        QueueOpts::with_obj_base(record_trail, Some(obj_prop), act_base),
     );
     fbbt.finish_queue();
     if !q_out.is_feasible() {

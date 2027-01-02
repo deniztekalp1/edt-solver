@@ -4,6 +4,7 @@ use crate::lp::LpProblem;
 use crate::paranoia::DebugSolution;
 use crate::presolve::PresolveMap;
 use crate::problem::{MipProblem, RowSense, VarType};
+use crate::row_activity::RowActBaseline;
 use crate::search::BOUND_TOL;
 use crate::search::conflict::ConflictPool;
 use crate::search::fbbt::FbbtWork;
@@ -546,8 +547,7 @@ impl SymmetryData {
 
     pub(super) fn propagate_node(
         &self,
-        reduced: &MipProblem,
-        lp: &LpProblem,
+        model: (&MipProblem, &LpProblem, &RowActBaseline),
         fbbt: &mut FbbtWork,
         conflicts: &mut ConflictPool,
         bounds: (&mut [f64], &mut [f64]),
@@ -556,7 +556,7 @@ impl SymmetryData {
         if self.lex_constraints.is_empty() {
             return true;
         }
-        let ((lb, ub), (dbg_in, dbg, r2o)) = (bounds, paranoia);
+        let ((reduced, lp, row_act_base), (lb, ub), (dbg_in, dbg, r2o)) = (model, bounds, paranoia);
         let snap = (dbg_in && dbg.is_some()).then(|| (lb.to_vec(), ub.to_vec()));
         let (mut fixed, work) = (Vec::new(), self.lex_constraints.len().max(1) as u64);
         for _ in 0..8 {
@@ -573,7 +573,15 @@ impl SymmetryData {
                 break;
             }
             let cut = dbg_in && dbg.is_some_and(|d| !d.in_reduced_box(r2o, lb, ub));
-            if cut || !fbbt.propagate_from_changes(reduced, lp, lb, ub, &fixed, conflicts) {
+            if cut
+                || !fbbt.propagate_binary_changes_with_base(
+                    (reduced, lp),
+                    (lb, ub),
+                    &fixed,
+                    conflicts,
+                    row_act_base,
+                )
+            {
                 return restore_if_paranoia(snap, lb, ub);
             }
         }

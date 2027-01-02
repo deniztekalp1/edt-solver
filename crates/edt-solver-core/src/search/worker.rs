@@ -9,7 +9,7 @@ use crate::search::conflict_dual::{
     build_worker_cutoff_farkas, eval_worker_bound_prune_and_dual_proof,
 };
 use crate::search::conflict_trail::apply_node_bounds_trailed;
-use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt::{ActBase, FbbtWork, TrailSeed};
 use crate::search::fbbt_obj::ObjBaseline;
 use crate::search::leaf::{LeafBounds, LeafVerifyCtx};
 use crate::search::node_lp::{
@@ -435,13 +435,13 @@ fn propagate_worker_node_domains(
             .record_obj_changes(&m.obj_prop, &worker.node_changes_buf);
     }
     let prop_ok = bounds_ok
-        && worker.fbbt.propagate_from_changes_readonly_with_trail(
+        && worker.fbbt.propagate_from_trail_with_base(
             (&env.st.reduced, lp),
             (&mut worker.node_lb, &mut worker.node_ub),
-            &worker.node_changes_buf,
+            TrailSeed::Full,
             (&s.conflicts, watches),
             track_obj.then_some(m.obj_prop.as_ref()),
-            true,
+            &m.row_act_base,
         );
     if !prop_ok {
         return WorkerPropRes::FbbtInfeasible;
@@ -456,7 +456,7 @@ fn propagate_worker_node_domains(
         (m.conflict_graph.as_deref(), cutoff, node.depth),
         Some(ObjBaseline::RootTouched),
         (&mut worker.node_lb, &mut worker.node_ub),
-        &mut worker.fbbt,
+        (&mut worker.fbbt, ActBase::Root(&m.row_act_base)),
         (&s.conflicts, watches),
         obj_stats,
     ) {

@@ -12,7 +12,7 @@ use crate::problem::MipProblem;
 use crate::profiler::{ProfileComponent, ProfileMark};
 use crate::search::conflict::{ConflictStore, WatchState};
 use crate::search::conflict_trail::{apply_node_bounds_trailed, apply_suffix_bounds_trailed};
-use crate::search::fbbt::FbbtWork;
+use crate::search::fbbt::{ActBase, FbbtWork, TrailSeed};
 use crate::search::fbbt_obj::{ObjBaseline, ObjPhaseOpts, ObjPropStatus, TrailMode};
 use crate::search::obj_prop::{ObjCutoff, ObjPropModel};
 use crate::search::obj_prop_clique::{NODE_CLIQUE_MAX_DEPTH, propagate_clique_obj_at_node};
@@ -26,13 +26,14 @@ pub(super) fn propagate_node_obj_and_clique(
     clique: (Option<&BinaryConflictGraph>, ObjCutoff, u32),
     linear_baseline: Option<ObjBaseline>,
     bounds: (&mut [f64], &mut [f64]),
-    fbbt: &mut FbbtWork,
+    fbbt_and_base: (&mut FbbtWork, ActBase<'_>),
     conflicts: (&ConflictStore, &mut WatchState),
     stats: &mut ObjPropStats,
 ) -> Option<(bool, bool)> {
     let (reduced, lp, obj_prop) = model;
     let (conflict_graph, cutoff, depth) = clique;
     let (node_lb, node_ub) = bounds;
+    let (fbbt, act_base) = fbbt_and_base;
     let (store, watches) = conflicts;
     let mut cutoff_tightened = false;
     if let Some(baseline) = linear_baseline {
@@ -42,7 +43,7 @@ pub(super) fn propagate_node_obj_and_clique(
             cutoff,
             (node_lb, node_ub),
             (store, watches),
-            ObjPhaseOpts::full_node(lp.num_rows, baseline, TrailMode::Record),
+            ObjPhaseOpts::full_node(lp.num_rows, baseline, TrailMode::Record, act_base),
         );
         stats.calls += out.calls;
         stats.tightenings += out.tightenings;
@@ -64,7 +65,7 @@ pub(super) fn propagate_node_obj_and_clique(
             (reduced, lp),
             (obj_prop, graph, cutoff),
             (node_lb, node_ub),
-            fbbt,
+            (fbbt, act_base),
             (store, watches),
             true,
         );
@@ -108,6 +109,7 @@ pub(super) struct PropStateSnap {
     pub(super) conflict_epoch: u64,
     pub(super) global_unit_fixings: usize,
     pub(super) inc_min_obj_bits: Option<u64>,
+    pub(super) row_act_base_ver: u64,
 }
 
 /// Cached post-propagation state of the immediately preceding serial parent node.
@@ -123,6 +125,7 @@ pub(super) struct PlungeCacheState {
 pub(super) struct IncrementalPlungeCtx {
     pub(super) parent_cutoff_tightened: bool,
     pub(super) parent_obj_at_fixpoint: bool,
+    pub(super) trail_start: usize,
 }
 
 /// Result of initializing `(node_lb, node_ub, fbbt.trail, node_changes_buf)` for a serial node.
@@ -159,6 +162,7 @@ impl TreeState<'_, '_> {
             conflict_epoch: self.prop.conflicts.epoch(),
             global_unit_fixings: self.prop.global_unit_fixings,
             inc_min_obj_bits: self.inc.min_obj().map(f64::to_bits),
+            row_act_base_ver: self.prop.row_act_base.version(),
         }
     }
 
@@ -170,6 +174,7 @@ impl TreeState<'_, '_> {
             && self.prop.conflicts.epoch() == snap.conflict_epoch
             && self.prop.global_unit_fixings == snap.global_unit_fixings
             && self.inc.min_obj().map(f64::to_bits) == snap.inc_min_obj_bits
+            && self.prop.row_act_base.version() == snap.row_act_base_ver
             && !self.prop.symmetry.has_node_lex_symmetry()
             && !self.prop.fbbt.trail.is_levels_ready()
             && self.prop.fbbt.trail.num_cols() == self.model.root_lb.len()
@@ -202,6 +207,7 @@ impl TreeState<'_, '_> {
                 .bound_changes
                 .materialize_suffix_since(&cache.parent_chain, &mut self.buf.node_changes_buf)
         {
+            let trail_start = self.prop.fbbt.trail.entries.len();
             if !apply_suffix_bounds_trailed(
                 &self.buf.node_changes_buf,
                 cache.parent_chain.len() as u32,
@@ -216,6 +222,7 @@ impl TreeState<'_, '_> {
             return NodeBoundsInit::Incremental(IncrementalPlungeCtx {
                 parent_cutoff_tightened: cache.snap.cutoff_tightened,
                 parent_obj_at_fixpoint: cache.snap.obj_at_fixpoint,
+                trail_start,
             });
         }
 
@@ -257,12 +264,27 @@ impl TreeState<'_, '_> {
                 .record_obj_changes(&self.prop.obj_prop.model, &self.buf.node_changes_buf);
         }
         let prop_mark = ProfileMark::start();
-        let fbbt_ok = self.prop.fbbt.propagate_trailed_tracked(
+        #[cfg(feature = "paranoia")]
+        debug_assert!(
+            self.prop
+                .row_act_base
+                .matches_bounds(&self.model.root_lb, &self.model.root_ub),
+            "PARANOIA: row_act_base out of sync with root bounds"
+        );
+        let seed = match incremental {
+            Some(ctx) => TrailSeed::Incremental {
+                trail_start: ctx.trail_start,
+            },
+            None => TrailSeed::Full,
+        };
+        let (store, watches) = self.prop.conflicts.split_mut();
+        let fbbt_ok = self.prop.fbbt.propagate_from_trail_with_base(
             (&self.model.reduced, &self.cuts.lp_epoch.lp),
             (&mut self.buf.node_lb, &mut self.buf.node_ub),
-            &self.buf.node_changes_buf,
-            &mut self.prop.conflicts,
+            seed,
+            (store, watches),
             track_obj.then_some(self.prop.obj_prop.model.as_ref()),
+            &self.prop.row_act_base,
         );
         self.metrics
             .profiler
@@ -279,8 +301,11 @@ impl TreeState<'_, '_> {
         if ran_symmetry {
             let sym_mark = ProfileMark::start();
             let sym_ok = self.prop.symmetry.propagate_node(
-                &self.model.reduced,
-                &self.cuts.lp_epoch.lp,
+                (
+                    &self.model.reduced,
+                    &self.cuts.lp_epoch.lp,
+                    &self.prop.row_act_base,
+                ),
                 &mut self.prop.fbbt,
                 &mut self.prop.conflicts,
                 (&mut self.buf.node_lb, &mut self.buf.node_ub),
@@ -301,6 +326,20 @@ impl TreeState<'_, '_> {
         };
         let skip_linear =
             incremental.is_some_and(|c| c.parent_obj_at_fixpoint) && !self.prop.fbbt.obj_dirty;
+        self.propagate_serial_obj_phase(
+            cutoff,
+            depth,
+            (parent_cutoff_tightened, ran_symmetry, skip_linear),
+        )
+    }
+
+    fn propagate_serial_obj_phase(
+        &mut self,
+        cutoff: ObjCutoff,
+        depth: u32,
+        flags: (bool, bool, bool),
+    ) -> DomainProp {
+        let (parent_cutoff_tightened, ran_symmetry, skip_linear) = flags;
         let obj_mark = ProfileMark::start();
         let linear_baseline = (!skip_linear).then_some(if ran_symmetry {
             ObjBaseline::Full
@@ -309,6 +348,7 @@ impl TreeState<'_, '_> {
         });
         let (store, watches) = self.prop.conflicts.split_mut();
         let mut obj_stats = ObjPropStats::default();
+        let obj_act_base = ActBase::Root(&self.prop.row_act_base);
         let outcome = propagate_node_obj_and_clique(
             (
                 &self.model.reduced,
@@ -318,7 +358,7 @@ impl TreeState<'_, '_> {
             (self.prop.obj_prop.conflict_graph.as_deref(), cutoff, depth),
             linear_baseline,
             (&mut self.buf.node_lb, &mut self.buf.node_ub),
-            &mut self.prop.fbbt,
+            (&mut self.prop.fbbt, obj_act_base),
             (store, watches),
             &mut obj_stats,
         );

@@ -1,5 +1,6 @@
 //! Shared row activity arithmetic and sign-aware implied variable bounds.
 
+use crate::arith::add_directed;
 use crate::problem::VarType;
 use std::collections::VecDeque;
 
@@ -64,6 +65,59 @@ fn step_directed(val: f64, up: bool) -> f64 {
     if up { val.next_up() } else { val.next_down() }
 }
 
+/// Computes exact outward-rounded IEEE-754 interval `[lo, hi]` with `lo <= a * b <= hi`.
+/// Returns `None` if either operand is non-finite or either bound overflows to non-finite.
+#[inline]
+#[must_use]
+pub fn term_bounds(a: f64, b: f64) -> Option<(f64, f64)> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    if a == 0.0 || b == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    if a.to_bits() == 1.0_f64.to_bits() {
+        return Some((b, b));
+    }
+    if a.to_bits() == (-1.0_f64).to_bits() {
+        return Some((-b, -b));
+    }
+    let p = a * b;
+    if !p.is_finite() {
+        return None;
+    }
+    let e = a.mul_add(b, -p);
+    let (lo, hi) = if p.abs() >= NORM_THRESHOLD && e.is_finite() {
+        (
+            if e < 0.0 { p.next_down() } else { p },
+            if e > 0.0 { p.next_up() } else { p },
+        )
+    } else {
+        (p.next_down(), p.next_up())
+    };
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// Computes a conservative upper bound `>= |a| * (u - l)` (or `+inf` if unbounded/overflow).
+#[inline]
+#[must_use]
+pub fn row_term_span_up(a: f64, l: f64, u: f64) -> f64 {
+    if a == 0.0 {
+        return 0.0;
+    }
+    if !l.is_finite() || !u.is_finite() {
+        return f64::INFINITY;
+    }
+    let d = u - l;
+    if d <= 0.0 {
+        return 0.0;
+    }
+    if !d.is_finite() {
+        return f64::INFINITY;
+    }
+    (a.abs() * d).mul_add(1.0 + 4.0 * f64::EPSILON, f64::MIN_POSITIVE)
+}
+
 /// Multiplies `a * b` with IEEE-754 directed rounding (`up = true` toward `+inf`, `false` toward `-inf`).
 #[inline]
 #[must_use]
@@ -93,6 +147,12 @@ pub fn div_directed(num: f64, den: f64, up: bool) -> Option<f64> {
     }
     if num == 0.0 {
         return Some(0.0);
+    }
+    if den.to_bits() == 1.0_f64.to_bits() {
+        return Some(num);
+    }
+    if den.to_bits() == (-1.0_f64).to_bits() {
+        return Some(-num);
     }
     let q = num / den;
     if !q.is_finite() {
@@ -310,16 +370,62 @@ impl RowActivity {
     }
 
     #[inline]
-    #[must_use]
-    pub fn derive_tightened(
+    fn without_side_directed(self, from_rhs: bool, a: f64, l: f64, u: f64) -> Option<f64> {
+        let (fin, inf) = if from_rhs {
+            (self.fin_min, self.inf_min)
+        } else {
+            (self.fin_max, self.inf_max)
+        };
+        if !fin.is_finite() {
+            return None;
+        }
+        let b = if (a > 0.0) == from_rhs { l } else { u };
+        match term_bounds(a, b) {
+            Some((t_lo, t_hi)) => {
+                if inf != 0 {
+                    return None;
+                }
+                let sub = if from_rhs { t_hi } else { t_lo };
+                let out = add_directed(fin, -sub, !from_rhs);
+                out.is_finite().then_some(out)
+            }
+            None => (inf == 1).then_some(fin),
+        }
+    }
+
+    #[inline]
+    fn derive_side_directed(
         self,
-        var_type: VarType,
-        sides: (Option<f64>, Option<f64>),
+        from_rhs: bool,
+        side: Option<f64>,
         a: f64,
         cur: (f64, f64),
+        out: &mut (f64, f64),
+    ) {
+        let Some(rhs_or_lhs) = side else { return };
+        let Some(mwo) = self.without_side_directed(from_rhs, a, cur.0, cur.1) else {
+            return;
+        };
+        let num = add_directed(rhs_or_lhs, -mwo, from_rhs);
+        let deriving_ub = (a > 0.0) == from_rhs;
+        let Some(b) = div_directed(num, a, deriving_ub) else {
+            return;
+        };
+        if b.is_finite() && b.abs() <= MAX_FINITE_BOUND {
+            if deriving_ub {
+                out.1 = out.1.min(b);
+            } else {
+                out.0 = out.0.max(b);
+            }
+        }
+    }
+
+    #[inline]
+    fn finish_derived_bounds(
+        var_type: VarType,
+        (cur_l, cur_u): (f64, f64),
+        (mut nl, mut nu): (f64, f64),
     ) -> Option<DerivedBounds> {
-        let (cur_l, cur_u) = cur;
-        let (mut nl, mut nu) = self.derive(sides.0, sides.1, a, cur_l, cur_u);
         if is_integral_var(var_type) {
             if nl.is_finite() && (!cur_l.is_finite() || nl > cur_l + BOUND_TOL) {
                 nl = round_int_bound(nl, true);
@@ -336,6 +442,36 @@ impl RowActivity {
             imp_l,
             imp_u,
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn derive_tightened(
+        self,
+        var_type: VarType,
+        sides: (Option<f64>, Option<f64>),
+        a: f64,
+        cur: (f64, f64),
+    ) -> Option<DerivedBounds> {
+        let derived = self.derive(sides.0, sides.1, a, cur.0, cur.1);
+        Self::finish_derived_bounds(var_type, cur, derived)
+    }
+
+    /// Outward-directed-rounding version of [`Self::derive_tightened`].
+    /// Requires `self.fin_min <= exact_min` and `self.fin_max >= exact_max`.
+    #[inline]
+    #[must_use]
+    pub fn derive_tightened_directed(
+        self,
+        var_type: VarType,
+        sides: (Option<f64>, Option<f64>),
+        a: f64,
+        cur: (f64, f64),
+    ) -> Option<DerivedBounds> {
+        let mut out = cur;
+        self.derive_side_directed(true, sides.1, a, cur, &mut out);
+        self.derive_side_directed(false, sides.0, a, cur, &mut out);
+        Self::finish_derived_bounds(var_type, cur, out)
     }
 }
 
@@ -477,6 +613,12 @@ impl RowDirtyQueue {
     #[must_use]
     pub fn is_full(&self) -> bool {
         self.queue.len() == self.in_queue.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_queued(&self, r: usize) -> bool {
+        self.in_queue[r]
     }
 
     #[inline]
@@ -676,6 +818,10 @@ pub fn obj_lower_bound_exceeds_cutoff(
         && outward_sum(offset, obj.iter().copied().enumerate(), lb, ub, false)
             .is_some_and(|min_lo| min_lo > lim.next_up())
 }
+
+pub use crate::row_activity_inc::{
+    ColBoundDelta, INC_ACT_REFRESH_UPDATES, IncRowAct, RowActBaseline, RowActSlot, RowActState,
+};
 
 #[cfg(test)]
 mod tests {
