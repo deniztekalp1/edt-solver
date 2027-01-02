@@ -21,6 +21,25 @@ fn bound_viol(lhs: f64, rhs: f64, skip: bool) -> f64 {
     }
 }
 
+fn row_is_feasible(row: &crate::problem::ConstraintRow, values: &[f64]) -> bool {
+    if row.sense == RowSense::Free {
+        return true;
+    }
+    let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
+    for (&col, &coeff) in row.cols.iter().zip(row.vals.iter()) {
+        let Some(&x) = values.get(col.as_usize()) else {
+            return false;
+        };
+        if !coeff.is_finite() || !x.is_finite() || !neumaier_add(&mut sum, &mut comp, coeff * x) {
+            return false;
+        }
+    }
+    let act = sum + comp;
+    let low_viol = bound_viol(row.lhs, act, row.lhs == f64::NEG_INFINITY);
+    let high_viol = bound_viol(act, row.rhs, row.rhs == f64::INFINITY);
+    act.is_finite() && low_viol.max(high_viol) <= FEAS_TOL
+}
+
 /// Verifies a full original-space solution vector against the unmodified `MipProblem`.
 #[must_use]
 pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Option<f64> {
@@ -42,21 +61,26 @@ pub fn verify_original_solution(orig_problem: &MipProblem, values: &[f64]) -> Op
     }
 
     for row in &orig_problem.rows {
-        if row.sense == RowSense::Free {
-            continue;
+        if !row_is_feasible(row, values) {
+            return None;
         }
-        let (mut sum, mut comp) = (0.0_f64, 0.0_f64);
-        for (&col, &coeff) in row.cols.iter().zip(row.vals.iter()) {
-            let x = values[col.as_usize()];
-            if !coeff.is_finite() || !x.is_finite() || !neumaier_add(&mut sum, &mut comp, coeff * x)
-            {
-                return None;
-            }
+    }
+
+    for ind in &orig_problem.indicators {
+        let &bin_val = values.get(ind.bin_col.as_usize())?;
+        if !bin_val.is_finite()
+            || bin_val < -FEAS_TOL
+            || bin_val > 1.0 + FEAS_TOL
+            || (bin_val - bin_val.round()).abs() > INT_TOL
+        {
+            return None;
         }
-        let act = sum + comp;
-        let low_viol = bound_viol(row.lhs, act, row.lhs == f64::NEG_INFINITY);
-        let high_viol = bound_viol(act, row.rhs, row.rhs == f64::INFINITY);
-        if !act.is_finite() || low_viol.max(high_viol) > FEAS_TOL {
+        let active = if ind.active_val {
+            bin_val >= 0.5
+        } else {
+            bin_val <= 0.5
+        };
+        if active && !row_is_feasible(&ind.row, values) {
             return None;
         }
     }

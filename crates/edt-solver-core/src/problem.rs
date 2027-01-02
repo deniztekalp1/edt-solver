@@ -46,6 +46,14 @@ pub struct ConstraintRow {
     pub vals: Vec<f64>,
 }
 
+/// Indicator constraint: `vars[bin_col] == active_val => row` (`false` = 0, `true` = 1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndicatorConstraint {
+    pub row: ConstraintRow,
+    pub bin_col: ColIdx,
+    pub active_val: bool,
+}
+
 /// Single decision variable (column).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Variable {
@@ -69,6 +77,8 @@ pub struct MipProblem {
     pub obj_offset: f64,
     pub vars: Vec<Variable>,
     pub rows: Vec<ConstraintRow>,
+    #[serde(default)]
+    pub indicators: Vec<IndicatorConstraint>,
     #[serde(skip)]
     var_index: FxHashMap<String, ColIdx>,
 }
@@ -83,6 +93,8 @@ pub struct ProblemStats {
     pub num_integer: usize,
     pub num_continuous: usize,
     pub num_rows: usize,
+    #[serde(default)]
+    pub num_indicators: usize,
     pub num_nnz: usize,
     pub density: f64,
     pub min_abs_coeff: f64,
@@ -114,8 +126,21 @@ impl MipProblem {
             obj_offset,
             vars,
             rows,
+            indicators: Vec::new(),
             var_index,
         }
+    }
+
+    /// Attaches indicator constraints to this problem.
+    #[must_use]
+    pub fn with_indicators(mut self, indicators: Vec<IndicatorConstraint>) -> Self {
+        self.indicators = indicators;
+        self
+    }
+
+    #[must_use]
+    pub fn num_indicators(&self) -> usize {
+        self.indicators.len()
     }
 
     #[must_use]
@@ -215,6 +240,7 @@ impl MipProblem {
             num_integer,
             num_continuous,
             num_rows: self.rows.len(),
+            num_indicators: self.indicators.len(),
             num_nnz,
             density,
             min_abs_coeff: min_abs,

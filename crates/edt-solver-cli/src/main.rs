@@ -437,6 +437,9 @@ fn run_inspect(mps: &Path, json: bool) -> Result<ExitCode, String> {
             stats.num_unbounded_vars
         );
         println!("rows:       {}", stats.num_rows);
+        if stats.num_indicators > 0 {
+            println!("indicators: {}", stats.num_indicators);
+        }
         println!(
             "nonzeros:   {} (density={:.4}%)",
             stats.num_nnz,

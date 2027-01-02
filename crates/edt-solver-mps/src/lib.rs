@@ -1,7 +1,9 @@
 //! Streaming free-format MPS and `.mps.gz` parser compliant with MIPLIB 2017 conventions.
 
 use edt_solver_core::ColIdx;
-use edt_solver_core::problem::{ConstraintRow, MipProblem, ObjSense, RowSense, VarType, Variable};
+use edt_solver_core::problem::{
+    ConstraintRow, IndicatorConstraint, MipProblem, ObjSense, RowSense, VarType, Variable,
+};
 use flate2::read::GzDecoder;
 use rustc_hash::FxHashMap;
 use std::fs::File;
@@ -32,7 +34,16 @@ enum Section {
     Rhs,
     Ranges,
     Bounds,
+    Indicators,
     Endata,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawIndicator {
+    row_idx: usize,
+    col_idx: usize,
+    active_val: bool,
+    line_no: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +106,8 @@ struct MpsParserState {
     row_map: FxHashMap<String, usize>,
     vars: Vec<RawVar>,
     var_map: FxHashMap<String, usize>,
+    indicators: Vec<RawIndicator>,
+    indicator_row_seen: FxHashMap<usize, usize>,
     in_int_block: bool,
     active_vecs: [Option<String>; 3],
     has_unsorted_row: bool,
@@ -115,6 +128,8 @@ impl Default for MpsParserState {
             row_map: FxHashMap::default(),
             vars: Vec::new(),
             var_map: FxHashMap::default(),
+            indicators: Vec::new(),
+            indicator_row_seen: FxHashMap::default(),
             in_int_block: false,
             active_vecs: [None, None, None],
             has_unsorted_row: false,
@@ -168,6 +183,7 @@ impl MpsParserState {
             "RHS" => self.section = Section::Rhs,
             "RANGES" => self.section = Section::Ranges,
             "BOUNDS" => self.section = Section::Bounds,
+            "INDICATORS" => self.section = Section::Indicators,
             "ENDATA" => {
                 self.section = Section::Endata;
                 return Ok(true);
@@ -375,6 +391,62 @@ impl MpsParserState {
         apply_bound(&mut self.vars[v_idx], entry.btype, entry.raw_val, line_no)
     }
 
+    fn parse_indicator_line(&mut self, tokens: &[&str], line_no: usize) -> Result<(), MpsError> {
+        if tokens.len() != 4 {
+            return Err(MpsError::Parse {
+                line: line_no,
+                message: "INDICATORS entry requires 'IF <row> <var> <0|1>'".to_string(),
+            });
+        }
+        if tokens[0] != "IF" {
+            return Err(MpsError::Parse {
+                line: line_no,
+                message: format!(
+                    "unsupported INDICATORS keyword '{}' (only 'IF' is supported)",
+                    tokens[0]
+                ),
+            });
+        }
+        let rname = tokens[1];
+        let vname = tokens[2];
+        let Some(&row_idx) = self.row_map.get(rname) else {
+            return Err(MpsError::Parse {
+                line: line_no,
+                message: format!("unknown row '{rname}' in INDICATORS"),
+            });
+        };
+        if self.indicator_row_seen.contains_key(&row_idx) {
+            return Err(MpsError::Parse {
+                line: line_no,
+                message: format!("duplicate INDICATORS entry for row '{rname}'"),
+            });
+        }
+        let Some(&col_idx) = self.var_map.get(vname) else {
+            return Err(MpsError::Parse {
+                line: line_no,
+                message: format!("unknown variable '{vname}' in INDICATORS"),
+            });
+        };
+        let active_val = match tokens[3] {
+            "0" | "0.0" => false,
+            "1" | "1.0" => true,
+            other => {
+                return Err(MpsError::Parse {
+                    line: line_no,
+                    message: format!("invalid INDICATORS active value '{other}' (expected 0 or 1)"),
+                });
+            }
+        };
+        self.indicator_row_seen.insert(row_idx, line_no);
+        self.indicators.push(RawIndicator {
+            row_idx,
+            col_idx,
+            active_val,
+            line_no,
+        });
+        Ok(())
+    }
+
     fn finish(self) -> Result<MipProblem, MpsError> {
         if self.section != Section::Endata {
             return Err(MpsError::Parse {
@@ -406,12 +478,38 @@ impl MpsParserState {
                 }
             })
             .collect();
+        for ind in &self.indicators {
+            let bin_var = &final_vars[ind.col_idx];
+            if !matches!(bin_var.var_type, VarType::Binary | VarType::Integer)
+                || bin_var.lb < -1e-12
+                || bin_var.ub > 1.0 + 1e-12
+            {
+                return Err(MpsError::Parse {
+                    line: ind.line_no,
+                    message: format!(
+                        "INDICATORS variable '{}' must be a 0-1 integer variable (got {:?} in [{}, {}])",
+                        bin_var.name, bin_var.var_type, bin_var.lb, bin_var.ub
+                    ),
+                });
+            }
+        }
         let has_unsorted = self.has_unsorted_row;
-        let final_rows: Vec<ConstraintRow> = self
+        let mut all_rows: Vec<Option<ConstraintRow>> = self
             .rows
             .into_iter()
-            .map(|r| finalize_raw_row(r, has_unsorted))
+            .map(|r| Some(finalize_raw_row(r, has_unsorted)))
             .collect();
+        let mut final_indicators = Vec::with_capacity(self.indicators.len());
+        for ind in self.indicators {
+            if let Some(row) = all_rows[ind.row_idx].take() {
+                final_indicators.push(IndicatorConstraint {
+                    row,
+                    bin_col: ColIdx(ind.col_idx as u32),
+                    active_val: ind.active_val,
+                });
+            }
+        }
+        let final_rows: Vec<ConstraintRow> = all_rows.into_iter().flatten().collect();
         Ok(MipProblem::new(
             self.name,
             self.obj.row_name.unwrap_or_else(|| "OBJ".to_string()),
@@ -419,7 +517,8 @@ impl MpsParserState {
             self.obj.offset,
             final_vars,
             final_rows,
-        ))
+        )
+        .with_indicators(final_indicators))
     }
 }
 
@@ -510,6 +609,7 @@ pub fn parse_mps<R: BufRead>(mut reader: R) -> Result<MipProblem, MpsError> {
             Section::Rhs => state.parse_rhs_line(&tokens, line_no)?,
             Section::Ranges => state.parse_range_line(&tokens, line_no)?,
             Section::Bounds => state.parse_bound_line(&tokens, line_no)?,
+            Section::Indicators => state.parse_indicator_line(&tokens, line_no)?,
             Section::None | Section::Endata => {}
         }
     }
@@ -910,6 +1010,101 @@ ENDATA
             assert!(
                 matches!(parse_mps(Cursor::new(case)), Err(MpsError::Parse { .. })),
                 "expected parse error for:\n{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_indicators_section_and_moves_rows_preserving_order() -> Result<(), MpsError> {
+        let mps = "\
+NAME          ind_demo
+ROWS
+ N  obj
+ L  reg1
+ L  ind_le
+ G  ind_ge
+ E  ind_eq
+ L  reg2
+COLUMNS
+    x         obj       -1.0           reg1      1.0
+    x         ind_le     1.0           ind_ge    1.0
+    x         ind_eq     1.0           reg2      1.0
+    MARK0000  'MARKER'                 'INTORG'
+    z0        obj        2.0
+    z1        obj        3.0
+    zf        obj        0.0
+    MARK0001  'MARKER'                 'INTEND'
+RHS
+    rhs1      reg1      10.0           ind_le    4.0
+    rhs1      ind_ge     2.0           ind_eq    6.0
+    rhs1      reg2      20.0
+BOUNDS
+ UP BND1      x         10.0
+ FX BND1      zf         1.0
+INDICATORS
+ IF ind_eq    z0         0
+ IF ind_le    z1         1
+ IF ind_ge    zf         1
+ENDATA
+";
+        let prob = parse_mps(Cursor::new(mps))?;
+        assert_eq!(prob.num_rows(), 2);
+        assert_eq!(prob.rows[0].name, "reg1");
+        assert_eq!(prob.rows[1].name, "reg2");
+        assert_eq!(prob.num_indicators(), 3);
+
+        assert_eq!(prob.indicators[0].row.name, "ind_eq");
+        assert_eq!(prob.indicators[0].row.sense, RowSense::Eq);
+        assert_eq!(prob.indicators[0].bin_col, ColIdx(1));
+        assert!(!prob.indicators[0].active_val);
+
+        assert_eq!(prob.indicators[1].row.name, "ind_le");
+        assert_eq!(prob.indicators[1].row.sense, RowSense::Le);
+        assert_eq!(prob.indicators[1].bin_col, ColIdx(2));
+        assert!(prob.indicators[1].active_val);
+
+        assert_eq!(prob.indicators[2].row.name, "ind_ge");
+        assert_eq!(prob.indicators[2].row.sense, RowSense::Ge);
+        assert_eq!(prob.indicators[2].bin_col, ColIdx(3));
+        assert!(prob.indicators[2].active_val);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_indicators_entries() {
+        let base = "\
+NAME          bad_ind
+ROWS
+ N  obj
+ L  r1
+COLUMNS
+    x         obj        1.0           r1        1.0
+    MARK0000  'MARKER'                 'INTORG'
+    z         obj        1.0
+    g         obj        1.0
+    MARK0001  'MARKER'                 'INTEND'
+RHS
+    rhs1      r1         5.0
+BOUNDS
+ UP BND1      x         10.0
+ UP BND1      g          5.0
+INDICATORS
+";
+        let bad_tails = [
+            " IF ghost z 1\nENDATA\n",
+            " IF r1 ghost 1\nENDATA\n",
+            " IF r1 z 2\nENDATA\n",
+            " ONLYIF r1 z 1\nENDATA\n",
+            " IF r1 z\nENDATA\n",
+            " IF r1 x 1\nENDATA\n",
+            " IF r1 g 1\nENDATA\n",
+            " IF r1 z 1\n IF r1 z 0\nENDATA\n",
+        ];
+        for tail in bad_tails {
+            let mps = format!("{base}{tail}");
+            assert!(
+                matches!(parse_mps(Cursor::new(mps)), Err(MpsError::Parse { .. })),
+                "expected parse error for INDICATORS tail:\n{tail}"
             );
         }
     }

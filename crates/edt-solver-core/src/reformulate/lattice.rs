@@ -234,7 +234,8 @@ impl ScaledSearchModels {
             scaled_orig_offset,
             orig_vars,
             orig.rows.clone(),
-        );
+        )
+        .with_indicators(orig.indicators.clone());
         let scaled_reduced = MipProblem::new(
             reduced.name.clone(),
             reduced.obj_name.clone(),

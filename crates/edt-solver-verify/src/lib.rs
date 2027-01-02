@@ -137,6 +137,98 @@ fn bound_diff_nonneg(lhs: f64, rhs: f64, skip: bool) -> f64 {
     }
 }
 
+fn check_row_feasibility(
+    row: &edt_solver_core::problem::ConstraintRow,
+    values: &[f64],
+    tol: CheckTolerances,
+    label: Option<&str>,
+    max_row_viol: &mut f64,
+    failures: &mut Vec<String>,
+) {
+    if row.sense == RowSense::Free {
+        return;
+    }
+    let prefix = label.unwrap_or("row");
+    let Some(activity) = eval_row_activity_compensated(&row.cols, &row.vals, values) else {
+        *max_row_viol = f64::INFINITY;
+        failures.push(format!(
+            "{prefix} '{}' has non-finite term or activity",
+            row.name
+        ));
+        return;
+    };
+    let low_viol = bound_diff_nonneg(row.lhs, activity, row.lhs == f64::NEG_INFINITY);
+    let high_viol = bound_diff_nonneg(activity, row.rhs, row.rhs == f64::INFINITY);
+    let rviol = low_viol.max(high_viol);
+    *max_row_viol = max_row_viol.max(rviol);
+    if !within_tol(rviol, tol.feasibility) {
+        failures.push(format!(
+            "{prefix} violation on '{}': activity={activity}, range=[{}, {}], viol={rviol:.3e}",
+            row.name, row.lhs, row.rhs
+        ));
+    }
+}
+
+struct ViolAcc<'a> {
+    max_bound_viol: &'a mut f64,
+    max_int_viol: &'a mut f64,
+    max_row_viol: &'a mut f64,
+    failures: &'a mut Vec<String>,
+}
+
+fn check_indicators(
+    problem: &MipProblem,
+    values: &[f64],
+    tol: CheckTolerances,
+    acc: &mut ViolAcc<'_>,
+) {
+    for ind in &problem.indicators {
+        let Some(&bin_val) = values.get(ind.bin_col.as_usize()) else {
+            *acc.max_row_viol = f64::INFINITY;
+            acc.failures.push(format!(
+                "indicator '{}' references out-of-range binary variable {:?}",
+                ind.row.name, ind.bin_col
+            ));
+            continue;
+        };
+        if !bin_val.is_finite() {
+            *acc.max_row_viol = f64::INFINITY;
+            acc.failures.push(format!(
+                "indicator '{}' binary variable has non-finite value {bin_val}",
+                ind.row.name
+            ));
+            continue;
+        }
+        let bin_int_viol = (bin_val - bin_val.round()).abs();
+        let bin_range_viol = (0.0 - bin_val).max(bin_val - 1.0).max(0.0);
+        *acc.max_int_viol = acc.max_int_viol.max(bin_int_viol);
+        *acc.max_bound_viol = acc.max_bound_viol.max(bin_range_viol);
+        if !within_tol(bin_int_viol, tol.integrality)
+            || !within_tol(bin_range_viol, tol.feasibility)
+        {
+            acc.failures.push(format!(
+                "indicator '{}' binary variable is not 0/1: val={bin_val}",
+                ind.row.name
+            ));
+        }
+        let active = if ind.active_val {
+            bin_val >= 0.5
+        } else {
+            bin_val <= 0.5
+        };
+        if active {
+            check_row_feasibility(
+                &ind.row,
+                values,
+                tol,
+                Some("indicator row"),
+                acc.max_row_viol,
+                acc.failures,
+            );
+        }
+    }
+}
+
 /// Checks a candidate solution directly against the original unmodified `MipProblem`.
 #[must_use]
 pub fn check_solution(
@@ -191,28 +283,20 @@ pub fn check_solution(
     }
 
     for row in &problem.rows {
-        if row.sense == RowSense::Free {
-            continue;
-        }
-        let Some(activity) = eval_row_activity_compensated(&row.cols, &row.vals, values) else {
-            max_row_viol = f64::INFINITY;
-            failures.push(format!(
-                "row '{}' has non-finite term or activity",
-                row.name
-            ));
-            continue;
-        };
-        let low_viol = bound_diff_nonneg(row.lhs, activity, row.lhs == f64::NEG_INFINITY);
-        let high_viol = bound_diff_nonneg(activity, row.rhs, row.rhs == f64::INFINITY);
-        let rviol = low_viol.max(high_viol);
-        max_row_viol = max_row_viol.max(rviol);
-        if !within_tol(rviol, tol.feasibility) {
-            failures.push(format!(
-                "row violation on '{}': activity={activity}, range=[{}, {}], viol={rviol:.3e}",
-                row.name, row.lhs, row.rhs
-            ));
-        }
+        check_row_feasibility(row, values, tol, None, &mut max_row_viol, &mut failures);
     }
+
+    check_indicators(
+        problem,
+        values,
+        tol,
+        &mut ViolAcc {
+            max_bound_viol: &mut max_bound_viol,
+            max_int_viol: &mut max_int_viol,
+            max_row_viol: &mut max_row_viol,
+            failures: &mut failures,
+        },
+    );
 
     let computed_obj_opt = eval_obj_compensated(problem, values);
     let computed_obj = computed_obj_opt.unwrap_or(f64::NAN);
@@ -650,5 +734,108 @@ mod tests {
                 "=obj= NaN from .sol file must fail check_solution"
             );
         }
+    }
+
+    #[test]
+    fn checks_active_and_inactive_indicator_constraints() {
+        use edt_solver_core::problem::IndicatorConstraint;
+
+        // x in [0, 10], z1 in {0,1}, z2 in {0,1}
+        // IF z1 == 1 => x <= 3
+        // IF z2 == 0 => x == 5
+        let prob = MipProblem::new(
+            "ind_check".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 1.0,
+                },
+                Variable {
+                    name: "z1".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+                Variable {
+                    name: "z2".to_string(),
+                    var_type: VarType::Binary,
+                    lb: 0.0,
+                    ub: 1.0,
+                    obj: 0.0,
+                },
+            ],
+            vec![],
+        )
+        .with_indicators(vec![
+            IndicatorConstraint {
+                row: ConstraintRow {
+                    name: "ind_le".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 3.0,
+                    cols: vec![ColIdx(0)],
+                    vals: vec![1.0],
+                },
+                bin_col: ColIdx(1),
+                active_val: true,
+            },
+            IndicatorConstraint {
+                row: ConstraintRow {
+                    name: "ind_eq".to_string(),
+                    sense: RowSense::Eq,
+                    lhs: 5.0,
+                    rhs: 5.0,
+                    cols: vec![ColIdx(0)],
+                    vals: vec![1.0],
+                },
+                bin_col: ColIdx(2),
+                active_val: false,
+            },
+        ]);
+
+        // z1=0 (inactive), z2=0 (active => x==5): x=5 passes!
+        let ok1 = check_solution(
+            &prob,
+            &[5.0, 0.0, 0.0],
+            Some(5.0),
+            CheckTolerances::default(),
+        );
+        assert!(ok1.passed, "expected pass: {:?}", ok1.failures);
+
+        // z1=1 (active => x<=3), z2=1 (inactive): x=3 passes!
+        let ok2 = check_solution(
+            &prob,
+            &[3.0, 1.0, 1.0],
+            Some(3.0),
+            CheckTolerances::default(),
+        );
+        assert!(ok2.passed, "expected pass: {:?}", ok2.failures);
+
+        // z1=1 (active => x<=3), z2=1 (inactive): x=4 violates ind_le by 1.0!
+        let bad1 = check_solution(
+            &prob,
+            &[4.0, 1.0, 1.0],
+            Some(4.0),
+            CheckTolerances::default(),
+        );
+        assert!(!bad1.passed);
+        assert!((bad1.max_row_viol - 1.0).abs() < 1e-12);
+
+        // z1=0 (inactive), z2=0 (active => x==5): x=4 violates ind_eq by 1.0!
+        let bad2 = check_solution(
+            &prob,
+            &[4.0, 0.0, 0.0],
+            Some(4.0),
+            CheckTolerances::default(),
+        );
+        assert!(!bad2.passed);
+        assert!((bad2.max_row_viol - 1.0).abs() < 1e-12);
     }
 }

@@ -6,6 +6,7 @@ mod metrics;
 use crate::budget::{Budget, Timer, is_interrupted};
 use crate::cuts::CutConfig;
 use crate::index::NodeId;
+use crate::indicator::{IndicatorLinearization, linearize_indicators};
 use crate::lp::{DualizePolicy, LpMethod};
 use crate::paranoia::DebugSolution;
 use crate::presolve::{PresolveOutcome, presolve_mip_with_options};
@@ -165,6 +166,28 @@ struct AttemptEnv<'a> {
     heartbeat_interval_s: Option<f64>,
 }
 
+fn finish_indicator_early(
+    problem: &MipProblem,
+    config: &SolveConfig,
+    env: &AttemptEnv<'_>,
+    presolve_mark: ProfileMark,
+    status: SolveStatus,
+    trace: TraceLog<'_>,
+) -> SolveOutput {
+    let (presolve_s, _) = presolve_mark.elapsed();
+    let outcome = VerifiedOutcome::new(problem.obj_sense, status, None, None, None);
+    let metrics = FinishMetrics::presolve_only(presolve_s, 0.0, SubsystemTelemetry::default());
+    finish_output(
+        problem,
+        config,
+        outcome,
+        metrics,
+        env.work_session.elapsed(),
+        env.solve_timer,
+        trace,
+    )
+}
+
 fn run_solve_attempt(
     problem: &MipProblem,
     config: &SolveConfig,
@@ -180,9 +203,44 @@ fn run_solve_attempt(
     });
 
     let presolve_mark = ProfileMark::start_scaled(config.clock_scale);
+    let linearized_storage = if problem.indicators.is_empty() {
+        None
+    } else {
+        match linearize_indicators(problem, config.debug_solution.as_ref()) {
+            IndicatorLinearization::Linearized(work) => Some(work),
+            IndicatorLinearization::Infeasible => {
+                return (
+                    finish_indicator_early(
+                        problem,
+                        config,
+                        env,
+                        presolve_mark,
+                        SolveStatus::Infeasible,
+                        trace,
+                    ),
+                    false,
+                );
+            }
+            IndicatorLinearization::Unsupported => {
+                return (
+                    finish_indicator_early(
+                        problem,
+                        config,
+                        env,
+                        presolve_mark,
+                        SolveStatus::Unknown,
+                        trace,
+                    ),
+                    false,
+                );
+            }
+        }
+    };
+    let work_problem = linearized_storage.as_ref().unwrap_or(problem);
+
     let presolve_cap = (env.time_limit_s * 0.45).clamp(0.2, 15.0);
     let pre = presolve_mip_with_options(
-        problem,
+        work_problem,
         config.debug_solution.as_ref(),
         env.budget.sub_budget(presolve_cap),
         &config.toggles,
@@ -197,7 +255,7 @@ fn run_solve_attempt(
         || config.toggles.is_enabled(Component::RowAggregationOptional);
     let reform_reduced = (row_agg_on && pass_sub("row_aggregation"))
         || (config.toggles.is_enabled(Component::BlockProjection) && pass_sub("block_projection"));
-    let (pre_telemetry, presolve_s) = build_pre_telemetry(problem, &pre, presolve_mark);
+    let (pre_telemetry, presolve_s) = build_pre_telemetry(work_problem, &pre, presolve_mark);
 
     if let Some(outcome) = resolve_presolve_outcome(
         problem,
@@ -402,6 +460,17 @@ fn resolve_presolve_outcome(
             None,
         )),
         PresolveOutcome::Solved(vals) => {
+            if !problem.indicators.is_empty()
+                && crate::solution::verify_original_solution(problem, vals).is_none()
+            {
+                return Some(VerifiedOutcome::new(
+                    problem.obj_sense,
+                    SolveStatus::Unknown,
+                    None,
+                    None,
+                    None,
+                ));
+            }
             let obj = problem.eval_obj(vals);
             if let Some(cutoff) = initial_primal_cutoff.filter(|v| v.is_finite()) {
                 let min_obj = crate::reformulate::lattice::to_min_val(problem.obj_sense, obj);
