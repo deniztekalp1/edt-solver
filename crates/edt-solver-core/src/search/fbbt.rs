@@ -586,13 +586,14 @@ impl FbbtWork {
         bounds: (&[f64], &[f64]),
         budget: &mut PropBudget,
         act_base: ActBase<'_>,
-    ) -> Option<(IncRowAct, f64, u64)> {
+    ) -> Option<(IncRowAct, f64, u64, bool)> {
         let (lb, ub) = bounds;
         let (start, end) = (lp.row_starts[i], lp.row_starts[i + 1]);
         let (cols, vals) = (&lp.row_cols[start..end], &lp.row_vals[start..end]);
         let (lhs, rhs) = (lp.row_lhs[i], lp.row_rhs[i]);
         let terms = end - start;
         let mut work = 1u64;
+        let mut scanned = false;
         let (mut inc, mut max_span) = if self.act.has_cur(i) {
             let sp = match act_base {
                 ActBase::Root(base) => base.meta[i].max_span,
@@ -606,6 +607,7 @@ impl FbbtWork {
             let left = budget.max_terms.checked_sub(terms)?;
             budget.max_terms = left;
             work = work.saturating_add(terms as u64);
+            scanned = true;
             let (a, sp) = IncRowAct::scan_outward::<false>(cols, vals, lb, ub);
             self.act.set_cur(i, a, sp);
             (a, sp)
@@ -617,12 +619,13 @@ impl FbbtWork {
         {
             budget.max_terms = left;
             work = work.saturating_add(terms as u64);
+            scanned = true;
             let (a, sp) = IncRowAct::scan_outward::<false>(cols, vals, lb, ub);
             self.act.set_cur(i, a, sp);
             inc = a;
             max_span = sp;
         }
-        Some((inc, max_span, work))
+        Some((inc, max_span, work, scanned))
     }
 
     fn propagate_row(
@@ -636,7 +639,7 @@ impl FbbtWork {
         let (has_gen, opts) = flags;
         let (reduced, lp) = model;
         let (lb, ub) = bounds;
-        let Some((inc, max_span, mut row_work)) =
+        let Some((inc, max_span, mut row_work, scanned)) =
             self.resolve_row_act(lp, i, (lb, ub), budget, opts.act_base)
         else {
             return RowPropStep::BudgetExhausted;
@@ -660,12 +663,14 @@ impl FbbtWork {
             };
         }
         let (start, end) = (lp.row_starts[i], lp.row_starts[i + 1]);
-        let terms = end - start;
-        let Some(left) = budget.max_terms.checked_sub(terms) else {
-            return RowPropStep::BudgetExhausted;
-        };
-        budget.max_terms = left;
-        row_work = row_work.saturating_add(terms as u64);
+        if !scanned {
+            let terms = end - start;
+            let Some(left) = budget.max_terms.checked_sub(terms) else {
+                return RowPropStep::BudgetExhausted;
+            };
+            budget.max_terms = left;
+            row_work = row_work.saturating_add(terms as u64);
+        }
 
         let slack_rhs = (check_rhs && inc.inf_min == 0).then_some(rhs - inc.fin_min);
         let slack_lhs = (check_lhs && inc.inf_max == 0).then_some(inc.fin_max - lhs);
