@@ -527,14 +527,20 @@ impl SparseCholesky {
     }
 
     /// Solves normal equations `M x = rhs` with conditional iterative refinement.
-    pub fn solve_normal_eq(&mut self, view: &NormalEqView<'_>, rhs: &[f64], out: &mut [f64]) {
+    /// Returns the final relative residual `||M x - rhs||_inf / max(||rhs||_inf, 1)`.
+    pub fn solve_normal_eq(
+        &mut self,
+        view: &NormalEqView<'_>,
+        rhs: &[f64],
+        out: &mut [f64],
+    ) -> f64 {
         self.solve_woodbury(rhs, out);
         let rhs_norm = inf_norm(rhs).max(1.0);
         let mut res_norm = self.compute_normal_residual(view, rhs, out);
         if res_norm <= 1e-10 * rhs_norm {
-            return;
+            return res_norm / rhs_norm;
         }
-        for _ in 0..2 {
+        for _ in 0..4 {
             let mut dx = std::mem::take(&mut self.work.ref_dx);
             let res = std::mem::take(&mut self.work.ref_res);
             self.solve_woodbury(&res, &mut dx);
@@ -556,6 +562,7 @@ impl SparseCholesky {
                 break;
             }
         }
+        res_norm / rhs_norm
     }
 
     fn compute_normal_residual(&mut self, view: &NormalEqView<'_>, rhs: &[f64], x: &[f64]) -> f64 {

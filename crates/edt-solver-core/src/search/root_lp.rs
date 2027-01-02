@@ -3,7 +3,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::budget::{Budget, is_interrupted};
-use crate::lp::crossover::solve_lp_barrier_with_crossover_and_point;
+use crate::lp::cholesky::SymbolicCost;
+use crate::lp::crossover::{
+    BarrierForm, probe_single_thread_barrier_form, solve_lp_barrier_with_crossover_and_point,
+    solve_lp_barrier_with_form,
+};
+use crate::lp::dualize::DualizedLp;
 use crate::lp::{
     DualSimplexSolver, DualizePolicy, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus,
     should_dualize, solve_lp_barrier_with_crossover_profiled, solve_lp_dualized,
@@ -24,6 +29,12 @@ use crate::work::WorkCollect;
 
 const CONCURRENT_RACE_MIN_NNZ: usize = 100_000;
 const CONCURRENT_BARRIER_DELAY: Duration = Duration::from_millis(1500);
+const SINGLE_THREAD_BARRIER_MIN_NNZ: usize = 100_000;
+const SINGLE_THREAD_BARRIER_MIN_DIM: usize = 5_000;
+const SINGLE_THREAD_BARRIER_SYMBOLIC_CAP: usize = 12_000_000;
+const SINGLE_THREAD_BARRIER_MAX_FACTOR_NNZ: usize = 2_500_000;
+const SINGLE_THREAD_BARRIER_MAX_FLOPS: u64 = 200_000_000;
+const SINGLE_THREAD_BARRIER_MAX_DENSE_COLS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RootRaceTiming {
@@ -43,6 +54,56 @@ pub(super) fn should_run_concurrent_root_race(
         && timing == RootRaceTiming::WallClock
         && barrier_enabled
         && nnz >= CONCURRENT_RACE_MIN_NNZ
+}
+
+pub(super) const fn single_thread_barrier_eligible(
+    lp_method: LpMethod,
+    threads: usize,
+    barrier_enabled: bool,
+    num_rows: usize,
+    num_cols: usize,
+    nnz: usize,
+) -> bool {
+    let min_dim = if num_rows < num_cols {
+        num_rows
+    } else {
+        num_cols
+    };
+    matches!(lp_method, LpMethod::Auto)
+        && threads == 1
+        && barrier_enabled
+        && nnz >= SINGLE_THREAD_BARRIER_MIN_NNZ
+        && min_dim >= SINGLE_THREAD_BARRIER_MIN_DIM
+}
+
+pub(super) const fn single_thread_barrier_cost_ok(cost: SymbolicCost) -> bool {
+    cost.l_nnz <= SINGLE_THREAD_BARRIER_MAX_FACTOR_NNZ
+        && cost.est_flops <= SINGLE_THREAD_BARRIER_MAX_FLOPS
+        && cost.dense_cols <= SINGLE_THREAD_BARRIER_MAX_DENSE_COLS
+}
+
+fn select_single_thread_barrier(
+    lp: &LpProblem,
+    lp_method: LpMethod,
+    threads: usize,
+    barrier_enabled: bool,
+    lp_dualize: DualizePolicy,
+) -> Option<(BarrierForm, Option<DualizedLp>)> {
+    if lp.trivially_infeasible
+        || !single_thread_barrier_eligible(
+            lp_method,
+            threads,
+            barrier_enabled,
+            lp.num_rows,
+            lp.num_cols,
+            lp.row_vals.len(),
+        )
+    {
+        return None;
+    }
+    let (form, cost, dualized) =
+        probe_single_thread_barrier_form(lp, true, lp_dualize, SINGLE_THREAD_BARRIER_SYMBOLIC_CAP)?;
+    single_thread_barrier_cost_ok(cost).then_some((form, dualized))
 }
 
 pub(super) fn solve_root_lp_dispatch(
@@ -81,6 +142,21 @@ pub(super) fn solve_root_lp_dispatch(
         let (solver, sol) =
             solve_root_lp_concurrent_race(lean_lp, env.budget, seed, lp_dualize, &mut st.metrics);
         return (solver, sol, None);
+    }
+
+    if let Some((form, dualized)) = select_single_thread_barrier(
+        lean_lp,
+        env.config.lp_method,
+        env.config.threads,
+        barrier_enabled,
+        lp_dualize,
+    ) {
+        let cfg = root_lp_config(env.budget, st.metrics.lp_iters, seed, lp_dualize, None);
+        let (mut solver, sol, central_pt) =
+            solve_lp_barrier_with_form(lean_lp, form, dualized, &cfg, &mut st.metrics.profiler);
+        st.metrics.lp_iters += sol.iters;
+        st.metrics.drain_lp(&mut solver);
+        return (solver, sol, central_pt);
     }
 
     let (solver, sol) =
@@ -757,5 +833,93 @@ mod tests {
             true,
             250_000
         ));
+    }
+
+    #[test]
+    fn single_thread_barrier_selector_gates_size_threads_toggle_and_symbolic_cost() {
+        // Eligible large LP under single-threaded Auto with Barrier enabled.
+        assert!(single_thread_barrier_eligible(
+            LpMethod::Auto,
+            1,
+            true,
+            20_000,
+            15_000,
+            150_000
+        ));
+        // Rejects non-Auto, multi-threaded, disabled Barrier, small nnz, or few-row LPs (e.g. blp-ar98).
+        assert!(!single_thread_barrier_eligible(
+            LpMethod::DualSimplex,
+            1,
+            true,
+            20_000,
+            15_000,
+            150_000
+        ));
+        assert!(!single_thread_barrier_eligible(
+            LpMethod::Barrier,
+            1,
+            true,
+            20_000,
+            15_000,
+            150_000
+        ));
+        assert!(!single_thread_barrier_eligible(
+            LpMethod::Auto,
+            2,
+            true,
+            20_000,
+            15_000,
+            150_000
+        ));
+        assert!(!single_thread_barrier_eligible(
+            LpMethod::Auto,
+            1,
+            false,
+            20_000,
+            15_000,
+            150_000
+        ));
+        assert!(!single_thread_barrier_eligible(
+            LpMethod::Auto,
+            1,
+            true,
+            20_000,
+            15_000,
+            99_999
+        ));
+        assert!(!single_thread_barrier_eligible(
+            LpMethod::Auto,
+            1,
+            true,
+            1_122,
+            14_533,
+            173_237
+        ));
+
+        // Accepts cheap factors (thor50dday / sing44 / ns1430538 / dualized fastxgemm).
+        let cheap = SymbolicCost {
+            dim: 46_998,
+            l_nnz: 1_438_372,
+            est_flops: 103_000_000,
+            dense_tail: 324,
+            dense_cols: 1,
+        };
+        assert!(single_thread_barrier_cost_ok(cheap));
+
+        // Rejects high-fill (uccase10 / stp3d / triptim8 / watut).
+        assert!(!single_thread_barrier_cost_ok(SymbolicCost {
+            l_nnz: SINGLE_THREAD_BARRIER_MAX_FACTOR_NNZ + 1,
+            ..cheap
+        }));
+        // Rejects high-flop (stp3d / triptim8 / watut / supportcase10).
+        assert!(!single_thread_barrier_cost_ok(SymbolicCost {
+            est_flops: SINGLE_THREAD_BARRIER_MAX_FLOPS + 1,
+            ..cheap
+        }));
+        // Rejects high-Woodbury dense columns (ogosta / graph40-40-1rand / primal fastxgemm).
+        assert!(!single_thread_barrier_cost_ok(SymbolicCost {
+            dense_cols: SINGLE_THREAD_BARRIER_MAX_DENSE_COLS + 1,
+            ..cheap
+        }));
     }
 }

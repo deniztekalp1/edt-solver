@@ -34,12 +34,12 @@ enum PrimalRowKind {
     Ranged(usize, usize),
 }
 
-struct DualizedLp {
+pub(crate) struct DualizedLp {
     primal_num_cols: usize,
     primal_num_rows: usize,
     col_kinds: Vec<PrimalColKind>,
     row_kinds: Vec<PrimalRowKind>,
-    dual_lp: LpProblem,
+    pub(crate) dual_lp: LpProblem,
 }
 
 #[must_use]
@@ -468,7 +468,7 @@ fn build_dual_csr(
     }
 }
 
-fn build_dual_lp(lp: &LpProblem) -> Option<DualizedLp> {
+pub(crate) fn build_dual_lp(lp: &LpProblem) -> Option<DualizedLp> {
     if lp.trivially_infeasible
         || lp.num_cols == 0
         || lp.num_rows == 0
@@ -588,7 +588,7 @@ fn map_primal_row_status(rkind: PrimalRowKind, dual_status: &[VarStatus]) -> Map
 }
 
 impl DualizedLp {
-    fn map_dual_basis_to_primal(&self, dual_basis: &Basis) -> Option<Basis> {
+    pub(crate) fn map_dual_basis_to_primal(&self, dual_basis: &Basis) -> Option<Basis> {
         let (n, m) = (self.primal_num_cols, self.primal_num_rows);
         let (dn, dm) = (self.dual_lp.num_cols, self.dual_lp.num_rows);
         if dual_basis.basic_vars.len() != dm || dual_basis.var_status.len() != dn + dm {

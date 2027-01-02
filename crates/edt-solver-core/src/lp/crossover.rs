@@ -6,16 +6,101 @@ mod push;
 use std::sync::atomic::Ordering;
 
 use crate::budget::Budget;
-use crate::lp::barrier::{BarrierConfig, BarrierPoint, BarrierStatus, solve_barrier};
-use crate::lp::cholesky::DEFAULT_MAX_FACTOR_NNZ;
+use crate::lp::barrier::{
+    BarrierConfig, BarrierPoint, BarrierStatus, estimate_normal_eq_cost, solve_barrier,
+};
+use crate::lp::cholesky::{DEFAULT_MAX_FACTOR_NNZ, SymbolicCost};
+use crate::lp::dualize::{DualizedLp, build_dual_lp};
 use crate::lp::model::ScaledLpModel;
-use crate::lp::{Basis, DualSimplexSolver, LpConfig, LpProblem, LpSolution, LpStatus, VarStatus};
+use crate::lp::{
+    Basis, DualSimplexSolver, DualizePolicy, LpConfig, LpProblem, LpSolution, LpStatus,
+    SafeDualPolicy, VarStatus, should_dualize, solve_lp_dualized,
+};
+use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
 
 use self::push::{crossover_push_work_cap, push_crossover_basis};
 
 const BARRIER_USABLE_ERR: f64 = 1e-2;
 const FIXED_TOL: f64 = 1e-12;
 const MATCH_PIVOT_REL_TOL: f64 = 1e-3;
+pub(crate) const DUAL_BARRIER_MIN_ASPECT: usize = 2;
+
+/// Normal-equation formulation chosen for Barrier + Crossover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarrierForm {
+    Primal,
+    Dual,
+}
+
+#[must_use]
+pub(crate) fn is_tall_for_dual_barrier(lp: &LpProblem) -> bool {
+    lp.num_cols > 0 && lp.num_rows >= lp.num_cols.saturating_mul(DUAL_BARRIER_MIN_ASPECT)
+}
+
+#[must_use]
+fn symbolic_cost_score(cost: SymbolicCost) -> u64 {
+    let woodbury_pen = (cost.dense_cols as u64)
+        .saturating_mul(cost.l_nnz as u64)
+        .saturating_mul(4);
+    cost.est_flops
+        .saturating_add(woodbury_pen)
+        .saturating_add((cost.l_nnz as u64).saturating_mul(4))
+}
+
+#[must_use]
+pub(crate) fn probe_single_thread_barrier_form(
+    lp: &LpProblem,
+    use_scaling: bool,
+    dualize: DualizePolicy,
+    max_factor_nnz: usize,
+) -> Option<(BarrierForm, SymbolicCost, Option<DualizedLp>)> {
+    let use_dual = match dualize {
+        DualizePolicy::Disabled => false,
+        DualizePolicy::Forced => lp.num_cols > 0 && lp.num_rows > 0,
+        DualizePolicy::Auto => is_tall_for_dual_barrier(lp),
+    };
+    if use_dual {
+        let dualized = build_dual_lp(lp)?;
+        let d_cost = estimate_normal_eq_cost(&dualized.dual_lp, use_scaling, max_factor_nnz)?;
+        return Some((BarrierForm::Dual, d_cost, Some(dualized)));
+    }
+    let p_cost = estimate_normal_eq_cost(lp, use_scaling, max_factor_nnz)?;
+    Some((BarrierForm::Primal, p_cost, None))
+}
+
+#[must_use]
+pub(crate) fn choose_barrier_form(
+    lp: &LpProblem,
+    use_scaling: bool,
+    dualize: DualizePolicy,
+    max_factor_nnz: usize,
+) -> Option<(BarrierForm, SymbolicCost, Option<DualizedLp>)> {
+    let try_dual = match dualize {
+        DualizePolicy::Disabled => false,
+        DualizePolicy::Forced => lp.num_cols > 0 && lp.num_rows > 0,
+        DualizePolicy::Auto => is_tall_for_dual_barrier(lp),
+    };
+    if try_dual && let Some(dualized) = build_dual_lp(lp) {
+        if let Some(d_cost) =
+            estimate_normal_eq_cost(&dualized.dual_lp, use_scaling, max_factor_nnz)
+        {
+            if dualize == DualizePolicy::Forced || d_cost.dense_cols <= 32 {
+                return Some((BarrierForm::Dual, d_cost, Some(dualized)));
+            }
+            if let Some(p_cost) = estimate_normal_eq_cost(lp, use_scaling, max_factor_nnz)
+                && symbolic_cost_score(p_cost) < symbolic_cost_score(d_cost)
+            {
+                return Some((BarrierForm::Primal, p_cost, None));
+            }
+            return Some((BarrierForm::Dual, d_cost, Some(dualized)));
+        }
+        if dualize == DualizePolicy::Forced {
+            return None;
+        }
+    }
+    let p_cost = estimate_normal_eq_cost(lp, use_scaling, max_factor_nnz)?;
+    Some((BarrierForm::Primal, p_cost, None))
+}
 
 /// Constructs a vertex-ready starting [`Basis`] from an interior-point [`BarrierPoint`]
 /// via scaled matching, LU singularity repair, and primal/dual superbasic push.
@@ -78,9 +163,8 @@ fn barrier_work_cap(lp: &LpProblem) -> u64 {
 pub(crate) fn solve_lp_barrier_with_crossover_and_point(
     lp: &LpProblem,
     config: &LpConfig,
-    profiler: &mut crate::profiler::ComponentProfiler,
+    profiler: &mut ComponentProfiler,
 ) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
-    use crate::profiler::{ProfileComponent, ProfileMark};
     if lp.num_rows == 0 || lp.trivially_infeasible {
         let mark = ProfileMark::start();
         let mut solver = DualSimplexSolver::new(lp, config.use_scaling);
@@ -89,6 +173,46 @@ pub(crate) fn solve_lp_barrier_with_crossover_and_point(
         return (solver, sol, None);
     }
 
+    if config.dualize != DualizePolicy::Disabled
+        && (config.dualize == DualizePolicy::Forced || is_tall_for_dual_barrier(lp))
+        && let Some((BarrierForm::Dual, _cost, Some(dualized))) = choose_barrier_form(
+            lp,
+            config.use_scaling,
+            config.dualize,
+            DEFAULT_MAX_FACTOR_NNZ,
+        )
+    {
+        return solve_lp_dual_barrier_with_crossover(lp, dualized, config, profiler);
+    }
+
+    solve_lp_primal_barrier_with_crossover(lp, config, profiler)
+}
+
+#[must_use]
+pub(crate) fn solve_lp_barrier_with_form(
+    lp: &LpProblem,
+    form: BarrierForm,
+    dualized: Option<DualizedLp>,
+    config: &LpConfig,
+    profiler: &mut ComponentProfiler,
+) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
+    match (form, dualized) {
+        (BarrierForm::Dual, Some(d)) => {
+            solve_lp_dual_barrier_with_crossover(lp, d, config, profiler)
+        }
+        (BarrierForm::Dual, None) => match build_dual_lp(lp) {
+            Some(d) => solve_lp_dual_barrier_with_crossover(lp, d, config, profiler),
+            None => solve_lp_primal_barrier_with_crossover(lp, config, profiler),
+        },
+        (BarrierForm::Primal, _) => solve_lp_primal_barrier_with_crossover(lp, config, profiler),
+    }
+}
+
+fn solve_lp_primal_barrier_with_crossover(
+    lp: &LpProblem,
+    config: &LpConfig,
+    profiler: &mut ComponentProfiler,
+) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
     let budget = crossover_budget(config);
     let bar_cfg = BarrierConfig {
         max_iters: 80,
@@ -135,6 +259,7 @@ pub(crate) fn solve_lp_barrier_with_crossover_and_point(
         }
         let cleanup_cfg = LpConfig {
             time_limit_s: budget.lp_time_limit_s(config.time_limit_s),
+            dualize: DualizePolicy::Disabled,
             ..config.clone()
         };
         let sol =
@@ -155,19 +280,153 @@ pub(crate) fn solve_lp_barrier_with_crossover_and_point(
     (solver, sol, captured_primal)
 }
 
+fn run_dual_barrier_crossover_phase(
+    lp: &LpProblem,
+    dualized: DualizedLp,
+    point: &BarrierPoint,
+    config: &LpConfig,
+    budget: Budget,
+    profiler: &mut ComponentProfiler,
+) -> Option<(DualSimplexSolver, LpSolution)> {
+    let cross_mark = ProfileMark::start();
+    let dual_model = ScaledLpModel::from_lp_with_scaling(&dualized.dual_lp, config.use_scaling);
+    let push_budget =
+        budget.sub_budget_with_work(config.time_limit_s, crossover_push_work_cap(&dual_model));
+    let pushed = push_crossover_basis(&dual_model, point, push_budget, config.cancel_flag.as_ref());
+    let mut dual_solver = DualSimplexSolver::from_shared_model(dual_model);
+    if budget.is_stopped() || is_cancelled(config) {
+        profiler.record(ProfileComponent::RootLpCrossover, cross_mark);
+        return Some((
+            DualSimplexSolver::new(lp, config.use_scaling),
+            time_limit_solution(lp),
+        ));
+    }
+    let dual_clean_cfg = LpConfig {
+        time_limit_s: budget.lp_time_limit_s(config.time_limit_s),
+        dual_obj_cutoff: None,
+        safe_dual_mode: SafeDualPolicy::Skip,
+        dualize: DualizePolicy::Disabled,
+        ..config.clone()
+    };
+    let dual_sol = dual_solver.solve_with_bounds(
+        &dualized.dual_lp.col_lb,
+        &dualized.dual_lp.col_ub,
+        Some(&pushed.basis),
+        &dual_clean_cfg,
+    );
+    let dual_tel = dual_solver.take_telemetry();
+    let primal_basis = (dual_sol.status == LpStatus::Optimal)
+        .then(|| dualized.map_dual_basis_to_primal(&dual_sol.basis))
+        .flatten();
+    drop(dual_solver);
+    drop(dualized);
+
+    let Some(ref p_basis) = primal_basis else {
+        profiler.record_lp_split(ProfileComponent::RootLpCrossover, cross_mark, &dual_tel);
+        return (budget.is_stopped() || is_cancelled(config)).then(|| {
+            (
+                DualSimplexSolver::new(lp, config.use_scaling),
+                time_limit_solution(lp),
+            )
+        });
+    };
+    if budget.is_stopped() || is_cancelled(config) {
+        profiler.record_lp_split(ProfileComponent::RootLpCrossover, cross_mark, &dual_tel);
+        return Some((
+            DualSimplexSolver::new(lp, config.use_scaling),
+            time_limit_solution(lp),
+        ));
+    }
+
+    let rem_iters = config.max_iters.saturating_sub(dual_sol.iters).max(1);
+    let clean_cfg = LpConfig {
+        max_iters: rem_iters,
+        time_limit_s: budget.lp_time_limit_s(config.time_limit_s),
+        dualize: DualizePolicy::Disabled,
+        ..config.clone()
+    };
+    let mut primal_solver = DualSimplexSolver::new(lp, config.use_scaling);
+    let mut primal_sol =
+        primal_solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, Some(p_basis), &clean_cfg);
+    primal_sol.iters = dual_sol.iters.saturating_add(primal_sol.iters);
+    primal_sol.telemetry.merge(&dual_tel);
+    primal_solver.merge_accum_telemetry(&dual_tel);
+    profiler.record_lp_split(
+        ProfileComponent::RootLpCrossover,
+        cross_mark,
+        &primal_sol.telemetry,
+    );
+    is_conclusive_or_stopped(primal_sol.status, &budget, config)
+        .then_some((primal_solver, primal_sol))
+}
+
+fn solve_lp_dual_barrier_with_crossover(
+    lp: &LpProblem,
+    dualized: DualizedLp,
+    config: &LpConfig,
+    profiler: &mut ComponentProfiler,
+) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
+    let budget = crossover_budget(config);
+    let bar_cfg = BarrierConfig {
+        max_iters: 80,
+        tol: 1e-8,
+        max_factor_nnz: DEFAULT_MAX_FACTOR_NNZ,
+        use_scaling: config.use_scaling,
+        budget: budget
+            .sub_budget_with_work(config.time_limit_s, barrier_work_cap(&dualized.dual_lp)),
+        cancel_flag: config.cancel_flag.clone(),
+    };
+
+    let bar_mark = ProfileMark::start();
+    let bar = solve_barrier(&dualized.dual_lp, &bar_cfg);
+    profiler.record(ProfileComponent::RootLpBarrier, bar_mark);
+    if bar.status == BarrierStatus::TimeLimit && (budget.is_stopped() || is_cancelled(config)) {
+        return (
+            DualSimplexSolver::new(lp, config.use_scaling),
+            time_limit_solution(lp),
+            None,
+        );
+    }
+
+    let max_err = bar
+        .primal_rel_err
+        .max(bar.dual_rel_err)
+        .max(bar.gap_rel_err);
+    if let Some(ref point) = bar.point
+        && max_err < BARRIER_USABLE_ERR
+        && !is_cancelled(config)
+        && !budget.is_stopped()
+        && let Some((solver, sol)) =
+            run_dual_barrier_crossover_phase(lp, dualized, point, config, budget, profiler)
+    {
+        return (solver, sol, None);
+    }
+
+    let fb_mark = ProfileMark::start();
+    let (solver, sol) = fallback_dual_simplex(lp, config, budget);
+    profiler.record_lp_split(ProfileComponent::RootLpSimplex, fb_mark, &sol.telemetry);
+    (solver, sol, None)
+}
+
 fn fallback_dual_simplex(
     lp: &LpProblem,
     config: &LpConfig,
     budget: Budget,
 ) -> (DualSimplexSolver, LpSolution) {
-    let mut solver = DualSimplexSolver::new(lp, config.use_scaling);
     if budget.is_stopped() || is_cancelled(config) {
-        return (solver, time_limit_solution(lp));
+        return (
+            DualSimplexSolver::new(lp, config.use_scaling),
+            time_limit_solution(lp),
+        );
     }
     let fb_cfg = LpConfig {
         time_limit_s: budget.lp_time_limit_s(config.time_limit_s),
         ..config.clone()
     };
+    if should_dualize(lp, &fb_cfg) {
+        return solve_lp_dualized(lp, &fb_cfg);
+    }
+    let mut solver = DualSimplexSolver::new(lp, config.use_scaling);
     let sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &fb_cfg);
     if sol.status == LpStatus::NumericalError
         && config.use_scaling
@@ -817,5 +1076,197 @@ mod tests {
         let _session = crate::work::WorkSession::new(Some(1));
         let stopped = push_crossover_basis(&model, point, Budget::unbounded(), None);
         assert!(stopped.stopped_early);
+    }
+
+    fn build_tall_skinny_lp(sense: ObjSense) -> LpProblem {
+        let vars = vec![
+            Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 5.0,
+                obj: -3.5,
+            },
+            Variable {
+                name: "x1".to_string(),
+                var_type: VarType::Continuous,
+                lb: -4.0,
+                ub: 3.0,
+                obj: -1.25,
+            },
+            Variable {
+                name: "x2".to_string(),
+                var_type: VarType::Continuous,
+                lb: 1.0,
+                ub: f64::INFINITY,
+                obj: 2.0,
+            },
+            Variable {
+                name: "x3".to_string(),
+                var_type: VarType::Continuous,
+                lb: f64::NEG_INFINITY,
+                ub: 2.0,
+                obj: 0.75,
+            },
+            Variable {
+                name: "x4".to_string(),
+                var_type: VarType::Continuous,
+                lb: f64::NEG_INFINITY,
+                ub: f64::INFINITY,
+                obj: 0.5,
+            },
+            Variable {
+                name: "x5".to_string(),
+                var_type: VarType::Continuous,
+                lb: 2.0,
+                ub: 2.0,
+                obj: 1.5,
+            },
+        ];
+        let mut rows = Vec::new();
+        for k in 0..18usize {
+            let a0 = 1.0 + (k % 3) as f64 * 0.5;
+            let a1 = if k % 2 == 0 { 1.0 } else { -0.5 };
+            let a2 = 0.25 + (k % 4) as f64 * 0.25;
+            let (row_sense, lhs, rhs) = match k % 4 {
+                0 => (RowSense::Le, f64::NEG_INFINITY, 14.0 + k as f64),
+                1 => (RowSense::Ge, -6.0 - (k % 5) as f64, f64::INFINITY),
+                2 => (RowSense::Le, -8.0, 16.0 + k as f64),
+                _ => (RowSense::Le, f64::NEG_INFINITY, 18.0 + k as f64),
+            };
+            rows.push(ConstraintRow {
+                name: format!("r{k}"),
+                sense: row_sense,
+                lhs,
+                rhs,
+                cols: vec![
+                    ColIdx(0),
+                    ColIdx(1),
+                    ColIdx(2),
+                    ColIdx(3),
+                    ColIdx(4),
+                    ColIdx(5),
+                ],
+                vals: vec![a0, a1, a2, -0.5, 0.25, 1.0],
+            });
+        }
+        rows.push(ConstraintRow {
+            name: "eq0".to_string(),
+            sense: RowSense::Eq,
+            lhs: 4.0,
+            rhs: 4.0,
+            cols: vec![ColIdx(0), ColIdx(2), ColIdx(4)],
+            vals: vec![1.0, 1.0, 1.0],
+        });
+        build_lp("tall_skinny", sense, 1.75, vars, rows)
+    }
+
+    #[test]
+    fn dual_normal_barrier_crossover_matches_dual_on_tall_skinny_min_and_max_lps() {
+        for sense in [ObjSense::Minimize, ObjSense::Maximize] {
+            let lp = build_tall_skinny_lp(sense);
+            assert!(is_tall_for_dual_barrier(&lp));
+            let probed = probe_single_thread_barrier_form(
+                &lp,
+                true,
+                DualizePolicy::Auto,
+                DEFAULT_MAX_FACTOR_NNZ,
+            );
+            assert!(matches!(probed, Some((BarrierForm::Dual, _, Some(_)))));
+
+            let ref_cfg = LpConfig {
+                dualize: DualizePolicy::Disabled,
+                ..LpConfig::default()
+            };
+            let ref_sol = solve_lp(&lp, &ref_cfg);
+            assert_eq!(ref_sol.status, LpStatus::Optimal);
+
+            for dualize in [DualizePolicy::Auto, DualizePolicy::Forced] {
+                let cfg = LpConfig {
+                    dualize,
+                    ..LpConfig::default()
+                };
+                let (_solver, sol) = solve_lp_barrier_with_crossover(&lp, &cfg);
+                assert_eq!(sol.status, LpStatus::Optimal);
+                assert!(sol.safe_dual_bound.is_some());
+                let tol = 1e-7 * (1.0 + ref_sol.obj_value.abs());
+                assert!(
+                    (sol.obj_value - ref_sol.obj_value).abs() <= tol,
+                    "sense={sense:?} dualize={dualize:?}: got {} vs {}",
+                    sol.obj_value,
+                    ref_sol.obj_value
+                );
+                if let Some(db) = sol.safe_dual_bound {
+                    match lp.orig_sense {
+                        ObjSense::Minimize => assert!(db.value() <= sol.obj_value + tol),
+                        ObjSense::Maximize => assert!(db.value() >= sol.obj_value - tol),
+                    }
+                }
+                let warm = crate::lp::solve_lp_with_basis(&lp, &sol.basis, &ref_cfg);
+                assert_eq!(warm.status, LpStatus::Optimal);
+                assert_eq!(warm.iters, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn dual_normal_barrier_crossover_handles_infeasible_tall_lp_cleanly() {
+        let vars = vec![
+            Variable {
+                name: "x0".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 1.0,
+            },
+            Variable {
+                name: "x1".to_string(),
+                var_type: VarType::Continuous,
+                lb: 0.0,
+                ub: 1.0,
+                obj: 2.0,
+            },
+        ];
+        let rows = vec![
+            ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 0.5,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r1".to_string(),
+                sense: RowSense::Ge,
+                lhs: 1.5,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            },
+            ConstraintRow {
+                name: "r2".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols: vec![ColIdx(0)],
+                vals: vec![1.0],
+            },
+            ConstraintRow {
+                name: "r3".to_string(),
+                sense: RowSense::Le,
+                lhs: f64::NEG_INFINITY,
+                rhs: 1.0,
+                cols: vec![ColIdx(1)],
+                vals: vec![1.0],
+            },
+        ];
+        let lp = build_lp("tall_infeas", ObjSense::Minimize, 0.0, vars, rows);
+        let cfg = LpConfig {
+            dualize: DualizePolicy::Forced,
+            ..LpConfig::default()
+        };
+        let (_solver, sol) = solve_lp_barrier_with_crossover(&lp, &cfg);
+        assert_eq!(sol.status, LpStatus::Infeasible);
     }
 }
