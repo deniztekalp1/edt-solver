@@ -417,6 +417,7 @@ pub(super) fn select_tree_branch_decision(
                 min_obj_offset: st.inc.min_obj_offset(),
                 enable_strong_branching: use_sb,
                 depth,
+                nodes_processed: st.ctrl.nodes_processed,
                 seed: env.config.seed,
                 threads: env.num_workers,
                 budget: env.budget,

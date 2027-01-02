@@ -192,6 +192,7 @@ pub(super) struct BranchCtx<'a> {
     pub(super) min_obj_offset: f64,
     pub(super) enable_strong_branching: bool,
     pub(super) depth: u32,
+    pub(super) nodes_processed: u64,
     pub(super) seed: u64,
     pub(super) threads: usize,
     pub(super) budget: Budget,
@@ -246,6 +247,7 @@ const SB_ROOT_NODE_WORK_CAP: u64 = 12_000_000;
 const SB_TREE_NODE_WORK_CAP: u64 = 5_000_000;
 const SB_EXPENSIVE_CAND_WORK: u64 = 1_000_000;
 const SB_THROTTLED_PROBE_LIMIT: u64 = STRONG_BRANCH_ITER_LIMIT / 2;
+const SB_PC_AGING_INTERVAL: u64 = 2_000;
 
 #[derive(Default, Clone, Copy)]
 struct SbNodeProgress {
@@ -338,6 +340,14 @@ pub(super) fn select_branching_decision(
     ctx: &SoundBranchCtx<'_>,
     state: &mut SoundBranchMut<'_>,
 ) -> BranchDecision {
+    if ctx.base.nodes_processed
+        >= state
+            .pseudocosts
+            .last_refresh_nodes()
+            .saturating_add(SB_PC_AGING_INTERVAL)
+    {
+        state.pseudocosts.age_weights(ctx.base.nodes_processed);
+    }
     let fracs = rank_fractional_vars(&ctx.base, state.pseudocosts);
     if fracs.is_empty() {
         return BranchDecision::AllIntegral;
@@ -1029,6 +1039,7 @@ mod tests {
                 min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth: 0,
+                nodes_processed: 0,
                 seed: 42,
                 threads: 1,
                 budget: Budget::deterministic(None, None),
@@ -1126,6 +1137,7 @@ mod tests {
                 min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth: 1,
+                nodes_processed: 0,
                 seed: 42,
                 threads: 1,
                 budget: Budget::deterministic(None, None),
@@ -1279,6 +1291,7 @@ mod tests {
                 min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth: 0,
+                nodes_processed: 0,
                 seed: 42,
                 threads: 1,
                 budget: Budget::deterministic(None, None),
@@ -1457,6 +1470,7 @@ mod tests {
                 min_obj_offset: 0.0,
                 enable_strong_branching: true,
                 depth,
+                nodes_processed: 0,
                 seed: 42,
                 threads: 1,
                 budget: Budget::deterministic(None, None),
@@ -1560,5 +1574,81 @@ mod tests {
         };
         assert!(sb_should_stop_node(2, slow_cap_prog));
         assert!(!sb_should_stop_node(0, slow_cap_prog));
+    }
+
+    #[test]
+    fn select_branching_decision_ages_pseudocosts_deterministically_at_interval() {
+        let (mip, lp) = make_common_deduction_mip();
+        let mut solver = DualSimplexSolver::new(&lp, true);
+        let root_sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &LpConfig::default());
+        assert_eq!(root_sol.status, LpStatus::Optimal);
+        let primal = vec![2.5, 4.5];
+        let conflicts = ConflictPool::new(2);
+        let obj_prop = ObjPropModel::build(&lp, &lp.col_lb, &lp.col_ub);
+
+        let mut pc = Pseudocosts::new(2);
+        let mut pc_var = PseudocostVariance::new(2);
+        for _ in 0..16 {
+            pc.record(0, BranchDir::Down, 1.0, 0.5);
+            pc.record(0, BranchDir::Up, 1.0, 0.5);
+            pc.record(1, BranchDir::Down, 0.5, 0.5);
+            pc.record(1, BranchDir::Up, 0.5, 0.5);
+            pc_var.record(0, BranchDir::Down, 1.0, 0.5);
+            pc_var.record(0, BranchDir::Up, 1.0, 0.5);
+            pc_var.record(1, BranchDir::Down, 0.5, 0.5);
+            pc_var.record(1, BranchDir::Up, 0.5, 0.5);
+        }
+        let mut sb_scratch = SbScratch::new(2, lp.num_rows);
+        let (mut lp_iters, mut sb_lp_iters) = (1_000u64, 0u64);
+        let mut telemetry = SubsystemTelemetry::default();
+        let mut profiler = ComponentProfiler::default();
+
+        for &(nodes_processed, expected_refresh) in &[
+            (SB_PC_AGING_INTERVAL - 1, 0),
+            (SB_PC_AGING_INTERVAL, SB_PC_AGING_INTERVAL),
+        ] {
+            let ctx = SoundBranchCtx {
+                base: BranchCtx {
+                    reduced: &mip,
+                    node_lb: &lp.col_lb,
+                    node_ub: &lp.col_ub,
+                    primal: &primal,
+                    basis: &root_sol.basis,
+                    int_vars: &[0, 1],
+                    conflicts: &conflicts,
+                    parent_min_obj: root_sol.obj_value,
+                    primal_bound: None,
+                    min_obj_offset: 0.0,
+                    enable_strong_branching: true,
+                    depth: 1,
+                    nodes_processed,
+                    seed: 42,
+                    threads: 1,
+                    budget: Budget::deterministic(None, None),
+                },
+                lp: &lp,
+                obj_is_integral: true,
+                obj_prop: &obj_prop,
+                obj_cutoff: None,
+                parent_cutoff_tightened: false,
+            };
+            let _ = select_branching_decision(
+                &ctx,
+                &mut SoundBranchMut {
+                    lp_solver: &mut solver,
+                    sb_scratch: &mut sb_scratch,
+                    pseudocosts: &mut pc,
+                    pc_var: &mut pc_var,
+                    lp_iters: &mut lp_iters,
+                    sb_lp_iters: &mut sb_lp_iters,
+                    telemetry: &mut telemetry,
+                    profiler: &mut profiler,
+                },
+            );
+            assert_eq!(pc.last_refresh_nodes(), expected_refresh);
+            assert!((pc.avg_down(0) - 2.0).abs() < 1e-12);
+            assert!(!pc_var.is_unreliable(&pc, 0));
+            assert_eq!(telemetry.search.strong_branch_calls, 0);
+        }
     }
 }
