@@ -32,6 +32,16 @@ pub(super) const RESTART_MIN_SPACING: u64 = 150;
 pub(super) const RESTART_FIXED_INT_PCT: usize = 8;
 pub(super) const RESTART_NEW_CONFLICTS: usize = 32;
 pub(super) const RESTART_MAX_PRUNED_WEIGHT: f64 = 0.50;
+pub(super) const MAX_STAGNANT_RESTARTS: u32 = 2;
+pub(super) const STAGNANT_RESTART_MIN_NODES_BACKED: u64 = 250;
+pub(super) const STAGNANT_RESTART_MIN_NODES_PURE: u64 = 500;
+pub(super) const STAGNANT_RESTART_MIN_NODES_CUTS: u64 = 300;
+pub(super) const STAGNANT_RESTART_MAX_PRUNED_WEIGHT: f64 = 0.05;
+pub(super) const STAGNANT_RESTART_PURE_MAX_PRUNED_WEIGHT: f64 = 0.02;
+pub(super) const STAGNANT_RESTART_MIN_TREE_CUTS: u64 = 8;
+pub(super) const STAGNANT_RESTART_ACCUM_CUTS: u64 = 16;
+pub(super) const STAGNANT_RESTART_MIN_CONFLICTS: usize = 8;
+pub(super) const STAGNANT_RESTART_MAX_GAP_CLOSED_FRAC: f64 = 0.10;
 
 /// Counts integer variables whose root domain is not yet fixed (`ub - lb > BOUND_TOL`).
 pub(super) fn count_unfixed_ints(int_vars: &[usize], lb: &[f64], ub: &[f64]) -> usize {
@@ -41,13 +51,27 @@ pub(super) fn count_unfixed_ints(int_vars: &[usize], lb: &[f64], ub: &[f64]) -> 
         .count()
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StagnantRestartObs {
+    pub(super) nodes_processed: u64,
+    pub(super) stagnant_nodes: u64,
+    pub(super) cur_unfixed_ints: usize,
+    pub(super) cur_conflicts: usize,
+    pub(super) cur_tree_cuts: u64,
+    pub(super) cur_dual: f64,
+    pub(super) inc_min_obj: Option<f64>,
+    pub(super) pruned_tree_weight: f64,
+}
+
 /// Deterministic tracker governing mid-tree search restarts.
 #[derive(Debug, Clone)]
 pub(super) struct RestartState {
     pub(super) restarts_done: u32,
+    pub(super) stagnant_restarts_done: u32,
     pub(super) last_restart_nodes: u64,
     pub(super) baseline_unfixed_ints: usize,
     pub(super) baseline_conflicts: usize,
+    pub(super) baseline_tree_cuts: u64,
     pub(super) baseline_dual: f64,
 }
 
@@ -61,9 +85,11 @@ impl RestartState {
     ) -> Self {
         Self {
             restarts_done: 0,
+            stagnant_restarts_done: 0,
             last_restart_nodes: 0,
             baseline_unfixed_ints: count_unfixed_ints(int_vars, root_lb, root_ub),
             baseline_conflicts: conflicts_learned,
+            baseline_tree_cuts: 0,
             baseline_dual: root_min_dual,
         }
     }
@@ -119,6 +145,53 @@ impl RestartState {
         domain_progress || conflict_progress
     }
 
+    /// Evaluates the bounded stagnant-tree restart trigger when the global dual bound stalls
+    /// or early global tree cuts accumulate while almost none of the search tree has been pruned.
+    pub(super) fn should_stagnant_restart(&self, obs: StagnantRestartObs) -> bool {
+        if self.restarts_done >= MAX_SEARCH_RESTARTS
+            || self.stagnant_restarts_done >= MAX_STAGNANT_RESTARTS
+            || !(RESTART_MIN_NODES..=RESTART_MAX_NODES).contains(&obs.nodes_processed)
+            || !obs.pruned_tree_weight.is_finite()
+            || obs.pruned_tree_weight >= STAGNANT_RESTART_MAX_PRUNED_WEIGHT
+        {
+            return false;
+        }
+        let nodes_since_restart = obs.nodes_processed.saturating_sub(self.last_restart_nodes);
+        let stagnant_since_restart = obs.stagnant_nodes.min(nodes_since_restart);
+        let newly_fixed = self
+            .baseline_unfixed_ints
+            .saturating_sub(obs.cur_unfixed_ints);
+        let new_conflicts = obs.cur_conflicts.saturating_sub(self.baseline_conflicts);
+        let new_tree_cuts = obs.cur_tree_cuts.saturating_sub(self.baseline_tree_cuts);
+        let has_new_info = new_tree_cuts >= STAGNANT_RESTART_MIN_TREE_CUTS
+            || newly_fixed >= 1
+            || new_conflicts >= STAGNANT_RESTART_MIN_CONFLICTS;
+        let backed_min =
+            STAGNANT_RESTART_MIN_NODES_BACKED.saturating_mul(1u64 << self.stagnant_restarts_done);
+        let backed_trigger = has_new_info && stagnant_since_restart >= backed_min;
+        let pure_trigger = self.stagnant_restarts_done == 0
+            && stagnant_since_restart >= STAGNANT_RESTART_MIN_NODES_PURE
+            && obs.pruned_tree_weight < STAGNANT_RESTART_PURE_MAX_PRUNED_WEIGHT;
+        let slow_dual_progress = if !obs.cur_dual.is_finite() || !self.baseline_dual.is_finite() {
+            true
+        } else {
+            let dual_gain = (obs.cur_dual - self.baseline_dual).max(0.0);
+            match obs.inc_min_obj {
+                Some(inc) if inc.is_finite() && inc > self.baseline_dual + 1e-6 => {
+                    let init_gap = inc - self.baseline_dual;
+                    dual_gain < init_gap * STAGNANT_RESTART_MAX_GAP_CLOSED_FRAC
+                }
+                _ => dual_gain <= 5e-3 * (1.0 + self.baseline_dual.abs()),
+            }
+        };
+        let cut_accum_min =
+            STAGNANT_RESTART_MIN_NODES_CUTS.saturating_mul(1u64 << self.stagnant_restarts_done);
+        let cut_accum_trigger = new_tree_cuts >= STAGNANT_RESTART_ACCUM_CUTS
+            && nodes_since_restart >= cut_accum_min
+            && slow_dual_progress;
+        backed_trigger || pure_trigger || cut_accum_trigger
+    }
+
     pub(super) fn record_restart(
         &mut self,
         nodes_processed: u64,
@@ -152,16 +225,46 @@ pub(super) fn maybe_run_search_restart(
     }
     let cur_unfixed = count_unfixed_ints(&st.model.int_vars, &st.model.root_lb, &st.model.root_ub);
     let cur_dual = st.current_dual_bound(None);
-    if !st.br.restart.should_restart(
+    let cur_conflicts = st.prop.conflicts.total_learned();
+    let cur_tree_cuts = st
+        .metrics
+        .telemetry
+        .lp_epochs
+        .tree_cuts_from_pool
+        .saturating_add(st.metrics.telemetry.lp_epochs.tree_cuts_fresh);
+    let standard = st.br.restart.should_restart(
         st.ctrl.nodes_processed,
         cur_unfixed,
-        st.prop.conflicts.total_learned(),
+        cur_conflicts,
         cur_dual,
         st.ctrl.pruned_tree_weight,
-    ) {
+    );
+    let stagnant = !standard
+        && st.br.restart.should_stagnant_restart(StagnantRestartObs {
+            nodes_processed: st.ctrl.nodes_processed,
+            stagnant_nodes: st
+                .br
+                .dual_stagnation
+                .stagnant_nodes(st.ctrl.nodes_processed),
+            cur_unfixed_ints: cur_unfixed,
+            cur_conflicts,
+            cur_tree_cuts,
+            cur_dual,
+            inc_min_obj: st.inc.min_obj(),
+            pruned_tree_weight: st.ctrl.pruned_tree_weight,
+        });
+    if !standard && !stagnant {
         return RestartExec::NoRestart;
     }
-    execute_search_restart(env, st)
+    let exec = execute_search_restart(env, st);
+    if exec == RestartExec::Restarted {
+        st.br.restart.baseline_tree_cuts = cur_tree_cuts;
+        if stagnant {
+            st.br.restart.stagnant_restarts_done =
+                st.br.restart.stagnant_restarts_done.saturating_add(1);
+        }
+    }
+    exec
 }
 
 pub(super) fn can_safely_restart(st: &TreeState<'_, '_>) -> bool {
@@ -643,9 +746,11 @@ mod tests {
     fn restart_trigger_checks_window_domain_fixings_conflicts_and_cap() {
         let mut rs = RestartState {
             restarts_done: 0,
+            stagnant_restarts_done: 0,
             last_restart_nodes: 0,
             baseline_unfixed_ints: 50,
             baseline_conflicts: 0,
+            baseline_tree_cuts: 0,
             baseline_dual: -100.0,
         };
         let initial_cases = [
@@ -883,5 +988,84 @@ mod tests {
         );
         assert_eq!(out_full.status, SolveStatus::Optimal);
         assert!((out_full.primal_bound(&prob).unwrap_or(0.0) - true_opt).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stagnant_restart_trigger_respects_stagnation_cuts_gap_pruned_weight_and_cap() {
+        let mut rs = RestartState {
+            restarts_done: 0,
+            stagnant_restarts_done: 0,
+            last_restart_nodes: 0,
+            baseline_unfixed_ints: 100,
+            baseline_conflicts: 0,
+            baseline_tree_cuts: 0,
+            baseline_dual: 100.0,
+        };
+        let obs = |nodes, stag, unfixed, conf, cuts, dual, inc, pw| StagnantRestartObs {
+            nodes_processed: nodes,
+            stagnant_nodes: stag,
+            cur_unfixed_ints: unfixed,
+            cur_conflicts: conf,
+            cur_tree_cuts: cuts,
+            cur_dual: dual,
+            inc_min_obj: inc,
+            pruned_tree_weight: pw,
+        };
+
+        assert!(!rs.should_stagnant_restart(obs(249, 249, 99, 0, 8, 100.0, Some(150.0), 0.01)));
+        assert!(!rs.should_stagnant_restart(obs(600, 600, 99, 10, 20, 100.0, Some(150.0), 0.05)));
+        assert!(!rs.should_stagnant_restart(obs(
+            600,
+            600,
+            99,
+            10,
+            20,
+            100.0,
+            Some(150.0),
+            f64::NAN
+        )));
+
+        assert!(rs.should_stagnant_restart(obs(250, 250, 100, 0, 8, 100.0, Some(150.0), 0.04)));
+        assert!(rs.should_stagnant_restart(obs(250, 250, 99, 0, 0, 100.0, Some(150.0), 0.04)));
+        assert!(rs.should_stagnant_restart(obs(250, 250, 100, 8, 0, 100.0, Some(150.0), 0.04)));
+        assert!(!rs.should_stagnant_restart(obs(250, 250, 100, 0, 7, 100.0, Some(150.0), 0.01)));
+
+        assert!(!rs.should_stagnant_restart(obs(499, 499, 100, 0, 0, 100.0, Some(150.0), 0.01)));
+        assert!(!rs.should_stagnant_restart(obs(500, 500, 100, 0, 0, 100.0, Some(150.0), 0.02)));
+        assert!(rs.should_stagnant_restart(obs(500, 500, 100, 0, 0, 100.0, Some(150.0), 0.019)));
+
+        assert!(rs.should_stagnant_restart(obs(300, 10, 100, 0, 16, 104.9, Some(150.0), 0.04)));
+        assert!(!rs.should_stagnant_restart(obs(300, 10, 100, 0, 16, 105.0, Some(150.0), 0.04)));
+        assert!(!rs.should_stagnant_restart(obs(299, 10, 100, 0, 16, 100.0, Some(150.0), 0.01)));
+
+        rs.record_restart(300, 100, 0, 104.0);
+        rs.baseline_tree_cuts = 16;
+        rs.stagnant_restarts_done = 1;
+        assert!(!rs.should_stagnant_restart(obs(799, 799, 100, 0, 24, 104.0, Some(150.0), 0.01)));
+        assert!(!rs.should_stagnant_restart(obs(
+            1_500,
+            1_500,
+            100,
+            0,
+            16,
+            104.0,
+            Some(150.0),
+            0.0
+        )));
+        assert!(rs.should_stagnant_restart(obs(800, 800, 100, 0, 24, 104.0, Some(150.0), 0.01)));
+        assert!(!rs.should_stagnant_restart(obs(899, 10, 100, 0, 32, 104.0, Some(150.0), 0.01)));
+        assert!(rs.should_stagnant_restart(obs(900, 10, 100, 0, 32, 104.0, Some(150.0), 0.01)));
+
+        rs.stagnant_restarts_done = MAX_STAGNANT_RESTARTS;
+        assert!(!rs.should_stagnant_restart(obs(
+            5_000,
+            5_000,
+            90,
+            50,
+            100,
+            104.0,
+            Some(150.0),
+            0.0
+        )));
     }
 }
